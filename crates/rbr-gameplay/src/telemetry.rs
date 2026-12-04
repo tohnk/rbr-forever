@@ -604,4 +604,151 @@ mod tests {
         assert_eq!(san_pkt.suspensions[0].damper_force, 0.0);
         assert_eq!(wire.len(), NGP_TELEMETRY_PACKET_SIZE);
     }
+
+    #[test]
+    fn s6_ctr_2_and_3_live_vehicle_sim_bump_airborne_telemetry_and_broadcaster_nan_guard() {
+        use crate::{DrivelineSample, DrivelineTrack};
+        use rbr_physics::{
+            CarPhysicsConfig, StageSurface, TyreCompound, VehicleSim, flat_test_stage,
+        };
+
+        let track = DrivelineTrack::from_samples(vec![
+            DrivelineSample {
+                position: Vec3::ZERO,
+                tangent: Vec3::NEG_Y,
+                distance_m: 0.0,
+            },
+            DrivelineSample {
+                position: Vec3::new(0.0, -500.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: 500.0,
+            },
+        ]);
+        let session = StageSession::from_parts(
+            "Bump Test".to_string(),
+            41,
+            track,
+            rbr_formats::dls::DlsStageMarkers {
+                start_m: 0.0,
+                split1_m: None,
+                split2_m: None,
+                finish_m: 500.0,
+                stop_control_m: None,
+            },
+            crate::PaceNoteScheduler::new(
+                Vec::new(),
+                rbr_formats::pacenote::PaceNoteCatalog::load_from_game_root(
+                    std::path::Path::new("/nonexistent"),
+                ),
+            ),
+            Vec3::ZERO,
+            true,
+        );
+        let stage = flat_test_stage(0);
+        let cfg_doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "BumpTest".into(),
+            StageSurface::Tarmac,
+            &cfg_doc,
+            &cfg_doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let tyre = TyreCompound::default_for(StageSurface::Tarmac);
+
+        // 1. Live bump compression: drop chassis downward onto flat tarmac so all 4 struts
+        //    compress rapidly (`v_next < 0`). Retail `NGP.dll!0x100cd2b0..0x100cd304` emits:
+        //    `damper_piston_vel < 0`, `damper_force < 0`, `spring_force > 0`, `strut_force < 0`.
+        let mut bump_sim = VehicleSim::new(
+            cfg.clone(),
+            tyre.clone(),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.48),
+            Vec3::NEG_Y,
+        );
+        bump_sim.state.linear_vel_phys = Vec3::new(0.0, 0.0, -2.5);
+        let inputs = CarInputs {
+            steer: 0.5, // +0.5 left -> retail -0.5
+            clutch: 0.4,
+            ..CarInputs::default()
+        };
+        let mut saw_bump = false;
+        for _ in 0..16 {
+            bump_sim.step_fixed_once(&stage, inputs);
+            let pkt = NgpTelemetryPacket::from_live(
+                &session,
+                &bump_sim.state,
+                &inputs,
+                None,
+                None,
+                1.0 / 240.0,
+            );
+            let fl = pkt.suspensions[0];
+            if bump_sim.state.wheels[0].grounded && fl.damper_piston_vel < -0.15 {
+                assert!(
+                    fl.spring_force > 0.0,
+                    "bump compression must produce positive spring_force, got {}",
+                    fl.spring_force
+                );
+                assert!(
+                    fl.damper_force < 0.0,
+                    "bump compression (`v_next < 0`) must produce negative retail damper_force, got {}",
+                    fl.damper_force
+                );
+                assert!(
+                    fl.strut_force < 0.0,
+                    "bump compression must produce negative retail strut_force (-f_chassis_axial), got {}",
+                    fl.strut_force
+                );
+                assert!(
+                    (pkt.steering - (-0.5)).abs() < 1e-4 && (pkt.clutch - 0.4).abs() < 1e-4,
+                    "retail steering (-0.5) & raw pedal clutch (0.4) must propagate"
+                );
+                saw_bump = true;
+                break;
+            }
+        }
+        assert!(
+            saw_bump,
+            "live VehicleSim drop must exercise grounded bump compression"
+        );
+
+        // 2. Airborne wheel: spawn 5 m above ground. `wheels[0].grounded == false`, yet raw
+        //    `spring_deflection` remains finite and `strut_force` reflects unsprung/strut dynamics
+        //    rather than hardcoded vertical normal load.
+        let mut air_sim = VehicleSim::new(cfg, tyre, &stage, Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Y);
+        air_sim.state.cog_pos_phys.z = 5.0;
+        air_sim.step_fixed_once(&stage, CarInputs::default());
+        assert!(!air_sim.state.wheels[0].grounded);
+        let air_pkt = NgpTelemetryPacket::from_live(
+            &session,
+            &air_sim.state,
+            &CarInputs::default(),
+            None,
+            None,
+            1.0 / 240.0,
+        );
+        assert!(air_pkt.suspensions[0].spring_deflection.is_finite());
+        assert!(air_pkt.suspensions[0].strut_force.is_finite());
+        assert!(air_pkt.suspensions[0].damper_force.is_finite());
+
+        // 3. UdpTelemetryBroadcaster::send_live must NOT poison prev_world_vel/prev_world_ang_vel
+        //    when fed a non-finite state frame (subsequent valid frame produces finite accel).
+        let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut bcast = UdpTelemetryBroadcaster::bind(loopback).expect("bind loopback udp");
+        let mut nan_state = bump_sim.state.clone();
+        nan_state.linear_vel_phys = Vec3::splat(f32::NAN);
+        nan_state.angular_vel_phys = Vec3::splat(f32::INFINITY);
+        bcast.send_live(&session, &nan_state, &inputs, 1.0 / 60.0);
+        assert!(
+            bcast.prev_world_vel.is_none() && bcast.prev_world_ang_vel.is_none(),
+            "non-finite velocities must clear broadcaster finite-difference history"
+        );
+        bcast.send_live(&session, &bump_sim.state, &inputs, 1.0 / 60.0);
+        assert!(
+            bcast.prev_world_vel.is_some() && bcast.prev_world_ang_vel.is_some(),
+            "subsequent finite frame must cleanly re-seed broadcaster history"
+        );
+    }
 }

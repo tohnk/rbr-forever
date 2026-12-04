@@ -932,7 +932,33 @@ def main(argv: list[str] | None = None) -> int:
             fid = f"{container}:{ext}"
             pstatus = (
                 "structurally_parsed"
-                if ext in (".rbz", ".ini", ".lsp", ".mat", ".trk", ".col", ".dls", ".fnc", ".lbs", ".sgc", ".dds")
+                if ext
+                in (
+                    ".rbz",
+                    ".ini",
+                    ".lsp",
+                    ".mat",
+                    ".trk",
+                    ".col",
+                    ".dls",
+                    ".fnc",
+                    ".lbs",
+                    ".lb2",
+                    ".sgc",
+                    ".sgs",
+                    ".sga",
+                    ".dds",
+                    ".bank",
+                    ".dat",
+                    ".rpl",
+                    ".gho",
+                    ".ghc",
+                    ".eng",
+                    ".x",
+                    ".xform",
+                    ".ogg",
+                    ".wav",
+                )
                 else "inventoried"
             )
             cur.execute(

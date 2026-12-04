@@ -1121,10 +1121,81 @@ impl Renderer {
     }
 
     /// Resets proximity-triggered trackside character/wildlife timestamps (e.g. on stage restart
-    /// or replay discontinuity/rewind) so characters re-trigger cleanly at earlier timestamps.
+    /// or replay discontinuity/rewind) so characters re-trigger cleanly at earlier timestamps,
+    /// and immediately re-skins any previously triggered character back to its idle pose/AABB so
+    /// characters currently beyond the 125 m skinning radius do not remain frozen at their bolted
+    /// end-pose.
     pub fn reset_triggered_characters(&mut self) {
-        for ch in &mut self.animated_characters {
-            ch.triggered_elapsed_s = None;
+        let vstride = std::mem::size_of::<GpuVertex>() as u64;
+        let mut gpu_scratch: Vec<GpuVertex> = Vec::new();
+        for (char_idx, ch) in self.animated_characters.iter_mut().enumerate() {
+            if ch.triggered_elapsed_s.take().is_none() {
+                continue;
+            }
+            let posed_meshes =
+                ch.character
+                    .evaluate_pose(ch.animation.as_ref(), ch.time_offset_s, true, ch.unit_scale);
+            let world_det = ch.world_matrix.determinant();
+            let normal_mat = if world_det.is_finite() && world_det.abs() > 1e-8 {
+                glam::Mat3::from_mat4(ch.world_matrix).inverse().transpose()
+            } else {
+                glam::Mat3::IDENTITY
+            };
+            let flip_winding = world_det.is_finite() && world_det < 0.0;
+            let mut char_min = glam::Vec3::splat(f32::INFINITY);
+            let mut char_max = glam::Vec3::splat(f32::NEG_INFINITY);
+
+            for (mesh_idx, vstart, base_verts) in &ch.mesh_slices {
+                let Some(posed) = posed_meshes.get(*mesh_idx) else {
+                    continue;
+                };
+                let n = posed.positions.len().min(base_verts.len());
+                if n == 0 {
+                    continue;
+                }
+                gpu_scratch.clear();
+                gpu_scratch.reserve(n);
+                for ((&base_v, &pos), &norm) in base_verts
+                    .iter()
+                    .zip(posed.positions.iter())
+                    .zip(posed.normals.iter())
+                    .take(n)
+                {
+                    let mut v = base_v;
+                    let wp = ch.world_matrix.transform_point3(glam::Vec3::from(pos));
+                    if wp.is_finite() {
+                        char_min = char_min.min(wp);
+                        char_max = char_max.max(wp);
+                    }
+                    let mut wn = normal_mat.mul_vec3(glam::Vec3::from(norm));
+                    if flip_winding {
+                        wn = -wn;
+                    }
+                    v.position = wp.to_array();
+                    v.normal = wn.normalize_or(glam::Vec3::Y).to_array();
+                    gpu_scratch.push(v);
+                }
+                let byte_offset = u64::from(*vstart) * vstride;
+                self.queue.write_buffer(
+                    &self.vertex_buffer,
+                    byte_offset,
+                    bytemuck::cast_slice(&gpu_scratch),
+                );
+            }
+
+            if ch.transform_slot == 0 && char_min.is_finite() && char_max.is_finite() {
+                let pad = glam::Vec3::splat(0.45);
+                let bmin = char_min - pad;
+                let bmax = char_max + pad;
+                let bctr = (bmin + bmax) * 0.5;
+                for d in &mut self.draws {
+                    if d.animated_char_idx == Some(char_idx) {
+                        d.bounds_min = bmin;
+                        d.bounds_max = bmax;
+                        d.bounds_center = bctr;
+                    }
+                }
+            }
         }
     }
 

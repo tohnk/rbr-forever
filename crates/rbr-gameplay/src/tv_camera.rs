@@ -158,16 +158,16 @@ impl TracksideTvCameraController {
             let dist_to_car = (target_phys - eye_phys).length();
             let zoom_factor =
                 (z.zoom_or_lead.clamp(0.0, 0.65)) * ((dist_to_car - 18.0) / 90.0).clamp(0.0, 1.0);
-            let fov_deg = (z.fov_deg * (1.0 - zoom_factor * 0.55)).clamp(20.0, 88.0);
+            let fov_deg = (z.fov_deg * (1.0 - zoom_factor * 0.55)).clamp(10.0, 88.0);
             (target_phys, fov_deg)
         } else if let Some(target_node_pos) = z.target_pos_phys {
             self.smoothed_target_phys = None;
-            (Vec3::from(target_node_pos), z.fov_deg.clamp(20.0, 88.0))
+            (Vec3::from(target_node_pos), z.fov_deg.clamp(10.0, 88.0))
         } else {
             // Fixed-angle `.dls` camera (`target_id == 0`): aim strictly along authored orientation.
             self.smoothed_target_phys = None;
             let fwd_phys = fixed_forward_from_euler(z.euler_rad);
-            (eye_phys + fwd_phys * 40.0, z.fov_deg.clamp(20.0, 88.0))
+            (eye_phys + fwd_phys * 40.0, z.fov_deg.clamp(10.0, 88.0))
         };
 
         TvCameraFrame {

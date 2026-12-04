@@ -978,7 +978,9 @@ impl DlsFile {
                 exit_m,
                 pos_phys: node.pos_phys,
                 euler_rad: node.euler_rad,
-                fov_deg: if desc.fov_deg.is_finite() && desc.fov_deg > 10.0 && desc.fov_deg < 130.0
+                fov_deg: if desc.fov_deg.is_finite()
+                    && desc.fov_deg >= 10.0
+                    && desc.fov_deg < 130.0
                 {
                     desc.fov_deg
                 } else {

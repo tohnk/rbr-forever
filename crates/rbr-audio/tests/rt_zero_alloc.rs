@@ -36,29 +36,29 @@ thread_local! {
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        COUNTING.with(|c| {
+        let _ = COUNTING.try_with(|c| {
             if c.get() {
-                ALLOCS.with(|a| a.set(a.get() + 1));
-                ALLOC_BYTES.with(|b| b.set(b.get() + layout.size()));
+                let _ = ALLOCS.try_with(|a| a.set(a.get().saturating_add(1)));
+                let _ = ALLOC_BYTES.try_with(|b| b.set(b.get().saturating_add(layout.size())));
             }
         });
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        COUNTING.with(|c| {
+        let _ = COUNTING.try_with(|c| {
             if c.get() {
-                DEALLOCS.with(|d| d.set(d.get() + 1));
+                let _ = DEALLOCS.try_with(|d| d.set(d.get().saturating_add(1)));
             }
         });
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        COUNTING.with(|c| {
+        let _ = COUNTING.try_with(|c| {
             if c.get() {
-                REALLOCS.with(|r| r.set(r.get() + 1));
-                ALLOC_BYTES.with(|b| b.set(b.get() + new_size));
+                let _ = REALLOCS.try_with(|r| r.set(r.get().saturating_add(1)));
+                let _ = ALLOC_BYTES.try_with(|b| b.set(b.get().saturating_add(new_size)));
             }
         });
         unsafe { System.realloc(ptr, layout, new_size) }

@@ -22,6 +22,9 @@ pub struct TrkDrivelinePoint {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ShapeBounds {
     None,
+    /// Axis-aligned bounding box stored on disk as `(center, half_extents)` in `.trk` local space
+    /// (`min` holds the box center, `max` holds the positive half-extents — see `FUN_0046e300` and
+    /// `rbr_physics::collision` AABB expansion).
     Aabb { min: [f32; 3], max: [f32; 3] },
     Sphere { center: [f32; 3], radius: f32 },
 }

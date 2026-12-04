@@ -769,7 +769,8 @@ fn build_driving_rig(
         .map(|s| s.position)
         .collect();
 
-    let headless_audio = cli.no_audio || cli.screenshot.is_some() || cli.drive_test_secs.is_some();
+    let headless_audio =
+        cli.no_audio || cli.screenshot.is_some() || cli.drive_test_secs.is_some() || cfg!(test);
     let car_slot = resolve_car_slot_from_cars_ini(&cli.game_root, car_sgc);
     if let Some(slot) = car_slot {
         session.set_car_index(slot as i32);
@@ -788,7 +789,7 @@ fn build_driving_rig(
         );
         // Pause live playback during blocking stage/car/GPU load & `--menu` startup, and align the
         // mixer gear baseline to `sim.state.gear_idx` so frame 1 never fires a phantom `1->2` clunk.
-        if !headless_audio {
+        if cli.drive_test_secs.is_none() {
             eng.set_vehicle_paused(true);
         }
         eng.reset_stage_audio_with_gear(sim.state.gear_idx as i32);
@@ -1536,7 +1537,7 @@ fn build_replay_scene_from_recording(
             &cli.game_root,
             replay_car_slot,
             &replay_audio_car_name,
-            false,
+            cfg!(test),
             replay_stage_slot,
             replay_music_seed,
         ))
@@ -3719,10 +3720,12 @@ impl ViewerApp {
         }
         let rig = self.rig.as_ref()?;
         if let StagePhase::Finished(res) = &rig.session.phase {
-            Some(
-                self.menu
-                    .build_post_stage_results(res, &rig.stage_spec, &rig.session.stage_name),
-            )
+            Some(self.menu.build_post_stage_results(
+                res,
+                &rig.stage_spec,
+                &rig.session.stage_name,
+                Some(&rig.launching_profile_name),
+            ))
         } else {
             None
         }
@@ -3830,12 +3833,15 @@ impl ViewerApp {
 
     fn reload_gpu_scene(&mut self, new_scene: SceneData) {
         self.scene = new_scene;
-        if let (Some(old), Some(cfg)) = (self.renderer.as_ref(), self.surface_config.as_ref()) {
+        if let Some(old) = self.renderer.as_ref() {
             let device = old.device().clone();
             let queue = old.queue().clone();
             let supports_bc = old.supports_bc();
             let adapter_name = old.adapter_name().to_string();
-            let color_format = cfg.format;
+            let color_format = self
+                .surface_config
+                .as_ref()
+                .map_or(wgpu::TextureFormat::Rgba8UnormSrgb, |cfg| cfg.format);
             // Release old stage/car GPU textures & vertex buffers before allocating the new scene
             // so switching stages/cars does not double peak VRAM.
             self.renderer = None;
@@ -4056,6 +4062,9 @@ impl ViewerApp {
                     self.reload_gpu_scene(new_scene);
                     self.keys_down.clear();
                     self.input_mgr.reset_steering_state();
+                    self.last_window_title.clear();
+                    self.pause_menu_hovered = None;
+                    self.menu_wheel_accum = 0.0;
                 } else {
                     self.restore_menu_audio_if_idle();
                 }
@@ -4888,6 +4897,7 @@ impl ViewerApp {
                     res,
                     &rig.stage_spec,
                     &rig.session.stage_name,
+                    Some(&rig.launching_profile_name),
                 ))
             } else {
                 None
@@ -13026,7 +13036,8 @@ mod tests {
             impact_count: 0,
             tyres_changed: 0,
         };
-        let overlay = menu.build_post_stage_results(&res, "Maps/track-83_M", "BASIC LESSON 3");
+        let overlay =
+            menu.build_post_stage_results(&res, "Maps/track-83_M", "BASIC LESSON 3", None);
         assert!(
             overlay
                 .standings_rows
@@ -13093,7 +13104,7 @@ mod tests {
             "duplicate Campaign attempt must not increment stages_completed"
         );
         assert!((menu.records.get(&stage_spec).unwrap().best_time_s - 120.0).abs() < 1e-4);
-        let dup_overlay = menu.build_post_stage_results(&res, &stage_spec, "SS1");
+        let dup_overlay = menu.build_post_stage_results(&res, &stage_spec, "SS1", None);
         assert!(
             dup_overlay
                 .bulletins
@@ -13648,7 +13659,8 @@ mod tests {
             impact_count: 0,
             tyres_changed: 0,
         };
-        let ss_overlay = menu.build_post_stage_results(&sample_res, "Maps/track-41_O", "HARWOOD");
+        let ss_overlay =
+            menu.build_post_stage_results(&sample_res, "Maps/track-41_O", "HARWOOD", None);
         assert!(
             ss_overlay.title.contains("TIMING SHEET") && !ss_overlay.title.contains("HOTSEAT"),
             "after exiting Hotseat, post-stage results must render SingleStage sheet, got '{}'",
@@ -13807,7 +13819,7 @@ mod tests {
             impact_count: 0,
             tyres_changed: 0,
         };
-        let overlay = menu.build_post_stage_results(&res, "Maps/track-40_O", "TRACK 40");
+        let overlay = menu.build_post_stage_results(&res, "Maps/track-40_O", "TRACK 40", None);
         assert!(
             overlay
                 .standings_rows
@@ -15433,5 +15445,791 @@ mod tests {
             "REPLAY PAUSED banner must still emit HUD quads when show_hud=false (quads={})",
             renderer.last_hud_quad_count()
         );
+    }
+
+    #[test]
+    fn s6_soak_1_classic_btb_classic_hot_reload_and_night_weather_isolation() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.col").is_file()
+            || !root.join("Maps/track-51_O.col").is_file()
+            || !root.join("RX_CONTENT/Tracks/Bareyo/driveline.ini").is_file()
+        {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_s6_soak1_hotreload_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+
+        // Start with `--night` + `--verify-determinism` + wet rain on Classic track-41_O.
+        let mut cli = test_cli_args(root.clone());
+        cli.stage = Some("Maps/track-41_O".to_string());
+        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        cli.condition = "wet".to_string();
+        cli.night_dusk = 0.94;
+        cli.verify_determinism = true;
+        cli.no_audio = false;
+
+        let (scene1, rig1) =
+            super::build_scene_and_rig(&cli, None).expect("build initial night classic stage");
+        // S6-SOAK-5: audio must start paused during blocking load so no 1100 RPM idle blast leaks.
+        if let Some(rig_ref) = rig1.as_ref()
+            && let Some(audio) = rig_ref.audio.as_ref()
+        {
+            let load_buf = audio.mix_offline(256);
+            let peak = load_buf.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            assert!(
+                peak <= 1e-6,
+                "newly constructed DrivingRig audio must stay paused during load (peak={peak})"
+            );
+        }
+
+        let renderer = super::Renderer::new_headless(&scene1).expect("headless GPU renderer");
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, rig1, None);
+        app.scene = scene1;
+        app.renderer = Some(renderer);
+        app.last_window_title = "RBR Replay | Stale Title".to_string();
+        app.pause_menu_hovered = Some(2);
+        app.menu_wheel_accum = 37.5;
+
+        // Accumulate raindrops, skidmarks, chassis deformation & detached panel in stage 1.
+        if let Some(rig) = app.rig.as_mut() {
+            rig.sim.state.damage.deform_zones[0] = 0.6;
+            rig.sim.state.damage.deform_revision = 1;
+            rig.sim.state.damage.panel_detached[0] = true;
+            let wheel_fx = super::build_wheel_effect_inputs(
+                &rig.sim,
+                app.scene.car_ini.as_ref(),
+                app.scene.car_ground_offset_y,
+            );
+            if let Some(r) = app.renderer.as_mut() {
+                r.update_effects(&wheel_fx, 0.05);
+                for _ in 0..8 {
+                    r.update_windscreen(
+                        0.08,
+                        rbr_render::WindscreenOverlayInput {
+                            visible: true,
+                            precip_intensity: 1.0,
+                            is_snow: false,
+                            speed_mps: 18.0,
+                            water_depth_m: 0.0,
+                            wiper_angle_rad: 0.4,
+                            wipers_active: true,
+                            crack_damage: 0.5,
+                        },
+                    );
+                }
+                assert!(r.windscreen_drop_count() > 0);
+            }
+        }
+
+        // Transition 1: Hot-reload Classic Night Wet -> BTB Bareyo Dry via MenuCommand::LaunchDrive.
+        let quit = app.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+            stage_spec: "RX_CONTENT/Tracks/Bareyo".to_string(),
+            car_sgc: "Cars/124_Abarth_RGT/124_Abarth_RGT.sgc".to_string(),
+            condition: "dry".to_string(),
+            wet_water_override: None,
+            countdown: false,
+            ghost_replay: None,
+            ghost_recording: None,
+            setup_override: None,
+            initial_damage: None,
+        });
+        assert!(!quit);
+        let btb_rig = app.rig.as_ref().expect("BTB driving rig loaded");
+        // S6-SOAK-1: --night / --verify-determinism must NOT leak across menu LaunchDrive.
+        assert!(
+            btb_rig.night_dusk.abs() < 1e-6,
+            "night_dusk leaked from CLI --night into menu-launched BTB stage: {}",
+            btb_rig.night_dusk
+        );
+        // S6-SOAK-10: transient title/hover/wheel state must clear immediately.
+        assert!(app.last_window_title.is_empty());
+        assert!(app.pause_menu_hovered.is_none());
+        assert_eq!(app.menu_wheel_accum, 0.0);
+        // Zero leaked drops, skids, or body deformation across GPU hot-reload.
+        assert!(btb_rig.sim.state.damage.deform_zones.iter().all(|&d| d == 0.0));
+        assert!(btb_rig.sim.state.damage.panel_detached.iter().all(|&d| !d));
+        let btb_renderer = app
+            .renderer
+            .as_mut()
+            .expect("reloaded BTB headless GPU renderer");
+        assert_eq!(btb_renderer.windscreen_drop_count(), 0);
+        assert_eq!(btb_renderer.effect_counts(), (0, 0));
+        let cam_btb = super::Camera::from_preset(super::CameraPreset::Chase, app.scene.start_pose);
+        let rgba_btb = btb_renderer
+            .render_to_rgba8(320, 180, &cam_btb)
+            .expect("render reloaded BTB frame");
+        assert_eq!(rgba_btb.len(), 320 * 180 * 4);
+
+        // Transition 2: Hot-reload BTB Bareyo Dry -> Classic Snow (track-51_O) Wet.
+        let quit2 = app.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+            stage_spec: "Maps/track-51_O".to_string(),
+            car_sgc: "Cars/IMPREZA03/IMPREZA03.sgc".to_string(),
+            condition: "wet".to_string(),
+            wet_water_override: None,
+            countdown: false,
+            ghost_replay: None,
+            ghost_recording: None,
+            setup_override: None,
+            initial_damage: None,
+        });
+        assert!(!quit2);
+        let snow_rig = app.rig.as_ref().expect("Snow classic rig loaded");
+        assert!(snow_rig.night_dusk.abs() < 1e-6);
+        assert!(snow_rig.ghost.is_none());
+        let snow_renderer = app.renderer.as_mut().expect("reloaded snow GPU renderer");
+        assert_eq!(snow_renderer.windscreen_drop_count(), 0);
+        let cam_snow = super::Camera::from_preset(super::CameraPreset::Chase, app.scene.start_pose);
+        let rgba_snow = snow_renderer
+            .render_to_rgba8(320, 180, &cam_snow)
+            .expect("render reloaded classic snow frame");
+        assert_eq!(rgba_snow.len(), 320 * 180 * 4);
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn s6_soak_2_drive_pause_cfh_restart_finish_campaign_service_park_next_leg() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.col").is_file() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_s6_soak2_campaign_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+
+        let mut cli = test_cli_args(root.clone());
+        cli.no_audio = false;
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
+
+        // Start a Championship rally via [2] RALLY tab so Service Park + damage carry-over run.
+        app.menu.open = true;
+        app.menu.active_tab = super::MenuTab::Rally;
+        let launch_cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(matches!(launch_cmd, super::MenuCommand::LaunchDrive { .. }));
+        app.execute_menu_command_headless(launch_cmd);
+        assert!(app.rig.is_some(), "Rally SS1 must launch cleanly");
+        app.renderer = Some(
+            super::Renderer::new_headless(&app.scene).expect("headless GPU renderer for SS1"),
+        );
+
+        // Hold full-left steer to latch kb_steer_state, then Pause -> Resume (S6-SOAK-3):
+        // must clear latched steering immediately.
+        app.keys_down.insert(winit::keyboard::KeyCode::KeyA);
+        for _ in 0..8 {
+            let _ = app.input_mgr.poll(&app.keys_down, true, true, false, 0.0, 0.05);
+        }
+        assert!(app.input_mgr.poll(&app.keys_down, true, true, false, 0.0, 0.05).0.steer > 0.3);
+
+        app.pause_menu_open = true;
+        app.keys_down.clear();
+        let _ = app.activate_pause_menu_choice_headless(0);
+        assert!(!app.pause_menu_open);
+        assert!(
+            app.input_mgr
+                .poll(&app.keys_down, true, true, false, 0.0, 1.0 / 60.0)
+                .0
+                .steer
+                .abs()
+                < 1e-6,
+            "Pause->Resume must clear latched kb_steer_state"
+        );
+
+        // Re-latch steer, bump gear to 4, puncture FL tyre, advance wipers mid-sweep, add drops &
+        // record a replay frame.
+        app.keys_down.insert(winit::keyboard::KeyCode::KeyA);
+        for _ in 0..8 {
+            let _ = app.input_mgr.poll(&app.keys_down, true, true, false, 0.0, 0.05);
+        }
+        if let Some(rig) = app.rig.as_mut() {
+            rig.sim.state.gear_idx = 4;
+            rig.sim.state.damage.radiator_damage = 0.45;
+            rig.sim.state.damage.turbo_damage = 0.30;
+            rig.sim.set_wipers(true);
+            rig.sim
+                .step_fixed(&rig.stage_collision, rbr_physics::CarInputs::default(), 0.25);
+            rig.sim.inflict_puncture(rbr_physics::WheelId::FrontLeft, false);
+            assert!(rig.sim.state.wheels[0].puncture_state != rbr_physics::TyrePunctureState::Intact);
+            rig.recorder.record_step(
+                0.5,
+                &rig.sim.state,
+                &rbr_physics::CarInputs::default(),
+                0.1,
+            );
+            assert!(rig.recorder.frame_count() > 0);
+        }
+        if let Some(r) = app.renderer.as_mut() {
+            for _ in 0..6 {
+                r.update_windscreen(
+                    0.08,
+                    rbr_render::WindscreenOverlayInput {
+                        visible: true,
+                        precip_intensity: 1.0,
+                        is_snow: false,
+                        speed_mps: 15.0,
+                        water_depth_m: 0.0,
+                        wiper_angle_rad: 0.5,
+                        wipers_active: true,
+                        crack_damage: 0.0,
+                    },
+                );
+            }
+            assert!(r.windscreen_drop_count() > 0);
+        }
+
+        // Call-for-Help (S6-SOAK-3 & S6-SOAK-4): resets steer, resets gear/audio cleanly,
+        // preserves tyre puncture (retail CFH rule).
+        app.keys_down.clear();
+        app.trigger_call_for_help();
+        assert!(
+            app.input_mgr
+                .poll(&app.keys_down, true, true, false, 0.0, 1.0 / 60.0)
+                .0
+                .steer
+                .abs()
+                < 1e-6,
+            "CFH must clear latched steering"
+        );
+        {
+            let rig = app.rig.as_ref().unwrap();
+            assert_eq!(rig.sim.state.gear_idx, 2);
+            assert!(
+                rig.sim.state.wheels[0].puncture_state != rbr_physics::TyrePunctureState::Intact,
+                "CFH must preserve puncture state"
+            );
+        }
+
+        // Full Restart (`R`, S6-SOAK-7): restores spares=2, clears recorder, clears windscreen
+        // drops & resets wiper phase to 0.0.
+        app.trigger_full_restart();
+        {
+            let rig = app.rig.as_ref().unwrap();
+            assert_eq!(rig.sim.state.spare_wheels_remaining, 2);
+            assert_eq!(
+                rig.sim.state.wheels[0].puncture_state,
+                rbr_physics::TyrePunctureState::Intact
+            );
+            assert_eq!(rig.recorder.frame_count(), 0);
+            assert!(
+                rig.sim.state.wiper_angle_rad.abs() < 1e-5,
+                "Full restart must reset wiper phase to parked 0.0 (got {})",
+                rig.sim.state.wiper_angle_rad
+            );
+        }
+        assert_eq!(app.renderer.as_ref().unwrap().windscreen_drop_count(), 0);
+
+        // Finish campaign stages with damage until Service Park opens, verify one-shot token blocks
+        // duplicate submit, repair a subset, and launch next leg verifying repaired vs carried damage.
+        let mut entered_service = false;
+        let carry_dmg = rbr_physics::VehicleDamageState {
+            radiator_damage: 0.55,
+            turbo_damage: 0.40,
+            ..rbr_physics::VehicleDamageState::default()
+        };
+        for leg in 0..4 {
+            let rig = app.rig.as_ref().unwrap();
+            let spec = rig.stage_spec.clone();
+            let car = rig.car_sgc.clone();
+            let pack = rig.sim.config.name.clone();
+            let prof = rig.launching_profile_name.clone();
+            let tok = rig.run_attempt_token;
+            let (pb, _) = app.menu.submit_finish_for_context(
+                &spec,
+                140.0 + leg as f32,
+                0.0,
+                None,
+                None,
+                &pack,
+                Some(&car),
+                Some(&prof),
+                None,
+                carry_dmg,
+                None,
+                tok,
+            );
+            assert!(pb || leg > 0);
+            // Duplicate submit with None token must NOT advance campaign or overwrite PB.
+            let stages_before = app.menu.active_profile().unwrap().stages_completed;
+            let (dup_pb, _) = app.menu.submit_finish_for_context(
+                &spec,
+                80.0,
+                0.0,
+                None,
+                None,
+                &pack,
+                Some(&car),
+                Some(&prof),
+                None,
+                carry_dmg,
+                None,
+                None,
+            );
+            assert!(!dup_pb);
+            assert_eq!(
+                app.menu.active_profile().unwrap().stages_completed,
+                stages_before
+            );
+
+            if app.menu.in_service_park() {
+                entered_service = true;
+                break;
+            }
+            app.menu.active_tab = super::MenuTab::Rally;
+            let next_cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+            assert!(matches!(next_cmd, super::MenuCommand::LaunchDrive { .. }));
+            app.execute_menu_command_headless(next_cmd);
+        }
+        assert!(entered_service, "Campaign must enter Service Park at leg break");
+
+        // In Service Park: toggle first damaged item so one channel stays damaged while the other
+        // is repaired, press Enter once to commit Service Park repairs, then Enter again to launch
+        // the next leg with the post-service damage state.
+        app.menu.active_tab = super::MenuTab::Rally;
+        let _ = app.menu.handle_key(winit::keyboard::KeyCode::Space, false);
+        let commit_cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(matches!(commit_cmd, super::MenuCommand::None));
+        assert!(
+            !app.menu.in_service_park(),
+            "Committing Service Park repairs must exit Service Park mode"
+        );
+        let next_leg_cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(
+            matches!(next_leg_cmd, super::MenuCommand::LaunchDrive { initial_damage: Some(_), .. }),
+            "Post-Service-Park launch must pass carried post-service damage state: {next_leg_cmd:?}"
+        );
+        app.execute_menu_command_headless(next_leg_cmd);
+        let next_dmg = app.rig.as_ref().unwrap().sim.state.damage;
+        let repaired_one = next_dmg.radiator_damage < 0.55 || next_dmg.turbo_damage < 0.40;
+        let carried_one = next_dmg.radiator_damage >= 0.50 || next_dmg.turbo_damage >= 0.35;
+        assert!(
+            repaired_one && carried_one,
+            "partial Service Park repair must restore selected channel and carry unselected damage (rad={}, turbo={})",
+            next_dmg.radiator_damage,
+            next_dmg.turbo_damage
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn s6_soak_3_drive_pb_replay_rpl_gho_seek_wrap_return_to_drive_ghost_toggle() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.col").is_file() || !root.join("ghosts.rbz").is_file() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_s6_soak3_replays_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+
+        let mut cli = test_cli_args(root.clone());
+        cli.no_audio = false;
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
+
+        // Select a non-Impreza car (124_Abarth_RGT) on Tab 1 so S6-SOAK-2 leakage would be obvious.
+        if let Some(ab_idx) = app
+            .menu
+            .catalog
+            .cars
+            .iter()
+            .position(|c| c.sgc_rel_path.to_ascii_lowercase().contains("abarth"))
+        {
+            app.menu.selected_car = ab_idx;
+        }
+
+        // 1. Open [6] REPLAYS and launch shipped `ghosts.rbz::Ghosts/rb_41.gho` (car_slot = 5 -> Impreza03).
+        app.menu.open = true;
+        app.menu.active_tab = super::MenuTab::Replays;
+        let gho_idx = app
+            .menu
+            .replay_items
+            .iter()
+            .position(|it| {
+                matches!(
+                    &it.source,
+                    super::menu::ReplayBrowserSource::RbzGhost { entry, .. }
+                        if entry.to_ascii_lowercase().contains("rb_41.gho")
+                )
+            })
+            .expect("rb_41.gho present in ghosts.rbz replay browser");
+        app.menu.selected_replay_row = gho_idx;
+        let gho_cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        // S6-SOAK-2: header.car_path must carry `car-slot-5`, NOT Tab 1's `124_Abarth_RGT.sgc`.
+        match &gho_cmd {
+            super::MenuCommand::LaunchReplayRecording { recording, .. } => {
+                assert_eq!(recording.header.car_path, "car-slot-5");
+                assert_eq!(recording.header.physics_pack, "slot-5");
+                let (resolved_car, _) = super::resolve_ghost_car_and_tyre(
+                    &root,
+                    &recording.header.car_path,
+                    &recording.header.physics_pack,
+                    "Cars/124_Abarth_RGT/124_Abarth_RGT.sgc",
+                    None,
+                    rbr_physics::StageSurface::Gravel,
+                );
+                assert!(
+                    resolved_car.to_ascii_lowercase().contains("impreza"),
+                    "car-slot-5 must resolve to Impreza03, not Tab 1 Abarth (got '{resolved_car}')"
+                );
+            }
+            other => panic!("expected LaunchReplayRecording for rb_41.gho, got {other:?}"),
+        }
+        app.execute_menu_command_headless(gho_cmd);
+        assert!(app.replay_rig.is_some(), "rb_41.gho replay loaded");
+        app.renderer = Some(
+            super::Renderer::new_headless(&app.scene).expect("headless GPU renderer for replay"),
+        );
+
+        // Accumulate raindrops on replay windscreen, then trigger restart (`trigger_full_restart`)
+        // and verify S6-SOAK-7 clears windscreen drops cleanly.
+        if let Some(r) = app.renderer.as_mut() {
+            for _ in 0..6 {
+                r.update_windscreen(
+                    0.08,
+                    rbr_render::WindscreenOverlayInput {
+                        visible: true,
+                        precip_intensity: 1.0,
+                        is_snow: false,
+                        speed_mps: 20.0,
+                        water_depth_m: 0.0,
+                        wiper_angle_rad: 0.45,
+                        wipers_active: true,
+                        crack_damage: 0.0,
+                    },
+                );
+            }
+            assert!(r.windscreen_drop_count() > 0);
+        }
+        app.trigger_full_restart();
+        assert_eq!(
+            app.renderer.as_ref().unwrap().windscreen_drop_count(),
+            0,
+            "Replay restart must clear windscreen drops/wiper trails"
+        );
+
+        // 2. Press `KeyG` on rb_41.gho to Race Ghost -> LaunchDrive WITH ghost_recording (`car-slot-5`),
+        //    then LaunchDrive WITHOUT ghost -> confirm ghost is cleanly dropped.
+        app.menu.open = true;
+        app.menu.active_tab = super::MenuTab::Replays;
+        app.menu.selected_replay_row = gho_idx;
+        let race_ghost_cmd = app.menu.handle_key(winit::keyboard::KeyCode::KeyG, false);
+        match &race_ghost_cmd {
+            super::MenuCommand::LaunchDrive {
+                ghost_recording: Some(rec),
+                ..
+            } => {
+                assert_eq!(rec.header.car_path, "car-slot-5");
+            }
+            other => panic!("expected LaunchDrive with ghost_recording, got {other:?}"),
+        }
+        app.execute_menu_command_headless(race_ghost_cmd);
+        assert!(app.replay_rig.is_none());
+        assert!(app.rig.as_ref().unwrap().ghost.is_some());
+
+        app.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+            stage_spec: "Maps/track-41_O".to_string(),
+            car_sgc: "Cars/XSARA/XSARA.sgc".to_string(),
+            condition: "dry".to_string(),
+            wet_water_override: None,
+            countdown: false,
+            ghost_replay: None,
+            ghost_recording: None,
+            setup_override: None,
+            initial_damage: None,
+        });
+        assert!(
+            app.rig.as_ref().unwrap().ghost.is_none(),
+            "Subsequent non-ghost launch must not retain prior ghost player"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn s6_soak_4_rally_school_fail_retry_pass_next_lesson_to_single_stage() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.join("Maps/track-81_M.col").is_file() || !root.join("Maps/track-41_O.col").is_file()
+        {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_s6_soak4_school_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+
+        let mut cli = test_cli_args(root.clone());
+        cli.no_audio = true;
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
+
+        // 1. Launch Rally School B1 (`track-81_M`) and verify instructor ghost car-slot identity +
+        //    authored school setup override + active SchoolTriggerSession.
+        app.menu.open = true;
+        app.menu.active_tab = super::MenuTab::School;
+        let b1_idx = app
+            .menu
+            .school
+            .lessons
+            .iter()
+            .position(|l| l.code == "B1")
+            .expect("B1 lesson");
+        app.menu.selected_lesson = b1_idx;
+        let b1_cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        match &b1_cmd {
+            super::MenuCommand::LaunchDrive {
+                stage_spec,
+                ghost_recording,
+                setup_override,
+                ..
+            } => {
+                assert_eq!(stage_spec, "Maps/track-81_M");
+                assert!(matches!(
+                    setup_override,
+                    Some(super::menu::LaunchSetupOverride::Authored(_))
+                ));
+                if let Some(rec) = ghost_recording {
+                    assert!(
+                        rec.header.car_path.starts_with("car-slot-"),
+                        "School instructor ghost must carry car-slot-N, got '{}'",
+                        rec.header.car_path
+                    );
+                }
+            }
+            other => panic!("expected School B1 LaunchDrive, got {other:?}"),
+        }
+        app.execute_menu_command_headless(b1_cmd);
+        assert!(app.school_tracker.is_some());
+        assert!(matches!(
+            app.menu.active_run_mode,
+            super::ActiveRunMode::RallySchool { lesson_idx } if lesson_idx == b1_idx
+        ));
+
+        // 2. Fail attempt -> submit Failed outcome -> verify no medal awarded -> Retry via `R`
+        //    clears school tracker outcome cleanly.
+        let tok = app.rig.as_ref().unwrap().run_attempt_token;
+        let _ = app.menu.submit_finish(
+            "Maps/track-81_M",
+            22.0,
+            0.0,
+            None,
+            None,
+            "IMPREZA03",
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            Some(Err("MISSED STOP BOX".to_string())),
+            tok,
+        );
+        assert!(matches!(
+            app.menu.last_school_outcome,
+            Some(super::menu::SchoolAttemptOutcome::Failed(_))
+        ));
+        assert_eq!(
+            app.menu.school.lessons[b1_idx].medal,
+            rbr_gameplay::SchoolMedal::None
+        );
+
+        app.trigger_full_restart();
+        assert!(app.school_tracker.is_some());
+        assert!(app.menu.last_school_outcome.is_none());
+
+        // 3. Pass B1 -> transition to Single Stage -> verify school_tracker is cleared and
+        //    ActiveRunMode returns to SingleStage.
+        let retry_tok = app.rig.as_ref().unwrap().run_attempt_token;
+        let _ = app.menu.submit_finish(
+            "Maps/track-81_M",
+            14.0,
+            0.0,
+            None,
+            None,
+            "IMPREZA03",
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            Some(Ok(rbr_gameplay::SchoolMedal::Gold)),
+            retry_tok,
+        );
+        assert_eq!(
+            app.menu.school.lessons[b1_idx].medal,
+            rbr_gameplay::SchoolMedal::Gold
+        );
+
+        app.menu.open = true;
+        app.menu.active_tab = super::MenuTab::SingleStage;
+        let ss_cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(matches!(ss_cmd, super::MenuCommand::LaunchDrive { .. }));
+        app.execute_menu_command_headless(ss_cmd);
+        assert!(
+            app.school_tracker.is_none(),
+            "Launching Single Stage after Rally School must clear school_tracker"
+        );
+        assert_eq!(app.menu.active_run_mode, super::ActiveRunMode::SingleStage);
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn s6_soak_5_profile_switch_voice_pack_rebinds_focus_loss_and_hotseat_service_isolation() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.col").is_file() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_s6_soak5_profile_controls_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+
+        let mut cli = test_cli_args(root.clone());
+        cli.no_audio = false;
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
+
+        // Two distinct profiles: ALICE (0) and BOB (1).
+        app.menu.profiles[0].name = "ALICE".to_string();
+        app.menu.profiles.push(rbr_formats::profile::DriverProfile {
+            name: "BOB".to_string(),
+            ..rbr_formats::profile::DriverProfile::default()
+        });
+        app.menu.selected_profile = 0;
+
+        // Launch Single Stage under ALICE.
+        app.execute_menu_command_headless(super::MenuCommand::LaunchDrive {
+            stage_spec: "Maps/track-41_O".to_string(),
+            car_sgc: "Cars/XSARA/XSARA.sgc".to_string(),
+            condition: "dry".to_string(),
+            wet_water_override: None,
+            countdown: false,
+            ghost_replay: None,
+            ghost_recording: None,
+            setup_override: None,
+            initial_damage: None,
+        });
+        assert_eq!(app.rig.as_ref().unwrap().launching_profile_name, "ALICE");
+
+        // 1. S6-SOAK-3: Focus loss while holding KeyA must immediately zero kb_steer_state.
+        app.keys_down.insert(winit::keyboard::KeyCode::KeyA);
+        for _ in 0..8 {
+            let _ = app.input_mgr.poll(&app.keys_down, true, true, false, 0.0, 0.05);
+        }
+        assert!(app.input_mgr.poll(&app.keys_down, true, true, false, 0.0, 0.05).0.steer > 0.3);
+        app.keys_down.clear();
+        app.input_mgr.set_window_focused(false);
+        app.input_mgr.set_window_focused(true);
+        assert!(
+            app.input_mgr
+                .poll(&app.keys_down, true, true, false, 0.0, 1.0 / 60.0)
+                .0
+                .steer
+                .abs()
+                < 1e-6,
+            "Focus loss must zero kb_steer_state so regaining focus never leaks full-lock steer"
+        );
+
+        // 2. S6-SOAK-6: Mid-stage Voice Pack + Style switch must clear active HUD pacenote &
+        //    queued co-driver audio clips cleanly.
+        if let Some(rig) = app.rig.as_mut() {
+            let mut v = rig.sim.state.clone();
+            v.speed_kmh = 72.0;
+            let _ = rig
+                .session
+                .update(&v, &rbr_physics::CarInputs::default(), 0.05);
+        }
+        let next_voice = if app.menu.voice_packs.len() > 1 {
+            app.menu.voice_packs[1].id.clone()
+        } else {
+            "french/male/alt".to_string()
+        };
+        app.execute_menu_command_headless(super::MenuCommand::ApplyLiveControls {
+            filter: app.menu.input_filter,
+            ffb: app.menu.ffb_settings,
+            bindings: Box::new(app.menu.bindings.clone()),
+            voice_pack: next_voice,
+            pacenote_style: "Descriptive".to_string(),
+            pacenote_lead_s: 4.5,
+        });
+        assert!(
+            app.rig
+                .as_ref()
+                .unwrap()
+                .session
+                .pacenotes
+                .active_note()
+                .is_none(),
+            "Switching pacenote catalog/style mid-stage must clear stale active HUD pacenote"
+        );
+
+        // 3. S6-SOAK-10: Switch active profile to BOB mid-stage; PostStageResultsOverlay for
+        //    SingleStage must still attribute the run to launching_profile_name ("ALICE").
+        app.menu.selected_profile = 1;
+        let sample_res = rbr_gameplay::StageResult {
+            raw_time_s: 112.5,
+            penalties_s: 0.0,
+            total_time_s: 112.5,
+            split1_s: None,
+            split2_s: None,
+            max_speed_kmh: 138.0,
+            false_start: false,
+            resets_count: 0,
+            impact_count: 0,
+            tyres_changed: 0,
+        };
+        let overlay = app.menu.build_post_stage_results(
+            &sample_res,
+            "Maps/track-41_O",
+            "HARWOOD",
+            Some(&app.rig.as_ref().unwrap().launching_profile_name),
+        );
+        assert!(
+            overlay
+                .standings_rows
+                .iter()
+                .any(|(label, _, _)| label.contains("ALICE"))
+                && !overlay
+                    .standings_rows
+                    .iter()
+                    .any(|(label, _, _)| label.contains("BOB")),
+            "SingleStage results overlay must credit launching_profile_name (ALICE), not switched profile (BOB): {:?}",
+            overlay.standings_rows
+        );
+
+        // 4. S6-SOAK-8: Alice has an open Service Park campaign AND Hotseat is active ->
+        //    in_service_park() must return false so ServicePark music never plays over Hotseat UI.
+        app.menu.selected_profile = 0;
+        let mut camp = rbr_gameplay::RallyCampaign::from_season_rally(
+            &app.menu.season.rallies[0],
+            0,
+            app.menu.season.rallies.len(),
+            0,
+            &app.menu.catalog,
+            &app.menu.par_times,
+            rbr_formats::season::AiDriverRoster::default(),
+            "ALICE",
+        );
+        camp.active_service_park = Some(rbr_gameplay::ServiceParkSession::from_damage(
+            app.menu.season.rallies[0].name.clone(),
+            0,
+            None,
+            &rbr_physics::VehicleDamageState::default(),
+            45,
+            1,
+            1,
+        ));
+        app.menu.active_campaign = Some(camp);
+        assert!(app.menu.in_service_park());
+        app.menu.active_hotseat = Some(rbr_gameplay::HotseatSession::new_hotseat(
+            "Maps/track-41_O".to_string(),
+            "HARWOOD".to_string(),
+            "dry".to_string(),
+            vec!["BOB".to_string(), "CAROL".to_string()],
+        ));
+        assert!(
+            !app.menu.in_service_park(),
+            "in_service_park() must be false while Hotseat/RBC UI takes precedence"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
     }
 }

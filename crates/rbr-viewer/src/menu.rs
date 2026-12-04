@@ -1029,6 +1029,9 @@ impl LauncherMenu {
 
     #[must_use]
     pub fn in_service_park(&self) -> bool {
+        if self.active_hotseat.is_some() {
+            return false;
+        }
         let active_name = self.active_profile_name();
         self.active_campaign
             .as_ref()
@@ -2957,6 +2960,7 @@ impl LauncherMenu {
         res: &StageResult,
         stage_spec: &str,
         stage_name: &str,
+        launching_profile_name: Option<&str>,
     ) -> PostStageResultsOverlay {
         let mut standings_rows = Vec::new();
         let mut bulletins = Vec::new();
@@ -3075,8 +3079,11 @@ impl LauncherMenu {
                 title = "STAGE COMPLETE // TIMING SHEET".to_string();
                 standings_title = "STAGE BENCHMARKS".to_string();
                 let stage_id = parse_track_id_from_spec(stage_spec);
+                let driver_label = launching_profile_name
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.active_profile_name());
                 standings_rows.push((
-                    format!("1. {}", self.active_profile_name().to_ascii_uppercase()),
+                    format!("1. {}", driver_label.to_ascii_uppercase()),
                     format_stage_time(res.total_time_s),
                     MenuTone::Heading,
                 ));
@@ -5253,16 +5260,4 @@ pub(crate) fn resolve_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf 
         return direct;
     }
     game_root.join("Maps").join(&norm_stem).with_extension("")
-}
-
-#[allow(dead_code)]
-fn _surface_hint_to_stage_surface(h: &str) -> StageSurface {
-    let low = h.to_ascii_lowercase();
-    if low.contains("tarmac") {
-        StageSurface::Tarmac
-    } else if low.contains("snow") {
-        StageSurface::Snow
-    } else {
-        StageSurface::Gravel
-    }
 }

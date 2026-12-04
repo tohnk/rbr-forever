@@ -1942,20 +1942,27 @@ impl RplReplayFile {
 
 fn extract_embedded_car_setup_lsp(tail: &[u8]) -> (Option<String>, usize) {
     // Prefer native `PTSC` (`CSTP`) length-framed setup block when present (matches `demo1.rpl`
-    // and `RBR!0x00547890`).
-    if let Some(pos) = tail.windows(4).position(|w| w == CSTP_MAGIC)
-        && pos + 8 <= tail.len()
-    {
-        let len = u32::from_le_bytes(tail[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        let start = pos + 8;
-        if len > 0
-            && start.checked_add(len).is_some_and(|end| end <= tail.len())
-            && tail[start..start + len].starts_with(b"((\"CarSetup\"")
-        {
-            let slice = &tail[start..start + len];
-            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-            return (Some(decode_latin1(&slice[..end])), start + len);
+    // and `RBR!0x00547890`). Scan ALL occurrences so stray magic bytes inside an intervening
+    // `HGMD`/`GMDC` damage tree cannot mask a real trailing `CSTP` setup block.
+    let mut scan = 0usize;
+    while scan + 8 <= tail.len() {
+        let Some(rel) = tail[scan..].windows(4).position(|w| w == CSTP_MAGIC) else {
+            break;
+        };
+        let pos = scan + rel;
+        if pos + 8 <= tail.len() {
+            let len = u32::from_le_bytes(tail[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let start = pos + 8;
+            if len > 0
+                && start.checked_add(len).is_some_and(|end| end <= tail.len())
+                && tail[start..start + len].starts_with(b"((\"CarSetup\"")
+            {
+                let slice = &tail[start..start + len];
+                let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                return (Some(decode_latin1(&slice[..end])), start + len);
+            }
         }
+        scan = pos + 4;
     }
     let needle = b"((\"CarSetup\"";
     let Some(start) = tail.windows(needle.len()).position(|w| w == needle) else {

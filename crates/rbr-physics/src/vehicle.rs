@@ -1867,7 +1867,7 @@ impl VehicleSim {
                 {
                     self.tyre_states[i].pressure_loss_pa += leak_rate_pa_s * dt;
                     if self.tyre_states[i].live_pressure_pa(wcfg.tyre_pressure_pa)
-                        <= ATMOSPHERIC_PRESSURE_PA + 22_000.0
+                        <= ATMOSPHERIC_PRESSURE_PA + 1_500.0
                     {
                         self.tyre_states[i].puncture_state = TyrePunctureState::Flat;
                     }

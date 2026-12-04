@@ -679,11 +679,17 @@ fn parse_decl_data(
         let usage = s.req_u32("xfile.decl_data")?;
         let usage_idx = s.req_u32("xfile.decl_data")?;
         let dwords = match decl_type {
-            0 | 4 | 5 => 1, // FLOAT1, D3DCOLOR, UBYTE4
-            1 => 2,         // FLOAT2
-            2 => 3,         // FLOAT3
-            3 => 4,         // FLOAT4
-            _ => 1,
+            // 4-byte D3DDECLTYPE values: FLOAT1, D3DCOLOR, UBYTE4, SHORT2, UBYTE4N, SHORT2N,
+            // USHORT2N, UDEC3, DEC3N, FLOAT16_2
+            0 | 4 | 5 | 6 | 8 | 9 | 11 | 13 | 14 | 15 => 1,
+            // 8-byte D3DDECLTYPE values: FLOAT2, SHORT4, SHORT4N, USHORT4N, FLOAT16_4
+            1 | 7 | 10 | 12 | 16 => 2,
+            // 12-byte D3DDECLTYPE value: FLOAT3
+            2 => 3,
+            // 16-byte D3DDECLTYPE value: FLOAT4
+            3 => 4,
+            // D3DDECLTYPE_UNUSED (17) or unknown
+            _ => 0,
         };
         elems.push(Elem {
             dwords,
