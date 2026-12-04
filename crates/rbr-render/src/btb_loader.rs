@@ -381,6 +381,8 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
                     color: [1.0; 4],
                     uv0: [0.0; 2],
                     uv1: [0.0; 2],
+                    uv2: [0.0; 2],
+                    uv3: [0.0; 2],
                 }; 3];
 
                 for k in 0..3 {
@@ -403,8 +405,15 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
                             .unwrap_or([0.0, 1.0, 0.0]);
                         normal_mat.mul_vec3(Vec3::from(raw_n)).normalize_or(Vec3::Y)
                     };
-                    let uv0 = mesh.uv0.get(vi).copied().unwrap_or([0.0, 0.0]);
-                    let uv1 = mesh.uv1.get(vi).copied().unwrap_or(uv0);
+                    let raw0 = mesh.uv0.get(vi).copied().unwrap_or([0.0, 0.0]);
+                    let raw1 = mesh.uv1.get(vi).copied().unwrap_or(raw0);
+                    let raw2 = mesh.uv2.get(vi).copied().unwrap_or(raw1);
+                    let raw3 = mesh.uv3.get(vi).copied().unwrap_or(raw2);
+                    let [uv0, uv1, uv2, uv3] = map_btb_uv_channels(
+                        batch.btb_shader_mode,
+                        batch.has_second_tex,
+                        [raw0, raw1, raw2, raw3],
+                    );
                     let blend = mesh.blend_weights.get(vi).copied().unwrap_or(0.0);
 
                     // Bake crisp directional sun + hemisphere lighting (`BTB_Diffuse*.fx` PShader)
@@ -420,6 +429,8 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
                         color: [shade, shade, shade, alpha],
                         uv0,
                         uv1,
+                        uv2,
+                        uv3,
                     };
                 }
 
@@ -587,12 +598,58 @@ fn decode_btb_texture(tex_zip: &mut BtbZipBundle, basename_lower: &str) -> Optio
     None
 }
 
+/// Maps decoded `.x` `TEXCOORD0..3` channels onto logical GPU texture samplers
+/// `[tex0(diffuse), tex1(lerp), tex2(bump/multiply), tex3(specular/add)]` matching all 10 shipped
+/// `RX_CONTENT/COMMON/FX/BTB_Diffuse*.fx` HLSL shaders.
+fn map_btb_uv_channels(
+    mode: BtbShaderMode,
+    has_second_tex: bool,
+    raw: [[f32; 2]; 4],
+) -> [[f32; 2]; 4] {
+    let [r0, r1, r2, r3] = raw;
+    match (mode, has_second_tex) {
+        (BtbShaderMode::Standard, false) => [r0, r0, r0, r0],
+        (BtbShaderMode::Standard, true) => [r0, r1, r0, r0],
+        (BtbShaderMode::Bump, false) => [r0, r0, r1, r0],
+        (BtbShaderMode::Bump, true) => [r0, r2, r1, r0],
+        (BtbShaderMode::Specular, false) => [r0, r0, r0, r1],
+        (BtbShaderMode::Specular, true) => [r0, r2, r0, r1],
+        (BtbShaderMode::BumpSpecular | BtbShaderMode::MultiplyAdd, false) => [r0, r0, r1, r2],
+        (BtbShaderMode::BumpSpecular | BtbShaderMode::MultiplyAdd, true) => [r0, r3, r1, r2],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn fast_s6_1_map_btb_uv_channels_matches_all_ten_shipped_btb_fx_shaders() {
+        let r0 = [0.1, 0.2];
+        let r1 = [0.3, 0.4];
+        let r2 = [0.5, 0.6];
+        let r3 = [0.7, 0.8];
+        let raw = [r0, r1, r2, r3];
+
+        // BTB_Diffuse / BTB_DiffuseVertLerp
+        assert_eq!(map_btb_uv_channels(BtbShaderMode::Standard, false, raw), [r0, r0, r0, r0]);
+        assert_eq!(map_btb_uv_channels(BtbShaderMode::Standard, true, raw), [r0, r1, r0, r0]);
+        // BTB_DiffuseBump / BTB_DiffuseBumpVertLerp (bump=TEXCOORD1, lerp=TEXCOORD2)
+        assert_eq!(map_btb_uv_channels(BtbShaderMode::Bump, false, raw), [r0, r0, r1, r0]);
+        assert_eq!(map_btb_uv_channels(BtbShaderMode::Bump, true, raw), [r0, r2, r1, r0]);
+        // BTB_DiffuseSpecular / BTB_DiffuseSpecularVertLerp (spec=TEXCOORD1, lerp=TEXCOORD2)
+        assert_eq!(map_btb_uv_channels(BtbShaderMode::Specular, false, raw), [r0, r0, r0, r1]);
+        assert_eq!(map_btb_uv_channels(BtbShaderMode::Specular, true, raw), [r0, r2, r0, r1]);
+        // BTB_DiffuseBumpSpecular / BTB_DiffuseBumpSpecularVertLerp (bump=1, spec=2, lerp=3)
+        assert_eq!(map_btb_uv_channels(BtbShaderMode::BumpSpecular, false, raw), [r0, r0, r1, r2]);
+        assert_eq!(map_btb_uv_channels(BtbShaderMode::BumpSpecular, true, raw), [r0, r3, r1, r2]);
+        // BTB_DiffuseMultiplyAdd / BTB_DiffuseMultiplyAddVertLerp (mult=1, add=2, lerp=3)
+        assert_eq!(map_btb_uv_channels(BtbShaderMode::MultiplyAdd, false, raw), [r0, r0, r1, r2]);
+        assert_eq!(map_btb_uv_channels(BtbShaderMode::MultiplyAdd, true, raw), [r0, r3, r1, r2]);
+    }
 
     fn minimal_x_mesh_bytes() -> Vec<u8> {
         let mut b = b"xof 0303bin 0032".to_vec();

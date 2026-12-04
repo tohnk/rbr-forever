@@ -43,6 +43,8 @@ fn push_quad(
             color,
             uv0: uv,
             uv1: uv,
+            uv2: uv,
+            uv3: uv,
         });
     }
     scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);

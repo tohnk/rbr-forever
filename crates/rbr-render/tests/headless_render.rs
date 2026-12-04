@@ -173,6 +173,8 @@ fn push_cw_horizontal_quad(
             color,
             uv0: uv,
             uv1: uv,
+            uv2: uv,
+            uv3: uv,
         });
     }
     scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
@@ -867,10 +869,10 @@ fn push_cw_quad_at(
     let n = [0.0, 1.0, 0.0];
     let c = [1.0, 1.0, 1.0, 1.0];
     scene.vertices.extend_from_slice(&[
-        GpuVertex { position: [cx - half_x, y, cz - half_z], normal: n, color: c, uv0: [0.0, 0.0], uv1: [0.0, 0.0] },
-        GpuVertex { position: [cx - half_x, y, cz + half_z], normal: n, color: c, uv0: [0.0, 1.0], uv1: [0.0, 1.0] },
-        GpuVertex { position: [cx + half_x, y, cz + half_z], normal: n, color: c, uv0: [1.0, 1.0], uv1: [1.0, 1.0] },
-        GpuVertex { position: [cx + half_x, y, cz - half_z], normal: n, color: c, uv0: [1.0, 0.0], uv1: [1.0, 0.0] },
+        GpuVertex { position: [cx - half_x, y, cz - half_z], normal: n, color: c, uv0: [0.0, 0.0], uv1: [0.0, 0.0], uv2: [0.0, 0.0], uv3: [0.0, 0.0] },
+        GpuVertex { position: [cx - half_x, y, cz + half_z], normal: n, color: c, uv0: [0.0, 1.0], uv1: [0.0, 1.0], uv2: [0.0, 1.0], uv3: [0.0, 1.0] },
+        GpuVertex { position: [cx + half_x, y, cz + half_z], normal: n, color: c, uv0: [1.0, 1.0], uv1: [1.0, 1.0], uv2: [1.0, 1.0], uv3: [1.0, 1.0] },
+        GpuVertex { position: [cx + half_x, y, cz - half_z], normal: n, color: c, uv0: [1.0, 0.0], uv1: [1.0, 0.0], uv2: [1.0, 0.0], uv3: [1.0, 0.0] },
     ]);
     scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     (v_off, i_off)
@@ -2441,5 +2443,104 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         count_diff_pixels(&frame_menu_only, &frame_menu_suppressed, 0),
         0,
         "menu.is_some() must suppress pause_menu, stage_results, and virtual_mirror pixel-for-pixel"
+    );
+}
+
+#[test]
+fn fast_s6_1_btb_four_uv_channels_sample_independently_on_gpu() {
+    // Use a single 2x2 split texture where each quadrant has a distinct color:
+    //   TL (0.25, 0.25) = Red (255, 0, 0)     -> uv0 (tex0 diffuse)
+    //   TR (0.75, 0.25) = Green (0, 255, 0)   -> uv1 (tex1 vert-lerp 2nd diffuse)
+    //   BL (0.25, 0.75) = White (255, 255, 255) -> uv2 (tex2 multiply = 1.0) vs dark
+    //   BR (0.75, 0.75) = Blue (0, 0, 255)    -> uv3 (tex3 additive = +blue)
+    let mut split_rgba = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let px = match (x >= 2, y >= 2) {
+                (false, false) => [255u8, 0, 0, 255],     // TL: red
+                (true, false) => [0, 255, 0, 255],        // TR: green
+                (false, true) => [255, 255, 255, 255],    // BL: white
+                (true, true) => [0, 0, 255, 255],         // BR: blue
+            };
+            split_rgba.extend_from_slice(&px);
+        }
+    }
+
+    let mut scene = SceneData::new();
+    let tex_idx = scene.textures.len();
+    scene.textures.push(TextureAsset::Rgba8 {
+        name: "split_4quad".to_string(),
+        width: 4,
+        height: 4,
+        data: split_rgba,
+    });
+
+    // Horizontal ground quad with blend=0.5 (mixes tex0=red + tex1=green), tex2=white (x1.0),
+    // and tex3=blue (+blue) via four independent UV coordinates!
+    let v_off = scene.vertices.len() as u32;
+    let i_off = scene.indices.len() as u32;
+    for pos in [
+        [-4.0f32, 0.0, -4.0],
+        [-4.0, 0.0, 4.0],
+        [4.0, 0.0, 4.0],
+        [4.0, 0.0, -4.0],
+    ] {
+        scene.vertices.push(GpuVertex {
+            position: pos,
+            normal: [0.0, 1.0, 0.0],
+            color: [1.0, 1.0, 1.0, 0.5],
+            uv0: [0.25, 0.25], // TL -> red
+            uv1: [0.75, 0.25], // TR -> green
+            uv2: [0.25, 0.75], // BL -> white multiplier
+            uv3: [0.75, 0.75], // BR -> blue additive
+        });
+    }
+    scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        bounds_center: Vec3::ZERO,
+        bounds_min: Vec3::new(-4.0, -0.1, -4.0),
+        bounds_max: Vec3::new(4.0, 0.1, 4.0),
+        max_draw_dist: 0.0,
+        vertex_offset: v_off,
+        first_index: i_off,
+        index_count: 6,
+        tex0: tex_idx,
+        tex1: Some(tex_idx),
+        tex2: Some(tex_idx),
+        tex3: Some(tex_idx),
+        has_second_tex: true,
+        vert_lerp_blend: true,
+        btb_shader_mode: BtbShaderMode::MultiplyAdd,
+        specular_color: [1.0, 1.0, 1.0],
+        alpha_cutout: false,
+        alpha_ref: 0.0,
+        lit: false,
+        is_sky: false,
+        emissive_boost: 1.0,
+        base_color: [1.0; 4],
+        shininess: 0.0,
+        transform_slot: 0,
+        light_switch: None,
+        detachable_panel: None,
+        crew_role: None,
+        is_rearview_mirror: false,
+        is_player_car: false,
+        start_clock_lamp: None,
+        animated_char_idx: None,
+        source_prop_id: None,
+    });
+
+    let mut renderer = Renderer::new_headless(&scene).expect("4-UV GPU renderer");
+    let cam = Camera::look_at(Vec3::new(0.0, 6.0, -0.1), Vec3::ZERO, 50.0);
+    let rgba = renderer.render_to_rgba8(64, 64, &cam).expect("render 4-UV quad");
+    let rgb = mean_center_rgb(&rgba, 64, 64, 8);
+    // All three channels must be strongly bright: R (from uv0), G (from uv1), B (from uv3),
+    // preserved by white multiplier (from uv2)! Before FAST-S6-1, tex2 and tex3 both sampled uv1
+    // (green), yielding B ~ 0 and R ~ 0!
+    assert!(
+        rgb[0] > 120.0 && rgb[1] > 120.0 && rgb[2] > 180.0,
+        "4-UV MultiplyAddVertLerp must sample tex0..tex3 independently via uv0..uv3 (got rgb={rgb:?})"
     );
 }

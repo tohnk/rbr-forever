@@ -891,8 +891,8 @@ fn xfile_rejects_truncated_and_oob_and_rebases_multi_mesh() {
     assert_eq!(mesh.triangles, vec![[0, 1, 2], [3, 4, 5]]);
     assert_eq!(mesh.tri_materials, vec![0, 1]);
 
-    // 3. Single mesh with two TEXCOORD>=1 declarations in DeclData must keep ONLY the highest
-    //    TEXCOORD index (3 entries for 3 vertices, not 6).
+    // 3. Single mesh with two TEXCOORD>=1 declarations in DeclData must preserve each UV channel
+    //    separately (`uv1` = TEXCOORD1, `uv2` = TEXCOORD2; 3 entries each, never concatenated to 6).
     let mut dual_uv1 = b"xof 0303bin 0032".to_vec();
     push_name(&mut dual_uv1, "Mesh");
     dual_uv1.extend_from_slice(&10u16.to_le_bytes());
@@ -913,7 +913,8 @@ fn xfile_rejects_truncated_and_oob_and_rebases_multi_mesh() {
     dual_uv1.extend_from_slice(&11u16.to_le_bytes()); // } DeclData
     dual_uv1.extend_from_slice(&11u16.to_le_bytes()); // } Mesh
     let parsed_uv1 = XMesh::parse(&dual_uv1).expect("dual TEXCOORD DeclData");
-    assert_eq!(parsed_uv1.uv1, vec![[0.75, 1.0]; 3]);
+    assert_eq!(parsed_uv1.uv1, vec![[0.25, 0.5]; 3]);
+    assert_eq!(parsed_uv1.uv2, vec![[0.75, 1.0]; 3]);
 
     // 4. Multi-mesh where only mesh 2 has MeshTextureCoords and MeshNormals must pad mesh 1's
     //    vertex/triangle slots so mesh 2's attributes align with mesh 2's indices.

@@ -32,8 +32,12 @@ pub struct XMesh {
     pub tri_normal_indices: Vec<[u32; 3]>,
     /// Primary UV0 per vertex (`positions.len()` when present).
     pub uv0: Vec<[f32; 2]>,
-    /// Optional secondary UV1 per vertex from D3D9 `DeclData` (`Usage=5, UsageIndex=1`).
+    /// Optional secondary UV1 per vertex from D3D9 `DeclData` (`Usage=5, UsageIndex=1`) or `FVFData` set 0.
     pub uv1: Vec<[f32; 2]>,
+    /// Optional tertiary UV2 per vertex from D3D9 `DeclData` (`Usage=5, UsageIndex=2`) or `FVFData` set 1.
+    pub uv2: Vec<[f32; 2]>,
+    /// Optional quaternary UV3 per vertex from D3D9 `DeclData` (`Usage=5, UsageIndex=3`) or `FVFData` set 2.
+    pub uv3: Vec<[f32; 2]>,
     /// Optional vertex blend weight `[0..1]` per vertex from `DeclData` (`Usage=1 BLENDWEIGHT`).
     pub blend_weights: Vec<f32>,
     pub materials: Vec<XMaterial>,
@@ -618,8 +622,31 @@ fn parse_material_block(tokens: &[XToken], start: usize) -> (XMaterial, usize) {
     (mat, i)
 }
 
+/// Aligns a per-vertex UV channel vector to `vert_base` (backfilling earlier submeshes from
+/// `uv0` fallback) and appends `n_verts` decoded UV pairs.
+fn write_uv_channel(
+    dst: &mut Vec<[f32; 2]>,
+    uv0: &[[f32; 2]],
+    vert_base: usize,
+    n_verts: usize,
+    mut get_uv: impl FnMut(usize) -> [f32; 2],
+) {
+    if dst.len() < vert_base {
+        for pv in dst.len()..vert_base {
+            dst.push(uv0.get(pv).copied().unwrap_or([0.0, 0.0]));
+        }
+    } else if dst.len() > vert_base {
+        dst.truncate(vert_base);
+    }
+    dst.reserve(n_verts);
+    for v in 0..n_verts {
+        dst.push(get_uv(v));
+    }
+}
+
 /// Decodes D3D9 `DeclData` (`nElements`, `VertexElement[nElements]`, `nDWords`, `DWORD[nDWords]`)
-/// extracting vertex blend weights (`Usage=1 BLENDWEIGHT`) and secondary UVs (`Usage=5, Index=1`).
+/// extracting vertex blend weights (`Usage=1 BLENDWEIGHT`) and all texture-coordinate channels
+/// (`Usage=5, UsageIndex=0..=3`) required by all 10 `BTB_Diffuse*.fx` shaders.
 fn parse_decl_data(
     tokens: &[XToken],
     start: usize,
@@ -674,9 +701,6 @@ fn parse_decl_data(
             raw.push(s.req_u32("xfile.decl_data")?);
         }
         let n_verts = raw.len() / stride_dwords;
-        // Track highest TEXCOORD index >= 1 since `BTB_*VertLerp` places its lerp UV set last
-        // (after bump/specular/multiplier/additive UV sets).
-        let mut best_uv1_idx: Option<u32> = None;
         for elem in &elems {
             if elem.usage == 1 && elem.dwords >= 1 {
                 // D3DDECLUSAGE_BLENDWEIGHT -> f32 blend factor in [0..1]
@@ -690,38 +714,25 @@ fn parse_decl_data(
                     let w = f32::from_bits(raw[v * stride_dwords + elem.offset_dwords]);
                     mesh.blend_weights.push(w.clamp(0.0, 1.0));
                 }
-            } else if elem.usage == 5
-                && elem.usage_idx >= 1
-                && elem.dwords >= 2
-                && best_uv1_idx.is_none_or(|prev| elem.usage_idx >= prev)
-            {
-                best_uv1_idx = Some(elem.usage_idx);
-                if mesh.uv1.len() < vert_base {
-                    for pv in mesh.uv1.len()..vert_base {
-                        mesh.uv1.push(mesh.uv0.get(pv).copied().unwrap_or([0.0, 0.0]));
+            } else if elem.usage == 5 && elem.dwords >= 2 {
+                let read_uv = |v: usize| {
+                    let base = v * stride_dwords + elem.offset_dwords;
+                    [f32::from_bits(raw[base]), f32::from_bits(raw[base + 1])]
+                };
+                match elem.usage_idx {
+                    0 if mesh.uv0.len() <= vert_base => {
+                        if mesh.uv0.len() < vert_base {
+                            mesh.uv0.resize(vert_base, [0.0, 0.0]);
+                        }
+                        mesh.uv0.reserve(n_verts);
+                        for v in 0..n_verts {
+                            mesh.uv0.push(read_uv(v));
+                        }
                     }
-                } else if mesh.uv1.len() > vert_base {
-                    mesh.uv1.truncate(vert_base);
-                }
-                mesh.uv1.reserve(n_verts);
-                for v in 0..n_verts {
-                    let base = v * stride_dwords + elem.offset_dwords;
-                    mesh.uv1
-                        .push([f32::from_bits(raw[base]), f32::from_bits(raw[base + 1])]);
-                }
-            } else if elem.usage == 5
-                && elem.usage_idx == 0
-                && elem.dwords >= 2
-                && mesh.uv0.len() <= vert_base
-            {
-                if mesh.uv0.len() < vert_base {
-                    mesh.uv0.resize(vert_base, [0.0, 0.0]);
-                }
-                mesh.uv0.reserve(n_verts);
-                for v in 0..n_verts {
-                    let base = v * stride_dwords + elem.offset_dwords;
-                    mesh.uv0
-                        .push([f32::from_bits(raw[base]), f32::from_bits(raw[base + 1])]);
+                    1 => write_uv_channel(&mut mesh.uv1, &mesh.uv0, vert_base, n_verts, read_uv),
+                    2 => write_uv_channel(&mut mesh.uv2, &mesh.uv0, vert_base, n_verts, read_uv),
+                    3 => write_uv_channel(&mut mesh.uv3, &mesh.uv0, vert_base, n_verts, read_uv),
+                    _ => {}
                 }
             }
         }
@@ -730,8 +741,8 @@ fn parse_decl_data(
     Ok(skip_to_cbrace(tokens, s.finish_token()))
 }
 
-/// Decodes D3D9 `FVFData` (`dwFVF`, `nDWords`, `DWORD[nDWords]`) carrying 1 or 2 extra UV sets
-/// (`dwFVF` codes `0x102` = 258 or `0x202` = 514 in BTB `.x` meshes).
+/// Decodes D3D9 `FVFData` (`dwFVF`, `nDWords`, `DWORD[nDWords]`) carrying 1..=3 extra UV sets
+/// (`dwFVF` codes `0x102`, `0x202`, `0x302` in BTB `.x` meshes) into `uv1`..`uv3`.
 fn parse_fvf_data(
     tokens: &[XToken],
     start: usize,
@@ -751,18 +762,23 @@ fn parse_fvf_data(
             raw.push(s.req_u32("xfile.fvf_data")?);
         }
         let n_verts = raw.len() / stride;
-        let uv_off = (tex_count - 1) * 2;
-        if mesh.uv1.len() <= vert_base {
-            if mesh.uv1.len() < vert_base {
-                for pv in mesh.uv1.len()..vert_base {
-                    mesh.uv1.push(mesh.uv0.get(pv).copied().unwrap_or([0.0, 0.0]));
-                }
-            }
-            mesh.uv1.reserve(n_verts);
-            for v in 0..n_verts {
+        for set_idx in 0..tex_count.min(3) {
+            let uv_off = set_idx * 2;
+            let read_uv = |v: usize| {
                 let base = v * stride + uv_off;
-                mesh.uv1
-                    .push([f32::from_bits(raw[base]), f32::from_bits(raw[base + 1])]);
+                [f32::from_bits(raw[base]), f32::from_bits(raw[base + 1])]
+            };
+            match set_idx {
+                0 if mesh.uv1.len() <= vert_base => {
+                    write_uv_channel(&mut mesh.uv1, &mesh.uv0, vert_base, n_verts, read_uv);
+                }
+                1 if mesh.uv2.len() <= vert_base => {
+                    write_uv_channel(&mut mesh.uv2, &mesh.uv0, vert_base, n_verts, read_uv);
+                }
+                2 if mesh.uv3.len() <= vert_base => {
+                    write_uv_channel(&mut mesh.uv3, &mesh.uv0, vert_base, n_verts, read_uv);
+                }
+                _ => {}
             }
         }
     }
@@ -806,5 +822,112 @@ mod tests {
             XMesh::parse(b"NOT_XOF_HEADER_0000"),
             Err(FormatError::InvalidMagic { .. })
         ));
+    }
+
+    fn push_x_name(b: &mut Vec<u8>, s: &str) {
+        b.extend(1u16.to_le_bytes());
+        b.extend((s.len() as u32).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_x_int_list(b: &mut Vec<u8>, vals: &[u32]) {
+        b.extend(6u16.to_le_bytes());
+        b.extend((vals.len() as u32).to_le_bytes());
+        for &v in vals {
+            b.extend(v.to_le_bytes());
+        }
+    }
+
+    fn push_x_float_list(b: &mut Vec<u8>, vals: &[f32]) {
+        b.extend(7u16.to_le_bytes());
+        b.extend((vals.len() as u32).to_le_bytes());
+        for &v in vals {
+            b.extend(v.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn fast_s6_1_decodes_all_four_uv_channels_from_decl_data_and_fvf_data() {
+        // 1. DeclData with BLENDWEIGHT + TEXCOORD1 + TEXCOORD2 + TEXCOORD3 alongside MeshTextureCoords (TEXCOORD0)
+        let mut b = b"xof 0303bin 0032".to_vec();
+        push_x_name(&mut b, "Mesh");
+        b.extend(10u16.to_le_bytes());
+        push_x_int_list(&mut b, &[3]);
+        push_x_float_list(&mut b, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        push_x_int_list(&mut b, &[1, 3, 0, 1, 2]);
+
+        push_x_name(&mut b, "MeshTextureCoords");
+        b.extend(10u16.to_le_bytes());
+        push_x_int_list(&mut b, &[3]);
+        push_x_float_list(&mut b, &[0.01, 0.02, 0.03, 0.04, 0.05, 0.06]);
+        b.extend(11u16.to_le_bytes());
+
+        push_x_name(&mut b, "DeclData");
+        b.extend(10u16.to_le_bytes());
+        // 4 elements: BLENDWEIGHT(type=0,usage=1,idx=0), TEXCOORD1..3(type=1,usage=5,idx=1..3)
+        let mut decl_ints = vec![
+            4u32,
+            0, 0, 1, 0,
+            1, 0, 5, 1,
+            1, 0, 5, 2,
+            1, 0, 5, 3,
+            3 * 7, // 3 verts * 7 dwords/vert
+        ];
+        for v in 0..3u32 {
+            let vf = v as f32;
+            let vals = [
+                0.25 * (vf + 1.0),          // blend
+                1.0 + vf, 1.5 + vf,         // uv1
+                2.0 + vf, 2.5 + vf,         // uv2
+                3.0 + vf, 3.5 + vf,         // uv3
+            ];
+            decl_ints.extend(vals.into_iter().map(f32::to_bits));
+        }
+        push_x_int_list(&mut b, &decl_ints);
+        b.extend(11u16.to_le_bytes());
+        b.extend(11u16.to_le_bytes());
+
+        let m_decl = XMesh::parse(&b).expect("parse 4-UV DeclData .x");
+        assert_eq!(m_decl.uv0, vec![[0.01, 0.02], [0.03, 0.04], [0.05, 0.06]]);
+        assert_eq!(m_decl.uv1, vec![[1.0, 1.5], [2.0, 2.5], [3.0, 3.5]]);
+        assert_eq!(m_decl.uv2, vec![[2.0, 2.5], [3.0, 3.5], [4.0, 4.5]]);
+        assert_eq!(m_decl.uv3, vec![[3.0, 3.5], [4.0, 4.5], [5.0, 5.5]]);
+        assert_eq!(m_decl.blend_weights, vec![0.25, 0.5, 0.75]);
+
+        // 2. FVFData with dwFVF = 0x302 (3 extra UV sets -> uv1, uv2, uv3)
+        let mut f = b"xof 0303bin 0032".to_vec();
+        push_x_name(&mut f, "Mesh");
+        f.extend(10u16.to_le_bytes());
+        push_x_int_list(&mut f, &[3]);
+        push_x_float_list(&mut f, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        push_x_int_list(&mut f, &[1, 3, 0, 1, 2]);
+
+        push_x_name(&mut f, "MeshTextureCoords");
+        f.extend(10u16.to_le_bytes());
+        push_x_int_list(&mut f, &[3]);
+        push_x_float_list(&mut f, &[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+        f.extend(11u16.to_le_bytes());
+
+        push_x_name(&mut f, "FVFData");
+        f.extend(10u16.to_le_bytes());
+        let mut fvf_ints = vec![0x302u32, 3 * 6];
+        for v in 0..3u32 {
+            let vf = v as f32;
+            let vals = [
+                10.0 + vf, 10.5 + vf, // extra set 0 -> uv1
+                20.0 + vf, 20.5 + vf, // extra set 1 -> uv2
+                30.0 + vf, 30.5 + vf, // extra set 2 -> uv3
+            ];
+            fvf_ints.extend(vals.into_iter().map(f32::to_bits));
+        }
+        push_x_int_list(&mut f, &fvf_ints);
+        f.extend(11u16.to_le_bytes());
+        f.extend(11u16.to_le_bytes());
+
+        let m_fvf = XMesh::parse(&f).expect("parse 4-UV FVFData .x");
+        assert_eq!(m_fvf.uv0, vec![[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]);
+        assert_eq!(m_fvf.uv1, vec![[10.0, 10.5], [11.0, 11.5], [12.0, 12.5]]);
+        assert_eq!(m_fvf.uv2, vec![[20.0, 20.5], [21.0, 21.5], [22.0, 22.5]]);
+        assert_eq!(m_fvf.uv3, vec![[30.0, 30.5], [31.0, 31.5], [32.0, 32.5]]);
     }
 }

@@ -485,6 +485,7 @@ fn push_simple_mesh(
 }
 
 fn convert_lbs_vertex(v: &LbsVertex) -> GpuVertex {
+    let uv1 = if v.has_uv1 { v.uv1 } else { v.uv0 };
     GpuVertex {
         position: v.position,
         normal: if v.has_normal {
@@ -494,7 +495,9 @@ fn convert_lbs_vertex(v: &LbsVertex) -> GpuVertex {
         },
         color: v.color_rgba_f32(),
         uv0: v.uv0,
-        uv1: if v.has_uv1 { v.uv1 } else { v.uv0 },
+        uv1,
+        uv2: v.uv0,
+        uv3: v.uv0,
     }
 }
 

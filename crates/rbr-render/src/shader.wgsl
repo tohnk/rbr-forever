@@ -78,6 +78,8 @@ struct VsIn {
     @location(2) color: vec4<f32>,
     @location(3) uv0: vec2<f32>,
     @location(4) uv1: vec2<f32>,
+    @location(5) uv2: vec2<f32>,
+    @location(6) uv3: vec2<f32>,
 };
 
 struct ShadowCutoutOut {
@@ -171,6 +173,8 @@ struct VsOut {
     @location(2) color: vec4<f32>,
     @location(3) uv0: vec2<f32>,
     @location(4) uv1: vec2<f32>,
+    @location(5) uv2: vec2<f32>,
+    @location(6) uv3: vec2<f32>,
 };
 
 @vertex
@@ -200,6 +204,8 @@ fn vs_main(in: VsIn) -> VsOut {
     out.color = in.color;
     out.uv0 = in.uv0;
     out.uv1 = in.uv1;
+    out.uv2 = in.uv2;
+    out.uv3 = in.uv3;
     return out;
 }
 
@@ -431,15 +437,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // flow BEFORE any conditional `discard` (strict WGSL uniformity compliance).
     let s0 = textureSample(tex0, tex_sampler, in.uv0);
     let s1 = textureSample(tex1, tex_sampler, in.uv1);
-    let s2 = textureSample(tex2, tex_sampler, in.uv1);
-    let s3 = textureSample(tex3, tex_sampler, in.uv1);
+    let s2 = textureSample(tex2, tex_sampler, in.uv2);
+    let s3 = textureSample(tex3, tex_sampler, in.uv3);
 
     let n_geom = normalize(in.world_normal);
     let sun_l = normalize(frame.sun_dir.xyz);
     let dpx = dpdx(in.world_pos);
     let dpy = dpdy(in.world_pos);
-    let duvx = dpdx(in.uv1);
-    let duvy = dpdy(in.uv1);
+    let duvx = dpdx(in.uv2);
+    let duvy = dpdy(in.uv2);
     let shadow_vis = sample_shadow_pcf(in.world_pos, n_geom, sun_l);
 
     var surface = s0.rgb * draw.base_color.rgb;

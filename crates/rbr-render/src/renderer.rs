@@ -708,6 +708,8 @@ impl Renderer {
             color: [1.0; 4],
             uv0: [0.0; 2],
             uv1: [0.0; 2],
+            uv2: [0.0; 2],
+            uv3: [0.0; 2],
         }];
         let vbytes: &[u8] = if scene.vertices.is_empty() {
             bytemuck::cast_slice(&dummy_v)

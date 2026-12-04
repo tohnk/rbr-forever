@@ -385,6 +385,8 @@ pub fn load_car_into_scene(
                 color: [1.0, 1.0, 1.0, 1.0],
                 uv0: uv,
                 uv1: uv,
+                uv2: uv,
+                uv3: uv,
             });
         }
 
@@ -892,6 +894,8 @@ fn push_remapped_mirror_slice(
                         color: [1.0; 4],
                         uv0: [0.5, 0.5],
                         uv1: [0.5, 0.5],
+                        uv2: [0.5, 0.5],
+                        uv3: [0.5, 0.5],
                     });
                 let (u_norm, v_norm) = if use_uv {
                     (
