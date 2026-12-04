@@ -19,11 +19,14 @@ pub const MIRROR_RTT_HEIGHT: u32 = 112;
 struct MirrorOverlayUniform {
     /// `[x_ndc_min, y_ndc_min, x_ndc_max, y_ndc_max]`
     rect_ndc: [f32; 4],
+    /// `[exposure, encode_srgb, 0.0, 0.0]`
+    params: [f32; 4],
 }
 
 const MIRROR_OVERLAY_WGSL: &str = r#"
 struct OverlayRect {
     rect_ndc: vec4<f32>,
+    params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -57,26 +60,80 @@ fn vs_mirror(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+fn uchimura_1d(x_in: f32) -> f32 {
+    let x = max(x_in, 0.0);
+    let p = 1.0;
+    let a = 1.0;
+    let m = 0.22;
+    let l = 0.4;
+    let c = 1.18;
+    let l0 = ((p - m) * l) / a;
+    let s0 = m + l0;
+    let s1 = m + a * l0;
+    let c2 = (a * p) / (p - s1);
+    let cp = -c2 / p;
+    let w0 = 1.0 - smoothstep(0.0, m, x);
+    let w2 = step(m + l0, x);
+    let w1 = 1.0 - w0 - w2;
+    let toe = select(0.0, m * pow(max(x / m, 1e-6), c), x > 0.0);
+    let lin = m + a * (x - m);
+    let shd = p - (p - s1) * exp(cp * (x - s0));
+    return clamp(toe * w0 + lin * w1 + shd * w2, 0.0, 1.0);
+}
+
+fn tonemap_gt_filmic(hdr: vec3<f32>) -> vec3<f32> {
+    let c = max(hdr, vec3<f32>(0.0));
+    var mapped = vec3<f32>(uchimura_1d(c.r), uchimura_1d(c.g), uchimura_1d(c.b));
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak > 1.0) {
+        let desat = (peak - 1.0) / (peak + 4.5);
+        mapped = mix(mapped, vec3<f32>(uchimura_1d(peak)), desat);
+    }
+    return mapped;
+}
+
+fn linear_to_srgb_1d(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
+}
+
 @fragment
 fn fs_mirror(in: VsOut) -> @location(0) vec4<f32> {
     let bx = 0.016;
     let by = 0.055;
+    let encode_srgb = u_rect.params.y > 0.5;
     // Sleek dark carbon/chrome interior mirror housing bezel
     if (in.uv.x < bx || in.uv.x > 1.0 - bx || in.uv.y < by || in.uv.y > 1.0 - by) {
         let rim = select(0.05, 0.22,
             in.uv.x < bx * 0.4 || in.uv.x > 1.0 - bx * 0.4 ||
             in.uv.y < by * 0.4 || in.uv.y > 1.0 - by * 0.4);
-        return vec4<f32>(rim, rim * 1.04, rim * 1.10, 0.96);
+        var bezel = vec3<f32>(rim, rim * 1.04, rim * 1.10);
+        if (encode_srgb) {
+            bezel = vec3<f32>(
+                linear_to_srgb_1d(bezel.r),
+                linear_to_srgb_1d(bezel.g),
+                linear_to_srgb_1d(bezel.b),
+            );
+        }
+        return vec4<f32>(bezel, 0.96);
     }
     let inner_u = (in.uv.x - bx) / (1.0 - 2.0 * bx);
     let inner_v = (in.uv.y - by) / (1.0 - 2.0 * by);
     // Authentic horizontal mirror flip (`1.0 - inner_u`) so objects on the left stay on the left!
     let sample_uv = vec2<f32>(1.0 - inner_u, inner_v);
-    let col = textureSample(t_mirror, s_mirror, sample_uv);
+    let col = textureSampleLevel(t_mirror, s_mirror, sample_uv, 0.0);
+    let mapped = tonemap_gt_filmic(col.rgb * u_rect.params.x);
     // Subtle anti-glare mirror glass cool tint + top sunstrip vignette
     let vignette = 1.0 - 0.14 * pow(abs(inner_u * 2.0 - 1.0), 2.5);
     let top_tint = mix(0.86, 1.0, smoothstep(0.0, 0.22, inner_v));
-    let tinted = col.rgb * vec3<f32>(0.94, 0.98, 1.0) * vignette * top_tint;
+    var tinted = mapped * vec3<f32>(0.94, 0.98, 1.0) * vignette * top_tint;
+    if (encode_srgb) {
+        tinted = vec3<f32>(
+            linear_to_srgb_1d(tinted.r),
+            linear_to_srgb_1d(tinted.g),
+            linear_to_srgb_1d(tinted.b),
+        );
+    }
     return vec4<f32>(tinted, 1.0);
 }
 "#;
@@ -113,6 +170,7 @@ pub(crate) struct RearviewMirrorRenderer {
     overlay_pipeline: wgpu::RenderPipeline,
     overlay_bind_group: wgpu::BindGroup,
     overlay_rect_buf: wgpu::Buffer,
+    encode_srgb: bool,
 }
 
 impl RearviewMirrorRenderer {
@@ -138,7 +196,7 @@ impl RearviewMirrorRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: color_format,
+            format: crate::postprocess::HDR_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -240,7 +298,7 @@ impl RearviewMirrorRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -317,6 +375,7 @@ impl RearviewMirrorRenderer {
             overlay_pipeline,
             overlay_bind_group,
             overlay_rect_buf,
+            encode_srgb: !color_format.is_srgb(),
         }
     }
 
@@ -345,6 +404,7 @@ impl RearviewMirrorRenderer {
         let y_bot = 1.0 - ((my + mh) / sh) * 2.0;
         let u = MirrorOverlayUniform {
             rect_ndc: [x0, y_bot, x1, y_top],
+            params: [1.0, if self.encode_srgb { 1.0 } else { 0.0 }, 0.0, 0.0],
         };
         queue.write_buffer(&self.overlay_rect_buf, 0, bytemuck::bytes_of(&u));
 

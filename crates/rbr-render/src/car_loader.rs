@@ -416,10 +416,13 @@ pub fn load_car_into_scene(
         } else {
             resolve_mesh_light_switch(&mesh_low, parsed_car_ini.as_ref())
         };
-        let emissive_boost = if matches!(light_switch, Some((_, true))) {
-            1.65
-        } else {
-            0.0
+        let emissive_boost = match light_switch {
+            Some((CarLightKind::Headlight, true)) => 2.6,
+            Some((CarLightKind::Brake, true)) => 2.4,
+            Some((CarLightKind::Reverse, true)) => 2.0,
+            Some((CarLightKind::Taillight, true)) => 1.5,
+            Some((_, true)) => 1.8,
+            _ => 0.0,
         };
         let is_wing_mirror = mesh_low.contains("_lf")
             || mesh_low.contains("_rf")

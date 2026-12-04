@@ -910,7 +910,9 @@ fn fs_flare(in: VsOut) -> @location(0) vec4<f32> {
     let core = exp(-d * d * 7.5);
     let halo = pow(max(1.0 - d, 0.0), 2.2) * 0.65;
     let intensity = (core + halo) * in.color.a;
-    return vec4<f32>(in.color.rgb * intensity, intensity);
+    let col_lin = pow(max(in.color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+    let hdr_out = min(col_lin * intensity, vec3<f32>(16.0));
+    return vec4<f32>(hdr_out, clamp(intensity, 0.0, 1.0));
 }
 "#;
 
@@ -992,6 +994,7 @@ impl LiveWorldRenderer {
         sampler: &wgpu::Sampler,
         white_view: &wgpu::TextureView,
         color_format: wgpu::TextureFormat,
+        sample_count: u32,
         draw_uniform_bytes: &[u8],
         clock_draw_uniform_bytes: &[u8],
         game_root: Option<&Path>,
@@ -1175,7 +1178,10 @@ impl LiveWorldRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                ..Default::default()
+            },
             multiview: None,
             cache: None,
         });
@@ -1387,9 +1393,9 @@ impl LiveWorldRenderer {
                 let r_vec = cam_right * half;
                 let u_vec = cam_up * half;
                 let col = if start_clock_state.green_light {
-                    [0.14, 1.0, 0.22, 1.65 * facing]
+                    [0.14, 1.0, 0.22, 2.1 * facing]
                 } else {
-                    [1.0, 0.14, 0.08, 1.65 * facing]
+                    [1.0, 0.14, 0.08, 2.1 * facing]
                 };
                 for (p, uv) in [
                     (center - r_vec - u_vec, [0.0, 1.0]),
@@ -1451,10 +1457,10 @@ impl LiveWorldRenderer {
             let r_vec = cam_right * half;
             let u_vec = cam_up * half;
             let alpha = match flare.kind {
-                CarLightKind::Brake => 1.35 * facing,
-                CarLightKind::Headlight => 1.45 * dmg_scale * facing,
-                CarLightKind::Reverse => 1.15 * facing,
-                CarLightKind::Taillight => 0.85 * facing,
+                CarLightKind::Brake => 2.8 * facing,
+                CarLightKind::Headlight => 3.0 * dmg_scale * facing,
+                CarLightKind::Reverse => 1.85 * facing,
+                CarLightKind::Taillight => 1.25 * facing,
                 CarLightKind::LightGlass => continue,
             };
             let col = [
@@ -1491,7 +1497,7 @@ impl LiveWorldRenderer {
                 let top_y = bottom_y + stretch * 0.65;
                 let base_pt = Vec3::new(world_pos.x, bottom_y, world_pos.z) + horiz_to_cam * 0.10;
                 let top_pt = Vec3::new(world_pos.x, top_y, world_pos.z) + horiz_to_cam * 0.10;
-                let refl_alpha = alpha * wetness * 0.36;
+                let refl_alpha = alpha * wetness * 0.28;
                 let rcol = [
                     flare.color_rgb[0],
                     flare.color_rgb[1],
