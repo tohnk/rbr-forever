@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Opt-in Windows GUI subsystem (suppresses console window on Explorer double-click; used by
+# `packaging/windows/package_windows.ps1` without breaking default CLI/test builds or adding unsafe).
+gui-subsystem = []
+
 [dependencies]
 gilrs = "0.11"
 glam = "0.29"

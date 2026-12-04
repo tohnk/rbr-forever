@@ -1324,6 +1324,60 @@ pub struct LoadingOverlayState {
     pub tip_text: String,
 }
 
+/// Asset-validation row status shown on the first-run / change-folder Setup screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupCheckStatus {
+    Ok,
+    Warn,
+    Missing,
+}
+
+/// Single required or optional asset check row rendered inside [`SetupOverlayState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupCheckRow {
+    pub label: String,
+    pub detail: String,
+    pub status: SetupCheckStatus,
+    pub required: bool,
+}
+
+/// Mouse hit-test target on the full-screen Game-Folder Setup overlay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SetupHit {
+    #[default]
+    None,
+    PathInput,
+    BrowseButton,
+    PasteButton,
+    ValidateButton,
+    RecentRow(usize),
+    LaunchButton,
+    CancelOrQuitButton,
+}
+
+/// Interactive full-screen Game-Folder Setup & Asset Validation overlay rendered via the existing
+/// SDF [`HudRenderer`] pipeline (`0` additional GPU pipelines).
+#[derive(Debug, Clone)]
+pub struct SetupOverlayState {
+    pub path_input: String,
+    pub cursor_char_idx: usize,
+    pub path_focused: bool,
+    pub resolved_root: Option<String>,
+    pub auto_unwrapped_note: Option<String>,
+    pub is_valid: bool,
+    pub summary: String,
+    pub checks: Vec<SetupCheckRow>,
+    pub recent_paths: Vec<String>,
+    pub picker_busy: bool,
+    pub drag_hover_path: Option<String>,
+    pub status_message: Option<String>,
+    pub status_tone: MenuTone,
+    pub can_cancel: bool,
+    pub config_path_label: String,
+    pub saves_dir_label: String,
+    pub hovered: SetupHit,
+}
+
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct HudVertex {
@@ -1721,6 +1775,7 @@ impl HudRenderer {
         hud: Option<&HudState>,
         menu: Option<&MenuOverlayState>,
         loading: Option<&LoadingOverlayState>,
+        setup: Option<&SetupOverlayState>,
     ) {
         self.vertices.clear();
         self.indices.clear();
@@ -1738,9 +1793,11 @@ impl HudRenderer {
             inds: &mut self.indices,
         };
 
-        // Full-screen async loading overlay takes top priority, suppressing underlying menu/HUD.
+        // Overlay draw priority: loading > setup > menu > hud.
         if let Some(loading) = loading {
             draw_loading_overlay(&mut b, loading, sw, sh, s);
+        } else if let Some(setup) = setup {
+            draw_setup_overlay(&mut b, setup, sw, sh, s);
         } else if let Some(menu) = menu {
             draw_launcher_menu_localized(&mut b, menu, ui_locale, sw, sh, s);
         } else if let Some(hud) = hud {
@@ -5769,6 +5826,659 @@ fn draw_loading_overlay(
         &tip_trunc,
         tip_scale,
         srgb(165, 182, 204, 0.92),
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SetupLayout {
+    s: f32,
+    card: [f32; 4],
+    pad: f32,
+    inner_w: f32,
+    path_input: [f32; 4],
+    browse_btn: [f32; 4],
+    paste_btn: [f32; 4],
+    validate_btn: [f32; 4],
+    drop_hint_y: f32,
+    checks_top_y: f32,
+    checks_row_h: f32,
+    recent_top_y: f32,
+    recent_rects: [[f32; 4]; 4],
+    footer_div_y: f32,
+    cancel_btn: [f32; 4],
+    launch_btn: [f32; 4],
+}
+
+impl SetupLayout {
+    fn compute(sw: f32, sh: f32) -> Self {
+        let s = hud_ui_scale(sw, sh);
+        let card_w = (900.0 * s).min((sw - 36.0 * s).max(320.0 * s));
+        let card_h = (604.0 * s).min((sh - 32.0 * s).max(360.0 * s));
+        let cx = (sw - card_w) * 0.5;
+        let cy = (sh - card_h) * 0.5;
+        let pad = 26.0 * s;
+        let inner_w = (card_w - 2.0 * pad).max(120.0 * s);
+
+        let input_y = cy + 106.0 * s;
+        let input_h = 34.0 * s;
+        let btn_gap = 8.0 * s;
+        let browse_w = (122.0 * s).min(inner_w * 0.22);
+        let paste_w = (82.0 * s).min(inner_w * 0.15);
+        let check_w = (82.0 * s).min(inner_w * 0.15);
+        let input_w = (inner_w - browse_w - paste_w - check_w - btn_gap * 3.0).max(80.0 * s);
+        let x0 = cx + pad;
+        let path_input = [x0, input_y, input_w, input_h];
+        let browse_btn = [x0 + input_w + btn_gap, input_y, browse_w, input_h];
+        let paste_btn = [browse_btn[0] + browse_w + btn_gap, input_y, paste_w, input_h];
+        let validate_btn = [paste_btn[0] + paste_w + btn_gap, input_y, check_w, input_h];
+
+        let drop_hint_y = input_y + input_h + 10.0 * s;
+        let checks_top_y = drop_hint_y + 52.0 * s;
+        let checks_row_h = 31.0 * s;
+
+        let recent_top_y = checks_top_y + 5.0 * checks_row_h + 22.0 * s;
+        let recent_row_h = 24.0 * s;
+        let mut recent_rects = [[0.0; 4]; 4];
+        for (i, rect) in recent_rects.iter_mut().enumerate() {
+            *rect = [
+                x0,
+                recent_top_y + 20.0 * s + i as f32 * (recent_row_h + 4.0 * s),
+                inner_w,
+                recent_row_h,
+            ];
+        }
+
+        let btn_h = 36.0 * s;
+        let footer_y = cy + card_h - pad - btn_h;
+        let footer_div_y = footer_y - 14.0 * s;
+        let launch_w = (224.0 * s).min(inner_w * 0.44);
+        let cancel_w = (156.0 * s).min(inner_w * 0.30);
+        let launch_btn = [cx + card_w - pad - launch_w, footer_y, launch_w, btn_h];
+        let cancel_btn = [launch_btn[0] - cancel_w - 10.0 * s, footer_y, cancel_w, btn_h];
+
+        Self {
+            s,
+            card: [cx, cy, card_w, card_h],
+            pad,
+            inner_w,
+            path_input,
+            browse_btn,
+            paste_btn,
+            validate_btn,
+            drop_hint_y,
+            checks_top_y,
+            checks_row_h,
+            recent_top_y,
+            recent_rects,
+            footer_div_y,
+            cancel_btn,
+            launch_btn,
+        }
+    }
+}
+
+/// Tail-truncates a filesystem path so the right-most folder names remain visible in an input box.
+fn tail_truncate_path(b: &HudBatch<'_>, text: &str, scale: f32, max_w: f32) -> String {
+    if max_w <= 4.0 || text.is_empty() {
+        return String::new();
+    }
+    if b.text_width(text, scale) <= max_w {
+        return text.to_string();
+    }
+    let ellipsis = "...";
+    let ellipsis_w = b.text_width(ellipsis, scale);
+    let avail = (max_w - ellipsis_w).max(0.0);
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = chars.len();
+    while start > 0 {
+        let candidate: String = chars[start - 1..].iter().collect();
+        if b.text_width(&candidate, scale) > avail {
+            break;
+        }
+        start -= 1;
+    }
+    let suffix: String = chars[start..].iter().collect();
+    format!("{ellipsis}{suffix}")
+}
+
+/// Hit-tests mouse coordinates against interactive controls in [`SetupOverlayState`].
+#[must_use]
+pub fn setup_hit_test(
+    viewport: (u32, u32),
+    mouse_xy: (f32, f32),
+    setup: &SetupOverlayState,
+) -> SetupHit {
+    let sw = viewport.0.max(1) as f32;
+    let sh = viewport.1.max(1) as f32;
+    let (mx, my) = mouse_xy;
+    let lay = SetupLayout::compute(sw, sh);
+
+    if rect_contains(lay.browse_btn, mx, my) {
+        return SetupHit::BrowseButton;
+    }
+    if rect_contains(lay.paste_btn, mx, my) {
+        return SetupHit::PasteButton;
+    }
+    if rect_contains(lay.validate_btn, mx, my) {
+        return SetupHit::ValidateButton;
+    }
+    if rect_contains(lay.path_input, mx, my) {
+        return SetupHit::PathInput;
+    }
+    if rect_contains(lay.launch_btn, mx, my) {
+        return SetupHit::LaunchButton;
+    }
+    if rect_contains(lay.cancel_btn, mx, my) {
+        return SetupHit::CancelOrQuitButton;
+    }
+    let recent_count = setup.recent_paths.len().min(lay.recent_rects.len());
+    for (idx, rect) in lay.recent_rects.iter().take(recent_count).enumerate() {
+        if rect_contains(*rect, mx, my) {
+            return SetupHit::RecentRow(idx);
+        }
+    }
+    SetupHit::None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_setup_button(
+    b: &mut HudBatch<'_>,
+    rect: [f32; 4],
+    label: &str,
+    scale: f32,
+    s: f32,
+    bg: [f32; 4],
+    border: [f32; 4],
+    fg: [f32; 4],
+) {
+    b.rect(rect[0], rect[1], rect[2], rect[3], bg);
+    b.rect_outline(rect[0], rect[1], rect[2], rect[3], 1.2 * s, border);
+    let trunc = truncate_hud_text_to_width(label, scale, (rect[2] - 12.0 * s).max(12.0 * s));
+    let tw = b.text_width(&trunc, scale);
+    let ty = rect[1] + (rect[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(scale)) * 0.5;
+    b.text_bold(rect[0] + (rect[2] - tw) * 0.5, ty, &trunc, scale, fg);
+}
+
+/// Renders the interactive desktop Game-Folder Setup & Asset Validation overlay.
+fn draw_setup_overlay(
+    b: &mut HudBatch<'_>,
+    setup: &SetupOverlayState,
+    sw: f32,
+    sh: f32,
+    _s: f32,
+) {
+    let lay = SetupLayout::compute(sw, sh);
+    let s = lay.s;
+    let [cx, cy, card_w, card_h] = lay.card;
+    let pad = lay.pad;
+    let x0 = cx + pad;
+
+    // Full-screen motorsport backdrop & crimson/amber accent rails.
+    b.rect(0.0, 0.0, sw, sh, srgb(8, 12, 20, 0.99));
+    b.rect(0.0, 0.0, sw, 5.0 * s, srgb(224, 48, 34, 0.98));
+    b.rect(0.0, sh - 3.0 * s, sw, 3.0 * s, srgb(245, 166, 35, 0.58));
+
+    // Main setup card (amber border glow when dragging a folder over the window).
+    b.rect(cx, cy, card_w, card_h, srgb(14, 20, 32, 0.97));
+    b.rect(cx, cy, 5.0 * s, card_h, srgb(228, 52, 36, 0.98));
+    let card_border = if setup.drag_hover_path.is_some() {
+        srgb(248, 186, 48, 0.96)
+    } else {
+        srgb(255, 255, 255, 0.16)
+    };
+    b.rect_outline(
+        cx,
+        cy,
+        card_w,
+        card_h,
+        if setup.drag_hover_path.is_some() {
+            2.4 * s
+        } else {
+            1.5 * s
+        },
+        card_border,
+    );
+
+    // Header badge + title + subtitle.
+    let badge_scale = 1.15 * s;
+    let badge_txt = if setup.can_cancel {
+        "CHANGE GAME FOLDER"
+    } else {
+        "FIRST-TIME SETUP"
+    };
+    let badge_w = b.text_width(badge_txt, badge_scale) + 16.0 * s;
+    let badge_h = 21.0 * s;
+    b.rect(x0, cy + 18.0 * s, badge_w, badge_h, srgb(224, 52, 36, 0.96));
+    b.text_bold(
+        x0 + 8.0 * s,
+        cy + 18.0 * s + (badge_h - HUD_FONT_CAP_UNIT * hud_effective_text_scale(badge_scale)) * 0.5,
+        badge_txt,
+        badge_scale,
+        srgb(255, 255, 255, 1.0),
+    );
+
+    let title_scale = 2.25 * s;
+    let title = truncate_hud_text_to_width(
+        "RALLYSIMFANS RBR — GAME FOLDER",
+        title_scale,
+        lay.inner_w,
+    );
+    b.text_shadow_bold(
+        x0,
+        cy + 46.0 * s,
+        &title,
+        title_scale,
+        srgb(250, 252, 255, 1.0),
+    );
+
+    let sub_scale = 1.12 * s;
+    let sub_txt = if let Some(drop_p) = &setup.drag_hover_path {
+        format!("DROP FOLDER TO VALIDATE: {drop_p}")
+    } else {
+        "Select, drag-and-drop, or paste your RallySimFans / Richard Burns Rally directory."
+            .to_string()
+    };
+    let sub_trunc = truncate_hud_text_to_width(&sub_txt, sub_scale, lay.inner_w);
+    let sub_color = if setup.drag_hover_path.is_some() {
+        srgb(255, 218, 96, 1.0)
+    } else {
+        srgb(156, 178, 206, 0.94)
+    };
+    b.text(x0, cy + 80.0 * s, &sub_trunc, sub_scale, sub_color);
+
+    // Path input box + [BROWSE...] [PASTE] [CHECK] buttons.
+    let [ix, iy, iw, ih] = lay.path_input;
+    let input_bg = if setup.drag_hover_path.is_some() {
+        srgb(42, 34, 14, 0.96)
+    } else {
+        srgb(8, 12, 20, 0.96)
+    };
+    let input_border = if setup.drag_hover_path.is_some() {
+        srgb(248, 186, 48, 0.98)
+    } else if setup.path_focused || setup.hovered == SetupHit::PathInput {
+        srgb(96, 186, 255, 0.92)
+    } else {
+        srgb(255, 255, 255, 0.24)
+    };
+    b.rect(ix, iy, iw, ih, input_bg);
+    b.rect_outline(ix, iy, iw, ih, 1.4 * s, input_border);
+
+    let path_scale = 1.24 * s;
+    let text_pad = 10.0 * s;
+    let text_y = iy + (ih - HUD_FONT_CAP_UNIT * hud_effective_text_scale(path_scale)) * 0.5;
+    if setup.path_input.is_empty() {
+        let ph = truncate_hud_text_to_width(
+            "Type, paste (Cmd/Ctrl+V), or drop RBR folder path here...",
+            path_scale,
+            (iw - 2.0 * text_pad).max(16.0 * s),
+        );
+        b.text(ix + text_pad, text_y, &ph, path_scale, srgb(112, 128, 150, 0.85));
+    } else {
+        let shown = tail_truncate_path(b, &setup.path_input, path_scale, (iw - 2.0 * text_pad - 6.0 * s).max(16.0 * s));
+        b.text(ix + text_pad, text_y, &shown, path_scale, srgb(244, 248, 255, 0.98));
+        if setup.path_focused {
+            let caret_x = (ix + text_pad + b.text_width(&shown, path_scale) + 2.0 * s)
+                .min(ix + iw - 6.0 * s);
+            b.rect(caret_x, iy + 6.0 * s, 2.0 * s, ih - 12.0 * s, srgb(255, 212, 92, 0.96));
+        }
+    }
+
+    let btn_scale = 1.12 * s;
+    let browse_lbl = if setup.picker_busy {
+        "OPENING..."
+    } else {
+        "BROWSE..."
+    };
+    let browse_hot = setup.hovered == SetupHit::BrowseButton;
+    draw_setup_button(
+        b,
+        lay.browse_btn,
+        browse_lbl,
+        btn_scale,
+        s,
+        if setup.picker_busy {
+            srgb(52, 42, 18, 0.94)
+        } else if browse_hot {
+            srgb(42, 82, 134, 0.98)
+        } else {
+            srgb(26, 52, 88, 0.96)
+        },
+        if browse_hot {
+            srgb(122, 206, 255, 0.96)
+        } else {
+            srgb(84, 158, 232, 0.72)
+        },
+        srgb(245, 250, 255, 1.0),
+    );
+    let paste_hot = setup.hovered == SetupHit::PasteButton;
+    draw_setup_button(
+        b,
+        lay.paste_btn,
+        "PASTE",
+        btn_scale,
+        s,
+        if paste_hot {
+            srgb(40, 52, 74, 0.96)
+        } else {
+            srgb(22, 30, 46, 0.94)
+        },
+        if paste_hot {
+            srgb(255, 255, 255, 0.45)
+        } else {
+            srgb(255, 255, 255, 0.22)
+        },
+        srgb(226, 236, 250, 0.96),
+    );
+    let check_hot = setup.hovered == SetupHit::ValidateButton;
+    draw_setup_button(
+        b,
+        lay.validate_btn,
+        "CHECK",
+        btn_scale,
+        s,
+        if check_hot {
+            srgb(40, 52, 74, 0.96)
+        } else {
+            srgb(22, 30, 46, 0.94)
+        },
+        if check_hot {
+            srgb(255, 255, 255, 0.45)
+        } else {
+            srgb(255, 255, 255, 0.22)
+        },
+        srgb(226, 236, 250, 0.96),
+    );
+
+    // Status / auto-unwrap summary banner row below input.
+    let banner_h = 24.0 * s;
+    let (banner_bg, banner_border, banner_fg, banner_text) =
+        if let Some(msg) = &setup.status_message {
+            let (bg, bd, fg) = match setup.status_tone {
+                MenuTone::Good => (
+                    srgb(20, 54, 34, 0.94),
+                    srgb(74, 218, 118, 0.75),
+                    srgb(178, 250, 198, 0.98),
+                ),
+                MenuTone::Warning => (
+                    srgb(56, 42, 16, 0.94),
+                    srgb(248, 186, 48, 0.80),
+                    srgb(255, 232, 148, 1.0),
+                ),
+                MenuTone::Danger => (
+                    srgb(58, 20, 24, 0.94),
+                    srgb(236, 78, 66, 0.85),
+                    srgb(255, 198, 192, 0.98),
+                ),
+                MenuTone::Normal | MenuTone::Heading | MenuTone::Accent | MenuTone::Muted => (
+                    srgb(20, 34, 54, 0.94),
+                    srgb(92, 178, 245, 0.55),
+                    srgb(176, 222, 255, 0.98),
+                ),
+            };
+            (bg, bd, fg, msg.clone())
+        } else if let Some(note) = &setup.auto_unwrapped_note {
+            (
+                srgb(20, 44, 62, 0.94),
+                srgb(92, 178, 245, 0.65),
+                srgb(174, 224, 255, 0.98),
+                note.clone(),
+            )
+        } else if setup.is_valid {
+            (
+                srgb(20, 54, 34, 0.94),
+                srgb(74, 218, 118, 0.75),
+                srgb(178, 250, 198, 0.98),
+                setup.summary.clone(),
+            )
+        } else {
+            (
+                srgb(42, 24, 26, 0.92),
+                srgb(220, 92, 74, 0.65),
+                srgb(255, 204, 196, 0.96),
+                setup.summary.clone(),
+            )
+        };
+    b.rect(x0, lay.drop_hint_y, lay.inner_w, banner_h, banner_bg);
+    b.rect_outline(x0, lay.drop_hint_y, lay.inner_w, banner_h, 1.0 * s, banner_border);
+    let banner_scale = 1.06 * s;
+    let banner_trunc = truncate_hud_text_to_width(
+        &banner_text,
+        banner_scale,
+        (lay.inner_w - 16.0 * s).max(16.0 * s),
+    );
+    b.text_bold(
+        x0 + 8.0 * s,
+        lay.drop_hint_y
+            + (banner_h - HUD_FONT_CAP_UNIT * hud_effective_text_scale(banner_scale)) * 0.5,
+        &banner_trunc,
+        banner_scale,
+        banner_fg,
+    );
+
+    // 2-column deterministic Asset Validation Checklist (up to 10 rows).
+    let sec_scale = 1.02 * s;
+    b.text_bold(
+        x0,
+        lay.checks_top_y - 16.0 * s,
+        "ASSET VALIDATION CHECKLIST",
+        sec_scale,
+        srgb(154, 178, 208, 0.92),
+    );
+    if let Some(res) = &setup.resolved_root {
+        let res_txt = format!("RESOLVED: {res}");
+        let res_trunc = tail_truncate_path(b, &res_txt, sec_scale, lay.inner_w * 0.62);
+        let rw = b.text_width(&res_trunc, sec_scale);
+        b.text(
+            x0 + lay.inner_w - rw,
+            lay.checks_top_y - 16.0 * s,
+            &res_trunc,
+            sec_scale,
+            srgb(138, 198, 246, 0.88),
+        );
+    }
+
+    let col_gap = 12.0 * s;
+    let col_w = (lay.inner_w - col_gap) * 0.5;
+    let row_gap = 4.0 * s;
+    let pill_w = 54.0 * s;
+    let pill_h = 18.0 * s;
+    let lbl_scale = 1.02 * s;
+    let det_scale = 0.96 * s;
+    for (idx, row) in setup.checks.iter().take(10).enumerate() {
+        let col = idx / 5;
+        let r = idx % 5;
+        let rx = x0 + col as f32 * (col_w + col_gap);
+        let ry = lay.checks_top_y + r as f32 * lay.checks_row_h;
+        let rh = lay.checks_row_h - row_gap;
+        let (pill_txt, pbg, pbd, pfg) = match row.status {
+            SetupCheckStatus::Ok => (
+                "OK",
+                srgb(24, 70, 42, 0.96),
+                srgb(74, 218, 118, 0.88),
+                srgb(180, 252, 200, 1.0),
+            ),
+            SetupCheckStatus::Warn => (
+                "WARN",
+                srgb(60, 46, 16, 0.96),
+                srgb(248, 186, 48, 0.88),
+                srgb(255, 232, 150, 1.0),
+            ),
+            SetupCheckStatus::Missing => (
+                "MISS",
+                srgb(68, 22, 26, 0.96),
+                srgb(238, 76, 66, 0.92),
+                srgb(255, 198, 192, 1.0),
+            ),
+        };
+        b.rect(rx, ry, col_w, rh, srgb(18, 26, 40, 0.90));
+        b.rect_outline(rx, ry, col_w, rh, 1.0 * s, srgb(255, 255, 255, 0.10));
+
+        let px = rx + 6.0 * s;
+        let py = ry + (rh - pill_h) * 0.5;
+        b.rect(px, py, pill_w, pill_h, pbg);
+        b.rect_outline(px, py, pill_w, pill_h, 1.0 * s, pbd);
+        let ptw = b.text_width(pill_txt, 0.96 * s);
+        b.text_bold(
+            px + (pill_w - ptw) * 0.5,
+            py + (pill_h - HUD_FONT_CAP_UNIT * hud_effective_text_scale(0.96 * s)) * 0.5,
+            pill_txt,
+            0.96 * s,
+            pfg,
+        );
+
+        let text_x = px + pill_w + 8.0 * s;
+        let text_avail = (col_w - pill_w - 20.0 * s).max(20.0 * s);
+        let head = if row.required {
+            format!("{} *", row.label)
+        } else {
+            row.label.clone()
+        };
+        let head_trunc = truncate_hud_text_to_width(&head, lbl_scale, text_avail * 0.42);
+        let hw = b.text_width(&head_trunc, lbl_scale);
+        let mid_y = ry + (rh - HUD_FONT_CAP_UNIT * hud_effective_text_scale(lbl_scale)) * 0.5;
+        b.text_bold(text_x, mid_y, &head_trunc, lbl_scale, srgb(236, 244, 255, 0.98));
+
+        let det_x = text_x + hw + 8.0 * s;
+        let det_avail = (rx + col_w - det_x - 6.0 * s).max(16.0 * s);
+        let det_trunc = truncate_hud_text_to_width(&row.detail, det_scale, det_avail);
+        b.text(det_x, mid_y + 0.5 * s, &det_trunc, det_scale, srgb(166, 184, 208, 0.92));
+    }
+
+    // Recent installations section (up to 4 clickable rows).
+    b.text_bold(
+        x0,
+        lay.recent_top_y,
+        "RECENT FOLDERS",
+        sec_scale,
+        srgb(154, 178, 208, 0.92),
+    );
+    if setup.recent_paths.is_empty() {
+        b.text(
+            x0,
+            lay.recent_top_y + 22.0 * s,
+            "No saved installations yet — pick or drop a folder above.",
+            1.02 * s,
+            srgb(120, 138, 162, 0.86),
+        );
+    } else {
+        for (idx, path) in setup
+            .recent_paths
+            .iter()
+            .take(lay.recent_rects.len())
+            .enumerate()
+        {
+            let rect = lay.recent_rects[idx];
+            let hot = setup.hovered == SetupHit::RecentRow(idx);
+            b.rect(
+                rect[0],
+                rect[1],
+                rect[2],
+                rect[3],
+                if hot {
+                    srgb(30, 48, 76, 0.96)
+                } else {
+                    srgb(18, 26, 40, 0.84)
+                },
+            );
+            b.rect_outline(
+                rect[0],
+                rect[1],
+                rect[2],
+                rect[3],
+                1.0 * s,
+                if hot {
+                    srgb(96, 186, 255, 0.78)
+                } else {
+                    srgb(255, 255, 255, 0.10)
+                },
+            );
+            let r_scale = 1.02 * s;
+            let shown = tail_truncate_path(b, path, r_scale, (rect[2] - 20.0 * s).max(20.0 * s));
+            b.text(
+                rect[0] + 10.0 * s,
+                rect[1] + (rect[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(r_scale)) * 0.5,
+                &shown,
+                r_scale,
+                if hot {
+                    srgb(245, 250, 255, 1.0)
+                } else {
+                    srgb(190, 208, 232, 0.94)
+                },
+            );
+        }
+    }
+
+    // Footer divider, config/saves location info (left), and [CANCEL/QUIT] + [CONTINUE] buttons.
+    b.rect(x0, lay.footer_div_y, lay.inner_w, 1.0 * s, srgb(255, 255, 255, 0.12));
+
+    let info_max_w = (lay.cancel_btn[0] - x0 - 14.0 * s).max(24.0 * s);
+    let info_scale = 0.92 * s;
+    let cfg_line = tail_truncate_path(
+        b,
+        &format!("CONFIG: {}", setup.config_path_label),
+        info_scale,
+        info_max_w,
+    );
+    let saves_line = tail_truncate_path(
+        b,
+        &format!("SAVES:  {}", setup.saves_dir_label),
+        info_scale,
+        info_max_w,
+    );
+    b.text(x0, lay.cancel_btn[1] + 4.0 * s, &cfg_line, info_scale, srgb(142, 162, 188, 0.88));
+    b.text(x0, lay.cancel_btn[1] + 20.0 * s, &saves_line, info_scale, srgb(142, 162, 188, 0.88));
+
+    let cancel_lbl = if setup.can_cancel {
+        "[ESC] CANCEL"
+    } else {
+        "[ESC] QUIT"
+    };
+    let cancel_hot = setup.hovered == SetupHit::CancelOrQuitButton;
+    draw_setup_button(
+        b,
+        lay.cancel_btn,
+        cancel_lbl,
+        1.14 * s,
+        s,
+        if cancel_hot {
+            srgb(68, 30, 34, 0.96)
+        } else {
+            srgb(42, 22, 26, 0.94)
+        },
+        if cancel_hot {
+            srgb(245, 96, 84, 0.95)
+        } else {
+            srgb(220, 72, 62, 0.72)
+        },
+        srgb(255, 206, 200, 0.98),
+    );
+
+    let launch_hot = setup.hovered == SetupHit::LaunchButton && setup.is_valid;
+    draw_setup_button(
+        b,
+        lay.launch_btn,
+        "[ENTER] SAVE & LAUNCH",
+        1.16 * s,
+        s,
+        if !setup.is_valid {
+            srgb(24, 30, 40, 0.86)
+        } else if launch_hot {
+            srgb(38, 122, 66, 0.98)
+        } else {
+            srgb(26, 92, 50, 0.96)
+        },
+        if !setup.is_valid {
+            srgb(255, 255, 255, 0.14)
+        } else if launch_hot {
+            srgb(112, 242, 152, 0.98)
+        } else {
+            srgb(74, 218, 118, 0.84)
+        },
+        if setup.is_valid {
+            srgb(238, 255, 244, 1.0)
+        } else {
+            srgb(122, 136, 154, 0.75)
+        },
     );
 }
 
@@ -10248,5 +10958,88 @@ mod tests {
         };
         draw_telemetry_graph_panel(&mut batch, &nan_telem, [18.0, 118.0, 286.0, 204.0], 1.0);
         assert!(verts.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
+    }
+
+    #[test]
+    fn setup_overlay_hit_test_and_headless_gpu_render() {
+        use super::{
+            SetupCheckRow, SetupCheckStatus, SetupHit, SetupLayout, SetupOverlayState,
+            setup_hit_test,
+        };
+        let setup = SetupOverlayState {
+            path_input: "/Volumes/Extreme/rbr fast/out/rbr_game".to_string(),
+            cursor_char_idx: 38,
+            path_focused: true,
+            resolved_root: Some("/Volumes/Extreme/rbr fast/out/rbr_game".to_string()),
+            auto_unwrapped_note: None,
+            is_valid: true,
+            summary: "Ready: 100 stages & 85 cars".to_string(),
+            checks: vec![
+                SetupCheckRow {
+                    label: "FOLDER".to_string(),
+                    detail: "Directory readable".to_string(),
+                    status: SetupCheckStatus::Ok,
+                    required: true,
+                },
+                SetupCheckRow {
+                    label: "STAGES".to_string(),
+                    detail: "80 classic, 20 BTB".to_string(),
+                    status: SetupCheckStatus::Ok,
+                    required: true,
+                },
+                SetupCheckRow {
+                    label: "NGP 7.5".to_string(),
+                    detail: "Optional".to_string(),
+                    status: SetupCheckStatus::Warn,
+                    required: false,
+                },
+                SetupCheckRow {
+                    label: "PHYSICS".to_string(),
+                    detail: "Missing".to_string(),
+                    status: SetupCheckStatus::Missing,
+                    required: true,
+                },
+            ],
+            recent_paths: vec![
+                "/Users/rally/RSF_RBR".to_string(),
+                "/Volumes/SSD/RBR".to_string(),
+            ],
+            picker_busy: false,
+            drag_hover_path: None,
+            status_message: None,
+            status_tone: MenuTone::Accent,
+            can_cancel: true,
+            config_path_label: "~/Library/Application Support/RSF-RBR/app_config.ini".to_string(),
+            saves_dir_label: "~/Library/Application Support/RSF-RBR/saves".to_string(),
+            hovered: SetupHit::None,
+        };
+
+        let center = |r: [f32; 4]| (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        for (vw, vh) in [(1280u32, 720u32), (800, 600)] {
+            let lay = SetupLayout::compute(vw as f32, vh as f32);
+            assert_eq!(setup_hit_test((vw, vh), center(lay.path_input), &setup), SetupHit::PathInput);
+            assert_eq!(setup_hit_test((vw, vh), center(lay.browse_btn), &setup), SetupHit::BrowseButton);
+            assert_eq!(setup_hit_test((vw, vh), center(lay.paste_btn), &setup), SetupHit::PasteButton);
+            assert_eq!(setup_hit_test((vw, vh), center(lay.validate_btn), &setup), SetupHit::ValidateButton);
+            assert_eq!(setup_hit_test((vw, vh), center(lay.recent_rects[0]), &setup), SetupHit::RecentRow(0));
+            assert_eq!(setup_hit_test((vw, vh), center(lay.recent_rects[1]), &setup), SetupHit::RecentRow(1));
+            assert_eq!(setup_hit_test((vw, vh), center(lay.recent_rects[2]), &setup), SetupHit::None);
+            assert_eq!(setup_hit_test((vw, vh), center(lay.launch_btn), &setup), SetupHit::LaunchButton);
+            assert_eq!(setup_hit_test((vw, vh), center(lay.cancel_btn), &setup), SetupHit::CancelOrQuitButton);
+            assert_eq!(setup_hit_test((vw, vh), (2.0, 2.0), &setup), SetupHit::None);
+        }
+
+        // Headless GPU render on empty SceneData (`game_root: None`) must succeed with 0 extra pipelines.
+        let scene = crate::SceneData::new();
+        let mut renderer = crate::Renderer::new_headless(&scene).expect("headless renderer");
+        let base_pipelines = renderer.pipelines_compiled();
+        renderer.set_setup(Some(setup));
+        let cam = crate::Camera::from_preset(crate::CameraPreset::Start, scene.start_pose);
+        let rgba = renderer
+            .render_to_rgba8(640, 360, &cam)
+            .expect("render setup overlay");
+        assert_eq!(rgba.len(), 640 * 360 * 4);
+        assert!(renderer.last_hud_quad_count() > 20, "expected rich setup overlay quads");
+        assert_eq!(renderer.pipelines_compiled(), base_pipelines);
     }
 }

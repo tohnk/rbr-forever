@@ -1,10 +1,19 @@
+#![cfg_attr(
+    all(
+        target_os = "windows",
+        not(debug_assertions),
+        feature = "gui-subsystem"
+    ),
+    windows_subsystem = "windows"
+)]
+
 //! Interactive native `wgpu` stage & car viewer + NGP 7.5 driving simulator + BTB/RX stages,
 //! rally stage loop, co-driver pacenotes, native `cpal` audio, 2D GPU HUD, replay recorder/player,
 //! translucent ghost car, personal-best records, native Stage & Car Launcher UI, gamepad/wheel
 //! input, and NGP 7.5 UDP telemetry.
 //!
 //! Usage:
-//!   rbr-viewer <game_root> [--menu] [--stage <classic_or_btb>] [--car <sgc_or_folder>]
+//!   rbr-viewer [game_root] [--choose-folder] [--menu] [--stage <classic_or_btb>] [--car <sgc_or_folder>]
 //!              [--physics <pack_or_dir>] [--tyre tarmac|gravel|snow] [--condition dry|damp|wet]
 //!              [--camera start|chase|overview|car] [--drive] [--free-cam]
 //!              [--drive-test <seconds>] [--record-replay <path>] [--replay <path>] [--ghost <path>]
@@ -12,6 +21,8 @@
 //!              [--telemetry-udp <addr:port>] [--list-inputs]
 //!              [--width 1280] [--height 720] [--screenshot out/renders/shot.png]
 
+mod app_config;
+mod folder_picker;
 mod input;
 mod menu;
 
@@ -74,21 +85,26 @@ use rbr_render::{
     PaceNoteEditorHit, PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay,
     PostStageResultsOverlay, REPLAY_SPEED_STEPS, RenderError, Renderer, RendererConfig,
     ReplayCameraPill, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
-    ReplayTheaterOverlay, SceneData, StageLoadOptions, StartClockDisplayState,
-    TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay, TelemetryGraphSample, TurntableCarKey,
-    TurntablePose, TyreKind, VehicleLightState, WheelEffectInput, WindscreenOverlayInput,
-    adapter_supports_hdr_msaa_4x, global_asset_cache, load_car_into_scene_with_cache,
-    load_stage_with_cache, menu_hit_test, pacenote_editor_hit_test, pause_menu_hit_test,
-    replay_theater_hit_test, replay_theater_scrub_fraction, save_png,
-    spawn_stage_start_marshals_with_cache,
+    ReplayTheaterOverlay, SceneData, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
+    StageLoadOptions, StartClockDisplayState, TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay,
+    TelemetryGraphSample, TurntableCarKey, TurntablePose, TyreKind, VehicleLightState,
+    WheelEffectInput, WindscreenOverlayInput, adapter_supports_hdr_msaa_4x, global_asset_cache,
+    load_car_into_scene_with_cache, load_stage_with_cache, menu_hit_test, pacenote_editor_hit_test,
+    pause_menu_hit_test, replay_theater_hit_test, replay_theater_scrub_fraction, save_png,
+    setup_hit_test, spawn_stage_start_marshals_with_cache,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::app_config::{
+    AppConfig, GameRootValidation, StartupCliInput, StartupEnv, StartupOutcome, ValidationStatus,
+    resolve_startup_paths, validate_game_root,
+};
+use crate::folder_picker::{FolderPickerOutcome, read_clipboard_text, spawn_folder_picker};
 use crate::input::{InputManager, short_key_label};
 use crate::menu::{
     ActiveRunMode, LaunchSetupOverride, LauncherMenu, MenuCommand, resolve_stage_base,
@@ -96,10 +112,10 @@ use crate::menu::{
 };
 #[cfg(test)]
 use crate::menu::{
-    CONTROL_KEYBIND_ROW_START, CONTROL_ROW_FIDELITY_MODE, CONTROL_ROW_HUD_DASH,
-    CONTROL_ROW_HUD_MIRROR, CONTROL_ROW_HUD_PACENOTES, CONTROL_ROW_HUD_PRESET,
-    CONTROL_ROW_HUD_SCALE, CONTROL_ROW_HUD_STATUS, CONTROL_ROW_HUD_TELEMETRY,
-    CONTROL_ROW_HUD_TIMER, CONTROL_ROW_LANGUAGE, CONTROLS_ROW_COUNT,
+    CONTROL_KEYBIND_ROW_START, CONTROL_ROW_FIDELITY_MODE, CONTROL_ROW_GAME_ROOT,
+    CONTROL_ROW_HUD_DASH, CONTROL_ROW_HUD_MIRROR, CONTROL_ROW_HUD_PACENOTES,
+    CONTROL_ROW_HUD_PRESET, CONTROL_ROW_HUD_SCALE, CONTROL_ROW_HUD_STATUS,
+    CONTROL_ROW_HUD_TELEMETRY, CONTROL_ROW_HUD_TIMER, CONTROL_ROW_LANGUAGE, CONTROLS_ROW_COUNT,
 };
 
 const PAUSE_IDX_RESUME: usize = 0;
@@ -129,6 +145,7 @@ const PAUSE_MENU_ITEMS: [&str; 10] = [
 #[derive(Clone)]
 struct CliArgs {
     game_root: PathBuf,
+    game_root_explicit: bool,
     stage: Option<String>,
     car: Option<String>,
     physics: Option<String>,
@@ -151,6 +168,9 @@ struct CliArgs {
     ghost_path: Option<PathBuf>,
     verify_determinism: bool,
     saves_dir: PathBuf,
+    saves_dir_explicit: bool,
+    choose_folder: bool,
+    show_help: bool,
     no_audio: bool,
     no_hud: bool,
     no_countdown: bool,
@@ -163,25 +183,11 @@ struct CliArgs {
     screenshot: Option<PathBuf>,
 }
 
-fn parse_args() -> Result<CliArgs, String> {
-    parse_args_from(std::env::args().skip(1))
-}
-
-fn parse_args_from<I, S>(iter: I) -> Result<CliArgs, String>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
-    let mut args = iter.into_iter().map(Into::into);
-    let Some(first) = args.next() else {
-        return Err(usage());
-    };
-    if first == "-h" || first == "--help" {
-        return Err(usage());
-    }
-    if first == "--list-inputs" {
-        return Ok(CliArgs {
+impl CliArgs {
+    fn desktop_defaults() -> Self {
+        Self {
             game_root: PathBuf::new(),
+            game_root_explicit: false,
             stage: None,
             car: None,
             physics: None,
@@ -196,7 +202,7 @@ where
             tv_cam: false,
             drive: false,
             free_cam: false,
-            open_menu: false,
+            open_menu: true,
             menu_tab: None,
             drive_test_secs: None,
             record_replay: None,
@@ -204,26 +210,68 @@ where
             ghost_path: None,
             verify_determinism: false,
             saves_dir: PathBuf::from("out/saves"),
-            no_audio: true,
-            no_hud: true,
-            no_countdown: true,
+            saves_dir_explicit: false,
+            choose_folder: false,
+            show_help: false,
+            no_audio: false,
+            no_hud: false,
+            no_countdown: false,
             telemetry_udp: None,
-            list_inputs: true,
+            list_inputs: false,
             width: 1280,
             height: 720,
             msaa_samples: 4,
             bloom_enabled: true,
             screenshot: None,
-        });
+        }
     }
-    if first.starts_with('-') {
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I, S>(iter: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    // Strip macOS LaunchServices process serial number (`-psn_0_...`) passed by Finder on launch.
+    let mut args = iter
+        .into_iter()
+        .map(Into::into)
+        .filter(|a| !a.starts_with("-psn_"));
+    let Some(first) = args.next() else {
+        // Zero-arg desktop launch: resolve `game_root` from env/config/adjacent or open Setup UI.
+        return Ok(CliArgs::desktop_defaults());
+    };
+    if first == "-h" || first == "--help" {
+        let mut cli = CliArgs::desktop_defaults();
+        cli.open_menu = false;
+        cli.show_help = true;
+        return Ok(cli);
+    }
+    if first == "--list-inputs" {
+        let mut cli = CliArgs::desktop_defaults();
+        cli.open_menu = false;
+        cli.no_audio = true;
+        cli.no_hud = true;
+        cli.no_countdown = true;
+        cli.list_inputs = true;
+        return Ok(cli);
+    }
+
+    let (game_root, game_root_explicit, mut choose_folder) = if first == "--choose-folder" {
+        (PathBuf::new(), false, true)
+    } else if first.starts_with('-') {
         return Err(format!(
             "missing required <game_root> before flag '{first}'\n\n{}",
             usage()
         ));
-    }
+    } else {
+        (PathBuf::from(first), true, false)
+    };
 
-    let game_root = PathBuf::from(first);
     let mut stage = None;
     let mut car = None;
     let mut physics = None;
@@ -237,7 +285,7 @@ where
     let mut tv_cam = false;
     let mut drive = false;
     let mut free_cam = false;
-    let mut open_menu = false;
+    let mut open_menu = choose_folder;
     let mut menu_tab = None;
     let mut drive_test_secs = None;
     let mut record_replay = None;
@@ -245,6 +293,7 @@ where
     let mut ghost_path = None;
     let mut verify_determinism = false;
     let mut saves_dir = PathBuf::from("out/saves");
+    let mut saves_dir_explicit = false;
     let mut no_audio = false;
     let mut no_hud = false;
     let mut no_countdown = false;
@@ -258,6 +307,10 @@ where
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            "--choose-folder" => {
+                choose_folder = true;
+                open_menu = true;
+            }
             "--stage" => stage = Some(args.next().ok_or("--stage requires a value")?),
             "--car" => car = Some(args.next().ok_or("--car requires a value")?),
             "--physics" => physics = Some(args.next().ok_or("--physics requires a value")?),
@@ -325,6 +378,7 @@ where
             "--verify-determinism" => verify_determinism = true,
             "--saves" => {
                 saves_dir = PathBuf::from(args.next().ok_or("--saves requires a directory")?);
+                saves_dir_explicit = true;
             }
             "--telemetry-udp" => {
                 let v = args
@@ -386,7 +440,12 @@ where
                     args.next().ok_or("--screenshot requires a path")?,
                 ));
             }
-            "-h" | "--help" => return Err(usage()),
+            "-h" | "--help" => {
+                let mut cli = CliArgs::desktop_defaults();
+                cli.open_menu = false;
+                cli.show_help = true;
+                return Ok(cli);
+            }
             other => return Err(format!("unrecognized argument '{other}'\n\n{}", usage())),
         }
     }
@@ -398,6 +457,7 @@ where
 
     let cli = CliArgs {
         game_root,
+        game_root_explicit,
         stage,
         car,
         physics,
@@ -420,6 +480,9 @@ where
         ghost_path,
         verify_determinism,
         saves_dir,
+        saves_dir_explicit,
+        choose_folder,
+        show_help: false,
         no_audio,
         no_hud,
         no_countdown,
@@ -453,15 +516,16 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "Usage: rbr-viewer <game_root> [--menu] [--menu-tab stage|rally|school|garage|controls|replays] \
+    "Usage: rbr-viewer [game_root] [--choose-folder] [--menu] [--menu-tab stage|rally|school|garage|controls|replays] \
      [--stage Maps/track-10_O | Bareyo] [--car Cars/124_Abarth_RGT/124_Abarth_RGT.sgc] \
      [--physics <pack_or_dir>] [--setup <setup.lsp>] [--tyre tarmac|gravel|snow] \
      [--condition dry|damp|wet] [--weather clear|cloudy|overcast|fog|heavyfog|rain|heavyrain|snow|heavysnow] \
      [--dusk | --night] [--camera start|chase|overview|car] [--tv-cam] [--drive] [--free-cam] [--drive-test <seconds>] \
      [--record-replay out/saves/run.rbrrpl (or run.rpl with --drive-test)] [--replay <run.rbrrpl|ghost.gho|demo1.rpl>] \
-     [--verify-determinism] [--ghost <pb.rbrrpl|ghost.gho>] [--saves out/saves] \
+     [--verify-determinism] [--ghost <pb.rbrrpl|ghost.gho>] [--saves <dir>] \
      [--no-audio] [--no-hud] [--no-countdown] [--telemetry-udp 127.0.0.1:6776] [--list-inputs] \
-     [--width 1280] [--height 720] [--msaa 4|1] [--no-bloom] [--screenshot out/renders/shot.png]"
+     [--width 1280] [--height 720] [--msaa 4|1] [--no-bloom] [--screenshot out/renders/shot.png] \
+     (Omit [game_root] to launch directly into saved folder or GUI Game-Folder Setup)"
         .to_string()
 }
 
@@ -1185,6 +1249,11 @@ struct WarmVfsCache {
 }
 
 impl WarmVfsCache {
+    fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
     fn get_or_open(
         &self,
         game_root: &Path,
@@ -3722,7 +3791,7 @@ fn save_explicit_interactive_replay(explicit: &Path, rec: &ReplayRecording) -> R
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = match parse_args() {
+    let mut cli = match parse_args() {
         Ok(c) => c,
         Err(msg) => {
             eprintln!("{msg}");
@@ -3730,10 +3799,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    if cli.show_help {
+        println!("{}", usage());
+        return Ok(());
+    }
+
     if cli.list_inputs {
         let mgr = InputManager::new(true);
         mgr.print_connected_devices();
         return Ok(());
+    }
+
+    let startup = resolve_startup_paths(
+        &StartupCliInput {
+            game_root: cli.game_root.clone(),
+            game_root_explicit: cli.game_root_explicit,
+            saves_dir: cli.saves_dir.clone(),
+            saves_dir_explicit: cli.saves_dir_explicit,
+            choose_folder: cli.choose_folder,
+        },
+        &StartupEnv::from_process(),
+    );
+    cli.saves_dir = startup.saves_dir.clone();
+
+    match startup.outcome {
+        StartupOutcome::LaunchDirect(resolved_root) => {
+            cli.game_root = resolved_root;
+        }
+        StartupOutcome::OpenSetup { prefill, notice } => {
+            cli.game_root = PathBuf::new();
+            let setup_session = SetupOverlaySession::new(prefill, notice, false);
+            if let Some(out_path) = &cli.screenshot {
+                let empty_scene = SceneData::new();
+                let mut renderer = Renderer::new_headless_with_config(
+                    &empty_scene,
+                    RendererConfig {
+                        msaa_samples: cli.msaa_samples,
+                        bloom_enabled: cli.bloom_enabled,
+                        ..RendererConfig::default()
+                    },
+                )?;
+                renderer.set_setup(Some(setup_session.to_overlay_state(
+                    &startup.config_path,
+                    &cli.saves_dir,
+                    &startup.config.recent_paths,
+                )));
+                let cam = Camera::from_preset(cli.camera, empty_scene.start_pose);
+                let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
+                save_png(out_path, cli.width, cli.height, &rgba)?;
+                eprintln!("Saved setup screen screenshot {}", out_path.display());
+                return Ok(());
+            }
+            let menu = LauncherMenu::empty_unconfigured(cli.saves_dir.clone());
+            let initial_scene = SceneData::new();
+            let initial_cam = Camera::from_preset(cli.camera, initial_scene.start_pose);
+            return run_window_app(
+                cli,
+                initial_scene,
+                None,
+                None,
+                menu,
+                initial_cam,
+                None,
+                startup.config_path,
+                startup.config,
+                Some(setup_session),
+            );
+        }
     }
 
     // Standalone Replay Playback mode (`--replay <file>`)
@@ -3772,6 +3904,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 menu,
                 initial_cam,
                 Some(InitialAsyncRequest::ReplayPath(rpl_path)),
+                startup.config_path,
+                startup.config,
+                None,
             );
         }
 
@@ -3891,7 +4026,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             menu.status_message = Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
         }
         let initial_cam = Camera::from_preset(cli.camera, scene.start_pose);
-        return run_window_app(cli, scene, None, Some(rrig), menu, initial_cam, None);
+        return run_window_app(
+            cli,
+            scene,
+            None,
+            Some(rrig),
+            menu,
+            initial_cam,
+            None,
+            startup.config_path,
+            startup.config,
+            None,
+        );
     }
 
     let mut menu = LauncherMenu::new(
@@ -3924,6 +4070,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             menu,
             initial_cam,
             Some(InitialAsyncRequest::StartupCli),
+            startup.config_path,
+            startup.config,
+            None,
         );
     }
 
@@ -4294,7 +4443,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    run_window_app(cli, scene, rig, None, menu, initial_cam, None)
+    run_window_app(
+        cli,
+        scene,
+        rig,
+        None,
+        menu,
+        initial_cam,
+        None,
+        startup.config_path,
+        startup.config,
+        None,
+    )
 }
 
 enum InitialAsyncRequest {
@@ -4302,6 +4462,7 @@ enum InitialAsyncRequest {
     ReplayPath(PathBuf),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_window_app(
     cli: CliArgs,
     scene: SceneData,
@@ -4310,8 +4471,19 @@ fn run_window_app(
     mut menu: LauncherMenu,
     initial_cam: Camera,
     initial_async: Option<InitialAsyncRequest>,
+    config_path: PathBuf,
+    app_config: AppConfig,
+    setup_overlay: Option<SetupOverlaySession>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut input_mgr = InputManager::new_with_game_root(true, Some(&cli.game_root));
+    let has_game_root = !cli.game_root.as_os_str().is_empty() && setup_overlay.is_none();
+    let mut input_mgr = InputManager::new_with_game_root(
+        true,
+        if has_game_root {
+            Some(cli.game_root.as_path())
+        } else {
+            None
+        },
+    );
     if menu.saves_dir.join("controls.ini").is_file() {
         input_mgr.set_filter_config(menu.input_filter);
     } else {
@@ -4328,8 +4500,8 @@ fn run_window_app(
         rr.virtual_mirror_enabled = menu.hud_config.show_virtual_mirror;
     }
     // Lightweight frontend AudioEngine when opening directly into `--menu` or async startup with no
-    // stage AudioEngine active yet.
-    let menu_audio = if rig.is_none() && replay_rig.is_none() && !cli.no_audio {
+    // stage AudioEngine active yet (deferred while unconfigured first-run Setup screen is active).
+    let menu_audio = if has_game_root && rig.is_none() && replay_rig.is_none() && !cli.no_audio {
         let mut eng = AudioEngine::new(&cli.game_root, "frontend", false);
         eng.set_vehicle_paused(true);
         eng.set_music_mode(MusicMode::Frontend);
@@ -4344,6 +4516,10 @@ fn run_window_app(
     let initial_hud_config = menu.hud_config;
     let mut app = ViewerApp {
         cli,
+        config_path,
+        app_config,
+        setup_overlay,
+        modifiers: ModifiersState::empty(),
         scene,
         rig,
         replay_rig,
@@ -4853,8 +5029,191 @@ fn nearest_pacenote_row(notes: &[DlsCalloutNote], car_dist_m: f32) -> usize {
     best_idx
 }
 
+/// Live state for the full-screen Game-Folder Setup & Asset Validation overlay.
+struct SetupOverlaySession {
+    path_input: String,
+    cursor_char_idx: usize,
+    path_focused: bool,
+    validation: GameRootValidation,
+    validation_dirty_since: Option<Instant>,
+    picker_rx: Option<mpsc::Receiver<FolderPickerOutcome>>,
+    drag_hover_path: Option<PathBuf>,
+    status_message: Option<String>,
+    status_tone: MenuTone,
+    can_cancel: bool,
+    hovered: SetupHit,
+}
+
+impl SetupOverlaySession {
+    fn new(prefill: Option<PathBuf>, notice: Option<String>, can_cancel: bool) -> Self {
+        let path_input = prefill
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cursor_char_idx = path_input.chars().count();
+        let validation = validate_game_root(Path::new(&path_input));
+        let status_tone = if validation.is_valid {
+            MenuTone::Good
+        } else {
+            MenuTone::Accent
+        };
+        Self {
+            path_input,
+            cursor_char_idx,
+            path_focused: true,
+            validation,
+            validation_dirty_since: None,
+            picker_rx: None,
+            drag_hover_path: None,
+            status_message: notice,
+            status_tone,
+            can_cancel,
+            hovered: SetupHit::None,
+        }
+    }
+
+    fn set_path_and_validate(&mut self, path: &Path) {
+        self.path_input = path.to_string_lossy().into_owned();
+        self.cursor_char_idx = self.path_input.chars().count();
+        self.validation_dirty_since = None;
+        self.validation = validate_game_root(path);
+        if self.validation.is_valid {
+            self.path_input = self.validation.resolved_root.to_string_lossy().into_owned();
+            self.cursor_char_idx = self.path_input.chars().count();
+            self.status_message = Some(self.validation.summary.clone());
+            self.status_tone = MenuTone::Good;
+        } else {
+            self.status_message = Some(self.validation.summary.clone());
+            self.status_tone = MenuTone::Danger;
+        }
+    }
+
+    fn revalidate_now(&mut self) {
+        let p = PathBuf::from(&self.path_input);
+        self.validation_dirty_since = None;
+        self.validation = validate_game_root(&p);
+        if self.validation.is_valid {
+            self.status_message = Some(self.validation.summary.clone());
+            self.status_tone = MenuTone::Good;
+        } else {
+            self.status_message = Some(self.validation.summary.clone());
+            self.status_tone = MenuTone::Danger;
+        }
+    }
+
+    fn char_byte_index(&self, char_idx: usize) -> usize {
+        self.path_input
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.path_input.len(), |(b, _)| b)
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return;
+        }
+        let idx = self.cursor_char_idx.min(self.path_input.chars().count());
+        let byte_idx = self.char_byte_index(idx);
+        self.path_input.insert_str(byte_idx, &clean);
+        self.cursor_char_idx = idx + clean.chars().count();
+        self.validation_dirty_since = Some(Instant::now());
+        self.status_message = None;
+    }
+
+    fn backspace(&mut self) {
+        let len_chars = self.path_input.chars().count();
+        let idx = self.cursor_char_idx.min(len_chars);
+        if idx == 0 {
+            return;
+        }
+        let start = self.char_byte_index(idx - 1);
+        let end = self.char_byte_index(idx);
+        self.path_input.replace_range(start..end, "");
+        self.cursor_char_idx = idx - 1;
+        self.validation_dirty_since = Some(Instant::now());
+        self.status_message = None;
+    }
+
+    fn delete_forward(&mut self) {
+        let len_chars = self.path_input.chars().count();
+        let idx = self.cursor_char_idx.min(len_chars);
+        if idx >= len_chars {
+            return;
+        }
+        let start = self.char_byte_index(idx);
+        let end = self.char_byte_index(idx + 1);
+        self.path_input.replace_range(start..end, "");
+        self.validation_dirty_since = Some(Instant::now());
+        self.status_message = None;
+    }
+
+    fn to_overlay_state(
+        &self,
+        config_path: &Path,
+        saves_dir: &Path,
+        recent_paths: &[PathBuf],
+    ) -> SetupOverlayState {
+        let checks = self
+            .validation
+            .checks
+            .iter()
+            .map(|c| SetupCheckRow {
+                label: c.label.clone(),
+                detail: c.detail.clone(),
+                status: match c.status {
+                    ValidationStatus::Ok => SetupCheckStatus::Ok,
+                    ValidationStatus::Warn => SetupCheckStatus::Warn,
+                    ValidationStatus::Missing => SetupCheckStatus::Missing,
+                },
+                required: c.required,
+            })
+            .collect();
+        let auto_unwrapped_note = self.validation.auto_unwrapped_from.as_ref().map(|orig| {
+            format!(
+                "AUTO-DETECTED RBR ROOT FROM '{}' -> '{}'",
+                orig.display(),
+                self.validation.resolved_root.display()
+            )
+        });
+        SetupOverlayState {
+            path_input: self.path_input.clone(),
+            cursor_char_idx: self.cursor_char_idx,
+            path_focused: self.path_focused,
+            resolved_root: if self.validation.resolved_root.as_os_str().is_empty() {
+                None
+            } else {
+                Some(self.validation.resolved_root.to_string_lossy().into_owned())
+            },
+            auto_unwrapped_note,
+            is_valid: self.validation.is_valid,
+            summary: self.validation.summary.clone(),
+            checks,
+            recent_paths: recent_paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            picker_busy: self.picker_rx.is_some(),
+            drag_hover_path: self
+                .drag_hover_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            status_message: self.status_message.clone(),
+            status_tone: self.status_tone,
+            can_cancel: self.can_cancel,
+            config_path_label: config_path.to_string_lossy().into_owned(),
+            saves_dir_label: saves_dir.to_string_lossy().into_owned(),
+            hovered: self.hovered,
+        }
+    }
+}
+
 struct ViewerApp {
     cli: CliArgs,
+    config_path: PathBuf,
+    app_config: AppConfig,
+    setup_overlay: Option<SetupOverlaySession>,
+    modifiers: ModifiersState,
     scene: SceneData,
     rig: Option<DrivingRig>,
     replay_rig: Option<ReplayRig>,
@@ -6294,6 +6653,8 @@ impl ViewerApp {
             && self.replay_rig.is_none()
             && !self.cli.no_audio
             && self.menu_audio.is_none()
+            && !self.cli.game_root.as_os_str().is_empty()
+            && self.setup_overlay.is_none()
         {
             let headless = self.cli.screenshot.is_some() || cfg!(test);
             let mut eng = AudioEngine::new(&self.cli.game_root, "frontend", headless);
@@ -6305,6 +6666,461 @@ impl ViewerApp {
             });
             self.menu_audio = Some(eng);
         }
+    }
+
+    fn open_game_folder_setup(
+        &mut self,
+        prefill: Option<PathBuf>,
+        notice: Option<String>,
+        can_cancel: bool,
+    ) {
+        self.clear_turntable_preview();
+        self.reset_mouse_drag();
+        self.reset_replay_scrub_drag();
+        self.keys_down.clear();
+        self.input_mgr.stop_ffb();
+        let session = SetupOverlaySession::new(prefill, notice, can_cancel);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_hud(None);
+            renderer.set_menu(None);
+            renderer.set_loading(None);
+            renderer.set_setup(Some(session.to_overlay_state(
+                &self.config_path,
+                &self.cli.saves_dir,
+                &self.app_config.recent_paths,
+            )));
+        }
+        self.setup_overlay = Some(session);
+        self.last_frame = Instant::now();
+    }
+
+    fn trigger_setup_browse(&mut self) {
+        let Some(setup) = self.setup_overlay.as_mut() else {
+            return;
+        };
+        if setup.picker_rx.is_some() {
+            return;
+        }
+        let init_dir = if setup.validation.resolved_root.is_dir() {
+            Some(setup.validation.resolved_root.clone())
+        } else {
+            let p = PathBuf::from(setup.path_input.trim());
+            if p.is_dir() {
+                Some(p)
+            } else {
+                p.parent().filter(|d| d.is_dir()).map(Path::to_path_buf)
+            }
+        };
+        setup.picker_rx = Some(spawn_folder_picker(init_dir));
+        setup.status_message = Some("OPENING NATIVE OS FOLDER PICKER...".to_string());
+        setup.status_tone = MenuTone::Accent;
+    }
+
+    fn poll_setup_overlay(&mut self) -> bool {
+        if self.setup_overlay.is_none() {
+            return false;
+        }
+        self.reset_mouse_drag();
+        self.reset_replay_scrub_drag();
+        self.input_mgr.drain_events();
+        self.input_mgr.stop_ffb();
+
+        // Keep any existing audio muted/paused while Setup is open.
+        if let Some(rig) = self.rig.as_mut()
+            && let Some(audio) = rig.audio.as_mut()
+        {
+            audio.set_vehicle_paused(true);
+            audio.set_music_mode(MusicMode::Frontend);
+        }
+        if let Some(rrig) = self.replay_rig.as_mut()
+            && let Some(audio) = rrig.audio.as_mut()
+        {
+            audio.set_vehicle_paused(true);
+            audio.set_music_mode(MusicMode::Frontend);
+        }
+        if let Some(audio) = self.menu_audio.as_mut() {
+            audio.set_vehicle_paused(true);
+            audio.set_music_mode(MusicMode::Frontend);
+        }
+
+        // Poll background OS folder picker non-blockingly.
+        let setup = self.setup_overlay.as_mut().expect("checked Some");
+        let mut picker_done = false;
+        let mut picked_outcome: Option<FolderPickerOutcome> = None;
+        if let Some(rx) = setup.picker_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    picked_outcome = Some(outcome);
+                    picker_done = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    picker_done = true;
+                }
+            }
+        }
+        if picker_done {
+            setup.picker_rx = None;
+        }
+        if let Some(outcome) = picked_outcome {
+            match outcome {
+                FolderPickerOutcome::Selected(path) => {
+                    setup.set_path_and_validate(&path);
+                }
+                FolderPickerOutcome::Cancelled => {
+                    setup.status_message = Some("FOLDER SELECTION CANCELLED".to_string());
+                    setup.status_tone = MenuTone::Muted;
+                }
+                FolderPickerOutcome::Unavailable(msg) => {
+                    setup.status_message = Some(msg);
+                    setup.status_tone = MenuTone::Warning;
+                }
+            }
+        }
+
+        // Debounced live validation while the user types a path (250 ms).
+        if let Some(since) = setup.validation_dirty_since
+            && since.elapsed() >= Duration::from_millis(250)
+        {
+            setup.revalidate_now();
+        }
+
+        let overlay = setup.to_overlay_state(
+            &self.config_path,
+            &self.cli.saves_dir,
+            &self.app_config.recent_paths,
+        );
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_hud(None);
+            renderer.set_menu(None);
+            renderer.set_loading(None);
+            renderer.set_setup(Some(overlay));
+        }
+        true
+    }
+
+    /// Validates `candidate`, persists `app_config.ini`, clears cross-root caches, rebuilds
+    /// `LauncherMenu`, refreshes GPU game-root atlases via `Renderer::reload_scene` (`0` pipeline
+    /// rebuilds!), and transitions live into the Launcher without restarting the executable.
+    fn commit_game_root_hot_swap(&mut self, candidate: PathBuf) -> bool {
+        let val = validate_game_root(&candidate);
+        if !val.is_valid {
+            if let Some(setup) = self.setup_overlay.as_mut() {
+                setup.validation = val;
+                setup.validation_dirty_since = None;
+                setup.status_message = Some(setup.validation.summary.clone());
+                setup.status_tone = MenuTone::Danger;
+            }
+            return false;
+        }
+        let resolved = val.resolved_root.clone();
+
+        // 1. Persist `app_config.ini` atomically (non-fatal warning if config path unwritable).
+        self.app_config.game_root = Some(resolved.clone());
+        self.app_config.record_recent(&resolved);
+        let save_err = self.app_config.save_atomic(&self.config_path).err();
+
+        // 2. Tear down any active load, driving/replay rig, turntable, and old frontend audio stream.
+        if let Some(load) = self.active_load.take() {
+            load.cancel.store(true, Ordering::Relaxed);
+        }
+        self.input_mgr.stop_ffb();
+        self.keys_down.clear();
+        self.reset_mouse_drag();
+        self.reset_replay_scrub_drag();
+        self.clear_turntable_preview();
+        self.rig = None;
+        self.replay_rig = None;
+        self.menu_audio = None;
+        self.pause_menu_open = false;
+        self.pause_menu_hovered = None;
+        self.pacenote_editor = None;
+        self.school_tracker = None;
+        self.stage_results_dismissed = false;
+        self.prev_cam_eye = None;
+
+        // 3. Flush VFS & asset caches so zero files leak across different RBR installations.
+        self.vfs_cache.clear();
+        self.asset_cache.clear();
+        global_asset_cache().clear();
+
+        // 4. Rebind game_root & reload `PC_InputFilter.ini`/`input.ini` keeping `gilrs` live.
+        self.cli.game_root = resolved.clone();
+        self.input_mgr.reload_game_root_configs(Some(&resolved));
+
+        // 5. Build real `LauncherMenu` and re-apply user's persisted controls/keybindings.
+        let mut new_menu = LauncherMenu::new(
+            &resolved,
+            self.cli.saves_dir.clone(),
+            None,
+            None,
+            &self.cli.condition,
+            !self.cli.no_countdown,
+            true,
+        );
+        if new_menu.saves_dir.join("controls.ini").is_file() {
+            self.input_mgr.set_filter_config(new_menu.input_filter);
+        } else {
+            new_menu.input_filter = self.input_mgr.filter_config();
+        }
+        self.input_mgr.set_bindings(new_menu.bindings.clone());
+        let status_line = if let Some(err) = save_err {
+            format!(
+                "LOADED {} STAGES & {} CARS (CONFIG SAVE FAILED: {err})",
+                new_menu.catalog.stages.len(),
+                new_menu.catalog.cars.len()
+            )
+        } else {
+            format!(
+                "GAME FOLDER READY: {} STAGES & {} CARS",
+                new_menu.catalog.stages.len(),
+                new_menu.catalog.cars.len()
+            )
+        };
+        new_menu.status_message = Some(status_line);
+        self.prev_applied_hud_config = new_menu.hud_config;
+        self.menu = new_menu;
+
+        // 6. Close Setup & refresh GPU game-root atlases via `Renderer::reload_scene` (0 pipelines rebuilt!).
+        self.setup_overlay = None;
+        self.reload_gpu_scene(empty_scene_for_root(&resolved));
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_setup(None);
+            renderer.set_loading(None);
+            renderer.set_hud(None);
+            renderer.set_menu(Some(self.menu.to_overlay_state()));
+        }
+
+        // 7. Start frontend audio stream & reset timers/title.
+        self.restore_menu_audio_if_idle();
+        self.last_window_title.clear();
+        self.last_frame = Instant::now();
+        true
+    }
+
+    fn handle_setup_hovered_file_headless(&mut self, path: Option<PathBuf>) {
+        if let Some(setup) = self.setup_overlay.as_mut() {
+            setup.drag_hover_path = path;
+        }
+    }
+
+    fn handle_setup_dropped_file_headless(&mut self, path: PathBuf) {
+        if let Some(setup) = self.setup_overlay.as_mut() {
+            setup.drag_hover_path = None;
+            setup.set_path_and_validate(&path);
+        }
+    }
+
+    fn handle_setup_mouse_move_headless(&mut self, mx: f32, my: f32) -> bool {
+        let Some(setup) = self.setup_overlay.as_ref() else {
+            return false;
+        };
+        let overlay = setup.to_overlay_state(
+            &self.config_path,
+            &self.cli.saves_dir,
+            &self.app_config.recent_paths,
+        );
+        let hit = setup_hit_test((self.width, self.height), (mx, my), &overlay);
+        if let Some(setup) = self.setup_overlay.as_mut() {
+            setup.hovered = hit;
+        }
+        true
+    }
+
+    /// Handles left-click inside Setup overlay; returns `true` if the application should exit.
+    fn handle_setup_mouse_click_headless(&mut self, mx: f32, my: f32) -> bool {
+        let Some(setup) = self.setup_overlay.as_ref() else {
+            return false;
+        };
+        let overlay = setup.to_overlay_state(
+            &self.config_path,
+            &self.cli.saves_dir,
+            &self.app_config.recent_paths,
+        );
+        let hit = setup_hit_test((self.width, self.height), (mx, my), &overlay);
+        match hit {
+            SetupHit::None => false,
+            SetupHit::PathInput => {
+                if let Some(s) = self.setup_overlay.as_mut() {
+                    s.path_focused = true;
+                }
+                false
+            }
+            SetupHit::BrowseButton => {
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                self.trigger_setup_browse();
+                false
+            }
+            SetupHit::PasteButton => {
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                if let Some(clip) = read_clipboard_text() {
+                    if let Some(s) = self.setup_overlay.as_mut() {
+                        s.set_path_and_validate(Path::new(&clip));
+                    }
+                } else if let Some(s) = self.setup_overlay.as_mut() {
+                    s.status_message = Some("CLIPBOARD IS EMPTY OR UNAVAILABLE".to_string());
+                    s.status_tone = MenuTone::Warning;
+                }
+                false
+            }
+            SetupHit::ValidateButton => {
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                if let Some(s) = self.setup_overlay.as_mut() {
+                    s.revalidate_now();
+                }
+                false
+            }
+            SetupHit::RecentRow(idx) => {
+                if let Some(path) = self.app_config.recent_paths.get(idx).cloned() {
+                    self.play_ui_sfx(UiSfxKind::Confirm);
+                    if let Some(s) = self.setup_overlay.as_mut() {
+                        s.set_path_and_validate(&path);
+                    }
+                }
+                false
+            }
+            SetupHit::LaunchButton => {
+                let candidate = self
+                    .setup_overlay
+                    .as_ref()
+                    .map(|s| PathBuf::from(&s.path_input))
+                    .unwrap_or_default();
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                let _ = self.commit_game_root_hot_swap(candidate);
+                false
+            }
+            SetupHit::CancelOrQuitButton => {
+                self.play_ui_sfx(UiSfxKind::Back);
+                self.close_or_quit_setup()
+            }
+        }
+    }
+
+    fn close_or_quit_setup(&mut self) -> bool {
+        let can_cancel = self.setup_overlay.as_ref().is_some_and(|s| s.can_cancel);
+        if can_cancel {
+            self.setup_overlay = None;
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_setup(None);
+                if self.menu.open {
+                    renderer.set_menu(Some(self.menu.to_overlay_state()));
+                }
+            }
+            self.last_frame = Instant::now();
+            false
+        } else {
+            self.input_mgr.stop_ffb();
+            true
+        }
+    }
+
+    /// Handles keyboard + text input while the Setup overlay is active; returns `true` to exit app.
+    fn handle_setup_key_event_headless(
+        &mut self,
+        code: KeyCode,
+        text: Option<&str>,
+        state: ElementState,
+        repeat: bool,
+    ) -> bool {
+        if state != ElementState::Pressed || self.setup_overlay.is_none() {
+            return false;
+        }
+        let cmd_or_ctrl = self.modifiers.super_key() || self.modifiers.control_key();
+        match code {
+            KeyCode::Escape if !repeat => {
+                self.play_ui_sfx(UiSfxKind::Back);
+                return self.close_or_quit_setup();
+            }
+            KeyCode::Enter if !repeat => {
+                let is_valid = self
+                    .setup_overlay
+                    .as_ref()
+                    .is_some_and(|s| s.validation.is_valid && s.validation_dirty_since.is_none());
+                if is_valid {
+                    let candidate = self
+                        .setup_overlay
+                        .as_ref()
+                        .map(|s| PathBuf::from(&s.path_input))
+                        .unwrap_or_default();
+                    self.play_ui_sfx(UiSfxKind::Confirm);
+                    let _ = self.commit_game_root_hot_swap(candidate);
+                } else if let Some(s) = self.setup_overlay.as_mut() {
+                    s.revalidate_now();
+                    if s.validation.is_valid {
+                        let candidate = PathBuf::from(&s.path_input);
+                        self.play_ui_sfx(UiSfxKind::Confirm);
+                        let _ = self.commit_game_root_hot_swap(candidate);
+                    }
+                }
+                return false;
+            }
+            KeyCode::KeyV if cmd_or_ctrl && !repeat => {
+                if let Some(clip) = read_clipboard_text() {
+                    if let Some(s) = self.setup_overlay.as_mut() {
+                        s.set_path_and_validate(Path::new(&clip));
+                    }
+                } else if let Some(s) = self.setup_overlay.as_mut() {
+                    s.status_message = Some("CLIPBOARD IS EMPTY OR UNAVAILABLE".to_string());
+                    s.status_tone = MenuTone::Warning;
+                }
+                return false;
+            }
+            KeyCode::KeyU if cmd_or_ctrl => {
+                if let Some(s) = self.setup_overlay.as_mut() {
+                    s.path_input.clear();
+                    s.cursor_char_idx = 0;
+                    s.validation_dirty_since = Some(Instant::now());
+                    s.status_message = None;
+                }
+                return false;
+            }
+            KeyCode::Backspace => {
+                if let Some(s) = self.setup_overlay.as_mut() {
+                    s.backspace();
+                }
+                return false;
+            }
+            KeyCode::Delete => {
+                if let Some(s) = self.setup_overlay.as_mut() {
+                    s.delete_forward();
+                }
+                return false;
+            }
+            KeyCode::ArrowLeft => {
+                if let Some(s) = self.setup_overlay.as_mut() {
+                    s.cursor_char_idx = s.cursor_char_idx.saturating_sub(1);
+                }
+                return false;
+            }
+            KeyCode::ArrowRight => {
+                if let Some(s) = self.setup_overlay.as_mut() {
+                    let len = s.path_input.chars().count();
+                    s.cursor_char_idx = (s.cursor_char_idx + 1).min(len);
+                }
+                return false;
+            }
+            KeyCode::Home => {
+                if let Some(s) = self.setup_overlay.as_mut() {
+                    s.cursor_char_idx = 0;
+                }
+                return false;
+            }
+            KeyCode::End => {
+                if let Some(s) = self.setup_overlay.as_mut() {
+                    s.cursor_char_idx = s.path_input.chars().count();
+                }
+                return false;
+            }
+            _ => {}
+        }
+
+        if !cmd_or_ctrl
+            && let Some(txt) = text
+            && let Some(s) = self.setup_overlay.as_mut()
+        {
+            s.insert_text(txt);
+        }
+        false
     }
 
     fn reload_gpu_scene(&mut self, new_scene: SceneData) {
@@ -6860,6 +7676,18 @@ impl ViewerApp {
             MenuCommand::CloseResume => {
                 self.input_mgr.reset_steering_state();
                 self.last_frame = Instant::now();
+            }
+            MenuCommand::OpenGameFolderSetup => {
+                let prefill = if !self.cli.game_root.as_os_str().is_empty() {
+                    Some(self.cli.game_root.clone())
+                } else {
+                    self.app_config.game_root.clone()
+                };
+                self.open_game_folder_setup(
+                    prefill,
+                    Some("SELECT A NEW RALLYSIMFANS / RBR INSTALLATION FOLDER".to_string()),
+                    true,
+                );
             }
             MenuCommand::Quit => {
                 self.input_mgr.stop_ffb();
@@ -7955,6 +8783,9 @@ impl ViewerApp {
         if self.poll_active_load() {
             return;
         }
+        if self.poll_setup_overlay() {
+            return;
+        }
         if self.menu.open {
             self.reset_mouse_drag();
             self.reset_replay_scrub_drag();
@@ -8932,6 +9763,9 @@ impl ViewerApp {
                     }
                     return false;
                 }
+                if self.setup_overlay.is_some() {
+                    return self.handle_setup_key_event_headless(code, None, state, repeat);
+                }
                 if self.menu.open {
                     if repeat
                         && (self.menu.awaiting_rebind.is_some()
@@ -9637,9 +10471,20 @@ impl ApplicationHandler for ViewerApp {
         if let Some(load) = &self.active_load {
             renderer.set_hud(None);
             renderer.set_menu(None);
+            renderer.set_setup(None);
             renderer.set_loading(Some(load.to_overlay_state()));
+        } else if let Some(setup) = &self.setup_overlay {
+            renderer.set_hud(None);
+            renderer.set_menu(None);
+            renderer.set_loading(None);
+            renderer.set_setup(Some(setup.to_overlay_state(
+                &self.config_path,
+                &self.cli.saves_dir,
+                &self.app_config.recent_paths,
+            )));
         } else if self.menu.open {
             renderer.set_hud(None);
+            renderer.set_setup(None);
             renderer.set_menu(Some(self.menu.to_overlay_state()));
         }
 
@@ -9702,7 +10547,39 @@ impl ApplicationHandler for ViewerApp {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
+            WindowEvent::HoveredFile(path) => {
+                if self.setup_overlay.is_some() {
+                    self.handle_setup_hovered_file_headless(Some(path));
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if self.setup_overlay.is_some() {
+                    self.handle_setup_hovered_file_headless(None);
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                if self.setup_overlay.is_some() {
+                    self.handle_setup_dropped_file_headless(path);
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
+                if self.setup_overlay.is_some() {
+                    if let PhysicalKey::Code(code) = event.physical_key
+                        && self.handle_setup_key_event_headless(
+                            code,
+                            event.text.as_deref(),
+                            event.state,
+                            event.repeat,
+                        )
+                    {
+                        self.input_mgr.stop_ffb();
+                        event_loop.exit();
+                    }
+                    return;
+                }
                 if let PhysicalKey::Code(code) = event.physical_key
                     && self.handle_key_input_headless(code, event.state, event.repeat)
                 {
@@ -9718,6 +10595,16 @@ impl ApplicationHandler for ViewerApp {
                 if self.active_load.is_some() {
                     self.reset_turntable_drag();
                     self.reset_replay_scrub_drag();
+                    return;
+                }
+                if self.setup_overlay.is_some() {
+                    if state == ElementState::Pressed {
+                        let (mx, my) = self.mouse_pos;
+                        if self.handle_setup_mouse_click_headless(mx, my) {
+                            self.input_mgr.stop_ffb();
+                            event_loop.exit();
+                        }
+                    }
                     return;
                 }
                 if state == ElementState::Released {
@@ -9806,6 +10693,9 @@ impl ApplicationHandler for ViewerApp {
                 let my = position.y as f32;
                 self.mouse_pos = (mx, my);
                 if self.active_load.is_some() {
+                    return;
+                }
+                if self.setup_overlay.is_some() && self.handle_setup_mouse_move_headless(mx, my) {
                     return;
                 }
                 if self.menu.open {
@@ -10068,41 +10958,14 @@ mod tests {
     }
 
     fn test_cli_args(game_root: std::path::PathBuf) -> super::CliArgs {
-        super::CliArgs {
-            game_root,
-            stage: None,
-            car: None,
-            physics: None,
-            setup_path: None,
-            tyre: None,
-            condition: "dry".to_string(),
-            condition_explicit: false,
-            wet_water_override: None,
-            weather: None,
-            night_dusk: 0.0,
-            camera: super::CameraPreset::Start,
-            tv_cam: false,
-            drive: false,
-            free_cam: false,
-            open_menu: false,
-            menu_tab: None,
-            drive_test_secs: None,
-            record_replay: None,
-            replay_path: None,
-            ghost_path: None,
-            verify_determinism: false,
-            saves_dir: std::path::PathBuf::from("out/saves"),
-            no_audio: true,
-            no_hud: true,
-            no_countdown: true,
-            telemetry_udp: None,
-            list_inputs: false,
-            width: 1280,
-            height: 720,
-            msaa_samples: 4,
-            bloom_enabled: true,
-            screenshot: None,
-        }
+        let mut cli = super::CliArgs::desktop_defaults();
+        cli.game_root = game_root;
+        cli.game_root_explicit = true;
+        cli.open_menu = false;
+        cli.no_audio = true;
+        cli.no_hud = true;
+        cli.no_countdown = true;
+        cli
     }
 
     #[test]
@@ -14595,12 +15458,17 @@ mod tests {
         rig: Option<super::DrivingRig>,
         replay_rig: Option<super::ReplayRig>,
     ) -> super::ViewerApp {
+        let config_path = saves_dir.join("app_config.ini");
         let mut menu = super::LauncherMenu::new(root, saves_dir, None, None, "dry", false, true);
         menu.open = false;
         let initial_hud_config = menu.hud_config;
         let now = std::time::Instant::now();
         super::ViewerApp {
             cli,
+            config_path,
+            app_config: crate::app_config::AppConfig::default(),
+            setup_overlay: None,
+            modifiers: winit::keyboard::ModifiersState::empty(),
             scene: super::empty_scene_for_root(root),
             rig,
             replay_rig,
@@ -21838,8 +22706,9 @@ mod tests {
         assert_eq!(menu.locale_code, LocaleCode::Cze);
         assert_eq!(menu.hud_config, HudCustomization::default());
         assert_eq!(menu.hud_config.preset(), HudPreset::Full);
-        assert_eq!(super::CONTROL_KEYBIND_ROW_START, 24);
-        assert_eq!(super::CONTROLS_ROW_COUNT, 38);
+        assert_eq!(super::CONTROL_ROW_GAME_ROOT, 24);
+        assert_eq!(super::CONTROL_KEYBIND_ROW_START, 25);
+        assert_eq!(super::CONTROLS_ROW_COUNT, 39);
 
         // 2. Keyboard edit of [5] CONTROLS rows 16..=23 (Preset, Scale, 6 widget toggles) +
         //    controls.ini auto-save & fresh LauncherMenu reload round-trip.
@@ -22147,5 +23016,183 @@ mod tests {
         assert!(app.rig.as_ref().unwrap().telemetry_history.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn p6_desktop_zero_arg_cli_psn_help_and_choose_folder() {
+        let zero = super::parse_args_from::<[&str; 0], &str>([]).expect("zero-arg desktop boot");
+        assert!(!zero.game_root_explicit);
+        assert!(zero.open_menu);
+        assert!(!zero.show_help);
+        assert!(!zero.choose_folder);
+
+        let psn_only = super::parse_args_from(["-psn_0_123456"]).expect("Finder -psn_ launch");
+        assert!(!psn_only.game_root_explicit);
+        assert!(psn_only.open_menu);
+
+        let psn_inputs = super::parse_args_from(["-psn_0_99", "--list-inputs"])
+            .expect("Finder -psn_ + --list-inputs");
+        assert!(psn_inputs.list_inputs);
+
+        let help_long = super::parse_args_from(["--help"]).expect("--help returns Ok");
+        assert!(help_long.show_help);
+        let help_short = super::parse_args_from(["-h"]).expect("-h returns Ok");
+        assert!(help_short.show_help);
+
+        let choose = super::parse_args_from([
+            "--choose-folder",
+            "--screenshot",
+            "out/dist/setup.png",
+            "--width",
+            "800",
+            "--height",
+            "600",
+        ])
+        .expect("--choose-folder");
+        assert!(choose.choose_folder);
+        assert!(!choose.game_root_explicit);
+        assert_eq!(choose.width, 800);
+        assert_eq!(choose.height, 600);
+        assert_eq!(
+            choose.screenshot,
+            Some(std::path::PathBuf::from("out/dist/setup.png"))
+        );
+
+        // Existing CLI strictness preserved: `--menu` / `--stage` without `<game_root>` stay Err.
+        assert!(super::parse_args_from(["--menu"]).is_err());
+        assert!(super::parse_args_from(["--stage", "Maps/track-10_O"]).is_err());
+    }
+
+    #[test]
+    fn p6_desktop_setup_drop_hot_swap_reuses_pipelines_and_controls_reopen() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.col").is_file() {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_p6_desktop_hotswap_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let saves_dir = tmp_dir.join("saves");
+        let config_path = tmp_dir.join("app_config.ini");
+
+        // 1. Start completely unconfigured (`game_root: None`, `LauncherMenu::empty_unconfigured`).
+        let mut cli = super::CliArgs::desktop_defaults();
+        cli.saves_dir = saves_dir.clone();
+        cli.no_audio = false;
+        let menu = super::LauncherMenu::empty_unconfigured(saves_dir);
+        let initial_scene = rbr_render::SceneData::new();
+        let renderer = super::Renderer::new_headless(&initial_scene).expect("empty GPU renderer");
+        let base_pipelines = renderer.pipelines_compiled();
+        assert_eq!(renderer.game_root_atlas_uploads(), 0);
+        assert_eq!(renderer.scene_reloads(), 0);
+
+        let setup_session = super::SetupOverlaySession::new(None, None, false);
+        let now = std::time::Instant::now();
+        let mut app = super::ViewerApp {
+            cli,
+            config_path: config_path.clone(),
+            app_config: crate::app_config::AppConfig::default(),
+            setup_overlay: Some(setup_session),
+            modifiers: winit::keyboard::ModifiersState::empty(),
+            scene: initial_scene,
+            rig: None,
+            replay_rig: None,
+            menu_audio: None,
+            menu,
+            prev_applied_hud_config: rbr_render::HudCustomization::default(),
+            input_mgr: crate::input::InputManager::new(false),
+            camera: rbr_render::Camera::look_at(
+                glam::Vec3::new(0.0, 2.0, -5.0),
+                glam::Vec3::ZERO,
+                60.0,
+            ),
+            width: 1280,
+            height: 720,
+            surface_lifecycle: super::SurfaceLifecycle::new(1280, 720),
+            window: None,
+            surface: None,
+            surface_config: None,
+            renderer: Some(renderer),
+            keys_down: std::collections::HashSet::new(),
+            mouse_dragging: false,
+            last_cursor: None,
+            turntable_dragging: false,
+            turntable_last_cursor: None,
+            turntable_orbit: super::TurntableOrbitState::default(),
+            turntable_loader: super::CarTurntableLoader::default(),
+            mouse_pos: (0.0, 0.0),
+            menu_wheel_accum: 0.0,
+            window_focused: true,
+            pause_menu_open: false,
+            pause_menu_selected: 0,
+            pause_menu_hovered: None,
+            pacenote_editor: None,
+            stage_results_dismissed: false,
+            school_tracker: None,
+            prev_cam_eye: None,
+            asset_cache: std::sync::Arc::new(rbr_render::AssetCache::new(
+                rbr_render::DEFAULT_MAX_CACHE_BYTES,
+            )),
+            vfs_cache: super::WarmVfsCache::default(),
+            async_loading: false,
+            active_load: None,
+            last_frame: now,
+            last_title_update: now,
+            last_window_title: String::new(),
+        };
+
+        // 2. Simulate drag hover -> drop of subfolder (`Maps/`) -> auto-unwraps to `out/rbr_game`.
+        let maps_sub = root.join("Maps");
+        app.handle_setup_hovered_file_headless(Some(maps_sub.clone()));
+        assert!(app.setup_overlay.as_ref().unwrap().drag_hover_path.is_some());
+        app.handle_setup_dropped_file_headless(maps_sub);
+        assert!(app.setup_overlay.as_ref().unwrap().drag_hover_path.is_none());
+        assert!(app.setup_overlay.as_ref().unwrap().validation.is_valid);
+
+        // 3. Press Enter -> hot-swap into real Launcher without rebuilding GPU pipelines!
+        let quit = app.handle_setup_key_event_headless(
+            winit::keyboard::KeyCode::Enter,
+            None,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(!quit);
+        assert!(app.setup_overlay.is_none(), "Setup overlay must close after hot-swap");
+        assert!(app.menu.open, "Launcher must open immediately after hot-swap");
+        assert!(!app.menu.catalog.stages.is_empty());
+        assert!(!app.menu.catalog.cars.is_empty());
+        assert!(app.menu_audio.is_some(), "frontend audio must initialize after hot-swap");
+
+        let saved_cfg = crate::app_config::AppConfig::load(&config_path);
+        assert!(saved_cfg.game_root.is_some(), "app_config.ini must be persisted atomically");
+        assert_eq!(saved_cfg.recent_paths.len(), 1);
+
+        let r = app.renderer.as_mut().unwrap();
+        assert_eq!(r.pipelines_compiled(), base_pipelines, "hot-swap must rebuild 0 GPU pipelines");
+        assert_eq!(r.pipelines_reused(), base_pipelines);
+        assert_eq!(r.scene_reloads(), 1);
+        assert_eq!(r.game_root_atlas_uploads(), 1, "shipped game-root atlases must upload lazily");
+
+        // 4. Re-open Setup from [5] CONTROLS Row 24 (`CONTROL_ROW_GAME_ROOT`) and Escape back!
+        app.menu.active_tab = super::MenuTab::Controls;
+        app.menu.selected_control_row = super::CONTROL_ROW_GAME_ROOT;
+        let cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(matches!(cmd, super::MenuCommand::OpenGameFolderSetup));
+        assert!(!app.execute_menu_command_headless(cmd));
+        assert!(app.setup_overlay.as_ref().is_some_and(|s| s.can_cancel));
+
+        let quit_esc = app.handle_setup_key_event_headless(
+            winit::keyboard::KeyCode::Escape,
+            None,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(!quit_esc, "Esc on cancellable change-folder Setup must not quit app");
+        assert!(app.setup_overlay.is_none());
+        assert!(app.menu.open);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
