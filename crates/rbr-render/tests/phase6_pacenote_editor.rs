@@ -207,6 +207,8 @@ fn make_editor_hud() -> HudState {
         banner: None,
         replay_theater: None,
         pacenote_editor: Some(editor),
+        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
+        practice_badge: rbr_render::HudPracticeBadge::default(),
     }
 }
 

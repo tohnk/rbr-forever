@@ -1532,6 +1532,8 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         banner: None,
         replay_theater: None,
         pacenote_editor: None,
+        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
+        practice_badge: rbr_render::HudPracticeBadge::default(),
     };
 
     renderer.set_hide_driver_in_cockpit(true);
@@ -1779,6 +1781,8 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         stage_results: None,
         replay_theater: None,
         pacenote_editor: None,
+        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
+        practice_badge: rbr_render::HudPracticeBadge::default(),
     };
 
     renderer.set_hud(Some(base_hud.clone()));
@@ -1806,6 +1810,7 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
     results_hud.stage_results = Some(PostStageResultsOverlay {
         title: "STAGE COMPLETE // CHAMPIONSHIP".to_string(),
         stage_name: "HARWOOD FOREST".to_string(),
+        mode_badges: Vec::new(),
         raw_time: "02:34.18".to_string(),
         penalties: "+10.0S".to_string(),
         total_time: "02:44.18".to_string(),
@@ -1949,10 +1954,13 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
         }),
         replay_theater: None,
         pacenote_editor: None,
+        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
+        practice_badge: rbr_render::HudPracticeBadge::default(),
         pause_menu: None,
         stage_results: Some(PostStageResultsOverlay {
             title: "STAGE COMPLETE // CHAMPIONSHIP".to_string(),
             stage_name: "HARWOOD FOREST".to_string(),
+            mode_badges: Vec::new(),
             raw_time: "02:34.18".to_string(),
             penalties: "+10.0S".to_string(),
             total_time: "02:44.18".to_string(),
@@ -2240,6 +2248,8 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         stage_results: None,
         replay_theater: None,
         pacenote_editor: None,
+        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
+        practice_badge: rbr_render::HudPracticeBadge::default(),
     };
 
     let simple_menu = MenuOverlayState {
@@ -2433,6 +2443,8 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         banner: None,
         replay_theater: None,
         pacenote_editor: None,
+        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
+        practice_badge: rbr_render::HudPracticeBadge::default(),
         pause_menu: Some(PauseMenuOverlay {
             stage_name: "HARWOOD".to_string(),
             subtitle: "PAUSED".to_string(),
@@ -2443,6 +2455,7 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         stage_results: Some(PostStageResultsOverlay {
             title: "FINISHED".to_string(),
             stage_name: "HARWOOD".to_string(),
+            mode_badges: Vec::new(),
             raw_time: "01:02.34".to_string(),
             penalties: "0.0S".to_string(),
             total_time: "01:02.34".to_string(),
@@ -2564,5 +2577,160 @@ fn fast_s6_1_btb_four_uv_channels_sample_independently_on_gpu() {
     assert!(
         rgb[0] > 120.0 && rgb[1] > 120.0 && rgb[2] > 180.0,
         "4-UV MultiplyAddVertLerp must sample tex0..tex3 independently via uv0..uv3 (got rgb={rgb:?})"
+    );
+}
+
+#[test]
+fn p6_stage_b_badges_and_deform_invalidation_gpu() {
+    use rbr_render::{HudDashMode, HudState, HudWarnings, MenuTone, PostStageResultsOverlay};
+
+    let Some(root) = game_root() else {
+        return;
+    };
+    if !root.join("Cars/ACCENT/ACCENT.sgc").is_file() {
+        return;
+    }
+    let mut scene = SceneData::new();
+    let mut opts = CarLoadOptions::new("Cars/ACCENT/ACCENT.sgc");
+    opts.tyre = TyreKind::Gravel;
+    opts.dynamic_car = true;
+    load_car_into_scene(&root, &opts, &mut scene).expect("load ACCENT car");
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    let cam = Camera::look_at(Vec3::new(0.0, 2.2, 6.0), Vec3::new(0.0, 0.7, 0.0), 48.0);
+
+    // 1. Equal-revision car deformation invalidation forces GPU re-upload instead of skipping.
+    let mut zones_left = [0.0f32; 64];
+    for z in [1, 5, 6, 7] {
+        zones_left[z] = 1.0;
+    }
+    let disp1 = renderer.update_car_deformation(&zones_left, 1);
+    assert!(disp1 > 0.0, "initial revision 1 deformation must displace vertices");
+    assert_eq!(
+        renderer.update_car_deformation(&zones_left, 1),
+        0.0,
+        "duplicate revision without invalidation must be skipped"
+    );
+    let mut zones_right = [0.0f32; 64];
+    for z in [8, 9, 10] {
+        zones_right[z] = 1.0;
+    }
+    renderer.invalidate_car_deformation();
+    let disp2 = renderer.update_car_deformation(&zones_right, 1);
+    assert!(
+        disp2 > 0.0,
+        "invalidate_car_deformation must force GPU re-upload even when restored revision == 1"
+    );
+
+    // 2. Top-Right Mode Badges + PostStageResultsOverlay mode_badges GPU rendering check.
+    let clean_hud = HudState {
+        stage_name: "HARWOOD FOREST".to_string(),
+        surface_name: "GRAVEL".to_string(),
+        race_time_text: "01:12.40".to_string(),
+        penalty_text: None,
+        progress_01: 0.42,
+        distance_remaining_m: 1800.0,
+        distance_driven_m: 1300.0,
+        speed_kmh: 118.0,
+        engine_rpm: 6200.0,
+        redline_rpm: 7500.0,
+        turbo_boost_01: 0.6,
+        engine_temp_c: 90.0,
+        gear_label: "4".to_string(),
+        auto_shift: true,
+        throttle: 0.8,
+        brake: 0.0,
+        handbrake: 0.0,
+        steer: 0.0,
+        ffb_output: 0.0,
+        off_track: false,
+        call_for_help_penalty_s: 10.0,
+        call_for_help_key_label: "F".to_string(),
+        camera_label: "CHASE".to_string(),
+        input_label: "KB".to_string(),
+        audio_label: "OFF".to_string(),
+        dash_mode: HudDashMode::Digidash,
+        warnings: HudWarnings::default(),
+        virtual_mirror_active: false,
+        digidash_layout: None,
+        minidash_layout: None,
+        mechanical_alert: None,
+        pacenote: None,
+        banner: None,
+        pause_menu: None,
+        stage_results: None,
+        replay_theater: None,
+        pacenote_editor: None,
+        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
+        practice_badge: rbr_render::HudPracticeBadge::default(),
+    };
+    renderer.set_hud(Some(clean_hud.clone()));
+    let frame_clean = renderer.render_to_rgba8(1280, 720, &cam).expect("clean HUD");
+
+    let mut badged_hud = clean_hud.clone();
+    badged_hud.fidelity_mode = rbr_render::FidelityMode::StageBEnhanced;
+    badged_hud.practice_badge = rbr_render::HudPracticeBadge {
+        practice_tainted: true,
+        has_checkpoint: true,
+        rewinds_used: 2,
+    };
+    renderer.set_hud(Some(badged_hud));
+    let frame_badged = renderer.render_to_rgba8(1280, 720, &cam).expect("badged HUD");
+
+    let mut top_right_diff = 0usize;
+    let mut left_half_diff = 0usize;
+    for y in 0..720usize {
+        for x in 0..1280usize {
+            let o = (y * 1280 + x) * 4;
+            let dr = frame_clean[o].abs_diff(frame_badged[o]);
+            let dg = frame_clean[o + 1].abs_diff(frame_badged[o + 1]);
+            let db = frame_clean[o + 2].abs_diff(frame_badged[o + 2]);
+            if dr.max(dg).max(db) > 10 {
+                if x >= 900 && y <= 100 {
+                    top_right_diff += 1;
+                } else if x < 640 {
+                    left_half_diff += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        top_right_diff > 1_200,
+        "expected visible top-right Practice/Stage B pills, got {top_right_diff} diff px"
+    );
+    assert_eq!(
+        left_half_diff, 0,
+        "top-right pills must leave left half of HUD pixel-identical"
+    );
+
+    // PostStageResultsOverlay mode_badges renders cleanly vs clean Authentic empty mode_badges.
+    let mut res_clean = clean_hud.clone();
+    res_clean.stage_results = Some(PostStageResultsOverlay {
+        title: "STAGE COMPLETE // TIMING SHEET".to_string(),
+        stage_name: "HARWOOD FOREST".to_string(),
+        mode_badges: Vec::new(),
+        raw_time: "02:14.20".to_string(),
+        penalties: "0.0S".to_string(),
+        total_time: "02:14.20".to_string(),
+        split1: "00:44.10".to_string(),
+        split2: "01:30.50".to_string(),
+        max_speed: "152 KM/H".to_string(),
+        standings_title: "STAGE BENCHMARKS".to_string(),
+        standings_rows: vec![("1. DRIVER".to_string(), "02:14.20".to_string(), MenuTone::Heading)],
+        bulletins: Vec::new(),
+        footer_hint: "[ENTER] CONTINUE".to_string(),
+    });
+    renderer.set_hud(Some(res_clean.clone()));
+    let frame_res_clean = renderer.render_to_rgba8(1280, 720, &cam).expect("results clean");
+
+    let mut res_badged = res_clean;
+    res_badged.stage_results.as_mut().unwrap().mode_badges = vec![
+        ("PRACTICE - NO PB".to_string(), MenuTone::Warning),
+        ("STAGE B".to_string(), MenuTone::Accent),
+    ];
+    renderer.set_hud(Some(res_badged));
+    let frame_res_badged = renderer.render_to_rgba8(1280, 720, &cam).expect("results badged");
+    assert!(
+        count_diff_pixels(&frame_res_clean, &frame_res_badged, 10) > 1_000,
+        "PostStageResultsOverlay mode_badges must render visibly"
     );
 }

@@ -535,6 +535,35 @@ pub struct VehicleStateFingerprint {
     pub wheel_comp_vel_bits: [u32; 4],
 }
 
+/// Complete deterministic snapshot of every mutable physics field in [`VehicleSim`].
+///
+/// Captures rigid-body kinematics, tyres (thermal, wear, puncture, carcass deflection),
+/// struts, powertrain/brakes/cooling, damage & body deformation zones, auto-shift/FFB
+/// filters, knocked/dynamic props, headlights/wipers, and spare wheels.
+/// Static config, live user FFB settings, and live weather toggles (`road_wetness`,
+/// `ambient_temp_offset_k`) are intentionally preserved across restore.
+#[derive(Debug, Clone)]
+pub struct VehicleSnapshot {
+    pub tyre_states: [TyreDynamicState; 4],
+    pub strut_travel: [f32; 4],
+    pub strut_vel: [f32; 4],
+    pub powertrain: PowertrainState,
+    pub state: VehicleState,
+    pub ffb_torque_filtered: f32,
+    pub smoothed_steer: f32,
+    pub auto_shift_hold_s: f32,
+    pub auto_shift_redline_floor: Option<(usize, f32)>,
+    pub accum_dt: f32,
+    pub knocked_props: BTreeSet<u32>,
+    pub dynamic_props: Vec<DynamicPropBody>,
+    pub next_dynamic_prop_id: u32,
+    pub headlights_on: bool,
+    pub wiper_active: bool,
+    pub wiper_phase: f32,
+    pub wiper_moving_up: bool,
+    pub spare_wheels_remaining: u8,
+}
+
 /// Interactive fixed-timestep NGP 7.5 vehicle simulator.
 #[derive(Debug, Clone)]
 pub struct VehicleSim {
@@ -855,6 +884,71 @@ impl VehicleSim {
         self.wiper_stroke_event.take()
     }
 
+    /// Returns the immutable stage start spawn pose `(position_phys, forward_phys)`.
+    #[must_use]
+    pub const fn spawn_pose_phys(&self) -> (Vec3, Vec3) {
+        (self.spawn_pos_phys, self.spawn_fwd_phys)
+    }
+
+    /// Captures a leak-free, deterministic snapshot of all mutable physics state
+    /// for Quick Rewind and Practice Checkpoints.
+    #[must_use]
+    pub fn capture_snapshot(&self) -> VehicleSnapshot {
+        VehicleSnapshot {
+            tyre_states: self.tyre_states,
+            strut_travel: self.strut_travel,
+            strut_vel: self.strut_vel,
+            powertrain: self.powertrain,
+            state: self.state.clone(),
+            ffb_torque_filtered: self.ffb_torque_filtered,
+            smoothed_steer: self.smoothed_steer,
+            auto_shift_hold_s: self.auto_shift_hold_s,
+            auto_shift_redline_floor: self.auto_shift_redline_floor,
+            accum_dt: self.accum_dt,
+            knocked_props: self.knocked_props.clone(),
+            dynamic_props: self.dynamic_props.clone(),
+            next_dynamic_prop_id: self.next_dynamic_prop_id,
+            headlights_on: self.headlights_on,
+            wiper_active: self.wiper_active,
+            wiper_phase: self.wiper_phase,
+            wiper_moving_up: self.wiper_moving_up,
+            spare_wheels_remaining: self.spare_wheels_remaining,
+        }
+    }
+
+    /// Restores all mutable physics state from `snap`, preserving live user preferences
+    /// (`ffb_settings`, `road_wetness`, `ambient_temp_offset_k`), clearing any queued
+    /// wiper-stroke audio edge, and defensively clamping gear indices to the active setup.
+    pub fn restore_snapshot(&mut self, snap: &VehicleSnapshot) {
+        self.tyre_states = snap.tyre_states;
+        self.strut_travel = snap.strut_travel;
+        self.strut_vel = snap.strut_vel;
+        self.powertrain = snap.powertrain;
+        let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
+        self.powertrain.current_gear = self.powertrain.current_gear.min(max_gear);
+        self.powertrain.target_gear = self.powertrain.target_gear.min(max_gear);
+        self.state = snap.state.clone();
+        self.state.gear_idx = self.powertrain.current_gear;
+        self.state.target_gear = self.powertrain.target_gear;
+        self.state.road_wetness = self.road_wetness;
+        self.ffb_torque_filtered = snap.ffb_torque_filtered;
+        self.smoothed_steer = snap.smoothed_steer;
+        self.auto_shift_hold_s = snap.auto_shift_hold_s;
+        self.auto_shift_redline_floor = snap
+            .auto_shift_redline_floor
+            .map(|(g, v)| (g.min(max_gear), v));
+        self.accum_dt = snap.accum_dt;
+        self.knocked_props = snap.knocked_props.clone();
+        self.dynamic_props = snap.dynamic_props.clone();
+        self.next_dynamic_prop_id = snap.next_dynamic_prop_id;
+        self.headlights_on = snap.headlights_on;
+        self.wiper_active = snap.wiper_active;
+        self.wiper_phase = snap.wiper_phase;
+        self.wiper_moving_up = snap.wiper_moving_up;
+        self.wiper_stroke_event = None;
+        self.spare_wheels_remaining = snap.spare_wheels_remaining;
+    }
+
     /// Resets the car to the stage start line, snapped flush onto the `.col` terrain surface
     /// and aligned to the local road slope.
     pub fn reset(&mut self, stage: &StageCollision) {
@@ -874,7 +968,12 @@ impl VehicleSim {
         let mut rot = orientation_from_forward_phys(fwd_xy);
 
         // Probe terrain right beneath the target position to place car origin flush with road.
-        let hit_center = stage.ground_below(pos_phys.x, pos_phys.y, pos_phys.z);
+        let hit_center = stage.ground_below(pos_phys.x, pos_phys.y, pos_phys.z).or_else(|| {
+            stage.raycast_segment(
+                Vec3::new(pos_phys.x, pos_phys.y, pos_phys.z + 4.0),
+                Vec3::new(pos_phys.x, pos_phys.y, pos_phys.z - 40.0),
+            )
+        });
         let base_z = hit_center.as_ref().map_or(pos_phys.z, |h| h.position.z);
 
         // Align initial pitch/roll to the local road normal when it's a drivable slope.
@@ -2357,4 +2456,99 @@ pub fn flat_test_stage_with_surfaces(
         Some(mat_set),
         surfaces,
     )
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::surface::StageSurface;
+    use rbr_formats::lsp::LspDocument;
+
+    #[test]
+    fn vehicle_snapshot_restore_bit_exact_determinism() {
+        let doc = LspDocument::parse_str("((\"PhysicsEngine\"))").expect("valid LSP");
+        let cfg = CarPhysicsConfig::from_documents(
+            "SnapshotTest".into(),
+            StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .expect("minimal CarPhysicsConfig");
+        let stage = flat_test_stage(0);
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Gravel),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.2),
+            Vec3::NEG_Y,
+        );
+        let drive_in = CarInputs {
+            throttle: 0.85,
+            steer: 0.18,
+            auto_shift: true,
+            ..CarInputs::default()
+        };
+        for _ in 0..300 {
+            sim.step_fixed_once(&stage, drive_in);
+        }
+        // Exercise damage, knocked props, and wiper state in the snapshot.
+        sim.state.damage.deform_zones[3] = 0.42;
+        sim.state.damage.deform_revision = 5;
+        sim.knocked_props.insert(42);
+        sim.wiper_active = true;
+        sim.wiper_phase = 1.25;
+        sim.wiper_stroke_event = Some(true);
+
+        let snap = sim.capture_snapshot();
+
+        // Advance 600 substeps with mixed throttle/brake/steer.
+        for i in 0..600 {
+            let inp = CarInputs {
+                throttle: if i < 420 { 0.9 } else { 0.0 },
+                brake: if i >= 420 { 0.65 } else { 0.0 },
+                steer: ((i as f32) * 0.02).sin() * 0.35,
+                auto_shift: true,
+                ..CarInputs::default()
+            };
+            sim.step_fixed_once(&stage, inp);
+        }
+        let fp1 = sim.state.fingerprint();
+        let pt1_omega = sim.powertrain.engine_omega.to_bits();
+        let brake1_temp = sim.powertrain.brake_surf_temp_k[0].to_bits();
+        let tyre1_temp = sim.tyre_states[0].tread_temp_k.to_bits();
+
+        // Change live user preferences (must survive restore).
+        sim.ffb_settings.gain = 1.45;
+        sim.set_weather_conditions(0.5, 0.0);
+        sim.restore_snapshot(&snap);
+
+        assert!((sim.ffb_settings.gain - 1.45).abs() < 1e-6);
+        assert!((sim.road_wetness - 0.5).abs() < 1e-6);
+        assert!((sim.state.road_wetness - 0.5).abs() < 1e-6);
+        assert!(sim.take_wiper_stroke().is_none());
+        assert_eq!(sim.knocked_props.len(), 1);
+        assert!(sim.knocked_props.contains(&42));
+        assert_eq!(sim.state.damage.deform_revision, 5);
+
+        // Restore original dryness so the physics replay matches the first run bit-for-bit.
+        sim.set_weather_conditions(0.0, 0.0);
+        sim.restore_snapshot(&snap);
+        for i in 0..600 {
+            let inp = CarInputs {
+                throttle: if i < 420 { 0.9 } else { 0.0 },
+                brake: if i >= 420 { 0.65 } else { 0.0 },
+                steer: ((i as f32) * 0.02).sin() * 0.35,
+                auto_shift: true,
+                ..CarInputs::default()
+            };
+            sim.step_fixed_once(&stage, inp);
+        }
+        let fp2 = sim.state.fingerprint();
+        assert_eq!(fp1, fp2);
+        assert_eq!(pt1_omega, sim.powertrain.engine_omega.to_bits());
+        assert_eq!(brake1_temp, sim.powertrain.brake_surf_temp_k[0].to_bits());
+        assert_eq!(tyre1_temp, sim.tyre_states[0].tread_temp_k.to_bits());
+    }
 }

@@ -210,7 +210,7 @@ pub struct Renderer {
     car_lights: VehicleLightState,
     headlight_damage: [f32; 2],
     deformable_car_meshes: Vec<DeformableCarMesh>,
-    applied_deform_revision: u32,
+    applied_deform_revision: Option<u32>,
     animated_characters: Vec<AnimatedCharacterInstance>,
     lm_driver_config: LmDriverConfig,
     driver_anim: DriverAnimInput,
@@ -1121,7 +1121,7 @@ impl Renderer {
             car_lights: VehicleLightState::default(),
             headlight_damage: [0.0; 2],
             deformable_car_meshes: scene.deformable_car_meshes.clone(),
-            applied_deform_revision: 0,
+            applied_deform_revision: Some(0),
             animated_characters: scene.animated_characters.clone(),
             lm_driver_config,
             driver_anim: DriverAnimInput::default(),
@@ -1680,6 +1680,13 @@ impl Renderer {
         }
     }
 
+    /// Forces the next [`Self::update_car_deformation`] call to re-evaluate and re-upload GPU
+    /// mesh vertices even if the restored `VehicleDamageState::deform_revision` matches the
+    /// previously uploaded revision (e.g. after branching from a checkpoint into a different dent).
+    pub fn invalidate_car_deformation(&mut self) {
+        self.applied_deform_revision = None;
+    }
+
     /// Re-evaluates live `.sgc` car body vertex deformation (`HedgeHog3D.dll!0x10003b80`) whenever
     /// `revision` changes and streams updated vertices directly into the GPU vertex buffer.
     ///
@@ -1687,10 +1694,10 @@ impl Renderer {
     ///
     /// Provenance: hedgehog3d_dll:0x10003b80, hedgehog3d_dll:0x1000acf0
     pub fn update_car_deformation(&mut self, zone_damage: &[f32; 64], revision: u32) -> f32 {
-        if revision == self.applied_deform_revision || self.deformable_car_meshes.is_empty() {
+        if self.applied_deform_revision == Some(revision) || self.deformable_car_meshes.is_empty() {
             return 0.0;
         }
-        self.applied_deform_revision = revision;
+        self.applied_deform_revision = Some(revision);
 
         let mut max_disp = 0.0f32;
         let vstride = std::mem::size_of::<GpuVertex>() as u64;

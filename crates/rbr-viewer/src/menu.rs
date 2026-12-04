@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use rbr_formats::catalog::{CatalogCar, CatalogStage, GameCatalog, StageFormatKind};
 use rbr_formats::dls::{DlsFile, DlsStageMarkers};
+use rbr_formats::fidelity::FidelityMode;
 use rbr_formats::ini::{IniDoc, InputFilterConfig};
 use rbr_formats::lbs::{LbsDrivelinePoint, LbsFile};
 use rbr_formats::locale::{LocaleCode, LocaleStringTable};
@@ -52,8 +53,10 @@ pub const DEFAULT_FFB_DEADZONE_THRESHOLD: f32 = 0.08;
 
 /// Row index of the interactive 8-language `Strings/bstrings.*` selector inside `[5] CONTROLS`.
 pub const CONTROL_ROW_LANGUAGE: usize = 14;
+/// Row index of the Stage A / Stage B rules fidelity mode toggle inside `[5] CONTROLS`.
+pub const CONTROL_ROW_FIDELITY_MODE: usize = 15;
 /// First keybinding row index inside `[5] CONTROLS` (`BindAction::ALL` follows sequentially).
-pub const CONTROL_KEYBIND_ROW_START: usize = 15;
+pub const CONTROL_KEYBIND_ROW_START: usize = 16;
 /// Total interactive rows in `[5] CONTROLS`.
 pub const CONTROLS_ROW_COUNT: usize = CONTROL_KEYBIND_ROW_START + BindAction::ALL.len();
 
@@ -107,6 +110,7 @@ pub enum MenuCommand {
         voice_pack: String,
         pacenote_style: String,
         pacenote_lead_s: f32,
+        fidelity_mode: FidelityMode,
     },
     Quit,
 }
@@ -148,6 +152,7 @@ pub enum ActiveRunMode {
 pub enum SchoolAttemptOutcome {
     Failed(String),
     Medal(SchoolMedal),
+    PracticeOnly,
 }
 
 /// Stateful 6-tab native launcher, campaign, school, garage, controls & replay controller.
@@ -226,6 +231,7 @@ pub struct LauncherMenu {
     // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs & Profiles
     pub input_filter: InputFilterConfig,
     pub ffb_settings: FfbSettings,
+    pub fidelity_mode: FidelityMode,
     pub bindings: ControlBindings,
     pub awaiting_rebind: Option<BindAction>,
     pub voice_packs: Vec<VoicePackInfo>,
@@ -283,7 +289,7 @@ impl LauncherMenu {
         let catalog = GameCatalog::scan(game_root);
         let records = StageRecordBook::load(&saves_dir.join("records.ini"));
         let base_filter = load_rbr_input_filter_baseline(game_root);
-        let (input_filter, ffb_settings, locale_code) =
+        let (input_filter, ffb_settings, locale_code, fidelity_mode) =
             load_saved_controls(&saves_dir.join("controls.ini"), base_filter);
         let locale = LocaleStringTable::load_from_game_root(game_root, locale_code.ext()).ok();
         let season = SeasonData::load_from_game_root(game_root).unwrap_or_default();
@@ -442,6 +448,7 @@ impl LauncherMenu {
             selected_setup_row: 0,
             input_filter,
             ffb_settings,
+            fidelity_mode,
             bindings,
             awaiting_rebind: None,
             voice_packs,
@@ -565,6 +572,20 @@ impl LauncherMenu {
             &self.input_filter,
             &self.ffb_settings,
             self.locale_code,
+            self.fidelity_mode,
+        );
+    }
+
+    /// Switches the Stage A / Stage B rules fidelity mode live and immediately persists
+    /// `[FIDELITY] mode = ...` to `controls.ini`.
+    pub fn set_fidelity_mode(&mut self, mode: FidelityMode) {
+        self.fidelity_mode = mode;
+        let _ = save_controls(
+            &self.saves_dir.join("controls.ini"),
+            &self.input_filter,
+            &self.ffb_settings,
+            self.locale_code,
+            self.fidelity_mode,
         );
     }
 
@@ -673,14 +694,37 @@ impl LauncherMenu {
         }
     }
 
-    /// Builds the 7 Pause Menu action labels for the active locale while keeping dynamic CFH penalty.
+    /// Builds the 10 Pause Menu action labels for the active locale while keeping dynamic CFH penalty.
+    #[cfg(test)]
     #[must_use]
     pub fn build_pause_menu_items(&self, cfh_penalty_s: f32) -> Vec<String> {
+        self.build_pause_menu_items_with_splits(cfh_penalty_s, None, None)
+    }
+
+    /// Builds the 10 Pause Menu action labels with optional Split 1 / Split 2 distance labels.
+    #[must_use]
+    pub fn build_pause_menu_items_with_splits(
+        &self,
+        cfh_penalty_s: f32,
+        split1_km: Option<f32>,
+        split2_km: Option<f32>,
+    ) -> Vec<String> {
+        let s1_label = match split1_km {
+            Some(km) => format!("PRACTICE: SPLIT 1 ({km:.1} KM) [8]"),
+            None => "PRACTICE: SPLIT 1 [8]".to_string(),
+        };
+        let s2_label = match split2_km {
+            Some(km) => format!("PRACTICE: SPLIT 2 ({km:.1} KM) [9]"),
+            None => "PRACTICE: SPLIT 2 [9]".to_string(),
+        };
         vec![
             self.tr_ui("RESUME", "RESUME STAGE"),
             self.tr_ui("RESTART", "RESTART STAGE"),
             format!("{} (+{cfh_penalty_s:.0}S)", self.tr_ui("HELPCALL", "CALL FOR HELP")),
             format!("{} [O]", self.tr_ui("PACENOTES", "PACENOTE EDITOR")),
+            "PRACTICE: JUMP TO START [7]".to_string(),
+            s1_label,
+            s2_label,
             self.tr_ui("INPUT", "CONTROLS & KEYBINDINGS"),
             self.tr_ui("EXIT2MM", "STAGE & CAR LAUNCHER"),
             self.tr_ui("RETIRE", "RETIRE / QUIT"),
@@ -1364,6 +1408,7 @@ impl LauncherMenu {
             voice_pack: self.active_voice_pack_id(),
             pacenote_style: self.active_pacenote_style(),
             pacenote_lead_s: self.pacenote_lead_s,
+            fidelity_mode: self.fidelity_mode,
         }
     }
 
@@ -1482,8 +1527,9 @@ impl LauncherMenu {
         self.active_run_attempt_token = None;
     }
 
-    /// Returns whether a finish with `total_time_s`, `school_trigger_result`, and `attempt_token`
-    /// is a valid non-failed attempt that beats the current personal best for `stage_spec`.
+    /// Returns whether a finish with `total_time_s`, `school_trigger_result`, `attempt_token`,
+    /// and `practice_tainted` is a valid clean non-failed attempt that beats the current personal
+    /// best for `stage_spec`.
     #[must_use]
     pub fn would_record_pb(
         &self,
@@ -1491,8 +1537,9 @@ impl LauncherMenu {
         total_time_s: f32,
         school_trigger_result: &Option<Result<SchoolMedal, String>>,
         attempt_token: Option<u64>,
+        practice_tainted: bool,
     ) -> bool {
-        if !total_time_s.is_finite() || total_time_s <= 0.0 {
+        if practice_tainted || !total_time_s.is_finite() || total_time_s <= 0.0 {
             return false;
         }
         let valid = match self.active_run_mode {
@@ -1552,11 +1599,17 @@ impl LauncherMenu {
             damage_after_stage,
             school_trigger_result,
             attempt_token,
+            false,
         )
     }
 
     /// Submits a completed stage time using the actual driven `car_sgc` (for Service Park
     /// `repair.ini`) and `launching_profile_name` (for `stages_completed` attribution).
+    ///
+    /// When `practice_tainted` is `true` (Quick Rewind, Checkpoint Recall, or Instant Sector Jump
+    /// used during the run), short-circuits immediately with zero writes to PBs, ghosts, profiles,
+    /// Championship standings/Service Park, Hotseat turns, or Rally School medals, while keeping
+    /// any active `active_run_attempt_token` unconsumed for a subsequent clean `[R]` attempt.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_finish_for_context(
         &mut self,
@@ -1572,7 +1625,19 @@ impl LauncherMenu {
         damage_after_stage: VehicleDamageState,
         school_trigger_result: Option<Result<SchoolMedal, String>>,
         attempt_token: Option<u64>,
+        practice_tainted: bool,
     ) -> (bool, Option<String>) {
+        if practice_tainted {
+            self.last_school_outcome = if matches!(self.active_run_mode, ActiveRunMode::RallySchool { .. }) {
+                Some(SchoolAttemptOutcome::PracticeOnly)
+            } else {
+                None
+            };
+            let note = "PRACTICE RUN (REWIND/SECTOR USED) - NOT RECORDED. PRESS [R] FOR CLEAN ATTEMPT"
+                .to_string();
+            self.last_finish_note = Some(note.clone());
+            return (false, Some(note));
+        }
         let total_time_s = raw_time_s + penalties_s;
         let mut banner_note = None;
         let mut counts_for_pb_and_stats = total_time_s.is_finite() && total_time_s > 0.0;
@@ -2767,13 +2832,28 @@ impl LauncherMenu {
                             next.ext().to_ascii_uppercase()
                         ));
                     }
+                    CONTROL_ROW_FIDELITY_MODE => {
+                        let next = self.fidelity_mode.toggle();
+                        self.set_fidelity_mode(next);
+                        self.status_message = Some(format!(
+                            "RULES FIDELITY MODE: {} [{}]",
+                            next.menu_label(),
+                            next.menu_badge()
+                        ));
+                    }
                     _ => return MenuCommand::None,
                 }
                 return self.apply_controls_cmd();
             }
             KeyCode::KeyF => {
                 let path = self.saves_dir.join("controls.ini");
-                let r1 = save_controls(&path, &self.input_filter, &self.ffb_settings, self.locale_code);
+                let r1 = save_controls(
+                    &path,
+                    &self.input_filter,
+                    &self.ffb_settings,
+                    self.locale_code,
+                    self.fidelity_mode,
+                );
                 let r2 = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
                 self.save_active_profile();
                 match (r1, r2) {
@@ -2789,19 +2869,21 @@ impl LauncherMenu {
             KeyCode::KeyR => {
                 self.input_filter = load_rbr_input_filter_baseline(&self.game_root);
                 self.ffb_settings = FfbSettings::default();
+                self.fidelity_mode = FidelityMode::AuthenticNgp75;
                 self.bindings = ControlBindings::default();
                 self.pacenote_lead_s = 2.5;
-                // Preserve active UI language across controls/FFB defaults reset.
+                // Preserve active UI language across controls/FFB/fidelity defaults reset.
                 let _ = save_controls(
                     &self.saves_dir.join("controls.ini"),
                     &self.input_filter,
                     &self.ffb_settings,
                     self.locale_code,
+                    self.fidelity_mode,
                 );
                 let _ = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
                 self.save_active_profile();
                 self.status_message =
-                    Some("RESET CONTROLS, FFB & KEYBINDINGS TO DEFAULTS".to_string());
+                    Some("RESET CONTROLS, FFB, FIDELITY & KEYBINDINGS TO DEFAULTS".to_string());
                 return self.apply_controls_cmd();
             }
             KeyCode::Enter | KeyCode::Space => {
@@ -2828,6 +2910,15 @@ impl LauncherMenu {
                         self.tr_ui("LANGUAGE", "UI LANGUAGE"),
                         next.native_label(),
                         next.ext().to_ascii_uppercase()
+                    ));
+                    return self.apply_controls_cmd();
+                } else if self.selected_control_row == CONTROL_ROW_FIDELITY_MODE {
+                    let next = self.fidelity_mode.toggle();
+                    self.set_fidelity_mode(next);
+                    self.status_message = Some(format!(
+                        "RULES FIDELITY MODE: {} [{}]",
+                        next.menu_label(),
+                        next.menu_badge()
                     ));
                     return self.apply_controls_cmd();
                 } else if self.selected_control_row == 9 {
@@ -3490,7 +3581,8 @@ impl LauncherMenu {
                         self.selected_control_row = idx.min(max_row);
                         if self.selected_control_row >= CONTROL_KEYBIND_ROW_START {
                             self.handle_controls_key(KeyCode::Enter, can_resume)
-                        } else if already || matches!(self.selected_control_row, 9..=CONTROL_ROW_LANGUAGE)
+                        } else if already
+                            || matches!(self.selected_control_row, 9..=CONTROL_ROW_FIDELITY_MODE)
                         {
                             self.handle_controls_key(KeyCode::ArrowRight, can_resume)
                         } else {
@@ -3636,6 +3728,20 @@ impl LauncherMenu {
                                 MenuTone::Good,
                             ));
                         }
+                        Some(SchoolAttemptOutcome::PracticeOnly) => {
+                            standings_rows.push((
+                                "PRACTICE ATTEMPT".to_string(),
+                                "NOT RECORDED".to_string(),
+                                MenuTone::Warning,
+                            ));
+                        }
+                        None if res.practice_tainted => {
+                            standings_rows.push((
+                                "PRACTICE ATTEMPT".to_string(),
+                                "NOT RECORDED".to_string(),
+                                MenuTone::Warning,
+                            ));
+                        }
                         None => {
                             standings_rows.push((
                                 self.tr_ui("LESPASS", "YOUR AWARDED MEDAL"),
@@ -3704,9 +3810,18 @@ impl LauncherMenu {
             }
         }
 
+        let mut mode_badges = Vec::new();
+        if res.practice_tainted {
+            mode_badges.push(("PRACTICE - NO PB".to_string(), MenuTone::Warning));
+        }
+        if let Some(badge) = res.fidelity_mode.hud_badge() {
+            mode_badges.push((badge.to_string(), MenuTone::Accent));
+        }
+
         PostStageResultsOverlay {
             title,
             stage_name: stage_name.to_uppercase(),
+            mode_badges,
             raw_time: format_stage_time(res.raw_time_s),
             penalties: if res.penalties_s > 0.0 {
                 format!("+{:.1}S", res.penalties_s)
@@ -4920,6 +5035,17 @@ impl LauncherMenu {
                 bar_01: None,
                 checked: None,
             },
+            MenuPanelRow {
+                label: "RULES FIDELITY MODE".to_string(),
+                value_text: self.fidelity_mode.menu_label().to_string(),
+                badge: Some(self.fidelity_mode.menu_badge().to_string()),
+                badge_tone: match self.fidelity_mode {
+                    FidelityMode::AuthenticNgp75 => MenuTone::Good,
+                    FidelityMode::StageBEnhanced => MenuTone::Warning,
+                },
+                bar_01: None,
+                checked: None,
+            },
         ];
 
         for act in BindAction::ALL {
@@ -4980,6 +5106,14 @@ impl LauncherMenu {
                 left: format!("STYLE: {style_label}"),
                 right: format!("LEAD {:.1}S", self.pacenote_lead_s),
                 tone: MenuTone::Normal,
+            },
+            MenuDetailLine {
+                left: format!("FIDELITY: {}", self.fidelity_mode.menu_label()),
+                right: self.fidelity_mode.menu_badge().to_string(),
+                tone: match self.fidelity_mode {
+                    FidelityMode::AuthenticNgp75 => MenuTone::Good,
+                    FidelityMode::StageBEnhanced => MenuTone::Warning,
+                },
             },
             MenuDetailLine {
                 left: "ACTIVE DRIVING KEYS:".to_string(),
@@ -5180,12 +5314,13 @@ fn wrap_uppercase(text: &str, max_chars: usize) -> Vec<String> {
 fn load_saved_controls(
     path: &Path,
     base_filter: InputFilterConfig,
-) -> (InputFilterConfig, FfbSettings, LocaleCode) {
+) -> (InputFilterConfig, FfbSettings, LocaleCode, FidelityMode) {
     let mut filter = base_filter;
     let mut ffb = FfbSettings::default();
     let mut locale = LocaleCode::Eng;
+    let mut fidelity = FidelityMode::AuthenticNgp75;
     let Ok(bytes) = fs::read(path) else {
-        return (filter, ffb, locale);
+        return (filter, ffb, locale, fidelity);
     };
     let doc = IniDoc::parse_bytes(&bytes);
     if let Some(sec) = doc.section("UI")
@@ -5193,6 +5328,12 @@ fn load_saved_controls(
         && let Some(parsed) = LocaleCode::from_code(raw_lang)
     {
         locale = parsed;
+    }
+    if let Some(sec) = doc.section("FIDELITY")
+        && let Some(raw_mode) = sec.get_unquoted("mode")
+        && let Some(parsed) = FidelityMode::from_ini_value(raw_mode)
+    {
+        fidelity = parsed;
     }
     if let Some(sec) = doc.section("Filter") {
         if let Some(v) = sec.get_f32("kb_rise_rate")
@@ -5258,7 +5399,7 @@ fn load_saved_controls(
     if ffb.deadzone > 0.0 && !has_explicit_dz_threshold && ffb.deadzone_threshold <= 0.0 {
         ffb.deadzone_threshold = DEFAULT_FFB_DEADZONE_THRESHOLD;
     }
-    (filter, ffb, locale)
+    (filter, ffb, locale, fidelity)
 }
 
 fn save_controls(
@@ -5266,6 +5407,7 @@ fn save_controls(
     f: &InputFilterConfig,
     ffb: &FfbSettings,
     locale: LocaleCode,
+    fidelity: FidelityMode,
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -5273,8 +5415,9 @@ fn save_controls(
         fs::create_dir_all(parent)?;
     }
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n",
+        "[UI]\nlanguage = {}\n\n[FIDELITY]\nmode = {}\n\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n",
         locale.ext(),
+        fidelity.ini_value(),
         f.steer_digital.rise_rate,
         f.steer_digital.fall_rate,
         f.steer_digital.max_speed_fade,

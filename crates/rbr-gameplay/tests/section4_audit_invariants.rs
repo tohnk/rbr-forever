@@ -857,6 +857,8 @@ fn g1_3_jump_start_immediate_running_slow_backward_roll_reset_steps_and_cfh_guar
         impact_count: 0,
         tyres_changed: 0,
         max_speed_kmh: 100.0,
+        fidelity_mode: rbr_gameplay::FidelityMode::AuthenticNgp75,
+        practice_tainted: false,
     });
     assert!(sess.trigger_call_for_help().is_none());
     assert!(sess.trigger_spectator_recovery().is_none());
@@ -3017,4 +3019,183 @@ fn g2_4_rally_campaign_carries_championship_points_across_rallies() {
     let _ = std::fs::remove_file(&tmp_ini);
     assert_eq!(end_saved.get("Player"), Some(&20));
     assert_eq!(end_saved.get("R. Burns"), Some(&16));
+}
+
+#[test]
+fn stage_b_s4_1_fidelity_mode_prevents_outside_assistance_double_charge() {
+    use rbr_gameplay::FidelityMode;
+
+    let dl = straight_driveline(40, 10.0);
+    let markers = DlsStageMarkers {
+        start_m: 10.0,
+        split1_m: Some(150.0),
+        split2_m: Some(250.0),
+        finish_m: 380.0,
+        stop_control_m: Some(400.0),
+    };
+    let make_sess = || {
+        let mut sched = PaceNoteScheduler::new(
+            Vec::new(),
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        );
+        sched.set_callout_lead_s(2.5);
+        StageSession::from_parts(
+            "Stage B S4-1 Test".to_string(),
+            10,
+            dl.clone(),
+            markers,
+            sched,
+            Vec3::new(0.0, -10.0, 0.0),
+            true,
+        )
+    };
+    let idle_veh = VehicleState {
+        cog_pos_phys: Vec3::new(0.0, -50.0, 0.0),
+        ..VehicleState::default()
+    };
+    let wire_race_time = |s: &StageSession, v: &VehicleState| -> f32 {
+        let wire = NgpTelemetryPacket::from_live(s, v, &CarInputs::default(), None, None, 0.0625)
+            .encode_le();
+        f32::from_le_bytes(wire[12..16].try_into().unwrap())
+    };
+
+    // 1. Exact NGP 720 Hz 11/12/12/13 batch repro across all 3 tiers and both CFH + spectator:
+    //    under StageBEnhanced, frame 60 charges ONCE and frames 61..=200 NEVER double-charge!
+    let ngp_batch_dts = [
+        f32::from_bits(0x3c7a_4fa5),
+        f32::from_bits(0x3c88_8889),
+        f32::from_bits(0x3c88_8889),
+        f32::from_bits(0x3c93_e93f),
+    ];
+    for (rule, expected_pen) in [
+        (OutsideAssistanceRule::SeasonTier(1), 10.0),
+        (OutsideAssistanceRule::SeasonTier(2), 20.0),
+        (OutsideAssistanceRule::SeasonTier(3), 35.0),
+    ] {
+        for use_spectator in [false, true] {
+            let mut s = make_sess();
+            s.set_fidelity_mode(FidelityMode::StageBEnhanced);
+            s.set_outside_assistance_rule(rule);
+            if use_spectator {
+                assert!(s.trigger_spectator_recovery().is_some());
+            } else {
+                assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
+            }
+            for frame in 1..=200 {
+                let dt = ngp_batch_dts[(frame - 1) % 4];
+                let _ = s.update(&idle_veh, &CarInputs::default(), dt);
+                if frame == 59 {
+                    assert_eq!(s.penalties_s, 0.0);
+                } else if frame == 60 {
+                    assert!((s.penalties_s - expected_pen).abs() < 1e-4);
+                    if expected_pen == 35.0 {
+                        assert!((wire_race_time(&s, &idle_veh) - 36.0).abs() < 1e-5);
+                    }
+                } else if frame >= 61 {
+                    assert!(
+                        (s.penalties_s - expected_pen).abs() < 1e-4,
+                        "StageBEnhanced must never double-charge on frame {frame} (spectator={use_spectator}), got {}",
+                        s.penalties_s
+                    );
+                }
+            }
+            // A clean second recovery arms the latch anew and charges exactly one more penalty.
+            assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
+            for frame in 1..=90 {
+                let dt = ngp_batch_dts[(frame - 1) % 4];
+                let _ = s.update(&idle_veh, &CarInputs::default(), dt);
+            }
+            assert!(
+                (s.penalties_s - 2.0 * expected_pen).abs() < 1e-4,
+                "second recovery must charge exactly once more ({}), got {}",
+                2.0 * expected_pen,
+                s.penalties_s
+            );
+        }
+    }
+
+    // 2. Adversarial dt sweep (steady 12/720..=22/720 where even f64 back-subtraction fails,
+    //    plus zero/negative/NaN dt and mid-window superseding signal).
+    for k in 12..=22 {
+        let dt = (k as f32) / 720.0;
+        let mut s = make_sess();
+        s.set_fidelity_mode(FidelityMode::StageBEnhanced);
+        s.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(3));
+        assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
+        for _ in 0..240 {
+            let _ = s.update(&idle_veh, &CarInputs::default(), dt);
+        }
+        assert!(
+            (s.penalties_s - 35.0).abs() < 1e-4,
+            "steady {k}/720 must charge exactly once under StageBEnhanced, got {}",
+            s.penalties_s
+        );
+    }
+    {
+        let mut s = make_sess();
+        s.set_fidelity_mode(FidelityMode::StageBEnhanced);
+        s.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(3));
+        assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
+        let _ = s.update(&idle_veh, &CarInputs::default(), 0.0);
+        let _ = s.update(&idle_veh, &CarInputs::default(), -0.5);
+        let _ = s.update(&idle_veh, &CarInputs::default(), f32::NAN);
+        assert_eq!(s.penalties_s, 0.0);
+        // Cancel before 1.0 s by finishing -> 0 penalties.
+        assert!(s.finish_now().is_some());
+        assert_eq!(s.penalties_s, 0.0);
+    }
+
+    // 3. Mid-stage toggle & anti-laundering provenance semantics:
+    // (a) Authentic frame 60 charge -> switch to StageBEnhanced before frame 61 -> NO double charge!
+    {
+        let mut s = make_sess();
+        s.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(3));
+        assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
+        for frame in 1..=60 {
+            let _ = s.update(&idle_veh, &CarInputs::default(), ngp_batch_dts[(frame - 1) % 4]);
+        }
+        assert!((s.penalties_s - 35.0).abs() < 1e-4);
+        s.set_fidelity_mode(FidelityMode::StageBEnhanced);
+        let _ = s.update(&idle_veh, &CarInputs::default(), ngp_batch_dts[60 % 4]);
+        assert!((s.penalties_s - 35.0).abs() < 1e-4);
+        assert!(s.finish_now().is_some());
+        match &s.phase {
+            StagePhase::Finished(res) => assert_eq!(res.fidelity_mode, FidelityMode::StageBEnhanced),
+            _ => panic!("expected Finished"),
+        }
+    }
+    // (b) Toggling StageBEnhanced ON then OFF while paused (0 running ticks in Stage B) does NOT taint!
+    {
+        let mut s = make_sess();
+        s.set_fidelity_mode(FidelityMode::StageBEnhanced);
+        s.set_fidelity_mode(FidelityMode::AuthenticNgp75);
+        let _ = s.update(&idle_veh, &CarInputs::default(), 0.016);
+        assert!(s.finish_now().is_some());
+        match &s.phase {
+            StagePhase::Finished(res) => assert_eq!(res.fidelity_mode, FidelityMode::AuthenticNgp75),
+            _ => panic!("expected Finished"),
+        }
+    }
+    // (c) Running 1 tick in StageBEnhanced then toggling OFF cannot launder provenance; post-finish
+    //     toggle never mutates frozen StageResult; reset() clears latch while keeping fidelity_mode.
+    {
+        let mut s = make_sess();
+        s.set_fidelity_mode(FidelityMode::StageBEnhanced);
+        let _ = s.update(&idle_veh, &CarInputs::default(), 0.016);
+        s.set_fidelity_mode(FidelityMode::AuthenticNgp75);
+        let _ = s.update(&idle_veh, &CarInputs::default(), 0.016);
+        assert!(s.finish_now().is_some());
+        match &s.phase {
+            StagePhase::Finished(res) => assert_eq!(res.fidelity_mode, FidelityMode::StageBEnhanced),
+            _ => panic!("expected Finished"),
+        }
+        s.set_fidelity_mode(FidelityMode::AuthenticNgp75);
+        match &s.phase {
+            StagePhase::Finished(res) => assert_eq!(res.fidelity_mode, FidelityMode::StageBEnhanced),
+            _ => panic!("expected Finished"),
+        }
+        s.reset();
+        assert!(!s.stage_b_active_during_run);
+        assert_eq!(s.fidelity_mode, FidelityMode::AuthenticNgp75);
+    }
 }

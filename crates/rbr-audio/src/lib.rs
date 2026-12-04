@@ -1739,6 +1739,21 @@ impl AudioEngine {
             .request_stage_reset_with_gear(gear_idx, &self.shared_params);
     }
 
+    /// Full ordered stage audio reset synchronized to a restored [`VehicleState`] (used by Quick
+    /// Rewind, Practice Checkpoint recall, and Instant Sector Jump): primes `prev_water_depth` and
+    /// `prev_broken_props` from `vehicle` so rewinding into an active splash or broken-prop state
+    /// never triggers phantom wood-fence or water-splash SFX on frame 1, while atomically clearing
+    /// co-driver speech and aligning engine/gearbox audio to `vehicle.gear_idx`.
+    pub fn reset_stage_audio_for_state(&mut self, vehicle: &VehicleState) {
+        self.prev_water_depth = (sanitize_f32(vehicle.water_depth_m, 0.0) / 0.45).clamp(0.0, 1.0);
+        self.prev_broken_props = vehicle.broken_props_count;
+        self.wall_reflection_l = 0.0;
+        self.wall_reflection_r = 0.0;
+        self.doppler_ratio = 1.0;
+        self.mailbox
+            .request_stage_reset_with_gear(vehicle.gear_idx as i32, &self.shared_params);
+    }
+
     /// Full ordered stage audio reset preserving the currently published `gear_idx`.
     pub fn reset_stage_audio(&mut self) {
         let cur_gear = self.shared_params.load_gear();
@@ -2570,5 +2585,55 @@ mod tests {
         mailbox.request_stage_reset_with_gear(3, &shared);
         sync_mixer_inputs(&mut mixer, &shared, &mailbox);
         assert_eq!(mixer.params.gear_idx, 3);
+    }
+
+    #[test]
+    fn audio_reset_stage_for_state_no_phantom_prop_or_water_sfx() {
+        let mut engine = AudioEngine::new(Path::new("/nonexistent_rbr_test_root"), "XSARA", true);
+        let dummy_clip = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.4; 512],
+        });
+        // Prime SFX slots + a pending co-driver clip so phantom triggers would enqueue real commands.
+        engine.sfx.impacts_wood.push(Arc::clone(&dummy_clip));
+        engine.sfx.water_splash = Some(Arc::clone(&dummy_clip));
+        engine
+            .mailbox
+            .push_bounded(AudioCommand::EnqueueCodriverClip(Arc::clone(&dummy_clip)));
+
+        let mut vehicle = VehicleState {
+            gear_idx: 4,
+            speed_kmh: 65.0,
+            forward_speed_mps: 18.0,
+            water_depth_m: 0.25,
+            broken_props_count: 3,
+            ..VehicleState::default()
+        };
+        vehicle.linear_vel_phys = glam::Vec3::new(0.0, -18.0, 0.0);
+
+        engine.reset_stage_audio_for_state(&vehicle);
+        assert_eq!(engine.prev_broken_props, 3);
+        assert!(engine.prev_water_depth > 0.5);
+        assert_eq!(engine.shared_params.load_gear(), 4);
+        assert!(
+            engine.mailbox.inner.lock().unwrap().queue.is_empty(),
+            "stage reset must clear queued co-driver speech"
+        );
+
+        // Immediately updating spatial audio with the restored state must emit 0 phantom impacts/splashes.
+        engine.update_vehicle_spatial(
+            &vehicle,
+            &CarInputs::default(),
+            [SurfaceType::Gravel; 4],
+            false,
+            5.0,
+            15.0,
+            0.0,
+            [0.0; 4],
+        );
+        assert!(
+            engine.mailbox.inner.lock().unwrap().queue.is_empty(),
+            "restored broken_props_count and water_depth_m must not trigger phantom frame-1 SFX"
+        );
     }
 }

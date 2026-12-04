@@ -314,6 +314,9 @@ pub struct PauseMenuOverlay {
 pub struct PostStageResultsOverlay {
     pub title: String,
     pub stage_name: String,
+    /// Optional provenance / mode pills rendered cleanly below the header (`"STAGE B"`,
+    /// `"PRACTICE - NO PB"`). Empty in clean Authentic Stage A runs (0 visual delta).
+    pub mode_badges: Vec<(String, MenuTone)>,
     pub raw_time: String,
     pub penalties: String,
     pub total_time: String,
@@ -980,6 +983,21 @@ pub struct PaceNoteEditorOverlay {
     pub labels: PaceNoteEditorLabels,
 }
 
+/// Compact top-right Practice / Checkpoint status badge state (`Default` = clean / 0 quads).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HudPracticeBadge {
+    pub practice_tainted: bool,
+    pub has_checkpoint: bool,
+    pub rewinds_used: u16,
+}
+
+impl HudPracticeBadge {
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.practice_tainted || self.has_checkpoint
+    }
+}
+
 /// Complete per-frame rally HUD data snapshot passed to [`crate::Renderer::set_hud`].
 #[derive(Debug, Clone)]
 pub struct HudState {
@@ -1034,6 +1052,10 @@ pub struct HudState {
     pub replay_theater: Option<ReplayTheaterOverlay>,
     /// Optional Split-Wings In-Game Pacenote Editor overlay (`[O]` or Pause Menu).
     pub pacenote_editor: Option<PaceNoteEditorOverlay>,
+    /// Active/latched Stage A/B fidelity mode (`AuthenticNgp75` renders 0 extra quads).
+    pub fidelity_mode: rbr_formats::fidelity::FidelityMode,
+    /// Practice / Quick Rewind / Custom Checkpoint status badge (`Default` renders 0 extra quads).
+    pub practice_badge: HudPracticeBadge,
 }
 
 /// Full-screen async stage/car/replay loading progress overlay rendered on top of the swapchain
@@ -1470,6 +1492,11 @@ impl HudRenderer {
                 }
                 if let Some(pn) = &hud.pacenote {
                     draw_pacenote_card(&mut b, pn, sw, s, hud.virtual_mirror_active);
+                }
+                if hud.stage_results.is_none()
+                    && (hud.practice_badge.any() || hud.fidelity_mode.hud_badge().is_some())
+                {
+                    draw_top_right_mode_badges(&mut b, hud, sw, s, s);
                 }
                 match hud.dash_mode {
                     HudDashMode::Digidash => draw_digidash_cluster(&mut b, hud, sw, sh, s),
@@ -3071,7 +3098,28 @@ fn draw_stage_results_overlay_localized(
     let col_w = (pw - 52.0 * s) * 0.5;
     let lx = px + 18.0 * s;
     let rx = lx + col_w + 16.0 * s;
-    let top_y = py + 56.0 * s;
+    let top_y = if res.mode_badges.is_empty() {
+        py + 56.0 * s
+    } else {
+        let mut bx = lx;
+        let by = py + 47.0 * s;
+        let bh = 19.0 * s;
+        let max_x = px + pw - 18.0 * s;
+        for (badge_txt, tone) in &res.mode_badges {
+            let txt = truncate_hud_text_to_width(badge_txt, 1.05 * s, (max_x - bx - 14.0 * s).max(40.0 * s));
+            let bw = (b.text_width(&txt, 1.05 * s) + 14.0 * s).min((max_x - bx).max(24.0 * s));
+            if bx + bw > max_x + 0.5 {
+                break;
+            }
+            let accent = tone_color(*tone);
+            b.rect(bx, by, bw, bh, srgb(18, 26, 40, 0.96));
+            b.rect(bx, by, 3.0 * s, bh, accent);
+            b.rect_outline(bx, by, bw, bh, 1.0 * s, [accent[0], accent[1], accent[2], 0.72]);
+            b.text(bx + 8.0 * s, by + 4.5 * s, &txt, 1.05 * s, accent);
+            bx += bw + 8.0 * s;
+        }
+        py + 72.0 * s
+    };
 
     // Left pane: Sector splits + Total timing card
     let sec_hdr = truncate_hud_text_to_width(&locale.results_splits_header, 1.45 * s, col_w);
@@ -3138,6 +3186,82 @@ fn draw_stage_results_overlay_localized(
         1.25 * s,
         srgb(130, 212, 255, 0.98),
     );
+}
+
+/// Draws compact top-right provenance/practice badges (`[PRACTICE // NO PB]`, `[CP SET []]`,
+/// `[STAGE B]`) right-aligned inside a `286 * top_s` budget matching the Stage Timer width so
+/// they always clear the top-center Pacenote Card and never overlap Mid-Left Telemetry or Digidash.
+fn draw_top_right_mode_badges(
+    b: &mut HudBatch<'_>,
+    hud: &HudState,
+    sw: f32,
+    base_s: f32,
+    top_s: f32,
+) {
+    struct ModeBadgePill {
+        label: String,
+        bg: [f32; 4],
+        border: [f32; 4],
+        fg: [f32; 4],
+    }
+
+    let mut pills: Vec<ModeBadgePill> = Vec::with_capacity(3);
+    if hud.practice_badge.practice_tainted {
+        let label = if hud.practice_badge.rewinds_used > 0 {
+            format!("PRACTICE · REW x{}", hud.practice_badge.rewinds_used)
+        } else {
+            "PRACTICE // NO PB".to_string()
+        };
+        pills.push(ModeBadgePill {
+            label,
+            bg: srgb(38, 24, 8, 0.90),
+            border: srgb(245, 168, 36, 0.96),
+            fg: srgb(255, 222, 130, 1.0),
+        });
+    }
+    if hud.practice_badge.has_checkpoint {
+        pills.push(ModeBadgePill {
+            label: "CP SET []]".to_string(),
+            bg: srgb(10, 28, 42, 0.90),
+            border: srgb(72, 198, 255, 0.94),
+            fg: srgb(154, 228, 255, 1.0),
+        });
+    }
+    if let Some(badge) = hud.fidelity_mode.hud_badge() {
+        pills.push(ModeBadgePill {
+            label: badge.to_string(),
+            bg: srgb(14, 30, 48, 0.90),
+            border: srgb(96, 192, 255, 0.95),
+            fg: srgb(176, 228, 255, 1.0),
+        });
+    }
+    if pills.is_empty() {
+        return;
+    }
+
+    let x_right = sw - 18.0 * base_s;
+    let max_row_w = (286.0 * top_s).max(90.0 * base_s);
+    let min_x = (x_right - max_row_w).max(18.0 * base_s);
+    let pill_h = 20.0 * top_s;
+    let gap = 6.0 * top_s;
+    let text_s = 1.05 * top_s;
+
+    let mut cur_right = x_right;
+    let mut cur_y = 16.0 * base_s;
+    for (idx, pill) in pills.into_iter().enumerate() {
+        let label = truncate_hud_text_to_width(&pill.label, text_s, (max_row_w - 14.0 * top_s).max(40.0 * base_s));
+        let pw = (b.text_width(&label, text_s) + 14.0 * top_s).min(max_row_w);
+        if idx > 0 && cur_right - pw < min_x {
+            cur_right = x_right;
+            cur_y += pill_h + 4.0 * top_s;
+        }
+        let px = cur_right - pw;
+        b.rect(px, cur_y, pw, pill_h, pill.bg);
+        b.rect(px, cur_y, 3.0 * top_s, pill_h, pill.border);
+        b.rect_outline(px, cur_y, pw, pill_h, 1.0 * top_s, pill.border);
+        b.text_shadow(px + 8.0 * top_s, cur_y + 4.5 * top_s, &label, text_s, pill.fg);
+        cur_right = px - gap;
+    }
 }
 
 /// Maps localized stage/tyre surface pills across all 8 `bstrings.*` languages to authentic colors.
@@ -6916,8 +7040,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        MenuPanelRow, MenuTone, StageMinimapPreview, compute_panel_row_layout,
-        format_off_track_cfh_prompt, measure_hud_text_width, stage_minimap_rect,
+        HudBatch, HudDashMode, HudPracticeBadge, HudState, HudWarnings, MenuPanelRow, MenuTone,
+        StageMinimapPreview, compute_panel_row_layout, draw_top_right_mode_badges,
+        format_off_track_cfh_prompt, hud_ui_scale, measure_hud_text_width, stage_minimap_rect,
         truncate_hud_text_to_width,
     };
 
@@ -7076,6 +7201,8 @@ mod tests {
             stage_results: None,
             replay_theater: None,
             pacenote_editor: None,
+            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            practice_badge: HudPracticeBadge::default(),
         };
 
         let render_verts = |hud: &HudState| -> Vec<HudVertex> {
@@ -7173,6 +7300,8 @@ mod tests {
                 stage_results: None,
                 replay_theater: None,
                 pacenote_editor: None,
+            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            practice_badge: HudPracticeBadge::default(),
             };
 
             let mut verts: Vec<HudVertex> = Vec::new();
@@ -7312,6 +7441,8 @@ mod tests {
                     stage_results: None,
                     replay_theater: None,
                     pacenote_editor: None,
+            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            practice_badge: HudPracticeBadge::default(),
                 };
                 let mut verts = Vec::new();
                 let mut inds = Vec::new();
@@ -7518,6 +7649,8 @@ mod tests {
                 stage_results: None,
                 replay_theater: None,
                 pacenote_editor: None,
+            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            practice_badge: HudPracticeBadge::default(),
             };
             let mut tv = Vec::new();
             let mut ti = Vec::new();
@@ -7657,6 +7790,8 @@ mod tests {
                 stage_results: None,
                 replay_theater: None,
                 pacenote_editor: None,
+            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            practice_badge: HudPracticeBadge::default(),
             };
             let mut verts = Vec::new();
             let mut inds = Vec::new();
@@ -7739,6 +7874,8 @@ mod tests {
                 stage_results: None,
                 replay_theater: None,
                 pacenote_editor: None,
+            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            practice_badge: HudPracticeBadge::default(),
             };
             let mut tv = Vec::new();
             let mut ti = Vec::new();
@@ -8915,5 +9052,111 @@ mod tests {
         draw_pacenote_editor_overlay(&mut batch, &uni, 1280.0, 720.0, 1.0);
         assert!(!verts.is_empty());
         assert!(verts.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
+    }
+
+    #[test]
+    fn hud_top_right_mode_badges_clean_zero_and_clearance() {
+        // Clean Authentic state emits 0 quads.
+        let mut hud = HudState {
+            stage_name: "HARWOOD".to_string(),
+            surface_name: "GRAVEL".to_string(),
+            race_time_text: "00:42.10".to_string(),
+            penalty_text: None,
+            progress_01: 0.35,
+            distance_remaining_m: 1800.0,
+            distance_driven_m: 900.0,
+            speed_kmh: 120.0,
+            engine_rpm: 4000.0,
+            redline_rpm: 7500.0,
+            turbo_boost_01: 0.5,
+            engine_temp_c: 90.0,
+            gear_label: "4".to_string(),
+            auto_shift: true,
+            throttle: 0.7,
+            brake: 0.0,
+            handbrake: 0.0,
+            steer: 0.0,
+            ffb_output: 0.0,
+            off_track: false,
+            call_for_help_penalty_s: 10.0,
+            call_for_help_key_label: "F".to_string(),
+            camera_label: "CHASE".to_string(),
+            input_label: "KB".to_string(),
+            audio_label: "OFF".to_string(),
+            dash_mode: HudDashMode::Digidash,
+            warnings: HudWarnings::default(),
+            virtual_mirror_active: false,
+            digidash_layout: None,
+            minidash_layout: None,
+            mechanical_alert: None,
+            pacenote: None,
+            banner: None,
+            pause_menu: None,
+            stage_results: None,
+            replay_theater: None,
+            pacenote_editor: None,
+            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            practice_badge: HudPracticeBadge::default(),
+        };
+        let mut verts = Vec::new();
+        let mut inds = Vec::new();
+        {
+            let mut batch = HudBatch {
+                sw: 1280.0,
+                sh: 720.0,
+                verts: &mut verts,
+                inds: &mut inds,
+            };
+            draw_top_right_mode_badges(&mut batch, &hud, 1280.0, 1.0, 1.0);
+        }
+        assert!(verts.is_empty(), "clean Authentic HUD must emit 0 mode-badge quads");
+
+        // All 3 pills active simultaneously across 360p..4K must stay strictly right of Pacenote Card
+        // (`(sw + 408*s) * 0.5`) and inside viewport bounds.
+        hud.fidelity_mode = rbr_formats::fidelity::FidelityMode::StageBEnhanced;
+        hud.practice_badge = HudPracticeBadge {
+            practice_tainted: true,
+            has_checkpoint: true,
+            rewinds_used: 3,
+        };
+        for &(w, h) in &[(640u32, 360u32), (1280, 720), (1920, 1080), (3840, 2160)] {
+            let sw = w as f32;
+            let sh = h as f32;
+            let s = hud_ui_scale(sw, sh);
+            let mut v = Vec::new();
+            let mut i = Vec::new();
+            {
+                let mut batch = HudBatch {
+                    sw,
+                    sh,
+                    verts: &mut v,
+                    inds: &mut i,
+                };
+                draw_top_right_mode_badges(&mut batch, &hud, sw, s, s);
+            }
+            assert!(!v.is_empty());
+            let min_x = v
+                .iter()
+                .map(|p| (p.pos[0] * 0.5 + 0.5) * sw)
+                .fold(f32::INFINITY, f32::min);
+            let max_x = v
+                .iter()
+                .map(|p| (p.pos[0] * 0.5 + 0.5) * sw)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let min_y = v
+                .iter()
+                .map(|p| (0.5 - p.pos[1] * 0.5) * sh)
+                .fold(f32::INFINITY, f32::min);
+            let max_y = v
+                .iter()
+                .map(|p| (0.5 - p.pos[1] * 0.5) * sh)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let pacenote_right = (sw + 408.0 * s) * 0.5;
+            assert!(
+                min_x >= pacenote_right + 12.0 * s,
+                "badges must clear Pacenote Card at {w}x{h}: min_x={min_x}, pacenote_right={pacenote_right}"
+            );
+            assert!(max_x <= sw + 0.5 && min_y >= -0.5 && max_y <= sh * 0.35);
+        }
     }
 }
