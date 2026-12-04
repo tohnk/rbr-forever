@@ -48,8 +48,9 @@ use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
 use rbr_gameplay::{
     BannerKind, CALL_FOR_HELP_MAX_SPEED_MPS, DeterministicReplayConfig, DrivelineProjection,
     DrivelineTrack, OutsideAssistanceRule, PaceNoteLink, ReplayDrivelineCursor, ReplayPlayer,
-    ReplayPose, ReplayRecorder, SchoolTriggerSession, StageEvent, StagePhase, StageSession,
-    TracksideTvCameraController, UdpTelemetryBroadcaster, format_stage_time,
+    ReplayPose, ReplayRecorder, ReplayResetKind, ReplayTimelineSummary, SchoolTriggerSession,
+    StageEvent, StagePhase, StageSession, TracksideTvCameraController, TvCameraFrame,
+    UdpTelemetryBroadcaster, analyze_replay_timeline, format_stage_time,
     simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
 };
 use rbr_physics::{
@@ -63,11 +64,13 @@ use rbr_render::{
     DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudDashMode,
     HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon, HudPacenoteLink,
     HudPacenoteModifiers, HudState, HudWarnings, LoadingOverlayState, MenuHit, MenuTab,
-    PauseMenuOverlay, PostStageResultsOverlay, RenderError, Renderer, RendererConfig, SceneData,
-    StageLoadOptions, StartClockDisplayState, TurntableCarKey, TurntablePose, TyreKind,
-    VehicleLightState, WheelEffectInput, WindscreenOverlayInput, adapter_supports_hdr_msaa_4x,
-    load_car_into_scene, load_car_into_scene_with_progress, load_stage_with_progress,
-    menu_hit_test, pause_menu_hit_test, save_png, spawn_stage_start_marshals,
+    PauseMenuOverlay, PostStageResultsOverlay, REPLAY_SPEED_STEPS, RenderError, Renderer,
+    RendererConfig, ReplayCameraPill, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
+    ReplayTheaterOverlay, SceneData, StageLoadOptions, StartClockDisplayState, TurntableCarKey,
+    TurntablePose, TyreKind, VehicleLightState, WheelEffectInput, WindscreenOverlayInput,
+    adapter_supports_hdr_msaa_4x, load_car_into_scene, load_car_into_scene_with_progress,
+    load_stage_with_progress, menu_hit_test, pause_menu_hit_test, replay_theater_hit_test,
+    replay_theater_scrub_fraction, save_png, spawn_stage_start_marshals,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -579,6 +582,14 @@ struct ReplayRig<A = Option<AudioEngine>> {
     gear_shift_timer_s: f32,
     replay_just_seeked: bool,
     show_hud: bool,
+    dash_mode: HudDashMode,
+    clean_video: bool,
+    show_restore_pill: bool,
+    scrub_dragging: bool,
+    scrub_was_paused: bool,
+    theater_hovered: Option<ReplayTheaterHit>,
+    timeline: ReplayTimelineSummary,
+    last_tv_frame: Option<TvCameraFrame>,
     virtual_mirror_enabled: bool,
     digidash_layout: Arc<DigidashLayout>,
     minidash_layout: Arc<MinidashLayout>,
@@ -611,6 +622,14 @@ impl<A> ReplayRig<A> {
             gear_shift_timer_s: self.gear_shift_timer_s,
             replay_just_seeked: self.replay_just_seeked,
             show_hud: self.show_hud,
+            dash_mode: self.dash_mode,
+            clean_video: self.clean_video,
+            show_restore_pill: self.show_restore_pill,
+            scrub_dragging: self.scrub_dragging,
+            scrub_was_paused: self.scrub_was_paused,
+            theater_hovered: self.theater_hovered,
+            timeline: self.timeline,
+            last_tv_frame: self.last_tv_frame,
             virtual_mirror_enabled: self.virtual_mirror_enabled,
             digidash_layout: self.digidash_layout,
             minidash_layout: self.minidash_layout,
@@ -778,6 +797,21 @@ enum DriveCameraMode {
 }
 
 impl DriveCameraMode {
+    const ALL: [Self; 8] = [
+        Self::Chase,
+        Self::Bonnet,
+        Self::Bumper,
+        Self::Cockpit,
+        Self::Backseat,
+        Self::TracksideHero,
+        Self::TracksideTv,
+        Self::FreeFly,
+    ];
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|&m| m == self).unwrap_or(0)
+    }
+
     const fn next(self) -> Self {
         match self {
             Self::Chase => Self::Bonnet,
@@ -1947,6 +1981,7 @@ fn build_replay_scene_from_recording_prepared(
 
     let digidash_layout = Arc::new(load_digidash_layout(&cli.game_root, 1280));
     let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, 1280));
+    let timeline = analyze_replay_timeline(&rec, &driveline, Some(&sess_for_dl.markers));
 
     Ok((
         scene,
@@ -1969,6 +2004,18 @@ fn build_replay_scene_from_recording_prepared(
             headlights_on,
             replay_just_seeked: true,
             show_hud: !cli.no_hud,
+            dash_mode: if cli.no_hud {
+                HudDashMode::Off
+            } else {
+                HudDashMode::Digidash
+            },
+            clean_video: false,
+            show_restore_pill: false,
+            scrub_dragging: false,
+            scrub_was_paused: false,
+            theater_hovered: None,
+            timeline,
+            last_tv_frame: None,
             virtual_mirror_enabled: true,
             digidash_layout,
             minidash_layout,
@@ -2158,6 +2205,69 @@ fn build_hud_state(
         banner,
         pause_menu,
         stage_results,
+        replay_theater: None,
+    }
+}
+
+fn build_replay_theater_overlay(rig: &ReplayRig) -> ReplayTheaterOverlay {
+    let raw_dur = rig.player.duration_s();
+    let dur = if raw_dur.is_finite() && raw_dur > 0.0 {
+        raw_dur
+    } else {
+        0.0
+    };
+    let progress_01 = if dur > 1e-4 {
+        (rig.player.time_s / dur).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dash_mode = if rig.show_hud && !rig.clean_video {
+        rig.dash_mode
+    } else {
+        HudDashMode::Off
+    };
+    let tv_zone_label = if rig.cam_mode == DriveCameraMode::TracksideTv {
+        rig.last_tv_frame.map(|tv| {
+            let src = if tv.authored_dls { "DLS" } else { "AUTO" };
+            format!("TV {}/{} {src}", tv.zone_index + 1, tv.total_zones.max(1))
+        })
+    } else {
+        None
+    };
+    let reset_markers = rig
+        .timeline
+        .reset_markers
+        .iter()
+        .map(|&(frac_01, kind)| ReplayResetMarker {
+            frac_01,
+            is_start_respawn: kind == ReplayResetKind::StartRespawn,
+        })
+        .collect();
+    let cameras = DriveCameraMode::ALL
+        .iter()
+        .map(|m| ReplayCameraPill {
+            label: m.label().to_string(),
+        })
+        .collect();
+
+    ReplayTheaterOverlay {
+        paused: rig.player.paused,
+        scrubbing: rig.scrub_dragging,
+        clean_video: rig.clean_video,
+        show_restore_pill: rig.show_restore_pill,
+        progress_01,
+        time_text: format_stage_time(rig.player.time_s),
+        duration_text: format_stage_time(dur),
+        speed_scale: rig.player.speed_scale,
+        dash_mode,
+        split1_frac: rig.timeline.split1_frac,
+        split2_frac: rig.timeline.split2_frac,
+        reset_markers,
+        cameras,
+        active_camera: rig.cam_mode.index(),
+        tv_zone_label,
+        hovered: rig.theater_hovered,
+        labels: ReplayTheaterLabels::default(),
     }
 }
 
@@ -2170,7 +2280,7 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
     };
     let dur = rig.player.duration_s().max(0.01);
     let progress = (rig.player.time_s / dur).clamp(0.0, 1.0);
-    let banner = if rig.player.paused {
+    let banner = if rig.player.paused && !rig.scrub_dragging {
         Some(HudBannerDisplay {
             title: "REPLAY PAUSED".to_string(),
             subtitle: "[SPACE] RESUME   [LEFT/RIGHT] SCRUB   [TAB] MENU".to_string(),
@@ -2238,8 +2348,8 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
         camera_label: rig.cam_mode.label().to_string(),
         input_label: "RPL".to_string(),
         audio_label,
-        dash_mode: if rig.show_hud {
-            HudDashMode::Digidash
+        dash_mode: if rig.show_hud && !rig.clean_video {
+            rig.dash_mode
         } else {
             HudDashMode::Off
         },
@@ -2250,7 +2360,7 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
         },
         virtual_mirror_active: resolve_rearview_mirror_flags(
             rig.cam_mode,
-            rig.virtual_mirror_enabled,
+            rig.virtual_mirror_enabled && !rig.clean_video,
         )
         .1,
         digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
@@ -2260,6 +2370,7 @@ fn build_replay_hud_state(rig: &ReplayRig, pose: &ReplayPose) -> HudState {
         banner,
         pause_menu: None,
         stage_results: None,
+        replay_theater: Some(build_replay_theater_overlay(rig)),
     }
 }
 
@@ -2322,6 +2433,7 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
         }),
         pause_menu: None,
         stage_results: None,
+        replay_theater: None,
     }
 }
 
@@ -2592,7 +2704,7 @@ fn sync_renderer_to_replay_pose(
     );
     renderer.set_hide_driver_in_cockpit(rrig.cam_mode == DriveCameraMode::Cockpit);
     let (mirror_rtt, mirror_virtual) =
-        resolve_rearview_mirror_flags(rrig.cam_mode, rrig.virtual_mirror_enabled);
+        resolve_rearview_mirror_flags(rrig.cam_mode, rrig.virtual_mirror_enabled && !rrig.clean_video);
     renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
     renderer.set_start_clock_state(StartClockDisplayState::from_seconds(
         rrig.player.time_s,
@@ -3296,15 +3408,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     true,
                 );
                 rrig.tv_driveline_proj = Some(proj);
-                let car_vel_r =
-                    pose.render_forward.normalize_or(Vec3::Z) * (pose.frame.speed_kmh / 3.6);
-                sync_renderer_to_replay_pose(&mut renderer, &rrig, &pose, car_vel_r, 0.25);
                 let mut eye = Vec3::NAN;
                 let mut target = Vec3::NAN;
                 let aspect = cli.width as f32 / cli.height.max(1) as f32;
-                if cli.tv_cam {
+                let cam_out = if cli.tv_cam {
                     let dist_m = proj.distance_m;
                     let tv = rrig.tv_cam.evaluate(dist_m, car_pos_phys, Vec3::ZERO, 1.0);
+                    rrig.last_tv_frame = Some(tv);
                     eprintln!(
                         "TV camera active: cam_id={} zone={}/{} fov={:.1} deg (authored_dls={})",
                         tv.active_cam_id,
@@ -3315,6 +3425,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
                 } else {
+                    rrig.last_tv_frame = None;
                     compute_chase_camera_from_pose(
                         pose.body_render_mat,
                         pose.render_cog_pos,
@@ -3327,7 +3438,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &mut target,
                         10.0,
                     )
-                }
+                };
+                let car_vel_r =
+                    pose.render_forward.normalize_or(Vec3::Z) * (pose.frame.speed_kmh / 3.6);
+                sync_renderer_to_replay_pose(&mut renderer, &rrig, &pose, car_vel_r, 0.25);
+                cam_out
             } else if cli.open_menu {
                 Camera::from_preset(cli.camera, scene.start_pose)
             } else {
@@ -4474,6 +4589,270 @@ impl ViewerApp {
         self.turntable_last_cursor = None;
     }
 
+    fn reset_replay_scrub_drag(&mut self) {
+        if let Some(rrig) = self.replay_rig.as_mut() {
+            if rrig.scrub_dragging {
+                rrig.scrub_dragging = false;
+                rrig.player.paused = rrig.scrub_was_paused;
+            }
+            rrig.theater_hovered = None;
+        }
+    }
+
+    fn seek_replay_to(&mut self, target_t: f32) {
+        let Some(rrig) = self.replay_rig.as_mut() else {
+            return;
+        };
+        let raw_dur = rrig.player.duration_s();
+        let dur = if raw_dur.is_finite() && raw_dur > 0.0 {
+            raw_dur
+        } else {
+            0.0
+        };
+        let t = if target_t.is_finite() {
+            target_t.clamp(0.0, dur)
+        } else {
+            0.0
+        };
+        rrig.player.time_s = t;
+        rrig.prev_replay_time_s = t;
+        rrig.prev_replay_pos_r = None;
+        rrig.gear_shift_timer_s = 0.0;
+        rrig.smooth_cam_eye = Vec3::NAN;
+        rrig.smooth_cam_target = Vec3::NAN;
+        rrig.replay_just_seeked = true;
+        self.prev_cam_eye = None;
+        rrig.tv_driveline_proj = None;
+        rrig.tv_driveline_cursor = ReplayDrivelineCursor::default();
+        rrig.tv_cam.reset();
+        rrig.last_tv_frame = None;
+        let dest_gear = rrig
+            .player
+            .recording
+            .sample_at(t)
+            .map_or(2, |f| f.gear_idx);
+        if let Some(audio) = rrig.audio.as_mut() {
+            audio.reset_stage_audio_with_gear(i32::from(dest_gear));
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.reset_triggered_characters();
+            renderer.clear_windscreen();
+        }
+    }
+
+    fn step_replay_frame(&mut self, forward: bool) {
+        let target_t = {
+            let Some(rrig) = self.replay_rig.as_mut() else {
+                return;
+            };
+            let frames = &rrig.player.recording.frames;
+            if frames.is_empty() {
+                return;
+            }
+            rrig.player.paused = true;
+            let cur = if rrig.player.time_s.is_finite() {
+                rrig.player.time_s
+            } else {
+                0.0
+            };
+            if forward {
+                let idx = frames.partition_point(|f| f.time_s <= cur + 1e-4);
+                frames
+                    .get(idx)
+                    .map_or_else(|| rrig.player.duration_s(), |f| f.time_s)
+            } else {
+                let idx = frames
+                    .partition_point(|f| f.time_s < cur - 1e-4)
+                    .saturating_sub(1);
+                frames[idx].time_s
+            }
+        };
+        self.seek_replay_to(target_t);
+    }
+
+    fn set_replay_camera(&mut self, mode: DriveCameraMode) {
+        if let Some(rrig) = self.replay_rig.as_mut() {
+            rrig.cam_mode = mode;
+            rrig.smooth_cam_eye = Vec3::NAN;
+            rrig.smooth_cam_target = Vec3::NAN;
+            rrig.tv_cam.reset();
+            if mode != DriveCameraMode::TracksideTv {
+                rrig.last_tv_frame = None;
+            }
+        }
+        self.prev_cam_eye = None;
+        self.reset_mouse_drag();
+    }
+
+    fn toggle_replay_clean_video(&mut self) {
+        let entering_clean = {
+            let Some(rrig) = self.replay_rig.as_mut() else {
+                return;
+            };
+            rrig.clean_video = !rrig.clean_video;
+            rrig.show_restore_pill = false;
+            rrig.theater_hovered = None;
+            rrig.clean_video
+        };
+        if entering_clean {
+            self.reset_replay_scrub_drag();
+        }
+    }
+
+    fn handle_replay_mouse_press_headless(&mut self) -> bool {
+        if self.active_load.is_some() || self.menu.open || self.pause_menu_open {
+            return false;
+        }
+        let hit = {
+            let Some(rrig) = self.replay_rig.as_ref() else {
+                return false;
+            };
+            let overlay = build_replay_theater_overlay(rrig);
+            replay_theater_hit_test((self.width, self.height), self.mouse_pos, &overlay)
+        };
+        let Some(hit) = hit else {
+            return false;
+        };
+        match hit {
+            ReplayTheaterHit::TimelineScrub(frac) => {
+                let target_t = {
+                    let Some(rrig) = self.replay_rig.as_mut() else {
+                        return false;
+                    };
+                    rrig.scrub_was_paused = rrig.player.paused;
+                    rrig.player.paused = true;
+                    rrig.scrub_dragging = true;
+                    rrig.theater_hovered = Some(ReplayTheaterHit::TimelineScrub(frac));
+                    frac * rrig.player.duration_s().max(0.0)
+                };
+                self.seek_replay_to(target_t);
+                true
+            }
+            ReplayTheaterHit::PlayPause => {
+                if let Some(rrig) = self.replay_rig.as_mut() {
+                    rrig.player.paused = !rrig.player.paused;
+                }
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                true
+            }
+            ReplayTheaterHit::StepBack => {
+                self.step_replay_frame(false);
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                true
+            }
+            ReplayTheaterHit::StepForward => {
+                self.step_replay_frame(true);
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                true
+            }
+            ReplayTheaterHit::Speed(idx) => {
+                if let (Some(rrig), Some(&spd)) =
+                    (self.replay_rig.as_mut(), REPLAY_SPEED_STEPS.get(idx))
+                {
+                    rrig.player.speed_scale = spd;
+                }
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                true
+            }
+            ReplayTheaterHit::CycleSpeed => {
+                if let Some(rrig) = self.replay_rig.as_mut() {
+                    let cur = rrig.player.speed_scale;
+                    let next = REPLAY_SPEED_STEPS
+                        .iter()
+                        .copied()
+                        .find(|&s| s > cur + 1e-3)
+                        .unwrap_or(REPLAY_SPEED_STEPS[0]);
+                    rrig.player.speed_scale = next;
+                }
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                true
+            }
+            ReplayTheaterHit::Camera(idx) => {
+                if let Some(&mode) = DriveCameraMode::ALL.get(idx) {
+                    self.set_replay_camera(mode);
+                }
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                true
+            }
+            ReplayTheaterHit::CycleCamera => {
+                if let Some(next_mode) = self.replay_rig.as_ref().map(|r| r.cam_mode.next()) {
+                    self.set_replay_camera(next_mode);
+                }
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                true
+            }
+            ReplayTheaterHit::ToggleCleanVideo => {
+                self.toggle_replay_clean_video();
+                self.play_ui_sfx(UiSfxKind::Confirm);
+                true
+            }
+        }
+    }
+
+    fn handle_replay_mouse_move_headless(&mut self, mx: f32, my: f32) -> bool {
+        self.mouse_pos = (mx, my);
+        if self.active_load.is_some() || self.menu.open || self.pause_menu_open {
+            return false;
+        }
+        let Some(rrig) = self.replay_rig.as_ref() else {
+            return false;
+        };
+        if rrig.scrub_dragging {
+            let overlay = build_replay_theater_overlay(rrig);
+            if let Some(frac) = replay_theater_scrub_fraction((self.width, self.height), mx, &overlay)
+            {
+                let target_t = frac * rrig.player.duration_s().max(0.0);
+                self.seek_replay_to(target_t);
+                if let Some(rrig_mut) = self.replay_rig.as_mut() {
+                    rrig_mut.theater_hovered = Some(ReplayTheaterHit::TimelineScrub(frac));
+                }
+            }
+            return true;
+        }
+        if self.mouse_dragging {
+            if let Some(rrig_mut) = self.replay_rig.as_mut() {
+                rrig_mut.theater_hovered = None;
+            }
+            return false;
+        }
+        let sw = self.width.max(1) as f32;
+        let sh = self.height.max(1) as f32;
+        let ui_scale = (sw / 1280.0).min(sh / 720.0).clamp(0.50, 2.25);
+        if let Some(rrig_mut) = self.replay_rig.as_mut() {
+            if rrig_mut.clean_video {
+                rrig_mut.show_restore_pill = my.is_finite() && my >= sh - 64.0 * ui_scale;
+            } else {
+                rrig_mut.show_restore_pill = false;
+            }
+            let overlay = build_replay_theater_overlay(rrig_mut);
+            rrig_mut.theater_hovered =
+                replay_theater_hit_test((self.width, self.height), (mx, my), &overlay);
+        }
+        false
+    }
+
+    fn handle_replay_mouse_release_headless(&mut self) {
+        if let Some(rrig) = self.replay_rig.as_mut()
+            && rrig.scrub_dragging
+        {
+            rrig.scrub_dragging = false;
+            rrig.player.paused = rrig.scrub_was_paused;
+        }
+    }
+
+    fn handle_window_focus_headless(&mut self, focused: bool) {
+        self.window_focused = focused;
+        self.input_mgr.set_window_focused(focused);
+        if !focused {
+            self.keys_down.clear();
+            self.mouse_dragging = false;
+            self.last_cursor = None;
+            self.reset_turntable_drag();
+            self.reset_replay_scrub_drag();
+            self.input_mgr.stop_ffb();
+        }
+    }
+
     fn clear_turntable_preview(&mut self) {
         self.reset_turntable_drag();
         self.turntable_loader.cancel_and_clear();
@@ -5161,6 +5540,7 @@ impl ViewerApp {
             return false;
         }
         self.reset_mouse_drag();
+        self.reset_replay_scrub_drag();
         self.input_mgr.drain_events();
         self.input_mgr.stop_ffb();
 
@@ -5996,31 +6376,11 @@ impl ViewerApp {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.clear_effects();
             }
-        } else if let Some(rrig) = self.replay_rig.as_mut() {
-            rrig.player.time_s = 0.0;
-            rrig.player.paused = false;
-            rrig.prev_replay_time_s = 0.0;
-            rrig.prev_replay_pos_r = None;
-            rrig.gear_shift_timer_s = 0.0;
-            rrig.smooth_cam_eye = Vec3::NAN;
-            rrig.smooth_cam_target = Vec3::NAN;
-            rrig.replay_just_seeked = true;
-            rrig.tv_driveline_proj = None;
-            rrig.tv_driveline_cursor = ReplayDrivelineCursor::default();
-            rrig.tv_cam.reset();
-            let init_gear = rrig
-                .player
-                .recording
-                .frames
-                .first()
-                .map_or(2, |f| f.gear_idx);
-            if let Some(audio) = rrig.audio.as_mut() {
-                audio.reset_stage_audio_with_gear(i32::from(init_gear));
+        } else if self.replay_rig.is_some() {
+            if let Some(rrig) = self.replay_rig.as_mut() {
+                rrig.player.paused = false;
             }
-            if let Some(renderer) = self.renderer.as_mut() {
-                renderer.reset_triggered_characters();
-                renderer.clear_windscreen();
-            }
+            self.seek_replay_to(0.0);
         }
     }
 
@@ -6030,6 +6390,7 @@ impl ViewerApp {
         }
         if self.menu.open {
             self.reset_mouse_drag();
+            self.reset_replay_scrub_drag();
             self.input_mgr.drain_events();
             self.input_mgr.stop_ffb();
             self.turntable_orbit.step(dt, self.turntable_dragging);
@@ -6074,6 +6435,7 @@ impl ViewerApp {
         // In-Stage Pause Menu modal: freeze physics/stage clock, play subtle frontend music & keep UI SFX live.
         if self.pause_menu_open {
             self.reset_mouse_drag();
+            self.reset_replay_scrub_drag();
             self.input_mgr.drain_events();
             self.input_mgr.stop_ffb();
             let pause_overlay = self.build_pause_overlay();
@@ -6161,23 +6523,27 @@ impl ViewerApp {
                 // the current frame's actual listener pose.
                 if rrig.cam_mode == DriveCameraMode::TracksideTv {
                     let tv = rrig.tv_cam.evaluate(proj.distance_m, car_pos_phys, Vec3::ZERO, dt);
+                    rrig.last_tv_frame = Some(tv);
                     rrig.smooth_cam_eye = tv.eye_render;
                     rrig.smooth_cam_target = tv.target_render;
                     self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg);
-                } else if rrig.cam_mode != DriveCameraMode::FreeFly {
-                    let aspect = self.width as f32 / self.height.max(1) as f32;
-                    self.camera = compute_chase_camera_from_pose(
-                        pose.body_render_mat,
-                        pose.render_cog_pos,
-                        pose.render_forward,
-                        self.scene.car_ini.as_ref(),
-                        self.scene.car_ground_offset_y,
-                        aspect,
-                        rrig.cam_mode,
-                        &mut rrig.smooth_cam_eye,
-                        &mut rrig.smooth_cam_target,
-                        dt,
-                    );
+                } else {
+                    rrig.last_tv_frame = None;
+                    if rrig.cam_mode != DriveCameraMode::FreeFly {
+                        let aspect = self.width as f32 / self.height.max(1) as f32;
+                        self.camera = compute_chase_camera_from_pose(
+                            pose.body_render_mat,
+                            pose.render_cog_pos,
+                            pose.render_forward,
+                            self.scene.car_ini.as_ref(),
+                            self.scene.car_ground_offset_y,
+                            aspect,
+                            rrig.cam_mode,
+                            &mut rrig.smooth_cam_eye,
+                            &mut rrig.smooth_cam_target,
+                            dt,
+                        );
+                    }
                 }
 
                 let cam_vel_render = if let Some(prev) = self.prev_cam_eye
@@ -6292,7 +6658,7 @@ impl ViewerApp {
                 if let Some(audio) = rrig.audio.as_mut() {
                     audio.set_muted(rrig.audio_muted);
                     audio.set_vehicle_paused(rrig.player.paused);
-                    audio.set_music_mode(if rrig.player.paused {
+                    audio.set_music_mode(if rrig.player.paused && !rrig.scrub_dragging {
                         MusicMode::Replay
                     } else {
                         MusicMode::Off
@@ -7010,6 +7376,7 @@ impl ViewerApp {
                         self.play_ui_sfx(UiSfxKind::Back);
                         self.input_mgr.stop_ffb();
                         self.reset_mouse_drag();
+                        self.reset_replay_scrub_drag();
                         self.menu.open = true;
                         self.keys_down.clear();
                         return false;
@@ -7020,13 +7387,14 @@ impl ViewerApp {
                     self.play_ui_sfx(UiSfxKind::Confirm);
                     self.input_mgr.stop_ffb();
                     self.reset_mouse_drag();
+                    self.reset_replay_scrub_drag();
                     self.menu.open = true;
                     self.keys_down.clear();
                     return false;
                 }
 
                 // Replay playback keyboard controls
-                if !repeat && self.replay_rig.is_some() {
+                if self.replay_rig.is_some() {
                     let cycle_cam_bound = !self
                         .input_mgr
                         .binding_name(BindAction::CycleCamera)
@@ -7037,118 +7405,101 @@ impl ViewerApp {
                     } else {
                         code == KeyCode::KeyC
                     };
-                    if let Some(rrig) = self.replay_rig.as_mut() {
-                        if is_replay_cycle_cam {
-                            rrig.cam_mode = rrig.cam_mode.next();
-                            rrig.smooth_cam_eye = Vec3::NAN;
-                            rrig.smooth_cam_target = Vec3::NAN;
-                            self.prev_cam_eye = None;
+                    if !repeat && is_replay_cycle_cam {
+                        if let Some(next_mode) = self.replay_rig.as_ref().map(|r| r.cam_mode.next())
+                        {
+                            self.set_replay_camera(next_mode);
+                        }
+                        return false;
+                    }
+                    match code {
+                        KeyCode::ArrowRight => {
+                            let target_t = self
+                                .replay_rig
+                                .as_ref()
+                                .map_or(0.0, |r| r.player.time_s + 5.0);
+                            self.seek_replay_to(target_t);
                             return false;
                         }
-                        match code {
-                            KeyCode::Space => {
+                        KeyCode::ArrowLeft => {
+                            let target_t = self
+                                .replay_rig
+                                .as_ref()
+                                .map_or(0.0, |r| r.player.time_s - 5.0);
+                            self.seek_replay_to(target_t);
+                            return false;
+                        }
+                        KeyCode::Comma => {
+                            self.step_replay_frame(false);
+                            return false;
+                        }
+                        KeyCode::Period => {
+                            self.step_replay_frame(true);
+                            return false;
+                        }
+                        KeyCode::Space if !repeat => {
+                            if let Some(rrig) = self.replay_rig.as_mut() {
                                 rrig.player.paused = !rrig.player.paused;
-                                return false;
                             }
-                            KeyCode::Equal | KeyCode::NumpadAdd => {
+                            return false;
+                        }
+                        KeyCode::Equal | KeyCode::NumpadAdd if !repeat => {
+                            if let Some(rrig) = self.replay_rig.as_mut() {
                                 rrig.player.speed_scale =
                                     step_replay_speed(rrig.player.speed_scale, true);
-                                return false;
                             }
-                            KeyCode::Minus | KeyCode::NumpadSubtract => {
+                            return false;
+                        }
+                        KeyCode::Minus | KeyCode::NumpadSubtract if !repeat => {
+                            if let Some(rrig) = self.replay_rig.as_mut() {
                                 rrig.player.speed_scale =
                                     step_replay_speed(rrig.player.speed_scale, false);
-                                return false;
                             }
-                            KeyCode::ArrowRight => {
-                                rrig.player.time_s =
-                                    (rrig.player.time_s + 5.0).min(rrig.player.duration_s());
-                                rrig.prev_replay_time_s = rrig.player.time_s;
-                                rrig.prev_replay_pos_r = None;
-                                rrig.gear_shift_timer_s = 0.0;
-                                rrig.smooth_cam_eye = Vec3::NAN;
-                                rrig.smooth_cam_target = Vec3::NAN;
-                                rrig.replay_just_seeked = true;
-                                self.prev_cam_eye = None;
-                                let dest_gear = rrig
-                                    .player
-                                    .recording
-                                    .sample_at(rrig.player.time_s)
-                                    .map_or(2, |f| f.gear_idx);
-                                if let Some(audio) = rrig.audio.as_mut() {
-                                    audio.reset_stage_audio_with_gear(i32::from(dest_gear));
-                                }
-                                if let Some(renderer) = self.renderer.as_mut() {
-                                    renderer.reset_triggered_characters();
-                                    renderer.clear_windscreen();
-                                }
-                                return false;
-                            }
-                            KeyCode::ArrowLeft => {
-                                rrig.player.time_s = (rrig.player.time_s - 5.0).max(0.0);
-                                rrig.prev_replay_time_s = rrig.player.time_s;
-                                rrig.prev_replay_pos_r = None;
-                                rrig.gear_shift_timer_s = 0.0;
-                                rrig.smooth_cam_eye = Vec3::NAN;
-                                rrig.smooth_cam_target = Vec3::NAN;
-                                rrig.replay_just_seeked = true;
-                                self.prev_cam_eye = None;
-                                let dest_gear = rrig
-                                    .player
-                                    .recording
-                                    .sample_at(rrig.player.time_s)
-                                    .map_or(2, |f| f.gear_idx);
-                                if let Some(audio) = rrig.audio.as_mut() {
-                                    audio.reset_stage_audio_with_gear(i32::from(dest_gear));
-                                }
-                                if let Some(renderer) = self.renderer.as_mut() {
-                                    renderer.reset_triggered_characters();
-                                    renderer.clear_windscreen();
-                                }
-                                return false;
-                            }
-                            KeyCode::KeyR => {
-                                rrig.player.time_s = 0.0;
+                            return false;
+                        }
+                        KeyCode::KeyR if !repeat => {
+                            if let Some(rrig) = self.replay_rig.as_mut() {
                                 rrig.player.paused = false;
-                                rrig.prev_replay_time_s = 0.0;
-                                rrig.prev_replay_pos_r = None;
-                                rrig.gear_shift_timer_s = 0.0;
-                                rrig.smooth_cam_eye = Vec3::NAN;
-                                rrig.smooth_cam_target = Vec3::NAN;
-                                rrig.replay_just_seeked = true;
-                                self.prev_cam_eye = None;
-                                let init_gear = rrig
-                                    .player
-                                    .recording
-                                    .frames
-                                    .first()
-                                    .map_or(2, |f| f.gear_idx);
-                                if let Some(audio) = rrig.audio.as_mut() {
-                                    audio.reset_stage_audio_with_gear(i32::from(init_gear));
-                                }
-                                if let Some(renderer) = self.renderer.as_mut() {
-                                    renderer.reset_triggered_characters();
-                                    renderer.clear_windscreen();
-                                }
-                                return false;
                             }
-                            KeyCode::KeyH => {
-                                rrig.show_hud = !rrig.show_hud;
-                                return false;
+                            self.seek_replay_to(0.0);
+                            return false;
+                        }
+                        KeyCode::KeyH if !repeat => {
+                            if let Some(rrig) = self.replay_rig.as_mut() {
+                                let cur = if rrig.show_hud {
+                                    rrig.dash_mode
+                                } else {
+                                    HudDashMode::Off
+                                };
+                                rrig.dash_mode = match cur {
+                                    HudDashMode::Digidash => HudDashMode::Minidash,
+                                    HudDashMode::Minidash => HudDashMode::Off,
+                                    HudDashMode::Off => HudDashMode::Digidash,
+                                };
+                                rrig.show_hud = rrig.dash_mode != HudDashMode::Off;
                             }
-                            KeyCode::KeyI => {
+                            return false;
+                        }
+                        KeyCode::KeyU if !repeat => {
+                            self.toggle_replay_clean_video();
+                            return false;
+                        }
+                        KeyCode::KeyI if !repeat => {
+                            if let Some(rrig) = self.replay_rig.as_mut() {
                                 rrig.virtual_mirror_enabled = !rrig.virtual_mirror_enabled;
-                                return false;
                             }
-                            KeyCode::KeyN => {
+                            return false;
+                        }
+                        KeyCode::KeyN if !repeat => {
+                            if let Some(rrig) = self.replay_rig.as_mut() {
                                 rrig.audio_muted = !rrig.audio_muted;
                                 if let Some(audio) = rrig.audio.as_mut() {
                                     audio.set_muted(rrig.audio_muted);
                                 }
-                                return false;
                             }
-                            _ => {}
+                            return false;
                         }
+                        _ => {}
                     }
                 }
 
@@ -7570,15 +7921,7 @@ impl ApplicationHandler for ViewerApp {
                 event_loop.exit();
             }
             WindowEvent::Focused(focused) => {
-                self.window_focused = focused;
-                self.input_mgr.set_window_focused(focused);
-                if !focused {
-                    self.keys_down.clear();
-                    self.mouse_dragging = false;
-                    self.last_cursor = None;
-                    self.reset_turntable_drag();
-                    self.input_mgr.stop_ffb();
-                }
+                self.handle_window_focus_headless(focused);
             }
             WindowEvent::Resized(new_size) => {
                 let max_dim = self
@@ -7626,10 +7969,12 @@ impl ApplicationHandler for ViewerApp {
             } => {
                 if self.active_load.is_some() {
                     self.reset_turntable_drag();
+                    self.reset_replay_scrub_drag();
                     return;
                 }
                 if state == ElementState::Released {
                     self.reset_turntable_drag();
+                    self.handle_replay_mouse_release_headless();
                 }
                 if state == ElementState::Pressed {
                     let (mx, my) = self.mouse_pos;
@@ -7666,6 +8011,9 @@ impl ApplicationHandler for ViewerApp {
                             self.pause_menu_selected = idx;
                             self.activate_pause_menu_choice(idx, event_loop);
                         }
+                        return;
+                    }
+                    if self.replay_rig.is_some() && self.handle_replay_mouse_press_headless() {
                         return;
                     }
                 }
@@ -7731,6 +8079,9 @@ impl ApplicationHandler for ViewerApp {
                     if let Some(idx) = self.pause_menu_hovered {
                         self.pause_menu_selected = idx;
                     }
+                    return;
+                }
+                if self.replay_rig.is_some() && self.handle_replay_mouse_move_headless(mx, my) {
                     return;
                 }
                 if self.mouse_dragging && !self.is_driving_controls_active() {
@@ -12798,6 +13149,14 @@ mod tests {
                 headlights_on: false,
                 replay_just_seeked: true,
                 show_hud: false,
+                dash_mode: super::HudDashMode::Off,
+                clean_video: false,
+                show_restore_pill: false,
+                scrub_dragging: false,
+                scrub_was_paused: false,
+                theater_hovered: None,
+                timeline: super::ReplayTimelineSummary::default(),
+                last_tv_frame: None,
                 virtual_mirror_enabled: false,
                 digidash_layout: std::sync::Arc::new(super::DigidashLayout::default_1280()),
                 minidash_layout: std::sync::Arc::new(super::MinidashLayout::default_1280()),
@@ -18453,6 +18812,294 @@ mod tests {
         app.menu.active_tab = MenuTab::Garage;
         let _ = app.menu.handle_key(KeyCode::KeyH, false);
         assert!(!app.menu.preview_headlights);
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn p6_replay_theater_scrub_drag_camera_pills_frame_step_and_isolation() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let lbs_path = root.join("Maps/track-41_O.lbs");
+        let dls_path = root.join("Maps/track-41_O.dls");
+        if !lbs_path.is_file() || !dls_path.is_file() {
+            return;
+        }
+        let tmp_saves = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../out/test_replay_theater_app_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).expect("create test dir under out/");
+
+        let dls = rbr_formats::dls::DlsFile::parse(&std::fs::read(&dls_path).unwrap()).unwrap();
+        let dl = rbr_gameplay::DrivelineTrack::load_for_stage(&root.join("Maps/track-41_O"));
+        let markers = dls.stage_markers();
+        let tv_cam =
+            rbr_gameplay::TracksideTvCameraController::from_dls_or_driveline(Some(&dls), &dl);
+
+        // Build a 10-second 10 Hz synthetic replay following the real driveline with a 0x40 start
+        // respawn at frame 40 (t = 4.0 s) so we exercise TV zone tracking, split markers, & reset re-anchor.
+        let mut frames = Vec::new();
+        for i in 0..=100usize {
+            let t = i as f32 * 0.1;
+            let (dist, flags) = if i < 40 {
+                (i as f32 * 18.0, 0u8)
+            } else if i == 40 {
+                (0.0, rbr_formats::replay::REPLAY_FLAG_RESET_TO_START)
+            } else {
+                ((i - 40) as f32 * 18.0, 0u8)
+            };
+            let pos = dl
+                .sample_at_distance(dist)
+                .map_or(glam::Vec3::ZERO, |(p, _)| p);
+            frames.push(rbr_formats::replay::ReplayFrame {
+                time_s: t,
+                car_origin_phys: pos.to_array(),
+                orientation_xyzw: glam::Quat::IDENTITY.to_array(),
+                speed_kmh: 95.0,
+                engine_rpm: 5400.0,
+                gear_idx: 4,
+                surface_id: 0,
+                flags,
+                throttle: 0.85,
+                brake: 0.0,
+                steer: 0.0,
+                handbrake: 0.0,
+                wheel_steer: [0.0; 4],
+                wheel_spin: [0.0; 4],
+                wheel_jounce: [0.0; 4],
+            });
+        }
+        let rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: "Maps/track-41_O".to_string(),
+                car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                physics_pack: "default".to_string(),
+                stage_time_s: 10.0,
+                penalties_s: 0.0,
+                sample_hz: 10.0,
+            },
+            frames,
+        };
+        let timeline = super::analyze_replay_timeline(&rec, &dl, markers.as_ref());
+        assert!(
+            !timeline.reset_markers.is_empty(),
+            "0x40 respawn frame must produce a timeline reset marker"
+        );
+
+        let rrig = super::ReplayRig {
+            stage_name: "HARWOOD".to_string(),
+            player: rbr_gameplay::ReplayPlayer::new(rec, false),
+            driveline: dl,
+            tv_driveline_proj: None,
+            tv_driveline_cursor: rbr_gameplay::ReplayDrivelineCursor::default(),
+            tv_cam,
+            audio: None,
+            surface_db: rbr_physics::SurfaceDatabase::default(),
+            prev_replay_time_s: 0.0,
+            prev_replay_pos_r: None,
+            prev_replay_wheel_spin: [0.0; 4],
+            prev_replay_gear: 4,
+            gear_shift_timer_s: 0.0,
+            weather_preset: rbr_formats::ini::TrackWeatherPreset::default_for(
+                rbr_formats::ini::WeatherPresetKind::Clear,
+                0.0,
+            ),
+            night_dusk: 0.0,
+            headlights_on: false,
+            replay_just_seeked: true,
+            show_hud: true,
+            dash_mode: super::HudDashMode::Digidash,
+            clean_video: false,
+            show_restore_pill: false,
+            scrub_dragging: false,
+            scrub_was_paused: false,
+            theater_hovered: None,
+            timeline,
+            last_tv_frame: None,
+            virtual_mirror_enabled: true,
+            digidash_layout: std::sync::Arc::new(super::DigidashLayout::default_1280()),
+            minidash_layout: std::sync::Arc::new(super::MinidashLayout::default_1280()),
+            audio_muted: true,
+            cam_mode: super::DriveCameraMode::Chase,
+            smooth_cam_eye: glam::Vec3::NAN,
+            smooth_cam_target: glam::Vec3::NAN,
+        };
+
+        let mut cli = test_cli_args(root.clone());
+        cli.saves_dir = tmp_saves.clone();
+        cli.no_hud = false;
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, Some(rrig));
+        app.width = 1280;
+        app.height = 720;
+        app.menu.open = false;
+        app.update_frame(0.05);
+
+        // Helper to find the first pixel hitting a target ReplayTheaterHit via the exact shared hit-test.
+        let find_hit_point = |app: &super::ViewerApp, pred: &dyn Fn(super::ReplayTheaterHit) -> bool| {
+            let ov = super::build_replay_theater_overlay(app.replay_rig.as_ref().unwrap());
+            for y in (620..716).step_by(4) {
+                for x in (16..1264).step_by(4) {
+                    if let Some(h) =
+                        super::replay_theater_hit_test((app.width, app.height), (x as f32, y as f32), &ov)
+                        && pred(h)
+                    {
+                        return Some((x as f32, y as f32));
+                    }
+                }
+            }
+            None
+        };
+
+        // 1. Speed pill clicks (`0.25x..4x`) without starting FreeFly mouse_dragging.
+        for (idx, &expected_speed) in super::REPLAY_SPEED_STEPS.iter().enumerate() {
+            let pt = find_hit_point(&app, &|h| h == super::ReplayTheaterHit::Speed(idx))
+                .unwrap_or_else(|| panic!("speed pill {idx} not found"));
+            app.mouse_pos = pt;
+            assert!(app.handle_replay_mouse_press_headless());
+            assert!(!app.mouse_dragging);
+            assert!(
+                (app.replay_rig.as_ref().unwrap().player.speed_scale - expected_speed).abs() < 1e-4
+            );
+        }
+
+        // 2. Camera pill clicks -> TracksideTv updates `last_tv_frame` & `TV X/Y DLS` zone label!
+        let tv_idx = super::DriveCameraMode::TracksideTv.index();
+        let tv_pt = find_hit_point(&app, &|h| h == super::ReplayTheaterHit::Camera(tv_idx))
+            .expect("TV CAM pill");
+        app.mouse_pos = tv_pt;
+        assert!(app.handle_replay_mouse_press_headless());
+        assert_eq!(app.replay_rig.as_ref().unwrap().cam_mode, super::DriveCameraMode::TracksideTv);
+        app.update_frame(0.05);
+        let tv_ov = super::build_replay_theater_overlay(app.replay_rig.as_ref().unwrap());
+        let zone_lbl = tv_ov.tv_zone_label.expect("TV zone label populated in TracksideTv");
+        assert!(zone_lbl.starts_with("TV "), "unexpected tv_zone_label: {zone_lbl}");
+
+        // 3. Frame stepping via Period (`.`) / Comma (`,`) and StepForward / StepBack buttons.
+        app.seek_replay_to(1.0);
+        app.replay_rig.as_mut().unwrap().player.paused = false;
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::Period,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(app.replay_rig.as_ref().unwrap().player.paused);
+        assert!(
+            (app.replay_rig.as_ref().unwrap().player.time_s - 1.1).abs() < 1e-3,
+            "Period must step forward 1 frame (1.0 -> 1.1), got {}",
+            app.replay_rig.as_ref().unwrap().player.time_s
+        );
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::Comma,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(
+            (app.replay_rig.as_ref().unwrap().player.time_s - 1.0).abs() < 1e-3,
+            "Comma must step backward 1 frame (1.1 -> 1.0)"
+        );
+        let step_fwd_pt =
+            find_hit_point(&app, &|h| h == super::ReplayTheaterHit::StepForward).unwrap();
+        app.mouse_pos = step_fwd_pt;
+        assert!(app.handle_replay_mouse_press_headless());
+        assert!((app.replay_rig.as_ref().unwrap().player.time_s - 1.1).abs() < 1e-3);
+        let step_back_pt =
+            find_hit_point(&app, &|h| h == super::ReplayTheaterHit::StepBack).unwrap();
+        app.mouse_pos = step_back_pt;
+        assert!(app.handle_replay_mouse_press_headless());
+        assert!((app.replay_rig.as_ref().unwrap().player.time_s - 1.0).abs() < 1e-3);
+
+        // 4. Continuous scrub drag: auto-pauses while dragging, updates across 0x40 respawn even
+        //    when cursor drifts vertically above the bar, suppresses REPLAY PAUSED banner while
+        //    dragging, and restores playing state on release!
+        app.replay_rig.as_mut().unwrap().player.paused = false;
+        let tl_pt = find_hit_point(&app, &|h| matches!(h, super::ReplayTheaterHit::TimelineScrub(_)))
+            .expect("timeline hit point");
+        app.mouse_pos = tl_pt;
+        assert!(app.handle_replay_mouse_press_headless());
+        assert!(app.replay_rig.as_ref().unwrap().scrub_dragging);
+        assert!(app.replay_rig.as_ref().unwrap().player.paused);
+        assert!(!app.mouse_dragging);
+        // Banner suppressed while actively scrubbing.
+        let scrub_pose = app.replay_rig.as_ref().unwrap().player.sample_at(2.0).unwrap();
+        assert!(
+            super::build_replay_hud_state(app.replay_rig.as_ref().unwrap(), &scrub_pose)
+                .banner
+                .is_none()
+        );
+        // Drag far right & high up (`y = 120.0`, outside bar) -> clamps cleanly to end (`10.0 s`)!
+        assert!(app.handle_replay_mouse_move_headless(1200.0, 120.0));
+        assert!((app.replay_rig.as_ref().unwrap().player.time_s - 10.0).abs() < 1e-3);
+        // Drag past 0x40 respawn back to mid-track (`x ~ 350`) and re-anchor TV camera.
+        assert!(app.handle_replay_mouse_move_headless(350.0, 400.0));
+        app.update_frame(0.05);
+        assert!(app.replay_rig.as_ref().unwrap().tv_driveline_proj.is_some());
+        // Release restores unpaused state!
+        app.handle_replay_mouse_release_headless();
+        assert!(!app.replay_rig.as_ref().unwrap().scrub_dragging);
+        assert!(!app.replay_rig.as_ref().unwrap().player.paused);
+
+        // 5. Bidirectional FreeFly isolation:
+        //    - Active FreeFly `mouse_dragging = true` crossing the bar must NOT hijack into scrub!
+        let free_idx = super::DriveCameraMode::FreeFly.index();
+        let free_pt = find_hit_point(&app, &|h| h == super::ReplayTheaterHit::Camera(free_idx)).unwrap();
+        app.mouse_pos = free_pt;
+        assert!(app.handle_replay_mouse_press_headless());
+        assert_eq!(app.replay_rig.as_ref().unwrap().cam_mode, super::DriveCameraMode::FreeFly);
+        let t_before_free_drag = app.replay_rig.as_ref().unwrap().player.time_s;
+        app.mouse_dragging = true;
+        assert!(
+            !app.handle_replay_mouse_move_headless(tl_pt.0, tl_pt.1),
+            "FreeFly orbit drag across bar must not be intercepted by Replay Theater"
+        );
+        assert!(!app.replay_rig.as_ref().unwrap().scrub_dragging);
+        assert!((app.replay_rig.as_ref().unwrap().player.time_s - t_before_free_drag).abs() < 1e-4);
+        app.mouse_dragging = false;
+
+        // 6. Focus loss, menu.open, and pause_menu_open abort scrub drag and block theater clicks.
+        app.mouse_pos = tl_pt;
+        assert!(app.handle_replay_mouse_press_headless());
+        assert!(app.replay_rig.as_ref().unwrap().scrub_dragging);
+        app.handle_window_focus_headless(false);
+        assert!(!app.replay_rig.as_ref().unwrap().scrub_dragging);
+        assert!(!app.replay_rig.as_ref().unwrap().player.paused);
+
+        app.menu.open = true;
+        app.mouse_pos = step_fwd_pt;
+        assert!(!app.handle_replay_mouse_press_headless());
+        app.menu.open = false;
+
+        app.pause_menu_open = true;
+        app.mouse_pos = step_fwd_pt;
+        assert!(!app.handle_replay_mouse_press_headless());
+        app.pause_menu_open = false;
+
+        // 7. `[U]` Clean-Video toggle: hides 2D virtual mirror in Cockpit while preserving physical
+        //    cockpit mirror RTT, reveals bottom-right restore pill on cursor hover in bottom band,
+        //    and clicking restore pill exits Clean-Video cleanly!
+        app.set_replay_camera(super::DriveCameraMode::Cockpit);
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::KeyU,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(app.replay_rig.as_ref().unwrap().clean_video);
+        let (rtt_clean, virt_clean) = super::resolve_rearview_mirror_flags(
+            super::DriveCameraMode::Cockpit,
+            app.replay_rig.as_ref().unwrap().virtual_mirror_enabled
+                && !app.replay_rig.as_ref().unwrap().clean_video,
+        );
+        assert!(rtt_clean, "3D physical cockpit mirror RTT must stay live in Clean-Video");
+        assert!(!virt_clean, "2D HUD virtual mirror must be hidden in Clean-Video");
+
+        // Moving cursor into top half keeps restore pill hidden; bottom band reveals it.
+        let _ = app.handle_replay_mouse_move_headless(640.0, 200.0);
+        assert!(!app.replay_rig.as_ref().unwrap().show_restore_pill);
+        let _ = app.handle_replay_mouse_move_headless(1210.0, 692.0);
+        assert!(app.replay_rig.as_ref().unwrap().show_restore_pill);
+        assert!(app.handle_replay_mouse_press_headless());
+        assert!(
+            !app.replay_rig.as_ref().unwrap().clean_video,
+            "clicking bottom-right restore pill must exit Clean-Video mode"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

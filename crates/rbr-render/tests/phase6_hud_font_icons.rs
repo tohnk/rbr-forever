@@ -375,6 +375,7 @@ fn base_hud(pacenote: Option<HudPacenoteDisplay>) -> HudState {
         stage_results: None,
         pacenote,
         banner: None,
+        replay_theater: None,
     }
 }
 

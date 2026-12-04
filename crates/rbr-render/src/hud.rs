@@ -721,6 +721,89 @@ pub struct HudWarnings {
     pub handbrake: bool,
 }
 
+/// Supported interactive Replay Theater playback speed steps (`[0.25x..4x]`).
+pub const REPLAY_SPEED_STEPS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+
+/// Compact pill labels corresponding 1:1 with [`REPLAY_SPEED_STEPS`].
+pub const REPLAY_SPEED_LABELS: [&str; 5] = ["0.25x", "0.5x", "1x", "2x", "4x"];
+
+/// One clickable camera mode pill displayed in the Replay Theater bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayCameraPill {
+    pub label: String,
+}
+
+/// One pose-reset / recovery discontinuity marker plotted on the Replay Theater timeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReplayResetMarker {
+    pub frac_01: f32,
+    /// `true` for explicit Start respawn (`0x40`, red), `false` for on-track recovery (`0x80`, amber).
+    pub is_start_respawn: bool,
+}
+
+/// Localizable static labels for the Replay Theater bar (defaults to exact English labels).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayTheaterLabels {
+    pub play: String,
+    pub pause: String,
+    pub clean_hide: String,
+    pub clean_show: String,
+    pub camera_prefix: String,
+    pub split1_tag: String,
+    pub split2_tag: String,
+}
+
+impl Default for ReplayTheaterLabels {
+    fn default() -> Self {
+        Self {
+            play: "PLAY".to_string(),
+            pause: "PAUSE".to_string(),
+            clean_hide: "CLEAN [U]".to_string(),
+            clean_show: "SHOW UI [U]".to_string(),
+            camera_prefix: "CAM".to_string(),
+            split1_tag: "S1".to_string(),
+            split2_tag: "S2".to_string(),
+        }
+    }
+}
+
+/// Interactive hit-test target inside the Replay Theater bar or Clean-Video restore pill.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ReplayTheaterHit {
+    PlayPause,
+    StepBack,
+    StepForward,
+    TimelineScrub(f32),
+    Speed(usize),
+    CycleSpeed,
+    Camera(usize),
+    CycleCamera,
+    ToggleCleanVideo,
+}
+
+/// Per-frame state snapshot for the interactive Replay Theater bottom HUD bar & Clean-Video mode.
+#[derive(Debug, Clone)]
+pub struct ReplayTheaterOverlay {
+    pub paused: bool,
+    pub scrubbing: bool,
+    pub clean_video: bool,
+    pub show_restore_pill: bool,
+    pub progress_01: f32,
+    pub time_text: String,
+    pub duration_text: String,
+    pub speed_scale: f32,
+    /// Must match [`HudState::dash_mode`] so layout clearance and mouse hit-testing stay in lockstep.
+    pub dash_mode: HudDashMode,
+    pub split1_frac: Option<f32>,
+    pub split2_frac: Option<f32>,
+    pub reset_markers: Vec<ReplayResetMarker>,
+    pub cameras: Vec<ReplayCameraPill>,
+    pub active_camera: usize,
+    pub tv_zone_label: Option<String>,
+    pub hovered: Option<ReplayTheaterHit>,
+    pub labels: ReplayTheaterLabels,
+}
+
 /// Complete per-frame rally HUD data snapshot passed to [`crate::Renderer::set_hud`].
 #[derive(Debug, Clone)]
 pub struct HudState {
@@ -771,6 +854,8 @@ pub struct HudState {
     pub stage_results: Option<PostStageResultsOverlay>,
     pub pacenote: Option<HudPacenoteDisplay>,
     pub banner: Option<HudBannerDisplay>,
+    /// Optional interactive Replay Theater scrub/camera bar and Clean-Video mode state.
+    pub replay_theater: Option<ReplayTheaterOverlay>,
 }
 
 /// Full-screen async stage/car/replay loading progress overlay rendered on top of the swapchain
@@ -1102,47 +1187,60 @@ impl HudRenderer {
         } else if let Some(menu) = menu {
             draw_launcher_menu(&mut b, menu, sw, sh, s);
         } else if let Some(hud) = hud {
-            if hud.dash_mode != HudDashMode::Off {
-                draw_stage_timer_panel(&mut b, hud, s);
-            }
-            if let Some(pn) = &hud.pacenote {
-                draw_pacenote_card(&mut b, pn, sw, s, hud.virtual_mirror_active);
-            }
-            match hud.dash_mode {
-                HudDashMode::Digidash => draw_digidash_cluster(&mut b, hud, sw, sh, s),
-                HudDashMode::Minidash => draw_minidash_cluster(&mut b, hud, sw, sh, s),
-                HudDashMode::Off => {}
-            }
-            if hud.dash_mode != HudDashMode::Off
-                || hud.off_track
-                || hud.mechanical_alert.is_some()
-            {
-                draw_bottom_left_status(&mut b, hud, sw, sh, s);
-            }
-            if let Some(banner) = &hud.banner
-                && hud.pause_menu.is_none()
-                && hud.stage_results.is_none()
-            {
-                let min_top_y = if hud.pacenote.is_some() {
-                    if hud.virtual_mirror_active {
-                        206.0 * s
+            let clean_video = hud.replay_theater.as_ref().is_some_and(|rt| rt.clean_video);
+            if clean_video {
+                if let Some(rt) = &hud.replay_theater {
+                    draw_replay_theater_bar(&mut b, rt, sw, sh, s);
+                }
+            } else {
+                if hud.dash_mode != HudDashMode::Off {
+                    draw_stage_timer_panel(&mut b, hud, s);
+                }
+                if let Some(pn) = &hud.pacenote {
+                    draw_pacenote_card(&mut b, pn, sw, s, hud.virtual_mirror_active);
+                }
+                match hud.dash_mode {
+                    HudDashMode::Digidash => draw_digidash_cluster(&mut b, hud, sw, sh, s),
+                    HudDashMode::Minidash => draw_minidash_cluster(&mut b, hud, sw, sh, s),
+                    HudDashMode::Off => {}
+                }
+                if hud.dash_mode != HudDashMode::Off
+                    || hud.off_track
+                    || hud.mechanical_alert.is_some()
+                {
+                    draw_bottom_left_status(&mut b, hud, sw, sh, s);
+                }
+                if let Some(rt) = &hud.replay_theater
+                    && hud.pause_menu.is_none()
+                    && hud.stage_results.is_none()
+                {
+                    draw_replay_theater_bar(&mut b, rt, sw, sh, s);
+                }
+                if let Some(banner) = &hud.banner
+                    && hud.pause_menu.is_none()
+                    && hud.stage_results.is_none()
+                {
+                    let min_top_y = if hud.pacenote.is_some() {
+                        if hud.virtual_mirror_active {
+                            206.0 * s
+                        } else {
+                            104.0 * s
+                        }
+                    } else if hud.virtual_mirror_active {
+                        118.0 * s
                     } else {
-                        104.0 * s
-                    }
-                } else if hud.virtual_mirror_active {
-                    118.0 * s
-                } else {
-                    20.0 * s
-                };
-                draw_center_banner(&mut b, banner, sw, sh, s, min_top_y);
-            }
-            if let Some(results) = &hud.stage_results
-                && hud.pause_menu.is_none()
-            {
-                draw_stage_results_overlay(&mut b, results, sw, sh, s);
-            }
-            if let Some(pause) = &hud.pause_menu {
-                draw_pause_menu_overlay(&mut b, pause, sw, sh, s);
+                        20.0 * s
+                    };
+                    draw_center_banner(&mut b, banner, sw, sh, s, min_top_y);
+                }
+                if let Some(results) = &hud.stage_results
+                    && hud.pause_menu.is_none()
+                {
+                    draw_stage_results_overlay(&mut b, results, sw, sh, s);
+                }
+                if let Some(pause) = &hud.pause_menu {
+                    draw_pause_menu_overlay(&mut b, pause, sw, sh, s);
+                }
             }
         }
 
@@ -2441,6 +2539,13 @@ fn draw_bottom_left_status(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f3
     let x = 18.0 * s;
     let y = sh - 36.0 * s;
     let mut alert_y = y - 30.0 * s;
+    if let Some(lay) = hud
+        .replay_theater
+        .as_ref()
+        .and_then(|rt| ReplayTheaterLayout::compute(sw, sh, rt))
+    {
+        alert_y = alert_y.min(lay.panel_rect[1] - 30.0 * s);
+    }
     let right_dash_left = match hud.dash_mode {
         HudDashMode::Digidash => sw - 342.0 * s - 18.0 * s,
         HudDashMode::Minidash => sw - 244.0 * s - 18.0 * s,
@@ -2475,7 +2580,7 @@ fn draw_bottom_left_status(b: &mut HudBatch<'_>, hud: &HudState, sw: f32, sh: f3
         b.text_shadow(x + 10.0 * s, alert_y + 6.0 * s, &alert, 1.45 * s, srgb(255, 255, 255, 1.0));
     }
 
-    if hud.dash_mode == HudDashMode::Off {
+    if hud.dash_mode == HudDashMode::Off || hud.replay_theater.is_some() {
         return;
     }
 
@@ -4424,6 +4529,719 @@ fn draw_loading_overlay(
     );
 }
 
+#[derive(Debug, Clone)]
+struct ReplayTheaterLayout {
+    s: f32,
+    compact_single_row: bool,
+    show_play_text: bool,
+    panel_rect: [f32; 4],
+    restore_pill_rect: [f32; 4],
+    step_back_rect: [f32; 4],
+    play_pause_rect: [f32; 4],
+    step_fwd_rect: [f32; 4],
+    timeline_track: [f32; 4],
+    timeline_hit: [f32; 4],
+    time_rect: [f32; 4],
+    time_text: String,
+    speed_rects: Vec<[f32; 4]>,
+    speed_cycle_rect: Option<[f32; 4]>,
+    camera_rects: Vec<[f32; 4]>,
+    camera_cycle_rect: Option<[f32; 4]>,
+    tv_zone_rect: Option<[f32; 4]>,
+    clean_hide_rect: [f32; 4],
+}
+
+fn rect_contains(r: [f32; 4], mx: f32, my: f32) -> bool {
+    mx >= r[0] && mx <= r[0] + r[2] && my >= r[1] && my <= r[1] + r[3]
+}
+
+fn format_compact_speed(speed: f32) -> String {
+    let clean = if speed.is_finite() && speed > 0.0 {
+        speed
+    } else {
+        1.0
+    };
+    if (clean - clean.round()).abs() < 1e-3 {
+        format!("{}x", clean.round() as i32)
+    } else if ((clean * 10.0) - (clean * 10.0).round()).abs() < 1e-3 {
+        format!("{clean:.1}x")
+    } else {
+        format!("{clean:.2}x")
+    }
+}
+
+fn active_replay_speed_index(speed: f32) -> usize {
+    let clean = if speed.is_finite() { speed } else { 1.0 };
+    REPLAY_SPEED_STEPS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (**a - clean).abs().total_cmp(&(**b - clean).abs()))
+        .map_or(2, |(i, _)| i)
+}
+
+impl ReplayTheaterLayout {
+    fn compute(sw: f32, sh: f32, overlay: &ReplayTheaterOverlay) -> Option<Self> {
+        if !(sw.is_finite() && sh.is_finite()) || sw < 240.0 || sh < 120.0 {
+            return None;
+        }
+        let s = hud_ui_scale(sw, sh);
+
+        let clean_show_upper = overlay.labels.clean_show.to_uppercase();
+        let restore_h = 24.0 * s;
+        let restore_max_w = (sw - 36.0 * s).min(220.0 * s).max(72.0 * s);
+        let restore_w = (measure_hud_text_width(&clean_show_upper, 1.15 * s) + 16.0 * s)
+            .clamp(72.0 * s, restore_max_w);
+        let restore_pill_rect = [
+            (sw - restore_w - 18.0 * s).max(18.0 * s),
+            (sh - restore_h - 16.0 * s).max(8.0 * s),
+            restore_w,
+            restore_h,
+        ];
+
+        let right_limit = match overlay.dash_mode {
+            HudDashMode::Digidash => sw - 372.0 * s,
+            HudDashMode::Minidash => sw - 274.0 * s,
+            HudDashMode::Off => sw - 18.0 * s,
+        };
+        let avail_w = right_limit - 18.0 * s;
+        let bar_w = avail_w.min(1040.0 * s);
+        if bar_w < 140.0 * s {
+            return None;
+        }
+        let bar_x = if overlay.dash_mode == HudDashMode::Off {
+            ((sw - bar_w) * 0.5).max(18.0 * s)
+        } else {
+            18.0 * s
+        };
+        let compact_single_row = sh < 260.0 || (sh - 120.0 * s) < 110.0 * s;
+        let (bar_h, bar_y) = if compact_single_row {
+            let h = 42.0 * s;
+            (h, (sh - h - 10.0 * s).max(8.0 * s))
+        } else {
+            let h = 80.0 * s;
+            (h, (sh - h - 16.0 * s).max(8.0 * s))
+        };
+        let panel_rect = [bar_x, bar_y, bar_w, bar_h];
+
+        let inner_x = bar_x + 12.0 * s;
+        let inner_r = bar_x + bar_w - 10.0 * s;
+        let inner_w = (inner_r - inner_x).max(40.0 * s);
+
+        let row1_y = bar_y + if compact_single_row { 7.0 * s } else { 8.0 * s };
+        let row1_h = 28.0 * s;
+        let gap = 4.0 * s;
+
+        let step_w = 26.0 * s;
+        let play_upper = overlay.labels.play.to_uppercase();
+        let pause_upper = overlay.labels.pause.to_uppercase();
+        let show_play_text = s >= 0.75 && !compact_single_row;
+        let play_scale = 1.12 * s;
+        let play_w = if show_play_text {
+            let max_lbl_w = measure_hud_text_width(&play_upper, play_scale)
+                .max(measure_hud_text_width(&pause_upper, play_scale));
+            (max_lbl_w + 32.0 * s).clamp(62.0 * s, 112.0 * s)
+        } else {
+            32.0 * s
+        };
+
+        let step_back_rect = [inner_x, row1_y, step_w, row1_h];
+        let play_pause_rect = [step_back_rect[0] + step_w + gap, row1_y, play_w, row1_h];
+        let step_fwd_rect = [play_pause_rect[0] + play_w + gap, row1_y, step_w, row1_h];
+        let left_cursor = step_fwd_rect[0] + step_w + 10.0 * s;
+
+        let clean_hide_upper = overlay.labels.clean_hide.to_uppercase();
+        let clean_scale = if compact_single_row { 1.02 * s } else { 1.08 * s };
+        let clean_w = (measure_hud_text_width(&clean_hide_upper, clean_scale) + 14.0 * s)
+            .clamp(54.0 * s, (inner_w * 0.28).max(54.0 * s));
+
+        let mut right_cursor = inner_r;
+        let mut clean_hide_rect = [0.0; 4];
+        if compact_single_row {
+            let cx = (right_cursor - clean_w).max(left_cursor);
+            clean_hide_rect = [cx, row1_y + 2.0 * s, (right_cursor - cx).max(0.0), row1_h - 4.0 * s];
+            right_cursor = cx - 6.0 * s;
+        }
+
+        let speed_scale_px = 1.08 * s;
+        let speed_gap = 3.0 * s;
+        let speed_pill_h = 24.0 * s;
+        let speed_pill_y = row1_y + (row1_h - speed_pill_h) * 0.5;
+        let speed_nat_widths: [f32; 5] = REPLAY_SPEED_LABELS
+            .map(|lbl| (measure_hud_text_width(lbl, speed_scale_px) + 10.0 * s).max(24.0 * s));
+        let total_speed_w: f32 =
+            speed_nat_widths.iter().sum::<f32>() + speed_gap * (REPLAY_SPEED_LABELS.len() - 1) as f32;
+
+        let time_text = format!("{} / {}", overlay.time_text, overlay.duration_text);
+        let time_scale = 1.18 * s;
+        let time_w = measure_hud_text_width(&time_text, time_scale);
+
+        let mut speed_rects = Vec::new();
+        let mut speed_cycle_rect = None;
+        if right_cursor - total_speed_w - 10.0 * s - time_w - 10.0 * s - left_cursor >= 90.0 * s {
+            let mut sx = right_cursor - total_speed_w;
+            for &w in &speed_nat_widths {
+                speed_rects.push([sx, speed_pill_y, w, speed_pill_h]);
+                sx += w + speed_gap;
+            }
+            right_cursor -= total_speed_w + 10.0 * s;
+        } else {
+            let cyc_txt = format_compact_speed(overlay.speed_scale);
+            let cyc_w = (measure_hud_text_width(&cyc_txt, speed_scale_px) + 12.0 * s)
+                .clamp(36.0 * s, 68.0 * s);
+            let sx = (right_cursor - cyc_w).max(left_cursor);
+            speed_cycle_rect = Some([sx, speed_pill_y, (right_cursor - sx).max(0.0), speed_pill_h]);
+            right_cursor = sx - 8.0 * s;
+        }
+
+        let time_x = (right_cursor - time_w).max(left_cursor + 32.0 * s);
+        let time_actual_w = (right_cursor - time_x).max(0.0);
+        let time_rect = [time_x, row1_y, time_actual_w, row1_h];
+        let timeline_r = (time_x - 10.0 * s).max(left_cursor + 24.0 * s);
+        let tl_w = (timeline_r - left_cursor).max(24.0 * s);
+        let track_h = 6.0 * s;
+        let timeline_track = [left_cursor, row1_y + (row1_h - track_h) * 0.5, tl_w, track_h];
+        let timeline_hit = [left_cursor - 6.0 * s, row1_y, tl_w + 12.0 * s, row1_h];
+
+        let mut camera_rects = Vec::new();
+        let mut camera_cycle_rect = None;
+        let mut tv_zone_rect = None;
+
+        if !compact_single_row {
+            let row2_y = row1_y + row1_h + 10.0 * s;
+            let row2_h = 24.0 * s;
+            let mut r2_right = inner_r;
+
+            let clean_x = (r2_right - clean_w).max(inner_x);
+            clean_hide_rect = [clean_x, row2_y, (r2_right - clean_x).max(0.0), row2_h];
+            r2_right = clean_x - 6.0 * s;
+
+            if let Some(zone_lbl) = overlay
+                .tv_zone_label
+                .as_deref()
+                .filter(|z| !z.trim().is_empty())
+            {
+                let zone_upper = zone_lbl.to_uppercase();
+                let tv_w = (measure_hud_text_width(&zone_upper, 1.05 * s) + 14.0 * s)
+                    .min((inner_w * 0.24).max(48.0 * s));
+                if (r2_right - tv_w - 6.0 * s) - inner_x >= 180.0 * s {
+                    let tx = r2_right - tv_w;
+                    tv_zone_rect = Some([tx, row2_y, tv_w, row2_h]);
+                    r2_right = tx - 6.0 * s;
+                }
+            }
+
+            let cam_avail_w = (r2_right - inner_x).max(0.0);
+            if !overlay.cameras.is_empty() && cam_avail_w >= 28.0 * s {
+                let cam_gap = 4.0 * s;
+                let cam_scale = 1.08 * s;
+                let n = overlay.cameras.len();
+                let nat_widths: Vec<f32> = overlay
+                    .cameras
+                    .iter()
+                    .map(|c| {
+                        (measure_hud_text_width(&c.label.to_uppercase(), cam_scale) + 12.0 * s)
+                            .max(28.0 * s)
+                    })
+                    .collect();
+                let gaps_total = cam_gap * (n.saturating_sub(1)) as f32;
+                let nat_total: f32 = nat_widths.iter().sum::<f32>() + gaps_total;
+                let min_multi_total = n as f32 * 30.0 * s + gaps_total;
+
+                if nat_total <= cam_avail_w + 0.5 {
+                    let mut cx = inner_x;
+                    for w in nat_widths {
+                        camera_rects.push([cx, row2_y, w, row2_h]);
+                        cx += w + cam_gap;
+                    }
+                } else if cam_avail_w >= min_multi_total {
+                    let avail_pills = (cam_avail_w - gaps_total).max(1.0);
+                    let nat_pills: f32 = nat_widths.iter().sum::<f32>().max(1.0);
+                    let ratio = avail_pills / nat_pills;
+                    let mut cx = inner_x;
+                    for (idx, w) in nat_widths.into_iter().enumerate() {
+                        let pw = if idx + 1 == n {
+                            (r2_right - cx).max(16.0 * s)
+                        } else {
+                            (w * ratio).max(16.0 * s)
+                        };
+                        camera_rects.push([cx, row2_y, pw, row2_h]);
+                        cx += pw + cam_gap;
+                    }
+                } else {
+                    let cw = cam_avail_w.min(180.0 * s);
+                    camera_cycle_rect = Some([inner_x, row2_y, cw, row2_h]);
+                }
+            }
+        }
+
+        Some(Self {
+            s,
+            compact_single_row,
+            show_play_text,
+            panel_rect,
+            restore_pill_rect,
+            step_back_rect,
+            play_pause_rect,
+            step_fwd_rect,
+            timeline_track,
+            timeline_hit,
+            time_rect,
+            time_text,
+            speed_rects,
+            speed_cycle_rect,
+            camera_rects,
+            camera_cycle_rect,
+            tv_zone_rect,
+            clean_hide_rect,
+        })
+    }
+}
+
+/// Hit-tests pointer coordinates against the Replay Theater bar (or Clean-Video restore pill).
+///
+/// Shares [`ReplayTheaterLayout::compute`] with the renderer for exact pixel parity.
+#[must_use]
+pub fn replay_theater_hit_test(
+    viewport: (u32, u32),
+    mouse_xy: (f32, f32),
+    overlay: &ReplayTheaterOverlay,
+) -> Option<ReplayTheaterHit> {
+    let (mx, my) = mouse_xy;
+    if !(mx.is_finite() && my.is_finite()) {
+        return None;
+    }
+    let sw = viewport.0.max(1) as f32;
+    let sh = viewport.1.max(1) as f32;
+    let lay = ReplayTheaterLayout::compute(sw, sh, overlay)?;
+
+    if overlay.clean_video {
+        return if overlay.show_restore_pill && rect_contains(lay.restore_pill_rect, mx, my) {
+            Some(ReplayTheaterHit::ToggleCleanVideo)
+        } else {
+            None
+        };
+    }
+
+    if rect_contains(lay.step_back_rect, mx, my) {
+        return Some(ReplayTheaterHit::StepBack);
+    }
+    if rect_contains(lay.play_pause_rect, mx, my) {
+        return Some(ReplayTheaterHit::PlayPause);
+    }
+    if rect_contains(lay.step_fwd_rect, mx, my) {
+        return Some(ReplayTheaterHit::StepForward);
+    }
+    if rect_contains(lay.timeline_hit, mx, my) {
+        let tx = lay.timeline_track[0];
+        let tw = lay.timeline_track[2].max(1.0);
+        return Some(ReplayTheaterHit::TimelineScrub(((mx - tx) / tw).clamp(0.0, 1.0)));
+    }
+    for (idx, &r) in lay.speed_rects.iter().enumerate() {
+        if rect_contains(r, mx, my) {
+            return Some(ReplayTheaterHit::Speed(idx));
+        }
+    }
+    if let Some(r) = lay.speed_cycle_rect
+        && rect_contains(r, mx, my)
+    {
+        return Some(ReplayTheaterHit::CycleSpeed);
+    }
+    for (idx, &r) in lay.camera_rects.iter().enumerate() {
+        if rect_contains(r, mx, my) {
+            return Some(ReplayTheaterHit::Camera(idx));
+        }
+    }
+    if let Some(r) = lay.camera_cycle_rect
+        && rect_contains(r, mx, my)
+    {
+        return Some(ReplayTheaterHit::CycleCamera);
+    }
+    if lay.clean_hide_rect[2] > 0.0 && rect_contains(lay.clean_hide_rect, mx, my) {
+        return Some(ReplayTheaterHit::ToggleCleanVideo);
+    }
+    None
+}
+
+/// Maps any horizontal screen X coordinate onto the clamped `0.0..=1.0` timeline fraction for
+/// smooth continuous scrubbing even when the cursor drifts vertically outside the bar.
+#[must_use]
+pub fn replay_theater_scrub_fraction(
+    viewport: (u32, u32),
+    mouse_x: f32,
+    overlay: &ReplayTheaterOverlay,
+) -> Option<f32> {
+    if !mouse_x.is_finite() || overlay.clean_video {
+        return None;
+    }
+    let sw = viewport.0.max(1) as f32;
+    let sh = viewport.1.max(1) as f32;
+    let lay = ReplayTheaterLayout::compute(sw, sh, overlay)?;
+    let tx = lay.timeline_track[0];
+    let tw = lay.timeline_track[2].max(1.0);
+    Some(((mouse_x - tx) / tw).clamp(0.0, 1.0))
+}
+
+fn draw_replay_pill(
+    b: &mut HudBatch<'_>,
+    r: [f32; 4],
+    label: &str,
+    px_scale: f32,
+    s: f32,
+    active: bool,
+    hovered: bool,
+) {
+    let (bg, border, fg) = if active {
+        (
+            srgb(68, 46, 16, 0.96),
+            srgb(248, 186, 48, 0.98),
+            srgb(255, 234, 156, 1.0),
+        )
+    } else if hovered {
+        (
+            srgb(34, 48, 68, 0.95),
+            srgb(126, 186, 248, 0.90),
+            srgb(244, 248, 255, 1.0),
+        )
+    } else {
+        (
+            srgb(18, 24, 36, 0.88),
+            srgb(255, 255, 255, 0.14),
+            srgb(184, 198, 218, 0.94),
+        )
+    };
+    b.rect(r[0], r[1], r[2], r[3], bg);
+    b.rect_outline(r[0], r[1], r[2], r[3], (1.0 * s).max(1.0), border);
+    let trunc = truncate_hud_text_to_width(label, px_scale, (r[2] - 8.0 * s).max(6.0 * s));
+    let tw = b.text_width(&trunc, px_scale);
+    let ty = r[1] + (r[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(px_scale)) * 0.5;
+    if active {
+        b.text_bold(r[0] + (r[2] - tw) * 0.5, ty, &trunc, px_scale, fg);
+    } else {
+        b.text(r[0] + (r[2] - tw) * 0.5, ty, &trunc, px_scale, fg);
+    }
+}
+
+fn draw_replay_theater_bar(
+    b: &mut HudBatch<'_>,
+    overlay: &ReplayTheaterOverlay,
+    sw: f32,
+    sh: f32,
+    _s: f32,
+) {
+    let Some(lay) = ReplayTheaterLayout::compute(sw, sh, overlay) else {
+        return;
+    };
+    let s = lay.s;
+
+    if overlay.clean_video {
+        if !overlay.show_restore_pill {
+            return;
+        }
+        let r = lay.restore_pill_rect;
+        let hovered = matches!(overlay.hovered, Some(ReplayTheaterHit::ToggleCleanVideo));
+        let bg = if hovered {
+            srgb(24, 34, 52, 0.92)
+        } else {
+            srgb(12, 16, 24, 0.78)
+        };
+        let border = if hovered {
+            srgb(248, 186, 48, 0.95)
+        } else {
+            srgb(255, 255, 255, 0.28)
+        };
+        let fg = if hovered {
+            srgb(255, 236, 168, 1.0)
+        } else {
+            srgb(228, 236, 248, 0.96)
+        };
+        b.rect(r[0], r[1], r[2], r[3], bg);
+        b.rect_outline(r[0], r[1], r[2], r[3], (1.0 * s).max(1.0), border);
+        let txt = overlay.labels.clean_show.to_uppercase();
+        let px_scale = 1.15 * s;
+        let trunc = truncate_hud_text_to_width(&txt, px_scale, (r[2] - 12.0 * s).max(16.0 * s));
+        let tw = b.text_width(&trunc, px_scale);
+        let ty = r[1] + (r[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(px_scale)) * 0.5;
+        b.text_bold(r[0] + (r[2] - tw) * 0.5, ty, &trunc, px_scale, fg);
+        return;
+    }
+
+    // Outer rally glass backdrop + left red accent strip + top highlight.
+    let [px, py, pw, ph] = lay.panel_rect;
+    b.rect(px, py, pw, ph, srgb(10, 14, 22, 0.88));
+    b.rect(px, py, 4.0 * s, ph, srgb(232, 62, 38, 0.96));
+    b.rect(px + 4.0 * s, py, (pw - 4.0 * s).max(0.0), 1.0 * s, srgb(255, 255, 255, 0.08));
+    b.rect_outline(px, py, pw, ph, (1.0 * s).max(1.0), srgb(255, 255, 255, 0.14));
+
+    if !lay.compact_single_row {
+        let div_y = lay.step_back_rect[1] + lay.step_back_rect[3] + 5.0 * s;
+        b.rect(px + 12.0 * s, div_y, (pw - 22.0 * s).max(0.0), 1.0 * s, srgb(255, 255, 255, 0.08));
+    }
+
+    // Step Back button (`|<`).
+    {
+        let r = lay.step_back_rect;
+        let hov = matches!(overlay.hovered, Some(ReplayTheaterHit::StepBack));
+        let (bg, border, fg) = if hov {
+            (srgb(34, 48, 68, 0.96), srgb(126, 186, 248, 0.92), srgb(246, 250, 255, 1.0))
+        } else {
+            (srgb(18, 25, 38, 0.92), srgb(255, 255, 255, 0.16), srgb(206, 218, 236, 0.96))
+        };
+        b.rect(r[0], r[1], r[2], r[3], bg);
+        b.rect_outline(r[0], r[1], r[2], r[3], (1.0 * s).max(1.0), border);
+        let cx = r[0] + r[2] * 0.5;
+        let cy = r[1] + r[3] * 0.5;
+        let bar_h = 9.0 * s;
+        b.rect(cx - 4.5 * s, cy - bar_h * 0.5, 2.0 * s, bar_h, fg);
+        b.line_aa([cx + 4.0 * s, cy - 4.2 * s], [cx - 1.2 * s, cy], (1.7 * s).max(1.1), fg);
+        b.line_aa([cx - 1.2 * s, cy], [cx + 4.0 * s, cy + 4.2 * s], (1.7 * s).max(1.1), fg);
+    }
+
+    // Play / Pause button (fixed width across Play<->Pause; always draws crisp vector icon).
+    {
+        let r = lay.play_pause_rect;
+        let hov = matches!(overlay.hovered, Some(ReplayTheaterHit::PlayPause));
+        let active = !overlay.paused;
+        let (bg, border, fg) = if active {
+            (
+                if hov { srgb(84, 58, 20, 0.98) } else { srgb(64, 44, 16, 0.96) },
+                srgb(248, 186, 48, 0.98),
+                srgb(255, 234, 158, 1.0),
+            )
+        } else if hov {
+            (srgb(34, 52, 74, 0.96), srgb(126, 186, 248, 0.92), srgb(248, 252, 255, 1.0))
+        } else {
+            (srgb(22, 32, 48, 0.94), srgb(255, 255, 255, 0.22), srgb(228, 236, 248, 0.98))
+        };
+        b.rect(r[0], r[1], r[2], r[3], bg);
+        b.rect_outline(r[0], r[1], r[2], r[3], (1.1 * s).max(1.0), border);
+
+        let cy = r[1] + r[3] * 0.5;
+        let icon_cx = if lay.show_play_text {
+            r[0] + 13.0 * s
+        } else {
+            r[0] + r[2] * 0.5
+        };
+        if overlay.paused {
+            // Crisp right-pointing Play triangle.
+            let pts = [
+                [icon_cx - 3.6 * s, cy - 5.2 * s],
+                [icon_cx + 5.2 * s, cy],
+                [icon_cx - 3.6 * s, cy + 5.2 * s],
+                [icon_cx - 3.6 * s, cy - 5.2 * s],
+            ];
+            let uvs = [[0.0, 0.0]; 4];
+            b.push_poly4(pts, uvs, fg, [0.0, SDF_BIAS_REGULAR]);
+        } else {
+            // Crisp Pause double bars.
+            let bh = 10.0 * s;
+            let bw = 2.8 * s;
+            b.rect(icon_cx - 4.0 * s, cy - bh * 0.5, bw, bh, fg);
+            b.rect(icon_cx + 1.2 * s, cy - bh * 0.5, bw, bh, fg);
+        }
+
+        if lay.show_play_text {
+            let lbl = if overlay.paused {
+                overlay.labels.play.to_uppercase()
+            } else {
+                overlay.labels.pause.to_uppercase()
+            };
+            let px_scale = 1.12 * s;
+            let text_x = r[0] + 22.0 * s;
+            let max_w = (r[0] + r[2] - 6.0 * s - text_x).max(10.0 * s);
+            let trunc = truncate_hud_text_to_width(&lbl, px_scale, max_w);
+            let ty = r[1] + (r[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(px_scale)) * 0.5;
+            b.text_bold(text_x, ty, &trunc, px_scale, fg);
+        }
+    }
+
+    // Step Forward button (`>|`).
+    {
+        let r = lay.step_fwd_rect;
+        let hov = matches!(overlay.hovered, Some(ReplayTheaterHit::StepForward));
+        let (bg, border, fg) = if hov {
+            (srgb(34, 48, 68, 0.96), srgb(126, 186, 248, 0.92), srgb(246, 250, 255, 1.0))
+        } else {
+            (srgb(18, 25, 38, 0.92), srgb(255, 255, 255, 0.16), srgb(206, 218, 236, 0.96))
+        };
+        b.rect(r[0], r[1], r[2], r[3], bg);
+        b.rect_outline(r[0], r[1], r[2], r[3], (1.0 * s).max(1.0), border);
+        let cx = r[0] + r[2] * 0.5;
+        let cy = r[1] + r[3] * 0.5;
+        let bar_h = 9.0 * s;
+        b.line_aa([cx - 4.0 * s, cy - 4.2 * s], [cx + 1.2 * s, cy], (1.7 * s).max(1.1), fg);
+        b.line_aa([cx + 1.2 * s, cy], [cx - 4.0 * s, cy + 4.2 * s], (1.7 * s).max(1.1), fg);
+        b.rect(cx + 2.5 * s, cy - bar_h * 0.5, 2.0 * s, bar_h, fg);
+    }
+
+    // Timeline scrub track, elapsed fill, Split 1/2 cyan ticks, pose-reset markers, and AA thumb.
+    {
+        let [tx, ty, tw, th] = lay.timeline_track;
+        let prog = finite_clamp(overlay.progress_01, 0.0, 1.0, 0.0);
+        let tl_hovered =
+            overlay.scrubbing || matches!(overlay.hovered, Some(ReplayTheaterHit::TimelineScrub(_)));
+
+        // Track trough + outline.
+        b.rect(tx, ty, tw, th, srgb(24, 32, 46, 0.96));
+        b.rect_outline(
+            tx,
+            ty,
+            tw,
+            th,
+            (1.0 * s).max(0.8),
+            if tl_hovered {
+                srgb(248, 198, 92, 0.45)
+            } else {
+                srgb(255, 255, 255, 0.14)
+            },
+        );
+
+        // Elapsed rally-amber fill + highlight.
+        let fill_w = (tw * prog).clamp(0.0, tw);
+        if fill_w > 0.5 {
+            b.rect(tx, ty, fill_w, th, srgb(245, 166, 35, 0.96));
+            b.rect(tx, ty, fill_w, (th * 0.35).max(1.0), srgb(255, 224, 134, 0.46));
+        }
+
+        // Split 1 / Split 2 cyan vertical ticks & micro-tags above track.
+        let split_col = srgb(85, 195, 255, 0.98);
+        let tag_scale = 0.85 * s;
+        let tag_cap_h = HUD_FONT_CAP_UNIT * hud_effective_text_scale(tag_scale);
+        let tag_y = (ty - tag_cap_h - 5.0 * s).max(lay.step_back_rect[1] - 1.0 * s);
+        let mut prev_tag_right = f32::NEG_INFINITY;
+        for (frac_opt, raw_tag) in [
+            (overlay.split1_frac, overlay.labels.split1_tag.as_str()),
+            (overlay.split2_frac, overlay.labels.split2_tag.as_str()),
+        ] {
+            if let Some(frac) = frac_opt.filter(|v| v.is_finite()) {
+                let f = frac.clamp(0.0, 1.0);
+                let mx = tx + tw * f;
+                b.rect(mx - 1.0 * s, ty - 2.0 * s, (2.0 * s).max(1.2), th + 4.5 * s, split_col);
+                if !lay.compact_single_row && !raw_tag.trim().is_empty() {
+                    let tag = raw_tag.to_uppercase();
+                    let tag_w = b.text_width(&tag, tag_scale);
+                    let tag_x = (mx - tag_w * 0.5).clamp(tx, (tx + tw - tag_w).max(tx));
+                    if tag_x > prev_tag_right + 3.0 * s {
+                        b.text_bold(tag_x, tag_y, &tag, tag_scale, split_col);
+                        prev_tag_right = tag_x + tag_w;
+                    }
+                }
+            }
+        }
+
+        // Pose-reset ticks & AA dots below track (`0x40` StartRespawn = red, `0x80` Recovery = amber).
+        for marker in &overlay.reset_markers {
+            if !marker.frac_01.is_finite() {
+                continue;
+            }
+            let f = marker.frac_01.clamp(0.0, 1.0);
+            let mx = tx + tw * f;
+            let col = if marker.is_start_respawn {
+                srgb(242, 76, 62, 0.96)
+            } else {
+                srgb(250, 188, 52, 0.96)
+            };
+            b.rect(mx - 0.85 * s, ty - 1.5 * s, (1.7 * s).max(1.1), th + 3.0 * s, col);
+            b.circle_aa(mx, ty + th + 4.2 * s, (2.2 * s).max(1.6), col);
+        }
+
+        // Analytic-AA scrubber thumb.
+        let thumb_x = tx + tw * prog;
+        let thumb_y = ty + th * 0.5;
+        let outer_r = if tl_hovered { 8.0 * s } else { 6.5 * s };
+        let halo_col = if overlay.scrubbing {
+            srgb(255, 220, 118, 1.0)
+        } else {
+            srgb(245, 166, 35, 1.0)
+        };
+        b.circle_aa(thumb_x, thumb_y, outer_r, halo_col);
+        b.circle_aa(thumb_x, thumb_y, outer_r * 0.68, srgb(16, 22, 34, 0.98));
+        b.circle_aa(thumb_x, thumb_y, outer_r * 0.40, srgb(255, 250, 236, 1.0));
+    }
+
+    // Time readout (`mm:ss.cc / mm:ss.cc`).
+    {
+        let r = lay.time_rect;
+        if r[2] > 4.0 * s {
+            let px_scale = 1.18 * s;
+            let trunc = truncate_hud_text_to_width(&lay.time_text, px_scale, r[2]);
+            let tw = b.text_width(&trunc, px_scale);
+            let ty = r[1] + (r[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(px_scale)) * 0.5;
+            b.text_bold(
+                r[0] + (r[2] - tw).max(0.0),
+                ty,
+                &trunc,
+                px_scale,
+                srgb(236, 242, 252, 0.98),
+            );
+        }
+    }
+
+    // Speed pills (`0.25x..4x`) or ultra-narrow CycleSpeed pill.
+    let active_speed = active_replay_speed_index(overlay.speed_scale);
+    if !lay.speed_rects.is_empty() {
+        let px_scale = 1.08 * s;
+        for (idx, &r) in lay.speed_rects.iter().enumerate() {
+            let active = idx == active_speed;
+            let hov = matches!(overlay.hovered, Some(ReplayTheaterHit::Speed(h)) if h == idx);
+            draw_replay_pill(b, r, REPLAY_SPEED_LABELS[idx], px_scale, s, active, hov);
+        }
+    } else if let Some(r) = lay.speed_cycle_rect {
+        let lbl = format_compact_speed(overlay.speed_scale);
+        let hov = matches!(overlay.hovered, Some(ReplayTheaterHit::CycleSpeed));
+        draw_replay_pill(b, r, &lbl, 1.08 * s, s, true, hov);
+    }
+
+    // Row 2: Camera pills + TV Zone badge + Clean-Video pill (or Row 1 compact Clean-Video pill).
+    if !lay.compact_single_row {
+        if !lay.camera_rects.is_empty() {
+            let px_scale = 1.08 * s;
+            for (idx, &r) in lay.camera_rects.iter().enumerate() {
+                let lbl = overlay.cameras[idx].label.to_uppercase();
+                let active = idx == overlay.active_camera;
+                let hov = matches!(overlay.hovered, Some(ReplayTheaterHit::Camera(h)) if h == idx);
+                draw_replay_pill(b, r, &lbl, px_scale, s, active, hov);
+            }
+        } else if let Some(r) = lay.camera_cycle_rect {
+            let cam_lbl = overlay
+                .cameras
+                .get(overlay.active_camera)
+                .map_or("", |c| c.label.as_str());
+            let lbl = format!("{}: {}", overlay.labels.camera_prefix, cam_lbl).to_uppercase();
+            let hov = matches!(overlay.hovered, Some(ReplayTheaterHit::CycleCamera));
+            draw_replay_pill(b, r, &lbl, 1.08 * s, s, true, hov);
+        }
+
+        if let (Some(r), Some(zone_lbl)) = (lay.tv_zone_rect, overlay.tv_zone_label.as_deref()) {
+            b.rect(r[0], r[1], r[2], r[3], srgb(16, 44, 64, 0.94));
+            b.rect_outline(r[0], r[1], r[2], r[3], (1.0 * s).max(1.0), srgb(82, 188, 245, 0.82));
+            let px_scale = 1.05 * s;
+            let lbl = zone_lbl.to_uppercase();
+            let trunc = truncate_hud_text_to_width(&lbl, px_scale, (r[2] - 10.0 * s).max(8.0 * s));
+            let tw = b.text_width(&trunc, px_scale);
+            let ty = r[1] + (r[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(px_scale)) * 0.5;
+            b.text_bold(r[0] + (r[2] - tw) * 0.5, ty, &trunc, px_scale, srgb(168, 228, 255, 0.98));
+        }
+    }
+
+    if lay.clean_hide_rect[2] > 0.0 {
+        let r = lay.clean_hide_rect;
+        let hov = matches!(overlay.hovered, Some(ReplayTheaterHit::ToggleCleanVideo));
+        let lbl = overlay.labels.clean_hide.to_uppercase();
+        let px_scale = if lay.compact_single_row { 1.02 * s } else { 1.08 * s };
+        let (bg, border, fg) = if hov {
+            (srgb(52, 32, 36, 0.96), srgb(245, 166, 35, 0.94), srgb(255, 232, 162, 1.0))
+        } else {
+            (srgb(24, 30, 44, 0.90), srgb(255, 255, 255, 0.22), srgb(206, 218, 236, 0.94))
+        };
+        b.rect(r[0], r[1], r[2], r[3], bg);
+        b.rect_outline(r[0], r[1], r[2], r[3], (1.0 * s).max(1.0), border);
+        let trunc = truncate_hud_text_to_width(&lbl, px_scale, (r[2] - 8.0 * s).max(8.0 * s));
+        let tw = b.text_width(&trunc, px_scale);
+        let ty = r[1] + (r[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(px_scale)) * 0.5;
+        b.text(r[0] + (r[2] - tw) * 0.5, ty, &trunc, px_scale, fg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -4587,6 +5405,7 @@ mod tests {
             banner: None,
             pause_menu: None,
             stage_results: None,
+            replay_theater: None,
         };
 
         let render_verts = |hud: &HudState| -> Vec<HudVertex> {
@@ -4682,6 +5501,7 @@ mod tests {
                 banner: None,
                 pause_menu: None,
                 stage_results: None,
+                replay_theater: None,
             };
 
             let mut verts: Vec<HudVertex> = Vec::new();
@@ -4819,6 +5639,7 @@ mod tests {
                     banner: None,
                     pause_menu: None,
                     stage_results: None,
+                    replay_theater: None,
                 };
                 let mut verts = Vec::new();
                 let mut inds = Vec::new();
@@ -5023,6 +5844,7 @@ mod tests {
                 banner: None,
                 pause_menu: None,
                 stage_results: None,
+                replay_theater: None,
             };
             let mut tv = Vec::new();
             let mut ti = Vec::new();
@@ -5160,6 +5982,7 @@ mod tests {
                 banner: None,
                 pause_menu: None,
                 stage_results: None,
+                replay_theater: None,
             };
             let mut verts = Vec::new();
             let mut inds = Vec::new();
@@ -5240,6 +6063,7 @@ mod tests {
                 banner: None,
                 pause_menu: None,
                 stage_results: None,
+                replay_theater: None,
             };
             let mut tv = Vec::new();
             let mut ti = Vec::new();
@@ -5963,6 +6787,262 @@ mod tests {
                 draw_launcher_menu(&mut batch, &garage_menu, sw, sh, lay.s);
                 assert!(verts.len() / 4 < 1500);
                 assert!(verts.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()));
+            }
+        }
+    }
+
+    #[test]
+    fn p6_replay_theater_layout_hit_parity_dash_coexistence_and_collapse() {
+        use super::{
+            HudBatch, HudDashMode, REPLAY_SPEED_STEPS, ReplayCameraPill, ReplayResetMarker,
+            ReplayTheaterHit, ReplayTheaterLabels, ReplayTheaterLayout, ReplayTheaterOverlay,
+            draw_replay_theater_bar, hud_ui_scale, replay_theater_hit_test,
+            replay_theater_scrub_fraction,
+        };
+
+        let make_overlay = |dash_mode: HudDashMode, paused: bool| ReplayTheaterOverlay {
+            paused,
+            scrubbing: false,
+            clean_video: false,
+            show_restore_pill: false,
+            progress_01: 0.42,
+            time_text: "01:12.34".to_string(),
+            duration_text: "02:54.10".to_string(),
+            speed_scale: 1.0,
+            dash_mode,
+            split1_frac: Some(0.31),
+            split2_frac: Some(0.68),
+            reset_markers: vec![
+                ReplayResetMarker {
+                    frac_01: 0.18,
+                    is_start_respawn: false,
+                },
+                ReplayResetMarker {
+                    frac_01: 0.52,
+                    is_start_respawn: true,
+                },
+            ],
+            cameras: ["CHASE", "BONNET", "BUMPER", "COCKPIT", "CABIN", "HERO", "TV CAM", "FREE"]
+                .into_iter()
+                .map(|s| ReplayCameraPill {
+                    label: s.to_string(),
+                })
+                .collect(),
+            active_camera: 6,
+            tv_zone_label: Some("TV 4/28 DLS".to_string()),
+            hovered: None,
+            labels: ReplayTheaterLabels::default(),
+        };
+
+        let center = |r: [f32; 4]| (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+
+        // Degenerate viewport must safely return None and emit 0 quads.
+        let deg_ov = make_overlay(HudDashMode::Digidash, false);
+        assert!(ReplayTheaterLayout::compute(180.0, 90.0, &deg_ov).is_none());
+        assert_eq!(replay_theater_hit_test((180, 90), (90.0, 45.0), &deg_ov), None);
+        assert_eq!(replay_theater_scrub_fraction((180, 90), 90.0, &deg_ov), None);
+
+        let viewports = [
+            (640u32, 360u32),
+            (640, 480),
+            (800, 600),
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            (640, 220),
+        ];
+        let modes = [HudDashMode::Digidash, HudDashMode::Minidash, HudDashMode::Off];
+
+        for &(vw, vh) in &viewports {
+            let sw = vw as f32;
+            let sh = vh as f32;
+            let s = hud_ui_scale(sw, sh);
+            for &mode in &modes {
+                let playing = make_overlay(mode, false);
+                let paused = make_overlay(mode, true);
+                let lay = ReplayTheaterLayout::compute(sw, sh, &playing)
+                    .unwrap_or_else(|| panic!("layout missing at {vw}x{vh} {mode:?}"));
+                let lay_paused = ReplayTheaterLayout::compute(sw, sh, &paused).unwrap();
+
+                // Play/Pause width invariance across state toggle.
+                assert!(
+                    (lay.play_pause_rect[2] - lay_paused.play_pause_rect[2]).abs() < 1e-4,
+                    "Play/Pause width shifted at {vw}x{vh} {mode:?}"
+                );
+                assert!(
+                    (lay.timeline_track[0] - lay_paused.timeline_track[0]).abs() < 1e-4,
+                    "Timeline X shifted on Play/Pause toggle at {vw}x{vh} {mode:?}"
+                );
+
+                // Zero overlap with Digidash, Minidash, Stage Timer (top-left), and Center Banner.
+                let panel_r = lay.panel_rect[0] + lay.panel_rect[2];
+                match mode {
+                    HudDashMode::Digidash => {
+                        let digidash_x = sw - 342.0 * s - 18.0 * s;
+                        assert!(
+                            panel_r <= digidash_x - 8.0 * s,
+                            "overlaps Digidash at {vw}x{vh}: {panel_r} vs {digidash_x}"
+                        );
+                    }
+                    HudDashMode::Minidash => {
+                        let minidash_x = sw - 244.0 * s - 18.0 * s;
+                        assert!(
+                            panel_r <= minidash_x - 8.0 * s,
+                            "overlaps Minidash at {vw}x{vh}: {panel_r} vs {minidash_x}"
+                        );
+                    }
+                    HudDashMode::Off => {
+                        assert!(panel_r <= sw - 17.5 * s);
+                    }
+                }
+                let stage_timer_bottom = 14.0 * s + 84.0 * s;
+                assert!(
+                    lay.panel_rect[1] > stage_timer_bottom,
+                    "overlaps Stage Timer at {vw}x{vh}"
+                );
+                let banner_bottom = (sh * 0.22).max(20.0 * s) + 44.0 * s;
+                assert!(
+                    lay.panel_rect[1] > banner_bottom,
+                    "overlaps Center Banner at {vw}x{vh}: {} <= {}",
+                    lay.panel_rect[1],
+                    banner_bottom
+                );
+
+                // Ultra-short (640x220) triggers single-row compact mode; normal resolutions keep 2 rows.
+                if vh < 260 {
+                    assert!(lay.compact_single_row);
+                    assert!(lay.camera_rects.is_empty() && lay.camera_cycle_rect.is_none());
+                } else {
+                    assert!(!lay.compact_single_row);
+                }
+
+                // 100% hit/render parity for transport, timeline (0.0/0.5/1.0), speed, cameras, clean-video.
+                assert_eq!(
+                    replay_theater_hit_test((vw, vh), center(lay.step_back_rect), &playing),
+                    Some(ReplayTheaterHit::StepBack)
+                );
+                assert_eq!(
+                    replay_theater_hit_test((vw, vh), center(lay.play_pause_rect), &playing),
+                    Some(ReplayTheaterHit::PlayPause)
+                );
+                assert_eq!(
+                    replay_theater_hit_test((vw, vh), center(lay.step_fwd_rect), &playing),
+                    Some(ReplayTheaterHit::StepForward)
+                );
+                assert_eq!(
+                    replay_theater_hit_test((vw, vh), center(lay.clean_hide_rect), &playing),
+                    Some(ReplayTheaterHit::ToggleCleanVideo)
+                );
+
+                let [tx, ty, tw, th] = lay.timeline_track;
+                let mid_y = ty + th * 0.5;
+                for (x, expected) in [(tx, 0.0f32), (tx + tw * 0.5, 0.5), (tx + tw, 1.0)] {
+                    match replay_theater_hit_test((vw, vh), (x, mid_y), &playing) {
+                        Some(ReplayTheaterHit::TimelineScrub(f)) => {
+                            assert!((f - expected).abs() < 1e-3, "scrub frac {f} != {expected}");
+                        }
+                        other => panic!("expected TimelineScrub({expected}), got {other:?}"),
+                    }
+                    let sf = replay_theater_scrub_fraction((vw, vh), x, &playing).unwrap();
+                    assert!((sf - expected).abs() < 1e-3);
+                }
+                // Clamping past left/right timeline edges during continuous drag.
+                assert_eq!(replay_theater_scrub_fraction((vw, vh), tx - 200.0, &playing), Some(0.0));
+                assert_eq!(
+                    replay_theater_scrub_fraction((vw, vh), tx + tw + 200.0, &playing),
+                    Some(1.0)
+                );
+
+                if !lay.speed_rects.is_empty() {
+                    assert_eq!(lay.speed_rects.len(), REPLAY_SPEED_STEPS.len());
+                    for (i, &r) in lay.speed_rects.iter().enumerate() {
+                        assert_eq!(
+                            replay_theater_hit_test((vw, vh), center(r), &playing),
+                            Some(ReplayTheaterHit::Speed(i))
+                        );
+                    }
+                } else if let Some(r) = lay.speed_cycle_rect {
+                    assert_eq!(
+                        replay_theater_hit_test((vw, vh), center(r), &playing),
+                        Some(ReplayTheaterHit::CycleSpeed)
+                    );
+                }
+
+                for (i, &r) in lay.camera_rects.iter().enumerate() {
+                    assert_eq!(
+                        replay_theater_hit_test((vw, vh), center(r), &playing),
+                        Some(ReplayTheaterHit::Camera(i))
+                    );
+                }
+                if let Some(r) = lay.camera_cycle_rect {
+                    assert_eq!(
+                        replay_theater_hit_test((vw, vh), center(r), &playing),
+                        Some(ReplayTheaterHit::CycleCamera)
+                    );
+                }
+
+                // Clean-Video mode: 0 quads & None hit when restore pill hidden; restore pill only when revealed.
+                let mut clean_hidden = playing.clone();
+                clean_hidden.clean_video = true;
+                clean_hidden.show_restore_pill = false;
+                let mut verts = Vec::new();
+                let mut inds = Vec::new();
+                let mut batch = HudBatch {
+                    sw,
+                    sh,
+                    verts: &mut verts,
+                    inds: &mut inds,
+                };
+                draw_replay_theater_bar(&mut batch, &clean_hidden, sw, sh, s);
+                assert_eq!(verts.len(), 0, "clean_video hidden must emit 0 vertices");
+                assert_eq!(
+                    replay_theater_hit_test((vw, vh), center(lay.restore_pill_rect), &clean_hidden),
+                    None
+                );
+
+                let mut clean_revealed = clean_hidden;
+                clean_revealed.show_restore_pill = true;
+                assert_eq!(
+                    replay_theater_hit_test((vw, vh), center(lay.restore_pill_rect), &clean_revealed),
+                    Some(ReplayTheaterHit::ToggleCleanVideo)
+                );
+                assert_eq!(
+                    replay_theater_hit_test((vw, vh), center(lay.play_pause_rect), &clean_revealed),
+                    None
+                );
+                let mut batch2 = HudBatch {
+                    sw,
+                    sh,
+                    verts: &mut verts,
+                    inds: &mut inds,
+                };
+                draw_replay_theater_bar(&mut batch2, &clean_revealed, sw, sh, s);
+                assert!(!verts.is_empty());
+
+                // NaN/Inf safety on normal bar draw.
+                let mut nan_ov = playing;
+                nan_ov.progress_01 = f32::NAN;
+                nan_ov.speed_scale = f32::INFINITY;
+                nan_ov.split1_frac = Some(f32::NAN);
+                nan_ov.reset_markers.push(ReplayResetMarker {
+                    frac_01: f32::NEG_INFINITY,
+                    is_start_respawn: true,
+                });
+                verts.clear();
+                inds.clear();
+                let mut batch3 = HudBatch {
+                    sw,
+                    sh,
+                    verts: &mut verts,
+                    inds: &mut inds,
+                };
+                draw_replay_theater_bar(&mut batch3, &nan_ov, sw, sh, s);
+                assert!(!verts.is_empty());
+                assert!(
+                    verts.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()),
+                    "non-finite HUD vertices at {vw}x{vh} {mode:?}"
+                );
             }
         }
     }
