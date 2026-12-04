@@ -651,6 +651,7 @@ fn p6_hud_sdf_typography_and_pacenote_icons_gpu() {
         hovered_tab: None,
         hovered_row: Some((MenuFocusPane::Stages, 1)),
         panel: None,
+        stage_minimap: None,
     }));
     let img_menu = renderer.render_to_rgba8(1280, 720, &cam).expect("render menu");
     let _ = save_png(

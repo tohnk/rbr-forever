@@ -1720,6 +1720,7 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         hovered_tab: Some(MenuTab::Controls),
         hovered_row: Some((MenuFocusPane::Stages, 1)),
         panel: None,
+        stage_minimap: None,
     };
     // Tab 5 (`Controls`, index 4 of 6) sits around x = 860, y = 85 in 1280x720.
     assert_eq!(menu_hit_test((w, h), (860.0, 85.0), &menu_state), MenuHit::Tab(MenuTab::Controls));
@@ -1891,6 +1892,7 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
             footer_summary: "RALLY 1 // 6 STAGES // CHAMPIONSHIP STANDINGS ACTIVE".to_string(),
             footer_actions: "[ENTER] LAUNCH STAGE   [TAB] RESUME   [ESC] CLOSE".to_string(),
         }),
+        stage_minimap: None,
     };
 
     let heavy_results_hud = HudState {
@@ -2245,6 +2247,7 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         hovered_tab: None,
         hovered_row: None,
         panel: None,
+        stage_minimap: None,
     };
 
     renderer.set_hud(None);
@@ -2311,6 +2314,7 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
             footer_summary: "FOOTER SUMMARY VISIBLE PAST QUAD 4096".to_string(),
             footer_actions: "[ENTER] CONFIRM   [ESC] BACK".to_string(),
         }),
+        stage_minimap: None,
     };
 
     renderer.set_hud(None);
@@ -2367,6 +2371,7 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         hovered_tab: None,
         hovered_row: None,
         panel: None,
+        stage_minimap: None,
     };
     renderer.set_hud(None);
     renderer.set_rearview_mirror(false, false);
