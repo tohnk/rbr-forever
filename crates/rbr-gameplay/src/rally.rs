@@ -962,23 +962,27 @@ mod tests {
         // 2. Shipped repair tree (or synthetic equivalent) must never double-charge gearbox/gear_act,
         //    radiator/water_pump/intercooler, oilcooler/oil_pump, HeadGasket/EngineBlock, or
         //    damper_LB/DamperLB, and selecting only TopMount_LR must leave damper_LB untouched.
-        let abarth_repair = std::path::Path::new("../../out/rbr_game/Physics/Abarth Grande Punto S2000/repair.ini");
+        let synthetic_ini = concat!(
+            "9\n",
+            "{\n10\n9\nradiator\n50.0\n0.0\n0.0\n100.0\n0.0\n0.0\n}\n",
+            "{\n11\n8\nwater_pump\n40.0\n0.0\n0.0\n80.0\n0.0\n0.0\n}\n",
+            "{\n22\n6\nintercooler\n40.0\n0.0\n0.0\n80.0\n0.0\n0.0\n}\n",
+            "{\n12\n8\noil_pump\n40.0\n0.0\n0.0\n80.0\n0.0\n0.0\n}\n",
+            "{\n13\n8\noilcooler\n50.0\n0.0\n0.0\n90.0\n0.0\n0.0\n}\n",
+            "{\n30\n9\ngearbox\n200.0\n0.0\n0.0\n300.0\n0.0\n0.0\n}\n",
+            "{\n31\n7\ngear_act\n60.0\n0.0\n0.0\n120.0\n0.0\n0.0\n}\n",
+            "{\n141\n7\ndamper_LB\n40.0\n0.0\n0.0\n80.0\n0.0\n0.0\n}\n",
+            "{\n150\n6\nTopMount_LR\n30.0\n0.0\n0.0\n60.0\n0.0\n0.0\n}\n",
+        );
+        let synthetic_tree =
+            rbr_formats::season::RepairPartTree::parse_bytes(synthetic_ini.as_bytes()).unwrap();
+        let abarth_repair = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Physics/Abarth Grande Punto S2000/repair.ini");
         let tree = if abarth_repair.exists() {
-            rbr_formats::season::RepairPartTree::parse_bytes(&std::fs::read(abarth_repair).unwrap()).unwrap()
+            rbr_formats::season::RepairPartTree::parse_bytes(&std::fs::read(&abarth_repair).unwrap())
+                .unwrap()
         } else {
-            let synthetic = concat!(
-                "9\n",
-                "{ 10 9 radiator 50.0 0.0 0.0 100.0 0.0 0.0 }\n",
-                "{ 11 8 water_pump 40.0 0.0 0.0 80.0 0.0 0.0 }\n",
-                "{ 22 6 intercooler 40.0 0.0 0.0 80.0 0.0 0.0 }\n",
-                "{ 12 8 oil_pump 40.0 0.0 0.0 80.0 0.0 0.0 }\n",
-                "{ 13 8 oilcooler 50.0 0.0 0.0 90.0 0.0 0.0 }\n",
-                "{ 30 9 gearbox 200.0 0.0 0.0 300.0 0.0 0.0 }\n",
-                "{ 31 7 gear_act 60.0 0.0 0.0 120.0 0.0 0.0 }\n",
-                "{ 141 7 damper_LB 40.0 0.0 0.0 80.0 0.0 0.0 }\n",
-                "{ 150 6 TopMount_LR 30.0 0.0 0.0 60.0 0.0 0.0 }\n",
-            );
-            rbr_formats::season::RepairPartTree::parse_bytes(synthetic.as_bytes()).unwrap()
+            synthetic_tree
         };
 
         // Gearbox-only damage -> exactly 1 job (`gearbox`).

@@ -558,7 +558,13 @@ impl PeImage {
             });
         }
         let pe_off = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap()) as usize;
-        if pe_off + 24 > bytes.len() || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+        let Some(opt_off) = pe_off.checked_add(24) else {
+            return Err(FormatError::InvalidMagic {
+                expected: "PE\\0\\0",
+                actual: "overflowing PE header offset".to_string(),
+            });
+        };
+        if opt_off > bytes.len() || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
             return Err(FormatError::InvalidMagic {
                 expected: "PE\\0\\0",
                 actual: "invalid PE header".to_string(),
@@ -569,8 +575,7 @@ impl PeImage {
         let opt_size = usize::from(u16::from_le_bytes(
             bytes[pe_off + 20..pe_off + 22].try_into().unwrap(),
         ));
-        let opt_off = pe_off + 24;
-        if opt_off + opt_size > bytes.len() || opt_size < 32 {
+        if opt_off.checked_add(opt_size).is_none_or(|end| end > bytes.len()) || opt_size < 32 {
             return Err(FormatError::UnexpectedEof {
                 offset: opt_off,
                 needed: opt_size,

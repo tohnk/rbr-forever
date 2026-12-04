@@ -68,9 +68,11 @@ impl PaceNoteScheduler {
         }
     }
 
-    /// Hot-swaps the active RSF voice pack & pacenote style catalog mid-stage.
+    /// Hot-swaps the active RSF voice pack & pacenote style catalog mid-stage, clearing any
+    /// old-style HUD callout so the next callout reflects the active style immediately.
     pub fn set_catalog(&mut self, catalog: PaceNoteCatalog) {
         self.catalog = catalog;
+        self.active = None;
     }
 
     #[must_use]

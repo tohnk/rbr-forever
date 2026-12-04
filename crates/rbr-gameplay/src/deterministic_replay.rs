@@ -309,7 +309,9 @@ pub fn simulate_rpl_deterministically(
             let car_in = CarInputs {
                 throttle: ctrl.throttle,
                 brake: ctrl.brake,
-                steer: ctrl.steer,
+                // Retail `.rpl` `byte[3]` polarity (`RBR!0x0048d139` / `0x004e926c`) is `-1 = left,
+                // +1 = right`, whereas `CarInputs::steer` is `+1 = left, -1 = right`.
+                steer: -ctrl.steer,
                 handbrake: ctrl.handbrake,
                 clutch: ctrl.clutch,
                 auto_shift: false,
@@ -734,6 +736,26 @@ mod tests {
             "demo1.rpl car should drive >60m on track-71_M, got {:.1}m",
             report.run_a.distance_traveled_m
         );
+        // S6-CTR-1: Retail `demo1.rpl` bends LEFT during `t = 11..13 s` (`byte[3] < 0`), so
+        // `CarInputs::steer` and front wheel steer angles must be positive (CCW/left)!
+        let left_bend_frames: Vec<_> = report
+            .recording
+            .frames
+            .iter()
+            .filter(|f| (11.0..=13.0).contains(&f.time_s))
+            .collect();
+        assert!(!left_bend_frames.is_empty());
+        let mean_steer: f32 =
+            left_bend_frames.iter().map(|f| f.steer).sum::<f32>() / left_bend_frames.len() as f32;
+        let mean_wheel_steer: f32 = left_bend_frames
+            .iter()
+            .map(|f| f.wheel_steer[0])
+            .sum::<f32>()
+            / left_bend_frames.len() as f32;
+        assert!(
+            mean_steer > 0.02 && mean_wheel_steer > 0.005,
+            "demo1.rpl t=11..13s left bend must produce positive (left) CarInputs & wheel_steer (mean_steer={mean_steer:.4}, mean_wheel_steer={mean_wheel_steer:.4})"
+        );
         eprintln!(
             "  [P3P5 demo1.rpl]: 1500x3={} steps ({:.1}s) | dist={:.1}m | vmax={:.1} km/h | shifts={} | setup={} | hash={:#018x} | bitwise_eq={}",
             report.run_a.physics_steps_simulated,
@@ -919,7 +941,7 @@ mod tests {
                 let inp = CarInputs {
                     throttle: ctrl.throttle,
                     brake: ctrl.brake,
-                    steer: ctrl.steer,
+                    steer: -ctrl.steer,
                     handbrake: ctrl.handbrake,
                     clutch: ctrl.clutch,
                     auto_shift: false,

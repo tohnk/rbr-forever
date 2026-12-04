@@ -385,6 +385,8 @@ pub fn load_car_into_scene(
                 color: [1.0, 1.0, 1.0, 1.0],
                 uv0: uv,
                 uv1: uv,
+                uv2: uv,
+                uv3: uv,
             });
         }
 
@@ -892,6 +894,8 @@ fn push_remapped_mirror_slice(
                         color: [1.0; 4],
                         uv0: [0.5, 0.5],
                         uv1: [0.5, 0.5],
+                        uv2: [0.5, 0.5],
+                        uv3: [0.5, 0.5],
                     });
                 let (u_norm, v_norm) = if use_uv {
                     (
@@ -900,7 +904,10 @@ fn push_remapped_mirror_slice(
                     )
                 } else {
                     (
-                        ((v.position[0] - min_x) / span_x).clamp(0.0, 1.0),
+                        // `.sgc` LH car space has `+X = left`, so `max_x - x` places car-left at
+                        // `u_norm = 0` and car-right at `u_norm = 1`, making the `1.0 - u_norm`
+                        // mirror flip below match real left/right reflection orientation.
+                        ((max_x - v.position[0]) / span_x).clamp(0.0, 1.0),
                         (1.0 - (v.position[1] - min_y) / span_y).clamp(0.0, 1.0),
                     )
                 };

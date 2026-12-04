@@ -15,8 +15,6 @@ pub mod stage_loader;
 pub mod windscreen;
 
 use std::fmt;
-use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 
 pub use camera::{Camera, CameraPreset, FrustumPlanes, NEAR_PLANE};
@@ -88,16 +86,14 @@ pub fn save_png(path: impl AsRef<Path>, width: u32, height: u32, rgba: &[u8]) ->
     {
         std::fs::create_dir_all(parent)?;
     }
-    let file = File::create(path)?;
-    let w = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(w, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder
-        .write_header()
-        .map_err(|e| RenderError::Png(e.to_string()))?;
-    writer
-        .write_image_data(rgba)
-        .map_err(|e| RenderError::Png(e.to_string()))?;
+    image::save_buffer_with_format(
+        path,
+        rgba,
+        width,
+        height,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| RenderError::Png(e.to_string()))?;
     Ok(())
 }

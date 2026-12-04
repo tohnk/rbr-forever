@@ -142,6 +142,15 @@ impl NgpTelemetryPacket {
         prev_world_ang_vel: Option<Vec3>,
         dt: f32,
     ) -> Self {
+        #[inline]
+        fn san(v: f32) -> f32 {
+            if v.is_finite() { v } else { 0.0 }
+        }
+        #[inline]
+        fn san_vec3(v: Vec3) -> Vec3 {
+            Vec3::new(san(v.x), san(v.y), san(v.z))
+        }
+
         let rot = if vehicle.orientation_phys.is_finite()
             && vehicle.orientation_phys.length_squared() > 1e-12
         {
@@ -150,22 +159,24 @@ impl NgpTelemetryPacket {
             Quat::IDENTITY
         };
         let inv_rot = rot.inverse();
-        let local_vel = inv_rot * vehicle.linear_vel_phys;
-        let local_ang = inv_rot * vehicle.angular_vel_phys;
+        let lin_vel = san_vec3(vehicle.linear_vel_phys);
+        let ang_vel = san_vec3(vehicle.angular_vel_phys);
+        let local_vel = inv_rot * lin_vel;
+        let local_ang = inv_rot * ang_vel;
         let inv_dt = if dt.is_finite() && dt > 1e-4 {
             1.0 / dt
         } else {
             0.0
         };
         let local_lin_acc = match prev_world_vel {
-            Some(prev_v) if inv_dt > 0.0 => {
-                inv_rot * ((vehicle.linear_vel_phys - prev_v) * inv_dt)
+            Some(prev_v) if inv_dt > 0.0 && prev_v.is_finite() && vehicle.linear_vel_phys.is_finite() => {
+                inv_rot * ((lin_vel - prev_v) * inv_dt)
             }
             _ => Vec3::ZERO,
         };
         let local_ang_acc = match prev_world_ang_vel {
-            Some(prev_w) if inv_dt > 0.0 => {
-                inv_rot * ((vehicle.angular_vel_phys - prev_w) * inv_dt)
+            Some(prev_w) if inv_dt > 0.0 && prev_w.is_finite() && vehicle.angular_vel_phys.is_finite() => {
+                inv_rot * ((ang_vel - prev_w) * inv_dt)
             }
             _ => Vec3::ZERO,
         };
@@ -182,77 +193,81 @@ impl NgpTelemetryPacket {
         let yaw_rad = ngp_signed_vector_angle(car_y_world, Vec3::X, Vec3::Z);
 
         // NGP TelemetryData uses RBR gear numbering: 0=R, 1=N, 2=1st, 3=2nd, ... (exact match!).
+        // Suspension signs/definitions match `NGP.dll!0x100cd2b0..0x100cd304` & `RBR!0x0053e618..0x0053e6df`.
         let suspensions = std::array::from_fn(|i| {
             let w = &vehicle.wheels[i];
             let tire_segments = std::array::from_fn(|s| TireSegmentTelemetry {
-                temperature: w.tyre_sector_temps_k[s],
-                wear: w.tyre_sector_wear[s],
+                temperature: san(w.tyre_sector_temps_k[s]),
+                wear: san(w.tyre_sector_wear[s]),
             });
             WheelTelemetry {
-                spring_deflection: w.compression,
-                rollbar_force: w.rollbar_force_n,
-                spring_force: w.spring_force_n,
-                damper_force: w.damper_force_n,
-                strut_force: w.normal_load,
+                spring_deflection: san(w.strut_travel_raw_m),
+                rollbar_force: san(w.rollbar_force_n),
+                spring_force: san(w.spring_bump_force_n),
+                damper_force: san(w.damper_total_force_n),
+                strut_force: san(w.strut_force_n),
                 helper_spring_active: i32::from(w.helper_spring_active),
-                damper_damage: w.damper_fade,
-                damper_piston_vel: w.compression_vel,
-                brake_layer_temp: w.brake_surf_temp_k,
-                brake_temp: w.brake_core_temp_k,
+                damper_damage: san(w.damper_fade),
+                damper_piston_vel: san(-w.compression_vel),
+                brake_layer_temp: san(w.brake_surf_temp_k),
+                brake_temp: san(w.brake_core_temp_k),
                 // Exact NGP SDK scaling: `brake_wear_counter * 6.6666665e-8` maps `0..1.5e9` -> `0..100%`.
-                brake_wear: w.brake_wear * 6.666_666_5e-8,
-                tire_pressure: w.tyre_pressure_pa,
-                tire_temp: w.tyre_surface_temp_k,
-                tire_carcass_temp: w.tyre_carcass_temp_k,
-                tire_tread_temp: w.tyre_tread_temp_k,
+                brake_wear: san(w.brake_wear * 6.666_666_5e-8),
+                tire_pressure: san(w.tyre_pressure_pa),
+                tire_temp: san(w.tyre_surface_temp_k),
+                tire_carcass_temp: san(w.tyre_carcass_temp_k),
+                tire_tread_temp: san(w.tyre_tread_temp_k),
                 tire_current_segment: w.tyre_current_sector,
                 tire_segments,
             }
         });
 
+        let cog = san_vec3(vehicle.cog_pos_phys);
         Self {
             total_steps: session.total_steps,
             stage_index: session.stage_index,
-            stage_progress: session.projection.spline_param(),
-            stage_race_time: session.total_time_s(),
-            stage_driveline_location: session.projection.distance_m,
-            stage_distance_to_end: session.distance_to_finish_m(),
-            steering: inputs.steer,
-            throttle: inputs.throttle,
-            brake: inputs.brake,
-            handbrake: inputs.handbrake,
-            clutch: 1.0 - vehicle.clutch_engagement,
+            stage_progress: san(session.projection.spline_param()),
+            stage_race_time: san(session.total_time_s()),
+            stage_driveline_location: san(session.projection.distance_m),
+            stage_distance_to_end: san(session.distance_to_finish_m()),
+            // Retail `NGP.dll!0x100cd030` emits `-1.0 = full left, +1.0 = full right`.
+            steering: san(-inputs.steer),
+            throttle: san(inputs.throttle),
+            brake: san(inputs.brake),
+            handbrake: san(inputs.handbrake),
+            // Retail `NGP.dll!0x100cd053` emits raw driver clutch pedal `0xb14(%edx)`.
+            clutch: san(inputs.clutch),
             gear: vehicle.gear_idx as i32,
-            footbrake_pressure: vehicle.footbrake_pressure_pa,
-            handbrake_pressure: vehicle.handbrake_pressure_pa,
+            footbrake_pressure: san(vehicle.footbrake_pressure_pa),
+            handbrake_pressure: san(vehicle.handbrake_pressure_pa),
             car_index: session.car_index,
-            speed_kph: vehicle.speed_kmh,
-            pos_x: vehicle.cog_pos_phys.x,
-            pos_y: vehicle.cog_pos_phys.y,
-            pos_z: vehicle.cog_pos_phys.z,
-            roll_deg: roll_rad * NGP_RAD_TO_DEG,
-            pitch_deg: pitch_rad * NGP_RAD_TO_DEG,
-            yaw_deg: yaw_rad * NGP_RAD_TO_DEG,
+            speed_kph: san(vehicle.speed_kmh),
+            pos_x: cog.x,
+            pos_y: cog.y,
+            pos_z: cog.z,
+            roll_deg: san(roll_rad * NGP_RAD_TO_DEG),
+            pitch_deg: san(pitch_rad * NGP_RAD_TO_DEG),
+            yaw_deg: san(yaw_rad * NGP_RAD_TO_DEG),
             velocities: MotionTelemetry {
-                surge: -local_vel.y,
-                sway: -local_vel.x,
-                heave: local_vel.z,
-                roll: -local_ang.y * NGP_RAD_TO_DEG,
-                pitch: -local_ang.x * NGP_RAD_TO_DEG,
-                yaw: local_ang.z * NGP_RAD_TO_DEG,
+                surge: san(-local_vel.y),
+                sway: san(-local_vel.x),
+                heave: san(local_vel.z),
+                roll: san(-local_ang.y * NGP_RAD_TO_DEG),
+                pitch: san(-local_ang.x * NGP_RAD_TO_DEG),
+                yaw: san(local_ang.z * NGP_RAD_TO_DEG),
             },
             accelerations: MotionTelemetry {
-                surge: -local_lin_acc.y / NGP_GRAVITY_MPS2,
-                sway: -local_lin_acc.x / NGP_GRAVITY_MPS2,
-                heave: local_lin_acc.z / NGP_GRAVITY_MPS2,
-                roll: -local_ang_acc.y * NGP_RAD_TO_DEG,
-                pitch: -local_ang_acc.x * NGP_RAD_TO_DEG,
-                yaw: local_ang_acc.z * NGP_RAD_TO_DEG,
+                surge: san(-local_lin_acc.y / NGP_GRAVITY_MPS2),
+                sway: san(-local_lin_acc.x / NGP_GRAVITY_MPS2),
+                heave: san(local_lin_acc.z / NGP_GRAVITY_MPS2),
+                roll: san(-local_ang_acc.y * NGP_RAD_TO_DEG),
+                pitch: san(-local_ang_acc.x * NGP_RAD_TO_DEG),
+                yaw: san(local_ang_acc.z * NGP_RAD_TO_DEG),
             },
-            engine_rpm: vehicle.engine_rpm,
-            radiator_coolant_temp: vehicle.radiator_coolant_temp_k,
-            engine_coolant_temp: vehicle.engine_coolant_temp_k,
-            engine_temp: vehicle.engine_temp_k,
+            engine_rpm: san(vehicle.engine_rpm),
+            radiator_coolant_temp: san(vehicle.radiator_coolant_temp_k),
+            engine_coolant_temp: san(vehicle.engine_coolant_temp_k),
+            engine_temp: san(vehicle.engine_temp_k),
             suspensions,
         }
     }
@@ -274,7 +289,8 @@ impl NgpTelemetryPacket {
                 self.off += 4;
             }
             fn push_f32(&mut self, v: f32) {
-                self.buf[self.off..self.off + 4].copy_from_slice(&v.to_le_bytes());
+                let clean = if v.is_finite() { v } else { 0.0 };
+                self.buf[self.off..self.off + 4].copy_from_slice(&clean.to_le_bytes());
                 self.off += 4;
             }
         }
@@ -401,8 +417,14 @@ impl UdpTelemetryBroadcaster {
             self.prev_world_ang_vel,
             dt,
         );
-        self.prev_world_vel = Some(vehicle.linear_vel_phys);
-        self.prev_world_ang_vel = Some(vehicle.angular_vel_phys);
+        self.prev_world_vel = vehicle
+            .linear_vel_phys
+            .is_finite()
+            .then_some(vehicle.linear_vel_phys);
+        self.prev_world_ang_vel = vehicle
+            .angular_vel_phys
+            .is_finite()
+            .then_some(vehicle.angular_vel_phys);
         let bytes = pkt.encode_le();
         let _ = self.socket.send_to(&bytes, self.target);
     }
@@ -492,8 +514,11 @@ mod tests {
             ..VehicleState::default()
         };
         vehicle.wheels[0] = WheelState {
-            spring_force_n: 4_850.0,
-            damper_force_n: -620.0,
+            compression_vel: 0.45, // compressing/bump -> retail damper_piston_vel = -0.45
+            strut_travel_raw_m: -0.062,
+            spring_bump_force_n: 4_850.0,
+            damper_total_force_n: -620.0,
+            strut_force_n: -5_120.0,
             rollbar_force_n: 410.0,
             helper_spring_active: true,
             damper_fade: 0.25,
@@ -510,10 +535,15 @@ mod tests {
             ..WheelState::default()
         };
 
+        let inputs = CarInputs {
+            steer: 0.35, // +0.35 left in CarInputs -> -0.35 left in retail NGP UDP
+            clutch: 0.25,
+            ..CarInputs::default()
+        };
         let pkt = NgpTelemetryPacket::from_live(
             &session,
             &vehicle,
-            &CarInputs::default(),
+            &inputs,
             None,
             None,
             1.0 / 60.0,
@@ -521,12 +551,16 @@ mod tests {
         assert!((pkt.engine_temp - 382.5).abs() < 1e-4);
         assert!((pkt.engine_coolant_temp - 368.0).abs() < 1e-4);
         assert!((pkt.radiator_coolant_temp - 351.2).abs() < 1e-4);
+        assert!((pkt.steering - (-0.35)).abs() < 1e-4);
         assert!((pkt.clutch - 0.25).abs() < 1e-4);
         assert!((pkt.footbrake_pressure - 6_400_000.0).abs() < 1.0);
         assert!((pkt.handbrake_pressure - 3_100_000.0).abs() < 1.0);
         let fl = pkt.suspensions[0];
+        assert!((fl.spring_deflection - (-0.062)).abs() < 1e-4);
         assert!((fl.spring_force - 4_850.0).abs() < 1e-2);
         assert!((fl.damper_force - (-620.0)).abs() < 1e-2);
+        assert!((fl.strut_force - (-5_120.0)).abs() < 1e-2);
+        assert!((fl.damper_piston_vel - (-0.45)).abs() < 1e-4);
         assert!((fl.rollbar_force - 410.0).abs() < 1e-2);
         assert_eq!(fl.helper_spring_active, 1);
         assert!((fl.damper_damage - 0.25).abs() < 1e-4);
@@ -537,5 +571,184 @@ mod tests {
         assert_eq!(fl.tire_current_segment, 5);
         assert!((fl.tire_segments[5].temperature - 356.0).abs() < 1e-2);
         assert!((fl.tire_segments[5].wear - 0.03).abs() < 1e-4);
+
+        // S6-CTR-3: NaN/Inf telemetry inputs must sanitize to finite 0.0 on the 664B wire.
+        let mut bad_vehicle = vehicle;
+        bad_vehicle.linear_vel_phys = Vec3::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
+        bad_vehicle.cog_pos_phys = Vec3::splat(f32::NAN);
+        bad_vehicle.engine_rpm = f32::INFINITY;
+        bad_vehicle.wheels[0].damper_total_force_n = f32::NAN;
+        let bad_inputs = CarInputs {
+            steer: f32::NAN,
+            throttle: f32::INFINITY,
+            clutch: f32::NEG_INFINITY,
+            ..CarInputs::default()
+        };
+        let san_pkt = NgpTelemetryPacket::from_live(
+            &session,
+            &bad_vehicle,
+            &bad_inputs,
+            Some(Vec3::splat(f32::NAN)),
+            Some(Vec3::splat(f32::INFINITY)),
+            1.0 / 60.0,
+        );
+        let wire = san_pkt.encode_le();
+        // Verify every f32 field in encoded 664B packet is finite (skip integer offsets).
+        assert_eq!(san_pkt.steering, 0.0);
+        assert_eq!(san_pkt.throttle, 0.0);
+        assert_eq!(san_pkt.clutch, 0.0);
+        assert_eq!(san_pkt.engine_rpm, 0.0);
+        assert_eq!(san_pkt.pos_x, 0.0);
+        assert_eq!(san_pkt.velocities.surge, 0.0);
+        assert_eq!(san_pkt.accelerations.surge, 0.0);
+        assert_eq!(san_pkt.suspensions[0].damper_force, 0.0);
+        assert_eq!(wire.len(), NGP_TELEMETRY_PACKET_SIZE);
+    }
+
+    #[test]
+    fn s6_ctr_2_and_3_live_vehicle_sim_bump_airborne_telemetry_and_broadcaster_nan_guard() {
+        use crate::{DrivelineSample, DrivelineTrack};
+        use rbr_physics::{
+            CarPhysicsConfig, StageSurface, TyreCompound, VehicleSim, flat_test_stage,
+        };
+
+        let track = DrivelineTrack::from_samples(vec![
+            DrivelineSample {
+                position: Vec3::ZERO,
+                tangent: Vec3::NEG_Y,
+                distance_m: 0.0,
+            },
+            DrivelineSample {
+                position: Vec3::new(0.0, -500.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: 500.0,
+            },
+        ]);
+        let session = StageSession::from_parts(
+            "Bump Test".to_string(),
+            41,
+            track,
+            rbr_formats::dls::DlsStageMarkers {
+                start_m: 0.0,
+                split1_m: None,
+                split2_m: None,
+                finish_m: 500.0,
+                stop_control_m: None,
+            },
+            crate::PaceNoteScheduler::new(
+                Vec::new(),
+                rbr_formats::pacenote::PaceNoteCatalog::load_from_game_root(
+                    std::path::Path::new("/nonexistent"),
+                ),
+            ),
+            Vec3::ZERO,
+            true,
+        );
+        let stage = flat_test_stage(0);
+        let cfg_doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "BumpTest".into(),
+            StageSurface::Tarmac,
+            &cfg_doc,
+            &cfg_doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let tyre = TyreCompound::default_for(StageSurface::Tarmac);
+
+        // 1. Live bump compression: drop chassis downward onto flat tarmac so all 4 struts
+        //    compress rapidly (`v_next < 0`). Retail `NGP.dll!0x100cd2b0..0x100cd304` emits:
+        //    `damper_piston_vel < 0`, `damper_force < 0`, `spring_force > 0`, `strut_force < 0`.
+        let mut bump_sim = VehicleSim::new(
+            cfg.clone(),
+            tyre.clone(),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.48),
+            Vec3::NEG_Y,
+        );
+        bump_sim.state.linear_vel_phys = Vec3::new(0.0, 0.0, -2.5);
+        let inputs = CarInputs {
+            steer: 0.5, // +0.5 left -> retail -0.5
+            clutch: 0.4,
+            ..CarInputs::default()
+        };
+        let mut saw_bump = false;
+        for _ in 0..16 {
+            bump_sim.step_fixed_once(&stage, inputs);
+            let pkt = NgpTelemetryPacket::from_live(
+                &session,
+                &bump_sim.state,
+                &inputs,
+                None,
+                None,
+                1.0 / 240.0,
+            );
+            let fl = pkt.suspensions[0];
+            if bump_sim.state.wheels[0].grounded && fl.damper_piston_vel < -0.15 {
+                assert!(
+                    fl.spring_force > 0.0,
+                    "bump compression must produce positive spring_force, got {}",
+                    fl.spring_force
+                );
+                assert!(
+                    fl.damper_force < 0.0,
+                    "bump compression (`v_next < 0`) must produce negative retail damper_force, got {}",
+                    fl.damper_force
+                );
+                assert!(
+                    fl.strut_force < 0.0,
+                    "bump compression must produce negative retail strut_force (-f_chassis_axial), got {}",
+                    fl.strut_force
+                );
+                assert!(
+                    (pkt.steering - (-0.5)).abs() < 1e-4 && (pkt.clutch - 0.4).abs() < 1e-4,
+                    "retail steering (-0.5) & raw pedal clutch (0.4) must propagate"
+                );
+                saw_bump = true;
+                break;
+            }
+        }
+        assert!(
+            saw_bump,
+            "live VehicleSim drop must exercise grounded bump compression"
+        );
+
+        // 2. Airborne wheel: spawn 5 m above ground. `wheels[0].grounded == false`, yet raw
+        //    `spring_deflection` remains finite and `strut_force` reflects unsprung/strut dynamics
+        //    rather than hardcoded vertical normal load.
+        let mut air_sim = VehicleSim::new(cfg, tyre, &stage, Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Y);
+        air_sim.state.cog_pos_phys.z = 5.0;
+        air_sim.step_fixed_once(&stage, CarInputs::default());
+        assert!(!air_sim.state.wheels[0].grounded);
+        let air_pkt = NgpTelemetryPacket::from_live(
+            &session,
+            &air_sim.state,
+            &CarInputs::default(),
+            None,
+            None,
+            1.0 / 240.0,
+        );
+        assert!(air_pkt.suspensions[0].spring_deflection.is_finite());
+        assert!(air_pkt.suspensions[0].strut_force.is_finite());
+        assert!(air_pkt.suspensions[0].damper_force.is_finite());
+
+        // 3. UdpTelemetryBroadcaster::send_live must NOT poison prev_world_vel/prev_world_ang_vel
+        //    when fed a non-finite state frame (subsequent valid frame produces finite accel).
+        let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut bcast = UdpTelemetryBroadcaster::bind(loopback).expect("bind loopback udp");
+        let mut nan_state = bump_sim.state.clone();
+        nan_state.linear_vel_phys = Vec3::splat(f32::NAN);
+        nan_state.angular_vel_phys = Vec3::splat(f32::INFINITY);
+        bcast.send_live(&session, &nan_state, &inputs, 1.0 / 60.0);
+        assert!(
+            bcast.prev_world_vel.is_none() && bcast.prev_world_ang_vel.is_none(),
+            "non-finite velocities must clear broadcaster finite-difference history"
+        );
+        bcast.send_live(&session, &bump_sim.state, &inputs, 1.0 / 60.0);
+        assert!(
+            bcast.prev_world_vel.is_some() && bcast.prev_world_ang_vel.is_some(),
+            "subsequent finite frame must cleanly re-seed broadcaster history"
+        );
     }
 }

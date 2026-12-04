@@ -1892,8 +1892,9 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
     }
 
     // Trailing non-stride frame must preserve actual controls, not CarInputs::default() zeros!
+    // Retail `.rpl` `steer = -0.50` (left) maps to `CarInputs::steer = +0.50` (left, `S6-CTR-1`).
     assert!(
-        last_plain.throttle > 0.5 && last_plain.brake > 0.1 && last_plain.steer < -0.2 && last_plain.handbrake > 0.2,
+        last_plain.throttle > 0.5 && last_plain.brake > 0.1 && last_plain.steer > 0.2 && last_plain.handbrake > 0.2,
         "trailing flush frame must preserve final controls, got thr={} brk={} str={} hb={}",
         last_plain.throttle,
         last_plain.brake,

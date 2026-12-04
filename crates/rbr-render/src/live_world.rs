@@ -237,6 +237,8 @@ fn load_character_cached(
                 color: tint,
                 uv0: uv,
                 uv1: uv,
+                uv2: uv,
+                uv3: uv,
             };
             base_verts.push(v);
             scene.vertices.push(v);
@@ -1277,6 +1279,8 @@ impl LiveWorldRenderer {
                     color: col,
                     uv0: uv,
                     uv1: uv,
+                    uv2: uv,
+                    uv3: uv,
                 });
             }
         }
@@ -1720,6 +1724,8 @@ fn append_oriented_box(
                 color,
                 uv0: [0.5, 0.5],
                 uv1: [0.5, 0.5],
+                uv2: [0.5, 0.5],
+                uv3: [0.5, 0.5],
             });
         }
         indices.extend_from_slice(&[fbase, fbase + 1, fbase + 2, fbase, fbase + 2, fbase + 3]);

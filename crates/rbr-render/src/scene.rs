@@ -238,6 +238,8 @@ pub struct GpuVertex {
     pub color: [f32; 4],
     pub uv0: [f32; 2],
     pub uv1: [f32; 2],
+    pub uv2: [f32; 2],
+    pub uv3: [f32; 2],
 }
 
 impl GpuVertex {
@@ -250,6 +252,8 @@ impl GpuVertex {
             2 => Float32x4,
             3 => Float32x2,
             4 => Float32x2,
+            5 => Float32x2,
+            6 => Float32x2,
         ],
     };
 }

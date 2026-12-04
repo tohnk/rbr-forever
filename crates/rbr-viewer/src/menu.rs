@@ -1029,6 +1029,9 @@ impl LauncherMenu {
 
     #[must_use]
     pub fn in_service_park(&self) -> bool {
+        if self.active_hotseat.is_some() {
+            return false;
+        }
         let active_name = self.active_profile_name();
         self.active_campaign
             .as_ref()
@@ -1908,14 +1911,15 @@ impl LauncherMenu {
                 .map(|doc| LaunchSetupOverride::Authored(Box::new(doc)));
 
                 // Load authentic instructor `.gho` ghost from `ghosts.rbz` when Ghost is enabled!
+                // Use `"car-slot-{}"` so `resolve_ghost_car_and_tyre` renders the recorded car slot
+                // rather than leaking the player's Tab 1 car selection (`S6-SOAK-2`).
                 let ghost_recording = if self.ghost_enabled {
                     lesson.ghost_rbz_entry.as_deref().and_then(|entry| {
                         let bytes =
                             read_rbz_entry(&self.game_root.join("ghosts.rbz"), entry).ok()?;
                         let gho = GhoGhostFile::parse(&bytes).ok()?;
-                        Some(Box::new(
-                            gho.to_replay_recording(&stage_spec, &car.sgc_rel_path),
-                        ))
+                        let gho_car = format!("car-slot-{}", gho.car_slot);
+                        Some(Box::new(gho.to_replay_recording(&stage_spec, &gho_car)))
                     })
                 } else {
                     None
@@ -2592,7 +2596,10 @@ impl LauncherMenu {
                                     .map_or("Cars/XSARA/XSARA.sgc".to_string(), |c| {
                                         c.sgc_rel_path.clone()
                                     });
-                                let rec = gho.to_replay_recording(&stage_spec, &car_sgc);
+                                // Pass `"car-slot-{}"` so replay & ghost playback use the `.gho`'s
+                                // recorded car slot (matching standalone `.gho` loading, `S6-SOAK-2`).
+                                let gho_car = format!("car-slot-{}", gho.car_slot);
+                                let rec = gho.to_replay_recording(&stage_spec, &gho_car);
                                 self.open = false;
                                 if as_ghost {
                                     let setup_override = self.garage_setup_override_for(
@@ -2953,6 +2960,7 @@ impl LauncherMenu {
         res: &StageResult,
         stage_spec: &str,
         stage_name: &str,
+        launching_profile_name: Option<&str>,
     ) -> PostStageResultsOverlay {
         let mut standings_rows = Vec::new();
         let mut bulletins = Vec::new();
@@ -3071,8 +3079,11 @@ impl LauncherMenu {
                 title = "STAGE COMPLETE // TIMING SHEET".to_string();
                 standings_title = "STAGE BENCHMARKS".to_string();
                 let stage_id = parse_track_id_from_spec(stage_spec);
+                let driver_label = launching_profile_name
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.active_profile_name());
                 standings_rows.push((
-                    format!("1. {}", self.active_profile_name().to_ascii_uppercase()),
+                    format!("1. {}", driver_label.to_ascii_uppercase()),
                     format_stage_time(res.total_time_s),
                     MenuTone::Heading,
                 ));
@@ -5249,16 +5260,4 @@ pub(crate) fn resolve_stage_base(game_root: &Path, stage_stem: &str) -> PathBuf 
         return direct;
     }
     game_root.join("Maps").join(&norm_stem).with_extension("")
-}
-
-#[allow(dead_code)]
-fn _surface_hint_to_stage_surface(h: &str) -> StageSurface {
-    let low = h.to_ascii_lowercase();
-    if low.contains("tarmac") {
-        StageSurface::Tarmac
-    } else if low.contains("snow") {
-        StageSurface::Snow
-    } else {
-        StageSurface::Gravel
-    }
 }

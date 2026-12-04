@@ -917,11 +917,12 @@ fn extract_ngp_dll_materials(bytes: &[u8]) -> HashMap<u8, NgpRawMaterial> {
         return out;
     }
     let rel = i32::from_le_bytes(bytes[pos + 7..pos + 11].try_into().unwrap_or([0; 4]));
-    let end_isize = (pos + 11) as isize + rel as isize;
-    if end_isize <= pos as isize || end_isize as usize > bytes.len() {
+    let Some(end_off) = (pos + 11).checked_add_signed(rel as isize) else {
+        return out;
+    };
+    if end_off <= pos || end_off > bytes.len() {
         return out;
     }
-    let end_off = end_isize as usize;
 
     // Back up before `cmpl $0x30b` to the first `push flags; push type; sub esp, 0x44; lea ecx, [esi+0x24]`.
     let search_lo = pos.saturating_sub(140);

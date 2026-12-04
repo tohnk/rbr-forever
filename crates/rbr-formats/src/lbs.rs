@@ -542,7 +542,8 @@ fn parse_textures_chunk(payload: &[u8]) -> Result<Vec<LbsTextureRef>> {
             detail: format!("implausible texture count: {count}"),
         });
     }
-    let mut out = Vec::with_capacity(count);
+    // Minimum record size: 4 * u32 flags (16 B) + 1 B NUL terminator = 17 B.
+    let mut out = Vec::with_capacity(count.min(r.remaining() / 17));
     for _ in 0..count {
         let flags = [r.read_u32()?, r.read_u32()?, r.read_u32()?, r.read_u32()?];
         let filename = r.read_cstr()?;
@@ -594,7 +595,8 @@ fn parse_animated_placements_chunk(payload: &[u8]) -> Result<Vec<LbsAnimatedPlac
             detail: format!("implausible animated placement count: {count}"),
         });
     }
-    let mut out = Vec::with_capacity(count);
+    // Minimum record size: 3 cstrs (3 B) + 4 u32s (16 B) + 5 vec3s (60 B) = 79 B.
+    let mut out = Vec::with_capacity(count.min(r.remaining() / 79));
     for _ in 0..count {
         let name = r.read_cstr()?;
         let node_id = r.read_u32()?;
@@ -641,7 +643,8 @@ fn parse_animation_groups_chunk(payload: &[u8]) -> Result<Vec<LbsAnimationGroup>
             detail: format!("implausible animation group count: {count}"),
         });
     }
-    let mut out = Vec::with_capacity(count);
+    // Minimum record size: 1 cstr (1 B) + 3 u32s (12 B) = 13 B.
+    let mut out = Vec::with_capacity(count.min(r.remaining() / 13));
     for _ in 0..count {
         let name = r.read_cstr()?;
         let group_id = r.read_u32()?;
