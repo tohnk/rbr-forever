@@ -15,8 +15,8 @@ use rbr_formats::trk::TrkFile;
 use rbr_formats::vfs::{list_rbz_entries, read_rbz_entry};
 
 use crate::scene::{
-    Atmosphere, BtbShaderMode, DrawSurface, GpuVertex, LodClass, RenderLayer, SceneData,
-    StageStartPose, TextureAsset,
+    Atmosphere, BtbShaderMode, DrawSurface, GpuInstance, GpuVertex, InstancedDrawGroup, LodClass,
+    RenderLayer, SceneData, StageStartPose, StaticInstance, TextureAsset, transform_aabb,
 };
 use crate::{RenderError, Result};
 
@@ -341,15 +341,146 @@ pub fn load_stage_with_progress(
     // 4. InteractiveObjects (start clock, rally triangles, signs, barriers, gantries)
     for io in &stage.interactive_objects {
         let is_start_clock = io.name.eq_ignore_ascii_case("START_CLOCK");
-        for inst in &io.instances {
-            let mat = Mat4::from_cols_array_2d(&inst.to_col_major_mat4());
+        let valid_mats: Vec<Mat4> = io
+            .instances
+            .iter()
+            .filter_map(|inst| {
+                let mat = Mat4::from_cols_array_2d(&inst.to_col_major_mat4());
+                let pos = mat.w_axis.truncate();
+                if is_valid_stage_pos(pos) {
+                    if is_start_clock && scene.start_clock_matrix.is_none() {
+                        scene.start_clock_matrix = Some(mat);
+                    }
+                    Some(mat)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if valid_mats.is_empty() {
+            continue;
+        }
+
+        // Promote repeated non-START_CLOCK InteractiveObjects (`>= 2` placements) to GPU
+        // instancing (`Harwood` IO draws drop `773 -> 31`, `-96%`) while keeping singletons and
+        // `START_CLOCK` (dynamic red/green launch lamps) in `scene.draws`.
+        if !is_start_clock && valid_mats.len() >= 2 {
+            for mesh in &io.meshes {
+                if mesh.vertices.is_empty() || mesh.indices.len() < 3 {
+                    continue;
+                }
+                let tri_count = mesh.indices.len() / 3;
+                if tri_count == 0 {
+                    continue;
+                }
+                let (tex0, t0_trans) = resolve_tex_slot(&lbs_tex_map, mesh.tex_idx0);
+                let (tex1, has_second) = match mesh.tex_idx1 {
+                    Some(i) if i >= 0 => {
+                        let (idx, _) = resolve_tex_slot(&lbs_tex_map, Some(i));
+                        (Some(idx), true)
+                    }
+                    _ => (None, false),
+                };
+
+                let vbase = scene.vertices.len() as u32;
+                let mut local_min = Vec3::splat(f32::INFINITY);
+                let mut local_max = Vec3::splat(f32::NEG_INFINITY);
+                scene.vertices.reserve(mesh.vertices.len());
+                for v in &mesh.vertices {
+                    let mut gv = convert_lbs_vertex(v);
+                    let lp = Vec3::from(gv.position);
+                    if !is_valid_stage_pos(lp) {
+                        gv.position = [0.0, 0.0, 0.0];
+                    } else {
+                        local_min = local_min.min(lp);
+                        local_max = local_max.max(lp);
+                    }
+                    scene.vertices.push(gv);
+                }
+                if !local_min.is_finite() || !local_max.is_finite() {
+                    local_min = Vec3::splat(-1.0);
+                    local_max = Vec3::splat(1.0);
+                }
+
+                let ibase = scene.indices.len() as u32;
+                scene.indices.reserve(tri_count * 3);
+                for tri in mesh.indices.as_chunks::<3>().0 {
+                    scene.indices.push(u32::from(tri[0]));
+                    scene.indices.push(u32::from(tri[1]));
+                    scene.indices.push(u32::from(tri[2]));
+                }
+
+                let mut pos_instances = Vec::with_capacity(valid_mats.len());
+                let mut neg_instances = Vec::new();
+                for &mat in &valid_mats {
+                    let (bmin, bmax) = transform_aabb(mat, local_min, local_max);
+                    if !is_valid_stage_pos(bmin) || !is_valid_stage_pos(bmax) {
+                        continue;
+                    }
+                    let inst = StaticInstance {
+                        gpu: GpuInstance::from_mat4(mat),
+                        bounds_min: bmin,
+                        bounds_max: bmax,
+                        max_draw_dist: 0.0,
+                        lod: LodClass::Always,
+                    };
+                    if mat.determinant() < 0.0 {
+                        neg_instances.push(inst);
+                    } else {
+                        pos_instances.push(inst);
+                    }
+                }
+
+                let make_group = |first_index: u32, instances: Vec<StaticInstance>| InstancedDrawGroup {
+                    layer: if t0_trans {
+                        RenderLayer::Cutout
+                    } else {
+                        RenderLayer::Opaque
+                    },
+                    vertex_offset: vbase,
+                    first_index,
+                    index_count: (tri_count * 3) as u32,
+                    tex0,
+                    tex1,
+                    tex2: None,
+                    tex3: None,
+                    has_second_tex: has_second,
+                    vert_lerp_blend: false,
+                    btb_shader_mode: BtbShaderMode::Standard,
+                    specular_color: [1.0, 1.0, 1.0],
+                    alpha_cutout: t0_trans,
+                    alpha_ref: 0.4,
+                    has_transparent_pass: false,
+                    btb_up_normal: false,
+                    btb_vertex_shade: false,
+                    lit: false,
+                    base_color: [1.0; 4],
+                    shininess: 0.0,
+                    instances,
+                };
+                if !pos_instances.is_empty() {
+                    scene
+                        .instanced_groups
+                        .push(make_group(ibase, pos_instances));
+                }
+                if !neg_instances.is_empty() {
+                    let neg_ibase = scene.indices.len() as u32;
+                    scene.indices.reserve(tri_count * 3);
+                    for tri in mesh.indices.as_chunks::<3>().0 {
+                        scene.indices.push(u32::from(tri[0]));
+                        scene.indices.push(u32::from(tri[2]));
+                        scene.indices.push(u32::from(tri[1]));
+                    }
+                    scene
+                        .instanced_groups
+                        .push(make_group(neg_ibase, neg_instances));
+                }
+            }
+            continue;
+        }
+
+        for mat in valid_mats {
             let pos = mat.w_axis.truncate();
-            if !is_valid_stage_pos(pos) {
-                continue;
-            }
-            if is_start_clock && scene.start_clock_matrix.is_none() {
-                scene.start_clock_matrix = Some(mat);
-            }
             for mesh in &io.meshes {
                 if mesh.vertices.is_empty() || mesh.indices.is_empty() {
                     continue;

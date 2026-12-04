@@ -55,8 +55,9 @@ pub use postprocess::{HDR_FORMAT, adapter_supports_hdr_msaa_4x};
 pub use renderer::{DriverAnimInput, Renderer, RendererConfig};
 pub use scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CarCrewAnchors, CharacterBehaviorKind,
-    CrewRole, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats, GpuVertex,
-    RenderLayer, SceneData, StageStartPose, StartClockDisplayState, VehicleLightState,
+    CrewRole, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats, GpuInstance,
+    GpuVertex, InstancedDrawGroup, LodClass, RenderLayer, SceneData, StageStartPose,
+    StartClockDisplayState, StaticInstance, VehicleLightState,
 };
 pub use stage_loader::{StageLoadOptions, load_stage, load_stage_with_progress};
 pub use turntable::{TurntableCarKey, TurntablePose};

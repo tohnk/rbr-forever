@@ -207,6 +207,8 @@ impl Camera {
 pub struct FrustumPlanes {
     /// Order: `[left, right, bottom, top, plane_z0, plane_zw]`.
     pub planes: [Vec4; 6],
+    /// Precomputed component-wise `abs(plane.xyz)` for branchless center/half-extents tests.
+    pub abs_planes: [Vec3; 6],
 }
 
 impl FrustumPlanes {
@@ -227,11 +229,14 @@ impl FrustumPlanes {
             r3 - r2, // z <= w (near in reversed-Z, far in standard ortho)
         ];
         let mut planes = [Vec4::ZERO; 6];
-        for (dst, p) in planes.iter_mut().zip(raw) {
+        let mut abs_planes = [Vec3::ZERO; 6];
+        for ((dst, abs_dst), p) in planes.iter_mut().zip(abs_planes.iter_mut()).zip(raw) {
             let len = Vec3::new(p.x, p.y, p.z).length();
-            *dst = if len > 1e-8 { p / len } else { p };
+            let norm = if len > 1e-8 { p / len } else { p };
+            *dst = norm;
+            *abs_dst = Vec3::new(norm.x.abs(), norm.y.abs(), norm.z.abs());
         }
-        Self { planes }
+        Self { planes, abs_planes }
     }
 
     /// Exact Gribb-Hartmann frustum planes for a reversed-Z perspective `view_proj`.
@@ -248,13 +253,29 @@ impl FrustumPlanes {
 
     /// Conservative AABB-vs-frustum overlap test using the positive-vertex (p-vertex) rule.
     /// Returns `false` only when the entire AABB lies strictly outside at least one clip plane.
+    #[inline]
     #[must_use]
     pub fn intersects_aabb(&self, min: Vec3, max: Vec3) -> bool {
-        for p in &self.planes {
-            let px = if p.x >= 0.0 { max.x } else { min.x };
-            let py = if p.y >= 0.0 { max.y } else { min.y };
-            let pz = if p.z >= 0.0 { max.z } else { min.z };
-            if p.x * px + p.y * py + p.z * pz + p.w < 0.0 {
+        let center = (min + max) * 0.5;
+        let half = (max - min).abs() * 0.5;
+        self.intersects_aabb_center_extents(center, half)
+    }
+
+    /// Branchless 6-dot AABB-vs-frustum overlap test for precomputed `(center, half_extents)` where
+    /// `half_extents >= 0`.
+    #[inline]
+    #[must_use]
+    pub fn intersects_aabb_center_extents(&self, center: Vec3, half: Vec3) -> bool {
+        for i in 0..6 {
+            let p = self.planes[i];
+            let a = self.abs_planes[i];
+            if p.x * center.x
+                + p.y * center.y
+                + p.z * center.z
+                + p.w
+                + (a.x * half.x + a.y * half.y + a.z * half.z)
+                < 0.0
+            {
                 return false;
             }
         }

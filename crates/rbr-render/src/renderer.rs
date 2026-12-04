@@ -1,7 +1,8 @@
 //! Native `wgpu` Metal/Vulkan/DX12 renderer with hardware BC1/BC2/BC3 texture compression
 //! (plus automatic CPU RGBA8 fallback) and both headless offscreen & interactive surface output.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use rbr_formats::dds::{DdsFormat, DdsImage};
@@ -16,7 +17,7 @@ use crate::hud::{
     HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, UiLocaleLabels,
     car_turntable_rects,
 };
-use crate::live_world::LiveWorldRenderer;
+use crate::live_world::{LiveWorldRenderer, contains_ascii_ci};
 use crate::mirror::{
     MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, RearviewMirrorRenderer, compute_rearview_camera,
 };
@@ -26,8 +27,8 @@ use crate::postprocess::{
 };
 use crate::scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CharacterBehaviorKind, CrewRole,
-    DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DetachedPanelPose, DrawSurface,
-    DynamicPropRenderItem, FrameRenderStats, GpuVertex, LodClass, MAX_MODEL_SLOTS, RenderLayer,
+    DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DetachedPanelPose, DynamicPropRenderItem,
+    FrameRenderStats, GpuInstance, GpuVertex, LodClass, MAX_MODEL_SLOTS, RenderLayer,
     STEERING_WHEEL_SLOT, SceneData, StartClockDisplayState, TextureAsset, VehicleLightState,
     WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
@@ -117,6 +118,59 @@ struct DrawUniform {
     flags: [f32; 4],
     extra: [f32; 4],
     spec_color: [f32; 4],
+    inst_flags: [f32; 4],
+}
+
+const INITIAL_INSTANCE_CAPACITY: usize = 16_384;
+const INSTANCE_CHUNK_SIZE: usize = 64;
+const DRAW_UNIFORM_SIZE: usize = std::mem::size_of::<DrawUniform>();
+
+#[derive(Debug, Clone, Copy)]
+struct HeadlightAnchors {
+    left_local: glam::Vec3,
+    right_local: glam::Vec3,
+    beam_rgb: [f32; 3],
+}
+
+impl HeadlightAnchors {
+    fn from_flares(flares: &[CarLightFlareDef]) -> Self {
+        let mut left_local = glam::Vec3::new(0.55, 0.62, -1.95);
+        let mut right_local = glam::Vec3::new(-0.55, 0.62, -1.95);
+        let mut beam_rgb = [1.0f32, 0.96, 0.86];
+        let mut found_rgb = false;
+        let mut found_l = false;
+        let mut found_r = false;
+        for f in flares {
+            if f.kind != CarLightKind::Headlight {
+                continue;
+            }
+            let max_rgb = f.color_rgb[0].max(f.color_rgb[1]).max(f.color_rgb[2]);
+            if !found_rgb && max_rgb >= 0.05 {
+                beam_rgb = [
+                    f.color_rgb[0].clamp(0.5, 1.0),
+                    f.color_rgb[1].clamp(0.5, 1.0),
+                    f.color_rgb[2].clamp(0.5, 1.0),
+                ];
+                found_rgb = true;
+            }
+            let part_bytes = f.car_part.as_bytes();
+            let has_lf = contains_ascii_ci(part_bytes, b"_lf");
+            let has_rf = contains_ascii_ci(part_bytes, b"_rf");
+            let p = glam::Vec3::from(f.pos);
+            if !found_l && (has_lf || (!has_rf && p.x >= 0.0)) {
+                left_local = p;
+                found_l = true;
+            } else if !found_r && (has_rf || (!has_lf && p.x < 0.0)) {
+                right_local = p;
+                found_r = true;
+            }
+        }
+        Self {
+            left_local,
+            right_local,
+            beam_rgb,
+        }
+    }
 }
 
 /// Live control inputs driving interior driver arm/steering/gearshift/handbrake pose blending
@@ -134,23 +188,104 @@ struct GpuDraw {
     layer: RenderLayer,
     lod: LodClass,
     bounds_center: glam::Vec3,
+    bounds_half: glam::Vec3,
     bounds_min: glam::Vec3,
     bounds_max: glam::Vec3,
-    max_draw_dist: f32,
+    max_draw_dist_sq: f32,
     vertex_offset: i32,
     first_index: u32,
     index_count: u32,
     tex_set_idx: usize,
     uniform_offset: u32,
     transform_slot: u32,
-    alpha_cutout: bool,
     light_switch: Option<(CarLightKind, bool)>,
     crew_role: Option<CrewRole>,
     is_rearview_mirror: bool,
     is_player_car: bool,
     start_clock_lamp: Option<bool>,
-    animated_char_idx: Option<usize>,
     source_prop_id: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct GpuCulledInstance {
+    gpu: GpuInstance,
+    bounds_center: glam::Vec3,
+    bounds_half: glam::Vec3,
+    bounds_min: glam::Vec3,
+    bounds_max: glam::Vec3,
+    max_draw_dist_sq: f32,
+    lod: LodClass,
+}
+
+#[derive(Clone, Copy)]
+struct GpuInstanceChunk {
+    bounds_center: glam::Vec3,
+    bounds_half: glam::Vec3,
+    bounds_min: glam::Vec3,
+    bounds_max: glam::Vec3,
+    /// `0.0` means at least one instance in the chunk has no extra `max_draw_dist` cap.
+    max_draw_dist_sq: f32,
+    has_non_far: bool,
+    has_always_lod: bool,
+    first_inst: usize,
+    inst_count: usize,
+}
+
+struct GpuInstancedGroup {
+    vertex_offset: i32,
+    first_index: u32,
+    index_count: u32,
+    tex_set_idx: usize,
+    uniform_offset: u32,
+    transparent_uniform_offset: Option<u32>,
+    alpha_cutout: bool,
+    has_transparent_pass: bool,
+    instances: Vec<GpuCulledInstance>,
+    chunks: Vec<GpuInstanceChunk>,
+}
+
+#[derive(Default, Clone)]
+struct InstancedPassSlices {
+    shadow: [Range<u32>; SHADOW_CASCADE_COUNT],
+    mirror: Range<u32>,
+    main: Range<u32>,
+    main_vis_min: glam::Vec3,
+    main_vis_max: glam::Vec3,
+}
+
+#[derive(Clone)]
+enum TransparentItem {
+    Surface(usize),
+    Instanced { group_idx: usize, range: Range<u32> },
+}
+
+/// Per-scene GPU buffers, sorted draw ranges, instanced groups, and lookup tables.
+/// Isolated so `Renderer::reload_scene` can drop old stage VRAM before uploading a new stage.
+struct SceneGpuResources {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    draw_uniform_bind_group: wgpu::BindGroup,
+    static_shadow_uniform_offset: u32,
+    instanced_shadow_uniform_offset: u32,
+    tex_set_bind_groups: Vec<wgpu::BindGroup>,
+    white_tex_set_idx: usize,
+    unique_tex_sets: usize,
+    unique_draw_uniforms: usize,
+    total_logical_draws: usize,
+    draws: Vec<GpuDraw>,
+    sky_solid_range: Range<usize>,
+    opaque_range: Range<usize>,
+    cutout_solid_range: Range<usize>,
+    sky_cutout_range: Range<usize>,
+    cutout_alpha_range: Range<usize>,
+    transparent_range: Range<usize>,
+    instanced_groups: Vec<GpuInstancedGroup>,
+    inst_opaque_range: Range<usize>,
+    inst_cutout_solid_range: Range<usize>,
+    inst_cutout_alpha_range: Range<usize>,
+    char_draw_indices: Vec<Vec<usize>>,
+    headlight_anchors: HeadlightAnchors,
+    has_3d_mirror_mesh: bool,
 }
 
 /// GPU-resident scene and render pipelines backed by `wgpu`.
@@ -163,13 +298,31 @@ pub struct Renderer {
     supports_bc: bool,
     adapter_name: String,
 
+    #[allow(dead_code)]
+    tex_bgl: wgpu::BindGroupLayout,
+    #[allow(dead_code)]
+    draw_bgl: wgpu::BindGroupLayout,
+    #[allow(dead_code)]
+    sampler: wgpu::Sampler,
+    #[allow(dead_code)]
+    default_white_view: wgpu::TextureView,
+    #[allow(dead_code)]
+    default_normal_view: wgpu::TextureView,
+    #[allow(dead_code)]
+    default_black_view: wgpu::TextureView,
+
     shadow_opaque_pipeline: wgpu::RenderPipeline,
     shadow_cutout_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     opaque_pipeline: wgpu::RenderPipeline,
+    double_sided_opaque_pipeline: wgpu::RenderPipeline,
+    cutout_depth_pipeline: wgpu::RenderPipeline,
     cutout_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
-    /// 1× `Rgba16Float` pipelines used for the 1× rearview mirror RTT pass when `msaa_samples > 1`.
+    /// Single-pass 1× `Rgba16Float` cutout pipeline used by the 1× rearview mirror RTT pass.
+    mirror_cutout_pipeline_1x: wgpu::RenderPipeline,
+    /// 1× `Rgba16Float` pipelines `(sky, opaque, double_sided_opaque)` used for the 1×
+    /// rearview mirror RTT pass when `msaa_samples > 1`.
     mirror_pipelines_1x: Option<(
         wgpu::RenderPipeline,
         wgpu::RenderPipeline,
@@ -186,12 +339,15 @@ pub struct Renderer {
     culling_enabled: bool,
     last_frame_stats: FrameRenderStats,
 
-    vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
-    draw_uniform_bind_group: wgpu::BindGroup,
-    tex_set_bind_groups: Vec<wgpu::BindGroup>,
-    white_tex_set_idx: usize,
-    draws: Vec<GpuDraw>,
+    scene_gpu: Option<SceneGpuResources>,
+    instance_gpu_buffer: wgpu::Buffer,
+    instance_gpu_capacity: usize,
+    instance_cpu_scratch: Vec<GpuInstance>,
+    instance_pass_slices: Vec<InstancedPassSlices>,
+    cutout_vis_scratch: Vec<usize>,
+    transparent_scratch: Vec<(TransparentItem, f32)>,
+    skin_gpu_scratch: Vec<GpuVertex>,
+    deform_local_scratch: Vec<[f32; 3]>,
     knocked_props: std::collections::BTreeSet<u32>,
 
     atmosphere: Atmosphere,
@@ -457,7 +613,7 @@ impl Renderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_shadow"),
-                    buffers: &[GpuVertex::LAYOUT],
+                    buffers: &[GpuVertex::LAYOUT, GpuInstance::LAYOUT],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: None,
@@ -479,7 +635,7 @@ impl Renderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_shadow_cutout"),
-                    buffers: &[GpuVertex::LAYOUT],
+                    buffers: &[GpuVertex::LAYOUT, GpuInstance::LAYOUT],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -544,8 +700,11 @@ impl Renderer {
         };
 
         let make_geom_pipeline = |label: &str,
+                                  frag_entry: &str,
                                   cull_mode: Option<wgpu::Face>,
                                   depth_write: bool,
+                                  depth_compare: wgpu::CompareFunction,
+                                  write_mask: wgpu::ColorWrites,
                                   blend: Option<wgpu::BlendState>,
                                   sample_count: u32| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -554,16 +713,16 @@ impl Renderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[GpuVertex::LAYOUT],
+                    buffers: &[GpuVertex::LAYOUT, GpuInstance::LAYOUT],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(frag_entry),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: HDR_FORMAT,
                         blend,
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask,
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 }),
@@ -576,7 +735,7 @@ impl Renderer {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: depth_write,
-                    depth_compare: wgpu::CompareFunction::Greater,
+                    depth_compare,
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
@@ -592,31 +751,87 @@ impl Renderer {
         let sky_pipeline = make_sky_pipeline("sky_pipeline", msaa_samples);
         let opaque_pipeline = make_geom_pipeline(
             "opaque_pipeline",
+            "fs_main_opaque",
             Some(wgpu::Face::Back),
             true,
+            wgpu::CompareFunction::Greater,
+            wgpu::ColorWrites::ALL,
             None,
             msaa_samples,
         );
-        let cutout_pipeline =
-            make_geom_pipeline("cutout_pipeline", None, true, None, msaa_samples);
-        let transparent_pipeline = make_geom_pipeline(
-            "transparent_pipeline",
+        let double_sided_opaque_pipeline = make_geom_pipeline(
+            "double_sided_opaque_pipeline",
+            "fs_main_opaque",
+            None,
+            true,
+            wgpu::CompareFunction::Greater,
+            wgpu::ColorWrites::ALL,
+            None,
+            msaa_samples,
+        );
+        let cutout_depth_pipeline = make_geom_pipeline(
+            "cutout_depth_pipeline",
+            "fs_cutout_depth",
+            None,
+            true,
+            wgpu::CompareFunction::Greater,
+            wgpu::ColorWrites::empty(),
+            None,
+            msaa_samples,
+        );
+        let cutout_pipeline = make_geom_pipeline(
+            "cutout_pipeline",
+            "fs_main_cutout",
             None,
             false,
+            wgpu::CompareFunction::Equal,
+            wgpu::ColorWrites::ALL,
+            None,
+            msaa_samples,
+        );
+        let transparent_pipeline = make_geom_pipeline(
+            "transparent_pipeline",
+            "fs_main_opaque",
+            None,
+            false,
+            wgpu::CompareFunction::Greater,
+            wgpu::ColorWrites::ALL,
             Some(wgpu::BlendState::ALPHA_BLENDING),
             msaa_samples,
+        );
+        let mirror_cutout_pipeline_1x = make_geom_pipeline(
+            "mirror_cutout_pipeline_1x",
+            "fs_main_cutout",
+            None,
+            true,
+            wgpu::CompareFunction::Greater,
+            wgpu::ColorWrites::ALL,
+            None,
+            1,
         );
         let mirror_pipelines_1x = if msaa_samples > 1 {
             Some((
                 make_sky_pipeline("mirror_sky_pipeline_1x", 1),
                 make_geom_pipeline(
                     "mirror_opaque_pipeline_1x",
+                    "fs_main_opaque",
                     Some(wgpu::Face::Back),
                     true,
+                    wgpu::CompareFunction::Greater,
+                    wgpu::ColorWrites::ALL,
                     None,
                     1,
                 ),
-                make_geom_pipeline("mirror_cutout_pipeline_1x", None, true, None, 1),
+                make_geom_pipeline(
+                    "mirror_double_sided_opaque_pipeline_1x",
+                    "fs_main_opaque",
+                    None,
+                    true,
+                    wgpu::CompareFunction::Greater,
+                    wgpu::ColorWrites::ALL,
+                    None,
+                    1,
+                ),
             ))
         } else {
             None
@@ -737,267 +952,55 @@ impl Renderer {
             ..Default::default()
         });
 
-        // Upload all scene textures plus neutral internal fallbacks (flat tangent normal & black).
-        let mut tex_views: Vec<wgpu::TextureView> = Vec::with_capacity(scene.textures.len() + 2);
-        for asset in &scene.textures {
-            tex_views.push(upload_texture(&device, &queue, asset, supports_bc));
-        }
-        if tex_views.is_empty() {
-            tex_views.push(upload_rgba8(&device, &queue, "<white>", 1, 1, &[255, 255, 255, 255]));
-        }
-        let scene_tex_max = tex_views.len().saturating_sub(1);
-        let default_normal_idx = tex_views.len();
-        tex_views.push(upload_rgba8(
-            &device,
-            &queue,
-            "<flat_normal>",
-            1,
-            1,
-            &[128, 128, 255, 255],
-        ));
-        let default_black_idx = tex_views.len();
-        tex_views.push(upload_rgba8(
-            &device,
-            &queue,
-            "<black>",
-            1,
-            1,
-            &[0, 0, 0, 255],
-        ));
+        // Persistent 1×1 neutral fallback textures kept alive across scene swaps so sub-renderers
+        // (`LiveWorldRenderer`, `RearviewMirrorRenderer`) never retain stale scene texture views.
+        let default_white_view =
+            upload_rgba8(&device, &queue, "<default_white>", 1, 1, &[255, 255, 255, 255]);
+        let default_normal_view =
+            upload_rgba8(&device, &queue, "<flat_normal>", 1, 1, &[128, 128, 255, 255]);
+        let default_black_view =
+            upload_rgba8(&device, &queue, "<black>", 1, 1, &[0, 0, 0, 255]);
 
-        // Upload scene vertex & index buffers (provide non-empty 1-element dummy if scene is empty).
-        let dummy_v = [GpuVertex {
-            position: [0.0; 3],
-            normal: [0.0, 1.0, 0.0],
-            color: [1.0; 4],
-            uv0: [0.0; 2],
-            uv1: [0.0; 2],
-            uv2: [0.0; 2],
-            uv3: [0.0; 2],
-        }];
-        let vbytes: &[u8] = if scene.vertices.is_empty() {
-            bytemuck::cast_slice(&dummy_v)
-        } else {
-            bytemuck::cast_slice(&scene.vertices)
-        };
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("scene_vb"),
-            contents: vbytes,
+        let scene_gpu = build_scene_gpu_resources(
+            &device,
+            &queue,
+            supports_bc,
+            &tex_bgl,
+            &draw_bgl,
+            &sampler,
+            &default_white_view,
+            &default_normal_view,
+            &default_black_view,
+            scene,
+        );
+        let has_3d_mirror_mesh = scene_gpu.has_3d_mirror_mesh;
+
+        let instance_gpu_capacity = INITIAL_INSTANCE_CAPACITY;
+        let instance_gpu_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("static_instance_vb"),
+            size: (instance_gpu_capacity * std::mem::size_of::<GpuInstance>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-
-        let dummy_i = [0u32; 3];
-        let ibytes: &[u8] = if scene.indices.is_empty() {
-            bytemuck::cast_slice(&dummy_i)
-        } else {
-            bytemuck::cast_slice(&scene.indices)
-        };
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("scene_ib"),
-            contents: ibytes,
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        // Sort draws by (layer, tex0, tex1, tex2, tex3) to minimize pipeline and bind-group switches.
-        let mut sorted_draws: Vec<&DrawSurface> = scene.draws.iter().collect();
-        sorted_draws.sort_by_key(|d| {
-            (
-                d.layer,
-                d.tex0,
-                d.tex1.unwrap_or(0),
-                d.tex2.unwrap_or(0),
-                d.tex3.unwrap_or(0),
-            )
-        });
-
-        let align = device.limits().min_uniform_buffer_offset_alignment.max(256) as usize;
-        let draw_stride = align.max(std::mem::size_of::<DrawUniform>().next_multiple_of(align));
-        let total_uniform_bytes = (sorted_draws.len().max(1)) * draw_stride;
-        let mut uniform_blob = vec![0u8; total_uniform_bytes];
-
-        let mut tex_set_cache: BTreeMap<(usize, usize, usize, usize), usize> = BTreeMap::new();
-        let mut tex_set_bind_groups: Vec<wgpu::BindGroup> = Vec::new();
-        let mut gpu_draws: Vec<GpuDraw> = Vec::with_capacity(sorted_draws.len());
-
-        for (i, d) in sorted_draws.iter().enumerate() {
-            let t0 = d.tex0.min(scene_tex_max);
-            let t1 = d.tex1.unwrap_or(0).min(scene_tex_max);
-            let t2 = match d.tex2 {
-                Some(idx) => idx.min(scene_tex_max),
-                None if d.btb_shader_mode == BtbShaderMode::MultiplyAdd => 0,
-                None => default_normal_idx,
-            };
-            let t3 = match d.tex3 {
-                Some(idx) => idx.min(scene_tex_max),
-                None if d.btb_shader_mode == BtbShaderMode::MultiplyAdd => default_black_idx,
-                None => 0,
-            };
-            let set_idx = *tex_set_cache.entry((t0, t1, t2, t3)).or_insert_with(|| {
-                let idx = tex_set_bind_groups.len();
-                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("tex_set_bg"),
-                    layout: &tex_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&tex_views[t0]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&tex_views[t1]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&tex_views[t2]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&tex_views[t3]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::Sampler(&sampler),
-                        },
-                    ],
-                });
-                tex_set_bind_groups.push(bg);
-                idx
-            });
-
-            let second_tex_flag = if !d.has_second_tex {
-                0.0
-            } else if d.vert_lerp_blend {
-                2.0
-            } else {
-                1.0
-            };
-            let u = DrawUniform {
-                base_color: d.base_color,
-                flags: [
-                    second_tex_flag,
-                    if d.alpha_cutout { 1.0 } else { 0.0 },
-                    d.alpha_ref,
-                    if d.lit { 1.0 } else { 0.0 },
-                ],
-                extra: [
-                    if d.is_rearview_mirror {
-                        2.0
-                    } else if d.is_sky {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                    d.shininess,
-                    d.transform_slot as f32,
-                    d.btb_shader_mode as u32 as f32,
-                ],
-                spec_color: [
-                    d.specular_color[0],
-                    d.specular_color[1],
-                    d.specular_color[2],
-                    d.emissive_boost,
-                ],
-            };
-            let off = i * draw_stride;
-            let raw = bytemuck::bytes_of(&u);
-            uniform_blob[off..off + raw.len()].copy_from_slice(raw);
-
-            let (bounds_min, bounds_max) = scene.resolve_draw_bounds(d);
-            let bounds_center = if bounds_min.is_finite() && bounds_max.is_finite() {
-                (bounds_min + bounds_max) * 0.5
-            } else {
-                d.bounds_center
-            };
-            gpu_draws.push(GpuDraw {
-                layer: d.layer,
-                lod: d.lod,
-                bounds_center,
-                bounds_min,
-                bounds_max,
-                max_draw_dist: d.max_draw_dist,
-                vertex_offset: d.vertex_offset as i32,
-                first_index: d.first_index,
-                index_count: d.index_count,
-                tex_set_idx: set_idx,
-                uniform_offset: off as u32,
-                transform_slot: d.transform_slot,
-                alpha_cutout: d.alpha_cutout,
-                light_switch: d.light_switch,
-                crew_role: d.crew_role,
-                is_rearview_mirror: d.is_rearview_mirror,
-                is_player_car: d.is_player_car,
-                start_clock_lamp: d.start_clock_lamp,
-                animated_char_idx: d.animated_char_idx,
-                source_prop_id: d.source_prop_id,
-            });
-        }
-
-        // Ensure a pure white `(0, 0, default_normal, 0)` texture set exists for dynamic prop boxes.
-        let white_tex_set_idx = *tex_set_cache
-            .entry((0, 0, default_normal_idx, 0))
-            .or_insert_with(|| {
-                let idx = tex_set_bind_groups.len();
-                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("white_tex_set_bg"),
-                    layout: &tex_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&tex_views[0]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&tex_views[0]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(
-                                &tex_views[default_normal_idx],
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&tex_views[0]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::Sampler(&sampler),
-                        },
-                    ],
-                });
-                tex_set_bind_groups.push(bg);
-                idx
-            });
-
-        let draw_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("draw_uniform_buf"),
-            contents: &uniform_blob,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let draw_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("draw_uniform_bg"),
-            layout: &draw_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &draw_uniform_buffer,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<DrawUniform>() as u64),
-                }),
-            }],
-        });
+        queue.write_buffer(
+            &instance_gpu_buffer,
+            0,
+            bytemuck::bytes_of(&GpuInstance::IDENTITY),
+        );
 
         let prop_draw_uniform = DrawUniform {
             base_color: [1.0, 1.0, 1.0, 1.0],
             flags: [0.0, 0.0, 0.0, 1.0], // lit = 1.0 (uses per-vertex RGB color)
             extra: [0.0, 12.0, 0.0, 0.0], // slot 0 = world space
             spec_color: [0.4, 0.4, 0.4, 0.0],
+            inst_flags: [0.0; 4],
         };
         let clock_draw_uniform = DrawUniform {
             base_color: [1.0, 1.0, 1.0, 1.0],
             flags: [0.0, 0.0, 0.0, 0.0], // opaque unlit LED board (`HedgeHog3D.dll!0x100706c0`)
             extra: [0.0, 0.0, 0.0, 0.0],
             spec_color: [1.0, 1.0, 1.0, 1.85], // HDR self-lit LEDs feeding subtle night bloom
+            inst_flags: [0.0; 4],
         };
         let live_world_renderer = LiveWorldRenderer::new(
             &device,
@@ -1006,7 +1009,7 @@ impl Renderer {
             &draw_bgl,
             &tex_bgl,
             &sampler,
-            &tex_views[0],
+            &default_white_view,
             HDR_FORMAT,
             msaa_samples,
             bytemuck::bytes_of(&prop_draw_uniform),
@@ -1020,11 +1023,10 @@ impl Renderer {
             &shadow_array_view,
             &shadow_sampler,
             &sampler,
-            &tex_views[0],
+            &default_white_view,
             config.color_format,
             std::mem::size_of::<FrameUniform>() as u64,
         );
-        let has_3d_mirror_mesh = gpu_draws.iter().any(|d| d.is_rearview_mirror);
         let lm_driver_config = scene
             .game_root
             .as_deref()
@@ -1082,12 +1084,21 @@ impl Renderer {
             bloom_enabled: config.bloom_enabled,
             supports_bc,
             adapter_name,
+            tex_bgl,
+            draw_bgl,
+            sampler,
+            default_white_view,
+            default_normal_view,
+            default_black_view,
             shadow_opaque_pipeline,
             shadow_cutout_pipeline,
             sky_pipeline,
             opaque_pipeline,
+            double_sided_opaque_pipeline,
+            cutout_depth_pipeline,
             cutout_pipeline,
             transparent_pipeline,
+            mirror_cutout_pipeline_1x,
             mirror_pipelines_1x,
             frame_buffer,
             frame_bind_group,
@@ -1098,12 +1109,15 @@ impl Renderer {
             shadows_enabled: true,
             culling_enabled: true,
             last_frame_stats: FrameRenderStats::default(),
-            vertex_buffer,
-            index_buffer,
-            draw_uniform_bind_group,
-            tex_set_bind_groups,
-            white_tex_set_idx,
-            draws: gpu_draws,
+            scene_gpu: Some(scene_gpu),
+            instance_gpu_buffer,
+            instance_gpu_capacity,
+            instance_cpu_scratch: Vec::with_capacity(4096),
+            instance_pass_slices: Vec::new(),
+            cutout_vis_scratch: Vec::with_capacity(256),
+            transparent_scratch: Vec::with_capacity(256),
+            skin_gpu_scratch: Vec::new(),
+            deform_local_scratch: Vec::new(),
             knocked_props: std::collections::BTreeSet::new(),
             atmosphere: scene.atmosphere,
             models,
@@ -1226,8 +1240,10 @@ impl Renderer {
     /// characters currently beyond the 125 m skinning radius do not remain frozen at their bolted
     /// end-pose.
     pub fn reset_triggered_characters(&mut self) {
+        let Some(scene_gpu) = self.scene_gpu.as_mut() else {
+            return;
+        };
         let vstride = std::mem::size_of::<GpuVertex>() as u64;
-        let mut gpu_scratch: Vec<GpuVertex> = Vec::new();
         for (char_idx, ch) in self.animated_characters.iter_mut().enumerate() {
             if ch.triggered_elapsed_s.take().is_none() {
                 continue;
@@ -1253,8 +1269,8 @@ impl Renderer {
                 if n == 0 {
                     continue;
                 }
-                gpu_scratch.clear();
-                gpu_scratch.reserve(n);
+                self.skin_gpu_scratch.clear();
+                self.skin_gpu_scratch.reserve(n);
                 for ((&base_v, &pos), &norm) in base_verts
                     .iter()
                     .zip(posed.positions.iter())
@@ -1273,13 +1289,13 @@ impl Renderer {
                     }
                     v.position = wp.to_array();
                     v.normal = wn.normalize_or(glam::Vec3::Y).to_array();
-                    gpu_scratch.push(v);
+                    self.skin_gpu_scratch.push(v);
                 }
                 let byte_offset = u64::from(*vstart) * vstride;
                 self.queue.write_buffer(
-                    &self.vertex_buffer,
+                    &scene_gpu.vertex_buffer,
                     byte_offset,
-                    bytemuck::cast_slice(&gpu_scratch),
+                    bytemuck::cast_slice(&self.skin_gpu_scratch),
                 );
             }
 
@@ -1288,11 +1304,15 @@ impl Renderer {
                 let bmin = char_min - pad;
                 let bmax = char_max + pad;
                 let bctr = (bmin + bmax) * 0.5;
-                for d in &mut self.draws {
-                    if d.animated_char_idx == Some(char_idx) {
-                        d.bounds_min = bmin;
-                        d.bounds_max = bmax;
-                        d.bounds_center = bctr;
+                let bhalf = (bmax - bmin) * 0.5;
+                if let Some(indices) = scene_gpu.char_draw_indices.get(char_idx) {
+                    for &di in indices {
+                        if let Some(d) = scene_gpu.draws.get_mut(di) {
+                            d.bounds_min = bmin;
+                            d.bounds_max = bmax;
+                            d.bounds_center = bctr;
+                            d.bounds_half = bhalf;
+                        }
                     }
                 }
             }
@@ -1529,32 +1549,8 @@ impl Renderer {
         self.live_world_renderer.active_flare_quads()
     }
 
-    /// Returns whether a car light-switch draw (`e_light_*_lit`, brake, reverse) should be visible,
-    /// extinguishing `_lit` headlight meshes when the front bumper is detached or that side's
-    /// headlamp is smashed (`damage >= 0.99`).
-    fn is_light_switch_visible(&self, d: &GpuDraw) -> bool {
-        let Some((kind, pred_on)) = d.light_switch else {
-            return true;
-        };
-        let active = if kind == CarLightKind::Headlight {
-            let front_bumper_detached =
-                self.detached_panels[SgcDetachablePanelKind::FrontBumper.index()].detached;
-            let side_smashed = if d.transform_slot != 0 && d.bounds_center.x > 0.08 {
-                self.headlight_damage[0] >= 0.99
-            } else if d.transform_slot != 0 && d.bounds_center.x < -0.08 {
-                self.headlight_damage[1] >= 0.99
-            } else {
-                self.headlight_damage[0] >= 0.99 && self.headlight_damage[1] >= 0.99
-            };
-            self.car_lights.headlights && !front_bumper_detached && !side_smashed
-        } else {
-            self.car_lights.is_kind_on(kind)
-        };
-        active == pred_on
-    }
-
     /// Computes world-space left & right dynamic car headlight spotlight uniforms
-    /// (`RBR!0x00469210`, `HedgeHog3D.dll!0x10016fd0`).
+    /// (`RBR!0x00469210`, `HedgeHog3D.dll!0x10016fd0`) using precomputed scene headlight anchors.
     fn compute_headlight_uniforms(&self) -> HeadlightUniforms {
         let night = self.atmosphere.night_dusk_factor.clamp(0.0, 1.0);
         let front_bumper_detached =
@@ -1565,38 +1561,17 @@ impl Renderer {
         } else {
             self.car_static_body_matrix
         };
-
-        // Resolve left & right headlamp bulb anchors from `<car>.ini` `[Point_light_lf]`/`[Point_light_rf]`
-        // (`RBR!0x00469210`), falling back cleanly to RBR's binary defaults `(±0.55, 0.62, -1.95)`.
-        let mut left_local = glam::Vec3::new(0.55, 0.62, -1.95);
-        let mut right_local = glam::Vec3::new(-0.55, 0.62, -1.95);
-        let mut beam_rgb = [1.0f32, 0.96, 0.86];
-        let mut found_rgb = false;
-        let mut found_l = false;
-        let mut found_r = false;
-        for f in &self.car_light_flares {
-            if f.kind != CarLightKind::Headlight {
-                continue;
-            }
-            let max_rgb = f.color_rgb[0].max(f.color_rgb[1]).max(f.color_rgb[2]);
-            if !found_rgb && max_rgb >= 0.05 {
-                beam_rgb = [
-                    f.color_rgb[0].clamp(0.5, 1.0),
-                    f.color_rgb[1].clamp(0.5, 1.0),
-                    f.color_rgb[2].clamp(0.5, 1.0),
-                ];
-                found_rgb = true;
-            }
-            let part = f.car_part.to_ascii_lowercase();
-            let p = glam::Vec3::from(f.pos);
-            if !found_l && (part.contains("_lf") || (!part.contains("_rf") && p.x >= 0.0)) {
-                left_local = p;
-                found_l = true;
-            } else if !found_r && (part.contains("_rf") || (!part.contains("_lf") && p.x < 0.0)) {
-                right_local = p;
-                found_r = true;
-            }
-        }
+        let anchors = self.scene_gpu.as_ref().map_or(
+            HeadlightAnchors {
+                left_local: glam::Vec3::new(0.55, 0.62, -1.95),
+                right_local: glam::Vec3::new(-0.55, 0.62, -1.95),
+                beam_rgb: [1.0, 0.96, 0.86],
+            },
+            |s| s.headlight_anchors,
+        );
+        let left_local = anchors.left_local;
+        let right_local = anchors.right_local;
+        let beam_rgb = anchors.beam_rgb;
 
         // Aim beams slightly downward onto the road ahead (~4.5 deg pitch) with gentle left/right spread.
         let aim_l_world = body_mat
@@ -1697,30 +1672,33 @@ impl Renderer {
         if self.applied_deform_revision == Some(revision) || self.deformable_car_meshes.is_empty() {
             return 0.0;
         }
+        let Some(scene_gpu) = self.scene_gpu.as_ref() else {
+            return 0.0;
+        };
         self.applied_deform_revision = Some(revision);
 
         let mut max_disp = 0.0f32;
         let vstride = std::mem::size_of::<GpuVertex>() as u64;
-        let mut local_scratch: Vec<[f32; 3]> = Vec::new();
-        let mut gpu_scratch: Vec<GpuVertex> = Vec::new();
 
         for mesh in &self.deformable_car_meshes {
             let n = mesh.base_vertices.len().min(mesh.local_base_positions.len());
             if n == 0 {
                 continue;
             }
-            local_scratch.resize(n, [0.0; 3]);
-            let disp = mesh
-                .deform
-                .evaluate(&mesh.local_base_positions[..n], zone_damage, &mut local_scratch);
+            self.deform_local_scratch.resize(n, [0.0; 3]);
+            let disp = mesh.deform.evaluate(
+                &mesh.local_base_positions[..n],
+                zone_damage,
+                &mut self.deform_local_scratch,
+            );
             max_disp = max_disp.max(disp);
 
-            gpu_scratch.clear();
-            gpu_scratch.reserve(n);
+            self.skin_gpu_scratch.clear();
+            self.skin_gpu_scratch.reserve(n);
             for ((&base_v, &local_p), &base_local_p) in mesh
                 .base_vertices
                 .iter()
-                .zip(local_scratch.iter())
+                .zip(self.deform_local_scratch.iter())
                 .zip(mesh.local_base_positions.iter())
                 .take(n)
             {
@@ -1734,14 +1712,14 @@ impl Renderer {
                     let shade = (1.0 - (delta * 2.2).min(0.28)).clamp(0.72, 1.0);
                     v.color = [shade, shade, shade, v.color[3]];
                 }
-                gpu_scratch.push(v);
+                self.skin_gpu_scratch.push(v);
             }
 
             let byte_offset = u64::from(mesh.vertex_start) * vstride;
             self.queue.write_buffer(
-                &self.vertex_buffer,
+                &scene_gpu.vertex_buffer,
                 byte_offset,
-                bytemuck::cast_slice(&gpu_scratch),
+                bytemuck::cast_slice(&self.skin_gpu_scratch),
             );
         }
         max_disp
@@ -1823,8 +1801,10 @@ impl Renderer {
         if self.animated_characters.is_empty() {
             return;
         }
+        let Some(scene_gpu) = self.scene_gpu.as_mut() else {
+            return;
+        };
         let vstride = std::mem::size_of::<GpuVertex>() as u64;
-        let mut gpu_scratch: Vec<GpuVertex> = Vec::new();
         let body_mat = if self.car_is_dynamic {
             self.models[1]
         } else {
@@ -1932,8 +1912,8 @@ impl Renderer {
                 if n == 0 {
                     continue;
                 }
-                gpu_scratch.clear();
-                gpu_scratch.reserve(n);
+                self.skin_gpu_scratch.clear();
+                self.skin_gpu_scratch.reserve(n);
                 for ((&base_v, &pos), &norm) in base_verts
                     .iter()
                     .zip(posed.positions.iter())
@@ -1952,13 +1932,13 @@ impl Renderer {
                     }
                     v.position = wp.to_array();
                     v.normal = wn.normalize_or(glam::Vec3::Y).to_array();
-                    gpu_scratch.push(v);
+                    self.skin_gpu_scratch.push(v);
                 }
                 let byte_offset = u64::from(*vstart) * vstride;
                 self.queue.write_buffer(
-                    &self.vertex_buffer,
+                    &scene_gpu.vertex_buffer,
                     byte_offset,
-                    bytemuck::cast_slice(&gpu_scratch),
+                    bytemuck::cast_slice(&self.skin_gpu_scratch),
                 );
             }
 
@@ -1969,11 +1949,15 @@ impl Renderer {
                 let bmin = char_min - pad;
                 let bmax = char_max + pad;
                 let bctr = (bmin + bmax) * 0.5;
-                for d in &mut self.draws {
-                    if d.animated_char_idx == Some(char_idx) {
-                        d.bounds_min = bmin;
-                        d.bounds_max = bmax;
-                        d.bounds_center = bctr;
+                let bhalf = (bmax - bmin) * 0.5;
+                if let Some(indices) = scene_gpu.char_draw_indices.get(char_idx) {
+                    for &di in indices {
+                        if let Some(d) = scene_gpu.draws.get_mut(di) {
+                            d.bounds_min = bmin;
+                            d.bounds_max = bmax;
+                            d.bounds_center = bctr;
+                            d.bounds_half = bhalf;
+                        }
                     }
                 }
             }
@@ -2106,10 +2090,8 @@ impl Renderer {
             sun_dir
         };
 
-        // Build 3 world-anchored, texel-snapped directional CSM shadow cascades:
-        //   Cascade 0: crisp near window (20 m half-extent, ~2 cm/texel) centered on the car/camera
-        //   Cascade 1: mid-range window (80 m half-extent) covering trackside trees & road ahead
-        //   Cascade 2: far canopy/hills window (240 m half-extent) extending shadows to ~395 m
+        // 0. Build 3 world-anchored, texel-snapped directional CSM shadow cascades (skip uniform
+        //    uploads when shadows are disabled).
         let car_pos = self.models[1].w_axis.truncate();
         let has_car = self.models[1].w_axis.w > 0.5
             && (self.models[1] != glam::Mat4::IDENTITY || car_pos.length_squared() > 1e-4);
@@ -2121,30 +2103,34 @@ impl Renderer {
             camera.eye
         };
         let mut cascade_vps = [glam::Mat4::IDENTITY; SHADOW_CASCADE_COUNT];
-        for c in 0..SHADOW_CASCADE_COUNT {
-            let fwd_off = if c == 0 && !(has_car && car_pos.distance(camera.eye) < 110.0) {
-                10.0
-            } else {
-                SHADOW_CASCADE_FWD_OFFSETS[c]
-            };
-            let focus = base_focus + cam_fwd_flat * fwd_off;
-            let (depth_back, depth_front) = SHADOW_CASCADE_DEPTH_SPANS[c];
-            cascade_vps[c] = compute_shadow_view_proj(
-                focus,
-                shadow_sun_dir,
-                SHADOW_CASCADE_HALF_EXTENTS[c],
-                depth_back,
-                depth_front,
-            );
-            let cascade_u = ShadowCascadeUniform {
-                light_view_proj: cascade_vps[c].to_cols_array_2d(),
-                meta: [c as u32, 0, 0, 0],
-            };
-            self.queue.write_buffer(
-                &self.shadow_cascade_buffers[c],
-                0,
-                bytemuck::bytes_of(&cascade_u),
-            );
+        let mut cascade_frustums = [FrustumPlanes::from_standard_ortho_view_proj(glam::Mat4::IDENTITY); SHADOW_CASCADE_COUNT];
+        if self.shadows_enabled {
+            for c in 0..SHADOW_CASCADE_COUNT {
+                let fwd_off = if c == 0 && !(has_car && car_pos.distance(camera.eye) < 110.0) {
+                    10.0
+                } else {
+                    SHADOW_CASCADE_FWD_OFFSETS[c]
+                };
+                let focus = base_focus + cam_fwd_flat * fwd_off;
+                let (depth_back, depth_front) = SHADOW_CASCADE_DEPTH_SPANS[c];
+                cascade_vps[c] = compute_shadow_view_proj(
+                    focus,
+                    shadow_sun_dir,
+                    SHADOW_CASCADE_HALF_EXTENTS[c],
+                    depth_back,
+                    depth_front,
+                );
+                cascade_frustums[c] = FrustumPlanes::from_standard_ortho_view_proj(cascade_vps[c]);
+                let cascade_u = ShadowCascadeUniform {
+                    light_view_proj: cascade_vps[c].to_cols_array_2d(),
+                    meta: [c as u32, 0, 0, 0],
+                };
+                self.queue.write_buffer(
+                    &self.shadow_cascade_buffers[c],
+                    0,
+                    bytemuck::bytes_of(&cascade_u),
+                );
+            }
         }
 
         let overlay_active = self.menu_state.is_some() || self.loading_state.is_some();
@@ -2259,11 +2245,251 @@ impl Renderer {
             self.start_clock_state,
         );
 
+        let mirror_cam_info = if render_mirror_rtt {
+            let mirror_cam = compute_rearview_camera(flare_body, self.car_interior_mirror_pos);
+            let mirror_aspect = MIRROR_RTT_WIDTH as f32 / MIRROR_RTT_HEIGHT as f32;
+            let mirror_vp = mirror_cam.view_projection(mirror_aspect);
+            let mirror_frustum = FrustumPlanes::from_reversed_z_view_proj(mirror_vp);
+            let mut mirror_u = frame_u;
+            mirror_u.view_proj = mirror_vp.to_cols_array_2d();
+            mirror_u.inv_view_proj = mirror_vp.inverse().to_cols_array_2d();
+            mirror_u.eye_pos = mirror_cam.eye.extend(1.0).to_array();
+            self.queue.write_buffer(
+                &self.mirror_renderer.frame_buffer,
+                0,
+                bytemuck::bytes_of(&mirror_u),
+            );
+            Some((mirror_cam.eye, mirror_frustum))
+        } else {
+            None
+        };
+
+        let main_frustum = FrustumPlanes::from_reversed_z_view_proj(vp);
+        let Some(scene_gpu) = self.scene_gpu.as_ref() else {
+            self.last_frame_stats = FrameRenderStats::default();
+            return;
+        };
+
         let mut stats = FrameRenderStats {
-            total_draws: self.draws.iter().filter(|d| d.index_count > 0).count(),
+            total_draws: scene_gpu.total_logical_draws,
+            unique_tex_sets: scene_gpu.unique_tex_sets,
+            unique_draw_uniforms: scene_gpu.unique_draw_uniforms,
             ..FrameRenderStats::default()
         };
-        let main_frustum = FrustumPlanes::from_reversed_z_view_proj(vp);
+
+        // Pre-pass Model A chunked CPU culling for all instanced groups across Shadow (×3),
+        // Mirror RTT, and Main passes packed into ONE persistent `instance_cpu_scratch` buffer
+        // (`[0] = GpuInstance::IDENTITY`) + ONE `queue.write_buffer` before command encoding.
+        self.instance_cpu_scratch.clear();
+        self.instance_cpu_scratch.push(GpuInstance::IDENTITY);
+        self.instance_pass_slices.clear();
+        if !scene_gpu.instanced_groups.is_empty() {
+            self.instance_pass_slices
+                .resize(scene_gpu.instanced_groups.len(), InstancedPassSlices::default());
+            let culling = self.culling_enabled;
+            for (gi, g) in scene_gpu.instanced_groups.iter().enumerate() {
+                let slices = &mut self.instance_pass_slices[gi];
+                if self.shadows_enabled {
+                    for (c, c_frustum) in cascade_frustums.iter().enumerate() {
+                        let start = self.instance_cpu_scratch.len() as u32;
+                        let skip_short_c2 = c == 2 && g.alpha_cutout;
+                        for ch in &g.chunks {
+                            if !ch.has_non_far {
+                                continue;
+                            }
+                            if culling
+                                && !c_frustum
+                                    .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
+                            {
+                                continue;
+                            }
+                            let slice = &g.instances[ch.first_inst..ch.first_inst + ch.inst_count];
+                            for inst in slice {
+                                if inst.lod == LodClass::Far {
+                                    continue;
+                                }
+                                if culling {
+                                    if skip_short_c2
+                                        && inst.max_draw_dist_sq > 0.0
+                                        && inst.max_draw_dist_sq <= 225.0 * 225.0
+                                    {
+                                        continue;
+                                    }
+                                    if !c_frustum.intersects_aabb_center_extents(
+                                        inst.bounds_center,
+                                        inst.bounds_half,
+                                    ) {
+                                        continue;
+                                    }
+                                }
+                                self.instance_cpu_scratch.push(inst.gpu);
+                            }
+                        }
+                        let end = self.instance_cpu_scratch.len() as u32;
+                        if end == start {
+                            stats.shadow_draws_culled += 1;
+                        }
+                        slices.shadow[c] = start..end;
+                    }
+                }
+
+                if let Some((mirror_eye, mirror_frustum)) = mirror_cam_info {
+                    let start = self.instance_cpu_scratch.len() as u32;
+                    for ch in &g.chunks {
+                        if !ch.has_non_far {
+                            continue;
+                        }
+                        if culling
+                            && !mirror_frustum
+                                .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
+                        {
+                            continue;
+                        }
+                        let ch_d2 = aabb_distance_sq(mirror_eye, ch.bounds_min, ch.bounds_max);
+                        if ch_d2 > 420.0 * 420.0 {
+                            continue;
+                        }
+                        if culling && ch.max_draw_dist_sq > 0.0 && ch_d2 > ch.max_draw_dist_sq {
+                            continue;
+                        }
+                        let slice = &g.instances[ch.first_inst..ch.first_inst + ch.inst_count];
+                        for inst in slice {
+                            if inst.lod == LodClass::Far {
+                                continue;
+                            }
+                            if culling
+                                && !mirror_frustum.intersects_aabb_center_extents(
+                                    inst.bounds_center,
+                                    inst.bounds_half,
+                                )
+                            {
+                                continue;
+                            }
+                            let d2 = aabb_distance_sq(mirror_eye, inst.bounds_min, inst.bounds_max);
+                            if d2 > 420.0 * 420.0 {
+                                continue;
+                            }
+                            if culling
+                                && inst.max_draw_dist_sq > 0.0
+                                && d2 > inst.max_draw_dist_sq
+                            {
+                                continue;
+                            }
+                            self.instance_cpu_scratch.push(inst.gpu);
+                        }
+                    }
+                    slices.mirror = start..(self.instance_cpu_scratch.len() as u32);
+                }
+
+                // Main camera pass cull (Pass-2 transparent fringe reuses this exact slice!).
+                let start = self.instance_cpu_scratch.len() as u32;
+                let mut culled_frustum = 0usize;
+                let mut culled_lod = 0usize;
+                let mut vis_min = glam::Vec3::splat(f32::INFINITY);
+                let mut vis_max = glam::Vec3::splat(f32::NEG_INFINITY);
+                for ch in &g.chunks {
+                    if culling
+                        && !main_frustum
+                            .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
+                    {
+                        culled_frustum += ch.inst_count;
+                        continue;
+                    }
+                    if (culling && ch.max_draw_dist_sq > 0.0) || !ch.has_always_lod {
+                        let ch_d2 = aabb_distance_sq(camera.eye, ch.bounds_min, ch.bounds_max);
+                        if culling && ch.max_draw_dist_sq > 0.0 && ch_d2 > ch.max_draw_dist_sq {
+                            culled_lod += ch.inst_count;
+                            continue;
+                        }
+                        if !ch.has_always_lod && ch.has_non_far && ch_d2 >= 600.0 * 600.0 {
+                            // All Near instances in this chunk are >= 600 m away; check if any Far exist.
+                            let slice = &g.instances[ch.first_inst..ch.first_inst + ch.inst_count];
+                            if slice.iter().all(|i| i.lod == LodClass::Near) {
+                                culled_lod += ch.inst_count;
+                                continue;
+                            }
+                        }
+                    }
+                    let slice = &g.instances[ch.first_inst..ch.first_inst + ch.inst_count];
+                    for inst in slice {
+                        if culling
+                            && !main_frustum.intersects_aabb_center_extents(
+                                inst.bounds_center,
+                                inst.bounds_half,
+                            )
+                        {
+                            culled_frustum += 1;
+                            continue;
+                        }
+                        let need_aabb_d2 =
+                            (culling && inst.max_draw_dist_sq > 0.0) || inst.lod == LodClass::Near;
+                        if need_aabb_d2 {
+                            let d2 = aabb_distance_sq(camera.eye, inst.bounds_min, inst.bounds_max);
+                            if culling
+                                && inst.max_draw_dist_sq > 0.0
+                                && d2 > inst.max_draw_dist_sq
+                            {
+                                culled_lod += 1;
+                                continue;
+                            }
+                            if inst.lod == LodClass::Near && d2 >= 600.0 * 600.0 {
+                                culled_lod += 1;
+                                continue;
+                            }
+                        } else if inst.lod == LodClass::Far
+                            && (inst.bounds_center - camera.eye).length_squared() <= 550.0 * 550.0
+                        {
+                            culled_lod += 1;
+                            continue;
+                        }
+                        if g.has_transparent_pass {
+                            vis_min = vis_min.min(inst.bounds_min);
+                            vis_max = vis_max.max(inst.bounds_max);
+                        }
+                        self.instance_cpu_scratch.push(inst.gpu);
+                    }
+                }
+                let end = self.instance_cpu_scratch.len() as u32;
+                stats.instances_culled += culled_frustum + culled_lod;
+                if end == start {
+                    let logical_n = 1 + usize::from(g.has_transparent_pass);
+                    if culled_frustum >= culled_lod {
+                        stats.main_draws_culled_frustum += logical_n;
+                    } else {
+                        stats.main_draws_culled_lod += logical_n;
+                    }
+                }
+                slices.main = start..end;
+                slices.main_vis_min = vis_min;
+                slices.main_vis_max = vis_max;
+            }
+
+            if self.instance_cpu_scratch.len() > self.instance_gpu_capacity {
+                let new_cap = self
+                    .instance_cpu_scratch
+                    .len()
+                    .next_power_of_two()
+                    .max(self.instance_gpu_capacity * 2);
+                self.instance_gpu_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("static_instance_vb"),
+                    size: (new_cap * std::mem::size_of::<GpuInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.instance_gpu_capacity = new_cap;
+            }
+            self.queue.write_buffer(
+                &self.instance_gpu_buffer,
+                0,
+                bytemuck::cast_slice(&self.instance_cpu_scratch),
+            );
+        }
+
+        let has_knocked = !self.knocked_props.is_empty();
+        let culling_enabled = self.culling_enabled;
+        let car_lights = self.car_lights;
+        let detached_panels = self.detached_panels;
+        let headlight_damage = self.headlight_damage;
 
         let mut encoder = self
             .device
@@ -2273,8 +2499,11 @@ impl Renderer {
 
         // 0. Real-time 3-cascade directional sunlight shadow map depth passes (`2048×2048 × 3`).
         if self.shadows_enabled {
-            for (c, &cascade_vp) in cascade_vps.iter().enumerate() {
-                let cascade_frustum = FrustumPlanes::from_standard_ortho_view_proj(cascade_vp);
+            let opaque_shadow_slice =
+                scene_gpu.opaque_range.start..scene_gpu.cutout_solid_range.end;
+            let inst_opaque_shadow_slice =
+                scene_gpu.inst_opaque_range.start..scene_gpu.inst_cutout_solid_range.end;
+            for (c, cascade_frustum) in cascade_frustums.iter().enumerate() {
                 let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("rbr_shadow_csm_pass"),
                     color_attachments: &[],
@@ -2289,19 +2518,21 @@ impl Renderer {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                spass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                spass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                let mut cur_cutout: Option<bool> = None;
+                spass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+                spass.set_vertex_buffer(1, self.instance_gpu_buffer.slice(..));
+                spass.set_index_buffer(scene_gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                spass.set_bind_group(0, &self.shadow_cascade_bind_groups[c], &[]);
+                stats.bind_group_switches += 1;
+                stats.shadow_bind_group_switches += 1;
+
+                // 0.1 Shadow opaque subpass (`opaque` + `cutout_solid` + instanced opaque/solid):
+                // `fragment: None` reads 0 textures -> bind `white_tex_set_idx` ONCE & reuse shared
+                // `static_shadow_uniform_offset` / `instanced_shadow_uniform_offset`!
+                let mut opaque_pipe_bound = false;
                 let mut cur_tex_set: Option<usize> = None;
-                for d in &self.draws {
-                    // Skip empty, sky, transparent, ghost slots (6..=10), inactive light switches,
-                    // or evicted detached panel slots whose matrix was zeroed.
-                    if d.index_count == 0
-                        || d.layer == RenderLayer::Sky
-                        || d.layer == RenderLayer::Transparent
-                        || d.lod == LodClass::Far
-                        || (6..=10).contains(&d.transform_slot)
-                    {
+                let mut cur_uniform_offset: Option<u32> = None;
+                for d in &scene_gpu.draws[opaque_shadow_slice.clone()] {
+                    if d.lod == LodClass::Far || (6..=10).contains(&d.transform_slot) {
                         continue;
                     }
                     if let Some(want_green) = d.start_clock_lamp
@@ -2310,12 +2541,18 @@ impl Renderer {
                     {
                         continue;
                     }
-                    if let Some(pid) = d.source_prop_id
+                    if has_knocked
+                        && let Some(pid) = d.source_prop_id
                         && self.knocked_props.contains(&pid)
                     {
                         continue;
                     }
-                    if !self.is_light_switch_visible(d) {
+                    if !is_draw_light_switch_visible(
+                        car_lights,
+                        &detached_panels,
+                        headlight_damage,
+                        d,
+                    ) {
                         continue;
                     }
                     if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
@@ -2323,38 +2560,38 @@ impl Renderer {
                     {
                         continue;
                     }
-                    if d.transform_slot == 0 && self.culling_enabled {
-                        // In far cascade 2, skip tiny short-range shrub cutouts that cannot cast
-                        // perceptible shadows at 23 cm/texel resolution.
-                        if c == 2
-                            && d.alpha_cutout
-                            && d.max_draw_dist > 0.0
-                            && d.max_draw_dist <= 225.0
-                        {
-                            stats.shadow_draws_culled += 1;
-                            continue;
-                        }
-                        if !cascade_frustum.intersects_aabb(d.bounds_min, d.bounds_max) {
-                            stats.shadow_draws_culled += 1;
-                            continue;
-                        }
+                    if d.transform_slot == 0
+                        && culling_enabled
+                        && !cascade_frustum
+                            .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
+                    {
+                        stats.shadow_draws_culled += 1;
+                        continue;
                     }
-                    let use_cutout = d.alpha_cutout;
-                    if cur_cutout != Some(use_cutout) {
-                        let pipe = if use_cutout {
-                            &self.shadow_cutout_pipeline
-                        } else {
-                            &self.shadow_opaque_pipeline
-                        };
-                        spass.set_pipeline(pipe);
-                        spass.set_bind_group(0, &self.shadow_cascade_bind_groups[c], &[]);
-                        cur_cutout = Some(use_cutout);
+                    if !opaque_pipe_bound {
+                        spass.set_pipeline(&self.shadow_opaque_pipeline);
+                        stats.pipeline_switches += 1;
+                        spass.set_bind_group(
+                            1,
+                            &scene_gpu.tex_set_bind_groups[scene_gpu.white_tex_set_idx],
+                            &[],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.shadow_bind_group_switches += 1;
+                        cur_tex_set = Some(scene_gpu.white_tex_set_idx);
+                        opaque_pipe_bound = true;
                     }
-                    if cur_tex_set != Some(d.tex_set_idx) {
-                        spass.set_bind_group(1, &self.tex_set_bind_groups[d.tex_set_idx], &[]);
-                        cur_tex_set = Some(d.tex_set_idx);
+                    let u_off = if d.transform_slot == 0 {
+                        scene_gpu.static_shadow_uniform_offset
+                    } else {
+                        d.uniform_offset
+                    };
+                    if cur_uniform_offset != Some(u_off) {
+                        spass.set_bind_group(2, &scene_gpu.draw_uniform_bind_group, &[u_off]);
+                        stats.bind_group_switches += 1;
+                        stats.shadow_bind_group_switches += 1;
+                        cur_uniform_offset = Some(u_off);
                     }
-                    spass.set_bind_group(2, &self.draw_uniform_bind_group, &[d.uniform_offset]);
                     spass.draw_indexed(
                         d.first_index..d.first_index + d.index_count,
                         d.vertex_offset,
@@ -2362,31 +2599,174 @@ impl Renderer {
                     );
                     stats.shadow_cascade_draws[c] += 1;
                 }
+                for gi in inst_opaque_shadow_slice.clone() {
+                    let range = self.instance_pass_slices[gi].shadow[c].clone();
+                    if range.is_empty() {
+                        continue;
+                    }
+                    if !opaque_pipe_bound {
+                        spass.set_pipeline(&self.shadow_opaque_pipeline);
+                        stats.pipeline_switches += 1;
+                        spass.set_bind_group(
+                            1,
+                            &scene_gpu.tex_set_bind_groups[scene_gpu.white_tex_set_idx],
+                            &[],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.shadow_bind_group_switches += 1;
+                        cur_tex_set = Some(scene_gpu.white_tex_set_idx);
+                        opaque_pipe_bound = true;
+                    }
+                    let u_off = scene_gpu.instanced_shadow_uniform_offset;
+                    if cur_uniform_offset != Some(u_off) {
+                        spass.set_bind_group(2, &scene_gpu.draw_uniform_bind_group, &[u_off]);
+                        stats.bind_group_switches += 1;
+                        stats.shadow_bind_group_switches += 1;
+                        cur_uniform_offset = Some(u_off);
+                    }
+                    let g = &scene_gpu.instanced_groups[gi];
+                    spass.draw_indexed(
+                        g.first_index..g.first_index + g.index_count,
+                        g.vertex_offset,
+                        range,
+                    );
+                    stats.shadow_cascade_draws[c] += 1;
+                    stats.shadow_instanced_draws[c] += 1;
+                }
+
+                // 0.2 Shadow alpha-cutout subpass (`cutout_alpha` + `inst_cutout_alpha`):
+                let mut cutout_pipe_bound = false;
+                for d in &scene_gpu.draws[scene_gpu.cutout_alpha_range.clone()] {
+                    if d.lod == LodClass::Far || (6..=10).contains(&d.transform_slot) {
+                        continue;
+                    }
+                    if let Some(want_green) = d.start_clock_lamp
+                        && (!self.start_clock_state.active
+                            || self.start_clock_state.green_light != want_green)
+                    {
+                        continue;
+                    }
+                    if has_knocked
+                        && let Some(pid) = d.source_prop_id
+                        && self.knocked_props.contains(&pid)
+                    {
+                        continue;
+                    }
+                    if !is_draw_light_switch_visible(
+                        car_lights,
+                        &detached_panels,
+                        headlight_damage,
+                        d,
+                    ) {
+                        continue;
+                    }
+                    if d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
+                        && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
+                    {
+                        continue;
+                    }
+                    if d.transform_slot == 0 && culling_enabled {
+                        if c == 2
+                            && d.max_draw_dist_sq > 0.0
+                            && d.max_draw_dist_sq <= 225.0 * 225.0
+                        {
+                            stats.shadow_draws_culled += 1;
+                            continue;
+                        }
+                        if !cascade_frustum
+                            .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
+                        {
+                            stats.shadow_draws_culled += 1;
+                            continue;
+                        }
+                    }
+                    if !cutout_pipe_bound {
+                        spass.set_pipeline(&self.shadow_cutout_pipeline);
+                        stats.pipeline_switches += 1;
+                        cutout_pipe_bound = true;
+                    }
+                    if cur_tex_set != Some(d.tex_set_idx) {
+                        spass.set_bind_group(
+                            1,
+                            &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
+                            &[],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.shadow_bind_group_switches += 1;
+                        cur_tex_set = Some(d.tex_set_idx);
+                    }
+                    if cur_uniform_offset != Some(d.uniform_offset) {
+                        spass.set_bind_group(
+                            2,
+                            &scene_gpu.draw_uniform_bind_group,
+                            &[d.uniform_offset],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.shadow_bind_group_switches += 1;
+                        cur_uniform_offset = Some(d.uniform_offset);
+                    }
+                    spass.draw_indexed(
+                        d.first_index..d.first_index + d.index_count,
+                        d.vertex_offset,
+                        0..1,
+                    );
+                    stats.shadow_cascade_draws[c] += 1;
+                }
+                for gi in scene_gpu.inst_cutout_alpha_range.clone() {
+                    let range = self.instance_pass_slices[gi].shadow[c].clone();
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let g = &scene_gpu.instanced_groups[gi];
+                    if !cutout_pipe_bound {
+                        spass.set_pipeline(&self.shadow_cutout_pipeline);
+                        stats.pipeline_switches += 1;
+                        cutout_pipe_bound = true;
+                    }
+                    if cur_tex_set != Some(g.tex_set_idx) {
+                        spass.set_bind_group(
+                            1,
+                            &scene_gpu.tex_set_bind_groups[g.tex_set_idx],
+                            &[],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.shadow_bind_group_switches += 1;
+                        cur_tex_set = Some(g.tex_set_idx);
+                    }
+                    if cur_uniform_offset != Some(g.uniform_offset) {
+                        spass.set_bind_group(
+                            2,
+                            &scene_gpu.draw_uniform_bind_group,
+                            &[g.uniform_offset],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.shadow_bind_group_switches += 1;
+                        cur_uniform_offset = Some(g.uniform_offset);
+                    }
+                    spass.draw_indexed(
+                        g.first_index..g.first_index + g.index_count,
+                        g.vertex_offset,
+                        range,
+                    );
+                    stats.shadow_cascade_draws[c] += 1;
+                    stats.shadow_instanced_draws[c] += 1;
+                }
             }
         }
 
         // 0b. Offscreen Rearview Mirror RTT pass (`384 × 112`) feeding both 3D interior mirror
         // glass (`i_mirror_intglass`) and the top-center virtual interior mirror overlay.
-        if render_mirror_rtt {
-            let mirror_cam = compute_rearview_camera(flare_body, self.car_interior_mirror_pos);
-            let mirror_aspect = MIRROR_RTT_WIDTH as f32 / MIRROR_RTT_HEIGHT as f32;
-            let mirror_vp = mirror_cam.view_projection(mirror_aspect);
-            let mirror_frustum = FrustumPlanes::from_reversed_z_view_proj(mirror_vp);
-            let mut mirror_u = frame_u;
-            mirror_u.view_proj = mirror_vp.to_cols_array_2d();
-            mirror_u.inv_view_proj = mirror_vp.inverse().to_cols_array_2d();
-            mirror_u.eye_pos = mirror_cam.eye.extend(1.0).to_array();
-            self.queue.write_buffer(
-                &self.mirror_renderer.frame_buffer,
-                0,
-                bytemuck::bytes_of(&mirror_u),
-            );
-
-            let (m_sky_pipe, m_opaque_pipe, m_cutout_pipe) = match self.mirror_pipelines_1x.as_ref()
-            {
-                Some((sky, opq, cut)) => (sky, opq, cut),
-                None => (&self.sky_pipeline, &self.opaque_pipeline, &self.cutout_pipeline),
-            };
+        if let Some((mirror_eye, mirror_frustum)) = mirror_cam_info {
+            let (m_sky_pipe, m_opaque_pipe, m_ds_opaque_pipe, m_cutout_pipe) =
+                match self.mirror_pipelines_1x.as_ref() {
+                    Some((sky, opq, ds_opq)) => (sky, opq, ds_opq, &self.mirror_cutout_pipeline_1x),
+                    None => (
+                        &self.sky_pipeline,
+                        &self.opaque_pipeline,
+                        &self.double_sided_opaque_pipeline,
+                        &self.mirror_cutout_pipeline_1x,
+                    ),
+                };
             let mut mpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rbr_rearview_mirror_rtt_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2409,75 +2789,142 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             mpass.set_pipeline(m_sky_pipe);
+            stats.pipeline_switches += 1;
             mpass.set_bind_group(0, &self.mirror_renderer.frame_bind_group, &[]);
+            stats.bind_group_switches += 1;
             mpass.draw(0..3, 0..1);
 
-            mpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            mpass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            let mut m_layer: Option<RenderLayer> = None;
+            mpass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+            mpass.set_vertex_buffer(1, self.instance_gpu_buffer.slice(..));
+            mpass.set_index_buffer(scene_gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             let mut m_tex: Option<usize> = None;
-            for d in &self.draws {
-                // Skip player's own cabin/wheels/crew/mirror (both dynamic & static) and coarse
-                // `LodClass::Far` (>550 m) terrain so the 420 m-capped rear lens stays clean.
-                if d.index_count == 0
-                    || d.layer == RenderLayer::Transparent
-                    || d.lod == LodClass::Far
-                    || d.crew_role.is_some()
-                    || d.is_rearview_mirror
-                    || d.is_player_car
-                    || (1..=5).contains(&d.transform_slot)
-                    || d.transform_slot >= STEERING_WHEEL_SLOT
-                {
-                    continue;
-                }
-                if let Some(want_green) = d.start_clock_lamp
-                    && (!self.start_clock_state.active
-                        || self.start_clock_state.green_light != want_green)
-                {
-                    continue;
-                }
-                if let Some(pid) = d.source_prop_id
-                    && self.knocked_props.contains(&pid)
-                {
-                    continue;
-                }
-                if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
-                    if self.culling_enabled
-                        && !mirror_frustum.intersects_aabb(d.bounds_min, d.bounds_max)
+            let mut m_uniform: Option<u32> = None;
+
+            let mirror_buckets: [(&wgpu::RenderPipeline, Range<usize>, Range<usize>); 3] = [
+                (
+                    m_opaque_pipe,
+                    scene_gpu.sky_solid_range.start..scene_gpu.opaque_range.end,
+                    scene_gpu.inst_opaque_range.clone(),
+                ),
+                (
+                    m_ds_opaque_pipe,
+                    scene_gpu.cutout_solid_range.clone(),
+                    scene_gpu.inst_cutout_solid_range.clone(),
+                ),
+                (
+                    m_cutout_pipe,
+                    scene_gpu.sky_cutout_range.start..scene_gpu.cutout_alpha_range.end,
+                    scene_gpu.inst_cutout_alpha_range.clone(),
+                ),
+            ];
+            for (pipe, draw_range, inst_range) in mirror_buckets {
+                let mut pipe_bound = false;
+                for d in &scene_gpu.draws[draw_range] {
+                    if d.lod == LodClass::Far
+                        || d.crew_role.is_some()
+                        || d.is_rearview_mirror
+                        || d.is_player_car
+                        || (1..=5).contains(&d.transform_slot)
+                        || d.transform_slot >= STEERING_WHEEL_SLOT
                     {
                         continue;
                     }
-                    let dist_sq = aabb_distance_sq(mirror_cam.eye, d.bounds_min, d.bounds_max);
-                    if dist_sq > 420.0 * 420.0 {
-                        continue;
-                    }
-                    if self.culling_enabled
-                        && d.max_draw_dist > 0.0
-                        && dist_sq > d.max_draw_dist * d.max_draw_dist
+                    if let Some(want_green) = d.start_clock_lamp
+                        && (!self.start_clock_state.active
+                            || self.start_clock_state.green_light != want_green)
                     {
                         continue;
                     }
+                    if has_knocked
+                        && let Some(pid) = d.source_prop_id
+                        && self.knocked_props.contains(&pid)
+                    {
+                        continue;
+                    }
+                    if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
+                        if culling_enabled
+                            && !mirror_frustum
+                                .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
+                        {
+                            continue;
+                        }
+                        let dist_sq = aabb_distance_sq(mirror_eye, d.bounds_min, d.bounds_max);
+                        if dist_sq > 420.0 * 420.0 {
+                            continue;
+                        }
+                        if culling_enabled
+                            && d.max_draw_dist_sq > 0.0
+                            && dist_sq > d.max_draw_dist_sq
+                        {
+                            continue;
+                        }
+                    }
+                    if !pipe_bound {
+                        mpass.set_pipeline(pipe);
+                        stats.pipeline_switches += 1;
+                        pipe_bound = true;
+                    }
+                    if m_tex != Some(d.tex_set_idx) {
+                        mpass.set_bind_group(
+                            1,
+                            &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
+                            &[],
+                        );
+                        stats.bind_group_switches += 1;
+                        m_tex = Some(d.tex_set_idx);
+                    }
+                    if m_uniform != Some(d.uniform_offset) {
+                        mpass.set_bind_group(
+                            2,
+                            &scene_gpu.draw_uniform_bind_group,
+                            &[d.uniform_offset],
+                        );
+                        stats.bind_group_switches += 1;
+                        m_uniform = Some(d.uniform_offset);
+                    }
+                    mpass.draw_indexed(
+                        d.first_index..d.first_index + d.index_count,
+                        d.vertex_offset,
+                        0..1,
+                    );
+                    stats.mirror_draws_submitted += 1;
                 }
-                if m_layer != Some(d.layer) {
-                    let pipe = match d.layer {
-                        RenderLayer::Sky | RenderLayer::Opaque => m_opaque_pipe,
-                        RenderLayer::Cutout => m_cutout_pipe,
-                        RenderLayer::Transparent => unreachable!(),
-                    };
-                    mpass.set_pipeline(pipe);
-                    mpass.set_bind_group(0, &self.mirror_renderer.frame_bind_group, &[]);
-                    m_layer = Some(d.layer);
+                for gi in inst_range {
+                    let range = self.instance_pass_slices[gi].mirror.clone();
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let g = &scene_gpu.instanced_groups[gi];
+                    if !pipe_bound {
+                        mpass.set_pipeline(pipe);
+                        stats.pipeline_switches += 1;
+                        pipe_bound = true;
+                    }
+                    if m_tex != Some(g.tex_set_idx) {
+                        mpass.set_bind_group(
+                            1,
+                            &scene_gpu.tex_set_bind_groups[g.tex_set_idx],
+                            &[],
+                        );
+                        stats.bind_group_switches += 1;
+                        m_tex = Some(g.tex_set_idx);
+                    }
+                    if m_uniform != Some(g.uniform_offset) {
+                        mpass.set_bind_group(
+                            2,
+                            &scene_gpu.draw_uniform_bind_group,
+                            &[g.uniform_offset],
+                        );
+                        stats.bind_group_switches += 1;
+                        m_uniform = Some(g.uniform_offset);
+                    }
+                    mpass.draw_indexed(
+                        g.first_index..g.first_index + g.index_count,
+                        g.vertex_offset,
+                        range,
+                    );
+                    stats.mirror_draws_submitted += 1;
                 }
-                if m_tex != Some(d.tex_set_idx) {
-                    mpass.set_bind_group(1, &self.tex_set_bind_groups[d.tex_set_idx], &[]);
-                    m_tex = Some(d.tex_set_idx);
-                }
-                mpass.set_bind_group(2, &self.draw_uniform_bind_group, &[d.uniform_offset]);
-                mpass.draw_indexed(
-                    d.first_index..d.first_index + d.index_count,
-                    d.vertex_offset,
-                    0..1,
-                );
             }
         }
 
@@ -2506,147 +2953,133 @@ impl Renderer {
                 occlusion_query_set: None,
             });
 
-            // 1. Procedural sky gradient background
+            // 1. Procedural sky gradient background (`sky_layout` group 0 == `geom_layout` group 0).
             pass.set_pipeline(&self.sky_pipeline);
+            stats.pipeline_switches += 1;
             pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            stats.bind_group_switches += 1;
+            stats.main_bind_group_switches += 1;
             pass.draw(0..3, 0..1);
 
-            // 2. Scene geometry passes (Sky -> Opaque -> Cutout -> Transparent)
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-
-            let mut cur_layer: Option<RenderLayer> = None;
+            // 2. Scene geometry passes in strict HSR-optimal order:
+            //    `opaque_pipeline` (`sky_solid..opaque` + `inst_opaque` + `dynamic_props`)
+            // -> `double_sided_opaque_pipeline` (`cutout_solid` + `inst_cutout_solid` + `start_clock`)
+            // -> `cutout_pipeline` (`sky_cutout..cutout_alpha` + `inst_cutout_alpha`)
+            // -> `skidmarks` -> `transparent_pipeline` (sorted back-to-front) -> particles/flares.
+            pass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, self.instance_gpu_buffer.slice(..));
+            pass.set_index_buffer(scene_gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            let mut scene_vb_bound = true;
             let mut cur_tex_set: Option<usize> = None;
-            let mut transparent_draws: Vec<(usize, f32)> = Vec::new();
+            let mut cur_uniform_offset: Option<u32> = None;
+            self.transparent_scratch.clear();
 
-            for (draw_idx, d) in self.draws.iter().enumerate() {
-                if d.index_count == 0 {
-                    continue;
-                }
-                if let Some(want_green) = d.start_clock_lamp
-                    && (!self.start_clock_state.active
-                        || self.start_clock_state.green_light != want_green)
-                {
-                    continue;
-                }
-                if let Some(pid) = d.source_prop_id
-                    && self.knocked_props.contains(&pid)
-                {
-                    continue;
-                }
-                if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
-                    continue;
-                }
-                if !self.is_light_switch_visible(d) {
-                    continue;
-                }
-                if d.transform_slot != 0
-                    && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
-                {
-                    continue;
-                }
-                if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
-                    if self.culling_enabled
-                        && !main_frustum.intersects_aabb(d.bounds_min, d.bounds_max)
+            // Helper closure for static main-pass visibility & frustum/LOD culling.
+            let submit_static_main = |pass: &mut wgpu::RenderPass<'_>,
+                                      stats: &mut FrameRenderStats,
+                                      pipe: &wgpu::RenderPipeline,
+                                      pipe_bound: &mut bool,
+                                      scene_vb_bound: &mut bool,
+                                      cur_tex_set: &mut Option<usize>,
+                                      cur_uniform_offset: &mut Option<u32>,
+                                      draw_range: Range<usize>| {
+                for d in &scene_gpu.draws[draw_range] {
+                    if let Some(want_green) = d.start_clock_lamp
+                        && (!self.start_clock_state.active
+                            || self.start_clock_state.green_light != want_green)
                     {
-                        stats.main_draws_culled_frustum += 1;
                         continue;
                     }
-                    let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
-                    if self.culling_enabled
-                        && d.max_draw_dist > 0.0
-                        && dist_sq > d.max_draw_dist * d.max_draw_dist
+                    if has_knocked
+                        && let Some(pid) = d.source_prop_id
+                        && self.knocked_props.contains(&pid)
                     {
-                        stats.main_draws_culled_lod += 1;
                         continue;
                     }
-                    if d.lod != LodClass::Always {
-                        // Use closest-point distance for `Near` so large chunks never pop early,
-                        // and center distance for classic `Far` horizon meshes.
-                        let dist = if d.lod == LodClass::Near {
-                            dist_sq.sqrt()
-                        } else {
-                            d.bounds_center.distance(camera.eye)
-                        };
-                        if !d.lod.visible_at(dist) {
+                    if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
+                        continue;
+                    }
+                    if !is_draw_light_switch_visible(
+                        car_lights,
+                        &detached_panels,
+                        headlight_damage,
+                        d,
+                    ) {
+                        continue;
+                    }
+                    if d.transform_slot != 0
+                        && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
+                    {
+                        continue;
+                    }
+                    if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
+                        if culling_enabled
+                            && !main_frustum
+                                .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
+                        {
+                            stats.main_draws_culled_frustum += 1;
+                            continue;
+                        }
+                        let need_aabb_d2 =
+                            (culling_enabled && d.max_draw_dist_sq > 0.0) || d.lod == LodClass::Near;
+                        if need_aabb_d2 {
+                            let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
+                            if culling_enabled
+                                && d.max_draw_dist_sq > 0.0
+                                && dist_sq > d.max_draw_dist_sq
+                            {
+                                stats.main_draws_culled_lod += 1;
+                                continue;
+                            }
+                            if d.lod == LodClass::Near && dist_sq >= 600.0 * 600.0 {
+                                stats.main_draws_culled_lod += 1;
+                                continue;
+                            }
+                        } else if d.lod == LodClass::Far
+                            && (d.bounds_center - camera.eye).length_squared() <= 550.0 * 550.0
+                        {
                             stats.main_draws_culled_lod += 1;
                             continue;
                         }
                     }
-                }
-                // Defer `RenderLayer::Transparent` draws until after opaque dynamic props / start
-                // clock / skidmarks, then submit them strictly back-to-front by camera distance.
-                if d.layer == RenderLayer::Transparent {
-                    let world_c = if d.transform_slot == 0 {
-                        d.bounds_center
-                    } else {
-                        self.models[d.transform_slot as usize].transform_point3(d.bounds_center)
-                    };
-                    let d2 = (world_c - camera.eye).length_squared();
-                    transparent_draws.push((draw_idx, if d2.is_finite() { d2 } else { 0.0 }));
-                    continue;
-                }
-                if cur_layer != Some(d.layer) {
-                    let pipe = match d.layer {
-                        RenderLayer::Sky | RenderLayer::Opaque => &self.opaque_pipeline,
-                        RenderLayer::Cutout => &self.cutout_pipeline,
-                        RenderLayer::Transparent => unreachable!(),
-                    };
-                    pass.set_pipeline(pipe);
-                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                    cur_layer = Some(d.layer);
-                }
-                if d.is_rearview_mirror && render_mirror_rtt {
-                    pass.set_bind_group(1, &self.mirror_renderer.tex_set_bg, &[]);
-                    cur_tex_set = None;
-                } else if cur_tex_set != Some(d.tex_set_idx) {
-                    pass.set_bind_group(1, &self.tex_set_bind_groups[d.tex_set_idx], &[]);
-                    cur_tex_set = Some(d.tex_set_idx);
-                }
-                pass.set_bind_group(2, &self.draw_uniform_bind_group, &[d.uniform_offset]);
-                pass.draw_indexed(
-                    d.first_index..d.first_index + d.index_count,
-                    d.vertex_offset,
-                    0..1,
-                );
-                stats.main_draws_submitted += 1;
-                stats.main_tris_submitted += u64::from(d.index_count / 3);
-            }
-
-            // 2a-2c. Flush opaque/cutout START_CLOCK, dynamic tumbling props, and road skidmarks
-            // BEFORE RenderLayer::Transparent so foreground car glass & ghost car blend over them.
-            self.live_world_renderer.draw_start_clock(
-                &mut pass,
-                &self.cutout_pipeline,
-                &self.frame_bind_group,
-            );
-            self.live_world_renderer.draw_dynamic_props(
-                &mut pass,
-                &self.opaque_pipeline,
-                &self.frame_bind_group,
-                &self.tex_set_bind_groups[self.white_tex_set_idx],
-            );
-            self.effects_renderer
-                .draw_skidmarks(&mut pass, &self.shadow_frame_bind_group);
-
-            // 2d. Back-to-front sorted `RenderLayer::Transparent` draws (car windows, ghost, decals).
-            if !transparent_draws.is_empty() {
-                transparent_draws.sort_by(|a, b| b.1.total_cmp(&a.1));
-                pass.set_pipeline(&self.transparent_pipeline);
-                pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                let mut t_tex_set: Option<usize> = None;
-                for (draw_idx, _) in transparent_draws {
-                    let d = &self.draws[draw_idx];
+                    if !*scene_vb_bound {
+                        pass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            scene_gpu.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        *scene_vb_bound = true;
+                    }
+                    if !*pipe_bound {
+                        pass.set_pipeline(pipe);
+                        stats.pipeline_switches += 1;
+                        *pipe_bound = true;
+                    }
                     if d.is_rearview_mirror && render_mirror_rtt {
                         pass.set_bind_group(1, &self.mirror_renderer.tex_set_bg, &[]);
-                        t_tex_set = None;
-                    } else if t_tex_set != Some(d.tex_set_idx) {
-                        pass.set_bind_group(1, &self.tex_set_bind_groups[d.tex_set_idx], &[]);
-                        t_tex_set = Some(d.tex_set_idx);
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        *cur_tex_set = None;
+                    } else if *cur_tex_set != Some(d.tex_set_idx) {
+                        pass.set_bind_group(
+                            1,
+                            &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
+                            &[],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        *cur_tex_set = Some(d.tex_set_idx);
                     }
-                    pass.set_bind_group(2, &self.draw_uniform_bind_group, &[d.uniform_offset]);
+                    if *cur_uniform_offset != Some(d.uniform_offset) {
+                        pass.set_bind_group(
+                            2,
+                            &scene_gpu.draw_uniform_bind_group,
+                            &[d.uniform_offset],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        *cur_uniform_offset = Some(d.uniform_offset);
+                    }
                     pass.draw_indexed(
                         d.first_index..d.first_index + d.index_count,
                         d.vertex_offset,
@@ -2655,13 +3088,557 @@ impl Renderer {
                     stats.main_draws_submitted += 1;
                     stats.main_tris_submitted += u64::from(d.index_count / 3);
                 }
+            };
+
+            // 2a. `opaque_pipeline` (`sky_solid` + `opaque` + `inst_opaque` + `dynamic_props`)
+            let mut opq_pipe_bound = false;
+            submit_static_main(
+                &mut pass,
+                &mut stats,
+                &self.opaque_pipeline,
+                &mut opq_pipe_bound,
+                &mut scene_vb_bound,
+                &mut cur_tex_set,
+                &mut cur_uniform_offset,
+                scene_gpu.sky_solid_range.start..scene_gpu.opaque_range.end,
+            );
+            for gi in scene_gpu.inst_opaque_range.clone() {
+                let range = self.instance_pass_slices[gi].main.clone();
+                if range.is_empty() {
+                    continue;
+                }
+                let count = range.len();
+                let g = &scene_gpu.instanced_groups[gi];
+                if !opq_pipe_bound {
+                    pass.set_pipeline(&self.opaque_pipeline);
+                    stats.pipeline_switches += 1;
+                    opq_pipe_bound = true;
+                }
+                if cur_tex_set != Some(g.tex_set_idx) {
+                    pass.set_bind_group(1, &scene_gpu.tex_set_bind_groups[g.tex_set_idx], &[]);
+                    stats.bind_group_switches += 1;
+                    stats.main_bind_group_switches += 1;
+                    cur_tex_set = Some(g.tex_set_idx);
+                }
+                if cur_uniform_offset != Some(g.uniform_offset) {
+                    pass.set_bind_group(2, &scene_gpu.draw_uniform_bind_group, &[g.uniform_offset]);
+                    stats.bind_group_switches += 1;
+                    stats.main_bind_group_switches += 1;
+                    cur_uniform_offset = Some(g.uniform_offset);
+                }
+                pass.draw_indexed(
+                    g.first_index..g.first_index + g.index_count,
+                    g.vertex_offset,
+                    range,
+                );
+                stats.main_draws_submitted += 1;
+                stats.instanced_draws_submitted += 1;
+                stats.instances_submitted += count;
+                stats.main_tris_submitted += u64::from(g.index_count / 3) * count as u64;
+            }
+            if self.live_world_renderer.draw_dynamic_props(
+                &mut pass,
+                &self.opaque_pipeline,
+                !opq_pipe_bound,
+                &scene_gpu.tex_set_bind_groups[scene_gpu.white_tex_set_idx],
+            ) {
+                if !opq_pipe_bound {
+                    stats.pipeline_switches += 1;
+                }
+                stats.bind_group_switches += 2;
+                stats.main_bind_group_switches += 2;
+                scene_vb_bound = false;
+                cur_tex_set = None;
+                cur_uniform_offset = None;
             }
 
-            // 3. Translucent wheel-spray particles, 3D precipitation, and additive car light flares.
+            // 2b. `double_sided_opaque_pipeline` (`cutout_solid` + `inst_cutout_solid` + `start_clock`)
+            let mut ds_pipe_bound = false;
+            submit_static_main(
+                &mut pass,
+                &mut stats,
+                &self.double_sided_opaque_pipeline,
+                &mut ds_pipe_bound,
+                &mut scene_vb_bound,
+                &mut cur_tex_set,
+                &mut cur_uniform_offset,
+                scene_gpu.cutout_solid_range.clone(),
+            );
+            for gi in scene_gpu.inst_cutout_solid_range.clone() {
+                let range = self.instance_pass_slices[gi].main.clone();
+                if range.is_empty() {
+                    continue;
+                }
+                let count = range.len();
+                let g = &scene_gpu.instanced_groups[gi];
+                if !scene_vb_bound {
+                    pass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+                    pass.set_index_buffer(
+                        scene_gpu.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    scene_vb_bound = true;
+                }
+                if !ds_pipe_bound {
+                    pass.set_pipeline(&self.double_sided_opaque_pipeline);
+                    stats.pipeline_switches += 1;
+                    ds_pipe_bound = true;
+                }
+                if cur_tex_set != Some(g.tex_set_idx) {
+                    pass.set_bind_group(1, &scene_gpu.tex_set_bind_groups[g.tex_set_idx], &[]);
+                    stats.bind_group_switches += 1;
+                    stats.main_bind_group_switches += 1;
+                    cur_tex_set = Some(g.tex_set_idx);
+                }
+                if cur_uniform_offset != Some(g.uniform_offset) {
+                    pass.set_bind_group(2, &scene_gpu.draw_uniform_bind_group, &[g.uniform_offset]);
+                    stats.bind_group_switches += 1;
+                    stats.main_bind_group_switches += 1;
+                    cur_uniform_offset = Some(g.uniform_offset);
+                }
+                pass.draw_indexed(
+                    g.first_index..g.first_index + g.index_count,
+                    g.vertex_offset,
+                    range,
+                );
+                stats.main_draws_submitted += 1;
+                stats.instanced_draws_submitted += 1;
+                stats.instances_submitted += count;
+                stats.main_tris_submitted += u64::from(g.index_count / 3) * count as u64;
+            }
+            if self.live_world_renderer.draw_start_clock(
+                &mut pass,
+                &self.double_sided_opaque_pipeline,
+                !ds_pipe_bound,
+            ) {
+                if !ds_pipe_bound {
+                    stats.pipeline_switches += 1;
+                }
+                stats.bind_group_switches += 2;
+                stats.main_bind_group_switches += 2;
+                scene_vb_bound = false;
+                cur_tex_set = None;
+                cur_uniform_offset = None;
+            }
+
+            // 2c. Alpha-cutout depth prepass (`cutout_depth_pipeline`, `ColorWrites::empty()`,
+            //     `Greater` + depth-write) followed by exact-depth color shading (`cutout_pipeline`,
+            //     `Equal`, `depth_write = false`) so dense overlapping forest/bush cards only run
+            //     full lighting & 3-cascade shadow PCF ONCE per visible frontmost pixel!
+            self.cutout_vis_scratch.clear();
+            for draw_idx in scene_gpu.sky_cutout_range.start..scene_gpu.cutout_alpha_range.end {
+                let d = &scene_gpu.draws[draw_idx];
+                if let Some(want_green) = d.start_clock_lamp
+                    && (!self.start_clock_state.active
+                        || self.start_clock_state.green_light != want_green)
+                {
+                    continue;
+                }
+                if has_knocked
+                    && let Some(pid) = d.source_prop_id
+                    && self.knocked_props.contains(&pid)
+                {
+                    continue;
+                }
+                if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
+                    continue;
+                }
+                if !is_draw_light_switch_visible(
+                    car_lights,
+                    &detached_panels,
+                    headlight_damage,
+                    d,
+                ) {
+                    continue;
+                }
+                if d.transform_slot != 0
+                    && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
+                {
+                    continue;
+                }
+                if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
+                    if culling_enabled
+                        && !main_frustum
+                            .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
+                    {
+                        stats.main_draws_culled_frustum += 1;
+                        continue;
+                    }
+                    let need_aabb_d2 =
+                        (culling_enabled && d.max_draw_dist_sq > 0.0) || d.lod == LodClass::Near;
+                    if need_aabb_d2 {
+                        let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
+                        if culling_enabled
+                            && d.max_draw_dist_sq > 0.0
+                            && dist_sq > d.max_draw_dist_sq
+                        {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if d.lod == LodClass::Near && dist_sq >= 600.0 * 600.0 {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                    } else if d.lod == LodClass::Far
+                        && (d.bounds_center - camera.eye).length_squared() <= 550.0 * 550.0
+                    {
+                        stats.main_draws_culled_lod += 1;
+                        continue;
+                    }
+                }
+                self.cutout_vis_scratch.push(draw_idx);
+            }
+
+            let has_inst_cutout = scene_gpu
+                .inst_cutout_alpha_range
+                .clone()
+                .any(|gi| !self.instance_pass_slices[gi].main.is_empty());
+            if !self.cutout_vis_scratch.is_empty() || has_inst_cutout {
+                if !scene_vb_bound {
+                    pass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+                    pass.set_index_buffer(
+                        scene_gpu.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    scene_vb_bound = true;
+                }
+                // 2c-i. Depth-only alpha-cutout prepass (`tex0` + `discard`, zero color writes).
+                pass.set_pipeline(&self.cutout_depth_pipeline);
+                stats.pipeline_switches += 1;
+                for &draw_idx in &self.cutout_vis_scratch {
+                    let d = &scene_gpu.draws[draw_idx];
+                    if cur_tex_set != Some(d.tex_set_idx) {
+                        pass.set_bind_group(
+                            1,
+                            &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
+                            &[],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        cur_tex_set = Some(d.tex_set_idx);
+                    }
+                    if cur_uniform_offset != Some(d.uniform_offset) {
+                        pass.set_bind_group(
+                            2,
+                            &scene_gpu.draw_uniform_bind_group,
+                            &[d.uniform_offset],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        cur_uniform_offset = Some(d.uniform_offset);
+                    }
+                    pass.draw_indexed(
+                        d.first_index..d.first_index + d.index_count,
+                        d.vertex_offset,
+                        0..1,
+                    );
+                }
+                for gi in scene_gpu.inst_cutout_alpha_range.clone() {
+                    let range = self.instance_pass_slices[gi].main.clone();
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let g = &scene_gpu.instanced_groups[gi];
+                    if cur_tex_set != Some(g.tex_set_idx) {
+                        pass.set_bind_group(
+                            1,
+                            &scene_gpu.tex_set_bind_groups[g.tex_set_idx],
+                            &[],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        cur_tex_set = Some(g.tex_set_idx);
+                    }
+                    if cur_uniform_offset != Some(g.uniform_offset) {
+                        pass.set_bind_group(
+                            2,
+                            &scene_gpu.draw_uniform_bind_group,
+                            &[g.uniform_offset],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        cur_uniform_offset = Some(g.uniform_offset);
+                    }
+                    pass.draw_indexed(
+                        g.first_index..g.first_index + g.index_count,
+                        g.vertex_offset,
+                        range,
+                    );
+                }
+
+                // 2c-ii. Exact-depth (`Equal`, `depth_write = false`) color shading pass.
+                pass.set_pipeline(&self.cutout_pipeline);
+                stats.pipeline_switches += 1;
+                for &draw_idx in &self.cutout_vis_scratch {
+                    let d = &scene_gpu.draws[draw_idx];
+                    if d.is_rearview_mirror && render_mirror_rtt {
+                        pass.set_bind_group(1, &self.mirror_renderer.tex_set_bg, &[]);
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        cur_tex_set = None;
+                    } else if cur_tex_set != Some(d.tex_set_idx) {
+                        pass.set_bind_group(
+                            1,
+                            &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
+                            &[],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        cur_tex_set = Some(d.tex_set_idx);
+                    }
+                    if cur_uniform_offset != Some(d.uniform_offset) {
+                        pass.set_bind_group(
+                            2,
+                            &scene_gpu.draw_uniform_bind_group,
+                            &[d.uniform_offset],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        cur_uniform_offset = Some(d.uniform_offset);
+                    }
+                    pass.draw_indexed(
+                        d.first_index..d.first_index + d.index_count,
+                        d.vertex_offset,
+                        0..1,
+                    );
+                    stats.main_draws_submitted += 1;
+                    stats.main_tris_submitted += u64::from(d.index_count / 3);
+                }
+                for gi in scene_gpu.inst_cutout_alpha_range.clone() {
+                    let slice_info = &self.instance_pass_slices[gi];
+                    let range = slice_info.main.clone();
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let count = range.len();
+                    let g = &scene_gpu.instanced_groups[gi];
+                    if cur_tex_set != Some(g.tex_set_idx) {
+                        pass.set_bind_group(
+                            1,
+                            &scene_gpu.tex_set_bind_groups[g.tex_set_idx],
+                            &[],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        cur_tex_set = Some(g.tex_set_idx);
+                    }
+                    if cur_uniform_offset != Some(g.uniform_offset) {
+                        pass.set_bind_group(
+                            2,
+                            &scene_gpu.draw_uniform_bind_group,
+                            &[g.uniform_offset],
+                        );
+                        stats.bind_group_switches += 1;
+                        stats.main_bind_group_switches += 1;
+                        cur_uniform_offset = Some(g.uniform_offset);
+                    }
+                    pass.draw_indexed(
+                        g.first_index..g.first_index + g.index_count,
+                        g.vertex_offset,
+                        range.clone(),
+                    );
+                    stats.main_draws_submitted += 1;
+                    stats.instanced_draws_submitted += 1;
+                    stats.instances_submitted += count;
+                    stats.main_tris_submitted += u64::from(g.index_count / 3) * count as u64;
+
+                    if g.has_transparent_pass && g.transparent_uniform_offset.is_some() {
+                        let vis_center = (slice_info.main_vis_min + slice_info.main_vis_max) * 0.5;
+                        let d2 = (vis_center - camera.eye).length_squared();
+                        self.transparent_scratch.push((
+                            TransparentItem::Instanced {
+                                group_idx: gi,
+                                range,
+                            },
+                            if d2.is_finite() { d2 } else { 0.0 },
+                        ));
+                    }
+                }
+            }
+
+            // 2d. Road skidmarks (rendered before `RenderLayer::Transparent` so glass blends over them).
+            let mut need_geom_frame_bg = false;
+            if self
+                .effects_renderer
+                .draw_skidmarks(&mut pass, &self.shadow_frame_bind_group)
+            {
+                scene_vb_bound = false;
+                cur_tex_set = None;
+                cur_uniform_offset = None;
+                need_geom_frame_bg = true;
+            }
+
+            // 2e. Back-to-front sorted `RenderLayer::Transparent` draws (car windows, ghost, decals,
+            //     and BTB instanced Pass-2 soft-alpha foliage fringes).
+            for draw_idx in scene_gpu.transparent_range.clone() {
+                let d = &scene_gpu.draws[draw_idx];
+                if let Some(want_green) = d.start_clock_lamp
+                    && (!self.start_clock_state.active
+                        || self.start_clock_state.green_light != want_green)
+                {
+                    continue;
+                }
+                if has_knocked
+                    && let Some(pid) = d.source_prop_id
+                    && self.knocked_props.contains(&pid)
+                {
+                    continue;
+                }
+                if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
+                    continue;
+                }
+                if !is_draw_light_switch_visible(
+                    car_lights,
+                    &detached_panels,
+                    headlight_damage,
+                    d,
+                ) {
+                    continue;
+                }
+                if d.transform_slot != 0
+                    && self.models[d.transform_slot as usize] == glam::Mat4::ZERO
+                {
+                    continue;
+                }
+                if d.transform_slot == 0 {
+                    if culling_enabled
+                        && !main_frustum
+                            .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
+                    {
+                        stats.main_draws_culled_frustum += 1;
+                        continue;
+                    }
+                    let need_aabb_d2 =
+                        (culling_enabled && d.max_draw_dist_sq > 0.0) || d.lod == LodClass::Near;
+                    if need_aabb_d2 {
+                        let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
+                        if culling_enabled
+                            && d.max_draw_dist_sq > 0.0
+                            && dist_sq > d.max_draw_dist_sq
+                        {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if d.lod == LodClass::Near && dist_sq >= 600.0 * 600.0 {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                    } else if d.lod == LodClass::Far
+                        && (d.bounds_center - camera.eye).length_squared() <= 550.0 * 550.0
+                    {
+                        stats.main_draws_culled_lod += 1;
+                        continue;
+                    }
+                }
+                let world_c = if d.transform_slot == 0 {
+                    d.bounds_center
+                } else {
+                    self.models[d.transform_slot as usize].transform_point3(d.bounds_center)
+                };
+                let d2 = (world_c - camera.eye).length_squared();
+                self.transparent_scratch.push((
+                    TransparentItem::Surface(draw_idx),
+                    if d2.is_finite() { d2 } else { 0.0 },
+                ));
+            }
+            if !self.transparent_scratch.is_empty() {
+                self.transparent_scratch
+                    .sort_by(|a, b| b.1.total_cmp(&a.1));
+                pass.set_pipeline(&self.transparent_pipeline);
+                stats.pipeline_switches += 1;
+                if need_geom_frame_bg {
+                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    stats.bind_group_switches += 1;
+                    stats.main_bind_group_switches += 1;
+                }
+                if !scene_vb_bound {
+                    pass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+                    pass.set_index_buffer(
+                        scene_gpu.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                }
+                for (item, _) in &self.transparent_scratch {
+                    match item {
+                        TransparentItem::Surface(draw_idx) => {
+                            let d = &scene_gpu.draws[*draw_idx];
+                            if d.is_rearview_mirror && render_mirror_rtt {
+                                pass.set_bind_group(1, &self.mirror_renderer.tex_set_bg, &[]);
+                                stats.bind_group_switches += 1;
+                                stats.main_bind_group_switches += 1;
+                                cur_tex_set = None;
+                            } else if cur_tex_set != Some(d.tex_set_idx) {
+                                pass.set_bind_group(
+                                    1,
+                                    &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
+                                    &[],
+                                );
+                                stats.bind_group_switches += 1;
+                                stats.main_bind_group_switches += 1;
+                                cur_tex_set = Some(d.tex_set_idx);
+                            }
+                            if cur_uniform_offset != Some(d.uniform_offset) {
+                                pass.set_bind_group(
+                                    2,
+                                    &scene_gpu.draw_uniform_bind_group,
+                                    &[d.uniform_offset],
+                                );
+                                stats.bind_group_switches += 1;
+                                stats.main_bind_group_switches += 1;
+                                cur_uniform_offset = Some(d.uniform_offset);
+                            }
+                            pass.draw_indexed(
+                                d.first_index..d.first_index + d.index_count,
+                                d.vertex_offset,
+                                0..1,
+                            );
+                            stats.main_draws_submitted += 1;
+                            stats.main_tris_submitted += u64::from(d.index_count / 3);
+                        }
+                        TransparentItem::Instanced { group_idx, range } => {
+                            let g = &scene_gpu.instanced_groups[*group_idx];
+                            let Some(u_off) = g.transparent_uniform_offset else {
+                                continue;
+                            };
+                            if cur_tex_set != Some(g.tex_set_idx) {
+                                pass.set_bind_group(
+                                    1,
+                                    &scene_gpu.tex_set_bind_groups[g.tex_set_idx],
+                                    &[],
+                                );
+                                stats.bind_group_switches += 1;
+                                stats.main_bind_group_switches += 1;
+                                cur_tex_set = Some(g.tex_set_idx);
+                            }
+                            if cur_uniform_offset != Some(u_off) {
+                                pass.set_bind_group(
+                                    2,
+                                    &scene_gpu.draw_uniform_bind_group,
+                                    &[u_off],
+                                );
+                                stats.bind_group_switches += 1;
+                                stats.main_bind_group_switches += 1;
+                                cur_uniform_offset = Some(u_off);
+                            }
+                            let count = range.len();
+                            pass.draw_indexed(
+                                g.first_index..g.first_index + g.index_count,
+                                g.vertex_offset,
+                                range.clone(),
+                            );
+                            stats.main_draws_submitted += 1;
+                            stats.instanced_draws_submitted += 1;
+                            stats.instances_submitted += count;
+                            stats.main_tris_submitted +=
+                                u64::from(g.index_count / 3) * count as u64;
+                        }
+                    }
+                }
+            }
+
+            // 3. Translucent wheel-spray particles, 3D precipitation (shared pipeline/BGs), and flares.
             self.effects_renderer
-                .draw_particles(&mut pass, &self.shadow_frame_bind_group);
-            self.effects_renderer
-                .draw_precipitation(&mut pass, &self.shadow_frame_bind_group);
+                .draw_particles_and_precipitation(&mut pass, &self.shadow_frame_bind_group);
             self.live_world_renderer
                 .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
         }
@@ -2851,6 +3828,558 @@ impl Renderer {
         drop(mapped);
         readback_buf.unmap();
         Ok(rgba)
+    }
+}
+
+fn is_draw_light_switch_visible(
+    car_lights: VehicleLightState,
+    detached_panels: &[DetachedPanelPose; 7],
+    headlight_damage: [f32; 2],
+    d: &GpuDraw,
+) -> bool {
+    let Some((kind, pred_on)) = d.light_switch else {
+        return true;
+    };
+    let active = if kind == CarLightKind::Headlight {
+        let front_bumper_detached =
+            detached_panels[SgcDetachablePanelKind::FrontBumper.index()].detached;
+        let side_smashed = if d.transform_slot != 0 && d.bounds_center.x > 0.08 {
+            headlight_damage[0] >= 0.99
+        } else if d.transform_slot != 0 && d.bounds_center.x < -0.08 {
+            headlight_damage[1] >= 0.99
+        } else {
+            headlight_damage[0] >= 0.99 && headlight_damage[1] >= 0.99
+        };
+        car_lights.headlights && !front_bumper_detached && !side_smashed
+    } else {
+        car_lights.is_kind_on(kind)
+    };
+    active == pred_on
+}
+
+#[inline]
+const fn draw_bucket_index(layer: RenderLayer, alpha_cutout: bool) -> u8 {
+    match (layer, alpha_cutout) {
+        (RenderLayer::Sky, false) => 0,     // sky_solid -> opaque_pipeline
+        (RenderLayer::Opaque, false) => 1,  // opaque -> opaque_pipeline
+        (RenderLayer::Cutout, false) => 2,  // cutout_solid -> double_sided_opaque_pipeline
+        (RenderLayer::Sky, true) => 3,      // sky_cutout -> cutout_pipeline
+        (RenderLayer::Cutout | RenderLayer::Opaque, true) => 4, // cutout_alpha -> cutout_pipeline
+        (RenderLayer::Transparent, _) => 5, // transparent -> transparent_pipeline
+    }
+}
+
+#[inline]
+const fn instanced_bucket_index(layer: RenderLayer, alpha_cutout: bool) -> u8 {
+    match (layer, alpha_cutout) {
+        (RenderLayer::Opaque | RenderLayer::Sky, false) => 0,
+        (RenderLayer::Cutout, false) => 1,
+        _ => 2,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scene_gpu_resources(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    supports_bc: bool,
+    tex_bgl: &wgpu::BindGroupLayout,
+    draw_bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    default_white_view: &wgpu::TextureView,
+    default_normal_view: &wgpu::TextureView,
+    default_black_view: &wgpu::TextureView,
+    scene: &SceneData,
+) -> SceneGpuResources {
+    // Upload all scene textures; reserve virtual indices for persistent default views so zero
+    // extra 1×1 fallback textures are created per scene load.
+    let mut tex_views: Vec<wgpu::TextureView> = Vec::with_capacity(scene.textures.len());
+    for asset in &scene.textures {
+        tex_views.push(upload_texture(device, queue, asset, supports_bc));
+    }
+    let scene_tex_len = tex_views.len();
+    let default_white_slot = scene_tex_len;
+    let default_normal_slot = scene_tex_len + 1;
+    let default_black_slot = scene_tex_len + 2;
+    let resolve_view = |slot: usize| -> &wgpu::TextureView {
+        if slot < scene_tex_len {
+            &tex_views[slot]
+        } else if slot == default_normal_slot {
+            default_normal_view
+        } else if slot == default_black_slot {
+            default_black_view
+        } else {
+            default_white_view
+        }
+    };
+    let clamp_scene_tex = |idx: usize| -> usize {
+        if scene_tex_len == 0 {
+            default_white_slot
+        } else {
+            idx.min(scene_tex_len - 1)
+        }
+    };
+
+    // Upload scene vertex & index buffers (provide non-empty 1-element dummy if scene is empty).
+    let dummy_v = [GpuVertex {
+        position: [0.0; 3],
+        normal: [0.0, 1.0, 0.0],
+        color: [1.0; 4],
+        uv0: [0.0; 2],
+        uv1: [0.0; 2],
+        uv2: [0.0; 2],
+        uv3: [0.0; 2],
+    }];
+    let vbytes: &[u8] = if scene.vertices.is_empty() {
+        bytemuck::cast_slice(&dummy_v)
+    } else {
+        bytemuck::cast_slice(&scene.vertices)
+    };
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("scene_vb"),
+        contents: vbytes,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+    });
+
+    let dummy_i = [0u32; 3];
+    let ibytes: &[u8] = if scene.indices.is_empty() {
+        bytemuck::cast_slice(&dummy_i)
+    } else {
+        bytemuck::cast_slice(&scene.indices)
+    };
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("scene_ib"),
+        contents: ibytes,
+        usage: wgpu::BufferUsages::INDEX,
+    });
+
+    let align = device.limits().min_uniform_buffer_offset_alignment.max(256) as usize;
+    let draw_stride = align.max(DRAW_UNIFORM_SIZE.next_multiple_of(align));
+    let mut uniform_blob: Vec<u8> = Vec::with_capacity(draw_stride * 64);
+    let mut uniform_dedup: HashMap<[u8; DRAW_UNIFORM_SIZE], u32> = HashMap::new();
+    let mut intern_uniform = |u: &DrawUniform| -> u32 {
+        let mut key = [0u8; DRAW_UNIFORM_SIZE];
+        key.copy_from_slice(bytemuck::bytes_of(u));
+        *uniform_dedup.entry(key).or_insert_with(|| {
+            let off = uniform_blob.len();
+            uniform_blob.resize(off + draw_stride, 0u8);
+            uniform_blob[off..off + DRAW_UNIFORM_SIZE].copy_from_slice(&key);
+            off as u32
+        })
+    };
+
+    // Reserve shared opaque shadow-pass uniforms (slot 0 non-instanced & instanced).
+    let static_shadow_uniform_offset = intern_uniform(&DrawUniform {
+        base_color: [1.0; 4],
+        flags: [0.0; 4],
+        extra: [0.0; 4],
+        spec_color: [0.0; 4],
+        inst_flags: [0.0; 4],
+    });
+    let instanced_shadow_uniform_offset = intern_uniform(&DrawUniform {
+        base_color: [1.0; 4],
+        flags: [0.0; 4],
+        extra: [0.0; 4],
+        spec_color: [0.0; 4],
+        inst_flags: [1.0, 0.0, 0.0, 0.0],
+    });
+
+    let mut tex_set_cache: BTreeMap<(usize, usize, usize, usize), usize> = BTreeMap::new();
+    let mut tex_set_bind_groups: Vec<wgpu::BindGroup> = Vec::new();
+    let mut intern_tex_set = |t0: usize, t1: usize, t2: usize, t3: usize| -> usize {
+        *tex_set_cache.entry((t0, t1, t2, t3)).or_insert_with(|| {
+            let idx = tex_set_bind_groups.len();
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tex_set_bg"),
+                layout: tex_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(resolve_view(t0)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(resolve_view(t1)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(resolve_view(t2)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(resolve_view(t3)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            });
+            tex_set_bind_groups.push(bg);
+            idx
+        })
+    };
+
+    // Build non-empty static/dynamic draws with resolved `tex_set_idx` & deduplicated `DrawUniform`,
+    // then sort ONCE into 6 contiguous slices minimizing pipeline + bind-group switches!
+    struct PendingDraw {
+        bucket: u8,
+        anim_char_idx: Option<usize>,
+        gpu: GpuDraw,
+    }
+    let mut pending_draws: Vec<PendingDraw> = Vec::with_capacity(scene.draws.len());
+    for d in &scene.draws {
+        if d.index_count == 0 {
+            continue;
+        }
+        let t0 = clamp_scene_tex(d.tex0);
+        let t1 = clamp_scene_tex(d.tex1.unwrap_or(0));
+        let t2 = match d.tex2 {
+            Some(idx) => clamp_scene_tex(idx),
+            None if d.btb_shader_mode == BtbShaderMode::MultiplyAdd => clamp_scene_tex(0),
+            None => default_normal_slot,
+        };
+        let t3 = match d.tex3 {
+            Some(idx) => clamp_scene_tex(idx),
+            None if d.btb_shader_mode == BtbShaderMode::MultiplyAdd => default_black_slot,
+            None => clamp_scene_tex(0),
+        };
+        let set_idx = intern_tex_set(t0, t1, t2, t3);
+
+        let second_tex_flag = if !d.has_second_tex {
+            0.0
+        } else if d.vert_lerp_blend {
+            2.0
+        } else {
+            1.0
+        };
+        let u = DrawUniform {
+            base_color: d.base_color,
+            flags: [
+                second_tex_flag,
+                if d.alpha_cutout { 1.0 } else { 0.0 },
+                d.alpha_ref,
+                if d.lit { 1.0 } else { 0.0 },
+            ],
+            extra: [
+                if d.is_rearview_mirror {
+                    2.0
+                } else if d.is_sky {
+                    1.0
+                } else {
+                    0.0
+                },
+                d.shininess,
+                d.transform_slot as f32,
+                d.btb_shader_mode as u32 as f32,
+            ],
+            spec_color: [
+                d.specular_color[0],
+                d.specular_color[1],
+                d.specular_color[2],
+                d.emissive_boost,
+            ],
+            inst_flags: [0.0; 4],
+        };
+        let uniform_offset = intern_uniform(&u);
+
+        let (bounds_min, bounds_max) = scene.resolve_draw_bounds(d);
+        let (bounds_center, bounds_half) = if bounds_min.is_finite() && bounds_max.is_finite() {
+            let lo = bounds_min.min(bounds_max);
+            let hi = bounds_min.max(bounds_max);
+            ((lo + hi) * 0.5, (hi - lo) * 0.5)
+        } else {
+            (d.bounds_center, glam::Vec3::ONE)
+        };
+        let max_draw_dist_sq = if d.max_draw_dist.is_finite() && d.max_draw_dist > 0.0 {
+            d.max_draw_dist * d.max_draw_dist
+        } else {
+            0.0
+        };
+        let bucket = draw_bucket_index(d.layer, d.alpha_cutout);
+        pending_draws.push(PendingDraw {
+            bucket,
+            anim_char_idx: d.animated_char_idx,
+            gpu: GpuDraw {
+                layer: d.layer,
+                lod: d.lod,
+                bounds_center,
+                bounds_half,
+                bounds_min,
+                bounds_max,
+                max_draw_dist_sq,
+                vertex_offset: d.vertex_offset as i32,
+                first_index: d.first_index,
+                index_count: d.index_count,
+                tex_set_idx: set_idx,
+                uniform_offset,
+                transform_slot: d.transform_slot,
+                light_switch: d.light_switch,
+                crew_role: d.crew_role,
+                is_rearview_mirror: d.is_rearview_mirror,
+                is_player_car: d.is_player_car,
+                start_clock_lamp: d.start_clock_lamp,
+                source_prop_id: d.source_prop_id,
+            },
+        });
+    }
+    pending_draws.sort_by_key(|p| {
+        (
+            p.bucket,
+            p.gpu.tex_set_idx,
+            p.gpu.uniform_offset,
+            p.gpu.vertex_offset,
+            p.gpu.first_index,
+        )
+    });
+
+    let mut bucket_counts = [0usize; 6];
+    for p in &pending_draws {
+        bucket_counts[p.bucket as usize] += 1;
+    }
+    let b0 = 0..bucket_counts[0];
+    let b1 = b0.end..b0.end + bucket_counts[1];
+    let b2 = b1.end..b1.end + bucket_counts[2];
+    let b3 = b2.end..b2.end + bucket_counts[3];
+    let b4 = b3.end..b3.end + bucket_counts[4];
+    let b5 = b4.end..b4.end + bucket_counts[5];
+
+    let mut char_draw_indices: Vec<Vec<usize>> = vec![Vec::new(); scene.animated_characters.len()];
+    let mut gpu_draws: Vec<GpuDraw> = Vec::with_capacity(pending_draws.len());
+    let mut has_3d_mirror_mesh = false;
+    for (draw_idx, p) in pending_draws.into_iter().enumerate() {
+        if let Some(ci) = p.anim_char_idx
+            && ci < char_draw_indices.len()
+        {
+            char_draw_indices[ci].push(draw_idx);
+        }
+        has_3d_mirror_mesh |= p.gpu.is_rearview_mirror;
+        gpu_draws.push(p.gpu);
+    }
+
+    // Build & spatially chunk instanced static groups, sorted into `(opaque, cutout_solid, cutout_alpha)`.
+    struct PendingInstGroup {
+        bucket: u8,
+        gpu: GpuInstancedGroup,
+    }
+    let mut pending_inst: Vec<PendingInstGroup> = Vec::with_capacity(scene.instanced_groups.len());
+    let mut inst_logical_draws = 0usize;
+    for g in &scene.instanced_groups {
+        if g.index_count == 0 || g.instances.is_empty() {
+            continue;
+        }
+        let t0 = clamp_scene_tex(g.tex0);
+        let t1 = clamp_scene_tex(g.tex1.unwrap_or(0));
+        let t2 = match g.tex2 {
+            Some(idx) => clamp_scene_tex(idx),
+            None if g.btb_shader_mode == BtbShaderMode::MultiplyAdd => clamp_scene_tex(0),
+            None => default_normal_slot,
+        };
+        let t3 = match g.tex3 {
+            Some(idx) => clamp_scene_tex(idx),
+            None if g.btb_shader_mode == BtbShaderMode::MultiplyAdd => default_black_slot,
+            None => clamp_scene_tex(0),
+        };
+        let set_idx = intern_tex_set(t0, t1, t2, t3);
+
+        let second_tex_flag = if !g.has_second_tex {
+            0.0
+        } else if g.vert_lerp_blend {
+            2.0
+        } else {
+            1.0
+        };
+        let inst_flags = [
+            1.0,
+            if g.btb_up_normal { 1.0 } else { 0.0 },
+            if g.btb_vertex_shade { 1.0 } else { 0.0 },
+            0.0,
+        ];
+        let u = DrawUniform {
+            base_color: g.base_color,
+            flags: [
+                second_tex_flag,
+                if g.alpha_cutout { 1.0 } else { 0.0 },
+                g.alpha_ref,
+                if g.lit { 1.0 } else { 0.0 },
+            ],
+            extra: [0.0, g.shininess, 0.0, g.btb_shader_mode as u32 as f32],
+            spec_color: [
+                g.specular_color[0],
+                g.specular_color[1],
+                g.specular_color[2],
+                0.0,
+            ],
+            inst_flags,
+        };
+        let uniform_offset = intern_uniform(&u);
+        let transparent_uniform_offset = if g.has_transparent_pass {
+            let tu = DrawUniform {
+                flags: [second_tex_flag, 0.0, 0.0, if g.lit { 1.0 } else { 0.0 }],
+                ..u
+            };
+            Some(intern_uniform(&tu))
+        } else {
+            None
+        };
+
+        let mut instances: Vec<GpuCulledInstance> = g
+            .instances
+            .iter()
+            .map(|inst| {
+                let lo = inst.bounds_min.min(inst.bounds_max);
+                let hi = inst.bounds_min.max(inst.bounds_max);
+                let max_draw_dist_sq =
+                    if inst.max_draw_dist.is_finite() && inst.max_draw_dist > 0.0 {
+                        inst.max_draw_dist * inst.max_draw_dist
+                    } else {
+                        0.0
+                    };
+                GpuCulledInstance {
+                    gpu: inst.gpu,
+                    bounds_center: (lo + hi) * 0.5,
+                    bounds_half: (hi - lo) * 0.5,
+                    bounds_min: lo,
+                    bounds_max: hi,
+                    max_draw_dist_sq,
+                    lod: inst.lod,
+                }
+            })
+            .collect();
+        // Sort instances into 160m spatial cells so 64-instance chunks stay tightly bounded.
+        instances.sort_by_key(|i| {
+            let cx = (i.bounds_center.x / 160.0).floor() as i32;
+            let cz = (i.bounds_center.z / 160.0).floor() as i32;
+            (cx, cz)
+        });
+
+        let mut chunks: Vec<GpuInstanceChunk> =
+            Vec::with_capacity(instances.len().div_ceil(INSTANCE_CHUNK_SIZE));
+        for first_inst in (0..instances.len()).step_by(INSTANCE_CHUNK_SIZE) {
+            let end_inst = (first_inst + INSTANCE_CHUNK_SIZE).min(instances.len());
+            let mut cmin = glam::Vec3::splat(f32::INFINITY);
+            let mut cmax = glam::Vec3::splat(f32::NEG_INFINITY);
+            let mut max_d2 = 0.0f32;
+            let mut has_unlimited = false;
+            let mut has_non_far = false;
+            let mut has_always_lod = false;
+            for inst in &instances[first_inst..end_inst] {
+                cmin = cmin.min(inst.bounds_min);
+                cmax = cmax.max(inst.bounds_max);
+                if inst.max_draw_dist_sq == 0.0 {
+                    has_unlimited = true;
+                } else {
+                    max_d2 = max_d2.max(inst.max_draw_dist_sq);
+                }
+                if inst.lod != LodClass::Far {
+                    has_non_far = true;
+                }
+                if inst.lod == LodClass::Always {
+                    has_always_lod = true;
+                }
+            }
+            chunks.push(GpuInstanceChunk {
+                bounds_center: (cmin + cmax) * 0.5,
+                bounds_half: (cmax - cmin) * 0.5,
+                bounds_min: cmin,
+                bounds_max: cmax,
+                max_draw_dist_sq: if has_unlimited { 0.0 } else { max_d2 },
+                has_non_far,
+                has_always_lod,
+                first_inst,
+                inst_count: end_inst - first_inst,
+            });
+        }
+
+        inst_logical_draws += 1 + usize::from(g.has_transparent_pass);
+        let bucket = instanced_bucket_index(g.layer, g.alpha_cutout);
+        pending_inst.push(PendingInstGroup {
+            bucket,
+            gpu: GpuInstancedGroup {
+                vertex_offset: g.vertex_offset as i32,
+                first_index: g.first_index,
+                index_count: g.index_count,
+                tex_set_idx: set_idx,
+                uniform_offset,
+                transparent_uniform_offset,
+                alpha_cutout: g.alpha_cutout,
+                has_transparent_pass: g.has_transparent_pass,
+                instances,
+                chunks,
+            },
+        });
+    }
+    pending_inst.sort_by_key(|p| {
+        (
+            p.bucket,
+            p.gpu.tex_set_idx,
+            p.gpu.uniform_offset,
+            p.gpu.vertex_offset,
+            p.gpu.first_index,
+        )
+    });
+    let mut ibucket_counts = [0usize; 3];
+    for p in &pending_inst {
+        ibucket_counts[p.bucket as usize] += 1;
+    }
+    let ib0 = 0..ibucket_counts[0];
+    let ib1 = ib0.end..ib0.end + ibucket_counts[1];
+    let ib2 = ib1.end..ib1.end + ibucket_counts[2];
+    let instanced_groups: Vec<GpuInstancedGroup> = pending_inst.into_iter().map(|p| p.gpu).collect();
+
+    // Ensure a pure white `(white, white, default_normal, white)` texture set exists for dynamic
+    // prop boxes and `shadow_opaque_pipeline`.
+    let white_slot = clamp_scene_tex(0);
+    let white_tex_set_idx = intern_tex_set(white_slot, white_slot, default_normal_slot, white_slot);
+    let unique_tex_sets = tex_set_bind_groups.len();
+    let unique_draw_uniforms = uniform_dedup.len();
+
+    let draw_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("draw_uniform_buf"),
+        contents: &uniform_blob,
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let draw_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("draw_uniform_bg"),
+        layout: draw_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &draw_uniform_buffer,
+                offset: 0,
+                size: wgpu::BufferSize::new(DRAW_UNIFORM_SIZE as u64),
+            }),
+        }],
+    });
+
+    let total_logical_draws = gpu_draws.len() + inst_logical_draws;
+    let headlight_anchors = HeadlightAnchors::from_flares(&scene.car_light_flares);
+
+    SceneGpuResources {
+        vertex_buffer,
+        index_buffer,
+        draw_uniform_bind_group,
+        static_shadow_uniform_offset,
+        instanced_shadow_uniform_offset,
+        tex_set_bind_groups,
+        white_tex_set_idx,
+        unique_tex_sets,
+        unique_draw_uniforms,
+        total_logical_draws,
+        draws: gpu_draws,
+        sky_solid_range: b0,
+        opaque_range: b1,
+        cutout_solid_range: b2,
+        sky_cutout_range: b3,
+        cutout_alpha_range: b4,
+        transparent_range: b5,
+        instanced_groups,
+        inst_opaque_range: ib0,
+        inst_cutout_solid_range: ib1,
+        inst_cutout_alpha_range: ib2,
+        char_draw_indices,
+        headlight_anchors,
+        has_3d_mirror_mesh,
     }
 }
 
