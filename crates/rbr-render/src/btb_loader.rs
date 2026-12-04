@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{Mat4, Vec3};
 use rbr_formats::btb::{BtbStage, BtbZipBundle, basename_lower};
@@ -62,9 +63,27 @@ impl BatchAccum {
 
 /// Loads a BTB/RX stage directory into a [`SceneData`] ready for [`crate::Renderer`].
 pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
+    load_btb_stage_with_progress(stage_dir, &mut |_, _| {}, None)
+}
+
+/// Loads a BTB/RX stage directory while reporting monotonic `0.0..=1.0` progress and checking
+/// optional cooperative cancellation via `cancel`.
+pub fn load_btb_stage_with_progress(
+    stage_dir: &Path,
+    progress: &mut dyn FnMut(f32, &str),
+    cancel: Option<&AtomicBool>,
+) -> Result<SceneData> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(crate::RenderError::Cancelled);
+    }
+    progress(0.05, "OPENING BTB STAGE ARCHIVES");
     let btb = BtbStage::load_metadata(stage_dir)?;
     let mut objs_zip = btb.open_objects_archive()?;
     let mut tex_zip = btb.open_textures_archive()?;
+    if is_cancelled() {
+        return Err(crate::RenderError::Cancelled);
+    }
 
     let mut scene = SceneData::new();
     let sun_to_dir = Vec3::from(btb.sun_dir).normalize_or(Vec3::new(0.55, 0.72, 0.42));
@@ -128,7 +147,16 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
     // `StageCollision::load_btb_stage` (`rbr_rx.dll!0x1001dee0`).
     let mut next_prop_id = 1u32;
 
-    for obj in &btb.objects {
+    let total_objs = btb.objects.len();
+    for (obj_i, obj) in btb.objects.iter().enumerate() {
+        if obj_i % 4 == 0 && is_cancelled() {
+            return Err(crate::RenderError::Cancelled);
+        }
+        if total_objs > 0 && (obj_i % 4 == 0 || obj_i + 1 == total_objs) {
+            let frac = 0.12 + 0.76 * ((obj_i + 1) as f32 / total_objs as f32);
+            let msg = format!("LOADING BTB OBJECTS ({}/{})", obj_i + 1, total_objs);
+            progress(frac, &msg);
+        }
         let mut loaded_xforms: Option<Vec<[f32; 16]>> = None;
         let prop_id_base = if obj.collision_model == 1 || obj.collision_model == 2 {
             let has_col_bounds = if obj.col_box.is_some() {
@@ -445,6 +473,10 @@ pub fn load_btb_stage(stage_dir: &Path) -> Result<SceneData> {
         }
     }
 
+    if is_cancelled() {
+        return Err(crate::RenderError::Cancelled);
+    }
+    progress(0.92, "FLUSHING BTB STAGE BATCHES");
     // Flush batched geometry into `SceneData`.
     for batch in batches.into_values() {
         if batch.indices.is_empty() {

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{Mat3, Mat4, Vec3};
 use rbr_formats::dds::DdsImage;
@@ -61,10 +62,30 @@ pub fn load_car_into_scene(
     opts: &CarLoadOptions,
     scene: &mut SceneData,
 ) -> Result<()> {
+    load_car_into_scene_with_progress(game_root, opts, scene, &mut |_, _| {}, None)
+}
+
+/// Loads a car `.sgc` model + textures while reporting monotonic `0.0..=1.0` progress and checking
+/// optional cooperative cancellation via `cancel`.
+pub fn load_car_into_scene_with_progress(
+    game_root: &Path,
+    opts: &CarLoadOptions,
+    scene: &mut SceneData,
+    progress: &mut dyn FnMut(f32, &str),
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return Err(RenderError::Cancelled);
+    }
+    progress(0.08, "PARSING CAR MODEL");
     let sgc_path = resolve_car_sgc(game_root, &opts.sgc_path)?;
     let car_dir = sgc_path.parent().unwrap_or(game_root);
     let sgc_bytes = fs::read(&sgc_path)?;
     let car_scene = SgcScene::parse(&sgc_bytes)?;
+    if is_cancelled() {
+        return Err(RenderError::Cancelled);
+    }
     let mesh_nodes = car_scene.compute_mesh_node_matrices();
     let mesh_worlds = car_scene.compute_mesh_world_matrices();
 
@@ -125,11 +146,24 @@ pub fn load_car_into_scene(
         if let Some(sh) = shaders_ini.as_ref() {
             merge_shaders_ini_materials(sh, &mut mat_specs);
         }
+        let total_mats = mat_specs.len();
         let mut loaded_tex_cache: BTreeMap<String, usize> = BTreeMap::new();
-        for (key, spec) in &mat_specs {
+        for (mat_i, (key, spec)) in mat_specs.iter().enumerate() {
+            if mat_i % 4 == 0 && is_cancelled() {
+                return Err(RenderError::Cancelled);
+            }
             let resolved = resolve_material_spec(spec, &tex_index, &mut loaded_tex_cache, scene);
             mat_map.insert(key.clone(), resolved);
+            if total_mats > 0 && (mat_i % 4 == 0 || mat_i + 1 == total_mats) {
+                let frac = 0.22 + 0.58 * ((mat_i + 1) as f32 / total_mats as f32);
+                let msg = format!("LOADING CAR TEXTURES ({}/{})", mat_i + 1, total_mats);
+                progress(frac, &msg);
+            }
         }
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        progress(0.85, "BUILDING CAR MESHES & CREW");
     }
 
     // Compute minimum Y of the active tarmac/gravel/snow wheels (or all exterior meshes)
