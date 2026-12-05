@@ -951,10 +951,12 @@ impl CarSetupDoc {
         Self::from_lsp(&doc, &format!("d_{surface}"))
     }
 
-    /// Loads a `.lsp` car setup file from disk.
+    /// Loads a `.lsp` car setup file from disk (automatically decrypting retail `CFileEncryptor`
+    /// encrypted vanilla setup slots that do not start with plaintext `"(("`, `RF-11`).
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path)?;
-        let doc = LspDocument::parse_bytes(&bytes)?;
+        let raw = fs::read(path)?;
+        let decoded = crate::profile::decrypt_lsp_if_encrypted(&raw);
+        let doc = LspDocument::parse_bytes(&decoded)?;
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())

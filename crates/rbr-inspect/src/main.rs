@@ -215,7 +215,8 @@ fn inspect_bytes(
             Ok(out)
         }
         "lsp" => {
-            let doc = LspDocument::parse_bytes(bytes)?;
+            let decoded = rbr_formats::profile::decrypt_lsp_if_encrypted(bytes);
+            let doc = LspDocument::parse_bytes(&decoded)?;
             let defs = doc.def_entries();
             Ok(format!(
                 "{label}: LSP ({} nodes, {} DefManager entries)\n",
@@ -543,20 +544,28 @@ fn inspect_bytes(
             ))
         }
         "rbr" => {
-            let stem = Path::new(filename)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown");
-            let raw_name = stem
-                .strip_prefix("pf")
-                .or_else(|| stem.strip_prefix("PF"))
-                .unwrap_or(stem);
-            let prof = DriverProfile::new(raw_name);
+            let parsed = rbr_formats::profile::BinaryRbrProfile::parse(bytes)?;
+            let entry_name = parsed
+                .active_entry()
+                .map_or("<empty>", |e| e.name.as_str());
+            let unlocked = parsed.active_entry().map_or(0, |e| {
+                e.unlocked_mask.iter().filter(|&&b| b != 0).count()
+            });
+            let medals = parsed.active_entry().map_or(0, |e| {
+                e.school_medals.iter().filter(|&&m| m > 0).count()
+            });
+            let mull = DriverProfile::from_rbr_bytes(bytes)
+                .is_some_and(|p| p.mulligatawny_unlocked);
             Ok(format!(
-                "{label}: RBR profile save '{}' ({} bytes, mulligatawny={})\n",
-                prof.name,
+                "{label}: RBR profile save v{} '{}' ({} bytes, {} slot(s), unlocked={}/100, medals={}/17, season={}, mulligatawny={})\n",
+                parsed.version,
+                entry_name,
                 bytes.len(),
-                prof.mulligatawny_unlocked
+                parsed.entries.len(),
+                unlocked,
+                medals,
+                parsed.has_season,
+                mull
             ))
         }
         "" => Err(format!("unsupported file (no extension) for {label}").into()),
@@ -785,8 +794,23 @@ mod tests {
         assert!(ini_out.contains("INI (1 sections)"));
         let lsp_out = inspect_bytes("test.lsp", "test.lsp", b"((\"Root\" (\"Val\" 1)))").unwrap();
         assert!(lsp_out.contains("LSP"));
-        let rbr_out = inspect_bytes("pfMULLIGATAWNY.rbr", "pfMULLIGATAWNY.rbr", &[0u8; 64]).unwrap();
-        assert!(rbr_out.contains("mulligatawny=true"));
+        assert!(
+            inspect_bytes("pfMULLIGATAWNY.rbr", "pfMULLIGATAWNY.rbr", &[0u8; 64]).is_err(),
+            "truncated .rbr must fail real binary parsing (RF-11)"
+        );
+        let mut rbr_plain = vec![0u8; rbr_formats::profile::BINARY_RBR_PROFILE_SIZE];
+        rbr_plain[4..8].copy_from_slice(&rbr_formats::profile::BINARY_RBR_PROFILE_VERSION.to_le_bytes());
+        rbr_plain[420..424].copy_from_slice(b"FORP");
+        rbr_plain[424..428].copy_from_slice(&1u32.to_le_bytes());
+        rbr_plain[432..444].copy_from_slice(b"MULLIGATAWNY");
+        rbr_plain[1340..1344].copy_from_slice(&100u32.to_le_bytes());
+        rbr_plain[1344..1444].fill(1);
+        rbr_plain[1444..1448].copy_from_slice(b"FORP");
+        let crc = rbr_formats::profile::rbr_save_checksum(&rbr_plain[4..]);
+        rbr_plain[0..4].copy_from_slice(&crc.to_le_bytes());
+        rbr_formats::profile::encrypt_rbr_save_bytes(&mut rbr_plain);
+        let rbr_out = inspect_bytes("pfMULLIGATAWNY.rbr", "pfMULLIGATAWNY.rbr", &rbr_plain).unwrap();
+        assert!(rbr_out.contains("mulligatawny=true") && rbr_out.contains("unlocked=100/100"));
         let err_no_ext = inspect_bytes("README", "README", b"hello").unwrap_err().to_string();
         assert!(err_no_ext.contains("no extension") && !err_no_ext.contains("'.'"));
 

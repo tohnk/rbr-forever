@@ -2641,11 +2641,16 @@ pub fn step_powertrain(
     // 8. VCU Active Differential lock map evaluation (`RBR!0x005376e0` + `NGP!0x10048e00`):
     //    - Left-foot braking switches to `LFCenterDiff*` only when `LeftFootBrakeThreshold > 0`
     //      and BOTH throttle and brake strictly exceed it.
-    //    - Active lock output fades linearly from `0.0` at `<= 1.0 m/s` to full at `>= 2.0 m/s`
-    //      so parked/crawling cars never bind while steering.
+    //    - Exact `rbr_sse:0x005045ba..0x005045f4` (`CDrive::SetDiffLock`, `RP-17`): each active
+    //      diff channel fades linearly over its own axle angular speed `|omega|` in `1.0..2.0 rad/s`.
     let lft = cfg.drive.left_foot_brake_threshold;
     let left_foot_braking = lft > 0.0 && throttle > lft && brake > lft;
-    let active_speed_gate = (car_speed_mps.abs() - 1.0).clamp(0.0, 1.0);
+    let front_axle_omega = 0.5 * (wheel_omega[0] + wheel_omega[1]);
+    let rear_axle_omega = 0.5 * (wheel_omega[2] + wheel_omega[3]);
+    let center_axle_omega = 0.5 * (front_axle_omega + rear_axle_omega);
+    let front_active_gate = (front_axle_omega.abs() - 1.0).clamp(0.0, 1.0);
+    let rear_active_gate = (rear_axle_omega.abs() - 1.0).clamp(0.0, 1.0);
+    let center_active_gate = (center_axle_omega.abs() - 1.0).clamp(0.0, 1.0);
     let center_active_lock_nm = if cfg.drive.center_diff.kind == DiffType::Active {
         let map = if left_foot_braking {
             cfg.drive
@@ -2657,7 +2662,7 @@ pub fn step_powertrain(
             &cfg.drive.center_diff.active_map
         };
         map.evaluate(throttle, brake, car_speed_mps)
-            * active_speed_gate
+            * center_active_gate
             * cfg.drive.center_diff.preload_torque
     } else {
         0.0
@@ -2667,7 +2672,7 @@ pub fn step_powertrain(
             .front_diff
             .active_map
             .evaluate(throttle, brake, car_speed_mps)
-            * active_speed_gate
+            * front_active_gate
             * cfg.drive.front_diff.preload_torque
     } else {
         0.0
@@ -2677,7 +2682,7 @@ pub fn step_powertrain(
             .rear_diff
             .active_map
             .evaluate(throttle, brake, car_speed_mps)
-            * active_speed_gate
+            * rear_active_gate
             * cfg.drive.rear_diff.preload_torque
     } else {
         0.0
@@ -3310,5 +3315,79 @@ mod rpl_damage_snapshot_tests {
         );
         assert!(st_rev.gear_grind_intensity > 0.5);
         assert!(dmg_rev.gearbox_health < 1.0);
+    }
+
+    #[test]
+    fn heldout_rerbr_wave6_low_vcu_axle_omega_gate_rp17() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "VcuGateTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.drive.drivetrain = DrivetrainType::Awd;
+        cfg.drive.center_diff.kind = DiffType::Active;
+        cfg.drive.center_diff.preload_torque = 1_000.0;
+        cfg.drive.center_diff.active_map = crate::car_config::ActiveDiffMap {
+            throttle_lock: [1.0; 11],
+            brake_lock: [0.0; 11],
+            speed_knots_mps: [0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0],
+            speed_lock: [1.0; 11],
+            lock_min: 0.0,
+            lock_max: 1.0,
+        };
+        cfg.drive.front_diff.kind = DiffType::Open;
+        cfg.drive.rear_diff.kind = DiffType::Open;
+        cfg.drive.front_diff.preload_torque = 0.0;
+        cfg.drive.rear_diff.preload_torque = 0.0;
+
+        // 1. Slow car (`0.4 m/s < 1.0`) with spinning axles (`omega = 4.0 rad/s > 2.0`) and F/R delta:
+        //    axle-omega gate is 1.0 -> center active diff transfers locking torque between axles!
+        let mut st_spin = PowertrainState::new(&cfg);
+        st_spin.current_gear = 1;
+        st_spin.target_gear = 1;
+        st_spin.gear_engaged = true;
+        let out_spin = step_powertrain(
+            &cfg,
+            &mut st_spin,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                wheel_omega: [5.0, 5.0, 3.0, 3.0],
+                car_speed_mps: 0.4,
+                throttle: 0.8,
+                clutch: 1.0,
+                dt: 1.0 / 720.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        // 2. Fast car (`10.0 m/s`) with locked wheels (`omega = 0.0 rad/s`) and tiny diff delta:
+        //    axle-omega gate is 0.0 -> zero active diff lock!
+        let mut st_lock = PowertrainState::new(&cfg);
+        st_lock.current_gear = 1;
+        st_lock.target_gear = 1;
+        st_lock.gear_engaged = true;
+        let out_lock = step_powertrain(
+            &cfg,
+            &mut st_lock,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                wheel_omega: [0.4, 0.4, -0.4, -0.4],
+                car_speed_mps: 10.0,
+                throttle: 0.8,
+                clutch: 1.0,
+                dt: 1.0 / 720.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        let lock_transfer_spin = (out_spin.wheel_drive_torque[2] - out_spin.wheel_drive_torque[0]).abs();
+        let lock_transfer_zero = (out_lock.wheel_drive_torque[2] - out_lock.wheel_drive_torque[0]).abs();
+        assert!(
+            lock_transfer_spin > 200.0 && lock_transfer_zero < 1e-3,
+            "RP-17: VCU active diff gate must use axle |omega| (1..2 rad/s), not car_speed_mps: spin_xfer={lock_transfer_spin:.1}, locked_xfer={lock_transfer_zero:.3}"
+        );
     }
 }

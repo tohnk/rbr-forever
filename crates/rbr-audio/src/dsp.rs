@@ -2335,12 +2335,13 @@ impl ProceduralRainSynth {
         let drop = self.drop_phase.sin() * self.drop_env;
 
         let raw = self.exterior_hp * 0.45 + drop * 0.55;
-        // 3. Authentic `RBR!0x004d17e0` 300 Hz interior cabin roof muffling blend.
+        // 3. Authentic `RBR!0x004d1a34..0x004d1ab7` (`E30Rain::Vf08`, `RA-13`):
+        //    gain `1.0` with 300 Hz LP inside vs gain `2.0` unfiltered outside.
         let filtered = self.cabin_lp.process(raw);
         let out = if interior_view {
-            (filtered * 1.15 + raw * 0.14) * self.smooth_gain * 0.48
+            filtered * self.smooth_gain * 0.36
         } else {
-            raw * self.smooth_gain * 0.44
+            raw * self.smooth_gain * 0.72
         };
         if out.is_finite() { out } else { 0.0 }
     }

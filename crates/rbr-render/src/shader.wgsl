@@ -550,7 +550,19 @@ fn shade_surface(
     let sun_vis_wet = shadow_vis * max(1.0 - frame.fog_params.z * 0.75, 0.14) * day_scale;
     var lit_rgb: vec3<f32>;
 
-    if (draw.flags.w > 0.5) {
+    let slot_idx = u32(draw.extra.z + 0.5);
+    if (slot_idx >= 6u && slot_idx <= 10u) {
+        // Retail `CShaderGhostCar::SetObject` (`HedgeHog3D.dll!0x1007f000`, `RR-14`):
+        // flat `Cars/GhostCarSettings.ini` Ambient tint + `alpha = min(dist^2 / FadeDistance, MaxOpacity)`.
+        let ghost_origin = frame.models[6][3].xyz;
+        let ghost_delta = ghost_origin - frame.eye_pos.xyz;
+        let ghost_dist_sq = dot(ghost_delta, ghost_delta);
+        let fade_dist = max(draw.spec_color.r, 1.0);
+        let max_opacity = clamp(draw.base_color.a, 0.0, 1.0);
+        alpha = min(ghost_dist_sq / fade_dist, max_opacity);
+        lit_rgb = pow(clamp(draw.base_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2))
+            * max(day_scale, 0.18);
+    } else if (draw.flags.w > 0.5) {
         // Lit car / character / dynamic prop surface: neutral hemisphere ambient + directional sun
         // + material-tiered Schlick Fresnel environment clearcoat (`HedgeHog3D.dll` paint/glass/matte)
         // + progressive retail mud, per-vertex scrape, and 3D cracked glass (`CarPaint1.pso`, `0x10017f50`).
@@ -828,12 +840,19 @@ fn sample_car_glass_cracks(uv1: vec2<f32>, uv2: vec2<f32>, wear_flags: u32) -> v
     } else if (slot == 1u || slot == 2u) {
         crack_lvl = frame.car_window_cracks.w;
     }
-    let c0 = textureSample(tex1, tex_sampler, clamp(uv1, vec2<f32>(0.0), vec2<f32>(1.0)));
-    let c1 = textureSample(tex1, tex_sampler, clamp(uv2, vec2<f32>(0.0), vec2<f32>(1.0)));
-    let in0 = uv1.x >= 0.0 && uv1.x <= 1.0 && uv1.y >= 0.0 && uv1.y <= 1.0;
-    let in1 = uv2.x >= 0.0 && uv2.x <= 1.0 && uv2.y >= 0.0 && uv2.y <= 1.0;
+    // Retail `HedgeHog3D.dll!0x100165d0..0x10016850` half-split UV clamping (`RR-15`):
+    // `WS_Broken.dds` packs two distinct cracks in `u in [0.0, 0.5]` (base `0.375`) and
+    // `u in [0.5, 1.0]` (base `0.625`); clamping each half prevents cross-seam bleed.
+    let is_front_or_rear = (slot == 0u || slot == 5u);
+    let side_right_half = !is_front_or_rear && ((slot & 1u) == 0u);
+    let u0_min = select(0.0, 0.5, side_right_half);
+    let u0_max = select(0.5, 1.0, side_right_half);
+    let c0 = textureSample(tex1, tex_sampler, clamp(uv1, vec2<f32>(u0_min, 0.0), vec2<f32>(u0_max, 1.0)));
+    let c1 = textureSample(tex1, tex_sampler, clamp(uv2, vec2<f32>(0.5, 0.0), vec2<f32>(1.0, 1.0)));
+    let in0 = uv1.x >= u0_min && uv1.x <= u0_max && uv1.y >= 0.0 && uv1.y <= 1.0;
+    let in1 = uv2.x >= 0.5 && uv2.x <= 1.0 && uv2.y >= 0.0 && uv2.y <= 1.0;
     let w0 = select(0.0, smoothstep(0.18, 0.65, crack_lvl), in0);
-    let w1 = select(0.0, smoothstep(0.52, 0.95, crack_lvl), in1 && (slot == 0u || slot == 5u));
+    let w1 = select(0.0, smoothstep(0.52, 0.95, crack_lvl), in1 && is_front_or_rear);
     let a0 = clamp(c0.a * w0 * 0.92, 0.0, 0.92);
     let a1 = clamp(c1.a * w1 * 0.92, 0.0, 0.92);
     let a = max(a0, a1);

@@ -556,6 +556,53 @@ pub fn parse_car_shader_settings(doc: &IniDoc) -> CarShaderSettings {
     CarShaderSettings { materials }
 }
 
+/// Retail `Cars/GhostCarSettings.ini` `[Settings]` parameters (`HedgeHog3D.dll!0x1007ecb0`, `RR-14`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GhostCarSettings {
+    /// Flat ghost ambient RGB tint (`Ambient`, default `[0.5, 0.5, 0.7]`).
+    pub ambient: [f32; 3],
+    /// Distance-squared divisor (`FadeDistance`, default `100.0` -> `alpha = min(dist^2 / FadeDistance, MaxOpacity)`).
+    pub fade_distance: f32,
+    /// Maximum ghost opacity (`MaxOpacity`, default `0.7`).
+    pub max_opacity: f32,
+}
+
+impl Default for GhostCarSettings {
+    fn default() -> Self {
+        Self {
+            ambient: [0.5, 0.5, 0.7],
+            fade_distance: 100.0,
+            max_opacity: 0.7,
+        }
+    }
+}
+
+/// Parses `Cars/GhostCarSettings.ini` into [`GhostCarSettings`] (`RR-14`).
+#[must_use]
+pub fn parse_ghost_car_settings(doc: &IniDoc) -> GhostCarSettings {
+    let mut out = GhostCarSettings::default();
+    let Some(sec) = doc.section("Settings") else {
+        return out;
+    };
+    if let Some(a) = sec.get_vec3("Ambient")
+        && a.iter().all(|v| v.is_finite())
+    {
+        out.ambient = [a[0].clamp(0.0, 2.0), a[1].clamp(0.0, 2.0), a[2].clamp(0.0, 2.0)];
+    }
+    if let Some(fd) = sec.get_f32("FadeDistance")
+        && fd.is_finite()
+        && fd > 0.0
+    {
+        out.fade_distance = fd.clamp(1.0, 100_000.0);
+    }
+    if let Some(mo) = sec.get_f32("MaxOpacity")
+        && mo.is_finite()
+    {
+        out.max_opacity = mo.clamp(0.0, 1.0);
+    }
+    out
+}
+
 /// One car-local attachment point (`[Point_dirtspray_*]`, `[Point_exhaust*]`, etc.) in `.sgc` space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CarPointDef {

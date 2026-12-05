@@ -8977,3 +8977,54 @@ fn heldout_rerbr_wave3_audio_parity() {
     let _ = IncidentSpeechKind::SpectatorChopper;
     let _ = ImpactAudioKind::HardWall;
 }
+
+#[test]
+fn heldout_rerbr_wave6_low_audio_ra12_ra13() {
+    // 1. RA-12: Wiper SFX strictly silent outside cabin (`RBR!0x004ad4aa..0x004ad4b2`).
+    let root = game_root();
+    if root.join("audio.dat").is_file() {
+        let mut ae_int = AudioEngine::new(&root, "synthetic", true);
+        let mut ae_ext = AudioEngine::new(&root, "synthetic", true);
+        let mut ae_base = AudioEngine::new(&root, "synthetic", true);
+        let stopped = VehicleState {
+            engine_rpm: 0.0,
+            stalled: true,
+            ..VehicleState::default()
+        };
+        ae_int.update_vehicle(&stopped, &CarInputs::default(), SurfaceType::Tarmac, false);
+        ae_ext.update_vehicle(&stopped, &CarInputs::default(), SurfaceType::Tarmac, false);
+        ae_base.update_vehicle(&stopped, &CarInputs::default(), SurfaceType::Tarmac, false);
+        let _ = ae_int.mix_offline(1024);
+        let _ = ae_ext.mix_offline(1024);
+        let _ = ae_base.mix_offline(1024);
+        ae_int.trigger_wiper_stroke_for_view(true, true);
+        ae_ext.trigger_wiper_stroke_for_view(true, false);
+        let p_int = ae_int.mix_offline(9600);
+        let p_ext = ae_ext.mix_offline(9600);
+        let p_base = ae_base.mix_offline(9600);
+        let diff_int: Vec<f32> = p_int.iter().zip(&p_base).map(|(a, b)| a - b).collect();
+        let diff_ext: Vec<f32> = p_ext.iter().zip(&p_base).map(|(a, b)| a - b).collect();
+        assert!(rms(&diff_int) > 0.005, "RA-12: interior wipers must be audible");
+        assert!(
+            rms(&diff_ext) < 1e-6,
+            "RA-12: exterior wipers must be strictly silent (got delta rms={})",
+            rms(&diff_ext)
+        );
+    }
+
+    // 2. RA-13: Procedural rain exterior gain must be louder (~2x) than 300 Hz-filtered interior rain.
+    let mut rain_ext = rbr_audio::dsp::ProceduralRainSynth::default();
+    let mut rain_int = rbr_audio::dsp::ProceduralRainSynth::default();
+    let ext: Vec<f32> = (0..24_000)
+        .map(|_| rain_ext.next_sample(0.9, false, 48_000.0))
+        .collect();
+    let int: Vec<f32> = (0..24_000)
+        .map(|_| rain_int.next_sample(0.9, true, 48_000.0))
+        .collect();
+    let r_ext = rms(&ext[4800..]);
+    let r_int = rms(&int[4800..]);
+    assert!(
+        r_ext > r_int * 1.5 && r_int > 0.003,
+        "RA-13: exterior rain must be ~2x louder than interior filtered rain (ext={r_ext:.5}, int={r_int:.5})"
+    );
+}

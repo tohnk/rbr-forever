@@ -2113,3 +2113,103 @@ fn heldout_rerbr_wave5_render_parity_rr1_through_rr13() {
         }
     }
 }
+
+#[test]
+fn heldout_rerbr_wave6_low_render_rr14_rr15() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    if !root.join("Cars/XSARA/XSARA.sgc").is_file() {
+        return;
+    }
+
+    // 1. RR-14: `Cars/GhostCarSettings.ini` parsed, `ghost_*` mesh preferred, and distance^2 fadeout
+    //    makes overlapping ghost nearly invisible while distant ghost renders clearly.
+    let g_ini = rbr_formats::ini::IniDoc::parse_bytes(
+        &std::fs::read(root.join("Cars/GhostCarSettings.ini")).expect("read GhostCarSettings.ini"),
+    );
+    let gs = rbr_formats::ini::parse_ghost_car_settings(&g_ini);
+    assert!((gs.ambient[0] - 0.5).abs() < 1e-4 && (gs.ambient[2] - 0.7).abs() < 1e-4);
+    assert!((gs.fade_distance - 100.0).abs() < 1e-4);
+    assert!((gs.max_opacity - 0.7).abs() < 1e-4);
+
+    let mut full_car = SceneData::new();
+    load_car_into_scene(&root, &CarLoadOptions::new("Cars/XSARA/XSARA.sgc"), &mut full_car)
+        .expect("load full XSARA");
+    let mut ghost_car = SceneData::new();
+    let mut g_opts = CarLoadOptions::new("Cars/XSARA/XSARA.sgc");
+    g_opts.as_ghost = true;
+    load_car_into_scene(&root, &g_opts, &mut ghost_car).expect("load ghost XSARA");
+    assert!(
+        !ghost_car.draws.is_empty() && ghost_car.draws.len() < full_car.draws.len() / 2,
+        "RR-14: ghost XSARA must prefer shipped ghost_* mesh over full exterior parts (ghost={} vs full={})",
+        ghost_car.draws.len(),
+        full_car.draws.len()
+    );
+    assert!(
+        ghost_car.draws.iter().all(|d| (d.specular_color[0] - 100.0).abs() < 1e-3
+            && (d.base_color[3] - 0.7).abs() < 1e-3),
+        "RR-14: ghost draws must carry GhostCarSettings.ini FadeDistance=100 & MaxOpacity=0.7"
+    );
+
+    let mut r_empty = Renderer::new_headless(&SceneData::new()).expect("empty renderer");
+    let mut r_ghost = Renderer::new_headless(&ghost_car).expect("ghost renderer");
+    r_ghost.set_ghost_pose(true, Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    // Close camera (0.8 m from ghost origin -> alpha ≈ 0.64 / 100 = 0.0064) vs far (7.5 m -> alpha ≈ 0.56)
+    let cam_close = Camera::look_at(Vec3::new(0.0, 0.8, 0.1), Vec3::new(0.0, 0.8, -2.0), 60.0);
+    let cam_far = Camera::look_at(Vec3::new(0.0, 1.8, -7.5), Vec3::new(0.0, 0.8, 0.0), 50.0);
+    let e_close = r_empty.render_to_rgba8(120, 90, &cam_close).expect("empty close");
+    let g_close = r_ghost.render_to_rgba8(120, 90, &cam_close).expect("ghost close");
+    let e_far = r_empty.render_to_rgba8(120, 90, &cam_far).expect("empty far");
+    let g_far = r_ghost.render_to_rgba8(120, 90, &cam_far).expect("ghost far");
+    let close_diff = count_diff_pixels(&e_close, &g_close, 12);
+    let far_diff = count_diff_pixels(&e_far, &g_far, 12);
+    assert!(
+        far_diff > 100 && close_diff < 20,
+        "RR-14: ghost must fade out near camera (close_diff={close_diff}, far_diff={far_diff})"
+    );
+
+    // 2. RR-15: Car window crack UVs center on `0.375`/`0.625` (never seam `0.5` on side windows).
+    let mut found_front_window = false;
+    let mut found_side_window = false;
+    for d in &full_car.draws {
+        if (d.car_wear_flags & 4) == 0 {
+            continue;
+        }
+        let slot = (d.car_wear_flags >> 3) & 7;
+        let start = d.first_index as usize;
+        let end = start + d.index_count as usize;
+        let mut sum_u1 = 0.0f64;
+        let mut sum_u2 = 0.0f64;
+        let mut n = 0usize;
+        for &idx in &full_car.indices[start..end] {
+            let v = full_car.vertices[(d.vertex_offset + idx) as usize];
+            sum_u1 += f64::from(v.uv1[0]);
+            sum_u2 += f64::from(v.uv2[0]);
+            n += 1;
+        }
+        if n == 0 {
+            continue;
+        }
+        let avg_u1 = (sum_u1 / n as f64) as f32;
+        let avg_u2 = (sum_u2 / n as f64) as f32;
+        if slot == 0 || slot == 5 {
+            found_front_window = true;
+            assert!(
+                (avg_u1 - 0.375).abs() < 0.08 && (avg_u2 - 0.625).abs() < 0.08,
+                "RR-15: front/rear crack UVs must center on 0.375/0.625, got uv1={avg_u1:.3}, uv2={avg_u2:.3}"
+            );
+        } else if (1..=4).contains(&slot) {
+            found_side_window = true;
+            let expected = if slot % 2 == 1 { 0.375 } else { 0.625 };
+            assert!(
+                (avg_u1 - expected).abs() < 0.08,
+                "RR-15: side window slot {slot} must center on {expected}, got {avg_u1:.3}"
+            );
+        }
+    }
+    assert!(
+        found_front_window && found_side_window,
+        "RR-15: XSARA must exercise both front/rear and side window crack UV slots"
+    );
+}

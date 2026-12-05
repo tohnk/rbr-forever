@@ -423,6 +423,9 @@ pub struct StageSession {
     spoken_damage_mask: u16,
     wrong_way_timer_s: f32,
     wrong_way_cooldown_s: f32,
+    /// Immediate retail `CHUD+0x150` wrong-way indicator (`RBR!0x0057969d..0x00579775`, `RG-14`):
+    /// `speed > 3.0 m/s && dot(vel, tangent) < 0.0 && dot(car_rear, tangent) > 0.0`.
+    pub wrong_way_active: bool,
     /// Active `MSG_RETIRE_OFFSTAGE` countdown remaining in seconds (`RBR!0x00579e7e`).
     offstage_retire_countdown_s: Option<f32>,
     /// Active Champion-tier rescue helicopter retirement countdown (`24.0 s`, `RBR!0x0049c170`).
@@ -628,6 +631,7 @@ impl StageSession {
             spoken_damage_mask: 0,
             wrong_way_timer_s: 0.0,
             wrong_way_cooldown_s: 0.0,
+            wrong_way_active: false,
             offstage_retire_countdown_s: None,
             rescue_heli_retire_countdown_s: None,
             terminal_damage_timer_s: 0.0,
@@ -678,6 +682,7 @@ impl StageSession {
         self.spoken_damage_mask = 0;
         self.wrong_way_timer_s = 0.0;
         self.wrong_way_cooldown_s = 0.0;
+        self.wrong_way_active = false;
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
         self.offstage_retire_countdown_s = None;
@@ -882,6 +887,7 @@ impl StageSession {
         self.spoken_damage_mask = snap.spoken_damage_mask;
         self.wrong_way_timer_s = snap.wrong_way_timer_s;
         self.wrong_way_cooldown_s = snap.wrong_way_cooldown_s;
+        self.wrong_way_active = false;
         self.offstage_retire_countdown_s = snap.offstage_retire_countdown_s;
         self.rescue_heli_retire_countdown_s = snap.rescue_heli_retire_countdown_s;
         self.terminal_damage_timer_s = snap.terminal_damage_timer_s;
@@ -985,6 +991,7 @@ impl StageSession {
         self.spoken_damage_mask = 0;
         self.wrong_way_timer_s = 0.0;
         self.wrong_way_cooldown_s = 0.0;
+        self.wrong_way_active = false;
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
         self.total_steps = 0;
@@ -1636,19 +1643,19 @@ impl StageSession {
                     events.push(StageEvent::ImpactReaction { intensity });
                 }
 
-                // Wrong-way detection: car physics forward is `orientation_phys * Vec3::NEG_Y`
-                // (`vehicle.rs:480`). Require sustained > 2.0 s opposite driveline above 2.5 m/s.
+                // Retail wrong-way detection (`RBR!0x0057969d..0x00579775`, `RG-14`):
+                // car physics forward is `orientation_phys * Vec3::NEG_Y`, so rear is `+Y`
+                // (`dot(car_rear, dir) > 0.0` <=> `dot(car_fwd, dir) < 0.0`).
+                // Immediate HUD indicator (`CHUD+0x150`) triggers at `speed > 3.0 m/s`;
+                // audio callout retains cooldown debounce (`>= 2.0 s` sustained / `8.0 s` cooldown).
                 let car_fwd_phys = (vehicle.orientation_phys * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
+                let car_rear_phys = -car_fwd_phys;
                 let speed_mps = vehicle.linear_vel_phys.length();
-                let vel_dir = if speed_mps > 0.5 {
-                    vehicle.linear_vel_phys / speed_mps
-                } else {
-                    car_fwd_phys
-                };
-                if speed_mps > 2.5
-                    && car_fwd_phys.dot(self.projection.forward_tangent) < -0.5
-                    && vel_dir.dot(self.projection.forward_tangent) < -0.5
-                {
+                let is_wrong_way = speed_mps > 3.0
+                    && vehicle.linear_vel_phys.dot(self.projection.forward_tangent) < 0.0
+                    && car_rear_phys.dot(self.projection.forward_tangent) > 0.0;
+                self.wrong_way_active = is_wrong_way;
+                if is_wrong_way {
                     self.wrong_way_timer_s += dt;
                     if self.wrong_way_timer_s >= 2.0 && self.wrong_way_cooldown_s <= 0.0 {
                         self.wrong_way_timer_s = 0.0;
@@ -2386,6 +2393,58 @@ mod tests {
         assert!(
             ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::EngineFire))),
             "RA-10: dead overheated engine must emit EngineFire, got {ev_ra10:?}"
+        );
+    }
+
+    #[test]
+    fn heldout_rerbr_wave6_low_gameplay_wrong_way_rg14() {
+        let samples: Vec<DrivelineSample> = (0..40)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32) * 5.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: i as f32 * 5.0,
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 10.0,
+            split1_m: Some(60.0),
+            split2_m: Some(120.0),
+            finish_m: 180.0,
+            stop_control_m: Some(195.0),
+        };
+        let sched = PaceNoteScheduler::new(
+            Vec::new(),
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        );
+        let mut sess = StageSession::from_parts(
+            "test_rg14".to_string(),
+            0,
+            dl,
+            markers,
+            sched,
+            Vec3::new(0.0, -30.0, 0.0),
+            true,
+        );
+        // Move past start into Running phase.
+        let mut v = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -30.0, 0.0),
+            orientation_phys: glam::Quat::from_rotation_z(std::f32::consts::PI), // facing +Y (rear faces -Y = driveline!)
+            linear_vel_phys: Vec3::new(0.0, 2.8, 0.0), // 2.8 m/s <= 3.0 m/s threshold
+            ..VehicleState::default()
+        };
+        let _ = sess.update(&v, &CarInputs::default(), 0.05);
+        assert!(
+            !sess.wrong_way_active,
+            "RG-14: wrong_way_active must stay false at 2.8 m/s (<= 3.0 m/s retail threshold)"
+        );
+
+        // Exceed 3.0 m/s in opposite direction -> immediate CHUD+0x150 wrong_way_active = true!
+        v.linear_vel_phys = Vec3::new(0.0, 3.2, 0.0);
+        let _ = sess.update(&v, &CarInputs::default(), 0.05);
+        assert!(
+            sess.wrong_way_active,
+            "RG-14: wrong_way_active must activate immediately at 3.2 m/s opposite heading"
         );
     }
 }

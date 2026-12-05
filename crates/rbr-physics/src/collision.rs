@@ -2062,7 +2062,9 @@ impl StageCollision {
 
     fn blend_surface_material(&self, id0: u8, id1: u8, blend: f32) -> SurfaceMaterial {
         let m0 = self.surfaces.material(id0);
-        if id1 == 0 || id1 == id0 || blend <= 0.01 {
+        // Exact `NGP.dll!0x1005e946..0x1005e951` (`RP-18`): secondary sentinel `0xFE (254)`
+        // maps to primary surface `id0` just like `0`.
+        if id1 == 0 || id1 == 254 || id1 == id0 || blend <= 0.01 {
             return m0;
         }
         let m1 = self.surfaces.material(id1);
@@ -5599,5 +5601,29 @@ mod tests {
                 .expect("static face must agree with identity fallback");
             assert!((hit.surface.position - spec.center_phys).length() <= 1.0e-4, "{label}");
         }
+    }
+
+    #[test]
+    fn heldout_rerbr_wave6_low_surface_blend_id1_254_rp18() {
+        let stage = StageCollision {
+            chunks: Vec::new(),
+            top_bvh: Vec::new(),
+            material_set: None,
+            btb_bvh: None,
+            props_bvh: build_prop_bvh(Vec::new(), 0),
+            damping_volumes: Vec::new(),
+            breakable_props: HashMap::new(),
+            brake_wall: None,
+            water_volumes: Vec::new(),
+            wet_water_volumes: Vec::new(),
+            wet_weather_active: false,
+            surfaces: SurfaceDatabase::default(),
+            dominant_surface: StageSurface::Tarmac,
+        };
+        let m_zero = stage.blend_surface_material(37, 0, 0.8);
+        let m_254 = stage.blend_surface_material(37, 254, 0.8);
+        assert_eq!(m_254.id, m_zero.id);
+        assert!((m_254.grip_static - m_zero.grip_static).abs() < 1e-6);
+        assert!((m_254.grip_kinetic - m_zero.grip_kinetic).abs() < 1e-6);
     }
 }

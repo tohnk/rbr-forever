@@ -7,13 +7,17 @@
 use crate::reader::Reader;
 use crate::{FormatError, Result};
 
-/// One post/node along a stage fence (`40` bytes on disk in `FUN_006038c0`).
+/// One post/node along a stage fence (`40` bytes on disk in `FUN_006038c0`, `RF-15`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FencePost {
+    /// World-space post anchor position `(x, y, z)`.
     pub position: [f32; 3],
-    pub upper: [f32; 3],
-    pub scale_or_offset: [f32; 3],
-    pub flags: u32,
+    /// Segment AABB center `(x, y, z)` between adjacent posts.
+    pub segment_center: [f32; 3],
+    /// Segment AABB half-extent `(hx, hy, hz)`.
+    pub segment_half_extent: [f32; 3],
+    /// Packed D3D9 BGRA vertex tint color (`0xAARRGGBB`).
+    pub color_bgra: u32,
 }
 
 /// One contiguous fence chain in a `.fnc` file.
@@ -71,14 +75,14 @@ impl FncFile {
             let mut posts = Vec::with_capacity(post_count);
             for _ in 0..post_count {
                 let position = r.read_vec3()?;
-                let upper = r.read_vec3()?;
-                let scale_or_offset = r.read_vec3()?;
-                let flags = r.read_u32()?;
+                let segment_center = r.read_vec3()?;
+                let segment_half_extent = r.read_vec3()?;
+                let color_bgra = r.read_u32()?;
                 posts.push(FencePost {
                     position,
-                    upper,
-                    scale_or_offset,
-                    flags,
+                    segment_center,
+                    segment_half_extent,
+                    color_bgra,
                 });
             }
             fences.push(FenceChain {

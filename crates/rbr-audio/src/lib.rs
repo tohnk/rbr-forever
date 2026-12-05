@@ -1651,17 +1651,16 @@ impl AudioEngine {
     }
 
     /// Triggers authentic wiper motor + up/down swish (`RBR!0x004ad490`) for the explicit current
-    /// `interior_view` so coincident camera switches apply the exact current-view gain.
+    /// `interior_view`; returns early outside the cabin matching `RBR!0x004ad4aa..0x004ad4b2` (`RA-12`).
     ///
     /// Provenance: rbr_sse_non4gb:0x004ad490
     pub fn trigger_wiper_stroke_for_view(&mut self, moving_up: bool, interior_view: bool) {
         self.last_interior_view = interior_view;
-        if self.muted {
+        if self.muted || !interior_view {
             return;
         }
-        let scale = if interior_view { 1.0 } else { 0.35 };
         if let Some(eng) = &self.sfx.wiper_eng {
-            let g = 0.85 * scale * self.audio_ini.amp.wiper_engine;
+            let g = 0.85 * self.audio_ini.amp.wiper_engine;
             if g > 1e-4 {
                 self.play_one_shot(Arc::clone(eng), g, 1.0);
             }
@@ -1672,7 +1671,7 @@ impl AudioEngine {
             self.sfx.wiper_down.as_ref()
         };
         if let Some(clip) = swipe {
-            let g = 1.0 * scale * self.audio_ini.amp.wiper;
+            let g = self.audio_ini.amp.wiper;
             if g > 1e-4 {
                 self.play_one_shot(Arc::clone(clip), g, 1.0);
             }

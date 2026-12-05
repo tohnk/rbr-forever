@@ -458,20 +458,26 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
         0.11
     };
     let deflect_ratio = (state.carcass_deflect_lat.abs() / sw_h).clamp(0.0, 1.0);
+    let v_kmh = (v_total * 3.6).min(200.0);
+    let speed_grip_scale = 1.0 - (v_kmh / 200.0) * 0.025;
     let (sink_depth, raw_mu_s, raw_mu_k, plow_lat, plow_vert) =
         if surface.soil_thickness > 1e-4 && surface.sink_factor > 0.0 {
             let sink =
                 (contact_pressure_init * surface.sink_factor).clamp(0.0, surface.soil_thickness);
             let base_frac = (sink / surface.soil_thickness).clamp(0.0, 1.0);
+            // Exact `NGP.dll!0x1005b842..0x1005b864` (`RP-18`): `speed_grip_scale` applies to
+            // base static/kinetic & kinetic soil grip, NOT `myStaticSoil` (`grip_static_soil`).
             let mu_s = if surface.grip_static_soil > 0.01 {
-                surface.grip_static_soil * (1.0 - base_frac) + surface.grip_static * base_frac
+                surface.grip_static_soil * (1.0 - base_frac)
+                    + (surface.grip_static * speed_grip_scale) * base_frac
             } else {
-                surface.grip_static
+                surface.grip_static * speed_grip_scale
             };
             let mu_k = if surface.grip_kinetic_soil > 0.01 {
-                surface.grip_kinetic_soil * (1.0 - base_frac) + surface.grip_kinetic * base_frac
+                (surface.grip_kinetic_soil * (1.0 - base_frac) + surface.grip_kinetic * base_frac)
+                    * speed_grip_scale
             } else {
-                surface.grip_kinetic
+                surface.grip_kinetic * speed_grip_scale
             };
             // Exact `0x005338a0` (`s2a_005338a0.asm` lines 60-104):
             // `raw = -rho * L * sink * v_lat * |v_lat|`;
@@ -484,7 +490,13 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
             let plow_v = (raw_plow.abs() * (1.0 - lat_share)).clamp(0.0, fz_in * 0.45);
             (sink, mu_s, mu_k, plow_l, plow_v)
         } else {
-            (0.0, surface.grip_static, surface.grip_kinetic, 0.0, 0.0)
+            (
+                0.0,
+                surface.grip_static * speed_grip_scale,
+                surface.grip_kinetic * speed_grip_scale,
+                0.0,
+                0.0,
+            )
         };
     let fz = fz_in + plow_vert;
     let contact_pressure = fz / tread_contact_area;
@@ -492,8 +504,6 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     // 4. Effective static & kinetic friction coefficients (`0x005360c0`, `0x005320c0`, `0x0053655d`,
     //    `NGP!0x1003f76c..0x10040f03`, `NGP!0x1005b6e0`, `NGP!0x1005bec0`, `NGP!0x10089ee0`,
     //    and flat-tyre rim loss).
-    let v_kmh = (v_total * 3.6).min(200.0);
-    let speed_grip_scale = 1.0 - (v_kmh / 200.0) * 0.025;
     let eff_wetness = surface.wetness.max(input.weather_wetness.clamp(0.0, 1.0));
     let surf_mult = tyre.surface_multiplier_with_wetness(surface, input.weather_wetness);
     let surf_idx = (surface.surface_type as usize).min(5);
@@ -508,12 +518,7 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
         * wet_wear_mult;
     // Deflated / flat tyre grip collapse (alloy rim + folded sidewall retains ~32% peak grip).
     let flat_grip_scale = 0.32 + 0.68 * inflation.sqrt();
-    let base_scale = surf_mult
-        * temp_mult
-        * wear_mult
-        * tyre.performance_scale
-        * speed_grip_scale
-        * flat_grip_scale;
+    let base_scale = surf_mult * temp_mult * wear_mult * tyre.performance_scale * flat_grip_scale;
 
     let inclination_deg = input.inclination_sin_outward.clamp(-1.0, 1.0).asin().to_degrees();
     let (camber_grip_k, camber_scales_stiff) = ngp_inclination_grip_scale(inclination_deg);
@@ -558,10 +563,10 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     let s_peak_long = tyre.sample_load_curve(&tyre.peak_slip_ratio, fz).clamp(0.06, 0.50);
     let s_slide_long = 1.0f32;
 
-    // 5. Low-speed static vs rolling dynamic blend weights (`0x005346f0`: smooth ramp across 1..2 m/s).
+    // 5. Low-speed static vs rolling dynamic blend weights (`0x005346f0`: smooth ramp across
+    //    `v_total` in `1..2 m/s`, `RP-18`).
     let v_wheel = input.wheel_omega * radius;
-    let v_blend_ref = v_total.max(v_wheel.abs());
-    let w_dyn = (v_blend_ref - 1.0).clamp(0.0, 1.0);
+    let w_dyn = (v_total - 1.0).clamp(0.0, 1.0);
     let w_low = 1.0 - w_dyn;
 
     // 6. Exact RBR rolling resistance torque (`0x00531ba0`):
@@ -778,7 +783,10 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
     state.carcass_deflect_tors = next_deflect_tors;
 
     // 9. Lateral carcass spring-damper integration (`0x00535d60` + `0x005322e0` + `0x00533760`):
-    let dyn_deflect_lat = clamp_carcass_deflection(f_lat_dyn_target, k_lat, raw_deflect_lat);
+    //    Pass `k_lat * inclination_cos` into `clamp_carcass_deflection` (`rbr_sse:0x00535df4`, `RP-16`)
+    //    so `inclination_cos` cancels cleanly at saturated lateral grip.
+    let dyn_deflect_lat =
+        clamp_carcass_deflection(f_lat_dyn_target, k_lat * inclination_cos, raw_deflect_lat);
     let next_deflect_lat = low_deflect_lat * w_low + dyn_deflect_lat * w_dyn;
     state.carcass_deflect_lat = next_deflect_lat;
 
@@ -1364,4 +1372,146 @@ fn clamp_carcass_deflection(f_target: f32, stiffness: f32, raw_deflect: f32) -> 
         }
     }
     0.0
+}
+
+#[cfg(test)]
+mod wave6_low_tests {
+    use super::*;
+    use crate::surface::{StageSurface, SurfaceMaterial, SurfaceType};
+
+    #[test]
+    fn heldout_rerbr_wave6_low_tyre_rp16_rp18() {
+        let mut tyre = TyreCompound::default_for(StageSurface::Gravel);
+        tyre.cornering_grip_factor = [1.0; 8];
+        tyre.traction_grip_factor = [1.0; 8];
+        tyre.cornering_stiffness = [90_000.0; 8];
+        tyre.traction_stiffness = [90_000.0; 8];
+
+        // 1. RP-16: Saturated lateral grip at ~27 deg camber must NOT double-attenuate by extra cos(camber).
+        let mut surf_dry = SurfaceMaterial::synthetic_tarmac();
+        surf_dry.grip_static = 1.0;
+        surf_dry.grip_kinetic = 0.90;
+        surf_dry.soil_thickness = 0.0;
+        surf_dry.sink_factor = 0.0;
+        let eval_sat_lat = |camber_sin: f32| {
+            let mut st = TyreDynamicState::new(300.0);
+            let mut last = TyreForces::default();
+            for _ in 0..80 {
+                last = step_tyre_forces(
+                    &TyreStepInput {
+                        tyre: &tyre,
+                        surface: &surf_dry,
+                        normal_load_n: 4_000.0,
+                        v_long: 25.0,
+                        v_lat: 12.0,
+                        wheel_omega: 25.0 / 0.31,
+                        spin_angle: 0.0,
+                        spin_inertia: 1.1,
+                        drive_torque_nm: 0.0,
+                        brake_torque_max_nm: 0.0,
+                        radius: 0.31,
+                        pressure_pa: 200_000.0,
+                        ambient_temp_k: 293.15,
+                        weather_wetness: 0.0,
+                        tyre_heat_scale: 1.0,
+                        camber_sin_left: camber_sin,
+                        inclination_sin_outward: 0.0,
+                        dt: 1.0 / 720.0,
+                    },
+                    &mut st,
+                );
+            }
+            last.force_lat.abs()
+        };
+        let f_flat = eval_sat_lat(0.0);
+        let f_camber = eval_sat_lat(0.45);
+        assert!(
+            (f_camber - f_flat).abs() / f_flat < 0.015,
+            "RP-16: saturated lateral force must not double-attenuate by cos(camber): flat={f_flat:.1}, cambered={f_camber:.1}"
+        );
+
+        // 2. RP-18: `w_dyn` uses `v_total` only (stationary car with spinning wheel stays in static branch).
+        let mut st_spin = TyreDynamicState::new(300.0);
+        let f_spin = step_tyre_forces(
+            &TyreStepInput {
+                tyre: &tyre,
+                surface: &surf_dry,
+                normal_load_n: 4_000.0,
+                v_long: 0.0,
+                v_lat: 0.0,
+                wheel_omega: 25.0,
+                spin_angle: 0.0,
+                spin_inertia: 1.1,
+                drive_torque_nm: 0.0,
+                brake_torque_max_nm: 0.0,
+                radius: 0.31,
+                pressure_pa: 200_000.0,
+                ambient_temp_k: 293.15,
+                weather_wetness: 0.0,
+                tyre_heat_scale: 1.0,
+                camber_sin_left: 0.0,
+                inclination_sin_outward: 0.0,
+                dt: 1.0 / 720.0,
+            },
+            &mut st_spin,
+        );
+        assert!(
+            f_spin.rolling_resistance.abs() < 1e-6,
+            "RP-18: w_dyn must be 0 when v_total=0 even if wheel spins (got rr={})",
+            f_spin.rolling_resistance
+        );
+
+        // 3. RP-18: `grip_static_soil` skips `speed_grip_scale` when resting purely on loose soil
+        //    (`base_frac = 0`), whereas solid `grip_static` at identical `0.90` is attenuated by
+        //    `1 - (198/200) * 0.025 = 0.97525` at `55 m/s`.
+        let mut surf_soil = SurfaceMaterial::synthetic_gravel();
+        surf_soil.surface_type = SurfaceType::Gravel;
+        surf_soil.grip_static = 0.90;
+        surf_soil.grip_kinetic = 0.70;
+        surf_soil.grip_static_soil = 0.90;
+        surf_soil.grip_kinetic_soil = 0.70;
+        surf_soil.soil_thickness = 1.0;
+        surf_soil.sink_factor = 1e-9;
+        let mut surf_solid = surf_soil.clone();
+        surf_solid.soil_thickness = 0.0;
+        surf_solid.sink_factor = 0.0;
+        let eval_peak_55 = |surf: &SurfaceMaterial| {
+            let mut st = TyreDynamicState::new(300.0);
+            let mut peak = 0.0f32;
+            for _ in 0..80 {
+                let f = step_tyre_forces(
+                    &TyreStepInput {
+                        tyre: &tyre,
+                        surface: surf,
+                        normal_load_n: 4_000.0,
+                        v_long: 55.0,
+                        v_lat: 55.0 * 0.08,
+                        wheel_omega: 55.0 / 0.31,
+                        spin_angle: 0.0,
+                        spin_inertia: 1.1,
+                        drive_torque_nm: 0.0,
+                        brake_torque_max_nm: 0.0,
+                        radius: 0.31,
+                        pressure_pa: 200_000.0,
+                        ambient_temp_k: 293.15,
+                        weather_wetness: 0.0,
+                        tyre_heat_scale: 1.0,
+                        camber_sin_left: 0.0,
+                        inclination_sin_outward: 0.0,
+                        dt: 1.0 / 720.0,
+                    },
+                    &mut st,
+                );
+                peak = peak.max(f.force_lat.abs());
+            }
+            peak
+        };
+        let p_soil = eval_peak_55(&surf_soil);
+        let p_solid = eval_peak_55(&surf_solid);
+        let ratio = p_soil / p_solid.max(1.0);
+        assert!(
+            ratio > 1.018 && ratio < 1.032,
+            "RP-18: loose grip_static_soil must skip 2.5% speed_grip_scale vs solid grip_static: soil={p_soil:.1}, solid={p_solid:.1}, ratio={ratio:.4}"
+        );
+    }
 }

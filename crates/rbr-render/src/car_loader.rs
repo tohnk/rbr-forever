@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use glam::{Mat3, Mat4, Vec3};
 use rbr_formats::dds::DdsImage;
 use rbr_formats::ini::{
-    CarIniData, CarLightKind, CarShaderSettings, IniDoc, parse_car_ini, parse_car_shader_settings,
+    CarIniData, CarLightKind, CarShaderSettings, GhostCarSettings, IniDoc, parse_car_ini,
+    parse_car_shader_settings, parse_ghost_car_settings,
 };
 use rbr_formats::lbs::LbsUvAddressMode;
 use rbr_formats::sgc::{SgcCarPartKind, SgcMaterial, SgcMesh, SgcScene, SgcWiperSide};
@@ -209,6 +210,24 @@ pub fn load_car_into_scene_with_cache(
     )?;
     let shader_settings: Option<CarShaderSettings> =
         shader_settings_ini.as_deref().map(parse_car_shader_settings);
+    let ghost_settings: GhostCarSettings = if opts.as_ghost {
+        load_ini_doc_cached(
+            find_sibling_file(&game_root.join("Cars"), "ghostcarsettings.ini"),
+            cache,
+            cancel,
+        )?
+        .as_deref()
+        .map(parse_ghost_car_settings)
+        .unwrap_or_default()
+    } else {
+        GhostCarSettings::default()
+    };
+    let has_ghost_mesh = opts.as_ghost
+        && car_scene.meshes.iter().any(|m| {
+            m.name.to_ascii_lowercase().starts_with("ghost_")
+                && !m.positions.is_empty()
+                && !m.indices.is_empty()
+        });
     let parsed_car_ini = car_ini.as_deref().map(parse_car_ini);
     let ext_parts = CarPartPresence::detect(&car_scene, car_ini.as_deref());
 
@@ -384,15 +403,22 @@ pub fn load_car_into_scene_with_cache(
         {
             return Err(RenderError::Cancelled);
         }
-        let Some(mesh_view_scope) = classify_car_mesh_scope(
-            mesh,
-            opts.tyre,
-            car_ini.as_deref(),
-            parsed_car_ini.as_ref(),
-            opts.as_ghost,
-            opts.preview_only,
-            ext_parts,
-        ) else {
+        let Some(mesh_view_scope) = (if opts.as_ghost && has_ghost_mesh {
+            let low_name = mesh.name.to_ascii_lowercase();
+            low_name
+                .starts_with("ghost_")
+                .then_some(CarViewScope::Both)
+        } else {
+            classify_car_mesh_scope(
+                mesh,
+                opts.tyre,
+                car_ini.as_deref(),
+                parsed_car_ini.as_ref(),
+                opts.as_ghost,
+                opts.preview_only,
+                ext_parts,
+            )
+        }) else {
             continue;
         };
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
@@ -723,18 +749,21 @@ pub fn load_car_into_scene_with_cache(
             }
             let normal = n.normalize_or(Vec3::Y).to_array();
             let uv = mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
-            // Precompute retail `HedgeHog3D.dll!0x100165d0` planar `WS_Broken.dds` crack UVs
-            // into `uv1`/`uv2` on car windows, and initialize `uv3 = [0, 0]` so pristine cars
-            // carry exact `0.0` per-vertex scrape weight until deformed.
+            // Precompute retail `HedgeHog3D.dll!0x100165d0..0x10016850` planar `WS_Broken.dds`
+            // crack UVs into `uv1`/`uv2` on car windows (`RR-15`):
+            // - Front/rear (`slot 0/5`): left half centered at `0.375` (`[0.0, 0.5]`),
+            //   right half centered at `0.625` (`[0.5, 1.0]`).
+            // - Side windows (`slot 1..=4`): centered at `0.375` (odd) or `0.625` (even), never `0.5`.
             let (uv1, uv2) = if let (Some(slot), Some(c)) = (window_slot, window_centroid) {
                 let lp = car_local_mat.transform_point3(Vec3::from(mesh.positions[i]));
                 let v = 0.5 - (lp.y - c.y) * 2.0;
                 if slot == 0 || slot == 5 {
-                    let u0 = (lp.x - c.x) * 0.6 + 0.625;
-                    let u1 = -(lp.x - c.x) * 0.6 + 0.625;
+                    let u0 = ((lp.x - c.x) * 0.6 + 0.375).min(0.5);
+                    let u1 = ((lp.x - c.x) * 0.6 + 0.625).max(0.5);
                     ([u0, v], [u1, v])
                 } else {
-                    let u0 = (lp.z - c.z) * 0.8 + 0.5;
+                    let side_base = if slot % 2 == 1 { 0.375 } else { 0.625 };
+                    let u0 = (lp.z - c.z) * 0.8 + side_base;
                     ([u0, v], [u0, v])
                 }
             } else {
@@ -997,7 +1026,10 @@ pub fn load_car_into_scene_with_cache(
             // `RR-9`: apply per-car `<car>_shader_settings_*.ini` `(Ka, Kd, Kf, Fresnel, CookTorrance)`
             // when present; default `[1.0, 1.0, 1.0]` preserves existing balance while keeping
             // semantic material shininess tiers (`104.0` glass, `68.0` paint, `14.0` matte) intact.
-            let mat_lighting_scale = if opts.as_ghost || is_mirror_fb {
+            let mat_lighting_scale = if opts.as_ghost {
+                // `RR-14`: pass `GhostCarSettings.ini` `FadeDistance` in `specular_color[0]`.
+                [ghost_settings.fade_distance, 1.0, 1.0]
+            } else if is_mirror_fb {
                 [1.0, 1.0, 1.0]
             } else if let Some(ss) = shader_settings.as_ref() {
                 let lookup_key = if !ini_shader.is_empty() {
@@ -1112,7 +1144,12 @@ pub fn load_car_into_scene_with_cache(
                 is_sky: false,
                 emissive_boost,
                 base_color: if opts.as_ghost {
-                    [0.36, 0.86, 1.0, 0.34]
+                    [
+                        ghost_settings.ambient[0],
+                        ghost_settings.ambient[1],
+                        ghost_settings.ambient[2],
+                        ghost_settings.max_opacity,
+                    ]
                 } else if is_mirror_fb {
                     [1.0, 1.0, 1.0, 1.0]
                 } else if resolved.tex0 != 0 {

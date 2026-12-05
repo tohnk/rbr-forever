@@ -1049,12 +1049,12 @@ fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut Scene
             if !span_len.is_finite() || span_len < 0.05 || span_len > 60.0 {
                 continue;
             }
-            let h0 = (w[0].scale_or_offset[1].abs() * 1.45).clamp(0.85, 1.50);
-            let h1 = (w[1].scale_or_offset[1].abs() * 1.45).clamp(0.85, 1.50);
+            let h0 = (w[0].segment_half_extent[1].abs() * 1.45).clamp(0.85, 1.50);
+            let h1 = (w[1].segment_half_extent[1].abs() * 1.45).clamp(0.85, 1.50);
             let dir = (p1 - p0) / span_len;
             let n = Vec3::Y.cross(dir).normalize_or(Vec3::X).to_array();
-            let c0 = decode_bgra(w[0].flags);
-            let c1 = decode_bgra(w[1].flags);
+            let c0 = decode_bgra(w[0].color_bgra);
+            let c1 = decode_bgra(w[1].color_bgra);
             let u0 = u_acc;
             let u1 = u_acc + (span_len * 0.5).max(0.25);
             u_acc = u1;
@@ -1145,9 +1145,9 @@ fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut Scene
             if !is_valid_stage_pos(foot) {
                 continue;
             }
-            let h = (post.scale_or_offset[1].abs() * 1.50).clamp(0.90, 1.55);
+            let h = (post.segment_half_extent[1].abs() * 1.50).clamp(0.90, 1.55);
             let top = foot + Vec3::Y * h;
-            let col = decode_bgra(post.flags);
+            let col = decode_bgra(post.color_bgra);
             let offsets = [
                 Vec3::new(-ROD_HW, 0.0, -ROD_HW),
                 Vec3::new(ROD_HW, 0.0, -ROD_HW),
