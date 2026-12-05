@@ -5,6 +5,7 @@
 //! of `RichardBurnsRally_SSE.exe`, `HedgeHog3D.dll`, and `Plugins/NGP.dll` plus
 //! verification against unpacked RSF game assets.
 
+pub mod arp;
 pub mod bnk;
 pub mod btb;
 pub mod catalog;
