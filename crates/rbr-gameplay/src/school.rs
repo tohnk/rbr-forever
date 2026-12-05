@@ -1,12 +1,16 @@
 //! Authentic RBR Rally School curriculum driven by `Strings/bstrings.*` (`B1..B6`, `A1..A12`),
-//! `Physics/school/{gravel,sfgravel,tarmac}.lsp`, and `ghosts.rbz` (`Ghosts/rse*.gho`).
+//! `Physics/school/{gravel,sfgravel,tarmac}.lsp`, and `ghosts.rbz` (`Ghosts/rse*.gho` &
+//! `Ghosts/rse*.arp` instructor demonstrations, `RBR!0x00565920` / `0x00565c00`).
 
 use std::fs;
 use std::path::Path;
 
+use rbr_formats::arp::ArpFile;
 use rbr_formats::dls::{DlsFile, DlsSchoolExercise, DlsSchoolGate, DlsSchoolSpeedZone};
 use rbr_formats::ini::IniDoc;
 use rbr_formats::locale::LocaleStringTable;
+use rbr_formats::replay::{GhoGhostFile, ReplayRecording};
+use rbr_formats::vfs::read_rbz_entry;
 
 /// Rally School completion medal grade.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,6 +59,10 @@ pub struct RallySchoolLesson {
     pub surface: String,
     /// Optional instructor `.gho` entry path inside `ghosts.rbz` (e.g. `"Ghosts/rse0.gho"`).
     pub ghost_rbz_entry: Option<String>,
+    /// Optional instructor `.arp` (`LPRA` v3) demo recording inside `ghosts.rbz`
+    /// (exact 11-entry retail table `RBR!0x00565920`/`0x0056594c` & `0x00565c7c`,
+    /// e.g. `"Ghosts/rse5.arp"` for `B6` Richard Burns Demo).
+    pub demo_arp_rbz_entry: Option<String>,
     /// School setup file inside `physics.rbz` (`Physics/school/*.lsp`).
     pub school_setup_entry: String,
     pub gold_time_s: f32,
@@ -105,6 +113,56 @@ impl RallySchoolLesson {
         }
         earned
     }
+
+    /// Returns `true` when this lesson has a shipped `.arp` instructor demonstration recording.
+    #[must_use]
+    pub fn has_demo_arp(&self) -> bool {
+        self.demo_arp_rbz_entry.is_some()
+    }
+
+    /// Returns `true` when this lesson has either a `.gho` or fallback `.arp` instructor ghost.
+    #[must_use]
+    pub fn has_instructor_ghost(&self) -> bool {
+        self.ghost_rbz_entry.is_some() || self.demo_arp_rbz_entry.is_some()
+    }
+
+    /// Loads this lesson's shipped `ghosts.rbz::Ghosts/rse*.arp` instructor demonstration run
+    /// (`RBR!0x00565c7c`) as a [`ReplayRecording`] using the Rally School Subaru Impreza '03
+    /// (`"car-slot-5"`).
+    #[must_use]
+    pub fn load_demo_arp_recording(
+        &self,
+        game_root: &Path,
+        stage_spec: &str,
+    ) -> Option<ReplayRecording> {
+        let entry = self.demo_arp_rbz_entry.as_deref()?;
+        let bytes = read_rbz_entry(&game_root.join("ghosts.rbz"), entry).ok()?;
+        let arp = ArpFile::parse(&bytes).ok()?;
+        if arp.body_frames().is_empty() {
+            return None;
+        }
+        Some(arp.to_replay_recording(stage_spec, "car-slot-5"))
+    }
+
+    /// Loads this lesson's instructor ghost recording from `ghosts.rbz`: prefers the shipped
+    /// `.gho` trajectory (`RBR!0x00565c38`) and falls back to the shipped `.arp` instructor demo
+    /// recording (e.g. `B6` Richard Burns Demo `Ghosts/rse5.arp`) when no `.gho` is present.
+    #[must_use]
+    pub fn load_instructor_ghost_recording(
+        &self,
+        game_root: &Path,
+        stage_spec: &str,
+    ) -> Option<ReplayRecording> {
+        if let Some(entry) = self.ghost_rbz_entry.as_deref()
+            && let Ok(bytes) = read_rbz_entry(&game_root.join("ghosts.rbz"), entry)
+            && let Ok(gho) = GhoGhostFile::parse(&bytes)
+            && !gho.samples.is_empty()
+        {
+            let gho_car = format!("car-slot-{}", gho.car_slot);
+            return Some(gho.to_replay_recording(stage_spec, &gho_car));
+        }
+        self.load_demo_arp_recording(game_root, stage_spec)
+    }
 }
 
 /// Complete Rally School lesson list (6 Basic + 11 Advanced exercises) with persistent progress.
@@ -121,31 +179,33 @@ struct SchoolLessonSpec {
     stage_id: u32,
     surface: &'static str,
     ghost: Option<&'static str>,
+    demo_arp: Option<&'static str>,
     setup: &'static str,
     gold: f32,
 }
 
 // Exact retail 17-lesson stage ID table (`RBR!0x005657f0`, indices `0..=16`), matching
-// `Strings/bstrings.*` (`B1..B6`, `A1..A6`, `A8..A12`) and `ghosts.rbz` (`rse*.gho`).
-// Provenance: rbr_sse_non4gb:0x005694ed, rbr_sse_non4gb:0x005657f0
+// `Strings/bstrings.*` (`B1..B6`, `A1..A6`, `A8..A12`), `ghosts.rbz` (`rse*.gho`), and
+// the 11-entry instructor `.arp` demonstration bitmap (`RBR!0x00565920` / `0x0056594c` -> `0x00565c7c`).
+// Provenance: rbr_sse_non4gb:0x005694ed, rbr_sse_non4gb:0x005657f0, rbr_sse_non4gb:0x00565920
 const SCHOOL_LESSON_SPECS: [SchoolLessonSpec; 17] = [
-    SchoolLessonSpec { code: "B1", adv: false, title_key: "SU_BASIC_CNTR", default_title: "Basic Control", stage_id: 81, surface: "Gravel", ghost: None, setup: "Physics/school/gravel.lsp", gold: 28.0 },
-    SchoolLessonSpec { code: "B2", adv: false, title_key: "BD_AND_G_CHANGE", default_title: "Moderate Speed Handling", stage_id: 87, surface: "Gravel", ghost: Some("Ghosts/rse1.gho"), setup: "Physics/school/gravel.lsp", gold: 70.0 },
-    SchoolLessonSpec { code: "B3", adv: false, title_key: "BRK_T_GRAVEL", default_title: "Gravel Braking", stage_id: 83, surface: "Gravel", ghost: Some("Ghosts/rse2.gho"), setup: "Physics/school/gravel.lsp", gold: 9.0 },
-    SchoolLessonSpec { code: "B4", adv: false, title_key: "POS_A_GEAR_CHNG", default_title: "Corner Sequencing", stage_id: 82, surface: "Gravel", ghost: Some("Ghosts/rse3.gho"), setup: "Physics/school/gravel.lsp", gold: 25.0 },
-    SchoolLessonSpec { code: "B5", adv: false, title_key: "SPST_TRIAL", default_title: "Basic Graduation Test", stage_id: 80, surface: "Gravel", ghost: Some("Ghosts/rse0.gho"), setup: "Physics/school/gravel.lsp", gold: 90.0 },
-    SchoolLessonSpec { code: "B6", adv: false, title_key: "TAKE_A_RIDE", default_title: "Richard Burns Demo", stage_id: 79, surface: "Gravel", ghost: None, setup: "Physics/school/gravel.lsp", gold: 78.0 },
-    SchoolLessonSpec { code: "A1", adv: true, title_key: "HBT_GRAVEL", default_title: "Gravel Handbrake Turn", stage_id: 78, surface: "Gravel", ghost: Some("Ghosts/rse6.gho"), setup: "Physics/school/gravel.lsp", gold: 17.0 },
-    SchoolLessonSpec { code: "A2", adv: true, title_key: "OVRS1_LFBR", default_title: "Left-Foot Braking", stage_id: 77, surface: "Gravel", ghost: Some("Ghosts/rse7.gho"), setup: "Physics/school/gravel.lsp", gold: 13.0 },
-    SchoolLessonSpec { code: "A3", adv: true, title_key: "OVRS2_LO", default_title: "Lift-Off Oversteer", stage_id: 76, surface: "Gravel", ghost: Some("Ghosts/rse8.gho"), setup: "Physics/school/gravel.lsp", gold: 12.0 },
-    SchoolLessonSpec { code: "A4", adv: true, title_key: "PWRSLIDE", default_title: "Powerslide", stage_id: 84, surface: "Gravel", ghost: Some("Ghosts/rse9.gho"), setup: "Physics/school/gravel.lsp", gold: 13.0 },
-    SchoolLessonSpec { code: "A5", adv: true, title_key: "TAR_B_HANDLING", default_title: "Tarmac Handling", stage_id: 85, surface: "Tarmac", ghost: None, setup: "Physics/school/tarmac.lsp", gold: 22.0 },
-    SchoolLessonSpec { code: "A6", adv: true, title_key: "BRK_T_TARMAC", default_title: "Tarmac Braking", stage_id: 86, surface: "Tarmac", ghost: Some("Ghosts/rse11.gho"), setup: "Physics/school/tarmac.lsp", gold: 9.0 },
-    SchoolLessonSpec { code: "A8", adv: true, title_key: "HBT_TARMAC", default_title: "Tarmac Handbrake Turn", stage_id: 73, surface: "Tarmac", ghost: Some("Ghosts/rse12.gho"), setup: "Physics/school/tarmac.lsp", gold: 13.0 },
-    SchoolLessonSpec { code: "A9", adv: true, title_key: "SFT_SUSP", default_title: "Soft Suspension Feel", stage_id: 88, surface: "Gravel", ghost: Some("Ghosts/rse13.gho"), setup: "Physics/school/sfgravel.lsp", gold: 35.0 },
-    SchoolLessonSpec { code: "A10", adv: true, title_key: "HRD_SUSP", default_title: "Stiff Suspension Feel", stage_id: 89, surface: "Gravel", ghost: None, setup: "Physics/school/tarmac.lsp", gold: 35.0 },
-    SchoolLessonSpec { code: "A11", adv: true, title_key: "SCND_FLICK", default_title: "Scandinavian Flick", stage_id: 75, surface: "Gravel", ghost: Some("Ghosts/rse15.gho"), setup: "Physics/school/gravel.lsp", gold: 11.0 },
-    SchoolLessonSpec { code: "A12", adv: true, title_key: "QUAL_TRIAL", default_title: "Final Rally School Test", stage_id: 74, surface: "Gravel", ghost: Some("Ghosts/rse5.gho"), setup: "Physics/school/gravel.lsp", gold: 80.0 },
+    SchoolLessonSpec { code: "B1", adv: false, title_key: "SU_BASIC_CNTR", default_title: "Basic Control", stage_id: 81, surface: "Gravel", ghost: None, demo_arp: None, setup: "Physics/school/gravel.lsp", gold: 28.0 },
+    SchoolLessonSpec { code: "B2", adv: false, title_key: "BD_AND_G_CHANGE", default_title: "Moderate Speed Handling", stage_id: 87, surface: "Gravel", ghost: Some("Ghosts/rse1.gho"), demo_arp: Some("Ghosts/rse1.arp"), setup: "Physics/school/gravel.lsp", gold: 70.0 },
+    SchoolLessonSpec { code: "B3", adv: false, title_key: "BRK_T_GRAVEL", default_title: "Gravel Braking", stage_id: 83, surface: "Gravel", ghost: Some("Ghosts/rse2.gho"), demo_arp: Some("Ghosts/rse2.arp"), setup: "Physics/school/gravel.lsp", gold: 9.0 },
+    SchoolLessonSpec { code: "B4", adv: false, title_key: "POS_A_GEAR_CHNG", default_title: "Corner Sequencing", stage_id: 82, surface: "Gravel", ghost: Some("Ghosts/rse3.gho"), demo_arp: Some("Ghosts/rse3.arp"), setup: "Physics/school/gravel.lsp", gold: 25.0 },
+    SchoolLessonSpec { code: "B5", adv: false, title_key: "SPST_TRIAL", default_title: "Basic Graduation Test", stage_id: 80, surface: "Gravel", ghost: Some("Ghosts/rse0.gho"), demo_arp: None, setup: "Physics/school/gravel.lsp", gold: 90.0 },
+    SchoolLessonSpec { code: "B6", adv: false, title_key: "TAKE_A_RIDE", default_title: "Richard Burns Demo", stage_id: 79, surface: "Gravel", ghost: None, demo_arp: Some("Ghosts/rse5.arp"), setup: "Physics/school/gravel.lsp", gold: 78.0 },
+    SchoolLessonSpec { code: "A1", adv: true, title_key: "HBT_GRAVEL", default_title: "Gravel Handbrake Turn", stage_id: 78, surface: "Gravel", ghost: Some("Ghosts/rse6.gho"), demo_arp: Some("Ghosts/rse6.arp"), setup: "Physics/school/gravel.lsp", gold: 17.0 },
+    SchoolLessonSpec { code: "A2", adv: true, title_key: "OVRS1_LFBR", default_title: "Left-Foot Braking", stage_id: 77, surface: "Gravel", ghost: Some("Ghosts/rse7.gho"), demo_arp: Some("Ghosts/rse7.arp"), setup: "Physics/school/gravel.lsp", gold: 13.0 },
+    SchoolLessonSpec { code: "A3", adv: true, title_key: "OVRS2_LO", default_title: "Lift-Off Oversteer", stage_id: 76, surface: "Gravel", ghost: Some("Ghosts/rse8.gho"), demo_arp: Some("Ghosts/rse8.arp"), setup: "Physics/school/gravel.lsp", gold: 12.0 },
+    SchoolLessonSpec { code: "A4", adv: true, title_key: "PWRSLIDE", default_title: "Powerslide", stage_id: 84, surface: "Gravel", ghost: Some("Ghosts/rse9.gho"), demo_arp: Some("Ghosts/rse9.arp"), setup: "Physics/school/gravel.lsp", gold: 13.0 },
+    SchoolLessonSpec { code: "A5", adv: true, title_key: "TAR_B_HANDLING", default_title: "Tarmac Handling", stage_id: 85, surface: "Tarmac", ghost: None, demo_arp: None, setup: "Physics/school/tarmac.lsp", gold: 22.0 },
+    SchoolLessonSpec { code: "A6", adv: true, title_key: "BRK_T_TARMAC", default_title: "Tarmac Braking", stage_id: 86, surface: "Tarmac", ghost: Some("Ghosts/rse11.gho"), demo_arp: Some("Ghosts/rse11.arp"), setup: "Physics/school/tarmac.lsp", gold: 9.0 },
+    SchoolLessonSpec { code: "A8", adv: true, title_key: "HBT_TARMAC", default_title: "Tarmac Handbrake Turn", stage_id: 73, surface: "Tarmac", ghost: Some("Ghosts/rse12.gho"), demo_arp: Some("Ghosts/rse12.arp"), setup: "Physics/school/tarmac.lsp", gold: 13.0 },
+    SchoolLessonSpec { code: "A9", adv: true, title_key: "SFT_SUSP", default_title: "Soft Suspension Feel", stage_id: 88, surface: "Gravel", ghost: Some("Ghosts/rse13.gho"), demo_arp: None, setup: "Physics/school/sfgravel.lsp", gold: 35.0 },
+    SchoolLessonSpec { code: "A10", adv: true, title_key: "HRD_SUSP", default_title: "Stiff Suspension Feel", stage_id: 89, surface: "Gravel", ghost: None, demo_arp: None, setup: "Physics/school/tarmac.lsp", gold: 35.0 },
+    SchoolLessonSpec { code: "A11", adv: true, title_key: "SCND_FLICK", default_title: "Scandinavian Flick", stage_id: 75, surface: "Gravel", ghost: Some("Ghosts/rse15.gho"), demo_arp: Some("Ghosts/rse15.arp"), setup: "Physics/school/gravel.lsp", gold: 11.0 },
+    SchoolLessonSpec { code: "A12", adv: true, title_key: "QUAL_TRIAL", default_title: "Final Rally School Test", stage_id: 74, surface: "Gravel", ghost: Some("Ghosts/rse5.gho"), demo_arp: None, setup: "Physics/school/gravel.lsp", gold: 80.0 },
 ];
 
 impl RallySchoolCurriculum {
@@ -164,6 +224,7 @@ impl RallySchoolCurriculum {
                 stage_id: sp.stage_id,
                 surface: sp.surface.to_string(),
                 ghost_rbz_entry: sp.ghost.map(str::to_string),
+                demo_arp_rbz_entry: sp.demo_arp.map(str::to_string),
                 school_setup_entry: sp.setup.to_string(),
                 gold_time_s: sp.gold,
                 silver_time_s: sp.gold * 1.12,
@@ -1151,5 +1212,52 @@ mod tests {
         assert!(tr.evaluate_pass().is_err(), "A1 must fail without handbrake turn");
         tr.update(55.0, 1.4, 1.0, false, 0.5);
         assert!(tr.evaluate_pass().is_ok(), "A1 should pass once speed + handbrake satisfied");
+    }
+
+    #[test]
+    fn school_arp_demo_table_matches_retail_and_loads_all_eleven_recordings() {
+        let school = RallySchoolCurriculum::build(None);
+        // Exact retail 17-lesson `.arp` demo bitmap from `RBR!0x00565920` / `0x0056594c`.
+        let expected_demo_bitmap = [
+            false, true, true, true, false, true, true, true, true, true, false, true, true, false,
+            false, true, false,
+        ];
+        let actual_bitmap: Vec<bool> = school.lessons.iter().map(RallySchoolLesson::has_demo_arp).collect();
+        assert_eq!(actual_bitmap, expected_demo_bitmap);
+
+        // `B6` (Richard Burns Demo, stage 79) uses `Ghosts/rse5.arp` both as demo and fallback ghost.
+        let b6 = &school.lessons[5];
+        assert_eq!(b6.code, "B6");
+        assert_eq!(b6.stage_id, 79);
+        assert!(b6.ghost_rbz_entry.is_none());
+        assert_eq!(b6.demo_arp_rbz_entry.as_deref(), Some("Ghosts/rse5.arp"));
+        assert!(b6.has_instructor_ghost());
+
+        let game_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !game_root.join("ghosts.rbz").is_file() {
+            return;
+        }
+        let mut loaded_demos = 0usize;
+        for lesson in &school.lessons {
+            let stage_spec = format!("Maps/track-{}_M", lesson.stage_id);
+            let demo = lesson.load_demo_arp_recording(&game_root, &stage_spec);
+            if lesson.has_demo_arp() {
+                let rec = demo.expect("shipped .arp demo must load");
+                assert!(!rec.frames.is_empty(), "{} empty demo", lesson.code);
+                assert_eq!(rec.header.car_path, "car-slot-5");
+                assert_eq!(rec.header.physics_pack, "slot-5");
+                assert!(rec.duration_s() > 7.0, "{} short demo", lesson.code);
+                loaded_demos += 1;
+            } else {
+                assert!(demo.is_none(), "{} should not have .arp demo", lesson.code);
+            }
+        }
+        assert_eq!(loaded_demos, 11);
+
+        let b6_ghost = b6
+            .load_instructor_ghost_recording(&game_root, "Maps/track-79_M")
+            .expect("B6 instructor ghost falls back to rse5.arp");
+        assert_eq!(b6_ghost.frames.len(), 1181);
+        assert!((b6_ghost.duration_s() - 94.40).abs() < 0.05);
     }
 }
