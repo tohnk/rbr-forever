@@ -3360,3 +3360,271 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
         "R-2: alpha=0.94 frit (green={g94}) must stay more opaque than alpha=0.85 (green={g85})"
     );
 }
+
+#[test]
+fn fnc_cloth_tearing_reset_and_living_world_setpieces_gpu() {
+    use rbr_render::fence_cloth::{
+        FenceCarCollider, FenceClothChainDef, FenceClothPostDef, emit_rest_fence_posts,
+        emit_rest_fence_spans,
+    };
+    use rbr_render::{CharacterBehaviorKind, spawn_stage_start_marshals};
+
+    // 1. Dynamic tearing `.fnc` rally tape on GPU: intact -> car impact tears & droops -> reset restores.
+    let mut scene = SceneData::new();
+    let posts = vec![
+        FenceClothPostDef {
+            foot: Vec3::new(-1.5, 0.0, 0.0),
+            color: [1.0, 0.25, 0.15, 1.0],
+            valid_span_to_next: true,
+        },
+        FenceClothPostDef {
+            foot: Vec3::new(1.5, 0.0, 0.0),
+            color: [1.0, 0.25, 0.15, 1.0],
+            valid_span_to_next: false,
+        },
+    ];
+    let span_style = rbr_formats::fnc::RETAIL_FENCE_STYLES[0];
+    let post_style = rbr_formats::fnc::RETAIL_FENCE_STYLES[4];
+    let svbase = scene.vertices.len() as u32;
+    let sibase = scene.indices.len() as u32;
+    let (sv, si, smin, smax) =
+        emit_rest_fence_spans(&posts, span_style, &mut scene.vertices, &mut scene.indices);
+    let span_draw_idx = scene.draws.len();
+    scene.draws.push(rbr_render::DrawSurface {
+        layer: RenderLayer::Cutout,
+        lod: LodClass::Always,
+        bounds_center: (smin + smax) * 0.5,
+        bounds_min: smin,
+        bounds_max: smax,
+        min_draw_dist: 0.0,
+        max_draw_dist: 260.0,
+        vertex_offset: svbase,
+        first_index: sibase,
+        index_count: si,
+        tex0: 0,
+        tex1: None,
+        tex2: None,
+        tex3: None,
+        has_second_tex: false,
+        vert_lerp_blend: false,
+        btb_shader_mode: BtbShaderMode::Standard,
+        specular_color: [1.0; 3],
+        alpha_cutout: true,
+        alpha_ref: 0.04,
+        lit: false,
+        is_sky: false,
+        emissive_boost: 0.0,
+        base_color: [1.0; 4],
+        shininess: 0.0,
+        transform_slot: 0,
+        light_switch: None,
+        detachable_panel: None,
+        crew_role: None,
+        is_rearview_mirror: false,
+        is_player_car: false,
+        start_clock_lamp: None,
+        animated_char_idx: None,
+        source_prop_id: None,
+        car_wear_flags: 0,
+        car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
+    });
+    let pvbase = scene.vertices.len() as u32;
+    let pibase = scene.indices.len() as u32;
+    let (pv, pi, pmin, pmax) =
+        emit_rest_fence_posts(&posts, post_style, &mut scene.vertices, &mut scene.indices);
+    let post_draw_idx = scene.draws.len();
+    scene.draws.push(rbr_render::DrawSurface {
+        layer: RenderLayer::Cutout,
+        lod: LodClass::Always,
+        bounds_center: (pmin + pmax) * 0.5,
+        bounds_min: pmin,
+        bounds_max: pmax,
+        min_draw_dist: 0.0,
+        max_draw_dist: 220.0,
+        vertex_offset: pvbase,
+        first_index: pibase,
+        index_count: pi,
+        tex0: 0,
+        tex1: None,
+        tex2: None,
+        tex3: None,
+        has_second_tex: false,
+        vert_lerp_blend: false,
+        btb_shader_mode: BtbShaderMode::Standard,
+        specular_color: [1.0; 3],
+        alpha_cutout: false,
+        alpha_ref: 0.0,
+        lit: false,
+        is_sky: false,
+        emissive_boost: 0.0,
+        base_color: [0.35, 0.28, 0.20, 1.0],
+        shininess: 0.0,
+        transform_slot: 0,
+        light_switch: None,
+        detachable_panel: None,
+        crew_role: None,
+        is_rearview_mirror: false,
+        is_player_car: false,
+        start_clock_lamp: None,
+        animated_char_idx: None,
+        source_prop_id: None,
+        car_wear_flags: 0,
+        car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Clamp,
+        lamp_role: None,
+        car_plastic_opacity: false,
+    });
+    scene.fence_chains.push(FenceClothChainDef {
+        span_style,
+        post_style,
+        is_barbed_wire: false,
+        posts,
+        span_draw_idx: Some(span_draw_idx),
+        span_vertex_start: svbase,
+        span_vertex_count: sv,
+        post_draw_idx: Some(post_draw_idx),
+        post_vertex_start: pvbase,
+        post_vertex_count: pv,
+        rest_bounds_min: smin.min(pmin),
+        rest_bounds_max: smax.max(pmax),
+    });
+
+    let cam = Camera::look_at(Vec3::new(0.0, 0.85, -3.2), Vec3::new(0.0, 0.85, 0.0), 55.0);
+    let mut renderer = Renderer::new_headless(&scene).expect("fence cloth renderer");
+    assert_eq!(renderer.fence_cloth_chain_count(), 1);
+    let intact = renderer.render_to_rgba8(256, 144, &cam).expect("intact render");
+
+    for step in 0..40 {
+        let z = -1.5 + (step as f32) * (15.0 / 60.0);
+        let car = FenceCarCollider {
+            center_render: Vec3::new(0.0, 0.7, z),
+            rot_render: glam::Mat3::IDENTITY,
+            half_extents: Vec3::new(0.9, 0.65, 2.0),
+            vel_render: Vec3::new(0.0, 0.0, 15.0),
+        };
+        renderer.update_fence_cloth(1.0 / 60.0, Some(&car), Vec3::new(1.0, 0.0, 0.5));
+    }
+    assert!(renderer.is_fence_chain_torn(0), "GPU fence chain must tear after car impact");
+    let torn = renderer.render_to_rgba8(256, 144, &cam).expect("torn render");
+    let diff_torn = count_diff_pixels(&intact, &torn, 12);
+    assert!(
+        diff_torn > 80,
+        "torn & drooping .fnc tape must visibly differ from intact baseline (diff={diff_torn} px)"
+    );
+
+    renderer.reset_fence_cloth();
+    assert!(!renderer.is_fence_chain_torn(0));
+    let restored = renderer.render_to_rgba8(256, 144, &cam).expect("restored render");
+    assert_eq!(
+        count_diff_pixels(&intact, &restored, 1),
+        0,
+        "reset_fence_cloth must restore pixel-identical intact fence geometry"
+    );
+
+    // 2. Shipped Living-World Set-Pieces: Rescue Helicopter transparent rotors + no_cull + live
+    //    Stretcher pose, Car-Flip spectators visibility, and BirdStrike 2-clip FSM + impact emit.
+    let Some(root) = game_root() else {
+        return;
+    };
+    if !root.join("Maps/track-41_M.lbs").is_file() {
+        return;
+    }
+    let mut stage_scene =
+        load_stage(&root, &StageLoadOptions::new("Maps/track-41_M")).expect("load track-41_M");
+    stage_scene.game_root = Some(root.clone());
+    let _ = spawn_stage_start_marshals(&root, &mut stage_scene, |_, _, y| y);
+
+    // Verify Rescue Helicopter preloaded with transparent Rotor material and `no_cull`.
+    let heli_idx = stage_scene
+        .animated_characters
+        .iter()
+        .position(|c| matches!(c.behavior, CharacterBehaviorKind::RescueHelicopter))
+        .expect("RescueHelicopter must be preloaded");
+    assert!(stage_scene.animated_characters[heli_idx].no_cull);
+    assert!(stage_scene.animated_characters[heli_idx].hidden);
+    assert!(
+        stage_scene
+            .draws
+            .iter()
+            .any(|d| d.animated_char_idx == Some(heli_idx) && d.layer == RenderLayer::Transparent),
+        "rescuechopper Rotor material must route to RenderLayer::Transparent"
+    );
+    assert!(
+        stage_scene
+            .animated_characters
+            .iter()
+            .filter(|c| matches!(c.behavior, CharacterBehaviorKind::CarFlipSpectator { .. }))
+            .count()
+            == 5,
+        "all 5 regional car-flip spectator slots must preload on track-41_M"
+    );
+
+    let mut r_stage = Renderer::new_headless(&stage_scene).expect("stage renderer");
+    assert!(
+        r_stage.fence_cloth_chain_count() > 0,
+        "track-41_M must populate live FenceClothSim chains"
+    );
+
+    // Activate Rescue Helicopter at elapsed=5.0 s -> live default/Stretcher poses exist > 100 m out!
+    let anchor = stage_scene.start_pose.position + Vec3::Y * 10.0;
+    r_stage.set_rescue_helicopter_state(true, 5.0, anchor, 0.0);
+    r_stage.update_animated_characters(5.0);
+    let pose5 = r_stage
+        .rescue_heli_world_poses()
+        .expect("active Rescue Helicopter must expose live bone poses");
+    r_stage.set_rescue_helicopter_state(true, 22.5, anchor, 0.0);
+    r_stage.update_animated_characters(22.5);
+    let pose22 = r_stage
+        .rescue_heli_world_poses()
+        .expect("Rescue Helicopter takeoff clip pose");
+    assert!(
+        pose5.default_world.distance(pose22.default_world) > 100.0,
+        "Rescue Helicopter must fly in >100 m from t=5 s to hover at t=22.5 s"
+    );
+
+    // Car-flip trigger & hide cycle + screen fade overlay render cleanly without GPU error.
+    r_stage.trigger_car_flip(stage_scene.start_pose.position, Vec3::NEG_Z, 1, |_, _, y| y);
+    r_stage.update_animated_characters(23.0);
+    r_stage.set_screen_fade_alpha(1.0);
+    let fade_cam = Camera::look_at(anchor, anchor + Vec3::NEG_Z * 10.0, 60.0);
+    let faded = r_stage.render_to_rgba8(64, 36, &fade_cam).expect("faded render");
+    assert!(
+        faded.chunks_exact(4).all(|px| px[0] <= 2 && px[1] <= 2 && px[2] <= 2),
+        "screen_fade_alpha=1.0 must render solid black fade over 3D scene"
+    );
+    r_stage.hide_car_flip();
+    r_stage.set_screen_fade_alpha(0.0);
+
+    // BirdStrike FSM: track-41_M (montblanc, denom=1) arms birdstrike placements; moving car onto
+    // placement triggers strike1a -> emits impact at t=0.50 s -> finishes strike1b at t=2.0 s.
+    if let Some(bs) = stage_scene
+        .animated_characters
+        .iter()
+        .find(|c| matches!(c.behavior, CharacterBehaviorKind::BirdStrike { .. }))
+    {
+        r_stage.set_force_birdstrike(true);
+        let bs_pos = bs.rest_world_matrix.w_axis.truncate();
+        r_stage.set_vehicle_pose(
+            glam::Mat4::from_translation(bs_pos),
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+        );
+        let mut total_impacts = 0usize;
+        let mut t = 24.0f32;
+        for _ in 0..50 {
+            t += 0.05;
+            r_stage.update_animated_characters(t);
+            total_impacts += r_stage.drain_birdstrike_impacts().len();
+        }
+        assert!(
+            total_impacts >= 1,
+            "moving car through montblanc BirdStrike trigger must emit BirdstrikeImpact at end of strike1a"
+        );
+    }
+}

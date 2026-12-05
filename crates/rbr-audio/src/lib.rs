@@ -2309,6 +2309,9 @@ impl AudioEngine {
                 StageEvent::SuspensionHit { intensity } => {
                     self.trigger_suspension_hit(*intensity);
                 }
+                StageEvent::OutsideAssistanceCarReset { .. }
+                | StageEvent::SpectatorFlipStart { .. }
+                | StageEvent::SpectatorFlipEnd => {}
             }
         }
     }

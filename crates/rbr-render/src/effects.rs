@@ -430,6 +430,56 @@ impl EffectsRenderer {
         (v as f32) / ((1u32 << 24) as f32)
     }
 
+    /// Emits radial rotor-downwash dust plumes beneath the Rescue Helicopter (`RBR!0x0049bf90`:
+    /// active when `heli_agl < 30 m`, radial speed `15 m/s`, vertical lift `+0.5 m/s`).
+    pub(crate) fn emit_helicopter_downwash(
+        &mut self,
+        ground_pos: Vec3,
+        intensity_01: f32,
+        is_snow: bool,
+        dt: f32,
+    ) {
+        if !ground_pos.is_finite() || !intensity_01.is_finite() || !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let intensity = intensity_01.clamp(0.0, 1.0);
+        if intensity <= 0.01 {
+            return;
+        }
+        let count = ((intensity * dt * 95.0).round() as usize).clamp(1, 12);
+        let color = if is_snow {
+            [0.86, 0.89, 0.94]
+        } else {
+            [0.64, 0.56, 0.45]
+        };
+        for _ in 0..count {
+            if self.particles.len() >= MAX_PARTICLES {
+                break;
+            }
+            let ang = self.next_rand01() * std::f32::consts::TAU;
+            let rad = 0.6 + self.next_rand01() * 2.8;
+            let spd = 9.0 + self.next_rand01() * 6.0;
+            let vy = 0.5 + self.next_rand01() * 0.9;
+            let lifetime = 0.75 + self.next_rand01() * 0.65;
+            let seed = self.next_rand01();
+            let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
+            self.particles.push(Particle {
+                pos: ground_pos + dir * rad + Vec3::Y * 0.25,
+                vel: dir * spd + Vec3::Y * vy,
+                age: 0.0,
+                lifetime,
+                size_start: 0.65,
+                size_end: 2.8,
+                color,
+                base_alpha: (0.28 + 0.34 * intensity).clamp(0.0, 0.65),
+                gravity: -0.35,
+                drag: 2.2,
+                mode: 0.0,
+                seed,
+            });
+        }
+    }
+
     /// Advances active particles and emits new skidmark ribbon segments + surface-aware wheel
     /// spray plumes/clods for the 4 wheels.
     pub(crate) fn update(&mut self, wheels: &[WheelEffectInput; 4], dt: f32) {

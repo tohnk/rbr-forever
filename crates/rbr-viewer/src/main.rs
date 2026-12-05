@@ -84,7 +84,8 @@ use rbr_render::renderer::request_device;
 use rbr_render::{
     AssetCache, Atmosphere, Camera, CameraPreset, CarLightDamageState, CarLoadOptions,
     DEFAULT_MAX_CACHE_BYTES, DepthOfFieldParams, DetachedPanelPose, DriverAnimInput,
-    DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudCustomization,
+    DynamicPropRenderItem, EffectSurfaceKind, FenceCarCollider, HudBannerDisplay, HudBannerKind,
+    HudCustomization,
     HudDashMode, HudLampState, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
     HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, HudPracticeBadge, HudState,
     HudWarnings, LoadingOverlayState, MenuHit, MenuTab, MenuTone, PaceNoteEditorHit,
@@ -190,6 +191,7 @@ struct CliArgs {
     height: u32,
     msaa_samples: u32,
     bloom_enabled: bool,
+    force_birdstrike: bool,
     screenshot: Option<PathBuf>,
 }
 
@@ -234,6 +236,7 @@ impl CliArgs {
             height: 720,
             msaa_samples: 4,
             bloom_enabled: true,
+            force_birdstrike: false,
             screenshot: None,
         }
     }
@@ -317,6 +320,7 @@ where
     let mut height = 720u32;
     let mut msaa_samples = 4u32;
     let mut bloom_enabled = true;
+    let mut force_birdstrike = false;
     let mut screenshot = None;
 
     while let Some(flag) = args.next() {
@@ -463,6 +467,7 @@ where
                 };
             }
             "--no-bloom" => bloom_enabled = false,
+            "--force-birdstrike" => force_birdstrike = true,
             "--screenshot" | "--out" => {
                 screenshot = Some(PathBuf::from(
                     args.next().ok_or("--screenshot requires a path")?,
@@ -522,6 +527,7 @@ where
         height: height.clamp(64, 4320),
         msaa_samples,
         bloom_enabled,
+        force_birdstrike,
         screenshot,
     };
     validate_cli_args(&cli)?;
@@ -3632,6 +3638,21 @@ fn sync_renderer_to_replay_pose_localized(
         true,
     ));
     renderer.update_animated_characters(rrig.player.time_s);
+    if dt_precip > 0.0 {
+        let (_, car_rot, car_pos) = pose.body_render_mat.to_scale_rotation_translation();
+        let collider = FenceCarCollider {
+            center_render: car_pos + Vec3::Y * 0.68,
+            rot_render: glam::Mat3::from_quat(car_rot),
+            half_extents: Vec3::new(0.88, 0.65, 2.05),
+            vel_render: car_vel_render,
+        };
+        let wind_r = Vec3::new(
+            0.5 + 1.5 * rrig.weather_preset.precipitation_intensity,
+            0.0,
+            0.3 + 0.9 * rrig.weather_preset.precipitation_intensity,
+        );
+        renderer.update_fence_cloth(dt_precip, Some(&collider), wind_r);
+    }
     renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
     // Always submit replay `HudState` so `!rrig.show_hud` activates `HudDashMode::Off` while
     // keeping critical banners (e.g. `"REPLAY PAUSED"`) visible.
@@ -6209,6 +6230,7 @@ impl ViewerApp {
         }
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.reset_triggered_characters();
+            renderer.reset_fence_cloth();
             renderer.clear_windscreen();
         }
     }
@@ -8283,6 +8305,7 @@ impl ViewerApp {
                 }
             }
             if let Some(mut renderer) = self.renderer.take() {
+                renderer.set_force_birdstrike(self.cli.force_birdstrike);
                 renderer.set_ui_locale(self.menu.build_ui_locale_labels());
                 let pause = self.build_pause_overlay();
                 let results = self.build_stage_results_overlay();
@@ -10730,6 +10753,14 @@ impl ViewerApp {
                 rig.input_label = "KB".to_string();
             }
 
+            // Retail outside-assistance (`4.0 s`, `0x004e8df0`) and Rescue Helicopter (`30.0 s`,
+            // `0x004e8fe7`) control lockout holds brake and blocks throttle/steering input.
+            if rig.session.control_lock_remaining_s > 0.0 {
+                inputs.throttle = 0.0;
+                inputs.steer = 0.0;
+                inputs.handbrake = 0.0;
+                inputs.brake = 1.0;
+            }
             rig.last_inputs = inputs;
             let mut events = if restarted_this_frame {
                 Vec::new()
@@ -11026,7 +11057,50 @@ impl ViewerApp {
                 .school_tracker
                 .as_ref()
                 .map(SchoolTriggerSession::hud_objective_prompt);
+            let mut birdstrike_hits_this_frame = 0usize;
             if let Some(renderer) = self.renderer.as_mut() {
+                // Dispatch retail `CSigInitSpectatorFlipAnimation` start/end events (`0x00575ce0`).
+                for ev in &events {
+                    match ev {
+                        StageEvent::SpectatorFlipStart {
+                            flip_mode,
+                            pos_phys,
+                            fwd_phys,
+                        } => {
+                            let pos_r = phys_to_render(*pos_phys);
+                            let fwd_r = phys_to_render(*fwd_phys);
+                            renderer.trigger_car_flip(pos_r, fwd_r, *flip_mode, |x, z, fallback_y| {
+                                let p = render_to_phys(Vec3::new(x, fallback_y, z));
+                                rig.stage_collision
+                                    .ground_below(p.x, p.y, p.z + 1.5)
+                                    .map_or(fallback_y, |g| g.position.z)
+                            });
+                        }
+                        StageEvent::SpectatorFlipEnd => {
+                            renderer.hide_car_flip();
+                        }
+                        _ => {}
+                    }
+                }
+                // Sync Rescue Helicopter 3D rig (`SGS/rescuechopper.sgs`, `RBR!0x0049bc90`).
+                if rig.session.is_rescue_helicopter_active() {
+                    let car_p = rig.sim.state.cog_pos_phys;
+                    let gy = rig
+                        .stage_collision
+                        .ground_below(car_p.x, car_p.y, car_p.z + 2.0)
+                        .map_or(car_p.z, |g| g.position.z);
+                    let anchor_r = phys_to_render(Vec3::new(car_p.x, car_p.y, gy + 10.0));
+                    renderer.set_rescue_helicopter_state(
+                        true,
+                        rig.session.rescue_heli_elapsed_s,
+                        anchor_r,
+                        rig.session.rescue_heli_yaw_rad,
+                    );
+                } else {
+                    renderer.set_rescue_helicopter_state(false, 0.0, Vec3::ZERO, 0.0);
+                }
+                renderer.set_screen_fade_alpha(rig.session.screen_fade_alpha());
+
                 sync_renderer_to_sim_localized(
                     renderer,
                     rig,
@@ -11036,6 +11110,32 @@ impl ViewerApp {
                     &bindings,
                     Some(&self.menu),
                 );
+                birdstrike_hits_this_frame = renderer.drain_birdstrike_impacts().len();
+                if rig.session.is_rescue_helicopter_active() {
+                    renderer.update_rescue_helicopter_downwash(drive_dt, |x, z, fallback_y| {
+                        let p = render_to_phys(Vec3::new(x, fallback_y, z));
+                        rig.stage_collision
+                            .ground_below(p.x, p.y, p.z + 3.0)
+                            .map_or(fallback_y, |g| g.position.z)
+                    });
+                }
+                // Step dynamic tearing `.fnc` cloth (`NStickSystem`, `RBR!0x00602240`) against car OBB.
+                if drive_dt > 0.0 {
+                    let body_r = rig.sim.state.render_body_matrix();
+                    let (_, car_rot, car_pos) = body_r.to_scale_rotation_translation();
+                    let car_collider = FenceCarCollider {
+                        center_render: car_pos + Vec3::Y * 0.68,
+                        rot_render: glam::Mat3::from_quat(car_rot),
+                        half_extents: Vec3::new(0.88, 0.65, 2.05),
+                        vel_render: phys_to_render(rig.sim.state.linear_vel_phys),
+                    };
+                    let wind_r = Vec3::new(
+                        0.6 + 1.8 * rig.weather_preset.precipitation_intensity,
+                        0.0,
+                        0.35 + 1.0 * rig.weather_preset.precipitation_intensity,
+                    );
+                    renderer.update_fence_cloth(drive_dt, Some(&car_collider), wind_r);
+                }
                 renderer.update_effects(&wheel_fx, drive_dt);
                 renderer.update_precipitation(
                     drive_dt,
@@ -11058,7 +11158,52 @@ impl ViewerApp {
 
             let mut needs_free_cam = false;
             let mut active_tv_frame: Option<TvCameraFrame> = None;
-            if rig.cam_mode == DriveCameraMode::TracksideTv {
+            let rescue_heli_pose = self
+                .renderer
+                .as_ref()
+                .and_then(Renderer::rescue_heli_world_poses);
+            if rig.session.is_rescue_helicopter_active()
+                && let Some(heli) = rescue_heli_pose
+            {
+                // Retail Mode-8 Rescue Helicopter observer camera (`RBR!0x0049bc90` + `0x00485010`):
+                // fixed eye 30 m along driveline (+1.8 m above terrain) tracking live `"Stretcher"`.
+                let obs_dist = (rig.session.projection.distance_m
+                    - rig.session.rescue_heli_cam_dir * 30.0)
+                    .clamp(0.0, rig.session.driveline.total_length_m());
+                let obs_phys = rig
+                    .session
+                    .driveline
+                    .sample_at_distance(obs_dist)
+                    .map_or(rig.sim.state.cog_pos_phys, |(p, _)| p);
+                let gy = rig
+                    .stage_collision
+                    .ground_below(obs_phys.x, obs_phys.y, obs_phys.z + 5.0)
+                    .map_or(obs_phys.z, |g| g.position.z);
+                let eye_r = phys_to_render(Vec3::new(obs_phys.x, obs_phys.y, gy + 1.8));
+                self.camera = Camera::look_at(eye_r, heli.stretcher_world, 52.0);
+            } else if rig.session.outside_assistance_flip_active
+                && let Some(flip_mode) = rig.session.outside_assistance_flip_mode
+            {
+                // Retail Mode-13 Spectator Car-Flip camera (`RBR!0x00487980`): car-local RBR Z-up
+                // offset clamped `>= ground_z + 1.0 m`, aiming at `car_pos + 1.5 * car_fwd`.
+                let local_off_phys = match flip_mode {
+                    1 => Vec3::new(-6.63, 2.668, 0.967),
+                    2 => Vec3::new(3.709, 3.709, 1.041),
+                    _ => Vec3::new(-3.919, -4.49, 0.86),
+                };
+                let car_p = rig.sim.state.cog_pos_phys;
+                let car_fwd = rig.sim.state.orientation_phys * Vec3::NEG_Y;
+                let mut eye_p = car_p + rig.sim.state.orientation_phys * local_off_phys;
+                if let Some(g) = rig
+                    .stage_collision
+                    .ground_below(eye_p.x, eye_p.y, eye_p.z + 5.0)
+                {
+                    eye_p.z = eye_p.z.max(g.position.z + 1.0);
+                }
+                let target_p = car_p + car_fwd * 1.5;
+                self.camera =
+                    Camera::look_at(phys_to_render(eye_p), phys_to_render(target_p), 52.0);
+            } else if rig.cam_mode == DriveCameraMode::TracksideTv {
                 let dist_m = rig.session.projection.distance_m;
                 let tv = rig.tv_cam.evaluate(
                     dist_m,
@@ -11208,10 +11353,18 @@ impl ViewerApp {
                     audio.set_spatial_acoustics(refl_l, refl_r, doppler_ratio);
                 }
                 let tv_active = active_tv_frame.is_some_and(|tv| !tv.is_car_cut());
-                let heli_lvl = active_tv_frame
-                    .filter(|tv| tv_active && tv.is_helicopter)
-                    .map_or(0.0, |_| 1.0);
-                audio.set_tv_camera_audio(tv_active, heli_lvl, heli_lvl > 0.0);
+                let (heli_lvl, heli_cockpit) = if let Some(heli) = rescue_heli_pose {
+                    // Retail `CSoundEffects::UpdateRescueHeli` (`0x004d5a30`): 3D exterior `heli_g.wav`
+                    // attenuated from live `"default"` fuselage bone to Mode-8 observer eye.
+                    let dist = heli.default_world.distance(self.camera.eye).max(1.0);
+                    ((50.0 / dist).clamp(0.0, 1.0), false)
+                } else {
+                    let lvl = active_tv_frame
+                        .filter(|tv| tv_active && tv.is_helicopter)
+                        .map_or(0.0, |_| 1.0);
+                    (lvl, lvl > 0.0)
+                };
+                audio.set_tv_camera_audio(tv_active, heli_lvl, heli_cockpit);
                 if let Some(tv) = active_tv_frame {
                     let switched = rig.last_tv_cam_id != Some(tv.active_cam_id);
                     let had_prev = rig.last_tv_cam_id.is_some();
@@ -11301,6 +11454,18 @@ impl ViewerApp {
                 for &pi in &newly_detached_panels[..newly_detached_count] {
                     let pan = if pi.is_multiple_of(2) { -0.45 } else { 0.45 };
                     audio.trigger_impact(0.92, ImpactAudioKind::PanelDetach, pan);
+                }
+                if birdstrike_hits_this_frame > 0 {
+                    // Retail `RBR!0x005f7670`: gate `birdhit.wav` to Reduced/Realistic damage (`>= 2`).
+                    let dmg_lvl: u8 = match rig.session.assistance_rule {
+                        OutsideAssistanceRule::DamageOffOrSafe => 1,
+                        OutsideAssistanceRule::DamageReduced => 2,
+                        OutsideAssistanceRule::DamageRealistic => 3,
+                        OutsideAssistanceRule::SeasonTier(tier) => tier.clamp(1, 3),
+                    };
+                    for _ in 0..birdstrike_hits_this_frame {
+                        audio.trigger_birdstrike(dmg_lvl);
+                    }
                 }
                 audio.handle_stage_events(&events);
             }

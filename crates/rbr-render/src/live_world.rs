@@ -17,7 +17,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat3, Mat4, Vec3};
 use rbr_formats::dds::DdsImage;
-use rbr_formats::ini::{CarLightFlareDef, CarLightKind};
+use rbr_formats::ini::{CarLightFlareDef, CarLightKind, IniDoc};
 use rbr_formats::lbs::{LbsAnimatedPlacement, LbsAnimationGroup, LbsUvAddressMode};
 use rbr_formats::scripts::ScriptsIndex;
 use rbr_formats::sga::SgaAnimation;
@@ -46,6 +46,7 @@ const START_CLOCK_GLYPH_U_STEP: f32 = 0.078_125;
 pub struct CharacterSpawnOptions<'a> {
     pub sga_rel_path: Option<&'a str>,
     pub action_sga_rel_path: Option<&'a str>,
+    pub secondary_action_sga_rel_path: Option<&'a str>,
     pub world_matrix: Mat4,
     pub transform_slot: u32,
     pub crew_role: Option<CrewRole>,
@@ -57,6 +58,14 @@ pub struct CharacterSpawnOptions<'a> {
     pub unit_scale_override: Option<f32>,
     /// Original `.lbs` `(2, 14)` `node_id` for `.dls` `AnimationTrigger` velocity-lead matching (`RR-13`).
     pub node_id: Option<u32>,
+    /// Bypasses `125 m` CPU skinning cull and `220 m` draw cull (`LoadCharacterNoCull`).
+    pub no_cull: bool,
+    /// Starts hidden until activated at runtime (car-flip spectators, rescue helicopter).
+    pub hidden: bool,
+    /// Pre-rolled armed flag for `BirdStrike` (`1 / spawn_prob_denom` roll).
+    pub birdstrike_armed: bool,
+    /// Seeded windscreen UV `(u ∈ [0.1,0.9], v ∈ [0.3,0.7])` for `BirdStrike`.
+    pub birdstrike_uv: [f32; 2],
 }
 
 impl Default for CharacterSpawnOptions<'_> {
@@ -64,6 +73,7 @@ impl Default for CharacterSpawnOptions<'_> {
         Self {
             sga_rel_path: None,
             action_sga_rel_path: None,
+            secondary_action_sga_rel_path: None,
             world_matrix: Mat4::IDENTITY,
             transform_slot: 0,
             crew_role: None,
@@ -73,6 +83,10 @@ impl Default for CharacterSpawnOptions<'_> {
             ambient_tint: [1.0, 1.0, 1.0, 1.0],
             unit_scale_override: None,
             node_id: None,
+            no_cull: false,
+            hidden: false,
+            birdstrike_armed: false,
+            birdstrike_uv: [0.5, 0.5],
         }
     }
 }
@@ -190,11 +204,29 @@ fn load_character_cached(
     let action_animation_arc = opts
         .action_sga_rel_path
         .and_then(|rel| cache.load_sga(game_root, rel));
+    let secondary_action_animation_arc = opts
+        .secondary_action_sga_rel_path
+        .and_then(|rel| cache.load_sga(game_root, rel));
     let character = (*character_arc).clone();
     let animation = animation_arc.map(|a| (*a).clone());
     let action_animation = action_animation_arc.map(|a| (*a).clone());
+    let secondary_action_animation = secondary_action_animation_arc.map(|a| (*a).clone());
 
-    let mut mat_tex_map: BTreeMap<String, (usize, [f32; 3])> = BTreeMap::new();
+    // Optional sibling `<stem>_shaders.ini` (e.g. `SGS/rescuechopper_shaders.ini` `[Rotor]`
+    // `OpacityChannel = true`) identifies alpha-blended `.sgs` materials cleanly.
+    let sgs_shaders_ini = {
+        let norm = sgs_rel_path.replace('\\', "/");
+        let stem = norm
+            .strip_suffix(".sgs")
+            .or_else(|| norm.strip_suffix(".SGS"))
+            .unwrap_or(&norm);
+        let sh_rel = format!("{stem}_shaders.ini");
+        resolve_rel_ci(game_root, &sh_rel)
+            .and_then(|p| fs::read(p).ok())
+            .map(|b| IniDoc::parse_bytes(&b))
+    };
+
+    let mut mat_tex_map: BTreeMap<String, (usize, [f32; 3], bool)> = BTreeMap::new();
     for mat in &character.materials {
         let mut tex_idx = 0usize;
         if let Some(fname) = mat.diffuse_texture() {
@@ -234,7 +266,14 @@ fn load_character_cached(
                 }
             }
         }
-        mat_tex_map.insert(mat.name.to_ascii_lowercase(), (tex_idx, mat.diffuse));
+        let is_transparent = sgs_shaders_ini
+            .as_ref()
+            .and_then(|doc| doc.section(&mat.name))
+            .is_some_and(|sec| sec.get_bool("OpacityChannel") == Some(true));
+        mat_tex_map.insert(
+            mat.name.to_ascii_lowercase(),
+            (tex_idx, mat.diffuse, is_transparent),
+        );
     }
 
     // Calibrate coordinate unit scale cleanly from raw mesh dimensions (most `.sgs` characters
@@ -325,7 +364,11 @@ fn load_character_cached(
                 bounds_min: draw_bounds_min,
                 bounds_max: draw_bounds_max,
                 min_draw_dist: 0.0,
-                max_draw_dist: if opts.transform_slot == 0 { 220.0 } else { 0.0 },
+                max_draw_dist: if opts.transform_slot == 0 && !opts.no_cull {
+                    220.0
+                } else {
+                    0.0
+                },
                 vertex_offset: vbase,
                 first_index: ibase,
                 index_count: (mesh.indices.len() / 3 * 3) as u32,
@@ -372,10 +415,10 @@ fn load_character_cached(
             if start + count > mesh.indices.len() {
                 continue;
             }
-            let (tex0, diff) = mat_tex_map
+            let (tex0, diff, is_transparent) = mat_tex_map
                 .get(&fb.material_name.to_ascii_lowercase())
                 .copied()
-                .unwrap_or((0, [0.75, 0.72, 0.68]));
+                .unwrap_or((0, [0.75, 0.72, 0.68], false));
 
             let ibase = scene.indices.len() as u32;
             push_sgs_indices(
@@ -384,13 +427,21 @@ fn load_character_cached(
                 flip_winding,
             );
             scene.draws.push(DrawSurface {
-                layer: RenderLayer::Opaque,
+                layer: if is_transparent {
+                    RenderLayer::Transparent
+                } else {
+                    RenderLayer::Opaque
+                },
                 lod: LodClass::Always,
                 bounds_center: draw_center,
                 bounds_min: draw_bounds_min,
                 bounds_max: draw_bounds_max,
                 min_draw_dist: 0.0,
-                max_draw_dist: if opts.transform_slot == 0 { 220.0 } else { 0.0 },
+                max_draw_dist: if opts.transform_slot == 0 && !opts.no_cull {
+                    220.0
+                } else {
+                    0.0
+                },
                 vertex_offset: vbase,
                 first_index: ibase,
                 index_count: count as u32,
@@ -443,7 +494,9 @@ fn load_character_cached(
         character,
         animation,
         action_animation,
+        secondary_action_animation,
         world_matrix: opts.world_matrix,
+        rest_world_matrix: opts.world_matrix,
         transform_slot: opts.transform_slot,
         unit_scale,
         time_offset_s: opts.time_offset_s,
@@ -451,6 +504,12 @@ fn load_character_cached(
         trigger_radius_m: opts.trigger_radius_m,
         triggered_elapsed_s: None,
         node_id: opts.node_id,
+        no_cull: opts.no_cull,
+        hidden: opts.hidden,
+        birdstrike_stage: 0,
+        birdstrike_uv: opts.birdstrike_uv,
+        birdstrike_armed: opts.birdstrike_armed,
+        event_elapsed_s: 0.0,
         mesh_slices,
     });
     Ok(())
@@ -590,6 +649,7 @@ pub fn load_interior_crew_into_scene_with_cache(
             ambient_tint: [0.95, 0.95, 0.95, 1.0],
             unit_scale_override: None,
             node_id: None,
+            ..CharacterSpawnOptions::default()
         };
         if load_character_cached(game_root, sgs, &opts, &mut cache, scene).is_ok() {
             loaded += 1;
@@ -627,52 +687,148 @@ where
 {
     let lbs_spawned =
         spawn_lbs_animated_world(game_root, scene, &mut ground_y_at, asset_cache);
-    if lbs_spawned > 0 {
-        return lbs_spawned;
+    let mut spawned = if lbs_spawned > 0 {
+        lbs_spawned
+    } else {
+        // Graceful fallback for BTB/RX stages lacking `.lbs` chunk `(2, 0x0e)`.
+        let pose = scene.start_pose;
+        let fwd = Vec3::new(pose.forward.x, 0.0, pose.forward.z).normalize_or(Vec3::Z);
+        let right = Vec3::Y.cross(fwd).normalize_or(Vec3::X);
+
+        let specs: [(&str, &str, f32, f32, f32, f32); 3] = [
+            ("SGS/ar_marshal_00.sgs", "SGA/anim_countdown.sga", 4.2, -2.7, 1.0, 0.0),
+            ("SGS/br_spectator_00.sgs", "SGA/anim_left_idle.sga", 9.5, 3.6, -1.0, 1.3),
+            ("SGS/br_spectator_01.sgs", "SGA/anim_right_take_picture.sga", 14.0, -3.8, 1.0, 2.7),
+        ];
+
+        let mut cache = CharacterAssetCache::new(game_root, asset_cache);
+        let mut count = 0usize;
+        for (sgs, sga, fwd_off, right_off, face_sign, phase) in specs {
+            let base_pos = pose.position + fwd * fwd_off + right * right_off;
+            let y = ground_y_at(base_pos.x, base_pos.z, pose.position.y);
+            let pos = Vec3::new(base_pos.x, y, base_pos.z);
+
+            let look = (right * face_sign - fwd * 0.35).normalize_or(right);
+            let char_right = Vec3::Y.cross(look).normalize_or(fwd);
+            let world_mat = Mat4::from_cols(
+                char_right.extend(0.0),
+                Vec3::Y.extend(0.0),
+                look.extend(0.0),
+                pos.extend(1.0),
+            );
+            let opts = CharacterSpawnOptions {
+                sga_rel_path: Some(sga),
+                world_matrix: world_mat,
+                time_offset_s: if count == 0 { 0.0 } else { phase },
+                behavior: if count == 0 {
+                    CharacterBehaviorKind::StartMarshal
+                } else {
+                    CharacterBehaviorKind::StaticLoop
+                },
+                ..CharacterSpawnOptions::default()
+            };
+            if load_character_cached(game_root, sgs, &opts, &mut cache, scene).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    };
+
+    // Preload hidden Stage A retail living-world set-piece actors (`RBR!0x00445910` car-flip
+    // regional spectators + `RBR!0x0049bc90` rescue helicopter) so activation is zero-hitch.
+    spawned += preload_living_world_setpieces(game_root, scene, asset_cache);
+    spawned
+}
+
+/// Preloads the 5 hidden regional car-flip spectators (`load_car_flip1..5.lua`, skipping retail
+/// frontend/Rally School track IDs `{4, 68, 69, 72..=89}` per `RBR!0x00445910`) and the hidden
+/// Rescue Helicopter (`load_rescuechopper.lua`, `SGS/rescuechopper.sgs`, `scale = 1.0`,
+/// `no_cull = true`) so activating them during a run requires zero mid-frame GPU buffer rebuilds.
+fn preload_living_world_setpieces(
+    game_root: &Path,
+    scene: &mut SceneData,
+    asset_cache: &AssetCache,
+) -> usize {
+    let scripts = ScriptsIndex::load(game_root);
+    if scripts.is_empty() {
+        return 0;
     }
-
-    // Graceful fallback for BTB/RX stages lacking `.lbs` chunk `(2, 0x0e)`.
-    let pose = scene.start_pose;
-    let fwd = Vec3::new(pose.forward.x, 0.0, pose.forward.z).normalize_or(Vec3::Z);
-    let right = Vec3::Y.cross(fwd).normalize_or(Vec3::X);
-
-    let specs: [(&str, &str, f32, f32, f32, f32); 3] = [
-        ("SGS/ar_marshal_00.sgs", "SGA/anim_countdown.sga", 4.2, -2.7, 1.0, 0.0),
-        ("SGS/br_spectator_00.sgs", "SGA/anim_left_idle.sga", 9.5, 3.6, -1.0, 1.3),
-        ("SGS/br_spectator_01.sgs", "SGA/anim_right_take_picture.sga", 14.0, -3.8, 1.0, 2.7),
-    ];
-
+    let region = scene.stage_region.clone();
     let mut cache = CharacterAssetCache::new(game_root, asset_cache);
-    let mut spawned = 0usize;
-    for (sgs, sga, fwd_off, right_off, face_sign, phase) in specs {
-        let base_pos = pose.position + fwd * fwd_off + right * right_off;
-        let y = ground_y_at(base_pos.x, base_pos.z, pose.position.y);
-        let pos = Vec3::new(base_pos.x, y, base_pos.z);
+    let mut added = 0usize;
 
-        let look = (right * face_sign - fwd * 0.35).normalize_or(right);
-        let char_right = Vec3::Y.cross(look).normalize_or(fwd);
-        let world_mat = Mat4::from_cols(
-            char_right.extend(0.0),
-            Vec3::Y.extend(0.0),
-            look.extend(0.0),
-            pos.extend(1.0),
-        );
-        let opts = CharacterSpawnOptions {
-            sga_rel_path: Some(sga),
-            world_matrix: world_mat,
-            time_offset_s: if spawned == 0 { 0.0 } else { phase },
-            behavior: if spawned == 0 {
-                CharacterBehaviorKind::StartMarshal
-            } else {
-                CharacterBehaviorKind::StaticLoop
-            },
-            ..CharacterSpawnOptions::default()
-        };
-        if load_character_cached(game_root, sgs, &opts, &mut cache, scene).is_ok() {
-            spawned += 1;
+    // 1. Car-flip regional spectators (`anim_flip_car_01..05.sga`).
+    let skip_car_flip = scene
+        .stage_track_id
+        .is_some_and(|id| matches!(id, 4 | 68 | 69 | 72..=89));
+    if !skip_car_flip {
+        let anchor = Mat4::from_translation(scene.start_pose.position);
+        for slot in 0u8..5 {
+            let script_name = format!("load_car_flip{}.lua", slot + 1);
+            let Some(spec) = scripts.resolve_character_script(&region, &script_name) else {
+                continue;
+            };
+            let sgs_choice = &spec.sgs_candidates[(slot as usize) % spec.sgs_candidates.len()];
+            let flip_sga = format!("SGA/anim_flip_car_0{}.sga", slot + 1);
+            let opts = CharacterSpawnOptions {
+                sga_rel_path: spec.end_sga.as_deref().or(Some(flip_sga.as_str())),
+                action_sga_rel_path: spec.action_sga.as_deref().or(Some(flip_sga.as_str())),
+                world_matrix: anchor,
+                transform_slot: 0,
+                crew_role: None,
+                behavior: CharacterBehaviorKind::CarFlipSpectator { slot },
+                trigger_radius_m: 0.0,
+                time_offset_s: 0.0,
+                ambient_tint: [1.0; 4],
+                unit_scale_override: Some(0.001),
+                node_id: None,
+                no_cull: false,
+                hidden: true,
+                birdstrike_armed: false,
+                birdstrike_uv: [0.5, 0.5],
+                secondary_action_sga_rel_path: None,
+            };
+            if load_character_cached(game_root, sgs_choice, &opts, &mut cache, scene).is_ok() {
+                added += 1;
+            }
         }
     }
-    spawned
+
+    // 2. Rescue Helicopter (`SGS/rescuechopper.sgs` + `fly_in` / `takeoff` / `idle`, `no_cull = true`).
+    if let Some(heli_spec) = scripts.resolve_character_script(&region, "load_rescuechopper.lua")
+        && let Some(sgs_choice) = heli_spec.sgs_candidates.first()
+    {
+        let opts = CharacterSpawnOptions {
+            sga_rel_path: heli_spec.idle_sga.as_deref().or(Some("SGA/rescuechopper.sga")),
+            action_sga_rel_path: heli_spec
+                .action_sga
+                .as_deref()
+                .or(Some("SGA/rescuechopper_fly_in.sga")),
+            secondary_action_sga_rel_path: heli_spec
+                .extra_action_sgas
+                .first()
+                .map(String::as_str)
+                .or(Some("SGA/rescuechopper_takeoff.sga")),
+            world_matrix: Mat4::from_translation(scene.start_pose.position + Vec3::Y * 10.0),
+            transform_slot: 0,
+            crew_role: None,
+            behavior: CharacterBehaviorKind::RescueHelicopter,
+            trigger_radius_m: 0.0,
+            time_offset_s: 0.0,
+            ambient_tint: [1.0; 4],
+            unit_scale_override: Some(1.0),
+            node_id: None,
+            no_cull: true,
+            hidden: true,
+            birdstrike_armed: false,
+            birdstrike_uv: [0.5, 0.5],
+        };
+        if load_character_cached(game_root, sgs_choice, &opts, &mut cache, scene).is_ok() {
+            added += 1;
+        }
+    }
+
+    added
 }
 
 fn spawn_lbs_animated_world<F>(
@@ -811,6 +967,7 @@ where
         };
         let sgs_choice = &spec.sgs_candidates[(pl.node_id as usize) % spec.sgs_candidates.len()];
 
+        let is_birdstrike = base.contains("birdstrike");
         let is_bird = base.contains("bird") || sgs_choice.to_ascii_lowercase().contains("bird");
         let is_wild = is_wildlife_script(&base);
         let is_start = base.contains("start_race") || pl.name.to_ascii_lowercase().contains("start");
@@ -839,6 +996,11 @@ where
 
         let behavior = if is_start {
             CharacterBehaviorKind::StartMarshal
+        } else if is_birdstrike {
+            CharacterBehaviorKind::BirdStrike {
+                spawn_prob_denom: spec.spawn_prob_denom.max(1),
+                placement_idx: order as u32,
+            }
         } else if is_wild {
             CharacterBehaviorKind::WildlifeHazard
         } else if spec.action_sga.is_some() {
@@ -847,6 +1009,7 @@ where
             CharacterBehaviorKind::StaticLoop
         };
         let trigger_radius = match behavior {
+            CharacterBehaviorKind::BirdStrike { .. } => 45.0,
             CharacterBehaviorKind::WildlifeHazard => 58.0,
             CharacterBehaviorKind::TracksideReactive => 42.0,
             _ => 0.0,
@@ -858,29 +1021,57 @@ where
             .or(spec.end_sga.as_deref());
         let action_sga = if matches!(
             behavior,
-            CharacterBehaviorKind::TracksideReactive | CharacterBehaviorKind::WildlifeHazard
+            CharacterBehaviorKind::TracksideReactive
+                | CharacterBehaviorKind::WildlifeHazard
+                | CharacterBehaviorKind::BirdStrike { .. }
         ) {
             spec.action_sga.as_deref()
         } else {
             None
         };
+        let secondary_action_sga = if matches!(behavior, CharacterBehaviorKind::BirdStrike { .. }) {
+            spec.extra_action_sgas.first().map(String::as_str)
+        } else {
+            None
+        };
+
+        // Deterministic stage + placement seed for Stage A birdstrike spawn roll (`1 / denom`)
+        // and windscreen impact UV (`x ∈ [0.1, 0.9], y ∈ [0.3, 0.7]`, `RBR!0x005f71e0`).
+        let seed_hash = {
+            let mut h = pl.node_id.wrapping_mul(0x9e37_79b9)
+                ^ (order as u32).wrapping_mul(0x85eb_ca6b)
+                ^ scene.stage_track_id.unwrap_or(0).wrapping_mul(0xc2b2_ae35);
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x7feb_352d);
+            h ^ (h >> 15)
+        };
+        let denom = spec.spawn_prob_denom.max(1);
+        let birdstrike_armed = is_birdstrike && (seed_hash % denom == 0);
+        let u_frac = ((seed_hash & 0xFFFF) as f32) / 65535.0;
+        let v_frac = (((seed_hash >> 16) & 0xFFFF) as f32) / 65535.0;
+        let birdstrike_uv = [0.1 + 0.8 * u_frac, 0.3 + 0.4 * v_frac];
 
         let opts = CharacterSpawnOptions {
             sga_rel_path: idle_sga,
             action_sga_rel_path: action_sga,
+            secondary_action_sga_rel_path: secondary_action_sga,
             world_matrix: world_mat,
             transform_slot: 0,
             crew_role: None,
             behavior,
             trigger_radius_m: trigger_radius,
-            time_offset_s: if is_start {
+            time_offset_s: if is_start || is_birdstrike {
                 0.0
             } else {
                 (order as f32 * 0.73) % 4.0
             },
             ambient_tint: pl.ambient_rgba_f32(),
-            unit_scale_override: None,
+            unit_scale_override: if is_birdstrike { Some(0.01) } else { None },
             node_id: Some(pl.node_id),
+            no_cull: spec.no_cull,
+            hidden: is_birdstrike,
+            birdstrike_armed,
+            birdstrike_uv,
         };
         if load_character_cached(game_root, sgs_choice, &opts, &mut cache, scene).is_ok() {
             spawned += 1;

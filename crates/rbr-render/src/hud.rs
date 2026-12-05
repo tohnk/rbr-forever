@@ -2056,6 +2056,7 @@ impl HudRenderer {
         menu: Option<&MenuOverlayState>,
         loading: Option<&LoadingOverlayState>,
         setup: Option<&SetupOverlayState>,
+        screen_fade_alpha: f32,
     ) {
         self.vertices.clear();
         self.indices.clear();
@@ -2072,6 +2073,17 @@ impl HudRenderer {
             verts: &mut self.vertices,
             inds: &mut self.indices,
         };
+
+        // Retail full-screen black fade overlay (`CHUD::UpdateOutsideAssistance` `0x00576710` &
+        // `CRescueHelicopter` `0x0049c1c0`): fades 3D scene behind pause/menu/loading overlays.
+        let fade_a = if screen_fade_alpha.is_finite() {
+            screen_fade_alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if fade_a > 0.001 && loading.is_none() && setup.is_none() && menu.is_none() {
+            b.rect(0.0, 0.0, sw, sh, [0.0, 0.0, 0.0, fade_a]);
+        }
 
         // Overlay draw priority: loading > setup > menu > hud.
         if let Some(loading) = loading {

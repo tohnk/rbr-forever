@@ -7,6 +7,7 @@ pub mod camera;
 pub mod car_loader;
 pub mod effects;
 pub mod env_cubemap;
+pub mod fence_cloth;
 pub mod hud;
 pub mod hud_countdown;
 pub mod hud_font;
@@ -35,6 +36,9 @@ pub use effects::{EffectSurfaceKind, WheelEffectInput};
 pub use env_cubemap::{
     ENV_CUBE_FACE_DIRS, ENV_CUBE_MAX_MIP, ENV_CUBE_MIP_COUNT, ENV_CUBE_SIZE,
     compute_env_face_view_proj,
+};
+pub use fence_cloth::{
+    FenceCarCollider, FenceClothChainDef, FenceClothPostDef, FenceClothSim, FenceClothStepReport,
 };
 pub use hud::{
     CarTurntableOverlay, DEFAULT_NGP_SHIFT_DELTA_RPM, HUD_SCALE_MAX, HUD_SCALE_MIN,
@@ -71,7 +75,7 @@ pub use live_world::{
 pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera, virtual_mirror_rect};
 pub use particle_atlas::ShippedSpriteAtlases;
 pub use postprocess::{DepthOfFieldParams, HDR_FORMAT, adapter_supports_hdr_msaa_4x};
-pub use renderer::{DriverAnimInput, Renderer, RendererConfig};
+pub use renderer::{DriverAnimInput, RescueHeliPose, Renderer, RendererConfig};
 pub use scene::{
     AnimatedCharacterInstance, Atmosphere, BRAKEDISC_SLOT_BASE, BtbShaderMode, CarCrewAnchors,
     CarLampRole, CarLightDamageState, CarViewScope, CharacterBehaviorKind, CrewRole,

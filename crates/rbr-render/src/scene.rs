@@ -241,6 +241,20 @@ pub enum CharacterBehaviorKind {
     TracksideReactive,
     /// Trackside wildlife hazard (`deer_01`, `moose_01`, `bird_03`, etc.) bolting when car approaches.
     WildlifeHazard,
+    /// Preloaded car-flip / roadside push regional spectator (`load_car_flip1..5.lua`,
+    /// `RBR!0x00445910` / `0x0043d550`, `slot` in `0..=4`).
+    CarFlipSpectator { slot: u8 },
+    /// Retail 2-leg windscreen bird strike (`load_birdstrike.lua`, `run_birdstrike.lua`,
+    /// `RBR!0x00446370` / `0x005f7670`).
+    BirdStrike {
+        /// Retail `LuaRandom(1, N)` denominator (`1` in `montblanc`, `200` elsewhere).
+        spawn_prob_denom: u32,
+        /// Deterministic placement index on this stage.
+        placement_idx: u32,
+    },
+    /// Retail Champion-tier rescue helicopter (`load_rescuechopper.lua`, `SGS/rescuechopper.sgs`,
+    /// `RBR!0x0049bc90` / `0x0049c170`).
+    RescueHelicopter,
 }
 
 /// CPU-retained `.sgs` skinned character + `.sga` animation clip(s) placed in the scene so
@@ -250,13 +264,19 @@ pub struct AnimatedCharacterInstance {
     pub name: String,
     pub character: SgsCharacter,
     pub animation: Option<SgaAnimation>,
-    /// Optional secondary action/startle/dodge `.sga` clip played when triggered by car proximity.
+    /// Optional secondary action/startle/dodge `.sga` clip played when triggered by car proximity
+    /// (also `anim_bird_strike1a.sga` for `BirdStrike`, `rescuechopper_fly_in.sga` for `RescueHelicopter`).
     pub action_animation: Option<SgaAnimation>,
+    /// Optional tertiary `.sga` clip (`anim_bird_strike1b.sga` rebound leg for `BirdStrike`,
+    /// `rescuechopper_takeoff.sga` stretcher descent for `RescueHelicopter`).
+    pub secondary_action_animation: Option<SgaAnimation>,
     /// World placement matrix (for `transform_slot == 0`) or car-local seat matrix (`slot == 1`).
     pub world_matrix: Mat4,
+    /// Original rest placement matrix (used to reset dynamic set-pieces on restart/rewind).
+    pub rest_world_matrix: Mat4,
     /// Dynamic transform slot (`0` = world static trackside, `1` = attached to car body).
     pub transform_slot: u32,
-    /// Coordinate scale from `.sgs` raw units to meters (`0.001` mm or calibrated per-species).
+    /// Coordinate scale from `.sgs` raw units to meters (`0.001` mm, `0.01` cm, or `1.0` m).
     pub unit_scale: f32,
     /// Phase offset (seconds) so multiple spectators/marshals do not move in lockstep.
     pub time_offset_s: f32,
@@ -269,6 +289,19 @@ pub struct AnimatedCharacterInstance {
     /// Original `.lbs` `(2, 14)` `node_id` for matching `.dls` `AnimationTrigger` velocity-lead
     /// events (`RBR!0x00477ff0`, `RR-13`).
     pub node_id: Option<u32>,
+    /// Bypasses `125 m` CPU skinning cull and `220 m` draw cull (`LoadCharacterNoCull`).
+    pub no_cull: bool,
+    /// When `true`, skips CPU skinning and hides this character's GPU draws (`CarFlipSpectator`,
+    /// `RescueHelicopter`, and dormant `BirdStrike`).
+    pub hidden: bool,
+    /// Internal BirdStrike FSM stage (`0=idle`, `1=strike1a`, `2=strike1b`, `3=done`).
+    pub birdstrike_stage: u8,
+    /// Deterministic seeded windscreen UV `(u ∈ [0.1,0.9], v ∈ [0.3,0.7])` for `BirdStrike`.
+    pub birdstrike_uv: [f32; 2],
+    /// Whether this `BirdStrike` placement passed its `1 / spawn_prob_denom` roll (or force override).
+    pub birdstrike_armed: bool,
+    /// Elapsed playback time (s) for active `CarFlipSpectator` (`0..3.5 s`) or `RescueHelicopter` (`0..24.0 s`).
+    pub event_elapsed_s: f32,
     /// Per-mesh `(mesh_index, vertex_start, base_vertices)` slices in `SceneData::vertices`.
     pub mesh_slices: Vec<(usize, u32, Vec<GpuVertex>)>,
 }
@@ -1029,6 +1062,8 @@ pub struct SceneData {
     pub deformable_car_meshes: Vec<DeformableCarMesh>,
     /// Live `.sgs` skinned characters animated by `.sga` clips (marshals, spectators, driver).
     pub animated_characters: Vec<AnimatedCharacterInstance>,
+    /// Dynamic tearing `.fnc` stage fence chains (`NStickSystem`, `RBR!0x00600600..0x00609d50`).
+    pub fence_chains: Vec<crate::fence_cloth::FenceClothChainDef>,
     /// Ghost car wheel hub pivot centers `[LF, RF, LB, RB]` (`CarLoadOptions::as_ghost`).
     pub ghost_wheel_pivots: [Vec3; 4],
     /// World placement transform of the stage's 3D `START_CLOCK` InteractiveObject (`HedgeHog3D.dll!0x100706c0`).
@@ -1037,6 +1072,9 @@ pub struct SceneData {
     pub car_crew_anchors: CarCrewAnchors,
     /// Inferred RBR `Scripts.rbz` region folder (`"arctic"`, `"canberra"`, `"hokkaido"`, `"montblanc"`, `"pirelli"`, `"ramada"`).
     pub stage_region: String,
+    /// Optional numeric classic stage track ID parsed from `track-<id>_*` (used to skip
+    /// frontend/Rally School tracks `{4, 68, 69, 72..=89}` during car-flip spectator preload).
+    pub stage_track_id: Option<u32>,
     /// Stage-authored trackside animated character/hazard placements decoded from `.lbs` chunk `(2, 0x0e)`.
     pub stage_animated_placements: Vec<LbsAnimatedPlacement>,
     /// Stage-authored random animated character groups decoded from `.lbs` chunk `(2, 0x0f)` (`RR-13`).
@@ -1081,10 +1119,12 @@ impl SceneData {
             car_panel_pivots: [Vec3::ZERO; 7],
             deformable_car_meshes: Vec::new(),
             animated_characters: Vec::new(),
+            fence_chains: Vec::new(),
             ghost_wheel_pivots: [Vec3::ZERO; 4],
             start_clock_matrix: None,
             car_crew_anchors: CarCrewAnchors::default(),
             stage_region: "pirelli".to_string(),
+            stage_track_id: None,
             stage_animated_placements: Vec::new(),
             stage_animation_groups: Vec::new(),
             stage_animation_triggers: Vec::new(),
@@ -1138,6 +1178,8 @@ impl SceneData {
         self.deformable_car_meshes.shrink_to_fit();
         self.animated_characters.clear();
         self.animated_characters.shrink_to_fit();
+        self.fence_chains.clear();
+        self.fence_chains.shrink_to_fit();
         self.stage_animated_placements.clear();
         self.stage_animated_placements.shrink_to_fit();
         self.stage_animation_groups.clear();
