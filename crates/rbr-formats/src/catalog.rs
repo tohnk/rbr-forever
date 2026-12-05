@@ -183,30 +183,78 @@ fn clean_stage_folder_name(folder: &str) -> String {
     folder.to_string()
 }
 
+fn extract_vanilla_track_id(stem_lower: &str) -> Option<u32> {
+    let rest = stem_lower.strip_prefix("track-")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u32>().ok()
+}
+
 fn vanilla_track_display_name(stem: &str) -> String {
-    match stem.to_ascii_lowercase().as_str() {
-        "track-10_o" | "track-10_n" | "track-10_m" | "track-10_e" => {
-            format!("Kaihuavaara ({stem})")
-        }
-        "track-11_o" | "track-11_n" => format!("Mustaselka ({stem})"),
-        "track-12_o" | "track-12_n" => format!("Sikakama ({stem})"),
-        "track-20_o" | "track-20_n" => format!("Harwood Forest ({stem})"),
-        "track-30_o" | "track-30_n" => format!("Sipirkakim ({stem})"),
-        "track-40_o" | "track-40_n" => format!("Cote d'Arbroz ({stem})"),
-        "track-50_o" | "track-50_n" => format!("Prospect Ridge ({stem})"),
-        "track-60_o" | "track-60_n" => format!("Greenhills ({stem})"),
-        _ => stem.to_string(),
+    let low = stem.to_ascii_lowercase();
+    let base_name = extract_vanilla_track_id(&low).and_then(|id| match id {
+        10 => Some("Kaihuavaara"),
+        11 => Some("Mustaselka"),
+        12 => Some("Sikakama"),
+        13 => Some("Autiovaara"),
+        14 => Some("Kaihuavaara II"),
+        15 => Some("Mustaselka II"),
+        20 => Some("Harwood Forest"),
+        21 => Some("Falstone"),
+        22 => Some("Chirdonhead"),
+        23 => Some("Shepherds Shield"),
+        24 => Some("Harwood Forest II"),
+        25 => Some("Chirdonhead II"),
+        31 => Some("NewBobs"),
+        32 => Some("Greenhills"),
+        33 => Some("Mineshaft"),
+        34 => Some("East-West"),
+        35 => Some("NewBobs II"),
+        36 => Some("East-West II"),
+        41 => Some("Cote d'Arbroz"),
+        42 => Some("Joux Verte"),
+        43 => Some("Bisanne"),
+        44 => Some("Joux Plane"),
+        45 => Some("Joux Verte II"),
+        46 => Some("Cote d'Arbroz II"),
+        51 => Some("Noiker"),
+        52 => Some("Sipirkakim"),
+        53 => Some("Pirka Menoko"),
+        54 => Some("Tanner"),
+        55 => Some("Noiker II"),
+        56 => Some("Tanner II"),
+        61 => Some("Fraizer Wells"),
+        62 => Some("Prospect Ridge"),
+        63 => Some("Diamond Creek"),
+        64 => Some("Hualapai Nation"),
+        65 => Some("Prospect Ridge II"),
+        66 => Some("Diamond Creek II"),
+        _ => None,
+    });
+    match base_name {
+        Some(name) => format!("{name} ({stem})"),
+        None => stem.to_string(),
     }
 }
 
 fn infer_surface_hint(name: &str, stem: &Path) -> String {
     let low = name.to_ascii_lowercase();
-    if low.contains("snow") || low.contains("track-10") || low.contains("track-11") || low.contains("track-12") {
+    let stem_low = stem
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let track_id = extract_vanilla_track_id(&stem_low);
+    if low.contains("snow")
+        || matches!(track_id, Some(10..=15))
+        || stem.to_string_lossy().to_ascii_lowercase().contains("snow")
+    {
         "SNOW".to_string()
-    } else if low.contains("tarmac") || low.contains("bergheim") || low.contains("cote") || low.contains("track-4") {
+    } else if low.contains("tarmac")
+        || low.contains("bergheim")
+        || low.contains("cote")
+        || matches!(track_id, Some(41..=46))
+    {
         "TARMAC".to_string()
-    } else if stem.to_string_lossy().to_ascii_lowercase().contains("snow") {
-        "SNOW".to_string()
     } else {
         "GRAVEL".to_string()
     }

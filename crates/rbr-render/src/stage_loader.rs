@@ -343,7 +343,9 @@ pub fn load_stage_with_cache(
             }
             _ => (None, false),
         };
-        let is_cutout = mesh.is_alpha_tested() || mesh.list_index == 1 || t0_trans;
+        // `RF-10`: `flags2 & 1` (`is_two_sided()`) encodes `D3DCULL_NONE`, not alpha-test;
+        // list 1 and transparent textures drive alpha cutout.
+        let is_cutout = mesh.list_index == 1 || t0_trans;
         push_simple_mesh(
             &mut scene,
             &mesh.vertices,

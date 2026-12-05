@@ -258,6 +258,8 @@ fn synthesize_driveline_tv_cameras(driveline: &DrivelineTrack) -> Vec<DlsTvCamer
             euler_rad: [0.0; 3],
             fov_deg: 56.0,
             zoom_or_lead: 0.30,
+            near_clip: 0.15,
+            mode: rbr_formats::dls::DlsTvCameraMode::TracksideFollowCar,
             track_player_car: true,
             is_helicopter: false,
             target_pos_phys: None,

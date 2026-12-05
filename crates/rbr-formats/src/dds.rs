@@ -229,11 +229,11 @@ impl DdsImage {
             });
         };
 
-        let declared_mips = if (flags & DDSD_MIPMAPCOUNT) != 0 && raw_mip_count > 0 {
-            raw_mip_count.min(16) as usize
-        } else {
-            1
-        };
+        // Retail RBR stage `.dds` textures (3,360/3,471 in `Maps/*_textures.rbz`) store
+        // `dwMipMapCount = 4` and full mip chains without setting `DDSD_MIPMAPCOUNT` in `dwFlags`.
+        // Honor `raw_mip_count` directly (clamped to `[1, 16]` and bounded by remaining payload).
+        let _ = flags & DDSD_MIPMAPCOUNT;
+        let declared_mips = raw_mip_count.clamp(1, 16) as usize;
 
         let mut mips = Vec::with_capacity(declared_mips);
         let mut mw = width;

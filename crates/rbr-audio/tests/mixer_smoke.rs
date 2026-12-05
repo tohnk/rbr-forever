@@ -393,12 +393,14 @@ fn p3p3_spatial_sfx_rain_wipers_wheel_event_and_befx_dsp() {
                 slope: rbr_formats::fmod_studio::ThreeEqSlope::Slope12Db,
             },
             bypassed: false,
+            param_curves: Vec::new(),
         },
         FmodBusEffect {
             guid: FmodGuid([2; 16]),
             dsp_type: 20,
             kind: FmodDspEffectKind::LowpassSimple { cutoff_hz: 1800.0 },
             bypassed: false,
+            param_curves: Vec::new(),
         },
         FmodBusEffect {
             guid: FmodGuid([3; 16]),
@@ -411,6 +413,7 @@ fn p3p3_spatial_sfx_rain_wipers_wheel_event_and_befx_dsp() {
                 gain_makeup_db: 2.0,
             },
             bypassed: false,
+            param_curves: Vec::new(),
         },
         FmodBusEffect {
             guid: FmodGuid([4; 16]),
@@ -431,6 +434,7 @@ fn p3p3_spatial_sfx_rain_wipers_wheel_event_and_befx_dsp() {
                 dry_db: 0.0,
             },
             bypassed: false,
+            param_curves: Vec::new(),
         },
     ];
     let mut chain = BusDspChain::from_effects(&effects);

@@ -1217,6 +1217,7 @@ impl StageCollision {
             outer_b: outer_b.to_array(),
             inward_normal: n.to_array(),
             soft_only: false,
+            respawn_on_contact: false,
         };
         let bw = self.brake_wall.get_or_insert_with(|| BrakeWall {
             vertices: Vec::new(),

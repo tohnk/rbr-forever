@@ -554,12 +554,7 @@ fn load_sun_dir(dir: &Path) -> [f32; 3] {
     let Some(raw) = sec.get_unquoted("sunDirection") else {
         return default;
     };
-    let nums: Vec<f32> = raw
-        .split([',', ' ', '\t'])
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<f32>().ok())
-        .collect();
-    if nums.len() >= 3 {
+    if let Some(nums) = parse_btb_vec3(raw) {
         let len = (nums[0] * nums[0] + nums[1] * nums[1] + nums[2] * nums[2]).sqrt();
         if len > 1e-4 {
             // Point toward the sun (positive Y up).

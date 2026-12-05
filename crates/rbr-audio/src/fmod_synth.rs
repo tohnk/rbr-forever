@@ -5127,6 +5127,7 @@ mod unsorted_lookup_tests {
                 linked: true,
                 wet_db_curves: vec![wet_curve],
             },
+            param_curves: Vec::new(),
         };
         let mut impulse = vec![0.0f32; 64];
         impulse[0] = 1.0;
@@ -5162,6 +5163,7 @@ mod unsorted_lookup_tests {
                 output_bus: FmodGuid::default(),
                 has_authored_routing: false,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: Vec::new(),

@@ -40,6 +40,10 @@ pub struct XMesh {
     pub uv3: Vec<[f32; 2]>,
     /// Optional vertex blend weight `[0..1]` per vertex from `DeclData` (`Usage=1 BLENDWEIGHT`).
     pub blend_weights: Vec<f32>,
+    /// Optional per-vertex tangent vectors from `DeclData` (`Usage=6 D3DDECLUSAGE_TANGENT`).
+    pub tangents: Vec<[f32; 3]>,
+    /// Optional per-vertex binormal vectors from `DeclData` (`Usage=7 D3DDECLUSAGE_BINORMAL`).
+    pub binormals: Vec<[f32; 3]>,
     pub materials: Vec<XMaterial>,
 }
 
@@ -739,6 +743,28 @@ fn parse_decl_data(
                     2 => write_uv_channel(&mut mesh.uv2, &mesh.uv0, vert_base, n_verts, read_uv),
                     3 => write_uv_channel(&mut mesh.uv3, &mesh.uv0, vert_base, n_verts, read_uv),
                     _ => {}
+                }
+            } else if (elem.usage == 6 || elem.usage == 7) && elem.dwords >= 3 {
+                // `D3DDECLUSAGE_TANGENT (6)` / `D3DDECLUSAGE_BINORMAL (7)` declared by
+                // `RX_CONTENT/COMMON/FX/BTB_DiffuseBump*.fx`.
+                let dst = if elem.usage == 6 {
+                    &mut mesh.tangents
+                } else {
+                    &mut mesh.binormals
+                };
+                if dst.len() < vert_base {
+                    dst.resize(vert_base, [0.0, 0.0, 0.0]);
+                } else if dst.len() > vert_base {
+                    dst.truncate(vert_base);
+                }
+                dst.reserve(n_verts);
+                for v in 0..n_verts {
+                    let base = v * stride_dwords + elem.offset_dwords;
+                    dst.push([
+                        f32::from_bits(raw[base]),
+                        f32::from_bits(raw[base + 1]),
+                        f32::from_bits(raw[base + 2]),
+                    ]);
                 }
             }
         }

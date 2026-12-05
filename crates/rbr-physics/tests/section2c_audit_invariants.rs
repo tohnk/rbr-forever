@@ -105,6 +105,7 @@ fn wall_segment(soft_only: bool) -> BrakeWallSegment {
         outer_b: [-10.0, -8.0],
         inward_normal: [0.0, 1.0],
         soft_only,
+        respawn_on_contact: false,
     }
 }
 
@@ -1111,6 +1112,7 @@ fn r2_brake_wall_first_match_precedence_and_swept_outward_exit_unmasked() {
         outer_b: [-10.0, 0.10],
         inward_normal: [0.0, 1.0],
         soft_only: false,
+        respawn_on_contact: false,
     };
     let exiting = BrakeWallSegment {
         inner_a: [-10.0, 0.18],
@@ -1119,6 +1121,7 @@ fn r2_brake_wall_first_match_precedence_and_swept_outward_exit_unmasked() {
         outer_b: [10.0, 0.22],
         inward_normal: [0.0, -1.0],
         soft_only: false,
+        respawn_on_contact: false,
     };
     let mut c = empty_chunk();
     c.has_brake_wall = true;

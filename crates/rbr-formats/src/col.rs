@@ -200,6 +200,9 @@ pub struct BrakeWallSegment {
     pub inward_normal: [f32; 2],
     /// `true` when bit `0x4000` (`byte[1] & 0x40` in `FUN_004e3a10`) marks a soft-only segment.
     pub soft_only: bool,
+    /// `true` when bit `0x8000` (`shrl $0xf` in `RBR!0x004e48ef..0x004e48f9`) flags off-track
+    /// respawn / rescue timer activation on contact (`RBR!0x004ea3b5..0x004ea3ed`).
+    pub respawn_on_contact: bool,
 }
 
 /// One 24-byte 2D BVH node in a `.col` brake-wall tree (`RichardBurnsRally_SSE.exe!0x004e3810`,
@@ -714,6 +717,7 @@ fn walk_brake_wall_node(
                         outer_b,
                         inward_normal,
                         soft_only: (raw & 0x4000) != 0,
+                        respawn_on_contact: (raw & 0x8000) != 0,
                     });
                     id
                 });

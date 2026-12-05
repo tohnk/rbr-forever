@@ -173,6 +173,7 @@ fn direct_bus_dsp_chain_below_8khz_floor_never_rebuilds_or_allocates() {
                 high_crossover_hz: 3000.0,
                 slope: ThreeEqSlope::Slope24Db,
             },
+            param_curves: Vec::new(),
         },
         FmodBusEffect {
             guid: FmodGuid::default(),
@@ -184,6 +185,7 @@ fn direct_bus_dsp_chain_below_8khz_floor_never_rebuilds_or_allocates() {
                 dry_db: 0.0,
                 wet_db: -6.0,
             },
+            param_curves: Vec::new(),
         },
         FmodBusEffect {
             guid: FmodGuid::default(),
@@ -204,6 +206,7 @@ fn direct_bus_dsp_chain_below_8khz_floor_never_rebuilds_or_allocates() {
                 wet_db: -10.0,
                 dry_db: 0.0,
             },
+            param_curves: Vec::new(),
         },
     ];
     let mut chain = BusDspChain::from_effects_for_sr(&effects, 7_900.0);
@@ -700,6 +703,7 @@ fn rt_discrete_admission_512_knot_curves_zero_alloc_and_sub_millisecond() {
             output_bus: FmodGuid::default(),
             has_authored_routing: false,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }],
         bus_effects: Vec::new(),
         track_buses: Vec::new(),
@@ -1407,6 +1411,7 @@ fn rt_zero_alloc_fmod_convolution_reverb_exterior_and_dual_ir_banks() {
             linked: true,
             wet_db_curves: Vec::new(),
         },
+        param_curves: Vec::new(),
     }];
     let mut floor_chain = BusDspChain::from_effects_for_sr(&conv_eff, 7_900.0);
     floor_chain.prepare(7_900.0);

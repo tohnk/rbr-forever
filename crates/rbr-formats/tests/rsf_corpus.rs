@@ -557,6 +557,16 @@ fn sweep_audio_dat_eng_fmod_banks_and_pacenotes() {
                     p.display(),
                     smp.name
                 );
+                // RF-1 / RA-2: FSB5 chunk 14 4-channel Vorbis samples (`Impreza_GC8_555.bank`)
+                // previously decoded with `channels=1` as +16 dB clipped noise (peak ~6.67).
+                let peak = pcm.samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+                assert!(
+                    peak <= 1.25,
+                    "RF-1/RA-2: clipped FSB5 PCM peak {peak:.3} in {} ({}, ch={})",
+                    p.display(),
+                    smp.name,
+                    smp.channels
+                );
                 if sec.mode == Fsb5Mode::Pcm16 {
                     decoded_pcm16 += 1;
                 }
@@ -745,7 +755,7 @@ fn sweep_all_rsf_car_ini_cameras_and_dirtspray_points() {
                 );
                 let ws_fov = cam.widescreen_fov_x_deg(16.0 / 9.0);
                 assert!(
-                    ws_fov >= fov - 0.1 && ws_fov <= 105.0,
+                    ws_fov >= fov - 0.1 && ws_fov <= 110.0,
                     "{}: invalid 16:9 Hor+ FOV {ws_fov} from {fov}",
                     ini_path.display()
                 );
@@ -1213,4 +1223,175 @@ fn sweep_p3p4_season_locale_setups_replays_and_dls_tv_cameras() {
         dls_files.len()
     );
     assert!(dls_with_tv_cams >= 50, "expected >=50 stages with .dls TV cameras, got {dls_with_tv_cams}");
+}
+
+#[test]
+fn heldout_rerbr_wave1_formats_parity() {
+    use rbr_formats::dls::DlsTvCameraMode;
+    use rbr_formats::pacenote::{quantize_callout_distance, snap_retail_distance};
+    use rbr_formats::scripts::infer_stage_script_region;
+
+    let Some(root) = game_root() else {
+        return;
+    };
+
+    // RF-1 / RA-2: Impreza_GC8_555.bank chunk-14 samples decode with channels == 4 and clean peak.
+    let imp_bank_path = root.join("AudioFMOD/Impreza_GC8_555.bank");
+    if imp_bank_path.is_file() {
+        let data = fs::read(&imp_bank_path).expect("read Impreza_GC8_555.bank");
+        let bank = rbr_formats::bnk::FmodBank::parse(&data).expect("parse Impreza_GC8_555.bank");
+        let four_ch = bank
+            .fsb5_sections
+            .iter()
+            .flat_map(|s| s.samples.iter())
+            .filter(|smp| smp.channels == 4)
+            .count();
+        assert_eq!(four_ch, 28, "RF-1: expected 28 4-channel Vorbis samples in Impreza_GC8_555.bank");
+    }
+
+    // RF-2: Stage DDS textures without DDSD_MIPMAPCOUNT retain their authored 4-level mip chains.
+    let rbz = root.join("Maps/track-64_E_textures.rbz");
+    if rbz.is_file() {
+        let entries = list_rbz_entries(&rbz).expect("list track-64_E_textures.rbz");
+        let dds_entry = entries
+            .iter()
+            .find(|n| n.to_ascii_lowercase().ends_with("banner_arsg_logo.dds"))
+            .expect("banner_arsg_logo.dds");
+        let bytes = read_rbz_entry(&rbz, dds_entry).expect("read dds");
+        let img = DdsImage::parse(&bytes).expect("parse dds");
+        assert_eq!(
+            img.mips.len(),
+            4,
+            "RF-2: retail stage DDS without DDSD_MIPMAPCOUNT must keep all 4 authored mips"
+        );
+    }
+
+    // RF-3: All 7 vanilla track-ID script region bands match Maps/Tracks.ini.
+    assert_eq!(infer_stage_script_region("Maps/track-10_O"), "arctic");
+    assert_eq!(infer_stage_script_region("Maps/track-20_O"), "pirelli");
+    assert_eq!(infer_stage_script_region("Maps/track-32_O"), "canberra");
+    assert_eq!(infer_stage_script_region("Maps/track-41_O"), "montblanc");
+    assert_eq!(infer_stage_script_region("Maps/track-52_O"), "hokkaido");
+    assert_eq!(infer_stage_script_region("Maps/track-62_O"), "ramada");
+    assert_eq!(infer_stage_script_region("Maps/track-79_M"), "pirelli");
+
+    // RF-4: Per-key first-wins across duplicate sections while empty first section still populates.
+    let dup_doc = IniDoc::parse_str(
+        "[TSDefault]\n\n[TSDefault]\nPath = \"Cars/foo/textures/\"\n\n[e_lightglass_rf]\nShader = CarGlass\nSwitch = true\n\n[e_lightglass_rf]\nShader = CarPlastic\nSwitch = false\n",
+    );
+    assert_eq!(dup_doc.get_unquoted("TSDefault", "Path"), Some("Cars/foo/textures/"));
+    assert_eq!(dup_doc.get_unquoted("e_lightglass_rf", "Shader"), Some("CarGlass"));
+    assert_eq!(dup_doc.section("e_lightglass_rf").unwrap().get_bool("Switch"), Some(true));
+
+    // RR-7c: RSF NGPCarMenu-edited `[Cam_bonnet]` recovers `Backup_Pos` / `Backup_Target`.
+    for (rel, max_z) in [
+        ("Cars/Citroen_Xsara_KitCar/Citroen_Xsara_KitCar.ini", -1.4),
+        ("Cars/Lancia_stratos/Lancia_Stratos.ini", -2.5),
+    ] {
+        let p = root.join(rel);
+        if p.is_file() {
+            let doc = IniDoc::parse_bytes(&fs::read(&p).unwrap());
+            let car = rbr_formats::ini::parse_car_ini(&doc);
+            let bonnet = car.bonnet.expect("Cam_bonnet Backup_Pos fallback");
+            assert!(
+                bonnet.pos[2] < max_z,
+                "RR-7c: {rel} Cam_bonnet should use nose Backup_Pos (z={})",
+                bonnet.pos[2]
+            );
+        }
+    }
+
+    // RF-5: Brake-wall bit 15 (`respawn_on_contact`) decoded across shipped .col files.
+    let mut respawn_segs = 0usize;
+    for p in collect_ext(&root.join("Maps"), "col") {
+        let col = rbr_formats::col::ColFile::parse(&fs::read(&p).unwrap()).unwrap();
+        if let Some(bw) = &col.root.brake_wall {
+            respawn_segs += bw.segments.iter().filter(|s| s.respawn_on_contact).count();
+        }
+    }
+    assert!(respawn_segs > 100, "RF-5: expected respawn_on_contact brake-wall segments, got {respawn_segs}");
+
+    // RF-6, RF-7, RF-10: LBS Water (1,8), GeomBlocks specular, ObjectBlocks sway, TrackHeader rotation.
+    let t20_lbs = root.join("Maps/track-20_O.lbs");
+    if t20_lbs.is_file() {
+        let geo = LbsStageGeometry::parse(&fs::read(&t20_lbs).unwrap()).expect("parse track-20_O.lbs");
+        assert!(!geo.water_faces.is_empty(), "RF-6: track-20_O.lbs must parse (1,8) water faces");
+        assert!(
+            geo.object_meshes
+                .iter()
+                .any(|m| m.vertices.iter().any(|v| v.has_sway)),
+            "RF-7: track-20_O.lbs ObjectBlocks must retain foliage sway"
+        );
+        assert!(
+            geo.geom_blocks.iter().any(|b| b.streams.iter().flatten().any(|s| s.vertices.iter().any(|v| v.has_specular))),
+            "RF-7: track-20_O.lbs GeomBlocks must retain specular UV/strength"
+        );
+    }
+
+    // RF-8, RG-1, RG-3: DLS AnimationTriggers, TV cut sentinels, stop_control_sphere, B2 speed-zone fallback.
+    let b2_dls = root.join("Maps/track-87_M.dls");
+    if b2_dls.is_file() {
+        let dls = DlsFile::parse(&fs::read(&b2_dls).unwrap()).expect("parse B2 dls");
+        let ex = dls.school_exercise().expect("B2 school exercise");
+        assert!(ex.speed_zones.len() >= 2);
+        assert!(
+            (ex.speed_zones[1].min_speed_kmh - 0.0).abs() < 1e-3
+                && (ex.speed_zones[1].max_speed_kmh - 40.0).abs() < 1e-3,
+            "RG-3: B2 zone 1 (target=20, min=0, max=0) must resolve to 0..40 km/h (got {:?})",
+            ex.speed_zones[1]
+        );
+    }
+    let t32_dls = root.join("Maps/track-32_M.dls");
+    if t32_dls.is_file() {
+        let dls = DlsFile::parse(&fs::read(&t32_dls).unwrap()).expect("parse track-32_M.dls");
+        assert!(
+            dls.camera_descriptors
+                .iter()
+                .any(|d| d.tv_mode() == DlsTvCameraMode::CutToOnboardMode4)
+                && dls
+                    .camera_descriptors
+                    .iter()
+                    .any(|d| d.tv_mode() == DlsTvCameraMode::CutToChaseMode1),
+            "RG-1: track-32_M.dls descriptors must decode CutToOnboardMode4 (-16/-15) and CutToChaseMode1 (-14)"
+        );
+        assert!(
+            !dls.driveline_animation_triggers().is_empty(),
+            "RF-8: track-32_M.dls must parse hdr[3]/hdr[11] animation triggers"
+        );
+        assert!(
+            dls.tv_camera_zones()
+                .iter()
+                .any(|z| z.mode == DlsTvCameraMode::TracksideFollowCar)
+        );
+    }
+
+    // RF-9: Retail 16-bucket distance snap preserves 30 m & 600..1000 m and avoids missing 40/60/80/120/250.
+    assert_eq!(snap_retail_distance(10.0), Some(10));
+    assert_eq!(snap_retail_distance(15.0), Some(15));
+    assert_eq!(quantize_callout_distance(30.0), Some(30));
+    assert_eq!(quantize_callout_distance(42.0), Some(50));
+    assert_eq!(quantize_callout_distance(700.0), Some(700));
+    assert_eq!(quantize_callout_distance(1000.0), Some(1000));
+
+    // RF-14: FMOD INST probability & non-1001 BEFF param_curves preserved across shipped banks.
+    let focus_path = root.join("AudioFMOD/Focus_Mk2_WRC.bank");
+    let focus_strings_path = root.join("AudioFMOD/Focus_Mk2_WRC.strings.bank");
+    if focus_path.is_file() && focus_strings_path.is_file() {
+        let bytes = fs::read(&focus_path).unwrap();
+        let sbytes = fs::read(&focus_strings_path).unwrap();
+        let proj = rbr_formats::fmod_studio::FmodStudioProject::parse(&bytes, Some(&sbytes)).unwrap();
+        assert!(
+            proj.events
+                .values()
+                .flat_map(|e| e.instruments.iter())
+                .any(|i| i.probability_pct < 99.0),
+            "RF-14: Focus_Mk2_WRC must preserve INST probability < 100%"
+        );
+        assert!(
+            proj.bus_effects
+                .values()
+                .any(|fx| fx.param_curves.iter().any(|(pid, _)| *pid != 1001)),
+            "RF-14: Focus_Mk2_WRC must preserve non-1001 BEFF DSP param_curves"
+        );
+    }
 }

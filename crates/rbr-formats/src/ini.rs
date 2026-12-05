@@ -259,9 +259,20 @@ impl IniDoc {
                         name: current_key.clone(),
                         entries: BTreeMap::new(),
                     });
-                section
-                    .entries
-                    .insert(k.to_ascii_lowercase(), (k.to_string(), val.to_string()));
+                // Retail RBR INI lookup is first-wins per key across duplicate section headers
+                // (`RF-4`): preserve the first non-empty key definition while still merging
+                // duplicate sections so an empty first `[TSDefault]` is populated by a later one.
+                let key_low = k.to_ascii_lowercase();
+                match section.entries.entry(key_low) {
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        v.insert((k.to_string(), val.to_string()));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut o) => {
+                        if o.get().1.is_empty() && !val.is_empty() {
+                            o.insert((k.to_string(), val.to_string()));
+                        }
+                    }
+                }
             }
         }
 
@@ -407,14 +418,14 @@ impl CarCameraDef {
         deg.clamp(25.0, 110.0)
     }
 
-    /// Converts RBR's 4:3 horizontal FOV to Hor+ widescreen horizontal FOV for viewport `aspect`
-    /// (`width / height`), preserving vertical FOV across 16:9 / ultrawide monitors.
+    /// Converts RBR's authored FOV to Hor+ widescreen horizontal FOV for viewport `aspect`
+    /// (`width / height`), matching `HedgeHog3D.dll!0x10066dc0..0x10066e20` (`fovy = FOV * 0.75`).
     #[must_use]
     pub fn widescreen_fov_x_deg(&self, aspect: f32) -> f32 {
-        let fov_4_3_rad = self.fov_deg().to_radians();
-        let half_tan_y = (fov_4_3_rad * 0.5).tan() / (4.0 / 3.0);
+        let fovy_rad = (self.fov_deg() * 0.75).to_radians();
+        let half_tan_y = (fovy_rad * 0.5).tan();
         let fov_x = 2.0 * (half_tan_y * aspect.clamp(1.0, 3.5)).atan();
-        fov_x.to_degrees().clamp(45.0, 105.0)
+        fov_x.to_degrees().clamp(45.0, 110.0)
     }
 }
 
@@ -620,13 +631,49 @@ fn classify_light_point_name(name_lower: &str) -> Option<CarLightKind> {
     }
 }
 
+fn parse_car_camera_section_backup(sec: &IniSection) -> Option<CarCameraDef> {
+    let pos = sec.get_vec3("Backup_Pos")?;
+    let target = sec.get_vec3("Backup_Target")?;
+    let up = sec
+        .get_vec3("Backup_Up")
+        .or_else(|| sec.get_vec3("Up"))
+        .unwrap_or([0.0, 0.0, 1.0]);
+    let fov_rad = sec
+        .get_f32("Backup_FOV")
+        .or_else(|| sec.get_f32("FOV"))
+        .unwrap_or(std::f32::consts::FRAC_PI_3);
+    // `HedgeHog3D.dll!0x10066e14`: near plane is clamped to >= 0.1 m (`[0x101b42ec]`).
+    let near = sec
+        .get_f32("Backup_Near")
+        .or_else(|| sec.get_f32("Near"))
+        .unwrap_or(0.1)
+        .clamp(0.1, 2.0);
+    let show_exterior = sec
+        .get_bool("Backup_showExterior")
+        .or_else(|| sec.get_bool("showExterior"))
+        .unwrap_or(true);
+    Some(CarCameraDef {
+        fov_rad,
+        near,
+        pos,
+        target,
+        up,
+        show_exterior,
+    })
+}
+
 fn parse_car_camera_section(doc: &IniDoc, section: &str) -> Option<CarCameraDef> {
     let sec = doc.section(section)?;
-    let pos = sec.get_vec3("Pos")?;
-    let target = sec.get_vec3("Target")?;
+    let Some(pos) = sec.get_vec3("Pos") else {
+        return parse_car_camera_section_backup(sec);
+    };
+    let Some(target) = sec.get_vec3("Target") else {
+        return parse_car_camera_section_backup(sec);
+    };
     let up = sec.get_vec3("Up").unwrap_or([0.0, 0.0, 1.0]);
     let fov_rad = sec.get_f32("FOV").unwrap_or(std::f32::consts::FRAC_PI_3);
-    let near = sec.get_f32("Near").unwrap_or(0.1).clamp(0.02, 2.0);
+    // `HedgeHog3D.dll!0x10066e14`: near plane is clamped to >= 0.1 m (`[0x101b42ec]`).
+    let near = sec.get_f32("Near").unwrap_or(0.1).clamp(0.1, 2.0);
     let show_exterior = sec.get_bool("showExterior").unwrap_or(true);
     Some(CarCameraDef {
         fov_rad,
@@ -699,11 +746,26 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
         }
     }
 
+    let internal = parse_car_camera_section(doc, "Cam_internal");
+    // Some RSF `NGPCarMenu`-edited cars overwrite `[Cam_bonnet]` `Pos`/`Target` with the driver's
+    // `[Cam_internal]` pose while preserving the real bumper/bonnet pose in `Backup_Pos`/`Backup_Target`.
+    let mut bonnet = parse_car_camera_section(doc, "Cam_bonnet");
+    if let (Some(b), Some(int_cam), Some(sec)) = (bonnet, internal, doc.section("Cam_bonnet")) {
+        let dx = b.pos[0] - int_cam.pos[0];
+        let dy = b.pos[1] - int_cam.pos[1];
+        let dz = b.pos[2] - int_cam.pos[2];
+        if dx * dx + dy * dy + dz * dz < 0.01
+            && let Some(backup) = parse_car_camera_section_backup(sec)
+        {
+            bonnet = Some(backup);
+        }
+    }
+
     CarIniData {
         external: parse_car_camera_section(doc, "Cam_external"),
         bonnet2: parse_car_camera_section(doc, "Cam_bonnet2"),
-        bonnet: parse_car_camera_section(doc, "Cam_bonnet"),
-        internal: parse_car_camera_section(doc, "Cam_internal"),
+        bonnet,
+        internal,
         backseat: parse_car_camera_section(doc, "Cam_backseat"),
         dirtspray: [
             parse_car_point_section(doc, "Point_dirtspray_lf"),
@@ -2630,11 +2692,13 @@ Normal = 0.0 0.2 1.0
         let car = parse_car_ini(&doc);
         let ext = car.external.expect("Cam_external");
         assert!((ext.fov_deg() - 60.0).abs() < 0.02);
-        assert!((ext.widescreen_fov_x_deg(4.0 / 3.0) - 60.0).abs() < 0.05);
+        // Retail `HedgeHog3D.dll!0x10066dc0`: `fovy = FOV * 0.75` (`45 deg`), Hor+ at 4:3 (~57.82 deg)
+        // and 16:9 (~72.73 deg).
+        assert!((ext.widescreen_fov_x_deg(4.0 / 3.0) - 57.82).abs() < 0.15);
         assert!(
-            ext.widescreen_fov_x_deg(16.0 / 9.0) > 74.0
-                && ext.widescreen_fov_x_deg(16.0 / 9.0) < 77.0,
-            "Hor+ 16:9 FOV should expand ~60deg -> ~75deg, got {}",
+            ext.widescreen_fov_x_deg(16.0 / 9.0) > 72.0
+                && ext.widescreen_fov_x_deg(16.0 / 9.0) < 73.5,
+            "Hor+ 16:9 FOV (fovy = 0.75*60 = 45deg) should be ~72.73deg, got {}",
             ext.widescreen_fov_x_deg(16.0 / 9.0)
         );
         assert_eq!(ext.pos, [0.0, 1.35, 2.9]);

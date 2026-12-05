@@ -636,42 +636,87 @@ impl PaceNoteCatalog {
         if let Some(dist) = distance_after_m
             && (note_flags & flags::STICKY) == 0
         {
-            if dist < 15.0 {
+            if dist <= 10.0 {
                 let link_clip = if id == 27 { "onto.ogg" } else { "into.ogg" };
                 if let Some(p) = self.resolve_sound(link_clip) {
                     clips.push(p);
                 }
-            } else if dist < 35.0 {
+            } else if dist < 30.0 {
                 if let Some(p) = self.resolve_sound("and.ogg") {
                     clips.push(p);
                 }
-            } else if let Some(bucket) = quantize_callout_distance(dist)
-                && let Some(p) = self.resolve_sound(&format!("{bucket}.ogg"))
-            {
+            } else if let Some(p) = self.resolve_distance_clip(dist) {
                 clips.push(p);
             }
         }
         clips
     }
+
+    /// Resolves a straight distance in meters (`>= 30 m`) to the nearest numeric distance clip
+    /// actually shipped in the active voice pack, falling back cleanly across retail RBR's
+    /// standard `[30, 50, 70, 100, 150, 200, 300, 400, 500, 600, 700, 800, 900, 1000]` set
+    /// (and pack-extended `40/60/80/120/250` only when the active pack ships those `.ogg` files).
+    #[must_use]
+    pub fn resolve_distance_clip(&self, meters: f32) -> Option<PathBuf> {
+        if !meters.is_finite() || meters < 30.0 {
+            return None;
+        }
+        // Prefer exact retail 16-bucket snap first (`RBR!0x00572e60`), then probe nearest
+        // available bucket actually present in this sound pack so packs lacking `40/60/80/120/250`
+        // never drop distance callouts.
+        if let Some(bucket) = quantize_callout_distance(meters)
+            && let Some(p) = self.resolve_sound(&format!("{bucket}.ogg"))
+        {
+            return Some(p);
+        }
+        const ALL_CANDIDATES: &[u32] = &[
+            30, 40, 50, 60, 70, 80, 100, 120, 150, 200, 250, 300, 400, 500, 600, 700, 800, 900,
+            1000,
+        ];
+        let mut best: Option<(f32, PathBuf)> = None;
+        for &b in ALL_CANDIDATES {
+            let Some(p) = self.resolve_sound(&format!("{b}.ogg")) else {
+                continue;
+            };
+            let diff = (meters - b as f32).abs();
+            if best.as_ref().is_none_or(|(bd, _)| diff < *bd) {
+                best = Some((diff, p));
+            }
+        }
+        best.map(|(_, p)| p)
+    }
 }
 
-/// Quantizes a straight distance in meters to the nearest standard rally voice clip (`30..500`).
+/// Retail RBR 16-bucket distance snap table (`RBR!0x00572e60`, midpoint threshold `0.5`).
+pub const RETAIL_DISTANCE_BUCKETS: [u32; 16] = [
+    10, 15, 30, 50, 70, 100, 150, 200, 300, 400, 500, 600, 700, 800, 900, 1000,
+];
+
+/// Snaps any positive straight distance in meters to retail RBR's exact 16-bucket table
+/// (`RBR!0x00572e60`: `[10, 15, 30, 50, 70, 100, 150, 200, 300..1000]` using midpoint `0.5`).
 #[must_use]
-pub fn quantize_callout_distance(meters: f32) -> Option<u32> {
-    if !meters.is_finite() || meters < 35.0 {
+pub fn snap_retail_distance(meters: f32) -> Option<u32> {
+    if !meters.is_finite() || meters <= 0.0 {
         return None;
     }
-    let buckets: &[u32] = &[40, 50, 60, 70, 80, 100, 120, 150, 200, 250, 300, 400, 500];
-    let mut best = buckets[0];
-    let mut best_diff = (meters - best as f32).abs();
-    for &b in &buckets[1..] {
-        let d = (meters - b as f32).abs();
-        if d < best_diff {
-            best_diff = d;
-            best = b;
+    for i in 0..RETAIL_DISTANCE_BUCKETS.len() - 1 {
+        let lo = RETAIL_DISTANCE_BUCKETS[i] as f32;
+        let hi = RETAIL_DISTANCE_BUCKETS[i + 1] as f32;
+        if meters < lo + (hi - lo) * 0.5 {
+            return Some(RETAIL_DISTANCE_BUCKETS[i]);
         }
     }
-    Some(best)
+    Some(*RETAIL_DISTANCE_BUCKETS.last().unwrap_or(&1000))
+}
+
+/// Quantizes a straight distance in meters (`>= 30 m`) to the nearest standard retail voice clip
+/// (`30, 50, 70, 100, 150, 200, 300..=1000`, `RBR!0x00572e60`).
+#[must_use]
+pub fn quantize_callout_distance(meters: f32) -> Option<u32> {
+    if !meters.is_finite() || meters < 30.0 {
+        return None;
+    }
+    snap_retail_distance(meters).filter(|&b| b >= 30)
 }
 
 /// Non-destructive per-stage custom pacenote overrides persisted under `saves_dir/pacenotes/`

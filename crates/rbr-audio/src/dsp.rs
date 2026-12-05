@@ -1913,6 +1913,7 @@ mod tests {
             dsp_type: 7,
             bypassed: false,
             kind: FmodDspEffectKind::Fader { gain_db: -24.0 },
+            param_curves: Vec::new(),
         }]);
         assert!((fader.process(1.0, 48_000.0) - 0.063_095_73).abs() < 1e-4);
 
@@ -1921,6 +1922,7 @@ mod tests {
             dsp_type: 7,
             bypassed: false,
             kind: FmodDspEffectKind::Fader { gain_db: -80.0 },
+            param_curves: Vec::new(),
         }]);
         assert_eq!(mute.process(1.0, 48_000.0), 0.0);
 
@@ -1933,6 +1935,7 @@ mod tests {
                 ceiling_db: -6.0,
                 max_gain_db: 6.0,
             },
+            param_curves: Vec::new(),
         }]);
         let ceiling = 10.0f32.powf(-6.0 / 20.0);
         for _ in 0..64 {

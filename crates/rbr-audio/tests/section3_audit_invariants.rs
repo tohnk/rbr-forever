@@ -119,6 +119,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                 dsp_type: 20,
                 bypassed: false,
                 kind: FmodDspEffectKind::LowpassSimple { cutoff_hz: 1200.0 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -128,6 +129,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                 dsp_type: 26,
                 bypassed: false,
                 kind: FmodDspEffectKind::HighpassSimple { cutoff_hz: 240.0 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -140,6 +142,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     cutoff_hz: 1800.0,
                     resonance: 1.2,
                 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -156,6 +159,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     high_crossover_hz: 4000.0,
                     slope: ThreeEqSlope::Slope24Db,
                 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -171,6 +175,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     release_ms: 40.0,
                     gain_makeup_db: 2.0,
                 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -184,6 +189,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     ceiling_db: -6.0,
                     max_gain_db: 3.0,
                 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -198,6 +204,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     dry_db: 0.0,
                     wet_db: -6.0,
                 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -221,6 +228,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     wet_db: -10.0,
                     dry_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -245,6 +253,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     linked: true,
                     wet_db_curves: Vec::new(),
                 },
+                param_curves: Vec::new(),
             }],
         ),
         ("EmptyChain", vec![]),
@@ -552,6 +561,7 @@ fn t1_5_finite_instruments_and_weighted_playlists_in_continuous_events() {
             output_bus: FmodGuid::default(),
             has_authored_routing: false,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         };
         let graph = FmodEventGraph {
             guid: make_guid(10),
@@ -1101,6 +1111,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
                 output_bus: g_track0,
                 has_authored_routing: true,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             },
             // Track 2 muted with zero sends -> must stay silent!
             FmodLayerInstrument {
@@ -1126,6 +1137,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
                 output_bus: g_track2,
                 has_authored_routing: true,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             },
         ],
         bus_effects: Vec::new(),
@@ -1170,6 +1182,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
                     dry_db: -80.0, // wet-only return delay!
                     wet_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }],
             pre_sends: Vec::new(),
             volume_db: 0.0,
@@ -1212,6 +1225,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
                 cutoff_hz: 400.0,
                 resonance: 1.0,
             },
+            param_curves: Vec::new(),
         };
         let graph = FmodEventGraph {
             guid: make_guid(51),
@@ -1240,6 +1254,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
                 output_bus: g_track0,
                 has_authored_routing: true,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: vec![
@@ -1306,6 +1321,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
                 high_crossover_hz: 4000.0,
                 slope,
             },
+            param_curves: Vec::new(),
         }]);
         let mut out = Vec::with_capacity(12_000);
         for i in 0..16_000 {
@@ -1337,6 +1353,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
         dsp_type: 7,
         bypassed: false,
         kind: FmodDspEffectKind::Fader { gain_db: -24.0 },
+        param_curves: Vec::new(),
     }]);
     assert!((f24.process(1.0, 48_000.0) - 0.063_096).abs() < 1e-4);
     let mut f80 = BusDspChain::from_effects(&[FmodBusEffect {
@@ -1344,6 +1361,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
         dsp_type: 7,
         bypassed: false,
         kind: FmodDspEffectKind::Fader { gain_db: -80.0 },
+        param_curves: Vec::new(),
     }]);
     assert_eq!(f80.process(1.0, 48_000.0), 0.0);
     let mut rev_dry = BusDspChain::from_effects(&[FmodBusEffect {
@@ -1365,6 +1383,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
             wet_db: -80.0,
             dry_db: -12.0,
         },
+        param_curves: Vec::new(),
     }]);
     assert!((rev_dry.process(1.0, 48_000.0) - 0.251_189).abs() < 1e-4);
 
@@ -1378,6 +1397,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
             ceiling_db: -6.0,
             max_gain_db: 6.0,
         },
+        param_curves: Vec::new(),
     }]);
     let ceiling = 10.0f32.powf(-6.0 / 20.0);
     for i in 0..2048 {
@@ -1406,6 +1426,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
                     dry_db: -80.0,
                     wet_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }],
             sr,
         );
@@ -1448,6 +1469,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
                     wet_db: 0.0,
                     dry_db: -80.0,
                 },
+                param_curves: Vec::new(),
             }],
             sr,
         );
@@ -1486,6 +1508,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
             release_ms: 100.0,
             gain_makeup_db: 0.0,
         },
+        param_curves: Vec::new(),
     }]);
     let in_m40 = 10.0f32.powf(-40.0 / 20.0); // 0.01 (-40 dB, 20 dB above -60 dB threshold!)
     let mut out_m40 = 0.0f32;
@@ -1509,6 +1532,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
                     release_ms: 500.0,
                     gain_makeup_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }],
             sr,
         );
@@ -1764,6 +1788,7 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
                 output_bus: FmodGuid::default(),
                 has_authored_routing: false,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             },
             FmodLayerInstrument {
                 samples: vec![FmodSampleRef {
@@ -1788,6 +1813,7 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
                 output_bus: FmodGuid::default(),
                 has_authored_routing: false,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             },
         ],
         bus_effects: Vec::new(),
@@ -2185,6 +2211,7 @@ fn t2_12_and_t2_13_band_limited_resampling_dual_wave_eng_rain_tail_and_wipers() 
             output_bus: FmodGuid::default(),
             has_authored_routing: false,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }],
         bus_effects: Vec::new(),
         track_buses: Vec::new(),
@@ -2419,6 +2446,7 @@ fn r2_3_discrete_fmod_stereo_bus_dsp_reverb_view_pause_and_unclamped_master_volu
                 output_bus: g_tr,
                 has_authored_routing: true,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: vec![FmodBusNode {
@@ -2433,6 +2461,7 @@ fn r2_3_discrete_fmod_stereo_bus_dsp_reverb_view_pause_and_unclamped_master_volu
                         dry_db: 0.0,
                         wet_db: 0.0,
                     },
+                    param_curves: Vec::new(),
                 })],
                 pre_effects: Vec::new(),
                 pre_sends: Vec::new(),
@@ -2604,6 +2633,7 @@ fn r2_4_topological_return_sort_ordered_send_between_dsp_and_shipped_208_r2() {
                 output_bus: g_track,
                 has_authored_routing: true,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: vec![FmodBusNode {
@@ -2658,6 +2688,7 @@ fn r2_4_topological_return_sort_ordered_send_between_dsp_and_shipped_208_r2() {
                 cutoff_hz: 400.0,
                 resonance: 1.0,
             },
+            param_curves: Vec::new(),
         };
         let send = FmodSendRoute {
             target_bus: g_ret_b,
@@ -2696,6 +2727,7 @@ fn r2_4_topological_return_sort_ordered_send_between_dsp_and_shipped_208_r2() {
                 output_bus: g_track,
                 has_authored_routing: true,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: vec![FmodBusNode {
@@ -2984,6 +3016,7 @@ fn r2_7_complete_reset_parity_and_immediate_finite_repeat_variant_controls() {
         output_bus: FmodGuid::default(),
         has_authored_routing: false,
         pitch_semitone_curves: Vec::new(),
+        probability_pct: 100.0,
     };
     let graph = FmodEventGraph {
         guid: make_guid(110),
@@ -3055,6 +3088,7 @@ fn r2_8_three_eq_flat_sum_384khz_echo_and_192_to_48_stopband_rejection() {
                 high_crossover_hz: 1500.0,
                 slope,
             },
+            param_curves: Vec::new(),
         }]);
         let mut out = Vec::with_capacity(12_000);
         for i in 0..16_000 {
@@ -3083,6 +3117,7 @@ fn r2_8_three_eq_flat_sum_384khz_echo_and_192_to_48_stopband_rejection() {
                 dry_db: -80.0,
                 wet_db: 0.0,
             },
+            param_curves: Vec::new(),
         }],
         384_000.0,
     );
@@ -3605,6 +3640,7 @@ fn r3_closes_all_six_signoff_r2_findings() {
                     dry_db: -80.0,
                     wet_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }],
             sr,
         );
@@ -3632,6 +3668,7 @@ fn r3_closes_all_six_signoff_r2_findings() {
                 dry_db: -80.0,
                 wet_db: 0.0,
             },
+            param_curves: Vec::new(),
         };
         let mut ref_chain = BusDspChain::from_effects_for_sr(std::slice::from_ref(&echo_fx), 48_000.0);
         let mut ref_at_3s = 0.0f32;
@@ -3676,6 +3713,7 @@ fn r3_closes_all_six_signoff_r2_findings() {
                     output_bus: g_tr,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
                 FmodLayerInstrument {
                     samples: vec![FmodSampleRef {
@@ -3700,6 +3738,7 @@ fn r3_closes_all_six_signoff_r2_findings() {
                     output_bus: g_tr,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
             ],
             bus_effects: Vec::new(),
@@ -3882,6 +3921,7 @@ fn r4_closes_all_signoff_r3_findings() {
                 dry_db: -80.0,
                 wet_db: 0.0,
             },
+            param_curves: Vec::new(),
         };
         let dist_curve = rbr_formats::fmod_studio::FmodBoundCurve {
             param_name: "distance".to_string(),
@@ -3927,6 +3967,7 @@ fn r4_closes_all_signoff_r3_findings() {
                     output_bus: g_tr,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
                 FmodLayerInstrument {
                     samples: vec![FmodSampleRef {
@@ -3951,6 +3992,7 @@ fn r4_closes_all_signoff_r3_findings() {
                     output_bus: g_tr,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
             ],
             bus_effects: Vec::new(),
@@ -4247,6 +4289,7 @@ fn r4_closes_all_signoff_r3_findings() {
                     output_bus: g_tr,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
                 FmodLayerInstrument {
                     samples: vec![FmodSampleRef {
@@ -4271,6 +4314,7 @@ fn r4_closes_all_signoff_r3_findings() {
                     output_bus: g_tr,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
             ],
             bus_effects: Vec::new(),
@@ -4355,6 +4399,7 @@ fn r4_closes_all_signoff_r3_findings() {
                 output_bus: FmodGuid::default(),
                 has_authored_routing: false,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: Vec::new(),
@@ -4432,6 +4477,7 @@ fn r4_closes_all_signoff_r3_findings() {
                         output_bus: g_bus,
                         has_authored_routing: true,
                         pitch_semitone_curves: Vec::new(),
+                        probability_pct: 100.0,
                     },
                     FmodLayerInstrument {
                         samples: vec![FmodSampleRef {
@@ -4456,6 +4502,7 @@ fn r4_closes_all_signoff_r3_findings() {
                         output_bus: g_bus,
                         has_authored_routing: true,
                         pitch_semitone_curves: Vec::new(),
+                        probability_pct: 100.0,
                     },
                 ],
                 bus_effects: Vec::new(),
@@ -4577,6 +4624,7 @@ fn r4_closes_all_signoff_r3_findings() {
                 output_bus: FmodGuid::default(),
                 has_authored_routing: false,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: Vec::new(),
@@ -6178,6 +6226,7 @@ fn r4_closes_all_signoff_r3_findings() {
                     output_bus: g_iso_bus,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
                 FmodLayerInstrument {
                     samples: vec![FmodSampleRef {
@@ -6211,6 +6260,7 @@ fn r4_closes_all_signoff_r3_findings() {
                     output_bus: g_iso_bus,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
             ],
             bus_effects: Vec::new(),
@@ -6311,6 +6361,7 @@ fn r14_closes_all_six_signoff_r13_findings() {
             output_bus: if on_track { TRACK } else { FmodGuid::default() },
             has_authored_routing: on_track,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }
     };
 
@@ -6449,6 +6500,7 @@ fn r14_closes_all_six_signoff_r13_findings() {
                     dry_db: 0.0,
                     wet_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }]
         } else {
             Vec::new()
@@ -6590,6 +6642,7 @@ fn r15_closes_all_five_signoff_r14_findings() {
             output_bus: if on_track { TRACK } else { FmodGuid::default() },
             has_authored_routing: on_track,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }
     };
 
@@ -6655,6 +6708,7 @@ fn r15_closes_all_five_signoff_r14_findings() {
                             dry_db: 0.0,
                             wet_db: 0.0,
                         },
+                        param_curves: Vec::new(),
                     }]
                 } else {
                     Vec::new()
@@ -6849,6 +6903,7 @@ fn r16_closes_all_three_signoff_r15_regressions() {
             output_bus: if on_track { TRACK } else { FmodGuid::default() },
             has_authored_routing: on_track,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }
     };
 
@@ -6939,6 +6994,7 @@ fn r16_closes_all_three_signoff_r15_regressions() {
                     dry_db: 0.0,
                     wet_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }],
             volume_db_curves: Vec::new(),
             ..older_track.clone()
@@ -7090,6 +7146,7 @@ fn r17_closes_all_three_signoff_r16_findings() {
             output_bus: if on_track { TRACK } else { FmodGuid::default() },
             has_authored_routing: on_track,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }
     };
     let make_params = |state: f32, distance_m: f32| FmodEvalParams {
@@ -7118,6 +7175,7 @@ fn r17_closes_all_three_signoff_r16_findings() {
             dsp_type: 1,
             bypassed: false,
             kind: FmodDspEffectKind::Fader { gain_db: -6.0 },
+            param_curves: Vec::new(),
         };
         let old = make_inst(0.0, 1.0, &[], true);
         let mut owner = make_inst(0.0, 0.0, &[], true);
@@ -7137,6 +7195,7 @@ fn r17_closes_all_three_signoff_r16_findings() {
                 dry_db: 0.0,
                 wet_db: 0.0,
             },
+            param_curves: Vec::new(),
         });
         let mut impulse = vec![0.0; 16];
         impulse[0] = 0.25;
@@ -7329,6 +7388,7 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
         dsp_type,
         bypassed: false,
         kind,
+        param_curves: Vec::new(),
     };
     let echo_op = |delay_ms: f32| {
         FmodBusOp::Dsp(fx(
@@ -7372,6 +7432,7 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
             output_bus: bus,
             has_authored_routing: true,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }
     };
     let params = |state: f32, distance_m: f32| FmodEvalParams {
@@ -7996,6 +8057,7 @@ proptest! {
                     high_crossover_hz: cutoff * 2.0,
                     slope: ThreeEqSlope::from_raw(slope_raw),
                 },
+                param_curves: Vec::new(),
             },
             FmodBusEffect {
                 guid: make_guid(91),
@@ -8006,6 +8068,7 @@ proptest! {
                     ceiling_db,
                     max_gain_db: 6.0,
                 },
+                param_curves: Vec::new(),
             },
         ];
         let mut chain = BusDspChain::from_effects_for_sr(&effects, sr);
@@ -8110,6 +8173,7 @@ fn p6_fmod_convolution_reverb_ir_distance_automation_stereo_width_and_empty_bypa
             linked: true,
             wet_db_curves: Vec::new(),
         },
+        param_curves: Vec::new(),
     }];
     let mut conv = BusDspChain::from_effects_for_sr(&wet_eff, 48_000.0);
     let _ = conv.process(1.0, 48_000.0);
@@ -8135,6 +8199,7 @@ fn p6_fmod_convolution_reverb_ir_distance_automation_stereo_width_and_empty_bypa
             linked: true,
             wet_db_curves: Vec::new(),
         },
+        param_curves: Vec::new(),
     }];
     let mut dry_chain = BusDspChain::from_effects_for_sr(&dry_only_eff, 48_000.0);
     let expected_dry = 10.0f32.powf(-6.0 / 20.0);
