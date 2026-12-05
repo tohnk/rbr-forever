@@ -1,6 +1,6 @@
 # RSF RBR Reconstruction — Plan & Roadmap
 
-Updated: 2026-12-04  
+Updated: 2026-12-05  
 Engineering & RE Workflow: [workflow.md](workflow.md) · Swarm Workflow: [swarm-workflow.md](swarm-workflow.md) · Deferred-to-Audit Queue: [deferred-to-audit.md](deferred-to-audit.md) · Completed Phases 1–4 Archive: [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md) · Stage B Retail-Bug Backlog: [stage-b-backlog.md](stage-b-backlog.md)
 
 ---
@@ -18,6 +18,7 @@ Build a native, from-scratch Rust + `wgpu` reimplementation of **RallySimFans Ri
 
 - **Branching & commits:** One active branch off `main` at a time; group commits by type (`docs`, `feat`, `fix`), pass the merge gate in [GEMINI.md](GEMINI.md), merge `--no-ff`, and delete the branch.
 - **Execution:** Run naturally sequential work in the main session; use `/swarm` only for parallelizable discovery (read-only `inherit` investigators → main-session synthesis, implementation, and bug fixes). See [swarm-workflow.md](swarm-workflow.md).
+- **Audit stopping rule:** Keep audits single-tier and single-model — run parallel read-only `inherit` `/swarm` investigators on the target scope, fix verified bugs in the main session, and stop as soon as investigators stop finding new issues (no multi-tier/outer-loop ceremony or cross-model review loops).
 - **In-scope bug policy:** Fix High & Medium bugs ASAP in the main session (clearing incoming High/Medium handoffs at branch start before `/swarm` discovery, and never editing while `inherit` investigators are active); batch Low-severity findings into an end-of-round sweep before merging. Reserve [deferred-to-audit.md](deferred-to-audit.md) strictly for cross-branch handoffs or explicitly user-deferred items.
 - **Verification toolset:** `clippy`, `rust-analyzer`, `Miri`, `Kani`, `proptest`, `cargo-fuzz` (`out/fuzz_*`), `CodeQL` (`analysis/tools/build_codeql_map.py`), `Unicorn` (`out/unicorn_*`), `REA / Ghidra` (`rea` MCP + `analysis/recovery/index.sqlite`), `clangd`, `ASan/UBSan`, and `lldb` (user-requested only).
 
@@ -41,9 +42,9 @@ Verify and polish the remaining crates against the original game binaries (`Rich
 
 ---
 
-## Phase 6 Roadmap — Post–Stage A Feature & Polish Development
+## Phase 6 Roadmap — Post–Stage A Feature, Coverage & Parity Development
 
-Once Phase 5 Section 6 merges and the Stage A baseline is tagged, development shifts directly to **feature-driven implementation** (no standalone audit phases or parallel review loops — fix bugs as they surface during implementation, and keep the merge gate green on every branch):
+Phase 6 Tracks 1–3 (`82c211b`..`68d9bd3`) delivered post–Stage A visual/UX, offline-retail, performance, and desktop-packaging features (`+48,475 / -9,104` LOC across 84 files). Remaining work covers a targeted Phase 6 + binary-frontier parity audit, unwired shipped retail/RSF assets, and eventual live playtest polish:
 
 | Track | Scope & Priorities | Notes |
 | --- | --- | --- |
@@ -53,9 +54,16 @@ Once Phase 5 Section 6 merges and the Stage A baseline is tagged, development sh
 
 ### Next Options — Ranked by Leverage (`payoff / total wall-clock time`)
 
+Playtesting is intentionally held off until remaining pre-playtest parity and coverage work is done; non-playtest options are ranked first:
+
 | Rank | Option | Scope & Payoff | Recommended Mode & Split |
 | --- | --- | --- | --- |
-| **1** | **Track 1 Remaining — Live Playtest Polish Sweep** | All planned Track 1–3 engineering features are now complete; highest remaining payoff is hands-on playtest polish across gravel/tarmac/snow + BTB + dusk/night/rain (driving feel, camera/FOV/mirror sightlines, audio mix, FFB tuning, and UI ergonomics in the packaged `RSF-RBR.app`). | **Sequential (main session):** tightly coupled feel/visual tweaks iterate fastest directly in the main session without `/swarm` overhead. |
+| **1** *(next)* | **Phase 6 Cross-Crate Audit + NGP Binary-Frontier Parity Sweep (Audit A)** | Hardens `+48.5k` unaudited Phase 6 LOC (HDR/MSAA/instancing/HSR regressions, Setup/Replay/Practice/Editor state lifecycles, new parser fuzzing & Miri) and sweeps the largest unmapped `Next Generation Physics` / `physics_bus` / `Sound` / `rendering_fx` targets in `analysis/recovery/index.sqlite` (`v_unmapped_ngp_targets`, `v_ngp_core_uncovered`) while keeping `out/ref/rerbr/` quarantined. Stops as soon as investigators find no new issues. | **`/swarm` — 5 read-only `inherit` investigators:** (1) `rbr-render` Phase 6 HDR/MSAA/instancing/HSR/turntable/`reload_scene`/`AssetCache`; (2) `rbr-viewer` `main.rs`/`menu.rs`/`app_config.rs` Setup hot-swap, Replay Theater, Practice/Rewind & Pacenote Editor lifecycles; (3) `rbr-formats` + `rbr-gameplay` v8 `.rpl` `HGMD`/`GMDC`, 8-language `bstrings`, Pacenote INI overrides, Quick Rewind determinism + fuzz/Miri; (4) `index.sqlite` top `Next Generation Physics` & `physics_bus` unmapped NGP targets vs `rbr-physics`; (5) `index.sqlite` top `Sound`, `Game Stuff` & `rendering_fx` targets vs `rbr-audio`/`rbr-render`/`rbr-gameplay`. |
+| **2** | **Retail Sensory Completeness Bundle** | Highest coverage-expanding implementation using shipped `out/rbr_game/` assets: progressive car `*_mud`/`*_scrape`/`*_kwindscreen` multi-texture blending; unwired `Audio/Speech/Broken`, `Audio/Speech/Impact`, `Audio/Incident`, `Audio/RallyIncident`, `Audio/Ambient/Europe`, `audio.ini`, and `Audio/Cars/Effects.ini`; and zero-alloc partitioned convolution over shipped FMOD `DATA` IR blobs in `rbr-audio/src/dsp.rs`. | **`/swarm` — 4 read-only `inherit` investigators:** (1) `HedgeHog3D.dll` / `.sgc` mud/scrape/shatter blending & `rbr-render` shader seams; (2) `Speech/Broken`, `Speech/Impact`, `Incident` & `RallyIncident` triggers in `rbr_sse_non4gb` vs `rbr-gameplay`/`rbr-audio`; (3) `Audio/Ambient/Europe`, `audio.ini`, `Effects.ini` & `.dls` ambient emitter wiring; (4) FMOD `DATA` IR extraction & zero-alloc partitioned convolution in `dsp.rs`. |
+| **3** | **Sim-Rig Input & Telemetry Export Suite** | `RBRControls`-grade multi-USB wheel/pedal/handbrake/H-shifter axis & button remapping (per-axis deadzone/saturation/invert, joy-to-key, synchro/dogbox clutch-bite + gear-grinding audio), GUI/`controls.ini` UDP telemetry config, and disk telemetry recording (`Plugins/NGP/Telemetry.sample.ini` TSV + `NGP2MoTeC` `.ld`/`.ldx` export). | **`/swarm` — 3 read-only `inherit` investigators:** (1) `RBRControls` features + multi-HID axis/button/shifter mapping & clutch-bite/grinding in `rbr-viewer/src/input.rs` + `rbr-physics`; (2) `Telemetry.sample.ini` TSV schema & `NGP2MoTeC` `.ld`/`.ldx` format vs `rbr-gameplay/src/telemetry.rs`; (3) `[5] CONTROLS` / `controls.ini` persistence & HUD rows in `rbr-viewer/src/menu.rs`. |
+| **4** | **Cockpit & Replay Polish Bundle** | Secondary authenticity polish: 3D cockpit analog dial needles where separate `.sgc` submeshes exist, `DirectorsCut`-style replay spline/keyframe camera on Replay Theater, `Plugins/RBRCountdown/` start-light overlay, dynamic car environment cubemap, and retail `sescenes/*.arp` scene evaluation. | **`/swarm` — 4 read-only `inherit` investigators:** (1) 110-car `.sgc` analog dial needle submesh census; (2) `DirectorsCut` replay spline/DOF camera architecture; (3) `RBRCountdown` asset/INI integration & `sescenes/*.arp` scope; (4) dynamic car env-cubemap vs Metal M4 frame-time budget. |
+| **5** | **Held-Out Cross-Oracle Parity Audit (`out/ref/rerbr/`)** *(optional; explicit unlock required)* | Independent cross-implementation parity check against the quarantined reference; best saved until after Rank 1 so the holdout remains an uncontaminated final check. | **`/swarm` — 5 read-only `inherit` investigators** (formats, physics, audio, gameplay, render) — only if explicitly unlocked by the user. |
+| **Playtest** *(held by user)* | **Track 1 Remaining — Live Playtest Polish Sweep** | Hands-on playtest polish across gravel/tarmac/snow + BTB + dusk/night/rain (driving feel, camera/FOV/mirror sightlines, audio mix, FFB tuning, and UI ergonomics in `RSF-RBR.app`) once playtesting starts. | **Sequential (main session):** tightly coupled feel/visual tweaks iterate fastest directly in the main session without `/swarm` overhead. |
 
 ---
 
