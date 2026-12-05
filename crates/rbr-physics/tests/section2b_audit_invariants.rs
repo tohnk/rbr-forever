@@ -142,13 +142,24 @@ fn starter_active_snapshot_matches_solver_for_auto_and_oilless_cranking() {
         Vec3::NEG_Y,
     );
 
-    // Automatic crank on stalled healthy engine: both solver and published state report active.
+    // Automatic crank on stalled healthy engine respects NGP's 0.5..=2.5 s hold window (`NGP!0x100457ab`).
     sim.powertrain.engine_omega = 0.0;
     sim.powertrain.stalled = true;
     sim.powertrain.low_rpm_steps = 120;
+    sim.powertrain.starter_hold_s = 0.0;
     sim.step_fixed_once(&stage, CarInputs::default());
-    assert!(sim.powertrain.starter_active);
+    assert!(!sim.powertrain.starter_active, "must not crank before 0.5 s hold threshold");
     assert_eq!(sim.state.starter_active, sim.powertrain.starter_active);
+
+    // Once hold crosses 0.5 s, starter cranks and drains `starter_health`, with snapshot in sync.
+    for _ in 0..160 {
+        sim.powertrain.engine_omega = 0.0;
+        sim.powertrain.stalled = true;
+        sim.step_fixed_once(&stage, CarInputs::default());
+    }
+    assert!(sim.powertrain.starter_active, "must crank inside 0.5..=2.5 s window");
+    assert_eq!(sim.state.starter_active, sim.powertrain.starter_active);
+    assert!(sim.damage().starter_health < 1.0, "cranking must wear starter_health");
 
     // Pressing manual starter on an oilless (dead) engine: solver refuses crank, snapshot matches `false`.
     sim.set_damage(VehicleDamageState {
@@ -156,6 +167,7 @@ fn starter_active_snapshot_matches_solver_for_auto_and_oilless_cranking() {
         ..VehicleDamageState::default()
     });
     sim.powertrain.stalled = true;
+    sim.powertrain.starter_hold_s = 1.0;
     sim.step_fixed_once(
         &stage,
         CarInputs {
@@ -757,13 +769,22 @@ fn tier2_binary_fidelity_isa_damage_brake_flywheel_handbrake_viscous() {
     assert!(at_eq.wheel_brake_torque_max[0] > 0.0, "spool transfers HB torque at equality");
     let above_r0 = run_hb(0.75, 0.0);
     let above_r30 = run_hb(0.75, 30.0);
-    assert_eq!(above_r0.wheel_drive_torque[2], 0.0);
+    // Exact `NGP.dll!0x10049572..0x1004958b`: exceeding `CenterDiffHandbrakeRelease` opens only
+    // the center differential (zeroing Spool brake transfer and center diff lock) while keeping
+    // the nominal `(1 - split) / split` front/rear open-diff torque split.
     assert_eq!(above_r0.wheel_brake_torque_max[0], 0.0);
     let front_r0 = above_r0.wheel_drive_torque[0] + above_r0.wheel_drive_torque[1];
+    let rear_r0 = above_r0.wheel_drive_torque[2] + above_r0.wheel_drive_torque[3];
     let front_r30 = above_r30.wheel_drive_torque[0] + above_r30.wheel_drive_torque[1];
+    let rear_r30 = above_r30.wheel_drive_torque[2] + above_r30.wheel_drive_torque[3];
+    let r_share = awd.drive.center_torque_split_rear;
     assert!(
-        (front_r0 - front_r30).abs() < 1e-3,
-        "when center diff is decoupled, varying rear wheel speed must not perturb front drive torque ({front_r0} vs {front_r30})"
+        rear_r0 > 0.0 && ((rear_r0 / (front_r0 + rear_r0)) - r_share).abs() < 1e-3,
+        "opened center diff must preserve exact open-diff rear share {r_share:.3} (front={front_r0:.1}, rear={rear_r0:.1})"
+    );
+    assert!(
+        rear_r30 > 0.0 && ((rear_r30 / (front_r30 + rear_r30)) - r_share).abs() < 1e-3,
+        "opened center diff must hold open-diff split regardless of axle speed delta (front={front_r30:.1}, rear={rear_r30:.1})"
     );
 
     // #8 Viscous diff lock law (`sqrt(min(|dw|, 100)) * max_torque_nm * 2 * lock + preload`, gear-invariant).
@@ -912,9 +933,21 @@ proptest! {
                 ..PowertrainStepInput::default()
             },
         );
-        prop_assert_eq!(out_a.wheel_drive_torque[2], 0.0);
-        prop_assert_eq!(out_a.wheel_drive_torque[3], 0.0);
-        prop_assert!((out_a.wheel_drive_torque[0] - out_b.wheel_drive_torque[0]).abs() < 1e-3);
+        // Strictly above threshold opens the center diff (zero center lock torque) while
+        // preserving the nominal `(1 - split) / split` front/rear open-diff torque share.
+        prop_assert_eq!(pt_a.center_diff_lock_nm, 0.0);
+        prop_assert_eq!(pt_b.center_diff_lock_nm, 0.0);
+        let sum_a = out_a.wheel_drive_torque.iter().sum::<f32>();
+        let sum_b = out_b.wheel_drive_torque.iter().sum::<f32>();
+        let r_share = cfg.drive.center_torque_split_rear;
+        if sum_a.abs() > 1e-2 {
+            let rear_a = out_a.wheel_drive_torque[2] + out_a.wheel_drive_torque[3];
+            prop_assert!(((rear_a / sum_a) - r_share).abs() < 1e-3);
+        }
+        if sum_b.abs() > 1e-2 {
+            let rear_b = out_b.wheel_drive_torque[2] + out_b.wheel_drive_torque[3];
+            prop_assert!(((rear_b / sum_b) - r_share).abs() < 1e-3);
+        }
     }
 
     #[test]

@@ -2064,6 +2064,7 @@ impl StageCollision {
             bump_frequency: m0.bump_frequency * (1.0 - w) + m1.bump_frequency * w,
             bump_amplitude: m0.bump_amplitude * (1.0 - w) + m1.bump_amplitude * w,
             wetness: m0.wetness * (1.0 - w) + m1.wetness * w,
+            sidewall_wet_cooling: m0.sidewall_wet_cooling * (1.0 - w) + m1.sidewall_wet_cooling * w,
             coll_my_high: m0.coll_my_high * (1.0 - w) + m1.coll_my_high * w,
             coll_my_low: m0.coll_my_low * (1.0 - w) + m1.coll_my_low * w,
             restitution_high: m0.restitution_high * (1.0 - w) + m1.restitution_high * w,

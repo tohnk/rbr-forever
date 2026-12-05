@@ -837,9 +837,10 @@ fn r1_audit_regressions_tyre_clamp_ngp_damper_helper_bumpstop_cooling_and_wear_o
         assert!((xsara.wheels[0].bumpstop_stiffness - k_orig).abs() < 1.0, "stock car without BS ranges must ignore NGP BS override");
     }
 
-    // 5. Road cooling matches native `RBR!0x0053425f` (`~0.288 K` dry, `~0.981 K` wet at c_sec=85, A=0.024, dt=0.01).
+    // 5. Road cooling matches native `RBR!0x00530c50` + `0x0053425f` (`c_p = 2000 J/(kg·K)`,
+    //    `contact_conductance(130 kPa) = 1.05`: `~0.3028 K` dry, `~1.0297 K` wet at c_sec=85, A=0.024, dt=0.01).
     let mut t_cool = TyreCompound::default_for(StageSurface::Tarmac);
-    t_cool.mass_skin_kg = 85.0 / 1_700.0; // exact c_sec = 85 J/K
+    t_cool.mass_skin_kg = 85.0 / 2_000.0; // exact c_sec = 85 J/K
     let cool_delta = |wet: f32| {
         let mut st_no = TyreDynamicState::new(338.15);
         let mut st_yes = TyreDynamicState::new(338.15);
@@ -849,8 +850,8 @@ fn r1_audit_regressions_tyre_clamp_ngp_damper_helper_bumpstop_cooling_and_wear_o
     };
     let d_dry = cool_delta(0.0);
     let d_wet = cool_delta(0.8);
-    assert!((d_dry - 0.2884).abs() < 0.01, "dry road cooling expected ~0.288 K, got {d_dry:.4} K");
-    assert!((d_wet - 0.9807).abs() < 0.02, "wet road cooling expected ~0.981 K, got {d_wet:.4} K");
+    assert!((d_dry - 0.3028).abs() < 0.01, "dry road cooling expected ~0.303 K, got {d_dry:.4} K");
+    assert!((d_wet - 1.0297).abs() < 0.02, "wet road cooling expected ~1.030 K, got {d_wet:.4} K");
 
     // 6. Locked-wheel wear samples pre-heat temperature bracket (`RBR!0x0053645e -> 0x0053436e`).
     let tyre = TyreCompound::default_for(StageSurface::Tarmac);

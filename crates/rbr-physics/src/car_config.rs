@@ -382,6 +382,9 @@ pub struct EngineConfig {
     /// When `false` (vanilla stock cars), NGP restores stock auto-clutch (`200..275 rad/s`),
     /// stock clutch capacity (`900.0 N·m`), and stock alive-engine threshold (`40.0 rad/s`).
     pub is_ngp_engine: bool,
+    /// Full `EngineType_NGP` bitmask (`NGP.dll!0x1004bcf7`: bit 0 = turbo, bit 1 = NGP clutch/auto-clutch,
+    /// bit 3 (`& 8 != 0`) = NGP 7.5 torque/idle/hard-cut model without `boost_mult`).
+    pub engine_type_ngp: u32,
     /// Anti-Lag System (ALS) enabled in setup (`Setup Engine -> Features_NGP & 1 != 0`).
     pub als_enabled: bool,
     /// Full setup `Engine -> Features_NGP` bitmask preserved losslessly across save/reload.
@@ -523,6 +526,10 @@ pub struct StrutPose {
     pub camber_rad: f32,
     /// Road-wheel steering yaw angle around vehicle `+Z` (radians; positive = turned left).
     pub steer_angle_rad: f32,
+    /// Inverse kingpin tie-rod lever arm (`1 / ((rod_vf × rod_dir) · strut_axis)`, `rbr_sse:0x0053b900`).
+    pub inv_arm: f32,
+    /// Inverse steering-rack projection (`1 / (steer_axis_vf · rod_dir)`, `rbr_sse:0x0053b900`).
+    pub inv_rack: f32,
 }
 
 /// Complete 3D McPherson strut & steering tie-rod kinematic parameters parsed from
@@ -572,6 +579,8 @@ impl StrutKinematicsConfig {
             wheel_fwd_vf: Vec3::NEG_Y,
             camber_rad: 0.0,
             steer_angle_rad: 0.0,
+            inv_arm: 0.0,
+            inv_rack: 0.0,
         };
         if !self.valid {
             return fallback;
@@ -687,6 +696,21 @@ impl StrutKinematicsConfig {
         // Yaw angle around `+Z` relative to `-Y` forward (positive = wheel points toward `+X` left).
         let steer_angle_rad = wheel_fwd_vf.x.atan2(-wheel_fwd_vf.y);
 
+        // 5. Exact `rbr_sse:0x0053b900` steering tie-rod mechanical advantage (`inv_arm`, `inv_rack`)
+        //    for kingpin-to-rack FFB torque conversion (`rbr_sse:0x0053e7b6..0x0053e7be`).
+        let rod_vf = sf_x_vf * self.rod_mount_sf.x
+            + sf_y_vf * self.rod_mount_sf.y
+            + sf_z_vf * self.rod_mount_sf.z;
+        let steering_rod = rack_pt - (ball_joint + rod_vf);
+        let rod_dir = steering_rod / self.steer_rod_len;
+        let arm = rod_vf.cross(rod_dir).dot(s_axis);
+        let rack = self.steer_axis_vf.dot(rod_dir);
+        let (inv_arm, inv_rack) = if arm.abs() > 1e-4 && rack.abs() > 1e-4 {
+            (1.0 / arm, 1.0 / rack)
+        } else {
+            (0.0, 0.0)
+        };
+
         StrutPose {
             ball_joint_vf: ball_joint,
             hub_vf,
@@ -696,6 +720,8 @@ impl StrutKinematicsConfig {
             wheel_fwd_vf,
             camber_rad,
             steer_angle_rad,
+            inv_arm,
+            inv_rack,
         }
     }
 }
@@ -859,7 +885,8 @@ impl WheelConfig {
         //    leaving `damper_offset_n = 0.0`.
         let fade = damper_fade.clamp(0.0, 1.0);
         let (damper_offset_n, damper_coeff_ns_m) = if ext_rate < 0.0 {
-            let ls_c = self.damp_bump_ls * (1.0 - 0.7 * fade);
+            // Exact `rbr_sse:0x0052ddec..0x0052ddfc`: faded low-speed bump damping floors at 400 N·s/m.
+            let ls_c = (self.damp_bump_ls * (1.0 - 0.7 * fade)).max(400.0);
             let hs_c = self.damp_bump_hs * (1.0 - 0.8 * fade);
             if self.bump_hs_break > 0.0 && ext_rate <= -self.bump_hs_break && hs_c > 0.0 {
                 (0.0, hs_c)
@@ -924,18 +951,14 @@ impl WheelConfig {
                     };
                     (-ext_rate * c_bump, c_bump)
                 } else {
+                    // Exact `NGP.dll!0x100f77d6` patches `rbr_sse:0x0052e22b` (`ja` -> `jmp`),
+                    // unconditionally removing vanilla 1.02's `f_bs_spring / ext_rate` rebound cap.
                     let c_reb = if in_prog_zone && self.bumpstop_rebound_scale > 0.0 {
                         c_bs_base * self.bumpstop_rebound_scale
                     } else {
                         c_bs_base
                     };
-                    let f_d = -(ext_rate * c_reb).min(f_bs_spring);
-                    let c_eff = if ext_rate > 1e-6 && f_bs_spring <= c_reb * ext_rate {
-                        f_bs_spring / ext_rate
-                    } else {
-                        c_reb
-                    };
-                    (f_d, c_eff)
+                    (-ext_rate * c_reb, c_reb)
                 };
                 (f_bs_spring, f_bs_damp, c_bs_eff.max(0.0))
             } else if cpos > self.outer_droop_pos {
@@ -945,15 +968,9 @@ impl WheelConfig {
                     let c_d = self.bumpstop_damping * 0.3;
                     (-ext_rate * c_d, c_d)
                 } else {
-                    let f_d = (-ext_rate * self.bumpstop_damping).min(pen_droop * self.droop_stiffness);
-                    let c_eff = if ext_rate < -1e-6
-                        && self.bumpstop_damping * ext_rate <= f_droop_spring
-                    {
-                        f_droop_spring / ext_rate
-                    } else {
-                        self.bumpstop_damping
-                    };
-                    (f_d, c_eff)
+                    // Exact `NGP.dll!0x100f7850` patches `rbr_sse:0x0052e279` (`ja` -> `jmp`),
+                    // removing vanilla 1.02's `f_droop_spring / ext_rate` compression cap.
+                    (-ext_rate * self.bumpstop_damping, self.bumpstop_damping)
                 };
                 (f_droop_spring, f_droop_damp, c_droop_eff.max(0.0))
             } else {
@@ -2982,6 +2999,7 @@ fn parse_engine(
         inertia,
         is_turbo,
         is_ngp_engine,
+        engine_type_ngp: engine_type_ngp.unwrap_or(0),
         als_enabled,
         engine_features_ngp,
         torque_cut,
@@ -3768,6 +3786,12 @@ fn parse_wheel(
             tyre_def.and_then(|b| b.field_f64("CarcassStiffnessVertical_NGP")),
         ),
         hub_offset: Some(hub_offset),
+        heat_flow_ftr: finite_f32_opt(
+            tyre_def
+                .and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))
+                .or_else(|| drive_surf.and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP")))
+                .or_else(|| drive_common.and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))),
+        ),
     };
     let raw_pressure = finite_f32_opt(tyre_setup.and_then(|b| b.field_f64("Pressure")))
         .unwrap_or(200_000.0);

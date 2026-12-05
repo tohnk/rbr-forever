@@ -1030,7 +1030,7 @@ fn r2_airborne_strut_chassis_reaction_and_top_mount_positive_damper_term() {
             let span = 10_000.0;
             w.top_mount_dmg_force_thresh_n = thresh;
             w.top_mount_dmg_force_max_n = thresh + span;
-            expected_overload = ((native_pure - thresh) / span).powi(2) * (FIXED_DT * 100.0).min(1.0);
+            expected_overload = ((native_pure - thresh) / span).powi(2) * (FIXED_DT * 720.0);
         }
         expected_force += v_next * w.unsprung_mass / FIXED_DT;
     }
@@ -1245,7 +1245,11 @@ fn r3_brake_wall_right_leaf_first_precedence_matches_native_0x4e3dc0() {
 
 #[test]
 fn r3_grounded_strut_projects_full_3d_tyre_force_onto_inclined_strut_axis() {
-    let flat = flat_test_stage(0);
+    let mut smooth_db = rbr_physics::SurfaceDatabase::default();
+    let mut smooth = rbr_physics::SurfaceMaterial::fallback(0);
+    smooth.bump_amplitude = 0.0;
+    smooth_db.insert_material(smooth);
+    let flat = rbr_physics::flat_test_stage_with_surfaces(0, smooth_db);
     let mut c = base_cfg();
     // Install a valid inclined McPherson strut geometry (SAI ~12 deg, matching C3 WRC gravel).
     for (i, w) in c.wheels.iter_mut().enumerate() {

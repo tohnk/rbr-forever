@@ -133,11 +133,15 @@ pub struct SurfaceMaterial {
     pub soil_density: f32,
     /// RBR rolling resistance coefficient (`RollingResistance`, used with `0.5 * contact_len * Fz`).
     pub rolling_resistance: f32,
-    /// Surface micro-roughness frequency (cycles/m) and amplitude (m).
+    /// Surface micro-roughness wavelength/period (`BumpFrequency`, meters; `r = TAU / p[11]`,
+    /// `NGP!0x1005e920`) and peak sine amplitude (`BumpAmplitude`, m).
     pub bump_frequency: f32,
     pub bump_amplitude: f32,
     /// Surface wetness factor (`WaterFactor`, `0.0` dry, `0.25` damp, `1.0` wet/snow).
     pub wetness: f32,
+    /// Sidewall forced-convection wet cooling multiplier (`p[10]` in `NGP.dll!FUN_100b8730`;
+    /// scales sidewall convection factor `6.0` by `1.0 + sidewall_wet_cooling` when in contact).
+    pub sidewall_wet_cooling: f32,
     /// Chassis collision friction and restitution parameters (`CollMyHigh/Low`, `eHigh/Low`).
     pub coll_my_high: f32,
     pub coll_my_low: f32,
@@ -168,6 +172,7 @@ impl SurfaceMaterial {
             bump_frequency: 0.8,
             bump_amplitude: 0.0015,
             wetness: 0.0,
+            sidewall_wet_cooling: 0.0,
             coll_my_high: 0.8,
             coll_my_low: 0.3,
             restitution_high: 0.05,
@@ -196,6 +201,7 @@ impl SurfaceMaterial {
             bump_frequency: 0.75,
             bump_amplitude: 0.0005,
             wetness: 0.0,
+            sidewall_wet_cooling: 0.0,
             coll_my_high: 0.8,
             coll_my_low: 0.3,
             restitution_high: 0.05,
@@ -224,6 +230,7 @@ impl SurfaceMaterial {
             bump_frequency: 0.8,
             bump_amplitude: 0.0015,
             wetness: 0.0,
+            sidewall_wet_cooling: 0.0,
             coll_my_high: 0.8,
             coll_my_low: 0.3,
             restitution_high: 0.05,
@@ -252,6 +259,7 @@ impl SurfaceMaterial {
             bump_frequency: 1.0,
             bump_amplitude: 0.0001,
             wetness: 1.0,
+            sidewall_wet_cooling: 1.0,
             coll_my_high: 0.8,
             coll_my_low: 0.3,
             restitution_high: 0.05,
@@ -279,6 +287,8 @@ pub struct WheelTyreOverride {
     pub carcass_stiffness_torsional: Option<f32>,
     pub carcass_stiffness_vertical: Option<f32>,
     pub hub_offset: Option<f32>,
+    /// Per-car bulk tread-to-carcass thermal flow factor override (`TyreHeatFlowFtr_NGP`, default `800.0`).
+    pub heat_flow_ftr: Option<f32>,
 }
 
 /// Parsed tyre compound definition from `Physics/michelin/tyres.lsp` (`TyreType00..06`),
@@ -317,6 +327,12 @@ pub struct TyreCompound {
     pub surface_friction: [f32; 6],
     /// Wetness slope per surface type (`WetSlope_T0..T5`).
     pub wet_slope: [f32; 6],
+    /// Dry mechanical wear friction multiplier per surface type (`WearFtr_T0..T5`, `NGP.dll!0x100b8820`).
+    pub wear_factor: [f32; 6],
+    /// Wet mechanical wear multiplier scaling `temp_mult` (`WetWearFactor`, `NGP.dll!0x100b88e0`).
+    pub wet_wear_factor: f32,
+    /// Bulk tread-to-carcass thermal flow factor (`TyreHeatFlowFtr_NGP`, `NGP.dll!0x100455c0 = 800.0`).
+    pub tyre_heat_flow_ftr: f32,
     /// Inflation pressure knots (Pa, `[0, 150k, 300k, 500k] * PressureFuncFtr`) and stiffness factors (`StfFct_P0..3`).
     pub pressure_knots_pa: [f32; 4],
     pub stiffness_pressure_factor: [f32; 4],
@@ -495,6 +511,12 @@ impl TyreCompound {
         {
             out.carcass_stiffness_vertical = v.min(1.0e8);
         }
+        if let Some(v) = ov.heat_flow_ftr
+            && v.is_finite()
+            && v > 0.0
+        {
+            out.tyre_heat_flow_ftr = v.clamp(10.0, 10_000.0);
+        }
 
         out.recompute_thermal_masses();
         out
@@ -606,6 +628,9 @@ impl TyreCompound {
                 optimal_temp_k,
                 surface_friction: [0.9, 0.9, 1.0, 0.525, 0.9, 0.95],
                 wet_slope: NGP_WET_SLOPE_STD,
+                wear_factor: [0.975, 0.975, 0.95, 0.975, 0.975, 0.975],
+                wet_wear_factor: 1.0,
+                tyre_heat_flow_ftr: 800.0,
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -649,6 +674,9 @@ impl TyreCompound {
                 optimal_temp_k,
                 surface_friction: [0.925, 0.925, 1.0, 0.55, 0.925, 0.975],
                 wet_slope: NGP_WET_SLOPE_STD,
+                wear_factor: [0.963, 0.963, 0.95, 0.963, 0.963, 0.975],
+                wet_wear_factor: 0.95,
+                tyre_heat_flow_ftr: 800.0,
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -692,6 +720,9 @@ impl TyreCompound {
                 optimal_temp_k,
                 surface_friction: [0.95, 0.95, 1.0, 0.575, 0.95, 1.0],
                 wet_slope: NGP_WET_SLOPE_STD,
+                wear_factor: [0.95, 0.95, 0.95, 0.95, 0.95, 0.975],
+                wet_wear_factor: 0.90,
+                tyre_heat_flow_ftr: 800.0,
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -735,6 +766,9 @@ impl TyreCompound {
                 optimal_temp_k,
                 surface_friction: [1.0, 1.0, 0.875, 0.6, 1.0, 1.0],
                 wet_slope: NGP_WET_SLOPE_STD,
+                wear_factor: [0.95, 0.95, 0.95, 0.95, 0.95, 0.975],
+                wet_wear_factor: 0.95,
+                tyre_heat_flow_ftr: 800.0,
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -777,6 +811,9 @@ impl TyreCompound {
                 optimal_temp_k,
                 surface_friction: [1.0, 1.0, 0.85, 0.625, 1.0, 1.0],
                 wet_slope: NGP_WET_SLOPE_STD,
+                wear_factor: [0.95, 0.95, 0.95, 0.95, 0.95, 0.975],
+                wet_wear_factor: 0.90,
+                tyre_heat_flow_ftr: 800.0,
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -819,6 +856,9 @@ impl TyreCompound {
                 optimal_temp_k,
                 surface_friction: [1.0, 1.0, 0.825, 0.65, 1.0, 1.0],
                 wet_slope: NGP_WET_SLOPE_STD,
+                wear_factor: [0.95, 0.95, 0.95, 0.95, 0.95, 0.975],
+                wet_wear_factor: 0.85,
+                tyre_heat_flow_ftr: 800.0,
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -861,6 +901,9 @@ impl TyreCompound {
                 optimal_temp_k,
                 surface_friction: [0.95, 0.95, 0.75, 1.0, 0.95, 1.0],
                 wet_slope: [0.0; 6],
+                wear_factor: [0.95, 0.95, 1.05, 0.95, 0.95, 0.975],
+                wet_wear_factor: 1.0,
+                tyre_heat_flow_ftr: 800.0,
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
                 stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
@@ -1092,7 +1135,8 @@ impl NgpRawMaterial {
             soil_density: p[7],
             rolling_resistance: p[8],
             wetness: p[9],
-            // p[10] writes unused +0x28 slot; p[11] -> +0xd8 (BumpFrequency), p[12] -> +0xc8 (BumpAmplitude)
+            // p[10] -> +0x28 sidewall wet-cooling multiplier; p[11] -> +0xd8 BumpFrequency (wavelength m); p[12] -> +0xc8 BumpAmplitude
+            sidewall_wet_cooling: p[10],
             bump_frequency: p[11],
             bump_amplitude: p[12],
             coll_my_high: p[13],
@@ -1321,6 +1365,7 @@ fn build_surface_material_from_lsp(id: u8, name: &str, blk: &LspBlock<'_>) -> Su
             bump_frequency: blk.field_f64("BumpFrequency").unwrap_or(0.5) as f32,
             bump_amplitude: blk.field_f64("BumpAmplitude").unwrap_or(0.001) as f32,
             wetness: raw_water.unwrap_or(0.0),
+            sidewall_wet_cooling: 0.0,
             coll_my_high: blk.field_f64("CollMyHigh").unwrap_or(0.8) as f32,
             coll_my_low: blk.field_f64("CollMyLow").unwrap_or(0.3) as f32,
             restitution_high: blk.field_f64("eHigh").unwrap_or(0.05) as f32,
@@ -1383,6 +1428,7 @@ fn build_surface_material_from_lsp(id: u8, name: &str, blk: &LspBlock<'_>) -> Su
         bump_frequency: blk.field_f64("BumpFrequency").unwrap_or(0.5) as f32,
         bump_amplitude: blk.field_f64("BumpAmplitude").unwrap_or(0.001) as f32,
         wetness,
+        sidewall_wet_cooling: 0.0,
         coll_my_high: 0.8,
         coll_my_low: 0.3,
         restitution_high: 0.05,
@@ -1393,15 +1439,12 @@ fn build_surface_material_from_lsp(id: u8, name: &str, blk: &LspBlock<'_>) -> Su
 }
 
 fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
-    let fallback = match index {
-        0..=2 => TyreCompound::default_for(StageSurface::Tarmac),
-        3..=5 => TyreCompound::default_for(StageSurface::Gravel),
-        _ => TyreCompound::default_for(StageSurface::Snow),
-    };
+    let fallback = TyreCompound::ngp75_compound(index);
     let (temp_knots_k, optimal_temp_k) = ngp_temperature_profile(index);
 
     let mut surface_friction = fallback.surface_friction;
     let mut wet_slope = fallback.wet_slope;
+    let mut wear_factor = fallback.wear_factor;
     for t in 0..6 {
         if let Some(v) = blk.field_f64(&format!("SFric_T{t}")) {
             surface_friction[t] = v as f32;
@@ -1409,7 +1452,13 @@ fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
         if let Some(v) = blk.field_f64(&format!("WetSlope_T{t}")) {
             wet_slope[t] = v as f32;
         }
+        if let Some(v) = blk.field_f64(&format!("WearFtr_T{t}")) {
+            wear_factor[t] = v as f32;
+        }
     }
+    let wet_wear_factor = blk
+        .field_f64("WetWearFactor")
+        .map_or(fallback.wet_wear_factor, |v| v as f32);
 
     let mut stiffness_pressure_factor = fallback.stiffness_pressure_factor;
     for (p, dst) in stiffness_pressure_factor.iter_mut().enumerate() {
@@ -1553,6 +1602,9 @@ fn parse_tyre_compound(index: usize, blk: &LspBlock<'_>) -> TyreCompound {
         optimal_temp_k,
         surface_friction,
         wet_slope,
+        wear_factor,
+        wet_wear_factor,
+        tyre_heat_flow_ftr: fallback.tyre_heat_flow_ftr,
         pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
         stiffness_pressure_factor,
         temp_knots_k,
