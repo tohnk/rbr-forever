@@ -4537,7 +4537,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         wheel_surfs,
                         false,
                         4.5,
-                        165.0,
+                        15.0,
                         0.0,
                     );
                     audio.handle_stage_events(&events);
@@ -10000,8 +10000,10 @@ impl ViewerApp {
                 let cam_cone_deg = if interior || cam_dist_m <= 1e-3 {
                     0.0
                 } else {
+                    // Retail `NGP.dll!0x100b435b`: FMOD event forward points along car rear/exhaust
+                    // (`-render_forward`), so `0 deg` is behind exhaust and `180 deg` ahead of nose.
                     (to_cam / cam_dist_m)
-                        .dot(pose.render_forward.normalize_or(Vec3::Z))
+                        .dot(-pose.render_forward.normalize_or(Vec3::Z))
                         .clamp(-1.0, 1.0)
                         .acos()
                         .to_degrees()
@@ -10113,7 +10115,7 @@ impl ViewerApp {
                             && !interior
                             && !rrig.player.paused
                             && pose.frame.speed_kmh.abs() > 70.0
-                            && tv.track_player_car
+                            && !tv.track_player_car
                             && siren_spheres_contain(&rrig.dls_siren_spheres, tv.eye_phys)
                         {
                             audio.trigger_spectator_siren();
@@ -10721,7 +10723,7 @@ impl ViewerApp {
                         && had_prev
                         && !interior
                         && rig.sim.state.speed_kmh.abs() > 70.0
-                        && tv.track_player_car
+                        && !tv.track_player_car
                         && siren_spheres_contain(&rig.dls_siren_spheres, tv.eye_phys)
                     {
                         audio.trigger_spectator_siren();
@@ -10735,8 +10737,10 @@ impl ViewerApp {
                 let cam_cone_deg = if interior || cam_dist_m <= 1e-3 {
                     0.0
                 } else {
+                    // Retail `NGP.dll!0x100b435b`: FMOD event forward points along car rear/exhaust
+                    // (`-render_forward`), so `0 deg` is behind exhaust and `180 deg` ahead of nose.
                     (to_cam / cam_dist_m)
-                        .dot(rig.sim.state.render_forward().normalize_or(Vec3::Z))
+                        .dot(-rig.sim.state.render_forward().normalize_or(Vec3::Z))
                         .clamp(-1.0, 1.0)
                         .acos()
                         .to_degrees()

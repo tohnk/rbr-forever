@@ -301,6 +301,11 @@ pub enum StageEvent {
     ChassisImpact {
         intensity: f32,
     },
+    /// Suspension bump-stop bottom-out thump (`[CAR::SUSPENSION]` `Sus1..4`,
+    /// `RBR!0x004ae2fe`: normalized strut compression ratio `> 0.80`).
+    SuspensionHit {
+        intensity: f32,
+    },
 }
 
 /// Complete live stage gameplay state for a single rally run.
@@ -353,6 +358,7 @@ pub struct StageSession {
     bov_cooldown_s: f32,
     backfire_cooldown_s: f32,
     impact_cooldown_s: f32,
+    suspension_hit_cooldown_s: f32,
     impact_speech_cooldown_s: f32,
     /// Per-stage once-only damage callout bitmask (`CCarDamageSpeech+0x50`, `RBR!0x004ab976`).
     spoken_damage_mask: u16,
@@ -542,6 +548,7 @@ impl StageSession {
             bov_cooldown_s: 0.0,
             backfire_cooldown_s: 0.0,
             impact_cooldown_s: 0.0,
+            suspension_hit_cooldown_s: 0.0,
             impact_speech_cooldown_s: 0.0,
             spoken_damage_mask: 0,
             wrong_way_timer_s: 0.0,
@@ -586,6 +593,7 @@ impl StageSession {
         self.bov_cooldown_s = 0.0;
         self.backfire_cooldown_s = 0.0;
         self.impact_cooldown_s = 0.0;
+        self.suspension_hit_cooldown_s = 0.0;
         self.impact_speech_cooldown_s = 0.0;
         self.spoken_damage_mask = 0;
         self.wrong_way_timer_s = 0.0;
@@ -716,6 +724,7 @@ impl StageSession {
             bov_cooldown_s: self.bov_cooldown_s,
             backfire_cooldown_s: self.backfire_cooldown_s,
             impact_cooldown_s: self.impact_cooldown_s,
+            suspension_hit_cooldown_s: self.suspension_hit_cooldown_s,
             impact_speech_cooldown_s: self.impact_speech_cooldown_s,
             spoken_damage_mask: self.spoken_damage_mask,
             wrong_way_timer_s: self.wrong_way_timer_s,
@@ -760,6 +769,7 @@ impl StageSession {
         self.bov_cooldown_s = snap.bov_cooldown_s;
         self.backfire_cooldown_s = snap.backfire_cooldown_s;
         self.impact_cooldown_s = snap.impact_cooldown_s;
+        self.suspension_hit_cooldown_s = snap.suspension_hit_cooldown_s;
         self.impact_speech_cooldown_s = snap.impact_speech_cooldown_s;
         self.spoken_damage_mask = snap.spoken_damage_mask;
         self.wrong_way_timer_s = snap.wrong_way_timer_s;
@@ -861,6 +871,7 @@ impl StageSession {
         self.bov_cooldown_s = 0.0;
         self.backfire_cooldown_s = 0.0;
         self.impact_cooldown_s = 0.0;
+        self.suspension_hit_cooldown_s = 0.0;
         self.impact_speech_cooldown_s = 0.0;
         self.spoken_damage_mask = 0;
         self.wrong_way_timer_s = 0.0;
@@ -1061,6 +1072,7 @@ impl StageSession {
         self.bov_cooldown_s = (self.bov_cooldown_s - dt).max(0.0);
         self.backfire_cooldown_s = (self.backfire_cooldown_s - dt).max(0.0);
         self.impact_cooldown_s = (self.impact_cooldown_s - dt).max(0.0);
+        self.suspension_hit_cooldown_s = (self.suspension_hit_cooldown_s - dt).max(0.0);
         self.impact_speech_cooldown_s = (self.impact_speech_cooldown_s - dt).max(0.0);
         self.wrong_way_cooldown_s = (self.wrong_way_cooldown_s - dt).max(0.0);
 
@@ -1135,6 +1147,22 @@ impl StageSession {
             self.impact_count += 1;
             self.impact_cooldown_s = 0.45;
             events.push(StageEvent::ChassisImpact { intensity });
+        }
+
+        // Retail `RBR!0x004ae2fe..0x004ae392`: `[CAR::SUSPENSION]` bump-stop hit when any
+        // grounded strut compresses past `0.80` (`0x72f610`) of full travel.
+        if self.suspension_hit_cooldown_s <= 0.0 && self.total_steps > 5 {
+            let max_comp_ratio = vehicle
+                .wheels
+                .iter()
+                .filter(|w| w.grounded && w.compression_ratio.is_finite())
+                .map(|w| w.compression_ratio)
+                .fold(0.0f32, f32::max);
+            if max_comp_ratio > 0.80 {
+                let intensity = ((max_comp_ratio - 0.80) / 0.25).clamp(0.15, 1.0);
+                self.suspension_hit_cooldown_s = 0.18;
+                events.push(StageEvent::SuspensionHit { intensity });
+            }
         }
 
         // 2. Stage lifecycle state machine.
@@ -1346,6 +1374,18 @@ impl StageSession {
                     .iter()
                     .any(|&d| d.is_finite() && d >= 0.85);
                 maybe_emit_damage(DamageSpeechKind::SteeringBroke, steer_broken);
+                // Retail `CCarDamageSpeech` (`RBR!0x007c37e0[1]`): flat battery / exhausted starter
+                // (`batterys_flat.ogg`, `starter_health <= 0.05`).
+                let battery_flat = vehicle.damage.starter_health.is_finite()
+                    && vehicle.damage.starter_health <= 0.05;
+                maybe_emit_damage(DamageSpeechKind::BatteryFlat, battery_flat);
+                // Retail `CCarDamageSpeech` (`RBR!0x007c37e0[7]`): thermal engine seizure / fire
+                // (`weve_got_fire.ogg`, dead engine with extreme engine/coolant overheat).
+                let engine_fire = !vehicle.damage.is_engine_alive()
+                    && ((vehicle.engine_temp_k.is_finite() && vehicle.engine_temp_k >= 393.15)
+                        || (vehicle.engine_coolant_temp_k.is_finite()
+                            && vehicle.engine_coolant_temp_k > 393.15));
+                maybe_emit_damage(DamageSpeechKind::EngineFire, engine_fire);
 
                 // Heavy impact vocal reaction (`CCollisionSnd` `0x004b29d7`: impulse >= 8000 N·s).
                 if vehicle.last_impact_impulse_ns.is_finite()
@@ -2007,5 +2047,32 @@ mod tests {
             }
         }
         assert!(saw_send_heli, "terminal damage retirement must emit SendHeli");
+
+        // RA-10: Bump-stop `StageEvent::SuspensionHit` (`compression_ratio > 0.80`) +
+        // `DamageSpeechKind::BatteryFlat` (`starter_health <= 0.05`) +
+        // `DamageSpeechKind::EngineFire` (dead engine + overheat >= 393.15 K).
+        sess.reset();
+        let mut st_ra10 = VehicleState::default();
+        for _ in 0..6 {
+            let _ = sess.update(&st_ra10, &CarInputs::default(), 0.05);
+        }
+        st_ra10.wheels[0].grounded = true;
+        st_ra10.wheels[0].compression_ratio = 0.92;
+        st_ra10.damage.starter_health = 0.02;
+        st_ra10.damage.engine_health = 0.05;
+        st_ra10.engine_temp_k = 415.0;
+        let ev_ra10 = sess.update(&st_ra10, &CarInputs::default(), 0.05);
+        assert!(
+            ev_ra10.iter().any(|e| matches!(e, StageEvent::SuspensionHit { intensity } if *intensity > 0.4)),
+            "RA-10: compression_ratio > 0.80 must emit SuspensionHit, got {ev_ra10:?}"
+        );
+        assert!(
+            ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::BatteryFlat))),
+            "RA-10: starter_health <= 0.05 must emit BatteryFlat, got {ev_ra10:?}"
+        );
+        assert!(
+            ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::EngineFire))),
+            "RA-10: dead overheated engine must emit EngineFire, got {ev_ra10:?}"
+        );
     }
 }

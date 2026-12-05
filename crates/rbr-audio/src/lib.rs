@@ -28,8 +28,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 use rbr_formats::dat::DatArchive;
 use rbr_formats::ini::{
-    AmbientFxIni, AudioIniConfig, CarEffectsIni, ImpactSoundIni, IniDoc, ServiceSfxIni,
-    SoundMusicConfig,
+    AmbientFxIni, AudioIniConfig, CarEffectsIni, ImpactSoundIni, IngameSoundDefs, IniDoc,
+    ServiceSfxIni, SoundMusicConfig,
 };
 use rbr_gameplay::{DamageSpeechKind, IncidentSpeechKind, StageEvent};
 use rbr_physics::{CarInputs, SurfaceType, VehicleState};
@@ -47,9 +47,9 @@ pub use fmod_synth::{
     FmodDiscreteRuntime, FmodEvalParams, FmodOneShotBank, FmodPcmLoop, FmodTriggeredClip,
 };
 pub use mixer::{
-    AmbientAudioClips, AudioVehicleParams, MAX_AMBIENT_POINT_VOICES, MAX_CODRIVER_PREVIEW_QUEUE,
-    MAX_CODRIVER_QUEUE, MAX_ONE_SHOTS, MAX_RETIRED_CLIPS, MixerState, MusicMode, SpeechPriority,
-    SurfaceAudioClass, UiSfxKind, VoiceBus,
+    AmbientAudioClips, AudioVehicleParams, DistanceBus, MAX_AMBIENT_POINT_VOICES,
+    MAX_CODRIVER_PREVIEW_QUEUE, MAX_CODRIVER_QUEUE, MAX_ONE_SHOTS, MAX_RETIRED_CLIPS, MixerState,
+    MusicMode, SpeechPriority, SurfaceAudioClass, UiSfxKind, VoiceBus,
 };
 
 /// Maps an RSF `Plugins/PaceNote/` voice pack path (e.g. `"french/male/christophe"`) to the
@@ -138,7 +138,7 @@ impl Default for ReplayAudioFrame {
             interior_view: false,
             paused: false,
             camera_distance_m: 4.5,
-            camera_cone_deg: 165.0,
+            camera_cone_deg: 15.0,
             doppler_ratio: 1.0,
             source_pan: 0.0,
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
@@ -503,12 +503,14 @@ enum AudioCommand {
         pan: f32,
         bus: VoiceBus,
         exterior_origin: bool,
+        distance_bus: DistanceBus,
     },
     EnqueueCodriverClip(Arc<AudioClip>),
     EnqueueSpeechClip {
         clip: Arc<AudioClip>,
         priority: SpeechPriority,
         gain: f32,
+        purge_queue: bool,
     },
     PlayImpactReaction {
         clip: Arc<AudioClip>,
@@ -891,14 +893,16 @@ fn sync_mixer_inputs(
                     pan,
                     bus,
                     exterior_origin,
+                    distance_bus,
                 } => {
-                    if let Err(returned) = mixer.try_play_one_shot_with_origin(
+                    if let Err(returned) = mixer.try_play_one_shot_full(
                         clip,
                         gain,
                         pitch,
                         pan,
                         bus,
                         exterior_origin,
+                        distance_bus,
                     ) && inner.retired.len() < inner.retired.capacity()
                     {
                         inner.retired.push(returned);
@@ -915,8 +919,10 @@ fn sync_mixer_inputs(
                     clip,
                     priority,
                     gain,
+                    purge_queue,
                 } => {
-                    if let Err(returned) = mixer.try_enqueue_speech_clip(clip, priority, gain)
+                    if let Err(returned) =
+                        mixer.try_enqueue_speech_clip_with_purge(clip, priority, gain, purge_queue)
                         && inner.retired.len() < inner.retired.capacity()
                     {
                         inner.retired.push(returned);
@@ -983,6 +989,8 @@ struct SoundEffectBank {
     bov: Vec<Arc<AudioClip>>,
     bangs: Vec<Arc<AudioClip>>,
     suspension_hits: Vec<Arc<AudioClip>>,
+    /// Graded 20-step `[IMPACT::RANGED]` pool (`01..20`, `RBR!0x004b2ed0`).
+    impacts_ranged: Vec<Arc<AudioClip>>,
     impacts_hard: Vec<Arc<AudioClip>>,
     impacts_wood: Vec<Arc<AudioClip>>,
     impacts_panel: Vec<Arc<AudioClip>>,
@@ -1130,6 +1138,13 @@ impl AudioEngine {
 
         let audio_ini_opt = AudioIniConfig::load_from_game_root(game_root);
         let audio_ini = audio_ini_opt.clone().unwrap_or_default();
+        let ingame_defs_opt = load_ini_loose_or_dat(
+            game_root,
+            dat_ctx,
+            "Audio/Ingame.ini",
+            "audio/ingame.ini",
+        )
+        .map(|d| IngameSoundDefs::from_ini(&d));
 
         let (ambient_clips, sound_music_cfg, replay_track_paths) =
             load_ambient_clips(game_root, dat_ctx);
@@ -1138,6 +1153,9 @@ impl AudioEngine {
             .with_ambient_clips(ambient_clips);
         if let Some(cfg) = &audio_ini_opt {
             mixer = mixer.with_audio_ini(cfg, car_slot);
+        }
+        if let Some(defs) = &ingame_defs_opt {
+            mixer = mixer.with_ingame_sound_defs(defs);
         }
 
         let shared_params = Arc::new(AtomicVehicleParams::new(AudioVehicleParams::default()));
@@ -1331,8 +1349,27 @@ impl AudioEngine {
         self.heli_use_cockpit_clip = heli_cockpit;
     }
 
+    /// Number of loaded `[IMPACT::RANGED]` severity-graded impact clips (`01..20`, `RBR!0x004b2ed0`).
+    #[must_use]
+    pub fn ranged_impact_count(&self) -> usize {
+        self.sfx.impacts_ranged.len()
+    }
+
+    /// Exact retail `RBR!0x004b2ed0..0x004b2ff6` `[IMPACT::RANGED]` index selector:
+    /// returns `None` below `power < 200.0` (`0x730890`), otherwise
+    /// `floor((power - 200.0) * 0.005) + (jitter % 3)` clamped to `0..len`.
+    #[must_use]
+    pub fn ranged_impact_index(power: f32, jitter: usize, len: usize) -> Option<usize> {
+        if len == 0 || !power.is_finite() || power < 200.0 {
+            return None;
+        }
+        let base = ((power - 200.0) * 0.005).max(0.0).floor() as usize;
+        Some((base + (jitter % 3)).min(len - 1))
+    }
+
     /// Triggers the retail trackside spectator airhorn/siren (`Audio/Ambient/siren.wav`,
-    /// `RBR!0x004d5d00 -> 0x004d5bf0`) scaled by `audio.ini[AMP::SOUNDS].Horn` on `VoiceBus::Stage`.
+    /// `RBR!0x004d5d00 -> 0x004d5bf0`) scaled by `audio.ini[AMP::SOUNDS].Horn` on `VoiceBus::Stage`
+    /// with retail `1..30 m` 3D rolloff (`RBR!0x004d5c7f`).
     pub fn trigger_spectator_siren(&mut self) {
         if self.muted {
             return;
@@ -1340,7 +1377,13 @@ impl AudioEngine {
         if let Some(clip) = &self.sfx.siren {
             let gain = (0.80 * self.audio_ini.amp.horn).clamp(0.0, 1.0);
             if gain > 1e-4 {
-                self.play_exterior_one_shot_panned(Arc::clone(clip), gain, 1.0, 0.0);
+                self.play_exterior_one_shot_panned_bus(
+                    Arc::clone(clip),
+                    gain,
+                    1.0,
+                    0.0,
+                    DistanceBus::Siren,
+                );
             }
         }
     }
@@ -1476,11 +1519,19 @@ impl AudioEngine {
         if gain > 1e-4 {
             let idx = self.next_idx(self.sfx.suspension_hits.len());
             let clip = Arc::clone(&self.sfx.suspension_hits[idx]);
-            self.play_exterior_one_shot_panned(clip, gain, 0.92 + (idx as f32) * 0.05, 0.0);
+            self.play_exterior_one_shot_panned_bus(
+                clip,
+                gain,
+                0.92 + (idx as f32) * 0.05,
+                0.0,
+                DistanceBus::ImpactRanged,
+            );
         }
     }
 
     /// Triggers a spatialized collision/prop impact sound (`pan` in `[-1.0, 1.0]`).
+    /// For `ImpactAudioKind::HardWall`, uses retail's 20-step severity-graded `[IMPACT::RANGED]`
+    /// pool (`RBR!0x004b2ed0`) when loaded, falling back to `impacts_hard`.
     pub fn trigger_impact(&mut self, intensity: f32, kind: ImpactAudioKind, pan: f32) {
         if self.muted {
             return;
@@ -1490,6 +1541,34 @@ impl AudioEngine {
         if intensity < 0.08 {
             return;
         }
+        let gain = (0.28 + intensity * 0.62)
+            * if self.last_interior_view { 0.90 } else { 1.0 }
+            * self.audio_ini.amp.impacts;
+        if kind == ImpactAudioKind::HardWall && !self.sfx.impacts_ranged.is_empty() {
+            // Map normalized intensity `[0.08..=1.0]` into retail impact power `[200..=4000]`
+            // so `RBR!0x004b2ed0` grades smoothly across all 20 `[IMPACT::RANGED]` clips (`01..20`).
+            let power = 200.0 + intensity * 3800.0;
+            let jitter = self.next_idx(3);
+            if let Some(idx) = Self::ranged_impact_index(power, jitter, self.sfx.impacts_ranged.len())
+            {
+                let clip = Arc::clone(&self.sfx.impacts_ranged[idx]);
+                let pitch = 0.94 + (jitter as f32) * 0.04;
+                self.play_exterior_one_shot_panned_bus(
+                    clip,
+                    gain,
+                    pitch,
+                    pan,
+                    DistanceBus::ImpactRanged,
+                );
+                return;
+            }
+        }
+        let dist_bus = match kind {
+            ImpactAudioKind::HardWall => DistanceBus::ImpactHard,
+            ImpactAudioKind::WoodFence => DistanceBus::ImpactBranch,
+            ImpactAudioKind::PanelDetach => DistanceBus::ImpactSoftMetal,
+            ImpactAudioKind::SoftBank => DistanceBus::ImpactSoft,
+        };
         let fallback_len = {
             let pool = match kind {
                 ImpactAudioKind::HardWall => &self.sfx.impacts_hard,
@@ -1528,10 +1607,7 @@ impl AudioEngine {
             Arc::clone(&fallback[idx])
         };
         let pitch = 0.88 + ((idx % 5) as f32) * 0.06;
-        let gain = (0.28 + intensity * 0.62)
-            * if self.last_interior_view { 0.90 } else { 1.0 }
-            * self.audio_ini.amp.impacts;
-        self.play_exterior_one_shot_panned(clip, gain, pitch, pan);
+        self.play_exterior_one_shot_panned_bus(clip, gain, pitch, pan, dist_bus);
     }
 
     /// Triggers a water-crossing splash transient when entering a `.col` water ford.
@@ -1541,11 +1617,12 @@ impl AudioEngine {
         }
         let intensity = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
         if let Some(clip) = &self.sfx.water_splash {
-            self.play_exterior_one_shot_panned(
+            self.play_exterior_one_shot_panned_bus(
                 Arc::clone(clip),
                 (0.32 + intensity * 0.50).clamp(0.0, 0.90),
                 0.95,
                 0.0,
+                DistanceBus::Tire,
             );
         }
     }
@@ -1617,12 +1694,13 @@ impl AudioEngine {
             surface_type,
             interior_view,
             if interior_view { 0.5 } else { 4.5 },
-            if interior_view { 0.0 } else { 165.0 },
+            if interior_view { 0.0 } else { 15.0 },
         );
     }
 
     /// Updates continuous telemetry parameters including exact 3D camera distance (meters) and
-    /// cone angle relative to the car forward axis (`0..=180` deg) for FMOD Studio 3D mic curves.
+    /// cone angle relative to the car rear/exhaust axis (`0` = behind exhaust, `180` = ahead of
+    /// nose; `NGP.dll!0x100b435b`) for FMOD Studio 3D mic curves.
     pub fn update_vehicle_with_camera(
         &mut self,
         vehicle: &VehicleState,
@@ -1954,7 +2032,7 @@ impl AudioEngine {
             interior_view,
             paused,
             camera_distance_m: if interior_view { 0.5 } else { 4.5 },
-            camera_cone_deg: if interior_view { 0.0 } else { 165.0 },
+            camera_cone_deg: if interior_view { 0.0 } else { 15.0 },
             doppler_ratio: self.doppler_ratio,
             source_pan: 0.0,
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
@@ -2007,7 +2085,7 @@ impl AudioEngine {
                 }
                 StageEvent::DamageSpeech(kind) => {
                     // Retail `RBR!0x004ab95c`: suppress damage callouts in Replay mode;
-                    // enqueue behind active/queued pacenotes (never stomping corner notes).
+                    // `RBR!0x004dd4d0` inserts `Damage` priority ahead of queued `PaceNote`s.
                     if self.music_mode != MusicMode::Replay
                         && let Some(clip) = &self.sfx.damage_speech[kind.index()]
                     {
@@ -2015,12 +2093,15 @@ impl AudioEngine {
                             clip: Arc::clone(clip),
                             priority: SpeechPriority::Damage,
                             gain: 0.92,
+                            purge_queue: false,
                         });
                     }
                 }
                 StageEvent::IncidentSpeech(kind) => {
                     // Retail `RBR!0x00577567`: suppress incident callouts in Replay mode.
+                    // `RBR!0x004b7d22..0x004b7d43`: `SpectatorChopper` purges active & queued speech.
                     if self.music_mode != MusicMode::Replay {
+                        let purge_queue = matches!(kind, IncidentSpeechKind::SpectatorChopper);
                         let clip_opt = match kind {
                             IncidentSpeechKind::SpectatorChopper => {
                                 self.sfx.incident_chopper.as_ref().map(Arc::clone)
@@ -2042,14 +2123,15 @@ impl AudioEngine {
                                 clip,
                                 priority: SpeechPriority::Incident,
                                 gain: 0.95,
+                                purge_queue,
                             });
                         }
                     }
                 }
                 StageEvent::ImpactReaction { intensity } => {
-                    // Retail `CCollisionSnd` (`RBR!0x004b29d7`): interior view only, suppressed
-                    // in Replay mode, scaled by `audio.ini[AMP::SOUNDS].ImpactScreams` (0.5).
-                    // Plays on dedicated 1-slot voice so it overlays without stomping pacenotes!
+                    // Retail `CCollisionSnd` (`RBR!0x004b29d7..0x004b2a17`): interior view only,
+                    // suppressed in Replay mode, purges active/queued speech, scaled by
+                    // `audio.ini[AMP::SOUNDS].ImpactScreams` (0.5).
                     if self.music_mode != MusicMode::Replay
                         && self.last_interior_view
                         && !self.sfx.impact_speech.is_empty()
@@ -2081,11 +2163,25 @@ impl AudioEngine {
                     } else if !self.sfx.dogring.is_empty() {
                         let idx = self.next_idx(self.sfx.dogring.len());
                         let clip = Arc::clone(&self.sfx.dogring[idx]);
-                        self.play_one_shot(clip, 0.45, 1.0);
+                        self.play_stage_one_shot_bus(
+                            clip,
+                            0.45,
+                            1.0,
+                            0.0,
+                            false,
+                            DistanceBus::Transmission,
+                        );
                     } else if !self.sfx.gear_changes.is_empty() {
                         let idx = self.next_idx(self.sfx.gear_changes.len());
                         let clip = Arc::clone(&self.sfx.gear_changes[idx]);
-                        self.play_one_shot(clip, 0.42, 1.0);
+                        self.play_stage_one_shot_bus(
+                            clip,
+                            0.42,
+                            1.0,
+                            0.0,
+                            false,
+                            DistanceBus::Transmission,
+                        );
                     }
                 }
                 StageEvent::TurboBlowOff { intensity } => {
@@ -2104,10 +2200,13 @@ impl AudioEngine {
                     } else if !self.sfx.bov.is_empty() {
                         let idx = self.next_idx(self.sfx.bov.len());
                         let clip = Arc::clone(&self.sfx.bov[idx]);
-                        self.play_one_shot(
+                        self.play_stage_one_shot_bus(
                             clip,
                             0.42 * inten.clamp(0.3, 1.0) * self.audio_ini.amp.blow_off_valve,
                             1.0,
+                            0.0,
+                            true,
+                            DistanceBus::BlowOffValve,
                         );
                     }
                 }
@@ -2119,24 +2218,37 @@ impl AudioEngine {
                         .as_ref()
                         .is_some_and(FmodOneShotBank::has_backfire_event)
                     {
-                        self.mailbox.push_bounded(AudioCommand::TriggerFmodBackfire {
-                            interior: self.last_interior_view,
-                            intensity: inten,
-                            throttle: self.last_throttle,
-                            draw,
-                        });
+                        if inten > 0.0 {
+                            // Discrete `StageEvent::ExhaustBackfire` already cleared physics/RPM
+                            // trigger gating; map positive intensity into NgpFmodDaemon's active
+                            // `[0.9, 1.0]` `exhaustpop` band (`NgpFmodDaemon.exe!0x14000b126`,
+                            // matching 114/122 `event:/backfire_*` PMLO gates across all 57 banks).
+                            let daemon_intensity = (0.9 + 0.1 * inten).clamp(0.9, 1.0);
+                            self.mailbox.push_bounded(AudioCommand::TriggerFmodBackfire {
+                                interior: self.last_interior_view,
+                                intensity: daemon_intensity,
+                                throttle: self.last_throttle,
+                                draw,
+                            });
+                        }
                     } else if !self.sfx.bangs.is_empty() {
                         let idx = self.next_idx(self.sfx.bangs.len());
                         let clip = Arc::clone(&self.sfx.bangs[idx]);
-                        self.play_one_shot(
+                        self.play_stage_one_shot_bus(
                             clip,
                             0.95 * inten.clamp(0.3, 1.0) * self.audio_ini.amp.bang,
                             1.0,
+                            0.0,
+                            true,
+                            DistanceBus::ExhaustPop,
                         );
                     }
                 }
                 StageEvent::ChassisImpact { intensity } => {
                     self.trigger_impact(*intensity, ImpactAudioKind::HardWall, 0.0);
+                }
+                StageEvent::SuspensionHit { intensity } => {
+                    self.trigger_suspension_hit(*intensity);
                 }
             }
         }
@@ -2269,14 +2381,34 @@ impl AudioEngine {
         self.play_one_shot_on_bus(clip, gain, pitch, pan, VoiceBus::Stage);
     }
 
-    fn play_exterior_one_shot_panned(&self, clip: Arc<AudioClip>, gain: f32, pitch: f32, pan: f32) {
+    fn play_exterior_one_shot_panned_bus(
+        &self,
+        clip: Arc<AudioClip>,
+        gain: f32,
+        pitch: f32,
+        pan: f32,
+        distance_bus: DistanceBus,
+    ) {
+        self.play_stage_one_shot_bus(clip, gain, pitch, pan, true, distance_bus);
+    }
+
+    fn play_stage_one_shot_bus(
+        &self,
+        clip: Arc<AudioClip>,
+        gain: f32,
+        pitch: f32,
+        pan: f32,
+        exterior_origin: bool,
+        distance_bus: DistanceBus,
+    ) {
         self.mailbox.push_bounded(AudioCommand::PlayOneShot {
             clip,
             gain,
             pitch,
             pan,
             bus: VoiceBus::Stage,
-            exterior_origin: true,
+            exterior_origin,
+            distance_bus,
         });
     }
 
@@ -2295,6 +2427,7 @@ impl AudioEngine {
             pan,
             bus,
             exterior_origin: false,
+            distance_bus: DistanceBus::None,
         });
     }
 
@@ -2829,6 +2962,19 @@ fn load_sound_effect_bank(
         .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
         .collect();
 
+    // Retail `[IMPACT::RANGED]` (`01..20`, `RBR!0x004b2ed0`): 20 severity-graded impact clips.
+    let mut impacts_ranged: Vec<Arc<AudioClip>> = impact_ini
+        .ranged
+        .iter()
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if impacts_ranged.is_empty() {
+        impacts_ranged = load_dir_wavs(&game_root.join("Audio/Impact/Ranged"), 20);
+    }
+    if impacts_ranged.is_empty() {
+        impacts_ranged = load_dat_dir_clips(dat, "impact/ranged", ".wav", 20);
+    }
+
     // Retail `Audio/Impact/Sound.ini` uses Heavy/Medium (hard), Branch (wood), SoftMet (panel),
     // and Soft/Offroad (soft bank/bush) rather than nonexistent Hard/Metal/Bush folders.
     let mut impacts_hard: Vec<Arc<AudioClip>> = impact_ini
@@ -2982,6 +3128,7 @@ fn load_sound_effect_bank(
         bov,
         bangs,
         suspension_hits,
+        impacts_ranged,
         impacts_hard,
         impacts_wood,
         impacts_panel,
@@ -3306,6 +3453,7 @@ mod tests {
             pan: 0.0,
             bus: VoiceBus::Stage,
             exterior_origin: false,
+            distance_bus: DistanceBus::None,
         });
         mailbox.push_bounded(AudioCommand::PlayOneShot {
             clip: Arc::clone(&ui_click),
@@ -3314,6 +3462,7 @@ mod tests {
             pan: 0.0,
             bus: VoiceBus::Ui,
             exterior_origin: false,
+            distance_bus: DistanceBus::None,
         });
         mailbox.request_stage_reset_with_gear(1, &shared);
 
@@ -3330,6 +3479,7 @@ mod tests {
                     pan: 0.0,
                     bus: VoiceBus::Stage,
                     exterior_origin: false,
+                    distance_bus: DistanceBus::None,
                 },
             ));
         }
@@ -3554,10 +3704,11 @@ mod tests {
             (sum / buf.len().max(1) as f32).sqrt()
         };
 
-        // 1. Non-stomping co-driver priority & interior-only ImpactReaction overlay.
+        // 1. Retail speech priority (`RBR!0x004dd4d0` Damage ahead of queued PaceNotes) and
+        //    interior-only `ImpactReaction` queue purge (`RBR!0x004b29fd`).
         let pace_clip = make_tone(440.0, 2400, 0.5);
         let dmg_clip = make_tone(880.0, 2400, 0.5);
-        let ugh_clip = make_tone(220.0, 1200, 0.5);
+        let ugh_clip = make_tone(220.0, 1200, 0.8);
         let eng = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
         let mut mixer = MixerState::new(48_000.0, eng, [None, None, None], [None, None, None]);
         mixer.set_params(AudioVehicleParams {
@@ -3572,19 +3723,28 @@ mod tests {
                 .try_enqueue_speech_clip(Arc::clone(&dmg_clip), SpeechPriority::Damage, 0.92)
                 .is_ok()
         );
-        // Exterior view: ImpactReaction MUST NOT play (silently retired!).
+        // Exterior view: ImpactReaction MUST NOT play or purge speech (silently retired!).
         assert!(mixer.try_play_impact_reaction(Arc::clone(&ugh_clip), 0.5).is_ok());
         assert!(!mixer.has_active_impact_reaction());
         let mut out_a = vec![0.0f32; 2400 * 2];
         mixer.mix_interleaved(&mut out_a, 2);
-        assert!(rms_buf(&out_a) > 0.1, "active PaceNote must play unbroken");
-        // Now switch to interior view and fire ImpactReaction while Damage clip is queued:
+        assert!(rms_buf(&out_a) > 0.1, "active Damage clip (promoted ahead of queued PaceNote) must play unbroken");
+        // Now switch to interior view and fire ImpactReaction while PaceNote is queued:
+        // Retail `RBR!0x004b29fd` purges queued speech and plays ImpactReaction cleanly.
         mixer.params.interior_view = true;
-        assert!(mixer.try_play_impact_reaction(Arc::clone(&ugh_clip), 0.5).is_ok());
+        assert!(mixer.try_play_impact_reaction(Arc::clone(&ugh_clip), 0.7).is_ok());
         assert!(mixer.has_active_impact_reaction());
-        let mut out_b = vec![0.0f32; 4800 * 2];
+        let mut out_b = vec![0.0f32; 1200 * 2];
         mixer.mix_interleaved(&mut out_b, 2);
-        assert!(rms_buf(&out_b) > 0.1, "queued Damage clip + interior ImpactReaction must render");
+        assert!(rms_buf(&out_b) > 0.1, "interior ImpactReaction must render cleanly");
+        // After the 1200-frame ImpactReaction finishes, the purged queued PaceNote must NOT speak!
+        let mut out_c = vec![0.0f32; 4800 * 2];
+        mixer.mix_interleaved(&mut out_c, 2);
+        assert!(
+            rms_buf(&out_c) < 1e-4,
+            "ImpactReaction must purge queued stale pacenotes (got rms={:.5})",
+            rms_buf(&out_c)
+        );
 
         // 2. Ambient birds: silent inside & at dist <= 50m, audible in external TV cam dist > 50m,
         //    frozen when vehicle_paused = true, scaled by `audio.ini[AMP::SOUNDS].Bird`.

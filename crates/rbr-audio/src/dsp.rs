@@ -11,7 +11,7 @@
 
 use std::f64::consts::TAU;
 
-use rbr_formats::fmod_studio::{FmodBusEffect, FmodDspEffectKind, ThreeEqSlope};
+use rbr_formats::fmod_studio::{FmodBoundCurve, FmodBusEffect, FmodDspEffectKind, ThreeEqSlope};
 
 use crate::convolution::{MonoPartitionedConvolver, StereoPartitionedConvolver};
 
@@ -205,29 +205,157 @@ impl Biquad {
     }
 
     fn from_norm(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
+        let mut out = Self::identity();
+        out.set_coeffs_from_norm(b0, b1, b2, a0, a1, a2);
+        out
+    }
+
+    fn set_identity(&mut self) {
+        self.b0 = 1.0;
+        self.b1 = 0.0;
+        self.b2 = 0.0;
+        self.a1 = 0.0;
+        self.a2 = 0.0;
+    }
+
+    fn set_coeffs_from_norm(&mut self, b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) {
         if !a0.is_finite() || a0.abs() < 1e-12 {
-            return Self::identity();
+            self.set_identity();
+            return;
         }
         let inv = 1.0 / a0;
-        let out = Self {
-            b0: b0 * inv,
-            b1: b1 * inv,
-            b2: b2 * inv,
-            a1: a1 * inv,
-            a2: a2 * inv,
-            z1: 0.0,
-            z2: 0.0,
-        };
-        if out.b0.is_finite()
-            && out.b1.is_finite()
-            && out.b2.is_finite()
-            && out.a1.is_finite()
-            && out.a2.is_finite()
+        let nb0 = b0 * inv;
+        let nb1 = b1 * inv;
+        let nb2 = b2 * inv;
+        let na1 = a1 * inv;
+        let na2 = a2 * inv;
+        if nb0.is_finite()
+            && nb1.is_finite()
+            && nb2.is_finite()
+            && na1.is_finite()
+            && na2.is_finite()
         {
-            out
+            self.b0 = nb0;
+            self.b1 = nb1;
+            self.b2 = nb2;
+            self.a1 = na1;
+            self.a2 = na2;
         } else {
-            Self::identity()
+            self.set_identity();
         }
+    }
+
+    /// Updates lowpass coefficients in-place while preserving internal delay states (`z1`, `z2`).
+    pub fn set_lowpass(&mut self, sample_rate: f32, cutoff_hz: f32, q: f32) {
+        let sr_f = normalize_sample_rate(sample_rate);
+        let hz = sanitize_f32(cutoff_hz, 5000.0);
+        if hz >= (sr_f * 0.45).min(20_500.0) {
+            self.set_identity();
+            return;
+        }
+        let sr = f64::from(sr_f);
+        let f0 = f64::from(hz).clamp(10.0, sr * 0.45);
+        let q = f64::from(sanitize_f32(q, std::f32::consts::FRAC_1_SQRT_2)).clamp(0.35, 10.0);
+        let w0 = TAU * f0 / sr;
+        let sin_w = w0.sin();
+        let cos_w = w0.cos();
+        let sin_half = (0.5 * w0).sin();
+        let one_minus_cos = 2.0 * sin_half * sin_half;
+        let alpha = sin_w / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        self.set_coeffs_from_norm(
+            0.5 * one_minus_cos,
+            one_minus_cos,
+            0.5 * one_minus_cos,
+            a0,
+            -2.0 * cos_w,
+            1.0 - alpha,
+        );
+    }
+
+    /// Updates highpass coefficients in-place while preserving internal delay states (`z1`, `z2`).
+    pub fn set_highpass(&mut self, sample_rate: f32, cutoff_hz: f32, q: f32) {
+        let sr_f = normalize_sample_rate(sample_rate);
+        let hz = sanitize_f32(cutoff_hz, 200.0);
+        if hz <= 15.0 {
+            self.set_identity();
+            return;
+        }
+        let sr = f64::from(sr_f);
+        let f0 = f64::from(hz).clamp(10.0, sr * 0.45);
+        let q = f64::from(sanitize_f32(q, std::f32::consts::FRAC_1_SQRT_2)).clamp(0.35, 10.0);
+        let w0 = TAU * f0 / sr;
+        let sin_w = w0.sin();
+        let cos_w = w0.cos();
+        let cos_half = (0.5 * w0).cos();
+        let one_plus_cos = 2.0 * cos_half * cos_half;
+        let alpha = sin_w / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        self.set_coeffs_from_norm(
+            0.5 * one_plus_cos,
+            -one_plus_cos,
+            0.5 * one_plus_cos,
+            a0,
+            -2.0 * cos_w,
+            1.0 - alpha,
+        );
+    }
+
+    /// Updates low-shelf coefficients in-place while preserving internal delay states (`z1`, `z2`).
+    pub fn set_low_shelf(&mut self, sample_rate: f32, freq_hz: f32, gain_db: f32) {
+        let g = sanitize_f32(gain_db, 0.0).clamp(-36.0, 24.0);
+        if g.abs() < 0.05 {
+            self.set_identity();
+            return;
+        }
+        let sr = f64::from(normalize_sample_rate(sample_rate));
+        let f0 = f64::from(sanitize_f32(freq_hz, 400.0)).clamp(20.0, sr * 0.45);
+        let a = 10.0f64.powf(f64::from(g) / 40.0);
+        let w0 = TAU * f0 / sr;
+        let cos_w = w0.cos();
+        let sin_w = w0.sin();
+        let beta = 2.0 * a.sqrt() * (sin_w / 2.0 * 2.0f64.sqrt());
+        let a_p1 = a + 1.0;
+        let a_m1 = a - 1.0;
+        self.set_coeffs_from_norm(
+            a * (a_p1 - a_m1 * cos_w + beta),
+            2.0 * a * (a_m1 - a_p1 * cos_w),
+            a * (a_p1 - a_m1 * cos_w - beta),
+            a_p1 + a_m1 * cos_w + beta,
+            -2.0 * (a_m1 + a_p1 * cos_w),
+            a_p1 + a_m1 * cos_w - beta,
+        );
+    }
+
+    /// Updates peaking EQ coefficients in-place while preserving internal delay states (`z1`, `z2`).
+    pub fn set_peaking_eq(
+        &mut self,
+        sample_rate: f32,
+        center_hz: f32,
+        bandwidth_oct: f32,
+        gain_db: f32,
+    ) {
+        let g = sanitize_f32(gain_db, 0.0).clamp(-30.0, 30.0);
+        if g.abs() < 0.05 {
+            self.set_identity();
+            return;
+        }
+        let sr = f64::from(normalize_sample_rate(sample_rate));
+        let f0 = f64::from(sanitize_f32(center_hz, 1000.0)).clamp(20.0, sr * 0.45);
+        let bw = f64::from(sanitize_f32(bandwidth_oct, 1.0)).clamp(0.2, 5.0);
+        let a = 10.0f64.powf(f64::from(g) / 40.0);
+        let w0 = TAU * f0 / sr;
+        let sin_w = w0.sin().max(1e-9);
+        let cos_w = w0.cos();
+        let alpha = sin_w * (2.0f64.ln() * 0.5 * bw * w0 / sin_w).sinh();
+        self.set_coeffs_from_norm(
+            1.0 + alpha * a,
+            -2.0 * cos_w,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos_w,
+            1.0 - alpha / a,
+        );
     }
 
     #[inline]
@@ -272,7 +400,10 @@ impl Biquad {
 /// 48 dB/oct (LR8) slopes with exact authored band gains across `[-80, +10] dB`.
 #[derive(Debug, Clone)]
 struct ThreeEqCrossover {
+    sr: f32,
     slope: ThreeEqSlope,
+    lo_hz: f32,
+    hi_hz: f32,
     low_lp: [Biquad; 4],
     low_hp: [Biquad; 4],
     /// Phase-matching all-pass copy of the upper crossover applied to the low band so
@@ -329,7 +460,10 @@ impl ThreeEqCrossover {
             high_hp[i] = Biquad::highpass(sr, hi_hz, qs[i]);
         }
         Self {
+            sr,
             slope,
+            lo_hz,
+            hi_hz,
             low_lp,
             low_hp,
             low_align_lp,
@@ -339,6 +473,54 @@ impl ThreeEqCrossover {
             low_gain: db_to_lin(low_gain_db.clamp(-80.0, 10.0)),
             mid_gain: db_to_lin(mid_gain_db.clamp(-80.0, 10.0)),
             high_gain: db_to_lin(high_gain_db.clamp(-80.0, 10.0)),
+        }
+    }
+
+    fn update_params(
+        &mut self,
+        low_gain_db: f32,
+        mid_gain_db: f32,
+        high_gain_db: f32,
+        low_crossover_hz: f32,
+        high_crossover_hz: f32,
+    ) {
+        self.low_gain = db_to_lin(sanitize_f32(low_gain_db, 0.0).clamp(-80.0, 10.0));
+        self.mid_gain = db_to_lin(sanitize_f32(mid_gain_db, 0.0).clamp(-80.0, 10.0));
+        self.high_gain = db_to_lin(sanitize_f32(high_gain_db, 0.0).clamp(-80.0, 10.0));
+        let nyq = self.sr * 0.45;
+        let lo_hz = sanitize_f32(low_crossover_hz, self.lo_hz).clamp(20.0, nyq.min(18_000.0));
+        let hi_hz = sanitize_f32(high_crossover_hz, self.hi_hz).clamp((lo_hz + 20.0).min(nyq), nyq);
+        let lo_changed = (lo_hz - self.lo_hz).abs() > 0.25;
+        let hi_changed = (hi_hz - self.hi_hz).abs() > 0.25;
+        if !lo_changed && !hi_changed {
+            return;
+        }
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        let qs: [f32; 4] = match self.slope {
+            ThreeEqSlope::Slope12Db => [0.5, inv_sqrt2, inv_sqrt2, inv_sqrt2],
+            ThreeEqSlope::Slope24Db => [inv_sqrt2, inv_sqrt2, inv_sqrt2, inv_sqrt2],
+            ThreeEqSlope::Slope48Db => [0.5411961, 1.306563, 0.5411961, 1.306563],
+        };
+        let stages = match self.slope {
+            ThreeEqSlope::Slope12Db => 1,
+            ThreeEqSlope::Slope24Db => 2,
+            ThreeEqSlope::Slope48Db => 4,
+        };
+        if lo_changed {
+            self.lo_hz = lo_hz;
+            for (i, &q) in qs.iter().enumerate().take(stages) {
+                self.low_lp[i].set_lowpass(self.sr, lo_hz, q);
+                self.low_hp[i].set_highpass(self.sr, lo_hz, q);
+            }
+        }
+        if hi_changed {
+            self.hi_hz = hi_hz;
+            for (i, &q) in qs.iter().enumerate().take(stages) {
+                self.low_align_lp[i].set_lowpass(self.sr, hi_hz, q);
+                self.low_align_hp[i].set_highpass(self.sr, hi_hz, q);
+                self.high_lp[i].set_lowpass(self.sr, hi_hz, q);
+                self.high_hp[i].set_highpass(self.sr, hi_hz, q);
+            }
         }
     }
 
@@ -415,6 +597,11 @@ impl ThreeEqCrossover {
 /// `high_cut_hz`, `wet_db`, and `dry_db` controls.
 #[derive(Debug, Clone)]
 struct SimpleReverb {
+    sr: f32,
+    hf_decay_pct: f32,
+    low_shelf_freq_hz: f32,
+    low_shelf_active: bool,
+    low_shelf: Biquad,
     pre_delay_buf: Vec<f32>,
     pre_delay_pos: usize,
     early_tap_offset: usize,
@@ -438,6 +625,8 @@ impl SimpleReverb {
         early_delay_ms: f32,
         late_delay_ms: f32,
         hf_decay_pct: f32,
+        low_shelf_freq_hz: f32,
+        low_shelf_gain_db: f32,
         high_cut_hz: f32,
         early_late_mix_pct: f32,
         wet_db: f32,
@@ -475,21 +664,30 @@ impl SimpleReverb {
             let t_comb = combs[i].len() as f64 / f64::from(sr);
             (10.0f64.powf(-3.0 * t_comb / decay_s) as f32).clamp(0.05, 0.985)
         });
-        let hf_ratio = sanitize_f32(hf_decay_pct, 50.0).clamp(10.0, 100.0) * 0.01;
-        let cut_hz = sanitize_f32(high_cut_hz, 8000.0).clamp(200.0, sr * 0.45);
-        // Combine high_cut_hz and hf_decay_pct into a rate-independent comb LP damping coefficient.
-        let eff_cut = (cut_hz * (0.25 + 0.75 * hf_ratio)).clamp(200.0, sr * 0.45);
-        let lp_alpha = (1.0 - (-TAU * f64::from(eff_cut) / f64::from(sr)).exp()) as f32;
-        let damp = (1.0 - lp_alpha).clamp(0.02, 0.96);
+        let hf_decay_pct = sanitize_f32(hf_decay_pct, 50.0).clamp(10.0, 100.0);
+        let damp = Self::compute_damp(sr, high_cut_hz, hf_decay_pct);
+        let ls_freq = sanitize_f32(low_shelf_freq_hz, 250.0).clamp(20.0, 1000.0);
+        let ls_gain = sanitize_f32(low_shelf_gain_db, 0.0).clamp(-36.0, 12.0);
+        let low_shelf_active = ls_gain.abs() >= 0.05;
+        let low_shelf = if low_shelf_active {
+            Biquad::low_shelf(sr, ls_freq, ls_gain)
+        } else {
+            Biquad::identity()
+        };
 
         let late_mix = sanitize_f32(early_late_mix_pct, 50.0).clamp(0.0, 100.0) * 0.01;
         let early_gain = (1.0 - late_mix) * 0.7;
         let late_gain = late_mix;
 
-        let wet = db_to_lin(sanitize_f32(wet_db, -6.0).clamp(-80.0, 12.0));
-        let dry = db_to_lin(sanitize_f32(dry_db, 0.0).clamp(-80.0, 12.0));
+        let wet = db_to_lin(sanitize_f32(wet_db, -6.0).clamp(-80.0, 20.0));
+        let dry = db_to_lin(sanitize_f32(dry_db, 0.0).clamp(-80.0, 20.0));
 
         Self {
+            sr,
+            hf_decay_pct,
+            low_shelf_freq_hz: ls_freq,
+            low_shelf_active,
+            low_shelf,
             pre_delay_buf: vec![0.0; pre_len],
             pre_delay_pos: 0,
             early_tap_offset,
@@ -504,6 +702,28 @@ impl SimpleReverb {
             wet,
             dry,
         }
+    }
+
+    fn compute_damp(sr: f32, high_cut_hz: f32, hf_decay_pct: f32) -> f32 {
+        let hf_ratio = hf_decay_pct.clamp(10.0, 100.0) * 0.01;
+        let cut_hz = sanitize_f32(high_cut_hz, 8000.0).clamp(200.0, sr * 0.45);
+        let eff_cut = (cut_hz * (0.25 + 0.75 * hf_ratio)).clamp(200.0, sr * 0.45);
+        let lp_alpha = (1.0 - (-TAU * f64::from(eff_cut) / f64::from(sr)).exp()) as f32;
+        (1.0 - lp_alpha).clamp(0.02, 0.96)
+    }
+
+    fn set_low_shelf_gain_db(&mut self, gain_db: f32) {
+        let g = sanitize_f32(gain_db, 0.0).clamp(-36.0, 12.0);
+        self.low_shelf_active = g.abs() >= 0.05;
+        self.low_shelf.set_low_shelf(self.sr, self.low_shelf_freq_hz, g);
+    }
+
+    fn set_high_cut_hz(&mut self, high_cut_hz: f32) {
+        self.damp = Self::compute_damp(self.sr, high_cut_hz, self.hf_decay_pct);
+    }
+
+    fn set_wet_db(&mut self, wet_db: f32) {
+        self.wet = db_to_lin(sanitize_f32(wet_db, -6.0).clamp(-80.0, 20.0));
     }
 
     fn max_tail_window_samples(&self) -> usize {
@@ -551,6 +771,7 @@ impl SimpleReverb {
         }
         self.pos = [0; 4];
         self.lp = [0.0; 4];
+        self.low_shelf.reset();
     }
 
     #[inline]
@@ -581,7 +802,10 @@ impl SimpleReverb {
             self.pos[i] = if p + 1 >= self.combs[i].len() { 0 } else { p + 1 };
             comb_sum += y;
         }
-        let wet_sig = early_sig * self.early_gain + comb_sum * 0.25 * self.late_gain;
+        let mut wet_sig = early_sig * self.early_gain + comb_sum * 0.25 * self.late_gain;
+        if self.low_shelf_active {
+            wet_sig = self.low_shelf.process(wet_sig);
+        }
         let out = x * self.dry + wet_sig * self.wet;
         if out.is_finite() { out } else { 0.0 }
     }
@@ -626,7 +850,7 @@ enum DspStage {
         dry: f32,
         wet: f32,
     },
-    Reverb(SimpleReverb),
+    Reverb(Box<SimpleReverb>),
     Convolution(Box<MonoPartitionedConvolver>),
 }
 
@@ -733,6 +957,150 @@ enum ActivityMode {
     StatefulDrain,
 }
 
+#[inline]
+fn eval_bound_curve_fast(c: &FmodBoundCurve, eval_param: &impl Fn(&str) -> f32) -> f32 {
+    let pv = eval_param(&c.param_name);
+    let raw = if c.curve.is_sorted_x() {
+        c.curve.eval_sorted(pv)
+    } else {
+        c.curve.eval(pv)
+    };
+    match &c.map {
+        Some(m) if m.is_sorted_x() => m.eval_sorted(raw),
+        Some(m) => m.eval(raw),
+        None => raw,
+    }
+}
+
+#[inline]
+fn eval_pid_min(
+    curves: &[(u32, FmodBoundCurve)],
+    pid: u32,
+    base: f32,
+    eval_param: &impl Fn(&str) -> f32,
+) -> f32 {
+    let mut best: Option<f32> = None;
+    for (p, c) in curves {
+        if *p == pid {
+            let v = sanitize_f32(eval_bound_curve_fast(c, eval_param), base);
+            best = Some(best.map_or(v, |prev| prev.min(v)));
+        }
+    }
+    best.unwrap_or(base)
+}
+
+#[inline]
+fn eval_pid_max(
+    curves: &[(u32, FmodBoundCurve)],
+    pid: u32,
+    base: f32,
+    eval_param: &impl Fn(&str) -> f32,
+) -> f32 {
+    let mut best: Option<f32> = None;
+    for (p, c) in curves {
+        if *p == pid {
+            let v = sanitize_f32(eval_bound_curve_fast(c, eval_param), base);
+            best = Some(best.map_or(v, |prev| prev.max(v)));
+        }
+    }
+    best.unwrap_or(base)
+}
+
+#[inline]
+fn eval_pid_db(
+    curves: &[(u32, FmodBoundCurve)],
+    pid: u32,
+    base_db: f32,
+    eval_param: &impl Fn(&str) -> f32,
+) -> f32 {
+    let mut found = false;
+    let mut sum = 0.0f32;
+    for (p, c) in curves {
+        if *p == pid {
+            found = true;
+            let db = sanitize_f32(eval_bound_curve_fast(c, eval_param), -80.0);
+            if db <= -79.5 {
+                return -80.0;
+            }
+            sum += db;
+        }
+    }
+    if found { sum } else { base_db }
+}
+
+#[inline]
+fn eval_pid_last(
+    curves: &[(u32, FmodBoundCurve)],
+    pid: u32,
+    base: f32,
+    eval_param: &impl Fn(&str) -> f32,
+) -> f32 {
+    let mut out = base;
+    for (p, c) in curves {
+        if *p == pid {
+            out = sanitize_f32(eval_bound_curve_fast(c, eval_param), out);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+enum StageAutomKind {
+    Lowpass {
+        base_hz: f32,
+        base_res: f32,
+        last_hz: f32,
+        last_res: f32,
+    },
+    Highpass {
+        base_hz: f32,
+        base_res: f32,
+        last_hz: f32,
+        last_res: f32,
+    },
+    LowpassSimple {
+        base_hz: f32,
+        last_hz: f32,
+    },
+    HighpassSimple {
+        base_hz: f32,
+        last_hz: f32,
+    },
+    ThreeEq {
+        base_lo_db: f32,
+        base_mid_db: f32,
+        base_hi_db: f32,
+        base_lo_hz: f32,
+        base_hi_hz: f32,
+        last_vals: [f32; 5],
+    },
+    ParamEq {
+        base_hz: f32,
+        base_bw: f32,
+        base_db: f32,
+        last_vals: [f32; 3],
+    },
+    Fader {
+        base_db: f32,
+        last_db: f32,
+    },
+    SfxReverb {
+        base_ls_db: f32,
+        base_hc_hz: f32,
+        base_wet_db: f32,
+        last_ls_db: f32,
+        last_hc_hz: f32,
+        last_wet_db: f32,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CompiledStageAutomation {
+    stage_idx: usize,
+    kind: StageAutomKind,
+    curves: Vec<(u32, FmodBoundCurve)>,
+}
+
 /// Per-event/per-bus real-time DSP effect chain compiled from parsed FMOD Studio `LIST[BEFX]` descriptors.
 ///
 /// Provenance: ngpfmod_daemon_x64:0x1400085a0
@@ -741,6 +1109,7 @@ pub struct BusDspChain {
     defs: Vec<FmodBusEffect>,
     built_sr: f32,
     stages: Vec<DspStage>,
+    automations: Vec<CompiledStageAutomation>,
 }
 
 impl BusDspChain {
@@ -755,6 +1124,7 @@ impl BusDspChain {
             defs: effects.to_vec(),
             built_sr: 0.0,
             stages: Vec::new(),
+            automations: Vec::new(),
         };
         if !effects.is_empty() {
             chain.prepare(sample_rate);
@@ -797,9 +1167,188 @@ impl BusDspChain {
         }
     }
 
-    /// Updates live automated DSP parameters (e.g. `ConvolutionReverb` `Wet Level` `pid=1001`
-    /// curves) off the per-sample inner loop at control-block rate (zero RT heap allocations).
+    /// Updates live automated DSP parameters (`Lowpass`, `Highpass`, `LowpassSimple`,
+    /// `HighpassSimple`, `ThreeEq`, `ParamEq`, `Fader`, `SfxReverb`, and `ConvolutionReverb`)
+    /// off the per-sample inner loop at control-block rate (zero RT heap allocations).
     pub(crate) fn update_params(&mut self, eval_param: &impl Fn(&str) -> f32) {
+        let sr = normalize_sample_rate(self.built_sr);
+        let sr64 = f64::from(sr);
+        for autom in &mut self.automations {
+            let Some(stage) = self.stages.get_mut(autom.stage_idx) else {
+                continue;
+            };
+            match (&mut autom.kind, stage) {
+                (
+                    StageAutomKind::Lowpass {
+                        base_hz,
+                        base_res,
+                        last_hz,
+                        last_res,
+                    },
+                    DspStage::Biquad(bq),
+                ) => {
+                    let hz = eval_pid_min(&autom.curves, 1000, *base_hz, eval_param)
+                        .clamp(10.0, 22_000.0);
+                    let res = eval_pid_last(&autom.curves, 1001, *base_res, eval_param)
+                        .clamp(0.5, 10.0);
+                    if (hz - *last_hz).abs() > 0.25 || (res - *last_res).abs() > 1e-3 {
+                        *last_hz = hz;
+                        *last_res = res;
+                        let q = (res * std::f32::consts::FRAC_1_SQRT_2).clamp(0.5, 4.0);
+                        bq.set_lowpass(sr, hz, q);
+                    }
+                }
+                (
+                    StageAutomKind::Highpass {
+                        base_hz,
+                        base_res,
+                        last_hz,
+                        last_res,
+                    },
+                    DspStage::Biquad(bq),
+                ) => {
+                    let hz = eval_pid_max(&autom.curves, 1000, *base_hz, eval_param)
+                        .clamp(10.0, 22_000.0);
+                    let res = eval_pid_last(&autom.curves, 1001, *base_res, eval_param)
+                        .clamp(0.5, 10.0);
+                    if (hz - *last_hz).abs() > 0.25 || (res - *last_res).abs() > 1e-3 {
+                        *last_hz = hz;
+                        *last_res = res;
+                        let q = (res * std::f32::consts::FRAC_1_SQRT_2).clamp(0.5, 4.0);
+                        bq.set_highpass(sr, hz, q);
+                    }
+                }
+                (
+                    StageAutomKind::LowpassSimple { base_hz, last_hz },
+                    DspStage::OnePoleLp { alpha, .. },
+                ) => {
+                    let hz = eval_pid_min(&autom.curves, 1000, *base_hz, eval_param)
+                        .clamp(10.0, 22_000.0);
+                    if (hz - *last_hz).abs() > 0.25 {
+                        *last_hz = hz;
+                        if hz >= (sr * 0.45).min(20_500.0) {
+                            *alpha = 1.0;
+                        } else {
+                            let c = f64::from(hz.clamp(20.0, sr * 0.45));
+                            *alpha = ((-(-TAU * c / sr64).exp_m1()) as f32).clamp(1e-6, 1.0);
+                        }
+                    }
+                }
+                (
+                    StageAutomKind::HighpassSimple { base_hz, last_hz },
+                    DspStage::OnePoleHp { alpha, .. },
+                ) => {
+                    let hz = eval_pid_max(&autom.curves, 1000, *base_hz, eval_param)
+                        .clamp(10.0, 22_000.0);
+                    if (hz - *last_hz).abs() > 0.25 {
+                        *last_hz = hz;
+                        if hz <= 15.0 {
+                            *alpha = 0.99999;
+                        } else {
+                            let c = f64::from(hz.clamp(20.0, sr * 0.45));
+                            let rc = 1.0 / (TAU * c);
+                            let dt = 1.0 / sr64;
+                            *alpha = ((rc / (rc + dt)) as f32).clamp(0.01, 0.99999);
+                        }
+                    }
+                }
+                (
+                    StageAutomKind::ThreeEq {
+                        base_lo_db,
+                        base_mid_db,
+                        base_hi_db,
+                        base_lo_hz,
+                        base_hi_hz,
+                        last_vals,
+                    },
+                    DspStage::ThreeEq(eq),
+                ) => {
+                    let lo = eval_pid_db(&autom.curves, 1000, *base_lo_db, eval_param)
+                        .clamp(-80.0, 10.0);
+                    let mid = eval_pid_db(&autom.curves, 1001, *base_mid_db, eval_param)
+                        .clamp(-80.0, 10.0);
+                    let hi = eval_pid_db(&autom.curves, 1002, *base_hi_db, eval_param)
+                        .clamp(-80.0, 10.0);
+                    let lo_hz = eval_pid_last(&autom.curves, 1003, *base_lo_hz, eval_param)
+                        .clamp(20.0, 18_000.0);
+                    let hi_hz = eval_pid_last(&autom.curves, 1004, *base_hi_hz, eval_param)
+                        .clamp(40.0, 22_000.0);
+                    let cur = [lo, mid, hi, lo_hz, hi_hz];
+                    if (cur[0] - last_vals[0]).abs() > 0.02
+                        || (cur[1] - last_vals[1]).abs() > 0.02
+                        || (cur[2] - last_vals[2]).abs() > 0.02
+                        || (cur[3] - last_vals[3]).abs() > 0.25
+                        || (cur[4] - last_vals[4]).abs() > 0.25
+                    {
+                        *last_vals = cur;
+                        eq.update_params(lo, mid, hi, lo_hz, hi_hz);
+                    }
+                }
+                (
+                    StageAutomKind::ParamEq {
+                        base_hz,
+                        base_bw,
+                        base_db,
+                        last_vals,
+                    },
+                    DspStage::Biquad(bq),
+                ) => {
+                    let hz = eval_pid_last(&autom.curves, 1000, *base_hz, eval_param)
+                        .clamp(20.0, 22_000.0);
+                    let bw = eval_pid_last(&autom.curves, 1001, *base_bw, eval_param)
+                        .clamp(0.2, 5.0);
+                    let db = eval_pid_db(&autom.curves, 1002, *base_db, eval_param)
+                        .clamp(-30.0, 30.0);
+                    let cur = [hz, bw, db];
+                    if (cur[0] - last_vals[0]).abs() > 0.25
+                        || (cur[1] - last_vals[1]).abs() > 1e-3
+                        || (cur[2] - last_vals[2]).abs() > 0.02
+                    {
+                        *last_vals = cur;
+                        bq.set_peaking_eq(sr, hz, bw, db);
+                    }
+                }
+                (StageAutomKind::Fader { base_db, last_db }, DspStage::Gain(g)) => {
+                    let db = eval_pid_db(&autom.curves, 1000, *base_db, eval_param)
+                        .clamp(-80.0, 12.0);
+                    if (db - *last_db).abs() > 0.02 {
+                        *last_db = db;
+                        *g = db_to_lin(db);
+                    }
+                }
+                (
+                    StageAutomKind::SfxReverb {
+                        base_ls_db,
+                        base_hc_hz,
+                        base_wet_db,
+                        last_ls_db,
+                        last_hc_hz,
+                        last_wet_db,
+                    },
+                    DspStage::Reverb(rev),
+                ) => {
+                    let ls_db = eval_pid_db(&autom.curves, 1008, *base_ls_db, eval_param)
+                        .clamp(-36.0, 12.0);
+                    let hc_hz = eval_pid_min(&autom.curves, 1009, *base_hc_hz, eval_param)
+                        .clamp(200.0, 20_000.0);
+                    let wet_db = eval_pid_db(&autom.curves, 1011, *base_wet_db, eval_param)
+                        .clamp(-80.0, 20.0);
+                    if (ls_db - *last_ls_db).abs() > 0.02 {
+                        *last_ls_db = ls_db;
+                        rev.set_low_shelf_gain_db(ls_db);
+                    }
+                    if (hc_hz - *last_hc_hz).abs() > 0.5 {
+                        *last_hc_hz = hc_hz;
+                        rev.set_high_cut_hz(hc_hz);
+                    }
+                    if (wet_db - *last_wet_db).abs() > 0.02 {
+                        *last_wet_db = wet_db;
+                        rev.set_wet_db(wet_db);
+                    }
+                }
+                _ => {}
+            }
+        }
         for stage in &mut self.stages {
             if let DspStage::Convolution(conv) = stage {
                 conv.update_params(eval_param);
@@ -867,24 +1416,45 @@ impl BusDspChain {
         let sr64 = f64::from(sr);
         self.built_sr = sr;
         self.stages.clear();
+        self.automations.clear();
 
         for eff in &self.defs {
             if eff.bypassed {
                 continue;
             }
+            let has_autom = !eff.param_curves.is_empty();
             match eff.kind {
                 FmodDspEffectKind::Lowpass {
                     cutoff_hz,
                     resonance,
                 } => {
                     let hz = sanitize_f32(cutoff_hz, 5000.0);
-                    if hz < (sr * 0.45).min(20_500.0) {
-                        self.stages.push(DspStage::Biquad(Biquad::lowpass(
-                            sr,
-                            hz,
-                            (sanitize_f32(resonance, 1.0) * std::f32::consts::FRAC_1_SQRT_2)
-                                .clamp(0.5, 4.0),
-                        )));
+                    let res = sanitize_f32(resonance, 1.0).clamp(0.5, 10.0);
+                    let active_static = hz < (sr * 0.45).min(20_500.0);
+                    if active_static || has_autom {
+                        let bq = if active_static {
+                            Biquad::lowpass(
+                                sr,
+                                hz,
+                                (res * std::f32::consts::FRAC_1_SQRT_2).clamp(0.5, 4.0),
+                            )
+                        } else {
+                            Biquad::identity()
+                        };
+                        let stage_idx = self.stages.len();
+                        self.stages.push(DspStage::Biquad(bq));
+                        if has_autom {
+                            self.automations.push(CompiledStageAutomation {
+                                stage_idx,
+                                kind: StageAutomKind::Lowpass {
+                                    base_hz: hz,
+                                    base_res: res,
+                                    last_hz: hz,
+                                    last_res: res,
+                                },
+                                curves: eff.param_curves.clone(),
+                            });
+                        }
                     }
                 }
                 FmodDspEffectKind::Highpass {
@@ -892,38 +1462,86 @@ impl BusDspChain {
                     resonance,
                 } => {
                     let hz = sanitize_f32(cutoff_hz, 20.0);
-                    if hz > 25.0 {
-                        self.stages.push(DspStage::Biquad(Biquad::highpass(
-                            sr,
-                            hz,
-                            (sanitize_f32(resonance, 1.0) * std::f32::consts::FRAC_1_SQRT_2)
-                                .clamp(0.5, 4.0),
-                        )));
+                    let res = sanitize_f32(resonance, 1.0).clamp(0.5, 10.0);
+                    let active_static = hz > 25.0;
+                    if active_static || has_autom {
+                        let bq = if active_static {
+                            Biquad::highpass(
+                                sr,
+                                hz,
+                                (res * std::f32::consts::FRAC_1_SQRT_2).clamp(0.5, 4.0),
+                            )
+                        } else {
+                            Biquad::identity()
+                        };
+                        let stage_idx = self.stages.len();
+                        self.stages.push(DspStage::Biquad(bq));
+                        if has_autom {
+                            self.automations.push(CompiledStageAutomation {
+                                stage_idx,
+                                kind: StageAutomKind::Highpass {
+                                    base_hz: hz,
+                                    base_res: res,
+                                    last_hz: hz,
+                                    last_res: res,
+                                },
+                                curves: eff.param_curves.clone(),
+                            });
+                        }
                     }
                 }
                 FmodDspEffectKind::LowpassSimple { cutoff_hz } => {
                     let hz = sanitize_f32(cutoff_hz, 5000.0);
-                    if hz < (sr * 0.45).min(20_500.0) {
-                        let c = f64::from(hz.clamp(20.0, sr * 0.45));
-                        let alpha = (-( -TAU * c / sr64).exp_m1()) as f32;
-                        self.stages.push(DspStage::OnePoleLp {
-                            alpha: alpha.clamp(1e-6, 1.0),
-                            state: 0.0,
-                        });
+                    let active_static = hz < (sr * 0.45).min(20_500.0);
+                    if active_static || has_autom {
+                        let alpha = if active_static {
+                            let c = f64::from(hz.clamp(20.0, sr * 0.45));
+                            ((-(-TAU * c / sr64).exp_m1()) as f32).clamp(1e-6, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let stage_idx = self.stages.len();
+                        self.stages.push(DspStage::OnePoleLp { alpha, state: 0.0 });
+                        if has_autom {
+                            self.automations.push(CompiledStageAutomation {
+                                stage_idx,
+                                kind: StageAutomKind::LowpassSimple {
+                                    base_hz: hz,
+                                    last_hz: hz,
+                                },
+                                curves: eff.param_curves.clone(),
+                            });
+                        }
                     }
                 }
                 FmodDspEffectKind::HighpassSimple { cutoff_hz } => {
                     let hz = sanitize_f32(cutoff_hz, 20.0);
-                    if hz > 25.0 {
-                        let c = f64::from(hz.clamp(20.0, sr * 0.45));
-                        let rc = 1.0 / (TAU * c);
-                        let dt = 1.0 / sr64;
-                        let alpha = (rc / (rc + dt)) as f32;
+                    let active_static = hz > 25.0;
+                    if active_static || has_autom {
+                        let alpha = if active_static {
+                            let c = f64::from(hz.clamp(20.0, sr * 0.45));
+                            let rc = 1.0 / (TAU * c);
+                            let dt = 1.0 / sr64;
+                            ((rc / (rc + dt)) as f32).clamp(0.01, 0.99999)
+                        } else {
+                            0.99999
+                        };
+                        let stage_idx = self.stages.len();
                         self.stages.push(DspStage::OnePoleHp {
-                            alpha: alpha.clamp(0.01, 0.99999),
+                            alpha,
                             prev_x: 0.0,
                             state: 0.0,
                         });
+                        if has_autom {
+                            self.automations.push(CompiledStageAutomation {
+                                stage_idx,
+                                kind: StageAutomKind::HighpassSimple {
+                                    base_hz: hz,
+                                    last_hz: hz,
+                                },
+                                curves: eff.param_curves.clone(),
+                            });
+                        }
                     }
                 }
                 FmodDspEffectKind::ThreeEq {
@@ -937,18 +1555,27 @@ impl BusDspChain {
                     let lo = sanitize_f32(low_gain_db, 0.0).clamp(-80.0, 10.0);
                     let mid = sanitize_f32(mid_gain_db, 0.0).clamp(-80.0, 10.0);
                     let hi = sanitize_f32(high_gain_db, 0.0).clamp(-80.0, 10.0);
-                    if lo.abs() > 0.05 || mid.abs() > 0.05 || hi.abs() > 0.05 {
+                    if lo.abs() > 0.05 || mid.abs() > 0.05 || hi.abs() > 0.05 || has_autom {
+                        let lo_hz = sanitize_f32(low_crossover_hz, 400.0);
+                        let hi_hz = sanitize_f32(high_crossover_hz, 4000.0);
+                        let stage_idx = self.stages.len();
                         self.stages.push(DspStage::ThreeEq(Box::new(
-                            ThreeEqCrossover::new(
-                                sr,
-                                lo,
-                                mid,
-                                hi,
-                                low_crossover_hz,
-                                high_crossover_hz,
-                                slope,
-                            ),
+                            ThreeEqCrossover::new(sr, lo, mid, hi, lo_hz, hi_hz, slope),
                         )));
+                        if has_autom {
+                            self.automations.push(CompiledStageAutomation {
+                                stage_idx,
+                                kind: StageAutomKind::ThreeEq {
+                                    base_lo_db: lo,
+                                    base_mid_db: mid,
+                                    base_hi_db: hi,
+                                    base_lo_hz: lo_hz,
+                                    base_hi_hz: hi_hz,
+                                    last_vals: [lo, mid, hi, lo_hz, hi_hz],
+                                },
+                                curves: eff.param_curves.clone(),
+                            });
+                        }
                     }
                 }
                 FmodDspEffectKind::ParamEq {
@@ -956,22 +1583,48 @@ impl BusDspChain {
                     bandwidth_oct,
                     gain_db,
                 } => {
+                    let hz = sanitize_f32(center_hz, 8000.0);
+                    let bw = sanitize_f32(bandwidth_oct, 1.0);
                     let g = sanitize_f32(gain_db, 0.0);
-                    if g.abs() > 0.05 {
-                        self.stages.push(DspStage::Biquad(Biquad::peaking_eq(
-                            sr,
-                            center_hz,
-                            bandwidth_oct,
-                            g,
-                        )));
+                    let active_static = g.abs() > 0.05;
+                    if active_static || has_autom {
+                        let bq = if active_static {
+                            Biquad::peaking_eq(sr, hz, bw, g)
+                        } else {
+                            Biquad::identity()
+                        };
+                        let stage_idx = self.stages.len();
+                        self.stages.push(DspStage::Biquad(bq));
+                        if has_autom {
+                            self.automations.push(CompiledStageAutomation {
+                                stage_idx,
+                                kind: StageAutomKind::ParamEq {
+                                    base_hz: hz,
+                                    base_bw: bw,
+                                    base_db: g,
+                                    last_vals: [hz, bw, g],
+                                },
+                                curves: eff.param_curves.clone(),
+                            });
+                        }
                     }
                 }
                 FmodDspEffectKind::Fader { gain_db } => {
                     let g = sanitize_f32(gain_db, 0.0).clamp(-80.0, 12.0);
-                    if g <= -79.5 {
-                        self.stages.push(DspStage::Gain(0.0));
-                    } else if g.abs() > 0.05 {
-                        self.stages.push(DspStage::Gain(db_to_lin(g)));
+                    if g <= -79.5 || g.abs() > 0.05 || has_autom {
+                        let lin = if g <= -79.5 { 0.0 } else { db_to_lin(g) };
+                        let stage_idx = self.stages.len();
+                        self.stages.push(DspStage::Gain(lin));
+                        if has_autom {
+                            self.automations.push(CompiledStageAutomation {
+                                stage_idx,
+                                kind: StageAutomKind::Fader {
+                                    base_db: g,
+                                    last_db: g,
+                                },
+                                curves: eff.param_curves.clone(),
+                            });
+                        }
                     }
                 }
                 FmodDspEffectKind::Distortion { level } => {
@@ -1055,6 +1708,8 @@ impl BusDspChain {
                     early_delay_ms,
                     late_delay_ms,
                     hf_decay_pct,
+                    low_shelf_freq_hz,
+                    low_shelf_gain_db,
                     high_cut_hz,
                     early_late_mix_pct,
                     wet_db,
@@ -1063,18 +1718,37 @@ impl BusDspChain {
                 } => {
                     let wet_clamped = sanitize_f32(wet_db, -6.0).clamp(-80.0, 20.0);
                     let dry_clamped = sanitize_f32(dry_db, 0.0).clamp(-80.0, 20.0);
-                    if wet_clamped > -79.5 {
-                        self.stages.push(DspStage::Reverb(SimpleReverb::new(
+                    let ls_db = sanitize_f32(low_shelf_gain_db, 0.0).clamp(-36.0, 12.0);
+                    let hc_hz = sanitize_f32(high_cut_hz, 8000.0).clamp(200.0, 20_000.0);
+                    if wet_clamped > -79.5 || has_autom {
+                        let stage_idx = self.stages.len();
+                        self.stages.push(DspStage::Reverb(Box::new(SimpleReverb::new(
                             sr,
                             decay_ms,
                             early_delay_ms,
                             late_delay_ms,
                             hf_decay_pct,
-                            high_cut_hz,
+                            low_shelf_freq_hz,
+                            ls_db,
+                            hc_hz,
                             early_late_mix_pct,
                             wet_clamped,
                             dry_clamped,
-                        )));
+                        ))));
+                        if has_autom {
+                            self.automations.push(CompiledStageAutomation {
+                                stage_idx,
+                                kind: StageAutomKind::SfxReverb {
+                                    base_ls_db: ls_db,
+                                    base_hc_hz: hc_hz,
+                                    base_wet_db: wet_clamped,
+                                    last_ls_db: ls_db,
+                                    last_hc_hz: hc_hz,
+                                    last_wet_db: wet_clamped,
+                                },
+                                curves: eff.param_curves.clone(),
+                            });
+                        }
                     } else if dry_clamped <= -79.5 {
                         self.stages.push(DspStage::Gain(0.0));
                     } else if dry_clamped.abs() > 0.05 {

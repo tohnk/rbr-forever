@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use rbr_formats::ini::{AudioAmpSounds, AudioIniConfig};
+use rbr_formats::ini::{AudioAmpSounds, AudioIniConfig, IngameSoundDef, IngameSoundDefs};
 use rbr_physics::SurfaceType;
 
 use crate::decoder::{AudioClip, StereoAudioClip, blackman_sinc_weight};
@@ -20,19 +20,197 @@ pub const MAX_CODRIVER_QUEUE: usize = 32;
 pub const MAX_CODRIVER_PREVIEW_QUEUE: usize = 16;
 pub const MAX_RETIRED_CLIPS: usize = 256;
 
-/// Priority tier for sequential stage co-driver speech (`codriver_queue`), preventing mechanical
-/// damage callouts from stomping active or queued corner pacenotes (`RBR!0x004dd4d0`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Priority tier for sequential stage co-driver speech (`codriver_queue`), matching
+/// `RBR!0x004dd4d0` (`SpInsert`): higher-priority items (`Damage`, `Incident`) insert ahead of
+/// queued `PaceNote` phrases while preserving FIFO order within each priority tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[repr(u8)]
 pub enum SpeechPriority {
-    /// Standard corner pacenotes (`PaceNoteAudio`): never stomped by damage callouts.
+    /// Standard corner pacenotes (`PaceNoteAudio`).
     #[default]
     PaceNote = 0,
-    /// Mechanical damage warnings (`Audio/Speech/Broken/<Loc>/*.ogg`): queued behind pacenotes
-    /// and evicted first if the queue fills.
+    /// Mechanical damage warnings (`Audio/Speech/Broken/<Loc>/*.ogg`): inserts ahead of queued
+    /// `PaceNote` phrases (`RBR!0x004dd4d0`).
     Damage = 1,
     /// Safety / rally incident callouts (`snd_chopper.wav`, `sendheli.ogg`, `w_way*.ogg`).
     Incident = 2,
+}
+
+/// 3D distance rolloff envelope selector for stage one-shot voices (`Audio/Ingame.ini`
+/// `[SOUNDDEF::*]` + retail `RBR!0x004d5c7f` siren `1..30 m`). Zero RT allocations (`Copy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum DistanceBus {
+    /// No 3D distance attenuation (UI SFX, countdown chimes, split/finish chimes, crowd cheer).
+    #[default]
+    None = 0,
+    /// `[SOUNDDEF::EXHAUSTPOP]` (`20..50 m`) — legacy bangs/pops when FMOD backfire absent.
+    ExhaustPop = 1,
+    /// `[SOUNDDEF::TRANSMISSION]` (`5..20 m`) — legacy dogring/gear change clicks.
+    Transmission = 2,
+    /// `[SOUNDDEF::BLOWOFFVALVE]` (`10..50 m`) — legacy BOV when FMOD blowoff absent.
+    BlowOffValve = 3,
+    /// `[SOUNDDEF::RANGED]` (`3..100 m`) — graded chassis impact & suspension thump.
+    ImpactRanged = 4,
+    /// `[SOUNDDEF::HARDHIT]` (`3..50 m`) — hard wall impact fallback.
+    ImpactHard = 5,
+    /// `[SOUNDDEF::SOFTMETAL]` (`10..30 m`) — bodywork panel detach.
+    ImpactSoftMetal = 6,
+    /// `[SOUNDDEF::BRANCH]` (`10..30 m`) — wood fence / branch impact.
+    ImpactBranch = 7,
+    /// `[SOUNDDEF::MEDIUMHIT]` (`10..30 m`) — soft bank/bush impact.
+    ImpactSoft = 8,
+    /// `[SOUNDDEF::TIRE]` (`10..40 m`) — water splash.
+    Tire = 9,
+    /// Retail `RBR!0x004d5c7f` spectator airhorn/siren (`1..30 m`).
+    Siren = 10,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DistanceEnvelope {
+    min_distance: f32,
+    max_distance: f32,
+    outside_volume: f32,
+}
+
+impl DistanceEnvelope {
+    const fn new(min_distance: f32, max_distance: f32, outside_volume: f32) -> Self {
+        Self {
+            min_distance,
+            max_distance,
+            outside_volume,
+        }
+    }
+
+    fn from_def(def: &IngameSoundDef) -> Self {
+        let min_d = sanitize_f32(def.min_distance, 10.0).max(0.1);
+        let max_d = sanitize_f32(def.max_distance, 50.0).max(min_d + 0.1);
+        Self {
+            min_distance: min_d,
+            max_distance: max_d,
+            outside_volume: sanitize_f32(def.outside_volume, 0.0).clamp(0.0, 1.0),
+        }
+    }
+
+    #[inline]
+    fn eval(self, dist_m: f32, interior_view: bool) -> f32 {
+        if interior_view {
+            return 1.0;
+        }
+        let d = sanitize_f32(dist_m, 0.0).max(0.0);
+        if d <= self.min_distance {
+            1.0
+        } else if d >= self.max_distance {
+            self.outside_volume
+        } else {
+            // Smooth DirectSound3D-style inverse-distance rolloff normalized to `[outside_volume, 1.0]`.
+            let inv = self.min_distance / d;
+            let inv_max = self.min_distance / self.max_distance;
+            let t = ((inv - inv_max) / (1.0 - inv_max).max(1e-6)).clamp(0.0, 1.0);
+            self.outside_volume + (1.0 - self.outside_volume) * t
+        }
+    }
+}
+
+/// Fixed-layout `Copy` mirror of `Audio/Ingame.ini` `[SOUNDDEF::*]` + retail heli/siren envelopes
+/// for O(1), zero-allocation RT 3D distance attenuation (`RBR!0x004d4a70`, `0x004d5ac2`, `0x004d5c7f`).
+#[derive(Debug, Clone, Copy)]
+struct IngameDistanceEnvelopes {
+    exhaust: DistanceEnvelope,
+    exhaust_pop: DistanceEnvelope,
+    transmission: DistanceEnvelope,
+    tire: DistanceEnvelope,
+    turbo: DistanceEnvelope,
+    blow_off_valve: DistanceEnvelope,
+    gravel: DistanceEnvelope,
+    impact_ranged: DistanceEnvelope,
+    impact_hard: DistanceEnvelope,
+    impact_soft_metal: DistanceEnvelope,
+    impact_branch: DistanceEnvelope,
+    impact_soft: DistanceEnvelope,
+    siren: DistanceEnvelope,
+    helicopter: DistanceEnvelope,
+}
+
+impl Default for IngameDistanceEnvelopes {
+    fn default() -> Self {
+        Self {
+            exhaust: DistanceEnvelope::new(40.0, 100.0, 0.0),
+            exhaust_pop: DistanceEnvelope::new(20.0, 50.0, 0.0),
+            transmission: DistanceEnvelope::new(5.0, 20.0, 0.0),
+            tire: DistanceEnvelope::new(10.0, 40.0, 0.0),
+            turbo: DistanceEnvelope::new(10.0, 50.0, 0.0),
+            blow_off_valve: DistanceEnvelope::new(10.0, 50.0, 0.0),
+            gravel: DistanceEnvelope::new(3.0, 10.0, 0.0),
+            impact_ranged: DistanceEnvelope::new(3.0, 100.0, 0.0),
+            impact_hard: DistanceEnvelope::new(3.0, 50.0, 0.0),
+            impact_soft_metal: DistanceEnvelope::new(10.0, 30.0, 0.0),
+            impact_branch: DistanceEnvelope::new(10.0, 30.0, 0.0),
+            impact_soft: DistanceEnvelope::new(10.0, 30.0, 0.0),
+            siren: DistanceEnvelope::new(1.0, 30.0, 0.0),
+            helicopter: DistanceEnvelope::new(50.0, 100.0, 0.0),
+        }
+    }
+}
+
+impl IngameDistanceEnvelopes {
+    fn from_ini(defs: &IngameSoundDefs) -> Self {
+        let mut out = Self::default();
+        if let Some(d) = defs.get("EXHAUST") {
+            out.exhaust = DistanceEnvelope::from_def(d);
+        }
+        if let Some(d) = defs.get("EXHAUSTPOP") {
+            out.exhaust_pop = DistanceEnvelope::from_def(d);
+        }
+        if let Some(d) = defs.get("TRANSMISSION") {
+            out.transmission = DistanceEnvelope::from_def(d);
+        }
+        if let Some(d) = defs.get("TIRE") {
+            out.tire = DistanceEnvelope::from_def(d);
+        }
+        if let Some(d) = defs.get("TURBO") {
+            out.turbo = DistanceEnvelope::from_def(d);
+        }
+        if let Some(d) = defs.get("BLOWOFFVALVE") {
+            out.blow_off_valve = DistanceEnvelope::from_def(d);
+        }
+        if let Some(d) = defs.get("GRAVEL") {
+            out.gravel = DistanceEnvelope::from_def(d);
+        }
+        if let Some(d) = defs.get("RANGED") {
+            out.impact_ranged = DistanceEnvelope::from_def(d);
+        }
+        if let Some(d) = defs.get("HARDHIT") {
+            out.impact_hard = DistanceEnvelope::from_def(d);
+        }
+        if let Some(d) = defs.get("SOFTMETAL") {
+            out.impact_soft_metal = DistanceEnvelope::from_def(d);
+        }
+        if let Some(d) = defs.get("BRANCH") {
+            out.impact_branch = DistanceEnvelope::from_def(d);
+        }
+        if let Some(d) = defs.get("MEDIUMHIT") {
+            out.impact_soft = DistanceEnvelope::from_def(d);
+        }
+        out
+    }
+
+    #[inline]
+    fn eval_bus(&self, bus: DistanceBus, dist_m: f32, interior_view: bool) -> f32 {
+        match bus {
+            DistanceBus::None => 1.0,
+            DistanceBus::ExhaustPop => self.exhaust_pop.eval(dist_m, interior_view),
+            DistanceBus::Transmission => self.transmission.eval(dist_m, interior_view),
+            DistanceBus::BlowOffValve => self.blow_off_valve.eval(dist_m, interior_view),
+            DistanceBus::ImpactRanged => self.impact_ranged.eval(dist_m, interior_view),
+            DistanceBus::ImpactHard => self.impact_hard.eval(dist_m, interior_view),
+            DistanceBus::ImpactSoftMetal => self.impact_soft_metal.eval(dist_m, interior_view),
+            DistanceBus::ImpactBranch => self.impact_branch.eval(dist_m, interior_view),
+            DistanceBus::ImpactSoft => self.impact_soft.eval(dist_m, interior_view),
+            DistanceBus::Tire => self.tire.eval(dist_m, interior_view),
+            DistanceBus::Siren => self.siren.eval(dist_m, interior_view),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -92,7 +270,8 @@ pub struct AudioVehicleParams {
     pub gear_idx: i32,
     /// Listener distance from car origin (meters; drives 3D `Distance` parameter curves).
     pub camera_distance_m: f32,
-    /// Listener angle relative to car forward axis (`0..=180` deg; drives `Event Cone Angle` mic blend).
+    /// Listener angle relative to car rear/exhaust axis (`0` = behind exhaust, `180` = ahead of
+    /// nose; drives FMOD `Event Cone Angle` curves per `NGP.dll!0x100b435b`).
     pub camera_cone_deg: f32,
     /// Aggregate tyre slip intensity `0.0..=1.0` across grounded wheels.
     pub tyre_slip: f32,
@@ -177,7 +356,7 @@ impl Default for AudioVehicleParams {
             wheel_speed_kmh: 0.0,
             gear_idx: 1,
             camera_distance_m: 4.5,
-            camera_cone_deg: 165.0,
+            camera_cone_deg: 15.0,
             tyre_slip: 0.0,
             grounded_ratio: 1.0,
             scrape_intensity: 0.0,
@@ -565,6 +744,8 @@ struct OneShotVoice {
     /// When true, exterior-origin stage sound receives retail's 1000 Hz interior LP filter inside
     /// cockpit views (`RBR!0x004dde60`).
     exterior_origin: bool,
+    /// 3D distance rolloff bus (`Audio/Ingame.ini` `[SOUNDDEF::*]`).
+    distance_bus: DistanceBus,
 }
 
 impl OneShotVoice {
@@ -799,6 +980,7 @@ pub struct MixerState {
     interior_lp_l: RetailInteriorLp,
     interior_lp_r: RetailInteriorLp,
     amp_sounds: AudioAmpSounds,
+    distance_envelopes: IngameDistanceEnvelopes,
     gravel_ping_countdown: i32,
     gravel_rng: u32,
     wall_refl_buf: Vec<f32>,
@@ -906,6 +1088,7 @@ impl MixerState {
             interior_lp_l: RetailInteriorLp::new(sr, 1000.0),
             interior_lp_r: RetailInteriorLp::new(sr, 1000.0),
             amp_sounds: AudioAmpSounds::unity(),
+            distance_envelopes: IngameDistanceEnvelopes::default(),
             gravel_ping_countdown: 2400,
             gravel_rng: 0xA341_316C,
             wall_refl_buf: vec![0.0; refl_len],
@@ -983,6 +1166,14 @@ impl MixerState {
             cfg.eq_noload[idx],
             cfg.eq_fullload[idx],
         );
+        self
+    }
+
+    /// Applies parsed `Audio/Ingame.ini` `[SOUNDDEF::*]` 3D distance attenuation envelopes
+    /// (`RBR!0x004d4a70`) to non-FMOD stage buses with zero RT allocations.
+    #[must_use]
+    pub fn with_ingame_sound_defs(mut self, defs: &IngameSoundDefs) -> Self {
+        self.distance_envelopes = IngameDistanceEnvelopes::from_ini(defs);
         self
     }
 
@@ -1159,6 +1350,22 @@ impl MixerState {
         bus: VoiceBus,
         exterior_origin: bool,
     ) -> Result<(), Arc<AudioClip>> {
+        self.try_play_one_shot_full(clip, gain, pitch, pan, bus, exterior_origin, DistanceBus::None)
+    }
+
+    /// Full one-shot admission with explicit interior-LP origin flag and `Audio/Ingame.ini` 3D
+    /// distance attenuation bus (`RBR!0x004d4a70`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_play_one_shot_full(
+        &mut self,
+        clip: Arc<AudioClip>,
+        gain: f32,
+        pitch: f32,
+        pan: f32,
+        bus: VoiceBus,
+        exterior_origin: bool,
+        distance_bus: DistanceBus,
+    ) -> Result<(), Arc<AudioClip>> {
         if clip.sample_rate == 0
             || clip.samples.is_empty()
             || !gain.is_finite()
@@ -1193,6 +1400,11 @@ impl MixerState {
             pan: sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
             bus,
             exterior_origin: exterior_origin && bus == VoiceBus::Stage,
+            distance_bus: if bus == VoiceBus::Stage {
+                distance_bus
+            } else {
+                DistanceBus::None
+            },
         });
         Ok(())
     }
@@ -1214,15 +1426,28 @@ impl MixerState {
         self.try_enqueue_speech_clip(clip, SpeechPriority::PaceNote, 0.92)
     }
 
-    /// Priority-aware sequential speech enqueue (`PaceNote`, `Damage`, `Incident`):
-    /// - Never interrupts an already-speaking clip (`active_codriver`).
-    /// - `Damage` queues behind active/queued `PaceNote` phrases and is dropped/evicted first if full.
-    /// - `PaceNote` evicts the oldest queued `Damage` clip (retiring it off-thread) if full.
+    /// Priority-aware sequential speech enqueue (`PaceNote`, `Damage`, `Incident`), matching
+    /// `RBR!0x004dd4d0` (`SpInsert`):
+    /// - Higher priority (`Incident`, `Damage`) inserts ahead of queued lower-priority `PaceNote`s
+    ///   while preserving FIFO order among equal-priority items (zero RT heap allocations).
+    /// - When full, higher-priority items evict the oldest lowest-priority queued clip.
     pub fn try_enqueue_speech_clip(
         &mut self,
         clip: Arc<AudioClip>,
         priority: SpeechPriority,
         gain: f32,
+    ) -> Result<(), Arc<AudioClip>> {
+        self.try_enqueue_speech_clip_with_purge(clip, priority, gain, false)
+    }
+
+    /// Priority-aware speech enqueue with optional immediate queue + active-speech purge
+    /// (`RBR!0x004b7d22..0x004b7d43` `CRallyIncidentSnd` for `SpectatorChopper`).
+    pub fn try_enqueue_speech_clip_with_purge(
+        &mut self,
+        clip: Arc<AudioClip>,
+        priority: SpeechPriority,
+        gain: f32,
+        purge_queue: bool,
     ) -> Result<(), Arc<AudioClip>> {
         if clip.sample_rate == 0 || clip.samples.is_empty() || !gain.is_finite() || gain <= 0.0 {
             if self.has_retirement_headroom() {
@@ -1234,12 +1459,15 @@ impl MixerState {
         if !self.has_retirement_headroom() {
             return Err(clip);
         }
+        if purge_queue {
+            self.clear_codriver_queue();
+        }
         if self.codriver_queue.len() >= MAX_CODRIVER_QUEUE {
-            if priority != SpeechPriority::Damage
-                && let Some(pos) = self
-                    .codriver_queue
-                    .iter()
-                    .position(|q| q.priority == SpeechPriority::Damage)
+            // Prefer evicting the oldest lower-priority queued clip (e.g. PaceNote for Damage/Incident).
+            if let Some(pos) = self
+                .codriver_queue
+                .iter()
+                .position(|q| q.priority < priority)
                 && let Some(evicted) = self.codriver_queue.remove(pos)
             {
                 self.retire_clip(evicted.clip);
@@ -1248,16 +1476,26 @@ impl MixerState {
                 return Ok(());
             }
         }
-        self.codriver_queue.push_back(QueuedSpeechClip {
-            clip,
-            priority,
-            gain: gain.clamp(0.0, 2.0),
-        });
+        // Retail `RBR!0x004dd4d0`: insert ahead of the first lower-priority item (FIFO within tier).
+        let insert_idx = self
+            .codriver_queue
+            .iter()
+            .position(|q| q.priority < priority)
+            .unwrap_or(self.codriver_queue.len());
+        self.codriver_queue.insert(
+            insert_idx,
+            QueuedSpeechClip {
+                clip,
+                priority,
+                gain: gain.clamp(0.0, 2.0),
+            },
+        );
         Ok(())
     }
 
-    /// Plays a heavy-impact vocal reaction (`ugh.wav`/`ughhard.wav`) on its dedicated 1-slot voice
-    /// when `interior_view == true`, overlaying cleanly without clearing or stomping `codriver_queue`.
+    /// Plays a heavy-impact vocal reaction (`ugh.wav`/`ughhard.wav`) when `interior_view == true`,
+    /// purging active co-driver speech & queued stale pacenotes (`RBR!0x004b29d7..0x004b2a17`:
+    /// `0x4dd600` + `vfn+0x10`) and retiring purged clips off-thread (zero RT frees).
     pub fn try_play_impact_reaction(
         &mut self,
         clip: Arc<AudioClip>,
@@ -1278,6 +1516,8 @@ impl MixerState {
         if !self.has_retirement_headroom() {
             return Err(clip);
         }
+        // Retail `CCollisionSnd` (`0x004b29fd`): clear speech queue & stop current phrase on heavy hit.
+        self.clear_codriver_queue();
         if let Some(prev) = self.impact_reaction_voice.take() {
             self.retire_clip(prev.clip);
         }
@@ -1289,6 +1529,7 @@ impl MixerState {
             pan: 0.0,
             bus: VoiceBus::Stage,
             exterior_origin: false,
+            distance_bus: DistanceBus::None,
         });
         Ok(())
     }
@@ -1464,14 +1705,15 @@ impl MixerState {
         let alpha_gate = (1.0 - (-1.0 / (0.030 * f64::from(sr))).exp()) as f32;
         let alpha_duck = (1.0 - (-1.0 / (0.045 * f64::from(sr))).exp()) as f32;
         let alpha_music = (1.0 - (-1.0 / (0.140 * f64::from(sr))).exp()) as f32;
-        // Retail `RBR!0x004acba4`: 500 Hz reflection LP inside cabin; outside scales linearly
-        // with listener distance `(1 - min(dist, 100)*0.01) * 7000 Hz`, clamped >= 500 Hz.
+        // Retail `RBR!0x004b12c3..0x004b12e6`: 750.0 Hz (`0x443b8000`) reflection LP inside cabin;
+        // outside computes `min(max((L + R) * 31.25, 100.0), min(16_000.0 / d.max(1.0), 2_000.0))`.
         let refl_lp_hz = if p.interior_view {
-            500.0
-        } else if !p.has_dls_refl_distances {
-            2800.0
+            750.0
         } else {
-            ((1.0 - (p.camera_distance_m / 100.0).clamp(0.0, 1.0)) * 7000.0).clamp(500.0, 7000.0)
+            let dist_cap = (16_000.0 / p.camera_distance_m.max(1.0)).min(2_000.0);
+            ((p.refl_dist_l_m + p.refl_dist_r_m) * 31.25)
+                .max(100.0)
+                .min(dist_cap)
         };
         let alpha_refl_lp =
             (1.0 - (-std::f64::consts::TAU * f64::from(refl_lp_hz) / f64::from(sr)).exp()) as f32;
@@ -1480,17 +1722,32 @@ impl MixerState {
         self.interior_lp_r.prepare(sr, 1000.0);
 
         let amp = self.amp_sounds;
+        let dist_m = p.camera_distance_m;
+        let exhaust_atten = self.distance_envelopes.exhaust.eval(dist_m, p.interior_view);
+        let turbo_atten = self.distance_envelopes.turbo.eval(dist_m, p.interior_view);
+        let trans_atten = self.distance_envelopes.transmission.eval(dist_m, p.interior_view);
+        let tire_atten = self.distance_envelopes.tire.eval(dist_m, p.interior_view);
+        let gravel_atten = if !p.interior_view && dist_m > 20.0 {
+            // Retail `RBR!0x004d736e`: hard 20 m gravel debris cutoff outside the cabin.
+            0.0
+        } else {
+            self.distance_envelopes.gravel.eval(dist_m, p.interior_view)
+        };
+        let scrape_atten = self.distance_envelopes.impact_ranged.eval(dist_m, p.interior_view);
+        let heli_atten = self.distance_envelopes.helicopter.eval(dist_m, p.interior_view);
+
         // FMOD `event:/wind` only renders in cockpit (`int_mix > 1e-4`), so exterior Chase/Bonnet/
         // Bumper views keep stock `Audio/Ambient/wind.wav` active even when an FMOD bank owns wind.
         let fmod_owns_wind = self.engine.has_fmod_wind() && p.interior_view && !p.tv_cam_active;
         let target_water =
             ((p.water_depth * 0.90).max(p.road_wetness * 0.55) * (p.speed_mps / 14.0).clamp(0.0, 1.0))
-                .clamp(0.0, 0.85);
-        let target_scrape = p.scrape_intensity * 0.55 * amp.impacts;
+                .clamp(0.0, 0.85)
+                * tire_atten;
+        let target_scrape = p.scrape_intensity * 0.55 * amp.impacts * scrape_atten;
         let target_grind = if p.vehicle_paused {
             0.0
         } else {
-            sanitize_f32(p.gear_grind_intensity, 0.0).clamp(0.0, 1.0) * 0.65
+            sanitize_f32(p.gear_grind_intensity, 0.0).clamp(0.0, 1.0) * 0.65 * trans_atten
         };
         let target_grind_pitch = {
             let gp = sanitize_f32(p.gear_grind_pitch, 1.0);
@@ -1510,22 +1767,29 @@ impl MixerState {
         let target_heli = if p.vehicle_paused {
             0.0
         } else {
-            p.heli_level * 0.90 * amp.helicopter
+            p.heli_level * 0.90 * amp.helicopter * heli_atten
         };
         let target_service_bg = if p.music_mode == MusicMode::ServicePark {
             p.service_ambience_level * 0.30 * amp.servicepark_bg
         } else {
             0.0
         };
+        // Retail `RBR!0x004b1344..0x004b1434`: interior reflection gain ramps 128..256 (0.5..1.0)
+        // over `0..4500 RPM` (`0x1194`).
+        let interior_rpm_ramp = if p.interior_view {
+            0.5 + 0.5 * (p.engine_rpm / 4500.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let target_refl_l = if p.vehicle_paused {
             0.0
         } else {
-            p.wall_reflection_l * 0.34 * amp.environmental_reflections
+            p.wall_reflection_l * 0.34 * amp.environmental_reflections * interior_rpm_ramp
         };
         let target_refl_r = if p.vehicle_paused {
             0.0
         } else {
-            p.wall_reflection_r * 0.34 * amp.environmental_reflections
+            p.wall_reflection_r * 0.34 * amp.environmental_reflections * interior_rpm_ramp
         };
         let target_doppler = p.doppler_ratio;
         let target_pan = p.source_pan;
@@ -1544,14 +1808,15 @@ impl MixerState {
             }
         }
         let refl_len = self.wall_refl_buf.len();
-        // Retail `RBR!0x004acba4`: delay = (dist_m / 340.0) * sr; cockpit pins left reflection to 1.6 m.
-        let eff_dist_l = if p.interior_view && p.has_dls_refl_distances {
-            1.6
+        // Retail `RBR!0x004b12c3` / `0x004acba4`: delay = (dist_m / 340.0) * sr; cockpit pins
+        // left & right cabin reflection taps to `1.6 m / 1.4 m`.
+        let (eff_dist_l, eff_dist_r) = if p.interior_view {
+            (1.6, 1.4)
         } else {
-            p.refl_dist_l_m
+            (p.refl_dist_l_m, p.refl_dist_r_m)
         };
         let tap_l = (((eff_dist_l / 340.0) * sr).round() as usize).clamp(1, refl_len - 1);
-        let tap_r = (((p.refl_dist_r_m / 340.0) * sr).round() as usize).clamp(1, refl_len - 1);
+        let tap_r = (((eff_dist_r / 340.0) * sr).round() as usize).clamp(1, refl_len - 1);
         if !self.wall_refl_taps_init {
             self.wall_refl_tap_l_cur = tap_l;
             self.wall_refl_tap_l_prev = tap_l;
@@ -1587,14 +1852,20 @@ impl MixerState {
             };
             wheel_speed_mps[wi] = spd;
             let s_idx = surf.idx();
-            let roll_mag = (spd / 22.0).clamp(0.0, 1.0) * grounded * 0.085;
-            let skid_mag = slip * grounded * 0.105;
+            let roll_mag = (spd / 22.0).clamp(0.0, 1.0) * grounded * 0.085 * tire_atten;
+            let skid_mag = slip * grounded * 0.105 * tire_atten;
             wheel_roll_targets[wi][s_idx] = roll_mag;
             wheel_skid_targets[wi][s_idx] = skid_mag;
-            let rough_scale = match surf {
-                SurfaceAudioClass::Gravel => 0.075,
-                SurfaceAudioClass::Snow => 0.045,
-                SurfaceAudioClass::Tarmac => 0.022,
+            // Retail `RBR!0x004d6760..0x004d684b`: `CAR::RUMBLE` is strictly interior-only and
+            // silenced on tarmac (`bInsideCar != 0 && surf != Tarmac`).
+            let rough_scale = if !p.interior_view {
+                0.0
+            } else {
+                match surf {
+                    SurfaceAudioClass::Gravel => 0.075,
+                    SurfaceAudioClass::Snow => 0.045,
+                    SurfaceAudioClass::Tarmac => 0.0,
+                }
             };
             wheel_rumble_targets[wi] = (spd / 26.0).clamp(0.0, 1.0) * grounded * rough_scale;
         }
@@ -1652,9 +1923,14 @@ impl MixerState {
             let (eng_l, eng_r) = if self.smooth_vehicle_gate > 1e-4 {
                 // `FmodBankSynth::next_stereo_sample` renders continuous events AND stereo/DSP/view-aware
                 // discrete gear/backfire/blowoff runtimes with zero RT heap allocs or Arc refcount drops.
-                let (el, er) = self
-                    .engine
-                    .next_stereo_sample_full(&engine_params, sr, self.smooth_doppler);
+                let (el, er) = self.engine.next_stereo_sample_attenuated(
+                    &engine_params,
+                    sr,
+                    self.smooth_doppler,
+                    exhaust_atten,
+                    turbo_atten,
+                    trans_atten,
+                );
                 let (pl, pr) = pan_gains(self.smooth_source_pan);
                 // Blend native stereo image with constant-power listener lateral pan (unity at center).
                 let center_norm = std::f32::consts::SQRT_2 * 0.62;
@@ -1668,7 +1944,10 @@ impl MixerState {
             let mut stage_l = eng_l;
             let mut stage_r = eng_r;
 
-            // 2. Per-wheel road rolling, tyre skid, and CAR::RUMBLE (`RBR!0x004d69a0`).
+            // 2. Per-wheel road rolling, tyre skid (`RBR!0x004d7ea0` -> `1000 Hz` cabin LP inside),
+            //    and cabin-only off-road `CAR::RUMBLE` (`RBR!0x004d6760`).
+            let mut ext_sfx_l = 0.0f32;
+            let mut ext_sfx_r = 0.0f32;
             if self.smooth_vehicle_gate > 1e-4 {
                 for wi in 0..4 {
                     let wb = &mut self.wheel_banks[wi];
@@ -1676,7 +1955,7 @@ impl MixerState {
                         * self.smooth_doppler;
                     let skid_pitch = (0.85 + (wheel_speed_mps[wi] / 45.0).clamp(0.0, 0.45))
                         * self.smooth_doppler;
-                    let mut w_mono = 0.0f32;
+                    let mut tyre_mono = 0.0f32;
                     for si in 0..3 {
                         wb.smooth_roll[si] = smooth_finite(
                             wb.smooth_roll[si],
@@ -1693,12 +1972,12 @@ impl MixerState {
                         if wb.smooth_roll[si] > 1e-4
                             && let Some(v) = &mut wb.surface_normal[si]
                         {
-                            w_mono += v.next_sample(sr, roll_pitch) * wb.smooth_roll[si];
+                            tyre_mono += v.next_sample(sr, roll_pitch) * wb.smooth_roll[si];
                         }
                         if wb.smooth_skid[si] > 1e-4
                             && let Some(v) = &mut wb.surface_skid[si]
                         {
-                            w_mono += v.next_sample(sr, skid_pitch) * wb.smooth_skid[si];
+                            tyre_mono += v.next_sample(sr, skid_pitch) * wb.smooth_skid[si];
                         }
                     }
                     wb.smooth_rumble = smooth_finite(
@@ -1707,14 +1986,20 @@ impl MixerState {
                         alpha_fast,
                         0.0,
                     );
-                    if wb.smooth_rumble > 1e-4
+                    let rumble_mono = if wb.smooth_rumble > 1e-4
                         && let Some(r_v) = &mut wb.rumble
                     {
-                        w_mono += r_v.next_sample(sr, roll_pitch) * wb.smooth_rumble;
-                    }
+                        r_v.next_sample(sr, roll_pitch) * wb.smooth_rumble
+                    } else {
+                        0.0
+                    };
                     let (pl, pr) = pan_gains(p.wheel_pans[wi]);
-                    stage_l += w_mono * pl;
-                    stage_r += w_mono * pr;
+                    // Tyre rolling/skid loops route through `1000 Hz` interior LP when inside cabin.
+                    ext_sfx_l += tyre_mono * pl * self.smooth_vehicle_gate;
+                    ext_sfx_r += tyre_mono * pr * self.smooth_vehicle_gate;
+                    // Cabin floorpan rumble stays unmuffled inside cabin.
+                    stage_l += rumble_mono * pl;
+                    stage_r += rumble_mono * pr;
                 }
             }
 
@@ -1774,9 +2059,14 @@ impl MixerState {
             stage_l += env_mono * std::f32::consts::FRAC_1_SQRT_2;
             stage_r += env_mono * std::f32::consts::FRAC_1_SQRT_2;
 
-            // 2c. Stochastic `IMPACT::GRUS` wheelhouse gravel/stone pings (`RBR!0x004d7330`) —
+            // 2c. Stochastic `IMPACT::GRUS` wheelhouse gravel/stone pings (`RBR!0x004d7330`,
+            //     `0x004d736e` 20 m exterior cutoff & `[SOUNDDEF::GRAVEL]` 3..10 m attenuation) —
             //     strictly suppressed when `vehicle_paused` is true!
-            if !p.vehicle_paused && !self.gravel_pings.is_empty() && p.gravel_debris_rate > 0.02 {
+            if !p.vehicle_paused
+                && !self.gravel_pings.is_empty()
+                && p.gravel_debris_rate > 0.02
+                && gravel_atten > 1e-4
+            {
                 self.gravel_ping_countdown -= 1;
                 if self.gravel_ping_countdown <= 0 {
                     let mut x = self.gravel_rng;
@@ -1791,7 +2081,8 @@ impl MixerState {
                     let pitch = 0.88 + u1 * 0.30;
                     let gain = (0.14 + 0.22 * p.gravel_debris_rate)
                         * if p.interior_view { 0.85 } else { 0.65 }
-                        * amp.gravel_particles;
+                        * amp.gravel_particles
+                        * gravel_atten;
                     // Scalar indexed voice pool: 0 Arc clones, 0 retirement slots consumed!
                     let slot = self
                         .gravel_voices
@@ -1863,10 +2154,11 @@ impl MixerState {
                 }
             }
 
-            // 2d. Stereo trackside wall/bank early reflections (`RBR!0x004b1bc0`: "Reflection L"/"R").
+            // 2d. Stereo trackside wall/bank early reflections (`RBR!0x004b11cc..0x004b1434`):
+            //     taps ONLY the engine signal (never tyres, wind, rain, helicopter, crowd, or scrape).
             //     Dual-tap crossfade (`RBR!0x004accc5..0x004acce2`) prevents zipper clicks across
             //     `.dls` spline motion and interior↔exterior switches.
-            let refl_src = 0.5 * (stage_l + stage_r) * self.smooth_vehicle_gate;
+            let refl_src = 0.5 * (eng_l + eng_r) * self.smooth_vehicle_gate;
             self.wall_refl_buf[self.wall_refl_write] = if refl_src.is_finite() { refl_src } else { 0.0 };
             if self.wall_refl_xfade_l >= 1.0 && self.wall_refl_tap_l_cur != tap_l {
                 self.wall_refl_tap_l_prev = self.wall_refl_tap_l_cur;
@@ -1919,10 +2211,8 @@ impl MixerState {
 
             // 3. One-shot SFX separated into Stage bus (paused when `vehicle_paused`) and UI bus (always live),
             //    plus zero-Arc scalar gravel ping and ambient bird voices on the Stage bus.
-            //    Exterior-origin stage sounds pass through retail's 1000 Hz interior LP (`RBR!0x004dde60`)
-            //    when `interior_view == true` (bypassed outside).
-            let mut ext_sfx_l = 0.0f32;
-            let mut ext_sfx_r = 0.0f32;
+            //    Exterior-origin stage sounds (plus tyre loops accumulated above) pass through
+            //    retail's 1000 Hz interior LP (`RBR!0x004dde60`) when `interior_view == true`.
             if !p.vehicle_paused {
                 for slot in &mut self.gravel_voices {
                     let Some(v) = slot.as_mut() else {
@@ -1963,18 +2253,23 @@ impl MixerState {
                 }
                 let pan = self.one_shots[i].pan;
                 let ext_orig = self.one_shots[i].exterior_origin;
+                let dist_bus = self.one_shots[i].distance_bus;
                 if let Some(s) = self.one_shots[i].next_sample(sr) {
                     let (pl, pr) = pan_gains(pan);
+                    let dist_atten = self
+                        .distance_envelopes
+                        .eval_bus(dist_bus, dist_m, p.interior_view);
+                    let s_att = s * dist_atten;
                     let pl = pl * std::f32::consts::SQRT_2;
                     let pr = pr * std::f32::consts::SQRT_2;
                     match bus {
                         VoiceBus::Stage if ext_orig => {
-                            ext_sfx_l += s * pl * self.smooth_vehicle_gate;
-                            ext_sfx_r += s * pr * self.smooth_vehicle_gate;
+                            ext_sfx_l += s_att * pl * self.smooth_vehicle_gate;
+                            ext_sfx_r += s_att * pr * self.smooth_vehicle_gate;
                         }
                         VoiceBus::Stage => {
-                            veh_l += s * pl * self.smooth_vehicle_gate;
-                            veh_r += s * pr * self.smooth_vehicle_gate;
+                            veh_l += s_att * pl * self.smooth_vehicle_gate;
+                            veh_r += s_att * pr * self.smooth_vehicle_gate;
                         }
                         VoiceBus::Ui => {
                             ui_l += s * pl;
@@ -2013,6 +2308,7 @@ impl MixerState {
                             pan: 0.0,
                             bus: VoiceBus::Stage,
                             exterior_origin: false,
+                            distance_bus: DistanceBus::None,
                         });
                     }
                 }
@@ -2052,6 +2348,7 @@ impl MixerState {
                         pan: 0.0,
                         bus: VoiceBus::Ui,
                         exterior_origin: false,
+                        distance_bus: DistanceBus::None,
                     });
                 }
             }

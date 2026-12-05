@@ -171,6 +171,9 @@ pub struct WheelState {
     pub grounded: bool,
     /// Strut compression from full droop (m, `0.0..=max_travel`).
     pub compression: f32,
+    /// Normalized strut travel compression ratio `compression / max_travel` (`0.0..=1.5`,
+    /// triggers `[CAR::SUSPENSION]` bump-stop thump when `> 0.80` per `RBR!0x004ae2fe`).
+    pub compression_ratio: f32,
     /// Compression velocity (m/s; positive = compressing/bump, negative = extending/rebound).
     pub compression_vel: f32,
     /// Hub vertical displacement relative to static 1G ride height (m; positive = wheel moves up into arch).
@@ -246,6 +249,7 @@ impl Default for WheelState {
         Self {
             grounded: false,
             compression: 0.0,
+            compression_ratio: 0.0,
             compression_vel: 0.0,
             visual_jounce_z: 0.0,
             steer_angle: 0.0,
@@ -2003,6 +2007,7 @@ impl VehicleSim {
             wstate.steer_angle = steer_angle;
             wstate.camber_angle = camber_angle;
             wstate.compression = comp_now;
+            wstate.compression_ratio = (comp_now / wcfg.max_travel.max(0.05)).clamp(0.0, 1.5);
             wstate.compression_vel = -v_next;
             wstate.rollbar_force_n = arb_forces[i];
             wstate.strut_travel_raw_m = s_raw;
