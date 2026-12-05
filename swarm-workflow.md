@@ -35,6 +35,7 @@ All `/swarm` workers run read-only in `workspace: "inherit"` (zero git worktree 
 4. **Verification & End-of-Round Low-Severity Sweep (Main Session):**
    - Optionally run a fresh-context read-only `inherit` verifier over the diff, invariants, and tests.
    - Fix any verifier High/Medium findings immediately and batch all Low-severity findings into an end-of-round fix commit, update docs in a separate `docs` commit, run the merge gate (`cargo test --workspace --release`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release -p rbr-viewer`, plus `build_map.py` if `analysis/knowledge/` changed), and merge `--no-ff` into `main`.
+   - For dedicated audits, repeat this single-tier round until investigators stop finding new issues (or pause for manual review if findings fail to converge naturally); only run two-level (outer/inner) convergence or cross-model review loops when explicitly authorized by the user (see [plan.md](plan.md)).
 
 ---
 
