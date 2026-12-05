@@ -912,7 +912,7 @@ fn step_active_chain(
 
                 for c in 1..(cols - 1) {
                     let tc = c as f32 / (cols - 1) as f32;
-                    let phase = t_now * 4.2 + tc * 6.283_185 + (span.post0 as f32) * 1.13;
+                    let phase = t_now * 4.2 + tc * std::f32::consts::TAU + (span.post0 as f32) * 1.13;
                     let gust = if def.is_barbed_wire {
                         Vec3::ZERO
                     } else {
@@ -1310,7 +1310,9 @@ mod tests {
         );
         // Verify the torn column collapsed to a zero-area degenerate quad (`v0 == v1 == v2 == v3`).
         let has_zero_area_quad = last_span_verts
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|q| q[0].position == q[1].position && q[1].position == q[2].position);
         assert!(has_zero_area_quad, "torn tape column must collapse to degenerate quad");
         assert!(sim.is_chain_sleeping(0), "settled torn tape must enter sleep state");

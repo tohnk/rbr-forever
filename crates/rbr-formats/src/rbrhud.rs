@@ -2207,7 +2207,7 @@ mod tests {
 
         // 1920x1080 exact element placement
         let sb_hd = compute_safe_box_16_9(1920.0, 1080.0);
-        let (orig, sc) = overlay_element_origin_and_scale(sb_hd, 710.9375, 796.296_265, 1.0);
+        let (orig, sc) = overlay_element_origin_and_scale(sb_hd, 710.9375, 796.296_26, 1.0);
         assert!((orig[0] - 1365.0).abs() < 0.01);
         assert!((orig[1] - 860.0).abs() < 0.01);
         assert!((sc - 1.0).abs() < 1e-5);
@@ -2241,7 +2241,7 @@ mod tests {
         // 2. `mud_textures.ini` + `MudTextures/` (10 cars, 100% resolved across surface × wet)
         let mud = MudTextureTable::load(&root).expect("load mud_textures.ini");
         assert_eq!(mud.entries.len(), 10);
-        for (orig, _) in &mud.entries {
+        for orig in mud.entries.keys() {
             for surface in [
                 MudSurfaceKind::Gravel,
                 MudSurfaceKind::Tarmac,

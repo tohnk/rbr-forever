@@ -1723,8 +1723,8 @@ impl StageSession {
                     // Retail `CSigInitSpectatorFlipAnimation` (`0x00575ce0`): start at `1.0 s`,
                     // end at `4.5 s`, plus 4.5 s fade envelope (`0x00576710`).
                     if !self.outside_assistance_flip_started
-                        && new_age >= OUTSIDE_ASSISTANCE_CHARGE_DELAY_S
-                        && new_age < OUTSIDE_ASSISTANCE_WINDOW_S
+                        && (OUTSIDE_ASSISTANCE_CHARGE_DELAY_S..OUTSIDE_ASSISTANCE_WINDOW_S)
+                            .contains(&new_age)
                         && let Some(mode) = self.outside_assistance_flip_mode
                     {
                         self.outside_assistance_flip_started = true;
@@ -2011,9 +2011,7 @@ impl StageSession {
             let len = self.driveline.total_length_m();
             self.rescue_heli_cam_dir = if dist < 200.0 {
                 -1.0
-            } else if len - dist < 200.0 {
-                1.0
-            } else if (seed & 1) == 0 {
+            } else if len - dist < 200.0 || (seed & 1) == 0 {
                 1.0
             } else {
                 -1.0

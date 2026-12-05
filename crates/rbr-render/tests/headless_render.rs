@@ -3594,7 +3594,11 @@ fn fnc_cloth_tearing_reset_and_living_world_setpieces_gpu() {
     let fade_cam = Camera::look_at(anchor, anchor + Vec3::NEG_Z * 10.0, 60.0);
     let faded = r_stage.render_to_rgba8(64, 36, &fade_cam).expect("faded render");
     assert!(
-        faded.chunks_exact(4).all(|px| px[0] <= 2 && px[1] <= 2 && px[2] <= 2),
+        faded
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[0] <= 2 && px[1] <= 2 && px[2] <= 2),
         "screen_fade_alpha=1.0 must render solid black fade over 3D scene"
     );
     r_stage.hide_car_flip();

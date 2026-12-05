@@ -634,12 +634,8 @@ impl RbrHudEvalState {
 
     pub fn reset(&mut self) {
         self.elapsed_s = 0.0;
-        for st in &mut self.needle_state {
-            *st = (0.0, 0.0, false);
-        }
-        for lv in &mut self.prev_damage_levels {
-            *lv = 1;
-        }
+        self.needle_state.fill((0.0, 0.0, false));
+        self.prev_damage_levels.fill(1);
         self.auto_hide_timer_s = 0.0;
         self.first_frame = true;
     }
@@ -1500,6 +1496,7 @@ pub fn load_rgba8_image(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
 /// Applies retail `texture_migrations.ini` normalized UV rect copies from `src_rgba`
 /// (original car texture) onto `dst_rgba` (gauge remapped base texture), matching
 /// `RBRHUD.dll!0x103406b0..0x103409fb` (nearest-neighbor, skipping degenerate/inverted rects).
+#[allow(clippy::too_many_arguments)]
 pub fn apply_texture_migrations_rgba(
     dst_rgba: &mut [u8],
     dst_w: u32,
@@ -1551,6 +1548,7 @@ pub fn apply_texture_migrations_rgba(
 
 /// Bakes `type = permanent` drawables (`bmw_m3_e36/flipped/config1.ini`) onto the clean base
 /// RGBA texture once at load using straight-alpha `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`.
+#[allow(clippy::too_many_arguments)]
 pub fn bake_permanent_drawables_rgba(
     dst_rgba: &mut [u8],
     dst_w: u32,
@@ -2661,7 +2659,7 @@ mod tests {
         let mut state = RbrHudEvalState::new(1);
         let mut verts = Vec::new();
         emit_drawables_triangles(
-            &[draw.clone()],
+            std::slice::from_ref(&draw),
             &BTreeMap::new(),
             &atlas,
             &telem,
@@ -2867,17 +2865,17 @@ mod tests {
         p.auto_hide_time_s = 5.0;
         let mut st = RbrHudEvalState::new(1);
         let mut verts = Vec::new();
-        emit_drawables_triangles(&[dmg_draw.clone()], &BTreeMap::new(), &atlas, &telem, &mut st, 0.016, p, &mut verts);
+        emit_drawables_triangles(std::slice::from_ref(&dmg_draw), &BTreeMap::new(), &atlas, &telem, &mut st, 0.016, p, &mut verts);
         assert!(verts.is_empty(), "frame 0 must stay hidden");
 
         telem.damage_engine = 5;
-        emit_drawables_triangles(&[dmg_draw.clone()], &BTreeMap::new(), &atlas, &telem, &mut st, 0.016, p, &mut verts);
+        emit_drawables_triangles(std::slice::from_ref(&dmg_draw), &BTreeMap::new(), &atlas, &telem, &mut st, 0.016, p, &mut verts);
         assert_eq!(verts.len(), 6, "damage transition must reveal widget");
 
         // Advance > 5.0 s in 0.25 s steps (dt is capped to 1/3 s) -> auto-hides again!
         for _ in 0..22 {
             verts.clear();
-            emit_drawables_triangles(&[dmg_draw.clone()], &BTreeMap::new(), &atlas, &telem, &mut st, 0.25, p, &mut verts);
+            emit_drawables_triangles(std::slice::from_ref(&dmg_draw), &BTreeMap::new(), &atlas, &telem, &mut st, 0.25, p, &mut verts);
         }
         assert!(verts.is_empty(), "widget must hide again after 5.0 s");
 
@@ -2925,7 +2923,7 @@ mod tests {
         };
         verts.clear();
         let mut st2 = RbrHudEvalState::new(1);
-        emit_drawables_triangles(&[static_d.clone()], &effs, &atlas, &telem, &mut st2, 0.016, base_params(), &mut verts);
+        emit_drawables_triangles(std::slice::from_ref(&static_d), &effs, &atlas, &telem, &mut st2, 0.016, base_params(), &mut verts);
         assert!(verts.is_empty(), "AND of Show(true) and Hide(true) must hide");
         telem.rpm = 5000.0; // UpShift now false -> Hide(false)=true -> Show(true) AND true = visible!
         emit_drawables_triangles(&[static_d], &effs, &atlas, &telem, &mut st2, 0.016, base_params(), &mut verts);
