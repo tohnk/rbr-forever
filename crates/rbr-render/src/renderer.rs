@@ -2185,6 +2185,19 @@ impl Renderer {
                     label: Some("rbr_fullscreen_overlay_encoder"),
                 });
             {
+                let clear_rgb = if self.color_format.is_srgb() {
+                    (0.006, 0.010, 0.018)
+                } else {
+                    let enc = |c: f64| -> f64 {
+                        let x = c.clamp(0.0, 1.0);
+                        if x <= 0.003_130_8 {
+                            12.92 * x
+                        } else {
+                            1.055 * x.powf(1.0 / 2.4) - 0.055
+                        }
+                    };
+                    (enc(0.006), enc(0.010), enc(0.018))
+                };
                 let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("rbr_fullscreen_overlay_clear"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2192,9 +2205,9 @@ impl Renderer {
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.006,
-                                g: 0.010,
-                                b: 0.018,
+                                r: clear_rgb.0,
+                                g: clear_rgb.1,
+                                b: clear_rgb.2,
                                 a: 1.0,
                             }),
                             store: wgpu::StoreOp::Store,

@@ -150,8 +150,26 @@ impl WindscreenRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
+        let ws_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("windscreen_uniform_buf"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ws_encode_srgb = [if color_format.is_srgb() { 0.0f32 } else { 1.0 }, 0.0, 0.0, 0.0];
+        queue.write_buffer(&ws_uniform_buf, 0, bytemuck::cast_slice(&ws_encode_srgb));
         let tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("windscreen_tex_bg"),
             layout: &tex_bgl,
@@ -163,6 +181,10 @@ impl WindscreenRenderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: ws_uniform_buf.as_entire_binding(),
                 },
             ],
         });

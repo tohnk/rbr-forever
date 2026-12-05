@@ -74,9 +74,14 @@ if [[ ! -x "$BIN_SRC" ]]; then
 fi
 
 APP_VERSION="$(python3 - "$REPO_ROOT/Cargo.toml" <<'PY'
-import sys, tomllib
-data = tomllib.loads(open(sys.argv[1], "rb").read().decode("utf-8"))
-print(data.get("workspace", {}).get("package", {}).get("version", "0.1.0"))
+import re, sys
+text = open(sys.argv[1], "rb").read().decode("utf-8")
+try:
+    import tomllib
+    print(tomllib.loads(text).get("workspace", {}).get("package", {}).get("version", "0.1.0"))
+except ModuleNotFoundError:
+    m = re.search(r'(?ms)^\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"', text)
+    print(m.group(1) if m else "0.1.0")
 PY
 )"
 

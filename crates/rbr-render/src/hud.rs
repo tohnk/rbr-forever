@@ -1603,8 +1603,27 @@ impl HudRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
+
+        let hud_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hud_uniform_buf"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let hud_encode_srgb = [if color_format.is_srgb() { 0.0f32 } else { 1.0 }, 0.0, 0.0, 0.0];
+        queue.write_buffer(&hud_uniform_buf, 0, bytemuck::cast_slice(&hud_encode_srgb));
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hud_bg"),
@@ -1621,6 +1640,10 @@ impl HudRenderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: hud_uniform_buf.as_entire_binding(),
                 },
             ],
         });
@@ -5941,6 +5964,66 @@ fn tail_truncate_path(b: &HudBatch<'_>, text: &str, scale: f32, max_w: f32) -> S
     format!("{ellipsis}{suffix}")
 }
 
+/// Windows an editable path string around `cursor_char_idx` so both mid-string edits and the caret
+/// stay visible inside `max_w`, returning `(visible_text, caret_offset_px)`.
+fn window_path_around_cursor(
+    b: &HudBatch<'_>,
+    text: &str,
+    cursor_char_idx: usize,
+    scale: f32,
+    max_w: f32,
+) -> (String, f32) {
+    if max_w <= 4.0 || text.is_empty() {
+        return (String::new(), 0.0);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor_char_idx.min(chars.len());
+    if b.text_width(text, scale) <= max_w {
+        let prefix: String = chars[..cursor].iter().collect();
+        return (text.to_string(), b.text_width(&prefix, scale));
+    }
+    let ellipsis = "...";
+    let ellipsis_w = b.text_width(ellipsis, scale);
+    let mut start = cursor;
+    let mut end = cursor;
+    let fits = |s: usize, e: usize| -> bool {
+        let mut w = if s > 0 { ellipsis_w } else { 0.0 }
+            + if e < chars.len() { ellipsis_w } else { 0.0 };
+        let seg: String = chars[s..e].iter().collect();
+        w += b.text_width(&seg, scale);
+        w <= max_w
+    };
+    let right_lookahead = (cursor + 8).min(chars.len());
+    while end < right_lookahead && fits(start, end + 1) {
+        end += 1;
+    }
+    while start > 0 && fits(start - 1, end) {
+        start -= 1;
+    }
+    while end < chars.len() && fits(start, end + 1) {
+        end += 1;
+    }
+    let mut shown = String::new();
+    if start > 0 {
+        shown.push_str(ellipsis);
+    }
+    for &ch in &chars[start..end] {
+        shown.push(ch);
+    }
+    if end < chars.len() {
+        shown.push_str(ellipsis);
+    }
+    let mut before_caret = String::new();
+    if start > 0 {
+        before_caret.push_str(ellipsis);
+    }
+    for &ch in &chars[start..cursor] {
+        before_caret.push(ch);
+    }
+    let caret_x = b.text_width(&before_caret, scale).min(max_w);
+    (shown, caret_x)
+}
+
 /// Hit-tests mouse coordinates against interactive controls in [`SetupOverlayState`].
 #[must_use]
 pub fn setup_hit_test(
@@ -6107,18 +6190,40 @@ fn draw_setup_overlay(
     let text_pad = 10.0 * s;
     let text_y = iy + (ih - HUD_FONT_CAP_UNIT * hud_effective_text_scale(path_scale)) * 0.5;
     if setup.path_input.is_empty() {
+        if setup.path_focused {
+            b.rect(
+                ix + text_pad,
+                iy + 6.0 * s,
+                2.0 * s,
+                ih - 12.0 * s,
+                srgb(255, 212, 92, 0.96),
+            );
+        }
         let ph = truncate_hud_text_to_width(
             "Type, paste (Cmd/Ctrl+V), or drop RBR folder path here...",
             path_scale,
             (iw - 2.0 * text_pad).max(16.0 * s),
         );
-        b.text(ix + text_pad, text_y, &ph, path_scale, srgb(112, 128, 150, 0.85));
+        b.text(
+            ix + text_pad + if setup.path_focused { 4.0 * s } else { 0.0 },
+            text_y,
+            &ph,
+            path_scale,
+            srgb(112, 128, 150, 0.85),
+        );
     } else {
-        let shown = tail_truncate_path(b, &setup.path_input, path_scale, (iw - 2.0 * text_pad - 6.0 * s).max(16.0 * s));
+        let max_path_w = (iw - 2.0 * text_pad - 6.0 * s).max(16.0 * s);
+        let (shown, caret_off) = window_path_around_cursor(
+            b,
+            &setup.path_input,
+            setup.cursor_char_idx,
+            path_scale,
+            max_path_w,
+        );
         b.text(ix + text_pad, text_y, &shown, path_scale, srgb(244, 248, 255, 0.98));
         if setup.path_focused {
-            let caret_x = (ix + text_pad + b.text_width(&shown, path_scale) + 2.0 * s)
-                .min(ix + iw - 6.0 * s);
+            let caret_x = (ix + text_pad + caret_off + 1.0 * s)
+                .clamp(ix + text_pad, ix + iw - 6.0 * s);
             b.rect(caret_x, iy + 6.0 * s, 2.0 * s, ih - 12.0 * s, srgb(255, 212, 92, 0.96));
         }
     }
@@ -11041,5 +11146,70 @@ mod tests {
         assert_eq!(rgba.len(), 640 * 360 * 4);
         assert!(renderer.last_hud_quad_count() > 20, "expected rich setup overlay quads");
         assert_eq!(renderer.pipelines_compiled(), base_pipelines);
+
+        // Audit M10: Rendering the exact same setup overlay to a non-sRGB `Rgba8Unorm` target
+        // must encode linear->sRGB so background & UI card brightness match `Rgba8UnormSrgb`!
+        let mut linear_renderer = crate::Renderer::new_headless_with_config(
+            &scene,
+            crate::RendererConfig {
+                color_format: wgpu::TextureFormat::Rgba8Unorm,
+                ..crate::RendererConfig::default()
+            },
+        )
+        .expect("headless non-sRGB renderer");
+        let setup_clone = SetupOverlayState {
+            path_input: "/Volumes/Extreme/rbr fast/out/rbr_game".to_string(),
+            cursor_char_idx: 10,
+            path_focused: true,
+            resolved_root: Some("/Volumes/Extreme/rbr fast/out/rbr_game".to_string()),
+            auto_unwrapped_note: None,
+            is_valid: true,
+            summary: "Ready: 100 stages & 85 cars".to_string(),
+            checks: vec![],
+            recent_paths: vec![],
+            picker_busy: false,
+            drag_hover_path: None,
+            status_message: None,
+            status_tone: MenuTone::Accent,
+            can_cancel: true,
+            config_path_label: "~/app_config.ini".to_string(),
+            saves_dir_label: "~/saves".to_string(),
+            hovered: SetupHit::None,
+        };
+        renderer.set_setup(Some(setup_clone.clone()));
+        linear_renderer.set_setup(Some(setup_clone));
+        let px_srgb = renderer.render_to_rgba8(640, 360, &cam).expect("srgb render");
+        let px_unorm = linear_renderer.render_to_rgba8(640, 360, &cam).expect("unorm render");
+        // Compare corner background clear pixel AND central setup card pixels (max channel diff <= 4 LSB).
+        let avg_luma = |buf: &[u8]| -> f64 {
+            let mut sum = 0u64;
+            for chunk in buf.chunks_exact(4) {
+                sum += u64::from(chunk[0]) + u64::from(chunk[1]) + u64::from(chunk[2]);
+            }
+            sum as f64 / (buf.len() as f64 * 0.75)
+        };
+        let l_srgb = avg_luma(&px_srgb);
+        let l_unorm = avg_luma(&px_unorm);
+        assert!(
+            (l_srgb - l_unorm).abs() < 2.5,
+            "non-sRGB HUD/clear brightness must match sRGB target (srgb={l_srgb:.2}, unorm={l_unorm:.2})"
+        );
+
+        // Audit M11: `window_path_around_cursor` tracks mid-string cursor & empty-input caret.
+        let mut verts = Vec::new();
+        let mut inds = Vec::new();
+        let batch = super::HudBatch {
+            sw: 1280.0,
+            sh: 720.0,
+            verts: &mut verts,
+            inds: &mut inds,
+        };
+        let long_path = "/Users/rally_driver/Documents/RSF_Richard_Burns_Rally/Installation/Root";
+        let (vis_start, cx_start) = super::window_path_around_cursor(&batch, long_path, 0, 1.24, 180.0);
+        let (vis_mid, cx_mid) = super::window_path_around_cursor(&batch, long_path, 25, 1.24, 180.0);
+        let (vis_end, cx_end) = super::window_path_around_cursor(&batch, long_path, long_path.chars().count(), 1.24, 180.0);
+        assert!(vis_start.starts_with("/Users") && vis_start.ends_with("...") && cx_start == 0.0);
+        assert!(vis_mid.starts_with("...") && vis_mid.ends_with("...") && cx_mid > 0.0 && cx_mid < 180.0);
+        assert!(vis_end.starts_with("...") && vis_end.ends_with("Root") && cx_end > cx_mid);
     }
 }

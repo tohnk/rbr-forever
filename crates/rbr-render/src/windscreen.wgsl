@@ -15,10 +15,34 @@ struct WsVsOut {
     @location(3) screen_v: f32,
 };
 
+struct WsUniform {
+    // x = encode_srgb (0.0 for *Srgb target, 1.0 for non-sRGB target)
+    params: vec4<f32>,
+};
+
 @group(0) @binding(0)
 var ws_tex: texture_2d_array<f32>;
 @group(0) @binding(1)
 var ws_sampler: sampler;
+@group(0) @binding(2)
+var<uniform> u_ws: WsUniform;
+
+fn linear_to_srgb_1d(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
+}
+
+fn encode_ws_out(rgb: vec3<f32>, a: f32) -> vec4<f32> {
+    if (u_ws.params.x > 0.5) {
+        return vec4<f32>(
+            linear_to_srgb_1d(rgb.r),
+            linear_to_srgb_1d(rgb.g),
+            linear_to_srgb_1d(rgb.b),
+            a,
+        );
+    }
+    return vec4<f32>(rgb, a);
+}
 
 @vertex
 fn vs_windscreen(in: WsVsIn) -> WsVsOut {
@@ -47,7 +71,7 @@ fn fs_windscreen(in: WsVsOut) -> @location(0) vec4<f32> {
         if (mist < 0.004) {
             discard;
         }
-        return vec4<f32>(vec3<f32>(0.82, 0.88, 0.94) * in.color.rgb, clamp(mist, 0.0, 0.22));
+        return encode_ws_out(vec3<f32>(0.82, 0.88, 0.94) * in.color.rgb, clamp(mist, 0.0, 0.22));
     }
     if (in.params.y > 1.5) {
         // Cracked windshield (`Textures/WS_Broken.dds`): crisp specular white-silver glass fractures.
@@ -56,7 +80,7 @@ fn fs_windscreen(in: WsVsOut) -> @location(0) vec4<f32> {
             discard;
         }
         let crack_rgb = mix(vec3<f32>(0.86, 0.91, 0.97), texel.rgb * 1.35, 0.55) * in.color.rgb;
-        return vec4<f32>(clamp(crack_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(alpha, 0.0, 0.92));
+        return encode_ws_out(clamp(crack_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(alpha, 0.0, 0.92));
     }
     if (in.params.y > 0.5) {
         // Subtractive/dark refraction rim (`WS_Rain_Sub.dds`): subtle dark lower meniscus for 3D depth.
@@ -64,7 +88,7 @@ fn fs_windscreen(in: WsVsOut) -> @location(0) vec4<f32> {
         if (alpha < 0.01) {
             discard;
         }
-        return vec4<f32>(vec3<f32>(0.04, 0.06, 0.09), clamp(alpha * 0.58, 0.0, 0.50));
+        return encode_ws_out(vec3<f32>(0.04, 0.06, 0.09), clamp(alpha * 0.58, 0.0, 0.50));
     }
 
     // Bright glass water meniscus / running raindrop streak (`WS_Rain_Add.dds`, `WS_Rain_Adddropline.dds`).
@@ -82,5 +106,5 @@ fn fs_windscreen(in: WsVsOut) -> @location(0) vec4<f32> {
         vec3<f32>(0.0),
         vec3<f32>(1.0),
     );
-    return vec4<f32>(glint * in.color.rgb, clamp(alpha, 0.0, 0.88));
+    return encode_ws_out(glint * in.color.rgb, clamp(alpha, 0.0, 0.88));
 }

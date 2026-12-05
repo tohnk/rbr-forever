@@ -14,9 +14,20 @@ struct HudVertexOut {
     @location(2) params: vec2<f32>,
 };
 
+struct HudUniform {
+    // x = encode_srgb (0.0 for *Srgb target, 1.0 for non-sRGB target)
+    params: vec4<f32>,
+};
+
 @group(0) @binding(0) var font_tex: texture_2d<f32>;
 @group(0) @binding(1) var icon_tex: texture_2d<f32>;
 @group(0) @binding(2) var hud_samp: sampler;
+@group(0) @binding(3) var<uniform> u_hud: HudUniform;
+
+fn linear_to_srgb_1d(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
+}
 
 @vertex
 fn vs_hud(in: HudVertexIn) -> HudVertexOut {
@@ -41,14 +52,23 @@ fn fs_hud(in: HudVertexOut) -> @location(0) vec4<f32> {
     let shape_aa = 1.0 - smoothstep(shape_e0, 1.0, shape_d);
 
     let mode = in.params.x;
+    var out_col: vec4<f32>;
     if (mode < 0.5) {
-        return in.color;
+        out_col = in.color;
+    } else if (mode < 1.5) {
+        out_col = vec4<f32>(in.color.rgb, in.color.a * sdf_a);
+    } else if (mode < 2.5) {
+        out_col = vec4<f32>(icon.rgb * in.color.rgb, icon.a * in.color.a);
+    } else {
+        out_col = vec4<f32>(in.color.rgb, in.color.a * shape_aa);
     }
-    if (mode < 1.5) {
-        return vec4<f32>(in.color.rgb, in.color.a * sdf_a);
+    if (u_hud.params.x > 0.5) {
+        out_col = vec4<f32>(
+            linear_to_srgb_1d(out_col.r),
+            linear_to_srgb_1d(out_col.g),
+            linear_to_srgb_1d(out_col.b),
+            out_col.a,
+        );
     }
-    if (mode < 2.5) {
-        return vec4<f32>(icon.rgb * in.color.rgb, icon.a * in.color.a);
-    }
-    return vec4<f32>(in.color.rgb, in.color.a * shape_aa);
+    return out_col;
 }

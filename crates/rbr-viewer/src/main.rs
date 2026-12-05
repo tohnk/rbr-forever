@@ -4970,6 +4970,9 @@ struct PaceNoteEditorSession {
     /// `0` = ALL categories, `1..=N` = `catalog.categories()[category_idx - 1]`.
     category_idx: usize,
     dirty: bool,
+    /// True once any note mutation ran in this editor session (so closing mid-stage calls
+    /// `resync_for_practice` to avoid burst-firing already-called notes in the lead window).
+    mutated_in_session: bool,
     has_saved_override: bool,
     confirm_reset: bool,
     status_message: Option<String>,
@@ -5932,6 +5935,7 @@ impl ViewerApp {
             selected_row,
             category_idx,
             dirty,
+            mutated_in_session: false,
             has_saved_override,
             confirm_reset: false,
             status_message: None,
@@ -5943,11 +5947,17 @@ impl ViewerApp {
     }
 
     fn close_pacenote_editor(&mut self) {
-        if self.pacenote_editor.take().is_some() {
-            if let Some(rig) = self.rig.as_mut()
-                && let Some(audio) = rig.audio.as_mut()
-            {
-                audio.clear_codriver_preview();
+        if let Some(session) = self.pacenote_editor.take() {
+            if let Some(rig) = self.rig.as_mut() {
+                if session.mutated_in_session && matches!(rig.session.phase, StagePhase::Running) {
+                    rig.session.pacenotes.resync_for_practice(
+                        rig.session.projection.distance_m,
+                        rig.sim.state.forward_speed_mps,
+                    );
+                }
+                if let Some(audio) = rig.audio.as_mut() {
+                    audio.clear_codriver_preview();
+                }
             }
             self.keys_down.clear();
             self.input_mgr.reset_steering_state();
@@ -6184,6 +6194,7 @@ impl ViewerApp {
                         {
                             ed.selected_row = new_idx;
                             ed.dirty = true;
+                            ed.mutated_in_session = true;
                             if let Some(h) =
                                 rig.session.pacenotes.format_editor_note_at(new_idx, car_dist)
                             {
@@ -6207,6 +6218,7 @@ impl ViewerApp {
                     {
                         ed.selected_row = new_idx;
                         ed.dirty = true;
+                        ed.mutated_in_session = true;
                         ed.status_message = Some(format!("MOVED TO {:.1}M", new_dist));
                         ed.status_tone = MenuTone::Accent;
                         sfx = Some(UiSfxKind::CursorUp);
@@ -6224,6 +6236,7 @@ impl ViewerApp {
                     {
                         ed.selected_row = new_idx;
                         ed.dirty = true;
+                        ed.mutated_in_session = true;
                         ed.status_message = Some(format!("SNAPPED TO CAR @ {:.1}M", car_dist));
                         ed.status_tone = MenuTone::Accent;
                         sfx = Some(UiSfxKind::Confirm);
@@ -6241,6 +6254,7 @@ impl ViewerApp {
                     {
                         ed.selected_row = new_idx;
                         ed.dirty = true;
+                        ed.mutated_in_session = true;
                         sfx = Some(UiSfxKind::Confirm);
                     }
                 }
@@ -6256,6 +6270,7 @@ impl ViewerApp {
                     {
                         ed.selected_row = new_idx;
                         ed.dirty = true;
+                        ed.mutated_in_session = true;
                         let is_off = (updated.flags & pacenote_flags::NO_LINK) != 0;
                         ed.status_message = Some(if is_off {
                             "LINK SUPPRESSED (NO LINK)".to_string()
@@ -6285,6 +6300,7 @@ impl ViewerApp {
                 );
                 ed.selected_row = inserted;
                 ed.dirty = true;
+                ed.mutated_in_session = true;
                 ed.status_message = Some(format!("ADDED NOTE @ {:.0}M", car_dist));
                 ed.status_tone = MenuTone::Good;
                 sfx = Some(UiSfxKind::Confirm);
@@ -6299,6 +6315,7 @@ impl ViewerApp {
                     let new_len = rig.session.pacenotes.note_count();
                     ed.selected_row = ed.selected_row.min(new_len.saturating_sub(1));
                     ed.dirty = true;
+                    ed.mutated_in_session = true;
                     ed.status_message = Some(format!("DELETED NOTE ({new_len} REMAINING)"));
                     ed.status_tone = MenuTone::Warning;
                     sfx = Some(UiSfxKind::Back);
@@ -6338,6 +6355,7 @@ impl ViewerApp {
                         &rig.stage_spec,
                     );
                     ed.dirty = false;
+                    ed.mutated_in_session = true;
                     ed.has_saved_override = false;
                     ed.confirm_reset = false;
                     ed.selected_row = nearest_pacenote_row(rig.session.pacenotes.notes(), car_dist);
@@ -22236,6 +22254,26 @@ mod tests {
         );
         assert!(!ov_path.is_file(), "confirmed Reset must delete saved override file");
         app.close_pacenote_editor();
+
+        // 4b. Audit M12: Editing a pacenote mid-stage at rally speed (35 m/s) and closing `[O]`
+        //     must call `resync_for_practice` so frame 1 emits 0 audio burst for already-called notes.
+        {
+            let rig = app.rig.as_mut().unwrap();
+            rig.session.phase = rbr_gameplay::StagePhase::Running;
+            rig.session.projection.distance_m = 100.0;
+            rig.sim.state.forward_speed_mps = 35.0;
+        }
+        assert!(app.open_pacenote_editor());
+        app.apply_pacenote_editor_hit(rbr_render::PaceNoteEditorHit::NudgeDistance(5));
+        app.close_pacenote_editor();
+        {
+            let rig = app.rig.as_mut().unwrap();
+            let burst = rig.session.pacenotes.update(100.5, 35.0, 0.016);
+            assert!(
+                burst.is_empty(),
+                "closing pacenote editor mid-stage after an edit must not burst-fire notes: {burst:?}"
+            );
+        }
 
         // 5. Replay mode `[O]` isolation: no-op when only replay_rig is active.
         app.rig = None;
