@@ -796,6 +796,7 @@ pub fn load_car_into_scene_with_cache(
             let is_mirror_fb = is_rearview_mirror
                 || (!opts.as_ghost
                     && !is_wing_mirror
+                    && mesh_low.contains("mirror")
                     && (mat_name_low.contains("mirror_int") || mat_name_low.contains("mirrorglass")));
             if is_mirror_fb
                 && (is_interior_mesh || scene.car_crew_anchors.interior_mirror_pos.is_none())
@@ -1259,11 +1260,7 @@ impl CarPartPresence {
             if low.starts_with("i_") {
                 if is_interior_mirror_mesh_name(&low) {
                     int_interior_mirror = true;
-                } else if !low.contains("i_wing")
-                    && !low.contains("i_bumper")
-                    && !low.contains("i_window_lf")
-                    && !low.contains("i_window_rf")
-                {
+                } else if low.contains("mirror") {
                     let is_wing = low.contains("_lf")
                         || low.contains("_rf")
                         || low.ends_with("_l")

@@ -390,17 +390,30 @@ fn s5b_h6_physical_mirror_local_anchor_uv_remap_unshaded_at_night_and_i_mirror_i
         );
     }
 
-    // 2. `Peugeot106_rally`: `e_mirror_int` must own the single live RTT draw (no occluding duplicate
-    // `i_mirror_int`), producing live RTT pixels when mirror is ON vs dark glass when OFF.
+    // 2. `Peugeot106_rally`: `e_mirror_int` (`ExteriorOnly`) and `i_mirror_int` (`InteriorOnly`)
+    // must each own a single unoccluded live RTT draw for their active camera scope (and chrome
+    // non-mirror hardware like `i_bolt_f` using material `mirror_int` must NOT bind mirror RTT),
+    // producing live RTT pixels when mirror is ON vs dark glass when OFF in both camera modes.
     if root.join("Cars/Peugeot106_rally/Peugeot106_rally.sgc").is_file() {
         let mut scene = SceneData::new();
         let mut opts = CarLoadOptions::new("Cars/Peugeot106_rally/Peugeot106_rally.sgc");
         opts.dynamic_car = true;
         load_car_into_scene(&root, &opts, &mut scene).expect("load Peugeot106_rally");
-        let mirror_draws = scene.draws.iter().filter(|d| d.is_rearview_mirror).count();
+        let ext_mirror_draws = scene
+            .draws
+            .iter()
+            .filter(|d| d.is_rearview_mirror && d.car_view_scope != rbr_render::CarViewScope::InteriorOnly)
+            .count();
+        let int_mirror_draws = scene
+            .draws
+            .iter()
+            .filter(|d| d.is_rearview_mirror && d.car_view_scope != rbr_render::CarViewScope::ExteriorOnly)
+            .count();
+        let total_mirror_draws = scene.draws.iter().filter(|d| d.is_rearview_mirror).count();
         assert_eq!(
-            mirror_draws, 1,
-            "Peugeot106_rally must emit a single unoccluded interior mirror RTT draw"
+            (ext_mirror_draws, int_mirror_draws, total_mirror_draws),
+            (1, 1, 2),
+            "Peugeot106_rally must emit exactly 1 ExteriorOnly + 1 InteriorOnly mirror RTT draw (never i_bolt_f)"
         );
         let mp = scene
             .car_crew_anchors
@@ -409,21 +422,26 @@ fn s5b_h6_physical_mirror_local_anchor_uv_remap_unshaded_at_night_and_i_mirror_i
         let mut r = Renderer::new_headless(&scene).expect("peugeot renderer");
         r.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
         let cam = Camera::look_at(mp + Vec3::new(0.0, -0.02, 0.35), mp, 40.0);
-        r.set_rearview_mirror(true, false);
-        let on_px = r.render_to_rgba8(128, 128, &cam).expect("peugeot mirror on");
-        r.set_rearview_mirror(false, false);
-        let off_px = r.render_to_rgba8(128, 128, &cam).expect("peugeot mirror off");
-        let diff_px = on_px
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(off_px.as_chunks::<4>().0.iter())
-            .filter(|(a, b)| a[0].abs_diff(b[0]) > 10 || a[1].abs_diff(b[1]) > 10 || a[2].abs_diff(b[2]) > 10)
-            .count();
-        assert!(
-            diff_px >= 40,
-            "Peugeot106_rally interior mirror must visibly display live RTT pixels when ON (diff_px={diff_px})"
-        );
+        for interior_mode in [false, true] {
+            r.set_cockpit_interior_mode(interior_mode);
+            r.set_rearview_mirror(true, false);
+            let on_px = r.render_to_rgba8(128, 128, &cam).expect("peugeot mirror on");
+            r.set_rearview_mirror(false, false);
+            let off_px = r.render_to_rgba8(128, 128, &cam).expect("peugeot mirror off");
+            let diff_px = on_px
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(off_px.as_chunks::<4>().0.iter())
+                .filter(|(a, b)| {
+                    a[0].abs_diff(b[0]) > 10 || a[1].abs_diff(b[1]) > 10 || a[2].abs_diff(b[2]) > 10
+                })
+                .count();
+            assert!(
+                diff_px >= 40,
+                "Peugeot106_rally interior mirror (interior_mode={interior_mode}) must visibly display live RTT pixels when ON (diff_px={diff_px})"
+            );
+        }
     }
 
     // 3. Synthetic physical mirror quad at `night_dusk = 1.0` must NOT double-darken by `day_scale^2`.
