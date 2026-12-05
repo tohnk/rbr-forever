@@ -4,7 +4,7 @@ Docs: [plan.md](plan.md) · [swarm-workflow.md](swarm-workflow.md) · [workflow.
 
 ## Hard Boundaries
 
-- **Holdout quarantine:** Never read, list, grep, inspect, or run CodeQL against `out/ref/rerbr/` unless explicitly unlocked by the user.
+- **Holdout quarantine:** Never read, list, grep, inspect, or run CodeQL against `out/ref/` (`out/ref/rerbr/` and archived cross-oracle notes such as `out/ref/heldout-rerbr-audit-notes.md`) unless explicitly unlocked by the user.
 - **Read-only inputs:** Never modify `rsf_installer_files/`, `out/rbr_game/`, `out/rbr_binaries/`, or `out/ref/rerbr/`.
 - **Scope:** Offline RBR 1.02 SSE + NGP 7.5 rev 779 + RSF/BTB content only (no RSF online/anti-cheat or encrypted stages).
 
