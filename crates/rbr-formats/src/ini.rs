@@ -1882,6 +1882,540 @@ impl SoundMusicConfig {
     }
 }
 
+/// Retail `audio.ini` `[AMP::SOUNDS]` per-category linear gain multipliers (`RBR!0x004d4a70`).
+///
+/// `Default::default()` yields unity (`1.0`) for every multiplier so direct `MixerState::new`
+/// unit tests without an `audio.ini` preserve exact legacy baselines; `AudioIniConfig::from_ini`
+/// parses the authored multipliers from `out/rbr_game/audio.ini` (including retail's exact
+/// misspelled `EnviormentalReflections` key).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioAmpSounds {
+    pub engine: f32,
+    pub engine_transmission: f32,
+    pub transmission_diff: f32,
+    pub turbo: f32,
+    pub blow_off_valve: f32,
+    pub driveshaft_broken: f32,
+    pub gravel_particles: f32,
+    pub squeeks: f32,
+    pub suspension: f32,
+    pub horn: f32,
+    pub helicopter: f32,
+    pub bird: f32,
+    pub wind: f32,
+    pub environmental_reflections: f32,
+    pub offtrack: f32,
+    pub pop: f32,
+    pub exhaust_pop: f32,
+    pub bang: f32,
+    pub ignition: f32,
+    pub engine_fire: f32,
+    pub broken_cooler: f32,
+    pub wiper_engine: f32,
+    pub wiper: f32,
+    pub impacts: f32,
+    pub impact_screams: f32,
+    pub servicepark_bg: f32,
+    pub servicepark_fx: f32,
+    pub rain: f32,
+}
+
+impl Default for AudioAmpSounds {
+    fn default() -> Self {
+        Self::unity()
+    }
+}
+
+impl AudioAmpSounds {
+    /// Unity `1.0` gain across every subsystem (neutral baseline when no `audio.ini` is applied).
+    #[must_use]
+    pub const fn unity() -> Self {
+        Self {
+            engine: 1.0,
+            engine_transmission: 1.0,
+            transmission_diff: 1.0,
+            turbo: 1.0,
+            blow_off_valve: 1.0,
+            driveshaft_broken: 1.0,
+            gravel_particles: 1.0,
+            squeeks: 1.0,
+            suspension: 1.0,
+            horn: 1.0,
+            helicopter: 1.0,
+            bird: 1.0,
+            wind: 1.0,
+            environmental_reflections: 1.0,
+            offtrack: 1.0,
+            pop: 1.0,
+            exhaust_pop: 1.0,
+            bang: 1.0,
+            ignition: 1.0,
+            engine_fire: 1.0,
+            broken_cooler: 1.0,
+            wiper_engine: 1.0,
+            wiper: 1.0,
+            impacts: 1.0,
+            impact_screams: 1.0,
+            servicepark_bg: 1.0,
+            servicepark_fx: 1.0,
+            rain: 1.0,
+        }
+    }
+
+    /// Retail shipped `audio.ini` default values (`out/rbr_game/audio.ini`).
+    #[must_use]
+    pub const fn retail_defaults() -> Self {
+        Self {
+            engine: 1.0,
+            engine_transmission: 0.35,
+            transmission_diff: 0.35,
+            turbo: 0.2,
+            blow_off_valve: 1.0,
+            driveshaft_broken: 1.0,
+            gravel_particles: 1.0,
+            squeeks: 1.0,
+            suspension: 1.0,
+            horn: 0.5,
+            helicopter: 0.3,
+            bird: 0.25,
+            wind: 0.5,
+            environmental_reflections: 1.0,
+            offtrack: 1.0,
+            pop: 0.5,
+            exhaust_pop: 0.5,
+            bang: 0.5,
+            ignition: 1.0,
+            engine_fire: 1.0,
+            broken_cooler: 1.0,
+            wiper_engine: 0.25,
+            wiper: 0.25,
+            impacts: 1.0,
+            impact_screams: 0.5,
+            servicepark_bg: 1.0,
+            servicepark_fx: 1.0,
+            rain: 1.0,
+        }
+    }
+}
+
+/// Parsed root `audio.ini` configuration (`[AMP::SOUNDS]`, `[OPTIONS::SOUNDS]`,
+/// `[EQ_NOLOAD::CAR1..CAR8]`, `[EQ_FULLLOAD::CAR1..CAR8]`; `RBR!0x004d4a70`, `0x004cebc0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioIniConfig {
+    pub amp: AudioAmpSounds,
+    pub number_channels: u32,
+    pub enable_eq_on_cars: bool,
+    /// 10-band EQ offsets (`31Hz..16KHz`) for `CAR1..CAR8` at 0% engine load.
+    pub eq_noload: [[f32; 10]; 8],
+    /// 10-band EQ offsets (`31Hz..16KHz`) for `CAR1..CAR8` at 100% engine load.
+    pub eq_fullload: [[f32; 10]; 8],
+}
+
+impl Default for AudioIniConfig {
+    fn default() -> Self {
+        Self {
+            amp: AudioAmpSounds::unity(),
+            number_channels: 64,
+            enable_eq_on_cars: false,
+            eq_noload: [[0.0; 10]; 8],
+            eq_fullload: [[0.0; 10]; 8],
+        }
+    }
+}
+
+impl AudioIniConfig {
+    /// Parses a root `audio.ini` document (`RBR!0x004d4a70`).
+    #[must_use]
+    pub fn from_ini(doc: &IniDoc) -> Self {
+        let mut amp = AudioAmpSounds::retail_defaults();
+        if let Some(sec) = doc.section("AMP::SOUNDS") {
+            let get = |k: &str, def: f32| {
+                sec.get_f32(k).map_or(def, |v| v.clamp(0.0, 2.0))
+            };
+            amp.engine = get("Engine", amp.engine);
+            amp.engine_transmission = get("EngineTransmission", amp.engine_transmission);
+            amp.transmission_diff = get("TransmissionDiff", amp.transmission_diff);
+            amp.turbo = get("Turbo", amp.turbo);
+            amp.blow_off_valve = get("BlowOffValve", amp.blow_off_valve);
+            amp.driveshaft_broken = get("DriveShaftBroken", amp.driveshaft_broken);
+            amp.gravel_particles = get("GravelParticles", amp.gravel_particles);
+            amp.squeeks = get("Squeeks", amp.squeeks);
+            amp.suspension = get("Suspension", amp.suspension);
+            amp.horn = get("Horn", amp.horn);
+            amp.helicopter = get("Helicopter", amp.helicopter);
+            amp.bird = get("Bird", amp.bird);
+            amp.wind = get("Wind", amp.wind);
+            // Retail `audio.ini` uses misspelled `EnviormentalReflections` (`RBR!0x004d4a70`);
+            // also accept standard spelling as fallback if a user corrected it.
+            amp.environmental_reflections = sec
+                .get_f32("EnviormentalReflections")
+                .or_else(|| sec.get_f32("EnvironmentalReflections"))
+                .map_or(amp.environmental_reflections, |v| v.clamp(0.0, 2.0));
+            amp.offtrack = get("Offtrack", amp.offtrack);
+            amp.pop = get("Pop", amp.pop);
+            amp.exhaust_pop = get("ExhaustPop", amp.exhaust_pop);
+            amp.bang = get("Bang", amp.bang);
+            amp.ignition = get("Ignition", amp.ignition);
+            amp.engine_fire = get("Enginefire", amp.engine_fire);
+            amp.broken_cooler = get("BrokenCooler", amp.broken_cooler);
+            amp.wiper_engine = get("WiperEngine", amp.wiper_engine);
+            amp.wiper = get("Wiper", amp.wiper);
+            amp.impacts = get("Impacts", amp.impacts);
+            amp.impact_screams = get("ImpactScreams", amp.impact_screams);
+            amp.servicepark_bg = get("Servicepark_BG", amp.servicepark_bg);
+            amp.servicepark_fx = get("Servicepark_FX", amp.servicepark_fx);
+            amp.rain = get("Rain", amp.rain);
+        }
+
+        let mut number_channels = 64u32;
+        let mut enable_eq_on_cars = false;
+        if let Some(opt) = doc.section("OPTIONS::SOUNDS") {
+            if let Some(n) = opt.get_u32("NumberChannels") {
+                number_channels = n;
+            }
+            if let Some(eq) = opt.get_bool("EnableEQOnCars") {
+                enable_eq_on_cars = eq;
+            }
+        }
+
+        const BAND_KEYS: [&str; 10] = [
+            "31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1KHz", "2KHz", "4KHz", "8KHz", "16KHz",
+        ];
+        let mut eq_noload = [[0.0f32; 10]; 8];
+        let mut eq_fullload = [[0.0f32; 10]; 8];
+        for car_idx in 0..8usize {
+            let nl_sec = format!("EQ_NOLOAD::CAR{}", car_idx + 1);
+            if let Some(sec) = doc.section(&nl_sec) {
+                for (bi, key) in BAND_KEYS.iter().enumerate() {
+                    if let Some(v) = sec.get_f32(key) {
+                        eq_noload[car_idx][bi] = v.clamp(-2.0, 12.0);
+                    }
+                }
+            }
+            let fl_sec = format!("EQ_FULLLOAD::CAR{}", car_idx + 1);
+            if let Some(sec) = doc.section(&fl_sec) {
+                for (bi, key) in BAND_KEYS.iter().enumerate() {
+                    if let Some(v) = sec.get_f32(key) {
+                        eq_fullload[car_idx][bi] = v.clamp(-2.0, 12.0);
+                    }
+                }
+            }
+        }
+
+        Self {
+            amp,
+            number_channels,
+            enable_eq_on_cars,
+            eq_noload,
+            eq_fullload,
+        }
+    }
+
+    /// Loads `audio.ini` from `game_root` (checking `audio.ini` and `Audio.ini`), returning `None`
+    /// when absent.
+    #[must_use]
+    pub fn load_from_game_root(game_root: &std::path::Path) -> Option<Self> {
+        for name in ["audio.ini", "Audio.ini"] {
+            let path = game_root.join(name);
+            if let Ok(bytes) = std::fs::read(&path) {
+                return Some(Self::from_ini(&IniDoc::parse_bytes(&bytes)));
+            }
+        }
+        None
+    }
+}
+
+fn normalize_audio_rel_path(raw: &str) -> String {
+    raw.trim().replace('\\', "/")
+}
+
+fn collect_numbered_prefix(sec: &IniSection, prefix_lower: &str) -> Vec<String> {
+    let mut pairs: Vec<(u32, String)> = Vec::new();
+    for (k, v) in sec.iter() {
+        let kl = k.to_ascii_lowercase();
+        if let Some(num_str) = kl.strip_prefix(prefix_lower)
+            && let Ok(idx) = num_str.parse::<u32>()
+        {
+            let norm = normalize_audio_rel_path(strip_quotes(v));
+            if !norm.is_empty() {
+                pairs.push((idx, norm));
+            }
+        }
+    }
+    pairs.sort_by_key(|(idx, _)| *idx);
+    pairs.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Parsed `Audio/Ambient/europe.ini` (`[AMBIENTFX]`, `RBR!0x004ab5d0`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AmbientFxIni {
+    pub wind: Option<String>,
+    pub birds: Vec<String>,
+}
+
+impl AmbientFxIni {
+    #[must_use]
+    pub fn from_ini(doc: &IniDoc) -> Self {
+        let Some(sec) = doc.section("AMBIENTFX") else {
+            return Self::default();
+        };
+        let wind = sec
+            .get_unquoted("wind")
+            .map(normalize_audio_rel_path)
+            .filter(|s| !s.is_empty());
+        let birds = collect_numbered_prefix(sec, "bird");
+        Self { wind, birds }
+    }
+}
+
+/// Parsed `Audio/Service.ini` (`[SFX::*]`, `RBR!0x004b9410`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceSfxIni {
+    pub background: Option<String>,
+    pub workshop_fx: Vec<String>,
+}
+
+impl ServiceSfxIni {
+    #[must_use]
+    pub fn from_ini(doc: &IniDoc) -> Self {
+        let background = doc
+            .section("SFX::BACKGROUND")
+            .and_then(|s| s.get_unquoted("snd0"))
+            .map(normalize_audio_rel_path)
+            .filter(|s| !s.is_empty());
+        let mut workshop_fx = Vec::new();
+        for name in [
+            "SFX::PNEUMATIC",
+            "SFX::HARDHIT",
+            "SFX::MEDIUMHIT",
+            "SFX::SOFTHIT",
+            "SFX::TOOLS",
+        ] {
+            if let Some(sec) = doc.section(name) {
+                let clips = collect_numbered_prefix(sec, "snd");
+                workshop_fx.extend(clips);
+            }
+        }
+        Self {
+            background,
+            workshop_fx,
+        }
+    }
+}
+
+/// One `[SOUNDDEF::*]` attenuation definition from `Audio/Ingame.ini` (`RBR!0x004d48e0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IngameSoundDef {
+    pub volume: f32,
+    pub outside_volume: f32,
+    pub min_distance: f32,
+    pub max_distance: f32,
+}
+
+impl Default for IngameSoundDef {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            outside_volume: 0.0,
+            min_distance: 10.0,
+            max_distance: 50.0,
+        }
+    }
+}
+
+/// Parsed `Audio/Ingame.ini` (`[SOUNDDEF::*]`, 15 entries; `RBR!0x004d4a70`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IngameSoundDefs {
+    pub defs: BTreeMap<String, IngameSoundDef>,
+}
+
+impl IngameSoundDefs {
+    #[must_use]
+    pub fn from_ini(doc: &IniDoc) -> Self {
+        let mut defs = BTreeMap::new();
+        for sec in doc.sections() {
+            let lower = sec.name.to_ascii_lowercase();
+            let Some(kind) = lower.strip_prefix("sounddef::") else {
+                continue;
+            };
+            let def = IngameSoundDef {
+                volume: sec.get_f32("Volume").unwrap_or(1.0).clamp(0.0, 2.0),
+                outside_volume: sec.get_f32("OutsideVolume").unwrap_or(0.0).clamp(0.0, 2.0),
+                min_distance: sec.get_f32("MinDistance").unwrap_or(10.0).max(0.1),
+                max_distance: sec.get_f32("MaxDistance").unwrap_or(50.0).max(0.1),
+            };
+            defs.insert(kind.to_string(), def);
+        }
+        Self { defs }
+    }
+
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&IngameSoundDef> {
+        self.defs.get(&name.to_ascii_lowercase())
+    }
+}
+
+/// Parsed `Audio/Cars/Effects.ini` (`[CAR::*]`, `[TIRE::SURFACES]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CarEffectsIni {
+    pub exhaust_pops: Vec<String>,
+    pub exhaust_pops_new: Vec<String>,
+    pub suspension: Vec<String>,
+    pub bangs: Vec<String>,
+    pub squeeks: Vec<String>,
+    pub dogrings: Vec<String>,
+    pub driveshaft: Vec<String>,
+    pub transmission: Option<String>,
+    pub gear_changes: Vec<String>,
+    pub ignition: Vec<String>,
+    pub wiper_engine: Option<String>,
+    pub wiper_down: Option<String>,
+    pub wiper_up: Option<String>,
+    pub rumble: Option<String>,
+    pub blow_off_valve: Option<String>,
+    pub turbo: Option<String>,
+    pub offroad: Vec<String>,
+    pub effects: Vec<String>,
+    pub normal_gravel: Option<String>,
+    pub skid_gravel: Option<String>,
+    pub normal_tarmac: Option<String>,
+    pub skid_tarmac: Option<String>,
+    pub normal_snow: Option<String>,
+    pub skid_snow: Option<String>,
+    pub normal_water: Option<String>,
+    pub skid_water: Option<String>,
+}
+
+impl CarEffectsIni {
+    #[must_use]
+    pub fn from_ini(doc: &IniDoc) -> Self {
+        let mut out = Self::default();
+        if let Some(sec) = doc.section("CAR::EXHAUST") {
+            out.exhaust_pops = collect_numbered_prefix(sec, "pop");
+        }
+        if let Some(sec) = doc.section("CAR0::EXHAUSTNEW") {
+            out.exhaust_pops_new = collect_numbered_prefix(sec, "pop");
+        }
+        if let Some(sec) = doc.section("CAR::SUSPENSION") {
+            out.suspension = collect_numbered_prefix(sec, "sus");
+        }
+        if let Some(sec) = doc.section("CAR::BANGS") {
+            out.bangs = collect_numbered_prefix(sec, "bang");
+        }
+        if let Some(sec) = doc.section("CAR::SQUEEKS") {
+            out.squeeks = collect_numbered_prefix(sec, "sqe");
+        }
+        if let Some(sec) = doc.section("CAR::DOGRINGS") {
+            out.dogrings = collect_numbered_prefix(sec, "dr");
+        }
+        if let Some(sec) = doc.section("CAR::DRIVESHAFT") {
+            out.driveshaft = collect_numbered_prefix(sec, "ds");
+        }
+        if let Some(sec) = doc.section("CAR::TRANSMISSION") {
+            out.transmission = sec
+                .get_unquoted("Transmission")
+                .map(normalize_audio_rel_path)
+                .filter(|s| !s.is_empty());
+            out.gear_changes = collect_numbered_prefix(sec, "gearchange");
+        }
+        if let Some(sec) = doc.section("CAR::IGNITION") {
+            out.ignition = collect_numbered_prefix(sec, "ignition");
+        }
+        if let Some(sec) = doc.section("CAR::WIPER") {
+            out.wiper_engine = sec
+                .get_unquoted("WiperEngine")
+                .map(normalize_audio_rel_path)
+                .filter(|s| !s.is_empty());
+            out.wiper_down = sec
+                .get_unquoted("WiperDown")
+                .map(normalize_audio_rel_path)
+                .filter(|s| !s.is_empty());
+            out.wiper_up = sec
+                .get_unquoted("WiperUp")
+                .map(normalize_audio_rel_path)
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(sec) = doc.section("CAR::RUMBLE") {
+            out.rumble = sec
+                .get_unquoted("Rumble")
+                .map(normalize_audio_rel_path)
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(sec) = doc.section("CAR::OTHER") {
+            out.blow_off_valve = sec
+                .get_unquoted("Valve")
+                .map(normalize_audio_rel_path)
+                .filter(|s| !s.is_empty());
+            out.turbo = sec
+                .get_unquoted("Turbo")
+                .map(normalize_audio_rel_path)
+                .filter(|s| !s.is_empty());
+            out.offroad = collect_numbered_prefix(sec, "offroad");
+        }
+        if let Some(sec) = doc.section("CAR::EFFECTS") {
+            out.effects = collect_numbered_prefix(sec, "effect");
+        }
+        if let Some(sec) = doc.section("TIRE::SURFACES") {
+            let get = |k: &str| {
+                sec.get_unquoted(k)
+                    .map(normalize_audio_rel_path)
+                    .filter(|s| !s.is_empty())
+            };
+            out.normal_gravel = get("NormalGravel");
+            out.skid_gravel = get("SkidGravel");
+            out.normal_tarmac = get("NormalTarmac");
+            out.skid_tarmac = get("SkidTarmac");
+            out.normal_snow = get("NormalSnow");
+            out.skid_snow = get("SkidSnow");
+            out.normal_water = get("NormalWater");
+            out.skid_water = get("SkidWater");
+        }
+        out
+    }
+}
+
+/// Parsed `Audio/Impact/Sound.ini` (`[IMPACT::*]`, `RBR!0x004b27c0`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImpactSoundIni {
+    pub addon: Vec<String>,
+    pub branch: Vec<String>,
+    pub glass: Vec<String>,
+    pub various: Vec<String>,
+    pub grus: Vec<String>,
+    pub heavy: Vec<String>,
+    pub medium: Vec<String>,
+    pub shatter: Vec<String>,
+    pub ranged: Vec<String>,
+    pub soft: Vec<String>,
+    pub softmet: Vec<String>,
+    pub speech: Vec<String>,
+}
+
+impl ImpactSoundIni {
+    #[must_use]
+    pub fn from_ini(doc: &IniDoc) -> Self {
+        let get = |name: &str| {
+            doc.section(name)
+                .map(|s| collect_numbered_prefix(s, "snd"))
+                .unwrap_or_default()
+        };
+        Self {
+            addon: get("IMPACT::ADDON"),
+            branch: get("IMPACT::BRANCH"),
+            glass: get("IMPACT::GLASS"),
+            various: get("IMPACT::VARIOUS"),
+            grus: get("IMPACT::GRUS"),
+            heavy: get("IMPACT::HEAVY"),
+            medium: get("IMPACT::MEDIUM"),
+            shatter: get("IMPACT::SHATTER"),
+            ranged: get("IMPACT::RANGED"),
+            soft: get("IMPACT::SOFT"),
+            softmet: get("IMPACT::SOFTMET"),
+            speech: get("IMPACT::SPEECH"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2227,5 +2761,107 @@ Music2 = Audio\Music\rp2.ogg
         assert!(p1.ends_with("rp1.ogg"));
         assert!(p2.ends_with("rp2.ogg"));
         assert_ne!(p1, p2);
+    }
+
+    #[test]
+    fn parses_retail_audio_ini_effects_ambient_service_ingame_and_impact_configs() {
+        // Synthetic unit check for `audio.ini` (including retail typo `EnviormentalReflections`
+        // + CAR6 EQ offsets + `EnableEQOnCars`).
+        let audio_doc = IniDoc::parse_str(
+            r#"
+[AMP::SOUNDS]
+Wind=0.5 ; effects
+Bird=0.25
+Helicopter=0.3
+Horn=0.5
+ImpactScreams=0.5
+EnviormentalReflections=0.85
+[OPTIONS::SOUNDS]
+NumberChannels=64
+EnableEQOnCars=true
+[EQ_NOLOAD::CAR6]
+62Hz=1.0 ; boost +6dB
+125Hz=1.0
+[EQ_FULLLOAD::CAR6]
+62Hz=5.0
+125Hz=3.0
+500Hz=1.0
+1KHz=2.0
+"#,
+        );
+        let cfg = AudioIniConfig::from_ini(&audio_doc);
+        assert!((cfg.amp.wind - 0.5).abs() < 1e-6);
+        assert!((cfg.amp.bird - 0.25).abs() < 1e-6);
+        assert!((cfg.amp.helicopter - 0.3).abs() < 1e-6);
+        assert!((cfg.amp.impact_screams - 0.5).abs() < 1e-6);
+        assert!((cfg.amp.environmental_reflections - 0.85).abs() < 1e-6);
+        assert_eq!(cfg.number_channels, 64);
+        assert!(cfg.enable_eq_on_cars);
+        assert!((cfg.eq_noload[5][1] - 1.0).abs() < 1e-6);
+        assert!((cfg.eq_fullload[5][1] - 5.0).abs() < 1e-6);
+        assert!((cfg.eq_fullload[5][5] - 2.0).abs() < 1e-6);
+
+        // Unity default preserves neutral `1.0` gains for tests without `audio.ini`.
+        let unity = AudioIniConfig::default();
+        assert!((unity.amp.wind - 1.0).abs() < 1e-6);
+        assert!((unity.amp.bird - 1.0).abs() < 1e-6);
+        assert!(!unity.enable_eq_on_cars);
+
+        // Shipped game corpus check when `out/rbr_game/` is present.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("audio.ini").exists() {
+            let real_audio = AudioIniConfig::load_from_game_root(&root).expect("load audio.ini");
+            assert!((real_audio.amp.wind - 0.5).abs() < 1e-6);
+            assert!((real_audio.amp.bird - 0.25).abs() < 1e-6);
+            assert!((real_audio.amp.helicopter - 0.3).abs() < 1e-6);
+            assert!((real_audio.amp.impact_screams - 0.5).abs() < 1e-6);
+            assert!((real_audio.amp.environmental_reflections - 1.0).abs() < 1e-6);
+            assert!(!real_audio.enable_eq_on_cars);
+            assert!((real_audio.eq_fullload[5][1] - 5.0).abs() < 1e-6);
+        }
+        if let Ok(bytes) = std::fs::read(root.join("Audio/Cars/Effects.ini")) {
+            let eff = CarEffectsIni::from_ini(&IniDoc::parse_bytes(&bytes));
+            assert_eq!(eff.suspension.len(), 4);
+            assert_eq!(eff.bangs.len(), 6);
+            assert_eq!(eff.dogrings.len(), 8);
+            assert_eq!(eff.offroad.len(), 7);
+            assert_eq!(
+                eff.blow_off_valve.as_deref(),
+                Some("Audio/Cars/Effects/BlowOffValve")
+            );
+        }
+        if let Ok(bytes) = std::fs::read(root.join("Audio/Impact/Sound.ini")) {
+            let imp = ImpactSoundIni::from_ini(&IniDoc::parse_bytes(&bytes));
+            assert_eq!(imp.heavy.len(), 17);
+            assert_eq!(imp.medium.len(), 10);
+            assert_eq!(imp.softmet.len(), 5);
+            assert_eq!(imp.speech.len(), 2);
+        }
+        if let Ok(dat_bytes) = std::fs::read(root.join("audio.dat"))
+            && let Ok(archive) = crate::dat::DatArchive::parse(&dat_bytes)
+        {
+            if let Some(e) = archive.find_by_path_suffix("ambient/europe.ini")
+                && let Some(raw) = archive.entry_bytes(&dat_bytes, e)
+            {
+                let amb = AmbientFxIni::from_ini(&IniDoc::parse_bytes(raw));
+                assert_eq!(amb.wind.as_deref(), Some("Audio/Ambient/wind"));
+                assert_eq!(amb.birds.len(), 7);
+            }
+            if let Some(e) = archive.find_by_path_suffix("audio/service.ini")
+                && let Some(raw) = archive.entry_bytes(&dat_bytes, e)
+            {
+                let svc = ServiceSfxIni::from_ini(&IniDoc::parse_bytes(raw));
+                assert_eq!(svc.background.as_deref(), Some("Audio/Service/bg"));
+                assert_eq!(svc.workshop_fx.len(), 5);
+            }
+            if let Some(e) = archive.find_by_path_suffix("audio/ingame.ini")
+                && let Some(raw) = archive.entry_bytes(&dat_bytes, e)
+            {
+                let defs = IngameSoundDefs::from_ini(&IniDoc::parse_bytes(raw));
+                assert_eq!(defs.defs.len(), 15);
+                assert!(defs.get("EXHAUST").is_some());
+                assert!(defs.get("GRAVEL").is_some());
+            }
+        }
     }
 }

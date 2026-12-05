@@ -1499,6 +1499,218 @@ impl ProceduralRainSynth {
     }
 }
 
+/// Retail 1st-order bilinear Butterworth lowpass (`RBR!0x004dde60` / `0x004ddeb0`):
+/// `omega = 2*pi*fc`, `a1 = (2*fs - omega)/(2*fs + omega)`, `b0 = b1 = omega/(2*fs + omega)`.
+/// Used at `fc = 1000.0 Hz` to muffle exterior-origin gravel, impact, suspension, and ambient SFX
+/// inside cockpit views (bypassed outside), with zero RT heap allocations.
+#[derive(Debug, Clone, Copy)]
+pub struct RetailInteriorLp {
+    b0: f64,
+    a1: f64,
+    x_prev: f64,
+    y_prev: f64,
+    prepared_sr: f32,
+}
+
+impl Default for RetailInteriorLp {
+    fn default() -> Self {
+        Self::new(48_000.0, 1000.0)
+    }
+}
+
+impl RetailInteriorLp {
+    #[must_use]
+    pub fn new(sample_rate: f32, cutoff_hz: f32) -> Self {
+        let mut lp = Self {
+            b0: 1.0,
+            a1: 0.0,
+            x_prev: 0.0,
+            y_prev: 0.0,
+            prepared_sr: 0.0,
+        };
+        lp.prepare(sample_rate, cutoff_hz);
+        lp
+    }
+
+    pub fn prepare(&mut self, sample_rate: f32, cutoff_hz: f32) {
+        let sr = normalize_sample_rate(sample_rate);
+        if (self.prepared_sr - sr).abs() < 0.5 {
+            return;
+        }
+        let fs = f64::from(sr);
+        let fc = f64::from(sanitize_f32(cutoff_hz, 1000.0)).clamp(50.0, fs * 0.45);
+        let omega = TAU * fc;
+        let denom = 2.0 * fs + omega;
+        self.b0 = omega / denom;
+        self.a1 = (2.0 * fs - omega) / denom;
+        self.prepared_sr = sr;
+    }
+
+    pub fn reset(&mut self) {
+        self.x_prev = 0.0;
+        self.y_prev = 0.0;
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let xf = if x.is_finite() { f64::from(x) } else { 0.0 };
+        let y = self.b0 * (xf + self.x_prev) + self.a1 * self.y_prev;
+        if y.is_finite() {
+            self.x_prev = xf;
+            self.y_prev = if y.abs() < 1e-30 { 0.0 } else { y };
+            y as f32
+        } else {
+            self.x_prev = 0.0;
+            self.y_prev = 0.0;
+            0.0
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BandpassSection {
+    b0: f64,
+    a1: f64,
+    a2: f64,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl BandpassSection {
+    fn prepare(sample_rate: f32, center_hz: f32, q: f32) -> Self {
+        let sr = f64::from(normalize_sample_rate(sample_rate));
+        let f0 = f64::from(center_hz).clamp(20.0, sr * 0.45);
+        let q = f64::from(q).clamp(0.5, 8.0);
+        let w0 = TAU * f0 / sr;
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        // Constant 0 dB peak gain bandpass: H(z) = (alpha - alpha*z^-2) / (a0 - 2cos(w0)*z^-1 + (1-alpha)*z^-2)
+        Self {
+            b0: alpha / a0,
+            a1: (-2.0 * w0.cos()) / a0,
+            a2: (1.0 - alpha) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.x1 = 0.0;
+        self.x2 = 0.0;
+        self.y1 = 0.0;
+        self.y2 = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b0 * (x - self.x2) - self.a1 * self.y1 - self.a2 * self.y2;
+        if y.is_finite() {
+            self.x2 = self.x1;
+            self.x1 = x;
+            self.y2 = self.y1;
+            self.y1 = if y.abs() < 1e-30 { 0.0 } else { y };
+            y
+        } else {
+            self.reset();
+            0.0
+        }
+    }
+}
+
+/// Retail 10-band parallel car engine EQ (`audio.ini` `[OPTIONS::SOUNDS] EnableEQOnCars` +
+/// `[EQ_NOLOAD::CAR1..CAR8]` / `[EQ_FULLLOAD::CAR1..CAR8]`, `RBR!0x004cebc0`, `0x004dda40`).
+/// Fixed inline `[BandpassSection; 10]` state — zero RT heap allocations; active ONLY on stock
+/// `.eng`/fallback `EngineSynth` when enabled in `audio.ini`.
+#[derive(Debug, Clone)]
+pub struct RetailCarTenBandEq {
+    enabled: bool,
+    noload: [f32; 10],
+    fullload: [f32; 10],
+    bands: [BandpassSection; 10],
+    prepared_sr: f32,
+}
+
+impl Default for RetailCarTenBandEq {
+    fn default() -> Self {
+        let mut eq = Self {
+            enabled: false,
+            noload: [0.0; 10],
+            fullload: [0.0; 10],
+            bands: [BandpassSection::default(); 10],
+            prepared_sr: 0.0,
+        };
+        eq.prepare(48_000.0);
+        eq
+    }
+}
+
+impl RetailCarTenBandEq {
+    /// Center frequencies matching `audio.ini` `[EQ_*::CAR*]` keys (`31Hz..16KHz`).
+    pub const BAND_HZ: [f32; 10] = [
+        31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16_000.0,
+    ];
+
+    pub fn configure(&mut self, enabled: bool, noload: [f32; 10], fullload: [f32; 10]) {
+        self.enabled = enabled;
+        for i in 0..10 {
+            self.noload[i] = sanitize_f32(noload[i], 0.0).clamp(-1.0, 8.0);
+            self.fullload[i] = sanitize_f32(fullload[i], 0.0).clamp(-1.0, 8.0);
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn prepare(&mut self, sample_rate: f32) {
+        let sr = normalize_sample_rate(sample_rate);
+        if (self.prepared_sr - sr).abs() < 0.5 {
+            return;
+        }
+        for (i, &hz) in Self::BAND_HZ.iter().enumerate() {
+            self.bands[i] = BandpassSection::prepare(sr, hz, 1.414);
+        }
+        self.prepared_sr = sr;
+    }
+
+    pub fn reset(&mut self) {
+        for b in &mut self.bands {
+            b.reset();
+        }
+    }
+
+    /// Evaluates the parallel 10-band engine EQ interpolated by `load` (`0.0..=1.0`), matching
+    /// `RBR!0x004cebc0` (`g[i] = lerp(noload[i], fullload[i], load)`) and summing with dry signal.
+    #[inline]
+    pub fn process(&mut self, x: f32, load: f32) -> f32 {
+        if !self.enabled {
+            return x;
+        }
+        let xf = if x.is_finite() { f64::from(x) } else { 0.0 };
+        let l = sanitize_f32(load, 0.0).clamp(0.0, 1.0);
+        let mut acc = xf;
+        for i in 0..10 {
+            let g = f64::from(self.noload[i] + (self.fullload[i] - self.noload[i]) * l);
+            let bp = self.bands[i].process(xf);
+            if g.abs() > 1e-6 {
+                acc += g * bp;
+            }
+        }
+        let y = acc as f32;
+        if y.is_finite() {
+            y.clamp(-4.0, 4.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

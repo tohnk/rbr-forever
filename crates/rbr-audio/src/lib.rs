@@ -26,27 +26,54 @@ use std::sync::{Arc, Mutex};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 use rbr_formats::dat::DatArchive;
-use rbr_formats::ini::SoundMusicConfig;
-use rbr_gameplay::StageEvent;
+use rbr_formats::ini::{
+    AmbientFxIni, AudioIniConfig, CarEffectsIni, ImpactSoundIni, IniDoc, ServiceSfxIni,
+    SoundMusicConfig,
+};
+use rbr_gameplay::{DamageSpeechKind, IncidentSpeechKind, StageEvent};
 use rbr_physics::{CarInputs, SurfaceType, VehicleState};
 use thiserror::Error;
 
 pub use decoder::{
     AudioClip, MAX_COMPRESSED_AUDIO_BYTES, MAX_DECODED_FRAMES, StereoAudioClip, decode_audio_bytes,
-    decode_audio_bytes_stereo, decode_ogg, decode_ogg_stereo, decode_wav, decode_wav_stereo,
-    load_audio_file, load_audio_file_stereo,
+    decode_audio_bytes_stereo, decode_ogg, decode_ogg_stereo, decode_wav, decode_wav_loop_points,
+    decode_wav_stereo, load_audio_file, load_audio_file_stereo,
 };
-pub use dsp::{Biquad, BusDspChain, ProceduralRainSynth};
+pub use dsp::{Biquad, BusDspChain, ProceduralRainSynth, RetailCarTenBandEq, RetailInteriorLp};
 pub use engine_synth::{EngineSynth, FmodBankSummary};
 pub use fmod_synth::{
     DiscreteEventOutcome, FmodBankSynth, FmodContinuousEvent, FmodDiscreteEvent,
     FmodDiscreteRuntime, FmodEvalParams, FmodOneShotBank, FmodPcmLoop, FmodTriggeredClip,
 };
 pub use mixer::{
-    AmbientAudioClips, AudioVehicleParams, MAX_CODRIVER_PREVIEW_QUEUE, MAX_CODRIVER_QUEUE,
-    MAX_ONE_SHOTS, MAX_RETIRED_CLIPS, MixerState, MusicMode, SurfaceAudioClass, UiSfxKind,
-    VoiceBus,
+    AmbientAudioClips, AudioVehicleParams, MAX_AMBIENT_POINT_VOICES, MAX_CODRIVER_PREVIEW_QUEUE,
+    MAX_CODRIVER_QUEUE, MAX_ONE_SHOTS, MAX_RETIRED_CLIPS, MixerState, MusicMode, SpeechPriority,
+    SurfaceAudioClass, UiSfxKind, VoiceBus,
 };
+
+/// Maps an RSF `Plugins/PaceNote/` voice pack path (e.g. `"french/male/christophe"`) to the
+/// retail 3-letter `Audio/Speech/Broken/<Loc>/` & `Audio/RallyIncident/<Loc>/` directory
+/// (`RBR!0x004b8030`: `Czh`, `Eng`, `Fre`, `Ger`, `Ita`, `Pol`, `Spa`; defaults to `"Eng"`).
+#[must_use]
+pub fn locale_dir_for_voice_pack(voice_pack: Option<&str>) -> &'static str {
+    let Some(raw) = voice_pack else {
+        return "Eng";
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    let head = lower
+        .split(['/', '\\', '_', '-', ' '])
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    match head {
+        "czech" | "czh" | "cz" | "cs" => "Czh",
+        "french" | "fre" | "fr" | "francais" => "Fre",
+        "german" | "ger" | "de" | "deutsch" => "Ger",
+        "italian" | "ita" | "it" | "italiano" => "Ita",
+        "polish" | "pol" | "pl" | "polski" => "Pol",
+        "spanish" | "spa" | "es" | "espanol" => "Spa",
+        _ => "Eng",
+    }
+}
 
 /// Maximum queued RT commands retained in the bounded producer->callback mailbox.
 pub const MAX_PENDING_COMMANDS: usize = 128;
@@ -147,7 +174,13 @@ struct AtomicVehicleParams {
     gravel_debris_rate: AtomicU32,
     wall_reflection_l: AtomicU32,
     wall_reflection_r: AtomicU32,
+    refl_dist_l_m: AtomicU32,
+    refl_dist_r_m: AtomicU32,
     doppler_ratio: AtomicU32,
+    tv_cam_active: AtomicBool,
+    heli_level: AtomicU32,
+    heli_use_cockpit_clip: AtomicBool,
+    service_ambience_level: AtomicU32,
     source_pan: AtomicU32,
     surface_class: AtomicU8,
     interior_view: AtomicBool,
@@ -188,7 +221,13 @@ impl AtomicVehicleParams {
             gravel_debris_rate: AtomicU32::new(init.gravel_debris_rate.to_bits()),
             wall_reflection_l: AtomicU32::new(init.wall_reflection_l.to_bits()),
             wall_reflection_r: AtomicU32::new(init.wall_reflection_r.to_bits()),
+            refl_dist_l_m: AtomicU32::new(init.refl_dist_l_m.to_bits()),
+            refl_dist_r_m: AtomicU32::new(init.refl_dist_r_m.to_bits()),
             doppler_ratio: AtomicU32::new(init.doppler_ratio.to_bits()),
+            tv_cam_active: AtomicBool::new(init.tv_cam_active),
+            heli_level: AtomicU32::new(init.heli_level.to_bits()),
+            heli_use_cockpit_clip: AtomicBool::new(init.heli_use_cockpit_clip),
+            service_ambience_level: AtomicU32::new(init.service_ambience_level.to_bits()),
             source_pan: AtomicU32::new(init.source_pan.to_bits()),
             surface_class: AtomicU8::new(init.surface_class as u8),
             interior_view: AtomicBool::new(init.interior_view),
@@ -264,8 +303,26 @@ impl AtomicVehicleParams {
             sanitize_f32(p.wall_reflection_r, 0.0).to_bits(),
             Ordering::Relaxed,
         );
+        self.refl_dist_l_m.store(
+            sanitize_f32(p.refl_dist_l_m, 5.78).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.refl_dist_r_m.store(
+            sanitize_f32(p.refl_dist_r_m, 7.82).to_bits(),
+            Ordering::Relaxed,
+        );
         self.doppler_ratio
             .store(sanitize_f32(p.doppler_ratio, 1.0).to_bits(), Ordering::Relaxed);
+        self.tv_cam_active
+            .store(p.tv_cam_active, Ordering::Relaxed);
+        self.heli_level
+            .store(sanitize_f32(p.heli_level, 0.0).to_bits(), Ordering::Relaxed);
+        self.heli_use_cockpit_clip
+            .store(p.heli_use_cockpit_clip, Ordering::Relaxed);
+        self.service_ambience_level.store(
+            sanitize_f32(p.service_ambience_level, 0.0).to_bits(),
+            Ordering::Relaxed,
+        );
         self.source_pan
             .store(sanitize_f32(p.source_pan, 0.0).to_bits(), Ordering::Relaxed);
         self.surface_class
@@ -316,6 +373,13 @@ impl AtomicVehicleParams {
         self.music_mode.store(mode as u8, Ordering::Relaxed);
     }
 
+    fn set_service_ambience_level(&self, level: f32) {
+        self.service_ambience_level.store(
+            sanitize_f32(level, 0.0).clamp(0.0, 1.0).to_bits(),
+            Ordering::Relaxed,
+        );
+    }
+
     fn set_replay_track_idx(&self, idx: u16) {
         self.replay_track_idx.store(idx, Ordering::Relaxed);
     }
@@ -364,7 +428,15 @@ impl AtomicVehicleParams {
                 gravel_debris_rate: f32::from_bits(self.gravel_debris_rate.load(Ordering::Relaxed)),
                 wall_reflection_l: f32::from_bits(self.wall_reflection_l.load(Ordering::Relaxed)),
                 wall_reflection_r: f32::from_bits(self.wall_reflection_r.load(Ordering::Relaxed)),
+                refl_dist_l_m: f32::from_bits(self.refl_dist_l_m.load(Ordering::Relaxed)),
+                refl_dist_r_m: f32::from_bits(self.refl_dist_r_m.load(Ordering::Relaxed)),
                 doppler_ratio: f32::from_bits(self.doppler_ratio.load(Ordering::Relaxed)),
+                tv_cam_active: self.tv_cam_active.load(Ordering::Relaxed),
+                heli_level: f32::from_bits(self.heli_level.load(Ordering::Relaxed)),
+                heli_use_cockpit_clip: self.heli_use_cockpit_clip.load(Ordering::Relaxed),
+                service_ambience_level: f32::from_bits(
+                    self.service_ambience_level.load(Ordering::Relaxed),
+                ),
                 source_pan: f32::from_bits(self.source_pan.load(Ordering::Relaxed)),
                 surface_class,
                 interior_view: self.interior_view.load(Ordering::Relaxed),
@@ -404,8 +476,18 @@ enum AudioCommand {
         pitch: f32,
         pan: f32,
         bus: VoiceBus,
+        exterior_origin: bool,
     },
     EnqueueCodriverClip(Arc<AudioClip>),
+    EnqueueSpeechClip {
+        clip: Arc<AudioClip>,
+        priority: SpeechPriority,
+        gain: f32,
+    },
+    PlayImpactReaction {
+        clip: Arc<AudioClip>,
+        gain: f32,
+    },
     ClearCodriverQueue,
     EnqueueCodriverPreviewClip(Arc<AudioClip>),
     ClearCodriverPreviewQueue,
@@ -441,6 +523,8 @@ impl AudioCommand {
             self,
             Self::PlayOneShot { .. }
                 | Self::EnqueueCodriverClip(_)
+                | Self::EnqueueSpeechClip { .. }
+                | Self::PlayImpactReaction { .. }
                 | Self::EnqueueCodriverPreviewClip(_)
         )
     }
@@ -450,6 +534,8 @@ impl AudioCommand {
         match self {
             Self::PlayOneShot { clip, .. }
             | Self::EnqueueCodriverClip(clip)
+            | Self::EnqueueSpeechClip { clip, .. }
+            | Self::PlayImpactReaction { clip, .. }
             | Self::EnqueueCodriverPreviewClip(clip) => Some(clip),
             Self::ClearCodriverQueue
             | Self::ClearCodriverPreviewQueue
@@ -548,7 +634,9 @@ impl AudioMailbox {
             while let Some((cmd_gen, cmd)) = inner.queue.pop_front() {
                 if matches!(
                     cmd,
-                    AudioCommand::EnqueueCodriverClip(_) | AudioCommand::ClearCodriverQueue
+                    AudioCommand::EnqueueCodriverClip(_)
+                        | AudioCommand::EnqueueSpeechClip { .. }
+                        | AudioCommand::ClearCodriverQueue
                 ) {
                     if let Some(clip) = cmd.into_clip() {
                         to_drop.push(clip);
@@ -776,16 +864,40 @@ fn sync_mixer_inputs(
                     pitch,
                     pan,
                     bus,
+                    exterior_origin,
                 } => {
-                    if let Err(returned) =
-                        mixer.try_play_one_shot_on_bus(clip, gain, pitch, pan, bus)
-                        && inner.retired.len() < inner.retired.capacity()
+                    if let Err(returned) = mixer.try_play_one_shot_with_origin(
+                        clip,
+                        gain,
+                        pitch,
+                        pan,
+                        bus,
+                        exterior_origin,
+                    ) && inner.retired.len() < inner.retired.capacity()
                     {
                         inner.retired.push(returned);
                     }
                 }
                 AudioCommand::EnqueueCodriverClip(clip) => {
                     if let Err(returned) = mixer.try_enqueue_codriver_clip(clip)
+                        && inner.retired.len() < inner.retired.capacity()
+                    {
+                        inner.retired.push(returned);
+                    }
+                }
+                AudioCommand::EnqueueSpeechClip {
+                    clip,
+                    priority,
+                    gain,
+                } => {
+                    if let Err(returned) = mixer.try_enqueue_speech_clip(clip, priority, gain)
+                        && inner.retired.len() < inner.retired.capacity()
+                    {
+                        inner.retired.push(returned);
+                    }
+                }
+                AudioCommand::PlayImpactReaction { clip, gain } => {
+                    if let Err(returned) = mixer.try_play_impact_reaction(clip, gain)
                         && inner.retired.len() < inner.retired.capacity()
                     {
                         inner.retired.push(returned);
@@ -841,12 +953,26 @@ struct SoundEffectBank {
     /// Pre-synthesized fallback countdown chimes kept alive on main thread (zero RT Arc drops).
     countdown_fallback: [Arc<AudioClip>; 4],
     dogring: Vec<Arc<AudioClip>>,
+    gear_changes: Vec<Arc<AudioClip>>,
     bov: Vec<Arc<AudioClip>>,
     bangs: Vec<Arc<AudioClip>>,
+    suspension_hits: Vec<Arc<AudioClip>>,
     impacts_hard: Vec<Arc<AudioClip>>,
     impacts_wood: Vec<Arc<AudioClip>>,
     impacts_panel: Vec<Arc<AudioClip>>,
     impacts_soft: Vec<Arc<AudioClip>>,
+    /// Localized `Audio/Speech/Broken/<Loc>/*.ogg` (`DamageSpeechKind::ALL` order).
+    damage_speech: [Option<Arc<AudioClip>>; 8],
+    /// Localized `Audio/RallyIncident/<Loc>/snd_chopper.wav`.
+    incident_chopper: Option<Arc<AudioClip>>,
+    /// `Audio/Incident/sendheli.ogg`.
+    incident_sendheli: Option<Arc<AudioClip>>,
+    /// `Audio/Incident/w_way1.ogg`, `w_way2.ogg`.
+    incident_wrong_way: Vec<Arc<AudioClip>>,
+    /// `[IMPACT::SPEECH]` (`ugh.wav`, `ughhard.wav`).
+    impact_speech: Vec<Arc<AudioClip>>,
+    /// Trackside spectator siren (`Audio/Ambient/siren.wav`, `RBR!0x004d5d00`).
+    siren: Option<Arc<AudioClip>>,
     wiper_up: Option<Arc<AudioClip>>,
     wiper_down: Option<Arc<AudioClip>>,
     wiper_eng: Option<Arc<AudioClip>>,
@@ -875,6 +1001,7 @@ pub struct AudioEngine {
     mailbox: Arc<AudioMailbox>,
     sfx: SoundEffectBank,
     fmod_oneshots: Option<FmodOneShotBank>,
+    audio_ini: AudioIniConfig,
     sound_music_cfg: SoundMusicConfig,
     replay_track_paths: Vec<String>,
     replay_stage_slot: u32,
@@ -890,7 +1017,14 @@ pub struct AudioEngine {
     crowd_level: f32,
     wall_reflection_l: f32,
     wall_reflection_r: f32,
+    refl_dist_l_m: f32,
+    refl_dist_r_m: f32,
     doppler_ratio: f32,
+    tv_cam_active: bool,
+    heli_level: f32,
+    heli_use_cockpit_clip: bool,
+    service_ambience_level: f32,
+    speech_locale: &'static str,
     music_mode: MusicMode,
     vehicle_paused: bool,
     codriver_cache: HashMap<PathBuf, Arc<AudioClip>>,
@@ -965,11 +1099,17 @@ impl AudioEngine {
             .as_deref()
             .zip(dat_archive.as_ref());
 
+        let audio_ini_opt = AudioIniConfig::load_from_game_root(game_root);
+        let audio_ini = audio_ini_opt.clone().unwrap_or_default();
+
         let (ambient_clips, sound_music_cfg, replay_track_paths) =
             load_ambient_clips(game_root, dat_ctx);
-        let mixer = MixerState::new(48_000.0, engine, normal_clips, skid_clips)
+        let mut mixer = MixerState::new(48_000.0, engine, normal_clips, skid_clips)
             .with_fmod_oneshots(fmod_oneshots.clone())
             .with_ambient_clips(ambient_clips);
+        if let Some(cfg) = &audio_ini_opt {
+            mixer = mixer.with_audio_ini(cfg, car_slot);
+        }
 
         let shared_params = Arc::new(AtomicVehicleParams::new(AudioVehicleParams::default()));
         let mailbox = Arc::new(AudioMailbox::new());
@@ -992,7 +1132,8 @@ impl AudioEngine {
             }
         };
 
-        let sfx = load_sound_effect_bank(game_root, dat_ctx, sample_rate);
+        let speech_locale = "Eng";
+        let sfx = load_sound_effect_bank(game_root, dat_ctx, sample_rate, speech_locale);
 
         Self {
             sample_rate,
@@ -1006,6 +1147,7 @@ impl AudioEngine {
             mailbox,
             sfx,
             fmod_oneshots,
+            audio_ini,
             sound_music_cfg,
             replay_track_paths,
             replay_stage_slot,
@@ -1021,13 +1163,65 @@ impl AudioEngine {
             crowd_level: 0.0,
             wall_reflection_l: 0.0,
             wall_reflection_r: 0.0,
+            refl_dist_l_m: 5.78,
+            refl_dist_r_m: 7.82,
             doppler_ratio: 1.0,
+            tv_cam_active: false,
+            heli_level: 0.0,
+            heli_use_cockpit_clip: false,
+            service_ambience_level: 0.0,
+            speech_locale,
             music_mode: MusicMode::Off,
             vehicle_paused: false,
             codriver_cache: HashMap::new(),
             rng_counter: 0,
             muted: false,
         }
+    }
+
+    #[must_use]
+    pub fn audio_ini(&self) -> &AudioIniConfig {
+        &self.audio_ini
+    }
+
+    #[must_use]
+    pub fn speech_locale(&self) -> &'static str {
+        self.speech_locale
+    }
+
+    /// Diagnostic summary of loaded retail speech/incident/ambient SFX pools:
+    /// `(damage_clip_count, has_chopper, has_sendheli, wrong_way_count, impact_speech_count, has_siren, bov_count, hard_impacts, panel_impacts, soft_impacts, bangs_count)`.
+    #[must_use]
+    pub fn loaded_sfx_counts(&self) -> (usize, bool, bool, usize, usize, bool, usize, usize, usize, usize, usize) {
+        (
+            self.sfx.damage_speech.iter().filter(|c| c.is_some()).count(),
+            self.sfx.incident_chopper.is_some(),
+            self.sfx.incident_sendheli.is_some(),
+            self.sfx.incident_wrong_way.len(),
+            self.sfx.impact_speech.len(),
+            self.sfx.siren.is_some(),
+            self.sfx.bov.len(),
+            self.sfx.impacts_hard.len(),
+            self.sfx.impacts_panel.len(),
+            self.sfx.impacts_soft.len(),
+            self.sfx.bangs.len(),
+        )
+    }
+
+    /// Reloads localized `Audio/Speech/Broken/<Loc>/*.ogg` and `Audio/RallyIncident/<Loc>/snd_chopper.wav`
+    /// off the RT thread when the user switches co-driver voice pack (`RBR!0x004b8030`).
+    pub fn set_speech_locale_for_voice_pack(&mut self, game_root: &Path, voice_pack: Option<&str>) {
+        let loc = locale_dir_for_voice_pack(voice_pack);
+        if loc == self.speech_locale {
+            return;
+        }
+        let dat_bytes = std::fs::read(game_root.join("audio.dat")).ok();
+        let dat_archive = dat_bytes.as_deref().and_then(|b| DatArchive::parse(b).ok());
+        let dat_ctx = dat_bytes.as_deref().zip(dat_archive.as_ref());
+        let (damage_speech, incident_chopper) = load_localized_speech_clips(game_root, dat_ctx, loc);
+        self.sfx.damage_speech = damage_speech;
+        self.sfx.incident_chopper = incident_chopper;
+        self.speech_locale = loc;
     }
 
     #[must_use]
@@ -1068,7 +1262,48 @@ impl AudioEngine {
     pub fn set_spatial_acoustics(&mut self, refl_l: f32, refl_r: f32, doppler_ratio: f32) {
         self.wall_reflection_l = sanitize_f32(refl_l, 0.0).clamp(0.0, 1.0);
         self.wall_reflection_r = sanitize_f32(refl_r, 0.0).clamp(0.0, 1.0);
+        self.refl_dist_l_m = 5.78;
+        self.refl_dist_r_m = 7.82;
         self.doppler_ratio = sanitize_f32(doppler_ratio, 1.0).clamp(0.70, 1.40);
+    }
+
+    /// Updates stereo `.dls` environmental reflections with explicit authored left/right path
+    /// distances in meters (`prop_kind 21..=24`, `RBR!0x00477e46 -> 0x004acba4`) and Doppler ratio.
+    pub fn set_spatial_acoustics_with_distances(
+        &mut self,
+        refl_l: f32,
+        refl_r: f32,
+        dist_l_m: f32,
+        dist_r_m: f32,
+        doppler_ratio: f32,
+    ) {
+        self.wall_reflection_l = sanitize_f32(refl_l, 0.0).clamp(0.0, 1.0);
+        self.wall_reflection_r = sanitize_f32(refl_r, 0.0).clamp(0.0, 1.0);
+        self.refl_dist_l_m = sanitize_f32(dist_l_m, 5.78).clamp(1.0, 190.0);
+        self.refl_dist_r_m = sanitize_f32(dist_r_m, 7.82).clamp(1.0, 190.0);
+        self.doppler_ratio = sanitize_f32(doppler_ratio, 1.0).clamp(0.70, 1.40);
+    }
+
+    /// Updates Trackside TV camera ambience state (exterior birds gate + `.dls` Sec3 `flags & 0x2`
+    /// helicopter rotor loop selection, `RBR!0x004ab1b0` / `0x004d5800`).
+    pub fn set_tv_camera_audio(&mut self, tv_cam_active: bool, heli_level: f32, heli_cockpit: bool) {
+        self.tv_cam_active = tv_cam_active;
+        self.heli_level = sanitize_f32(heli_level, 0.0).clamp(0.0, 1.0);
+        self.heli_use_cockpit_clip = heli_cockpit;
+    }
+
+    /// Triggers the retail trackside spectator airhorn/siren (`Audio/Ambient/siren.wav`,
+    /// `RBR!0x004d5d00 -> 0x004d5bf0`) scaled by `audio.ini[AMP::SOUNDS].Horn` on `VoiceBus::Stage`.
+    pub fn trigger_spectator_siren(&mut self) {
+        if self.muted {
+            return;
+        }
+        if let Some(clip) = &self.sfx.siren {
+            let gain = (0.80 * self.audio_ini.amp.horn).clamp(0.0, 1.0);
+            if gain > 1e-4 {
+                self.play_exterior_one_shot_panned(Arc::clone(clip), gain, 1.0, 0.0);
+            }
+        }
     }
 
     /// Updates the stage selector & seed used for `[MUSICPC::REPLAY]` selection (`RBR!0x004b4760`).
@@ -1116,6 +1351,9 @@ impl AudioEngine {
         }
         self.music_mode = mode;
         self.shared_params.set_music_mode(mode);
+        let svc_lvl = if mode == MusicMode::ServicePark { 1.0 } else { 0.0 };
+        self.service_ambience_level = svc_lvl;
+        self.shared_params.set_service_ambience_level(svc_lvl);
     }
 
     /// Computes listener-relative 3D stereo pan in `[-1.0, 1.0]` for all four wheels
@@ -1185,6 +1423,24 @@ impl AudioEngine {
         }
     }
 
+    /// Triggers a retail suspension bottom-out/jounce thump (`Effects.ini` `[CAR::SUSPENSION]`,
+    /// `RBR!0x004d785f`), scaled by `audio.ini[AMP::SOUNDS].Suspension` with interior LP gating.
+    pub fn trigger_suspension_hit(&mut self, intensity: f32) {
+        if self.muted || self.sfx.suspension_hits.is_empty() {
+            return;
+        }
+        let inten = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
+        if inten < 0.1 {
+            return;
+        }
+        let gain = (0.20 + inten * 0.45) * self.audio_ini.amp.suspension;
+        if gain > 1e-4 {
+            let idx = self.next_idx(self.sfx.suspension_hits.len());
+            let clip = Arc::clone(&self.sfx.suspension_hits[idx]);
+            self.play_exterior_one_shot_panned(clip, gain, 0.92 + (idx as f32) * 0.05, 0.0);
+        }
+    }
+
     /// Triggers a spatialized collision/prop impact sound (`pan` in `[-1.0, 1.0]`).
     pub fn trigger_impact(&mut self, intensity: f32, kind: ImpactAudioKind, pan: f32) {
         if self.muted {
@@ -1233,8 +1489,10 @@ impl AudioEngine {
             Arc::clone(&fallback[idx])
         };
         let pitch = 0.88 + ((idx % 5) as f32) * 0.06;
-        let gain = (0.28 + intensity * 0.62) * if self.last_interior_view { 0.90 } else { 1.0 };
-        self.play_one_shot_panned(clip, gain, pitch, pan);
+        let gain = (0.28 + intensity * 0.62)
+            * if self.last_interior_view { 0.90 } else { 1.0 }
+            * self.audio_ini.amp.impacts;
+        self.play_exterior_one_shot_panned(clip, gain, pitch, pan);
     }
 
     /// Triggers a water-crossing splash transient when entering a `.col` water ford.
@@ -1244,10 +1502,11 @@ impl AudioEngine {
         }
         let intensity = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
         if let Some(clip) = &self.sfx.water_splash {
-            self.play_one_shot(
+            self.play_exterior_one_shot_panned(
                 Arc::clone(clip),
                 (0.32 + intensity * 0.50).clamp(0.0, 0.90),
                 0.95,
+                0.0,
             );
         }
     }
@@ -1286,7 +1545,10 @@ impl AudioEngine {
         }
         let scale = if interior_view { 1.0 } else { 0.35 };
         if let Some(eng) = &self.sfx.wiper_eng {
-            self.play_one_shot(Arc::clone(eng), 0.22 * scale, 1.0);
+            let g = 0.85 * scale * self.audio_ini.amp.wiper_engine;
+            if g > 1e-4 {
+                self.play_one_shot(Arc::clone(eng), g, 1.0);
+            }
         }
         let swipe = if moving_up {
             self.sfx.wiper_up.as_ref()
@@ -1294,7 +1556,10 @@ impl AudioEngine {
             self.sfx.wiper_down.as_ref()
         };
         if let Some(clip) = swipe {
-            self.play_one_shot(Arc::clone(clip), 0.28 * scale, 1.0);
+            let g = 1.0 * scale * self.audio_ini.amp.wiper;
+            if g > 1e-4 {
+                self.play_one_shot(Arc::clone(clip), g, 1.0);
+            }
         }
     }
 
@@ -1498,7 +1763,13 @@ impl AudioEngine {
                 gravel_debris_rate,
                 wall_reflection_l: self.wall_reflection_l,
                 wall_reflection_r: self.wall_reflection_r,
+                refl_dist_l_m: self.refl_dist_l_m,
+                refl_dist_r_m: self.refl_dist_r_m,
                 doppler_ratio: self.doppler_ratio,
+                tv_cam_active: self.tv_cam_active,
+                heli_level: self.heli_level,
+                heli_use_cockpit_clip: self.heli_use_cockpit_clip,
+                service_ambience_level: self.service_ambience_level,
                 surface_class: dominant_surf,
                 interior_view,
                 music_mode: self.music_mode,
@@ -1567,7 +1838,13 @@ impl AudioEngine {
                 gravel_debris_rate: 0.0,
                 wall_reflection_l: self.wall_reflection_l,
                 wall_reflection_r: self.wall_reflection_r,
+                refl_dist_l_m: self.refl_dist_l_m,
+                refl_dist_r_m: self.refl_dist_r_m,
                 doppler_ratio: sanitize_f32(frame.doppler_ratio, 1.0).clamp(0.70, 1.40),
+                tv_cam_active: self.tv_cam_active,
+                heli_level: self.heli_level,
+                heli_use_cockpit_clip: self.heli_use_cockpit_clip,
+                service_ambience_level: self.service_ambience_level,
                 surface_class: dominant_surf,
                 interior_view: frame.interior_view,
                 music_mode: self.music_mode,
@@ -1661,6 +1938,67 @@ impl AudioEngine {
                         }
                     }
                 }
+                StageEvent::DamageSpeech(kind) => {
+                    // Retail `RBR!0x004ab95c`: suppress damage callouts in Replay mode;
+                    // enqueue behind active/queued pacenotes (never stomping corner notes).
+                    if self.music_mode != MusicMode::Replay
+                        && let Some(clip) = &self.sfx.damage_speech[kind.index()]
+                    {
+                        self.mailbox.push_bounded(AudioCommand::EnqueueSpeechClip {
+                            clip: Arc::clone(clip),
+                            priority: SpeechPriority::Damage,
+                            gain: 0.92,
+                        });
+                    }
+                }
+                StageEvent::IncidentSpeech(kind) => {
+                    // Retail `RBR!0x00577567`: suppress incident callouts in Replay mode.
+                    if self.music_mode != MusicMode::Replay {
+                        let clip_opt = match kind {
+                            IncidentSpeechKind::SpectatorChopper => {
+                                self.sfx.incident_chopper.as_ref().map(Arc::clone)
+                            }
+                            IncidentSpeechKind::SendHeli => {
+                                self.sfx.incident_sendheli.as_ref().map(Arc::clone)
+                            }
+                            IncidentSpeechKind::WrongWay => {
+                                if !self.sfx.incident_wrong_way.is_empty() {
+                                    let idx = self.next_idx(self.sfx.incident_wrong_way.len());
+                                    Some(Arc::clone(&self.sfx.incident_wrong_way[idx]))
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        if let Some(clip) = clip_opt {
+                            self.mailbox.push_bounded(AudioCommand::EnqueueSpeechClip {
+                                clip,
+                                priority: SpeechPriority::Incident,
+                                gain: 0.95,
+                            });
+                        }
+                    }
+                }
+                StageEvent::ImpactReaction { intensity } => {
+                    // Retail `CCollisionSnd` (`RBR!0x004b29d7`): interior view only, suppressed
+                    // in Replay mode, scaled by `audio.ini[AMP::SOUNDS].ImpactScreams` (0.5).
+                    // Plays on dedicated 1-slot voice so it overlays without stomping pacenotes!
+                    if self.music_mode != MusicMode::Replay
+                        && self.last_interior_view
+                        && !self.sfx.impact_speech.is_empty()
+                    {
+                        let inten = sanitize_f32(*intensity, 0.5).clamp(0.25, 1.0);
+                        let gain = (0.75 + 0.25 * inten) * self.audio_ini.amp.impact_screams;
+                        if gain > 1e-4 {
+                            let idx = self.next_idx(self.sfx.impact_speech.len());
+                            let clip = Arc::clone(&self.sfx.impact_speech[idx]);
+                            self.mailbox.push_bounded(AudioCommand::PlayImpactReaction {
+                                clip,
+                                gain,
+                            });
+                        }
+                    }
+                }
                 StageEvent::GearChanged { new_gear, .. } => {
                     if self
                         .fmod_oneshots
@@ -1677,6 +2015,10 @@ impl AudioEngine {
                         let idx = self.next_idx(self.sfx.dogring.len());
                         let clip = Arc::clone(&self.sfx.dogring[idx]);
                         self.play_one_shot(clip, 0.45, 1.0);
+                    } else if !self.sfx.gear_changes.is_empty() {
+                        let idx = self.next_idx(self.sfx.gear_changes.len());
+                        let clip = Arc::clone(&self.sfx.gear_changes[idx]);
+                        self.play_one_shot(clip, 0.42, 1.0);
                     }
                 }
                 StageEvent::TurboBlowOff { intensity } => {
@@ -1695,7 +2037,11 @@ impl AudioEngine {
                     } else if !self.sfx.bov.is_empty() {
                         let idx = self.next_idx(self.sfx.bov.len());
                         let clip = Arc::clone(&self.sfx.bov[idx]);
-                        self.play_one_shot(clip, 0.42 * inten.clamp(0.3, 1.0), 1.0);
+                        self.play_one_shot(
+                            clip,
+                            0.42 * inten.clamp(0.3, 1.0) * self.audio_ini.amp.blow_off_valve,
+                            1.0,
+                        );
                     }
                 }
                 StageEvent::ExhaustBackfire { intensity } => {
@@ -1715,7 +2061,11 @@ impl AudioEngine {
                     } else if !self.sfx.bangs.is_empty() {
                         let idx = self.next_idx(self.sfx.bangs.len());
                         let clip = Arc::clone(&self.sfx.bangs[idx]);
-                        self.play_one_shot(clip, 0.55 * inten.clamp(0.3, 1.0), 1.0);
+                        self.play_one_shot(
+                            clip,
+                            0.95 * inten.clamp(0.3, 1.0) * self.audio_ini.amp.bang,
+                            1.0,
+                        );
                     }
                 }
                 StageEvent::ChassisImpact { intensity } => {
@@ -1734,7 +2084,12 @@ impl AudioEngine {
         self.prev_broken_props = 0;
         self.wall_reflection_l = 0.0;
         self.wall_reflection_r = 0.0;
+        self.refl_dist_l_m = 5.78;
+        self.refl_dist_r_m = 7.82;
         self.doppler_ratio = 1.0;
+        self.tv_cam_active = false;
+        self.heli_level = 0.0;
+        self.heli_use_cockpit_clip = false;
         self.mailbox
             .request_stage_reset_with_gear(gear_idx, &self.shared_params);
     }
@@ -1749,7 +2104,12 @@ impl AudioEngine {
         self.prev_broken_props = vehicle.broken_props_count;
         self.wall_reflection_l = 0.0;
         self.wall_reflection_r = 0.0;
+        self.refl_dist_l_m = 5.78;
+        self.refl_dist_r_m = 7.82;
         self.doppler_ratio = 1.0;
+        self.tv_cam_active = false;
+        self.heli_level = 0.0;
+        self.heli_use_cockpit_clip = false;
         self.mailbox
             .request_stage_reset_with_gear(vehicle.gear_idx as i32, &self.shared_params);
     }
@@ -1838,6 +2198,17 @@ impl AudioEngine {
         self.play_one_shot_on_bus(clip, gain, pitch, pan, VoiceBus::Stage);
     }
 
+    fn play_exterior_one_shot_panned(&self, clip: Arc<AudioClip>, gain: f32, pitch: f32, pan: f32) {
+        self.mailbox.push_bounded(AudioCommand::PlayOneShot {
+            clip,
+            gain,
+            pitch,
+            pan,
+            bus: VoiceBus::Stage,
+            exterior_origin: true,
+        });
+    }
+
     fn play_one_shot_on_bus(
         &self,
         clip: Arc<AudioClip>,
@@ -1852,6 +2223,7 @@ impl AudioEngine {
             pitch,
             pan,
             bus,
+            exterior_origin: false,
         });
     }
 
@@ -1975,23 +2347,195 @@ fn load_music_track_stereo(
 ///
 /// Provenance: rbr_sse_non4gb:0x004aae10, rbr_sse_non4gb:0x004b4760, rbr_sse_non4gb:0x004d69a0,
 /// rbr_sse_non4gb:0x004d6cb0, rbr_sse_non4gb:0x004d7330
+fn load_dat_bytes<'a>(
+    dat: Option<(&'a [u8], &'a DatArchive)>,
+    path_suffix: &str,
+) -> Option<&'a [u8]> {
+    let (bytes, archive) = dat?;
+    let entry = archive.find_by_path_suffix(path_suffix)?;
+    archive.entry_bytes(bytes, entry)
+}
+
+fn load_ini_loose_or_dat(
+    game_root: &Path,
+    dat: Option<(&[u8], &DatArchive)>,
+    loose_rel: &str,
+    dat_suffix: &str,
+) -> Option<IniDoc> {
+    if let Ok(bytes) = std::fs::read(game_root.join(loose_rel)) {
+        return Some(IniDoc::parse_bytes(&bytes));
+    }
+    load_dat_bytes(dat, dat_suffix).map(IniDoc::parse_bytes)
+}
+
+/// Resolves an INI-referenced audio path (e.g. `"Audio/Ambient/Europe/bird01"` or with `.wav`/`.ogg`)
+/// loose-first from `game_root` (matching RSF override semantics), falling back to `audio.dat`.
+fn load_audio_rel(
+    game_root: &Path,
+    dat: Option<(&[u8], &DatArchive)>,
+    rel: &str,
+    default_ext: &str,
+) -> Option<Arc<AudioClip>> {
+    let clean = rel.trim().replace('\\', "/");
+    let has_ext = clean.to_ascii_lowercase().ends_with(".wav")
+        || clean.to_ascii_lowercase().ends_with(".ogg");
+    let full = if has_ext {
+        clean
+    } else {
+        format!("{clean}.{default_ext}")
+    };
+    if let Some(c) = load_clip_opt(&game_root.join(&full)) {
+        return Some(c);
+    }
+    let suffix = full
+        .strip_prefix("Audio/")
+        .or_else(|| full.strip_prefix("audio/"))
+        .unwrap_or(&full)
+        .to_ascii_lowercase();
+    load_dat_clip(dat, &suffix)
+}
+
+/// Loads a WAV clip loose-first over `audio.dat` while also extracting optional RIFF `smpl`
+/// loop points (`heli_g.wav` `0..62975`, `heli_r.wav` `0..59004`).
+fn load_wav_with_loop(
+    game_root: &Path,
+    dat: Option<(&[u8], &DatArchive)>,
+    loose_rel: &str,
+    dat_suffix: &str,
+) -> (Option<Arc<AudioClip>>, Option<(u32, u32)>) {
+    if let Ok(raw) = std::fs::read(game_root.join(loose_rel))
+        && let Ok(clip) = decode_audio_bytes(&raw)
+    {
+        let lp = decode_wav_loop_points(&raw);
+        return (Some(Arc::new(clip)), lp);
+    }
+    if let Some(raw) = load_dat_bytes(dat, dat_suffix)
+        && let Ok(clip) = decode_audio_bytes(raw)
+    {
+        let lp = decode_wav_loop_points(raw);
+        return (Some(Arc::new(clip)), lp);
+    }
+    (None, None)
+}
+
+fn load_localized_speech_clips(
+    game_root: &Path,
+    dat: Option<(&[u8], &DatArchive)>,
+    loc: &str,
+) -> ([Option<Arc<AudioClip>>; 8], Option<Arc<AudioClip>>) {
+    let loc_lower = loc.to_ascii_lowercase();
+    let damage_speech = std::array::from_fn(|i| {
+        let stem = DamageSpeechKind::ALL[i].clip_stem();
+        load_clip_opt(&game_root.join(format!("Audio/Speech/Broken/{loc}/{stem}.ogg")))
+            .or_else(|| load_dat_clip(dat, &format!("speech/broken/{loc_lower}/{stem}.ogg")))
+            .or_else(|| {
+                (loc != "Eng").then(|| {
+                    load_clip_opt(&game_root.join(format!("Audio/Speech/Broken/Eng/{stem}.ogg")))
+                        .or_else(|| load_dat_clip(dat, &format!("speech/broken/eng/{stem}.ogg")))
+                })?
+            })
+    });
+    let incident_chopper =
+        load_clip_opt(&game_root.join(format!("Audio/RallyIncident/{loc}/snd_chopper.wav")))
+            .or_else(|| {
+                load_clip_opt(
+                    &game_root.join(format!("Audio/Speech/RallyIncident/{loc}/snd_chopper.wav")),
+                )
+            })
+            .or_else(|| {
+                load_dat_clip(
+                    dat,
+                    &format!("speech/rallyincident/{loc_lower}/snd_chopper.wav"),
+                )
+            })
+            .or_else(|| {
+                (loc != "Eng").then(|| {
+                    load_clip_opt(&game_root.join("Audio/RallyIncident/Eng/snd_chopper.wav"))
+                        .or_else(|| load_dat_clip(dat, "speech/rallyincident/eng/snd_chopper.wav"))
+                })?
+            });
+    (damage_speech, incident_chopper)
+}
+
 fn load_ambient_clips(
     game_root: &Path,
     dat: Option<(&[u8], &DatArchive)>,
 ) -> (AmbientAudioClips, SoundMusicConfig, Vec<String>) {
+    let ambient_ini = load_ini_loose_or_dat(
+        game_root,
+        dat,
+        "Audio/Ambient/europe.ini",
+        "ambient/europe.ini",
+    )
+    .map(|d| AmbientFxIni::from_ini(&d))
+    .unwrap_or_default();
+    let service_ini = load_ini_loose_or_dat(game_root, dat, "Audio/Service.ini", "audio/service.ini")
+        .map(|d| ServiceSfxIni::from_ini(&d))
+        .unwrap_or_default();
+
     let water_normal = load_clip_opt(&game_root.join("Audio/Surfaces/Normal/normwater.wav"))
         .or_else(|| load_dat_clip(dat, "surfaces/normal/water.wav"));
     let water_skid = load_clip_opt(&game_root.join("Audio/Surfaces/Skid/skidwater.wav"))
         .or_else(|| load_dat_clip(dat, "surfaces/skid/skidwater.wav"))
         .or_else(|| water_normal.clone());
-    let wall_scrape = load_dat_clip(dat, "impact/addon/skrynkel.wav")
-        .or_else(|| load_clip_opt(&game_root.join("Audio/Impact/Addon/skrynkel.wav")));
+    let wall_scrape = load_clip_opt(&game_root.join("Audio/Impact/Addon/skrynkel.wav"))
+        .or_else(|| load_dat_clip(dat, "impact/addon/skrynkel.wav"));
     let rumble = load_clip_opt(&game_root.join("Audio/Cars/Effects/Rumble.wav"))
         .or_else(|| load_dat_clip(dat, "cars/effects/rumble.wav"));
-    let wind = load_dat_clip(dat, "ambient/wind.wav")
-        .or_else(|| load_clip_opt(&game_root.join("Audio/Ambient/wind.wav")));
-    let crowd = load_dat_clip(dat, "ambient/crowd.wav")
-        .or_else(|| load_clip_opt(&game_root.join("Audio/Ambient/crowd.wav")));
+    let wind = ambient_ini
+        .wind
+        .as_deref()
+        .and_then(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .or_else(|| load_clip_opt(&game_root.join("Audio/Ambient/wind.wav")))
+        .or_else(|| load_dat_clip(dat, "ambient/wind.wav"));
+    let crowd = load_clip_opt(&game_root.join("Audio/Ambient/crowd.wav"))
+        .or_else(|| load_dat_clip(dat, "ambient/crowd.wav"));
+
+    // Ambient forest birds (`Audio/Ambient/europe.ini`, loose RSF overrides `audio.dat`!).
+    let mut birds = Vec::new();
+    for p in &ambient_ini.birds {
+        if let Some(c) = load_audio_rel(game_root, dat, p, "wav") {
+            birds.push(c);
+        }
+    }
+    if birds.is_empty() {
+        for name in ["bird01", "bird02", "bird03", "bird04", "bird05", "bird06", "crow"] {
+            if let Some(c) =
+                load_audio_rel(game_root, dat, &format!("Audio/Ambient/Europe/{name}"), "wav")
+            {
+                birds.push(c);
+            }
+        }
+    }
+
+    // Helicopter rotor loops (`heli_r.wav` cockpit/in-stage, `heli_g.wav` exterior) with `smpl` loops.
+    let (heli_interior, heli_interior_loop) =
+        load_wav_with_loop(game_root, dat, "Audio/Ambient/heli_r.wav", "ambient/heli_r.wav");
+    let (heli_exterior, heli_exterior_loop) =
+        load_wav_with_loop(game_root, dat, "Audio/Ambient/heli_g.wav", "ambient/heli_g.wav");
+
+    // Service Park garage bed + 3D workshop tool FX (`Audio/Service.ini`, `RBR!0x004b9410`).
+    let service_bg = service_ini
+        .background
+        .as_deref()
+        .and_then(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .or_else(|| load_audio_rel(game_root, dat, "Audio/Service/bg", "wav"));
+    let mut service_fx = Vec::new();
+    for p in &service_ini.workshop_fx {
+        if let Some(c) = load_audio_rel(game_root, dat, p, "wav") {
+            service_fx.push(c);
+        }
+    }
+    if service_fx.is_empty() {
+        for name in ["pneu", "badaboom", "medium", "soft", "flerp"] {
+            if let Some(c) =
+                load_audio_rel(game_root, dat, &format!("Audio/Service/{name}"), "wav")
+            {
+                service_fx.push(c);
+            }
+        }
+    }
+
     let mut music_cfg = SoundMusicConfig::load_from_game_root(game_root);
 
     let music_frontend_stereo = load_music_track_stereo(
@@ -2077,6 +2621,13 @@ fn load_ambient_clips(
             crowd,
             gravel_pings,
             rumble,
+            birds,
+            heli_interior,
+            heli_interior_loop,
+            heli_exterior,
+            heli_exterior_loop,
+            service_bg,
+            service_fx,
             music_frontend: None,
             music_service_park: None,
             music_replay: None,
@@ -2094,7 +2645,21 @@ fn load_sound_effect_bank(
     game_root: &Path,
     dat: Option<(&[u8], &DatArchive)>,
     sample_rate: u32,
+    speech_locale: &str,
 ) -> SoundEffectBank {
+    let effects_ini = load_ini_loose_or_dat(
+        game_root,
+        dat,
+        "Audio/Cars/Effects.ini",
+        "cars/effects.ini",
+    )
+    .map(|d| CarEffectsIni::from_ini(&d))
+    .unwrap_or_default();
+    let impact_ini =
+        load_ini_loose_or_dat(game_root, dat, "Audio/Impact/Sound.ini", "impact/sound.ini")
+            .map(|d| ImpactSoundIni::from_ini(&d))
+            .unwrap_or_default();
+
     let countdown = [
         load_clip_opt(&game_root.join("Audio/Game/Go.wav")),
         load_clip_opt(&game_root.join("Audio/Game/One.wav")),
@@ -2107,52 +2672,108 @@ fn load_sound_effect_bank(
         Arc::new(AudioClip::synth_chime(sample_rate, &[440.0], 0.28)),
         Arc::new(AudioClip::synth_chime(sample_rate, &[440.0], 0.28)),
     ];
-    let mut dogring = load_dir_wavs(&game_root.join("Audio/Cars/Effects/Dogring"), 6);
+    let mut dogring: Vec<Arc<AudioClip>> = effects_ini
+        .dogrings
+        .iter()
+        .take(6)
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if dogring.is_empty() {
+        dogring = load_dir_wavs(&game_root.join("Audio/Cars/Effects/Dogring"), 6);
+    }
     if dogring.is_empty() {
         dogring = load_dat_dir_clips(dat, "cars/effects/dogring", ".wav", 6);
     }
+    let gear_changes: Vec<Arc<AudioClip>> = effects_ini
+        .gear_changes
+        .iter()
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+
     let mut bov = Vec::new();
-    for rel in [
-        "Audio/Cars/Effects/BlowOffValve.wav",
-        "Audio/Cars/Effects/BlowOffValve2.wav",
-    ] {
-        let dat_key = rel.strip_prefix("Audio/").unwrap_or(rel).to_ascii_lowercase();
-        if let Some(c) = load_clip_opt(&game_root.join(rel)).or_else(|| load_dat_clip(dat, &dat_key)) {
-            bov.push(c);
-        }
+    if let Some(p) = &effects_ini.blow_off_valve
+        && let Some(c) = load_audio_rel(game_root, dat, p, "wav")
+    {
+        bov.push(c);
+    }
+    if bov.is_empty()
+        && let Some(c) = load_audio_rel(game_root, dat, "Audio/Cars/Effects/BlowOffValve", "wav")
+    {
+        bov.push(c);
+    }
+    if let Some(c) = load_audio_rel(game_root, dat, "Audio/Cars/Effects/BlowOffValve2", "wav") {
+        bov.push(c);
     }
     if bov.is_empty() {
         bov = load_dir_wavs(&game_root.join("Audio/Cars/Effects/Blowoff"), 4);
     }
-    let mut bangs = load_dir_wavs(&game_root.join("Audio/Cars/Effects/Bang"), 6);
+    let mut bangs: Vec<Arc<AudioClip>> = effects_ini
+        .bangs
+        .iter()
+        .take(6)
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if bangs.is_empty() {
+        bangs = load_dir_wavs(&game_root.join("Audio/Cars/Effects/Bang"), 6);
+    }
     if bangs.is_empty() {
         bangs = load_dat_dir_clips(dat, "cars/effects/bang", ".wav", 6);
     }
     if bangs.is_empty() {
         bangs = load_dir_wavs(&game_root.join("Audio/Cars/Effects/PopsNew"), 6);
     }
+    let suspension_hits: Vec<Arc<AudioClip>> = effects_ini
+        .suspension
+        .iter()
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
 
     // Retail `Audio/Impact/Sound.ini` uses Heavy/Medium (hard), Branch (wood), SoftMet (panel),
     // and Soft/Offroad (soft bank/bush) rather than nonexistent Hard/Metal/Bush folders.
-    let mut impacts_hard = load_dir_wavs(&game_root.join("Audio/Impact/Heavy"), 6);
+    let mut impacts_hard: Vec<Arc<AudioClip>> = impact_ini
+        .heavy
+        .iter()
+        .take(6)
+        .chain(impact_ini.medium.iter().take(4))
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
     if impacts_hard.is_empty() {
-        impacts_hard = load_dat_dir_clips(dat, "impact/heavy", ".wav", 6);
+        impacts_hard = load_dir_wavs(&game_root.join("Audio/Impact/Heavy"), 6);
+        if impacts_hard.is_empty() {
+            impacts_hard = load_dat_dir_clips(dat, "impact/heavy", ".wav", 6);
+        }
+        let mut impacts_med = load_dir_wavs(&game_root.join("Audio/Impact/Medium"), 4);
+        if impacts_med.is_empty() {
+            impacts_med = load_dat_dir_clips(dat, "impact/medium", ".wav", 4);
+        }
+        impacts_hard.extend(impacts_med);
     }
-    let mut impacts_med = load_dir_wavs(&game_root.join("Audio/Impact/Medium"), 4);
-    if impacts_med.is_empty() {
-        impacts_med = load_dat_dir_clips(dat, "impact/medium", ".wav", 4);
-    }
-    impacts_hard.extend(impacts_med);
     if impacts_hard.is_empty() {
         impacts_hard = load_dir_wavs(&game_root.join("Audio/Impact/Hard"), 8);
     }
 
-    let mut impacts_wood = load_dir_wavs(&game_root.join("Audio/Impact/Branch"), 6);
+    let mut impacts_wood: Vec<Arc<AudioClip>> = impact_ini
+        .branch
+        .iter()
+        .take(6)
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if impacts_wood.is_empty() {
+        impacts_wood = load_dir_wavs(&game_root.join("Audio/Impact/Branch"), 6);
+    }
     if impacts_wood.is_empty() {
         impacts_wood = load_dat_dir_clips(dat, "impact/branch", ".wav", 6);
     }
 
-    let mut impacts_panel = load_dir_wavs(&game_root.join("Audio/Impact/SoftMet"), 6);
+    let mut impacts_panel: Vec<Arc<AudioClip>> = impact_ini
+        .softmet
+        .iter()
+        .take(6)
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if impacts_panel.is_empty() {
+        impacts_panel = load_dir_wavs(&game_root.join("Audio/Impact/SoftMet"), 6);
+    }
     if impacts_panel.is_empty() {
         impacts_panel = load_dat_dir_clips(dat, "impact/softmet", ".wav", 6);
     }
@@ -2160,25 +2781,85 @@ fn load_sound_effect_bank(
         impacts_panel = load_dat_dir_clips(dat, "impact/addon", ".wav", 6);
     }
 
-    let mut impacts_soft = load_dir_wavs(&game_root.join("Audio/Impact/Soft"), 6);
+    let mut impacts_soft: Vec<Arc<AudioClip>> = impact_ini
+        .soft
+        .iter()
+        .take(6)
+        .chain(effects_ini.offroad.iter().take(6))
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
     if impacts_soft.is_empty() {
-        impacts_soft = load_dat_dir_clips(dat, "impact/soft", ".wav", 6);
+        impacts_soft = load_dir_wavs(&game_root.join("Audio/Impact/Soft"), 6);
+        if impacts_soft.is_empty() {
+            impacts_soft = load_dat_dir_clips(dat, "impact/soft", ".wav", 6);
+        }
+        let mut impacts_offroad = load_dir_wavs(&game_root.join("Audio/Impact/Offroad"), 6);
+        if impacts_offroad.is_empty() {
+            impacts_offroad = load_dat_dir_clips(dat, "impact/offroad", ".wav", 6);
+        }
+        impacts_soft.extend(impacts_offroad);
     }
-    let mut impacts_offroad = load_dir_wavs(&game_root.join("Audio/Impact/Offroad"), 6);
-    if impacts_offroad.is_empty() {
-        impacts_offroad = load_dat_dir_clips(dat, "impact/offroad", ".wav", 6);
-    }
-    impacts_soft.extend(impacts_offroad);
     if impacts_soft.is_empty() {
         impacts_soft = load_dir_wavs(&game_root.join("Audio/Impact/Bush"), 6);
     }
-    let wiper_up = load_dat_clip(dat, "cars/effects/wiperup.wav");
-    let wiper_down = load_dat_clip(dat, "cars/effects/wiperdwn.wav");
-    let wiper_eng = load_dat_clip(dat, "cars/effects/wipereng.wav");
+
+    // Localized damage speech (`Audio/Speech/Broken/<Loc>/*`) & spectator chopper (`snd_chopper.wav`).
+    let (damage_speech, incident_chopper) =
+        load_localized_speech_clips(game_root, dat, speech_locale);
+
+    // Incident speech (`sendheli.ogg`, `w_way1.ogg`, `w_way2.ogg`).
+    let incident_sendheli = load_clip_opt(&game_root.join("Audio/Incident/sendheli.ogg"))
+        .or_else(|| load_dat_clip(dat, "speech/incident/sendheli.ogg"));
+    let mut incident_wrong_way = Vec::new();
+    for stem in ["w_way1.ogg", "w_way2.ogg"] {
+        if let Some(c) = load_clip_opt(&game_root.join(format!("Audio/Incident/{stem}")))
+            .or_else(|| load_dat_clip(dat, &format!("speech/incident/{stem}")))
+        {
+            incident_wrong_way.push(c);
+        }
+    }
+
+    // Heavy impact vocal reactions (`[IMPACT::SPEECH]` -> `ugh.wav`, `ughhard.wav`).
+    let mut impact_speech: Vec<Arc<AudioClip>> = impact_ini
+        .speech
+        .iter()
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if impact_speech.is_empty() {
+        for stem in ["ugh.wav", "ughhard.wav"] {
+            if let Some(c) =
+                load_clip_opt(&game_root.join(format!("Audio/Speech/Impact/Speech/{stem}")))
+                    .or_else(|| load_clip_opt(&game_root.join(format!("Audio/Impact/Speech/{stem}"))))
+                    .or_else(|| load_dat_clip(dat, &format!("impact/speech/{stem}")))
+            {
+                impact_speech.push(c);
+            }
+        }
+    }
+
+    // Trackside spectator siren (`Audio/Ambient/siren.wav`, `RBR!0x004d5d00`).
+    let siren = load_clip_opt(&game_root.join("Audio/Ambient/siren.wav"))
+        .or_else(|| load_dat_clip(dat, "ambient/siren.wav"));
+
+    let wiper_up = effects_ini
+        .wiper_up
+        .as_deref()
+        .and_then(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .or_else(|| load_dat_clip(dat, "cars/effects/wiperup.wav"));
+    let wiper_down = effects_ini
+        .wiper_down
+        .as_deref()
+        .and_then(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .or_else(|| load_dat_clip(dat, "cars/effects/wiperdwn.wav"));
+    let wiper_eng = effects_ini
+        .wiper_engine
+        .as_deref()
+        .and_then(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .or_else(|| load_dat_clip(dat, "cars/effects/wipereng.wav"));
     let water_splash = load_clip_opt(&game_root.join("Audio/Surfaces/Skid/skidwater.wav"))
         .or_else(|| load_dat_clip(dat, "surfaces/normal/water.wav"));
-    let crowd_cheer = load_dat_clip(dat, "ambient/crowd.wav")
-        .or_else(|| load_clip_opt(&game_root.join("Audio/Ambient/crowd.wav")));
+    let crowd_cheer = load_clip_opt(&game_root.join("Audio/Ambient/crowd.wav"))
+        .or_else(|| load_dat_clip(dat, "ambient/crowd.wav"));
 
     // Retail frontend UI navigation SFX (`Audio/Frontend/*.wav`).
     let ui_cursor_up = load_clip_opt(&game_root.join("Audio/Frontend/CrsrUp.wav"))
@@ -2196,12 +2877,20 @@ fn load_sound_effect_bank(
         countdown,
         countdown_fallback,
         dogring,
+        gear_changes,
         bov,
         bangs,
+        suspension_hits,
         impacts_hard,
         impacts_wood,
         impacts_panel,
         impacts_soft,
+        damage_speech,
+        incident_chopper,
+        incident_sendheli,
+        incident_wrong_way,
+        impact_speech,
+        siren,
         wiper_up,
         wiper_down,
         wiper_eng,
@@ -2515,6 +3204,7 @@ mod tests {
             pitch: 1.0,
             pan: 0.0,
             bus: VoiceBus::Stage,
+            exterior_origin: false,
         });
         mailbox.push_bounded(AudioCommand::PlayOneShot {
             clip: Arc::clone(&ui_click),
@@ -2522,6 +3212,7 @@ mod tests {
             pitch: 1.0,
             pan: 0.0,
             bus: VoiceBus::Ui,
+            exterior_origin: false,
         });
         mailbox.request_stage_reset_with_gear(1, &shared);
 
@@ -2537,6 +3228,7 @@ mod tests {
                     pitch: 1.0,
                     pan: 0.0,
                     bus: VoiceBus::Stage,
+                    exterior_origin: false,
                 },
             ));
         }
@@ -2680,18 +3372,250 @@ mod tests {
     }
 
     #[test]
-    fn load_sound_effect_bank_loads_real_shipped_bov_bangs_and_impacts() {
+    fn load_sound_effect_bank_loads_real_shipped_bov_bangs_impacts_speech_and_ambience() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
         if !root.join("audio.dat").is_file() {
             return;
         }
         let dat_bytes = std::fs::read(root.join("audio.dat")).expect("read audio.dat");
         let dat_arc = DatArchive::parse(&dat_bytes).expect("parse audio.dat");
-        let bank = load_sound_effect_bank(&root, Some((&dat_bytes, &dat_arc)), 48_000);
+        let dat = Some((dat_bytes.as_slice(), &dat_arc));
+
+        // 1. All 7 retail locales decode 8/8 `Broken/*` + `snd_chopper.wav` cleanly.
+        for (pack, expected_loc, expected_rate) in [
+            (Some("english/male/default"), "Eng", 11_025u32),
+            (Some("french/male/christophe"), "Fre", 8_000u32),
+            (Some("german/male/default"), "Ger", 8_000u32),
+            (Some("italian/male/default"), "Ita", 8_000u32),
+            (Some("spanish/male/default"), "Spa", 8_000u32),
+            (Some("czech/male/default"), "Czh", 11_025u32),
+            (Some("polish/male/default"), "Pol", 11_025u32),
+            (Some("unknown/custom"), "Eng", 11_025u32),
+        ] {
+            let loc = locale_dir_for_voice_pack(pack);
+            assert_eq!(loc, expected_loc);
+            let (dmg, chop) = load_localized_speech_clips(&root, dat, loc);
+            for (i, clip_opt) in dmg.iter().enumerate() {
+                let clip = clip_opt
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("missing Broken/{loc}/[{}] clip", DamageSpeechKind::ALL[i].clip_stem()));
+                assert_eq!(clip.sample_rate, expected_rate, "locale {loc} rate");
+                assert!(!clip.samples.is_empty());
+                assert!(clip.samples.iter().all(|s| s.is_finite()));
+            }
+            let chop_clip = chop.expect("snd_chopper.wav must decode for every locale");
+            assert_eq!(chop_clip.sample_rate, 11_025);
+            assert!(chop_clip.samples.len() > 10_000);
+        }
+
+        // 2. SoundEffectBank loads BOV, Bangs, Impacts, Suspension, Incident, ImpactSpeech, Siren.
+        let bank = load_sound_effect_bank(&root, dat, 48_000, "Eng");
         assert!(!bank.bov.is_empty(), "BlowOffValve.wav must load from shipped assets");
         assert!(!bank.bangs.is_empty(), "Bang/*.wav must load from shipped assets");
+        assert!(!bank.suspension_hits.is_empty(), "Effects.ini Suspen/*.wav must load");
         assert!(!bank.impacts_hard.is_empty(), "Impact/Heavy+Medium must load from shipped assets");
         assert!(!bank.impacts_panel.is_empty(), "Impact/SoftMet must load from shipped assets");
         assert!(!bank.impacts_soft.is_empty(), "Impact/Soft+Offroad must load from shipped assets");
+        assert!(bank.incident_sendheli.is_some(), "sendheli.ogg must load");
+        assert_eq!(bank.incident_wrong_way.len(), 2, "w_way1/2.ogg must load");
+        assert_eq!(bank.impact_speech.len(), 2, "ugh/ughhard.wav must load");
+        assert!(bank.siren.is_some(), "Ambient/siren.wav must load");
+
+        // 3. AmbientAudioClips loads loose RSF birds (> 3 s), heli_g/heli_r with exact `smpl` loops,
+        //    and Service Park bg + 5 workshop FX.
+        let (amb, _, _) = load_ambient_clips(&root, dat);
+        assert_eq!(amb.birds.len(), 7, "europe.ini must load all 7 birds");
+        let dur0 = amb.birds[0].samples.len() as f32 / amb.birds[0].sample_rate as f32;
+        assert!(
+            dur0 > 3.0,
+            "loose RSF Audio/Ambient/Europe/bird01.wav (>3s) must override audio.dat, got {dur0:.2}s"
+        );
+        assert!(amb.heli_interior.is_some());
+        assert_eq!(amb.heli_interior_loop, Some((0, 59_004)));
+        assert!(amb.heli_exterior.is_some());
+        assert_eq!(amb.heli_exterior_loop, Some((0, 62_975)));
+        assert!(amb.service_bg.is_some(), "Service/bg.wav must load");
+        assert_eq!(amb.service_fx.len(), 5, "Service.ini must load all 5 workshop FX");
+    }
+
+    #[test]
+    fn retail_speech_priority_interior_gate_replay_suppression_birds_heli_service_and_car_eq() {
+        let make_tone = |freq_hz: f32, frames: usize, amp: f32| {
+            Arc::new(AudioClip {
+                sample_rate: 48_000,
+                samples: (0..frames)
+                    .map(|i| amp * ((i as f32 / 48_000.0) * freq_hz * std::f32::consts::TAU).sin())
+                    .collect(),
+            })
+        };
+        let rms_buf = |buf: &[f32]| -> f32 {
+            let sum: f32 = buf.iter().map(|s| s * s).sum();
+            (sum / buf.len().max(1) as f32).sqrt()
+        };
+
+        // 1. Non-stomping co-driver priority & interior-only ImpactReaction overlay.
+        let pace_clip = make_tone(440.0, 2400, 0.5);
+        let dmg_clip = make_tone(880.0, 2400, 0.5);
+        let ugh_clip = make_tone(220.0, 1200, 0.5);
+        let eng = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
+        let mut mixer = MixerState::new(48_000.0, eng, [None, None, None], [None, None, None]);
+        mixer.set_params(AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            interior_view: false,
+            ..AudioVehicleParams::default()
+        });
+        assert!(mixer.try_enqueue_codriver_clip(Arc::clone(&pace_clip)).is_ok());
+        assert!(
+            mixer
+                .try_enqueue_speech_clip(Arc::clone(&dmg_clip), SpeechPriority::Damage, 0.92)
+                .is_ok()
+        );
+        // Exterior view: ImpactReaction MUST NOT play (silently retired!).
+        assert!(mixer.try_play_impact_reaction(Arc::clone(&ugh_clip), 0.5).is_ok());
+        assert!(!mixer.has_active_impact_reaction());
+        let mut out_a = vec![0.0f32; 2400 * 2];
+        mixer.mix_interleaved(&mut out_a, 2);
+        assert!(rms_buf(&out_a) > 0.1, "active PaceNote must play unbroken");
+        // Now switch to interior view and fire ImpactReaction while Damage clip is queued:
+        mixer.params.interior_view = true;
+        assert!(mixer.try_play_impact_reaction(Arc::clone(&ugh_clip), 0.5).is_ok());
+        assert!(mixer.has_active_impact_reaction());
+        let mut out_b = vec![0.0f32; 4800 * 2];
+        mixer.mix_interleaved(&mut out_b, 2);
+        assert!(rms_buf(&out_b) > 0.1, "queued Damage clip + interior ImpactReaction must render");
+
+        // 2. Ambient birds: silent inside & at dist <= 50m, audible in external TV cam dist > 50m,
+        //    frozen when vehicle_paused = true, scaled by `audio.ini[AMP::SOUNDS].Bird`.
+        let bird_clip = make_tone(2400.0, 4800, 0.8);
+        let heli_clip = make_tone(120.0, 4800, 0.6);
+        let svc_bg = make_tone(300.0, 4800, 0.6);
+        let svc_fx = make_tone(1100.0, 2400, 0.7);
+        let make_amb_mixer = |bird_amp: f32, heli_amp: f32| {
+            let mut cfg = AudioIniConfig::default();
+            cfg.amp.bird = bird_amp;
+            cfg.amp.helicopter = heli_amp;
+            let e = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
+            MixerState::new(48_000.0, e, [None, None, None], [None, None, None])
+                .with_ambient_clips(AmbientAudioClips {
+                    birds: vec![Arc::clone(&bird_clip)],
+                    heli_exterior: Some(Arc::clone(&heli_clip)),
+                    heli_exterior_loop: Some((0, 4000)),
+                    service_bg: Some(Arc::clone(&svc_bg)),
+                    service_fx: vec![Arc::clone(&svc_fx)],
+                    ..AmbientAudioClips::default()
+                })
+                .with_audio_ini(&cfg, None)
+        };
+        // Birds silent at 40m (< 50m) even on TV cam:
+        let mut m_near = make_amb_mixer(1.0, 0.0);
+        m_near.set_params(AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            tv_cam_active: true,
+            camera_distance_m: 40.0,
+            ..AudioVehicleParams::default()
+        });
+        let mut buf_near = vec![0.0f32; 110_000 * 2];
+        m_near.mix_interleaved(&mut buf_near, 2);
+        assert!(rms_buf(&buf_near) < 1e-5, "birds must stay silent at dist <= 50m");
+
+        // Birds audible at 80m on external TV cam, and silent when Bird=0.0 or paused:
+        let mut m_far = make_amb_mixer(1.0, 0.0);
+        m_far.set_params(AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            tv_cam_active: true,
+            camera_distance_m: 80.0,
+            ..AudioVehicleParams::default()
+        });
+        let mut buf_far = vec![0.0f32; 110_000 * 2];
+        m_far.mix_interleaved(&mut buf_far, 2);
+        assert!(rms_buf(&buf_far) > 0.01, "birds must chirp at dist > 50m on external TV cam");
+
+        let mut m_zero_bird = make_amb_mixer(0.0, 0.0);
+        m_zero_bird.set_params(m_far.params);
+        let mut buf_zb = vec![0.0f32; 110_000 * 2];
+        m_zero_bird.mix_interleaved(&mut buf_zb, 2);
+        assert!(rms_buf(&buf_zb) < 1e-5, "Bird=0.0 in audio.ini must silence birds");
+
+        // Helicopter audible when heli_level=1.0 & Helicopter=1.0, silent when paused or Helicopter=0.0:
+        let mut m_heli = make_amb_mixer(0.0, 1.0);
+        m_heli.set_params(AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            heli_level: 1.0,
+            ..AudioVehicleParams::default()
+        });
+        let mut buf_h = vec![0.0f32; 4096 * 2];
+        m_heli.mix_interleaved(&mut buf_h, 2);
+        assert!(rms_buf(&buf_h) > 0.05, "helicopter loop must render when active");
+
+        // Service Park ambience active only in MusicMode::ServicePark:
+        let mut m_svc = make_amb_mixer(0.0, 0.0);
+        m_svc.set_params(AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            vehicle_paused: true,
+            music_mode: MusicMode::ServicePark,
+            service_ambience_level: 1.0,
+            ..AudioVehicleParams::default()
+        });
+        let mut buf_s = vec![0.0f32; 12_000 * 2];
+        m_svc.mix_interleaved(&mut buf_s, 2);
+        assert!(rms_buf(&buf_s) > 0.03, "Service Park garage bg must render in ServicePark mode");
+
+        // 3. 10-band Car EQ (`EnableEQOnCars=true`, CAR6 62Hz=+5.0 full load) boosts 62 Hz energy!
+        let mut eq_off = RetailCarTenBandEq::default();
+        eq_off.prepare(48_000.0);
+        let mut eq_on = RetailCarTenBandEq::default();
+        eq_on.prepare(48_000.0);
+        let mut fullload = [0.0f32; 10];
+        fullload[1] = 5.0; // 62 Hz
+        eq_on.configure(true, [0.0; 10], fullload);
+        let mut rms_off_acc = 0.0f32;
+        let mut rms_on_acc = 0.0f32;
+        for i in 0..4800 {
+            let x = 0.25 * ((i as f32 / 48_000.0) * 62.0 * std::f32::consts::TAU).sin();
+            let a = eq_off.process(x, 1.0);
+            let b = eq_on.process(x, 1.0);
+            if i >= 1200 {
+                rms_off_acc += a * a;
+                rms_on_acc += b * b;
+            }
+        }
+        assert!(
+            rms_on_acc > rms_off_acc * 10.0,
+            "CAR6 62Hz=+5.0 boost must strongly amplify 62Hz energy ({rms_on_acc} vs {rms_off_acc})"
+        );
+
+        // 4. Replay mode suppresses DamageSpeech, IncidentSpeech, and ImpactReaction on AudioEngine!
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("audio.dat").is_file() {
+            let mut ae = AudioEngine::new(&root, "XSARA", true);
+            ae.set_music_mode(MusicMode::Replay);
+            ae.last_interior_view = true;
+            ae.handle_stage_events(&[
+                StageEvent::DamageSpeech(DamageSpeechKind::WaterTemp),
+                StageEvent::IncidentSpeech(IncidentSpeechKind::SpectatorChopper),
+                StageEvent::ImpactReaction { intensity: 1.0 },
+            ]);
+            assert_eq!(
+                ae.pending_command_count(),
+                0,
+                "Replay mode must suppress DamageSpeech, IncidentSpeech, and ImpactReaction"
+            );
+            ae.set_music_mode(MusicMode::Off);
+            ae.handle_stage_events(&[
+                StageEvent::DamageSpeech(DamageSpeechKind::WaterTemp),
+                StageEvent::IncidentSpeech(IncidentSpeechKind::SpectatorChopper),
+                StageEvent::ImpactReaction { intensity: 1.0 },
+            ]);
+            assert_eq!(
+                ae.pending_command_count(),
+                3,
+                "Non-replay interior mode must enqueue DamageSpeech, IncidentSpeech, and ImpactReaction"
+            );
+        }
     }
 }

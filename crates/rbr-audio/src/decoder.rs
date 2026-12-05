@@ -350,6 +350,45 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip> {
     Ok(decode_wav_stereo(bytes)?.to_mono())
 }
 
+/// Extracts the first loop `(start_frame, end_frame)` from an optional RIFF `smpl` chunk
+/// (e.g. `Audio/Ambient/heli_g.wav` `0..62975`, `heli_r.wav` `0..59004`). Returns `None` if
+/// absent or malformed.
+#[must_use]
+pub fn decode_wav_loop_points(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let riff_payload_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let riff_end = if riff_payload_len == bytes.len() {
+        bytes.len()
+    } else {
+        8usize.checked_add(riff_payload_len)?.min(bytes.len())
+    };
+    let mut off = 12usize;
+    while off + 8 <= riff_end {
+        let id = &bytes[off..off + 4];
+        let size = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().ok()?) as usize;
+        off += 8;
+        let end = off.checked_add(size)?;
+        if end > riff_end {
+            break;
+        }
+        if id == b"smpl" && size >= 60 {
+            let pay = &bytes[off..end];
+            let num_loops = u32::from_le_bytes(pay[28..32].try_into().ok()?);
+            if num_loops >= 1 {
+                let start = u32::from_le_bytes(pay[44..48].try_into().ok()?);
+                let loop_end = u32::from_le_bytes(pay[48..52].try_into().ok()?);
+                if loop_end > start {
+                    return Some((start, loop_end));
+                }
+            }
+        }
+        off = end.saturating_add(size & 1);
+    }
+    None
+}
+
 /// Decodes PCM (8/16/24/32-bit) or IEEE-754 float (32-bit) WAV bytes preserving stereo channels
 /// and applying ITU-R BS.775 downmix for multichannel/surround layouts.
 pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoAudioClip> {

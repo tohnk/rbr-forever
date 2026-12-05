@@ -42,7 +42,7 @@ use rbr_formats::catalog::GameCatalog;
 use rbr_formats::digidash::{
     DigidashLayout, MinidashLayout, load_digidash_layout, load_minidash_layout,
 };
-use rbr_formats::dls::{DlsCalloutNote, DlsFile};
+use rbr_formats::dls::{DlsAcousticReflections, DlsCalloutNote, DlsFile, DlsSphere};
 use rbr_formats::ini::{
     CarCameraDef, CarIniData, IniDoc, TrackWeatherPreset, WeatherPresetKind,
     load_track_weather_preset, parse_cars_ini,
@@ -61,13 +61,13 @@ use rbr_formats::setup::CarSetupDoc;
 use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
 use rbr_gameplay::{
     BannerKind, CALL_FOR_HELP_MAX_SPEED_MPS, DeterministicReplayConfig, DrivelineProjection,
-    DrivelineTrack, FidelityMode, OutsideAssistanceRule, PaceNoteLink, PracticeCheckpoint,
-    PracticeRewindBuffer, PracticeSector, PracticeSnapshot, REWIND_STEP_S, ReplayDrivelineCursor,
-    ReplayPlayer, ReplayPose, ReplayRecorder, ReplayResetKind, ReplayTimelineSummary,
-    SchoolTriggerSession, StageEvent, StagePhase, StageSession, TELEMETRY_SAMPLE_HZ,
-    TelemetryHistory, TracksideTvCameraController, TvCameraFrame, UdpTelemetryBroadcaster,
-    analyze_replay_timeline, format_stage_time, simulate_rpl_deterministically,
-    verify_rpl_bitwise_determinism,
+    DrivelineTrack, FidelityMode, IncidentSpeechKind, OutsideAssistanceRule, PaceNoteLink,
+    PracticeCheckpoint, PracticeRewindBuffer, PracticeSector, PracticeSnapshot, REWIND_STEP_S,
+    ReplayDrivelineCursor, ReplayPlayer, ReplayPose, ReplayRecorder, ReplayResetKind,
+    ReplayTimelineSummary, SchoolTriggerSession, StageEvent, StagePhase, StageSession,
+    TELEMETRY_SAMPLE_HZ, TelemetryHistory, TracksideTvCameraController, TvCameraFrame,
+    UdpTelemetryBroadcaster, analyze_replay_timeline, format_stage_time,
+    simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
 };
 use rbr_physics::{
     CarInputs, CarPhysicsConfig, DynamicPropKind, FIXED_DT, StageCollision, StageSurface,
@@ -544,6 +544,7 @@ struct DeferredStageAudioSpec {
     rain_lvl: f32,
     wind_lvl: f32,
     crowd_lvl: f32,
+    voice_pack: Option<String>,
     log_init: bool,
 }
 
@@ -557,6 +558,9 @@ impl DeferredStageAudioSpec {
             self.stage_music_slot,
             self.music_seed,
         );
+        if let Some(vp) = self.voice_pack.as_deref() {
+            eng.set_speech_locale_for_voice_pack(&self.game_root, Some(vp));
+        }
         if self.pause_initially {
             eng.set_vehicle_paused(true);
         }
@@ -592,6 +596,9 @@ struct DrivingRig<A = Option<AudioEngine>> {
     run_attempt_token: Option<u64>,
     driveline_phys: Vec<Vec3>,
     tv_cam: TracksideTvCameraController,
+    dls_reflections: DlsAcousticReflections,
+    dls_siren_spheres: Vec<DlsSphere>,
+    last_tv_cam_id: Option<u32>,
     auto_shift: bool,
     manual_clutch: bool,
     dash_mode: HudDashMode,
@@ -699,6 +706,9 @@ impl<A> DrivingRig<A> {
             run_attempt_token: self.run_attempt_token,
             driveline_phys: self.driveline_phys,
             tv_cam: self.tv_cam,
+            dls_reflections: self.dls_reflections,
+            dls_siren_spheres: self.dls_siren_spheres,
+            last_tv_cam_id: self.last_tv_cam_id,
             auto_shift: self.auto_shift,
             manual_clutch: self.manual_clutch,
             dash_mode: self.dash_mode,
@@ -738,6 +748,9 @@ struct ReplayRig<A = Option<AudioEngine>> {
     tv_driveline_proj: Option<DrivelineProjection>,
     tv_driveline_cursor: ReplayDrivelineCursor,
     tv_cam: TracksideTvCameraController,
+    dls_reflections: DlsAcousticReflections,
+    dls_siren_spheres: Vec<DlsSphere>,
+    last_tv_cam_id: Option<u32>,
     audio: A,
     surface_db: SurfaceDatabase,
     prev_replay_time_s: f32,
@@ -778,6 +791,9 @@ impl<A> ReplayRig<A> {
             tv_driveline_proj: self.tv_driveline_proj,
             tv_driveline_cursor: self.tv_driveline_cursor,
             tv_cam: self.tv_cam,
+            dls_reflections: self.dls_reflections,
+            dls_siren_spheres: self.dls_siren_spheres,
+            last_tv_cam_id: self.last_tv_cam_id,
             audio: f(self.audio),
             surface_db: self.surface_db,
             prev_replay_time_s: self.prev_replay_time_s,
@@ -1036,11 +1052,36 @@ const fn resolve_rearview_mirror_flags(
     (rtt_enabled, virtual_overlay)
 }
 
-fn load_stage_tv_cameras(stage_base: &Path, driveline: &DrivelineTrack) -> TracksideTvCameraController {
+fn load_stage_dls_audio_and_tv(
+    stage_base: &Path,
+    driveline: &DrivelineTrack,
+) -> (
+    TracksideTvCameraController,
+    DlsAcousticReflections,
+    Vec<DlsSphere>,
+) {
     let dls = fs::read(stage_base.with_extension("dls"))
         .ok()
         .and_then(|b| DlsFile::parse(&b).ok());
-    TracksideTvCameraController::from_dls_or_driveline(dls.as_ref(), driveline)
+    let tv_cam = TracksideTvCameraController::from_dls_or_driveline(dls.as_ref(), driveline);
+    let (reflections, siren_spheres) = match dls {
+        Some(d) => (d.acoustic_reflections, d.respawn_spheres),
+        None => (DlsAcousticReflections::default(), Vec::new()),
+    };
+    (tv_cam, reflections, siren_spheres)
+}
+
+fn siren_spheres_contain(spheres: &[DlsSphere], pos_phys: Vec3) -> bool {
+    if !pos_phys.is_finite() {
+        return false;
+    }
+    spheres.iter().any(|s| {
+        if !s.radius.is_finite() || s.radius <= 0.0 {
+            return false;
+        }
+        let c = Vec3::from(s.center);
+        pos_phys.distance_squared(c) <= s.radius * s.radius
+    })
 }
 
 fn stage_surface_to_tyre(s: StageSurface) -> TyreKind {
@@ -1417,6 +1458,7 @@ fn build_driving_rig_prepared(
             rain_lvl: 0.0,
             wind_lvl: 0.25,
             crowd_lvl: 0.55,
+            voice_pack: pacenote_opts.map(|(v, _, _)| v.to_string()),
             log_init: true,
         })
     };
@@ -1470,7 +1512,8 @@ fn build_driving_rig_prepared(
         car_sgc.to_string(),
         pack_name.clone(),
     );
-    let tv_cam = load_stage_tv_cameras(&stage_base, &session.driveline);
+    let (tv_cam, dls_reflections, dls_siren_spheres) =
+        load_stage_dls_audio_and_tv(&stage_base, &session.driveline);
 
     eprintln!(
         "Physics initialized: '{}' ({:?}, {:.0} kg, {:.0} N·m, {} gears) on {:?} | Stage '{}' ({:.2} km, {} pacenotes, {} TV cams{})",
@@ -1515,6 +1558,9 @@ fn build_driving_rig_prepared(
             run_attempt_token: None,
             driveline_phys,
             tv_cam,
+            dls_reflections,
+            dls_siren_spheres,
+            last_tv_cam_id: None,
             auto_shift: true,
             manual_clutch: false,
             dash_mode: if cli.no_hud {
@@ -2270,7 +2316,8 @@ fn build_replay_scene_from_recording_prepared(
         render_to_phys(scene.start_pose.position),
         true,
     );
-    let tv_cam = load_stage_tv_cameras(&stage_base, &sess_for_dl.driveline);
+    let (tv_cam, dls_reflections, dls_siren_spheres) =
+        load_stage_dls_audio_and_tv(&stage_base, &sess_for_dl.driveline);
     let driveline = sess_for_dl.driveline;
 
     let replay_stage_slot = parse_stage_slot_from_spec(&rec.header.stage_spec);
@@ -2301,6 +2348,7 @@ fn build_replay_scene_from_recording_prepared(
             rain_lvl,
             wind_lvl,
             crowd_lvl: 0.55,
+            voice_pack: None,
             log_init: false,
         })
     };
@@ -2329,6 +2377,9 @@ fn build_replay_scene_from_recording_prepared(
             tv_driveline_proj: None,
             tv_driveline_cursor: ReplayDrivelineCursor::default(),
             tv_cam,
+            dls_reflections,
+            dls_siren_spheres,
+            last_tv_cam_id: None,
             audio,
             surface_db,
             prev_replay_time_s: 0.0,
@@ -7905,6 +7956,10 @@ impl ViewerApp {
                         if let Some(audio) = rig.audio.as_mut() {
                             audio.clear_codriver_queue();
                             audio.clear_codriver_preview();
+                            audio.set_speech_locale_for_voice_pack(
+                                &self.cli.game_root,
+                                Some(&voice_pack),
+                            );
                         }
                         rig.active_pacenote_voice = Some((voice_pack, pacenote_style));
                         rig.pacenote_catalog_reloads += 1;
@@ -9072,6 +9127,7 @@ impl ViewerApp {
                     rrig.prev_replay_gear = pose.frame.gear_idx;
                     rrig.gear_shift_timer_s = 0.0;
                     rrig.tv_cam.reset();
+                    rrig.last_tv_cam_id = None;
                     if let Some(renderer) = self.renderer.as_mut() {
                         renderer.reset_triggered_characters();
                         renderer.clear_windscreen();
@@ -9096,6 +9152,7 @@ impl ViewerApp {
                     rrig.smooth_cam_eye = Vec3::NAN;
                     rrig.smooth_cam_target = Vec3::NAN;
                     rrig.tv_cam.reset();
+                    rrig.last_tv_cam_id = None;
                 }
 
                 // Compute replay camera FIRST so 3D distance, cone angle, Doppler, and pan reflect
@@ -9248,6 +9305,35 @@ impl ViewerApp {
                         // Publish atomic `(reset_gen, new_gear)` BEFORE updating telemetry so no
                         // audio callback can ever observe `new_gear` prior to resetting FMOD!
                         audio.reset_stage_audio_with_gear(i32::from(new_gear));
+                    }
+                    if !rrig.dls_reflections.is_empty() {
+                        let (dl, dr, gl, gr) = rrig.dls_reflections.sample(proj.distance_m);
+                        audio.set_spatial_acoustics_with_distances(gl, gr, dl, dr, doppler_ratio);
+                    } else {
+                        audio.set_spatial_acoustics(0.0, 0.0, doppler_ratio);
+                    }
+                    let tv_active = rrig.cam_mode == DriveCameraMode::TracksideTv;
+                    let heli_lvl = rrig
+                        .last_tv_frame
+                        .filter(|tv| tv_active && tv.is_helicopter)
+                        .map_or(0.0, |_| 1.0);
+                    audio.set_tv_camera_audio(tv_active, heli_lvl, false);
+                    if let Some(tv) = rrig.last_tv_frame.filter(|_| tv_active) {
+                        let switched = rrig.last_tv_cam_id != Some(tv.active_cam_id);
+                        let had_prev = rrig.last_tv_cam_id.is_some();
+                        rrig.last_tv_cam_id = Some(tv.active_cam_id);
+                        if switched
+                            && had_prev
+                            && !interior
+                            && !rrig.player.paused
+                            && pose.frame.speed_kmh.abs() > 70.0
+                            && tv.track_player_car
+                            && siren_spheres_contain(&rrig.dls_siren_spheres, tv.eye_phys)
+                        {
+                            audio.trigger_spectator_siren();
+                        }
+                    } else {
+                        rrig.last_tv_cam_id = None;
                     }
                     audio.update_replay_frame(&ReplayAudioFrame {
                         engine_rpm: pose.frame.engine_rpm,
@@ -9438,14 +9524,18 @@ impl ViewerApp {
                     telem.reset();
                 }
                 rig.tv_cam.reset();
+                rig.last_tv_cam_id = None;
                 if let Some(audio) = rig.audio.as_mut() {
-                    audio.reset_stage_audio_with_gear(rig.sim.state.gear_idx as i32);
+                    audio.reset_stage_audio_for_state(&rig.sim.state);
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.break_skid_anchors();
                 }
                 rig.spectator_reset_cooldown_s = 1.5;
                 events.push(ev);
+                events.push(StageEvent::IncidentSpeech(
+                    IncidentSpeechKind::SpectatorChopper,
+                ));
             }
             let mut school_updated_this_tick = false;
             if !restarted_this_frame && matches!(rig.session.phase, StagePhase::Running) {
@@ -9649,6 +9739,7 @@ impl ViewerApp {
             }
 
             let mut needs_free_cam = false;
+            let mut active_tv_frame: Option<TvCameraFrame> = None;
             if rig.cam_mode == DriveCameraMode::TracksideTv {
                 let dist_m = rig.session.projection.distance_m;
                 let tv = rig.tv_cam.evaluate(
@@ -9657,6 +9748,7 @@ impl ViewerApp {
                     rig.sim.state.linear_vel_phys,
                     drive_dt,
                 );
+                active_tv_frame = Some(tv);
                 rig.smooth_cam_eye = tv.eye_render;
                 rig.smooth_cam_target = tv.target_render;
                 self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg);
@@ -9739,7 +9831,41 @@ impl ViewerApp {
                 } else {
                     1.0
                 };
-                audio.set_spatial_acoustics(refl_l, refl_r, doppler_ratio);
+                if !rig.dls_reflections.is_empty() {
+                    let (dl, dr, gl, gr) = rig
+                        .dls_reflections
+                        .sample(rig.session.projection.distance_m);
+                    audio.set_spatial_acoustics_with_distances(
+                        refl_l.max(gl),
+                        refl_r.max(gr),
+                        dl,
+                        dr,
+                        doppler_ratio,
+                    );
+                } else {
+                    audio.set_spatial_acoustics(refl_l, refl_r, doppler_ratio);
+                }
+                let tv_active = active_tv_frame.is_some();
+                let heli_lvl = active_tv_frame
+                    .filter(|tv| tv.is_helicopter)
+                    .map_or(0.0, |_| 1.0);
+                audio.set_tv_camera_audio(tv_active, heli_lvl, false);
+                if let Some(tv) = active_tv_frame {
+                    let switched = rig.last_tv_cam_id != Some(tv.active_cam_id);
+                    let had_prev = rig.last_tv_cam_id.is_some();
+                    rig.last_tv_cam_id = Some(tv.active_cam_id);
+                    if switched
+                        && had_prev
+                        && !interior
+                        && rig.sim.state.speed_kmh.abs() > 70.0
+                        && tv.track_player_car
+                        && siren_spheres_contain(&rig.dls_siren_spheres, tv.eye_phys)
+                    {
+                        audio.trigger_spectator_siren();
+                    }
+                } else {
+                    rig.last_tv_cam_id = None;
+                }
 
                 let to_cam = self.camera.eye - rig.sim.state.render_cog_pos();
                 let cam_dist_m = if interior { 0.5 } else { to_cam.length() };
@@ -15915,6 +16041,9 @@ mod tests {
                 tv_driveline_proj: None,
                 tv_driveline_cursor: rbr_gameplay::ReplayDrivelineCursor::default(),
                 tv_cam,
+                dls_reflections: rbr_formats::dls::DlsAcousticReflections::default(),
+                dls_siren_spheres: Vec::new(),
+                last_tv_cam_id: None,
                 audio: None,
                 surface_db: rbr_physics::SurfaceDatabase::default(),
                 prev_replay_time_s: 0.0,
@@ -21716,6 +21845,9 @@ mod tests {
             tv_driveline_proj: None,
             tv_driveline_cursor: rbr_gameplay::ReplayDrivelineCursor::default(),
             tv_cam,
+            dls_reflections: rbr_formats::dls::DlsAcousticReflections::default(),
+            dls_siren_spheres: Vec::new(),
+            last_tv_cam_id: None,
             audio: None,
             surface_db: rbr_physics::SurfaceDatabase::default(),
             prev_replay_time_s: 0.0,

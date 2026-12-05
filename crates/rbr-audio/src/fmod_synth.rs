@@ -4591,6 +4591,14 @@ impl FmodBankSynth {
         accepted
     }
 
+    /// True when this FMOD bank provides its own `event:/wind` continuous event (suppressing
+    /// duplicate stock `Audio/Ambient/wind.wav` car-speed wind playback).
+    #[inline]
+    #[must_use]
+    pub fn has_wind_event(&self) -> bool {
+        self.wind.is_some()
+    }
+
     /// Synthesizes one mono audio sample (compatibility wrapper over `next_stereo_sample`).
     pub fn next_sample(&mut self, params: &AudioVehicleParams, out_sample_rate: f32) -> f32 {
         let (l, r) = self.next_stereo_sample(params, out_sample_rate, 1.0);

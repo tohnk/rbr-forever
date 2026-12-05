@@ -80,6 +80,88 @@ pub struct DlsCameraDescriptor {
     pub param5: f32,
 }
 
+impl DlsCameraDescriptor {
+    /// True when this TV camera descriptor carries retail's helicopter camera bit (`flags & 0x2`,
+    /// mapped to `0x4` at `RBR!0x0047a13b..0x0047a14e` and consumed by `CSoundEffects::UpdateHeli`
+    /// `RBR!0x004d5800`).
+    #[inline]
+    #[must_use]
+    pub const fn is_helicopter_cam(&self) -> bool {
+        (self.flags & 0x2) != 0
+    }
+}
+
+/// One driveline-keyframed acoustic reflection sample parsed from `.dls` Section 0 `hdr[5]/hdr[13]`
+/// channels (`prop_kind 21..=24`, `RBR!0x00477e46 -> 0x004acba4`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DlsReflectionKey {
+    pub distance_m: f32,
+    pub value: f32,
+}
+
+/// Driveline-keyframed stereo environmental reflection curves (`prop_kind 21..=24`) authored in
+/// every shipped `.dls` stage (`ReflDistL`, `ReflDistR`, `ReflGainL`, `ReflGainR`; `RBR!0x00477e46`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DlsAcousticReflections {
+    pub dist_l: Vec<DlsReflectionKey>,
+    pub dist_r: Vec<DlsReflectionKey>,
+    pub gain_l: Vec<DlsReflectionKey>,
+    pub gain_r: Vec<DlsReflectionKey>,
+}
+
+impl DlsAcousticReflections {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dist_l.is_empty()
+            && self.dist_r.is_empty()
+            && self.gain_l.is_empty()
+            && self.gain_r.is_empty()
+    }
+
+    /// Evaluates `(dist_l_m, dist_r_m, gain_l, gain_r)` at `distance_m` along the stage driveline
+    /// via piecewise-linear interpolation over the authored `.dls` keyframes.
+    #[must_use]
+    pub fn sample(&self, distance_m: f32) -> (f32, f32, f32, f32) {
+        let dl = eval_reflection_curve(&self.dist_l, distance_m, 25.0).clamp(1.0, 250.0);
+        let dr = eval_reflection_curve(&self.dist_r, distance_m, 25.0).clamp(1.0, 250.0);
+        let gl = eval_reflection_curve(&self.gain_l, distance_m, 0.0).clamp(0.0, 1.0);
+        let gr = eval_reflection_curve(&self.gain_r, distance_m, 0.0).clamp(0.0, 1.0);
+        (dl, dr, gl, gr)
+    }
+}
+
+fn eval_reflection_curve(keys: &[DlsReflectionKey], dist_m: f32, default: f32) -> f32 {
+    if keys.is_empty() || !dist_m.is_finite() {
+        return default;
+    }
+    if keys.len() == 1 || dist_m <= keys[0].distance_m {
+        return if keys[0].value.is_finite() {
+            keys[0].value
+        } else {
+            default
+        };
+    }
+    let last = keys[keys.len() - 1];
+    if dist_m >= last.distance_m {
+        return if last.value.is_finite() {
+            last.value
+        } else {
+            default
+        };
+    }
+    let idx = keys.partition_point(|k| k.distance_m <= dist_m);
+    let i1 = idx.clamp(1, keys.len() - 1);
+    let a = keys[i1 - 1];
+    let b = keys[i1];
+    let span = b.distance_m - a.distance_m;
+    if !span.is_finite() || span <= 1e-5 {
+        return if a.value.is_finite() { a.value } else { default };
+    }
+    let t = ((dist_m - a.distance_m) / span).clamp(0.0, 1.0);
+    let v = a.value + (b.value - a.value) * t;
+    if v.is_finite() { v } else { default }
+}
+
 /// One resolved trackside TV camera zone covering driveline distances `[enter_m, exit_m]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DlsTvCameraZone {
@@ -94,6 +176,9 @@ pub struct DlsTvCameraZone {
     /// True when `target_id` is a dynamic player-tracking sentinel (`0xffff_fff0..=0xffff_fff2` or
     /// `0xffff_ffff`, `RBR!0x00479020`).
     pub track_player_car: bool,
+    /// True when the authored `.dls` Section-3 descriptor sets helicopter flag `flags & 0x2`
+    /// (`RBR!0x0047a13b` -> `CSoundEffects::UpdateHeli` `0x004d5800`).
+    pub is_helicopter: bool,
     /// Resolved authored target node position in RBR Physics RH Z-up space when `!track_player_car`
     /// and `target_id != 0` matches a `DlsCameraNode` (`RBR!0x00475d40`). When `None` and
     /// `!track_player_car`, the camera uses its fixed authored `euler_rad` orientation.
@@ -309,6 +394,9 @@ pub struct DlsFile {
     /// Optional Rally School exercise gate/speed-zone definition parsed from `hdr[16]`
     /// (`RBR!0x00498840`).
     pub school_exercise: Option<DlsSchoolExercise>,
+    /// Authored driveline stereo environmental reflection curves (`prop_kind 21..=24` in Section 0
+    /// `hdr[5]/hdr[13]`, `RBR!0x00477e46 -> 0x004acba4`).
+    pub acoustic_reflections: DlsAcousticReflections,
 }
 
 impl DlsFile {
@@ -392,6 +480,7 @@ impl DlsFile {
         // Section 0 (`local_50[0]`): animation / driveline sets.
         let mut animation_sets = Vec::new();
         let mut school_exercise: Option<DlsSchoolExercise> = None;
+        let mut acoustic_reflections = DlsAcousticReflections::default();
         if section_offsets[0] >= 0 {
             let sec0_off = checked_section_offset(data.len(), section_offsets[0], "dls.sets")?;
             let mut r0 = Reader::new(data);
@@ -484,6 +573,80 @@ impl DlsFile {
                             distance_m: distance,
                             is_exit: flags != 0,
                         });
+                    }
+                }
+
+                // `hdr[5]` count at `hdr[13]`: sequential packed animated property channels
+                // (16-byte header `<target_id, prop_kind, n_keys, flags>` + `n_keys * 28`-byte
+                // keyframes `<ktype, dist_m, val, tangents[4]>`). `prop_kind 21..=24` encode
+                // stage-baked stereo reflection distance/gain (`RBR!0x00477e46 -> 0x004acba4`).
+                if hdr[5] > 0 && (hdr[13] as usize) < data.len() {
+                    let ch_count = hdr[5] as usize;
+                    if ch_count <= 16_384 {
+                        let mut cr = Reader::new(data);
+                        if cr.seek(hdr[13] as usize).is_ok() {
+                            let mut set_refl = DlsAcousticReflections::default();
+                            let mut ok = true;
+                            for _ in 0..ch_count {
+                                let (Ok(_target_id), Ok(prop_kind), Ok(n_keys_u32), Ok(_flags)) =
+                                    (cr.read_u32(), cr.read_u32(), cr.read_u32(), cr.read_u32())
+                                else {
+                                    ok = false;
+                                    break;
+                                };
+                                let n_keys = n_keys_u32 as usize;
+                                let Some(need) = n_keys.checked_mul(28) else {
+                                    ok = false;
+                                    break;
+                                };
+                                if need > cr.remaining() || n_keys > 100_000 {
+                                    ok = false;
+                                    break;
+                                }
+                                if matches!(prop_kind, 21..=24) {
+                                    if add_records(n_keys, "dls.reflections").is_err() {
+                                        ok = false;
+                                        break;
+                                    }
+                                    let mut keys = Vec::with_capacity(n_keys);
+                                    for _ in 0..n_keys {
+                                        let (Ok(_ktype), Ok(distance_m), Ok(value), Ok(())) = (
+                                            cr.read_u32(),
+                                            cr.read_f32(),
+                                            cr.read_f32(),
+                                            cr.skip(16),
+                                        ) else {
+                                            ok = false;
+                                            break;
+                                        };
+                                        if distance_m.is_finite() && value.is_finite() {
+                                            keys.push(DlsReflectionKey { distance_m, value });
+                                        }
+                                    }
+                                    if !ok {
+                                        break;
+                                    }
+                                    keys.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+                                    match prop_kind {
+                                        21 => set_refl.dist_l = keys,
+                                        22 => set_refl.dist_r = keys,
+                                        23 => set_refl.gain_l = keys,
+                                        24 => set_refl.gain_r = keys,
+                                        _ => {}
+                                    }
+                                } else if cr.skip(need).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok
+                                && !set_refl.is_empty()
+                                && (acoustic_reflections.is_empty()
+                                    || name.eq_ignore_ascii_case("Driveline"))
+                            {
+                                acoustic_reflections = set_refl;
+                            }
+                        }
                     }
                 }
 
@@ -899,6 +1062,25 @@ impl DlsFile {
             helicopter_sphere,
             named_nodes,
             school_exercise,
+            acoustic_reflections,
+        })
+    }
+
+    /// Returns true if `pos_phys` (RBR Physics RH Z-up world space) lies inside any `.dls`
+    /// Section-6 spectator/siren sphere (`RBR!0x004d5d8f -> 0x00477310`).
+    #[must_use]
+    pub fn contains_siren_sphere(&self, pos_phys: [f32; 3]) -> bool {
+        if !pos_phys.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        self.respawn_spheres.iter().any(|s| {
+            if !s.radius.is_finite() || s.radius <= 0.0 {
+                return false;
+            }
+            let dx = pos_phys[0] - s.center[0];
+            let dy = pos_phys[1] - s.center[1];
+            let dz = pos_phys[2] - s.center[2];
+            dx * dx + dy * dy + dz * dz <= s.radius * s.radius
         })
     }
 
@@ -1024,6 +1206,7 @@ impl DlsFile {
                 },
                 zoom_or_lead: desc.zoom_or_lead,
                 track_player_car,
+                is_helicopter: desc.is_helicopter_cam(),
                 target_pos_phys,
                 path_points_phys,
             });
@@ -1792,5 +1975,55 @@ mod tests {
         assert!(DlsFile::patch_pacenote_triggers(&bad_overlap, &[], Some).is_err());
         bad_overlap[68..72].copy_from_slice(&140u32.to_le_bytes());
         assert!(DlsFile::patch_pacenote_triggers(&bad_overlap, &[], Some).is_err());
+    }
+
+    #[test]
+    fn dls_corpus_parses_acoustic_reflections_helicopter_cams_and_siren_spheres() {
+        let maps_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+        if !maps_dir.exists() {
+            return;
+        }
+        let mut dls_paths: Vec<std::path::PathBuf> = std::fs::read_dir(&maps_dir)
+            .expect("read Maps dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("dls")))
+            .collect();
+        dls_paths.sort();
+        assert_eq!(dls_paths.len(), 86, "expected 86 shipped .dls stages");
+
+        let mut with_all_refl = 0usize;
+        let mut with_heli_cam = 0usize;
+        let mut with_siren_sphere = 0usize;
+        for path in &dls_paths {
+            let bytes = std::fs::read(path).expect("read .dls");
+            let dls = DlsFile::parse(&bytes).expect("parse .dls");
+            if !dls.acoustic_reflections.dist_l.is_empty()
+                && !dls.acoustic_reflections.dist_r.is_empty()
+                && !dls.acoustic_reflections.gain_l.is_empty()
+                && !dls.acoustic_reflections.gain_r.is_empty()
+            {
+                with_all_refl += 1;
+                let (dl, dr, gl, gr) = dls.acoustic_reflections.sample(25.0);
+                assert!(dl.is_finite() && (1.0..=250.0).contains(&dl));
+                assert!(dr.is_finite() && (1.0..=250.0).contains(&dr));
+                assert!(gl.is_finite() && (0.0..=1.0).contains(&gl));
+                assert!(gr.is_finite() && (0.0..=1.0).contains(&gr));
+            }
+            if dls.camera_descriptors.iter().any(DlsCameraDescriptor::is_helicopter_cam) {
+                with_heli_cam += 1;
+            }
+            if let Some(sphere) = dls.respawn_spheres.first() {
+                with_siren_sphere += 1;
+                assert!(dls.contains_siren_sphere(sphere.center));
+                assert!(!dls.contains_siren_sphere([
+                    sphere.center[0] + sphere.radius + 5000.0,
+                    sphere.center[1],
+                    sphere.center[2],
+                ]));
+            }
+        }
+        assert_eq!(with_all_refl, 86, "all 86 shipped .dls must parse prop_kind 21..24 reflections");
+        assert_eq!(with_heli_cam, 50, "50/86 shipped .dls carry helicopter TV camera flag 0x2");
+        assert_eq!(with_siren_sphere, 57, "57/86 shipped .dls carry Section-6 siren/respawn spheres");
     }
 }

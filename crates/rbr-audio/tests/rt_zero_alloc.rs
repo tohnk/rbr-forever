@@ -1284,3 +1284,101 @@ fn rt_discrete_admission_512_knot_curves_zero_alloc_and_sub_millisecond() {
         );
     }
 }
+
+#[test]
+fn rt_zero_alloc_retail_speech_incidents_birds_heli_service_park_dls_reflections_and_car_eq() {
+    use rbr_audio::{AmbientAudioClips, SpeechPriority};
+    use rbr_formats::ini::AudioIniConfig;
+
+    let tone = |hz: f32, n: usize| {
+        Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: (0..n)
+                .map(|i| 0.4 * ((i as f32 / 48_000.0) * hz * std::f32::consts::TAU).sin())
+                .collect(),
+        })
+    };
+    let mut cfg = AudioIniConfig {
+        enable_eq_on_cars: true,
+        ..AudioIniConfig::default()
+    };
+    cfg.eq_noload[5][1] = 1.0;
+    cfg.eq_fullload[5][1] = 5.0;
+    cfg.eq_fullload[5][5] = 2.0;
+
+    let bird = tone(2200.0, 2048);
+    let heli = tone(110.0, 4096);
+    let svc_bg = tone(260.0, 4096);
+    let svc_fx = tone(900.0, 1024);
+    let speech_a = tone(440.0, 1024);
+    let speech_b = tone(660.0, 1024);
+    let ugh = tone(180.0, 512);
+    let siren = tone(780.0, 512);
+
+    for &sr in &[44_100.0f32, 48_000.0, 96_000.0, 192_000.0] {
+        let eng = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+        let mut mixer = MixerState::new(sr, eng, [None, None, None], [None, None, None])
+            .with_ambient_clips(AmbientAudioClips {
+                birds: vec![Arc::clone(&bird); 7],
+                heli_interior: Some(Arc::clone(&heli)),
+                heli_interior_loop: Some((0, 3800)),
+                heli_exterior: Some(Arc::clone(&heli)),
+                heli_exterior_loop: Some((0, 3800)),
+                service_bg: Some(Arc::clone(&svc_bg)),
+                service_fx: vec![Arc::clone(&svc_fx); 5],
+                ..AmbientAudioClips::default()
+            })
+            .with_audio_ini(&cfg, Some(5));
+        mixer.prepare(sr);
+
+        let mut buf_f32 = vec![0.0f32; 512 * 2];
+        let mut buf_i16 = vec![0i16; 512 * 2];
+        let mut buf_u16 = vec![rbr_audio::U16_SILENCE; 512 * 2];
+
+        // Pre-clone clips OFF the RT thread so only RT enqueue/mix/retirement is measured.
+        let c_pace = Arc::clone(&speech_a);
+        let c_dmg = Arc::clone(&speech_b);
+        let c_ugh = Arc::clone(&ugh);
+        let c_siren = Arc::clone(&siren);
+
+        let counts = measure_allocs(|| {
+            // Exterior TV cam with birds, heli, DLS reflections, and siren.
+            mixer.set_params(AudioVehicleParams {
+                engine_rpm: 5200.0,
+                throttle: 0.9,
+                speed_mps: 32.0,
+                camera_distance_m: 85.0,
+                tv_cam_active: true,
+                heli_level: 1.0,
+                wall_reflection_l: 0.65,
+                wall_reflection_r: 0.45,
+                refl_dist_l_m: 42.0,
+                refl_dist_r_m: 95.0,
+                ..AudioVehicleParams::default()
+            });
+            let _ = mixer.try_enqueue_codriver_clip(c_pace);
+            let _ = mixer.try_enqueue_speech_clip(c_dmg, SpeechPriority::Damage, 0.92);
+            let _ = mixer.try_play_one_shot_with_origin(c_siren, 0.4, 1.0, 0.0, VoiceBus::Stage, true);
+            for _ in 0..8 {
+                mixer.mix_interleaved(&mut buf_f32, 2);
+            }
+            // Switch to interior view + ImpactReaction + 1000 Hz interior LP + I16 output.
+            mixer.params.interior_view = true;
+            mixer.params.heli_use_cockpit_clip = true;
+            let _ = mixer.try_play_impact_reaction(c_ugh, 0.5);
+            for _ in 0..4 {
+                mix_into_i16_zero_alloc(&mut mixer, &mut buf_i16, 2);
+            }
+            // Service Park mode + U16 output + stage reset.
+            mixer.params.music_mode = MusicMode::ServicePark;
+            mixer.params.service_ambience_level = 1.0;
+            mixer.params.vehicle_paused = true;
+            for _ in 0..4 {
+                mix_into_u16_zero_alloc(&mut mixer, &mut buf_u16, 2);
+            }
+            mixer.reset_stage_state_with_gear(1);
+        });
+        assert_zero_rt_allocs(&format!("Step 4 full retail audio paths @ {sr} Hz"), counts);
+        mixer.reclaim_retired();
+    }
+}

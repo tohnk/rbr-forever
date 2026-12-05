@@ -12,11 +12,18 @@ use crate::driveline::DrivelineTrack;
 pub struct TvCameraFrame {
     pub eye_render: Vec3,
     pub target_render: Vec3,
+    /// Authored camera eye position in RBR Physics RH Z-up world space (for `.dls` Sec6 siren checks).
+    pub eye_phys: Vec3,
     pub fov_deg: f32,
     pub active_cam_id: u32,
     pub zone_index: usize,
     pub total_zones: usize,
     pub authored_dls: bool,
+    /// True when the active `.dls` Section-3 TV camera descriptor has helicopter flag `flags & 0x2`
+    /// (`RBR!0x0047a13b` -> `CSoundEffects::UpdateHeli` `0x004d5800`).
+    pub is_helicopter: bool,
+    /// True when the active camera tracks the player car (`RBR!0x00474ee0`, gating spectator siren).
+    pub track_player_car: bool,
 }
 
 /// Evaluates trackside TV replay cameras along the stage driveline.
@@ -92,11 +99,14 @@ impl TracksideTvCameraController {
             return TvCameraFrame {
                 eye_render: phys_to_render(eye_phys),
                 target_render: phys_to_render(car_pos_phys + Vec3::new(0.0, 0.0, 0.8)),
+                eye_phys,
                 fov_deg: 55.0,
                 active_cam_id: 0,
                 zone_index: 0,
                 total_zones: 0,
                 authored_dls: false,
+                is_helicopter: false,
+                track_player_car: true,
             };
         }
 
@@ -173,11 +183,14 @@ impl TracksideTvCameraController {
         TvCameraFrame {
             eye_render: phys_to_render(eye_phys),
             target_render: phys_to_render(target_phys),
+            eye_phys,
             fov_deg,
             active_cam_id: z.cam_id,
             zone_index: zone_idx,
             total_zones: self.zones.len(),
             authored_dls: self.authored_dls,
+            is_helicopter: z.is_helicopter,
+            track_player_car: z.track_player_car,
         }
     }
 }
@@ -246,6 +259,7 @@ fn synthesize_driveline_tv_cameras(driveline: &DrivelineTrack) -> Vec<DlsTvCamer
             fov_deg: 56.0,
             zoom_or_lead: 0.30,
             track_player_car: true,
+            is_helicopter: false,
             target_pos_phys: None,
             path_points_phys: Vec::new(),
         });
