@@ -418,13 +418,13 @@ impl ReplayRecording {
         Self::parse(&bytes)
     }
 
-    /// Loads any supported pose-based replay/ghost format from disk (`.rbrrpl`, `.gho`, or `.ghc`).
+    /// Loads any supported pose-based replay/ghost format from disk (`.rbrrpl`, `.gho`, `.ghc`, or `.arp`).
     pub fn load_any_from_file(path: &Path) -> Result<Self> {
         let bytes = fs::read(path)?;
         Self::parse_any(&bytes, path.to_string_lossy().as_ref())
     }
 
-    /// Auto-detects `RBRRPL01` (`.rbrrpl`), `SOHGRACT` (`.gho`), or `GHST` (`.ghc`) replay bytes.
+    /// Auto-detects `RBRRPL01` (`.rbrrpl`), `SOHGRACT` (`.gho`), `GHST` (`.ghc`), or `LPRA` (`.arp`) replay bytes.
     pub fn parse_any(data: &[u8], source_label: &str) -> Result<Self> {
         if data.starts_with(REPLAY_MAGIC) {
             return Self::parse(data);
@@ -439,8 +439,21 @@ impl ReplayRecording {
                 &format!("car-slot-{} ({source_label})", gho.car_slot),
             ));
         }
+        if data.starts_with(&crate::arp::ARP_MAGIC) {
+            let arp = crate::arp::ArpFile::parse(data)?;
+            if arp.body_frames().is_empty() {
+                return Err(FormatError::InvalidData {
+                    context: "ARP",
+                    detail: "no channel 0 body frames in .arp replay".to_string(),
+                });
+            }
+            return Ok(arp.to_replay_recording(
+                "arp-demo",
+                &format!("car-slot-5 ({source_label})"),
+            ));
+        }
         Err(FormatError::InvalidMagic {
-            expected: "RBRRPL01 | SOHGRACT (.gho) | GHST (.ghc)",
+            expected: "RBRRPL01 | SOHGRACT (.gho) | GHST (.ghc) | LPRA (.arp)",
             actual: format!("{:02x?}", &data[..data.len().min(12)]),
         })
     }

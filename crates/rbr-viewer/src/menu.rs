@@ -2888,6 +2888,27 @@ impl LauncherMenu {
             KeyCode::KeyG => {
                 self.ghost_enabled = !self.ghost_enabled;
             }
+            KeyCode::KeyD => {
+                let Some(lesson) = self.school.lessons.get(self.selected_lesson).cloned() else {
+                    return MenuCommand::None;
+                };
+                if !lesson.has_demo_arp() {
+                    self.status_message =
+                        Some(format!("NO .ARP INSTRUCTOR DEMO FOR {}", lesson.code));
+                    return MenuCommand::None;
+                }
+                let stage_spec = self.stage_spec_for_id(lesson.stage_id);
+                if let Some(rec) = lesson.load_demo_arp_recording(&self.game_root, &stage_spec) {
+                    self.status_message = None;
+                    self.open = false;
+                    return MenuCommand::LaunchReplayRecording {
+                        recording: Box::new(rec),
+                        label: format!("SCHOOL DEMO {} - {}", lesson.code, lesson.title),
+                    };
+                }
+                self.status_message =
+                    Some(format!("FAILED TO LOAD {} .ARP DEMO", lesson.code));
+            }
             KeyCode::Enter | KeyCode::Space => {
                 let Some(lesson) = self.school.lessons.get(self.selected_lesson).cloned() else {
                     return MenuCommand::None;
@@ -2907,17 +2928,14 @@ impl LauncherMenu {
                 .and_then(|d| CarSetupDoc::from_lsp(&d, &lesson.code).ok())
                 .map(|doc| LaunchSetupOverride::Authored(Box::new(doc)));
 
-                // Load authentic instructor `.gho` ghost from `ghosts.rbz` when Ghost is enabled!
-                // Use `"car-slot-{}"` so `resolve_ghost_car_and_tyre` renders the recorded car slot
-                // rather than leaking the player's Tab 1 car selection (`S6-SOAK-2`).
+                // Load authentic instructor `.gho` (or `.arp` demo fallback, e.g. `B6` `rse5.arp`)
+                // ghost from `ghosts.rbz` when Ghost is enabled! Uses `"car-slot-{}"` so
+                // `resolve_ghost_car_and_tyre` renders the recorded car slot rather than leaking
+                // the player's Tab 1 car selection (`S6-SOAK-2`).
                 let ghost_recording = if self.ghost_enabled {
-                    lesson.ghost_rbz_entry.as_deref().and_then(|entry| {
-                        let bytes =
-                            read_rbz_entry(&self.game_root.join("ghosts.rbz"), entry).ok()?;
-                        let gho = GhoGhostFile::parse(&bytes).ok()?;
-                        let gho_car = format!("car-slot-{}", gho.car_slot);
-                        Some(Box::new(gho.to_replay_recording(&stage_spec, &gho_car)))
-                    })
+                    lesson
+                        .load_instructor_ghost_recording(&self.game_root, &stage_spec)
+                        .map(Box::new)
                 } else {
                     None
                 };
@@ -5553,7 +5571,7 @@ impl LauncherMenu {
                     self.tr_ui("SSETUP", "SETUP"),
                     l.school_setup_entry.to_uppercase()
                 ),
-                right: if self.ghost_enabled && l.ghost_rbz_entry.is_some() {
+                right: if self.ghost_enabled && l.has_instructor_ghost() {
                     format!(
                         "{}: {}",
                         self.tr_ui("GHOSTCARS", "GHOST"),
@@ -5568,8 +5586,25 @@ impl LauncherMenu {
                 },
                 tone: MenuTone::Muted,
             });
+            right_lines.push(MenuDetailLine {
+                left: if let Some(arp_entry) = &l.demo_arp_rbz_entry {
+                    format!("INSTRUCTOR DEMO: {}", arp_entry.to_uppercase())
+                } else {
+                    "INSTRUCTOR DEMO: NONE".to_string()
+                },
+                right: if l.has_demo_arp() {
+                    "[D] WATCH".to_string()
+                } else {
+                    "-".to_string()
+                },
+                tone: if l.has_demo_arp() {
+                    MenuTone::Accent
+                } else {
+                    MenuTone::Muted
+                },
+            });
             // Word-wrap authentic localized bstrings.* briefing text (Unicode-aware char wrapping).
-            for wrapped in wrap_uppercase(&l.briefing, 46).into_iter().take(9) {
+            for wrapped in wrap_uppercase(&l.briefing, 46).into_iter().take(8) {
                 right_lines.push(MenuDetailLine {
                     left: wrapped,
                     right: String::new(),
@@ -5618,7 +5653,7 @@ impl LauncherMenu {
                     self.tr_ui("OFF", "OFF")
                 }
             ),
-            footer_actions: "[ENTER] START LESSON   [G] TOGGLE INSTRUCTOR .GHO GHOST".to_string(),
+            footer_actions: "[ENTER] START LESSON   [D] WATCH .ARP DEMO   [G] TOGGLE GHOST".to_string(),
         }
     }
 

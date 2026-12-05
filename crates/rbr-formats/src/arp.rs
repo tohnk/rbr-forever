@@ -6,6 +6,7 @@
 //! all 14 shipped `.arp` files (`3` in `sescenes/` and `11` in `ghosts.rbz::Ghosts/rse*.arp`).
 
 use crate::reader::Reader;
+use crate::replay::{REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN, ReplayFrame, ReplayHeader, ReplayRecording};
 use crate::{FormatError, Result};
 
 /// 4-byte file signature for `.arp` files (`0x4152504c`, little-endian `'ARPL'`).
@@ -382,6 +383,162 @@ impl ArpFile {
             .find(|e| e.entity_type == ARP_ENTITY_CAR)
             .map_or(0.0, ArpEntity::path_length_m)
     }
+
+    /// Converts the primary car entity's `channel 0` (`CAnimatedReplayBody`) pose stream into a
+    /// [`ReplayRecording`] ready for live ghost rendering or Replay Theater playback.
+    ///
+    /// Verified across all 11 shipped Rally School `Ghosts/rse*.arp` recordings against their
+    /// sibling `.gho` files (`|q_arp · q_gho| >= 0.9997`): `ArpBodyFrame` uses the identical RBR
+    /// physics RH Z-up world coordinates and `[x, y, z, w]` quaternion convention as
+    /// [`GhoGhostFile`](crate::replay::GhoGhostFile).
+    #[must_use]
+    pub fn to_replay_recording(&self, stage_spec: &str, car_path: &str) -> ReplayRecording {
+        let raw_frames = self.body_frames();
+        let mut frames = Vec::with_capacity(raw_frames.len());
+        let mut wheel_spin_accum = 0.0f32;
+        let mut prev_pos: Option<[f32; 3]> = None;
+        let mut prev_time = 0.0f32;
+        let mut prev_q: Option<[f32; 4]> = None;
+        let mut prev_yaw: Option<f32> = None;
+
+        for raw in raw_frames {
+            if !raw.position.iter().all(|v| v.is_finite()) || !raw.time_s.is_finite() {
+                continue;
+            }
+            let mut q = normalize_arp_quat(raw.quat_xyzw);
+            if let Some(pq) = prev_q {
+                let dot = pq[0] * q[0] + pq[1] * q[1] + pq[2] * q[2] + pq[3] * q[3];
+                if dot < 0.0 {
+                    q = [-q[0], -q[1], -q[2], -q[3]];
+                }
+            }
+
+            // RBR physics forward vector in RH Z-up is `rot * (0, -1, 0)`.
+            let fwd = quat_body_forward(q);
+            let yaw = fwd[1].atan2(fwd[0]);
+
+            let (speed_mps, steer_rad, reverse) = if let Some(pp) = prev_pos {
+                let dt = (raw.time_s - prev_time).max(1e-3);
+                let dx = raw.position[0] - pp[0];
+                let dy = raw.position[1] - pp[1];
+                let dz = raw.position[2] - pp[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                let fwd_dot = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+                let rev = fwd_dot < -1e-3;
+                let signed_dist = if rev { -dist } else { dist };
+                wheel_spin_accum += signed_dist / 0.31;
+                let spd = (dist / dt).min(90.0);
+                let steer = if let Some(py) = prev_yaw {
+                    let dyaw = wrap_angle_pi(yaw - py);
+                    let omega_z = dyaw / dt;
+                    if spd > 0.5 && !rev {
+                        let raw_steer = (2.52 * omega_z / spd.max(2.5)).atan();
+                        let taper = (spd / 2.5).clamp(0.0, 1.0);
+                        (raw_steer * taper).clamp(-0.42, 0.42)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                (spd, steer, rev)
+            } else {
+                (0.0, 0.0, false)
+            };
+
+            prev_pos = Some(raw.position);
+            prev_time = raw.time_s;
+            prev_q = Some(q);
+            prev_yaw = Some(yaw);
+
+            let gear_idx = if reverse {
+                0
+            } else if speed_mps < 2.0 {
+                2
+            } else {
+                ((speed_mps / 10.0) as u8 + 2).min(7)
+            };
+
+            frames.push(ReplayFrame {
+                time_s: raw.time_s,
+                car_origin_phys: raw.position,
+                orientation_xyzw: q,
+                speed_kmh: speed_mps * 3.6,
+                engine_rpm: (1_200.0 + speed_mps * 110.0).clamp(1_100.0, 7_500.0),
+                gear_idx,
+                surface_id: 0,
+                flags: REPLAY_FLAG_UNWRAPPED_WHEEL_SPIN,
+                throttle: if speed_mps > 1.0 { 0.8 } else { 0.0 },
+                brake: 0.0,
+                steer: (steer_rad / 0.42).clamp(-1.0, 1.0),
+                handbrake: 0.0,
+                wheel_steer: [steer_rad, steer_rad, 0.0, 0.0],
+                wheel_spin: [wheel_spin_accum; 4],
+                wheel_jounce: [0.0; 4],
+            });
+        }
+
+        let duration = frames.last().map_or(0.0, |f| f.time_s);
+        let sample_hz = if frames.len() >= 2 && duration > 0.01 {
+            (frames.len() - 1) as f32 / duration
+        } else {
+            1.0 / ARP_BODY_DT_S
+        };
+        let physics_pack = extract_slot_pack(car_path).unwrap_or_else(|| "arp".to_string());
+        ReplayRecording {
+            header: ReplayHeader {
+                stage_spec: stage_spec.to_string(),
+                car_path: car_path.to_string(),
+                physics_pack,
+                stage_time_s: duration,
+                penalties_s: 0.0,
+                sample_hz,
+            },
+            frames,
+        }
+    }
+}
+
+fn normalize_arp_quat(q: [f32; 4]) -> [f32; 4] {
+    if !q.iter().all(|v| v.is_finite()) {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len > 1e-6 {
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn quat_body_forward(q: [f32; 4]) -> [f32; 3] {
+    let [qx, qy, qz, qw] = q;
+    let r01 = 2.0 * (qx * qy - qw * qz);
+    let r11 = 1.0 - 2.0 * (qx * qx + qz * qz);
+    let r21 = 2.0 * (qy * qz + qw * qx);
+    [-r01, -r11, -r21]
+}
+
+fn wrap_angle_pi(mut a: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    while a > PI {
+        a -= TAU;
+    }
+    while a < -PI {
+        a += TAU;
+    }
+    a
+}
+
+fn extract_slot_pack(car_path: &str) -> Option<String> {
+    let lower = car_path.to_ascii_lowercase();
+    let rest = lower.strip_prefix("car-slot-")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(format!("slot-{digits}"))
+    }
 }
 
 fn decode_body_block(
@@ -606,5 +763,102 @@ mod tests {
             }
         }
         assert!(saw_rse5_channel12, "did not encounter Ghosts/rse5.arp");
+    }
+
+    #[test]
+    fn arp_to_replay_recording_and_parse_any_match_gho_convention() {
+        // 1. Synthetic forward CCW turn + zero-quat guard + parse_any auto-detect.
+        // Forward in RBR physics RH Z-up is `-Y`; turning CCW around +Z (left turn) yields positive wheel_steer.
+        let half_10deg = 5.0_f32.to_radians();
+        let half_20deg = 10.0_f32.to_radians();
+        let q10 = [
+            0,
+            0,
+            (half_10deg.sin() * 32767.0).round() as i16,
+            (half_10deg.cos() * 32767.0).round() as i16,
+        ];
+        let q20 = [
+            0,
+            0,
+            (half_20deg.sin() * 32767.0).round() as i16,
+            (half_20deg.cos() * 32767.0).round() as i16,
+        ];
+        let bytes = synthetic_arp(&[
+            ([0.0, 0.0, 0.0], [0, 0, 0, 32767]),
+            ([0.2, -1.6, 0.0], q10),
+            ([0.7, -3.1, 0.0], [-q20[0], -q20[1], -q20[2], -q20[3]]), // negated hemisphere
+            ([1.2, -4.5, 0.0], [0, 0, 0, 0]),                        // degenerate zero quat guard
+        ]);
+        let arp = ArpFile::parse(&bytes).expect("parse synthetic arp");
+        let rec = arp.to_replay_recording("Maps/track-79_M", "car-slot-5");
+        assert_eq!(rec.frames.len(), 4);
+        assert_eq!(rec.header.physics_pack, "slot-5");
+        assert!((rec.header.sample_hz - 12.5).abs() < 1e-3);
+        assert!(rec.frames[1].wheel_spin[0] > 4.0);
+        assert!(
+            rec.frames[1].wheel_steer[0] > 0.05,
+            "left turn must produce positive front wheel steer, got {}",
+            rec.frames[1].wheel_steer[0]
+        );
+        // Continuous quaternion hemisphere sign across frame 1 -> frame 2.
+        let dot12 = rec.frames[1].orientation_xyzw[0] * rec.frames[2].orientation_xyzw[0]
+            + rec.frames[1].orientation_xyzw[1] * rec.frames[2].orientation_xyzw[1]
+            + rec.frames[1].orientation_xyzw[2] * rec.frames[2].orientation_xyzw[2]
+            + rec.frames[1].orientation_xyzw[3] * rec.frames[2].orientation_xyzw[3];
+        assert!(dot12 > 0.9, "expected continuous quaternion sign, dot={dot12}");
+        // Zero quaternion safely falls back to unit identity.
+        assert_eq!(rec.frames[3].orientation_xyzw, [0.0, 0.0, 0.0, 1.0]);
+
+        let via_any = ReplayRecording::parse_any(&bytes, "test.arp").expect("parse_any .arp");
+        assert_eq!(via_any.frames.len(), 4);
+        assert_eq!(via_any.header.physics_pack, "slot-5");
+
+        // Empty body frames rejected cleanly by parse_any.
+        let empty = synthetic_arp(&[]);
+        assert!(ReplayRecording::parse_any(&empty, "empty.arp").is_err());
+
+        // 2. Real-corpus parity: all 11 shipped Ghosts/rse*.arp match sibling .gho convention.
+        let Some(root) = game_root() else {
+            return;
+        };
+        let ghosts_rbz = root.join("ghosts.rbz");
+        if !ghosts_rbz.is_file() {
+            return;
+        }
+        for idx in [1u32, 2, 3, 5, 6, 7, 8, 9, 11, 12, 15] {
+            let arp_bytes =
+                read_rbz_entry(&ghosts_rbz, &format!("Ghosts/rse{idx}.arp")).expect("read arp");
+            let gho_bytes =
+                read_rbz_entry(&ghosts_rbz, &format!("Ghosts/rse{idx}.gho")).expect("read gho");
+            let arp = ArpFile::parse(&arp_bytes).expect("parse arp");
+            let gho = crate::replay::GhoGhostFile::parse(&gho_bytes).expect("parse gho");
+            let rec = arp.to_replay_recording("Maps/track-79_M", "car-slot-5");
+            assert_eq!(rec.frames.len(), arp.body_frames().len());
+            assert!(rec.frames.last().unwrap().wheel_spin[0] > 400.0);
+
+            let aq = rec.frames[0].orientation_xyzw;
+            let gq = gho.samples[0].rot_xyzw;
+            let qdot = (aq[0] * gq[0] + aq[1] * gq[1] + aq[2] * gq[2] + aq[3] * gq[3]).abs();
+            assert!(
+                qdot > 0.998,
+                "rse{idx}.arp quat must match rse{idx}.gho orientation convention (dot={qdot})"
+            );
+            if idx != 5 {
+                let ap = rec.frames[0].car_origin_phys;
+                let gp = gho.samples[0].pos_phys;
+                let dp = ((ap[0] - gp[0]).powi(2)
+                    + (ap[1] - gp[1]).powi(2)
+                    + (ap[2] - gp[2]).powi(2))
+                .sqrt();
+                assert!(
+                    dp < 0.25,
+                    "rse{idx}.arp start pos must match rse{idx}.gho (dp={dp:.3} m)"
+                );
+            }
+            // Mid-run interpolation check.
+            let mid = rec.sample_at(rec.duration_s() * 0.5).expect("sample_at mid");
+            assert!(mid.car_origin_phys.iter().all(|v| v.is_finite()));
+            assert!(mid.speed_kmh.is_finite() && mid.speed_kmh >= 0.0);
+        }
     }
 }

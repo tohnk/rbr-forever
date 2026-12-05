@@ -25222,4 +25222,129 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn p6_rally_school_arp_demo_replay_and_b6_ghost_launch() {
+        use crate::input::PadActions;
+        use winit::keyboard::KeyCode;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("ghosts.rbz").is_file() || !root.join("Maps/track-79_M.col").is_file() {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_school_arp_demo_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut cli = test_cli_args(root.clone());
+        cli.saves_dir = tmp_dir.clone();
+        let mut app = make_headless_viewer_app(&root, tmp_dir.clone(), cli, None, None);
+        app.menu.open = true;
+        app.menu.active_tab = rbr_render::MenuTab::School;
+        app.menu.ghost_enabled = true;
+
+        // 1. B1 (index 0) has no .arp demo: pressing [D] sets status cleanly and keeps menu open.
+        app.menu.selected_lesson = 0;
+        let cmd_b1 = app.menu.handle_key(KeyCode::KeyD, false);
+        assert!(matches!(cmd_b1, super::MenuCommand::None));
+        assert!(app.menu.open);
+        assert!(
+            app.menu
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains("B1"))
+        );
+
+        // 2. B6 (index 5, Richard Burns Demo, stage 79) has Ghosts/rse5.arp:
+        //    detail card advertises INSTRUCTOR DEMO + GHOST ON, and [D] launches Replay Theater!
+        app.menu.selected_lesson = 5;
+        let panel_b6 = app.menu.to_overlay_state().panel.expect("school panel");
+        assert!(
+            panel_b6
+                .right_lines
+                .iter()
+                .any(|l| l.left.contains("GHOSTS/RSE5.ARP") && l.right.contains("[D] WATCH"))
+        );
+        assert!(
+            panel_b6
+                .right_lines
+                .iter()
+                .any(|l| l.right.contains("GHOST") && l.right.contains("ON"))
+        );
+
+        let cmd_demo = app.menu.handle_key(KeyCode::KeyD, false);
+        match &cmd_demo {
+            super::MenuCommand::LaunchReplayRecording { recording, label } => {
+                assert_eq!(recording.frames.len(), 1181);
+                assert_eq!(recording.header.car_path, "car-slot-5");
+                assert!(label.contains("B6"));
+            }
+            other => panic!("expected LaunchReplayRecording for B6 .arp demo, got {other:?}"),
+        }
+        app.execute_menu_command_headless(cmd_demo);
+        let rrig = app
+            .replay_rig
+            .as_ref()
+            .expect("B6 .arp demo must launch into Replay Theater");
+        assert!(rrig.player.duration_s() > 90.0);
+        assert!(
+            rrig.player
+                .recording
+                .header
+                .car_path
+                .to_ascii_lowercase()
+                .contains("impreza03"),
+            "car-slot-5 must resolve to Rally School Impreza '03, got {}",
+            rrig.player.recording.header.car_path
+        );
+        let pose = rrig
+            .player
+            .sample_at(15.0)
+            .expect("B6 .arp demo mid-run pose");
+        assert!(pose.body_render_mat.is_finite());
+        assert!(pose.frame.speed_kmh > 10.0);
+        // Advance Replay Theater frame and verify playback clock progresses cleanly.
+        app.update_frame(0.10);
+        assert!(app.replay_rig.as_ref().unwrap().player.time_s > 0.0);
+
+        // 3. Driving B6 with Ghost ON spawns Ghosts/rse5.arp as the live instructor ghost car!
+        app.menu.open = true;
+        app.menu.active_tab = rbr_render::MenuTab::School;
+        app.menu.selected_lesson = 5;
+        app.menu.ghost_enabled = true;
+        app.menu.countdown_enabled = false;
+        let cmd_drive = app.menu.handle_key(KeyCode::Enter, false);
+        match &cmd_drive {
+            super::MenuCommand::LaunchDrive {
+                stage_spec,
+                ghost_recording,
+                ..
+            } => {
+                assert!(stage_spec.contains("track-79"));
+                let gr = ghost_recording
+                    .as_ref()
+                    .expect("B6 driving with Ghost ON must attach rse5.arp ghost_recording");
+                assert_eq!(gr.frames.len(), 1181);
+                assert_eq!(gr.header.car_path, "car-slot-5");
+            }
+            other => panic!("expected LaunchDrive for B6 with .arp ghost, got {other:?}"),
+        }
+        app.execute_menu_command_headless(cmd_drive);
+        let rig = app.rig.as_ref().expect("B6 driving rig");
+        let ghost = rig.ghost.as_ref().expect("B6 live instructor .arp ghost");
+        let gp = ghost.sample_at(10.0).expect("B6 ghost pose at 10s");
+        assert!(gp.body_render_mat.is_finite());
+        assert!(gp.frame.wheel_spin[0] > 50.0);
+
+        // Step one live driving frame & verify zero-crash renderer sync with active .arp ghost.
+        app.step_live_drive_frame(
+            0.02,
+            rbr_physics::CarInputs::default(),
+            PadActions::default(),
+            false,
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
