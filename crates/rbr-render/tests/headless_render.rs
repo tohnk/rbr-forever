@@ -1904,6 +1904,8 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
         panel: Some(MenuPanelView {
             header_right: "PROFILE: MULLIGATAWNY | CHAMPIONSHIP".to_string(),
             left_title: "SELECT RALLY STAGE (15 VISIBLE)".to_string(),
+            sub_tabs: Vec::new(),
+            active_sub_tab: 0,
             left_rows,
             selected_row: 3,
             right_title: "STAGE & VEHICLE SUMMARY".to_string(),
@@ -2338,6 +2340,8 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         panel: Some(MenuPanelView {
             header_right: "PROFILE: MULLIGATAWNY // DYNAMIC QUAD GROWTH TEST".to_string(),
             left_title: "DENSE LIST (EXCEEDS 4096 QUADS)".to_string(),
+            sub_tabs: Vec::new(),
+            active_sub_tab: 0,
             left_rows: dense_rows,
             selected_row: 0,
             right_title: "DENSE DETAILS (EXCEEDS 4096 QUADS)".to_string(),

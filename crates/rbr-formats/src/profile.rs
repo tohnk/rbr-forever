@@ -475,20 +475,17 @@ impl ControlBindings {
         !needle.is_empty() && BindAction::ALL.iter().any(|&a| self.get(a) == needle)
     }
 
-    /// Saves bindings to an INI file (`RBR!0x0055d220`).
+    /// Saves bindings atomically to an INI file (`RBR!0x0055d220`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0055d220
     pub fn save_ini(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let mut out = String::from("[KEYBINDINGS]\n");
         for act in BindAction::ALL {
             let val = self.get(act);
             let stored = if val.is_empty() { "UNBOUND" } else { val };
             out.push_str(&format!("{} = {}\n", act.ini_key(), stored));
         }
-        fs::write(path, out)
+        crate::ini::write_atomic_bytes(path, out.as_bytes())
     }
 
     /// Loads bindings from `path`, falling back cleanly to defaults for missing keys.
@@ -498,7 +495,7 @@ impl ControlBindings {
         let Ok(bytes) = fs::read(path) else {
             return out;
         };
-        let ini = IniDoc::parse_bytes(&bytes);
+        let ini = IniDoc::parse_utf8_or_latin1(&bytes);
         let Some(sec) = ini.section("KEYBINDINGS") else {
             return out;
         };

@@ -14,8 +14,8 @@ use crate::body_collision::{DynamicPropBody, step_chassis_collision, step_dynami
 use crate::car_config::CarPhysicsConfig;
 use crate::collision::StageCollision;
 use crate::drivetrain::{
-    NGP_REF_AIR_DENSITY, PowertrainState, PowertrainStepInput, VehicleDamageState, isa_atmosphere,
-    step_powertrain,
+    ClutchBiteMode, NGP_REF_AIR_DENSITY, PowertrainState, PowertrainStepInput, VehicleDamageState,
+    isa_atmosphere, step_powertrain,
 };
 use crate::surface::{SurfaceDatabase, SurfaceType, TyreCompound};
 use crate::tyre::{
@@ -347,6 +347,12 @@ pub struct VehicleState {
     pub starter_active: bool,
     /// `true` on steps when an unclutched mismatch or high-speed Reverse shift crunched the dog-box.
     pub last_shift_crunched: bool,
+    /// `true` while an H-shifter clutch-bite miss-shift is actively grinding gears (`RBRControls.dll`).
+    pub gear_grinding: bool,
+    /// Normalized live gear-grinding intensity in `[0.0, 1.0]`.
+    pub gear_grind_intensity: f32,
+    /// Live gear-grinding pitch multiplier (`0.65..=1.85` when active, `0.0` otherwise).
+    pub gear_grind_pitch: f32,
     /// Active stage weather road wetness (`0.0` dry .. `1.0` soaked; `NGP.dll!0x10089ee0`).
     pub road_wetness: f32,
     /// Progressive body & tyre mud accumulation (`0.0..=0.9`, `RBR!0x005338a0` -> `HedgeHog3D.dll!0x10001420`).
@@ -431,6 +437,9 @@ impl Default for VehicleState {
             hydrolocked: false,
             starter_active: false,
             last_shift_crunched: false,
+            gear_grinding: false,
+            gear_grind_intensity: 0.0,
+            gear_grind_pitch: 0.0,
             road_wetness: 0.0,
             car_mud_amount: 0.0,
             damage: VehicleDamageState::default(),
@@ -923,14 +932,36 @@ impl VehicleSim {
         }
     }
 
+    /// Updates H-shifter clutch-bite engagement mode & threshold in-place without resetting
+    /// physics pose, damage, or race time (`RBRControls.dll!0x1002f200..0x1002f80c`).
+    pub fn set_clutch_bite(&mut self, mode: ClutchBiteMode, threshold: f32) {
+        self.powertrain.clutch_bite_mode = mode;
+        self.powertrain.clutch_bite_threshold = if threshold.is_finite() {
+            threshold.clamp(0.05, 0.95)
+        } else {
+            0.50
+        };
+        if mode == ClutchBiteMode::Normal {
+            self.powertrain.reset_clutch_bite_runtime();
+            self.state.gear_grinding = false;
+            self.state.gear_grind_intensity = 0.0;
+            self.state.gear_grind_pitch = 0.0;
+        }
+    }
+
     /// Restores all mutable physics state from `snap`, preserving live user preferences
-    /// (`ffb_settings`, `road_wetness`, `ambient_temp_offset_k`), clearing any queued
-    /// wiper-stroke audio edge, and defensively clamping gear indices to the active setup.
+    /// (`ffb_settings`, `clutch_bite_mode`, `road_wetness`, `ambient_temp_offset_k`), clearing
+    /// any queued wiper-stroke audio edge, and defensively clamping gear indices to the active setup.
     pub fn restore_snapshot(&mut self, snap: &VehicleSnapshot) {
+        let live_cb_mode = self.powertrain.clutch_bite_mode;
+        let live_cb_thresh = self.powertrain.clutch_bite_threshold;
         self.tyre_states = snap.tyre_states;
         self.strut_travel = snap.strut_travel;
         self.strut_vel = snap.strut_vel;
         self.powertrain = snap.powertrain;
+        self.powertrain.clutch_bite_mode = live_cb_mode;
+        self.powertrain.clutch_bite_threshold = live_cb_thresh;
+        self.powertrain.reset_clutch_bite_runtime();
         let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
         self.powertrain.current_gear = self.powertrain.current_gear.min(max_gear);
         self.powertrain.target_gear = self.powertrain.target_gear.min(max_gear);
@@ -938,6 +969,9 @@ impl VehicleSim {
         self.state.gear_idx = self.powertrain.current_gear;
         self.state.target_gear = self.powertrain.target_gear;
         self.state.road_wetness = self.road_wetness;
+        self.state.gear_grinding = false;
+        self.state.gear_grind_intensity = 0.0;
+        self.state.gear_grind_pitch = 0.0;
         self.ffb_torque_filtered = snap.ffb_torque_filtered;
         self.smoothed_steer = snap.smoothed_steer;
         self.auto_shift_hold_s = snap.auto_shift_hold_s;
@@ -1064,6 +1098,7 @@ impl VehicleSim {
             self.powertrain.front_diff_lock_nm = 0.0;
             self.powertrain.rear_diff_lock_nm = 0.0;
             self.powertrain.last_shift_crunched = false;
+            self.powertrain.reset_clutch_bite_runtime();
             self.powertrain.last_rejected_gear = None;
             self.powertrain.held_direct_gear = None;
             self.powertrain.queued_reverse_rejected_pending_tick = false;
@@ -1143,6 +1178,9 @@ impl VehicleSim {
             hydrolocked: target_damage.hydrolocked,
             starter_active: self.powertrain.starter_active,
             last_shift_crunched: false,
+            gear_grinding: false,
+            gear_grind_intensity: 0.0,
+            gear_grind_pitch: 0.0,
             road_wetness: self.road_wetness,
             car_mud_amount: preserved_car_mud,
             total_impact_impulse_ns: preserved_total_impulse,
@@ -1245,6 +1283,9 @@ impl VehicleSim {
         self.state.gear_engaged = self.powertrain.gear_engaged;
         self.state.gearbox_health = self.state.damage.gearbox_health;
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
+        self.state.gear_grinding = self.powertrain.gear_grinding;
+        self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
+        self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
         if admitted && self.powertrain.target_gear != prev_target {
             self.state.shift_cooldown_s =
                 (self.config.drive.gear_disengage_time_s + self.config.drive.gear_engage_time_s)
@@ -1319,6 +1360,9 @@ impl VehicleSim {
         self.state.gear_engaged = self.powertrain.gear_engaged;
         self.state.gearbox_health = self.state.damage.gearbox_health;
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
+        self.state.gear_grinding = self.powertrain.gear_grinding;
+        self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
+        self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
         if admitted && self.powertrain.target_gear != prev_target {
             self.state.shift_cooldown_s =
                 (self.config.drive.gear_disengage_time_s + self.config.drive.gear_engage_time_s)
@@ -1347,12 +1391,22 @@ impl VehicleSim {
         let mut frame_contacts = 0u32;
         let mut frame_brake_wall = false;
         let mut frame_spectator = false;
+        let mut frame_shift_crunched = false;
+        let mut frame_gear_grinding = false;
+        let mut frame_grind_intensity = 0.0f32;
+        let mut frame_grind_pitch = 0.0f32;
         while self.accum_dt >= FIXED_DT && steps < 20 {
             self.step_fixed(stage, inputs, FIXED_DT);
             frame_peak_impulse = frame_peak_impulse.max(self.state.last_impact_impulse_ns);
             frame_contacts = frame_contacts.max(self.state.body_contact_count);
             frame_brake_wall |= self.state.brake_wall_active;
             frame_spectator |= self.state.spectator_zone_hit;
+            frame_shift_crunched |= self.state.last_shift_crunched;
+            frame_gear_grinding |= self.state.gear_grinding;
+            frame_grind_intensity = frame_grind_intensity.max(self.state.gear_grind_intensity);
+            if self.state.gear_grind_pitch > 0.0 {
+                frame_grind_pitch = self.state.gear_grind_pitch;
+            }
             self.accum_dt -= FIXED_DT;
             steps += 1;
         }
@@ -1361,8 +1415,13 @@ impl VehicleSim {
             self.state.body_contact_count = frame_contacts;
             self.state.brake_wall_active = frame_brake_wall;
             self.state.spectator_zone_hit = frame_spectator;
+            self.state.last_shift_crunched = frame_shift_crunched;
+            self.state.gear_grinding = frame_gear_grinding;
+            self.state.gear_grind_intensity = frame_grind_intensity;
+            self.state.gear_grind_pitch = frame_grind_pitch;
         } else {
             self.state.last_impact_impulse_ns = 0.0;
+            self.state.last_shift_crunched = false;
         }
     }
 
@@ -2236,6 +2295,9 @@ impl VehicleSim {
         self.state.hydrolocked = self.state.damage.hydrolocked;
         self.state.starter_active = self.powertrain.starter_active;
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
+        self.state.gear_grinding = self.powertrain.gear_grinding;
+        self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
+        self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
         self.state.road_wetness = self.road_wetness;
 
         // 6. RBR 1.02 + NGP 7.5 steering force-feedback low-pass filter & output shaping
@@ -2607,5 +2669,63 @@ mod snapshot_tests {
         assert_eq!(pt1_omega, sim.powertrain.engine_omega.to_bits());
         assert_eq!(brake1_temp, sim.powertrain.brake_surf_temp_k[0].to_bits());
         assert_eq!(tyre1_temp, sim.tyre_states[0].tread_temp_k.to_bits());
+    }
+
+    #[test]
+    fn vehicle_update_propagates_substep_shift_crunch_and_preserves_clutch_bite_across_rewind() {
+        let doc = LspDocument::parse_str("((\"PhysicsEngine\"))").expect("valid LSP");
+        let cfg = CarPhysicsConfig::from_documents(
+            "CrunchSubstepTest".into(),
+            StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .expect("minimal CarPhysicsConfig");
+        let stage = flat_test_stage(0);
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Gravel),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.2),
+            Vec3::NEG_Y,
+        );
+        // Accelerate to ~10 m/s in 1st gear.
+        for _ in 0..300 {
+            sim.step_fixed_once(
+                &stage,
+                CarInputs {
+                    throttle: 1.0,
+                    auto_shift: false,
+                    ..CarInputs::default()
+                },
+            );
+        }
+        assert!(sim.state.forward_speed_mps > 5.0);
+        let snap = sim.capture_snapshot();
+
+        // Slam Reverse via direct_gear during a 1/60 s frame (5 substeps @ 300 Hz):
+        // substep 0 crunches and drops to Neutral; VehicleSim::update MUST preserve `last_shift_crunched`.
+        sim.update(
+            &stage,
+            CarInputs {
+                manual_clutch: true,
+                direct_gear: Some(0),
+                ..CarInputs::default()
+            },
+            1.0 / 60.0,
+        );
+        assert!(
+            sim.state.last_shift_crunched,
+            "VehicleSim::update must OR substep last_shift_crunched across 60 FPS substeps"
+        );
+
+        // User clutch-bite preference must survive restore_snapshot cleanly.
+        sim.set_clutch_bite(ClutchBiteMode::Synchro, 0.60);
+        sim.restore_snapshot(&snap);
+        assert_eq!(sim.powertrain.clutch_bite_mode, ClutchBiteMode::Synchro);
+        assert!((sim.powertrain.clutch_bite_threshold - 0.60).abs() < 1e-6);
+        assert!(!sim.state.gear_grinding);
     }
 }

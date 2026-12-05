@@ -2,8 +2,9 @@
 //! Car Setup Garage (`.lsp` + `r_*.lsp`), Controls/FFB Calibration, and Replay/Ghost Browser.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,13 +23,17 @@ use rbr_formats::replay::{
 };
 use rbr_formats::season::{AiDriverRoster, RepairPartTree, SeasonData, StageParTimes};
 use rbr_formats::setup::{CarSetupDoc, CarSetupRanges};
+use rbr_formats::sim_rig::{
+    ButtonBinding, HidAxisId, HidButtonId, HidDeviceKey, JoyAction, JoyContext, JoyToKeyBinding,
+    JoyTriggerType, MAX_AXIS_DEADZONE, MIN_AXIS_SPAN, SimRigAxisKind, SimRigConfig,
+};
 use rbr_formats::trk::TrkFile;
 use rbr_formats::vfs::{
     CarPhysicsIdentity, ContentFingerprint, RbrVfs, list_rbz_entries, read_rbz_entry,
 };
 use rbr_gameplay::{
     BannerKind, HotseatSession, RallyCampaign, RallySchoolCurriculum, SchoolMedal, StageBanner,
-    StageResult, StageRetireReason, format_stage_time,
+    StageResult, StageRetireReason, TelemetryConfig, format_stage_time,
 };
 use rbr_physics::{
     CarPhysicsConfig, FfbSettings, StageCollision, StageSurface, StageSurfaceOutcome,
@@ -44,8 +49,8 @@ use rbr_render::{
 use winit::keyboard::KeyCode;
 
 use crate::input::{
-    is_reserved_rebind_key, key_code_name, load_rbr_input_filter_baseline, parse_key_code,
-    short_key_label,
+    SimRigLiveSnapshot, format_live_axis_bar, is_reserved_rebind_key, key_code_name,
+    load_rbr_input_filter_baseline, parse_key_code, short_key_label,
 };
 
 /// Default NGP 7.5 `ffbDeadZoneThreshold` (`NGP.dll!0x100646b0`, 8% of max DI torque) enabled
@@ -71,8 +76,166 @@ pub const CONTROL_ROW_HUD_MIRROR: usize = 23;
 pub const CONTROL_ROW_GAME_ROOT: usize = 24;
 /// First keybinding row index inside `[5] CONTROLS` (`BindAction::ALL` follows sequentially).
 pub const CONTROL_KEYBIND_ROW_START: usize = 25;
-/// Total interactive rows in `[5] CONTROLS`.
+/// Total interactive rows in `[5] CONTROLS` Page 0 (`GeneralAndKeys`).
 pub const CONTROLS_ROW_COUNT: usize = CONTROL_KEYBIND_ROW_START + BindAction::ALL.len();
+
+/// High-value Joy-to-Key wheel/button-box actions exposed on `[5] CONTROLS` Page 1 (`SimRigAndAxes`).
+pub const SIMRIG_JOY_ACTIONS: [JoyAction; 10] = [
+    JoyAction::ShiftUp,
+    JoyAction::ShiftDown,
+    JoyAction::Neutral,
+    JoyAction::CycleCamera,
+    JoyAction::LookBack,
+    JoyAction::Wipers,
+    JoyAction::Headlights,
+    JoyAction::CallForHelp,
+    JoyAction::QuickRewind,
+    JoyAction::Pause,
+];
+
+/// Row offsets on `[5] CONTROLS` Page 1 (`SimRigAndAxes`).
+pub const SIMRIG_ROW_STEER_CURVE: usize = 20;
+pub const SIMRIG_ROW_HSHIFTER_ENABLED: usize = 21;
+pub const SIMRIG_ROW_HSHIFTER_MODE: usize = 22;
+pub const SIMRIG_ROW_HSHIFTER_AUTO_NEUTRAL: usize = 23;
+pub const SIMRIG_ROW_HSHIFTER_DOGLEG: usize = 24;
+pub const SIMRIG_ROW_CLUTCH_BITE_MODE: usize = 25;
+pub const SIMRIG_ROW_CLUTCH_BITE_THRESHOLD: usize = 26;
+pub const SIMRIG_ROW_GRIND_VOLUME: usize = 27;
+pub const SIMRIG_ROW_SEQ_DEBOUNCE: usize = 28;
+pub const SIMRIG_ROW_GATE_START: usize = 29;
+pub const SIMRIG_ROW_JOY_START: usize = SIMRIG_ROW_GATE_START + 7; // 36
+pub const SIMRIG_ROW_COUNT: usize = SIMRIG_ROW_JOY_START + SIMRIG_JOY_ACTIONS.len(); // 46
+
+/// Row offsets on `[5] CONTROLS` Page 2 (`Telemetry`).
+pub const TELEM_ROW_UDP_ENABLED: usize = 0;
+pub const TELEM_ROW_UDP_HOST: usize = 1;
+pub const TELEM_ROW_UDP_PORT: usize = 2;
+pub const TELEM_ROW_UDP_RATE: usize = 3;
+pub const TELEM_ROW_RECORD_TSV: usize = 4;
+pub const TELEM_ROW_RECORD_MOTEC: usize = 5;
+pub const TELEM_ROW_RECORD_RATE: usize = 6;
+pub const TELEM_ROW_OUTPUT_DIR: usize = 7;
+pub const TELEMETRY_ROW_COUNT: usize = 8;
+
+/// Sub-pages inside `[5] CONTROLS`, switched via `[Q]`/`[E]` or clicking header pills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ControlsSubPage {
+    /// Classic Filter, FFB, Co-Driver, HUD, Game Folder & 14 Keyboard Bindings (39 rows).
+    #[default]
+    GeneralAndKeys,
+    /// Multi-USB Analog Axes, Live Calibration Bars, RBRControls H-Shifter & Joy-to-Key.
+    SimRigAndAxes,
+    /// Live NGP 7.5 UDP Telemetry & Offline TSV / MoTeC i2 Pro `.ld`/`.ldx` Export.
+    Telemetry,
+}
+
+impl ControlsSubPage {
+    pub const ALL: [Self; 3] = [Self::GeneralAndKeys, Self::SimRigAndAxes, Self::Telemetry];
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::GeneralAndKeys => 0,
+            Self::SimRigAndAxes => 1,
+            Self::Telemetry => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::SimRigAndAxes,
+            2 => Self::Telemetry,
+            _ => Self::GeneralAndKeys,
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self::from_index((self.index() + 1) % Self::ALL.len())
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        Self::from_index((self.index() + Self::ALL.len() - 1) % Self::ALL.len())
+    }
+}
+
+/// Target binding currently awaiting live USB HID movement or rising-edge button press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidCaptureTarget {
+    Axis(SimRigAxisKind),
+    /// `0` = Reverse, `1..=6` = Gears 1..6.
+    HShifterGate(usize),
+    JoyToKey(JoyAction),
+}
+
+impl HidCaptureTarget {
+    #[must_use]
+    pub fn display_label(self) -> String {
+        match self {
+            Self::Axis(k) => format!("{} AXIS", k.label()),
+            Self::HShifterGate(0) => "H-SHIFTER GATE R".to_string(),
+            Self::HShifterGate(g) => format!("H-SHIFTER GATE {g}"),
+            Self::JoyToKey(a) => format!("JOY: {}", a.label()),
+        }
+    }
+}
+
+/// Anti-false-trigger HID capture state machine: snapshots resting baselines across all connected
+/// USB devices, records lazy-first-sample axes as baselines without triggering, requires
+/// `|current - baseline| > 0.35` for axes, and strict rising-edge transitions for buttons.
+#[derive(Debug, Clone)]
+pub struct HidCaptureSession {
+    pub target: HidCaptureTarget,
+    pub armed_frames: u8,
+    pub axis_baselines: HashMap<(HidDeviceKey, HidAxisId), f32>,
+    pub button_baselines: HashSet<(HidDeviceKey, HidButtonId)>,
+}
+
+impl HidCaptureSession {
+    /// Minimum normalized movement delta from resting baseline required to commit an axis capture.
+    pub const AXIS_DELTA_THRESHOLD: f32 = 0.35;
+
+    #[must_use]
+    pub fn new(target: HidCaptureTarget) -> Self {
+        Self {
+            target,
+            armed_frames: 0,
+            axis_baselines: HashMap::new(),
+            button_baselines: HashSet::new(),
+        }
+    }
+}
+
+/// Editable text field on `[5] CONTROLS` Page 2 (`Telemetry`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryTextField {
+    UdpHost,
+    UdpPort,
+}
+
+/// Inline keyboard text-edit buffer for UDP target host or port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryTextEdit {
+    pub field: TelemetryTextField,
+    pub buffer: String,
+}
+
+/// Live UDP & disk telemetry status snapshot mirrored from `ViewerApp` into Page 2 right pane.
+#[derive(Debug, Clone, Default)]
+pub struct TelemetryRuntimeStatus {
+    pub udp_active: bool,
+    pub udp_target_label: String,
+    pub udp_rate_hz: u16,
+    pub udp_packets_sent: u64,
+    pub udp_last_error: Option<String>,
+    pub recorder_armed: bool,
+    pub recorder_samples: usize,
+    pub recorder_cap_reached: bool,
+    pub last_exported_files: Vec<String>,
+}
 
 /// Distinguishes a Garage setup override (bound to an exact 4-file [`CarPhysicsIdentity`] and
 /// [`StageSurface`]) from an authored mode setup (e.g. Rally School `Physics/school/*.lsp`).
@@ -126,8 +289,11 @@ pub enum MenuCommand {
         pacenote_lead_s: f32,
         fidelity_mode: FidelityMode,
         hud_config: HudCustomization,
+        sim_rig: Box<SimRigConfig>,
+        telemetry: TelemetryConfig,
     },
     OpenGameFolderSetup,
+    PickTelemetryOutputDir,
     Quit,
 }
 
@@ -244,13 +410,20 @@ pub struct LauncherMenu {
     stages_expecting_btb_snapshots: RefCell<Vec<PathBuf>>,
     pub selected_setup_row: usize,
 
-    // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs & Profiles
+    // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs, Sim-Rig & Telemetry
     pub input_filter: InputFilterConfig,
     pub ffb_settings: FfbSettings,
     pub fidelity_mode: FidelityMode,
     pub hud_config: HudCustomization,
+    pub sim_rig_config: SimRigConfig,
+    pub telemetry_config: TelemetryConfig,
+    pub controls_sub_page: ControlsSubPage,
     pub bindings: ControlBindings,
     pub awaiting_rebind: Option<BindAction>,
+    pub awaiting_hid_capture: Option<HidCaptureSession>,
+    pub awaiting_text_edit: Option<TelemetryTextEdit>,
+    pub sim_rig_live: SimRigLiveSnapshot,
+    pub telemetry_status: TelemetryRuntimeStatus,
     pub voice_packs: Vec<VoicePackInfo>,
     pub selected_voice_pack: usize,
     pub pacenote_styles: Vec<String>,
@@ -259,6 +432,8 @@ pub struct LauncherMenu {
     pub profiles: Vec<DriverProfile>,
     pub selected_profile: usize,
     pub selected_control_row: usize,
+    pub selected_simrig_row: usize,
+    pub selected_telemetry_row: usize,
 
     // [6] Replays & Ghosts Browser
     pub replay_items: Vec<ReplayBrowserItem>,
@@ -306,8 +481,15 @@ impl LauncherMenu {
         let catalog = GameCatalog::scan(game_root);
         let records = StageRecordBook::load(&saves_dir.join("records.ini"));
         let base_filter = load_rbr_input_filter_baseline(game_root);
-        let (input_filter, ffb_settings, locale_code, fidelity_mode, hud_config) =
-            load_saved_controls(&saves_dir.join("controls.ini"), base_filter);
+        let (
+            input_filter,
+            ffb_settings,
+            locale_code,
+            fidelity_mode,
+            hud_config,
+            sim_rig_config,
+            telemetry_config,
+        ) = load_saved_controls(&saves_dir.join("controls.ini"), base_filter);
         let locale = LocaleStringTable::load_from_game_root(game_root, locale_code.ext()).ok();
         let season = SeasonData::load_from_game_root(game_root).unwrap_or_default();
         let par_times = StageParTimes::load_from_misc_rbz(game_root, "Misc/times.ini")
@@ -467,8 +649,15 @@ impl LauncherMenu {
             ffb_settings,
             fidelity_mode,
             hud_config,
+            sim_rig_config,
+            telemetry_config,
+            controls_sub_page: ControlsSubPage::GeneralAndKeys,
             bindings,
             awaiting_rebind: None,
+            awaiting_hid_capture: None,
+            awaiting_text_edit: None,
+            sim_rig_live: SimRigLiveSnapshot::default(),
+            telemetry_status: TelemetryRuntimeStatus::default(),
             voice_packs,
             selected_voice_pack,
             pacenote_styles,
@@ -477,6 +666,8 @@ impl LauncherMenu {
             profiles,
             selected_profile: 0,
             selected_control_row: 0,
+            selected_simrig_row: 0,
+            selected_telemetry_row: 0,
             replay_items: Vec::new(),
             selected_replay_row: 0,
             active_run_mode: ActiveRunMode::SingleStage,
@@ -503,8 +694,15 @@ impl LauncherMenu {
     #[must_use]
     pub fn empty_unconfigured(saves_dir: PathBuf) -> Self {
         let records = StageRecordBook::load(&saves_dir.join("records.ini"));
-        let (input_filter, ffb_settings, locale_code, fidelity_mode, hud_config) =
-            load_saved_controls(&saves_dir.join("controls.ini"), InputFilterConfig::default());
+        let (
+            input_filter,
+            ffb_settings,
+            locale_code,
+            fidelity_mode,
+            hud_config,
+            sim_rig_config,
+            telemetry_config,
+        ) = load_saved_controls(&saves_dir.join("controls.ini"), InputFilterConfig::default());
         let bindings = ControlBindings::load_ini(&saves_dir.join("keybindings.ini"));
         let mut school = RallySchoolCurriculum::build(None);
         school.load_progress(&saves_dir.join("school.ini"));
@@ -559,8 +757,15 @@ impl LauncherMenu {
             ffb_settings,
             fidelity_mode,
             hud_config,
+            sim_rig_config,
+            telemetry_config,
+            controls_sub_page: ControlsSubPage::GeneralAndKeys,
             bindings,
             awaiting_rebind: None,
+            awaiting_hid_capture: None,
+            awaiting_text_edit: None,
+            sim_rig_live: SimRigLiveSnapshot::default(),
+            telemetry_status: TelemetryRuntimeStatus::default(),
             voice_packs: Vec::new(),
             selected_voice_pack: 0,
             pacenote_styles: Vec::new(),
@@ -569,6 +774,8 @@ impl LauncherMenu {
             profiles: vec![DriverProfile::default()],
             selected_profile: 0,
             selected_control_row: 0,
+            selected_simrig_row: 0,
+            selected_telemetry_row: 0,
             replay_items: Vec::new(),
             selected_replay_row: 0,
             active_run_mode: ActiveRunMode::SingleStage,
@@ -674,33 +881,19 @@ impl LauncherMenu {
         self.school
             .apply_locale_with_titles(self.locale.as_ref(), code != LocaleCode::Eng);
         self.stage_preview_cache.borrow_mut().entries.clear();
-        let _ = save_controls(
-            &self.saves_dir.join("controls.ini"),
-            &self.input_filter,
-            &self.ffb_settings,
-            self.locale_code,
-            self.fidelity_mode,
-            &self.hud_config,
-        );
+        let _ = self.persist_controls_ini();
     }
 
     /// Switches the Stage A / Stage B rules fidelity mode live and immediately persists
     /// `[FIDELITY] mode = ...` to `controls.ini`.
     pub fn set_fidelity_mode(&mut self, mode: FidelityMode) {
         self.fidelity_mode = mode;
-        let _ = save_controls(
-            &self.saves_dir.join("controls.ini"),
-            &self.input_filter,
-            &self.ffb_settings,
-            self.locale_code,
-            self.fidelity_mode,
-            &self.hud_config,
-        );
+        let _ = self.persist_controls_ini();
     }
 
     /// Persists the current `controls.ini` (including `[UI]`, `[FIDELITY]`, `[HUD]`, `[Filter]`,
-    /// `[FFB]`). Called automatically when editing HUD or Fidelity rows inside `[5] CONTROLS`.
-    fn persist_controls_ini(&self) -> std::io::Result<()> {
+    /// `[FFB]`, `[AXIS::*]`, `[HSHIFTER]`, `[JOY_TO_KEY]`, `[TELEMETRY]`) atomically in UTF-8.
+    pub fn persist_controls_ini(&self) -> std::io::Result<()> {
         save_controls(
             &self.saves_dir.join("controls.ini"),
             &self.input_filter,
@@ -708,7 +901,235 @@ impl LauncherMenu {
             self.locale_code,
             self.fidelity_mode,
             &self.hud_config,
+            &self.sim_rig_config,
+            &self.telemetry_config,
         )
+    }
+
+    /// Returns `true` while any modal input capture (keyboard rebind, USB HID capture, or inline
+    /// telemetry host/port text edit) is active.
+    #[must_use]
+    pub const fn is_capturing_input(&self) -> bool {
+        self.awaiting_rebind.is_some()
+            || self.awaiting_hid_capture.is_some()
+            || self.awaiting_text_edit.is_some()
+    }
+
+    /// Cancels any active key rebind, HID capture, or text edit cleanly without mutating bindings
+    /// (invoked on `Esc`, window focus loss, or clicking outside).
+    pub fn cancel_active_capture(&mut self) -> bool {
+        if self.awaiting_rebind.take().is_some() {
+            self.status_message = Some("KEY REBIND CANCELLED".to_string());
+            return true;
+        }
+        if self.awaiting_hid_capture.take().is_some() {
+            self.status_message = Some("HID CAPTURE CANCELLED".to_string());
+            return true;
+        }
+        if self.awaiting_text_edit.take().is_some() {
+            self.status_message = Some("EDIT CANCELLED".to_string());
+            return true;
+        }
+        false
+    }
+
+    /// Applies an updated telemetry export folder (from native OS folder picker or `None` reset),
+    /// persists `controls.ini`, and returns [`MenuCommand::ApplyLiveControls`].
+    pub fn set_telemetry_output_dir(&mut self, dir: Option<PathBuf>) -> MenuCommand {
+        self.telemetry_config.output_dir = dir;
+        self.telemetry_config = self.telemetry_config.sanitized();
+        let _ = self.persist_controls_ini();
+        let resolved = self.telemetry_config.resolved_output_dir(&self.saves_dir);
+        self.status_message = Some(format!("TELEMETRY FOLDER: {}", resolved.display()));
+        self.apply_controls_cmd()
+    }
+
+    /// Feeds a 60 Hz non-driving USB HID monitor snapshot into `[5] CONTROLS`, updating live
+    /// calibration bars and advancing the anti-false-trigger [`HidCaptureSession`] state machine.
+    pub fn update_sim_rig_monitor(&mut self, snap: SimRigLiveSnapshot) -> MenuCommand {
+        let mut committed_cmd = MenuCommand::None;
+        if let Some(session) = self.awaiting_hid_capture.as_mut() {
+            if session.armed_frames == 0 {
+                // Frame 0: seed resting baselines for all currently-visible axes & held buttons.
+                for dev in &snap.devices {
+                    for (&ax_id, &raw) in &dev.axes {
+                        if raw.is_finite() {
+                            session
+                                .axis_baselines
+                                .insert((dev.key.clone(), ax_id), raw);
+                        }
+                    }
+                    for (&btn_id, &(pressed, _)) in &dev.buttons {
+                        if pressed {
+                            session.button_baselines.insert((dev.key.clone(), btn_id));
+                        }
+                    }
+                }
+                session.armed_frames = 1;
+            } else {
+                match session.target {
+                    HidCaptureTarget::Axis(kind) => {
+                        let mut best: Option<(HidDeviceKey, HidAxisId, f32, f32, f32)> = None;
+                        for dev in &snap.devices {
+                            for (&ax_id, &raw) in &dev.axes {
+                                if !raw.is_finite() {
+                                    continue;
+                                }
+                                let key = (dev.key.clone(), ax_id);
+                                if let Some(&baseline) = session.axis_baselines.get(&key) {
+                                    let delta = (raw - baseline).abs();
+                                    if delta > HidCaptureSession::AXIS_DELTA_THRESHOLD
+                                        && best.as_ref().is_none_or(|b| delta > b.4)
+                                    {
+                                        best = Some((dev.key.clone(), ax_id, raw, baseline, delta));
+                                    }
+                                } else {
+                                    // Lazy-first-sample rule: unseen USB pedal reporting its first
+                                    // resting packet (e.g. -1.0 or +1.0) seeds its baseline instead
+                                    // of false-triggering!
+                                    session.axis_baselines.insert(key, raw);
+                                }
+                            }
+                        }
+                        if let Some((dev_key, ax_id, raw, baseline, _)) = best {
+                            let binding = self.sim_rig_config.axis_mut(kind);
+                            binding.device = Some(dev_key.clone());
+                            binding.axis = Some(ax_id);
+                            binding.cal.rest_baseline = baseline.clamp(-1.0, 1.0);
+                            if !kind.is_bipolar() {
+                                if baseline.abs() > 0.65 {
+                                    binding.cal.invert = raw < baseline;
+                                } else {
+                                    binding.cal.invert = false;
+                                }
+                            }
+                            binding.cal = binding.cal.sanitized();
+                            let auto_inv = !kind.is_bipolar() && binding.cal.invert;
+                            self.awaiting_hid_capture = None;
+                            let _ = self.persist_controls_ini();
+                            self.status_message = Some(format!(
+                                "BOUND {} -> {} ({}{})",
+                                kind.label(),
+                                dev_key.short_label(),
+                                ax_id.short_label(),
+                                if auto_inv { ", AUTO-INVERT" } else { "" }
+                            ));
+                            committed_cmd = self.apply_controls_cmd();
+                        }
+                    }
+                    HidCaptureTarget::HShifterGate(slot) => {
+                        // Drop baselines for buttons that have been released so re-pressing works.
+                        session.button_baselines.retain(|(d_key, b_id)| {
+                            snap.devices.iter().any(|dev| {
+                                dev.key == *d_key
+                                    && dev.buttons.get(b_id).is_some_and(|&(p, _)| p)
+                            })
+                        });
+                        let mut rising: Option<(HidDeviceKey, HidButtonId)> = None;
+                        'gate_scan: for dev in &snap.devices {
+                            for (&btn_id, &(pressed, _)) in &dev.buttons {
+                                if pressed
+                                    && !session
+                                        .button_baselines
+                                        .contains(&(dev.key.clone(), btn_id))
+                                {
+                                    rising = Some((dev.key.clone(), btn_id));
+                                    break 'gate_scan;
+                                }
+                            }
+                        }
+                        if let Some((dev_key, btn_id)) = rising {
+                            let new_bind = ButtonBinding {
+                                device: Some(dev_key.clone()),
+                                button: btn_id,
+                            };
+                            // Clear any conflicting duplicate gate on the same hardware switch.
+                            for (i, g) in self.sim_rig_config.hshifter.gates.iter_mut().enumerate()
+                            {
+                                if i != slot
+                                    && g.as_ref().is_some_and(|b| b.same_target(&new_bind))
+                                {
+                                    *g = None;
+                                }
+                            }
+                            if slot < self.sim_rig_config.hshifter.gates.len() {
+                                self.sim_rig_config.hshifter.gates[slot] = Some(new_bind);
+                                self.sim_rig_config.hshifter.enabled = true;
+                            }
+                            self.awaiting_hid_capture = None;
+                            let _ = self.persist_controls_ini();
+                            let gate_lbl = if slot == 0 {
+                                "R".to_string()
+                            } else {
+                                format!("{slot}")
+                            };
+                            self.status_message = Some(format!(
+                                "BOUND H-SHIFTER GATE {gate_lbl} -> {} ({})",
+                                dev_key.short_label(),
+                                btn_id.short_label()
+                            ));
+                            committed_cmd = self.apply_controls_cmd();
+                        }
+                    }
+                    HidCaptureTarget::JoyToKey(action) => {
+                        session.button_baselines.retain(|(d_key, b_id)| {
+                            snap.devices.iter().any(|dev| {
+                                dev.key == *d_key
+                                    && dev.buttons.get(b_id).is_some_and(|&(p, _)| p)
+                            })
+                        });
+                        let mut rising: Option<(HidDeviceKey, HidButtonId)> = None;
+                        'joy_scan: for dev in &snap.devices {
+                            for (&btn_id, &(pressed, _)) in &dev.buttons {
+                                if pressed
+                                    && !session
+                                        .button_baselines
+                                        .contains(&(dev.key.clone(), btn_id))
+                                {
+                                    rising = Some((dev.key.clone(), btn_id));
+                                    break 'joy_scan;
+                                }
+                            }
+                        }
+                        if let Some((dev_key, btn_id)) = rising {
+                            let new_btn = ButtonBinding {
+                                device: Some(dev_key.clone()),
+                                button: btn_id,
+                            };
+                            let existing_trigger = self
+                                .sim_rig_config
+                                .joy_to_key
+                                .iter()
+                                .find(|j| j.action == action)
+                                .map_or(JoyTriggerType::Instant, |j| j.trigger);
+                            // Replace any prior binding for this action and clear same-button same-trigger conflict.
+                            self.sim_rig_config.joy_to_key.retain(|j| {
+                                j.action != action
+                                    && !(j.button.same_target(&new_btn)
+                                        && j.trigger == existing_trigger)
+                            });
+                            self.sim_rig_config.joy_to_key.push(JoyToKeyBinding {
+                                action,
+                                button: new_btn,
+                                trigger: existing_trigger,
+                                context: JoyContext::Driving,
+                            });
+                            self.awaiting_hid_capture = None;
+                            let _ = self.persist_controls_ini();
+                            self.status_message = Some(format!(
+                                "BOUND {} -> {} ({})",
+                                action.label(),
+                                dev_key.short_label(),
+                                btn_id.short_label()
+                            ));
+                            committed_cmd = self.apply_controls_cmd();
+                        }
+                    }
+                }
+            }
+        }
+        self.sim_rig_live = snap;
+        committed_cmd
     }
 
     /// Builds the live [`UiLocaleLabels`] chrome table consumed by `rbr_render::Renderer::set_ui_locale`.
@@ -1533,6 +1954,8 @@ impl LauncherMenu {
             pacenote_lead_s: self.pacenote_lead_s,
             fidelity_mode: self.fidelity_mode,
             hud_config: self.hud_config,
+            sim_rig: Box::new(self.sim_rig_config.clone()),
+            telemetry: self.telemetry_config.sanitized(),
         }
     }
 
@@ -1975,6 +2398,49 @@ impl LauncherMenu {
             self.awaiting_rebind = None;
             self.status_message = Some(format!("REBOUND {} -> {}", action.label(), key_name));
             return self.apply_controls_cmd();
+        }
+
+        // Live USB HID axis / H-shifter gate / joy-to-key capture (`Esc` cancel, `Bksp/Del` unbind).
+        if let Some(session) = self.awaiting_hid_capture.clone() {
+            match code {
+                KeyCode::Escape => {
+                    self.awaiting_hid_capture = None;
+                    self.status_message = Some("HID CAPTURE CANCELLED".to_string());
+                    return MenuCommand::None;
+                }
+                KeyCode::Backspace | KeyCode::Delete => {
+                    self.awaiting_hid_capture = None;
+                    return self.unbind_hid_target(session.target);
+                }
+                _ => return MenuCommand::None,
+            }
+        }
+
+        // Inline UDP host / port text editing on `[5] CONTROLS` Page 2 (`Telemetry`).
+        if let Some(mut edit) = self.awaiting_text_edit.take() {
+            match code {
+                KeyCode::Escape => {
+                    self.status_message = Some("EDIT CANCELLED".to_string());
+                    return MenuCommand::None;
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    return self.commit_telemetry_text_edit(edit);
+                }
+                KeyCode::Backspace => {
+                    edit.buffer.pop();
+                    self.awaiting_text_edit = Some(edit);
+                    return MenuCommand::None;
+                }
+                _ => {
+                    if let Some(ch) = keycode_to_telemetry_char(code, edit.field)
+                        && edit.buffer.len() < 45
+                    {
+                        edit.buffer.push(ch);
+                    }
+                    self.awaiting_text_edit = Some(edit);
+                    return MenuCommand::None;
+                }
+            }
         }
 
         self.status_message = None;
@@ -2826,7 +3292,116 @@ impl LauncherMenu {
         true
     }
 
+    fn unbind_hid_target(&mut self, target: HidCaptureTarget) -> MenuCommand {
+        match target {
+            HidCaptureTarget::Axis(kind) => {
+                let b = self.sim_rig_config.axis_mut(kind);
+                b.device = None;
+                b.axis = None;
+                b.cal.rest_baseline = 0.0;
+                self.status_message = Some(format!("CLEARED {} AXIS -> AUTO", kind.label()));
+            }
+            HidCaptureTarget::HShifterGate(slot) => {
+                if slot < self.sim_rig_config.hshifter.gates.len() {
+                    self.sim_rig_config.hshifter.gates[slot] = None;
+                }
+                let lbl = if slot == 0 {
+                    "R".to_string()
+                } else {
+                    format!("{slot}")
+                };
+                self.status_message = Some(format!("UNBOUND H-SHIFTER GATE {lbl}"));
+            }
+            HidCaptureTarget::JoyToKey(action) => {
+                self.sim_rig_config.joy_to_key.retain(|j| j.action != action);
+                self.status_message = Some(format!("UNBOUND JOY: {}", action.label()));
+            }
+        }
+        let _ = self.persist_controls_ini();
+        self.apply_controls_cmd()
+    }
+
+    fn commit_telemetry_text_edit(&mut self, edit: TelemetryTextEdit) -> MenuCommand {
+        let trimmed = edit.buffer.trim();
+        match edit.field {
+            TelemetryTextField::UdpHost => {
+                if trimmed.eq_ignore_ascii_case("localhost") || trimmed.parse::<IpAddr>().is_ok() {
+                    self.telemetry_config.udp_host = if trimmed.eq_ignore_ascii_case("localhost") {
+                        "localhost".to_string()
+                    } else {
+                        trimmed.to_string()
+                    };
+                    self.telemetry_config = self.telemetry_config.sanitized();
+                    let _ = self.persist_controls_ini();
+                    self.status_message = Some(format!(
+                        "UDP TARGET HOST: {}",
+                        self.telemetry_config.udp_host
+                    ));
+                    return self.apply_controls_cmd();
+                }
+                self.status_message = Some(format!(
+                    "INVALID UDP HOST '{}' (USE IPV4/IPV6 OR LOCALHOST)",
+                    trimmed.to_uppercase()
+                ));
+                MenuCommand::None
+            }
+            TelemetryTextField::UdpPort => {
+                if let Ok(port) = trimmed.parse::<u16>()
+                    && port >= 1024
+                {
+                    self.telemetry_config.udp_port = port;
+                    self.telemetry_config = self.telemetry_config.sanitized();
+                    let _ = self.persist_controls_ini();
+                    self.status_message = Some(format!("UDP TARGET PORT: {port}"));
+                    return self.apply_controls_cmd();
+                }
+                self.status_message = Some(format!(
+                    "INVALID UDP PORT '{}' (RANGE 1024..65535)",
+                    trimmed.to_uppercase()
+                ));
+                MenuCommand::None
+            }
+        }
+    }
+
+    fn start_hid_capture(&mut self, target: HidCaptureTarget) {
+        self.awaiting_hid_capture = Some(HidCaptureSession::new(target));
+        let prompt = match target {
+            HidCaptureTarget::Axis(_) => format!(
+                "MOVE {} NOW (ESC CANCEL / BKSP UNBIND)",
+                target.display_label()
+            ),
+            HidCaptureTarget::HShifterGate(_) | HidCaptureTarget::JoyToKey(_) => format!(
+                "PRESS {} SWITCH (ESC CANCEL / BKSP UNBIND)",
+                target.display_label()
+            ),
+        };
+        self.status_message = Some(prompt);
+    }
+
     fn handle_controls_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
+        // Sub-page switching (`[Q]` / `[E]`) works identically across all 3 Controls sub-pages.
+        match code {
+            KeyCode::KeyQ => {
+                self.controls_sub_page = self.controls_sub_page.prev();
+                self.hovered_row = None;
+                return MenuCommand::None;
+            }
+            KeyCode::KeyE => {
+                self.controls_sub_page = self.controls_sub_page.next();
+                self.hovered_row = None;
+                return MenuCommand::None;
+            }
+            _ => {}
+        }
+        match self.controls_sub_page {
+            ControlsSubPage::GeneralAndKeys => self.handle_controls_general_key(code, can_resume),
+            ControlsSubPage::SimRigAndAxes => self.handle_controls_simrig_key(code, can_resume),
+            ControlsSubPage::Telemetry => self.handle_controls_telemetry_key(code, can_resume),
+        }
+    }
+
+    fn handle_controls_general_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
         let control_rows = CONTROLS_ROW_COUNT;
         match code {
             KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -2834,6 +3409,23 @@ impl LauncherMenu {
             }
             KeyCode::ArrowDown | KeyCode::KeyS => {
                 self.selected_control_row = (self.selected_control_row + 1).min(control_rows - 1);
+            }
+            KeyCode::PageUp => {
+                self.selected_control_row = self.selected_control_row.saturating_sub(8);
+            }
+            KeyCode::PageDown => {
+                self.selected_control_row = (self.selected_control_row + 8).min(control_rows - 1);
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                if self.selected_control_row >= CONTROL_KEYBIND_ROW_START
+                    && let Some(&act) =
+                        BindAction::ALL.get(self.selected_control_row - CONTROL_KEYBIND_ROW_START)
+                {
+                    self.bindings.set(act, "");
+                    let _ = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
+                    self.status_message = Some(format!("UNBOUND {}", act.label()));
+                    return self.apply_controls_cmd();
+                }
             }
             KeyCode::ArrowLeft | KeyCode::KeyA | KeyCode::ArrowRight | KeyCode::KeyD => {
                 let dir = if matches!(code, KeyCode::ArrowRight | KeyCode::KeyD) {
@@ -3127,6 +3719,329 @@ impl LauncherMenu {
                             Some("SETTINGS APPLIED (SELECT A STAGE ON [1] STAGE)".to_string());
                     }
                     return self.apply_controls_cmd();
+                }
+            }
+            _ => {}
+        }
+        MenuCommand::None
+    }
+
+    fn handle_controls_simrig_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
+        match code {
+            KeyCode::ArrowUp | KeyCode::KeyW => {
+                self.selected_simrig_row = self.selected_simrig_row.saturating_sub(1);
+                return MenuCommand::None;
+            }
+            KeyCode::ArrowDown | KeyCode::KeyS => {
+                self.selected_simrig_row = (self.selected_simrig_row + 1).min(SIMRIG_ROW_COUNT - 1);
+                return MenuCommand::None;
+            }
+            KeyCode::PageUp => {
+                self.selected_simrig_row = self.selected_simrig_row.saturating_sub(8);
+                return MenuCommand::None;
+            }
+            KeyCode::PageDown => {
+                self.selected_simrig_row = (self.selected_simrig_row + 8).min(SIMRIG_ROW_COUNT - 1);
+                return MenuCommand::None;
+            }
+            KeyCode::KeyF => {
+                return match self.persist_controls_ini() {
+                    Ok(()) => {
+                        self.status_message = Some("SAVED SIM-RIG CONFIG TO CONTROLS.INI".to_string());
+                        MenuCommand::None
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("SAVE FAILED: {e}"));
+                        MenuCommand::None
+                    }
+                };
+            }
+            KeyCode::KeyR => {
+                self.sim_rig_config = SimRigConfig::default();
+                let _ = self.persist_controls_ini();
+                self.status_message =
+                    Some("RESET SIM-RIG AXES, H-SHIFTER & JOY-TO-KEY TO DEFAULTS".to_string());
+                return self.apply_controls_cmd();
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                let row = self.selected_simrig_row;
+                if row < 20 && row.is_multiple_of(4) {
+                    let kind = SimRigAxisKind::ALL[row / 4];
+                    return self.unbind_hid_target(HidCaptureTarget::Axis(kind));
+                } else if (SIMRIG_ROW_GATE_START..SIMRIG_ROW_JOY_START).contains(&row) {
+                    return self.unbind_hid_target(HidCaptureTarget::HShifterGate(
+                        row - SIMRIG_ROW_GATE_START,
+                    ));
+                } else if (SIMRIG_ROW_JOY_START..SIMRIG_ROW_COUNT).contains(&row) {
+                    let act = SIMRIG_JOY_ACTIONS[row - SIMRIG_ROW_JOY_START];
+                    return self.unbind_hid_target(HidCaptureTarget::JoyToKey(act));
+                }
+                return MenuCommand::None;
+            }
+            KeyCode::ArrowLeft | KeyCode::KeyA | KeyCode::ArrowRight | KeyCode::KeyD => {
+                let dir: i32 = if matches!(code, KeyCode::ArrowRight | KeyCode::KeyD) {
+                    1
+                } else {
+                    -1
+                };
+                let fdir = dir as f32;
+                let row = self.selected_simrig_row;
+                if row < 20 {
+                    let kind = SimRigAxisKind::ALL[row / 4];
+                    let sub = row % 4;
+                    let cal = &mut self.sim_rig_config.axis_mut(kind).cal;
+                    match sub {
+                        1 => {
+                            cal.deadzone = (cal.deadzone + fdir * 0.02).clamp(0.0, MAX_AXIS_DEADZONE);
+                            *cal = cal.sanitized();
+                        }
+                        2 => {
+                            let min_sat = (cal.deadzone + MIN_AXIS_SPAN).min(1.0);
+                            cal.saturation = (cal.saturation + fdir * 0.02).clamp(min_sat, 1.0);
+                            *cal = cal.sanitized();
+                        }
+                        3 => {
+                            cal.invert = !cal.invert;
+                        }
+                        _ => return MenuCommand::None,
+                    }
+                } else {
+                    match row {
+                        SIMRIG_ROW_STEER_CURVE => {
+                            let cal = &mut self.sim_rig_config.steer.cal;
+                            cal.curve = (cal.curve + fdir * 0.10).clamp(0.50, 3.00);
+                            *cal = cal.sanitized();
+                        }
+                        SIMRIG_ROW_HSHIFTER_ENABLED => {
+                            self.sim_rig_config.hshifter.enabled =
+                                !self.sim_rig_config.hshifter.enabled;
+                        }
+                        SIMRIG_ROW_HSHIFTER_MODE => {
+                            self.sim_rig_config.hshifter.mode =
+                                self.sim_rig_config.hshifter.mode.cycle(dir);
+                        }
+                        SIMRIG_ROW_HSHIFTER_AUTO_NEUTRAL => {
+                            self.sim_rig_config.hshifter.release_to_neutral =
+                                !self.sim_rig_config.hshifter.release_to_neutral;
+                        }
+                        SIMRIG_ROW_HSHIFTER_DOGLEG => {
+                            self.sim_rig_config.hshifter.dogleg_auto =
+                                !self.sim_rig_config.hshifter.dogleg_auto;
+                        }
+                        SIMRIG_ROW_CLUTCH_BITE_MODE => {
+                            self.sim_rig_config.hshifter.clutch_bite =
+                                self.sim_rig_config.hshifter.clutch_bite.cycle(dir);
+                        }
+                        SIMRIG_ROW_CLUTCH_BITE_THRESHOLD => {
+                            self.sim_rig_config.hshifter.clutch_bite_threshold =
+                                (self.sim_rig_config.hshifter.clutch_bite_threshold + fdir * 0.05)
+                                    .clamp(0.05, 0.95);
+                        }
+                        SIMRIG_ROW_GRIND_VOLUME => {
+                            self.sim_rig_config.hshifter.grind_volume =
+                                (self.sim_rig_config.hshifter.grind_volume + fdir * 0.10)
+                                    .clamp(0.0, 1.50);
+                        }
+                        SIMRIG_ROW_SEQ_DEBOUNCE => {
+                            let next = (i32::from(self.sim_rig_config.hshifter.seq_debounce_ms)
+                                + dir * 10)
+                                .clamp(0, 250) as u16;
+                            self.sim_rig_config.hshifter.seq_debounce_ms = next;
+                        }
+                        r if (SIMRIG_ROW_JOY_START..SIMRIG_ROW_COUNT).contains(&r) => {
+                            let act = SIMRIG_JOY_ACTIONS[r - SIMRIG_ROW_JOY_START];
+                            if let Some(j) = self
+                                .sim_rig_config
+                                .joy_to_key
+                                .iter_mut()
+                                .find(|b| b.action == act)
+                            {
+                                let all = [
+                                    JoyTriggerType::Instant,
+                                    JoyTriggerType::ShortHold,
+                                    JoyTriggerType::LongHold,
+                                ];
+                                let cur = match j.trigger {
+                                    JoyTriggerType::Instant => 0,
+                                    JoyTriggerType::ShortHold => 1,
+                                    JoyTriggerType::LongHold => 2,
+                                };
+                                j.trigger = all[(cur + dir).rem_euclid(3) as usize];
+                            } else {
+                                return MenuCommand::None;
+                            }
+                        }
+                        _ => return MenuCommand::None,
+                    }
+                }
+                let _ = self.persist_controls_ini();
+                return self.apply_controls_cmd();
+            }
+            KeyCode::Enter | KeyCode::Space => {
+                let row = self.selected_simrig_row;
+                if row < 20 {
+                    let kind = SimRigAxisKind::ALL[row / 4];
+                    match row % 4 {
+                        0 => {
+                            self.start_hid_capture(HidCaptureTarget::Axis(kind));
+                            return MenuCommand::None;
+                        }
+                        3 => {
+                            return self.handle_controls_simrig_key(KeyCode::ArrowRight, can_resume);
+                        }
+                        _ => {}
+                    }
+                } else if (SIMRIG_ROW_GATE_START..SIMRIG_ROW_JOY_START).contains(&row) {
+                    self.start_hid_capture(HidCaptureTarget::HShifterGate(
+                        row - SIMRIG_ROW_GATE_START,
+                    ));
+                    return MenuCommand::None;
+                } else if (SIMRIG_ROW_JOY_START..SIMRIG_ROW_COUNT).contains(&row) {
+                    let act = SIMRIG_JOY_ACTIONS[row - SIMRIG_ROW_JOY_START];
+                    self.start_hid_capture(HidCaptureTarget::JoyToKey(act));
+                    return MenuCommand::None;
+                } else if matches!(
+                    row,
+                    SIMRIG_ROW_HSHIFTER_ENABLED
+                        | SIMRIG_ROW_HSHIFTER_MODE
+                        | SIMRIG_ROW_HSHIFTER_AUTO_NEUTRAL
+                        | SIMRIG_ROW_HSHIFTER_DOGLEG
+                        | SIMRIG_ROW_CLUTCH_BITE_MODE
+                ) {
+                    return self.handle_controls_simrig_key(KeyCode::ArrowRight, can_resume);
+                }
+                if can_resume {
+                    self.open = false;
+                }
+                return self.apply_controls_cmd();
+            }
+            _ => {}
+        }
+        MenuCommand::None
+    }
+
+    fn handle_controls_telemetry_key(&mut self, code: KeyCode, _can_resume: bool) -> MenuCommand {
+        match code {
+            KeyCode::ArrowUp | KeyCode::KeyW => {
+                self.selected_telemetry_row = self.selected_telemetry_row.saturating_sub(1);
+                return MenuCommand::None;
+            }
+            KeyCode::ArrowDown | KeyCode::KeyS => {
+                self.selected_telemetry_row =
+                    (self.selected_telemetry_row + 1).min(TELEMETRY_ROW_COUNT - 1);
+                return MenuCommand::None;
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let delta: i32 = if code == KeyCode::PageUp { 100 } else { -100 };
+                if self.selected_telemetry_row == TELEM_ROW_UDP_PORT {
+                    let next = (i32::from(self.telemetry_config.udp_port) + delta)
+                        .clamp(1024, 65535) as u16;
+                    self.telemetry_config.udp_port = next;
+                    let _ = self.persist_controls_ini();
+                    return self.apply_controls_cmd();
+                }
+                return MenuCommand::None;
+            }
+            KeyCode::KeyF => {
+                return match self.persist_controls_ini() {
+                    Ok(()) => {
+                        self.status_message =
+                            Some("SAVED TELEMETRY CONFIG TO CONTROLS.INI".to_string());
+                        MenuCommand::None
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("SAVE FAILED: {e}"));
+                        MenuCommand::None
+                    }
+                };
+            }
+            KeyCode::KeyR => {
+                self.telemetry_config = TelemetryConfig::default();
+                let _ = self.persist_controls_ini();
+                self.status_message =
+                    Some("RESET TELEMETRY SETTINGS TO DEFAULTS (ALL OFF)".to_string());
+                return self.apply_controls_cmd();
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                if self.selected_telemetry_row == TELEM_ROW_OUTPUT_DIR {
+                    return self.set_telemetry_output_dir(None);
+                }
+                return MenuCommand::None;
+            }
+            KeyCode::ArrowLeft | KeyCode::KeyA | KeyCode::ArrowRight | KeyCode::KeyD => {
+                let dir: i32 = if matches!(code, KeyCode::ArrowRight | KeyCode::KeyD) {
+                    1
+                } else {
+                    -1
+                };
+                match self.selected_telemetry_row {
+                    TELEM_ROW_UDP_ENABLED => {
+                        self.telemetry_config.udp_enabled = !self.telemetry_config.udp_enabled;
+                    }
+                    TELEM_ROW_UDP_HOST => {
+                        self.telemetry_config.udp_host =
+                            if self.telemetry_config.udp_host == "127.0.0.1" {
+                                "localhost".to_string()
+                            } else {
+                                "127.0.0.1".to_string()
+                            };
+                    }
+                    TELEM_ROW_UDP_PORT => {
+                        let next = (i32::from(self.telemetry_config.udp_port) + dir)
+                            .clamp(1024, 65535) as u16;
+                        self.telemetry_config.udp_port = next;
+                    }
+                    TELEM_ROW_UDP_RATE => {
+                        self.telemetry_config.cycle_udp_rate(dir);
+                    }
+                    TELEM_ROW_RECORD_TSV => {
+                        self.telemetry_config.record_tsv = !self.telemetry_config.record_tsv;
+                    }
+                    TELEM_ROW_RECORD_MOTEC => {
+                        self.telemetry_config.record_motec_ld =
+                            !self.telemetry_config.record_motec_ld;
+                    }
+                    TELEM_ROW_RECORD_RATE => {
+                        self.telemetry_config.cycle_record_rate(dir);
+                    }
+                    _ => return MenuCommand::None,
+                }
+                self.telemetry_config = self.telemetry_config.sanitized();
+                let _ = self.persist_controls_ini();
+                return self.apply_controls_cmd();
+            }
+            KeyCode::Enter | KeyCode::Space => {
+                match self.selected_telemetry_row {
+                    TELEM_ROW_UDP_ENABLED
+                    | TELEM_ROW_UDP_RATE
+                    | TELEM_ROW_RECORD_TSV
+                    | TELEM_ROW_RECORD_MOTEC
+                    | TELEM_ROW_RECORD_RATE => {
+                        return self.handle_controls_telemetry_key(KeyCode::ArrowRight, _can_resume);
+                    }
+                    TELEM_ROW_UDP_HOST => {
+                        self.awaiting_text_edit = Some(TelemetryTextEdit {
+                            field: TelemetryTextField::UdpHost,
+                            buffer: self.telemetry_config.udp_host.clone(),
+                        });
+                        self.status_message = Some(
+                            "TYPE UDP HOST IP OR LOCALHOST (ENTER APPLY / ESC CANCEL)".to_string(),
+                        );
+                        return MenuCommand::None;
+                    }
+                    TELEM_ROW_UDP_PORT => {
+                        self.awaiting_text_edit = Some(TelemetryTextEdit {
+                            field: TelemetryTextField::UdpPort,
+                            buffer: self.telemetry_config.udp_port.to_string(),
+                        });
+                        self.status_message =
+                            Some("TYPE UDP PORT 1024..65535 (ENTER APPLY / ESC CANCEL)".to_string());
+                        return MenuCommand::None;
+                    }
+                    TELEM_ROW_OUTPUT_DIR => {
+                        return MenuCommand::PickTelemetryOutputDir;
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -3589,7 +4504,10 @@ impl LauncherMenu {
             MenuHit::StageRow(i) => (None, Some((MenuFocusPane::Stages, i))),
             MenuHit::CarRow(i) => (None, Some((MenuFocusPane::Cars, i))),
             MenuHit::PanelRow(i) => (None, Some((MenuFocusPane::Stages, i))),
-            MenuHit::CarPreview | MenuHit::None | MenuHit::FooterLaunch => (None, None),
+            MenuHit::PanelSubTab(_)
+            | MenuHit::CarPreview
+            | MenuHit::None
+            | MenuHit::FooterLaunch => (None, None),
         };
         let next_car_hover = hit == MenuHit::CarPreview;
         let changed = self.hovered_tab != next_tab
@@ -3604,7 +4522,7 @@ impl LauncherMenu {
     /// Scrolls the active list on the current launcher tab by `delta_rows` (`< 0` = up, `> 0` = down).
     /// Returns `true` when the active selection changed.
     pub fn handle_mouse_wheel(&mut self, delta_rows: isize) -> bool {
-        if delta_rows == 0 || self.awaiting_rebind.is_some() {
+        if delta_rows == 0 || self.is_capturing_input() {
             return false;
         }
         let clamp_step = |cur: usize, len: usize| -> usize {
@@ -3652,12 +4570,23 @@ impl LauncherMenu {
                 self.selected_setup_row = clamp_step(prev, 16);
                 self.selected_setup_row != prev
             }
-            MenuTab::Controls => {
-                let row_count = CONTROLS_ROW_COUNT;
-                let prev = self.selected_control_row;
-                self.selected_control_row = clamp_step(prev, row_count);
-                self.selected_control_row != prev
-            }
+            MenuTab::Controls => match self.controls_sub_page {
+                ControlsSubPage::GeneralAndKeys => {
+                    let prev = self.selected_control_row;
+                    self.selected_control_row = clamp_step(prev, CONTROLS_ROW_COUNT);
+                    self.selected_control_row != prev
+                }
+                ControlsSubPage::SimRigAndAxes => {
+                    let prev = self.selected_simrig_row;
+                    self.selected_simrig_row = clamp_step(prev, SIMRIG_ROW_COUNT);
+                    self.selected_simrig_row != prev
+                }
+                ControlsSubPage::Telemetry => {
+                    let prev = self.selected_telemetry_row;
+                    self.selected_telemetry_row = clamp_step(prev, TELEMETRY_ROW_COUNT);
+                    self.selected_telemetry_row != prev
+                }
+            },
             MenuTab::Replays => {
                 let prev = self.selected_replay_row;
                 self.selected_replay_row = clamp_step(prev, self.replay_items.len());
@@ -3675,9 +4604,7 @@ impl LauncherMenu {
         my: f32,
         can_resume: bool,
     ) -> (MenuCommand, bool) {
-        if self.awaiting_rebind.is_some() {
-            self.awaiting_rebind = None;
-            self.status_message = Some("KEY REBIND CANCELLED".to_string());
+        if self.cancel_active_capture() {
             return (MenuCommand::None, true);
         }
         let overlay = self.to_overlay_state();
@@ -3695,6 +4622,15 @@ impl LauncherMenu {
                     self.refresh_replay_browser();
                 }
                 (MenuCommand::None, true)
+            }
+            MenuHit::PanelSubTab(idx) => {
+                if self.active_tab == MenuTab::Controls {
+                    self.controls_sub_page = ControlsSubPage::from_index(idx);
+                    self.hovered_row = None;
+                    (MenuCommand::None, true)
+                } else {
+                    (MenuCommand::None, false)
+                }
             }
             MenuHit::StageRow(idx) => {
                 let already = self.selected_stage == idx && self.focus == MenuFocusPane::Stages;
@@ -3766,26 +4702,75 @@ impl LauncherMenu {
                             MenuCommand::None
                         }
                     }
-                    MenuTab::Controls => {
-                        let max_row = CONTROLS_ROW_COUNT - 1;
-                        let already = self.selected_control_row == idx;
-                        self.selected_control_row = idx.min(max_row);
-                        if self.selected_control_row >= CONTROL_KEYBIND_ROW_START
-                            || self.selected_control_row == CONTROL_ROW_GAME_ROOT
-                        {
-                            self.handle_controls_key(KeyCode::Enter, can_resume)
-                        } else if already
-                            || matches!(
-                                self.selected_control_row,
-                                9..=CONTROL_ROW_HUD_PRESET
-                                    | CONTROL_ROW_HUD_TIMER..=CONTROL_ROW_HUD_MIRROR
-                            )
-                        {
-                            self.handle_controls_key(KeyCode::ArrowRight, can_resume)
-                        } else {
-                            MenuCommand::None
+                    MenuTab::Controls => match self.controls_sub_page {
+                        ControlsSubPage::GeneralAndKeys => {
+                            let max_row = CONTROLS_ROW_COUNT - 1;
+                            let already = self.selected_control_row == idx;
+                            self.selected_control_row = idx.min(max_row);
+                            if self.selected_control_row >= CONTROL_KEYBIND_ROW_START
+                                || self.selected_control_row == CONTROL_ROW_GAME_ROOT
+                            {
+                                self.handle_controls_key(KeyCode::Enter, can_resume)
+                            } else if already
+                                || matches!(
+                                    self.selected_control_row,
+                                    9..=CONTROL_ROW_HUD_PRESET
+                                        | CONTROL_ROW_HUD_TIMER..=CONTROL_ROW_HUD_MIRROR
+                                )
+                            {
+                                self.handle_controls_key(KeyCode::ArrowRight, can_resume)
+                            } else {
+                                MenuCommand::None
+                            }
                         }
-                    }
+                        ControlsSubPage::SimRigAndAxes => {
+                            let already = self.selected_simrig_row == idx;
+                            self.selected_simrig_row = idx.min(SIMRIG_ROW_COUNT - 1);
+                            let r = self.selected_simrig_row;
+                            if (r < 20 && r.is_multiple_of(4))
+                                || (SIMRIG_ROW_GATE_START..SIMRIG_ROW_COUNT).contains(&r)
+                            {
+                                self.handle_controls_simrig_key(KeyCode::Enter, can_resume)
+                            } else if already
+                                || (r < 20 && r % 4 == 3)
+                                || matches!(
+                                    r,
+                                    SIMRIG_ROW_HSHIFTER_ENABLED
+                                        | SIMRIG_ROW_HSHIFTER_MODE
+                                        | SIMRIG_ROW_HSHIFTER_AUTO_NEUTRAL
+                                        | SIMRIG_ROW_HSHIFTER_DOGLEG
+                                        | SIMRIG_ROW_CLUTCH_BITE_MODE
+                                )
+                            {
+                                self.handle_controls_simrig_key(KeyCode::ArrowRight, can_resume)
+                            } else {
+                                MenuCommand::None
+                            }
+                        }
+                        ControlsSubPage::Telemetry => {
+                            let already = self.selected_telemetry_row == idx;
+                            self.selected_telemetry_row = idx.min(TELEMETRY_ROW_COUNT - 1);
+                            let r = self.selected_telemetry_row;
+                            if r == TELEM_ROW_OUTPUT_DIR {
+                                self.handle_controls_telemetry_key(KeyCode::Enter, can_resume)
+                            } else if matches!(
+                                r,
+                                TELEM_ROW_UDP_ENABLED
+                                    | TELEM_ROW_UDP_RATE
+                                    | TELEM_ROW_RECORD_TSV
+                                    | TELEM_ROW_RECORD_MOTEC
+                                    | TELEM_ROW_RECORD_RATE
+                            ) {
+                                self.handle_controls_telemetry_key(KeyCode::ArrowRight, can_resume)
+                            } else if already
+                                && matches!(r, TELEM_ROW_UDP_HOST | TELEM_ROW_UDP_PORT)
+                            {
+                                self.handle_controls_telemetry_key(KeyCode::Enter, can_resume)
+                            } else {
+                                MenuCommand::None
+                            }
+                        }
+                    },
                     MenuTab::Replays => {
                         let already = self.selected_replay_row == idx;
                         self.selected_replay_row =
@@ -4169,6 +5154,8 @@ impl LauncherMenu {
                     format!("LOCAL HOTSEAT // {} DRIVERS", hs.drivers.len())
                 },
                 left_title: "HOTSEAT / RBC TURN ORDER".to_string(),
+                sub_tabs: Vec::new(),
+                active_sub_tab: 0,
                 left_rows,
                 selected_row: hs.active_driver_idx,
                 right_title: self.tr_ui("OVERALLSTAND", "STANDINGS & TARGET TIMES"),
@@ -4292,6 +5279,8 @@ impl LauncherMenu {
             return MenuPanelView {
                 header_right: format!("{sp_title} // {} MIN", sp.allowed_minutes),
                 left_title: format!("{sp_title} {joblist_title} (SPACE)"),
+                sub_tabs: Vec::new(),
+                active_sub_tab: 0,
                 left_rows,
                 selected_row: self.selected_service_item,
                 right_title: self.tr_ui("OVERALLSTAND", "SERVICE CLOCK & STANDINGS"),
@@ -4411,6 +5400,8 @@ impl LauncherMenu {
                     camp.itinerary.len()
                 ),
                 left_title: self.tr_ui("SCHEDULE", "RALLY ITINERARY (SEASON.DAT)"),
+                sub_tabs: Vec::new(),
+                active_sub_tab: 0,
                 left_rows,
                 selected_row: camp.current_stage_idx,
                 right_title: self.tr_ui("OVERALLSTAND", "RALLY & AI STANDINGS (AIDRV.INI)"),
@@ -4488,6 +5479,8 @@ impl LauncherMenu {
         MenuPanelView {
             header_right: format!("{} RALLIES IN SEASON.DAT", self.season.rallies.len()),
             left_title: self.tr_ui("RALLY_SEASON", "CHAMPIONSHIP RALLIES (SEASON.DAT)"),
+            sub_tabs: Vec::new(),
+            active_sub_tab: 0,
             left_rows,
             selected_row: self.selected_rally_idx,
             right_title: self.tr_ui("SCHEDULE", "RALLY SCHEDULE & WEATHER"),
@@ -4604,6 +5597,8 @@ impl LauncherMenu {
                     self.tr_ui("ADV_TECH", "ADVANCED")
                 )
             },
+            sub_tabs: Vec::new(),
+            active_sub_tab: 0,
             left_rows,
             selected_row: self.selected_lesson,
             right_title: if self.locale_code == LocaleCode::Eng {
@@ -4728,6 +5723,8 @@ impl LauncherMenu {
             return MenuPanelView {
                 header_right: "GARAGE // SETUP UNAVAILABLE".to_string(),
                 left_title: "CAR SETUP PARAMETERS (.LSP)".to_string(),
+                sub_tabs: Vec::new(),
+                active_sub_tab: 0,
                 left_rows,
                 selected_row: self.selected_setup_row,
                 right_title: "LIVE SETUP TELEMETRY & .LSP I/O".to_string(),
@@ -5075,6 +6072,8 @@ impl LauncherMenu {
                 )
             },
             left_title: self.tr_ui("CARSETT", "CAR SETUP PARAMETERS (.LSP)"),
+            sub_tabs: Vec::new(),
+            active_sub_tab: 0,
             left_rows,
             selected_row: self.selected_setup_row,
             right_title: "LIVE SETUP TELEMETRY & .LSP I/O".to_string(),
@@ -5107,7 +6106,23 @@ impl LauncherMenu {
         }
     }
 
+    fn build_controls_sub_tabs(&self) -> Vec<String> {
+        vec![
+            "1: GENERAL".to_string(),
+            "2: SIM-RIG".to_string(),
+            format!("3: {}", self.tr_ui("TELEMETRY", "TELEMETRY")),
+        ]
+    }
+
     fn build_controls_panel(&self) -> MenuPanelView {
+        match self.controls_sub_page {
+            ControlsSubPage::GeneralAndKeys => self.build_controls_general_panel(),
+            ControlsSubPage::SimRigAndAxes => self.build_controls_simrig_panel(),
+            ControlsSubPage::Telemetry => self.build_controls_telemetry_panel(),
+        }
+    }
+
+    fn build_controls_general_panel(&self) -> MenuPanelView {
         let f = &self.input_filter;
         let ffb = &self.ffb_settings;
         let voice_label = self
@@ -5520,6 +6535,8 @@ impl LauncherMenu {
                 self.profiles.len()
             ),
             left_title: self.tr_ui("FILT_SETT", "FILTER, FFB, CO-DRIVER & KEY REBIND"),
+            sub_tabs: self.build_controls_sub_tabs(),
+            active_sub_tab: ControlsSubPage::GeneralAndKeys.index(),
             left_rows,
             selected_row: self.selected_control_row,
             right_title: self.tr_ui("DRIVER_PROFILE", "PROFILE, PACENOTE & ACTIVE KEYS"),
@@ -5532,7 +6549,543 @@ impl LauncherMenu {
                 ffb.gain * 100.0
             ),
             footer_actions:
-                "[LEFT/RIGHT] ADJUST/CYCLE   [ENTER/CLICK] REBIND KEY   [F] SAVE ALL   [R] RESET"
+                "[Q/E] SUB-PAGE  [LEFT/RIGHT] ADJUST  [ENTER/CLICK] REBIND  [BKSP] UNBIND  [F] SAVE  [R] RESET"
+                    .to_string(),
+        }
+    }
+
+    fn build_controls_simrig_panel(&self) -> MenuPanelView {
+        let sr = &self.sim_rig_config;
+        let hs = &sr.hshifter;
+        let live = &self.sim_rig_live;
+        let cap_target = self.awaiting_hid_capture.as_ref().map(|c| c.target);
+
+        let mut left_rows = Vec::with_capacity(SIMRIG_ROW_COUNT);
+        for (i, kind) in SimRigAxisKind::ALL.iter().enumerate() {
+            let b = sr.axis(*kind);
+            let is_capturing = cap_target == Some(HidCaptureTarget::Axis(*kind));
+            let (_raw, cal_val) = live.axes_raw_cal[i];
+            let bar_fill = if kind.is_bipolar() {
+                (cal_val * 0.5 + 0.5).clamp(0.0, 1.0)
+            } else {
+                cal_val.clamp(0.0, 1.0)
+            };
+            let bind_value = if is_capturing {
+                format!("MOVE {}...", kind.label())
+            } else {
+                b.display_value()
+            };
+            left_rows.push(MenuPanelRow {
+                label: format!("{} AXIS", kind.label()),
+                value_text: bind_value,
+                badge: is_capturing.then(|| "CAPTURE".to_string()),
+                badge_tone: if is_capturing {
+                    MenuTone::Warning
+                } else {
+                    MenuTone::Accent
+                },
+                bar_01: (!is_capturing).then_some(bar_fill),
+                checked: None,
+            });
+            left_rows.push(MenuPanelRow {
+                label: format!("  {} DEADZONE", kind.label()),
+                value_text: format!("{:.0}%", b.cal.deadzone * 100.0),
+                badge: None,
+                badge_tone: MenuTone::Muted,
+                bar_01: Some((b.cal.deadzone / MAX_AXIS_DEADZONE).clamp(0.0, 1.0)),
+                checked: None,
+            });
+            left_rows.push(MenuPanelRow {
+                label: format!("  {} SATURATION", kind.label()),
+                value_text: format!("{:.0}%", b.cal.saturation * 100.0),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: Some(b.cal.saturation.clamp(0.0, 1.0)),
+                checked: None,
+            });
+            left_rows.push(MenuPanelRow {
+                label: format!("  {} INVERT", kind.label()),
+                value_text: if b.cal.invert { "YES" } else { "NO" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Normal,
+                bar_01: None,
+                checked: Some(b.cal.invert),
+            });
+        }
+
+        // Row 20: Steer Response Curve
+        left_rows.push(MenuPanelRow {
+            label: "STEER RESPONSE CURVE".to_string(),
+            value_text: format!("{:.2}", sr.steer.cal.curve),
+            badge: None,
+            badge_tone: MenuTone::Accent,
+            bar_01: Some(((sr.steer.cal.curve - 0.5) / 2.5).clamp(0.0, 1.0)),
+            checked: None,
+        });
+        // Rows 21..29: RBRControls H-Shifter & Clutch-Bite
+        left_rows.push(MenuPanelRow {
+            label: "H-SHIFTER ENABLED".to_string(),
+            value_text: if hs.enabled { "ON" } else { "OFF" }.to_string(),
+            badge: None,
+            badge_tone: MenuTone::Good,
+            bar_01: None,
+            checked: Some(hs.enabled),
+        });
+        left_rows.push(MenuPanelRow {
+            label: "H-SHIFTER MODE".to_string(),
+            value_text: hs.mode.label().to_string(),
+            badge: Some("CARINFO".to_string()),
+            badge_tone: MenuTone::Accent,
+            bar_01: None,
+            checked: None,
+        });
+        left_rows.push(MenuPanelRow {
+            label: "H-SHIFTER AUTO NEUTRAL".to_string(),
+            value_text: if hs.release_to_neutral { "ON" } else { "OFF" }.to_string(),
+            badge: None,
+            badge_tone: MenuTone::Normal,
+            bar_01: None,
+            checked: Some(hs.release_to_neutral),
+        });
+        left_rows.push(MenuPanelRow {
+            label: "H-SHIFTER DOGLEG AUTO".to_string(),
+            value_text: if hs.dogleg_auto { "ON" } else { "OFF" }.to_string(),
+            badge: None,
+            badge_tone: MenuTone::Normal,
+            bar_01: None,
+            checked: Some(hs.dogleg_auto),
+        });
+        left_rows.push(MenuPanelRow {
+            label: "CLUTCH BITE MODE".to_string(),
+            value_text: hs.clutch_bite.label().to_string(),
+            badge: Some("RBRCTRL".to_string()),
+            badge_tone: MenuTone::Warning,
+            bar_01: None,
+            checked: None,
+        });
+        left_rows.push(MenuPanelRow {
+            label: "CLUTCH BITE THRESHOLD".to_string(),
+            value_text: format!("{:.0}%", hs.clutch_bite_threshold * 100.0),
+            badge: None,
+            badge_tone: MenuTone::Warning,
+            bar_01: Some(hs.clutch_bite_threshold.clamp(0.0, 1.0)),
+            checked: None,
+        });
+        left_rows.push(MenuPanelRow {
+            label: "GEAR GRIND AUDIO VOL".to_string(),
+            value_text: format!("{:.0}%", hs.grind_volume * 100.0),
+            badge: None,
+            badge_tone: MenuTone::Accent,
+            bar_01: Some((hs.grind_volume / 1.5).clamp(0.0, 1.0)),
+            checked: None,
+        });
+        left_rows.push(MenuPanelRow {
+            label: "SEQ SHIFT DEBOUNCE".to_string(),
+            value_text: format!("{} MS", hs.seq_debounce_ms),
+            badge: None,
+            badge_tone: MenuTone::Muted,
+            bar_01: Some((f32::from(hs.seq_debounce_ms) / 250.0).clamp(0.0, 1.0)),
+            checked: None,
+        });
+
+        // Rows 29..36: H-Shifter Gates R, 1..6
+        for slot in 0..7usize {
+            let is_capturing = cap_target == Some(HidCaptureTarget::HShifterGate(slot));
+            let gate_name = if slot == 0 {
+                "H-SHIFTER GATE R".to_string()
+            } else {
+                format!("H-SHIFTER GATE {slot}")
+            };
+            let val = if is_capturing {
+                "PRESS SWITCH...".to_string()
+            } else {
+                hs.gates[slot]
+                    .as_ref()
+                    .map_or_else(|| "(UNBOUND)".to_string(), ButtonBinding::display_value)
+            };
+            left_rows.push(MenuPanelRow {
+                label: gate_name,
+                value_text: val,
+                badge: Some(if is_capturing { "CAPTURE" } else { "BIND" }.to_string()),
+                badge_tone: if is_capturing {
+                    MenuTone::Warning
+                } else {
+                    MenuTone::Muted
+                },
+                bar_01: None,
+                checked: None,
+            });
+        }
+
+        // Rows 36..46: Joy-to-Key Wheel / Button-Box Actions
+        for act in SIMRIG_JOY_ACTIONS {
+            let is_capturing = cap_target == Some(HidCaptureTarget::JoyToKey(act));
+            let existing = sr.joy_to_key.iter().find(|j| j.action == act);
+            let val = if is_capturing {
+                "PRESS BUTTON...".to_string()
+            } else if let Some(b) = existing {
+                format!(
+                    "{} [{}]",
+                    b.button.display_value(),
+                    b.trigger.as_ini().to_ascii_uppercase()
+                )
+            } else {
+                "(UNBOUND)".to_string()
+            };
+            left_rows.push(MenuPanelRow {
+                label: format!("JOY: {}", act.label()),
+                value_text: val,
+                badge: Some(if is_capturing { "CAPTURE" } else { "BIND" }.to_string()),
+                badge_tone: if is_capturing {
+                    MenuTone::Warning
+                } else {
+                    MenuTone::Muted
+                },
+                bar_01: None,
+                checked: None,
+            });
+        }
+        debug_assert_eq!(left_rows.len(), SIMRIG_ROW_COUNT);
+
+        // Right Pane: LIVE SIM-RIG MONITOR (60 Hz raw + calibrated ASCII meters + connected USB HID)
+        let mut right_lines = vec![
+            MenuDetailLine {
+                left: "LIVE SIM-RIG MONITOR".to_string(),
+                right: format!("{} USB HID", live.devices.len()),
+                tone: MenuTone::Heading,
+            },
+        ];
+        for (i, kind) in SimRigAxisKind::ALL.iter().enumerate() {
+            let (raw_opt, cal) = live.axes_raw_cal[i];
+            let bar = format_live_axis_bar(cal, kind.is_bipolar());
+            let raw_str = raw_opt.map_or_else(|| "AUTO".to_string(), |r| format!("{r:+.2}"));
+            let cal_str = if kind.is_bipolar() {
+                format!("{:+.0}%", cal * 100.0)
+            } else {
+                format!("{:.0}%", cal * 100.0)
+            };
+            right_lines.push(MenuDetailLine {
+                left: format!("{:<9} {bar}", kind.label()),
+                right: format!("{raw_str} -> {cal_str}"),
+                tone: if raw_opt.is_some() {
+                    MenuTone::Good
+                } else {
+                    MenuTone::Normal
+                },
+            });
+        }
+        let gate_str = match live.active_hshifter_gate {
+            Some(0) => "REVERSE (R)".to_string(),
+            Some(1) => "NEUTRAL (N)".to_string(),
+            Some(g) => format!("GEAR {}", g - 1),
+            None => {
+                if hs.enabled {
+                    "NEUTRAL / IDLE".to_string()
+                } else {
+                    "DISABLED".to_string()
+                }
+            }
+        };
+        right_lines.push(MenuDetailLine {
+            left: format!("H-SHIFTER: {}", hs.mode.label()),
+            right: gate_str,
+            tone: if hs.enabled {
+                MenuTone::Accent
+            } else {
+                MenuTone::Muted
+            },
+        });
+        right_lines.push(MenuDetailLine {
+            left: format!("CLUTCH BITE: {}", hs.clutch_bite.label()),
+            right: format!("POINT {:.0}%", hs.clutch_bite_threshold * 100.0),
+            tone: MenuTone::Warning,
+        });
+        right_lines.push(MenuDetailLine {
+            left: "CONNECTED USB HID DEVICES:".to_string(),
+            right: if live.devices.is_empty() {
+                "NONE".to_string()
+            } else {
+                format!("{} ACTIVE", live.devices.len())
+            },
+            tone: MenuTone::Accent,
+        });
+        for dev in live.devices.iter().take(4) {
+            let vp = dev.key.format_vid_pid();
+            let tag = if dev.ff_supported {
+                if vp.is_empty() {
+                    "FFB".to_string()
+                } else {
+                    format!("{vp} FFB")
+                }
+            } else if vp.is_empty() {
+                "HID".to_string()
+            } else {
+                vp
+            };
+            right_lines.push(MenuDetailLine {
+                left: format!("  {}", dev.key.short_label()),
+                right: tag,
+                tone: MenuTone::Normal,
+            });
+        }
+        right_lines.push(MenuDetailLine {
+            left: "ENTER: CAPTURE  |  BKSP: UNBIND".to_string(),
+            right: "PGUP/DN: JUMP".to_string(),
+            tone: MenuTone::Muted,
+        });
+
+        MenuPanelView {
+            header_right: format!(
+                "SIM-RIG // {} HID // H-SHIFTER {}",
+                live.devices.len(),
+                if hs.enabled { "ON" } else { "OFF" }
+            ),
+            left_title: "SIM-RIG AXES, H-SHIFTER & JOY-TO-KEY".to_string(),
+            sub_tabs: self.build_controls_sub_tabs(),
+            active_sub_tab: ControlsSubPage::SimRigAndAxes.index(),
+            left_rows,
+            selected_row: self.selected_simrig_row,
+            right_title: "LIVE SIM-RIG MONITOR".to_string(),
+            right_lines,
+            right_gauge: None,
+            footer_summary: format!(
+                "HID DEVICES: {}  |  H-SHIFTER: {} ({})  |  JOY BINDS: {}",
+                live.devices.len(),
+                if hs.enabled { "ON" } else { "OFF" },
+                hs.clutch_bite.label(),
+                sr.joy_to_key.len()
+            ),
+            footer_actions:
+                "[Q/E] SUB-PAGE  [ENTER] CAPTURE  [LEFT/RIGHT] ADJUST  [BKSP] UNBIND  [R] RESET SIM-RIG"
+                    .to_string(),
+        }
+    }
+
+    fn build_controls_telemetry_panel(&self) -> MenuPanelView {
+        let tc = &self.telemetry_config;
+        let st = &self.telemetry_status;
+        let editing_host = self
+            .awaiting_text_edit
+            .as_ref()
+            .filter(|e| e.field == TelemetryTextField::UdpHost);
+        let editing_port = self
+            .awaiting_text_edit
+            .as_ref()
+            .filter(|e| e.field == TelemetryTextField::UdpPort);
+        let resolved_dir = tc.resolved_output_dir(&self.saves_dir);
+        let dir_label = if tc.output_dir.is_some() {
+            resolved_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || resolved_dir.to_string_lossy().into_owned(),
+                    str::to_string,
+                )
+        } else {
+            "<SAVES>/TELEMETRY".to_string()
+        };
+
+        let left_rows = vec![
+            MenuPanelRow {
+                label: "UDP TELEMETRY STREAM".to_string(),
+                value_text: if tc.udp_enabled { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Good,
+                bar_01: None,
+                checked: Some(tc.udp_enabled),
+            },
+            MenuPanelRow {
+                label: "UDP TARGET HOST".to_string(),
+                value_text: editing_host
+                    .map_or_else(|| tc.udp_host.clone(), |e| format!("{}_", e.buffer)),
+                badge: Some(if editing_host.is_some() { "EDIT" } else { "IP" }.to_string()),
+                badge_tone: if editing_host.is_some() {
+                    MenuTone::Warning
+                } else {
+                    MenuTone::Accent
+                },
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "UDP TARGET PORT".to_string(),
+                value_text: editing_port.map_or_else(
+                    || tc.udp_port.to_string(),
+                    |e| format!("{}_", e.buffer),
+                ),
+                badge: Some(if editing_port.is_some() { "EDIT" } else { "UDP" }.to_string()),
+                badge_tone: if editing_port.is_some() {
+                    MenuTone::Warning
+                } else {
+                    MenuTone::Accent
+                },
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "UDP SEND RATE".to_string(),
+                value_text: format!("{} HZ", tc.udp_rate_hz),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: Some((f32::from(tc.udp_rate_hz) / 100.0).clamp(0.0, 1.0)),
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "RECORD NGP TSV (.TSV)".to_string(),
+                value_text: if tc.record_tsv { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Good,
+                bar_01: None,
+                checked: Some(tc.record_tsv),
+            },
+            MenuPanelRow {
+                label: "RECORD MOTEC (.LD/.LDX)".to_string(),
+                value_text: if tc.record_motec_ld { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Good,
+                bar_01: None,
+                checked: Some(tc.record_motec_ld),
+            },
+            MenuPanelRow {
+                label: "DISK RECORDING RATE".to_string(),
+                value_text: format!("{} HZ", tc.record_rate_hz),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: Some((f32::from(tc.record_rate_hz) / 100.0).clamp(0.0, 1.0)),
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "TELEMETRY OUTPUT FOLDER".to_string(),
+                value_text: dir_label,
+                badge: Some("CHANGE".to_string()),
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: None,
+            },
+        ];
+        debug_assert_eq!(left_rows.len(), TELEMETRY_ROW_COUNT);
+
+        let udp_status_right = if st.udp_active {
+            format!("{} @ {} HZ", st.udp_target_label, st.udp_rate_hz)
+        } else if tc.udp_enabled {
+            format!("ARMED ({}:{})", tc.udp_host, tc.udp_port)
+        } else {
+            "DISABLED".to_string()
+        };
+        let rec_status_right = if st.recorder_samples > 0 {
+            format!(
+                "RECORDING ({}{})",
+                st.recorder_samples,
+                if st.recorder_cap_reached { " CAP" } else { "" }
+            )
+        } else if st.recorder_armed || tc.any_disk_recording() {
+            "ARMED (STAGE RUN)".to_string()
+        } else {
+            "OFF".to_string()
+        };
+        let mut right_lines = vec![
+            MenuDetailLine {
+                left: "LIVE TELEMETRY STATUS".to_string(),
+                right: "NGP 7.5".to_string(),
+                tone: MenuTone::Heading,
+            },
+            MenuDetailLine {
+                left: "UDP 664B STREAM:".to_string(),
+                right: udp_status_right,
+                tone: if st.udp_active {
+                    MenuTone::Good
+                } else if tc.udp_enabled {
+                    MenuTone::Accent
+                } else {
+                    MenuTone::Muted
+                },
+            },
+            MenuDetailLine {
+                left: "UDP PACKETS SENT:".to_string(),
+                right: format!("{}", st.udp_packets_sent),
+                tone: MenuTone::Normal,
+            },
+            MenuDetailLine {
+                left: "DISK RECORDER:".to_string(),
+                right: rec_status_right,
+                tone: if st.recorder_samples > 0 {
+                    MenuTone::Good
+                } else if tc.any_disk_recording() {
+                    MenuTone::Accent
+                } else {
+                    MenuTone::Muted
+                },
+            },
+            MenuDetailLine {
+                left: "TSV SCHEMA:".to_string(),
+                right: "190 COLS [NGP_ALL]".to_string(),
+                tone: MenuTone::Normal,
+            },
+            MenuDetailLine {
+                left: "MOTEC I2 PRO:".to_string(),
+                right: ".LD (186 CH) + .LDX".to_string(),
+                tone: MenuTone::Normal,
+            },
+            MenuDetailLine {
+                left: "OUTPUT DIR:".to_string(),
+                right: resolved_dir.to_string_lossy().into_owned(),
+                tone: MenuTone::Accent,
+            },
+        ];
+        if let Some(err) = st.udp_last_error.as_deref() {
+            right_lines.push(MenuDetailLine {
+                left: "UDP ERROR:".to_string(),
+                right: err.to_uppercase(),
+                tone: MenuTone::Danger,
+            });
+        }
+        if !st.last_exported_files.is_empty() {
+            right_lines.push(MenuDetailLine {
+                left: "LAST EXPORTED:".to_string(),
+                right: format!("{} FILES", st.last_exported_files.len()),
+                tone: MenuTone::Good,
+            });
+            for fname in st.last_exported_files.iter().take(3) {
+                right_lines.push(MenuDetailLine {
+                    left: format!("  {fname}"),
+                    right: String::new(),
+                    tone: MenuTone::Normal,
+                });
+            }
+        }
+        right_lines.push(MenuDetailLine {
+            left: "ACTIVE IN DRIVING ONLY (NEVER REPLAY)".to_string(),
+            right: "ATOMIC SAVE".to_string(),
+            tone: MenuTone::Muted,
+        });
+
+        MenuPanelView {
+            header_right: format!(
+                "TELEMETRY // UDP {} // DISK {}",
+                if tc.udp_enabled { "ON" } else { "OFF" },
+                if tc.any_disk_recording() { "ON" } else { "OFF" }
+            ),
+            left_title: "LIVE UDP & DISK TELEMETRY EXPORT".to_string(),
+            sub_tabs: self.build_controls_sub_tabs(),
+            active_sub_tab: ControlsSubPage::Telemetry.index(),
+            left_rows,
+            selected_row: self.selected_telemetry_row,
+            right_title: "LIVE TELEMETRY STATUS".to_string(),
+            right_lines,
+            right_gauge: None,
+            footer_summary: format!(
+                "UDP: {}:{} @ {} HZ ({})  |  TSV: {}  |  MOTEC: {} @ {} HZ",
+                tc.udp_host,
+                tc.udp_port,
+                tc.udp_rate_hz,
+                if tc.udp_enabled { "ON" } else { "OFF" },
+                if tc.record_tsv { "ON" } else { "OFF" },
+                if tc.record_motec_ld { "ON" } else { "OFF" },
+                tc.record_rate_hz
+            ),
+            footer_actions:
+                "[Q/E] SUB-PAGE  [ENTER] EDIT/BROWSE  [PGUP/DN] PORT +-100  [BKSP] DEFAULT DIR  [R] RESET"
                     .to_string(),
         }
     }
@@ -5610,6 +7163,8 @@ impl LauncherMenu {
                 self.tr_ui("REPLAYS", "REPLAYS & GHOSTS")
             ),
             left_title: self.tr_ui("REPLAYS", "USER REPLAYS + GHOSTS.RBZ (.GHO/.RPL)"),
+            sub_tabs: Vec::new(),
+            active_sub_tab: 0,
             left_rows,
             selected_row: self.selected_replay_row,
             right_title: self.tr_ui("VIEWREPLAY", "REPLAY DETAILS & TV CAMERAS"),
@@ -5658,6 +7213,44 @@ fn wrap_uppercase(text: &str, max_chars: usize) -> Vec<String> {
     lines
 }
 
+fn keycode_to_telemetry_char(code: KeyCode, field: TelemetryTextField) -> Option<char> {
+    let digit = match code {
+        KeyCode::Digit0 | KeyCode::Numpad0 => Some('0'),
+        KeyCode::Digit1 | KeyCode::Numpad1 => Some('1'),
+        KeyCode::Digit2 | KeyCode::Numpad2 => Some('2'),
+        KeyCode::Digit3 | KeyCode::Numpad3 => Some('3'),
+        KeyCode::Digit4 | KeyCode::Numpad4 => Some('4'),
+        KeyCode::Digit5 | KeyCode::Numpad5 => Some('5'),
+        KeyCode::Digit6 | KeyCode::Numpad6 => Some('6'),
+        KeyCode::Digit7 | KeyCode::Numpad7 => Some('7'),
+        KeyCode::Digit8 | KeyCode::Numpad8 => Some('8'),
+        KeyCode::Digit9 | KeyCode::Numpad9 => Some('9'),
+        _ => None,
+    };
+    if field == TelemetryTextField::UdpPort {
+        return digit;
+    }
+    if digit.is_some() {
+        return digit;
+    }
+    Some(match code {
+        KeyCode::Period | KeyCode::NumpadDecimal => '.',
+        KeyCode::Semicolon => ':',
+        KeyCode::KeyA => 'a',
+        KeyCode::KeyB => 'b',
+        KeyCode::KeyC => 'c',
+        KeyCode::KeyD => 'd',
+        KeyCode::KeyE => 'e',
+        KeyCode::KeyF => 'f',
+        KeyCode::KeyH => 'h',
+        KeyCode::KeyL => 'l',
+        KeyCode::KeyO => 'o',
+        KeyCode::KeyS => 's',
+        KeyCode::KeyT => 't',
+        _ => return None,
+    })
+}
+
 fn load_saved_controls(
     path: &Path,
     base_filter: InputFilterConfig,
@@ -5667,16 +7260,20 @@ fn load_saved_controls(
     LocaleCode,
     FidelityMode,
     HudCustomization,
+    SimRigConfig,
+    TelemetryConfig,
 ) {
     let mut filter = base_filter;
     let mut ffb = FfbSettings::default();
     let mut locale = LocaleCode::Eng;
     let mut fidelity = FidelityMode::AuthenticNgp75;
     let mut hud = HudCustomization::default();
+    let mut sim_rig = SimRigConfig::default();
+    let mut telemetry = TelemetryConfig::default();
     let Ok(bytes) = fs::read(path) else {
-        return (filter, ffb, locale, fidelity, hud);
+        return (filter, ffb, locale, fidelity, hud, sim_rig, telemetry);
     };
-    let doc = IniDoc::parse_bytes(&bytes);
+    let doc = IniDoc::parse_utf8_or_latin1(&bytes);
     if let Some(sec) = doc.section("UI")
         && let Some(raw_lang) = sec.get_unquoted("language")
         && let Some(parsed) = LocaleCode::from_code(raw_lang)
@@ -5756,9 +7353,14 @@ fn load_saved_controls(
     if ffb.deadzone > 0.0 && !has_explicit_dz_threshold && ffb.deadzone_threshold <= 0.0 {
         ffb.deadzone_threshold = DEFAULT_FFB_DEADZONE_THRESHOLD;
     }
-    (filter, ffb, locale, fidelity, hud)
+    sim_rig = SimRigConfig::from_ini(&doc);
+    if let Some(sec) = doc.section("TELEMETRY") {
+        telemetry = TelemetryConfig::from_ini_section(sec);
+    }
+    (filter, ffb, locale, fidelity, hud, sim_rig, telemetry)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_controls(
     path: &Path,
     f: &InputFilterConfig,
@@ -5766,6 +7368,8 @@ fn save_controls(
     locale: LocaleCode,
     fidelity: FidelityMode,
     hud: &HudCustomization,
+    sim_rig: &SimRigConfig,
+    telemetry: &TelemetryConfig,
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -5773,7 +7377,7 @@ fn save_controls(
         fs::create_dir_all(parent)?;
     }
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n",
+        "[UI]\nlanguage = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n{}",
         locale.ext(),
         fidelity.ini_value(),
         hud.format_ini_section(),
@@ -5788,8 +7392,10 @@ fn save_controls(
         ffb.deadzone,
         ffb.deadzone_threshold,
         u8::from(ffb.invert),
+        sim_rig.format_ini_sections(),
+        telemetry.format_ini_section(),
     );
-    fs::write(path, text)
+    rbr_formats::ini::write_atomic_bytes(path, text.as_bytes())
 }
 
 fn parse_track_id_from_spec(spec: &str) -> u32 {
@@ -6439,7 +8045,7 @@ fn stage_base_has_explicit_sidecar(stage_base: &Path) -> bool {
         let Ok(bytes) = fs::read(&track_ini) else {
             return false;
         };
-        let doc = IniDoc::parse_bytes(&bytes);
+        let doc = IniDoc::parse_utf8_or_latin1(&bytes);
         return doc
             .section("INFO")
             .and_then(|sec| sec.get_unquoted("physics"))

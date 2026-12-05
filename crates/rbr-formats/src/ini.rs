@@ -10,8 +10,99 @@
 //! - `RichardBurnsRally.ini` (including `[NGP]` section documented in `ReadMe.NGP.txt`)
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::reader::decode_latin1;
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `bytes` to `path` via sibling temp file + `sync_all` + `fs::rename`,
+/// cleaning up the temp file on any I/O failure.
+pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.ini");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Quotes and escapes a UTF-8 INI string value so embedded `;`, `"`, `\`, whitespace, or Unicode
+/// round-trip losslessly through [`IniDoc::parse_utf8_or_latin1`] + [`IniSection::get_unescaped`].
+#[must_use]
+pub fn encode_ini_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => {}
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Decodes an INI string value, unescaping `"..."` sequences when quoted.
+#[must_use]
+pub fn decode_ini_unescaped(raw: &str) -> String {
+    let t = raw.trim();
+    let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return t.to_string();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
 
 /// Case-insensitive INI document preserving original section and key names.
 #[derive(Debug, Clone, Default)]
@@ -39,6 +130,12 @@ impl IniSection {
     #[must_use]
     pub fn get_unquoted(&self, key: &str) -> Option<&str> {
         self.get(key).map(strip_quotes)
+    }
+
+    /// Returns a value with surrounding double quotes and escape sequences decoded.
+    #[must_use]
+    pub fn get_unescaped(&self, key: &str) -> Option<String> {
+        self.get(key).map(decode_ini_unescaped)
     }
 
     #[must_use]
@@ -105,6 +202,19 @@ impl IniDoc {
         let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
         let text = decode_latin1(bytes);
         Self::parse_str(&text)
+    }
+
+    /// Parses raw bytes as UTF-8 when valid (preserving Unicode device names and paths), falling
+    /// back cleanly to Latin-1 for legacy retail INI files.
+    #[must_use]
+    pub fn parse_utf8_or_latin1(bytes: &[u8]) -> Self {
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            Self::parse_str(text)
+        } else {
+            let text = decode_latin1(bytes);
+            Self::parse_str(&text)
+        }
     }
 
     /// Parses an INI string following RBR / Windows `GetPrivateProfileString` conventions.
@@ -1608,8 +1718,14 @@ fn strip_quotes(s: &str) -> &str {
 
 fn strip_inline_comment(s: &str) -> &str {
     let mut in_quotes = false;
+    let mut escaped = false;
     for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match ch {
+            '\\' if in_quotes => escaped = true,
             '"' => in_quotes = !in_quotes,
             ';' if !in_quotes => return &s[..idx],
             _ => {}
@@ -2863,5 +2979,29 @@ EnableEQOnCars=true
                 assert!(defs.get("GRAVEL").is_some());
             }
         }
+    }
+
+    #[test]
+    fn ini_utf8_quoted_escaping_and_atomic_write_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("rbr_ini_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("controls.ini");
+        let device = "Moza R9; \"Pro\" \\ 日本語";
+        let payload = format!(
+            "[AXIS::STEER]\ndevice = {} ; trailing comment\n",
+            encode_ini_quoted(device)
+        );
+        write_atomic_bytes(&path, payload.as_bytes()).expect("atomic write");
+        // Verify zero lingering temp files in target directory.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let bytes = std::fs::read(&path).unwrap();
+        let doc = IniDoc::parse_utf8_or_latin1(&bytes);
+        let sec = doc.section("AXIS::STEER").expect("section");
+        assert_eq!(sec.get_unescaped("device").as_deref(), Some(device));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
