@@ -2111,22 +2111,64 @@ fn load_sound_effect_bank(
     if dogring.is_empty() {
         dogring = load_dat_dir_clips(dat, "cars/effects/dogring", ".wav", 6);
     }
-    let bov = load_dir_wavs(&game_root.join("Audio/Cars/Effects/Blowoff"), 4);
-    let bangs = load_dir_wavs(&game_root.join("Audio/Cars/Effects/PopsNew"), 6);
+    let mut bov = Vec::new();
+    for rel in [
+        "Audio/Cars/Effects/BlowOffValve.wav",
+        "Audio/Cars/Effects/BlowOffValve2.wav",
+    ] {
+        let dat_key = rel.strip_prefix("Audio/").unwrap_or(rel).to_ascii_lowercase();
+        if let Some(c) = load_clip_opt(&game_root.join(rel)).or_else(|| load_dat_clip(dat, &dat_key)) {
+            bov.push(c);
+        }
+    }
+    if bov.is_empty() {
+        bov = load_dir_wavs(&game_root.join("Audio/Cars/Effects/Blowoff"), 4);
+    }
+    let mut bangs = load_dir_wavs(&game_root.join("Audio/Cars/Effects/Bang"), 6);
+    if bangs.is_empty() {
+        bangs = load_dat_dir_clips(dat, "cars/effects/bang", ".wav", 6);
+    }
+    if bangs.is_empty() {
+        bangs = load_dir_wavs(&game_root.join("Audio/Cars/Effects/PopsNew"), 6);
+    }
 
-    let mut impacts_hard = load_dat_dir_clips(dat, "impact/hard", ".wav", 8);
+    // Retail `Audio/Impact/Sound.ini` uses Heavy/Medium (hard), Branch (wood), SoftMet (panel),
+    // and Soft/Offroad (soft bank/bush) rather than nonexistent Hard/Metal/Bush folders.
+    let mut impacts_hard = load_dir_wavs(&game_root.join("Audio/Impact/Heavy"), 6);
+    if impacts_hard.is_empty() {
+        impacts_hard = load_dat_dir_clips(dat, "impact/heavy", ".wav", 6);
+    }
+    let mut impacts_med = load_dir_wavs(&game_root.join("Audio/Impact/Medium"), 4);
+    if impacts_med.is_empty() {
+        impacts_med = load_dat_dir_clips(dat, "impact/medium", ".wav", 4);
+    }
+    impacts_hard.extend(impacts_med);
     if impacts_hard.is_empty() {
         impacts_hard = load_dir_wavs(&game_root.join("Audio/Impact/Hard"), 8);
     }
-    let mut impacts_wood = load_dat_dir_clips(dat, "impact/branch", ".wav", 6);
+
+    let mut impacts_wood = load_dir_wavs(&game_root.join("Audio/Impact/Branch"), 6);
     if impacts_wood.is_empty() {
-        impacts_wood = load_dir_wavs(&game_root.join("Audio/Impact/Branch"), 6);
+        impacts_wood = load_dat_dir_clips(dat, "impact/branch", ".wav", 6);
     }
-    let mut impacts_panel = load_dat_dir_clips(dat, "impact/metal", ".wav", 6);
+
+    let mut impacts_panel = load_dir_wavs(&game_root.join("Audio/Impact/SoftMet"), 6);
+    if impacts_panel.is_empty() {
+        impacts_panel = load_dat_dir_clips(dat, "impact/softmet", ".wav", 6);
+    }
     if impacts_panel.is_empty() {
         impacts_panel = load_dat_dir_clips(dat, "impact/addon", ".wav", 6);
     }
-    let mut impacts_soft = load_dat_dir_clips(dat, "impact/bush", ".wav", 6);
+
+    let mut impacts_soft = load_dir_wavs(&game_root.join("Audio/Impact/Soft"), 6);
+    if impacts_soft.is_empty() {
+        impacts_soft = load_dat_dir_clips(dat, "impact/soft", ".wav", 6);
+    }
+    let mut impacts_offroad = load_dir_wavs(&game_root.join("Audio/Impact/Offroad"), 6);
+    if impacts_offroad.is_empty() {
+        impacts_offroad = load_dat_dir_clips(dat, "impact/offroad", ".wav", 6);
+    }
+    impacts_soft.extend(impacts_offroad);
     if impacts_soft.is_empty() {
         impacts_soft = load_dir_wavs(&game_root.join("Audio/Impact/Bush"), 6);
     }
@@ -2635,5 +2677,21 @@ mod tests {
             engine.mailbox.inner.lock().unwrap().queue.is_empty(),
             "restored broken_props_count and water_depth_m must not trigger phantom frame-1 SFX"
         );
+    }
+
+    #[test]
+    fn load_sound_effect_bank_loads_real_shipped_bov_bangs_and_impacts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("audio.dat").is_file() {
+            return;
+        }
+        let dat_bytes = std::fs::read(root.join("audio.dat")).expect("read audio.dat");
+        let dat_arc = DatArchive::parse(&dat_bytes).expect("parse audio.dat");
+        let bank = load_sound_effect_bank(&root, Some((&dat_bytes, &dat_arc)), 48_000);
+        assert!(!bank.bov.is_empty(), "BlowOffValve.wav must load from shipped assets");
+        assert!(!bank.bangs.is_empty(), "Bang/*.wav must load from shipped assets");
+        assert!(!bank.impacts_hard.is_empty(), "Impact/Heavy+Medium must load from shipped assets");
+        assert!(!bank.impacts_panel.is_empty(), "Impact/SoftMet must load from shipped assets");
+        assert!(!bank.impacts_soft.is_empty(), "Impact/Soft+Offroad must load from shipped assets");
     }
 }
