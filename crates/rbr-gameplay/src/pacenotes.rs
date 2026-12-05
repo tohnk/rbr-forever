@@ -752,19 +752,20 @@ impl PaceNoteScheduler {
         fired
     }
 
-    /// Retail `E12_SeekD` (`RBR!0x00476bf0`): returns the straight distance to the next spoken note
-    /// ONLY when the key immediately following `idx` is an explicit `DISTANCE_CALL (13)` marker.
+    /// Retail `E12_SeekD` (`RBR!0x00476bf0`) + `E12_DistToNext` (`0x00476b10`, `RG2-1`):
+    /// when the key immediately following `idx` is `DISTANCE_CALL (13)`, measures from that
+    /// `DISTANCE_CALL (13)` marker's distance (corner exit!) to the next non-skip target note
+    /// (skipping retail `0x00476bc4` LUT IDs `[13, 15, 21, 22, 23, 24, 29, 30, 31]`).
     fn explicit_distance_call_after(&self, idx: usize) -> Option<f32> {
-        let cur = self.notes.get(idx)?;
         let next = self.notes.get(idx + 1)?;
         if next.note_id != DISTANCE_CALL_NOTE_ID {
             return None;
         }
         let spoken = self.notes.get(idx + 2..)?.iter().find(|n| {
-            n.note_id != DISTANCE_CALL_NOTE_ID
+            !matches!(n.note_id, 13 | 15 | 21 | 22 | 23 | 24 | 29 | 30 | 31)
                 && self.catalog.format_callout(n.note_id, n.flags).is_some()
         })?;
-        let gap = spoken.distance_m - cur.distance_m;
+        let gap = spoken.distance_m - next.distance_m;
         (gap.is_finite() && gap > 0.0).then_some(gap)
     }
 
@@ -813,7 +814,7 @@ mod tests {
                 distance_m: 142.0,
             },
             DlsCalloutNote {
-                note_id: 6, // Easy Right (explicit DISTANCE_CALL 13 -> 80m snaps to retail 70m bucket!)
+                note_id: 6, // Easy Right (explicit DISTANCE_CALL 13 -> 80m after marker 13 snaps to 70m!)
                 flags: 0,
                 distance_m: 152.0,
             },
@@ -823,9 +824,14 @@ mod tests {
                 distance_m: 153.0,
             },
             DlsCalloutNote {
-                note_id: 22, // Finish (80m after note 6 -> snaps to retail 70m bucket)
+                note_id: 22, // Finish (skipped by retail 0x00476bc4 LUT for DISTANCE_CALL target!)
                 flags: 0,
-                distance_m: 232.0,
+                distance_m: 190.0,
+            },
+            DlsCalloutNote {
+                note_id: 2, // Easy Left (80m after DISTANCE_CALL 13 @ 153.0 -> snaps to retail 70m bucket)
+                flags: 0,
+                distance_m: 233.0,
             },
         ];
 
@@ -840,13 +846,41 @@ mod tests {
         for step in 0..=26 {
             fired.extend(sched.update(step as f32 * 10.0, 20.0, 0.016));
         }
-        assert_eq!(fired.len(), 6);
+        assert_eq!(fired.len(), 7);
         assert_eq!(fired[0].hud_note.next_link, Some(PaceNoteLink::Into));
         assert_eq!(fired[1].hud_note.next_link, Some(PaceNoteLink::Onto));
         assert_eq!(fired[2].hud_note.next_link, Some(PaceNoteLink::And));
         assert_eq!(fired[3].hud_note.next_link, None);
         assert_eq!(fired[4].hud_note.next_link, None);
         assert_eq!(fired[4].hud_note.next_gap_m, Some(70));
+
+        // RG2-1 regression: long corner entry (201.2 m) -> DISTANCE_CALL 13 exit (390.52 m)
+        // -> next corner (395.50 m) must compute 4.98 m (INTO), NOT 194.3 m ("200")!
+        let long_notes = vec![
+            DlsCalloutNote {
+                note_id: 5,
+                flags: 0,
+                distance_m: 201.20,
+            },
+            DlsCalloutNote {
+                note_id: super::DISTANCE_CALL_NOTE_ID,
+                flags: 0,
+                distance_m: 390.52,
+            },
+            DlsCalloutNote {
+                note_id: 2,
+                flags: 0,
+                distance_m: 395.50,
+            },
+        ];
+        let mut sched_long = PaceNoteScheduler::new(
+            long_notes,
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent_rbr_root")),
+        );
+        let fired_long = sched_long.update(180.0, 20.0, 0.016);
+        assert_eq!(fired_long.len(), 1);
+        assert_eq!(fired_long[0].hud_note.next_gap_m, None);
+        assert_eq!(fired_long[0].hud_note.next_link, Some(PaceNoteLink::Into));
     }
 
     #[test]

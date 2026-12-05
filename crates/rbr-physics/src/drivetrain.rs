@@ -2357,17 +2357,27 @@ pub fn step_powertrain(
             state.stalled = false;
         }
     }
-    let wants_crank = input.ignition_starter || (input.auto_clutch && state.stalled);
+    let auto_wants_crank = input.auto_clutch
+        && (state.stalled || (state.starter_active && state.engine_omega < idle_omega * 0.90));
+    let wants_crank = input.ignition_starter || auto_wants_crank;
     if wants_crank {
         state.starter_hold_s = (state.starter_hold_s + dt).min(10.0);
-        if input.auto_clutch && !input.ignition_starter && state.stalled && state.starter_hold_s > 2.55 {
+        if input.auto_clutch
+            && !input.ignition_starter
+            && state.stalled
+            && state.starter_hold_s > 2.55
+        {
             state.starter_hold_s = 0.0;
         }
     } else {
         state.starter_hold_s = 0.0;
     }
     let in_starter_window = state.starter_hold_s > 0.5 && state.starter_hold_s <= 2.5;
-    let starter_torque = if engine_alive && state.stalled && wants_crank && in_starter_window {
+    // Exact `RBR!0x0050a25c` -> `NGP.dll!0x10045770..0x100458e4` (`RP2-2`): starter cranks
+    // whenever ignition is held in `0.5..=2.5 s` and `engine_omega < idle_omega` (NOT gated on
+    // `state.stalled`), so the `0.75..1.0 * idle_omega` linear fade stays active past `0.5 * idle_omega`.
+    let starter_torque =
+        if engine_alive && state.engine_omega < idle_omega && wants_crank && in_starter_window {
         // Exact `NGP.dll!0x100457ab..0x100458d8` (rev 779):
         // cranks only within `0.5..=2.5 s` hold window, linearly fades from `0.75 * idle_omega`
         // to `0.0` at `idle_omega`, drains `starter_health` at `0.02 * factor * dt`, and caps at `80 N·m`.
@@ -2448,6 +2458,7 @@ pub fn step_powertrain(
             oil_friction_drag_nm,
             torque_cut_active,
         ) * 1.05
+            + starter_torque
     };
 
     // 6. NGP 7.5 auto-clutch assist (`NGP.dll!0x1004ac30` -> `RBR!0x005375b0`: linear
@@ -3388,6 +3399,101 @@ mod rpl_damage_snapshot_tests {
         assert!(
             lock_transfer_spin > 200.0 && lock_transfer_zero < 1e-3,
             "RP-17: VCU active diff gate must use axle |omega| (1..2 rad/s), not car_speed_mps: spin_xfer={lock_transfer_spin:.1}, locked_xfer={lock_transfer_zero:.3}"
+        );
+    }
+
+    #[test]
+    fn heldout_rerbr_round2_starter_past_stall_fade_rp2_2() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "StarterFadeTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let idle_omega = cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM;
+        let dt = 1.0 / 720.0;
+
+        // 1. At `0.85 * idle_omega` (ABOVE `0.5 * idle_omega` stall threshold so `stalled == false`),
+        //    holding manual starter in the `0.5..=2.5 s` window must still produce faded starter torque
+        //    (`(1 - (0.85-0.75)/0.25) * 80 = 48 N·m`) and accelerate engine_omega faster than no starter.
+        let mut st_with = PowertrainState::new(&cfg);
+        st_with.current_gear = 1;
+        st_with.target_gear = 1;
+        st_with.gear_engaged = false;
+        st_with.stalled = false;
+        st_with.starter_hold_s = 1.0;
+        st_with.engine_omega = idle_omega * 0.85;
+        let mut dmg_with = VehicleDamageState::default();
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_with,
+            &mut dmg_with,
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 1.0,
+                auto_clutch: false,
+                ignition_starter: true,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        let mut st_without = PowertrainState::new(&cfg);
+        st_without.current_gear = 1;
+        st_without.target_gear = 1;
+        st_without.gear_engaged = false;
+        st_without.stalled = false;
+        st_without.engine_omega = idle_omega * 0.85;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_without,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 1.0,
+                auto_clutch: false,
+                ignition_starter: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_with.starter_active,
+            "RP2-2: starter must stay active at 0.85*idle_omega even after state.stalled clears"
+        );
+        assert!(
+            st_with.engine_omega > st_without.engine_omega + 0.05,
+            "RP2-2: starter torque must be summed into !state.stalled flywheel torque ({:.3} vs {:.3})",
+            st_with.engine_omega,
+            st_without.engine_omega
+        );
+        assert!(
+            dmg_with.starter_health < 1.0,
+            "RP2-2: faded starter assist must drain starter_health"
+        );
+
+        // 2. Above `idle_omega`, starter torque must drop to 0 (`starter_active == false`).
+        st_with.engine_omega = idle_omega * 1.02;
+        st_with.starter_hold_s = 1.0;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_with,
+            &mut dmg_with,
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 1.0,
+                auto_clutch: false,
+                ignition_starter: true,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            !st_with.starter_active,
+            "RP2-2: starter must fade to zero at/above idle_omega"
         );
     }
 }

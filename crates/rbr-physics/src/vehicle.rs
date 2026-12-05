@@ -1944,15 +1944,15 @@ impl VehicleSim {
                 // manifests in `tf.force_long`, so it is NOT added a second time here.
                 let f_tyre_tan = wheel_fwd * tf.force_long + wheel_left * tf.force_lat;
                 let f_tyre_world = hit.normal * normal_load + f_tyre_tan;
-                // Exact `rbr_sse:0x0053e6e1..0x0053e888` & `CTyre::SolveForces` hub-referenced
-                // tyre moment `M_tyre`: transfers lateral & normal forces down by `eff_r`
-                // (including camber overturning moment), transmits upright braking/rolling pitch
-                // torque `(drive_torque - F_long * eff_r)`, and adds pneumatic aligning torque `M_z`.
+                // Exact `rbr_sse:0x00532de2..0x00532e16` (`CTyre::SolveForces`, `RP2-1`):
+                // hub-referenced tyre moment `M_tyre` transfers lateral/normal contact offset by
+                // `eff_r`, applies upright longitudinal reaction `-F_long * eff_r` (never adding
+                // `+wheel_drive_torque`), and adds pneumatic aligning torque `M_z`.
                 let inclination_cos = (1.0 - camber_sin_left * camber_sin_left).max(0.25).sqrt();
                 let m_tyre_world = wheel_fwd
                     * (eff_r * inclination_cos * tf.force_lat
                         + eff_r * camber_sin_left * normal_load)
-                    + wheel_left * (drv_out.wheel_drive_torque[i] - tf.force_long * eff_r)
+                    + wheel_left * (-tf.force_long * eff_r)
                     + hit.normal * tf.aligning_torque_mz;
                 (hit, r_arm, v_long, normal_load, f_tyre_tan, f_tyre_world, tf, m_tyre_world)
             });
@@ -1979,14 +1979,31 @@ impl VehicleSim {
                 .clamp(-safe_mass * 45.0, safe_mass * 45.0);
             let f_chassis_vec = strut_axis_world * f_chassis_axial + f_tyre_perp;
             total_force += f_chassis_vec;
-            // Exact `rbr_sse:0x0053e7d7..0x0053e888`: apply `hub_pos × F_chassis_vec + M_tyre + (-0.7 * axle_term) * axle`
-            // with zero artificial roll-center lift hack.
-            let r_hub = hub_world - self.state.cog_pos_phys;
-            let drive_pitch_torque = wheel_left_body * (-0.7 * drv_out.wheel_drive_torque[i]);
-            if let Some((_, _, _, _, _, _, _, m_tyre_world)) = &grounded_tyre_opt {
-                total_torque += r_hub.cross(f_chassis_vec) + *m_tyre_world + drive_pitch_torque;
+            // Exact `rbr_sse:0x0053e7d7..0x0053e888` (`RP2-1`): apply
+            // `hub_pos × F_chassis_vec + M_tyre + (-0.7 * alpha_w) * axle`, where `alpha_w` is
+            // the wheel's angular acceleration `(omega_new - omega_old) / dt` (`0x0050a143`),
+            // giving exact Newton-Euler reaction `(-F_long * eff_r - I_w * alpha_w) * axle`.
+            let prev_omega_step = self.state.wheels[i].angular_velocity;
+            let i_w_step = wcfg.spin_inertia.max(0.4);
+            let next_omega_step = if let Some((_, _, _, _, _, _, tf, _)) = &grounded_tyre_opt {
+                tf.next_wheel_omega
             } else {
-                total_torque += r_hub.cross(f_chassis_vec) + drive_pitch_torque;
+                let w_unbraked = prev_omega_step + (drv_out.wheel_drive_torque[i] / i_w_step) * dt;
+                let brake_delta = (drv_out.wheel_brake_torque_max[i] / i_w_step) * dt;
+                if w_unbraked.abs() <= brake_delta {
+                    0.0
+                } else {
+                    w_unbraked - w_unbraked.signum() * brake_delta
+                }
+                .clamp(-250.0, 280.0)
+            };
+            let alpha_w_step = (next_omega_step - prev_omega_step) / dt;
+            let r_hub = hub_world - self.state.cog_pos_phys;
+            let axle_inertia_torque = wheel_left_body * (-0.7 * alpha_w_step);
+            if let Some((_, _, _, _, _, _, _, m_tyre_world)) = &grounded_tyre_opt {
+                total_torque += r_hub.cross(f_chassis_vec) + *m_tyre_world + axle_inertia_torque;
+            } else {
+                total_torque += r_hub.cross(f_chassis_vec) + axle_inertia_torque;
             }
 
             let comp_now = (wcfg.outer_droop_pos - s_raw.clamp(t_lo, t_hi)).max(0.0);
@@ -2051,10 +2068,9 @@ impl VehicleSim {
             if let Some((hit, _r_arm, v_long, normal_load, _f_tyre_tan, _f_tyre_world, tf, m_tyre_world)) =
                 grounded_tyre_opt
             {
-                let prev_omega = wstate.angular_velocity;
-                wstate.angular_velocity = tf.next_wheel_omega;
-                let i_w = wcfg.spin_inertia.max(0.4);
-                let alpha_w = (tf.next_wheel_omega - prev_omega) / dt;
+                wstate.angular_velocity = next_omega_step;
+                let i_w = i_w_step;
+                let alpha_w = alpha_w_step;
                 let dspin = if wstate.angular_velocity.is_finite() {
                     wstate.angular_velocity * dt
                 } else {
@@ -2172,17 +2188,9 @@ impl VehicleSim {
                         self.tyre_states[i].puncture_state = TyrePunctureState::Flat;
                     }
                 }
-                let prev_omega = wstate.angular_velocity;
-                let i_w = wcfg.spin_inertia.max(0.4);
-                let w_unbraked = prev_omega + (drv_out.wheel_drive_torque[i] / i_w) * dt;
-                let brake_delta = (drv_out.wheel_brake_torque_max[i] / i_w) * dt;
-                wstate.angular_velocity = if w_unbraked.abs() <= brake_delta {
-                    0.0
-                } else {
-                    w_unbraked - w_unbraked.signum() * brake_delta
-                }
-                .clamp(-250.0, 280.0);
-                let alpha_w = (wstate.angular_velocity - prev_omega) / dt;
+                wstate.angular_velocity = next_omega_step;
+                let i_w = i_w_step;
+                let alpha_w = alpha_w_step;
                 let dspin = if wstate.angular_velocity.is_finite() {
                     wstate.angular_velocity * dt
                 } else {
@@ -2848,5 +2856,98 @@ mod snapshot_tests {
         sim.restore_snapshot(&crunch_snap);
         assert!(!sim.powertrain.last_shift_crunched);
         assert!(!sim.state.last_shift_crunched);
+    }
+
+    #[test]
+    fn heldout_rerbr_round2_tyre_moment_and_axle_alpha_rp2_1() {
+        let doc = LspDocument::parse_str("((\"PhysicsEngine\"))").expect("valid LSP");
+        let cfg = CarPhysicsConfig::from_documents(
+            "Rp21PitchTest".into(),
+            StageSurface::Tarmac,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .expect("minimal CarPhysicsConfig");
+        let stage = flat_test_stage(0);
+
+        // 1. Grounded WOT launch: positive forward drive force produces nose-up squat
+        //    (`angular_vel_phys.x < 0` around `+X = body_left`), proving `-F_long * eff_r - 0.7 * alpha_w`
+        //    is NOT cancelled by a bogus `+wheel_drive_torque` inside `m_tyre_world`.
+        let mut sim_wot = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.2),
+            Vec3::NEG_Y,
+        );
+        for _ in 0..120 {
+            sim_wot.step_fixed_once(&stage, CarInputs::default());
+        }
+        sim_wot.state.angular_vel_phys = Vec3::ZERO;
+        for _ in 0..30 {
+            sim_wot.step_fixed_once(
+                &stage,
+                CarInputs {
+                    throttle: 1.0,
+                    auto_shift: true,
+                    ..CarInputs::default()
+                },
+            );
+        }
+        assert!(
+            sim_wot.state.angular_vel_phys.x < -0.02,
+            "RP2-1: WOT acceleration must pitch nose up (angular_vel.x < 0), got {:?}",
+            sim_wot.state.angular_vel_phys
+        );
+
+        // 2. Airborne wheel at rev-clamp (saturated `omega = 280 rad/s` => `alpha_w = 0`,
+        //    while `wheel_drive_torque > 0` under WOT vs 0 under neutral/coast):
+        //    differential pitch velocity between WOT and coast MUST be ~0 (proving `-0.7 * alpha_w`
+        //    is used instead of `-0.7 * wheel_drive_torque`), whereas accelerating airborne wheels
+        //    (`omega = 0`, `alpha_w > 0`) MUST produce negative (nose-up) differential pitch!
+        let run_airborne = |init_omega: f32, throttle: f32, steps: usize| {
+            let mut sim = VehicleSim::new(
+                cfg.clone(),
+                TyreCompound::default_for(StageSurface::Tarmac),
+                &stage,
+                Vec3::new(0.0, 0.0, 50.0),
+                Vec3::NEG_Y,
+            );
+            for w in &mut sim.state.wheels {
+                w.angular_velocity = init_omega;
+            }
+            sim.state.angular_vel_phys = Vec3::ZERO;
+            sim.powertrain.current_gear = 2;
+            sim.powertrain.target_gear = 2;
+            sim.powertrain.gear_engaged = true;
+            sim.powertrain.engine_omega = 400.0;
+            for _ in 0..steps {
+                sim.step_fixed_once(
+                    &stage,
+                    CarInputs {
+                        throttle,
+                        manual_clutch: true,
+                        clutch: 0.0,
+                        ..CarInputs::default()
+                    },
+                );
+            }
+            sim.state.angular_vel_phys.x
+        };
+        let air_sat_wot = run_airborne(280.0, 1.0, 1);
+        let air_sat_coast = run_airborne(280.0, 0.0, 1);
+        assert!(
+            (air_sat_wot - air_sat_coast).abs() < 1e-5,
+            "RP2-1: saturated airborne wheels (alpha_w == 0) must not inject drive-torque pitch: wot={air_sat_wot:.6}, coast={air_sat_coast:.6}"
+        );
+
+        let air_accel_wot = run_airborne(0.0, 1.0, 10);
+        let air_accel_coast = run_airborne(0.0, 0.0, 10);
+        assert!(
+            (air_accel_wot - air_accel_coast) < -1e-3,
+            "RP2-1: accelerating airborne wheels (alpha_w > 0) must pitch nose up via -0.7 * alpha_w: wot={air_accel_wot:.6}, coast={air_accel_coast:.6}"
+        );
     }
 }

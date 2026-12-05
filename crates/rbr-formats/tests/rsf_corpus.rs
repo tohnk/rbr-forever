@@ -1316,6 +1316,19 @@ fn heldout_rerbr_wave1_formats_parity() {
     if t20_lbs.is_file() {
         let geo = LbsStageGeometry::parse(&fs::read(&t20_lbs).unwrap()).expect("parse track-20_O.lbs");
         assert!(!geo.water_faces.is_empty(), "RF-6: track-20_O.lbs must parse (1,8) water faces");
+        // RF2-1: Water (1,8) vertices carry D3DFVF_NORMAL (0x02), real BGRA color (0x04),
+        // varying UV0, and specular tail (0x40) — NEVER sway or black color_bgra==0!
+        let wm0 = &geo.water_faces[0].meshes[0];
+        assert!(
+            wm0.vertices.iter().all(|v| v.has_normal && v.has_specular && !v.has_sway && v.color_bgra != 0),
+            "RF2-1: track-20_O.lbs water vertices must decode normals, non-zero color, and specular tail"
+        );
+        let u_min = wm0.vertices.iter().map(|v| v.uv0[0]).fold(f32::INFINITY, f32::min);
+        let u_max = wm0.vertices.iter().map(|v| v.uv0[0]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (u_max - u_min) > 0.5,
+            "RF2-1: track-20_O.lbs water uv0 must vary spatially across mesh (got {u_min}..{u_max})"
+        );
         assert!(
             geo.object_meshes
                 .iter()

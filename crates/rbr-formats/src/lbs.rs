@@ -1274,6 +1274,7 @@ fn decode_simple_vertex_slice(
     flags: u32,
     stride: usize,
     vertex_count: usize,
+    has_sway_tail: bool,
 ) -> Result<Vec<LbsVertex>> {
     if vertex_count == 0 {
         return Ok(Vec::new());
@@ -1302,26 +1303,47 @@ fn decode_simple_vertex_slice(
     for _ in 0..vertex_count {
         let start = r.pos();
         let position = r.read_vec3()?;
-        let color_bgra = if stride >= 16 {
+        // Decode in exact D3D9 FVF / `HedgeHog3D.dll!0x10057080` order (`RF2-1`):
+        // `pos[12]` -> optional `normal[12]` (`flags & 0x02`) -> optional `color_bgra[4]`
+        // (`flags & 0x04`) -> `uv0[8]` (`0x10`) -> `uv1[8]` (`0x20`) -> `uv_spec[8]+spec_str[4]`
+        // (`0x40`) -> optional `sway[12]` (ObjectBlocks `(1,1)` only when `has_sway_tail`).
+        let has_normal = (flags & 0x02) != 0 && stride.saturating_sub(r.pos() - start) >= 12;
+        let normal = if has_normal {
+            r.read_vec3()?
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let color_bgra = if ((flags & 0x04) != 0 || !has_normal)
+            && stride.saturating_sub(r.pos() - start) >= 4
+        {
             r.read_u32()?
         } else {
             0xFFFF_FFFF
         };
-        let uv0 = if (flags & 0x10) != 0 && stride >= 24 {
+        let uv0 = if (flags & 0x10) != 0 && stride.saturating_sub(r.pos() - start) >= 8 {
             [r.read_f32()?, r.read_f32()?]
         } else {
             [0.0, 0.0]
         };
-        let has_uv1 = (flags & 0x20) != 0 && stride >= 32;
+        let has_uv1 = (flags & 0x20) != 0 && stride.saturating_sub(r.pos() - start) >= 8;
         let uv1 = if has_uv1 {
             [r.read_f32()?, r.read_f32()?]
         } else {
             [0.0, 0.0]
         };
+        let has_specular = (flags & 0x40) != 0 && stride.saturating_sub(r.pos() - start) >= 12;
+        let (uv_spec, spec_strength) = if has_specular {
+            ([r.read_f32()?, r.read_f32()?], r.read_f32()?)
+        } else {
+            ([0.0, 0.0], 0.0)
+        };
         let mut sway = [0.0f32; 3];
         let mut has_sway = false;
         let consumed_before_sway = r.pos() - start;
-        if (flags & 0x04) != 0 && stride.saturating_sub(consumed_before_sway) >= 12 {
+        if has_sway_tail
+            && (flags & 0x04) != 0
+            && stride.saturating_sub(consumed_before_sway) >= 12
+        {
             sway = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
             has_sway = true;
         }
@@ -1335,18 +1357,18 @@ fn decode_simple_vertex_slice(
         r.skip(stride - consumed)?;
         vertices.push(LbsVertex {
             position,
-            normal: [0.0, 1.0, 0.0],
+            normal,
             color_bgra,
             uv0,
             uv1,
-            uv_spec: [0.0, 0.0],
-            spec_strength: 0.0,
+            uv_spec,
+            spec_strength,
             uv_shadow: [0.0, 0.0],
             shadow_strength: 0.0,
             sway,
-            has_normal: false,
+            has_normal,
             has_uv1,
-            has_specular: false,
+            has_specular,
             has_sway,
         });
     }
@@ -1420,7 +1442,7 @@ fn parse_object_blocks_chunk(payload: &[u8]) -> Result<Vec<LbsObjectMesh>> {
                     Vec::new()
                 } else {
                     let verts =
-                        decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count)?;
+                        decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count, true)?;
                     for &idx in &indices {
                         if usize::from(idx) >= verts.len() {
                             return Err(FormatError::InvalidData {
@@ -1493,7 +1515,7 @@ fn read_simple_mesh(r: &mut Reader<'_>, with_center: bool) -> Result<LbsSimpleMe
             detail: format!("overflowing vertex byte size ({vertex_count} * {stride})"),
         })?;
     let raw_verts = r.read_bytes(vbytes)?;
-    let vertices = decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count)?;
+    let vertices = decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count, false)?;
     for &idx in &indices {
         if usize::from(idx) >= vertices.len() {
             return Err(FormatError::InvalidData {
@@ -1624,7 +1646,7 @@ fn parse_surface_faces_chunk(payload: &[u8]) -> Result<Vec<LbsSurfaceFace>> {
                     detail: format!("overflowing vertex byte size ({vertex_count} * {stride})"),
                 })?;
             let raw_verts = r.read_bytes(vbytes)?;
-            let vertices = decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count)?;
+            let vertices = decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count, false)?;
             for &idx in &indices {
                 if usize::from(idx) >= vertices.len() {
                     return Err(FormatError::InvalidData {
@@ -1647,6 +1669,12 @@ fn parse_surface_faces_chunk(payload: &[u8]) -> Result<Vec<LbsSurfaceFace>> {
             });
         }
         faces.push(LbsSurfaceFace { name, meshes });
+    }
+    if !r.is_eof() {
+        return Err(FormatError::InvalidData {
+            context: "lbs.surface_faces",
+            detail: format!("{} trailing bytes in surface faces chunk", r.remaining()),
+        });
     }
     Ok(faces)
 }

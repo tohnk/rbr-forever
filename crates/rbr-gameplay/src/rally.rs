@@ -105,22 +105,17 @@ pub const SERVICE_SHORT_MINUTES: u32 = 20;
 /// Retail Service Park overnight budget (minutes, `RBR!0x005c70c0` kind 6 `OSERVICE`, after SS4).
 pub const SERVICE_OVERNIGHT_MINUTES: u32 = 40;
 
-/// Retail AI par time multiplier for `(season_tier, stage_id, wet)` (`RBR!0x005d7480`, `0x007d60d0`,
-/// `0x007d60d4`, `0x0073b98c`):
-/// - Rookie (`season_tier <= 1`, retail level `0`): `+30%` (retail map 20 special case `-1%`)
-/// - Pro (`season_tier == 2`, retail level `1`): `+11%`
+/// Retail AI par time multiplier for `(season_tier, stage_id, wet)` (`RBR!0x005d7480`, `0x007d60d0`
+/// raw bytes `14 1e ff 1e` = `(20, +30), (-1, +30)`, `0x007d60d4` `14 0b ff 0b` = `(20, +11), (-1, +11)`,
+/// `0x0073b98c` `1.09`, `RG2-2`):
+/// - Rookie (`season_tier <= 1`, retail level `0`): `+30%` across all stages (including Map 20)
+/// - Pro (`season_tier == 2`, retail level `1`): `+11%` across all stages
 /// - Champion (`season_tier >= 3`, retail level `2`): `0%`
 /// - Wet stage: `* 1.09`
 #[must_use]
-pub fn retail_ai_par_multiplier(season_tier: u8, stage_id: u32, wet: bool) -> f32 {
+pub fn retail_ai_par_multiplier(season_tier: u8, _stage_id: u32, wet: bool) -> f32 {
     let tier_mul = match season_tier {
-        0 | 1 => {
-            if stage_id == 20 {
-                0.99
-            } else {
-                1.30
-            }
-        }
+        0 | 1 => 1.30,
         2 => 1.11,
         _ => 1.00,
     };

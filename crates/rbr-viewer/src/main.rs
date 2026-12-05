@@ -654,6 +654,10 @@ struct DrivingRig<A = Option<AudioEngine>> {
     record_out_path: Option<PathBuf>,
     ghost: Option<ReplayPlayer>,
     pb_submitted: bool,
+    /// `true` once the exact Finish-line pose has been stamped into `recorder` (including on entry
+    /// into `StagePhase::StopControl`, so coast-down to the marshal box never overwrites the final
+    /// PB replay/ghost frame with a +150–300 m post-Finish teleport; `RG2-3`).
+    finish_frame_recorded: bool,
     run_attempt_token: Option<u64>,
     driveline_phys: Vec<Vec3>,
     tv_cam: TracksideTvCameraController,
@@ -766,6 +770,7 @@ impl<A> DrivingRig<A> {
             record_out_path: self.record_out_path,
             ghost: self.ghost,
             pb_submitted: self.pb_submitted,
+            finish_frame_recorded: self.finish_frame_recorded,
             run_attempt_token: self.run_attempt_token,
             driveline_phys: self.driveline_phys,
             tv_cam: self.tv_cam,
@@ -1644,6 +1649,7 @@ fn build_driving_rig_prepared(
             record_out_path: cli.record_replay.clone(),
             ghost,
             pb_submitted: false,
+            finish_frame_recorded: false,
             run_attempt_token: None,
             driveline_phys,
             tv_cam,
@@ -4335,6 +4341,23 @@ fn save_explicit_interactive_replay(explicit: &Path, rec: &ReplayRecording) -> R
         .map_err(|e| format!("failed to save replay '{}': {e}", explicit.display()))
 }
 
+/// Captures the final Finish-line pose once when entering `StagePhase::StopControl` or
+/// `StagePhase::Finished` (`RG2-3`), preventing post-StopControl coast-down from overwriting the
+/// Finish-timestamp frame in PB `.rbrrpl` / `.gho` recordings.
+fn record_finish_frame_if_needed(rig: &mut DrivingRig, inputs: &CarInputs) -> bool {
+    if !rig.finish_frame_recorded
+        && let StagePhase::StopControl { result: res, .. } | StagePhase::Finished(res) =
+            &rig.session.phase
+    {
+        rig.finish_frame_recorded = true;
+        rig.recorder
+            .record_final_step(res.raw_time_s, &rig.sim.state, inputs);
+        true
+    } else {
+        false
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cli = match parse_args() {
         Ok(c) => c,
@@ -4742,11 +4765,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         dt_session,
                     );
                 } else if !drive_test_recorded_finish
-                    && let StagePhase::Finished(res) = &rig.session.phase
+                    && record_finish_frame_if_needed(rig, &inp)
                 {
                     drive_test_recorded_finish = true;
-                    rig.recorder
-                        .record_final_step(res.raw_time_s, &rig.sim.state, &inp);
                 }
                 for ev in &events {
                     if let StageEvent::PaceNoteAudio { label, clips } = ev {
@@ -9649,6 +9670,7 @@ impl ViewerApp {
                 rec.reset_for_new_run();
             }
             rig.pb_submitted = false;
+            rig.finish_frame_recorded = false;
             rig.prev_gear_idx = rig.sim.state.gear_idx;
             rig.gear_shift_timer_s = 0.0;
             rig.smooth_cam_eye = Vec3::NAN;
@@ -9845,6 +9867,7 @@ impl ViewerApp {
                 format!("{} (PRACTICE - NO PB)", cp.label),
             );
             rig.pb_submitted = false;
+            rig.finish_frame_recorded = false;
             rig.recorder.truncate_to_time(rig.session.race_time_s);
             rig.practice_rewind.clear();
             rig.practice_rewind.push_immediate(cp.snapshot.clone());
@@ -9883,7 +9906,11 @@ impl ViewerApp {
             if rig.cam_mode == DriveCameraMode::FreeFly {
                 return false;
             }
-            if matches!(rig.session.phase, StagePhase::Finished(ref res) if !res.practice_tainted) {
+            if matches!(
+                rig.session.phase,
+                StagePhase::Finished(ref res) | StagePhase::StopControl { result: ref res, .. }
+                    if !res.practice_tainted
+            ) {
                 return false;
             }
             let start_pose = rig.sim.spawn_pose_phys();
@@ -9902,6 +9929,7 @@ impl ViewerApp {
             let (pos, fwd, _dist_m) = jumped_pose;
             rig.sim.reset_to_pose(&rig.stage_collision, pos, fwd, true);
             rig.pb_submitted = false;
+            rig.finish_frame_recorded = false;
             rig.recorder.reset();
             if sector == PracticeSector::Start {
                 rig.recorder.mark_reset_to_start();
@@ -10723,6 +10751,10 @@ impl ViewerApp {
                 }
             }
 
+            if !restarted_this_frame {
+                record_finish_frame_if_needed(rig, &inputs);
+            }
+
             // Persist personal best + replay (.rbrrpl + authentic .gho) and feed Rally/School/Hotseat!
             if !restarted_this_frame
                 && !rig.pb_submitted
@@ -10752,8 +10784,6 @@ impl ViewerApp {
                         drive_dt,
                     );
                 }
-                rig.recorder
-                    .record_final_step(res.raw_time_s, &rig.sim.state, &inputs);
                 let rec = rig.recorder.finish(res.raw_time_s, res.penalties_s);
                 if let Some(explicit) = &rig.record_out_path
                     && let Err(err) = save_explicit_interactive_replay(explicit, &rec)
@@ -19348,6 +19378,7 @@ mod tests {
         if let Some(rig) = app.rig.as_mut() {
             rig.stage_spec = "RX_CONTENT/Tracks/SyntheticBTB".to_string();
             rig.pb_submitted = false;
+            rig.finish_frame_recorded = false;
             rig.session.reset();
             rig.session.race_time_s = 40.0;
             let _ = rig.session.finish_now();
@@ -24529,6 +24560,7 @@ mod tests {
             let r = app.rig.as_mut().unwrap();
             r.run_attempt_token = tok;
             r.pb_submitted = false;
+            r.finish_frame_recorded = false;
             r.session.reset();
             r.session.practice_tainted = true;
             r.session.phase = super::StagePhase::Running;
@@ -26290,5 +26322,119 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             "RR-7: Backseat camera must activate retail i_* cockpit interior shell"
         );
         let _ = Mat4::IDENTITY;
+    }
+
+    #[test]
+    fn heldout_rerbr_round2_stop_control_replay_and_sector_jump_rg2_3() {
+        use winit::keyboard::KeyCode;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Maps/track-79_M.col").is_file() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_rg2_3_stop_control_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).expect("mkdir tmp saves");
+
+        let mut cli = test_cli_args(root.clone());
+        cli.saves_dir = tmp_saves.clone();
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
+        app.menu.open = true;
+        app.menu.active_tab = rbr_render::MenuTab::School;
+        app.menu.selected_lesson = 5;
+        app.menu.ghost_enabled = false;
+        app.menu.countdown_enabled = false;
+        let cmd_drive = app.menu.handle_key(KeyCode::Enter, false);
+        app.execute_menu_command_headless(cmd_drive);
+
+        let rig = app.rig.as_mut().expect("driving rig");
+        rig.cam_mode = super::DriveCameraMode::Chase;
+        rig.finish_frame_recorded = false;
+        rig.recorder.reset();
+
+        // Simulate crossing Finish line at t = 120.0 s at a known pose.
+        let finish_pos = glam::Vec3::new(10.0, 20.0, 5.0);
+        rig.sim.state.cog_pos_phys = finish_pos;
+        rig.sim.state.car_origin_phys = finish_pos;
+        rig.sim.state.linear_vel_phys = glam::Vec3::new(0.0, -35.0, 0.0);
+        rig.recorder.record_step(
+            119.98,
+            &rig.sim.state,
+            &rbr_physics::CarInputs::default(),
+            1.0 / 60.0,
+        );
+
+        let result = rbr_gameplay::StageResult {
+            raw_time_s: 120.0,
+            penalties_s: 0.0,
+            total_time_s: 120.0,
+            split1_s: Some(40.0),
+            split2_s: Some(80.0),
+            false_start: false,
+            resets_count: 0,
+            impact_count: 0,
+            tyres_changed: 0,
+            max_speed_kmh: 126.0,
+            fidelity_mode: rbr_gameplay::FidelityMode::default(),
+            practice_tainted: false,
+            retired_reason: None,
+        };
+        rig.session.phase = super::StagePhase::StopControl {
+            result: result.clone(),
+            remaining_s: 15.0,
+        };
+
+        // 1. Entering StopControl captures the Finish pose immediately once.
+        let inputs = rbr_physics::CarInputs::default();
+        assert!(super::record_finish_frame_if_needed(rig, &inputs));
+        assert!(rig.finish_frame_recorded);
+
+        // 2. Simulate 200 m post-Finish coast-down to dead stop + transition to Finished:
+        //    record_finish_frame_if_needed MUST NOT overwrite or append a post-StopControl pose!
+        rig.sim.state.cog_pos_phys = glam::Vec3::new(10.0, -180.0, 5.0);
+        rig.sim.state.car_origin_phys = glam::Vec3::new(10.0, -180.0, 5.0);
+        rig.sim.state.linear_vel_phys = glam::Vec3::ZERO;
+        rig.session.phase = super::StagePhase::Finished(result.clone());
+        assert!(!super::record_finish_frame_if_needed(rig, &inputs));
+
+        let rec = rig.recorder.finish(result.raw_time_s, result.penalties_s);
+        let last = rec.frames.last().expect("recorded finish frame");
+        assert!(
+            (last.time_s - 120.0).abs() < 1e-4,
+            "RG2-3: final replay frame timestamp must be Finish time 120.0, got {}",
+            last.time_s
+        );
+        let last_pos = glam::Vec3::from_array(last.car_origin_phys);
+        assert!(
+            last_pos.distance(finish_pos) < 1e-3,
+            "RG2-3: final replay frame must retain Finish pose {:?}, not post-StopControl {:?}",
+            finish_pos,
+            last_pos
+        );
+
+        // 3. Sector jump must be blocked during untainted StopControl, and allowed once practice-tainted.
+        app.rig.as_mut().unwrap().session.phase = super::StagePhase::StopControl {
+            result: result.clone(),
+            remaining_s: 15.0,
+        };
+        assert!(
+            !app.trigger_sector_jump(rbr_gameplay::PracticeSector::Start),
+            "RG2-3: untainted StopControl must block trigger_sector_jump"
+        );
+        let mut tainted_res = result;
+        tainted_res.practice_tainted = true;
+        app.rig.as_mut().unwrap().session.phase = super::StagePhase::StopControl {
+            result: tainted_res,
+            remaining_s: 15.0,
+        };
+        assert!(
+            app.trigger_sector_jump(rbr_gameplay::PracticeSector::Start),
+            "RG2-3: practice-tainted StopControl should still permit practice sector jump"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
     }
 }

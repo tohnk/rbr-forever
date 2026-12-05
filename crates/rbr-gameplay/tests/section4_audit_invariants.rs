@@ -3483,6 +3483,7 @@ fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
     assert_eq!(retail_service_after_minutes(5, 7), None);
     assert_eq!(retail_service_after_minutes(6, 7), None);
     assert!((retail_ai_par_multiplier(1, 10, false) - 1.30).abs() < 1e-4);
+    assert!((retail_ai_par_multiplier(1, 20, false) - 1.30).abs() < 1e-4);
     assert!((retail_ai_par_multiplier(2, 10, false) - 1.11).abs() < 1e-4);
     assert!((retail_ai_par_multiplier(3, 10, false) - 1.00).abs() < 1e-4);
     assert!((retail_ai_par_multiplier(3, 10, true) - 1.09).abs() < 1e-4);
