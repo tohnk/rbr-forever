@@ -6,9 +6,11 @@
 //! - `control_: Control` (32 B)
 //! - `car_: Car` (608 B = 32 B header + 2×24 B `Motion` + 16 B `Engine` + 4×128 B `Suspension`)
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 
 use glam::{Quat, Vec3};
+use rbr_formats::ini::{IniSection, encode_ini_quoted};
 use rbr_physics::{CarInputs, TyrePunctureState, VehicleSim, VehicleState};
 
 use crate::stage_loop::{StagePhase, StageSession};
@@ -18,6 +20,222 @@ pub const NGP_TELEMETRY_PACKET_SIZE: usize = 664;
 
 /// Default NGP UDP telemetry target (`127.0.0.1:6776`, compatible with SimHub / Rallysimfans tools).
 pub const NGP_DEFAULT_UDP_ADDR: &str = "127.0.0.1:6776";
+/// Default UDP host string for `[TELEMETRY]`.
+pub const TELEMETRY_DEFAULT_UDP_HOST: &str = "127.0.0.1";
+/// Default UDP destination port for `[TELEMETRY]`.
+pub const TELEMETRY_DEFAULT_UDP_PORT: u16 = 6776;
+/// Default UDP stream rate in Hz (`[TELEMETRY]`).
+pub const TELEMETRY_DEFAULT_UDP_RATE_HZ: u16 = 60;
+/// Default disk recording rate in Hz (`[TELEMETRY]`).
+pub const TELEMETRY_DEFAULT_RECORD_RATE_HZ: u16 = 50;
+/// UI preset cycle for UDP send rate (Hz).
+pub const TELEMETRY_UDP_RATE_PRESETS: [u16; 5] = [20, 30, 50, 60, 100];
+/// UI preset cycle for disk telemetry recording rate (Hz).
+pub const TELEMETRY_RECORD_RATE_PRESETS: [u16; 4] = [20, 50, 60, 100];
+
+/// Persisted `[TELEMETRY]` configuration governing live NGP 7.5 UDP streaming and offline
+/// TSV / MoTeC i2 Pro `.ld`/`.ldx` disk recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryConfig {
+    pub udp_enabled: bool,
+    pub udp_host: String,
+    pub udp_port: u16,
+    pub udp_rate_hz: u16,
+    pub record_tsv: bool,
+    pub record_motec_ld: bool,
+    pub record_rate_hz: u16,
+    /// Optional custom export directory; `None` resolves to `<saves_dir>/telemetry/`.
+    pub output_dir: Option<PathBuf>,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            udp_enabled: false,
+            udp_host: TELEMETRY_DEFAULT_UDP_HOST.to_string(),
+            udp_port: TELEMETRY_DEFAULT_UDP_PORT,
+            udp_rate_hz: TELEMETRY_DEFAULT_UDP_RATE_HZ,
+            record_tsv: false,
+            record_motec_ld: false,
+            record_rate_hz: TELEMETRY_DEFAULT_RECORD_RATE_HZ,
+            output_dir: None,
+        }
+    }
+}
+
+impl TelemetryConfig {
+    /// Validates and clamps every field so untrusted INI or user input can never produce invalid
+    /// ports, zero/huge rates, malformed host strings, or NUL/newline-injected paths.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let trimmed_host = self.udp_host.trim();
+        let udp_host = if trimmed_host.eq_ignore_ascii_case("localhost") {
+            "localhost".to_string()
+        } else if !trimmed_host.is_empty()
+            && !trimmed_host
+                .chars()
+                .any(|c| c.is_whitespace() || c == '\0' || c == ';')
+            && trimmed_host.parse::<IpAddr>().is_ok()
+        {
+            trimmed_host.to_string()
+        } else {
+            TELEMETRY_DEFAULT_UDP_HOST.to_string()
+        };
+        let udp_port = if self.udp_port >= 1024 {
+            self.udp_port
+        } else {
+            TELEMETRY_DEFAULT_UDP_PORT
+        };
+        let udp_rate_hz = self.udp_rate_hz.clamp(1, 200);
+        let record_rate_hz = self.record_rate_hz.clamp(10, 100);
+        let output_dir = self.output_dir.as_ref().and_then(|p| {
+            let s = p.to_str()?;
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('\0')
+                || trimmed.contains('\r')
+                || trimmed.contains('\n')
+            {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        });
+        Self {
+            udp_enabled: self.udp_enabled,
+            udp_host,
+            udp_port,
+            udp_rate_hz,
+            record_tsv: self.record_tsv,
+            record_motec_ld: self.record_motec_ld,
+            record_rate_hz,
+            output_dir,
+        }
+    }
+
+    /// Returns `true` when at least one disk export format (`.tsv` or `.ld`/`.ldx`) is enabled.
+    #[must_use]
+    pub const fn any_disk_recording(&self) -> bool {
+        self.record_tsv || self.record_motec_ld
+    }
+
+    /// Resolves `(udp_host, udp_port)` into a concrete [`SocketAddr`] (mapping `"localhost"` to
+    /// `127.0.0.1`).
+    #[must_use]
+    pub fn resolved_udp_addr(&self) -> SocketAddr {
+        let s = self.sanitized();
+        let ip = if s.udp_host.eq_ignore_ascii_case("localhost") {
+            IpAddr::from([127, 0, 0, 1])
+        } else {
+            s.udp_host
+                .parse::<IpAddr>()
+                .unwrap_or_else(|_| IpAddr::from([127, 0, 0, 1]))
+        };
+        SocketAddr::new(ip, s.udp_port)
+    }
+
+    /// Resolves the telemetry disk output folder (`output_dir`, or `<saves_dir>/telemetry`).
+    #[must_use]
+    pub fn resolved_output_dir(&self, saves_dir: &Path) -> PathBuf {
+        self.sanitized()
+            .output_dir
+            .unwrap_or_else(|| saves_dir.join("telemetry"))
+    }
+
+    /// Cycles `udp_rate_hz` across [`TELEMETRY_UDP_RATE_PRESETS`].
+    pub fn cycle_udp_rate(&mut self, dir: i32) {
+        let cur = self.udp_rate_hz;
+        let idx = TELEMETRY_UDP_RATE_PRESETS
+            .iter()
+            .position(|&r| r == cur)
+            .unwrap_or(3) as i32;
+        let next = (idx + dir).rem_euclid(TELEMETRY_UDP_RATE_PRESETS.len() as i32) as usize;
+        self.udp_rate_hz = TELEMETRY_UDP_RATE_PRESETS[next];
+    }
+
+    /// Cycles `record_rate_hz` across [`TELEMETRY_RECORD_RATE_PRESETS`].
+    pub fn cycle_record_rate(&mut self, dir: i32) {
+        let cur = self.record_rate_hz;
+        let idx = TELEMETRY_RECORD_RATE_PRESETS
+            .iter()
+            .position(|&r| r == cur)
+            .unwrap_or(1) as i32;
+        let next = (idx + dir).rem_euclid(TELEMETRY_RECORD_RATE_PRESETS.len() as i32) as usize;
+        self.record_rate_hz = TELEMETRY_RECORD_RATE_PRESETS[next];
+    }
+
+    /// Parses a `[TELEMETRY]` section from `controls.ini`, falling back to safe defaults on
+    /// missing or malformed values.
+    #[must_use]
+    pub fn from_ini_section(sec: &IniSection) -> Self {
+        let mut cfg = Self::default();
+        if let Some(v) = parse_ini_bool(sec, "udp_enabled") {
+            cfg.udp_enabled = v;
+        }
+        if let Some(host) = sec.get_unescaped("udp_host") {
+            cfg.udp_host = host;
+        }
+        if let Some(port) = sec.get_unquoted("udp_port").and_then(|s| s.parse::<u16>().ok()) {
+            cfg.udp_port = port;
+        }
+        if let Some(rate) = sec
+            .get_unquoted("udp_rate_hz")
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            cfg.udp_rate_hz = rate;
+        }
+        if let Some(v) = parse_ini_bool(sec, "record_tsv") {
+            cfg.record_tsv = v;
+        }
+        if let Some(v) = parse_ini_bool(sec, "record_motec_ld") {
+            cfg.record_motec_ld = v;
+        }
+        if let Some(rate) = sec
+            .get_unquoted("record_rate_hz")
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            cfg.record_rate_hz = rate;
+        }
+        if let Some(dir) = sec.get_unescaped("output_dir") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                cfg.output_dir = Some(PathBuf::from(trimmed));
+            }
+        }
+        cfg.sanitized()
+    }
+
+    /// Formats the `[TELEMETRY]` section for atomic persistence in `controls.ini`.
+    #[must_use]
+    pub fn format_ini_section(&self) -> String {
+        let s = self.sanitized();
+        let dir_str = s
+            .output_dir
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .unwrap_or("");
+        format!(
+            "[TELEMETRY]\nudp_enabled = {}\nudp_host = {}\nudp_port = {}\nudp_rate_hz = {}\nrecord_tsv = {}\nrecord_motec_ld = {}\nrecord_rate_hz = {}\noutput_dir = {}\n",
+            u8::from(s.udp_enabled),
+            encode_ini_quoted(&s.udp_host),
+            s.udp_port,
+            s.udp_rate_hz,
+            u8::from(s.record_tsv),
+            u8::from(s.record_motec_ld),
+            s.record_rate_hz,
+            encode_ini_quoted(dir_str),
+        )
+    }
+}
+
+fn parse_ini_bool(sec: &IniSection, key: &str) -> Option<bool> {
+    let raw = sec.get_unquoted(key)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
 
 /// Exact `NGP.dll` conversion constants (`NGP!0x101608f0`, `0x101608f8`, consumed by `0x100ccf70`).
 const NGP_RAD_TO_DEG: f32 = 57.295_778;
@@ -379,20 +597,78 @@ impl NgpTelemetryPacket {
 pub struct UdpTelemetryBroadcaster {
     socket: UdpSocket,
     target: SocketAddr,
+    rate_hz: u16,
+    accum_s: f32,
+    dt_since_last_send: f32,
+    has_sent_once: bool,
+    packets_sent: u64,
+    last_error: Option<String>,
     prev_world_vel: Option<Vec3>,
     prev_world_ang_vel: Option<Vec3>,
 }
 
 impl UdpTelemetryBroadcaster {
-    pub fn bind(target: SocketAddr) -> std::io::Result<Self> {
-        let socket = UdpSocket::bind("0.0.0.0:0")?;
+    fn bind_socket_for(target: SocketAddr) -> std::io::Result<UdpSocket> {
+        let bind_addr = if target.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(bind_addr)?;
         socket.set_nonblocking(true)?;
+        Ok(socket)
+    }
+
+    pub fn bind(target: SocketAddr) -> std::io::Result<Self> {
+        Self::bind_with_rate(target, TELEMETRY_DEFAULT_UDP_RATE_HZ)
+    }
+
+    pub fn bind_with_rate(target: SocketAddr, rate_hz: u16) -> std::io::Result<Self> {
+        let socket = Self::bind_socket_for(target)?;
         Ok(Self {
             socket,
             target,
+            rate_hz: rate_hz.clamp(1, 200),
+            accum_s: 0.0,
+            dt_since_last_send: 0.0,
+            has_sent_once: false,
+            packets_sent: 0,
+            last_error: None,
             prev_world_vel: None,
             prev_world_ang_vel: None,
         })
+    }
+
+    /// Creates a broadcaster from [`TelemetryConfig`] when `udp_enabled` is `true`, or returns
+    /// `Ok(None)` when UDP streaming is disabled.
+    pub fn from_config(cfg: &TelemetryConfig) -> std::io::Result<Option<Self>> {
+        let clean = cfg.sanitized();
+        if !clean.udp_enabled {
+            return Ok(None);
+        }
+        Self::bind_with_rate(clean.resolved_udp_addr(), clean.udp_rate_hz).map(Some)
+    }
+
+    /// Updates target address and/or send rate live.
+    ///
+    /// - Returns `Ok(false)` without touching the socket or finite-difference motion baseline when
+    ///   `(target, rate_hz)` is unchanged.
+    /// - Reuses the existing ephemeral socket in place unless the IPv4/IPv6 address family changed.
+    pub fn reconfigure(&mut self, target: SocketAddr, rate_hz: u16) -> std::io::Result<bool> {
+        let clamped_rate = rate_hz.clamp(1, 200);
+        if self.target == target && self.rate_hz == clamped_rate {
+            return Ok(false);
+        }
+        if self.target.is_ipv4() != target.is_ipv4() {
+            self.socket = Self::bind_socket_for(target)?;
+        }
+        self.target = target;
+        self.rate_hz = clamped_rate;
+        self.accum_s = 0.0;
+        self.dt_since_last_send = 0.0;
+        self.has_sent_once = false;
+        self.last_error = None;
+        Ok(true)
     }
 
     /// Clears the finite-difference motion baseline across stage restarts and Call-for-Help /
@@ -400,8 +676,32 @@ impl UdpTelemetryBroadcaster {
     pub fn reset(&mut self) {
         self.prev_world_vel = None;
         self.prev_world_ang_vel = None;
+        self.accum_s = 0.0;
+        self.dt_since_last_send = 0.0;
+        self.has_sent_once = false;
     }
 
+    #[must_use]
+    pub const fn target(&self) -> SocketAddr {
+        self.target
+    }
+
+    #[must_use]
+    pub const fn rate_hz(&self) -> u16 {
+        self.rate_hz
+    }
+
+    #[must_use]
+    pub const fn packets_sent(&self) -> u64 {
+        self.packets_sent
+    }
+
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Sends one packet immediately using caller-supplied `dt` for finite-difference acceleration.
     pub fn send_live(
         &mut self,
         session: &StageSession,
@@ -426,7 +726,54 @@ impl UdpTelemetryBroadcaster {
             .is_finite()
             .then_some(vehicle.angular_vel_phys);
         let bytes = pkt.encode_le();
-        let _ = self.socket.send_to(&bytes, self.target);
+        match self.socket.send_to(&bytes, self.target) {
+            Ok(_) => {
+                self.packets_sent = self.packets_sent.saturating_add(1);
+                self.last_error = None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => {
+                self.last_error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Rate-paced live UDP emit honoring [`Self::rate_hz`]. Uses actual elapsed `dt_since_last_send`
+    /// for finite-difference acceleration so accelerations remain physically accurate at any rate.
+    /// Emits immediately on the first call after bind/reconfigure/reset.
+    pub fn send_live_paced(
+        &mut self,
+        session: &StageSession,
+        vehicle: &VehicleState,
+        inputs: &CarInputs,
+        dt: f32,
+    ) -> bool {
+        let step_dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        self.accum_s += step_dt;
+        self.dt_since_last_send += step_dt;
+        let interval = 1.0 / f32::from(self.rate_hz.clamp(1, 200));
+        if !self.has_sent_once || self.accum_s + 1e-6 >= interval {
+            let eff_dt = if self.has_sent_once {
+                self.dt_since_last_send
+            } else {
+                step_dt.max(1e-3)
+            };
+            self.send_live(session, vehicle, inputs, eff_dt);
+            if self.has_sent_once {
+                self.accum_s = (self.accum_s - interval).clamp(0.0, interval);
+            } else {
+                self.accum_s = 0.0;
+                self.has_sent_once = true;
+            }
+            self.dt_since_last_send = 0.0;
+            true
+        } else {
+            false
+        }
     }
 }
 
