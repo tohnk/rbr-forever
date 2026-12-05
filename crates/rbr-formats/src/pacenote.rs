@@ -658,7 +658,7 @@ impl PaceNoteCatalog {
 /// Quantizes a straight distance in meters to the nearest standard rally voice clip (`30..500`).
 #[must_use]
 pub fn quantize_callout_distance(meters: f32) -> Option<u32> {
-    if meters < 35.0 {
+    if !meters.is_finite() || meters < 35.0 {
         return None;
     }
     let buckets: &[u32] = &[40, 50, 60, 70, 80, 100, 120, 150, 200, 250, 300, 400, 500];
@@ -1041,10 +1041,19 @@ fn parse_package_ini(
             continue;
         };
         let rest = strip_ini_comment(rest);
-        let Some(id_raw) = sec.get_unquoted("id") else {
-            continue;
-        };
-        let Ok(id) = strip_ini_comment(id_raw).parse::<u32>() else {
+        let id = if let Some(id_raw) = sec.get_unquoted("id") {
+            let Ok(parsed) = strip_ini_comment(id_raw).parse::<u32>() else {
+                continue;
+            };
+            parsed
+        } else if category != PaceNoteCategory::Other {
+            // Legacy `"Rbr"` / `"Rbr-Enhanced"` package INIs (`packages/corners/Rbr.ini`, etc.)
+            // omit `id=` and identify stock notes by legacy section name (`HAIRPINLEFT`, `90_LEFT`, ...).
+            let Some(legacy_id) = legacy_standard_name_to_id(rest) else {
+                continue;
+            };
+            legacy_id
+        } else {
             continue;
         };
         if matches!(id, 13 | 21 | 23 | 24) || (0x0fea..=0x0fff).contains(&id) {
@@ -1440,5 +1449,45 @@ mod tests {
                 .is_none()
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn audit_m9_legacy_idless_rbr_style_loads_all_14_corners_and_skips_modifiers() {
+        // Synthetic test: `id`-less legacy corner section loads via `legacy_standard_name_to_id`,
+        // while `PaceNoteCategory::Other` (modifiers) without `id=` is still ignored.
+        let ini = b"[PACENOTE::HAIRPINLEFT]\nSnd0 = hairpin_left\n[PACENOTE::90_RIGHT]\nSnd0 = ninety_right\n";
+        let mut defs = HashMap::new();
+        let strings = HashMap::new();
+        parse_package_ini(ini, PaceNoteCategory::Corners, true, &strings, &mut defs);
+        assert!(defs.contains_key(&0), "HAIRPINLEFT -> id 0");
+        assert!(defs.contains_key(&10), "90_RIGHT -> id 10");
+
+        let mut mod_defs = HashMap::new();
+        parse_package_ini(ini, PaceNoteCategory::Other, true, &strings, &mut mod_defs);
+        assert!(mod_defs.is_empty(), "Other/modifier category without id= must remain skipped");
+
+        // Audit L6: Non-finite callout distances must return None instead of Some(40).
+        assert_eq!(quantize_callout_distance(f32::NAN), None);
+        assert_eq!(quantize_callout_distance(f32::INFINITY), None);
+        assert_eq!(quantize_callout_distance(f32::NEG_INFINITY), None);
+
+        // Real shipped RSF `"Rbr"` and `"Rbr-Enhanced"` styles when `out/rbr_game` is present.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("Plugins/PaceNote/config/pacenotes/packages/corners/Rbr.ini").is_file() {
+            for style in ["Rbr", "Rbr-Enhanced"] {
+                let cat = PaceNoteCatalog::load_with_options(&root, None, Some(style));
+                for id in [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 25, 26] {
+                    let def = cat.defs.get(&id).unwrap_or_else(|| {
+                        panic!("style {style} missing legacy corner id {id}")
+                    });
+                    assert!(
+                        !def.label.eq_ignore_ascii_case("SIX LEFT")
+                            && !def.label.eq_ignore_ascii_case("SIX RIGHT"),
+                        "style {style} id {id} should use Rbr descriptive label, got {}",
+                        def.label
+                    );
+                }
+            }
+        }
     }
 }

@@ -525,12 +525,6 @@ fn blit_sprite_into_cell(
     let cell_x = (cell_idx % ICON_GRID) * ICON_CELL_SIZE;
     let cell_y = (cell_idx / ICON_GRID) * ICON_CELL_SIZE;
 
-    // Clear target cell to transparent black before blitting shipped artwork.
-    for dy in 0..ICON_CELL_SIZE {
-        let row_start = (((cell_y + dy) * ICON_ATLAS_SIZE + cell_x) * 4) as usize;
-        dst_atlas[row_start..row_start + (ICON_CELL_SIZE * 4) as usize].fill(0);
-    }
-
     let inner_pad = 10.0f32;
     let max_span = ICON_CELL_SIZE as f32 - 2.0 * inner_pad;
     let scale = (max_span / sw).min(max_span / sh);
@@ -539,6 +533,9 @@ fn blit_sprite_into_cell(
     let off_x = (ICON_CELL_SIZE as f32 - draw_w) * 0.5;
     let off_y = (ICON_CELL_SIZE as f32 - draw_h) * 0.5;
 
+    // Blit into a temporary cell first so a blank/corrupt sprite never wipes out the pre-populated
+    // procedural SDF fallback cell.
+    let mut cell_buf = vec![0u8; (ICON_CELL_SIZE * ICON_CELL_SIZE * 4) as usize];
     let mut non_empty = 0usize;
     for dy in 0..ICON_CELL_SIZE {
         let fy = (dy as f32 + 0.5 - off_y) / draw_h;
@@ -556,12 +553,23 @@ fn blit_sprite_into_cell(
             if px[3] > 24 {
                 non_empty += 1;
             }
-            let dst_o = (((cell_y + dy) * ICON_ATLAS_SIZE + (cell_x + dx)) * 4) as usize;
-            dst_atlas[dst_o..dst_o + 4].copy_from_slice(&px);
+            let tmp_o = ((dy * ICON_CELL_SIZE + dx) * 4) as usize;
+            cell_buf[tmp_o..tmp_o + 4].copy_from_slice(&px);
         }
     }
 
-    non_empty >= 16
+    if non_empty < 16 {
+        return false;
+    }
+
+    for dy in 0..ICON_CELL_SIZE {
+        let src_start = (dy * ICON_CELL_SIZE * 4) as usize;
+        let dst_start = (((cell_y + dy) * ICON_ATLAS_SIZE + cell_x) * 4) as usize;
+        let row_bytes = (ICON_CELL_SIZE * 4) as usize;
+        dst_atlas[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&cell_buf[src_start..src_start + row_bytes]);
+    }
+    true
 }
 
 fn sample_bilinear_rgba(rgba: &[u8], w: u32, h: u32, u: f32, v: f32) -> [u8; 4] {
@@ -872,5 +880,32 @@ fn eval_procedural_icon_sample(icon: HudPacenoteIcon, p: [f32; 2]) -> [f32; 4] {
                 [0.0, 0.0, 0.0, 0.0]
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_l9_blank_sprite_preserves_procedural_fallback_cell() {
+        let mut atlas = HudIconAtlas::load(None);
+        let before = atlas.rgba.clone();
+        let blank_src = vec![0u8; 64 * 64 * 4];
+        let spr = GenericBnkSprite {
+            tex_id: 0,
+            u0: 0.0,
+            u1: 1.0,
+            v0: 0.0,
+            v2: 1.0,
+        };
+        assert!(
+            !blit_sprite_into_cell(&blank_src, 64, 64, spr, &mut atlas.rgba, 0),
+            "transparent blank sprite must fail coverage threshold"
+        );
+        assert_eq!(
+            atlas.rgba, before,
+            "failed blit must leave pre-populated procedural fallback pixels intact"
+        );
     }
 }

@@ -1247,20 +1247,21 @@ impl DlsFile {
                 detail: "overflowing trigger range".to_string(),
             })?;
         if trig_end > original_bytes.len()
-            || sec0_off >= trig_off
+            || trig_off < 56
+            || table_need > trig_off
             || dl_set_off + 68 > trig_off
         {
             return Err(FormatError::InvalidData {
                 context: "dls.patch",
                 detail: format!(
-                    "unexpected trigger slice {trig_off}..{trig_end} (sec0={sec0_off}, dl_set={dl_set_off})"
+                    "unexpected trigger slice {trig_off}..{trig_end} (sec0={sec0_off}, table_need={table_need}, dl_set={dl_set_off})"
                 ),
             });
         }
-        for &sec in &section_offsets {
-            if sec >= 0 {
+        for (idx, &sec) in section_offsets.iter().enumerate() {
+            if idx != 0 && sec >= 0 {
                 let s = sec as usize;
-                if s > trig_off && s < trig_end {
+                if s >= trig_off && s < trig_end {
                     return Err(FormatError::InvalidData {
                         context: "dls.patch",
                         detail: format!("section offset {s} overlaps trigger table {trig_off}..{trig_end}"),
@@ -1269,11 +1270,29 @@ impl DlsFile {
             }
         }
         for &soff in &set_offs {
-            if soff > trig_off && soff < trig_end {
+            if soff < trig_end && soff + 68 > trig_off {
                 return Err(FormatError::InvalidData {
                     context: "dls.patch",
-                    detail: format!("animation set offset {soff} overlaps trigger table {trig_off}..{trig_end}"),
+                    detail: format!("animation set header {soff}..{} overlaps trigger table {trig_off}..{trig_end}", soff + 68),
                 });
+            }
+        }
+        for (i, hdr) in set_hdrs.iter().enumerate() {
+            for (k, &val) in hdr.iter().enumerate().skip(9) {
+                if i == dl_idx && k == 14 {
+                    continue;
+                }
+                let non_empty = if k == 16 { val > 0 } else { hdr[k - 8] > 0 };
+                let vu = val as usize;
+                if (vu > trig_off && vu < trig_end) || (old_bytes > 0 && non_empty && vu == trig_off)
+                {
+                    return Err(FormatError::InvalidData {
+                        context: "dls.patch",
+                        detail: format!(
+                            "animation set {i} subtable hdr[{k}]={vu} overlaps trigger table {trig_off}..{trig_end}"
+                        ),
+                    });
+                }
             }
         }
 
@@ -1376,12 +1395,11 @@ impl DlsFile {
         // 2. Shift Section 0 animation set directory entries and each set's `hdr[9..=16]`.
         let mut new_set_offs = Vec::with_capacity(set_count);
         for (i, &old_set_off) in set_offs.iter().enumerate() {
-            let shifted_set_off =
-                if old_set_off > trig_end || (i > dl_idx && old_set_off == trig_end) {
-                    shift_u32(old_set_off as u32)? as usize
-                } else {
-                    old_set_off
-                };
+            let shifted_set_off = if old_set_off >= trig_end {
+                shift_u32(old_set_off as u32)? as usize
+            } else {
+                old_set_off
+            };
             let dir_pos = sec0_off + 4 + i * 8;
             out[dir_pos..dir_pos + 4].copy_from_slice(&(shifted_set_off as u32).to_le_bytes());
             new_set_offs.push(shifted_set_off);
@@ -1396,9 +1414,9 @@ impl DlsFile {
                         continue;
                     }
                     let vu = val as usize;
-                    let should_shift = vu > trig_end
-                        || (vu == trig_end
-                            && (old_bytes > 0 || k == 16 || (k == 15 && old_hdr[7] > 0)));
+                    let non_empty = if k == 16 { val > 0 } else { old_hdr[k - 8] > 0 };
+                    let should_shift =
+                        vu > trig_end || (vu == trig_end && (old_bytes > 0 || non_empty));
                     if should_shift {
                         let updated = shift_u32(val)?;
                         let wpos = new_set_off + k * 4;
@@ -1408,8 +1426,9 @@ impl DlsFile {
             } else {
                 for (k, &val) in old_hdr.iter().enumerate().skip(9) {
                     let vu = val as usize;
-                    let should_shift =
-                        vu > trig_end || (vu == trig_end && (old_bytes > 0 || i > dl_idx));
+                    let non_empty = if k == 16 { val > 0 } else { old_hdr[k - 8] > 0 };
+                    let should_shift = vu > trig_end
+                        || (vu == trig_end && (old_bytes > 0 || i > dl_idx || non_empty));
                     if should_shift {
                         let updated = shift_u32(val)?;
                         let wpos = new_set_off + k * 4;
@@ -1657,5 +1676,121 @@ mod tests {
             assert_eq!(restored_parsed.stage_markers(), parsed.stage_markers());
             assert_eq!(restored_parsed.named_nodes, parsed.named_nodes);
         }
+    }
+
+    #[test]
+    fn audit_h6_dls_patch_rejects_overlaps_and_shifts_multi_set_and_empty_trigger_tables() {
+        // Build a synthetic minimal valid `.dls` with 2 animation sets:
+        // Set 0 = "Other" placed AFTER Driveline's trigger table (`old_set_off == trig_end`),
+        // Set 1 = "Driveline" placed before triggers (`dl_idx = 1 > 0`).
+        let build_dls = |sec0_off: usize,
+                         dl_set_off: usize,
+                         other_set_off: usize,
+                         trig_off: usize,
+                         trig_cnt: u32,
+                         dl_anim_cnt: u32,
+                         dl_anim_off: usize,
+                         str_pool_off: usize,
+                         total_len: usize|
+         -> Vec<u8> {
+            let mut b = vec![0u8; total_len];
+            b[0..8].copy_from_slice(DLS_MAGIC);
+            b[8..12].copy_from_slice(&18u32.to_le_bytes());
+            b[12..16].copy_from_slice(&0u32.to_le_bytes());
+            for s in 0..10 {
+                let v: i32 = match s {
+                    0 => sec0_off as i32,
+                    7 => str_pool_off as i32,
+                    _ => -1,
+                };
+                b[16 + s * 4..20 + s * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            // String pool: u32 byte length (16) followed by `0 = "Other\0", 6 = "Driveline\0"`.
+            b[str_pool_off..str_pool_off + 4].copy_from_slice(&16u32.to_le_bytes());
+            b[str_pool_off + 4..str_pool_off + 10].copy_from_slice(b"Other\0");
+            b[str_pool_off + 10..str_pool_off + 20].copy_from_slice(b"Driveline\0");
+            // Section 0 directory: 2 sets (set 0 = Other, set 1 = Driveline)
+            b[sec0_off..sec0_off + 4].copy_from_slice(&2u32.to_le_bytes());
+            b[sec0_off + 4..sec0_off + 8].copy_from_slice(&(other_set_off as u32).to_le_bytes());
+            b[sec0_off + 12..sec0_off + 16].copy_from_slice(&(dl_set_off as u32).to_le_bytes());
+            // Other header (68 bytes): name_off = 0
+            b[other_set_off..other_set_off + 4].copy_from_slice(&0u32.to_le_bytes());
+            // Driveline header (68 bytes): name_off = 6, hdr[1]=dl_anim_cnt, hdr[6]=trig_cnt, hdr[9]=dl_anim_off, hdr[14]=trig_off
+            b[dl_set_off..dl_set_off + 4].copy_from_slice(&6u32.to_le_bytes());
+            b[dl_set_off + 4..dl_set_off + 8].copy_from_slice(&dl_anim_cnt.to_le_bytes());
+            b[dl_set_off + 24..dl_set_off + 28].copy_from_slice(&trig_cnt.to_le_bytes());
+            b[dl_set_off + 36..dl_set_off + 40].copy_from_slice(&(dl_anim_off as u32).to_le_bytes());
+            b[dl_set_off + 56..dl_set_off + 60].copy_from_slice(&(trig_off as u32).to_le_bytes());
+            if dl_anim_cnt > 0 {
+                // Sentinel anim_id (target_id=77, kind=3)
+                b[dl_anim_off..dl_anim_off + 4].copy_from_slice(&77u32.to_le_bytes());
+                b[dl_anim_off + 4..dl_anim_off + 8].copy_from_slice(&3u32.to_le_bytes());
+            }
+            for i in 0..trig_cnt as usize {
+                let o = trig_off + i * 12;
+                let e = DlsTriggerEntry::from_callout_note(
+                    DlsCalloutNote { note_id: 4, flags: 0, distance_m: 100.0 + i as f32 * 50.0 },
+                    Some(4),
+                );
+                b[o..o + 4].copy_from_slice(&e.field0.to_le_bytes());
+                b[o + 4..o + 8].copy_from_slice(&e.field1.to_le_bytes());
+                b[o + 8..o + 12].copy_from_slice(&e.field2.to_le_bytes());
+            }
+            b
+        };
+
+        // 1. Set 0 ("Other") sits right at `trig_end` while `dl_idx = 1`: grow & shrink must shift Set 0 cleanly.
+        let valid_multi = build_dls(64, 96, 188, 164, 2, 0, 164, 256, 280);
+        let p0 = DlsFile::parse(&valid_multi).expect("parse multi-set");
+        assert_eq!(p0.callout_notes().len(), 2);
+        let grown = DlsFile::patch_pacenote_triggers(
+            &valid_multi,
+            &[
+                DlsCalloutNote { note_id: 1, flags: 0, distance_m: 50.0 },
+                DlsCalloutNote { note_id: 2, flags: 0, distance_m: 100.0 },
+                DlsCalloutNote { note_id: 3, flags: 0, distance_m: 150.0 },
+                DlsCalloutNote { note_id: 4, flags: 0, distance_m: 200.0 },
+            ],
+            Some,
+        )
+        .expect("grow multi-set");
+        let pg = DlsFile::parse(&grown).expect("reparse grown multi-set");
+        assert_eq!(pg.callout_notes().len(), 4);
+        assert_eq!(pg.animation_sets[0].name, "Other");
+        let shrunk = DlsFile::patch_pacenote_triggers(&grown, &[], Some).expect("shrink multi-set");
+        let ps = DlsFile::parse(&shrunk).expect("reparse shrunk multi-set");
+        assert_eq!(ps.callout_notes().len(), 0);
+        assert_eq!(ps.animation_sets[0].name, "Other");
+
+        // 2. Empty trigger table (`old_bytes == 0`) with non-empty `anim_ids` (`hdr[9]`) at `trig_end`:
+        //    inserting triggers must shift `hdr[9]` so `anim_ids` stay intact.
+        let empty_trig = build_dls(64, 96, 176, 164, 0, 1, 164, 248, 272);
+        let pe0 = DlsFile::parse(&empty_trig).expect("parse empty-trig dls");
+        assert_eq!(pe0.animation_sets[1].anim_ids, vec![DlsAnimId { target_id: 77, kind: 3 }]);
+        let inserted = DlsFile::patch_pacenote_triggers(
+            &empty_trig,
+            &[DlsCalloutNote { note_id: 5, flags: 0, distance_m: 120.0 }],
+            Some,
+        )
+        .expect("insert into empty trigger table");
+        let pe1 = DlsFile::parse(&inserted).expect("reparse inserted dls");
+        assert_eq!(pe1.callout_notes().len(), 1);
+        assert_eq!(pe1.animation_sets[1].anim_ids, vec![DlsAnimId { target_id: 77, kind: 3 }]);
+
+        // 3. Malformed layouts: `sec0_off < trig_off < table_need` or overlapping set header -> Err (no panic).
+        let mut bad_dir = valid_multi.clone();
+        // Move `sec0_off` to 156 (`table_need = 156 + 4 + 16 = 176 > trig_off = 164`).
+        bad_dir[16..20].copy_from_slice(&156i32.to_le_bytes());
+        bad_dir[156..160].copy_from_slice(&2u32.to_le_bytes());
+        bad_dir[160..164].copy_from_slice(&188u32.to_le_bytes());
+        bad_dir[168..172].copy_from_slice(&96u32.to_le_bytes());
+        assert!(DlsFile::patch_pacenote_triggers(&bad_dir, &[], Some).is_err());
+
+        let mut bad_overlap = valid_multi.clone();
+        // Place Set 0 header at `trig_off == 164` (overlapping 164..188) and at `140` (`140+68=208 > 164`).
+        bad_overlap[68..72].copy_from_slice(&164u32.to_le_bytes());
+        assert!(DlsFile::patch_pacenote_triggers(&bad_overlap, &[], Some).is_err());
+        bad_overlap[68..72].copy_from_slice(&140u32.to_le_bytes());
+        assert!(DlsFile::patch_pacenote_triggers(&bad_overlap, &[], Some).is_err());
     }
 }

@@ -1473,6 +1473,22 @@ pub fn validate_ngp_setup_bounds(
             resets += 1;
         }
     };
+    // Steering lock & anti-roll bars (`NGP.dll!0x1003f640 -> 0x10006610`).
+    check(
+        &mut setup.max_steering_lock,
+        ranges.max_steering_lock.min,
+        ranges.max_steering_lock.max,
+    );
+    check(
+        &mut setup.front_roll_bar_stiffness,
+        ranges.front_roll_bar.min,
+        ranges.front_roll_bar.max,
+    );
+    check(
+        &mut setup.rear_roll_bar_stiffness,
+        ranges.rear_roll_bar.min,
+        ranges.rear_roll_bar.max,
+    );
     check(
         &mut setup.center_diff_max_torque,
         ranges.center_diff_torque.min,
@@ -1609,8 +1625,8 @@ pub fn validate_ngp_setup_bounds(
         check(v, rear_hs_damp.min, rear_hs_damp.max);
     }
 
-    // Per-corner SpringDamper & tyre pressure bounds (`NGP.dll!0x100599d0–0x10059bc0`,
-    // `NGP.dll!0x1005ab90 -> 0x10006610`).
+    // Per-corner SpringDamper, strut geometry & tyre pressure bounds (`NGP.dll!0x100599d0–0x10059bc0`,
+    // `NGP.dll!0x1005e730 -> 0x10006610`, `NGP.dll!0x1005ab90 -> 0x10006610`).
     for i in 0..4 {
         let cr = &ranges.corners[i];
         let c = &mut setup.corners[i];
@@ -1622,6 +1638,9 @@ pub fn validate_ngp_setup_bounds(
         check(&mut c.damping_rebound, cr.damping_rebound.min, cr.damping_rebound.max);
         check(&mut c.damping_bump_high_speed, cr.damping_bump_high_speed.min, cr.damping_bump_high_speed.max);
         check(&mut c.bump_high_speed_break, cr.bump_high_speed_break.min, cr.bump_high_speed_break.max);
+        check(&mut c.strut_platform_height, cr.strut_platform_height.min, cr.strut_platform_height.max);
+        check(&mut c.wheel_axis_inclination, cr.wheel_axis_inclination.min, cr.wheel_axis_inclination.max);
+        check(&mut c.steering_rod_length, cr.steering_rod_length.min, cr.steering_rod_length.max);
         check(&mut c.tyre_pressure_pa, cr.tyre_pressure.min, cr.tyre_pressure.max);
     }
 
@@ -1754,5 +1773,40 @@ mod tests {
         assert_eq!(setup.center_diff_throttle[0], 0.5);
         assert_eq!(setup.center_diff_throttle[5], 0.0);
         assert_eq!(setup.rear_diff_throttle[0], 0.0);
+
+        // M1: All 6 steering/ARB/strut geometry parameters (`NGP.dll!0x1003f640` / `0x1005e730`)
+        // must be clamped against car-specific `CarSetupRanges`.
+        let mut geom = CarSetupDoc {
+            max_steering_lock: 2.0,
+            front_roll_bar_stiffness: 999_999.0,
+            rear_roll_bar_stiffness: -500.0,
+            ..CarSetupDoc::default()
+        };
+        geom.corners[0].strut_platform_height = 0.50;
+        geom.corners[1].wheel_axis_inclination = 0.50;
+        geom.corners[2].steering_rod_length = 0.99;
+        let geom_resets = validate_ngp_setup_bounds(
+            &mut geom,
+            &ranges,
+            NgpDiffTopology::Active,
+            NgpDiffTopology::Active,
+            NgpDiffTopology::Active,
+        );
+        assert!(geom_resets >= 6);
+        assert_eq!(geom.max_steering_lock, ranges.max_steering_lock.max);
+        assert_eq!(geom.front_roll_bar_stiffness, ranges.front_roll_bar.max);
+        assert_eq!(geom.rear_roll_bar_stiffness, ranges.rear_roll_bar.min);
+        assert_eq!(
+            geom.corners[0].strut_platform_height,
+            ranges.corners[0].strut_platform_height.max
+        );
+        assert_eq!(
+            geom.corners[1].wheel_axis_inclination,
+            ranges.corners[1].wheel_axis_inclination.max
+        );
+        assert_eq!(
+            geom.corners[2].steering_rod_length,
+            ranges.corners[2].steering_rod_length.max
+        );
     }
 }

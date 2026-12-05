@@ -106,14 +106,15 @@ pub struct ServiceRepairItem {
     pub selected: bool,
 }
 
-/// Active timed Service Park session between rally legs (`RBR!0x005b0dc0`, `0x0058d790`).
+/// Active timed Service Park session between rally legs (`RBR!0x005b0dc0`, `NGP!0x100f3f44`, `0x0058d790`).
 #[derive(Debug, Clone)]
 pub struct ServiceParkSession {
     pub rally_name: String,
     pub completed_stage_index: usize,
     pub allowed_minutes: u32,
     pub skill_tier: usize,
-    pub damage_level: usize,
+    /// Team mechanic crew size (`1..=6`; larger crews repair strictly faster per `RBR!0x005b0dc0` + `NGP!0x100f3f44`).
+    pub mechanic_count: usize,
     pub items: Vec<ServiceRepairItem>,
 }
 
@@ -127,8 +128,9 @@ impl ServiceParkSession {
         damage: &VehicleDamageState,
         allowed_minutes: u32,
         skill_tier: usize,
-        damage_level: usize,
+        mechanic_count: usize,
     ) -> Self {
+        let mechanic_count = mechanic_count.clamp(1, rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len());
         let mut items = Vec::new();
         let mut covered_channels = Vec::new();
         if let Some(t) = tree {
@@ -141,7 +143,7 @@ impl ServiceParkSession {
                 }
                 let d = damage.channel_damage_01(ch);
                 if d > 0.01 {
-                    let time_s = part.scaled_repair_time_s(d, skill_tier, damage_level);
+                    let time_s = part.scaled_repair_time_s(d, skill_tier, mechanic_count);
                     covered_channels.push(ch);
                     items.push(ServiceRepairItem {
                         part_name: part.name.clone(),
@@ -198,15 +200,17 @@ impl ServiceParkSession {
             if d > 0.01 {
                 let skill_mul = rbr_formats::season::REPAIR_SKILL_MULTIPLIERS
                     [skill_tier.min(rbr_formats::season::REPAIR_SKILL_MULTIPLIERS.len() - 1)];
-                let dmg_mul = rbr_formats::season::REPAIR_DAMAGE_MULTIPLIERS
-                    [damage_level.min(rbr_formats::season::REPAIR_DAMAGE_MULTIPLIERS.len() - 1)];
+                let crew_idx = mechanic_count
+                    .saturating_sub(1)
+                    .min(rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
+                let crew_mul = rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
                 covered_channels.push(ch);
                 items.push(ServiceRepairItem {
                     part_name: name.to_string(),
                     physics_id: pid,
                     importance: imp,
                     damage_01: d,
-                    repair_time_s: (base_s * (0.35 + 0.65 * d) * skill_mul * dmg_mul).max(20.0),
+                    repair_time_s: base_s * skill_mul * crew_mul,
                     selected: true,
                 });
             }
@@ -221,7 +225,7 @@ impl ServiceParkSession {
             completed_stage_index,
             allowed_minutes,
             skill_tier,
-            damage_level,
+            mechanic_count,
             items,
         }
     }
@@ -293,6 +297,10 @@ pub struct RallyCampaign {
     pub active_service_park: Option<ServiceParkSession>,
     pub rally_finished: bool,
     pub player_name: String,
+    /// Team mechanic skill tier (`0..=4`: Inexperienced..Expert, `RBR!0x005b0dc0`).
+    pub mechanic_skill_tier: usize,
+    /// Team mechanic crew size (`1..=6`, `RBR!0x005b0dc0` + `NGP!0x100f3f44`).
+    pub mechanic_count: usize,
     /// AI stage incident & retirement bulletins generated after the most recent stage (`RBR!0x00591c80`).
     pub last_stage_bulletins: Vec<AiStageBulletin>,
     ai_roster: AiDriverRoster,
@@ -411,6 +419,8 @@ impl RallyCampaign {
             active_service_park: None,
             rally_finished: false,
             player_name: player_name.to_string(),
+            mechanic_skill_tier: (usize::from(season_tier) + 1).min(4),
+            mechanic_count: (usize::from(season_tier) + 2).clamp(1, 6),
             last_stage_bulletins: Vec::new(),
             ai_roster,
         }
@@ -597,8 +607,8 @@ impl RallyCampaign {
                 repair_tree,
                 &self.persistent_damage,
                 service_mins,
-                2,
-                2,
+                self.mechanic_skill_tier,
+                self.mechanic_count,
             ));
         } else {
             self.advance_stage();
@@ -922,8 +932,23 @@ mod tests {
             None,
             &dmg,
             1, // tiny 1-minute service window to force overtime penalty
-            0, // slowest mechanic tier
-            0, // highest repair time scale
+            0, // slowest mechanic tier (Inexperienced, 1.80x)
+            1, // single mechanic crew (0.525x -> highest repair time)
+        );
+        let sp_full_crew = ServiceParkSession::from_damage(
+            "England".to_string(),
+            1,
+            None,
+            &dmg,
+            1,
+            0,
+            6, // full 6-mechanic crew (0.075x -> 7x faster than 1 mechanic)
+        );
+        assert!(
+            sp_full_crew.selected_repair_time_s() < sp.selected_repair_time_s() * 0.2,
+            "6 mechanics must repair ~7x faster than 1 mechanic: {} vs {}",
+            sp_full_crew.selected_repair_time_s(),
+            sp.selected_repair_time_s()
         );
         assert!(sp.items.len() >= 4);
         assert!(sp.selected_repair_time_s() > 60.0);

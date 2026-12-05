@@ -1510,8 +1510,8 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         audio_label: "FMOD".to_string(),
         dash_mode: mode,
         warnings: HudWarnings {
-            headlights: true,
-            turbo: true,
+            coolant: rbr_render::HudLampState::Warn,
+            oil_pressure: rbr_render::HudLampState::Critical,
             ..HudWarnings::default()
         },
         virtual_mirror_active: mirror_on,
@@ -2240,10 +2240,7 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         input_label: "KB".to_string(),
         audio_label: "FMOD".to_string(),
         dash_mode: HudDashMode::Minidash,
-        warnings: HudWarnings {
-            headlights: true,
-            ..HudWarnings::default()
-        },
+        warnings: HudWarnings::default(),
         virtual_mirror_active: false,
         digidash_layout: None,
         minidash_layout: Some(Arc::new(MinidashLayout::default_1280())),

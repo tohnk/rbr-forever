@@ -226,6 +226,7 @@ impl VehicleDamageState {
         let td = unit(self.turbo_damage, 0.0);
         snap.engine.turbo_boost_damage = td;
         snap.engine.turbo_oil_damage = td;
+        snap.engine.turbo_hosing_damage = td;
         snap.engine.engine_alive = u32::from(!self.hydrolocked && self.is_engine_alive());
 
         for c in 0..4 {
@@ -873,15 +874,20 @@ pub struct PowertrainState {
     pub low_rpm_steps: u32,
     pub stalled: bool,
     pub starter_active: bool,
+    /// Previous-substep per-wheel longitudinal ground reaction torque magnitudes (`|F_long * R|`, N·m)
+    /// used by `DiffType::Mechanical` (`NGP.dll!0x10048e00` `0x90(%esp)`). `None` falls back to
+    /// the analytical equal-grip half-axle limit `0.5 * |T_axle| * (TBR - 1) / (TBR + 1)`.
+    pub last_wheel_reaction_torque_nm: Option<[f32; 4]>,
 }
 
 impl PowertrainState {
     /// Initializes a warm stage-start powertrain state (`T_engine = 363.15 K`, warmed rally brakes).
+    ///
+    /// Initial brake temperatures match `NGP.dll!0x100452e0` (`(low + 2 * mid) / 3`).
     #[must_use]
     pub fn new(cfg: &CarPhysicsConfig) -> Self {
         let bf = &cfg.drive.brake_fade;
-        let init_brake_k =
-            (bf.temp_low_k + 0.45 * (bf.temp_mid_k - bf.temp_low_k)).clamp(460.0, 560.0);
+        let init_brake_k = ((bf.temp_low_k + 2.0 * bf.temp_mid_k) / 3.0).clamp(273.15, 1_200.0);
         let init_cof = evaluate_brake_temp_cof(bf, init_brake_k, 0.0);
         Self {
             engine_omega: cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM,
@@ -920,6 +926,7 @@ impl PowertrainState {
             low_rpm_steps: 0,
             stalled: false,
             starter_active: false,
+            last_wheel_reaction_torque_nm: None,
         }
     }
 
@@ -1459,11 +1466,11 @@ pub fn evaluate_brake_torques(
 }
 
 /// Computes differential locking torque (N·m) transferring torque from the faster side `omega_a`
-/// to the slower side `omega_b`, matching `NGP.dll!0x10048e00`, bounded by the exact explicit-step
-/// inertial locking limit `0.75 * i_reduced * |dw| / dt` so stiff spools and mechanical LSDs never
-/// overshoot or pump energy across axles.
+/// to the slower side `omega_b`, matching `NGP.dll!0x10048e00` and `0x10046680` (`0.5 * T ± L`),
+/// bounded by the exact explicit-step inertial locking limit `0.75 * i_reduced * |dw| / dt` so
+/// stiff spools and mechanical LSDs never overshoot or pump energy across axles.
 ///
-/// Provenance: ngp_dll:0x10048e00, rbr_sse_non4gb:0x005376e0
+/// Provenance: ngp_dll:0x10048e00, ngp_dll:0x10046680, rbr_sse_non4gb:0x005376e0
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 fn diff_lock_torque(
@@ -1472,6 +1479,7 @@ fn diff_lock_torque(
     input_torque: f32,
     omega_a: f32,
     omega_b: f32,
+    reaction_torques: Option<(f32, f32)>,
     engine_max_torque_nm: f32,
     max_torque_ref: f32,
     reduced_inertia: f32,
@@ -1493,15 +1501,34 @@ fn diff_lock_torque(
         DiffType::None | DiffType::Open => 0.0,
         DiffType::Spool => (input_torque.abs() + max_torque_ref * 2.0).max(2_000.0),
         DiffType::Mechanical => {
-            // Torsen bias ratio `TBR = (lock + 1) / (1 - lock)` (`NGP!0x10048e00` line 171).
+            // Exact `NGP.dll!0x10048e00` (`iVar2 == 4`) + `0x10046680` (`0.5 * T_axle ± L`):
+            // `TBR = (lock + 1) / (1 - lock)`,
+            // `L = max(preload, max(0, (TBR * T_min - T_max) / (TBR + 1)))` (`0` if `T_min > 0 && T_max/T_min > TBR`).
+            // Under equal grip (`T_a = T_b = 0.5 * |T_axle|`), this equals `0.5 * |T_axle| * (TBR - 1) / (TBR + 1)`.
             let tbr = ((lock + 1.0) / (1.0 - lock)).max(1.0);
-            let bias_transfer = input_torque.abs() * ((tbr - 1.0) / (tbr + 1.0));
+            let bias_transfer = if let Some((ta, tb)) = reaction_torques {
+                let a = if ta.is_finite() { ta.abs() } else { 0.0 };
+                let b = if tb.is_finite() { tb.abs() } else { 0.0 };
+                let t_min = a.min(b);
+                let t_max = a.max(b);
+                if t_min > 0.0 && (t_max / t_min) > tbr {
+                    0.0
+                } else {
+                    ((tbr * t_min - t_max) / (tbr + 1.0)).max(0.0)
+                }
+            } else {
+                0.5 * input_torque.abs() * ((tbr - 1.0) / (tbr + 1.0))
+            };
             diff.preload_torque.max(bias_transfer)
         }
         DiffType::Viscous => {
-            // Exact `NGP!0x10048e00` viscous differential lock torque:
-            // `sqrt(min(|dw|, 100.0)) * MaxTorque_NGP * 2.0 * lock + preload`
-            dw.abs().min(100.0).sqrt() * engine_max_torque_nm * 2.0 * lock + diff.preload_torque
+            // Exact `NGP.dll!0x10048e00` (`0x10048f81`, `0x10049365`, `0x1004950d`): viscous
+            // differential lock ALWAYS uses throttle knot 0 (`lock_accel`, stored at `[esp+ecx*4+0xa0]`)
+            // regardless of `gearbox_out_torque` sign (all 7/7 viscous NGP cars author `lock_decel == 0.0`):
+            // `sqrt(min(|dw|, 100.0)) * MaxTorque_NGP * 2.0 * lock_accel + preload`.
+            let viscous_lock = diff.lock_accel.clamp(0.0, 1.0);
+            dw.abs().min(100.0).sqrt() * engine_max_torque_nm * 2.0 * viscous_lock
+                + diff.preload_torque
         }
         DiffType::Active => active_lock_nm.max(0.0),
     };
@@ -1528,6 +1555,7 @@ fn split_axle_torque(
     axle_torque: f32,
     omega_l: f32,
     omega_r: f32,
+    reaction_torques: Option<(f32, f32)>,
     engine_max_torque_nm: f32,
     max_torque_ref: f32,
     reduced_inertia: f32,
@@ -1539,6 +1567,7 @@ fn split_axle_torque(
         axle_torque,
         omega_l,
         omega_r,
+        reaction_torques,
         engine_max_torque_nm,
         max_torque_ref,
         reduced_inertia,
@@ -1969,7 +1998,15 @@ pub fn step_powertrain(
     const INTAKE_WATER_DEPTH_M: f32 = 0.48;
     if water_depth_m > INTAKE_WATER_DEPTH_M {
         let excess_depth = (water_depth_m - INTAKE_WATER_DEPTH_M).clamp(0.0, 1.2);
-        let running_factor = if state.engine_omega > 40.0 && !state.stalled {
+        // Exact `NGP.dll!0x1004ac30` (`0x1004b450..0x1004b47a`) -> `RBR!0x0050ecfe`: alive omega
+        // threshold scales as `0.375 * idle_omega` when `EngineType_NGP & 2 != 0`, otherwise
+        // restores vanilla's fixed `40.0 rad/s`.
+        let alive_omega_thresh = if cfg.engine.is_ngp_engine {
+            (0.375 * cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM).clamp(20.0, 80.0)
+        } else {
+            40.0
+        };
+        let running_factor = if state.engine_omega > alive_omega_thresh && !state.stalled {
             0.35 + 1.45 * throttle
         } else {
             0.08
@@ -2088,18 +2125,22 @@ pub fn step_powertrain(
     };
     let engine_torque_nm = raw_engine_torque_nm - oil_friction_drag_nm * drag_dir;
 
-    // 6. RBR auto-clutch assist (`RBR!0x005375b0`: 200..275 rad/s ramp).
+    // 6. NGP 7.5 auto-clutch assist (`NGP.dll!0x1004ac30` -> `RBR!0x005375b0`: linear
+    //    `0.85..0.95 * idle_omega` engagement ramp replacing stock `200..275 rad/s`).
     let ratio = cfg.drive.total_ratio(state.current_gear);
     let shaft_omega = omega_driven * ratio;
     let mut eff_clutch = clutch_in;
     if !state.gear_engaged || ratio.abs() <= 1e-4 {
         eff_clutch = 1.0;
     } else if input.auto_clutch {
-        // Exact `RBR!0x005375b0` smooth auto-clutch engagement band (`200..275 rad/s`, scaled gently
-        // for low/high-idle engines). Evaluating against `max(engine_omega, |shaft_omega|)` keeps
-        // clutch engagement C0-continuous with zero shock jump as wheel speed catches up.
-        let launch_lo = (idle_omega * 1.45).clamp(195.0, 240.0);
-        let launch_hi = launch_lo + 75.0;
+        // Exact `NGP.dll!0x1004ac30` (`0x1004acda..0x1004ad20`): linear `0.85..0.95 * idle_omega`
+        // launch ramp when `EngineType_NGP & 2 != 0`, otherwise vanilla stock `200.0..275.0 rad/s`.
+        let (launch_lo, launch_hi) = if cfg.engine.is_ngp_engine {
+            let lo = (idle_omega * 0.85).max(10.0);
+            (lo, (idle_omega * 0.95).max(lo + 1.0))
+        } else {
+            (200.0, 275.0)
+        };
         let target_auto_pedal = if brake > 0.20
             && throttle < 0.05
             && (car_speed_mps.abs() < 3.5 || state.engine_omega < launch_lo)
@@ -2110,8 +2151,8 @@ pub fn step_powertrain(
             if ref_omega <= launch_lo {
                 1.0
             } else if ref_omega < launch_hi {
-                let u = ((ref_omega - launch_lo) / (launch_hi - launch_lo)).clamp(0.0, 1.0);
-                1.0 - u * u
+                // Exact NGP linear ramp `(ref_omega - launch_hi) * (-1.0 / (launch_hi - launch_lo))`.
+                ((launch_hi - ref_omega) / (launch_hi - launch_lo)).clamp(0.0, 1.0)
             } else {
                 0.0
             }
@@ -2155,8 +2196,16 @@ pub fn step_powertrain(
     let thermal_cap_mult = 1.0 - fade_frac;
 
     if engaged {
-        let clutch_capacity = (cfg.engine.max_torque_nm * 2.4).max(320.0)
-            * damage.clutch_health.clamp(0.1, 1.0)
+        // Exact `NGP.dll!0x1004ac30` (`0x1004ad66..0x1004ade7`, `0x1004b25b..0x1004b28a`) ->
+        // `RBR!0x0050a333`: `(1.0 - pedal) * clutch_health * (MaxTorque_NGP * 3.0)` when
+        // `EngineType_NGP & 2 != 0`, otherwise vanilla stock `900.0 N·m`, with no `0.1` floor.
+        let base_clutch_cap = if cfg.engine.is_ngp_engine {
+            cfg.engine.max_torque_nm.max(0.0) * 3.0
+        } else {
+            900.0
+        };
+        let clutch_capacity = base_clutch_cap
+            * damage.clutch_health.clamp(0.0, 1.0)
             * thermal_cap_mult
             * clutch_engage;
         let omega_slip = state.engine_omega - shaft_omega;
@@ -2242,7 +2291,7 @@ pub fn step_powertrain(
     if state.clutch_temp_k > 473.15 && clutch_slip_power_w > 1_500.0 {
         let hot_factor = ((state.clutch_temp_k - 473.15) / 150.0).clamp(0.05, 2.0);
         let wear = (clutch_slip_power_w * 2.4e-7 * hot_factor * dt) / inertia_scale;
-        damage.clutch_health = (damage.clutch_health - wear).clamp(0.10, 1.0);
+        damage.clutch_health = (damage.clutch_health - wear).clamp(0.0, 1.0);
     }
 
     // 8. VCU Active Differential lock map evaluation (`RBR!0x005376e0` + `NGP!0x10048e00`):
@@ -2290,8 +2339,21 @@ pub fn step_powertrain(
         0.0
     };
 
-    // 9. Distribute `gearbox_out_torque` across front/rear axles (`TorqueSplit_NGP` `0x10045920`)
-    //    and left/right wheels (`NGP!0x10048e00`).
+    // 9. Two-layer brake thermal, temperature COF fade, pad wear, and Spool transfer (evaluated
+    //    before differential reaction-torque reconstruction matching `NGP.dll!0x10048e00`).
+    let wheel_brake_torque_max = step_brakes_and_thermal(
+        cfg,
+        state,
+        wheel_omega,
+        car_speed_mps,
+        ambient_temp_k,
+        brake,
+        handbrake,
+        dt,
+    );
+
+    // 10. Distribute `gearbox_out_torque` across front/rear axles (`TorqueSplit_NGP` `0x10045920`)
+    //     and left/right wheels (`NGP!0x10048e00`).
     let engine_max_tq = cfg.engine.max_torque_nm;
     let torque_ref = engine_max_tq * ratio.abs().max(1.0);
     let i_front_w = 0.5 * (cfg.wheels[0].spin_inertia + cfg.wheels[1].spin_inertia);
@@ -2304,6 +2366,43 @@ pub fn step_powertrain(
     state.front_diff_lock_nm = front_active_lock_nm;
     state.rear_diff_lock_nm = rear_active_lock_nm;
 
+    // Exact `NGP.dll!0x10049060..0x100491a0` per-wheel halfshaft reaction torque:
+    // `last_wheel_reaction_torque_nm` stores signed `base_i = T_rr - T_road - I_w * alpha`
+    // (where airborne wheels have `T_rr = T_road = 0`, so `base_i = -I_w * alpha`). Combining with
+    // current-tick brake caliper torque cancels outboard braking against `T_road` (preventing
+    // phantom braking lock) while allowing left-foot braking to load an airborne Torsen wheel.
+    let r_share_exp = cfg.drive.center_torque_split_rear;
+    let expected_drive = match cfg.drive.drivetrain {
+        DrivetrainType::Fwd => [0.5 * gearbox_out_torque, 0.5 * gearbox_out_torque, 0.0, 0.0],
+        DrivetrainType::Rwd => [0.0, 0.0, 0.5 * gearbox_out_torque, 0.5 * gearbox_out_torque],
+        DrivetrainType::Awd if hb_decoupled => {
+            [0.5 * gearbox_out_torque, 0.5 * gearbox_out_torque, 0.0, 0.0]
+        }
+        DrivetrainType::Awd => [
+            0.5 * (1.0 - r_share_exp) * gearbox_out_torque,
+            0.5 * (1.0 - r_share_exp) * gearbox_out_torque,
+            0.5 * r_share_exp * gearbox_out_torque,
+            0.5 * r_share_exp * gearbox_out_torque,
+        ],
+    };
+    let wheel_rx = state.last_wheel_reaction_torque_nm.map(|base| {
+        std::array::from_fn::<f32, 4, _>(|i| {
+            let b = if base[i].is_finite() { base[i] } else { 0.0 };
+            let t_brk = wheel_brake_torque_max[i].max(0.0);
+            let w = wheel_omega[i];
+            let brake_signed = if w.abs() > 1e-3 {
+                -w.signum() * t_brk
+            } else {
+                let net = expected_drive[i] + b;
+                -net.clamp(-t_brk, t_brk)
+            };
+            (b + brake_signed).abs()
+        })
+    });
+    let front_rx = wheel_rx.map(|r| (r[0], r[1]));
+    let rear_rx = wheel_rx.map(|r| (r[2], r[3]));
+    let center_rx = wheel_rx.map(|r| (r[0] + r[1], r[2] + r[3]));
+
     let wheel_drive_torque = match cfg.drive.drivetrain {
         DrivetrainType::Fwd => {
             let (lf, rf) = split_axle_torque(
@@ -2312,6 +2411,7 @@ pub fn step_powertrain(
                 gearbox_out_torque,
                 wheel_omega[0],
                 wheel_omega[1],
+                front_rx,
                 engine_max_tq,
                 torque_ref,
                 i_red_front,
@@ -2326,6 +2426,7 @@ pub fn step_powertrain(
                 gearbox_out_torque,
                 wheel_omega[2],
                 wheel_omega[3],
+                rear_rx,
                 engine_max_tq,
                 torque_ref,
                 i_red_rear,
@@ -2353,6 +2454,7 @@ pub fn step_powertrain(
                     gearbox_out_torque,
                     omega_front,
                     omega_rear,
+                    center_rx,
                     engine_max_tq,
                     torque_ref,
                     i_red_center,
@@ -2369,6 +2471,7 @@ pub fn step_powertrain(
                 front_t,
                 wheel_omega[0],
                 wheel_omega[1],
+                front_rx,
                 engine_max_tq,
                 torque_ref * 0.5,
                 i_red_front,
@@ -2380,6 +2483,7 @@ pub fn step_powertrain(
                 rear_t,
                 wheel_omega[2],
                 wheel_omega[3],
+                rear_rx,
                 engine_max_tq,
                 torque_ref * 0.5,
                 i_red_rear,
@@ -2388,18 +2492,6 @@ pub fn step_powertrain(
             [lf, rf, lb, rb]
         }
     };
-
-    // 10. Two-layer brake thermal, temperature COF fade, pad wear, and Spool transfer.
-    let wheel_brake_torque_max = step_brakes_and_thermal(
-        cfg,
-        state,
-        wheel_omega,
-        car_speed_mps,
-        ambient_temp_k,
-        brake,
-        handbrake,
-        dt,
-    );
 
     // 11. Engine block, jacket coolant, thermostat & radiator thermal ODE (`0x00518890`).
     let engine_firing = engine_alive && !state.stalled && state.engine_omega > 10.0;
@@ -2554,5 +2646,14 @@ mod rpl_damage_snapshot_tests {
         );
         assert!(hydro_rt.hydrolocked);
         assert!(!hydro_rt.is_engine_alive());
+
+        // Audit L1: `apply_to_rpl_damage_snapshot` must also overwrite `turbo_hosing_damage` so
+        // applying a repaired `VehicleDamageState` clears stale hosing damage.
+        let mut stale = RplDamageSnapshot::default();
+        stale.engine.turbo_hosing_damage = 0.75;
+        VehicleDamageState::default().apply_to_rpl_damage_snapshot(&mut stale);
+        assert_eq!(stale.engine.turbo_hosing_damage, 0.0);
+        let clean_rt = VehicleDamageState::from_rpl_damage_snapshot(&stale);
+        assert_eq!(clean_rt.turbo_damage, 0.0);
     }
 }

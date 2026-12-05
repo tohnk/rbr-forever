@@ -179,6 +179,9 @@ pub struct WheelState {
     pub angular_velocity: f32,
     /// Vertical normal load on contact patch (N).
     pub normal_load: f32,
+    /// Longitudinal tyre contact reaction torque magnitude (`|F_long * R|`, N·m; `0.0` airborne),
+    /// feeding NGP mechanical LSD wheel reaction torques (`NGP.dll!0x10048e00`).
+    pub long_reaction_torque_nm: f32,
     /// Individual strut force components along strut axis (N).
     pub spring_force_n: f32,
     pub damper_force_n: f32,
@@ -243,6 +246,7 @@ impl Default for WheelState {
             unwrapped_spin_angle: 0.0,
             angular_velocity: 0.0,
             normal_load: 0.0,
+            long_reaction_torque_nm: 0.0,
             spring_force_n: 0.0,
             damper_force_n: 0.0,
             rollbar_force_n: 0.0,
@@ -1058,6 +1062,7 @@ impl VehicleSim {
             self.powertrain.pending_reverse_wear_charged = false;
             self.powertrain.shift_crunch_charged = false;
             self.powertrain.starter_active = false;
+            self.powertrain.last_wheel_reaction_torque_nm = None;
             if engine_alive {
                 self.powertrain.engine_omega =
                     self.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
@@ -1886,7 +1891,10 @@ impl VehicleSim {
             if let Some((hit, _r_arm, v_long, normal_load, f_tyre_tan, _f_tyre_world, tf)) =
                 grounded_tyre_opt
             {
+                let prev_omega = wstate.angular_velocity;
                 wstate.angular_velocity = tf.next_wheel_omega;
+                let i_w = wcfg.spin_inertia.max(0.4);
+                let alpha_w = (tf.next_wheel_omega - prev_omega) / dt;
                 let dspin = if wstate.angular_velocity.is_finite() {
                     wstate.angular_velocity * dt
                 } else {
@@ -1951,6 +1959,10 @@ impl VehicleSim {
 
                 wstate.grounded = true;
                 wstate.normal_load = normal_load;
+                // Signed wheel reaction base `T_rr - T_road - I_w * alpha` (`NGP.dll!0x10049060`),
+                // combined with current-tick brake caliper torque inside `step_powertrain`.
+                let base_rx = tf.rolling_resistance_torque - tf.force_long * eff_r - i_w * alpha_w;
+                wstate.long_reaction_torque_nm = if base_rx.is_finite() { base_rx } else { 0.0 };
                 wstate.spring_force_n = f_spring;
                 wstate.damper_force_n = f_damper_imp;
                 wstate.helper_spring_active = helper_active;
@@ -1978,15 +1990,17 @@ impl VehicleSim {
                         self.tyre_states[i].puncture_state = TyrePunctureState::Flat;
                     }
                 }
-                let w_unbraked =
-                    wstate.angular_velocity + (drv_out.wheel_drive_torque[i] / wcfg.spin_inertia) * dt;
-                let brake_delta = (drv_out.wheel_brake_torque_max[i] / wcfg.spin_inertia) * dt;
+                let prev_omega = wstate.angular_velocity;
+                let i_w = wcfg.spin_inertia.max(0.4);
+                let w_unbraked = prev_omega + (drv_out.wheel_drive_torque[i] / i_w) * dt;
+                let brake_delta = (drv_out.wheel_brake_torque_max[i] / i_w) * dt;
                 wstate.angular_velocity = if w_unbraked.abs() <= brake_delta {
                     0.0
                 } else {
                     w_unbraked - w_unbraked.signum() * brake_delta
                 }
                 .clamp(-250.0, 280.0);
+                let alpha_w = (wstate.angular_velocity - prev_omega) / dt;
                 let dspin = if wstate.angular_velocity.is_finite() {
                     wstate.angular_velocity * dt
                 } else {
@@ -2014,6 +2028,10 @@ impl VehicleSim {
                 );
                 wstate.grounded = false;
                 wstate.normal_load = 0.0;
+                // Airborne wheel: `T_rr = T_road = 0`, leaving `-I_w * alpha` so `step_powertrain`
+                // can still load a left-foot-braked Torsen wheel (`NGP.dll!0x10049060..0x100491a0`).
+                let base_rx = -i_w * alpha_w;
+                wstate.long_reaction_torque_nm = if base_rx.is_finite() { base_rx } else { 0.0 };
                 wstate.spring_force_n = f_spring;
                 wstate.damper_force_n = f_damper_imp;
                 wstate.helper_spring_active = helper_active;
@@ -2043,6 +2061,12 @@ impl VehicleSim {
             wstate.tyre_sector_temps_k = ts.sector_temps_k;
             wstate.tyre_sector_wear = ts.sector_wear;
         }
+        self.powertrain.last_wheel_reaction_torque_nm = Some([
+            self.state.wheels[0].long_reaction_torque_nm,
+            self.state.wheels[1].long_reaction_torque_nm,
+            self.state.wheels[2].long_reaction_torque_nm,
+            self.state.wheels[3].long_reaction_torque_nm,
+        ]);
 
         // 4. Multi-contact rigid-body chassis collision, wall-scraping friction, trackside
         //    props/fences, `.col` brake walls, `.col` water drag, and zone-routed damage.

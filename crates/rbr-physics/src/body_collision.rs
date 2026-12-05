@@ -607,27 +607,53 @@ fn compute_resting_or_bendable_force(
     force
 }
 
-/// Routes a chassis impact impulse (N·s) in a given [`DamageZone`] into [`VehicleDamageState`],
-/// matching `RichardBurnsRally_SSE.exe!0x004f12a0` (500 N·s threshold + neighbor propagation),
-/// `0x004edee0` (64-zone monotonic body deformation), `0x004ef680` (`11,000 N·s` severe scale),
-/// and `0x0046b160` / `0x004ec040` / `0x004ec070` (panel detachment thresholds).
+/// NGP 7.5 car-mass reference inverse mass (`0.000714 kg^-1 ≈ 1 / 1400.56 kg`;
+/// `NGP.dll!0x100b8080` `0x1015f354`, `0x100b7f20`).
+pub const NGP_DAMAGE_REF_INV_MASS: f32 = 0.000_714;
+
+/// Routes a chassis impact impulse (N·s) in a given [`DamageZone`] into [`VehicleDamageState`]
+/// at the nominal vanilla reference mass (`1 / 0.000714 ≈ 1400.56 kg`).
 ///
-/// Returns any car panels newly detached by this impact.
-///
-/// Provenance: rbr_sse_non4gb:0x004f12a0, rbr_sse_non4gb:0x004edee0, rbr_sse_non4gb:0x004ef680,
-/// rbr_sse_non4gb:0x0046b160, ngp_dll:0x1018544c
+/// For live vehicles, prefer [`apply_zone_impact_damage_for_mass`] which scales all impact
+/// thresholds by NGP's car-mass ratio `car_mass_kg * 0.000714` (`NGP.dll!0x1003f640`,
+/// `0x100b7f20`, `0x100b8080`, `0x100b79b0`).
 pub fn apply_zone_impact_damage(
     zone: DamageZone,
     impulse_ns: f32,
     damage: &mut VehicleDamageState,
 ) -> Vec<SgcDetachablePanelKind> {
+    apply_zone_impact_damage_for_mass(zone, impulse_ns, 1.0 / NGP_DAMAGE_REF_INV_MASS, damage)
+}
+
+/// Routes a chassis impact impulse (N·s) in a given [`DamageZone`] into [`VehicleDamageState`],
+/// scaling all NGP impact thresholds by `mass_scale = car_mass_kg * 0.000714` (`NGP.dll!0x1003f640`,
+/// `0x100b7f20`, `0x100b8080`, `0x100b79b0`, `0x100f816a`), matching
+/// `RichardBurnsRally_SSE.exe!0x004f12a0` (`500 * ms` threshold + neighbor propagation),
+/// `0x004edee0` (64-zone monotonic body deformation), `0x004ef680` (`11,000 * ms` severe scale),
+/// and `0x0046b160` / `0x004ec040` / `0x004ec070` (panel detachment thresholds).
+///
+/// Returns any car panels newly detached by this impact.
+///
+/// Provenance: rbr_sse_non4gb:0x004f12a0, rbr_sse_non4gb:0x004edee0, rbr_sse_non4gb:0x004ef680,
+/// rbr_sse_non4gb:0x0046b160, ngp_dll:0x100b7f20, ngp_dll:0x100b8080, ngp_dll:0x1018544c
+pub fn apply_zone_impact_damage_for_mass(
+    zone: DamageZone,
+    impulse_ns: f32,
+    car_mass_kg: f32,
+    damage: &mut VehicleDamageState,
+) -> Vec<SgcDetachablePanelKind> {
     let mut newly_detached = Vec::new();
-    if impulse_ns <= IMPACT_DAMAGE_THRESHOLD_NS {
+    let ms = if car_mass_kg.is_finite() && car_mass_kg > 0.0 {
+        (car_mass_kg * NGP_DAMAGE_REF_INV_MASS).clamp(0.1, 10.0)
+    } else {
+        1.0
+    };
+    let thresh_ns = IMPACT_DAMAGE_THRESHOLD_NS * ms;
+    let cat_ns = IMPACT_CATASTROPHIC_NS * ms;
+    if !impulse_ns.is_finite() || impulse_ns <= thresh_ns {
         return newly_detached;
     }
-    let sev = ((impulse_ns - IMPACT_DAMAGE_THRESHOLD_NS)
-        / (IMPACT_CATASTROPHIC_NS - IMPACT_DAMAGE_THRESHOLD_NS))
-        .clamp(0.0, 1.0);
+    let sev = ((impulse_ns - thresh_ns) / (cat_ns - thresh_ns)).clamp(0.0, 1.0);
 
     // Visual body crumple scales faster than fatal mechanical failure so real rally wall hits
     // visibly deform the `.sgc` mesh (`RBR!0x004edee0` monotonic max per zone).
@@ -659,9 +685,9 @@ pub fn apply_zone_impact_damage(
                     *c = (*c + cyl_add).clamp(0.0, 1.0);
                 }
             }
-            if impulse_ns > 5_000.0 {
+            if impulse_ns > 5_000.0 * ms {
                 damage.aero_front_damage = damage.aero_front_damage.max(2);
-            } else if impulse_ns > 1_800.0 {
+            } else if impulse_ns > 1_800.0 * ms {
                 damage.aero_front_damage = damage.aero_front_damage.max(1);
             }
             damage.headlight_damage[0] = (damage.headlight_damage[0] + sev * 0.70).clamp(0.0, 1.0);
@@ -683,9 +709,9 @@ pub fn apply_zone_impact_damage(
             // Neighbor zone propagation into radiator & engine (`FUN_004f12a0` lines 158-167).
             damage.radiator_damage = (damage.radiator_damage + sev * 0.35).clamp(0.0, 1.0);
             damage.engine_health = (damage.engine_health - sev * 0.18).clamp(0.0, 1.0);
-            if impulse_ns > 5_500.0 {
+            if impulse_ns > 5_500.0 * ms {
                 damage.aero_front_damage = damage.aero_front_damage.max(2);
-            } else if impulse_ns > 2_000.0 {
+            } else if impulse_ns > 2_000.0 * ms {
                 damage.aero_front_damage = damage.aero_front_damage.max(1);
             }
             damage.headlight_damage[wi] = (damage.headlight_damage[wi] + sev * 0.95).clamp(0.0, 1.0);
@@ -705,9 +731,9 @@ pub fn apply_zone_impact_damage(
             }
         }
         DamageZone::RearCenter => {
-            if impulse_ns > 5_000.0 {
+            if impulse_ns > 5_000.0 * ms {
                 damage.aero_rear_damage = damage.aero_rear_damage.max(2);
-            } else if impulse_ns > 1_800.0 {
+            } else if impulse_ns > 1_800.0 * ms {
                 damage.aero_rear_damage = damage.aero_rear_damage.max(1);
             }
             for z in [2, 21, 22, 23, 24] {
@@ -717,9 +743,9 @@ pub fn apply_zone_impact_damage(
         DamageZone::RearLeft | DamageZone::RearRight => {
             let wi = if zone == DamageZone::RearLeft { 2 } else { 3 };
             damage.damper_fade[wi] = (damage.damper_fade[wi] + sev * 0.75).clamp(0.0, 1.0);
-            if impulse_ns > 5_500.0 {
+            if impulse_ns > 5_500.0 * ms {
                 damage.aero_rear_damage = damage.aero_rear_damage.max(2);
-            } else if impulse_ns > 2_200.0 {
+            } else if impulse_ns > 2_200.0 * ms {
                 damage.aero_rear_damage = damage.aero_rear_damage.max(1);
             }
             let (side_z, sub_zones) = if zone == DamageZone::RearLeft {
@@ -811,7 +837,7 @@ pub fn apply_zone_impact_damage(
         hit_front
             && (zone_triggered(prev_z1, damage.deform_zones[1], def_level, 0.45)
                 || (damage.aero_front_damage >= 2
-                    && (prev_aero_front < 2 || impulse_ns > 5_000.0))),
+                    && (prev_aero_front < 2 || impulse_ns > 5_000.0 * ms))),
     );
     try_detach(
         SgcDetachablePanelKind::Bonnet,
@@ -821,13 +847,15 @@ pub fn apply_zone_impact_damage(
         SgcDetachablePanelKind::RearBumper,
         hit_rear
             && (zone_triggered(prev_z2, damage.deform_zones[2], def_level, 0.45)
-                || (damage.aero_rear_damage >= 2 && (prev_aero_rear < 2 || impulse_ns > 5_000.0))),
+                || (damage.aero_rear_damage >= 2
+                    && (prev_aero_rear < 2 || impulse_ns > 5_000.0 * ms))),
     );
     try_detach(
         SgcDetachablePanelKind::RearWing,
         hit_rear
             && (zone_triggered(prev_z2, damage.deform_zones[2], def_level, 0.62)
-                || (damage.aero_rear_damage >= 2 && (prev_aero_rear < 2 || impulse_ns > 5_000.0))),
+                || (damage.aero_rear_damage >= 2
+                    && (prev_aero_rear < 2 || impulse_ns > 5_000.0 * ms))),
     );
     try_detach(
         SgcDetachablePanelKind::Exhaust,
@@ -1227,7 +1255,8 @@ pub fn step_chassis_collision(
     report.peak_impulse_ns = report.peak_impulse_ns.max(hard_tick_impulse);
     for (z_idx, &zone_imp) in zone_impulses.iter().enumerate() {
         if zone_imp > 0.0 {
-            let detached = apply_zone_impact_damage(ALL_ZONES[z_idx], zone_imp, damage);
+            let detached =
+                apply_zone_impact_damage_for_mass(ALL_ZONES[z_idx], zone_imp, safe_mass, damage);
             spawn_detached_panels(
                 detached,
                 *linear_vel,
@@ -1577,7 +1606,8 @@ pub fn step_chassis_collision(
     }
     for (z_idx, &zone_imp) in break_zone_impulses.iter().enumerate() {
         if zone_imp > 0.0 {
-            let detached = apply_zone_impact_damage(ALL_ZONES[z_idx], zone_imp, damage);
+            let detached =
+                apply_zone_impact_damage_for_mass(ALL_ZONES[z_idx], zone_imp, safe_mass, damage);
             spawn_detached_panels(
                 detached,
                 *linear_vel,

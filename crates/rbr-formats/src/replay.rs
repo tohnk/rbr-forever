@@ -2471,17 +2471,30 @@ impl RplReplayFile {
 
         let tail = &data[r.pos()..declared_len];
         let mut pos = 0usize;
-        let (has_damage_block, damage_snapshot) = if tail.len() >= RPL_HGMD_SIZE
-            && &tail[0..4] == DMGH_MAGIC
-            && &tail[RPL_HGMD_SIZE - 4..RPL_HGMD_SIZE] == DMGH_MAGIC
-        {
-            let snap = RplDamageSnapshot::parse(&tail[..RPL_HGMD_SIZE])?;
-            pos = RPL_HGMD_SIZE;
-            (true, Some(snap))
-        } else if tail.len() >= 12 && &tail[0..4] == DMGH_MAGIC {
-            // Legacy 12-byte clean-room stub (`HGMD`, version=3, 0).
-            pos = 12;
-            (true, None)
+        let (has_damage_block, damage_snapshot) = if tail.len() >= 4 && &tail[0..4] == DMGH_MAGIC {
+            if tail.len() >= RPL_HGMD_SIZE
+                && &tail[RPL_HGMD_SIZE - 4..RPL_HGMD_SIZE] == DMGH_MAGIC
+            {
+                let snap = RplDamageSnapshot::parse(&tail[..RPL_HGMD_SIZE])?;
+                pos = RPL_HGMD_SIZE;
+                (true, Some(snap))
+            } else if tail.len() >= 12 && tail[4..12] == [3, 0, 0, 0, 0, 0, 0, 0] {
+                // Legacy 12-byte clean-room stub (`HGMD`, version=3, num_zones_1=0).
+                pos = 12;
+                (true, None)
+            } else if tail.len() < RPL_HGMD_SIZE {
+                return Err(FormatError::UnexpectedEof {
+                    offset: r.pos(),
+                    needed: RPL_HGMD_SIZE,
+                    available: tail.len(),
+                });
+            } else {
+                return Err(FormatError::InvalidData {
+                    context: "rpl.hgmd",
+                    detail: "HGMD damage block has invalid version or corrupted closing magic"
+                        .to_string(),
+                });
+            }
         } else {
             (false, None)
         };
@@ -2555,7 +2568,7 @@ impl RplReplayFile {
         out.extend_from_slice(&0u32.to_le_bytes()); // total size placeholder
         out.extend_from_slice(&8u32.to_le_bytes()); // version 8
         let mut name_buf = [0u8; 16];
-        let nb = self.name.as_bytes();
+        let nb = encode_latin1(&self.name);
         let copy_len = nb.len().min(15);
         name_buf[..copy_len].copy_from_slice(&nb[..copy_len]);
         out.extend_from_slice(&name_buf);
@@ -2591,11 +2604,11 @@ impl RplReplayFile {
 
         // Block C: Optional `PTSC` (`CSTP`) length-framed CarSetup LSP (`RBR!0x005472d0`).
         if let Some(lsp) = &self.embedded_setup_lsp {
-            let lsp_bytes = lsp.as_bytes();
+            let lsp_bytes = encode_latin1(lsp);
             let framed_len = (lsp_bytes.len() + 1) as u32;
             out.extend_from_slice(CSTP_MAGIC);
             out.extend_from_slice(&framed_len.to_le_bytes());
-            out.extend_from_slice(lsp_bytes);
+            out.extend_from_slice(&lsp_bytes);
             out.push(0);
         }
 
@@ -2724,6 +2737,32 @@ impl RplReplayFile {
     }
 }
 
+fn encode_latin1(s: &str) -> Vec<u8> {
+    s.chars()
+        .map(|ch| {
+            let cp = ch as u32;
+            if cp <= 0xFF { cp as u8 } else { b'?' }
+        })
+        .collect()
+}
+
+fn starts_with_car_setup_lsp(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b';' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    bytes[i..].starts_with(b"((\"CarSetup\"")
+}
+
 fn extract_embedded_car_setup_lsp(tail: &[u8]) -> (Option<String>, usize) {
     // Prefer native `PTSC` (`CSTP`) length-framed setup block when present (matches `demo1.rpl`
     // and `RBR!0x00547890`). Scan ALL occurrences so stray magic bytes inside an intervening
@@ -2737,13 +2776,15 @@ fn extract_embedded_car_setup_lsp(tail: &[u8]) -> (Option<String>, usize) {
         if pos + 8 <= tail.len() {
             let len = u32::from_le_bytes(tail[pos + 4..pos + 8].try_into().unwrap()) as usize;
             let start = pos + 8;
-            if len > 0
-                && start.checked_add(len).is_some_and(|end| end <= tail.len())
-                && tail[start..start + len].starts_with(b"((\"CarSetup\"")
-            {
+            if len > 0 && start.checked_add(len).is_some_and(|end| end <= tail.len()) {
                 let slice = &tail[start..start + len];
                 let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-                return (Some(decode_latin1(&slice[..end])), start + len);
+                let body = &slice[..end];
+                if starts_with_car_setup_lsp(body)
+                    || (pos == 0 && slice.last() == Some(&0))
+                {
+                    return (Some(decode_latin1(body)), start + len);
+                }
             }
         }
         scan = pos + 4;
@@ -2776,7 +2817,12 @@ fn extract_embedded_car_setup_lsp(tail: &[u8]) -> (Option<String>, usize) {
             }
         }
     }
-    (Some(decode_latin1(&slice[..end])), start + end)
+    let consumed = if slice.get(end) == Some(&0) {
+        start + end + 1
+    } else {
+        start + end
+    };
+    (Some(decode_latin1(&slice[..end])), consumed)
 }
 
 fn extract_rbrx_extensions(after_setup: &[u8]) -> (Option<bool>, Option<u32>, &[u8]) {
@@ -3530,5 +3576,69 @@ mod tests {
         assert!(parsed_legacy.has_damage_block);
         assert!(parsed_legacy.damage_snapshot.is_none());
         assert!(parsed_legacy.mr_replay_trailer.is_none());
+
+        // Audit M5: truncated retail HGMD (num_zones_1 = 64), short 8-byte HGMD, wrong version, and
+        // corrupted closing magic must all return Err instead of misparsing as a 12-byte legacy stub.
+        let finalize = |buf: &mut Vec<u8>| {
+            let l = buf.len() as u32;
+            buf[4..8].copy_from_slice(&l.to_le_bytes());
+            let crc = rbr_replay_crc32(&buf[4..]);
+            buf[0..4].copy_from_slice(&crc.to_le_bytes());
+        };
+        let mut trunc_hgmd = encoded[..88 + 128].to_vec();
+        finalize(&mut trunc_hgmd);
+        assert!(RplReplayFile::parse(&trunc_hgmd).is_err(), "truncated 1996-byte HGMD must fail");
+
+        let mut short_hgmd = encoded[..88 + 8].to_vec();
+        finalize(&mut short_hgmd);
+        assert!(RplReplayFile::parse(&short_hgmd).is_err(), "8-byte HGMD prefix must fail");
+
+        let mut bad_close = encoded.clone();
+        bad_close[88 + RPL_HGMD_SIZE - 4..88 + RPL_HGMD_SIZE].copy_from_slice(b"XXXX");
+        finalize(&mut bad_close);
+        assert!(RplReplayFile::parse(&bad_close).is_err(), "corrupted HGMD closing magic must fail");
+
+        let mut bad_stub_ver = legacy.clone();
+        bad_stub_ver[88 + 4..88 + 8].copy_from_slice(&99u32.to_le_bytes());
+        finalize(&mut bad_stub_ver);
+        assert!(RplReplayFile::parse(&bad_stub_ver).is_err(), "bad version HGMD stub must fail");
+
+        // Audit M6: (a) leading comment/whitespace before `(("CarSetup"` in PTSC round-trips cleanly
+        // with NMrReplay intact; (b) unframed `CarSetup\0` consumes its trailing NUL before NMrReplay.
+        let mut rpl_ws = rpl.clone();
+        rpl_ws.embedded_setup_lsp = Some("; comment\n  ((\"CarSetup\" ((\"Car\" ((\"MaxSteeringLock\" 540))))))".to_string());
+        let enc_ws = rpl_ws.encode_v8();
+        let parsed_ws = RplReplayFile::parse(&enc_ws).expect("parse PTSC with leading comment/whitespace");
+        assert_eq!(parsed_ws.embedded_setup_lsp, rpl_ws.embedded_setup_lsp);
+        assert_eq!(parsed_ws.mr_replay_trailer.as_ref().map(|m| m.version), Some(0));
+
+        // Unframed `CarSetup\0` immediately followed by NMrReplay (version=0, item_count=7, time=12.5).
+        let mut unframed = Vec::new();
+        unframed.extend_from_slice(&encoded[..88 + RPL_HGMD_SIZE + 24]);
+        let setup_txt = b"((\"CarSetup\" ((\"Car\" ((\"MaxSteeringLock\" 540))))))\0";
+        unframed.extend_from_slice(setup_txt);
+        let mr = RplMrReplayTrailer {
+            version: 0,
+            item_count: 7,
+            time_s: 12.5,
+            raw_payload: vec![1, 2, 3, 4],
+        };
+        unframed.extend_from_slice(&mr.encode());
+        finalize(&mut unframed);
+        let parsed_unframed = RplReplayFile::parse(&unframed).expect("parse unframed CarSetup + NMrReplay");
+        assert!(parsed_unframed.embedded_setup_lsp.as_deref().unwrap().starts_with("((\"CarSetup\""));
+        let mr_out = parsed_unframed.mr_replay_trailer.expect("aligned NMrReplay after NUL-terminated unframed setup");
+        assert_eq!(mr_out.item_count, 7);
+        assert!((mr_out.time_s - 12.5).abs() < 1e-6);
+        assert_eq!(mr_out.raw_payload, vec![1, 2, 3, 4]);
+
+        // Audit L5: Latin-1 replay name & CarSetup text round-trip through encode_v8 -> parse without mojibake.
+        let mut rpl_l1 = rpl.clone();
+        rpl_l1.name = "Sébastien".to_string();
+        rpl_l1.embedded_setup_lsp =
+            Some("((\"CarSetup\" ((\"Note\" \"Côte d'Azur\"))))".to_string());
+        let parsed_l1 = RplReplayFile::parse(&rpl_l1.encode_v8()).expect("parse Latin-1 v8 rpl");
+        assert_eq!(parsed_l1.name, "Sébastien");
+        assert_eq!(parsed_l1.embedded_setup_lsp, rpl_l1.embedded_setup_lsp);
     }
 }

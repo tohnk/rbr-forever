@@ -1175,9 +1175,12 @@ impl CarTurntableRenderer {
         ));
         let avg_ride = 0.5 * (pose.front_ride_delta_m + pose.rear_ride_delta_m);
         let rake_pitch = ((pose.rear_ride_delta_m - pose.front_ride_delta_m) / 2.5).clamp(-0.04, 0.04);
+        // LH `.sgc` local space has front = -Z, rear = +Z; `from_rotation_x(a)` gives
+        // `y' = y cos(a) - z sin(a)`, so negating `rake_pitch` pitches nose (-Z) down & tail (+Z) up
+        // when rear ride height exceeds front ride height.
         let body_mat = car_rot
             * Mat4::from_translation(Vec3::new(0.0, avg_ride, 0.0))
-            * Mat4::from_rotation_x(rake_pitch)
+            * Mat4::from_rotation_x(-rake_pitch)
             * base_center;
 
         let mut models = [Mat4::IDENTITY; MAX_MODEL_SLOTS];

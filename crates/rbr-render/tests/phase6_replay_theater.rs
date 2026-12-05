@@ -89,10 +89,7 @@ fn make_replay_theater_hud(
         input_label: "RPL".to_string(),
         audio_label: "FMOD".to_string(),
         dash_mode,
-        warnings: HudWarnings {
-            headlights: true,
-            ..HudWarnings::default()
-        },
+        warnings: HudWarnings::default(),
         virtual_mirror_active: false,
         digidash_layout: None,
         minidash_layout: None,

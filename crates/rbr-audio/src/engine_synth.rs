@@ -175,6 +175,8 @@ pub struct EngineSynth {
     fallback_phase: f64,
     turbo_phase: f64,
     cabin_lp: Biquad,
+    /// Retail `audio.dat` `cars.ini` `Car%d_LowShelfAmp = 2.0 dB @ Car%d_LowShelfFrequency = 200.0 Hz` (`rbr:0x004b1810`).
+    low_shelf: Biquad,
     cabin_sr: f32,
 }
 
@@ -219,6 +221,7 @@ impl EngineSynth {
                 fallback_phase: 0.0,
                 turbo_phase: 0.0,
                 cabin_lp: Biquad::lowpass(48_000.0, 750.0, 0.707),
+                low_shelf: Biquad::low_shelf(48_000.0, 200.0, 2.0),
                 cabin_sr: 48_000.0,
             };
             return (synth, Some(oneshots));
@@ -250,6 +253,7 @@ impl EngineSynth {
                 fallback_phase: 0.0,
                 turbo_phase: 0.0,
                 cabin_lp: Biquad::lowpass(48_000.0, 750.0, 0.707),
+                low_shelf: Biquad::low_shelf(48_000.0, 200.0, 2.0),
                 cabin_sr: 48_000.0,
             },
             None,
@@ -290,6 +294,7 @@ impl EngineSynth {
             fallback_phase: 0.0,
             turbo_phase: 0.0,
             cabin_lp: Biquad::lowpass(48_000.0, 750.0, 0.707),
+            low_shelf: Biquad::low_shelf(48_000.0, 200.0, 2.0),
             cabin_sr: 48_000.0,
         }
     }
@@ -307,6 +312,7 @@ impl EngineSynth {
             fallback_phase: 0.0,
             turbo_phase: 0.0,
             cabin_lp: Biquad::lowpass(48_000.0, 750.0, 0.707),
+            low_shelf: Biquad::low_shelf(48_000.0, 200.0, 2.0),
             cabin_sr: 48_000.0,
         }
     }
@@ -318,8 +324,10 @@ impl EngineSynth {
             fmod.prepare(sr);
         }
         if (self.cabin_sr - sr).abs() > 0.5 {
-            // Retail `audio.dat` `cars.ini`: `InsideCutFrequency = 750.0`.
+            // Retail `audio.dat` `cars.ini`: `InsideCutFrequency = 750.0`,
+            // `Car%d_LowShelfAmp = 2.0 dB @ Car%d_LowShelfFrequency = 200.0 Hz` (`rbr:0x004b1810`).
             self.cabin_lp = Biquad::lowpass(sr, 750.0, 0.707);
+            self.low_shelf = Biquad::low_shelf(sr, 200.0, 2.0);
             self.cabin_sr = sr;
         }
     }
@@ -334,6 +342,7 @@ impl EngineSynth {
         self.fallback_phase = 0.0;
         self.turbo_phase = 0.0;
         self.cabin_lp.reset();
+        self.low_shelf.reset();
         for l in &mut self.on_load {
             l.reset();
         }
@@ -467,7 +476,7 @@ impl EngineSynth {
         self.turbo_phase = (self.turbo_phase + turbo_hz / f64::from(sr)) % 1.0;
         let turbo = (self.turbo_phase * std::f64::consts::TAU).sin() as f32 * turbo_env * 0.05;
 
-        let combined = raw + turbo;
+        let combined = self.low_shelf.process(raw + turbo);
         // Authentic retail `cars.ini` `InsideCutFrequency = 750.0` Hz cabin low-pass filter.
         let filtered = self.cabin_lp.process(combined);
         let out = if interior_view {

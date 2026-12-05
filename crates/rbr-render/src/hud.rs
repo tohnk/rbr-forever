@@ -707,21 +707,37 @@ impl HudDashMode {
     }
 }
 
-/// Six authentic RBR Digidash/Minidash warning indicator lamps (`Misc/digidash_*.ini` warning slots 0..6).
+/// Severity level for an authentic RBR Digidash/Minidash warning lamp (`RBR!0x0057a230` / `0x007d1900`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HudLampState {
+    #[default]
+    Off,
+    /// Steady warning threshold (`mode=1`: `> warn`, `mode=0`: `< warn`).
+    Warn,
+    /// Critical threshold (`0.5 s` blink at `RBR!0x0057a2f4`).
+    Critical,
+}
+
+/// Six authentic RBR Digidash/Minidash warning indicator lamps (`RBR!0x0057a230`, table `0x007d1900`,
+/// `Misc/digidash_*.ini` warning slots `0..6`).
+///
+/// Provenance: rbr_sse_non4gb:0x0057a230
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HudWarnings {
-    /// Slot 0: Coolant temperature warning (`> 108°C`).
-    pub coolant_hot: bool,
-    /// Slot 1: Radiator / engine damage warning.
-    pub radiator: bool,
-    /// Slot 2: Headlights / electrical indicator.
-    pub headlights: bool,
-    /// Slot 3: Gearbox / shift warning.
-    pub gearbox: bool,
-    /// Slot 4: Turbo / overboost warning.
-    pub turbo: bool,
-    /// Slot 5: Handbrake engaged indicator.
-    pub handbrake: bool,
+    /// Slot 0: Coolant temperature (`> 120°C` warn, `> 130°C` critical 0.5 s blink).
+    pub coolant: HudLampState,
+    /// Slot 1: Alternator health (`< 0.8` warn, `< 0.5` critical).
+    pub alternator: HudLampState,
+    /// Slot 2: Oil pump / pressure (`< 0.8` warn, `< 0.2` critical).
+    pub oil_pressure: HudLampState,
+    /// Slot 3: Battery voltage (`< 10.0 V` warn, `< 8.0 V` critical).
+    pub battery: HudLampState,
+    /// Slot 4: Engine stalled (`smoothed_omega <= 0.375 * idle_omega`, `mode=2` solid light).
+    pub engine_stalled: bool,
+    /// Slot 5: Unused in retail (`mov word [0x7d193c], 0` at `RBR!0x0057a2ed`, always OFF).
+    pub slot5_unused: bool,
+    /// True during the dark half of retail `RBR!0x0057a2f4`'s `0.5 s` critical-lamp blink cycle.
+    pub critical_blink_off: bool,
 }
 
 /// Supported interactive Replay Theater playback speed steps (`[0.25x..4x]`).
@@ -1603,8 +1619,27 @@ impl HudRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
+
+        let hud_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hud_uniform_buf"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let hud_encode_srgb = [if color_format.is_srgb() { 0.0f32 } else { 1.0 }, 0.0, 0.0, 0.0];
+        queue.write_buffer(&hud_uniform_buf, 0, bytemuck::cast_slice(&hud_encode_srgb));
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hud_bg"),
@@ -1621,6 +1656,10 @@ impl HudRenderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: hud_uniform_buf.as_entire_binding(),
                 },
             ],
         });
@@ -3185,8 +3224,10 @@ fn draw_digidash_cluster(
     let tmp_min_x = (gx + gw + 10.0 * s).min((ox + panel_w - tmp_w - 6.0 * s).max(ox + 6.0 * s));
     let tmp_x = raw_tmp_x.clamp(tmp_min_x, (ox + panel_w - tmp_w - 6.0 * s).max(tmp_min_x));
     let tmp_y = clamp_y(raw_tmp_y, 16.0 * s).min((spd_y - 26.0 * s).max(oy + 16.0 * s));
-    let tmp_col = if eng_temp >= 108.0 {
-        srgb(255, 68, 52, 1.0)
+    let tmp_col = if eng_temp > 130.0 {
+        srgb(255, 52, 44, 1.0)
+    } else if eng_temp > 120.0 {
+        srgb(255, 180, 36, 1.0)
     } else {
         srgb(142, 218, 245, 0.95)
     };
@@ -3224,24 +3265,42 @@ fn draw_digidash_cluster(
     let d2_y = clamp_y(raw_d2_y.max(d1_y + 14.0 * s), 14.0 * s);
     b.text(d1_x, d2_y, &d2_txt, 1.3 * s, srgb(248, 200, 88, 0.95));
 
-    // 8. Six authentic warning indicator lamps (`warning_pos[0..6]`)
+    // 8. Six authentic retail warning indicator lamps (`RBR!0x0057a230`, `0x007d1900`, 0.5 s critical blink).
+    let blink_on = !hud.warnings.critical_blink_off;
     let warn_specs = [
-        ("T", hud.warnings.coolant_hot, srgb(255, 62, 44, 1.0)),
-        ("R", hud.warnings.radiator, srgb(255, 130, 32, 1.0)),
-        ("L", hud.warnings.headlights, srgb(82, 210, 255, 1.0)),
-        ("G", hud.warnings.gearbox, srgb(255, 188, 32, 1.0)),
-        ("B", hud.warnings.turbo, srgb(255, 112, 36, 1.0)),
-        ("P", hud.warnings.handbrake, srgb(255, 48, 48, 1.0)),
+        ("T", hud.warnings.coolant),
+        ("A", hud.warnings.alternator),
+        ("O", hud.warnings.oil_pressure),
+        ("B", hud.warnings.battery),
+        (
+            "E",
+            if hud.warnings.engine_stalled {
+                HudLampState::Warn
+            } else {
+                HudLampState::Off
+            },
+        ),
+        ("-", HudLampState::Off),
     ];
     for (wi, &[wx, wy]) in layout.warning_pos.iter().enumerate() {
         if !(0..450).contains(&wx) || !(0..450).contains(&wy) {
             continue;
         }
-        let (lbl, active, lit_col) = warn_specs[wi];
+        let (lbl, lamp_state) = warn_specs[wi];
         let px = clamp_x(map_x(wx) - 10.0 * s, 16.0 * s);
         let py = clamp_y(map_y(wy) - 12.0 * s, 13.0 * s);
-        let bg = if active { lit_col } else { srgb(32, 38, 48, 0.65) };
-        let fg = if active { srgb(12, 14, 18, 1.0) } else { srgb(112, 124, 140, 0.72) };
+        let (bg, fg) = match (wi, lamp_state) {
+            (4, HudLampState::Warn) => (srgb(255, 52, 44, 1.0), srgb(12, 14, 18, 1.0)),
+            (_, HudLampState::Critical) => {
+                if blink_on {
+                    (srgb(255, 52, 44, 1.0), srgb(12, 14, 18, 1.0))
+                } else {
+                    (srgb(72, 24, 24, 0.72), srgb(180, 120, 120, 0.80))
+                }
+            }
+            (_, HudLampState::Warn) => (srgb(255, 180, 36, 1.0), srgb(12, 14, 18, 1.0)),
+            (_, HudLampState::Off) => (srgb(32, 38, 48, 0.65), srgb(112, 124, 140, 0.72)),
+        };
         b.rect(px, py, 16.0 * s, 13.0 * s, bg);
         let lw_txt = b.text_width(lbl, 1.05 * s);
         b.text(px + (16.0 * s - lw_txt) * 0.5, py + 2.8 * s, lbl, 1.05 * s, fg);
@@ -3532,26 +3591,44 @@ fn draw_minidash_cluster(
     };
     b.text(lbl_x, lbl_y, "KM/H", 1.0 * s, srgb(165, 180, 200, 0.9));
 
-    // 5. Six warning indicator lamps (`warning_pos[0..6]`)
+    // 5. Six authentic retail warning indicator lamps (`RBR!0x0057a230`, `0x007d1900`, 0.5 s critical blink).
+    let blink_on = !hud.warnings.critical_blink_off;
     let warn_specs = [
-        ("T", hud.warnings.coolant_hot, srgb(255, 62, 44, 1.0)),
-        ("R", hud.warnings.radiator, srgb(255, 130, 32, 1.0)),
-        ("L", hud.warnings.headlights, srgb(82, 210, 255, 1.0)),
-        ("G", hud.warnings.gearbox, srgb(255, 188, 32, 1.0)),
-        ("B", hud.warnings.turbo, srgb(255, 112, 36, 1.0)),
-        ("P", hud.warnings.handbrake, srgb(255, 48, 48, 1.0)),
+        ("T", hud.warnings.coolant),
+        ("A", hud.warnings.alternator),
+        ("O", hud.warnings.oil_pressure),
+        ("B", hud.warnings.battery),
+        (
+            "E",
+            if hud.warnings.engine_stalled {
+                HudLampState::Warn
+            } else {
+                HudLampState::Off
+            },
+        ),
+        ("-", HudLampState::Off),
     ];
     for (wi, &[wx, wy]) in layout.warning_pos.iter().enumerate() {
         if !(0..600).contains(&wx) || !(0..600).contains(&wy) {
             continue;
         }
-        let (lbl, active, lit_col) = warn_specs[wi];
+        let (lbl, lamp_state) = warn_specs[wi];
         let lw = 14.0 * s;
         let lh = 12.0 * s;
         let px = (map_x(wx) - lw * 0.5).clamp(ox + 6.0 * s, ox + panel_w - lw - 6.0 * s);
         let py = (map_y(wy) - lh * 0.5).clamp(oy + 6.0 * s, oy + dash_h - lh - 4.0 * s);
-        let bg = if active { lit_col } else { srgb(32, 38, 48, 0.65) };
-        let fg = if active { srgb(12, 14, 18, 1.0) } else { srgb(112, 124, 140, 0.72) };
+        let (bg, fg) = match (wi, lamp_state) {
+            (4, HudLampState::Warn) => (srgb(255, 52, 44, 1.0), srgb(12, 14, 18, 1.0)),
+            (_, HudLampState::Critical) => {
+                if blink_on {
+                    (srgb(255, 52, 44, 1.0), srgb(12, 14, 18, 1.0))
+                } else {
+                    (srgb(72, 24, 24, 0.72), srgb(180, 120, 120, 0.80))
+                }
+            }
+            (_, HudLampState::Warn) => (srgb(255, 180, 36, 1.0), srgb(12, 14, 18, 1.0)),
+            (_, HudLampState::Off) => (srgb(32, 38, 48, 0.65), srgb(112, 124, 140, 0.72)),
+        };
         b.rect(px, py, lw, lh, bg);
         let lw_txt = b.text_width(lbl, 0.95 * s);
         b.text(px + (lw - lw_txt) * 0.5, py + 2.5 * s, lbl, 0.95 * s, fg);
@@ -5941,6 +6018,66 @@ fn tail_truncate_path(b: &HudBatch<'_>, text: &str, scale: f32, max_w: f32) -> S
     format!("{ellipsis}{suffix}")
 }
 
+/// Windows an editable path string around `cursor_char_idx` so both mid-string edits and the caret
+/// stay visible inside `max_w`, returning `(visible_text, caret_offset_px)`.
+fn window_path_around_cursor(
+    b: &HudBatch<'_>,
+    text: &str,
+    cursor_char_idx: usize,
+    scale: f32,
+    max_w: f32,
+) -> (String, f32) {
+    if max_w <= 4.0 || text.is_empty() {
+        return (String::new(), 0.0);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor_char_idx.min(chars.len());
+    if b.text_width(text, scale) <= max_w {
+        let prefix: String = chars[..cursor].iter().collect();
+        return (text.to_string(), b.text_width(&prefix, scale));
+    }
+    let ellipsis = "...";
+    let ellipsis_w = b.text_width(ellipsis, scale);
+    let mut start = cursor;
+    let mut end = cursor;
+    let fits = |s: usize, e: usize| -> bool {
+        let mut w = if s > 0 { ellipsis_w } else { 0.0 }
+            + if e < chars.len() { ellipsis_w } else { 0.0 };
+        let seg: String = chars[s..e].iter().collect();
+        w += b.text_width(&seg, scale);
+        w <= max_w
+    };
+    let right_lookahead = (cursor + 8).min(chars.len());
+    while end < right_lookahead && fits(start, end + 1) {
+        end += 1;
+    }
+    while start > 0 && fits(start - 1, end) {
+        start -= 1;
+    }
+    while end < chars.len() && fits(start, end + 1) {
+        end += 1;
+    }
+    let mut shown = String::new();
+    if start > 0 {
+        shown.push_str(ellipsis);
+    }
+    for &ch in &chars[start..end] {
+        shown.push(ch);
+    }
+    if end < chars.len() {
+        shown.push_str(ellipsis);
+    }
+    let mut before_caret = String::new();
+    if start > 0 {
+        before_caret.push_str(ellipsis);
+    }
+    for &ch in &chars[start..cursor] {
+        before_caret.push(ch);
+    }
+    let caret_x = b.text_width(&before_caret, scale).min(max_w);
+    (shown, caret_x)
+}
+
 /// Hit-tests mouse coordinates against interactive controls in [`SetupOverlayState`].
 #[must_use]
 pub fn setup_hit_test(
@@ -6107,18 +6244,40 @@ fn draw_setup_overlay(
     let text_pad = 10.0 * s;
     let text_y = iy + (ih - HUD_FONT_CAP_UNIT * hud_effective_text_scale(path_scale)) * 0.5;
     if setup.path_input.is_empty() {
+        if setup.path_focused {
+            b.rect(
+                ix + text_pad,
+                iy + 6.0 * s,
+                2.0 * s,
+                ih - 12.0 * s,
+                srgb(255, 212, 92, 0.96),
+            );
+        }
         let ph = truncate_hud_text_to_width(
             "Type, paste (Cmd/Ctrl+V), or drop RBR folder path here...",
             path_scale,
             (iw - 2.0 * text_pad).max(16.0 * s),
         );
-        b.text(ix + text_pad, text_y, &ph, path_scale, srgb(112, 128, 150, 0.85));
+        b.text(
+            ix + text_pad + if setup.path_focused { 4.0 * s } else { 0.0 },
+            text_y,
+            &ph,
+            path_scale,
+            srgb(112, 128, 150, 0.85),
+        );
     } else {
-        let shown = tail_truncate_path(b, &setup.path_input, path_scale, (iw - 2.0 * text_pad - 6.0 * s).max(16.0 * s));
+        let max_path_w = (iw - 2.0 * text_pad - 6.0 * s).max(16.0 * s);
+        let (shown, caret_off) = window_path_around_cursor(
+            b,
+            &setup.path_input,
+            setup.cursor_char_idx,
+            path_scale,
+            max_path_w,
+        );
         b.text(ix + text_pad, text_y, &shown, path_scale, srgb(244, 248, 255, 0.98));
         if setup.path_focused {
-            let caret_x = (ix + text_pad + b.text_width(&shown, path_scale) + 2.0 * s)
-                .min(ix + iw - 6.0 * s);
+            let caret_x = (ix + text_pad + caret_off + 1.0 * s)
+                .clamp(ix + text_pad, ix + iw - 6.0 * s);
             b.rect(caret_x, iy + 6.0 * s, 2.0 * s, ih - 12.0 * s, srgb(255, 212, 92, 0.96));
         }
     }
@@ -6559,7 +6718,9 @@ impl ReplayTheaterLayout {
         };
         let avail_w = right_limit - 18.0 * s;
         let bar_w = avail_w.min(1040.0 * s);
-        if bar_w < 140.0 * s {
+        let compact_single_row = sh < 260.0 || (sh - 120.0 * s) < 110.0 * s;
+        let min_bar_w = if compact_single_row { 244.0 * s } else { 188.0 * s };
+        if bar_w < min_bar_w {
             return None;
         }
         let bar_x = if overlay.dash_mode == HudDashMode::Off {
@@ -6567,7 +6728,6 @@ impl ReplayTheaterLayout {
         } else {
             18.0 * s
         };
-        let compact_single_row = sh < 260.0 || (sh - 120.0 * s) < 110.0 * s;
         let (bar_h, bar_y) = if compact_single_row {
             let h = 42.0 * s;
             (h, (sh - h - 10.0 * s).max(8.0 * s))
@@ -6646,15 +6806,24 @@ impl ReplayTheaterLayout {
             speed_cycle_rect = Some([sx, speed_pill_y, (right_cursor - sx).max(0.0), speed_pill_h]);
             right_cursor = sx - 8.0 * s;
         }
+        // Guarantee strict non-overlapping timeline clearance even at wide speed labels (`0.25x`)
+        // and wide localized `clean_hide` pills on sub-360p / high-scale viewports.
+        if right_cursor < left_cursor + 14.0 * s {
+            return None;
+        }
 
         let time_x = (right_cursor - time_w).max(left_cursor + 32.0 * s);
         let time_actual_w = (right_cursor - time_x).max(0.0);
         let time_rect = [time_x, row1_y, time_actual_w, row1_h];
-        let timeline_r = (time_x - 10.0 * s).max(left_cursor + 24.0 * s);
-        let tl_w = (timeline_r - left_cursor).max(24.0 * s);
+        let timeline_r = (time_x - 10.0 * s)
+            .min(right_cursor - 2.0 * s)
+            .max(left_cursor + 12.0 * s);
+        let tl_w = (timeline_r - left_cursor).max(12.0 * s);
         let track_h = 6.0 * s;
         let timeline_track = [left_cursor, row1_y + (row1_h - track_h) * 0.5, tl_w, track_h];
-        let timeline_hit = [left_cursor - 6.0 * s, row1_y, tl_w + 12.0 * s, row1_h];
+        let hit_l = left_cursor - 6.0 * s;
+        let hit_r = (left_cursor + tl_w + 6.0 * s).min(right_cursor);
+        let timeline_hit = [hit_l, row1_y, (hit_r - hit_l).max(0.0), row1_h];
 
         let mut camera_rects = Vec::new();
         let mut camera_cycle_rect = None;
@@ -8658,8 +8827,8 @@ mod tests {
             audio_label: "FMOD".to_string(),
             dash_mode: HudDashMode::Minidash,
             warnings: HudWarnings {
-                coolant_hot: true,
-                headlights: true,
+                coolant: super::HudLampState::Warn,
+                alternator: super::HudLampState::Warn,
                 ..HudWarnings::default()
             },
             virtual_mirror_active: false,
@@ -8899,12 +9068,13 @@ mod tests {
                     audio_label: "FMOD".to_string(),
                     dash_mode: HudDashMode::Digidash,
                     warnings: HudWarnings {
-                        coolant_hot: true,
-                        radiator: true,
-                        headlights: true,
-                        gearbox: true,
-                        turbo: true,
-                        handbrake: true,
+                        coolant: super::HudLampState::Critical,
+                        alternator: super::HudLampState::Warn,
+                        oil_pressure: super::HudLampState::Critical,
+                        battery: super::HudLampState::Warn,
+                        engine_stalled: true,
+                        slot5_unused: false,
+                        critical_blink_off: false,
                     },
                     virtual_mirror_active: false,
                     digidash_layout: Some(Arc::new(layout.clone())),
@@ -11041,5 +11211,128 @@ mod tests {
         assert_eq!(rgba.len(), 640 * 360 * 4);
         assert!(renderer.last_hud_quad_count() > 20, "expected rich setup overlay quads");
         assert_eq!(renderer.pipelines_compiled(), base_pipelines);
+
+        // Audit M10: Rendering the exact same setup overlay to a non-sRGB `Rgba8Unorm` target
+        // must encode linear->sRGB so background & UI card brightness match `Rgba8UnormSrgb`!
+        let mut linear_renderer = crate::Renderer::new_headless_with_config(
+            &scene,
+            crate::RendererConfig {
+                color_format: wgpu::TextureFormat::Rgba8Unorm,
+                ..crate::RendererConfig::default()
+            },
+        )
+        .expect("headless non-sRGB renderer");
+        let setup_clone = SetupOverlayState {
+            path_input: "/Volumes/Extreme/rbr fast/out/rbr_game".to_string(),
+            cursor_char_idx: 10,
+            path_focused: true,
+            resolved_root: Some("/Volumes/Extreme/rbr fast/out/rbr_game".to_string()),
+            auto_unwrapped_note: None,
+            is_valid: true,
+            summary: "Ready: 100 stages & 85 cars".to_string(),
+            checks: vec![],
+            recent_paths: vec![],
+            picker_busy: false,
+            drag_hover_path: None,
+            status_message: None,
+            status_tone: MenuTone::Accent,
+            can_cancel: true,
+            config_path_label: "~/app_config.ini".to_string(),
+            saves_dir_label: "~/saves".to_string(),
+            hovered: SetupHit::None,
+        };
+        renderer.set_setup(Some(setup_clone.clone()));
+        linear_renderer.set_setup(Some(setup_clone));
+        let px_srgb = renderer.render_to_rgba8(640, 360, &cam).expect("srgb render");
+        let px_unorm = linear_renderer.render_to_rgba8(640, 360, &cam).expect("unorm render");
+        // Compare corner background clear pixel AND central setup card pixels (max channel diff <= 4 LSB).
+        let avg_luma = |buf: &[u8]| -> f64 {
+            let mut sum = 0u64;
+            for chunk in buf.as_chunks::<4>().0 {
+                sum += u64::from(chunk[0]) + u64::from(chunk[1]) + u64::from(chunk[2]);
+            }
+            sum as f64 / (buf.len() as f64 * 0.75)
+        };
+        let l_srgb = avg_luma(&px_srgb);
+        let l_unorm = avg_luma(&px_unorm);
+        assert!(
+            (l_srgb - l_unorm).abs() < 2.5,
+            "non-sRGB HUD/clear brightness must match sRGB target (srgb={l_srgb:.2}, unorm={l_unorm:.2})"
+        );
+
+        // Audit M11: `window_path_around_cursor` tracks mid-string cursor & empty-input caret.
+        let mut verts = Vec::new();
+        let mut inds = Vec::new();
+        let batch = super::HudBatch {
+            sw: 1280.0,
+            sh: 720.0,
+            verts: &mut verts,
+            inds: &mut inds,
+        };
+        let long_path = "/Users/rally_driver/Documents/RSF_Richard_Burns_Rally/Installation/Root";
+        let (vis_start, cx_start) = super::window_path_around_cursor(&batch, long_path, 0, 1.24, 180.0);
+        let (vis_mid, cx_mid) = super::window_path_around_cursor(&batch, long_path, 25, 1.24, 180.0);
+        let (vis_end, cx_end) = super::window_path_around_cursor(&batch, long_path, long_path.chars().count(), 1.24, 180.0);
+        assert!(vis_start.starts_with("/Users") && vis_start.ends_with("...") && cx_start == 0.0);
+        assert!(vis_mid.starts_with("...") && vis_mid.ends_with("...") && cx_mid > 0.0 && cx_mid < 180.0);
+        assert!(vis_end.starts_with("...") && vis_end.ends_with("Root") && cx_end > cx_mid);
+
+        // Audit L10: Narrow viewport (330x360, Digidash, hud_scale=1.35) must never let
+        // `timeline_hit` overlap `speed_cycle_rect` (returns None or strictly disjoint rects).
+        let narrow_ov = super::ReplayTheaterOverlay {
+            paused: false,
+            scrubbing: false,
+            clean_video: false,
+            show_restore_pill: false,
+            progress_01: 0.4,
+            time_text: "00:42.00".to_string(),
+            duration_text: "01:45.00".to_string(),
+            speed_scale: 1.0,
+            dash_mode: super::HudDashMode::Digidash,
+            hud_scale: 1.35,
+            split1_frac: None,
+            split2_frac: None,
+            reset_markers: Vec::new(),
+            cameras: Vec::new(),
+            active_camera: 0,
+            tv_zone_label: None,
+            hovered: None,
+            labels: super::ReplayTheaterLabels::default(),
+        };
+        if let Some(lay) = super::ReplayTheaterLayout::compute(330.0, 360.0, &narrow_ov)
+            && let Some(sr) = lay.speed_cycle_rect
+        {
+            assert!(
+                lay.timeline_hit[0] + lay.timeline_hit[2] <= sr[0] + 0.01,
+                "timeline_hit {:?} overlapped speed_cycle_rect {:?}",
+                lay.timeline_hit,
+                sr
+            );
+        }
+        // Audit R2-L1: sub-360p / wide speed label (`0.25x`) must never overlap timeline & speed_cycle.
+        let mut narrow_slow = narrow_ov.clone();
+        narrow_slow.speed_scale = 0.25;
+        assert!(
+            super::ReplayTheaterLayout::compute(377.0, 200.0, &narrow_slow).is_none(),
+            "377x200 at 0.25x / 1.35x HUD scale must suppress replay bar rather than overlap"
+        );
+        for &(w, h) in &[(349.0f32, 360.0f32), (377.0, 200.0), (420.0, 240.0)] {
+            if let Some(lay) = super::ReplayTheaterLayout::compute(w, h, &narrow_slow)
+                && let Some(sr) = lay.speed_cycle_rect
+            {
+                assert!(
+                    lay.timeline_track[0] + lay.timeline_track[2] < sr[0] - 0.5,
+                    "timeline_track {:?} touched speed_cycle_rect {:?} at {w}x{h}",
+                    lay.timeline_track,
+                    sr
+                );
+                assert!(
+                    lay.timeline_hit[2] > 0.0 && lay.timeline_hit[0] + lay.timeline_hit[2] <= sr[0],
+                    "timeline_hit {:?} invalid/overlapped {:?} at {w}x{h}",
+                    lay.timeline_hit,
+                    sr
+                );
+            }
+        }
     }
 }

@@ -44,6 +44,9 @@ pub struct PaceNoteCursorSnapshot {
     pub prev_dist_m: Option<f32>,
     pub active: Option<HudPaceNote>,
     pub notes_fingerprint: u64,
+    /// Sparse per-note firing distances (`(note_index, car_dist_when_fired_m)`) so reverse
+    /// re-arming after Quick Rewind / Checkpoint Recall matches the original run identically.
+    pub fired_at_dist_m: Vec<(u32, f32)>,
 }
 
 fn compute_next_link(note_id: u32, flags: u32, raw_gap: Option<f32>) -> Option<PaceNoteLink> {
@@ -339,16 +342,20 @@ impl PaceNoteScheduler {
     }
 
     /// Lightweight fingerprint of the current sorted pacenote list so practice snapshot restores
-    /// automatically detect Pacenote Editor mutations and fall back to [`Self::resync_for_practice`].
+    /// automatically detect Pacenote Editor mutations (note ID, flags, or distance) and fall back
+    /// to [`Self::resync_for_practice`].
     #[must_use]
     pub fn notes_fingerprint(&self) -> u64 {
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
         let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (self.notes.len() as u64);
+        h = h.wrapping_mul(FNV_PRIME);
         for n in &self.notes {
-            let word = (u64::from(n.note_id) << 32)
-                | (u64::from(n.flags) << 16)
-                | u64::from(n.distance_m.to_bits());
-            h ^= word;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= u64::from(n.note_id);
+            h = h.wrapping_mul(FNV_PRIME);
+            h ^= u64::from(n.flags);
+            h = h.wrapping_mul(FNV_PRIME);
+            h ^= u64::from(n.distance_m.to_bits());
+            h = h.wrapping_mul(FNV_PRIME);
         }
         h
     }
@@ -356,17 +363,24 @@ impl PaceNoteScheduler {
     /// Captures the scheduler cursor without cloning the `notes` vector.
     #[must_use]
     pub fn capture_cursor(&self) -> PaceNoteCursorSnapshot {
+        let fired_at_dist_m = self
+            .fired_at_dist_m
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| d.map(|dist| (i as u32, dist)))
+            .collect();
         PaceNoteCursorSnapshot {
             next_idx: self.next_idx,
             prev_dist_m: self.prev_dist_m,
             active: self.active.clone(),
             notes_fingerprint: self.notes_fingerprint(),
+            fired_at_dist_m,
         }
     }
 
-    /// Restores a previously captured cursor cleanly with zero audio burst.
-    /// If the note list was edited in Pacenote Editor since capture (`notes_fingerprint` mismatch),
-    /// falls back cleanly to [`Self::resync_for_practice`].
+    /// Restores a previously captured cursor cleanly with zero audio burst and exact reverse
+    /// re-arming thresholds. If the note list was edited in Pacenote Editor since capture
+    /// (`notes_fingerprint` mismatch), falls back cleanly to [`Self::resync_for_practice`].
     pub fn restore_cursor(
         &mut self,
         snap: &PaceNoteCursorSnapshot,
@@ -382,22 +396,14 @@ impl PaceNoteScheduler {
         } else {
             0.0
         };
-        let speed = if speed_mps.is_finite() {
-            speed_mps.max(0.0)
-        } else {
-            0.0
-        };
-        let lead_m = (38.0 + speed * self.callout_lead_s).clamp(38.0, 145.0);
         self.next_idx = snap.next_idx;
         self.prev_dist_m = snap.prev_dist_m.or(Some(dist));
         self.active = snap.active.clone();
+        self.fired_at_dist_m.clear();
         self.fired_at_dist_m.resize(self.notes.len(), None);
-        for (i, slot) in self.fired_at_dist_m.iter_mut().enumerate() {
-            if i < self.next_idx {
-                let d = self.notes[i].distance_m;
-                *slot = Some((d - lead_m).min(dist));
-            } else {
-                *slot = None;
+        for &(idx, fired_dist) in &snap.fired_at_dist_m {
+            if let Some(slot) = self.fired_at_dist_m.get_mut(idx as usize) {
+                *slot = Some(fired_dist);
             }
         }
     }
@@ -846,5 +852,61 @@ mod tests {
         );
         sched.restore_cursor(&snap, 100.0, 40.0);
         assert!(sched.update(100.5, 40.0, 0.016).is_empty());
+    }
+
+    #[test]
+    fn audit_m7_m8_fingerprint_detects_all_flag_edits_and_restore_preserves_fired_distances() {
+        // Audit M7: Previously `(flags << 16) | distance.to_bits()` collided on distances whose
+        // IEEE-754 upper 16 bits overlapped flag bits (`100.0 -> 0x42C8` masks CUT/TIGHTENS_BAD,
+        // `256.0 -> 0x4380` masks NO_LINK, `512.0 -> 0x4400` masks LONG).
+        let cases = [
+            (100.0f32, super::pacenote_flags::CUT),
+            (100.0, super::pacenote_flags::TIGHTENS_BAD),
+            (256.0, super::pacenote_flags::NO_LINK),
+            (512.0, super::pacenote_flags::LONG),
+        ];
+        for (dist, flg) in cases {
+            let s0 = PaceNoteScheduler::new(
+                vec![DlsCalloutNote { note_id: 4, flags: 0, distance_m: dist }],
+                PaceNoteCatalog::load_from_game_root(std::path::Path::new("/nonexistent")),
+            );
+            let s1 = PaceNoteScheduler::new(
+                vec![DlsCalloutNote { note_id: 4, flags: flg, distance_m: dist }],
+                PaceNoteCatalog::load_from_game_root(std::path::Path::new("/nonexistent")),
+            );
+            assert_ne!(
+                s0.notes_fingerprint(),
+                s1.notes_fingerprint(),
+                "toggling flag 0x{flg:x} at dist {dist} m must change notes_fingerprint"
+            );
+        }
+
+        // Audit M8: Note at 200 m fires at 40 m/s (`lead_m = 138 m`, real `fired_at = 62 m` ->
+        // `rearm_below = 44 m`). Car then slows to 0 m/s at 150 m (snapshot captured) and reverses
+        // to 130 m: restored cursor must preserve `fired_at = 62 m` and NOT spuriously re-arm!
+        let mut sched = PaceNoteScheduler::new(
+            vec![DlsCalloutNote { note_id: 4, flags: 0, distance_m: 200.0 }],
+            PaceNoteCatalog::load_from_game_root(std::path::Path::new("/nonexistent")),
+        );
+        sched.set_callout_lead_s(2.5);
+        let fired = sched.update(62.0, 40.0, 0.016);
+        assert_eq!(fired.len(), 1);
+        let _ = sched.update(150.0, 0.0, 0.016);
+        let snap = sched.capture_cursor();
+
+        // Original run reverses to 130 m -> stays fired (no re-arm).
+        let _ = sched.update(130.0, 0.0, 0.016);
+        assert!(sched.update(170.0, 0.0, 0.016).is_empty());
+
+        // Restored snapshot at 150 m, 0 m/s -> reverses to 130 m -> must match original identically!
+        sched.restore_cursor(&snap, 150.0, 0.0);
+        let _ = sched.update(130.0, 0.0, 0.016);
+        assert!(
+            sched.update(170.0, 0.0, 0.016).is_empty(),
+            "restored cursor must preserve exact fired_at_dist_m=62 m and not spuriously re-arm at 130 m"
+        );
+        // Reversing all the way past `62 - 18 = 44 m` (to 40 m) DOES re-arm cleanly.
+        let _ = sched.update(40.0, 0.0, 0.016);
+        assert_eq!(sched.update(170.0, 0.0, 0.016).len(), 1);
     }
 }

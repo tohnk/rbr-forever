@@ -24,9 +24,10 @@ use thiserror::Error;
 
 pub use body_collision::{
     ChassisProbe, ChassisStepReport, DamageZone, DynamicPropBody, DynamicPropKind,
-    MAX_DYNAMIC_PROPS, STATIC_HARD_CONTACT_MIN_APPROACH_MPS, apply_zone_impact_damage,
-    build_chassis_probes, push_dynamic_prop, solve_hard_contact_impulse,
-    solve_hard_contact_impulse_classified, step_chassis_collision, step_dynamic_props,
+    MAX_DYNAMIC_PROPS, NGP_DAMAGE_REF_INV_MASS, STATIC_HARD_CONTACT_MIN_APPROACH_MPS,
+    apply_zone_impact_damage, apply_zone_impact_damage_for_mass, build_chassis_probes,
+    push_dynamic_prop, solve_hard_contact_impulse, solve_hard_contact_impulse_classified,
+    step_chassis_collision, step_dynamic_props,
 };
 pub use car_config::{
     ActiveDiffMap, BrakeFadeConfig, BrakeThermalWheelConfig, CarPhysicsConfig, ChassisBoundsConfig,

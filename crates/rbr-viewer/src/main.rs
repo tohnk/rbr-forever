@@ -79,7 +79,7 @@ use rbr_render::renderer::request_device;
 use rbr_render::{
     AssetCache, Atmosphere, Camera, CameraPreset, CarLoadOptions, DEFAULT_MAX_CACHE_BYTES,
     DetachedPanelPose, DriverAnimInput, DynamicPropRenderItem, EffectSurfaceKind,
-    HudBannerDisplay, HudBannerKind, HudCustomization, HudDashMode, HudNoteDirection,
+    HudBannerDisplay, HudBannerKind, HudCustomization, HudDashMode, HudLampState, HudNoteDirection,
     HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers,
     HudPracticeBadge, HudState, HudWarnings, LoadingOverlayState, MenuHit, MenuTab, MenuTone,
     PaceNoteEditorHit, PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay,
@@ -614,6 +614,9 @@ struct DrivingRig<A = Option<AudioEngine>> {
     spectator_reset_cooldown_s: f32,
     active_pacenote_voice: Option<(String, String)>,
     pacenote_catalog_reloads: usize,
+    /// Fingerprint of the last saved (or stage-default) pacenote list so reopening `[O]`
+    /// accurately reports unsaved edits even when an older override file exists on disk.
+    saved_notes_fingerprint: u64,
     practice_rewind: PracticeRewindBuffer,
     practice_checkpoint: Option<PracticeCheckpoint>,
     telemetry_history: TelemetryHistory,
@@ -718,6 +721,7 @@ impl<A> DrivingRig<A> {
             spectator_reset_cooldown_s: self.spectator_reset_cooldown_s,
             active_pacenote_voice: self.active_pacenote_voice,
             pacenote_catalog_reloads: self.pacenote_catalog_reloads,
+            saved_notes_fingerprint: self.saved_notes_fingerprint,
             practice_rewind: self.practice_rewind,
             practice_checkpoint: self.practice_checkpoint,
             telemetry_history: self.telemetry_history,
@@ -1492,6 +1496,7 @@ fn build_driving_rig_prepared(
     let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, 1280));
     let prev_gear_idx = sim.state.gear_idx;
     let prev_detached_panels = sim.state.damage.panel_detached;
+    let saved_notes_fingerprint = session.pacenotes.notes_fingerprint();
 
     Ok((
         DrivingRig {
@@ -1541,6 +1546,7 @@ fn build_driving_rig_prepared(
             active_pacenote_voice: pacenote_opts
                 .map(|(voice, style, _)| (voice.to_string(), style.to_string())),
             pacenote_catalog_reloads: 0,
+            saved_notes_fingerprint,
             practice_rewind: PracticeRewindBuffer::new(),
             practice_checkpoint: None,
             telemetry_history: TelemetryHistory::new(),
@@ -2465,20 +2471,67 @@ fn build_hud_state_localized(
         "OFF".to_string()
     };
 
-    let engine_temp_c = (st.engine_coolant_temp_k - 273.15).clamp(40.0, 140.0);
+    let engine_temp_c = (st.engine_coolant_temp_k - 273.15).clamp(40.0, 150.0);
     let distance_driven_m = (sess.stage_length_m() - sess.distance_to_finish_m()).max(0.0);
+    // Authentic 6-slot retail warning lamp mapping (`RBR!0x0057a230`, table `0x007d1900`):
+    // Slot 0 coolant (>120 warn / >130 crit), Slot 1 alternator (<0.8 / <0.5),
+    // Slot 2 oil pump (<0.8 / <0.2), Slot 3 battery V (<10 V / <8 V),
+    // Slot 4 engine stalled (omega <= 0.375 * idle_omega), Slot 5 forced OFF.
+    let coolant = if engine_temp_c > 130.0 {
+        HudLampState::Critical
+    } else if engine_temp_c > 120.0 {
+        HudLampState::Warn
+    } else {
+        HudLampState::Off
+    };
+    let alt_health = if st.hydrolocked {
+        0.0
+    } else {
+        st.damage.engine_health.clamp(0.0, 1.0)
+    };
+    let alternator = if alt_health < 0.5 {
+        HudLampState::Critical
+    } else if alt_health < 0.8 {
+        HudLampState::Warn
+    } else {
+        HudLampState::Off
+    };
+    let oil_health = st
+        .damage
+        .engine_health
+        .min(st.damage.oil_level)
+        .min(1.0 - st.damage.oil_sump_damage)
+        .clamp(0.0, 1.0);
+    let oil_pressure = if oil_health < 0.2 {
+        HudLampState::Critical
+    } else if oil_health < 0.8 {
+        HudLampState::Warn
+    } else {
+        HudLampState::Off
+    };
+    let battery_v = 12.0 * alt_health;
+    let battery = if battery_v < 8.0 {
+        HudLampState::Critical
+    } else if battery_v < 10.0 {
+        HudLampState::Warn
+    } else {
+        HudLampState::Off
+    };
+    let idle_rpm = rig.sim.config.engine.idle_rpm.max(500.0);
+    let alive_rpm_thresh = if rig.sim.config.engine.is_ngp_engine {
+        0.375 * idle_rpm
+    } else {
+        40.0 * (60.0 / std::f32::consts::TAU)
+    };
+    let engine_stalled = st.stalled || st.hydrolocked || st.engine_rpm <= alive_rpm_thresh;
     let warnings = HudWarnings {
-        coolant_hot: engine_temp_c >= 108.0,
-        radiator: st.damage.radiator_damage > 0.25
-            || st.damage.engine_health < 0.70
-            || st.hydrolocked,
-        headlights: st.headlights_on,
-        gearbox: st.damage.clutch_health < 0.65
-            || st.gearbox_health < 0.70
-            || st.clutch_thermal_fade > 0.12
-            || st.stalled,
-        turbo: st.damage.turbo_damage > 0.25 || st.turbo_spool > 0.92,
-        handbrake: rig.last_inputs.handbrake > 0.20,
+        coolant,
+        alternator,
+        oil_pressure,
+        battery,
+        engine_stalled,
+        slot5_unused: false,
+        critical_blink_off: ((sess.race_time_s.max(0.0) * 2.0) as u32) % 2 == 1,
     };
     let mechanical_alert = if st.hydrolocked {
         Some("ENGINE HYDROLOCKED - DEEP WATER IMMERSION!".to_string())
@@ -2751,11 +2804,7 @@ fn build_replay_hud_state_localized(
         } else {
             HudDashMode::Off
         },
-        warnings: HudWarnings {
-            headlights: rig.headlights_on,
-            handbrake: f.handbrake > 0.2,
-            ..HudWarnings::default()
-        },
+        warnings: HudWarnings::default(),
         virtual_mirror_active: resolve_rearview_mirror_flags(
             rig.cam_mode,
             rig.virtual_mirror_enabled && !rig.clean_video && hud_config.show_virtual_mirror,
@@ -2816,10 +2865,7 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
         } else {
             HudDashMode::Off
         },
-        warnings: HudWarnings {
-            headlights: rig.headlights_on,
-            ..HudWarnings::default()
-        },
+        warnings: HudWarnings::default(),
         virtual_mirror_active: resolve_rearview_mirror_flags(
             rig.cam_mode,
             rig.virtual_mirror_enabled,
@@ -4970,6 +5016,9 @@ struct PaceNoteEditorSession {
     /// `0` = ALL categories, `1..=N` = `catalog.categories()[category_idx - 1]`.
     category_idx: usize,
     dirty: bool,
+    /// True once any note mutation ran in this editor session (so closing mid-stage calls
+    /// `resync_for_practice` to avoid burst-firing already-called notes in the lead window).
+    mutated_in_session: bool,
     has_saved_override: bool,
     confirm_reset: bool,
     status_message: Option<String>,
@@ -5926,12 +5975,13 @@ impl ViewerApp {
             .map_or(0, |n| editor_category_index_for_note(rig.session.pacenotes.catalog(), n.note_id));
         let has_saved_override =
             StagePaceNoteOverrides::override_path(&self.cli.saves_dir, &rig.stage_spec).is_file();
-        let dirty = !has_saved_override && rig.session.pacenotes.is_modified_from_default();
+        let dirty = rig.session.pacenotes.notes_fingerprint() != rig.saved_notes_fingerprint;
 
         self.pacenote_editor = Some(PaceNoteEditorSession {
             selected_row,
             category_idx,
             dirty,
+            mutated_in_session: false,
             has_saved_override,
             confirm_reset: false,
             status_message: None,
@@ -5943,11 +5993,17 @@ impl ViewerApp {
     }
 
     fn close_pacenote_editor(&mut self) {
-        if self.pacenote_editor.take().is_some() {
-            if let Some(rig) = self.rig.as_mut()
-                && let Some(audio) = rig.audio.as_mut()
-            {
-                audio.clear_codriver_preview();
+        if let Some(session) = self.pacenote_editor.take() {
+            if let Some(rig) = self.rig.as_mut() {
+                if session.mutated_in_session && matches!(rig.session.phase, StagePhase::Running) {
+                    rig.session.pacenotes.resync_for_practice(
+                        rig.session.projection.distance_m,
+                        rig.sim.state.forward_speed_mps,
+                    );
+                }
+                if let Some(audio) = rig.audio.as_mut() {
+                    audio.clear_codriver_preview();
+                }
             }
             self.keys_down.clear();
             self.input_mgr.reset_steering_state();
@@ -6184,6 +6240,7 @@ impl ViewerApp {
                         {
                             ed.selected_row = new_idx;
                             ed.dirty = true;
+                            ed.mutated_in_session = true;
                             if let Some(h) =
                                 rig.session.pacenotes.format_editor_note_at(new_idx, car_dist)
                             {
@@ -6207,6 +6264,7 @@ impl ViewerApp {
                     {
                         ed.selected_row = new_idx;
                         ed.dirty = true;
+                        ed.mutated_in_session = true;
                         ed.status_message = Some(format!("MOVED TO {:.1}M", new_dist));
                         ed.status_tone = MenuTone::Accent;
                         sfx = Some(UiSfxKind::CursorUp);
@@ -6224,6 +6282,7 @@ impl ViewerApp {
                     {
                         ed.selected_row = new_idx;
                         ed.dirty = true;
+                        ed.mutated_in_session = true;
                         ed.status_message = Some(format!("SNAPPED TO CAR @ {:.1}M", car_dist));
                         ed.status_tone = MenuTone::Accent;
                         sfx = Some(UiSfxKind::Confirm);
@@ -6241,6 +6300,7 @@ impl ViewerApp {
                     {
                         ed.selected_row = new_idx;
                         ed.dirty = true;
+                        ed.mutated_in_session = true;
                         sfx = Some(UiSfxKind::Confirm);
                     }
                 }
@@ -6256,6 +6316,7 @@ impl ViewerApp {
                     {
                         ed.selected_row = new_idx;
                         ed.dirty = true;
+                        ed.mutated_in_session = true;
                         let is_off = (updated.flags & pacenote_flags::NO_LINK) != 0;
                         ed.status_message = Some(if is_off {
                             "LINK SUPPRESSED (NO LINK)".to_string()
@@ -6285,6 +6346,7 @@ impl ViewerApp {
                 );
                 ed.selected_row = inserted;
                 ed.dirty = true;
+                ed.mutated_in_session = true;
                 ed.status_message = Some(format!("ADDED NOTE @ {:.0}M", car_dist));
                 ed.status_tone = MenuTone::Good;
                 sfx = Some(UiSfxKind::Confirm);
@@ -6299,6 +6361,7 @@ impl ViewerApp {
                     let new_len = rig.session.pacenotes.note_count();
                     ed.selected_row = ed.selected_row.min(new_len.saturating_sub(1));
                     ed.dirty = true;
+                    ed.mutated_in_session = true;
                     ed.status_message = Some(format!("DELETED NOTE ({new_len} REMAINING)"));
                     ed.status_tone = MenuTone::Warning;
                     sfx = Some(UiSfxKind::Back);
@@ -6314,6 +6377,7 @@ impl ViewerApp {
                     Ok(_) => {
                         ed.dirty = false;
                         ed.has_saved_override = true;
+                        rig.saved_notes_fingerprint = rig.session.pacenotes.notes_fingerprint();
                         ed.status_message = Some(format!("SAVED OVERRIDES ({} NOTES)", ov.notes.len()));
                         ed.status_tone = MenuTone::Good;
                         sfx = Some(UiSfxKind::Confirm);
@@ -6338,7 +6402,9 @@ impl ViewerApp {
                         &rig.stage_spec,
                     );
                     ed.dirty = false;
+                    ed.mutated_in_session = true;
                     ed.has_saved_override = false;
+                    rig.saved_notes_fingerprint = rig.session.pacenotes.notes_fingerprint();
                     ed.confirm_reset = false;
                     ed.selected_row = nearest_pacenote_row(rig.session.pacenotes.notes(), car_dist);
                     ed.status_message = Some("RESET TO STAGE DEFAULT".to_string());
@@ -7181,6 +7247,61 @@ impl ViewerApp {
                         self.input_mgr.bindings(),
                         Some(&self.menu),
                     );
+                } else if let Some(rrig) = self.replay_rig.as_mut() {
+                    // Audit L13: Sync replay frame-0 pose, camera, and HUD immediately on GPU scene
+                    // commit so async replay entry never flashes 1 unposed frame at `start_pose`.
+                    if let Some(pose) = rrig.player.advance(0.0) {
+                        let car_pos_phys = Vec3::from(pose.frame.car_origin_phys);
+                        let (proj, _) = rrig.driveline.advance_replay_cursor(
+                            &rrig.player.recording.frames,
+                            pose.frame.time_s,
+                            car_pos_phys,
+                            pose.frame.flags,
+                            &mut rrig.tv_driveline_cursor,
+                            true,
+                        );
+                        rrig.tv_driveline_proj = Some(proj);
+                        if rrig.cam_mode == DriveCameraMode::TracksideTv {
+                            let tv = rrig.tv_cam.evaluate(proj.distance_m, car_pos_phys, Vec3::ZERO, 0.0);
+                            rrig.last_tv_frame = Some(tv);
+                            rrig.smooth_cam_eye = tv.eye_render;
+                            rrig.smooth_cam_target = tv.target_render;
+                            self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg);
+                        } else if rrig.cam_mode != DriveCameraMode::FreeFly {
+                            let aspect = self.width as f32 / self.height.max(1) as f32;
+                            self.camera = compute_chase_camera_from_pose(
+                                pose.body_render_mat,
+                                pose.render_cog_pos,
+                                pose.render_forward,
+                                self.scene.car_ini.as_ref(),
+                                self.scene.car_ground_offset_y,
+                                aspect,
+                                rrig.cam_mode,
+                                &mut rrig.smooth_cam_eye,
+                                &mut rrig.smooth_cam_target,
+                                0.0,
+                            );
+                        }
+                        let init_vel = pose.render_forward.normalize_or(Vec3::Z)
+                            * (pose.frame.speed_kmh / 3.6);
+                        sync_renderer_to_replay_pose_localized(
+                            &mut renderer,
+                            rrig,
+                            &pose,
+                            init_vel,
+                            0.0,
+                            Some(&self.menu),
+                        );
+                        rrig.prev_replay_pos_r = Some(pose.render_cog_pos);
+                        rrig.prev_replay_time_s = pose.frame.time_s;
+                        rrig.prev_replay_wheel_spin = pose.cumulative_wheel_travel_rad;
+                        rrig.prev_replay_gear = pose.frame.gear_idx;
+                    } else {
+                        let (mirror_rtt, mirror_virtual) =
+                            resolve_rearview_mirror_flags(rrig.cam_mode, rrig.virtual_mirror_enabled);
+                        renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
+                        renderer.set_hud(Some(build_empty_replay_hud_state(rrig)));
+                    }
                 }
                 self.renderer = Some(renderer);
                 // Free duplicate CPU scene vertex/index/texture buffers after GPU upload succeeds
@@ -9001,16 +9122,19 @@ impl ViewerApp {
                 };
                 self.prev_cam_eye = Some(self.camera.eye);
 
+                let frame_dt = (pose.frame.time_s - rrig.prev_replay_time_s).max(0.0);
                 let replay_fwd_disp = rrig.prev_replay_pos_r.and_then(|prev_pos| {
                     let d = pose.render_cog_pos - prev_pos;
                     (d.length_squared() > 1e-6)
                         .then(|| d.dot(pose.render_forward.normalize_or(Vec3::NEG_Z)))
                 });
+                // Audit L14: Divide displacement by replay `frame_dt` (not wall-clock `dt`) so
+                // Trackside TV Doppler & precipitation remain physically accurate at 0.25x..4x.
                 let car_vel_r = if let Some(prev_pos) = rrig.prev_replay_pos_r
-                    && dt > 1e-4
+                    && frame_dt > 1e-4
                     && !rrig.player.paused
                 {
-                    let v = (pose.render_cog_pos - prev_pos) / dt;
+                    let v = (pose.render_cog_pos - prev_pos) / frame_dt;
                     if v.length() < 120.0 { v } else { Vec3::ZERO }
                 } else {
                     pose.render_forward.normalize_or(Vec3::Z) * (pose.frame.speed_kmh / 3.6)
@@ -9061,7 +9185,6 @@ impl ViewerApp {
                     interior,
                 );
 
-                let frame_dt = (pose.frame.time_s - rrig.prev_replay_time_s).max(0.0);
                 // Measure wheel speeds directly from `ReplayPlayer`'s monotonic cumulative wheel
                 // travel (`pose.cumulative_wheel_travel_rad`, `unwrapped_spin = true`) so skipped
                 // frames, reversals, or variable display cadences never re-unwrap or lose tread travel!
@@ -9373,80 +9496,89 @@ impl ViewerApp {
                     eprintln!("Warning: {err}");
                     self.menu.status_message = Some(format!("REPLAY SAVE FAILED: {err}"));
                 }
-                let pb_rpl_path = self.menu.replay_path_for_stage(&rig.stage_spec);
-                let school_eval = evaluate_viewer_school_grade(
-                    &self.menu,
-                    self.school_tracker.as_ref(),
-                    res.total_time_s,
-                );
-                let practice_tainted = res.practice_tainted;
-                // CRITICAL: never consume the Campaign/Hotseat one-shot attempt token on a
-                // practice-tainted finish so pressing `[R]` still retains an official attempt!
-                let attempt_token = if practice_tainted {
-                    None
+                if let Some(reason) = res.retired_reason {
+                    // Authentic retail stage retirement (`RBR!0x00579df0`): preserve the
+                    // `RETIRED` banner (`reason.label()`), never save a PB/ghost or consume
+                    // `run_attempt_token`, and record Rally School failure / retry note without
+                    // mislabeling clean retirements as practice-tainted runs.
+                    let _ = self.menu.record_retirement_for_context(reason);
                 } else {
-                    rig.run_attempt_token.take()
-                };
-                let mut saved_pb_replay_path: Option<String> = None;
-                if self.menu.would_record_pb(
-                    &rig.stage_spec,
-                    res.total_time_s,
-                    &school_eval,
-                    attempt_token,
-                    practice_tainted,
-                ) {
-                    match rec.save_to_file(&pb_rpl_path) {
-                        Ok(()) => {
-                            saved_pb_replay_path =
-                                Some(pb_rpl_path.to_string_lossy().to_string());
+                    let pb_rpl_path = self.menu.replay_path_for_stage(&rig.stage_spec);
+                    let school_eval = evaluate_viewer_school_grade(
+                        &self.menu,
+                        self.school_tracker.as_ref(),
+                        res.total_time_s,
+                    );
+                    let practice_tainted = res.practice_tainted;
+                    // CRITICAL: never consume the Campaign/Hotseat one-shot attempt token on a
+                    // practice-tainted finish so pressing `[R]` still retains an official attempt!
+                    let attempt_token = if practice_tainted {
+                        None
+                    } else {
+                        rig.run_attempt_token.take()
+                    };
+                    let mut saved_pb_replay_path: Option<String> = None;
+                    if self.menu.would_record_pb(
+                        &rig.stage_spec,
+                        res.total_time_s,
+                        &school_eval,
+                        attempt_token,
+                        practice_tainted,
+                    ) {
+                        match rec.save_to_file(&pb_rpl_path) {
+                            Ok(()) => {
+                                saved_pb_replay_path =
+                                    Some(pb_rpl_path.to_string_lossy().to_string());
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "Warning: failed to save PB replay '{}': {err}",
+                                    pb_rpl_path.display()
+                                );
+                            }
                         }
-                        Err(err) => {
-                            eprintln!(
-                                "Warning: failed to save PB replay '{}': {err}",
-                                pb_rpl_path.display()
-                            );
+                        let stage_id = resolve_stage_id_from_spec(&rig.stage_spec);
+                        if stage_id != 0 {
+                            let car_slot =
+                                resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc)
+                                    .unwrap_or(0) as u16;
+                            let gho_path = pb_rpl_path.with_extension("gho");
+                            if let Some(parent) = gho_path.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            let gho =
+                                GhoGhostFile::from_replay_recording(&rec, stage_id, car_slot);
+                            if let Err(err) = fs::write(&gho_path, gho.encode_gho()) {
+                                eprintln!(
+                                    "Warning: failed to save PB ghost '{}': {err}",
+                                    gho_path.display()
+                                );
+                            }
                         }
                     }
-                    let stage_id = resolve_stage_id_from_spec(&rig.stage_spec);
-                    if stage_id != 0 {
-                        let car_slot =
-                            resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc)
-                                .unwrap_or(0) as u16;
-                        let gho_path = pb_rpl_path.with_extension("gho");
-                        if let Some(parent) = gho_path.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        let gho = GhoGhostFile::from_replay_recording(&rec, stage_id, car_slot);
-                        if let Err(err) = fs::write(&gho_path, gho.encode_gho()) {
-                            eprintln!(
-                                "Warning: failed to save PB ghost '{}': {err}",
-                                gho_path.display()
-                            );
-                        }
+                    let (is_pb, mode_banner) = self.menu.submit_finish_for_context(
+                        &rig.stage_spec,
+                        res.raw_time_s,
+                        res.penalties_s,
+                        res.split1_s,
+                        res.split2_s,
+                        &rig.sim.config.name,
+                        Some(&rig.car_sgc),
+                        Some(&rig.launching_profile_name),
+                        saved_pb_replay_path,
+                        rig.sim.damage(),
+                        school_eval,
+                        attempt_token,
+                        practice_tainted,
+                    );
+                    if is_pb && let Some(b) = rig.session.banner.as_mut() {
+                        b.title = "NEW PERSONAL BEST!".to_string();
                     }
-                }
-                let (is_pb, mode_banner) = self.menu.submit_finish_for_context(
-                    &rig.stage_spec,
-                    res.raw_time_s,
-                    res.penalties_s,
-                    res.split1_s,
-                    res.split2_s,
-                    &rig.sim.config.name,
-                    Some(&rig.car_sgc),
-                    Some(&rig.launching_profile_name),
-                    saved_pb_replay_path,
-                    rig.sim.damage(),
-                    school_eval,
-                    attempt_token,
-                    practice_tainted,
-                );
-                if is_pb && let Some(b) = rig.session.banner.as_mut() {
-                    b.title = "NEW PERSONAL BEST!".to_string();
-                }
-                if let (Some(note), Some(b)) = (mode_banner, rig.session.banner.as_mut()) {
-                    b.subtitle = note;
+                    if let (Some(note), Some(b)) = (mode_banner, rig.session.banner.as_mut()) {
+                        b.subtitle = note;
+                    }
                 }
             }
 
@@ -10667,7 +10799,7 @@ impl ApplicationHandler for ViewerApp {
                 button: MouseButton::Right,
                 ..
             } => {
-                if self.active_load.is_none() && self.menu.open {
+                if self.active_load.is_none() && self.setup_overlay.is_none() && self.menu.open {
                     let overlay = self.menu.to_overlay_state();
                     if menu_hit_test((self.width, self.height), self.mouse_pos, &overlay)
                         == MenuHit::CarPreview
@@ -10677,7 +10809,7 @@ impl ApplicationHandler for ViewerApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.active_load.is_some() {
+                if self.active_load.is_some() || self.setup_overlay.is_some() {
                     return;
                 }
                 if self.menu.open {
@@ -17832,6 +17964,7 @@ mod tests {
             tyres_changed: 0,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
             practice_tainted: false,
+            retired_reason: None,
         };
         let overlay =
             menu.build_post_stage_results(&res, "Maps/track-83_M", "BASIC LESSON 3", None);
@@ -18477,6 +18610,7 @@ mod tests {
             tyres_changed: 0,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
             practice_tainted: false,
+            retired_reason: None,
         };
         let ss_overlay =
             menu.build_post_stage_results(&sample_res, "Maps/track-41_O", "HARWOOD", None);
@@ -18642,6 +18776,7 @@ mod tests {
             tyres_changed: 0,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
             practice_tainted: false,
+            retired_reason: None,
         };
         let overlay = menu.build_post_stage_results(&res, "Maps/track-40_O", "TRACK 40", None);
         assert!(
@@ -18958,7 +19093,7 @@ mod tests {
             "replay HUD must report real surface material name instead of hardcoded REPLAY"
         );
         assert_eq!(hud.audio_label, "OFF");
-        assert!(hud.warnings.headlights);
+        assert!(!hud.warnings.slot5_unused);
         rrig.audio_muted = true;
         assert_eq!(super::build_replay_hud_state(&rrig, &pose).audio_label, "MUTE");
 
@@ -21009,6 +21144,7 @@ mod tests {
             tyres_changed: 0,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
             practice_tainted: false,
+            retired_reason: None,
         };
         let overlay = app.menu.build_post_stage_results(
             &sample_res,
@@ -21049,7 +21185,7 @@ mod tests {
             &rbr_physics::VehicleDamageState::default(),
             45,
             1,
-            1,
+            2,
         ));
         app.menu.active_campaign = Some(camp);
         assert!(app.menu.in_service_park());
@@ -21909,6 +22045,7 @@ mod tests {
             impact_count: 0,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
             practice_tainted: false,
+            retired_reason: None,
         };
         let post_res = menu.build_post_stage_results(&res, "Maps/track-41_O", "Harwood", None);
         assert_eq!(post_res.title, "РЕЗУЛЬТАТЫ СУ");
@@ -22236,6 +22373,36 @@ mod tests {
         );
         assert!(!ov_path.is_file(), "confirmed Reset must delete saved override file");
         app.close_pacenote_editor();
+
+        // 4b. Audit M12 & L12: Editing a pacenote mid-stage at rally speed (35 m/s) and closing `[O]`
+        //     must (a) call `resync_for_practice` so frame 1 emits 0 audio burst, and (b) preserve
+        //     `dirty == true` on reopen even after an earlier override file was saved on disk!
+        {
+            let rig = app.rig.as_mut().unwrap();
+            rig.session.phase = rbr_gameplay::StagePhase::Running;
+            rig.session.projection.distance_m = 100.0;
+            rig.sim.state.forward_speed_mps = 35.0;
+        }
+        assert!(app.open_pacenote_editor());
+        app.apply_pacenote_editor_hit(rbr_render::PaceNoteEditorHit::SaveOverrides);
+        assert!(!app.pacenote_editor.as_ref().unwrap().dirty);
+        app.apply_pacenote_editor_hit(rbr_render::PaceNoteEditorHit::NudgeDistance(5));
+        assert!(app.pacenote_editor.as_ref().unwrap().dirty);
+        app.close_pacenote_editor();
+        assert!(app.open_pacenote_editor());
+        assert!(
+            app.pacenote_editor.as_ref().unwrap().dirty,
+            "reopening pacenote editor after editing with an existing override on disk must keep dirty=true"
+        );
+        app.close_pacenote_editor();
+        {
+            let rig = app.rig.as_mut().unwrap();
+            let burst = rig.session.pacenotes.update(100.5, 35.0, 0.016);
+            assert!(
+                burst.is_empty(),
+                "closing pacenote editor mid-stage after an edit must not burst-fire notes: {burst:?}"
+            );
+        }
 
         // 5. Replay mode `[O]` isolation: no-op when only replay_rig is active.
         app.rig = None;
@@ -23193,6 +23360,70 @@ mod tests {
         assert!(app.setup_overlay.is_none());
         assert!(app.menu.open);
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn audit_r2_retirement_ui_and_submission_decoupling() {
+        let root = std::path::PathBuf::from("out/rbr_game");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_audit_r2_retire_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut menu = super::LauncherMenu::new(
+            &root,
+            tmp_dir.clone(),
+            None,
+            None,
+            "dry",
+            true,
+            true,
+        );
+        menu.active_run_mode = super::ActiveRunMode::SingleStage;
+        let token_before = menu.active_run_attempt_token();
+        let note =
+            menu.record_retirement_for_context(rbr_gameplay::StageRetireReason::TerminalDamage);
+        assert!(note.contains("TERMINAL DAMAGE"), "got {note}");
+        assert!(!note.contains("PRACTICE"), "clean retirement must not say PRACTICE: {note}");
+        assert_eq!(menu.active_run_attempt_token(), token_before, "retirement must keep retry token");
+        assert!(menu.records.get("Maps/track-41_O").is_none(), "retirement must not record PB");
+
+        let retired_res = rbr_gameplay::StageResult {
+            raw_time_s: 42.5,
+            penalties_s: 0.0,
+            total_time_s: 42.5,
+            split1_s: Some(25.0),
+            split2_s: None,
+            false_start: false,
+            resets_count: 0,
+            impact_count: 1,
+            tyres_changed: 0,
+            max_speed_kmh: 140.0,
+            fidelity_mode: super::FidelityMode::AuthenticNgp75,
+            practice_tainted: false,
+            retired_reason: Some(rbr_gameplay::StageRetireReason::TerminalDamage),
+        };
+        let ov = menu.build_post_stage_results(&retired_res, "Maps/track-41_O", "Harwood", None);
+        assert!(ov.title.contains("RETIRED") || ov.title.contains("DNF"), "got {}", ov.title);
+        assert_eq!(ov.total_time, "DNF");
+        assert_eq!(ov.standings_rows[0].1, "DNF");
+        assert!(ov.mode_badges.iter().any(|(b, _)| b.contains("TERMINAL DAMAGE")));
+        assert!(!ov.bulletins.iter().any(|b| b.contains("PRACTICE")));
+
+        // Rally School retirement records Failed (not PracticeOnly) and renders FAILED title.
+        menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 };
+        let _ = menu.record_retirement_for_context(rbr_gameplay::StageRetireReason::OffStage);
+        assert!(matches!(
+            menu.last_school_outcome,
+            Some(crate::menu::SchoolAttemptOutcome::Failed(_))
+        ));
+        let school_ov =
+            menu.build_post_stage_results(&retired_res, "Maps/track-83_M", "LESSON 1", None);
+        assert!(school_ov.title.contains("FAILED"), "got {}", school_ov.title);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

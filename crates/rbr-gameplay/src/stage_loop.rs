@@ -95,7 +95,37 @@ impl OutsideAssistanceRule {
     }
 }
 
-/// Finalized stage timing summary once the car crosses the `.dls` Finish marker (`note_id = 22`).
+/// Retail `RBR!0x00579df0` (`CHUD::Tick`) maximum stage time limit before auto-retirement (`0x00746828`).
+pub const STAGE_TIME_LIMIT_S: f32 = 1_800.0;
+/// Retail `RBR!0x00579e7e` `MSG_RETIRE_OFFSTAGE` countdown duration before auto-retirement.
+pub const OFFSTAGE_RETIRE_DELAY_S: f32 = 1.0;
+/// Retail `RBR!0x0057a49c` terminal-damage fade duration (`0x0072ae44`) before auto-retirement.
+pub const TERMINAL_DAMAGE_RETIRE_DELAY_S: f32 = 5.0;
+
+/// Authentic retail stage auto-retirement trigger (`RBR!0x00579df0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageRetireReason {
+    /// Elapsed stage time reached `1800.0 s` (`RBR!0x0057a3b9..0x0057a431`).
+    TimeLimitExceeded,
+    /// `MSG_RETIRE_OFFSTAGE` `1.0 s` countdown expired (`RBR!0x00573950 -> 0x00579e7e`).
+    OffStage,
+    /// `5.0 s` terminal engine/hydrolock damage retirement timer expired (`RBR!0x0057a49c`).
+    TerminalDamage,
+}
+
+impl StageRetireReason {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TimeLimitExceeded => "RETIRED — TIME LIMIT (30:00)",
+            Self::OffStage => "RETIRED — OFF STAGE",
+            Self::TerminalDamage => "RETIRED — TERMINAL DAMAGE",
+        }
+    }
+}
+
+/// Finalized stage timing summary once the car crosses the `.dls` Finish marker (`note_id = 22`)
+/// or retires via an authentic retail retirement trigger (`RBR!0x00579df0`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StageResult {
     pub raw_time_s: f32,
@@ -113,6 +143,16 @@ pub struct StageResult {
     /// True whenever Quick Rewind, Checkpoint Recall, or Instant Sector Jump was used during this
     /// run (strictly blocks PB, ghost, Campaign, Hotseat, and Rally School record submission).
     pub practice_tainted: bool,
+    /// `Some(reason)` when the stage ended via an authentic retail retirement trigger rather than
+    /// crossing the finish line (`RBR!0x00579df0`).
+    pub retired_reason: Option<StageRetireReason>,
+}
+
+impl StageResult {
+    #[must_use]
+    pub const fn is_retired(&self) -> bool {
+        self.retired_reason.is_some()
+    }
 }
 
 /// Lifecycle phase of a stage run.
@@ -233,6 +273,10 @@ pub struct StageSession {
     bov_cooldown_s: f32,
     backfire_cooldown_s: f32,
     impact_cooldown_s: f32,
+    /// Active `MSG_RETIRE_OFFSTAGE` countdown remaining in seconds (`RBR!0x00579e7e`).
+    offstage_retire_countdown_s: Option<f32>,
+    /// Accumulated seconds spent with terminal engine/hydrolock failure (`RBR!0x0057a49c`).
+    terminal_damage_timer_s: f32,
     /// Retail `CHUD+0x270` outside-assistance timer (`0.0` on signal, `9999.9` inactive;
     /// `RBR!0x005772e0` / `0x00573900` / `0x00576710`).
     outside_assistance_age_s: f32,
@@ -413,6 +457,8 @@ impl StageSession {
             bov_cooldown_s: 0.0,
             backfire_cooldown_s: 0.0,
             impact_cooldown_s: 0.0,
+            offstage_retire_countdown_s: None,
+            terminal_damage_timer_s: 0.0,
             outside_assistance_age_s: OUTSIDE_ASSISTANCE_INACTIVE_AGE_S,
             outside_assistance_charged: true,
             skip_countdown,
@@ -453,6 +499,8 @@ impl StageSession {
         self.impact_cooldown_s = 0.0;
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
+        self.offstage_retire_countdown_s = None;
+        self.terminal_damage_timer_s = 0.0;
         self.stage_b_active_during_run = matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
         self.practice_tainted = false;
         self.practice_rewinds_used = 0;
@@ -575,6 +623,8 @@ impl StageSession {
             bov_cooldown_s: self.bov_cooldown_s,
             backfire_cooldown_s: self.backfire_cooldown_s,
             impact_cooldown_s: self.impact_cooldown_s,
+            offstage_retire_countdown_s: self.offstage_retire_countdown_s,
+            terminal_damage_timer_s: self.terminal_damage_timer_s,
             outside_assistance_age_s: self.outside_assistance_age_s,
             outside_assistance_charged: self.outside_assistance_charged,
             stage_b_active_during_run: self.stage_b_active_during_run,
@@ -613,6 +663,8 @@ impl StageSession {
         self.bov_cooldown_s = snap.bov_cooldown_s;
         self.backfire_cooldown_s = snap.backfire_cooldown_s;
         self.impact_cooldown_s = snap.impact_cooldown_s;
+        self.offstage_retire_countdown_s = snap.offstage_retire_countdown_s;
+        self.terminal_damage_timer_s = snap.terminal_damage_timer_s;
         self.outside_assistance_age_s = snap.outside_assistance_age_s;
         self.outside_assistance_charged = snap.outside_assistance_charged;
         // Monotonic anti-laundering flags: never cleared by rewind or checkpoint recall!
@@ -710,6 +762,9 @@ impl StageSession {
         self.impact_cooldown_s = 0.0;
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
+        self.total_steps = 0;
+        self.offstage_retire_countdown_s = None;
+        self.terminal_damage_timer_s = 0.0;
         self.practice_tainted = true;
         self.practice_sector = sector;
         self.stage_b_active_during_run |= matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
@@ -1132,15 +1187,89 @@ impl StageSession {
                 });
             }
 
-            // Check Finish crossing.
+            // Check Finish crossing first, then authentic retail auto-retirement triggers (`RBR!0x00579df0`).
             if dist >= self.markers.finish_m
                 && let Some(ev) = self.finish_now()
             {
                 events.push(ev);
+            } else if was_running {
+                if self.race_time_s >= STAGE_TIME_LIMIT_S {
+                    if let Some(ev) = self.retire_now(StageRetireReason::TimeLimitExceeded) {
+                        events.push(ev);
+                    }
+                } else if let Some(rem) = &mut self.offstage_retire_countdown_s {
+                    *rem -= dt;
+                    if *rem <= 0.0
+                        && let Some(ev) = self.retire_now(StageRetireReason::OffStage)
+                    {
+                        events.push(ev);
+                    }
+                } else if vehicle.hydrolocked || !vehicle.damage.is_engine_alive() {
+                    self.terminal_damage_timer_s += dt;
+                    if self.terminal_damage_timer_s >= TERMINAL_DAMAGE_RETIRE_DELAY_S
+                        && let Some(ev) = self.retire_now(StageRetireReason::TerminalDamage)
+                    {
+                        events.push(ev);
+                    }
+                } else {
+                    self.terminal_damage_timer_s = 0.0;
+                }
             }
         }
 
         events
+    }
+
+    /// Arms retail `MSG_RETIRE_OFFSTAGE` (`RBR!0x00573950 -> 0x00579e7e`), retiring the stage after
+    /// `1.0 s` if still running.
+    pub fn arm_offstage_retire(&mut self) {
+        if matches!(self.phase, StagePhase::Running) && self.offstage_retire_countdown_s.is_none() {
+            self.offstage_retire_countdown_s = Some(OFFSTAGE_RETIRE_DELAY_S);
+            self.banner = Some(StageBanner {
+                title: "OFF STAGE".to_string(),
+                subtitle: "RETIRING...".to_string(),
+                kind: BannerKind::Warning,
+                remaining_s: OFFSTAGE_RETIRE_DELAY_S,
+            });
+        }
+    }
+
+    /// Retires a `Running` stage immediately with an authentic retail retirement reason
+    /// (`RBR!0x00579df0`), emitting [`StageEvent::StageFinished`] with `retired_reason: Some(reason)`.
+    pub fn retire_now(&mut self, reason: StageRetireReason) -> Option<StageEvent> {
+        if !matches!(self.phase, StagePhase::Running) {
+            return None;
+        }
+        self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
+        self.outside_assistance_charged = true;
+        self.offstage_retire_countdown_s = None;
+        self.terminal_damage_timer_s = 0.0;
+        let result = StageResult {
+            raw_time_s: self.race_time_s,
+            penalties_s: self.penalties_s,
+            total_time_s: self.total_time_s(),
+            split1_s: self.split1_s,
+            split2_s: self.split2_s,
+            false_start: self.false_start,
+            resets_count: self.resets_count,
+            impact_count: self.impact_count,
+            tyres_changed: self.tyres_changed,
+            max_speed_kmh: self.max_speed_kmh,
+            fidelity_mode: self.effective_fidelity_mode(),
+            practice_tainted: self.practice_tainted,
+            retired_reason: Some(reason),
+        };
+        self.banner = Some(StageBanner {
+            title: "RETIRED".to_string(),
+            subtitle: reason.label().to_string(),
+            kind: BannerKind::Finish,
+            remaining_s: f32::INFINITY,
+        });
+        let ev = StageEvent::StageFinished {
+            total_time_s: result.total_time_s,
+        };
+        self.phase = StagePhase::Finished(result);
+        Some(ev)
     }
 
     /// Immediately completes a `Running` stage at the current `race_time_s` and emits
@@ -1168,6 +1297,7 @@ impl StageSession {
             max_speed_kmh: self.max_speed_kmh,
             fidelity_mode: self.effective_fidelity_mode(),
             practice_tainted: self.practice_tainted,
+            retired_reason: None,
         };
         let subtitle = if result.penalties_s > 0.0 {
             format!(
@@ -1454,5 +1584,92 @@ mod tests {
         assert!(!sess.practice_tainted);
         assert!(!sess.stage_b_active_during_run);
         assert_eq!(sess.fidelity_mode, FidelityMode::AuthenticNgp75);
+    }
+
+    #[test]
+    fn audit_l4_retail_auto_retirement_time_limit_offstage_and_terminal_damage() {
+        let samples: Vec<DrivelineSample> = (0..100)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32) * 5.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: i as f32 * 5.0,
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 0.0,
+            split1_m: Some(140.0),
+            split2_m: Some(280.0),
+            finish_m: 400.0,
+            stop_control_m: None,
+        };
+        let make_sess = || {
+            let sched = PaceNoteScheduler::new(
+                Vec::new(),
+                PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+            );
+            StageSession::from_parts(
+                "RetireTest".to_string(),
+                0,
+                dl.clone(),
+                markers,
+                sched,
+                Vec3::ZERO,
+                true,
+            )
+        };
+        let ok_state = VehicleState::default();
+
+        // 1. 1800 s stage time limit (`RBR!0x0057a3b9`)
+        let mut s_time = make_sess();
+        s_time.race_time_s = STAGE_TIME_LIMIT_S - 0.02;
+        s_time.update(&ok_state, &CarInputs::default(), 0.05);
+        assert!(matches!(
+            s_time.phase,
+            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TimeLimitExceeded)
+        ));
+
+        // 2. 1.0 s MSG_RETIRE_OFFSTAGE countdown (`RBR!0x00579e7e`)
+        let mut s_off = make_sess();
+        s_off.arm_offstage_retire();
+        for _ in 0..9 {
+            s_off.update(&ok_state, &CarInputs::default(), 0.1);
+        }
+        assert!(matches!(s_off.phase, StagePhase::Running));
+        s_off.update(&ok_state, &CarInputs::default(), 0.15);
+        assert!(matches!(
+            s_off.phase,
+            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::OffStage)
+        ));
+
+        // 3. 5.0 s terminal damage retirement (`RBR!0x0057a49c`)
+        let mut s_dmg = make_sess();
+        let dead = VehicleState {
+            hydrolocked: true,
+            ..VehicleState::default()
+        };
+        for _ in 0..49 {
+            s_dmg.update(&dead, &CarInputs::default(), 0.1);
+        }
+        assert!(matches!(s_dmg.phase, StagePhase::Running));
+        s_dmg.update(&dead, &CarInputs::default(), 0.1);
+        s_dmg.update(&dead, &CarInputs::default(), 0.05);
+        assert!(matches!(
+            s_dmg.phase,
+            StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
+        ));
+        // Audit R2-L2: `retire_now` clears `terminal_damage_timer_s`, and `jump_to_sector` clears
+        // `total_steps`, `offstage_retire_countdown_s`, and `terminal_damage_timer_s`.
+        assert_eq!(s_dmg.terminal_damage_timer_s, 0.0);
+        let mut s_jump = make_sess();
+        s_jump.update(&dead, &CarInputs::default(), 0.2);
+        s_jump.arm_offstage_retire();
+        assert!(s_jump.total_steps > 0);
+        assert!(s_jump.offstage_retire_countdown_s.is_some());
+        assert!(s_jump.terminal_damage_timer_s > 0.0);
+        assert!(s_jump.jump_to_sector(PracticeSector::Start, (Vec3::ZERO, Vec3::NEG_Y)).is_some());
+        assert_eq!(s_jump.total_steps, 0);
+        assert_eq!(s_jump.offstage_retire_countdown_s, None);
+        assert_eq!(s_jump.terminal_damage_timer_s, 0.0);
     }
 }
