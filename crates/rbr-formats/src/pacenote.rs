@@ -586,10 +586,26 @@ impl PaceNoteCatalog {
         Some((text, def.short_code.clone(), severity, def.direction))
     }
 
-    /// Resolves the ordered list of `.ogg` voice clips for a pacenote `(id, flags, optional_next_dist)`.
+    /// Resolves the ordered list of `.ogg` voice clips for a pacenote with explicit retail
+    /// phrasing (`RBR!0x004b5760`, `0x004b6650`):
+    /// - optional leading `"and.ogg"` when the previous note armed a `< 30 m` pending `AND` link
+    /// - base corner/hazard clip + modifier clips
+    /// - optional trailing `"into.ogg"` / `"onto.ogg"` (`trailing_link_clip`)
+    /// - optional trailing numeric distance clip ONLY when an explicit authored distance (`>= 30 m`)
+    ///   was requested (`explicit_distance_m`).
     #[must_use]
-    pub fn sound_clips_for(&self, id: u32, note_flags: u32, distance_after_m: Option<f32>) -> Vec<PathBuf> {
+    pub fn sound_clips_for_retail(
+        &self,
+        id: u32,
+        note_flags: u32,
+        prefix_and: bool,
+        trailing_link_clip: Option<&str>,
+        explicit_distance_m: Option<f32>,
+    ) -> Vec<PathBuf> {
         let mut clips = Vec::new();
+        if prefix_and && let Some(p) = self.resolve_sound("and.ogg") {
+            clips.push(p);
+        }
         if let Some(def) = self.defs.get(&id)
             && let Some(snd) = &def.sound_file
             && let Some(p) = self.resolve_sound(snd)
@@ -633,23 +649,32 @@ impl PaceNoteCatalog {
         {
             clips.push(p);
         }
-        if let Some(dist) = distance_after_m
-            && (note_flags & flags::STICKY) == 0
+        if let Some(dist) = explicit_distance_m
+            && (note_flags & flags::NO_LINK) == 0
+            && let Some(p) = self.resolve_distance_clip(dist)
         {
-            if dist <= 10.0 {
-                let link_clip = if id == 27 { "onto.ogg" } else { "into.ogg" };
-                if let Some(p) = self.resolve_sound(link_clip) {
-                    clips.push(p);
-                }
-            } else if dist < 30.0 {
-                if let Some(p) = self.resolve_sound("and.ogg") {
-                    clips.push(p);
-                }
-            } else if let Some(p) = self.resolve_distance_clip(dist) {
-                clips.push(p);
-            }
+            clips.push(p);
+        }
+        if let Some(link_clip) = trailing_link_clip
+            && (note_flags & flags::STICKY) == 0
+            && let Some(p) = self.resolve_sound(link_clip)
+        {
+            clips.push(p);
         }
         clips
+    }
+
+    /// Resolves the ordered list of `.ogg` voice clips for a pacenote `(id, flags, optional_next_dist)`.
+    #[must_use]
+    pub fn sound_clips_for(&self, id: u32, note_flags: u32, distance_after_m: Option<f32>) -> Vec<PathBuf> {
+        let snapped = distance_after_m.and_then(snap_retail_distance);
+        let trailing_link = if (note_flags & flags::STICKY) == 0 && snapped.is_some_and(|s| s <= 10) {
+            Some(if id == 27 { "onto.ogg" } else { "into.ogg" })
+        } else {
+            None
+        };
+        let explicit_dist = snapped.filter(|&s| s >= 30).map(|s| s as f32);
+        self.sound_clips_for_retail(id, note_flags, false, trailing_link, explicit_dist)
     }
 
     /// Resolves a straight distance in meters (`>= 30 m`) to the nearest numeric distance clip
@@ -859,7 +884,7 @@ impl StagePaceNoteOverrides {
                 field2: dist.max(0.0).to_bits(),
             };
             let id = trig.note_id();
-            if matches!(id, 13 | 21 | 23 | 24) || (0x0fea..=0x0fff).contains(&id) {
+            if matches!(id, 21 | 23 | 24) || (0x0fea..=0x0fff).contains(&id) {
                 continue;
             }
             notes.push(DlsCalloutNote {

@@ -441,8 +441,13 @@ impl NgpTelemetryPacket {
         });
 
         let cog = san_vec3(vehicle.cog_pos_phys);
+        let total_steps = if vehicle.physics_steps > 0 {
+            vehicle.physics_steps
+        } else {
+            session.total_steps
+        };
         Self {
-            total_steps: session.total_steps,
+            total_steps,
             stage_index: session.stage_index,
             stage_progress: san(session.projection.spline_param()),
             stage_race_time: san(session.total_time_s()),

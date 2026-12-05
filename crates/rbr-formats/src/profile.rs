@@ -23,7 +23,7 @@ pub struct DriverProfile {
     pub voice_pack: String,
     /// Active RSF `Plugins/PaceNote/config/pacenotes/<style>.ini` style name (e.g. `"Numeric"`).
     pub pacenote_style: String,
-    /// Co-driver callout lead time in seconds (`RBR!0x004783b0` `DAT_01660b74`, `0.5 s` per square; default `2.5 s`).
+    /// Co-driver callout lead time in seconds (`RBR!0x004783b0` `DAT_01660b74`, `0.5 s` per square; default `4.0 s`).
     pub pacenote_lead_s: f32,
     pub season_points: u32,
     pub stages_completed: u32,
@@ -72,7 +72,7 @@ impl DriverProfile {
             mulligatawny_unlocked: is_mull,
             voice_pack: "english/male/steve".to_string(),
             pacenote_style: "Numeric".to_string(),
-            pacenote_lead_s: 2.5,
+            pacenote_lead_s: 4.0,
             season_points: 0,
             stages_completed: 0,
             total_distance_km: 0.0,
@@ -145,7 +145,7 @@ impl DriverProfile {
             u8::from(self.mulligatawny_unlocked),
             self.voice_pack,
             self.pacenote_style,
-            self.pacenote_lead_s.clamp(0.5, 6.0),
+            self.pacenote_lead_s.clamp(0.5, 8.0),
             self.season_points,
             self.stages_completed,
             self.total_distance_km.max(0.0),
@@ -178,7 +178,7 @@ impl DriverProfile {
             prof.pacenote_style = v.trim().to_string();
         }
         if let Some(v) = sec.get_f32("PacenoteLeadSec") {
-            prof.pacenote_lead_s = v.clamp(0.5, 6.0);
+            prof.pacenote_lead_s = v.clamp(0.5, 8.0);
         }
         if let Some(v) = sec.get_u32("SeasonPoints") {
             prof.season_points = v;

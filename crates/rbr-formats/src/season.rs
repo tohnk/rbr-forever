@@ -466,8 +466,21 @@ impl RepairPartNode {
         (self.unmount_time_s + self.mount_time_s).max(0.0)
     }
 
-    /// Computes scaled repair time in seconds using RBR/NGP's exact mechanic skill (`0..=4`) and
-    /// mechanic crew-size (`1..=6`) tables (`RBR!0x005b0dc0` + `NGP!0x100f3f44`).
+    /// Recursive base repair duration in seconds across this node and its entire descendant subtree
+    /// (`RBR!0x005b0a50` `Ma50`: unmounting children first, repairing node, remounting node + children).
+    #[must_use]
+    pub fn subtree_base_repair_time_s(&self) -> f32 {
+        let mut total = self.base_repair_time_s();
+        let mut stack: Vec<&RepairPartNode> = self.children.iter().collect();
+        while let Some(node) = stack.pop() {
+            total += node.base_repair_time_s();
+            stack.extend(node.children.iter());
+        }
+        total
+    }
+
+    /// Computes scaled repair time in seconds for this node alone using RBR/NGP's exact mechanic
+    /// skill (`0..=4`) and mechanic crew-size (`1..=6`) tables (`RBR!0x005b0dc0` + `NGP!0x100f3f44`).
     ///
     /// Both unmount and mount durations scale directly by `skill_mul * crew_mul` whenever the part
     /// requires repair (`damage_01 > 0.001`).
@@ -485,6 +498,27 @@ impl RepairPartNode {
             .min(REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
         let crew_mul = REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
         self.base_repair_time_s() * skill_mul * crew_mul
+    }
+
+    /// Computes hierarchical subtree scaled repair time in seconds (`RBR!0x005b0a50` + `0x005b0dc0`):
+    /// sums `unmount + mount` across this node and all descendants scaled by `skill_mul * crew_mul`.
+    #[must_use]
+    pub fn subtree_scaled_repair_time_s(
+        &self,
+        damage_01: f32,
+        skill_tier: usize,
+        mechanic_count: usize,
+    ) -> f32 {
+        let d = damage_01.clamp(0.0, 1.0);
+        if d <= 0.001 {
+            return 0.0;
+        }
+        let skill_mul = REPAIR_SKILL_MULTIPLIERS[skill_tier.min(REPAIR_SKILL_MULTIPLIERS.len() - 1)];
+        let crew_idx = mechanic_count
+            .saturating_sub(1)
+            .min(REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
+        let crew_mul = REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
+        self.subtree_base_repair_time_s() * skill_mul * crew_mul
     }
 
     /// Flattens this node and all descendants iteratively into `out` in pre-order.

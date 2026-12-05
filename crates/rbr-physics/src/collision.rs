@@ -79,6 +79,8 @@ pub struct BrakeWallHit {
     pub outer_penetration_m: f32,
     /// `true` when bit `0x4000` marks a non-blocking signal-only segment (`RBR!0x004e4570` / `0x004e3a10`).
     pub soft_only: bool,
+    /// `true` when bit `0x8000` marks an instant off-stage / respawn-on-contact boundary (`RBR!0x004e4570`).
+    pub respawn_on_contact: bool,
 }
 
 /// Result of an OBB/sphere solid damping or spectator volume overlap (`RBR!0x004f3950`,
@@ -1455,6 +1457,7 @@ impl StageCollision {
                         dist_to_outer_m: signed_dist,
                         outer_penetration_m: outer_pen,
                         soft_only: seg.soft_only,
+                        respawn_on_contact: seg.respawn_on_contact,
                     });
                 }
             } else {

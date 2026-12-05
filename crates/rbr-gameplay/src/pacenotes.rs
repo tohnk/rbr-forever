@@ -9,10 +9,21 @@ use std::path::PathBuf;
 use rbr_formats::dls::DlsCalloutNote;
 use rbr_formats::pacenote::{
     NoteDirection, NoteSeverity, PaceNoteCatalog, flags as pacenote_flags,
-    quantize_callout_distance,
+    snap_retail_distance,
 };
 
-/// Short connector callout between consecutive pacenotes (`< 15 m` = `INTO`/`ONTO`, `15..35 m` = `AND`).
+/// Retail `.dls` `DISTANCE_CALL` marker ID (`0x0d = 13`): carries explicit straight distance call
+/// permission for the preceding note (`RBR!0x00476bf0` `E12_SeekD`) and clears pending `AND` links
+/// (`RBR!0x004b663f`).
+pub const DISTANCE_CALL_NOTE_ID: u32 = 13;
+
+/// Default retail co-driver callout lead time in seconds (`RBR!0x00477ff0`, `DAT_01660b74 = 4.0`).
+pub const DEFAULT_CALLOUT_LEAD_S: f32 = 4.0;
+
+/// Retail `CPaceNoteHandler` `NO_INTO` next-note IDs that suppress trailing `INTO`/`ONTO` (`0x004b6650`).
+const NO_INTO_NEXT_NOTE_IDS: [u32; 8] = [16, 19, 20, 22, 28, 29, 30, 31];
+
+/// Short connector callout between consecutive pacenotes (`<= 10 m` snapped = `INTO`/`ONTO`, `15 m` snapped = pending `AND`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaceNoteLink {
     Into,
@@ -47,31 +58,44 @@ pub struct PaceNoteCursorSnapshot {
     /// Sparse per-note firing distances (`(note_index, car_dist_when_fired_m)`) so reverse
     /// re-arming after Quick Rewind / Checkpoint Recall matches the original run identically.
     pub fired_at_dist_m: Vec<(u32, f32)>,
+    /// Retail `CPaceNoteHandler+0x54` pending `AND` link prefixed onto the next spoken note.
+    pub pending_and: bool,
 }
 
-fn compute_next_link(note_id: u32, flags: u32, raw_gap: Option<f32>) -> Option<PaceNoteLink> {
+fn compute_next_link(
+    note_id: u32,
+    flags: u32,
+    raw_gap: Option<f32>,
+    next_note_id: Option<u32>,
+) -> Option<PaceNoteLink> {
     let dist = raw_gap?;
     if (flags & pacenote_flags::STICKY) != 0 {
         return None;
     }
-    if dist < 15.0 {
+    let snapped = snap_retail_distance(dist)?;
+    if snapped <= 10 {
+        if note_id == 22 || next_note_id.is_some_and(|nid| NO_INTO_NEXT_NOTE_IDS.contains(&nid)) {
+            return None;
+        }
         Some(if note_id == 27 {
             PaceNoteLink::Onto
         } else {
             PaceNoteLink::Into
         })
-    } else if dist < 35.0 {
+    } else if snapped < 30 {
         Some(PaceNoteLink::And)
     } else {
         None
     }
 }
 
-fn compute_next_gap_m(flags: u32, raw_gap: Option<f32>) -> Option<u32> {
+fn compute_next_gap_m(flags: u32, explicit_distance_m: Option<f32>) -> Option<u32> {
     if (flags & pacenote_flags::NO_LINK) != 0 {
         return None;
     }
-    raw_gap.and_then(quantize_callout_distance)
+    explicit_distance_m
+        .and_then(snap_retail_distance)
+        .filter(|&b| b >= 30)
 }
 
 fn sanitize_and_sort_notes(mut notes: Vec<DlsCalloutNote>) -> Vec<DlsCalloutNote> {
@@ -99,11 +123,13 @@ pub struct PaceNoteScheduler {
     /// Car driveline distance at which each note was fired (`None` if unfired/re-armed).
     fired_at_dist_m: Vec<Option<f32>>,
     catalog: PaceNoteCatalog,
-    /// Co-driver callout lead time in seconds (`RBR!0x004783b0` `DAT_01660b74`, default `2.5 s`).
+    /// Co-driver callout lead time in seconds (`RBR!0x00477ff0` `DAT_01660b74`, default `4.0 s`).
     callout_lead_s: f32,
     next_idx: usize,
     prev_dist_m: Option<f32>,
     active: Option<HudPaceNote>,
+    /// Retail `CPaceNoteHandler+0x54` pending `AND` link prefixed onto the next spoken note.
+    pending_and: bool,
 }
 
 impl PaceNoteScheduler {
@@ -129,19 +155,26 @@ impl PaceNoteScheduler {
             notes,
             fired_at_dist_m,
             catalog,
-            callout_lead_s: 2.5,
+            callout_lead_s: DEFAULT_CALLOUT_LEAD_S,
             next_idx: 0,
             prev_dist_m: None,
             active: None,
+            pending_and: false,
         }
     }
 
-    /// Adjusts the co-driver callout lead time (`0.5..=6.0 s`, matching `RBR!0x004783b0`
+    /// Adjusts the co-driver callout lead time (`0.5..=8.0 s`, matching `RBR!0x004783b0`
     /// `DAT_01660b74`, `0.5 s` per square).
     pub fn set_callout_lead_s(&mut self, lead_s: f32) {
         if lead_s.is_finite() {
-            self.callout_lead_s = lead_s.clamp(0.5, 6.0);
+            self.callout_lead_s = lead_s.clamp(0.5, 8.0);
         }
+    }
+
+    /// Active co-driver callout lead time in seconds (`RBR!0x004783b0`).
+    #[must_use]
+    pub const fn callout_lead_s(&self) -> f32 {
+        self.callout_lead_s
     }
 
     /// Hot-swaps the active RSF voice pack & pacenote style catalog mid-stage, clearing any
@@ -249,18 +282,27 @@ impl PaceNoteScheduler {
     #[must_use]
     pub fn format_editor_note_at(&self, idx: usize, current_dist_m: f32) -> Option<HudPaceNote> {
         let &note = self.notes.get(idx)?;
-        let raw_gap = self.gap_to_following(idx);
-        let (label, short_code, severity, direction) = self
-            .catalog
-            .format_callout(note.note_id, note.flags)
-            .unwrap_or_else(|| {
-                (
-                    format!("CUSTOM #{}", note.note_id),
-                    format!("#{}", note.note_id),
-                    NoteSeverity::Info,
-                    NoteDirection::None,
-                )
-            });
+        let following = self.gap_to_following(idx);
+        let explicit_dist = self.explicit_distance_call_after(idx);
+        let (label, short_code, severity, direction) = if note.note_id == DISTANCE_CALL_NOTE_ID {
+            (
+                "DISTANCE CALL".to_string(),
+                "DIST".to_string(),
+                NoteSeverity::Info,
+                NoteDirection::None,
+            )
+        } else {
+            self.catalog
+                .format_callout(note.note_id, note.flags)
+                .unwrap_or_else(|| {
+                    (
+                        format!("CUSTOM #{}", note.note_id),
+                        format!("#{}", note.note_id),
+                        NoteSeverity::Info,
+                        NoteDirection::None,
+                    )
+                })
+        };
         Some(HudPaceNote {
             note_id: note.note_id,
             flags: note.flags,
@@ -270,8 +312,13 @@ impl PaceNoteScheduler {
             direction,
             note_distance_m: note.distance_m,
             distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
-            next_gap_m: compute_next_gap_m(note.flags, raw_gap),
-            next_link: compute_next_link(note.note_id, note.flags, raw_gap),
+            next_gap_m: compute_next_gap_m(note.flags, explicit_dist),
+            next_link: compute_next_link(
+                note.note_id,
+                note.flags,
+                explicit_dist.or_else(|| following.map(|(g, _)| g)),
+                following.map(|(_, nid)| nid),
+            ),
             age_s: 0.0,
         })
     }
@@ -285,8 +332,9 @@ impl PaceNoteScheduler {
         current_dist_m: f32,
     ) -> Option<PaceNoteTrigger> {
         let &note = self.notes.get(idx)?;
-        let raw_gap = self.gap_to_following(idx);
-        self.preview_trigger_for_note(note, raw_gap, current_dist_m)
+        let following = self.gap_to_following(idx);
+        let explicit_dist = self.explicit_distance_call_after(idx);
+        self.preview_trigger_for_note_ext(note, following, explicit_dist, current_dist_m)
     }
 
     /// Builds an on-demand audio/HUD audition trigger for an arbitrary [`DlsCalloutNote`].
@@ -295,6 +343,16 @@ impl PaceNoteScheduler {
         &self,
         note: DlsCalloutNote,
         raw_gap_m: Option<f32>,
+        current_dist_m: f32,
+    ) -> Option<PaceNoteTrigger> {
+        self.preview_trigger_for_note_ext(note, raw_gap_m.map(|g| (g, 0)), raw_gap_m, current_dist_m)
+    }
+
+    fn preview_trigger_for_note_ext(
+        &self,
+        note: DlsCalloutNote,
+        following: Option<(f32, u32)>,
+        explicit_dist_m: Option<f32>,
         current_dist_m: f32,
     ) -> Option<PaceNoteTrigger> {
         let clean_flags = pacenote_flags::sanitize_callout_flags(note.flags);
@@ -309,9 +367,26 @@ impl PaceNoteScheduler {
                     NoteDirection::None,
                 )
             });
-        let voice_clips = self
-            .catalog
-            .sound_clips_for(note.note_id, clean_flags, raw_gap_m);
+        let raw_gap_m = explicit_dist_m.or_else(|| following.map(|(g, _)| g));
+        let next_link = compute_next_link(
+            note.note_id,
+            clean_flags,
+            raw_gap_m,
+            following.map(|(_, nid)| nid),
+        );
+        let next_gap_m = compute_next_gap_m(clean_flags, explicit_dist_m);
+        let trailing_clip = match next_link {
+            Some(PaceNoteLink::Into) => Some("into.ogg"),
+            Some(PaceNoteLink::Onto) => Some("onto.ogg"),
+            _ => None,
+        };
+        let voice_clips = self.catalog.sound_clips_for_retail(
+            note.note_id,
+            clean_flags,
+            false,
+            trailing_clip,
+            next_gap_m.map(|g| g as f32),
+        );
         Some(PaceNoteTrigger {
             hud_note: HudPaceNote {
                 note_id: note.note_id,
@@ -322,8 +397,8 @@ impl PaceNoteScheduler {
                 direction,
                 note_distance_m: note.distance_m,
                 distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
-                next_gap_m: compute_next_gap_m(clean_flags, raw_gap_m),
-                next_link: compute_next_link(note.note_id, clean_flags, raw_gap_m),
+                next_gap_m,
+                next_link,
                 age_s: 0.0,
             },
             voice_clips,
@@ -375,6 +450,7 @@ impl PaceNoteScheduler {
             active: self.active.clone(),
             notes_fingerprint: self.notes_fingerprint(),
             fired_at_dist_m,
+            pending_and: self.pending_and,
         }
     }
 
@@ -399,6 +475,7 @@ impl PaceNoteScheduler {
         self.next_idx = snap.next_idx;
         self.prev_dist_m = snap.prev_dist_m.or(Some(dist));
         self.active = snap.active.clone();
+        self.pending_and = snap.pending_and;
         self.fired_at_dist_m.clear();
         self.fired_at_dist_m.resize(self.notes.len(), None);
         for &(idx, fired_dist) in &snap.fired_at_dist_m {
@@ -423,7 +500,7 @@ impl PaceNoteScheduler {
         } else {
             0.0
         };
-        let lead_m = (38.0 + speed * self.callout_lead_s).clamp(38.0, 145.0);
+        let lead_m = (speed * self.callout_lead_s).max(0.0);
         let first_idx = self.notes.partition_point(|n| n.distance_m < dist + 5.0);
         let after_lead = self
             .notes
@@ -440,16 +517,21 @@ impl PaceNoteScheduler {
         }
         self.next_idx = after_lead;
         self.prev_dist_m = Some(dist);
+        self.pending_and = false;
 
         // Display the first imminent formattable note inside the lead window on the HUD without
         // queuing a multi-note audio burst.
         self.active = None;
         for idx in first_idx..after_lead {
             let note = self.notes[idx];
+            if note.note_id == DISTANCE_CALL_NOTE_ID {
+                continue;
+            }
             if let Some((label, short_code, severity, direction)) =
                 self.catalog.format_callout(note.note_id, note.flags)
             {
-                let raw_gap = self.gap_to_following(idx);
+                let following = self.gap_to_following(idx);
+                let explicit_dist = self.explicit_distance_call_after(idx);
                 self.active = Some(HudPaceNote {
                     note_id: note.note_id,
                     flags: note.flags,
@@ -459,8 +541,13 @@ impl PaceNoteScheduler {
                     direction,
                     note_distance_m: note.distance_m,
                     distance_ahead_m: (note.distance_m - dist).max(0.0),
-                    next_gap_m: compute_next_gap_m(note.flags, raw_gap),
-                    next_link: compute_next_link(note.note_id, note.flags, raw_gap),
+                    next_gap_m: compute_next_gap_m(note.flags, explicit_dist),
+                    next_link: compute_next_link(
+                        note.note_id,
+                        note.flags,
+                        explicit_dist.or_else(|| following.map(|(g, _)| g)),
+                        following.map(|(_, nid)| nid),
+                    ),
                     age_s: 0.0,
                 });
                 break;
@@ -481,6 +568,7 @@ impl PaceNoteScheduler {
         self.fired_at_dist_m.fill(None);
         self.prev_dist_m = Some(dist);
         self.active = None;
+        self.pending_and = false;
     }
 
     /// Peeks the next unfired pacenote ahead of `current_dist_m` (useful for HUD preview right at
@@ -489,10 +577,12 @@ impl PaceNoteScheduler {
     pub fn peek_next(&self, current_dist_m: f32) -> Option<HudPaceNote> {
         let mut idx = self.next_idx;
         while let Some(&note) = self.notes.get(idx) {
-            if let Some((label, short_code, severity, direction)) =
-                self.catalog.format_callout(note.note_id, note.flags)
+            if note.note_id != DISTANCE_CALL_NOTE_ID
+                && let Some((label, short_code, severity, direction)) =
+                    self.catalog.format_callout(note.note_id, note.flags)
             {
-                let next_gap_m = self.gap_to_following(idx);
+                let following = self.gap_to_following(idx);
+                let explicit_dist = self.explicit_distance_call_after(idx);
                 return Some(HudPaceNote {
                     note_id: note.note_id,
                     flags: note.flags,
@@ -502,8 +592,13 @@ impl PaceNoteScheduler {
                     direction,
                     note_distance_m: note.distance_m,
                     distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
-                    next_gap_m: compute_next_gap_m(note.flags, next_gap_m),
-                    next_link: compute_next_link(note.note_id, note.flags, next_gap_m),
+                    next_gap_m: compute_next_gap_m(note.flags, explicit_dist),
+                    next_link: compute_next_link(
+                        note.note_id,
+                        note.flags,
+                        explicit_dist.or_else(|| following.map(|(g, _)| g)),
+                        following.map(|(_, nid)| nid),
+                    ),
                     age_s: 0.0,
                 });
             }
@@ -512,8 +607,10 @@ impl PaceNoteScheduler {
         None
     }
 
-    /// Advances the scheduler for the car's current driveline distance and ground speed (m/s),
-    /// returning any newly triggered pacenotes (and their `.ogg` voice clip lists).
+    /// Advances the scheduler for the car's current driveline distance and driveline-tangent speed
+    /// (`dot150`, m/s), returning any newly triggered pacenotes (and their `.ogg` voice clip lists).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00477ff0, rbr_sse_non4gb:0x00476bf0, rbr_sse_non4gb:0x004b5760, rbr_sse_non4gb:0x004b663f
     pub fn update(
         &mut self,
         current_dist_m: f32,
@@ -527,9 +624,9 @@ impl PaceNoteScheduler {
         let speed_mps = if speed_mps.is_finite() { speed_mps } else { 0.0 };
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
 
-        // Speed-adaptive co-driver lead distance (`RBR!0x004783b0`: `DAT_01660b74 * v_mps + pos`,
-        // floored at ~38 m off the line and capped at 145 m at flat-out WRC pace).
-        let lead_m = (38.0 + speed_mps.max(0.0) * self.callout_lead_s).clamp(38.0, 145.0);
+        // Retail `RBR!0x00477ff0`: exact speed-proportional lookahead `callout_lead_s * dot150`
+        // (no artificial 38 m floor before launch and no 145 m cap at flat-out pace).
+        let lead_m = (speed_mps.max(0.0) * self.callout_lead_s).max(0.0);
 
         // Re-arm visited notes ONLY when the car physically moves backwards along the driveline
         // AND retreats well behind both where the note was called and its lead trigger point
@@ -539,6 +636,7 @@ impl PaceNoteScheduler {
             .prev_dist_m
             .is_some_and(|prev| current_dist_m < prev);
         if moving_backward {
+            let mut rewound = false;
             while self.next_idx > 0 {
                 let prev_i = self.next_idx - 1;
                 let note_dist = self.notes[prev_i].distance_m;
@@ -549,9 +647,13 @@ impl PaceNoteScheduler {
                 if current_dist_m < rearm_below {
                     self.fired_at_dist_m[prev_i] = None;
                     self.next_idx -= 1;
+                    rewound = true;
                 } else {
                     break;
                 }
+            }
+            if rewound {
+                self.pending_and = false;
             }
         }
         self.prev_dist_m = Some(current_dist_m);
@@ -560,6 +662,9 @@ impl PaceNoteScheduler {
         while self.next_idx < self.notes.len()
             && self.notes[self.next_idx].distance_m < current_dist_m - 18.0
         {
+            if self.notes[self.next_idx].note_id == DISTANCE_CALL_NOTE_ID {
+                self.pending_and = false;
+            }
             self.next_idx += 1;
         }
 
@@ -571,16 +676,48 @@ impl PaceNoteScheduler {
             self.fired_at_dist_m[idx] = Some(current_dist_m);
             self.next_idx += 1;
 
+            // Retail `RBR!0x004b663f`: `DISTANCE_CALL (13)` clears pending links and emits no badge.
+            if note.note_id == DISTANCE_CALL_NOTE_ID {
+                self.pending_and = false;
+                continue;
+            }
+
             let Some((label, short_code, severity, direction)) =
                 self.catalog.format_callout(note.note_id, note.flags)
             else {
                 continue;
             };
 
-            let raw_gap = self.gap_to_following(idx);
-            let voice_clips = self
-                .catalog
-                .sound_clips_for(note.note_id, note.flags, raw_gap);
+            let prefix_and = std::mem::take(&mut self.pending_and);
+            let following = self.gap_to_following(idx);
+            let explicit_dist = self.explicit_distance_call_after(idx);
+            let gap_for_link = explicit_dist.or_else(|| following.map(|(g, _)| g));
+            let next_link = compute_next_link(
+                note.note_id,
+                note.flags,
+                gap_for_link,
+                following.map(|(_, nid)| nid),
+            );
+            let next_gap_m = compute_next_gap_m(note.flags, explicit_dist);
+
+            // Retail `RBR!0x004b5760` + `0x004b6650`: `<= 10 m` appends `INTO`/`ONTO` on this note,
+            // while `< 30 m` (15 m bucket) arms `pending_and` so `and.ogg` prefixes the NEXT note!
+            let trailing_link_clip = match next_link {
+                Some(PaceNoteLink::Into) => Some("into.ogg"),
+                Some(PaceNoteLink::Onto) => Some("onto.ogg"),
+                Some(PaceNoteLink::And) => {
+                    self.pending_and = true;
+                    None
+                }
+                None => None,
+            };
+            let voice_clips = self.catalog.sound_clips_for_retail(
+                note.note_id,
+                note.flags,
+                prefix_and,
+                trailing_link_clip,
+                next_gap_m.map(|g| g as f32),
+            );
 
             let hud_note = HudPaceNote {
                 note_id: note.note_id,
@@ -591,8 +728,8 @@ impl PaceNoteScheduler {
                 direction,
                 note_distance_m: note.distance_m,
                 distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
-                next_gap_m: compute_next_gap_m(note.flags, raw_gap),
-                next_link: compute_next_link(note.note_id, note.flags, raw_gap),
+                next_gap_m,
+                next_link,
                 age_s: 0.0,
             };
             self.active = Some(hud_note.clone());
@@ -615,15 +752,30 @@ impl PaceNoteScheduler {
         fired
     }
 
-    fn gap_to_following(&self, idx: usize) -> Option<f32> {
+    /// Retail `E12_SeekD` (`RBR!0x00476bf0`): returns the straight distance to the next spoken note
+    /// ONLY when the key immediately following `idx` is an explicit `DISTANCE_CALL (13)` marker.
+    fn explicit_distance_call_after(&self, idx: usize) -> Option<f32> {
+        let cur = self.notes.get(idx)?;
+        let next = self.notes.get(idx + 1)?;
+        if next.note_id != DISTANCE_CALL_NOTE_ID {
+            return None;
+        }
+        let spoken = self.notes.get(idx + 2..)?.iter().find(|n| {
+            n.note_id != DISTANCE_CALL_NOTE_ID
+                && self.catalog.format_callout(n.note_id, n.flags).is_some()
+        })?;
+        let gap = spoken.distance_m - cur.distance_m;
+        (gap.is_finite() && gap > 0.0).then_some(gap)
+    }
+
+    fn gap_to_following(&self, idx: usize) -> Option<(f32, u32)> {
         let cur = self.notes.get(idx)?;
         let next = self.notes.get(idx + 1..)?.iter().find(|n| {
-            self.catalog
-                .format_callout(n.note_id, n.flags)
-                .is_some()
+            n.note_id != DISTANCE_CALL_NOTE_ID
+                && self.catalog.format_callout(n.note_id, n.flags).is_some()
         })?;
         let gap = next.distance_m - cur.distance_m;
-        (1.0..=550.0).contains(&gap).then_some(gap)
+        (gap.is_finite() && (1.0..=1200.0).contains(&gap)).then_some((gap, next.note_id))
     }
 }
 
@@ -641,34 +793,39 @@ mod tests {
         let catalog = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent_rbr_root"));
         let notes = vec![
             DlsCalloutNote {
-                note_id: 0, // Hairpin Left (gap 12m => INTO)
+                note_id: 0, // Hairpin Left (gap 12m -> snaps to 10 => INTO)
                 flags: pn_flags::DONT_CUT | pn_flags::TIGHTENS_BAD,
                 distance_m: 100.0,
             },
             DlsCalloutNote {
-                note_id: 27, // Bridge (gap 10m => ONTO)
+                note_id: 27, // Bridge (gap 10m -> snaps to 10 => ONTO)
                 flags: pn_flags::NARROWS,
                 distance_m: 112.0,
             },
             DlsCalloutNote {
-                note_id: 8, // Medium Right (gap 25m => AND)
+                note_id: 8, // Medium Right (gap 20m -> snaps to 15 => pending AND prefixed to next note)
                 flags: pn_flags::LONG,
                 distance_m: 122.0,
             },
             DlsCalloutNote {
                 note_id: 3, // Medium Left (STICKY suppresses link even with 10m gap)
                 flags: pn_flags::STICKY,
-                distance_m: 147.0,
+                distance_m: 142.0,
             },
             DlsCalloutNote {
-                note_id: 6, // Easy Right (gap 80m => quantized next_gap_m = Some(80), no link)
+                note_id: 6, // Easy Right (explicit DISTANCE_CALL 13 -> 80m snaps to retail 70m bucket!)
                 flags: 0,
-                distance_m: 157.0,
+                distance_m: 152.0,
             },
             DlsCalloutNote {
-                note_id: 22, // Finish
+                note_id: super::DISTANCE_CALL_NOTE_ID,
                 flags: 0,
-                distance_m: 237.0,
+                distance_m: 153.0,
+            },
+            DlsCalloutNote {
+                note_id: 22, // Finish (80m after note 6 -> snaps to retail 70m bucket)
+                flags: 0,
+                distance_m: 232.0,
             },
         ];
 
@@ -689,7 +846,7 @@ mod tests {
         assert_eq!(fired[2].hud_note.next_link, Some(PaceNoteLink::And));
         assert_eq!(fired[3].hud_note.next_link, None);
         assert_eq!(fired[4].hud_note.next_link, None);
-        assert_eq!(fired[4].hud_note.next_gap_m, Some(80));
+        assert_eq!(fired[4].hud_note.next_gap_m, Some(70));
     }
 
     #[test]
@@ -805,21 +962,20 @@ mod tests {
 
     #[test]
     fn pacenote_resync_for_practice_zero_burst_at_high_speed() {
+        // At 100 m & 40 m/s with lead_s = 2.5, lead_m = 40 * 2.5 = 100 m (window 105..=200 m).
+        // Notes at 120/145/175/195 m lie inside the lead window -> resync must emit 0 audio
+        // triggers on the next tick while displaying the imminent 120 m note on HUD.
         let mut sched = PaceNoteScheduler::new(
             vec![
                 DlsCalloutNote { note_id: 2, flags: 0, distance_m: 120.0 },
                 DlsCalloutNote { note_id: 3, flags: 0, distance_m: 145.0 },
                 DlsCalloutNote { note_id: 4, flags: 0, distance_m: 175.0 },
-                DlsCalloutNote { note_id: 5, flags: 0, distance_m: 205.0 },
+                DlsCalloutNote { note_id: 5, flags: 0, distance_m: 195.0 },
                 DlsCalloutNote { note_id: 6, flags: 0, distance_m: 310.0 },
             ],
             PaceNoteCatalog::load_from_game_root(std::path::Path::new("/nonexistent")),
         );
         sched.set_callout_lead_s(2.5);
-
-        // At 100 m & 40 m/s, lead_m = clamp(38 + 40*2.5, 38, 145) = 138 m (window 105..=238 m).
-        // All 4 notes at 120/145/175/205 m lie inside the lead window -> resync must emit 0 audio
-        // triggers on the next tick while displaying the imminent 120 m note on HUD.
         sched.resync_for_practice(100.0, 40.0);
         assert_eq!(
             sched.active_note().map(|n| n.note_distance_m),
@@ -833,15 +989,15 @@ mod tests {
         );
 
         // Capture cursor, advance to trigger the 310 m note, then restore cursor and verify
-        // 0 burst at 100.6 m and clean firing once reaching 180 m (180 + 138 >= 310).
+        // 0 burst at 100.6 m and clean firing once reaching 212 m (212 + 100 >= 310).
         let snap = sched.capture_cursor();
-        let fired_310 = sched.update(180.0, 40.0, 0.016);
+        let fired_310 = sched.update(212.0, 40.0, 0.016);
         assert_eq!(fired_310.len(), 1);
         assert!((fired_310[0].hud_note.note_distance_m - 310.0).abs() < 1e-4);
 
         sched.restore_cursor(&snap, 100.6, 40.0);
         assert!(sched.update(101.0, 40.0, 0.016).is_empty());
-        let re_fired = sched.update(180.0, 40.0, 0.016);
+        let re_fired = sched.update(212.0, 40.0, 0.016);
         assert_eq!(re_fired.len(), 1);
         assert!((re_fired[0].hud_note.note_distance_m - 310.0).abs() < 1e-4);
 
@@ -881,32 +1037,32 @@ mod tests {
             );
         }
 
-        // Audit M8: Note at 200 m fires at 40 m/s (`lead_m = 138 m`, real `fired_at = 62 m` ->
-        // `rearm_below = 44 m`). Car then slows to 0 m/s at 150 m (snapshot captured) and reverses
-        // to 130 m: restored cursor must preserve `fired_at = 62 m` and NOT spuriously re-arm!
+        // Audit M8: Note at 200 m fires at 40 m/s (`lead_m = 40 * 2.5 = 100 m`, `fired_at = 100 m` ->
+        // `rearm_below = 82 m`). Car then slows to 0 m/s at 150 m (snapshot captured) and reverses
+        // to 130 m: restored cursor must preserve `fired_at = 100 m` and NOT spuriously re-arm!
         let mut sched = PaceNoteScheduler::new(
             vec![DlsCalloutNote { note_id: 4, flags: 0, distance_m: 200.0 }],
             PaceNoteCatalog::load_from_game_root(std::path::Path::new("/nonexistent")),
         );
         sched.set_callout_lead_s(2.5);
-        let fired = sched.update(62.0, 40.0, 0.016);
+        let fired = sched.update(100.0, 40.0, 0.016);
         assert_eq!(fired.len(), 1);
         let _ = sched.update(150.0, 0.0, 0.016);
         let snap = sched.capture_cursor();
 
         // Original run reverses to 130 m -> stays fired (no re-arm).
         let _ = sched.update(130.0, 0.0, 0.016);
-        assert!(sched.update(170.0, 0.0, 0.016).is_empty());
+        assert!(sched.update(205.0, 0.0, 0.016).is_empty());
 
         // Restored snapshot at 150 m, 0 m/s -> reverses to 130 m -> must match original identically!
         sched.restore_cursor(&snap, 150.0, 0.0);
         let _ = sched.update(130.0, 0.0, 0.016);
         assert!(
-            sched.update(170.0, 0.0, 0.016).is_empty(),
-            "restored cursor must preserve exact fired_at_dist_m=62 m and not spuriously re-arm at 130 m"
+            sched.update(205.0, 0.0, 0.016).is_empty(),
+            "restored cursor must preserve exact fired_at_dist_m=100 m and not spuriously re-arm at 130 m"
         );
-        // Reversing all the way past `62 - 18 = 44 m` (to 40 m) DOES re-arm cleanly.
-        let _ = sched.update(40.0, 0.0, 0.016);
-        assert_eq!(sched.update(170.0, 0.0, 0.016).len(), 1);
+        // Reversing all the way past `100 - 18 = 82 m` (to 78 m) DOES re-arm cleanly.
+        let _ = sched.update(78.0, 0.0, 0.016);
+        assert_eq!(sched.update(205.0, 0.0, 0.016).len(), 1);
     }
 }

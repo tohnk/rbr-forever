@@ -383,6 +383,10 @@ pub struct VehicleState {
     pub water_depth_m: f32,
     /// `true` while the `.col` stage boundary brake-wall restoring force is engaged.
     pub brake_wall_active: bool,
+    /// `true` while overlapping a signal-only `0x4000` brake-wall segment (`RBR!0x004991c0` Rally School cone/obstacle).
+    pub soft_brake_wall_hit: bool,
+    /// `true` while overlapping a `0x8000` respawn-on-contact brake-wall boundary (`RBR!0x004e4570`).
+    pub brake_wall_respawn_hit: bool,
     /// `true` while overlapping a `.trk` spectator safety zone (`surface_flag == 200`).
     pub spectator_zone_hit: bool,
     /// Filtered RBR steering rack/column FFB torque (`car + 0xaec`, `RBR!0x004e7ff0`).
@@ -405,6 +409,8 @@ pub struct VehicleState {
     pub wiper_angle_rad: f32,
     pub wiper_moving_up: bool,
     pub sim_time_s: f64,
+    /// Cumulative fixed physics substeps executed since stage start (`NGP.dll!0x1002afb4` `totalSteps_`).
+    pub physics_steps: u32,
     pub wheels: [WheelState; 4],
 }
 
@@ -461,6 +467,8 @@ impl Default for VehicleState {
             broken_props_count: 0,
             water_depth_m: 0.0,
             brake_wall_active: false,
+            soft_brake_wall_hit: false,
+            brake_wall_respawn_hit: false,
             spectator_zone_hit: false,
             ffb_torque_nm: 0.0,
             ffb_output: 0.0,
@@ -473,6 +481,7 @@ impl Default for VehicleState {
             wiper_angle_rad: 0.0,
             wiper_moving_up: false,
             sim_time_s: 0.0,
+            physics_steps: 0,
             wheels: std::array::from_fn(|_| WheelState::default()),
         }
     }
@@ -1078,6 +1087,11 @@ impl VehicleSim {
         } else {
             self.state.sim_time_s
         };
+        let preserved_physics_steps = if reset_sim_time {
+            0
+        } else {
+            self.state.physics_steps
+        };
         let preserved_broken_props = if reset_sim_time {
             0
         } else {
@@ -1237,6 +1251,7 @@ impl VehicleSim {
             wiper_angle_rad: 0.5 * (1.0 - self.wiper_phase.cos()) * 1.10,
             wiper_moving_up: self.wiper_moving_up,
             sim_time_s: preserved_time,
+            physics_steps: preserved_physics_steps,
             wheels: std::array::from_fn(|i| {
                 let w = &self.config.wheels[i];
                 let ts = &self.tyre_states[i];
@@ -1436,6 +1451,8 @@ impl VehicleSim {
         let mut frame_peak_impulse = 0.0f32;
         let mut frame_contacts = 0u32;
         let mut frame_brake_wall = false;
+        let mut frame_soft_brake_wall = false;
+        let mut frame_brake_wall_respawn = false;
         let mut frame_spectator = false;
         let mut frame_shift_crunched = false;
         let mut frame_gear_grinding = false;
@@ -1446,6 +1463,8 @@ impl VehicleSim {
             frame_peak_impulse = frame_peak_impulse.max(self.state.last_impact_impulse_ns);
             frame_contacts = frame_contacts.max(self.state.body_contact_count);
             frame_brake_wall |= self.state.brake_wall_active;
+            frame_soft_brake_wall |= self.state.soft_brake_wall_hit;
+            frame_brake_wall_respawn |= self.state.brake_wall_respawn_hit;
             frame_spectator |= self.state.spectator_zone_hit;
             frame_shift_crunched |= self.state.last_shift_crunched;
             frame_gear_grinding |= self.state.gear_grinding;
@@ -1460,6 +1479,8 @@ impl VehicleSim {
             self.state.last_impact_impulse_ns = frame_peak_impulse;
             self.state.body_contact_count = frame_contacts;
             self.state.brake_wall_active = frame_brake_wall;
+            self.state.soft_brake_wall_hit = frame_soft_brake_wall;
+            self.state.brake_wall_respawn_hit = frame_brake_wall_respawn;
             self.state.spectator_zone_hit = frame_spectator;
             self.state.last_shift_crunched = frame_shift_crunched;
             self.state.gear_grinding = frame_gear_grinding;
@@ -2285,6 +2306,8 @@ impl VehicleSim {
         self.state.broken_props_count += col_report.broken_props_delta;
         self.state.water_depth_m = col_report.water_depth_m;
         self.state.brake_wall_active = col_report.brake_wall_active;
+        self.state.soft_brake_wall_hit = col_report.soft_brake_wall_hit;
+        self.state.brake_wall_respawn_hit = col_report.brake_wall_respawn_hit;
         self.state.spectator_zone_hit = col_report.spectator_zone_hit;
 
         // Splashing through a water ford increases convective radiator cooling toward ambient.
@@ -2439,6 +2462,7 @@ impl VehicleSim {
         self.state.wiper_moving_up = self.wiper_moving_up;
 
         self.state.sim_time_s += f64::from(dt);
+        self.state.physics_steps = self.state.physics_steps.wrapping_add(1);
     }
 
     fn update_auto_shift(&mut self, throttle: f32, brake: f32) {
