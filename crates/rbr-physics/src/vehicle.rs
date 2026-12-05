@@ -1347,12 +1347,14 @@ impl VehicleSim {
         let mut frame_contacts = 0u32;
         let mut frame_brake_wall = false;
         let mut frame_spectator = false;
+        let mut frame_shift_crunched = false;
         while self.accum_dt >= FIXED_DT && steps < 20 {
             self.step_fixed(stage, inputs, FIXED_DT);
             frame_peak_impulse = frame_peak_impulse.max(self.state.last_impact_impulse_ns);
             frame_contacts = frame_contacts.max(self.state.body_contact_count);
             frame_brake_wall |= self.state.brake_wall_active;
             frame_spectator |= self.state.spectator_zone_hit;
+            frame_shift_crunched |= self.state.last_shift_crunched;
             self.accum_dt -= FIXED_DT;
             steps += 1;
         }
@@ -1361,8 +1363,10 @@ impl VehicleSim {
             self.state.body_contact_count = frame_contacts;
             self.state.brake_wall_active = frame_brake_wall;
             self.state.spectator_zone_hit = frame_spectator;
+            self.state.last_shift_crunched = frame_shift_crunched;
         } else {
             self.state.last_impact_impulse_ns = 0.0;
+            self.state.last_shift_crunched = false;
         }
     }
 

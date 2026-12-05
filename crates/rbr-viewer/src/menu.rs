@@ -5676,7 +5676,7 @@ fn load_saved_controls(
     let Ok(bytes) = fs::read(path) else {
         return (filter, ffb, locale, fidelity, hud);
     };
-    let doc = IniDoc::parse_bytes(&bytes);
+    let doc = IniDoc::parse_utf8_or_latin1(&bytes);
     if let Some(sec) = doc.section("UI")
         && let Some(raw_lang) = sec.get_unquoted("language")
         && let Some(parsed) = LocaleCode::from_code(raw_lang)
@@ -5789,7 +5789,7 @@ fn save_controls(
         ffb.deadzone_threshold,
         u8::from(ffb.invert),
     );
-    fs::write(path, text)
+    rbr_formats::ini::write_atomic_bytes(path, text.as_bytes())
 }
 
 fn parse_track_id_from_spec(spec: &str) -> u32 {
@@ -6439,7 +6439,7 @@ fn stage_base_has_explicit_sidecar(stage_base: &Path) -> bool {
         let Ok(bytes) = fs::read(&track_ini) else {
             return false;
         };
-        let doc = IniDoc::parse_bytes(&bytes);
+        let doc = IniDoc::parse_utf8_or_latin1(&bytes);
         return doc
             .section("INFO")
             .and_then(|sec| sec.get_unquoted("physics"))

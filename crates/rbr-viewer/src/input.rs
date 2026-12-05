@@ -281,13 +281,18 @@ pub(crate) fn routes_pad_actions(device_name: &str) -> bool {
 }
 
 /// Resolves an analog pedal/trigger channel from optional button value (`0.0..=1.0`) and
-/// optional axis value (`-1.0..=+1.0`), avoiding any 50% dead hole at `axis == 0.0` and
-/// preserving full-press (`1.0`) under `invert == true`.
+/// optional axis value (`-1.0..=+1.0`), avoiding any 50% dead hole at `axis == 0.0`,
+/// preserving full-press (`1.0`) under `invert == true`, and preventing an unpressed
+/// trigger button (`Some(0.0)`) from pinning an inverted analog pedal axis to `1.0`.
 #[must_use]
 pub(crate) fn resolve_pedal_input(btn: Option<f32>, axis: Option<f32>, invert: bool) -> f32 {
+    let finite_btn = btn.filter(|v| v.is_finite());
+    let finite_axis = axis.filter(|v| v.is_finite());
     let mut out = 0.0f32;
-    if let Some(raw_btn) = btn
-        && raw_btn.is_finite()
+    // When inverted and a live analog axis is present, do not max against an unpressed `0.0`
+    // trigger button (which `1.0 - 0.0` would falsely pin to `1.0`).
+    if let Some(raw_btn) = finite_btn
+        && (!invert || finite_axis.is_none())
     {
         let mut v = raw_btn.clamp(0.0, 1.0);
         if invert {
@@ -295,9 +300,7 @@ pub(crate) fn resolve_pedal_input(btn: Option<f32>, axis: Option<f32>, invert: b
         }
         out = out.max(v);
     }
-    if let Some(raw_axis) = axis
-        && raw_axis.is_finite()
-    {
+    if let Some(raw_axis) = finite_axis {
         let mut v = ((raw_axis + 1.0) * 0.5).clamp(0.0, 1.0);
         if invert {
             v = 1.0 - v;
@@ -767,14 +770,20 @@ impl InputManager {
         let Some(gilrs) = self.gilrs.as_mut() else {
             return;
         };
-        let active_ff_id = gilrs
-            .gamepads()
-            .find(|(_, gp)| {
-                gp.is_connected()
-                    && gp.is_ff_supported()
-                    && !is_dedicated_shifter_name(gp.name())
-            })
-            .map(|(id, _)| id);
+        let preferred_ff_id = self.primary_pad_id.filter(|&id| {
+            let gp = gilrs.gamepad(id);
+            gp.is_connected() && gp.is_ff_supported() && !is_dedicated_shifter_name(gp.name())
+        });
+        let active_ff_id = preferred_ff_id.or_else(|| {
+            gilrs
+                .gamepads()
+                .find(|(_, gp)| {
+                    gp.is_connected()
+                        && gp.is_ff_supported()
+                        && !is_dedicated_shifter_name(gp.name())
+                })
+                .map(|(id, _)| id)
+        });
 
         apply_ffb_step(
             &mut self.ff_state,
@@ -1349,6 +1358,10 @@ mod tests {
         // Analog button source still works cleanly under both polarities.
         assert!((resolve_pedal_input(Some(0.6), None, false) - 0.6).abs() < 1e-5);
         assert!((resolve_pedal_input(Some(0.0), None, true) - 1.0).abs() < 1e-5);
+        // Dual-source inverted regression: unpressed trigger button (0.0) must NOT pin an
+        // inverted resting analog pedal axis (+1.0 -> 0.0) to 1.0.
+        assert_eq!(resolve_pedal_input(Some(0.0), Some(1.0), true), 0.0);
+        assert!((resolve_pedal_input(Some(0.0), Some(-1.0), true) - 1.0).abs() < 1e-5);
     }
 
     #[test]
