@@ -737,15 +737,13 @@ mod linux_abi {
             length: 0,
             delay: 0,
         };
-        eff.u = FfEffectUnion {
-            constant: FfConstantEffect {
-                level,
-                envelope: FfEnvelope {
-                    attack_length: 0,
-                    attack_level: 0,
-                    fade_length: 0,
-                    fade_level: 0,
-                },
+        eff.u.constant = FfConstantEffect {
+            level,
+            envelope: FfEnvelope {
+                attack_length: 0,
+                attack_level: 0,
+                fade_length: 0,
+                fade_level: 0,
             },
         };
         eff
