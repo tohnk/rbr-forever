@@ -766,8 +766,16 @@ impl MonoPartitionedConvolver {
         };
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn process(&mut self, x: f32) -> f32 {
+        self.process_with_activity(x).0
+    }
+
+    /// Processes one mono sample and returns `(output, pre_wet_activity)` so discrete event
+    /// dormancy tracks live FDL tail energy even while an automated `Wet Level` curve is at 0.
+    #[inline]
+    pub(crate) fn process_with_activity(&mut self, x: f32) -> (f32, f32) {
         let xc = if x.is_finite() { x } else { 0.0 };
         if self.wet_ramp_rem > 0 {
             self.wet_gain += self.wet_step;
@@ -785,7 +793,13 @@ impl MonoPartitionedConvolver {
             self.process_block_fft();
         }
         let y = xc * self.dry_gain + wet * self.wet_gain;
-        if y.is_finite() && y.abs() >= 1e-25 { y } else { 0.0 }
+        let out_clean = if y.is_finite() && y.abs() >= 1e-25 {
+            y
+        } else {
+            0.0
+        };
+        let wet_act = if wet.is_finite() { wet.abs() } else { 0.0 };
+        (out_clean, wet_act)
     }
 }
 
@@ -1219,8 +1233,16 @@ impl StereoPartitionedConvolver {
         };
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
+        self.process_stereo_with_activity(l, r).0
+    }
+
+    /// Processes one stereo frame and returns `((ol, or), pre_wet_activity)` so discrete event
+    /// dormancy tracks live FDL tail energy even while an automated `Wet Level` curve is at 0.
+    #[inline]
+    pub(crate) fn process_stereo_with_activity(&mut self, l: f32, r: f32) -> ((f32, f32), f32) {
         let lc = if l.is_finite() { l } else { 0.0 };
         let rc = if r.is_finite() { r } else { 0.0 };
         if self.wet_ramp_rem > 0 {
@@ -1253,10 +1275,19 @@ impl StereoPartitionedConvolver {
 
         let ol = lc * self.dry_gain + wet_l * self.wet_gain;
         let or = rc * self.dry_gain + wet_r * self.wet_gain;
-        (
-            if ol.is_finite() && ol.abs() >= 1e-25 { ol } else { 0.0 },
-            if or.is_finite() && or.abs() >= 1e-25 { or } else { 0.0 },
-        )
+        let ol_clean = if ol.is_finite() && ol.abs() >= 1e-25 {
+            ol
+        } else {
+            0.0
+        };
+        let or_clean = if or.is_finite() && or.abs() >= 1e-25 {
+            or
+        } else {
+            0.0
+        };
+        let wet_act = (if wet_l.is_finite() { wet_l.abs() } else { 0.0 })
+            .max(if wet_r.is_finite() { wet_r.abs() } else { 0.0 });
+        ((ol_clean, or_clean), wet_act)
     }
 }
 

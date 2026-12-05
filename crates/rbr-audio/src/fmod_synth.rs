@@ -828,11 +828,13 @@ impl FmodRuntimeBus {
     }
 
     /// Conservative ringout span in samples for signal entering this bus under current live
-    /// fader/send gains (`return_ringout` must already hold values for indices `> min_dst_return`).
+    /// fader/send gains (`return_ringout` must already hold values for indices `> min_dst_return`),
+    /// including downstream master pre+post DSP ringout (`master_ringout`) when this bus feeds master.
     fn live_ringout_samples(
         &self,
         return_ringout: &[usize],
         min_dst_return: Option<usize>,
+        master_ringout: usize,
     ) -> usize {
         let mut dsp_sum = 0usize;
         let mut max_span = 0usize;
@@ -888,7 +890,7 @@ impl FmodRuntimeBus {
                     }
                 }
             }
-            max_span = max_span.max(dsp_sum);
+            max_span = max_span.max(dsp_sum.saturating_add(master_ringout));
         }
         max_span
     }
@@ -2847,6 +2849,9 @@ pub struct FmodDiscreteRuntime {
     /// DSP parameters and live send/fader gains (zero RT allocations).
     track_ringout_samples: Vec<usize>,
     return_ringout_samples: Vec<usize>,
+    /// Conservative ringout span of `master_pre_dsp + master_post_dsp` (samples) for direct-to-master
+    /// voices and post-fader track/return outputs.
+    master_ringout_samples: usize,
     /// Feed-driven conservative ringout countdowns (samples) for the current `bus_owner_gen` and
     /// across any generation; never renewed by mixed survivor output on shared buses.
     owner_tail_remaining: usize,
@@ -3004,7 +3009,8 @@ impl FmodDiscreteRuntime {
             .sum::<usize>()
             .saturating_add(master_pre_dsp.max_delay_samples())
             .saturating_add(master_post_dsp.max_delay_samples());
-        let quiet_window_samples = max_delay.saturating_add(4096);
+        let sr_quiet_floor = ((sr * 0.12).ceil() as usize).max(4096);
+        let quiet_window_samples = max_delay.saturating_add(sr_quiet_floor);
         let track_acc = vec![[0.0; 2]; tracks.len()];
         let return_acc = vec![[0.0; 2]; returns.len()];
         let track_ringout_samples = vec![0usize; tracks.len()];
@@ -3019,6 +3025,7 @@ impl FmodDiscreteRuntime {
             return_acc,
             track_ringout_samples,
             return_ringout_samples,
+            master_ringout_samples: 0,
             owner_tail_remaining: 0,
             any_tail_remaining: 0,
             active_voices: [None; MAX_DISCRETE_ACTIVE_VOICES],
@@ -3045,6 +3052,9 @@ impl FmodDiscreteRuntime {
     }
 
     fn compute_quiet_window_samples(&self) -> usize {
+        // Scale the quiet floor with sample rate (`>= 120 ms`, floor 4096 samples) so high-rate
+        // outputs (96/192 kHz) never reset UPOLS convolvers across IR pre-delay windows.
+        let sr_quiet_floor = ((normalize_sample_rate(self.built_sr) * 0.12).ceil() as usize).max(4096);
         self.tracks
             .iter()
             .chain(&self.returns)
@@ -3052,21 +3062,32 @@ impl FmodDiscreteRuntime {
             .sum::<usize>()
             .saturating_add(self.master_pre_dsp.max_delay_samples())
             .saturating_add(self.master_post_dsp.max_delay_samples())
-            .saturating_add(4096)
+            .saturating_add(sr_quiet_floor)
     }
 
     /// Recomputes per-bus conservative ringout windows (samples) from authored DSP parameters and
     /// current live send/fader gains using pre-allocated buffers (zero RT allocations).
     fn refresh_bus_ringout_windows(&mut self) {
+        let master_ringout = self
+            .master_pre_dsp
+            .ringout_samples()
+            .saturating_add(self.master_post_dsp.ringout_samples());
+        self.master_ringout_samples = master_ringout;
         // `self.returns` is topologically sorted (every valid send targets `ri_dst > ri`),
         // so reverse iteration computes transitive live-send ringout in a single pass.
         for ri in (0..self.returns.len()).rev() {
-            self.return_ringout_samples[ri] =
-                self.returns[ri].live_ringout_samples(&self.return_ringout_samples, Some(ri));
+            self.return_ringout_samples[ri] = self.returns[ri].live_ringout_samples(
+                &self.return_ringout_samples,
+                Some(ri),
+                master_ringout,
+            );
         }
         for ti in 0..self.tracks.len() {
-            self.track_ringout_samples[ti] =
-                self.tracks[ti].live_ringout_samples(&self.return_ringout_samples, None);
+            self.track_ringout_samples[ti] = self.tracks[ti].live_ringout_samples(
+                &self.return_ringout_samples,
+                None,
+                master_ringout,
+            );
         }
     }
 
@@ -3399,6 +3420,14 @@ impl FmodDiscreteRuntime {
                 } else {
                     master[0] += sl;
                     master[1] += sr_val;
+                    if sl.abs().max(sr_val.abs()) > 1e-7 && self.master_ringout_samples > 0 {
+                        self.any_tail_remaining =
+                            self.any_tail_remaining.max(self.master_ringout_samples);
+                        if v.trigger_gen == self.bus_owner_gen {
+                            self.owner_tail_remaining =
+                                self.owner_tail_remaining.max(self.master_ringout_samples);
+                        }
+                    }
                 }
                 produced_any_voice = true;
             }
@@ -5055,5 +5084,143 @@ mod unsorted_lookup_tests {
                 "subnormal affine margin {margin:e} failed at x={x}: actual={actual:e}, expected={expected:e}"
             );
         }
+    }
+
+    #[test]
+    fn audit_b_a5_master_convolution_ringout_pre_wet_activity_and_192khz_quiet_window() {
+        use rbr_formats::fmod_studio::{
+            FmodBusEffect, FmodConvolutionIr, FmodDspEffectKind, FmodEventGraph, FmodGuid,
+            FmodLayerInstrument, FmodSampleRef,
+        };
+
+        // Build a 1.0 s IR @ 48 kHz with a 40 ms silent pre-delay followed by a decaying reverb tail.
+        let ir_sr = 48_000usize;
+        let mut ir_i16 = vec![0i16; ir_sr];
+        let pre_delay = (ir_sr as f32 * 0.040) as usize;
+        for (i, s) in ir_i16[pre_delay..].iter_mut().enumerate() {
+            *s = (20_000.0 * (-(i as f32) / (ir_sr as f32 * 0.25)).exp()) as i16;
+        }
+        let ir = Arc::new(FmodConvolutionIr {
+            channels: 1,
+            pcm_i16: ir_i16,
+        });
+        // Automated Wet Level curve: -80 dB (silent) when distance == 0, 0 dB when distance == 100.
+        let wet_curve = FmodBoundCurve {
+            param_name: "distance".into(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: -80.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 100.0, y: 0.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let master_conv = FmodBusEffect {
+            guid: FmodGuid([2; 16]),
+            dsp_type: 32,
+            bypassed: false,
+            kind: FmodDspEffectKind::ConvolutionReverb {
+                ir_bytes_len: 2 + ir.pcm_i16.len() * 2,
+                ir: Some(ir),
+                wet_db: 0.0,
+                dry_db: 0.0,
+                linked: true,
+                wet_db_curves: vec![wet_curve],
+            },
+        };
+        let mut impulse = vec![0.0f32; 64];
+        impulse[0] = 1.0;
+        let mut pool = HashMap::new();
+        pool.insert(
+            (0usize, 0usize),
+            Arc::new(FmodPcmLoop::from_mono(48_000, impulse).expect("pcm")),
+        );
+        let graph = FmodEventGraph {
+            guid: FmodGuid([1; 16]),
+            path: "event:/backfire_ext".into(),
+            fluctuation_length_s: 0.0,
+            instruments: vec![FmodLayerInstrument {
+                samples: vec![FmodSampleRef {
+                    snd_index: 0,
+                    sample_index: 0,
+                    sample_name: "pop".into(),
+                    weight: 100.0,
+                    volume_db: 0.0,
+                    pitch_semitones: 0.0,
+                }],
+                is_playlist: false,
+                range_gates: Vec::new(),
+                looping: false,
+                loop_count: 0,
+                base_volume_db: 0.0,
+                base_pitch_semitones: 0.0,
+                autopitch_param: None,
+                autopitch_root: 0.0,
+                fade_curves: Vec::new(),
+                volume_db_curves: Vec::new(),
+                gain_paths: Vec::new(),
+                output_bus: FmodGuid::default(),
+                has_authored_routing: false,
+                pitch_semitone_curves: Vec::new(),
+            }],
+            bus_effects: Vec::new(),
+            track_buses: Vec::new(),
+            return_buses: Vec::new(),
+            master_pre_effects: Vec::new(),
+            master_post_effects: vec![master_conv],
+        };
+
+        // Run at 192 kHz so pre-delay (40 ms = 7680 samples) + UPOLS block latency exceeds old 4096 floor!
+        let sr = 192_000.0f32;
+        let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, sr).expect("runtime");
+        assert!(
+            rt.master_ringout_samples >= sr as usize,
+            "master_ringout_samples must include 1 s master convolution IR at 192 kHz"
+        );
+        assert!(
+            rt.quiet_window_samples >= ((sr * 0.12) as usize),
+            "quiet_window_samples must scale with sample rate at 192 kHz"
+        );
+
+        // Trigger at distance == 0 (automated wet_gain == 0.0 at trigger time).
+        let p_dry = FmodEvalParams {
+            distance_m: 0.0,
+            ..FmodEvalParams::default()
+        };
+        assert!(rt.trigger(&p_dry, 0.0, 1.0));
+        let owner_gen = rt.bus_owner_gen;
+
+        // Advance 90 ms (17,280 samples @ 192 kHz) while wet_gain == 0.0:
+        // 1. Direct-to-master voice must arm `owner_tail_remaining` & `any_tail_remaining`.
+        // 2. Pre-wet convolution activity + sr-scaled quiet window must keep `tail_active == true`.
+        for _ in 0..17_280 {
+            let _ = rt.next_stereo_sample(sr, 1.0);
+        }
+        assert!(
+            rt.owner_tail_remaining > 0 && rt.any_tail_remaining > 0,
+            "A-5: direct-to-master voice must track master convolution tail remaining"
+        );
+        assert!(
+            rt.tail_active,
+            "A-5: convolver FDL tail must NOT reset during 90 ms @ 192 kHz with automated wet == 0"
+        );
+        assert_eq!(rt.bus_owner_gen, owner_gen);
+
+        // Now move listener to distance == 100 (wet_gain ramps to 0 dB = 1.0) and confirm the
+        // preserved FDL tail is still audible!
+        let p_wet = FmodEvalParams {
+            distance_m: 100.0,
+            ..FmodEvalParams::default()
+        };
+        rt.update_listener_bus_gains(&p_wet);
+        let mut tail_peak = 0.0f32;
+        for _ in 0..24_000 {
+            let (l, r) = rt.next_stereo_sample(sr, 1.0);
+            tail_peak = tail_peak.max(l.abs()).max(r.abs());
+        }
+        assert!(
+            tail_peak > 0.01,
+            "A-5: preserved master convolution FDL tail must emerge when wet ramps up (peak={tail_peak:.5})"
+        );
     }
 }

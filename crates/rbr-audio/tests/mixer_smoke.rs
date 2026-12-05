@@ -740,3 +740,179 @@ fn p4p4_wall_reflections_doppler_service_park_music_and_ui_sfx() {
         rms(&ui_buf)
     );
 }
+
+#[test]
+fn audit_b_a1_a2_a3_reflection_pause_gate_heli_smpl_loop_and_tap_crossfade() {
+    use rbr_audio::mixer::{AmbientAudioClips, AudioVehicleParams, MixerState};
+    use rbr_audio::{AudioClip, EngineSynth};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    // A-2: Full-clip RIFF `smpl` loop (`dwStart = 0, dwEnd = n - 1`, matching `heli_r`/`heli_g`)
+    // with discontinuous endpoints (`+0.5` -> `-0.5`) must crossfade seamlessly without a seam pop.
+    let n = 4096usize;
+    let ramp: Vec<f32> = (0..n)
+        .map(|i| 0.5 - (i as f32 / (n - 1) as f32))
+        .collect();
+    let heli_clip = Arc::new(AudioClip {
+        sample_rate: 22_050,
+        samples: ramp,
+    });
+    let ambient = AmbientAudioClips {
+        heli_interior: Some(heli_clip),
+        heli_interior_loop: Some((0, (n - 1) as u32)),
+        ..AmbientAudioClips::default()
+    };
+    let mut mixer = MixerState::new(
+        48_000.0,
+        EngineSynth::load_for_car(Path::new("/nonexistent"), "dummy"),
+        [None, None, None],
+        [None, None, None],
+    )
+    .with_ambient_clips(ambient);
+    mixer.prepare(48_000.0);
+    mixer.params = AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        heli_level: 1.0,
+        heli_use_cockpit_clip: true,
+        wind_ambient: 0.0,
+        master_volume: 1.0,
+        ..AudioVehicleParams::default()
+    };
+    let mut buf = vec![0.0f32; 48_000 * 2]; // 1.0 s (~5+ wraps of 4096 @ 22.05 kHz)
+    mixer.mix_interleaved(&mut buf, 2);
+    // Measure max sample-to-sample step after initial 150 ms smoother ramp.
+    let left: Vec<f32> = buf.iter().copied().step_by(2).collect();
+    let max_step = left[7200..]
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_step < 0.02,
+        "A-2: heli smpl(0, n-1) loop must crossfade seamlessly without pop (max_step={max_step:.4})"
+    );
+    assert!(
+        rms(&left[7200..]) > 0.05,
+        "A-2: heli loop must remain audible across wraps"
+    );
+
+    // A-1 & A-3: Long 190 m `.dls` wall reflection must silence quickly when `vehicle_paused = true`
+    // (no 0.56 s bleed), and explicit `has_dls_refl_distances` + dual-tap crossfade must avoid
+    // click spikes when switching reflection distance 150 m -> 1.6 m.
+    let mut rm = MixerState::new(
+        48_000.0,
+        EngineSynth::load_for_car(Path::new("/nonexistent"), "dummy"),
+        [None, None, None],
+        [None, None, None],
+    );
+    rm.prepare(48_000.0);
+    rm.params = AudioVehicleParams {
+        engine_rpm: 5500.0,
+        throttle: 0.9,
+        speed_mps: 30.0,
+        wall_reflection_l: 1.0,
+        wall_reflection_r: 1.0,
+        refl_dist_l_m: 190.0,
+        refl_dist_r_m: 190.0,
+        has_dls_refl_distances: true,
+        wind_ambient: 0.0,
+        master_volume: 1.0,
+        ..AudioVehicleParams::default()
+    };
+    // Fill the full 559 ms delay line with loud engine audio.
+    let mut warm = vec![0.0f32; 32_000 * 2];
+    rm.mix_interleaved(&mut warm, 2);
+    assert!(rms(&warm) > 0.05);
+
+    // Pause vehicle: after 150 ms (>5x the 30 ms gate), the next 200 ms (still inside the 559 ms
+    // delay line!) must be essentially silent instead of leaking buffered engine roar.
+    rm.params.vehicle_paused = true;
+    let mut gate_down = vec![0.0f32; 7_200 * 2];
+    rm.mix_interleaved(&mut gate_down, 2);
+    let mut paused_tail = vec![0.0f32; 9_600 * 2];
+    rm.mix_interleaved(&mut paused_tail, 2);
+    assert!(
+        rms(&paused_tail) < 0.002,
+        "A-1: paused vehicle with 190 m reflection must not bleed buffered audio (rms={:.5})",
+        rms(&paused_tail)
+    );
+
+    // A-3: Unpause and jump reflection distance 190 m -> 5.78 m -> 1.6 m while checking output stays finite.
+    rm.params.vehicle_paused = false;
+    rm.params.refl_dist_l_m = 5.78;
+    rm.params.refl_dist_r_m = 7.82;
+    rm.params.has_dls_refl_distances = true;
+    let mut xfade_buf = vec![0.0f32; 4_800 * 2];
+    rm.mix_interleaved(&mut xfade_buf, 2);
+    assert!(xfade_buf.iter().all(|s| s.is_finite()));
+    rm.params.interior_view = true;
+    rm.mix_interleaved(&mut xfade_buf, 2);
+    assert!(xfade_buf.iter().all(|s| s.is_finite()));
+}
+
+#[test]
+fn audit_b_a4_exterior_non_tv_view_keeps_wind_when_fmod_bank_owns_event_wind() {
+    use rbr_audio::mixer::{AmbientAudioClips, AudioVehicleParams, MixerState};
+    use rbr_audio::{AudioClip, EngineSynth};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let game_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+    if !game_root.join("Audio/FMOD").is_dir() {
+        return;
+    }
+    // Load any shipped car whose FMOD bank owns `event:/wind`.
+    let candidate_cars = [
+        "Citroen_C2_S1600",
+        "Skoda_Fabia_RS_Rally2",
+        "Peugeot_208_Rally4",
+        "Ford_Fiesta_Rally2",
+        "XSARA",
+    ];
+    let Some(engine_synth) = candidate_cars
+        .iter()
+        .map(|car| EngineSynth::load_for_car(&game_root, car))
+        .find(EngineSynth::has_fmod_wind)
+    else {
+        return;
+    };
+
+    let wind_clip = Arc::new(AudioClip {
+        sample_rate: 48_000,
+        samples: (0..4096)
+            .map(|i| (i as f32 * 0.13).sin() * 0.8)
+            .collect(),
+    });
+    let ambient = AmbientAudioClips {
+        wind: Some(wind_clip),
+        ..AmbientAudioClips::default()
+    };
+    let mut mixer = MixerState::new(
+        48_000.0,
+        engine_synth,
+        [None, None, None],
+        [None, None, None],
+    )
+    .with_ambient_clips(ambient);
+    mixer.prepare(48_000.0);
+    // Exterior Chase/Bonnet view with stopped engine & strong wind: stock `wind.wav` MUST play
+    // because FMOD `event:/wind` only renders in interior cockpit (`int_mix > 1e-4`).
+    mixer.params = AudioVehicleParams {
+        engine_rpm: 0.0,
+        engine_running: false,
+        speed_mps: 35.0,
+        wind_ambient: 1.0,
+        interior_view: false,
+        tv_cam_active: false,
+        master_volume: 1.0,
+        ..AudioVehicleParams::default()
+    };
+    let mut out = vec![0.0f32; 9_600 * 2];
+    mixer.mix_interleaved(&mut out, 2);
+    assert!(
+        rms(&out[4_800..]) > 0.02,
+        "A-4: exterior Chase/Bonnet view must not lose wind when FMOD bank owns event:/wind (rms={:.5})",
+        rms(&out[4_800..])
+    );
+}

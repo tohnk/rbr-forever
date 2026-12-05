@@ -179,6 +179,7 @@ struct AtomicVehicleParams {
     wall_reflection_r: AtomicU32,
     refl_dist_l_m: AtomicU32,
     refl_dist_r_m: AtomicU32,
+    has_dls_refl_distances: AtomicBool,
     doppler_ratio: AtomicU32,
     tv_cam_active: AtomicBool,
     heli_level: AtomicU32,
@@ -228,6 +229,7 @@ impl AtomicVehicleParams {
             wall_reflection_r: AtomicU32::new(init.wall_reflection_r.to_bits()),
             refl_dist_l_m: AtomicU32::new(init.refl_dist_l_m.to_bits()),
             refl_dist_r_m: AtomicU32::new(init.refl_dist_r_m.to_bits()),
+            has_dls_refl_distances: AtomicBool::new(init.has_dls_refl_distances),
             doppler_ratio: AtomicU32::new(init.doppler_ratio.to_bits()),
             tv_cam_active: AtomicBool::new(init.tv_cam_active),
             heli_level: AtomicU32::new(init.heli_level.to_bits()),
@@ -328,6 +330,8 @@ impl AtomicVehicleParams {
             sanitize_f32(p.refl_dist_r_m, 7.82).to_bits(),
             Ordering::Relaxed,
         );
+        self.has_dls_refl_distances
+            .store(p.has_dls_refl_distances, Ordering::Relaxed);
         self.doppler_ratio
             .store(sanitize_f32(p.doppler_ratio, 1.0).to_bits(), Ordering::Relaxed);
         self.tv_cam_active
@@ -451,6 +455,7 @@ impl AtomicVehicleParams {
                 wall_reflection_r: f32::from_bits(self.wall_reflection_r.load(Ordering::Relaxed)),
                 refl_dist_l_m: f32::from_bits(self.refl_dist_l_m.load(Ordering::Relaxed)),
                 refl_dist_r_m: f32::from_bits(self.refl_dist_r_m.load(Ordering::Relaxed)),
+                has_dls_refl_distances: self.has_dls_refl_distances.load(Ordering::Relaxed),
                 doppler_ratio: f32::from_bits(self.doppler_ratio.load(Ordering::Relaxed)),
                 tv_cam_active: self.tv_cam_active.load(Ordering::Relaxed),
                 heli_level: f32::from_bits(self.heli_level.load(Ordering::Relaxed)),
@@ -1040,6 +1045,7 @@ pub struct AudioEngine {
     wall_reflection_r: f32,
     refl_dist_l_m: f32,
     refl_dist_r_m: f32,
+    has_dls_refl_distances: bool,
     doppler_ratio: f32,
     tv_cam_active: bool,
     heli_level: f32,
@@ -1188,6 +1194,7 @@ impl AudioEngine {
             wall_reflection_r: 0.0,
             refl_dist_l_m: 5.78,
             refl_dist_r_m: 7.82,
+            has_dls_refl_distances: false,
             doppler_ratio: 1.0,
             tv_cam_active: false,
             heli_level: 0.0,
@@ -1294,6 +1301,7 @@ impl AudioEngine {
         self.wall_reflection_r = sanitize_f32(refl_r, 0.0).clamp(0.0, 1.0);
         self.refl_dist_l_m = 5.78;
         self.refl_dist_r_m = 7.82;
+        self.has_dls_refl_distances = false;
         self.doppler_ratio = sanitize_f32(doppler_ratio, 1.0).clamp(0.70, 1.40);
     }
 
@@ -1311,6 +1319,7 @@ impl AudioEngine {
         self.wall_reflection_r = sanitize_f32(refl_r, 0.0).clamp(0.0, 1.0);
         self.refl_dist_l_m = sanitize_f32(dist_l_m, 5.78).clamp(1.0, 190.0);
         self.refl_dist_r_m = sanitize_f32(dist_r_m, 7.82).clamp(1.0, 190.0);
+        self.has_dls_refl_distances = true;
         self.doppler_ratio = sanitize_f32(doppler_ratio, 1.0).clamp(0.70, 1.40);
     }
 
@@ -1819,6 +1828,7 @@ impl AudioEngine {
                 wall_reflection_r: self.wall_reflection_r,
                 refl_dist_l_m: self.refl_dist_l_m,
                 refl_dist_r_m: self.refl_dist_r_m,
+                has_dls_refl_distances: self.has_dls_refl_distances,
                 doppler_ratio: self.doppler_ratio,
                 tv_cam_active: self.tv_cam_active,
                 heli_level: self.heli_level,
@@ -1896,6 +1906,7 @@ impl AudioEngine {
                 wall_reflection_r: self.wall_reflection_r,
                 refl_dist_l_m: self.refl_dist_l_m,
                 refl_dist_r_m: self.refl_dist_r_m,
+                has_dls_refl_distances: self.has_dls_refl_distances,
                 doppler_ratio: sanitize_f32(frame.doppler_ratio, 1.0).clamp(0.70, 1.40),
                 tv_cam_active: self.tv_cam_active,
                 heli_level: self.heli_level,
@@ -2142,6 +2153,7 @@ impl AudioEngine {
         self.wall_reflection_r = 0.0;
         self.refl_dist_l_m = 5.78;
         self.refl_dist_r_m = 7.82;
+        self.has_dls_refl_distances = false;
         self.doppler_ratio = 1.0;
         self.tv_cam_active = false;
         self.heli_level = 0.0;
@@ -2163,6 +2175,7 @@ impl AudioEngine {
         self.wall_reflection_r = 0.0;
         self.refl_dist_l_m = 5.78;
         self.refl_dist_r_m = 7.82;
+        self.has_dls_refl_distances = false;
         self.doppler_ratio = 1.0;
         self.tv_cam_active = false;
         self.heli_level = 0.0;

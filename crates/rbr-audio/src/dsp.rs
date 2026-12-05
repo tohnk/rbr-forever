@@ -1279,7 +1279,11 @@ impl BusDspChain {
                     x * *dry + delayed * *wet
                 }
                 DspStage::Reverb(rev) => rev.process(x),
-                DspStage::Convolution(conv) => conv.process(x),
+                DspStage::Convolution(conv) => {
+                    let (out, wet_act) = conv.process_with_activity(x);
+                    peak = peak.max(wet_act);
+                    out
+                }
             };
             if counts_for_output_peak && x.is_finite() {
                 peak = peak.max(x.abs());
@@ -1489,10 +1493,10 @@ impl StereoBusDspChain {
                     peak = peak.max(pl).max(pr);
                 }
                 StereoDspSegment::Convolution(conv) => {
-                    let (ol, or) = conv.process_stereo(xl, xr);
+                    let ((ol, or), wet_act) = conv.process_stereo_with_activity(xl, xr);
                     xl = ol;
                     xr = or;
-                    peak = peak.max(ol.abs()).max(or.abs());
+                    peak = peak.max(wet_act).max(ol.abs()).max(or.abs());
                 }
             }
         }
