@@ -179,6 +179,8 @@ fn make_editor_hud() -> HudState {
         speed_kmh: 0.0,
         engine_rpm: 1100.0,
         redline_rpm: 7800.0,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
         turbo_boost_01: 0.0,
         engine_temp_c: 88.0,
         gear_label: "N".to_string(),
@@ -211,6 +213,7 @@ fn make_editor_hud() -> HudState {
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         telemetry_graph: None,
+        countdown_overlay: None,
     }
 }
 

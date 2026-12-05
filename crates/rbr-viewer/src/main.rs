@@ -781,6 +781,9 @@ struct ReplayRig<A = Option<AudioEngine>> {
     weather_preset: TrackWeatherPreset,
     night_dusk: f32,
     headlights_on: bool,
+    redline_rpm: f32,
+    upshift_rpm: [f32; 8],
+    max_gear_idx: usize,
 }
 
 type PreparedReplayRig = ReplayRig<Option<DeferredStageAudioSpec>>;
@@ -824,6 +827,9 @@ impl<A> ReplayRig<A> {
             weather_preset: self.weather_preset,
             night_dusk: self.night_dusk,
             headlights_on: self.headlights_on,
+            redline_rpm: self.redline_rpm,
+            upshift_rpm: self.upshift_rpm,
+            max_gear_idx: self.max_gear_idx,
         }
     }
 }
@@ -2371,6 +2377,28 @@ fn build_replay_scene_from_recording_prepared(
     let digidash_layout = Arc::new(load_digidash_layout(&cli.game_root, 1280));
     let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, 1280));
     let timeline = analyze_replay_timeline(&rec, &driveline, Some(&sess_for_dl.markers));
+    let (replay_redline_rpm, replay_upshift_rpm, replay_max_gear_idx) = {
+        let loaded_cfg = vfs_cache
+            .and_then(|vc| vc.get_or_open(&cli.game_root).ok())
+            .and_then(|(vfs, _)| {
+                let (pack_name, pack_source) = resolve_physics_for_car(
+                    &cli.game_root,
+                    Some(&rec.header.car_path),
+                    (!rec.header.physics_pack.is_empty())
+                        .then_some(rec.header.physics_pack.as_str()),
+                )
+                .ok()?;
+                CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant_surface).ok()
+            });
+        match loaded_cfg {
+            Some(cfg) => (
+                cfg.engine.rpm_limit.max(6000.0),
+                cfg.engine.upshift_rpm,
+                cfg.drive.gear_ratios.len().saturating_sub(1).max(2),
+            ),
+            None => (7800.0, [0.0; 8], 7),
+        }
+    };
 
     Ok((
         scene,
@@ -2394,6 +2422,9 @@ fn build_replay_scene_from_recording_prepared(
             weather_preset,
             night_dusk: cli.night_dusk,
             headlights_on,
+            redline_rpm: replay_redline_rpm,
+            upshift_rpm: replay_upshift_rpm,
+            max_gear_idx: replay_max_gear_idx,
             replay_just_seeked: true,
             show_hud: !cli.no_hud,
             dash_mode: if cli.no_hud {
@@ -2636,6 +2667,31 @@ fn build_hud_state_localized(
 
     let base_surface = friendly_surface_label(st.current_surface_name());
     let surface_name = menu.map_or(base_surface.clone(), |m| m.tr_surface(&base_surface));
+    let redline_rpm = rig.sim.config.engine.rpm_limit.max(6000.0);
+    let max_gear_idx = rig.sim.config.drive.gear_ratios.len().saturating_sub(1);
+    let is_top_gear = max_gear_idx >= 2 && st.gear_idx >= max_gear_idx;
+    let shift_upshift_rpm = rig
+        .sim
+        .config
+        .engine
+        .upshift_rpm
+        .get(st.gear_idx)
+        .copied()
+        .filter(|&r| r > 2000.0);
+    let countdown_overlay = match sess.phase {
+        StagePhase::Countdown { remaining_s } if remaining_s <= 5.0 => Some(remaining_s),
+        StagePhase::Running
+            if !sess.false_start
+                && sess.race_time_s <= 1.0
+                && sess
+                    .banner
+                    .as_ref()
+                    .is_some_and(|b| b.kind == BannerKind::Go) =>
+        {
+            Some(-sess.race_time_s)
+        }
+        _ => None,
+    };
     HudState {
         stage_name: sess.stage_name.clone(),
         surface_name,
@@ -2646,7 +2702,9 @@ fn build_hud_state_localized(
         distance_driven_m,
         speed_kmh: st.speed_kmh,
         engine_rpm: st.engine_rpm,
-        redline_rpm: rig.sim.config.engine.rpm_limit.max(6000.0),
+        redline_rpm,
+        shift_upshift_rpm,
+        is_top_gear,
         turbo_boost_01: st.turbo_spool.clamp(0.0, 1.0),
         engine_temp_c,
         gear_label: st.gear_label(),
@@ -2685,6 +2743,7 @@ fn build_hud_state_localized(
         },
         hud_config,
         telemetry_graph,
+        countdown_overlay,
     }
 }
 
@@ -2828,6 +2887,13 @@ fn build_replay_hud_state_localized(
     };
 
     let hud_config = menu.map_or_else(HudCustomization::default, |m| m.hud_config);
+    let replay_gear = usize::from(f.gear_idx);
+    let replay_is_top_gear = rig.max_gear_idx >= 2 && replay_gear >= rig.max_gear_idx;
+    let replay_upshift_rpm = rig
+        .upshift_rpm
+        .get(replay_gear)
+        .copied()
+        .filter(|&r| r > 2000.0);
     HudState {
         stage_name: format!("REPLAY: {}", rig.stage_name),
         surface_name,
@@ -2838,7 +2904,9 @@ fn build_replay_hud_state_localized(
         distance_driven_m,
         speed_kmh: f.speed_kmh,
         engine_rpm: f.engine_rpm,
-        redline_rpm: 7800.0,
+        redline_rpm: rig.redline_rpm,
+        shift_upshift_rpm: replay_upshift_rpm,
+        is_top_gear: replay_is_top_gear,
         turbo_boost_01: (f.throttle * (f.engine_rpm / 6500.0)).clamp(0.0, 1.0),
         engine_temp_c: 90.0,
         gear_label,
@@ -2878,6 +2946,7 @@ fn build_replay_hud_state_localized(
         practice_badge: HudPracticeBadge::default(),
         hud_config,
         telemetry_graph: None,
+        countdown_overlay: None,
     }
 }
 
@@ -2899,7 +2968,9 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
         distance_driven_m: 0.0,
         speed_kmh: 0.0,
         engine_rpm: 0.0,
-        redline_rpm: 7800.0,
+        redline_rpm: rig.redline_rpm,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
         turbo_boost_01: 0.0,
         engine_temp_c: 90.0,
         gear_label: "N".to_string(),
@@ -2943,6 +3014,7 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
         practice_badge: HudPracticeBadge::default(),
         hud_config: HudCustomization::default(),
         telemetry_graph: None,
+        countdown_overlay: None,
     }
 }
 
@@ -3128,8 +3200,11 @@ fn sync_renderer_to_sim_localized(
     ];
     renderer.set_car_wear(st.car_mud_amount, mud_rgb_srgb, window_cracks);
 
-    // Sync interior crew visibility, LM_Driver.ini animation, rearview mirror RTT, and 3D START_CLOCK.
-    renderer.set_hide_driver_in_cockpit(rig.cam_mode == DriveCameraMode::Cockpit);
+    // Sync interior crew visibility, retail `i_*` cockpit switching, LM_Driver.ini animation,
+    // rearview mirror RTT, and 3D START_CLOCK.
+    let in_cockpit = rig.cam_mode == DriveCameraMode::Cockpit;
+    renderer.set_hide_driver_in_cockpit(in_cockpit);
+    renderer.set_cockpit_interior_mode(in_cockpit);
     let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let (mirror_rtt, mirror_virtual) =
         resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled && hud_show_mirror);
@@ -3239,7 +3314,9 @@ fn sync_renderer_to_replay_pose_localized(
             crack_damage: 0.0,
         },
     );
-    renderer.set_hide_driver_in_cockpit(rrig.cam_mode == DriveCameraMode::Cockpit);
+    let in_cockpit = rrig.cam_mode == DriveCameraMode::Cockpit;
+    renderer.set_hide_driver_in_cockpit(in_cockpit);
+    renderer.set_cockpit_interior_mode(in_cockpit);
     let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let (mirror_rtt, mirror_virtual) = resolve_rearview_mirror_flags(
         rrig.cam_mode,
@@ -16415,6 +16492,9 @@ mod tests {
                 ),
                 night_dusk: 0.0,
                 headlights_on: false,
+                redline_rpm: 7800.0,
+                upshift_rpm: [0.0; 8],
+                max_gear_idx: 7,
                 replay_just_seeked: true,
                 show_hud: false,
                 dash_mode: super::HudDashMode::Off,
@@ -22225,6 +22305,9 @@ mod tests {
             ),
             night_dusk: 0.0,
             headlights_on: false,
+            redline_rpm: 7800.0,
+            upshift_rpm: [0.0; 8],
+            max_gear_idx: 7,
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,

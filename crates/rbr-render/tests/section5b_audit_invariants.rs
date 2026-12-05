@@ -87,6 +87,7 @@ fn make_draw(vbase: u32, ibase: u32, layer: RenderLayer, lod: LodClass) -> DrawS
         animated_char_idx: None,
         source_prop_id: None,
         car_wear_flags: 0,
+        car_view_scope: rbr_render::CarViewScope::Both,
     }
 }
 

@@ -13,6 +13,10 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use rbr_formats::digidash::{DigidashLayout, MinidashLayout};
 
+use crate::hud_countdown::{
+    HudCountdownAtlas, RbrCountdownConfig, compute_countdown_layout, countdown_digit_uv,
+    countdown_dot_uv,
+};
 use crate::hud_font::{HUD_FONT_CAP_UNIT, HUD_FONT_EM_UNIT, effective_text_scale, hud_font_atlas};
 use crate::hud_icons::{HudIconAtlas, HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers};
 
@@ -20,6 +24,97 @@ const INITIAL_HUD_QUAD_CAPACITY: usize = 4096;
 const MAX_HUD_QUAD_CAPACITY: usize = 65_536;
 const SDF_BIAS_REGULAR: f32 = 0.50;
 const SDF_BIAS_BOLD: f32 = 0.47;
+
+/// Default NGP 7.5 shift-light step (`ReadMe.NGP.txt`: `gearChangeIndicatorDeltaRPM=200`).
+pub const DEFAULT_NGP_SHIFT_DELTA_RPM: f32 = 200.0;
+
+/// Authentic NGP 7.5 dual shift-light LED color (`NGP.dll!0x1007aea0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShiftLedColor {
+    White,
+    Green,
+    Yellow,
+    Red,
+}
+
+impl ShiftLedColor {
+    #[inline]
+    fn rgba(self) -> [f32; 4] {
+        match self {
+            Self::White => srgb(168, 178, 192, 0.58),
+            Self::Green => srgb(52, 224, 96, 1.0),
+            Self::Yellow => srgb(255, 200, 28, 1.0),
+            Self::Red => srgb(255, 42, 32, 1.0),
+        }
+    }
+
+    #[inline]
+    const fn is_lit(self) -> bool {
+        !matches!(self, Self::White)
+    }
+}
+
+/// Evaluates the authentic NGP 7.5 7-stage multi-color dual shift-indicator LED colors
+/// `(left, right)` (`NGP.dll!0x1007aea0`, `ReadMe.NGP.txt` `gearChangeIndicatorDeltaRPM=200`).
+///
+/// Progression as RPM approaches `threshold = (if is_top_gear { rpm_limit } else { upshift_rpm }) - 25`:
+/// `white-white -> green-white -> green-green -> yellow-green -> yellow-yellow -> red-yellow -> red-red`.
+/// When `delta_rpm <= 0.0`, uses binary `white-white` / `red-red`.
+#[must_use]
+pub fn ngp_shift_indicator_colors(
+    rpm: f32,
+    upshift_rpm: f32,
+    delta_rpm: f32,
+    is_top_gear: bool,
+    rpm_limit: f32,
+) -> (ShiftLedColor, ShiftLedColor) {
+    let safe_limit = if rpm_limit.is_finite() && rpm_limit > 1000.0 {
+        rpm_limit.clamp(1000.0, 25_000.0)
+    } else {
+        7500.0
+    };
+    let safe_upshift = if upshift_rpm.is_finite() && upshift_rpm > 500.0 {
+        upshift_rpm.clamp(500.0, safe_limit)
+    } else {
+        safe_limit * 0.93
+    };
+    let safe_rpm = if rpm.is_finite() && rpm > 0.0 {
+        rpm
+    } else {
+        0.0
+    };
+    let target = if is_top_gear {
+        safe_limit
+    } else {
+        safe_upshift
+    };
+    let threshold = (target - 25.0).max(500.0);
+
+    if !delta_rpm.is_finite() || delta_rpm <= 0.0 {
+        return if safe_rpm >= threshold {
+            (ShiftLedColor::Red, ShiftLedColor::Red)
+        } else {
+            (ShiftLedColor::White, ShiftLedColor::White)
+        };
+    }
+
+    let d = delta_rpm.clamp(1.0, 5000.0);
+    if safe_rpm >= threshold {
+        (ShiftLedColor::Red, ShiftLedColor::Red)
+    } else if safe_rpm >= threshold - d {
+        (ShiftLedColor::Red, ShiftLedColor::Yellow)
+    } else if safe_rpm >= threshold - 2.0 * d {
+        (ShiftLedColor::Yellow, ShiftLedColor::Yellow)
+    } else if safe_rpm >= threshold - 3.0 * d {
+        (ShiftLedColor::Yellow, ShiftLedColor::Green)
+    } else if safe_rpm >= threshold - 4.0 * d {
+        (ShiftLedColor::Green, ShiftLedColor::Green)
+    } else if safe_rpm >= threshold - 5.0 * d {
+        (ShiftLedColor::Green, ShiftLedColor::White)
+    } else {
+        (ShiftLedColor::White, ShiftLedColor::White)
+    }
+}
 
 /// Visual severity color class for the co-driver pacenote badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1300,6 +1395,11 @@ pub struct HudState {
     pub speed_kmh: f32,
     pub engine_rpm: f32,
     pub redline_rpm: f32,
+    /// Optional gear-specific NGP upshift RPM (`CarPhysicsConfig::drive.upshift_rpm[gear]`);
+    /// falls back to `0.93 * redline_rpm` when `None`.
+    pub shift_upshift_rpm: Option<f32>,
+    /// `true` when in the car's highest forward gear (uses `redline_rpm - 25` per `ReadMe.NGP.txt`).
+    pub is_top_gear: bool,
     /// Normalized turbo boost pressure in `0.0..=1.0` (maps to RBR's 7 visible turbo segments).
     pub turbo_boost_01: f32,
     /// Engine coolant temperature in Celsius (nominal `88°C`, rises under load / radiator damage).
@@ -1349,6 +1449,9 @@ pub struct HudState {
     pub hud_config: HudCustomization,
     /// Optional 3-lane Live Telemetry Graphs snapshot (`None` or `!show_telemetry_graph` = 0 quads).
     pub telemetry_graph: Option<Arc<TelemetryGraphOverlay>>,
+    /// Optional `Plugins/RBRCountdown/` start-light timer (`rem ∈ [-1.0, 5.0]`: `5..1` + `"GO"` in `[-1, 0]`).
+    /// Suppressed automatically on pause/results/replay/pacenote-editor/clean-video.
+    pub countdown_overlay: Option<f32>,
 }
 
 /// Full-screen async stage/car/replay loading progress overlay rendered on top of the swapchain
@@ -1526,6 +1629,9 @@ pub(crate) struct HudRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     icon_tex: wgpu::Texture,
+    countdown_tex: wgpu::Texture,
+    countdown_available: bool,
+    countdown_config: RbrCountdownConfig,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     quad_capacity: usize,
@@ -1614,6 +1720,42 @@ impl HudRenderer {
         );
         let icon_view = icon_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let countdown_atlas = HudCountdownAtlas::load(game_root);
+        let countdown_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hud_rbr_countdown_atlas"),
+            size: wgpu::Extent3d {
+                width: countdown_atlas.width,
+                height: countdown_atlas.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &countdown_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &countdown_atlas.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(countdown_atlas.width * 4),
+                rows_per_image: Some(countdown_atlas.height),
+            },
+            wgpu::Extent3d {
+                width: countdown_atlas.width,
+                height: countdown_atlas.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let countdown_view = countdown_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("hud_linear_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1664,6 +1806,16 @@ impl HudRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -1695,6 +1847,10 @@ impl HudRenderer {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: hud_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&countdown_view),
                 },
             ],
         });
@@ -1771,6 +1927,9 @@ impl HudRenderer {
             pipeline,
             bind_group,
             icon_tex,
+            countdown_tex,
+            countdown_available: countdown_atlas.available,
+            countdown_config: countdown_atlas.config,
             vertex_buffer,
             index_buffer,
             quad_capacity,
@@ -1820,6 +1979,37 @@ impl HudRenderer {
                 depth_or_array_layers: 1,
             },
         );
+    }
+
+    /// Refreshes the `Plugins/RBRCountdown/` sprite atlas and INI settings in-place when
+    /// `game_root` transitions (`0` pipeline or bind-group rebuilds).
+    pub(crate) fn reload_countdown_atlas(&mut self, queue: &wgpu::Queue, game_root: Option<&Path>) {
+        let atlas = HudCountdownAtlas::load(game_root);
+        self.countdown_available = atlas.available;
+        self.countdown_config = atlas.config;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.countdown_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &atlas.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(atlas.width * 4),
+                rows_per_image: Some(atlas.height),
+            },
+            wgpu::Extent3d {
+                width: atlas.width,
+                height: atlas.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    pub(crate) const fn countdown_available(&self) -> bool {
+        self.countdown_available
     }
 
     pub(crate) const fn quad_capacity(&self) -> usize {
@@ -1956,18 +2146,42 @@ impl HudRenderer {
                 {
                     draw_replay_theater_bar(&mut b, rt, sw, sh, base_s);
                 }
+                let min_top_y = if pn_drawn {
+                    pn_y + 76.0 * top_s + 12.0 * base_s
+                } else if virtual_mirror_active {
+                    mirror_bot + 12.0 * base_s
+                } else {
+                    20.0 * base_s
+                };
+                let countdown_drawn = if self.countdown_available
+                    && hud.pause_menu.is_none()
+                    && hud.stage_results.is_none()
+                    && hud.replay_theater.is_none()
+                    && hud.pacenote_editor.is_none()
+                    && let Some(rem) = hud.countdown_overlay
+                {
+                    draw_rbr_countdown_overlay(
+                        &mut b,
+                        rem,
+                        self.countdown_config,
+                        sw,
+                        sh,
+                        base_s,
+                        cfg.sanitized_scale(),
+                        min_top_y,
+                    )
+                } else {
+                    false
+                };
                 if let Some(banner) = &hud.banner
                     && hud.pause_menu.is_none()
                     && hud.stage_results.is_none()
                 {
-                    let min_top_y = if pn_drawn {
-                        pn_y + 76.0 * top_s + 12.0 * base_s
-                    } else if virtual_mirror_active {
-                        mirror_bot + 12.0 * base_s
-                    } else {
-                        20.0 * base_s
-                    };
-                    draw_center_banner(&mut b, banner, sw, sh, base_s, min_top_y);
+                    let skip_dup_countdown = countdown_drawn
+                        && matches!(banner.kind, HudBannerKind::Countdown | HudBannerKind::Go);
+                    if !skip_dup_countdown {
+                        draw_center_banner(&mut b, banner, sw, sh, base_s, min_top_y);
+                    }
                 }
                 if let Some(results) = &hud.stage_results
                     && hud.pause_menu.is_none()
@@ -3067,26 +3281,36 @@ fn draw_digidash_cluster(
         0.0,
     );
 
-    // 1. Two top shift-change LEDs (`shift_led_pos[0..2]`)
-    let shift_warn = rpm_ratio >= 0.88;
-    let shift_crit = rpm_ratio >= 0.94;
+    // 1. Two top shift-change LEDs (`shift_led_pos[0..2]`) — authentic NGP 7.5 7-stage colors
+    // (`NGP.dll!0x1007aea0`, `ReadMe.NGP.txt` `gearChangeIndicatorDeltaRPM=200`).
+    let rpm_limit = finite_clamp(hud.redline_rpm, 1000.0, 25_000.0, 7500.0);
+    let upshift_rpm = hud.shift_upshift_rpm.unwrap_or(rpm_limit * 0.93);
+    let (led_l, led_r) = ngp_shift_indicator_colors(
+        hud.engine_rpm,
+        upshift_rpm,
+        DEFAULT_NGP_SHIFT_DELTA_RPM,
+        hud.is_top_gear,
+        rpm_limit,
+    );
+    let led_colors = [led_l, led_r];
     for (idx, &[lx, ly]) in layout.shift_led_pos.iter().enumerate() {
         if !(0..450).contains(&lx) || !(0..450).contains(&ly) {
             continue;
         }
-        let lit = if idx == 0 { shift_warn } else { shift_crit };
-        let col = if !lit {
-            srgb(55, 28, 28, 0.55)
-        } else if idx == 0 {
-            srgb(255, 192, 24, 1.0)
-        } else {
-            srgb(255, 42, 32, 1.0)
-        };
+        let led_state = led_colors[idx.min(1)];
+        let col = led_state.rgba();
         let px = clamp_x(map_x(lx) - 10.0 * s, 26.0 * s);
         let py = clamp_y(map_y(ly) - 3.0 * s, 7.0 * s);
         b.rect(px, py, 26.0 * s, 7.0 * s, col);
-        if lit {
-            b.rect_outline(px - 1.0 * s, py - 1.0 * s, 28.0 * s, 9.0 * s, 1.0 * s, srgb(255, 255, 255, 0.65));
+        if led_state.is_lit() {
+            b.rect_outline(
+                px - 1.0 * s,
+                py - 1.0 * s,
+                28.0 * s,
+                9.0 * s,
+                1.0 * s,
+                srgb(255, 255, 255, 0.65),
+            );
         }
     }
 
@@ -3462,25 +3686,27 @@ fn draw_minidash_cluster(
         0.0,
     );
 
-    // 1. Dual shift-change LEDs (`shift_led_pos[0..2]`)
-    let shift_warn = rpm_ratio >= 0.88;
-    let shift_crit = rpm_ratio >= 0.94;
+    // 1. Dual shift-change LEDs (`shift_led_pos[0..2]`) — authentic NGP 7.5 7-stage colors
+    let rpm_limit = finite_clamp(hud.redline_rpm, 1000.0, 25_000.0, 7500.0);
+    let upshift_rpm = hud.shift_upshift_rpm.unwrap_or(rpm_limit * 0.93);
+    let (led_l, led_r) = ngp_shift_indicator_colors(
+        hud.engine_rpm,
+        upshift_rpm,
+        DEFAULT_NGP_SHIFT_DELTA_RPM,
+        hud.is_top_gear,
+        rpm_limit,
+    );
+    let led_colors = [led_l, led_r];
     for (idx, &[lx, ly]) in layout.shift_led_pos.iter().enumerate() {
         if !(0..600).contains(&lx) || !(0..600).contains(&ly) {
             continue;
         }
-        let lit = if idx == 0 { shift_warn } else { shift_crit };
-        let col = if !lit {
-            srgb(55, 28, 28, 0.55)
-        } else if idx == 0 {
-            srgb(255, 192, 24, 1.0)
-        } else {
-            srgb(255, 42, 32, 1.0)
-        };
+        let led_state = led_colors[idx.min(1)];
+        let col = led_state.rgba();
         let px = map_x(lx).clamp(ox + 14.0 * s, ox + panel_w - 18.0 * s);
         let py = map_y(ly).clamp(oy + 8.0 * s, oy + dash_h - 14.0 * s);
         b.rect(px - 10.0 * s, py - 2.5 * s, 22.0 * s, 6.0 * s, col);
-        if lit {
+        if led_state.is_lit() {
             b.rect_outline(
                 px - 11.0 * s,
                 py - 3.5 * s,
@@ -3853,6 +4079,50 @@ fn draw_bottom_left_status_localized(
     let bar_w = (b.text_width(&status, 1.2 * s) + 16.0 * s).min(max_bar_w);
     b.rect(x, y, bar_w, 20.0 * s, srgb(10, 14, 22, 0.72));
     b.text(x + 8.0 * s, y + 5.0 * s, &status, 1.2 * s, srgb(185, 198, 215, 0.92));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rbr_countdown_overlay(
+    b: &mut HudBatch<'_>,
+    remaining_s: f32,
+    config: RbrCountdownConfig,
+    sw: f32,
+    sh: f32,
+    base_s: f32,
+    hud_scale: f32,
+    min_top_y: f32,
+) -> bool {
+    let Some(lay) = compute_countdown_layout(
+        remaining_s,
+        config,
+        sw,
+        sh,
+        base_s,
+        hud_scale,
+        min_top_y,
+    ) else {
+        return false;
+    };
+    let white = [1.0, 1.0, 1.0, 1.0];
+    let duv = countdown_digit_uv(lay.digit_idx);
+    b.push_quad(
+        lay.digit_rect,
+        [duv[0], duv[1]],
+        [duv[2], duv[3]],
+        white,
+        [4.0, 0.0],
+    );
+    let dot_uv = countdown_dot_uv();
+    for r in lay.dot_rects {
+        b.push_quad(
+            r,
+            [dot_uv[0], dot_uv[1]],
+            [dot_uv[2], dot_uv[3]],
+            white,
+            [4.0, 0.0],
+        );
+    }
+    true
 }
 
 fn draw_center_banner(
@@ -8876,6 +9146,8 @@ mod tests {
             speed_kmh: 128.0,
             engine_rpm: 7100.0,
             redline_rpm: 7500.0,
+            shift_upshift_rpm: None,
+            is_top_gear: false,
             turbo_boost_01: 0.5,
             engine_temp_c: 92.0,
             gear_label: "3".to_string(),
@@ -8911,6 +9183,7 @@ mod tests {
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
+            countdown_overlay: None,
         };
 
         let render_verts = |hud: &HudState| -> Vec<HudVertex> {
@@ -8973,6 +9246,8 @@ mod tests {
                 speed_kmh: bad_val,
                 engine_rpm: bad_val,
                 redline_rpm: bad_val,
+                shift_upshift_rpm: None,
+                is_top_gear: false,
                 turbo_boost_01: bad_val,
                 engine_temp_c: bad_val,
                 gear_label: "3".to_string(),
@@ -9012,6 +9287,7 @@ mod tests {
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
+            countdown_overlay: None,
             };
 
             let mut verts: Vec<HudVertex> = Vec::new();
@@ -9119,6 +9395,8 @@ mod tests {
                     speed_kmh: 120.0,
                     engine_rpm: 6200.0,
                     redline_rpm: 7500.0,
+            shift_upshift_rpm: None,
+            is_top_gear: false,
                     turbo_boost_01: boost,
                     engine_temp_c: 92.0,
                     gear_label: "4".to_string(),
@@ -9158,6 +9436,7 @@ mod tests {
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
+            countdown_overlay: None,
                 };
                 let mut verts = Vec::new();
                 let mut inds = Vec::new();
@@ -9329,6 +9608,8 @@ mod tests {
                 speed_kmh: 95.0,
                 engine_rpm: 5000.0,
                 redline_rpm: 7500.0,
+            shift_upshift_rpm: None,
+            is_top_gear: false,
                 turbo_boost_01: 0.4,
                 engine_temp_c: 90.0,
                 gear_label: "3".to_string(),
@@ -9368,6 +9649,7 @@ mod tests {
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
+            countdown_overlay: None,
             };
             let mut tv = Vec::new();
             let mut ti = Vec::new();
@@ -9480,6 +9762,8 @@ mod tests {
                 speed_kmh: 125.0,
                 engine_rpm: 6800.0,
                 redline_rpm: 7500.0,
+            shift_upshift_rpm: None,
+            is_top_gear: false,
                 turbo_boost_01: 0.6,
                 engine_temp_c: 92.0,
                 gear_label: "4".to_string(),
@@ -9511,6 +9795,7 @@ mod tests {
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
+            countdown_overlay: None,
             };
             let mut verts = Vec::new();
             let mut inds = Vec::new();
@@ -9558,6 +9843,8 @@ mod tests {
                 speed_kmh: 95.0,
                 engine_rpm: 5000.0,
                 redline_rpm: 7500.0,
+            shift_upshift_rpm: None,
+            is_top_gear: false,
                 turbo_boost_01: 0.4,
                 engine_temp_c: 90.0,
                 gear_label: "3".to_string(),
@@ -9597,6 +9884,7 @@ mod tests {
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
+            countdown_overlay: None,
             };
             let mut tv = Vec::new();
             let mut ti = Vec::new();
@@ -10822,6 +11110,8 @@ mod tests {
             speed_kmh: 120.0,
             engine_rpm: 4000.0,
             redline_rpm: 7500.0,
+            shift_upshift_rpm: None,
+            is_top_gear: false,
             turbo_boost_01: 0.5,
             engine_temp_c: 90.0,
             gear_label: "4".to_string(),
@@ -10853,6 +11143,7 @@ mod tests {
             practice_badge: HudPracticeBadge::default(),
             hud_config: HudCustomization::default(),
             telemetry_graph: None,
+            countdown_overlay: None,
         };
         let mut verts = Vec::new();
         let mut inds = Vec::new();
@@ -11008,6 +11299,8 @@ mod tests {
             speed_kmh: 124.0,
             engine_rpm: 6800.0,
             redline_rpm: 7500.0,
+            shift_upshift_rpm: None,
+            is_top_gear: false,
             turbo_boost_01: 0.72,
             engine_temp_c: 91.0,
             gear_label: "4".to_string(),
@@ -11057,6 +11350,7 @@ mod tests {
                 ..HudCustomization::default()
             },
             telemetry_graph: Some(Arc::clone(&telem_arc)),
+            countdown_overlay: None,
         };
 
         for &(vw, vh) in &[
@@ -11434,5 +11728,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ngp_7_stage_shift_lights_and_rbr_countdown_quads_invariants() {
+        use super::{
+            DEFAULT_NGP_SHIFT_DELTA_RPM, HudBatch, ShiftLedColor as C, draw_rbr_countdown_overlay,
+            ngp_shift_indicator_colors,
+        };
+        use crate::hud_countdown::RbrCountdownConfig;
+
+        let up = 7200.0;
+        let lim = 7800.0;
+        let d = DEFAULT_NGP_SHIFT_DELTA_RPM; // 200.0
+        let thresh = up - 25.0; // 7175.0
+        assert_eq!(ngp_shift_indicator_colors(thresh - 5.0 * d - 1.0, up, d, false, lim), (C::White, C::White));
+        assert_eq!(ngp_shift_indicator_colors(thresh - 5.0 * d, up, d, false, lim), (C::Green, C::White));
+        assert_eq!(ngp_shift_indicator_colors(thresh - 4.0 * d, up, d, false, lim), (C::Green, C::Green));
+        assert_eq!(ngp_shift_indicator_colors(thresh - 3.0 * d, up, d, false, lim), (C::Yellow, C::Green));
+        assert_eq!(ngp_shift_indicator_colors(thresh - 2.0 * d, up, d, false, lim), (C::Yellow, C::Yellow));
+        assert_eq!(ngp_shift_indicator_colors(thresh - d, up, d, false, lim), (C::Red, C::Yellow));
+        assert_eq!(ngp_shift_indicator_colors(thresh, up, d, false, lim), (C::Red, C::Red));
+        assert_eq!(ngp_shift_indicator_colors(thresh + 50.0, up, d, false, lim), (C::Red, C::Red));
+
+        // Top gear switches threshold from `upshift - 25` to `rpm_limit - 25` (7775.0).
+        let top_thresh = lim - 25.0;
+        assert_eq!(ngp_shift_indicator_colors(thresh, up, d, true, lim), (C::Yellow, C::Green));
+        assert_eq!(ngp_shift_indicator_colors(top_thresh, up, d, true, lim), (C::Red, C::Red));
+
+        // `delta_rpm == 0` collapses to binary white-white / red-red (`ReadMe.NGP.txt`).
+        assert_eq!(ngp_shift_indicator_colors(thresh - 1.0, up, 0.0, false, lim), (C::White, C::White));
+        assert_eq!(ngp_shift_indicator_colors(thresh, up, 0.0, false, lim), (C::Red, C::Red));
+
+        // Adversarial NaN / Inf / negative inputs stay deterministic without panicking.
+        assert_eq!(ngp_shift_indicator_colors(f32::NAN, up, d, false, lim), (C::White, C::White));
+        assert_eq!(ngp_shift_indicator_colors(-500.0, up, d, false, lim), (C::White, C::White));
+        assert_eq!(ngp_shift_indicator_colors(f32::INFINITY, up, d, false, lim), (C::White, C::White));
+        assert_eq!(ngp_shift_indicator_colors(7200.0, f32::NAN, d, false, lim), (C::Red, C::Yellow));
+
+        // RBRCountdown overlay quad counts (mode `params.x == 4.0`).
+        let cfg = RbrCountdownConfig::default();
+        let mut verts = Vec::new();
+        let mut inds = Vec::new();
+        {
+            let mut b = HudBatch { sw: 1920.0, sh: 1080.0, verts: &mut verts, inds: &mut inds };
+            assert!(draw_rbr_countdown_overlay(&mut b, 4.95, cfg, 1920.0, 1080.0, 1.5, 1.0, 40.0));
+        }
+        assert_eq!(verts.len() / 4, 18, "rem=4.95 must emit 1 digit + 17 dot quads");
+        assert!(verts.iter().all(|v| (v.params[0] - 4.0).abs() < 1e-6));
+
+        verts.clear();
+        inds.clear();
+        {
+            let mut b = HudBatch { sw: 1920.0, sh: 1080.0, verts: &mut verts, inds: &mut inds };
+            assert!(draw_rbr_countdown_overlay(&mut b, -0.25, cfg, 1920.0, 1080.0, 1.5, 1.0, 40.0));
+        }
+        assert_eq!(verts.len() / 4, 1, "rem=-0.25 ('GO') must emit 1 digit quad and 0 dot quads");
+
+        verts.clear();
+        inds.clear();
+        {
+            let mut b = HudBatch { sw: 1920.0, sh: 1080.0, verts: &mut verts, inds: &mut inds };
+            assert!(!draw_rbr_countdown_overlay(&mut b, 5.05, cfg, 1920.0, 1080.0, 1.5, 1.0, 40.0));
+            assert!(!draw_rbr_countdown_overlay(&mut b, -1.05, cfg, 1920.0, 1080.0, 1.5, 1.0, 40.0));
+        }
+        assert_eq!(verts.len(), 0);
     }
 }

@@ -114,6 +114,8 @@ fn make_base_driving_hud(telem: Option<Arc<TelemetryGraphOverlay>>, cfg: HudCust
         speed_kmh: 142.0,
         engine_rpm: 7120.0,
         redline_rpm: 7500.0,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
         turbo_boost_01: 0.86,
         engine_temp_c: 92.0,
         gear_label: "4".to_string(),
@@ -163,6 +165,7 @@ fn make_base_driving_hud(telem: Option<Arc<TelemetryGraphOverlay>>, cfg: HudCust
         },
         hud_config: cfg,
         telemetry_graph: telem,
+        countdown_overlay: None,
     }
 }
 

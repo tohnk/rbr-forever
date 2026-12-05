@@ -28,11 +28,11 @@ use crate::postprocess::{
     HDR_FORMAT, PostProcessRenderer, adapter_supports_hdr_msaa_4x, sanitize_msaa_samples,
 };
 use crate::scene::{
-    AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CharacterBehaviorKind, CrewRole,
-    DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DetachedPanelPose, DynamicPropRenderItem,
-    FrameRenderStats, GpuInstance, GpuVertex, LodClass, MAX_MODEL_SLOTS, RenderLayer,
-    Rgba8MipLevel, STEERING_WHEEL_SLOT, SceneData, StartClockDisplayState, TextureAsset,
-    VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, downsample_rgba8_box,
+    AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CarViewScope, CharacterBehaviorKind,
+    CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DetachedPanelPose,
+    DynamicPropRenderItem, FrameRenderStats, GpuInstance, GpuVertex, LodClass, MAX_MODEL_SLOTS,
+    RenderLayer, Rgba8MipLevel, STEERING_WHEEL_SLOT, SceneData, StartClockDisplayState,
+    TextureAsset, VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, downsample_rgba8_box,
 };
 use crate::turntable::{CarTurntableRenderer, TurntableCarKey, TurntablePose};
 use crate::windscreen::{WindscreenOverlayInput, WindscreenRenderer};
@@ -206,6 +206,7 @@ struct GpuDraw {
     crew_role: Option<CrewRole>,
     is_rearview_mirror: bool,
     is_player_car: bool,
+    car_view_scope: CarViewScope,
     start_clock_lamp: Option<bool>,
     source_prop_id: Option<u32>,
 }
@@ -290,6 +291,7 @@ struct SceneGpuResources {
     char_draw_indices: Vec<Vec<usize>>,
     headlight_anchors: HeadlightAnchors,
     has_3d_mirror_mesh: bool,
+    has_interior_cockpit_draws: bool,
 }
 
 /// GPU-resident scene and render pipelines backed by `wgpu`.
@@ -361,9 +363,12 @@ pub struct Renderer {
     car_is_dynamic: bool,
     car_wheel_pivots: [glam::Vec3; 4],
     car_steering_node_matrix: Option<glam::Mat4>,
+    car_interior_steering_node_matrix: Option<glam::Mat4>,
     steer_wheel_angle_rad: f32,
     car_wiper_left_node: Option<(glam::Mat4, f32)>,
     car_wiper_right_node: Option<(glam::Mat4, f32)>,
+    car_interior_wiper_left_node: Option<(glam::Mat4, f32)>,
+    car_interior_wiper_right_node: Option<(glam::Mat4, f32)>,
     wiper_angle_rad: f32,
     car_panel_pivots: [glam::Vec3; 7],
     detached_panels: [DetachedPanelPose; 7],
@@ -378,6 +383,7 @@ pub struct Renderer {
     lm_driver_config: LmDriverConfig,
     driver_anim: DriverAnimInput,
     hide_driver_in_cockpit: bool,
+    cockpit_interior_mode: bool,
     start_clock_matrix: Option<glam::Mat4>,
     start_clock_state: StartClockDisplayState,
     car_interior_mirror_pos: Option<glam::Vec3>,
@@ -1127,9 +1133,12 @@ impl Renderer {
             car_is_dynamic: scene.car_is_dynamic,
             car_wheel_pivots: scene.car_wheel_pivots,
             car_steering_node_matrix: scene.car_steering_node_matrix,
+            car_interior_steering_node_matrix: scene.car_interior_steering_node_matrix,
             steer_wheel_angle_rad: 0.0,
             car_wiper_left_node: scene.car_wiper_left_node,
             car_wiper_right_node: scene.car_wiper_right_node,
+            car_interior_wiper_left_node: scene.car_interior_wiper_left_node,
+            car_interior_wiper_right_node: scene.car_interior_wiper_right_node,
             wiper_angle_rad: 0.0,
             car_panel_pivots: scene.car_panel_pivots,
             detached_panels: [DetachedPanelPose::default(); 7],
@@ -1144,6 +1153,7 @@ impl Renderer {
             lm_driver_config,
             driver_anim: DriverAnimInput::default(),
             hide_driver_in_cockpit: false,
+            cockpit_interior_mode: false,
             start_clock_matrix: scene.start_clock_matrix,
             start_clock_state: StartClockDisplayState::default(),
             car_interior_mirror_pos: scene.car_crew_anchors.interior_mirror_pos,
@@ -1193,6 +1203,7 @@ impl Renderer {
                 root,
             );
             self.hud_renderer.reload_icon_atlas(&self.queue, root);
+            self.hud_renderer.reload_countdown_atlas(&self.queue, root);
             self.lm_driver_config = root.map(load_lm_driver_config).unwrap_or_default();
             self.loaded_game_root = scene.game_root.clone();
             self.game_root_atlas_uploads += 1;
@@ -1238,9 +1249,12 @@ impl Renderer {
         self.car_is_dynamic = scene.car_is_dynamic;
         self.car_wheel_pivots = scene.car_wheel_pivots;
         self.car_steering_node_matrix = scene.car_steering_node_matrix;
+        self.car_interior_steering_node_matrix = scene.car_interior_steering_node_matrix;
         self.steer_wheel_angle_rad = 0.0;
         self.car_wiper_left_node = scene.car_wiper_left_node;
         self.car_wiper_right_node = scene.car_wiper_right_node;
+        self.car_interior_wiper_left_node = scene.car_interior_wiper_left_node;
+        self.car_interior_wiper_right_node = scene.car_interior_wiper_right_node;
         self.wiper_angle_rad = 0.0;
         self.car_panel_pivots = scene.car_panel_pivots;
         self.detached_panels = [DetachedPanelPose::default(); 7];
@@ -1254,6 +1268,7 @@ impl Renderer {
         self.animated_characters = scene.animated_characters.clone();
         self.driver_anim = DriverAnimInput::default();
         self.hide_driver_in_cockpit = false;
+        self.cockpit_interior_mode = false;
         self.start_clock_matrix = scene.start_clock_matrix;
         self.start_clock_state = StartClockDisplayState::default();
         self.car_interior_mirror_pos = scene.car_crew_anchors.interior_mirror_pos;
@@ -1774,9 +1789,24 @@ impl Renderer {
         self.refresh_steering_and_panel_models();
     }
 
+    fn effective_cockpit_interior_mode(&self) -> bool {
+        self.cockpit_interior_mode
+            && self
+                .scene_gpu
+                .as_ref()
+                .is_some_and(|s| s.has_interior_cockpit_draws)
+    }
+
     fn refresh_steering_and_panel_models(&mut self) {
         let body_mat = self.models[1];
-        if let Some(node_m) = self.car_steering_node_matrix {
+        let use_interior = self.effective_cockpit_interior_mode();
+        let active_steering = if use_interior {
+            self.car_interior_steering_node_matrix
+                .or(self.car_steering_node_matrix)
+        } else {
+            self.car_steering_node_matrix
+        };
+        if let Some(node_m) = active_steering {
             // In LH `.sgc` space (+X left, +Y up, -Z forward), rotating around +Z by `-angle`
             // moves the top of the steering wheel (+Y) toward +X (left).
             self.models[STEERING_WHEEL_SLOT as usize] =
@@ -1798,13 +1828,25 @@ impl Renderer {
                 self.models[slot] = body_mat;
             }
         }
-        if let Some((node_m, sign)) = self.car_wiper_left_node {
+        let active_wiper_l = if use_interior {
+            self.car_interior_wiper_left_node
+                .or(self.car_wiper_left_node)
+        } else {
+            self.car_wiper_left_node
+        };
+        if let Some((node_m, sign)) = active_wiper_l {
             self.models[WIPER_LEFT_SLOT as usize] =
                 body_mat * node_m * glam::Mat4::from_rotation_z(sign * self.wiper_angle_rad);
         } else {
             self.models[WIPER_LEFT_SLOT as usize] = body_mat;
         }
-        if let Some((node_m, sign)) = self.car_wiper_right_node {
+        let active_wiper_r = if use_interior {
+            self.car_interior_wiper_right_node
+                .or(self.car_wiper_right_node)
+        } else {
+            self.car_wiper_right_node
+        };
+        if let Some((node_m, sign)) = active_wiper_r {
             self.models[WIPER_RIGHT_SLOT as usize] =
                 body_mat * node_m * glam::Mat4::from_rotation_z(sign * self.wiper_angle_rad);
         } else {
@@ -1938,6 +1980,41 @@ impl Renderer {
     /// camera clipping in driver-eye `Cockpit` view (`HedgeHog3D.dll!0x10007620`).
     pub fn set_hide_driver_in_cockpit(&mut self, hide: bool) {
         self.hide_driver_in_cockpit = hide;
+    }
+
+    /// Switches between retail exterior (`e_*`) and high-LOD interior (`i_*`) car model buckets
+    /// (`HedgeHog3D.dll!0x1001e090`), automatically falling back to exterior draws if the active
+    /// scene contains zero `InteriorOnly` draws. Also updates steering wheel & wiper spindle slots
+    /// (`11, 20, 21`) to the active `e_*` vs `i_*` `NodeTM`.
+    pub fn set_cockpit_interior_mode(&mut self, interior: bool) {
+        self.cockpit_interior_mode = interior;
+        self.refresh_steering_and_panel_models();
+    }
+
+    /// Returns whether the active scene contains dedicated `i_*` interior cockpit draws.
+    #[must_use]
+    pub fn has_interior_cockpit(&self) -> bool {
+        self.scene_gpu
+            .as_ref()
+            .is_some_and(|s| s.has_interior_cockpit_draws)
+    }
+
+    /// Returns whether retail `i_*` interior cockpit mode is currently requested.
+    #[must_use]
+    pub const fn cockpit_interior_mode(&self) -> bool {
+        self.cockpit_interior_mode
+    }
+
+    /// Returns the active GPU model transform matrix for dynamic slot `slot` (`0..MAX_MODEL_SLOTS`).
+    #[must_use]
+    pub fn model_slot_matrix(&self, slot: usize) -> glam::Mat4 {
+        self.models.get(slot).copied().unwrap_or(glam::Mat4::IDENTITY)
+    }
+
+    /// Returns whether `Plugins/RBRCountdown/` digit/dot sprites were loaded into the HUD atlas.
+    #[must_use]
+    pub const fn has_rbr_countdown_atlas(&self) -> bool {
+        self.hud_renderer.countdown_available()
     }
 
     /// Enables or disables the offscreen rearview mirror RTT pass and top-center virtual interior
@@ -2745,7 +2822,10 @@ impl Renderer {
                 let mut cur_tex_set: Option<usize> = None;
                 let mut cur_uniform_offset: Option<u32> = None;
                 for d in &scene_gpu.draws[opaque_shadow_slice.clone()] {
-                    if d.lod == LodClass::Far || (6..=10).contains(&d.transform_slot) {
+                    if d.lod == LodClass::Far
+                        || (6..=10).contains(&d.transform_slot)
+                        || d.car_view_scope == CarViewScope::InteriorOnly
+                    {
                         continue;
                     }
                     if let Some(want_green) = d.start_clock_lamp
@@ -2850,7 +2930,10 @@ impl Renderer {
                 // 0.2 Shadow alpha-cutout subpass (`cutout_alpha` + `inst_cutout_alpha`):
                 let mut cutout_pipe_bound = false;
                 for d in &scene_gpu.draws[scene_gpu.cutout_alpha_range.clone()] {
-                    if d.lod == LodClass::Far || (6..=10).contains(&d.transform_slot) {
+                    if d.lod == LodClass::Far
+                        || (6..=10).contains(&d.transform_slot)
+                        || d.car_view_scope == CarViewScope::InteriorOnly
+                    {
                         continue;
                     }
                     if let Some(want_green) = d.start_clock_lamp
@@ -3037,6 +3120,7 @@ impl Renderer {
                         || d.crew_role.is_some()
                         || d.is_rearview_mirror
                         || d.is_player_car
+                        || d.car_view_scope == CarViewScope::InteriorOnly
                         || (1..=5).contains(&d.transform_slot)
                         || d.transform_slot >= STEERING_WHEEL_SLOT
                     {
@@ -3185,6 +3269,8 @@ impl Renderer {
             let mut scene_vb_bound = true;
             let mut cur_tex_set: Option<usize> = None;
             let mut cur_uniform_offset: Option<u32> = None;
+            let cockpit_interior =
+                self.cockpit_interior_mode && scene_gpu.has_interior_cockpit_draws;
             self.transparent_scratch.clear();
 
             // Helper closure for static main-pass visibility & frustum/LOD culling.
@@ -3210,6 +3296,11 @@ impl Renderer {
                         continue;
                     }
                     if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
+                        continue;
+                    }
+                    if (cockpit_interior && d.car_view_scope == CarViewScope::ExteriorOnly)
+                        || (!cockpit_interior && d.car_view_scope == CarViewScope::InteriorOnly)
+                    {
                         continue;
                     }
                     if !is_draw_light_switch_visible(
@@ -3456,6 +3547,11 @@ impl Renderer {
                 if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
                     continue;
                 }
+                if (cockpit_interior && d.car_view_scope == CarViewScope::ExteriorOnly)
+                    || (!cockpit_interior && d.car_view_scope == CarViewScope::InteriorOnly)
+                {
+                    continue;
+                }
                 if !is_draw_light_switch_visible(
                     car_lights,
                     &detached_panels,
@@ -3698,6 +3794,11 @@ impl Renderer {
                     continue;
                 }
                 if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
+                    continue;
+                }
+                if (cockpit_interior && d.car_view_scope == CarViewScope::ExteriorOnly)
+                    || (!cockpit_interior && d.car_view_scope == CarViewScope::InteriorOnly)
+                {
                     continue;
                 }
                 if !is_draw_light_switch_visible(
@@ -4336,6 +4437,7 @@ fn build_scene_gpu_resources(
                 crew_role: d.crew_role,
                 is_rearview_mirror: d.is_rearview_mirror,
                 is_player_car: d.is_player_car,
+                car_view_scope: d.car_view_scope,
                 start_clock_lamp: d.start_clock_lamp,
                 source_prop_id: d.source_prop_id,
             },
@@ -4365,6 +4467,7 @@ fn build_scene_gpu_resources(
     let mut char_draw_indices: Vec<Vec<usize>> = vec![Vec::new(); scene.animated_characters.len()];
     let mut gpu_draws: Vec<GpuDraw> = Vec::with_capacity(pending_draws.len());
     let mut has_3d_mirror_mesh = false;
+    let mut has_interior_cockpit_draws = false;
     for (draw_idx, p) in pending_draws.into_iter().enumerate() {
         if let Some(ci) = p.anim_char_idx
             && ci < char_draw_indices.len()
@@ -4372,6 +4475,7 @@ fn build_scene_gpu_resources(
             char_draw_indices[ci].push(draw_idx);
         }
         has_3d_mirror_mesh |= p.gpu.is_rearview_mirror;
+        has_interior_cockpit_draws |= p.gpu.car_view_scope == CarViewScope::InteriorOnly;
         gpu_draws.push(p.gpu);
     }
 
@@ -4598,6 +4702,7 @@ fn build_scene_gpu_resources(
         char_draw_indices,
         headlight_anchors,
         has_3d_mirror_mesh,
+        has_interior_cockpit_draws,
     }
 }
 

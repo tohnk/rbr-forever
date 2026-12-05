@@ -582,12 +582,25 @@ fn shade_surface(
         let clearcoat_glint = pow(max(dot(n_geom, h), 0.0), shininess * 2.5)
             * shadow_vis * day_scale * (gloss_t * 1.25 + wetness * 0.35) * clearcoat_keep;
         let head_lit = evaluate_headlights(in.world_pos, n_geom, v, lit_surface, wetness);
+        // Positive `spec_color.w` = fixed self-illumination (`_lit` lamps); negative = dusk/night
+        // and headlight-responsive cockpit cluster backlight (legible in shadows, brighter at night).
+        let raw_emissive = draw.spec_color.w;
+        let headlight_on = select(
+            0.0,
+            1.0,
+            frame.headlight_pos_l.w > 0.01 || frame.headlight_pos_r.w > 0.01,
+        );
+        let emissive_gain = select(
+            max(raw_emissive, 0.0),
+            (-raw_emissive) * clamp(max(night * 0.90, headlight_on * 0.85), 0.18, 1.0),
+            raw_emissive < 0.0,
+        );
 
         var coated = lit_surface * (ambient + diff)
             + vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_strength + clearcoat_glint)
             + refl_col * fresnel
             + head_lit
-            + lit_surface * max(draw.spec_color.w, 0.0);
+            + lit_surface * emissive_gain;
 
         // Retail per-vertex matte bare-metal/primer scrape overlay (`CarPaint1.pso` / `CarPaintInternal.pso`).
         if ((wear_flags & 2u) != 0u) {

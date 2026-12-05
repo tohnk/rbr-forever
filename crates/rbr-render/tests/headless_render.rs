@@ -247,6 +247,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         animated_char_idx: None,
         source_prop_id: None,
         car_wear_flags: 0,
+        car_view_scope: rbr_render::CarViewScope::Both,
     });
 
     // Overhead occluder quad outside camera view (above eye at y = 5.5) casting shadow onto origin.
@@ -286,6 +287,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         animated_char_idx: None,
         source_prop_id: None,
         car_wear_flags: 0,
+        car_view_scope: rbr_render::CarViewScope::Both,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -376,6 +378,7 @@ fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output(
             animated_char_idx: None,
             source_prop_id: None,
             car_wear_flags: 0,
+        car_view_scope: rbr_render::CarViewScope::Both,
         });
 
         let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -504,6 +507,7 @@ fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
         animated_char_idx: None,
         source_prop_id: None,
         car_wear_flags: 0,
+        car_view_scope: rbr_render::CarViewScope::Both,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -926,6 +930,7 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
         animated_char_idx: None,
         source_prop_id: None,
         car_wear_flags: 0,
+        car_view_scope: rbr_render::CarViewScope::Both,
     });
 
     // Three elevated occluders above the camera's sightline at near (8 m, cascade 0),
@@ -967,6 +972,7 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
             animated_char_idx: None,
             source_prop_id: None,
             car_wear_flags: 0,
+        car_view_scope: rbr_render::CarViewScope::Both,
         });
     }
 
@@ -1499,6 +1505,8 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         speed_kmh: 118.0,
         engine_rpm: 6750.0,
         redline_rpm: 7500.0,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
         turbo_boost_01: 0.84,
         engine_temp_c: 94.0,
         gear_label: "4".to_string(),
@@ -1542,6 +1550,7 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         telemetry_graph: None,
+        countdown_overlay: None,
     };
 
     renderer.set_hide_driver_in_cockpit(true);
@@ -1762,6 +1771,8 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         speed_kmh: 0.0,
         engine_rpm: 1100.0,
         redline_rpm: 7500.0,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
         turbo_boost_01: 0.0,
         engine_temp_c: 92.0,
         gear_label: "N".to_string(),
@@ -1793,6 +1804,7 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         telemetry_graph: None,
+        countdown_overlay: None,
     };
 
     renderer.set_hud(Some(base_hud.clone()));
@@ -1929,6 +1941,8 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
         speed_kmh: 0.0,
         engine_rpm: 1200.0,
         redline_rpm: 7500.0,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
         turbo_boost_01: 0.0,
         engine_temp_c: 94.0,
         gear_label: "N".to_string(),
@@ -1970,6 +1984,7 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         telemetry_graph: None,
+        countdown_overlay: None,
         pause_menu: None,
         stage_results: Some(PostStageResultsOverlay {
             title: "STAGE COMPLETE // CHAMPIONSHIP".to_string(),
@@ -2232,6 +2247,8 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         speed_kmh: 118.0,
         engine_rpm: 6800.0,
         redline_rpm: 7500.0,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
         turbo_boost_01: 0.65,
         engine_temp_c: 94.0,
         gear_label: "4".to_string(),
@@ -2263,6 +2280,7 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         telemetry_graph: None,
+        countdown_overlay: None,
     };
 
     let simple_menu = MenuOverlayState {
@@ -2433,6 +2451,8 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         speed_kmh: 100.0,
         engine_rpm: 6000.0,
         redline_rpm: 7500.0,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
         turbo_boost_01: 0.5,
         engine_temp_c: 90.0,
         gear_label: "3".to_string(),
@@ -2462,6 +2482,7 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         telemetry_graph: None,
+        countdown_overlay: None,
         pause_menu: Some(PauseMenuOverlay {
             stage_name: "HARWOOD".to_string(),
             subtitle: "PAUSED".to_string(),
@@ -2583,6 +2604,7 @@ fn fast_s6_1_btb_four_uv_channels_sample_independently_on_gpu() {
         animated_char_idx: None,
         source_prop_id: None,
         car_wear_flags: 0,
+        car_view_scope: rbr_render::CarViewScope::Both,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("4-UV GPU renderer");
@@ -2651,6 +2673,8 @@ fn p6_stage_b_badges_and_deform_invalidation_gpu() {
         speed_kmh: 118.0,
         engine_rpm: 6200.0,
         redline_rpm: 7500.0,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
         turbo_boost_01: 0.6,
         engine_temp_c: 90.0,
         gear_label: "4".to_string(),
@@ -2682,6 +2706,7 @@ fn p6_stage_b_badges_and_deform_invalidation_gpu() {
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         telemetry_graph: None,
+        countdown_overlay: None,
     };
     renderer.set_hud(Some(clean_hud.clone()));
     let frame_clean = renderer.render_to_rgba8(1280, 720, &cam).expect("clean HUD");
@@ -2817,5 +2842,282 @@ fn retail_car_mud_scrape_and_3d_window_cracks_render_with_zero_extra_pipelines()
         count_diff_pixels(&pristine, &reloaded, 2),
         0,
         "reload_scene must reset car mud/scrape/cracks cleanly back to pristine"
+    );
+}
+
+#[test]
+fn retail_interior_cockpit_switching_and_pivots_render_zero_extra_pipelines() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let car_rel = if root.join("Cars/BMW_M3_E30/BMW_M3_E30.sgc").is_file() {
+        "Cars/BMW_M3_E30/BMW_M3_E30.sgc"
+    } else if root.join("Cars/LANCER_EVO_VII/LANCER_EVO_VII.sgc").is_file() {
+        "Cars/LANCER_EVO_VII/LANCER_EVO_VII.sgc"
+    } else {
+        return;
+    };
+    let mut scene = SceneData::new();
+    let mut opts = CarLoadOptions::new(car_rel);
+    opts.tyre = TyreKind::Gravel;
+    opts.dynamic_car = true;
+    load_car_into_scene(&root, &opts, &mut scene).expect("load car with i_* interior");
+
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    let base_pipelines = renderer.pipelines_compiled();
+    assert!(
+        renderer.has_interior_cockpit(),
+        "{car_rel} must advertise interior cockpit draws"
+    );
+
+    // Driver-eye cockpit camera looking forward over steering wheel & gauge cluster.
+    let cam_origin = scene
+        .car_ini
+        .as_ref()
+        .and_then(|c| c.internal.as_ref())
+        .map(|c| {
+            Vec3::new(
+                -c.pos[0],
+                c.pos[1] + scene.car_ground_offset_y,
+                -c.pos[2],
+            )
+        })
+        .unwrap_or(Vec3::new(-0.32, 1.08, -0.15));
+    let cam = Camera::look_at(cam_origin, cam_origin + Vec3::new(0.0, -0.12, 1.8), 64.0);
+
+    renderer.set_hide_driver_in_cockpit(true);
+    renderer.set_cockpit_interior_mode(false);
+    let ext_cockpit = renderer.render_to_rgba8(320, 240, &cam).expect("ext mode");
+
+    renderer.set_cockpit_interior_mode(true);
+    let int_cockpit = renderer.render_to_rgba8(320, 240, &cam).expect("int mode");
+    let delta = count_diff_pixels(&ext_cockpit, &int_cockpit, 6);
+    assert!(
+        delta > 800,
+        "switching to retail i_* interior cockpit mode on {car_rel} must visibly render dedicated interior cockpit/cluster (changed={delta})"
+    );
+
+    // Adversarial NaN/Inf steering & wiper inputs clamp to finite matrices.
+    renderer.set_steering_wheel_angle(f32::NAN);
+    renderer.set_wiper_angle(f32::INFINITY);
+    assert!(renderer.model_slot_matrix(11).is_finite());
+    assert!(renderer.model_slot_matrix(20).is_finite());
+
+    // 5GTT pivot switch check + reload_scene 0-pipeline-rebuild invariant.
+    if root.join("Cars/5GTT/5GTT.sgc").is_file() {
+        let mut s5 = SceneData::new();
+        let mut o5 = CarLoadOptions::new("Cars/5GTT/5GTT.sgc");
+        o5.dynamic_car = true;
+        load_car_into_scene(&root, &o5, &mut s5).expect("load 5GTT");
+        renderer.reload_scene(&s5);
+        assert_eq!(renderer.pipelines_compiled(), base_pipelines);
+        renderer.set_cockpit_interior_mode(false);
+        let m_ext = renderer.model_slot_matrix(11);
+        renderer.set_cockpit_interior_mode(true);
+        let m_int = renderer.model_slot_matrix(11);
+        assert!(
+            (m_ext.w_axis.truncate() - m_int.w_axis.truncate()).length() > 0.02,
+            "5GTT slot 11 must switch between e_steeringwheel and i_steeringwheel NodeTM"
+        );
+    }
+
+    // Fallback safety: synthetic scene with 0 InteriorOnly draws must NEVER go blank when interior mode is requested.
+    let mut synth = SceneData::new();
+    let base_v = synth.vertices.len() as u32;
+    synth.vertices.extend_from_slice(&[
+        GpuVertex { position: [-1.0, -1.0, 3.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+        GpuVertex { position: [ 1.0, -1.0, 3.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [1.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+        GpuVertex { position: [ 0.0,  1.0, 3.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.5, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+    ]);
+    let base_i = synth.indices.len() as u32;
+    synth.indices.extend_from_slice(&[0, 1, 2]);
+    synth.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        bounds_center: Vec3::new(0.0, 0.0, 3.0),
+        bounds_min: Vec3::new(-1.0, -1.0, 2.9),
+        bounds_max: Vec3::new(1.0, 1.0, 3.1),
+        max_draw_dist: 0.0,
+        vertex_offset: base_v,
+        first_index: base_i,
+        index_count: 3,
+        tex0: 0,
+        tex1: None,
+        tex2: None,
+        tex3: None,
+        has_second_tex: false,
+        vert_lerp_blend: false,
+        btb_shader_mode: BtbShaderMode::Standard,
+        specular_color: [1.0; 3],
+        alpha_cutout: false,
+        alpha_ref: 0.0,
+        lit: false,
+        is_sky: false,
+        emissive_boost: 0.0,
+        base_color: [0.95, 0.25, 0.20, 1.0],
+        shininess: 16.0,
+        transform_slot: 0,
+        light_switch: None,
+        detachable_panel: None,
+        crew_role: None,
+        is_rearview_mirror: false,
+        is_player_car: true,
+        start_clock_lamp: None,
+        animated_char_idx: None,
+        source_prop_id: None,
+        car_wear_flags: 0,
+        car_view_scope: rbr_render::CarViewScope::ExteriorOnly,
+    });
+    renderer.reload_scene(&synth);
+    assert!(!renderer.has_interior_cockpit());
+    let synth_cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 3.0), 60.0);
+    renderer.set_cockpit_interior_mode(false);
+    let s_off = renderer.render_to_rgba8(160, 120, &synth_cam).expect("synth off");
+    renderer.set_cockpit_interior_mode(true);
+    let s_on = renderer.render_to_rgba8(160, 120, &synth_cam).expect("synth on");
+    assert_eq!(
+        count_diff_pixels(&s_off, &s_on, 1),
+        0,
+        "scenes without InteriorOnly draws must fall back cleanly to rendering ExteriorOnly"
+    );
+}
+
+#[test]
+fn rbr_countdown_start_lights_overlay_and_suppression_gpu() {
+    use rbr_render::{HudBannerDisplay, HudBannerKind, HudDashMode, HudState, HudWarnings};
+    let Some(root) = game_root() else {
+        return;
+    };
+    if !root.join("Plugins/RBRCountdown/countdown_0005_5.png").is_file() {
+        return;
+    }
+    let mut scene = SceneData::new();
+    scene.game_root = Some(root.clone());
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    assert!(
+        renderer.has_rbr_countdown_atlas(),
+        "RBRCountdown atlas must load from shipped Plugins/RBRCountdown/"
+    );
+    let cam = Camera::look_at(Vec3::new(0.0, 2.0, -4.0), Vec3::new(0.0, 2.0, 10.0), 60.0);
+
+    let make_cd_hud = |rem: Option<f32>, banner: Option<HudBannerDisplay>, paused: bool| HudState {
+        stage_name: "HARWOOD".to_string(),
+        surface_name: "GRAVEL".to_string(),
+        race_time_text: "00:00.00".to_string(),
+        penalty_text: None,
+        progress_01: 0.0,
+        distance_remaining_m: 1000.0,
+        distance_driven_m: 0.0,
+        speed_kmh: 0.0,
+        engine_rpm: 3000.0,
+        redline_rpm: 7500.0,
+        shift_upshift_rpm: Some(7000.0),
+        is_top_gear: false,
+        turbo_boost_01: 0.0,
+        engine_temp_c: 88.0,
+        gear_label: "1".to_string(),
+        auto_shift: false,
+        throttle: 0.0,
+        brake: 0.0,
+        handbrake: 1.0,
+        steer: 0.0,
+        ffb_output: 0.0,
+        off_track: false,
+        call_for_help_penalty_s: 10.0,
+        call_for_help_key_label: "F".to_string(),
+        camera_label: "COCKPIT".to_string(),
+        input_label: "KB".to_string(),
+        audio_label: "OFF".to_string(),
+        dash_mode: HudDashMode::Off,
+        warnings: HudWarnings::default(),
+        virtual_mirror_active: false,
+        digidash_layout: None,
+        minidash_layout: None,
+        mechanical_alert: None,
+        pause_menu: paused.then(|| rbr_render::PauseMenuOverlay {
+            stage_name: "HARWOOD".to_string(),
+            subtitle: "00:00.00".to_string(),
+            selected: 0,
+            hovered: None,
+            items: vec!["RESUME".to_string()],
+        }),
+        stage_results: None,
+        pacenote: None,
+        banner,
+        replay_theater: None,
+        pacenote_editor: None,
+        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
+        practice_badge: rbr_render::HudPracticeBadge::default(),
+        hud_config: rbr_render::HudCustomization::default(),
+        telemetry_graph: None,
+        countdown_overlay: rem,
+    };
+
+    renderer.set_hud(Some(make_cd_hud(None, None, false)));
+    let blank = renderer.render_to_rgba8(640, 360, &cam).expect("blank");
+
+    renderer.set_hud(Some(make_cd_hud(
+        Some(4.95),
+        Some(HudBannerDisplay {
+            title: "5".to_string(),
+            subtitle: "GET READY".to_string(),
+            kind: HudBannerKind::Countdown,
+        }),
+        false,
+    )));
+    let img_5 = renderer.render_to_rgba8(640, 360, &cam).expect("digit 5");
+    let q_5 = renderer.last_hud_quad_count();
+
+    renderer.set_hud(Some(make_cd_hud(Some(1.45), None, false)));
+    let img_2 = renderer.render_to_rgba8(640, 360, &cam).expect("digit 2");
+
+    renderer.set_hud(Some(make_cd_hud(
+        Some(-0.25),
+        Some(HudBannerDisplay {
+            title: "GO!".to_string(),
+            subtitle: "STAGE LIVE".to_string(),
+            kind: HudBannerKind::Go,
+        }),
+        false,
+    )));
+    let img_go = renderer.render_to_rgba8(640, 360, &cam).expect("GO");
+    let q_go = renderer.last_hud_quad_count();
+
+    assert!(count_diff_pixels(&blank, &img_5, 10) > 600, "digit 5 + dots must draw clearly");
+    assert!(count_diff_pixels(&img_5, &img_2, 10) > 300, "digit 5 vs digit 2 must differ");
+    assert!(count_diff_pixels(&img_2, &img_go, 10) > 300, "digit 2 vs GO must differ");
+    // Banner deduplication: `rem = 4.95` with Countdown banner emits ONLY the 18 countdown quads,
+    // and `rem = -0.25` with Go banner emits ONLY 1 GO quad (not the duplicate text banner box!).
+    assert_eq!(q_5, 18, "Countdown banner must deduplicate when RBRCountdown sprite is active");
+    assert_eq!(q_go, 1, "Go banner must deduplicate when RBRCountdown GO sprite is active");
+
+    // Pause menu suppresses countdown overlay cleanly (no countdown quads mixed under pause modal).
+    renderer.set_hud(Some(make_cd_hud(Some(2.5), None, true)));
+    let paused_img = renderer.render_to_rgba8(640, 360, &cam).expect("paused");
+    renderer.set_hud(Some(make_cd_hud(None, None, true)));
+    let paused_no_cd = renderer.render_to_rgba8(640, 360, &cam).expect("paused no cd");
+    assert_eq!(
+        count_diff_pixels(&paused_img, &paused_no_cd, 1),
+        0,
+        "pause menu must suppress RBRCountdown overlay completely"
+    );
+
+    // Fallback when game_root is absent (`has_rbr_countdown_atlas == false`): text banner draws cleanly.
+    let empty_scene = SceneData::new();
+    let mut fallback_renderer = Renderer::new_headless(&empty_scene).expect("fallback renderer");
+    assert!(!fallback_renderer.has_rbr_countdown_atlas());
+    fallback_renderer.set_hud(Some(make_cd_hud(
+        Some(2.5),
+        Some(HudBannerDisplay {
+            title: "3".to_string(),
+            subtitle: "GET READY".to_string(),
+            kind: HudBannerKind::Countdown,
+        }),
+        false,
+    )));
+    let _ = fallback_renderer.render_to_rgba8(640, 360, &cam).expect("fallback banner");
+    assert!(
+        fallback_renderer.last_hud_quad_count() >= 5,
+        "missing RBRCountdown assets must fall back to drawing text center banner"
     );
 }

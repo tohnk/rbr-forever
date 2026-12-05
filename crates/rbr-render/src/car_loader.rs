@@ -14,7 +14,7 @@ use rbr_formats::sgc::{SgcCarPartKind, SgcMaterial, SgcMesh, SgcScene, SgcWiperS
 use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
 use crate::scene::{
     BtbShaderMode, CAR_WEAR_FLAG_GLASS, CAR_WEAR_FLAG_MUD, CAR_WEAR_FLAG_SCRAPE,
-    CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CrewRole, DETACHABLE_PANEL_SLOT_BASE,
+    CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarViewScope, CrewRole, DETACHABLE_PANEL_SLOT_BASE,
     DeformableCarMesh, DrawSurface, GpuVertex, LodClass, RenderLayer, STEERING_WHEEL_SLOT,
     SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
@@ -197,29 +197,7 @@ pub fn load_car_into_scene_with_cache(
         cancel,
     )?;
     let parsed_car_ini = car_ini.as_deref().map(parse_car_ini);
-    let ext_parts = ExteriorPartPresence {
-        steering_wheel: car_scene
-            .meshes
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case("e_steeringwheel")),
-        wiper_l: car_scene
-            .meshes
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case("e_wiper_l")),
-        wiper_r: car_scene
-            .meshes
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case("e_wiper_r")),
-        interior_mirror: car_scene.meshes.iter().any(|m| {
-            let low = m.name.to_ascii_lowercase();
-            low.starts_with("e_")
-                && (low.contains("mirror_intglass")
-                    || low.contains("mirrorglass_int")
-                    || low == "e_mirror_int"
-                    || low == "e_room_mirror"
-                    || low == "e_roommirror")
-        }),
-    };
+    let ext_parts = CarPartPresence::detect(&car_scene, car_ini.as_deref());
 
     // Build merged material specs and resolve GPU textures only for non-ghost cars (ghost cars
     // hardcode `tex0: 0` with translucent cyan shading, so decoding/uploading car DDS textures
@@ -278,14 +256,18 @@ pub fn load_car_into_scene_with_cache(
     let mut min_y = f32::INFINITY;
     let mut wheel_min_y = f32::INFINITY;
     for (mesh, world_arr) in car_scene.meshes.iter().zip(&mesh_worlds) {
-        if !should_draw_exterior_mesh(
+        let Some(scope) = classify_car_mesh_scope(
             mesh,
             opts.tyre,
             car_ini.as_deref(),
             parsed_car_ini.as_ref(),
             opts.as_ghost,
+            opts.preview_only,
             ext_parts,
-        ) {
+        ) else {
+            continue;
+        };
+        if scope == CarViewScope::InteriorOnly {
             continue;
         }
         let m = Mat4::from_cols_array_2d(world_arr);
@@ -368,7 +350,7 @@ pub fn load_car_into_scene_with_cache(
     let mut panel_maxs = [Vec3::splat(f32::NEG_INFINITY); 7];
     let mut has_embedded_crew = false;
 
-    // Emit GPU draws for every visible exterior mesh & face block.
+    // Emit GPU draws for every visible exterior (`e_*`) & interior (`i_*`) mesh & face block.
     for (mesh_idx, ((mesh, node_arr), world_arr)) in car_scene
         .meshes
         .iter()
@@ -381,33 +363,47 @@ pub fn load_car_into_scene_with_cache(
         {
             return Err(RenderError::Cancelled);
         }
-        if !should_draw_exterior_mesh(
+        let Some(mesh_view_scope) = classify_car_mesh_scope(
             mesh,
             opts.tyre,
             car_ini.as_deref(),
             parsed_car_ini.as_ref(),
             opts.as_ghost,
+            opts.preview_only,
             ext_parts,
-        ) {
+        ) else {
             continue;
-        }
+        };
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             continue;
         }
 
+        let mesh_low = mesh.name.to_ascii_lowercase();
+        let is_interior_mesh = mesh_low.starts_with("i_");
         let embedded_crew_role = if opts.as_ghost {
             None
-        } else {
-            let low = mesh.name.to_ascii_lowercase();
-            if low == "e_codriver" || low.starts_with("e_codriver_") {
+        } else if mesh_low == "e_codriver"
+            || mesh_low.starts_with("e_codriver_")
+            || mesh_low == "i_codriver"
+            || mesh_low.starts_with("i_codriver_")
+        {
+            if !is_interior_mesh {
                 has_embedded_crew = true;
-                Some(CrewRole::CoDriver)
-            } else if low == "e_drivers" || low == "e_driver" || low.starts_with("e_driver_") {
-                has_embedded_crew = true;
-                Some(CrewRole::Driver)
-            } else {
-                None
             }
+            Some(CrewRole::CoDriver)
+        } else if mesh_low == "e_drivers"
+            || mesh_low == "e_driver"
+            || mesh_low.starts_with("e_driver_")
+            || mesh_low == "i_drivers"
+            || mesh_low == "i_driver"
+            || mesh_low.starts_with("i_driver_")
+        {
+            if !is_interior_mesh {
+                has_embedded_crew = true;
+            }
+            Some(CrewRole::Driver)
+        } else {
+            None
         };
 
         let wheel_slot = classify_wheel_slot(&mesh.name);
@@ -449,9 +445,18 @@ pub fn load_car_into_scene_with_cache(
 
         // Steering wheel & windshield wiper vertices live in spindle-local `object_offset` space
         // while `models[11|20|21]` carry `body_mat * node_matrix * R_z(angle)`.
+        // Store `e_*` and `i_*` `NodeTM`s independently (55/108 cars have `e_steeringwheel` vs
+        // `i_steeringwheel` differing by >1 mm, and 123 wiper pairs differ up to 0.34 m).
         let (mesh_mat, runtime_node_mat) = if is_steering_wheel {
             let node_m = local_shift * Mat4::from_cols_array_2d(node_arr);
-            scene.car_steering_node_matrix = Some(node_m);
+            if is_interior_mesh {
+                scene.car_interior_steering_node_matrix = Some(node_m);
+                if scene.car_steering_node_matrix.is_none() {
+                    scene.car_steering_node_matrix = Some(node_m);
+                }
+            } else {
+                scene.car_steering_node_matrix = Some(node_m);
+            }
             (
                 Mat4::from_cols_array_2d(&mesh.object_offset.to_col_major_mat4()),
                 Some(node_m),
@@ -482,9 +487,25 @@ pub fn load_car_into_scene_with_cache(
                 .transform_point3(Mat4::from_rotation_z(-0.55).transform_point3(c_local))
                 .y;
             let sweep_sign = if y_plus >= y_minus { 1.0 } else { -1.0 };
-            match side {
-                SgcWiperSide::Left => scene.car_wiper_left_node = Some((node_m, sweep_sign)),
-                SgcWiperSide::Right => scene.car_wiper_right_node = Some((node_m, sweep_sign)),
+            match (side, is_interior_mesh) {
+                (SgcWiperSide::Left, true) => {
+                    scene.car_interior_wiper_left_node = Some((node_m, sweep_sign));
+                    if scene.car_wiper_left_node.is_none() {
+                        scene.car_wiper_left_node = Some((node_m, sweep_sign));
+                    }
+                }
+                (SgcWiperSide::Right, true) => {
+                    scene.car_interior_wiper_right_node = Some((node_m, sweep_sign));
+                    if scene.car_wiper_right_node.is_none() {
+                        scene.car_wiper_right_node = Some((node_m, sweep_sign));
+                    }
+                }
+                (SgcWiperSide::Left, false) => {
+                    scene.car_wiper_left_node = Some((node_m, sweep_sign));
+                }
+                (SgcWiperSide::Right, false) => {
+                    scene.car_wiper_right_node = Some((node_m, sweep_sign));
+                }
             }
             (obj_m, Some(node_m))
         } else {
@@ -502,7 +523,6 @@ pub fn load_car_into_scene_with_cache(
             Mat3::from_mat4(mesh_mat)
         };
         let vbase = scene.vertices.len() as u32;
-        let mesh_low = mesh.name.to_ascii_lowercase();
         let car_local_mat = local_shift * Mat4::from_cols_array_2d(world_arr);
         let window_slot = detect_car_window_slot(&mesh_low);
         let window_centroid = if window_slot.is_some() {
@@ -527,7 +547,7 @@ pub fn load_car_into_scene_with_cache(
         scene.vertices.reserve(mesh.positions.len());
         for i in 0..mesh.positions.len() {
             let pos = mesh_mat.transform_point3(Vec3::from(mesh.positions[i]));
-            if is_dynamic && pos.is_finite() {
+            if is_dynamic && mesh_view_scope != CarViewScope::InteriorOnly && pos.is_finite() {
                 if let Some(wi) = wheel_slot {
                     wheel_mins[wi] = wheel_mins[wi].min(pos);
                     wheel_maxs[wi] = wheel_maxs[wi].max(pos);
@@ -602,23 +622,20 @@ pub fn load_car_into_scene_with_cache(
             resolve_mesh_light_switch(&mesh_low, parsed_car_ini.as_ref())
         };
         let emissive_boost = match light_switch {
+            Some((CarLightKind::Headlight, true)) if is_interior_mesh => 1.6,
             Some((CarLightKind::Headlight, true)) => 2.6,
             Some((CarLightKind::Brake, true)) => 2.4,
             Some((CarLightKind::Reverse, true)) => 2.0,
             Some((CarLightKind::Taillight, true)) => 1.5,
             Some((_, true)) => 1.8,
+            _ if is_interior_mesh && is_cockpit_cluster_mesh(&mesh_low) => -0.82,
             _ => 0.0,
         };
         let is_wing_mirror = mesh_low.contains("_lf")
             || mesh_low.contains("_rf")
             || mesh_low.ends_with("_l")
             || mesh_low.ends_with("_r");
-        let is_rearview_mirror = !opts.as_ghost
-            && !is_wing_mirror
-            && (mesh_low.contains("mirror_intglass")
-                || mesh_low.contains("mirrorglass_int")
-                || mesh_low == "e_mirror_int"
-                || mesh_low == "i_mirror_int");
+        let is_rearview_mirror = !opts.as_ghost && is_interior_mirror_mesh_name(&mesh_low);
         let is_window_mesh = !is_rearview_mirror
             && (mesh_low.contains("window")
                 || mesh_low.contains("windscreen")
@@ -641,7 +658,9 @@ pub fn load_car_into_scene_with_cache(
             }
         };
 
-        if is_rearview_mirror {
+        if is_rearview_mirror
+            && (is_interior_mesh || scene.car_crew_anchors.interior_mirror_pos.is_none())
+        {
             let all_idx: Vec<u16> = (0..mesh.positions.len()).map(|i| i as u16).collect();
             record_mirror_anchor(&all_idx, scene);
         }
@@ -721,6 +740,14 @@ pub fn load_car_into_scene_with_cache(
                 animated_char_idx: None,
                 source_prop_id: None,
                 car_wear_flags,
+                car_view_scope: if is_rearview_mirror
+                    && !is_interior_mesh
+                    && !ext_parts.int_interior_mirror
+                {
+                    CarViewScope::Both
+                } else {
+                    mesh_view_scope
+                },
             });
             continue;
         }
@@ -770,7 +797,9 @@ pub fn load_car_into_scene_with_cache(
                 || (!opts.as_ghost
                     && !is_wing_mirror
                     && (mat_name_low.contains("mirror_int") || mat_name_low.contains("mirrorglass")));
-            if is_mirror_fb && scene.car_crew_anchors.interior_mirror_pos.is_none() {
+            if is_mirror_fb
+                && (is_interior_mesh || scene.car_crew_anchors.interior_mirror_pos.is_none())
+            {
                 record_mirror_anchor(&mesh.indices[start..start + count], scene);
             }
             let is_glass = !is_mirror_fb
@@ -915,6 +944,14 @@ pub fn load_car_into_scene_with_cache(
                 animated_char_idx: None,
                 source_prop_id: None,
                 car_wear_flags,
+                car_view_scope: if is_mirror_fb
+                    && !is_interior_mesh
+                    && !ext_parts.int_interior_mirror
+                {
+                    CarViewScope::Both
+                } else {
+                    mesh_view_scope
+                },
             });
         }
     }
@@ -1028,6 +1065,9 @@ fn resolve_mesh_light_switch(
     // Exclude hot brake discs (`e_brakedisc_*`) so pedal brake lights only toggle rear tail/brake lamps.
     if mesh_low.contains("brakedisc") || mesh_low.contains("extralight") {
         return None;
+    }
+    if mesh_low == "i_display_lit" || mesh_low == "i_light_int_on" {
+        return Some((CarLightKind::Headlight, true));
     }
     if let Some(ini) = car_ini
         && let Some(rule) = ini.light_switches.get(mesh_low)
@@ -1147,84 +1187,224 @@ fn push_remapped_mirror_slice(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ExteriorPartPresence {
-    steering_wheel: bool,
-    wiper_l: bool,
-    wiper_r: bool,
-    interior_mirror: bool,
+struct CarPartPresence {
+    ext_steering_wheel: bool,
+    ext_wiper_l: bool,
+    ext_wiper_r: bool,
+    ext_interior_mirror: bool,
+    int_interior_mirror: bool,
 }
 
-fn should_draw_exterior_mesh(
+fn is_interior_mirror_mesh_name(low: &str) -> bool {
+    let is_wing =
+        low.contains("_lf") || low.contains("_rf") || low.ends_with("_l") || low.ends_with("_r");
+    !is_wing
+        && (low.contains("mirror_intglass")
+            || low.contains("mirrorglass_int")
+            || low == "e_mirror_int"
+            || low == "i_mirror_int"
+            || low == "e_room_mirror"
+            || low == "i_room_mirror"
+            || low == "e_roommirror"
+            || low == "i_roommirror")
+}
+
+/// Identifies dedicated interior gauge-cluster / LCD submeshes that should receive subtle
+/// dusk/night & headlight-responsive cockpit backlighting (`shader.wgsl` negative `spec_color.w`).
+fn is_cockpit_cluster_mesh(mesh_low: &str) -> bool {
+    let trimmed = mesh_low.trim();
+    matches!(
+        trimmed,
+        "i_dials"
+            | "i_budíky"
+            | "i_lcd"
+            | "i_body_lcd"
+            | "i_hud"
+            | "i_body_kijelzo"
+            | "i_bodymuszerfal"
+            | "i_int_0_dash"
+            | "i_tach"
+            | "i_diales"
+            | "i_displej"
+            | "i_pøístroje"
+            | "i_ecran_rally3"
+            | "i_dashboard"
+    ) || trimmed.contains("kijelzo")
+        || trimmed.contains("muszerfal")
+        || trimmed.contains("budík")
+        || trimmed.contains("dials")
+        || trimmed.contains("displej")
+}
+
+impl CarPartPresence {
+    fn detect(car_scene: &SgcScene, car_ini: Option<&IniDoc>) -> Self {
+        let mut ext_steering_wheel = false;
+        let mut ext_wiper_l = false;
+        let mut ext_wiper_r = false;
+        let mut ext_interior_mirror = false;
+        let mut int_interior_mirror = false;
+
+        for m in &car_scene.meshes {
+            let low = m.name.to_ascii_lowercase();
+            if low == "e_steeringwheel" {
+                ext_steering_wheel = true;
+            } else if low == "e_wiper_l" {
+                ext_wiper_l = true;
+            } else if low == "e_wiper_r" {
+                ext_wiper_r = true;
+            }
+            if low.starts_with("e_") && is_interior_mirror_mesh_name(&low) {
+                ext_interior_mirror = true;
+            }
+            if low.starts_with("i_") {
+                if is_interior_mirror_mesh_name(&low) {
+                    int_interior_mirror = true;
+                } else if !low.contains("i_wing")
+                    && !low.contains("i_bumper")
+                    && !low.contains("i_window_lf")
+                    && !low.contains("i_window_rf")
+                {
+                    let is_wing = low.contains("_lf")
+                        || low.contains("_rf")
+                        || low.ends_with("_l")
+                        || low.ends_with("_r");
+                    if !is_wing {
+                        for (fb_idx, fb) in m.face_blocks.iter().enumerate() {
+                            let mat_low = car_ini
+                                .and_then(|ini| ini.section(&m.name))
+                                .and_then(|sec| {
+                                    sec.get_unquoted(&format!("FaceBlock{fb_idx}_Material"))
+                                })
+                                .map(str::to_ascii_lowercase)
+                                .unwrap_or_else(|| fb.material_name.to_ascii_lowercase());
+                            if mat_low.contains("mirror_int") || mat_low.contains("mirrorglass") {
+                                int_interior_mirror = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            ext_steering_wheel,
+            ext_wiper_l,
+            ext_wiper_r,
+            ext_interior_mirror,
+            int_interior_mirror,
+        }
+    }
+}
+
+fn classify_car_mesh_scope(
     mesh: &SgcMesh,
     tyre: TyreKind,
     car_ini: Option<&IniDoc>,
     parsed_car_ini: Option<&CarIniData>,
     as_ghost: bool,
-    ext_parts: ExteriorPartPresence,
-) -> bool {
+    preview_only: bool,
+    parts: CarPartPresence,
+) -> Option<CarViewScope> {
     let low = mesh.name.to_ascii_lowercase();
-    // Allow interior fallbacks when a car lacks exterior steering wheel, wiper, or interior mirror.
-    if !as_ghost
-        && ((low == "i_steeringwheel" && !ext_parts.steering_wheel)
-            || (low == "i_wiper_l" && !ext_parts.wiper_l)
-            || (low == "i_wiper_r" && !ext_parts.wiper_r)
-            || (low == "i_mirror_int" && !ext_parts.interior_mirror))
-    {
-        return true;
+    let is_interior_fallback_for_ext = !as_ghost
+        && ((low == "i_steeringwheel" && !parts.ext_steering_wheel)
+            || (low == "i_wiper_l" && !parts.ext_wiper_l)
+            || (low == "i_wiper_r" && !parts.ext_wiper_r)
+            || (low == "i_mirror_int" && !parts.ext_interior_mirror));
+
+    let is_ext = low.starts_with("e_");
+    let is_int = low.starts_with("i_");
+    if !is_ext && !is_int {
+        return None;
     }
-    // Exterior car parts in RBR consistently use the `e_` prefix.
-    if !low.starts_with("e_") {
-        return false;
+
+    // Ghost & garage turntable previews stay strictly exterior-only (zero interior vertex overhead).
+    if is_int && (as_ghost || preview_only) {
+        return is_interior_fallback_for_ext.then_some(CarViewScope::Both);
     }
+
     // Skip shadow planes, lightcones, spare wheels, and premove helpers.
     if low.contains("shadow")
         || low.contains("lightcone")
         || low.contains("sparewheel")
         || low.contains("premove")
     {
-        return false;
+        return None;
     }
+
+    // Retail `HedgeHog3D.dll!0x1001fe4a..0x1001fec7` interior bucket (`0 = i_*`) exact skip list:
+    // excludes `i_wing`, `i_bumper*`, `i_window_lf`, `i_window_rf` (keeps side mirror sightlines
+    // clean) plus interior wheel duplicates.
+    if is_int
+        && (low.contains("i_wing")
+            || low.contains("i_bumper")
+            || low.contains("i_window_lf")
+            || low.contains("i_window_rf")
+            || low.contains("wheel_"))
+    {
+        return None;
+    }
+
     // Retail `HedgeHog3D.dll!0x1001fc70` + `0x10005bc0` + `0x10068e30`: `CGeomObjectCarSwitched`
     // starts hidden (`is_visible = 0`) and only turns on when `SwitchBox` matches `Predicate`
-    // (`"on"` or `"off"`). Sections with `Switch = true` and `Predicate = NotUsed` (1,307 across
-    // shipped RSF cars: disabled static crew, lightpods, plates, `_lit` lamps) or unknown switch
-    // boxes must stay hidden — evaluated BEFORE `_lit` fallback so disabled `_lit` meshes never glow.
+    // (`"on"` or `"off"`). Sections with `Switch = true` and `Predicate = NotUsed` (disabled
+    // static crew, lightpods, plates, `_lit` lamps) stay hidden — with an explicit allowance for
+    // illuminated interior display overlays (`i_display_lit` with `SwitchBox = light`).
     if let Some(ini) = car_ini
         && let Some(sec) = ini.section(&mesh.name)
         && sec.get_bool("Switch") == Some(true)
     {
         let pred = sec.get_unquoted("Predicate").unwrap_or("").trim();
         let sb = sec.get_unquoted("SwitchBox").unwrap_or("").trim();
-        let pred_valid = pred.eq_ignore_ascii_case("on") || pred.eq_ignore_ascii_case("off");
-        if !pred_valid || sb.is_empty() || low.contains("extralight") {
-            return false;
-        }
-        let is_known_light = parsed_car_ini
-            .and_then(|c| c.light_switches.get(&low))
-            .is_some();
-        let is_cold_brakedisc = low.contains("brakedisc") && pred.eq_ignore_ascii_case("off");
-        if !is_known_light && !is_cold_brakedisc {
-            return false;
+        let is_int_dash_light = low == "i_display_lit" && sb.eq_ignore_ascii_case("light");
+        if !is_int_dash_light {
+            let pred_valid = pred.eq_ignore_ascii_case("on") || pred.eq_ignore_ascii_case("off");
+            if !pred_valid || sb.is_empty() || low.contains("extralight") {
+                return None;
+            }
+            let is_known_light = parsed_car_ini
+                .and_then(|c| c.light_switches.get(&low))
+                .is_some();
+            let is_cold_brakedisc = low.contains("brakedisc") && pred.eq_ignore_ascii_case("off");
+            if !is_known_light && !is_cold_brakedisc {
+                return None;
+            }
         }
     }
+
     // Keep `_lit` light meshes for live SwitchBox lighting (skip on ghost & hot brakedisc overlays).
     if low.ends_with("_lit") {
         if as_ghost || low.contains("brakedisc") {
-            return false;
+            return None;
         }
-        return resolve_mesh_light_switch(&low, parsed_car_ini).is_some();
+        resolve_mesh_light_switch(&low, parsed_car_ini)?;
     }
+
+    if is_int {
+        return Some(if is_interior_fallback_for_ext {
+            CarViewScope::Both
+        } else {
+            CarViewScope::InteriorOnly
+        });
+    }
+
     // Keep only the active tyre compound wheels.
     if low.contains("wheel_tarmac") && tyre != TyreKind::Tarmac {
-        return false;
+        return None;
     }
     if low.contains("wheel_gravel") && tyre != TyreKind::Gravel {
-        return false;
+        return None;
     }
     if low.contains("wheel_snow") && tyre != TyreKind::Snow {
-        return false;
+        return None;
     }
-    true
+
+    if as_ghost || preview_only || low.starts_with("e_wheel_") {
+        Some(CarViewScope::Both)
+    } else {
+        Some(CarViewScope::ExteriorOnly)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2014,6 +2194,132 @@ mod tests {
             assert!(
                 ghost_scene.draws.iter().all(|d| d.car_wear_flags == 0),
                 "{rel} as_ghost must keep car_wear_flags == 0"
+            );
+        }
+    }
+
+    #[test]
+    fn shipped_cars_interior_cockpit_scope_pivots_and_crew_invariants() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let cars = [
+            "Cars/XSARA/XSARA.sgc",
+            "Cars/LANCER_EVO_VII/LANCER_EVO_VII.sgc",
+            "Cars/POLO_R_WRC_2016/POLO_R_WRC_2016.sgc",
+            "Cars/Clio4_R3T/Clio4_R3T.sgc",
+            "Cars/BMW_M3_E30/BMW_M3_E30.sgc",
+            "Cars/207_s2000_2012/207_s2000_2012.sgc",
+            "Cars/evo_IX/evo_IX.sgc",
+            "Cars/fiesta_rally2_23/fiesta_rally2_23.sgc",
+            "Cars/5GTT/5GTT.sgc",
+            "Cars/HONDA_Civic_R3/HONDA_Civic_R3.sgc",
+        ];
+        for rel in cars {
+            if !root.join(rel).is_file() {
+                continue;
+            }
+            let mut scene = SceneData::new();
+            let mut opts = CarLoadOptions::new(rel);
+            opts.tyre = TyreKind::Gravel;
+            opts.dynamic_car = true;
+            load_car_into_scene(&root, &opts, &mut scene).expect(rel);
+
+            let int_draws = scene
+                .draws
+                .iter()
+                .filter(|d| d.car_view_scope == CarViewScope::InteriorOnly)
+                .count();
+            let ext_draws = scene
+                .draws
+                .iter()
+                .filter(|d| d.car_view_scope == CarViewScope::ExteriorOnly)
+                .count();
+            assert!(int_draws > 0, "{rel} must emit InteriorOnly cockpit draws");
+            assert!(ext_draws > 0, "{rel} must emit ExteriorOnly draws");
+            assert!(
+                scene.car_interior_steering_node_matrix.is_some(),
+                "{rel} must capture interior steering NodeTM"
+            );
+
+            // If a car has a 3D rearview mirror draw, at least one mirror draw must remain visible in Cockpit.
+            let any_mirror = scene.draws.iter().any(|d| d.is_rearview_mirror);
+            if any_mirror {
+                assert!(
+                    scene.draws.iter().any(|d| {
+                        d.is_rearview_mirror && d.car_view_scope != CarViewScope::ExteriorOnly
+                    }),
+                    "{rel} rearview mirror must remain visible in Cockpit mode"
+                );
+            }
+
+            if rel.contains("5GTT") {
+                let ext_sw = scene
+                    .car_steering_node_matrix
+                    .expect("5GTT e_steeringwheel NodeTM");
+                let int_sw = scene
+                    .car_interior_steering_node_matrix
+                    .expect("5GTT i_steeringwheel NodeTM");
+                let delta = (ext_sw.w_axis.truncate() - int_sw.w_axis.truncate()).length();
+                assert!(
+                    delta > 0.02,
+                    "5GTT exterior vs interior steering NodeTM should preserve distinct pivots (delta={delta:.4} m)"
+                );
+            }
+            if rel.contains("fiesta_rally2_23") {
+                assert!(
+                    scene.draws.iter().any(|d| {
+                        d.car_view_scope == CarViewScope::InteriorOnly
+                            && d.crew_role == Some(CrewRole::Driver)
+                    }),
+                    "fiesta_rally2_23 i_drivers must carry CrewRole::Driver so cockpit view hides it"
+                );
+            }
+            if rel.contains("BMW_M3_E30")
+                || rel.contains("Clio4_R3T")
+                || rel.contains("207_s2000_2012")
+            {
+                assert!(
+                    scene.draws.iter().any(|d| {
+                        d.car_view_scope == CarViewScope::InteriorOnly && d.emissive_boost < 0.0
+                    }),
+                    "{rel} dedicated interior cluster/LCD must enable dusk/night backlight"
+                );
+            }
+            if rel.contains("HONDA_Civic_R3") {
+                assert!(
+                    scene.draws.iter().any(|d| {
+                        d.car_view_scope == CarViewScope::InteriorOnly
+                            && d.light_switch == Some((CarLightKind::Headlight, true))
+                            && d.emissive_boost > 0.5
+                    }),
+                    "HONDA_Civic_R3 i_display_lit must bind Headlight switch + positive emissive"
+                );
+            }
+
+            // preview_only & as_ghost must NEVER emit InteriorOnly draws.
+            let mut prev = SceneData::new();
+            let mut popts = CarLoadOptions::new(rel);
+            popts.preview_only = true;
+            load_car_into_scene(&root, &popts, &mut prev).expect(rel);
+            assert!(
+                prev.draws
+                    .iter()
+                    .all(|d| d.car_view_scope != CarViewScope::InteriorOnly),
+                "{rel} preview_only must emit 0 InteriorOnly draws"
+            );
+
+            let mut ghost = SceneData::new();
+            let mut gopts = CarLoadOptions::new(rel);
+            gopts.as_ghost = true;
+            load_car_into_scene(&root, &gopts, &mut ghost).expect(rel);
+            assert!(
+                ghost
+                    .draws
+                    .iter()
+                    .all(|d| d.car_view_scope != CarViewScope::InteriorOnly),
+                "{rel} as_ghost must emit 0 InteriorOnly draws"
             );
         }
     }

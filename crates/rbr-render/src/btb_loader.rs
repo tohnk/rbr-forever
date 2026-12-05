@@ -948,6 +948,7 @@ pub fn load_btb_stage_with_cache(
                 animated_char_idx: None,
                 source_prop_id: batch.source_prop_id,
                 car_wear_flags: 0,
+                car_view_scope: crate::scene::CarViewScope::Both,
             });
             scene.draws.push(DrawSurface {
                 layer: RenderLayer::Transparent,
@@ -984,6 +985,7 @@ pub fn load_btb_stage_with_cache(
                 animated_char_idx: None,
                 source_prop_id: batch.source_prop_id,
                 car_wear_flags: 0,
+                car_view_scope: crate::scene::CarViewScope::Both,
             });
         } else {
             scene.draws.push(DrawSurface {
@@ -1021,6 +1023,7 @@ pub fn load_btb_stage_with_cache(
                 animated_char_idx: None,
                 source_prop_id: batch.source_prop_id,
                 car_wear_flags: 0,
+                car_view_scope: crate::scene::CarViewScope::Both,
             });
         }
     }

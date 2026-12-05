@@ -2,7 +2,7 @@ struct HudVertexIn {
     @location(0) pos: vec2<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
-    // params.x: 0.0 = solid rect, 1.0 = SDF glyph, 2.0 = sRGB RGBA icon, 3.0 = analytic AA shape
+    // params.x: 0.0 = solid rect, 1.0 = SDF glyph, 2.0 = sRGB RGBA icon, 3.0 = analytic AA shape, 4.0 = RBRCountdown sprite
     // params.y: SDF edge bias (mode 1.0) or shape kind (mode 3.0: <=0.5 AA line, >0.5 AA disc)
     @location(3) params: vec2<f32>,
 };
@@ -23,6 +23,7 @@ struct HudUniform {
 @group(0) @binding(1) var icon_tex: texture_2d<f32>;
 @group(0) @binding(2) var hud_samp: sampler;
 @group(0) @binding(3) var<uniform> u_hud: HudUniform;
+@group(0) @binding(4) var countdown_tex: texture_2d<f32>;
 
 fn linear_to_srgb_1d(c: f32) -> f32 {
     let x = clamp(c, 0.0, 1.0);
@@ -44,6 +45,7 @@ fn fs_hud(in: HudVertexOut) -> @location(0) vec4<f32> {
     // Perform all texture lookups and screen-space derivatives in uniform control flow.
     let sdf_d = textureSample(font_tex, hud_samp, in.uv).r;
     let icon = textureSample(icon_tex, hud_samp, in.uv);
+    let countdown = textureSample(countdown_tex, hud_samp, in.uv);
     let w = clamp(fwidth(sdf_d) * 0.75, 0.015, 0.25);
     let sdf_a = smoothstep(in.params.y - w, in.params.y + w, sdf_d);
     let shape_d = select(abs(in.uv.y), length(in.uv), in.params.y > 0.5);
@@ -59,8 +61,10 @@ fn fs_hud(in: HudVertexOut) -> @location(0) vec4<f32> {
         out_col = vec4<f32>(in.color.rgb, in.color.a * sdf_a);
     } else if (mode < 2.5) {
         out_col = vec4<f32>(icon.rgb * in.color.rgb, icon.a * in.color.a);
-    } else {
+    } else if (mode < 3.5) {
         out_col = vec4<f32>(in.color.rgb, in.color.a * shape_aa);
+    } else {
+        out_col = vec4<f32>(countdown.rgb * in.color.rgb, countdown.a * in.color.a);
     }
     if (u_hud.params.x > 0.5) {
         out_col = vec4<f32>(

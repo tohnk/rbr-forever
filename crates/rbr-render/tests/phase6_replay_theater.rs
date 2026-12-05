@@ -73,6 +73,8 @@ fn make_replay_theater_hud(
         speed_kmh: 118.4,
         engine_rpm: 6150.0,
         redline_rpm: 7800.0,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
         turbo_boost_01: 0.72,
         engine_temp_c: 91.0,
         gear_label: "4".to_string(),
@@ -112,6 +114,7 @@ fn make_replay_theater_hud(
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         telemetry_graph: None,
+        countdown_overlay: None,
     }
 }
 
