@@ -924,8 +924,13 @@ impl FmodRuntimeBus {
         };
 
         for op in self.pre_ops.iter_mut().chain(self.post_ops.iter_mut()) {
-            if let RuntimeBusOp::Send { route, gain, .. } = op {
-                *gain = eval_send_gain(route, p);
+            match op {
+                RuntimeBusOp::Send { route, gain, .. } => {
+                    *gain = eval_send_gain(route, p);
+                }
+                RuntimeBusOp::Dsp(chain) => {
+                    chain.update_params(|name| p.get(name));
+                }
             }
         }
     }
@@ -1180,6 +1185,8 @@ impl FmodContinuousEvent {
         for r in &mut self.returns {
             r.update_gains(&p);
         }
+        self.master_pre_dsp.update_params(|name| p.get(name));
+        self.master_post_dsp.update_params(|name| p.get(name));
     }
 
     /// Renders one stereo sample `(L, R)` through the full track -> return -> master DSP graph.
@@ -3177,6 +3184,8 @@ impl FmodDiscreteRuntime {
         for r in &mut self.returns {
             r.update_gains(&p);
         }
+        self.master_pre_dsp.update_params(|name| p.get(name));
+        self.master_post_dsp.update_params(|name| p.get(name));
         self.refresh_bus_ringout_windows();
     }
 
@@ -3327,6 +3336,8 @@ impl FmodDiscreteRuntime {
                 for r in &mut self.returns {
                     r.update_gains(p);
                 }
+                self.master_pre_dsp.update_params(|name| p.get(name));
+                self.master_post_dsp.update_params(|name| p.get(name));
                 self.refresh_bus_ringout_windows();
                 self.last_trigger_params = *p;
                 self.bus_owner_gen = trigger_gen;

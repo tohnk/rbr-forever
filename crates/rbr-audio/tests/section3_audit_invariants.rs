@@ -223,6 +223,30 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                 },
             }],
         ),
+        (
+            "ConvolutionReverb",
+            vec![FmodBusEffect {
+                guid: make_guid(9),
+                dsp_type: 32,
+                bypassed: false,
+                kind: FmodDspEffectKind::ConvolutionReverb {
+                    ir_bytes_len: 2 + 128 * 2,
+                    ir: Some(Arc::new(rbr_formats::fmod_studio::FmodConvolutionIr {
+                        channels: 1,
+                        pcm_i16: (0..128)
+                            .map(|k| {
+                                let env = (-(k as f32) / 32.0).exp();
+                                (env * 16_000.0 * ((k as f32 * 0.31).cos())).round() as i16
+                            })
+                            .collect(),
+                    })),
+                    wet_db: -6.0,
+                    dry_db: 0.0,
+                    linked: true,
+                    wet_db_curves: Vec::new(),
+                },
+            }],
+        ),
         ("EmptyChain", vec![]),
     ];
 
@@ -8061,4 +8085,210 @@ fn p6_pacenote_editor_ui_bus_audition_plays_while_paused_and_isolates_stage_queu
     let _mute_ramp = engine.mix_offline(4096);
     let muted_pcm = engine.mix_offline(2048);
     assert!(rms(&muted_pcm) < 1e-4);
+}
+
+#[test]
+fn p6_fmod_convolution_reverb_ir_distance_automation_stereo_width_and_empty_bypass() {
+    use rbr_formats::fmod_studio::FmodConvolutionIr;
+
+    // 1. Subnormal decay (1e-35) + reset() zero-bleed + dry-only exact attenuation on BusDspChain.
+    let synth_ir = Arc::new(FmodConvolutionIr {
+        channels: 1,
+        pcm_i16: (0..256)
+            .map(|k| if k == 0 { 24_000 } else { (12_000.0 * (-(k as f32) / 48.0).exp()) as i16 })
+            .collect(),
+    });
+    let wet_eff = vec![FmodBusEffect {
+        guid: make_guid(70),
+        dsp_type: 32,
+        bypassed: false,
+        kind: FmodDspEffectKind::ConvolutionReverb {
+            ir_bytes_len: 2 + synth_ir.pcm_i16.len() * 2,
+            ir: Some(Arc::clone(&synth_ir)),
+            wet_db: 0.0,
+            dry_db: -80.0,
+            linked: true,
+            wet_db_curves: Vec::new(),
+        },
+    }];
+    let mut conv = BusDspChain::from_effects_for_sr(&wet_eff, 48_000.0);
+    let _ = conv.process(1.0, 48_000.0);
+    for _ in 0..1024 {
+        let y = conv.process(1e-35, 48_000.0);
+        assert!(y.is_finite() && (y == 0.0 || y.abs() >= 1e-25));
+    }
+    conv.reset();
+    for _ in 0..2048 {
+        assert_eq!(conv.process(0.0, 48_000.0), 0.0, "reset() must leave zero wet bleed");
+    }
+
+    // Dry-only ConvolutionReverb (wet_db = -80, no curves, dry_db = -6) => exact dry gain, 0 tail.
+    let dry_only_eff = vec![FmodBusEffect {
+        guid: make_guid(71),
+        dsp_type: 32,
+        bypassed: false,
+        kind: FmodDspEffectKind::ConvolutionReverb {
+            ir_bytes_len: 2 + synth_ir.pcm_i16.len() * 2,
+            ir: Some(synth_ir),
+            wet_db: -80.0,
+            dry_db: -6.0,
+            linked: true,
+            wet_db_curves: Vec::new(),
+        },
+    }];
+    let mut dry_chain = BusDspChain::from_effects_for_sr(&dry_only_eff, 48_000.0);
+    let expected_dry = 10.0f32.powf(-6.0 / 20.0);
+    let y0 = dry_chain.process(1.0, 48_000.0);
+    assert!(
+        (y0 - expected_dry).abs() < 1e-4,
+        "dry-only ConvolutionReverb must attenuate by exact -6 dB: expected={expected_dry} got={y0}"
+    );
+    for _ in 0..1024 {
+        assert_eq!(dry_chain.process(0.0, 48_000.0), 0.0, "dry-only ConvolutionReverb must emit 0 tail");
+    }
+
+    // 2. Real shipped banks (when `out/rbr_game/AudioFMOD/` is present).
+    let root = game_root();
+    let c2_path = root.join("AudioFMOD/Citroen_C2_S1600.bank");
+    if c2_path.is_file() {
+        let bank_bytes = fs::read(&c2_path).unwrap();
+        let strings_bytes = fs::read(root.join("AudioFMOD/Citroen_C2_S1600.strings.bank")).unwrap();
+        let proj = FmodStudioProject::parse(&bank_bytes, Some(&strings_bytes)).unwrap();
+        let ext_ev = proj.event("event:/engine_ext").expect("C2 engine_ext");
+        let conv_eff = ext_ev
+            .master_post_effects
+            .iter()
+            .chain(&ext_ev.master_pre_effects)
+            .chain(ext_ev.return_buses.iter().flat_map(|b| {
+                b.pre_ops.iter().chain(&b.post_ops).filter_map(|op| match op {
+                    FmodBusOp::Dsp(e) => Some(e),
+                    _ => None,
+                })
+            }))
+            .find(|e| matches!(e.kind, FmodDspEffectKind::ConvolutionReverb { .. }))
+            .expect("C2 engine_ext ConvolutionReverb");
+        if let FmodDspEffectKind::ConvolutionReverb {
+            ref ir,
+            ref wet_db_curves,
+            ..
+        } = conv_eff.kind
+        {
+            assert!(ir.as_ref().is_some_and(|i| i.channels == 8), "C2 engine_ext IR must be 8ch");
+            assert!(
+                !wet_db_curves.is_empty(),
+                "C2 engine_ext ConvolutionReverb must parse BEFF/LIST[PRPS] Distance automation"
+            );
+            // Evaluate the authored Distance PRPS curve directly: 250 m must be much wetter than 0 m!
+            let eval_wet_db = |dist_m: f32| -> f32 {
+                wet_db_curves
+                    .iter()
+                    .map(|c| {
+                        let x = if c.param_name.eq_ignore_ascii_case("distance") {
+                            dist_m
+                        } else {
+                            0.0
+                        };
+                        let raw = c.curve.eval(x);
+                        c.map.as_ref().map_or(raw, |m| m.eval(raw))
+                    })
+                    .sum()
+            };
+            let db_near = eval_wet_db(0.0);
+            let db_far = eval_wet_db(250.0);
+            assert!(
+                db_far - db_near > 15.0,
+                "C2 Distance PRPS wet automation must grow > +15 dB from 0m ({db_near:.1} dB) to 250m ({db_far:.1} dB)"
+            );
+        }
+
+        // Full FmodBankSynth exterior render on C2: stereo 7.1->Stereo folded IR yields L != R width.
+        let resolved = ResolvedFmodBank {
+            bank_name: "Citroen_C2_S1600.bank".to_string(),
+            bank_path: c2_path,
+            strings_path: Some(root.join("AudioFMOD/Citroen_C2_S1600.strings.bank")),
+            master_volume: 1.0,
+        };
+        let (mut synth, _, _) = FmodBankSynth::load(&root, &resolved).unwrap();
+        let p_far = AudioVehicleParams {
+            engine_rpm: 6200.0,
+            throttle: 0.9,
+            interior_view: false,
+            camera_distance_m: 180.0,
+            camera_cone_deg: 0.0,
+            ..AudioVehicleParams::default()
+        };
+        let mut diff = Vec::with_capacity(4096);
+        for i in 0..8192 {
+            let (l, r) = synth.next_stereo_sample(&p_far, 48_000.0, 1.0);
+            assert!(l.is_finite() && r.is_finite());
+            if i >= 4096 {
+                diff.push(l - r);
+            }
+        }
+        assert!(
+            rms(&diff) > 1e-4,
+            "C2 exterior 8ch 7.1->Stereo UPOLS convolution must produce stereo width: L-R rms={:.6}",
+            rms(&diff)
+        );
+    }
+
+    // 3. `Fabia_R5.bank` 2ch cabin IR (`event:/engine_int` RBUS): distinct stereo separation L != R.
+    let fabia_path = root.join("AudioFMOD/Fabia_R5.bank");
+    if fabia_path.is_file() {
+        let resolved = ResolvedFmodBank {
+            bank_name: "Fabia_R5.bank".to_string(),
+            bank_path: fabia_path,
+            strings_path: Some(root.join("AudioFMOD/Fabia_R5.strings.bank")),
+            master_volume: 1.0,
+        };
+        let (mut synth, _, _) = FmodBankSynth::load(&root, &resolved).unwrap();
+        let p_int = AudioVehicleParams {
+            engine_rpm: 5800.0,
+            throttle: 0.85,
+            interior_view: true,
+            ..AudioVehicleParams::default()
+        };
+        let mut diff = Vec::with_capacity(4096);
+        let mut mono_l = Vec::with_capacity(4096);
+        for i in 0..8192 {
+            let (l, r) = synth.next_stereo_sample(&p_int, 48_000.0, 1.0);
+            assert!(l.is_finite() && r.is_finite());
+            if i >= 4096 {
+                diff.push(l - r);
+                mono_l.push(l);
+            }
+        }
+        assert!(
+            rms(&mono_l) > 1e-3 && rms(&diff) > 1e-4,
+            "Fabia_R5 interior 2ch cabin IR must render audible stereo width: L_rms={:.6} diff_rms={:.6}",
+            rms(&mono_l),
+            rms(&diff)
+        );
+    }
+
+    // 4. `306_maxi_B.bank` empty DATA IR graceful bypass (`gear_ext` MBUS / `wheel` GBUS).
+    let p306_path = root.join("AudioFMOD/306_maxi_B.bank");
+    if p306_path.is_file() {
+        let resolved = ResolvedFmodBank {
+            bank_name: "306_maxi_B.bank".to_string(),
+            bank_path: p306_path,
+            strings_path: Some(root.join("AudioFMOD/306_maxi_B.strings.bank")),
+            master_volume: 1.0,
+        };
+        let (mut synth, _, _) = FmodBankSynth::load(&root, &resolved).unwrap();
+        let p_ext = AudioVehicleParams {
+            engine_rpm: 6500.0,
+            throttle: 0.9,
+            speed_mps: 28.0,
+            wheel_speed_kmh: 100.0,
+            interior_view: false,
+            camera_distance_m: 12.0,
+            ..AudioVehicleParams::default()
+        };
+        let _ = synth.trigger_gear_shift(false, 2, 3, 0.4);
+        for _ in 0..4096 {
+            let (l, r) = synth.next_stereo_sample(&p_ext, 48_000.0, 1.0);
+            assert!(l.is_finite() && r.is_finite());
+        }
+    }
 }

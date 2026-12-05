@@ -1382,3 +1382,107 @@ fn rt_zero_alloc_retail_speech_incidents_birds_heli_service_park_dls_reflections
         mixer.reclaim_retired();
     }
 }
+
+#[test]
+fn rt_zero_alloc_fmod_convolution_reverb_exterior_and_dual_ir_banks() {
+    use rbr_audio::fmod_synth::FmodBankSynth;
+    use rbr_formats::fmod_studio::{FmodConvolutionIr, ResolvedFmodBank};
+
+    // 1. Direct BusDspChain with ConvolutionReverb at the 7900 Hz floor must never rebuild/alloc.
+    let synth_ir = Arc::new(FmodConvolutionIr {
+        channels: 2,
+        pcm_i16: (0..256 * 2)
+            .map(|i| if i < 2 { 16_000 } else { ((i % 17) as i16 - 8) * 120 })
+            .collect(),
+    });
+    let conv_eff = vec![FmodBusEffect {
+        guid: FmodGuid::default(),
+        dsp_type: 32,
+        bypassed: false,
+        kind: FmodDspEffectKind::ConvolutionReverb {
+            ir_bytes_len: 2 + synth_ir.pcm_i16.len() * 2,
+            ir: Some(synth_ir),
+            wet_db: -6.0,
+            dry_db: 0.0,
+            linked: true,
+            wet_db_curves: Vec::new(),
+        },
+    }];
+    let mut floor_chain = BusDspChain::from_effects_for_sr(&conv_eff, 7_900.0);
+    floor_chain.prepare(7_900.0);
+    let floor_counts = measure_allocs(|| {
+        for i in 0..1024 {
+            let y = floor_chain.process((i as f32 * 0.07).sin(), 7_900.0);
+            assert!(y.is_finite());
+        }
+        floor_chain.reset();
+    });
+    assert_zero_rt_allocs("BusDspChain ConvolutionReverb @ 7900 Hz floor + reset", floor_counts);
+
+    // 2. Real shipped FMOD banks in exterior view (active 8ch 7.1->Stereo UPOLS + PRPS Distance
+    //    automation on `Citroen_C2_S1600.bank`, and 2 simultaneous exterior IRs on `i20_WRC_2021.bank`).
+    let game_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+    let banks = [
+        ("Citroen_C2_S1600.bank", "Citroen_C2_S1600.strings.bank"),
+        ("i20_WRC_2021.bank", "i20_WRC_2021.strings.bank"),
+    ];
+    for (bank_name, strings_name) in banks {
+        let bank_path = game_root.join("AudioFMOD").join(bank_name);
+        if !bank_path.is_file() {
+            continue;
+        }
+        let resolved = ResolvedFmodBank {
+            bank_name: bank_name.to_string(),
+            bank_path,
+            strings_path: Some(game_root.join("AudioFMOD").join(strings_name)),
+            master_volume: 1.0,
+        };
+        let (base_synth, _, _) = FmodBankSynth::load(&game_root, &resolved).expect("load FMOD bank");
+
+        for &sr in &[44_100.0f32, 48_000.0, 96_000.0, 192_000.0] {
+            let mut synth = base_synth.clone();
+            synth.prepare(sr);
+            let engine = EngineSynth::from_fmod_synth(synth);
+            let mut mixer = MixerState::new(sr, engine, [None, None, None], [None, None, None]);
+            mixer.prepare(sr);
+
+            let mut buf_32 = vec![0.0f32; 32 * 2];
+            let mut buf_256 = vec![0.0f32; 256 * 2];
+            let mut buf_512 = vec![0.0f32; 512 * 2];
+            let mut buf_4096 = vec![0.0f32; 4096 * 2];
+            let mut buf_i16 = vec![0i16; 512 * 2];
+            let mut buf_u16 = vec![rbr_audio::U16_SILENCE; 512 * 2];
+
+            let counts = measure_allocs(|| {
+                // Exterior chase -> distant TV camera sweep to exercise PRPS wet-level ramps & UPOLS blocks.
+                for &dist_m in &[3.0f32, 45.0, 140.0, 260.0] {
+                    mixer.set_params(AudioVehicleParams {
+                        engine_rpm: 6100.0,
+                        throttle: 0.92,
+                        speed_mps: 34.0,
+                        wheel_speed_kmh: 122.0,
+                        gear_idx: 3,
+                        interior_view: false,
+                        camera_distance_m: dist_m,
+                        camera_cone_deg: 25.0,
+                        ..AudioVehicleParams::default()
+                    });
+                    mixer.mix_interleaved(&mut buf_32, 2);
+                    mixer.mix_interleaved(&mut buf_256, 2);
+                    mixer.mix_interleaved(&mut buf_512, 2);
+                }
+                mixer.mix_interleaved(&mut buf_4096, 2);
+                mix_into_i16_zero_alloc(&mut mixer, &mut buf_i16, 2);
+                mix_into_u16_zero_alloc(&mut mixer, &mut buf_u16, 2);
+                mixer.reset_stage_state_with_gear(1);
+                mixer.mix_interleaved(&mut buf_512, 2);
+            });
+            assert_zero_rt_allocs(
+                &format!("{bank_name} exterior UPOLS convolution @ {sr} Hz"),
+                counts,
+            );
+            assert!(buf_4096.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            mixer.reclaim_retired();
+        }
+    }
+}

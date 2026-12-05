@@ -12,6 +12,7 @@
 //! - Cross-platform `cpal` output stream with zero-alloc stack-chunked `I16`/`U16` conversion,
 //!   pre-prepared DSP rate invariants, and lossless headless fallback preserving the prepared mixer.
 
+pub(crate) mod convolution;
 pub mod decoder;
 pub mod dsp;
 pub mod engine_synth;

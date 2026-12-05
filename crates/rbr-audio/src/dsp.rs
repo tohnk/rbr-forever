@@ -13,6 +13,8 @@ use std::f64::consts::TAU;
 
 use rbr_formats::fmod_studio::{FmodBusEffect, FmodDspEffectKind, ThreeEqSlope};
 
+use crate::convolution::{MonoPartitionedConvolver, StereoPartitionedConvolver};
+
 /// Normalizes any requested sample rate into a safe finite range (`[8000, 384000]` Hz).
 #[inline]
 pub(crate) fn normalize_sample_rate(sample_rate: f32) -> f32 {
@@ -625,6 +627,7 @@ enum DspStage {
         wet: f32,
     },
     Reverb(SimpleReverb),
+    Convolution(Box<MonoPartitionedConvolver>),
 }
 
 impl DspStage {
@@ -648,6 +651,7 @@ impl DspStage {
                 | Self::ThreeEq(_)
                 | Self::Echo { .. }
                 | Self::Reverb(_)
+                | Self::Convolution(_)
         )
     }
 
@@ -717,6 +721,7 @@ impl DspStage {
                 }
             }
             Self::Reverb(rev) => rev.ringout_samples(sr),
+            Self::Convolution(conv) => conv.ringout_samples(),
         }
     }
 }
@@ -787,6 +792,17 @@ impl BusDspChain {
                     *pos = 0;
                 }
                 DspStage::Reverb(rev) => rev.reset(),
+                DspStage::Convolution(conv) => conv.reset(),
+            }
+        }
+    }
+
+    /// Updates live automated DSP parameters (e.g. `ConvolutionReverb` `Wet Level` `pid=1001`
+    /// curves) off the per-sample inner loop at control-block rate (zero RT heap allocations).
+    pub(crate) fn update_params(&mut self, eval_param: &impl Fn(&str) -> f32) {
+        for stage in &mut self.stages {
+            if let DspStage::Convolution(conv) = stage {
+                conv.update_params(eval_param);
             }
         }
     }
@@ -835,6 +851,7 @@ impl BusDspChain {
             .map(|stage| match stage {
                 DspStage::Echo { buf, .. } => buf.len(),
                 DspStage::Reverb(rev) => rev.max_tail_window_samples(),
+                DspStage::Convolution(conv) => conv.block_size(),
                 _ => 0,
             })
             .sum()
@@ -1065,24 +1082,31 @@ impl BusDspChain {
                         self.stages.push(DspStage::Gain(db_to_lin(dry_clamped)));
                     }
                 }
-                FmodDspEffectKind::ConvolutionReverb { wet_db, dry_db, .. } => {
+                FmodDspEffectKind::ConvolutionReverb {
+                    ref ir,
+                    wet_db,
+                    dry_db,
+                    ref wet_db_curves,
+                    ..
+                } => {
                     let wet_clamped = sanitize_f32(wet_db, 0.0).clamp(-80.0, 10.0);
-                    let dry_clamped = sanitize_f32(dry_db, 0.0).clamp(-80.0, 10.0);
-                    if wet_clamped > -79.5 {
-                        self.stages.push(DspStage::Reverb(SimpleReverb::new(
+                    let dry_clamped = sanitize_f32(dry_db, -80.0).clamp(-80.0, 10.0);
+                    let wet_possible = wet_clamped > -79.5 || !wet_db_curves.is_empty();
+                    if wet_possible
+                        && let Some(ir_data) = ir
+                        && let Some(conv) = MonoPartitionedConvolver::new(
+                            ir_data,
                             sr,
-                            650.0,
-                            12.0,
-                            22.0,
-                            50.0,
-                            3800.0,
-                            50.0,
-                            (wet_clamped - 6.0).max(-79.0),
+                            wet_clamped,
                             dry_clamped,
-                        )));
+                            wet_db_curves,
+                        )
+                    {
+                        self.stages.push(DspStage::Convolution(Box::new(conv)));
                     } else if dry_clamped <= -79.5 {
                         self.stages.push(DspStage::Gain(0.0));
                     } else if dry_clamped.abs() > 0.05 {
+                        // Empty DATA IR or dry-only convolution still honors authored dry gain.
                         self.stages.push(DspStage::Gain(db_to_lin(dry_clamped)));
                     }
                 }
@@ -1255,6 +1279,7 @@ impl BusDspChain {
                     x * *dry + delayed * *wet
                 }
                 DspStage::Reverb(rev) => rev.process(x),
+                DspStage::Convolution(conv) => conv.process(x),
             };
             if counts_for_output_peak && x.is_finite() {
                 peak = peak.max(x.abs());
@@ -1267,45 +1292,167 @@ impl BusDspChain {
     }
 }
 
-/// Stereo pair of independent `BusDspChain` instances preserving native stereo imaging.
+#[derive(Debug, Clone)]
+enum StereoDspSegment {
+    DualMono {
+        left: BusDspChain,
+        right: BusDspChain,
+    },
+    Convolution(Box<StereoPartitionedConvolver>),
+}
+
+/// Stereo bus DSP chain combining dual-mono effect segments with native stereo UPOLS convolution
+/// reverb stages (preserving 2ch & FMOD 7.1->Stereo IR width and sharing a single FDL when linked).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StereoBusDspChain {
-    left: BusDspChain,
-    right: BusDspChain,
+    defs: Vec<FmodBusEffect>,
+    built_sr: f32,
+    segments: Vec<StereoDspSegment>,
 }
 
 impl StereoBusDspChain {
     pub fn from_effects_for_sr(effects: &[FmodBusEffect], sample_rate: f32) -> Self {
-        Self {
-            left: BusDspChain::from_effects_for_sr(effects, sample_rate),
-            right: BusDspChain::from_effects_for_sr(effects, sample_rate),
+        let mut chain = Self {
+            defs: effects.to_vec(),
+            built_sr: 0.0,
+            segments: Vec::new(),
+        };
+        if !effects.is_empty() {
+            chain.prepare(sample_rate);
         }
+        chain
     }
 
     pub fn prepare(&mut self, sample_rate: f32) {
-        self.left.prepare(sample_rate);
-        self.right.prepare(sample_rate);
+        let sr = normalize_sample_rate(sample_rate);
+        if !self.defs.is_empty() && (self.built_sr - sr).abs() > 0.5 {
+            self.rebuild_for_sr(sr);
+        } else if self.defs.is_empty() {
+            self.built_sr = sr;
+        }
+    }
+
+    fn rebuild_for_sr(&mut self, sr: f32) {
+        self.built_sr = sr;
+        self.segments.clear();
+        let mut pending: Vec<FmodBusEffect> = Vec::new();
+        for eff in &self.defs {
+            if eff.bypassed {
+                continue;
+            }
+            if let FmodDspEffectKind::ConvolutionReverb {
+                ir: Some(ir_data),
+                wet_db,
+                dry_db,
+                linked,
+                wet_db_curves,
+                ..
+            } = &eff.kind
+            {
+                let wet_clamped = sanitize_f32(*wet_db, 0.0).clamp(-80.0, 10.0);
+                let dry_clamped = sanitize_f32(*dry_db, -80.0).clamp(-80.0, 10.0);
+                let wet_possible = wet_clamped > -79.5 || !wet_db_curves.is_empty();
+                if wet_possible
+                    && let Some(conv) = StereoPartitionedConvolver::new(
+                        ir_data,
+                        sr,
+                        wet_clamped,
+                        dry_clamped,
+                        *linked,
+                        wet_db_curves,
+                    )
+                {
+                    if !pending.is_empty() {
+                        let left = BusDspChain::from_effects_for_sr(&pending, sr);
+                        let right = BusDspChain::from_effects_for_sr(&pending, sr);
+                        if !left.stages.is_empty() {
+                            self.segments.push(StereoDspSegment::DualMono { left, right });
+                        }
+                        pending.clear();
+                    }
+                    self.segments
+                        .push(StereoDspSegment::Convolution(Box::new(conv)));
+                    continue;
+                }
+            }
+            pending.push(eff.clone());
+        }
+        if !pending.is_empty() {
+            let left = BusDspChain::from_effects_for_sr(&pending, sr);
+            let right = BusDspChain::from_effects_for_sr(&pending, sr);
+            if !left.stages.is_empty() {
+                self.segments.push(StereoDspSegment::DualMono { left, right });
+            }
+        }
     }
 
     pub fn reset(&mut self) {
-        self.left.reset();
-        self.right.reset();
+        for seg in &mut self.segments {
+            match seg {
+                StereoDspSegment::DualMono { left, right } => {
+                    left.reset();
+                    right.reset();
+                }
+                StereoDspSegment::Convolution(conv) => conv.reset(),
+            }
+        }
+    }
+
+    pub fn update_params(&mut self, eval_param: impl Fn(&str) -> f32) {
+        for seg in &mut self.segments {
+            match seg {
+                StereoDspSegment::DualMono { left, right } => {
+                    left.update_params(&eval_param);
+                    right.update_params(&eval_param);
+                }
+                StereoDspSegment::Convolution(conv) => conv.update_params(&eval_param),
+            }
+        }
     }
 
     pub fn stage_count(&self) -> usize {
-        self.left.stage_count()
+        self.segments
+            .iter()
+            .map(|seg| match seg {
+                StereoDspSegment::DualMono { left, .. } => left.stage_count(),
+                StereoDspSegment::Convolution(_) => 1,
+            })
+            .sum()
     }
 
     pub fn has_stateful_stages(&self) -> bool {
-        self.left.has_stateful_stages()
+        self.segments.iter().any(|seg| match seg {
+            StereoDspSegment::DualMono { left, .. } => left.has_stateful_stages(),
+            StereoDspSegment::Convolution(_) => true,
+        })
     }
 
     pub fn ringout_samples(&self) -> usize {
-        self.left.ringout_samples()
+        if self.segments.is_empty() {
+            return 0;
+        }
+        let sr = normalize_sample_rate(self.built_sr);
+        let max_chain = (f64::from(sr) * 30.0).ceil() as usize;
+        self.segments
+            .iter()
+            .fold(0usize, |acc, seg| {
+                let s = match seg {
+                    StereoDspSegment::DualMono { left, .. } => left.ringout_samples(),
+                    StereoDspSegment::Convolution(conv) => conv.ringout_samples(),
+                };
+                acc.saturating_add(s)
+            })
+            .min(max_chain)
     }
 
     pub fn max_delay_samples(&self) -> usize {
-        self.left.max_delay_samples()
+        self.segments
+            .iter()
+            .map(|seg| match seg {
+                StereoDspSegment::DualMono { left, .. } => left.max_delay_samples(),
+                StereoDspSegment::Convolution(conv) => conv.block_size(),
+            })
+            .sum()
     }
 
     #[inline]
@@ -1320,14 +1467,36 @@ impl StereoBusDspChain {
         r: f32,
         sample_rate: f32,
     ) -> ((f32, f32), f32) {
-        if self.left.is_empty() {
+        if self.defs.is_empty() {
             let sl = if l.is_finite() { l } else { 0.0 };
             let sr = if r.is_finite() { r } else { 0.0 };
             return ((sl, sr), 0.0);
         }
-        let (ol, pl) = self.left.process_with_state_activity(l, sample_rate);
-        let (or, pr) = self.right.process_with_state_activity(r, sample_rate);
-        ((ol, or), pl.max(pr))
+        let sr = normalize_sample_rate(sample_rate);
+        if (self.built_sr - sr).abs() > 0.5 {
+            self.rebuild_for_sr(sr);
+        }
+        let mut xl = if l.is_finite() { l } else { 0.0 };
+        let mut xr = if r.is_finite() { r } else { 0.0 };
+        let mut peak = 0.0f32;
+        for seg in &mut self.segments {
+            match seg {
+                StereoDspSegment::DualMono { left, right } => {
+                    let (ol, pl) = left.process_with_state_activity(xl, sr);
+                    let (or, pr) = right.process_with_state_activity(xr, sr);
+                    xl = ol;
+                    xr = or;
+                    peak = peak.max(pl).max(pr);
+                }
+                StereoDspSegment::Convolution(conv) => {
+                    let (ol, or) = conv.process_stereo(xl, xr);
+                    xl = ol;
+                    xr = or;
+                    peak = peak.max(ol.abs()).max(or.abs());
+                }
+            }
+        }
+        ((xl, xr), peak)
     }
 }
 
