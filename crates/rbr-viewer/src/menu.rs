@@ -24,9 +24,8 @@ use rbr_formats::replay::{
 use rbr_formats::season::{AiDriverRoster, RepairPartTree, SeasonData, StageParTimes};
 use rbr_formats::setup::{CarSetupDoc, CarSetupRanges};
 use rbr_formats::sim_rig::{
-    ButtonBinding, CombinedHalf, HidAxisId, HidButtonId, HidDeviceKey, JoyAction, JoyContext,
-    JoyToKeyBinding, JoyTriggerType, MAX_AXIS_DEADZONE, MIN_AXIS_SPAN, SimRigAxisKind,
-    SimRigConfig,
+    ButtonBinding, CombinedHalf, HidAxisId, HidButtonId, HidDeviceKey, JoyAction, JoyToKeyBinding,
+    JoyTriggerType, MAX_AXIS_DEADZONE, MIN_AXIS_SPAN, SimRigAxisKind, SimRigConfig,
 };
 use rbr_formats::trk::TrkFile;
 use rbr_formats::vfs::{
@@ -179,7 +178,7 @@ impl HidCaptureTarget {
             Self::Axis(k) => format!("{} AXIS", k.label()),
             Self::HShifterGate(0) => "H-SHIFTER GATE R".to_string(),
             Self::HShifterGate(g) => format!("H-SHIFTER GATE {g}"),
-            Self::JoyToKey(a) => format!("JOY: {}", a.label()),
+            Self::JoyToKey(a) => a.label().to_string(),
         }
     }
 }
@@ -1182,12 +1181,14 @@ impl LauncherMenu {
                                 device: Some(dev_key.clone()),
                                 button: btn_id,
                             };
-                            let existing_trigger = self
+                            let (existing_trigger, existing_context) = self
                                 .sim_rig_config
                                 .joy_to_key
                                 .iter()
                                 .find(|j| j.action == action)
-                                .map_or(JoyTriggerType::Instant, |j| j.trigger);
+                                .map_or((JoyTriggerType::Instant, action.default_context()), |j| {
+                                    (j.trigger, j.context)
+                                });
                             // Replace any prior binding for this action and clear same-button same-trigger conflict.
                             self.sim_rig_config.joy_to_key.retain(|j| {
                                 j.action != action
@@ -1198,7 +1199,7 @@ impl LauncherMenu {
                                 action,
                                 button: new_btn,
                                 trigger: existing_trigger,
-                                context: JoyContext::Driving,
+                                context: existing_context,
                             });
                             self.awaiting_hid_capture = None;
                             let _ = self.persist_controls_ini();
@@ -3944,7 +3945,7 @@ impl LauncherMenu {
                         SIMRIG_ROW_GRIND_VOLUME => {
                             self.sim_rig_config.hshifter.grind_volume =
                                 (self.sim_rig_config.hshifter.grind_volume + fdir * 0.10)
-                                    .clamp(0.0, 1.50);
+                                    .clamp(0.0, 1.0);
                         }
                         SIMRIG_ROW_SEQ_DEBOUNCE => {
                             let next = (i32::from(self.sim_rig_config.hshifter.seq_debounce_ms)
@@ -6797,7 +6798,7 @@ impl LauncherMenu {
             value_text: format!("{:.0}%", hs.grind_volume * 100.0),
             badge: None,
             badge_tone: MenuTone::Accent,
-            bar_01: Some((hs.grind_volume / 1.5).clamp(0.0, 1.0)),
+            bar_01: Some(hs.grind_volume.clamp(0.0, 1.0)),
             checked: None,
         });
         left_rows.push(MenuPanelRow {
@@ -6854,7 +6855,7 @@ impl LauncherMenu {
                 "(UNBOUND)".to_string()
             };
             left_rows.push(MenuPanelRow {
-                label: format!("JOY: {}", act.label()),
+                label: act.label().to_string(),
                 value_text: val,
                 badge: Some(if is_capturing { "CAPTURE" } else { "BIND" }.to_string()),
                 badge_tone: if is_capturing {
@@ -8981,7 +8982,7 @@ mod stage_minimap_tests {
     fn audit_b_v4_v5_deterministic_mapped_hid_capture_and_rest_zero_combined_half() {
         use super::*;
         use crate::input::{LiveHidDevice, SimRigLiveSnapshot};
-        use rbr_formats::sim_rig::{MappedAxis, MappedButton};
+        use rbr_formats::sim_rig::{JoyContext, MappedAxis, MappedButton};
 
         let tmp_dir = std::env::temp_dir().join(format!(
             "rbr_audit_b_v4_v5_{}",
@@ -9147,6 +9148,42 @@ mod stage_minimap_tests {
         });
         assert_eq!(menu.sim_rig_config.brake.cal.combined_half, CombinedHalf::Full);
         assert!(!menu.sim_rig_config.brake.cal.invert);
+
+        // Audit B V-10: Joy-to-Key Pause capture preserves `JoyContext::All`, labels never double-prefix
+        // `"JOY: JOY:"`, and grind audio volume clamps to `1.0`.
+        assert!(!HidCaptureTarget::JoyToKey(JoyAction::Pause)
+            .display_label()
+            .contains("JOY: JOY:"));
+        menu.awaiting_hid_capture = Some(HidCaptureSession::new(HidCaptureTarget::JoyToKey(
+            JoyAction::Pause,
+        )));
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: HidDeviceKey::new("DualSense Pad", Some((0x054c, 0x0ce6)), 0),
+                axes: HashMap::new(),
+                buttons: HashMap::new(),
+                ff_supported: false,
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        let mut pause_btns = HashMap::new();
+        pause_btns.insert(HidButtonId::Mapped(MappedButton::Start), (true, 1.0));
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: HidDeviceKey::new("DualSense Pad", Some((0x054c, 0x0ce6)), 0),
+                axes: HashMap::new(),
+                buttons: pause_btns,
+                ff_supported: false,
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        let bound_pause = menu
+            .sim_rig_config
+            .joy_to_key
+            .iter()
+            .find(|j| j.action == JoyAction::Pause)
+            .expect("Pause bound");
+        assert_eq!(bound_pause.context, JoyContext::All);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

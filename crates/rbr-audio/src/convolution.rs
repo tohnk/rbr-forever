@@ -374,6 +374,28 @@ fn fold_fmod_ir_to_stereo(ir: &FmodConvolutionIr) -> (Vec<f32>, Option<Vec<f32>>
                     c1 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c5 + 0.596 * c7,
                 )
             }
+            4 => {
+                // FMOD Quad -> Stereo (`fmod.dll!0x1800f5e50`, `edx=2, r8d=4`):
+                // `L = FL + 0.7071*RL`, `R = FR + 0.7071*RR`.
+                let c0 = f32::from(frame[0]) * SCALE_I16;
+                let c1 = f32::from(frame[1]) * SCALE_I16;
+                let c2 = f32::from(frame[2]) * SCALE_I16;
+                let c3 = f32::from(frame[3]) * SCALE_I16;
+                (c0 + FRAC_1_SQRT_2 * c2, c1 + FRAC_1_SQRT_2 * c3)
+            }
+            5 => {
+                // FMOD 5.0 (FL, FR, C, RL, RR) -> Stereo:
+                // `L = FL + 0.7071*C + 0.7071*RL`, `R = FR + 0.7071*C + 0.7071*RR`.
+                let c0 = f32::from(frame[0]) * SCALE_I16;
+                let c1 = f32::from(frame[1]) * SCALE_I16;
+                let c2 = f32::from(frame[2]) * SCALE_I16;
+                let c3 = f32::from(frame[3]) * SCALE_I16;
+                let c4 = f32::from(frame[4]) * SCALE_I16;
+                (
+                    c0 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c3,
+                    c1 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c4,
+                )
+            }
             _ => {
                 let mut l_acc = f32::from(frame[0]) * SCALE_I16;
                 let mut r_acc = f32::from(frame[1]) * SCALE_I16;
@@ -1524,5 +1546,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn audit_b_a7_fold_fmod_ir_quad_4ch_and_5ch_preserve_all_surround_channels() {
+        // 4ch Quad: FL=0, FR=0, RL=0, RR=10000 -> Right must receive 0.7071 * RR (not dropped!).
+        let ir4 = FmodConvolutionIr {
+            channels: 4,
+            pcm_i16: vec![0, 0, 0, 16_384],
+        };
+        let (l4, r4) = fold_fmod_ir_to_stereo(&ir4);
+        let r4 = r4.expect("stereo fold");
+        assert!(l4[0].abs() < 1e-5);
+        assert!((r4[0] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+
+        // 5ch 5.0: FL=0, FR=0, C=0, RL=16384, RR=0 -> Left receives RL; RR=16384 -> Right receives RR.
+        let ir5 = FmodConvolutionIr {
+            channels: 5,
+            pcm_i16: vec![0, 0, 0, 16_384, 0, 0, 0, 0, 0, 16_384],
+        };
+        let (l5, r5) = fold_fmod_ir_to_stereo(&ir5);
+        let r5 = r5.expect("stereo fold");
+        assert!((l5[0] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+        assert!(r5[0].abs() < 1e-5);
+        assert!(l5[1].abs() < 1e-5);
+        assert!((r5[1] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
     }
 }

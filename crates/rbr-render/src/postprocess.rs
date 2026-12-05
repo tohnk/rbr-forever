@@ -246,7 +246,10 @@ fn fs_tonemap_dof(in: VsOut) -> @location(0) vec4<f32> {{
             }}
             let tap_r = eff_coc * max_blur_px;
             let sample_r = r_norm * blur_r;
-            let w = smoothstep(sample_r - 1.25, sample_r + 1.25, tap_r);
+            // Gate by `tap_r` so strictly in-focus pixels (`tap_r == 0`) stay tack-sharp across
+            // all aperture strengths even when `sample_r < 1.25 px`.
+            let w = smoothstep(sample_r - 1.25, sample_r + 1.25, tap_r)
+                * smoothstep(0.15, 0.75, tap_r);
             if (w > 1e-4) {{
                 let tap_hdr = clamp(textureSampleLevel(src_tex, linear_samp, tap_uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(16.0));
                 acc += tap_hdr * w;

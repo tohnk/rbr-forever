@@ -961,14 +961,16 @@ impl VehicleSim {
         self.powertrain = snap.powertrain;
         self.powertrain.clutch_bite_mode = live_cb_mode;
         self.powertrain.clutch_bite_threshold = live_cb_thresh;
-        self.powertrain.reset_clutch_bite_runtime();
         let max_gear = self.config.drive.gear_ratios.len().saturating_sub(1);
         self.powertrain.current_gear = self.powertrain.current_gear.min(max_gear);
         self.powertrain.target_gear = self.powertrain.target_gear.min(max_gear);
+        self.powertrain.reset_clutch_bite_runtime();
+        self.powertrain.last_shift_crunched = false;
         self.state = snap.state.clone();
         self.state.gear_idx = self.powertrain.current_gear;
         self.state.target_gear = self.powertrain.target_gear;
         self.state.road_wetness = self.road_wetness;
+        self.state.last_shift_crunched = false;
         self.state.gear_grinding = false;
         self.state.gear_grind_intensity = 0.0;
         self.state.gear_grind_pitch = 0.0;
@@ -2738,5 +2740,13 @@ mod snapshot_tests {
         sim.reset(&stage);
         assert_eq!(sim.powertrain.clutch_bite_mode, ClutchBiteMode::Dogbox);
         assert!((sim.powertrain.clutch_bite_threshold - 0.68).abs() < 1e-6);
+
+        // Audit B F-6: `restore_snapshot` clears stale `last_shift_crunched` from crunch-tick snapshots.
+        let mut crunch_snap = snap;
+        crunch_snap.powertrain.last_shift_crunched = true;
+        crunch_snap.state.last_shift_crunched = true;
+        sim.restore_snapshot(&crunch_snap);
+        assert!(!sim.powertrain.last_shift_crunched);
+        assert!(!sim.state.last_shift_crunched);
     }
 }

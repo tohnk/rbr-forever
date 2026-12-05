@@ -339,7 +339,11 @@ impl SgcDeformData {
         }
         let mut acc = vec![0.0f32; n];
         for (zi, entries) in self.zone_weights.iter().enumerate() {
-            let dmg = zone_damage.get(zi).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let raw_dmg = zone_damage.get(zi).copied().unwrap_or(0.0);
+            if !raw_dmg.is_finite() {
+                continue;
+            }
+            let dmg = raw_dmg.clamp(0.0, 1.0);
             if dmg <= 1e-6 {
                 continue;
             }
@@ -1399,5 +1403,25 @@ mod tests {
             make("i_door_r_mat").classify_car_part(),
             SgcCarPartKind::Detachable(SgcDetachablePanelKind::DoorRight)
         );
+    }
+
+    #[test]
+    fn audit_b_f8_nan_zone_damage_is_ignored_instead_of_clamping_to_100_percent() {
+        let deform = SgcDeformData {
+            displacements: vec![[1.0, 0.0, 0.0]],
+            zone_weights: vec![vec![SgcDeformZoneWeight {
+                vertex_index: 0,
+                weight: 1.0,
+            }]],
+        };
+        let base = [[0.0, 0.0, 0.0]];
+        let mut out = base;
+        let mut scrape = [1.0f32];
+        let mut dmg = [0.0f32; 64];
+        dmg[0] = f32::NAN;
+        let disp = deform.evaluate_with_scrape(&base, &dmg, &mut out, &mut scrape);
+        assert_eq!(disp, 0.0);
+        assert_eq!(out[0], [0.0, 0.0, 0.0]);
+        assert_eq!(scrape[0], 0.0);
     }
 }

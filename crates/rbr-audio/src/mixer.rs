@@ -1991,6 +1991,8 @@ impl MixerState {
                 veh_l += self.interior_lp_l.process(ext_sfx_l);
                 veh_r += self.interior_lp_r.process(ext_sfx_r);
             } else {
+                self.interior_lp_l.reset();
+                self.interior_lp_r.reset();
                 veh_l += ext_sfx_l;
                 veh_r += ext_sfx_r;
             }

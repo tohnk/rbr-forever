@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use glam::{Mat3, Quat, Vec3};
-use rbr_formats::ini::{IniDoc, write_atomic_bytes};
+use rbr_formats::ini::{IniDoc, encode_ini_quoted, write_atomic_bytes};
 use rbr_formats::replay::ReplayRecording;
 use rbr_formats::vfs::ContentFingerprint;
 
@@ -495,9 +495,12 @@ impl ReplayDirectorTrack {
         out.push_str("version=1\n");
         out.push_str(&format!(
             "stage_spec={}\n",
-            normalize_stage_key(&self.stage_spec)
+            encode_ini_quoted(&normalize_stage_key(&self.stage_spec))
         ));
-        out.push_str(&format!("replay_key={}\n", self.replay_key.trim()));
+        out.push_str(&format!(
+            "replay_key={}\n",
+            encode_ini_quoted(self.replay_key.trim())
+        ));
         out.push_str(&format!("count={}\n", self.keyframes.len()));
         for (idx, kf) in self.keyframes.iter().enumerate() {
             let k = kf.sanitized();
@@ -527,24 +530,33 @@ impl ReplayDirectorTrack {
         let doc = IniDoc::parse_utf8_or_latin1(bytes);
         let stage_spec = doc
             .section("META")
-            .and_then(|s| s.get_unquoted("stage_spec"))
-            .map(normalize_stage_key)
+            .and_then(|s| s.get_unescaped("stage_spec"))
+            .map(|s| normalize_stage_key(&s))
             .unwrap_or_default();
         let replay_key = doc
             .section("META")
-            .and_then(|s| s.get_unquoted("replay_key"))
+            .and_then(|s| s.get_unescaped("replay_key"))
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
 
+        // Sort `[KF<N>]` sections numerically by `<N>` rather than lexicographically so
+        // latest-wins duplicate-timestamp deduplication stays order-preserving past KF9.
+        let mut kf_sections: Vec<(usize, _)> = doc
+            .sections()
+            .filter_map(|sec| {
+                let lower = sec.name.to_ascii_lowercase();
+                let rest = lower.strip_prefix("kf")?;
+                if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                let idx = rest.parse::<usize>().ok()?;
+                Some((idx, sec))
+            })
+            .collect();
+        kf_sections.sort_by_key(|(idx, _)| *idx);
+
         let mut keyframes = Vec::new();
-        for sec in doc.sections() {
-            let lower = sec.name.to_ascii_lowercase();
-            let Some(rest) = lower.strip_prefix("kf") else {
-                continue;
-            };
-            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
+        for (_, sec) in kf_sections {
             let Some(time_s) = sec.get_f32("time_s").filter(|v| v.is_finite() && *v >= 0.0) else {
                 continue;
             };
@@ -1234,5 +1246,27 @@ mod tests {
         let s_man = tr.evaluate(3.0, Some(Vec3::new(0.0, 0.0, 20.0))).unwrap();
         assert!((s_man.authored_focus_dist_m - 45.0).abs() < 1e-3);
         assert!((s_man.focus_dist_m - 45.0).abs() < 1e-3);
+
+        // V-11: Quoted stage_spec/replay_key with `;` round-trip losslessly, and numeric KF section
+        // sorting ensures `[KF10]` beats `[KF3]` on duplicate timestamp instead of lexicographical order.
+        let mut tr_meta = ReplayDirectorTrack::new("Maps/stage;demo", "key;semi");
+        tr_meta.upsert_keyframe(
+            kf(1.0, Vec3::new(1.0, 2.0, 3.0), Vec3::Z, 60.0, 0.0, DirectorTargetMode::Free, 0.0, 0.0),
+            0.05,
+        );
+        let rt_meta = ReplayDirectorTrack::from_ini_bytes(tr_meta.to_ini_string().as_bytes());
+        assert_eq!(rt_meta.stage_spec, "Maps/stage;demo");
+        assert_eq!(rt_meta.replay_key, "key;semi");
+
+        let dup_ini = "[META]\nstage_spec=\"s\"\nreplay_key=\"k\"\n\
+            [KF3]\ntime_s=2.0\npos=3,0,0\nlook=0,0,1\n\
+            [KF10]\ntime_s=2.0\npos=10,0,0\nlook=0,0,1\n";
+        let parsed_dup = ReplayDirectorTrack::from_ini_bytes(dup_ini.as_bytes());
+        assert_eq!(parsed_dup.len(), 1);
+        assert_eq!(
+            parsed_dup.keyframes[0].pos_render,
+            Vec3::new(10.0, 0.0, 0.0),
+            "V-11: [KF10] must numerically follow [KF3] in latest-wins duplicate dedup"
+        );
     }
 }

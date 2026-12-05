@@ -2400,21 +2400,23 @@ fn build_replay_scene_from_recording_prepared(
     let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, 1280));
     let timeline = analyze_replay_timeline(&rec, &driveline, Some(&sess_for_dl.markers));
     let (replay_redline_rpm, replay_upshift_rpm, replay_max_gear_idx) = {
-        let loaded_cfg = vfs_cache
-            .and_then(|vc| vc.get_or_open(&cli.game_root).ok())
-            .and_then(|(vfs, _)| {
-                let (pack_name, pack_source) = resolve_physics_for_car(
-                    &cli.game_root,
-                    Some(&rec.header.car_path),
-                    (!rec.header.physics_pack.is_empty())
-                        .then_some(rec.header.physics_pack.as_str()),
-                )
-                .ok()?;
-                CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant_surface).ok()
-            });
+        let vfs_opt = match vfs_cache {
+            Some(vc) => vc.get_or_open(&cli.game_root).ok().map(|(v, _)| v),
+            None => RbrVfs::open_game_root(&cli.game_root).ok().map(Arc::new),
+        };
+        let loaded_cfg = vfs_opt.and_then(|vfs| {
+            let (pack_name, pack_source) = resolve_physics_for_car(
+                &cli.game_root,
+                Some(&rec.header.car_path),
+                (!rec.header.physics_pack.is_empty())
+                    .then_some(rec.header.physics_pack.as_str()),
+            )
+            .ok()?;
+            CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant_surface).ok()
+        });
         match loaded_cfg {
             Some(cfg) => (
-                cfg.engine.rpm_limit.max(6000.0),
+                cfg.engine.rpm_limit.max(3000.0),
                 cfg.engine.upshift_rpm,
                 cfg.drive.gear_ratios.len().saturating_sub(1).max(2),
             ),
@@ -2708,7 +2710,7 @@ fn build_hud_state_localized(
 
     let base_surface = friendly_surface_label(st.current_surface_name());
     let surface_name = menu.map_or(base_surface.clone(), |m| m.tr_surface(&base_surface));
-    let redline_rpm = rig.sim.config.engine.rpm_limit.max(6000.0);
+    let redline_rpm = rig.sim.config.engine.rpm_limit.max(3000.0);
     let max_gear_idx = rig.sim.config.drive.gear_ratios.len().saturating_sub(1);
     let is_top_gear = max_gear_idx >= 2 && st.gear_idx >= max_gear_idx;
     let shift_upshift_rpm = rig
@@ -2720,7 +2722,17 @@ fn build_hud_state_localized(
         .copied()
         .filter(|&r| r > 2000.0);
     let countdown_overlay = match sess.phase {
-        StagePhase::Countdown { remaining_s } if remaining_s <= 5.0 => Some(remaining_s),
+        StagePhase::Countdown { remaining_s } if remaining_s <= 5.0 => {
+            // `stage_loop` fires `CountdownBeep(3)` starting at `DEFAULT_COUNTDOWN_S = 3.2 s`
+            // (`rem.ceil().clamp(1.0, 3.0)`), so clamp the `3.0..=3.25 s` lead-in to `3.0`
+            // while leaving explicit 4..5 s countdowns untouched.
+            let display_rem = if remaining_s > 3.0 && remaining_s <= 3.25 {
+                3.0
+            } else {
+                remaining_s
+            };
+            Some(display_rem)
+        }
         StagePhase::Running
             if !sess.false_start
                 && sess.race_time_s <= 1.0

@@ -1717,6 +1717,8 @@ fn strip_quotes(s: &str) -> &str {
 }
 
 fn strip_inline_comment(s: &str) -> &str {
+    // Pass 1: standard backslash-aware scan preserving `encode_ini_quoted` strings containing
+    // escaped quotes (`\"`), backslashes (`\\`), and embedded semicolons (`;`).
     let mut in_quotes = false;
     let mut escaped = false;
     for (idx, ch) in s.char_indices() {
@@ -1728,6 +1730,20 @@ fn strip_inline_comment(s: &str) -> &str {
             '\\' if in_quotes => escaped = true,
             '"' => in_quotes = !in_quotes,
             ';' if !in_quotes => return &s[..idx],
+            _ => {}
+        }
+    }
+    if !in_quotes {
+        return s;
+    }
+    // Pass 2 fallback: when backslash escaping left a quote unclosed, re-scan without backslash
+    // escaping so legacy Windows quoted directory paths ending in `\"` followed by `; comment`
+    // (e.g. `"Cars\xsara\Textures\" ; comment`) close cleanly and strip the inline comment.
+    let mut legacy_in_quotes = false;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '"' => legacy_in_quotes = !legacy_in_quotes,
+            ';' if !legacy_in_quotes => return &s[..idx],
             _ => {}
         }
     }
@@ -3003,5 +3019,20 @@ EnableEQOnCars=true
         let sec = doc.section("AXIS::STEER").expect("section");
         assert_eq!(sec.get_unescaped("device").as_deref(), Some(device));
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Audit B F-7: Legacy Windows quoted directory path ending in `\"` + inline `; comment`
+        // closes cleanly while preserving modern `encode_ini_quoted` escaped quotes + semicolons.
+        let legacy = "[CAR]\nTexturePath = \"Cars\\xsara\\Textures\\\" ; retail comment\n\
+            Escaped = \"He said \\\"hi\\\" ; kept\" ; trailing\n";
+        let ldoc = IniDoc::parse_str(legacy);
+        let lsec = ldoc.section("CAR").expect("CAR");
+        assert_eq!(
+            lsec.get_unquoted("TexturePath"),
+            Some("Cars\\xsara\\Textures\\")
+        );
+        assert_eq!(
+            lsec.get_unescaped("Escaped").as_deref(),
+            Some("He said \"hi\" ; kept")
+        );
     }
 }

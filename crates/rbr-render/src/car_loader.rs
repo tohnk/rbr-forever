@@ -1694,10 +1694,10 @@ fn resolve_car_wear_textures(
     asset_cache: &AssetCache,
     cancel: Option<&AtomicBool>,
 ) -> Result<CarWearTextures> {
-    let mut dirt_name: Option<String> = None;
-    let mut tire_dirt_name: Option<String> = None;
-    let mut scrape_name: Option<String> = None;
-    let mut int_scrape_name: Option<String> = None;
+    let mut dirt_cands: Vec<String> = Vec::new();
+    let mut tire_dirt_cands: Vec<String> = Vec::new();
+    let mut scrape_cands: Vec<String> = Vec::new();
+    let mut int_scrape_cands: Vec<String> = Vec::new();
 
     if let Some(sh) = shaders_ini {
         for sec in sh.sections() {
@@ -1710,16 +1710,17 @@ fn resolve_car_wear_textures(
                 .unwrap_or(&sec.name)
                 .to_string();
             match friendly.trim().to_ascii_lowercase().as_str() {
-                "dirt" if dirt_name.is_none() => dirt_name = Some(fname),
-                "tiredirt" if tire_dirt_name.is_none() => tire_dirt_name = Some(fname),
-                "scrape" if scrape_name.is_none() => scrape_name = Some(fname),
-                "internalscrape" if int_scrape_name.is_none() => int_scrape_name = Some(fname),
+                "dirt" => dirt_cands.push(fname),
+                "tiredirt" => tire_dirt_cands.push(fname),
+                "scrape" => scrape_cands.push(fname),
+                "internalscrape" => int_scrape_cands.push(fname),
                 _ => {}
             }
         }
     }
 
-    // Filename suffix fallback (catches `RENAULT_CLIO` missing `FriendlyName = TireDirt`, etc.).
+    // Filename suffix fallbacks (catch missing `FriendlyName` or dead primary INI entries like
+    // `Favorit_shaders.ini` `[Favorit_internal_scrape.dds]` -> `[Favorit_internal_car_scrape.dds]`).
     let find_suffix = |suffix: &str, exclude: Option<&str>| -> Option<String> {
         tex_index
             .by_basename
@@ -1729,44 +1730,46 @@ fn resolve_car_wear_textures(
             })
             .cloned()
     };
-    if dirt_name.is_none() {
-        dirt_name = find_suffix("_external_mud.dds", Some("dynamic"))
-            .or_else(|| find_suffix("_external_mad.dds", Some("dynamic")));
+    if let Some(f) = find_suffix("_external_mud.dds", Some("dynamic"))
+        .or_else(|| find_suffix("_external_mad.dds", Some("dynamic")))
+    {
+        dirt_cands.push(f);
     }
-    if tire_dirt_name.is_none() {
-        tire_dirt_name = find_suffix("_external_dynamic_mud.dds", None);
+    if let Some(f) = find_suffix("_external_dynamic_mud.dds", None) {
+        tire_dirt_cands.push(f);
     }
-    if scrape_name.is_none() {
-        scrape_name = find_suffix("_external_scrape.dds", None);
+    if let Some(f) = find_suffix("_external_scrape.dds", None) {
+        scrape_cands.push(f);
     }
-    if int_scrape_name.is_none() {
-        int_scrape_name = find_suffix("_internal_scrape.dds", None);
+    if let Some(f) = find_suffix("_internal_scrape.dds", None) {
+        int_scrape_cands.push(f);
     }
 
-    let mut load_opt = |name_opt: Option<&str>| -> Result<Option<usize>> {
-        let Some(fname) = name_opt else {
-            return Ok(None);
-        };
-        let key = fname.to_ascii_lowercase();
-        if let Some(&cached) = loaded_cache.get(&key) {
-            return Ok((cached != 0).then_some(cached));
-        }
-        if let Some(asset) = tex_index.load_texture(fname, asset_cache, cancel)? {
-            let idx = scene.push_texture(asset);
-            loaded_cache.insert(key, idx);
-            Ok(Some(idx))
-        } else {
+    let mut load_first = |cands: &[String]| -> Result<Option<usize>> {
+        for fname in cands {
+            let key = fname.to_ascii_lowercase();
+            if let Some(&cached) = loaded_cache.get(&key) {
+                if cached != 0 {
+                    return Ok(Some(cached));
+                }
+                continue;
+            }
+            if let Some(asset) = tex_index.load_texture(fname, asset_cache, cancel)? {
+                let idx = scene.push_texture(asset);
+                loaded_cache.insert(key, idx);
+                return Ok(Some(idx));
+            }
             loaded_cache.insert(key, 0);
-            Ok(None)
         }
+        Ok(None)
     };
 
     Ok(CarWearTextures {
-        dirt: load_opt(dirt_name.as_deref())?,
-        tire_dirt: load_opt(tire_dirt_name.as_deref())?,
-        scrape: load_opt(scrape_name.as_deref())?,
-        internal_scrape: load_opt(int_scrape_name.as_deref())?,
-        ws_broken: load_opt(Some("Textures/WS_Broken.dds"))?,
+        dirt: load_first(&dirt_cands)?,
+        tire_dirt: load_first(&tire_dirt_cands)?,
+        scrape: load_first(&scrape_cands)?,
+        internal_scrape: load_first(&int_scrape_cands)?,
+        ws_broken: load_first(&["Textures/WS_Broken.dds".to_string()])?,
     })
 }
 
@@ -2399,5 +2402,22 @@ mod tests {
             has_matte_interior_cabin,
             "XSARA matte cockpit cabin trim must remain shininess 14.0"
         );
+
+        // R-5: Favorit_shaders.ini lists non-existent `[Favorit_internal_scrape.dds]` before
+        // existing `[Favorit_internal_car_scrape.dds]`; candidate resolution must resolve the second!
+        let favorit = "Cars/Favorit/Favorit.sgc";
+        if root.join(favorit).is_file() {
+            let mut fav_scene = SceneData::new();
+            let mut fopts = CarLoadOptions::new(favorit);
+            fopts.dynamic_car = true;
+            load_car_into_scene(&root, &fopts, &mut fav_scene).expect("load Favorit");
+            assert!(
+                fav_scene.draws.iter().any(|d| {
+                    d.car_view_scope == CarViewScope::InteriorOnly
+                        && (d.car_wear_flags & CAR_WEAR_FLAG_SCRAPE) != 0
+                }),
+                "R-5: Favorit interior scrape texture must resolve Favorit_internal_car_scrape.dds"
+            );
+        }
     }
 }
