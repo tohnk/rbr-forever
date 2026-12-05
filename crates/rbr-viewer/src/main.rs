@@ -3034,7 +3034,11 @@ fn build_replay_hud_state_localized(
         },
         warnings: HudWarnings::default(),
         virtual_mirror_active: resolve_rearview_mirror_flags(
-            rig.cam_mode,
+            if rig.director_active {
+                DriveCameraMode::FreeFly
+            } else {
+                rig.cam_mode
+            },
             rig.virtual_mirror_enabled && !rig.clean_video && hud_config.show_virtual_mirror,
         )
         .1,
@@ -3102,7 +3106,11 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
         },
         warnings: HudWarnings::default(),
         virtual_mirror_active: resolve_rearview_mirror_flags(
-            rig.cam_mode,
+            if rig.director_active {
+                DriveCameraMode::FreeFly
+            } else {
+                rig.cam_mode
+            },
             rig.virtual_mirror_enabled,
         )
         .1,
@@ -3159,13 +3167,21 @@ fn format_replay_window_title<A>(rrig: &ReplayRig<A>, pose: Option<&ReplayPose>)
             f.speed_kmh,
             gear_label,
             f.engine_rpm,
-            rrig.cam_mode.label(),
+            if rrig.director_active {
+                "DIRECTOR"
+            } else {
+                rrig.cam_mode.label()
+            },
         )
     } else {
         format!(
             "RBR Native | REPLAY: {} | EMPTY REPLAY (0 FRAMES) | [{}]",
             rrig.stage_name,
-            rrig.cam_mode.label(),
+            if rrig.director_active {
+                "DIRECTOR"
+            } else {
+                rrig.cam_mode.label()
+            },
         )
     }
 }
@@ -3413,7 +3429,7 @@ fn sync_renderer_to_replay_pose_localized(
     renderer.update_windscreen(
         dt_precip,
         WindscreenOverlayInput {
-            visible: rrig.cam_mode.has_windscreen(),
+            visible: !rrig.director_active && rrig.cam_mode.has_windscreen(),
             precip_intensity: rrig.weather_preset.precipitation_intensity,
             is_snow: rrig.weather_preset.kind.is_snow(),
             speed_mps: car_vel_render.length(),
@@ -9329,6 +9345,10 @@ impl ViewerApp {
             if let Some(telem) = rig.telemetry.as_mut() {
                 telem.reset();
             }
+            if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                rec.reset_motion_baseline();
+                rec.record_beacon("CFH", rig.session.total_time_s(), false);
+            }
             rig.tv_cam.reset();
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.break_skid_anchors();
@@ -9574,7 +9594,13 @@ impl ViewerApp {
             rig.practice_rewind.push_immediate(cp.snapshot.clone());
             rig.telemetry_history.clear();
             if let Some(rec) = rig.telemetry_recorder.as_mut() {
-                rec.truncate_after(rig.session.total_time_s());
+                if rec.is_flushed() {
+                    // Recalling a checkpoint from a practice-tainted `Finished` run re-arms the
+                    // recorder instead of silently dropping all subsequent telemetry samples.
+                    rec.reset_for_new_run();
+                } else {
+                    rec.truncate_after(rig.session.total_time_s());
+                }
             }
             rig.refresh_telemetry_hud_snapshot();
             cp.snapshot.school
@@ -9592,8 +9618,9 @@ impl ViewerApp {
         if self.menu.open || self.pacenote_editor.is_some() || self.replay_rig.is_some() {
             return false;
         }
-        self.flush_active_telemetry_recorder("SectorJump");
-        let jumped = {
+        // Validate FreeFly/phase/sector availability BEFORE flushing telemetry so a rejected jump
+        // (e.g. short Rally School/SSS stage without Split 1/2) never latches `rec.flushed = true`.
+        let jumped_pose = {
             let Some(rig) = self.rig.as_mut() else {
                 return false;
             };
@@ -9604,7 +9631,7 @@ impl ViewerApp {
                 return false;
             }
             let start_pose = rig.sim.spawn_pose_phys();
-            let Some((pos, fwd, _dist_m)) = rig.session.jump_to_sector(sector, start_pose) else {
+            let Some(pose) = rig.session.jump_to_sector(sector, start_pose) else {
                 rig.session.show_notice(
                     "SECTOR JUMP UNAVAILABLE",
                     "STAGE TOO SHORT FOR SPLIT SECTOR",
@@ -9612,6 +9639,11 @@ impl ViewerApp {
                 );
                 return false;
             };
+            pose
+        };
+        self.flush_active_telemetry_recorder("SectorJump");
+        if let Some(rig) = self.rig.as_mut() {
+            let (pos, fwd, _dist_m) = jumped_pose;
             rig.sim.reset_to_pose(&rig.stage_collision, pos, fwd, true);
             rig.pb_submitted = false;
             rig.recorder.reset();
@@ -9626,10 +9658,6 @@ impl ViewerApp {
                 rec.reset_for_new_run();
             }
             rig.refresh_telemetry_hud_snapshot();
-            true
-        };
-        if !jumped {
-            return false;
         }
         self.stage_results_dismissed = false;
         self.menu.clear_finish_outcome();
@@ -25384,21 +25412,137 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         cli.saves_dir = tmp_dir.clone();
         let mut app = make_headless_viewer_app(&root, tmp_dir.clone(), cli, None, None);
 
-        // V-8: Stage restart (`trigger_full_restart`) must NOT inject a bogus `"CFH"` beacon at t=0.
+        // V-8, V-13, V-15: Arm live telemetry recorder (`record_tsv = true`) so assertions NEVER
+        // silently skip:
+        // 1. `trigger_call_for_help` records a `"CFH"` beacon + resets motion baseline;
+        // 2. Rejected `trigger_sector_jump(Split2)` on short Rally School stage does NOT flush/kill recording;
+        // 3. `trigger_full_restart` clears beacons without injecting a bogus `"CFH"` beacon;
+        // 4. `trigger_recall_checkpoint` after a practice-tainted finish re-arms `telemetry_recorder`!
         app.menu.open = true;
+        app.menu.telemetry_config.record_tsv = true;
         app.menu.active_tab = rbr_render::MenuTab::School;
         app.menu.selected_lesson = 5;
         app.menu.ghost_enabled = false;
         app.menu.countdown_enabled = false;
         let cmd_drive = app.menu.handle_key(KeyCode::Enter, false);
         app.execute_menu_command_headless(cmd_drive);
+        assert!(
+            app.rig
+                .as_ref()
+                .and_then(|r| r.telemetry_recorder.as_ref())
+                .is_some(),
+            "telemetry_recorder must be armed when record_tsv == true"
+        );
+        // Step one stopped tick to enter Running and record at least one sample.
+        app.step_live_drive_frame(
+            0.05,
+            rbr_physics::CarInputs::default(),
+            crate::input::PadActions::default(),
+            false,
+        );
+        // V-13: CFH while stopped MUST record `"CFH"` beacon!
+        app.trigger_call_for_help();
+        {
+            let rec = app
+                .rig
+                .as_ref()
+                .unwrap()
+                .telemetry_recorder
+                .as_ref()
+                .unwrap();
+            assert!(
+                rec.beacons().iter().any(|b| b.name == "CFH"),
+                "V-13: trigger_call_for_help must record a CFH beacon"
+            );
+            assert!(!rec.is_flushed());
+        }
+        // V-15a: Rejected sector jump (e.g. FreeFly or missing split sector) must NOT flush
+        // telemetry_recorder!
+        app.rig.as_mut().unwrap().cam_mode = DriveCameraMode::FreeFly;
+        assert!(
+            !app.trigger_sector_jump(rbr_gameplay::PracticeSector::Start),
+            "V-15: sector jump in FreeFly must be rejected"
+        );
+        assert!(
+            !app.rig
+                .as_ref()
+                .unwrap()
+                .telemetry_recorder
+                .as_ref()
+                .unwrap()
+                .is_flushed(),
+            "V-15: rejected FreeFly trigger_sector_jump must not prematurely flush telemetry_recorder"
+        );
+        app.rig.as_mut().unwrap().cam_mode = DriveCameraMode::Chase;
+        let jumped_split2 = app.trigger_sector_jump(rbr_gameplay::PracticeSector::Split2);
+        if !jumped_split2 {
+            let rec = app
+                .rig
+                .as_ref()
+                .unwrap()
+                .telemetry_recorder
+                .as_ref()
+                .unwrap();
+            assert!(
+                !rec.is_flushed(),
+                "V-15: rejected Split2 trigger_sector_jump must not prematurely flush telemetry_recorder"
+            );
+        }
+        // V-8: Full restart MUST NOT inject a bogus `"CFH"` beacon!
         app.trigger_full_restart();
-        if let Some(rec) = app.rig.as_ref().and_then(|r| r.telemetry_recorder.as_ref()) {
+        {
+            let rec = app
+                .rig
+                .as_ref()
+                .unwrap()
+                .telemetry_recorder
+                .as_ref()
+                .unwrap();
             assert!(
                 !rec.beacons().iter().any(|b| b.name == "CFH"),
                 "V-8: trigger_full_restart must not inject a bogus CFH beacon"
             );
+            assert!(!rec.is_flushed());
         }
+        // V-15b: Checkpoint recall from a practice-tainted `Finished` run re-arms flushed recorder!
+        assert!(app.trigger_drop_checkpoint());
+        app.step_live_drive_frame(
+            0.05,
+            rbr_physics::CarInputs::default(),
+            crate::input::PadActions::default(),
+            false,
+        );
+        app.flush_active_telemetry_recorder("Finished");
+        {
+            let rig = app.rig.as_mut().unwrap();
+            rig.session.phase = rbr_gameplay::StagePhase::Finished(rbr_gameplay::StageResult {
+                raw_time_s: 12.0,
+                penalties_s: 0.0,
+                total_time_s: 12.0,
+                split1_s: None,
+                split2_s: None,
+                false_start: false,
+                resets_count: 0,
+                impact_count: 0,
+                tyres_changed: 0,
+                max_speed_kmh: 50.0,
+                fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+                practice_tainted: true,
+                retired_reason: None,
+            });
+            assert!(rig.telemetry_recorder.as_ref().unwrap().is_flushed());
+        }
+        assert!(app.trigger_recall_checkpoint());
+        assert!(
+            !app.rig
+                .as_ref()
+                .unwrap()
+                .telemetry_recorder
+                .as_ref()
+                .unwrap()
+                .is_flushed(),
+            "V-15: recalling checkpoint after practice-tainted finish must re-arm telemetry_recorder"
+        );
 
         // V-6 & V-7: Replay Director syncs `director_focus_dist_m`, clamps manual focus to
         // `DIRECTOR_FOCUS_MAX_M` (500 m), and does NOT latch `director_pose_edited` while playing
@@ -25466,6 +25610,30 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             f_after > 450.0 && f_after <= DIRECTOR_FOCUS_MAX_M,
             "V-6: KeyL must allow manual focus up to DIRECTOR_FOCUS_MAX_M=500 m (got {f_after})"
         );
+
+        // V-16: Entering Director from Cockpit must suppress virtual_mirror_active in HUD and
+        // show `[DIRECTOR]` in the replay window title (not stale `[COCKPIT]`).
+        {
+            let rrig = app.replay_rig.as_mut().unwrap();
+            rrig.cam_mode = DriveCameraMode::Cockpit;
+            rrig.director_active = true;
+            rrig.virtual_mirror_enabled = true;
+            let pose = rrig.player.sample_at(0.5).unwrap();
+            let hud = super::build_replay_hud_state_localized(rrig, &pose, None);
+            assert!(
+                !hud.virtual_mirror_active,
+                "V-16: Replay Director must disable virtual_mirror_active even when prior cam was Cockpit"
+            );
+            let empty_hud = super::build_empty_replay_hud_state(rrig);
+            assert!(!empty_hud.virtual_mirror_active);
+            let title = super::format_replay_window_title(rrig, Some(&pose));
+            assert!(
+                title.ends_with("[DIRECTOR]"),
+                "V-16: replay window title must show [DIRECTOR] while director_active (got {title})"
+            );
+            let empty_title = super::format_replay_window_title(rrig, None);
+            assert!(empty_title.ends_with("[DIRECTOR]"));
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

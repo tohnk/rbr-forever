@@ -337,7 +337,7 @@ pub(crate) fn is_legacy_button_overridden_by_sim_rig(
     devices: &[LiveHidDevice],
     device_idx: usize,
     mapped: Option<MappedButton>,
-    raw_code: u32,
+    raw_code: Option<u32>,
 ) -> bool {
     let matches_binding = |binding: &ButtonBinding| -> bool {
         let dev_matches = match resolve_device_index(devices, &binding.device) {
@@ -349,7 +349,7 @@ pub(crate) fn is_legacy_button_overridden_by_sim_rig(
         }
         match binding.button {
             HidButtonId::Mapped(m) => mapped == Some(m),
-            HidButtonId::RawCode(c) => c == raw_code,
+            HidButtonId::RawCode(c) => raw_code == Some(c),
             HidButtonId::AxisThreshold { .. } => false,
         }
     };
@@ -1691,7 +1691,7 @@ impl InputManager {
                     &live_devices,
                     dev_idx,
                     map_gilrs_button(btn),
-                    raw_code,
+                    Some(raw_code),
                 ) {
                     continue;
                 }
@@ -1840,6 +1840,19 @@ impl InputManager {
                     }
                 }
 
+                let primary_dev_idx = live_pairs.iter().position(|(gid, _)| *gid == id);
+                let primary_btn_free = |btn: Button| -> bool {
+                    let Some(dev_idx) = primary_dev_idx else {
+                        return true;
+                    };
+                    !is_legacy_button_overridden_by_sim_rig(
+                        &self.sim_rig,
+                        &live_devices,
+                        dev_idx,
+                        map_gilrs_button(btn),
+                        gp.button_code(btn).map(|c| c.into_u32()),
+                    )
+                };
                 let has_separate_pedals = gp.button_code(Button::RightTrigger2).is_some()
                     || gp.button_code(Button::LeftTrigger2).is_some()
                     || gp.axis_code(Axis::RightZ).is_some()
@@ -1851,7 +1864,8 @@ impl InputManager {
                     lt_btn: gp.button_data(Button::LeftTrigger2).map(|d| d.value()),
                     lt_axis: gp.axis_data(Axis::LeftZ).map(|d| d.value()),
                     combined_axis: gp.axis_data(Axis::LeftStickY).map(|d| d.value()),
-                    handbrake_btn: gp.is_pressed(Button::East) || gp.is_pressed(Button::South),
+                    handbrake_btn: (gp.is_pressed(Button::East) && primary_btn_free(Button::East))
+                        || (gp.is_pressed(Button::South) && primary_btn_free(Button::South)),
                     handbrake_axis: gp.axis_data(Axis::RightStickX).map(|d| d.value()),
                     clutch_axis: gp.axis_data(Axis::RightStickY).map(|d| d.value()),
                 };
@@ -1868,7 +1882,7 @@ impl InputManager {
                     pad_handbrake = hb;
                     pad_used = true;
                 }
-                if gp.is_pressed(Button::RightThumb) {
+                if gp.is_pressed(Button::RightThumb) && primary_btn_free(Button::RightThumb) {
                     pad_ignition = true;
                     pad_used = true;
                 }
@@ -2714,14 +2728,14 @@ mod tests {
             &devices,
             0,
             Some(MappedButton::Start),
-            0x01
+            Some(0x01)
         ));
         assert!(is_legacy_button_overridden_by_sim_rig(
             &cfg,
             &devices,
             0,
             Some(MappedButton::Select),
-            0xDEAD_BEEF
+            Some(0xDEAD_BEEF)
         ));
         // Unbound West on Xbox pad MUST still allow legacy toggle_auto_shift.
         assert!(!is_legacy_button_overridden_by_sim_rig(
@@ -2729,7 +2743,7 @@ mod tests {
             &devices,
             0,
             Some(MappedButton::West),
-            0x02
+            Some(0x02)
         ));
         // North on G29 (bound to H-shifter gate 1) MUST suppress legacy cycle_cam on G29,
         // while North on Xbox pad (device 0) remains unsuppressed!
@@ -2738,14 +2752,56 @@ mod tests {
             &devices,
             1,
             Some(MappedButton::North),
-            0x03
+            Some(0x03)
         ));
         assert!(!is_legacy_button_overridden_by_sim_rig(
             &cfg,
             &devices,
             0,
             Some(MappedButton::North),
-            0x03
+            Some(0x03)
+        ));
+
+        // V-14: Polled legacy handbrake (South/East) & ignition (RightThumb) suppress when bound,
+        // and `raw_code: None` never falsely matches `RawCode(0)`.
+        cfg.joy_to_key.push(JoyToKeyBinding {
+            action: JoyAction::Wipers,
+            button: ButtonBinding {
+                device: Some(pad_key.clone()),
+                button: HidButtonId::Mapped(MappedButton::South),
+            },
+            trigger: JoyTriggerType::Instant,
+            context: JoyContext::Driving,
+        });
+        cfg.joy_to_key.push(JoyToKeyBinding {
+            action: JoyAction::Headlights,
+            button: ButtonBinding {
+                device: Some(pad_key.clone()),
+                button: HidButtonId::RawCode(0),
+            },
+            trigger: JoyTriggerType::Instant,
+            context: JoyContext::Driving,
+        });
+        assert!(is_legacy_button_overridden_by_sim_rig(
+            &cfg,
+            &devices,
+            0,
+            Some(MappedButton::South),
+            None
+        ));
+        assert!(!is_legacy_button_overridden_by_sim_rig(
+            &cfg,
+            &devices,
+            0,
+            Some(MappedButton::RightThumb),
+            None
+        ));
+        assert!(is_legacy_button_overridden_by_sim_rig(
+            &cfg,
+            &devices,
+            0,
+            Some(MappedButton::RightThumb),
+            Some(0)
         ));
     }
 }
