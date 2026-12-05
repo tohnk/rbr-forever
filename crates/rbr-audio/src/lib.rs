@@ -167,6 +167,8 @@ struct AtomicVehicleParams {
     tyre_slip: AtomicU32,
     grounded_ratio: AtomicU32,
     scrape_intensity: AtomicU32,
+    gear_grind_intensity: AtomicU32,
+    gear_grind_pitch: AtomicU32,
     water_depth: AtomicU32,
     road_wetness: AtomicU32,
     rain_intensity: AtomicU32,
@@ -214,6 +216,8 @@ impl AtomicVehicleParams {
             tyre_slip: AtomicU32::new(init.tyre_slip.to_bits()),
             grounded_ratio: AtomicU32::new(init.grounded_ratio.to_bits()),
             scrape_intensity: AtomicU32::new(init.scrape_intensity.to_bits()),
+            gear_grind_intensity: AtomicU32::new(init.gear_grind_intensity.to_bits()),
+            gear_grind_pitch: AtomicU32::new(init.gear_grind_pitch.to_bits()),
             water_depth: AtomicU32::new(init.water_depth.to_bits()),
             road_wetness: AtomicU32::new(init.road_wetness.to_bits()),
             rain_intensity: AtomicU32::new(init.rain_intensity.to_bits()),
@@ -278,6 +282,18 @@ impl AtomicVehicleParams {
         );
         self.scrape_intensity.store(
             sanitize_f32(p.scrape_intensity, 0.0).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.gear_grind_intensity.store(
+            sanitize_f32(p.gear_grind_intensity, 0.0)
+                .clamp(0.0, 1.0)
+                .to_bits(),
+            Ordering::Relaxed,
+        );
+        self.gear_grind_pitch.store(
+            sanitize_f32(p.gear_grind_pitch, 1.0)
+                .clamp(0.0, 2.0)
+                .to_bits(),
             Ordering::Relaxed,
         );
         self.water_depth
@@ -421,6 +437,10 @@ impl AtomicVehicleParams {
                 tyre_slip: f32::from_bits(self.tyre_slip.load(Ordering::Relaxed)),
                 grounded_ratio: f32::from_bits(self.grounded_ratio.load(Ordering::Relaxed)),
                 scrape_intensity: f32::from_bits(self.scrape_intensity.load(Ordering::Relaxed)),
+                gear_grind_intensity: f32::from_bits(
+                    self.gear_grind_intensity.load(Ordering::Relaxed),
+                ),
+                gear_grind_pitch: f32::from_bits(self.gear_grind_pitch.load(Ordering::Relaxed)),
                 water_depth: f32::from_bits(self.water_depth.load(Ordering::Relaxed)),
                 road_wetness: f32::from_bits(self.road_wetness.load(Ordering::Relaxed)),
                 rain_intensity: f32::from_bits(self.rain_intensity.load(Ordering::Relaxed)),
@@ -1025,6 +1045,8 @@ pub struct AudioEngine {
     heli_level: f32,
     heli_use_cockpit_clip: bool,
     service_ambience_level: f32,
+    gear_grind_volume: f32,
+    crunch_pulse_frames: u8,
     speech_locale: &'static str,
     music_mode: MusicMode,
     vehicle_paused: bool,
@@ -1171,6 +1193,8 @@ impl AudioEngine {
             heli_level: 0.0,
             heli_use_cockpit_clip: false,
             service_ambience_level: 0.0,
+            gear_grind_volume: 0.85,
+            crunch_pulse_frames: 0,
             speech_locale,
             music_mode: MusicMode::Off,
             vehicle_paused: false,
@@ -1248,6 +1272,11 @@ impl AudioEngine {
         {
             guard.reclaim_retired();
         }
+    }
+
+    /// Updates live gear-grinding audio gain (`0.0..=1.0`, `[HSHIFTER] grind_volume`).
+    pub fn set_gear_grind_volume(&mut self, volume: f32) {
+        self.gear_grind_volume = sanitize_f32(volume, 0.85).clamp(0.0, 1.0);
     }
 
     /// Updates dynamic weather/stage environment intensities (`rain_intensity`, `wind_ambient`,
@@ -1741,6 +1770,28 @@ impl AudioEngine {
             0.0
         };
 
+        let (gear_grind_intensity, gear_grind_pitch) = if self.muted || self.gear_grind_volume <= 1e-4 {
+            self.crunch_pulse_frames = 0;
+            (0.0, 1.0)
+        } else if vehicle.gear_grinding && vehicle.gear_grind_intensity > 1e-4 {
+            self.crunch_pulse_frames = 0;
+            (
+                (sanitize_f32(vehicle.gear_grind_intensity, 0.0) * self.gear_grind_volume)
+                    .clamp(0.0, 1.0),
+                sanitize_f32(vehicle.gear_grind_pitch, 1.0).clamp(0.5, 2.0),
+            )
+        } else if vehicle.last_shift_crunched {
+            // Brief 10-frame (~160 ms) metallic crunch pulse for Normal-mode missed shifts / Reverse slam.
+            self.crunch_pulse_frames = 10;
+            (0.75 * self.gear_grind_volume, 1.05)
+        } else if self.crunch_pulse_frames > 0 {
+            self.crunch_pulse_frames -= 1;
+            let frac = f32::from(self.crunch_pulse_frames) / 10.0;
+            (0.75 * frac * self.gear_grind_volume, 0.95)
+        } else {
+            (0.0, 1.0)
+        };
+
         let cur_gen = self.mailbox.current_generation();
         self.shared_params.store_with_gen(
             AudioVehicleParams {
@@ -1756,6 +1807,8 @@ impl AudioEngine {
                 tyre_slip,
                 grounded_ratio,
                 scrape_intensity,
+                gear_grind_intensity,
+                gear_grind_pitch,
                 water_depth,
                 road_wetness: sanitize_f32(vehicle.road_wetness, 0.0).clamp(0.0, 1.0),
                 rain_intensity: self.rain_intensity,
@@ -1831,6 +1884,8 @@ impl AudioEngine {
                 tyre_slip: 0.0,
                 grounded_ratio,
                 scrape_intensity: 0.0,
+                gear_grind_intensity: 0.0,
+                gear_grind_pitch: 1.0,
                 water_depth: 0.0,
                 road_wetness: 0.0,
                 rain_intensity: self.rain_intensity,
@@ -2091,6 +2146,7 @@ impl AudioEngine {
         self.tv_cam_active = false;
         self.heli_level = 0.0;
         self.heli_use_cockpit_clip = false;
+        self.crunch_pulse_frames = 0;
         self.mailbox
             .request_stage_reset_with_gear(gear_idx, &self.shared_params);
     }
@@ -2111,6 +2167,7 @@ impl AudioEngine {
         self.tv_cam_active = false;
         self.heli_level = 0.0;
         self.heli_use_cockpit_clip = false;
+        self.crunch_pulse_frames = 0;
         self.mailbox
             .request_stage_reset_with_gear(vehicle.gear_idx as i32, &self.shared_params);
     }
@@ -2458,6 +2515,32 @@ fn load_localized_speech_clips(
     (damage_speech, incident_chopper)
 }
 
+/// Deterministic fallback metallic gear-tooth grinding loop (`44_100 Hz`, `0.5 s`) used only
+/// when `Plugins/RBRControls/Shifter_Error.wav(.sample)` is absent.
+fn synth_gear_grind_loop() -> AudioClip {
+    let sr = 44_100u32;
+    let n = (sr / 2) as usize;
+    let mut samples = Vec::with_capacity(n);
+    let mut rng: u32 = 0x5EED_6EA2;
+    for i in 0..n {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        let noise = ((rng & 0xFFFF) as f32 / 32_768.0) - 1.0;
+        let t = i as f32 / sr as f32;
+        // Modulated gear-tooth chatter around 190 Hz + metallic harmonics at 820 / 1680 Hz.
+        let chatter = 0.5 + 0.5 * (t * 190.0 * std::f32::consts::TAU).sin();
+        let metal = 0.45 * (t * 820.0 * std::f32::consts::TAU).sin()
+            + 0.30 * (t * 1680.0 * std::f32::consts::TAU).sin()
+            + 0.25 * noise;
+        samples.push((metal * chatter * 0.55).clamp(-0.95, 0.95));
+    }
+    AudioClip {
+        sample_rate: sr,
+        samples,
+    }
+}
+
 fn load_ambient_clips(
     game_root: &Path,
     dat: Option<(&[u8], &DatArchive)>,
@@ -2481,6 +2564,9 @@ fn load_ambient_clips(
         .or_else(|| water_normal.clone());
     let wall_scrape = load_clip_opt(&game_root.join("Audio/Impact/Addon/skrynkel.wav"))
         .or_else(|| load_dat_clip(dat, "impact/addon/skrynkel.wav"));
+    let gear_grind = load_clip_opt(&game_root.join("Plugins/RBRControls/Shifter_Error.wav"))
+        .or_else(|| load_clip_opt(&game_root.join("Plugins/RBRControls/Shifter_Error.wav.sample")))
+        .or_else(|| Some(Arc::new(synth_gear_grind_loop())));
     let rumble = load_clip_opt(&game_root.join("Audio/Cars/Effects/Rumble.wav"))
         .or_else(|| load_dat_clip(dat, "cars/effects/rumble.wav"));
     let wind = ambient_ini
@@ -2618,6 +2704,7 @@ fn load_ambient_clips(
             water_normal,
             water_skid,
             wall_scrape,
+            gear_grind,
             wind,
             crowd,
             gravel_pings,

@@ -1486,3 +1486,91 @@ fn rt_zero_alloc_fmod_convolution_reverb_exterior_and_dual_ir_banks() {
         }
     }
 }
+
+#[test]
+fn rt_zero_alloc_gear_grinding_audio_audibility_decay_pause_and_reset() {
+    use rbr_audio::AmbientAudioClips;
+
+    let grind_clip = Arc::new(AudioClip {
+        sample_rate: 44_100,
+        samples: (0..4410)
+            .map(|i| 0.5 * ((i as f32 / 44_100.0) * 640.0 * std::f32::consts::TAU).sin())
+            .collect(),
+    });
+    let rms = |buf: &[f32]| -> f32 {
+        let s: f64 = buf.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        (s / buf.len().max(1) as f64).sqrt() as f32
+    };
+
+    for &sr in &[44_100.0f32, 48_000.0, 96_000.0] {
+        let eng = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+        let mut mixer = MixerState::new(sr, eng, [None, None, None], [None, None, None])
+            .with_ambient_clips(AmbientAudioClips {
+                gear_grind: Some(Arc::clone(&grind_clip)),
+                ..AmbientAudioClips::default()
+            });
+        mixer.prepare(sr);
+
+        let mut buf_f32 = vec![0.0f32; 512 * 2];
+        let mut buf_i16 = vec![0i16; 512 * 2];
+        let mut buf_u16 = vec![rbr_audio::U16_SILENCE; 512 * 2];
+
+        let mut active_rms = 0.0f32;
+        let mut decayed_rms = 0.0f32;
+        let mut reset_rms = 0.0f32;
+
+        let counts = measure_allocs(|| {
+            // Silent engine + active gear grinding at pitch 0.65 -> 1.85.
+            mixer.set_params(AudioVehicleParams {
+                engine_rpm: 0.0,
+                gear_grind_intensity: 0.9,
+                gear_grind_pitch: 1.35,
+                ..AudioVehicleParams::default()
+            });
+            for _ in 0..8 {
+                mixer.mix_interleaved(&mut buf_f32, 2);
+            }
+            active_rms = rms(&buf_f32);
+            mixer.params.gear_grind_pitch = 1.85;
+            mix_into_i16_zero_alloc(&mut mixer, &mut buf_i16, 2);
+            mix_into_u16_zero_alloc(&mut mixer, &mut buf_u16, 2);
+
+            // Pause silences grinding cleanly.
+            mixer.params.vehicle_paused = true;
+            for _ in 0..12 {
+                mixer.mix_interleaved(&mut buf_f32, 2);
+            }
+            mixer.params.vehicle_paused = false;
+
+            // Release grinding -> decays smoothly over 150 ms.
+            mixer.params.gear_grind_intensity = 0.0;
+            let decay_blocks = ((sr * 0.9) / 512.0).ceil() as usize;
+            for _ in 0..decay_blocks {
+                mixer.mix_interleaved(&mut buf_f32, 2);
+            }
+            decayed_rms = rms(&buf_f32);
+
+            // Re-trigger then reset_stage_state_with_gear -> instant silence!
+            mixer.params.gear_grind_intensity = 0.9;
+            mixer.mix_interleaved(&mut buf_f32, 2);
+            mixer.params.gear_grind_intensity = 0.0;
+            mixer.reset_stage_state_with_gear(1);
+            mixer.mix_interleaved(&mut buf_f32, 2);
+            reset_rms = rms(&buf_f32);
+        });
+        assert_zero_rt_allocs(&format!("gear grinding RT path @ {sr} Hz"), counts);
+        assert!(
+            active_rms > 0.05,
+            "gear grinding must be audible @ {sr} Hz: rms={active_rms}"
+        );
+        assert!(
+            decayed_rms < 0.01,
+            "gear grinding must decay after release @ {sr} Hz: rms={decayed_rms}"
+        );
+        assert!(
+            reset_rms < 1e-4,
+            "stage reset must silence gear grinding immediately @ {sr} Hz: rms={reset_rms}"
+        );
+        mixer.reclaim_retired();
+    }
+}

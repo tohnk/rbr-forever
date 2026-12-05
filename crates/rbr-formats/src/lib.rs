@@ -34,6 +34,7 @@ pub mod setup;
 pub mod sga;
 pub mod sgc;
 pub mod sgs;
+pub mod sim_rig;
 pub mod trk;
 pub mod vfs;
 pub mod xfile;

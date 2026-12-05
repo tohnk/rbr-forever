@@ -100,6 +100,10 @@ pub struct AudioVehicleParams {
     pub grounded_ratio: f32,
     /// Continuous chassis wall-scrape intensity (`0.0..=1.0`, drives `Impact/Addon/skrynkel.wav`).
     pub scrape_intensity: f32,
+    /// Gearbox missed-shift grinding intensity (`0.0..=1.0`, `RBRControls.dll!0x1000f410`).
+    pub gear_grind_intensity: f32,
+    /// Gearbox missed-shift grinding pitch multiplier (`0.5..=2.0`, default `1.0`).
+    pub gear_grind_pitch: f32,
     /// Water wading immersion depth (`0.0..=1.0`, drives `Surfaces/Normal/water.wav` & `skidwater.wav`).
     pub water_depth: f32,
     /// Dynamic weather road surface wetness (`0.0..=1.0`, feeds `TIRE::SURFACES SkidWater` `RBR!0x004d69a0`).
@@ -174,6 +178,8 @@ impl Default for AudioVehicleParams {
             tyre_slip: 0.0,
             grounded_ratio: 1.0,
             scrape_intensity: 0.0,
+            gear_grind_intensity: 0.0,
+            gear_grind_pitch: 1.0,
             water_depth: 0.0,
             road_wetness: 0.0,
             rain_intensity: 0.0,
@@ -214,6 +220,8 @@ pub struct AmbientAudioClips {
     pub water_normal: Option<Arc<AudioClip>>,
     pub water_skid: Option<Arc<AudioClip>>,
     pub wall_scrape: Option<Arc<AudioClip>>,
+    /// Continuous gear-grinding loop (`Plugins/RBRControls/Shifter_Error.wav(.sample)` or synth fallback).
+    pub gear_grind: Option<Arc<AudioClip>>,
     pub wind: Option<Arc<AudioClip>>,
     pub crowd: Option<Arc<AudioClip>>,
     pub gravel_pings: Vec<Arc<AudioClip>>,
@@ -738,6 +746,7 @@ pub struct MixerState {
     water_normal: Option<LoopingVoice>,
     water_skid: Option<LoopingVoice>,
     wall_scrape: Option<LoopingVoice>,
+    gear_grind: Option<LoopingVoice>,
     ambient_wind: Option<LoopingVoice>,
     ambient_crowd: Option<LoopingVoice>,
     heli_interior: Option<LoopingVoice>,
@@ -792,6 +801,8 @@ pub struct MixerState {
     smooth_source_pan: f32,
     smooth_water_gain: f32,
     smooth_scrape_gain: f32,
+    smooth_grind_gain: f32,
+    smooth_grind_pitch: f32,
     smooth_wind_gain: f32,
     smooth_crowd_gain: f32,
     smooth_heli_gain: f32,
@@ -833,6 +844,7 @@ impl MixerState {
             water_normal: None,
             water_skid: None,
             wall_scrape: None,
+            gear_grind: None,
             ambient_wind: None,
             ambient_crowd: None,
             heli_interior: None,
@@ -879,6 +891,8 @@ impl MixerState {
             smooth_source_pan: 0.0,
             smooth_water_gain: 0.0,
             smooth_scrape_gain: 0.0,
+            smooth_grind_gain: 0.0,
+            smooth_grind_pitch: 1.0,
             smooth_wind_gain: 0.0,
             smooth_crowd_gain: 0.0,
             smooth_heli_gain: 0.0,
@@ -939,6 +953,7 @@ impl MixerState {
         self.water_normal = clips.water_normal.and_then(LoopingVoice::new);
         self.water_skid = clips.water_skid.and_then(LoopingVoice::new);
         self.wall_scrape = clips.wall_scrape.and_then(LoopingVoice::new);
+        self.gear_grind = clips.gear_grind.and_then(LoopingVoice::new);
         self.ambient_wind = clips.wind.and_then(LoopingVoice::new);
         self.ambient_crowd = clips.crowd.and_then(LoopingVoice::new);
         self.heli_interior = clips
@@ -1330,6 +1345,9 @@ impl MixerState {
         if let Some(v) = &mut self.wall_scrape {
             v.reset();
         }
+        if let Some(v) = &mut self.gear_grind {
+            v.reset();
+        }
         if let Some(v) = &mut self.ambient_wind {
             v.reset();
         }
@@ -1355,6 +1373,8 @@ impl MixerState {
         self.smooth_source_pan = 0.0;
         self.smooth_water_gain = 0.0;
         self.smooth_scrape_gain = 0.0;
+        self.smooth_grind_gain = 0.0;
+        self.smooth_grind_pitch = 1.0;
         self.smooth_wind_gain = 0.0;
         self.smooth_crowd_gain = 0.0;
         self.smooth_heli_gain = 0.0;
@@ -1412,6 +1432,18 @@ impl MixerState {
             ((p.water_depth * 0.90).max(p.road_wetness * 0.55) * (p.speed_mps / 14.0).clamp(0.0, 1.0))
                 .clamp(0.0, 0.85);
         let target_scrape = p.scrape_intensity * 0.55 * amp.impacts;
+        let target_grind = if p.vehicle_paused {
+            0.0
+        } else {
+            sanitize_f32(p.gear_grind_intensity, 0.0).clamp(0.0, 1.0) * 0.65
+        };
+        let target_grind_pitch = {
+            let gp = sanitize_f32(p.gear_grind_pitch, 1.0);
+            if gp > 0.1 { gp.clamp(0.5, 2.0) } else { 1.0 }
+        };
+        // Exact `RBRControls.dll!0x1000f65f`: fast ~10 ms attack, 150 ms release decay.
+        let alpha_grind_att = (1.0 - (-1.0 / (0.010 * f64::from(sr))).exp()) as f32;
+        let alpha_grind_rel = (1.0 - (-1.0 / (0.150 * f64::from(sr))).exp()) as f32;
         let target_wind = if fmod_owns_wind {
             0.0
         } else {
@@ -1501,6 +1533,17 @@ impl MixerState {
                 smooth_finite(self.smooth_water_gain, target_water, alpha_fast, 0.0);
             self.smooth_scrape_gain =
                 smooth_finite(self.smooth_scrape_gain, target_scrape, alpha_fast, 0.0);
+            let grind_alpha = if target_grind > self.smooth_grind_gain {
+                alpha_grind_att
+            } else {
+                alpha_grind_rel
+            };
+            self.smooth_grind_gain =
+                smooth_finite(self.smooth_grind_gain, target_grind, grind_alpha, 0.0);
+            if target_grind > 1e-4 {
+                self.smooth_grind_pitch =
+                    smooth_finite(self.smooth_grind_pitch, target_grind_pitch, alpha_fast, 1.0);
+            }
             self.smooth_wind_gain =
                 smooth_finite(self.smooth_wind_gain, target_wind, alpha_fast, 0.0);
             self.smooth_crowd_gain =
@@ -1615,6 +1658,12 @@ impl MixerState {
                 {
                     let sp = 0.8 + (p.speed_mps / 30.0).clamp(0.0, 0.5);
                     env_mono += v.next_sample(sr, sp) * self.smooth_scrape_gain;
+                }
+                if self.smooth_grind_gain > 1e-4
+                    && let Some(v) = &mut self.gear_grind
+                {
+                    let gp = self.smooth_grind_pitch.clamp(0.5, 2.0);
+                    env_mono += v.next_sample(sr, gp) * self.smooth_grind_gain;
                 }
                 if self.smooth_wind_gain > 1e-4
                     && let Some(v) = &mut self.ambient_wind
