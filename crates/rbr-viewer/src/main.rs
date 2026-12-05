@@ -90,7 +90,8 @@ use rbr_render::{
     HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, HudPracticeBadge, HudState,
     HudWarnings, LoadingOverlayState, MenuHit, MenuTab, MenuTone, PaceNoteEditorHit,
     PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay, PostStageResultsOverlay,
-    REPLAY_SPEED_STEPS, RenderError, Renderer, RendererConfig, ReplayCameraPill,
+    REPLAY_SPEED_STEPS, RbrHudOverlayPack, RbrHudPhase, RbrHudTelemetrySnapshot, RenderError,
+    Renderer, RendererConfig, ReplayCameraPill,
     ReplayKeyframeMarker, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
     ReplayTheaterOverlay, SceneData, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
     StageLoadOptions, StageWear, StartClockDisplayState, TELEMETRY_GRAPH_CAPACITY,
@@ -192,6 +193,7 @@ struct CliArgs {
     msaa_samples: u32,
     bloom_enabled: bool,
     force_birdstrike: bool,
+    no_rbrhud_gauges: bool,
     screenshot: Option<PathBuf>,
 }
 
@@ -237,6 +239,7 @@ impl CliArgs {
             msaa_samples: 4,
             bloom_enabled: true,
             force_birdstrike: false,
+            no_rbrhud_gauges: false,
             screenshot: None,
         }
     }
@@ -321,6 +324,7 @@ where
     let mut msaa_samples = 4u32;
     let mut bloom_enabled = true;
     let mut force_birdstrike = false;
+    let mut no_rbrhud_gauges = false;
     let mut screenshot = None;
 
     while let Some(flag) = args.next() {
@@ -468,6 +472,7 @@ where
             }
             "--no-bloom" => bloom_enabled = false,
             "--force-birdstrike" => force_birdstrike = true,
+            "--no-rbrhud-gauges" => no_rbrhud_gauges = true,
             "--screenshot" | "--out" => {
                 screenshot = Some(PathBuf::from(
                     args.next().ok_or("--screenshot requires a path")?,
@@ -528,6 +533,7 @@ where
         msaa_samples,
         bloom_enabled,
         force_birdstrike,
+        no_rbrhud_gauges,
         screenshot,
     };
     validate_cli_args(&cli)?;
@@ -2447,6 +2453,10 @@ fn build_replay_scene_from_recording_prepared(
     let mut car_opts = CarLoadOptions::new(&rec.header.car_path);
     car_opts.tyre = chosen_tyre;
     car_opts.dynamic_car = true;
+    car_opts.weather_overcast = scene.atmosphere.overcast_factor > 0.35;
+    car_opts.weather_wet =
+        effective_condition.eq_ignore_ascii_case("wet") || scene.atmosphere.wetness > 0.35;
+    car_opts.enable_rbrhud_gauges = !cli.no_rbrhud_gauges;
     load_car_into_scene_with_cache(
         &cli.game_root,
         &car_opts,
@@ -3551,6 +3561,228 @@ fn sync_renderer_to_sim_localized(
     )));
 }
 
+fn build_rbrhud_telemetry_live(
+    rig: &DrivingRig,
+    menu: Option<&LauncherMenu>,
+) -> (RbrHudTelemetrySnapshot, RbrHudPhase) {
+    let st = &rig.sim.state;
+    let sess = &rig.session;
+    let stage_len = sess.stage_length_m().max(1.0);
+    let dist_driven = (stage_len - sess.distance_to_finish_m()).clamp(0.0, stage_len);
+    let cp1 = stage_len / 3.0;
+    let cp2 = (stage_len * 2.0) / 3.0;
+    let cp_reached = u32::from(sess.split1_s.is_some())
+        + u32::from(sess.split2_s.is_some())
+        + u32::from(matches!(
+            sess.phase,
+            StagePhase::StopControl { .. } | StagePhase::Finished(_)
+        ));
+    let (phase, countdown_s, countdown_ended, finish_passed) = match sess.phase {
+        StagePhase::Countdown { remaining_s } => (RbrHudPhase::PreRace, remaining_s, false, false),
+        StagePhase::Running => (RbrHudPhase::InRace, 0.0, true, false),
+        StagePhase::StopControl { .. } | StagePhase::Finished(_) => {
+            (RbrHudPhase::PostRace, 0.0, true, true)
+        }
+    };
+    let max_gear_idx = rig.sim.config.drive.gear_ratios.len().saturating_sub(1);
+    let is_top_gear = max_gear_idx >= 2 && st.gear_idx >= max_gear_idx;
+    let upshift_rpm = if is_top_gear {
+        0.0
+    } else {
+        rig.sim
+            .config
+            .engine
+            .upshift_rpm
+            .get(st.gear_idx)
+            .copied()
+            .filter(|&r| r > 2000.0)
+            .unwrap_or(0.0)
+    };
+    let coolant_c = (st.engine_coolant_temp_k - 273.15).clamp(40.0, 150.0);
+    let oil_health = st
+        .damage
+        .engine_health
+        .min(st.damage.oil_level)
+        .min(1.0 - st.damage.oil_sump_damage)
+        .clamp(0.0, 1.0);
+    let dmg_lvl = RbrHudTelemetrySnapshot::damage_level_from_01;
+    let tyre_health_avg = std::array::from_fn(|i| {
+        if st.wheels[i].puncture_state != TyrePunctureState::Intact {
+            0.0
+        } else {
+            let avg_wear: f32 = st.wheels[i].tyre_sector_wear.iter().sum::<f32>() / 8.0;
+            (1.0 - avg_wear).clamp(0.0, 1.0)
+        }
+    });
+    let damage_wheels = std::array::from_fn(|i| {
+        if st.wheels[i].puncture_state != TyrePunctureState::Intact {
+            5
+        } else {
+            dmg_lvl(st.damage.wheel_axial_damage[i].max(st.damage.hub_damage[i].abs()))
+        }
+    });
+    let damage_susp = std::array::from_fn(|i| {
+        let s = st.damage.damper_fade[i]
+            .max(st.damage.top_mount_damage[i])
+            .max(st.damage.top_mount_damage_side[i]);
+        dmg_lvl(s)
+    });
+    let car_name = Path::new(&rig.car_sgc)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Car")
+        .to_string();
+    let driver_name = if !rig.launching_profile_name.is_empty() {
+        rig.launching_profile_name.clone()
+    } else {
+        menu.and_then(|m| m.active_profile())
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Driver".to_string())
+    };
+    let (delta_loaded, delta_time_s, delta_target_time_s) = if let Some(ghost) = &rig.ghost {
+        let dur = ghost.duration_s();
+        let target_t = (dist_driven / stage_len).clamp(0.0, 1.0) * dur;
+        (true, sess.race_time_s - target_t, dur)
+    } else {
+        (false, 0.0, 0.0)
+    };
+
+    let snap = RbrHudTelemetrySnapshot {
+        speed_kph: st.speed_kmh,
+        rpm: st.engine_rpm,
+        rpm_limit: rig.sim.config.engine.rpm_limit.max(3000.0),
+        gear_rbrhud: st.gear_idx.min(10) as u8,
+        gear_upshift_rpm: upshift_rpm,
+        coolant_temp_c: coolant_c,
+        oil_temp_c: (coolant_c + 6.0).clamp(45.0, 165.0),
+        oil_pressure_bar: (0.4 + 4.2 * oil_health * (st.engine_rpm / 4000.0).clamp(0.25, 1.15))
+            .clamp(0.0, 6.0),
+        battery_level_01: if st.hydrolocked {
+            0.0
+        } else {
+            st.damage.engine_health.min(st.damage.starter_health).clamp(0.0, 1.0)
+        },
+        turbo_pressure_bar: (1.0 + st.turbo_spool.clamp(0.0, 1.0) * 1.4),
+        fuel_liters: 40.0,
+        engine_off: st.stalled || st.hydrolocked || !st.damage.is_engine_alive(),
+        handbrake_on: rig.last_inputs.handbrake > 0.15,
+        wheel_lock: st.wheels.iter().any(|w| w.angular_velocity.abs() < 0.5) && st.speed_kmh > 12.0,
+        headlights_on: st.headlights_on,
+        wipers_on: st.wiper_active,
+        throttle: rig.last_inputs.throttle,
+        brake: rig.last_inputs.brake,
+        clutch: rig.last_inputs.clutch,
+        handbrake: rig.last_inputs.handbrake,
+        steering: rig.last_inputs.steer,
+        steering_deg: -st.steer_wheel_angle_rad.to_degrees(),
+        tyre_health_avg,
+        race_time_s: sess.total_time_s(),
+        countdown_timer_s: countdown_s,
+        countdown_ended,
+        finish_line_passed: finish_passed,
+        stage_length_m: stage_len,
+        distance_driven_m: dist_driven,
+        checkpoint_positions_m: [cp1, cp2, stage_len],
+        checkpoint_reached_num: cp_reached,
+        checkpoint_passed_timer_s: 0.0,
+        delta_times_loaded: delta_loaded,
+        delta_time_s,
+        delta_gain_s: 0.0,
+        delta_target_time_s,
+        delta_target_driver: if delta_loaded { "PB Ghost".to_string() } else { String::new() },
+        delta_target_car: if delta_loaded { car_name.clone() } else { String::new() },
+        delta_target_date: String::new(),
+        stage_name: sess.stage_name.clone(),
+        car_name,
+        car_group_name: String::new(),
+        driver_name,
+        rally_name: "Quick Stage".to_string(),
+        rally_leg_no: 1,
+        rally_num_legs: 1,
+        rally_stage_no: 1,
+        rally_stage_no_in_leg: 1,
+        rally_num_stages_in_leg: 1,
+        car_id: 0,
+        damage_radiator: dmg_lvl(st.damage.radiator_damage),
+        damage_engine: dmg_lvl(1.0 - st.damage.engine_health),
+        damage_turbo: dmg_lvl(st.damage.turbo_damage),
+        damage_gearbox: dmg_lvl(1.0 - st.damage.gearbox_health),
+        damage_clutch: dmg_lvl(1.0 - st.damage.clutch_health),
+        damage_diff: dmg_lvl(1.0 - st.damage.gearbox_health),
+        damage_battery: dmg_lvl(1.0 - st.damage.starter_health),
+        damage_exhaust: dmg_lvl(st.damage.deform_zones[2]),
+        damage_steering: dmg_lvl(st.damage.hub_damage[0].abs().max(st.damage.hub_damage[1].abs())),
+        damage_body_front: dmg_lvl(st.damage.deform_zones[0]),
+        damage_body_rear: dmg_lvl(st.damage.deform_zones[2]),
+        damage_body_left: dmg_lvl(st.damage.deform_zones[4]),
+        damage_body_right: dmg_lvl(st.damage.deform_zones[3]),
+        damage_windshield: dmg_lvl(st.damage.windshield_damage),
+        damage_wheels,
+        damage_brakes: [1; 4],
+        damage_suspension: damage_susp,
+        damage_overrides: std::collections::BTreeMap::new(),
+    };
+    (snap, phase)
+}
+
+fn build_rbrhud_telemetry_replay(
+    rrig: &ReplayRig,
+    pose: &ReplayPose,
+) -> (RbrHudTelemetrySnapshot, RbrHudPhase) {
+    let f = &pose.frame;
+    let stage_len = rrig.driveline.total_length_m().max(1.0);
+    let dist_driven = rrig
+        .tv_driveline_proj
+        .map_or((rrig.player.time_s * 20.0).min(stage_len), |p| {
+            p.distance_m.clamp(0.0, stage_len)
+        });
+    let cp1 = stage_len / 3.0;
+    let cp2 = (stage_len * 2.0) / 3.0;
+    let gear_idx = usize::from(f.gear_idx);
+    let is_top_gear = rrig.max_gear_idx >= 2 && gear_idx >= rrig.max_gear_idx;
+    let upshift_rpm = if is_top_gear {
+        0.0
+    } else {
+        rrig.upshift_rpm
+            .get(gear_idx)
+            .copied()
+            .filter(|&r| r > 2000.0)
+            .unwrap_or(0.0)
+    };
+    let dur = rrig.player.duration_s().max(0.01);
+    let phase = if rrig.player.time_s >= dur - 0.1 {
+        RbrHudPhase::PostReplay
+    } else {
+        RbrHudPhase::InReplay
+    };
+    let snap = RbrHudTelemetrySnapshot {
+        speed_kph: f.speed_kmh,
+        rpm: f.engine_rpm,
+        rpm_limit: rrig.redline_rpm.max(3000.0),
+        gear_rbrhud: f.gear_idx,
+        gear_upshift_rpm: upshift_rpm,
+        turbo_pressure_bar: 1.0 + (f.throttle * (f.engine_rpm / 6500.0)).clamp(0.0, 1.0) * 1.4,
+        handbrake_on: f.handbrake > 0.15,
+        throttle: f.throttle,
+        brake: f.brake,
+        handbrake: f.handbrake,
+        steering: f.steer,
+        steering_deg: f.steer * 270.0,
+        race_time_s: rrig.player.time_s,
+        countdown_ended: true,
+        finish_line_passed: phase == RbrHudPhase::PostReplay,
+        stage_length_m: stage_len,
+        distance_driven_m: dist_driven,
+        checkpoint_positions_m: [cp1, cp2, stage_len],
+        checkpoint_reached_num: u32::from(dist_driven >= cp1)
+            + u32::from(dist_driven >= cp2)
+            + u32::from(phase == RbrHudPhase::PostReplay),
+        stage_name: rrig.stage_name.clone(),
+        ..Default::default()
+    };
+    (snap, phase)
+}
+
 #[cfg(test)]
 fn sync_renderer_to_replay_pose(
     renderer: &mut Renderer,
@@ -3657,6 +3889,13 @@ fn sync_renderer_to_replay_pose_localized(
     // Always submit replay `HudState` so `!rrig.show_hud` activates `HudDashMode::Off` while
     // keeping critical banners (e.g. `"REPLAY PAUSED"`) visible.
     renderer.set_hud(Some(build_replay_hud_state_localized(rrig, pose, menu)));
+    let (rbrhud_snap, rbrhud_phase) = build_rbrhud_telemetry_replay(rrig, pose);
+    let rbrhud_pack = if rrig.show_hud && !rrig.clean_video {
+        menu.map_or(RbrHudOverlayPack::Off, |m| m.hud_config.rbrhud_overlay_pack)
+    } else {
+        RbrHudOverlayPack::Off
+    };
+    renderer.set_rbrhud_telemetry(rbrhud_snap, rbrhud_phase, rbrhud_pack, dt_precip);
 }
 
 /// Builds a world-space car-mounted `Camera` from a `<car>.ini` `[Cam_*]` definition, honoring
@@ -4284,6 +4523,10 @@ fn build_scene_and_rig_prepared(
         let mut opts = CarLoadOptions::new(car_path);
         opts.tyre = chosen_tyre;
         opts.dynamic_car = rig.is_some();
+        opts.weather_overcast = scene.atmosphere.overcast_factor > 0.35;
+        opts.weather_wet =
+            cli.condition.eq_ignore_ascii_case("wet") || scene.atmosphere.wetness > 0.35;
+        opts.enable_rbrhud_gauges = !cli.no_rbrhud_gauges;
         load_car_into_scene_with_cache(
             &cli.game_root,
             &opts,
@@ -11110,6 +11353,14 @@ impl ViewerApp {
                     &bindings,
                     Some(&self.menu),
                 );
+                let (rbrhud_snap, rbrhud_phase) =
+                    build_rbrhud_telemetry_live(rig, Some(&self.menu));
+                renderer.set_rbrhud_telemetry(
+                    rbrhud_snap,
+                    rbrhud_phase,
+                    self.menu.hud_config.rbrhud_overlay_pack,
+                    drive_dt,
+                );
                 birdstrike_hits_this_frame = renderer.drain_birdstrike_impacts().len();
                 if rig.session.is_rescue_helicopter_active() {
                     renderer.update_rescue_helicopter_downwash(drive_dt, |x, z, fallback_y| {
@@ -11776,6 +12027,26 @@ impl ViewerApp {
                             self.seek_replay_to(0.0);
                             return false;
                         }
+                        KeyCode::F4 if !repeat => {
+                            let next = self.menu.hud_config.rbrhud_overlay_pack.next();
+                            self.menu.hud_config.rbrhud_overlay_pack = next;
+                            self.prev_applied_hud_config.rbrhud_overlay_pack = next;
+                            let _ = self.menu.persist_controls_ini();
+                            self.menu.status_message =
+                                Some(format!("RBRHUD OVERLAY: {}", next.label()));
+                            return false;
+                        }
+                        KeyCode::End if !repeat => {
+                            if let Some(renderer) = self.renderer.as_mut()
+                                && renderer.rbrhud_gauge_target_count() > 0
+                            {
+                                let mode = renderer.cycle_rbrhud_gauge_mode();
+                                let max_m = renderer.rbrhud_gauge_max_mode();
+                                self.menu.status_message =
+                                    Some(format!("3D GAUGE MODE: {mode}/{max_m}"));
+                            }
+                            return false;
+                        }
                         KeyCode::KeyH if !repeat => {
                             if let Some(rrig) = self.replay_rig.as_mut() {
                                 if !self.menu.hud_config.show_dash {
@@ -12141,6 +12412,26 @@ impl ViewerApp {
                             KeyCode::KeyM => {
                                 if let Some(rig) = self.rig.as_mut() {
                                     rig.auto_shift = !rig.auto_shift;
+                                }
+                                return false;
+                            }
+                            KeyCode::F4 => {
+                                let next = self.menu.hud_config.rbrhud_overlay_pack.next();
+                                self.menu.hud_config.rbrhud_overlay_pack = next;
+                                self.prev_applied_hud_config.rbrhud_overlay_pack = next;
+                                let _ = self.menu.persist_controls_ini();
+                                self.menu.status_message =
+                                    Some(format!("RBRHUD OVERLAY: {}", next.label()));
+                                return false;
+                            }
+                            KeyCode::End => {
+                                if let Some(renderer) = self.renderer.as_mut()
+                                    && renderer.rbrhud_gauge_target_count() > 0
+                                {
+                                    let mode = renderer.cycle_rbrhud_gauge_mode();
+                                    let max_m = renderer.rbrhud_gauge_max_mode();
+                                    self.menu.status_message =
+                                        Some(format!("3D GAUGE MODE: {mode}/{max_m}"));
                                 }
                                 return false;
                             }
@@ -25048,9 +25339,9 @@ mod tests {
         assert_eq!(menu.locale_code, LocaleCode::Cze);
         assert_eq!(menu.hud_config, HudCustomization::default());
         assert_eq!(menu.hud_config.preset(), HudPreset::Full);
-        assert_eq!(super::CONTROL_ROW_GAME_ROOT, 24);
-        assert_eq!(super::CONTROL_KEYBIND_ROW_START, 25);
-        assert_eq!(super::CONTROLS_ROW_COUNT, 39);
+        assert_eq!(super::CONTROL_ROW_GAME_ROOT, 25);
+        assert_eq!(super::CONTROL_KEYBIND_ROW_START, 26);
+        assert_eq!(super::CONTROLS_ROW_COUNT, 40);
 
         // 2. Keyboard edit of [5] CONTROLS rows 16..=23 (Preset, Scale, 6 widget toggles) +
         //    controls.ini auto-save & fresh LauncherMenu reload round-trip.
@@ -25701,9 +25992,9 @@ mod tests {
         let mut menu = super::LauncherMenu::empty_unconfigured(tmp_dir.clone());
         assert_eq!(menu.locale_code, LocaleCode::Cze);
         assert_eq!(menu.controls_sub_page, ControlsSubPage::GeneralAndKeys);
-        assert_eq!(CONTROL_ROW_GAME_ROOT, 24);
-        assert_eq!(CONTROL_KEYBIND_ROW_START, 25);
-        assert_eq!(CONTROLS_ROW_COUNT, 39);
+        assert_eq!(CONTROL_ROW_GAME_ROOT, 25);
+        assert_eq!(CONTROL_KEYBIND_ROW_START, 26);
+        assert_eq!(CONTROLS_ROW_COUNT, 40);
         assert!(!menu.sim_rig_config.hshifter.enabled);
         assert!(!menu.telemetry_config.udp_enabled);
         assert!(!menu.telemetry_config.any_disk_recording());

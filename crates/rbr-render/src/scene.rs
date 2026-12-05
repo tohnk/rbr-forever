@@ -550,6 +550,11 @@ pub const CAR_WEAR_FLAG_MUD: u32 = 1 << 0;
 pub const CAR_WEAR_FLAG_SCRAPE: u32 = 1 << 1;
 pub const CAR_WEAR_FLAG_GLASS: u32 = 1 << 2;
 pub const CAR_WEAR_WINDOW_SLOT_SHIFT: u32 = 3;
+/// RSF `RBRHUD/Shaders/car/ps/fog/CarTextureNoDirtEmMask.pso`: `tex3` holds linear RGBA emissive
+/// mask (`a` = always-on self-illumination; `rgb` = conditional dark/overcast/headlight backlight).
+pub const CAR_WEAR_FLAG_EMISSIVE_MASK: u32 = 1 << 6;
+/// RSF `RBRHUD/Shaders/car/vs/fog/CarTextureNoDirt*.vso`: bypass distance fog on cockpit interior draws.
+pub const CAR_WEAR_FLAG_INTERIOR_NO_FOG: u32 = 1 << 7;
 
 /// Camera-view visibility scope for car `.sgc` surfaces (`HedgeHog3D.dll!0x1001e090`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -1064,6 +1069,8 @@ pub struct SceneData {
     pub animated_characters: Vec<AnimatedCharacterInstance>,
     /// Dynamic tearing `.fnc` stage fence chains (`NStickSystem`, `RBR!0x00600600..0x00609d50`).
     pub fence_chains: Vec<crate::fence_cloth::FenceClothChainDef>,
+    /// Live RSF `Plugins/RBRHUD/gauges/` offscreen RT targets bound onto car cockpit textures.
+    pub rbrhud_gauges: Vec<crate::rbrhud::RbrHudGaugeSceneTarget>,
     /// Ghost car wheel hub pivot centers `[LF, RF, LB, RB]` (`CarLoadOptions::as_ghost`).
     pub ghost_wheel_pivots: [Vec3; 4],
     /// World placement transform of the stage's 3D `START_CLOCK` InteractiveObject (`HedgeHog3D.dll!0x100706c0`).
@@ -1120,6 +1127,7 @@ impl SceneData {
             deformable_car_meshes: Vec::new(),
             animated_characters: Vec::new(),
             fence_chains: Vec::new(),
+            rbrhud_gauges: Vec::new(),
             ghost_wheel_pivots: [Vec3::ZERO; 4],
             start_clock_matrix: None,
             car_crew_anchors: CarCrewAnchors::default(),

@@ -72,10 +72,12 @@ pub const CONTROL_ROW_HUD_DASH: usize = 20;
 pub const CONTROL_ROW_HUD_TELEMETRY: usize = 21;
 pub const CONTROL_ROW_HUD_STATUS: usize = 22;
 pub const CONTROL_ROW_HUD_MIRROR: usize = 23;
+/// Row index cycling RSF `Plugins/RBRHUD/Overlays/` preset packs (`F4` hotkey) inside `[5] CONTROLS`.
+pub const CONTROL_ROW_HUD_RBRHUD: usize = 24;
 /// Row index opening the interactive Game-Folder Setup / Asset Validation screen inside `[5] CONTROLS`.
-pub const CONTROL_ROW_GAME_ROOT: usize = 24;
+pub const CONTROL_ROW_GAME_ROOT: usize = 25;
 /// First keybinding row index inside `[5] CONTROLS` (`BindAction::ALL` follows sequentially).
-pub const CONTROL_KEYBIND_ROW_START: usize = 25;
+pub const CONTROL_KEYBIND_ROW_START: usize = 26;
 /// Total interactive rows in `[5] CONTROLS` Page 0 (`GeneralAndKeys`).
 pub const CONTROLS_ROW_COUNT: usize = CONTROL_KEYBIND_ROW_START + BindAction::ALL.len();
 
@@ -3826,6 +3828,17 @@ impl LauncherMenu {
                         self.hud_config.show_virtual_mirror = !self.hud_config.show_virtual_mirror;
                         let _ = self.persist_controls_ini();
                     }
+                    CONTROL_ROW_HUD_RBRHUD => {
+                        let next = if dir > 0.0 {
+                            self.hud_config.rbrhud_overlay_pack.next()
+                        } else {
+                            self.hud_config.rbrhud_overlay_pack.prev()
+                        };
+                        self.hud_config.rbrhud_overlay_pack = next;
+                        let _ = self.persist_controls_ini();
+                        self.status_message =
+                            Some(format!("RBRHUD OVERLAY PACK: {}", next.label()));
+                    }
                     _ => return MenuCommand::None,
                 }
                 return self.apply_controls_cmd();
@@ -3908,7 +3921,7 @@ impl LauncherMenu {
                     return self.apply_controls_cmd();
                 } else if matches!(
                     self.selected_control_row,
-                    CONTROL_ROW_HUD_TIMER..=CONTROL_ROW_HUD_MIRROR
+                    CONTROL_ROW_HUD_TIMER..=CONTROL_ROW_HUD_RBRHUD
                 ) {
                     return self.handle_controls_key(KeyCode::ArrowRight, can_resume);
                 } else if self.selected_control_row == 9 {
@@ -4929,7 +4942,7 @@ impl LauncherMenu {
                                 || matches!(
                                     self.selected_control_row,
                                     9..=CONTROL_ROW_HUD_PRESET
-                                        | CONTROL_ROW_HUD_TIMER..=CONTROL_ROW_HUD_MIRROR
+                                        | CONTROL_ROW_HUD_TIMER..=CONTROL_ROW_HUD_RBRHUD
                                 )
                             {
                                 self.handle_controls_key(KeyCode::ArrowRight, can_resume)
@@ -6628,6 +6641,14 @@ impl LauncherMenu {
                 badge_tone: MenuTone::Normal,
                 bar_01: None,
                 checked: Some(self.hud_config.show_virtual_mirror),
+            },
+            MenuPanelRow {
+                label: "HUD: RBRHUD OVERLAY [F4]".to_string(),
+                value_text: self.hud_config.rbrhud_overlay_pack.label().to_string(),
+                badge: Some("F4".to_string()),
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: None,
             },
             MenuPanelRow {
                 label: "GAME FOLDER".to_string(),

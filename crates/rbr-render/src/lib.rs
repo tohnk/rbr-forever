@@ -16,6 +16,7 @@ pub mod live_world;
 pub mod mirror;
 pub mod particle_atlas;
 pub mod postprocess;
+pub mod rbrhud;
 pub mod renderer;
 pub mod scene;
 pub mod stage_loader;
@@ -63,6 +64,9 @@ pub use hud_countdown::{
     RbrCountdownConfig, compute_countdown_layout, sanitize_countdown_scale,
 };
 pub use rbr_formats::fidelity::FidelityMode;
+pub use rbrhud::{
+    RbrHudGaugeSceneTarget, RbrHudOverlayPack, RbrHudPhase, RbrHudTelemetrySnapshot,
+};
 pub use hud_font::{FONT_ATLAS_SIZE, HudFontAtlas, SdfGlyph, hud_font_atlas};
 pub use hud_icons::{
     HudIconAtlas, HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, ICON_ATLAS_SIZE,

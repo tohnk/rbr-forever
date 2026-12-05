@@ -663,6 +663,17 @@ fn shade_surface(
             + head_lit
             + lit_surface * emissive_gain;
 
+        // RSF `RBRHUD/Shaders/car/ps/fog/CarTextureNoDirtEmMask.pso`:
+        // `s3.a` = always-on self-illumination (digital screens/LEDs);
+        // `s3.rgb` = conditional backlighting when car ambient < 1.0, overcast, dusk/night, or headlights on.
+        if ((wear_flags & 64u) != 0u) {
+            let em_cond = frame.ambient_color.w < 0.99
+                || frame.fog_params.z > 0.35
+                || night > 0.25
+                || headlight_on > 0.5;
+            coated += lit_surface * s3.a + select(vec3<f32>(0.0), lit_surface * s3.rgb, em_cond);
+        }
+
         // Retail per-vertex matte bare-metal/primer scrape overlay (`CarPaint1.pso` / `CarPaintInternal.pso`).
         if ((wear_flags & 2u) != 0u) {
             let scrape_w = clamp(in.uv3.x * wear_scrape.a, 0.0, 1.0);
@@ -824,7 +835,10 @@ fn shade_surface(
     let fog_end = frame.fog_params.x;
     let fog_max = clamp(frame.fog_params.y, 0.18, 0.92);
     let raw_fog = clamp((dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0);
-    let fog_factor = select(raw_fog * fog_max, raw_fog * (fog_max * 0.55), draw.extra.x > 0.5);
+    var fog_factor = select(raw_fog * fog_max, raw_fog * (fog_max * 0.55), draw.extra.x > 0.5);
+    if ((wear_flags & 128u) != 0u) {
+        fog_factor = 0.0;
+    }
     let fog_day = pow(frame.fog_color.rgb, vec3<f32>(2.2));
     let fog_lin = mix(fog_day, vec3<f32>(0.005, 0.007, 0.014), smoothstep(0.0, 1.0, night));
     let final_rgb = mix(lit_rgb, fog_lin, fog_factor);
@@ -918,6 +932,9 @@ fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
     if ((wear_flags & 4u) != 0u) {
         wear_glass = sample_car_glass_cracks(in.uv1, in.uv2, wear_flags);
     }
+    if ((wear_flags & 64u) != 0u) {
+        s3 = textureSample(tex3, tex_sampler, in.uv0);
+    }
 
     return shade_surface(
         in,
@@ -1005,6 +1022,9 @@ fn fs_main_cutout(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
     }
     if ((wear_flags & 4u) != 0u) {
         wear_glass = sample_car_glass_cracks(in.uv1, in.uv2, wear_flags);
+    }
+    if ((wear_flags & 64u) != 0u) {
+        s3 = textureSample(tex3, tex_sampler, in.uv0);
     }
 
     if (draw.flags.y > 0.5 && alpha < draw.flags.z) {

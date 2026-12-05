@@ -13,13 +13,22 @@ use rbr_formats::ini::{
     parse_car_shader_settings, parse_ghost_car_settings,
 };
 use rbr_formats::lbs::LbsUvAddressMode;
+use rbr_formats::rbrhud::{
+    CarFixSet, MudSurfaceKind, MudTextureTable, RbrHudCarGauges, RbrHudConfig,
+    TextureMigrationTable,
+};
 use rbr_formats::sgc::{SgcCarPartKind, SgcMaterial, SgcMesh, SgcScene, SgcWiperSide};
 
 use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
+use crate::rbrhud::{
+    RbrHudGaugeSceneTarget, apply_texture_migrations_rgba, bake_permanent_drawables_rgba,
+    load_rgba8_image,
+};
 use crate::scene::{
-    BRAKEDISC_SLOT_BASE, BtbShaderMode, CAR_WEAR_FLAG_GLASS, CAR_WEAR_FLAG_MUD,
-    CAR_WEAR_FLAG_SCRAPE, CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarLampRole, CarViewScope,
-    CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface, GpuVertex,
+    BRAKEDISC_SLOT_BASE, BtbShaderMode, CAR_WEAR_FLAG_EMISSIVE_MASK, CAR_WEAR_FLAG_GLASS,
+    CAR_WEAR_FLAG_INTERIOR_NO_FOG, CAR_WEAR_FLAG_MUD, CAR_WEAR_FLAG_SCRAPE,
+    CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarLampRole, CarViewScope, CrewRole,
+    DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface, GpuVertex,
     INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, LodClass,
     RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT,
     WIPER_RIGHT_SLOT,
@@ -52,6 +61,18 @@ pub struct CarLoadOptions {
     /// When `true`, skips interior crew `.sgs` rigging and CPU `deformable_car_meshes` cloning
     /// for faster Launcher/Garage 3D turntable previews.
     pub preview_only: bool,
+    /// When `true`, selects `<car>_shader_settings_overcast.ini` (plus matching `car_fixes/`).
+    pub weather_overcast: bool,
+    /// When `true`, selects wet variants in `Plugins/RBRHUD/mud_textures.ini` (`*_wet`).
+    pub weather_wet: bool,
+    /// When `true` (default), applies non-destructive in-memory `Plugins/RBRHUD/car_fixes/` and
+    /// `mud_textures.ini` overrides when `Plugins/RBRHUD/` exists.
+    pub apply_rbrhud_fixes: bool,
+    /// When `true` (default), activates RSF `Plugins/RBRHUD/gauges/<car>/` live 3D cockpit gauges
+    /// and dual-layer `emissive_mask` textures (`--no-rbrhud-gauges` disables).
+    pub enable_rbrhud_gauges: bool,
+    /// Optional explicit gauge variant folder (e.g. `"default"`, `"race"`, `"flipped"`).
+    pub rbrhud_gauge_variant: Option<String>,
 }
 
 impl CarLoadOptions {
@@ -64,6 +85,11 @@ impl CarLoadOptions {
             dynamic_car: false,
             as_ghost: false,
             preview_only: false,
+            weather_overcast: false,
+            weather_wet: false,
+            apply_rbrhud_fixes: true,
+            enable_rbrhud_gauges: true,
+            rbrhud_gauge_variant: None,
         }
     }
 }
@@ -186,11 +212,32 @@ pub fn load_car_into_scene_with_cache(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let car_ini = load_ini_doc_cached(
+    let car_folder_name = car_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&stem_lower);
+    let car_fix_set = if !opts.as_ghost && opts.apply_rbrhud_fixes {
+        CarFixSet::discover(game_root, car_folder_name)
+    } else {
+        None
+    };
+
+    let base_car_ini = load_ini_doc_cached(
         find_sibling_file(car_dir, &format!("{stem_lower}.ini")),
         cache,
         cancel,
     )?;
+    // Apply non-destructive in-memory `Plugins/RBRHUD/car_fixes/<car>/<car>.ini` overlay
+    // without mutating `out/rbr_game/Cars/` or the cached base `Arc<IniDoc>`.
+    let car_ini: Option<Arc<IniDoc>> = match (
+        base_car_ini,
+        car_fix_set
+            .as_ref()
+            .and_then(|f| f.load_ini_overlay(&format!("{stem_lower}.ini"))),
+    ) {
+        (Some(base), Some(ov)) => Some(Arc::new(base.merge_overlay(&ov))),
+        (base, _) => base,
+    };
     let settings_ini = load_ini_doc_cached(
         find_sibling_file(car_dir, &format!("{stem_lower}_settings.ini")),
         cache,
@@ -202,12 +249,27 @@ pub fn load_car_into_scene_with_cache(
         cache,
         cancel,
     )?;
-    let shader_settings_ini = load_ini_doc_cached(
-        find_sibling_file(car_dir, &format!("{stem_lower}_shader_settings_clear.ini"))
+    let shader_settings_name = if opts.weather_overcast {
+        format!("{stem_lower}_shader_settings_overcast.ini")
+    } else {
+        format!("{stem_lower}_shader_settings_clear.ini")
+    };
+    let base_shader_settings_ini = load_ini_doc_cached(
+        find_sibling_file(car_dir, &shader_settings_name)
+            .or_else(|| find_sibling_file(car_dir, &format!("{stem_lower}_shader_settings_clear.ini")))
             .or_else(|| find_any_shader_settings_ini(car_dir)),
         cache,
         cancel,
     )?;
+    let shader_settings_ini: Option<Arc<IniDoc>> = match (
+        base_shader_settings_ini,
+        car_fix_set
+            .as_ref()
+            .and_then(|f| f.load_ini_overlay(&shader_settings_name)),
+    ) {
+        (Some(base), Some(ov)) => Some(Arc::new(base.merge_overlay(&ov))),
+        (base, _) => base,
+    };
     let shader_settings: Option<CarShaderSettings> =
         shader_settings_ini.as_deref().map(parse_car_shader_settings);
     let ghost_settings: GhostCarSettings = if opts.as_ghost {
@@ -237,7 +299,145 @@ pub fn load_car_into_scene_with_cache(
     let mut mat_map: BTreeMap<String, ResolvedCarMaterial> = BTreeMap::new();
     let mut wear_tex = CarWearTextures::default();
     if !opts.as_ghost {
-        let tex_index = CarTextureIndex::build(game_root, car_dir, shaders_ini.as_deref());
+        let mud_surface = match opts.tyre {
+            TyreKind::Gravel => MudSurfaceKind::Gravel,
+            TyreKind::Tarmac => MudSurfaceKind::Tarmac,
+            TyreKind::Snow => MudSurfaceKind::Snow,
+        };
+        let mud_table = if opts.apply_rbrhud_fixes {
+            MudTextureTable::load(game_root)
+        } else {
+            None
+        };
+        let tex_index = CarTextureIndex::build(
+            game_root,
+            car_dir,
+            car_folder_name,
+            shaders_ini.as_deref(),
+            car_fix_set.as_ref(),
+            mud_table.as_ref(),
+            mud_surface,
+            opts.weather_wet,
+        );
+
+        // Precedence 1 (highest): RSF `Plugins/RBRHUD/gauges/<car>/` live 3D cockpit gauges,
+        // `texture_migrations.ini` hood/chassis preservation, `type = permanent` bake, and
+        // linear `emissive_mask` binding (`CarTextureNoDirtEmMask.pso`).
+        let mut gauge_overrides: BTreeMap<String, (usize, Option<usize>)> = BTreeMap::new();
+        if opts.enable_rbrhud_gauges
+            && !opts.preview_only
+            && RbrHudConfig::load_or_default(game_root).gauges_enabled
+            && let Some(car_gauges) = RbrHudCarGauges::discover(
+                game_root,
+                car_folder_name,
+                opts.rbrhud_gauge_variant.as_deref(),
+            )
+        {
+            let migrations = TextureMigrationTable::load(game_root);
+            for tgt in &car_gauges.targets {
+                let Some((rem_w, rem_h, mut base_rgba)) = load_rgba8_image(&tgt.remapped_path)
+                else {
+                    continue;
+                };
+                if let Some(ref mig) = migrations
+                    && !mig.valid_rects(&tgt.config.target_texture).is_empty()
+                    && let Some(orig_asset) =
+                        tex_index.load_texture(&tgt.config.target_texture, cache, cancel)?
+                    && let Some((src_w, src_h, src_rgba)) = texture_asset_to_rgba8(&orig_asset)
+                {
+                    let _ = apply_texture_migrations_rgba(
+                        &mut base_rgba,
+                        rem_w,
+                        rem_h,
+                        &src_rgba,
+                        src_w,
+                        src_h,
+                        mig,
+                        &tgt.config.target_texture,
+                    );
+                }
+
+                let need_atlas =
+                    tgt.config.is_dynamic() || !tgt.config.permanent_drawables.is_empty();
+                let atlas_loaded = if need_atlas {
+                    load_rgba8_image(&tgt.atlas_texture_path)
+                } else {
+                    None
+                };
+                if !tgt.config.permanent_drawables.is_empty()
+                    && let Some((aw, ah, ref atlas_rgba)) = atlas_loaded
+                {
+                    bake_permanent_drawables_rgba(
+                        &mut base_rgba,
+                        rem_w,
+                        rem_h,
+                        atlas_rgba,
+                        aw,
+                        ah,
+                        &tgt.atlas,
+                        &tgt.config.permanent_drawables,
+                    );
+                }
+
+                let gauge_tex_idx = scene.push_texture(TextureAsset::Rgba8 {
+                    name: format!("rbrhud_gauge:{}", tgt.config.target_texture),
+                    width: rem_w,
+                    height: rem_h,
+                    data: base_rgba.clone(),
+                });
+                if tgt.config.is_dynamic()
+                    && let Some((aw, ah, atlas_rgba)) = atlas_loaded
+                {
+                    scene.rbrhud_gauges.push(RbrHudGaugeSceneTarget {
+                        tex_idx: gauge_tex_idx,
+                        orig_width: rem_w,
+                        orig_height: rem_h,
+                        base_rgba,
+                        atlas_width: aw,
+                        atlas_height: ah,
+                        atlas_rgba,
+                        atlas: tgt.atlas.clone(),
+                        config: tgt.config.clone(),
+                    });
+                }
+
+                let em_tex_idx = tgt.emissive_mask_path.as_deref().and_then(|em_path| {
+                    let sp = StampedPath::from_path(em_path);
+                    let dds_opt = if let Some(ref sp) = sp
+                        && let Some(CachedTexture::Dds(img)) = cache.get_loose_texture(sp)
+                    {
+                        Some(img)
+                    } else if let Ok(bytes) = fs::read(em_path)
+                        && let Ok(dds) = DdsImage::parse(&bytes)
+                    {
+                        let arc = Arc::new(dds);
+                        if let Some(ref sp) = sp {
+                            cache.insert_loose_texture(sp, CachedTexture::Dds(Arc::clone(&arc)));
+                        }
+                        Some(arc)
+                    } else {
+                        None
+                    };
+                    dds_opt.map(|image| {
+                        scene.push_linear_texture(TextureAsset::SharedDds {
+                            name: format!("rbrhud_em_mask:{}", tgt.config.target_texture),
+                            image,
+                        })
+                    })
+                });
+
+                let key_low = Path::new(&tgt.config.target_texture)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&tgt.config.target_texture)
+                    .to_ascii_lowercase();
+                gauge_overrides.insert(key_low.clone(), (gauge_tex_idx, em_tex_idx));
+                if let Some(stem) = key_low.strip_suffix(".dds") {
+                    gauge_overrides.insert(stem.to_string(), (gauge_tex_idx, em_tex_idx));
+                }
+            }
+        }
+
         let mut mat_specs: BTreeMap<String, CarMaterialSpec> = BTreeMap::new();
         for mat in &car_scene.materials {
             let key = mat.name.to_ascii_lowercase();
@@ -255,6 +455,7 @@ pub fn load_car_into_scene_with_cache(
             let resolved = resolve_material_spec(
                 spec,
                 &tex_index,
+                &gauge_overrides,
                 &mut loaded_tex_cache,
                 scene,
                 cache,
@@ -882,7 +1083,7 @@ pub fn load_car_into_scene_with_cache(
                 push_indices(&mut scene.indices, &mesh.indices, flip_winding);
                 (vbase, ib, (mesh.indices.len() / 3 * 3) as u32)
             };
-            let (w_tex1, w_tex2, car_wear_flags) = if opts.as_ghost
+            let (w_tex1, w_tex2, mut car_wear_flags) = if opts.as_ghost
                 || opts.preview_only
                 || is_rearview_mirror
             {
@@ -899,6 +1100,9 @@ pub fn load_car_into_scene_with_cache(
                     light_switch.is_some(),
                 )
             };
+            if !opts.as_ghost && mesh_view_scope == CarViewScope::InteriorOnly {
+                car_wear_flags |= CAR_WEAR_FLAG_INTERIOR_NO_FOG;
+            }
             scene.draws.push(DrawSurface {
                 layer: if opts.as_ghost || is_window_mesh {
                     RenderLayer::Transparent
@@ -996,6 +1200,7 @@ pub fn load_car_into_scene_with_cache(
                 .copied()
                 .unwrap_or(ResolvedCarMaterial {
                     tex0: 0,
+                    emissive_mask_tex: None,
                     diffuse: [0.75, 0.75, 0.78],
                     opacity: 1.0,
                     transparent: false,
@@ -1113,7 +1318,7 @@ pub fn load_car_into_scene_with_cache(
                 (vbase, ib, count as u32)
             };
 
-            let (w_tex1, w_tex2, car_wear_flags) = if opts.as_ghost
+            let (w_tex1, w_tex2, mut car_wear_flags) = if opts.as_ghost
                 || opts.preview_only
                 || is_mirror_fb
             {
@@ -1130,6 +1335,20 @@ pub fn load_car_into_scene_with_cache(
                     light_switch.is_some(),
                 )
             };
+            let (draw_tex3, draw_emissive_boost) = if !opts.as_ghost
+                && !is_mirror_fb
+                && let Some(em_idx) = resolved.emissive_mask_tex
+            {
+                car_wear_flags |= CAR_WEAR_FLAG_EMISSIVE_MASK;
+                // Suppress heuristic negative cluster glow when authoritative RBRHUD `emissive_mask`
+                // controls exact illuminated gauge pixels (`CarTextureNoDirtEmMask.pso`).
+                (Some(em_idx), if emissive_boost < 0.0 { 0.0 } else { emissive_boost })
+            } else {
+                (None, emissive_boost)
+            };
+            if !opts.as_ghost && mesh_view_scope == CarViewScope::InteriorOnly {
+                car_wear_flags |= CAR_WEAR_FLAG_INTERIOR_NO_FOG;
+            }
             scene.draws.push(DrawSurface {
                 layer: if opts.as_ghost {
                     RenderLayer::Transparent
@@ -1148,7 +1367,7 @@ pub fn load_car_into_scene_with_cache(
                 tex0: if opts.as_ghost { 0 } else { resolved.tex0 },
                 tex1: w_tex1,
                 tex2: w_tex2,
-                tex3: None,
+                tex3: draw_tex3,
                 has_second_tex: false,
                 vert_lerp_blend: false,
                 btb_shader_mode: BtbShaderMode::Standard,
@@ -1161,7 +1380,7 @@ pub fn load_car_into_scene_with_cache(
                 alpha_ref: if is_car_plastic_opacity { 0.004 } else { 0.35 },
                 lit: !is_mirror_fb,
                 is_sky: false,
-                emissive_boost,
+                emissive_boost: draw_emissive_boost,
                 base_color: if opts.as_ghost {
                     [
                         ghost_settings.ambient[0],
@@ -1923,6 +2142,7 @@ impl CarMaterialSpec {
 #[derive(Debug, Clone, Copy)]
 struct ResolvedCarMaterial {
     tex0: usize,
+    emissive_mask_tex: Option<usize>,
     diffuse: [f32; 3],
     opacity: f32,
     transparent: bool,
@@ -2114,35 +2334,93 @@ fn merge_shaders_ini_materials(
     }
 }
 
+fn texture_asset_to_rgba8(asset: &TextureAsset) -> Option<(u32, u32, Vec<u8>)> {
+    match asset {
+        TextureAsset::Rgba8 {
+            width,
+            height,
+            data,
+            ..
+        } => Some((*width, *height, data.clone())),
+        TextureAsset::Dds { image, .. } => {
+            let rgba = image.decode_rgba8(0).ok()?;
+            Some((image.width, image.height, rgba))
+        }
+        TextureAsset::SharedDds { image, .. } => {
+            let rgba = image.decode_rgba8(0).ok()?;
+            Some((image.width, image.height, rgba))
+        }
+        TextureAsset::SharedRgba8Mips { mips, .. } => {
+            let m0 = mips.first()?;
+            Some((m0.width, m0.height, m0.data.clone()))
+        }
+    }
+}
+
 fn resolve_material_spec(
     spec: &CarMaterialSpec,
     tex_index: &CarTextureIndex,
+    gauge_overrides: &BTreeMap<String, (usize, Option<usize>)>,
     loaded_cache: &mut BTreeMap<String, usize>,
     scene: &mut SceneData,
     asset_cache: &AssetCache,
     cancel: Option<&AtomicBool>,
 ) -> Result<ResolvedCarMaterial> {
     let mut tex0 = 0usize;
+    let mut emissive_mask_tex = None;
     if let Some(fname) = spec.diffuse_tex.as_deref() {
         scene.car_textures_total += 1;
-        let key = fname.to_ascii_lowercase();
-        if let Some(&cached) = loaded_cache.get(&key) {
-            tex0 = cached;
-            if cached != 0 {
-                scene.car_textures_resolved += 1;
-            }
-        } else if let Some(asset) = tex_index.load_texture(fname, asset_cache, cancel)? {
-            let idx = scene.push_texture(asset);
-            loaded_cache.insert(key, idx);
-            tex0 = idx;
+        let norm = fname.trim().replace('\\', "/").to_ascii_lowercase();
+        let base = norm.rsplit('/').next().unwrap_or(&norm);
+        let alias_base = tex_index
+            .ts_aliases
+            .get(&norm)
+            .or_else(|| tex_index.ts_aliases.get(base))
+            .map(|rel| rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase());
+        let gauge_hit = gauge_overrides
+            .get(base)
+            .or_else(|| {
+                alias_base
+                    .as_deref()
+                    .and_then(|ab| gauge_overrides.get(ab))
+            })
+            .or_else(|| {
+                base.rsplit_once('.')
+                    .and_then(|(s, _)| gauge_overrides.get(s))
+            })
+            .or_else(|| {
+                alias_base
+                    .as_deref()
+                    .and_then(|ab| ab.rsplit_once('.'))
+                    .and_then(|(s, _)| gauge_overrides.get(s))
+            })
+            .copied();
+
+        if let Some((g_idx, em_idx)) = gauge_hit {
+            tex0 = g_idx;
+            emissive_mask_tex = em_idx;
             scene.car_textures_resolved += 1;
         } else {
-            loaded_cache.insert(key, 0);
+            let key = fname.to_ascii_lowercase();
+            if let Some(&cached) = loaded_cache.get(&key) {
+                tex0 = cached;
+                if cached != 0 {
+                    scene.car_textures_resolved += 1;
+                }
+            } else if let Some(asset) = tex_index.load_texture(fname, asset_cache, cancel)? {
+                let idx = scene.push_texture(asset);
+                loaded_cache.insert(key, idx);
+                tex0 = idx;
+                scene.car_textures_resolved += 1;
+            } else {
+                loaded_cache.insert(key, 0);
+            }
         }
     }
 
     Ok(ResolvedCarMaterial {
         tex0,
+        emissive_mask_tex,
         diffuse: spec.diffuse,
         opacity: spec.opacity,
         transparent: spec.transparent,
@@ -2404,13 +2682,28 @@ fn resolve_car_sgc(game_root: &Path, sgc_rel: &str) -> Result<PathBuf> {
 
 struct CarTextureIndex {
     game_root: PathBuf,
+    car_folder: String,
     ts_aliases: BTreeMap<String, String>,
     by_basename: BTreeMap<String, PathBuf>,
     by_stem: BTreeMap<String, PathBuf>,
+    car_fixes: Option<CarFixSet>,
+    mud_table: Option<MudTextureTable>,
+    mud_surface: MudSurfaceKind,
+    weather_wet: bool,
 }
 
 impl CarTextureIndex {
-    fn build(game_root: &Path, car_dir: &Path, shaders_ini: Option<&IniDoc>) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        game_root: &Path,
+        car_dir: &Path,
+        car_folder: &str,
+        shaders_ini: Option<&IniDoc>,
+        car_fixes: Option<&CarFixSet>,
+        mud_table: Option<&MudTextureTable>,
+        mud_surface: MudSurfaceKind,
+        weather_wet: bool,
+    ) -> Self {
         let mut ts_aliases = BTreeMap::new();
         if let Some(sh) = shaders_ini {
             let ts_name = sh
@@ -2429,9 +2722,14 @@ impl CarTextureIndex {
 
         let mut idx = Self {
             game_root: game_root.to_path_buf(),
+            car_folder: car_folder.to_string(),
             ts_aliases,
             by_basename: BTreeMap::new(),
             by_stem: BTreeMap::new(),
+            car_fixes: car_fixes.cloned(),
+            mud_table: mud_table.cloned(),
+            mud_surface,
+            weather_wet,
         };
         // Car-local directory first (highest precedence), then global Cars/Textures & Textures.
         idx.index_dir(car_dir);
@@ -2510,15 +2808,33 @@ impl CarTextureIndex {
         let norm = raw_name.trim().replace('\\', "/").to_ascii_lowercase();
         let base = norm.rsplit('/').next().unwrap_or(&norm);
 
-        // 1. Honor `[TSDefault]` livery path aliases relative to `game_root` first.
-        let alias_path = self
+        // 0a. RSF `Plugins/RBRHUD/mud_textures.ini` + `MudTextures/` surface × wet override
+        //     (`RBRHUD.dll!0x10346fb3`, ahead of base car disk load).
+        let alias_rel = self
             .ts_aliases
             .get(&norm)
-            .or_else(|| self.ts_aliases.get(base))
-            .and_then(|rel| resolve_case_insensitive_rel(&self.game_root, rel));
+            .or_else(|| self.ts_aliases.get(base));
+        let mud_override = self.mud_table.as_ref().and_then(|mt| {
+            mt.resolve_for_car(&self.car_folder, &norm, self.mud_surface, self.weather_wet)
+                .or_else(|| {
+                    alias_rel.and_then(|rel| {
+                        mt.resolve_for_car(&self.car_folder, rel, self.mud_surface, self.weather_wet)
+                    })
+                })
+        });
+
+        // 0b. RSF `Plugins/RBRHUD/car_fixes/<car>/` `.dds` texture replacement (in-memory redirect).
+        let fix_override = self.car_fixes.as_ref().and_then(|cf| {
+            cf.resolve_texture(base)
+                .or_else(|| alias_rel.and_then(|rel| cf.resolve_texture(rel)))
+                .map(Path::to_path_buf)
+        });
+
+        // 1. Honor `[TSDefault]` livery path aliases relative to `game_root` next.
+        let alias_path = alias_rel.and_then(|rel| resolve_case_insensitive_rel(&self.game_root, rel));
 
         // 2. Fallback to direct `game_root`-relative path or local/global basename/stem index.
-        let path_owned = alias_path.or_else(|| {
+        let path_owned = mud_override.or(fix_override).or(alias_path).or_else(|| {
             if norm.contains('/') {
                 resolve_case_insensitive_rel(&self.game_root, &norm)
             } else {
@@ -2623,7 +2939,16 @@ mod tests {
         fs::write(&opt_dds, b"opt").unwrap();
         fs::write(&tex_dds, b"tex").unwrap();
 
-        let idx = CarTextureIndex::build(&tmp, &car_dir, None);
+        let idx = CarTextureIndex::build(
+            &tmp,
+            &car_dir,
+            "TestCar",
+            None,
+            None,
+            None,
+            MudSurfaceKind::Tarmac,
+            false,
+        );
         let chosen = idx.by_basename.get("shared.dds").expect("shared.dds indexed");
         assert_eq!(
             chosen, &tex_dds,

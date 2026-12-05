@@ -3628,3 +3628,346 @@ fn fnc_cloth_tearing_reset_and_living_world_setpieces_gpu() {
         );
     }
 }
+
+#[test]
+fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
+    use rbr_render::scene::{
+        CAR_WEAR_FLAG_EMISSIVE_MASK, CAR_WEAR_FLAG_INTERIOR_NO_FOG, CarViewScope, TextureAsset,
+    };
+    use rbr_render::{
+        CarLoadOptions, RbrHudOverlayPack, RbrHudPhase, RbrHudTelemetrySnapshot,
+        load_car_into_scene,
+    };
+
+    // 1. Synthetic dual-layer `CarTextureNoDirtEmMask.pso` GPU verification (`em.a` always-on vs
+    //    `em.rgb` conditional backlighting when night/overcast/headlights/ambient<1.0).
+    let mut em_scene = SceneData::new();
+    em_scene.atmosphere.night_dusk_factor = 0.0;
+    em_scene.atmosphere.overcast_factor = 0.0;
+    em_scene.atmosphere.car_ambient_scale = 1.0;
+    em_scene.atmosphere.sun_to_dir = Vec3::new(0.0, 0.3, -1.0).normalize();
+    let white_tex = em_scene.push_texture(TextureAsset::solid_rgba("white_base", [180, 180, 180, 255]));
+    // 2×1 linear emissive mask: left texel = `a`-only always-on (0,0,0,255); right texel = `rgb`-only red (255,0,0,0).
+    let em_mask_tex = em_scene.push_linear_texture(TextureAsset::Rgba8 {
+        name: "em_mask".to_string(),
+        width: 2,
+        height: 1,
+        data: vec![0, 0, 0, 255, 255, 0, 0, 0],
+    });
+    em_scene.vertices = vec![
+        GpuVertex {
+            position: [-1.0, -1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            color: [1.0; 4],
+            uv0: [0.0, 1.0],
+            uv1: [0.0, 1.0],
+            uv2: [0.0, 1.0],
+            uv3: [0.0, 1.0],
+            weights: [0.0, 0.0],
+        },
+        GpuVertex {
+            position: [1.0, -1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            color: [1.0; 4],
+            uv0: [1.0, 1.0],
+            uv1: [1.0, 1.0],
+            uv2: [1.0, 1.0],
+            uv3: [1.0, 1.0],
+            weights: [0.0, 0.0],
+        },
+        GpuVertex {
+            position: [1.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            color: [1.0; 4],
+            uv0: [1.0, 0.0],
+            uv1: [1.0, 0.0],
+            uv2: [1.0, 0.0],
+            uv3: [1.0, 0.0],
+            weights: [0.0, 0.0],
+        },
+        GpuVertex {
+            position: [-1.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            color: [1.0; 4],
+            uv0: [0.0, 0.0],
+            uv1: [0.0, 0.0],
+            uv2: [0.0, 0.0],
+            uv3: [0.0, 0.0],
+            weights: [0.0, 0.0],
+        },
+    ];
+    em_scene.indices = vec![0, 1, 2, 0, 2, 3];
+    em_scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        bounds_center: Vec3::ZERO,
+        bounds_min: Vec3::splat(-2.0),
+        bounds_max: Vec3::splat(2.0),
+        min_draw_dist: 0.0,
+        max_draw_dist: 0.0,
+        vertex_offset: 0,
+        first_index: 0,
+        index_count: 6,
+        tex0: white_tex,
+        tex1: None,
+        tex2: None,
+        tex3: Some(em_mask_tex),
+        has_second_tex: false,
+        vert_lerp_blend: false,
+        btb_shader_mode: BtbShaderMode::Standard,
+        specular_color: [1.0, 1.0, 1.0],
+        alpha_cutout: false,
+        alpha_ref: 0.0,
+        lit: true,
+        is_sky: false,
+        emissive_boost: 0.0,
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        shininess: 14.0,
+        transform_slot: 0,
+        light_switch: None,
+        detachable_panel: None,
+        crew_role: None,
+        is_rearview_mirror: false,
+        is_player_car: true,
+        start_clock_lamp: None,
+        animated_char_idx: None,
+        source_prop_id: None,
+        car_wear_flags: CAR_WEAR_FLAG_EMISSIVE_MASK | CAR_WEAR_FLAG_INTERIOR_NO_FOG,
+        car_view_scope: CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Clamp,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Clamp,
+        lamp_role: None,
+        car_plastic_opacity: false,
+    });
+    let mut r_em = Renderer::new_headless(&em_scene).expect("emissive mask renderer");
+    let em_cam = Camera::look_at(Vec3::new(0.0, 0.0, 2.2), Vec3::ZERO, 50.0);
+    let day_px = r_em.render_to_rgba8(64, 32, &em_cam).expect("day render");
+    r_em.set_night_dusk(1.0);
+    let night_px = r_em.render_to_rgba8(64, 32, &em_cam).expect("night render");
+    let sample_px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 64 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    // Note: LH camera at +Z looking toward -Z puts x=-0.5 on screen-right and x=+0.5 on screen-left;
+    // sample both sides (`x=20` and `x=44`, row `y=16`) and identify the `em.a` (neutral gray) vs `em.rgb` (red) half.
+    let n_left = sample_px(&night_px, 20, 16);
+    let n_right = sample_px(&night_px, 44, 16);
+    let d_left = sample_px(&day_px, 20, 16);
+    let d_right = sample_px(&day_px, 44, 16);
+    let (day_a, night_a, day_rgb, night_rgb) = if n_left[0] as i32 - n_left[1] as i32
+        > n_right[0] as i32 - n_right[1] as i32
+    {
+        (d_right, n_right, d_left, n_left)
+    } else {
+        (d_left, n_left, d_right, n_right)
+    };
+    assert!(
+        night_a[0] >= 120 && night_a[1] >= 120 && day_a[0] >= 120,
+        "em.a always-on half must remain brightly self-lit in both day ({day_a:?}) and night ({night_a:?})"
+    );
+    let day_red_excess = day_rgb[0] as i32 - day_rgb[1] as i32;
+    let night_red_excess = night_rgb[0] as i32 - night_rgb[1] as i32;
+    assert!(
+        day_red_excess.abs() <= 10 && night_red_excess >= 70,
+        "em.rgb conditional red backlight must be OFF in bright day ({day_rgb:?}, excess={day_red_excess}) and ON at night ({night_rgb:?}, excess={night_red_excess})"
+    );
+
+    let Some(root) = game_root() else {
+        return;
+    };
+
+    // 2. Shipped `124_Abarth_RGT`: 3D live RT gauges + `emissive_mask` + `INTERIOR_NO_FOG` + live pixel delta.
+    if root.join("Cars/124_Abarth_RGT/124_Abarth_RGT.sgc").is_file() {
+        let mut car_scene = SceneData::new();
+        car_scene.game_root = Some(root.clone());
+        let mut opts = CarLoadOptions::new("Cars/124_Abarth_RGT/124_Abarth_RGT.sgc");
+        opts.dynamic_car = true;
+        load_car_into_scene(&root, &opts, &mut car_scene).expect("load 124_Abarth_RGT");
+        assert!(
+            !car_scene.rbrhud_gauges.is_empty(),
+            "124_Abarth_RGT must activate RSF RBRHUD 3D gauge target"
+        );
+        assert!(
+            car_scene.draws.iter().any(|d| {
+                (d.car_wear_flags & CAR_WEAR_FLAG_EMISSIVE_MASK) != 0 && d.tex3.is_some()
+            }),
+            "124_Abarth_RGT gauge cluster must bind linear emissive_mask in tex3"
+        );
+        assert!(
+            car_scene.draws.iter().any(|d| {
+                d.car_view_scope == CarViewScope::InteriorOnly
+                    && (d.car_wear_flags & CAR_WEAR_FLAG_INTERIOR_NO_FOG) != 0
+            }),
+            "InteriorOnly draws must carry CAR_WEAR_FLAG_INTERIOR_NO_FOG"
+        );
+
+        let mut r_car = Renderer::new_headless(&car_scene).expect("car renderer");
+        assert!(r_car.rbrhud_gauge_target_count() >= 1);
+        let cam = Camera::look_at(Vec3::new(0.0, 1.5, 4.0), Vec3::new(0.0, 0.8, 0.0), 50.0);
+
+        let t1 = RbrHudTelemetrySnapshot {
+            rpm: 1200.0,
+            rpm_limit: 8000.0,
+            gear_rbrhud: 2,
+            speed_kph: 15.0,
+            coolant_temp_c: 50.0,
+            turbo_pressure_bar: 1.0,
+            ..Default::default()
+        };
+        r_car.set_rbrhud_telemetry(t1, RbrHudPhase::InRace, RbrHudOverlayPack::Off, 0.016);
+        let _ = r_car.render_to_rgba8(64, 36, &cam).expect("frame 1");
+        assert!(r_car.rbrhud_gauge_last_vertex_count() > 0);
+        let (_, _, px1) = r_car
+            .readback_rbrhud_gauge_rgba8(0)
+            .expect("readback gauge frame 1");
+
+        let t2 = RbrHudTelemetrySnapshot {
+            rpm: 7600.0,
+            rpm_limit: 8000.0,
+            gear_rbrhud: 6,
+            speed_kph: 192.0,
+            coolant_temp_c: 115.0,
+            turbo_pressure_bar: 1.95,
+            ..Default::default()
+        };
+        r_car.set_rbrhud_telemetry(t2, RbrHudPhase::InRace, RbrHudOverlayPack::Off, 0.016);
+        let _ = r_car.render_to_rgba8(64, 36, &cam).expect("frame 2");
+        let (_, _, px2) = r_car
+            .readback_rbrhud_gauge_rgba8(0)
+            .expect("readback gauge frame 2");
+        let changed_bytes = px1
+            .iter()
+            .zip(&px2)
+            .filter(|(a, b)| a.abs_diff(**b) > 8)
+            .count();
+        assert!(
+            changed_bytes > 500,
+            "3D cockpit gauge RT must update pixels across RPM/gear/boost changes (changed={changed_bytes})"
+        );
+
+        // `--no-rbrhud-gauges` disables RBRHUD 3D gauges cleanly.
+        let mut disabled_scene = SceneData::new();
+        let mut disabled_opts = CarLoadOptions::new("Cars/124_Abarth_RGT/124_Abarth_RGT.sgc");
+        disabled_opts.enable_rbrhud_gauges = false;
+        load_car_into_scene(&root, &disabled_opts, &mut disabled_scene)
+            .expect("load 124_Abarth_RGT without gauges");
+        assert!(disabled_scene.rbrhud_gauges.is_empty());
+    }
+
+    // 3. Shipped `i20_rally2`: multi-mode (`End` key) cycling updates gauge pixels.
+    if root.join("Cars/i20_rally2/i20_rally2.sgc").is_file() {
+        let mut s_i20 = SceneData::new();
+        s_i20.game_root = Some(root.clone());
+        load_car_into_scene(&root, &CarLoadOptions::new("Cars/i20_rally2/i20_rally2.sgc"), &mut s_i20)
+            .expect("load i20_rally2");
+        let mut r_i20 = Renderer::new_headless(&s_i20).expect("i20 renderer");
+        assert!(
+            r_i20.rbrhud_gauge_max_mode() >= 2,
+            "i20_rally2 must expose >= 2 gauge modes"
+        );
+        let cam = Camera::look_at(Vec3::new(0.0, 1.5, 4.0), Vec3::new(0.0, 0.8, 0.0), 50.0);
+        let snap = RbrHudTelemetrySnapshot {
+            rpm: 5500.0,
+            speed_kph: 112.0,
+            gear_rbrhud: 4,
+            ..Default::default()
+        };
+        r_i20.set_rbrhud_gauge_mode(1);
+        r_i20.set_rbrhud_telemetry(snap.clone(), RbrHudPhase::InRace, RbrHudOverlayPack::Off, 0.016);
+        let _ = r_i20.render_to_rgba8(64, 36, &cam).expect("i20 mode 1");
+        let (_, _, m1) = r_i20.readback_rbrhud_gauge_rgba8(0).expect("m1 readback");
+
+        let m_next = r_i20.cycle_rbrhud_gauge_mode();
+        assert_eq!(m_next, 2);
+        r_i20.set_rbrhud_telemetry(snap, RbrHudPhase::InRace, RbrHudOverlayPack::Off, 0.016);
+        let _ = r_i20.render_to_rgba8(64, 36, &cam).expect("i20 mode 2");
+        let (_, _, m2) = r_i20.readback_rbrhud_gauge_rgba8(0).expect("m2 readback");
+        let mode_diff = m1
+            .iter()
+            .zip(&m2)
+            .filter(|(a, b)| a.abs_diff(**b) > 8)
+            .count();
+        assert!(
+            mode_diff > 500,
+            "cycling End key from mode 1 -> mode 2 on i20_rally2 must change gauge pixels (diff={mode_diff})"
+        );
+    }
+
+    // 4. 2D Overlays (`default_in_race.ini` & `RallyClean.ini`) + Zero VRAM when `Off`.
+    let mut ov_scene = SceneData::new();
+    ov_scene.game_root = Some(root.clone());
+    let mut r_ov = Renderer::new_headless(&ov_scene).expect("overlay renderer");
+    let ov_cam = Camera::look_at(Vec3::new(0.0, 2.0, 5.0), Vec3::ZERO, 55.0);
+    let ov_telem = RbrHudTelemetrySnapshot {
+        speed_kph: 138.0,
+        rpm: 6400.0,
+        rpm_limit: 7500.0,
+        gear_rbrhud: 5,
+        throttle: 0.85,
+        brake: 0.0,
+        race_time_s: 42.37,
+        distance_driven_m: 620.0,
+        stage_length_m: 1000.0,
+        ..Default::default()
+    };
+    r_ov.set_rbrhud_telemetry(ov_telem.clone(), RbrHudPhase::InRace, RbrHudOverlayPack::Off, 0.016);
+    let off_px = r_ov.render_to_rgba8(320, 180, &ov_cam).expect("off overlay");
+    assert_eq!(r_ov.rbrhud_overlay_last_vertex_count(), 0);
+    assert_eq!(
+        r_ov.rbrhud_overlay_cached_atlas_count(),
+        0,
+        "Off pack must allocate 0 overlay atlases (0 MB VRAM)"
+    );
+
+    r_ov.set_rbrhud_telemetry(
+        ov_telem.clone(),
+        RbrHudPhase::InRace,
+        RbrHudOverlayPack::Default,
+        0.5,
+    );
+    let def_px = r_ov.render_to_rgba8(320, 180, &ov_cam).expect("default overlay");
+    assert!(r_ov.rbrhud_overlay_last_vertex_count() > 0);
+    assert!(r_ov.rbrhud_overlay_cached_atlas_count() >= 1);
+    let def_delta = off_px
+        .iter()
+        .zip(&def_px)
+        .filter(|(a, b)| a.abs_diff(**b) > 8)
+        .count();
+    assert!(
+        def_delta > 200,
+        "default_in_race.ini overlay must visibly render onto frame (delta={def_delta})"
+    );
+
+    r_ov.set_rbrhud_telemetry(
+        ov_telem,
+        RbrHudPhase::InRace,
+        RbrHudOverlayPack::RallyClean,
+        0.5,
+    );
+    let rc_px = r_ov.render_to_rgba8(320, 180, &ov_cam).expect("rallyclean overlay");
+    assert!(r_ov.rbrhud_overlay_last_vertex_count() > 0);
+    let rc_delta = off_px
+        .iter()
+        .zip(&rc_px)
+        .filter(|(a, b)| a.abs_diff(**b) > 8)
+        .count();
+    assert!(
+        rc_delta > 200,
+        "RallyClean.ini overlay must visibly render onto frame (delta={rc_delta})"
+    );
+
+    // 5. Retail non-RBRHUD car (`XSARA`): zero gauge targets, zero emissive mask regressions.
+    if root.join("Cars/XSARA/XSARA.sgc").is_file() {
+        let mut xsara = SceneData::new();
+        load_car_into_scene(&root, &CarLoadOptions::new("Cars/XSARA/XSARA.sgc"), &mut xsara)
+            .expect("load XSARA");
+        assert!(xsara.rbrhud_gauges.is_empty());
+        assert!(
+            xsara
+                .draws
+                .iter()
+                .all(|d| (d.car_wear_flags & CAR_WEAR_FLAG_EMISSIVE_MASK) == 0),
+            "retail XSARA has no RBRHUD gauge and must keep zero emissive mask flags"
+        );
+    }
+}

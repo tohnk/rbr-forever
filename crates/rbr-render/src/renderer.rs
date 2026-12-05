@@ -23,7 +23,7 @@ use crate::fence_cloth::{
     FenceCarCollider, FenceClothChainDef, FenceClothSim, FenceClothStepReport, FenceVertexUpload,
 };
 use crate::hud::{
-    HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, SetupOverlayState,
+    HudDashMode, HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, SetupOverlayState,
     UiLocaleLabels, car_turntable_rects,
 };
 use crate::live_world::{LiveWorldRenderer, contains_ascii_ci};
@@ -34,6 +34,10 @@ use crate::particle_atlas::ShippedSpriteAtlases;
 use crate::postprocess::{
     DepthOfFieldParams, HDR_FORMAT, PostProcessRenderer, adapter_supports_hdr_msaa_4x,
     sanitize_msaa_samples,
+};
+use crate::rbrhud::{
+    RbrHudGaugeRenderer, RbrHudOverlayPack, RbrHudOverlayRenderer, RbrHudPhase,
+    RbrHudTelemetrySnapshot,
 };
 use crate::scene::{
     AnimatedCharacterInstance, Atmosphere, BRAKEDISC_SLOT_BASE, BtbShaderMode, CarLampRole,
@@ -460,6 +464,12 @@ pub struct Renderer {
     windscreen_renderer: WindscreenRenderer,
     shipped_sprite_textures_loaded: usize,
     hud_renderer: HudRenderer,
+    rbrhud_gauge_renderer: RbrHudGaugeRenderer,
+    rbrhud_overlay_renderer: RbrHudOverlayRenderer,
+    rbrhud_telemetry: RbrHudTelemetrySnapshot,
+    rbrhud_phase: RbrHudPhase,
+    rbrhud_overlay_pack: RbrHudOverlayPack,
+    rbrhud_dt_s: f32,
     turntable_renderer: CarTurntableRenderer,
     hud_state: Option<HudState>,
     menu_state: Option<MenuOverlayState>,
@@ -1129,6 +1139,11 @@ impl Renderer {
         let default_black_view =
             upload_rgba8(&device, &queue, "<black>", 1, 1, &[0, 0, 0, 255]);
 
+        let mut rbrhud_gauge_renderer = RbrHudGaugeRenderer::new(&device);
+        let mut rbrhud_gauge_views = rbrhud_gauge_renderer.load_for_scene(&device, &queue, scene);
+        let mut rbrhud_overlay_renderer = RbrHudOverlayRenderer::new(&device, config.color_format);
+        rbrhud_overlay_renderer.set_game_root(scene.game_root.as_deref());
+
         let scene_gpu = build_scene_gpu_resources(
             &device,
             &queue,
@@ -1140,6 +1155,7 @@ impl Renderer {
             &default_normal_view,
             &default_black_view,
             scene,
+            &mut rbrhud_gauge_views,
         );
         let has_3d_mirror_mesh = scene_gpu.has_3d_mirror_mesh;
 
@@ -1227,9 +1243,9 @@ impl Renderer {
         let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
-        // all persistent sub-renderers (`34` at MSAA 1×, `39` at MSAA 4× with 1× mirror variants).
+        // all persistent sub-renderers (`36` at MSAA 1×, `41` at MSAA 4× with 1× mirror variants).
         let core_pipelines = if mirror_pipelines_1x.is_some() { 17u64 } else { 12u64 };
-        let sub_pipelines = 1 + 1 + 1 + 2 + 1 + 5 + 1 + 10;
+        let sub_pipelines = 1 + 1 + 1 + 2 + 1 + 5 + 1 + 10 + 2;
         let pipelines_compiled = core_pipelines + sub_pipelines;
         let loaded_game_root = scene.game_root.clone();
         let game_root_atlas_uploads = u64::from(loaded_game_root.is_some());
@@ -1347,6 +1363,12 @@ impl Renderer {
             windscreen_renderer,
             shipped_sprite_textures_loaded,
             hud_renderer,
+            rbrhud_gauge_renderer,
+            rbrhud_overlay_renderer,
+            rbrhud_telemetry: RbrHudTelemetrySnapshot::default(),
+            rbrhud_phase: RbrHudPhase::InRace,
+            rbrhud_overlay_pack: RbrHudOverlayPack::Off,
+            rbrhud_dt_s: 0.0,
             turntable_renderer,
             hud_state: None,
             menu_state: None,
@@ -1383,12 +1405,16 @@ impl Renderer {
             );
             self.hud_renderer.reload_icon_atlas(&self.queue, root);
             self.hud_renderer.reload_countdown_atlas(&self.queue, root);
+            self.rbrhud_overlay_renderer.set_game_root(root);
             self.lm_driver_config = root.map(load_lm_driver_config).unwrap_or_default();
             self.loaded_game_root = scene.game_root.clone();
             self.game_root_atlas_uploads += 1;
         }
 
         // 3. Upload only per-scene GPU resources (VB/IB/DrawUniforms/scene textures/sorted draws).
+        let mut rbrhud_gauge_views =
+            self.rbrhud_gauge_renderer
+                .load_for_scene(&self.device, &self.queue, scene);
         let scene_gpu = build_scene_gpu_resources(
             &self.device,
             &self.queue,
@@ -1400,6 +1426,7 @@ impl Renderer {
             &self.default_normal_view,
             &self.default_black_view,
             scene,
+            &mut rbrhud_gauge_views,
         );
         let fence_cloth_sim =
             build_remapped_fence_sim(&scene.fence_chains, &scene_gpu.orig_draw_to_sorted);
@@ -1619,8 +1646,81 @@ impl Renderer {
         self.knocked_prop_deltas.clear();
         self.reset_triggered_characters();
         self.reset_fence_cloth();
+        self.rbrhud_overlay_renderer.reset_timers();
         self.screen_fade_alpha = 0.0;
         self.env_cubemap.reset_for_scene();
+    }
+
+    /// Updates live telemetry and overlay settings feeding RSF `Plugins/RBRHUD/` 3D gauges and
+    /// 2D screen overlays for the upcoming rendered frame.
+    pub fn set_rbrhud_telemetry(
+        &mut self,
+        telemetry: RbrHudTelemetrySnapshot,
+        phase: RbrHudPhase,
+        overlay_pack: RbrHudOverlayPack,
+        dt_s: f32,
+    ) {
+        self.rbrhud_telemetry = telemetry;
+        self.rbrhud_phase = phase;
+        self.rbrhud_overlay_pack = overlay_pack;
+        self.rbrhud_dt_s = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+    }
+
+    /// Cycles the active 3D cockpit gauge display mode (`1..=max_mode`, `End` key in retail RBRHUD).
+    pub fn cycle_rbrhud_gauge_mode(&mut self) -> u32 {
+        self.rbrhud_gauge_renderer.cycle_mode()
+    }
+
+    /// Explicitly sets the active 3D cockpit gauge display mode (clamped to `1..=max_mode`).
+    pub fn set_rbrhud_gauge_mode(&mut self, mode: u32) {
+        self.rbrhud_gauge_renderer.set_mode(mode);
+    }
+
+    /// Active 3D cockpit gauge display mode (`1..=max_mode`).
+    #[must_use]
+    pub fn rbrhud_gauge_active_mode(&self) -> u32 {
+        self.rbrhud_gauge_renderer.active_mode
+    }
+
+    /// Maximum 3D cockpit gauge display mode supported by the loaded car (`>= 1`).
+    #[must_use]
+    pub fn rbrhud_gauge_max_mode(&self) -> u32 {
+        self.rbrhud_gauge_renderer.max_mode
+    }
+
+    /// Number of active live 3D cockpit gauge offscreen RT targets on the loaded car.
+    #[must_use]
+    pub fn rbrhud_gauge_target_count(&self) -> usize {
+        self.rbrhud_gauge_renderer.target_count()
+    }
+
+    /// Number of textured vertices emitted by 3D cockpit gauges on the previous frame.
+    #[must_use]
+    pub fn rbrhud_gauge_last_vertex_count(&self) -> usize {
+        self.rbrhud_gauge_renderer.last_vertex_count
+    }
+
+    /// Number of textured vertices emitted by 2D RBRHUD overlays on the previous frame.
+    #[must_use]
+    pub fn rbrhud_overlay_last_vertex_count(&self) -> usize {
+        self.rbrhud_overlay_renderer.last_vertex_count
+    }
+
+    /// Number of PNG/DDS overlay atlases currently cached on GPU (`0` while `Off`).
+    #[must_use]
+    pub fn rbrhud_overlay_cached_atlas_count(&self) -> usize {
+        self.rbrhud_overlay_renderer.cached_atlas_count()
+    }
+
+    /// Reads back the live GPU offscreen texture of 3D gauge target `target_idx` (for tests).
+    #[must_use]
+    pub fn readback_rbrhud_gauge_rgba8(&self, target_idx: usize) -> Option<(u32, u32, Vec<u8>)> {
+        self.rbrhud_gauge_renderer
+            .readback_target_rgba8(&self.device, &self.queue, target_idx)
     }
 
     /// Sets the retail full-screen black fade overlay alpha (`0.0..=1.0`, used by Call-for-Help
@@ -3720,6 +3820,16 @@ impl Renderer {
                 label: Some("rbr_frame_encoder"),
             });
 
+        // Update live RSF `Plugins/RBRHUD/gauges/` offscreen RTs BEFORE the 3D scene pass so
+        // cockpit cluster surfaces immediately sample fresh gauges this frame.
+        self.rbrhud_gauge_renderer.render_frame(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &self.rbrhud_telemetry,
+            self.rbrhud_dt_s,
+        );
+
         // 0. Real-time 3-cascade directional sunlight shadow map depth passes (`2048×2048 × 3`).
         if self.shadows_enabled {
             let opaque_shadow_slice =
@@ -5243,6 +5353,30 @@ impl Renderer {
             None
         };
 
+        let rbrhud_overlay_visible = self.rbrhud_overlay_pack != RbrHudOverlayPack::Off
+            && self.menu_state.is_none()
+            && self.loading_state.is_none()
+            && self.setup_state.is_none()
+            && self.hud_state.as_ref().is_none_or(|h| {
+                h.dash_mode != HudDashMode::Off
+                    && h.pause_menu.is_none()
+                    && h.stage_results.is_none()
+                    && h.pacenote_editor.is_none()
+            });
+        self.rbrhud_overlay_renderer.render(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            target_view,
+            (width, height),
+            self.rbrhud_overlay_pack,
+            self.rbrhud_phase,
+            &self.rbrhud_telemetry,
+            self.rbrhud_dt_s,
+            rbrhud_overlay_visible,
+        );
+        self.rbrhud_dt_s = 0.0;
+
         if self.hud_state.is_some()
             || self.menu_state.is_some()
             || self.loading_state.is_some()
@@ -5521,19 +5655,24 @@ fn build_scene_gpu_resources(
     default_normal_view: &wgpu::TextureView,
     default_black_view: &wgpu::TextureView,
     scene: &SceneData,
+    view_overrides: &mut BTreeMap<usize, wgpu::TextureView>,
 ) -> SceneGpuResources {
     // Upload all scene textures respecting per-texture linear vs sRGB color space (`RR-5`, `RR-8`);
     // reserve virtual indices for persistent default views so zero extra 1×1 fallback textures
-    // are created per scene load.
+    // are created per scene load. Live RSF 3D gauge RTs swap directly into their `tex_idx` slots.
     let mut tex_views: Vec<wgpu::TextureView> = Vec::with_capacity(scene.textures.len());
     for (idx, asset) in scene.textures.iter().enumerate() {
-        tex_views.push(upload_texture_with_space(
-            device,
-            queue,
-            asset,
-            supports_bc,
-            scene.is_texture_linear(idx),
-        ));
+        if let Some(override_view) = view_overrides.remove(&idx) {
+            tex_views.push(override_view);
+        } else {
+            tex_views.push(upload_texture_with_space(
+                device,
+                queue,
+                asset,
+                supports_bc,
+                scene.is_texture_linear(idx),
+            ));
+        }
     }
     let scene_tex_len = tex_views.len();
     let default_white_slot = scene_tex_len;
