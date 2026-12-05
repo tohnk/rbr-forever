@@ -86,6 +86,22 @@ impl FidelityMode {
     pub const fn fixes_outside_assistance_double_charge(self) -> bool {
         matches!(self, Self::StageBEnhanced)
     }
+
+    /// `STAGE-B-S2-1`: restores missing `is_steered` guard in retail
+    /// `CWheel::UpdateKnuckleAngVelLocal` (`rbr_sse_non4gb:0x0053aef0`) so unsteered rear toe
+    /// links never inject phantom steering-rate wheel gyroscopic precession torque.
+    #[must_use]
+    pub const fn fixes_rear_wheel_gyro_steer_rate(self) -> bool {
+        matches!(self, Self::StageBEnhanced)
+    }
+
+    /// `STAGE-B-S4-2`: accumulates stage race time in `f64` instead of retail's single-`f32`
+    /// `CHUD+0x140` accumulator (`rbr_sse_non4gb:0x00573d90`), eliminating multi-second drift on
+    /// long stages while keeping Stage A (`AuthenticNgp75`) 0-ULP faithful to retail `CHUD+0x140`.
+    #[must_use]
+    pub const fn uses_f64_stage_clock(self) -> bool {
+        matches!(self, Self::StageBEnhanced)
+    }
 }
 
 #[cfg(test)]
@@ -98,6 +114,10 @@ mod tests {
         assert_eq!(FidelityMode::AuthenticNgp75.hud_badge(), None);
         assert_eq!(FidelityMode::StageBEnhanced.hud_badge(), Some("STAGE B"));
         assert!(!FidelityMode::AuthenticNgp75.fixes_outside_assistance_double_charge());
+        assert!(!FidelityMode::AuthenticNgp75.fixes_rear_wheel_gyro_steer_rate());
+        assert!(!FidelityMode::AuthenticNgp75.uses_f64_stage_clock());
+        assert!(FidelityMode::StageBEnhanced.fixes_rear_wheel_gyro_steer_rate());
+        assert!(FidelityMode::StageBEnhanced.uses_f64_stage_clock());
         assert!(FidelityMode::StageBEnhanced.fixes_outside_assistance_double_charge());
         assert_eq!(
             FidelityMode::AuthenticNgp75.toggle(),

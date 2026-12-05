@@ -701,6 +701,8 @@ fn replay_rpl_gho_ghc_rbrrpl_and_records_enforce_consistency_and_utf8() {
             stage_time_s: 10.0,
             penalties_s: 0.0,
             sample_hz: 30.0,
+            stage_condition: None,
+            stage_wear: None,
         },
         frames: vec![
             ReplayFrame {

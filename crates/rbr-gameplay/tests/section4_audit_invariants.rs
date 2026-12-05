@@ -271,6 +271,8 @@ fn g1_1_driveline_continuity_on_shipped_bergheim_and_school_a8_and_a9() {
                 stage_time_s: 0.066,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![
                 make_frame(0.000, respawn_pos, 0),
@@ -1545,6 +1547,8 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
             stage_time_s: 1.0,
             penalties_s: 0.0,
             sample_hz: 30.0,
+            stage_condition: None,
+            stage_wear: None,
         },
         frames: vec![zero_frame],
     };
@@ -3923,8 +3927,8 @@ fn def_s4_2_stage_a_exact_single_f32_chud_140_parity_and_external_mutation_resyn
     let mut s_mut = StageSession::from_parts(
         "Harwood".to_string(),
         10,
-        dl,
-        markers,
+        dl.clone(),
+        markers.clone(),
         PaceNoteScheduler::new(
             Vec::new(),
             PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
@@ -3940,5 +3944,38 @@ fn def_s4_2_stage_a_exact_single_f32_chud_140_parity_and_external_mutation_resyn
         evs.iter()
             .any(|e| matches!(e, StageEvent::StageFinished { .. })),
         "direct field mutation past 1800 s must still trigger StageTimeLimit retirement"
+    );
+
+    // Stage B (`STAGE-B-S4-2`): drift-free `f64` stage clock stays within <0.1 ms of exact
+    // 335.0 s wall-clock (18,000 * 1/60 + 35 s), whereas Stage A matches retail `334.96274 s`.
+    let mut sess_b = StageSession::from_parts(
+        "Harwood".to_string(),
+        10,
+        dl,
+        markers,
+        PaceNoteScheduler::new(
+            Vec::new(),
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        ),
+        Vec3::ZERO,
+        true,
+    );
+    sess_b.set_outside_assistance_rule(OutsideAssistanceRule::DamageRealistic);
+    sess_b.set_fidelity_mode(rbr_formats::FidelityMode::StageBEnhanced);
+    for frame in 0..18_000usize {
+        if frame == 121 {
+            assert!(sess_b.trigger_call_for_help().is_some());
+        }
+        let _ = sess_b.update(&veh, &CarInputs::default(), dt);
+    }
+    let exact_wall_s = (18_000.0 * f64::from(dt) + 35.0) as f32;
+    assert!(
+        (sess_b.total_time_s() - exact_wall_s).abs() < 1e-4,
+        "STAGE-B-S4-2 f64 clock must match exact wall-clock {exact_wall_s:.5} within 0.1 ms, got {:.5}",
+        sess_b.total_time_s()
+    );
+    assert!(
+        (sess_b.total_time_s() - sess.total_time_s()).abs() > 0.02,
+        "Stage B f64 clock must diverge cleanly from retail single-f32 drift (~37 ms)"
     );
 }

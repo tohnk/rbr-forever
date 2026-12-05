@@ -397,8 +397,10 @@ pub struct StageSession {
     /// Retail single-`f32` `CHUD+0x140` combined stage clock + penalties accumulator
     /// (`rbr_sse_non4gb:0x0048260d -> 0x00576710 -> 0x00573d90`, `DEF-S4-2`).
     hud_clock_s: f32,
+    /// Drift-free `f64` driving time accumulator for opt-in `FidelityMode::StageBEnhanced` (`STAGE-B-S4-2`).
+    race_time_f64_s: f64,
     /// Last internally synchronized `race_time_s.to_bits()` / `penalties_s.to_bits()` so direct
-    /// public field mutations transparently re-anchor `hud_clock_s`.
+    /// public field mutations transparently re-anchor `hud_clock_s` and `race_time_f64_s`.
     synced_race_time_bits: u32,
     synced_penalties_bits: u32,
     pub false_start: bool,
@@ -613,6 +615,7 @@ impl StageSession {
             race_time_s: 0.0,
             penalties_s: 0.0,
             hud_clock_s: 0.0,
+            race_time_f64_s: 0.0,
             synced_race_time_bits: 0.0f32.to_bits(),
             synced_penalties_bits: 0.0f32.to_bits(),
             false_start: false,
@@ -673,6 +676,7 @@ impl StageSession {
         self.race_time_s = 0.0;
         self.penalties_s = 0.0;
         self.hud_clock_s = 0.0;
+        self.race_time_f64_s = 0.0;
         self.record_clock_sync();
         self.false_start = false;
         self.split1_s = None;
@@ -755,16 +759,31 @@ impl StageSession {
     fn sync_clocks_before_write(&mut self) {
         if self.is_clock_externally_mutated() {
             self.hud_clock_s = self.race_time_s + self.penalties_s;
+            self.race_time_f64_s = f64::from(self.race_time_s);
             self.record_clock_sync();
         }
     }
 
-    /// Total time including penalties, matching retail single-`f32` `CHUD+0x140` accumulation
-    /// (`rbr_sse_non4gb:0x0048260d -> 0x00576710 -> 0x00573d90`, `DEF-S4-2`).
+    #[inline]
+    fn effective_raw_time_s(&self) -> f32 {
+        if self.is_clock_externally_mutated() {
+            self.race_time_s
+        } else if self.fidelity_mode.uses_f64_stage_clock() {
+            self.race_time_f64_s as f32
+        } else {
+            self.race_time_s
+        }
+    }
+
+    /// Total time including penalties:
+    /// - Stage A (`AuthenticNgp75`): exact retail single-`f32` `CHUD+0x140` accumulation (`DEF-S4-2`).
+    /// - Stage B (`StageBEnhanced`): drift-free `f64` stage clock + penalties (`STAGE-B-S4-2`).
     #[must_use]
     pub fn total_time_s(&self) -> f32 {
         if self.is_clock_externally_mutated() {
             self.race_time_s + self.penalties_s
+        } else if self.fidelity_mode.uses_f64_stage_clock() {
+            (self.race_time_f64_s + f64::from(self.penalties_s)) as f32
         } else {
             self.hud_clock_s
         }
@@ -860,6 +879,11 @@ impl StageSession {
             } else {
                 self.hud_clock_s
             },
+            race_time_f64_s: if self.is_clock_externally_mutated() {
+                f64::from(self.race_time_s)
+            } else {
+                self.race_time_f64_s
+            },
             false_start: self.false_start,
             split1_s: self.split1_s,
             split2_s: self.split2_s,
@@ -907,6 +931,7 @@ impl StageSession {
         self.race_time_s = snap.race_time_s;
         self.penalties_s = snap.penalties_s;
         self.hud_clock_s = snap.hud_clock_s;
+        self.race_time_f64_s = snap.race_time_f64_s;
         self.record_clock_sync();
         self.false_start = snap.false_start;
         self.split1_s = snap.split1_s;
@@ -1012,6 +1037,7 @@ impl StageSession {
         self.race_time_s = 0.0;
         self.penalties_s = 0.0;
         self.hud_clock_s = 0.0;
+        self.race_time_f64_s = 0.0;
         self.record_clock_sync();
         self.false_start = false;
         self.split1_s = None;
@@ -1480,6 +1506,7 @@ impl StageSession {
                 self.race_time_s += rem;
                 self.penalties_s += penalty_s;
                 self.hud_clock_s = (self.hud_clock_s + rem) + penalty_s;
+                self.race_time_f64_s += f64::from(rem);
                 self.record_clock_sync();
                 self.phase = StagePhase::Running;
                 events.push(StageEvent::FalseStart { penalty_s });
@@ -1517,6 +1544,7 @@ impl StageSession {
                 self.phase = StagePhase::Running;
                 self.race_time_s += dt;
                 self.hud_clock_s += dt;
+                self.race_time_f64_s += f64::from(dt);
                 self.record_clock_sync();
                 self.last_beep_sent = Some(0);
                 events.push(StageEvent::CountdownBeep(0));
@@ -1563,6 +1591,7 @@ impl StageSession {
                 }
                 self.race_time_s += dt;
                 self.hud_clock_s += dt;
+                self.race_time_f64_s += f64::from(dt);
                 self.record_clock_sync();
             }
             self.max_speed_kmh = self.max_speed_kmh.max(vehicle.speed_kmh);
@@ -1820,7 +1849,7 @@ impl StageSession {
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
         let result = StageResult {
-            raw_time_s: self.race_time_s,
+            raw_time_s: self.effective_raw_time_s(),
             penalties_s: self.penalties_s,
             total_time_s: self.total_time_s(),
             split1_s: self.split1_s,
@@ -1861,7 +1890,7 @@ impl StageSession {
         self.rescue_heli_retire_countdown_s = None;
         self.terminal_damage_timer_s = 0.0;
         let result = StageResult {
-            raw_time_s: self.race_time_s,
+            raw_time_s: self.effective_raw_time_s(),
             penalties_s: self.penalties_s,
             total_time_s: self.total_time_s(),
             split1_s: self.split1_s,
@@ -1901,7 +1930,7 @@ impl StageSession {
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
         let result = StageResult {
-            raw_time_s: self.race_time_s,
+            raw_time_s: self.effective_raw_time_s(),
             penalties_s: self.penalties_s,
             total_time_s: self.total_time_s(),
             split1_s: self.split1_s,

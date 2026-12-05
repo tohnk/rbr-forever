@@ -139,8 +139,63 @@ pub fn unwrap_replay_wheel_delta(
     raw + k * std::f32::consts::TAU
 }
 
+/// Road/surface wear variant inside `Maps/*_textures.rbz` and `Maps/*.mat` (`RR-11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StageWear {
+    New,
+    #[default]
+    Normal,
+    Worn,
+}
+
+impl StageWear {
+    #[must_use]
+    pub const fn as_folder(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Normal => "normal",
+            Self::Worn => "worn",
+        }
+    }
+
+    #[must_use]
+    pub fn from_folder(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "new" => Some(Self::New),
+            "normal" => Some(Self::Normal),
+            "worn" => Some(Self::Worn),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::New => 0,
+            Self::Normal => 1,
+            Self::Worn => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_u8(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::New),
+            1 => Some(Self::Normal),
+            2 => Some(Self::Worn),
+            _ => None,
+        }
+    }
+}
+
+/// Optional trailing `RBRRPL01` metadata extension signature (`version 1`: wear & condition).
+const RBRRPL_EXT_MAGIC: &[u8; 4] = b"RBRX";
+const RBRRPL_EXT_VERSION: u8 = 1;
+const RBRRPL_EXT_FLAG_HAS_WEAR: u8 = 0x01;
+const RBRRPL_EXT_FLAG_HAS_CONDITION: u8 = 0x02;
+
 /// Metadata header for a saved rally replay / ghost run.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ReplayHeader {
     pub stage_spec: String,
     pub car_path: String,
@@ -148,6 +203,24 @@ pub struct ReplayHeader {
     pub stage_time_s: f32,
     pub penalties_s: f32,
     pub sample_hz: f32,
+    /// Optional recorded stage moisture/condition (`"dry"`, `"damp"`, `"wet"`), persisted in
+    /// backward-compatible trailing `RBRX` v1 extension bytes.
+    pub stage_condition: Option<String>,
+    /// Optional recorded stage surface wear (`New`/`Normal`/`Worn`), persisted in
+    /// backward-compatible trailing `RBRX` v1 extension bytes.
+    pub stage_wear: Option<StageWear>,
+}
+
+impl ReplayHeader {
+    /// Returns the recorded surface wear, defaulting to [`StageWear::Normal`] for legacy files
+    /// without an `RBRX` trailer.
+    #[must_use]
+    pub const fn effective_stage_wear(&self) -> StageWear {
+        match self.stage_wear {
+            Some(w) => w,
+            None => StageWear::Normal,
+        }
+    }
 }
 
 /// One sampled vehicle telemetry & pose frame stored inside a replay file.
@@ -292,6 +365,33 @@ impl ReplayRecording {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
+        // Emit backward- and forward-compatible `RBRX` v1 trailer ONLY when wear or condition
+        // metadata is populated, keeping `None`/`None` encodings 100% byte-identical to legacy files.
+        let cond_opt = self
+            .header
+            .stage_condition
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if self.header.stage_wear.is_some() || cond_opt.is_some() {
+            let mut flags = 0u8;
+            let wear_code = if let Some(w) = self.header.stage_wear {
+                flags |= RBRRPL_EXT_FLAG_HAS_WEAR;
+                w.to_u8()
+            } else {
+                StageWear::Normal.to_u8()
+            };
+            if cond_opt.is_some() {
+                flags |= RBRRPL_EXT_FLAG_HAS_CONDITION;
+            }
+            out.extend_from_slice(RBRRPL_EXT_MAGIC);
+            out.push(RBRRPL_EXT_VERSION);
+            out.push(flags);
+            out.push(wear_code);
+            if let Some(cond) = cond_opt {
+                write_len_str(&mut out, cond);
+            }
+        }
         out
     }
 
@@ -390,6 +490,33 @@ impl ReplayRecording {
             });
         }
 
+        let mut stage_condition = None;
+        let mut stage_wear = None;
+        if r.remaining() >= 4 && &r.as_slice()[r.pos()..r.pos() + 4] == RBRRPL_EXT_MAGIC {
+            let _magic = r.read_array::<4>()?;
+            let version = r.read_u8()?;
+            let flags = r.read_u8()?;
+            let wear_code = r.read_u8()?;
+            if version == RBRRPL_EXT_VERSION {
+                if (flags & RBRRPL_EXT_FLAG_HAS_WEAR) != 0 {
+                    let wear = StageWear::from_u8(wear_code).ok_or_else(|| {
+                        FormatError::InvalidData {
+                            context: "replay",
+                            detail: format!("invalid RBRX stage wear code {wear_code}"),
+                        }
+                    })?;
+                    stage_wear = Some(wear);
+                }
+                if (flags & RBRRPL_EXT_FLAG_HAS_CONDITION) != 0 {
+                    let cond = read_len_str(&mut r)?;
+                    let trimmed = cond.trim();
+                    if !trimmed.is_empty() {
+                        stage_condition = Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             header: ReplayHeader {
                 stage_spec,
@@ -398,6 +525,8 @@ impl ReplayRecording {
                 stage_time_s,
                 penalties_s,
                 sample_hz,
+                stage_condition,
+                stage_wear,
             },
             frames,
         })
@@ -1269,6 +1398,8 @@ impl GhoGhostFile {
                 stage_time_s: duration,
                 penalties_s: 0.0,
                 sample_hz,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames,
         }
@@ -2881,6 +3012,8 @@ mod tests {
                 stage_time_s: 12.5,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![
                 ReplayFrame {
@@ -3052,6 +3185,8 @@ mod tests {
                 stage_time_s: 1.0 / 30.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![f0, f1],
         };
@@ -3653,5 +3788,93 @@ mod tests {
         let parsed_l1 = RplReplayFile::parse(&rpl_l1.encode_v8()).expect("parse Latin-1 v8 rpl");
         assert_eq!(parsed_l1.name, "Sébastien");
         assert_eq!(parsed_l1.embedded_setup_lsp, rpl_l1.embedded_setup_lsp);
+    }
+
+    #[test]
+    fn rbrrpl_rbrx_stage_wear_and_condition_roundtrip_compat_and_validation() {
+        let base_header = ReplayHeader {
+            stage_spec: "Maps/track-10_O".to_string(),
+            car_path: "Cars/xsara/xsara.sgc".to_string(),
+            physics_pack: "c_xsara".to_string(),
+            stage_time_s: 42.5,
+            penalties_s: 0.0,
+            sample_hz: 30.0,
+            stage_condition: None,
+            stage_wear: None,
+        };
+        let frame = ReplayFrame {
+            time_s: 0.0,
+            car_origin_phys: [1.0, 2.0, 3.0],
+            orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            speed_kmh: 50.0,
+            engine_rpm: 4000.0,
+            gear_idx: 3,
+            surface_id: 0,
+            flags: 0,
+            throttle: 0.5,
+            brake: 0.0,
+            steer: 0.1,
+            handbrake: 0.0,
+            wheel_steer: [0.0; 4],
+            wheel_spin: [0.0; 4],
+            wheel_jounce: [0.0; 4],
+        };
+
+        // 1. Legacy None/None encodes ZERO trailing RBRX bytes and decodes with effective_stage_wear == Normal.
+        let legacy_rec = ReplayRecording {
+            header: base_header.clone(),
+            frames: vec![frame],
+        };
+        let legacy_bytes = legacy_rec.encode();
+        assert!(
+            !legacy_bytes.windows(4).any(|w| w == b"RBRX"),
+            "None/None header must not emit trailing RBRX bytes"
+        );
+        let legacy_parsed = ReplayRecording::parse(&legacy_bytes).expect("parse legacy rbrrpl");
+        assert_eq!(legacy_parsed.header.stage_wear, None);
+        assert_eq!(legacy_parsed.header.stage_condition, None);
+        assert_eq!(legacy_parsed.header.effective_stage_wear(), StageWear::Normal);
+
+        // 2. Round-trip Worn + "wet" through RBRX v1 while preserving RBRRPL01 magic & stage hint.
+        let worn_rec = ReplayRecording {
+            header: ReplayHeader {
+                stage_condition: Some("wet".to_string()),
+                stage_wear: Some(StageWear::Worn),
+                ..base_header
+            },
+            frames: vec![frame],
+        };
+        let worn_bytes = worn_rec.encode();
+        assert_eq!(&worn_bytes[..8], REPLAY_MAGIC);
+        assert_eq!(
+            peek_replay_stage_hint_bytes(&worn_bytes, Some(worn_bytes.len() as u64))
+                .and_then(|(_, spec)| spec)
+                .as_deref(),
+            Some("Maps/track-10_O")
+        );
+        let worn_parsed = ReplayRecording::parse(&worn_bytes).expect("parse RBRX v1 rbrrpl");
+        assert_eq!(worn_parsed.header.stage_wear, Some(StageWear::Worn));
+        assert_eq!(worn_parsed.header.effective_stage_wear(), StageWear::Worn);
+        assert_eq!(worn_parsed.header.stage_condition.as_deref(), Some("wet"));
+
+        // 3. Invalid wear_code > 2 rejected when HAS_WEAR bit is set.
+        let mut bad_wear = worn_bytes.clone();
+        let rbrx_pos = bad_wear.windows(4).position(|w| w == b"RBRX").unwrap();
+        bad_wear[rbrx_pos + 6] = 9;
+        assert!(ReplayRecording::parse(&bad_wear).is_err());
+
+        // 4. Truncated RBRX trailer rejected.
+        assert!(ReplayRecording::parse(&worn_bytes[..rbrx_pos + 6]).is_err());
+        assert!(ReplayRecording::parse(&worn_bytes[..worn_bytes.len() - 1]).is_err());
+
+        // 5. Unknown future RBRX version > 1 gracefully ignored (forward compatibility).
+        let mut future_ver = legacy_bytes;
+        future_ver.extend_from_slice(b"RBRX");
+        future_ver.push(2); // version 2
+        future_ver.push(0x01);
+        future_ver.push(99);
+        let parsed_future = ReplayRecording::parse(&future_ver).expect("ignore unknown RBRX v2");
+        assert_eq!(parsed_future.header.stage_wear, None);
+        assert_eq!(parsed_future.header.stage_condition, None);
     }
 }

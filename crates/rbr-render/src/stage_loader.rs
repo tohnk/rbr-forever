@@ -32,25 +32,7 @@ const STAGE_COORD_LIMIT: f32 = 50_000.0;
 /// never collide with sequential BTB `CollisionModel == 1` `prop_id` values (`RR-10`).
 const LBS_PROP_KEY_BIT: u32 = 0x8000_0000;
 
-/// Road/surface wear texture variant inside `Maps/*_textures.rbz` (`RR-11`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum StageWear {
-    New,
-    #[default]
-    Normal,
-    Worn,
-}
-
-impl StageWear {
-    #[must_use]
-    pub const fn as_folder(self) -> &'static str {
-        match self {
-            Self::New => "new",
-            Self::Normal => "normal",
-            Self::Worn => "worn",
-        }
-    }
-}
+pub use rbr_formats::StageWear;
 
 /// Options controlling stage loading.
 #[derive(Debug, Clone)]

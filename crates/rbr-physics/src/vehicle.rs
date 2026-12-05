@@ -618,6 +618,8 @@ pub struct VehicleSim {
     pub powertrain: PowertrainState,
     pub state: VehicleState,
     pub ffb_settings: FfbSettings,
+    /// Stage A/B fidelity mode (`AuthenticNgp75` default; `StageBEnhanced` fixes `STAGE-B-S2-1`).
+    fidelity_mode: rbr_formats::FidelityMode,
     ffb_torque_filtered: f32,
     gravity_z: f32,
     smoothed_steer: f32,
@@ -674,6 +676,7 @@ impl VehicleSim {
             powertrain,
             state: VehicleState::default(),
             ffb_settings: FfbSettings::default(),
+            fidelity_mode: rbr_formats::FidelityMode::default(),
             ffb_torque_filtered: 0.0,
             gravity_z,
             smoothed_steer: 0.0,
@@ -1014,6 +1017,18 @@ impl VehicleSim {
         self.wiper_moving_up = snap.wiper_moving_up;
         self.wiper_stroke_event = None;
         self.spare_wheels_remaining = snap.spare_wheels_remaining;
+    }
+
+    /// Updates the Stage A/B simulation fidelity mode (default `AuthenticNgp75`, preserved across
+    /// [`Self::reset`] and [`Self::restore_snapshot`]).
+    pub fn set_fidelity_mode(&mut self, mode: rbr_formats::FidelityMode) {
+        self.fidelity_mode = mode;
+    }
+
+    /// Returns the active Stage A/B simulation fidelity mode.
+    #[must_use]
+    pub const fn fidelity_mode(&self) -> rbr_formats::FidelityMode {
+        self.fidelity_mode
     }
 
     /// Resets the car to the stage start line, snapped flush onto the `.col` terrain surface
@@ -2003,8 +2018,14 @@ impl VehicleSim {
             // `CWheel::ComputeGyroscopicTorqueLocal` (`0x0053afb0`, called at `0x0053e879..0x0053e8ba`,
             // unpatched in `NGP.dll` rev 779): subtracts `omega_knuckle × (0.14 * omega_w * axle)`
             // from chassis torque on all 4 wheels (grounded + airborne), after kingpin FFB projection.
+            // Stage A (`AuthenticNgp75`) reproduces retail's missing `is_steered` guard on rear toe
+            // links (`0x0053aef0`); Stage B (`StageBEnhanced`, `STAGE-B-S2-1`) gates `steer_omega`
+            // strictly to `wcfg.is_steered`.
             const WHEEL_GYRO_SPIN_INERTIA_KG_M2: f32 = 0.14;
-            let steer_omega = if wcfg.strut.valid && pose.inv_rack.abs() > 0.001 {
+            let allow_steer_gyro =
+                !self.fidelity_mode.fixes_rear_wheel_gyro_steer_rate() || wcfg.is_steered;
+            let steer_omega = if allow_steer_gyro && wcfg.strut.valid && pose.inv_rack.abs() > 0.001
+            {
                 rack_vel * (pose.inv_arm / pose.inv_rack)
             } else {
                 0.0
