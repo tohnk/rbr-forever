@@ -1064,7 +1064,11 @@ impl VehicleSim {
         let engine_alive = target_damage.is_engine_alive();
 
         if reset_sim_time {
+            let preserved_bite_mode = self.powertrain.clutch_bite_mode;
+            let preserved_bite_thresh = self.powertrain.clutch_bite_threshold;
             self.powertrain = PowertrainState::new(&self.config);
+            self.powertrain.clutch_bite_mode = preserved_bite_mode;
+            self.powertrain.clutch_bite_threshold = preserved_bite_thresh;
             if target_damage.hydrolocked {
                 self.powertrain.water_intake_load = 1.0;
             }
@@ -2727,5 +2731,12 @@ mod snapshot_tests {
         assert_eq!(sim.powertrain.clutch_bite_mode, ClutchBiteMode::Synchro);
         assert!((sim.powertrain.clutch_bite_threshold - 0.60).abs() < 1e-6);
         assert!(!sim.state.gear_grinding);
+
+        // Audit B F-3: Stage Restart (`reset`) & Sector Jump (`reset_to_pose(..., true)`) must also
+        // preserve user clutch-bite mode and threshold instead of resetting to Normal/0.50.
+        sim.set_clutch_bite(ClutchBiteMode::Dogbox, 0.68);
+        sim.reset(&stage);
+        assert_eq!(sim.powertrain.clutch_bite_mode, ClutchBiteMode::Dogbox);
+        assert!((sim.powertrain.clutch_bite_threshold - 0.68).abs() < 1e-6);
     }
 }

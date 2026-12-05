@@ -728,12 +728,13 @@ impl ButtonBinding {
         self.device == other.device && self.button.same_source(&other.button)
     }
 
-    /// Encodes as `"<device_name>|<vid:pid>|<occ>|<button_token>"` (escaping `|` inside device name).
+    /// Encodes as `"<device_name>|<vid:pid>|<occ>|<button_token>"` (preserving literal `|` in
+    /// device names; [`Self::from_ini_value`] splits the 3 fixed trailing tokens from the right).
     #[must_use]
     pub fn to_ini_value(&self) -> String {
         let (dev_name, vp, occ) = match &self.device {
-            Some(d) => (d.name.replace('|', "/"), d.format_vid_pid(), d.occurrence),
-            None => (String::new(), String::new(), 0),
+            Some(d) => (d.name.as_str(), d.format_vid_pid(), d.occurrence),
+            None => ("", String::new(), 0),
         };
         encode_ini_quoted(&format!("{dev_name}|{vp}|{occ}|{}", self.button.to_token()))
     }
@@ -745,12 +746,18 @@ impl ButtonBinding {
             return None;
         }
         // Format: `<dev_name>|<vid_pid>|<occ>|<button_token>` (or legacy bare `<button_token>`).
-        let parts: Vec<&str> = trimmed.splitn(4, '|').collect();
-        if parts.len() == 4 {
-            let dev_name = parts[0].trim();
-            let vid_pid = HidDeviceKey::parse_vid_pid(parts[1]);
-            let occ = parts[2].trim().parse::<u8>().unwrap_or(0).min(63);
-            let button = HidButtonId::from_token(parts[3])?;
+        // Split from the right so literal `|` inside `<dev_name>` round-trips losslessly.
+        let mut rparts = trimmed.rsplitn(4, '|');
+        if let (Some(btn_tok), Some(occ_s), Some(vp_s), Some(dev_s)) = (
+            rparts.next(),
+            rparts.next(),
+            rparts.next(),
+            rparts.next(),
+        ) {
+            let dev_name = dev_s.trim();
+            let vid_pid = HidDeviceKey::parse_vid_pid(vp_s);
+            let occ = occ_s.trim().parse::<u8>().unwrap_or(0).min(63);
+            let button = HidButtonId::from_token(btn_tok)?;
             let device = if !dev_name.is_empty() || vid_pid.is_some() {
                 Some(HidDeviceKey::new(dev_name, vid_pid, occ))
             } else {
@@ -974,9 +981,9 @@ impl HShifterConfig {
             return Some(0);
         }
         if dogleg && max_gear <= 6 {
-            // RBRControls.dll!0x1002f232: physical slots 2..=6 map to gears 1..=5 (RBR indices 2..=6);
-            // physical slot 1 is unused in dogleg 5-speed mode.
-            if gate_idx >= 2 && gate_idx <= 6 {
+            // RBRControls.dll!0x1002f232 & 0x1002f2bd: physical slots 2..=max_gear map to
+            // gears 1..=(max_gear-1) (RBR indices 2..=max_gear); slot 1 is unused in dogleg mode.
+            if gate_idx >= 2 && gate_idx <= max_gear {
                 Some(gate_idx)
             } else {
                 None
@@ -1212,10 +1219,16 @@ impl JoyTriggerType {
 
     #[must_use]
     pub fn from_ini(raw: &str) -> Self {
+        Self::parse_ini_opt(raw).unwrap_or(Self::Instant)
+    }
+
+    #[must_use]
+    fn parse_ini_opt(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "short" | "shorthold" | "1" => Self::ShortHold,
-            "long" | "longhold" | "2" => Self::LongHold,
-            _ => Self::Instant,
+            "instant" | "0" => Some(Self::Instant),
+            "short" | "shorthold" | "1" => Some(Self::ShortHold),
+            "long" | "longhold" | "2" => Some(Self::LongHold),
+            _ => None,
         }
     }
 }
@@ -1241,10 +1254,16 @@ impl JoyContext {
 
     #[must_use]
     pub fn from_ini(raw: &str) -> Self {
+        Self::parse_ini_opt(raw).unwrap_or(Self::Driving)
+    }
+
+    #[must_use]
+    fn parse_ini_opt(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "all" | "0" => Self::All,
-            "menu" | "2" => Self::Menu,
-            _ => Self::Driving,
+            "all" | "0" => Some(Self::All),
+            "driving" | "1" => Some(Self::Driving),
+            "menu" | "2" => Some(Self::Menu),
+            _ => None,
         }
     }
 
@@ -1271,8 +1290,8 @@ impl JoyToKeyBinding {
     #[must_use]
     pub fn to_ini_value(&self) -> String {
         let (dev_name, vp, occ) = match &self.button.device {
-            Some(d) => (d.name.replace('|', "/"), d.format_vid_pid(), d.occurrence),
-            None => (String::new(), String::new(), 0),
+            Some(d) => (d.name.as_str(), d.format_vid_pid(), d.occurrence),
+            None => ("", String::new(), 0),
         };
         encode_ini_quoted(&format!(
             "{dev_name}|{vp}|{occ}|{}|{}|{}",
@@ -1288,38 +1307,72 @@ impl JoyToKeyBinding {
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("UNBOUND") {
             return None;
         }
-        let parts: Vec<&str> = trimmed.splitn(6, '|').collect();
-        if parts.len() >= 4 {
-            let dev_name = parts[0].trim();
-            let vid_pid = HidDeviceKey::parse_vid_pid(parts[1]);
-            let occ = parts[2].trim().parse::<u8>().unwrap_or(0).min(63);
-            let button = HidButtonId::from_token(parts[3])?;
-            let trigger = parts
-                .get(4)
-                .map_or(JoyTriggerType::Instant, |s| JoyTriggerType::from_ini(s));
-            let context = parts
-                .get(5)
-                .map_or(action.default_context(), |s| JoyContext::from_ini(s));
+        // Prefer 6-field format split from the right (`<dev>|<vp>|<occ>|<btn>|<trigger>|<ctx>`)
+        // so literal `|` in `<dev>` round-trips losslessly; fall back to 4-field `ButtonBinding`.
+        let mut r6 = trimmed.rsplitn(6, '|');
+        if let (Some(ctx_s), Some(trig_s), Some(btn_s), Some(occ_s), Some(vp_s), Some(dev_s)) = (
+            r6.next(),
+            r6.next(),
+            r6.next(),
+            r6.next(),
+            r6.next(),
+            r6.next(),
+        ) && let (Some(context), Some(trigger), Some(button), Ok(occ_raw)) = (
+            JoyContext::parse_ini_opt(ctx_s),
+            JoyTriggerType::parse_ini_opt(trig_s),
+            HidButtonId::from_token(btn_s),
+            occ_s.trim().parse::<u8>(),
+        ) {
+            let dev_name = dev_s.trim();
+            let vid_pid = HidDeviceKey::parse_vid_pid(vp_s);
+            let occ = occ_raw.min(63);
             let device = if !dev_name.is_empty() || vid_pid.is_some() {
                 Some(HidDeviceKey::new(dev_name, vid_pid, occ))
             } else {
                 None
             };
-            Some(Self {
+            return Some(Self {
                 action,
                 button: ButtonBinding { device, button },
                 trigger,
                 context,
-            })
-        } else {
-            let button = ButtonBinding::from_ini_value(trimmed)?;
-            Some(Self {
-                action,
-                button,
-                trigger: JoyTriggerType::Instant,
-                context: action.default_context(),
-            })
+            });
         }
+        // Legacy 5-field (`<dev>|<vp>|<occ>|<btn>|<trigger>`) fallback:
+        let mut r5 = trimmed.rsplitn(5, '|');
+        if let (Some(trig_s), Some(btn_s), Some(occ_s), Some(vp_s), Some(dev_s)) = (
+            r5.next(),
+            r5.next(),
+            r5.next(),
+            r5.next(),
+            r5.next(),
+        ) && let (Some(trigger), Some(button), Ok(occ_raw)) = (
+            JoyTriggerType::parse_ini_opt(trig_s),
+            HidButtonId::from_token(btn_s),
+            occ_s.trim().parse::<u8>(),
+        ) {
+            let dev_name = dev_s.trim();
+            let vid_pid = HidDeviceKey::parse_vid_pid(vp_s);
+            let occ = occ_raw.min(63);
+            let device = if !dev_name.is_empty() || vid_pid.is_some() {
+                Some(HidDeviceKey::new(dev_name, vid_pid, occ))
+            } else {
+                None
+            };
+            return Some(Self {
+                action,
+                button: ButtonBinding { device, button },
+                trigger,
+                context: action.default_context(),
+            });
+        }
+        let button = ButtonBinding::from_ini_value(trimmed)?;
+        Some(Self {
+            action,
+            button,
+            trigger: JoyTriggerType::Instant,
+            context: action.default_context(),
+        })
     }
 }
 
@@ -1726,5 +1779,47 @@ seq_debounce_ms = 99999
 
         let fiesta = info.lookup("Ford Fiesta R5").expect("Ford Fiesta R5");
         assert!(!fiesta.h_pattern);
+    }
+
+    #[test]
+    fn audit_b_f4_dogleg_rejects_gate_above_max_gear_and_f5_pipe_device_name_roundtrips() {
+        // F-4: 4-speed car (`max_gear = 5`: R=0, N=1, 1st=2..4th=5) in dogleg mode maps gates
+        // 2..=5 to 1st..=4th and rejects gate 1 (unused dogleg slot) and gate 6 (> max_gear).
+        assert_eq!(HShifterConfig::gate_index_to_gear(0, true, 5), Some(0));
+        assert_eq!(HShifterConfig::gate_index_to_gear(1, true, 5), None);
+        assert_eq!(HShifterConfig::gate_index_to_gear(2, true, 5), Some(2));
+        assert_eq!(HShifterConfig::gate_index_to_gear(5, true, 5), Some(5));
+        assert_eq!(HShifterConfig::gate_index_to_gear(6, true, 5), None);
+        // 5-speed car (`max_gear = 6`) still maps gate 6 -> 5th gear (`Some(6)`).
+        assert_eq!(HShifterConfig::gate_index_to_gear(6, true, 6), Some(6));
+
+        // F-5: USB HID device name containing literal `|` round-trips losslessly across axis,
+        // H-shifter gate (`ButtonBinding`), and `JoyToKeyBinding`, preserving `match_score == 4`.
+        let dev = HidDeviceKey::new("Simucube|Box|Pro", None, 0);
+        let mut cfg = SimRigConfig::default();
+        cfg.steer.device = Some(dev.clone());
+        cfg.steer.axis = Some(HidAxisId::RawCode(0x0001_0030));
+        cfg.hshifter.set_gate(
+            2,
+            Some(ButtonBinding {
+                device: Some(dev.clone()),
+                button: HidButtonId::Mapped(MappedButton::South),
+            }),
+        );
+        cfg.joy_to_key.push(JoyToKeyBinding {
+            action: JoyAction::Pause,
+            button: ButtonBinding {
+                device: Some(dev.clone()),
+                button: HidButtonId::RawCode(0x0009_000A),
+            },
+            trigger: JoyTriggerType::LongHold,
+            context: JoyContext::All,
+        });
+        let text = cfg.format_ini_sections();
+        let parsed = SimRigConfig::from_ini(&IniDoc::parse_utf8_or_latin1(text.as_bytes()));
+        assert_eq!(parsed, cfg);
+        let gate_dev = parsed.hshifter.gates[2].as_ref().unwrap().device.as_ref().unwrap();
+        assert_eq!(gate_dev.match_score(&dev), 4);
+        assert_eq!(parsed.steer.device.as_ref(), Some(gate_dev));
     }
 }
