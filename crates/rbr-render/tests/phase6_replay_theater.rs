@@ -51,6 +51,7 @@ fn make_replay_theater_hud(
                 is_start_respawn: true,
             },
         ],
+        keyframe_markers: Vec::new(),
         cameras: ["CHASE", "BONNET", "BUMPER", "COCKPIT", "CABIN", "HERO", "TV CAM", "FREE"]
             .into_iter()
             .map(|s| ReplayCameraPill {
@@ -59,6 +60,7 @@ fn make_replay_theater_hud(
             .collect(),
         active_camera: 6,
         tv_zone_label: Some("TV 4/28 DLS".to_string()),
+        director_badge: None,
         hovered: Some(ReplayTheaterHit::Camera(0)),
         labels: ReplayTheaterLabels::default(),
     };
@@ -271,5 +273,76 @@ fn p6_replay_theater_bar_and_clean_video_gpu() {
     assert!(
         renderer.last_hud_quad_count() > 20,
         "Dash-Off + REPLAY PAUSED must keep banner + centered Replay Theater bar visible"
+    );
+}
+
+#[test]
+fn p6_replay_theater_director_markers_and_clean_video_zero_quads() {
+    use rbr_render::{ReplayKeyframeMarker, SceneData};
+
+    let scene = SceneData::new();
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    let camera = Camera::look_at(Vec3::new(0.0, 2.0, -5.0), Vec3::new(0.0, 1.5, 5.0), 60.0);
+
+    let mut hud_base = make_replay_theater_hud(HudDashMode::Digidash, false, false, false);
+    if let Some(rt) = hud_base.replay_theater.as_mut() {
+        rt.cameras.push(ReplayCameraPill {
+            label: "DIRECTOR".to_string(),
+        });
+        rt.active_camera = 8;
+        rt.tv_zone_label = None;
+    }
+    renderer.set_hud(Some(hud_base.clone()));
+    let img_no_kf = renderer.render_to_rgba8(1280, 720, &camera).expect("no kf");
+
+    let mut hud_dir = hud_base.clone();
+    if let Some(rt) = hud_dir.replay_theater.as_mut() {
+        rt.keyframe_markers = vec![
+            ReplayKeyframeMarker { frac_01: 0.15, active: false, track_car: true },
+            ReplayKeyframeMarker { frac_01: 0.44, active: true, track_car: true },
+            ReplayKeyframeMarker { frac_01: 0.78, active: false, track_car: false },
+        ];
+        rt.director_badge = Some("DIR 3 KF | TRK | DOF 40%".to_string());
+    }
+    renderer.set_hud(Some(hud_dir.clone()));
+    let img_with_kf = renderer.render_to_rgba8(1280, 720, &camera).expect("with kf");
+    assert!(
+        count_diff_pixels(&img_no_kf, &img_with_kf, 8) > 180,
+        "Director diamond keyframe markers + badge must draw visibly on Replay Theater bar"
+    );
+
+    // 9 camera pills (`0..=8`) hit-test cleanly across 360p..4K.
+    let rt_dir = hud_dir.replay_theater.as_ref().unwrap();
+    for (w, h) in [(640u32, 360u32), (1280, 720), (1920, 1080), (3840, 2160)] {
+        let mut saw_cam = false;
+        for y in (h * 7 / 10..h).step_by(4) {
+            for x in (0..w).step_by(8) {
+                if matches!(
+                    replay_theater_hit_test((w, h), (x as f32, y as f32), rt_dir),
+                    Some(ReplayTheaterHit::Camera(8) | ReplayTheaterHit::CycleCamera)
+                ) {
+                    saw_cam = true;
+                    break;
+                }
+            }
+            if saw_cam {
+                break;
+            }
+        }
+        assert!(saw_cam, "DIRECTOR camera pill/cycle must be hit-testable at {w}x{h}");
+    }
+
+    // Clean-Video (`[U]`) MUST still emit exact 0 HUD quads even with populated Director markers & badge!
+    let mut hud_clean = hud_dir;
+    if let Some(rt) = hud_clean.replay_theater.as_mut() {
+        rt.clean_video = true;
+        rt.show_restore_pill = false;
+    }
+    renderer.set_hud(Some(hud_clean));
+    let _ = renderer.render_to_rgba8(1280, 720, &camera).expect("clean dir");
+    assert_eq!(
+        renderer.last_hud_quad_count(),
+        0,
+        "Clean-Video must emit exact 0 HUD quads even when Director markers & badge are populated"
     );
 }

@@ -6,6 +6,52 @@ use bytemuck::{Pod, Zeroable};
 /// Linear floating-point HDR render-target format used by the 3D scene and rearview mirror RTT.
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+/// Optional thin-lens Depth-of-Field parameters evaluated in linear HDR before GT-Filmic tonemapping.
+///
+/// When `strength <= 1e-4` (default), `rbr_main_pass` keeps `depth_ops.store = StoreOp::Discard`
+/// and `rbr_tonemap_pass` binds the unchanged `tonemap_pipeline` (`0.00 ms` overhead, bit-identical).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DepthOfFieldParams {
+    /// Focal plane distance in camera-view meters (`0.5..=500.0`).
+    pub focus_dist_m: f32,
+    /// Aperture blur strength (`0.0` = OFF .. `1.0` = strong cinematic bokeh).
+    pub strength: f32,
+}
+
+impl Default for DepthOfFieldParams {
+    fn default() -> Self {
+        Self {
+            focus_dist_m: 12.0,
+            strength: 0.0,
+        }
+    }
+}
+
+impl DepthOfFieldParams {
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let focus_dist_m = if self.focus_dist_m.is_finite() && self.focus_dist_m > 0.0 {
+            self.focus_dist_m.clamp(0.5, 500.0)
+        } else {
+            12.0
+        };
+        let strength = if self.strength.is_finite() {
+            self.strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            focus_dist_m,
+            strength,
+        }
+    }
+
+    #[must_use]
+    pub fn is_active(self) -> bool {
+        self.strength.is_finite() && self.strength > 1e-4
+    }
+}
+
 /// Maximum bloom pyramid mip count (`1/2, 1/4, 1/8, 1/16, 1/32`).
 const BLOOM_MIP_COUNT: u32 = 5;
 
@@ -42,8 +88,188 @@ pub const fn sanitize_msaa_samples(samples: u32) -> u32 {
 struct PostProcessUniform {
     /// `[exposure, bloom_intensity, threshold, knee]`
     bloom_a: [f32; 4],
-    /// `[scatter, encode_srgb, 0.0, 0.0]`
+    /// `[scatter, encode_srgb, dof_focus_dist_m, dof_strength]`
     bloom_b: [f32; 4],
+    /// `[near_plane, far_plane, max_blur_px, 0.0]`
+    dof_c: [f32; 4],
+}
+
+/// Depth-of-Field fused tonemap WGSL source (compiled with either `texture_depth_2d` at 1× MSAA
+/// or `texture_depth_multisampled_2d` at 4× MSAA).
+fn build_dof_tonemap_wgsl(sample_count: u32) -> String {
+    let (depth_decl, center_depth_fn, tap_depth_fn) = if sample_count > 1 {
+        (
+            "@group(2) @binding(0) var depth_tex: texture_depth_multisampled_2d;",
+            "fn load_center_depth(px: vec2<i32>) -> f32 {\n\
+                 let d0 = textureLoad(depth_tex, px, 0);\n\
+                 let d1 = textureLoad(depth_tex, px, 1);\n\
+                 let d2 = textureLoad(depth_tex, px, 2);\n\
+                 let d3 = textureLoad(depth_tex, px, 3);\n\
+                 return max(max(d0, d1), max(d2, d3));\n\
+             }",
+            "fn load_tap_depth(px: vec2<i32>) -> f32 {\n\
+                 return textureLoad(depth_tex, px, 0);\n\
+             }",
+        )
+    } else {
+        (
+            "@group(2) @binding(0) var depth_tex: texture_depth_2d;",
+            "fn load_center_depth(px: vec2<i32>) -> f32 {\n\
+                 return textureLoad(depth_tex, px, 0);\n\
+             }",
+            "fn load_tap_depth(px: vec2<i32>) -> f32 {\n\
+                 return textureLoad(depth_tex, px, 0);\n\
+             }",
+        )
+    };
+
+    format!(
+        r#"
+struct PostProcessUniform {{
+    bloom_a: vec4<f32>,
+    bloom_b: vec4<f32>,
+    dof_c: vec4<f32>,
+}};
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var linear_samp: sampler;
+@group(0) @binding(2) var<uniform> u_pp: PostProcessUniform;
+@group(1) @binding(0) var bloom_tex: texture_2d<f32>;
+{depth_decl}
+
+struct VsOut {{
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}};
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> VsOut {{
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let p = pos[vid];
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}}
+
+{center_depth_fn}
+{tap_depth_fn}
+
+fn linear_view_depth(z_ndc: f32, near_p: f32, far_p: f32) -> f32 {{
+    let z = clamp(z_ndc, 0.0, 1.0);
+    return (near_p * far_p) / max(near_p + z * (far_p - near_p), 1e-4);
+}}
+
+fn uchimura_1d(x_in: f32) -> f32 {{
+    let x = max(x_in, 0.0);
+    let p = 1.0;
+    let a = 1.0;
+    let m = 0.22;
+    let l = 0.4;
+    let c = 1.18;
+    let l0 = ((p - m) * l) / a;
+    let s0 = m + l0;
+    let s1 = m + a * l0;
+    let c2 = (a * p) / (p - s1);
+    let cp = -c2 / p;
+
+    let w0 = 1.0 - smoothstep(0.0, m, x);
+    let w2 = step(m + l0, x);
+    let w1 = 1.0 - w0 - w2;
+
+    let toe = select(0.0, m * pow(max(x / m, 1e-6), c), x > 0.0);
+    let lin = m + a * (x - m);
+    let shd = p - (p - s1) * exp(cp * (x - s0));
+    return clamp(toe * w0 + lin * w1 + shd * w2, 0.0, 1.0);
+}}
+
+fn tonemap_gt_filmic(hdr: vec3<f32>) -> vec3<f32> {{
+    let c = max(hdr, vec3<f32>(0.0));
+    var mapped = vec3<f32>(uchimura_1d(c.r), uchimura_1d(c.g), uchimura_1d(c.b));
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak > 1.0) {{
+        let desat = (peak - 1.0) / (peak + 4.5);
+        mapped = mix(mapped, vec3<f32>(uchimura_1d(peak)), desat);
+    }}
+    return mapped;
+}}
+
+fn linear_to_srgb_1d(c: f32) -> f32 {{
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
+}}
+
+@fragment
+fn fs_tonemap_dof(in: VsOut) -> @location(0) vec4<f32> {{
+    let dims_u = max(textureDimensions(src_tex), vec2<u32>(1u));
+    let dims = vec2<f32>(dims_u);
+    let dims_i = vec2<i32>(dims_u);
+    let px_f = clamp(in.uv * dims - vec2<f32>(0.5), vec2<f32>(0.0), dims - vec2<f32>(1.0));
+    let px_i = clamp(vec2<i32>(round(px_f)), vec2<i32>(0), dims_i - vec2<i32>(1));
+
+    let focus_dist = max(u_pp.bloom_b.z, 0.5);
+    let strength = clamp(u_pp.bloom_b.w, 0.0, 1.0);
+    let near_p = max(u_pp.dof_c.x, 0.02);
+    let far_p = max(u_pp.dof_c.y, 100.0);
+    let max_blur_px = clamp(u_pp.dof_c.z, 0.0, 28.0);
+    let coc_scale = strength * 1.45;
+
+    let z_c = linear_view_depth(load_center_depth(px_i), near_p, far_p);
+    let coc_c = clamp((1.0 - focus_dist / max(z_c, near_p)) * coc_scale, -1.0, 1.0);
+    let abs_coc_c = abs(coc_c);
+
+    let center_hdr = clamp(textureSampleLevel(src_tex, linear_samp, in.uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(16.0));
+    var acc = center_hdr;
+    var w_sum = 1.0;
+
+    let blur_r = max_blur_px * max(abs_coc_c, 0.25 * strength);
+    if (blur_r > 0.5) {{
+        let golden = 2.39996323;
+        for (var i = 0; i < 16; i = i + 1) {{
+            let fi = f32(i);
+            let r_norm = sqrt((fi + 0.5) / 16.0);
+            let theta = fi * golden;
+            let offset_px = vec2<f32>(cos(theta), sin(theta)) * (r_norm * blur_r);
+            let tap_i = clamp(vec2<i32>(round(px_f + offset_px)), vec2<i32>(0), dims_i - vec2<i32>(1));
+            let tap_uv = (vec2<f32>(tap_i) + vec2<f32>(0.5)) / dims;
+
+            let z_i = linear_view_depth(load_tap_depth(tap_i), near_p, far_p);
+            let coc_i = clamp((1.0 - focus_dist / max(z_i, near_p)) * coc_scale, -1.0, 1.0);
+            var eff_coc = abs(coc_i);
+            // Prevent out-of-focus background from haloing over sharp foreground surfaces.
+            if (z_i > z_c + 0.15) {{
+                eff_coc = min(eff_coc, abs_coc_c * 1.6);
+            }}
+            let tap_r = eff_coc * max_blur_px;
+            let sample_r = r_norm * blur_r;
+            let w = smoothstep(sample_r - 1.25, sample_r + 1.25, tap_r);
+            if (w > 1e-4) {{
+                let tap_hdr = clamp(textureSampleLevel(src_tex, linear_samp, tap_uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(16.0));
+                acc += tap_hdr * w;
+                w_sum += w;
+            }}
+        }}
+    }}
+
+    let hdr_scene = acc / max(w_sum, 1e-4);
+    let bloom = max(textureSampleLevel(bloom_tex, linear_samp, in.uv, 0.0).rgb, vec3<f32>(0.0));
+    let combined = (hdr_scene + bloom * u_pp.bloom_a.y) * u_pp.bloom_a.x;
+    var mapped = tonemap_gt_filmic(combined);
+    if (u_pp.bloom_b.y > 0.5) {{
+        mapped = vec3<f32>(
+            linear_to_srgb_1d(mapped.r),
+            linear_to_srgb_1d(mapped.g),
+            linear_to_srgb_1d(mapped.b),
+        );
+    }}
+    return vec4<f32>(mapped, 1.0);
+}}
+"#
+    )
 }
 
 /// Resolution-dependent HDR MSAA/resolved targets, depth buffer, bloom mip pyramid, and cached
@@ -62,6 +288,8 @@ struct PostProcessTargets {
     bloom_src_bgs: Vec<wgpu::BindGroup>,
     /// `@group(1)` bind group sampling `bloom_mip_views[0]` for `rbr_tonemap_pass` when bloom is active.
     tonemap_bloom_bg: Option<wgpu::BindGroup>,
+    /// `@group(2)` bind group sampling `depth_view` for the optional fused DOF+tonemap pass.
+    depth_bg: wgpu::BindGroup,
 }
 
 /// Post-processing GPU pipeline managing HDR MSAA targets, bloom pyramid, and filmic tone mapping.
@@ -70,14 +298,16 @@ pub(crate) struct PostProcessRenderer {
     encode_srgb: bool,
     linear_sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
-    last_uniform_bytes: Option<[u8; 32]>,
+    last_uniform_bytes: Option<[u8; 48]>,
     src_bgl: wgpu::BindGroupLayout,
     bloom_input_bgl: wgpu::BindGroupLayout,
+    depth_input_bgl: wgpu::BindGroupLayout,
     black_bloom_bg: wgpu::BindGroup,
     bloom_prefilter_pipeline: wgpu::RenderPipeline,
     bloom_downsample_pipeline: wgpu::RenderPipeline,
     bloom_upsample_pipeline: wgpu::RenderPipeline,
     tonemap_pipeline: wgpu::RenderPipeline,
+    dof_tonemap_pipeline: wgpu::RenderPipeline,
     targets: Option<PostProcessTargets>,
 }
 
@@ -155,6 +385,20 @@ impl PostProcessRenderer {
             }],
         });
 
+        let depth_input_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("postprocess_depth_input_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: sample_count > 1,
+                },
+                count: None,
+            }],
+        });
+
         // 1×1 black `Rgba16Float` fallback bound when bloom is disabled or viewport < 4×4.
         let black_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("postprocess_black_bloom_fallback"),
@@ -214,6 +458,15 @@ impl PostProcessRenderer {
             label: Some("postprocess_tonemap_layout"),
             bind_group_layouts: &[&src_bgl, &bloom_input_bgl],
             push_constant_ranges: &[],
+        });
+        let dof_tonemap_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("postprocess_dof_tonemap_layout"),
+            bind_group_layouts: &[&src_bgl, &bloom_input_bgl, &depth_input_bgl],
+            push_constant_ranges: &[],
+        });
+        let dof_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rbr_postprocess_dof_shader"),
+            source: wgpu::ShaderSource::Wgsl(build_dof_tonemap_wgsl(sample_count).into()),
         });
 
         let make_pp_pipe = |label: &str,
@@ -287,6 +540,35 @@ impl PostProcessRenderer {
             output_format,
             None,
         );
+        let dof_tonemap_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("dof_tonemap_pipeline"),
+            layout: Some(&dof_tonemap_layout),
+            vertex: wgpu::VertexState {
+                module: &dof_shader,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &dof_shader,
+                entry_point: Some("fs_tonemap_dof"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: output_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
 
         Self {
             sample_count,
@@ -296,11 +578,13 @@ impl PostProcessRenderer {
             last_uniform_bytes: None,
             src_bgl,
             bloom_input_bgl,
+            depth_input_bgl,
             black_bloom_bg,
             bloom_prefilter_pipeline,
             bloom_downsample_pipeline,
             bloom_upsample_pipeline,
             tonemap_pipeline,
+            dof_tonemap_pipeline,
             targets: None,
         }
     }
@@ -362,10 +646,18 @@ impl PostProcessRenderer {
             sample_count: self.sample_count,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("postprocess_depth_bg"),
+            layout: &self.depth_input_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&depth_view),
+            }],
+        });
 
         let hdr_src_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("postprocess_hdr_src_bg"),
@@ -463,6 +755,7 @@ impl PostProcessRenderer {
             hdr_src_bg,
             bloom_src_bgs,
             tonemap_bloom_bg,
+            depth_bg,
         });
     }
 
@@ -496,7 +789,9 @@ impl PostProcessRenderer {
     }
 
     /// Runs the multipass bloom pyramid (when enabled & viewport >= 4×4) and composites +
-    /// GT-Filmic tone-maps `hdr_resolved` into `target_view`.
+    /// GT-Filmic tone-maps `hdr_resolved` into `target_view`, optionally fusing depth-aware HDR
+    /// Depth-of-Field when `dof.is_active()` and `viewport >= 4×4`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_bloom_and_tonemap(
         &mut self,
         queue: &wgpu::Queue,
@@ -504,6 +799,9 @@ impl PostProcessRenderer {
         target_view: &wgpu::TextureView,
         bloom_enabled: bool,
         night_dusk: f32,
+        dof: DepthOfFieldParams,
+        near_plane: f32,
+        far_plane: f32,
     ) {
         let t = self.targets.as_ref().expect("postprocess targets ensured");
         let night = if night_dusk.is_finite() {
@@ -512,6 +810,13 @@ impl PostProcessRenderer {
             0.0
         };
         let run_bloom = bloom_enabled && !t.bloom_mip_views.is_empty();
+        let safe_dof = dof.sanitized();
+        let run_dof = safe_dof.is_active() && t.size.0 >= 4 && t.size.1 >= 4;
+        let max_blur_px = if run_dof {
+            (24.0 * (t.size.1 as f32 / 720.0) * safe_dof.strength).clamp(0.0, 28.0)
+        } else {
+            0.0
+        };
 
         // Day-snow guarantee: at night=0.0, threshold - knee = 1.15 - 0.15 = 1.00, so all pre-lit
         // snow/sky/diffuse surfaces (<= 1.0) produce exact 0.0 bloom while sun/clearcoat/lamps pop.
@@ -525,10 +830,16 @@ impl PostProcessRenderer {
         };
         let u = PostProcessUniform {
             bloom_a: [1.0, bloom_intensity, threshold, knee],
-            bloom_b: [0.85, if self.encode_srgb { 1.0 } else { 0.0 }, 0.0, 0.0],
+            bloom_b: [
+                0.85,
+                if self.encode_srgb { 1.0 } else { 0.0 },
+                safe_dof.focus_dist_m,
+                if run_dof { safe_dof.strength } else { 0.0 },
+            ],
+            dof_c: [near_plane.clamp(0.02, 2.0), far_plane.max(100.0), max_blur_px, 0.0],
         };
         let bytes = bytemuck::bytes_of(&u);
-        let mut key = [0u8; 32];
+        let mut key = [0u8; 48];
         key.copy_from_slice(bytes);
         if self.last_uniform_bytes != Some(key) {
             queue.write_buffer(&self.uniform_buf, 0, bytes);
@@ -620,9 +931,16 @@ impl PostProcessRenderer {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        pass.set_pipeline(&self.tonemap_pipeline);
-        pass.set_bind_group(0, &t.hdr_src_bg, &[]);
-        pass.set_bind_group(1, bloom_bg, &[]);
+        if run_dof {
+            pass.set_pipeline(&self.dof_tonemap_pipeline);
+            pass.set_bind_group(0, &t.hdr_src_bg, &[]);
+            pass.set_bind_group(1, bloom_bg, &[]);
+            pass.set_bind_group(2, &t.depth_bg, &[]);
+        } else {
+            pass.set_pipeline(&self.tonemap_pipeline);
+            pass.set_bind_group(0, &t.hdr_src_bg, &[]);
+            pass.set_bind_group(1, bloom_bg, &[]);
+        }
         pass.draw(0..3, 0..1);
     }
 }

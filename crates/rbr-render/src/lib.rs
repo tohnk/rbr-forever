@@ -39,7 +39,8 @@ pub use hud::{
     MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone,
     PaceNoteEditorHit, PaceNoteEditorLabels, PaceNoteEditorModifier, PaceNoteEditorOverlay,
     PaceNoteEditorRow, PauseMenuOverlay, PostStageResultsOverlay, REPLAY_SPEED_LABELS,
-    REPLAY_SPEED_STEPS, ReplayCameraPill, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
+    REPLAY_SPEED_STEPS, ReplayCameraPill, ReplayKeyframeMarker, ReplayResetMarker,
+    ReplayTheaterHit, ReplayTheaterLabels,
     ReplayTheaterOverlay, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
     ShiftLedColor, StageMinimapPreview, TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay,
     TelemetryGraphSample, TurntableCardRects, UiLocaleLabels, car_turntable_rects,
@@ -64,7 +65,7 @@ pub use live_world::{
 };
 pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera, virtual_mirror_rect};
 pub use particle_atlas::ShippedSpriteAtlases;
-pub use postprocess::{HDR_FORMAT, adapter_supports_hdr_msaa_4x};
+pub use postprocess::{DepthOfFieldParams, HDR_FORMAT, adapter_supports_hdr_msaa_4x};
 pub use renderer::{DriverAnimInput, Renderer, RendererConfig};
 pub use scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CarCrewAnchors, CarViewScope,

@@ -13,7 +13,7 @@ use rbr_formats::sgc::SgcDetachablePanelKind;
 use wgpu::util::DeviceExt;
 
 use crate::asset_cache::LoadCacheStats;
-use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
+use crate::camera::{Camera, DEPTH_CLEAR, FAR_PLANE, FrustumPlanes, aabb_distance_sq};
 use crate::effects::{EffectsRenderer, WheelEffectInput};
 use crate::hud::{
     HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, SetupOverlayState,
@@ -25,7 +25,8 @@ use crate::mirror::{
 };
 use crate::particle_atlas::ShippedSpriteAtlases;
 use crate::postprocess::{
-    HDR_FORMAT, PostProcessRenderer, adapter_supports_hdr_msaa_4x, sanitize_msaa_samples,
+    DepthOfFieldParams, HDR_FORMAT, PostProcessRenderer, adapter_supports_hdr_msaa_4x,
+    sanitize_msaa_samples,
 };
 use crate::scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CarViewScope, CharacterBehaviorKind,
@@ -393,6 +394,7 @@ pub struct Renderer {
     mirror_renderer: RearviewMirrorRenderer,
     ghost_wheel_pivots: [glam::Vec3; 4],
     postprocess: PostProcessRenderer,
+    dof_params: DepthOfFieldParams,
     live_world_renderer: LiveWorldRenderer,
     effects_renderer: EffectsRenderer,
     windscreen_renderer: WindscreenRenderer,
@@ -1071,9 +1073,9 @@ impl Renderer {
         let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
-        // all persistent sub-renderers (`29` at MSAA 1×, `32` at MSAA 4× with 1× mirror variants).
+        // all persistent sub-renderers (`30` at MSAA 1×, `33` at MSAA 4× with 1× mirror variants).
         let core_pipelines = if mirror_pipelines_1x.is_some() { 12u64 } else { 9u64 };
-        let sub_pipelines = 1 + 1 + 2 + 1 + 4 + 1 + 10;
+        let sub_pipelines = 1 + 1 + 2 + 1 + 5 + 1 + 10;
         let pipelines_compiled = core_pipelines + sub_pipelines;
         let loaded_game_root = scene.game_root.clone();
         let game_root_atlas_uploads = u64::from(loaded_game_root.is_some());
@@ -1163,6 +1165,7 @@ impl Renderer {
             mirror_renderer,
             ghost_wheel_pivots: scene.ghost_wheel_pivots,
             postprocess,
+            dof_params: DepthOfFieldParams::default(),
             live_world_renderer,
             effects_renderer,
             windscreen_renderer,
@@ -1280,6 +1283,7 @@ impl Renderer {
         self.menu_state = None;
         self.loading_state = None;
         self.setup_state = None;
+        self.dof_params = DepthOfFieldParams::default();
 
         self.effects_renderer.reset_for_scene(
             scene.atmosphere.weather_kind.is_snow(),
@@ -2009,6 +2013,18 @@ impl Renderer {
     #[must_use]
     pub fn model_slot_matrix(&self, slot: usize) -> glam::Mat4 {
         self.models.get(slot).copied().unwrap_or(glam::Mat4::IDENTITY)
+    }
+
+    /// Sets optional thin-lens HDR Depth-of-Field parameters (Replay Director camera).
+    /// Setting `strength == 0.0` restores zero-cost `StoreOp::Discard` depth handling.
+    pub fn set_depth_of_field(&mut self, params: DepthOfFieldParams) {
+        self.dof_params = params.sanitized();
+    }
+
+    /// Returns the active sanitized HDR Depth-of-Field parameters.
+    #[must_use]
+    pub const fn depth_of_field(&self) -> DepthOfFieldParams {
+        self.dof_params
     }
 
     /// Returns whether `Plugins/RBRCountdown/` digit/dot sprites were loaded into the HUD atlas.
@@ -3225,6 +3241,17 @@ impl Renderer {
             }
         }
 
+        let active_dof = if !overlay_active && width >= 4 && height >= 4 && self.dof_params.is_active() {
+            self.dof_params
+        } else {
+            DepthOfFieldParams::default()
+        };
+        let depth_store_op = if active_dof.is_active() {
+            wgpu::StoreOp::Store
+        } else {
+            wgpu::StoreOp::Discard
+        };
+
         {
             let (hdr_view, hdr_resolve, hdr_store, depth_view) =
                 self.postprocess.main_pass_attachments();
@@ -3242,7 +3269,7 @@ impl Renderer {
                     view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
-                        store: wgpu::StoreOp::Discard,
+                        store: depth_store_op,
                     }),
                     stencil_ops: None,
                 }),
@@ -3957,13 +3984,16 @@ impl Renderer {
                 .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
         }
 
-        // 3b. Multipass dual-filter bloom + GT-Filmic tone mapping into final LDR `target_view`.
+        // 3b. Multipass dual-filter bloom + GT-Filmic tone mapping (with optional fused HDR DOF).
         self.postprocess.execute_bloom_and_tonemap(
             &self.queue,
             &mut encoder,
             target_view,
             self.bloom_enabled,
             atmo.night_dusk_factor,
+            active_dof,
+            camera.effective_near_plane(),
+            FAR_PLANE,
         );
 
         // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass

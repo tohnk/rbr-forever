@@ -326,9 +326,11 @@ fn p6_telemetry_graphs_and_hud_customization_gpu_renders() {
         split1_frac: None,
         split2_frac: None,
         reset_markers: Vec::new(),
+        keyframe_markers: Vec::new(),
         cameras: Vec::new(),
         active_camera: 0,
         tv_zone_label: None,
+        director_badge: None,
         hovered: None,
         labels: ReplayTheaterLabels::default(),
     });

@@ -5,8 +5,11 @@
 struct PostProcessUniform {
     // x = exposure, y = bloom_intensity, z = threshold, w = knee
     bloom_a: vec4<f32>,
-    // x = scatter, y = encode_srgb (0.0 for *Srgb target, 1.0 for non-sRGB target), z, w = unused
+    // x = scatter, y = encode_srgb (0.0 for *Srgb target, 1.0 for non-sRGB target),
+    // z = dof_focus_dist_m, w = dof_strength (0.0..1.0)
     bloom_b: vec4<f32>,
+    // x = near_plane, y = far_plane, z = max_blur_px, w = unused
+    dof_c: vec4<f32>,
 };
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;

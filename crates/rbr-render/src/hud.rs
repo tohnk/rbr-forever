@@ -890,6 +890,17 @@ pub struct ReplayResetMarker {
     pub is_start_respawn: bool,
 }
 
+/// Director camera keyframe diamond marker displayed along the Replay Theater timeline track.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReplayKeyframeMarker {
+    /// Normalized replay timeline position in `0.0..=1.0`.
+    pub frac_01: f32,
+    /// `true` when the replay playhead is currently aligned with this keyframe (`<= 0.15 s`).
+    pub active: bool,
+    /// `true` for `TrackCar` keyframes (emerald-cyan), `false` for `Free` keyframes (violet-amber).
+    pub track_car: bool,
+}
+
 /// Localizable static labels for the Replay Theater bar (defaults to exact English labels).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayTheaterLabels {
@@ -949,9 +960,14 @@ pub struct ReplayTheaterOverlay {
     pub split1_frac: Option<f32>,
     pub split2_frac: Option<f32>,
     pub reset_markers: Vec<ReplayResetMarker>,
+    /// Optional Replay Director spline keyframe diamonds rendered on the timeline track.
+    pub keyframe_markers: Vec<ReplayKeyframeMarker>,
     pub cameras: Vec<ReplayCameraPill>,
     pub active_camera: usize,
     pub tv_zone_label: Option<String>,
+    /// Optional Replay Director status badge rendered in the Row-2 right badge slot when
+    /// `tv_zone_label` is `None` (inherits narrow-viewport collapse and Clean-Video 0-quad rules).
+    pub director_badge: Option<String>,
     pub hovered: Option<ReplayTheaterHit>,
     pub labels: ReplayTheaterLabels,
 }
@@ -7174,14 +7190,20 @@ impl ReplayTheaterLayout {
             clean_hide_rect = [clean_x, row2_y, (r2_right - clean_x).max(0.0), row2_h];
             r2_right = clean_x - 6.0 * s;
 
-            if let Some(zone_lbl) = overlay
+            let right_badge_lbl = overlay
                 .tv_zone_label
                 .as_deref()
                 .filter(|z| !z.trim().is_empty())
-            {
+                .or_else(|| {
+                    overlay
+                        .director_badge
+                        .as_deref()
+                        .filter(|z| !z.trim().is_empty())
+                });
+            if let Some(zone_lbl) = right_badge_lbl {
                 let zone_upper = zone_lbl.to_uppercase();
                 let tv_w = (measure_hud_text_width(&zone_upper, 1.05 * s) + 14.0 * s)
-                    .min((inner_w * 0.24).max(48.0 * s));
+                    .min((inner_w * 0.28).max(48.0 * s));
                 if (r2_right - tv_w - 6.0 * s) - inner_x >= 180.0 * s {
                     let tx = r2_right - tv_w;
                     tv_zone_rect = Some([tx, row2_y, tv_w, row2_h]);
@@ -7603,6 +7625,40 @@ fn draw_replay_theater_bar(
             b.circle_aa(mx, ty + th + 4.2 * s, (2.2 * s).max(1.6), col);
         }
 
+        // Replay Director keyframe diamond markers (`push_poly4`, 0 new HUD pipelines).
+        for kf in &overlay.keyframe_markers {
+            if !kf.frac_01.is_finite() {
+                continue;
+            }
+            let f = kf.frac_01.clamp(0.0, 1.0);
+            let mx = tx + tw * f;
+            let my = ty + th * 0.5;
+            let r_in = if kf.active { 5.4 * s } else { 4.4 * s };
+            let r_out = r_in + 1.2 * s;
+            let fill = if kf.active {
+                srgb(255, 240, 168, 1.0)
+            } else if kf.track_car {
+                srgb(68, 224, 198, 0.98)
+            } else {
+                srgb(208, 142, 255, 0.98)
+            };
+            let uvs = [[0.0, 0.0]; 4];
+            let outer_pts = [
+                [mx, my - r_out],
+                [mx + r_out, my],
+                [mx, my + r_out],
+                [mx - r_out, my],
+            ];
+            let inner_pts = [
+                [mx, my - r_in],
+                [mx + r_in, my],
+                [mx, my + r_in],
+                [mx - r_in, my],
+            ];
+            b.push_poly4(outer_pts, uvs, srgb(10, 14, 22, 0.96), [0.0, SDF_BIAS_REGULAR]);
+            b.push_poly4(inner_pts, uvs, fill, [0.0, SDF_BIAS_REGULAR]);
+        }
+
         // Analytic-AA scrubber thumb.
         let thumb_x = tx + tw * prog;
         let thumb_y = ty + th * 0.5;
@@ -7670,15 +7726,46 @@ fn draw_replay_theater_bar(
             draw_replay_pill(b, r, &lbl, 1.08 * s, s, true, hov);
         }
 
-        if let (Some(r), Some(zone_lbl)) = (lay.tv_zone_rect, overlay.tv_zone_label.as_deref()) {
-            b.rect(r[0], r[1], r[2], r[3], srgb(16, 44, 64, 0.94));
-            b.rect_outline(r[0], r[1], r[2], r[3], (1.0 * s).max(1.0), srgb(82, 188, 245, 0.82));
-            let px_scale = 1.05 * s;
-            let lbl = zone_lbl.to_uppercase();
-            let trunc = truncate_hud_text_to_width(&lbl, px_scale, (r[2] - 10.0 * s).max(8.0 * s));
-            let tw = b.text_width(&trunc, px_scale);
-            let ty = r[1] + (r[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(px_scale)) * 0.5;
-            b.text_bold(r[0] + (r[2] - tw) * 0.5, ty, &trunc, px_scale, srgb(168, 228, 255, 0.98));
+        if let Some(r) = lay.tv_zone_rect {
+            let (badge_lbl, is_director) = if let Some(z) = overlay
+                .tv_zone_label
+                .as_deref()
+                .filter(|z| !z.trim().is_empty())
+            {
+                (Some(z), false)
+            } else if let Some(d) = overlay
+                .director_badge
+                .as_deref()
+                .filter(|z| !z.trim().is_empty())
+            {
+                (Some(d), true)
+            } else {
+                (None, false)
+            };
+            if let Some(zone_lbl) = badge_lbl {
+                let (bg, border, fg) = if is_director {
+                    (
+                        srgb(44, 34, 14, 0.94),
+                        srgb(248, 186, 48, 0.88),
+                        srgb(255, 232, 152, 0.98),
+                    )
+                } else {
+                    (
+                        srgb(16, 44, 64, 0.94),
+                        srgb(82, 188, 245, 0.82),
+                        srgb(168, 228, 255, 0.98),
+                    )
+                };
+                b.rect(r[0], r[1], r[2], r[3], bg);
+                b.rect_outline(r[0], r[1], r[2], r[3], (1.0 * s).max(1.0), border);
+                let px_scale = 1.05 * s;
+                let lbl = zone_lbl.to_uppercase();
+                let trunc =
+                    truncate_hud_text_to_width(&lbl, px_scale, (r[2] - 10.0 * s).max(8.0 * s));
+                let tw = b.text_width(&trunc, px_scale);
+                let ty = r[1] + (r[3] - HUD_FONT_CAP_UNIT * hud_effective_text_scale(px_scale)) * 0.5;
+                b.text_bold(r[0] + (r[2] - tw) * 0.5, ty, &trunc, px_scale, fg);
+            }
         }
     }
 
@@ -10676,6 +10763,7 @@ mod tests {
                     is_start_respawn: true,
                 },
             ],
+            keyframe_markers: Vec::new(),
             cameras: ["CHASE", "BONNET", "BUMPER", "COCKPIT", "CABIN", "HERO", "TV CAM", "FREE"]
                 .into_iter()
                 .map(|s| ReplayCameraPill {
@@ -10684,6 +10772,7 @@ mod tests {
                 .collect(),
             active_camera: 6,
             tv_zone_label: Some("TV 4/28 DLS".to_string()),
+            director_badge: None,
             hovered: None,
             labels: ReplayTheaterLabels::default(),
         };
@@ -11386,11 +11475,13 @@ mod tests {
                                 split1_frac: Some(0.3),
                                 split2_frac: Some(0.7),
                                 reset_markers: Vec::new(),
+                                keyframe_markers: Vec::new(),
                                 cameras: vec![ReplayCameraPill {
                                     label: "CHASE".to_string(),
                                 }],
                                 active_camera: 0,
                                 tv_zone_label: None,
+                                director_badge: None,
                                 hovered: None,
                                 labels: ReplayTheaterLabels::default(),
                             });
@@ -11687,9 +11778,11 @@ mod tests {
             split1_frac: None,
             split2_frac: None,
             reset_markers: Vec::new(),
+            keyframe_markers: Vec::new(),
             cameras: Vec::new(),
             active_camera: 0,
             tv_zone_label: None,
+            director_badge: None,
             hovered: None,
             labels: super::ReplayTheaterLabels::default(),
         };
