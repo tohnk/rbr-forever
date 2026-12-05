@@ -1407,4 +1407,24 @@ fn heldout_rerbr_wave1_formats_parity() {
             "RF-14: Focus_Mk2_WRC must preserve non-1001 BEFF DSP param_curves"
         );
     }
+
+    // RF2-2: CarShaderSettings parser preserves full authored parameter range & `[Chrome]` lookup.
+    let shader_ini = rbr_formats::ini::IniDoc::parse_str(
+        "[Chrome]\nKa = 20.0\nKf = 10.0\nCookTorranceB = 9.0\nFresnelMax = 5.0\nFresnelPower = 0.0\n",
+    );
+    let parsed_sh = rbr_formats::ini::parse_car_shader_settings(&shader_ini);
+    let chrome = parsed_sh
+        .lookup("CarChrome")
+        .expect("RF2-2: CarChrome must resolve [Chrome] section");
+    assert!((chrome.ka - 20.0).abs() < 1e-4);
+    assert!((chrome.kf - 10.0).abs() < 1e-4);
+    assert!((chrome.cook_torrance_b - 9.0).abs() < 1e-4);
+    assert!((chrome.fresnel_max - 5.0).abs() < 1e-4);
+    assert!(chrome.fresnel_power.abs() < 1e-6);
+
+    // RF2-3: `quantize_callout_distance` agrees with `snap_retail_distance` across `[22.5, 30.0) m`.
+    assert_eq!(quantize_callout_distance(22.4), None);
+    assert_eq!(quantize_callout_distance(22.5), Some(30));
+    assert_eq!(quantize_callout_distance(25.0), Some(30));
+    assert_eq!(quantize_callout_distance(29.9), Some(30));
 }

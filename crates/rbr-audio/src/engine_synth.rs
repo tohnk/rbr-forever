@@ -15,7 +15,7 @@ use rbr_formats::fmod_studio::resolve_fmod_bank_for_car_slot;
 use crate::decoder::{
     AudioClip, blackman_sinc_weight, decode_wav, decode_wav_loop_points, load_audio_file,
 };
-use crate::dsp::{Biquad, RetailCarTenBandEq, RetailInteriorLp, normalize_sample_rate};
+use crate::dsp::{RetailCarTenBandEq, RetailInteriorLp, normalize_sample_rate};
 use crate::fmod_synth::{FmodBankSynth, FmodOneShotBank};
 use crate::mixer::AudioVehicleParams;
 
@@ -314,9 +314,9 @@ pub struct EngineSynth {
     trans_loop: Option<MechanicalLoop>,
     /// Hardcoded `400.0 Hz` 1-pole bilinear cabin low-pass (`RBR!0x004ceda0 -> 0x004dde60`).
     cabin_lp: RetailInteriorLp,
-    /// Retail `audio.dat` `cars.ini` `Car%d_LowShelfAmp = 2.0 dB @ Car%d_LowShelfFrequency = 200.0 Hz`,
-    /// applied outside only above `2500 RPM` (`RBR!0x004cee1c`).
-    low_shelf: Biquad,
+    /// Retail `RBR!0x004cee01..0x004cee73` + `0x004ddf30` (`RA2-5`): additive 1-pole `200.0 Hz`
+    /// low-pass shelf applied outside above `2500 RPM` with linear gain `(rpm - 2500) * 0.0004 * 2.0`.
+    low_shelf_lp: RetailInteriorLp,
     /// Optional retail 10-band car EQ (`audio.ini` `EnableEQOnCars`, non-FMOD path only; `RBR!0x004dda40`).
     car_eq: RetailCarTenBandEq,
     cabin_sr: f32,
@@ -364,7 +364,7 @@ impl EngineSynth {
                 turbo_loop: None,
                 trans_loop: None,
                 cabin_lp: RetailInteriorLp::new(48_000.0, 400.0),
-                low_shelf: Biquad::low_shelf(48_000.0, 200.0, 2.0),
+                low_shelf_lp: RetailInteriorLp::new(48_000.0, 200.0),
                 car_eq: RetailCarTenBandEq::default(),
                 cabin_sr: 48_000.0,
             };
@@ -415,7 +415,7 @@ impl EngineSynth {
                 turbo_loop,
                 trans_loop,
                 cabin_lp: RetailInteriorLp::new(48_000.0, 400.0),
-                low_shelf: Biquad::low_shelf(48_000.0, 200.0, 2.0),
+                low_shelf_lp: RetailInteriorLp::new(48_000.0, 200.0),
                 car_eq: RetailCarTenBandEq::default(),
                 cabin_sr: 48_000.0,
             },
@@ -458,7 +458,7 @@ impl EngineSynth {
             turbo_loop: None,
             trans_loop: None,
             cabin_lp: RetailInteriorLp::new(48_000.0, 400.0),
-            low_shelf: Biquad::low_shelf(48_000.0, 200.0, 2.0),
+            low_shelf_lp: RetailInteriorLp::new(48_000.0, 200.0),
             car_eq: RetailCarTenBandEq::default(),
             cabin_sr: 48_000.0,
         }
@@ -478,7 +478,7 @@ impl EngineSynth {
             turbo_loop: None,
             trans_loop: None,
             cabin_lp: RetailInteriorLp::new(48_000.0, 400.0),
-            low_shelf: Biquad::low_shelf(48_000.0, 200.0, 2.0),
+            low_shelf_lp: RetailInteriorLp::new(48_000.0, 200.0),
             car_eq: RetailCarTenBandEq::default(),
             cabin_sr: 48_000.0,
         }
@@ -494,7 +494,7 @@ impl EngineSynth {
             // Retail `RBR!0x004ceda0`: hardcoded `400.0 Hz` 1-pole bilinear LP inside cabin;
             // `Car%d_LowShelfAmp = 2.0 dB @ 200.0 Hz` applied outside > 2500 RPM (`0x004cee1c`).
             self.cabin_lp.prepare(sr, 400.0);
-            self.low_shelf = Biquad::low_shelf(sr, 200.0, 2.0);
+            self.low_shelf_lp.prepare(sr, 200.0);
             self.cabin_sr = sr;
         }
         self.car_eq.prepare(sr);
@@ -541,7 +541,7 @@ impl EngineSynth {
             tr.reset();
         }
         self.cabin_lp.reset();
-        self.low_shelf.reset();
+        self.low_shelf_lp.reset();
         self.car_eq.reset();
         for l in &mut self.on_load {
             l.reset();
@@ -687,7 +687,7 @@ impl EngineSynth {
         let interior_view = params.interior_view;
         if (self.cabin_sr - sr).abs() > 0.5 {
             self.cabin_lp.prepare(sr, 400.0);
-            self.low_shelf = Biquad::low_shelf(sr, 200.0, 2.0);
+            self.low_shelf_lp.prepare(sr, 200.0);
             self.car_eq.prepare(sr);
             self.cabin_sr = sr;
         }
@@ -721,14 +721,12 @@ impl EngineSynth {
         let eng_out = if interior_view {
             (self.cabin_lp.process(eqed) * 2.0).clamp(-1.5, 1.5) * amp_engine
         } else {
-            let shelf_mix = ((rpm_clamped - 2500.0) / 500.0).clamp(0.0, 1.0);
-            let shelved = if shelf_mix > 1e-4 {
-                let s = self.low_shelf.process(eqed);
-                eqed * (1.0 - shelf_mix) + s * shelf_mix
-            } else {
-                self.low_shelf.process(eqed);
-                eqed
-            };
+            // Exact `RBR!0x004cee01..0x004cee73` + `0x004ddf30` (`RA2-5`): additive 1-pole `200 Hz`
+            // low-pass shelf `x + gain * LP_200Hz(x)` with linear `gain = (rpm - 2500) * 0.0004 * 2.0`
+            // (reaching `+2.0` linear = `+9.5 dB` at 5000 RPM, capped at `2.5`).
+            let lp200 = self.low_shelf_lp.process(eqed);
+            let shelf_gain = ((rpm_clamped - 2500.0).max(0.0) * 0.0004 * 2.0).min(2.5);
+            let shelved = (eqed + lp200 * shelf_gain).clamp(-2.5, 2.5);
             shelved * exhaust_atten * amp_engine
         };
 

@@ -1852,20 +1852,18 @@ impl VehicleSim {
             };
             let hub_world = car_origin + rot * hub_vf;
             let contact_opt = hits[i].as_ref().and_then(|hit| {
-                // Exact `rbr_sse:0x0053d263..0x0053d359` & `NGP.dll!0x1005e920..0x1005eaf8`:
-                // `p[11]` (`bump_frequency`) is wavelength/period in meters (`r = TAU / period`),
-                // `sine_term = (sin(r * y) + sin(r * x)) * bump_amplitude`,
-                // `surface_offset = solid_ground_offset + soil_thickness + sine_term`.
-                let sine_term = if hit.material.bump_amplitude > 1e-6
-                    && hit.material.bump_frequency > 1e-4
-                {
-                    let r = std::f32::consts::TAU / hit.material.bump_frequency;
-                    let s1 = f64::from(r * hit.position.y).sin() as f32;
-                    let s2 = f64::from(r * hit.position.x).sin() as f32;
-                    (s1 + s2) * hit.material.bump_amplitude
-                } else {
-                    0.0
-                };
+                // Exact `rbr_sse:0x0053d263..0x0053d359` & `NGP.dll!0x1005e990..0x1005eab2` (`RP2-3`):
+                // evaluate each blended material's sine term at its own wavelength `p[11]` (skipping
+                // `p[11] == 0.0`) and sum `(1 - w) * sines(m0) * amp0 + w * sines(m1) * amp1`.
+                let mut sine_term = 0.0f32;
+                for (period, amp) in hit.bump_layers {
+                    if amp > 1e-6 && period > 1e-4 {
+                        let r = std::f32::consts::TAU / period;
+                        let s1 = f64::from(r * hit.position.y).sin() as f32;
+                        let s2 = f64::from(r * hit.position.x).sin() as f32;
+                        sine_term += (s1 + s2) * amp;
+                    }
+                }
                 let surface_offset =
                     hit.material.solid_ground_offset + hit.material.soil_thickness + sine_term;
                 let tyre_defl = eff_r - dist_from_hubs[i] + surface_offset;

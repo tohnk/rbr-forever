@@ -203,6 +203,8 @@ struct AtomicVehicleParams {
     replay_track_idx: AtomicU16,
     starter_active: AtomicBool,
     engine_running: AtomicBool,
+    door_detached_l: AtomicBool,
+    door_detached_r: AtomicBool,
 }
 
 impl AtomicVehicleParams {
@@ -253,6 +255,8 @@ impl AtomicVehicleParams {
             replay_track_idx: AtomicU16::new(init.replay_track_idx),
             starter_active: AtomicBool::new(init.starter_active),
             engine_running: AtomicBool::new(init.engine_running),
+            door_detached_l: AtomicBool::new(init.door_detached_l),
+            door_detached_r: AtomicBool::new(init.door_detached_r),
         }
     }
 
@@ -386,6 +390,10 @@ impl AtomicVehicleParams {
             .store(p.starter_active, Ordering::Relaxed);
         self.engine_running
             .store(p.engine_running, Ordering::Relaxed);
+        self.door_detached_l
+            .store(p.door_detached_l, Ordering::Relaxed);
+        self.door_detached_r
+            .store(p.door_detached_r, Ordering::Relaxed);
     }
 
     fn set_master_volume(&self, vol: f32) {
@@ -491,6 +499,8 @@ impl AtomicVehicleParams {
                 replay_track_idx: self.replay_track_idx.load(Ordering::Relaxed),
                 starter_active: self.starter_active.load(Ordering::Relaxed),
                 engine_running: self.engine_running.load(Ordering::Relaxed),
+                door_detached_l: self.door_detached_l.load(Ordering::Relaxed),
+                door_detached_r: self.door_detached_r.load(Ordering::Relaxed),
             },
             param_gen,
         )
@@ -1555,9 +1565,11 @@ impl AudioEngine {
             * if self.last_interior_view { 0.90 } else { 1.0 }
             * self.audio_ini.amp.impacts;
         if kind == ImpactAudioKind::HardWall && !self.sfx.impacts_ranged.is_empty() {
-            // Map normalized intensity `[0.08..=1.0]` into retail impact power `[200..=4000]`
-            // so `RBR!0x004b2ed0` grades smoothly across all 20 `[IMPACT::RANGED]` clips (`01..20`).
-            let power = 200.0 + intensity * 3800.0;
+            // Rescale live impact intensity `[0.15..=1.0]` (`RA2-5`: light hits at `0.08..=0.15`
+            // start at `power = 200.0` so `base = 0` reaches `01.wav..03.wav`, spanning all 20
+            // `[IMPACT::RANGED]` clips `01..20` per `RBR!0x004b2ed0`).
+            let norm = ((intensity - 0.15).max(0.0) / 0.85).clamp(0.0, 1.0);
+            let power = 200.0 + norm * 3800.0;
             let jitter = self.next_idx(3);
             if let Some(idx) = Self::ranged_impact_index(power, jitter, self.sfx.impacts_ranged.len())
             {
@@ -1936,6 +1948,12 @@ impl AudioEngine {
                 starter_active: vehicle.starter_active,
                 engine_running: !vehicle.stalled && !vehicle.hydrolocked,
                 source_pan: sanitize_f32(source_pan, 0.0).clamp(-1.0, 1.0),
+                door_detached_l: vehicle
+                    .damage
+                    .is_panel_detached(rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft),
+                door_detached_r: vehicle
+                    .damage
+                    .is_panel_detached(rbr_formats::sgc::SgcDetachablePanelKind::DoorRight),
             },
             cur_gen,
         );
@@ -2018,6 +2036,8 @@ impl AudioEngine {
                 starter_active: false,
                 engine_running: rpm > 200.0,
                 source_pan: sanitize_f32(frame.source_pan, 0.0).clamp(-1.0, 1.0),
+                door_detached_l: false,
+                door_detached_r: false,
             },
             cur_gen,
         );

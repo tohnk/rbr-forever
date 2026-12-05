@@ -341,6 +341,10 @@ pub struct AudioVehicleParams {
     pub engine_running: bool,
     /// Lateral source pan relative to listener (`-1.0` = hard left, `0.0` = center, `+1.0` = hard right).
     pub source_pan: f32,
+    /// Detached cabin door flags (`RBR!0x004b13b9..0x004b1438`, `RA2-4`): leaks direct engine
+    /// signal into the corresponding cabin reflection channel when a door is torn off.
+    pub door_detached_l: bool,
+    pub door_detached_r: bool,
 }
 
 impl Default for AudioVehicleParams {
@@ -391,6 +395,8 @@ impl Default for AudioVehicleParams {
             starter_active: false,
             engine_running: true,
             source_pan: 0.0,
+            door_detached_l: false,
+            door_detached_r: false,
         }
     }
 }
@@ -1774,22 +1780,34 @@ impl MixerState {
         } else {
             0.0
         };
-        // Retail `RBR!0x004b1344..0x004b1434`: interior reflection gain ramps 128..256 (0.5..1.0)
-        // over `0..4500 RPM` (`0x1194`).
-        let interior_rpm_ramp = if p.interior_view {
-            0.5 + 0.5 * (p.engine_rpm / 4500.0).clamp(0.0, 1.0)
-        } else {
+        // Retail `RBR!0x004b1344..0x004b139c` (`RA2-4`): reflection gain ramps `128..256` (`0.5..1.0`)
+        // over `0..4500 RPM` for ALL non-Replay driving (both interior & exterior; bypassed only in Replay).
+        let refl_rpm_ramp = if p.music_mode == MusicMode::Replay || p.tv_cam_active {
             1.0
+        } else {
+            0.5 + 0.5 * (p.engine_rpm / 4500.0).clamp(0.0, 1.0)
         };
         let target_refl_l = if p.vehicle_paused {
             0.0
         } else {
-            p.wall_reflection_l * 0.34 * amp.environmental_reflections * interior_rpm_ramp
+            p.wall_reflection_l * 0.34 * amp.environmental_reflections * refl_rpm_ramp
         };
         let target_refl_r = if p.vehicle_paused {
             0.0
         } else {
-            p.wall_reflection_r * 0.34 * amp.environmental_reflections * interior_rpm_ramp
+            p.wall_reflection_r * 0.34 * amp.environmental_reflections * refl_rpm_ramp
+        };
+        // Retail `RBR!0x004b13b9..0x004b1438` (`RA2-4`): detached left/right door inside the cabin
+        // leaks direct engine energy into that ear's reflection channel even away from walls.
+        let door_leak_l = if p.interior_view && !p.vehicle_paused && p.door_detached_l {
+            0.26 * amp.environmental_reflections * refl_rpm_ramp
+        } else {
+            0.0
+        };
+        let door_leak_r = if p.interior_view && !p.vehicle_paused && p.door_detached_r {
+            0.26 * amp.environmental_reflections * refl_rpm_ramp
+        } else {
+            0.0
         };
         let target_doppler = p.doppler_ratio;
         let target_pan = p.source_pan;
@@ -2208,10 +2226,14 @@ impl MixerState {
 
             // Apply smooth vehicle pause gate to BOTH continuous vehicle and buffered wall reflections
             // so long `.dls` delay lines (up to ~0.56 s) silence cleanly with the pause gate.
-            let mut veh_l =
-                (stage_l + self.wall_refl_lp_l * self.smooth_refl_l) * self.smooth_vehicle_gate;
-            let mut veh_r =
-                (stage_r + self.wall_refl_lp_r * self.smooth_refl_r) * self.smooth_vehicle_gate;
+            let mut veh_l = (stage_l
+                + self.wall_refl_lp_l * self.smooth_refl_l
+                + refl_src * door_leak_l)
+                * self.smooth_vehicle_gate;
+            let mut veh_r = (stage_r
+                + self.wall_refl_lp_r * self.smooth_refl_r
+                + refl_src * door_leak_r)
+                * self.smooth_vehicle_gate;
 
             // 3. One-shot SFX separated into Stage bus (paused when `vehicle_paused`) and UI bus (always live),
             //    plus zero-Arc scalar gravel ping and ambient bird voices on the Stage bus.

@@ -9041,6 +9041,7 @@ fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
     use rbr_formats::fmod_studio::{FmodEventGraph, FmodLayerInstrument, FmodSampleRef};
     use rbr_formats::ini::{AudioAmpSounds, AudioIniConfig};
     use std::collections::HashMap;
+    use std::path::Path;
 
     let root = game_root();
 
@@ -9233,6 +9234,113 @@ fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
         assert!(
             diff_rms > 1e-3,
             "RA2-3: replay has_turbo=false must suppress turbo.wav compared to has_turbo=true (diff_rms={diff_rms:.5})"
+        );
+    }
+
+    // 4. RA2-4: Wall reflection `0.5..1.0` RPM ramp applies to exterior live driving too (bypassed in
+    //    Replay), and a detached cabin door leaks direct engine signal into that ear inside the cabin!
+    {
+        let measure_ext_refl = |rpm: f32, music_mode: rbr_audio::MusicMode| {
+            let eng_a = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
+            let eng_b = eng_a.clone();
+            let run = |eng, refl: f32| {
+                let mut m = MixerState::new(48_000.0, eng, [None, None, None], [None, None, None]);
+                m.prepare(48_000.0);
+                m.set_params(AudioVehicleParams {
+                    engine_rpm: rpm,
+                    engine_running: true,
+                    throttle: 0.7,
+                    interior_view: false,
+                    music_mode,
+                    wall_reflection_l: refl,
+                    wall_reflection_r: refl,
+                    refl_dist_l_m: 6.0,
+                    refl_dist_r_m: 6.0,
+                    wind_ambient: 0.0,
+                    master_volume: 1.0,
+                    ..AudioVehicleParams::default()
+                });
+                let mut buf = vec![0.0f32; 8192 * 2];
+                m.mix_interleaved(&mut buf, 2);
+                buf
+            };
+            let dry = run(eng_a, 0.0);
+            let wet = run(eng_b, 1.0);
+            let dry_rms = rms(&dry[4096..]).max(1e-6);
+            let diff_rms = rms(
+                &dry[4096..]
+                    .iter()
+                    .zip(&wet[4096..])
+                    .map(|(a, b)| a - b)
+                    .collect::<Vec<_>>(),
+            );
+            diff_rms / dry_rms
+        };
+        let ratio_low = measure_ext_refl(900.0, rbr_audio::MusicMode::Off);
+        let ratio_hi = measure_ext_refl(4500.0, rbr_audio::MusicMode::Off);
+        assert!(
+            ratio_hi > ratio_low * 1.35,
+            "RA2-4: exterior live reflection ratio must ramp up from 900 to 4500 RPM (low={ratio_low:.4}, hi={ratio_hi:.4})"
+        );
+
+        // Detached left door inside cabin leaks engine into left channel vs right channel:
+        let eng_d = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
+        let mut m_door = MixerState::new(48_000.0, eng_d, [None, None, None], [None, None, None]);
+        m_door.prepare(48_000.0);
+        m_door.set_params(AudioVehicleParams {
+            engine_rpm: 4000.0,
+            engine_running: true,
+            throttle: 0.8,
+            interior_view: true,
+            door_detached_l: true,
+            door_detached_r: false,
+            wall_reflection_l: 0.0,
+            wall_reflection_r: 0.0,
+            wind_ambient: 0.0,
+            master_volume: 1.0,
+            ..AudioVehicleParams::default()
+        });
+        let mut dbuf = vec![0.0f32; 8192 * 2];
+        m_door.mix_interleaved(&mut dbuf, 2);
+        let dl = rms(&dbuf[4096..].iter().step_by(2).copied().collect::<Vec<_>>());
+        let dr = rms(&dbuf[4096..].iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
+        assert!(
+            dl > dr * 1.15,
+            "RA2-4: detached left door must leak engine into left cabin channel (L={dl:.4}, R={dr:.4})"
+        );
+    }
+
+    // 5. RA2-5: Exterior 200 Hz additive low-shelf scales strongly above 2500 RPM (5000 vs 2500 RPM),
+    //    and rescaled `[IMPACT::RANGED]` reaches `01.wav` (`idx == 0`) at live threshold `0.15`!
+    {
+        let mut e_2500 = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
+        let mut e_5000 = e_2500.clone();
+        let p_2500 = AudioVehicleParams {
+            engine_rpm: 2500.0,
+            engine_running: true,
+            throttle: 0.8,
+            interior_view: false,
+            ..AudioVehicleParams::default()
+        };
+        let p_5000 = AudioVehicleParams { engine_rpm: 5000.0, ..p_2500 };
+        let s_2500: Vec<f32> = (0..4096)
+            .map(|_| e_2500.next_sample_full(&p_2500, 48_000.0))
+            .collect();
+        let s_5000: Vec<f32> = (0..4096)
+            .map(|_| e_5000.next_sample_full(&p_5000, 48_000.0))
+            .collect();
+        assert!(
+            rms(&s_5000[1024..]) > rms(&s_2500[1024..]) * 1.5,
+            "RA2-5: exterior additive 200 Hz shelf must strongly boost 5000 RPM vs 2500 RPM ({:.4} vs {:.4})",
+            rms(&s_5000[1024..]),
+            rms(&s_2500[1024..])
+        );
+
+        let norm_light = ((0.15f32 - 0.15).max(0.0) / 0.85).clamp(0.0, 1.0);
+        assert_eq!(
+            AudioEngine::ranged_impact_index(200.0 + norm_light * 3800.0, 0, 20),
+            Some(0),
+            "RA2-5: live minimum impact intensity 0.15 must reach 01.wav (index 0)"
         );
     }
 }

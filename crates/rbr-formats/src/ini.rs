@@ -499,7 +499,9 @@ impl CarShaderSettings {
         } else if low.contains("plastic") {
             self.materials.get("carplastic")
         } else if low.contains("chrome") {
-            self.materials.get("carchrome")
+            self.materials
+                .get("chrome")
+                .or_else(|| self.materials.get("carchrome"))
         } else {
             None
         }
@@ -517,39 +519,51 @@ pub fn parse_car_shader_settings(doc: &IniDoc) -> CarShaderSettings {
         }
         let d = CarShaderMaterialParams::default();
         let params = CarShaderMaterialParams {
-            ka: sec.get_f32("Ka").filter(|v| v.is_finite()).unwrap_or(d.ka).clamp(0.0, 4.0),
-            kd: sec.get_f32("Kd").filter(|v| v.is_finite()).unwrap_or(d.kd).clamp(0.0, 4.0),
-            kf: sec.get_f32("Kf").filter(|v| v.is_finite()).unwrap_or(d.kf).clamp(0.0, 4.0),
+            ka: sec
+                .get_f32("Ka")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.ka)
+                .clamp(0.0, 32.0),
+            kd: sec
+                .get_f32("Kd")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.kd)
+                .clamp(0.0, 32.0),
+            kf: sec
+                .get_f32("Kf")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.kf)
+                .clamp(0.0, 32.0),
             cook_torrance_b: sec
                 .get_f32("CookTorranceB")
                 .filter(|v| v.is_finite())
                 .unwrap_or(d.cook_torrance_b)
-                .clamp(0.0, 4.0),
+                .clamp(0.0, 32.0),
             cook_torrance_ks: sec
                 .get_f32("CookTorranceKs")
                 .filter(|v| v.is_finite())
                 .unwrap_or(d.cook_torrance_ks)
-                .clamp(0.0, 4.0),
+                .clamp(0.0, 32.0),
             cook_torrance_m: sec
                 .get_f32("CookTorranceM")
                 .filter(|v| v.is_finite())
                 .unwrap_or(d.cook_torrance_m)
-                .clamp(0.001, 2.0),
+                .clamp(0.001, 4.0),
             fresnel_min: sec
                 .get_f32("FresnelMin")
                 .filter(|v| v.is_finite())
                 .unwrap_or(d.fresnel_min)
-                .clamp(0.0, 4.0),
+                .clamp(0.0, 32.0),
             fresnel_max: sec
                 .get_f32("FresnelMax")
                 .filter(|v| v.is_finite())
                 .unwrap_or(d.fresnel_max)
-                .clamp(0.0, 4.0),
+                .clamp(0.0, 32.0),
             fresnel_power: sec
                 .get_f32("FresnelPower")
                 .filter(|v| v.is_finite())
                 .unwrap_or(d.fresnel_power)
-                .clamp(0.1, 16.0),
+                .clamp(0.0, 16.0),
         };
         materials.insert(low, params);
     }

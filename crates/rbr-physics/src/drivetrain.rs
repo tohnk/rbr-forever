@@ -2033,10 +2033,15 @@ pub fn step_powertrain(
     let air_density = air_density_base * (isa_temp_k / ambient_temp_k);
     let density_ratio = (air_density / NGP_REF_AIR_DENSITY).clamp(0.55, 1.25);
 
-    // Exact `NGP!0x10048e00` / `0x10046930` strict inequality: center diff releases ONLY when
-    // `handbrake > center_diff_handbrake_release` (so `release == 1.0` stays coupled at full lever).
+    // Exact `NGP!0x10048e00` / `0x10046930` vs retail VCU `RBR!0x00537b85..0x00537b99` (`RP2-4`):
+    // - Non-Active (mechanical/viscous/spool) center diffs use strict `handbrake > release`.
+    // - Active center diff (`DiffType::Active`) uses retail VCU `comiss release, handbrake; jbe`,
+    //   zeroing `center_active_lock_nm` whenever `handbrake >= release` (so `release == 1.0` releases at 1.0).
     let hb_decoupled = cfg.drive.drivetrain == DrivetrainType::Awd
         && handbrake > cfg.drive.center_diff_handbrake_release;
+    let hb_active_center_released = cfg.drive.drivetrain == DrivetrainType::Awd
+        && cfg.drive.center_diff.kind == DiffType::Active
+        && handbrake >= cfg.drive.center_diff_handbrake_release;
 
     // Driven axle speed (`NGP.dll!0x10049572..0x1004958b` + `0x10045ea0`: handbrake center-diff
     // release opens the center differential rather than disconnecting the rear axle, so AWD
@@ -2722,7 +2727,11 @@ pub fn step_powertrain(
     let i_red_rear = 0.5 * i_rear_w;
     let i_red_center = (2.0 * i_front_w * 2.0 * i_rear_w) / (2.0 * (i_front_w + i_rear_w)).max(0.2);
 
-    state.center_diff_lock_nm = if hb_decoupled { 0.0 } else { center_active_lock_nm };
+    state.center_diff_lock_nm = if hb_decoupled || hb_active_center_released {
+        0.0
+    } else {
+        center_active_lock_nm
+    };
     state.front_diff_lock_nm = front_active_lock_nm;
     state.rear_diff_lock_nm = rear_active_lock_nm;
 
@@ -3494,6 +3503,86 @@ mod rpl_damage_snapshot_tests {
         assert!(
             !st_with.starter_active,
             "RP2-2: starter must fade to zero at/above idle_omega"
+        );
+    }
+
+    #[test]
+    fn heldout_rerbr_round2_active_center_diff_hb_release_ge_rp2_4() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "ActiveHbReleaseTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.drive.drivetrain = DrivetrainType::Awd;
+        cfg.drive.center_diff_handbrake_release = 1.0;
+        cfg.drive.center_diff.kind = DiffType::Active;
+        cfg.drive.center_diff.preload_torque = 1_000.0;
+        cfg.drive.center_diff.active_map = crate::car_config::ActiveDiffMap {
+            throttle_lock: [1.0; 11],
+            brake_lock: [0.0; 11],
+            speed_knots_mps: [0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0],
+            speed_lock: [1.0; 11],
+            lock_min: 0.0,
+            lock_max: 1.0,
+        };
+        cfg.drive.front_diff.kind = DiffType::Open;
+        cfg.drive.rear_diff.kind = DiffType::Open;
+
+        // 1. Active center diff with `release = 1.0`: full handbrake (`1.0 >= 1.0`) MUST zero
+        //    `center_diff_lock_nm` (`RBR!0x00537b85..0x00537b99`).
+        let mut st_act = PowertrainState::new(&cfg);
+        st_act.current_gear = 2;
+        st_act.target_gear = 2;
+        st_act.gear_engaged = true;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_act,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                wheel_omega: [6.0, 6.0, 3.0, 3.0],
+                car_speed_mps: 10.0,
+                throttle: 0.8,
+                handbrake: 1.0,
+                dt: 1.0 / 720.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(
+            st_act.center_diff_lock_nm, 0.0,
+            "RP2-4: Active center diff must release on handbrake >= release (1.0 >= 1.0)"
+        );
+
+        // 2. Non-Active (Mechanical) center diff with `release = 1.0`: retains strict `handbrake > release`
+        //    so `1.0 > 1.0` stays coupled (`NGP.dll!0x10049572`).
+        let mut cfg_mech = cfg;
+        cfg_mech.drive.center_diff.kind = DiffType::Mechanical;
+        cfg_mech.drive.center_diff.preload_torque = 400.0;
+        let mut st_mech = PowertrainState::new(&cfg_mech);
+        st_mech.current_gear = 2;
+        st_mech.target_gear = 2;
+        st_mech.gear_engaged = true;
+        let out_mech = step_powertrain(
+            &cfg_mech,
+            &mut st_mech,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                wheel_omega: [6.0, 6.0, 3.0, 3.0],
+                car_speed_mps: 10.0,
+                throttle: 0.8,
+                handbrake: 1.0,
+                dt: 1.0 / 720.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        let xfer = (out_mech.wheel_drive_torque[2] - out_mech.wheel_drive_torque[0]).abs();
+        assert!(
+            xfer > 100.0,
+            "RP2-4: Mechanical center diff with release=1.0 must stay coupled at handbrake=1.0 (xfer={xfer:.1})"
         );
     }
 }

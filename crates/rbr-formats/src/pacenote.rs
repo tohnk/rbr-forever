@@ -590,9 +590,9 @@ impl PaceNoteCatalog {
     /// phrasing (`RBR!0x004b5760`, `0x004b6650`):
     /// - optional leading `"and.ogg"` when the previous note armed a `< 30 m` pending `AND` link
     /// - base corner/hazard clip + modifier clips
-    /// - optional trailing `"into.ogg"` / `"onto.ogg"` (`trailing_link_clip`)
-    /// - optional trailing numeric distance clip ONLY when an explicit authored distance (`>= 30 m`)
-    ///   was requested (`explicit_distance_m`).
+    /// - optional trailing numeric distance clip ONLY when an explicit authored distance (`>= 22.5 m`
+    ///   snapping to `>= 30 m`) was requested (`explicit_distance_m`)
+    /// - optional trailing `"into.ogg"` / `"onto.ogg"` (`trailing_link_clip`).
     #[must_use]
     pub fn sound_clips_for_retail(
         &self,
@@ -683,15 +683,11 @@ impl PaceNoteCatalog {
     /// (and pack-extended `40/60/80/120/250` only when the active pack ships those `.ogg` files).
     #[must_use]
     pub fn resolve_distance_clip(&self, meters: f32) -> Option<PathBuf> {
-        if !meters.is_finite() || meters < 30.0 {
-            return None;
-        }
+        let bucket = quantize_callout_distance(meters)?;
         // Prefer exact retail 16-bucket snap first (`RBR!0x00572e60`), then probe nearest
         // available bucket actually present in this sound pack so packs lacking `40/60/80/120/250`
         // never drop distance callouts.
-        if let Some(bucket) = quantize_callout_distance(meters)
-            && let Some(p) = self.resolve_sound(&format!("{bucket}.ogg"))
-        {
+        if let Some(p) = self.resolve_sound(&format!("{bucket}.ogg")) {
             return Some(p);
         }
         const ALL_CANDIDATES: &[u32] = &[
@@ -734,13 +730,11 @@ pub fn snap_retail_distance(meters: f32) -> Option<u32> {
     Some(*RETAIL_DISTANCE_BUCKETS.last().unwrap_or(&1000))
 }
 
-/// Quantizes a straight distance in meters (`>= 30 m`) to the nearest standard retail voice clip
-/// (`30, 50, 70, 100, 150, 200, 300..=1000`, `RBR!0x00572e60`).
+/// Quantizes a straight distance in meters to the nearest standard retail voice clip
+/// (`30, 50, 70, 100, 150, 200, 300..=1000`, `RBR!0x00572e60`, `RF2-3`): `[22.5, 30.0) m` snaps
+/// to `30`, matching `snap_retail_distance`.
 #[must_use]
 pub fn quantize_callout_distance(meters: f32) -> Option<u32> {
-    if !meters.is_finite() || meters < 30.0 {
-        return None;
-    }
     snap_retail_distance(meters).filter(|&b| b >= 30)
 }
 
