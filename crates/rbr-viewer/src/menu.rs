@@ -4202,7 +4202,7 @@ impl LauncherMenu {
                 },
                 MenuDetailLine {
                     left: "MECHANIC REPAIR.INI MULTIPLIER".to_string(),
-                    right: format!("TIER {} / DMG {}", sp.skill_tier + 1, sp.damage_level + 1),
+                    right: format!("TIER {} / {} MECH", sp.skill_tier + 1, sp.mechanic_count),
                     tone: MenuTone::Muted,
                 },
             ];
@@ -7152,7 +7152,7 @@ mod stage_minimap_tests {
                 &VehicleDamageState::default(),
                 30,
                 0,
-                0,
+                1,
             ));
             menu.active_campaign = Some(camp);
             assert!(menu.in_service_park());

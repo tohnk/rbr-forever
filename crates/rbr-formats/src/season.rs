@@ -18,11 +18,13 @@ use crate::reader::{Reader, decode_latin1};
 use crate::vfs::read_rbz_entry;
 use crate::{FormatError, Result};
 
-/// Exact RBR mechanic skill repair-time multipliers (`RBR!0x005b0dc0`, index `0..=4`).
+/// Exact RBR mechanic skill repair-time multipliers (`RBR!0x005b0dc0`, index `0..=4`:
+/// `Inexperienced`, `Novice`, `Competent`, `Experienced`, `Expert`).
 pub const REPAIR_SKILL_MULTIPLIERS: [f32; 5] = [1.80, 1.65, 1.50, 1.35, 1.20];
 
-/// Exact RBR damage-difficulty repair-time multipliers (`RBR!0x005b0dc0`, index `0..=5`).
-pub const REPAIR_DAMAGE_MULTIPLIERS: [f32; 6] = [0.525, 0.375, 0.30, 0.225, 0.15, 0.075];
+/// Exact RBR/NGP mechanic crew-size repair-time multipliers (`RBR!0x005b0dc0` + `NGP!0x100f3f44`,
+/// index `0..=5` for `1..=6` mechanics — larger crews repair strictly faster).
+pub const REPAIR_CREW_SIZE_MULTIPLIERS: [f32; 6] = [0.525, 0.375, 0.30, 0.225, 0.15, 0.075];
 
 /// Parsed `trackinfo.dat` binary header (`RBR!0x00447100`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -464,20 +466,25 @@ impl RepairPartNode {
         (self.unmount_time_s + self.mount_time_s).max(0.0)
     }
 
-    /// Computes scaled repair time in seconds using RBR's exact mechanic skill & damage tables
-    /// (`RBR!0x005b0dc0`), scaling proportionally by `damage_01` in `[0.0, 1.0]`.
+    /// Computes scaled repair time in seconds using RBR/NGP's exact mechanic skill (`0..=4`) and
+    /// mechanic crew-size (`1..=6`) tables (`RBR!0x005b0dc0` + `NGP!0x100f3f44`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x005b0dc0
+    /// Both unmount and mount durations scale directly by `skill_mul * crew_mul` whenever the part
+    /// requires repair (`damage_01 > 0.001`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b0dc0, ngp_dll:0x100f3f44
     #[must_use]
-    pub fn scaled_repair_time_s(&self, damage_01: f32, skill_tier: usize, damage_level: usize) -> f32 {
+    pub fn scaled_repair_time_s(&self, damage_01: f32, skill_tier: usize, mechanic_count: usize) -> f32 {
         let d = damage_01.clamp(0.0, 1.0);
         if d <= 0.001 {
             return 0.0;
         }
         let skill_mul = REPAIR_SKILL_MULTIPLIERS[skill_tier.min(REPAIR_SKILL_MULTIPLIERS.len() - 1)];
-        let dmg_mul = REPAIR_DAMAGE_MULTIPLIERS[damage_level.min(REPAIR_DAMAGE_MULTIPLIERS.len() - 1)];
-        let base = self.unmount_time_s + self.mount_time_s * (0.35 + 0.65 * d);
-        (base * skill_mul * dmg_mul).max(15.0)
+        let crew_idx = mechanic_count
+            .saturating_sub(1)
+            .min(REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
+        let crew_mul = REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
+        self.base_repair_time_s() * skill_mul * crew_mul
     }
 
     /// Flattens this node and all descendants iteratively into `out` in pre-order.
@@ -700,6 +707,15 @@ mod tests {
         assert_eq!(tree.all_parts().len(), 2);
         let rad = tree.find_by_name("Radiator").unwrap();
         assert_eq!(rad.physics_id, 11);
-        assert!(rad.scaled_repair_time_s(1.0, 2, 2) > 15.0);
+        let expected = (30.0 + 60.0) * REPAIR_SKILL_MULTIPLIERS[2] * REPAIR_CREW_SIZE_MULTIPLIERS[2];
+        assert!((rad.scaled_repair_time_s(1.0, 2, 3) - expected).abs() < 1e-3);
+        assert!(
+            rad.scaled_repair_time_s(1.0, 2, 6) < rad.scaled_repair_time_s(1.0, 2, 1),
+            "larger mechanic crew (6) must repair strictly faster than 1 mechanic"
+        );
+        assert!(
+            rad.scaled_repair_time_s(1.0, 4, 3) < rad.scaled_repair_time_s(1.0, 0, 3),
+            "higher mechanic skill tier (Expert) must repair strictly faster than Inexperienced"
+        );
     }
 }

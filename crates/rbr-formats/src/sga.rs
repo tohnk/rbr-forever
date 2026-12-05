@@ -14,17 +14,21 @@ use crate::sgc::SGC_MAGIC;
 use crate::{FormatError, Result};
 
 /// One scalar keyframe inside an `.sga` float controller (`LocoMotion.dll!0x100160f0`,
-/// `0x10032360` TCB, `0x10032760` Bezier).
+/// `0x10031fb0` TCB, `0x100319d0` Bezier).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SgaFloatKey {
     pub time: f32,
     pub value: f32,
-    /// Kochanek-Bartels TCB tension (`0x2a` key) or Bezier incoming tangent (`0x26` key).
+    /// Kochanek-Bartels TCB tension (`0x2a` key) or Bezier incoming X handle (`0x26` key).
     pub tension_or_in: f32,
-    /// Kochanek-Bartels TCB continuity (`0x2a` key) or Bezier outgoing tangent (`0x26` key).
+    /// Kochanek-Bartels TCB continuity (`0x2a` key) or Bezier outgoing X handle (`0x26` key).
     pub continuity_or_out: f32,
     /// Kochanek-Bartels TCB bias (`0x2a` key).
     pub bias: f32,
+    /// Bezier incoming Y handle (`0x26` key) or Kochanek-Bartels `ease_to` (`0x2a` key).
+    pub in_y_or_ease_to: f32,
+    /// Bezier outgoing Y handle (`0x26` key) or Kochanek-Bartels `ease_from` (`0x2a` key).
+    pub out_y_or_ease_from: f32,
 }
 
 /// Scalar keyframe track (`LocoMotion.dll!0x100171c0` -> `0x100160f0`, `0x10032360`).
@@ -74,13 +78,18 @@ impl SgaFloatTrack {
                 let d_in = tcb_incoming_tangent(&self.keys, next);
                 eval_cubic_hermite(a.value, b.value, d_out, d_in, u)
             }
-            // Cubic Bezier (`LocoMotion.dll!0x10032760`): `p0 = a.value`, `p1 = b.value`,
-            // `out = a.continuity_or_out`, `in = b.tension_or_in`.
-            0x26 => {
-                let m0 = a.continuity_or_out * span;
-                let m1 = b.tension_or_in * span;
-                eval_cubic_hermite(a.value, b.value, m0, m1, u)
-            }
+            // 2D Cubic Bezier (`LocoMotion.dll!0x10031940`, `0x100319d0`, `0x1003add0`, `0x1003a930`):
+            // `P0 = (0, a.value)`, `P1 = (a.out_x, a.value + a.out_y)`,
+            // `P2 = (1 + b.in_x, b.value + b.in_y)`, `P3 = (1, b.value)` over `u in [0, 1]`.
+            0x26 => eval_bezier_float_2d(
+                a.value,
+                a.continuity_or_out,
+                a.out_y_or_ease_from,
+                b.tension_or_in,
+                b.in_y_or_ease_to,
+                b.value,
+                u,
+            ),
             _ => a.value + (b.value - a.value) * u,
         }
     }
@@ -96,6 +105,69 @@ pub fn eval_cubic_hermite(p0: f32, p1: f32, m0: f32, m1: f32, u: f32) -> f32 {
     let h01 = -2.0 * u3 + 3.0 * u2;
     let h11 = u3 - u2;
     h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1
+}
+
+/// Evaluates `LocoMotion.dll`'s 2D scalar cubic Bezier segment (`0x100319d0` / `0x1003add0` /
+/// `0x1003a930`) with control points `P0 = (0, y0)`, `P1 = (out_x, y0 + out_y)`,
+/// `P2 = (1 + in_x, y1 + in_y)`, `P3 = (1, y1)` at normalized segment time `u in [0, 1]`.
+///
+/// Provenance: locomotion_dll:0x10031940, locomotion_dll:0x100319d0, locomotion_dll:0x1003add0, locomotion_dll:0x1003a930
+#[must_use]
+pub fn eval_bezier_float_2d(
+    y0: f32,
+    out_x: f32,
+    out_y: f32,
+    in_x: f32,
+    in_y: f32,
+    y1: f32,
+    u: f32,
+) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    if u <= 0.0 {
+        return y0;
+    }
+    if u >= 1.0 {
+        return y1;
+    }
+    let x1 = out_x.clamp(0.0, 1.0);
+    let x2 = (1.0 + in_x).clamp(0.0, 1.0);
+    let cy1 = y0 + out_y;
+    let cy2 = y1 + in_y;
+    let bez_x = |s: f32| -> f32 {
+        let oms = 1.0 - s;
+        let s2 = s * s;
+        3.0 * oms * oms * s * x1 + 3.0 * oms * s2 * x2 + s2 * s
+    };
+    let bez_dx = |s: f32| -> f32 {
+        let oms = 1.0 - s;
+        3.0 * oms * oms * x1 + 6.0 * oms * s * (x2 - x1) + 3.0 * s * s * (1.0 - x2)
+    };
+    // Solve monotonic `bez_x(s) = u` via safeguarded Newton-Raphson + bisection.
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    let mut s = u;
+    for _ in 0..16 {
+        let fx = bez_x(s) - u;
+        if fx.abs() <= 1e-6 {
+            break;
+        }
+        if fx < 0.0 {
+            lo = s;
+        } else {
+            hi = s;
+        }
+        let df = bez_dx(s);
+        let next = if df.abs() > 1e-6 { s - fx / df } else { 0.5 * (lo + hi) };
+        s = if next > lo && next < hi {
+            next
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    let oms = 1.0 - s;
+    let oms2 = oms * oms;
+    let s2 = s * s;
+    oms2 * oms * y0 + 3.0 * oms2 * s * cy1 + 3.0 * oms * s2 * cy2 + s2 * s * y1
 }
 
 /// Evaluates a 3D cubic Bezier curve (`LocoMotion.dll!0x10032760`) given endpoints `p0, p1` and
@@ -588,30 +660,33 @@ fn parse_float_track(payload: &[u8]) -> Result<SgaFloatTrack> {
     for _ in 0..key_count {
         let time = kr.read_f32()?;
         let value = kr.read_f32()?;
-        let (tension_or_in, continuity_or_out, bias) = match key_kind {
-            0x26 => {
-                let in_tan0 = kr.read_f32()?;
-                let _in_tan1 = kr.read_f32()?;
-                let out_tan0 = kr.read_f32()?;
-                let _out_tan1 = kr.read_f32()?;
-                (in_tan0, out_tan0, 0.0)
-            }
-            0x2a => {
-                let tension = kr.read_f32()?;
-                let continuity = kr.read_f32()?;
-                let bias = kr.read_f32()?;
-                let _ease_to = kr.read_f32()?;
-                let _ease_from = kr.read_f32()?;
-                (tension, continuity, bias)
-            }
-            _ => (0.0, 0.0, 0.0),
-        };
+        let (tension_or_in, continuity_or_out, bias, in_y_or_ease_to, out_y_or_ease_from) =
+            match key_kind {
+                0x26 => {
+                    let in_x = kr.read_f32()?;
+                    let in_y = kr.read_f32()?;
+                    let out_x = kr.read_f32()?;
+                    let out_y = kr.read_f32()?;
+                    (in_x, out_x, 0.0, in_y, out_y)
+                }
+                0x2a => {
+                    let tension = kr.read_f32()?;
+                    let continuity = kr.read_f32()?;
+                    let bias = kr.read_f32()?;
+                    let ease_to = kr.read_f32()?;
+                    let ease_from = kr.read_f32()?;
+                    (tension, continuity, bias, ease_to, ease_from)
+                }
+                _ => (0.0, 0.0, 0.0, 0.0, 0.0),
+            };
         keys.push(SgaFloatKey {
             time,
             value,
             tension_or_in,
             continuity_or_out,
             bias,
+            in_y_or_ease_to,
+            out_y_or_ease_from,
         });
     }
 
@@ -822,9 +897,9 @@ mod tests {
             post_ort: 0,
             key_kind: 0x2a,
             keys: vec![
-                SgaFloatKey { time: 0.0, value: 0.0, tension_or_in: tension, continuity_or_out: 0.0, bias: 0.0 },
-                SgaFloatKey { time: 1.0, value: 10.0, tension_or_in: tension, continuity_or_out: 0.0, bias: 0.0 },
-                SgaFloatKey { time: 2.0, value: 0.0, tension_or_in: tension, continuity_or_out: 0.0, bias: 0.0 },
+                SgaFloatKey { time: 0.0, value: 0.0, tension_or_in: tension, continuity_or_out: 0.0, bias: 0.0, in_y_or_ease_to: 0.0, out_y_or_ease_from: 0.0 },
+                SgaFloatKey { time: 1.0, value: 10.0, tension_or_in: tension, continuity_or_out: 0.0, bias: 0.0, in_y_or_ease_to: 0.0, out_y_or_ease_from: 0.0 },
+                SgaFloatKey { time: 2.0, value: 0.0, tension_or_in: tension, continuity_or_out: 0.0, bias: 0.0, in_y_or_ease_to: 0.0, out_y_or_ease_from: 0.0 },
             ],
         };
         let smooth = make_tcb(0.0);
@@ -842,5 +917,55 @@ mod tests {
         assert!(mid[2] > 10.0, "Bezier out-tangent +Z should bow curve toward +Z: {mid:?}");
         let end = eval_cubic_bezier_vec3([0.0, 0.0, 0.0], [0.0, 0.0, 300.0], [0.0, 0.0, -300.0], [100.0, 0.0, 0.0], 1.0);
         assert!((end[0] - 100.0).abs() < 1e-4 && end[2].abs() < 1e-4);
+
+        // Audit M4: 2D Bezier (`0x26`) with standard `±1/3` time handles and zero Y tangents on a
+        // flat segment must evaluate identically to `0.0` (never phantom `+0.34`), and non-zero
+        // `out_y`/`in_y` must curve accurately.
+        let flat_bez = SgaFloatTrack {
+            pre_ort: 0,
+            post_ort: 0,
+            key_kind: 0x26,
+            keys: vec![
+                SgaFloatKey { time: 9.72, value: 0.0, tension_or_in: -1.0 / 3.0, continuity_or_out: 1.0 / 3.0, bias: 0.0, in_y_or_ease_to: 0.0, out_y_or_ease_from: 0.0 },
+                SgaFloatKey { time: 13.8, value: 0.0, tension_or_in: -1.0 / 3.0, continuity_or_out: 1.0 / 3.0, bias: 0.0, in_y_or_ease_to: 0.0, out_y_or_ease_from: 0.0 },
+            ],
+        };
+        assert!(
+            flat_bez.sample(11.76).abs() < 1e-6,
+            "flat 0x26 Bezier must stay 0.0, got {}",
+            flat_bez.sample(11.76)
+        );
+        let curved_bez = SgaFloatTrack {
+            pre_ort: 0,
+            post_ort: 0,
+            key_kind: 0x26,
+            keys: vec![
+                SgaFloatKey { time: 0.0, value: 0.0, tension_or_in: -1.0 / 3.0, continuity_or_out: 1.0 / 3.0, bias: 0.0, in_y_or_ease_to: 0.0, out_y_or_ease_from: 4.0 },
+                SgaFloatKey { time: 2.0, value: 0.0, tension_or_in: -1.0 / 3.0, continuity_or_out: 1.0 / 3.0, bias: 0.0, in_y_or_ease_to: 4.0, out_y_or_ease_from: 0.0 },
+            ],
+        };
+        // For uniform `x1 = 1/3, x2 = 2/3`, `s == u = 0.5`: `B_y(0.5) = 3*(0.25)*0.5*4 + 3*0.5*(0.25)*4 = 3.0`.
+        assert!((curved_bez.sample(1.0) - 3.0).abs() < 1e-5, "got {}", curved_bez.sample(1.0));
+
+        // Verify against real shipped `anim2_REDBULL_can1b_01.sga` `Camera ROTO::Roll` when present.
+        let redbull = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/SGA/anim2_REDBULL_can1b_01.sga");
+        if redbull.is_file() {
+            let anim = SgaAnimation::parse(&std::fs::read(&redbull).unwrap()).unwrap();
+            let roll = anim
+                .tracks
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case("Camera ROTO::Roll"))
+                .expect("Camera ROTO::Roll present in anim2_REDBULL_can1b_01.sga");
+            if let SgaTrackData::Float(tr) = &roll.data {
+                assert!(
+                    tr.sample(11.76).abs() < 1e-5,
+                    "shipped flat Camera ROTO::Roll must evaluate to 0.0, got {}",
+                    tr.sample(11.76)
+                );
+            } else {
+                panic!("expected FloatScalar track for Camera ROTO::Roll");
+            }
+        }
     }
 }

@@ -21049,7 +21049,7 @@ mod tests {
             &rbr_physics::VehicleDamageState::default(),
             45,
             1,
-            1,
+            2,
         ));
         app.menu.active_campaign = Some(camp);
         assert!(app.menu.in_service_park());
