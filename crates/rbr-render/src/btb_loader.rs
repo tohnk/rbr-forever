@@ -947,6 +947,7 @@ pub fn load_btb_stage_with_cache(
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: batch.source_prop_id,
+                car_wear_flags: 0,
             });
             scene.draws.push(DrawSurface {
                 layer: RenderLayer::Transparent,
@@ -982,6 +983,7 @@ pub fn load_btb_stage_with_cache(
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: batch.source_prop_id,
+                car_wear_flags: 0,
             });
         } else {
             scene.draws.push(DrawSurface {
@@ -1018,6 +1020,7 @@ pub fn load_btb_stage_with_cache(
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: batch.source_prop_id,
+                car_wear_flags: 0,
             });
         }
     }

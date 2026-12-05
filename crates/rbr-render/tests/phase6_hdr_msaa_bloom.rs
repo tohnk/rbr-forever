@@ -82,6 +82,7 @@ fn make_draw(vbase: u32, ibase: u32, index_count: u32) -> DrawSurface {
         start_clock_lamp: None,
         animated_char_idx: None,
         source_prop_id: None,
+        car_wear_flags: 0,
     }
 }
 

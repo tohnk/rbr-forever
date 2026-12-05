@@ -25,8 +25,13 @@ struct FrameUniform {
     headlight_dir_r: vec4<f32>,
     // rgb: warm rally headlamp beam color, w: cos(outer_cone_angle)
     headlight_color: vec4<f32>,
-    // x: cos(inner_cone_angle), y: night_dusk_factor (0..1), z: wet_flare_strength, w: reserved
+    // x: cos(inner_cone_angle), y: night_dusk_factor (0..1), z: wet_flare_strength, w: mirror_rtt_active
     headlight_params: vec4<f32>,
+    // Progressive car mud tint & amount (`HedgeHog3D.dll!0x10001230`, `0x1007d3de`):
+    // rgb: linear mud albedo tint, w: mud_amount (0.0..=0.9).
+    car_wear_mud: vec4<f32>,
+    // 3D window crack intensities (`HedgeHog3D.dll!0x10017f50`): x=front, y=rear, z=left, w=right (0..1).
+    car_window_cracks: vec4<f32>,
     // Model transforms: 0=world, 1=car body, 2..5=car wheels, 6..10=ghost, 11=steering wheel,
     // 12..18=detachable panels, 19=reserved, 20=wiper_l, 21=wiper_r
     models: array<mat4x4<f32>, 22>,
@@ -46,7 +51,8 @@ struct DrawUniform {
     // rgb: SpecularColor (BTB materials.ini), w: emissive_boost (>= 0.0 for active `_lit` car light meshes)
     spec_color: vec4<f32>,
     // x: use_instance_matrix (1=slot-1 GpuInstance, 0=frame.models[slot]),
-    // y: btb_up_normal (1=force world_n=(0,1,0)), z: btb_vertex_shade (1=bake sun+hemi shade into color.rgb), w: reserved
+    // y: btb_up_normal (1=force world_n=(0,1,0)), z: btb_vertex_shade (1=bake sun+hemi shade into color.rgb),
+    // w: car_wear_flags bitmask (bit0=mud tex1, bit1=scrape tex2, bit2=glass crack tex1, bits3..5=window slot)
     inst_flags: vec4<f32>,
 };
 
@@ -470,11 +476,15 @@ fn shade_surface(
     s2: vec4<f32>,
     s3: vec4<f32>,
     surface_in: vec3<f32>,
-    alpha: f32,
+    alpha_in: f32,
     dpx: vec3<f32>,
     dpy: vec3<f32>,
     duvx: vec2<f32>,
     duvy: vec2<f32>,
+    wear_flags: u32,
+    wear_mud_a: f32,
+    wear_scrape: vec4<f32>,
+    wear_glass: vec4<f32>,
 ) -> vec4<f32> {
     // 3D physical rearview mirror glass (`draw.extra.x > 1.5`): when the live mirror RTT pass is
     // active (`frame.headlight_params.w > 0.5`), pass linear HDR RTT radiance directly into the
@@ -499,6 +509,7 @@ fn shade_surface(
     }
 
     var surface = surface_in;
+    var alpha = alpha_in;
     let btb_mode = u32(draw.extra.w + 0.5);
     if (btb_mode == 4u) {
         // BTB_DiffuseMultiplyAdd.fx / BTB_DiffuseMultiplyAddVertLerp.fx:
@@ -528,8 +539,14 @@ fn shade_surface(
 
     if (draw.flags.w > 0.5) {
         // Lit car / character / dynamic prop surface: neutral hemisphere ambient + directional sun
-        // + material-tiered Schlick Fresnel environment clearcoat (`HedgeHog3D.dll` paint/glass/matte).
-        let lit_surface = surface * in.color.rgb;
+        // + material-tiered Schlick Fresnel environment clearcoat (`HedgeHog3D.dll` paint/glass/matte)
+        // + progressive retail mud, per-vertex scrape, and 3D cracked glass (`CarPaint1.pso`, `0x10017f50`).
+        let mud_w = select(
+            0.0,
+            clamp(wear_mud_a * frame.car_wear_mud.w, 0.0, 1.0),
+            (wear_flags & 1u) != 0u,
+        );
+        let lit_surface = mix(surface * in.color.rgb, frame.car_wear_mud.rgb, mud_w);
         let ndl = max(dot(n_geom, sun_l), 0.0);
         let hemi = n_geom.y * 0.5 + 0.5;
         let amb_lin = pow(frame.ambient_color.rgb, vec3<f32>(2.2));
@@ -544,12 +561,14 @@ fn shade_surface(
         let spec_pow = pow(max(dot(n_geom, h), 0.0), shininess) * shadow_vis * day_scale;
 
         // Tiered reflectivity by material gloss: matte/interior (<=20), painted body (~68), glass/chrome (>=90).
+        // Mud damps clearcoat specular & Fresnel reflection by `(1.0 - mud_w)` (`CarPaint1.pso`).
+        let clearcoat_keep = 1.0 - mud_w;
         let gloss_t = clamp((base_gloss - 18.0) / 86.0, 0.0, 1.0);
         let ndv = clamp(dot(n_geom, v), 0.0, 1.0);
         let schlick = pow(1.0 - ndv, 4.5);
         let f0 = mix(0.008, 0.055, gloss_t);
         let f_edge = mix(0.035, 0.34, gloss_t);
-        let fresnel = (f0 + f_edge * schlick) * (1.0 + wetness * 0.28);
+        let fresnel = (f0 + f_edge * schlick) * (1.0 + wetness * 0.28) * clearcoat_keep;
         let refl_dir = reflect(-v, n_geom);
         let refl_col = sample_env_reflection(
             refl_dir,
@@ -559,16 +578,36 @@ fn shade_surface(
             shadow_vis,
             night,
         );
-        let spec_strength = mix(0.06, 0.36, gloss_t) + wetness * 0.10;
+        let spec_strength = (mix(0.06, 0.36, gloss_t) + wetness * 0.10) * clearcoat_keep;
         let clearcoat_glint = pow(max(dot(n_geom, h), 0.0), shininess * 2.5)
-            * shadow_vis * day_scale * (gloss_t * 1.25 + wetness * 0.35);
+            * shadow_vis * day_scale * (gloss_t * 1.25 + wetness * 0.35) * clearcoat_keep;
         let head_lit = evaluate_headlights(in.world_pos, n_geom, v, lit_surface, wetness);
 
-        lit_rgb = lit_surface * (ambient + diff)
+        var coated = lit_surface * (ambient + diff)
             + vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_strength + clearcoat_glint)
             + refl_col * fresnel
             + head_lit
             + lit_surface * max(draw.spec_color.w, 0.0);
+
+        // Retail per-vertex matte bare-metal/primer scrape overlay (`CarPaint1.pso` / `CarPaintInternal.pso`).
+        if ((wear_flags & 2u) != 0u) {
+            let scrape_w = clamp(in.uv3.x * wear_scrape.a, 0.0, 1.0);
+            if (scrape_w > 0.001) {
+                let scrape_rgb = wear_scrape.rgb * in.color.rgb;
+                let scrape_head = evaluate_headlights(in.world_pos, n_geom, v, scrape_rgb, 0.0);
+                let lit_scrape = scrape_rgb * (ambient + diff) + scrape_head;
+                coated = mix(coated, lit_scrape, scrape_w);
+            }
+        }
+
+        // Retail 3D cracked/shattered glass (`HedgeHog3D.dll!0x10017f50` `Textures/WS_Broken.dds`).
+        if ((wear_flags & 4u) != 0u && wear_glass.a > 0.001) {
+            let crack_lit = wear_glass.rgb * (ambient + diff + vec3<f32>(0.24) * day_scale);
+            coated = mix(coated, crack_lit, wear_glass.a);
+            alpha = max(alpha, wear_glass.a);
+        }
+
+        lit_rgb = coated;
     } else if (btb_mode == 1u || btb_mode == 2u || btb_mode == 3u) {
         // BTB secondary lit FX passes:
         // 1 = BTB_DiffuseBump[*], 2 = BTB_DiffuseSpecular[*], 3 = BTB_DiffuseBumpSpecular[*].
@@ -689,6 +728,29 @@ fn shade_surface(
     return vec4<f32>(hdr_rgb, alpha);
 }
 
+fn sample_car_glass_cracks(uv1: vec2<f32>, uv2: vec2<f32>, wear_flags: u32) -> vec4<f32> {
+    let slot = (wear_flags >> 3u) & 7u;
+    var crack_lvl = frame.car_window_cracks.x;
+    if (slot == 5u) {
+        crack_lvl = frame.car_window_cracks.y;
+    } else if (slot == 3u || slot == 4u) {
+        crack_lvl = frame.car_window_cracks.z;
+    } else if (slot == 1u || slot == 2u) {
+        crack_lvl = frame.car_window_cracks.w;
+    }
+    let c0 = textureSample(tex1, tex_sampler, clamp(uv1, vec2<f32>(0.0), vec2<f32>(1.0)));
+    let c1 = textureSample(tex1, tex_sampler, clamp(uv2, vec2<f32>(0.0), vec2<f32>(1.0)));
+    let in0 = uv1.x >= 0.0 && uv1.x <= 1.0 && uv1.y >= 0.0 && uv1.y <= 1.0;
+    let in1 = uv2.x >= 0.0 && uv2.x <= 1.0 && uv2.y >= 0.0 && uv2.y <= 1.0;
+    let w0 = select(0.0, smoothstep(0.18, 0.65, crack_lvl), in0);
+    let w1 = select(0.0, smoothstep(0.52, 0.95, crack_lvl), in1 && (slot == 0u || slot == 5u));
+    let a0 = clamp(c0.a * w0 * 0.92, 0.0, 0.92);
+    let a1 = clamp(c1.a * w1 * 0.92, 0.0, 0.92);
+    let a = max(a0, a1);
+    let rgb = select(c0.rgb, c1.rgb, a1 > a0);
+    return vec4<f32>(rgb, a);
+}
+
 // Early-Z / Apple TBDR HSR-safe entry point (NO `discard` anywhere) used by `opaque_pipeline`,
 // `double_sided_opaque_pipeline`, `transparent_pipeline`, and 1x mirror equivalents.
 @fragment
@@ -728,7 +790,37 @@ fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         s3 = textureSample(tex3, tex_sampler, in.uv3);
     }
 
-    return shade_surface(in, is_front, s0, s2, s3, surface, alpha, dpx, dpy, duvx, duvy);
+    let wear_flags = u32(draw.inst_flags.w + 0.5);
+    var wear_mud_a = 0.0;
+    var wear_scrape = vec4<f32>(0.0);
+    var wear_glass = vec4<f32>(0.0);
+    if ((wear_flags & 1u) != 0u) {
+        wear_mud_a = textureSample(tex1, tex_sampler, in.uv0).a;
+    }
+    if ((wear_flags & 2u) != 0u) {
+        wear_scrape = textureSample(tex2, tex_sampler, in.uv0);
+    }
+    if ((wear_flags & 4u) != 0u) {
+        wear_glass = sample_car_glass_cracks(in.uv1, in.uv2, wear_flags);
+    }
+
+    return shade_surface(
+        in,
+        is_front,
+        s0,
+        s2,
+        s3,
+        surface,
+        alpha,
+        dpx,
+        dpy,
+        duvx,
+        duvy,
+        wear_flags,
+        wear_mud_a,
+        wear_scrape,
+        wear_glass,
+    );
 }
 
 // Ultra-cheap depth-only alpha-cutout prepass (`ColorWrites::empty()`): runs ONLY `tex0` alpha
@@ -786,9 +878,39 @@ fn fs_main_cutout(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         s3 = textureSample(tex3, tex_sampler, in.uv3);
     }
 
+    let wear_flags = u32(draw.inst_flags.w + 0.5);
+    var wear_mud_a = 0.0;
+    var wear_scrape = vec4<f32>(0.0);
+    var wear_glass = vec4<f32>(0.0);
+    if ((wear_flags & 1u) != 0u) {
+        wear_mud_a = textureSample(tex1, tex_sampler, in.uv0).a;
+    }
+    if ((wear_flags & 2u) != 0u) {
+        wear_scrape = textureSample(tex2, tex_sampler, in.uv0);
+    }
+    if ((wear_flags & 4u) != 0u) {
+        wear_glass = sample_car_glass_cracks(in.uv1, in.uv2, wear_flags);
+    }
+
     if (draw.flags.y > 0.5 && alpha < draw.flags.z) {
         discard;
     }
 
-    return shade_surface(in, is_front, s0, s2, s3, surface, alpha, dpx, dpy, duvx, duvy);
+    return shade_surface(
+        in,
+        is_front,
+        s0,
+        s2,
+        s3,
+        surface,
+        alpha,
+        dpx,
+        dpy,
+        duvx,
+        duvy,
+        wear_flags,
+        wear_mud_a,
+        wear_scrape,
+        wear_glass,
+    );
 }

@@ -5,18 +5,42 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use rbr_formats::ini::{AudioAmpSounds, AudioIniConfig};
 use rbr_physics::SurfaceType;
 
 use crate::decoder::{AudioClip, StereoAudioClip, blackman_sinc_weight};
-use crate::dsp::{ProceduralRainSynth, normalize_sample_rate};
+use crate::dsp::{ProceduralRainSynth, RetailInteriorLp, normalize_sample_rate};
 use crate::engine_synth::EngineSynth;
 use crate::fmod_synth::FmodOneShotBank;
 
 pub const MAX_ONE_SHOTS: usize = 24;
 pub const MAX_GRAVEL_VOICES: usize = 8;
+pub const MAX_AMBIENT_POINT_VOICES: usize = 4;
 pub const MAX_CODRIVER_QUEUE: usize = 32;
 pub const MAX_CODRIVER_PREVIEW_QUEUE: usize = 16;
 pub const MAX_RETIRED_CLIPS: usize = 256;
+
+/// Priority tier for sequential stage co-driver speech (`codriver_queue`), preventing mechanical
+/// damage callouts from stomping active or queued corner pacenotes (`RBR!0x004dd4d0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum SpeechPriority {
+    /// Standard corner pacenotes (`PaceNoteAudio`): never stomped by damage callouts.
+    #[default]
+    PaceNote = 0,
+    /// Mechanical damage warnings (`Audio/Speech/Broken/<Loc>/*.ogg`): queued behind pacenotes
+    /// and evicted first if the queue fills.
+    Damage = 1,
+    /// Safety / rally incident callouts (`snd_chopper.wav`, `sendheli.ogg`, `w_way*.ogg`).
+    Incident = 2,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedSpeechClip {
+    clip: Arc<AudioClip>,
+    priority: SpeechPriority,
+    gain: f32,
+}
 
 #[inline]
 fn sanitize_f32(v: f32, default: f32) -> f32 {
@@ -91,8 +115,20 @@ pub struct AudioVehicleParams {
     /// Trackside wall/rock proximity reflection intensity for left & right ears (`0.0..=1.0`, `RBR!0x004b1bc0`).
     pub wall_reflection_l: f32,
     pub wall_reflection_r: f32,
+    /// Stage-authored acoustic reflection path distances in meters (`.dls` `prop_kind 21..22`,
+    /// `RBR!0x00477e46 -> 0x004acba4`; defaults `5.78 m` / `7.82 m` = `17 ms` / `23 ms`).
+    pub refl_dist_l_m: f32,
+    pub refl_dist_r_m: f32,
     /// Trackside TV camera Doppler pitch multiplier (`0.78..=1.28`, `1.0` = no shift).
     pub doppler_ratio: f32,
+    /// True when an external Trackside TV camera is active (gates ambient birds `RBR!0x004ab1b0`).
+    pub tv_cam_active: bool,
+    /// Helicopter ambient rotor intensity (`0.0..=1.0`, driven by `.dls` Sec3 `flags & 0x2` TV cam).
+    pub heli_level: f32,
+    /// When true, selects cockpit/interior rotor clip `heli_r.wav` over exterior `heli_g.wav`.
+    pub heli_use_cockpit_clip: bool,
+    /// Service Park workshop ambient bed + tool FX intensity (`0.0..=1.0`, `RBR!0x004b9410`).
+    pub service_ambience_level: f32,
     pub surface_class: SurfaceAudioClass,
     pub interior_view: bool,
     /// Active menu/Service Park/replay music routing (`RBR!0x004b4760`).
@@ -146,7 +182,13 @@ impl Default for AudioVehicleParams {
             gravel_debris_rate: 0.0,
             wall_reflection_l: 0.0,
             wall_reflection_r: 0.0,
+            refl_dist_l_m: 5.78,
+            refl_dist_r_m: 7.82,
             doppler_ratio: 1.0,
+            tv_cam_active: false,
+            heli_level: 0.0,
+            heli_use_cockpit_clip: false,
+            service_ambience_level: 0.0,
             surface_class: SurfaceAudioClass::Gravel,
             interior_view: false,
             music_mode: MusicMode::Off,
@@ -176,6 +218,18 @@ pub struct AmbientAudioClips {
     pub crowd: Option<Arc<AudioClip>>,
     pub gravel_pings: Vec<Arc<AudioClip>>,
     pub rumble: Option<Arc<AudioClip>>,
+    /// Ambient forest/crow clips (`Audio/Ambient/europe.ini` `bird1..7`, loose RSF overrides).
+    pub birds: Vec<Arc<AudioClip>>,
+    /// Cockpit/in-stage helicopter rotor loop (`Audio/Ambient/heli_r.wav` + WAV `smpl` loop points).
+    pub heli_interior: Option<Arc<AudioClip>>,
+    pub heli_interior_loop: Option<(u32, u32)>,
+    /// Exterior helicopter rotor loop (`Audio/Ambient/heli_g.wav` + WAV `smpl` loop points).
+    pub heli_exterior: Option<Arc<AudioClip>>,
+    pub heli_exterior_loop: Option<(u32, u32)>,
+    /// Service Park looping garage bed (`Audio/Service/bg.wav`, `RBR!0x004b9410`).
+    pub service_bg: Option<Arc<AudioClip>>,
+    /// Service Park 3D workshop tool/impact FX (`Audio/Service/{pneu,badaboom,medium,soft,flerp}.wav`).
+    pub service_fx: Vec<Arc<AudioClip>>,
     pub music_frontend: Option<Arc<AudioClip>>,
     pub music_service_park: Option<Arc<AudioClip>>,
     pub music_replay: Option<Arc<AudioClip>>,
@@ -234,11 +288,26 @@ struct LoopingVoice {
 
 impl LoopingVoice {
     fn new(clip: Arc<AudioClip>) -> Option<Self> {
+        Self::new_with_loop_points(clip, None)
+    }
+
+    fn new_with_loop_points(
+        clip: Arc<AudioClip>,
+        loop_points: Option<(u32, u32)>,
+    ) -> Option<Self> {
         if clip.sample_rate == 0 || clip.samples.is_empty() {
             return None;
         }
         let n = clip.samples.len();
-        let (loop_start, loop_end, fade_len) = if n >= 512 {
+        let (loop_start, loop_end, fade_len) = if let Some((s, e)) = loop_points
+            && (s as usize) < n
+            && (e as usize) > (s as usize)
+        {
+            let start_f = s as f64;
+            let end_f = (e as usize).min(n - 1).max(s as usize + 1) as f64;
+            let fade_f = ((end_f - start_f) * 0.04).min(start_f).min(128.0);
+            (start_f, end_f, fade_f)
+        } else if n >= 512 {
             let s = (n as f64) * 0.10;
             let e = (n as f64) * 0.90;
             let f = ((e - s) * 0.08).min(s).min(512.0);
@@ -457,6 +526,9 @@ struct OneShotVoice {
     /// Stereo pan in `[-1.0, 1.0]` (`-1.0` = hard left, `0.0` = center, `+1.0` = hard right).
     pan: f32,
     bus: VoiceBus,
+    /// When true, exterior-origin stage sound receives retail's 1000 Hz interior LP filter inside
+    /// cockpit views (`RBR!0x004dde60`).
+    exterior_origin: bool,
 }
 
 impl OneShotVoice {
@@ -668,13 +740,28 @@ pub struct MixerState {
     wall_scrape: Option<LoopingVoice>,
     ambient_wind: Option<LoopingVoice>,
     ambient_crowd: Option<LoopingVoice>,
+    heli_interior: Option<LoopingVoice>,
+    heli_exterior: Option<LoopingVoice>,
+    service_bg: Option<LoopingVoice>,
     music_frontend: Option<StereoLoopingVoice>,
     music_service_park: Option<StereoLoopingVoice>,
     music_replay_tracks: Vec<StereoLoopingVoice>,
     active_replay_track: usize,
     gravel_pings: Vec<Arc<AudioClip>>,
     gravel_voices: [Option<GravelPingVoice>; MAX_GRAVEL_VOICES],
+    bird_clips: Vec<Arc<AudioClip>>,
+    bird_voices: [Option<GravelPingVoice>; MAX_AMBIENT_POINT_VOICES],
+    bird_countdown: i32,
+    bird_next_idx: usize,
+    bird_rng: u32,
+    service_fx_clips: Vec<Arc<AudioClip>>,
+    service_fx_voices: [Option<GravelPingVoice>; MAX_AMBIENT_POINT_VOICES],
+    service_fx_countdown: i32,
+    service_fx_rng: u32,
     rain_synth: ProceduralRainSynth,
+    interior_lp_l: RetailInteriorLp,
+    interior_lp_r: RetailInteriorLp,
+    amp_sounds: AudioAmpSounds,
     gravel_ping_countdown: i32,
     gravel_rng: u32,
     wall_refl_buf: Vec<f32>,
@@ -682,13 +769,16 @@ pub struct MixerState {
     wall_refl_lp_l: f32,
     wall_refl_lp_r: f32,
     one_shots: Vec<OneShotVoice>,
-    codriver_queue: VecDeque<Arc<AudioClip>>,
+    codriver_queue: VecDeque<QueuedSpeechClip>,
     active_codriver: Option<OneShotVoice>,
     codriver_gap_samples: usize,
     codriver_env: f32,
+    /// Dedicated 1-slot heavy-impact vocal reaction voice (`ugh.wav`/`ughhard.wav`, interior only,
+    /// overlays cleanly without stomping `codriver_queue` or `active_codriver`).
+    impact_reaction_voice: Option<OneShotVoice>,
     /// Dedicated UI-bus sequential co-driver preview queue for the in-game Pacenote Editor.
     /// Advances even while `vehicle_paused == true` without touching stage `codriver_queue` or
-    /// ducking music (worst-case `live_clip_count` = 24 + 32 + 1 + 16 + 1 = 74 << 256).
+    /// ducking music (worst-case `live_clip_count` = 24 + 32 + 1 + 1 + 16 + 1 = 75 << 256).
     codriver_preview_queue: VecDeque<Arc<AudioClip>>,
     active_codriver_preview: Option<OneShotVoice>,
     codriver_preview_gap_samples: usize,
@@ -704,6 +794,8 @@ pub struct MixerState {
     smooth_scrape_gain: f32,
     smooth_wind_gain: f32,
     smooth_crowd_gain: f32,
+    smooth_heli_gain: f32,
+    smooth_service_bg_gain: f32,
     smooth_refl_l: f32,
     smooth_refl_r: f32,
     smooth_music_fe: f32,
@@ -743,13 +835,28 @@ impl MixerState {
             wall_scrape: None,
             ambient_wind: None,
             ambient_crowd: None,
+            heli_interior: None,
+            heli_exterior: None,
+            service_bg: None,
             music_frontend: None,
             music_service_park: None,
             music_replay_tracks: Vec::new(),
             active_replay_track: 0,
             gravel_pings: Vec::new(),
             gravel_voices: [None; MAX_GRAVEL_VOICES],
+            bird_clips: Vec::new(),
+            bird_voices: [None; MAX_AMBIENT_POINT_VOICES],
+            bird_countdown: (sr * 2.0) as i32,
+            bird_next_idx: 0,
+            bird_rng: 0x5B17_C3D1,
+            service_fx_clips: Vec::new(),
+            service_fx_voices: [None; MAX_AMBIENT_POINT_VOICES],
+            service_fx_countdown: (sr * 1.5) as i32,
+            service_fx_rng: 0x9E37_79B9,
             rain_synth,
+            interior_lp_l: RetailInteriorLp::new(sr, 1000.0),
+            interior_lp_r: RetailInteriorLp::new(sr, 1000.0),
+            amp_sounds: AudioAmpSounds::unity(),
             gravel_ping_countdown: 2400,
             gravel_rng: 0xA341_316C,
             wall_refl_buf: vec![0.0; refl_len],
@@ -761,6 +868,7 @@ impl MixerState {
             active_codriver: None,
             codriver_gap_samples: 0,
             codriver_env: 0.0,
+            impact_reaction_voice: None,
             codriver_preview_queue: VecDeque::with_capacity(MAX_CODRIVER_PREVIEW_QUEUE),
             active_codriver_preview: None,
             codriver_preview_gap_samples: 0,
@@ -773,6 +881,8 @@ impl MixerState {
             smooth_scrape_gain: 0.0,
             smooth_wind_gain: 0.0,
             smooth_crowd_gain: 0.0,
+            smooth_heli_gain: 0.0,
+            smooth_service_bg_gain: 0.0,
             smooth_refl_l: 0.0,
             smooth_refl_r: 0.0,
             smooth_music_fe: 0.0,
@@ -791,12 +901,28 @@ impl MixerState {
         self.sample_rate = sr;
         self.engine.prepare(sr);
         self.rain_synth.prepare(sr);
+        self.interior_lp_l.prepare(sr, 1000.0);
+        self.interior_lp_r.prepare(sr, 1000.0);
         let needed_refl = reflection_buffer_len(sr);
         if self.wall_refl_buf.len() != needed_refl {
             self.wall_refl_buf.resize(needed_refl, 0.0);
             self.wall_refl_buf.fill(0.0);
             self.wall_refl_write = 0;
         }
+    }
+
+    /// Applies retail `audio.ini` `[AMP::SOUNDS]` multipliers and optional 10-band Car EQ
+    /// (`[OPTIONS::SOUNDS] EnableEQOnCars`, `[EQ_*::CAR1..CAR8]`, `RBR!0x004d4a70` / `0x004dda40`).
+    #[must_use]
+    pub fn with_audio_ini(mut self, cfg: &AudioIniConfig, car_slot: Option<usize>) -> Self {
+        self.amp_sounds = cfg.amp;
+        let idx = car_slot.unwrap_or(0).min(7);
+        self.engine.configure_car_eq(
+            cfg.enable_eq_on_cars,
+            cfg.eq_noload[idx],
+            cfg.eq_fullload[idx],
+        );
+        self
     }
 
     /// Compatibility builder retained for callers constructing `MixerState`; discrete FMOD events
@@ -815,6 +941,23 @@ impl MixerState {
         self.wall_scrape = clips.wall_scrape.and_then(LoopingVoice::new);
         self.ambient_wind = clips.wind.and_then(LoopingVoice::new);
         self.ambient_crowd = clips.crowd.and_then(LoopingVoice::new);
+        self.heli_interior = clips
+            .heli_interior
+            .and_then(|c| LoopingVoice::new_with_loop_points(c, clips.heli_interior_loop));
+        self.heli_exterior = clips
+            .heli_exterior
+            .and_then(|c| LoopingVoice::new_with_loop_points(c, clips.heli_exterior_loop));
+        self.service_bg = clips.service_bg.and_then(LoopingVoice::new);
+        self.bird_clips = clips
+            .birds
+            .into_iter()
+            .filter(|c| c.sample_rate > 0 && !c.samples.is_empty())
+            .collect();
+        self.service_fx_clips = clips
+            .service_fx
+            .into_iter()
+            .filter(|c| c.sample_rate > 0 && !c.samples.is_empty())
+            .collect();
         for (i, wb) in self.wheel_banks.iter_mut().enumerate() {
             wb.set_rumble(clips.rumble.clone(), i as f64 * 0.27);
         }
@@ -857,12 +1000,19 @@ impl MixerState {
         self.params = params;
     }
 
+    /// True when the dedicated 1-slot heavy-impact vocal reaction voice is currently playing.
+    #[must_use]
+    pub fn has_active_impact_reaction(&self) -> bool {
+        self.impact_reaction_voice.is_some()
+    }
+
     /// Number of clips currently held live by one-shots or co-driver speech (stage + UI preview).
     #[must_use]
     pub fn live_clip_count(&self) -> usize {
         self.one_shots.len()
             + self.codriver_queue.len()
             + usize::from(self.active_codriver.is_some())
+            + usize::from(self.impact_reaction_voice.is_some())
             + self.codriver_preview_queue.len()
             + usize::from(self.active_codriver_preview.is_some())
     }
@@ -933,6 +1083,20 @@ impl MixerState {
         pan: f32,
         bus: VoiceBus,
     ) -> Result<(), Arc<AudioClip>> {
+        self.try_play_one_shot_with_origin(clip, gain, pitch, pan, bus, false)
+    }
+
+    /// Same as [`Self::try_play_one_shot_on_bus`], additionally tagging whether the sound originates
+    /// outside the cabin so cockpit views apply retail's 1000 Hz interior LP (`RBR!0x004dde60`).
+    pub fn try_play_one_shot_with_origin(
+        &mut self,
+        clip: Arc<AudioClip>,
+        gain: f32,
+        pitch: f32,
+        pan: f32,
+        bus: VoiceBus,
+        exterior_origin: bool,
+    ) -> Result<(), Arc<AudioClip>> {
         if clip.sample_rate == 0
             || clip.samples.is_empty()
             || !gain.is_finite()
@@ -966,6 +1130,7 @@ impl MixerState {
             pitch: pitch.clamp(0.25, 4.0),
             pan: sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
             bus,
+            exterior_origin: exterior_origin && bus == VoiceBus::Stage,
         });
         Ok(())
     }
@@ -981,10 +1146,23 @@ impl MixerState {
         let _ = self.try_play_one_shot_on_bus(clip, gain, pitch, pan, bus);
     }
 
-    /// Attempts to enqueue a co-driver clip while strictly upholding the RT zero-free retirement
-    /// headroom invariant. Returns `Err(clip)` without dropping `clip` if headroom is exhausted.
+    /// Attempts to enqueue a co-driver pacenote clip while strictly upholding the RT zero-free
+    /// retirement headroom invariant. Returns `Err(clip)` without dropping `clip` if headroom is exhausted.
     pub fn try_enqueue_codriver_clip(&mut self, clip: Arc<AudioClip>) -> Result<(), Arc<AudioClip>> {
-        if clip.sample_rate == 0 || clip.samples.is_empty() {
+        self.try_enqueue_speech_clip(clip, SpeechPriority::PaceNote, 0.92)
+    }
+
+    /// Priority-aware sequential speech enqueue (`PaceNote`, `Damage`, `Incident`):
+    /// - Never interrupts an already-speaking clip (`active_codriver`).
+    /// - `Damage` queues behind active/queued `PaceNote` phrases and is dropped/evicted first if full.
+    /// - `PaceNote` evicts the oldest queued `Damage` clip (retiring it off-thread) if full.
+    pub fn try_enqueue_speech_clip(
+        &mut self,
+        clip: Arc<AudioClip>,
+        priority: SpeechPriority,
+        gain: f32,
+    ) -> Result<(), Arc<AudioClip>> {
+        if clip.sample_rate == 0 || clip.samples.is_empty() || !gain.is_finite() || gain <= 0.0 {
             if self.has_retirement_headroom() {
                 self.retire_clip(clip);
                 return Ok(());
@@ -995,10 +1173,61 @@ impl MixerState {
             return Err(clip);
         }
         if self.codriver_queue.len() >= MAX_CODRIVER_QUEUE {
-            self.retire_clip(clip);
-            return Ok(());
+            if priority != SpeechPriority::Damage
+                && let Some(pos) = self
+                    .codriver_queue
+                    .iter()
+                    .position(|q| q.priority == SpeechPriority::Damage)
+                && let Some(evicted) = self.codriver_queue.remove(pos)
+            {
+                self.retire_clip(evicted.clip);
+            } else {
+                self.retire_clip(clip);
+                return Ok(());
+            }
         }
-        self.codriver_queue.push_back(clip);
+        self.codriver_queue.push_back(QueuedSpeechClip {
+            clip,
+            priority,
+            gain: gain.clamp(0.0, 2.0),
+        });
+        Ok(())
+    }
+
+    /// Plays a heavy-impact vocal reaction (`ugh.wav`/`ughhard.wav`) on its dedicated 1-slot voice
+    /// when `interior_view == true`, overlaying cleanly without clearing or stomping `codriver_queue`.
+    pub fn try_play_impact_reaction(
+        &mut self,
+        clip: Arc<AudioClip>,
+        gain: f32,
+    ) -> Result<(), Arc<AudioClip>> {
+        if clip.sample_rate == 0
+            || clip.samples.is_empty()
+            || !gain.is_finite()
+            || gain <= 0.0
+            || !self.params.interior_view
+        {
+            if self.has_retirement_headroom() {
+                self.retire_clip(clip);
+                return Ok(());
+            }
+            return Err(clip);
+        }
+        if !self.has_retirement_headroom() {
+            return Err(clip);
+        }
+        if let Some(prev) = self.impact_reaction_voice.take() {
+            self.retire_clip(prev.clip);
+        }
+        self.impact_reaction_voice = Some(OneShotVoice {
+            clip,
+            phase: 0.0,
+            gain: gain.clamp(0.0, 2.0),
+            pitch: 1.0,
+            pan: 0.0,
+            bus: VoiceBus::Stage,
+            exterior_origin: false,
+        });
         Ok(())
     }
 
@@ -1016,8 +1245,8 @@ impl MixerState {
 
     /// Clears queued and active co-driver clips, retiring them off-thread (zero RT frees).
     pub fn clear_codriver_queue(&mut self) {
-        while let Some(c) = self.codriver_queue.pop_front() {
-            self.retire_clip(c);
+        while let Some(q) = self.codriver_queue.pop_front() {
+            self.retire_clip(q.clip);
         }
         if let Some(active) = self.active_codriver.take() {
             self.retire_clip(active.clip);
@@ -1068,7 +1297,17 @@ impl MixerState {
     pub fn reset_stage_state_with_gear(&mut self, gear_idx: i32) {
         self.params.gear_idx = gear_idx;
         self.clear_codriver_queue();
+        if let Some(impact_v) = self.impact_reaction_voice.take() {
+            self.retire_clip(impact_v.clip);
+        }
         self.gravel_voices = [None; MAX_GRAVEL_VOICES];
+        self.bird_voices = [None; MAX_AMBIENT_POINT_VOICES];
+        let sr = normalize_sample_rate(self.sample_rate);
+        self.bird_countdown = (sr * 2.0) as i32;
+        self.bird_next_idx = 0;
+        self.bird_rng = 0x5B17_C3D1;
+        self.interior_lp_l.reset();
+        self.interior_lp_r.reset();
         let mut i = 0;
         while i < self.one_shots.len() {
             if self.one_shots[i].bus == VoiceBus::Stage {
@@ -1097,6 +1336,12 @@ impl MixerState {
         if let Some(v) = &mut self.ambient_crowd {
             v.reset();
         }
+        if let Some(v) = &mut self.heli_interior {
+            v.reset();
+        }
+        if let Some(v) = &mut self.heli_exterior {
+            v.reset();
+        }
         self.rain_synth.reset();
         self.gravel_ping_countdown = 2400;
         self.gravel_rng = 0xA341_316C;
@@ -1112,6 +1357,7 @@ impl MixerState {
         self.smooth_scrape_gain = 0.0;
         self.smooth_wind_gain = 0.0;
         self.smooth_crowd_gain = 0.0;
+        self.smooth_heli_gain = 0.0;
         self.smooth_refl_l = 0.0;
         self.smooth_refl_r = 0.0;
         self.smooth_vehicle_gate = if self.params.vehicle_paused { 0.0 } else { 1.0 };
@@ -1145,19 +1391,47 @@ impl MixerState {
         let alpha_gate = (1.0 - (-1.0 / (0.030 * f64::from(sr))).exp()) as f32;
         let alpha_duck = (1.0 - (-1.0 / (0.045 * f64::from(sr))).exp()) as f32;
         let alpha_music = (1.0 - (-1.0 / (0.140 * f64::from(sr))).exp()) as f32;
-        let alpha_refl_lp = (1.0 - (-std::f64::consts::TAU * 2800.0 / f64::from(sr)).exp()) as f32;
+        // Retail `RBR!0x004acba4`: 500 Hz reflection LP inside cabin; outside scales linearly
+        // with listener distance `(1 - min(dist, 100)*0.01) * 7000 Hz`, clamped >= 500 Hz.
+        let refl_lp_hz = if p.interior_view {
+            500.0
+        } else if (p.refl_dist_l_m - 5.78).abs() < 1e-3 && (p.refl_dist_r_m - 7.82).abs() < 1e-3 {
+            2800.0
+        } else {
+            ((1.0 - (p.camera_distance_m / 100.0).clamp(0.0, 1.0)) * 7000.0).clamp(500.0, 7000.0)
+        };
+        let alpha_refl_lp =
+            (1.0 - (-std::f64::consts::TAU * f64::from(refl_lp_hz) / f64::from(sr)).exp()) as f32;
         let codriver_env_decay = (-1.0 / (0.045 * f64::from(sr))).exp() as f32;
+        self.interior_lp_l.prepare(sr, 1000.0);
+        self.interior_lp_r.prepare(sr, 1000.0);
 
+        let amp = self.amp_sounds;
+        let fmod_owns_wind = self.engine.has_fmod_wind() && !p.tv_cam_active;
         let target_water =
             ((p.water_depth * 0.90).max(p.road_wetness * 0.55) * (p.speed_mps / 14.0).clamp(0.0, 1.0))
                 .clamp(0.0, 0.85);
-        let target_scrape = p.scrape_intensity * 0.55;
-        let target_wind = (p.wind_ambient * 0.22
-            + ((p.speed_mps - 12.0) / 55.0).clamp(0.0, 1.0) * 0.16)
-            * if p.interior_view { 0.55 } else { 1.0 };
+        let target_scrape = p.scrape_intensity * 0.55 * amp.impacts;
+        let target_wind = if fmod_owns_wind {
+            0.0
+        } else {
+            (p.wind_ambient * 0.22 + ((p.speed_mps - 12.0) / 55.0).clamp(0.0, 1.0) * 0.16)
+                * if p.interior_view { 0.55 } else { 1.0 }
+                * amp.wind
+        };
         let target_crowd = p.crowd_level * if p.interior_view { 0.22 } else { 0.36 };
-        let target_refl_l = p.wall_reflection_l * 0.34;
-        let target_refl_r = p.wall_reflection_r * 0.34;
+        let target_heli = if p.vehicle_paused {
+            0.0
+        } else {
+            p.heli_level * 0.90 * amp.helicopter
+        };
+        let target_service_bg = if p.music_mode == MusicMode::ServicePark {
+            p.service_ambience_level * 0.30 * amp.servicepark_bg
+        } else {
+            0.0
+        };
+        let target_refl_l = p.wall_reflection_l * 0.34 * amp.environmental_reflections;
+        let target_refl_r = p.wall_reflection_r * 0.34 * amp.environmental_reflections;
         let target_doppler = p.doppler_ratio;
         let target_pan = p.source_pan;
         let target_vehicle_gate = if p.vehicle_paused { 0.0 } else { 1.0 };
@@ -1175,8 +1449,14 @@ impl MixerState {
             }
         }
         let refl_len = self.wall_refl_buf.len();
-        let tap_l = ((0.017 * sr).round() as usize).clamp(1, refl_len - 1);
-        let tap_r = ((0.023 * sr).round() as usize).clamp(1, refl_len - 1);
+        // Retail `RBR!0x004acba4`: delay = (dist_m / 340.0) * sr; cockpit pins left reflection to 1.6 m.
+        let eff_dist_l = if p.interior_view && (p.refl_dist_l_m - 5.78).abs() > 1e-3 {
+            1.6
+        } else {
+            p.refl_dist_l_m
+        };
+        let tap_l = (((eff_dist_l / 340.0) * sr).round() as usize).clamp(1, refl_len - 1);
+        let tap_r = (((p.refl_dist_r_m / 340.0) * sr).round() as usize).clamp(1, refl_len - 1);
 
         // Per-wheel target rolling/skid/rumble gains (0=FL, 1=FR, 2=RL, 3=RR).
         let mut wheel_roll_targets = [[0.0f32; 3]; 4];
@@ -1225,6 +1505,10 @@ impl MixerState {
                 smooth_finite(self.smooth_wind_gain, target_wind, alpha_fast, 0.0);
             self.smooth_crowd_gain =
                 smooth_finite(self.smooth_crowd_gain, target_crowd, alpha_fast, 0.0);
+            self.smooth_heli_gain =
+                smooth_finite(self.smooth_heli_gain, target_heli, alpha_fast, 0.0);
+            self.smooth_service_bg_gain =
+                smooth_finite(self.smooth_service_bg_gain, target_service_bg, alpha_music, 0.0);
             self.smooth_refl_l = smooth_finite(self.smooth_refl_l, target_refl_l, alpha_fast, 0.0);
             self.smooth_refl_r = smooth_finite(self.smooth_refl_r, target_refl_r, alpha_fast, 0.0);
             self.smooth_vehicle_gate =
@@ -1343,9 +1627,20 @@ impl MixerState {
                 {
                     env_mono += v.next_sample(sr, 1.0) * self.smooth_crowd_gain;
                 }
+                if self.smooth_heli_gain > 1e-4 {
+                    let heli_voice = if p.heli_use_cockpit_clip {
+                        self.heli_interior.as_mut().or(self.heli_exterior.as_mut())
+                    } else {
+                        self.heli_exterior.as_mut().or(self.heli_interior.as_mut())
+                    };
+                    if let Some(v) = heli_voice {
+                        env_mono += v.next_sample(sr, 1.0) * self.smooth_heli_gain;
+                    }
+                }
                 // Advance rain synth smoothly through its release tail even after `rain_intensity` hits 0!
                 if p.rain_intensity > 1e-4 || self.rain_synth.is_active() {
-                    env_mono += self.rain_synth.next_sample(p.rain_intensity, p.interior_view, sr);
+                    env_mono +=
+                        self.rain_synth.next_sample(p.rain_intensity, p.interior_view, sr) * amp.rain;
                 }
             }
             stage_l += env_mono * std::f32::consts::FRAC_1_SQRT_2;
@@ -1367,7 +1662,8 @@ impl MixerState {
                     let pan = (u0 * 2.0 - 1.0) * 0.72;
                     let pitch = 0.88 + u1 * 0.30;
                     let gain = (0.14 + 0.22 * p.gravel_debris_rate)
-                        * if p.interior_view { 0.85 } else { 0.65 };
+                        * if p.interior_view { 0.85 } else { 0.65 }
+                        * amp.gravel_particles;
                     // Scalar indexed voice pool: 0 Arc clones, 0 retirement slots consumed!
                     let slot = self
                         .gravel_voices
@@ -1397,6 +1693,48 @@ impl MixerState {
                 }
             }
 
+            // 2c-ii. Exterior TV-camera forest birds (`Audio/Ambient/europe.ini`, `RBR!0x004ab1b0`):
+            //        active ONLY when `!vehicle_paused && !interior_view && tv_cam_active && dist > 50 m`,
+            //        deterministic 2..5 s cadence, round-robin 7 clips, zero-Arc scalar slots!
+            if !p.vehicle_paused
+                && !p.interior_view
+                && p.tv_cam_active
+                && p.camera_distance_m > 50.0
+                && !self.bird_clips.is_empty()
+                && amp.bird > 1e-4
+            {
+                self.bird_countdown -= 1;
+                if self.bird_countdown <= 0 {
+                    let mut x = self.bird_rng;
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    self.bird_rng = x;
+                    let clip_idx = self.bird_next_idx % self.bird_clips.len();
+                    self.bird_next_idx = self.bird_next_idx.wrapping_add(1);
+                    let u0 = ((x >> 8) & 0xFF) as f32 / 255.0;
+                    let u1 = ((x >> 16) & 0xFF) as f32 / 255.0;
+                    let pan = (u0 * 2.0 - 1.0) * 0.85;
+                    let atten = (p.camera_distance_m * 0.01).clamp(0.0, 1.0);
+                    let gain = (0.55 + 0.25 * u1) * atten * amp.bird;
+                    let slot = self
+                        .bird_voices
+                        .iter()
+                        .position(Option::is_none)
+                        .unwrap_or(0);
+                    self.bird_voices[slot] = Some(GravelPingVoice {
+                        clip_idx,
+                        phase: 0.0,
+                        gain: gain.clamp(0.0, 2.0),
+                        pitch: 0.96 + u1 * 0.08,
+                        pan,
+                    });
+                    // Retail `RBR!0x004ab1b0`: `2.0 + (rand() % 4)` seconds (`2..=5 s`).
+                    let interval_s = 2.0 + ((x & 3) as f32);
+                    self.bird_countdown = (sr * interval_s).clamp(sr, sr * 6.0) as i32;
+                }
+            }
+
             // 2d. Stereo trackside wall/bank early reflections (`RBR!0x004b1bc0`: "Reflection L"/"R").
             //     Delay line sized proportionally to `sr` (exact 17 ms L / 23 ms R up to 192 kHz)
             //     with rate-independent 2.8 kHz low-pass damping.
@@ -1417,7 +1755,11 @@ impl MixerState {
             let mut veh_r = stage_r * self.smooth_vehicle_gate + self.wall_refl_lp_r * self.smooth_refl_r;
 
             // 3. One-shot SFX separated into Stage bus (paused when `vehicle_paused`) and UI bus (always live),
-            //    plus zero-Arc scalar gravel ping voices on the Stage bus.
+            //    plus zero-Arc scalar gravel ping and ambient bird voices on the Stage bus.
+            //    Exterior-origin stage sounds pass through retail's 1000 Hz interior LP (`RBR!0x004dde60`)
+            //    when `interior_view == true` (bypassed outside).
+            let mut ext_sfx_l = 0.0f32;
+            let mut ext_sfx_r = 0.0f32;
             if !p.vehicle_paused {
                 for slot in &mut self.gravel_voices {
                     let Some(v) = slot.as_mut() else {
@@ -1426,8 +1768,22 @@ impl MixerState {
                     let pan = v.pan;
                     if let Some(s) = v.next_sample(&self.gravel_pings, sr) {
                         let (pl, pr) = pan_gains(pan);
-                        veh_l += s * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
-                        veh_r += s * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        ext_sfx_l += s * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        ext_sfx_r += s * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                    } else {
+                        *slot = None;
+                    }
+                }
+                for slot in &mut self.bird_voices {
+                    let Some(v) = slot.as_mut() else {
+                        continue;
+                    };
+                    let pan = v.pan;
+                    if let Some(s) = v.next_sample(&self.bird_clips, sr) {
+                        let (pl, pr) = pan_gains(pan);
+                        let bird_gate = if p.interior_view { 0.0 } else { self.smooth_vehicle_gate };
+                        veh_l += s * pl * std::f32::consts::SQRT_2 * bird_gate;
+                        veh_r += s * pr * std::f32::consts::SQRT_2 * bird_gate;
                     } else {
                         *slot = None;
                     }
@@ -1443,11 +1799,16 @@ impl MixerState {
                     continue;
                 }
                 let pan = self.one_shots[i].pan;
+                let ext_orig = self.one_shots[i].exterior_origin;
                 if let Some(s) = self.one_shots[i].next_sample(sr) {
                     let (pl, pr) = pan_gains(pan);
                     let pl = pl * std::f32::consts::SQRT_2;
                     let pr = pr * std::f32::consts::SQRT_2;
                     match bus {
+                        VoiceBus::Stage if ext_orig => {
+                            ext_sfx_l += s * pl * self.smooth_vehicle_gate;
+                            ext_sfx_r += s * pr * self.smooth_vehicle_gate;
+                        }
                         VoiceBus::Stage => {
                             veh_l += s * pl * self.smooth_vehicle_gate;
                             veh_r += s * pr * self.smooth_vehicle_gate;
@@ -1463,6 +1824,13 @@ impl MixerState {
                     self.retire_clip(done.clip);
                 }
             }
+            if p.interior_view {
+                veh_l += self.interior_lp_l.process(ext_sfx_l);
+                veh_r += self.interior_lp_r.process(ext_sfx_r);
+            } else {
+                veh_l += ext_sfx_l;
+                veh_r += ext_sfx_r;
+            }
 
             // 4. Co-driver sequential speech bus (paused cleanly when `vehicle_paused` is true so
             //    active notes freeze in place and never leak into or duck menu music!).
@@ -1471,14 +1839,15 @@ impl MixerState {
                 if self.active_codriver.is_none() {
                     if self.codriver_gap_samples > 0 {
                         self.codriver_gap_samples -= 1;
-                    } else if let Some(next_clip) = self.codriver_queue.pop_front() {
+                    } else if let Some(next_item) = self.codriver_queue.pop_front() {
                         self.active_codriver = Some(OneShotVoice {
-                            clip: next_clip,
+                            clip: next_item.clip,
                             phase: 0.0,
-                            gain: 0.92,
+                            gain: next_item.gain,
                             pitch: 1.0,
                             pan: 0.0,
                             bus: VoiceBus::Stage,
+                            exterior_origin: false,
                         });
                     }
                 }
@@ -1488,6 +1857,17 @@ impl MixerState {
                     } else if let Some(done) = self.active_codriver.take() {
                         self.retire_clip(done.clip);
                         self.codriver_gap_samples = (0.045 * sr) as usize;
+                    }
+                }
+                // Dedicated 1-slot heavy-impact vocal reaction voice (`ugh`/`ughhard`, interior only),
+                // overlaying cleanly without stomping `active_codriver` or `codriver_queue`.
+                if let Some(voice) = &mut self.impact_reaction_voice {
+                    if let Some(s) = voice.next_sample(sr) {
+                        if p.interior_view {
+                            codriver_sample += s;
+                        }
+                    } else if let Some(done) = self.impact_reaction_voice.take() {
+                        self.retire_clip(done.clip);
                     }
                 }
             }
@@ -1506,6 +1886,7 @@ impl MixerState {
                         pitch: 1.0,
                         pan: 0.0,
                         bus: VoiceBus::Ui,
+                        exterior_origin: false,
                     });
                 }
             }
@@ -1562,6 +1943,63 @@ impl MixerState {
                 music_l += ml * self.smooth_music_rp;
                 music_r += mr * self.smooth_music_rp;
             }
+            // 5b. Service Park garage ambient bed + 3D workshop tool FX (`Audio/Service.ini`, `RBR!0x004b9410`),
+            //     active ONLY in `MusicMode::ServicePark` with `service_ambience_level > 0`.
+            if self.smooth_service_bg_gain > 1e-4
+                && let Some(v) = &mut self.service_bg
+            {
+                let s = v.next_sample(sr, 1.0) * self.smooth_service_bg_gain;
+                music_l += s * std::f32::consts::FRAC_1_SQRT_2;
+                music_r += s * std::f32::consts::FRAC_1_SQRT_2;
+            }
+            if p.music_mode == MusicMode::ServicePark
+                && p.service_ambience_level > 1e-3
+                && !self.service_fx_clips.is_empty()
+                && amp.servicepark_fx > 1e-4
+            {
+                self.service_fx_countdown -= 1;
+                if self.service_fx_countdown <= 0 {
+                    let mut x = self.service_fx_rng;
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    self.service_fx_rng = x;
+                    let clip_idx = (x as usize) % self.service_fx_clips.len();
+                    let u0 = ((x >> 8) & 0xFF) as f32 / 255.0;
+                    let u1 = ((x >> 16) & 0xFF) as f32 / 255.0;
+                    let pan = (u0 * 2.0 - 1.0) * 0.85;
+                    let gain = (0.20 + 0.14 * u1) * p.service_ambience_level * amp.servicepark_fx;
+                    let slot = self
+                        .service_fx_voices
+                        .iter()
+                        .position(Option::is_none)
+                        .unwrap_or(0);
+                    self.service_fx_voices[slot] = Some(GravelPingVoice {
+                        clip_idx,
+                        phase: 0.0,
+                        gain: gain.clamp(0.0, 2.0),
+                        pitch: 0.94 + u1 * 0.12,
+                        pan,
+                    });
+                    let interval_s = 2.5 + u0 * 3.5;
+                    self.service_fx_countdown = (sr * interval_s).clamp(sr, sr * 7.0) as i32;
+                }
+                for slot in &mut self.service_fx_voices {
+                    let Some(v) = slot.as_mut() else {
+                        continue;
+                    };
+                    let pan = v.pan;
+                    if let Some(s) = v.next_sample(&self.service_fx_clips, sr) {
+                        let (pl, pr) = pan_gains(pan);
+                        music_l += s * pl;
+                        music_r += s * pr;
+                    } else {
+                        *slot = None;
+                    }
+                }
+            } else {
+                self.service_fx_voices = [None; MAX_AMBIENT_POINT_VOICES];
+            }
 
             // 6. Combine Stage (ducked) + Co-Driver + Music + UI, then soft-limit & master gain.
             let raw_l = veh_l * self.smooth_duck + codriver_sample + music_l + ui_l;
@@ -1587,7 +2025,8 @@ impl MixerState {
 #[inline]
 fn reflection_buffer_len(sample_rate: f32) -> usize {
     let sr = normalize_sample_rate(sample_rate);
-    (((f64::from(sr) * 0.032).ceil()) as usize).clamp(2048, 16_384)
+    // Retail `RBR!0x004acba4` caps reflection delay at `0x60c0` samples @ 44.1 kHz (~0.562 s / ~191 m).
+    (((f64::from(sr) * 0.565).ceil()) as usize).clamp(2048, 220_000)
 }
 
 #[inline]
@@ -1633,7 +2072,11 @@ fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
     p.gravel_debris_rate = sanitize_f32(p.gravel_debris_rate, 0.0).clamp(0.0, 1.0);
     p.wall_reflection_l = sanitize_f32(p.wall_reflection_l, 0.0).clamp(0.0, 1.0);
     p.wall_reflection_r = sanitize_f32(p.wall_reflection_r, 0.0).clamp(0.0, 1.0);
+    p.refl_dist_l_m = sanitize_f32(p.refl_dist_l_m, 5.78).clamp(1.0, 190.0);
+    p.refl_dist_r_m = sanitize_f32(p.refl_dist_r_m, 7.82).clamp(1.0, 190.0);
     p.doppler_ratio = sanitize_f32(p.doppler_ratio, 1.0).clamp(0.70, 1.40);
+    p.heli_level = sanitize_f32(p.heli_level, 0.0).clamp(0.0, 1.0);
+    p.service_ambience_level = sanitize_f32(p.service_ambience_level, 0.0).clamp(0.0, 1.0);
     p.master_volume = sanitize_f32(p.master_volume, 0.85).clamp(0.0, 1.5);
     p.source_pan = sanitize_f32(p.source_pan, 0.0).clamp(-1.0, 1.0);
     const DEFAULT_WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];

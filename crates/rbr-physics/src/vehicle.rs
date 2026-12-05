@@ -349,6 +349,8 @@ pub struct VehicleState {
     pub last_shift_crunched: bool,
     /// Active stage weather road wetness (`0.0` dry .. `1.0` soaked; `NGP.dll!0x10089ee0`).
     pub road_wetness: f32,
+    /// Progressive body & tyre mud accumulation (`0.0..=0.9`, `RBR!0x005338a0` -> `HedgeHog3D.dll!0x10001420`).
+    pub car_mud_amount: f32,
     /// Mechanical, powertrain, aero, and damper damage state (`NGP!0x1004c830`, `0x100470f0`).
     pub damage: VehicleDamageState,
     /// Number of active rigid-body chassis contacts on the latest physics step.
@@ -430,6 +432,7 @@ impl Default for VehicleState {
             starter_active: false,
             last_shift_crunched: false,
             road_wetness: 0.0,
+            car_mud_amount: 0.0,
             damage: VehicleDamageState::default(),
             body_contact_count: 0,
             last_impact_impulse_ns: 0.0,
@@ -1009,6 +1012,11 @@ impl VehicleSim {
         } else {
             self.state.total_impact_impulse_ns
         };
+        let preserved_car_mud = if reset_sim_time {
+            0.0
+        } else {
+            self.state.car_mud_amount.clamp(0.0, 0.9)
+        };
         let preserved_unwrapped_spin: [f32; 4] = if reset_sim_time {
             [0.0; 4]
         } else {
@@ -1136,6 +1144,7 @@ impl VehicleSim {
             starter_active: self.powertrain.starter_active,
             last_shift_crunched: false,
             road_wetness: self.road_wetness,
+            car_mud_amount: preserved_car_mud,
             total_impact_impulse_ns: preserved_total_impulse,
             broken_props_count: preserved_broken_props,
             damage: target_damage,
@@ -1651,6 +1660,7 @@ impl VehicleSim {
         let axle_dmg_low_n = 28_000.0 * wheel_dmg_mass_scale;
         let axle_dmg_high_n = 60_000.0 * wheel_dmg_mass_scale;
         let axle_dmg_inv_span = 1.0 / (axle_dmg_high_n - axle_dmg_low_n).max(1.0);
+        let mut mud_delta = 0.0f32;
 
         for i in 0..4 {
             let wcfg = &self.config.wheels[i];
@@ -1976,6 +1986,21 @@ impl VehicleSim {
                 wstate.surface_id = hit.primary_surface_id;
                 wstate.surface_type = hit.material.surface_type;
                 wstate.surface_name = hit.material.name.clone();
+
+                // Progressive mud accumulation (`RBR!0x005338a0` `CTyre::StepPlowing` ->
+                // `HedgeHog3D.dll!0x10001420` `CCarShaderManager::OnTireParticles`):
+                // `flow_lps = |v_slip_long| * sink_depth_m * tread_width * 1000.0`,
+                // `mud += flow_lps * 1e-5 * (dt * 100.0)` capped at `0.9` (`0.0` on dry tarmac).
+                if tf.sink_depth_m > 0.0 && tf.sink_depth_m.is_finite() {
+                    let v_slip_long = wstate.angular_velocity * eff_r - v_long;
+                    if v_slip_long.is_finite()
+                        && (v_slip_long * v_long > 0.0 || v_slip_long.abs() > 0.5)
+                    {
+                        let tyre_w = self.wheel_tyres[i].tread_width.clamp(0.12, 0.35);
+                        let flow_lps = v_slip_long.abs() * tf.sink_depth_m * tyre_w * 1_000.0;
+                        mud_delta += flow_lps * 1.0e-5 * (dt * 100.0);
+                    }
+                }
             } else {
                 // Airborne wheel: reset contact carcass deflection (`0x005360c0` line 393), spin freely,
                 // continue slow puncture air leak, and keep convective cooling running across all 8 tyre sectors.
@@ -2067,6 +2092,14 @@ impl VehicleSim {
             self.state.wheels[2].long_reaction_torque_nm,
             self.state.wheels[3].long_reaction_torque_nm,
         ]);
+        if self.state.water_depth_m > 0.02 && speed > 1.0 {
+            mud_delta += 0.018 * self.state.water_depth_m.min(0.6) * (speed / 15.0).min(1.0) * dt;
+        } else if self.road_wetness > 0.25 && speed > 5.0 {
+            mud_delta += 0.0012 * self.road_wetness * (speed / 25.0).min(1.0) * dt;
+        }
+        if mud_delta > 0.0 && mud_delta.is_finite() {
+            self.state.car_mud_amount = (self.state.car_mud_amount + mud_delta).clamp(0.0, 0.9);
+        }
 
         // 4. Multi-contact rigid-body chassis collision, wall-scraping friction, trackside
         //    props/fences, `.col` brake walls, `.col` water drag, and zone-routed damage.

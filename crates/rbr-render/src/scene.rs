@@ -432,6 +432,13 @@ pub struct InstancedDrawGroup {
     pub instances: Vec<StaticInstance>,
 }
 
+/// Bit flags packed into `DrawUniform::inst_flags.w` for progressive car mud, scrape, and
+/// 3D window crack multi-texture blending (`HedgeHog3D.dll!0x1007d1f0`, `0x10017f50`).
+pub const CAR_WEAR_FLAG_MUD: u32 = 1 << 0;
+pub const CAR_WEAR_FLAG_SCRAPE: u32 = 1 << 1;
+pub const CAR_WEAR_FLAG_GLASS: u32 = 1 << 2;
+pub const CAR_WEAR_WINDOW_SLOT_SHIFT: u32 = 3;
+
 /// One draw call over a slice of a scene's vertex/index buffers.
 #[derive(Debug, Clone)]
 pub struct DrawSurface {
@@ -494,6 +501,8 @@ pub struct DrawSurface {
     /// Optional breakable stage prop ID matching `StageCollision` (`rbr-physics`); hidden once
     /// the prop is knocked loose and handed off to `update_dynamic_props`.
     pub source_prop_id: Option<u32>,
+    /// Car wear shader bitmask (`CAR_WEAR_FLAG_*` + window slot in bits `3..=5`); `0` for non-wear draws.
+    pub car_wear_flags: u32,
 }
 
 /// One pre-generated RGBA8 mip level (box-filtered off the main GPU thread for cached BTB

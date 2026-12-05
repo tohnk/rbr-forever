@@ -182,6 +182,77 @@ pub struct StageBanner {
     pub remaining_s: f32,
 }
 
+/// Co-driver mechanical damage callout category (`Audio/Speech/Broken/<Loc>/*.ogg`,
+/// `CCarDamageSpeech` `RBR!0x004ab940`, table `0x007c37e0[1..=8]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum DamageSpeechKind {
+    BatteryFlat = 1,
+    SteeringBroke = 2,
+    ProblemEngine = 3,
+    LostBrakes = 4,
+    WaterTemp = 5,
+    SuspensionBroke = 6,
+    EngineFire = 7,
+    GearboxBroke = 8,
+}
+
+impl DamageSpeechKind {
+    /// All 8 retail damage callout kinds in `RBR!0x007c37e0[1..=8]` order.
+    pub const ALL: [Self; 8] = [
+        Self::BatteryFlat,
+        Self::SteeringBroke,
+        Self::ProblemEngine,
+        Self::LostBrakes,
+        Self::WaterTemp,
+        Self::SuspensionBroke,
+        Self::EngineFire,
+        Self::GearboxBroke,
+    ];
+
+    /// Per-stage once-only bitmask bit (`1 << id`, `RBR!0x004ab976`).
+    #[inline]
+    #[must_use]
+    pub const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+
+    /// Exact retail filename stem under `Audio/Speech/Broken/<Loc>/<stem>.ogg`.
+    #[inline]
+    #[must_use]
+    pub const fn clip_stem(self) -> &'static str {
+        match self {
+            Self::BatteryFlat => "batterys_flat",
+            Self::SteeringBroke => "steering_broke",
+            Self::ProblemEngine => "problem_engine",
+            Self::LostBrakes => "wv_lost_brakes",
+            Self::WaterTemp => "water_temp",
+            Self::SuspensionBroke => "sus_broke",
+            Self::EngineFire => "weve_got_fire",
+            Self::GearboxBroke => "gearbox_broke",
+        }
+    }
+
+    /// Zero-based dense array index (`0..8`).
+    #[inline]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        (self as usize) - 1
+    }
+}
+
+/// Co-driver rally incident / safety speech category (`Audio/RallyIncident/<Loc>/snd_chopper.wav`
+/// & `Audio/Incident/{sendheli,w_way1,w_way2}.ogg`, `CRallyIncidentSnd` `RBR!0x004b7d10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IncidentSpeechKind {
+    /// Spectator zone hit emergency chopper callout (`snd_chopper.wav`).
+    SpectatorChopper,
+    /// Sustained driving opposite the stage driveline (`w_way1.ogg` / `w_way2.ogg`).
+    WrongWay,
+    /// Terminal crash / off-stage retirement emergency dispatch (`sendheli.ogg`).
+    SendHeli,
+}
+
 /// Discrete gameplay and mechanical events emitted each update step for audio & logging.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StageEvent {
@@ -207,6 +278,15 @@ pub enum StageEvent {
     PaceNoteAudio {
         label: String,
         clips: Vec<PathBuf>,
+    },
+    /// Once-per-stage co-driver mechanical damage warning (`Audio/Speech/Broken/<Loc>/*.ogg`).
+    DamageSpeech(DamageSpeechKind),
+    /// Co-driver rally incident callout (`snd_chopper.wav`, `w_way1/2.ogg`, `sendheli.ogg`).
+    IncidentSpeech(IncidentSpeechKind),
+    /// Heavy collision vocal reaction (`[IMPACT::SPEECH]` `ugh.wav`/`ughhard.wav`, `>= 8000 N·s`
+    /// `RBR!0x004b29d7`, gated to interior camera in `rbr-audio`).
+    ImpactReaction {
+        intensity: f32,
     },
     GearChanged {
         old_gear: usize,
@@ -273,6 +353,11 @@ pub struct StageSession {
     bov_cooldown_s: f32,
     backfire_cooldown_s: f32,
     impact_cooldown_s: f32,
+    impact_speech_cooldown_s: f32,
+    /// Per-stage once-only damage callout bitmask (`CCarDamageSpeech+0x50`, `RBR!0x004ab976`).
+    spoken_damage_mask: u16,
+    wrong_way_timer_s: f32,
+    wrong_way_cooldown_s: f32,
     /// Active `MSG_RETIRE_OFFSTAGE` countdown remaining in seconds (`RBR!0x00579e7e`).
     offstage_retire_countdown_s: Option<f32>,
     /// Accumulated seconds spent with terminal engine/hydrolock failure (`RBR!0x0057a49c`).
@@ -457,6 +542,10 @@ impl StageSession {
             bov_cooldown_s: 0.0,
             backfire_cooldown_s: 0.0,
             impact_cooldown_s: 0.0,
+            impact_speech_cooldown_s: 0.0,
+            spoken_damage_mask: 0,
+            wrong_way_timer_s: 0.0,
+            wrong_way_cooldown_s: 0.0,
             offstage_retire_countdown_s: None,
             terminal_damage_timer_s: 0.0,
             outside_assistance_age_s: OUTSIDE_ASSISTANCE_INACTIVE_AGE_S,
@@ -497,6 +586,10 @@ impl StageSession {
         self.bov_cooldown_s = 0.0;
         self.backfire_cooldown_s = 0.0;
         self.impact_cooldown_s = 0.0;
+        self.impact_speech_cooldown_s = 0.0;
+        self.spoken_damage_mask = 0;
+        self.wrong_way_timer_s = 0.0;
+        self.wrong_way_cooldown_s = 0.0;
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
         self.offstage_retire_countdown_s = None;
@@ -623,6 +716,10 @@ impl StageSession {
             bov_cooldown_s: self.bov_cooldown_s,
             backfire_cooldown_s: self.backfire_cooldown_s,
             impact_cooldown_s: self.impact_cooldown_s,
+            impact_speech_cooldown_s: self.impact_speech_cooldown_s,
+            spoken_damage_mask: self.spoken_damage_mask,
+            wrong_way_timer_s: self.wrong_way_timer_s,
+            wrong_way_cooldown_s: self.wrong_way_cooldown_s,
             offstage_retire_countdown_s: self.offstage_retire_countdown_s,
             terminal_damage_timer_s: self.terminal_damage_timer_s,
             outside_assistance_age_s: self.outside_assistance_age_s,
@@ -663,6 +760,10 @@ impl StageSession {
         self.bov_cooldown_s = snap.bov_cooldown_s;
         self.backfire_cooldown_s = snap.backfire_cooldown_s;
         self.impact_cooldown_s = snap.impact_cooldown_s;
+        self.impact_speech_cooldown_s = snap.impact_speech_cooldown_s;
+        self.spoken_damage_mask = snap.spoken_damage_mask;
+        self.wrong_way_timer_s = snap.wrong_way_timer_s;
+        self.wrong_way_cooldown_s = snap.wrong_way_cooldown_s;
         self.offstage_retire_countdown_s = snap.offstage_retire_countdown_s;
         self.terminal_damage_timer_s = snap.terminal_damage_timer_s;
         self.outside_assistance_age_s = snap.outside_assistance_age_s;
@@ -760,6 +861,10 @@ impl StageSession {
         self.bov_cooldown_s = 0.0;
         self.backfire_cooldown_s = 0.0;
         self.impact_cooldown_s = 0.0;
+        self.impact_speech_cooldown_s = 0.0;
+        self.spoken_damage_mask = 0;
+        self.wrong_way_timer_s = 0.0;
+        self.wrong_way_cooldown_s = 0.0;
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
         self.total_steps = 0;
@@ -956,6 +1061,8 @@ impl StageSession {
         self.bov_cooldown_s = (self.bov_cooldown_s - dt).max(0.0);
         self.backfire_cooldown_s = (self.backfire_cooldown_s - dt).max(0.0);
         self.impact_cooldown_s = (self.impact_cooldown_s - dt).max(0.0);
+        self.impact_speech_cooldown_s = (self.impact_speech_cooldown_s - dt).max(0.0);
+        self.wrong_way_cooldown_s = (self.wrong_way_cooldown_s - dt).max(0.0);
 
         // Decay timed HUD banners (except persistent Finish summary).
         if let Some(b) = &mut self.banner
@@ -1187,6 +1294,95 @@ impl StageSession {
                 });
             }
 
+            // Co-driver damage callouts (`CCarDamageSpeech` `RBR!0x004ab940`, once per stage via
+            // snapshot-mirrored `spoken_damage_mask`), heavy-impact vocal reactions (`CCollisionSnd`
+            // `>= 8000 N·s` `RBR!0x004b29d7`), and wrong-way incident warnings.
+            if was_running && self.total_steps > 1 {
+                let mut maybe_emit_damage = |kind: DamageSpeechKind, triggered: bool| {
+                    let bit = kind.bit();
+                    if triggered && (self.spoken_damage_mask & bit) == 0 {
+                        self.spoken_damage_mask |= bit;
+                        events.push(StageEvent::DamageSpeech(kind));
+                    }
+                };
+                // Retail `RBR!0x004ae44b`: coolant > 120.0 °C (`393.15 K`).
+                maybe_emit_damage(
+                    DamageSpeechKind::WaterTemp,
+                    vehicle.engine_coolant_temp_k.is_finite()
+                        && vehicle.engine_coolant_temp_k > 393.15,
+                );
+                // Retail `RBR!0x004ae510` / `0x004ef5f0`: gearbox dog-ring/synchro failure.
+                maybe_emit_damage(
+                    DamageSpeechKind::GearboxBroke,
+                    vehicle.gearbox_health.is_finite() && vehicle.gearbox_health <= 0.25,
+                );
+                // Corrected semantic mapping (`sus_broke.ogg`, fixing retail's `0x004ae260` swap).
+                let sus_broken = vehicle
+                    .wheels
+                    .iter()
+                    .any(|w| w.damper_fade.is_finite() && w.damper_fade >= 0.85)
+                    || vehicle
+                        .damage
+                        .top_mount_damage
+                        .iter()
+                        .any(|&d| d.is_finite() && d >= 0.85);
+                maybe_emit_damage(DamageSpeechKind::SuspensionBroke, sus_broken);
+                // Retail `RBR!0x004ae414`: front brake fade / loss while pressing brake.
+                let brakes_lost = inputs.brake > 0.25
+                    && vehicle
+                        .wheels
+                        .iter()
+                        .take(2)
+                        .any(|w| w.brake_cof_live.is_finite() && w.brake_cof_live <= 0.12);
+                maybe_emit_damage(DamageSpeechKind::LostBrakes, brakes_lost);
+                // Severe engine failure / hydrolock (`problem_engine.ogg`).
+                let eng_problem = !vehicle.damage.is_engine_alive()
+                    || (vehicle.damage.engine_health.is_finite()
+                        && vehicle.damage.engine_health <= 0.30)
+                    || vehicle.hydrolocked;
+                maybe_emit_damage(DamageSpeechKind::ProblemEngine, eng_problem);
+                // Front lateral steering/tie-rod top-mount damage (`steering_broke.ogg`).
+                let steer_broken = vehicle.damage.top_mount_damage_side[..2]
+                    .iter()
+                    .any(|&d| d.is_finite() && d >= 0.85);
+                maybe_emit_damage(DamageSpeechKind::SteeringBroke, steer_broken);
+
+                // Heavy impact vocal reaction (`CCollisionSnd` `0x004b29d7`: impulse >= 8000 N·s).
+                if vehicle.last_impact_impulse_ns.is_finite()
+                    && vehicle.last_impact_impulse_ns >= 8000.0
+                    && self.impact_speech_cooldown_s <= 0.0
+                    && self.total_steps > 5
+                {
+                    let intensity = ((vehicle.last_impact_impulse_ns - 8000.0) / 14_000.0)
+                        .clamp(0.25, 1.0);
+                    self.impact_speech_cooldown_s = 2.5;
+                    events.push(StageEvent::ImpactReaction { intensity });
+                }
+
+                // Wrong-way detection: car physics forward is `orientation_phys * Vec3::NEG_Y`
+                // (`vehicle.rs:480`). Require sustained > 2.0 s opposite driveline above 2.5 m/s.
+                let car_fwd_phys = (vehicle.orientation_phys * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
+                let speed_mps = vehicle.linear_vel_phys.length();
+                let vel_dir = if speed_mps > 0.5 {
+                    vehicle.linear_vel_phys / speed_mps
+                } else {
+                    car_fwd_phys
+                };
+                if speed_mps > 2.5
+                    && car_fwd_phys.dot(self.projection.forward_tangent) < -0.5
+                    && vel_dir.dot(self.projection.forward_tangent) < -0.5
+                {
+                    self.wrong_way_timer_s += dt;
+                    if self.wrong_way_timer_s >= 2.0 && self.wrong_way_cooldown_s <= 0.0 {
+                        self.wrong_way_timer_s = 0.0;
+                        self.wrong_way_cooldown_s = 8.0;
+                        events.push(StageEvent::IncidentSpeech(IncidentSpeechKind::WrongWay));
+                    }
+                } else {
+                    self.wrong_way_timer_s = 0.0;
+                }
+            }
+
             // Check Finish crossing first, then authentic retail auto-retirement triggers (`RBR!0x00579df0`).
             if dist >= self.markers.finish_m
                 && let Some(ev) = self.finish_now()
@@ -1202,6 +1398,7 @@ impl StageSession {
                     if *rem <= 0.0
                         && let Some(ev) = self.retire_now(StageRetireReason::OffStage)
                     {
+                        events.push(StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli));
                         events.push(ev);
                     }
                 } else if vehicle.hydrolocked || !vehicle.damage.is_engine_alive() {
@@ -1209,6 +1406,7 @@ impl StageSession {
                     if self.terminal_damage_timer_s >= TERMINAL_DAMAGE_RETIRE_DELAY_S
                         && let Some(ev) = self.retire_now(StageRetireReason::TerminalDamage)
                     {
+                        events.push(StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli));
                         events.push(ev);
                     }
                 } else {
@@ -1671,5 +1869,143 @@ mod tests {
         assert_eq!(s_jump.total_steps, 0);
         assert_eq!(s_jump.offstage_retire_countdown_s, None);
         assert_eq!(s_jump.terminal_damage_timer_s, 0.0);
+    }
+
+    #[test]
+    fn damage_speech_dedup_snapshot_rewind_impact_reaction_wrong_way_and_send_heli() {
+        let samples: Vec<DrivelineSample> = (0..100)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32) * 5.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: i as f32 * 5.0,
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 0.0,
+            split1_m: Some(150.0),
+            split2_m: Some(300.0),
+            finish_m: 450.0,
+            stop_control_m: Some(490.0),
+        };
+        let sched = PaceNoteScheduler::new(
+            Vec::new(),
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        );
+        let mut sess = StageSession::from_parts(
+            "SpeechTest".to_string(),
+            0,
+            dl,
+            markers,
+            sched,
+            Vec3::ZERO,
+            true,
+        );
+
+        // Step 1 warm-up with healthy car + capture cool pre-overheat snapshot.
+        let mut st = VehicleState {
+            engine_coolant_temp_k: 360.0,
+            gearbox_health: 1.0,
+            ..VehicleState::default()
+        };
+        let ev1 = sess.update(&st, &CarInputs::default(), 0.05);
+        assert!(ev1.is_empty());
+        let snap_cool = sess.capture_snapshot();
+
+        // Overheat coolant (> 393.15 K = 120°C): fires WaterTemp ONCE, never duplicates.
+        st.engine_coolant_temp_k = 398.0;
+        let ev2 = sess.update(&st, &CarInputs::default(), 0.05);
+        assert_eq!(
+            ev2.iter()
+                .filter(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::WaterTemp)))
+                .count(),
+            1
+        );
+        let snap_hot = sess.capture_snapshot();
+        let ev3 = sess.update(&st, &CarInputs::default(), 0.05);
+        assert!(
+            !ev3.iter()
+                .any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::WaterTemp)))
+        );
+
+        // Rewind into already-overheated snapshot: ZERO duplicate callout burst!
+        sess.restore_snapshot(&snap_hot, 0.0, "REWIND", "HOT");
+        let ev_after_hot_rewind = sess.update(&st, &CarInputs::default(), 0.05);
+        assert!(
+            !ev_after_hot_rewind
+                .iter()
+                .any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::WaterTemp)))
+        );
+
+        // Rewind to cool pre-overheat snapshot, then overheat again: callout re-arms and fires once!
+        sess.restore_snapshot(&snap_cool, 0.0, "REWIND", "COOL");
+        let ev_rearmed = sess.update(&st, &CarInputs::default(), 0.05);
+        assert_eq!(
+            ev_rearmed
+                .iter()
+                .filter(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::WaterTemp)))
+                .count(),
+            1
+        );
+
+        // Full reset & jump_to_sector clear spoken_damage_mask.
+        sess.reset();
+        assert_eq!(sess.spoken_damage_mask, 0);
+        assert!(sess.jump_to_sector(PracticeSector::Split1, (Vec3::ZERO, Vec3::NEG_Y)).is_some());
+        assert_eq!(sess.spoken_damage_mask, 0);
+
+        // ImpactReaction: < 8000 N·s silent, >= 8000 N·s fires once then respects 2.5 s cooldown.
+        for _ in 0..6 {
+            let mut mild = VehicleState {
+                last_impact_impulse_ns: 6000.0,
+                ..VehicleState::default()
+            };
+            let evs = sess.update(&mild, &CarInputs::default(), 0.05);
+            assert!(!evs.iter().any(|e| matches!(e, StageEvent::ImpactReaction { .. })));
+            mild.last_impact_impulse_ns = 0.0;
+        }
+        let heavy = VehicleState {
+            last_impact_impulse_ns: 9500.0,
+            ..VehicleState::default()
+        };
+        let ev_hit = sess.update(&heavy, &CarInputs::default(), 0.05);
+        assert!(ev_hit.iter().any(|e| matches!(e, StageEvent::ImpactReaction { .. })));
+        let ev_hit_cd = sess.update(&heavy, &CarInputs::default(), 0.05);
+        assert!(!ev_hit_cd.iter().any(|e| matches!(e, StageEvent::ImpactReaction { .. })));
+
+        // WrongWay: car facing +Y (opposite NEG_Y driveline) moving > 2.5 m/s for >= 2.0 s.
+        let wrong_car = VehicleState {
+            orientation_phys: glam::Quat::from_rotation_z(std::f32::consts::PI),
+            linear_vel_phys: Vec3::new(0.0, 8.0, 0.0),
+            ..VehicleState::default()
+        };
+        let mut saw_wrong_way = false;
+        for _ in 0..25 {
+            let evs = sess.update(&wrong_car, &CarInputs::default(), 0.1);
+            if evs
+                .iter()
+                .any(|e| matches!(e, StageEvent::IncidentSpeech(IncidentSpeechKind::WrongWay)))
+            {
+                saw_wrong_way = true;
+            }
+        }
+        assert!(saw_wrong_way, "sustained opposite driving must emit WrongWay");
+
+        // SendHeli on TerminalDamage retirement.
+        let dead = VehicleState {
+            hydrolocked: true,
+            ..VehicleState::default()
+        };
+        let mut saw_send_heli = false;
+        for _ in 0..60 {
+            let evs = sess.update(&dead, &CarInputs::default(), 0.1);
+            if evs
+                .iter()
+                .any(|e| matches!(e, StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli)))
+            {
+                saw_send_heli = true;
+            }
+        }
+        assert!(saw_send_heli, "terminal damage retirement must emit SendHeli");
     }
 }

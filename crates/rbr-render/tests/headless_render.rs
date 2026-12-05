@@ -246,6 +246,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         start_clock_lamp: None,
         animated_char_idx: None,
         source_prop_id: None,
+        car_wear_flags: 0,
     });
 
     // Overhead occluder quad outside camera view (above eye at y = 5.5) casting shadow onto origin.
@@ -284,6 +285,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         start_clock_lamp: None,
         animated_char_idx: None,
         source_prop_id: None,
+        car_wear_flags: 0,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -373,6 +375,7 @@ fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output(
             start_clock_lamp: None,
             animated_char_idx: None,
             source_prop_id: None,
+            car_wear_flags: 0,
         });
 
         let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -500,6 +503,7 @@ fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
         start_clock_lamp: None,
         animated_char_idx: None,
         source_prop_id: None,
+        car_wear_flags: 0,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -921,6 +925,7 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
         start_clock_lamp: None,
         animated_char_idx: None,
         source_prop_id: None,
+        car_wear_flags: 0,
     });
 
     // Three elevated occluders above the camera's sightline at near (8 m, cascade 0),
@@ -961,6 +966,7 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
             start_clock_lamp: None,
             animated_char_idx: None,
             source_prop_id: None,
+            car_wear_flags: 0,
         });
     }
 
@@ -2572,6 +2578,7 @@ fn fast_s6_1_btb_four_uv_channels_sample_independently_on_gpu() {
         start_clock_lamp: None,
         animated_char_idx: None,
         source_prop_id: None,
+        car_wear_flags: 0,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("4-UV GPU renderer");
@@ -2741,5 +2748,70 @@ fn p6_stage_b_badges_and_deform_invalidation_gpu() {
     assert!(
         count_diff_pixels(&frame_res_clean, &frame_res_badged, 10) > 1_000,
         "PostStageResultsOverlay mode_badges must render visibly"
+    );
+}
+
+#[test]
+fn retail_car_mud_scrape_and_3d_window_cracks_render_with_zero_extra_pipelines() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    if !root.join("Cars/XSARA/XSARA.sgc").is_file() {
+        return;
+    }
+    let mut scene = SceneData::new();
+    let mut opts = CarLoadOptions::new("Cars/XSARA/XSARA.sgc");
+    opts.tyre = TyreKind::Gravel;
+    opts.dynamic_car = true;
+    load_car_into_scene(&root, &opts, &mut scene).expect("load XSARA");
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    let base_pipelines = renderer.pipelines_compiled();
+
+    // Front-quarter exterior camera seeing hood/bumper + front windscreen.
+    let cam = Camera::look_at(Vec3::new(1.8, 1.5, -3.8), Vec3::new(0.0, 0.75, -0.3), 46.0);
+    renderer.set_car_wear(0.0, [0.270_588, 0.223_529, 0.137_255], [0.0; 4]);
+    let pristine = renderer.render_to_rgba8(320, 240, &cam).expect("pristine car");
+
+    // 1. Progressive mud (`0.9`) shifts body albedo toward mud tint & damps clearcoat.
+    renderer.set_car_wear(0.9, [0.270_588, 0.223_529, 0.137_255], [0.0; 4]);
+    let muddy = renderer.render_to_rgba8(320, 240, &cam).expect("muddy car");
+    let mud_diffs = count_diff_pixels(&pristine, &muddy, 6);
+    assert!(
+        mud_diffs > 1_200,
+        "mud_amount=0.9 must visibly coat car body & tyres (changed pixels={mud_diffs})"
+    );
+
+    // 2. Per-vertex scrape + 3D front window cracks visibly alter hood/windshield from exterior cam.
+    renderer.set_car_wear(0.0, [0.270_588, 0.223_529, 0.137_255], [0.95, 0.0, 0.0, 0.0]);
+    let cracked = renderer.render_to_rgba8(320, 240, &cam).expect("cracked windshield");
+    let crack_diffs = count_diff_pixels(&pristine, &cracked, 6);
+    assert!(
+        crack_diffs > 120,
+        "3D WS_Broken.dds front windscreen cracks must be visible externally (changed={crack_diffs})"
+    );
+
+    let mut zones = [0.0f32; 64];
+    zones[1..=12].fill(1.0);
+    let disp = renderer.update_car_deformation(&zones, 1);
+    assert!(disp > 0.0);
+    let scraped = renderer.render_to_rgba8(320, 240, &cam).expect("scraped+cracked car");
+    let scrape_diffs = count_diff_pixels(&cracked, &scraped, 8);
+    assert!(
+        scrape_diffs > 400,
+        "deformed car scrape overlay + crumple must visibly alter body (changed={scrape_diffs})"
+    );
+
+    // 3. Reloading scene resets wear cleanly and compiles 0 extra pipelines.
+    renderer.reload_scene(&scene);
+    assert_eq!(
+        renderer.pipelines_compiled(),
+        base_pipelines,
+        "car wear features must require 0 extra GPU pipelines across reload_scene"
+    );
+    let reloaded = renderer.render_to_rgba8(320, 240, &cam).expect("reloaded pristine");
+    assert_eq!(
+        count_diff_pixels(&pristine, &reloaded, 2),
+        0,
+        "reload_scene must reset car mud/scrape/cracks cleanly back to pristine"
     );
 }

@@ -94,6 +94,8 @@ struct FrameUniform {
     headlight_dir_r: [f32; 4],
     headlight_color: [f32; 4],
     headlight_params: [f32; 4],
+    car_wear_mud: [f32; 4],
+    car_window_cracks: [f32; 4],
     models: [[[f32; 4]; 4]; MAX_MODEL_SLOTS],
 }
 
@@ -350,6 +352,7 @@ pub struct Renderer {
     transparent_scratch: Vec<(TransparentItem, f32)>,
     skin_gpu_scratch: Vec<GpuVertex>,
     deform_local_scratch: Vec<[f32; 3]>,
+    deform_scrape_scratch: Vec<f32>,
     knocked_props: std::collections::BTreeSet<u32>,
 
     atmosphere: Atmosphere,
@@ -367,6 +370,8 @@ pub struct Renderer {
     car_light_flares: Vec<CarLightFlareDef>,
     car_lights: VehicleLightState,
     headlight_damage: [f32; 2],
+    car_wear_mud: [f32; 4],
+    car_window_cracks: [f32; 4],
     deformable_car_meshes: Vec<DeformableCarMesh>,
     applied_deform_revision: Option<u32>,
     animated_characters: Vec<AnimatedCharacterInstance>,
@@ -1114,6 +1119,7 @@ impl Renderer {
             transparent_scratch: Vec::with_capacity(256),
             skin_gpu_scratch: Vec::new(),
             deform_local_scratch: Vec::new(),
+            deform_scrape_scratch: Vec::new(),
             knocked_props: std::collections::BTreeSet::new(),
             atmosphere: scene.atmosphere,
             models,
@@ -1130,6 +1136,8 @@ impl Renderer {
             car_light_flares: scene.car_light_flares.clone(),
             car_lights: VehicleLightState::default(),
             headlight_damage: [0.0; 2],
+            car_wear_mud: [0.056, 0.037, 0.013, 0.0],
+            car_window_cracks: [0.0; 4],
             deformable_car_meshes: scene.deformable_car_meshes.clone(),
             applied_deform_revision: Some(0),
             animated_characters: scene.animated_characters.clone(),
@@ -1220,6 +1228,7 @@ impl Renderer {
         self.transparent_scratch.clear();
         self.skin_gpu_scratch.clear();
         self.deform_local_scratch.clear();
+        self.deform_scrape_scratch.clear();
         self.knocked_props.clear();
         self.last_frame_stats = FrameRenderStats::default();
 
@@ -1238,6 +1247,8 @@ impl Renderer {
         self.car_light_flares = scene.car_light_flares.clone();
         self.car_lights = VehicleLightState::default();
         self.headlight_damage = [0.0; 2];
+        self.car_wear_mud = [0.056, 0.037, 0.013, 0.0];
+        self.car_window_cracks = [0.0; 4];
         self.deformable_car_meshes = scene.deformable_car_meshes.clone();
         self.applied_deform_revision = Some(0);
         self.animated_characters = scene.animated_characters.clone();
@@ -1808,6 +1819,42 @@ impl Renderer {
         self.applied_deform_revision = None;
     }
 
+    /// Sets live progressive car mud accumulation (`0.0..=0.9`, `HedgeHog3D.dll!0x10001420`),
+    /// sRGB mud color tint (`HedgeHog3D.dll!0x10001230`), and 3D window crack intensities
+    /// `[front, rear, left, right]` (`0.0..=1.0`, `HedgeHog3D.dll!0x10017f50`).
+    pub fn set_car_wear(
+        &mut self,
+        mud_amount: f32,
+        mud_rgb_srgb: [f32; 3],
+        window_cracks: [f32; 4],
+    ) {
+        let lin = |c: f32| {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0).powf(2.2)
+            } else {
+                0.0
+            }
+        };
+        let mud = if mud_amount.is_finite() {
+            mud_amount.clamp(0.0, 0.9)
+        } else {
+            0.0
+        };
+        self.car_wear_mud = [
+            lin(mud_rgb_srgb[0]),
+            lin(mud_rgb_srgb[1]),
+            lin(mud_rgb_srgb[2]),
+            mud,
+        ];
+        self.car_window_cracks = window_cracks.map(|c| {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+    }
+
     /// Re-evaluates live `.sgc` car body vertex deformation (`HedgeHog3D.dll!0x10003b80`) whenever
     /// `revision` changes and streams updated vertices directly into the GPU vertex buffer.
     ///
@@ -1832,20 +1879,23 @@ impl Renderer {
                 continue;
             }
             self.deform_local_scratch.resize(n, [0.0; 3]);
-            let disp = mesh.deform.evaluate(
+            self.deform_scrape_scratch.resize(n, 0.0);
+            let disp = mesh.deform.evaluate_with_scrape(
                 &mesh.local_base_positions[..n],
                 zone_damage,
                 &mut self.deform_local_scratch,
+                &mut self.deform_scrape_scratch,
             );
             max_disp = max_disp.max(disp);
 
             self.skin_gpu_scratch.clear();
             self.skin_gpu_scratch.reserve(n);
-            for ((&base_v, &local_p), &base_local_p) in mesh
+            for (((&base_v, &local_p), &base_local_p), &scrape_w) in mesh
                 .base_vertices
                 .iter()
                 .zip(self.deform_local_scratch.iter())
                 .zip(mesh.local_base_positions.iter())
+                .zip(self.deform_scrape_scratch.iter())
                 .take(n)
             {
                 let mut v = base_v;
@@ -1853,6 +1903,7 @@ impl Renderer {
                 let base_lp = glam::Vec3::from(base_local_p);
                 let delta = (lp - base_lp).length();
                 v.position = mesh.mesh_mat.transform_point3(lp).to_array();
+                v.uv3[0] = scrape_w;
                 if delta > 0.002 {
                     // Subtle crease darkening proportional to local metal crumple (`<= 28%`).
                     let shade = (1.0 - (delta * 2.2).min(0.28)).clamp(0.72, 1.0);
@@ -2376,6 +2427,8 @@ impl Renderer {
                 hl.params[2],
                 if render_mirror_rtt { 1.0 } else { 0.0 },
             ],
+            car_wear_mud: self.car_wear_mud,
+            car_window_cracks: self.car_window_cracks,
             models: self.models.map(|m| m.to_cols_array_2d()),
         };
         self.queue
@@ -4244,7 +4297,7 @@ fn build_scene_gpu_resources(
                 d.specular_color[2],
                 d.emissive_boost,
             ],
-            inst_flags: [0.0; 4],
+            inst_flags: [0.0, 0.0, 0.0, d.car_wear_flags as f32],
         };
         let uniform_offset = intern_uniform(&u);
 

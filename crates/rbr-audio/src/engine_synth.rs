@@ -11,7 +11,7 @@ use rbr_formats::eng::{EngPart, EngSound};
 use rbr_formats::fmod_studio::resolve_fmod_bank_for_car_slot;
 
 use crate::decoder::blackman_sinc_weight;
-use crate::dsp::{Biquad, normalize_sample_rate};
+use crate::dsp::{Biquad, RetailCarTenBandEq, normalize_sample_rate};
 use crate::fmod_synth::{FmodBankSynth, FmodOneShotBank};
 use crate::mixer::AudioVehicleParams;
 
@@ -177,6 +177,8 @@ pub struct EngineSynth {
     cabin_lp: Biquad,
     /// Retail `audio.dat` `cars.ini` `Car%d_LowShelfAmp = 2.0 dB @ Car%d_LowShelfFrequency = 200.0 Hz` (`rbr:0x004b1810`).
     low_shelf: Biquad,
+    /// Optional retail 10-band car EQ (`audio.ini` `EnableEQOnCars`, non-FMOD path only; `RBR!0x004dda40`).
+    car_eq: RetailCarTenBandEq,
     cabin_sr: f32,
 }
 
@@ -222,6 +224,7 @@ impl EngineSynth {
                 turbo_phase: 0.0,
                 cabin_lp: Biquad::lowpass(48_000.0, 750.0, 0.707),
                 low_shelf: Biquad::low_shelf(48_000.0, 200.0, 2.0),
+                car_eq: RetailCarTenBandEq::default(),
                 cabin_sr: 48_000.0,
             };
             return (synth, Some(oneshots));
@@ -254,6 +257,7 @@ impl EngineSynth {
                 turbo_phase: 0.0,
                 cabin_lp: Biquad::lowpass(48_000.0, 750.0, 0.707),
                 low_shelf: Biquad::low_shelf(48_000.0, 200.0, 2.0),
+                car_eq: RetailCarTenBandEq::default(),
                 cabin_sr: 48_000.0,
             },
             None,
@@ -295,6 +299,7 @@ impl EngineSynth {
             turbo_phase: 0.0,
             cabin_lp: Biquad::lowpass(48_000.0, 750.0, 0.707),
             low_shelf: Biquad::low_shelf(48_000.0, 200.0, 2.0),
+            car_eq: RetailCarTenBandEq::default(),
             cabin_sr: 48_000.0,
         }
     }
@@ -313,6 +318,7 @@ impl EngineSynth {
             turbo_phase: 0.0,
             cabin_lp: Biquad::lowpass(48_000.0, 750.0, 0.707),
             low_shelf: Biquad::low_shelf(48_000.0, 200.0, 2.0),
+            car_eq: RetailCarTenBandEq::default(),
             cabin_sr: 48_000.0,
         }
     }
@@ -330,6 +336,21 @@ impl EngineSynth {
             self.low_shelf = Biquad::low_shelf(sr, 200.0, 2.0);
             self.cabin_sr = sr;
         }
+        self.car_eq.prepare(sr);
+    }
+
+    /// Configures retail `audio.ini` 10-band Car EQ (`EnableEQOnCars`, active only on stock `.eng`
+    /// / fallback synthesis — never double-applied to FMOD banks).
+    pub fn configure_car_eq(&mut self, enabled: bool, noload: [f32; 10], fullload: [f32; 10]) {
+        self.car_eq.configure(enabled, noload, fullload);
+    }
+
+    /// True when an active FMOD Studio bank owns `event:/wind`.
+    #[must_use]
+    pub fn has_fmod_wind(&self) -> bool {
+        self.fmod_synth
+            .as_ref()
+            .is_some_and(FmodBankSynth::has_wind_event)
     }
 
     /// Resets engine synthesis phases, cabin filter state, and FMOD shift/DSP states (RT-safe).
@@ -343,6 +364,7 @@ impl EngineSynth {
         self.turbo_phase = 0.0;
         self.cabin_lp.reset();
         self.low_shelf.reset();
+        self.car_eq.reset();
         for l in &mut self.on_load {
             l.reset();
         }
@@ -448,6 +470,8 @@ impl EngineSynth {
         let load = sanitize_f32(throttle, 0.0).clamp(0.0, 1.0);
         if (self.cabin_sr - sr).abs() > 0.5 {
             self.cabin_lp = Biquad::lowpass(sr, 750.0, 0.707);
+            self.low_shelf = Biquad::low_shelf(sr, 200.0, 2.0);
+            self.car_eq.prepare(sr);
             self.cabin_sr = sr;
         }
 
@@ -477,12 +501,13 @@ impl EngineSynth {
         let turbo = (self.turbo_phase * std::f64::consts::TAU).sin() as f32 * turbo_env * 0.05;
 
         let combined = self.low_shelf.process(raw + turbo);
+        let eqed = self.car_eq.process(combined, load);
         // Authentic retail `cars.ini` `InsideCutFrequency = 750.0` Hz cabin low-pass filter.
-        let filtered = self.cabin_lp.process(combined);
+        let filtered = self.cabin_lp.process(eqed);
         let out = if interior_view {
-            filtered * 0.85 + combined * 0.15
+            filtered * 0.85 + eqed * 0.15
         } else {
-            combined
+            eqed
         };
         if out.is_finite() { out } else { 0.0 }
     }

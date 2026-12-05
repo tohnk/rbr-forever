@@ -350,6 +350,45 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioClip> {
     Ok(decode_wav_stereo(bytes)?.to_mono())
 }
 
+/// Extracts the first loop `(start_frame, end_frame)` from an optional RIFF `smpl` chunk
+/// (e.g. `Audio/Ambient/heli_g.wav` `0..62975`, `heli_r.wav` `0..59004`). Returns `None` if
+/// absent or malformed.
+#[must_use]
+pub fn decode_wav_loop_points(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let riff_payload_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let riff_end = if riff_payload_len == bytes.len() {
+        bytes.len()
+    } else {
+        8usize.checked_add(riff_payload_len)?.min(bytes.len())
+    };
+    let mut off = 12usize;
+    while off + 8 <= riff_end {
+        let id = &bytes[off..off + 4];
+        let size = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().ok()?) as usize;
+        off += 8;
+        let end = off.checked_add(size)?;
+        if end > riff_end {
+            break;
+        }
+        if id == b"smpl" && size >= 60 {
+            let pay = &bytes[off..end];
+            let num_loops = u32::from_le_bytes(pay[28..32].try_into().ok()?);
+            if num_loops >= 1 {
+                let start = u32::from_le_bytes(pay[44..48].try_into().ok()?);
+                let loop_end = u32::from_le_bytes(pay[48..52].try_into().ok()?);
+                if loop_end > start {
+                    return Some((start, loop_end));
+                }
+            }
+        }
+        off = end.saturating_add(size & 1);
+    }
+    None
+}
+
 /// Decodes PCM (8/16/24/32-bit) or IEEE-754 float (32-bit) WAV bytes preserving stereo channels
 /// and applying ITU-R BS.775 downmix for multichannel/surround layouts.
 pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoAudioClip> {
@@ -363,15 +402,23 @@ pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoAudioClip> {
         return Err(AudioError::Decode("invalid RIFF/WAVE header".to_string()));
     }
     let riff_payload_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-    let riff_end = 8usize
+    let riff_end_raw = 8usize
         .checked_add(riff_payload_len)
         .ok_or_else(|| AudioError::Decode("WAV RIFF size overflow".to_string()))?;
-    if riff_payload_len < 4 || riff_end > bytes.len() {
+    // Warthog authored shipped `Audio/RallyIncident/Eng/snd_chopper.wav` with
+    // `riff_payload_len == bytes.len()` (off by the 8-byte RIFF header, so `riff_end == len + 8`)
+    // while `fmt ` and `data` terminate cleanly at EOF. Accept only that exact `+8` quirk;
+    // still reject genuine truncation and enforce `riff_end < bytes.len()` for trailing junk.
+    let riff_end = if riff_payload_len == bytes.len() {
+        bytes.len()
+    } else if riff_payload_len < 4 || riff_end_raw > bytes.len() {
         return Err(AudioError::Decode(format!(
-            "WAV RIFF envelope truncated (declared {riff_end} bytes, {} available)",
+            "WAV RIFF envelope truncated (declared {riff_end_raw} bytes, {} available)",
             bytes.len()
         )));
-    }
+    } else {
+        riff_end_raw
+    };
 
     let mut fmt_seen = false;
     let mut fmt_tag = 0u16;
@@ -1254,6 +1301,28 @@ mod tests {
         fwav.extend_from_slice(&0.5f32.to_le_bytes());
         let clip = decode_wav(&fwav).expect("float32 WAV with NaN decodes");
         assert_eq!(clip.samples, vec![0.0, 0.5]);
+
+        // Exact +8 RIFF header length quirk (shipped `Audio/RallyIncident/Eng/snd_chopper.wav`):
+        // `riff_payload_len == bytes.len()` decodes cleanly, while genuine truncation still errors.
+        let mut plus8_wav = fwav.clone();
+        let full_len = plus8_wav.len() as u32;
+        plus8_wav[4..8].copy_from_slice(&full_len.to_le_bytes());
+        let plus8_clip = decode_wav(&plus8_wav).expect("exact +8 RIFF quirk must decode");
+        assert_eq!(plus8_clip.samples, vec![0.0, 0.5]);
+
+        let mut trunc_wav = fwav.clone();
+        let bad_len = full_len + 4;
+        trunc_wav[4..8].copy_from_slice(&bad_len.to_le_bytes());
+        assert!(decode_wav(&trunc_wav).is_err(), "genuine RIFF truncation must still error");
+
+        let chopper_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Audio/RallyIncident/Eng/snd_chopper.wav");
+        if chopper_path.is_file() {
+            let bytes = std::fs::read(&chopper_path).expect("read snd_chopper.wav");
+            let clip = decode_wav(&bytes).expect("shipped Eng/snd_chopper.wav must decode");
+            assert_eq!(clip.sample_rate, 11_025);
+            assert!(clip.samples.len() > 15_000, "unexpected short chopper clip");
+        }
 
         // Zero-rate clip resampling never panics or OOMs.
         let bad = AudioClip {

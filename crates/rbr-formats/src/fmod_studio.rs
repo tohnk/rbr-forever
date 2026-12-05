@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::bnk::FmodBank;
 use crate::ini::IniDoc;
@@ -49,7 +50,7 @@ pub struct FmodParameterDef {
 }
 
 /// Single control point on an FMOD Studio automation curve (`CURV`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FmodCurvePoint {
     pub x: f32,
     pub y: f32,
@@ -60,7 +61,7 @@ pub struct FmodCurvePoint {
 }
 
 /// Piecewise automation curve (`CURV`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FmodCurve {
     pub points: Vec<FmodCurvePoint>,
 }
@@ -443,7 +444,7 @@ fn apply_fmod_curve_shape(t: f32, shape: f32, point_type: u32) -> f32 {
 }
 
 /// Piecewise-linear transfer map (`MAP `), e.g. fader `-42..+10` -> `-80..+10 dB` or `-1..+1` -> `±24` semitones.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FmodMap {
     pub points: Vec<(f32, f32)>,
 }
@@ -565,7 +566,7 @@ impl FmodMap {
 }
 
 /// Automation curve bound to a named parameter and optional transfer `MAP `.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FmodBoundCurve {
     /// Lowercased parameter name (e.g. `"rpms"`, `"throttle"`, `"fluctuation"`, `"distance"`, `"event cone angle"`).
     pub param_name: String,
@@ -809,6 +810,60 @@ impl ThreeEqSlope {
     }
 }
 
+/// Pre-allocation DoS cap for FMOD `ConvolutionReverb` `DATA` IR blobs (16 MiB; largest shipped
+/// RSF IR across all 57 banks is 4.62 MiB).
+pub const MAX_FMOD_CONVOLUTION_IR_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decoded `FMOD_DSP_TYPE_CONVOLUTIONREVERB` `DATA` impulse response (`fmod.dll!0x1800f4da0`):
+/// leading `i16_le` channel count (`1..=16`) followed by interleaved `PCM16` frames at the bank's
+/// native sample rate (`48_000 Hz` across all 57 RSF banks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FmodConvolutionIr {
+    pub channels: u16,
+    pub pcm_i16: Vec<i16>,
+}
+
+impl FmodConvolutionIr {
+    /// Parses a raw FMOD ConvolutionReverb `DATA` blob (`fmod.dll!0x1800f4da0`) with strict
+    /// pre-allocation bounds (`len <= 16 MiB`, `channels in 1..=16`). Returns `None` for empty or
+    /// malformed blobs.
+    #[must_use]
+    pub fn parse_data_blob(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 4 || raw.len() > MAX_FMOD_CONVOLUTION_IR_BYTES {
+            return None;
+        }
+        let ch_raw = i16::from_le_bytes([raw[0], raw[1]]);
+        if !(1..=16).contains(&ch_raw) {
+            return None;
+        }
+        let channels = ch_raw as u16;
+        let ch_usize = usize::from(channels);
+        let frame_bytes = ch_usize.checked_mul(2)?;
+        let pcm_bytes = raw.len() - 2;
+        let num_frames = pcm_bytes / frame_bytes;
+        if num_frames == 0 {
+            return None;
+        }
+        let sample_count = num_frames.checked_mul(ch_usize)?;
+        let mut pcm_i16 = Vec::with_capacity(sample_count);
+        let payload = &raw[2..2 + sample_count * 2];
+        for &pair in payload.as_chunks::<2>().0 {
+            pcm_i16.push(i16::from_le_bytes(pair));
+        }
+        Some(Self { channels, pcm_i16 })
+    }
+
+    /// Number of interleaved PCM frames stored in this impulse response.
+    #[inline]
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        self.pcm_i16
+            .len()
+            .checked_div(usize::from(self.channels))
+            .unwrap_or(0)
+    }
+}
+
 /// Decoded FMOD Core bus DSP effect parameters parsed from `LIST[BEFX]/LIST[BEFF]`
 /// (`BEFB` + `PMEF` chunks across all `57/57` RSF `AudioFMOD/*.bank` files).
 ///
@@ -879,11 +934,15 @@ pub enum FmodDspEffectKind {
         high_crossover_hz: f32,
         slope: ThreeEqSlope,
     },
-    /// `FMOD_DSP_TYPE_CONVOLUTIONREVERB` (32): IR convolution reverb metadata.
+    /// `FMOD_DSP_TYPE_CONVOLUTIONREVERB` (32): shipped IR `DATA` blob + `Wet/Dry/Linked` +
+    /// `BEFF/LIST[PRPS]` `pid == 1001` (`Wet Level`) parameter automation (`fmod.dll!0x1800f4da0`).
     ConvolutionReverb {
         ir_bytes_len: usize,
+        ir: Option<Arc<FmodConvolutionIr>>,
         wet_db: f32,
         dry_db: f32,
+        linked: bool,
+        wet_db_curves: Vec<FmodBoundCurve>,
     },
     /// Spatial panner (`27`), channel mix (`33`), send (`30`), or other DSP type.
     Other { dsp_type: u32 },
@@ -1141,22 +1200,33 @@ impl FmodStudioProject {
             }
         }
 
-        // 7b. Parse BEFX (`BEFF` -> `BEFB` + `PMEF`) bus DSP effects across all 57 RSF banks.
+        // 7b. Parse BEFX (`BEFF` -> `BEFB` + `PMEF` + optional `PRPS`) bus DSP effects across all 57 RSF banks.
         let mut bus_effects: HashMap<FmodGuid, FmodBusEffect> = HashMap::new();
         if let Some((s, e)) = list_ranges.get(b"BEFX") {
             for ch in iter_riff_chunks(bank_bytes, *s, *e) {
                 if ch.id == *b"LIST" && ch.list_type == Some(*b"BEFF") {
                     let mut befb: Option<&[u8]> = None;
                     let mut pmef: Option<&[u8]> = None;
+                    let mut props = ParsedProps::default();
                     for sub in iter_riff_chunks(bank_bytes, ch.body_start, ch.body_end) {
                         if sub.id == *b"BEFB" {
                             befb = Some(&bank_bytes[sub.body_start..sub.body_end]);
                         } else if sub.id == *b"PMEF" {
                             pmef = Some(&bank_bytes[sub.body_start..sub.body_end]);
+                        } else if sub.id == *b"LIST" && sub.list_type == Some(*b"PRPS") {
+                            props = parse_prps_list(
+                                bank_bytes,
+                                sub.body_start,
+                                sub.body_end,
+                                &maps,
+                                &curves,
+                                &ctrls,
+                                &ctrl_to_param,
+                            );
                         }
                     }
                     if let (Some(hb), Some(pb)) = (befb, pmef)
-                        && let Some(eff) = parse_beff_effect(hb, pb)
+                        && let Some(eff) = parse_beff_effect(hb, pb, &props)
                     {
                         bus_effects.insert(eff.guid, eff);
                     }
@@ -2096,6 +2166,8 @@ struct ParsedProps {
     fade_curves: Vec<FmodBoundCurve>,
     volume_db_curves: Vec<FmodBoundCurve>,
     pitch_semitone_curves: Vec<FmodBoundCurve>,
+    /// Bus DSP parameter automation curves (`pid >= 1000`, e.g. `1001` = ConvolutionReverb `Wet Level`).
+    dsp_param_curves: Vec<(u32, FmodBoundCurve)>,
 }
 
 fn parse_prps_list(
@@ -2144,6 +2216,7 @@ fn parse_prps_list(
                 0 => out.volume_db_curves.push(bound),
                 1 => out.pitch_semitone_curves.push(bound),
                 4 => out.fade_curves.push(bound),
+                p if p >= 1000 => out.dsp_param_curves.push((p, bound)),
                 _ => {}
             }
         }
@@ -2602,14 +2675,14 @@ pub fn topological_sort_returns(returns: Vec<FmodBusNode>) -> Vec<FmodBusNode> {
 }
 
 #[derive(Debug, Clone)]
-enum PmefParam {
+enum PmefParam<'a> {
     Float(f32),
     Int(i32),
     Bool(bool),
-    DataLen(usize),
+    Data(&'a [u8]),
 }
 
-impl PmefParam {
+impl PmefParam<'_> {
     fn as_f32(&self) -> Option<f32> {
         match *self {
             Self::Float(v) if v.is_finite() => Some(v),
@@ -2625,10 +2698,18 @@ impl PmefParam {
             _ => None,
         }
     }
+
+    fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Self::Bool(v) => Some(v),
+            Self::Int(v) => Some(v != 0),
+            _ => None,
+        }
+    }
 }
 
-/// Parses one `LIST[BEFF]` (`BEFB` 21-byte header + `PMEF` typed parameter stream).
-fn parse_beff_effect(befb: &[u8], pmef: &[u8]) -> Option<FmodBusEffect> {
+/// Parses one `LIST[BEFF]` (`BEFB` 21-byte header + `PMEF` typed parameter stream + optional `PRPS`).
+fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<FmodBusEffect> {
     if befb.len() < 21 || pmef.len() < 4 {
         return None;
     }
@@ -2690,8 +2771,9 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8]) -> Option<FmodBusEffect> {
                 if off.saturating_add(blen) > pmef.len() {
                     break;
                 }
+                let raw = &pmef[off..off + blen];
                 off += blen;
-                params.push(PmefParam::DataLen(blen));
+                params.push(PmefParam::Data(raw));
             }
             _ => break,
         }
@@ -2699,9 +2781,10 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8]) -> Option<FmodBusEffect> {
 
     let f = |idx: usize, def: f32| params.get(idx).and_then(PmefParam::as_f32).unwrap_or(def);
     let i = |idx: usize, def: i32| params.get(idx).and_then(PmefParam::as_i32).unwrap_or(def);
-    let dlen = |idx: usize| match params.get(idx) {
-        Some(PmefParam::DataLen(n)) => *n,
-        _ => 0,
+    let b = |idx: usize, def: bool| params.get(idx).and_then(PmefParam::as_bool).unwrap_or(def);
+    let dslice = |idx: usize| match params.get(idx) {
+        Some(PmefParam::Data(raw)) => *raw,
+        _ => &[][..],
     };
 
     let kind = match dsp_type {
@@ -2771,11 +2854,23 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8]) -> Option<FmodBusEffect> {
             high_crossover_hz: f(4, 4000.0).clamp(10.0, 22_000.0),
             slope: ThreeEqSlope::from_raw(i(5, 0)),
         },
-        32 => FmodDspEffectKind::ConvolutionReverb {
-            ir_bytes_len: dlen(0),
-            wet_db: f(1, 0.0).clamp(-80.0, 10.0),
-            dry_db: f(2, 0.0).clamp(-80.0, 10.0),
-        },
+        32 => {
+            let raw = dslice(0);
+            let wet_db_curves: Vec<FmodBoundCurve> = props
+                .dsp_param_curves
+                .iter()
+                .filter(|(pid, _)| *pid == 1001)
+                .map(|(_, c)| c.clone())
+                .collect();
+            FmodDspEffectKind::ConvolutionReverb {
+                ir_bytes_len: raw.len(),
+                ir: FmodConvolutionIr::parse_data_blob(raw).map(Arc::new),
+                wet_db: f(1, 0.0).clamp(-80.0, 10.0),
+                dry_db: f(2, -80.0).clamp(-80.0, 10.0),
+                linked: b(3, true),
+                wet_db_curves,
+            }
+        }
         _ => FmodDspEffectKind::Other { dsp_type },
     };
 
@@ -3294,5 +3389,130 @@ mod tests {
         assert_eq!(knot_curve.curve.eval_sorted(1.0), next_down_f32(0.25));
         assert_eq!(knot_curve.eval(1.0), -80.0);
         assert_eq!(knot_curve.max_in_range(1.0, 1.0), -80.0);
+    }
+
+    #[test]
+    fn fmod_convolution_ir_blob_validation_and_57_bank_corpus() {
+        // 1. Reject empty, truncated, invalid channel counts, and >16 MiB before allocation.
+        assert!(FmodConvolutionIr::parse_data_blob(&[]).is_none());
+        assert!(FmodConvolutionIr::parse_data_blob(&[0, 0, 1, 2]).is_none()); // ch=0
+        assert!(FmodConvolutionIr::parse_data_blob(&[17, 0, 1, 2]).is_none()); // ch=17
+        assert!(FmodConvolutionIr::parse_data_blob(&[0xFF, 0xFF, 1, 2]).is_none()); // ch=-1
+        let mut valid_blob = Vec::new();
+        valid_blob.extend_from_slice(&2i16.to_le_bytes());
+        for s in [1000i16, -2000, 3000, -4000] {
+            valid_blob.extend_from_slice(&s.to_le_bytes());
+        }
+        let parsed = FmodConvolutionIr::parse_data_blob(&valid_blob).expect("valid 2ch IR");
+        assert_eq!(parsed.channels, 2);
+        assert_eq!(parsed.frame_count(), 2);
+        assert_eq!(parsed.pcm_i16, vec![1000, -2000, 3000, -4000]);
+
+        // 2. Corpus check across all 57 shipped RSF `AudioFMOD/*.bank` files.
+        let bank_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/AudioFMOD");
+        if !bank_dir.exists() {
+            return;
+        }
+        let mut banks: Vec<PathBuf> = fs::read_dir(&bank_dir)
+            .expect("read AudioFMOD dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                let s = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                s.ends_with(".bank") && !s.ends_with(".strings.bank")
+            })
+            .collect();
+        banks.sort();
+        assert_eq!(banks.len(), 57, "expected 57 shipped AudioFMOD banks");
+
+        let mut banks_with_conv = 0usize;
+        let mut unique_guids: std::collections::HashSet<(String, FmodGuid)> =
+            std::collections::HashSet::new();
+        let mut total_conv = 0usize;
+        let mut non_empty_ir = 0usize;
+        let mut empty_ir = 0usize;
+        let mut linked_count = 0usize;
+        let mut with_wet_curves = 0usize;
+
+        for bank_path in &banks {
+            let bank_name = bank_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let strings_path = bank_path.with_file_name(format!("{bank_name}.strings.bank"));
+            if !strings_path.exists() {
+                continue;
+            }
+            let bank_bytes = fs::read(bank_path).expect("read .bank");
+            let strings_bytes = fs::read(&strings_path).expect("read .strings.bank");
+            let proj = FmodStudioProject::parse(&bank_bytes, Some(&strings_bytes))
+                .expect("parse FMOD studio project");
+
+            let mut bank_has_conv = false;
+            for ev in proj.events.values() {
+                let all_effs = ev
+                    .master_pre_effects
+                    .iter()
+                    .chain(&ev.master_post_effects)
+                    .chain(
+                        ev.track_buses
+                            .iter()
+                            .chain(&ev.return_buses)
+                            .flat_map(|b| b.pre_effects.iter().chain(&b.post_effects)),
+                    );
+                for eff in all_effs {
+                    if let FmodDspEffectKind::ConvolutionReverb {
+                        ir_bytes_len,
+                        ir,
+                        linked,
+                        wet_db_curves,
+                        ..
+                    } = &eff.kind
+                        && unique_guids.insert((bank_name.clone(), eff.guid))
+                    {
+                        bank_has_conv = true;
+                        total_conv += 1;
+                        if let Some(ir_data) = ir {
+                            non_empty_ir += 1;
+                            assert!(*ir_bytes_len > 0);
+                            assert!(ir_data.frame_count() > 0);
+                            assert!(matches!(ir_data.channels, 1 | 2 | 8));
+                        } else {
+                            empty_ir += 1;
+                            assert_eq!(*ir_bytes_len, 0);
+                        }
+                        if *linked {
+                            linked_count += 1;
+                        }
+                        if !wet_db_curves.is_empty() {
+                            with_wet_curves += 1;
+                        }
+                    }
+                }
+            }
+            if bank_has_conv {
+                banks_with_conv += 1;
+            }
+        }
+        assert!(
+            banks_with_conv >= 49,
+            "expected >=49 banks with referenced ConvolutionReverb, got {banks_with_conv}"
+        );
+        assert!(
+            total_conv >= 74,
+            "expected >=74 referenced ConvolutionReverb effects across 57 banks, got {total_conv}"
+        );
+        assert!(
+            non_empty_ir >= 73,
+            "expected >=73 non-empty IRs across 57 banks, got {non_empty_ir}"
+        );
+        assert_eq!(linked_count, total_conv, "all shipped instances have linked=true");
+        assert!(
+            with_wet_curves >= 38,
+            "expected >=38 instances with BEFF/LIST[PRPS] pid=1001 wet_db_curves, got {with_wet_curves}"
+        );
+        // Spot-check empty-IR count (2 referenced + 1 unreferenced GBUS in Peugeot_208_Rally4).
+        assert!(empty_ir >= 2, "expected empty DATA IR bypass instances, got {empty_ir}");
     }
 }
