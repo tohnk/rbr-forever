@@ -182,6 +182,8 @@ impl RearviewMirrorRenderer {
         tex_bgl: &wgpu::BindGroupLayout,
         shadow_array_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
+        env_cube_view: &wgpu::TextureView,
+        env_sampler: &wgpu::Sampler,
         sampler: &wgpu::Sampler,
         white_view: &wgpu::TextureView,
         color_format: wgpu::TextureFormat,
@@ -240,6 +242,14 @@ impl RearviewMirrorRenderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(env_cube_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(env_sampler),
                 },
             ],
         });

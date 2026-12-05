@@ -6,6 +6,7 @@ pub mod btb_loader;
 pub mod camera;
 pub mod car_loader;
 pub mod effects;
+pub mod env_cubemap;
 pub mod hud;
 pub mod hud_countdown;
 pub mod hud_font;
@@ -31,6 +32,10 @@ pub use car_loader::{
     load_car_into_scene_with_progress,
 };
 pub use effects::{EffectSurfaceKind, WheelEffectInput};
+pub use env_cubemap::{
+    ENV_CUBE_FACE_DIRS, ENV_CUBE_MAX_MIP, ENV_CUBE_MIP_COUNT, ENV_CUBE_SIZE,
+    compute_env_face_view_proj,
+};
 pub use hud::{
     CarTurntableOverlay, DEFAULT_NGP_SHIFT_DELTA_RPM, HUD_SCALE_MAX, HUD_SCALE_MIN,
     HUD_SCALE_STEP, HudBannerDisplay, HudBannerKind, HudCustomization, HudDashMode, HudLampState,

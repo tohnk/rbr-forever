@@ -337,6 +337,10 @@ pub struct FrameRenderStats {
     pub shadow_instanced_draws: [usize; 3],
     /// Total draws submitted in the offscreen rearview-mirror RTT pass.
     pub mirror_draws_submitted: usize,
+    /// Dynamic car environment cubemap faces rendered this frame (`6` on prime, `1` steady, `0` skipped).
+    pub env_cube_faces_updated: usize,
+    /// Total draws submitted across active car environment cubemap face pass(es) this frame.
+    pub env_cube_draws_submitted: usize,
     /// Total `set_pipeline` calls across shadow, mirror, and main 3D passes.
     pub pipeline_switches: usize,
     /// Total `set_bind_group` calls across shadow, mirror, and main 3D passes.
