@@ -1,6 +1,6 @@
 # RSF RBR Reconstruction — Stage B Retail-Bug Backlog
 
-Updated: 2026-12-04  
+Updated: 2026-12-05  
 Active plan: [plan.md](plan.md) · Swarm workflow: [swarm-workflow.md](swarm-workflow.md) · Deferred-to-audit queue: [deferred-to-audit.md](deferred-to-audit.md) · Audit archive: [audit-archive.md](audit-archive.md)
 
 ---
@@ -19,7 +19,8 @@ Tracks **original-game bugs and non-gameplay glitches** observed in the shipped 
 
 | ID | Binary `(artifact_id, va)` | Observed Retail Glitch | Gameplay Impact | Proposed Stage B Fix |
 | --- | --- | --- | --- | --- |
-| *(none recorded yet)* | — | — | — | — |
+| `STAGE-B-S6-1` | `rbr_sse_non4gb:0x004ae3a0`, `rbr_sse_non4gb:0x004ae260` | `CCarDamageSpeech` enum-swap bug: `CCarSound::OnEngineFire` (`0x004ae3a0`) emits `id = 6` (`"sus_broke"`) instead of `"weve_got_fire"`, while `CCarSound::OnDamper` (`0x004ae260`) emits `id = 7` (`"weve_got_fire"`) instead of `"sus_broke"`. | None (cosmetic co-driver callout mismatch). | **Fixed in Phase 6 (`bb5e39e`):** `rbr-gameplay` / `rbr-audio` map `DamageSpeechKind::SuspensionBroke` → `sus_broke.ogg` and `DamageSpeechKind::EngineFire` → `weve_got_fire.ogg`. |
+| `STAGE-B-S6-2` | `rbr_sse_non4gb:0x004b7d10` | `CRallyIncidentSnd` clears/stops `CDXSpeech` and formats `"audio\\speech\\RallyIncident\\%s\\snd_chopper.wav"` into a stack buffer, then returns without ever calling `CDXSpeech::Enqueue`, leaving `snd_chopper.wav` silent in retail 1.02 SSE. | None (missing spectator-incident callout). | **Fixed in Phase 6 (`bb5e39e`):** `StageEvent::IncidentSpeech(SpectatorChopper)` purges stale pacenotes and plays localized `snd_chopper.wav` on spectator-zone hits (suppressed in Replay mode). |
 
 ---
 
