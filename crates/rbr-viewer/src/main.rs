@@ -10518,7 +10518,9 @@ impl ViewerApp {
                         .last_tv_frame
                         .filter(|tv| tv_active && tv.is_helicopter)
                         .map_or(0.0, |_| 1.0);
-                    audio.set_tv_camera_audio(tv_active, heli_lvl, false);
+                    // Retail `RBR!0x004d5891..0x004d58ac`: TV Replay Helicopter cam (mode 8) plays
+                    // head-relative `heli_r.wav` (`heli_cockpit = true`).
+                    audio.set_tv_camera_audio(tv_active, heli_lvl, heli_lvl > 0.0);
                     if let Some(tv) = rrig
                         .last_tv_frame
                         .filter(|_| !rrig.director_active && rrig.cam_mode == DriveCameraMode::TracksideTv)
@@ -11209,7 +11211,7 @@ impl ViewerApp {
                 let heli_lvl = active_tv_frame
                     .filter(|tv| tv_active && tv.is_helicopter)
                     .map_or(0.0, |_| 1.0);
-                audio.set_tv_camera_audio(tv_active, heli_lvl, false);
+                audio.set_tv_camera_audio(tv_active, heli_lvl, heli_lvl > 0.0);
                 if let Some(tv) = active_tv_frame {
                     let switched = rig.last_tv_cam_id != Some(tv.active_cam_id);
                     let had_prev = rig.last_tv_cam_id.is_some();

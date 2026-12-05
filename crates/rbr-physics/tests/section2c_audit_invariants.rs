@@ -884,8 +884,9 @@ fn t2_btb_ksh_classification_3d_scale_tilt_and_classic_breakable_specs() {
     assert_eq!(s_cls.breakable_prop_spec_count(), 0);
     let _ = fs::remove_dir_all(&dir_cls);
 
-    // 3. Shipped classic stage (`track-41_M`, Loch Ard) loads real per-instance `.trk`/`.fnc`
-    //    breakable prop specs AND bounds-only `.trk` damping volumes.
+    // 3. Shipped classic stage (`track-41_M`, Cote d'Arbroz) loads real per-instance `.trk`
+    //    breakable prop specs AND bounds-only `.trk` damping volumes, while `.fnc` cloth tape
+    //    remains a retail `CDummyObject` sensor (`RBR!0x00600b17` -> 0 solid wall props).
     let maps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
     let track41 = maps.join("track-41_M");
     if track41.with_extension("col").is_file() {
@@ -893,13 +894,33 @@ fn t2_btb_ksh_classification_3d_scale_tilt_and_classic_breakable_specs() {
             StageCollision::load_stage(&track41, "dry", "new", SurfaceDatabase::default()).unwrap();
         assert!(
             loaded.breakable_prop_spec_count() >= 457,
-            "classic track-41_M must populate per-instance breakable prop specs, got {}",
+            "classic track-41_M must populate per-instance .trk breakable prop specs, got {}",
             loaded.breakable_prop_spec_count()
         );
         assert!(
             loaded.damping_volume_count() > 0,
             "classic track-41_M must populate bounds-only .trk damping volumes"
         );
+        // Verify `.fnc` tape spans do not create solid wooden wall collision panels (`0 N·s` impulse).
+        if let Ok(fnc_raw) = fs::read(track41.with_extension("fnc"))
+            && let Ok(fnc) = rbr_formats::fnc::FncFile::parse(&fnc_raw)
+            && let Some(chain) = fnc.fences.first()
+            && chain.posts.len() >= 2
+        {
+            let p0 = rbr_physics::render_to_phys(Vec3::from(chain.posts[0].position));
+            let p1 = rbr_physics::render_to_phys(Vec3::from(chain.posts[1].position));
+            let mid = (p0 + p1) * 0.5 + Vec3::Z * 0.96;
+            let span = (p1 - p0).truncate().normalize_or(Vec2::X);
+            let perp = Vec3::new(-span.y, span.x, 0.0) * 0.35;
+            if let Some(hit) =
+                loaded.raycast_chassis_segment(mid - perp, mid + perp, &BTreeSet::new())
+            {
+                assert!(
+                    !matches!(hit.object_kind, CollisionObjectKind::BreakableProp { mass_kg, .. } if (mass_kg - 35.0).abs() < 1e-3),
+                    "retail .fnc tape span must not register as a 35 kg solid breakable wall"
+                );
+            }
+        }
     }
 }
 
