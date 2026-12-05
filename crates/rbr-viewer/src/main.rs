@@ -22,6 +22,7 @@
 //!              [--width 1280] [--height 720] [--screenshot out/renders/shot.png]
 
 mod app_config;
+mod ffb;
 mod folder_picker;
 mod input;
 mod menu;
@@ -61,8 +62,8 @@ use rbr_formats::setup::CarSetupDoc;
 use rbr_formats::sim_rig::RbrControlsCarInfo;
 use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
 use rbr_gameplay::{
-    BannerKind, CALL_FOR_HELP_MAX_SPEED_MPS, DIRECTOR_FOCUS_MAX_M, DIRECTOR_FOCUS_MIN_M,
-    DIRECTOR_FOV_DEFAULT_DEG, DIRECTOR_FOV_MAX_DEG, DIRECTOR_FOV_MIN_DEG, DIRECTOR_MERGE_EPS_S,
+    BannerKind, DIRECTOR_FOCUS_MAX_M, DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOV_DEFAULT_DEG,
+    DIRECTOR_FOV_MAX_DEG, DIRECTOR_FOV_MIN_DEG, DIRECTOR_MERGE_EPS_S,
     DIRECTOR_ROLL_MAX_DEG, DIRECTOR_SELECT_TOL_S, DeterministicReplayConfig, DirectorKeyframe,
     DirectorTargetMode, DrivelineProjection, DrivelineTrack, FidelityMode, IncidentSpeechKind,
     OutsideAssistanceRule, PaceNoteLink, PracticeCheckpoint, PracticeRewindBuffer, PracticeSector,
@@ -81,21 +82,23 @@ use rbr_physics::{
 use rbr_render::asset_cache::{FileStamp, canonicalize_key};
 use rbr_render::renderer::request_device;
 use rbr_render::{
-    AssetCache, Atmosphere, Camera, CameraPreset, CarLoadOptions, DEFAULT_MAX_CACHE_BYTES,
-    DepthOfFieldParams, DetachedPanelPose, DriverAnimInput, DynamicPropRenderItem,
-    EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudCustomization, HudDashMode, HudLampState,
-    HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon, HudPacenoteLink,
-    HudPacenoteModifiers, HudPracticeBadge, HudState, HudWarnings, LoadingOverlayState, MenuHit,
-    MenuTab, MenuTone, PaceNoteEditorHit, PaceNoteEditorOverlay, PaceNoteEditorRow,
-    PauseMenuOverlay, PostStageResultsOverlay, REPLAY_SPEED_STEPS, RenderError, Renderer,
-    RendererConfig, ReplayCameraPill, ReplayKeyframeMarker, ReplayResetMarker, ReplayTheaterHit,
-    ReplayTheaterLabels, ReplayTheaterOverlay, SceneData, SetupCheckRow, SetupCheckStatus,
-    SetupHit, SetupOverlayState, StageLoadOptions, StartClockDisplayState,
-    TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay, TelemetryGraphSample, TurntableCarKey,
-    TurntablePose, TyreKind, VehicleLightState, WheelEffectInput, WindscreenOverlayInput,
-    adapter_supports_hdr_msaa_4x, global_asset_cache, load_car_into_scene_with_cache,
-    load_stage_with_cache, menu_hit_test, pacenote_editor_hit_test, pause_menu_hit_test,
-    replay_theater_hit_test, replay_theater_scrub_fraction, save_png, setup_hit_test,
+    AssetCache, Atmosphere, Camera, CameraPreset, CarLightDamageState, CarLoadOptions,
+    DEFAULT_MAX_CACHE_BYTES, DepthOfFieldParams, DetachedPanelPose, DriverAnimInput,
+    DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudCustomization,
+    HudDashMode, HudLampState, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
+    HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, HudPracticeBadge, HudState,
+    HudWarnings, LoadingOverlayState, MenuHit, MenuTab, MenuTone, PaceNoteEditorHit,
+    PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay, PostStageResultsOverlay,
+    REPLAY_SPEED_STEPS, RenderError, Renderer, RendererConfig, ReplayCameraPill,
+    ReplayKeyframeMarker, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
+    ReplayTheaterOverlay, SceneData, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
+    StageLoadOptions, StageWear, StartClockDisplayState, TELEMETRY_GRAPH_CAPACITY,
+    TelemetryGraphOverlay,
+    TelemetryGraphSample, TurntableCarKey, TurntablePose, TyreKind, VehicleLightState,
+    WheelEffectInput, WindscreenOverlayInput, adapter_supports_hdr_msaa_4x, global_asset_cache,
+    load_car_into_scene_with_cache, load_stage_with_cache, menu_hit_test,
+    pacenote_editor_hit_test, pause_menu_hit_test, replay_theater_hit_test,
+    replay_theater_scrub_fraction, save_png, setup_hit_test,
     spawn_stage_start_marshals_with_cache,
 };
 use winit::application::ApplicationHandler;
@@ -158,6 +161,7 @@ struct CliArgs {
     tyre: Option<TyreKind>,
     condition: String,
     condition_explicit: bool,
+    wear: StageWear,
     wet_water_override: Option<bool>,
     weather: Option<WeatherPresetKind>,
     night_dusk: f32,
@@ -200,6 +204,7 @@ impl CliArgs {
             tyre: None,
             condition: "dry".to_string(),
             condition_explicit: false,
+            wear: StageWear::Normal,
             wet_water_override: None,
             weather: None,
             night_dusk: 0.0,
@@ -284,6 +289,7 @@ where
     let mut tyre = None;
     let mut condition = "dry".to_string();
     let mut condition_explicit = false;
+    let mut wear = StageWear::Normal;
     let mut weather = None;
     let mut night_dusk = 0.0f32;
     let mut camera = CameraPreset::Start;
@@ -327,6 +333,19 @@ where
             "--condition" => {
                 condition = args.next().ok_or("--condition requires a value")?;
                 condition_explicit = true;
+            }
+            "--wear" => {
+                let v = args.next().ok_or("--wear requires a value")?;
+                wear = match v.to_ascii_lowercase().as_str() {
+                    "new" => StageWear::New,
+                    "normal" => StageWear::Normal,
+                    "worn" => StageWear::Worn,
+                    _ => {
+                        return Err(format!(
+                            "unknown --wear '{v}' (expected new|normal|worn)"
+                        ));
+                    }
+                };
             }
             "--weather" => {
                 let v = args.next().ok_or("--weather requires a value")?;
@@ -470,6 +489,7 @@ where
         tyre,
         condition,
         condition_explicit,
+        wear,
         wet_water_override: None,
         weather,
         night_dusk,
@@ -585,6 +605,60 @@ impl DeferredStageAudioSpec {
     }
 }
 
+/// Retail chase camera ring-buffer lag, downhill vertical lift, and stage collision pull-in
+/// state (`RBR!0x00488840`, `RR-7`).
+#[derive(Debug, Clone)]
+struct ChaseCameraState {
+    ring_pos: [Vec3; 64],
+    ring_fwd: [Vec3; 64],
+    ring_head: usize,
+    ring_len: usize,
+    downhill_lift_m: f32,
+    collision_frac: f32,
+}
+
+impl Default for ChaseCameraState {
+    fn default() -> Self {
+        Self {
+            ring_pos: [Vec3::ZERO; 64],
+            ring_fwd: [Vec3::NEG_Z; 64],
+            ring_head: 0,
+            ring_len: 0,
+            downhill_lift_m: 0.0,
+            collision_frac: 1.0,
+        }
+    }
+}
+
+impl ChaseCameraState {
+    fn reset(&mut self) {
+        self.ring_head = 0;
+        self.ring_len = 0;
+        self.downhill_lift_m = 0.0;
+        self.collision_frac = 1.0;
+    }
+
+    fn push_and_sample_lagged_fwd(&mut self, cog: Vec3, fwd_flat: Vec3) -> Vec3 {
+        if self.ring_len > 0 {
+            let last_idx = (self.ring_head + 63) % 64;
+            if !self.ring_pos[last_idx].is_finite()
+                || self.ring_pos[last_idx].distance_squared(cog) > 25.0 * 25.0
+            {
+                self.reset();
+            }
+        }
+        self.ring_pos[self.ring_head] = cog;
+        self.ring_fwd[self.ring_head] = fwd_flat;
+        self.ring_head = (self.ring_head + 1) % 64;
+        self.ring_len = (self.ring_len + 1).min(64);
+
+        let lag = 14usize.min(self.ring_len.saturating_sub(1));
+        let lag_idx = (self.ring_head + 64 - 1 - lag) % 64;
+        let lagged = self.ring_fwd[lag_idx];
+        (lagged * 0.55 + fwd_flat * 0.45).normalize_or(fwd_flat)
+    }
+}
+
 struct DrivingRig<A = Option<AudioEngine>> {
     stage_spec: String,
     car_sgc: String,
@@ -598,6 +672,10 @@ struct DrivingRig<A = Option<AudioEngine>> {
     record_out_path: Option<PathBuf>,
     ghost: Option<ReplayPlayer>,
     pb_submitted: bool,
+    /// `true` once the exact Finish-line pose has been stamped into `recorder` (including on entry
+    /// into `StagePhase::StopControl`, so coast-down to the marshal box never overwrites the final
+    /// PB replay/ghost frame with a +150–300 m post-Finish teleport; `RG2-3`).
+    finish_frame_recorded: bool,
     run_attempt_token: Option<u64>,
     driveline_phys: Vec<Vec3>,
     tv_cam: TracksideTvCameraController,
@@ -618,6 +696,7 @@ struct DrivingRig<A = Option<AudioEngine>> {
     cam_mode: DriveCameraMode,
     smooth_cam_eye: Vec3,
     smooth_cam_target: Vec3,
+    chase_cam: ChaseCameraState,
     weather_preset: TrackWeatherPreset,
     night_dusk: f32,
     headlights_auto_night: bool,
@@ -709,6 +788,7 @@ impl<A> DrivingRig<A> {
             record_out_path: self.record_out_path,
             ghost: self.ghost,
             pb_submitted: self.pb_submitted,
+            finish_frame_recorded: self.finish_frame_recorded,
             run_attempt_token: self.run_attempt_token,
             driveline_phys: self.driveline_phys,
             tv_cam: self.tv_cam,
@@ -729,6 +809,7 @@ impl<A> DrivingRig<A> {
             cam_mode: self.cam_mode,
             smooth_cam_eye: self.smooth_cam_eye,
             smooth_cam_target: self.smooth_cam_target,
+            chase_cam: self.chase_cam,
             weather_preset: self.weather_preset,
             night_dusk: self.night_dusk,
             headlights_auto_night: self.headlights_auto_night,
@@ -788,6 +869,7 @@ struct ReplayRig<A = Option<AudioEngine>> {
     redline_rpm: f32,
     upshift_rpm: [f32; 8],
     max_gear_idx: usize,
+    has_turbo: bool,
     director_active: bool,
     director_track: ReplayDirectorTrack,
     director_pose_edited: bool,
@@ -843,6 +925,7 @@ impl<A> ReplayRig<A> {
             redline_rpm: self.redline_rpm,
             upshift_rpm: self.upshift_rpm,
             max_gear_idx: self.max_gear_idx,
+            has_turbo: self.has_turbo,
             director_active: self.director_active,
             director_track: self.director_track,
             director_pose_edited: self.director_pose_edited,
@@ -1586,6 +1669,7 @@ fn build_driving_rig_prepared(
             record_out_path: cli.record_replay.clone(),
             ghost,
             pb_submitted: false,
+            finish_frame_recorded: false,
             run_attempt_token: None,
             driveline_phys,
             tv_cam,
@@ -1614,6 +1698,7 @@ fn build_driving_rig_prepared(
             },
             smooth_cam_eye: eye,
             smooth_cam_target: target,
+            chase_cam: ChaseCameraState::default(),
             weather_preset: TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0),
             night_dusk: cli.night_dusk,
             headlights_auto_night: false,
@@ -1843,6 +1928,7 @@ fn sanitize_cli_for_menu_launch(base: &CliArgs) -> CliArgs {
     next.tyre = None;
     next.condition = "dry".to_string();
     next.condition_explicit = false;
+    next.wear = StageWear::Normal;
     next.wet_water_override = None;
     next.weather = None;
     next.night_dusk = 0.0;
@@ -2270,6 +2356,7 @@ fn build_replay_scene_from_recording_prepared(
 
     let mut stage_opts = StageLoadOptions::new(&rec.header.stage_spec);
     stage_opts.condition = stage_condition.to_string();
+    stage_opts.wear = cli.wear;
     let mut scene = load_stage_with_cache(
         &cli.game_root,
         &stage_opts,
@@ -2399,7 +2486,7 @@ fn build_replay_scene_from_recording_prepared(
     let digidash_layout = Arc::new(load_digidash_layout(&cli.game_root, 1280));
     let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, 1280));
     let timeline = analyze_replay_timeline(&rec, &driveline, Some(&sess_for_dl.markers));
-    let (replay_redline_rpm, replay_upshift_rpm, replay_max_gear_idx) = {
+    let (replay_redline_rpm, replay_upshift_rpm, replay_max_gear_idx, replay_has_turbo) = {
         let vfs_opt = match vfs_cache {
             Some(vc) => vc.get_or_open(&cli.game_root).ok().map(|(v, _)| v),
             None => RbrVfs::open_game_root(&cli.game_root).ok().map(Arc::new),
@@ -2419,8 +2506,9 @@ fn build_replay_scene_from_recording_prepared(
                 cfg.engine.rpm_limit.max(3000.0),
                 cfg.engine.upshift_rpm,
                 cfg.drive.gear_ratios.len().saturating_sub(1).max(2),
+                cfg.engine.is_turbo,
             ),
-            None => (7800.0, [0.0; 8], 7),
+            None => (7800.0, [0.0; 8], 7, false),
         }
     };
 
@@ -2459,6 +2547,7 @@ fn build_replay_scene_from_recording_prepared(
             redline_rpm: replay_redline_rpm,
             upshift_rpm: replay_upshift_rpm,
             max_gear_idx: replay_max_gear_idx,
+            has_turbo: replay_has_turbo,
             director_active: false,
             director_track,
             director_pose_edited: false,
@@ -2723,15 +2812,7 @@ fn build_hud_state_localized(
         .filter(|&r| r > 2000.0);
     let countdown_overlay = match sess.phase {
         StagePhase::Countdown { remaining_s } if remaining_s <= 5.0 => {
-            // `stage_loop` fires `CountdownBeep(3)` starting at `DEFAULT_COUNTDOWN_S = 3.2 s`
-            // (`rem.ceil().clamp(1.0, 3.0)`), so clamp the `3.0..=3.25 s` lead-in to `3.0`
-            // while leaving explicit 4..5 s countdowns untouched.
-            let display_rem = if remaining_s > 3.0 && remaining_s <= 3.25 {
-                3.0
-            } else {
-                remaining_s
-            };
-            Some(display_rem)
+            Some(remaining_s)
         }
         StagePhase::Running
             if !sess.false_start
@@ -2786,7 +2867,9 @@ fn build_hud_state_localized(
         replay_theater: None,
         pacenote_editor: None,
         fidelity_mode: match &sess.phase {
-            StagePhase::Finished(res) => res.fidelity_mode,
+            StagePhase::Finished(res) | StagePhase::StopControl { result: res, .. } => {
+                res.fidelity_mode
+            }
             _ => sess.effective_fidelity_mode(),
         },
         practice_badge: HudPracticeBadge {
@@ -3275,6 +3358,8 @@ fn sync_renderer_to_sim_localized(
     let steer = std::array::from_fn(|i| st.wheels[i].steer_angle);
     let spin = std::array::from_fn(|i| st.wheels[i].spin_angle);
     let jounce = std::array::from_fn(|i| st.wheels[i].visual_jounce_z);
+    let camber = std::array::from_fn(|i| st.wheels[i].camber_angle);
+    renderer.set_vehicle_wheel_camber(camber);
     renderer.set_vehicle_pose(body, steer, spin, jounce);
     renderer.set_steering_wheel_angle(st.steer_wheel_angle_rad);
     renderer.set_wiper_angle(st.wiper_angle_rad);
@@ -3284,14 +3369,33 @@ fn sync_renderer_to_sim_localized(
         headlights: st.headlights_on,
     });
     renderer.set_headlight_damage(st.damage.headlight_damage[0], st.damage.headlight_damage[1]);
+    let rear_l_dmg = st.damage.deform_zones[2].max(st.damage.deform_zones[4]);
+    let rear_r_dmg = st.damage.deform_zones[2].max(st.damage.deform_zones[3]);
+    let front_dmg = st.damage.headlight_damage[0].min(st.damage.headlight_damage[1]);
+    renderer.set_car_light_damage(CarLightDamageState {
+        headlight_works: [
+            st.damage.headlight_damage[0] < 0.99,
+            st.damage.headlight_damage[1] < 0.99,
+        ],
+        headlight_glass_intact: [
+            st.damage.headlight_damage[0] < 0.55,
+            st.damage.headlight_damage[1] < 0.55,
+        ],
+        taillight_works: [rear_l_dmg < 0.85, rear_r_dmg < 0.85],
+        taillight_glass_intact: [rear_l_dmg < 0.55, rear_r_dmg < 0.55],
+        reverse_works: [rear_l_dmg < 0.90, rear_r_dmg < 0.90],
+        extralight_intact: front_dmg < 0.80,
+    });
     renderer.set_night_dusk(rig.night_dusk);
 
-    // Split active 6-DOF tumbling bodies into detached car panels (slots 12..=18) vs breakable props.
+    // Split active 6-DOF tumbling bodies into detached car panels (slots 12..=18), authored-mesh
+    // stage props (`RR-10`), and fallback oriented boxes.
     let mut detached_panels = std::array::from_fn(|pi| DetachedPanelPose {
         detached: st.damage.panel_detached[pi],
         world_matrix: None,
     });
     let mut prop_items = Vec::new();
+    let mut prop_deltas = Vec::new();
     for dp in &rig.sim.dynamic_props {
         match dp.kind {
             DynamicPropKind::DetachedCarPanel(panel) => {
@@ -3299,17 +3403,28 @@ fn sync_renderer_to_sim_localized(
                 detached_panels[panel.index()].world_matrix = Some(dp.render_model_matrix());
             }
             DynamicPropKind::FencePost | DynamicPropKind::BreakableProp => {
-                prop_items.push(DynamicPropRenderItem {
-                    model_matrix: dp.render_model_matrix(),
-                    // Swap Y/Z half-extents to match LH Y-up render axes.
-                    half_extents: Vec3::new(dp.half_extents.x, dp.half_extents.z, dp.half_extents.y),
-                    color_rgb: dp.color_rgb,
-                });
+                if let Some(pid) = dp.source_prop_id
+                    && renderer.has_authored_prop_id(pid)
+                {
+                    prop_deltas.push((pid, dp.render_delta_matrix()));
+                } else {
+                    prop_items.push(DynamicPropRenderItem {
+                        model_matrix: dp.render_model_matrix(),
+                        // Swap Y/Z half-extents to match LH Y-up render axes.
+                        half_extents: Vec3::new(
+                            dp.half_extents.x,
+                            dp.half_extents.z,
+                            dp.half_extents.y,
+                        ),
+                        color_rgb: dp.color_rgb,
+                    });
+                }
             }
         }
     }
     renderer.set_detached_panels(detached_panels);
     renderer.set_knocked_props(rig.sim.knocked_props());
+    renderer.set_knocked_prop_deltas(&prop_deltas);
     renderer.update_dynamic_props(&prop_items);
     renderer.update_car_deformation(&st.damage.deform_zones, st.damage.deform_revision);
     let mud_rgb_srgb = match rig.sim.config.surface {
@@ -3325,11 +3440,15 @@ fn sync_renderer_to_sim_localized(
     ];
     renderer.set_car_wear(st.car_mud_amount, mud_rgb_srgb, window_cracks);
 
-    // Sync interior crew visibility, retail `i_*` cockpit switching, LM_Driver.ini animation,
-    // rearview mirror RTT, and 3D START_CLOCK.
+    // Sync interior crew visibility, retail `i_*` cockpit switching (`Cockpit` & `Backseat`; `RR-7`),
+    // LM_Driver.ini animation, rearview mirror RTT, and 3D START_CLOCK.
     let in_cockpit = rig.cam_mode == DriveCameraMode::Cockpit;
+    let interior_shell = matches!(
+        rig.cam_mode,
+        DriveCameraMode::Cockpit | DriveCameraMode::Backseat
+    );
     renderer.set_hide_driver_in_cockpit(in_cockpit);
-    renderer.set_cockpit_interior_mode(in_cockpit);
+    renderer.set_cockpit_interior_mode(interior_shell);
     let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let (mirror_rtt, mirror_virtual) =
         resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled && hud_show_mirror);
@@ -3338,7 +3457,7 @@ fn sync_renderer_to_sim_localized(
         StagePhase::Countdown { remaining_s } => {
             StartClockDisplayState::from_seconds(remaining_s, false)
         }
-        StagePhase::Running | StagePhase::Finished(_) => {
+        StagePhase::Running | StagePhase::StopControl { .. } | StagePhase::Finished(_) => {
             StartClockDisplayState::from_seconds(rig.session.race_time_s, true)
         }
     };
@@ -3348,11 +3467,19 @@ fn sync_renderer_to_sim_localized(
         gear_shift_timer_s: rig.gear_shift_timer_s,
         handbrake_01: rig.last_inputs.handbrake,
     });
+    renderer.evaluate_stage_animation_triggers(
+        rig.session.projection.distance_m,
+        st.linear_vel_phys.length(),
+        st.sim_time_s as f32,
+    );
     renderer.update_animated_characters(st.sim_time_s as f32);
 
     // Update ghost car pose synchronized to stage race clock.
     if let Some(ghost) = &rig.ghost
-        && matches!(rig.session.phase, StagePhase::Running | StagePhase::Finished(_))
+        && matches!(
+            rig.session.phase,
+            StagePhase::Running | StagePhase::StopControl { .. } | StagePhase::Finished(_)
+        )
         && let Some(gp) = ghost.sample_at(rig.session.race_time_s)
     {
         renderer.set_ghost_pose(
@@ -3440,8 +3567,13 @@ fn sync_renderer_to_replay_pose_localized(
         },
     );
     let in_cockpit = !rrig.director_active && rrig.cam_mode == DriveCameraMode::Cockpit;
+    let interior_shell = !rrig.director_active
+        && matches!(
+            rrig.cam_mode,
+            DriveCameraMode::Cockpit | DriveCameraMode::Backseat
+        );
     renderer.set_hide_driver_in_cockpit(in_cockpit);
-    renderer.set_cockpit_interior_mode(in_cockpit);
+    renderer.set_cockpit_interior_mode(interior_shell);
     let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let effective_mirror_cam = if rrig.director_active {
         DriveCameraMode::FreeFly
@@ -3499,7 +3631,7 @@ fn transform_car_cam_def(
     let target = body_mat.transform_point3(local_target);
     let world_up = body_mat.transform_vector3(local_up).normalize_or(Vec3::Y);
     let cam = Camera::look_at_with_up(eye, target, world_up, def.widescreen_fov_x_deg(aspect))
-        .with_near_plane(def.near);
+        .with_near_plane(def.effective_near());
     (eye, target, cam)
 }
 
@@ -3636,6 +3768,128 @@ fn compute_chase_camera_from_pose(
             Camera::look_at(*prev_eye, *prev_target, 62.0)
         }
     }
+}
+
+/// Probes stage collision geometry along `anchor_render -> eye_render` (`RBR!0x00488840`, `RR-7`)
+/// and returns a safe pull-in fraction in `0.22..=1.0` keeping the chase eye `>= 0.35 m` clear of
+/// banks, walls, and roadside trees.
+fn probe_chase_collision_fraction(
+    stage: &StageCollision,
+    anchor_render: Vec3,
+    eye_render: Vec3,
+) -> Option<f32> {
+    let seg_len = anchor_render.distance(eye_render);
+    if !seg_len.is_finite() || seg_len < 0.5 {
+        return None;
+    }
+    let hit = stage.raycast_segment(render_to_phys(anchor_render), render_to_phys(eye_render))?;
+    let hit_dist = (hit.t * seg_len).clamp(0.0, seg_len);
+    Some(((hit_dist - 0.35) / seg_len).clamp(0.22, 1.0))
+}
+
+/// Retail-faithful chase/onboard camera evaluator incorporating 64-frame heading lag, downhill
+/// vertical lift, stage collision raycast pull-in, and countdown start-orbit (`RBR!0x00488840`, `RR-7`).
+#[allow(clippy::too_many_arguments)]
+fn compute_chase_camera_with_stage(
+    sim: &VehicleSim,
+    stage: &StageCollision,
+    chase_state: &mut ChaseCameraState,
+    countdown_remaining_s: Option<f32>,
+    car_ini: Option<&CarIniData>,
+    ground_offset_y: f32,
+    aspect: f32,
+    mode: DriveCameraMode,
+    prev_eye: &mut Vec3,
+    prev_target: &mut Vec3,
+    dt: f32,
+) -> Camera {
+    if mode != DriveCameraMode::Chase {
+        return compute_chase_camera(
+            sim,
+            car_ini,
+            ground_offset_y,
+            aspect,
+            mode,
+            prev_eye,
+            prev_target,
+            dt,
+        );
+    }
+    let cog = sim.state.render_cog_pos();
+    let fwd = sim.state.render_forward();
+    let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::Z);
+    let (back_dist, up_h, tgt_fwd, tgt_h, fov_x) = if let Some(ext) = car_ini.and_then(|c| c.external)
+    {
+        (
+            (ext.pos[2] + 3.5).clamp(5.6, 8.2),
+            ((ext.pos[1] + ground_offset_y) * 0.82).clamp(1.85, 2.55),
+            (-ext.target[2] + 3.2).clamp(4.0, 7.5),
+            (ext.target[1] + ground_offset_y * 0.6).clamp(0.70, 1.15),
+            ext.widescreen_fov_x_deg(aspect).clamp(62.0, 78.0),
+        )
+    } else {
+        (6.4, 2.15, 4.8, 0.85, 68.0)
+    };
+
+    // Start-orbit mode (`RBR!0x00488840` mode 10) sweeps smoothly from front-3/4 to rear during countdown.
+    let (desired_eye, desired_target) = if let Some(rem_s) = countdown_remaining_s
+        && rem_s.is_finite()
+        && rem_s > 0.05
+    {
+        chase_state.reset();
+        let frac = (rem_s / 5.0).clamp(0.0, 1.0);
+        let orbit_rad = frac * 1.15;
+        let orbit_dir = Mat4::from_rotation_y(orbit_rad)
+            .transform_vector3(-fwd_flat)
+            .normalize_or(-fwd_flat);
+        (
+            cog + orbit_dir * back_dist + Vec3::Y * (up_h + 0.25 * frac),
+            cog + fwd_flat * (tgt_fwd * (1.0 - frac)) + Vec3::Y * tgt_h,
+        )
+    } else {
+        let lagged_fwd = chase_state.push_and_sample_lagged_fwd(cog, fwd_flat);
+        // Downhill vertical lift: when pitching nose-down (`fwd.y < -0.05`), raise chase eye
+        // so the road ahead stays visible over the roof (`RBR!0x00488840`).
+        let target_lift = if fwd.y < -0.05 {
+            ((-fwd.y - 0.05) * 4.2).clamp(0.0, 1.45)
+        } else {
+            0.0
+        };
+        let lift_alpha = if dt > 1e-6 {
+            1.0 - (-5.0 * dt).exp()
+        } else {
+            1.0
+        };
+        chase_state.downhill_lift_m += (target_lift - chase_state.downhill_lift_m) * lift_alpha;
+        (
+            cog - lagged_fwd * back_dist + Vec3::Y * (up_h + chase_state.downhill_lift_m),
+            cog + lagged_fwd * tgt_fwd + Vec3::Y * tgt_h,
+        )
+    };
+
+    let snap = !prev_eye.is_finite()
+        || !prev_target.is_finite()
+        || prev_eye.distance_squared(desired_eye) > 25.0 * 25.0
+        || dt <= 1e-6;
+    if snap {
+        *prev_eye = desired_eye;
+        *prev_target = desired_target;
+        chase_state.collision_frac = 1.0;
+    } else {
+        let alpha = 1.0 - (-8.0 * dt).exp();
+        *prev_eye = prev_eye.lerp(desired_eye, alpha);
+        *prev_target = prev_target.lerp(desired_target, alpha);
+    }
+
+    // Stage collision probe: instant pull-in when obstructed, gentle recovery once clear.
+    let anchor = cog + Vec3::Y * 0.95;
+    if let Some(safe_frac) = probe_chase_collision_fraction(stage, anchor, *prev_eye) {
+        chase_state.collision_frac = chase_state.collision_frac.min(safe_frac);
+    } else if dt > 1e-6 {
+        chase_state.collision_frac = (chase_state.collision_frac + 1.8 * dt).min(1.0);
+    }
+    let final_eye = anchor.lerp(*prev_eye, chase_state.collision_frac);
+    Camera::look_at(final_eye, *prev_target, fov_x)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3872,6 +4126,7 @@ fn build_scene_and_rig_prepared(
     let mut scene = if let Some(stem) = &cli.stage {
         let mut opts = StageLoadOptions::new(stem);
         opts.condition.clone_from(&cli.condition);
+        opts.wear = cli.wear;
         load_stage_with_cache(
             &cli.game_root,
             &opts,
@@ -4087,7 +4342,7 @@ fn finalize_drive_test_rpl(
     }
     rpl.damage_snapshot = Some(rig.sim.stage_start_damage().to_rpl_damage_snapshot());
     let finish_s = match &rig.session.phase {
-        StagePhase::Finished(res) => res.raw_time_s,
+        StagePhase::Finished(res) | StagePhase::StopControl { result: res, .. } => res.raw_time_s,
         _ => rig.session.race_time_s,
     };
     rpl.replay_info[0] = rig.session.split1_s.unwrap_or(0.0);
@@ -4109,6 +4364,23 @@ fn save_explicit_interactive_replay(explicit: &Path, rec: &ReplayRecording) -> R
     }
     rec.save_to_file(explicit)
         .map_err(|e| format!("failed to save replay '{}': {e}", explicit.display()))
+}
+
+/// Captures the final Finish-line pose once when entering `StagePhase::StopControl` or
+/// `StagePhase::Finished` (`RG2-3`), preventing post-StopControl coast-down from overwriting the
+/// Finish-timestamp frame in PB `.rbrrpl` / `.gho` recordings.
+fn record_finish_frame_if_needed(rig: &mut DrivingRig, inputs: &CarInputs) -> bool {
+    if !rig.finish_frame_recorded
+        && let StagePhase::StopControl { result: res, .. } | StagePhase::Finished(res) =
+            &rig.session.phase
+    {
+        rig.finish_frame_recorded = true;
+        rig.recorder
+            .record_final_step(res.raw_time_s, &rig.sim.state, inputs);
+        true
+    } else {
+        false
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -4340,6 +4612,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             !cli.no_countdown,
             cli.open_menu,
         );
+        menu.set_wear(cli.wear);
         if let Some(tab) = cli.menu_tab {
             menu.active_tab = tab;
         }
@@ -4370,6 +4643,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         !cli.no_countdown,
         cli.open_menu,
     );
+    menu.set_wear(cli.wear);
     if let Some(tab) = cli.menu_tab {
         menu.active_tab = tab;
     }
@@ -4518,11 +4792,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         dt_session,
                     );
                 } else if !drive_test_recorded_finish
-                    && let StagePhase::Finished(res) = &rig.session.phase
+                    && record_finish_frame_if_needed(rig, &inp)
                 {
                     drive_test_recorded_finish = true;
-                    rig.recorder
-                        .record_final_step(res.raw_time_s, &rig.sim.state, &inp);
                 }
                 for ev in &events {
                     if let StageEvent::PaceNoteAudio { label, clips } = ev {
@@ -4537,7 +4809,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         wheel_surfs,
                         false,
                         4.5,
-                        165.0,
+                        15.0,
                         0.0,
                     );
                     audio.handle_stage_events(&events);
@@ -4599,7 +4871,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 let (final_raw_s, final_penalties_s) = match &rig.session.phase {
-                    StagePhase::Finished(res) => (res.raw_time_s, res.penalties_s),
+                    StagePhase::Finished(res) | StagePhase::StopControl { result: res, .. } => {
+                        (res.raw_time_s, res.penalties_s)
+                    }
                     _ => (rig.session.race_time_s, rig.session.penalties_s),
                 };
                 let rec = rig.recorder.finish(final_raw_s, final_penalties_s);
@@ -5637,8 +5911,28 @@ fn outside_assistance_rule_for_menu(menu: &LauncherMenu) -> OutsideAssistanceRul
     }
 }
 
+/// Configures Championship progressive false-start state (`RG-8`) and retail StopControl enablement
+/// (`RG-13`: enabled on interactive non-School rally runs with an authored `.dls` stop sphere).
+fn configure_session_rules_for_menu(session: &mut StageSession, menu: &LauncherMenu) {
+    session.set_outside_assistance_rule(outside_assistance_rule_for_menu(menu));
+    let (is_champ, prior_fs) = if menu.active_run_mode == ActiveRunMode::RallyCampaign {
+        (
+            true,
+            menu.active_campaign
+                .as_ref()
+                .map_or(0, |c| c.player_false_starts),
+        )
+    } else {
+        (false, 0)
+    };
+    session.set_championship_false_starts(is_champ, prior_fs);
+    let stop_ctrl = !matches!(menu.active_run_mode, ActiveRunMode::RallySchool { .. });
+    session.set_stop_control_enabled(stop_ctrl);
+}
+
 /// Updates the active Rally School exercise tracker on a `Running` physics tick (passing the 3D
-/// car-to-spline offset for retail `B1`/`A5` `< 2.0 m` L-infinity yard stops) and immediately
+/// car-to-spline offset for retail `B1`/`A5` `< 2.0 m` L-infinity yard stops, plus vehicle damage
+/// severity `RBR!0x00498240` and obstacle/cone hit latch `RBR!0x004991c0`) and immediately
 /// completes `session` when an authored type-4 stop gate accepts the stop (`RBR!0x00498e10` ->
 /// `0x00499110`).
 #[allow(clippy::too_many_arguments)]
@@ -5648,6 +5942,8 @@ fn step_school_tracker_and_maybe_finish(
     car_pos_phys: Vec3,
     speed_kmh: f32,
     yaw_rate_rad_s: f32,
+    damage: &rbr_physics::VehicleDamageState,
+    soft_brake_wall_hit: bool,
     inputs: &CarInputs,
     dt: f32,
     events: &mut Vec<StageEvent>,
@@ -5655,6 +5951,7 @@ fn step_school_tracker_and_maybe_finish(
     let Some(tracker) = tracker else {
         return false;
     };
+    tracker.record_vehicle_damage_and_obstacle(damage, soft_brake_wall_hit);
     let spline_offset = (car_pos_phys - session.projection.nearest_point).to_array();
     tracker.update_with_pose_inputs(
         speed_kmh,
@@ -8341,8 +8638,7 @@ impl ViewerApp {
                     self.stage_results_dismissed = false;
                     if let Some(r) = new_rig.as_mut() {
                         r.run_attempt_token = committed_token;
-                        r.session
-                            .set_outside_assistance_rule(outside_assistance_rule_for_menu(&self.menu));
+                        configure_session_rules_for_menu(&mut r.session, &self.menu);
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
                         r.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                     }
@@ -8658,7 +8954,7 @@ impl ViewerApp {
                     return false;
                 }
                 let sanitized_cli = sanitize_cli_for_menu_launch(&self.cli);
-                let next_cli = apply_launch_drive_to_cli(
+                let mut next_cli = apply_launch_drive_to_cli(
                     &sanitized_cli,
                     stage_spec.clone(),
                     car_sgc.clone(),
@@ -8667,6 +8963,7 @@ impl ViewerApp {
                     countdown,
                     ghost_replay,
                 );
+                next_cli.wear = self.menu.current_wear();
                 let voice_pack = self.menu.active_voice_pack_id();
                 let pn_style = self.menu.active_pacenote_style();
                 let pn_lead = self.menu.pacenote_lead_s;
@@ -8794,8 +9091,7 @@ impl ViewerApp {
                     if let Some(rig) = new_rig.as_mut() {
                         rig.launching_profile_name = self.menu.active_profile_name().to_string();
                         rig.run_attempt_token = committed_token;
-                        rig.session
-                            .set_outside_assistance_rule(outside_assistance_rule_for_menu(&self.menu));
+                        configure_session_rules_for_menu(&mut rig.session, &self.menu);
                         rig.session.set_fidelity_mode(self.menu.fidelity_mode);
                         rig.sim.ffb_settings = self.menu.ffb_settings;
                         if let Some(setup_ov) = setup_override {
@@ -9020,6 +9316,7 @@ impl ViewerApp {
                     return false;
                 }
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
+                rcli.wear = self.menu.current_wear();
                 let resolved_cond = resolve_rpl_condition(&rcli, &rpl).to_string();
                 if self.async_loading {
                     let stage_spec_hint = if rpl.stage_id > 0 {
@@ -9359,14 +9656,23 @@ impl ViewerApp {
                     audio.handle_stage_events(&[ev]);
                 }
             }
-        } else if matches!(rig.session.phase, StagePhase::Running) {
-            let speed_mps = rig.sim.state.linear_vel_phys.length();
-            if !speed_mps.is_finite() || speed_mps > CALL_FOR_HELP_MAX_SPEED_MPS {
-                rig.session.show_notice(
-                    "CALL FOR HELP",
-                    "STOP VEHICLE (<5 KM/H) TO RECOVER",
-                    BannerKind::Warning,
-                );
+        } else if let Err(reason) = rig.session.can_call_for_help(rig.sim.state.linear_vel_phys) {
+            let subtitle = match reason {
+                rbr_gameplay::CallForHelpRejectReason::TooEarly => Some("WAIT 2S AFTER STAGE START"),
+                rbr_gameplay::CallForHelpRejectReason::CooldownActive => {
+                    Some("RECOVERY COOLDOWN ACTIVE (8.5S)")
+                }
+                rbr_gameplay::CallForHelpRejectReason::RetireArmed => {
+                    Some("RESCUE DISPATCHED — CANNOT RECOVER")
+                }
+                rbr_gameplay::CallForHelpRejectReason::MovingTooFast => {
+                    Some("STOP VEHICLE (<5 KM/H) TO RECOVER")
+                }
+                rbr_gameplay::CallForHelpRejectReason::NotRunning => None,
+            };
+            if let Some(sub) = subtitle {
+                rig.session
+                    .show_notice("CALL FOR HELP", sub, BannerKind::Warning);
             }
         }
     }
@@ -9393,6 +9699,7 @@ impl ViewerApp {
                 rec.reset_for_new_run();
             }
             rig.pb_submitted = false;
+            rig.finish_frame_recorded = false;
             rig.prev_gear_idx = rig.sim.state.gear_idx;
             rig.gear_shift_timer_s = 0.0;
             rig.smooth_cam_eye = Vec3::NAN;
@@ -9589,6 +9896,7 @@ impl ViewerApp {
                 format!("{} (PRACTICE - NO PB)", cp.label),
             );
             rig.pb_submitted = false;
+            rig.finish_frame_recorded = false;
             rig.recorder.truncate_to_time(rig.session.race_time_s);
             rig.practice_rewind.clear();
             rig.practice_rewind.push_immediate(cp.snapshot.clone());
@@ -9627,7 +9935,11 @@ impl ViewerApp {
             if rig.cam_mode == DriveCameraMode::FreeFly {
                 return false;
             }
-            if matches!(rig.session.phase, StagePhase::Finished(ref res) if !res.practice_tainted) {
+            if matches!(
+                rig.session.phase,
+                StagePhase::Finished(ref res) | StagePhase::StopControl { result: ref res, .. }
+                    if !res.practice_tainted
+            ) {
                 return false;
             }
             let start_pose = rig.sim.spawn_pose_phys();
@@ -9646,6 +9958,7 @@ impl ViewerApp {
             let (pos, fwd, _dist_m) = jumped_pose;
             rig.sim.reset_to_pose(&rig.stage_collision, pos, fwd, true);
             rig.pb_submitted = false;
+            rig.finish_frame_recorded = false;
             rig.recorder.reset();
             if sector == PracticeSector::Start {
                 rig.recorder.mark_reset_to_start();
@@ -9943,9 +10256,36 @@ impl ViewerApp {
                 } else if rrig.cam_mode == DriveCameraMode::TracksideTv {
                     let tv = rrig.tv_cam.evaluate(proj.distance_m, car_pos_phys, Vec3::ZERO, dt);
                     rrig.last_tv_frame = Some(tv);
-                    rrig.smooth_cam_eye = tv.eye_render;
-                    rrig.smooth_cam_target = tv.target_render;
-                    self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg);
+                    let tv_cut_mode = match tv.mode {
+                        rbr_formats::dls::DlsTvCameraMode::CutToOnboardMode4 => {
+                            Some(DriveCameraMode::Bumper)
+                        }
+                        rbr_formats::dls::DlsTvCameraMode::CutToChaseMode1 => {
+                            Some(DriveCameraMode::Chase)
+                        }
+                        _ => None,
+                    };
+                    if let Some(override_mode) = tv_cut_mode {
+                        let aspect = self.width as f32 / self.height.max(1) as f32;
+                        self.camera = compute_chase_camera_from_pose(
+                            pose.body_render_mat,
+                            pose.render_cog_pos,
+                            pose.render_forward,
+                            self.scene.car_ini.as_ref(),
+                            self.scene.car_ground_offset_y,
+                            aspect,
+                            override_mode,
+                            &mut rrig.smooth_cam_eye,
+                            &mut rrig.smooth_cam_target,
+                            dt,
+                        )
+                        .with_near_plane(tv.near_clip);
+                    } else {
+                        rrig.smooth_cam_eye = tv.eye_render;
+                        rrig.smooth_cam_target = tv.target_render;
+                        self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
+                            .with_near_plane(tv.near_clip);
+                    }
                 } else {
                     rrig.last_tv_frame = None;
                     if rrig.cam_mode != DriveCameraMode::FreeFly {
@@ -10000,8 +10340,10 @@ impl ViewerApp {
                 let cam_cone_deg = if interior || cam_dist_m <= 1e-3 {
                     0.0
                 } else {
+                    // Retail `NGP.dll!0x100b435b`: FMOD event forward points along car rear/exhaust
+                    // (`-render_forward`), so `0 deg` is behind exhaust and `180 deg` ahead of nose.
                     (to_cam / cam_dist_m)
-                        .dot(pose.render_forward.normalize_or(Vec3::Z))
+                        .dot(-pose.render_forward.normalize_or(Vec3::Z))
                         .clamp(-1.0, 1.0)
                         .acos()
                         .to_degrees()
@@ -10097,14 +10439,18 @@ impl ViewerApp {
                     } else {
                         audio.set_spatial_acoustics(0.0, 0.0, doppler_ratio);
                     }
-                    let tv_active =
-                        !rrig.director_active && rrig.cam_mode == DriveCameraMode::TracksideTv;
+                    let tv_active = !rrig.director_active
+                        && rrig.cam_mode == DriveCameraMode::TracksideTv
+                        && rrig.last_tv_frame.is_some_and(|tv| !tv.is_car_cut());
                     let heli_lvl = rrig
                         .last_tv_frame
                         .filter(|tv| tv_active && tv.is_helicopter)
                         .map_or(0.0, |_| 1.0);
                     audio.set_tv_camera_audio(tv_active, heli_lvl, false);
-                    if let Some(tv) = rrig.last_tv_frame.filter(|_| tv_active) {
+                    if let Some(tv) = rrig
+                        .last_tv_frame
+                        .filter(|_| !rrig.director_active && rrig.cam_mode == DriveCameraMode::TracksideTv)
+                    {
                         let switched = rrig.last_tv_cam_id != Some(tv.active_cam_id);
                         let had_prev = rrig.last_tv_cam_id.is_some();
                         rrig.last_tv_cam_id = Some(tv.active_cam_id);
@@ -10113,7 +10459,7 @@ impl ViewerApp {
                             && !interior
                             && !rrig.player.paused
                             && pose.frame.speed_kmh.abs() > 70.0
-                            && tv.track_player_car
+                            && !tv.is_car_cut()
                             && siren_spheres_contain(&rrig.dls_siren_spheres, tv.eye_phys)
                         {
                             audio.trigger_spectator_siren();
@@ -10137,6 +10483,7 @@ impl ViewerApp {
                         doppler_ratio,
                         source_pan,
                         wheel_pans,
+                        has_turbo: rrig.has_turbo,
                     });
                     if !discontinuity && !rrig.player.paused && new_gear != old_gear {
                         audio.handle_stage_events(&[StageEvent::GearChanged {
@@ -10265,7 +10612,7 @@ impl ViewerApp {
             } else {
                 -0.5
             };
-            self.menu.pacenote_lead_s = (self.menu.pacenote_lead_s + delta).clamp(1.0, 5.0);
+            self.menu.pacenote_lead_s = (self.menu.pacenote_lead_s + delta).clamp(0.5, 8.0);
             if let Some(rig) = self.rig.as_mut() {
                 rig.session
                     .pacenotes
@@ -10330,43 +10677,67 @@ impl ViewerApp {
                     rig.refresh_telemetry_hud_snapshot();
                 }
             }
+            // Persist Championship rally false-start count immediately on jump-start (`RBR!0x005ce2e0`).
+            if !restarted_this_frame
+                && !rig.session.practice_tainted
+                && self.menu.active_run_mode == ActiveRunMode::RallyCampaign
+                && events.iter().any(|e| matches!(e, StageEvent::FalseStart { .. }))
+                && let Some(camp) = self.menu.active_campaign.as_mut()
+            {
+                let count = camp.record_player_false_start();
+                rig.session.set_championship_false_starts(true, count);
+            }
             rig.spectator_reset_cooldown_s = (rig.spectator_reset_cooldown_s - drive_dt).max(0.0);
             if !restarted_this_frame
                 && matches!(rig.session.phase, StagePhase::Running)
                 && rig.sim.state.spectator_zone_hit
                 && rig.spectator_reset_cooldown_s <= 0.0
-                && let Some((pos, fwd, ev)) = rig.session.trigger_spectator_recovery()
+                && let Some(outcome) = rig.session.handle_spectator_incident()
             {
-                rig.sim
-                    .reset_to_pose(&rig.stage_collision, pos, fwd, false);
-                rig.prev_gear_idx = rig.sim.state.gear_idx;
-                rig.gear_shift_timer_s = 0.0;
-                rig.session.sync_gear_baseline(rig.sim.state.gear_idx);
-                rig.smooth_cam_eye = Vec3::NAN;
-                rig.smooth_cam_target = Vec3::NAN;
-                self.prev_cam_eye = None;
-                self.input_mgr.reset_steering_state();
-                rig.recorder.mark_reset_on_track();
-                if let Some(telem) = rig.telemetry.as_mut() {
-                    telem.reset();
+                match outcome {
+                    rbr_gameplay::SpectatorIncidentOutcome::ResetToRoad {
+                        pos_phys: pos,
+                        fwd_phys: fwd,
+                        event: ev,
+                    } => {
+                        rig.sim
+                            .reset_to_pose(&rig.stage_collision, pos, fwd, false);
+                        rig.prev_gear_idx = rig.sim.state.gear_idx;
+                        rig.gear_shift_timer_s = 0.0;
+                        rig.session.sync_gear_baseline(rig.sim.state.gear_idx);
+                        rig.smooth_cam_eye = Vec3::NAN;
+                        rig.smooth_cam_target = Vec3::NAN;
+                        self.prev_cam_eye = None;
+                        self.input_mgr.reset_steering_state();
+                        rig.recorder.mark_reset_on_track();
+                        if let Some(telem) = rig.telemetry.as_mut() {
+                            telem.reset();
+                        }
+                        if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                            rec.reset_motion_baseline();
+                            rec.record_beacon("Recovery", rig.session.total_time_s(), false);
+                        }
+                        rig.tv_cam.reset();
+                        rig.last_tv_cam_id = None;
+                        if let Some(audio) = rig.audio.as_mut() {
+                            audio.reset_stage_audio_for_state(&rig.sim.state);
+                        }
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            renderer.break_skid_anchors();
+                        }
+                        rig.spectator_reset_cooldown_s = 1.5;
+                        events.push(ev);
+                        events.push(StageEvent::IncidentSpeech(
+                            IncidentSpeechKind::SpectatorChopper,
+                        ));
+                    }
+                    rbr_gameplay::SpectatorIncidentOutcome::RescueHelicopterArmed { event } => {
+                        // Retail Championship Champion tier (`RBR!0x00579e29` + `0x005665f0`):
+                        // assistance gate shut -> rescue helicopter summoned (`24.0 s`), NO road reset!
+                        rig.spectator_reset_cooldown_s = 2.0;
+                        events.push(event);
+                    }
                 }
-                if let Some(rec) = rig.telemetry_recorder.as_mut() {
-                    rec.reset_motion_baseline();
-                    rec.record_beacon("Recovery", rig.session.total_time_s(), false);
-                }
-                rig.tv_cam.reset();
-                rig.last_tv_cam_id = None;
-                if let Some(audio) = rig.audio.as_mut() {
-                    audio.reset_stage_audio_for_state(&rig.sim.state);
-                }
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.break_skid_anchors();
-                }
-                rig.spectator_reset_cooldown_s = 1.5;
-                events.push(ev);
-                events.push(StageEvent::IncidentSpeech(
-                    IncidentSpeechKind::SpectatorChopper,
-                ));
             }
             let mut school_updated_this_tick = false;
             if !restarted_this_frame && matches!(rig.session.phase, StagePhase::Running) {
@@ -10375,7 +10746,7 @@ impl ViewerApp {
                     for ev in &events {
                         if let StageEvent::SplitCrossed { split_index, .. } = ev {
                             rec.record_beacon(
-                                format!("Split {}", split_index + 1),
+                                format!("Split {split_index}"),
                                 rig.session.total_time_s(),
                                 true,
                             );
@@ -10390,6 +10761,8 @@ impl ViewerApp {
                     rig.sim.state.cog_pos_phys,
                     rig.sim.state.speed_kmh,
                     rig.sim.state.angular_vel_phys.z,
+                    &rig.sim.state.damage,
+                    rig.sim.state.soft_brake_wall_hit,
                     &inputs,
                     drive_dt,
                     &mut events,
@@ -10408,6 +10781,10 @@ impl ViewerApp {
                 }
             }
 
+            if !restarted_this_frame {
+                record_finish_frame_if_needed(rig, &inputs);
+            }
+
             // Persist personal best + replay (.rbrrpl + authentic .gho) and feed Rally/School/Hotseat!
             if !restarted_this_frame
                 && !rig.pb_submitted
@@ -10418,6 +10795,10 @@ impl ViewerApp {
                 if !school_updated_this_tick
                     && let Some(tracker) = self.school_tracker.as_mut()
                 {
+                    tracker.record_vehicle_damage_and_obstacle(
+                        &rig.sim.state.damage,
+                        rig.sim.state.soft_brake_wall_hit,
+                    );
                     let spline_offset =
                         (rig.sim.state.cog_pos_phys - rig.session.projection.nearest_point)
                             .to_array();
@@ -10433,8 +10814,6 @@ impl ViewerApp {
                         drive_dt,
                     );
                 }
-                rig.recorder
-                    .record_final_step(res.raw_time_s, &rig.sim.state, &inputs);
                 let rec = rig.recorder.finish(res.raw_time_s, res.penalties_s);
                 if let Some(explicit) = &rig.record_out_path
                     && let Err(err) = save_explicit_interactive_replay(explicit, &rec)
@@ -10451,11 +10830,21 @@ impl ViewerApp {
                         );
                     }
                     finish_flush_status = Some(format!("Retired ({})", reason.label()));
-                    // Authentic retail stage retirement (`RBR!0x00579df0`): preserve the
-                    // `RETIRED` banner (`reason.label()`), never save a PB/ghost or consume
-                    // `run_attempt_token`, and record Rally School failure / retry note without
-                    // mislabeling clean retirements as practice-tainted runs.
-                    let _ = self.menu.record_retirement_for_context(reason);
+                    // Authentic retail stage retirement (`RBR!0x0048086a..0x004808a8`): never save
+                    // a PB/ghost, consume the one-shot attempt token for Championship/Hotseat so
+                    // terminal retirements advance Hotseat turns / retire from Championship rally!
+                    let attempt_token = if res.practice_tainted {
+                        None
+                    } else {
+                        rig.run_attempt_token.take()
+                    };
+                    let _ = self.menu.record_retirement_for_context_full(
+                        reason,
+                        Some(&rig.car_sgc),
+                        rig.sim.state.damage,
+                        attempt_token,
+                        res.practice_tainted,
+                    );
                 } else {
                     if let Some(rec) = rig.telemetry_recorder.as_mut() {
                         rec.record_beacon("Finish", res.total_time_s, false);
@@ -10604,13 +10993,48 @@ impl ViewerApp {
                     drive_dt,
                 );
                 active_tv_frame = Some(tv);
-                rig.smooth_cam_eye = tv.eye_render;
-                rig.smooth_cam_target = tv.target_render;
-                self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg);
+                let tv_cut_mode = match tv.mode {
+                    rbr_formats::dls::DlsTvCameraMode::CutToOnboardMode4 => {
+                        Some(DriveCameraMode::Bumper)
+                    }
+                    rbr_formats::dls::DlsTvCameraMode::CutToChaseMode1 => {
+                        Some(DriveCameraMode::Chase)
+                    }
+                    _ => None,
+                };
+                if let Some(override_mode) = tv_cut_mode {
+                    let aspect = self.width as f32 / self.height.max(1) as f32;
+                    self.camera = compute_chase_camera_with_stage(
+                        &rig.sim,
+                        &rig.stage_collision,
+                        &mut rig.chase_cam,
+                        None,
+                        self.scene.car_ini.as_ref(),
+                        self.scene.car_ground_offset_y,
+                        aspect,
+                        override_mode,
+                        &mut rig.smooth_cam_eye,
+                        &mut rig.smooth_cam_target,
+                        drive_dt,
+                    )
+                    .with_near_plane(tv.near_clip);
+                } else {
+                    rig.smooth_cam_eye = tv.eye_render;
+                    rig.smooth_cam_target = tv.target_render;
+                    self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
+                        .with_near_plane(tv.near_clip);
+                }
             } else if rig.cam_mode != DriveCameraMode::FreeFly {
                 let aspect = self.width as f32 / self.height.max(1) as f32;
-                self.camera = compute_chase_camera(
+                let countdown_rem = match rig.session.phase {
+                    StagePhase::Countdown { remaining_s } => Some(remaining_s),
+                    _ => None,
+                };
+                self.camera = compute_chase_camera_with_stage(
                     &rig.sim,
+                    &rig.stage_collision,
+                    &mut rig.chase_cam,
+                    countdown_rem,
                     self.scene.car_ini.as_ref(),
                     self.scene.car_ground_offset_y,
                     aspect,
@@ -10632,6 +11056,7 @@ impl ViewerApp {
             }
             self.input_mgr.update_ffb(
                 rig.sim.state.ffb_output,
+                rig.sim.state.ffb_di_magnitude,
                 rig.sim.state.last_impact_impulse_ns,
             );
             let wiper_stroke = rig.sim.take_wiper_stroke();
@@ -10708,9 +11133,9 @@ impl ViewerApp {
                 } else {
                     audio.set_spatial_acoustics(refl_l, refl_r, doppler_ratio);
                 }
-                let tv_active = active_tv_frame.is_some();
+                let tv_active = active_tv_frame.is_some_and(|tv| !tv.is_car_cut());
                 let heli_lvl = active_tv_frame
-                    .filter(|tv| tv.is_helicopter)
+                    .filter(|tv| tv_active && tv.is_helicopter)
                     .map_or(0.0, |_| 1.0);
                 audio.set_tv_camera_audio(tv_active, heli_lvl, false);
                 if let Some(tv) = active_tv_frame {
@@ -10721,7 +11146,7 @@ impl ViewerApp {
                         && had_prev
                         && !interior
                         && rig.sim.state.speed_kmh.abs() > 70.0
-                        && tv.track_player_car
+                        && !tv.is_car_cut()
                         && siren_spheres_contain(&rig.dls_siren_spheres, tv.eye_phys)
                     {
                         audio.trigger_spectator_siren();
@@ -10735,8 +11160,10 @@ impl ViewerApp {
                 let cam_cone_deg = if interior || cam_dist_m <= 1e-3 {
                     0.0
                 } else {
+                    // Retail `NGP.dll!0x100b435b`: FMOD event forward points along car rear/exhaust
+                    // (`-render_forward`), so `0 deg` is behind exhaust and `180 deg` ahead of nose.
                     (to_cam / cam_dist_m)
-                        .dot(rig.sim.state.render_forward().normalize_or(Vec3::Z))
+                        .dot(-rig.sim.state.render_forward().normalize_or(Vec3::Z))
                         .clamp(-1.0, 1.0)
                         .acos()
                         .to_degrees()
@@ -16502,7 +16929,7 @@ mod tests {
         );
         menu.active_tab = super::MenuTab::Rally;
 
-        // Finish SS1 once -> consumes token and advances campaign to SS2 (idx = 1).
+        // Finish SS1 once -> consumes token and opens retail 20 min Service Park (`RG-9`).
         let _ = menu.submit_finish(
             &ss1_spec,
             120.0,
@@ -16515,6 +16942,8 @@ mod tests {
             None,
             rig_token.take(),
         );
+        assert!(menu.active_campaign.as_ref().unwrap().active_service_park.is_some());
+        let _ = menu.active_campaign.as_mut().unwrap().commit_service_park();
         assert_eq!(menu.active_campaign.as_ref().unwrap().current_stage_idx, 1);
         let p_time_after_ss1 = menu
             .active_campaign
@@ -16562,7 +16991,8 @@ mod tests {
             "re-finishing old SS1 rig must not add time to SS2"
         );
 
-        // 2. Launch SS2 -> finish opens Service Park -> duplicate finish must not double-bill or overwrite!
+        // 2. Launch SS2 -> finish advances straight to SS3 (retail Service Park runs after SS1/SS3/SS4,
+        // not SS2) -> duplicate finish must not double-bill or overwrite!
         let cmd2 = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
         assert!(matches!(cmd2, super::MenuCommand::LaunchDrive { .. }));
         let mut ss2_tok = menu.commit_launched_drive();
@@ -16586,7 +17016,8 @@ mod tests {
             None,
             ss2_tok.take(),
         );
-        assert!(menu.active_campaign.as_ref().unwrap().active_service_park.is_some());
+        assert!(menu.active_campaign.as_ref().unwrap().active_service_park.is_none());
+        assert_eq!(menu.active_campaign.as_ref().unwrap().current_stage_idx, 2);
         let p_time_after_ss2 = menu
             .active_campaign
             .as_ref()
@@ -17092,6 +17523,7 @@ mod tests {
                 redline_rpm: 7800.0,
                 upshift_rpm: [0.0; 8],
                 max_gear_idx: 7,
+                has_turbo: false,
                 director_active: false,
                 director_track: rbr_gameplay::ReplayDirectorTrack::default(),
                 director_pose_edited: false,
@@ -18130,6 +18562,7 @@ mod tests {
             };
             assert_eq!(count_marks(&live_app), 0);
 
+            live_app.rig.as_mut().unwrap().session.race_time_s = 2.5;
             live_app.trigger_call_for_help();
             live_app.update_frame(0.05);
             assert_eq!(
@@ -18270,8 +18703,12 @@ mod tests {
             app.trigger_call_for_help();
             assert_eq!(app.rig.as_ref().unwrap().session.resets_count, 0);
 
-            // (a) Manual CFH at rest -> pending through 0.00..0.95 s, charges +10 s at 1.00 s.
-            app.rig.as_mut().unwrap().sim.state.linear_vel_phys = glam::Vec3::ZERO;
+            // (a) Manual CFH at rest (after 2.0 s retail gate) -> pending through 0.00..0.95 s, charges +10 s at 1.00 s.
+            {
+                let r = app.rig.as_mut().unwrap();
+                r.session.race_time_s = 2.5;
+                r.sim.state.linear_vel_phys = glam::Vec3::ZERO;
+            }
             app.trigger_call_for_help();
             {
                 let r = app.rig.as_ref().unwrap();
@@ -18371,7 +18808,11 @@ mod tests {
                     "MenuCommand::LaunchDrive must assign SeasonTier({tier}) onto rig.session"
                 );
                 app.update_frame(0.05);
-                app.rig.as_mut().unwrap().sim.state.linear_vel_phys = glam::Vec3::ZERO;
+                {
+                    let r = app.rig.as_mut().unwrap();
+                    r.session.race_time_s = 2.5;
+                    r.sim.state.linear_vel_phys = glam::Vec3::ZERO;
+                }
                 app.trigger_call_for_help();
                 // 1st post-CFH frame (0.05 s) and through 0.95 s: wire[12] stays at raw elapsed!
                 app.update_frame(0.05);
@@ -18691,12 +19132,17 @@ mod tests {
                 None,
                 bob_tok,
             );
-            let bob_retry = menu.active_campaign.as_ref().unwrap();
+            let bob_retry = menu.active_campaign.as_mut().unwrap();
             assert_eq!(
                 bob_retry.player_name, "Retry Bob",
                 "failed Alice launch must not pin Bob's retry to Alice's campaign"
             );
             assert_eq!(bob_retry.rally_index, 1);
+            assert!(
+                bob_retry.active_service_park.is_some(),
+                "RG-9: finishing SS1 opens retail 20 min Service Park"
+            );
+            let _ = bob_retry.commit_service_park();
             assert_eq!(bob_retry.current_stage_idx, 1);
             assert!(!bob_retry.championship_points.contains_key("Retry Alice"));
             assert_eq!(bob_retry.championship_points.get(&retry_ai).copied().unwrap_or(0), 0);
@@ -18963,6 +19409,7 @@ mod tests {
         if let Some(rig) = app.rig.as_mut() {
             rig.stage_spec = "RX_CONTENT/Tracks/SyntheticBTB".to_string();
             rig.pb_submitted = false;
+            rig.finish_frame_recorded = false;
             rig.session.reset();
             rig.session.race_time_s = 40.0;
             let _ = rig.session.finish_now();
@@ -20155,7 +20602,7 @@ mod tests {
         // NGP.dll!0x100646b0 deadzone actually suppresses small center torque inside deadzone!
         let (_, small_di) = menu.ffb_settings.shape_output(
             0.04,
-            1.0,
+            100.0,
             rbr_physics::SurfaceType::Tarmac,
             0.02,
         );
@@ -20164,8 +20611,8 @@ mod tests {
             "small torque inside FFB center deadzone must be zeroed"
         );
         let (_, big_di) = menu.ffb_settings.shape_output(
-            0.50,
-            1.0,
+            20.0,
+            100.0,
             rbr_physics::SurfaceType::Tarmac,
             0.02,
         );
@@ -21027,6 +21474,7 @@ mod tests {
             // Item 14(c): CFH above 1.5 m/s shows a HUD warning notice instead of failing silently.
             {
                 let r = drive_app.rig.as_mut().unwrap();
+                r.session.race_time_s = 3.0;
                 r.session.banner = None;
                 r.sim.state.linear_vel_phys = glam::Vec3::new(0.0, -12.0, 0.0);
             }
@@ -21483,8 +21931,8 @@ mod tests {
             expected_car_up
         );
         assert!(
-            (cam_std.effective_near_plane() - 0.0831).abs() < 1e-5,
-            "camera must propagate <car>.ini Near (0.0831), got {}",
+            (cam_std.effective_near_plane() - 0.1).abs() < 1e-5,
+            "camera must clamp <car>.ini Near (0.0831) to retail 0.1 floor (HedgeHog3D!0x10066dc0), got {}",
             cam_std.effective_near_plane()
         );
 
@@ -21837,6 +22285,7 @@ mod tests {
         // Call-for-Help (S6-SOAK-3 & S6-SOAK-4): resets steer, resets gear/audio cleanly,
         // preserves tyre puncture (retail CFH rule).
         app.keys_down.clear();
+        app.rig.as_mut().unwrap().session.race_time_s = 3.0;
         app.trigger_call_for_help();
         assert!(
             app.input_mgr
@@ -22914,6 +23363,7 @@ mod tests {
             redline_rpm: 7800.0,
             upshift_rpm: [0.0; 8],
             max_gear_idx: 7,
+            has_turbo: false,
             director_active: false,
             director_track: rbr_gameplay::ReplayDirectorTrack::default(),
             director_pose_edited: false,
@@ -23203,6 +23653,7 @@ mod tests {
             redline_rpm: 7800.0,
             upshift_rpm: [0.0; 8],
             max_gear_idx: 7,
+            has_turbo: false,
             director_active: false,
             director_track,
             director_pose_edited: false,
@@ -24142,6 +24593,7 @@ mod tests {
             let r = app.rig.as_mut().unwrap();
             r.run_attempt_token = tok;
             r.pb_submitted = false;
+            r.finish_frame_recorded = false;
             r.session.reset();
             r.session.practice_tainted = true;
             r.session.phase = super::StagePhase::Running;
@@ -24858,6 +25310,67 @@ mod tests {
         let school_ov =
             menu.build_post_stage_results(&retired_res, "Maps/track-83_M", "LESSON 1", None);
         assert!(school_ov.title.contains("FAILED"), "got {}", school_ov.title);
+
+        // RG-11: Passing Rally School lesson must NEVER write Quick Race PBs (`records`) or pass `would_record_pb`!
+        assert!(
+            !menu.would_record_pb("Maps/track-83_M", 8.5, &Some(Ok(rbr_gameplay::SchoolMedal::Gold)), None, false),
+            "RG-11: Rally School must never write Quick Race PB/ghost"
+        );
+        let (school_pb, _) = menu.submit_finish(
+            "Maps/track-83_M",
+            8.5,
+            0.0,
+            None,
+            None,
+            "Impreza03",
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            Some(Ok(rbr_gameplay::SchoolMedal::Gold)),
+            None,
+        );
+        assert!(!school_pb, "RG-11: Rally School finish must not report Quick Race PB");
+        assert!(menu.records.get("Maps/track-83_M").is_none(), "RG-11: Rally School must not pollute Quick Race records");
+
+        // RG-6: Hotseat retirement consumes attempt token, records DNF, and advances turn to driver 2!
+        let real_root = std::path::PathBuf::from("../../out/rbr_game");
+        let mut hs_menu = super::LauncherMenu::new(
+            &real_root,
+            tmp_dir.clone(),
+            None,
+            None,
+            "dry",
+            true,
+            true,
+        );
+        hs_menu.active_hotseat = Some(rbr_gameplay::HotseatSession::new_hotseat(
+            "Maps/track-41_O".into(),
+            "Harwood".into(),
+            "dry".into(),
+            vec!["ALICE".into(), "BOB".into()],
+        ));
+        hs_menu.open = true;
+        hs_menu.active_tab = super::MenuTab::Rally;
+        let hs_cmd = hs_menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(
+            matches!(hs_cmd, super::MenuCommand::LaunchDrive { .. }),
+            "RG-6: Hotseat Enter must emit LaunchDrive, got {hs_cmd:?}"
+        );
+        let hs_tok = hs_menu.commit_launched_drive();
+        assert!(hs_tok.is_some());
+        let hs_note = hs_menu.record_retirement_for_context_full(
+            rbr_gameplay::StageRetireReason::OffStage,
+            None,
+            rbr_physics::VehicleDamageState::default(),
+            hs_tok,
+            false,
+        );
+        assert!(
+            hs_note.contains("BOB") && hs_menu.active_run_attempt_token().is_none(),
+            "RG-6: Hotseat retire must consume token & advance to BOB, got {hs_note}"
+        );
+        assert_eq!(hs_menu.active_hotseat.as_ref().unwrap().active_driver_idx, 1);
+        assert!(hs_menu.active_hotseat.as_ref().unwrap().drivers[0].retired);
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
@@ -25440,7 +25953,8 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             crate::input::PadActions::default(),
             false,
         );
-        // V-13: CFH while stopped MUST record `"CFH"` beacon!
+        // V-13: CFH while stopped (past retail 2.0 s gate) MUST record `"CFH"` beacon!
+        app.rig.as_mut().unwrap().session.race_time_s = 3.0;
         app.trigger_call_for_help();
         {
             let rec = app
@@ -25636,5 +26150,386 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn heldout_rerbr_wave5_viewer_camera_and_ffb_parity_rr3_rr7() {
+        use glam::{Mat4, Vec3};
+        use rbr_physics::{StageCollision, render_to_phys};
+
+        // 1. RR-3: `InputManager::update_ffb` propagates signed DirectInput constant-force
+        //    magnitudes without discarding sign or throttling to 35 ms.
+        let mut mgr = super::InputManager::new(false);
+        assert!(!mgr.has_constant_force_wheel());
+        mgr.update_ffb(-0.75, -7_500, 0.0);
+        assert_eq!(mgr.constant_force_magnitude(), -7_500);
+        mgr.update_ffb(0.60, 6_000, 0.0);
+        assert_eq!(mgr.constant_force_magnitude(), 6_000);
+        mgr.stop_ffb();
+        assert_eq!(mgr.constant_force_magnitude(), 0);
+
+        // 2. RR-7: `probe_chase_collision_fraction` pulls the chase camera eye safely in front of
+        //    a roadside wall behind the car (`>= 0.35 m` clearance).
+        let make_stage = |verts: Vec<[f32; 3]>, tris: Vec<[u16; 3]>| {
+            let mut bmin = [f32::INFINITY; 3];
+            let mut bmax = [f32::NEG_INFINITY; 3];
+            for v in &verts {
+                for a in 0..3 {
+                    bmin[a] = bmin[a].min(v[a] - 0.1);
+                    bmax[a] = bmax[a].max(v[a] + 0.1);
+                }
+            }
+            let chunk = rbr_formats::col::ColChunk {
+                file_offset: 0,
+                version: 4,
+                kind: 1,
+                tree_path: 0,
+                vertices: verts,
+                bvh_nodes: vec![rbr_formats::col::BvhNode {
+                    aabb: rbr_formats::col::Aabb {
+                        min: bmin,
+                        max: bmax,
+                    },
+                    flags_raw: 1,
+                    kind: rbr_formats::col::BvhNodeKind::Leaf {
+                        first_tri: 0,
+                        tri_count: tris.len(),
+                    },
+                }],
+                triangles: tris
+                    .into_iter()
+                    .map(|indices| rbr_formats::col::ColTriangle {
+                        indices,
+                        flags_raw: 0,
+                        material_maps: [0, 0],
+                        packed_uvs: [0; 6],
+                    })
+                    .collect(),
+                has_brake_wall: false,
+                brake_wall: None,
+                water_volumes: Vec::new(),
+                wet_water_volumes: Vec::new(),
+            };
+            StageCollision::from_parts(
+                rbr_formats::col::ColFile {
+                    root: chunk,
+                    subchunks: Vec::new(),
+                },
+                None,
+                rbr_physics::SurfaceDatabase::default(),
+            )
+        };
+        let wall_p0 = render_to_phys(Vec3::new(-5.0, 0.0, -3.0)).to_array();
+        let wall_p1 = render_to_phys(Vec3::new(5.0, 0.0, -3.0)).to_array();
+        let wall_p2 = render_to_phys(Vec3::new(5.0, 6.0, -3.0)).to_array();
+        let wall_p3 = render_to_phys(Vec3::new(-5.0, 6.0, -3.0)).to_array();
+        let wall_stage = make_stage(
+            vec![wall_p0, wall_p1, wall_p2, wall_p3],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let anchor = Vec3::new(0.0, 1.0, 0.0);
+        let desired_eye = Vec3::new(0.0, 2.0, -6.5);
+        let safe_frac = super::probe_chase_collision_fraction(&wall_stage, anchor, desired_eye)
+            .expect("wall at z=-3 must intersect chase camera ray from z=0 to z=-6.5");
+        let pulled_eye = anchor.lerp(desired_eye, safe_frac);
+        assert!(
+            pulled_eye.z > -2.75 && pulled_eye.z < -1.0,
+            "RR-7: chase eye must pull cleanly in front of z=-3 wall, got z={:.2}",
+            pulled_eye.z
+        );
+
+        // 3. RR-7: `ChaseCameraState` ring-buffer lag & downhill vertical lift & countdown orbit.
+        let mut chase = super::ChaseCameraState::default();
+        let flat_stage = make_stage(
+            vec![
+                [-50.0, -50.0, 0.0],
+                [50.0, -50.0, 0.0],
+                [50.0, 50.0, 0.0],
+                [-50.0, 50.0, 0.0],
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let root = std::path::Path::new("../../out/rbr_game");
+        let vfs = rbr_formats::vfs::RbrVfs::open_game_root(root).expect("open test VFS");
+        let car_src = rbr_formats::vfs::CarPhysicsSource::Vfs {
+            folder: "c_xsara".to_string(),
+        };
+        let cfg = rbr_physics::CarPhysicsConfig::load(
+            &vfs,
+            "stock_slot_0",
+            &car_src,
+            rbr_physics::StageSurface::Tarmac,
+        )
+        .expect("load stock car physics config");
+        let mut sim = rbr_physics::VehicleSim::new(
+            cfg,
+            rbr_physics::SurfaceDatabase::default()
+                .tyre_for_surface(rbr_physics::StageSurface::Tarmac),
+            &flat_stage,
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let mut prev_eye = Vec3::NAN;
+        let mut prev_tgt = Vec3::NAN;
+
+        let orbit_cam = super::compute_chase_camera_with_stage(
+            &sim,
+            &flat_stage,
+            &mut chase,
+            Some(4.5),
+            None,
+            0.0,
+            16.0 / 9.0,
+            super::DriveCameraMode::Chase,
+            &mut prev_eye,
+            &mut prev_tgt,
+            0.016,
+        );
+        prev_eye = Vec3::NAN;
+        let normal_cam = super::compute_chase_camera_with_stage(
+            &sim,
+            &flat_stage,
+            &mut chase,
+            None,
+            None,
+            0.0,
+            16.0 / 9.0,
+            super::DriveCameraMode::Chase,
+            &mut prev_eye,
+            &mut prev_tgt,
+            0.016,
+        );
+        assert!(
+            orbit_cam.eye.distance(normal_cam.eye) > 2.0,
+            "RR-7: countdown start-orbit must sweep off the normal rear chase line"
+        );
+
+        // Downhill pitch (`fwd.y < -0.25`) raises chase eye via downhill vertical lift
+        // (body forward is `-Y` in physics Z-up space, so `+rotation_x` pitches nose down).
+        sim.state.orientation_phys = glam::Quat::from_rotation_x(0.35);
+        assert!(sim.state.render_forward().y < -0.25);
+        let mut prev_eye_dh = Vec3::NAN;
+        let mut prev_tgt_dh = Vec3::NAN;
+        let mut chase_dh = super::ChaseCameraState::default();
+        let dh_cam = super::compute_chase_camera_with_stage(
+            &sim,
+            &flat_stage,
+            &mut chase_dh,
+            None,
+            None,
+            0.0,
+            16.0 / 9.0,
+            super::DriveCameraMode::Chase,
+            &mut prev_eye_dh,
+            &mut prev_tgt_dh,
+            0.0,
+        );
+        assert!(
+            dh_cam.eye.y > normal_cam.eye.y + 0.5,
+            "RR-7: downhill pitch must raise chase camera eye (normal={:.2}, downhill={:.2})",
+            normal_cam.eye.y,
+            dh_cam.eye.y
+        );
+
+        // 4. RR-7: `DriveCameraMode::Backseat` renders interior `i_*` shell while keeping driver visible.
+        let mut sc = rbr_render::SceneData::new();
+        sc.vertices.push(rbr_render::GpuVertex {
+            position: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            color: [1.0; 4],
+            uv0: [0.0; 2],
+            uv1: [0.0; 2],
+            uv2: [0.0; 2],
+            uv3: [0.0; 2],
+            weights: [0.0; 2],
+        });
+        let mut renderer = rbr_render::Renderer::new_headless(&sc).expect("backseat renderer");
+        let in_cockpit = super::DriveCameraMode::Backseat == super::DriveCameraMode::Cockpit;
+        let interior_shell = matches!(
+            super::DriveCameraMode::Backseat,
+            super::DriveCameraMode::Cockpit | super::DriveCameraMode::Backseat
+        );
+        renderer.set_hide_driver_in_cockpit(in_cockpit);
+        renderer.set_cockpit_interior_mode(interior_shell);
+        assert!(
+            renderer.cockpit_interior_mode(),
+            "RR-7: Backseat camera must activate retail i_* cockpit interior shell"
+        );
+        let _ = Mat4::IDENTITY;
+    }
+
+    #[test]
+    fn heldout_rerbr_round2_stop_control_replay_and_sector_jump_rg2_3() {
+        use winit::keyboard::KeyCode;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Maps/track-79_M.col").is_file() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_rg2_3_stop_control_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).expect("mkdir tmp saves");
+
+        let mut cli = test_cli_args(root.clone());
+        cli.saves_dir = tmp_saves.clone();
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, None);
+        app.menu.open = true;
+        app.menu.active_tab = rbr_render::MenuTab::School;
+        app.menu.selected_lesson = 5;
+        app.menu.ghost_enabled = false;
+        app.menu.countdown_enabled = false;
+        let cmd_drive = app.menu.handle_key(KeyCode::Enter, false);
+        app.execute_menu_command_headless(cmd_drive);
+
+        let rig = app.rig.as_mut().expect("driving rig");
+        rig.cam_mode = super::DriveCameraMode::Chase;
+        rig.finish_frame_recorded = false;
+        rig.recorder.reset();
+
+        // Simulate crossing Finish line at t = 120.0 s at a known pose.
+        let finish_pos = glam::Vec3::new(10.0, 20.0, 5.0);
+        rig.sim.state.cog_pos_phys = finish_pos;
+        rig.sim.state.car_origin_phys = finish_pos;
+        rig.sim.state.linear_vel_phys = glam::Vec3::new(0.0, -35.0, 0.0);
+        rig.recorder.record_step(
+            119.98,
+            &rig.sim.state,
+            &rbr_physics::CarInputs::default(),
+            1.0 / 60.0,
+        );
+
+        let result = rbr_gameplay::StageResult {
+            raw_time_s: 120.0,
+            penalties_s: 0.0,
+            total_time_s: 120.0,
+            split1_s: Some(40.0),
+            split2_s: Some(80.0),
+            false_start: false,
+            resets_count: 0,
+            impact_count: 0,
+            tyres_changed: 0,
+            max_speed_kmh: 126.0,
+            fidelity_mode: rbr_gameplay::FidelityMode::default(),
+            practice_tainted: false,
+            retired_reason: None,
+        };
+        rig.session.phase = super::StagePhase::StopControl {
+            result: result.clone(),
+            remaining_s: 15.0,
+        };
+
+        // 1. Entering StopControl captures the Finish pose immediately once.
+        let inputs = rbr_physics::CarInputs::default();
+        assert!(super::record_finish_frame_if_needed(rig, &inputs));
+        assert!(rig.finish_frame_recorded);
+
+        // 2. Simulate 200 m post-Finish coast-down to dead stop + transition to Finished:
+        //    record_finish_frame_if_needed MUST NOT overwrite or append a post-StopControl pose!
+        rig.sim.state.cog_pos_phys = glam::Vec3::new(10.0, -180.0, 5.0);
+        rig.sim.state.car_origin_phys = glam::Vec3::new(10.0, -180.0, 5.0);
+        rig.sim.state.linear_vel_phys = glam::Vec3::ZERO;
+        rig.session.phase = super::StagePhase::Finished(result.clone());
+        assert!(!super::record_finish_frame_if_needed(rig, &inputs));
+
+        let rec = rig.recorder.finish(result.raw_time_s, result.penalties_s);
+        let last = rec.frames.last().expect("recorded finish frame");
+        assert!(
+            (last.time_s - 120.0).abs() < 1e-4,
+            "RG2-3: final replay frame timestamp must be Finish time 120.0, got {}",
+            last.time_s
+        );
+        let last_pos = glam::Vec3::from_array(last.car_origin_phys);
+        assert!(
+            last_pos.distance(finish_pos) < 1e-3,
+            "RG2-3: final replay frame must retain Finish pose {:?}, not post-StopControl {:?}",
+            finish_pos,
+            last_pos
+        );
+
+        // 3. Sector jump must be blocked during untainted StopControl, and allowed once practice-tainted.
+        app.rig.as_mut().unwrap().session.phase = super::StagePhase::StopControl {
+            result: result.clone(),
+            remaining_s: 15.0,
+        };
+        assert!(
+            !app.trigger_sector_jump(rbr_gameplay::PracticeSector::Start),
+            "RG2-3: untainted StopControl must block trigger_sector_jump"
+        );
+        let mut tainted_res = result;
+        tainted_res.practice_tainted = true;
+        app.rig.as_mut().unwrap().session.phase = super::StagePhase::StopControl {
+            result: tainted_res,
+            remaining_s: 15.0,
+        };
+        assert!(
+            app.trigger_sector_jump(rbr_gameplay::PracticeSector::Start),
+            "RG2-3: practice-tainted StopControl should still permit practice sector jump"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn heldout_rerbr_round2_stage_wear_plumbing_rr2_5() {
+        use rbr_render::StageWear;
+        use winit::keyboard::KeyCode;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.lbs").is_file() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_rr2_5_wear_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).expect("mkdir tmp saves");
+
+        // 1. LauncherMenu defaults to Normal (`condition_label == "DRY"`), KeyU cycles Normal -> Worn -> New -> Normal.
+        let mut menu = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            Some("Maps/track-41_O"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            false,
+            true,
+        );
+        assert_eq!(menu.current_wear(), StageWear::Normal);
+        assert_eq!(menu.to_overlay_state().condition_label, "DRY");
+
+        let _ = menu.handle_key(KeyCode::KeyU, false);
+        assert_eq!(menu.current_wear(), StageWear::Worn);
+        assert_eq!(menu.to_overlay_state().condition_label, "DRY / WORN");
+
+        let _ = menu.handle_key(KeyCode::KeyU, false);
+        assert_eq!(menu.current_wear(), StageWear::New);
+        assert_eq!(menu.to_overlay_state().condition_label, "DRY / NEW");
+
+        let _ = menu.handle_key(KeyCode::KeyU, false);
+        assert_eq!(menu.current_wear(), StageWear::Normal);
+        assert_eq!(menu.to_overlay_state().condition_label, "DRY");
+
+        // 2. CLI `--wear worn` parses cleanly and feeds `StageWear::Worn` into `CliArgs.wear`.
+        let parsed = super::parse_args_from([
+            root.to_str().unwrap(),
+            "--stage",
+            "Maps/track-41_O",
+            "--wear",
+            "worn",
+        ])
+        .expect("parse --wear worn");
+        assert_eq!(parsed.wear, StageWear::Worn);
+        assert!(super::parse_args_from([
+            root.to_str().unwrap(),
+            "--wear",
+            "bogus",
+        ])
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
     }
 }

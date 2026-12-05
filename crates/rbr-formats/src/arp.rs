@@ -17,6 +17,10 @@ pub const ARP_VERSION: u32 = 3;
 pub const ARP_ENTITY_CAR: u32 = 0;
 /// `CAnimatedReplayBody` (`channel 0`) sampling interval in seconds (`12.5 Hz`, `0x005fb76e`).
 pub const ARP_BODY_DT_S: f32 = 0.08;
+/// `CAnimatedReplayCar` steering (`channel 2`) sampling interval in seconds (`3.125 Hz`, `0.32 s`).
+pub const ARP_STEER_DT_S: f32 = 0.32;
+/// `E88_Quant1` (`0x005f9b00`) inverse byte scale (`1.0 / 127.5`).
+const ARP_STEER_BYTE_SCALE: f32 = 1.0 / 127.5;
 /// Size in bytes of the `CAnimatedReplayCar` header (`16 B` + `4 × 160 B` wheel descriptors).
 pub const ARP_CAR_HEADER_BYTES: usize = 16 + 4 * 160;
 /// Stride in bytes of a single `channel 0` (`CAnimatedReplayBody`) pose sample.
@@ -111,6 +115,45 @@ impl ArpEntity {
         } else {
             (self.body_frames.len() - 1) as f32 * ARP_BODY_DT_S
         }
+    }
+
+    /// Concatenated signed `i8` steering samples from `channel 2` (`RF-15`).
+    #[must_use]
+    pub fn steer_samples(&self) -> Vec<i8> {
+        let mut out = Vec::new();
+        for blk in &self.blocks {
+            if blk.channel_id == 2 {
+                let n = (blk.sample_count as usize).min(blk.payload.len());
+                out.extend(blk.payload[..n].iter().map(|&b| b as i8));
+            }
+        }
+        out
+    }
+
+    /// Samples decoded `channel 2` steering (`E88_Quant1` `0x005f9b00` × `head.base_param_f32`)
+    /// at timestamp `time_s`, returning `(normalized_steer_in_neg1_pos1, scaled_steer)` (`RF-15`).
+    #[must_use]
+    pub fn sample_steer_at(&self, time_s: f32) -> Option<(f32, f32)> {
+        let head = self.car_header.as_ref()?;
+        let samples = self.steer_samples();
+        if samples.is_empty() || !time_s.is_finite() {
+            return None;
+        }
+        let q = (time_s.max(0.0) / ARP_STEER_DT_S).min((samples.len() - 1) as f32);
+        let i0 = (q.floor() as usize).min(samples.len() - 1);
+        let i1 = (i0 + 1).min(samples.len() - 1);
+        let frac = (q - i0 as f32).clamp(0.0, 1.0);
+        let v0 = f32::from(samples[i0]) * ARP_STEER_BYTE_SCALE;
+        let v1 = f32::from(samples[i1]) * ARP_STEER_BYTE_SCALE;
+        let norm_raw = v0 + (v1 - v0) * frac;
+        let scale = if head.base_param_f32.is_finite() {
+            head.base_param_f32
+        } else {
+            0.0
+        };
+        let scaled = norm_raw * scale;
+        let sign = if scale < 0.0 { -1.0 } else { 1.0 };
+        Some(((norm_raw * sign).clamp(-1.0, 1.0), scaled))
     }
 
     /// Total polyline distance traveled across decoded `channel 0` body frames, in meters.
@@ -363,12 +406,16 @@ impl ArpFile {
         })
     }
 
+    /// Returns the primary `CAnimatedReplayCar` entity (`entity_type == 0`), if any.
+    #[must_use]
+    pub fn primary_car(&self) -> Option<&ArpEntity> {
+        self.entities.iter().find(|e| e.entity_type == ARP_ENTITY_CAR)
+    }
+
     /// Returns the decoded `channel 0` world-space car body frames for the first car entity, if any.
     #[must_use]
     pub fn body_frames(&self) -> &[ArpBodyFrame] {
-        self.entities
-            .iter()
-            .find(|e| e.entity_type == ARP_ENTITY_CAR)
+        self.primary_car()
             .map_or(&[], |e| e.body_frames.as_slice())
     }
 
@@ -406,6 +453,14 @@ impl ArpFile {
     #[must_use]
     pub fn to_replay_recording(&self, stage_spec: &str, car_path: &str) -> ReplayRecording {
         let raw_frames = self.body_frames();
+        let primary_car = self.primary_car();
+        let ch2_steer_samples = primary_car
+            .map(ArpEntity::steer_samples)
+            .unwrap_or_default();
+        let ch2_steer_scale = primary_car
+            .and_then(|c| c.car_header.as_ref())
+            .map(|h| h.base_param_f32)
+            .filter(|v| v.is_finite() && v.abs() > 1e-6);
         let mut frames = Vec::with_capacity(raw_frames.len());
         let mut wheel_spin_accum = 0.0f32;
         let mut prev_pos: Option<[f32; 3]> = None;
@@ -445,7 +500,19 @@ impl ArpFile {
                 let signed_step = if rev { -bounded_step } else { bounded_step };
                 wheel_spin_accum = (wheel_spin_accum + signed_step / 0.31).clamp(-1.0e7, 1.0e7);
                 let spd = (dist_f64 / f64::from(dt)).min(90.0) as f32;
-                let steer = if let Some(py) = prev_yaw {
+                let steer = if !ch2_steer_samples.is_empty()
+                    && let Some(scale) = ch2_steer_scale
+                {
+                    let q = (raw.time_s.max(0.0) / ARP_STEER_DT_S)
+                        .min((ch2_steer_samples.len() - 1) as f32);
+                    let i0 = (q.floor() as usize).min(ch2_steer_samples.len() - 1);
+                    let i1 = (i0 + 1).min(ch2_steer_samples.len() - 1);
+                    let frac = (q - i0 as f32).clamp(0.0, 1.0);
+                    let v0 = f32::from(ch2_steer_samples[i0]) * ARP_STEER_BYTE_SCALE;
+                    let v1 = f32::from(ch2_steer_samples[i1]) * ARP_STEER_BYTE_SCALE;
+                    let norm = (v0 + (v1 - v0) * frac) * scale.signum();
+                    (norm.clamp(-1.0, 1.0)) * 0.42
+                } else if let Some(py) = prev_yaw {
                     let dyaw = wrap_angle_pi(yaw - py);
                     let omega_z = dyaw / dt;
                     if spd > 0.5 && !rev {

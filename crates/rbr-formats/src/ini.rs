@@ -259,9 +259,20 @@ impl IniDoc {
                         name: current_key.clone(),
                         entries: BTreeMap::new(),
                     });
-                section
-                    .entries
-                    .insert(k.to_ascii_lowercase(), (k.to_string(), val.to_string()));
+                // Retail RBR INI lookup is first-wins per key across duplicate section headers
+                // (`RF-4`): preserve the first non-empty key definition while still merging
+                // duplicate sections so an empty first `[TSDefault]` is populated by a later one.
+                let key_low = k.to_ascii_lowercase();
+                match section.entries.entry(key_low) {
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        v.insert((k.to_string(), val.to_string()));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut o) => {
+                        if o.get().1.is_empty() && !val.is_empty() {
+                            o.insert((k.to_string(), val.to_string()));
+                        }
+                    }
+                }
             }
         }
 
@@ -375,6 +386,7 @@ pub fn parse_tracks_ini(doc: &IniDoc) -> Vec<TrackCatalogEntry> {
 pub struct StageTextureInfo {
     pub textures: Vec<String>,
     pub shadow_textures: Vec<String>,
+    pub specular_textures: Vec<String>,
 }
 
 /// One car camera definition from `<car>.ini` (`[Cam_external]`, `[Cam_bonnet]`, `[Cam_bonnet2]`,
@@ -407,15 +419,202 @@ impl CarCameraDef {
         deg.clamp(25.0, 110.0)
     }
 
-    /// Converts RBR's 4:3 horizontal FOV to Hor+ widescreen horizontal FOV for viewport `aspect`
-    /// (`width / height`), preserving vertical FOV across 16:9 / ultrawide monitors.
+    /// Converts RBR's authored FOV to Hor+ widescreen horizontal FOV for viewport `aspect`
+    /// (`width / height`), matching `HedgeHog3D.dll!0x10066dc0..0x10066e20` (`fovy = FOV * 0.75`).
     #[must_use]
     pub fn widescreen_fov_x_deg(&self, aspect: f32) -> f32 {
-        let fov_4_3_rad = self.fov_deg().to_radians();
-        let half_tan_y = (fov_4_3_rad * 0.5).tan() / (4.0 / 3.0);
+        let fovy_rad = (self.fov_deg() * 0.75).to_radians();
+        let half_tan_y = (fovy_rad * 0.5).tan();
         let fov_x = 2.0 * (half_tan_y * aspect.clamp(1.0, 3.5)).atan();
-        fov_x.to_degrees().clamp(45.0, 105.0)
+        fov_x.to_degrees().clamp(45.0, 110.0)
     }
+
+    /// Returns the effective near clip plane clamped to retail's `>= 0.1` floor
+    /// (`HedgeHog3D.dll!0x10066dc0..0x10066e20`, `[0x101b42ec] = 0.1f`).
+    #[must_use]
+    pub fn effective_near(&self) -> f32 {
+        if self.near.is_finite() {
+            self.near.clamp(0.1, 2.0)
+        } else {
+            0.1
+        }
+    }
+}
+
+/// Per-shader material lighting/Fresnel parameters from `<car>_shader_settings_<weather>.ini`
+/// (e.g. `[CarPaint]`, `[CarColor]`, `[CarGlass]`, `[CarIntGlass]`, `[CarPlastic]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarShaderMaterialParams {
+    pub ka: f32,
+    pub kd: f32,
+    pub kf: f32,
+    pub cook_torrance_b: f32,
+    pub cook_torrance_ks: f32,
+    pub cook_torrance_m: f32,
+    pub fresnel_min: f32,
+    pub fresnel_max: f32,
+    pub fresnel_power: f32,
+}
+
+impl Default for CarShaderMaterialParams {
+    fn default() -> Self {
+        Self {
+            ka: 1.0,
+            kd: 1.0,
+            kf: 0.0,
+            cook_torrance_b: 0.0,
+            cook_torrance_ks: 0.0,
+            cook_torrance_m: 0.25,
+            fresnel_min: 0.0,
+            fresnel_max: 0.0,
+            fresnel_power: 1.0,
+        }
+    }
+}
+
+/// Parsed `<car>_shader_settings_<weather>.ini` table keyed by lowercased shader section name.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CarShaderSettings {
+    pub materials: BTreeMap<String, CarShaderMaterialParams>,
+}
+
+impl CarShaderSettings {
+    /// Looks up material parameters by exact (case-insensitive) shader name or base stem
+    /// (e.g. `"CarPaintInt"` falls back to `"carpaint"`).
+    #[must_use]
+    pub fn lookup(&self, shader_name: &str) -> Option<&CarShaderMaterialParams> {
+        let low = shader_name.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return None;
+        }
+        if let Some(m) = self.materials.get(&low) {
+            return Some(m);
+        }
+        if low.contains("intglass") {
+            self.materials.get("carintglass")
+        } else if low.contains("glass") {
+            self.materials.get("carglass")
+        } else if low.contains("paint") {
+            self.materials.get("carpaint").or_else(|| self.materials.get("carcolor"))
+        } else if low.contains("plastic") {
+            self.materials.get("carplastic")
+        } else if low.contains("chrome") {
+            self.materials
+                .get("chrome")
+                .or_else(|| self.materials.get("carchrome"))
+        } else {
+            None
+        }
+    }
+}
+
+/// Parses a `<car>_shader_settings_*.ini` document into [`CarShaderSettings`].
+#[must_use]
+pub fn parse_car_shader_settings(doc: &IniDoc) -> CarShaderSettings {
+    let mut materials = BTreeMap::new();
+    for sec in doc.sections() {
+        let low = sec.name.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            continue;
+        }
+        let d = CarShaderMaterialParams::default();
+        let params = CarShaderMaterialParams {
+            ka: sec
+                .get_f32("Ka")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.ka)
+                .clamp(0.0, 32.0),
+            kd: sec
+                .get_f32("Kd")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.kd)
+                .clamp(0.0, 32.0),
+            kf: sec
+                .get_f32("Kf")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.kf)
+                .clamp(0.0, 32.0),
+            cook_torrance_b: sec
+                .get_f32("CookTorranceB")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.cook_torrance_b)
+                .clamp(0.0, 32.0),
+            cook_torrance_ks: sec
+                .get_f32("CookTorranceKs")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.cook_torrance_ks)
+                .clamp(0.0, 32.0),
+            cook_torrance_m: sec
+                .get_f32("CookTorranceM")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.cook_torrance_m)
+                .clamp(0.001, 4.0),
+            fresnel_min: sec
+                .get_f32("FresnelMin")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.fresnel_min)
+                .clamp(0.0, 32.0),
+            fresnel_max: sec
+                .get_f32("FresnelMax")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.fresnel_max)
+                .clamp(0.0, 32.0),
+            fresnel_power: sec
+                .get_f32("FresnelPower")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.fresnel_power)
+                .clamp(0.0, 16.0),
+        };
+        materials.insert(low, params);
+    }
+    CarShaderSettings { materials }
+}
+
+/// Retail `Cars/GhostCarSettings.ini` `[Settings]` parameters (`HedgeHog3D.dll!0x1007ecb0`, `RR-14`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GhostCarSettings {
+    /// Flat ghost ambient RGB tint (`Ambient`, default `[0.5, 0.5, 0.7]`).
+    pub ambient: [f32; 3],
+    /// Distance-squared divisor (`FadeDistance`, default `100.0` -> `alpha = min(dist^2 / FadeDistance, MaxOpacity)`).
+    pub fade_distance: f32,
+    /// Maximum ghost opacity (`MaxOpacity`, default `0.7`).
+    pub max_opacity: f32,
+}
+
+impl Default for GhostCarSettings {
+    fn default() -> Self {
+        Self {
+            ambient: [0.5, 0.5, 0.7],
+            fade_distance: 100.0,
+            max_opacity: 0.7,
+        }
+    }
+}
+
+/// Parses `Cars/GhostCarSettings.ini` into [`GhostCarSettings`] (`RR-14`).
+#[must_use]
+pub fn parse_ghost_car_settings(doc: &IniDoc) -> GhostCarSettings {
+    let mut out = GhostCarSettings::default();
+    let Some(sec) = doc.section("Settings") else {
+        return out;
+    };
+    if let Some(a) = sec.get_vec3("Ambient")
+        && a.iter().all(|v| v.is_finite())
+    {
+        out.ambient = [a[0].clamp(0.0, 2.0), a[1].clamp(0.0, 2.0), a[2].clamp(0.0, 2.0)];
+    }
+    if let Some(fd) = sec.get_f32("FadeDistance")
+        && fd.is_finite()
+        && fd > 0.0
+    {
+        out.fade_distance = fd.clamp(1.0, 100_000.0);
+    }
+    if let Some(mo) = sec.get_f32("MaxOpacity")
+        && mo.is_finite()
+    {
+        out.max_opacity = mo.clamp(0.0, 1.0);
+    }
+    out
 }
 
 /// One car-local attachment point (`[Point_dirtspray_*]`, `[Point_exhaust*]`, etc.) in `.sgc` space.
@@ -620,13 +819,49 @@ fn classify_light_point_name(name_lower: &str) -> Option<CarLightKind> {
     }
 }
 
+fn parse_car_camera_section_backup(sec: &IniSection) -> Option<CarCameraDef> {
+    let pos = sec.get_vec3("Backup_Pos")?;
+    let target = sec.get_vec3("Backup_Target")?;
+    let up = sec
+        .get_vec3("Backup_Up")
+        .or_else(|| sec.get_vec3("Up"))
+        .unwrap_or([0.0, 0.0, 1.0]);
+    let fov_rad = sec
+        .get_f32("Backup_FOV")
+        .or_else(|| sec.get_f32("FOV"))
+        .unwrap_or(std::f32::consts::FRAC_PI_3);
+    // `HedgeHog3D.dll!0x10066e14`: near plane is clamped to >= 0.1 m (`[0x101b42ec]`).
+    let near = sec
+        .get_f32("Backup_Near")
+        .or_else(|| sec.get_f32("Near"))
+        .unwrap_or(0.1)
+        .clamp(0.1, 2.0);
+    let show_exterior = sec
+        .get_bool("Backup_showExterior")
+        .or_else(|| sec.get_bool("showExterior"))
+        .unwrap_or(true);
+    Some(CarCameraDef {
+        fov_rad,
+        near,
+        pos,
+        target,
+        up,
+        show_exterior,
+    })
+}
+
 fn parse_car_camera_section(doc: &IniDoc, section: &str) -> Option<CarCameraDef> {
     let sec = doc.section(section)?;
-    let pos = sec.get_vec3("Pos")?;
-    let target = sec.get_vec3("Target")?;
+    let Some(pos) = sec.get_vec3("Pos") else {
+        return parse_car_camera_section_backup(sec);
+    };
+    let Some(target) = sec.get_vec3("Target") else {
+        return parse_car_camera_section_backup(sec);
+    };
     let up = sec.get_vec3("Up").unwrap_or([0.0, 0.0, 1.0]);
     let fov_rad = sec.get_f32("FOV").unwrap_or(std::f32::consts::FRAC_PI_3);
-    let near = sec.get_f32("Near").unwrap_or(0.1).clamp(0.02, 2.0);
+    // `HedgeHog3D.dll!0x10066e14`: near plane is clamped to >= 0.1 m (`[0x101b42ec]`).
+    let near = sec.get_f32("Near").unwrap_or(0.1).clamp(0.1, 2.0);
     let show_exterior = sec.get_bool("showExterior").unwrap_or(true);
     Some(CarCameraDef {
         fov_rad,
@@ -699,11 +934,26 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
         }
     }
 
+    let internal = parse_car_camera_section(doc, "Cam_internal");
+    // Some RSF `NGPCarMenu`-edited cars overwrite `[Cam_bonnet]` `Pos`/`Target` with the driver's
+    // `[Cam_internal]` pose while preserving the real bumper/bonnet pose in `Backup_Pos`/`Backup_Target`.
+    let mut bonnet = parse_car_camera_section(doc, "Cam_bonnet");
+    if let (Some(b), Some(int_cam), Some(sec)) = (bonnet, internal, doc.section("Cam_bonnet")) {
+        let dx = b.pos[0] - int_cam.pos[0];
+        let dy = b.pos[1] - int_cam.pos[1];
+        let dz = b.pos[2] - int_cam.pos[2];
+        if dx * dx + dy * dy + dz * dz < 0.01
+            && let Some(backup) = parse_car_camera_section_backup(sec)
+        {
+            bonnet = Some(backup);
+        }
+    }
+
     CarIniData {
         external: parse_car_camera_section(doc, "Cam_external"),
         bonnet2: parse_car_camera_section(doc, "Cam_bonnet2"),
-        bonnet: parse_car_camera_section(doc, "Cam_bonnet"),
-        internal: parse_car_camera_section(doc, "Cam_internal"),
+        bonnet,
+        internal,
         backseat: parse_car_camera_section(doc, "Cam_backseat"),
         dirtspray: [
             parse_car_point_section(doc, "Point_dirtspray_lf"),
@@ -1012,7 +1262,7 @@ pub fn parse_input_ini(doc: &IniDoc) -> InputSettings {
     }
 }
 
-/// Extracts `[TextureInfo]` texture and shadow-texture arrays from a stage INI.
+/// Extracts `[TextureInfo]` texture, shadow-texture, and specular-texture arrays from a stage INI.
 #[must_use]
 pub fn parse_stage_texture_info(doc: &IniDoc) -> StageTextureInfo {
     let Some(sec) = doc.section("TextureInfo") else {
@@ -1020,8 +1270,10 @@ pub fn parse_stage_texture_info(doc: &IniDoc) -> StageTextureInfo {
     };
     let num_tex = sec.get_u32("NumTextures").unwrap_or(0);
     let num_shadow = sec.get_u32("NumShadowTextures").unwrap_or(0);
+    let num_spec = sec.get_u32("NumSpecularTextures").unwrap_or(0);
     let mut tex_pairs: Vec<(u32, String)> = Vec::new();
     let mut shadow_pairs: Vec<(u32, String)> = Vec::new();
+    let mut spec_pairs: Vec<(u32, String)> = Vec::new();
     for (k, v) in sec.iter() {
         let low = k.to_ascii_lowercase();
         if let Some(rest) = low.strip_prefix("texture")
@@ -1040,13 +1292,25 @@ pub fn parse_stage_texture_info(doc: &IniDoc) -> StageTextureInfo {
             && idx < num_shadow
         {
             shadow_pairs.push((idx, strip_quotes(v).to_string()));
+        } else if let Some(rest) = low.strip_prefix("speculartexture")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && (rest == "0" || !rest.starts_with('0'))
+            && let Ok(idx) = rest.parse::<u32>()
+            && idx < num_spec
+        {
+            spec_pairs.push((idx, strip_quotes(v).to_string()));
         }
     }
-    tex_pairs.sort_by_key(|(i, _)| *i);
-    shadow_pairs.sort_by_key(|(i, _)| *i);
+    let collect_sorted = |mut pairs: Vec<(u32, String)>| -> Vec<String> {
+        pairs.sort_by_key(|(i, _)| *i);
+        pairs.dedup_by_key(|(i, _)| *i);
+        pairs.into_iter().map(|(_, v)| v).collect()
+    };
     StageTextureInfo {
-        textures: tex_pairs.into_iter().map(|(_, v)| v).collect(),
-        shadow_textures: shadow_pairs.into_iter().map(|(_, v)| v).collect(),
+        textures: collect_sorted(tex_pairs),
+        shadow_textures: collect_sorted(shadow_pairs),
+        specular_textures: collect_sorted(spec_pairs),
     }
 }
 
@@ -2630,11 +2894,13 @@ Normal = 0.0 0.2 1.0
         let car = parse_car_ini(&doc);
         let ext = car.external.expect("Cam_external");
         assert!((ext.fov_deg() - 60.0).abs() < 0.02);
-        assert!((ext.widescreen_fov_x_deg(4.0 / 3.0) - 60.0).abs() < 0.05);
+        // Retail `HedgeHog3D.dll!0x10066dc0`: `fovy = FOV * 0.75` (`45 deg`), Hor+ at 4:3 (~57.82 deg)
+        // and 16:9 (~72.73 deg).
+        assert!((ext.widescreen_fov_x_deg(4.0 / 3.0) - 57.82).abs() < 0.15);
         assert!(
-            ext.widescreen_fov_x_deg(16.0 / 9.0) > 74.0
-                && ext.widescreen_fov_x_deg(16.0 / 9.0) < 77.0,
-            "Hor+ 16:9 FOV should expand ~60deg -> ~75deg, got {}",
+            ext.widescreen_fov_x_deg(16.0 / 9.0) > 72.0
+                && ext.widescreen_fov_x_deg(16.0 / 9.0) < 73.5,
+            "Hor+ 16:9 FOV (fovy = 0.75*60 = 45deg) should be ~72.73deg, got {}",
             ext.widescreen_fov_x_deg(16.0 / 9.0)
         );
         assert_eq!(ext.pos, [0.0, 1.35, 2.9]);

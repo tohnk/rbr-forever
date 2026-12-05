@@ -100,6 +100,8 @@ pub struct FmodPcmLoop {
     pub loop_start: f64,
     pub loop_end: f64,
     pub fade_len: f64,
+    /// `true` when FSB5 metadata carried explicit `loop_points` (`RA2-2`).
+    pub has_explicit_loop_points: bool,
 }
 
 impl FmodPcmLoop {
@@ -125,13 +127,13 @@ impl FmodPcmLoop {
         });
         let n = samples.len();
         let max_pos = (n - 1) as f64;
-        let (l0, l1) = match dec.loop_points {
-            Some((s, e)) if e > s + 16 && (e as usize) < n => (f64::from(s), f64::from(e)),
+        let (l0, l1, has_explicit_loop_points) = match dec.loop_points {
+            Some((s, e)) if e > s + 16 && (e as usize) < n => (f64::from(s), f64::from(e), true),
             _ => {
                 if n >= 64 {
-                    ((n as f64) * 0.08, (n as f64) * 0.92)
+                    ((n as f64) * 0.08, (n as f64) * 0.92, false)
                 } else {
-                    (0.0, max_pos.max(1.0))
+                    (0.0, max_pos.max(1.0), false)
                 }
             }
         };
@@ -144,7 +146,20 @@ impl FmodPcmLoop {
             loop_start: l0.clamp(0.0, max_pos),
             loop_end: l1.clamp(1.0, max_pos.max(1.0)),
             fade_len,
+            has_explicit_loop_points,
         })
+    }
+
+    /// Returns effective `(loop_start, loop_end)` bounds (`RA2-2`): multi-variant looping `MUIT`
+    /// playlists whose FSB5 sample lacks explicit `loop_points` play the full uncropped clip
+    /// `0..samples.len()-1` rather than cropping ±8%.
+    #[inline]
+    pub(crate) fn effective_loop_bounds(&self, is_multi_variant: bool) -> (f64, f64) {
+        if is_multi_variant && !self.has_explicit_loop_points {
+            (0.0, (self.samples.len().saturating_sub(1) as f64).max(1.0))
+        } else {
+            (self.loop_start, self.loop_end)
+        }
     }
 
     /// Creates a synthetic `FmodPcmLoop` directly from mono PCM samples (for unit/invariant tests).
@@ -254,6 +269,8 @@ struct FmodVoiceLayer {
     active_variant: usize,
     range_gates: Vec<(String, f32, f32)>,
     loop_count: i32,
+    /// FMOD Studio `INST+33` trigger probability percentage (`0.0..=100.0`, default `100.0`).
+    probability_pct: f32,
     base_volume_db: f32,
     base_pitch_semitones: f32,
     autopitch_param: Option<String>,
@@ -268,6 +285,8 @@ struct FmodVoiceLayer {
     initial_phase_frac: f64,
     phase: f64,
     finite_state: FinitePlaybackState,
+    prev_gate_open: bool,
+    prob_passed: bool,
     initial_rng: u32,
     rng: u32,
     last_eval_params: FmodEvalParams,
@@ -306,11 +325,17 @@ impl FmodVoiceLayer {
             .max_by(|(_, a), (_, b)| a.weight.total_cmp(&b.weight))
             .map_or(0, |(i, _)| i);
 
+        let is_multi_variant = variants.len() > 1;
         let initial_phase_frac = (layer_idx as f64 * 0.371) % 1.0;
         let phase = if inst.loop_count < 0 {
             let pcm = &variants[initial_variant].pcm;
-            let span = (pcm.loop_end - pcm.loop_start).max(1.0);
-            pcm.loop_start + initial_phase_frac * span
+            if is_multi_variant && !pcm.has_explicit_loop_points {
+                0.0
+            } else {
+                let (l0, l1) = pcm.effective_loop_bounds(is_multi_variant);
+                let span = (l1 - l0).max(1.0);
+                l0 + initial_phase_frac * span
+            }
         } else {
             0.0
         };
@@ -328,6 +353,7 @@ impl FmodVoiceLayer {
             active_variant: initial_variant,
             range_gates: inst.range_gates.clone(),
             loop_count: inst.loop_count,
+            probability_pct: sanitize_f32(inst.probability_pct, 100.0).clamp(0.0, 100.0),
             base_volume_db: sanitize_f32(inst.base_volume_db, 0.0),
             base_pitch_semitones: sanitize_f32(inst.base_pitch_semitones, 0.0),
             autopitch_param: inst.autopitch_param.clone(),
@@ -360,6 +386,8 @@ impl FmodVoiceLayer {
             initial_phase_frac,
             phase,
             finite_state: FinitePlaybackState::Armed,
+            prev_gate_open: false,
+            prob_passed: true,
             initial_rng,
             rng: initial_rng,
             last_eval_params: FmodEvalParams::default(),
@@ -375,14 +403,22 @@ impl FmodVoiceLayer {
         self.rng = self.initial_rng;
         self.last_eval_params = FmodEvalParams::default();
         self.finite_state = FinitePlaybackState::Armed;
+        self.prev_gate_open = false;
+        self.prob_passed = true;
         self.smooth_gain = 0.0;
         self.target_gain = 0.0;
         self.smooth_pitch = 1.0;
         self.target_pitch = 1.0;
         if self.loop_count < 0 {
+            let is_multi_variant = self.variants.len() > 1;
             let pcm = &self.variants[self.active_variant].pcm;
-            let span = (pcm.loop_end - pcm.loop_start).max(1.0);
-            self.phase = pcm.loop_start + self.initial_phase_frac * span;
+            if is_multi_variant && !pcm.has_explicit_loop_points {
+                self.phase = 0.0;
+            } else {
+                let (l0, l1) = pcm.effective_loop_bounds(is_multi_variant);
+                let span = (l1 - l0).max(1.0);
+                self.phase = l0 + self.initial_phase_frac * span;
+            }
         } else {
             self.phase = 0.0;
         }
@@ -522,12 +558,36 @@ impl FmodVoiceLayer {
         }
 
         if !gate_open {
+            self.prev_gate_open = false;
+            self.prob_passed = false;
             self.target_gain = 0.0;
             if self.loop_count >= 0 {
                 // Re-arm finite instrument whenever gate closes so next open fires one fresh attack.
                 self.finite_state = FinitePlaybackState::Armed;
                 self.phase = 0.0;
             }
+            return;
+        }
+
+        // Rising gate edge: roll `INST+33` trigger probability (`probability_pct` in `0..=100%`)
+        // once per gate entry (zero re-rolling mid-note).
+        if !self.prev_gate_open {
+            self.prev_gate_open = true;
+            if self.probability_pct < 99.999 {
+                let draw_pct = xorshift32(&mut self.rng) * 100.0;
+                self.prob_passed = draw_pct < self.probability_pct;
+            } else {
+                self.prob_passed = true;
+            }
+            if !self.prob_passed {
+                self.target_gain = 0.0;
+                if self.loop_count >= 0 {
+                    self.finite_state = FinitePlaybackState::Exhausted;
+                }
+                return;
+            }
+        } else if !self.prob_passed {
+            self.target_gain = 0.0;
             return;
         }
 
@@ -629,30 +689,76 @@ impl FmodVoiceLayer {
             return (0.0, 0.0);
         }
 
-        let pcm = &self.variants[self.active_variant].pcm;
-        let inc = f64::from(
-            self.smooth_pitch * doppler_pitch * (pcm.sample_rate / out_sample_rate),
-        );
+        let is_multi_variant = self.variants.len() > 1;
+        let (pcm_sr, loop_start, loop_end) = {
+            let pcm = &self.variants[self.active_variant].pcm;
+            let (l0, l1) = pcm.effective_loop_bounds(is_multi_variant);
+            (pcm.sample_rate, l0, l1)
+        };
+        let inc = f64::from(self.smooth_pitch * doppler_pitch * (pcm_sr / out_sample_rate));
         if !inc.is_finite() || inc <= 0.0 {
             return (0.0, 0.0);
         }
-        let span = (pcm.loop_end - pcm.loop_start).max(1.0);
+        let span = (loop_end - loop_start).max(1.0);
         self.phase += inc;
         if !self.phase.is_finite() {
-            self.phase = pcm.loop_start;
+            self.phase = loop_start;
         }
-        if self.phase >= pcm.loop_end {
-            self.phase = pcm.loop_start + (self.phase - pcm.loop_start).rem_euclid(span);
+        if self.phase >= loop_end {
+            if is_multi_variant {
+                // Looping `MUIT` playlist (`loop_count < 0`, `PLST` len >= 2): cycle weighted
+                // variant on loop wrap and update variant volume/pitch targets (zero RT allocs).
+                let overflow = (self.phase - loop_end).max(0.0);
+                let prev_variant = self.active_variant;
+                self.active_variant = self.pick_weighted_variant();
+                let next_pcm = &self.variants[self.active_variant].pcm;
+                let (next_l0, next_l1) = next_pcm.effective_loop_bounds(true);
+                let next_span = (next_l1 - next_l0).max(1.0);
+                self.phase = next_l0 + overflow.rem_euclid(next_span);
+                if self.active_variant != prev_variant {
+                    let eval_p = self.last_eval_params;
+                    self.recompute_variant_targets(&eval_p, false);
+                    self.smooth_pitch = self.target_pitch;
+                }
+            } else {
+                self.phase = loop_start + (self.phase - loop_start).rem_euclid(span);
+            }
         }
 
-        let (mut l, mut r) = pcm.sample_stereo(self.phase, inc);
-        let dist_to_end = pcm.loop_end - self.phase;
-        if pcm.fade_len >= 8.0 && dist_to_end < pcm.fade_len {
-            let t = ((pcm.fade_len - dist_to_end) / pcm.fade_len).clamp(0.0, 1.0) as f32;
-            let w = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
-            let (ll, lr) = pcm.sample_stereo(pcm.loop_start - dist_to_end, inc);
-            l = l * (1.0 - w) + ll * w;
-            r = r * (1.0 - w) + lr * w;
+        let pcm = &self.variants[self.active_variant].pcm;
+        let (cur_l0, cur_l1) = pcm.effective_loop_bounds(is_multi_variant);
+        let eff_inc = f64::from(
+            self.smooth_pitch * doppler_pitch * (pcm.sample_rate / out_sample_rate),
+        );
+        let (mut l, mut r) = pcm.sample_stereo(self.phase, eff_inc);
+        let dist_to_end = (cur_l1 - self.phase).max(0.0);
+        if !is_multi_variant {
+            // Single-clip loop: cosine crossfade tail into loop start.
+            if pcm.fade_len >= 8.0 && dist_to_end < pcm.fade_len {
+                let t = ((pcm.fade_len - dist_to_end) / pcm.fade_len).clamp(0.0, 1.0) as f32;
+                let w = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+                let (ll, lr) = pcm.sample_stereo(pcm.loop_start - dist_to_end, eff_inc);
+                l = l * (1.0 - w) + ll * w;
+                r = r * (1.0 - w) + lr * w;
+            }
+        } else if !pcm.has_explicit_loop_points {
+            // Multi-variant `MUIT` playlist (`RA2-2`): play full uncropped one-shot bounds and
+            // NEVER crossfade clip A's tail into clip A's own start; apply a tiny boundary micro-
+            // taper (<= 32 samples) to prevent step clicks on variant handoff.
+            let cur_span = (cur_l1 - cur_l0).max(1.0);
+            let edge = 32.0f64.min(cur_span * 0.05);
+            if edge >= 4.0 {
+                let dist_from_start = (self.phase - cur_l0).max(0.0);
+                let edge_gain = if dist_from_start < edge {
+                    (dist_from_start / edge) as f32
+                } else if dist_to_end < edge {
+                    (dist_to_end / edge) as f32
+                } else {
+                    1.0
+                };
+                l *= edge_gain;
+                r *= edge_gain;
+            }
         }
 
         (l * self.smooth_gain, r * self.smooth_gain)
@@ -1904,6 +2010,7 @@ impl CompiledGainPath {
 struct DiscreteRuntimeInstrument {
     variants: Vec<FmodPlaylistVariant>,
     range_gates: Vec<(String, f32, f32, bool)>,
+    probability_pct: f32,
     base_volume_db: f32,
     base_pitch_semitones: f32,
     fade_curves: Vec<CompiledBoundCurve>,
@@ -2860,6 +2967,7 @@ pub struct FmodDiscreteRuntime {
     last_trigger_params: FmodEvalParams,
     next_trigger_gen: u64,
     bus_owner_gen: u64,
+    prob_rng: u32,
     built_sr: f32,
     tail_active: bool,
     quiet_samples: usize,
@@ -2960,6 +3068,7 @@ impl FmodDiscreteRuntime {
             instruments.push(DiscreteRuntimeInstrument {
                 variants,
                 range_gates: gates,
+                probability_pct: sanitize_f32(inst.probability_pct, 100.0).clamp(0.0, 100.0),
                 base_volume_db: sanitize_f32(inst.base_volume_db, 0.0),
                 base_pitch_semitones: sanitize_f32(inst.base_pitch_semitones, 0.0),
                 fade_curves,
@@ -3032,6 +3141,7 @@ impl FmodDiscreteRuntime {
             last_trigger_params: FmodEvalParams::default(),
             next_trigger_gen: 0,
             bus_owner_gen: 0,
+            prob_rng: 0x3C6E_F372,
             built_sr: sr,
             tail_active: false,
             quiet_samples: 0,
@@ -3130,6 +3240,7 @@ impl FmodDiscreteRuntime {
         self.last_trigger_params = FmodEvalParams::default();
         self.next_trigger_gen = 0;
         self.bus_owner_gen = 0;
+        self.prob_rng = 0x3C6E_F372;
         self.owner_tail_remaining = 0;
         self.any_tail_remaining = 0;
         self.tail_active = false;
@@ -3258,6 +3369,7 @@ impl FmodDiscreteRuntime {
         let Self {
             instruments,
             active_voices,
+            prob_rng,
             ..
         } = self;
         for (inst_idx, inst) in instruments.iter().enumerate() {
@@ -3276,6 +3388,12 @@ impl FmodDiscreteRuntime {
             }
             if !eligible {
                 continue;
+            }
+            if inst.probability_pct < 99.999 {
+                let prob_draw = xorshift32(prob_rng) * 100.0;
+                if prob_draw >= inst.probability_pct {
+                    continue;
+                }
             }
             let total_w: f32 = inst.variants.iter().map(|v| v.weight).sum();
             let mut rem = draw * total_w.max(1e-6);
@@ -3534,6 +3652,7 @@ struct DiscreteInstrument {
     /// `(param_name, start, end, half_open_end)` — `half_open_end` is true when another region in
     /// the same event starts at `end` (matching FMOD Studio `[start, end)` parameter-sheet bins).
     range_gates: Vec<(String, f32, f32, bool)>,
+    probability_pct: f32,
     base_volume_db: f32,
     base_pitch_semitones: f32,
     fade_curves: Vec<FmodBoundCurve>,
@@ -3614,6 +3733,7 @@ impl FmodDiscreteEvent {
                 instruments.push(DiscreteInstrument {
                     variants,
                     range_gates: gates,
+                    probability_pct: sanitize_f32(inst.probability_pct, 100.0).clamp(0.0, 100.0),
                     base_volume_db: sanitize_f32(inst.base_volume_db, 0.0),
                     base_pitch_semitones: sanitize_f32(inst.base_pitch_semitones, 0.0),
                     fade_curves: inst.fade_curves.clone(),
@@ -3662,6 +3782,9 @@ impl FmodDiscreteEvent {
                 }
             }
             if !eligible {
+                continue;
+            }
+            if inst.probability_pct < 99.999 && draw * 100.0 >= inst.probability_pct {
                 continue;
             }
             // Select playlist variant by weight using `draw`.
@@ -3785,6 +3908,9 @@ impl FmodDiscreteEvent {
                 }
             }
             if !eligible {
+                continue;
+            }
+            if inst.probability_pct < 99.999 && draw * 100.0 >= inst.probability_pct {
                 continue;
             }
             let total_w: f32 = inst.variants.iter().map(|v| v.weight).sum();
@@ -4249,7 +4375,7 @@ impl FmodBankSynth {
             discrete_rng: 0x5A17_39C1,
             last_eval: FmodEvalParams {
                 distance_m: 4.5,
-                cone_angle_deg: 165.0,
+                cone_angle_deg: 15.0,
                 ..Default::default()
             },
             smooth_int_mix: 0.0,
@@ -4335,7 +4461,7 @@ impl FmodBankSynth {
         self.discrete_rng = 0x5A17_39C1;
         self.last_eval = FmodEvalParams {
             distance_m: 4.5,
-            cone_angle_deg: 165.0,
+            cone_angle_deg: 15.0,
             gear: (initial_gear_idx - 1) as f32,
             ..Default::default()
         };
@@ -5127,6 +5253,7 @@ mod unsorted_lookup_tests {
                 linked: true,
                 wet_db_curves: vec![wet_curve],
             },
+            param_curves: Vec::new(),
         };
         let mut impulse = vec![0.0f32; 64];
         impulse[0] = 1.0;
@@ -5162,6 +5289,7 @@ mod unsorted_lookup_tests {
                 output_bus: FmodGuid::default(),
                 has_authored_routing: false,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: Vec::new(),

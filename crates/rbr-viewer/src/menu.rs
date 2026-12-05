@@ -43,8 +43,8 @@ use rbr_render::{
     CarTurntableOverlay, HUD_SCALE_MAX, HUD_SCALE_MIN, HudBannerDisplay, HudBannerKind,
     HudCustomization, MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState,
     MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone, PaceNoteEditorLabels,
-    PostStageResultsOverlay, ReplayTheaterLabels, StageMinimapPreview, TurntableCarKey, TyreKind,
-    UiLocaleLabels, menu_hit_test,
+    PostStageResultsOverlay, ReplayTheaterLabels, StageMinimapPreview, StageWear, TurntableCarKey,
+    TyreKind, UiLocaleLabels, menu_hit_test,
 };
 use winit::keyboard::KeyCode;
 
@@ -349,6 +349,8 @@ pub struct LauncherMenu {
     pub selected_car: usize,
     pub focus: MenuFocusPane,
     pub condition_idx: usize,
+    /// Active retail stage surface wear selector (`RR2-5`: 0=New, 1=Normal, 2=Worn).
+    pub wear_idx: usize,
     pub countdown_enabled: bool,
     pub ghost_enabled: bool,
     pub status_message: Option<String>,
@@ -612,6 +614,7 @@ impl LauncherMenu {
             selected_car,
             focus: MenuFocusPane::Stages,
             condition_idx,
+            wear_idx: 1,
             countdown_enabled,
             ghost_enabled: true,
             status_message: None,
@@ -720,6 +723,7 @@ impl LauncherMenu {
             selected_car: 0,
             focus: MenuFocusPane::Stages,
             condition_idx: 0,
+            wear_idx: 1,
             countdown_enabled: true,
             ghost_enabled: true,
             status_message: None,
@@ -770,7 +774,7 @@ impl LauncherMenu {
             selected_voice_pack: 0,
             pacenote_styles: Vec::new(),
             selected_style: 0,
-            pacenote_lead_s: 2.5,
+            pacenote_lead_s: rbr_gameplay::DEFAULT_CALLOUT_LEAD_S,
             profiles: vec![DriverProfile::default()],
             selected_profile: 0,
             selected_control_row: 0,
@@ -1678,6 +1682,34 @@ impl LauncherMenu {
         CONDITIONS[self.condition_idx % CONDITIONS.len()]
     }
 
+    /// Returns the selected retail road surface wear variant (`RR2-5`: New / Normal / Worn).
+    #[must_use]
+    pub fn current_wear(&self) -> StageWear {
+        match self.wear_idx % 3 {
+            0 => StageWear::New,
+            2 => StageWear::Worn,
+            _ => StageWear::Normal,
+        }
+    }
+
+    /// Sets the active road surface wear variant (`RR2-5`).
+    pub fn set_wear(&mut self, wear: StageWear) {
+        self.wear_idx = match wear {
+            StageWear::New => 0,
+            StageWear::Normal => 1,
+            StageWear::Worn => 2,
+        };
+    }
+
+    #[must_use]
+    pub fn current_wear_label(&self) -> &'static str {
+        match self.current_wear() {
+            StageWear::New => "NEW",
+            StageWear::Normal => "NORMAL",
+            StageWear::Worn => "WORN",
+        }
+    }
+
     fn resolve_stage_surface_strict(&self, vfs_opt: Option<&RbrVfs>) -> StageSurfaceResolution {
         let Some(stage) = self.current_stage() else {
             return StageSurfaceResolution::NoStageDefault;
@@ -2181,16 +2213,11 @@ impl LauncherMenu {
             ActiveRunMode::RallyCampaign | ActiveRunMode::Hotseat => {
                 attempt_token.is_some() && self.active_run_attempt_token == attempt_token
             }
-            ActiveRunMode::RallySchool { lesson_idx } => match school_trigger_result {
-                Some(Err(_)) => false,
-                Some(Ok(m)) => *m != SchoolMedal::None,
-                None => self
-                    .school
-                    .lessons
-                    .get(lesson_idx)
-                    .is_some_and(|l| total_time_s <= l.bronze_time_s),
-            },
+            // Retail `EndRace` (`RBR!0x004808d8..0x004808e6`): mode `7` (Rally School) never
+            // submits Quick Race stage PBs or overwrites stage `.gho` ghosts.
+            ActiveRunMode::RallySchool { .. } => false,
         };
+        let _ = school_trigger_result;
         valid
             && self
                 .records
@@ -2237,10 +2264,34 @@ impl LauncherMenu {
         )
     }
 
-    /// Records an authentic retail stage retirement (`RBR!0x00579df0`) without saving a PB,
-    /// ghost, Rally School medal, or consuming `active_run_attempt_token` (so pressing `[R]`
-    /// retains a retry attempt without mislabeling a clean retirement as practice-tainted).
+    /// Records an authentic retail stage retirement (`RBR!0x00579df0`, `0x0048086a..0x004808a8`):
+    /// - Single Stage & Rally School: preserves retry flow without saving PBs/ghosts or school medals.
+    /// - Championship (`RallyCampaign`): consumes `active_run_attempt_token` and retires the player
+    ///   from the rally (or applies Superally if enabled), finalizing AI standings & points.
+    /// - Hotseat / RBC: consumes `active_run_attempt_token`, records a DNF for the active driver,
+    ///   and advances to the next human driver (or completes the round).
+    #[cfg(test)]
     pub fn record_retirement_for_context(&mut self, reason: StageRetireReason) -> String {
+        let token = self.active_run_attempt_token;
+        self.record_retirement_for_context_full(
+            reason,
+            None,
+            VehicleDamageState::default(),
+            token,
+            false,
+        )
+    }
+
+    /// Full retirement submission with active `car_sgc`, post-crash `damage_after_stage`,
+    /// one-shot `attempt_token`, and `practice_tainted` guard (`RBR!0x0048086a..0x004808a8`).
+    pub fn record_retirement_for_context_full(
+        &mut self,
+        reason: StageRetireReason,
+        car_sgc: Option<&str>,
+        damage_after_stage: VehicleDamageState,
+        attempt_token: Option<u64>,
+        practice_tainted: bool,
+    ) -> String {
         let label = reason.label();
         self.last_school_outcome =
             if matches!(self.active_run_mode, ActiveRunMode::RallySchool { .. }) {
@@ -2248,7 +2299,55 @@ impl LauncherMenu {
             } else {
                 None
             };
-        let note = format!("{label} — PRESS [R] TO RETRY");
+        if practice_tainted {
+            let note = format!("{label} (PRACTICE) — PRESS [R] FOR CLEAN ATTEMPT");
+            self.last_finish_note = Some(note.clone());
+            return note;
+        }
+        let note = match self.active_run_mode {
+            ActiveRunMode::RallyCampaign => {
+                let valid_attempt = attempt_token.is_some()
+                    && self.active_run_attempt_token == attempt_token;
+                if valid_attempt {
+                    self.active_run_attempt_token = None;
+                    let repair_tree = car_sgc
+                        .and_then(|c| self.load_repair_tree_for_car(c))
+                        .or_else(|| self.load_repair_tree_for_selected_car());
+                    if let Some(camp) = self.active_campaign.as_mut() {
+                        let msg = camp.record_player_retirement(
+                            damage_after_stage,
+                            repair_tree.as_ref(),
+                        );
+                        let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
+                        self.active_tab = MenuTab::Rally;
+                        format!("{label} — {msg}")
+                    } else {
+                        format!("{label} — PRESS [ENTER] FOR RALLY MENU")
+                    }
+                } else {
+                    "STAGE ALREADY RECORDED — PRESS [ENTER] FOR RALLY MENU".to_string()
+                }
+            }
+            ActiveRunMode::Hotseat => {
+                let valid_attempt = attempt_token.is_some()
+                    && self.active_run_attempt_token == attempt_token;
+                if valid_attempt {
+                    self.active_run_attempt_token = None;
+                    if let Some(hs) = self.active_hotseat.as_mut() {
+                        let msg = hs.record_active_driver_retirement();
+                        self.active_tab = MenuTab::Rally;
+                        format!("{label} — {msg}")
+                    } else {
+                        format!("{label} — PRESS [ENTER] FOR HOTSEAT MENU")
+                    }
+                } else {
+                    "TURN ALREADY RECORDED — PRESS [ENTER] FOR NEXT DRIVER".to_string()
+                }
+            }
+            ActiveRunMode::RallySchool { .. } | ActiveRunMode::SingleStage => {
+                format!("{label} — PRESS [R] TO RETRY")
+            }
+        };
         self.last_finish_note = Some(note.clone());
         note
     }
@@ -2355,12 +2454,14 @@ impl LauncherMenu {
                 }
             }
             ActiveRunMode::RallySchool { lesson_idx } => {
+                // Retail `EndRace` (`RBR!0x004808d8..0x004808e6`): mode `7` (Rally School) saves
+                // school progress (`school.ini`) only — never Quick Race `records` or stage `.gho`.
+                counts_for_pb_and_stats = false;
                 if let Some(lesson) = self.school.lessons.get_mut(lesson_idx) {
                     let code = lesson.code.clone();
                     let bronze = lesson.bronze_time_s;
                     match school_trigger_result {
                         Some(Err(reason)) => {
-                            counts_for_pb_and_stats = false;
                             self.last_school_outcome =
                                 Some(SchoolAttemptOutcome::Failed(reason.clone()));
                             banner_note = Some(format!("SCHOOL {code} FAILED: {reason}"));
@@ -2371,8 +2472,6 @@ impl LauncherMenu {
                                 let _ = self
                                     .school
                                     .save_progress(&self.saves_dir.join("school.ini"));
-                            } else {
-                                counts_for_pb_and_stats = false;
                             }
                             self.last_school_outcome = Some(SchoolAttemptOutcome::Medal(medal));
                             banner_note = Some(match medal {
@@ -2389,8 +2488,6 @@ impl LauncherMenu {
                                 let _ = self
                                     .school
                                     .save_progress(&self.saves_dir.join("school.ini"));
-                            } else {
-                                counts_for_pb_and_stats = false;
                             }
                             self.last_school_outcome = Some(SchoolAttemptOutcome::Medal(medal));
                             banner_note = Some(match medal {
@@ -2653,6 +2750,11 @@ impl LauncherMenu {
             KeyCode::KeyV => {
                 self.condition_idx = (self.condition_idx + 1) % CONDITIONS.len();
                 self.reload_setup_for_selected_car();
+                MenuCommand::None
+            }
+            KeyCode::KeyU => {
+                self.wear_idx = (self.wear_idx + 1) % 3;
+                self.status_message = Some(format!("SURFACE WEAR: {}", self.current_wear_label()));
                 MenuCommand::None
             }
             KeyCode::KeyP => {
@@ -3620,7 +3722,7 @@ impl LauncherMenu {
                         }
                     }
                     12 => {
-                        self.pacenote_lead_s = (self.pacenote_lead_s + dir * 0.5).clamp(1.0, 5.0);
+                        self.pacenote_lead_s = (self.pacenote_lead_s + dir * 0.5).clamp(0.5, 8.0);
                         self.save_active_profile();
                     }
                     13 => {
@@ -3748,7 +3850,7 @@ impl LauncherMenu {
                 self.fidelity_mode = FidelityMode::AuthenticNgp75;
                 self.hud_config = HudCustomization::default();
                 self.bindings = ControlBindings::default();
-                self.pacenote_lead_s = 2.5;
+                self.pacenote_lead_s = rbr_gameplay::DEFAULT_CALLOUT_LEAD_S;
                 // Preserve active UI language across controls/FFB/HUD/fidelity defaults reset.
                 let _ = self.persist_controls_ini();
                 let _ = self.bindings.save_ini(&self.saves_dir.join("keybindings.ini"));
@@ -4394,7 +4496,14 @@ impl LauncherMenu {
             selected_stage: self.selected_stage,
             selected_car: self.selected_car,
             focus: self.focus,
-            condition_label: self.current_condition().to_uppercase(),
+            condition_label: match self.current_wear() {
+                StageWear::Normal => self.current_condition().to_uppercase(),
+                _ => format!(
+                    "{} / {}",
+                    self.current_condition().to_uppercase(),
+                    self.current_wear_label()
+                ),
+            },
             countdown_enabled: self.countdown_enabled,
             ghost_enabled: self.ghost_enabled,
             has_pb_replay: self.pb_replay_for_selected_stage().is_some(),
@@ -4953,10 +5062,15 @@ impl LauncherMenu {
                 standings_title = self.tr_ui("OVERALLSTAND", "HOTSEAT / RBC LEADERBOARD");
                 if let Some(hs) = &self.active_hotseat {
                     for (rank, d) in hs.sorted_standings().iter().take(6).enumerate() {
-                        let right = d
-                            .last_stage_time_s
-                            .map_or_else(|| "WAITING".to_string(), format_stage_time);
-                        let tone = if d.is_richard_burns_par {
+                        let right = if d.retired {
+                            "DNF".to_string()
+                        } else {
+                            d.last_stage_time_s
+                                .map_or_else(|| "WAITING".to_string(), format_stage_time)
+                        };
+                        let tone = if d.retired {
+                            MenuTone::Danger
+                        } else if d.is_richard_burns_par {
                             MenuTone::Heading
                         } else if d.last_stage_time_s.is_some() {
                             MenuTone::Good
@@ -5196,6 +5310,8 @@ impl LauncherMenu {
                 .map(|(idx, d)| {
                     let badge = if d.is_richard_burns_par {
                         ("RBC PAR", MenuTone::Heading)
+                    } else if d.retired {
+                        ("DNF", MenuTone::Danger)
                     } else if d.last_stage_time_s.is_some() {
                         ("DONE", MenuTone::Good)
                     } else if idx == hs.active_driver_idx && !hs.round_complete {
@@ -5205,9 +5321,12 @@ impl LauncherMenu {
                     };
                     MenuPanelRow {
                         label: d.name.to_uppercase(),
-                        value_text: d
-                            .last_stage_time_s
-                            .map_or_else(|| "--:--.--".to_string(), format_stage_time),
+                        value_text: if d.retired {
+                            "DNF".to_string()
+                        } else {
+                            d.last_stage_time_s
+                                .map_or_else(|| "--:--.--".to_string(), format_stage_time)
+                        },
                         badge: Some(badge.0.to_string()),
                         badge_tone: badge.1,
                         bar_01: None,
@@ -5239,10 +5358,15 @@ impl LauncherMenu {
             for (rank, d) in hs.sorted_standings().iter().enumerate() {
                 right_lines.push(MenuDetailLine {
                     left: format!("{}. {}", rank + 1, d.name.to_uppercase()),
-                    right: d
-                        .last_stage_time_s
-                        .map_or_else(|| "WAITING".to_string(), format_stage_time),
-                    tone: if d.is_richard_burns_par {
+                    right: if d.retired {
+                        "DNF".to_string()
+                    } else {
+                        d.last_stage_time_s
+                            .map_or_else(|| "WAITING".to_string(), format_stage_time)
+                    },
+                    tone: if d.retired {
+                        MenuTone::Danger
+                    } else if d.is_richard_burns_par {
                         MenuTone::Heading
                     } else if d.last_stage_time_s.is_some() {
                         MenuTone::Good
@@ -6393,7 +6517,7 @@ impl LauncherMenu {
                 value_text: format!("{:.1}S", self.pacenote_lead_s),
                 badge: None,
                 badge_tone: MenuTone::Warning,
-                bar_01: Some(((self.pacenote_lead_s - 1.0) / 4.0).clamp(0.0, 1.0)),
+                bar_01: Some(((self.pacenote_lead_s - 0.5) / 7.5).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {

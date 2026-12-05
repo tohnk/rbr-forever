@@ -653,10 +653,10 @@ fn g1_2_pacenote_forward_braking_never_double_fires_and_reverse_still_rewinds() 
         );
         sched.seek_to_distance(450.0);
 
-        let c1 = sched.update(500.0, 40.0, 0.016);
-        let c2 = sched.update(530.0, 12.0, 0.016);
-        let c3 = sched.update(529.8, -0.2, 0.016); // minor suspension rock back
-        let c4 = sched.update(570.0, 12.0, 0.016);
+        let c1 = sched.update(536.0, 40.0, 0.016);
+        let c2 = sched.update(555.0, 12.0, 0.016);
+        let c3 = sched.update(554.8, -0.2, 0.016); // minor suspension rock back
+        let c4 = sched.update(590.0, 12.0, 0.016);
         let counts = [c1.len(), c2.len(), c3.len(), c4.len()];
         assert_eq!(
             counts,
@@ -699,9 +699,9 @@ fn g1_2_pacenote_forward_braking_never_double_fires_and_reverse_still_rewinds() 
         let mut sched = PaceNoteScheduler::new(vec![target], PaceNoteCatalog::load_from_game_root(&root));
         sched.set_callout_lead_s(2.5);
         sched.seek_to_distance(120.0);
-        let a = sched.update(170.0, 40.0, 0.016);
-        let b = sched.update(205.0, 10.0, 0.016);
-        let c = sched.update(245.0, 10.0, 0.016);
+        let a = sched.update(202.0, 40.0, 0.016);
+        let b = sched.update(230.0, 10.0, 0.016);
+        let c = sched.update(265.0, 10.0, 0.016);
         assert_eq!(
             [a.len(), b.len(), c.len()],
             [1, 0, 0],
@@ -802,13 +802,20 @@ fn g1_3_jump_start_immediate_running_slow_backward_roll_reset_steps_and_cfh_guar
         "crossing start beam with 0.03 s remaining must trigger false start (no 50 ms loophole)"
     );
 
-    // 6. Fast reverse (> 1.0 m/s while 0 < rem < 4.0) matches retail `RBR!0x00579590`.
+    // 6. Fast reverse (> 1.0 m/s): ignored while rem >= 4.0 s (`7.0 s` retail countdown),
+    //    triggers false start once `0 < rem < 4.0` (`RBR!0x00579590`).
     sess.reset();
     let fast_rev = vehicle_at(start_pos, Vec3::new(0.0, 2.0, 0.0));
+    let early_rev_evs = sess.update(&fast_rev, &CarInputs::default(), 0.1);
+    assert!(
+        !sess.false_start && !early_rev_evs.iter().any(|e| matches!(e, StageEvent::FalseStart { .. })),
+        "speed > 1.0 m/s at rem=6.9 s (>= 4.0 s) must not trigger motion false start"
+    );
+    sess.phase = StagePhase::Countdown { remaining_s: 3.5 };
     let fast_rev_evs = sess.update(&fast_rev, &CarInputs::default(), 0.1);
     assert!(
         sess.false_start && fast_rev_evs.iter().any(|e| matches!(e, StageEvent::FalseStart { .. })),
-        "speed > 1.0 m/s during countdown must match retail RBR!0x00579590"
+        "speed > 1.0 m/s during countdown (< 4.0 s) must match retail RBR!0x00579590"
     );
 
     // 7. Slow forward gravity roll behind authored `.dls` Start beam (`A5` spawn ~5.47 m vs
@@ -1085,14 +1092,12 @@ fn g1_5_finland_season_lookup_dnf_zero_points_and_campaign_hotseat_guards() {
         .unwrap()
         .retired = true;
 
+    // Stage 1 opens 20 min Service Park (`RBR!0x005d3b9b`); calling record_player_stage_finish
+    // again before commit must be ignored!
     camp.record_player_stage_finish(100.0, 0.0, VehicleDamageState::default(), None);
-    assert_eq!(camp.current_stage_idx, 1);
-
-    // Stage 2 opens Service Park; calling record_player_stage_finish again before commit must be ignored!
-    camp.record_player_stage_finish(105.0, 0.0, VehicleDamageState::default(), None);
     assert!(camp.active_service_park.is_some());
     let time_before_dup = camp.standings.iter().find(|s| s.is_player).unwrap().total_time_s;
-    camp.record_player_stage_finish(105.0, 0.0, VehicleDamageState::default(), None);
+    camp.record_player_stage_finish(100.0, 0.0, VehicleDamageState::default(), None);
     let time_after_dup = camp.standings.iter().find(|s| s.is_player).unwrap().total_time_s;
     assert!(
         (time_before_dup - time_after_dup).abs() < 1e-4,
@@ -1100,6 +1105,11 @@ fn g1_5_finland_season_lookup_dnf_zero_points_and_campaign_hotseat_guards() {
     );
 
     let _ = camp.commit_service_park();
+    assert_eq!(camp.current_stage_idx, 1);
+
+    // Stage 2 has no Service Park -> advances directly to Stage 3 (idx 2).
+    camp.record_player_stage_finish(105.0, 0.0, VehicleDamageState::default(), None);
+    assert!(camp.active_service_park.is_none());
     assert_eq!(camp.current_stage_idx, 2);
 
     // Final stage completes rally; retired AI gets 0 pts, player gets 10 pts; re-entry must NOT double!
@@ -2149,20 +2159,28 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
     ] {
         assert_eq!(OutsideAssistanceRule::from_damage_level(lvl).penalty_s(), expected);
     }
-    for (tier, expected) in [(1u8, 10.0_f32), (2, 20.0), (3, 35.0)] {
+    for (rule, expected, allows_spectator) in [
+        (OutsideAssistanceRule::SeasonTier(1), 10.0_f32, true),
+        (OutsideAssistanceRule::SeasonTier(2), 20.0, true),
+        (OutsideAssistanceRule::DamageRealistic, 35.0, true),
+    ] {
         let mut s = make_sess();
-        s.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(tier));
+        s.set_outside_assistance_rule(rule);
+        // Retail `RBR!0x0056a620` blocks manual CFH while total_time < 2.0 s.
+        assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_none());
+        s.race_time_s = 2.0;
         // Preserve `assistance_rule` across `reset()` while clearing any pending timer.
         let _ = s.trigger_call_for_help_at_velocity(Vec3::ZERO);
         assert_eq!(s.pending_outside_assistance_age_s(), Some(0.0));
         s.reset();
         assert_eq!(s.outside_assistance_penalty_s(), expected);
         assert_eq!(s.pending_outside_assistance_age_s(), None);
+        s.race_time_s = 2.0;
 
         // (a) Manual CFH: pending through 0.000, 0.125, 0.500, 0.875 s -> posts at exact 1.000 s.
         let (_, _, ev_cfh) = s
             .trigger_call_for_help_at_velocity(Vec3::ZERO)
-            .expect("stationary CFH must succeed");
+            .expect("stationary CFH must succeed once total_time >= 2.0 s");
         assert_eq!(ev_cfh, StageEvent::CallForHelpReset { penalty_s: expected });
         assert_eq!(s.penalties_s, 0.0);
         assert!((wire_race_time(&s, &idle_veh) - s.race_time_s).abs() < 1e-5);
@@ -2171,12 +2189,12 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
             let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
             assert_eq!(
                 s.penalties_s, 0.0,
-                "tier {tier} CFH must stay uncharged at age={} s",
+                "rule {rule:?} CFH must stay uncharged at age={} s",
                 step as f32 * 0.0625
             );
             assert!(
                 (wire_race_time(&s, &idle_veh) - s.race_time_s).abs() < 1e-5,
-                "tier {tier} wire[12] must not include CFH penalty before 1.0 s"
+                "rule {rule:?} wire[12] must not include CFH penalty before 1.0 s"
             );
         }
         // Step 15 (0.9375 s) still uncharged; Step 16 (1.000 s) crosses 1.0 s -> charges +expected!
@@ -2188,6 +2206,7 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
         assert_eq!(s.pending_outside_assistance_age_s(), None);
 
         // (b) Non-retirement spectator recovery: identical 0.000..0.875 pending -> 1.000 crossing!
+        assert!(allows_spectator);
         let (_, _, ev_spec) = s
             .trigger_spectator_recovery()
             .expect("spectator recovery must succeed");
@@ -2204,8 +2223,15 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
         assert!((s.penalties_s - expected * 2.0).abs() < 1e-4);
         assert!((wire_race_time(&s, &idle_veh) - (s.race_time_s + expected * 2.0)).abs() < 1e-4);
 
-        // (c) Two signals 0.5 s apart reset CHUD+0x270 to 0.0: at 0.5 s since second (1.0 s since
-        //     first) STILL no charge; at 1.0 s since second, ONLY ONE +expected charge posts!
+        // Wait out retail 8.5 s CFH cooldown (`RBR!0x00573920`) before triggering manual CFH again!
+        assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_none());
+        for _ in 0..128 {
+            // 128 * 0.0625 = 8.0 s -> total age 9.0 s >= 8.5 s
+            let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
+        }
+
+        // (c) CFH followed 0.5 s later by spectator recovery resets CHUD+0x270 to 0.0: at 0.5 s
+        //     since second (1.0 s since first) STILL no charge; at 1.0 s since second, ONLY ONE +expected!
         let pen_base = s.penalties_s;
         assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
         for _ in 0..8 {
@@ -2227,6 +2253,11 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
         assert!((s.penalties_s - (pen_base + expected)).abs() < 1e-4);
         assert!((wire_race_time(&s, &idle_veh) - (s.race_time_s + pen_base + expected)).abs() < 1e-4);
 
+        // Wait out retail 8.5 s cooldown again before (d).
+        for _ in 0..128 {
+            let _ = s.update(&idle_veh, &CarInputs::default(), 0.0625);
+        }
+
         // (d) Finishing before 1.0 s elapses clears pending charge (`RBR!0x00576791` CHUD+0x144 != 0).
         let pen_pre_fin = s.penalties_s;
         assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
@@ -2242,9 +2273,9 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
 
     // (e) Exact Stage A retail `RBR!0x00576710` `f32` `addss`/`subss` crossing quirk:
     //     on NGP's 11/12/12/13-step frame batches (`0x3c7a4fa5`, `0x3c888889`, `0x3c888889`,
-    //     `0x3c93e93f`), frame 60 hits `age == 1.0` (`+35 s`, wire `36.0`) and frame 61 computes
-    //     `f32(1.0 + dt) - dt == 0.99999994 < 1.0` (second `+35 s`, wire `71.015274`) for BOTH
-    //     manual CFH and non-retirement spectator recovery!
+    //     `0x3c93e93f`), frame 60 hits `age == 1.0` (`+35 s`) and frame 61 computes
+    //     `f32(1.0 + dt) - dt == 0.99999994 < 1.0` (second `+35 s`) for BOTH manual CFH and
+    //     non-retirement spectator recovery (`DamageRealistic` +35 s tier)!
     let ngp_batch_dts = [
         f32::from_bits(0x3c7a_4fa5),
         f32::from_bits(0x3c88_8889),
@@ -2253,7 +2284,8 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
     ];
     for use_spectator in [false, true] {
         let mut s = make_sess();
-        s.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(3));
+        s.set_outside_assistance_rule(OutsideAssistanceRule::DamageRealistic);
+        s.race_time_s = 2.0;
         if use_spectator {
             assert!(s.trigger_spectator_recovery().is_some());
         } else {
@@ -2266,11 +2298,11 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
             match frame {
                 59 => {
                     assert_eq!(s.penalties_s, 0.0);
-                    assert!((wire - 0.9819445).abs() < 1e-5, "frame 59 wire={wire}");
+                    assert!((wire - 2.9819445).abs() < 1e-5, "frame 59 wire={wire}");
                 }
                 60 => {
                     assert!((s.penalties_s - 35.0).abs() < 1e-4);
-                    assert!((wire - 36.0).abs() < 1e-5, "frame 60 wire={wire}");
+                    assert!((wire - 38.0).abs() < 1e-5, "frame 60 wire={wire}");
                 }
                 61 => {
                     assert!(
@@ -2279,8 +2311,8 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
                         s.penalties_s
                     );
                     assert!(
-                        (wire - 71.015274).abs() < 1e-4,
-                        "frame 61 wire[12] must match retail 71.015274 s, got {wire}"
+                        (wire - 73.015274).abs() < 1e-4,
+                        "frame 61 wire[12] must match retail 73.015274 s, got {wire}"
                     );
                 }
                 64 => {
@@ -2297,6 +2329,7 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
     // 2. Retail `RBR!0x004e7730` 3D speed gate: reject > 1.5 m/s (horizontal, vertical-only,
     //    or NaN) with ZERO state mutation; accept at exact 1.5 m/s (vertical or 3D norm).
     let mut sess = make_sess();
+    sess.race_time_s = 3.0;
     let fast_horiz = VehicleState {
         cog_pos_phys: Vec3::new(20.0, -50.0, 0.0),
         linear_vel_phys: Vec3::new(0.0, -55.56, 0.0), // 200 km/h
@@ -2324,11 +2357,14 @@ fn g2_2_live_cfh_speed_gate_and_retail_outside_assistance_penalties() {
     assert_eq!(sess.projection.distance_m, dist_before);
     assert!(sess.banner.is_none());
 
-    // Exact 1.5 m/s boundary passes (vertical-only and 3-4-5 diagonal norm).
+    // Exact 1.5 m/s boundary passes (vertical-only and 3-4-5 diagonal norm, separated by 8.5 s cooldown).
     assert!(
         sess.trigger_call_for_help_at_velocity(Vec3::new(0.0, 0.0, -1.5)).is_some(),
         "exact 1.5 m/s vertical velocity must pass RBR!0x004e7730 <= 1.5 gate"
     );
+    for _ in 0..90 {
+        let _ = sess.update(&idle_veh, &CarInputs::default(), 0.1);
+    }
     assert!(
         sess.trigger_call_for_help_at_velocity(Vec3::new(0.9, -1.2, 0.0)).is_some(),
         "exact 1.5 m/s 3D norm must pass RBR!0x004e7730 <= 1.5 gate"
@@ -2979,6 +3015,9 @@ fn g2_4_rally_campaign_carries_championship_points_across_rallies() {
     )
     .unwrap();
     r0.record_player_stage_finish(120.0, 0.0, VehicleDamageState::default(), None);
+    if r0.active_service_park.is_some() {
+        let _ = r0.commit_service_park();
+    }
     r0.record_player_stage_finish(120.0, 0.0, VehicleDamageState::default(), None);
     assert!(r0.rally_finished);
     assert_eq!(r0.championship_points.get("Player"), Some(&10));
@@ -3003,6 +3042,9 @@ fn g2_4_rally_campaign_carries_championship_points_across_rallies() {
 
     let tmp_ini = std::env::temp_dir().join("rbr_g2_4_campaign_carryover.ini");
     r1.record_player_stage_finish(120.0, 0.0, VehicleDamageState::default(), None);
+    if r1.active_service_park.is_some() {
+        let _ = r1.commit_service_park();
+    }
     assert!(!r1.rally_finished);
     r1.save_summary(&tmp_ini).unwrap();
     let mid_saved = RallyCampaign::load_saved_points(&tmp_ini);
@@ -3071,12 +3113,13 @@ fn stage_b_s4_1_fidelity_mode_prevents_outside_assistance_double_charge() {
     for (rule, expected_pen) in [
         (OutsideAssistanceRule::SeasonTier(1), 10.0),
         (OutsideAssistanceRule::SeasonTier(2), 20.0),
-        (OutsideAssistanceRule::SeasonTier(3), 35.0),
+        (OutsideAssistanceRule::DamageRealistic, 35.0),
     ] {
         for use_spectator in [false, true] {
             let mut s = make_sess();
             s.set_fidelity_mode(FidelityMode::StageBEnhanced);
             s.set_outside_assistance_rule(rule);
+            s.race_time_s = 2.0;
             if use_spectator {
                 assert!(s.trigger_spectator_recovery().is_some());
             } else {
@@ -3090,7 +3133,7 @@ fn stage_b_s4_1_fidelity_mode_prevents_outside_assistance_double_charge() {
                 } else if frame == 60 {
                     assert!((s.penalties_s - expected_pen).abs() < 1e-4);
                     if expected_pen == 35.0 {
-                        assert!((wire_race_time(&s, &idle_veh) - 36.0).abs() < 1e-5);
+                        assert!((wire_race_time(&s, &idle_veh) - 38.0).abs() < 1e-5);
                     }
                 } else if frame >= 61 {
                     assert!(
@@ -3099,6 +3142,10 @@ fn stage_b_s4_1_fidelity_mode_prevents_outside_assistance_double_charge() {
                         s.penalties_s
                     );
                 }
+            }
+            // Wait past retail 8.5 s cooldown (`RBR!0x00573920`) before triggering second CFH.
+            for _ in 0..420 {
+                let _ = s.update(&idle_veh, &CarInputs::default(), ngp_batch_dts[0]);
             }
             // A clean second recovery arms the latch anew and charges exactly one more penalty.
             assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
@@ -3121,7 +3168,8 @@ fn stage_b_s4_1_fidelity_mode_prevents_outside_assistance_double_charge() {
         let dt = (k as f32) / 720.0;
         let mut s = make_sess();
         s.set_fidelity_mode(FidelityMode::StageBEnhanced);
-        s.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(3));
+        s.set_outside_assistance_rule(OutsideAssistanceRule::DamageRealistic);
+        s.race_time_s = 2.0;
         assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
         for _ in 0..240 {
             let _ = s.update(&idle_veh, &CarInputs::default(), dt);
@@ -3135,7 +3183,8 @@ fn stage_b_s4_1_fidelity_mode_prevents_outside_assistance_double_charge() {
     {
         let mut s = make_sess();
         s.set_fidelity_mode(FidelityMode::StageBEnhanced);
-        s.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(3));
+        s.set_outside_assistance_rule(OutsideAssistanceRule::DamageRealistic);
+        s.race_time_s = 2.0;
         assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
         let _ = s.update(&idle_veh, &CarInputs::default(), 0.0);
         let _ = s.update(&idle_veh, &CarInputs::default(), -0.5);
@@ -3150,7 +3199,8 @@ fn stage_b_s4_1_fidelity_mode_prevents_outside_assistance_double_charge() {
     // (a) Authentic frame 60 charge -> switch to StageBEnhanced before frame 61 -> NO double charge!
     {
         let mut s = make_sess();
-        s.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(3));
+        s.set_outside_assistance_rule(OutsideAssistanceRule::DamageRealistic);
+        s.race_time_s = 2.0;
         assert!(s.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
         for frame in 1..=60 {
             let _ = s.update(&idle_veh, &CarInputs::default(), ngp_batch_dts[(frame - 1) % 4]);
@@ -3199,4 +3249,455 @@ fn stage_b_s4_1_fidelity_mode_prevents_outside_assistance_double_charge() {
         assert!(!s.stage_b_active_during_run);
         assert_eq!(s.fidelity_mode, FidelityMode::AuthenticNgp75);
     }
+}
+
+#[test]
+fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
+    use rbr_formats::dls::{DlsCalloutNote, DlsSphere, DlsTvCameraMode};
+    use rbr_formats::season::{
+        AiDriverProfile, AiDriverRoster, RepairPartTree, SeasonRally, SeasonRallySetup,
+        SeasonStageSlot, StageParTimes,
+    };
+    use rbr_gameplay::{
+        CallForHelpRejectReason, DEFAULT_CALLOUT_LEAD_S, DEFAULT_COUNTDOWN_S,
+        DISTANCE_CALL_NOTE_ID, HotseatSession, RALLY_FALSE_START_PENALTIES_S,
+        RESCUE_HELICOPTER_RETIRE_DELAY_S, RallyCampaign, RallySchoolCurriculum, SchoolMedal,
+        SchoolTriggerSession, ServiceParkSession, SpectatorIncidentOutcome, StageRetireReason,
+        TracksideTvCameraController, retail_ai_par_multiplier, retail_service_after_minutes,
+    };
+
+    // RG-1: TV camera cut sentinels (-16/-15 onboard Mode 4, -14 chase Mode 1) & near_clip & heli.
+    if let Some(root) = game_root() {
+        let base = root.join("Maps/track-32_M");
+        if base.with_extension("dls").is_file() {
+            let dls = DlsFile::parse(&std::fs::read(base.with_extension("dls")).unwrap()).unwrap();
+            let dl = DrivelineTrack::load_for_stage(&base);
+            let onboard_desc = dls
+                .camera_descriptors
+                .iter()
+                .find(|d| d.tv_mode() == DlsTvCameraMode::CutToOnboardMode4)
+                .expect("RG-1: track-32_M must contain an authored -16/-15 onboard cut descriptor");
+            let chase_desc = dls
+                .camera_descriptors
+                .iter()
+                .find(|d| d.tv_mode() == DlsTvCameraMode::CutToChaseMode1)
+                .expect("RG-1: track-32_M must contain an authored -14 chase cut descriptor");
+            assert!(onboard_desc.tv_mode().is_car_cut());
+            assert!(chase_desc.tv_mode().is_car_cut());
+
+            let zones = dls.tv_camera_zones();
+            let heli_zone = zones
+                .iter()
+                .find(|z| z.mode == DlsTvCameraMode::Helicopter)
+                .expect("RG-1: track-32_M must contain an authored helicopter TV zone");
+            let mut tv = TracksideTvCameraController::from_dls_or_driveline(Some(&dls), &dl);
+            let mid_d = 0.5 * (heli_zone.enter_m + heli_zone.exit_m);
+            let (p, _) = dl.sample_at_distance(mid_d).unwrap_or((Vec3::ZERO, Vec3::NEG_Y));
+            let heli_frame = tv.evaluate(mid_d, p, Vec3::new(0.0, 20.0, 0.0), 0.016);
+            assert_eq!(heli_frame.mode, DlsTvCameraMode::Helicopter);
+            assert!(heli_frame.is_helicopter);
+            assert!(!heli_frame.is_car_cut());
+            assert!(heli_frame.near_clip >= 0.05 && heli_frame.near_clip <= 50.0);
+        }
+    }
+    let mut cut_tv = TracksideTvCameraController::from_zones(
+        vec![
+            rbr_formats::dls::DlsTvCameraZone {
+                cam_id: 43793,
+                enter_m: 0.0,
+                exit_m: 100.0,
+                pos_phys: [0.0, 0.0, 2.0],
+                euler_rad: [0.0; 3],
+                fov_deg: 80.0,
+                zoom_or_lead: 0.0,
+                near_clip: 0.35,
+                mode: DlsTvCameraMode::CutToOnboardMode4,
+                track_player_car: false,
+                is_helicopter: false,
+                target_pos_phys: None,
+                path_points_phys: Vec::new(),
+            },
+            rbr_formats::dls::DlsTvCameraZone {
+                cam_id: 43792,
+                enter_m: 100.0,
+                exit_m: 200.0,
+                pos_phys: [0.0, 0.0, 2.0],
+                euler_rad: [0.0; 3],
+                fov_deg: 80.0,
+                zoom_or_lead: 0.0,
+                near_clip: 0.75,
+                mode: DlsTvCameraMode::CutToChaseMode1,
+                track_player_car: false,
+                is_helicopter: false,
+                target_pos_phys: None,
+                path_points_phys: Vec::new(),
+            },
+        ],
+        true,
+    );
+    let f_onboard = cut_tv.evaluate(50.0, Vec3::ZERO, Vec3::ZERO, 0.016);
+    assert_eq!(f_onboard.mode, DlsTvCameraMode::CutToOnboardMode4);
+    assert!(f_onboard.is_car_cut());
+    assert!((f_onboard.near_clip - 0.35).abs() < 1e-6);
+    let f_chase = cut_tv.evaluate(150.0, Vec3::ZERO, Vec3::ZERO, 0.016);
+    assert_eq!(f_chase.mode, DlsTvCameraMode::CutToChaseMode1);
+    assert!(f_chase.is_car_cut());
+    assert!((f_chase.near_clip - 0.75).abs() < 1e-6);
+
+    // RG-2, RG-3, RG-4, RG-11: Rally School first-touch latch, flags & 1 rejection, B2 speed zone
+    // 0..40 km/h, A10 gravel setup, B5/A12 title_keys, SeverityMax cap, and obstacle-hit fail latch.
+    let school = RallySchoolCurriculum::build(None);
+    let a10 = school.lessons.iter().find(|l| l.code == "A10").unwrap();
+    assert_eq!(a10.school_setup_entry, "Physics/school/gravel.lsp", "RG-4: A10 must load gravel.lsp");
+    if let Some(root) = game_root()
+        && let Ok(eng) = rbr_formats::locale::LocaleStringTable::load_from_game_root(&root, "eng")
+    {
+        let loc_school = RallySchoolCurriculum::build(Some(&eng));
+        let b5 = loc_school.lessons.iter().find(|l| l.code == "B5").unwrap();
+        let a12 = loc_school.lessons.iter().find(|l| l.code == "A12").unwrap();
+        assert_ne!(b5.title, a12.title, "RG-4: B5 and A12 localized titles must be distinct");
+        assert!(
+            b5.title.to_ascii_lowercase().contains("qual")
+                || b5.title.to_ascii_lowercase().contains("test")
+                || b5.title.to_ascii_lowercase().contains("trial")
+                || b5.title.to_ascii_lowercase().contains("school"),
+            "RG-4: B5 localized title got {:?}",
+            b5.title
+        );
+    }
+
+    // RG-2: B3 stop gate has flags=0x1 (`distance_m=160.392, thresholds=[18.1, 28.1, 34.1]`):
+    // stopping 25 m early (`135.4 m`, diff = -25.0 < -18.1) MUST be rejected (`grade = 0`), and
+    // stopping 25 m late (`185.4 m`, diff = +25.0 -> Silver 3) must LATCH Silver even if later at 160.4 m!
+    let b3 = school.lessons.iter().find(|l| l.code == "B3").unwrap();
+    let mut b3_early = SchoolTriggerSession::for_lesson(b3);
+    b3_early.update_with_inputs(100.0, 0.0, 1.0, 0.0, 0.0, Some(114.5), false, 0.1);
+    b3_early.update_with_inputs(0.5, 0.0, 0.0, 1.0, 0.0, Some(135.4), false, 0.1);
+    assert!(
+        !b3_early.triggered_finish_event(),
+        "RG-2: stopping 25 m early on flags&1 stop gate must NOT pass Bronze/Silver"
+    );
+
+    let mut b3_latch = SchoolTriggerSession::for_lesson(b3);
+    b3_latch.update_with_inputs(100.0, 0.0, 1.0, 0.0, 0.0, Some(114.5), false, 0.1);
+    b3_latch.update_with_inputs(0.5, 0.0, 0.0, 1.0, 0.0, Some(185.4), false, 0.1); // latches Silver (3)
+    b3_latch.update_with_inputs(0.5, 0.0, 0.0, 1.0, 0.0, Some(160.4), false, 0.1); // cannot upgrade to Gold!
+    assert_eq!(
+        b3_latch.evaluate_exercise_grade(8.5, b3),
+        Ok(SchoolMedal::Silver),
+        "RG-2: first-touch latch must hold Silver and refuse upgrade to Gold"
+    );
+
+    // RG-11: SeverityMax caps Gold -> Silver (sev=2) / Bronze (sev=4), skipped on B5/A12; obstacle hit fails.
+    let mut b3_dmg = SchoolTriggerSession::for_lesson(b3);
+    b3_dmg.update_with_inputs(100.0, 0.0, 1.0, 0.0, 0.0, Some(114.5), false, 0.1);
+    b3_dmg.update_with_inputs(0.5, 0.0, 0.0, 1.0, 0.0, Some(160.4), false, 0.1);
+    b3_dmg.record_damage_severity(2);
+    assert_eq!(b3_dmg.evaluate_exercise_grade(8.5, b3), Ok(SchoolMedal::Silver));
+    b3_dmg.record_damage_severity(4);
+    assert_eq!(b3_dmg.evaluate_exercise_grade(8.5, b3), Ok(SchoolMedal::Bronze));
+    b3_dmg.record_obstacle_hit();
+    assert!(b3_dmg.evaluate_exercise_grade(8.5, b3).is_err(), "RG-11: obstacle hit must fail");
+
+    let b5_lesson = school.lessons.iter().find(|l| l.code == "B5").unwrap();
+    let mut b5_dmg = SchoolTriggerSession::for_lesson(b5_lesson);
+    b5_dmg.update_with_inputs(90.0, 0.0, 1.0, 0.0, 0.0, Some(50.0), false, 0.1);
+    b5_dmg.record_damage_severity(5);
+    assert_eq!(
+        b5_dmg.evaluate_exercise_grade(70.0, b5_lesson),
+        Ok(SchoolMedal::Gold),
+        "RG-11: B5 must exempt car damage from SeverityMax cap"
+    );
+
+    // RG-3: B2 zone[1] (`min=0, max=40 km/h` from target=20 ± 20 fallback) fails if speed > 40 km/h!
+    if let Some(root) = game_root() {
+        let b2_dls_path = root.join("Maps/track-87_M.dls");
+        if b2_dls_path.is_file() {
+            let b2_dls = DlsFile::parse(&std::fs::read(&b2_dls_path).unwrap()).unwrap();
+            let b2 = school.lessons.iter().find(|l| l.code == "B2").unwrap();
+            let mut b2_fast = SchoolTriggerSession::for_lesson_with_dls(b2, Some(&b2_dls));
+            b2_fast.update_with_inputs(55.0, 0.0, 1.0, 0.0, 0.0, Some(795.0), false, 0.1);
+            assert!(
+                b2_fast.evaluate_pass().is_err(),
+                "RG-3: exceeding B2 zone[1] 40 km/h ceiling (min=0) must fail"
+            );
+        }
+    }
+
+    // RG-5: Pacenote default 4.0 s, no 38 m floor / 145 m cap, AND prefixed onto NEXT note,
+    // explicit DISTANCE_CALL (13) required for numeric straight distance calls & clears pending AND!
+    let catalog = game_root().map_or_else(
+        || PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        |r| PaceNoteCatalog::load_from_game_root(&r),
+    );
+    let mut sched = PaceNoteScheduler::new(
+        vec![
+            DlsCalloutNote { note_id: 4, flags: 0, distance_m: 25.0 },
+            DlsCalloutNote { note_id: 5, flags: 0, distance_m: 45.0 }, // 20m -> snaps to 15 -> pending AND before note 2!
+            DlsCalloutNote { note_id: 2, flags: 0, distance_m: 145.0 }, // 100m gap WITHOUT id=13 -> SILENT numeric!
+            DlsCalloutNote { note_id: 8, flags: 0, distance_m: 245.0 }, // 100m WITH id=13 -> calls 100!
+            DlsCalloutNote { note_id: DISTANCE_CALL_NOTE_ID, flags: 0, distance_m: 246.0 },
+            DlsCalloutNote { note_id: 3, flags: 0, distance_m: 345.0 },
+            DlsCalloutNote { note_id: 6, flags: 0, distance_m: 700.0 },
+        ],
+        catalog,
+    );
+    assert_eq!(sched.callout_lead_s(), DEFAULT_CALLOUT_LEAD_S);
+    assert_eq!(DEFAULT_CALLOUT_LEAD_S, 4.0);
+    // Stationary on start line: note 25 m ahead must NOT fire prematurely (no bogus 38 m floor!).
+    assert!(sched.update(0.0, 0.0, 0.016).is_empty(), "RG-5: stationary car must not trigger 25 m note");
+    // Fire note 0 (25 m) & note 1 (45 m): note 1 gets prefixed `and.ogg` (not trailing on note 0)!
+    let f0 = sched.update(10.0, 5.0, 0.016); // lead=20m -> 30 >= 25 (fires note 0 only)
+    assert_eq!(f0.len(), 1);
+    assert!(
+        !f0[0].voice_clips.iter().any(|p| p.file_name().is_some_and(|n| n == "and.ogg")),
+        "RG-5: AND must NOT trail note A"
+    );
+    let f1 = sched.update(30.0, 5.0, 0.016); // lead=20m -> 50 >= 45 (fires note 1 with leading AND!)
+    assert_eq!(f1.len(), 1);
+    if !f1[0].voice_clips.is_empty() {
+        assert!(
+            f1[0].voice_clips[0].file_name().is_some_and(|n| n == "and.ogg"),
+            "RG-5: AND must prefix note B, got {:?}",
+            f1[0].voice_clips
+        );
+    }
+    assert_eq!(f1[0].hud_note.next_gap_m, None, "RG-5: gap without DISTANCE_CALL (13) must stay silent");
+    let f23 = sched.update(250.0, 5.0, 0.016);
+    let note8 = f23.iter().find(|t| t.hud_note.note_id == 8).expect("note 8 fired");
+    assert_eq!(note8.hud_note.next_gap_m, Some(100), "RG-5: explicit DISTANCE_CALL (13) emits 100 m");
+    // At 200 km/h (55.56 m/s), lead = 222.2 m (> old 145 m cap), so 700 m note fires at 485 m!
+    let f_fast = sched.update(485.0, 55.56, 0.016);
+    assert!(
+        f_fast.iter().any(|t| (t.hud_note.note_distance_m - 700.0).abs() < 1e-3),
+        "RG-5: at 55.56 m/s (lead=222 m), 700 m note must fire at 485 m (no 145 m cap)"
+    );
+
+    // RG-6, RG-8, RG-9: Championship retirement + Hotseat DNF turn advance + retail service schedule
+    // (20/none/20/40/none/none) + AI Rookie/Pro/Champion & wet par multipliers + hierarchical repair subtree.
+    assert_eq!(retail_service_after_minutes(0, 7), Some(20));
+    assert_eq!(retail_service_after_minutes(1, 7), None);
+    assert_eq!(retail_service_after_minutes(2, 7), Some(20));
+    assert_eq!(retail_service_after_minutes(3, 7), Some(40));
+    assert_eq!(retail_service_after_minutes(4, 7), None);
+    assert_eq!(retail_service_after_minutes(5, 7), None);
+    assert_eq!(retail_service_after_minutes(6, 7), None);
+    assert!((retail_ai_par_multiplier(1, 10, false) - 1.30).abs() < 1e-4);
+    assert!((retail_ai_par_multiplier(1, 20, false) - 1.30).abs() < 1e-4);
+    assert!((retail_ai_par_multiplier(2, 10, false) - 1.11).abs() < 1e-4);
+    assert!((retail_ai_par_multiplier(3, 10, false) - 1.00).abs() < 1e-4);
+    assert!((retail_ai_par_multiplier(3, 10, true) - 1.09).abs() < 1e-4);
+
+    // Hierarchical repair tree billing (`HubLB` -> `damper_LB` -> `driveshaft_LB`):
+    let hier_ini = concat!(
+        "3\n",
+        "{\n151\n8\nHubLB\n180.0\n0.0\n0.0\n100.0\n0.0\n0.0\n",
+        "  {\n141\n6\ndamper_LB\n180.0\n0.0\n0.0\n100.0\n0.0\n0.0\n",
+        "    {\n142\n8\ndriveshaft_LB\n180.0\n0.0\n0.0\n100.0\n0.0\n0.0\n}\n",
+        "  }\n",
+        "}\n",
+    );
+    let hier_tree = RepairPartTree::parse_bytes(hier_ini.as_bytes()).unwrap();
+    let mut hub_dmg = VehicleDamageState::default();
+    hub_dmg.hub_damage[2] = 0.6;
+    hub_dmg.damper_fade[2] = 0.6;
+    let sp_hier = ServiceParkSession::from_damage("T".into(), 0, Some(&hier_tree), &hub_dmg, 20, 4, 6);
+    assert_eq!(sp_hier.items.len(), 1, "RG-9: parent HubLB covers descendant damper_LB");
+    let expected_sub = 840.0 * 1.2 * 0.075;
+    assert!(
+        (sp_hier.items[0].repair_time_s - expected_sub).abs() < 1e-3,
+        "RG-9: HubLB must bill full subtree (840 s * 1.2 * 0.075 = {expected_sub}), got {}",
+        sp_hier.items[0].repair_time_s
+    );
+    let _ = sp_hier.apply_repairs(&mut hub_dmg);
+    assert_eq!(hub_dmg.hub_damage[2], 0.0);
+    assert_eq!(hub_dmg.damper_fade[2], 0.0, "RG-9: repairing HubLB must repair covered child damper_LB");
+
+    // Hotseat DNF advances turn; Championship retirement marks player DNF & finishes rally.
+    let mut hs = HotseatSession::new_hotseat(
+        "Maps/track-10_O".into(),
+        "Harwood".into(),
+        "dry".into(),
+        vec!["P1".into(), "P2".into()],
+    );
+    let msg_dnf = hs.record_active_driver_retirement();
+    assert!(msg_dnf.contains("P2") && hs.active_driver_idx == 1 && hs.drivers[0].retired);
+    let _ = hs.record_active_driver_run(180.0, 0.0);
+    assert!(hs.round_complete && hs.sorted_standings()[0].name == "P2");
+
+    let rally = SeasonRally {
+        name: "Test".into(),
+        setup: SeasonRallySetup::default(),
+        stages: (0..3)
+            .map(|i| SeasonStageSlot {
+                season_tier: 1,
+                stage_index: i,
+                stage_id: 10 + i as u32,
+                time_of_day: 0,
+                tint_set: 0,
+                hour: 9 + i,
+                minute: 0,
+            })
+            .collect(),
+    };
+    let ai = AiDriverRoster {
+        drivers: vec![AiDriverProfile {
+            name: "AI 1".into(),
+            codriver: "Co".into(),
+            photo_id: 0,
+            technique: 5,
+            temperament: 0,
+            gravel_skill: 5,
+            tarmac_skill: 5,
+            snow_skill: 5,
+            wet_skill: 5,
+            speed: 5,
+            endurance: 5,
+            physical_condition: 9,
+            history_string_id: 0,
+            nationality: 1,
+        }],
+    };
+    let mut camp = RallyCampaign::from_season_rally(
+        &rally,
+        0,
+        1,
+        1,
+        &GameCatalog::default(),
+        &StageParTimes::default(),
+        ai,
+        "Player",
+    );
+    let ret_msg = camp.record_player_retirement(VehicleDamageState::default(), None);
+    assert!(ret_msg.contains("DNF") && camp.rally_finished);
+    assert!(camp.standings.iter().find(|s| s.is_player).unwrap().retired);
+    assert_eq!(camp.championship_points.get("Player").copied().unwrap_or(0), 0);
+
+    // RG-7, RG-8, RG-10, RG-12, RG-13: StageSession gates, progressive false starts, Champion heli,
+    // respawn_on_contact offstage, 1800 s total-time limit, 7.0 s countdown + GO-tick dt, StopControl.
+    let dl = straight_driveline(100, 5.0);
+    let markers = DlsStageMarkers {
+        start_m: 10.0,
+        split1_m: Some(150.0),
+        split2_m: Some(300.0),
+        finish_m: 400.0,
+        stop_control_m: Some(450.0),
+    };
+    let make_s = |skip: bool| {
+        StageSession::from_parts(
+            "Wave4".into(),
+            10,
+            dl.clone(),
+            markers,
+            PaceNoteScheduler::new(Vec::new(), PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"))),
+            Vec3::new(0.0, -10.0, 0.0),
+            skip,
+        )
+    };
+
+    // RG-8: progressive Championship false starts [10, 15, 30, 600] + 4th exclusion.
+    for (prior, exp_pen, exp_excluded) in [
+        (0u32, RALLY_FALSE_START_PENALTIES_S[0], false),
+        (1, RALLY_FALSE_START_PENALTIES_S[1], false),
+        (2, RALLY_FALSE_START_PENALTIES_S[2], false),
+        (3, RALLY_FALSE_START_PENALTIES_S[3], true),
+    ] {
+        let mut s = make_s(false);
+        s.set_championship_false_starts(true, prior);
+        let jump_v = vehicle_at(Vec3::new(0.0, -11.0, 0.0), Vec3::new(0.0, -5.0, 0.0));
+        let evs = s.update(&jump_v, &CarInputs::default(), 0.1);
+        assert!((s.penalties_s - exp_pen).abs() < 1e-4, "prior={prior}: expected {exp_pen}, got {}", s.penalties_s);
+        assert!(evs.iter().any(|e| matches!(e, StageEvent::FalseStart { penalty_s } if (*penalty_s - exp_pen).abs() < 1e-4)));
+        if exp_excluded {
+            assert!(matches!(
+                s.phase,
+                StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::FalseStartExclusion)
+            ));
+        } else {
+            assert!(matches!(s.phase, StagePhase::Running));
+        }
+    }
+
+    // RG-13: 7.0 s countdown accumulates `dt` on the GO crossing frame!
+    let mut s_go = make_s(false);
+    assert_eq!(DEFAULT_COUNTDOWN_S, 7.0);
+    s_go.phase = StagePhase::Countdown { remaining_s: 0.02 };
+    let ev_go = s_go.update(&vehicle_at(Vec3::new(0.0, -10.0, 0.0), Vec3::ZERO), &CarInputs::default(), 0.05);
+    assert!(ev_go.iter().any(|e| matches!(e, StageEvent::CountdownBeep(0))));
+    assert!(matches!(s_go.phase, StagePhase::Running));
+    assert!((s_go.race_time_s - 0.05).abs() < 1e-6, "RG-13: GO tick must accumulate dt (0.05 s)");
+
+    // RG-13: 1800 s stage limit checks `total_time_s()` INCLUDING penalties (`RBR!0x0057a3b9`).
+    let mut s_lim = make_s(true);
+    s_lim.race_time_s = 1792.0;
+    s_lim.penalties_s = 10.0; // total = 1802 >= 1800
+    let _ = s_lim.update(&vehicle_at(Vec3::new(0.0, -20.0, 0.0), Vec3::ZERO), &CarInputs::default(), 0.05);
+    assert!(matches!(
+        s_lim.phase,
+        StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TimeLimitExceeded)
+    ));
+
+    // RG-13: StopControl waits up to 20 s with frozen clock, finishing immediately when stopped inside sphere.
+    let mut s_sc = make_s(true);
+    s_sc.set_stop_control_sphere(
+        Some(DlsSphere {
+            center: [0.0, -440.0, 0.0],
+            radius: 15.0,
+        }),
+        true,
+    );
+    s_sc.race_time_s = 50.0;
+    for y in (20..=405).step_by(20) {
+        let _ = s_sc.update(&vehicle_at(Vec3::new(0.0, -(y as f32), 0.0), Vec3::new(0.0, -20.0, 0.0)), &CarInputs::default(), 0.1);
+    }
+    let StagePhase::StopControl { result: sc_res, .. } = &s_sc.phase else {
+        panic!("RG-13: crossing finish_m with StopControl enabled must enter StopControl, got {:?}", s_sc.phase);
+    };
+    let frozen_t = sc_res.total_time_s;
+    // Driving past finish inside StopControl does NOT advance frozen race clock!
+    let _ = s_sc.update(&vehicle_at(Vec3::new(0.0, -438.0, 0.0), Vec3::new(0.0, -10.0, 0.0)), &CarInputs::default(), 0.1);
+    assert!(matches!(s_sc.phase, StagePhase::StopControl { .. }));
+    // Coming to a stop (<= 1 km/h) inside StopControl sphere finishes immediately at frozen clock!
+    let ev_fin = s_sc.update(&vehicle_at(Vec3::new(0.0, -440.0, 0.0), Vec3::ZERO), &CarInputs::default(), 0.1);
+    assert!(ev_fin.iter().any(|e| matches!(e, StageEvent::StageFinished { total_time_s } if (*total_time_s - frozen_t).abs() < 1e-4)));
+    assert!(matches!(s_sc.phase, StagePhase::Finished(ref r) if (r.total_time_s - frozen_t).abs() < 1e-4));
+
+    // RG-10 & RG-7: Champion tier spectator incident summons 24 s rescue helicopter (blocks CFH)
+    // and `brake_wall_respawn_hit` arms 1.0 s off-stage retirement!
+    let mut s_champ = make_s(true);
+    s_champ.set_outside_assistance_rule(OutsideAssistanceRule::SeasonTier(3));
+    s_champ.race_time_s = 10.0;
+    let out = s_champ.handle_spectator_incident();
+    assert!(matches!(out, Some(SpectatorIncidentOutcome::RescueHelicopterArmed { .. })));
+    assert_eq!(s_champ.can_call_for_help(Vec3::ZERO), Err(CallForHelpRejectReason::RetireArmed));
+    for _ in 0..241 {
+        let _ = s_champ.update(&vehicle_at(Vec3::new(0.0, -20.0, 0.0), Vec3::ZERO), &CarInputs::default(), 0.1);
+    }
+    assert!(matches!(
+        s_champ.phase,
+        StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::SpectatorIncident)
+    ));
+    assert_eq!(RESCUE_HELICOPTER_RETIRE_DELAY_S, 24.0);
+
+    let mut s_bw = make_s(true);
+    let mut bw_veh = vehicle_at(Vec3::new(0.0, -20.0, 0.0), Vec3::ZERO);
+    bw_veh.brake_wall_respawn_hit = true;
+    let _ = s_bw.update(&bw_veh, &CarInputs::default(), 0.1);
+    assert!(s_bw.is_retire_armed(), "RG-10: brake_wall_respawn_hit must arm off-stage retirement");
+    bw_veh.brake_wall_respawn_hit = false;
+    for _ in 0..12 {
+        let _ = s_bw.update(&bw_veh, &CarInputs::default(), 0.1);
+    }
+    assert!(matches!(
+        s_bw.phase,
+        StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::OffStage)
+    ));
+
+    // RG-12: TelemetryData::total_steps uses vehicle.physics_steps when non-zero!
+    let veh_phys = VehicleState {
+        physics_steps: 1500,
+        ..VehicleState::default()
+    };
+    let pkt = NgpTelemetryPacket::from_live(&s_bw, &veh_phys, &CarInputs::default(), None, None, 0.016);
+    assert_eq!(pkt.total_steps, 1500, "RG-12: total_steps must come from physics substep counter");
 }

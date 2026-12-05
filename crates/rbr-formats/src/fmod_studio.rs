@@ -788,6 +788,8 @@ pub struct FmodLayerInstrument {
     pub has_authored_routing: bool,
     /// Pitch automation curves (`PROP pid == 1`, mapped to semitones, summed).
     pub pitch_semitone_curves: Vec<FmodBoundCurve>,
+    /// Authored FMOD `INST+33` trigger probability in `[0.0, 100.0]` (`100.0` = always play).
+    pub probability_pct: f32,
 }
 
 /// FMOD `FMOD_DSP_THREE_EQ_CROSSOVERSLOPE_TYPE` (`PMEF` int param 5).
@@ -948,13 +950,17 @@ pub enum FmodDspEffectKind {
     Other { dsp_type: u32 },
 }
 
-/// One parsed bus DSP effect (`BEFB` + `PMEF`) from `LIST[BEFX]`.
+/// One parsed bus DSP effect (`BEFB` + `PMEF` + `PRPS` parameter automations) from `LIST[BEFX]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FmodBusEffect {
     pub guid: FmodGuid,
     pub dsp_type: u32,
     pub bypassed: bool,
     pub kind: FmodDspEffectKind,
+    /// All authored `BEFF/LIST[PRPS]` DSP parameter automation curves `(pid >= 1000, bound_curve)`
+    /// across `Lowpass`, `LowpassSimple`, `HighpassSimple`, `ThreeEq`, `ParamEq`, `SfxReverb`, and
+    /// `ConvolutionReverb` (`RF-14` / `RA-5`).
+    pub param_curves: Vec<(u32, FmodBoundCurve)>,
 }
 
 /// Resolved FMOD Studio event graph (e.g. `event:/engine_int`, `event:/engine_ext`, `event:/turbo`).
@@ -2229,6 +2235,7 @@ struct RawInst {
     volume_db: f32,
     pitch_semitones: f32,
     loop_count: i32,
+    probability_pct: f32,
     autopitch_param: Option<String>,
     autopitch_root: f32,
     output_gbus: FmodGuid,
@@ -2245,6 +2252,12 @@ fn parse_inst_chunk(
     let volume_db = f32::from_le_bytes(b[16..20].try_into().ok()?);
     let pitch_semitones = f32::from_le_bytes(b[20..24].try_into().ok()?);
     let loop_count = i32::from_le_bytes(b[24..28].try_into().ok()?);
+    let raw_prob = f32::from_le_bytes(b[33..37].try_into().ok()?);
+    let probability_pct = if raw_prob.is_finite() && raw_prob > 0.0 {
+        raw_prob.clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
     let ap_guid = FmodGuid::from_slice(&b[53..69]).unwrap_or_default();
     let autopitch_root = f32::from_le_bytes(b[69..73].try_into().ok()?);
     let output_gbus = FmodGuid::from_slice(&b[83..99]).unwrap_or_default();
@@ -2272,6 +2285,7 @@ fn parse_inst_chunk(
             0.0
         },
         loop_count,
+        probability_pct,
         autopitch_param,
         autopitch_root,
         output_gbus,
@@ -2879,6 +2893,7 @@ fn parse_beff_effect(befb: &[u8], pmef: &[u8], props: &ParsedProps) -> Option<Fm
         dsp_type,
         bypassed,
         kind,
+        param_curves: props.dsp_param_curves.clone(),
     })
 }
 
@@ -3080,6 +3095,7 @@ fn build_layer_instrument(
         output_bus: output_gbus,
         has_authored_routing: !output_gbus.is_zero(),
         pitch_semitone_curves,
+        probability_pct: inst.probability_pct,
     }
 }
 

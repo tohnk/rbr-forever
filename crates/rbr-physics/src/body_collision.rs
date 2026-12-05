@@ -51,6 +51,14 @@ pub enum DynamicPropKind {
 pub struct DynamicPropBody {
     pub id: u32,
     pub kind: DynamicPropKind,
+    /// Unified render `source_prop_id` linking this tumbling rigid body back to its authored stage
+    /// mesh (`prop_id` on BTB `CollisionModel == 1`, or `lbs_prop_key(object_id)` on classic `.lbs`
+    /// `(1,6)` `InteractiveObjects`, `RR-10`).
+    pub source_prop_id: Option<u32>,
+    /// Initial center position in physics RH Z-up world space at the instant of knockdown (m).
+    pub initial_pos_phys: Vec3,
+    /// Initial orientation in physics RH Z-up world space at the instant of knockdown.
+    pub initial_rot_phys: Quat,
     /// Center position in physics RH Z-up world space (m).
     pub pos_phys: Vec3,
     /// Rigid-body orientation in physics RH Z-up world space.
@@ -74,6 +82,15 @@ impl DynamicPropBody {
     #[must_use]
     pub fn render_model_matrix(&self) -> Mat4 {
         body_to_render_mat4(self.pos_phys, self.rot_phys)
+    }
+
+    /// Computes the LH Y-up world-space rigid delta matrix (`live * initial.inverse()`) so an
+    /// authored `.lbs` `(1,6)` or BTB static placement matrix `init_mat` transforms smoothly with
+    /// zero discontinuity at impact while preserving scale and handedness (`RR-10`).
+    #[must_use]
+    pub fn render_delta_matrix(&self) -> Mat4 {
+        let init = body_to_render_mat4(self.initial_pos_phys, self.initial_rot_phys);
+        self.render_model_matrix() * init.inverse()
     }
 
     /// Spawns a tumbling detached car panel inheriting the parent chassis's world velocity and
@@ -144,6 +161,9 @@ impl DynamicPropBody {
         Self {
             id,
             kind: DynamicPropKind::DetachedCarPanel(panel),
+            source_prop_id: None,
+            initial_pos_phys: world_pos,
+            initial_rot_phys: car_rot_phys,
             pos_phys: world_pos,
             rot_phys: car_rot_phys,
             vel_phys,
@@ -311,6 +331,10 @@ pub struct ChassisStepReport {
     pub broken_props_delta: u32,
     pub water_depth_m: f32,
     pub brake_wall_active: bool,
+    /// `true` when overlapping a signal-only `0x4000` brake-wall segment (`RBR!0x004991c0` Rally School obstacle).
+    pub soft_brake_wall_hit: bool,
+    /// `true` when overlapping a `0x8000` respawn-on-contact brake-wall segment (`RBR!0x004e4570`).
+    pub brake_wall_respawn_hit: bool,
     pub spectator_zone_hit: bool,
     /// Peak impact impulse (N·s) accumulated near each wheel corner `[LF, RF, LB, RB]`.
     pub wheel_corner_impulses_ns: [f32; 4],
@@ -1651,6 +1675,13 @@ pub fn step_chassis_collision(
                 let id = *next_dynamic_prop_id;
                 *next_dynamic_prop_id = next_dynamic_prop_id.wrapping_add(1);
                 let spec_opt = stage.breakable_prop_spec(prop_id);
+                let source_prop_id = if let Some(oid) = spec_opt.and_then(|s| s.lbs_object_id) {
+                    let key = crate::collision::lbs_prop_key(oid);
+                    knocked_props.insert(key);
+                    Some(key)
+                } else {
+                    Some(prop_id)
+                };
                 let eff_mass = spec_opt.map_or(prop_mass, |s| s.mass_kg).max(6.0);
                 let is_post = spec_opt.map_or(very_soft || prop_mass <= 45.0, |s| s.is_fence);
                 let launch_dir = (-normal).normalize_or(Vec3::Y);
@@ -1704,6 +1735,9 @@ pub fn step_chassis_collision(
                     DynamicPropBody {
                         id,
                         kind,
+                        source_prop_id,
+                        initial_pos_phys: pos_phys,
+                        initial_rot_phys: rot_phys,
                         pos_phys,
                         rot_phys,
                         vel_phys: prop_vel,
@@ -1776,52 +1810,58 @@ pub fn step_chassis_collision(
     // are signal-only: they emit `CSigCarBrakeWallPenetration` and return `0`, applying neither
     // `0x004e7ad0` friction nor `0x00529640`/`0x004e3a10` boundary forces.
     let cog_xy = Vec2::new(cog_pos.x, cog_pos.y);
-    if let Some(bw) = stage.query_brake_wall(cog_xy, BRAKE_WALL_BUFFER_M)
-        && !bw.soft_only
-    {
-        report.brake_wall_active = true;
-        let mg = safe_mass * 9.81;
-
-        // 4a. Exact `RBR!0x004e7ad0` (`wall_friction`) progressive off-track slowing force +
-        //     `LEVER_ARM = (0, 0, -0.3)` torque + yaw damping when inside the brake-wall ribbon.
-        //     Planar zero-Z drag is intentionally preserved (documented Tier 3 divergence vs
-        //     native `0x004e7ad0` scaling 3D velocity by `-f_mag / |v_horiz|`).
-        if bw.ribbon_penetration > 0.0 {
-            let v_horiz = Vec3::new(linear_vel.x, linear_vel.y, 0.0);
-            let v_len = v_horiz.length();
-            if v_len > 0.001 {
-                let wall_weight = (bw.ribbon_penetration * 3.0).clamp(0.0, 1.0);
-                let low_speed_weight = (v_len * 2.0).clamp(0.0, 1.0);
-                let high_speed_weight = (v_len * 0.01).clamp(0.0, 1.0);
-                let support_z = (total_force.z + mg).max(0.0);
-                let f_mag = (high_speed_weight * 0.5 + low_speed_weight * 0.3)
-                    * wall_weight
-                    * support_z;
-                let f_wall = -(v_horiz / v_len) * f_mag;
-                let lever = Vec3::new(0.0, 0.0, -0.3);
-                let mut t_wall = lever.cross(f_wall);
-                let yaw_weight = (angular_vel.z * 2.5).clamp(-1.0, 1.0);
-                t_wall.z += yaw_weight * low_speed_weight * wall_weight * support_z * -0.3;
-                *total_force += f_wall;
-                *total_torque += t_wall;
-            }
+    if let Some(bw) = stage.query_brake_wall(cog_xy, BRAKE_WALL_BUFFER_M) {
+        if bw.soft_only {
+            report.soft_brake_wall_hit = true;
         }
+        if bw.respawn_on_contact {
+            report.brake_wall_respawn_hit = true;
+        }
+        if !bw.soft_only {
+            report.brake_wall_active = true;
+            let mg = safe_mass * 9.81;
 
-        // 4b. Exact `RBR!0x00529640` outward-velocity brake-wall stop (`BrakeWallBuffer = 2.0 m`,
-        //     `BrakeWallFactor = 2.0`): acts ONLY on outward velocity (`v_in < 0.0`), applying
-        //     zero lateral restoring force when moving parallel or inward.
-        let n3 = Vec3::new(bw.inward_normal.x, bw.inward_normal.y, 0.0);
-        let v_in = linear_vel.dot(n3);
-        if v_in < 0.0 {
-            let d_rem = bw.dist_to_outer_m - BRAKE_WALL_BUFFER_M;
-            let mut dv = -v_in;
-            if d_rem > 0.01 {
-                let a = (v_in * v_in) / (d_rem * 2.0);
-                if a > 1e-6 && dt < (-v_in) / a {
-                    dv = (a * BRAKE_WALL_FACTOR * dt).min(-v_in);
+            // 4a. Exact `RBR!0x004e7ad0` (`wall_friction`) progressive off-track slowing force +
+            //     `LEVER_ARM = (0, 0, -0.3)` torque + yaw damping when inside the brake-wall ribbon.
+            //     Planar zero-Z drag is intentionally preserved (documented Tier 3 divergence vs
+            //     native `0x004e7ad0` scaling 3D velocity by `-f_mag / |v_horiz|`).
+            if bw.ribbon_penetration > 0.0 {
+                let v_horiz = Vec3::new(linear_vel.x, linear_vel.y, 0.0);
+                let v_len = v_horiz.length();
+                if v_len > 0.001 {
+                    let wall_weight = (bw.ribbon_penetration * 3.0).clamp(0.0, 1.0);
+                    let low_speed_weight = (v_len * 2.0).clamp(0.0, 1.0);
+                    let high_speed_weight = (v_len * 0.01).clamp(0.0, 1.0);
+                    let support_z = (total_force.z + mg).max(0.0);
+                    let f_mag = (high_speed_weight * 0.5 + low_speed_weight * 0.3)
+                        * wall_weight
+                        * support_z;
+                    let f_wall = -(v_horiz / v_len) * f_mag;
+                    let lever = Vec3::new(0.0, 0.0, -0.3);
+                    let mut t_wall = lever.cross(f_wall);
+                    let yaw_weight = (angular_vel.z * 2.5).clamp(-1.0, 1.0);
+                    t_wall.z += yaw_weight * low_speed_weight * wall_weight * support_z * -0.3;
+                    *total_force += f_wall;
+                    *total_torque += t_wall;
                 }
             }
-            *linear_vel += n3 * dv;
+
+            // 4b. Exact `RBR!0x00529640` outward-velocity brake-wall stop (`BrakeWallBuffer = 2.0 m`,
+            //     `BrakeWallFactor = 2.0`): acts ONLY on outward velocity (`v_in < 0.0`), applying
+            //     zero lateral restoring force when moving parallel or inward.
+            let n3 = Vec3::new(bw.inward_normal.x, bw.inward_normal.y, 0.0);
+            let v_in = linear_vel.dot(n3);
+            if v_in < 0.0 {
+                let d_rem = bw.dist_to_outer_m - BRAKE_WALL_BUFFER_M;
+                let mut dv = -v_in;
+                if d_rem > 0.01 {
+                    let a = (v_in * v_in) / (d_rem * 2.0);
+                    if a > 1e-6 && dt < (-v_in) / a {
+                        dv = (a * BRAKE_WALL_FACTOR * dt).min(-v_in);
+                    }
+                }
+                *linear_vel += n3 * dv;
+            }
         }
     }
 

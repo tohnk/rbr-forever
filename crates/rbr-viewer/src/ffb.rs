@@ -1,0 +1,997 @@
+//! Signed constant-force steering-wheel Force Feedback backend (`RBR!0x004c8c60..0x004c8dc0`,
+//! `RBR!0x004e76c0`, `NGP.dll!0x1003f640`; `RR-3`).
+//!
+//! Retail RBR drives force-feedback steering wheels through a single persistent signed
+//! `GUID_ConstantForce` (`DICONSTANTFORCE::lMagnitude` in `-10_000..=+10_000`) updated at high
+//! cadence rather than unsigned gamepad vibration motors. `gilrs` 0.11 only exposes
+//! `BaseEffectType::{Weak, Strong}` (unsigned rumble), so this module provides:
+//!
+//! 1. Pure signed constant-force scaling & wire encoders (`[-10_000, +10_000]` DirectInput /
+//!    Apple `ForceFeedback.framework`, `[-32_767, +32_767]` Linux `evdev` `FF_CONSTANT`, and
+//!    USB HID PID 1.01 Set Constant Force packets).
+//! 2. A high-cadence lock-free [`ConstantForceController`] worker thread (`60..=1000 Hz`, default
+//!    `360 Hz`) streaming signed torque directly to a connected [`ConstantForceBackend`], while
+//!    silencing immediately on pause, menu open, focus loss, or shutdown.
+//! 3. Native OS constant-force wheel probes (`ForceFeedback.framework` on macOS via `dlopen`,
+//!    `/dev/input/event*` `EVIOCSFF` `FF_CONSTANT` on Linux), cleanly returning disconnected when
+//!    no constant-force steering wheel is attached so gamepads fall back to `gilrs` rumble.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+/// DirectInput / Apple `ForceFeedback.framework` full-scale signed constant-force magnitude
+/// (`DI_FFNOMINALMAX` / `FF_FFNOMINALMAX`, `RBR!0x004c8c60`).
+pub const DI_FF_NOMINALMAX: i32 = 10_000;
+
+/// Default constant-force streaming cadence (Hz), matching modern sim-wheel & NGP `ffbRate` usage.
+pub const DEFAULT_FFB_RATE_HZ: u32 = 360;
+/// Minimum allowed constant-force update rate (Hz).
+pub const MIN_FFB_RATE_HZ: u32 = 60;
+/// Maximum allowed constant-force update rate (Hz).
+pub const MAX_FFB_RATE_HZ: u32 = 1_000;
+
+/// Converts normalized signed steering FFB output (`-1.0..=+1.0`) to a signed DirectInput /
+/// `ForceFeedback.framework` constant-force magnitude in `-10_000..=+10_000`.
+///
+/// Strictly preserves torque polarity (sign) and maps non-finite inputs safely to `0`.
+#[must_use]
+pub fn compute_constant_force_magnitude(ffb_output: f32) -> i32 {
+    if !ffb_output.is_finite() {
+        return 0;
+    }
+    (ffb_output.clamp(-1.0, 1.0) * DI_FF_NOMINALMAX as f32)
+        .round()
+        .clamp(-DI_FF_NOMINALMAX as f32, DI_FF_NOMINALMAX as f32) as i32
+}
+
+/// Converts signed DirectInput magnitude (`-10_000..=+10_000`) to Linux `evdev`
+/// `ff_constant_effect.level` (`-32_767..=+32_767`), preserving sign.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[must_use]
+pub fn compute_linux_ff_level(di_magnitude: i32) -> i16 {
+    let clamped = di_magnitude.clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX) as i64;
+    ((clamped * 32_767) / i64::from(DI_FF_NOMINALMAX)) as i16
+}
+
+/// Encodes a USB HID PID 1.01 Set Constant Force output report (Report ID `0x05`,
+/// Effect Block Index `1`, signed 16-bit little-endian magnitude in `-10_000..=+10_000`).
+#[allow(dead_code)]
+#[must_use]
+pub fn encode_hid_pid_constant_force(di_magnitude: i32) -> [u8; 4] {
+    let mag = di_magnitude.clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX) as i16;
+    let [lo, hi] = mag.to_le_bytes();
+    [0x05, 0x01, lo, hi]
+}
+
+/// Trait implemented by native constant-force wheel backends (and mock drivers in unit tests).
+pub trait ConstantForceBackend: Send {
+    /// Human-readable hardware device name.
+    fn device_name(&self) -> &str;
+
+    /// Commands a signed constant-force level in `-10_000..=+10_000`.
+    /// Returns `false` if the device was disconnected or errored irrecoverably.
+    fn set_constant_force(&mut self, di_magnitude: i32) -> bool;
+
+    /// Immediately silences / stops constant-force output (called on pause, focus loss, exit).
+    fn stop(&mut self);
+}
+
+struct ConstantForceShared {
+    target_mag: AtomicI32,
+    active: AtomicBool,
+    rate_hz: AtomicU32,
+    shutdown: AtomicBool,
+    connected: AtomicBool,
+    updates_sent: AtomicU64,
+}
+
+/// Lock-free high-cadence controller for a connected directional constant-force steering wheel.
+///
+/// When no constant-force wheel is attached, no background thread is spawned (`is_connected() ==
+/// false`) and callers cleanly fall back to `gilrs` rumble for gamepads.
+pub struct ConstantForceController {
+    shared: Arc<ConstantForceShared>,
+    device_name: Option<String>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ConstantForceController {
+    /// Creates an inert controller with no attached constant-force hardware (gamepad fallback mode).
+    #[must_use]
+    pub fn disconnected() -> Self {
+        Self {
+            shared: Arc::new(ConstantForceShared {
+                target_mag: AtomicI32::new(0),
+                active: AtomicBool::new(false),
+                rate_hz: AtomicU32::new(DEFAULT_FFB_RATE_HZ),
+                shutdown: AtomicBool::new(false),
+                connected: AtomicBool::new(false),
+                updates_sent: AtomicU64::new(0),
+            }),
+            device_name: None,
+            worker: None,
+        }
+    }
+
+    /// Probes the host OS for an attached constant-force steering wheel and starts a dedicated
+    /// streaming worker thread at `rate_hz` (`60..=1000 Hz`) if one is present.
+    #[must_use]
+    pub fn probe_native(rate_hz: u32) -> Self {
+        match probe_os_backend() {
+            Some(backend) => Self::with_backend(backend, rate_hz),
+            None => Self::disconnected(),
+        }
+    }
+
+    /// Attaches an explicit [`ConstantForceBackend`] (native or test mock) and starts the
+    /// high-cadence constant-force worker thread.
+    #[must_use]
+    pub fn with_backend(mut backend: Box<dyn ConstantForceBackend>, rate_hz: u32) -> Self {
+        let clamped_hz = rate_hz.clamp(MIN_FFB_RATE_HZ, MAX_FFB_RATE_HZ);
+        let device_name = backend.device_name().to_string();
+        let shared = Arc::new(ConstantForceShared {
+            target_mag: AtomicI32::new(0),
+            active: AtomicBool::new(false),
+            rate_hz: AtomicU32::new(clamped_hz),
+            shutdown: AtomicBool::new(false),
+            connected: AtomicBool::new(true),
+            updates_sent: AtomicU64::new(0),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("rbr-ffb-constant-force".to_string())
+            .spawn(move || {
+                let mut was_active = false;
+                let mut last_sent = i32::MIN;
+                while !worker_shared.shutdown.load(Ordering::Acquire) {
+                    let active = worker_shared.active.load(Ordering::Acquire);
+                    if active {
+                        let mag = worker_shared
+                            .target_mag
+                            .load(Ordering::Relaxed)
+                            .clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX);
+                        if !was_active || mag != last_sent {
+                            if !backend.set_constant_force(mag) {
+                                backend.stop();
+                                worker_shared.connected.store(false, Ordering::Release);
+                                break;
+                            }
+                            last_sent = mag;
+                            was_active = true;
+                            worker_shared.updates_sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else if was_active {
+                        let _ = backend.set_constant_force(0);
+                        backend.stop();
+                        was_active = false;
+                        last_sent = 0;
+                    }
+                    let hz = worker_shared
+                        .rate_hz
+                        .load(Ordering::Relaxed)
+                        .clamp(MIN_FFB_RATE_HZ, MAX_FFB_RATE_HZ);
+                    let period_us = (1_000_000u64 / u64::from(hz)).max(500);
+                    thread::sleep(Duration::from_micros(period_us));
+                }
+                let _ = backend.set_constant_force(0);
+                backend.stop();
+            })
+            .ok();
+
+        let connected = worker.is_some();
+        shared.connected.store(connected, Ordering::Release);
+        Self {
+            shared,
+            device_name: connected.then_some(device_name),
+            worker,
+        }
+    }
+
+    /// Returns `true` when a constant-force steering wheel backend is live and streaming.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.shared.connected.load(Ordering::Acquire)
+    }
+
+    /// Name of the connected constant-force wheel, if any.
+    #[must_use]
+    pub fn device_name(&self) -> Option<&str> {
+        if self.is_connected() {
+            self.device_name.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Active update cadence in Hz (`60..=1000`).
+    #[must_use]
+    pub fn rate_hz(&self) -> u32 {
+        self.shared.rate_hz.load(Ordering::Relaxed)
+    }
+
+    /// Updates the constant-force streaming cadence (Hz), clamped to `60..=1000`.
+    #[cfg(test)]
+    pub fn set_rate_hz(&self, rate_hz: u32) {
+        self.shared
+            .rate_hz
+            .store(rate_hz.clamp(MIN_FFB_RATE_HZ, MAX_FFB_RATE_HZ), Ordering::Relaxed);
+    }
+
+    /// Publishes a new signed constant-force target (`-10_000..=+10_000`) with zero throttling.
+    pub fn set_target_magnitude(&self, di_magnitude: i32) {
+        let clamped = di_magnitude.clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX);
+        self.shared.target_mag.store(clamped, Ordering::Relaxed);
+        self.shared.active.store(true, Ordering::Release);
+    }
+
+    /// Immediately zeroes target torque and instructs the worker to stop constant-force output.
+    pub fn stop(&self) {
+        self.shared.target_mag.store(0, Ordering::Relaxed);
+        self.shared.active.store(false, Ordering::Release);
+    }
+
+    /// Most recently published signed constant-force magnitude (`-10_000..=+10_000`).
+    #[cfg(test)]
+    #[must_use]
+    pub fn last_commanded_magnitude(&self) -> i32 {
+        if self.shared.active.load(Ordering::Acquire) {
+            self.shared.target_mag.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+
+    /// Total signed constant-force updates delivered to the backend.
+    #[cfg(test)]
+    #[must_use]
+    pub fn updates_sent(&self) -> u64 {
+        self.shared.updates_sent.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for ConstantForceController {
+    fn drop(&mut self) {
+        self.shared.target_mag.store(0, Ordering::Relaxed);
+        self.shared.active.store(false, Ordering::Release);
+        self.shared.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_os_backend() -> Option<Box<dyn ConstantForceBackend>> {
+    macos::MacOsForceFeedbackBackend::probe().map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_os_backend() -> Option<Box<dyn ConstantForceBackend>> {
+    linux::LinuxEvdevConstantForce::probe().map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn probe_os_backend() -> Option<Box<dyn ConstantForceBackend>> {
+    None
+}
+
+// =================================================================================================
+// macOS native backend: ForceFeedback.framework + IOKit.framework (dynamically loaded via `dlopen`)
+// =================================================================================================
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::ptr;
+
+    use super::{ConstantForceBackend, DI_FF_NOMINALMAX};
+
+    const RTLD_LAZY: c_int = 0x1;
+    const KERN_SUCCESS: c_int = 0;
+    const FF_OK: i32 = 0;
+    const FF_INFINITE: u32 = 0xFFFF_FFFF;
+    const FFEB_NOTRIGGER: u32 = 0xFFFF_FFFF;
+    const FFEFF_OBJECTOFFSETS: u32 = 0x0000_0002;
+    const FFEFF_CARTESIAN: u32 = 0x0000_0010;
+    const FFEP_TYPESPECIFICPARAMS: u32 = 0x0000_0100;
+    const FFEP_NORESTART: u32 = 0x4000_0000;
+    /// Apple `ForceFeedbackConstants.h`: driver cannot live-update a playing effect with `FFEP_NORESTART`.
+    const FFERR_EFFECTPLAYING: i32 = 0x8004_0208u32 as i32;
+    const FFJOFS_X: u32 = 0;
+    const FFSFFC_RESET: u32 = 0x0000_0001;
+    const FFSFFC_SETACTUATORSON: u32 = 0x0000_0010;
+    const FFSFFC_STOPALL: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct FfConstantForce {
+        l_magnitude: i32,
+    }
+
+    #[repr(C)]
+    struct FfEffect {
+        dw_size: u32,
+        dw_flags: u32,
+        dw_duration: u32,
+        dw_sample_period: u32,
+        dw_gain: u32,
+        dw_trigger_button: u32,
+        dw_trigger_repeat_interval: u32,
+        c_axes: u32,
+        rgdw_axes: *mut u32,
+        rgl_direction: *mut i32,
+        lp_envelope: *mut c_void,
+        cb_type_specific_params: u32,
+        lpv_type_specific_params: *mut c_void,
+        dw_start_delay: u32,
+    }
+
+    type FnIoServiceMatching = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type FnIoServiceGetMatchingServices =
+        unsafe extern "C" fn(u32, *mut c_void, *mut u32) -> c_int;
+    type FnIoIteratorNext = unsafe extern "C" fn(u32) -> u32;
+    type FnIoObjectRelease = unsafe extern "C" fn(u32) -> c_int;
+    type FnCfUuidGetConstant = unsafe extern "C" fn(
+        *const c_void,
+        u8,
+        u8,
+        u8,
+        u8,
+        u8,
+        u8,
+        u8,
+        u8,
+        u8,
+        u8,
+        u8,
+        u8,
+        u8,
+        u8,
+        u8,
+        u8,
+    ) -> *const c_void;
+    type FnFfIsForceFeedback = unsafe extern "C" fn(u32) -> i32;
+    type FnFfCreateDevice = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
+    type FnFfReleaseDevice = unsafe extern "C" fn(*mut c_void) -> i32;
+    type FnFfSendCommand = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+    type FnFfCreateEffect =
+        unsafe extern "C" fn(*mut c_void, *const c_void, *mut FfEffect, *mut *mut c_void) -> i32;
+    type FnFfReleaseEffect = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+    type FnFfSetParams = unsafe extern "C" fn(*mut c_void, *mut FfEffect, u32) -> i32;
+    type FnFfEffectStart = unsafe extern "C" fn(*mut c_void, u32, u32) -> i32;
+    type FnFfEffectStop = unsafe extern "C" fn(*mut c_void) -> i32;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &CStr) -> Option<T> {
+        let p = unsafe { dlsym(lib, name.as_ptr()) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&p) })
+        }
+    }
+
+    pub(super) struct MacOsForceFeedbackBackend {
+        name: String,
+        ff_lib: *mut c_void,
+        device: *mut c_void,
+        effect: *mut c_void,
+        started: bool,
+        fn_set_params: FnFfSetParams,
+        fn_start: FnFfEffectStart,
+        fn_stop: FnFfEffectStop,
+        fn_send_cmd: FnFfSendCommand,
+        fn_release_effect: FnFfReleaseEffect,
+        fn_release_device: FnFfReleaseDevice,
+    }
+
+    // SAFETY: `MacOsForceFeedbackBackend` has exclusive ownership of its `FFDeviceObjectReference`
+    // and `FFEffectObjectReference` handles and is moved once onto the dedicated FFB worker thread.
+    unsafe impl Send for MacOsForceFeedbackBackend {}
+
+    impl MacOsForceFeedbackBackend {
+        pub(super) fn probe() -> Option<Self> {
+            // SAFETY: Dynamically loads standard macOS system frameworks (`IOKit`,
+            // `CoreFoundation`, `ForceFeedback`), checks every symbol & status code for null/error,
+            // and releases every transient handle before returning.
+            unsafe {
+                let iokit = dlopen(
+                    c"/System/Library/Frameworks/IOKit.framework/IOKit".as_ptr(),
+                    RTLD_LAZY,
+                );
+                let cf = dlopen(
+                    c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".as_ptr(),
+                    RTLD_LAZY,
+                );
+                let ff = dlopen(
+                    c"/System/Library/Frameworks/ForceFeedback.framework/ForceFeedback".as_ptr(),
+                    RTLD_LAZY,
+                );
+                if iokit.is_null() || cf.is_null() || ff.is_null() {
+                    if !iokit.is_null() {
+                        dlclose(iokit);
+                    }
+                    if !cf.is_null() {
+                        dlclose(cf);
+                    }
+                    if !ff.is_null() {
+                        dlclose(ff);
+                    }
+                    return None;
+                }
+
+                let cleanup_libs = || {
+                    dlclose(iokit);
+                    dlclose(cf);
+                    dlclose(ff);
+                };
+
+                let (
+                    Some(io_matching),
+                    Some(io_get_services),
+                    Some(io_iter_next),
+                    Some(io_release),
+                    Some(cf_uuid),
+                    Some(ff_is_ff),
+                    Some(ff_create_dev),
+                    Some(fn_release_device),
+                    Some(fn_send_cmd),
+                    Some(ff_create_eff),
+                    Some(fn_release_effect),
+                    Some(fn_set_params),
+                    Some(fn_start),
+                    Some(fn_stop),
+                ) = (
+                    load_sym::<FnIoServiceMatching>(iokit, c"IOServiceMatching"),
+                    load_sym::<FnIoServiceGetMatchingServices>(
+                        iokit,
+                        c"IOServiceGetMatchingServices",
+                    ),
+                    load_sym::<FnIoIteratorNext>(iokit, c"IOIteratorNext"),
+                    load_sym::<FnIoObjectRelease>(iokit, c"IOObjectRelease"),
+                    load_sym::<FnCfUuidGetConstant>(cf, c"CFUUIDGetConstantUUIDWithBytes"),
+                    load_sym::<FnFfIsForceFeedback>(ff, c"FFIsForceFeedback"),
+                    load_sym::<FnFfCreateDevice>(ff, c"FFCreateDevice"),
+                    load_sym::<FnFfReleaseDevice>(ff, c"FFReleaseDevice"),
+                    load_sym::<FnFfSendCommand>(ff, c"FFDeviceSendForceFeedbackCommand"),
+                    load_sym::<FnFfCreateEffect>(ff, c"FFDeviceCreateEffect"),
+                    load_sym::<FnFfReleaseEffect>(ff, c"FFDeviceReleaseEffect"),
+                    load_sym::<FnFfSetParams>(ff, c"FFEffectSetParameters"),
+                    load_sym::<FnFfEffectStart>(ff, c"FFEffectStart"),
+                    load_sym::<FnFfEffectStop>(ff, c"FFEffectStop"),
+                )
+                else {
+                    cleanup_libs();
+                    return None;
+                };
+
+                let matching = io_matching(c"IOHIDDevice".as_ptr());
+                if matching.is_null() {
+                    cleanup_libs();
+                    return None;
+                }
+                let mut iter: u32 = 0;
+                // `kIOMainPortDefault` == 0; `IOServiceGetMatchingServices` consumes `matching`.
+                if io_get_services(0, matching, &mut iter) != KERN_SUCCESS || iter == 0 {
+                    cleanup_libs();
+                    return None;
+                }
+
+                // `kFFEffectType_ConstantForce_ID` from `ForceFeedbackConstants.h`.
+                let const_uuid = cf_uuid(
+                    ptr::null(),
+                    0xE5, 0x59, 0xC4, 0x60, 0xC5, 0xCD, 0x11, 0xD6,
+                    0x8A, 0x1C, 0x00, 0x03, 0x93, 0x53, 0xBD, 0x00,
+                );
+                let mut found: Option<Self> = None;
+
+                loop {
+                    let svc = io_iter_next(iter);
+                    if svc == 0 {
+                        break;
+                    }
+                    if ff_is_ff(svc) == FF_OK {
+                        let mut dev: *mut c_void = ptr::null_mut();
+                        if ff_create_dev(svc, &mut dev) == FF_OK && !dev.is_null() {
+                            let _ = fn_send_cmd(dev, FFSFFC_RESET);
+                            let _ = fn_send_cmd(dev, FFSFFC_SETACTUATORSON);
+
+                            let mut axis = FFJOFS_X;
+                            let mut dir = 1i32;
+                            let mut cf_params = FfConstantForce { l_magnitude: 0 };
+                            let mut eff_def = FfEffect {
+                                dw_size: std::mem::size_of::<FfEffect>() as u32,
+                                dw_flags: FFEFF_CARTESIAN | FFEFF_OBJECTOFFSETS,
+                                dw_duration: FF_INFINITE,
+                                dw_sample_period: 0,
+                                dw_gain: DI_FF_NOMINALMAX as u32,
+                                dw_trigger_button: FFEB_NOTRIGGER,
+                                dw_trigger_repeat_interval: 0,
+                                c_axes: 1,
+                                rgdw_axes: &mut axis,
+                                rgl_direction: &mut dir,
+                                lp_envelope: ptr::null_mut(),
+                                cb_type_specific_params: std::mem::size_of::<FfConstantForce>()
+                                    as u32,
+                                lpv_type_specific_params: (&mut cf_params as *mut FfConstantForce)
+                                    .cast::<c_void>(),
+                                dw_start_delay: 0,
+                            };
+                            let mut eff: *mut c_void = ptr::null_mut();
+                            if ff_create_eff(dev, const_uuid, &mut eff_def, &mut eff) == FF_OK
+                                && !eff.is_null()
+                            {
+                                found = Some(Self {
+                                    name: "macOS ForceFeedback Wheel".to_string(),
+                                    ff_lib: ff,
+                                    device: dev,
+                                    effect: eff,
+                                    started: false,
+                                    fn_set_params,
+                                    fn_start,
+                                    fn_stop,
+                                    fn_send_cmd,
+                                    fn_release_effect,
+                                    fn_release_device,
+                                });
+                                io_release(svc);
+                                break;
+                            }
+                            let _ = fn_release_device(dev);
+                        }
+                    }
+                    io_release(svc);
+                }
+                io_release(iter);
+                dlclose(iokit);
+                dlclose(cf);
+                if found.is_none() {
+                    dlclose(ff);
+                }
+                found
+            }
+        }
+    }
+
+    impl ConstantForceBackend for MacOsForceFeedbackBackend {
+        fn device_name(&self) -> &str {
+            &self.name
+        }
+
+        fn set_constant_force(&mut self, di_magnitude: i32) -> bool {
+            let mut cf_params = FfConstantForce {
+                l_magnitude: di_magnitude.clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX),
+            };
+            let mut eff_def = FfEffect {
+                dw_size: std::mem::size_of::<FfEffect>() as u32,
+                dw_flags: FFEFF_CARTESIAN | FFEFF_OBJECTOFFSETS,
+                dw_duration: FF_INFINITE,
+                dw_sample_period: 0,
+                dw_gain: DI_FF_NOMINALMAX as u32,
+                dw_trigger_button: FFEB_NOTRIGGER,
+                dw_trigger_repeat_interval: 0,
+                c_axes: 0,
+                rgdw_axes: ptr::null_mut(),
+                rgl_direction: ptr::null_mut(),
+                lp_envelope: ptr::null_mut(),
+                cb_type_specific_params: std::mem::size_of::<FfConstantForce>() as u32,
+                lpv_type_specific_params: (&mut cf_params as *mut FfConstantForce).cast::<c_void>(),
+                dw_start_delay: 0,
+            };
+            // SAFETY: `self.effect` is a live `FFEffectObjectReference`; `eff_def` and `cf_params`
+            // remain valid for the duration of the synchronous `FFEffectSetParameters` call.
+            // Per Apple `ForceFeedback.h` (`RR2-1`), drivers that cannot live-update a playing
+            // effect return `FFERR_EFFECTPLAYING` (`0x80040208`) when `FFEP_NORESTART` is passed;
+            // retry without `FFEP_NORESTART` so the driver stops, updates, and restarts cleanly,
+            // and treat all non-negative HRESULTs (`FF_OK`, `FF_TRUNCATED = 0x8`,
+            // `FF_EFFECTRESTARTED = 0x4`, `FF_TRUNCATEDANDRESTARTED = 0xC`) as success.
+            let mut hr = unsafe {
+                (self.fn_set_params)(
+                    self.effect,
+                    &mut eff_def,
+                    FFEP_TYPESPECIFICPARAMS | FFEP_NORESTART,
+                )
+            };
+            if hr == FFERR_EFFECTPLAYING {
+                hr = unsafe {
+                    (self.fn_set_params)(self.effect, &mut eff_def, FFEP_TYPESPECIFICPARAMS)
+                };
+            }
+            if hr < 0 {
+                return false;
+            }
+            if !self.started {
+                let start_hr = unsafe { (self.fn_start)(self.effect, 1, 0) };
+                if start_hr < 0 {
+                    return false;
+                }
+                self.started = true;
+            }
+            true
+        }
+
+        fn stop(&mut self) {
+            if self.started {
+                // SAFETY: `self.effect` is live until `Drop`.
+                let _ = unsafe { (self.fn_stop)(self.effect) };
+                self.started = false;
+            }
+        }
+    }
+
+    impl Drop for MacOsForceFeedbackBackend {
+        fn drop(&mut self) {
+            self.stop();
+            // SAFETY: Releases effect, device, and framework handle in strict reverse order.
+            unsafe {
+                let _ = (self.fn_send_cmd)(self.device, FFSFFC_STOPALL);
+                let _ = (self.fn_release_effect)(self.device, self.effect);
+                let _ = (self.fn_release_device)(self.device);
+                dlclose(self.ff_lib);
+            }
+        }
+    }
+}
+
+// =================================================================================================
+// Linux `<linux/input.h>` `struct ff_effect` ABI (`RR2-1`: pointer-aligned `union u` at offset 16)
+// =================================================================================================
+#[cfg(any(target_os = "linux", test))]
+mod linux_abi {
+    pub(super) const FF_CONSTANT: u16 = 0x52;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct FfTrigger {
+        pub(super) button: u16,
+        pub(super) interval: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct FfReplay {
+        pub(super) length: u16,
+        pub(super) delay: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct FfEnvelope {
+        pub(super) attack_length: u16,
+        pub(super) attack_level: u16,
+        pub(super) fade_length: u16,
+        pub(super) fade_level: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct FfConstantEffect {
+        pub(super) level: i16,
+        pub(super) envelope: FfEnvelope,
+    }
+
+    /// Matches `<linux/input.h>` `struct ff_periodic_effect` strictly to give `FfEffectUnion`
+    /// exact kernel alignment (`align_of::<*const i16>()`) and size (`32 B` on 64-bit, `28 B` on 32-bit).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    pub(super) struct FfPeriodicEffectLayout {
+        waveform: u16,
+        period: u16,
+        magnitude: i16,
+        offset: i16,
+        phase: u16,
+        envelope: FfEnvelope,
+        custom_len: u32,
+        custom_data: *const i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    pub(super) union FfEffectUnion {
+        pub(super) constant: FfConstantEffect,
+        _periodic_layout: FfPeriodicEffectLayout,
+    }
+
+    /// Exact ABI mirror of Linux `<linux/input.h>` `struct ff_effect` (`48 B` on 64-bit, `44 B` on
+    /// 32-bit; `u.constant.level` at byte offset `16` on both 64-bit and 32-bit!).
+    #[repr(C)]
+    pub(super) struct FfEffectConstant {
+        pub(super) kind: u16,
+        pub(super) id: i16,
+        pub(super) direction: u16,
+        pub(super) trigger: FfTrigger,
+        pub(super) replay: FfReplay,
+        pub(super) u: FfEffectUnion,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(std::mem::size_of::<FfEffectConstant>() == 48);
+        assert!(std::mem::offset_of!(FfEffectConstant, u) == 16);
+    };
+    #[cfg(target_pointer_width = "32")]
+    const _: () = {
+        assert!(std::mem::size_of::<FfEffectConstant>() == 44);
+        assert!(std::mem::offset_of!(FfEffectConstant, u) == 16);
+    };
+
+    pub(super) fn make_constant_effect(id: i16, level: i16) -> FfEffectConstant {
+        // Zero-initialize the full union first so trailing padding/bytes never leak stack garbage.
+        // SAFETY: `FfEffectConstant` is a plain-old-data C struct whose all-zero bit pattern is valid.
+        let mut eff: FfEffectConstant = unsafe { std::mem::zeroed() };
+        eff.kind = FF_CONSTANT;
+        eff.id = id;
+        eff.direction = 0x4000; // 90 deg (X-axis steering wheel)
+        eff.trigger = FfTrigger {
+            button: 0,
+            interval: 0,
+        };
+        eff.replay = FfReplay {
+            length: 0,
+            delay: 0,
+        };
+        eff.u.constant = FfConstantEffect {
+            level,
+            envelope: FfEnvelope {
+                attack_length: 0,
+                attack_level: 0,
+                fade_length: 0,
+                fade_level: 0,
+            },
+        };
+        eff
+    }
+}
+
+// =================================================================================================
+// Linux native backend: `/dev/input/event*` `EVIOCSFF` `FF_CONSTANT`
+// =================================================================================================
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::ffi::{c_int, c_ulong, c_void};
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    use super::linux_abi::{FF_CONSTANT, FfEffectConstant, make_constant_effect};
+    use super::{ConstantForceBackend, compute_linux_ff_level};
+
+    const EV_FF: u16 = 0x15;
+    /// `_IOW('E', 0x80, struct ff_effect)` (`0x4030_4580` on 64-bit, `0x402C_4580` on 32-bit).
+    const EVIOCSFF: c_ulong =
+        0x4000_4580 | ((std::mem::size_of::<FfEffectConstant>() as c_ulong) << 16);
+    const EVIOCRMFF: c_ulong = 0x4004_4581; // _IOW('E', 0x81, int)
+    const EVIOCGBIT_FF_16: c_ulong = 0x8010_4535; // _IOC(_IOC_READ, 'E', 0x20 + EV_FF, 16)
+
+    #[repr(C)]
+    struct InputEvent {
+        tv_sec: isize,
+        tv_usec: isize,
+        kind: u16,
+        code: u16,
+        value: i32,
+    }
+
+    unsafe extern "C" {
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+
+    pub(super) struct LinuxEvdevConstantForce {
+        name: String,
+        file: File,
+        effect_id: i16,
+        playing: bool,
+    }
+
+    impl LinuxEvdevConstantForce {
+        pub(super) fn probe() -> Option<Self> {
+            let entries = std::fs::read_dir("/dev/input").ok()?;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !fname.starts_with("event") {
+                    continue;
+                }
+                let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+                    continue;
+                };
+                let mut ff_bits = [0u8; 16];
+                // SAFETY: `EVIOCGBIT_FF_16` writes at most 16 bytes into `ff_bits`.
+                let rc = unsafe {
+                    ioctl(
+                        file.as_raw_fd(),
+                        EVIOCGBIT_FF_16,
+                        ff_bits.as_mut_ptr().cast::<c_void>(),
+                    )
+                };
+                if rc < 0 {
+                    continue;
+                }
+                let bit = usize::from(FF_CONSTANT);
+                if (ff_bits[bit / 8] & (1u8 << (bit % 8))) == 0 {
+                    continue;
+                }
+                let mut eff = make_constant_effect(-1, 0);
+                // SAFETY: `EVIOCSFF` reads and updates `eff.id` in place (`sizeof == 48`).
+                if unsafe { ioctl(file.as_raw_fd(), EVIOCSFF, (&mut eff as *mut FfEffectConstant).cast::<c_void>()) }
+                    >= 0
+                {
+                    return Some(Self {
+                        name: format!("Linux evdev {fname}"),
+                        file,
+                        effect_id: eff.id,
+                        playing: false,
+                    });
+                }
+            }
+            None
+        }
+
+        fn send_play(&mut self, value: i32) -> bool {
+            let ev = InputEvent {
+                tv_sec: 0,
+                tv_usec: 0,
+                kind: EV_FF,
+                code: self.effect_id as u16,
+                value,
+            };
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&ev as *const InputEvent).cast::<u8>(),
+                    std::mem::size_of::<InputEvent>(),
+                )
+            };
+            self.file.write_all(bytes).is_ok()
+        }
+    }
+
+    impl ConstantForceBackend for LinuxEvdevConstantForce {
+        fn device_name(&self) -> &str {
+            &self.name
+        }
+
+        fn set_constant_force(&mut self, di_magnitude: i32) -> bool {
+            let mut eff = make_constant_effect(self.effect_id, compute_linux_ff_level(di_magnitude));
+            // SAFETY: Valid open evdev fd and 48-byte `ff_effect` struct.
+            if unsafe {
+                ioctl(
+                    self.file.as_raw_fd(),
+                    EVIOCSFF,
+                    (&mut eff as *mut FfEffectConstant).cast::<c_void>(),
+                )
+            } < 0
+            {
+                return false;
+            }
+            if !self.playing {
+                if !self.send_play(1) {
+                    return false;
+                }
+                self.playing = true;
+            }
+            true
+        }
+
+        fn stop(&mut self) {
+            if self.playing {
+                let _ = self.send_play(0);
+                self.playing = false;
+            }
+        }
+    }
+
+    impl Drop for LinuxEvdevConstantForce {
+        fn drop(&mut self) {
+            self.stop();
+            // SAFETY: Removes uploaded effect ID on drop.
+            let _ = unsafe { ioctl(self.file.as_raw_fd(), EVIOCRMFF, c_int::from(self.effect_id)) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    struct MockWheel {
+        log: Arc<Mutex<Vec<i32>>>,
+        stops: Arc<Mutex<usize>>,
+    }
+
+    impl ConstantForceBackend for MockWheel {
+        fn device_name(&self) -> &str {
+            "Mock Direct-Drive Wheel"
+        }
+
+        fn set_constant_force(&mut self, di_magnitude: i32) -> bool {
+            self.log.lock().unwrap().push(di_magnitude);
+            true
+        }
+
+        fn stop(&mut self) {
+            *self.stops.lock().unwrap() += 1;
+        }
+    }
+
+    #[test]
+    fn rr3_signed_constant_force_preserves_direction_and_streams_high_cadence() {
+        // Sign preservation across DirectInput, Linux evdev, and HID PID wire formats.
+        assert_eq!(compute_constant_force_magnitude(0.65), 6_500);
+        assert_eq!(compute_constant_force_magnitude(-0.65), -6_500);
+        assert_eq!(compute_constant_force_magnitude(1.8), 10_000);
+        assert_eq!(compute_constant_force_magnitude(-1.8), -10_000);
+        assert_eq!(compute_constant_force_magnitude(f32::NAN), 0);
+
+        assert_eq!(compute_linux_ff_level(10_000), 32_767);
+        assert_eq!(compute_linux_ff_level(-10_000), -32_767);
+        assert_eq!(compute_linux_ff_level(0), 0);
+
+        let pkt_pos = encode_hid_pid_constant_force(4_200);
+        let pkt_neg = encode_hid_pid_constant_force(-4_200);
+        assert_eq!(pkt_pos[0..2], [0x05, 0x01]);
+        assert_eq!(i16::from_le_bytes([pkt_pos[2], pkt_pos[3]]), 4_200);
+        assert_eq!(i16::from_le_bytes([pkt_neg[2], pkt_neg[3]]), -4_200);
+
+        // High-cadence signed streaming through `ConstantForceController` worker thread.
+        let log = Arc::new(Mutex::new(Vec::<i32>::new()));
+        let stops = Arc::new(Mutex::new(0usize));
+        let wheel = Box::new(MockWheel {
+            log: Arc::clone(&log),
+            stops: Arc::clone(&stops),
+        });
+        let ctrl = ConstantForceController::with_backend(wheel, 500);
+        assert!(ctrl.is_connected());
+        assert_eq!(ctrl.device_name(), Some("Mock Direct-Drive Wheel"));
+        assert_eq!(ctrl.rate_hz(), 500);
+        ctrl.set_rate_hz(400);
+        assert_eq!(ctrl.rate_hz(), 400);
+
+        // Push opposing left/right torque values rapidly (faster than the old 35 ms rumble cap).
+        for step in [-7_500, -3_200, 2_400, 8_100, -5_000] {
+            ctrl.set_target_magnitude(step);
+            thread::sleep(Duration::from_millis(8));
+        }
+        assert!(ctrl.updates_sent() >= 2, "worker must stream multiple high-cadence updates");
+        assert_eq!(ctrl.last_commanded_magnitude(), -5_000);
+        ctrl.stop();
+        thread::sleep(Duration::from_millis(10));
+        assert_eq!(ctrl.last_commanded_magnitude(), 0);
+        drop(ctrl);
+
+        let recorded = log.lock().unwrap();
+        assert!(
+            recorded.iter().any(|&v| v < -2_000) && recorded.iter().any(|&v| v > 2_000),
+            "constant-force wheel must receive BOTH positive and negative signed torque: {recorded:?}"
+        );
+        assert_eq!(*recorded.last().unwrap(), 0, "stop/drop must zero motor torque");
+        assert!(*stops.lock().unwrap() >= 1, "stop/drop must invoke backend stop()");
+
+        // RR2-1: Linux `<linux/input.h>` `struct ff_effect` ABI verification:
+        // `u` union must sit at byte offset 16 (not 14!), total size 48 B on 64-bit, and
+        // `level` must land at exact bytes `[16..18]` with zeroed trailing bytes.
+        let eff = linux_abi::make_constant_effect(7, -12_345);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of_val(&eff), 48);
+        assert_eq!(std::mem::offset_of!(linux_abi::FfEffectConstant, u), 16);
+        let raw = unsafe {
+            std::slice::from_raw_parts(
+                (&eff as *const linux_abi::FfEffectConstant).cast::<u8>(),
+                std::mem::size_of_val(&eff),
+            )
+        };
+        assert_eq!(u16::from_ne_bytes([raw[0], raw[1]]), linux_abi::FF_CONSTANT);
+        assert_eq!(i16::from_ne_bytes([raw[2], raw[3]]), 7);
+        assert_eq!(i16::from_ne_bytes([raw[16], raw[17]]), -12_345);
+    }
+}

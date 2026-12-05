@@ -28,8 +28,8 @@ pub const SGC_MAGIC: &[u8; 23] = b"|-|3<|&3|-|()& 5<3|\\|3\0";
 pub enum SgcChunkKind {
     /// `(0, 1|2|3|4)`: mesh object (body, wheel, damage/internal mesh).
     Mesh(u32),
-    /// `(2, 11)`: special hierarchy / wheel / suspension node.
-    SpecialNode,
+    /// `(2, 11)`: camera transform node (`RF-13`).
+    Camera,
     /// `(3, 13|14)`: transform / dummy / bone node.
     TransformNode(u32),
     /// `(5, 18)`: material definition (name + shader/texture slots + Phong scalars).
@@ -38,10 +38,10 @@ pub enum SgcChunkKind {
     Animation,
     /// `(14, 0)`: scene/exporter metadata.
     SceneMeta,
-    /// `(16, 0)`: camera definition.
-    Camera,
-    /// `(17, 0)`: light / helper attachment.
-    LightOrHelper,
+    /// `(16, 0)`: collision mesh (`c_<part>`, `RF-13`).
+    CollisionMesh,
+    /// `(17, 0)`: shadow volume (`RF-13`).
+    ShadowVolume,
     /// `(18, 0)` / `(20, 0)` / `(240, 15)`: header/skeleton/palette blocks.
     Aux(u32, u32),
     /// Unclassified `(type, id)`.
@@ -53,13 +53,13 @@ impl SgcChunkKind {
     pub const fn from_pair(chunk_type: u32, chunk_id: u32) -> Self {
         match (chunk_type, chunk_id) {
             (0, id) => Self::Mesh(id),
-            (2, 11) => Self::SpecialNode,
+            (2, 11) => Self::Camera,
             (3, id @ (13 | 14)) => Self::TransformNode(id),
             (5, 18) => Self::Material,
             (6, 21) => Self::Animation,
             (14, 0) => Self::SceneMeta,
-            (16, 0) => Self::Camera,
-            (17, 0) => Self::LightOrHelper,
+            (16, 0) => Self::CollisionMesh,
+            (17, 0) => Self::ShadowVolume,
             (18 | 20 | 240, id) => Self::Aux(chunk_type, id),
             _ => Self::Unknown(chunk_type, chunk_id),
         }
@@ -131,52 +131,70 @@ impl Default for SgcPrs {
 
 impl SgcPrs {
     /// Converts this PRS transform into a column-major 4×4 matrix (`cols[col][row]`) matching
-    /// `HedgeHog3D.dll!0x1000c7a0` + `0x1008d420`: `T * R * S`.
+    /// `HedgeHog3D.dll!0x1000c7a0` + `0x1008d420`: `T * R1 * (R2 * S * R2^T)` (`RF-13`).
     #[must_use]
     pub fn to_col_major_mat4(&self) -> [[f32; 4]; 4] {
-        // Axis-angle quaternion (axis * sin(a/2), cos(a/2)) exactly as computed by FUN_1000c7a0.
-        let half = self.rot_angle * 0.5;
-        let (s, c) = half.sin_cos();
-        let mut ax = self.rot_axis;
-        let len_sq = ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2];
-        if len_sq > 1e-12 {
-            let inv = len_sq.sqrt().recip();
-            ax[0] *= inv;
-            ax[1] *= inv;
-            ax[2] *= inv;
-        }
-        let qx = ax[0] * s;
-        let qy = ax[1] * s;
-        let qz = ax[2] * s;
-        let qw = c;
+        let axis_angle_mat3 = |axis: [f32; 3], angle: f32| -> [[f32; 3]; 3] {
+            let half = angle * 0.5;
+            let (s, c) = half.sin_cos();
+            let mut ax = axis;
+            let len_sq = ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2];
+            if len_sq > 1e-12 {
+                let inv = len_sq.sqrt().recip();
+                ax[0] *= inv;
+                ax[1] *= inv;
+                ax[2] *= inv;
+            }
+            let (qx, qy, qz, qw) = (ax[0] * s, ax[1] * s, ax[2] * s, c);
+            let (xx, yy, zz) = (qx * qx, qy * qy, qz * qz);
+            let (xy, xz, yz) = (qx * qy, qx * qz, qy * qz);
+            let (wx, wy, wz) = (qw * qx, qw * qy, qw * qz);
+            // Row-indexed 3×3 rotation matrix `m[row][col]` for column-vector `v' = R * v`.
+            [
+                [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
+                [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
+                [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
+            ]
+        };
+        let mul3 = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| -> [[f32; 3]; 3] {
+            let mut out = [[0.0f32; 3]; 3];
+            for r in 0..3 {
+                for c in 0..3 {
+                    out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+                }
+            }
+            out
+        };
 
-        let xx = qx * qx;
-        let yy = qy * qy;
-        let zz = qz * qz;
-        let xy = qx * qy;
-        let xz = qx * qz;
-        let yz = qy * qz;
-        let wx = qw * qx;
-        let wy = qw * qy;
-        let wz = qw * qz;
-
-        let r00 = 1.0 - 2.0 * (yy + zz);
-        let r01 = 2.0 * (xy - wz);
-        let r02 = 2.0 * (xz + wy);
-        let r10 = 2.0 * (xy + wz);
-        let r11 = 1.0 - 2.0 * (xx + zz);
-        let r12 = 2.0 * (yz - wx);
-        let r20 = 2.0 * (xz - wy);
-        let r21 = 2.0 * (yz + wx);
-        let r22 = 1.0 - 2.0 * (xx + yy);
-
+        let r1 = axis_angle_mat3(self.rot_axis, self.rot_angle);
         let [sx, sy, sz] = self.scale;
         let [tx, ty, tz] = self.position;
 
+        let linear = if self.scale_angle.abs() > 1e-6 {
+            let r2 = axis_angle_mat3(self.scale_axis, self.scale_angle);
+            let r2_t = [
+                [r2[0][0], r2[1][0], r2[2][0]],
+                [r2[0][1], r2[1][1], r2[2][1]],
+                [r2[0][2], r2[1][2], r2[2][2]],
+            ];
+            let s_r2t = [
+                [sx * r2_t[0][0], sx * r2_t[0][1], sx * r2_t[0][2]],
+                [sy * r2_t[1][0], sy * r2_t[1][1], sy * r2_t[1][2]],
+                [sz * r2_t[2][0], sz * r2_t[2][1], sz * r2_t[2][2]],
+            ];
+            mul3(r1, mul3(r2, s_r2t))
+        } else {
+            [
+                [r1[0][0] * sx, r1[0][1] * sy, r1[0][2] * sz],
+                [r1[1][0] * sx, r1[1][1] * sy, r1[1][2] * sz],
+                [r1[2][0] * sx, r1[2][1] * sy, r1[2][2] * sz],
+            ]
+        };
+
         [
-            [r00 * sx, r10 * sx, r20 * sx, 0.0],
-            [r01 * sy, r11 * sy, r21 * sy, 0.0],
-            [r02 * sz, r12 * sz, r22 * sz, 0.0],
+            [linear[0][0], linear[1][0], linear[2][0], 0.0],
+            [linear[0][1], linear[1][1], linear[2][1], 0.0],
+            [linear[0][2], linear[1][2], linear[2][2], 0.0],
             [tx, ty, tz, 1.0],
         ]
     }
@@ -581,7 +599,7 @@ impl SgcScene {
                 SgcChunkKind::Mesh(_) => {
                     meshes.push(parse_mesh_full(kind, payload)?);
                 }
-                SgcChunkKind::TransformNode(_) | SgcChunkKind::SpecialNode => {
+                SgcChunkKind::TransformNode(_) | SgcChunkKind::Camera => {
                     if let Ok(node) = parse_transform_node_full(kind, payload) {
                         transform_nodes.push(node);
                     }

@@ -70,9 +70,9 @@ fn synthetic_stage_lifecycle_countdown_false_start_splits_reset_and_finish() {
 
     let inputs = CarInputs::default();
 
-    // 1a. Clean countdown without movement ticks through 3..2..1..GO! -> Running.
+    // 1a. Clean 7.0 s retail countdown without movement ticks through 3..2..1..GO! -> Running.
     let mut saw_beeps = Vec::new();
-    for _step in 0..40 {
+    for _step in 0..80 {
         let v = make_vehicle_at(Vec3::ZERO, 0.0, 2, 1200.0);
         for ev in session.update(&v, &inputs, 0.1) {
             if let StageEvent::CountdownBeep(d) = ev {
@@ -312,12 +312,15 @@ fn real_rsf_campaign_service_park_school_setup_and_tv_cameras() {
         ..rbr_physics::VehicleDamageState::default()
     };
     dmg.damper_fade[0] = 0.50;
+    // Retail Service Park schedule (`RBR!0x005d3b9b`): 20 min after SS1 (idx 0) and SS3 (idx 2),
+    // 40 min overnight after SS4 (idx 3), none after SS2 (idx 1).
     camp.record_player_stage_finish(210.0, 0.0, dmg, Some(&repair_tree));
-    assert!(camp.active_service_park.is_none());
-    camp.record_player_stage_finish(215.0, 0.0, dmg, Some(&repair_tree));
     assert!(camp.active_service_park.is_some());
+    assert_eq!(camp.active_service_park.as_ref().unwrap().allowed_minutes, 20);
     let _pen = camp.commit_service_park();
     assert!(camp.persistent_damage.radiator_damage < 1e-4);
+    camp.record_player_stage_finish(215.0, 0.0, dmg, Some(&repair_tree));
+    assert!(camp.active_service_park.is_none());
 
     // 3. Real bstrings.eng Rally School curriculum & real .dls Trackside TV cameras.
     let eng = rbr_formats::locale::LocaleStringTable::load_from_game_root(&game_root, "eng")

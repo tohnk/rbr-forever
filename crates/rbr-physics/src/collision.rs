@@ -79,6 +79,8 @@ pub struct BrakeWallHit {
     pub outer_penetration_m: f32,
     /// `true` when bit `0x4000` marks a non-blocking signal-only segment (`RBR!0x004e4570` / `0x004e3a10`).
     pub soft_only: bool,
+    /// `true` when bit `0x8000` marks an instant off-stage / respawn-on-contact boundary (`RBR!0x004e4570`).
+    pub respawn_on_contact: bool,
 }
 
 /// Result of an OBB/sphere solid damping or spectator volume overlap (`RBR!0x004f3950`,
@@ -139,6 +141,9 @@ pub struct SurfaceHit {
     pub primary_surface_id: u8,
     /// Blended surface physics properties resolved via [`SurfaceDatabase`].
     pub material: SurfaceMaterial,
+    /// Per-layer `(bump_wavelength_m, weighted_bump_amplitude)` pairs (`NGP.dll!0x1005e990..0x1005eab2`,
+    /// `RP2-3`) so each material's bump sine evaluates at its own wavelength instead of lerping against `0.0`.
+    pub bump_layers: [(f32, f32); 2],
     /// Per-vertex shading/depth factor (`0.0..=1.0`, `FUN_004fe810` `param_3[8]`).
     pub shading_depth: f32,
     /// Low/high bit 15 flags from `ColTriangle::flags_raw`.
@@ -338,6 +343,18 @@ struct WaterVolumeEntry {
     max_xy: [f32; 2],
 }
 
+/// High-bit tag distinguishing classic `.lbs`/`.trk` `InteractiveObjects` IDs from sequential
+/// BTB `CollisionModel == 1` `prop_id` values in unified `source_prop_id` / `knocked_props` sets.
+pub const LBS_PROP_KEY_BIT: u32 = 0x8000_0000;
+
+/// Encodes a classic `.lbs` `(1,6)` / `.trk` `ShapeInstance::object_id` into the unified
+/// `source_prop_id` namespace without colliding with sequential BTB `prop_id`s (`1..N`).
+#[inline]
+#[must_use]
+pub const fn lbs_prop_key(object_id: u32) -> u32 {
+    LBS_PROP_KEY_BIT | (object_id & !LBS_PROP_KEY_BIT)
+}
+
 /// Exact geometry and physical metadata for a knockable/moveable trackside or BTB KSH prop
 /// (`rbr_rx.dll!0x1001dee0` `CollisionModel == 1 | Moveable == 1`, `.trk`, `.fnc`).
 #[derive(Debug, Clone, Copy)]
@@ -354,6 +371,8 @@ pub struct BreakablePropSpec {
     pub color_rgb: [f32; 3],
     /// `true` for narrow fence posts/stakes, `false` for bales/markers/boxes.
     pub is_fence: bool,
+    /// Original `.trk` / `.lbs` `(1,6)` placement ID when sourced from a classic stage (`RR-10`).
+    pub lbs_object_id: Option<u32>,
 }
 
 /// Acceleration structure over a stage's `.col` root + subchunk BVHs (or BTB/RX triangle BVH),
@@ -790,6 +809,7 @@ impl StageCollision {
                                 mass_kg: prop_mass_kg,
                                 color_rgb,
                                 is_fence: half_extents_phys.x < 0.15 && half_extents_phys.y < 0.15,
+                                lbs_object_id: None,
                             },
                         );
                     }
@@ -1077,6 +1097,7 @@ impl StageCollision {
                         [0.78, 0.66, 0.28]
                     },
                     is_fence: half_extents.x < 0.15 && half_extents.y < 0.15,
+                    lbs_object_id: None,
                 },
             );
         }
@@ -1160,6 +1181,7 @@ impl StageCollision {
                         [0.78, 0.66, 0.28]
                     },
                     is_fence: hx < 0.15 && hy < 0.15,
+                    lbs_object_id: None,
                 },
             );
         }
@@ -1217,6 +1239,7 @@ impl StageCollision {
             outer_b: outer_b.to_array(),
             inward_normal: n.to_array(),
             soft_only: false,
+            respawn_on_contact: false,
         };
         let bw = self.brake_wall.get_or_insert_with(|| BrakeWall {
             vertices: Vec::new(),
@@ -1454,6 +1477,7 @@ impl StageCollision {
                         dist_to_outer_m: signed_dist,
                         outer_penetration_m: outer_pen,
                         soft_only: seg.soft_only,
+                        respawn_on_contact: seg.respawn_on_contact,
                     });
                 }
             } else {
@@ -1726,6 +1750,7 @@ impl StageCollision {
         let normal_d = best_normal.normalize_or(DVec3::Z);
         let normal = normal_d.as_vec3();
         let material = self.surfaces.material(tri.surface_id);
+        let bump_layers = [(material.bump_frequency, material.bump_amplitude), (0.0, 0.0)];
         Some((
             ChassisHit {
                 surface: SurfaceHit {
@@ -1737,6 +1762,7 @@ impl StageCollision {
                     layer_blend: 0.0,
                     primary_surface_id: tri.surface_id,
                     material,
+                    bump_layers,
                     shading_depth: 0.0,
                     flags: (false, false),
                 },
@@ -1865,7 +1891,8 @@ impl StageCollision {
         } else {
             surface_id_1
         };
-        let material = self.blend_surface_material(surface_id_0, surface_id_1, layer_blend);
+        let (material, bump_layers) =
+            self.blend_surface_material_with_bumps(surface_id_0, surface_id_1, layer_blend);
 
         Some((
             SurfaceHit {
@@ -1877,6 +1904,7 @@ impl StageCollision {
                 layer_blend,
                 primary_surface_id,
                 material,
+                bump_layers,
                 shading_depth,
                 flags: (tri.flag_low_bit15(), tri.flag_high_bit15()),
             },
@@ -2039,37 +2067,70 @@ impl StageCollision {
         false
     }
 
+    #[cfg(test)]
     fn blend_surface_material(&self, id0: u8, id1: u8, blend: f32) -> SurfaceMaterial {
+        self.blend_surface_material_with_bumps(id0, id1, blend).0
+    }
+
+    fn blend_surface_material_with_bumps(
+        &self,
+        id0: u8,
+        id1: u8,
+        blend: f32,
+    ) -> (SurfaceMaterial, [(f32, f32); 2]) {
         let m0 = self.surfaces.material(id0);
-        if id1 == 0 || id1 == id0 || blend <= 0.01 {
-            return m0;
+        // Exact `NGP.dll!0x1005e946..0x1005e951` (`RP-18`): secondary sentinel `0xFE (254)`
+        // maps to primary surface `id0` just like `0`.
+        if id1 == 0 || id1 == 254 || id1 == id0 || blend <= 0.01 {
+            let bumps = [(m0.bump_frequency, m0.bump_amplitude), (0.0, 0.0)];
+            return (m0, bumps);
         }
         let m1 = self.surfaces.material(id1);
         let w = blend.clamp(0.0, 1.0);
         let dominant = if w > 0.5 { &m1 } else { &m0 };
-        SurfaceMaterial {
-            id: dominant.id,
-            name: dominant.name.clone(),
-            surface_type: dominant.surface_type,
-            grip_static: m0.grip_static * (1.0 - w) + m1.grip_static * w,
-            grip_kinetic: m0.grip_kinetic * (1.0 - w) + m1.grip_kinetic * w,
-            grip_static_soil: m0.grip_static_soil * (1.0 - w) + m1.grip_static_soil * w,
-            grip_kinetic_soil: m0.grip_kinetic_soil * (1.0 - w) + m1.grip_kinetic_soil * w,
-            sink_factor: m0.sink_factor * (1.0 - w) + m1.sink_factor * w,
-            solid_ground_offset: m0.solid_ground_offset * (1.0 - w) + m1.solid_ground_offset * w,
-            soil_thickness: m0.soil_thickness * (1.0 - w) + m1.soil_thickness * w,
-            soil_density: m0.soil_density * (1.0 - w) + m1.soil_density * w,
-            rolling_resistance: m0.rolling_resistance * (1.0 - w) + m1.rolling_resistance * w,
-            bump_frequency: m0.bump_frequency * (1.0 - w) + m1.bump_frequency * w,
-            bump_amplitude: m0.bump_amplitude * (1.0 - w) + m1.bump_amplitude * w,
-            wetness: m0.wetness * (1.0 - w) + m1.wetness * w,
-            coll_my_high: m0.coll_my_high * (1.0 - w) + m1.coll_my_high * w,
-            coll_my_low: m0.coll_my_low * (1.0 - w) + m1.coll_my_low * w,
-            restitution_high: m0.restitution_high * (1.0 - w) + m1.restitution_high * w,
-            restitution_low: m0.restitution_low * (1.0 - w) + m1.restitution_low * w,
-            flags: dominant.flags,
-            from_ngp_dll: m0.from_ngp_dll || m1.from_ngp_dll,
-        }
+        // `RP2-3`: never lerp a nonzero wavelength against `0.0` (which shrinks the period and
+        // aliases bump frequency up to 20×); preserve per-layer `(period, weighted_amp)` pairs
+        // matching `NGP.dll!0x1005e990..0x1005eab2`.
+        let bump_frequency = if m0.bump_frequency <= 1e-4 {
+            m1.bump_frequency
+        } else if m1.bump_frequency <= 1e-4 {
+            m0.bump_frequency
+        } else {
+            m0.bump_frequency * (1.0 - w) + m1.bump_frequency * w
+        };
+        let bumps = [
+            (m0.bump_frequency, m0.bump_amplitude * (1.0 - w)),
+            (m1.bump_frequency, m1.bump_amplitude * w),
+        ];
+        (
+            SurfaceMaterial {
+                id: dominant.id,
+                name: dominant.name.clone(),
+                surface_type: dominant.surface_type,
+                grip_static: m0.grip_static * (1.0 - w) + m1.grip_static * w,
+                grip_kinetic: m0.grip_kinetic * (1.0 - w) + m1.grip_kinetic * w,
+                grip_static_soil: m0.grip_static_soil * (1.0 - w) + m1.grip_static_soil * w,
+                grip_kinetic_soil: m0.grip_kinetic_soil * (1.0 - w) + m1.grip_kinetic_soil * w,
+                sink_factor: m0.sink_factor * (1.0 - w) + m1.sink_factor * w,
+                solid_ground_offset: m0.solid_ground_offset * (1.0 - w)
+                    + m1.solid_ground_offset * w,
+                soil_thickness: m0.soil_thickness * (1.0 - w) + m1.soil_thickness * w,
+                soil_density: m0.soil_density * (1.0 - w) + m1.soil_density * w,
+                rolling_resistance: m0.rolling_resistance * (1.0 - w) + m1.rolling_resistance * w,
+                bump_frequency,
+                bump_amplitude: m0.bump_amplitude * (1.0 - w) + m1.bump_amplitude * w,
+                wetness: m0.wetness * (1.0 - w) + m1.wetness * w,
+                sidewall_wet_cooling: m0.sidewall_wet_cooling * (1.0 - w)
+                    + m1.sidewall_wet_cooling * w,
+                coll_my_high: m0.coll_my_high * (1.0 - w) + m1.coll_my_high * w,
+                coll_my_low: m0.coll_my_low * (1.0 - w) + m1.coll_my_low * w,
+                restitution_high: m0.restitution_high * (1.0 - w) + m1.restitution_high * w,
+                restitution_low: m0.restitution_low * (1.0 - w) + m1.restitution_low * w,
+                flags: dominant.flags,
+                from_ngp_dll: m0.from_ngp_dll || m1.from_ngp_dll,
+            },
+            bumps,
+        )
     }
 
     fn raycast_chunk(
@@ -3519,6 +3580,7 @@ impl StageCollision {
         let normal_d = best_normal.normalize_or(DVec3::Z);
         let normal = normal_d.as_vec3();
         let material = self.surfaces.material(best_surf);
+        let bump_layers = [(material.bump_frequency, material.bump_amplitude), (0.0, 0.0)];
         Some((
             SurfaceHit {
                 position: pos,
@@ -3529,6 +3591,7 @@ impl StageCollision {
                 layer_blend: 0.0,
                 primary_surface_id: best_surf,
                 material,
+                bump_layers,
                 shading_depth: 0.0,
                 flags: (false, false),
             },
@@ -3973,6 +4036,7 @@ fn append_trk_props(
                         mass_kg,
                         color_rgb,
                         is_fence,
+                        lbs_object_id: (inst.object_id != 0).then_some(inst.object_id),
                     },
                 );
             }
@@ -4069,6 +4133,7 @@ fn append_fnc_props(
                     mass_kg: 35.0,
                     color_rgb: [0.58, 0.42, 0.25],
                     is_fence: true,
+                    lbs_object_id: None,
                 },
             );
             let p0_d = p0.as_dvec3();
@@ -5575,5 +5640,67 @@ mod tests {
                 .expect("static face must agree with identity fallback");
             assert!((hit.surface.position - spec.center_phys).length() <= 1.0e-4, "{label}");
         }
+    }
+
+    #[test]
+    fn heldout_rerbr_wave6_low_surface_blend_id1_254_rp18() {
+        let stage = StageCollision {
+            chunks: Vec::new(),
+            top_bvh: Vec::new(),
+            material_set: None,
+            btb_bvh: None,
+            props_bvh: build_prop_bvh(Vec::new(), 0),
+            damping_volumes: Vec::new(),
+            breakable_props: HashMap::new(),
+            brake_wall: None,
+            water_volumes: Vec::new(),
+            wet_water_volumes: Vec::new(),
+            wet_weather_active: false,
+            surfaces: SurfaceDatabase::default(),
+            dominant_surface: StageSurface::Tarmac,
+        };
+        let m_zero = stage.blend_surface_material(37, 0, 0.8);
+        let m_254 = stage.blend_surface_material(37, 254, 0.8);
+        assert_eq!(m_254.id, m_zero.id);
+        assert!((m_254.grip_static - m_zero.grip_static).abs() < 1e-6);
+        assert!((m_254.grip_kinetic - m_zero.grip_kinetic).abs() < 1e-6);
+
+        // RP2-3: blending a smooth (`bump_frequency == 0.0`) material with a bumpy (`period > 0`)
+        // material at small weight `w = 0.05` MUST NOT shrink wavelength toward `0.0` (`20x` chatter)
+        // and must preserve both materials' independent `(period, weighted_amp)` layers!
+        let mut sdb = SurfaceDatabase::default();
+        let mut smooth = sdb.material(0);
+        smooth.id = 1;
+        smooth.bump_frequency = 0.0;
+        smooth.bump_amplitude = 0.0;
+        let mut rough = sdb.material(0);
+        rough.id = 2;
+        rough.bump_frequency = 0.80;
+        rough.bump_amplitude = 0.04;
+        sdb.insert_material(smooth);
+        sdb.insert_material(rough);
+        let stage_b = StageCollision {
+            chunks: Vec::new(),
+            top_bvh: Vec::new(),
+            material_set: None,
+            btb_bvh: None,
+            props_bvh: build_prop_bvh(Vec::new(), 0),
+            damping_volumes: Vec::new(),
+            breakable_props: HashMap::new(),
+            brake_wall: None,
+            water_volumes: Vec::new(),
+            wet_water_volumes: Vec::new(),
+            wet_weather_active: false,
+            surfaces: sdb,
+            dominant_surface: StageSurface::Gravel,
+        };
+        let (blended, layers) = stage_b.blend_surface_material_with_bumps(1, 2, 0.05);
+        assert!(
+            (blended.bump_frequency - 0.80).abs() < 1e-5,
+            "RP2-3: bump_frequency must not lerp against 0.0 (got {})",
+            blended.bump_frequency
+        );
+        assert!((layers[0].0).abs() < 1e-6 && (layers[0].1).abs() < 1e-6);
+        assert!((layers[1].0 - 0.80).abs() < 1e-5 && (layers[1].1 - 0.002).abs() < 1e-6);
     }
 }

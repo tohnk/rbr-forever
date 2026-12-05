@@ -497,8 +497,46 @@ fn decode_fsb5_vorbis(
             }
             out.push(sum * inv_ch);
             if let Some(st) = &mut stereo {
-                let l = f32::from(decoded[0][f]) * inv_16;
-                let r = f32::from(decoded[1][f]) * inv_16;
+                let (l, r) = match decoded.len() {
+                    2 => (
+                        f32::from(decoded[0][f]) * inv_16,
+                        f32::from(decoded[1][f]) * inv_16,
+                    ),
+                    // 4-channel quad `(FL, FR, RL, RR)` (e.g. `Impreza_GC8_555.bank`): fold
+                    // front+rear pairs cleanly to stereo without losing rear surround energy.
+                    4 => (
+                        0.5 * (f32::from(decoded[0][f]) + f32::from(decoded[2][f])) * inv_16,
+                        0.5 * (f32::from(decoded[1][f]) + f32::from(decoded[3][f])) * inv_16,
+                    ),
+                    // 6-channel Vorbis 5.1 order `(FL, FC, FR, RL, RR, LFE)`.
+                    6 => {
+                        let fl = f32::from(decoded[0][f]);
+                        let fc = f32::from(decoded[1][f]) * 0.707_106_77;
+                        let fr = f32::from(decoded[2][f]);
+                        let rl = f32::from(decoded[3][f]) * 0.707_106_77;
+                        let rr = f32::from(decoded[4][f]) * 0.707_106_77;
+                        (
+                            (fl + fc + rl) * 0.5 * inv_16,
+                            (fr + fc + rr) * 0.5 * inv_16,
+                        )
+                    }
+                    n => {
+                        let (mut sl, mut sr_acc, mut cl, mut cr) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for (ci, cbuf) in decoded.iter().enumerate().take(n) {
+                            if ci % 2 == 0 {
+                                sl += f32::from(cbuf[f]);
+                                cl += 1.0;
+                            } else {
+                                sr_acc += f32::from(cbuf[f]);
+                                cr += 1.0;
+                            }
+                        }
+                        (
+                            (sl / cl.max(1.0)) * inv_16,
+                            (sr_acc / cr.max(1.0)) * inv_16,
+                        )
+                    }
+                };
                 st.push([l, r]);
             }
         }
@@ -778,8 +816,11 @@ fn parse_fsb5(snd_tail: &[u8], abs_base: usize) -> Result<Fsb5Section> {
         let has_chunks = (word & 1) != 0;
         let freq_idx = ((word >> 1) & 0xF) as usize;
         let mut sample_rate = FSB5_FREQUENCIES[freq_idx];
-        let mut channels = if ((word >> 5) & 1) != 0 { 2 } else { 1 };
-        let rel_data_off = (((word >> 6) & 0x0FFF_FFFF) as usize) * 16;
+        // `fmod.dll!0x1800166ff..0x180016724`: 2-bit channel index via LUT `[1, 2, 6, 8]` at
+        // `0x180149ad0`, followed by 27-bit data offset scaled by 32 (`<< 5`).
+        const FSB5_CHANNELS: [u32; 4] = [1, 2, 6, 8];
+        let mut channels = FSB5_CHANNELS[((word >> 5) & 0x3) as usize];
+        let rel_data_off = (((word >> 7) & 0x07FF_FFFF) as usize) << 5;
         let sample_count = ((word >> 34) & 0x3FFF_FFFF) as u32;
 
         let mut loop_points = None;
@@ -819,6 +860,14 @@ fn parse_fsb5(snd_tail: &[u8], abs_base: usize) -> Result<Fsb5Section> {
                     }
                     11 if csize >= 4 => {
                         vorbis_crc32 = Some(sr.read_u32()?);
+                    }
+                    14 if csize >= 4 => {
+                        // `fmod.dll!0x1800167ab..0x1800167c4`: FSB5 extended channel-count override
+                        // (e.g. 28 4-channel Vorbis interior samples in `Impreza_GC8_555.bank`).
+                        let ch_override = sr.read_u32()?;
+                        if ch_override > 0 {
+                            channels = ch_override;
+                        }
                     }
                     _ => {}
                 }

@@ -37,21 +37,22 @@ pub use car_config::{
 };
 pub use collision::{
     BrakeWallHit, BreakablePropSpec, ChassisHit, CollisionObjectKind, DampingVolumeHit,
-    StageCollision, StageSurfaceOutcome, SurfaceHit,
+    LBS_PROP_KEY_BIT, StageCollision, StageSurfaceOutcome, SurfaceHit, lbs_prop_key,
 };
 pub use drivetrain::{
     ClutchBiteMode, DrivetrainOutput, DrivetrainStepInput, NGP_REF_AIR_DENSITY, PowertrainState,
     PowertrainStepInput, RepairChannel, VehicleDamageState, compute_gear_grind_pitch,
-    evaluate_brake_temp_cof, evaluate_engine_torque, evaluate_engine_torque_full, isa_atmosphere,
-    step_brakes_and_thermal, step_drivetrain, step_powertrain,
+    evaluate_brake_temp_cof, evaluate_engine_torque, evaluate_engine_torque_full,
+    evaluate_engine_torque_ngp, isa_atmosphere, step_brakes_and_thermal, step_drivetrain,
+    step_powertrain,
 };
 pub use surface::{
     StageSurface, SurfaceDatabase, SurfaceMaterial, SurfaceType, TyreCompound, WheelTyreOverride,
 };
 pub use tyre::{
     ATMOSPHERIC_PRESSURE_PA, TyreDynamicState, TyreForces, TyrePunctureState, TyreStepInput,
-    eval_rbr_slip_curve, evaluate_tyre_forces, ngp_inclination_grip_scale, step_tyre_forces,
-    step_tyre_thermal, step_tyre_wear,
+    contact_conductance, eval_rbr_slip_curve, evaluate_tyre_forces, ngp_inclination_grip_scale,
+    step_tyre_forces, step_tyre_thermal, step_tyre_thermal_full, step_tyre_wear,
 };
 pub use vehicle::{
     CarInputs, FIXED_DT, FfbSettings, VehicleSim, VehicleSnapshot, VehicleState,

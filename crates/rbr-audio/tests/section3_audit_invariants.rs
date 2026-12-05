@@ -119,6 +119,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                 dsp_type: 20,
                 bypassed: false,
                 kind: FmodDspEffectKind::LowpassSimple { cutoff_hz: 1200.0 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -128,6 +129,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                 dsp_type: 26,
                 bypassed: false,
                 kind: FmodDspEffectKind::HighpassSimple { cutoff_hz: 240.0 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -140,6 +142,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     cutoff_hz: 1800.0,
                     resonance: 1.2,
                 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -156,6 +159,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     high_crossover_hz: 4000.0,
                     slope: ThreeEqSlope::Slope24Db,
                 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -171,6 +175,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     release_ms: 40.0,
                     gain_makeup_db: 2.0,
                 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -184,6 +189,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     ceiling_db: -6.0,
                     max_gain_db: 3.0,
                 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -198,6 +204,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     dry_db: 0.0,
                     wet_db: -6.0,
                 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -221,6 +228,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     wet_db: -10.0,
                     dry_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }],
         ),
         (
@@ -245,6 +253,7 @@ fn t1_3_non_finite_injection_recovers_cleanly_in_dsp_and_mixer() {
                     linked: true,
                     wet_db_curves: Vec::new(),
                 },
+                param_curves: Vec::new(),
             }],
         ),
         ("EmptyChain", vec![]),
@@ -552,6 +561,7 @@ fn t1_5_finite_instruments_and_weighted_playlists_in_continuous_events() {
             output_bus: FmodGuid::default(),
             has_authored_routing: false,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         };
         let graph = FmodEventGraph {
             guid: make_guid(10),
@@ -1101,6 +1111,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
                 output_bus: g_track0,
                 has_authored_routing: true,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             },
             // Track 2 muted with zero sends -> must stay silent!
             FmodLayerInstrument {
@@ -1126,6 +1137,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
                 output_bus: g_track2,
                 has_authored_routing: true,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             },
         ],
         bus_effects: Vec::new(),
@@ -1170,6 +1182,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
                     dry_db: -80.0, // wet-only return delay!
                     wet_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }],
             pre_sends: Vec::new(),
             volume_db: 0.0,
@@ -1212,6 +1225,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
                 cutoff_hz: 400.0,
                 resonance: 1.0,
             },
+            param_curves: Vec::new(),
         };
         let graph = FmodEventGraph {
             guid: make_guid(51),
@@ -1240,6 +1254,7 @@ fn t2_5_gbus_rbus_pre_fader_send_muted_dry_track_filter_and_muted_silence() {
                 output_bus: g_track0,
                 has_authored_routing: true,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: vec![
@@ -1306,6 +1321,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
                 high_crossover_hz: 4000.0,
                 slope,
             },
+            param_curves: Vec::new(),
         }]);
         let mut out = Vec::with_capacity(12_000);
         for i in 0..16_000 {
@@ -1337,6 +1353,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
         dsp_type: 7,
         bypassed: false,
         kind: FmodDspEffectKind::Fader { gain_db: -24.0 },
+        param_curves: Vec::new(),
     }]);
     assert!((f24.process(1.0, 48_000.0) - 0.063_096).abs() < 1e-4);
     let mut f80 = BusDspChain::from_effects(&[FmodBusEffect {
@@ -1344,6 +1361,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
         dsp_type: 7,
         bypassed: false,
         kind: FmodDspEffectKind::Fader { gain_db: -80.0 },
+        param_curves: Vec::new(),
     }]);
     assert_eq!(f80.process(1.0, 48_000.0), 0.0);
     let mut rev_dry = BusDspChain::from_effects(&[FmodBusEffect {
@@ -1365,6 +1383,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
             wet_db: -80.0,
             dry_db: -12.0,
         },
+        param_curves: Vec::new(),
     }]);
     assert!((rev_dry.process(1.0, 48_000.0) - 0.251_189).abs() < 1e-4);
 
@@ -1378,6 +1397,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
             ceiling_db: -6.0,
             max_gain_db: 6.0,
         },
+        param_curves: Vec::new(),
     }]);
     let ceiling = 10.0f32.powf(-6.0 / 20.0);
     for i in 0..2048 {
@@ -1406,6 +1426,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
                     dry_db: -80.0,
                     wet_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }],
             sr,
         );
@@ -1448,6 +1469,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
                     wet_db: 0.0,
                     dry_db: -80.0,
                 },
+                param_curves: Vec::new(),
             }],
             sr,
         );
@@ -1486,6 +1508,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
             release_ms: 100.0,
             gain_makeup_db: 0.0,
         },
+        param_curves: Vec::new(),
     }]);
     let in_m40 = 10.0f32.powf(-40.0 / 20.0); // 0.01 (-40 dB, 20 dB above -60 dB threshold!)
     let mut out_m40 = 0.0f32;
@@ -1509,6 +1532,7 @@ fn t2_6_all_dsp_parameter_and_timing_contracts() {
                     release_ms: 500.0,
                     gain_makeup_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }],
             sr,
         );
@@ -1764,6 +1788,7 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
                 output_bus: FmodGuid::default(),
                 has_authored_routing: false,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             },
             FmodLayerInstrument {
                 samples: vec![FmodSampleRef {
@@ -1788,6 +1813,7 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
                 output_bus: FmodGuid::default(),
                 has_authored_routing: false,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             },
         ],
         bus_effects: Vec::new(),
@@ -1851,38 +1877,89 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
         rms(&m_left)
     );
 
-    // 2. High-rate wall reflection timing (17 ms L / 23 ms R at 48 / 96 / 192 kHz)!
+    // 2. High-rate engine-only wall reflection timing (17 ms L / 23 ms R at 48 / 96 / 192 kHz)
+    //    AND strict rejection of non-engine crowd audio from the reflection tap (`RBR!0x004b11cc`).
     for &(sr, exp_l, exp_r) in &[
         (48_000.0f32, 816usize, 1104usize),
         (96_000.0, 1632, 2208),
         (192_000.0, 3264, 4416),
     ] {
-        // Place a clean 2-sample impulse inside `ambient_crowd` (1:1 sample playback pitch = 1.0!).
-        // `LoopingVoice::new` starts `phase` at `0.10 * total_len` and loops at `0.90 * total_len`,
-        // so placing the impulse at `loop_start + warm_frames + 1` fires it at frame 0 of `out`!
+        // Place a clean 2-sample impulse inside an FMOD engine layer (1:1 sample playback pitch = 1.0!)
+        // AND verify the exact same impulse on `ambient_crowd` does NOT echo off trackside walls!
         let warm_frames = (sr * 0.25) as usize;
         let active_span = warm_frames + exp_r + 1024;
-        // Choose `total_len` such that 0.80 * total_len > active_span (no wrap during test).
         let total_len = ((active_span as f64 / 0.75).ceil() as usize).max(2048);
         let loop_start = ((total_len as f64) * 0.10).floor() as usize;
         let mut samples = vec![0.0f32; total_len];
         samples[loop_start + warm_frames + 1] = 1.0;
         samples[loop_start + warm_frames + 2] = 1.0;
-        let imp_clip = Arc::new(AudioClip {
-            sample_rate: sr as u32,
-            samples,
-        });
-        let engine = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
-        let mut m = MixerState::new(sr, engine, [None, None, None], [None, None, None])
-            .with_ambient_clips(AmbientAudioClips {
-                crowd: Some(imp_clip),
-                ..AmbientAudioClips::default()
+
+        // (a) Non-engine crowd impulse must produce ZERO reflection echo!
+        {
+            let imp_clip = Arc::new(AudioClip {
+                sample_rate: sr as u32,
+                samples: samples.clone(),
             });
+            let engine = EngineSynth::load_for_car(&PathBuf::from("nonexistent"), "synthetic");
+            let mut m = MixerState::new(sr, engine, [None, None, None], [None, None, None])
+                .with_ambient_clips(AmbientAudioClips {
+                    crowd: Some(imp_clip),
+                    ..AmbientAudioClips::default()
+                });
+            m.prepare(sr);
+            m.set_params(AudioVehicleParams {
+                engine_rpm: 0.0,
+                engine_running: false,
+                crowd_level: 1.0,
+                wall_reflection_l: 1.0,
+                wall_reflection_r: 1.0,
+                ..AudioVehicleParams::default()
+            });
+            let mut warm = vec![0.0f32; warm_frames * 2];
+            m.mix_interleaved(&mut warm, 2);
+            let mut out = vec![0.0f32; (exp_r + 128) * 2];
+            m.mix_interleaved(&mut out, 2);
+            let refl_peak = out[(exp_l - 64) * 2..(exp_r + 64) * 2]
+                .iter()
+                .fold(0.0f32, |a, &x| a.max(x.abs()));
+            assert!(
+                refl_peak < 1e-6,
+                "RA-7: crowd audio must NOT reflect off trackside walls @ {sr} Hz (got {refl_peak:.6})"
+            );
+        }
+
+        // (b) Engine impulse arrives at exact `exp_l` (L) and `exp_r` (R) across 48/96/192 kHz!
+        let eng_samples = {
+            // `EngLayer::from_part` sets `loop_start = 0.15 * n`, `loop_end = 0.85 * n`,
+            // `phase` starts at `loop_start`, and `target_rpm == part.rpm` gives exact 1:1 pitch.
+            let n = ((active_span as f64 / 0.65).ceil() as usize).max(4096);
+            let ls = ((n as f64) * 0.15).floor() as usize;
+            let mut s = vec![0.0f32; n];
+            s[ls + warm_frames + 1] = 1.0;
+            s[ls + warm_frames + 2] = 1.0;
+            s
+        };
+        let eng_sound = rbr_formats::eng::EngSound {
+            version: 2,
+            parts: vec![rbr_formats::eng::EngPart {
+                rpm: 1100.0,
+                load: 100,
+                sample_rate: sr as u32,
+                samples: eng_samples,
+                grain_cycles: Vec::new(),
+                grain_offsets: Vec::new(),
+                secondary_wave: None,
+            }],
+        };
+        let engine = EngineSynth::from_eng("imp.eng".to_string(), &eng_sound, None);
+        let mut m = MixerState::new(sr, engine, [None, None, None], [None, None, None]);
         m.prepare(sr);
         m.set_params(AudioVehicleParams {
-            engine_rpm: 0.0,
-            engine_running: false,
-            crowd_level: 1.0,
+            engine_rpm: 1100.0,
+            throttle: 1.0,
+            engine_running: true,
+            interior_view: false,
+            wind_ambient: 0.0,
             wall_reflection_l: 1.0,
             wall_reflection_r: 1.0,
             ..AudioVehicleParams::default()
@@ -1910,8 +1987,8 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
         let (pl_i, pl_v) = find_refl_peak(0, exp_l - 64, exp_l + 64);
         let (pr_i, pr_v) = find_refl_peak(1, exp_r - 64, exp_r + 64);
         assert!(
-            pl_v > 0.01 && pr_v > 0.01 && (pl_i as isize - exp_l as isize).abs() <= 16 && (pr_i as isize - exp_r as isize).abs() <= 16,
-            "wall reflections @ {sr} Hz must arrive at ~({exp_l}, {exp_r}), got L=({pl_i}, {pl_v:.5}) R=({pr_i}, {pr_v:.5})"
+            pl_v > 0.002 && pr_v > 0.002 && (pl_i as isize - exp_l as isize).abs() <= 16 && (pr_i as isize - exp_r as isize).abs() <= 16,
+            "engine wall reflections @ {sr} Hz must arrive at ~({exp_l}, {exp_r}), got L=({pl_i}, {pl_v:.5}) R=({pr_i}, {pr_v:.5})"
         );
     }
 
@@ -1934,6 +2011,7 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
             source_pan: pan,
             wheel_pans: [pan; 4],
             paused: false,
+            has_turbo: false,
         });
         let _ = ae.mix_offline(9600);
         let pcm = ae.mix_offline(4800);
@@ -2185,6 +2263,7 @@ fn t2_12_and_t2_13_band_limited_resampling_dual_wave_eng_rain_tail_and_wipers() 
             output_bus: FmodGuid::default(),
             has_authored_routing: false,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }],
         bus_effects: Vec::new(),
         track_buses: Vec::new(),
@@ -2419,6 +2498,7 @@ fn r2_3_discrete_fmod_stereo_bus_dsp_reverb_view_pause_and_unclamped_master_volu
                 output_bus: g_tr,
                 has_authored_routing: true,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: vec![FmodBusNode {
@@ -2433,6 +2513,7 @@ fn r2_3_discrete_fmod_stereo_bus_dsp_reverb_view_pause_and_unclamped_master_volu
                         dry_db: 0.0,
                         wet_db: 0.0,
                     },
+                    param_curves: Vec::new(),
                 })],
                 pre_effects: Vec::new(),
                 pre_sends: Vec::new(),
@@ -2464,14 +2545,36 @@ fn r2_3_discrete_fmod_stereo_bus_dsp_reverb_view_pause_and_unclamped_master_volu
         );
     }
     // Verify C2's authored `gear_int` track `SfxReverb` (`wet_db=-10 dB`, `early_late_mix_pct=0%`,
-    // `dry_db=0 dB`) actually runs on the signal: rendered RMS equals dry-only * (1 + 10^(-10/20)) ≈ 1.316x!
+    // `dry_db=0 dB`) AND its live `PRPS` `pid=1008` `low_shelf_gain_db` curve (`-10.5 dB` @ 0 RPM ->
+    // `+10.0 dB` @ 7500 RPM): active reverb boosts wet+dry RMS above dry-only at 0 RPM, and
+    // raising `engine_rpm` to 7500 RPM increases wet reverb RMS measurably via live `BEFX` automation!
     if let DiscreteEventOutcome::Triggered(v) = oneshots.eval_gear_shift(true, 1, 2, 0.25) {
         let dry_len = v[0].clip.samples.len().min(left.len());
         let dry_ref_rms = rms(&v[0].clip.samples[..dry_len]) * (v[0].gain / 0.55) * 0.85 * 0.62;
-        let wet_rms = rms(&left[..dry_len]);
+        let wet_rms_0 = rms(&left[..dry_len]);
         assert!(
-            wet_rms > dry_ref_rms * 1.20,
-            "C2 gear_int track SfxReverb must boost wet+dry RMS (~1.316x) above dry-only ({dry_ref_rms:.5}), got {wet_rms:.5}"
+            wet_rms_0 > dry_ref_rms * 1.05,
+            "C2 gear_int track SfxReverb must boost wet+dry RMS above dry-only ({dry_ref_rms:.5}), got {wet_rms_0:.5}"
+        );
+        let mut synth_hi = FmodBankSynth::load(&root, &resolved).unwrap().0;
+        let p_int_hi = AudioVehicleParams {
+            engine_rpm: 7500.0,
+            ..p_int_silent_eng
+        };
+        synth_hi.reset_with_gear(2);
+        for _ in 0..8000 {
+            let _ = synth_hi.next_stereo_sample(&p_int_hi, 48_000.0, 1.0);
+        }
+        assert!(synth_hi.trigger_gear_shift(true, 1, 2, 0.25));
+        let mut left_hi = Vec::with_capacity(dry_len);
+        for _ in 0..dry_len {
+            let (l, _) = synth_hi.next_stereo_sample(&p_int_hi, 48_000.0, 1.0);
+            left_hi.push(l);
+        }
+        let wet_rms_hi = rms(&left_hi);
+        assert!(
+            wet_rms_hi > wet_rms_0 * 1.15,
+            "RA-5: C2 gear_int SfxReverb pid=1008 low_shelf curve (+10 dB @ 7500 RPM vs -10.5 dB @ 0 RPM) must boost wet RMS: 7500={wet_rms_hi:.5} vs 0={wet_rms_0:.5}"
         );
     }
 
@@ -2604,6 +2707,7 @@ fn r2_4_topological_return_sort_ordered_send_between_dsp_and_shipped_208_r2() {
                 output_bus: g_track,
                 has_authored_routing: true,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: vec![FmodBusNode {
@@ -2658,6 +2762,7 @@ fn r2_4_topological_return_sort_ordered_send_between_dsp_and_shipped_208_r2() {
                 cutoff_hz: 400.0,
                 resonance: 1.0,
             },
+            param_curves: Vec::new(),
         };
         let send = FmodSendRoute {
             target_bus: g_ret_b,
@@ -2696,6 +2801,7 @@ fn r2_4_topological_return_sort_ordered_send_between_dsp_and_shipped_208_r2() {
                 output_bus: g_track,
                 has_authored_routing: true,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: vec![FmodBusNode {
@@ -2984,6 +3090,7 @@ fn r2_7_complete_reset_parity_and_immediate_finite_repeat_variant_controls() {
         output_bus: FmodGuid::default(),
         has_authored_routing: false,
         pitch_semitone_curves: Vec::new(),
+        probability_pct: 100.0,
     };
     let graph = FmodEventGraph {
         guid: make_guid(110),
@@ -3055,6 +3162,7 @@ fn r2_8_three_eq_flat_sum_384khz_echo_and_192_to_48_stopband_rejection() {
                 high_crossover_hz: 1500.0,
                 slope,
             },
+            param_curves: Vec::new(),
         }]);
         let mut out = Vec::with_capacity(12_000);
         for i in 0..16_000 {
@@ -3083,6 +3191,7 @@ fn r2_8_three_eq_flat_sum_384khz_echo_and_192_to_48_stopband_rejection() {
                 dry_db: -80.0,
                 wet_db: 0.0,
             },
+            param_curves: Vec::new(),
         }],
         384_000.0,
     );
@@ -3456,6 +3565,7 @@ fn r3_closes_all_six_signoff_r2_findings() {
             engine_running: false,
             wind_ambient: 0.0,
             gravel_debris_rate: 1.0,
+            camera_distance_m: 2.0, // within `[SOUNDDEF::GRAVEL]` MinDistance = 3.0 m
             master_volume: 1.0,
             ..AudioVehicleParams::default()
         });
@@ -3605,6 +3715,7 @@ fn r3_closes_all_six_signoff_r2_findings() {
                     dry_db: -80.0,
                     wet_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }],
             sr,
         );
@@ -3632,6 +3743,7 @@ fn r3_closes_all_six_signoff_r2_findings() {
                 dry_db: -80.0,
                 wet_db: 0.0,
             },
+            param_curves: Vec::new(),
         };
         let mut ref_chain = BusDspChain::from_effects_for_sr(std::slice::from_ref(&echo_fx), 48_000.0);
         let mut ref_at_3s = 0.0f32;
@@ -3676,6 +3788,7 @@ fn r3_closes_all_six_signoff_r2_findings() {
                     output_bus: g_tr,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
                 FmodLayerInstrument {
                     samples: vec![FmodSampleRef {
@@ -3700,6 +3813,7 @@ fn r3_closes_all_six_signoff_r2_findings() {
                     output_bus: g_tr,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
             ],
             bus_effects: Vec::new(),
@@ -3882,6 +3996,7 @@ fn r4_closes_all_signoff_r3_findings() {
                 dry_db: -80.0,
                 wet_db: 0.0,
             },
+            param_curves: Vec::new(),
         };
         let dist_curve = rbr_formats::fmod_studio::FmodBoundCurve {
             param_name: "distance".to_string(),
@@ -3927,6 +4042,7 @@ fn r4_closes_all_signoff_r3_findings() {
                     output_bus: g_tr,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
                 FmodLayerInstrument {
                     samples: vec![FmodSampleRef {
@@ -3951,6 +4067,7 @@ fn r4_closes_all_signoff_r3_findings() {
                     output_bus: g_tr,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
             ],
             bus_effects: Vec::new(),
@@ -4247,6 +4364,7 @@ fn r4_closes_all_signoff_r3_findings() {
                     output_bus: g_tr,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
                 FmodLayerInstrument {
                     samples: vec![FmodSampleRef {
@@ -4271,6 +4389,7 @@ fn r4_closes_all_signoff_r3_findings() {
                     output_bus: g_tr,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
             ],
             bus_effects: Vec::new(),
@@ -4355,6 +4474,7 @@ fn r4_closes_all_signoff_r3_findings() {
                 output_bus: FmodGuid::default(),
                 has_authored_routing: false,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: Vec::new(),
@@ -4432,6 +4552,7 @@ fn r4_closes_all_signoff_r3_findings() {
                         output_bus: g_bus,
                         has_authored_routing: true,
                         pitch_semitone_curves: Vec::new(),
+                        probability_pct: 100.0,
                     },
                     FmodLayerInstrument {
                         samples: vec![FmodSampleRef {
@@ -4456,6 +4577,7 @@ fn r4_closes_all_signoff_r3_findings() {
                         output_bus: g_bus,
                         has_authored_routing: true,
                         pitch_semitone_curves: Vec::new(),
+                        probability_pct: 100.0,
                     },
                 ],
                 bus_effects: Vec::new(),
@@ -4577,6 +4699,7 @@ fn r4_closes_all_signoff_r3_findings() {
                 output_bus: FmodGuid::default(),
                 has_authored_routing: false,
                 pitch_semitone_curves: Vec::new(),
+                probability_pct: 100.0,
             }],
             bus_effects: Vec::new(),
             track_buses: Vec::new(),
@@ -6178,6 +6301,7 @@ fn r4_closes_all_signoff_r3_findings() {
                     output_bus: g_iso_bus,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
                 FmodLayerInstrument {
                     samples: vec![FmodSampleRef {
@@ -6211,6 +6335,7 @@ fn r4_closes_all_signoff_r3_findings() {
                     output_bus: g_iso_bus,
                     has_authored_routing: true,
                     pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
                 },
             ],
             bus_effects: Vec::new(),
@@ -6311,6 +6436,7 @@ fn r14_closes_all_six_signoff_r13_findings() {
             output_bus: if on_track { TRACK } else { FmodGuid::default() },
             has_authored_routing: on_track,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }
     };
 
@@ -6449,6 +6575,7 @@ fn r14_closes_all_six_signoff_r13_findings() {
                     dry_db: 0.0,
                     wet_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }]
         } else {
             Vec::new()
@@ -6590,6 +6717,7 @@ fn r15_closes_all_five_signoff_r14_findings() {
             output_bus: if on_track { TRACK } else { FmodGuid::default() },
             has_authored_routing: on_track,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }
     };
 
@@ -6655,6 +6783,7 @@ fn r15_closes_all_five_signoff_r14_findings() {
                             dry_db: 0.0,
                             wet_db: 0.0,
                         },
+                        param_curves: Vec::new(),
                     }]
                 } else {
                     Vec::new()
@@ -6849,6 +6978,7 @@ fn r16_closes_all_three_signoff_r15_regressions() {
             output_bus: if on_track { TRACK } else { FmodGuid::default() },
             has_authored_routing: on_track,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }
     };
 
@@ -6939,6 +7069,7 @@ fn r16_closes_all_three_signoff_r15_regressions() {
                     dry_db: 0.0,
                     wet_db: 0.0,
                 },
+                param_curves: Vec::new(),
             }],
             volume_db_curves: Vec::new(),
             ..older_track.clone()
@@ -7090,6 +7221,7 @@ fn r17_closes_all_three_signoff_r16_findings() {
             output_bus: if on_track { TRACK } else { FmodGuid::default() },
             has_authored_routing: on_track,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }
     };
     let make_params = |state: f32, distance_m: f32| FmodEvalParams {
@@ -7118,6 +7250,7 @@ fn r17_closes_all_three_signoff_r16_findings() {
             dsp_type: 1,
             bypassed: false,
             kind: FmodDspEffectKind::Fader { gain_db: -6.0 },
+            param_curves: Vec::new(),
         };
         let old = make_inst(0.0, 1.0, &[], true);
         let mut owner = make_inst(0.0, 0.0, &[], true);
@@ -7137,6 +7270,7 @@ fn r17_closes_all_three_signoff_r16_findings() {
                 dry_db: 0.0,
                 wet_db: 0.0,
             },
+            param_curves: Vec::new(),
         });
         let mut impulse = vec![0.0; 16];
         impulse[0] = 0.25;
@@ -7329,6 +7463,7 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
         dsp_type,
         bypassed: false,
         kind,
+        param_curves: Vec::new(),
     };
     let echo_op = |delay_ms: f32| {
         FmodBusOp::Dsp(fx(
@@ -7372,6 +7507,7 @@ fn r18_exit2_conservative_ringout_and_dynamics_idle_drain() {
             output_bus: bus,
             has_authored_routing: true,
             pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
         }
     };
     let params = |state: f32, distance_m: f32| FmodEvalParams {
@@ -7996,6 +8132,7 @@ proptest! {
                     high_crossover_hz: cutoff * 2.0,
                     slope: ThreeEqSlope::from_raw(slope_raw),
                 },
+                param_curves: Vec::new(),
             },
             FmodBusEffect {
                 guid: make_guid(91),
@@ -8006,6 +8143,7 @@ proptest! {
                     ceiling_db,
                     max_gain_db: 6.0,
                 },
+                param_curves: Vec::new(),
             },
         ];
         let mut chain = BusDspChain::from_effects_for_sr(&effects, sr);
@@ -8110,6 +8248,7 @@ fn p6_fmod_convolution_reverb_ir_distance_automation_stereo_width_and_empty_bypa
             linked: true,
             wet_db_curves: Vec::new(),
         },
+        param_curves: Vec::new(),
     }];
     let mut conv = BusDspChain::from_effects_for_sr(&wet_eff, 48_000.0);
     let _ = conv.process(1.0, 48_000.0);
@@ -8135,6 +8274,7 @@ fn p6_fmod_convolution_reverb_ir_distance_automation_stereo_width_and_empty_bypa
             linked: true,
             wet_db_curves: Vec::new(),
         },
+        param_curves: Vec::new(),
     }];
     let mut dry_chain = BusDspChain::from_effects_for_sr(&dry_only_eff, 48_000.0);
     let expected_dry = 10.0f32.powf(-6.0 / 20.0);
@@ -8290,5 +8430,917 @@ fn p6_fmod_convolution_reverb_ir_distance_automation_stereo_width_and_empty_bypa
             let (l, r) = synth.next_stereo_sample(&p_ext, 48_000.0, 1.0);
             assert!(l.is_finite() && r.is_finite());
         }
+    }
+}
+
+#[test]
+fn heldout_rerbr_wave3_audio_parity() {
+    use rbr_audio::{
+        AudioEngine, BusDspChain, DistanceBus, EngineSynth, FmodContinuousEvent, FmodEvalParams,
+        ImpactAudioKind, ReplayAudioFrame, SpeechPriority,
+    };
+    use rbr_formats::fmod_studio::{
+        FmodBoundCurve, FmodBusEffect, FmodCurve, FmodCurvePoint, FmodDspEffectKind,
+        FmodEventGraph, FmodLayerInstrument, FmodSampleRef, ThreeEqSlope,
+    };
+    use rbr_gameplay::{IncidentSpeechKind, StageEvent};
+    use rbr_physics::{CarInputs, SurfaceType, VehicleState};
+    use std::path::Path;
+
+    let root = game_root();
+
+    // RA-1: Default chase cone angle is 15 deg (rear/exhaust = 0 deg, front/nose = 180 deg).
+    assert_eq!(AudioVehicleParams::default().camera_cone_deg, 15.0);
+    assert_eq!(ReplayAudioFrame::default().camera_cone_deg, 15.0);
+
+    // RA-3: Discrete `StageEvent::ExhaustBackfire { intensity: 0.45 }` (< 0.9, e.g. 5600 RPM lift)
+    // fires FMOD `event:/backfire_ext` loudly, while raw `trigger_backfire(..., 0.5, ...)` retains
+    // `NgpFmodDaemon.exe!0x14000b126` `< 0.9 -> 0.0` gating.
+    let exige_path = root.join("AudioFMOD/Exige_S_RGT.bank");
+    if exige_path.is_file() {
+        let mut ae = AudioEngine::new_for_slot(&root, None, "Exige_S_RGT", true);
+        ae.set_environment_audio(0.0, 0.0, 0.0);
+        let v_off = VehicleState {
+            engine_rpm: 0.0,
+            stalled: true,
+            gear_idx: 1,
+            ..VehicleState::default()
+        };
+        ae.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, 5.0, 15.0);
+        ae.handle_stage_events(&[StageEvent::ExhaustBackfire { intensity: 0.45 }]);
+        let rms_sub_7150 = rms(&ae.mix_offline(8_000));
+        assert!(
+            rms_sub_7150 > 0.005,
+            "RA-3: discrete ExhaustBackfire(0.45) must trigger FMOD backfire_ext (got rms={rms_sub_7150:.6})"
+        );
+    }
+
+    // RA-4: Non-FMOD stage audio obeys 3D distance attenuation (`EXHAUST` 40..100 m, `TIRE` 10..40 m,
+    // `GRAVEL` 3..10 m + >20 m hard cutoff, `heli` 50..100 m, `siren` 1..30 m).
+    {
+        let tone = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: (0..4800)
+                .map(|i| 0.7 * ((i as f32 / 48_000.0) * 600.0 * std::f32::consts::TAU).sin())
+                .collect(),
+        });
+        let measure_dist = |dist_m: f32, gravel: bool, heli: bool, siren: bool| {
+            let eng = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
+            let mut m = MixerState::new(
+                48_000.0,
+                eng,
+                [Some(Arc::clone(&tone)), None, None],
+                [None, None, None],
+            )
+            .with_ambient_clips(AmbientAudioClips {
+                gravel_pings: if gravel { vec![Arc::clone(&tone)] } else { Vec::new() },
+                heli_exterior: if heli { Some(Arc::clone(&tone)) } else { None },
+                ..AmbientAudioClips::default()
+            });
+            m.prepare(48_000.0);
+            m.set_params(AudioVehicleParams {
+                engine_rpm: if !gravel && !heli && !siren { 4500.0 } else { 0.0 },
+                engine_running: !gravel && !heli && !siren,
+                throttle: 0.8,
+                speed_mps: if !gravel && !heli && !siren { 20.0 } else { 0.0 },
+                surface_class: SurfaceAudioClass::Tarmac,
+                gravel_debris_rate: if gravel { 1.0 } else { 0.0 },
+                heli_level: if heli { 1.0 } else { 0.0 },
+                wind_ambient: 0.0,
+                interior_view: false,
+                camera_distance_m: dist_m,
+                master_volume: 1.0,
+                ..AudioVehicleParams::default()
+            });
+            if siren {
+                assert!(
+                    m.try_play_one_shot_full(
+                        Arc::clone(&tone),
+                        0.8,
+                        1.0,
+                        0.0,
+                        VoiceBus::Stage,
+                        true,
+                        DistanceBus::Siren,
+                    )
+                    .is_ok()
+                );
+            }
+            let mut buf = vec![0.0f32; 12_000 * 2];
+            m.mix_interleaved(&mut buf, 2);
+            rms(&buf)
+        };
+        assert!(measure_dist(5.0, false, false, false) > 0.05);
+        assert!(measure_dist(120.0, false, false, false) < 1e-5, "EXHAUST+TIRE must silence beyond 100 m");
+        assert!(measure_dist(2.0, true, false, false) > 0.01);
+        assert!(measure_dist(22.0, true, false, false) < 1e-6, "GRAVEL must hard-gate past 20 m");
+        assert!(measure_dist(30.0, false, true, false) > 0.05);
+        // RA2-1 (`RBR!0x004d591a`): active helicopter camera is DS3DMODE_HEADRELATIVE at (0,-1,0),
+        // so rotor gain stays full even when the car is 110 m away!
+        assert!(
+            measure_dist(110.0, false, true, false) > 0.05,
+            "RA2-1: active helicopter camera must stay audible when car is 110 m away"
+        );
+        let siren_1m = measure_dist(1.0, false, false, true);
+        let siren_5m = measure_dist(5.0, false, false, true);
+        assert!(
+            siren_1m > 0.15 && siren_5m > 0.02 && siren_5m < siren_1m * 0.5,
+            "DistanceBus::Siren 1..30 m rolloff must attenuate cleanly (1m={siren_1m:.4}, 5m={siren_5m:.4})"
+        );
+        assert!(measure_dist(35.0, false, false, true) < 1e-6, "DistanceBus::Siren must attenuate to 0 past 30 m");
+    }
+
+    // RA-5: BusDspChain live parameter curves (`LowpassSimple` pid=1000, `ThreeEq` pid=1000..=1002,
+    // `ParamEq` pid=1002, `SfxReverb` pid=1011) respond to `update_params` even when static base is neutral.
+    {
+        let lp_curve = FmodBoundCurve {
+            param_name: "distance".to_string(),
+            curve: FmodCurve {
+                points: vec![
+                    FmodCurvePoint { x: 0.0, y: 20_000.0, shape: 0.0, point_type: 0 },
+                    FmodCurvePoint { x: 100.0, y: 300.0, shape: 0.0, point_type: 0 },
+                ],
+            },
+            map: None,
+        };
+        let mut chain = BusDspChain::from_effects_for_sr(
+            &[FmodBusEffect {
+                guid: make_guid(201),
+                dsp_type: 20,
+                bypassed: false,
+                kind: FmodDspEffectKind::LowpassSimple { cutoff_hz: 22_000.0 },
+                param_curves: vec![(1000, lp_curve)],
+            }],
+            48_000.0,
+        );
+        assert_eq!(chain.stage_count(), 1, "automated 22 kHz LowpassSimple must not be pruned");
+        let run_hf = |chain: &mut BusDspChain, dist: f32| {
+            chain.reset();
+            let mut ev = FmodContinuousEvent::from_graph(
+                &FmodEventGraph {
+                    guid: make_guid(202),
+                    path: "event:/test_lp".to_string(),
+                    fluctuation_length_s: 0.0,
+                    instruments: vec![FmodLayerInstrument {
+                        samples: vec![FmodSampleRef {
+                            snd_index: 0,
+                            sample_index: 0,
+                            sample_name: "hf".to_string(),
+                            weight: 100.0,
+                            volume_db: 0.0,
+                            pitch_semitones: 0.0,
+                        }],
+                        is_playlist: false,
+                        range_gates: Vec::new(),
+                        looping: true,
+                        loop_count: -1,
+                        base_volume_db: 0.0,
+                        base_pitch_semitones: 0.0,
+                        autopitch_param: None,
+                        autopitch_root: 0.0,
+                        fade_curves: Vec::new(),
+                        volume_db_curves: Vec::new(),
+                        gain_paths: Vec::new(),
+                        output_bus: Default::default(),
+                        has_authored_routing: false,
+                        pitch_semitone_curves: Vec::new(),
+                        probability_pct: 100.0,
+                    }],
+                    bus_effects: vec![FmodBusEffect {
+                        guid: make_guid(203),
+                        dsp_type: 20,
+                        bypassed: false,
+                        kind: FmodDspEffectKind::LowpassSimple { cutoff_hz: 22_000.0 },
+                        param_curves: vec![(
+                            1000,
+                            FmodBoundCurve {
+                                param_name: "distance".to_string(),
+                                curve: FmodCurve {
+                                    points: vec![
+                                        FmodCurvePoint { x: 0.0, y: 20_000.0, shape: 0.0, point_type: 0 },
+                                        FmodCurvePoint { x: 100.0, y: 300.0, shape: 0.0, point_type: 0 },
+                                    ],
+                                },
+                                map: None,
+                            },
+                        )],
+                    }],
+                    track_buses: Vec::new(),
+                    return_buses: Vec::new(),
+                    master_pre_effects: Vec::new(),
+                    master_post_effects: Vec::new(),
+                },
+                &HashMap::from([(
+                    (0, 0),
+                    make_pcm_loop(
+                        48_000,
+                        (0..4096)
+                            .map(|i| 0.5 * ((i as f32 / 48_000.0) * 6000.0 * std::f32::consts::TAU).sin())
+                            .collect(),
+                    ),
+                )]),
+                48_000.0,
+            )
+            .unwrap();
+            let p = FmodEvalParams { distance_m: dist, ..Default::default() };
+            ev.update_targets(p);
+            let mut out = Vec::with_capacity(4096);
+            for _ in 0..4096 {
+                out.push(ev.next_stereo_sample(48_000.0, 0.05, 1.0).0);
+            }
+            rms(&out[1024..])
+        };
+        let rms_near = run_hf(&mut chain, 0.0);
+        let rms_far = run_hf(&mut chain, 100.0);
+        assert!(
+            rms_near > rms_far * 4.0,
+            "RA-5: automated LowpassSimple must attenuate 6 kHz at 100 m (near={rms_near:.4}, far={rms_far:.4})"
+        );
+
+        // Also test automated `ThreeEq` (`pid=1000..=1002`) neutral base (`0/0/0 dB`) sweeping to `-40 dB`.
+        let mut teq = BusDspChain::from_effects_for_sr(
+            &[FmodBusEffect {
+                guid: make_guid(204),
+                dsp_type: 28,
+                bypassed: false,
+                kind: FmodDspEffectKind::ThreeEq {
+                    low_gain_db: 0.0,
+                    mid_gain_db: 0.0,
+                    high_gain_db: 0.0,
+                    low_crossover_hz: 400.0,
+                    high_crossover_hz: 4000.0,
+                    slope: ThreeEqSlope::Slope24Db,
+                },
+                param_curves: vec![(
+                    1002,
+                    FmodBoundCurve {
+                        param_name: "distance".to_string(),
+                        curve: FmodCurve {
+                            points: vec![
+                                FmodCurvePoint { x: 0.0, y: 0.0, shape: 0.0, point_type: 0 },
+                                FmodCurvePoint { x: 100.0, y: -40.0, shape: 0.0, point_type: 0 },
+                            ],
+                        },
+                        map: None,
+                    },
+                )],
+            }],
+            48_000.0,
+        );
+        assert_eq!(teq.stage_count(), 1);
+        let _ = teq.process(0.1, 48_000.0);
+    }
+
+    // RA-6: `INST+33` trigger probability (`probability_pct`) & looping `MUIT` playlist cycling.
+    {
+        let pool = HashMap::from([
+            ((0, 0), make_pcm_loop(48_000, vec![0.25; 128])),
+            ((0, 1), make_pcm_loop(48_000, vec![0.85; 128])),
+        ]);
+        // (a) 0% probability never fires; 50% fires strictly between 15% and 85% across 60 entries.
+        let make_prob_ev = |prob_pct: f32| {
+            FmodContinuousEvent::from_graph(
+                &FmodEventGraph {
+                    guid: make_guid(205),
+                    path: "event:/prob".to_string(),
+                    fluctuation_length_s: 0.0,
+                    instruments: vec![FmodLayerInstrument {
+                        samples: vec![FmodSampleRef {
+                            snd_index: 0,
+                            sample_index: 1,
+                            sample_name: "bang".to_string(),
+                            weight: 100.0,
+                            volume_db: 0.0,
+                            pitch_semitones: 0.0,
+                        }],
+                        is_playlist: false,
+                        range_gates: vec![("throttle".to_string(), 0.5, 1.0)],
+                        looping: false,
+                        loop_count: 0,
+                        base_volume_db: 0.0,
+                        base_pitch_semitones: 0.0,
+                        autopitch_param: None,
+                        autopitch_root: 0.0,
+                        fade_curves: Vec::new(),
+                        volume_db_curves: Vec::new(),
+                        gain_paths: Vec::new(),
+                        output_bus: Default::default(),
+                        has_authored_routing: false,
+                        pitch_semitone_curves: Vec::new(),
+                        probability_pct: prob_pct,
+                    }],
+                    bus_effects: Vec::new(),
+                    track_buses: Vec::new(),
+                    return_buses: Vec::new(),
+                    master_pre_effects: Vec::new(),
+                    master_post_effects: Vec::new(),
+                },
+                &pool,
+                48_000.0,
+            )
+            .unwrap()
+        };
+        let mut ev0 = make_prob_ev(0.0);
+        let mut ev50 = make_prob_ev(50.0);
+        let p_off = FmodEvalParams { throttle: 0.0, ..Default::default() };
+        let p_on = FmodEvalParams { throttle: 0.9, ..Default::default() };
+        let mut hits0 = 0usize;
+        let mut hits50 = 0usize;
+        for _ in 0..60 {
+            ev0.update_targets(p_off);
+            ev50.update_targets(p_off);
+            for _ in 0..32 {
+                let _ = ev0.next_stereo_sample(48_000.0, 0.05, 1.0);
+                let _ = ev50.next_stereo_sample(48_000.0, 0.05, 1.0);
+            }
+            ev0.update_targets(p_on);
+            ev50.update_targets(p_on);
+            let mut pk0 = 0.0f32;
+            let mut pk50 = 0.0f32;
+            for _ in 0..96 {
+                pk0 = pk0.max(ev0.next_stereo_sample(48_000.0, 0.05, 1.0).0.abs());
+                pk50 = pk50.max(ev50.next_stereo_sample(48_000.0, 0.05, 1.0).0.abs());
+            }
+            if pk0 > 0.1 { hits0 += 1; }
+            if pk50 > 0.1 { hits50 += 1; }
+        }
+        assert_eq!(hits0, 0, "0% probability instrument must never trigger");
+        assert!(
+            (10..=50).contains(&hits50),
+            "50% probability instrument must fire probabilistically (got {hits50}/60)"
+        );
+
+        // (b) Looping MUIT (`loop_count == -1`, 2 equal-weight variants with levels 0.25 vs 0.85)
+        //     must visit BOTH variants across loop wraps!
+        let mut muit_ev = FmodContinuousEvent::from_graph(
+            &FmodEventGraph {
+                guid: make_guid(206),
+                path: "event:/muit".to_string(),
+                fluctuation_length_s: 0.0,
+                instruments: vec![FmodLayerInstrument {
+                    samples: vec![
+                        FmodSampleRef {
+                            snd_index: 0,
+                            sample_index: 0,
+                            sample_name: "low".to_string(),
+                            weight: 50.0,
+                            volume_db: 0.0,
+                            pitch_semitones: 0.0,
+                        },
+                        FmodSampleRef {
+                            snd_index: 0,
+                            sample_index: 1,
+                            sample_name: "high".to_string(),
+                            weight: 50.0,
+                            volume_db: 0.0,
+                            pitch_semitones: 0.0,
+                        },
+                    ],
+                    is_playlist: true,
+                    range_gates: Vec::new(),
+                    looping: true,
+                    loop_count: -1,
+                    base_volume_db: 0.0,
+                    base_pitch_semitones: 0.0,
+                    autopitch_param: None,
+                    autopitch_root: 0.0,
+                    fade_curves: Vec::new(),
+                    volume_db_curves: Vec::new(),
+                    gain_paths: Vec::new(),
+                    output_bus: Default::default(),
+                    has_authored_routing: false,
+                    pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
+                }],
+                bus_effects: Vec::new(),
+                track_buses: Vec::new(),
+                return_buses: Vec::new(),
+                master_pre_effects: Vec::new(),
+                master_post_effects: Vec::new(),
+            },
+            &pool,
+            48_000.0,
+        )
+        .unwrap();
+        muit_ev.update_targets(FmodEvalParams::default());
+        let mut saw_low = false;
+        let mut saw_high = false;
+        for i in 0..8192 {
+            let s = muit_ev.next_stereo_sample(48_000.0, 0.05, 1.0).0;
+            if i >= 1024 {
+                if (s - 0.25).abs() < 0.04 { saw_low = true; }
+                if (s - 0.85).abs() < 0.04 { saw_high = true; }
+            }
+        }
+        assert!(
+            saw_low && saw_high,
+            "RA-6: looping MUIT playlist must cycle between variants on loop wrap (low={saw_low}, high={saw_high})"
+        );
+    }
+
+    // RA-8: `Damage` jumps ahead of queued `PaceNote`s; `SpectatorChopper` purges queue + active speech.
+    {
+        let tone_lo = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.25; 1024],
+        });
+        let tone_hi = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.80; 1024],
+        });
+        let eng = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
+        let mut m = MixerState::new(48_000.0, eng, [None, None, None], [None, None, None]);
+        m.set_params(AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            wind_ambient: 0.0,
+            master_volume: 1.0,
+            ..AudioVehicleParams::default()
+        });
+        // Enqueue 2 PaceNotes, then 1 Damage -> Damage must jump to index 0!
+        assert!(m.try_enqueue_codriver_clip(Arc::clone(&tone_lo)).is_ok());
+        assert!(m.try_enqueue_codriver_clip(Arc::clone(&tone_lo)).is_ok());
+        assert!(m.try_enqueue_speech_clip(Arc::clone(&tone_hi), SpeechPriority::Damage, 1.0).is_ok());
+        let mut first = vec![0.0f32; 512 * 2];
+        m.mix_interleaved(&mut first, 2);
+        let peak_first = first.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        assert!(
+            peak_first > 0.55,
+            "RA-8: Damage priority must speak ahead of queued PaceNotes (peak={peak_first:.4})"
+        );
+        // SpectatorChopper (`purge_queue = true`) purges active + remaining queued PaceNotes!
+        assert!(
+            m.try_enqueue_speech_clip_with_purge(
+                Arc::clone(&tone_lo),
+                SpeechPriority::Incident,
+                0.5,
+                true,
+            )
+            .is_ok()
+        );
+        let mut drain_chop = vec![0.0f32; 1200 * 2];
+        m.mix_interleaved(&mut drain_chop, 2);
+        let mut after_chop = vec![0.0f32; 4096 * 2];
+        m.mix_interleaved(&mut after_chop, 2);
+        assert!(
+            rms(&after_chop) < 1e-4,
+            "RA-8: SpectatorChopper purge must clear all prior queued pacenotes"
+        );
+    }
+
+    // RA-10 & RA-11: `[IMPACT::RANGED]` (20 clips + retail formula), `SuspensionHit` wiring,
+    // `CAR::RUMBLE` gating (interior + non-tarmac only), tyre 1000 Hz interior LP, and real
+    // `turbo.wav` (turbo only, silent NA) & `trans.wav` mechanical layers!
+    assert_eq!(AudioEngine::ranged_impact_index(199.9, 0, 20), None);
+    assert_eq!(AudioEngine::ranged_impact_index(200.0, 0, 20), Some(0));
+    assert_eq!(AudioEngine::ranged_impact_index(200.0, 2, 20), Some(2));
+    assert_eq!(AudioEngine::ranged_impact_index(2200.0, 0, 20), Some(10));
+    assert_eq!(AudioEngine::ranged_impact_index(9999.0, 2, 20), Some(19));
+
+    if root.join("audio.dat").is_file() {
+        let mut ae = AudioEngine::new(&root, "XSARA", true);
+        assert_eq!(ae.ranged_impact_count(), 20, "RA-10: must load all 20 [IMPACT::RANGED] clips");
+        ae.set_environment_audio(0.0, 0.0, 0.0);
+        let v_idle = VehicleState {
+            engine_rpm: 0.0,
+            stalled: true,
+            ..VehicleState::default()
+        };
+        ae.update_vehicle_with_camera(&v_idle, &CarInputs::default(), SurfaceType::Gravel, true, 0.5, 0.0);
+        ae.handle_stage_events(&[StageEvent::SuspensionHit { intensity: 0.9 }]);
+        let sus_rms = rms(&ae.mix_offline(6000));
+        assert!(sus_rms > 0.005, "RA-10: StageEvent::SuspensionHit must produce audible suspension hit (rms={sus_rms:.5})");
+
+        // Also check `EngineSynth` stock `.eng` loads real `turbo.wav` & `trans.wav`, and NA (`boost_norm=0`)
+        // differs cleanly from turbo (`boost_norm=0.95`), and `trans.wav` adds whine in gear vs neutral!
+        let mut eng_stock = EngineSynth::load_for_car(&root, "XSARA");
+        assert!(eng_stock.has_turbo_loop(), "RA-11: stock EngineSynth must load turbo.wav");
+        assert!(eng_stock.has_trans_loop(), "RA-11: stock EngineSynth must load trans.wav");
+        let p_na = AudioVehicleParams {
+            engine_rpm: 5000.0,
+            throttle: 0.9,
+            boost_norm: 0.0,
+            speed_mps: 0.0,
+            gear_idx: 1,
+            interior_view: false,
+            ..AudioVehicleParams::default()
+        };
+        let p_turbo = AudioVehicleParams { boost_norm: 0.95, ..p_na };
+        let mut e_na = eng_stock.clone();
+        let mut e_tb = eng_stock.clone();
+        let mut diff_tb = 0.0f32;
+        for _ in 0..4096 {
+            let a = e_na.next_sample_full(&p_na, 48_000.0);
+            let b = e_tb.next_sample_full(&p_turbo, 48_000.0);
+            diff_tb = diff_tb.max((a - b).abs());
+        }
+        assert!(diff_tb > 0.01, "RA-11: boost_norm>0 must engage real turbo.wav layer (diff={diff_tb:.5})");
+        let p_gear = AudioVehicleParams { gear_idx: 3, speed_mps: 35.0, ..p_na };
+        let mut e_n = eng_stock.clone();
+        let mut e_g = eng_stock.clone();
+        let mut diff_tr = 0.0f32;
+        for _ in 0..4096 {
+            let a = e_n.next_sample_full(&p_na, 48_000.0);
+            let b = e_g.next_sample_full(&p_gear, 48_000.0);
+            diff_tr = diff_tr.max((a - b).abs());
+        }
+        assert!(diff_tr > 0.005, "RA-11: moving in-gear must engage real trans.wav layer (diff={diff_tr:.5})");
+        let _ = eng_stock.next_sample(4000.0, 0.8, true, 48_000.0);
+    }
+
+    // RA-11: `CAR::RUMBLE` strictly silent outside & on tarmac, audible inside on gravel!
+    {
+        let rumble_clip = Arc::new(AudioClip {
+            sample_rate: 48_000,
+            samples: vec![0.8; 4096],
+        });
+        let eval_rumble = |interior: bool, surf: SurfaceAudioClass| {
+            let eng = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
+            let mut m = MixerState::new(48_000.0, eng, [None, None, None], [None, None, None])
+                .with_ambient_clips(AmbientAudioClips {
+                    rumble: Some(Arc::clone(&rumble_clip)),
+                    ..AmbientAudioClips::default()
+                });
+            m.set_params(AudioVehicleParams {
+                engine_rpm: 0.0,
+                engine_running: false,
+                speed_mps: 25.0,
+                surface_class: surf,
+                interior_view: interior,
+                wind_ambient: 0.0,
+                master_volume: 1.0,
+                ..AudioVehicleParams::default()
+            });
+            let mut buf = vec![0.0f32; 8192 * 2];
+            m.mix_interleaved(&mut buf, 2);
+            rms(&buf[4096..])
+        };
+        assert!(eval_rumble(false, SurfaceAudioClass::Gravel) < 1e-6, "CAR::RUMBLE must be silent outside");
+        assert!(eval_rumble(true, SurfaceAudioClass::Tarmac) < 1e-6, "CAR::RUMBLE must be silent on tarmac");
+        assert!(eval_rumble(true, SurfaceAudioClass::Gravel) > 0.05, "CAR::RUMBLE must play inside on gravel");
+    }
+
+    let _ = IncidentSpeechKind::SpectatorChopper;
+    let _ = ImpactAudioKind::HardWall;
+}
+
+#[test]
+fn heldout_rerbr_wave6_low_audio_ra12_ra13() {
+    // 1. RA-12: Wiper SFX strictly silent outside cabin (`RBR!0x004ad4aa..0x004ad4b2`).
+    let root = game_root();
+    if root.join("audio.dat").is_file() {
+        let mut ae_int = AudioEngine::new(&root, "synthetic", true);
+        let mut ae_ext = AudioEngine::new(&root, "synthetic", true);
+        let mut ae_base = AudioEngine::new(&root, "synthetic", true);
+        let stopped = VehicleState {
+            engine_rpm: 0.0,
+            stalled: true,
+            ..VehicleState::default()
+        };
+        ae_int.update_vehicle(&stopped, &CarInputs::default(), SurfaceType::Tarmac, false);
+        ae_ext.update_vehicle(&stopped, &CarInputs::default(), SurfaceType::Tarmac, false);
+        ae_base.update_vehicle(&stopped, &CarInputs::default(), SurfaceType::Tarmac, false);
+        let _ = ae_int.mix_offline(1024);
+        let _ = ae_ext.mix_offline(1024);
+        let _ = ae_base.mix_offline(1024);
+        ae_int.trigger_wiper_stroke_for_view(true, true);
+        ae_ext.trigger_wiper_stroke_for_view(true, false);
+        let p_int = ae_int.mix_offline(9600);
+        let p_ext = ae_ext.mix_offline(9600);
+        let p_base = ae_base.mix_offline(9600);
+        let diff_int: Vec<f32> = p_int.iter().zip(&p_base).map(|(a, b)| a - b).collect();
+        let diff_ext: Vec<f32> = p_ext.iter().zip(&p_base).map(|(a, b)| a - b).collect();
+        assert!(rms(&diff_int) > 0.005, "RA-12: interior wipers must be audible");
+        assert!(
+            rms(&diff_ext) < 1e-6,
+            "RA-12: exterior wipers must be strictly silent (got delta rms={})",
+            rms(&diff_ext)
+        );
+    }
+
+    // 2. RA-13: Procedural rain exterior gain must be louder (~2x) than 300 Hz-filtered interior rain.
+    let mut rain_ext = rbr_audio::dsp::ProceduralRainSynth::default();
+    let mut rain_int = rbr_audio::dsp::ProceduralRainSynth::default();
+    let ext: Vec<f32> = (0..24_000)
+        .map(|_| rain_ext.next_sample(0.9, false, 48_000.0))
+        .collect();
+    let int: Vec<f32> = (0..24_000)
+        .map(|_| rain_int.next_sample(0.9, true, 48_000.0))
+        .collect();
+    let r_ext = rms(&ext[4800..]);
+    let r_int = rms(&int[4800..]);
+    assert!(
+        r_ext > r_int * 1.5 && r_int > 0.003,
+        "RA-13: exterior rain must be ~2x louder than interior filtered rain (ext={r_ext:.5}, int={r_int:.5})"
+    );
+}
+
+#[test]
+fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
+    use rbr_audio::fmod_synth::{FmodContinuousEvent, FmodEvalParams, FmodPcmLoop};
+    use rbr_formats::fmod_studio::{FmodEventGraph, FmodLayerInstrument, FmodSampleRef};
+    use rbr_formats::ini::{AudioAmpSounds, AudioIniConfig};
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    let root = game_root();
+
+    // 1. RA2-1: `AudioEngine::trigger_spectator_siren` stays audible on distant trackside TV cuts
+    //    (car 80 m away from camera) because retail positions siren HEADRELATIVE at 5..20 m from camera.
+    if root.join("audio.dat").is_file() {
+        let mut ae_siren = AudioEngine::new(&root, "synthetic", true);
+        let mut ae_base = AudioEngine::new(&root, "synthetic", true);
+        let rf_far = ReplayAudioFrame {
+            engine_rpm: 0.0,
+            throttle: 0.0,
+            speed_mps: 25.0,
+            interior_view: false,
+            camera_distance_m: 80.0,
+            has_turbo: false,
+            ..ReplayAudioFrame::default()
+        };
+        ae_siren.update_replay_frame(&rf_far);
+        ae_base.update_replay_frame(&rf_far);
+        let _ = ae_siren.mix_offline(1024);
+        let _ = ae_base.mix_offline(1024);
+        ae_siren.trigger_spectator_siren();
+        let p_siren = ae_siren.mix_offline(12_000);
+        let p_base = ae_base.mix_offline(12_000);
+        let diff: Vec<f32> = p_siren.iter().zip(&p_base).map(|(a, b)| a - b).collect();
+        assert!(
+            rms(&diff) > 0.002,
+            "RA2-1: trackside spectator siren must remain audible when car is 80 m away (rms={:.5})",
+            rms(&diff)
+        );
+    }
+
+    // 2. RA2-2: Multi-variant looping `MUIT` playlist without FSB5 `loop_points` plays FULL uncropped
+    //    bounds `[0..len-1]` (including leading/trailing 8% impulses!) without self-loop crossfade.
+    {
+        let mut clip_a = vec![0.0f32; 2000];
+        let mut clip_b = vec![0.0f32; 2000];
+        // Put distinctive impulses inside the first 8% (indices 50..80) AND last 8% (1910..1940)
+        // which the old 8%..92% crop completely deleted!
+        for i in 50..80 {
+            clip_a[i] = 0.8;
+            clip_b[i] = 0.8;
+        }
+        for i in 1910..1940 {
+            clip_a[i] = -0.8;
+            clip_b[i] = -0.8;
+        }
+        let pcm_a = Arc::new(FmodPcmLoop::from_mono(48_000, clip_a).unwrap());
+        let pcm_b = Arc::new(FmodPcmLoop::from_mono(48_000, clip_b).unwrap());
+        assert!(!pcm_a.has_explicit_loop_points);
+        let mut ev = FmodContinuousEvent::from_graph(
+            &FmodEventGraph {
+                guid: Default::default(),
+                path: "event:/muit_test".to_string(),
+                fluctuation_length_s: 0.0,
+                instruments: vec![FmodLayerInstrument {
+                    samples: vec![
+                        FmodSampleRef {
+                            snd_index: 0,
+                            sample_index: 0,
+                            sample_name: "a".to_string(),
+                            weight: 1.0,
+                            volume_db: 0.0,
+                            pitch_semitones: 0.0,
+                        },
+                        FmodSampleRef {
+                            snd_index: 0,
+                            sample_index: 1,
+                            sample_name: "b".to_string(),
+                            weight: 1.0,
+                            volume_db: 0.0,
+                            pitch_semitones: 0.0,
+                        },
+                    ],
+                    is_playlist: true,
+                    range_gates: Vec::new(),
+                    looping: true,
+                    loop_count: -1,
+                    base_volume_db: 0.0,
+                    base_pitch_semitones: 0.0,
+                    autopitch_param: None,
+                    autopitch_root: 0.0,
+                    fade_curves: Vec::new(),
+                    volume_db_curves: Vec::new(),
+                    gain_paths: Vec::new(),
+                    output_bus: Default::default(),
+                    has_authored_routing: false,
+                    pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
+                }],
+                bus_effects: Vec::new(),
+                track_buses: Vec::new(),
+                return_buses: Vec::new(),
+                master_pre_effects: Vec::new(),
+                master_post_effects: Vec::new(),
+            },
+            &HashMap::from([((0, 0), pcm_a), ((0, 1), pcm_b)]),
+            48_000.0,
+        )
+        .unwrap();
+        ev.update_targets(FmodEvalParams::default());
+        let mut out = Vec::with_capacity(2100);
+        for _ in 0..2100 {
+            out.push(ev.next_stereo_sample(48_000.0, 1.0, 1.0).0);
+        }
+        let max_pos = out[45..95].iter().copied().fold(0.0f32, f32::max);
+        let min_neg = out[1900..1950].iter().copied().fold(0.0f32, f32::min);
+        assert!(
+            max_pos > 0.4 && min_neg < -0.4,
+            "RA2-2: looping MUIT playlist must preserve first & last 8% uncropped audio (max_pos={max_pos:.3}, min_neg={min_neg:.3})"
+        );
+    }
+
+    // 3. RA2-3: Stock `.eng` / `turbo.wav` / `trans.wav` obey `audio.ini [AMP::SOUNDS]` (`Engine`,
+    //    `Turbo`, `EngineTransmission`/`TransmissionDiff`), turbo is ~3x louder inside vs outside,
+    //    and NA replays (`has_turbo: false`) emit ZERO turbo whistle!
+    if root.join("audio.dat").is_file() {
+        let eng_stock = EngineSynth::load_for_car(&root, "XSARA");
+        let run_mix = |amp: AudioAmpSounds, interior: bool, boost: f32, gear: i32| {
+            let mut m = MixerState::new(
+                48_000.0,
+                eng_stock.clone(),
+                [None, None, None],
+                [None, None, None],
+            )
+            .with_audio_ini(
+                &AudioIniConfig {
+                    amp,
+                    ..AudioIniConfig::default()
+                },
+                None,
+            );
+            m.prepare(48_000.0);
+            m.set_params(AudioVehicleParams {
+                engine_rpm: 5000.0,
+                engine_running: true,
+                throttle: 0.9,
+                boost_norm: boost,
+                speed_mps: 35.0,
+                gear_idx: gear,
+                interior_view: interior,
+                camera_distance_m: if interior { 0.5 } else { 4.5 },
+                wind_ambient: 0.0,
+                master_volume: 1.0,
+                ..AudioVehicleParams::default()
+            });
+            let mut buf = vec![0.0f32; 8192 * 2];
+            m.mix_interleaved(&mut buf, 2);
+            buf
+        };
+        // Isolate turbo layer by setting `amp.engine = 0, amp.engine_transmission = 0, amp.transmission_diff = 0`:
+        let amp_turbo_1 = AudioAmpSounds {
+            engine: 0.0,
+            engine_transmission: 0.0,
+            transmission_diff: 0.0,
+            turbo: 1.0,
+            ..AudioAmpSounds::unity()
+        };
+        let amp_turbo_02 = AudioAmpSounds { turbo: 0.2, ..amp_turbo_1 };
+        let tb_int = rms(&run_mix(amp_turbo_1, true, 0.95, 1)[2048..]);
+        let tb_ext = rms(&run_mix(amp_turbo_1, false, 0.95, 1)[2048..]);
+        let tb_int_02 = rms(&run_mix(amp_turbo_02, true, 0.95, 1)[2048..]);
+        assert!(
+            tb_int > tb_ext * 2.2 && tb_ext > 1e-4,
+            "RA2-3: turbo must be ~3x louder inside cabin than outside (int={tb_int:.5}, ext={tb_ext:.5})"
+        );
+        assert!(
+            (tb_int_02 / tb_int - 0.2).abs() < 0.04,
+            "RA2-3: amp.turbo=0.2 must scale turbo.wav by 0.2x (ratio={:.3})",
+            tb_int_02 / tb_int
+        );
+
+        // NA replay (`has_turbo: false`) vs Turbo replay (`has_turbo: true`) on stock XSARA:
+        let mut ae_na = AudioEngine::new(&root, "XSARA", true);
+        let mut ae_tb = AudioEngine::new(&root, "XSARA", true);
+        let base_rf = ReplayAudioFrame {
+            engine_rpm: 6500.0,
+            throttle: 1.0,
+            speed_mps: 30.0,
+            gear_idx: 3,
+            interior_view: true,
+            has_turbo: false,
+            ..ReplayAudioFrame::default()
+        };
+        ae_na.update_replay_frame(&base_rf);
+        ae_tb.update_replay_frame(&ReplayAudioFrame { has_turbo: true, ..base_rf });
+        let na_pcm = ae_na.mix_offline(8192);
+        let tb_pcm = ae_tb.mix_offline(8192);
+        let diff_rms = rms(&na_pcm.iter().zip(&tb_pcm).map(|(a, b)| a - b).collect::<Vec<_>>());
+        assert!(
+            diff_rms > 1e-3,
+            "RA2-3: replay has_turbo=false must suppress turbo.wav compared to has_turbo=true (diff_rms={diff_rms:.5})"
+        );
+    }
+
+    // 4. RA2-4: Wall reflection `0.5..1.0` RPM ramp applies to exterior live driving too (bypassed in
+    //    Replay), and a detached cabin door leaks direct engine signal into that ear inside the cabin!
+    {
+        let measure_ext_refl = |rpm: f32, music_mode: rbr_audio::MusicMode| {
+            let eng_a = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
+            let eng_b = eng_a.clone();
+            let run = |eng, refl: f32| {
+                let mut m = MixerState::new(48_000.0, eng, [None, None, None], [None, None, None]);
+                m.prepare(48_000.0);
+                m.set_params(AudioVehicleParams {
+                    engine_rpm: rpm,
+                    engine_running: true,
+                    throttle: 0.7,
+                    interior_view: false,
+                    music_mode,
+                    wall_reflection_l: refl,
+                    wall_reflection_r: refl,
+                    refl_dist_l_m: 6.0,
+                    refl_dist_r_m: 6.0,
+                    wind_ambient: 0.0,
+                    master_volume: 1.0,
+                    ..AudioVehicleParams::default()
+                });
+                let mut buf = vec![0.0f32; 8192 * 2];
+                m.mix_interleaved(&mut buf, 2);
+                buf
+            };
+            let dry = run(eng_a, 0.0);
+            let wet = run(eng_b, 1.0);
+            let dry_rms = rms(&dry[4096..]).max(1e-6);
+            let diff_rms = rms(
+                &dry[4096..]
+                    .iter()
+                    .zip(&wet[4096..])
+                    .map(|(a, b)| a - b)
+                    .collect::<Vec<_>>(),
+            );
+            diff_rms / dry_rms
+        };
+        let ratio_low = measure_ext_refl(900.0, rbr_audio::MusicMode::Off);
+        let ratio_hi = measure_ext_refl(4500.0, rbr_audio::MusicMode::Off);
+        assert!(
+            ratio_hi > ratio_low * 1.35,
+            "RA2-4: exterior live reflection ratio must ramp up from 900 to 4500 RPM (low={ratio_low:.4}, hi={ratio_hi:.4})"
+        );
+
+        // Detached left door inside cabin leaks engine into left channel vs right channel:
+        let eng_d = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
+        let mut m_door = MixerState::new(48_000.0, eng_d, [None, None, None], [None, None, None]);
+        m_door.prepare(48_000.0);
+        m_door.set_params(AudioVehicleParams {
+            engine_rpm: 4000.0,
+            engine_running: true,
+            throttle: 0.8,
+            interior_view: true,
+            door_detached_l: true,
+            door_detached_r: false,
+            wall_reflection_l: 0.0,
+            wall_reflection_r: 0.0,
+            wind_ambient: 0.0,
+            master_volume: 1.0,
+            ..AudioVehicleParams::default()
+        });
+        let mut dbuf = vec![0.0f32; 8192 * 2];
+        m_door.mix_interleaved(&mut dbuf, 2);
+        let dl = rms(&dbuf[4096..].iter().step_by(2).copied().collect::<Vec<_>>());
+        let dr = rms(&dbuf[4096..].iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
+        assert!(
+            dl > dr * 1.15,
+            "RA2-4: detached left door must leak engine into left cabin channel (L={dl:.4}, R={dr:.4})"
+        );
+    }
+
+    // 5. RA2-5: Exterior 200 Hz additive low-shelf scales strongly above 2500 RPM (5000 vs 2500 RPM),
+    //    and rescaled `[IMPACT::RANGED]` reaches `01.wav` (`idx == 0`) at live threshold `0.15`!
+    {
+        let mut e_2500 = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
+        let mut e_5000 = e_2500.clone();
+        let p_2500 = AudioVehicleParams {
+            engine_rpm: 2500.0,
+            engine_running: true,
+            throttle: 0.8,
+            interior_view: false,
+            ..AudioVehicleParams::default()
+        };
+        let p_5000 = AudioVehicleParams { engine_rpm: 5000.0, ..p_2500 };
+        let s_2500: Vec<f32> = (0..4096)
+            .map(|_| e_2500.next_sample_full(&p_2500, 48_000.0))
+            .collect();
+        let s_5000: Vec<f32> = (0..4096)
+            .map(|_| e_5000.next_sample_full(&p_5000, 48_000.0))
+            .collect();
+        assert!(
+            rms(&s_5000[1024..]) > rms(&s_2500[1024..]) * 1.5,
+            "RA2-5: exterior additive 200 Hz shelf must strongly boost 5000 RPM vs 2500 RPM ({:.4} vs {:.4})",
+            rms(&s_5000[1024..]),
+            rms(&s_2500[1024..])
+        );
+
+        let norm_light = ((0.15f32 - 0.15).max(0.0) / 0.85).clamp(0.0, 1.0);
+        assert_eq!(
+            AudioEngine::ranged_impact_index(200.0 + norm_light * 3800.0, 0, 20),
+            Some(0),
+            "RA2-5: live minimum impact intensity 0.15 must reach 01.wav (index 0)"
+        );
     }
 }

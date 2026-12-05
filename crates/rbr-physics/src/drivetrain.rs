@@ -74,6 +74,8 @@ pub struct VehicleDamageState {
     pub clutch_health: f32,
     /// Gearbox dog-ring & synchro health in `[0.15, 1.0]` (worn by unclutched crunches & missed shifts).
     pub gearbox_health: f32,
+    /// Starter motor / battery cranking health in `[0.0, 1.0]` (`NGP.dll!0x100457ab..0x100458d8`).
+    pub starter_health: f32,
     /// `true` once deep-water intake ingestion (`water_depth_m > 0.48 m`) has hydrolocked the engine.
     pub hydrolocked: bool,
     /// Front & rear aero wing damage stage (`0` = intact 100%, `1` = damaged 50%, `2` = detached 0%).
@@ -115,6 +117,7 @@ impl Default for VehicleDamageState {
             oil_sump_damage: 0.0,
             clutch_health: 1.0,
             gearbox_health: 1.0,
+            starter_health: 1.0,
             hydrolocked: false,
             aero_front_damage: 0,
             aero_rear_damage: 0,
@@ -393,6 +396,7 @@ impl VehicleDamageState {
             oil_sump_damage,
             clutch_health,
             gearbox_health,
+            starter_health: 1.0,
             hydrolocked,
             aero_front_damage,
             aero_rear_damage,
@@ -690,6 +694,7 @@ impl VehicleDamageState {
             RepairChannel::EngineBlock => {
                 self.engine_health = 1.0;
                 self.cylinder_damage = [0.0; 4];
+                self.starter_health = 1.0;
                 self.hydrolocked = false;
             }
             RepairChannel::Cylinder(idx) => {
@@ -901,6 +906,8 @@ pub struct PowertrainState {
     pub low_rpm_steps: u32,
     pub stalled: bool,
     pub starter_active: bool,
+    /// Continuous ignition-starter hold duration (s) for NGP's `0.5..=2.5 s` crank window (`NGP!0x100457ab`).
+    pub starter_hold_s: f32,
     /// Previous-substep per-wheel longitudinal ground reaction torque magnitudes (`|F_long * R|`, N·m)
     /// used by `DiffType::Mechanical` (`NGP.dll!0x10048e00` `0x90(%esp)`). `None` falls back to
     /// the analytical equal-grip half-axle limit `0.5 * |T_axle| * (TBR - 1) / (TBR + 1)`.
@@ -958,7 +965,7 @@ impl PowertrainState {
             radiator_coolant_temp_k: 345.15,
             oil_pressure_pa: 350_000.0,
             oil_friction_torque_nm: 0.0,
-            auto_clutch_pedal: 0.0,
+            auto_clutch_pedal: 1.0,
             center_diff_lock_nm: 0.0,
             front_diff_lock_nm: 0.0,
             rear_diff_lock_nm: 0.0,
@@ -974,6 +981,7 @@ impl PowertrainState {
             low_rpm_steps: 0,
             stalled: false,
             starter_active: false,
+            starter_hold_s: 0.0,
             last_wheel_reaction_torque_nm: None,
             clutch_bite_mode: ClutchBiteMode::Normal,
             clutch_bite_threshold: 0.50,
@@ -1232,6 +1240,38 @@ pub fn evaluate_engine_torque_full(
     boost_mult: f32,
     torque_cut_active: bool,
 ) -> f32 {
+    evaluate_engine_torque_ngp(
+        cfg,
+        omega,
+        throttle,
+        density_ratio,
+        health_mult,
+        boost_mult,
+        0.0,
+        torque_cut_active,
+    )
+}
+
+/// Evaluates NGP 7.5 rev 779 engine torque (`NGP.dll!0x1004bcf7..0x1004be41`) including
+/// pre-blend oil/overheat friction subtraction (`oil_friction_drag_nm`), `< idle_omega` lug clamp,
+/// immediate `> rev_limit` hard cut, and `EngineType_NGP & 8 != 0` direct `Tq_xx_NGP` lookup
+/// without any artificial `boost_mult` factor.
+///
+/// Returns the `/ 1.05` hook output matching `NGP.dll!0x1004b9d0`.
+///
+/// Provenance: ngp_dll:0x1004b9d0, ngp_dll:0x1004bcf7..0x1004be41
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn evaluate_engine_torque_ngp(
+    cfg: &CarPhysicsConfig,
+    omega: f32,
+    throttle: f32,
+    density_ratio: f32,
+    health_mult: f32,
+    boost_mult: f32,
+    oil_friction_drag_nm: f32,
+    torque_cut_active: bool,
+) -> f32 {
     let omega = if omega.is_finite() { omega } else { 0.0 };
     let throttle = if throttle.is_finite() {
         throttle.clamp(0.0, 1.0)
@@ -1253,6 +1293,11 @@ pub fn evaluate_engine_torque_full(
     } else {
         1.0
     };
+    let oil_drag_mag = if oil_friction_drag_nm.is_finite() {
+        oil_friction_drag_nm.max(0.0)
+    } else {
+        0.0
+    };
     let eng = &cfg.engine;
     let rev_limit = eng.rpm_limit * RAD_PER_SEC_PER_RPM;
     let idle_omega = eng.idle_rpm * RAD_PER_SEC_PER_RPM;
@@ -1271,33 +1316,65 @@ pub fn evaluate_engine_torque_full(
         * eng.engine_brake_coef
         * eng.max_torque_nm;
 
-    let rpm = abs_w * RPM_PER_RAD_PER_SEC;
-    let mut base_torque =
-        eng.sample_full_torque_nm(rpm) * density_ratio * health_mult * boost_mult;
-    if torque_cut_active {
-        // Exact shift ignition cut (`NGP!0x1004b9d0` lines 639-646; default `0.5` when `<= 0`).
-        let cut = if eng.torque_cut > 0.0 {
-            eng.torque_cut
-        } else {
-            0.5
-        };
-        base_torque *= cut;
-    }
-
-    let net = if omega < idle_omega {
-        // Idle speed stabilization controller using `IdleSpeedThrottle_NGP` as base throttle floor.
-        let idle_err = ((idle_omega - omega) / idle_omega.max(1.0)).clamp(0.0, 1.0);
-        let idle_throttle = throttle.max((eng.idle_speed_throttle + 0.45 * idle_err).clamp(0.05, 0.85));
-        base_torque * idle_throttle + engine_brake * (1.0 - idle_throttle)
-    } else {
-        // Exact NGP 7.5 two-stage rev-limiter cut (`vcu/cut`: 25 RPM soft 2-cylinder cut -> hard cut).
-        let over_rpm = rpm - eng.rpm_limit;
-        if over_rpm > 25.0 {
-            base_torque = 0.0;
-        } else if over_rpm > 0.0 {
-            base_torque *= 0.5;
+    let is_ngp_bit3 = (eng.engine_type_ngp & 8) != 0;
+    let m = density_ratio * health_mult;
+    let clamped_rpm = clamped_w * RPM_PER_RAD_PER_SEC;
+    let net = if is_ngp_bit3 {
+        // Exact `NGP.dll!0x1004bcf7..0x1004be41` (all 102 shipped NGP packs have bit 3 set):
+        // no `boost_mult`, subtract oil/overheat friction BEFORE idle/throttle blend,
+        // `< idle_omega` lug clamp at `min(104.71976, 0.95 * idle_omega)`, and immediate
+        // hard cut `v = 0.0` above `rev_limit`.
+        let mut v = eng.sample_full_torque_nm(clamped_rpm) * m;
+        if torque_cut_active {
+            let cut = if eng.torque_cut > 0.0 {
+                eng.torque_cut
+            } else {
+                0.5
+            };
+            v *= cut;
         }
-        (1.0 - throttle) * engine_brake + throttle * base_torque
+        v -= sign_w * oil_drag_mag;
+        if omega < idle_omega {
+            if omega < 104.719_76_f32.min(idle_omega * 0.95) {
+                v = v.min(m * 0.05 * eng.max_torque_nm);
+            }
+            v + engine_brake
+        } else {
+            if omega > rev_limit {
+                v = 0.0;
+            }
+            (1.0 - throttle) * engine_brake + throttle * v
+        }
+    } else {
+        // Legacy vanilla stock engine path (`EngineType_NGP & 8 == 0`).
+        let mut base_torque = eng.sample_full_torque_nm(clamped_rpm) * m * boost_mult;
+        if torque_cut_active {
+            let cut = if eng.torque_cut > 0.0 {
+                eng.torque_cut
+            } else {
+                0.5
+            };
+            base_torque *= cut;
+        }
+        let raw_net = if omega < idle_omega {
+            let idle_err = ((idle_omega - omega) / idle_omega.max(1.0)).clamp(0.0, 1.0);
+            let idle_throttle =
+                throttle.max((eng.idle_speed_throttle + 0.45 * idle_err).clamp(0.05, 0.85));
+            base_torque * idle_throttle + engine_brake * (1.0 - idle_throttle)
+        } else {
+            if omega > rev_limit {
+                base_torque = 0.0;
+            }
+            (1.0 - throttle) * engine_brake + throttle * base_torque
+        };
+        let drag_dir = if omega > 1.0 {
+            1.0
+        } else if omega < -1.0 {
+            -1.0
+        } else {
+            0.0
+        };
+        raw_net - oil_drag_mag * drag_dir
     };
 
     // NGP calibration divisor (`return param_1 / 1.05` at `NGP!0x1004b9d0` line 679).
@@ -1956,19 +2033,24 @@ pub fn step_powertrain(
     let air_density = air_density_base * (isa_temp_k / ambient_temp_k);
     let density_ratio = (air_density / NGP_REF_AIR_DENSITY).clamp(0.55, 1.25);
 
-    // Exact `NGP!0x10048e00` / `0x10046930` strict inequality: center diff releases ONLY when
-    // `handbrake > center_diff_handbrake_release` (so `release == 1.0` stays coupled at full lever).
+    // Exact `NGP!0x10048e00` / `0x10046930` vs retail VCU `RBR!0x00537b85..0x00537b99` (`RP2-4`):
+    // - Non-Active (mechanical/viscous/spool) center diffs use strict `handbrake > release`.
+    // - Active center diff (`DiffType::Active`) uses retail VCU `comiss release, handbrake; jbe`,
+    //   zeroing `center_active_lock_nm` whenever `handbrake >= release` (so `release == 1.0` releases at 1.0).
     let hb_decoupled = cfg.drive.drivetrain == DrivetrainType::Awd
         && handbrake > cfg.drive.center_diff_handbrake_release;
+    let hb_active_center_released = cfg.drive.drivetrain == DrivetrainType::Awd
+        && cfg.drive.center_diff.kind == DiffType::Active
+        && handbrake >= cfg.drive.center_diff_handbrake_release;
 
-    // Driven axle speed (when AWD center diff is decoupled by handbrake, the rear axle is
-    // disconnected from the gearbox shaft so only front wheel speed couples into the clutch).
+    // Driven axle speed (`NGP.dll!0x10049572..0x1004958b` + `0x10045ea0`: handbrake center-diff
+    // release opens the center differential rather than disconnecting the rear axle, so AWD
+    // `omega_driven` always remains kinematically coupled across front & rear by `TorqueSplit_NGP`).
     let omega_front = 0.5 * (wheel_omega[0] + wheel_omega[1]);
     let omega_rear = 0.5 * (wheel_omega[2] + wheel_omega[3]);
     let omega_driven = match cfg.drive.drivetrain {
         DrivetrainType::Fwd => omega_front,
         DrivetrainType::Rwd => omega_rear,
-        DrivetrainType::Awd if hb_decoupled => omega_front,
         DrivetrainType::Awd => {
             let r_share = cfg.drive.center_torque_split_rear;
             (1.0 - r_share) * omega_front + r_share * omega_rear
@@ -2280,17 +2362,45 @@ pub fn step_powertrain(
             state.stalled = false;
         }
     }
-    let wants_crank = if input.auto_clutch {
-        input.ignition_starter || throttle > 0.10 || state.stalled
+    let auto_wants_crank = input.auto_clutch
+        && (state.stalled || (state.starter_active && state.engine_omega < idle_omega * 0.90));
+    let wants_crank = input.ignition_starter || auto_wants_crank;
+    if wants_crank {
+        state.starter_hold_s = (state.starter_hold_s + dt).min(10.0);
+        if input.auto_clutch
+            && !input.ignition_starter
+            && state.stalled
+            && state.starter_hold_s > 2.55
+        {
+            state.starter_hold_s = 0.0;
+        }
     } else {
-        input.ignition_starter
-    };
-    let starter_torque = if engine_alive && state.stalled && wants_crank {
-        state.starter_active = true;
-        // Exact `NGP.dll!0x10045770` 80 N·m cranking motor (ensuring positive cranking margin over
-        // high-displacement engine compression drag so every pack cleanly reaches `stall_omega`).
-        let drag_est = 0.1 * cfg.engine.max_torque_nm * if cfg.engine.is_turbo { 0.5 } else { 1.0 };
-        80.0_f32.max(drag_est + 32.0)
+        state.starter_hold_s = 0.0;
+    }
+    let in_starter_window = state.starter_hold_s > 0.5 && state.starter_hold_s <= 2.5;
+    // Exact `RBR!0x0050a25c` -> `NGP.dll!0x10045770..0x100458e4` (`RP2-2`): starter cranks
+    // whenever ignition is held in `0.5..=2.5 s` and `engine_omega < idle_omega` (NOT gated on
+    // `state.stalled`), so the `0.75..1.0 * idle_omega` linear fade stays active past `0.5 * idle_omega`.
+    let starter_torque =
+        if engine_alive && state.engine_omega < idle_omega && wants_crank && in_starter_window {
+        // Exact `NGP.dll!0x100457ab..0x100458d8` (rev 779):
+        // cranks only within `0.5..=2.5 s` hold window, linearly fades from `0.75 * idle_omega`
+        // to `0.0` at `idle_omega`, drains `starter_health` at `0.02 * factor * dt`, and caps at `80 N·m`.
+        let health = damage.starter_health.clamp(0.0, 1.0);
+        let knee = idle_omega * 0.75;
+        let factor = if state.engine_omega > knee {
+            let denom = (idle_omega - knee).max(1.0);
+            ((1.0 - (state.engine_omega - knee) / denom) * health).max(0.0)
+        } else {
+            health
+        };
+        damage.starter_health = (health - 0.02 * factor * dt).clamp(0.0, 1.0);
+        let torque = (factor * 80.0).clamp(0.0, 80.0);
+        if torque > 0.0 && state.engine_omega.abs() < 0.001 {
+            state.engine_omega = 0.001;
+        }
+        state.starter_active = torque > 0.0;
+        torque
     } else {
         state.starter_active = false;
         0.0
@@ -2314,36 +2424,47 @@ pub fn step_powertrain(
         0.0
     };
     let torque_cut_active = state.torque_cut_timer_s > 0.0;
-    let raw_engine_torque_nm = if !engine_alive {
-        // Dead engine compression drag only.
+    let engine_torque_nm = if !engine_alive {
+        // Dead engine compression drag + oil friction drag.
+        let drag_dir = if state.engine_omega > 1.0 {
+            1.0
+        } else if state.engine_omega < -1.0 {
+            -1.0
+        } else {
+            0.0
+        };
         -(state.engine_omega.signum() * (state.engine_omega.abs() / rev_limit.max(1.0)).min(1.0))
             * cfg.engine.engine_brake_coef
             * cfg.engine.max_torque_nm
+            - oil_friction_drag_nm * drag_dir
     } else if state.stalled {
+        let drag_dir = if state.engine_omega > 1.0 {
+            1.0
+        } else if state.engine_omega < -1.0 {
+            -1.0
+        } else {
+            0.0
+        };
         let stall_drag = -state.engine_omega.signum()
             * 0.1
             * cfg.engine.max_torque_nm
             * if cfg.engine.is_turbo { 0.5 } else { 1.0 };
-        stall_drag + starter_torque
+        stall_drag + starter_torque - oil_friction_drag_nm * drag_dir
     } else {
-        evaluate_engine_torque_full(
+        // `evaluate_engine_torque_ngp` subtracts `oil_friction_drag_nm` before the idle/throttle
+        // blend when `EngineType_NGP & 8 != 0` (`NGP.dll!0x1004bd96..0x1004bda5`).
+        evaluate_engine_torque_ngp(
             cfg,
             state.engine_omega,
             throttle,
             density_ratio,
             health_mult,
             boost_mult,
+            oil_friction_drag_nm,
             torque_cut_active,
         ) * 1.05
+            + starter_torque
     };
-    let drag_dir = if state.engine_omega > 1.0 {
-        1.0
-    } else if state.engine_omega < -1.0 {
-        -1.0
-    } else {
-        0.0
-    };
-    let engine_torque_nm = raw_engine_torque_nm - oil_friction_drag_nm * drag_dir;
 
     // 6. NGP 7.5 auto-clutch assist (`NGP.dll!0x1004ac30` -> `RBR!0x005375b0`: linear
     //    `0.85..0.95 * idle_omega` engagement ramp replacing stock `200..275 rad/s`).
@@ -2354,25 +2475,47 @@ pub fn step_powertrain(
         eff_clutch = 1.0;
     } else if input.auto_clutch {
         // Exact `NGP.dll!0x1004ac30` (`0x1004acda..0x1004ad20`): linear `0.85..0.95 * idle_omega`
-        // launch ramp when `EngineType_NGP & 2 != 0`, otherwise vanilla stock `200.0..275.0 rad/s`.
-        let (launch_lo, launch_hi) = if cfg.engine.is_ngp_engine {
+        // anti-stall band when `EngineType_NGP & 2 != 0` (otherwise vanilla `200..275 rad/s`),
+        // combined with RBR's standstill launch-slip band (`vcu/gear.rs` / `vcu/clutch.rs`) when
+        // launching in-gear from below `idle_omega` so low-idle (`1000 RPM`) NGP cars rev above
+        // the `< 0.95 * idle_omega` lug clamp instead of bogging at standstill.
+        let (base_lo, base_hi) = if cfg.engine.is_ngp_engine {
             let lo = (idle_omega * 0.85).max(10.0);
             (lo, (idle_omega * 0.95).max(lo + 1.0))
         } else {
             (200.0, 275.0)
         };
-        let target_auto_pedal = if brake > 0.20
-            && throttle < 0.05
-            && (car_speed_mps.abs() < 3.5 || state.engine_omega < launch_lo)
+        let target_auto_pedal = if (throttle < 0.05
+            && shaft_omega.abs() < base_lo
+            && (state.auto_clutch_pedal >= 0.99 || car_speed_mps.abs() > 0.05))
+            || (throttle < 0.05 && state.engine_omega <= base_lo)
+            || (brake > 0.20
+                && throttle < 0.05
+                && (car_speed_mps.abs() < 3.5 || state.engine_omega < base_lo))
         {
             1.0
         } else {
+            let (launch_lo, launch_hi) = if cfg.engine.is_ngp_engine
+                && state.auto_clutch_pedal > 0.05
+                && throttle >= 0.05
+                && shaft_omega.abs() < idle_omega
+            {
+                let slip_w = (1.0 - shaft_omega.abs() / idle_omega.max(1.0)).clamp(0.0, 1.0);
+                let target_lo = (idle_omega * (1.10 + 1.15 * throttle))
+                    .min(rev_limit * 0.40);
+                let target_hi = (target_lo * 1.18).min(rev_limit * 0.48);
+                (
+                    base_lo + (target_lo - base_lo) * slip_w,
+                    base_hi + (target_hi - base_hi) * slip_w,
+                )
+            } else {
+                (base_lo, base_hi)
+            };
             let ref_omega = state.engine_omega.max(shaft_omega.abs());
             if ref_omega <= launch_lo {
                 1.0
             } else if ref_omega < launch_hi {
-                // Exact NGP linear ramp `(ref_omega - launch_hi) * (-1.0 / (launch_hi - launch_lo))`.
-                ((launch_hi - ref_omega) / (launch_hi - launch_lo)).clamp(0.0, 1.0)
+                ((launch_hi - ref_omega) / (launch_hi - launch_lo).max(1.0)).clamp(0.0, 1.0)
             } else {
                 0.0
             }
@@ -2433,9 +2576,6 @@ pub fn step_powertrain(
         let i_axle = match cfg.drive.drivetrain {
             DrivetrainType::Fwd => cfg.wheels[0].spin_inertia + cfg.wheels[1].spin_inertia,
             DrivetrainType::Rwd => cfg.wheels[2].spin_inertia + cfg.wheels[3].spin_inertia,
-            DrivetrainType::Awd if hb_decoupled => {
-                cfg.wheels[0].spin_inertia + cfg.wheels[1].spin_inertia
-            }
             DrivetrainType::Awd => {
                 cfg.wheels[0].spin_inertia
                     + cfg.wheels[1].spin_inertia
@@ -2517,11 +2657,16 @@ pub fn step_powertrain(
     // 8. VCU Active Differential lock map evaluation (`RBR!0x005376e0` + `NGP!0x10048e00`):
     //    - Left-foot braking switches to `LFCenterDiff*` only when `LeftFootBrakeThreshold > 0`
     //      and BOTH throttle and brake strictly exceed it.
-    //    - Active lock output fades linearly from `0.0` at `<= 1.0 m/s` to full at `>= 2.0 m/s`
-    //      so parked/crawling cars never bind while steering.
+    //    - Exact `rbr_sse:0x005045ba..0x005045f4` (`CDrive::SetDiffLock`, `RP-17`): each active
+    //      diff channel fades linearly over its own axle angular speed `|omega|` in `1.0..2.0 rad/s`.
     let lft = cfg.drive.left_foot_brake_threshold;
     let left_foot_braking = lft > 0.0 && throttle > lft && brake > lft;
-    let active_speed_gate = (car_speed_mps.abs() - 1.0).clamp(0.0, 1.0);
+    let front_axle_omega = 0.5 * (wheel_omega[0] + wheel_omega[1]);
+    let rear_axle_omega = 0.5 * (wheel_omega[2] + wheel_omega[3]);
+    let center_axle_omega = 0.5 * (front_axle_omega + rear_axle_omega);
+    let front_active_gate = (front_axle_omega.abs() - 1.0).clamp(0.0, 1.0);
+    let rear_active_gate = (rear_axle_omega.abs() - 1.0).clamp(0.0, 1.0);
+    let center_active_gate = (center_axle_omega.abs() - 1.0).clamp(0.0, 1.0);
     let center_active_lock_nm = if cfg.drive.center_diff.kind == DiffType::Active {
         let map = if left_foot_braking {
             cfg.drive
@@ -2533,7 +2678,7 @@ pub fn step_powertrain(
             &cfg.drive.center_diff.active_map
         };
         map.evaluate(throttle, brake, car_speed_mps)
-            * active_speed_gate
+            * center_active_gate
             * cfg.drive.center_diff.preload_torque
     } else {
         0.0
@@ -2543,7 +2688,7 @@ pub fn step_powertrain(
             .front_diff
             .active_map
             .evaluate(throttle, brake, car_speed_mps)
-            * active_speed_gate
+            * front_active_gate
             * cfg.drive.front_diff.preload_torque
     } else {
         0.0
@@ -2553,7 +2698,7 @@ pub fn step_powertrain(
             .rear_diff
             .active_map
             .evaluate(throttle, brake, car_speed_mps)
-            * active_speed_gate
+            * rear_active_gate
             * cfg.drive.rear_diff.preload_torque
     } else {
         0.0
@@ -2582,7 +2727,11 @@ pub fn step_powertrain(
     let i_red_rear = 0.5 * i_rear_w;
     let i_red_center = (2.0 * i_front_w * 2.0 * i_rear_w) / (2.0 * (i_front_w + i_rear_w)).max(0.2);
 
-    state.center_diff_lock_nm = if hb_decoupled { 0.0 } else { center_active_lock_nm };
+    state.center_diff_lock_nm = if hb_decoupled || hb_active_center_released {
+        0.0
+    } else {
+        center_active_lock_nm
+    };
     state.front_diff_lock_nm = front_active_lock_nm;
     state.rear_diff_lock_nm = rear_active_lock_nm;
 
@@ -2595,9 +2744,6 @@ pub fn step_powertrain(
     let expected_drive = match cfg.drive.drivetrain {
         DrivetrainType::Fwd => [0.5 * gearbox_out_torque, 0.5 * gearbox_out_torque, 0.0, 0.0],
         DrivetrainType::Rwd => [0.0, 0.0, 0.5 * gearbox_out_torque, 0.5 * gearbox_out_torque],
-        DrivetrainType::Awd if hb_decoupled => {
-            [0.5 * gearbox_out_torque, 0.5 * gearbox_out_torque, 0.0, 0.0]
-        }
         DrivetrainType::Awd => [
             0.5 * (1.0 - r_share_exp) * gearbox_out_torque,
             0.5 * (1.0 - r_share_exp) * gearbox_out_torque,
@@ -2655,36 +2801,32 @@ pub fn step_powertrain(
             [0.0, 0.0, lb, rb]
         }
         DrivetrainType::Awd => {
+            // Exact `NGP.dll!0x10049572..0x1004958b` + `0x10045ea0`: handbrake release zeroes only
+            // center differential lock torque (leaving an open center diff with normal `(1-split)/split`
+            // torque split rather than disconnecting the rear axle).
             let mut center = cfg.drive.center_diff;
             if hb_decoupled {
                 center.kind = DiffType::Open;
                 center.preload_torque = 0.0;
             }
-            let (front_t, rear_t) = if hb_decoupled {
-                // Handbrake decouples center clutch so rear wheels lock cleanly while front pulls.
-                (gearbox_out_torque, 0.0)
-            } else {
-                // `NGP!0x10045920`: rear gets `split`, front gets `1 - split`, then center diff
-                // transfers locking torque from faster axle to slower axle.
-                let rear_share = cfg.drive.center_torque_split_rear;
-                let front_share = 1.0 - rear_share;
-                let transfer = diff_lock_torque(
-                    center,
-                    state.center_diff_lock_nm,
-                    gearbox_out_torque,
-                    omega_front,
-                    omega_rear,
-                    center_rx,
-                    engine_max_tq,
-                    torque_ref,
-                    i_red_center,
-                    dt,
-                );
-                (
-                    gearbox_out_torque * front_share - transfer,
-                    gearbox_out_torque * rear_share + transfer,
-                )
-            };
+            let rear_share = cfg.drive.center_torque_split_rear;
+            let front_share = 1.0 - rear_share;
+            let transfer = diff_lock_torque(
+                center,
+                state.center_diff_lock_nm,
+                gearbox_out_torque,
+                omega_front,
+                omega_rear,
+                center_rx,
+                engine_max_tq,
+                torque_ref,
+                i_red_center,
+                dt,
+            );
+            let (front_t, rear_t) = (
+                gearbox_out_torque * front_share - transfer,
+                gearbox_out_torque * rear_share + transfer,
+            );
             let (lf, rf) = split_axle_torque(
                 cfg.drive.front_diff,
                 front_active_lock_nm,
@@ -2812,6 +2954,7 @@ mod rpl_damage_snapshot_tests {
             oil_sump_damage: 0.28,
             clutch_health: 0.52,
             gearbox_health: 0.68,
+            starter_health: 1.0,
             hydrolocked: false,
             aero_front_damage: 2,
             aero_rear_damage: 1,
@@ -3192,5 +3335,254 @@ mod rpl_damage_snapshot_tests {
         );
         assert!(st_rev.gear_grind_intensity > 0.5);
         assert!(dmg_rev.gearbox_health < 1.0);
+    }
+
+    #[test]
+    fn heldout_rerbr_wave6_low_vcu_axle_omega_gate_rp17() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "VcuGateTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.drive.drivetrain = DrivetrainType::Awd;
+        cfg.drive.center_diff.kind = DiffType::Active;
+        cfg.drive.center_diff.preload_torque = 1_000.0;
+        cfg.drive.center_diff.active_map = crate::car_config::ActiveDiffMap {
+            throttle_lock: [1.0; 11],
+            brake_lock: [0.0; 11],
+            speed_knots_mps: [0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0],
+            speed_lock: [1.0; 11],
+            lock_min: 0.0,
+            lock_max: 1.0,
+        };
+        cfg.drive.front_diff.kind = DiffType::Open;
+        cfg.drive.rear_diff.kind = DiffType::Open;
+        cfg.drive.front_diff.preload_torque = 0.0;
+        cfg.drive.rear_diff.preload_torque = 0.0;
+
+        // 1. Slow car (`0.4 m/s < 1.0`) with spinning axles (`omega = 4.0 rad/s > 2.0`) and F/R delta:
+        //    axle-omega gate is 1.0 -> center active diff transfers locking torque between axles!
+        let mut st_spin = PowertrainState::new(&cfg);
+        st_spin.current_gear = 1;
+        st_spin.target_gear = 1;
+        st_spin.gear_engaged = true;
+        let out_spin = step_powertrain(
+            &cfg,
+            &mut st_spin,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                wheel_omega: [5.0, 5.0, 3.0, 3.0],
+                car_speed_mps: 0.4,
+                throttle: 0.8,
+                clutch: 1.0,
+                dt: 1.0 / 720.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        // 2. Fast car (`10.0 m/s`) with locked wheels (`omega = 0.0 rad/s`) and tiny diff delta:
+        //    axle-omega gate is 0.0 -> zero active diff lock!
+        let mut st_lock = PowertrainState::new(&cfg);
+        st_lock.current_gear = 1;
+        st_lock.target_gear = 1;
+        st_lock.gear_engaged = true;
+        let out_lock = step_powertrain(
+            &cfg,
+            &mut st_lock,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                wheel_omega: [0.4, 0.4, -0.4, -0.4],
+                car_speed_mps: 10.0,
+                throttle: 0.8,
+                clutch: 1.0,
+                dt: 1.0 / 720.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        let lock_transfer_spin = (out_spin.wheel_drive_torque[2] - out_spin.wheel_drive_torque[0]).abs();
+        let lock_transfer_zero = (out_lock.wheel_drive_torque[2] - out_lock.wheel_drive_torque[0]).abs();
+        assert!(
+            lock_transfer_spin > 200.0 && lock_transfer_zero < 1e-3,
+            "RP-17: VCU active diff gate must use axle |omega| (1..2 rad/s), not car_speed_mps: spin_xfer={lock_transfer_spin:.1}, locked_xfer={lock_transfer_zero:.3}"
+        );
+    }
+
+    #[test]
+    fn heldout_rerbr_round2_starter_past_stall_fade_rp2_2() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "StarterFadeTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let idle_omega = cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM;
+        let dt = 1.0 / 720.0;
+
+        // 1. At `0.85 * idle_omega` (ABOVE `0.5 * idle_omega` stall threshold so `stalled == false`),
+        //    holding manual starter in the `0.5..=2.5 s` window must still produce faded starter torque
+        //    (`(1 - (0.85-0.75)/0.25) * 80 = 48 N·m`) and accelerate engine_omega faster than no starter.
+        let mut st_with = PowertrainState::new(&cfg);
+        st_with.current_gear = 1;
+        st_with.target_gear = 1;
+        st_with.gear_engaged = false;
+        st_with.stalled = false;
+        st_with.starter_hold_s = 1.0;
+        st_with.engine_omega = idle_omega * 0.85;
+        let mut dmg_with = VehicleDamageState::default();
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_with,
+            &mut dmg_with,
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 1.0,
+                auto_clutch: false,
+                ignition_starter: true,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        let mut st_without = PowertrainState::new(&cfg);
+        st_without.current_gear = 1;
+        st_without.target_gear = 1;
+        st_without.gear_engaged = false;
+        st_without.stalled = false;
+        st_without.engine_omega = idle_omega * 0.85;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_without,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 1.0,
+                auto_clutch: false,
+                ignition_starter: false,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            st_with.starter_active,
+            "RP2-2: starter must stay active at 0.85*idle_omega even after state.stalled clears"
+        );
+        assert!(
+            st_with.engine_omega > st_without.engine_omega + 0.05,
+            "RP2-2: starter torque must be summed into !state.stalled flywheel torque ({:.3} vs {:.3})",
+            st_with.engine_omega,
+            st_without.engine_omega
+        );
+        assert!(
+            dmg_with.starter_health < 1.0,
+            "RP2-2: faded starter assist must drain starter_health"
+        );
+
+        // 2. Above `idle_omega`, starter torque must drop to 0 (`starter_active == false`).
+        st_with.engine_omega = idle_omega * 1.02;
+        st_with.starter_hold_s = 1.0;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_with,
+            &mut dmg_with,
+            PowertrainStepInput {
+                throttle: 0.0,
+                clutch: 1.0,
+                auto_clutch: false,
+                ignition_starter: true,
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert!(
+            !st_with.starter_active,
+            "RP2-2: starter must fade to zero at/above idle_omega"
+        );
+    }
+
+    #[test]
+    fn heldout_rerbr_round2_active_center_diff_hb_release_ge_rp2_4() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "ActiveHbReleaseTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.drive.drivetrain = DrivetrainType::Awd;
+        cfg.drive.center_diff_handbrake_release = 1.0;
+        cfg.drive.center_diff.kind = DiffType::Active;
+        cfg.drive.center_diff.preload_torque = 1_000.0;
+        cfg.drive.center_diff.active_map = crate::car_config::ActiveDiffMap {
+            throttle_lock: [1.0; 11],
+            brake_lock: [0.0; 11],
+            speed_knots_mps: [0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0],
+            speed_lock: [1.0; 11],
+            lock_min: 0.0,
+            lock_max: 1.0,
+        };
+        cfg.drive.front_diff.kind = DiffType::Open;
+        cfg.drive.rear_diff.kind = DiffType::Open;
+
+        // 1. Active center diff with `release = 1.0`: full handbrake (`1.0 >= 1.0`) MUST zero
+        //    `center_diff_lock_nm` (`RBR!0x00537b85..0x00537b99`).
+        let mut st_act = PowertrainState::new(&cfg);
+        st_act.current_gear = 2;
+        st_act.target_gear = 2;
+        st_act.gear_engaged = true;
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_act,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                wheel_omega: [6.0, 6.0, 3.0, 3.0],
+                car_speed_mps: 10.0,
+                throttle: 0.8,
+                handbrake: 1.0,
+                dt: 1.0 / 720.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(
+            st_act.center_diff_lock_nm, 0.0,
+            "RP2-4: Active center diff must release on handbrake >= release (1.0 >= 1.0)"
+        );
+
+        // 2. Non-Active (Mechanical) center diff with `release = 1.0`: retains strict `handbrake > release`
+        //    so `1.0 > 1.0` stays coupled (`NGP.dll!0x10049572`).
+        let mut cfg_mech = cfg;
+        cfg_mech.drive.center_diff.kind = DiffType::Mechanical;
+        cfg_mech.drive.center_diff.preload_torque = 400.0;
+        let mut st_mech = PowertrainState::new(&cfg_mech);
+        st_mech.current_gear = 2;
+        st_mech.target_gear = 2;
+        st_mech.gear_engaged = true;
+        let out_mech = step_powertrain(
+            &cfg_mech,
+            &mut st_mech,
+            &mut VehicleDamageState::default(),
+            PowertrainStepInput {
+                wheel_omega: [6.0, 6.0, 3.0, 3.0],
+                car_speed_mps: 10.0,
+                throttle: 0.8,
+                handbrake: 1.0,
+                dt: 1.0 / 720.0,
+                ..PowertrainStepInput::default()
+            },
+        );
+        let xfer = (out_mech.wheel_drive_torque[2] - out_mech.wheel_drive_torque[0]).abs();
+        assert!(
+            xfer > 100.0,
+            "RP2-4: Mechanical center diff with release=1.0 must stay coupled at handbrake=1.0 (xfer={xfer:.1})"
+        );
     }
 }

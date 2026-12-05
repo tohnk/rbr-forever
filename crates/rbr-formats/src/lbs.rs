@@ -34,22 +34,28 @@ pub const GEOM_STREAM_STRIDES: [usize; 9] = [16, 24, 48, 36, 60, 32, 56, 44, 68]
 pub enum LbsChunkKind {
     /// `(9, 9)`: Wallaby exporter metadata string (e.g. `"Map built by Wallaby 0.2.9"`).
     ExporterInfo,
-    /// `(2, 0x0b)`: 88-byte track header / settings block.
+    /// `(2, 0x0b)`: 88-byte track header / start-location block.
     TrackHeader,
-    /// `(2, 0x0c)`: clipping / section metadata.
-    ClipPlanes,
+    /// `(2, 0x0c)`: driveline points (`HedgeHog3D.dll` chunk `(2, 12)`).
+    DrivelinePoints,
     /// `(2, 0x0d)`: driveline spline (`u32 count` + `count * 28` bytes: `pos, tangent, distance`).
     Driveline,
     /// `(0, 0x17)`: texture descriptor table (`u32 count` + `[u32; 4] flags` + `cstr name`).
     Textures,
     /// `(2, 0x0a)`: camera / visibility metadata.
     VisibilityMeta,
-    /// `(1, 0x04)`: superbowl / sky / material refs.
-    Superbowl,
+    /// `(1, 0x02)`: cloud dome meshes (`HedgeHog3D.dll!0x10058a90`).
+    Clouds,
+    /// `(1, 0x04)`: clipping planes (`HedgeHog3D.dll` chunk `(1, 4)`).
+    ClipPlanes,
     /// `(1, 0x03)`: visible object definitions (superbowl / distant horizon meshes).
     VisibleObjects,
     /// `(1, 0x06)`: interactive / dynamic object definitions (signs, gantries, barriers).
     InteractiveObjects,
+    /// `(1, 0x07)`: planar reflection surface faces (`HedgeHog3D.dll!0x100578d0`).
+    Reflection,
+    /// `(1, 0x08)`: water surface faces (`HedgeHog3D.dll!0x10057080`).
+    Water,
     /// `(1, 0x00)`: terrain & road geometry blocks (9 vertex stream formats + 112-byte RenderChunks).
     GeomBlocks,
     /// `(1, 0x01)`: trackside foliage & static object geometry blocks (with sway vectors).
@@ -72,13 +78,16 @@ impl LbsChunkKind {
         match (chunk_type, chunk_id) {
             (9, 0x09) => Self::ExporterInfo,
             (2, 0x0b) => Self::TrackHeader,
-            (2, 0x0c) => Self::ClipPlanes,
+            (2, 0x0c) => Self::DrivelinePoints,
             (2, 0x0d) => Self::Driveline,
             (0, 0x17) => Self::Textures,
             (2, 0x0a) => Self::VisibilityMeta,
-            (1, 0x04) => Self::Superbowl,
+            (1, 0x02) => Self::Clouds,
+            (1, 0x04) => Self::ClipPlanes,
             (1, 0x03) => Self::VisibleObjects,
             (1, 0x06) => Self::InteractiveObjects,
+            (1, 0x07) => Self::Reflection,
+            (1, 0x08) => Self::Water,
             (1, 0x00) => Self::GeomBlocks,
             (1, 0x01) => Self::ObjectBlocks,
             (2, 0x0f) => Self::ObjectGroups,
@@ -124,8 +133,40 @@ impl LbsTextureRef {
     }
 }
 
+/// UV sampler address mode decoded from `.lbs` `flags2` (`HedgeHog3D.dll!0x10050d10..0x10050d96`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LbsUvAddressMode {
+    #[default]
+    Repeat,
+    Mirror,
+    Clamp,
+}
+
+/// Decodes `(two_sided, address_u, address_v)` from an `.lbs` `ObjectBlocks`/`SimpleMesh` `flags2`
+/// word (`HedgeHog3D.dll!0x10050d10..0x10050d96`).
+#[inline]
+#[must_use]
+pub const fn decode_lbs_flags2(flags2: u32) -> (bool, LbsUvAddressMode, LbsUvAddressMode) {
+    let two_sided = (flags2 & 0x01) != 0;
+    let addr_u = if (flags2 & 0x10) != 0 {
+        LbsUvAddressMode::Clamp
+    } else if (flags2 & 0x40) != 0 {
+        LbsUvAddressMode::Mirror
+    } else {
+        LbsUvAddressMode::Repeat
+    };
+    let addr_v = if (flags2 & 0x20) != 0 {
+        LbsUvAddressMode::Clamp
+    } else if (flags2 & 0x80) != 0 {
+        LbsUvAddressMode::Mirror
+    } else {
+        LbsUvAddressMode::Repeat
+    };
+    (two_sided, addr_u, addr_v)
+}
+
 /// Unified decoded vertex shared across `GeomBlocks`, `ObjectBlocks`, `VisibleObjects`,
-/// and `InteractiveObjects`.
+/// `Clouds`, `Water`, `Reflection`, and `InteractiveObjects`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LbsVertex {
     pub position: [f32; 3],
@@ -134,10 +175,16 @@ pub struct LbsVertex {
     pub color_bgra: u32,
     pub uv0: [f32; 2],
     pub uv1: [f32; 2],
+    pub uv_spec: [f32; 2],
+    pub spec_strength: f32,
     pub uv_shadow: [f32; 2],
     pub shadow_strength: f32,
+    /// Foliage sway `[amplitude, frequency, phase]` from `ObjectBlocks` streams (`flags & 0x04`).
+    pub sway: [f32; 3],
     pub has_normal: bool,
     pub has_uv1: bool,
+    pub has_specular: bool,
+    pub has_sway: bool,
 }
 
 impl LbsVertex {
@@ -213,14 +260,25 @@ pub struct LbsObjectMesh {
 }
 
 impl LbsObjectMesh {
-    /// Returns `true` if `flags2 & 1 != 0` (alpha-tested / double-sided foliage in `FUN_10056150`).
+    /// Returns `true` if `flags2 & 0x01 != 0` (`D3DCULL_NONE` two-sided rendering per
+    /// `HedgeHog3D.dll!0x10050d10..0x10050d96`).
     #[must_use]
-    pub const fn is_alpha_tested(&self) -> bool {
-        (self.flags2 & 1) != 0
+    pub const fn is_two_sided(&self) -> bool {
+        (self.flags2 & 0x01) != 0
+    }
+
+    #[must_use]
+    pub const fn uv_address_u(&self) -> LbsUvAddressMode {
+        decode_lbs_flags2(self.flags2).1
+    }
+
+    #[must_use]
+    pub const fn uv_address_v(&self) -> LbsUvAddressMode {
+        decode_lbs_flags2(self.flags2).2
     }
 }
 
-/// Simple textured mesh used by `VisibleObjects (1, 3)` and `InteractiveObjects (1, 6)`.
+/// Simple textured mesh used by `VisibleObjects (1, 3)`, `Clouds (1, 2)`, and `InteractiveObjects (1, 6)`.
 #[derive(Debug, Clone)]
 pub struct LbsSimpleMesh {
     pub center_pos: [f32; 3],
@@ -230,6 +288,33 @@ pub struct LbsSimpleMesh {
     pub tex_idx1: Option<i32>,
     pub indices: Vec<u16>,
     pub vertices: Vec<LbsVertex>,
+}
+
+/// One texture slot + optional UV-scroll rate (`flags & 0x80`) on a Water `(1, 8)` or
+/// Reflection `(1, 7)` surface item (`HedgeHog3D.dll!0x10057080` / `0x100578d0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LbsSurfaceTexture {
+    pub tex_idx: i32,
+    pub uv_scroll: Option<[f32; 2]>,
+}
+
+/// One renderable mesh inside a Water `(1, 8)` or Reflection `(1, 7)` face.
+#[derive(Debug, Clone)]
+pub struct LbsSurfaceMesh {
+    pub flags: u32,
+    pub flags2: u32,
+    pub tex0: Option<LbsSurfaceTexture>,
+    pub tex1: Option<LbsSurfaceTexture>,
+    pub tex2: Option<LbsSurfaceTexture>,
+    pub indices: Vec<u16>,
+    pub vertices: Vec<LbsVertex>,
+}
+
+/// One named Water `(1, 8)` or Reflection `(1, 7)` surface group (e.g. `"RIVER"`).
+#[derive(Debug, Clone)]
+pub struct LbsSurfaceFace {
+    pub name: String,
+    pub meshes: Vec<LbsSurfaceMesh>,
 }
 
 /// Superbowl / distant horizon object from `VisibleObjects (1, 3)`.
@@ -276,6 +361,9 @@ pub struct LbsStageGeometry {
     pub geom_blocks: Vec<LbsGeomBlock>,
     pub object_meshes: Vec<LbsObjectMesh>,
     pub visible_objects: Option<LbsVisibleObject>,
+    pub clouds: Vec<LbsVisibleObject>,
+    pub water_faces: Vec<LbsSurfaceFace>,
+    pub reflection_faces: Vec<LbsSurfaceFace>,
     pub interactive_objects: Vec<LbsInteractiveObject>,
 }
 
@@ -310,6 +398,16 @@ impl LbsStageGeometry {
                 }
                 LbsChunkKind::VisibleObjects => {
                     self.visible_objects = Some(parse_visible_objects_chunk(payload)?);
+                }
+                LbsChunkKind::Clouds => {
+                    self.clouds.push(parse_clouds_chunk(payload)?);
+                }
+                LbsChunkKind::Water => {
+                    self.water_faces.extend(parse_surface_faces_chunk(payload)?);
+                }
+                LbsChunkKind::Reflection => {
+                    self.reflection_faces
+                        .extend(parse_surface_faces_chunk(payload)?);
                 }
                 LbsChunkKind::InteractiveObjects => {
                     self.interactive_objects
@@ -353,6 +451,8 @@ impl LbsStageGeometry {
 pub struct LbsStartLocation {
     /// Start position in Y-up render coordinates (`vals[16..19]`).
     pub position: [f32; 3],
+    /// Full 3D Euler/axis-angle rotation `[pitch, yaw, roll]` (`vals[19..22]`).
+    pub rotation: [f32; 3],
     /// Heading yaw in radians (`vals[20]`; forward vector = `[yaw.sin(), 0.0, yaw.cos()]`).
     pub yaw_rad: f32,
 }
@@ -585,12 +685,18 @@ impl LbsFile {
                 LbsChunkKind::TrackHeader => {
                     if payload.len() >= 88 {
                         let mut sr = Reader::new(payload);
-                        sr.seek(64)?; // vals[16..19] = Y-up start position, vals[20] = yaw_rad
+                        sr.seek(64)?; // vals[16..19] = Y-up start position, vals[19..22] = rotation
                         let position = sr.read_vec3()?;
-                        let _pad = sr.read_f32()?;
-                        let yaw_rad = sr.read_f32()?;
-                        if position.iter().all(|v| v.is_finite()) && yaw_rad.is_finite() {
-                            self.start_location = Some(LbsStartLocation { position, yaw_rad });
+                        let rotation = sr.read_vec3()?;
+                        let yaw_rad = rotation[1];
+                        if position.iter().all(|v| v.is_finite())
+                            && rotation.iter().all(|v| v.is_finite())
+                        {
+                            self.start_location = Some(LbsStartLocation {
+                                position,
+                                rotation,
+                                yaw_rad,
+                            });
                         }
                     }
                 }
@@ -781,10 +887,15 @@ fn read_geom_vertex(r: &mut Reader<'_>, stream_type: u8) -> Result<LbsVertex> {
                 color_bgra,
                 uv0: [0.0, 0.0],
                 uv1: [0.0, 0.0],
+                uv_spec: [0.0, 0.0],
+                spec_strength: 0.0,
                 uv_shadow: [0.0, 0.0],
                 shadow_strength: 0.0,
+                sway: [0.0, 0.0, 0.0],
                 has_normal: false,
                 has_uv1: false,
+                has_specular: false,
+                has_sway: false,
             })
         }
         // 1: 24B — pos, color, uv0
@@ -797,10 +908,15 @@ fn read_geom_vertex(r: &mut Reader<'_>, stream_type: u8) -> Result<LbsVertex> {
                 color_bgra,
                 uv0,
                 uv1: [0.0, 0.0],
+                uv_spec: [0.0, 0.0],
+                spec_strength: 0.0,
                 uv_shadow: [0.0, 0.0],
                 shadow_strength: 0.0,
+                sway: [0.0, 0.0, 0.0],
                 has_normal: false,
                 has_uv1: false,
+                has_specular: false,
+                has_sway: false,
             })
         }
         // 2: 48B — pos, normal, color, uv0, uv_spec, spec_str
@@ -808,17 +924,23 @@ fn read_geom_vertex(r: &mut Reader<'_>, stream_type: u8) -> Result<LbsVertex> {
             let normal = r.read_vec3()?;
             let color_bgra = r.read_u32()?;
             let uv0 = [r.read_f32()?, r.read_f32()?];
-            r.skip(12)?; // uv_spec + spec_str
+            let uv_spec = [r.read_f32()?, r.read_f32()?];
+            let spec_strength = r.read_f32()?;
             Ok(LbsVertex {
                 position,
                 normal,
                 color_bgra,
                 uv0,
                 uv1: [0.0, 0.0],
+                uv_spec,
+                spec_strength,
                 uv_shadow: [0.0, 0.0],
                 shadow_strength: 0.0,
+                sway: [0.0, 0.0, 0.0],
                 has_normal: true,
                 has_uv1: false,
+                has_specular: true,
+                has_sway: false,
             })
         }
         // 3: 36B — pos, color, uv0, uv_shadow, shadow_str
@@ -833,10 +955,15 @@ fn read_geom_vertex(r: &mut Reader<'_>, stream_type: u8) -> Result<LbsVertex> {
                 color_bgra,
                 uv0,
                 uv1: [0.0, 0.0],
+                uv_spec: [0.0, 0.0],
+                spec_strength: 0.0,
                 uv_shadow,
                 shadow_strength,
+                sway: [0.0, 0.0, 0.0],
                 has_normal: false,
                 has_uv1: false,
+                has_specular: false,
+                has_sway: false,
             })
         }
         // 4: 60B — pos, normal, color, uv0, uv_spec, spec_str, uv_shadow, shadow_str
@@ -844,7 +971,8 @@ fn read_geom_vertex(r: &mut Reader<'_>, stream_type: u8) -> Result<LbsVertex> {
             let normal = r.read_vec3()?;
             let color_bgra = r.read_u32()?;
             let uv0 = [r.read_f32()?, r.read_f32()?];
-            r.skip(12)?; // uv_spec + spec_str
+            let uv_spec = [r.read_f32()?, r.read_f32()?];
+            let spec_strength = r.read_f32()?;
             let uv_shadow = [r.read_f32()?, r.read_f32()?];
             let shadow_strength = r.read_f32()?;
             Ok(LbsVertex {
@@ -853,10 +981,15 @@ fn read_geom_vertex(r: &mut Reader<'_>, stream_type: u8) -> Result<LbsVertex> {
                 color_bgra,
                 uv0,
                 uv1: [0.0, 0.0],
+                uv_spec,
+                spec_strength,
                 uv_shadow,
                 shadow_strength,
+                sway: [0.0, 0.0, 0.0],
                 has_normal: true,
                 has_uv1: false,
+                has_specular: true,
+                has_sway: false,
             })
         }
         // 5: 32B — pos, color, uv0, uv1
@@ -870,10 +1003,15 @@ fn read_geom_vertex(r: &mut Reader<'_>, stream_type: u8) -> Result<LbsVertex> {
                 color_bgra,
                 uv0,
                 uv1,
+                uv_spec: [0.0, 0.0],
+                spec_strength: 0.0,
                 uv_shadow: [0.0, 0.0],
                 shadow_strength: 0.0,
+                sway: [0.0, 0.0, 0.0],
                 has_normal: false,
                 has_uv1: true,
+                has_specular: false,
+                has_sway: false,
             })
         }
         // 6: 56B — pos, normal, color, uv0, uv1, uv_spec, spec_str
@@ -882,17 +1020,23 @@ fn read_geom_vertex(r: &mut Reader<'_>, stream_type: u8) -> Result<LbsVertex> {
             let color_bgra = r.read_u32()?;
             let uv0 = [r.read_f32()?, r.read_f32()?];
             let uv1 = [r.read_f32()?, r.read_f32()?];
-            r.skip(12)?; // uv_spec + spec_str
+            let uv_spec = [r.read_f32()?, r.read_f32()?];
+            let spec_strength = r.read_f32()?;
             Ok(LbsVertex {
                 position,
                 normal,
                 color_bgra,
                 uv0,
                 uv1,
+                uv_spec,
+                spec_strength,
                 uv_shadow: [0.0, 0.0],
                 shadow_strength: 0.0,
+                sway: [0.0, 0.0, 0.0],
                 has_normal: true,
                 has_uv1: true,
+                has_specular: true,
+                has_sway: false,
             })
         }
         // 7: 44B — pos, color, uv0, uv1, uv_shadow, shadow_str
@@ -908,10 +1052,15 @@ fn read_geom_vertex(r: &mut Reader<'_>, stream_type: u8) -> Result<LbsVertex> {
                 color_bgra,
                 uv0,
                 uv1,
+                uv_spec: [0.0, 0.0],
+                spec_strength: 0.0,
                 uv_shadow,
                 shadow_strength,
+                sway: [0.0, 0.0, 0.0],
                 has_normal: false,
                 has_uv1: true,
+                has_specular: false,
+                has_sway: false,
             })
         }
         // 8: 68B — pos, normal, color, uv0, uv1, uv_spec, spec_str, uv_shadow, shadow_str
@@ -920,7 +1069,8 @@ fn read_geom_vertex(r: &mut Reader<'_>, stream_type: u8) -> Result<LbsVertex> {
             let color_bgra = r.read_u32()?;
             let uv0 = [r.read_f32()?, r.read_f32()?];
             let uv1 = [r.read_f32()?, r.read_f32()?];
-            r.skip(12)?; // uv_spec + spec_str
+            let uv_spec = [r.read_f32()?, r.read_f32()?];
+            let spec_strength = r.read_f32()?;
             let uv_shadow = [r.read_f32()?, r.read_f32()?];
             let shadow_strength = r.read_f32()?;
             Ok(LbsVertex {
@@ -929,10 +1079,15 @@ fn read_geom_vertex(r: &mut Reader<'_>, stream_type: u8) -> Result<LbsVertex> {
                 color_bgra,
                 uv0,
                 uv1,
+                uv_spec,
+                spec_strength,
                 uv_shadow,
                 shadow_strength,
+                sway: [0.0, 0.0, 0.0],
                 has_normal: true,
                 has_uv1: true,
+                has_specular: true,
+                has_sway: false,
             })
         }
         _ => Err(FormatError::InvalidData {
@@ -945,7 +1100,12 @@ fn read_geom_vertex(r: &mut Reader<'_>, stream_type: u8) -> Result<LbsVertex> {
 fn parse_geom_blocks_chunk(payload: &[u8]) -> Result<Vec<LbsGeomBlock>> {
     let mut r = Reader::new(payload);
     let block_count = r.read_u32()? as usize;
-    let _unk_header = r.read_u32()?;
+    // BTB (`rbr_rx.dll`) emits a 4-byte `(1, 0)` stub with `block_count == 0` and no trailing word.
+    let _unk_header = if block_count == 0 && r.is_eof() {
+        0
+    } else {
+        r.read_u32()?
+    };
     if block_count > 65_536 || block_count.saturating_mul(100) > r.remaining() {
         return Err(FormatError::InvalidData {
             context: "lbs.geom_blocks",
@@ -1114,6 +1274,7 @@ fn decode_simple_vertex_slice(
     flags: u32,
     stride: usize,
     vertex_count: usize,
+    has_sway_tail: bool,
 ) -> Result<Vec<LbsVertex>> {
     if vertex_count == 0 {
         return Ok(Vec::new());
@@ -1142,22 +1303,50 @@ fn decode_simple_vertex_slice(
     for _ in 0..vertex_count {
         let start = r.pos();
         let position = r.read_vec3()?;
-        let color_bgra = if stride >= 16 {
+        // Decode in exact D3D9 FVF / `HedgeHog3D.dll!0x10057080` order (`RF2-1`):
+        // `pos[12]` -> optional `normal[12]` (`flags & 0x02`) -> optional `color_bgra[4]`
+        // (`flags & 0x04`) -> `uv0[8]` (`0x10`) -> `uv1[8]` (`0x20`) -> `uv_spec[8]+spec_str[4]`
+        // (`0x40`) -> optional `sway[12]` (ObjectBlocks `(1,1)` only when `has_sway_tail`).
+        let has_normal = (flags & 0x02) != 0 && stride.saturating_sub(r.pos() - start) >= 12;
+        let normal = if has_normal {
+            r.read_vec3()?
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let color_bgra = if ((flags & 0x04) != 0 || !has_normal)
+            && stride.saturating_sub(r.pos() - start) >= 4
+        {
             r.read_u32()?
         } else {
             0xFFFF_FFFF
         };
-        let uv0 = if (flags & 0x10) != 0 && stride >= 24 {
+        let uv0 = if (flags & 0x10) != 0 && stride.saturating_sub(r.pos() - start) >= 8 {
             [r.read_f32()?, r.read_f32()?]
         } else {
             [0.0, 0.0]
         };
-        let has_uv1 = (flags & 0x20) != 0 && stride >= 32;
+        let has_uv1 = (flags & 0x20) != 0 && stride.saturating_sub(r.pos() - start) >= 8;
         let uv1 = if has_uv1 {
             [r.read_f32()?, r.read_f32()?]
         } else {
             [0.0, 0.0]
         };
+        let has_specular = (flags & 0x40) != 0 && stride.saturating_sub(r.pos() - start) >= 12;
+        let (uv_spec, spec_strength) = if has_specular {
+            ([r.read_f32()?, r.read_f32()?], r.read_f32()?)
+        } else {
+            ([0.0, 0.0], 0.0)
+        };
+        let mut sway = [0.0f32; 3];
+        let mut has_sway = false;
+        let consumed_before_sway = r.pos() - start;
+        if has_sway_tail
+            && (flags & 0x04) != 0
+            && stride.saturating_sub(consumed_before_sway) >= 12
+        {
+            sway = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            has_sway = true;
+        }
         let consumed = r.pos() - start;
         if consumed > stride {
             return Err(FormatError::InvalidData {
@@ -1168,14 +1357,19 @@ fn decode_simple_vertex_slice(
         r.skip(stride - consumed)?;
         vertices.push(LbsVertex {
             position,
-            normal: [0.0, 1.0, 0.0],
+            normal,
             color_bgra,
             uv0,
             uv1,
+            uv_spec,
+            spec_strength,
             uv_shadow: [0.0, 0.0],
             shadow_strength: 0.0,
-            has_normal: false,
+            sway,
+            has_normal,
             has_uv1,
+            has_specular,
+            has_sway,
         });
     }
     Ok(vertices)
@@ -1248,7 +1442,7 @@ fn parse_object_blocks_chunk(payload: &[u8]) -> Result<Vec<LbsObjectMesh>> {
                     Vec::new()
                 } else {
                     let verts =
-                        decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count)?;
+                        decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count, true)?;
                     for &idx in &indices {
                         if usize::from(idx) >= verts.len() {
                             return Err(FormatError::InvalidData {
@@ -1321,7 +1515,7 @@ fn read_simple_mesh(r: &mut Reader<'_>, with_center: bool) -> Result<LbsSimpleMe
             detail: format!("overflowing vertex byte size ({vertex_count} * {stride})"),
         })?;
     let raw_verts = r.read_bytes(vbytes)?;
-    let vertices = decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count)?;
+    let vertices = decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count, false)?;
     for &idx in &indices {
         if usize::from(idx) >= vertices.len() {
             return Err(FormatError::InvalidData {
@@ -1345,13 +1539,28 @@ fn read_simple_mesh(r: &mut Reader<'_>, with_center: bool) -> Result<LbsSimpleMe
 }
 
 fn parse_visible_objects_chunk(payload: &[u8]) -> Result<LbsVisibleObject> {
+    parse_sky_like_chunk(payload, true, "lbs.visible_objects")
+}
+
+fn parse_clouds_chunk(payload: &[u8]) -> Result<LbsVisibleObject> {
+    parse_sky_like_chunk(payload, false, "lbs.clouds")
+}
+
+fn parse_sky_like_chunk(
+    payload: &[u8],
+    has_center: bool,
+    context: &'static str,
+) -> Result<LbsVisibleObject> {
     let mut r = Reader::new(payload);
     let name = r.read_cstr()?;
     let count = r.read_u32()? as usize;
-    let min_bytes = count.checked_mul(36).ok_or_else(|| FormatError::InvalidData {
-        context: "lbs.visible_objects",
-        detail: format!("overflowing visible mesh count {count}"),
-    })?;
+    let min_item = if has_center { 36 } else { 24 };
+    let min_bytes = count
+        .checked_mul(min_item)
+        .ok_or_else(|| FormatError::InvalidData {
+            context,
+            detail: format!("overflowing sky/cloud mesh count {count}"),
+        })?;
     if min_bytes > r.remaining() {
         return Err(FormatError::UnexpectedEof {
             offset: r.pos(),
@@ -1361,15 +1570,113 @@ fn parse_visible_objects_chunk(payload: &[u8]) -> Result<LbsVisibleObject> {
     }
     let mut meshes = Vec::with_capacity(count);
     for _ in 0..count {
-        meshes.push(read_simple_mesh(&mut r, true)?);
+        meshes.push(read_simple_mesh(&mut r, has_center)?);
     }
     if !r.is_eof() {
         return Err(FormatError::InvalidData {
-            context: "lbs.visible_objects",
-            detail: format!("{} trailing bytes in VisibleObjects chunk", r.remaining()),
+            context,
+            detail: format!("{} trailing bytes in chunk", r.remaining()),
         });
     }
     Ok(LbsVisibleObject { name, meshes })
+}
+
+fn parse_surface_faces_chunk(payload: &[u8]) -> Result<Vec<LbsSurfaceFace>> {
+    let mut r = Reader::new(payload);
+    let face_count = r.read_u32()? as usize;
+    let min_face_bytes = face_count
+        .checked_mul(6)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "lbs.surface_faces",
+            detail: format!("overflowing surface face count {face_count}"),
+        })?;
+    if min_face_bytes > r.remaining() {
+        return Err(FormatError::UnexpectedEof {
+            offset: r.pos(),
+            needed: min_face_bytes,
+            available: r.remaining(),
+        });
+    }
+    let mut faces = Vec::with_capacity(face_count);
+    for _ in 0..face_count {
+        let name = r.read_cstr()?;
+        let _pad = r.read_u8()?;
+        let item_count = r.read_u32()? as usize;
+        let min_item_bytes = item_count
+            .checked_mul(24)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "lbs.surface_faces",
+                detail: format!("overflowing surface item count {item_count}"),
+            })?;
+        if min_item_bytes > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: min_item_bytes,
+                available: r.remaining(),
+            });
+        }
+        let mut meshes = Vec::with_capacity(item_count);
+        for _ in 0..item_count {
+            let flags = r.read_u32()?;
+            let flags2 = r.read_u32()?;
+            let read_tex = |r: &mut Reader<'_>, bit: u32| -> Result<Option<LbsSurfaceTexture>> {
+                if (flags & bit) == 0 {
+                    return Ok(None);
+                }
+                let tex_idx = r.read_i32()?;
+                let uv_scroll = if (flags & 0x80) != 0 {
+                    Some([r.read_f32()?, r.read_f32()?])
+                } else {
+                    None
+                };
+                Ok(Some(LbsSurfaceTexture { tex_idx, uv_scroll }))
+            };
+            let tex0 = read_tex(&mut r, 0x10)?;
+            let tex1 = read_tex(&mut r, 0x20)?;
+            let tex2 = read_tex(&mut r, 0x40)?;
+            let stride = r.read_u32()? as usize;
+            let _fvf = r.read_u32()?;
+            let index_count = r.read_u32()? as usize;
+            let indices = read_u16_indices(&mut r, index_count)?;
+            let vertex_count = r.read_u32()? as usize;
+            let vbytes = vertex_count
+                .checked_mul(stride)
+                .ok_or_else(|| FormatError::InvalidData {
+                    context: "lbs.surface_faces",
+                    detail: format!("overflowing vertex byte size ({vertex_count} * {stride})"),
+                })?;
+            let raw_verts = r.read_bytes(vbytes)?;
+            let vertices = decode_simple_vertex_slice(raw_verts, flags, stride, vertex_count, false)?;
+            for &idx in &indices {
+                if usize::from(idx) >= vertices.len() {
+                    return Err(FormatError::InvalidData {
+                        context: "lbs.surface_faces",
+                        detail: format!(
+                            "surface mesh index {idx} out of bounds for {} vertices",
+                            vertices.len()
+                        ),
+                    });
+                }
+            }
+            meshes.push(LbsSurfaceMesh {
+                flags,
+                flags2,
+                tex0,
+                tex1,
+                tex2,
+                indices,
+                vertices,
+            });
+        }
+        faces.push(LbsSurfaceFace { name, meshes });
+    }
+    if !r.is_eof() {
+        return Err(FormatError::InvalidData {
+            context: "lbs.surface_faces",
+            detail: format!("{} trailing bytes in surface faces chunk", r.remaining()),
+        });
+    }
+    Ok(faces)
 }
 
 fn parse_interactive_objects_chunk(payload: &[u8]) -> Result<Vec<LbsInteractiveObject>> {

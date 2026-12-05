@@ -338,7 +338,9 @@ impl<'a> Lexer<'a> {
                     self.line += 1;
                     self.pos += 1;
                 }
-                b if b.is_ascii_whitespace() || b == b',' || b == 0x0B => self.pos += 1,
+                b if b.is_ascii_whitespace() || b == b',' || b == 0x0B || b == 0x00 => {
+                    self.pos += 1;
+                }
                 b';' => {
                     while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
                         self.pos += 1;

@@ -45,6 +45,7 @@ fn push_quad(
             uv1: uv,
             uv2: uv,
             uv3: uv,
+            weights: [0.0; 2],
         });
     }
     scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
@@ -58,6 +59,7 @@ fn make_draw(vbase: u32, ibase: u32, layer: RenderLayer, lod: LodClass) -> DrawS
         bounds_center: Vec3::ZERO,
         bounds_min: Vec3::splat(f32::INFINITY),
         bounds_max: Vec3::splat(f32::NEG_INFINITY),
+        min_draw_dist: 0.0,
         max_draw_dist: 0.0,
         vertex_offset: vbase,
         first_index: ibase,
@@ -88,6 +90,10 @@ fn make_draw(vbase: u32, ibase: u32, layer: RenderLayer, lod: LodClass) -> DrawS
         source_prop_id: None,
         car_wear_flags: 0,
         car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
     }
 }
 
@@ -965,7 +971,8 @@ fn s5b_m10_m13_sgs_posed_unit_scale_and_wildlife_deer_priority() {
         );
     }
 
-    // M13: Stages with 60-100 ambient birds + 3 deer (`track-53_O`, `track-54_O`) must spawn all deer.
+    // M13 + RR-13: Stages with 60-100 ambient birds + `deer` `(2,15)` group (`min=1, max=6`, 3 deer)
+    // must keep rolled ground deer hazards AND all `max_active == 0` start/marshal groups intact.
     for stem in ["Maps/track-53_O", "Maps/track-54_O"] {
         if !root.join(format!("{stem}.lbs")).is_file() {
             continue;
@@ -978,8 +985,13 @@ fn s5b_m10_m13_sgs_posed_unit_scale_and_wildlife_deer_priority() {
             .filter(|c| c.name.to_ascii_lowercase().contains("deer"))
             .count();
         assert!(
-            deer_count >= 3,
-            "{stem} must prioritize ground deer hazards ahead of ambient bird flocks (got {deer_count} deer)"
+            (1..=3).contains(&deer_count),
+            "{stem} must roll ground deer hazards within (2,15) group [1..=3] without bird starvation (got {deer_count} deer)"
+        );
+        assert!(
+            scene.animated_characters.len() >= 15,
+            "{stem} must preserve marshals & rolled trackside actors across the stage (got {})",
+            scene.animated_characters.len()
         );
     }
 }
@@ -1379,14 +1391,24 @@ fn s5b_m19_btb_mirrored_normals_and_is_terrain_batch_separation() {
     let scene = load_btb_stage(&track_dir).expect("load synthetic M19 BTB");
     let _ = std::fs::remove_dir_all(&tmp);
 
-    // 1. `t_ground` (Opaque) and `o_wall` (Cutout) sharing `shared_m` must emit 2 distinct batches.
+    // 1. `t_ground` (terrain) and `o_wall` (object) sharing `shared_m` must emit 2 distinct
+    //    double-sided (`RenderLayer::Cutout, !alpha_cutout` matching `BTB_Diffuse*.fx` `CullMode=NONE`, `RR-5`) batches.
     assert_eq!(scene.draws.len(), 2, "terrain and non-terrain must not merge into one batch");
-    assert!(scene.draws.iter().any(|d| d.layer == RenderLayer::Opaque));
+    assert!(
+        scene
+            .draws
+            .iter()
+            .all(|d| d.layer == RenderLayer::Cutout && !d.alpha_cutout),
+        "BTB solid materials must use double-sided Cutout/!alpha_cutout pipeline (CullMode=NONE)"
+    );
     let wall_draw = scene
         .draws
         .iter()
-        .find(|d| d.layer == RenderLayer::Cutout)
-        .expect("o_wall Cutout draw");
+        .find(|d| {
+            let i0 = scene.indices[d.first_index as usize];
+            scene.vertices[(d.vertex_offset + i0) as usize].normal[0].abs() > 0.5
+        })
+        .expect("o_wall vertical draw");
 
     // 2. Mirrored `o_wall` (`diag(-1, 1, 1)`) must flip winding AND have `wn` aligned with
     // the flipped triangle's LH CW outward geometric normal (`-X`).
@@ -1718,6 +1740,659 @@ fn s5b_l13_l14_l15_l16_l17_l18_transparent_sort_skid_wrap_flares_and_start_marsh
             count_diff_pixels(&f_green, &f_green_held, 0),
             0,
             "StartMarshal must hold final launch pose after green_light (not loop away)"
+        );
+    }
+}
+
+#[test]
+fn heldout_rerbr_wave5_render_parity_rr1_through_rr13() {
+    let root = game_root();
+
+    // 1. RR-6 (Superbowl pre-terrain depth-off pass): a `RenderLayer::Sky` quad positioned IN FRONT
+    //    of an opaque terrain quad (`z = 2.0` vs `z = 6.0`) must NOT write depth, so the bright
+    //    green terrain quad behind it renders cleanly on top (100% terrain wins).
+    {
+        let mut s = SceneData::new();
+        let red_tex = s.push_texture(TextureAsset::solid_rgba("sb_red", [220, 30, 30, 255]));
+        let green_tex = s.push_texture(TextureAsset::solid_rgba("terr_green", [30, 220, 40, 255]));
+        let (sb_v, sb_i) = push_quad(
+            &mut s,
+            [
+                Vec3::new(-4.0, -4.0, 2.0),
+                Vec3::new(-4.0, 4.0, 2.0),
+                Vec3::new(4.0, 4.0, 2.0),
+                Vec3::new(4.0, -4.0, 2.0),
+            ],
+            Vec3::NEG_Z,
+            [1.0; 4],
+        );
+        let mut sb_d = make_draw(sb_v, sb_i, RenderLayer::Sky, LodClass::Always);
+        sb_d.tex0 = red_tex;
+        sb_d.is_sky = true;
+        s.draws.push(sb_d);
+
+        let (t_v, t_i) = push_quad(
+            &mut s,
+            [
+                Vec3::new(-3.0, -3.0, 6.0),
+                Vec3::new(-3.0, 3.0, 6.0),
+                Vec3::new(3.0, 3.0, 6.0),
+                Vec3::new(3.0, -3.0, 6.0),
+            ],
+            Vec3::NEG_Z,
+            [1.0; 4],
+        );
+        let mut t_d = make_draw(t_v, t_i, RenderLayer::Opaque, LodClass::Always);
+        t_d.tex0 = green_tex;
+        s.draws.push(t_d);
+
+        let mut r = Renderer::new_headless(&s).expect("rr6 renderer");
+        r.set_shadows_enabled(false);
+        let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0), 50.0);
+        let rgba = r.render_to_rgba8(64, 64, &cam).expect("rr6 render");
+        let mid = ((32 * 64 + 32) * 4) as usize;
+        assert!(
+            rgba[mid + 1] > rgba[mid] + 40,
+            "RR-6: Superbowl Sky quad at z=2 must not write depth or occlude terrain at z=6 (center={:?})",
+            &rgba[mid..mid + 4]
+        );
+    }
+
+    // 2. RR-5 (`LODIn` `min_draw_dist` culling): a draw with `min_draw_dist = 8.0` is culled at
+    //    distance 3 m and rendered at distance 12 m.
+    {
+        let mut s = SceneData::new();
+        let (v, i) = push_quad(
+            &mut s,
+            [
+                Vec3::new(-2.0, -2.0, 0.0),
+                Vec3::new(-2.0, 2.0, 0.0),
+                Vec3::new(2.0, 2.0, 0.0),
+                Vec3::new(2.0, -2.0, 0.0),
+            ],
+            Vec3::NEG_Z,
+            [1.0; 4],
+        );
+        let mut d = make_draw(v, i, RenderLayer::Cutout, LodClass::Always);
+        d.min_draw_dist = 8.0;
+        s.draws.push(d);
+
+        let mut r = Renderer::new_headless(&s).expect("rr5 renderer");
+        r.set_shadows_enabled(false);
+        let near_cam = Camera::look_at(Vec3::new(0.0, 0.0, -3.0), Vec3::ZERO, 50.0);
+        let _ = r.render_to_rgba8(32, 32, &near_cam).expect("rr5 near");
+        assert_eq!(
+            r.last_frame_stats().main_draws_submitted,
+            0,
+            "RR-5: draw inside min_draw_dist (3 m < 8 m) must be culled"
+        );
+        let far_cam = Camera::look_at(Vec3::new(0.0, 0.0, -12.0), Vec3::ZERO, 50.0);
+        let _ = r.render_to_rgba8(32, 32, &far_cam).expect("rr5 far");
+        assert_eq!(
+            r.last_frame_stats().main_draws_submitted,
+            1,
+            "RR-5: draw beyond min_draw_dist (12 m > 8 m) must render"
+        );
+    }
+
+    // 3. RR-9 (`car_ambient_scale` / `car_diffuse_scale` must NOT leak into BTB `Bump` stage surfaces).
+    {
+        let render_btb_bump = |car_scale: f32| -> [u8; 4] {
+            let mut s = SceneData::new();
+            s.atmosphere.sun_to_dir = Vec3::new(0.3, 0.85, -0.4).normalize();
+            s.atmosphere.car_ambient_scale = car_scale;
+            s.atmosphere.car_diffuse_scale = car_scale;
+            let diff_tex = s.push_texture(TextureAsset::solid_rgba("diff", [140, 140, 140, 255]));
+            let norm_tex = s.push_linear_texture(TextureAsset::solid_rgba("norm", [128, 128, 255, 255]));
+            let (v, i) = push_quad(
+                &mut s,
+                [
+                    Vec3::new(-4.0, 0.0, -4.0),
+                    Vec3::new(-4.0, 0.0, 4.0),
+                    Vec3::new(4.0, 0.0, 4.0),
+                    Vec3::new(4.0, 0.0, -4.0),
+                ],
+                Vec3::Y,
+                [1.0; 4],
+            );
+            let mut d = make_draw(v, i, RenderLayer::Cutout, LodClass::Always);
+            d.tex0 = diff_tex;
+            d.tex2 = Some(norm_tex);
+            d.btb_shader_mode = BtbShaderMode::Bump;
+            d.lit = false;
+            s.draws.push(d);
+            let mut r = Renderer::new_headless(&s).expect("rr9 btb renderer");
+            r.set_shadows_enabled(false);
+            let cam = Camera::look_at(Vec3::new(0.0, 5.0, -4.0), Vec3::ZERO, 50.0);
+            let rgba = r.render_to_rgba8(32, 32, &cam).expect("rr9 btb render");
+            let o = ((16 * 32 + 16) * 4) as usize;
+            [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+        };
+        let px_lo = render_btb_bump(0.6);
+        let px_hi = render_btb_bump(1.9);
+        assert_eq!(
+            px_lo, px_hi,
+            "RR-9: Car_Ambient/Diffuse_Lighting must not leak into BTB Bump stage surfaces"
+        );
+    }
+
+    // 4. RR-12 (Per-lamp `CarLightDamageState`, `ExtraLightPod`, `LightGlass*`, and FrontBumper independence).
+    {
+        let mut s = SceneData::new();
+        let (v_gl, i_gl) = push_quad(
+            &mut s,
+            [
+                Vec3::new(-1.0, -1.0, 2.0),
+                Vec3::new(-1.0, 1.0, 2.0),
+                Vec3::new(1.0, 1.0, 2.0),
+                Vec3::new(1.0, -1.0, 2.0),
+            ],
+            Vec3::NEG_Z,
+            [1.0; 4],
+        );
+        let mut d_glass = make_draw(v_gl, i_gl, RenderLayer::Transparent, LodClass::Always);
+        d_glass.lamp_role = Some(rbr_render::CarLampRole::LightGlassFrontLeft);
+        d_glass.transform_slot = 1;
+        s.draws.push(d_glass);
+
+        let mut d_pod = make_draw(v_gl, i_gl, RenderLayer::Opaque, LodClass::Always);
+        d_pod.lamp_role = Some(rbr_render::CarLampRole::ExtraLightPod);
+        d_pod.transform_slot = 1;
+        s.draws.push(d_pod);
+
+        let mut r = Renderer::new_headless(&s).expect("rr12 renderer");
+        r.set_shadows_enabled(false);
+        let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0), 50.0);
+
+        // Daytime headlights on: lightglass_lf visible, ExtraLightPod hidden (`night_dusk < 0.35`).
+        r.set_vehicle_lights(VehicleLightState {
+            headlights: true,
+            ..Default::default()
+        });
+        r.set_night_dusk(0.0);
+        let _ = r.render_to_rgba8(32, 32, &cam).expect("rr12 day");
+        assert_eq!(r.last_frame_stats().main_draws_submitted, 1);
+
+        // Nighttime headlights on: BOTH lightglass_lf AND ExtraLightPod visible.
+        r.set_night_dusk(0.8);
+        let _ = r.render_to_rgba8(32, 32, &cam).expect("rr12 night");
+        assert_eq!(r.last_frame_stats().main_draws_submitted, 2);
+
+        // Shatter LF glass only: lightglass_lf hides while ExtraLightPod stays visible!
+        let mut dmg = rbr_render::CarLightDamageState::default();
+        dmg.headlight_glass_intact[0] = false;
+        r.set_car_light_damage(dmg);
+        let _ = r.render_to_rgba8(32, 32, &cam).expect("rr12 shattered lf glass");
+        assert_eq!(r.last_frame_stats().main_draws_submitted, 1);
+    }
+
+    // 5. Shipped asset checks (RR-1, RR-2, RR-4, RR-8, RR-9, RR-10, RR-11, RR-13).
+    let Some(root) = root else {
+        return;
+    };
+
+    // RR-1: `Cars/126P/126P.sgc` (contains negative-det mirrored meshes like `e_window_f`) must
+    // have outward CW geometric normals matching vertex normals (never flipped inside-out).
+    let p126 = "Cars/126P/126P.sgc";
+    if root.join(p126).is_file() {
+        let mut sc = SceneData::new();
+        let mut opts = CarLoadOptions::new(p126);
+        opts.dynamic_car = true;
+        load_car_into_scene(&root, &opts, &mut sc).expect("load 126P");
+        let mut agree = 0usize;
+        let mut total = 0usize;
+        for d in &sc.draws {
+            if d.transform_slot != 1 {
+                continue;
+            }
+            let start = d.first_index as usize;
+            let end = start + d.index_count as usize;
+            for tri in sc.indices[start..end].as_chunks::<3>().0 {
+                let v0 = sc.vertices[(d.vertex_offset + tri[0]) as usize];
+                let v1 = sc.vertices[(d.vertex_offset + tri[1]) as usize];
+                let v2 = sc.vertices[(d.vertex_offset + tri[2]) as usize];
+                let gn = (Vec3::from(v1.position) - Vec3::from(v0.position))
+                    .cross(Vec3::from(v2.position) - Vec3::from(v0.position));
+                if gn.length_squared() > 1e-10 {
+                    let vn = Vec3::from(v0.normal) + Vec3::from(v1.normal) + Vec3::from(v2.normal);
+                    if gn.dot(vn) > 0.0 {
+                        agree += 1;
+                    }
+                    total += 1;
+                }
+            }
+        }
+        assert!(
+            total > 500 && agree * 100 / total >= 95,
+            "RR-1: 126P body CW geometric normals must agree with outward vertex normals ({agree}/{total})"
+        );
+    }
+
+    // RR-2: Stacked tarmac wheelset car (`DS3_WRC` / `POLO_R_WRC_2016`) + `e_brakedisc_*` slots 25..=28.
+    for car_rel in [
+        "Cars/DS3_WRC/DS3_WRC.sgc",
+        "Cars/POLO_R_WRC_2016/POLO_R_WRC_2016.sgc",
+        "Cars/208_T16_R5_evo/208_T16_R5_evo.sgc",
+    ] {
+        if !root.join(car_rel).is_file() {
+            continue;
+        }
+        let mut sc = SceneData::new();
+        let mut opts = CarLoadOptions::new(car_rel);
+        opts.tyre = rbr_render::TyreKind::Tarmac;
+        opts.dynamic_car = true;
+        load_car_into_scene(&root, &opts, &mut sc).expect("load RR-2 car");
+        assert!(sc.car_wheels_centered, "RR-2: dynamic wheels must be centered for {car_rel}");
+        let [lf, rf, lb, rb] = sc.car_wheel_pivots;
+        assert!(
+            lf.x > 0.4
+                && rf.x < -0.4
+                && lb.x > 0.4
+                && rb.x < -0.4
+                && (lb.z - lf.z) > 1.5
+                && (rb.z - rf.z) > 1.5
+                && (lf.z - rf.z).abs() < 0.25
+                && (lb.z - rb.z).abs() < 0.25,
+            "RR-2: {car_rel} tarmac wheels must sit on 4 distinct corners, got {lf:?} {rf:?} {lb:?} {rb:?}"
+        );
+        let bd_draws = sc
+            .draws
+            .iter()
+            .filter(|d| {
+                d.transform_slot >= rbr_render::BRAKEDISC_SLOT_BASE
+                    && d.transform_slot < rbr_render::BRAKEDISC_SLOT_BASE + 4
+            })
+            .count();
+        assert!(
+            bd_draws >= 4,
+            "RR-2: {car_rel} must bind e_brakedisc_* to slots 25..=28 (got {bd_draws})"
+        );
+    }
+
+    // RR-9: `XSARA_shader_settings_clear.ini` populates per-material lighting scales on XSARA.
+    if root.join("Cars/XSARA/XSARA.sgc").is_file() {
+        let mut sc = SceneData::new();
+        let mut opts = CarLoadOptions::new("Cars/XSARA/XSARA.sgc");
+        opts.dynamic_car = true;
+        load_car_into_scene(&root, &opts, &mut sc).expect("load XSARA");
+        assert!(
+            sc.draws
+                .iter()
+                .any(|d| (d.specular_color[1] - 1.60).abs() < 0.05),
+            "RR-9: XSARA must apply CarPaint Kd=1.60 from XSARA_shader_settings_clear.ini"
+        );
+    }
+
+    // RR-4, RR-8, RR-10, RR-11: Classic `.lbs` water (`track-20_O`), `.fnc` fences, ShadowTexture,
+    // InteractiveObjects instanced `source_prop_id` tumbling deltas, and `StageWear` differentiation.
+    if root.join("Maps/track-20_O.lbs").is_file() {
+        let sc20 = load_stage(&root, &StageLoadOptions::new("Maps/track-20_O")).expect("load track-20_O");
+        assert!(
+            sc20.draws
+                .iter()
+                .any(|d| d.btb_shader_mode == BtbShaderMode::LbsWater),
+            "RR-4: Maps/track-20_O must emit BtbShaderMode::LbsWater draws for .lbs (1,8) water"
+        );
+    }
+    if root.join("Maps/track-4_O.lbs").is_file() {
+        let sc4 = load_stage(&root, &StageLoadOptions::new("Maps/track-4_O")).expect("load track-4_O");
+        assert!(
+            sc4.draws
+                .iter()
+                .any(|d| d.btb_shader_mode == BtbShaderMode::LbsShadowSpec && d.tex2.is_some()),
+            "RR-8: Maps/track-4_O must emit LbsShadowSpec draws with ShadowTexture0 (shadow_0.dat) bound to tex2"
+        );
+        assert!(
+            sc4.textures
+                .iter()
+                .zip(sc4.texture_is_linear.iter())
+                .any(|(t, &lin)| lin && t.name().to_ascii_lowercase().contains("shadow")),
+            "RR-8: Maps/track-4_O must decode shadow_0.dat and mark it linear in texture_is_linear"
+        );
+    }
+    if root.join("Maps/track-10_O.lbs").is_file() {
+        let mut opts_new = StageLoadOptions::new("Maps/track-10_O");
+        opts_new.wear = rbr_render::StageWear::New;
+        let sc_new = load_stage(&root, &opts_new).expect("load track-10_O new");
+        assert!(
+            sc_new
+                .draws
+                .iter()
+                .any(|d| d.btb_shader_mode == BtbShaderMode::LbsShadowSpec && d.tex3.is_some()),
+            "RR-8: Maps/track-10_O must emit LbsShadowSpec draws with SpecularTexture0 bound to tex3"
+        );
+        assert!(
+            sc_new
+                .textures
+                .iter()
+                .any(|t| t.name().to_ascii_lowercase().contains("fence")),
+            "RR-4: Maps/track-10_O must load .fnc fence textures from Textures/fence.dat"
+        );
+        let authored_pid = sc_new
+            .instanced_groups
+            .iter()
+            .flat_map(|g| g.instances.iter())
+            .find_map(|inst| inst.source_prop_id)
+            .expect("RR-10: Maps/track-10_O must tag .lbs (1,6) InteractiveObjects with source_prop_id");
+        let mut r10 = Renderer::new_headless(&sc_new).expect("track-10_O renderer");
+        assert!(
+            r10.has_authored_prop_id(authored_pid),
+            "RR-10: Renderer must register authored .lbs (1,6) prop id {authored_pid:#x}"
+        );
+        r10.set_knocked_prop_deltas(&[(authored_pid, Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)))]);
+        let cam = Camera::from_preset(rbr_render::CameraPreset::Start, sc_new.start_pose);
+        let _ = r10.render_to_rgba8(64, 64, &cam).expect("render with knocked prop delta");
+    }
+
+    // RR-13: `.dls` `AnimationTrigger` velocity-lead dispatch triggers matching `node_id` earlier
+    // at higher speed (`distance_m - lead_s * speed_mps`).
+    if root.join("Maps/track-53_O.lbs").is_file() {
+        let mut sc53 = load_stage(&root, &StageLoadOptions::new("Maps/track-53_O")).expect("load track-53_O");
+        let _ = spawn_stage_start_marshals(&root, &mut sc53, |_, _, y| y);
+        assert!(
+            !sc53.stage_animation_triggers.is_empty(),
+            "RR-13: Maps/track-53_O must populate stage_animation_triggers from .dls"
+        );
+        if let Some(ch_nid) = sc53.animated_characters.iter().find_map(|c| c.node_id) {
+            sc53.stage_animation_triggers.push(rbr_formats::dls::DlsAnimationTrigger {
+                object_id: ch_nid,
+                kind: 1,
+                distance_m: 1000.0,
+                lead_s: 3.0,
+            });
+            let mut r53 = Renderer::new_headless(&sc53).expect("track-53_O renderer");
+            assert_eq!(r53.triggered_character_count(), 0);
+            // At 10 m/s, trigger_at = 1000 - 30 = 970 m -> distance 950 m must NOT trigger yet.
+            r53.evaluate_stage_animation_triggers(950.0, 10.0, 5.0);
+            assert_eq!(r53.triggered_character_count(), 0);
+            // At 25 m/s, trigger_at = 1000 - 75 = 925 m -> distance 950 m MUST trigger!
+            r53.evaluate_stage_animation_triggers(950.0, 25.0, 5.5);
+            assert!(
+                r53.triggered_character_count() >= 1,
+                "RR-13: velocity-lead .dls AnimationTrigger must fire matching node_id at higher speed"
+            );
+        }
+    }
+}
+
+#[test]
+fn heldout_rerbr_wave6_low_render_rr14_rr15() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    if !root.join("Cars/XSARA/XSARA.sgc").is_file() {
+        return;
+    }
+
+    // 1. RR-14: `Cars/GhostCarSettings.ini` parsed, `ghost_*` mesh preferred, and distance^2 fadeout
+    //    makes overlapping ghost nearly invisible while distant ghost renders clearly.
+    let g_ini = rbr_formats::ini::IniDoc::parse_bytes(
+        &std::fs::read(root.join("Cars/GhostCarSettings.ini")).expect("read GhostCarSettings.ini"),
+    );
+    let gs = rbr_formats::ini::parse_ghost_car_settings(&g_ini);
+    assert!((gs.ambient[0] - 0.5).abs() < 1e-4 && (gs.ambient[2] - 0.7).abs() < 1e-4);
+    assert!((gs.fade_distance - 100.0).abs() < 1e-4);
+    assert!((gs.max_opacity - 0.7).abs() < 1e-4);
+
+    let mut full_car = SceneData::new();
+    load_car_into_scene(&root, &CarLoadOptions::new("Cars/XSARA/XSARA.sgc"), &mut full_car)
+        .expect("load full XSARA");
+    let mut ghost_car = SceneData::new();
+    let mut g_opts = CarLoadOptions::new("Cars/XSARA/XSARA.sgc");
+    g_opts.as_ghost = true;
+    load_car_into_scene(&root, &g_opts, &mut ghost_car).expect("load ghost XSARA");
+    assert!(
+        !ghost_car.draws.is_empty() && ghost_car.draws.len() < full_car.draws.len() / 2,
+        "RR-14: ghost XSARA must prefer shipped ghost_* mesh over full exterior parts (ghost={} vs full={})",
+        ghost_car.draws.len(),
+        full_car.draws.len()
+    );
+    assert!(
+        ghost_car.draws.iter().all(|d| (d.specular_color[0] - 100.0).abs() < 1e-3
+            && (d.base_color[3] - 0.7).abs() < 1e-3),
+        "RR-14: ghost draws must carry GhostCarSettings.ini FadeDistance=100 & MaxOpacity=0.7"
+    );
+
+    let mut r_empty = Renderer::new_headless(&SceneData::new()).expect("empty renderer");
+    let mut r_ghost = Renderer::new_headless(&ghost_car).expect("ghost renderer");
+    r_ghost.set_ghost_pose(true, Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    // Close camera (0.8 m from ghost origin -> alpha ≈ 0.64 / 100 = 0.0064) vs far (7.5 m -> alpha ≈ 0.56)
+    let cam_close = Camera::look_at(Vec3::new(0.0, 0.8, 0.1), Vec3::new(0.0, 0.8, -2.0), 60.0);
+    let cam_far = Camera::look_at(Vec3::new(0.0, 1.8, -7.5), Vec3::new(0.0, 0.8, 0.0), 50.0);
+    let e_close = r_empty.render_to_rgba8(120, 90, &cam_close).expect("empty close");
+    let g_close = r_ghost.render_to_rgba8(120, 90, &cam_close).expect("ghost close");
+    let e_far = r_empty.render_to_rgba8(120, 90, &cam_far).expect("empty far");
+    let g_far = r_ghost.render_to_rgba8(120, 90, &cam_far).expect("ghost far");
+    let close_diff = count_diff_pixels(&e_close, &g_close, 12);
+    let far_diff = count_diff_pixels(&e_far, &g_far, 12);
+    assert!(
+        far_diff > 100 && close_diff < 20,
+        "RR-14: ghost must fade out near camera (close_diff={close_diff}, far_diff={far_diff})"
+    );
+
+    // 2. RR-15: Car window crack UVs center on `0.375`/`0.625` (never seam `0.5` on side windows).
+    let mut found_front_window = false;
+    let mut found_side_window = false;
+    for d in &full_car.draws {
+        if (d.car_wear_flags & 4) == 0 {
+            continue;
+        }
+        let slot = (d.car_wear_flags >> 3) & 7;
+        let start = d.first_index as usize;
+        let end = start + d.index_count as usize;
+        let mut sum_u1 = 0.0f64;
+        let mut sum_u2 = 0.0f64;
+        let mut n = 0usize;
+        for &idx in &full_car.indices[start..end] {
+            let v = full_car.vertices[(d.vertex_offset + idx) as usize];
+            sum_u1 += f64::from(v.uv1[0]);
+            sum_u2 += f64::from(v.uv2[0]);
+            n += 1;
+        }
+        if n == 0 {
+            continue;
+        }
+        let avg_u1 = (sum_u1 / n as f64) as f32;
+        let avg_u2 = (sum_u2 / n as f64) as f32;
+        if slot == 0 || slot == 5 {
+            found_front_window = true;
+            assert!(
+                (avg_u1 - 0.375).abs() < 0.08 && (avg_u2 - 0.625).abs() < 0.08,
+                "RR-15: front/rear crack UVs must center on 0.375/0.625, got uv1={avg_u1:.3}, uv2={avg_u2:.3}"
+            );
+        } else if (1..=4).contains(&slot) {
+            found_side_window = true;
+            let expected = if slot % 2 == 1 { 0.375 } else { 0.625 };
+            assert!(
+                (avg_u1 - expected).abs() < 0.08,
+                "RR-15: side window slot {slot} must center on {expected}, got {avg_u1:.3}"
+            );
+        }
+    }
+    assert!(
+        found_front_window && found_side_window,
+        "RR-15: XSARA must exercise both front/rear and side window crack UV slots"
+    );
+}
+
+#[test]
+fn heldout_rerbr_round2_render_rr2_2_to_rr2_4() {
+    use rbr_formats::lbs::LbsUvAddressMode;
+    use rbr_render::{CarLoadOptions, StageLoadOptions, TyreKind, load_car_into_scene, load_stage};
+
+    let Some(root) = game_root() else {
+        return;
+    };
+
+    // 1. RR2-2 & RR2-3 on real classic stage `Maps/track-10_O`:
+    //    - `.fnc` fences use retail `0.074 m` / `0.900 m` band heights, `uv_address_v == Repeat`,
+    //      and post height `1.1 m` with narrow `0.015 m` half-width and post UV sub-rect.
+    //    - `LbsShadowSpec` specular draws forward dedicated `v.uv3 != v.uv0` (`uv_spec`) AND
+    //      non-zero `v.weights[1]` (`spec_strength`).
+    if root.join("Maps/track-10_O.lbs").is_file() {
+        let stage = load_stage(&root, &StageLoadOptions::new("Maps/track-10_O"))
+            .expect("load Maps/track-10_O");
+
+        let mut saw_tape_span = false;
+        let mut saw_post_subrect = false;
+        for d in &stage.draws {
+            if d.layer != RenderLayer::Cutout || d.max_draw_dist < 210.0 || d.max_draw_dist > 270.0
+            {
+                continue;
+            }
+            let start = d.first_index as usize;
+            let end = start + d.index_count as usize;
+            if (d.max_draw_dist - 260.0).abs() < 1.0 {
+                // Span draw: retail rally tape has `dy == 0.074 m` and `u1 >= 14.0`, `uv_address_v == Repeat`.
+                let v0 = stage.vertices[(d.vertex_offset + stage.indices[start]) as usize];
+                let v1 = stage.vertices[(d.vertex_offset + stage.indices[start + 1]) as usize];
+                let dy = (v1.position[1] - v0.position[1]).abs();
+                if (dy - 0.074).abs() < 0.005 {
+                    saw_tape_span = true;
+                    assert_eq!(
+                        d.uv_address_v,
+                        LbsUvAddressMode::Repeat,
+                        "RR2-2: fence span draws must use Repeat on V"
+                    );
+                }
+            } else if (d.max_draw_dist - 220.0).abs() < 1.0 && end >= start + 2 {
+                let v0 = stage.vertices[(d.vertex_offset + stage.indices[start]) as usize];
+                let v1 = stage.vertices[(d.vertex_offset + stage.indices[start + 1]) as usize];
+                let h = (v1.position[1] - v0.position[1]).abs();
+                assert!(
+                    (h - 1.1).abs() < 0.005,
+                    "RR2-2: fence post height must be retail 1.1 m, got {h:.4}"
+                );
+                if v0.uv0[0] > 0.5 && v0.uv0[0] < 1.0 && v1.uv0[1] > 0.01 && v0.uv0[1] < 0.8 {
+                    saw_post_subrect = true;
+                }
+            }
+        }
+        assert!(
+            saw_tape_span && saw_post_subrect,
+            "RR2-2: track-10_O must emit retail 0.074 m rally tape spans and atlas-subrect 1.1 m posts (tape={saw_tape_span}, post={saw_post_subrect})"
+        );
+
+        let mut spec_distinct_uv = 0usize;
+        let mut spec_total = 0usize;
+        for d in &stage.draws {
+            if d.btb_shader_mode == BtbShaderMode::LbsShadowSpec && d.tex3.is_some() {
+                let start = d.first_index as usize;
+                let end = start + d.index_count as usize;
+                for &idx in &stage.indices[start..end] {
+                    let v = stage.vertices[(d.vertex_offset + idx) as usize];
+                    if v.weights[1] > 0.01 {
+                        spec_total += 1;
+                        if (v.uv3[0] - v.uv0[0]).abs() > 1e-4 || (v.uv3[1] - v.uv0[1]).abs() > 1e-4
+                        {
+                            spec_distinct_uv += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            spec_total > 1000 && spec_distinct_uv * 2 > spec_total,
+            "RR2-3: LbsShadowSpec vertices must carry distinct uv_spec in uv3 + spec_strength in weights.y (distinct={spec_distinct_uv}/{spec_total})"
+        );
+    }
+
+    // 2. RR2-3 GPU shader proof: `LbsShadowSpec` samples `tex3` strictly at `in.uv3` (`uv_spec`), NOT `in.uv0`.
+    {
+        // Split 2x1 specular texture: left half (u=0.25) = BLACK, right half (u=0.75) = BRIGHT WHITE.
+        let make_spec_scene = |uv_spec_u: f32| {
+            let mut s = SceneData::new();
+            s.atmosphere.sun_to_dir = Vec3::new(0.0, 0.707, -0.707);
+            s.atmosphere.sun_intensity = 1.0;
+            s.atmosphere.ambient_color = [0.0, 0.0, 0.0];
+            s.atmosphere.diffuse_color = [0.0, 0.0, 0.0];
+            s.atmosphere.specular_alpha = 1.0;
+            s.atmosphere.specular_glossiness = 8.0;
+            let dark_tex = s.textures.len();
+            s.textures.push(TextureAsset::Rgba8 {
+                name: "dark_base".to_string(),
+                width: 1,
+                height: 1,
+                data: vec![16, 16, 16, 255],
+            });
+            let spec_tex = s.textures.len();
+            s.textures.push(TextureAsset::Rgba8 {
+                name: "split_spec".to_string(),
+                width: 2,
+                height: 1,
+                data: vec![0, 0, 0, 255, 255, 255, 255, 255],
+            });
+            let vb = s.vertices.len() as u32;
+            let ib = s.indices.len() as u32;
+            for p in [
+                [-4.0, -4.0, 4.0],
+                [4.0, -4.0, 4.0],
+                [4.0, 4.0, 4.0],
+                [-4.0, 4.0, 4.0],
+            ] {
+                s.vertices.push(GpuVertex {
+                    position: p,
+                    normal: [0.0, 0.45, -0.89],
+                    color: [1.0; 4],
+                    uv0: [0.25, 0.5],     // ALWAYS points to BLACK half of split_spec!
+                    uv1: [0.25, 0.5],
+                    uv2: [0.5, 0.5],
+                    uv3: [uv_spec_u, 0.5], // Switches between BLACK (0.25) and WHITE (0.75)!
+                    weights: [0.0, 1.0],
+                });
+            }
+            s.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+            let mut d = make_draw(vb, ib, RenderLayer::Cutout, LodClass::Always);
+            d.index_count = 6;
+            d.tex0 = dark_tex;
+            d.tex3 = Some(spec_tex);
+            d.btb_shader_mode = BtbShaderMode::LbsShadowSpec;
+            s.draws.push(d);
+            s
+        };
+        let cam = Camera::look_at(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 4.0), 60.0);
+        let mut r0 = Renderer::new_headless(&make_spec_scene(0.25)).expect("spec dark");
+        let mut r1 = Renderer::new_headless(&make_spec_scene(0.75)).expect("spec bright");
+        r0.set_shadows_enabled(false);
+        r1.set_shadows_enabled(false);
+        let img0 = r0.render_to_rgba8(64, 64, &cam).expect("render dark");
+        let img1 = r1.render_to_rgba8(64, 64, &cam).expect("render bright");
+        let c = ((32 * 64 + 32) * 4) as usize;
+        assert!(
+            img1[c] > img0[c].saturating_add(30),
+            "RR2-3: LbsShadowSpec shader must sample tex3 at uv3 (uv_spec), not uv0 (dark_px={}, bright_px={})",
+            img0[c],
+            img1[c]
+        );
+    }
+
+    // 3. RR2-4: `i20_WRC_20` swapped gravel wheelset keeps outer ±0.84 m wheel track (never falls
+    //    back to ±0.616 inner brake pins) and tarmac `car_ground_offset_y` ignores dropped stacked
+    //    `rb`/`rf` raw Y (`-0.369`) so tyres sit flush without ~9.8 cm hover!
+    let i20 = "Cars/i20_WRC_20/i20_WRC_20.sgc";
+    if root.join(i20).is_file() {
+        let mut g_scene = SceneData::new();
+        let mut g_opts = CarLoadOptions::new(i20);
+        g_opts.tyre = TyreKind::Gravel;
+        g_opts.dynamic_car = true;
+        load_car_into_scene(&root, &g_opts, &mut g_scene).expect("load i20 gravel");
+        let [lf, rf, lb, rb] = g_scene.car_wheel_pivots;
+        assert!(
+            lf.x > 0.78 && lb.x > 0.78 && rf.x < -0.78 && rb.x < -0.78,
+            "RR2-4: i20_WRC_20 gravel hubs must remap to outer ±0.84 m corners, not ±0.616 inner pins: {:?}",
+            g_scene.car_wheel_pivots
+        );
+
+        let mut t_scene = SceneData::new();
+        let mut t_opts = CarLoadOptions::new(i20);
+        t_opts.tyre = TyreKind::Tarmac;
+        t_opts.dynamic_car = true;
+        load_car_into_scene(&root, &t_opts, &mut t_scene).expect("load i20 tarmac");
+        assert!(
+            (t_scene.car_ground_offset_y - g_scene.car_ground_offset_y).abs() < 0.04,
+            "RR2-4: i20_WRC_20 tarmac ground_offset_y ({:.4}) must not be lifted ~9.8 cm by dropped raw rb/rf (gravel={:.4})",
+            t_scene.car_ground_offset_y,
+            g_scene.car_ground_offset_y
         );
     }
 }

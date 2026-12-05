@@ -105,6 +105,7 @@ fn wall_segment(soft_only: bool) -> BrakeWallSegment {
         outer_b: [-10.0, -8.0],
         inward_normal: [0.0, 1.0],
         soft_only,
+        respawn_on_contact: false,
     }
 }
 
@@ -469,6 +470,9 @@ fn t1_dynamic_props_respect_overhead_deck_invalid_dt_and_rigid_body_sanitizes() 
     let mk_prop = |z: f32| DynamicPropBody {
         id: 1,
         kind: DynamicPropKind::BreakableProp,
+        source_prop_id: None,
+        initial_pos_phys: Vec3::new(0.0, 0.0, z),
+        initial_rot_phys: Quat::IDENTITY,
         pos_phys: Vec3::new(0.0, 0.0, z),
         rot_phys: Quat::IDENTITY,
         vel_phys: Vec3::ZERO,
@@ -1029,7 +1033,7 @@ fn r2_airborne_strut_chassis_reaction_and_top_mount_positive_damper_term() {
             let span = 10_000.0;
             w.top_mount_dmg_force_thresh_n = thresh;
             w.top_mount_dmg_force_max_n = thresh + span;
-            expected_overload = ((native_pure - thresh) / span).powi(2) * (FIXED_DT * 100.0).min(1.0);
+            expected_overload = ((native_pure - thresh) / span).powi(2) * (FIXED_DT * 720.0);
         }
         expected_force += v_next * w.unsprung_mass / FIXED_DT;
     }
@@ -1111,6 +1115,7 @@ fn r2_brake_wall_first_match_precedence_and_swept_outward_exit_unmasked() {
         outer_b: [-10.0, 0.10],
         inward_normal: [0.0, 1.0],
         soft_only: false,
+        respawn_on_contact: false,
     };
     let exiting = BrakeWallSegment {
         inner_a: [-10.0, 0.18],
@@ -1119,6 +1124,7 @@ fn r2_brake_wall_first_match_precedence_and_swept_outward_exit_unmasked() {
         outer_b: [10.0, 0.22],
         inward_normal: [0.0, -1.0],
         soft_only: false,
+        respawn_on_contact: false,
     };
     let mut c = empty_chunk();
     c.has_brake_wall = true;
@@ -1167,6 +1173,9 @@ fn r2_water_open_interval_occlusion_and_finite_quat_norm_overflow() {
     let mut props = [DynamicPropBody {
         id: 1,
         kind: DynamicPropKind::BreakableProp,
+        source_prop_id: None,
+        initial_pos_phys: Vec3::new(0.0, 0.0, 4.0),
+        initial_rot_phys: q_big,
         pos_phys: Vec3::new(0.0, 0.0, 4.0),
         rot_phys: q_big,
         vel_phys: Vec3::ZERO,
@@ -1242,7 +1251,11 @@ fn r3_brake_wall_right_leaf_first_precedence_matches_native_0x4e3dc0() {
 
 #[test]
 fn r3_grounded_strut_projects_full_3d_tyre_force_onto_inclined_strut_axis() {
-    let flat = flat_test_stage(0);
+    let mut smooth_db = rbr_physics::SurfaceDatabase::default();
+    let mut smooth = rbr_physics::SurfaceMaterial::fallback(0);
+    smooth.bump_amplitude = 0.0;
+    smooth_db.insert_material(smooth);
+    let flat = rbr_physics::flat_test_stage_with_surfaces(0, smooth_db);
     let mut c = base_cfg();
     // Install a valid inclined McPherson strut geometry (SAI ~12 deg, matching C3 WRC gravel).
     for (i, w) in c.wheels.iter_mut().enumerate() {

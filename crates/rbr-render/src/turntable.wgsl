@@ -22,7 +22,7 @@ struct TurntableFrame {
     headlight_r: vec4<f32>,
     // xyz = world forward dir (-Z rotated by yaw), w = plinth radius (2.95 m)
     headlight_fwd: vec4<f32>,
-    models: array<mat4x4<f32>, 25>,
+    models: array<mat4x4<f32>, 29>,
 };
 
 struct TurntableDraw {
@@ -61,7 +61,7 @@ struct ShadowVsOut {
 
 @vertex
 fn vs_shadow(in: VsIn) -> ShadowVsOut {
-    let slot = min(u32(draw.params.z + 0.5), 24u);
+    let slot = min(u32(draw.params.z + 0.5), 28u);
     let world_p = (frame.models[slot] * vec4<f32>(in.position, 1.0)).xyz;
     var out: ShadowVsOut;
     out.clip_pos = frame.shadow_vp * vec4<f32>(world_p, 1.0);
@@ -163,7 +163,7 @@ struct MeshVsOut {
 
 @vertex
 fn vs_mesh(in: VsIn) -> MeshVsOut {
-    let slot = min(u32(draw.params.z + 0.5), 24u);
+    let slot = min(u32(draw.params.z + 0.5), 28u);
     let model = frame.models[slot];
     var world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
 

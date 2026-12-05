@@ -89,6 +89,20 @@ impl DlsCameraDescriptor {
     pub const fn is_helicopter_cam(&self) -> bool {
         (self.flags & 0x2) != 0
     }
+
+    /// Decodes retail TV camera dispatch mode (`RBR!0x00474ee0`, `0x00489f70..0x0048a14c`).
+    #[inline]
+    #[must_use]
+    pub const fn tv_mode(&self) -> DlsTvCameraMode {
+        match self.target_id {
+            0xffff_fff0 | 0xffff_fff1 => DlsTvCameraMode::CutToOnboardMode4,
+            0xffff_fff2 => DlsTvCameraMode::CutToChaseMode1,
+            u32::MAX if self.is_helicopter_cam() => DlsTvCameraMode::Helicopter,
+            u32::MAX => DlsTvCameraMode::TracksideFollowCar,
+            0 => DlsTvCameraMode::TracksideFixed,
+            _ => DlsTvCameraMode::TracksideLookAtNode,
+        }
+    }
 }
 
 /// One driveline-keyframed acoustic reflection sample parsed from `.dls` Section 0 `hdr[5]/hdr[13]`
@@ -162,6 +176,45 @@ fn eval_reflection_curve(keys: &[DlsReflectionKey], dist_m: f32, default: f32) -
     if v.is_finite() { v } else { default }
 }
 
+/// Explicit retail TV camera mode decoded from `.dls` Section 3 descriptors
+/// (`RBR!0x00474ee0` + `0x00489f70..0x0048a14c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DlsTvCameraMode {
+    /// Fixed-angle trackside camera (`target_id == 0`, uses authored `euler_rad`).
+    TracksideFixed,
+    /// Trackside camera aimed at a static `DlsCameraNode` (`target_id > 0`, not a sentinel).
+    TracksideLookAtNode,
+    /// Trackside camera tracking the player car (`target_id == 0xffff_ffff`, non-helicopter).
+    TracksideFollowCar,
+    /// Helicopter chase camera (`target_id == 0xffff_ffff` with `flags & 0x2 != 0`).
+    Helicopter,
+    /// Broadcast cut to onboard/bumper Mode 4 (`target_id == 0xffff_fff0 (-16)` or `0xffff_fff1 (-15)`).
+    CutToOnboardMode4,
+    /// Broadcast cut to chase Mode 1 (`target_id == 0xffff_fff2 (-14)`).
+    CutToChaseMode1,
+}
+
+impl DlsTvCameraMode {
+    /// Returns `true` when this zone cuts away from trackside TV to an onboard/chase car camera
+    /// (`RBR!0x00474ee0` returns `-16` or `-14`, rejecting roadside spectator sirens in `0x004d5d6f`).
+    #[inline]
+    #[must_use]
+    pub const fn is_car_cut(self) -> bool {
+        matches!(self, Self::CutToOnboardMode4 | Self::CutToChaseMode1)
+    }
+}
+
+/// One speed-lead character/prop animation trigger parsed from `.dls` Section 0 `hdr[3]`/`hdr[11]`
+/// (`RBR!0x00477ff0..0x0047807b`: fires `CSigTrigger` once `car_dist > distance_m - lead_s * speed`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DlsAnimationTrigger {
+    /// Resolved `.lbs` `(2, 14)` animated object ID from `anim_ids[anim_idx].target_id`.
+    pub object_id: u32,
+    pub kind: u32,
+    pub distance_m: f32,
+    pub lead_s: f32,
+}
+
 /// One resolved trackside TV camera zone covering driveline distances `[enter_m, exit_m]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DlsTvCameraZone {
@@ -173,15 +226,16 @@ pub struct DlsTvCameraZone {
     pub euler_rad: [f32; 3],
     pub fov_deg: f32,
     pub zoom_or_lead: f32,
-    /// True when `target_id` is a dynamic player-tracking sentinel (`0xffff_fff0..=0xffff_fff2` or
-    /// `0xffff_ffff`, `RBR!0x00479020`).
+    /// Near clip plane (`desc.param5`, loaded into `cam+0x290` at `RBR!0x0048a149`).
+    pub near_clip: f32,
+    /// Decoded retail TV camera dispatch mode (`RBR!0x00474ee0`, `0x00489f70`).
+    pub mode: DlsTvCameraMode,
+    /// True when `mode` tracks the player car from trackside or helicopter (`target_id == 0xffff_ffff`).
     pub track_player_car: bool,
     /// True when the authored `.dls` Section-3 descriptor sets helicopter flag `flags & 0x2`
     /// (`RBR!0x0047a13b` -> `CSoundEffects::UpdateHeli` `0x004d5800`).
     pub is_helicopter: bool,
-    /// Resolved authored target node position in RBR Physics RH Z-up space when `!track_player_car`
-    /// and `target_id != 0` matches a `DlsCameraNode` (`RBR!0x00475d40`). When `None` and
-    /// `!track_player_car`, the camera uses its fixed authored `euler_rad` orientation.
+    /// Resolved authored target node position in RBR Physics RH Z-up space when `mode == TracksideLookAtNode`.
     pub target_pos_phys: Option<[f32; 3]>,
     /// Optional crane/dolly spline waypoints in RBR Physics RH Z-up space.
     pub path_points_phys: Vec<[f32; 3]>,
@@ -335,6 +389,8 @@ pub struct DlsAnimationSet {
     pub anim_ids: Vec<DlsAnimId>,
     pub pacenotes: Vec<DlsPacenoteEntry>,
     pub camera_cuts: Vec<DlsCameraCut>,
+    /// Speed-lead character/prop animation triggers (`hdr[3]` at `hdr[11]`, `RBR!0x00477ff0`).
+    pub animation_triggers: Vec<DlsAnimationTrigger>,
     pub triggers: Vec<DlsTriggerEntry>,
     pub named_events: Vec<DlsNamedEvent>,
     pub spline_data_offset: u32,
@@ -389,7 +445,8 @@ pub struct DlsFile {
     pub particle_emitters: Vec<DlsParticleEmitter>,
     pub sound_emitters: Vec<DlsSoundEmitter>,
     pub respawn_spheres: Vec<DlsSphere>,
-    pub helicopter_sphere: Option<DlsSphere>,
+    /// Optional Finish Stop-Control Zone sphere from Section 8 (`section_offsets[8]`, `RBR!0x00478b50`).
+    pub stop_control_sphere: Option<DlsSphere>,
     pub named_nodes: Vec<DlsNamedNodeRef>,
     /// Optional Rally School exercise gate/speed-zone definition parsed from `hdr[16]`
     /// (`RBR!0x00498840`).
@@ -573,6 +630,44 @@ impl DlsFile {
                             distance_m: distance,
                             is_exit: flags != 0,
                         });
+                    }
+                }
+
+                // `hdr[3]` count at `hdr[11]`: 12-byte speed-lead animation trigger channels
+                // `{anim_idx: u32, distance_m: f32, lead_s: f32}` (`RBR!0x00477ff0..0x0047807b`).
+                let mut animation_triggers = Vec::new();
+                if hdr[3] > 0 {
+                    let cnt = hdr[3] as usize;
+                    let mut atr = Reader::new(data);
+                    atr.seek(hdr[11] as usize)?;
+                    let need = cnt.checked_mul(12).ok_or_else(|| FormatError::InvalidData {
+                        context: "dls.anim_triggers",
+                        detail: format!("overflowing animation trigger count {cnt}"),
+                    })?;
+                    if need > atr.remaining() {
+                        return Err(FormatError::UnexpectedEof {
+                            offset: atr.pos(),
+                            needed: need,
+                            available: atr.remaining(),
+                        });
+                    }
+                    add_records(cnt, "dls.anim_triggers")?;
+                    animation_triggers.reserve(cnt);
+                    for _ in 0..cnt {
+                        let anim_idx = atr.read_u32()?;
+                        let distance_m = atr.read_f32()?;
+                        let lead_s = atr.read_f32()?;
+                        if let Some(binding) = anim_ids.get(anim_idx as usize)
+                            && distance_m.is_finite()
+                            && lead_s.is_finite()
+                        {
+                            animation_triggers.push(DlsAnimationTrigger {
+                                object_id: binding.target_id,
+                                kind: binding.kind,
+                                distance_m,
+                                lead_s,
+                            });
+                        }
                     }
                 }
 
@@ -793,12 +888,21 @@ impl DlsFile {
                                         ok = false;
                                         break;
                                     };
+                                    // `RBR!0x00498a1b..0x00498ac3`: defaults to `target ± 20 km/h`
+                                    // and only overrides when BOTH raw bounds are non-zero (e.g.
+                                    // Rally School `B2` zone 1 has `target=20, min=0, max=0` -> `0..40`).
+                                    let (eff_min, eff_max) =
+                                        if min_speed_kmh != 0.0 && max_speed_kmh != 0.0 {
+                                            (min_speed_kmh, max_speed_kmh)
+                                        } else {
+                                            ((target_speed_kmh - 20.0).max(0.0), target_speed_kmh + 20.0)
+                                        };
                                     speed_zones.push(DlsSchoolSpeedZone {
                                         target_speed_kmh,
                                         start_m,
                                         end_m,
-                                        min_speed_kmh,
-                                        max_speed_kmh,
+                                        min_speed_kmh: eff_min,
+                                        max_speed_kmh: eff_max,
                                     });
                                 }
                             }
@@ -819,6 +923,7 @@ impl DlsFile {
                     anim_ids,
                     pacenotes,
                     camera_cuts,
+                    animation_triggers,
                     triggers,
                     named_events,
                     spline_data_offset: hdr[16],
@@ -1014,9 +1119,10 @@ impl DlsFile {
             }
         }
 
-        // Section 8 (`local_30`): optional helicopter/start sphere (`-1` if absent).
-        let helicopter_sphere = if section_offsets[8] >= 0 {
-            let off = checked_section_offset(data.len(), section_offsets[8], "dls.heli")?;
+        // Section 8 (`local_30`): optional Finish Stop-Control Zone sphere (`-1` if absent,
+        // `RBR!0x00478b50`).
+        let stop_control_sphere = if section_offsets[8] >= 0 {
+            let off = checked_section_offset(data.len(), section_offsets[8], "dls.stop_control")?;
             let mut hr = Reader::new(data);
             hr.seek(off)?;
             let center = hr.read_vec3()?;
@@ -1059,7 +1165,7 @@ impl DlsFile {
             particle_emitters,
             sound_emitters,
             respawn_spheres,
-            helicopter_sphere,
+            stop_control_sphere,
             named_nodes,
             school_exercise,
             acoustic_reflections,
@@ -1181,14 +1287,28 @@ impl DlsFile {
             } else {
                 Vec::new()
             };
-            // `RBR!0x00479020` lines 705-711: dynamic player-tracking sentinels are
-            // `0xffff_fff0..=0xffff_fff2` and `0xffff_ffff`; other non-zero target IDs resolve a
-            // static target node via `0x00475d40`; `target_id == 0` yields a fixed-angle camera.
-            let track_player_car = matches!(desc.target_id, 0xffff_fff0..=0xffff_fff2 | u32::MAX);
-            let target_pos_phys = if !track_player_car && desc.target_id != 0 {
+            // `RBR!0x00474ee0` + `0x00489f70..0x0048a14c`:
+            // - `-16 (0xffff_fff0)` / `-15 (0xffff_fff1)` cut to Onboard/Bumper Mode 4 (`0x00485120`)
+            // - `-14 (0xffff_fff2)` cuts to Chase Mode 1 (`0x00486530`)
+            // - `-1 (0xffff_ffff)` tracks the player car from trackside (or helicopter when `flags & 2`)
+            // - other non-zero target IDs aim at a static `DlsCameraNode`
+            // - `0` keeps fixed authored `euler_rad`.
+            let mode = desc.tv_mode();
+            let is_helicopter = mode == DlsTvCameraMode::Helicopter;
+            let track_player_car = matches!(
+                mode,
+                DlsTvCameraMode::TracksideFollowCar | DlsTvCameraMode::Helicopter
+            );
+            let target_pos_phys = if mode == DlsTvCameraMode::TracksideLookAtNode {
                 node_by_id.get(&desc.target_id).map(|n| n.pos_phys)
             } else {
                 None
+            };
+            let near_clip = if desc.param5.is_finite() && desc.param5 >= 0.05 && desc.param5 <= 50.0
+            {
+                desc.param5
+            } else {
+                0.15
             };
             zones.push(DlsTvCameraZone {
                 cam_id,
@@ -1205,8 +1325,10 @@ impl DlsFile {
                     60.0
                 },
                 zoom_or_lead: desc.zoom_or_lead,
+                near_clip,
+                mode,
                 track_player_car,
-                is_helicopter: desc.is_helicopter_cam(),
+                is_helicopter,
                 target_pos_phys,
                 path_points_phys,
             });
@@ -1273,6 +1395,44 @@ impl DlsFile {
                 let id = t.note_id();
                 if !d.is_finite()
                     || matches!(id, 13 | 21 | 23 | 24)
+                    || (0x0fea..=0x0fff).contains(&id)
+                {
+                    return None;
+                }
+                Some(DlsCalloutNote {
+                    note_id: id,
+                    flags: crate::pacenote::flags::sanitize_callout_flags(t.flags()),
+                    distance_m: d,
+                })
+            })
+            .collect();
+        notes.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        notes
+    }
+
+    /// Returns all `"Driveline"` speed-lead animation triggers (`hdr[3]`/`hdr[11]`, `RBR!0x00477ff0`).
+    #[must_use]
+    pub fn driveline_animation_triggers(&self) -> &[DlsAnimationTrigger] {
+        self.driveline_set()
+            .map_or(&[], |dl| dl.animation_triggers.as_slice())
+    }
+
+    /// Extracts runtime co-driver pacenotes **including** `DISTANCE_CALL (13)` markers (`RG-5`:
+    /// retail `RBR!0x004b663f` uses `type 13` to clear pending `AND` links and mark explicit
+    /// distance call boundaries), sorted ascending by driveline distance.
+    #[must_use]
+    pub fn callout_notes_for_runtime(&self) -> Vec<DlsCalloutNote> {
+        let Some(dl) = self.driveline_set() else {
+            return Vec::new();
+        };
+        let mut notes: Vec<DlsCalloutNote> = dl
+            .triggers
+            .iter()
+            .filter_map(|t| {
+                let d = t.distance_m();
+                let id = t.note_id();
+                if !d.is_finite()
+                    || matches!(id, 21 | 23 | 24)
                     || (0x0fea..=0x0fff).contains(&id)
                 {
                     return None;

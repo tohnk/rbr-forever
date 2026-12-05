@@ -1,10 +1,279 @@
 //! Career driver profiles (`SavedGames/pf*.rbr` & native `.pro` profiles) and persisted
 //! user control keybindings (`RBR!0x004533f0`, `0x0049e230`, `0x0055d220`, `0x0059a950`).
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::ini::IniDoc;
+use crate::{FormatError, Result};
+
+/// Exact 500-byte `CFileEncryptor` key table extracted from `RichardBurnsRally_SSE.exe`
+/// at VA `0x007d12c8` (`CFileEncryptor::Decrypt` `0x0055ccd0`, `Encrypt` `0x0055cc70`).
+pub const RBR_FILE_ENCRYPTOR_KEY: [u8; 500] = [
+    0xF0, 0xF0, 0x9D, 0x09, 0x0A, 0x66, 0xAD, 0x6A, 0x85, 0x1D, 0xFD, 0x3F, 0x51, 0x23, 0xE7, 0xF3,
+    0xB1, 0x0E, 0x78, 0xEC, 0xD1, 0x50, 0x7B, 0x6B, 0x17, 0x3F, 0x61, 0xC5, 0x79, 0x0C, 0x57, 0x32,
+    0x1A, 0xF3, 0xB8, 0x6B, 0x68, 0xDE, 0x2A, 0x5F, 0x01, 0xBA, 0x98, 0x3A, 0x99, 0xC0, 0x54, 0x02,
+    0x24, 0xF7, 0x9B, 0x09, 0x87, 0x23, 0xC4, 0x6F, 0x0E, 0x6C, 0x44, 0xFA, 0xDB, 0xFB, 0xE8, 0x85,
+    0xAB, 0xC2, 0x65, 0x3C, 0x0E, 0xC4, 0x93, 0xF6, 0x6D, 0x0B, 0x8A, 0xD6, 0x11, 0x8D, 0xE3, 0x8F,
+    0x71, 0x52, 0x5D, 0x6E, 0xFC, 0xFD, 0x29, 0x82, 0xB0, 0x1D, 0x13, 0x11, 0xAE, 0x5C, 0xD5, 0xA9,
+    0x1B, 0xF8, 0xCE, 0xFC, 0x79, 0x9C, 0x5A, 0xD6, 0xCE, 0xFD, 0x0C, 0x64, 0xCA, 0x60, 0x16, 0x12,
+    0x31, 0x5B, 0x08, 0x3A, 0xCF, 0x04, 0x3E, 0xEA, 0x23, 0xDC, 0x28, 0xFA, 0x20, 0xA5, 0xC0, 0xB8,
+    0x21, 0x73, 0x5E, 0x6C, 0x6A, 0x2B, 0x31, 0xE9, 0x6D, 0xBD, 0x9A, 0x73, 0x11, 0x4C, 0xB1, 0x43,
+    0x3A, 0x8E, 0x28, 0xCE, 0xDC, 0x9B, 0xD4, 0x31, 0xCF, 0x77, 0x1D, 0xE4, 0x9F, 0x8A, 0x8B, 0x0A,
+    0xB2, 0x4E, 0xC0, 0x8D, 0xDD, 0x74, 0x0B, 0x56, 0xCF, 0xB7, 0xEE, 0xD5, 0x74, 0xA7, 0xB5, 0x1B,
+    0xA1, 0xA9, 0x85, 0xCB, 0x45, 0x68, 0xFF, 0x1F, 0x59, 0xFB, 0xCD, 0x42, 0xDA, 0xFF, 0x59, 0x37,
+    0x05, 0xE7, 0xDC, 0x9E, 0x12, 0xBD, 0x1B, 0x87, 0xBB, 0x97, 0x02, 0x9A, 0xC2, 0x04, 0x66, 0xD3,
+    0xBE, 0xA7, 0x2C, 0x11, 0x66, 0x4E, 0x10, 0xBD, 0xA8, 0xB3, 0x54, 0xC2, 0xC0, 0x39, 0x8D, 0x17,
+    0x91, 0xDA, 0xE0, 0x21, 0x86, 0x8A, 0xD3, 0x24, 0x37, 0x4A, 0x10, 0x13, 0x0A, 0x38, 0x45, 0xE2,
+    0x26, 0xC6, 0x66, 0xC0, 0xDE, 0x73, 0x9B, 0x53, 0xE2, 0x2D, 0x0A, 0x57, 0x7E, 0xAC, 0xC9, 0xC4,
+    0x0C, 0x04, 0x33, 0xD5, 0xFA, 0x9F, 0xE5, 0x15, 0x8A, 0xFD, 0x95, 0xCF, 0x9A, 0x57, 0x16, 0x02,
+    0xB2, 0x81, 0xBE, 0x39, 0x8C, 0x3A, 0x72, 0x6A, 0x6F, 0x34, 0x8A, 0x2F, 0x84, 0x0E, 0xEE, 0x96,
+    0x6D, 0x80, 0x83, 0xBC, 0x6A, 0x02, 0x45, 0x84, 0x3A, 0x1C, 0x49, 0xA0, 0x01, 0xB7, 0xDA, 0x2C,
+    0x76, 0x96, 0xFF, 0x1D, 0x8E, 0x49, 0xA7, 0xCA, 0xF5, 0xD6, 0xB0, 0xBD, 0x7F, 0x51, 0x21, 0x25,
+    0xEA, 0xAC, 0xB7, 0x15, 0x16, 0xF6, 0x24, 0xD7, 0x0E, 0x54, 0x27, 0x96, 0x0D, 0xEC, 0xD4, 0x96,
+    0xC9, 0x00, 0x33, 0x4D, 0x43, 0x83, 0x8C, 0x7B, 0x59, 0x5E, 0x96, 0xAF, 0x5F, 0xAC, 0xC3, 0x4A,
+    0xF9, 0x23, 0xFC, 0x62, 0x7B, 0xFF, 0xF5, 0xB9, 0x0C, 0x91, 0x6A, 0x01, 0xCD, 0xC9, 0x87, 0xBB,
+    0x43, 0xFC, 0xA4, 0xE7, 0x49, 0x0D, 0xB5, 0xC7, 0xC3, 0x5A, 0x95, 0xF7, 0x52, 0x91, 0x78, 0x1D,
+    0x52, 0xC4, 0xBC, 0x63, 0x5A, 0xE4, 0x6A, 0x11, 0x7B, 0xFF, 0x8D, 0x72, 0x8E, 0x64, 0xB5, 0x53,
+    0xB8, 0x07, 0xDD, 0x4E, 0x7F, 0x4D, 0xF4, 0x35, 0x99, 0x96, 0x4A, 0xC6, 0xC6, 0xB7, 0x20, 0xF6,
+    0xEB, 0xA9, 0xA1, 0x18, 0xAF, 0xA7, 0x77, 0x07, 0xE2, 0x0B, 0x49, 0xBA, 0xE1, 0x12, 0x60, 0x55,
+    0x41, 0xDD, 0xA8, 0x21, 0x03, 0xE5, 0x5B, 0x8F, 0x81, 0x1E, 0x8D, 0x8B, 0x6A, 0x11, 0xE0, 0x6F,
+    0xF9, 0x2F, 0x96, 0xC1, 0xBA, 0x8E, 0x4D, 0x06, 0x06, 0x62, 0x9A, 0xE8, 0x92, 0x66, 0xCC, 0xFB,
+    0x34, 0x7B, 0x11, 0x42, 0x34, 0xBC, 0x3D, 0xDC, 0x63, 0x3E, 0x7A, 0xF7, 0x2C, 0xD4, 0x19, 0x60,
+    0xF5, 0xF3, 0xC5, 0xE1, 0xF9, 0x1D, 0x5F, 0xB4, 0xEF, 0xEF, 0xBA, 0x4E, 0xB1, 0x35, 0x7B, 0xBD,
+    0x26, 0x1D, 0x61, 0xD0,
+];
+
+/// Fixed size of retail `SavedGames/pf*.rbr` binary profile files (`0x26000 = 155_648` bytes).
+pub const BINARY_RBR_PROFILE_SIZE: usize = 0x26000;
+/// Supported binary `pf*.rbr` format version (`RBR!0x0049ea80`).
+pub const BINARY_RBR_PROFILE_VERSION: u32 = 5;
+
+/// In-place `CFileEncryptor::Decrypt` (`RBR!0x0055ccd0`):
+/// `b = (!b ^ key[i % 500]).wrapping_add(0x60)`.
+pub fn decrypt_rbr_save_bytes(buf: &mut [u8]) {
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = (!*b ^ RBR_FILE_ENCRYPTOR_KEY[i % RBR_FILE_ENCRYPTOR_KEY.len()]).wrapping_add(0x60);
+    }
+}
+
+/// In-place `CFileEncryptor::Encrypt` (`RBR!0x0055cc70`), exact inverse of [`decrypt_rbr_save_bytes`].
+pub fn encrypt_rbr_save_bytes(buf: &mut [u8]) {
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = !(b.wrapping_add(0xA0) ^ RBR_FILE_ENCRYPTOR_KEY[i % RBR_FILE_ENCRYPTOR_KEY.len()]);
+    }
+}
+
+/// Decrypts an encrypted vanilla `.lsp` setup slot when it does not begin with plaintext `"(("`
+/// (`RBR!0x0048d975..0x0048d995`), returning the original bytes untouched for plain text `.lsp`.
+#[must_use]
+pub fn decrypt_lsp_if_encrypted(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let first_non_ws = trimmed
+        .iter()
+        .position(|&b| !b.is_ascii_whitespace() && b != 0);
+    if let Some(pos) = first_non_ws {
+        let rest = &trimmed[pos..];
+        if rest.starts_with(b"((")
+            || rest.starts_with(b"(")
+            || rest.starts_with(b";")
+            || rest.starts_with(b"//")
+            || rest.starts_with(b"/*")
+        {
+            return Cow::Borrowed(bytes);
+        }
+    } else {
+        return Cow::Borrowed(bytes);
+    }
+    let mut dec = bytes.to_vec();
+    decrypt_rbr_save_bytes(&mut dec);
+    // Only accept decrypted buffer if it now looks like valid Lisp text (`((` or `(`).
+    let dec_first = dec
+        .iter()
+        .position(|&b| !b.is_ascii_whitespace() && b != 0);
+    if dec_first.is_some_and(|p| dec[p] == b'(') {
+        Cow::Owned(dec)
+    } else {
+        Cow::Borrowed(bytes)
+    }
+}
+
+/// Retail `Crc32::Run` (`RBR!0x00490c00`) using RBR's bit-reversed table (`RBR!0x00490c40`)
+/// stored in the leading `u32` of `pf*.rbr` and `pfresult.rst` saves.
+#[must_use]
+pub fn rbr_save_checksum(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        let idx = ((u32::from(b) ^ crc) & 0xFF) as u8;
+        crc = (crc >> 8) ^ u32::from(idx).reverse_bits();
+    }
+    !crc
+}
+
+/// One driver profile slot decoded from a retail binary `SavedGames/pf*.rbr` file (`RBR!0x0059a4d0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryRbrProfileEntry {
+    pub name: String,
+    pub school_medals: [u8; RALLY_SCHOOL_LESSON_COUNT],
+    pub unlocked_mask: [u8; PROFILE_UNLOCK_SLOT_COUNT],
+    pub record_count: u32,
+}
+
+/// Parsed binary `SavedGames/pf*.rbr` save file (`RBR!0x0049ea80`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryRbrProfile {
+    pub version: u32,
+    pub game_mode: u32,
+    pub current_index: u32,
+    pub entries: Vec<BinaryRbrProfileEntry>,
+    pub has_season: bool,
+}
+
+impl BinaryRbrProfile {
+    /// Decrypts, checksum-verifies, and parses a retail 155,648-byte `pf*.rbr` file.
+    pub fn parse(encrypted: &[u8]) -> Result<Self> {
+        if encrypted.len() != BINARY_RBR_PROFILE_SIZE {
+            return Err(FormatError::InvalidData {
+                context: "pf*.rbr",
+                detail: format!(
+                    "expected {} bytes, got {}",
+                    BINARY_RBR_PROFILE_SIZE,
+                    encrypted.len()
+                ),
+            });
+        }
+        let mut plain = encrypted.to_vec();
+        decrypt_rbr_save_bytes(&mut plain);
+        let stored_crc = u32::from_le_bytes(plain[0..4].try_into().unwrap());
+        let computed_crc = rbr_save_checksum(&plain[4..]);
+        if stored_crc != computed_crc {
+            return Err(FormatError::InvalidData {
+                context: "pf*.rbr",
+                detail: format!(
+                    "checksum mismatch: stored {stored_crc:#010x}, computed {computed_crc:#010x}"
+                ),
+            });
+        }
+        let version = u32::from_le_bytes(plain[4..8].try_into().unwrap());
+        if version != BINARY_RBR_PROFILE_VERSION {
+            return Err(FormatError::UnsupportedVersion {
+                format: "pf*.rbr",
+                version,
+            });
+        }
+        let game_mode = u32::from_le_bytes(plain[8..12].try_into().unwrap());
+
+        // Locate the `FORP` (`'PROF'`) manager block (offset `420` on vanilla v5 saves, scanned
+        // within the first 2 KiB header region for resilience).
+        let prof_pos = plain[12..2048]
+            .windows(4)
+            .position(|w| w == b"FORP")
+            .map(|rel| 12 + rel)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "pf*.rbr",
+                detail: "missing FORP ('PROF') profile block tag".to_string(),
+            })?;
+        let mut cur = prof_pos + 4;
+        let read_u32 = |buf: &[u8], off: &mut usize| -> Result<u32> {
+            let end = off.checked_add(4).ok_or(FormatError::UnexpectedEof {
+                offset: *off,
+                needed: 4,
+                available: 0,
+            })?;
+            if end > buf.len() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: *off,
+                    needed: 4,
+                    available: buf.len().saturating_sub(*off),
+                });
+            }
+            let v = u32::from_le_bytes(buf[*off..end].try_into().unwrap());
+            *off = end;
+            Ok(v)
+        };
+        let count = read_u32(&plain, &mut cur)? as usize;
+        if count > 4 {
+            return Err(FormatError::InvalidData {
+                context: "pf*.rbr",
+                detail: format!("profile count {count} exceeds retail maximum 4"),
+            });
+        }
+        let current_index = read_u32(&plain, &mut cur)?;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            // `E69Profile::SerializeA` (`RBR!0x0059a380`, 1016 bytes per entry):
+            // 32 B name + 17*4 B school medals + 4 B w468 + 15*4 B counters + 4 B record_count
+            // + 37*20 B records + 4 B marker (100) + 100 B unlock flags + 4 B `FORP` end tag.
+            if cur + 1016 > plain.len() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: cur,
+                    needed: 1016,
+                    available: plain.len().saturating_sub(cur),
+                });
+            }
+            let raw_name = &plain[cur..cur + 32];
+            let nul = raw_name.iter().position(|&b| b == 0).unwrap_or(32);
+            let name = String::from_utf8_lossy(&raw_name[..nul]).trim().to_string();
+            cur += 32;
+
+            let mut school_medals = [0u8; RALLY_SCHOOL_LESSON_COUNT];
+            for slot in &mut school_medals {
+                *slot = read_u32(&plain, &mut cur)?.min(4) as u8;
+            }
+            let _w468 = read_u32(&plain, &mut cur)?;
+            cur += 15 * 4; // 15 u16 counters written as u32 words
+            let record_count = read_u32(&plain, &mut cur)?;
+            cur += 37 * 20; // 37 records × 5 words
+            let marker = read_u32(&plain, &mut cur)?;
+            if marker != 100 {
+                return Err(FormatError::InvalidData {
+                    context: "pf*.rbr",
+                    detail: format!("invalid E69Profile marker {marker}, expected 100"),
+                });
+            }
+            let mut unlocked_mask = [0u8; PROFILE_UNLOCK_SLOT_COUNT];
+            unlocked_mask.copy_from_slice(&plain[cur..cur + PROFILE_UNLOCK_SLOT_COUNT]);
+            cur += PROFILE_UNLOCK_SLOT_COUNT;
+            if &plain[cur..cur + 4] == b"FORP" {
+                cur += 4;
+            }
+            entries.push(BinaryRbrProfileEntry {
+                name,
+                school_medals,
+                unlocked_mask,
+                record_count,
+            });
+        }
+        // Check `PMAC` camera block + season flag (`0` = none, nonzero = season present).
+        let has_season = plain[cur..cur.saturating_add(2048).min(plain.len())]
+            .windows(4)
+            .position(|w| w == b"PMAC")
+            .and_then(|rel| {
+                let flag_off = cur + rel + 4 + 16;
+                plain
+                    .get(flag_off..flag_off + 4)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()) != 0)
+            })
+            .unwrap_or(false);
+
+        Ok(Self {
+            version,
+            game_mode,
+            current_index,
+            entries,
+            has_season,
+        })
+    }
+
+    /// Returns the currently selected profile entry, falling back to slot 0.
+    #[must_use]
+    pub fn active_entry(&self) -> Option<&BinaryRbrProfileEntry> {
+        self.entries
+            .get(self.current_index as usize)
+            .or_else(|| self.entries.first())
+    }
+}
 
 /// Number of Rally School exercises in RBR (`0x11 = 17`; `RBR!0x0059a950` lines 528-534).
 pub const RALLY_SCHOOL_LESSON_COUNT: usize = 17;
@@ -23,7 +292,7 @@ pub struct DriverProfile {
     pub voice_pack: String,
     /// Active RSF `Plugins/PaceNote/config/pacenotes/<style>.ini` style name (e.g. `"Numeric"`).
     pub pacenote_style: String,
-    /// Co-driver callout lead time in seconds (`RBR!0x004783b0` `DAT_01660b74`, `0.5 s` per square; default `2.5 s`).
+    /// Co-driver callout lead time in seconds (`RBR!0x004783b0` `DAT_01660b74`, `0.5 s` per square; default `4.0 s`).
     pub pacenote_lead_s: f32,
     pub season_points: u32,
     pub stages_completed: u32,
@@ -72,7 +341,7 @@ impl DriverProfile {
             mulligatawny_unlocked: is_mull,
             voice_pack: "english/male/steve".to_string(),
             pacenote_style: "Numeric".to_string(),
-            pacenote_lead_s: 2.5,
+            pacenote_lead_s: 4.0,
             season_points: 0,
             stages_completed: 0,
             total_distance_km: 0.0,
@@ -145,7 +414,7 @@ impl DriverProfile {
             u8::from(self.mulligatawny_unlocked),
             self.voice_pack,
             self.pacenote_style,
-            self.pacenote_lead_s.clamp(0.5, 6.0),
+            self.pacenote_lead_s.clamp(0.5, 8.0),
             self.season_points,
             self.stages_completed,
             self.total_distance_km.max(0.0),
@@ -153,6 +422,28 @@ impl DriverProfile {
             medals_csv,
         );
         fs::write(path, out)
+    }
+
+    /// Decodes a retail binary `SavedGames/pf*.rbr` buffer (`RBR!0x0049ea80`, `RF-11`).
+    #[must_use]
+    pub fn from_rbr_bytes(bytes: &[u8]) -> Option<Self> {
+        let parsed = BinaryRbrProfile::parse(bytes).ok()?;
+        let entry = parsed.active_entry()?;
+        let mut prof = Self::new(entry.name.clone());
+        prof.school_medals = entry.school_medals;
+        prof.unlocked_mask = entry.unlocked_mask;
+        prof.mulligatawny_unlocked = prof.name.eq_ignore_ascii_case("mulligatawny")
+            || prof.unlocked_mask.iter().all(|&b| b != 0);
+        Some(prof)
+    }
+
+    /// Loads and decrypts a retail binary `SavedGames/pf*.rbr` file from disk (`RF-11`).
+    #[must_use]
+    pub fn load_rbr(path: &Path) -> Option<Self> {
+        let bytes = fs::read(path).ok()?;
+        let mut prof = Self::from_rbr_bytes(&bytes)?;
+        prof.source_path = Some(path.to_path_buf());
+        Some(prof)
     }
 
     /// Loads a `.pro` profile saved by [`Self::save_pro`].
@@ -178,7 +469,7 @@ impl DriverProfile {
             prof.pacenote_style = v.trim().to_string();
         }
         if let Some(v) = sec.get_f32("PacenoteLeadSec") {
-            prof.pacenote_lead_s = v.clamp(0.5, 6.0);
+            prof.pacenote_lead_s = v.clamp(0.5, 8.0);
         }
         if let Some(v) = sec.get_u32("SeasonPoints") {
             prof.season_points = v;
@@ -271,6 +562,10 @@ impl DriverProfile {
                     continue;
                 }
                 if !ext.eq_ignore_ascii_case("rbr") {
+                    continue;
+                }
+                if let Some(prof) = Self::load_rbr(&p) {
+                    push_unique(prof, false);
                     continue;
                 }
                 let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {

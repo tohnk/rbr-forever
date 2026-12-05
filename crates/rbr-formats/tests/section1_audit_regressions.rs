@@ -1206,3 +1206,96 @@ fn dat_lbs_sgs_sgc_fnc_eng_locale_season_and_profile_regressions() {
     assert_eq!(found.stages_completed, 11);
     let _ = std::fs::remove_dir_all(&tmp_prof);
 }
+
+#[test]
+fn heldout_rerbr_wave6_low_formats_rf11_rf13_rf15() {
+    use rbr_formats::arp::ArpFile;
+    use rbr_formats::fnc::FncFile;
+    use rbr_formats::lsp::{LspDocument, LspValue};
+    use rbr_formats::profile::{
+        BinaryRbrProfile, DriverProfile, decrypt_lsp_if_encrypted, encrypt_rbr_save_bytes,
+    };
+    use rbr_formats::vfs::OpenRbzArchive;
+    use rbr_formats::sgc::{SgcChunkKind, SgcPrs};
+    use std::path::Path;
+
+    let root = Path::new("../../out/rbr_game");
+
+    // 1. RF-11: Decrypt & parse real shipped `SavedGames/pfMULLIGATAWNY.rbr` + encrypted `.lsp` setup roundtrip.
+    let mull_path = root.join("SavedGames/pfMULLIGATAWNY.rbr");
+    if mull_path.is_file() {
+        let bytes = std::fs::read(&mull_path).expect("read pfMULLIGATAWNY.rbr");
+        let parsed = BinaryRbrProfile::parse(&bytes).expect("parse binary pfMULLIGATAWNY.rbr");
+        assert_eq!(parsed.version, 5);
+        let entry = parsed.active_entry().expect("active entry");
+        assert_eq!(entry.name, "MULLIGATAWNY");
+        assert!(entry.school_medals.iter().all(|&m| m == 4));
+        assert!(entry.unlocked_mask.iter().all(|&u| u == 1));
+        let prof = DriverProfile::from_rbr_bytes(&bytes).expect("DriverProfile::from_rbr_bytes");
+        assert!(prof.mulligatawny_unlocked);
+        assert_eq!(prof.name, "MULLIGATAWNY");
+    }
+    let plain_lsp = b"((\"CarSetup\" MaxSteeringLock 540.0))\r\n";
+    let mut enc_lsp = plain_lsp.to_vec();
+    encrypt_rbr_save_bytes(&mut enc_lsp);
+    assert!(!enc_lsp.starts_with(b"(("));
+    let dec = decrypt_lsp_if_encrypted(&enc_lsp);
+    let doc = LspDocument::parse_bytes(&dec).expect("parse decrypted .lsp");
+    let rb = doc.root_block().expect("CarSetup root");
+    assert_eq!(rb.field_f64("MaxSteeringLock"), Some(540.0));
+
+    // 2. RF-13: `SgcPrs::to_col_major_mat4` applies `R2 * S * R2^T` when `scale_angle != 0`
+    //    and `SgcChunkKind` maps `(2,11) => Camera`, `(16,0) => CollisionMesh`, `(17,0) => ShadowVolume`.
+    assert_eq!(SgcChunkKind::from_pair(2, 11), SgcChunkKind::Camera);
+    assert_eq!(SgcChunkKind::from_pair(16, 0), SgcChunkKind::CollisionMesh);
+    assert_eq!(SgcChunkKind::from_pair(17, 0), SgcChunkKind::ShadowVolume);
+    let prs = SgcPrs {
+        position: [0.0; 3],
+        rot_angle: 0.0,
+        rot_axis: [0.0, 0.0, 1.0],
+        scale: [2.0, 1.0, 1.0],
+        scale_angle: std::f32::consts::FRAC_PI_2,
+        scale_axis: [0.0, 0.0, 1.0],
+    };
+    let m = prs.to_col_major_mat4();
+    // Scale [2,1,1] rotated by +90 deg around Z -> stretches Y by 2.0 and leaves X at 1.0.
+    assert!((m[0][0] - 1.0).abs() < 1e-5, "col0.x expected 1.0, got {}", m[0][0]);
+    assert!((m[1][1] - 2.0).abs() < 1e-5, "col1.y expected 2.0, got {}", m[1][1]);
+    assert!((m[2][2] - 1.0).abs() < 1e-5, "col2.z expected 1.0, got {}", m[2][2]);
+
+    // 3. RF-15: `lsp.rs` skips trailing NUL (`0x00`), `fnc.rs` exposes semantic fields,
+    //    and `arp.rs` decodes channel-2 steer bytes via `head.base_param_f32`.
+    let nul_doc = LspDocument::parse_bytes(b"((\"State\" Active 1))\r\n\0").expect("nul-tailed lsp");
+    assert_eq!(nul_doc.roots.len(), 1);
+    assert!(!matches!(nul_doc.roots.last(), Some(LspValue::Atom(s)) if s == "\0"));
+
+    let fnc_path = root.join("Maps/track-10_O.fnc");
+    if fnc_path.is_file() {
+        let fnc_bytes = std::fs::read(&fnc_path).expect("read track-10_O.fnc");
+        let fnc = FncFile::parse(&fnc_bytes).expect("parse track-10_O.fnc");
+        let first_post = fnc.fences[0].posts[0];
+        assert!(first_post.segment_half_extent.iter().all(|v| v.is_finite()));
+        assert_ne!(first_post.color_bgra, 0);
+    }
+
+    let ghosts_rbz = root.join("ghosts.rbz");
+    if ghosts_rbz.is_file() {
+        let mut rbz = OpenRbzArchive::open(&ghosts_rbz).expect("open ghosts.rbz");
+        if let Ok(arp_bytes) = rbz.read_entry("Ghosts/rse1.arp") {
+            let arp = ArpFile::parse(&arp_bytes).expect("parse Ghosts/rse1.arp");
+            let car = arp.primary_car().expect("primary car");
+            assert!(!car.steer_samples().is_empty());
+            let mut saw_nonzero = false;
+            for step in 0..40 {
+                if let Some((norm, scaled)) = car.sample_steer_at(step as f32 * 0.5)
+                    && norm.abs() > 0.05
+                    && scaled.abs() > 1e-4
+                {
+                    saw_nonzero = true;
+                    break;
+                }
+            }
+            assert!(saw_nonzero, "RF-15: Ghosts/rse1.arp channel-2 steer must decode non-zero samples");
+        }
+    }
+}

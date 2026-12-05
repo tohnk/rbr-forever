@@ -41,6 +41,7 @@ fn push_quad(
             uv1: uv,
             uv2: uv,
             uv3: uv,
+            weights: [0.0; 2],
         });
     }
     scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
@@ -54,6 +55,7 @@ fn make_draw(vbase: u32, ibase: u32, index_count: u32) -> DrawSurface {
         bounds_center: Vec3::ZERO,
         bounds_min: Vec3::splat(f32::INFINITY),
         bounds_max: Vec3::splat(f32::NEG_INFINITY),
+        min_draw_dist: 0.0,
         max_draw_dist: 0.0,
         vertex_offset: vbase,
         first_index: ibase,
@@ -84,6 +86,10 @@ fn make_draw(vbase: u32, ibase: u32, index_count: u32) -> DrawSurface {
         source_prop_id: None,
         car_wear_flags: 0,
         car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
     }
 }
 
@@ -130,6 +136,7 @@ fn p6_msaa_4x_smooths_diagonal_edges_over_1x() {
             uv1: [0.5, 0.5],
             uv2: [0.5, 0.5],
             uv3: [0.5, 0.5],
+            weights: [0.0; 2],
         });
     }
     scene.indices.extend_from_slice(&[0, 1, 2]);
@@ -542,10 +549,10 @@ fn p6_director_dof_zero_delta_off_depth_selective_blur_on_and_reload_reset() {
     let mut push_plane = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32, uv_rep: f32| {
         let vb = scene.vertices.len() as u32;
         scene.vertices.extend_from_slice(&[
-            GpuVertex { position: [x0, y0, z], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
-            GpuVertex { position: [x1, y0, z], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [uv_rep, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
-            GpuVertex { position: [x1, y1, z], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [uv_rep, uv_rep], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
-            GpuVertex { position: [x0, y1, z], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, uv_rep], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+            GpuVertex { position: [x0, y0, z], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
+            GpuVertex { position: [x1, y0, z], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [uv_rep, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
+            GpuVertex { position: [x1, y1, z], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [uv_rep, uv_rep], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
+            GpuVertex { position: [x0, y1, z], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, uv_rep], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
         ]);
         let ib = scene.indices.len() as u32;
         // LH Y-up front-facing CW winding when viewed from origin toward `+Z`.

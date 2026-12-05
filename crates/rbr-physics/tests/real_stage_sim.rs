@@ -851,9 +851,12 @@ fn ngp_turbo_spool_als_and_na_response() {
             late_tq = out.engine_torque_nm;
         }
     }
+    // Exact `NGP.dll!0x1004bcf7`: when `EngineType_NGP & 8 != 0` (all 102 shipped NGP packs),
+    // `Tq_xx_NGP` already incorporates full turbo torque without an extra `boost_mult`, while
+    // `step_turbocharger` continues spooling `boost_bar` / `turbo_spool` for telemetry/audio/ALS.
     assert!(
-        late_tq > early_tq * 1.15 && pt_turbo.boost_bar > 0.8,
-        "turbo WOT must spool up from lag ({early_tq:.1} Nm -> {late_tq:.1} Nm, boost={:.2} bar)",
+        (late_tq - early_tq).abs() < 1.0 && early_tq > 350.0 && pt_turbo.boost_bar > 0.8,
+        "NGP bit-3 turbo WOT must deliver direct Tq_xx_NGP torque without boost_mult lag while spooling boost ({early_tq:.1} Nm -> {late_tq:.1} Nm, boost={:.2} bar)",
         pt_turbo.boost_bar
     );
 
@@ -1013,7 +1016,9 @@ fn ngp_active_vcu_diff_maps_torque_split_and_handbrake_release() {
         "LFB map lock ({lfb_center_lock:.1} Nm) should differ cleanly from WOT center lock ({wot_center_lock:.1} Nm)"
     );
 
-    // 3. Handbrake above `CenterDiffHandbrakeRelease` zeros center lock and disconnects rear drive (`NGP!0x10048e00`).
+    // 3. Handbrake above `CenterDiffHandbrakeRelease` opens ONLY the center differential
+    //    (`NGP!0x10049572..0x1004958b`): zeros center lock while keeping `(1 - split) / split`
+    //    front/rear open-diff torque split (no 2x front torque surge).
     pt.engine_omega = wheel_w * ratio;
     let out_hb = rbr_physics::step_powertrain(
         &wrc,
@@ -1033,14 +1038,13 @@ fn ngp_active_vcu_diff_maps_torque_split_and_handbrake_release() {
         },
     );
     assert_eq!(pt.center_diff_lock_nm, 0.0, "handbrake must release center diff lock");
-    assert_eq!(
-        out_hb.wheel_drive_torque[2] + out_hb.wheel_drive_torque[3],
-        0.0,
-        "handbrake center release must disconnect rear axle drive"
-    );
+    let hb_front = out_hb.wheel_drive_torque[0] + out_hb.wheel_drive_torque[1];
+    let hb_rear = out_hb.wheel_drive_torque[2] + out_hb.wheel_drive_torque[3];
+    let hb_rear_frac = hb_rear / (hb_front + hb_rear).max(1.0);
     assert!(
-        out_hb.wheel_drive_torque[0] + out_hb.wheel_drive_torque[1] > 100.0,
-        "front axle must continue pulling during AWD handbrake release"
+        hb_front > 100.0 && hb_rear > 100.0 && (hb_rear_frac - wrc.drive.center_torque_split_rear).abs() < 0.01,
+        "handbrake center release must open center diff preserving {:.2} rear split (front={hb_front:.1}, rear={hb_rear:.1}, frac={hb_rear_frac:.3})",
+        wrc.drive.center_torque_split_rear
     );
 
     // 4. Spool center diff with handbrake below release threshold transfers 50% of rear handbrake
@@ -1319,17 +1323,15 @@ fn ngp_dogbox_shift_actuator_torque_cut_cooling_damage_and_tyre_thermal() {
     );
 
     // 5. Oracle cross-check regressions:
-    //    (a) Exact 25-RPM two-stage NGP rev-limiter soft cut (50%) -> hard cut (0%).
+    //    (a) Exact NGP 7.5 immediate hard rev-limiter cut above `rpm_limit` (`NGP.dll!0x1004bde3..0x1004bdec`).
     let rpm_lim = sim_t.config.engine.rpm_limit;
     let rad = rbr_physics::drivetrain::RAD_PER_SEC_PER_RPM;
     let tq_under = rbr_physics::evaluate_engine_torque(&sim_t.config, (rpm_lim - 20.0) * rad, 1.0);
-    let tq_soft = rbr_physics::evaluate_engine_torque(&sim_t.config, (rpm_lim + 10.0) * rad, 1.0);
-    let tq_hard = rbr_physics::evaluate_engine_torque(&sim_t.config, (rpm_lim + 40.0) * rad, 1.0);
+    let tq_over_10 = rbr_physics::evaluate_engine_torque(&sim_t.config, (rpm_lim + 10.0) * rad, 1.0);
+    let tq_over_40 = rbr_physics::evaluate_engine_torque(&sim_t.config, (rpm_lim + 40.0) * rad, 1.0);
     assert!(
-        tq_under > 150.0
-            && (tq_soft / tq_under - 0.5).abs() < 0.08
-            && tq_hard <= 0.0,
-        "25-RPM rev-limiter cut must halve torque at +10 RPM ({tq_soft:.1} vs {tq_under:.1}) and cut to <=0 at +40 RPM ({tq_hard:.1})"
+        tq_under > 150.0 && tq_over_10 <= 0.0 && tq_over_40 <= 0.0,
+        "NGP 7.5 rev limiter must hard-cut torque immediately above rpm_limit (under={tq_under:.1}, +10={tq_over_10:.1}, +40={tq_over_40:.1})"
     );
 
     //    (b) Active VCU diff lock low-speed gate (`<= 1.0 m/s` -> 0 Nm) and `LeftFootBrakeThreshold == 0` disables LFB.
@@ -2115,25 +2117,28 @@ fn all_110_cars_launch_smoothly_without_clutch_oscillation_or_steering_drift() {
 fn ngp_ffb_sensitivity_and_shaping_matches_binary_mechanics() {
     use rbr_physics::{FfbSettings, SurfaceType};
 
-    // 1. Direct unit invariants of NGP.dll!0x1003f640 + 0x100646b0 + RBR!0x004e76c0/0x004c5f90.
+    // 1. Direct unit invariants of NGP.dll!0x100421d0 (exponential saturation `1 - 0.975^(|T|*100/S)`)
+    //    + 0x1003f640 + 0x100646b0 + RBR!0x004c5f90.
     let base = FfbSettings::default();
+    let exp_100 = -(1.0 - f64::from(0.975_f32).powf(50.0)) as f32;
     let (out_100, di_100) = base.shape_output(-57.5, 115.0, SurfaceType::Tarmac, 0.4);
     assert!(
-        (out_100 + 0.5).abs() < 1e-3 && di_100 == -5000,
-        "100% tarmac sens should yield -0.5 / -5000, got {out_100} / {di_100}"
+        (out_100 - exp_100).abs() < 1e-3 && (di_100 - (exp_100 * 10_000.0).round() as i32).abs() <= 1,
+        "100% tarmac sens should match NGP exponential curve ({exp_100:.4}), got {out_100} / {di_100}"
     );
     let mut light = base;
     light.sensitivity_tarmac_pct = 200.0;
+    let exp_200 = -(1.0 - f64::from(0.975_f32).powf(25.0)) as f32;
     let (out_200, di_200) = light.shape_output(-57.5, 115.0, SurfaceType::Tarmac, 0.4);
     assert!(
-        (out_200 + 0.25).abs() < 1e-3 && di_200 == -2500,
-        "200% tarmac sens (larger divisor) should halve FFB output, got {out_200} / {di_200}"
+        (out_200 - exp_200).abs() < 1e-3 && (di_200 - (exp_200 * 10_000.0).round() as i32).abs() <= 1,
+        "200% tarmac sens should match NGP exponential curve ({exp_200:.4}), got {out_200} / {di_200}"
     );
     let mut inverted = base;
     inverted.invert = true;
     let (out_inv, di_inv) = inverted.shape_output(-57.5, 115.0, SurfaceType::Tarmac, 0.4);
-    assert_eq!(di_inv, 5000);
-    assert!((out_inv - 0.5).abs() < 1e-3);
+    assert_eq!(di_inv, -di_100);
+    assert!((out_inv + out_100).abs() < 1e-4);
 
     // Exact NGP 7.5 0x100646b0 center-deadzone suppression:
     // suppresses |di_mag| < threshold*10000 when |steer| < deadzone, passes larger kickbacks or off-center forces.
@@ -2142,13 +2147,13 @@ fn ngp_ffb_sensitivity_and_shaping_matches_binary_mechanics() {
         deadzone_threshold: 0.08, // 800 DI units
         ..FfbSettings::default()
     };
-    let (dz_suppressed_f, dz_suppressed_i) = dz.shape_output(5.75, 115.0, SurfaceType::Gravel, 0.02);
-    assert_eq!(dz_suppressed_i, 0, "small center ripple (500 < 800) must be suppressed");
+    let (dz_suppressed_f, dz_suppressed_i) = dz.shape_output(2.3, 115.0, SurfaceType::Gravel, 0.02);
+    assert_eq!(dz_suppressed_i, 0, "small center ripple (~494 < 800) must be suppressed");
     assert_eq!(dz_suppressed_f, 0.0);
     let (_, dz_kickback) = dz.shape_output(17.25, 115.0, SurfaceType::Gravel, 0.02);
-    assert_eq!(dz_kickback, 1500, "large center kickback (1500 >= 800) must NOT be suppressed");
-    let (_, dz_offcenter) = dz.shape_output(5.75, 115.0, SurfaceType::Gravel, 0.20);
-    assert_eq!(dz_offcenter, 500, "off-center steer (0.20 >= 0.05) must NOT be suppressed");
+    assert!(dz_kickback > 2500, "large center kickback must NOT be suppressed (got {dz_kickback})");
+    let (_, dz_offcenter) = dz.shape_output(2.3, 115.0, SurfaceType::Gravel, 0.20);
+    assert!(dz_offcenter > 450 && dz_offcenter < 550, "off-center steer (0.20 >= 0.05) must NOT be suppressed (got {dz_offcenter})");
 
     let Some(root) = game_root() else {
         return;
@@ -3016,7 +3021,8 @@ fn p4p3_btb_moveable_ksh_prop_hshifter_manual_clutch_and_ignition_starter() {
         "stalled engine in manual-clutch mode must NOT self-crank without ignition_starter"
     );
 
-    // Hold Ignition Starter (`X` key -> `ignition_starter = true`) in Neutral -> 80 Nm starter cranks and fires!
+    // Hold Ignition Starter (`X` key -> `ignition_starter = true`) in Neutral:
+    // NGP's `0.5..=2.5 s` hold window delays crank start until 0.5 s, then cranks up to 80 N·m and fires!
     let crank_in = CarInputs {
         clutch: 0.0,
         manual_clutch: true,
@@ -3025,12 +3031,19 @@ fn p4p3_btb_moveable_ksh_prop_hshifter_manual_clutch_and_ignition_starter() {
         ignition_starter: true,
         ..CarInputs::default()
     };
-    for _ in 0..240 {
+    for _ in 0..60 {
+        sim_m.step_fixed(&stage, crank_in, dt);
+    }
+    assert!(
+        !sim_m.state.starter_active,
+        "ignition starter must not crank before NGP 0.5 s hold threshold"
+    );
+    for _ in 0..360 {
         sim_m.step_fixed(&stage, crank_in, dt);
     }
     assert!(
         !sim_m.state.stalled && sim_m.state.engine_rpm > 750.0,
-        "holding ignition_starter in Neutral must crank and restart engine: stalled={} rpm={:.0}",
+        "holding ignition_starter in Neutral for 1.4 s must crank and restart engine: stalled={} rpm={:.0}",
         sim_m.state.stalled,
         sim_m.state.engine_rpm
     );
@@ -3540,4 +3553,285 @@ fn retail_car_mud_accumulation_cap_rewind_cfh_and_restart_lifecycle() {
         sim_gravel.state.car_mud_amount, 0.0,
         "full stage restart must wash car_mud_amount to 0.0"
     );
+}
+
+#[test]
+fn heldout_rerbr_wave2_physics_parity() {
+    use rbr_physics::{SurfaceMaterial, SurfaceType, TyreCompound};
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).unwrap();
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).unwrap();
+    let dt = rbr_physics::vehicle::FIXED_DT;
+
+    // RP-1: Raising StrutPlatformHeight by +30 mm on a real NGP car visibly raises settled 1G ride height.
+    let c3 = load_named_pack("Citroen C3 WRC 2017", StageSurface::Gravel).unwrap();
+    let mut c3_raised = c3.clone();
+    let mut setup = c3_raised.extract_setup();
+    for corner in &mut setup.corners {
+        corner.strut_platform_height += 0.030;
+    }
+    c3_raised.apply_setup(&setup);
+    let mut flat_db = SurfaceDatabase::default();
+    let mut smooth_tarmac = SurfaceMaterial::synthetic_tarmac();
+    smooth_tarmac.bump_amplitude = 0.0;
+    flat_db.insert_material(smooth_tarmac);
+    let stage = rbr_physics::flat_test_stage_with_surfaces(37, flat_db);
+    let tyre_t = surfaces.tyre_for_surface(StageSurface::Tarmac);
+    let settle = |cfg: CarPhysicsConfig| {
+        let mut sim = VehicleSim::new(cfg, tyre_t.clone(), &stage, Vec3::ZERO, Vec3::NEG_Y);
+        let hold = CarInputs {
+            brake: 1.0,
+            ..CarInputs::default()
+        };
+        for _ in 0..450 {
+            sim.step_fixed(&stage, hold, dt);
+        }
+        sim.state.cog_pos_phys.z
+    };
+    let z_base = settle(c3.clone());
+    let z_raised = settle(c3_raised);
+    let dz = z_raised - z_base;
+    assert!(
+        dz > 0.020 && dz < 0.045,
+        "RP-1: +30 mm StrutPlatformHeight must raise settled 1G CoG height by ~30 mm (base={z_base:.4}, raised={z_raised:.4}, dz={dz:.4})"
+    );
+
+    // RP-2: NGP bit-3 oil friction subtracted BEFORE throttle blend + `< 0.95 * idle_omega` lug clamp.
+    let rad = rbr_physics::drivetrain::RAD_PER_SEC_PER_RPM;
+    let w_mid = 3000.0 * rad;
+    let tq_no_oil = rbr_physics::evaluate_engine_torque_ngp(&c3, w_mid, 0.5, 1.0, 1.0, 0.5, 0.0, false);
+    let tq_with_oil = rbr_physics::evaluate_engine_torque_ngp(&c3, w_mid, 0.5, 1.0, 1.0, 0.5, 100.0, false);
+    // Subtracted before `* throttle (0.5)` and `/ 1.05`: delta = 100 * 0.5 / 1.05 = 47.62 Nm.
+    assert!(
+        ((tq_no_oil - tq_with_oil) - (50.0 / 1.05)).abs() < 0.2,
+        "RP-2: oil friction must subtract before throttle blend (delta={:.2})",
+        tq_no_oil - tq_with_oil
+    );
+    let w_lug = (c3.engine.idle_rpm * 0.70) * rad;
+    let tq_lug = rbr_physics::evaluate_engine_torque_ngp(&c3, w_lug, 1.0, 1.0, 1.0, 1.0, 0.0, false);
+    assert!(
+        tq_lug <= (0.05 * c3.engine.max_torque_nm) / 1.05 + 0.1,
+        "RP-2: below min(104.72, 0.95*idle) must clamp torque to <= 0.05*MaxTorque (got {tq_lug:.1})"
+    );
+
+    // RP-4: NGP exponential saturation at T=27.4, S=100 yields ~0.500 (not linear 0.274).
+    let (ffb_mid, _) = rbr_physics::FfbSettings::default().shape_output(27.4, 100.0, SurfaceType::Tarmac, 0.5);
+    assert!(
+        (ffb_mid - 0.500).abs() < 0.01,
+        "RP-4: NGP exponential FFB at T=27.4, S=100 must be ~0.500 (got {ffb_mid:.4})"
+    );
+
+    // RP-5: NGP.dll extracts sidewall wet cooling p[10] on >= 80 materials; contact_conductance & cooling scale.
+    let wet_cool_mats = (0u8..=255)
+        .filter_map(|id| surfaces.get_material(id))
+        .filter(|m| m.sidewall_wet_cooling > 0.01)
+        .count();
+    assert!(
+        wet_cool_mats >= 80,
+        "RP-5: expected >=80 NGP materials with non-zero p[10] sidewall_wet_cooling, got {wet_cool_mats}"
+    );
+    assert!((rbr_physics::contact_conductance(50_000.0) - 0.50).abs() < 1e-5);
+    assert!((rbr_physics::contact_conductance(200_000.0) - 1.20).abs() < 1e-5);
+    let mut st_dry_sw = rbr_physics::TyreDynamicState::new(350.0);
+    let mut st_wet_sw = rbr_physics::TyreDynamicState::new(350.0);
+    for _ in 0..300 {
+        rbr_physics::step_tyre_thermal_full(&tyre_t, &mut st_dry_sw, 0, 0.315, 0.025, 150_000.0, 0.0, 0.0, 25.0, 80.0, 0.0, 0.0, 293.15, 1.0, 0.01);
+        rbr_physics::step_tyre_thermal_full(&tyre_t, &mut st_wet_sw, 0, 0.315, 0.025, 150_000.0, 0.0, 1.0, 25.0, 80.0, 0.0, 0.0, 293.15, 1.0, 0.01);
+    }
+    assert!(
+        st_wet_sw.carcass_temp_k < st_dry_sw.carcass_temp_k - 0.15,
+        "RP-5: p[10] sidewall wet cooling must cool carcass faster in contact ({:.2} vs {:.2} K)",
+        st_wet_sw.carcass_temp_k,
+        st_dry_sw.carcass_temp_k
+    );
+
+    // RP-6 & RP-7 & RP-12: Snow tread_coverage=0.50 doubles contact pressure/sinkage; no -42% hydroplaning drop;
+    // locked-wheel mu_k_long tracks CrnMyFct under heavy load.
+    let snow_tyre = TyreCompound::ngp75_compound(6);
+    let mut full_cov_snow = snow_tyre.clone();
+    full_cov_snow.tread_coverage = 1.0;
+    let mut deep_snow = SurfaceMaterial::synthetic_snow();
+    deep_snow.soil_thickness = 0.08;
+    let tf_half = rbr_physics::evaluate_tyre_forces(&snow_tyre, &deep_snow, 3_500.0, 15.0, 0.0, 15.0 / 0.315, 0.315);
+    let tf_full = rbr_physics::evaluate_tyre_forces(&full_cov_snow, &deep_snow, 3_500.0, 15.0, 0.0, 15.0 / 0.315, 0.315);
+    assert!(
+        tf_half.sink_depth_m > tf_full.sink_depth_m * 1.8,
+        "RP-6: tread_coverage=0.50 must ~double contact pressure & sinkage ({:.5} vs {:.5} m)",
+        tf_half.sink_depth_m,
+        tf_full.sink_depth_m
+    );
+    let mut wet_tarmac = SurfaceMaterial::synthetic_tarmac();
+    wet_tarmac.wetness = 1.0;
+    let mut worn_state = rbr_physics::TyreDynamicState::new(tyre_t.optimal_temp_k);
+    worn_state.sector_wear = [1.0; 8];
+    let dry_tarmac_tyre = TyreCompound::ngp75_compound(0);
+    let mut fresh_state = rbr_physics::TyreDynamicState::new(dry_tarmac_tyre.optimal_temp_k);
+    let probe_wet = |speed_mps: f32, st: &mut rbr_physics::TyreDynamicState| {
+        rbr_physics::step_tyre_forces(
+            &rbr_physics::TyreStepInput {
+                tyre: &dry_tarmac_tyre,
+                surface: &wet_tarmac,
+                normal_load_n: 4_000.0,
+                v_long: speed_mps,
+                v_lat: 0.0,
+                wheel_omega: speed_mps / 0.315,
+                spin_angle: 0.0,
+                spin_inertia: 1e6,
+                drive_torque_nm: 0.0,
+                brake_torque_max_nm: 0.0,
+                radius: 0.315,
+                pressure_pa: 200_000.0,
+                ambient_temp_k: 293.15,
+                weather_wetness: 1.0,
+                tyre_heat_scale: 1.0,
+                camber_sin_left: 0.0,
+                inclination_sin_outward: 0.0,
+                dt,
+            },
+            st,
+        )
+        .effective_mu
+    };
+    let mu_60 = probe_wet(60.0 / 3.6, &mut fresh_state);
+    let mu_180 = probe_wet(180.0 / 3.6, &mut worn_state);
+    assert!(
+        mu_180 > mu_60 * 0.85,
+        "RP-7: NGP 7.5 has no invented -42% hydroplaning drop (mu_60={mu_60:.3}, mu_180_worn={mu_180:.3})"
+    );
+    assert!((snow_tyre.wear_factor[2] - 1.05).abs() < 1e-5, "RP-7: snow WearFtr_T2 must be 1.05");
+    // RP-12: Heavy-load (15 kN) locked-wheel braking uses CrnMyFct (~0.55) instead of TrctMyFct (~0.99).
+    let tf_lock = rbr_physics::evaluate_tyre_forces(
+        &dry_tarmac_tyre,
+        &SurfaceMaterial::synthetic_tarmac(),
+        15_000.0,
+        25.0,
+        0.0,
+        0.0,
+        0.315,
+    );
+    let locked_mu = tf_lock.force_long.abs() / 15_000.0;
+    assert!(
+        locked_mu < 0.85,
+        "RP-12: 15 kN locked-wheel kinetic mu must follow CrnMyFct drop (<0.85), got {locked_mu:.3}"
+    );
+
+    // RP-10: Faded low-speed bump damping floors at 400 N·s/m; bumpstop rebound is uncapped.
+    let mut w_damp = c3.wheels[0];
+    w_damp.damp_bump_ls = 500.0;
+    w_damp.bump_hs_break = 5.0;
+    let se_faded = w_damp.evaluate_suspension(w_damp.inner_bump_pos + 0.05, -0.05, 1.0);
+    assert!(
+        (se_faded.damper_coeff_ns_m - 400.0).abs() < 1e-3,
+        "RP-10: faded bump LS damping must floor at 400 N·s/m (got {})",
+        se_faded.damper_coeff_ns_m
+    );
+    let se_bs = w_damp.evaluate_suspension(
+        w_damp.inner_bump_pos - w_damp.strut_platform_height - 0.002,
+        2.0,
+        0.0,
+    );
+    assert!(
+        se_bs.bumpstop_damp_n.abs() > se_bs.bumpstop_spring_n,
+        "RP-10: NGP patches out vanilla bumpstop rebound spring-force cap (damp={} vs spring={})",
+        se_bs.bumpstop_damp_n,
+        se_bs.bumpstop_spring_n
+    );
+
+    // RP-11: Live inv_arm/inv_rack + signed SteeringRackRatio yields consistent opposing FFB polarity
+    // across BOTH positive-rack (VW Polo GTI R5) and negative-rack (Subaru Impreza N14 N4) cars.
+    for pack_name in ["VW Polo GTI R5", "Subaru Impreza N14 N4"] {
+        let Some(cfg) = load_named_pack(pack_name, StageSurface::Tarmac) else {
+            continue;
+        };
+        let pose = cfg.wheels[0].strut.solve(0.22, 0.02);
+        assert!(
+            pose.inv_arm.abs() > 1.0 && pose.inv_rack.abs() > 0.5,
+            "RP-11: {pack_name} must solve non-zero inv_arm/inv_rack ({}, {})",
+            pose.inv_arm,
+            pose.inv_rack
+        );
+        let mut sim = VehicleSim::new(cfg, tyre_t.clone(), &stage, Vec3::ZERO, Vec3::NEG_Y);
+        for _ in 0..120 {
+            sim.step_fixed(&stage, CarInputs { brake: 0.5, ..CarInputs::default() }, dt);
+        }
+        sim.state.linear_vel_phys = Vec3::new(0.0, -20.0, 0.0);
+        for (i, w) in sim.state.wheels.iter_mut().enumerate() {
+            w.angular_velocity = 20.0 / sim.config.wheels[i].radius;
+        }
+        for _ in 0..180 {
+            sim.step_fixed(&stage, CarInputs { throttle: 0.3, steer: 0.45, auto_shift: true, ..CarInputs::default() }, dt);
+        }
+        assert!(
+            sim.state.ffb_output < -0.10,
+            "RP-11: {pack_name} left turn must produce negative opposing FFB (got {:.3})",
+            sim.state.ffb_output
+        );
+    }
+
+    // RP-14: Airborne free-spinning car below 5 rad/s experiences zero artificial angular damping.
+    let mut sim_spin = VehicleSim::new(c3.clone(), tyre_t, &stage, Vec3::new(0.0, 0.0, 50.0), Vec3::NEG_Y);
+    sim_spin.state.cog_pos_phys.z = 80.0;
+    sim_spin.state.angular_vel_phys = Vec3::new(0.0, 0.0, 3.0);
+    for _ in 0..300 {
+        sim_spin.step_fixed(&stage, CarInputs::default(), dt);
+    }
+    assert!(
+        (sim_spin.state.angular_vel_phys.z - 3.0).abs() < 0.02,
+        "RP-14: free airborne spin at 3.0 rad/s (<5) must not decay artificially (got {:.4})",
+        sim_spin.state.angular_vel_phys.z
+    );
+
+    // RP-15: Starter caps at 80 N·m, fades above 0.75 * idle_omega, and stops past 2.5 s hold.
+    let mut pt_st = rbr_physics::PowertrainState::new(&c3);
+    let mut dmg_st = rbr_physics::VehicleDamageState::default();
+    pt_st.stalled = true;
+    pt_st.low_rpm_steps = 120;
+    pt_st.engine_omega = 0.0;
+    let crank_step = |pt: &mut rbr_physics::PowertrainState, dmg: &mut rbr_physics::VehicleDamageState| {
+        rbr_physics::step_powertrain(
+            &c3,
+            pt,
+            dmg,
+            rbr_physics::PowertrainStepInput {
+                auto_clutch: false,
+                ignition_starter: true,
+                clutch: 1.0,
+                dt,
+                ..rbr_physics::PowertrainStepInput::default()
+            },
+        )
+    };
+    // 0.3 s hold -> still inactive.
+    for _ in 0..90 {
+        pt_st.engine_omega = 0.0;
+        pt_st.stalled = true;
+        crank_step(&mut pt_st, &mut dmg_st);
+    }
+    assert!(!pt_st.starter_active, "RP-15: starter must stay inactive before 0.5 s");
+    // Advance to 1.0 s -> active, torque <= 80 N·m, health drains.
+    let mut peak_tq = 0.0f32;
+    for _ in 0..210 {
+        pt_st.engine_omega = 0.0;
+        pt_st.stalled = true;
+        let out = crank_step(&mut pt_st, &mut dmg_st);
+        peak_tq = peak_tq.max(out.engine_torque_nm);
+    }
+    let expected_stall_drag = 0.1 * c3.engine.max_torque_nm * if c3.engine.is_turbo { 0.5 } else { 1.0 };
+    assert!(
+        pt_st.starter_active
+            && (peak_tq + expected_stall_drag) <= 80.1
+            && (peak_tq + expected_stall_drag) >= 75.0
+            && dmg_st.starter_health < 1.0,
+        "RP-15: starter torque must cap at 80 N·m (net={peak_tq:.1}, drag={expected_stall_drag:.1}, health={:.4})",
+        dmg_st.starter_health
+    );
+    // Past 2.5 s hold -> stops cranking.
+    for _ in 0..500 {
+        pt_st.engine_omega = 0.0;
+        pt_st.stalled = true;
+        crank_step(&mut pt_st, &mut dmg_st);
+    }
+    assert!(!pt_st.starter_active, "RP-15: starter must stop cranking after 2.5 s hold");
 }

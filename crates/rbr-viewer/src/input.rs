@@ -9,6 +9,9 @@ use std::time::Instant;
 
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
+use crate::ffb::{
+    ConstantForceController, DEFAULT_FFB_RATE_HZ, compute_constant_force_magnitude,
+};
 use rbr_formats::ini::{
     IniDoc, InputFilterConfig, InputSettings, parse_input_filter_ini, parse_input_ini,
 };
@@ -1101,8 +1104,10 @@ pub struct InputManager {
     /// Tracks whether the OS window currently has focus; when `false`, `gilrs` events are drained
     /// without feeding live steering/pedals/buttons into the vehicle.
     window_focused: bool,
-    /// Persistent Strong + Weak `Repeat::Infinitely` force-feedback effects per connected FF device
-    /// (updated via `set_gain`/`play`/`stop` without leaking `gilrs` `VecMap` effect IDs).
+    /// High-cadence directional signed constant-force wheel controller (`RBR!0x004c8c60`, `RR-3`).
+    constant_force: ConstantForceController,
+    /// Persistent Strong + Weak `Repeat::Infinitely` gamepad rumble fallback when no constant-force
+    /// wheel is attached (updated via `set_gain`/`play`/`stop` without leaking `gilrs` effect IDs).
     ff_state: Option<PersistentFfbEffects<GamepadId, Effect>>,
     last_ff_update: Instant,
     /// Multi-USB sim-rig axis calibration, H-shifter, and joy-to-key configuration (`controls.ini`).
@@ -1155,6 +1160,7 @@ impl InputManager {
                 pad_steer_state: 0.0,
                 hshifter: HShifterGateTracker::default(),
                 window_focused: true,
+                constant_force: ConstantForceController::disconnected(),
                 ff_state: None,
                 last_ff_update: now,
                 sim_rig: SimRigConfig::default(),
@@ -1166,6 +1172,13 @@ impl InputManager {
                 seq_up_cooldown_s: 0.0,
                 seq_down_cooldown_s: 0.0,
             };
+        }
+        let constant_force = ConstantForceController::probe_native(DEFAULT_FFB_RATE_HZ);
+        if let Some(cf_name) = constant_force.device_name() {
+            eprintln!(
+                "Constant-force FFB wheel detected: {cf_name} ({} Hz)",
+                constant_force.rate_hz()
+            );
         }
         match Gilrs::new() {
             Ok(gilrs) => {
@@ -1189,6 +1202,7 @@ impl InputManager {
                     pad_steer_state: 0.0,
                     hshifter: HShifterGateTracker::default(),
                     window_focused: true,
+                    constant_force,
                     ff_state: None,
                     last_ff_update: now,
                     sim_rig: SimRigConfig::default(),
@@ -1214,6 +1228,7 @@ impl InputManager {
                     pad_steer_state: 0.0,
                     hshifter: HShifterGateTracker::default(),
                     window_focused: true,
+                    constant_force,
                     ff_state: None,
                     last_ff_update: now,
                     sim_rig: SimRigConfig::default(),
@@ -1380,15 +1395,46 @@ impl InputManager {
     /// Immediately silences active force-feedback motors without destroying persistent effect handles
     /// (called on pause, menu open, replay switch, focus loss, minimized resize, and full restart).
     pub fn stop_ffb(&mut self) {
+        self.constant_force.stop();
         if let Some(st) = self.ff_state.as_mut() {
             st.stop_motors();
         }
     }
 
-    /// Drives connected force-feedback / rumble HID hardware from NGP 7.5 shaped steering FFB
-    /// output (`-1.0..=1.0`) and rigid-body impact impulses (N·s) using persistent Strong+Weak
-    /// `Repeat::Infinitely` effects updated via `set_gain`/`play`/`stop`.
-    pub fn update_ffb(&mut self, ffb_output: f32, impact_impulse_ns: f32) {
+    /// Returns `true` when a native signed constant-force steering wheel is active (`RR-3`).
+    #[cfg(test)]
+    #[must_use]
+    pub fn has_constant_force_wheel(&self) -> bool {
+        self.constant_force.is_connected()
+    }
+
+    /// Returns the most recently commanded signed constant-force magnitude (`-10_000..=+10_000`).
+    #[cfg(test)]
+    #[must_use]
+    pub fn constant_force_magnitude(&self) -> i32 {
+        self.constant_force.last_commanded_magnitude()
+    }
+
+    /// Drives connected directional constant-force steering wheels at high cadence from NGP 7.5
+    /// shaped signed torque (`ffb_di_magnitude` in `-10_000..=+10_000`, `RBR!0x004c8c60`, `RR-3`),
+    /// falling back cleanly to persistent `gilrs` Strong+Weak vibration motors for gamepads when
+    /// no constant-force steering wheel is attached.
+    pub fn update_ffb(&mut self, ffb_output: f32, ffb_di_magnitude: i32, impact_impulse_ns: f32) {
+        // 1. Directional signed constant-force wheel path: zero 35 ms throttling, full sign fidelity.
+        let di_mag = if ffb_di_magnitude != 0 {
+            ffb_di_magnitude
+        } else {
+            compute_constant_force_magnitude(ffb_output)
+        };
+        self.constant_force.set_target_magnitude(di_mag);
+        if self.constant_force.is_connected() {
+            if let Some(st) = self.ff_state.as_mut() {
+                st.stop_motors();
+            }
+            return;
+        }
+
+        // 2. Gamepad unsigned rumble fallback (rate-limited to avoid HID vibration queue stalls).
         if self.last_ff_update.elapsed().as_millis() < 35 {
             return;
         }

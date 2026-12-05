@@ -15,9 +15,9 @@ use wgpu::util::DeviceExt;
 use crate::car_loader::TyreKind;
 use crate::renderer::upload_texture;
 use crate::scene::{
-    DETACHABLE_PANEL_SLOT_BASE, GpuVertex, INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT,
-    INTERIOR_WIPER_RIGHT_SLOT, MAX_MODEL_SLOTS, RenderLayer, STEERING_WHEEL_SLOT, SceneData,
-    WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+    BRAKEDISC_SLOT_BASE, DETACHABLE_PANEL_SLOT_BASE, GpuVertex, INTERIOR_STEERING_WHEEL_SLOT,
+    INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, MAX_MODEL_SLOTS, RenderLayer,
+    STEERING_WHEEL_SLOT, SceneData, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
 
 const TURNTABLE_SHADOW_SIZE: u32 = 512;
@@ -184,6 +184,8 @@ struct TurntableGpuCar {
     half_width: f32,
     half_length: f32,
     wheel_pivots: [Vec3; 4],
+    brakedisc_pivots: [Vec3; 4],
+    wheels_centered: bool,
     steering_node: Option<Mat4>,
     wiper_left_node: Option<Mat4>,
     wiper_right_node: Option<Mat4>,
@@ -850,16 +852,23 @@ impl CarTurntableRenderer {
         for d in &scene.draws {
             let in_car_local = d.transform_slot <= 5
                 || (d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
-                    && d.transform_slot < DETACHABLE_PANEL_SLOT_BASE + 7);
+                    && d.transform_slot < DETACHABLE_PANEL_SLOT_BASE + 7)
+                || (d.transform_slot >= BRAKEDISC_SLOT_BASE
+                    && d.transform_slot < BRAKEDISC_SLOT_BASE + 4);
             if !in_car_local {
                 continue;
             }
+            let wheel_offset = if scene.car_wheels_centered && (2..=5).contains(&d.transform_slot) {
+                scene.car_wheel_pivots[(d.transform_slot - 2) as usize]
+            } else {
+                Vec3::ZERO
+            };
             let start = d.first_index as usize;
             let end = start.saturating_add(d.index_count as usize).min(scene.indices.len());
             for &idx in &scene.indices[start..end] {
                 let vi = (idx as usize).saturating_add(d.vertex_offset as usize);
                 if let Some(v) = scene.vertices.get(vi) {
-                    let p = Vec3::from(v.position);
+                    let p = Vec3::from(v.position) + wheel_offset;
                     if p.is_finite() {
                         bmin = bmin.min(p);
                         bmax = bmax.max(p);
@@ -998,6 +1007,8 @@ impl CarTurntableRenderer {
             half_width,
             half_length,
             wheel_pivots: scene.car_wheel_pivots,
+            brakedisc_pivots: scene.car_brakedisc_pivots,
+            wheels_centered: scene.car_wheels_centered,
             steering_node: scene.car_steering_node_matrix,
             wiper_left_node: scene.car_wiper_left_node.map(|(m, _)| m),
             wiper_right_node: scene.car_wiper_right_node.map(|(m, _)| m),
@@ -1202,11 +1213,17 @@ impl CarTurntableRenderer {
                 1 => pose.front_camber_rad,
                 _ => 0.0,
             };
-            let local_wheel = Mat4::from_translation(pivot)
-                * Mat4::from_rotation_y(-steer_i)
-                * Mat4::from_rotation_z(camber_z)
-                * Mat4::from_translation(-pivot);
+            let wheel_rot = Mat4::from_rotation_y(-steer_i) * Mat4::from_rotation_z(camber_z);
+            let local_wheel = if car.wheels_centered {
+                Mat4::from_translation(pivot) * wheel_rot
+            } else {
+                Mat4::from_translation(pivot) * wheel_rot * Mat4::from_translation(-pivot)
+            };
             models[2 + i] = car_rot * base_center * local_wheel;
+            let bd_pivot = car.brakedisc_pivots[i];
+            let local_bd =
+                Mat4::from_translation(bd_pivot) * wheel_rot * Mat4::from_translation(-bd_pivot);
+            models[BRAKEDISC_SLOT_BASE as usize + i] = car_rot * base_center * local_bd;
         }
         for m in &mut models[6..=10] {
             *m = Mat4::ZERO;
@@ -1615,6 +1632,7 @@ fn build_studio_plinth_mesh() -> (Vec<GpuVertex>, Vec<u32>) {
         uv1: [0.5, 0.5],
         uv2: [0.5, 0.5],
         uv3: [0.5, 0.5],
+        weights: [0.0, 0.0],
     };
 
     let mut verts = Vec::with_capacity((1 + SEGMENTS * 2) as usize);

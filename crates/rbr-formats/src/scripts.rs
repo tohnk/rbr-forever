@@ -69,6 +69,45 @@ impl ScriptsIndex {
                 }
             }
         }
+        // Loose `game_root/Scripts/` overrides take precedence over `Scripts.rbz`, matching
+        // `RBR!0x0043cdd0` file search order while respecting the same byte budget.
+        let loose_root = game_root.join("Scripts");
+        if loose_root.is_dir() && total_bytes < MAX_SCRIPTS_TOTAL_BYTES {
+            let mut dirs = vec![loose_root.clone()];
+            while let Some(dir) = dirs.pop() {
+                if total_bytes >= MAX_SCRIPTS_TOTAL_BYTES {
+                    break;
+                }
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                        continue;
+                    }
+                    let Ok(rel) = path.strip_prefix(game_root) else {
+                        continue;
+                    };
+                    let key = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                    if !key.ends_with(".lua") {
+                        continue;
+                    }
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    let remaining_budget = (MAX_SCRIPTS_TOTAL_BYTES - total_bytes) as u64;
+                    if meta.len() > MAX_SCRIPT_BYTES.min(remaining_budget) {
+                        continue;
+                    }
+                    if let Ok(buf) = fs::read(&path) {
+                        total_bytes = total_bytes.saturating_add(buf.len());
+                        entries.insert(key, crate::reader::decode_latin1(&buf));
+                    }
+                }
+            }
+        }
         Self { entries }
     }
 
@@ -135,15 +174,19 @@ pub fn infer_stage_script_region(stage_stem_or_tex: &str) -> &'static str {
     if low.contains("ramada") || low.contains("us_") || low.contains("usa") {
         return "ramada";
     }
-    // Classic vanilla RBR track ID bands (Maps/track-XX_*)
+    // Classic vanilla RBR track ID bands (`Maps/Tracks.ini` -> `Maps/ps_*`):
+    // 10..=19 Finland (`ps_arctic`), 20..=29 Britain (`ps_british`),
+    // 30..=39 Australia (`PS_Australia`), 40..=49 France (`ps_montblanc`),
+    // 50..=59 Japan (`ps_japan`), 60..=69 USA (`ps_usa`), 70..=79 Rally School (`ps_british`).
     if let Some(id) = extract_track_id(&low) {
         return match id {
-            10..=19 => "pirelli",   // England / Rally School / Harwood / Chirdonhead
-            20..=29 => "hokkaido",  // Japan
-            30..=39 => "arctic",    // Finland
-            40..=49 => "ramada",    // USA
-            50..=59 => "montblanc", // France
-            60..=79 => "canberra",  // Australia
+            10..=19 => "arctic",    // Finland (Kaihuavaara / Mustaselka / Sikakama / Autiovaara)
+            20..=29 => "pirelli",   // Britain (Harwood / Falstone / Chirdonhead / Shepherds)
+            30..=39 => "canberra",  // Australia (NewBobs / Greenhills / Mineshaft / East-West)
+            40..=49 => "montblanc", // France (Cote d'Arbroz / Joux Verte / Bisanne / Joux Plane)
+            50..=59 => "hokkaido",  // Japan (Noiker / Sipirkakim / Pirka Menoko / Tanner)
+            60..=69 => "ramada",    // USA (Fraizer Wells / Prospect Ridge / Diamond Creek / Hualapai)
+            70..=79 => "pirelli",   // Rally School (Britain)
             _ => "pirelli",
         };
     }

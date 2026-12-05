@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use glam::Vec3;
 use rbr_formats::btb::{BtbStage, is_btb_stage_dir};
-use rbr_formats::dls::{DlsFile, DlsStageMarkers};
+use rbr_formats::dls::{DlsFile, DlsSphere, DlsStageMarkers};
 use rbr_formats::fidelity::FidelityMode;
 use rbr_formats::pacenote::{PaceNoteCatalog, StagePaceNoteOverrides};
 use rbr_physics::{CarInputs, VehicleState};
@@ -15,8 +15,11 @@ use crate::driveline::{DrivelineProjection, DrivelineTrack};
 use crate::pacenotes::{HudPaceNote, PaceNoteScheduler};
 use crate::practice::{PracticeSector, StageSessionSnapshot};
 
-/// Penalty seconds for rolling past the start threshold during countdown.
+/// Penalty seconds for rolling past the start threshold during countdown (non-Championship modes).
 pub const FALSE_START_PENALTY_S: f32 = 10.0;
+/// Retail Championship progressive false-start penalty table (`RBR!0x005d0810`: 1st `10 s`, 2nd `15 s`,
+/// 3rd `30 s`, 4th `600 s` + exclusion `CSigEndRace` retired at `RBR!0x0057954b`).
+pub const RALLY_FALSE_START_PENALTIES_S: [f32; 4] = [10.0, 15.0, 30.0, 600.0];
 /// Retail `RBR!0x00576710` (`CSigOutsideAssistance`) penalty for Damage Off/Safe (`0`/`1`) or
 /// Championship Novice (`season_tier == 1`).
 pub const OUTSIDE_ASSISTANCE_PENALTY_SAFE_S: f32 = 10.0;
@@ -37,6 +40,10 @@ pub const OUTSIDE_ASSISTANCE_CHARGE_DELAY_S: f32 = 1.0;
 /// Retail `CHUD+0x270` active outside-assistance window ceiling (`4.5 s`, `0x0073b9b0`,
 /// `RBR!0x00576710`).
 const OUTSIDE_ASSISTANCE_WINDOW_S: f32 = 4.5;
+/// Retail Call-for-Help minimum elapsed race time gate (`2.0 s`, `0x0072ad94`, `RBR!0x0056a620`).
+pub const CALL_FOR_HELP_MIN_RACE_TIME_S: f32 = 2.0;
+/// Retail Call-for-Help pause-menu cooldown window (`8.5 s`, `0x00746890`, `RBR!0x00573920`).
+pub const CALL_FOR_HELP_COOLDOWN_S: f32 = 8.5;
 /// Retail `CHUD+0x270` inactive outside-assistance sentinel (`9999.9 s`, `0x00746a7c`,
 /// `RBR!0x005772e0`).
 pub(crate) const OUTSIDE_ASSISTANCE_INACTIVE_AGE_S: f32 = 9999.9;
@@ -45,8 +52,13 @@ pub(crate) const OUTSIDE_ASSISTANCE_INACTIVE_AGE_S: f32 = 9999.9;
 pub const CALL_FOR_HELP_MAX_SPEED_MPS: f32 = 1.5;
 /// Penalty seconds per tyre replaced during a mid-stage roadside spare wheel change.
 pub const SPARE_TYRE_CHANGE_PENALTY_S: f32 = 90.0;
-/// Default rally start countdown duration (seconds; emits `3`, `2`, `1`, `GO!`).
-pub const DEFAULT_COUNTDOWN_S: f32 = 3.2;
+/// Retail rally start countdown duration (`7.0 s`, `0x00738398`: `3-2-1-GO` at `3/2/1/0`,
+/// motion false-start window `< 4.0 s` at `0x0072d150`).
+pub const DEFAULT_COUNTDOWN_S: f32 = 7.0;
+/// Retail post-finish StopControl marshal wait ceiling (`20.0 s`, `RBR!0x00573530`).
+pub const STOP_CONTROL_WAIT_S: f32 = 20.0;
+/// Retail rescue helicopter retirement countdown (`24.0 s`, `0x00730808`, `RBR!0x0049c170`).
+pub const RESCUE_HELICOPTER_RETIRE_DELAY_S: f32 = 24.0;
 
 /// Retail outside-assistance (`CSigOutsideAssistance`, `RBR!0x00576710`) penalty tier rule
 /// shared by manual Call-for-Help (`RBR!0x004e91f0`) and non-retirement spectator recovery
@@ -93,6 +105,40 @@ impl OutsideAssistanceRule {
             },
         }
     }
+
+    /// Retail assistance gate (`RBR!0x005665f0` / `0x00566640`): returns `false` in Championship
+    /// Champion tier (`SeasonTier(3)` == retail `rally_level >= 2`), where spectator incidents
+    /// summon the rescue helicopter and retire the car instead of resetting onto the road.
+    #[must_use]
+    pub const fn allows_spectator_recovery(self) -> bool {
+        !matches!(self, Self::SeasonTier(tier) if tier >= 3)
+    }
+}
+
+/// Reason a manual Call-for-Help request was rejected (`RBR!0x0056a620`, `0x00573920`, `0x004e7730`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallForHelpRejectReason {
+    NotRunning,
+    RetireArmed,
+    TooEarly,
+    CooldownActive,
+    MovingTooFast,
+}
+
+/// Outcome of a spectator-zone incident (`RBR!0x004e8fa0` vs Champion-tier `0x00579e29` / `0x0049c170`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpectatorIncidentOutcome {
+    /// Non-Champion recovery: reset car to nearest driveline point and arm outside-assistance penalty.
+    ResetToRoad {
+        pos_phys: Vec3,
+        fwd_phys: Vec3,
+        event: StageEvent,
+    },
+    /// Championship Champion tier (`SeasonTier(3)`): assistance gate shut, rescue helicopter summoned
+    /// (`24.0 s` countdown -> `StageRetireReason::SpectatorIncident`).
+    RescueHelicopterArmed {
+        event: StageEvent,
+    },
 }
 
 /// Retail `RBR!0x00579df0` (`CHUD::Tick`) maximum stage time limit before auto-retirement (`0x00746828`).
@@ -105,12 +151,16 @@ pub const TERMINAL_DAMAGE_RETIRE_DELAY_S: f32 = 5.0;
 /// Authentic retail stage auto-retirement trigger (`RBR!0x00579df0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageRetireReason {
-    /// Elapsed stage time reached `1800.0 s` (`RBR!0x0057a3b9..0x0057a431`).
+    /// Elapsed stage time (including penalties) reached `1800.0 s` (`RBR!0x0057a3b9..0x0057a431`).
     TimeLimitExceeded,
     /// `MSG_RETIRE_OFFSTAGE` `1.0 s` countdown expired (`RBR!0x00573950 -> 0x00579e7e`).
     OffStage,
     /// `5.0 s` terminal engine/hydrolock damage retirement timer expired (`RBR!0x0057a49c`).
     TerminalDamage,
+    /// Championship 4th jump-start exclusion (`RBR!0x0057954b` -> `CSigEndRace` retired).
+    FalseStartExclusion,
+    /// Championship Champion-tier spectator incident rescue helicopter retirement (`24.0 s`, `RBR!0x0049c170`).
+    SpectatorIncident,
 }
 
 impl StageRetireReason {
@@ -120,6 +170,8 @@ impl StageRetireReason {
             Self::TimeLimitExceeded => "RETIRED — TIME LIMIT (30:00)",
             Self::OffStage => "RETIRED — OFF STAGE",
             Self::TerminalDamage => "RETIRED — TERMINAL DAMAGE",
+            Self::FalseStartExclusion => "RETIRED — 4TH FALSE START EXCLUSION",
+            Self::SpectatorIncident => "RETIRED — SPECTATOR INCIDENT",
         }
     }
 }
@@ -160,6 +212,13 @@ impl StageResult {
 pub enum StagePhase {
     Countdown { remaining_s: f32 },
     Running,
+    /// Post-finish marshal StopControl wait (`RBR!0x00573530` `20.0 s` + `0x00478b50` stop sphere):
+    /// stage clock is frozen at `result.total_time_s` until the car stops (`<= 1 km/h`) inside
+    /// `stop_control_sphere` or the `20.0 s` timer expires.
+    StopControl {
+        remaining_s: f32,
+        result: StageResult,
+    },
     Finished(StageResult),
 }
 
@@ -301,6 +360,11 @@ pub enum StageEvent {
     ChassisImpact {
         intensity: f32,
     },
+    /// Suspension bump-stop bottom-out thump (`[CAR::SUSPENSION]` `Sus1..4`,
+    /// `RBR!0x004ae2fe`: normalized strut compression ratio `> 0.80`).
+    SuspensionHit {
+        intensity: f32,
+    },
 }
 
 /// Complete live stage gameplay state for a single rally run.
@@ -353,13 +417,19 @@ pub struct StageSession {
     bov_cooldown_s: f32,
     backfire_cooldown_s: f32,
     impact_cooldown_s: f32,
+    suspension_hit_cooldown_s: f32,
     impact_speech_cooldown_s: f32,
     /// Per-stage once-only damage callout bitmask (`CCarDamageSpeech+0x50`, `RBR!0x004ab976`).
     spoken_damage_mask: u16,
     wrong_way_timer_s: f32,
     wrong_way_cooldown_s: f32,
+    /// Immediate retail `CHUD+0x150` wrong-way indicator (`RBR!0x0057969d..0x00579775`, `RG-14`):
+    /// `speed > 3.0 m/s && dot(vel, tangent) < 0.0 && dot(car_rear, tangent) > 0.0`.
+    pub wrong_way_active: bool,
     /// Active `MSG_RETIRE_OFFSTAGE` countdown remaining in seconds (`RBR!0x00579e7e`).
     offstage_retire_countdown_s: Option<f32>,
+    /// Active Champion-tier rescue helicopter retirement countdown (`24.0 s`, `RBR!0x0049c170`).
+    rescue_heli_retire_countdown_s: Option<f32>,
     /// Accumulated seconds spent with terminal engine/hydrolock failure (`RBR!0x0057a49c`).
     terminal_damage_timer_s: f32,
     /// Retail `CHUD+0x270` outside-assistance timer (`0.0` on signal, `9999.9` inactive;
@@ -368,6 +438,17 @@ pub struct StageSession {
     /// One-shot charge latch for `STAGE-B-S4-1` (`true` while idle or already charged; cleared to
     /// `false` when a new CFH/spectator recovery signal arms `outside_assistance_age_s = 0.0`).
     outside_assistance_charged: bool,
+    /// True during Championship rally runs so progressive false-start penalties `[10, 15, 30, 600]`
+    /// and 4th false-start exclusion apply (`RBR!0x005d0810`, `0x0057954b`).
+    pub is_championship_rally: bool,
+    /// Prior jump-start count carried into this Championship stage (`0..=3`, `RBR!0x005d07a0`).
+    pub rally_false_starts_prior: u32,
+    /// Authored `.dls` Section-8 marshal StopControl sphere (`RBR!0x0047a419` / `0x00478b50`).
+    pub stop_control_sphere: Option<DlsSphere>,
+    /// When `true` and `stop_control_sphere.is_some()`, crossing `finish_m` enters
+    /// [`StagePhase::StopControl`] (`20.0 s` wait or stop in sphere, `RBR!0x00573530`); disabled
+    /// automatically for Rally School (`RBR!0x00565e80`).
+    pub stop_control_enabled: bool,
     skip_countdown: bool,
 }
 
@@ -388,7 +469,7 @@ impl StageSession {
             skip_countdown,
             None,
             None,
-            2.5,
+            crate::pacenotes::DEFAULT_CALLOUT_LEAD_S,
         )
     }
 
@@ -443,15 +524,16 @@ impl StageSession {
             .ok()
             .and_then(|b| DlsFile::parse(&b).ok());
 
-        let (markers, callout_notes) = if let Some(dls) = &dls_opt {
+        let (markers, callout_notes, stop_control_sphere) = if let Some(dls) = &dls_opt {
             let m = dls
                 .stage_markers()
                 .unwrap_or_else(|| synth_markers(&driveline, initial_proj.distance_m));
-            (m, dls.callout_notes())
+            (m, dls.callout_notes_for_runtime(), dls.stop_control_sphere)
         } else {
             (
                 synth_markers(&driveline, initial_proj.distance_m),
                 Vec::new(),
+                None,
             )
         };
 
@@ -459,7 +541,7 @@ impl StageSession {
         let mut pacenotes = PaceNoteScheduler::new(callout_notes, catalog);
         pacenotes.set_callout_lead_s(callout_lead_s);
 
-        Self::from_parts(
+        let mut sess = Self::from_parts(
             stage_name,
             stage_index,
             driveline,
@@ -467,7 +549,9 @@ impl StageSession {
             pacenotes,
             start_pos_phys,
             skip_countdown,
-        )
+        );
+        sess.stop_control_sphere = stop_control_sphere;
+        sess
     }
 
     /// Constructs a `StageSession` directly from parsed components (also convenient for unit tests).
@@ -497,10 +581,10 @@ impl StageSession {
                     remaining_s: DEFAULT_COUNTDOWN_S,
                 },
                 Some(StageBanner {
-                    title: "3".to_string(),
-                    subtitle: "GET READY".to_string(),
+                    title: "READY".to_string(),
+                    subtitle: "HOLD BRAKE / HANDBRAKE".to_string(),
                     kind: BannerKind::Countdown,
-                    remaining_s: 1.0,
+                    remaining_s: 1.5,
                 }),
             )
         };
@@ -542,14 +626,21 @@ impl StageSession {
             bov_cooldown_s: 0.0,
             backfire_cooldown_s: 0.0,
             impact_cooldown_s: 0.0,
+            suspension_hit_cooldown_s: 0.0,
             impact_speech_cooldown_s: 0.0,
             spoken_damage_mask: 0,
             wrong_way_timer_s: 0.0,
             wrong_way_cooldown_s: 0.0,
+            wrong_way_active: false,
             offstage_retire_countdown_s: None,
+            rescue_heli_retire_countdown_s: None,
             terminal_damage_timer_s: 0.0,
             outside_assistance_age_s: OUTSIDE_ASSISTANCE_INACTIVE_AGE_S,
             outside_assistance_charged: true,
+            is_championship_rally: false,
+            rally_false_starts_prior: 0,
+            stop_control_sphere: None,
+            stop_control_enabled: false,
             skip_countdown,
         }
     }
@@ -586,13 +677,16 @@ impl StageSession {
         self.bov_cooldown_s = 0.0;
         self.backfire_cooldown_s = 0.0;
         self.impact_cooldown_s = 0.0;
+        self.suspension_hit_cooldown_s = 0.0;
         self.impact_speech_cooldown_s = 0.0;
         self.spoken_damage_mask = 0;
         self.wrong_way_timer_s = 0.0;
         self.wrong_way_cooldown_s = 0.0;
+        self.wrong_way_active = false;
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
         self.offstage_retire_countdown_s = None;
+        self.rescue_heli_retire_countdown_s = None;
         self.terminal_damage_timer_s = 0.0;
         self.stage_b_active_during_run = matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
         self.practice_tainted = false;
@@ -607,10 +701,10 @@ impl StageSession {
                 remaining_s: DEFAULT_COUNTDOWN_S,
             };
             self.banner = Some(StageBanner {
-                title: "3".to_string(),
-                subtitle: "GET READY".to_string(),
+                title: "READY".to_string(),
+                subtitle: "HOLD BRAKE / HANDBRAKE".to_string(),
                 kind: BannerKind::Countdown,
-                remaining_s: 1.0,
+                remaining_s: 1.5,
             });
         }
     }
@@ -672,6 +766,32 @@ impl StageSession {
         self.assistance_rule = rule;
     }
 
+    /// Configures Championship progressive false-start tracking (`RBR!0x005d0810`: `[10, 15, 30, 600]`,
+    /// 4th excludes). Preserved across [`Self::reset`].
+    pub fn set_championship_false_starts(&mut self, is_championship: bool, prior_false_starts: u32) {
+        self.is_championship_rally = is_championship;
+        self.rally_false_starts_prior = prior_false_starts;
+    }
+
+    /// Enables or disables the post-finish retail StopControl marshal wait (`RBR!0x00573530`
+    /// `20.0 s` + `0x00478b50` stop sphere). Preserved across [`Self::reset`].
+    pub fn set_stop_control_enabled(&mut self, enabled: bool) {
+        self.stop_control_enabled = enabled;
+    }
+
+    /// Configures an explicit post-finish StopControl marshal sphere and enables StopControl wait.
+    pub fn set_stop_control_sphere(&mut self, sphere: Option<DlsSphere>, enabled: bool) {
+        self.stop_control_sphere = sphere;
+        self.stop_control_enabled = enabled;
+    }
+
+    /// True while either `MSG_RETIRE_OFFSTAGE` (`1.0 s`) or Champion-tier rescue helicopter
+    /// (`24.0 s`) retirement countdown is armed (`RBR!0x0049bea0`, `0x0056a620`).
+    #[must_use]
+    pub const fn is_retire_armed(&self) -> bool {
+        self.offstage_retire_countdown_s.is_some() || self.rescue_heli_retire_countdown_s.is_some()
+    }
+
     /// Updates the live Stage A/B fidelity mode without eagerly tainting provenance while paused
     /// or mutating an already-finished `StagePhase::Finished(StageResult)`. Preserved across
     /// [`Self::reset`].
@@ -716,11 +836,13 @@ impl StageSession {
             bov_cooldown_s: self.bov_cooldown_s,
             backfire_cooldown_s: self.backfire_cooldown_s,
             impact_cooldown_s: self.impact_cooldown_s,
+            suspension_hit_cooldown_s: self.suspension_hit_cooldown_s,
             impact_speech_cooldown_s: self.impact_speech_cooldown_s,
             spoken_damage_mask: self.spoken_damage_mask,
             wrong_way_timer_s: self.wrong_way_timer_s,
             wrong_way_cooldown_s: self.wrong_way_cooldown_s,
             offstage_retire_countdown_s: self.offstage_retire_countdown_s,
+            rescue_heli_retire_countdown_s: self.rescue_heli_retire_countdown_s,
             terminal_damage_timer_s: self.terminal_damage_timer_s,
             outside_assistance_age_s: self.outside_assistance_age_s,
             outside_assistance_charged: self.outside_assistance_charged,
@@ -760,11 +882,14 @@ impl StageSession {
         self.bov_cooldown_s = snap.bov_cooldown_s;
         self.backfire_cooldown_s = snap.backfire_cooldown_s;
         self.impact_cooldown_s = snap.impact_cooldown_s;
+        self.suspension_hit_cooldown_s = snap.suspension_hit_cooldown_s;
         self.impact_speech_cooldown_s = snap.impact_speech_cooldown_s;
         self.spoken_damage_mask = snap.spoken_damage_mask;
         self.wrong_way_timer_s = snap.wrong_way_timer_s;
         self.wrong_way_cooldown_s = snap.wrong_way_cooldown_s;
+        self.wrong_way_active = false;
         self.offstage_retire_countdown_s = snap.offstage_retire_countdown_s;
+        self.rescue_heli_retire_countdown_s = snap.rescue_heli_retire_countdown_s;
         self.terminal_damage_timer_s = snap.terminal_damage_timer_s;
         self.outside_assistance_age_s = snap.outside_assistance_age_s;
         self.outside_assistance_charged = snap.outside_assistance_charged;
@@ -861,14 +986,17 @@ impl StageSession {
         self.bov_cooldown_s = 0.0;
         self.backfire_cooldown_s = 0.0;
         self.impact_cooldown_s = 0.0;
+        self.suspension_hit_cooldown_s = 0.0;
         self.impact_speech_cooldown_s = 0.0;
         self.spoken_damage_mask = 0;
         self.wrong_way_timer_s = 0.0;
         self.wrong_way_cooldown_s = 0.0;
+        self.wrong_way_active = false;
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
         self.total_steps = 0;
         self.offstage_retire_countdown_s = None;
+        self.rescue_heli_retire_countdown_s = None;
         self.terminal_damage_timer_s = 0.0;
         self.practice_tainted = true;
         self.practice_sector = sector;
@@ -907,39 +1035,57 @@ impl StageSession {
             .then_some(self.outside_assistance_age_s)
     }
 
+    /// Checks all retail Call-for-Help gates (`RBR!0x0056a620`, `0x00573920`, `0x004e7730`):
+    /// - phase must be [`StagePhase::Running`]
+    /// - no off-stage or rescue-helicopter retirement countdown armed
+    /// - elapsed stage time (`total_time_s()`) `>= 2.0 s` (`0x0072ad94`)
+    /// - outside-assistance cooldown timer `>= 8.5 s` (`0x00746890`, preventing pending penalty overwrite)
+    /// - 3D vehicle linear speed `<= 1.5 m/s` (`0x0072dcdc`)
+    ///
+    /// Provenance: rbr_sse_4gb:0x0056a620, rbr_sse_4gb:0x00573920, rbr_sse_4gb:0x004e7730
+    pub fn can_call_for_help(&self, linear_vel_phys: Vec3) -> Result<(), CallForHelpRejectReason> {
+        if !matches!(self.phase, StagePhase::Running) {
+            return Err(CallForHelpRejectReason::NotRunning);
+        }
+        if self.is_retire_armed() {
+            return Err(CallForHelpRejectReason::RetireArmed);
+        }
+        if self.total_time_s() < CALL_FOR_HELP_MIN_RACE_TIME_S {
+            return Err(CallForHelpRejectReason::TooEarly);
+        }
+        if self.outside_assistance_age_s < CALL_FOR_HELP_COOLDOWN_S {
+            return Err(CallForHelpRejectReason::CooldownActive);
+        }
+        let speed_mps = linear_vel_phys.length();
+        if !speed_mps.is_finite() || speed_mps > CALL_FOR_HELP_MAX_SPEED_MPS {
+            return Err(CallForHelpRejectReason::MovingTooFast);
+        }
+        Ok(())
+    }
+
     /// Computes a Call-for-Help recovery respawn pose `(pos_phys, fwd_phys)` on the nearest
     /// driveline centerline point using the session's last observed 3D linear velocity
-    /// (`self.prev_vel_phys`), applying the retail `RBR!0x004e7730` `<= 1.5 m/s` speed gate and
-    /// `RBR!0x00576710` outside-assistance penalty (`10`/`20`/`35 s`).
+    /// (`self.prev_vel_phys`), applying all retail `RBR!0x0056a620` / `0x00573920` / `0x004e7730`
+    /// gates and the `RBR!0x00576710` outside-assistance penalty (`10`/`20`/`35 s`).
     ///
-    /// Returns `None` without mutating session state when not [`StagePhase::Running`] or when 3D
-    /// speed exceeds `1.5 m/s` (including vertical velocity alone).
-    ///
-    /// Provenance: rbr_sse_4gb:0x004e7730, rbr_sse_4gb:0x00576710
+    /// Provenance: rbr_sse_4gb:0x0056a620, rbr_sse_4gb:0x004e7730, rbr_sse_4gb:0x00576710
     pub fn trigger_call_for_help(&mut self) -> Option<(Vec3, Vec3, StageEvent)> {
         self.trigger_call_for_help_at_velocity(self.prev_vel_phys)
     }
 
     /// Same as [`Self::trigger_call_for_help`], checking the supplied live 3D linear velocity
-    /// `linear_vel_phys` against the exact retail `<= 1.5 m/s` gate (`RBR!0x004e7730`) before any
-    /// state mutation.
+    /// `linear_vel_phys` against all retail Call-for-Help gates before any state mutation.
     ///
-    /// Provenance: rbr_sse_4gb:0x004e7730, rbr_sse_4gb:0x00576710
+    /// Provenance: rbr_sse_4gb:0x0056a620, rbr_sse_4gb:0x00573920, rbr_sse_4gb:0x004e7730, rbr_sse_4gb:0x00576710
     pub fn trigger_call_for_help_at_velocity(
         &mut self,
         linear_vel_phys: Vec3,
     ) -> Option<(Vec3, Vec3, StageEvent)> {
-        if !matches!(self.phase, StagePhase::Running) {
-            return None;
-        }
-        let speed_mps = linear_vel_phys.length();
-        if !speed_mps.is_finite() || speed_mps > CALL_FOR_HELP_MAX_SPEED_MPS {
-            return None;
-        }
+        self.can_call_for_help(linear_vel_phys).ok()?;
         let penalty_s = self.assistance_rule.penalty_s();
         // Retail `CHUD::OnOutsideAssistance` (`RBR!0x00573900` -> `0x00576710`): reset `CHUD+0x270`
         // to `0.0` so the penalty posts to `CHUD+0x140` (and UDP wire offset 12) when age crosses
-        // `1.0 s` while running, superseding any earlier uncharged signal.
+        // `1.0 s` while running, and CFH remains locked out for `8.5 s` (`RBR!0x00573920`).
         self.outside_assistance_age_s = 0.0;
         self.outside_assistance_charged = false;
         self.resets_count += 1;
@@ -964,16 +1110,56 @@ impl StageSession {
         Some((pos, fwd, StageEvent::CallForHelpReset { penalty_s }))
     }
 
+    /// Handles a spectator-zone collision (`RBR!0x004e8fa0` / `0x00579e29` / `0x005665f0`):
+    /// - When outside assistance is allowed (`!SeasonTier(3)`), resets the car to the nearest
+    ///   driveline point and arms the active tier outside-assistance penalty (`10`/`20`/`35 s`).
+    /// - In Championship Champion tier (`SeasonTier(3)`), assistance gate `RBR!0x005665f0` returns
+    ///   `0`, summoning the rescue helicopter (`24.0 s` countdown -> `StageRetireReason::SpectatorIncident`)
+    ///   instead of resetting the car onto the road.
+    ///
+    /// Provenance: rbr_sse_4gb:0x004e8fa0, rbr_sse_4gb:0x005665f0, rbr_sse_4gb:0x00579e29, rbr_sse_4gb:0x0049c170
+    pub fn handle_spectator_incident(&mut self) -> Option<SpectatorIncidentOutcome> {
+        if !matches!(self.phase, StagePhase::Running) {
+            return None;
+        }
+        if !self.assistance_rule.allows_spectator_recovery() {
+            if self.arm_rescue_helicopter_retire() {
+                return Some(SpectatorIncidentOutcome::RescueHelicopterArmed {
+                    event: StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli),
+                });
+            }
+            return None;
+        }
+        let (pos_phys, fwd_phys, event) = self.trigger_spectator_recovery_inner()?;
+        Some(SpectatorIncidentOutcome::ResetToRoad {
+            pos_phys,
+            fwd_phys,
+            event,
+        })
+    }
+
     /// Automatic spectator-zone safety recovery (`RBR!0x004e8fa0` -> `0x004e8df0`): returns the
     /// car to the nearest driveline centerline point and arms the active retail `RBR!0x00573900`
     /// -> `0x00576710` outside-assistance penalty (`10`/`20`/`35 s`, posted when age crosses
-    /// `1.0 s` while running). Returns `None` outside [`StagePhase::Running`].
+    /// `1.0 s` while running).
     ///
-    /// Provenance: rbr_sse_4gb:0x004e8fa0, rbr_sse_4gb:0x004e8df0, rbr_sse_4gb:0x00573900, rbr_sse_4gb:0x00576710
+    /// In Championship Champion tier (`OutsideAssistanceRule::SeasonTier(3)`), retail assistance
+    /// gate `RBR!0x005665f0` shuts: this arms the `24.0 s` rescue-helicopter retirement countdown
+    /// and returns `None` instead of resetting to the road.
+    ///
+    /// Provenance: rbr_sse_4gb:0x004e8fa0, rbr_sse_4gb:0x004e8df0, rbr_sse_4gb:0x005665f0, rbr_sse_4gb:0x00576710
     pub fn trigger_spectator_recovery(&mut self) -> Option<(Vec3, Vec3, StageEvent)> {
         if !matches!(self.phase, StagePhase::Running) {
             return None;
         }
+        if !self.assistance_rule.allows_spectator_recovery() {
+            self.arm_rescue_helicopter_retire();
+            return None;
+        }
+        self.trigger_spectator_recovery_inner()
+    }
+
+    fn trigger_spectator_recovery_inner(&mut self) -> Option<(Vec3, Vec3, StageEvent)> {
         let penalty_s = self.assistance_rule.penalty_s();
         self.outside_assistance_age_s = 0.0;
         self.outside_assistance_charged = false;
@@ -1061,6 +1247,7 @@ impl StageSession {
         self.bov_cooldown_s = (self.bov_cooldown_s - dt).max(0.0);
         self.backfire_cooldown_s = (self.backfire_cooldown_s - dt).max(0.0);
         self.impact_cooldown_s = (self.impact_cooldown_s - dt).max(0.0);
+        self.suspension_hit_cooldown_s = (self.suspension_hit_cooldown_s - dt).max(0.0);
         self.impact_speech_cooldown_s = (self.impact_speech_cooldown_s - dt).max(0.0);
         self.wrong_way_cooldown_s = (self.wrong_way_cooldown_s - dt).max(0.0);
 
@@ -1137,7 +1324,62 @@ impl StageSession {
             events.push(StageEvent::ChassisImpact { intensity });
         }
 
+        // Retail `RBR!0x004ae2fe..0x004ae392`: `[CAR::SUSPENSION]` bump-stop hit when any
+        // grounded strut compresses past `0.80` (`0x72f610`) of full travel.
+        if self.suspension_hit_cooldown_s <= 0.0 && self.total_steps > 5 {
+            let max_comp_ratio = vehicle
+                .wheels
+                .iter()
+                .filter(|w| w.grounded && w.compression_ratio.is_finite())
+                .map(|w| w.compression_ratio)
+                .fold(0.0f32, f32::max);
+            if max_comp_ratio > 0.80 {
+                let intensity = ((max_comp_ratio - 0.80) / 0.25).clamp(0.15, 1.0);
+                self.suspension_hit_cooldown_s = 0.18;
+                events.push(StageEvent::SuspensionHit { intensity });
+            }
+        }
+
         // 2. Stage lifecycle state machine.
+        if let StagePhase::StopControl {
+            remaining_s,
+            result,
+        } = &mut self.phase
+        {
+            *remaining_s -= dt;
+            let stopped_in_sphere = self.stop_control_sphere.is_some_and(|sphere| {
+                let speed_kmh = vehicle.linear_vel_phys.length() * 3.6;
+                if !speed_kmh.is_finite() || speed_kmh > 1.0 {
+                    return false;
+                }
+                let center = Vec3::from(sphere.center);
+                let dist_sq = (vehicle.cog_pos_phys - center).length_squared();
+                dist_sq.is_finite() && dist_sq <= sphere.radius * sphere.radius
+            });
+            if stopped_in_sphere || *remaining_s <= 0.0 {
+                let final_result = result.clone();
+                let subtitle = if final_result.penalties_s > 0.0 {
+                    format!(
+                        "{} (INCL +{:.0}s PEN)",
+                        format_stage_time(final_result.total_time_s),
+                        final_result.penalties_s
+                    )
+                } else {
+                    format_stage_time(final_result.total_time_s)
+                };
+                self.banner = Some(StageBanner {
+                    title: "STAGE FINISH!".to_string(),
+                    subtitle,
+                    kind: BannerKind::Finish,
+                    remaining_s: f32::INFINITY,
+                });
+                let total_time_s = final_result.total_time_s;
+                self.phase = StagePhase::Finished(final_result);
+                events.push(StageEvent::StageFinished { total_time_s });
+            }
+            return events;
+        }
+
         let was_running = matches!(self.phase, StagePhase::Running);
         let mut jump_started_this_tick = false;
         if let StagePhase::Countdown { remaining_s } = &mut self.phase {
@@ -1153,8 +1395,8 @@ impl StageSession {
             //   beyond `start_dist_m` so stationary settle jitter does not false-trigger.
             // - Motion trigger (`RBR!0x00579590`): unsigned speed magnitude > 1.0 m/s while
             //   `0.0 < rem < 4.0`.
-            // - Penalty & immediate start (`RBR!0x00579430`): add remaining countdown to
-            //   `race_time_s`, add +10 s penalty, clear countdown, and enter `Running` immediately.
+            // - Penalty & immediate start (`RBR!0x00579430` / `0x005d0810` / `0x0057954b`):
+            //   flat +10 s outside Championship, or `[10, 15, 30, 600]` + 4th-start exclusion in Championship.
             let beam_threshold_m = if self.start_dist_m + 0.35 < self.markers.start_m {
                 self.markers.start_m
             } else {
@@ -1173,34 +1415,55 @@ impl StageSession {
                 && rem > 0.0
                 && (crossed_start_beam || moved_too_fast)
             {
+                let penalty_s = if self.is_championship_rally {
+                    RALLY_FALSE_START_PENALTIES_S
+                        [(self.rally_false_starts_prior as usize).min(3)]
+                } else {
+                    FALSE_START_PENALTY_S
+                };
+                let new_rally_fs_count = if self.is_championship_rally {
+                    self.rally_false_starts_prior.saturating_add(1)
+                } else {
+                    0
+                };
                 self.false_start = true;
                 self.race_time_s += rem;
-                self.penalties_s += FALSE_START_PENALTY_S;
+                self.penalties_s += penalty_s;
                 self.phase = StagePhase::Running;
-                self.banner = Some(StageBanner {
-                    title: "JUMP START!".to_string(),
-                    subtitle: format!("+{FALSE_START_PENALTY_S:.0}S PENALTY"),
-                    kind: BannerKind::Warning,
-                    remaining_s: 3.0,
-                });
-                events.push(StageEvent::FalseStart {
-                    penalty_s: FALSE_START_PENALTY_S,
-                });
-                jump_started_this_tick = true;
-            } else if rem > 0.0 {
-                let count_digit = rem.ceil().clamp(1.0, 3.0) as u8;
-                if self.last_beep_sent != Some(count_digit) {
-                    self.last_beep_sent = Some(count_digit);
-                    events.push(StageEvent::CountdownBeep(count_digit));
+                events.push(StageEvent::FalseStart { penalty_s });
+                if self.is_championship_rally && new_rally_fs_count >= 4 {
+                    if let Some(ev) = self.retire_now(StageRetireReason::FalseStartExclusion) {
+                        events.push(ev);
+                    }
+                } else {
                     self.banner = Some(StageBanner {
-                        title: count_digit.to_string(),
-                        subtitle: "HOLD BRAKE / HANDBRAKE".to_string(),
-                        kind: BannerKind::Countdown,
-                        remaining_s: 0.95,
+                        title: "JUMP START!".to_string(),
+                        subtitle: format!("+{penalty_s:.0}S PENALTY"),
+                        kind: BannerKind::Warning,
+                        remaining_s: 3.0,
                     });
+                    jump_started_this_tick = true;
+                }
+            } else if rem > 0.0 {
+                // Retail `CSoundFX` (`0x00578c30`): fire countdown numbers `3`, `2`, `1` once `rem <= 3.0`.
+                if rem <= 3.0 {
+                    let count_digit = rem.ceil().clamp(1.0, 3.0) as u8;
+                    if self.last_beep_sent != Some(count_digit) {
+                        self.last_beep_sent = Some(count_digit);
+                        events.push(StageEvent::CountdownBeep(count_digit));
+                        self.banner = Some(StageBanner {
+                            title: count_digit.to_string(),
+                            subtitle: "HOLD BRAKE / HANDBRAKE".to_string(),
+                            kind: BannerKind::Countdown,
+                            remaining_s: 0.95,
+                        });
+                    }
                 }
             } else {
+                // Retail `RBR!0x00573dd7..0x00573ec3`: crossing GO enters Running AND ticks the
+                // race clock by `dt` on the GO crossing frame itself!
                 self.phase = StagePhase::Running;
+                self.race_time_s += dt;
                 self.last_beep_sent = Some(0);
                 events.push(StageEvent::CountdownBeep(0));
                 self.banner = Some(StageBanner {
@@ -1218,12 +1481,12 @@ impl StageSession {
             }
             if was_running {
                 self.race_time_s += dt;
-                // Stage A (`AuthenticNgp75`): exact retail `RBR!0x00576710` (`addss` + `subss`),
-                // including retail's rare consecutive-frame double charge when `f32(1.0 + dt) - dt`
-                // rounds to `0.99999994` on NGP 11/12/12/13-step frame batches.
-                // Stage B (`StageBEnhanced`, `STAGE-B-S4-1`): eliminates back-subtraction entirely
-                // via one-shot charge latch + pre-add monotonic check (`<= 1` charge per trigger).
-                if self.outside_assistance_age_s < OUTSIDE_ASSISTANCE_WINDOW_S {
+                // Retail `CHUD+0x270` (`RBR!0x00576710` + `0x00573920`): advance timer across the
+                // full `8.5 s` Call-for-Help cooldown window while posting the outside-assistance
+                // penalty on the `1.0 s` crossing inside `[1.0, 4.5)`!
+                // Stage A (`AuthenticNgp75`): exact retail `addss` + `subss` crossing test.
+                // Stage B (`StageBEnhanced`, `STAGE-B-S4-1`): one-shot latch prevents double charge.
+                if self.outside_assistance_age_s < CALL_FOR_HELP_COOLDOWN_S {
                     let old_age = self.outside_assistance_age_s;
                     let new_age = old_age + dt;
                     self.outside_assistance_age_s = new_age;
@@ -1286,8 +1549,17 @@ impl StageSession {
                 });
             }
 
-            // Update co-driver pacenotes along the driveline.
-            for trig in self.pacenotes.update(dist, vehicle.forward_speed_mps, dt) {
+            // Update co-driver pacenotes along the driveline using retail driveline tangent
+            // velocity (`RBR!0x00476450` `E12_Sampler::Dot150`, falling back to `forward_speed_mps`
+            // only when synthetic tests populate `forward_speed_mps` without `linear_vel_phys`).
+            let tangent_speed_mps = if vehicle.linear_vel_phys.length_squared() > 1e-6 {
+                vehicle
+                    .linear_vel_phys
+                    .dot(self.projection.forward_tangent)
+            } else {
+                vehicle.forward_speed_mps
+            };
+            for trig in self.pacenotes.update(dist, tangent_speed_mps, dt) {
                 events.push(StageEvent::PaceNoteAudio {
                     label: trig.hud_note.label,
                     clips: trig.voice_clips,
@@ -1346,6 +1618,18 @@ impl StageSession {
                     .iter()
                     .any(|&d| d.is_finite() && d >= 0.85);
                 maybe_emit_damage(DamageSpeechKind::SteeringBroke, steer_broken);
+                // Retail `CCarDamageSpeech` (`RBR!0x007c37e0[1]`): flat battery / exhausted starter
+                // (`batterys_flat.ogg`, `starter_health <= 0.05`).
+                let battery_flat = vehicle.damage.starter_health.is_finite()
+                    && vehicle.damage.starter_health <= 0.05;
+                maybe_emit_damage(DamageSpeechKind::BatteryFlat, battery_flat);
+                // Retail `CCarDamageSpeech` (`RBR!0x007c37e0[7]`): thermal engine seizure / fire
+                // (`weve_got_fire.ogg`, dead engine with extreme engine/coolant overheat).
+                let engine_fire = !vehicle.damage.is_engine_alive()
+                    && ((vehicle.engine_temp_k.is_finite() && vehicle.engine_temp_k >= 393.15)
+                        || (vehicle.engine_coolant_temp_k.is_finite()
+                            && vehicle.engine_coolant_temp_k > 393.15));
+                maybe_emit_damage(DamageSpeechKind::EngineFire, engine_fire);
 
                 // Heavy impact vocal reaction (`CCollisionSnd` `0x004b29d7`: impulse >= 8000 N·s).
                 if vehicle.last_impact_impulse_ns.is_finite()
@@ -1359,19 +1643,19 @@ impl StageSession {
                     events.push(StageEvent::ImpactReaction { intensity });
                 }
 
-                // Wrong-way detection: car physics forward is `orientation_phys * Vec3::NEG_Y`
-                // (`vehicle.rs:480`). Require sustained > 2.0 s opposite driveline above 2.5 m/s.
+                // Retail wrong-way detection (`RBR!0x0057969d..0x00579775`, `RG-14`):
+                // car physics forward is `orientation_phys * Vec3::NEG_Y`, so rear is `+Y`
+                // (`dot(car_rear, dir) > 0.0` <=> `dot(car_fwd, dir) < 0.0`).
+                // Immediate HUD indicator (`CHUD+0x150`) triggers at `speed > 3.0 m/s`;
+                // audio callout retains cooldown debounce (`>= 2.0 s` sustained / `8.0 s` cooldown).
                 let car_fwd_phys = (vehicle.orientation_phys * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
+                let car_rear_phys = -car_fwd_phys;
                 let speed_mps = vehicle.linear_vel_phys.length();
-                let vel_dir = if speed_mps > 0.5 {
-                    vehicle.linear_vel_phys / speed_mps
-                } else {
-                    car_fwd_phys
-                };
-                if speed_mps > 2.5
-                    && car_fwd_phys.dot(self.projection.forward_tangent) < -0.5
-                    && vel_dir.dot(self.projection.forward_tangent) < -0.5
-                {
+                let is_wrong_way = speed_mps > 3.0
+                    && vehicle.linear_vel_phys.dot(self.projection.forward_tangent) < 0.0
+                    && car_rear_phys.dot(self.projection.forward_tangent) > 0.0;
+                self.wrong_way_active = is_wrong_way;
+                if is_wrong_way {
                     self.wrong_way_timer_s += dt;
                     if self.wrong_way_timer_s >= 2.0 && self.wrong_way_cooldown_s <= 0.0 {
                         self.wrong_way_timer_s = 0.0;
@@ -1383,14 +1667,32 @@ impl StageSession {
                 }
             }
 
+            // Wire `.col` bit-15 `respawn_on_contact` off-stage boundary (`RBR!0x004e4570` / `0x00573950`).
+            if was_running && vehicle.brake_wall_respawn_hit {
+                self.arm_offstage_retire();
+            }
+
             // Check Finish crossing first, then authentic retail auto-retirement triggers (`RBR!0x00579df0`).
-            if dist >= self.markers.finish_m
-                && let Some(ev) = self.finish_now()
-            {
-                events.push(ev);
+            if dist >= self.markers.finish_m {
+                if self.stop_control_enabled && self.stop_control_sphere.is_some() {
+                    self.enter_stop_control();
+                } else if let Some(ev) = self.finish_now() {
+                    events.push(ev);
+                }
             } else if was_running {
-                if self.race_time_s >= STAGE_TIME_LIMIT_S {
+                // Retail `RBR!0x0057a3b9`: compare HUD total clock (`CHUD+0x140`, INCLUDING penalties!)
+                // against `1800.0 s` (`0x00746828`) while rescue helicopter is idle.
+                if self.rescue_heli_retire_countdown_s.is_none()
+                    && self.total_time_s() >= STAGE_TIME_LIMIT_S
+                {
                     if let Some(ev) = self.retire_now(StageRetireReason::TimeLimitExceeded) {
+                        events.push(ev);
+                    }
+                } else if let Some(rem) = &mut self.rescue_heli_retire_countdown_s {
+                    *rem -= dt;
+                    if *rem <= 0.0
+                        && let Some(ev) = self.retire_now(StageRetireReason::SpectatorIncident)
+                    {
                         events.push(ev);
                     }
                 } else if let Some(rem) = &mut self.offstage_retire_countdown_s {
@@ -1432,6 +1734,63 @@ impl StageSession {
         }
     }
 
+    /// Arms the Championship Champion-tier rescue helicopter retirement countdown (`24.0 s`,
+    /// `RBR!0x00579e29` -> `0x0049c170`). Returns `true` on initial arm.
+    pub fn arm_rescue_helicopter_retire(&mut self) -> bool {
+        if matches!(self.phase, StagePhase::Running)
+            && self.rescue_heli_retire_countdown_s.is_none()
+        {
+            self.rescue_heli_retire_countdown_s = Some(RESCUE_HELICOPTER_RETIRE_DELAY_S);
+            self.banner = Some(StageBanner {
+                title: "RESCUE HELICOPTER".to_string(),
+                subtitle: "SPECTATOR INCIDENT — RETIRING...".to_string(),
+                kind: BannerKind::Warning,
+                remaining_s: RESCUE_HELICOPTER_RETIRE_DELAY_S,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Enters post-finish [`StagePhase::StopControl`] (`RBR!0x00573530`: stops clock immediately
+    /// and waits up to `20.0 s` or until `speed_kmh <= 1.0` inside `stop_control_sphere`).
+    fn enter_stop_control(&mut self) {
+        if !matches!(self.phase, StagePhase::Running) {
+            return;
+        }
+        self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
+        self.outside_assistance_charged = true;
+        let result = StageResult {
+            raw_time_s: self.race_time_s,
+            penalties_s: self.penalties_s,
+            total_time_s: self.total_time_s(),
+            split1_s: self.split1_s,
+            split2_s: self.split2_s,
+            false_start: self.false_start,
+            resets_count: self.resets_count,
+            impact_count: self.impact_count,
+            tyres_changed: self.tyres_changed,
+            max_speed_kmh: self.max_speed_kmh,
+            fidelity_mode: self.effective_fidelity_mode(),
+            practice_tainted: self.practice_tainted,
+            retired_reason: None,
+        };
+        self.banner = Some(StageBanner {
+            title: "STAGE FINISH!".to_string(),
+            subtitle: format!(
+                "{} — STOP AT MARSHAL CONTROL",
+                format_stage_time(result.total_time_s)
+            ),
+            kind: BannerKind::Split,
+            remaining_s: STOP_CONTROL_WAIT_S,
+        });
+        self.phase = StagePhase::StopControl {
+            remaining_s: STOP_CONTROL_WAIT_S,
+            result,
+        };
+    }
+
     /// Retires a `Running` stage immediately with an authentic retail retirement reason
     /// (`RBR!0x00579df0`), emitting [`StageEvent::StageFinished`] with `retired_reason: Some(reason)`.
     pub fn retire_now(&mut self, reason: StageRetireReason) -> Option<StageEvent> {
@@ -1441,6 +1800,7 @@ impl StageSession {
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
         self.offstage_retire_countdown_s = None;
+        self.rescue_heli_retire_countdown_s = None;
         self.terminal_damage_timer_s = 0.0;
         let result = StageResult {
             raw_time_s: self.race_time_s,
@@ -2007,5 +2367,84 @@ mod tests {
             }
         }
         assert!(saw_send_heli, "terminal damage retirement must emit SendHeli");
+
+        // RA-10: Bump-stop `StageEvent::SuspensionHit` (`compression_ratio > 0.80`) +
+        // `DamageSpeechKind::BatteryFlat` (`starter_health <= 0.05`) +
+        // `DamageSpeechKind::EngineFire` (dead engine + overheat >= 393.15 K).
+        sess.reset();
+        let mut st_ra10 = VehicleState::default();
+        for _ in 0..6 {
+            let _ = sess.update(&st_ra10, &CarInputs::default(), 0.05);
+        }
+        st_ra10.wheels[0].grounded = true;
+        st_ra10.wheels[0].compression_ratio = 0.92;
+        st_ra10.damage.starter_health = 0.02;
+        st_ra10.damage.engine_health = 0.05;
+        st_ra10.engine_temp_k = 415.0;
+        let ev_ra10 = sess.update(&st_ra10, &CarInputs::default(), 0.05);
+        assert!(
+            ev_ra10.iter().any(|e| matches!(e, StageEvent::SuspensionHit { intensity } if *intensity > 0.4)),
+            "RA-10: compression_ratio > 0.80 must emit SuspensionHit, got {ev_ra10:?}"
+        );
+        assert!(
+            ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::BatteryFlat))),
+            "RA-10: starter_health <= 0.05 must emit BatteryFlat, got {ev_ra10:?}"
+        );
+        assert!(
+            ev_ra10.iter().any(|e| matches!(e, StageEvent::DamageSpeech(DamageSpeechKind::EngineFire))),
+            "RA-10: dead overheated engine must emit EngineFire, got {ev_ra10:?}"
+        );
+    }
+
+    #[test]
+    fn heldout_rerbr_wave6_low_gameplay_wrong_way_rg14() {
+        let samples: Vec<DrivelineSample> = (0..40)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32) * 5.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: i as f32 * 5.0,
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 10.0,
+            split1_m: Some(60.0),
+            split2_m: Some(120.0),
+            finish_m: 180.0,
+            stop_control_m: Some(195.0),
+        };
+        let sched = PaceNoteScheduler::new(
+            Vec::new(),
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        );
+        let mut sess = StageSession::from_parts(
+            "test_rg14".to_string(),
+            0,
+            dl,
+            markers,
+            sched,
+            Vec3::new(0.0, -30.0, 0.0),
+            true,
+        );
+        // Move past start into Running phase.
+        let mut v = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -30.0, 0.0),
+            orientation_phys: glam::Quat::from_rotation_z(std::f32::consts::PI), // facing +Y (rear faces -Y = driveline!)
+            linear_vel_phys: Vec3::new(0.0, 2.8, 0.0), // 2.8 m/s <= 3.0 m/s threshold
+            ..VehicleState::default()
+        };
+        let _ = sess.update(&v, &CarInputs::default(), 0.05);
+        assert!(
+            !sess.wrong_way_active,
+            "RG-14: wrong_way_active must stay false at 2.8 m/s (<= 3.0 m/s retail threshold)"
+        );
+
+        // Exceed 3.0 m/s in opposite direction -> immediate CHUD+0x150 wrong_way_active = true!
+        v.linear_vel_phys = Vec3::new(0.0, 3.2, 0.0);
+        let _ = sess.update(&v, &CarInputs::default(), 0.05);
+        assert!(
+            sess.wrong_way_active,
+            "RG-14: wrong_way_active must activate immediately at 3.2 m/s opposite heading"
+        );
     }
 }

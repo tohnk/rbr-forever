@@ -33,12 +33,12 @@ struct FrameUniform {
     // 3D window crack intensities (`HedgeHog3D.dll!0x10017f50`): x=front, y=rear, z=left, w=right (0..1).
     car_window_cracks: vec4<f32>,
     // Dynamic 128×128 HDR car environment cubemap (`HedgeHog3D.dll!0x10047c70..0x1006a2a0`):
-    // x: enabled (1.0 when live cubemap is populated), y: max_mip (5.0), z: reflection intensity, w: reserved.
+    // x: enabled (1.0 when live cubemap is populated), y: max_mip (5.0), z: reflection intensity, w: elapsed time (s) for water scroll.
     env_params: vec4<f32>,
     // Model transforms: 0=world, 1=car body, 2..5=car wheels, 6..10=ghost, 11=e_steeringwheel,
     // 12..18=detachable panels, 19=reserved, 20=e_wiper_l, 21=e_wiper_r,
-    // 22=i_steeringwheel, 23=i_wiper_l, 24=i_wiper_r
-    models: array<mat4x4<f32>, 25>,
+    // 22=i_steeringwheel, 23=i_wiper_l, 24=i_wiper_r, 25..28=e_brakedisc_{lf,rf,lb,rb}
+    models: array<mat4x4<f32>, 29>,
 };
 
 struct ShadowCascadeUniform {
@@ -97,6 +97,7 @@ struct VsIn {
     @location(4) uv1: vec2<f32>,
     @location(5) uv2: vec2<f32>,
     @location(6) uv3: vec2<f32>,
+    @location(11) weights: vec2<f32>,
 };
 
 struct InstIn {
@@ -115,7 +116,7 @@ fn resolve_model_matrix(inst: InstIn) -> mat4x4<f32> {
     if (draw.inst_flags.x > 0.5) {
         return mat4x4<f32>(inst.inst_col0, inst.inst_col1, inst.inst_col2, inst.inst_col3);
     }
-    let slot = min(u32(draw.extra.z + 0.5), 24u);
+    let slot = min(u32(draw.extra.z + 0.5), 28u);
     return frame.models[slot];
 }
 
@@ -205,6 +206,7 @@ struct VsOut {
     @location(4) uv1: vec2<f32>,
     @location(5) uv2: vec2<f32>,
     @location(6) uv3: vec2<f32>,
+    @location(7) weights: vec2<f32>,
 };
 
 @vertex
@@ -247,6 +249,7 @@ fn vs_main(in: VsIn, inst: InstIn) -> VsOut {
     out.uv1 = in.uv1;
     out.uv2 = in.uv2;
     out.uv3 = in.uv3;
+    out.weights = in.weights;
     return out;
 }
 
@@ -348,9 +351,9 @@ fn perturb_normal_tbn(
     let inv_max = inverseSqrt(max_len2);
     let t = t_raw * inv_max;
     let b = b_raw * inv_max;
-    // Textures are uploaded as sRGB; convert sampled normal map back to linear [0..1] byte space.
-    let n_raw = pow(clamp(map_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
-    let ts_n = normalize(vec3<f32>(n_raw.xy * 2.0 - vec2<f32>(1.0), max(n_raw.z, 0.15)));
+    // BTB normal maps are uploaded in linear UNORM space (`BTB_DiffuseBump*.fx`, `RR-5`):
+    // remap xy to [-1, 1] and preserve z directly in [0, 1].
+    let ts_n = normalize(vec3<f32>(map_rgb.xy * 2.0 - vec2<f32>(1.0), max(map_rgb.z, 0.05)));
     return normalize(t * ts_n.x + b * ts_n.y + n_geom * ts_n.z);
 }
 
@@ -550,7 +553,19 @@ fn shade_surface(
     let sun_vis_wet = shadow_vis * max(1.0 - frame.fog_params.z * 0.75, 0.14) * day_scale;
     var lit_rgb: vec3<f32>;
 
-    if (draw.flags.w > 0.5) {
+    let slot_idx = u32(draw.extra.z + 0.5);
+    if (slot_idx >= 6u && slot_idx <= 10u) {
+        // Retail `CShaderGhostCar::SetObject` (`HedgeHog3D.dll!0x1007f000`, `RR-14`):
+        // flat `Cars/GhostCarSettings.ini` Ambient tint + `alpha = min(dist^2 / FadeDistance, MaxOpacity)`.
+        let ghost_origin = frame.models[6][3].xyz;
+        let ghost_delta = ghost_origin - frame.eye_pos.xyz;
+        let ghost_dist_sq = dot(ghost_delta, ghost_delta);
+        let fade_dist = max(draw.spec_color.r, 1.0);
+        let max_opacity = clamp(draw.base_color.a, 0.0, 1.0);
+        alpha = min(ghost_dist_sq / fade_dist, max_opacity);
+        lit_rgb = pow(clamp(draw.base_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2))
+            * max(day_scale, 0.18);
+    } else if (draw.flags.w > 0.5) {
         // Lit car / character / dynamic prop surface: neutral hemisphere ambient + directional sun
         // + material-tiered Schlick Fresnel environment clearcoat (`HedgeHog3D.dll` paint/glass/matte)
         // + progressive retail mud, per-vertex scrape, and 3D cracked glass (`CarPaint1.pso`, `0x10017f50`).
@@ -562,13 +577,21 @@ fn shade_surface(
         let lit_surface = mix(surface * in.color.rgb, frame.car_wear_mud.rgb, mud_w);
         let ndl = max(dot(n_geom, sun_l), 0.0);
         let hemi = n_geom.y * 0.5 + 0.5;
-        let amb_lin = pow(frame.ambient_color.rgb, vec3<f32>(2.2));
+        // Linear car ambient/diffuse scaling (`Maps/TrackSettings.ini` `Car_Ambient/Diffuse_Lighting`
+        // carried in `frame.{ambient,diffuse}_color.w`) applied POST-`pow(2.2)` strictly to car draws,
+        // modulated by per-material `<car>_shader_settings_*.ini` `(Ka, Kd, Fresnel)` in `draw.spec_color.rgb` (`RR-9`).
+        let has_mat_scales = (draw.spec_color.r + draw.spec_color.g + draw.spec_color.b) > 0.001;
+        let mat_ka = select(1.0, max(draw.spec_color.r, 0.05), has_mat_scales);
+        let mat_kd = select(1.0, max(draw.spec_color.g, 0.05), has_mat_scales);
+        let mat_kf = select(1.0, max(draw.spec_color.b, 0.0), has_mat_scales);
+        let amb_lin = pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * (frame.ambient_color.w * mat_ka);
         let sky_tint = mix(vec3<f32>(sky_horiz_luma), sky_horiz_lin, 0.30);
         let sky_amb = (amb_lin * 0.38 + sky_tint * 0.16) * day_scale + vec3<f32>(0.015, 0.018, 0.028) * night;
-        let ground_amb = vec3<f32>(0.08, 0.08, 0.075) * day_scale;
+        let ground_amb = vec3<f32>(0.08, 0.08, 0.075) * day_scale * mat_ka;
         let ambient = mix(ground_amb, sky_amb, hemi);
 
-        let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * (ndl * 0.88 * shadow_vis * day_scale);
+        let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2))
+            * (frame.diffuse_color.w * mat_kd * ndl * 0.88 * shadow_vis * day_scale);
         let base_gloss = max(draw.extra.y, 12.0);
         let shininess = base_gloss * (1.0 + wetness * 0.40);
         let spec_pow = pow(max(dot(n_geom, h), 0.0), shininess) * shadow_vis * day_scale;
@@ -581,7 +604,7 @@ fn shade_surface(
         let schlick = pow(1.0 - ndv, 4.5);
         let f0 = mix(0.008, 0.055, gloss_t);
         let f_edge = mix(0.035, 0.34, gloss_t);
-        let fresnel = (f0 + f_edge * schlick) * (1.0 + wetness * 0.28) * clearcoat_keep;
+        let fresnel = (f0 + f_edge * schlick) * (1.0 + wetness * 0.28) * clearcoat_keep * mat_kf;
         let refl_dir_raw = reflect(-v, n_geom);
         let refl_len2 = dot(refl_dir_raw, refl_dir_raw);
         let refl_dir = select(
@@ -708,9 +731,28 @@ fn shade_surface(
             btb_rgb += evaluate_headlights(in.world_pos, n_eff, v, surface, wetness);
         }
         lit_rgb = btb_rgb;
+    } else if (btb_mode == 6u) {
+        // Classic `.lbs` `(1, 8)` translucent animated water surface (`HedgeHog3D.dll!0x10057080`, `RR-4`).
+        let vcol_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+        let t_s = frame.env_params.w;
+        let ripple_x = sin(in.world_pos.x * 1.9 + t_s * 2.4) * cos(in.world_pos.z * 1.4 - t_s * 1.7) * 0.06;
+        let ripple_z = cos(in.world_pos.x * 1.3 - t_s * 1.9) * sin(in.world_pos.z * 2.1 + t_s * 2.2) * 0.06;
+        let n_water = normalize(vec3<f32>(n_geom.x + ripple_x, max(n_geom.y, 0.55), n_geom.z + ripple_z));
+        let ndv = clamp(dot(n_water, v), 0.0, 1.0);
+        let fresnel = clamp(0.04 + 0.62 * pow(1.0 - ndv, 4.0), 0.04, 0.72);
+        let refl_dir = reflect(-v, n_water);
+        let refl_col = sample_env_reflection(refl_dir, sun_l, sky_horiz_lin, sky_zenith_lin, shadow_vis, night);
+        let sun_glint = pow(max(dot(n_water, h), 0.0), 72.0) * shadow_vis * day_scale * 0.65;
+        let overcast_dim = (1.0 - frame.fog_params.z * 0.16) * day_scale;
+        let base_water = surface * vcol_lin * overcast_dim;
+        var w_rgb = mix(base_water, refl_col, fresnel) + vec3<f32>(0.98, 0.96, 0.92) * sun_glint;
+        w_rgb += evaluate_headlights(in.world_pos, n_water, v, surface * vcol_lin, 0.85);
+        lit_rgb = w_rgb;
+        alpha = clamp(alpha * 0.72 + fresnel * 0.25, 0.28, 0.92);
     } else {
         // Pre-lit stage geometry (classic `.lbs` + `BTB_Diffuse` / `BTB_DiffuseMultiplyAdd`):
         // D3D9 baked vertex colour modulation linearized for sRGB target + directional shadow darkening
+        // + baked `.lbs` `ShadowTexture`/`SpecularTexture` (`btb_mode == 5u`, `RR-8`)
         // + energy-conserving rain-soaked darkening & subtle grazing puddle sheen (`HedgeHog3D.dll!0x100526f0`).
         let vcol_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
         if (draw.spec_color.w > 0.0) {
@@ -719,8 +761,14 @@ fn shade_surface(
             lit_rgb = surface * vcol_lin * draw.spec_color.w;
         } else {
             let is_sky_surf = draw.extra.x > 0.5;
+            var eff_shadow_vis = shadow_vis;
+            if (btb_mode == 5u && !is_sky_surf) {
+                // Classic `.lbs` `GeomBlocks` baked `ShadowTexture` (`tex2` L8 linear, strength `weights.x`).
+                let baked_vis = mix(1.0, clamp(s2.r, 0.0, 1.0), clamp(in.weights.x, 0.0, 1.0));
+                eff_shadow_vis = min(eff_shadow_vis, baked_vis);
+            }
             let shadow_mod = select(
-                mix(1.0 - frame.shadow_params.z, 1.0, shadow_vis),
+                mix(1.0 - frame.shadow_params.z, 1.0, eff_shadow_vis),
                 1.0,
                 is_sky_surf,
             );
@@ -731,6 +779,13 @@ fn shade_surface(
                 is_sky_surf,
             );
             var stage_rgb = surface * vcol_lin * shadow_mod * overcast_dim;
+            if (btb_mode == 5u && !is_sky_surf && in.weights.y > 0.001) {
+                // Classic `.lbs` `GeomBlocks` `SpecularTexture` (`tex3` sampled at `in.uv3 = v.uv_spec`,
+                // strength `weights.y`, `RR2-3`).
+                let spec_s = pow(max(dot(n_geom, h), 0.0), spec_gloss)
+                    * spec_alpha * clamp(in.weights.y, 0.0, 1.0) * eff_shadow_vis * day_scale;
+                stage_rgb += s3.rgb * spec_s * 0.45;
+            }
             if (wetness > 0.01 && !is_sky_surf && draw.flags.y < 0.5) {
                 let up_facing = smoothstep(0.72, 0.97, n_geom.y);
                 // Keep grass/moss verges matte & darker when rain-soaked rather than shiny mirrors.
@@ -789,12 +844,19 @@ fn sample_car_glass_cracks(uv1: vec2<f32>, uv2: vec2<f32>, wear_flags: u32) -> v
     } else if (slot == 1u || slot == 2u) {
         crack_lvl = frame.car_window_cracks.w;
     }
-    let c0 = textureSample(tex1, tex_sampler, clamp(uv1, vec2<f32>(0.0), vec2<f32>(1.0)));
-    let c1 = textureSample(tex1, tex_sampler, clamp(uv2, vec2<f32>(0.0), vec2<f32>(1.0)));
-    let in0 = uv1.x >= 0.0 && uv1.x <= 1.0 && uv1.y >= 0.0 && uv1.y <= 1.0;
-    let in1 = uv2.x >= 0.0 && uv2.x <= 1.0 && uv2.y >= 0.0 && uv2.y <= 1.0;
+    // Retail `HedgeHog3D.dll!0x100165d0..0x10016850` half-split UV clamping (`RR-15`):
+    // `WS_Broken.dds` packs two distinct cracks in `u in [0.0, 0.5]` (base `0.375`) and
+    // `u in [0.5, 1.0]` (base `0.625`); clamping each half prevents cross-seam bleed.
+    let is_front_or_rear = (slot == 0u || slot == 5u);
+    let side_right_half = !is_front_or_rear && ((slot & 1u) == 0u);
+    let u0_min = select(0.0, 0.5, side_right_half);
+    let u0_max = select(0.5, 1.0, side_right_half);
+    let c0 = textureSample(tex1, tex_sampler, clamp(uv1, vec2<f32>(u0_min, 0.0), vec2<f32>(u0_max, 1.0)));
+    let c1 = textureSample(tex1, tex_sampler, clamp(uv2, vec2<f32>(0.5, 0.0), vec2<f32>(1.0, 1.0)));
+    let in0 = uv1.x >= u0_min && uv1.x <= u0_max && uv1.y >= 0.0 && uv1.y <= 1.0;
+    let in1 = uv2.x >= 0.5 && uv2.x <= 1.0 && uv2.y >= 0.0 && uv2.y <= 1.0;
     let w0 = select(0.0, smoothstep(0.18, 0.65, crack_lvl), in0);
-    let w1 = select(0.0, smoothstep(0.52, 0.95, crack_lvl), in1 && (slot == 0u || slot == 5u));
+    let w1 = select(0.0, smoothstep(0.52, 0.95, crack_lvl), in1 && is_front_or_rear);
     let a0 = clamp(c0.a * w0 * 0.92, 0.0, 0.92);
     let a1 = clamp(c1.a * w1 * 0.92, 0.0, 0.92);
     let a = max(a0, a1);
@@ -806,7 +868,9 @@ fn sample_car_glass_cracks(uv1: vec2<f32>, uv2: vec2<f32>, wear_flags: u32) -> v
 // `double_sided_opaque_pipeline`, `transparent_pipeline`, and 1x mirror equivalents.
 @fragment
 fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    let s0 = textureSample(tex0, tex_sampler, in.uv0);
+    let btb_mode = u32(draw.extra.w + 0.5);
+    let uv0_eff = select(in.uv0, in.uv0 + in.uv2 * frame.env_params.w, btb_mode == 6u);
+    let s0 = textureSample(tex0, tex_sampler, uv0_eff);
     var surface = s0.rgb * draw.base_color.rgb;
     var alpha = s0.a * draw.base_color.a;
 
@@ -815,13 +879,13 @@ fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         let w = clamp(in.color.a, 0.0, 1.0);
         surface = mix(surface, s1.rgb * draw.base_color.rgb, w);
     } else if (draw.flags.x > 0.5) {
-        let s1 = textureSample(tex1, tex_sampler, in.uv1);
+        let uv1_eff = select(in.uv1, in.uv1 + in.uv3 * frame.env_params.w, btb_mode == 6u);
+        let s1 = textureSample(tex1, tex_sampler, uv1_eff);
         let w = clamp(s1.a * in.color.a, 0.0, 1.0);
         surface = mix(surface, s1.rgb, w);
-        alpha = 1.0;
+        alpha = select(1.0, max(alpha, s1.a), btb_mode == 6u);
     }
 
-    let btb_mode = u32(draw.extra.w + 0.5);
     var s2 = vec4<f32>(1.0);
     var s3 = vec4<f32>(0.0);
     var dpx = vec3<f32>(0.0);
@@ -834,10 +898,10 @@ fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         dpy = dpdy(in.world_pos);
         duvx = dpdx(in.uv2);
         duvy = dpdy(in.uv2);
-    } else if (btb_mode == 4u) {
+    } else if (btb_mode == 4u || btb_mode == 5u) {
         s2 = textureSample(tex2, tex_sampler, in.uv2);
     }
-    if (btb_mode == 2u || btb_mode == 3u || btb_mode == 4u) {
+    if (btb_mode == 2u || btb_mode == 3u || btb_mode == 4u || btb_mode == 5u) {
         s3 = textureSample(tex3, tex_sampler, in.uv3);
     }
 
@@ -922,10 +986,10 @@ fn fs_main_cutout(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         dpy = dpdy(in.world_pos);
         duvx = dpdx(in.uv2);
         duvy = dpdy(in.uv2);
-    } else if (btb_mode == 4u) {
+    } else if (btb_mode == 4u || btb_mode == 5u) {
         s2 = textureSample(tex2, tex_sampler, in.uv2);
     }
-    if (btb_mode == 2u || btb_mode == 3u || btb_mode == 4u) {
+    if (btb_mode == 2u || btb_mode == 3u || btb_mode == 4u || btb_mode == 5u) {
         s3 = textureSample(tex3, tex_sampler, in.uv3);
     }
 

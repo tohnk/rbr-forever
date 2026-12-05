@@ -193,7 +193,7 @@ const SCHOOL_LESSON_SPECS: [SchoolLessonSpec; 17] = [
     SchoolLessonSpec { code: "B2", adv: false, title_key: "BD_AND_G_CHANGE", default_title: "Moderate Speed Handling", stage_id: 87, surface: "Gravel", ghost: Some("Ghosts/rse1.gho"), demo_arp: Some("Ghosts/rse1.arp"), setup: "Physics/school/gravel.lsp", gold: 70.0 },
     SchoolLessonSpec { code: "B3", adv: false, title_key: "BRK_T_GRAVEL", default_title: "Gravel Braking", stage_id: 83, surface: "Gravel", ghost: Some("Ghosts/rse2.gho"), demo_arp: Some("Ghosts/rse2.arp"), setup: "Physics/school/gravel.lsp", gold: 9.0 },
     SchoolLessonSpec { code: "B4", adv: false, title_key: "POS_A_GEAR_CHNG", default_title: "Corner Sequencing", stage_id: 82, surface: "Gravel", ghost: Some("Ghosts/rse3.gho"), demo_arp: Some("Ghosts/rse3.arp"), setup: "Physics/school/gravel.lsp", gold: 25.0 },
-    SchoolLessonSpec { code: "B5", adv: false, title_key: "SPST_TRIAL", default_title: "Basic Graduation Test", stage_id: 80, surface: "Gravel", ghost: Some("Ghosts/rse0.gho"), demo_arp: None, setup: "Physics/school/gravel.lsp", gold: 90.0 },
+    SchoolLessonSpec { code: "B5", adv: false, title_key: "QUAL_TRIAL", default_title: "Basic Graduation Test", stage_id: 80, surface: "Gravel", ghost: Some("Ghosts/rse0.gho"), demo_arp: None, setup: "Physics/school/gravel.lsp", gold: 90.0 },
     SchoolLessonSpec { code: "B6", adv: false, title_key: "TAKE_A_RIDE", default_title: "Richard Burns Demo", stage_id: 79, surface: "Gravel", ghost: None, demo_arp: Some("Ghosts/rse5.arp"), setup: "Physics/school/gravel.lsp", gold: 78.0 },
     SchoolLessonSpec { code: "A1", adv: true, title_key: "HBT_GRAVEL", default_title: "Gravel Handbrake Turn", stage_id: 78, surface: "Gravel", ghost: Some("Ghosts/rse6.gho"), demo_arp: Some("Ghosts/rse6.arp"), setup: "Physics/school/gravel.lsp", gold: 17.0 },
     SchoolLessonSpec { code: "A2", adv: true, title_key: "OVRS1_LFBR", default_title: "Left-Foot Braking", stage_id: 77, surface: "Gravel", ghost: Some("Ghosts/rse7.gho"), demo_arp: Some("Ghosts/rse7.arp"), setup: "Physics/school/gravel.lsp", gold: 13.0 },
@@ -203,9 +203,9 @@ const SCHOOL_LESSON_SPECS: [SchoolLessonSpec; 17] = [
     SchoolLessonSpec { code: "A6", adv: true, title_key: "BRK_T_TARMAC", default_title: "Tarmac Braking", stage_id: 86, surface: "Tarmac", ghost: Some("Ghosts/rse11.gho"), demo_arp: Some("Ghosts/rse11.arp"), setup: "Physics/school/tarmac.lsp", gold: 9.0 },
     SchoolLessonSpec { code: "A8", adv: true, title_key: "HBT_TARMAC", default_title: "Tarmac Handbrake Turn", stage_id: 73, surface: "Tarmac", ghost: Some("Ghosts/rse12.gho"), demo_arp: Some("Ghosts/rse12.arp"), setup: "Physics/school/tarmac.lsp", gold: 13.0 },
     SchoolLessonSpec { code: "A9", adv: true, title_key: "SFT_SUSP", default_title: "Soft Suspension Feel", stage_id: 88, surface: "Gravel", ghost: Some("Ghosts/rse13.gho"), demo_arp: None, setup: "Physics/school/sfgravel.lsp", gold: 35.0 },
-    SchoolLessonSpec { code: "A10", adv: true, title_key: "HRD_SUSP", default_title: "Stiff Suspension Feel", stage_id: 89, surface: "Gravel", ghost: None, demo_arp: None, setup: "Physics/school/tarmac.lsp", gold: 35.0 },
+    SchoolLessonSpec { code: "A10", adv: true, title_key: "HRD_SUSP", default_title: "Stiff Suspension Feel", stage_id: 89, surface: "Gravel", ghost: None, demo_arp: None, setup: "Physics/school/gravel.lsp", gold: 35.0 },
     SchoolLessonSpec { code: "A11", adv: true, title_key: "SCND_FLICK", default_title: "Scandinavian Flick", stage_id: 75, surface: "Gravel", ghost: Some("Ghosts/rse15.gho"), demo_arp: Some("Ghosts/rse15.arp"), setup: "Physics/school/gravel.lsp", gold: 11.0 },
-    SchoolLessonSpec { code: "A12", adv: true, title_key: "QUAL_TRIAL", default_title: "Final Rally School Test", stage_id: 74, surface: "Gravel", ghost: Some("Ghosts/rse5.gho"), demo_arp: None, setup: "Physics/school/gravel.lsp", gold: 80.0 },
+    SchoolLessonSpec { code: "A12", adv: true, title_key: "SPST_TRIAL", default_title: "Final Rally School Test", stage_id: 74, surface: "Gravel", ghost: Some("Ghosts/rse5.gho"), demo_arp: None, setup: "Physics/school/gravel.lsp", gold: 80.0 },
 ];
 
 impl RallySchoolCurriculum {
@@ -369,6 +369,10 @@ pub struct SchoolTriggerSession {
     zone_visited: Vec<bool>,
     prev_dist_m: Option<f32>,
     saw_driveline_distance: bool,
+    /// Worst discrete retail car damage severity (`0..=5`) observed during this attempt (`RBR!0x00498240`).
+    pub max_damage_severity: u8,
+    /// True when the car struck a school obstacle / cone line (`RBR!0x004991c0`, fails `EvalFilters`).
+    pub hit_obstacle: bool,
 }
 
 impl SchoolTriggerSession {
@@ -470,6 +474,38 @@ impl SchoolTriggerSession {
             zone_visited: vec![false; zone_count],
             prev_dist_m: None,
             saw_driveline_distance: false,
+            max_damage_severity: 0,
+            hit_obstacle: false,
+        }
+    }
+
+    /// Records the worst discrete retail damage severity (`0..=5`, `RBR!0x00498240` `SeverityMax`)
+    /// observed during this Rally School attempt (`0..=1` Gold, `2` Silver, `3..=5` Bronze; ignored
+    /// on graduation trials `B5` and `A12`).
+    pub fn record_damage_severity(&mut self, severity: u8) {
+        self.max_damage_severity = self.max_damage_severity.max(severity.min(5));
+    }
+
+    /// Latches an authored school obstacle / brake-wall cone hit (`RBR!0x004991c0`: `flags & 4 &&
+    /// flags & 2`), failing `EvalFilters` (`0x004982e1`).
+    pub fn record_obstacle_hit(&mut self) {
+        self.hit_obstacle = true;
+        if self.failed_reason.is_none() {
+            self.failed_reason = Some("HIT OBSTACLE / CONE LINE".to_string());
+        }
+    }
+
+    /// Updates both car-damage severity (`RBR!0x00498240`) and obstacle/cone-line hit latch
+    /// (`RBR!0x004991c0`) from live vehicle physics state.
+    pub fn record_vehicle_damage_and_obstacle(
+        &mut self,
+        damage: &rbr_physics::VehicleDamageState,
+        hit_obstacle: bool,
+    ) {
+        let sev = vehicle_damage_severity_max(damage);
+        self.record_damage_severity(sev);
+        if hit_obstacle {
+            self.record_obstacle_hit();
         }
     }
 
@@ -646,19 +682,19 @@ impl SchoolTriggerSession {
                         5 => speed_kmh <= 1.0,
                         _ => false,
                     };
-                    if triggered {
+                    // Retail `E19FltSub::WindowHit` (`RBR!0x00497f90`): latch strictly on the first
+                    // non-zero trigger (`self.gate_grades[gi] == 0`) so holding brake/handbrake
+                    // early cannot upgrade Bronze -> Silver -> Gold across later ticks.
+                    if triggered && self.gate_grades[gi] == 0 {
                         let grade = eval_retail_gate_grade(g, d);
-                        if grade > self.gate_grades[gi] {
+                        if grade > 0 {
                             self.gate_grades[gi] = grade;
-                        }
-                        if (g.gate_type == 4 || g.gate_type == 5)
-                            && (g.flags & 0x4) == 0
-                            && grade > 0
-                        {
-                            self.brake_stop_completed = true;
-                        }
-                        if is_req_type3 && grade > 0 && type3_idx < self.braking_gates_hit.len() {
-                            self.braking_gates_hit[type3_idx] = true;
+                            if (g.gate_type == 4 || g.gate_type == 5) && (g.flags & 0x4) == 0 {
+                                self.brake_stop_completed = true;
+                            }
+                            if is_req_type3 && type3_idx < self.braking_gates_hit.len() {
+                                self.braking_gates_hit[type3_idx] = true;
+                            }
                         }
                     }
                     if is_req_type3 {
@@ -676,7 +712,7 @@ impl SchoolTriggerSession {
                         !self.zone_visited[zi] && prev_d < z.start_m && d > z.end_m;
                     if in_zone || jumped_over_zone {
                         self.zone_visited[zi] = true;
-                        if z.min_speed_kmh > 0.0
+                        if z.min_speed_kmh >= 0.0
                             && z.max_speed_kmh > 0.0
                             && self.zone_status[zi] == 0
                         {
@@ -866,6 +902,17 @@ impl SchoolTriggerSession {
         };
 
         grade = grade.min(time_grade);
+        // Retail `CReplayManager::SeverityMax` (`RBR!0x00498240`): caps medal grade by maximum
+        // car damage severity on all lessons except `B5` (idx 4) and `A12` (idx 16):
+        // `0..=1 -> Gold (4)`, `2 -> Silver (3)`, `3..=5 -> Bronze (2)`.
+        if lesson.code != "B5" && lesson.code != "A12" {
+            let dmg_cap = match self.max_damage_severity {
+                0 | 1 => 4u8,
+                2 => 3u8,
+                _ => 2u8,
+            };
+            grade = grade.min(dmg_cap);
+        }
         match grade {
             0 => Err("EXERCISE OBJECTIVE NOT MET".to_string()),
             1 | 2 => Ok(SchoolMedal::Bronze),
@@ -875,6 +922,12 @@ impl SchoolTriggerSession {
     }
 
     fn evaluate_gates_and_zones(&self) -> Result<u8, String> {
+        if self.hit_obstacle {
+            return Err(self
+                .failed_reason
+                .clone()
+                .unwrap_or_else(|| "HIT OBSTACLE / CONE LINE".to_string()));
+        }
         if let Some(reason) = &self.failed_reason {
             return Err(reason.clone());
         }
@@ -978,16 +1031,74 @@ impl SchoolTriggerSession {
     }
 }
 
-/// Evaluates retail `RBR!0x004986a0` radial distance grade (`0..=4`) for one school gate.
+/// Evaluates retail `RBR!0x00497f90` (`WindowHit`) + `0x004986a0` radial distance grade (`0..=4`)
+/// for one school gate, enforcing one-sided rejection (`flags & 1` before center, `flags & 2` at/past
+/// center) outside `thresholds_m[0]`.
 fn eval_retail_gate_grade(gate: &DlsSchoolGate, cur_dist_m: f32) -> u8 {
     let diff = cur_dist_m - gate.distance_m;
     let abs_diff = diff.abs();
     if abs_diff <= gate.thresholds_m[0] {
-        4
-    } else if abs_diff <= gate.thresholds_m[1] && gate.grade_tiers >= 2 {
+        return 4;
+    }
+    if (diff < 0.0 && (gate.flags & 0x1) != 0) || (diff >= 0.0 && (gate.flags & 0x2) != 0) {
+        return 0;
+    }
+    if abs_diff <= gate.thresholds_m[1] && gate.grade_tiers >= 2 {
         3
     } else if abs_diff <= gate.thresholds_m[2] && gate.grade_tiers >= 3 {
         if diff < 0.0 { 1 } else { 2 }
+    } else {
+        0
+    }
+}
+
+/// Maps continuous [`rbr_physics::VehicleDamageState`] channels to retail's discrete `0..=5`
+/// part damage severity scale consumed by `CReplayManager::SeverityMax` (`RBR!0x00498240`).
+fn vehicle_damage_severity_max(damage: &rbr_physics::VehicleDamageState) -> u8 {
+    if damage.panel_detached.iter().any(|&d| d)
+        || damage.hydrolocked
+        || !damage.is_engine_alive()
+    {
+        return 5;
+    }
+    let mut worst = (1.0 - damage.engine_health)
+        .max(damage.radiator_damage)
+        .max(damage.turbo_damage)
+        .max(damage.oil_sump_damage)
+        .max(1.0 - damage.gearbox_health)
+        .max(1.0 - damage.clutch_health)
+        .max(damage.windshield_damage)
+        .max(damage.headlight_damage[0])
+        .max(damage.headlight_damage[1])
+        .max(f32::from(damage.aero_front_damage) * 0.5)
+        .max(f32::from(damage.aero_rear_damage) * 0.5);
+    for &z in &damage.deform_zones {
+        if z.is_finite() {
+            worst = worst.max(z);
+        }
+    }
+    for i in 0..4 {
+        worst = worst
+            .max(damage.damper_fade[i])
+            .max(damage.top_mount_damage[i])
+            .max(damage.top_mount_damage_side[i])
+            .max(damage.hub_damage[i].abs());
+    }
+    let w = if worst.is_finite() {
+        worst.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if w >= 0.90 {
+        5
+    } else if w >= 0.72 {
+        4
+    } else if w >= 0.50 {
+        3
+    } else if w >= 0.25 {
+        2
+    } else if w >= 0.08 {
+        1
     } else {
         0
     }
