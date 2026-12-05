@@ -179,6 +179,9 @@ pub struct WheelState {
     pub angular_velocity: f32,
     /// Vertical normal load on contact patch (N).
     pub normal_load: f32,
+    /// Longitudinal tyre contact reaction torque magnitude (`|F_long * R|`, N·m; `0.0` airborne),
+    /// feeding NGP mechanical LSD wheel reaction torques (`NGP.dll!0x10048e00`).
+    pub long_reaction_torque_nm: f32,
     /// Individual strut force components along strut axis (N).
     pub spring_force_n: f32,
     pub damper_force_n: f32,
@@ -243,6 +246,7 @@ impl Default for WheelState {
             unwrapped_spin_angle: 0.0,
             angular_velocity: 0.0,
             normal_load: 0.0,
+            long_reaction_torque_nm: 0.0,
             spring_force_n: 0.0,
             damper_force_n: 0.0,
             rollbar_force_n: 0.0,
@@ -1481,6 +1485,16 @@ impl VehicleSim {
             self.state.wheels[2].angular_velocity,
             self.state.wheels[3].angular_velocity,
         ];
+        if self.state.wheels.iter().any(|w| w.grounded)
+            || self.powertrain.last_wheel_reaction_torque_nm.is_some()
+        {
+            self.powertrain.last_wheel_reaction_torque_nm = Some([
+                self.state.wheels[0].long_reaction_torque_nm,
+                self.state.wheels[1].long_reaction_torque_nm,
+                self.state.wheels[2].long_reaction_torque_nm,
+                self.state.wheels[3].long_reaction_torque_nm,
+            ]);
+        }
         let drv_out = step_powertrain(
             &self.config,
             &mut self.powertrain,
@@ -1951,6 +1965,11 @@ impl VehicleSim {
 
                 wstate.grounded = true;
                 wstate.normal_load = normal_load;
+                wstate.long_reaction_torque_nm = if tf.force_long.is_finite() {
+                    tf.force_long.abs() * eff_r
+                } else {
+                    0.0
+                };
                 wstate.spring_force_n = f_spring;
                 wstate.damper_force_n = f_damper_imp;
                 wstate.helper_spring_active = helper_active;
@@ -2014,6 +2033,7 @@ impl VehicleSim {
                 );
                 wstate.grounded = false;
                 wstate.normal_load = 0.0;
+                wstate.long_reaction_torque_nm = 0.0;
                 wstate.spring_force_n = f_spring;
                 wstate.damper_force_n = f_damper_imp;
                 wstate.helper_spring_active = helper_active;

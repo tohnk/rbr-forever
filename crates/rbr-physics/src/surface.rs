@@ -557,22 +557,41 @@ impl TyreCompound {
         (base + wet_delta).clamp(0.15, 1.35)
     }
 
+    /// Exact NGP 7.5 rev 779 hardcoded tyre compound definition (`TyreType00..06`,
+    /// `NGP.dll!0x1003f640` + `0x100b7a50` + `0x100b8220..0x100b88e0`).
+    ///
+    /// In retail NGP 7.5 rev 779, `NGP.dll` constructs all 7 compounds in memory and overwrites
+    /// `CTyre::CDef` per wheel before per-car `*_NGP` overrides, superseding the vanilla 2004
+    /// `Physics/michelin/tyres.lsp` tables.
+    ///
+    /// Provenance: ngp_dll:0x1003f640, ngp_dll:0x100b7a50, ngp_dll:0x1005ab90
     #[must_use]
-    pub fn default_for(surface: StageSurface) -> Self {
-        let index = surface.default_tyre_index();
-        let (temp_knots_k, optimal_temp_k) = ngp_temperature_profile(index);
-        let mut out = match surface {
-            StageSurface::Tarmac => Self {
-                index,
+    pub fn ngp75_compound(index: usize) -> Self {
+        let idx = index.min(6);
+        let (temp_knots_k, optimal_temp_k) = ngp_temperature_profile(idx);
+        const NGP_STF_FCT_P: [f32; 4] = [0.5, 0.9, 1.1, 1.2];
+        const NGP_RUB_MY_STD: [f32; 8] = [0.838, 0.938, 0.975, 1.0, 1.0, 0.975, 0.925, 0.85];
+        const NGP_RUB_WEAR: [f32; 8] = [0.338, 0.438, 0.475, 0.5, 0.5, 0.525, 0.575, 0.65];
+        const NGP_CRN_MY: [f32; 8] = [
+            1.09, 1.034868, 1.005851, 0.975307, 0.943156, 0.909312, 0.802437, 0.389937,
+        ];
+        const NGP_TRCT_MY: [f32; 8] = [
+            1.01, 1.007475, 1.004956, 1.002444, 0.999938, 0.997438, 0.994944, 0.992457,
+        ];
+        const NGP_WET_SLOPE_STD: [f32; 6] = [-0.075, -0.075, -0.075, 0.0, -0.075, -0.075];
+
+        let mut out = match idx {
+            0 => Self {
+                index: 0,
                 name: "(tarmac_dry)".to_string(),
                 carcass_radius: 0.305,
-                rim_radius: 0.240,
+                rim_radius: 0.24,
                 tread_depth: 0.01,
                 carcass_thickness: 0.005,
-                carcass_width: 0.25,
-                tread_width: 0.225,
+                carcass_width: 0.225,
+                tread_width: 0.2,
                 tread_coverage: 0.83,
-                sidewall_height: 0.045,
+                sidewall_height: 0.09,
                 pressure_ratio: 0.7,
                 tread_elasticity: 1_000_000.0,
                 wetness_design: 0.0,
@@ -585,86 +604,128 @@ impl TyreCompound {
                 gas_volume_m3: 0.01054,
                 performance_scale: 1.0,
                 optimal_temp_k,
-                surface_friction: [0.8, 0.8, 1.0, 0.2, 0.8, 0.7],
-                wet_slope: [-0.3, -0.2, -0.3, 0.0, -0.3, -0.4],
+                surface_friction: [0.9, 0.9, 1.0, 0.525, 0.9, 0.95],
+                wet_slope: NGP_WET_SLOPE_STD,
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
-                stiffness_pressure_factor: [0.5, 0.9, 1.1, 1.5],
+                stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
-                rubber_grip_temp_factor: [0.65, 0.97, 0.993, 1.0, 0.90, 0.78, 0.70, 0.65],
-                rubber_wear_temp_factor: [0.5, 0.9, 1.0, 1.07, 1.2, 3.0, 10.0, 10.0],
+                rubber_grip_temp_factor: NGP_RUB_MY_STD,
+                rubber_wear_temp_factor: NGP_RUB_WEAR,
                 load_knots_n: RBR_LOAD_KNOTS_N,
                 cornering_stiffness: [
-                    55_000.0, 60_623.0, 65_787.0, 70_692.0, 74_037.0, 78_459.0, 82_000.0, 86_000.0,
+                    60_000.0, 72_000.0, 77_800.0, 83_400.0, 88_800.0, 94_000.0, 109_000.0,
+                    161_800.0,
                 ],
                 traction_stiffness: [
-                    70_000.0, 80_030.0, 85_030.0, 90_310.0, 95_560.0, 103_810.0, 108_000.0,
-                    115_810.0,
+                    60_000.0, 61_000.0, 61_500.0, 62_000.0, 62_500.0, 63_000.0, 64_500.0, 70_000.0,
                 ],
-                cornering_grip_factor: [1.10, 1.05, 1.01, 0.96, 0.93, 0.90, 0.86, 0.75],
-                traction_grip_factor: [1.13, 1.05, 1.04, 1.00, 0.97, 0.95, 0.90, 0.80],
-                peak_slip_angle: [
-                    0.2218, 0.2017, 0.1885, 0.1728, 0.1566, 0.1499, 0.1446, 0.1344,
-                ],
-                peak_slip_ratio: [0.16, 0.15, 0.145, 0.14, 0.135, 0.125, 0.11, 0.09],
+                cornering_grip_factor: NGP_CRN_MY,
+                traction_grip_factor: NGP_TRCT_MY,
+                peak_slip_angle: [0.14, 0.153, 0.16, 0.167, 0.175, 0.183, 0.208, 0.306],
+                peak_slip_ratio: [0.15; 8],
             },
-            StageSurface::Gravel => Self {
-                index,
-                name: "(gravel_dry)".to_string(),
+            1 => Self {
+                index: 1,
+                name: "(tarmac_inter)".to_string(),
                 carcass_radius: 0.305,
-                rim_radius: 0.240,
-                tread_depth: 0.015,
+                rim_radius: 0.24,
+                tread_depth: 0.01,
                 carcass_thickness: 0.005,
-                carcass_width: 0.215,
-                tread_width: 0.195,
-                tread_coverage: 0.65,
-                sidewall_height: 0.085,
+                carcass_width: 0.225,
+                tread_width: 0.2,
+                tread_coverage: 0.805,
+                sidewall_height: 0.09,
                 pressure_ratio: 0.7,
-                tread_elasticity: 900_000.0,
-                wetness_design: 0.0,
-                carcass_stiffness_lateral: 300_000.0,
-                carcass_stiffness_torsional: 65_000.0,
-                carcass_stiffness_vertical: 210_000.0,
+                tread_elasticity: 950_000.0,
+                wetness_design: 0.5,
+                carcass_stiffness_lateral: 350_000.0,
+                carcass_stiffness_torsional: 75_000.0,
+                carcass_stiffness_vertical: 250_000.0,
                 mass_skin_kg: 0.0216,
                 mass_tread_kg: 3.283,
                 mass_carcass_kg: 7.707,
                 gas_volume_m3: 0.01054,
                 performance_scale: 1.0,
                 optimal_temp_k,
-                surface_friction: [1.0, 1.0, 0.7, 0.4, 0.95, 0.75],
-                wet_slope: [-0.2, -0.15, -0.25, 0.0, -0.2, -0.3],
+                surface_friction: [0.925, 0.925, 1.0, 0.55, 0.925, 0.975],
+                wet_slope: NGP_WET_SLOPE_STD,
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
-                stiffness_pressure_factor: [0.5, 0.9, 1.1, 1.5],
+                stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
-                rubber_grip_temp_factor: [0.65, 0.97, 0.993, 1.0, 0.90, 0.78, 0.70, 0.65],
-                rubber_wear_temp_factor: [0.5, 0.8, 1.0, 1.4, 2.0, 4.0, 10.0, 10.0],
+                rubber_grip_temp_factor: NGP_RUB_MY_STD,
+                rubber_wear_temp_factor: NGP_RUB_WEAR,
                 load_knots_n: RBR_LOAD_KNOTS_N,
                 cornering_stiffness: [
-                    38_000.0, 42_000.0, 46_000.0, 50_000.0, 54_000.0, 58_000.0, 62_000.0, 65_000.0,
+                    58_500.0, 70_200.0, 75_855.0, 81_315.0, 86_580.0, 91_650.0, 106_275.0,
+                    157_755.0,
                 ],
                 traction_stiffness: [
-                    48_000.0, 54_000.0, 60_000.0, 65_000.0, 70_000.0, 75_000.0, 80_000.0, 85_000.0,
+                    58_500.0, 59_475.0, 59_962.5, 60_450.0, 60_937.5, 61_425.0, 62_887.5, 68_250.0,
                 ],
-                cornering_grip_factor: [1.08, 1.04, 1.00, 0.96, 0.93, 0.90, 0.87, 0.80],
-                traction_grip_factor: [1.10, 1.05, 1.02, 0.99, 0.96, 0.93, 0.89, 0.82],
-                peak_slip_angle: [0.28, 0.26, 0.24, 0.23, 0.22, 0.21, 0.20, 0.19],
-                peak_slip_ratio: [0.22, 0.20, 0.19, 0.18, 0.17, 0.16, 0.15, 0.14],
+                cornering_grip_factor: NGP_CRN_MY,
+                traction_grip_factor: NGP_TRCT_MY,
+                peak_slip_angle: [0.135, 0.148, 0.155, 0.162, 0.17, 0.178, 0.203, 0.301],
+                peak_slip_ratio: [0.113; 8],
             },
-            StageSurface::Snow => Self {
-                index,
-                name: "(snow)".to_string(),
+            2 => Self {
+                index: 2,
+                name: "(tarmac_wet)".to_string(),
                 carcass_radius: 0.305,
-                rim_radius: 0.240,
-                tread_depth: 0.015,
+                rim_radius: 0.24,
+                tread_depth: 0.01,
                 carcass_thickness: 0.005,
-                carcass_width: 0.185,
-                tread_width: 0.165,
-                tread_coverage: 0.60,
-                sidewall_height: 0.095,
+                carcass_width: 0.225,
+                tread_width: 0.2,
+                tread_coverage: 0.78,
+                sidewall_height: 0.09,
                 pressure_ratio: 0.7,
-                tread_elasticity: 850_000.0,
+                tread_elasticity: 900_000.0,
                 wetness_design: 1.0,
-                carcass_stiffness_lateral: 260_000.0,
-                carcass_stiffness_torsional: 55_000.0,
+                carcass_stiffness_lateral: 300_000.0,
+                carcass_stiffness_torsional: 70_000.0,
+                carcass_stiffness_vertical: 250_000.0,
+                mass_skin_kg: 0.0216,
+                mass_tread_kg: 3.283,
+                mass_carcass_kg: 7.707,
+                gas_volume_m3: 0.01054,
+                performance_scale: 1.0,
+                optimal_temp_k,
+                surface_friction: [0.95, 0.95, 1.0, 0.575, 0.95, 1.0],
+                wet_slope: NGP_WET_SLOPE_STD,
+                pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
+                stiffness_pressure_factor: NGP_STF_FCT_P,
+                temp_knots_k,
+                rubber_grip_temp_factor: NGP_RUB_MY_STD,
+                rubber_wear_temp_factor: NGP_RUB_WEAR,
+                load_knots_n: RBR_LOAD_KNOTS_N,
+                cornering_stiffness: [
+                    57_000.0, 68_400.0, 73_910.0, 79_230.0, 84_360.0, 89_300.0, 103_550.0,
+                    153_710.0,
+                ],
+                traction_stiffness: [
+                    57_000.0, 57_950.0, 58_425.0, 58_900.0, 59_375.0, 59_850.0, 61_275.0, 66_500.0,
+                ],
+                cornering_grip_factor: NGP_CRN_MY,
+                traction_grip_factor: NGP_TRCT_MY,
+                peak_slip_angle: [0.13, 0.143, 0.15, 0.157, 0.165, 0.173, 0.198, 0.296],
+                peak_slip_ratio: [0.075; 8],
+            },
+            3 => Self {
+                index: 3,
+                name: "(gravel_dry)".to_string(),
+                carcass_radius: 0.305,
+                rim_radius: 0.2,
+                tread_depth: 0.01,
+                carcass_thickness: 0.009,
+                carcass_width: 0.205,
+                tread_width: 0.18,
+                tread_coverage: 0.65,
+                sidewall_height: 0.133,
+                pressure_ratio: 0.7,
+                tread_elasticity: 1_500_000.0,
+                wetness_design: 0.0,
+                carcass_stiffness_lateral: 256_000.0,
+                carcass_stiffness_torsional: 75_000.0,
                 carcass_stiffness_vertical: 200_000.0,
                 mass_skin_kg: 0.0216,
                 mass_tread_kg: 3.283,
@@ -672,28 +733,159 @@ impl TyreCompound {
                 gas_volume_m3: 0.01054,
                 performance_scale: 1.0,
                 optimal_temp_k,
-                surface_friction: [0.9, 0.8, 0.6, 1.0, 0.8, 0.75],
-                wet_slope: [-0.15, -0.15, -0.2, -0.1, -0.15, -0.2],
+                surface_friction: [1.0, 1.0, 0.875, 0.6, 1.0, 1.0],
+                wet_slope: NGP_WET_SLOPE_STD,
                 pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
-                stiffness_pressure_factor: [0.5, 0.9, 1.1, 1.5],
+                stiffness_pressure_factor: NGP_STF_FCT_P,
                 temp_knots_k,
-                rubber_grip_temp_factor: [0.65, 0.97, 0.993, 1.0, 0.90, 0.78, 0.70, 0.65],
-                rubber_wear_temp_factor: [0.1, 0.8, 1.0, 2.0, 3.0, 4.0, 10.0, 10.0],
+                rubber_grip_temp_factor: NGP_RUB_MY_STD,
+                rubber_wear_temp_factor: NGP_RUB_WEAR,
                 load_knots_n: RBR_LOAD_KNOTS_N,
                 cornering_stiffness: [
-                    32_000.0, 36_000.0, 40_000.0, 44_000.0, 48_000.0, 51_000.0, 54_000.0, 58_000.0,
+                    30_000.0, 36_000.0, 38_900.0, 41_700.0, 44_400.0, 47_000.0, 54_500.0, 80_900.0,
                 ],
                 traction_stiffness: [
-                    40_000.0, 46_000.0, 52_000.0, 57_000.0, 62_000.0, 66_000.0, 70_000.0, 74_000.0,
+                    30_000.0, 30_500.0, 30_750.0, 31_000.0, 31_250.0, 31_500.0, 32_250.0, 35_000.0,
                 ],
-                cornering_grip_factor: [1.06, 1.03, 1.00, 0.96, 0.93, 0.90, 0.86, 0.80],
-                traction_grip_factor: [1.08, 1.04, 1.01, 0.98, 0.95, 0.92, 0.88, 0.82],
-                peak_slip_angle: [0.26, 0.25, 0.23, 0.22, 0.21, 0.20, 0.19, 0.18],
-                peak_slip_ratio: [0.20, 0.19, 0.18, 0.17, 0.16, 0.15, 0.14, 0.13],
+                cornering_grip_factor: NGP_CRN_MY,
+                traction_grip_factor: NGP_TRCT_MY,
+                peak_slip_angle: [0.22, 0.233, 0.24, 0.247, 0.255, 0.263, 0.288, 0.386],
+                peak_slip_ratio: [0.35; 8],
+            },
+            4 => Self {
+                index: 4,
+                name: "(gravel_inter)".to_string(),
+                carcass_radius: 0.305,
+                rim_radius: 0.2,
+                tread_depth: 0.01,
+                carcass_thickness: 0.009,
+                carcass_width: 0.205,
+                tread_width: 0.18,
+                tread_coverage: 0.625,
+                sidewall_height: 0.133,
+                pressure_ratio: 0.7,
+                tread_elasticity: 1_425_000.0,
+                wetness_design: 0.5,
+                carcass_stiffness_lateral: 256_000.0,
+                carcass_stiffness_torsional: 75_000.0,
+                carcass_stiffness_vertical: 200_000.0,
+                mass_skin_kg: 0.0216,
+                mass_tread_kg: 3.283,
+                mass_carcass_kg: 7.707,
+                gas_volume_m3: 0.01054,
+                performance_scale: 1.0,
+                optimal_temp_k,
+                surface_friction: [1.0, 1.0, 0.85, 0.625, 1.0, 1.0],
+                wet_slope: NGP_WET_SLOPE_STD,
+                pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
+                stiffness_pressure_factor: NGP_STF_FCT_P,
+                temp_knots_k,
+                rubber_grip_temp_factor: NGP_RUB_MY_STD,
+                rubber_wear_temp_factor: NGP_RUB_WEAR,
+                load_knots_n: RBR_LOAD_KNOTS_N,
+                cornering_stiffness: [
+                    29_250.0, 35_100.0, 37_927.5, 40_657.5, 43_290.0, 45_825.0, 53_137.5, 78_877.5,
+                ],
+                traction_stiffness: [
+                    29_250.0, 29_737.5, 29_981.3, 30_225.0, 30_468.8, 30_712.5, 31_443.8, 34_125.0,
+                ],
+                cornering_grip_factor: NGP_CRN_MY,
+                traction_grip_factor: NGP_TRCT_MY,
+                peak_slip_angle: [0.215, 0.228, 0.235, 0.242, 0.25, 0.258, 0.283, 0.381],
+                peak_slip_ratio: [0.24; 8],
+            },
+            5 => Self {
+                index: 5,
+                name: "(gravel_wet)".to_string(),
+                carcass_radius: 0.305,
+                rim_radius: 0.2,
+                tread_depth: 0.01,
+                carcass_thickness: 0.009,
+                carcass_width: 0.205,
+                tread_width: 0.18,
+                tread_coverage: 0.6,
+                sidewall_height: 0.133,
+                pressure_ratio: 0.7,
+                tread_elasticity: 1_350_000.0,
+                wetness_design: 1.0,
+                carcass_stiffness_lateral: 256_000.0,
+                carcass_stiffness_torsional: 75_000.0,
+                carcass_stiffness_vertical: 200_000.0,
+                mass_skin_kg: 0.0216,
+                mass_tread_kg: 3.283,
+                mass_carcass_kg: 7.707,
+                gas_volume_m3: 0.01054,
+                performance_scale: 1.0,
+                optimal_temp_k,
+                surface_friction: [1.0, 1.0, 0.825, 0.65, 1.0, 1.0],
+                wet_slope: NGP_WET_SLOPE_STD,
+                pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
+                stiffness_pressure_factor: NGP_STF_FCT_P,
+                temp_knots_k,
+                rubber_grip_temp_factor: NGP_RUB_MY_STD,
+                rubber_wear_temp_factor: NGP_RUB_WEAR,
+                load_knots_n: RBR_LOAD_KNOTS_N,
+                cornering_stiffness: [
+                    28_500.0, 34_200.0, 36_955.0, 39_615.0, 42_180.0, 44_650.0, 51_775.0, 76_855.0,
+                ],
+                traction_stiffness: [
+                    28_500.0, 28_975.0, 29_212.5, 29_450.0, 29_687.5, 29_925.0, 30_637.5, 33_250.0,
+                ],
+                cornering_grip_factor: NGP_CRN_MY,
+                traction_grip_factor: NGP_TRCT_MY,
+                peak_slip_angle: [0.21, 0.223, 0.23, 0.237, 0.245, 0.253, 0.278, 0.376],
+                peak_slip_ratio: [0.12; 8],
+            },
+            _ => Self {
+                index: 6,
+                name: "(snow)".to_string(),
+                carcass_radius: 0.305,
+                rim_radius: 0.2,
+                tread_depth: 0.01,
+                carcass_thickness: 0.005,
+                carcass_width: 0.205,
+                tread_width: 0.18,
+                tread_coverage: 0.5,
+                sidewall_height: 0.133,
+                pressure_ratio: 0.8,
+                tread_elasticity: 5_000_000.0,
+                wetness_design: 0.0,
+                carcass_stiffness_lateral: 302_000.0,
+                carcass_stiffness_torsional: 80_000.0,
+                carcass_stiffness_vertical: 300_000.0,
+                mass_skin_kg: 0.0216,
+                mass_tread_kg: 3.283,
+                mass_carcass_kg: 7.707,
+                gas_volume_m3: 0.01054,
+                performance_scale: 1.0,
+                optimal_temp_k,
+                surface_friction: [0.95, 0.95, 0.75, 1.0, 0.95, 1.0],
+                wet_slope: [0.0; 6],
+                pressure_knots_pa: RBR_PRESSURE_KNOTS_PA,
+                stiffness_pressure_factor: NGP_STF_FCT_P,
+                temp_knots_k,
+                rubber_grip_temp_factor: [1.0; 8],
+                rubber_wear_temp_factor: NGP_RUB_WEAR,
+                load_knots_n: RBR_LOAD_KNOTS_N,
+                cornering_stiffness: [
+                    31_500.0, 37_800.0, 40_845.0, 43_785.0, 46_620.0, 49_350.0, 57_225.0, 84_945.0,
+                ],
+                traction_stiffness: [
+                    36_000.0, 36_600.0, 36_900.0, 37_200.0, 37_500.0, 37_800.0, 38_700.0, 42_000.0,
+                ],
+                cornering_grip_factor: NGP_CRN_MY,
+                traction_grip_factor: NGP_TRCT_MY,
+                peak_slip_angle: [0.25, 0.263, 0.27, 0.277, 0.285, 0.293, 0.318, 0.416],
+                peak_slip_ratio: [0.30; 8],
             },
         };
         out.recompute_thermal_masses();
         out
+    }
+
+    #[must_use]
+    pub fn default_for(surface: StageSurface) -> Self {
+        Self::ngp75_compound(surface.default_tyre_index())
     }
 }
 
@@ -767,7 +959,9 @@ impl SurfaceDatabase {
             }
         }
 
-        // Parse tyre compounds from `Physics/michelin/tyres.lsp` (or `pirelli/tyres.lsp`).
+        // Parse tyre compounds from `Physics/michelin/tyres.lsp` (or `pirelli/tyres.lsp`), then
+        // overlay exact NGP 7.5 rev 779 in-memory compounds (`NGP.dll!0x1003f640` + `0x100b7a50`
+        // + `0x100b8220..0x100b88e0`) whenever `Plugins/NGP.dll` is present.
         let mut tyres = Vec::new();
         let tyre_bytes = vfs
             .read("Physics/michelin/tyres.lsp")
@@ -783,6 +977,19 @@ impl SurfaceDatabase {
                     tyres.push(parse_tyre_compound(idx, &blk));
                 }
             }
+        }
+        if ngp_material_count > 0 {
+            let mut ngp_tyres = Vec::with_capacity(7);
+            for idx in 0..7 {
+                let mut compound = TyreCompound::ngp75_compound(idx);
+                if let Some(existing) = tyres.iter().find(|t| t.index == idx)
+                    && !existing.name.is_empty()
+                {
+                    compound.name = existing.name.clone();
+                }
+                ngp_tyres.push(compound);
+            }
+            tyres = ngp_tyres;
         }
 
         if materials.is_empty() {
@@ -851,11 +1058,7 @@ impl Default for SurfaceDatabase {
         Self {
             gravity_z: -9.81,
             materials,
-            tyres: vec![
-                TyreCompound::default_for(StageSurface::Tarmac),
-                TyreCompound::default_for(StageSurface::Gravel),
-                TyreCompound::default_for(StageSurface::Snow),
-            ],
+            tyres: (0..7).map(TyreCompound::ngp75_compound).collect(),
             ngp_material_count: 0,
         }
     }

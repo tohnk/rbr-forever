@@ -2056,7 +2056,7 @@ impl CarPhysicsConfig {
         let cog_vf = Vec3::new(cog_raw[0] as f32, cog_raw[1] as f32, cog_raw[2] as f32);
 
         let eff_wheel_radius = f64_car("EffWheelRadius").unwrap_or(0.315).clamp(0.20, 0.45) as f32;
-        let max_steering_lock = f64_car("MaxSteeringLock").unwrap_or(1.35).abs() as f32;
+        let mut max_steering_lock = f64_car("MaxSteeringLock").unwrap_or(1.35).abs() as f32;
         let steering_rack_ratio = f64_car("SteeringRackRatio").unwrap_or(-0.043) as f32;
         // Provenance: ngp_dll:0x10042490, ngp_dll:0x1003f640, rbr_sse_non4gb:0x004e76c0
         let ffb_sensitivity_ngp = f64_car("ForceFeedbackSensitivity_NGP")
@@ -2069,9 +2069,9 @@ impl CarPhysicsConfig {
             f64_car("FrontDownforce_NGP").unwrap_or(0.0).clamp(-500.0, 5000.0) as f32;
         let rear_downforce_150kmh =
             f64_car("RearDownforce_NGP").unwrap_or(0.0).clamp(-500.0, 5000.0) as f32;
-        let front_arb_stiffness =
+        let mut front_arb_stiffness =
             f64_car("FrontRollBarStiffness").unwrap_or(20_000.0).max(0.0) as f32;
-        let rear_arb_stiffness =
+        let mut rear_arb_stiffness =
             f64_car("RearRollBarStiffness").unwrap_or(20_000.0).max(0.0) as f32;
 
         // Parse Engine + ControlUnit + EngineOptions + Setup Engine (`Features_NGP` ALS toggle).
@@ -2103,6 +2103,24 @@ impl CarPhysicsConfig {
         let setup_ranges = range_doc
             .and_then(|d| rbr_formats::setup::CarSetupRanges::from_lsp(d, surface.lsp_stem()).ok())
             .unwrap_or_default();
+        if range_doc.is_some() {
+            // Exact `NGP.dll!0x1003f640 -> 0x10006610` cold-load clamping (matches `apply_setup`).
+            let _ = rbr_formats::setup::clamp_ngp_setup_param(
+                &mut max_steering_lock,
+                setup_ranges.max_steering_lock.min,
+                setup_ranges.max_steering_lock.max,
+            );
+            let _ = rbr_formats::setup::clamp_ngp_setup_param(
+                &mut front_arb_stiffness,
+                setup_ranges.front_roll_bar.min,
+                setup_ranges.front_roll_bar.max,
+            );
+            let _ = rbr_formats::setup::clamp_ngp_setup_param(
+                &mut rear_arb_stiffness,
+                setup_ranges.rear_roll_bar.min,
+                setup_ranges.rear_roll_bar.max,
+            );
+        }
 
         let parsed_drive = parse_drive(
             drive_common,
@@ -3633,7 +3651,7 @@ fn parse_wheel(
         .and_then(|b| b.field_vec3("vecSteeringAxis_VF"))
         .map(|v| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32))
         .unwrap_or(Vec3::X);
-    let steer_rod_len = w_setup
+    let mut steer_rod_len = w_setup
         .and_then(|b| b.field_f64("SteeringRodLength"))
         .or_else(|| w_def.and_then(|b| b.field_f64("SteeringRodLength")))
         .or_else(|| {
@@ -3642,6 +3660,13 @@ fn parse_wheel(
             Some(0.5 * (lo + hi))
         })
         .unwrap_or(0.0) as f32;
+    if w_opt.is_some() {
+        let _ = rbr_formats::setup::clamp_ngp_setup_param(
+            &mut steer_rod_len,
+            corner_ranges.steering_rod_length.min,
+            corner_ranges.steering_rod_length.max,
+        );
+    }
     let steer_sign = w_def
         .and_then(|b| b.field_f64("SteeringSign"))
         .or_else(|| w_opt.and_then(|b| b.field_f64("SteeringSign")))
@@ -3663,11 +3688,11 @@ fn parse_wheel(
         .and_then(|b| b.field_f64("StrutDimZ"))
         .or_else(|| w_opt.and_then(|b| b.field_f64("StrutDimZ")))
         .unwrap_or(0.465) as f32;
-    let platform_height = w_setup
+    let mut platform_height = w_setup
         .and_then(|b| b.field_f64("StrutPlatformHeight"))
         .unwrap_or(0.0)
         .clamp(-0.10, 0.20) as f32;
-    let wheel_axis_inclination = w_setup
+    let mut wheel_axis_inclination = w_setup
         .and_then(|b| b.field_f64("WheelAxisInclination"))
         .or_else(|| {
             let lo = w_opt.and_then(|b| b.field_f64("WheelAxisInclMin"))?;
@@ -3675,6 +3700,18 @@ fn parse_wheel(
             Some(0.5 * (lo + hi))
         })
         .unwrap_or(-0.15) as f32;
+    if w_opt.is_some() {
+        let _ = rbr_formats::setup::clamp_ngp_setup_param(
+            &mut platform_height,
+            corner_ranges.strut_platform_height.min,
+            corner_ranges.strut_platform_height.max,
+        );
+        let _ = rbr_formats::setup::clamp_ngp_setup_param(
+            &mut wheel_axis_inclination,
+            corner_ranges.wheel_axis_inclination.min,
+            corner_ranges.wheel_axis_inclination.max,
+        );
+    }
     let pos_off_ngp = w_def
         .and_then(|b| b.field_vec3("vecPosOffset_NGP"))
         .map(|v| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32))

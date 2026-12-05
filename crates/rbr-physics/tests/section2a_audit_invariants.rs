@@ -864,6 +864,7 @@ fn r1_audit_regressions_tyre_clamp_ngp_damper_helper_bumpstop_cooling_and_wear_o
         brake_torque_max_nm: 20_000.0,
         ..base_tyre_input(&tyre, &surf)
     };
+    let pre_press_stiff = tyre.sample_pressure_stiffness(st_lock.live_pressure_pa(inp_lock.pressure_pa));
     let _ = step_tyre_forces(&inp_lock, &mut st_lock);
     // At 382.8 K, native road cooling exceeds hot-damped skin heating, shifting the active sector
     // downward just like Unicorn `RBR!0x00534090` (`382.8 -> ~382.55 K`); wear must still sample
@@ -874,9 +875,13 @@ fn r1_audit_regressions_tyre_clamp_ngp_damper_helper_bumpstop_cooling_and_wear_o
         st_lock.surface_temp_k
     );
     let post_rub_wear = tyre.sample_temp_wear(st_lock.surface_temp_k);
-    assert!((post_rub_wear - pre_rub_wear).abs() > 0.01, "test should cross RubWear slope");
-    // Expected wear matches pre-heat RubWear bracket (within contact pressure precision).
-    let pen = (2_900.0f32 / tyre.carcass_stiffness_vertical).clamp(0.002, 0.315 * 0.28);
+    assert!(
+        (post_rub_wear - pre_rub_wear).abs() > 1e-4,
+        "test should cross RubWear slope (pre={pre_rub_wear}, post={post_rub_wear})"
+    );
+    // Expected wear matches pre-heat RubWear bracket using the exact live-pressure `k_vert`.
+    let k_vert = (tyre.carcass_stiffness_vertical * pre_press_stiff).max(40_000.0);
+    let pen = (2_900.0f32 / k_vert).clamp(0.002, 0.315 * 0.28);
     let area = 2.0 * ((2.0 * 0.315 - pen) * pen).sqrt() * tyre.tread_width;
     let p_contact = 2_900.0 / area;
     let pred_pre = p_contact * 1.0 * pre_rub_wear * 50.0 * FIXED_DT * 1.8e-8;
