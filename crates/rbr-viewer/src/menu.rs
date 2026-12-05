@@ -43,8 +43,8 @@ use rbr_render::{
     CarTurntableOverlay, HUD_SCALE_MAX, HUD_SCALE_MIN, HudBannerDisplay, HudBannerKind,
     HudCustomization, MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState,
     MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone, PaceNoteEditorLabels,
-    PostStageResultsOverlay, ReplayTheaterLabels, StageMinimapPreview, TurntableCarKey, TyreKind,
-    UiLocaleLabels, menu_hit_test,
+    PostStageResultsOverlay, ReplayTheaterLabels, StageMinimapPreview, StageWear, TurntableCarKey,
+    TyreKind, UiLocaleLabels, menu_hit_test,
 };
 use winit::keyboard::KeyCode;
 
@@ -349,6 +349,8 @@ pub struct LauncherMenu {
     pub selected_car: usize,
     pub focus: MenuFocusPane,
     pub condition_idx: usize,
+    /// Active retail stage surface wear selector (`RR2-5`: 0=New, 1=Normal, 2=Worn).
+    pub wear_idx: usize,
     pub countdown_enabled: bool,
     pub ghost_enabled: bool,
     pub status_message: Option<String>,
@@ -612,6 +614,7 @@ impl LauncherMenu {
             selected_car,
             focus: MenuFocusPane::Stages,
             condition_idx,
+            wear_idx: 1,
             countdown_enabled,
             ghost_enabled: true,
             status_message: None,
@@ -720,6 +723,7 @@ impl LauncherMenu {
             selected_car: 0,
             focus: MenuFocusPane::Stages,
             condition_idx: 0,
+            wear_idx: 1,
             countdown_enabled: true,
             ghost_enabled: true,
             status_message: None,
@@ -1676,6 +1680,34 @@ impl LauncherMenu {
     #[must_use]
     pub fn current_condition(&self) -> &'static str {
         CONDITIONS[self.condition_idx % CONDITIONS.len()]
+    }
+
+    /// Returns the selected retail road surface wear variant (`RR2-5`: New / Normal / Worn).
+    #[must_use]
+    pub fn current_wear(&self) -> StageWear {
+        match self.wear_idx % 3 {
+            0 => StageWear::New,
+            2 => StageWear::Worn,
+            _ => StageWear::Normal,
+        }
+    }
+
+    /// Sets the active road surface wear variant (`RR2-5`).
+    pub fn set_wear(&mut self, wear: StageWear) {
+        self.wear_idx = match wear {
+            StageWear::New => 0,
+            StageWear::Normal => 1,
+            StageWear::Worn => 2,
+        };
+    }
+
+    #[must_use]
+    pub fn current_wear_label(&self) -> &'static str {
+        match self.current_wear() {
+            StageWear::New => "NEW",
+            StageWear::Normal => "NORMAL",
+            StageWear::Worn => "WORN",
+        }
     }
 
     fn resolve_stage_surface_strict(&self, vfs_opt: Option<&RbrVfs>) -> StageSurfaceResolution {
@@ -2718,6 +2750,11 @@ impl LauncherMenu {
             KeyCode::KeyV => {
                 self.condition_idx = (self.condition_idx + 1) % CONDITIONS.len();
                 self.reload_setup_for_selected_car();
+                MenuCommand::None
+            }
+            KeyCode::KeyU => {
+                self.wear_idx = (self.wear_idx + 1) % 3;
+                self.status_message = Some(format!("SURFACE WEAR: {}", self.current_wear_label()));
                 MenuCommand::None
             }
             KeyCode::KeyP => {
@@ -4459,7 +4496,14 @@ impl LauncherMenu {
             selected_stage: self.selected_stage,
             selected_car: self.selected_car,
             focus: self.focus,
-            condition_label: self.current_condition().to_uppercase(),
+            condition_label: match self.current_wear() {
+                StageWear::Normal => self.current_condition().to_uppercase(),
+                _ => format!(
+                    "{} / {}",
+                    self.current_condition().to_uppercase(),
+                    self.current_wear_label()
+                ),
+            },
             countdown_enabled: self.countdown_enabled,
             ghost_enabled: self.ghost_enabled,
             has_pb_replay: self.pb_replay_for_selected_stage().is_some(),

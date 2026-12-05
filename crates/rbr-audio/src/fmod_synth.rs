@@ -100,6 +100,8 @@ pub struct FmodPcmLoop {
     pub loop_start: f64,
     pub loop_end: f64,
     pub fade_len: f64,
+    /// `true` when FSB5 metadata carried explicit `loop_points` (`RA2-2`).
+    pub has_explicit_loop_points: bool,
 }
 
 impl FmodPcmLoop {
@@ -125,13 +127,13 @@ impl FmodPcmLoop {
         });
         let n = samples.len();
         let max_pos = (n - 1) as f64;
-        let (l0, l1) = match dec.loop_points {
-            Some((s, e)) if e > s + 16 && (e as usize) < n => (f64::from(s), f64::from(e)),
+        let (l0, l1, has_explicit_loop_points) = match dec.loop_points {
+            Some((s, e)) if e > s + 16 && (e as usize) < n => (f64::from(s), f64::from(e), true),
             _ => {
                 if n >= 64 {
-                    ((n as f64) * 0.08, (n as f64) * 0.92)
+                    ((n as f64) * 0.08, (n as f64) * 0.92, false)
                 } else {
-                    (0.0, max_pos.max(1.0))
+                    (0.0, max_pos.max(1.0), false)
                 }
             }
         };
@@ -144,7 +146,20 @@ impl FmodPcmLoop {
             loop_start: l0.clamp(0.0, max_pos),
             loop_end: l1.clamp(1.0, max_pos.max(1.0)),
             fade_len,
+            has_explicit_loop_points,
         })
+    }
+
+    /// Returns effective `(loop_start, loop_end)` bounds (`RA2-2`): multi-variant looping `MUIT`
+    /// playlists whose FSB5 sample lacks explicit `loop_points` play the full uncropped clip
+    /// `0..samples.len()-1` rather than cropping ±8%.
+    #[inline]
+    pub(crate) fn effective_loop_bounds(&self, is_multi_variant: bool) -> (f64, f64) {
+        if is_multi_variant && !self.has_explicit_loop_points {
+            (0.0, (self.samples.len().saturating_sub(1) as f64).max(1.0))
+        } else {
+            (self.loop_start, self.loop_end)
+        }
     }
 
     /// Creates a synthetic `FmodPcmLoop` directly from mono PCM samples (for unit/invariant tests).
@@ -310,11 +325,17 @@ impl FmodVoiceLayer {
             .max_by(|(_, a), (_, b)| a.weight.total_cmp(&b.weight))
             .map_or(0, |(i, _)| i);
 
+        let is_multi_variant = variants.len() > 1;
         let initial_phase_frac = (layer_idx as f64 * 0.371) % 1.0;
         let phase = if inst.loop_count < 0 {
             let pcm = &variants[initial_variant].pcm;
-            let span = (pcm.loop_end - pcm.loop_start).max(1.0);
-            pcm.loop_start + initial_phase_frac * span
+            if is_multi_variant && !pcm.has_explicit_loop_points {
+                0.0
+            } else {
+                let (l0, l1) = pcm.effective_loop_bounds(is_multi_variant);
+                let span = (l1 - l0).max(1.0);
+                l0 + initial_phase_frac * span
+            }
         } else {
             0.0
         };
@@ -389,9 +410,15 @@ impl FmodVoiceLayer {
         self.smooth_pitch = 1.0;
         self.target_pitch = 1.0;
         if self.loop_count < 0 {
+            let is_multi_variant = self.variants.len() > 1;
             let pcm = &self.variants[self.active_variant].pcm;
-            let span = (pcm.loop_end - pcm.loop_start).max(1.0);
-            self.phase = pcm.loop_start + self.initial_phase_frac * span;
+            if is_multi_variant && !pcm.has_explicit_loop_points {
+                self.phase = 0.0;
+            } else {
+                let (l0, l1) = pcm.effective_loop_bounds(is_multi_variant);
+                let span = (l1 - l0).max(1.0);
+                self.phase = l0 + self.initial_phase_frac * span;
+            }
         } else {
             self.phase = 0.0;
         }
@@ -662,9 +689,11 @@ impl FmodVoiceLayer {
             return (0.0, 0.0);
         }
 
+        let is_multi_variant = self.variants.len() > 1;
         let (pcm_sr, loop_start, loop_end) = {
             let pcm = &self.variants[self.active_variant].pcm;
-            (pcm.sample_rate, pcm.loop_start, pcm.loop_end)
+            let (l0, l1) = pcm.effective_loop_bounds(is_multi_variant);
+            (pcm.sample_rate, l0, l1)
         };
         let inc = f64::from(self.smooth_pitch * doppler_pitch * (pcm_sr / out_sample_rate));
         if !inc.is_finite() || inc <= 0.0 {
@@ -676,15 +705,16 @@ impl FmodVoiceLayer {
             self.phase = loop_start;
         }
         if self.phase >= loop_end {
-            if self.variants.len() > 1 {
+            if is_multi_variant {
                 // Looping `MUIT` playlist (`loop_count < 0`, `PLST` len >= 2): cycle weighted
                 // variant on loop wrap and update variant volume/pitch targets (zero RT allocs).
                 let overflow = (self.phase - loop_end).max(0.0);
                 let prev_variant = self.active_variant;
                 self.active_variant = self.pick_weighted_variant();
                 let next_pcm = &self.variants[self.active_variant].pcm;
-                let next_span = (next_pcm.loop_end - next_pcm.loop_start).max(1.0);
-                self.phase = next_pcm.loop_start + overflow.rem_euclid(next_span);
+                let (next_l0, next_l1) = next_pcm.effective_loop_bounds(true);
+                let next_span = (next_l1 - next_l0).max(1.0);
+                self.phase = next_l0 + overflow.rem_euclid(next_span);
                 if self.active_variant != prev_variant {
                     let eval_p = self.last_eval_params;
                     self.recompute_variant_targets(&eval_p, false);
@@ -696,17 +726,39 @@ impl FmodVoiceLayer {
         }
 
         let pcm = &self.variants[self.active_variant].pcm;
+        let (cur_l0, cur_l1) = pcm.effective_loop_bounds(is_multi_variant);
         let eff_inc = f64::from(
             self.smooth_pitch * doppler_pitch * (pcm.sample_rate / out_sample_rate),
         );
         let (mut l, mut r) = pcm.sample_stereo(self.phase, eff_inc);
-        let dist_to_end = pcm.loop_end - self.phase;
-        if pcm.fade_len >= 8.0 && dist_to_end < pcm.fade_len {
-            let t = ((pcm.fade_len - dist_to_end) / pcm.fade_len).clamp(0.0, 1.0) as f32;
-            let w = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
-            let (ll, lr) = pcm.sample_stereo(pcm.loop_start - dist_to_end, eff_inc);
-            l = l * (1.0 - w) + ll * w;
-            r = r * (1.0 - w) + lr * w;
+        let dist_to_end = (cur_l1 - self.phase).max(0.0);
+        if !is_multi_variant {
+            // Single-clip loop: cosine crossfade tail into loop start.
+            if pcm.fade_len >= 8.0 && dist_to_end < pcm.fade_len {
+                let t = ((pcm.fade_len - dist_to_end) / pcm.fade_len).clamp(0.0, 1.0) as f32;
+                let w = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+                let (ll, lr) = pcm.sample_stereo(pcm.loop_start - dist_to_end, eff_inc);
+                l = l * (1.0 - w) + ll * w;
+                r = r * (1.0 - w) + lr * w;
+            }
+        } else if !pcm.has_explicit_loop_points {
+            // Multi-variant `MUIT` playlist (`RA2-2`): play full uncropped one-shot bounds and
+            // NEVER crossfade clip A's tail into clip A's own start; apply a tiny boundary micro-
+            // taper (<= 32 samples) to prevent step clicks on variant handoff.
+            let cur_span = (cur_l1 - cur_l0).max(1.0);
+            let edge = 32.0f64.min(cur_span * 0.05);
+            if edge >= 4.0 {
+                let dist_from_start = (self.phase - cur_l0).max(0.0);
+                let edge_gain = if dist_from_start < edge {
+                    (dist_from_start / edge) as f32
+                } else if dist_to_end < edge {
+                    (dist_to_end / edge) as f32
+                } else {
+                    1.0
+                };
+                l *= edge_gain;
+                r *= edge_gain;
+            }
         }
 
         (l * self.smooth_gain, r * self.smooth_gain)

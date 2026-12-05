@@ -296,6 +296,8 @@ mod macos {
     const FFEFF_CARTESIAN: u32 = 0x0000_0010;
     const FFEP_TYPESPECIFICPARAMS: u32 = 0x0000_0100;
     const FFEP_NORESTART: u32 = 0x4000_0000;
+    /// Apple `ForceFeedbackConstants.h`: driver cannot live-update a playing effect with `FFEP_NORESTART`.
+    const FFERR_EFFECTPLAYING: i32 = 0x8004_0208u32 as i32;
     const FFJOFS_X: u32 = 0;
     const FFSFFC_RESET: u32 = 0x0000_0001;
     const FFSFFC_SETACTUATORSON: u32 = 0x0000_0010;
@@ -583,19 +585,29 @@ mod macos {
             };
             // SAFETY: `self.effect` is a live `FFEffectObjectReference`; `eff_def` and `cf_params`
             // remain valid for the duration of the synchronous `FFEffectSetParameters` call.
-            let hr = unsafe {
+            // Per Apple `ForceFeedback.h` (`RR2-1`), drivers that cannot live-update a playing
+            // effect return `FFERR_EFFECTPLAYING` (`0x80040208`) when `FFEP_NORESTART` is passed;
+            // retry without `FFEP_NORESTART` so the driver stops, updates, and restarts cleanly,
+            // and treat all non-negative HRESULTs (`FF_OK`, `FF_TRUNCATED = 0x8`,
+            // `FF_EFFECTRESTARTED = 0x4`, `FF_TRUNCATEDANDRESTARTED = 0xC`) as success.
+            let mut hr = unsafe {
                 (self.fn_set_params)(
                     self.effect,
                     &mut eff_def,
                     FFEP_TYPESPECIFICPARAMS | FFEP_NORESTART,
                 )
             };
-            if hr != FF_OK {
+            if hr == FFERR_EFFECTPLAYING {
+                hr = unsafe {
+                    (self.fn_set_params)(self.effect, &mut eff_def, FFEP_TYPESPECIFICPARAMS)
+                };
+            }
+            if hr < 0 {
                 return false;
             }
             if !self.started {
                 let start_hr = unsafe { (self.fn_start)(self.effect, 1, 0) };
-                if start_hr != FF_OK {
+                if start_hr < 0 {
                     return false;
                 }
                 self.started = true;
@@ -627,6 +639,120 @@ mod macos {
 }
 
 // =================================================================================================
+// Linux `<linux/input.h>` `struct ff_effect` ABI (`RR2-1`: pointer-aligned `union u` at offset 16)
+// =================================================================================================
+#[cfg(any(target_os = "linux", test))]
+mod linux_abi {
+    pub(super) const FF_CONSTANT: u16 = 0x52;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct FfTrigger {
+        pub(super) button: u16,
+        pub(super) interval: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct FfReplay {
+        pub(super) length: u16,
+        pub(super) delay: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct FfEnvelope {
+        pub(super) attack_length: u16,
+        pub(super) attack_level: u16,
+        pub(super) fade_length: u16,
+        pub(super) fade_level: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct FfConstantEffect {
+        pub(super) level: i16,
+        pub(super) envelope: FfEnvelope,
+    }
+
+    /// Matches `<linux/input.h>` `struct ff_periodic_effect` strictly to give `FfEffectUnion`
+    /// exact kernel alignment (`align_of::<*const i16>()`) and size (`32 B` on 64-bit, `28 B` on 32-bit).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    pub(super) struct FfPeriodicEffectLayout {
+        waveform: u16,
+        period: u16,
+        magnitude: i16,
+        offset: i16,
+        phase: u16,
+        envelope: FfEnvelope,
+        custom_len: u32,
+        custom_data: *const i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    pub(super) union FfEffectUnion {
+        pub(super) constant: FfConstantEffect,
+        _periodic_layout: FfPeriodicEffectLayout,
+    }
+
+    /// Exact ABI mirror of Linux `<linux/input.h>` `struct ff_effect` (`48 B` on 64-bit, `44 B` on
+    /// 32-bit; `u.constant.level` at byte offset `16` on both 64-bit and 32-bit!).
+    #[repr(C)]
+    pub(super) struct FfEffectConstant {
+        pub(super) kind: u16,
+        pub(super) id: i16,
+        pub(super) direction: u16,
+        pub(super) trigger: FfTrigger,
+        pub(super) replay: FfReplay,
+        pub(super) u: FfEffectUnion,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(std::mem::size_of::<FfEffectConstant>() == 48);
+        assert!(std::mem::offset_of!(FfEffectConstant, u) == 16);
+    };
+    #[cfg(target_pointer_width = "32")]
+    const _: () = {
+        assert!(std::mem::size_of::<FfEffectConstant>() == 44);
+        assert!(std::mem::offset_of!(FfEffectConstant, u) == 16);
+    };
+
+    pub(super) fn make_constant_effect(id: i16, level: i16) -> FfEffectConstant {
+        // Zero-initialize the full union first so trailing padding/bytes never leak stack garbage.
+        // SAFETY: `FfEffectConstant` is a plain-old-data C struct whose all-zero bit pattern is valid.
+        let mut eff: FfEffectConstant = unsafe { std::mem::zeroed() };
+        eff.kind = FF_CONSTANT;
+        eff.id = id;
+        eff.direction = 0x4000; // 90 deg (X-axis steering wheel)
+        eff.trigger = FfTrigger {
+            button: 0,
+            interval: 0,
+        };
+        eff.replay = FfReplay {
+            length: 0,
+            delay: 0,
+        };
+        eff.u = FfEffectUnion {
+            constant: FfConstantEffect {
+                level,
+                envelope: FfEnvelope {
+                    attack_length: 0,
+                    attack_level: 0,
+                    fade_length: 0,
+                    fade_level: 0,
+                },
+            },
+        };
+        eff
+    }
+}
+
+// =================================================================================================
 // Linux native backend: `/dev/input/event*` `EVIOCSFF` `FF_CONSTANT`
 // =================================================================================================
 #[cfg(target_os = "linux")]
@@ -636,50 +762,15 @@ mod linux {
     use std::io::Write;
     use std::os::fd::AsRawFd;
 
+    use super::linux_abi::{FF_CONSTANT, FfEffectConstant, make_constant_effect};
     use super::{ConstantForceBackend, compute_linux_ff_level};
 
     const EV_FF: u16 = 0x15;
-    const FF_CONSTANT: u16 = 0x52;
-    const EVIOCSFF: c_ulong = 0x4030_4580; // _IOW('E', 0x80, struct ff_effect) (48 bytes)
+    /// `_IOW('E', 0x80, struct ff_effect)` (`0x4030_4580` on 64-bit, `0x402C_4580` on 32-bit).
+    const EVIOCSFF: c_ulong =
+        0x4000_4580 | ((std::mem::size_of::<FfEffectConstant>() as c_ulong) << 16);
     const EVIOCRMFF: c_ulong = 0x4004_4581; // _IOW('E', 0x81, int)
     const EVIOCGBIT_FF_16: c_ulong = 0x8010_4535; // _IOC(_IOC_READ, 'E', 0x20 + EV_FF, 16)
-
-    #[repr(C)]
-    struct FfTrigger {
-        button: u16,
-        interval: u16,
-    }
-
-    #[repr(C)]
-    struct FfReplay {
-        length: u16,
-        delay: u16,
-    }
-
-    #[repr(C)]
-    struct FfEnvelope {
-        attack_length: u16,
-        attack_level: u16,
-        fade_length: u16,
-        fade_level: u16,
-    }
-
-    #[repr(C)]
-    struct FfConstantEffect {
-        level: i16,
-        envelope: FfEnvelope,
-    }
-
-    #[repr(C)]
-    struct FfEffectConstant {
-        kind: u16,
-        id: i16,
-        direction: u16,
-        trigger: FfTrigger,
-        replay: FfReplay,
-        u: FfConstantEffect,
-        _pad: [u8; 22], // total struct size == 48 bytes matching Linux `struct ff_effect`
-    }
 
     #[repr(C)]
     struct InputEvent {
@@ -762,32 +853,6 @@ mod linux {
                 )
             };
             self.file.write_all(bytes).is_ok()
-        }
-    }
-
-    fn make_constant_effect(id: i16, level: i16) -> FfEffectConstant {
-        FfEffectConstant {
-            kind: FF_CONSTANT,
-            id,
-            direction: 0x4000, // East (+X steering axis; negative level reverses direction)
-            trigger: FfTrigger {
-                button: 0,
-                interval: 0,
-            },
-            replay: FfReplay {
-                length: 0, // infinite duration
-                delay: 0,
-            },
-            u: FfConstantEffect {
-                level,
-                envelope: FfEnvelope {
-                    attack_length: 0,
-                    attack_level: 0,
-                    fade_length: 0,
-                    fade_level: 0,
-                },
-            },
-            _pad: [0u8; 22],
         }
     }
 
@@ -913,5 +978,22 @@ mod tests {
         );
         assert_eq!(*recorded.last().unwrap(), 0, "stop/drop must zero motor torque");
         assert!(*stops.lock().unwrap() >= 1, "stop/drop must invoke backend stop()");
+
+        // RR2-1: Linux `<linux/input.h>` `struct ff_effect` ABI verification:
+        // `u` union must sit at byte offset 16 (not 14!), total size 48 B on 64-bit, and
+        // `level` must land at exact bytes `[16..18]` with zeroed trailing bytes.
+        let eff = linux_abi::make_constant_effect(7, -12_345);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of_val(&eff), 48);
+        assert_eq!(std::mem::offset_of!(linux_abi::FfEffectConstant, u), 16);
+        let raw = unsafe {
+            std::slice::from_raw_parts(
+                (&eff as *const linux_abi::FfEffectConstant).cast::<u8>(),
+                std::mem::size_of_val(&eff),
+            )
+        };
+        assert_eq!(u16::from_ne_bytes([raw[0], raw[1]]), linux_abi::FF_CONSTANT);
+        assert_eq!(i16::from_ne_bytes([raw[2], raw[3]]), 7);
+        assert_eq!(i16::from_ne_bytes([raw[16], raw[17]]), -12_345);
     }
 }

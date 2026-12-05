@@ -651,6 +651,7 @@ fn rt_discrete_admission_512_knot_curves_zero_alloc_and_sub_millisecond() {
             loop_start: 0.0,
             loop_end: 256.0,
             fade_len: 0.0,
+            has_explicit_loop_points: true,
         }),
     );
 

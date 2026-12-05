@@ -581,12 +581,23 @@ impl EngineSynth {
         out_sample_rate: f32,
         doppler_pitch: f32,
     ) -> (f32, f32) {
-        self.next_stereo_sample_attenuated(params, out_sample_rate, doppler_pitch, 1.0, 1.0, 1.0)
+        self.next_stereo_sample_attenuated(
+            params,
+            out_sample_rate,
+            doppler_pitch,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+        )
     }
 
     /// Synthesizes one stereo sample `(L, R)` with explicit `Audio/Ingame.ini` 3D distance
-    /// attenuations for non-FMOD `[SOUNDDEF::EXHAUST]`, `[SOUNDDEF::TURBO]`, and
-    /// `[SOUNDDEF::TRANSMISSION]` buses (FMOD banks apply their own authored 3D curves).
+    /// attenuations and `audio.ini [AMP::SOUNDS]` per-channel gains (`Engine`, `Turbo`,
+    /// `EngineTransmission`/`TransmissionDiff`, `RBR!0x004b0f71..0x004b11a3`, `RA2-3`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn next_stereo_sample_attenuated(
         &mut self,
         params: &AudioVehicleParams,
@@ -595,6 +606,9 @@ impl EngineSynth {
         exhaust_atten: f32,
         turbo_atten: f32,
         trans_atten: f32,
+        amp_engine: f32,
+        amp_turbo: f32,
+        amp_trans: f32,
     ) -> (f32, f32) {
         let sr = normalize_sample_rate(out_sample_rate);
         let doppler = sanitize_f32(doppler_pitch, 1.0).clamp(0.5, 2.0);
@@ -611,6 +625,9 @@ impl EngineSynth {
             exhaust_atten.clamp(0.0, 1.0),
             turbo_atten.clamp(0.0, 1.0),
             trans_atten.clamp(0.0, 1.0),
+            sanitize_f32(amp_engine, 1.0).clamp(0.0, 4.0),
+            sanitize_f32(amp_turbo, 1.0).clamp(0.0, 4.0),
+            sanitize_f32(amp_trans, 1.0).clamp(0.0, 4.0),
         );
         (s, s)
     }
@@ -645,9 +662,10 @@ impl EngineSynth {
         if let Some(fmod) = &mut self.fmod_synth {
             return fmod.next_sample(&params, sr);
         }
-        self.next_eng_or_fallback(&params, sr, 1.0, 1.0, 1.0, 1.0)
+        self.next_eng_or_fallback(&params, sr, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn next_eng_or_fallback(
         &mut self,
         params: &AudioVehicleParams,
@@ -656,6 +674,9 @@ impl EngineSynth {
         exhaust_atten: f32,
         turbo_atten: f32,
         trans_atten: f32,
+        amp_engine: f32,
+        amp_turbo: f32,
+        amp_trans: f32,
     ) -> f32 {
         let raw_rpm = sanitize_f32(params.engine_rpm, 0.0);
         if raw_rpm < 100.0 {
@@ -698,7 +719,7 @@ impl EngineSynth {
         //    - Outside cabin: bypass interior LP; apply `200 Hz` low-shelf ONLY above `2500 RPM`,
         //      attenuated by `[SOUNDDEF::EXHAUST]` 3D distance rolloff.
         let eng_out = if interior_view {
-            (self.cabin_lp.process(eqed) * 2.0).clamp(-1.5, 1.5)
+            (self.cabin_lp.process(eqed) * 2.0).clamp(-1.5, 1.5) * amp_engine
         } else {
             let shelf_mix = ((rpm_clamped - 2500.0) / 500.0).clamp(0.0, 1.0);
             let shelved = if shelf_mix > 1e-4 {
@@ -708,40 +729,47 @@ impl EngineSynth {
                 self.low_shelf.process(eqed);
                 eqed
             };
-            shelved * exhaust_atten
+            shelved * exhaust_atten * amp_engine
         };
 
         // 3. Authentic `Audio/Cars/Effects/turbo.wav` loop (strictly gated by `boost_norm > 0`
         //    so naturally-aspirated cars emit zero turbo whistle!).
+        //    Retail `RBR!0x004b0f71..0x004b0f87` (`RA2-3`): scales by `amp.turbo` (`0.2`) and
+        //    multiplies by `0x730804` (`1/3`) outside the cabin (`1.0` inside).
         let boost = sanitize_f32(params.boost_norm, 0.0).clamp(0.0, 1.0);
         let turbo_out = if boost > 1e-4
             && turbo_atten > 1e-4
+            && amp_turbo > 1e-4
             && let Some(tloop) = &mut self.turbo_loop
         {
             let pitch = (0.65 + boost * 1.15) * doppler_pitch;
             let gain = boost
                 * (0.12 + 0.14 * load)
-                * if interior_view { 0.85 } else { 1.0 }
-                * turbo_atten;
+                * if interior_view { 1.0 } else { 1.0 / 3.0 }
+                * turbo_atten
+                * amp_turbo;
             tloop.next_sample(pitch, sr) * gain
         } else {
             0.0
         };
 
-        // 4. Authentic `Audio/Cars/Effects/trans.wav` gearbox/diff whine (active in gear while moving).
+        // 4. Authentic `Audio/Cars/Effects/trans.wav` gearbox/diff whine (`RBR!0x004b0fe1`, `0x004b1010`):
+        //    active in gear while moving, scaled by `audio.ini [AMP::SOUNDS]` transmission gains.
         let speed_mps = sanitize_f32(params.speed_mps, 0.0)
             .abs()
             .max(sanitize_f32(params.wheel_speed_kmh, 0.0).abs() / 3.6);
         let trans_out = if params.gear_idx != 1
             && speed_mps > 0.5
             && trans_atten > 1e-4
+            && amp_trans > 1e-4
             && let Some(trloop) = &mut self.trans_loop
         {
             let pitch = (0.55 + (speed_mps / 45.0).clamp(0.0, 1.45)) * doppler_pitch;
             let gain = (speed_mps / 32.0).clamp(0.0, 1.0)
                 * (0.05 + 0.09 * load)
                 * if interior_view { 1.0 } else { 0.45 }
-                * trans_atten;
+                * trans_atten
+                * amp_trans;
             trloop.next_sample(pitch, sr) * gain
         } else {
             0.0

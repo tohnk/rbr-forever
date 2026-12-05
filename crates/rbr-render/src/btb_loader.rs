@@ -577,6 +577,7 @@ pub fn load_btb_stage_with_cache(
                                     uv1,
                                     uv2,
                                     uv3,
+                                    weights: [0.0, 0.0],
                                 });
                                 per_mat_min[mat_idx] = per_mat_min[mat_idx].min(lp);
                                 per_mat_max[mat_idx] = per_mat_max[mat_idx].max(lp);
@@ -845,6 +846,7 @@ pub fn load_btb_stage_with_cache(
                             uv1,
                             uv2,
                             uv3,
+                            weights: [0.0, 0.0],
                         });
                         vert_dedup.insert(key, next_id);
                         next_id

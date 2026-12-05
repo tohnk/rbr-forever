@@ -92,7 +92,8 @@ use rbr_render::{
     REPLAY_SPEED_STEPS, RenderError, Renderer, RendererConfig, ReplayCameraPill,
     ReplayKeyframeMarker, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
     ReplayTheaterOverlay, SceneData, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
-    StageLoadOptions, StartClockDisplayState, TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay,
+    StageLoadOptions, StageWear, StartClockDisplayState, TELEMETRY_GRAPH_CAPACITY,
+    TelemetryGraphOverlay,
     TelemetryGraphSample, TurntableCarKey, TurntablePose, TyreKind, VehicleLightState,
     WheelEffectInput, WindscreenOverlayInput, adapter_supports_hdr_msaa_4x, global_asset_cache,
     load_car_into_scene_with_cache, load_stage_with_cache, menu_hit_test,
@@ -160,6 +161,7 @@ struct CliArgs {
     tyre: Option<TyreKind>,
     condition: String,
     condition_explicit: bool,
+    wear: StageWear,
     wet_water_override: Option<bool>,
     weather: Option<WeatherPresetKind>,
     night_dusk: f32,
@@ -202,6 +204,7 @@ impl CliArgs {
             tyre: None,
             condition: "dry".to_string(),
             condition_explicit: false,
+            wear: StageWear::Normal,
             wet_water_override: None,
             weather: None,
             night_dusk: 0.0,
@@ -286,6 +289,7 @@ where
     let mut tyre = None;
     let mut condition = "dry".to_string();
     let mut condition_explicit = false;
+    let mut wear = StageWear::Normal;
     let mut weather = None;
     let mut night_dusk = 0.0f32;
     let mut camera = CameraPreset::Start;
@@ -329,6 +333,19 @@ where
             "--condition" => {
                 condition = args.next().ok_or("--condition requires a value")?;
                 condition_explicit = true;
+            }
+            "--wear" => {
+                let v = args.next().ok_or("--wear requires a value")?;
+                wear = match v.to_ascii_lowercase().as_str() {
+                    "new" => StageWear::New,
+                    "normal" => StageWear::Normal,
+                    "worn" => StageWear::Worn,
+                    _ => {
+                        return Err(format!(
+                            "unknown --wear '{v}' (expected new|normal|worn)"
+                        ));
+                    }
+                };
             }
             "--weather" => {
                 let v = args.next().ok_or("--weather requires a value")?;
@@ -472,6 +489,7 @@ where
         tyre,
         condition,
         condition_explicit,
+        wear,
         wet_water_override: None,
         weather,
         night_dusk,
@@ -851,6 +869,7 @@ struct ReplayRig<A = Option<AudioEngine>> {
     redline_rpm: f32,
     upshift_rpm: [f32; 8],
     max_gear_idx: usize,
+    has_turbo: bool,
     director_active: bool,
     director_track: ReplayDirectorTrack,
     director_pose_edited: bool,
@@ -906,6 +925,7 @@ impl<A> ReplayRig<A> {
             redline_rpm: self.redline_rpm,
             upshift_rpm: self.upshift_rpm,
             max_gear_idx: self.max_gear_idx,
+            has_turbo: self.has_turbo,
             director_active: self.director_active,
             director_track: self.director_track,
             director_pose_edited: self.director_pose_edited,
@@ -1908,6 +1928,7 @@ fn sanitize_cli_for_menu_launch(base: &CliArgs) -> CliArgs {
     next.tyre = None;
     next.condition = "dry".to_string();
     next.condition_explicit = false;
+    next.wear = StageWear::Normal;
     next.wet_water_override = None;
     next.weather = None;
     next.night_dusk = 0.0;
@@ -2335,6 +2356,7 @@ fn build_replay_scene_from_recording_prepared(
 
     let mut stage_opts = StageLoadOptions::new(&rec.header.stage_spec);
     stage_opts.condition = stage_condition.to_string();
+    stage_opts.wear = cli.wear;
     let mut scene = load_stage_with_cache(
         &cli.game_root,
         &stage_opts,
@@ -2464,7 +2486,7 @@ fn build_replay_scene_from_recording_prepared(
     let digidash_layout = Arc::new(load_digidash_layout(&cli.game_root, 1280));
     let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, 1280));
     let timeline = analyze_replay_timeline(&rec, &driveline, Some(&sess_for_dl.markers));
-    let (replay_redline_rpm, replay_upshift_rpm, replay_max_gear_idx) = {
+    let (replay_redline_rpm, replay_upshift_rpm, replay_max_gear_idx, replay_has_turbo) = {
         let vfs_opt = match vfs_cache {
             Some(vc) => vc.get_or_open(&cli.game_root).ok().map(|(v, _)| v),
             None => RbrVfs::open_game_root(&cli.game_root).ok().map(Arc::new),
@@ -2484,8 +2506,9 @@ fn build_replay_scene_from_recording_prepared(
                 cfg.engine.rpm_limit.max(3000.0),
                 cfg.engine.upshift_rpm,
                 cfg.drive.gear_ratios.len().saturating_sub(1).max(2),
+                cfg.engine.is_turbo,
             ),
-            None => (7800.0, [0.0; 8], 7),
+            None => (7800.0, [0.0; 8], 7, false),
         }
     };
 
@@ -2524,6 +2547,7 @@ fn build_replay_scene_from_recording_prepared(
             redline_rpm: replay_redline_rpm,
             upshift_rpm: replay_upshift_rpm,
             max_gear_idx: replay_max_gear_idx,
+            has_turbo: replay_has_turbo,
             director_active: false,
             director_track,
             director_pose_edited: false,
@@ -4102,6 +4126,7 @@ fn build_scene_and_rig_prepared(
     let mut scene = if let Some(stem) = &cli.stage {
         let mut opts = StageLoadOptions::new(stem);
         opts.condition.clone_from(&cli.condition);
+        opts.wear = cli.wear;
         load_stage_with_cache(
             &cli.game_root,
             &opts,
@@ -4587,6 +4612,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             !cli.no_countdown,
             cli.open_menu,
         );
+        menu.set_wear(cli.wear);
         if let Some(tab) = cli.menu_tab {
             menu.active_tab = tab;
         }
@@ -4617,6 +4643,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         !cli.no_countdown,
         cli.open_menu,
     );
+    menu.set_wear(cli.wear);
     if let Some(tab) = cli.menu_tab {
         menu.active_tab = tab;
     }
@@ -8927,7 +8954,7 @@ impl ViewerApp {
                     return false;
                 }
                 let sanitized_cli = sanitize_cli_for_menu_launch(&self.cli);
-                let next_cli = apply_launch_drive_to_cli(
+                let mut next_cli = apply_launch_drive_to_cli(
                     &sanitized_cli,
                     stage_spec.clone(),
                     car_sgc.clone(),
@@ -8936,6 +8963,7 @@ impl ViewerApp {
                     countdown,
                     ghost_replay,
                 );
+                next_cli.wear = self.menu.current_wear();
                 let voice_pack = self.menu.active_voice_pack_id();
                 let pn_style = self.menu.active_pacenote_style();
                 let pn_lead = self.menu.pacenote_lead_s;
@@ -9288,6 +9316,7 @@ impl ViewerApp {
                     return false;
                 }
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
+                rcli.wear = self.menu.current_wear();
                 let resolved_cond = resolve_rpl_condition(&rcli, &rpl).to_string();
                 if self.async_loading {
                     let stage_spec_hint = if rpl.stage_id > 0 {
@@ -10454,6 +10483,7 @@ impl ViewerApp {
                         doppler_ratio,
                         source_pan,
                         wheel_pans,
+                        has_turbo: rrig.has_turbo,
                     });
                     if !discontinuity && !rrig.player.paused && new_gear != old_gear {
                         audio.handle_stage_events(&[StageEvent::GearChanged {
@@ -17493,6 +17523,7 @@ mod tests {
                 redline_rpm: 7800.0,
                 upshift_rpm: [0.0; 8],
                 max_gear_idx: 7,
+                has_turbo: false,
                 director_active: false,
                 director_track: rbr_gameplay::ReplayDirectorTrack::default(),
                 director_pose_edited: false,
@@ -23332,6 +23363,7 @@ mod tests {
             redline_rpm: 7800.0,
             upshift_rpm: [0.0; 8],
             max_gear_idx: 7,
+            has_turbo: false,
             director_active: false,
             director_track: rbr_gameplay::ReplayDirectorTrack::default(),
             director_pose_edited: false,
@@ -23621,6 +23653,7 @@ mod tests {
             redline_rpm: 7800.0,
             upshift_rpm: [0.0; 8],
             max_gear_idx: 7,
+            has_turbo: false,
             director_active: false,
             director_track,
             director_pose_edited: false,
@@ -26308,6 +26341,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             uv1: [0.0; 2],
             uv2: [0.0; 2],
             uv3: [0.0; 2],
+            weights: [0.0; 2],
         });
         let mut renderer = rbr_render::Renderer::new_headless(&sc).expect("backseat renderer");
         let in_cockpit = super::DriveCameraMode::Backseat == super::DriveCameraMode::Cockpit;
@@ -26434,6 +26468,67 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             app.trigger_sector_jump(rbr_gameplay::PracticeSector::Start),
             "RG2-3: practice-tainted StopControl should still permit practice sector jump"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn heldout_rerbr_round2_stage_wear_plumbing_rr2_5() {
+        use rbr_render::StageWear;
+        use winit::keyboard::KeyCode;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.lbs").is_file() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_rr2_5_wear_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).expect("mkdir tmp saves");
+
+        // 1. LauncherMenu defaults to Normal (`condition_label == "DRY"`), KeyU cycles Normal -> Worn -> New -> Normal.
+        let mut menu = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            Some("Maps/track-41_O"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            false,
+            true,
+        );
+        assert_eq!(menu.current_wear(), StageWear::Normal);
+        assert_eq!(menu.to_overlay_state().condition_label, "DRY");
+
+        let _ = menu.handle_key(KeyCode::KeyU, false);
+        assert_eq!(menu.current_wear(), StageWear::Worn);
+        assert_eq!(menu.to_overlay_state().condition_label, "DRY / WORN");
+
+        let _ = menu.handle_key(KeyCode::KeyU, false);
+        assert_eq!(menu.current_wear(), StageWear::New);
+        assert_eq!(menu.to_overlay_state().condition_label, "DRY / NEW");
+
+        let _ = menu.handle_key(KeyCode::KeyU, false);
+        assert_eq!(menu.current_wear(), StageWear::Normal);
+        assert_eq!(menu.to_overlay_state().condition_label, "DRY");
+
+        // 2. CLI `--wear worn` parses cleanly and feeds `StageWear::Worn` into `CliArgs.wear`.
+        let parsed = super::parse_args_from([
+            root.to_str().unwrap(),
+            "--stage",
+            "Maps/track-41_O",
+            "--wear",
+            "worn",
+        ])
+        .expect("parse --wear worn");
+        assert_eq!(parsed.wear, StageWear::Worn);
+        assert!(super::parse_args_from([
+            root.to_str().unwrap(),
+            "--wear",
+            "bogus",
+        ])
+        .is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

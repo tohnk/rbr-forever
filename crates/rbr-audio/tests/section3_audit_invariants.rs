@@ -2011,6 +2011,7 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
             source_pan: pan,
             wheel_pans: [pan; 4],
             paused: false,
+            has_turbo: false,
         });
         let _ = ae.mix_offline(9600);
         let pcm = ae.mix_offline(4800);
@@ -8534,14 +8535,19 @@ fn heldout_rerbr_wave3_audio_parity() {
         assert!(measure_dist(2.0, true, false, false) > 0.01);
         assert!(measure_dist(22.0, true, false, false) < 1e-6, "GRAVEL must hard-gate past 20 m");
         assert!(measure_dist(30.0, false, true, false) > 0.05);
-        assert!(measure_dist(110.0, false, true, false) < 1e-6, "Heli must attenuate to 0 past 100 m");
+        // RA2-1 (`RBR!0x004d591a`): active helicopter camera is DS3DMODE_HEADRELATIVE at (0,-1,0),
+        // so rotor gain stays full even when the car is 110 m away!
+        assert!(
+            measure_dist(110.0, false, true, false) > 0.05,
+            "RA2-1: active helicopter camera must stay audible when car is 110 m away"
+        );
         let siren_1m = measure_dist(1.0, false, false, true);
         let siren_5m = measure_dist(5.0, false, false, true);
         assert!(
             siren_1m > 0.15 && siren_5m > 0.02 && siren_5m < siren_1m * 0.5,
-            "Siren 1..30 m rolloff must attenuate cleanly (1m={siren_1m:.4}, 5m={siren_5m:.4})"
+            "DistanceBus::Siren 1..30 m rolloff must attenuate cleanly (1m={siren_1m:.4}, 5m={siren_5m:.4})"
         );
-        assert!(measure_dist(35.0, false, false, true) < 1e-6, "Siren must attenuate to 0 past 30 m");
+        assert!(measure_dist(35.0, false, false, true) < 1e-6, "DistanceBus::Siren must attenuate to 0 past 30 m");
     }
 
     // RA-5: BusDspChain live parameter curves (`LowpassSimple` pid=1000, `ThreeEq` pid=1000..=1002,
@@ -9027,4 +9033,206 @@ fn heldout_rerbr_wave6_low_audio_ra12_ra13() {
         r_ext > r_int * 1.5 && r_int > 0.003,
         "RA-13: exterior rain must be ~2x louder than interior filtered rain (ext={r_ext:.5}, int={r_int:.5})"
     );
+}
+
+#[test]
+fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
+    use rbr_audio::fmod_synth::{FmodContinuousEvent, FmodEvalParams, FmodPcmLoop};
+    use rbr_formats::fmod_studio::{FmodEventGraph, FmodLayerInstrument, FmodSampleRef};
+    use rbr_formats::ini::{AudioAmpSounds, AudioIniConfig};
+    use std::collections::HashMap;
+
+    let root = game_root();
+
+    // 1. RA2-1: `AudioEngine::trigger_spectator_siren` stays audible on distant trackside TV cuts
+    //    (car 80 m away from camera) because retail positions siren HEADRELATIVE at 5..20 m from camera.
+    if root.join("audio.dat").is_file() {
+        let mut ae_siren = AudioEngine::new(&root, "synthetic", true);
+        let mut ae_base = AudioEngine::new(&root, "synthetic", true);
+        let rf_far = ReplayAudioFrame {
+            engine_rpm: 0.0,
+            throttle: 0.0,
+            speed_mps: 25.0,
+            interior_view: false,
+            camera_distance_m: 80.0,
+            has_turbo: false,
+            ..ReplayAudioFrame::default()
+        };
+        ae_siren.update_replay_frame(&rf_far);
+        ae_base.update_replay_frame(&rf_far);
+        let _ = ae_siren.mix_offline(1024);
+        let _ = ae_base.mix_offline(1024);
+        ae_siren.trigger_spectator_siren();
+        let p_siren = ae_siren.mix_offline(12_000);
+        let p_base = ae_base.mix_offline(12_000);
+        let diff: Vec<f32> = p_siren.iter().zip(&p_base).map(|(a, b)| a - b).collect();
+        assert!(
+            rms(&diff) > 0.002,
+            "RA2-1: trackside spectator siren must remain audible when car is 80 m away (rms={:.5})",
+            rms(&diff)
+        );
+    }
+
+    // 2. RA2-2: Multi-variant looping `MUIT` playlist without FSB5 `loop_points` plays FULL uncropped
+    //    bounds `[0..len-1]` (including leading/trailing 8% impulses!) without self-loop crossfade.
+    {
+        let mut clip_a = vec![0.0f32; 2000];
+        let mut clip_b = vec![0.0f32; 2000];
+        // Put distinctive impulses inside the first 8% (indices 50..80) AND last 8% (1910..1940)
+        // which the old 8%..92% crop completely deleted!
+        for i in 50..80 {
+            clip_a[i] = 0.8;
+            clip_b[i] = 0.8;
+        }
+        for i in 1910..1940 {
+            clip_a[i] = -0.8;
+            clip_b[i] = -0.8;
+        }
+        let pcm_a = Arc::new(FmodPcmLoop::from_mono(48_000, clip_a).unwrap());
+        let pcm_b = Arc::new(FmodPcmLoop::from_mono(48_000, clip_b).unwrap());
+        assert!(!pcm_a.has_explicit_loop_points);
+        let mut ev = FmodContinuousEvent::from_graph(
+            &FmodEventGraph {
+                guid: Default::default(),
+                path: "event:/muit_test".to_string(),
+                fluctuation_length_s: 0.0,
+                instruments: vec![FmodLayerInstrument {
+                    samples: vec![
+                        FmodSampleRef {
+                            snd_index: 0,
+                            sample_index: 0,
+                            sample_name: "a".to_string(),
+                            weight: 1.0,
+                            volume_db: 0.0,
+                            pitch_semitones: 0.0,
+                        },
+                        FmodSampleRef {
+                            snd_index: 0,
+                            sample_index: 1,
+                            sample_name: "b".to_string(),
+                            weight: 1.0,
+                            volume_db: 0.0,
+                            pitch_semitones: 0.0,
+                        },
+                    ],
+                    is_playlist: true,
+                    range_gates: Vec::new(),
+                    looping: true,
+                    loop_count: -1,
+                    base_volume_db: 0.0,
+                    base_pitch_semitones: 0.0,
+                    autopitch_param: None,
+                    autopitch_root: 0.0,
+                    fade_curves: Vec::new(),
+                    volume_db_curves: Vec::new(),
+                    gain_paths: Vec::new(),
+                    output_bus: Default::default(),
+                    has_authored_routing: false,
+                    pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
+                }],
+                bus_effects: Vec::new(),
+                track_buses: Vec::new(),
+                return_buses: Vec::new(),
+                master_pre_effects: Vec::new(),
+                master_post_effects: Vec::new(),
+            },
+            &HashMap::from([((0, 0), pcm_a), ((0, 1), pcm_b)]),
+            48_000.0,
+        )
+        .unwrap();
+        ev.update_targets(FmodEvalParams::default());
+        let mut out = Vec::with_capacity(2100);
+        for _ in 0..2100 {
+            out.push(ev.next_stereo_sample(48_000.0, 1.0, 1.0).0);
+        }
+        let max_pos = out[45..95].iter().copied().fold(0.0f32, f32::max);
+        let min_neg = out[1900..1950].iter().copied().fold(0.0f32, f32::min);
+        assert!(
+            max_pos > 0.4 && min_neg < -0.4,
+            "RA2-2: looping MUIT playlist must preserve first & last 8% uncropped audio (max_pos={max_pos:.3}, min_neg={min_neg:.3})"
+        );
+    }
+
+    // 3. RA2-3: Stock `.eng` / `turbo.wav` / `trans.wav` obey `audio.ini [AMP::SOUNDS]` (`Engine`,
+    //    `Turbo`, `EngineTransmission`/`TransmissionDiff`), turbo is ~3x louder inside vs outside,
+    //    and NA replays (`has_turbo: false`) emit ZERO turbo whistle!
+    if root.join("audio.dat").is_file() {
+        let eng_stock = EngineSynth::load_for_car(&root, "XSARA");
+        let run_mix = |amp: AudioAmpSounds, interior: bool, boost: f32, gear: i32| {
+            let mut m = MixerState::new(
+                48_000.0,
+                eng_stock.clone(),
+                [None, None, None],
+                [None, None, None],
+            )
+            .with_audio_ini(
+                &AudioIniConfig {
+                    amp,
+                    ..AudioIniConfig::default()
+                },
+                None,
+            );
+            m.prepare(48_000.0);
+            m.set_params(AudioVehicleParams {
+                engine_rpm: 5000.0,
+                engine_running: true,
+                throttle: 0.9,
+                boost_norm: boost,
+                speed_mps: 35.0,
+                gear_idx: gear,
+                interior_view: interior,
+                camera_distance_m: if interior { 0.5 } else { 4.5 },
+                wind_ambient: 0.0,
+                master_volume: 1.0,
+                ..AudioVehicleParams::default()
+            });
+            let mut buf = vec![0.0f32; 8192 * 2];
+            m.mix_interleaved(&mut buf, 2);
+            buf
+        };
+        // Isolate turbo layer by setting `amp.engine = 0, amp.engine_transmission = 0, amp.transmission_diff = 0`:
+        let amp_turbo_1 = AudioAmpSounds {
+            engine: 0.0,
+            engine_transmission: 0.0,
+            transmission_diff: 0.0,
+            turbo: 1.0,
+            ..AudioAmpSounds::unity()
+        };
+        let amp_turbo_02 = AudioAmpSounds { turbo: 0.2, ..amp_turbo_1 };
+        let tb_int = rms(&run_mix(amp_turbo_1, true, 0.95, 1)[2048..]);
+        let tb_ext = rms(&run_mix(amp_turbo_1, false, 0.95, 1)[2048..]);
+        let tb_int_02 = rms(&run_mix(amp_turbo_02, true, 0.95, 1)[2048..]);
+        assert!(
+            tb_int > tb_ext * 2.2 && tb_ext > 1e-4,
+            "RA2-3: turbo must be ~3x louder inside cabin than outside (int={tb_int:.5}, ext={tb_ext:.5})"
+        );
+        assert!(
+            (tb_int_02 / tb_int - 0.2).abs() < 0.04,
+            "RA2-3: amp.turbo=0.2 must scale turbo.wav by 0.2x (ratio={:.3})",
+            tb_int_02 / tb_int
+        );
+
+        // NA replay (`has_turbo: false`) vs Turbo replay (`has_turbo: true`) on stock XSARA:
+        let mut ae_na = AudioEngine::new(&root, "XSARA", true);
+        let mut ae_tb = AudioEngine::new(&root, "XSARA", true);
+        let base_rf = ReplayAudioFrame {
+            engine_rpm: 6500.0,
+            throttle: 1.0,
+            speed_mps: 30.0,
+            gear_idx: 3,
+            interior_view: true,
+            has_turbo: false,
+            ..ReplayAudioFrame::default()
+        };
+        ae_na.update_replay_frame(&base_rf);
+        ae_tb.update_replay_frame(&ReplayAudioFrame { has_turbo: true, ..base_rf });
+        let na_pcm = ae_na.mix_offline(8192);
+        let tb_pcm = ae_tb.mix_offline(8192);
+        let diff_rms = rms(&na_pcm.iter().zip(&tb_pcm).map(|(a, b)| a - b).collect::<Vec<_>>());
+        assert!(
+            diff_rms > 1e-3,
+            "RA2-3: replay has_turbo=false must suppress turbo.wav compared to has_turbo=true (diff_rms={diff_rms:.5})"
+        );
+    }
 }

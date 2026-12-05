@@ -287,6 +287,7 @@ fn load_character_cached(
                 uv1: uv,
                 uv2: uv,
                 uv3: uv,
+                weights: [0.0, 0.0],
             };
             base_verts.push(v);
             scene.vertices.push(v);
@@ -1453,6 +1454,7 @@ impl LiveWorldRenderer {
                     uv1: uv,
                     uv2: uv,
                     uv3: uv,
+                    weights: [0.0, 0.0],
                 });
             }
         }
@@ -2018,6 +2020,7 @@ fn append_oriented_box(
                 uv1: [0.5, 0.5],
                 uv2: [0.5, 0.5],
                 uv3: [0.5, 0.5],
+                weights: [0.0, 0.0],
             });
         }
     }

@@ -129,7 +129,6 @@ struct IngameDistanceEnvelopes {
     impact_branch: DistanceEnvelope,
     impact_soft: DistanceEnvelope,
     siren: DistanceEnvelope,
-    helicopter: DistanceEnvelope,
 }
 
 impl Default for IngameDistanceEnvelopes {
@@ -148,7 +147,6 @@ impl Default for IngameDistanceEnvelopes {
             impact_branch: DistanceEnvelope::new(10.0, 30.0, 0.0),
             impact_soft: DistanceEnvelope::new(10.0, 30.0, 0.0),
             siren: DistanceEnvelope::new(1.0, 30.0, 0.0),
-            helicopter: DistanceEnvelope::new(50.0, 100.0, 0.0),
         }
     }
 }
@@ -1734,7 +1732,6 @@ impl MixerState {
             self.distance_envelopes.gravel.eval(dist_m, p.interior_view)
         };
         let scrape_atten = self.distance_envelopes.impact_ranged.eval(dist_m, p.interior_view);
-        let heli_atten = self.distance_envelopes.helicopter.eval(dist_m, p.interior_view);
 
         // FMOD `event:/wind` only renders in cockpit (`int_mix > 1e-4`), so exterior Chase/Bonnet/
         // Bumper views keep stock `Audio/Ambient/wind.wav` active even when an FMOD bank owns wind.
@@ -1764,10 +1761,13 @@ impl MixerState {
                 * amp.wind
         };
         let target_crowd = p.crowd_level * if p.interior_view { 0.22 } else { 0.36 };
+        // Retail `RBR!0x004d58f0..0x004d595d` (`RA2-1`): active helicopter camera places the rotor
+        // source `DS3DMODE_HEADRELATIVE` at `(0, -1, 0)` (`1 m < 50 m` MinDistance => full `1.0`
+        // gain), NEVER attenuated by car-to-camera distance.
         let target_heli = if p.vehicle_paused {
             0.0
         } else {
-            p.heli_level * 0.90 * amp.helicopter * heli_atten
+            p.heli_level * 0.90 * amp.helicopter
         };
         let target_service_bg = if p.music_mode == MusicMode::ServicePark {
             p.service_ambience_level * 0.30 * amp.servicepark_bg
@@ -1923,6 +1923,7 @@ impl MixerState {
             let (eng_l, eng_r) = if self.smooth_vehicle_gate > 1e-4 {
                 // `FmodBankSynth::next_stereo_sample` renders continuous events AND stereo/DSP/view-aware
                 // discrete gear/backfire/blowoff runtimes with zero RT heap allocs or Arc refcount drops.
+                let trans_amp = 0.5 * (amp.engine_transmission + amp.transmission_diff);
                 let (el, er) = self.engine.next_stereo_sample_attenuated(
                     &engine_params,
                     sr,
@@ -1930,6 +1931,9 @@ impl MixerState {
                     exhaust_atten,
                     turbo_atten,
                     trans_atten,
+                    amp.engine,
+                    amp.turbo,
+                    trans_amp,
                 );
                 let (pl, pr) = pan_gains(self.smooth_source_pan);
                 // Blend native stereo image with constant-power listener lateral pan (unity at center).

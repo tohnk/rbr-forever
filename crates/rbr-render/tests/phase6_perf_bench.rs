@@ -111,6 +111,7 @@ fn make_vertex(pos: [f32; 3], normal: [f32; 3], color: [f32; 4], uv: [f32; 2]) -
         uv1: uv,
         uv2: uv,
         uv3: uv,
+        weights: [0.0; 2],
     }
 }
 

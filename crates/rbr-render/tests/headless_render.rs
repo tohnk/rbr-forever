@@ -175,6 +175,7 @@ fn push_cw_horizontal_quad(
             uv1: uv,
             uv2: uv,
             uv3: uv,
+            weights: [0.0; 2],
         });
     }
     scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
@@ -892,10 +893,10 @@ fn push_cw_quad_at(
     let n = [0.0, 1.0, 0.0];
     let c = [1.0, 1.0, 1.0, 1.0];
     scene.vertices.extend_from_slice(&[
-        GpuVertex { position: [cx - half_x, y, cz - half_z], normal: n, color: c, uv0: [0.0, 0.0], uv1: [0.0, 0.0], uv2: [0.0, 0.0], uv3: [0.0, 0.0] },
-        GpuVertex { position: [cx - half_x, y, cz + half_z], normal: n, color: c, uv0: [0.0, 1.0], uv1: [0.0, 1.0], uv2: [0.0, 1.0], uv3: [0.0, 1.0] },
-        GpuVertex { position: [cx + half_x, y, cz + half_z], normal: n, color: c, uv0: [1.0, 1.0], uv1: [1.0, 1.0], uv2: [1.0, 1.0], uv3: [1.0, 1.0] },
-        GpuVertex { position: [cx + half_x, y, cz - half_z], normal: n, color: c, uv0: [1.0, 0.0], uv1: [1.0, 0.0], uv2: [1.0, 0.0], uv3: [1.0, 0.0] },
+        GpuVertex { position: [cx - half_x, y, cz - half_z], normal: n, color: c, uv0: [0.0, 0.0], uv1: [0.0, 0.0], uv2: [0.0, 0.0], uv3: [0.0, 0.0], weights: [0.0; 2] },
+        GpuVertex { position: [cx - half_x, y, cz + half_z], normal: n, color: c, uv0: [0.0, 1.0], uv1: [0.0, 1.0], uv2: [0.0, 1.0], uv3: [0.0, 1.0], weights: [0.0; 2] },
+        GpuVertex { position: [cx + half_x, y, cz + half_z], normal: n, color: c, uv0: [1.0, 1.0], uv1: [1.0, 1.0], uv2: [1.0, 1.0], uv3: [1.0, 1.0], weights: [0.0; 2] },
+        GpuVertex { position: [cx + half_x, y, cz - half_z], normal: n, color: c, uv0: [1.0, 0.0], uv1: [1.0, 0.0], uv2: [1.0, 0.0], uv3: [1.0, 0.0], weights: [0.0; 2] },
     ]);
     scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     (v_off, i_off)
@@ -2591,6 +2592,7 @@ fn fast_s6_1_btb_four_uv_channels_sample_independently_on_gpu() {
             uv1: [0.75, 0.25], // TR -> green
             uv2: [0.25, 0.75], // BL -> white multiplier
             uv3: [0.75, 0.75], // BR -> blue additive
+            weights: [0.0; 2],
         });
     }
     scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
@@ -2960,9 +2962,9 @@ fn retail_interior_cockpit_switching_and_pivots_render_zero_extra_pipelines() {
     let mut synth = SceneData::new();
     let base_v = synth.vertices.len() as u32;
     synth.vertices.extend_from_slice(&[
-        GpuVertex { position: [-1.0, -1.0, 3.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
-        GpuVertex { position: [ 1.0, -1.0, 3.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [1.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
-        GpuVertex { position: [ 0.0,  1.0, 3.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.5, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+        GpuVertex { position: [-1.0, -1.0, 3.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
+        GpuVertex { position: [ 1.0, -1.0, 3.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [1.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
+        GpuVertex { position: [ 0.0,  1.0, 3.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.5, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
     ]);
     let base_i = synth.indices.len() as u32;
     synth.indices.extend_from_slice(&[0, 1, 2]);
@@ -3216,10 +3218,10 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
         // Solid bright green backdrop plane behind glass so alpha leakage shows immediately.
         let bg_v0 = s.vertices.len() as u32;
         s.vertices.extend_from_slice(&[
-            GpuVertex { position: [-6.0, -4.0, 4.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
-            GpuVertex { position: [6.0, -4.0, 4.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [1.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
-            GpuVertex { position: [6.0, 4.0, 4.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [1.0, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
-            GpuVertex { position: [-6.0, 4.0, 4.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+            GpuVertex { position: [-6.0, -4.0, 4.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
+            GpuVertex { position: [6.0, -4.0, 4.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [1.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
+            GpuVertex { position: [6.0, 4.0, 4.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [1.0, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
+            GpuVertex { position: [-6.0, 4.0, 4.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
         ]);
         let bg_i0 = s.indices.len() as u32;
         s.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
@@ -3271,10 +3273,10 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
             let gv0 = s.vertices.len() as u32;
             let n = Vec3::new(0.985, 0.0, -0.17).normalize().to_array();
             s.vertices.extend_from_slice(&[
-                GpuVertex { position: [-2.0, -2.0, 2.0], normal: n, color: [1.0; 4], uv0: [0.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
-                GpuVertex { position: [2.0, -2.0, 2.0], normal: n, color: [1.0; 4], uv0: [1.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
-                GpuVertex { position: [2.0, 2.0, 2.0], normal: n, color: [1.0; 4], uv0: [1.0, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
-                GpuVertex { position: [-2.0, 2.0, 2.0], normal: n, color: [1.0; 4], uv0: [0.0, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+                GpuVertex { position: [-2.0, -2.0, 2.0], normal: n, color: [1.0; 4], uv0: [0.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
+                GpuVertex { position: [2.0, -2.0, 2.0], normal: n, color: [1.0; 4], uv0: [1.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
+                GpuVertex { position: [2.0, 2.0, 2.0], normal: n, color: [1.0; 4], uv0: [1.0, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
+                GpuVertex { position: [-2.0, 2.0, 2.0], normal: n, color: [1.0; 4], uv0: [0.0, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2], weights: [0.0; 2] },
             ]);
             let gi0 = s.indices.len() as u32;
             s.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);

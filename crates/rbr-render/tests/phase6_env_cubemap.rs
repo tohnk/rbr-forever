@@ -37,6 +37,7 @@ fn push_quad(
             uv1: uv,
             uv2: uv,
             uv3: uv,
+            weights: [0.0; 2],
         });
     }
     scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
@@ -474,6 +475,7 @@ fn build_curved_patch_scene(shininess: f32) -> SceneData {
                 uv1: [0.5, 0.5],
                 uv2: [0.5, 0.5],
                 uv3: [0.5, 0.5],
+                weights: [0.0; 2],
             });
         }
     }
@@ -603,6 +605,7 @@ fn p6_env_cubemap_mud_scrape_glass_and_weather_night_reprime() {
                 uv1: [0.5, 0.5],
                 uv2: [0.5, 0.5],
                 uv3: [scrape_u, 0.0],
+                weights: [0.0; 2],
             });
         }
         scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
@@ -861,6 +864,7 @@ fn p6_env_cubemap_reload_zero_rebuild_bit_exact_and_nan_safety() {
             uv1: [0.5, 0.5],
             uv2: [0.5, 0.5],
             uv3: [0.0, 0.0],
+            weights: [0.0; 2],
         });
     }
     stress.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);

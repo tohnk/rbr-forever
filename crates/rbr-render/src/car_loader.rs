@@ -283,6 +283,13 @@ pub fn load_car_into_scene_with_cache(
         progress(0.85, "BUILDING CAR MESHES & CREW");
     }
 
+    // Resolve canonical 4-corner wheel hub rest positions in raw car space FIRST (`RR-2`, `RR2-4`),
+    // then derive `ground_offset_y` from `target_hub.y - wheel_half_height` of the active tyre
+    // meshes so cars with dropped/stacked raw wheel nodes (e.g. `i20_WRC_20` tarmac `rb`/`rf`) sit
+    // flush on the road instead of hovering ~9.8 cm above it.
+    let raw_rest_wheel_hubs =
+        resolve_car_rest_wheel_hubs(&car_scene, &mesh_worlds, opts.tyre, Mat4::IDENTITY);
+
     // Compute minimum Y of the active tarmac/gravel/snow wheels (or all exterior meshes)
     // in car-local space so tyres sit flush on the stage road surface.
     let mut min_y = f32::INFINITY;
@@ -303,15 +310,28 @@ pub fn load_car_into_scene_with_cache(
             continue;
         }
         let m = Mat4::from_cols_array_2d(world_arr);
-        let is_wheel = mesh.name.to_ascii_lowercase().starts_with("e_wheel_");
+        let wheel_slot = classify_wheel_slot(&mesh.name);
+        let mut mesh_y_min = f32::INFINITY;
+        let mut mesh_y_max = f32::NEG_INFINITY;
         for p in &mesh.positions {
             let wp = m.transform_point3(Vec3::from(*p));
             if wp.is_finite() {
                 min_y = min_y.min(wp.y);
-                if is_wheel {
-                    wheel_min_y = wheel_min_y.min(wp.y);
-                }
+                mesh_y_min = mesh_y_min.min(wp.y);
+                mesh_y_max = mesh_y_max.max(wp.y);
             }
+        }
+        if let Some(wi) = wheel_slot
+            && mesh_y_min.is_finite()
+            && mesh_y_max.is_finite()
+        {
+            let eff_y_min = if let Some(target_hub) = raw_rest_wheel_hubs[wi] {
+                let half_h = 0.5 * (mesh_y_max - mesh_y_min);
+                target_hub.y - half_h
+            } else {
+                mesh_y_min
+            };
+            wheel_min_y = wheel_min_y.min(eff_y_min);
         }
     }
     let ground_offset_y = if wheel_min_y.is_finite() {
@@ -375,11 +395,9 @@ pub fn load_car_into_scene_with_cache(
         car_to_world_static
     };
 
-    // Resolve canonical 4-corner wheel hub rest positions in `local_shift` car space (`RR-2`).
-    // Handles the 11 shipped WRC/Rally2 cars whose tarmac/snow wheel nodes are stacked at one corner
-    // and `208_T16_R5_evo` whose baked wheel centroids are shifted sideways.
+    // Shift resolved 4-corner wheel hub rest positions into `local_shift` car space (`RR-2`, `RR2-4`).
     let rest_wheel_hubs =
-        resolve_car_rest_wheel_hubs(&car_scene, &mesh_worlds, opts.tyre, local_shift);
+        raw_rest_wheel_hubs.map(|h| h.map(|p| p + Vec3::Y * ground_offset_y));
 
     // Track wheel, brake-disc, & detachable panel mesh bounds in car-local Y-up space for exact dynamic pivots.
     let mut wheel_mins = [Vec3::splat(f32::INFINITY); 4];
@@ -777,6 +795,7 @@ pub fn load_car_into_scene_with_cache(
                 uv1,
                 uv2,
                 uv3: [0.0, 0.0],
+                weights: [0.0, 0.0],
             });
         }
 
@@ -1373,7 +1392,7 @@ fn resolve_car_rest_wheel_hubs(
     primary_tyre: TyreKind,
     local_shift: Mat4,
 ) -> [Option<Vec3>; 4] {
-    let hubs_valid = |h: &[Option<Vec3>; 4]| -> bool {
+    let hubs_separated = |h: &[Option<Vec3>; 4]| -> bool {
         let [Some(lf), Some(rf), Some(lb), Some(rb)] = *h else {
             return false;
         };
@@ -1388,6 +1407,15 @@ fn resolve_car_rest_wheel_hubs(
                 }
             }
         }
+        true
+    };
+    let hubs_valid = |h: &[Option<Vec3>; 4]| -> bool {
+        if !hubs_separated(h) {
+            return false;
+        }
+        let [Some(lf), Some(rf), Some(lb), Some(rb)] = *h else {
+            return false;
+        };
         // In RBR `.sgc` car space: `+X` left, `-X` right, `-Z` front, `+Z` rear.
         lf.x > 0.25 && lb.x > 0.25 && rf.x < -0.25 && rb.x < -0.25
     };
@@ -1447,19 +1475,25 @@ fn resolve_car_rest_wheel_hubs(
     };
     for k in order {
         let c = class_centroids(k);
-        if hubs_valid(&c) {
-            // Re-match by nearest `Point_e_wheel_*` when available (handles cars like `i20_WRC_20`
-            // where gravel `lb` and `rf` sit at swapped corners).
+        if hubs_separated(&c) {
+            // Re-match by nearest `Point_e_wheel_*` BEFORE checking `+X` left / `-X` right (`RR2-4`)
+            // so cars like `i20_WRC_20` whose gravel `lb` and `rf` sit at swapped corners keep
+            // their outer `±0.84 m` wheel track instead of falling back to inner brake pins (`±0.616 m`).
             if hubs_valid(&point_hubs) {
                 let pts = [c[0].unwrap(), c[1].unwrap(), c[2].unwrap(), c[3].unwrap()];
-                return std::array::from_fn(|wi| {
+                let remapped: [Option<Vec3>; 4] = std::array::from_fn(|wi| {
                     let target = point_hubs[wi].unwrap();
                     pts.iter()
                         .copied()
                         .min_by(|a, b| a.distance_squared(target).total_cmp(&b.distance_squared(target)))
                 });
+                if hubs_valid(&remapped) {
+                    return remapped;
+                }
             }
-            return c;
+            if hubs_valid(&c) {
+                return c;
+            }
         }
     }
 
@@ -1609,6 +1643,7 @@ fn push_remapped_mirror_slice(
                         uv1: [0.5, 0.5],
                         uv2: [0.5, 0.5],
                         uv3: [0.5, 0.5],
+                        weights: [0.0, 0.0],
                     });
                 let (u_norm, v_norm) = if use_uv {
                     (

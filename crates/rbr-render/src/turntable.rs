@@ -1632,6 +1632,7 @@ fn build_studio_plinth_mesh() -> (Vec<GpuVertex>, Vec<u32>) {
         uv1: [0.5, 0.5],
         uv2: [0.5, 0.5],
         uv3: [0.5, 0.5],
+        weights: [0.0, 0.0],
     };
 
     let mut verts = Vec::with_capacity((1 + SEGMENTS * 2) as usize);

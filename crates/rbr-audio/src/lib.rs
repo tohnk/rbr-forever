@@ -122,6 +122,8 @@ pub struct ReplayAudioFrame {
     pub doppler_ratio: f32,
     pub source_pan: f32,
     pub wheel_pans: [f32; 4],
+    /// Whether the replayed vehicle is turbocharged (`RA2-3`; naturally-aspirated cars emit zero boost).
+    pub has_turbo: bool,
 }
 
 impl Default for ReplayAudioFrame {
@@ -142,6 +144,7 @@ impl Default for ReplayAudioFrame {
             doppler_ratio: 1.0,
             source_pan: 0.0,
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
+            has_turbo: false,
         }
     }
 }
@@ -1368,21 +1371,28 @@ impl AudioEngine {
     }
 
     /// Triggers the retail trackside spectator airhorn/siren (`Audio/Ambient/siren.wav`,
-    /// `RBR!0x004d5d00 -> 0x004d5bf0`) scaled by `audio.ini[AMP::SOUNDS].Horn` on `VoiceBus::Stage`
-    /// with retail `1..30 m` 3D rolloff (`RBR!0x004d5c7f`).
+    /// `RBR!0x004d5d00 -> 0x004d5bf0`, `RA2-1`): retail sets `DS3DMODE_HEADRELATIVE` at
+    /// `5..=20 m` from the trackside camera/listener (`MinDistance = 1 m`, `MaxDistance = 30 m`),
+    /// NOT car-to-camera distance, scaled by `audio.ini[AMP::SOUNDS].Horn`.
     pub fn trigger_spectator_siren(&mut self) {
         if self.muted {
             return;
         }
         if let Some(clip) = &self.sfx.siren {
-            let gain = (0.80 * self.audio_ini.amp.horn).clamp(0.0, 1.0);
+            self.rng_counter = self.rng_counter.wrapping_add(1);
+            let listener_dist_m = 5.0 + ((self.rng_counter & 15) as f32);
+            // Normalized DirectSound3D `1..30 m` rolloff at listener-relative `5..=20 m`.
+            let inv = 1.0 / listener_dist_m;
+            let inv_max = 1.0 / 30.0;
+            let listener_atten = ((inv - inv_max) / (1.0 - inv_max)).clamp(0.0, 1.0);
+            let gain = (0.80 * self.audio_ini.amp.horn * listener_atten).clamp(0.0, 1.0);
             if gain > 1e-4 {
                 self.play_exterior_one_shot_panned_bus(
                     Arc::clone(clip),
                     gain,
                     1.0,
                     0.0,
-                    DistanceBus::Siren,
+                    DistanceBus::None,
                 );
             }
         }
@@ -1963,7 +1973,11 @@ impl AudioEngine {
                 throttle,
                 brake,
                 speed_mps,
-                boost_norm: ((rpm - 3200.0) / 4200.0).clamp(0.0, 1.0) * throttle,
+                boost_norm: if frame.has_turbo {
+                    ((rpm - 3200.0) / 4200.0).clamp(0.0, 1.0) * throttle
+                } else {
+                    0.0
+                },
                 wheel_speed_kmh: avg_wheel_kmh,
                 gear_idx: frame.gear_idx,
                 camera_distance_m: sanitize_f32(frame.camera_distance_m, 4.5).clamp(0.0, 1500.0),
@@ -2035,6 +2049,7 @@ impl AudioEngine {
             doppler_ratio: self.doppler_ratio,
             source_pan: 0.0,
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
+            has_turbo: false,
         });
     }
 

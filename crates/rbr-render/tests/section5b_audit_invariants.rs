@@ -45,6 +45,7 @@ fn push_quad(
             uv1: uv,
             uv2: uv,
             uv3: uv,
+            weights: [0.0; 2],
         });
     }
     scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
@@ -2212,4 +2213,186 @@ fn heldout_rerbr_wave6_low_render_rr14_rr15() {
         found_front_window && found_side_window,
         "RR-15: XSARA must exercise both front/rear and side window crack UV slots"
     );
+}
+
+#[test]
+fn heldout_rerbr_round2_render_rr2_2_to_rr2_4() {
+    use rbr_formats::lbs::LbsUvAddressMode;
+    use rbr_render::{CarLoadOptions, StageLoadOptions, TyreKind, load_car_into_scene, load_stage};
+
+    let Some(root) = game_root() else {
+        return;
+    };
+
+    // 1. RR2-2 & RR2-3 on real classic stage `Maps/track-10_O`:
+    //    - `.fnc` fences use retail `0.074 m` / `0.900 m` band heights, `uv_address_v == Repeat`,
+    //      and post height `1.1 m` with narrow `0.015 m` half-width and post UV sub-rect.
+    //    - `LbsShadowSpec` specular draws forward dedicated `v.uv3 != v.uv0` (`uv_spec`) AND
+    //      non-zero `v.weights[1]` (`spec_strength`).
+    if root.join("Maps/track-10_O.lbs").is_file() {
+        let stage = load_stage(&root, &StageLoadOptions::new("Maps/track-10_O"))
+            .expect("load Maps/track-10_O");
+
+        let mut saw_tape_span = false;
+        let mut saw_post_subrect = false;
+        for d in &stage.draws {
+            if d.layer != RenderLayer::Cutout || d.max_draw_dist < 210.0 || d.max_draw_dist > 270.0
+            {
+                continue;
+            }
+            let start = d.first_index as usize;
+            let end = start + d.index_count as usize;
+            if (d.max_draw_dist - 260.0).abs() < 1.0 {
+                // Span draw: retail rally tape has `dy == 0.074 m` and `u1 >= 14.0`, `uv_address_v == Repeat`.
+                let v0 = stage.vertices[(d.vertex_offset + stage.indices[start]) as usize];
+                let v1 = stage.vertices[(d.vertex_offset + stage.indices[start + 1]) as usize];
+                let dy = (v1.position[1] - v0.position[1]).abs();
+                if (dy - 0.074).abs() < 0.005 {
+                    saw_tape_span = true;
+                    assert_eq!(
+                        d.uv_address_v,
+                        LbsUvAddressMode::Repeat,
+                        "RR2-2: fence span draws must use Repeat on V"
+                    );
+                }
+            } else if (d.max_draw_dist - 220.0).abs() < 1.0 && end >= start + 2 {
+                let v0 = stage.vertices[(d.vertex_offset + stage.indices[start]) as usize];
+                let v1 = stage.vertices[(d.vertex_offset + stage.indices[start + 1]) as usize];
+                let h = (v1.position[1] - v0.position[1]).abs();
+                assert!(
+                    (h - 1.1).abs() < 0.005,
+                    "RR2-2: fence post height must be retail 1.1 m, got {h:.4}"
+                );
+                if v0.uv0[0] > 0.5 && v0.uv0[0] < 1.0 && v1.uv0[1] > 0.01 && v0.uv0[1] < 0.8 {
+                    saw_post_subrect = true;
+                }
+            }
+        }
+        assert!(
+            saw_tape_span && saw_post_subrect,
+            "RR2-2: track-10_O must emit retail 0.074 m rally tape spans and atlas-subrect 1.1 m posts (tape={saw_tape_span}, post={saw_post_subrect})"
+        );
+
+        let mut spec_distinct_uv = 0usize;
+        let mut spec_total = 0usize;
+        for d in &stage.draws {
+            if d.btb_shader_mode == BtbShaderMode::LbsShadowSpec && d.tex3.is_some() {
+                let start = d.first_index as usize;
+                let end = start + d.index_count as usize;
+                for &idx in &stage.indices[start..end] {
+                    let v = stage.vertices[(d.vertex_offset + idx) as usize];
+                    if v.weights[1] > 0.01 {
+                        spec_total += 1;
+                        if (v.uv3[0] - v.uv0[0]).abs() > 1e-4 || (v.uv3[1] - v.uv0[1]).abs() > 1e-4
+                        {
+                            spec_distinct_uv += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            spec_total > 1000 && spec_distinct_uv * 2 > spec_total,
+            "RR2-3: LbsShadowSpec vertices must carry distinct uv_spec in uv3 + spec_strength in weights.y (distinct={spec_distinct_uv}/{spec_total})"
+        );
+    }
+
+    // 2. RR2-3 GPU shader proof: `LbsShadowSpec` samples `tex3` strictly at `in.uv3` (`uv_spec`), NOT `in.uv0`.
+    {
+        // Split 2x1 specular texture: left half (u=0.25) = BLACK, right half (u=0.75) = BRIGHT WHITE.
+        let make_spec_scene = |uv_spec_u: f32| {
+            let mut s = SceneData::new();
+            s.atmosphere.sun_to_dir = Vec3::new(0.0, 0.707, -0.707);
+            s.atmosphere.sun_intensity = 1.0;
+            s.atmosphere.ambient_color = [0.0, 0.0, 0.0];
+            s.atmosphere.diffuse_color = [0.0, 0.0, 0.0];
+            s.atmosphere.specular_alpha = 1.0;
+            s.atmosphere.specular_glossiness = 8.0;
+            let dark_tex = s.textures.len();
+            s.textures.push(TextureAsset::Rgba8 {
+                name: "dark_base".to_string(),
+                width: 1,
+                height: 1,
+                data: vec![16, 16, 16, 255],
+            });
+            let spec_tex = s.textures.len();
+            s.textures.push(TextureAsset::Rgba8 {
+                name: "split_spec".to_string(),
+                width: 2,
+                height: 1,
+                data: vec![0, 0, 0, 255, 255, 255, 255, 255],
+            });
+            let vb = s.vertices.len() as u32;
+            let ib = s.indices.len() as u32;
+            for p in [
+                [-4.0, -4.0, 4.0],
+                [4.0, -4.0, 4.0],
+                [4.0, 4.0, 4.0],
+                [-4.0, 4.0, 4.0],
+            ] {
+                s.vertices.push(GpuVertex {
+                    position: p,
+                    normal: [0.0, 0.45, -0.89],
+                    color: [1.0; 4],
+                    uv0: [0.25, 0.5],     // ALWAYS points to BLACK half of split_spec!
+                    uv1: [0.25, 0.5],
+                    uv2: [0.5, 0.5],
+                    uv3: [uv_spec_u, 0.5], // Switches between BLACK (0.25) and WHITE (0.75)!
+                    weights: [0.0, 1.0],
+                });
+            }
+            s.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+            let mut d = make_draw(vb, ib, RenderLayer::Cutout, LodClass::Always);
+            d.index_count = 6;
+            d.tex0 = dark_tex;
+            d.tex3 = Some(spec_tex);
+            d.btb_shader_mode = BtbShaderMode::LbsShadowSpec;
+            s.draws.push(d);
+            s
+        };
+        let cam = Camera::look_at(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 4.0), 60.0);
+        let mut r0 = Renderer::new_headless(&make_spec_scene(0.25)).expect("spec dark");
+        let mut r1 = Renderer::new_headless(&make_spec_scene(0.75)).expect("spec bright");
+        r0.set_shadows_enabled(false);
+        r1.set_shadows_enabled(false);
+        let img0 = r0.render_to_rgba8(64, 64, &cam).expect("render dark");
+        let img1 = r1.render_to_rgba8(64, 64, &cam).expect("render bright");
+        let c = ((32 * 64 + 32) * 4) as usize;
+        assert!(
+            img1[c] > img0[c].saturating_add(30),
+            "RR2-3: LbsShadowSpec shader must sample tex3 at uv3 (uv_spec), not uv0 (dark_px={}, bright_px={})",
+            img0[c],
+            img1[c]
+        );
+    }
+
+    // 3. RR2-4: `i20_WRC_20` swapped gravel wheelset keeps outer ±0.84 m wheel track (never falls
+    //    back to ±0.616 inner brake pins) and tarmac `car_ground_offset_y` ignores dropped stacked
+    //    `rb`/`rf` raw Y (`-0.369`) so tyres sit flush without ~9.8 cm hover!
+    let i20 = "Cars/i20_WRC_20/i20_WRC_20.sgc";
+    if root.join(i20).is_file() {
+        let mut g_scene = SceneData::new();
+        let mut g_opts = CarLoadOptions::new(i20);
+        g_opts.tyre = TyreKind::Gravel;
+        g_opts.dynamic_car = true;
+        load_car_into_scene(&root, &g_opts, &mut g_scene).expect("load i20 gravel");
+        let [lf, rf, lb, rb] = g_scene.car_wheel_pivots;
+        assert!(
+            lf.x > 0.78 && lb.x > 0.78 && rf.x < -0.78 && rb.x < -0.78,
+            "RR2-4: i20_WRC_20 gravel hubs must remap to outer ±0.84 m corners, not ±0.616 inner pins: {:?}",
+            g_scene.car_wheel_pivots
+        );
+
+        let mut t_scene = SceneData::new();
+        let mut t_opts = CarLoadOptions::new(i20);
+        t_opts.tyre = TyreKind::Tarmac;
+        t_opts.dynamic_car = true;
+        load_car_into_scene(&root, &t_opts, &mut t_scene).expect("load i20 tarmac");
+        assert!(
+            (t_scene.car_ground_offset_y - g_scene.car_ground_offset_y).abs() < 0.04,
+            "RR2-4: i20_WRC_20 tarmac ground_offset_y ({:.4}) must not be lifted ~9.8 cm by dropped raw rb/rf (gravel={:.4})",
+            t_scene.car_ground_offset_y,
+            g_scene.car_ground_offset_y
+        );
+    }
 }

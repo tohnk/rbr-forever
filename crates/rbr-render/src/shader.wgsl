@@ -97,6 +97,7 @@ struct VsIn {
     @location(4) uv1: vec2<f32>,
     @location(5) uv2: vec2<f32>,
     @location(6) uv3: vec2<f32>,
+    @location(11) weights: vec2<f32>,
 };
 
 struct InstIn {
@@ -205,6 +206,7 @@ struct VsOut {
     @location(4) uv1: vec2<f32>,
     @location(5) uv2: vec2<f32>,
     @location(6) uv3: vec2<f32>,
+    @location(7) weights: vec2<f32>,
 };
 
 @vertex
@@ -247,6 +249,7 @@ fn vs_main(in: VsIn, inst: InstIn) -> VsOut {
     out.uv1 = in.uv1;
     out.uv2 = in.uv2;
     out.uv3 = in.uv3;
+    out.weights = in.weights;
     return out;
 }
 
@@ -760,8 +763,8 @@ fn shade_surface(
             let is_sky_surf = draw.extra.x > 0.5;
             var eff_shadow_vis = shadow_vis;
             if (btb_mode == 5u && !is_sky_surf) {
-                // Classic `.lbs` `GeomBlocks` baked `ShadowTexture` (`tex2` L8 linear, strength `uv3.x`).
-                let baked_vis = mix(1.0, clamp(s2.r, 0.0, 1.0), clamp(in.uv3.x, 0.0, 1.0));
+                // Classic `.lbs` `GeomBlocks` baked `ShadowTexture` (`tex2` L8 linear, strength `weights.x`).
+                let baked_vis = mix(1.0, clamp(s2.r, 0.0, 1.0), clamp(in.weights.x, 0.0, 1.0));
                 eff_shadow_vis = min(eff_shadow_vis, baked_vis);
             }
             let shadow_mod = select(
@@ -776,10 +779,11 @@ fn shade_surface(
                 is_sky_surf,
             );
             var stage_rgb = surface * vcol_lin * shadow_mod * overcast_dim;
-            if (btb_mode == 5u && !is_sky_surf && in.uv3.y > 0.001) {
-                // Classic `.lbs` `GeomBlocks` `SpecularTexture` (`tex3`, strength `uv3.y`).
+            if (btb_mode == 5u && !is_sky_surf && in.weights.y > 0.001) {
+                // Classic `.lbs` `GeomBlocks` `SpecularTexture` (`tex3` sampled at `in.uv3 = v.uv_spec`,
+                // strength `weights.y`, `RR2-3`).
                 let spec_s = pow(max(dot(n_geom, h), 0.0), spec_gloss)
-                    * spec_alpha * clamp(in.uv3.y, 0.0, 1.0) * eff_shadow_vis * day_scale;
+                    * spec_alpha * clamp(in.weights.y, 0.0, 1.0) * eff_shadow_vis * day_scale;
                 stage_rgb += s3.rgb * spec_s * 0.45;
             }
             if (wetness > 0.01 && !is_sky_surf && draw.flags.y < 0.5) {
@@ -897,10 +901,8 @@ fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
     } else if (btb_mode == 4u || btb_mode == 5u) {
         s2 = textureSample(tex2, tex_sampler, in.uv2);
     }
-    if (btb_mode == 2u || btb_mode == 3u || btb_mode == 4u) {
+    if (btb_mode == 2u || btb_mode == 3u || btb_mode == 4u || btb_mode == 5u) {
         s3 = textureSample(tex3, tex_sampler, in.uv3);
-    } else if (btb_mode == 5u) {
-        s3 = textureSample(tex3, tex_sampler, in.uv0);
     }
 
     let wear_flags = u32(draw.inst_flags.w + 0.5);
@@ -987,10 +989,8 @@ fn fs_main_cutout(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
     } else if (btb_mode == 4u || btb_mode == 5u) {
         s2 = textureSample(tex2, tex_sampler, in.uv2);
     }
-    if (btb_mode == 2u || btb_mode == 3u || btb_mode == 4u) {
+    if (btb_mode == 2u || btb_mode == 3u || btb_mode == 4u || btb_mode == 5u) {
         s3 = textureSample(tex3, tex_sampler, in.uv3);
-    } else if (btb_mode == 5u) {
-        s3 = textureSample(tex3, tex_sampler, in.uv0);
     }
 
     let wear_flags = u32(draw.inst_flags.w + 0.5);

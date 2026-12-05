@@ -303,6 +303,8 @@ pub struct GpuVertex {
     pub uv1: [f32; 2],
     pub uv2: [f32; 2],
     pub uv3: [f32; 2],
+    /// Extra per-vertex scalar weights (`[shadow_strength, spec_strength]` for `LbsShadowSpec`, `RR2-3`).
+    pub weights: [f32; 2],
 }
 
 impl GpuVertex {
@@ -317,6 +319,7 @@ impl GpuVertex {
             4 => Float32x2,
             5 => Float32x2,
             6 => Float32x2,
+            11 => Float32x2,
         ],
     };
 }

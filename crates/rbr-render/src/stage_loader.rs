@@ -937,13 +937,16 @@ fn convert_lbs_vertex(v: &LbsVertex) -> GpuVertex {
         uv1,
         uv2: v.uv0,
         uv3: v.uv0,
+        weights: [0.0, 0.0],
     }
 }
 
-/// Converts a classic `.lbs` `GeomBlocks` vertex while forwarding baked `uv_shadow` (`uv2`) and
-/// `[shadow_strength, spec_strength]` (`uv3`) for `BtbShaderMode::LbsShadowSpec` (`RR-8`).
+/// Converts a classic `.lbs` `GeomBlocks` vertex while forwarding baked `uv_shadow` (`uv2`),
+/// dedicated `uv_spec` (`uv3`), and `[shadow_strength, spec_strength]` (`weights`) for
+/// `BtbShaderMode::LbsShadowSpec` (`RR-8`, `RR2-3`).
 fn convert_lbs_geom_vertex(v: &LbsVertex) -> GpuVertex {
     let uv1 = if v.has_uv1 { v.uv1 } else { v.uv0 };
+    let uv3 = if v.has_specular { v.uv_spec } else { v.uv0 };
     let sh_str = if v.shadow_strength.is_finite() {
         v.shadow_strength.clamp(0.0, 1.0)
     } else {
@@ -965,7 +968,8 @@ fn convert_lbs_geom_vertex(v: &LbsVertex) -> GpuVertex {
         uv0: v.uv0,
         uv1,
         uv2: v.uv_shadow,
-        uv3: [sh_str, sp_str],
+        uv3,
+        weights: [sh_str, sp_str],
     }
 }
 
@@ -1025,19 +1029,72 @@ fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut Scene
         ]
     };
 
+    /// Retail `g_fenceTypes` table (`RichardBurnsRally_SSE.exe!0x007d81a0`, stride `0x2c`, `RR2-2`):
+    /// 0-based indexed by `chain.attrs[0]` (span ribbon style) and `chain.attrs[1]` (post UV style).
+    #[derive(Clone, Copy)]
+    struct RetailFenceStyle {
+        band_height: f32,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        layers: u32,
+        layer_step: f32,
+    }
+    const RETAIL_FENCE_STYLES: [RetailFenceStyle; 15] = [
+        // 0: rally tape (0.074 m band, 14x U tile)
+        RetailFenceStyle { band_height: 0.074, u0: 0.0,   v0: 0.0,   u1: 14.0,  v1: 1.0,    layers: 1, layer_step: 0.0 },
+        // 1: rally tape wide (0.074 m band, 28x U tile)
+        RetailFenceStyle { band_height: 0.074, u0: 0.0,   v0: 0.0,   u1: 28.0,  v1: 1.0,    layers: 1, layer_step: 0.0 },
+        // 2: crowd netting (0.900 m band, 32x U, 27.125x V tile)
+        RetailFenceStyle { band_height: 0.900, u0: 0.0,   v0: 0.0,   u1: 32.0,  v1: 27.125, layers: 1, layer_step: 0.0 },
+        // 3: crowd netting wide (0.900 m band, 64x U, 27.125x V tile)
+        RetailFenceStyle { band_height: 0.900, u0: 0.0,   v0: 0.0,   u1: 64.0,  v1: 27.125, layers: 1, layer_step: 0.0 },
+        // 4..5: post UV sub-rect 0 (`Signs_road.dds` strip)
+        RetailFenceStyle { band_height: 0.074, u0: 0.961, v0: 0.031, u1: 0.992, v1: 0.730,  layers: 1, layer_step: 0.0 },
+        RetailFenceStyle { band_height: 0.900, u0: 0.961, v0: 0.031, u1: 0.992, v1: 0.730,  layers: 1, layer_step: 0.0 },
+        // 6..7: post UV sub-rect 1
+        RetailFenceStyle { band_height: 0.074, u0: 0.816, v0: 0.031, u1: 0.848, v1: 0.730,  layers: 1, layer_step: 0.0 },
+        RetailFenceStyle { band_height: 0.900, u0: 0.816, v0: 0.031, u1: 0.848, v1: 0.730,  layers: 1, layer_step: 0.0 },
+        // 8..9: post UV sub-rect 2
+        RetailFenceStyle { band_height: 0.074, u0: 0.863, v0: 0.027, u1: 0.895, v1: 0.730,  layers: 1, layer_step: 0.0 },
+        RetailFenceStyle { band_height: 0.900, u0: 0.863, v0: 0.027, u1: 0.895, v1: 0.730,  layers: 1, layer_step: 0.0 },
+        // 10..11: post UV sub-rect 3
+        RetailFenceStyle { band_height: 0.074, u0: 0.910, v0: 0.027, u1: 0.941, v1: 0.730,  layers: 1, layer_step: 0.0 },
+        RetailFenceStyle { band_height: 0.900, u0: 0.910, v0: 0.027, u1: 0.941, v1: 0.730,  layers: 1, layer_step: 0.0 },
+        // 12..13: barbed wire (2 layers dropped by 0.4 m, 0.074 m band)
+        RetailFenceStyle { band_height: 0.074, u0: 0.0,   v0: 0.0,   u1: 14.0,  v1: 1.0,    layers: 2, layer_step: 0.4 },
+        RetailFenceStyle { band_height: 0.074, u0: 0.0,   v0: 0.0,   u1: 28.0,  v1: 1.0,    layers: 2, layer_step: 0.4 },
+        // 14: barbed wire post UV sub-rect
+        RetailFenceStyle { band_height: 0.074, u0: 0.0,   v0: 0.0,   u1: 1.0,   v1: 1.0,    layers: 2, layer_step: 0.4 },
+    ];
+    /// Retail span top elevation above post foot (`RBR!0x00604610` `[0x795e14] = 1.0f`).
+    const SPAN_TOP_Y: f32 = 1.0;
+    /// Retail post height & half-width (`RBR!0x00604960` `[0x72e954] = 1.1f`, `[0x73569c] = 0.015f`).
+    const POST_HEIGHT: f32 = 1.1;
+    const ROD_HW: f32 = 0.015;
+
     for chain in &fnc.fences {
         if chain.posts.len() < 2 {
             continue;
         }
+        let span_style = RETAIL_FENCE_STYLES
+            .get(chain.attrs[0] as usize)
+            .copied()
+            .unwrap_or(RETAIL_FENCE_STYLES[0]);
+        let post_style = RETAIL_FENCE_STYLES
+            .get(chain.attrs[1] as usize)
+            .copied()
+            .unwrap_or(RETAIL_FENCE_STYLES[4]);
         let span_tex = resolve_fnc_tex(chain.attrs[2]);
         let post_tex = resolve_fnc_tex(chain.attrs[3]);
 
-        // 1. Span quads connecting consecutive posts (`EmitRails` / `E90Seg::Emit`).
+        // 1. Span quads connecting consecutive posts (`EmitRails` / `E90Seg::Emit`) using the retail
+        //    style band `[top - band_height, top]` across `span_style.layers` (1 for tape/net, 2 for wire).
         let svbase = scene.vertices.len() as u32;
         let sibase = scene.indices.len() as u32;
         let mut smin = Vec3::splat(f32::INFINITY);
         let mut smax = Vec3::splat(f32::NEG_INFINITY);
-        let mut u_acc = 0.0f32;
         let mut span_v_local = 0u32;
         for w in chain.posts.windows(2) {
             let p0 = Vec3::from(w[0].position);
@@ -1049,43 +1106,53 @@ fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut Scene
             if !span_len.is_finite() || span_len < 0.05 || span_len > 60.0 {
                 continue;
             }
-            let h0 = (w[0].segment_half_extent[1].abs() * 1.45).clamp(0.85, 1.50);
-            let h1 = (w[1].segment_half_extent[1].abs() * 1.45).clamp(0.85, 1.50);
             let dir = (p1 - p0) / span_len;
             let n = Vec3::Y.cross(dir).normalize_or(Vec3::X).to_array();
             let c0 = decode_bgra(w[0].color_bgra);
             let c1 = decode_bgra(w[1].color_bgra);
-            let u0 = u_acc;
-            let u1 = u_acc + (span_len * 0.5).max(0.25);
-            u_acc = u1;
-
-            let pts = [p0, p0 + Vec3::Y * h0, p1 + Vec3::Y * h1, p1];
-            for p in pts {
-                smin = smin.min(p);
-                smax = smax.max(p);
-            }
-            let uvs = [[u0, 1.0], [u0, 0.0], [u1, 0.0], [u1, 1.0]];
+            let uvs = [
+                [span_style.u0, span_style.v1],
+                [span_style.u0, span_style.v0],
+                [span_style.u1, span_style.v0],
+                [span_style.u1, span_style.v1],
+            ];
             let cols = [c0, c0, c1, c1];
-            for k in 0..4 {
-                scene.vertices.push(GpuVertex {
-                    position: pts[k].to_array(),
-                    normal: n,
-                    color: cols[k],
-                    uv0: uvs[k],
-                    uv1: uvs[k],
-                    uv2: uvs[k],
-                    uv3: uvs[k],
-                });
+
+            for layer in 0..span_style.layers {
+                let top_y = SPAN_TOP_Y - (layer as f32) * span_style.layer_step;
+                let bot_y = top_y - span_style.band_height;
+                let pts = [
+                    p0 + Vec3::Y * bot_y,
+                    p0 + Vec3::Y * top_y,
+                    p1 + Vec3::Y * top_y,
+                    p1 + Vec3::Y * bot_y,
+                ];
+                for p in pts {
+                    smin = smin.min(p);
+                    smax = smax.max(p);
+                }
+                for k in 0..4 {
+                    scene.vertices.push(GpuVertex {
+                        position: pts[k].to_array(),
+                        normal: n,
+                        color: cols[k],
+                        uv0: uvs[k],
+                        uv1: uvs[k],
+                        uv2: uvs[k],
+                        uv3: uvs[k],
+                        weights: [0.0, 0.0],
+                    });
+                }
+                scene.indices.extend_from_slice(&[
+                    span_v_local,
+                    span_v_local + 1,
+                    span_v_local + 2,
+                    span_v_local,
+                    span_v_local + 2,
+                    span_v_local + 3,
+                ]);
+                span_v_local += 4;
             }
-            scene.indices.extend_from_slice(&[
-                span_v_local,
-                span_v_local + 1,
-                span_v_local + 2,
-                span_v_local,
-                span_v_local + 2,
-                span_v_local + 3,
-            ]);
-            span_v_local += 4;
         }
         let span_icount = scene.indices.len() as u32 - sibase;
         if span_icount > 0 && smin.is_finite() && smax.is_finite() {
@@ -1127,26 +1194,25 @@ fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut Scene
                 car_wear_flags: 0,
                 car_view_scope: crate::scene::CarViewScope::Both,
                 uv_address_u: LbsUvAddressMode::Repeat,
-                uv_address_v: LbsUvAddressMode::Clamp,
+                uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role: None,
                 car_plastic_opacity: false,
             });
         }
 
-        // 2. Vertical 4-sided post rods (`CFenceRenderer::EmitPosts`, half-width ~0.025 m).
+        // 2. Vertical 4-sided post rods (`CFenceRenderer::EmitPosts`, height 1.1 m, half-width 0.015 m)
+        //    mapped to the post style's UV sub-rect from `RBR!0x007d81a0`.
         let pvbase = scene.vertices.len() as u32;
         let pibase = scene.indices.len() as u32;
         let mut pmin = Vec3::splat(f32::INFINITY);
         let mut pmax = Vec3::splat(f32::NEG_INFINITY);
         let mut post_v_local = 0u32;
-        const ROD_HW: f32 = 0.025;
         for post in &chain.posts {
             let foot = Vec3::from(post.position);
             if !is_valid_stage_pos(foot) {
                 continue;
             }
-            let h = (post.segment_half_extent[1].abs() * 1.50).clamp(0.90, 1.55);
-            let top = foot + Vec3::Y * h;
+            let top = foot + Vec3::Y * POST_HEIGHT;
             let col = decode_bgra(post.color_bgra);
             let offsets = [
                 Vec3::new(-ROD_HW, 0.0, -ROD_HW),
@@ -1168,7 +1234,17 @@ fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut Scene
                     pmin = pmin.min(p);
                     pmax = pmax.max(p);
                 }
-                let uvs = [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]];
+                let (pu0, pu1) = if side % 2 == 0 {
+                    (post_style.u0, post_style.u1)
+                } else {
+                    (post_style.u1, post_style.u0)
+                };
+                let uvs = [
+                    [pu0, post_style.v1],
+                    [pu0, post_style.v0],
+                    [pu1, post_style.v0],
+                    [pu1, post_style.v1],
+                ];
                 for k in 0..4 {
                     scene.vertices.push(GpuVertex {
                         position: pts[k].to_array(),
@@ -1178,6 +1254,7 @@ fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut Scene
                         uv1: uvs[k],
                         uv2: uvs[k],
                         uv3: uvs[k],
+                        weights: [0.0, 0.0],
                     });
                 }
                 scene.indices.extend_from_slice(&[
