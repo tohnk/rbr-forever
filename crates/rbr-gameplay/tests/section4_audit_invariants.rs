@@ -859,6 +859,7 @@ fn g1_3_jump_start_immediate_running_slow_backward_roll_reset_steps_and_cfh_guar
         max_speed_kmh: 100.0,
         fidelity_mode: rbr_gameplay::FidelityMode::AuthenticNgp75,
         practice_tainted: false,
+        retired_reason: None,
     });
     assert!(sess.trigger_call_for_help().is_none());
     assert!(sess.trigger_spectator_recovery().is_none());

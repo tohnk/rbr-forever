@@ -658,7 +658,7 @@ impl PaceNoteCatalog {
 /// Quantizes a straight distance in meters to the nearest standard rally voice clip (`30..500`).
 #[must_use]
 pub fn quantize_callout_distance(meters: f32) -> Option<u32> {
-    if meters < 35.0 {
+    if !meters.is_finite() || meters < 35.0 {
         return None;
     }
     let buckets: &[u32] = &[40, 50, 60, 70, 80, 100, 120, 150, 200, 250, 300, 400, 500];
@@ -1465,6 +1465,11 @@ mod tests {
         let mut mod_defs = HashMap::new();
         parse_package_ini(ini, PaceNoteCategory::Other, true, &strings, &mut mod_defs);
         assert!(mod_defs.is_empty(), "Other/modifier category without id= must remain skipped");
+
+        // Audit L6: Non-finite callout distances must return None instead of Some(40).
+        assert_eq!(quantize_callout_distance(f32::NAN), None);
+        assert_eq!(quantize_callout_distance(f32::INFINITY), None);
+        assert_eq!(quantize_callout_distance(f32::NEG_INFINITY), None);
 
         // Real shipped RSF `"Rbr"` and `"Rbr-Enhanced"` styles when `out/rbr_game` is present.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");

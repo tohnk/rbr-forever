@@ -589,7 +589,7 @@ impl AssetCache {
             "driveline.ini",
             "pacenotes.ini",
             "mat.ini",
-            "trackinfo.ini",
+            "track.ini",
         ];
         let canon = canonicalize_key(stage_dir);
         let stamps = FILES.map(|f| FileStamp::from_path(&canon.join(f)));

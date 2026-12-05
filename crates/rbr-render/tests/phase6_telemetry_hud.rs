@@ -130,10 +130,7 @@ fn make_base_driving_hud(telem: Option<Arc<TelemetryGraphOverlay>>, cfg: HudCust
         input_label: "KB".to_string(),
         audio_label: "FMOD".to_string(),
         dash_mode: HudDashMode::Digidash,
-        warnings: HudWarnings {
-            headlights: true,
-            ..HudWarnings::default()
-        },
+        warnings: HudWarnings::default(),
         virtual_mirror_active: false,
         digidash_layout: None,
         minidash_layout: None,

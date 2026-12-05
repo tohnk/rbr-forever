@@ -226,6 +226,7 @@ impl VehicleDamageState {
         let td = unit(self.turbo_damage, 0.0);
         snap.engine.turbo_boost_damage = td;
         snap.engine.turbo_oil_damage = td;
+        snap.engine.turbo_hosing_damage = td;
         snap.engine.engine_alive = u32::from(!self.hydrolocked && self.is_engine_alive());
 
         for c in 0..4 {
@@ -1993,7 +1994,10 @@ pub fn step_powertrain(
     const INTAKE_WATER_DEPTH_M: f32 = 0.48;
     if water_depth_m > INTAKE_WATER_DEPTH_M {
         let excess_depth = (water_depth_m - INTAKE_WATER_DEPTH_M).clamp(0.0, 1.2);
-        let running_factor = if state.engine_omega > 40.0 && !state.stalled {
+        // Exact `NGP.dll!0x1004ac30 -> RBR!0x0050ecfe`: alive omega threshold scales as
+        // `0.375 * idle_omega` instead of vanilla's fixed `40.0 rad/s`.
+        let alive_omega_thresh = (0.375 * cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM).clamp(20.0, 80.0);
+        let running_factor = if state.engine_omega > alive_omega_thresh && !state.stalled {
             0.35 + 1.45 * throttle
         } else {
             0.08
@@ -2588,5 +2592,14 @@ mod rpl_damage_snapshot_tests {
         );
         assert!(hydro_rt.hydrolocked);
         assert!(!hydro_rt.is_engine_alive());
+
+        // Audit L1: `apply_to_rpl_damage_snapshot` must also overwrite `turbo_hosing_damage` so
+        // applying a repaired `VehicleDamageState` clears stale hosing damage.
+        let mut stale = RplDamageSnapshot::default();
+        stale.engine.turbo_hosing_damage = 0.75;
+        VehicleDamageState::default().apply_to_rpl_damage_snapshot(&mut stale);
+        assert_eq!(stale.engine.turbo_hosing_damage, 0.0);
+        let clean_rt = VehicleDamageState::from_rpl_damage_snapshot(&stale);
+        assert_eq!(clean_rt.turbo_damage, 0.0);
     }
 }

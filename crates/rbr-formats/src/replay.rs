@@ -2478,7 +2478,7 @@ impl RplReplayFile {
                 let snap = RplDamageSnapshot::parse(&tail[..RPL_HGMD_SIZE])?;
                 pos = RPL_HGMD_SIZE;
                 (true, Some(snap))
-            } else if tail.len() >= 12 && &tail[4..12] == [3, 0, 0, 0, 0, 0, 0, 0] {
+            } else if tail.len() >= 12 && tail[4..12] == [3, 0, 0, 0, 0, 0, 0, 0] {
                 // Legacy 12-byte clean-room stub (`HGMD`, version=3, num_zones_1=0).
                 pos = 12;
                 (true, None)
@@ -2568,7 +2568,7 @@ impl RplReplayFile {
         out.extend_from_slice(&0u32.to_le_bytes()); // total size placeholder
         out.extend_from_slice(&8u32.to_le_bytes()); // version 8
         let mut name_buf = [0u8; 16];
-        let nb = self.name.as_bytes();
+        let nb = encode_latin1(&self.name);
         let copy_len = nb.len().min(15);
         name_buf[..copy_len].copy_from_slice(&nb[..copy_len]);
         out.extend_from_slice(&name_buf);
@@ -2604,11 +2604,11 @@ impl RplReplayFile {
 
         // Block C: Optional `PTSC` (`CSTP`) length-framed CarSetup LSP (`RBR!0x005472d0`).
         if let Some(lsp) = &self.embedded_setup_lsp {
-            let lsp_bytes = lsp.as_bytes();
+            let lsp_bytes = encode_latin1(lsp);
             let framed_len = (lsp_bytes.len() + 1) as u32;
             out.extend_from_slice(CSTP_MAGIC);
             out.extend_from_slice(&framed_len.to_le_bytes());
-            out.extend_from_slice(lsp_bytes);
+            out.extend_from_slice(&lsp_bytes);
             out.push(0);
         }
 
@@ -2735,6 +2735,15 @@ impl RplReplayFile {
         }
         out
     }
+}
+
+fn encode_latin1(s: &str) -> Vec<u8> {
+    s.chars()
+        .map(|ch| {
+            let cp = ch as u32;
+            if cp <= 0xFF { cp as u8 } else { b'?' }
+        })
+        .collect()
 }
 
 fn starts_with_car_setup_lsp(bytes: &[u8]) -> bool {
@@ -3622,5 +3631,14 @@ mod tests {
         assert_eq!(mr_out.item_count, 7);
         assert!((mr_out.time_s - 12.5).abs() < 1e-6);
         assert_eq!(mr_out.raw_payload, vec![1, 2, 3, 4]);
+
+        // Audit L5: Latin-1 replay name & CarSetup text round-trip through encode_v8 -> parse without mojibake.
+        let mut rpl_l1 = rpl.clone();
+        rpl_l1.name = "Sébastien".to_string();
+        rpl_l1.embedded_setup_lsp =
+            Some("((\"CarSetup\" ((\"Note\" \"Côte d'Azur\"))))".to_string());
+        let parsed_l1 = RplReplayFile::parse(&rpl_l1.encode_v8()).expect("parse Latin-1 v8 rpl");
+        assert_eq!(parsed_l1.name, "Sébastien");
+        assert_eq!(parsed_l1.embedded_setup_lsp, rpl_l1.embedded_setup_lsp);
     }
 }

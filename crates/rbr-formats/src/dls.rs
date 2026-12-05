@@ -1751,13 +1751,13 @@ mod tests {
                 DlsCalloutNote { note_id: 3, flags: 0, distance_m: 150.0 },
                 DlsCalloutNote { note_id: 4, flags: 0, distance_m: 200.0 },
             ],
-            |id| Some(id),
+            Some,
         )
         .expect("grow multi-set");
         let pg = DlsFile::parse(&grown).expect("reparse grown multi-set");
         assert_eq!(pg.callout_notes().len(), 4);
         assert_eq!(pg.animation_sets[0].name, "Other");
-        let shrunk = DlsFile::patch_pacenote_triggers(&grown, &[], |id| Some(id)).expect("shrink multi-set");
+        let shrunk = DlsFile::patch_pacenote_triggers(&grown, &[], Some).expect("shrink multi-set");
         let ps = DlsFile::parse(&shrunk).expect("reparse shrunk multi-set");
         assert_eq!(ps.callout_notes().len(), 0);
         assert_eq!(ps.animation_sets[0].name, "Other");
@@ -1770,7 +1770,7 @@ mod tests {
         let inserted = DlsFile::patch_pacenote_triggers(
             &empty_trig,
             &[DlsCalloutNote { note_id: 5, flags: 0, distance_m: 120.0 }],
-            |id| Some(id),
+            Some,
         )
         .expect("insert into empty trigger table");
         let pe1 = DlsFile::parse(&inserted).expect("reparse inserted dls");
@@ -1784,13 +1784,13 @@ mod tests {
         bad_dir[156..160].copy_from_slice(&2u32.to_le_bytes());
         bad_dir[160..164].copy_from_slice(&188u32.to_le_bytes());
         bad_dir[168..172].copy_from_slice(&96u32.to_le_bytes());
-        assert!(DlsFile::patch_pacenote_triggers(&bad_dir, &[], |id| Some(id)).is_err());
+        assert!(DlsFile::patch_pacenote_triggers(&bad_dir, &[], Some).is_err());
 
         let mut bad_overlap = valid_multi.clone();
         // Place Set 0 header at `trig_off == 164` (overlapping 164..188) and at `140` (`140+68=208 > 164`).
         bad_overlap[68..72].copy_from_slice(&164u32.to_le_bytes());
-        assert!(DlsFile::patch_pacenote_triggers(&bad_overlap, &[], |id| Some(id)).is_err());
+        assert!(DlsFile::patch_pacenote_triggers(&bad_overlap, &[], Some).is_err());
         bad_overlap[68..72].copy_from_slice(&140u32.to_le_bytes());
-        assert!(DlsFile::patch_pacenote_triggers(&bad_overlap, &[], |id| Some(id)).is_err());
+        assert!(DlsFile::patch_pacenote_triggers(&bad_overlap, &[], Some).is_err());
     }
 }

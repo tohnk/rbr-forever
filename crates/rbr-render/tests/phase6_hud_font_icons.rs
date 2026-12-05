@@ -396,8 +396,7 @@ fn base_hud(pacenote: Option<HudPacenoteDisplay>) -> HudState {
         audio_label: "FMOD".to_string(),
         dash_mode: HudDashMode::Digidash,
         warnings: HudWarnings {
-            headlights: true,
-            turbo: true,
+            coolant: rbr_render::HudLampState::Warn,
             ..HudWarnings::default()
         },
         virtual_mirror_active: false,

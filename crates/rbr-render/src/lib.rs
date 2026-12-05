@@ -32,7 +32,7 @@ pub use car_loader::{
 pub use effects::{EffectSurfaceKind, WheelEffectInput};
 pub use hud::{
     CarTurntableOverlay, HUD_SCALE_MAX, HUD_SCALE_MIN, HUD_SCALE_STEP, HudBannerDisplay,
-    HudBannerKind, HudCustomization, HudDashMode, HudNoteDirection, HudNoteSeverity,
+    HudBannerKind, HudCustomization, HudDashMode, HudLampState, HudNoteDirection, HudNoteSeverity,
     HudPacenoteDisplay, HudPracticeBadge, HudPreset, HudState, HudWarnings, LoadingOverlayState,
     MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow,
     MenuPanelView, MenuStageItem, MenuTab, MenuTone, PaceNoteEditorHit, PaceNoteEditorLabels,

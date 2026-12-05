@@ -875,6 +875,7 @@ impl TyreCompound {
                 ],
                 cornering_grip_factor: NGP_CRN_MY,
                 traction_grip_factor: NGP_TRCT_MY,
+                #[allow(clippy::approx_constant)]
                 peak_slip_angle: [0.25, 0.263, 0.27, 0.277, 0.285, 0.293, 0.318, 0.416],
                 peak_slip_ratio: [0.30; 8],
             },

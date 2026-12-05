@@ -799,10 +799,11 @@ impl LauncherMenu {
         }
         let pn = self.tr_ui("PACENOTES", "PACENOTES");
         let edit = self.tr_ui("EDIT", "EDITOR");
+        let car_lbl = self.tr_ui("CARS", "CAR");
         PaceNoteEditorLabels {
             title: format!("{pn} — {edit}"),
             notes_header: pn,
-            jump_car: self.tr_ui("CAR", "AT CAR"),
+            jump_car: format!("@ {car_lbl}"),
             play: self.tr_ui("PC_L_PLAY", "PLAY"),
             add_at_car: format!("+ {}", self.tr_ui("ADD", "ADD @ CAR")),
             delete: self.tr_ui("DELETE", "DELETE"),
@@ -812,7 +813,7 @@ impl LauncherMenu {
             close: format!("{} [ESC]", self.tr_ui("BACK", "CLOSE")),
             auto_link: "AUTO LINK".to_string(),
             no_link: "NO LINK".to_string(),
-            snap_car: self.tr_ui("CAR", "CAR"),
+            snap_car: car_lbl,
         }
     }
 

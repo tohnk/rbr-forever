@@ -72,11 +72,12 @@ impl SgaFloatTrack {
         }
         let u = ((time - a.time) / span).clamp(0.0, 1.0);
         match self.key_kind {
-            // Kochanek-Bartels TCB (`LocoMotion.dll!0x10032360`)
+            // Kochanek-Bartels TCB (`LocoMotion.dll!0x10031e80`, `0x10031fb0`, `0x1003b680`)
             0x2a => {
+                let w = ease_tcb_u(u, a.out_y_or_ease_from, b.in_y_or_ease_to);
                 let d_out = tcb_outgoing_tangent(&self.keys, idx);
                 let d_in = tcb_incoming_tangent(&self.keys, next);
-                eval_cubic_hermite(a.value, b.value, d_out, d_in, u)
+                eval_cubic_hermite(a.value, b.value, d_out, d_in, w)
             }
             // 2D Cubic Bezier (`LocoMotion.dll!0x10031940`, `0x100319d0`, `0x1003add0`, `0x1003a930`):
             // `P0 = (0, a.value)`, `P1 = (a.out_x, a.value + a.out_y)`,
@@ -195,7 +196,37 @@ pub fn eval_cubic_bezier_vec3(
     out
 }
 
-/// Computes Kochanek-Bartels outgoing tangent at key `i` matching `LocoMotion.dll!0x10032360`.
+/// Applies `LocoMotion.dll!0x1003b680` Kochanek-Bartels `ease_from`/`ease_to` speed warp to
+/// normalized segment time `u in [0, 1]`.
+///
+/// Provenance: locomotion_dll:0x1003b680
+#[must_use]
+pub fn ease_tcb_u(u: f32, ease_from: f32, ease_to: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    let mut a = ease_from.max(0.0);
+    let mut b = ease_to.max(0.0);
+    let sum = a + b;
+    if sum <= 0.0 || !sum.is_finite() {
+        return u;
+    }
+    if sum > 1.0 {
+        a /= sum;
+        b /= sum;
+    }
+    let k = 1.0 / (2.0 - a - b);
+    if u < a {
+        (k / a) * u * u
+    } else if u < 1.0 - b {
+        (2.0 * u - a) * k
+    } else {
+        let d = 1.0 - u;
+        1.0 - (k / b) * d * d
+    }
+}
+
+/// Computes Kochanek-Bartels outgoing tangent at key `i` matching `LocoMotion.dll!0x10031fb0..0x100320d4`.
+///
+/// Provenance: locomotion_dll:0x10031fb0
 fn tcb_outgoing_tangent(keys: &[SgaFloatKey], i: usize) -> f32 {
     let n = keys.len();
     if n < 2 || i + 1 >= n {
@@ -220,13 +251,16 @@ fn tcb_outgoing_tangent(keys: &[SgaFloatKey], i: usize) -> f32 {
     let b = cur.bias.clamp(-1.0, 1.0);
     let dt_prev = (cur.time - prev.time).max(1e-6);
     let dt_next = (next.time - cur.time).max(1e-6);
-    let adjust = (2.0 * dt_next) / (dt_prev + dt_next);
-    let g0 = 0.5 * (1.0 - tension) * (1.0 - c) * (1.0 + b);
-    let g1 = 0.5 * (1.0 - tension) * (1.0 + c) * (1.0 - b);
+    let r_next = (2.0 * dt_next) / (dt_prev + dt_next);
+    let adjust = c.abs() + (1.0 - c.abs()) * r_next;
+    let g0 = 0.5 * (1.0 - tension) * (1.0 + c) * (1.0 + b);
+    let g1 = 0.5 * (1.0 - tension) * (1.0 - c) * (1.0 - b);
     adjust * (g0 * (cur.value - prev.value) + g1 * (next.value - cur.value))
 }
 
-/// Computes Kochanek-Bartels incoming tangent at key `i` matching `LocoMotion.dll!0x10032360`.
+/// Computes Kochanek-Bartels incoming tangent at key `i` matching `LocoMotion.dll!0x10031fb0..0x100320d4`.
+///
+/// Provenance: locomotion_dll:0x10031fb0
 fn tcb_incoming_tangent(keys: &[SgaFloatKey], i: usize) -> f32 {
     let n = keys.len();
     if n < 2 || i == 0 {
@@ -251,9 +285,10 @@ fn tcb_incoming_tangent(keys: &[SgaFloatKey], i: usize) -> f32 {
     let b = cur.bias.clamp(-1.0, 1.0);
     let dt_prev = (cur.time - prev.time).max(1e-6);
     let dt_next = (next.time - cur.time).max(1e-6);
-    let adjust = (2.0 * dt_prev) / (dt_prev + dt_next);
-    let g0 = 0.5 * (1.0 - tension) * (1.0 + c) * (1.0 + b);
-    let g1 = 0.5 * (1.0 - tension) * (1.0 - c) * (1.0 - b);
+    let r_prev = (2.0 * dt_prev) / (dt_prev + dt_next);
+    let adjust = c.abs() + (1.0 - c.abs()) * r_prev;
+    let g0 = 0.5 * (1.0 - tension) * (1.0 - c) * (1.0 + b);
+    let g1 = 0.5 * (1.0 - tension) * (1.0 + c) * (1.0 - b);
     adjust * (g0 * (cur.value - prev.value) + g1 * (next.value - cur.value))
 }
 
@@ -967,5 +1002,17 @@ mod tests {
                 panic!("expected FloatScalar track for Camera ROTO::Roll");
             }
         }
+
+        // Audit L2: Exact `LocoMotion.dll!0x10031fb0` continuity sign + `|c|` timing blend + `0x1003b680` ease.
+        let tcb_corner = [
+            SgaFloatKey { time: 0.0, value: 0.0, tension_or_in: 0.0, continuity_or_out: 0.0, bias: 0.0, in_y_or_ease_to: 0.0, out_y_or_ease_from: 0.0 },
+            SgaFloatKey { time: 1.0, value: 10.0, tension_or_in: 0.0, continuity_or_out: -1.0, bias: 0.0, in_y_or_ease_to: 0.0, out_y_or_ease_from: 0.0 },
+            SgaFloatKey { time: 4.0, value: 10.0, tension_or_in: 0.0, continuity_or_out: 0.0, bias: 0.0, in_y_or_ease_to: 0.0, out_y_or_ease_from: 0.0 },
+        ];
+        assert!(tcb_outgoing_tangent(&tcb_corner, 1).abs() < 1e-5);
+        assert!((tcb_incoming_tangent(&tcb_corner, 1) - 10.0).abs() < 1e-5);
+        assert!((ease_tcb_u(0.5, 0.0, 0.0) - 0.5).abs() < 1e-6);
+        assert!(ease_tcb_u(0.25, 0.5, 0.0) < 0.25, "ease_from must slow departure");
+        assert!(ease_tcb_u(0.75, 0.0, 0.5) > 0.75, "ease_to must decelerate into target");
     }
 }
