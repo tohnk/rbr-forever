@@ -3119,9 +3119,11 @@ mod tests {
             {
                 assert!(
                     scene.draws.iter().any(|d| {
-                        d.car_view_scope == CarViewScope::InteriorOnly && d.emissive_boost < 0.0
+                        d.car_view_scope == CarViewScope::InteriorOnly
+                            && (d.emissive_boost < 0.0
+                                || (d.car_wear_flags & CAR_WEAR_FLAG_EMISSIVE_MASK) != 0)
                     }),
-                    "{rel} dedicated interior cluster/LCD must enable dusk/night backlight"
+                    "{rel} dedicated interior cluster/LCD must enable dusk/night backlight or RBRHUD emissive mask"
                 );
             }
             if rel.contains("HONDA_Civic_R3") {
