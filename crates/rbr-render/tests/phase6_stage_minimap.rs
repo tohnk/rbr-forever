@@ -320,6 +320,8 @@ fn p6_stage_minimap_single_stage_and_panel_gpu_render_png() {
         panel: Some(MenuPanelView {
             header_right: "6 RALLIES IN SEASON.DAT".to_string(),
             left_title: "CHAMPIONSHIP RALLIES (SEASON.DAT)".to_string(),
+            sub_tabs: Vec::new(),
+            active_sub_tab: 0,
             left_rows: vec![
                 MenuPanelRow {
                     label: "RALLYE DE FRANCE".to_string(),

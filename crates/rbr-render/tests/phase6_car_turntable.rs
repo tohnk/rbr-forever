@@ -334,6 +334,8 @@ fn p6_car_turntable_single_stage_and_garage_render_png() {
         panel: Some(MenuPanelView {
             header_right: "GARAGE // R_TARMAC.LSP".to_string(),
             left_title: "CAR SETUP PARAMETERS (16)".to_string(),
+            sub_tabs: Vec::new(),
+            active_sub_tab: 0,
             left_rows: vec![
                 MenuPanelRow {
                     label: "FRONT SPRING RATE".to_string(),

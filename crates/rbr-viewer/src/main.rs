@@ -58,6 +58,7 @@ use rbr_formats::replay::{
     RplInputRecorder, RplReplayFile,
 };
 use rbr_formats::setup::CarSetupDoc;
+use rbr_formats::sim_rig::RbrControlsCarInfo;
 use rbr_formats::vfs::{RbrVfs, read_rbz_entry};
 use rbr_gameplay::{
     BannerKind, CALL_FOR_HELP_MAX_SPEED_MPS, DeterministicReplayConfig, DrivelineProjection,
@@ -65,9 +66,9 @@ use rbr_gameplay::{
     PracticeCheckpoint, PracticeRewindBuffer, PracticeSector, PracticeSnapshot, REWIND_STEP_S,
     ReplayDrivelineCursor, ReplayPlayer, ReplayPose, ReplayRecorder, ReplayResetKind,
     ReplayTimelineSummary, SchoolTriggerSession, StageEvent, StagePhase, StageSession,
-    TELEMETRY_SAMPLE_HZ, TelemetryHistory, TracksideTvCameraController, TvCameraFrame,
-    UdpTelemetryBroadcaster, analyze_replay_timeline, format_stage_time,
-    simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
+    TELEMETRY_SAMPLE_HZ, TelemetryHistory, TelemetryRecorder, TelemetryRunMetadata,
+    TracksideTvCameraController, TvCameraFrame, UdpTelemetryBroadcaster, analyze_replay_timeline,
+    format_stage_time, simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
 };
 use rbr_physics::{
     CarInputs, CarPhysicsConfig, DynamicPropKind, FIXED_DT, StageCollision, StageSurface,
@@ -629,6 +630,7 @@ struct DrivingRig<A = Option<AudioEngine>> {
     telemetry_history: TelemetryHistory,
     telemetry_hud_slots: [Arc<TelemetryGraphOverlay>; 2],
     telemetry_hud_active: usize,
+    telemetry_recorder: Option<TelemetryRecorder>,
 }
 
 type PreparedDrivingRig = DrivingRig<Option<DeferredStageAudioSpec>>;
@@ -737,6 +739,7 @@ impl<A> DrivingRig<A> {
             telemetry_history: self.telemetry_history,
             telemetry_hud_slots: self.telemetry_hud_slots,
             telemetry_hud_active: self.telemetry_hud_active,
+            telemetry_recorder: self.telemetry_recorder,
         }
     }
 }
@@ -1601,6 +1604,7 @@ fn build_driving_rig_prepared(
                 Arc::new(TelemetryGraphOverlay::default()),
             ],
             telemetry_hud_active: 0,
+            telemetry_recorder: None,
         },
         tyre_kind,
         ghost_car_spec,
@@ -4600,6 +4604,20 @@ fn run_window_app(
         menu.input_filter = input_mgr.filter_config();
     }
     input_mgr.set_bindings(menu.bindings.clone());
+    input_mgr.set_sim_rig_config(menu.sim_rig_config.clone());
+    // If `--telemetry-udp <addr:port>` was passed on the CLI, seed live telemetry config so CLI
+    // and `[5] CONTROLS` share one authoritative source of truth.
+    if let Some(cli_udp) = cli.telemetry_udp {
+        menu.telemetry_config.udp_enabled = true;
+        menu.telemetry_config.udp_host = cli_udp.ip().to_string();
+        menu.telemetry_config.udp_port = cli_udp.port();
+        menu.telemetry_config = menu.telemetry_config.sanitized();
+    }
+    let car_info_db = if has_game_root {
+        RbrControlsCarInfo::load_from_game_root(&cli.game_root)
+    } else {
+        RbrControlsCarInfo::default()
+    };
     if let Some(r) = rig.as_mut() {
         r.sim.ffb_settings = menu.ffb_settings;
         r.launching_profile_name = menu.active_profile_name().to_string();
@@ -4636,6 +4654,8 @@ fn run_window_app(
         menu_audio,
         menu,
         prev_applied_hud_config: initial_hud_config,
+        car_info_db,
+        telemetry_dir_picker: None,
         input_mgr,
         camera: initial_cam,
         width,
@@ -4675,6 +4695,8 @@ fn run_window_app(
             InitialAsyncRequest::StartupCli => app.start_startup_cli_async_load(),
             InitialAsyncRequest::ReplayPath(path) => app.start_replay_path_async_load(path, false),
         }
+    } else {
+        app.sync_rig_sim_rig_and_telemetry();
     }
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -5333,6 +5355,8 @@ struct ViewerApp {
     menu_audio: Option<AudioEngine>,
     menu: LauncherMenu,
     prev_applied_hud_config: HudCustomization,
+    car_info_db: RbrControlsCarInfo,
+    telemetry_dir_picker: Option<mpsc::Receiver<folder_picker::FolderPickerOutcome>>,
     input_mgr: InputManager,
     camera: Camera,
     width: u32,
@@ -5850,12 +5874,178 @@ impl ViewerApp {
             self.last_cursor = None;
             self.reset_turntable_drag();
             self.reset_replay_scrub_drag();
+            self.menu.cancel_active_capture();
             if let Some(ed) = self.pacenote_editor.as_mut() {
                 ed.hovered = None;
                 ed.wheel_accum = 0.0;
             }
             self.input_mgr.stop_ffb();
         }
+    }
+
+    fn build_telemetry_run_metadata(&self, rig: &DrivingRig) -> TelemetryRunMetadata {
+        let session_label = match self.menu.active_run_mode {
+            ActiveRunMode::SingleStage => "Single Stage",
+            ActiveRunMode::RallyCampaign => "Rally Campaign",
+            ActiveRunMode::RallySchool { .. } => "Rally School",
+            ActiveRunMode::Hotseat => "Hotseat",
+        };
+        TelemetryRunMetadata {
+            stage_name: rig.session.stage_name.clone(),
+            stage_index: rig.session.stage_index,
+            car_name: rig.sim.config.name.clone(),
+            car_index: rig.session.car_index,
+            driver_name: rig.launching_profile_name.clone(),
+            session_label: session_label.to_string(),
+            vehicle_weight_kg: rig.sim.config.mass.clamp(400.0, 5000.0).round() as u32,
+            vehicle_comment: format!("{:?}", rig.sim.config.drive.drivetrain),
+            start_utc_override: None,
+        }
+    }
+
+    fn flush_active_telemetry_recorder(&mut self, status_label: &str) {
+        let result = self
+            .rig
+            .as_mut()
+            .and_then(|rig| rig.telemetry_recorder.as_mut())
+            .map(|rec| rec.flush(status_label));
+        match result {
+            Some(Ok(report)) if report.wrote_any_file() => {
+                let mut names = Vec::new();
+                for path_opt in [&report.tsv_path, &report.ld_path, &report.ldx_path] {
+                    if let Some(p) = path_opt
+                        && let Some(fname) = p.file_name().and_then(|s| s.to_str())
+                    {
+                        names.push(fname.to_string());
+                    }
+                }
+                if !names.is_empty() {
+                    self.menu.telemetry_status.last_exported_files = names;
+                }
+                self.menu.telemetry_status.recorder_samples = 0;
+            }
+            Some(Err(err)) => {
+                eprintln!("Warning: telemetry export flush failed: {err}");
+                self.menu.status_message = Some(format!("TELEMETRY EXPORT FAILED: {err}"));
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_telemetry_runtime_status(&mut self) {
+        let st = &mut self.menu.telemetry_status;
+        if let Some(rig) = self.rig.as_ref() {
+            if let Some(telem) = rig.telemetry.as_ref() {
+                st.udp_active = true;
+                st.udp_target_label = telem.target().to_string();
+                st.udp_rate_hz = telem.rate_hz();
+                st.udp_packets_sent = telem.packets_sent();
+                st.udp_last_error = telem.last_error().map(str::to_string);
+            } else {
+                st.udp_active = false;
+                st.udp_target_label.clear();
+                st.udp_rate_hz = self.menu.telemetry_config.udp_rate_hz;
+                st.udp_packets_sent = 0;
+            }
+            if let Some(rec) = rig.telemetry_recorder.as_ref() {
+                st.recorder_armed = !rec.is_flushed();
+                st.recorder_samples = rec.sample_count();
+                st.recorder_cap_reached = rec.cap_reached();
+            } else {
+                st.recorder_armed = false;
+                st.recorder_samples = 0;
+                st.recorder_cap_reached = false;
+            }
+        } else {
+            st.udp_active = false;
+            st.udp_target_label.clear();
+            st.udp_rate_hz = self.menu.telemetry_config.udp_rate_hz;
+            st.udp_packets_sent = 0;
+            st.recorder_armed = false;
+            st.recorder_samples = 0;
+            st.recorder_cap_reached = false;
+        }
+    }
+
+    fn sync_rig_sim_rig_and_telemetry(&mut self) {
+        let cfg = self.menu.telemetry_config.sanitized();
+        let grind_vol = self.menu.sim_rig_config.hshifter.grind_volume;
+        let saves_dir = self.menu.saves_dir.clone();
+
+        // 1. Update active car gearbox metadata + clutch-bite physics + grinding audio volume.
+        if let Some(rig) = self.rig.as_ref() {
+            let entry = self.car_info_db.lookup(&rig.sim.config.name).cloned();
+            let max_gear = rig.sim.config.drive.gear_ratios.len().saturating_sub(1);
+            self.input_mgr.set_active_car_gearbox(entry, max_gear);
+        }
+        let (bite_mode, bite_thresh) = self.input_mgr.effective_clutch_bite();
+
+        // 2. Reconcile UDP broadcaster and disk telemetry recorder without resetting race state.
+        let need_new_recorder = if let Some(rig) = self.rig.as_ref() {
+            if !cfg.any_disk_recording() {
+                false
+            } else {
+                let target_dir = cfg.resolved_output_dir(&saves_dir);
+                !matches!(
+                    rig.telemetry_recorder.as_ref(),
+                    Some(rec)
+                        if !rec.is_flushed()
+                            && rec.record_tsv() == cfg.record_tsv
+                            && rec.record_motec_ld() == cfg.record_motec_ld
+                            && rec.rate_hz() == cfg.record_rate_hz
+                            && rec.output_dir() == target_dir
+                )
+            }
+        } else {
+            false
+        };
+
+        if !cfg.any_disk_recording() || need_new_recorder {
+            self.flush_active_telemetry_recorder("Stopped");
+        }
+        let meta_opt = self
+            .rig
+            .as_ref()
+            .map(|rig| self.build_telemetry_run_metadata(rig));
+
+        let mut udp_bind_err: Option<String> = None;
+        if let Some(rig) = self.rig.as_mut() {
+            rig.sim.set_clutch_bite(bite_mode, bite_thresh);
+            if let Some(audio) = rig.audio.as_mut() {
+                audio.set_gear_grind_volume(grind_vol);
+            }
+
+            if !cfg.udp_enabled {
+                rig.telemetry = None;
+            } else {
+                let target = cfg.resolved_udp_addr();
+                if let Some(telem) = rig.telemetry.as_mut() {
+                    if let Err(err) = telem.reconfigure(target, cfg.udp_rate_hz) {
+                        udp_bind_err = Some(err.to_string());
+                    }
+                } else {
+                    match UdpTelemetryBroadcaster::from_config(&cfg) {
+                        Ok(opt) => rig.telemetry = opt,
+                        Err(err) => udp_bind_err = Some(err.to_string()),
+                    }
+                }
+            }
+
+            if !cfg.any_disk_recording() {
+                rig.telemetry_recorder = None;
+            } else if need_new_recorder
+                && let Some(meta) = meta_opt
+            {
+                rig.telemetry_recorder = TelemetryRecorder::from_config(&cfg, &saves_dir, meta);
+            }
+        }
+        if let Some(err) = udp_bind_err {
+            self.menu.telemetry_status.udp_last_error = Some(err.clone());
+            self.menu.status_message = Some(format!("UDP TELEMETRY ERROR: {err}"));
+        } else {
+            self.menu.telemetry_status.udp_last_error = None;
+        }
+        self.sync_telemetry_runtime_status();
     }
 
     fn clear_turntable_preview(&mut self) {
@@ -6751,6 +6941,7 @@ impl ViewerApp {
             }
             PAUSE_IDX_EXIT => {
                 // Retire / Exit
+                self.flush_active_telemetry_recorder("Exited");
                 self.close_pacenote_editor();
                 self.input_mgr.stop_ffb();
                 return true;
@@ -6959,6 +7150,7 @@ impl ViewerApp {
         self.reset_mouse_drag();
         self.reset_replay_scrub_drag();
         self.clear_turntable_preview();
+        self.flush_active_telemetry_recorder("Switched");
         self.rig = None;
         self.replay_rig = None;
         self.menu_audio = None;
@@ -6977,6 +7169,7 @@ impl ViewerApp {
         // 4. Rebind game_root & reload `PC_InputFilter.ini`/`input.ini` keeping `gilrs` live.
         self.cli.game_root = resolved.clone();
         self.input_mgr.reload_game_root_configs(Some(&resolved));
+        self.car_info_db = RbrControlsCarInfo::load_from_game_root(&resolved);
 
         // 5. Build real `LauncherMenu` and re-apply user's persisted controls/keybindings.
         let mut new_menu = LauncherMenu::new(
@@ -6994,6 +7187,8 @@ impl ViewerApp {
             new_menu.input_filter = self.input_mgr.filter_config();
         }
         self.input_mgr.set_bindings(new_menu.bindings.clone());
+        self.input_mgr
+            .set_sim_rig_config(new_menu.sim_rig_config.clone());
         let status_line = if let Some(err) = save_err {
             format!(
                 "LOADED {} STAGES & {} CARS (CONFIG SAVE FAILED: {err})",
@@ -7710,9 +7905,11 @@ impl ViewerApp {
                 } else {
                     self.cli.camera
                 };
+                self.flush_active_telemetry_recorder("Switched");
                 self.camera = Camera::from_preset(preset, scene.start_pose);
                 self.replay_rig = None;
                 self.rig = new_rig;
+                self.sync_rig_sim_rig_and_telemetry();
                 self.reset_school_tracker_if_active();
                 self.reload_gpu_scene(scene);
                 self.keys_down.clear();
@@ -7738,9 +7935,11 @@ impl ViewerApp {
                 self.menu.active_run_mode = ActiveRunMode::SingleStage;
                 self.menu.clear_active_run_attempt();
                 self.menu.clear_finish_outcome();
+                self.flush_active_telemetry_recorder("Switched");
                 self.camera = Camera::from_preset(CameraPreset::Chase, scene.start_pose);
                 self.rig = None;
                 self.replay_rig = Some(new_rrig);
+                self.sync_telemetry_runtime_status();
                 self.set_window_title(initial_title);
                 self.reload_gpu_scene(scene);
                 self.keys_down.clear();
@@ -7874,7 +8073,17 @@ impl ViewerApp {
                     true,
                 );
             }
+            MenuCommand::PickTelemetryOutputDir => {
+                let init_dir = self
+                    .menu
+                    .telemetry_config
+                    .resolved_output_dir(&self.menu.saves_dir);
+                self.telemetry_dir_picker = Some(folder_picker::spawn_folder_picker(Some(init_dir)));
+                self.menu.status_message =
+                    Some("SELECT TELEMETRY OUTPUT FOLDER IN SYSTEM DIALOG...".to_string());
+            }
             MenuCommand::Quit => {
+                self.flush_active_telemetry_recorder("Exited");
                 self.input_mgr.stop_ffb();
                 return true;
             }
@@ -7920,12 +8129,18 @@ impl ViewerApp {
                 pacenote_lead_s,
                 fidelity_mode,
                 hud_config,
+                sim_rig,
+                telemetry,
             } => {
                 let prev_hud = self.prev_applied_hud_config;
                 self.menu.hud_config = hud_config;
                 self.prev_applied_hud_config = hud_config;
+                self.menu.sim_rig_config = *sim_rig;
+                self.menu.telemetry_config = telemetry.sanitized();
                 self.input_mgr.set_filter_config(filter);
                 self.input_mgr.set_bindings(*bindings);
+                self.input_mgr
+                    .set_sim_rig_config(self.menu.sim_rig_config.clone());
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.set_ui_locale(self.menu.build_ui_locale_labels());
                 }
@@ -7969,6 +8184,7 @@ impl ViewerApp {
                 if let Some(rrig) = self.replay_rig.as_mut() {
                     rrig.virtual_mirror_enabled = hud_config.show_virtual_mirror;
                 }
+                self.sync_rig_sim_rig_and_telemetry();
                 if !self.menu.open {
                     self.input_mgr.reset_steering_state();
                     self.last_frame = Instant::now();
@@ -8178,9 +8394,11 @@ impl ViewerApp {
                     if let Some(rig) = new_rig.as_mut() {
                         rig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                     }
+                    self.flush_active_telemetry_recorder("Switched");
                     self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                     self.replay_rig = None;
                     self.rig = new_rig;
+                    self.sync_rig_sim_rig_and_telemetry();
                     self.reset_school_tracker_if_active();
                     self.reload_gpu_scene(new_scene);
                     self.keys_down.clear();
@@ -8227,9 +8445,11 @@ impl ViewerApp {
                         self.menu.active_run_mode = ActiveRunMode::SingleStage;
                         self.menu.clear_active_run_attempt();
                         self.menu.clear_finish_outcome();
+                        self.flush_active_telemetry_recorder("Switched");
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.rig = None;
                         self.replay_rig = Some(new_rrig);
+                        self.sync_telemetry_runtime_status();
                         self.set_window_title(initial_title);
                         self.reload_gpu_scene(new_scene);
                         self.keys_down.clear();
@@ -8321,9 +8541,11 @@ impl ViewerApp {
                         self.menu.active_run_mode = ActiveRunMode::SingleStage;
                         self.menu.clear_active_run_attempt();
                         self.menu.clear_finish_outcome();
+                        self.flush_active_telemetry_recorder("Switched");
                         self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                         self.rig = None;
                         self.replay_rig = Some(new_rrig);
+                        self.sync_telemetry_runtime_status();
                         self.set_window_title(initial_title);
                         self.reload_gpu_scene(new_scene);
                         self.keys_down.clear();
@@ -8617,10 +8839,12 @@ impl ViewerApp {
                                     self.menu.active_run_mode = ActiveRunMode::SingleStage;
                                     self.menu.clear_active_run_attempt();
                                     self.menu.clear_finish_outcome();
+                                    self.flush_active_telemetry_recorder("Switched");
                                     self.camera =
                                         Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                                     self.rig = None;
                                     self.replay_rig = Some(new_rrig);
+                                    self.sync_telemetry_runtime_status();
                                     self.set_window_title(initial_title);
                                     self.reload_gpu_scene(new_scene);
                                     self.keys_down.clear();
@@ -8668,6 +8892,10 @@ impl ViewerApp {
             if let Some(telem) = rig.telemetry.as_mut() {
                 telem.reset();
             }
+            if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                rec.reset_motion_baseline();
+                rec.record_beacon("CFH", rig.session.total_time_s(), false);
+            }
             rig.tv_cam.reset();
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.break_skid_anchors();
@@ -8699,6 +8927,7 @@ impl ViewerApp {
         self.menu.clear_finish_outcome();
         self.reset_school_tracker_if_active();
         self.last_frame = Instant::now();
+        self.flush_active_telemetry_recorder("Restarted");
         if let Some(rig) = self.rig.as_mut() {
             rig.sim.reset(&rig.stage_collision);
             rig.session.reset();
@@ -8707,6 +8936,9 @@ impl ViewerApp {
             rig.practice_checkpoint = None;
             rig.telemetry_history.clear();
             rig.refresh_telemetry_hud_snapshot();
+            if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                rec.reset_for_new_run();
+            }
             rig.pb_submitted = false;
             rig.prev_gear_idx = rig.sim.state.gear_idx;
             rig.gear_shift_timer_s = 0.0;
@@ -8716,6 +8948,10 @@ impl ViewerApp {
             rig.spectator_reset_cooldown_s = 0.0;
             if let Some(telem) = rig.telemetry.as_mut() {
                 telem.reset();
+            }
+            if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                rec.reset_motion_baseline();
+                rec.record_beacon("CFH", rig.session.total_time_s(), false);
             }
             rig.tv_cam.reset();
             if let Some(audio) = rig.audio.as_mut() {
@@ -8819,6 +9055,9 @@ impl ViewerApp {
             );
             rig.recorder.truncate_to_time(rig.session.race_time_s);
             rig.telemetry_history.truncate_after(rig.session.race_time_s);
+            if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                rec.truncate_after(rig.session.race_time_s);
+            }
             rig.refresh_telemetry_hud_snapshot();
             snap.school
         };
@@ -8905,6 +9144,9 @@ impl ViewerApp {
             rig.practice_rewind.clear();
             rig.practice_rewind.push_immediate(cp.snapshot.clone());
             rig.telemetry_history.clear();
+            if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                rec.truncate_after(rig.session.race_time_s);
+            }
             rig.refresh_telemetry_hud_snapshot();
             cp.snapshot.school
         };
@@ -8921,6 +9163,7 @@ impl ViewerApp {
         if self.menu.open || self.pacenote_editor.is_some() || self.replay_rig.is_some() {
             return false;
         }
+        self.flush_active_telemetry_recorder("SectorJump");
         let jumped = {
             let Some(rig) = self.rig.as_mut() else {
                 return false;
@@ -8950,6 +9193,9 @@ impl ViewerApp {
             }
             rig.practice_rewind.clear();
             rig.telemetry_history.clear();
+            if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                rec.reset_for_new_run();
+            }
             rig.refresh_telemetry_hud_snapshot();
             true
         };
@@ -8978,8 +9224,38 @@ impl ViewerApp {
         if self.menu.open {
             self.reset_mouse_drag();
             self.reset_replay_scrub_drag();
-            self.input_mgr.drain_events();
-            self.input_mgr.stop_ffb();
+            if let Some(rx) = self.telemetry_dir_picker.as_ref() {
+                match rx.try_recv() {
+                    Ok(folder_picker::FolderPickerOutcome::Selected(path)) => {
+                        self.telemetry_dir_picker = None;
+                        let cmd = self.menu.set_telemetry_output_dir(Some(path));
+                        self.execute_menu_command_headless(cmd);
+                    }
+                    Ok(folder_picker::FolderPickerOutcome::Cancelled) => {
+                        self.telemetry_dir_picker = None;
+                        self.menu.status_message = Some("FOLDER SELECTION CANCELLED".to_string());
+                    }
+                    Ok(folder_picker::FolderPickerOutcome::Unavailable(msg)) => {
+                        self.telemetry_dir_picker = None;
+                        self.menu.status_message = Some(msg.to_uppercase());
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.telemetry_dir_picker = None;
+                    }
+                }
+            }
+            if self.menu.active_tab == MenuTab::Controls {
+                let snap = self.input_mgr.poll_controls_monitor();
+                let cmd = self.menu.update_sim_rig_monitor(snap);
+                if !matches!(cmd, MenuCommand::None) {
+                    self.execute_menu_command_headless(cmd);
+                }
+                self.sync_telemetry_runtime_status();
+            } else {
+                self.input_mgr.drain_events();
+                self.input_mgr.stop_ffb();
+            }
             self.turntable_orbit.step(dt, self.turntable_dragging);
             if !matches!(self.menu.active_tab, MenuTab::SingleStage | MenuTab::Garage) {
                 self.reset_turntable_drag();
@@ -9443,6 +9719,18 @@ impl ViewerApp {
         pad_actions: crate::input::PadActions,
         pad_used: bool,
     ) {
+        if pad_actions.pause && self.rig.is_some() {
+            self.pause_menu_open = true;
+            self.pause_menu_selected = 0;
+            self.pause_menu_hovered = None;
+            self.keys_down.clear();
+            self.input_mgr.stop_ffb();
+            self.input_mgr.reset_steering_state();
+            return;
+        }
+        if pad_actions.quick_rewind {
+            self.trigger_quick_rewind();
+        }
         if pad_actions.call_for_help {
             self.trigger_call_for_help();
         }
@@ -9454,9 +9742,37 @@ impl ViewerApp {
                 ..CarInputs::default()
             };
         }
+        if pad_actions.neutral && inputs.direct_gear.is_none() {
+            inputs.direct_gear = Some(1);
+        }
+        if pad_actions.ignition_held {
+            inputs.ignition_starter = true;
+        }
+        if pad_actions.pacenote_earlier || pad_actions.pacenote_later {
+            let delta = if pad_actions.pacenote_earlier {
+                0.5
+            } else {
+                -0.5
+            };
+            self.menu.pacenote_lead_s = (self.menu.pacenote_lead_s + delta).clamp(1.0, 5.0);
+            if let Some(rig) = self.rig.as_mut() {
+                rig.session
+                    .pacenotes
+                    .set_callout_lead_s(self.menu.pacenote_lead_s);
+            }
+        }
 
         let bindings = self.input_mgr.bindings().clone();
+        let mut finish_flush_status: Option<String> = None;
         if let Some(rig) = self.rig.as_mut() {
+            if pad_actions.wipers {
+                rig.sim.set_wipers(!rig.sim.state.wiper_active);
+            }
+            if pad_actions.headlights {
+                rig.headlights_auto_night = false;
+                rig.headlights_auto_weather = false;
+                rig.sim.set_headlights(!rig.sim.state.headlights_on);
+            }
             if pad_actions.cycle_cam {
                 rig.cam_mode = rig.cam_mode.next();
                 rig.smooth_cam_eye = Vec3::NAN;
@@ -9523,6 +9839,10 @@ impl ViewerApp {
                 if let Some(telem) = rig.telemetry.as_mut() {
                     telem.reset();
                 }
+                if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                    rec.reset_motion_baseline();
+                    rec.record_beacon("Recovery", rig.session.total_time_s(), false);
+                }
                 rig.tv_cam.reset();
                 rig.last_tv_cam_id = None;
                 if let Some(audio) = rig.audio.as_mut() {
@@ -9539,6 +9859,18 @@ impl ViewerApp {
             }
             let mut school_updated_this_tick = false;
             if !restarted_this_frame && matches!(rig.session.phase, StagePhase::Running) {
+                if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                    rec.sample_live(&rig.session, &rig.sim.state, &inputs, drive_dt);
+                    for ev in &events {
+                        if let StageEvent::SplitCrossed { split_index, .. } = ev {
+                            rec.record_beacon(
+                                format!("Split {}", split_index + 1),
+                                rig.session.total_time_s(),
+                                true,
+                            );
+                        }
+                    }
+                }
                 rig.recorder
                     .record_step(rig.session.race_time_s, &rig.sim.state, &inputs, drive_dt);
                 school_updated_this_tick = step_school_tracker_and_maybe_finish(
@@ -9600,12 +9932,24 @@ impl ViewerApp {
                     self.menu.status_message = Some(format!("REPLAY SAVE FAILED: {err}"));
                 }
                 if let Some(reason) = res.retired_reason {
+                    if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                        rec.record_beacon(
+                            format!("Retired ({})", reason.label()),
+                            res.total_time_s,
+                            false,
+                        );
+                    }
+                    finish_flush_status = Some(format!("Retired ({})", reason.label()));
                     // Authentic retail stage retirement (`RBR!0x00579df0`): preserve the
                     // `RETIRED` banner (`reason.label()`), never save a PB/ghost or consume
                     // `run_attempt_token`, and record Rally School failure / retry note without
                     // mislabeling clean retirements as practice-tainted runs.
                     let _ = self.menu.record_retirement_for_context(reason);
                 } else {
+                    if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                        rec.record_beacon("Finish", res.total_time_s, false);
+                    }
+                    finish_flush_status = Some("Finished".to_string());
                     let pb_rpl_path = self.menu.replay_path_for_stage(&rig.stage_spec);
                     let school_eval = evaluate_viewer_school_grade(
                         &self.menu,
@@ -9764,6 +10108,14 @@ impl ViewerApp {
                     &mut rig.smooth_cam_target,
                     drive_dt,
                 );
+                if pad_actions.look_back_held {
+                    // Joy-to-Key Look Back: mirror view ray 180 deg behind the vehicle cleanly.
+                    let car_pos_r = rig.sim.state.render_cog_pos();
+                    let car_fwd_r = rig.sim.state.render_forward().normalize_or(Vec3::NEG_Z);
+                    let eye = car_pos_r + Vec3::Y * 1.15 - car_fwd_r * 0.25;
+                    let target = eye - car_fwd_r * 16.0;
+                    self.camera = Camera::look_at(eye, target, self.camera.fov_x_deg);
+                }
             } else {
                 needs_free_cam = true;
             }
@@ -9941,7 +10293,7 @@ impl ViewerApp {
                 audio.handle_stage_events(&events);
             }
             if let Some(telem) = rig.telemetry.as_mut() {
-                telem.send_live(&rig.session, &rig.sim.state, &inputs, drive_dt);
+                telem.send_live_paced(&rig.session, &rig.sim.state, &inputs, drive_dt);
             }
 
             if self.last_window_title.is_empty()
@@ -9979,6 +10331,9 @@ impl ViewerApp {
             }
         } else {
             self.update_free_camera(drive_dt);
+        }
+        if let Some(status_label) = finish_flush_status.as_deref() {
+            self.flush_active_telemetry_recorder(status_label);
         }
     }
 
@@ -10039,7 +10394,7 @@ impl ViewerApp {
                 }
                 if self.menu.open {
                     if repeat
-                        && (self.menu.awaiting_rebind.is_some()
+                        && (self.menu.is_capturing_input()
                             || matches!(
                                 code,
                                 KeyCode::Enter | KeyCode::Space | KeyCode::Escape | KeyCode::Tab
@@ -10048,7 +10403,7 @@ impl ViewerApp {
                         return false;
                     }
                     let can_resume = self.rig.is_some() || self.replay_rig.is_some();
-                    if let Some(kind) = menu_key_ui_sfx(code, self.menu.awaiting_rebind.is_some()) {
+                    if let Some(kind) = menu_key_ui_sfx(code, self.menu.is_capturing_input()) {
                         self.play_ui_sfx(kind);
                     }
                     let cmd = self.menu.handle_key(code, can_resume);
@@ -10778,6 +11133,7 @@ impl ApplicationHandler for ViewerApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
+                self.flush_active_telemetry_recorder("Exited");
                 if let Some(load) = &self.active_load {
                     load.cancel.store(true, Ordering::Relaxed);
                 }
@@ -15746,6 +16102,8 @@ mod tests {
             menu_audio: None,
             menu,
             prev_applied_hud_config: initial_hud_config,
+            car_info_db: rbr_formats::sim_rig::RbrControlsCarInfo::default(),
+            telemetry_dir_picker: None,
             input_mgr: crate::input::InputManager::new(false),
             camera: rbr_render::Camera::look_at(
                 glam::Vec3::new(0.0, 2.0, -5.0),
@@ -19809,6 +20167,8 @@ mod tests {
                 pacenote_lead_s: 3.0,
                 fidelity_mode: super::FidelityMode::AuthenticNgp75,
                 hud_config: app.menu.hud_config,
+                sim_rig: Box::new(app.menu.sim_rig_config.clone()),
+                telemetry: app.menu.telemetry_config.clone(),
             });
             assert_eq!(
                 app.rig.as_ref().unwrap().pacenote_catalog_reloads,
@@ -19827,6 +20187,8 @@ mod tests {
                 pacenote_lead_s: 3.0,
                 fidelity_mode: super::FidelityMode::AuthenticNgp75,
                 hud_config: app.menu.hud_config,
+                sim_rig: Box::new(app.menu.sim_rig_config.clone()),
+                telemetry: app.menu.telemetry_config.clone(),
             });
             assert_eq!(
                 app.rig.as_ref().unwrap().pacenote_catalog_reloads,
@@ -21258,6 +21620,8 @@ mod tests {
             pacenote_lead_s: 4.5,
             fidelity_mode: super::FidelityMode::AuthenticNgp75,
             hud_config: app.menu.hud_config,
+            sim_rig: Box::new(app.menu.sim_rig_config.clone()),
+            telemetry: app.menu.telemetry_config.clone(),
         });
         assert!(
             app.rig
@@ -23132,6 +23496,8 @@ mod tests {
             pacenote_lead_s: app.menu.pacenote_lead_s,
             fidelity_mode: app.menu.fidelity_mode,
             hud_config: live_cfg,
+            sim_rig: Box::new(app.menu.sim_rig_config.clone()),
+            telemetry: app.menu.telemetry_config.clone(),
         });
         assert_eq!(
             app.rig.as_ref().unwrap().session.race_time_s,
@@ -23414,6 +23780,8 @@ mod tests {
             menu_audio: None,
             menu,
             prev_applied_hud_config: rbr_render::HudCustomization::default(),
+            car_info_db: rbr_formats::sim_rig::RbrControlsCarInfo::default(),
+            telemetry_dir_picker: None,
             input_mgr: crate::input::InputManager::new(false),
             camera: rbr_render::Camera::look_at(
                 glam::Vec3::new(0.0, 2.0, -5.0),
@@ -23569,6 +23937,412 @@ mod tests {
         let school_ov =
             menu.build_post_stage_results(&retired_res, "Maps/track-83_M", "LESSON 1", None);
         assert!(school_ov.title.contains("FAILED"), "got {}", school_ov.title);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn sim_rig_controls_ini_persistence_subpages_hid_capture_and_live_telemetry_hot_reload() {
+        use std::collections::HashMap;
+        use std::net::UdpSocket;
+        use winit::keyboard::KeyCode;
+
+        use crate::input::{LiveHidDevice, PadActions, SimRigLiveSnapshot, format_live_axis_bar};
+        use crate::menu::{
+            CONTROL_KEYBIND_ROW_START, CONTROL_ROW_GAME_ROOT, CONTROLS_ROW_COUNT, ControlsSubPage,
+            HidCaptureTarget, SIMRIG_ROW_CLUTCH_BITE_MODE, SIMRIG_ROW_GATE_START,
+            SIMRIG_ROW_HSHIFTER_ENABLED, SIMRIG_ROW_JOY_START, TELEM_ROW_RECORD_MOTEC,
+            TELEM_ROW_RECORD_TSV, TELEM_ROW_UDP_ENABLED, TELEM_ROW_UDP_HOST, TELEM_ROW_UDP_PORT,
+            TELEMETRY_ROW_COUNT,
+        };
+        use rbr_formats::locale::LocaleCode;
+        use rbr_formats::sim_rig::{
+            HidAxisId, HidButtonId, HidDeviceKey, MappedAxis, MappedButton, SimRigAxisKind,
+            SimRigClutchBite,
+        };
+        use rbr_gameplay::{StagePhase, TelemetryConfig};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_simrig_suite_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Legacy controls.ini loads with exact defaults (0 regression, all sim-rig/telemetry off).
+        let legacy_ini = "[UI]\nlanguage = cze\n\n[FFB]\ngain = 0.800\n";
+        std::fs::write(tmp_dir.join("controls.ini"), legacy_ini).unwrap();
+        let mut menu = super::LauncherMenu::empty_unconfigured(tmp_dir.clone());
+        assert_eq!(menu.locale_code, LocaleCode::Cze);
+        assert_eq!(menu.controls_sub_page, ControlsSubPage::GeneralAndKeys);
+        assert_eq!(CONTROL_ROW_GAME_ROOT, 24);
+        assert_eq!(CONTROL_KEYBIND_ROW_START, 25);
+        assert_eq!(CONTROLS_ROW_COUNT, 39);
+        assert!(!menu.sim_rig_config.hshifter.enabled);
+        assert!(!menu.telemetry_config.udp_enabled);
+        assert!(!menu.telemetry_config.any_disk_recording());
+
+        // 2. Adversarial controls.ini clamping + UTF-8/semicolon roundtrip + zero temp files.
+        let adv_ini = "\
+[UI]
+language = eng
+
+[AXIS::BRAKE]
+device = \"Moza R9; Base 日本語\"
+axis = \"Raw:65537\"
+deadzone = NaN
+saturation = -5.0
+curve = Infinity
+invert = 1
+
+[AXIS::THROTTLE]
+device = \"Heusinkveld; Sprint\"
+axis = \"RightZ\"
+deadzone = 0.44
+saturation = 0.45
+
+[HSHIFTER]
+enabled = 1
+clutch_bite_mode = bogus_mode
+clutch_bite_threshold = 9.0
+
+[TELEMETRY]
+udp_enabled = 1
+udp_host = \"not an ip;evil\"
+udp_port = 80
+udp_rate_hz = 9999
+record_tsv = 1
+record_motec_ld = 1
+record_rate_hz = 0
+output_dir = \"/tmp/rbr; telemetry 日本語\"
+";
+        std::fs::write(tmp_dir.join("controls.ini"), adv_ini).unwrap();
+        let adv_menu = super::LauncherMenu::empty_unconfigured(tmp_dir.clone());
+        assert_eq!(
+            adv_menu
+                .sim_rig_config
+                .brake
+                .device
+                .as_ref()
+                .unwrap()
+                .name,
+            "Moza R9; Base 日本語"
+        );
+        assert!(adv_menu.sim_rig_config.brake.cal.deadzone.is_finite());
+        assert!(adv_menu.sim_rig_config.brake.cal.saturation >= 0.10);
+        assert!(adv_menu.sim_rig_config.brake.cal.curve.is_finite());
+        assert!(
+            adv_menu.sim_rig_config.throttle.cal.saturation
+                >= adv_menu.sim_rig_config.throttle.cal.deadzone + 0.099
+        );
+        assert_eq!(adv_menu.sim_rig_config.hshifter.clutch_bite, SimRigClutchBite::Off);
+        assert!((adv_menu.sim_rig_config.hshifter.clutch_bite_threshold - 0.95).abs() < 1e-4);
+        assert_eq!(adv_menu.telemetry_config.udp_host, "127.0.0.1");
+        assert_eq!(adv_menu.telemetry_config.udp_port, 6776);
+        assert_eq!(adv_menu.telemetry_config.udp_rate_hz, 200);
+        assert_eq!(adv_menu.telemetry_config.record_rate_hz, 10);
+        assert_eq!(
+            adv_menu.telemetry_config.output_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/rbr; telemetry 日本語"))
+        );
+        adv_menu.persist_controls_ini().unwrap();
+        let reloaded = super::LauncherMenu::empty_unconfigured(tmp_dir.clone());
+        assert_eq!(
+            reloaded.sim_rig_config.brake.device.as_ref().unwrap().name,
+            "Moza R9; Base 日本語"
+        );
+        assert_eq!(
+            reloaded.telemetry_config.output_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/rbr; telemetry 日本語"))
+        );
+        for entry in std::fs::read_dir(&tmp_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp."), "atomic save must leave 0 temp files: {name}");
+        }
+
+        // 3. [5] CONTROLS sub-page navigation ([Q]/[E], PanelSubTab click), cursor retention,
+        //    and scoped [R] reset preserving locale & sibling pages.
+        menu.open = true;
+        menu.active_tab = rbr_render::MenuTab::Controls;
+        menu.selected_control_row = 7;
+        menu.handle_key(KeyCode::KeyE, false);
+        assert_eq!(menu.controls_sub_page, ControlsSubPage::SimRigAndAxes);
+        menu.selected_simrig_row = 12;
+        menu.handle_key(KeyCode::KeyE, false);
+        assert_eq!(menu.controls_sub_page, ControlsSubPage::Telemetry);
+        assert_eq!(menu.to_overlay_state().panel.as_ref().unwrap().left_rows.len(), TELEMETRY_ROW_COUNT);
+        menu.handle_key(KeyCode::KeyQ, false);
+        assert_eq!(menu.controls_sub_page, ControlsSubPage::SimRigAndAxes);
+        assert_eq!(menu.selected_simrig_row, 12);
+        menu.handle_key(KeyCode::KeyQ, false);
+        assert_eq!(menu.controls_sub_page, ControlsSubPage::GeneralAndKeys);
+        assert_eq!(menu.selected_control_row, 7);
+
+        // 4. Anti-false-trigger HID capture state machine:
+        //    - resting -1.0 / +1.0 pedals + lazy frame-3 unseen pedal emit ZERO false triggers
+        //    - moving brake from +1.0 to +0.50 auto-infers invert = true!
+        menu.controls_sub_page = ControlsSubPage::SimRigAndAxes;
+        menu.selected_simrig_row = 8; // Brake bind row (SimRigAxisKind::Brake = index 2 -> 2*4 = 8)
+        menu.handle_key(KeyCode::Enter, false);
+        assert!(menu.is_capturing_input());
+        assert_eq!(
+            menu.awaiting_hid_capture.as_ref().map(|s| s.target),
+            Some(HidCaptureTarget::Axis(SimRigAxisKind::Brake))
+        );
+        assert!(super::menu_key_ui_sfx(KeyCode::ArrowDown, menu.is_capturing_input()).is_none());
+        assert!(!menu.handle_mouse_wheel(3));
+
+        let pedal_dev = HidDeviceKey::new("Heusinkveld Sprint", Some((0x30b7, 0x1001)), 0);
+        let brake_ax = HidAxisId::RawCode(0x0001_0031);
+        let lazy_ax = HidAxisId::RawCode(0x0001_0032);
+        let mut axes0 = HashMap::new();
+        axes0.insert(brake_ax, 1.0); // inverted resting pedal at +1.0
+        // Frame 0 seeds baseline -> no commit.
+        let cmd0 = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: pedal_dev.clone(),
+                axes: axes0.clone(),
+                ..LiveHidDevice::default()
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        assert!(matches!(cmd0, super::MenuCommand::None));
+        assert!(menu.awaiting_hid_capture.is_some());
+
+        // Frame 1: small jitter (+0.96) + unseen lazy pedal suddenly reports -1.0 -> NO false trigger!
+        let mut axes1 = HashMap::new();
+        axes1.insert(brake_ax, 0.96);
+        axes1.insert(lazy_ax, -1.0);
+        let cmd1 = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: pedal_dev.clone(),
+                axes: axes1,
+                ..LiveHidDevice::default()
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        assert!(matches!(cmd1, super::MenuCommand::None));
+        assert!(menu.awaiting_hid_capture.is_some(), "lazy unseen pedal must seed baseline, not trigger");
+
+        // Frame 2: depress brake from +1.0 to +0.50 (delta = 0.50 > 0.35) -> commits with auto-invert!
+        let mut axes2 = HashMap::new();
+        axes2.insert(brake_ax, 0.50);
+        axes2.insert(lazy_ax, -1.0);
+        let cmd2 = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: pedal_dev.clone(),
+                axes: axes2,
+                ..LiveHidDevice::default()
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        assert!(matches!(cmd2, super::MenuCommand::ApplyLiveControls { .. }));
+        assert!(menu.awaiting_hid_capture.is_none());
+        assert_eq!(menu.sim_rig_config.brake.axis, Some(brake_ax));
+        assert!(menu.sim_rig_config.brake.cal.invert, "resting +1.0 moving down must auto-invert");
+        assert!(menu.sim_rig_config.brake.cal.calibrate_unipolar(1.0, false) < 0.01);
+        assert!(menu.sim_rig_config.brake.cal.calibrate_unipolar(-1.0, false) > 0.99);
+
+        // H-shifter held-gear rising-edge guard: Gate 1 already held must NOT trigger Gate 3 capture!
+        menu.selected_simrig_row = SIMRIG_ROW_GATE_START + 3; // Gate 3
+        menu.handle_key(KeyCode::Enter, false);
+        let shft_dev = HidDeviceKey::new("TH8A Shifter", Some((0x044f, 0xb660)), 0);
+        let mut btns0 = HashMap::new();
+        btns0.insert(HidButtonId::Mapped(MappedButton::South), (true, 1.0));
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: shft_dev.clone(),
+                buttons: btns0.clone(),
+                ..LiveHidDevice::default()
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        // Still holding South on frame 1 -> must NOT bind!
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: shft_dev.clone(),
+                buttons: btns0.clone(),
+                ..LiveHidDevice::default()
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        assert!(menu.awaiting_hid_capture.is_some());
+        // Rising edge on North -> commits Gate 3 and auto-enables H-shifter!
+        btns0.insert(HidButtonId::Mapped(MappedButton::North), (true, 1.0));
+        let cmd_gate = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: shft_dev.clone(),
+                buttons: btns0,
+                ..LiveHidDevice::default()
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        assert!(matches!(cmd_gate, super::MenuCommand::ApplyLiveControls { .. }));
+        assert!(menu.sim_rig_config.hshifter.enabled);
+        assert_eq!(
+            menu.sim_rig_config.hshifter.gates[3].as_ref().map(|b| b.button),
+            Some(HidButtonId::Mapped(MappedButton::North))
+        );
+
+        // Esc / Backspace unbind + live bar helper safety.
+        menu.selected_simrig_row = SIMRIG_ROW_JOY_START;
+        menu.handle_key(KeyCode::Enter, false);
+        assert!(menu.is_capturing_input());
+        menu.handle_key(KeyCode::Escape, false);
+        assert!(!menu.is_capturing_input());
+        menu.selected_simrig_row = 8; // Brake bind
+        let cmd_unbind = menu.handle_key(KeyCode::Backspace, false);
+        assert!(matches!(cmd_unbind, super::MenuCommand::ApplyLiveControls { .. }));
+        assert!(menu.sim_rig_config.brake.axis.is_none());
+        assert_eq!(format_live_axis_bar(0.0, true).len(), 11);
+        assert_eq!(format_live_axis_bar(f32::NAN, false).len(), 12);
+
+        // Scoped [R] reset on Page 0 preserves Page 1 H-shifter & Page 2 Telemetry + LocaleCode::Cze!
+        menu.telemetry_config.udp_port = 7777;
+        menu.controls_sub_page = ControlsSubPage::GeneralAndKeys;
+        menu.handle_key(KeyCode::KeyR, false);
+        assert_eq!(menu.locale_code, LocaleCode::Cze);
+        assert!(menu.sim_rig_config.hshifter.enabled);
+        assert_eq!(menu.telemetry_config.udp_port, 7777);
+
+        // 5. Live ApplyLiveControls mid-stage hot-reload: preserves race_time_s, 0 catalog reloads,
+        //    updates InputManager + clutch-bite physics, streams real loopback 664B UDP & drops on
+        //    toggle OFF, and atomically flushes TSV + MoTeC .ld/.ldx on toggle OFF with 0 temp files!
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("Maps").is_dir() {
+            let mut cli = test_cli_args(root.clone());
+            cli.saves_dir = tmp_dir.clone();
+            cli.stage = Some("Maps/track-41_O".to_string());
+            cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+            cli.drive = true;
+            cli.no_countdown = true;
+            let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build Harwood rig");
+            let mut app = make_headless_viewer_app(&root, tmp_dir.clone(), cli, rig, None);
+            let active_v = app.menu.active_voice_pack_id();
+            let active_s = app.menu.active_pacenote_style();
+            app.rig.as_mut().unwrap().active_pacenote_voice = Some((active_v, active_s));
+            app.update_frame(0.05);
+            app.update_frame(0.05);
+            let race_t_before = app.rig.as_ref().unwrap().session.race_time_s;
+            assert!(race_t_before > 0.0);
+            let reloads_before = app.rig.as_ref().unwrap().pacenote_catalog_reloads;
+
+            let udp_recv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            udp_recv.set_nonblocking(true).unwrap();
+            let udp_port = udp_recv.local_addr().unwrap().port();
+            let telem_out = tmp_dir.join("telem_out");
+
+            // Configure H-Shifter Dogbox + live UDP + TSV/MoTeC disk export mid-stage!
+            let mut sim_rig = app.menu.sim_rig_config.clone();
+            sim_rig.hshifter.enabled = true;
+            sim_rig.hshifter.clutch_bite = SimRigClutchBite::Dogbox;
+            sim_rig.hshifter.clutch_bite_threshold = 0.45;
+            sim_rig.steer.cal.deadzone = 0.08;
+            sim_rig.steer.axis = Some(HidAxisId::Mapped(MappedAxis::LeftStickX));
+            let telem_cfg = TelemetryConfig {
+                udp_enabled: true,
+                udp_host: "127.0.0.1".into(),
+                udp_port,
+                udp_rate_hz: 60,
+                record_tsv: true,
+                record_motec_ld: true,
+                record_rate_hz: 50,
+                output_dir: Some(telem_out.clone()),
+            };
+            app.execute_menu_command_headless(super::MenuCommand::ApplyLiveControls {
+                filter: app.menu.input_filter,
+                ffb: app.menu.ffb_settings,
+                bindings: Box::new(app.menu.bindings.clone()),
+                voice_pack: app.menu.active_voice_pack_id(),
+                pacenote_style: app.menu.active_pacenote_style(),
+                pacenote_lead_s: app.menu.pacenote_lead_s,
+                fidelity_mode: app.menu.fidelity_mode,
+                hud_config: app.menu.hud_config,
+                sim_rig: Box::new(sim_rig.clone()),
+                telemetry: telem_cfg.clone(),
+            });
+
+            assert_eq!(app.rig.as_ref().unwrap().session.race_time_s, race_t_before);
+            assert_eq!(app.rig.as_ref().unwrap().pacenote_catalog_reloads, reloads_before);
+            assert_eq!(app.input_mgr.sim_rig_config().steer.cal.deadzone, 0.08);
+            assert_eq!(
+                app.input_mgr.effective_clutch_bite().0,
+                rbr_physics::ClutchBiteMode::Dogbox
+            );
+
+            // Drive 10 live frames in Running phase -> delivers 664B UDP packets & records samples.
+            app.rig.as_mut().unwrap().session.phase = StagePhase::Running;
+            for _ in 0..10 {
+                app.step_live_drive_frame(
+                    0.02,
+                    rbr_physics::CarInputs {
+                        throttle: 0.7,
+                        ..rbr_physics::CarInputs::default()
+                    },
+                    PadActions::default(),
+                    false,
+                );
+            }
+            let mut pkt_buf = [0u8; 1024];
+            let mut got_packets = 0usize;
+            while let Ok((n, _)) = udp_recv.recv_from(&mut pkt_buf) {
+                assert_eq!(n, rbr_gameplay::NGP_TELEMETRY_PACKET_SIZE);
+                got_packets += 1;
+            }
+            assert!(got_packets >= 5, "expected live loopback 664B UDP packets, got {got_packets}");
+            assert!(app.rig.as_ref().unwrap().telemetry_recorder.as_ref().unwrap().sample_count() >= 5);
+
+            // Toggle UDP & disk recording OFF mid-stage -> drops UDP socket & flushes .tsv/.ld/.ldx!
+            let off_cfg = TelemetryConfig::default();
+            app.execute_menu_command_headless(super::MenuCommand::ApplyLiveControls {
+                filter: app.menu.input_filter,
+                ffb: app.menu.ffb_settings,
+                bindings: Box::new(app.menu.bindings.clone()),
+                voice_pack: app.menu.active_voice_pack_id(),
+                pacenote_style: app.menu.active_pacenote_style(),
+                pacenote_lead_s: app.menu.pacenote_lead_s,
+                fidelity_mode: app.menu.fidelity_mode,
+                hud_config: app.menu.hud_config,
+                sim_rig: Box::new(sim_rig),
+                telemetry: off_cfg,
+            });
+            assert!(app.rig.as_ref().unwrap().telemetry.is_none());
+            assert!(app.rig.as_ref().unwrap().telemetry_recorder.is_none());
+
+            // Verify atomic .tsv, .ld, .ldx were written with 0 lingering temp files!
+            let mut exts = Vec::new();
+            for entry in std::fs::read_dir(&telem_out).unwrap() {
+                let p = entry.unwrap().path();
+                let name = p.file_name().unwrap().to_str().unwrap().to_string();
+                assert!(!name.contains(".tmp."));
+                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    exts.push(ext.to_string());
+                }
+            }
+            exts.sort();
+            assert_eq!(exts, vec!["ld", "ldx", "tsv"]);
+
+            // Subsequent driving step sends 0 UDP packets.
+            app.step_live_drive_frame(0.02, rbr_physics::CarInputs::default(), PadActions::default(), false);
+            assert!(udp_recv.recv_from(&mut pkt_buf).is_err());
+
+            // Test inline UDP host/port text editor + focus loss capture cancel cleanly.
+            app.menu.open = true;
+            app.menu.active_tab = rbr_render::MenuTab::Controls;
+            app.menu.controls_sub_page = ControlsSubPage::Telemetry;
+            app.menu.selected_telemetry_row = TELEM_ROW_UDP_HOST;
+            app.menu.handle_key(KeyCode::Enter, true);
+            assert!(app.menu.is_capturing_input());
+            app.handle_window_focus_headless(false);
+            assert!(!app.menu.is_capturing_input(), "focus loss must cancel active capture");
+            app.menu.selected_telemetry_row = TELEM_ROW_UDP_ENABLED;
+            app.menu.selected_telemetry_row = TELEM_ROW_UDP_PORT;
+            app.menu.selected_telemetry_row = TELEM_ROW_RECORD_TSV;
+            app.menu.selected_telemetry_row = TELEM_ROW_RECORD_MOTEC;
+            app.menu.controls_sub_page = ControlsSubPage::SimRigAndAxes;
+            app.menu.selected_simrig_row = SIMRIG_ROW_HSHIFTER_ENABLED;
+            app.menu.selected_simrig_row = SIMRIG_ROW_CLUTCH_BITE_MODE;
+        }
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

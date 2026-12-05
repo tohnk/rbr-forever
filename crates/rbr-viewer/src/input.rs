@@ -238,7 +238,6 @@ pub struct LiveHidDevice {
 }
 
 /// Live monitor snapshot produced by [`InputManager::poll_controls_monitor`] for `[5] CONTROLS`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct SimRigLiveSnapshot {
     pub devices: Vec<LiveHidDevice>,
@@ -249,7 +248,6 @@ pub struct SimRigLiveSnapshot {
 }
 
 /// Formats a compact fixed-width ASCII live axis meter (`[====|====]` bipolar, `[======----]` unipolar).
-#[allow(dead_code)]
 #[must_use]
 pub fn format_live_axis_bar(val: f32, bipolar: bool) -> String {
     let v = if val.is_finite() { val } else { 0.0 };
@@ -1204,7 +1202,6 @@ impl InputManager {
 
     /// Applies updated multi-USB sim-rig configuration (`controls.ini`) live, resetting transient
     /// H-shifter & joy-to-key latches so menu capture presses never leak into driving.
-    #[allow(dead_code)]
     pub fn set_sim_rig_config(&mut self, cfg: SimRigConfig) {
         self.sim_rig = cfg;
         self.hshifter.reset();
@@ -1214,14 +1211,13 @@ impl InputManager {
     }
 
     /// Returns the active sim-rig configuration.
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[must_use]
     pub const fn sim_rig_config(&self) -> &SimRigConfig {
         &self.sim_rig
     }
 
     /// Updates active car's `RBRControls` `CarInfo.ini` gearbox profile and gear count.
-    #[allow(dead_code)]
     pub fn set_active_car_gearbox(
         &mut self,
         entry: Option<RbrControlsCarEntry>,
@@ -1233,7 +1229,6 @@ impl InputManager {
     }
 
     /// Computes effective physics [`ClutchBiteMode`] and threshold for the active car & config.
-    #[allow(dead_code)]
     #[must_use]
     pub fn effective_clutch_bite(&self) -> (ClutchBiteMode, f32) {
         let hs = &self.sim_rig.hshifter;
@@ -1479,7 +1474,6 @@ impl InputManager {
     /// Non-driving HID monitor poll used while `[5] CONTROLS` is open: updates cached raw axes &
     /// buttons without driving vehicle physics, keeps FFB stopped, and returns live device/axis/gate
     /// readings for live `[====|====]` calibration bars and anti-false-trigger HID capture.
-    #[allow(dead_code)]
     pub fn poll_controls_monitor(&mut self) -> SimRigLiveSnapshot {
         self.stop_ffb();
         if !self.window_focused {

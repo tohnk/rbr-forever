@@ -208,10 +208,15 @@ pub struct MenuDetailLine {
 
 /// Declarative two-pane content snapshot rendered for non-SingleStage native UI tabs
 /// (`Rally / Service Park`, `School`, `Garage`, `Controls`, `Replays`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MenuPanelView {
     pub header_right: String,
     pub left_title: String,
+    /// Optional clickable sub-page pills rendered inside the left column header strip
+    /// (`[0, col_y, col_w, 28*s]`, above `list_top`, causing 0 px shift on `PanelRow`).
+    pub sub_tabs: Vec<String>,
+    /// Active index into [`Self::sub_tabs`] when non-empty.
+    pub active_sub_tab: usize,
     pub left_rows: Vec<MenuPanelRow>,
     pub selected_row: usize,
     pub right_title: String,
@@ -337,6 +342,7 @@ pub enum MenuHit {
     StageRow(usize),
     CarRow(usize),
     PanelRow(usize),
+    PanelSubTab(usize),
     CarPreview,
     FooterLaunch,
 }
@@ -535,6 +541,25 @@ pub fn car_turntable_rects(
     car_turntable_rects_for_layout(&lay, menu)
 }
 
+/// Computes exact pixel rects `[x, y, w, h]` for left-column header sub-tab pills inside
+/// `[lay.left_x, lay.col_y, lay.col_w, 28 * s]`, sitting strictly above `lay.list_top` so
+/// `MenuHit::PanelRow` geometry has zero pixel shift when sub-tabs are shown.
+fn panel_sub_tab_rects(lay: &LauncherLayout, count: usize) -> Vec<[f32; 4]> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let s = lay.s;
+    let pad = 4.0 * s;
+    let gap = 4.0 * s;
+    let usable_w = (lay.col_w - pad * 2.0 - gap * (count.saturating_sub(1) as f32)).max(24.0 * s);
+    let pill_w = usable_w / count as f32;
+    let pill_y = lay.col_y + 3.0 * s;
+    let pill_h = 22.0 * s;
+    (0..count)
+        .map(|i| [lay.left_x + pad + i as f32 * (pill_w + gap), pill_y, pill_w, pill_h])
+        .collect()
+}
+
 /// Computes exact pixel hit-test for mouse hover/click inside [`MenuOverlayState`], sharing the
 /// exact layout geometry of [`draw_launcher_menu`].
 #[must_use]
@@ -581,6 +606,16 @@ pub fn menu_hit_test(
     if menu.active_tab != MenuTab::SingleStage
         && let Some(panel) = &menu.panel
     {
+        if !panel.sub_tabs.is_empty() {
+            for (idx, [rx, ry, rw, rh]) in panel_sub_tab_rects(&lay, panel.sub_tabs.len())
+                .into_iter()
+                .enumerate()
+            {
+                if mx >= rx && mx <= rx + rw && my >= ry && my <= ry + rh {
+                    return MenuHit::PanelSubTab(idx);
+                }
+            }
+        }
         if my >= lay.list_top
             && my < lay.list_top + lay.visible_rows as f32 * lay.row_h
             && mx >= lay.left_x
@@ -4725,7 +4760,38 @@ fn draw_generic_menu_panel(
     let ph = lay.ph;
     let footer_h = lay.footer_h;
 
-    draw_menu_column_box(b, [left_x, col_y, col_w, col_h], &panel.left_title, true, s);
+    if panel.sub_tabs.is_empty() {
+        draw_menu_column_box(b, [left_x, col_y, col_w, col_h], &panel.left_title, true, s);
+    } else {
+        draw_menu_column_box(b, [left_x, col_y, col_w, col_h], "", true, s);
+        let rects = panel_sub_tab_rects(lay, panel.sub_tabs.len());
+        for (idx, (label, [rx, ry, rw, rh])) in
+            panel.sub_tabs.iter().zip(rects).enumerate()
+        {
+            let active = idx == panel.active_sub_tab;
+            let bg = if active {
+                srgb(232, 72, 38, 0.94)
+            } else {
+                srgb(34, 46, 68, 0.92)
+            };
+            let border = if active {
+                srgb(255, 214, 128, 0.95)
+            } else {
+                srgb(255, 255, 255, 0.16)
+            };
+            let fg = if active {
+                srgb(255, 255, 255, 1.0)
+            } else {
+                srgb(190, 204, 222, 0.92)
+            };
+            b.rect(rx, ry, rw, rh, bg);
+            b.rect_outline(rx, ry, rw, rh, 1.0 * s, border);
+            let txt = truncate_hud_text_to_width(label, 1.25 * s, (rw - 10.0 * s).max(12.0 * s));
+            let tw = measure_hud_text_width(&txt, 1.25 * s);
+            let tx = rx + ((rw - tw) * 0.5).max(5.0 * s);
+            b.text_shadow(tx, ry + 6.0 * s, &txt, 1.25 * s, fg);
+        }
+    }
     draw_menu_column_box(
         b,
         [right_x, col_y, col_w, col_h],
@@ -8978,6 +9044,8 @@ mod tests {
                 panel: Some(MenuPanelView {
                     header_right: "TEST".to_string(),
                     left_title: "LEFT".to_string(),
+                    sub_tabs: Vec::new(),
+                    active_sub_tab: 0,
                     left_rows: vec![MenuPanelRow {
                         label: "BAR".to_string(),
                         value_text: "50%".to_string(),
@@ -9653,6 +9721,8 @@ mod tests {
             menu.panel = Some(MenuPanelView {
                 header_right: String::new(),
                 left_title: "GARAGE".to_string(),
+                sub_tabs: Vec::new(),
+                active_sub_tab: 0,
                 left_rows: panel_rows.clone(),
                 selected_row: 14,
                 right_title: "INFO".to_string(),
@@ -9666,6 +9736,32 @@ mod tests {
                 menu_hit_test((vw, vh), (lay.left_x + 20.0, row0_y), &menu),
                 MenuHit::PanelRow(p_start)
             );
+
+            // Adding 3 sub_tabs keeps PanelRow coordinates bit-identical and hits PanelSubTab(0..3).
+            if let Some(p) = menu.panel.as_mut() {
+                p.sub_tabs = vec![
+                    "1: GENERAL".to_string(),
+                    "2: SIM-RIG".to_string(),
+                    "3: TELEMETRY".to_string(),
+                ];
+                p.active_sub_tab = 1;
+            }
+            assert_eq!(
+                menu_hit_test((vw, vh), (lay.left_x + 20.0, row0_y), &menu),
+                MenuHit::PanelRow(p_start),
+                "sub_tabs must cause 0 px shift on PanelRow at {vw}x{vh}"
+            );
+            for (idx, [rx, ry, rw, rh]) in super::panel_sub_tab_rects(&lay, 3)
+                .into_iter()
+                .enumerate()
+            {
+                assert!(ry + rh < lay.list_top, "sub_tab must stay strictly above list_top");
+                assert_eq!(
+                    menu_hit_test((vw, vh), (rx + rw * 0.5, ry + rh * 0.5), &menu),
+                    MenuHit::PanelSubTab(idx),
+                    "sub_tab {idx} center must hit PanelSubTab({idx}) at {vw}x{vh}"
+                );
+            }
         }
 
         // 3. Pause menu rejects clicks inside the 6*s empty bottom margin between buttons.
@@ -10011,6 +10107,8 @@ mod tests {
                 panel: Some(MenuPanelView {
                     header_right: "RALLY".to_string(),
                     left_title: "RALLIES".to_string(),
+                    sub_tabs: Vec::new(),
+                    active_sub_tab: 0,
                     left_rows: vec![MenuPanelRow {
                         label: "GREAT BRITAIN".to_string(),
                         value_text: "6 STG".to_string(),
@@ -10189,6 +10287,8 @@ mod tests {
                 panel: Some(MenuPanelView {
                     header_right: "GARAGE".to_string(),
                     left_title: "CAR SETUP".to_string(),
+                    sub_tabs: Vec::new(),
+                    active_sub_tab: 0,
                     left_rows: (0..16)
                         .map(|i| MenuPanelRow {
                             label: format!("PARAM {i}"),
