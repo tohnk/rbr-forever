@@ -7,7 +7,7 @@ Goals & Roadmap: [plan.md](plan.md) · Swarm Workflow: [swarm-workflow.md](swarm
 
 ## 1. Core Reverse-Engineering Methodology
 
-1. **Clean-room derivation (`out/ref/rerbr/` strictly quarantined unless unlocked by the user):**
+1. **Clean-room derivation (`out/ref/` — including `out/ref/rerbr/` and archived cross-oracle notes — strictly quarantined unless unlocked by the user):**
    - Query `analysis/recovery/index.sqlite` to enumerate target procedures, call graphs, and `NGP.dll` / `rbr_rx.dll` hooks.
    - Decompile directly from the shipped binaries (`RichardBurnsRally_SSE.exe`, `Plugins/NGP.dll` v7.5.779, `HedgeHog3D.dll`, `LocoMotion.dll`, `Plugins/rbr_rx.dll`, `NgpFmodDaemon.exe`) via REA/Ghidra and inspect real RSF data (`physics.rbz`, `Physics/`, `AudioFMOD/`, stages).
    - Export REA evidence bundles into `out/rea_bundles/<descriptive_name>.json` and always call `close_binary` when leaving a binary session.
@@ -22,7 +22,7 @@ Goals & Roadmap: [plan.md](plan.md) · Swarm Workflow: [swarm-workflow.md](swarm
 
 ## 2. Workspace Hygiene & Read-Only Boundaries
 
-- **Read-only inputs (never modify):** `rsf_installer_files/`, `out/rbr_game/`, `out/rbr_binaries/`, `out/ref/rerbr/` (quarantined), and prior reference repos (`/Volumes/Extreme/opencode/nba 2k14`, `/Volumes/Extreme/opencode/ATS`).
+- **Read-only inputs (never modify):** `rsf_installer_files/`, `out/rbr_game/`, `out/rbr_binaries/`, `out/ref/rerbr/` (`out/ref/` quarantined), and prior reference repos (`/Volumes/Extreme/opencode/nba 2k14`, `/Volumes/Extreme/opencode/ATS`).
 - **Generated / temporary outputs stay ignored:** `out/` (evidence bundles, CodeQL DBs/targets, headless renders, temporary replays/logs), `target/`, `analysis/ghidra/`, `analysis/cache/`.
 - **Scope:** Offline driving, hotlaps, classic + BTB/RX stages, NGP 7.5 physics, audio, pacenotes, HUD, replays/ghosts, and launcher UI only. RSF online servers/anti-cheat and RSF-encrypted stages are out of scope.
 
