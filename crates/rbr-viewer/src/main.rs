@@ -6518,6 +6518,13 @@ impl ViewerApp {
     /// Applies a FreeFly mouse-drag physical pixel delta scaled by `1.0 / scale_factor` so drag
     /// sensitivity matches across 1x and 2x HiDPI/Retina displays.
     fn apply_free_cam_drag_delta(&mut self, dx_phys: f64, dy_phys: f64, scale_factor: f64) {
+        if let Some(rrig) = self.replay_rig.as_ref()
+            && rrig.director_active
+            && !rrig.director_track.is_empty()
+            && !rrig.player.paused
+        {
+            return;
+        }
         let inv_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
             (1.0 / scale_factor) as f32
         } else {
@@ -6531,7 +6538,7 @@ impl ViewerApp {
         if let Some(rrig) = self.replay_rig.as_mut()
             && rrig.director_active
         {
-            if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+            if (dx.abs() > 1e-4 || dy.abs() > 1e-4) && rrig.player.paused {
                 rrig.director_pose_edited = true;
             }
             self.camera.up = rolled_up_vector(self.camera.forward(), rrig.director_roll_deg);
@@ -9310,10 +9317,6 @@ impl ViewerApp {
             if let Some(telem) = rig.telemetry.as_mut() {
                 telem.reset();
             }
-            if let Some(rec) = rig.telemetry_recorder.as_mut() {
-                rec.reset_motion_baseline();
-                rec.record_beacon("CFH", rig.session.total_time_s(), false);
-            }
             rig.tv_cam.reset();
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.break_skid_anchors();
@@ -9366,10 +9369,6 @@ impl ViewerApp {
             rig.spectator_reset_cooldown_s = 0.0;
             if let Some(telem) = rig.telemetry.as_mut() {
                 telem.reset();
-            }
-            if let Some(rec) = rig.telemetry_recorder.as_mut() {
-                rec.reset_motion_baseline();
-                rec.record_beacon("CFH", rig.session.total_time_s(), false);
             }
             rig.tv_cam.reset();
             if let Some(audio) = rig.audio.as_mut() {
@@ -9474,7 +9473,7 @@ impl ViewerApp {
             rig.recorder.truncate_to_time(rig.session.race_time_s);
             rig.telemetry_history.truncate_after(rig.session.race_time_s);
             if let Some(rec) = rig.telemetry_recorder.as_mut() {
-                rec.truncate_after(rig.session.race_time_s);
+                rec.truncate_after(rig.session.total_time_s());
             }
             rig.refresh_telemetry_hud_snapshot();
             snap.school
@@ -9563,7 +9562,7 @@ impl ViewerApp {
             rig.practice_rewind.push_immediate(cp.snapshot.clone());
             rig.telemetry_history.clear();
             if let Some(rec) = rig.telemetry_recorder.as_mut() {
-                rec.truncate_after(rig.session.race_time_s);
+                rec.truncate_after(rig.session.total_time_s());
             }
             rig.refresh_telemetry_hud_snapshot();
             cp.snapshot.school
@@ -9801,7 +9800,7 @@ impl ViewerApp {
             .replay_rig
             .as_ref()
             .is_some_and(|rrig| {
-                rrig.cam_mode == DriveCameraMode::FreeFly
+                (!rrig.director_active && rrig.cam_mode == DriveCameraMode::FreeFly)
                     || (rrig.director_active && (rrig.director_track.is_empty() || rrig.player.paused))
             })
         {
@@ -9878,6 +9877,7 @@ impl ViewerApp {
                         );
                         rrig.director_fov_deg = sample.fov_deg;
                         rrig.director_roll_deg = sample.roll_deg;
+                        rrig.director_focus_dist_m = sample.authored_focus_dist_m;
                         rrig.director_dof_strength = sample.dof_strength;
                         rrig.director_target_mode = sample.target_mode;
                         active_dof = DepthOfFieldParams {
@@ -9966,10 +9966,12 @@ impl ViewerApp {
                         .acos()
                         .to_degrees()
                 };
-                let doppler_ratio = if matches!(
-                    rrig.cam_mode,
-                    DriveCameraMode::TracksideTv | DriveCameraMode::TracksideHero
-                ) && cam_dist_m > 0.5
+                let doppler_ratio = if (rrig.director_active
+                    || matches!(
+                        rrig.cam_mode,
+                        DriveCameraMode::TracksideTv | DriveCameraMode::TracksideHero
+                    ))
+                    && cam_dist_m > 0.5
                     && !rrig.player.paused
                 {
                     let to_car = pose.render_cog_pos - self.camera.eye;
@@ -10055,7 +10057,8 @@ impl ViewerApp {
                     } else {
                         audio.set_spatial_acoustics(0.0, 0.0, doppler_ratio);
                     }
-                    let tv_active = rrig.cam_mode == DriveCameraMode::TracksideTv;
+                    let tv_active =
+                        !rrig.director_active && rrig.cam_mode == DriveCameraMode::TracksideTv;
                     let heli_lvl = rrig
                         .last_tv_frame
                         .filter(|tv| tv_active && tv.is_helicopter)
@@ -10840,6 +10843,7 @@ impl ViewerApp {
             self.camera.eye += delta.normalize() * speed * dt;
             if let Some(rrig) = self.replay_rig.as_mut()
                 && rrig.director_active
+                && rrig.player.paused
             {
                 rrig.director_pose_edited = true;
             }
@@ -11208,10 +11212,10 @@ impl ViewerApp {
                                 } else {
                                     rrig.prev_replay_pos_r
                                         .map_or(12.0, |p| (p - cam_eye).length())
-                                        .clamp(DIRECTOR_FOCUS_MIN_M, 300.0)
+                                        .clamp(DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOCUS_MAX_M)
                                 };
                                 rrig.director_focus_dist_m =
-                                    (base * 0.85).clamp(DIRECTOR_FOCUS_MIN_M, 300.0);
+                                    (base * 0.85).clamp(DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOCUS_MAX_M);
                                 if rrig.director_active && rrig.player.paused {
                                     rrig.director_pose_edited = true;
                                 }
@@ -11226,10 +11230,10 @@ impl ViewerApp {
                                 } else {
                                     rrig.prev_replay_pos_r
                                         .map_or(12.0, |p| (p - cam_eye).length())
-                                        .clamp(DIRECTOR_FOCUS_MIN_M, 300.0)
+                                        .clamp(DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOCUS_MAX_M)
                                 };
                                 rrig.director_focus_dist_m =
-                                    (base * 1.18).clamp(DIRECTOR_FOCUS_MIN_M, 300.0);
+                                    (base * 1.18).clamp(DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOCUS_MAX_M);
                                 if rrig.director_active && rrig.player.paused {
                                     rrig.director_pose_edited = true;
                                 }
@@ -11245,7 +11249,7 @@ impl ViewerApp {
                                     rrig.director_focus_dist_m = rrig
                                         .prev_replay_pos_r
                                         .map_or(12.0, |p| (p - cam_eye).length())
-                                        .clamp(DIRECTOR_FOCUS_MIN_M, 300.0);
+                                        .clamp(DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOCUS_MAX_M);
                                 }
                                 if rrig.director_active && rrig.player.paused {
                                     rrig.director_pose_edited = true;
@@ -25343,6 +25347,112 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             rbr_physics::CarInputs::default(),
             PadActions::default(),
             false,
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn audit_b_v6_v7_v8_director_focus_sync_freefly_drag_guards_and_restart_no_bogus_cfh() {
+        use glam::Vec3;
+        use rbr_gameplay::DIRECTOR_FOCUS_MAX_M;
+        use winit::event::ElementState;
+        use winit::keyboard::KeyCode;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("ghosts.rbz").is_file() || !root.join("Maps/track-79_M.col").is_file() {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_audit_b_v678_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut cli = test_cli_args(root.clone());
+        cli.saves_dir = tmp_dir.clone();
+        let mut app = make_headless_viewer_app(&root, tmp_dir.clone(), cli, None, None);
+
+        // V-8: Stage restart (`trigger_full_restart`) must NOT inject a bogus `"CFH"` beacon at t=0.
+        app.menu.open = true;
+        app.menu.active_tab = rbr_render::MenuTab::School;
+        app.menu.selected_lesson = 5;
+        app.menu.ghost_enabled = false;
+        app.menu.countdown_enabled = false;
+        let cmd_drive = app.menu.handle_key(KeyCode::Enter, false);
+        app.execute_menu_command_headless(cmd_drive);
+        app.trigger_full_restart();
+        if let Some(rec) = app.rig.as_ref().and_then(|r| r.telemetry_recorder.as_ref()) {
+            assert!(
+                !rec.beacons().iter().any(|b| b.name == "CFH"),
+                "V-8: trigger_full_restart must not inject a bogus CFH beacon"
+            );
+        }
+
+        // V-6 & V-7: Replay Director syncs `director_focus_dist_m`, clamps manual focus to
+        // `DIRECTOR_FOCUS_MAX_M` (500 m), and does NOT latch `director_pose_edited` while playing
+        // after cycling from FreeFly!
+        app.menu.open = true;
+        app.menu.active_tab = rbr_render::MenuTab::School;
+        app.menu.selected_lesson = 5;
+        let cmd_demo = app.menu.handle_key(KeyCode::KeyD, false);
+        app.execute_menu_command_headless(cmd_demo);
+        {
+            let rrig = app.replay_rig.as_mut().expect("replay rig");
+            rrig.cam_mode = DriveCameraMode::FreeFly;
+            rrig.director_active = true;
+            rrig.player.paused = false;
+            rrig.director_track.upsert_keyframe(
+                rbr_gameplay::DirectorKeyframe {
+                    time_s: 0.0,
+                    pos_render: Vec3::new(0.0, 4.0, -8.0),
+                    look_dir: Vec3::Z,
+                    fov_deg: 55.0,
+                    roll_deg: 0.0,
+                    target_mode: rbr_gameplay::DirectorTargetMode::TrackCar,
+                    focus_dist_m: 420.0,
+                    dof_strength: 0.5,
+                },
+                0.05,
+            );
+            rrig.director_track.upsert_keyframe(
+                rbr_gameplay::DirectorKeyframe {
+                    time_s: 4.0,
+                    pos_render: Vec3::new(10.0, 4.0, -8.0),
+                    look_dir: Vec3::Z,
+                    fov_deg: 55.0,
+                    roll_deg: 0.0,
+                    target_mode: rbr_gameplay::DirectorTargetMode::TrackCar,
+                    focus_dist_m: 420.0,
+                    dof_strength: 0.5,
+                },
+                0.05,
+            );
+            rrig.director_focus_dist_m = 0.0; // stale opposite mode before update_frame!
+        }
+        // Pressing WASD + mouse-dragging while PLAYING in Director (with stale cam_mode==FreeFly)
+        // must NOT latch `director_pose_edited = true` AND must sync `director_focus_dist_m` to 420 m!
+        app.keys_down.insert(KeyCode::KeyW);
+        app.apply_free_cam_drag_delta(30.0, -15.0, 1.0);
+        app.update_frame(0.05);
+        app.keys_down.remove(&KeyCode::KeyW);
+        {
+            let rrig = app.replay_rig.as_ref().unwrap();
+            assert!(
+                !rrig.director_pose_edited,
+                "V-7: WASD/drag while playing in Director (from FreeFly) must not latch director_pose_edited"
+            );
+            assert!(
+                (rrig.director_focus_dist_m - 420.0).abs() < 1.0,
+                "V-6: spline evaluation must sync director_focus_dist_m (got {})",
+                rrig.director_focus_dist_m
+            );
+        }
+        // KeyL increases manual focus above 300 m up to DIRECTOR_FOCUS_MAX_M (500 m).
+        let _ = app.handle_key_input_headless(KeyCode::KeyL, ElementState::Pressed, false);
+        let f_after = app.replay_rig.as_ref().unwrap().director_focus_dist_m;
+        assert!(
+            f_after > 450.0 && f_after <= DIRECTOR_FOCUS_MAX_M,
+            "V-6: KeyL must allow manual focus up to DIRECTOR_FOCUS_MAX_M=500 m (got {f_after})"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

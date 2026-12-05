@@ -105,7 +105,9 @@ impl DirectorKeyframe {
             0.0
         };
         self.pos_render = if self.pos_render.is_finite() {
-            self.pos_render
+            // Bound world coordinates to `±1e6 m` (33x larger than any RBR stage) so adversarial
+            // INI values like `1e25` cannot overflow `length_squared()` to `Inf -> NaN`.
+            self.pos_render.clamp(Vec3::splat(-1.0e6), Vec3::splat(1.0e6))
         } else {
             Vec3::new(0.0, 2.0, 0.0)
         };
@@ -150,6 +152,9 @@ pub struct DirectorCameraSample {
     pub roll_deg: f32,
     /// Resolved finite focus distance in meters (`0.5..=500.0`, auto-focus already resolved if car present).
     pub focus_dist_m: f32,
+    /// Authored focus setting (`0.0` = auto-focus on live car distance, else manual `0.5..=500.0` m)
+    /// so the interactive Director HUD/editor stays synced when scrubbing or jumping keyframes.
+    pub authored_focus_dist_m: f32,
     /// Evaluated Depth-of-Field strength (`0.0..=1.0`).
     pub dof_strength: f32,
     /// Dominant target mode at this timestamp (from left bounding keyframe).
@@ -457,6 +462,13 @@ impl ReplayDirectorTrack {
             }
         })
         .clamp(DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOCUS_MAX_M);
+        let authored_focus_dist_m = if k1.focus_dist_m <= 1e-4 && k2.focus_dist_m <= 1e-4 {
+            0.0
+        } else if u < 1e-4 {
+            k1.focus_dist_m
+        } else {
+            focus_dist_m
+        };
         let dof_strength =
             eval_pchip_scalar(&self.keyframes, i, t, |k| k.dof_strength).clamp(0.0, 1.0);
 
@@ -469,6 +481,7 @@ impl ReplayDirectorTrack {
             fov_deg,
             roll_deg,
             focus_dist_m,
+            authored_focus_dist_m,
             dof_strength,
             target_mode: k1.target_mode,
         })
@@ -683,20 +696,37 @@ fn evaluate_exact_keyframe(
         fov_deg: kf.fov_deg,
         roll_deg: kf.roll_deg,
         focus_dist_m,
+        authored_focus_dist_m: kf.focus_dist_m,
         dof_strength: kf.dof_strength,
         target_mode: kf.target_mode,
     }
 }
 
-/// Barry-Goldman Centripetal Catmull-Rom (`α = 0.5`) with exact zero-drift tripod fast-path.
+/// Origin-shifted Barry-Goldman Centripetal Catmull-Rom (`α = 0.5`) with exact zero-drift tripod
+/// fast-path and exact coincident-endpoint limits (`p0 == p1` or `p2 == p3`) to eliminate `f32`
+/// catastrophic cancellation at large world coordinates (`~5000 m`).
 fn eval_centripetal_catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, u: f32) -> Vec3 {
-    let d12_sq = (p2 - p1).length_squared();
-    if d12_sq < 1e-10 {
-        return p1.lerp(p2, u);
+    let q0 = p0 - p1;
+    let q2 = p2 - p1;
+    let q3 = p3 - p1;
+    let d12_sq = q2.length_squared();
+    if !d12_sq.is_finite() || d12_sq < 1e-10 {
+        let lin = p1.lerp(p2, u);
+        return if lin.is_finite() { lin } else { p1 };
     }
-    let dt01 = (p1 - p0).length().sqrt().max(1e-4);
+    let d01_sq = q0.length_squared();
+    let d23_sq = (q3 - q2).length_squared();
+    let dt01 = if d01_sq.is_finite() && d01_sq > 1e-10 {
+        d01_sq.sqrt().sqrt()
+    } else {
+        0.0
+    };
     let dt12 = d12_sq.sqrt().sqrt().max(1e-4);
-    let dt23 = (p3 - p2).length().sqrt().max(1e-4);
+    let dt23 = if d23_sq.is_finite() && d23_sq > 1e-10 {
+        d23_sq.sqrt().sqrt()
+    } else {
+        0.0
+    };
 
     let t0 = 0.0f32;
     let t1 = dt01;
@@ -704,14 +734,30 @@ fn eval_centripetal_catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, u: f32) 
     let t3 = t2 + dt23;
     let t = t1 + u * (t2 - t1);
 
-    let a1 = p0 * ((t1 - t) / (t1 - t0)) + p1 * ((t - t0) / (t1 - t0));
-    let a2 = p1 * ((t2 - t) / (t2 - t1)) + p2 * ((t - t1) / (t2 - t1));
-    let a3 = p2 * ((t3 - t) / (t3 - t2)) + p3 * ((t - t2) / (t3 - t2));
+    // Exact Barry-Goldman limit when `p0 == p1` (`a1 = q1 = 0`) or `p2 == p3` (`a3 = q2`),
+    // avoiding `1e-4` knot clamping that otherwise blows up `f32` roundoff by `~15,800x`.
+    let a1 = if dt01 > 0.0 {
+        q0 * ((t1 - t) / dt01)
+    } else {
+        Vec3::ZERO
+    };
+    let a2 = q2 * u;
+    let a3 = if dt23 > 0.0 {
+        q2 * ((t3 - t) / dt23) + q3 * ((t - t2) / dt23)
+    } else {
+        q2
+    };
 
     let b1 = a1 * ((t2 - t) / (t2 - t0)) + a2 * ((t - t0) / (t2 - t0));
     let b2 = a2 * ((t3 - t) / (t3 - t1)) + a3 * ((t - t1) / (t3 - t1));
-
-    b1 * ((t2 - t) / (t2 - t1)) + b2 * ((t - t1) / (t2 - t1))
+    let offset = b1 * ((t2 - t) / dt12) + b2 * ((t - t1) / dt12);
+    let out = p1 + offset;
+    if out.is_finite() {
+        out
+    } else {
+        let lin = p1.lerp(p2, u);
+        if lin.is_finite() { lin } else { p1 }
+    }
 }
 
 fn look_dir_to_quat(dir: Vec3) -> Quat {
@@ -1123,5 +1169,70 @@ mod tests {
         assert_eq!(reloaded.keyframes[1].target_mode, DirectorTargetMode::Free);
 
         let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn audit_b_v1_v6_tripod_exit_precision_at_5000m_huge_coord_clamp_and_authored_focus() {
+        // V-1a: Entering/exiting a static tripod hold (`p0 == p1`, `p1 != p2`) at ~5000 m stage
+        // coordinates must be smooth to sub-millimeter precision (eliminating the ±2.25 m f32
+        // catastrophic cancellation jitter).
+        let p_hold = Vec3::new(5000.0, 120.0, 5000.0);
+        let p_end = Vec3::new(5010.0, 120.0, 5000.0);
+        let p_after = Vec3::new(5020.0, 120.0, 5000.0);
+        let mut prev_x = p_hold.x;
+        for step in 1..=20 {
+            let u = step as f32 / 20.0;
+            let pt = eval_centripetal_catmull_rom(p_hold, p_hold, p_end, p_after, u);
+            assert!(pt.is_finite());
+            assert!(
+                pt.x >= prev_x - 1e-4 && pt.x <= p_end.x + 1e-4,
+                "V-1: tripod exit must be monotonic without jitter (u={u}, x={}, prev={prev_x})",
+                pt.x
+            );
+            assert!((pt.y - 120.0).abs() < 1e-3 && (pt.z - 5000.0).abs() < 1e-3);
+            prev_x = pt.x;
+        }
+        // Reverse: arriving into a static tripod hold (`p2 == p3`, `p1 != p2`).
+        let mut prev_x2 = p_hold.x;
+        for step in 1..=20 {
+            let u = step as f32 / 20.0;
+            let pt = eval_centripetal_catmull_rom(
+                Vec3::new(4990.0, 120.0, 5000.0),
+                p_hold,
+                p_end,
+                p_end,
+                u,
+            );
+            assert!(pt.is_finite());
+            assert!(pt.x >= prev_x2 - 1e-4 && pt.x <= p_end.x + 1e-4);
+            assert!((pt.y - 120.0).abs() < 1e-3 && (pt.z - 5000.0).abs() < 1e-3);
+            prev_x2 = pt.x;
+        }
+
+        // V-1b: Adversarial huge finite INI coords (`1e25`) clamp cleanly and never produce NaN.
+        let huge_ini = "[META]\nstage_spec=test\nreplay_key=huge\n\
+            [KF0]\ntime_s=0.0\npos=1e25,0,0\nlook=0,0,1\n\
+            [KF1]\ntime_s=2.0\npos=-1e25,0,0\nlook=0,0,1\n";
+        let track = ReplayDirectorTrack::from_ini_bytes(huge_ini.as_bytes());
+        let sample = track.evaluate(1.0, Some(Vec3::ZERO)).expect("sample");
+        assert!(sample.eye_render.is_finite() && sample.look_dir.is_finite());
+
+        // V-6: `authored_focus_dist_m` preserves `0.0` (auto-focus) vs manual `45.0 m` distinctly
+        // from resolved `focus_dist_m`.
+        let mut tr = ReplayDirectorTrack::new("stage", "k");
+        tr.upsert_keyframe(
+            kf(1.0, Vec3::ZERO, Vec3::Z, 60.0, 0.0, DirectorTargetMode::TrackCar, 0.0, 0.5),
+            0.05,
+        );
+        tr.upsert_keyframe(
+            kf(3.0, Vec3::new(0.0, 2.0, 10.0), Vec3::Z, 60.0, 0.0, DirectorTargetMode::Free, 45.0, 0.5),
+            0.05,
+        );
+        let s_auto = tr.evaluate(1.0, Some(Vec3::new(0.0, 0.0, 20.0))).unwrap();
+        assert_eq!(s_auto.authored_focus_dist_m, 0.0);
+        assert!((s_auto.focus_dist_m - 20.0).abs() < 1e-3);
+        let s_man = tr.evaluate(3.0, Some(Vec3::new(0.0, 0.0, 20.0))).unwrap();
+        assert!((s_man.authored_focus_dist_m - 45.0).abs() < 1e-3);
+        assert!((s_man.focus_dist_m - 45.0).abs() < 1e-3);
     }
 }
