@@ -15,8 +15,9 @@ use wgpu::util::DeviceExt;
 use crate::car_loader::TyreKind;
 use crate::renderer::upload_texture;
 use crate::scene::{
-    DETACHABLE_PANEL_SLOT_BASE, GpuVertex, MAX_MODEL_SLOTS, RenderLayer, STEERING_WHEEL_SLOT,
-    SceneData, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+    DETACHABLE_PANEL_SLOT_BASE, GpuVertex, INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT,
+    INTERIOR_WIPER_RIGHT_SLOT, MAX_MODEL_SLOTS, RenderLayer, STEERING_WHEEL_SLOT, SceneData,
+    WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
 
 const TURNTABLE_SHADOW_SIZE: u32 = 512;
@@ -186,6 +187,9 @@ struct TurntableGpuCar {
     steering_node: Option<Mat4>,
     wiper_left_node: Option<Mat4>,
     wiper_right_node: Option<Mat4>,
+    interior_steering_node: Option<Mat4>,
+    interior_wiper_left_node: Option<Mat4>,
+    interior_wiper_right_node: Option<Mat4>,
     headlight_l_local: Vec3,
     headlight_r_local: Vec3,
 }
@@ -997,6 +1001,9 @@ impl CarTurntableRenderer {
             steering_node: scene.car_steering_node_matrix,
             wiper_left_node: scene.car_wiper_left_node.map(|(m, _)| m),
             wiper_right_node: scene.car_wiper_right_node.map(|(m, _)| m),
+            interior_steering_node: scene.car_interior_steering_node_matrix,
+            interior_wiper_left_node: scene.car_interior_wiper_left_node.map(|(m, _)| m),
+            interior_wiper_right_node: scene.car_interior_wiper_right_node.map(|(m, _)| m),
             headlight_l_local,
             headlight_r_local,
         });
@@ -1215,6 +1222,18 @@ impl CarTurntableRenderer {
             .map_or(body_mat, |n| body_mat * n);
         models[WIPER_RIGHT_SLOT as usize] = car
             .wiper_right_node
+            .map_or(body_mat, |n| body_mat * n);
+        models[INTERIOR_STEERING_WHEEL_SLOT as usize] = car
+            .interior_steering_node
+            .or(car.steering_node)
+            .map_or(body_mat, |n| body_mat * n);
+        models[INTERIOR_WIPER_LEFT_SLOT as usize] = car
+            .interior_wiper_left_node
+            .or(car.wiper_left_node)
+            .map_or(body_mat, |n| body_mat * n);
+        models[INTERIOR_WIPER_RIGHT_SLOT as usize] = car
+            .interior_wiper_right_node
+            .or(car.wiper_right_node)
             .map_or(body_mat, |n| body_mat * n);
 
         // Compute rotated world-space wheel contact centers & headlamp anchors for floor AO / spill

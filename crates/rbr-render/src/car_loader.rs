@@ -15,8 +15,10 @@ use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_ca
 use crate::scene::{
     BtbShaderMode, CAR_WEAR_FLAG_GLASS, CAR_WEAR_FLAG_MUD, CAR_WEAR_FLAG_SCRAPE,
     CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarViewScope, CrewRole, DETACHABLE_PANEL_SLOT_BASE,
-    DeformableCarMesh, DrawSurface, GpuVertex, LodClass, RenderLayer, STEERING_WHEEL_SLOT,
-    SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+    DeformableCarMesh, DrawSurface, GpuVertex, INTERIOR_STEERING_WHEEL_SLOT,
+    INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, LodClass, RenderLayer,
+    STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT,
+    WIPER_RIGHT_SLOT,
 };
 use crate::{RenderError, Result};
 
@@ -428,11 +430,17 @@ pub fn load_car_into_scene_with_cache(
             if let Some(w) = wheel_slot {
                 2 + w as u32 + slot_offset
             } else if is_steering_wheel {
-                STEERING_WHEEL_SLOT
+                if is_interior_mesh {
+                    INTERIOR_STEERING_WHEEL_SLOT
+                } else {
+                    STEERING_WHEEL_SLOT
+                }
             } else if let Some(side) = wiper_side {
-                match side {
-                    SgcWiperSide::Left => WIPER_LEFT_SLOT,
-                    SgcWiperSide::Right => WIPER_RIGHT_SLOT,
+                match (side, is_interior_mesh) {
+                    (SgcWiperSide::Left, true) => INTERIOR_WIPER_LEFT_SLOT,
+                    (SgcWiperSide::Left, false) => WIPER_LEFT_SLOT,
+                    (SgcWiperSide::Right, true) => INTERIOR_WIPER_RIGHT_SLOT,
+                    (SgcWiperSide::Right, false) => WIPER_RIGHT_SLOT,
                 }
             } else if let Some(panel) = detachable_panel {
                 DETACHABLE_PANEL_SLOT_BASE + panel.index() as u32
@@ -912,9 +920,6 @@ pub fn load_car_into_scene_with_cache(
                 {
                     92.0
                 } else if wheel_slot.is_some()
-                    || mesh_low.starts_with("i_")
-                    || mesh_low.contains("interior")
-                    || mesh_low.contains("cockpit")
                     || mesh_low.contains("seat")
                     || mesh_low.contains("tyre")
                     || mesh_low.contains("tire")
@@ -922,8 +927,17 @@ pub fn load_car_into_scene_with_cache(
                     || mat_name_low.contains("dash")
                 {
                     14.0
-                } else if ini_shader.contains("paint")
-                    || mesh_low.starts_with("e_")
+                } else if ini_shader.contains("paint") {
+                    // Retail `HedgeHog3D.dll!0x1007d6ab`: `CShaderCarPaintInternal` (`CarPaintInt`)
+                    // and `CarPaint` on cockpit-visible painted panels (`i_bonnet`, `i_body_ext`,
+                    // `i_mirror_l/r`, `i_door_l/r`) keep glossy clearcoat + env cubemap reflections.
+                    68.0
+                } else if mesh_low.starts_with("i_")
+                    || mesh_low.contains("interior")
+                    || mesh_low.contains("cockpit")
+                {
+                    14.0
+                } else if mesh_low.starts_with("e_")
                     || mesh_low.contains("body")
                     || mesh_low.contains("bonnet")
                     || mesh_low.contains("hood")
@@ -2319,5 +2333,71 @@ mod tests {
                 "{rel} as_ghost must emit 0 InteriorOnly draws"
             );
         }
+    }
+
+    #[test]
+    fn audit_b_r1_r3_cockpit_dedicated_slots_and_painted_i_bonnet_shininess() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let xsara = "Cars/XSARA/XSARA.sgc";
+        if !root.join(xsara).is_file() {
+            return;
+        }
+        let mut scene = SceneData::new();
+        let mut opts = CarLoadOptions::new(xsara);
+        opts.dynamic_car = true;
+        load_car_into_scene(&root, &opts, &mut scene).expect("load XSARA");
+
+        // R-1: Exterior `e_steeringwheel`/`e_wiper_*` use slots 11/20/21 while InteriorOnly
+        // `i_steeringwheel`/`i_wiper_*` use dedicated slots 22/23/24 so Cockpit mode never
+        // overwrites CSM shadow slots.
+        assert!(
+            scene.draws.iter().any(|d| {
+                d.car_view_scope == CarViewScope::ExteriorOnly
+                    && d.transform_slot == STEERING_WHEEL_SLOT
+            }),
+            "XSARA e_steeringwheel must occupy exterior STEERING_WHEEL_SLOT"
+        );
+        assert!(
+            scene.draws.iter().any(|d| {
+                d.car_view_scope == CarViewScope::InteriorOnly
+                    && d.transform_slot == INTERIOR_STEERING_WHEEL_SLOT
+            }),
+            "XSARA i_steeringwheel must occupy dedicated INTERIOR_STEERING_WHEEL_SLOT"
+        );
+        assert!(
+            scene.draws.iter().any(|d| {
+                d.car_view_scope == CarViewScope::InteriorOnly
+                    && d.transform_slot == INTERIOR_WIPER_LEFT_SLOT
+            }),
+            "XSARA i_wiper_l must occupy dedicated INTERIOR_WIPER_LEFT_SLOT"
+        );
+        assert!(
+            scene.draws.iter().all(|d| {
+                !(d.car_view_scope == CarViewScope::InteriorOnly
+                    && matches!(
+                        d.transform_slot,
+                        STEERING_WHEEL_SLOT | WIPER_LEFT_SLOT | WIPER_RIGHT_SLOT
+                    ))
+            }),
+            "InteriorOnly steering/wiper meshes must never share exterior shadow slots 11/20/21"
+        );
+
+        // R-3: Cockpit painted exterior parts (`i_bonnet` with `CarPaintInt`) keep glossy `68.0`
+        // shininess matching `HedgeHog3D.dll!0x1007d6ab` (`CShaderCarPaintInternal`), while matte
+        // cabin interior meshes stay `14.0`.
+        let has_glossy_interior_paint = scene.draws.iter().any(|d| {
+            d.car_view_scope == CarViewScope::InteriorOnly && (d.shininess - 68.0).abs() < 0.5
+        });
+        let has_matte_interior_cabin = scene.draws.iter().any(|d| {
+            d.car_view_scope == CarViewScope::InteriorOnly && (d.shininess - 14.0).abs() < 0.5
+        });
+        assert!(
+            has_glossy_interior_paint,
+            "XSARA cockpit CarPaintInt panels (i_bonnet/i_mirror/i_door) must retain shininess 68.0"
+        );
+        assert!(
+            has_matte_interior_cabin,
+            "XSARA matte cockpit cabin trim must remain shininess 14.0"
+        );
     }
 }

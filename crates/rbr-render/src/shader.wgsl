@@ -35,9 +35,10 @@ struct FrameUniform {
     // Dynamic 128×128 HDR car environment cubemap (`HedgeHog3D.dll!0x10047c70..0x1006a2a0`):
     // x: enabled (1.0 when live cubemap is populated), y: max_mip (5.0), z: reflection intensity, w: reserved.
     env_params: vec4<f32>,
-    // Model transforms: 0=world, 1=car body, 2..5=car wheels, 6..10=ghost, 11=steering wheel,
-    // 12..18=detachable panels, 19=reserved, 20=wiper_l, 21=wiper_r
-    models: array<mat4x4<f32>, 22>,
+    // Model transforms: 0=world, 1=car body, 2..5=car wheels, 6..10=ghost, 11=e_steeringwheel,
+    // 12..18=detachable panels, 19=reserved, 20=e_wiper_l, 21=e_wiper_r,
+    // 22=i_steeringwheel, 23=i_wiper_l, 24=i_wiper_r
+    models: array<mat4x4<f32>, 25>,
 };
 
 struct ShadowCascadeUniform {
@@ -114,7 +115,7 @@ fn resolve_model_matrix(inst: InstIn) -> mat4x4<f32> {
     if (draw.inst_flags.x > 0.5) {
         return mat4x4<f32>(inst.inst_col0, inst.inst_col1, inst.inst_col2, inst.inst_col3);
     }
-    let slot = min(u32(draw.extra.z + 0.5), 21u);
+    let slot = min(u32(draw.extra.z + 0.5), 24u);
     return frame.models[slot];
 }
 
@@ -610,8 +611,10 @@ fn shade_surface(
         }
         // Retail `CarGlass.pso` grazing Fresnel opacity boost so glass turns more reflective
         // and less see-through at steep incidence angles while remaining clear head-on.
-        if (base_gloss >= 100.0 && alpha < 0.99) {
-            alpha = clamp(alpha + schlick * 0.35 * clearcoat_keep, 0.0, 0.85);
+        // Skip fully transparent cutout texels (`alpha <= 0.01`) and never clamp semi-opaque
+        // window frits/decals (`alpha > 0.85`) downward.
+        if (base_gloss >= 100.0 && alpha > 0.01 && alpha < 0.99) {
+            alpha = max(alpha, min(alpha + schlick * 0.35 * clearcoat_keep, 0.85));
         }
         let spec_strength = (mix(0.06, 0.36, gloss_t) + wetness * 0.10) * clearcoat_keep;
         let clearcoat_glint = pow(max(dot(n_geom, h), 0.0), shininess * 2.5)

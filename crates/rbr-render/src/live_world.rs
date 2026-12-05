@@ -970,7 +970,10 @@ struct FrameUniform {
     headlight_dir_r: vec4<f32>,
     headlight_color: vec4<f32>,
     headlight_params: vec4<f32>,
-    models: array<mat4x4<f32>, 22>,
+    car_wear_mud: vec4<f32>,
+    car_window_cracks: vec4<f32>,
+    env_params: vec4<f32>,
+    models: array<mat4x4<f32>, 25>,
 };
 
 @group(0) @binding(0)
