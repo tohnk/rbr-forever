@@ -19,8 +19,11 @@ use crate::effects::{EffectsRenderer, WheelEffectInput};
 use crate::env_cubemap::{
     AtmosphereCubeKey, ENV_CUBE_MAX_MIP, EnvCubemapRenderer, compute_env_face_view_proj,
 };
+use crate::fence_cloth::{
+    FenceCarCollider, FenceClothChainDef, FenceClothSim, FenceClothStepReport, FenceVertexUpload,
+};
 use crate::hud::{
-    HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, SetupOverlayState,
+    HudDashMode, HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, SetupOverlayState,
     UiLocaleLabels, car_turntable_rects,
 };
 use crate::live_world::{LiveWorldRenderer, contains_ascii_ci};
@@ -31,6 +34,10 @@ use crate::particle_atlas::ShippedSpriteAtlases;
 use crate::postprocess::{
     DepthOfFieldParams, HDR_FORMAT, PostProcessRenderer, adapter_supports_hdr_msaa_4x,
     sanitize_msaa_samples,
+};
+use crate::rbrhud::{
+    RbrHudGaugeRenderer, RbrHudOverlayPack, RbrHudOverlayRenderer, RbrHudPhase,
+    RbrHudTelemetrySnapshot,
 };
 use crate::scene::{
     AnimatedCharacterInstance, Atmosphere, BRAKEDISC_SLOT_BASE, BtbShaderMode, CarLampRole,
@@ -196,6 +203,19 @@ pub struct DriverAnimInput {
     pub handbrake_01: f32,
 }
 
+/// Live world-space bone poses extracted from the active Rescue Helicopter rig
+/// (`SGS/rescuechopper.sgs`, `RBR!0x004525d0` / `0x00452610` / `0x0049bbf0`).
+#[derive(Debug, Clone, Copy)]
+pub struct RescueHeliPose {
+    /// World-space position of `"default"` fuselage bone (LH Y-up render space) for 3D `heli_g.wav`
+    /// and downwash dust raycast (`RBR!0x0049bf90`).
+    pub default_world: glam::Vec3,
+    /// World-space position of `"Stretcher"` bone (LH Y-up render space) tracked by Mode-8 camera.
+    pub stretcher_world: glam::Vec3,
+    /// Estimated fuselage world velocity (`m/s`, LH Y-up render space) for 3D Doppler.
+    pub velocity_world: glam::Vec3,
+}
+
 struct GpuDraw {
     layer: RenderLayer,
     lod: LodClass,
@@ -219,6 +239,7 @@ struct GpuDraw {
     car_view_scope: CarViewScope,
     start_clock_lamp: Option<bool>,
     source_prop_id: Option<u32>,
+    hidden: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -305,6 +326,7 @@ struct SceneGpuResources {
     inst_cutout_alpha_range: Range<usize>,
     authored_prop_ids: HashSet<u32>,
     char_draw_indices: Vec<Vec<usize>>,
+    orig_draw_to_sorted: Vec<Option<usize>>,
     headlight_anchors: HeadlightAnchors,
     has_3d_mirror_mesh: bool,
     has_interior_cockpit_draws: bool,
@@ -412,7 +434,16 @@ pub struct Renderer {
     deformable_car_meshes: Vec<DeformableCarMesh>,
     applied_deform_revision: Option<u32>,
     animated_characters: Vec<AnimatedCharacterInstance>,
+    fence_cloth_sim: FenceClothSim,
     stage_animation_triggers: Vec<DlsAnimationTrigger>,
+    force_birdstrike: bool,
+    pending_birdstrike_impacts: Vec<glam::Vec3>,
+    last_anim_elapsed_s: f32,
+    rescue_heli_pose: Option<RescueHeliPose>,
+    prev_rescue_heli_default: Option<glam::Vec3>,
+    screen_fade_alpha: f32,
+    stage_region: String,
+    stage_is_snow: bool,
     lm_driver_config: LmDriverConfig,
     driver_anim: DriverAnimInput,
     hide_driver_in_cockpit: bool,
@@ -433,6 +464,12 @@ pub struct Renderer {
     windscreen_renderer: WindscreenRenderer,
     shipped_sprite_textures_loaded: usize,
     hud_renderer: HudRenderer,
+    rbrhud_gauge_renderer: RbrHudGaugeRenderer,
+    rbrhud_overlay_renderer: RbrHudOverlayRenderer,
+    rbrhud_telemetry: RbrHudTelemetrySnapshot,
+    rbrhud_phase: RbrHudPhase,
+    rbrhud_overlay_pack: RbrHudOverlayPack,
+    rbrhud_dt_s: f32,
     turntable_renderer: CarTurntableRenderer,
     hud_state: Option<HudState>,
     menu_state: Option<MenuOverlayState>,
@@ -1102,6 +1139,11 @@ impl Renderer {
         let default_black_view =
             upload_rgba8(&device, &queue, "<black>", 1, 1, &[0, 0, 0, 255]);
 
+        let mut rbrhud_gauge_renderer = RbrHudGaugeRenderer::new(&device);
+        let mut rbrhud_gauge_views = rbrhud_gauge_renderer.load_for_scene(&device, &queue, scene);
+        let mut rbrhud_overlay_renderer = RbrHudOverlayRenderer::new(&device, config.color_format);
+        rbrhud_overlay_renderer.set_game_root(scene.game_root.as_deref());
+
         let scene_gpu = build_scene_gpu_resources(
             &device,
             &queue,
@@ -1113,6 +1155,7 @@ impl Renderer {
             &default_normal_view,
             &default_black_view,
             scene,
+            &mut rbrhud_gauge_views,
         );
         let has_3d_mirror_mesh = scene_gpu.has_3d_mirror_mesh;
 
@@ -1200,13 +1243,14 @@ impl Renderer {
         let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
-        // all persistent sub-renderers (`34` at MSAA 1×, `39` at MSAA 4× with 1× mirror variants).
+        // all persistent sub-renderers (`36` at MSAA 1×, `41` at MSAA 4× with 1× mirror variants).
         let core_pipelines = if mirror_pipelines_1x.is_some() { 17u64 } else { 12u64 };
-        let sub_pipelines = 1 + 1 + 1 + 2 + 1 + 5 + 1 + 10;
+        let sub_pipelines = 1 + 1 + 1 + 2 + 1 + 5 + 1 + 10 + 2;
         let pipelines_compiled = core_pipelines + sub_pipelines;
         let loaded_game_root = scene.game_root.clone();
         let game_root_atlas_uploads = u64::from(loaded_game_root.is_some());
 
+        let fence_cloth_sim = build_remapped_fence_sim(&scene.fence_chains, &scene_gpu.orig_draw_to_sorted);
         Ok(Self {
             device,
             queue,
@@ -1289,7 +1333,16 @@ impl Renderer {
             deformable_car_meshes: scene.deformable_car_meshes.clone(),
             applied_deform_revision: Some(0),
             animated_characters: scene.animated_characters.clone(),
+            fence_cloth_sim,
             stage_animation_triggers: scene.stage_animation_triggers.clone(),
+            force_birdstrike: false,
+            pending_birdstrike_impacts: Vec::new(),
+            last_anim_elapsed_s: 0.0,
+            rescue_heli_pose: None,
+            prev_rescue_heli_default: None,
+            screen_fade_alpha: 0.0,
+            stage_region: scene.stage_region.clone(),
+            stage_is_snow: scene.atmosphere.weather_kind.is_snow(),
             lm_driver_config,
             driver_anim: DriverAnimInput::default(),
             hide_driver_in_cockpit: false,
@@ -1310,6 +1363,12 @@ impl Renderer {
             windscreen_renderer,
             shipped_sprite_textures_loaded,
             hud_renderer,
+            rbrhud_gauge_renderer,
+            rbrhud_overlay_renderer,
+            rbrhud_telemetry: RbrHudTelemetrySnapshot::default(),
+            rbrhud_phase: RbrHudPhase::InRace,
+            rbrhud_overlay_pack: RbrHudOverlayPack::Off,
+            rbrhud_dt_s: 0.0,
             turntable_renderer,
             hud_state: None,
             menu_state: None,
@@ -1346,12 +1405,16 @@ impl Renderer {
             );
             self.hud_renderer.reload_icon_atlas(&self.queue, root);
             self.hud_renderer.reload_countdown_atlas(&self.queue, root);
+            self.rbrhud_overlay_renderer.set_game_root(root);
             self.lm_driver_config = root.map(load_lm_driver_config).unwrap_or_default();
             self.loaded_game_root = scene.game_root.clone();
             self.game_root_atlas_uploads += 1;
         }
 
         // 3. Upload only per-scene GPU resources (VB/IB/DrawUniforms/scene textures/sorted draws).
+        let mut rbrhud_gauge_views =
+            self.rbrhud_gauge_renderer
+                .load_for_scene(&self.device, &self.queue, scene);
         let scene_gpu = build_scene_gpu_resources(
             &self.device,
             &self.queue,
@@ -1363,7 +1426,10 @@ impl Renderer {
             &self.default_normal_view,
             &self.default_black_view,
             scene,
+            &mut rbrhud_gauge_views,
         );
+        let fence_cloth_sim =
+            build_remapped_fence_sim(&scene.fence_chains, &scene_gpu.orig_draw_to_sorted);
         self.has_3d_mirror_mesh = scene_gpu.has_3d_mirror_mesh;
         self.scene_gpu = Some(scene_gpu);
 
@@ -1415,7 +1481,15 @@ impl Renderer {
         self.deformable_car_meshes = scene.deformable_car_meshes.clone();
         self.applied_deform_revision = Some(0);
         self.animated_characters = scene.animated_characters.clone();
+        self.fence_cloth_sim = fence_cloth_sim;
         self.stage_animation_triggers = scene.stage_animation_triggers.clone();
+        self.pending_birdstrike_impacts.clear();
+        self.last_anim_elapsed_s = 0.0;
+        self.rescue_heli_pose = None;
+        self.prev_rescue_heli_default = None;
+        self.screen_fade_alpha = 0.0;
+        self.stage_region = scene.stage_region.clone();
+        self.stage_is_snow = scene.atmosphere.weather_kind.is_snow();
         self.driver_anim = DriverAnimInput::default();
         self.hide_driver_in_cockpit = false;
         self.cockpit_interior_mode = false;
@@ -1571,7 +1645,323 @@ impl Renderer {
         self.knocked_props.clear();
         self.knocked_prop_deltas.clear();
         self.reset_triggered_characters();
+        self.reset_fence_cloth();
+        self.rbrhud_overlay_renderer.reset_timers();
+        self.screen_fade_alpha = 0.0;
         self.env_cubemap.reset_for_scene();
+    }
+
+    /// Updates live telemetry and overlay settings feeding RSF `Plugins/RBRHUD/` 3D gauges and
+    /// 2D screen overlays for the upcoming rendered frame.
+    pub fn set_rbrhud_telemetry(
+        &mut self,
+        telemetry: RbrHudTelemetrySnapshot,
+        phase: RbrHudPhase,
+        overlay_pack: RbrHudOverlayPack,
+        dt_s: f32,
+    ) {
+        self.rbrhud_telemetry = telemetry;
+        self.rbrhud_phase = phase;
+        self.rbrhud_overlay_pack = overlay_pack;
+        self.rbrhud_dt_s = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+    }
+
+    /// Cycles the active 3D cockpit gauge display mode (`1..=max_mode`, `End` key in retail RBRHUD).
+    pub fn cycle_rbrhud_gauge_mode(&mut self) -> u32 {
+        self.rbrhud_gauge_renderer.cycle_mode()
+    }
+
+    /// Explicitly sets the active 3D cockpit gauge display mode (clamped to `1..=max_mode`).
+    pub fn set_rbrhud_gauge_mode(&mut self, mode: u32) {
+        self.rbrhud_gauge_renderer.set_mode(mode);
+    }
+
+    /// Active 3D cockpit gauge display mode (`1..=max_mode`).
+    #[must_use]
+    pub fn rbrhud_gauge_active_mode(&self) -> u32 {
+        self.rbrhud_gauge_renderer.active_mode
+    }
+
+    /// Maximum 3D cockpit gauge display mode supported by the loaded car (`>= 1`).
+    #[must_use]
+    pub fn rbrhud_gauge_max_mode(&self) -> u32 {
+        self.rbrhud_gauge_renderer.max_mode
+    }
+
+    /// Number of active live 3D cockpit gauge offscreen RT targets on the loaded car.
+    #[must_use]
+    pub fn rbrhud_gauge_target_count(&self) -> usize {
+        self.rbrhud_gauge_renderer.target_count()
+    }
+
+    /// Number of textured vertices emitted by 3D cockpit gauges on the previous frame.
+    #[must_use]
+    pub fn rbrhud_gauge_last_vertex_count(&self) -> usize {
+        self.rbrhud_gauge_renderer.last_vertex_count
+    }
+
+    /// Number of textured vertices emitted by 2D RBRHUD overlays on the previous frame.
+    #[must_use]
+    pub fn rbrhud_overlay_last_vertex_count(&self) -> usize {
+        self.rbrhud_overlay_renderer.last_vertex_count
+    }
+
+    /// Number of PNG/DDS overlay atlases currently cached on GPU (`0` while `Off`).
+    #[must_use]
+    pub fn rbrhud_overlay_cached_atlas_count(&self) -> usize {
+        self.rbrhud_overlay_renderer.cached_atlas_count()
+    }
+
+    /// Reads back the live GPU offscreen texture of 3D gauge target `target_idx` (for tests).
+    #[must_use]
+    pub fn readback_rbrhud_gauge_rgba8(&self, target_idx: usize) -> Option<(u32, u32, Vec<u8>)> {
+        self.rbrhud_gauge_renderer
+            .readback_target_rgba8(&self.device, &self.queue, target_idx)
+    }
+
+    /// Sets the retail full-screen black fade overlay alpha (`0.0..=1.0`, used by Call-for-Help
+    /// car-flip `0..4.5 s` envelope and Rescue Helicopter `0.5 s` fade-in/out).
+    pub fn set_screen_fade_alpha(&mut self, alpha: f32) {
+        self.screen_fade_alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Forces all stage `load_birdstrike.lua` placements to arm (`100%`) regardless of the
+    /// retail global `1/200` probability roll (for CLI/testing).
+    pub fn set_force_birdstrike(&mut self, force: bool) {
+        self.force_birdstrike = force;
+    }
+
+    /// Drains any world-space birdstrike windscreen impact points fired during the most recent
+    /// [`Self::update_animated_characters`] tick (`RBR!0x005f7670`).
+    pub fn drain_birdstrike_impacts(&mut self) -> Vec<glam::Vec3> {
+        std::mem::take(&mut self.pending_birdstrike_impacts)
+    }
+
+    /// Advances dynamic tearing `.fnc` cloth chains (`NStickSystem`, `RBR!0x00602240`) and
+    /// streams only awake dirty chains into VRAM via `queue.write_buffer`.
+    pub fn update_fence_cloth(
+        &mut self,
+        dt: f32,
+        car: Option<&FenceCarCollider>,
+        wind_render: glam::Vec3,
+    ) -> FenceClothStepReport {
+        let (report, uploads) = self.fence_cloth_sim.step(dt, car, wind_render);
+        self.apply_fence_vertex_uploads(&uploads);
+        report
+    }
+
+    /// Resets all torn/deformed `.fnc` cloth chains back to exact rest pose in VRAM (on restart,
+    /// quick rewind, or replay backward seek).
+    pub fn reset_fence_cloth(&mut self) {
+        let uploads = self.fence_cloth_sim.reset();
+        self.apply_fence_vertex_uploads(&uploads);
+    }
+
+    /// Number of dynamic `.fnc` cloth chains loaded for the current stage.
+    #[must_use]
+    pub fn fence_cloth_chain_count(&self) -> usize {
+        self.fence_cloth_sim.chain_count()
+    }
+
+    /// Returns true if `.fnc` chain `chain_idx` has torn.
+    #[must_use]
+    pub fn is_fence_chain_torn(&self, chain_idx: usize) -> bool {
+        self.fence_cloth_sim.is_chain_torn(chain_idx)
+    }
+
+    fn apply_fence_vertex_uploads(&mut self, uploads: &[FenceVertexUpload]) {
+        if uploads.is_empty() {
+            return;
+        }
+        let Some(scene_gpu) = self.scene_gpu.as_mut() else {
+            return;
+        };
+        let vstride = std::mem::size_of::<GpuVertex>() as u64;
+        for up in uploads {
+            if up.vertices.is_empty() {
+                continue;
+            }
+            let byte_offset = u64::from(up.vertex_start) * vstride;
+            self.queue.write_buffer(
+                &scene_gpu.vertex_buffer,
+                byte_offset,
+                bytemuck::cast_slice(&up.vertices),
+            );
+            if let Some(d) = scene_gpu.draws.get_mut(up.draw_idx)
+                && up.bounds_min.is_finite()
+                && up.bounds_max.is_finite()
+            {
+                let pad = glam::Vec3::splat(0.35);
+                let bmin = up.bounds_min - pad;
+                let bmax = up.bounds_max + pad;
+                d.bounds_min = bmin;
+                d.bounds_max = bmax;
+                d.bounds_center = (bmin + bmax) * 0.5;
+                d.bounds_half = (bmax - bmin) * 0.5;
+            }
+        }
+    }
+
+    /// Spawns the 3 retail regional car-flip spectators around the reset car (`RBR!0x0043d550`):
+    /// - `flip_mode == 1` (rollover): slots `{0, 1, 2}` at `yaw`
+    /// - `flip_mode == 2` (roadside push): slots `{2, 3, 4}` at `yaw`
+    /// - `flip_mode == 3` (opposite roadside push): slots `{2, 3, 4}` at `yaw + π`
+    pub fn trigger_car_flip<F>(
+        &mut self,
+        car_pos_render: glam::Vec3,
+        car_fwd_render: glam::Vec3,
+        flip_mode: u8,
+        ground_y_at: F,
+    ) where
+        F: Fn(f32, f32, f32) -> f32,
+    {
+        let Some(scene_gpu) = self.scene_gpu.as_mut() else {
+            return;
+        };
+        let fwd_xz = glam::Vec3::new(car_fwd_render.x, 0.0, car_fwd_render.z).normalize_or(glam::Vec3::NEG_Z);
+        let base_yaw = fwd_xz.x.atan2(fwd_xz.z);
+        let yaw = if flip_mode == 3 {
+            base_yaw + std::f32::consts::PI
+        } else {
+            base_yaw
+        };
+        let gy = ground_y_at(car_pos_render.x, car_pos_render.z, car_pos_render.y);
+        let pos = glam::Vec3::new(car_pos_render.x, gy, car_pos_render.z);
+        let world_mat = glam::Mat4::from_rotation_translation(glam::Quat::from_rotation_y(yaw), pos);
+
+        for (char_idx, ch) in self.animated_characters.iter_mut().enumerate() {
+            let CharacterBehaviorKind::CarFlipSpectator { slot } = ch.behavior else {
+                continue;
+            };
+            let show = match flip_mode {
+                1 => matches!(slot, 0..=2),
+                _ => matches!(slot, 2..=4),
+            };
+            ch.hidden = !show;
+            ch.event_elapsed_s = 0.0;
+            ch.triggered_elapsed_s = show.then_some(0.0);
+            if show {
+                ch.world_matrix = world_mat;
+            }
+            if let Some(indices) = scene_gpu.char_draw_indices.get(char_idx) {
+                for &di in indices {
+                    if let Some(d) = scene_gpu.draws.get_mut(di) {
+                        d.hidden = ch.hidden;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hides all 5 preloaded car-flip spectator slots (`RBR!0x0043d550` `is_end = 1`).
+    pub fn hide_car_flip(&mut self) {
+        let Some(scene_gpu) = self.scene_gpu.as_mut() else {
+            return;
+        };
+        for (char_idx, ch) in self.animated_characters.iter_mut().enumerate() {
+            if matches!(ch.behavior, CharacterBehaviorKind::CarFlipSpectator { .. }) {
+                ch.hidden = true;
+                ch.event_elapsed_s = 0.0;
+                ch.triggered_elapsed_s = None;
+                if let Some(indices) = scene_gpu.char_draw_indices.get(char_idx) {
+                    for &di in indices {
+                        if let Some(d) = scene_gpu.draws.get_mut(di) {
+                            d.hidden = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Activates, updates, or hides the 3D Rescue Helicopter rig (`SGS/rescuechopper.sgs`,
+    /// `RBR!0x0049bc90` / `0x0049c170`: root placed at `(car_x, ground_y + 10.0, car_z)` with
+    /// seeded `yaw_rad`, playing `fly_in` `0..21.333 s` -> `takeoff` `21.333..24.0 s` -> `idle`).
+    pub fn set_rescue_helicopter_state(
+        &mut self,
+        active: bool,
+        elapsed_s: f32,
+        anchor_render: glam::Vec3,
+        yaw_rad: f32,
+    ) {
+        let Some(scene_gpu) = self.scene_gpu.as_mut() else {
+            return;
+        };
+        if !active {
+            self.rescue_heli_pose = None;
+            self.prev_rescue_heli_default = None;
+        }
+        let world_mat = glam::Mat4::from_rotation_translation(
+            glam::Quat::from_rotation_y(yaw_rad),
+            anchor_render,
+        );
+        for (char_idx, ch) in self.animated_characters.iter_mut().enumerate() {
+            if !matches!(ch.behavior, CharacterBehaviorKind::RescueHelicopter) {
+                continue;
+            }
+            ch.hidden = !active;
+            ch.event_elapsed_s = if elapsed_s.is_finite() {
+                elapsed_s.max(0.0)
+            } else {
+                0.0
+            };
+            if active {
+                ch.world_matrix = world_mat;
+            }
+            if let Some(indices) = scene_gpu.char_draw_indices.get(char_idx) {
+                for &di in indices {
+                    if let Some(d) = scene_gpu.draws.get_mut(di) {
+                        d.hidden = ch.hidden;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns live world-space `"default"` & `"Stretcher"` bone positions and fuselage velocity
+    /// of the active Rescue Helicopter (for Mode-8 camera tracking, 3D `heli_g.wav`, and downwash dust).
+    #[must_use]
+    pub fn rescue_heli_world_poses(&self) -> Option<RescueHeliPose> {
+        self.rescue_heli_pose
+    }
+
+    /// Emits Rescue Helicopter rotor-downwash dust plumes beneath the live `"default"` bone when
+    /// `heli_agl < 30.0 m`, scaled by retail regional intensity (`RBR!0x0049bde2` / `0x0049bf90`).
+    pub fn update_rescue_helicopter_downwash<F>(&mut self, dt: f32, ground_y_at: F)
+    where
+        F: Fn(f32, f32, f32) -> f32,
+    {
+        let Some(pose) = self.rescue_heli_pose else {
+            return;
+        };
+        let gy = ground_y_at(pose.default_world.x, pose.default_world.z, pose.default_world.y);
+        let agl = pose.default_world.y - (gy + 0.1);
+        if agl >= 30.0 || agl < -2.0 {
+            return;
+        }
+        let regional_scale = match self.stage_region.as_str() {
+            "arctic" => 0.70,
+            "pirelli" => 0.40,
+            "canberra" => 0.25,
+            "montblanc" => 0.075,
+            "hokkaido" | "ramada" => 0.20,
+            _ => 0.35,
+        };
+        let intensity = (1.0 - (agl.max(0.0) / 30.0)).clamp(0.0, 1.0) * regional_scale;
+        self.effects_renderer.emit_helicopter_downwash(
+            glam::Vec3::new(pose.default_world.x, gy, pose.default_world.z),
+            intensity,
+            self.stage_is_snow,
+            dt,
+        );
     }
 
     /// Breaks continuous skidmark ribbon anchors across vehicle teleports (Call-for-Help /
@@ -1590,8 +1980,45 @@ impl Renderer {
         let Some(scene_gpu) = self.scene_gpu.as_mut() else {
             return;
         };
+        self.pending_birdstrike_impacts.clear();
+        self.rescue_heli_pose = None;
+        self.prev_rescue_heli_default = None;
+        self.last_anim_elapsed_s = 0.0;
         let vstride = std::mem::size_of::<GpuVertex>() as u64;
         for (char_idx, ch) in self.animated_characters.iter_mut().enumerate() {
+            match ch.behavior {
+                CharacterBehaviorKind::CarFlipSpectator { .. }
+                | CharacterBehaviorKind::RescueHelicopter => {
+                    ch.hidden = true;
+                    ch.event_elapsed_s = 0.0;
+                    ch.triggered_elapsed_s = None;
+                    ch.world_matrix = ch.rest_world_matrix;
+                    if let Some(indices) = scene_gpu.char_draw_indices.get(char_idx) {
+                        for &di in indices {
+                            if let Some(d) = scene_gpu.draws.get_mut(di) {
+                                d.hidden = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                CharacterBehaviorKind::BirdStrike { .. } => {
+                    ch.hidden = true;
+                    ch.birdstrike_stage = 0;
+                    ch.event_elapsed_s = 0.0;
+                    ch.triggered_elapsed_s = None;
+                    ch.world_matrix = ch.rest_world_matrix;
+                    if let Some(indices) = scene_gpu.char_draw_indices.get(char_idx) {
+                        for &di in indices {
+                            if let Some(d) = scene_gpu.draws.get_mut(di) {
+                                d.hidden = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             if ch.triggered_elapsed_s.take().is_none() {
                 continue;
             }
@@ -1790,6 +2217,9 @@ impl Renderer {
     ) {
         self.models[0] = glam::Mat4::IDENTITY;
         self.models[1] = body_mat;
+        if !self.car_is_dynamic {
+            self.car_static_body_matrix = body_mat;
+        }
         for i in 0..4 {
             let pivot = self.car_wheel_pivots[i];
             let camber_z = if i % 2 == 0 {
@@ -2360,26 +2790,116 @@ impl Renderer {
             self.car_static_body_matrix
         };
         let car_pos = body_mat.w_axis.truncate();
+        let dt_anim = if elapsed_s.is_finite() {
+            (elapsed_s - self.last_anim_elapsed_s).clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        if elapsed_s.is_finite() {
+            self.last_anim_elapsed_s = elapsed_s;
+        }
         let lm = &self.lm_driver_config;
         let drv = self.driver_anim;
+        let force_birdstrike = self.force_birdstrike;
 
         for (char_idx, ch) in self.animated_characters.iter_mut().enumerate() {
-            // Distance-cull CPU skinning for distant world-static trackside characters (`> 125m`)
-            // so 40+ authored stage characters stay fast at 60+ fps.
-            if ch.transform_slot == 0 {
-                let ch_pos = ch.world_matrix.w_axis.truncate();
-                let dist = ch_pos.distance(car_pos);
-                if ch.trigger_radius_m > 0.0
-                    && ch.triggered_elapsed_s.is_none()
-                    && dist <= ch.trigger_radius_m
-                {
-                    ch.triggered_elapsed_s = Some(elapsed_s);
+            // Handle dynamic living-world set-pieces (`BirdStrike`, `CarFlipSpectator`, `RescueHelicopter`)
+            // before generic trackside proximity culling.
+            match ch.behavior {
+                CharacterBehaviorKind::BirdStrike { .. } => {
+                    let armed = ch.birdstrike_armed || force_birdstrike;
+                    if !armed || ch.birdstrike_stage >= 3 {
+                        continue;
+                    }
+                    if ch.birdstrike_stage == 0 {
+                        let rest_pos = ch.rest_world_matrix.w_axis.truncate();
+                        let triggered = ch.triggered_elapsed_s.is_some()
+                            || (ch.trigger_radius_m > 0.0
+                                && rest_pos.distance(car_pos) <= ch.trigger_radius_m);
+                        if !triggered {
+                            continue;
+                        }
+                        ch.birdstrike_stage = 1;
+                        ch.event_elapsed_s = 0.0;
+                        ch.hidden = false;
+                        if let Some(indices) = scene_gpu.char_draw_indices.get(char_idx) {
+                            for &di in indices {
+                                if let Some(d) = scene_gpu.draws.get_mut(di) {
+                                    d.hidden = false;
+                                }
+                            }
+                        }
+                    } else {
+                        ch.event_elapsed_s += dt_anim;
+                    }
+
+                    // Retail `NParticleSystem2D` (`0x005f68e6` + `0x00443c6c`): track live windscreen
+                    // world position (`local -Z` is forward in RBR `.sgc` space, matching `D_path`
+                    // approaching from `z = -24.08 m -> 0.0`).
+                    let u = ch.birdstrike_uv[0];
+                    let v = ch.birdstrike_uv[1];
+                    let ws_local = glam::Vec3::new((u - 0.5) * 1.10, 1.05 + (1.0 - v) * 0.35, -0.55);
+                    let ws_world = body_mat.transform_point3(ws_local);
+                    let (_, car_rot, _) = body_mat.to_scale_rotation_translation();
+                    ch.world_matrix = glam::Mat4::from_rotation_translation(car_rot, ws_world);
+
+                    let strike_a_dur = ch
+                        .action_animation
+                        .as_ref()
+                        .map_or(0.5, |a| a.duration().max(0.1));
+                    let strike_b_dur = ch
+                        .secondary_action_animation
+                        .as_ref()
+                        .map_or(1.5, |a| a.duration().max(0.1));
+
+                    if ch.birdstrike_stage == 1 && ch.event_elapsed_s >= strike_a_dur {
+                        ch.birdstrike_stage = 2;
+                        self.pending_birdstrike_impacts.push(ws_world);
+                    }
+                    if ch.birdstrike_stage == 2 && ch.event_elapsed_s >= strike_a_dur + strike_b_dur {
+                        ch.birdstrike_stage = 3;
+                        ch.hidden = true;
+                        if let Some(indices) = scene_gpu.char_draw_indices.get(char_idx) {
+                            for &di in indices {
+                                if let Some(d) = scene_gpu.draws.get_mut(di) {
+                                    d.hidden = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                 }
-                if dist > 125.0 {
-                    continue;
+                CharacterBehaviorKind::CarFlipSpectator { .. } => {
+                    if ch.hidden {
+                        continue;
+                    }
+                    ch.event_elapsed_s += dt_anim;
+                }
+                CharacterBehaviorKind::RescueHelicopter => {
+                    if ch.hidden {
+                        continue;
+                    }
+                }
+                _ => {
+                    // Distance-cull CPU skinning for distant world-static trackside characters (`> 125m`)
+                    // so 40+ authored stage characters stay fast at 60+ fps.
+                    if ch.transform_slot == 0 {
+                        let ch_pos = ch.world_matrix.w_axis.truncate();
+                        let dist = ch_pos.distance(car_pos);
+                        if ch.trigger_radius_m > 0.0
+                            && ch.triggered_elapsed_s.is_none()
+                            && dist <= ch.trigger_radius_m
+                        {
+                            ch.triggered_elapsed_s = Some(elapsed_s);
+                        }
+                        if !ch.no_cull && dist > 125.0 {
+                            continue;
+                        }
+                    }
                 }
             }
 
+            let mut use_elapsed = false;
             let (active_anim, sample_time, looping) = match ch.behavior {
                 CharacterBehaviorKind::InteriorDriver => {
                     // Map `LM_Driver.ini` frames (`30 fps`) directly onto `SGA/richard.sga`:
@@ -2438,11 +2958,108 @@ impl Renderer {
                 CharacterBehaviorKind::StaticLoop => {
                     (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
                 }
+                CharacterBehaviorKind::CarFlipSpectator { .. } => {
+                    let dur = ch
+                        .action_animation
+                        .as_ref()
+                        .map_or(3.0, |a| a.duration().max(0.1));
+                    if ch.event_elapsed_s < dur || ch.animation.is_none() {
+                        (ch.action_animation.as_ref(), ch.event_elapsed_s.min(dur), false)
+                    } else {
+                        (ch.animation.as_ref(), ch.event_elapsed_s - dur, true)
+                    }
+                }
+                CharacterBehaviorKind::BirdStrike { .. } => {
+                    let strike_a_dur = ch
+                        .action_animation
+                        .as_ref()
+                        .map_or(0.5, |a| a.duration().max(0.1));
+                    if ch.birdstrike_stage == 1 {
+                        (ch.action_animation.as_ref(), ch.event_elapsed_s, false)
+                    } else if ch.birdstrike_stage == 2 {
+                        (
+                            ch.secondary_action_animation.as_ref(),
+                            (ch.event_elapsed_s - strike_a_dur).max(0.0),
+                            false,
+                        )
+                    } else {
+                        (ch.animation.as_ref(), 0.0, false)
+                    }
+                }
+                CharacterBehaviorKind::RescueHelicopter => {
+                    use_elapsed = true;
+                    let fly_in_dur = ch
+                        .action_animation
+                        .as_ref()
+                        .map_or(21.333, |a| a.duration().max(1.0));
+                    let takeoff_dur = ch
+                        .secondary_action_animation
+                        .as_ref()
+                        .map_or(16.0, |a| a.duration().max(1.0));
+                    if ch.event_elapsed_s < fly_in_dur {
+                        (ch.action_animation.as_ref(), ch.event_elapsed_s, false)
+                    } else if ch.event_elapsed_s < fly_in_dur + takeoff_dur
+                        && ch.secondary_action_animation.is_some()
+                    {
+                        (
+                            ch.secondary_action_animation.as_ref(),
+                            ch.event_elapsed_s - fly_in_dur,
+                            false,
+                        )
+                    } else {
+                        (ch.animation.as_ref(), ch.event_elapsed_s, true)
+                    }
+                }
             };
 
-            let posed_meshes =
+            let posed_meshes = if use_elapsed {
                 ch.character
-                    .evaluate_pose(active_anim, sample_time, looping, ch.unit_scale);
+                    .evaluate_pose_elapsed(active_anim, sample_time, looping, ch.unit_scale)
+            } else {
+                ch.character
+                    .evaluate_pose(active_anim, sample_time, looping, ch.unit_scale)
+            };
+
+            // Cache live world-space `"default"` and `"Stretcher"` bone poses for Rescue Helicopter.
+            if matches!(ch.behavior, CharacterBehaviorKind::RescueHelicopter) {
+                let def_local = ch
+                    .character
+                    .bone_world_position_elapsed(
+                        active_anim,
+                        sample_time,
+                        looping,
+                        ch.unit_scale,
+                        "default",
+                    )
+                    .map(glam::Vec3::from)
+                    .unwrap_or(glam::Vec3::ZERO);
+                let str_local = ch
+                    .character
+                    .bone_world_position_elapsed(
+                        active_anim,
+                        sample_time,
+                        looping,
+                        ch.unit_scale,
+                        "Stretcher",
+                    )
+                    .map(glam::Vec3::from)
+                    .unwrap_or(def_local);
+                let default_world = ch.world_matrix.transform_point3(def_local);
+                let stretcher_world = ch.world_matrix.transform_point3(str_local);
+                let velocity_world = if dt_anim > 1e-4
+                    && let Some(prev) = self.prev_rescue_heli_default
+                {
+                    (default_world - prev) / dt_anim
+                } else {
+                    glam::Vec3::ZERO
+                };
+                self.prev_rescue_heli_default = Some(default_world);
+                self.rescue_heli_pose = Some(RescueHeliPose {
+                    default_world,
+                    stretcher_world,
+                    velocity_world,
+                });
+            }
             let world_det = ch.world_matrix.determinant();
             let normal_mat = if world_det.is_finite() && world_det.abs() > 1e-8 {
                 glam::Mat3::from_mat4(ch.world_matrix).inverse().transpose()
@@ -2636,6 +3253,7 @@ impl Renderer {
                 None,
                 self.loading_state.as_ref(),
                 self.setup_state.as_ref(),
+                0.0,
             );
             self.last_frame_stats = FrameRenderStats::default();
             self.queue.submit(std::iter::once(encoder.finish()));
@@ -3202,6 +3820,16 @@ impl Renderer {
                 label: Some("rbr_frame_encoder"),
             });
 
+        // Update live RSF `Plugins/RBRHUD/gauges/` offscreen RTs BEFORE the 3D scene pass so
+        // cockpit cluster surfaces immediately sample fresh gauges this frame.
+        self.rbrhud_gauge_renderer.render_frame(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &self.rbrhud_telemetry,
+            self.rbrhud_dt_s,
+        );
+
         // 0. Real-time 3-cascade directional sunlight shadow map depth passes (`2048×2048 × 3`).
         if self.shadows_enabled {
             let opaque_shadow_slice =
@@ -3539,7 +4167,8 @@ impl Renderer {
             for (pipe, draw_range, inst_range) in mirror_buckets {
                 let mut pipe_bound = false;
                 for d in &scene_gpu.draws[draw_range] {
-                    if d.lod == LodClass::Far
+                    if d.hidden
+                        || d.lod == LodClass::Far
                         || d.crew_role.is_some()
                         || d.is_rearview_mirror
                         || d.is_player_car
@@ -3737,7 +4366,8 @@ impl Renderer {
                     for (pipe, draw_range, inst_range, dist_sq_cap) in env_buckets {
                         let mut pipe_bound = false;
                         for d in &scene_gpu.draws[draw_range] {
-                            if d.lod == LodClass::Far
+                            if d.hidden
+                                || d.lod == LodClass::Far
                                 || d.crew_role.is_some()
                                 || d.is_rearview_mirror
                                 || d.is_player_car
@@ -4723,10 +5353,35 @@ impl Renderer {
             None
         };
 
+        let rbrhud_overlay_visible = self.rbrhud_overlay_pack != RbrHudOverlayPack::Off
+            && self.menu_state.is_none()
+            && self.loading_state.is_none()
+            && self.setup_state.is_none()
+            && self.hud_state.as_ref().is_none_or(|h| {
+                h.dash_mode != HudDashMode::Off
+                    && h.pause_menu.is_none()
+                    && h.stage_results.is_none()
+                    && h.pacenote_editor.is_none()
+            });
+        self.rbrhud_overlay_renderer.render(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            target_view,
+            (width, height),
+            self.rbrhud_overlay_pack,
+            self.rbrhud_phase,
+            &self.rbrhud_telemetry,
+            self.rbrhud_dt_s,
+            rbrhud_overlay_visible,
+        );
+        self.rbrhud_dt_s = 0.0;
+
         if self.hud_state.is_some()
             || self.menu_state.is_some()
             || self.loading_state.is_some()
             || self.setup_state.is_some()
+            || self.screen_fade_alpha > 0.001
         {
             self.hud_renderer.render(
                 &self.device,
@@ -4738,6 +5393,7 @@ impl Renderer {
                 self.menu_state.as_ref(),
                 self.loading_state.as_ref(),
                 self.setup_state.as_ref(),
+                self.screen_fade_alpha,
             );
         } else {
             self.hud_renderer.clear_last_quad_count();
@@ -4870,6 +5526,9 @@ fn is_draw_light_switch_visible(
     night_dusk: f32,
     d: &GpuDraw,
 ) -> bool {
+    if d.hidden {
+        return false;
+    }
     if let Some(role) = d.lamp_role {
         match role {
             CarLampRole::LightGlassFrontLeft => {
@@ -4996,19 +5655,24 @@ fn build_scene_gpu_resources(
     default_normal_view: &wgpu::TextureView,
     default_black_view: &wgpu::TextureView,
     scene: &SceneData,
+    view_overrides: &mut BTreeMap<usize, wgpu::TextureView>,
 ) -> SceneGpuResources {
     // Upload all scene textures respecting per-texture linear vs sRGB color space (`RR-5`, `RR-8`);
     // reserve virtual indices for persistent default views so zero extra 1×1 fallback textures
-    // are created per scene load.
+    // are created per scene load. Live RSF 3D gauge RTs swap directly into their `tex_idx` slots.
     let mut tex_views: Vec<wgpu::TextureView> = Vec::with_capacity(scene.textures.len());
     for (idx, asset) in scene.textures.iter().enumerate() {
-        tex_views.push(upload_texture_with_space(
-            device,
-            queue,
-            asset,
-            supports_bc,
-            scene.is_texture_linear(idx),
-        ));
+        if let Some(override_view) = view_overrides.remove(&idx) {
+            tex_views.push(override_view);
+        } else {
+            tex_views.push(upload_texture_with_space(
+                device,
+                queue,
+                asset,
+                supports_bc,
+                scene.is_texture_linear(idx),
+            ));
+        }
     }
     let scene_tex_len = tex_views.len();
     let default_white_slot = scene_tex_len;
@@ -5141,11 +5805,12 @@ fn build_scene_gpu_resources(
     // then sort ONCE into 7 contiguous slices minimizing pipeline + bind-group switches!
     struct PendingDraw {
         bucket: u8,
+        orig_draw_idx: usize,
         anim_char_idx: Option<usize>,
         gpu: GpuDraw,
     }
     let mut pending_draws: Vec<PendingDraw> = Vec::with_capacity(scene.draws.len());
-    for d in &scene.draws {
+    for (orig_draw_idx, d) in scene.draws.iter().enumerate() {
         if d.index_count == 0 {
             continue;
         }
@@ -5227,8 +5892,13 @@ fn build_scene_gpu_resources(
             0.0
         };
         let bucket = draw_bucket_index(d.layer, d.alpha_cutout, d.car_plastic_opacity);
+        let hidden = d
+            .animated_char_idx
+            .and_then(|ci| scene.animated_characters.get(ci))
+            .is_some_and(|ch| ch.hidden);
         pending_draws.push(PendingDraw {
             bucket,
+            orig_draw_idx,
             anim_char_idx: d.animated_char_idx,
             gpu: GpuDraw {
                 layer: d.layer,
@@ -5253,6 +5923,7 @@ fn build_scene_gpu_resources(
                 car_view_scope: d.car_view_scope,
                 start_clock_lamp: d.start_clock_lamp,
                 source_prop_id: d.source_prop_id,
+                hidden,
             },
         });
     }
@@ -5279,11 +5950,15 @@ fn build_scene_gpu_resources(
     let b6 = b5.end..b5.end + bucket_counts[6];
 
     let mut char_draw_indices: Vec<Vec<usize>> = vec![Vec::new(); scene.animated_characters.len()];
+    let mut orig_draw_to_sorted: Vec<Option<usize>> = vec![None; scene.draws.len()];
     let mut gpu_draws: Vec<GpuDraw> = Vec::with_capacity(pending_draws.len());
     let mut has_3d_mirror_mesh = false;
     let mut has_interior_cockpit_draws = false;
     let mut has_player_car = false;
     for (draw_idx, p) in pending_draws.into_iter().enumerate() {
+        if p.orig_draw_idx < orig_draw_to_sorted.len() {
+            orig_draw_to_sorted[p.orig_draw_idx] = Some(draw_idx);
+        }
         if let Some(ci) = p.anim_char_idx
             && ci < char_draw_indices.len()
         {
@@ -5544,11 +6219,32 @@ fn build_scene_gpu_resources(
         inst_cutout_alpha_range: ib2,
         authored_prop_ids,
         char_draw_indices,
+        orig_draw_to_sorted,
         headlight_anchors,
         has_3d_mirror_mesh,
         has_interior_cockpit_draws,
         has_player_car,
     }
+}
+
+fn build_remapped_fence_sim(
+    chains: &[FenceClothChainDef],
+    orig_draw_to_sorted: &[Option<usize>],
+) -> FenceClothSim {
+    let remapped = chains
+        .iter()
+        .map(|ch| {
+            let mut c = ch.clone();
+            c.span_draw_idx = c
+                .span_draw_idx
+                .and_then(|orig| orig_draw_to_sorted.get(orig).copied().flatten());
+            c.post_draw_idx = c
+                .post_draw_idx
+                .and_then(|orig| orig_draw_to_sorted.get(orig).copied().flatten());
+            c
+        })
+        .collect();
+    FenceClothSim::new(remapped)
 }
 
 /// Builds a world-anchored, texel-snapped directional sunlight orthographic view-projection matrix

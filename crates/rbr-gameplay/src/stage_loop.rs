@@ -330,6 +330,22 @@ pub enum StageEvent {
     CallForHelpReset {
         penalty_s: f32,
     },
+    /// Deferred retail `0.5 s` behind-black-screen car reset during outside assistance
+    /// (`RBR!0x004e8df0` `car+0x15e4 = 0.5`).
+    OutsideAssistanceCarReset {
+        pos_phys: Vec3,
+        fwd_phys: Vec3,
+    },
+    /// Retail `CSigInitSpectatorFlipAnimation(flip_mode, is_end=0)` (`RBR!0x00575ce0` at `age = 1.0 s`):
+    /// spawns 3 regional spectators + switches to Mode-13 camera for `1.0..4.5 s`.
+    SpectatorFlipStart {
+        flip_mode: u8,
+        pos_phys: Vec3,
+        fwd_phys: Vec3,
+    },
+    /// Retail `CSigInitSpectatorFlipAnimation(flip_mode, is_end=1)` (`RBR!0x00575ce0` at `age = 4.5 s`):
+    /// hides car-flip spectators and restores saved camera mode.
+    SpectatorFlipEnd,
     SpareTyreChanged {
         tyres_changed: u8,
         penalty_s: f32,
@@ -447,6 +463,34 @@ pub struct StageSession {
     /// One-shot charge latch for `STAGE-B-S4-1` (`true` while idle or already charged; cleared to
     /// `false` when a new CFH/spectator recovery signal arms `outside_assistance_age_s = 0.0`).
     outside_assistance_charged: bool,
+    /// Retail `car+0x9e8` rollover timer (`RBR!0x004e5cb9`: integrates `dt` while `< 3` wheels
+    /// grounded, resets to `0.0` when `>= 3` wheels grounded).
+    pub rollover_timer_s: f32,
+    /// Active retail car-flip mode (`1` = rollover, `2` = roadside push right, `3` = push left;
+    /// `RBR!0x004e8e36..0x004e8e87`).
+    pub outside_assistance_flip_mode: Option<u8>,
+    /// Retail `CHUD::UpdateOutsideAssistance` screen black-fade alpha (`0.0..=1.0`, `RBR!0x00576710`).
+    pub outside_assistance_fade_alpha: f32,
+    /// `true` while retail car-flip spectators & Mode-13 camera are active (`1.0 <= age < 4.5 s`).
+    pub outside_assistance_flip_active: bool,
+    /// Remaining car control lockout seconds (`4.0 s` on CFH/spectator recovery `0x004e8df0`,
+    /// `30.0 s` on Champion-tier Rescue Helicopter `0x004e8fe7`).
+    pub control_lock_remaining_s: f32,
+    /// Elapsed Rescue Helicopter cinematic time in seconds (`0.0..24.0 s`, `RBR!0x0049c170`).
+    pub rescue_heli_elapsed_s: f32,
+    /// Rescue Helicopter fade-in/out black overlay alpha (`0.5 s` ramps, `RBR!0x0049c1c0`).
+    pub rescue_heli_fade_alpha: f32,
+    /// Deterministically seeded Rescue Helicopter spawn yaw in radians (`RBR!0x0049bc90`).
+    pub rescue_heli_yaw_rad: f32,
+    /// Observer Mode-8 driveline offset direction (`+1.0` or `-1.0`, `30 m` from car staying
+    /// `> 200 m` from stage ends per `RBR!0x0049bc90`).
+    pub rescue_heli_cam_dir: f32,
+    /// Cached driveline anchor position `(pos_phys, fwd_phys)` for active outside-assistance reset.
+    outside_assistance_reset_target: Option<(Vec3, Vec3)>,
+    outside_assistance_reset_dispatched: bool,
+    outside_assistance_flip_started: bool,
+    /// Last car local right axis in RH Z-up physics space (for `flip_mode 2/3` side test).
+    last_car_right_phys: Vec3,
     /// True during Championship rally runs so progressive false-start penalties `[10, 15, 30, 600]`
     /// and 4th false-start exclusion apply (`RBR!0x005d0810`, `0x0057954b`).
     pub is_championship_rally: bool,
@@ -650,6 +694,19 @@ impl StageSession {
             terminal_damage_timer_s: 0.0,
             outside_assistance_age_s: OUTSIDE_ASSISTANCE_INACTIVE_AGE_S,
             outside_assistance_charged: true,
+            rollover_timer_s: 0.0,
+            outside_assistance_flip_mode: None,
+            outside_assistance_fade_alpha: 0.0,
+            outside_assistance_flip_active: false,
+            control_lock_remaining_s: 0.0,
+            rescue_heli_elapsed_s: 0.0,
+            rescue_heli_fade_alpha: 0.0,
+            rescue_heli_yaw_rad: 0.0,
+            rescue_heli_cam_dir: 1.0,
+            outside_assistance_reset_target: None,
+            outside_assistance_reset_dispatched: true,
+            outside_assistance_flip_started: false,
+            last_car_right_phys: Vec3::X,
             is_championship_rally: false,
             rally_false_starts_prior: 0,
             stop_control_sphere: None,
@@ -701,6 +758,16 @@ impl StageSession {
         self.wrong_way_active = false;
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
+        self.rollover_timer_s = 0.0;
+        self.outside_assistance_flip_mode = None;
+        self.outside_assistance_fade_alpha = 0.0;
+        self.outside_assistance_flip_active = false;
+        self.control_lock_remaining_s = 0.0;
+        self.rescue_heli_elapsed_s = 0.0;
+        self.rescue_heli_fade_alpha = 0.0;
+        self.outside_assistance_reset_target = None;
+        self.outside_assistance_reset_dispatched = true;
+        self.outside_assistance_flip_started = false;
         self.offstage_retire_countdown_s = None;
         self.rescue_heli_retire_countdown_s = None;
         self.terminal_damage_timer_s = 0.0;
@@ -912,6 +979,10 @@ impl StageSession {
             terminal_damage_timer_s: self.terminal_damage_timer_s,
             outside_assistance_age_s: self.outside_assistance_age_s,
             outside_assistance_charged: self.outside_assistance_charged,
+            rollover_timer_s: self.rollover_timer_s,
+            outside_assistance_flip_mode: self.outside_assistance_flip_mode,
+            control_lock_remaining_s: self.control_lock_remaining_s,
+            rescue_heli_elapsed_s: self.rescue_heli_elapsed_s,
             stage_b_active_during_run: self.stage_b_active_during_run,
             pacenote_cursor: self.pacenotes.capture_cursor(),
         }
@@ -962,6 +1033,16 @@ impl StageSession {
         self.terminal_damage_timer_s = snap.terminal_damage_timer_s;
         self.outside_assistance_age_s = snap.outside_assistance_age_s;
         self.outside_assistance_charged = snap.outside_assistance_charged;
+        self.rollover_timer_s = snap.rollover_timer_s;
+        self.outside_assistance_flip_mode = snap.outside_assistance_flip_mode;
+        self.outside_assistance_fade_alpha = 0.0;
+        self.outside_assistance_flip_active = false;
+        self.control_lock_remaining_s = snap.control_lock_remaining_s;
+        self.rescue_heli_elapsed_s = snap.rescue_heli_elapsed_s;
+        self.rescue_heli_fade_alpha = 0.0;
+        self.outside_assistance_reset_target = None;
+        self.outside_assistance_reset_dispatched = true;
+        self.outside_assistance_flip_started = false;
         // Monotonic anti-laundering flags: never cleared by rewind or checkpoint recall!
         self.practice_tainted = true;
         self.practice_rewinds_used = self.practice_rewinds_used.saturating_add(1);
@@ -1162,10 +1243,24 @@ impl StageSession {
         self.outside_assistance_charged = false;
         self.resets_count += 1;
 
+        let flip_mode = compute_outside_assistance_flip_mode(
+            self.rollover_timer_s,
+            self.prev_car_pos_phys,
+            self.last_car_right_phys,
+            self.projection.nearest_point,
+        );
+        self.outside_assistance_flip_mode = Some(flip_mode);
+        self.outside_assistance_fade_alpha = 0.0;
+        self.outside_assistance_flip_active = false;
+        self.outside_assistance_flip_started = false;
+        self.control_lock_remaining_s = 4.0;
+
         let (pos, fwd) = self
             .driveline
             .sample_at_distance(self.projection.distance_m)
             .unwrap_or((self.projection.nearest_point, self.projection.forward_tangent));
+        self.outside_assistance_reset_target = Some((pos, fwd));
+        self.outside_assistance_reset_dispatched = false;
 
         self.projection = self
             .driveline
@@ -1237,10 +1332,24 @@ impl StageSession {
         self.outside_assistance_charged = false;
         self.resets_count += 1;
 
+        let flip_mode = compute_outside_assistance_flip_mode(
+            self.rollover_timer_s,
+            self.prev_car_pos_phys,
+            self.last_car_right_phys,
+            self.projection.nearest_point,
+        );
+        self.outside_assistance_flip_mode = Some(flip_mode);
+        self.outside_assistance_fade_alpha = 0.0;
+        self.outside_assistance_flip_active = false;
+        self.outside_assistance_flip_started = false;
+        self.control_lock_remaining_s = 4.0;
+
         let (pos, fwd) = self
             .driveline
             .sample_at_distance(self.projection.distance_m)
             .unwrap_or((self.projection.nearest_point, self.projection.forward_tangent));
+        self.outside_assistance_reset_target = Some((pos, fwd));
+        self.outside_assistance_reset_dispatched = false;
 
         self.projection = self
             .driveline
@@ -1561,6 +1670,19 @@ impl StageSession {
             if matches!(self.fidelity_mode, FidelityMode::StageBEnhanced) {
                 self.stage_b_active_during_run = true;
             }
+            // Track retail rollover timer (`car+0x9e8`, `RBR!0x004e5cb9`: accumulates while
+            // `< 3` wheels grounded, resets otherwise) and car right axis for `flip_mode 2/3`.
+            let grounded_count = vehicle.wheels.iter().filter(|w| w.grounded).count();
+            if grounded_count < 3 {
+                self.rollover_timer_s += dt;
+            } else {
+                self.rollover_timer_s = 0.0;
+            }
+            self.last_car_right_phys = vehicle.orientation_phys * Vec3::X;
+            if self.control_lock_remaining_s > 0.0 {
+                self.control_lock_remaining_s = (self.control_lock_remaining_s - dt).max(0.0);
+            }
+
             if was_running {
                 // Retail frame loop (`RBR!0x0048260d -> 0x00579df0 -> 0x00576710` BEFORE
                 // `0x00482619 -> 0x00573d90`): post outside-assistance penalty onto single-`f32`
@@ -1587,6 +1709,48 @@ impl StageSession {
                         let pen = self.assistance_rule.penalty_s();
                         self.penalties_s += pen;
                         self.hud_clock_s += pen;
+                    }
+
+                    // Retail `0.5 s` behind-black-screen car reset (`RBR!0x004e8df0`).
+                    if !self.outside_assistance_reset_dispatched
+                        && new_age >= 0.5
+                        && let Some((pos_phys, fwd_phys)) = self.outside_assistance_reset_target
+                    {
+                        self.outside_assistance_reset_dispatched = true;
+                        events.push(StageEvent::OutsideAssistanceCarReset { pos_phys, fwd_phys });
+                    }
+
+                    // Retail `CSigInitSpectatorFlipAnimation` (`0x00575ce0`): start at `1.0 s`,
+                    // end at `4.5 s`, plus 4.5 s fade envelope (`0x00576710`).
+                    if !self.outside_assistance_flip_started
+                        && (OUTSIDE_ASSISTANCE_CHARGE_DELAY_S..OUTSIDE_ASSISTANCE_WINDOW_S)
+                            .contains(&new_age)
+                        && let Some(mode) = self.outside_assistance_flip_mode
+                    {
+                        self.outside_assistance_flip_started = true;
+                        self.outside_assistance_flip_active = true;
+                        let (pos_phys, fwd_phys) = self
+                            .outside_assistance_reset_target
+                            .unwrap_or((self.projection.nearest_point, self.projection.forward_tangent));
+                        events.push(StageEvent::SpectatorFlipStart {
+                            flip_mode: mode,
+                            pos_phys,
+                            fwd_phys,
+                        });
+                    }
+                    if self.outside_assistance_flip_active && new_age >= OUTSIDE_ASSISTANCE_WINDOW_S
+                    {
+                        self.outside_assistance_flip_active = false;
+                        self.outside_assistance_flip_mode = None;
+                        events.push(StageEvent::SpectatorFlipEnd);
+                    }
+                    self.outside_assistance_fade_alpha = compute_outside_assistance_fade_alpha(new_age);
+                } else {
+                    self.outside_assistance_fade_alpha = 0.0;
+                    if self.outside_assistance_flip_active {
+                        self.outside_assistance_flip_active = false;
+                        self.outside_assistance_flip_mode = None;
+                        events.push(StageEvent::SpectatorFlipEnd);
                     }
                 }
                 self.race_time_s += dt;
@@ -1777,10 +1941,15 @@ impl StageSession {
                     }
                 } else if let Some(rem) = &mut self.rescue_heli_retire_countdown_s {
                     *rem -= dt;
-                    if *rem <= 0.0
-                        && let Some(ev) = self.retire_now(StageRetireReason::SpectatorIncident)
-                    {
-                        events.push(ev);
+                    let elapsed = (RESCUE_HELICOPTER_RETIRE_DELAY_S - *rem)
+                        .clamp(0.0, RESCUE_HELICOPTER_RETIRE_DELAY_S);
+                    self.rescue_heli_elapsed_s = elapsed;
+                    self.rescue_heli_fade_alpha = compute_rescue_heli_fade_alpha(elapsed);
+                    if *rem <= 0.0 {
+                        self.rescue_heli_fade_alpha = 0.0;
+                        if let Some(ev) = self.retire_now(StageRetireReason::SpectatorIncident) {
+                            events.push(ev);
+                        }
                     }
                 } else if let Some(rem) = &mut self.offstage_retire_countdown_s {
                     *rem -= dt;
@@ -1822,12 +1991,31 @@ impl StageSession {
     }
 
     /// Arms the Championship Champion-tier rescue helicopter retirement countdown (`24.0 s`,
-    /// `RBR!0x00579e29` -> `0x0049c170`). Returns `true` on initial arm.
+    /// `RBR!0x00579e29` -> `0x0049c170`), locking controls for `30.0 s` (`0x004e8fe7`) and seeding
+    /// deterministic chopper yaw + observer camera direction (`0x0049bc90`). Returns `true` on initial arm.
     pub fn arm_rescue_helicopter_retire(&mut self) -> bool {
         if matches!(self.phase, StagePhase::Running)
             && self.rescue_heli_retire_countdown_s.is_none()
         {
             self.rescue_heli_retire_countdown_s = Some(RESCUE_HELICOPTER_RETIRE_DELAY_S);
+            self.rescue_heli_elapsed_s = 0.0;
+            self.rescue_heli_fade_alpha = 1.0;
+            self.control_lock_remaining_s = 30.0;
+            // Deterministic yaw from stage index + driveline distance so replays reproduce identically.
+            let seed = (self.stage_index as u32).wrapping_mul(0x9e37_79b9)
+                ^ (self.projection.distance_m.to_bits().wrapping_mul(0x85eb_ca6b));
+            let u = ((seed ^ (seed >> 16)) & 0xFFFF) as f32 / 65535.0;
+            self.rescue_heli_yaw_rad = u * std::f32::consts::TAU;
+            // Retail `0x0049bc90`: keep observer camera 30 m from car while staying > 200 m from stage ends.
+            let dist = self.projection.distance_m;
+            let len = self.driveline.total_length_m();
+            self.rescue_heli_cam_dir = if dist < 200.0 {
+                -1.0
+            } else if len - dist < 200.0 || (seed & 1) == 0 {
+                1.0
+            } else {
+                -1.0
+            };
             self.banner = Some(StageBanner {
                 title: "RESCUE HELICOPTER".to_string(),
                 subtitle: "SPECTATOR INCIDENT — RETIRING...".to_string(),
@@ -1838,6 +2026,21 @@ impl StageSession {
         } else {
             false
         }
+    }
+
+    /// Returns `true` while the Champion-tier Rescue Helicopter retirement sequence is active.
+    #[must_use]
+    pub const fn is_rescue_helicopter_active(&self) -> bool {
+        self.rescue_heli_retire_countdown_s.is_some()
+    }
+
+    /// Returns combined retail black-screen fade overlay alpha (`0.0..=1.0`) across
+    /// outside-assistance car-flip and Rescue Helicopter cinematics.
+    #[must_use]
+    pub fn screen_fade_alpha(&self) -> f32 {
+        self.outside_assistance_fade_alpha
+            .max(self.rescue_heli_fade_alpha)
+            .clamp(0.0, 1.0)
     }
 
     /// Enters post-finish [`StagePhase::StopControl`] (`RBR!0x00573530`: stops clock immediately
@@ -1886,6 +2089,16 @@ impl StageSession {
         }
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
+        self.rollover_timer_s = 0.0;
+        self.outside_assistance_flip_mode = None;
+        self.outside_assistance_fade_alpha = 0.0;
+        self.outside_assistance_flip_active = false;
+        self.control_lock_remaining_s = 0.0;
+        self.rescue_heli_elapsed_s = 0.0;
+        self.rescue_heli_fade_alpha = 0.0;
+        self.outside_assistance_reset_target = None;
+        self.outside_assistance_reset_dispatched = true;
+        self.outside_assistance_flip_started = false;
         self.offstage_retire_countdown_s = None;
         self.rescue_heli_retire_countdown_s = None;
         self.terminal_damage_timer_s = 0.0;
@@ -2000,6 +2213,66 @@ fn parse_stage_index(stage_name: &str) -> i32 {
         .take_while(char::is_ascii_digit)
         .collect();
     digits.parse::<i32>().unwrap_or(0)
+}
+
+/// Computes retail car-flip mode (`1` = rollover, `2` = roadside push right, `3` = push left;
+/// `RBR!0x004e8e36..0x004e8e87`, `0x004e7910`).
+#[must_use]
+pub fn compute_outside_assistance_flip_mode(
+    rollover_timer_s: f32,
+    car_pos_phys: Vec3,
+    car_right_phys: Vec3,
+    driveline_pt_phys: Vec3,
+) -> u8 {
+    if rollover_timer_s.is_finite() && rollover_timer_s > 1.0 {
+        return 1;
+    }
+    let offset = car_pos_phys - driveline_pt_phys;
+    let dist = offset.length();
+    if dist.is_finite() && dist > 2.0 {
+        let dir = offset / dist;
+        if car_right_phys.normalize_or(Vec3::X).dot(dir) > 0.35 {
+            return 2;
+        }
+    }
+    3
+}
+
+/// Retail `CHUD::UpdateOutsideAssistance` 4.5 s fade envelope (`RBR!0x00576710`):
+/// `0..0.5`: ramp `0 -> 1`, `0.5..1.0`: `1`, `1.0..3.5`: `0`, `3.5..4.0`: ramp `0 -> 1`,
+/// `4.0..4.5`: `1`, `>= 4.5`: `0`.
+#[must_use]
+pub fn compute_outside_assistance_fade_alpha(age_s: f32) -> f32 {
+    if !age_s.is_finite() || age_s < 0.0 || age_s >= OUTSIDE_ASSISTANCE_WINDOW_S {
+        return 0.0;
+    }
+    if age_s < 0.5 {
+        (age_s * 2.0).clamp(0.0, 1.0)
+    } else if age_s < 1.0 {
+        1.0
+    } else if age_s < 3.5 {
+        0.0
+    } else if age_s < 4.0 {
+        ((age_s - 3.5) * 2.0).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Retail `CRescueHelicopter` fade envelope (`RBR!0x0049c1c0`):
+/// fades in from black over `0..0.5 s` (`1 -> 0`) and fades out to black over `23.5..24.0 s` (`0 -> 1`).
+#[must_use]
+pub fn compute_rescue_heli_fade_alpha(elapsed_s: f32) -> f32 {
+    if !elapsed_s.is_finite() || elapsed_s < 0.0 {
+        return 0.0;
+    }
+    if elapsed_s < 0.5 {
+        (1.0 - elapsed_s * 2.0).clamp(0.0, 1.0)
+    } else if elapsed_s > RESCUE_HELICOPTER_RETIRE_DELAY_S - 0.5 {
+        ((elapsed_s - (RESCUE_HELICOPTER_RETIRE_DELAY_S - 0.5)) * 2.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -2533,5 +2806,123 @@ mod tests {
             sess.wrong_way_active,
             "RG-14: wrong_way_active must activate immediately at 3.2 m/s opposite heading"
         );
+    }
+
+    #[test]
+    fn retail_car_flip_and_rescue_helicopter_timelines_fade_lock_and_events() {
+        let samples: Vec<DrivelineSample> = (0..120)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32) * 5.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: i as f32 * 5.0,
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 10.0,
+            split1_m: Some(200.0),
+            split2_m: Some(400.0),
+            finish_m: 580.0,
+            stop_control_m: Some(590.0),
+        };
+        let sched = PaceNoteScheduler::new(
+            Vec::new(),
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        );
+        let mut sess = StageSession::from_parts(
+            "test_living_world".to_string(),
+            41,
+            dl.clone(),
+            markers,
+            sched,
+            Vec3::new(0.0, -30.0, 0.0),
+            true,
+        );
+
+        // 1. Rollover flip_mode = 1 after >1.0 s with <3 wheels grounded, plus 4.5 s fade & events.
+        let mut v_air = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -30.0, 0.5),
+            ..VehicleState::default()
+        };
+        for w in &mut v_air.wheels {
+            w.grounded = false;
+        }
+        for _ in 0..150 {
+            let _ = sess.update(&v_air, &CarInputs::default(), 1.0 / 60.0);
+        }
+        assert!(sess.rollover_timer_s > 1.0 && sess.race_time_s > CALL_FOR_HELP_MIN_RACE_TIME_S);
+        sess.trigger_call_for_help_at_velocity(Vec3::ZERO)
+            .expect("CFH allowed");
+        assert_eq!(sess.outside_assistance_flip_mode, Some(1));
+        assert!((sess.control_lock_remaining_s - 4.0).abs() < 1e-4);
+
+        let mut saw_reset = false;
+        let mut saw_flip_start = false;
+        let mut saw_flip_end = false;
+        let mut max_fade_before_1s = 0.0f32;
+        let mut min_fade_mid = 1.0f32;
+        let mut max_fade_tail = 0.0f32;
+        for step in 0..300 {
+            let evs = sess.update(&v_air, &CarInputs::default(), 1.0 / 60.0);
+            let age = (step + 1) as f32 / 60.0;
+            if age < 1.0 {
+                max_fade_before_1s = max_fade_before_1s.max(sess.screen_fade_alpha());
+            } else if age > 1.2 && age < 3.3 {
+                min_fade_mid = min_fade_mid.min(sess.screen_fade_alpha());
+            } else if age > 4.05 && age < 4.45 {
+                max_fade_tail = max_fade_tail.max(sess.screen_fade_alpha());
+            }
+            for ev in evs {
+                match ev {
+                    StageEvent::OutsideAssistanceCarReset { .. } => saw_reset = true,
+                    StageEvent::SpectatorFlipStart { flip_mode: 1, .. } => saw_flip_start = true,
+                    StageEvent::SpectatorFlipEnd => saw_flip_end = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_reset && saw_flip_start && saw_flip_end);
+        assert!(max_fade_before_1s >= 0.99 && min_fade_mid <= 0.01 && max_fade_tail >= 0.99);
+        assert_eq!(sess.control_lock_remaining_s, 0.0);
+
+        // 2. Roadside push flip_mode 2 vs 3 by driveline side.
+        assert_eq!(
+            compute_outside_assistance_flip_mode(0.0, Vec3::new(4.0, 0.0, 0.0), Vec3::X, Vec3::ZERO),
+            2
+        );
+        assert_eq!(
+            compute_outside_assistance_flip_mode(0.0, Vec3::new(-4.0, 0.0, 0.0), Vec3::X, Vec3::ZERO),
+            3
+        );
+
+        // 3. Rescue Helicopter Champion tier: 24.0 s countdown, 30 s control lock, 0.5 s fades, retire.
+        sess.reset();
+        sess.assistance_rule = OutsideAssistanceRule::SeasonTier(3);
+        let outcome = sess
+            .handle_spectator_incident()
+            .expect("Champion spectator incident");
+        assert!(matches!(outcome, SpectatorIncidentOutcome::RescueHelicopterArmed { .. }));
+        assert!(sess.is_rescue_helicopter_active());
+        assert!((sess.control_lock_remaining_s - 30.0).abs() < 1e-4);
+        assert!(sess.screen_fade_alpha() >= 0.99);
+        let mut saw_mid_clear = false;
+        let mut saw_tail_fade = false;
+        for _ in 0..(24 * 60 + 5) {
+            let _ = sess.update(&v_air, &CarInputs::default(), 1.0 / 60.0);
+            if sess.rescue_heli_elapsed_s > 2.0 && sess.rescue_heli_elapsed_s < 20.0 {
+                saw_mid_clear |= sess.rescue_heli_fade_alpha < 0.01;
+            }
+            if sess.rescue_heli_elapsed_s > 23.8 && sess.rescue_heli_elapsed_s < 23.99 {
+                saw_tail_fade |= sess.rescue_heli_fade_alpha > 0.5;
+            }
+        }
+        assert!(saw_mid_clear && saw_tail_fade);
+        assert!(matches!(
+            sess.phase,
+            StagePhase::Finished(StageResult {
+                retired_reason: Some(StageRetireReason::SpectatorIncident),
+                ..
+            })
+        ));
     }
 }

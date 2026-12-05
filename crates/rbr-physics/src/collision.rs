@@ -21,7 +21,6 @@ use rbr_formats::btb::{BtbStage, is_btb_stage_dir};
 use rbr_formats::col::{
     Aabb, BrakeWall, BrakeWallSegment, BvhNodeKind, ColChunk, ColFile, ColTriangle, WaterVolume,
 };
-use rbr_formats::fnc::FncFile;
 use rbr_formats::mat::{MatFile, MaterialSet};
 use rbr_formats::trk::{ShapeBounds, TrkFile};
 use rbr_formats::xfile::{XMesh, parse_xforms};
@@ -545,9 +544,11 @@ impl StageCollision {
         let mut stage = Self::from_parts(col, material_set, surfaces);
         stage.set_wet_weather_active(weather.eq_ignore_ascii_case("wet"));
 
-        // Load sibling trackside `.trk` shape collision meshes (`RBR!0x0046e300`) and `.fnc`
-        // stage fences (`RBR!0x006038c0`) into the unified trackside prop BVH, solid damping
-        // volume list (`RBR!0x004f3950`), and breakable prop metadata map.
+        // Load sibling trackside `.trk` shape collision meshes (`RBR!0x0046e300`) into the unified
+        // trackside prop BVH, solid damping volume list (`RBR!0x004f3950`), and breakable prop
+        // metadata map. Retail `.fnc` rally tape/netting/barbed-wire (`NStickSystem`,
+        // `RBR!0x006009b0..0x00600c85`) uses non-blocking sensor `CDummyObject`s with zero contact
+        // manifolds / zero chassis impulse — handled visually by `rbr-render::fence_cloth`.
         let mut prop_tris = Vec::new();
         let mut damping_volumes = Vec::new();
         let mut breakable_props = HashMap::new();
@@ -564,20 +565,6 @@ impl StageCollision {
                 &stage.surfaces,
                 &mut prop_tris,
                 &mut damping_volumes,
-                &mut breakable_props,
-                &mut next_prop_id,
-                &mut instance_count,
-            );
-        }
-
-        let fnc_path = stage_base_path.with_extension("fnc");
-        if fnc_path.is_file()
-            && let Ok(raw) = fs::read(&fnc_path)
-            && let Ok(fnc) = FncFile::parse(&raw)
-        {
-            append_fnc_props(
-                &fnc,
-                &mut prop_tris,
                 &mut breakable_props,
                 &mut next_prop_id,
                 &mut instance_count,
@@ -4080,84 +4067,6 @@ fn append_trk_props(
                 ) {
                     out.push(prop_tri);
                 }
-            }
-        }
-    }
-}
-
-fn append_fnc_props(
-    fnc: &FncFile,
-    out: &mut Vec<PropColTri>,
-    breakable_props: &mut HashMap<u32, BreakablePropSpec>,
-    next_prop_id: &mut u32,
-    instance_count: &mut usize,
-) {
-    const FENCE_HEIGHT_M: f32 = 1.15;
-    for chain in &fnc.fences {
-        if chain.posts.len() < 2 {
-            continue;
-        }
-        for seg in chain.posts.windows(2) {
-            // `.fnc` post positions are stored in LH Y-up render space (`FUN_006038c0`);
-            // convert to RH Z-up physics space via `render_to_phys` (`(x, y, z) -> (x, z, y)`).
-            let p0 = render_to_phys(Vec3::from(seg[0].position));
-            let p1 = render_to_phys(Vec3::from(seg[1].position));
-            let span_vec = p1 - p0;
-            let span_sq = span_vec.length_squared();
-            if !(0.04..=225.0).contains(&span_sq) || (span_vec.x == 0.0 && span_vec.y == 0.0) {
-                continue;
-            }
-            let prop_id = *next_prop_id;
-            *next_prop_id = next_prop_id.saturating_add(1);
-            *instance_count += 1;
-
-            let kind = CollisionObjectKind::BreakableProp {
-                prop_id,
-                mass_kg: 35.0,
-                very_soft: false,
-            };
-            let span_len = span_sq.sqrt();
-            let dir_xy = Vec2::new(span_vec.x, span_vec.y);
-            let yaw = if dir_xy.length_squared() > 1e-6 {
-                dir_xy.y.atan2(dir_xy.x) - std::f32::consts::FRAC_PI_2
-            } else {
-                0.0
-            };
-            let center_phys = (p0 + p1) * 0.5 + Vec3::Z * (FENCE_HEIGHT_M * 0.5);
-            breakable_props.insert(
-                prop_id,
-                BreakablePropSpec {
-                    center_phys,
-                    rot_phys: Quat::from_rotation_z(yaw),
-                    half_extents: Vec3::new(0.06, (span_len * 0.5).max(0.10), FENCE_HEIGHT_M * 0.5),
-                    mass_kg: 35.0,
-                    color_rgb: [0.58, 0.42, 0.25],
-                    is_fence: true,
-                    lbs_object_id: None,
-                },
-            );
-            let p0_d = p0.as_dvec3();
-            let p1_d = p1.as_dvec3();
-            let fence_h = f64::from(FENCE_HEIGHT_M);
-            let id_cols = [DVec3::X, DVec3::Y, DVec3::Z];
-            let v0_bot = [vec![p0_d.x], vec![p0_d.y], vec![p0_d.z]];
-            let e_span_pos = exact_mat3_diff_exp(p1_d, p0_d, id_cols);
-            let e_up_pos = [vec![0.0], vec![0.0], vec![fence_h]];
-            let (top_z_hi, top_z_lo) = two_sum(p1_d.z, fence_h);
-            let v0_top = [vec![p1_d.x], vec![p1_d.y], vec![top_z_lo, top_z_hi]];
-            let e_span_neg = exact_mat3_diff_exp(p0_d, p1_d, id_cols);
-            let e_up_neg = [vec![0.0], vec![0.0], vec![-fence_h]];
-            // Wooden fence panel (`surface_id = 59` `Trunk_Small` / wood friction), split from
-            // opposite corners with exact anchor+edge expansions so all 4 corners agree identically.
-            if let Some(tri1) =
-                PropColTri::from_exact_expansions(v0_bot, e_span_pos, e_up_pos, 59, kind, prop_id)
-            {
-                out.push(tri1);
-            }
-            if let Some(tri2) =
-                PropColTri::from_exact_expansions(v0_top, e_span_neg, e_up_neg, 59, kind, prop_id)
-            {
-                out.push(tri2);
             }
         }
     }

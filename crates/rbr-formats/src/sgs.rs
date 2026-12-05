@@ -198,17 +198,14 @@ impl SgsCharacter {
         })
     }
 
-    /// Evaluates hierarchical bone world matrices (in `.sgs` raw units, typically millimeters)
-    /// using rest pose overridden by any matching tracks in `anim` at `time`.
-    ///
-    /// Provenance: locomotion_dll:0x10014c20, locomotion_dll:0x10014660
-    #[must_use]
-    pub fn evaluate_bone_world_matrices(
+    /// Evaluates hierarchical bone world matrices keyed by bone ID (in `.sgs` raw units)
+    /// using rest pose overridden by any matching tracks in `anim` at absolute clip `time`.
+    fn evaluate_bone_world_matrices_by_id(
         &self,
         anim: Option<&SgaAnimation>,
         time: f32,
         looping: bool,
-    ) -> BTreeMap<String, [[f32; 4]; 4]> {
+    ) -> BTreeMap<u32, [[f32; 4]; 4]> {
         let mut by_id: BTreeMap<u32, (&SgsHierarchyBone, [[f32; 4]; 4])> = BTreeMap::new();
         for b in &self.bones {
             let local = anim
@@ -221,7 +218,21 @@ impl SgsCharacter {
         for b in &self.bones {
             resolve_bone_world(b.bone_id, &by_id, &mut world_by_id);
         }
+        world_by_id
+    }
 
+    /// Evaluates hierarchical bone world matrices (in `.sgs` raw units, typically millimeters)
+    /// using rest pose overridden by any matching tracks in `anim` at `time`.
+    ///
+    /// Provenance: locomotion_dll:0x10014c20, locomotion_dll:0x10014660
+    #[must_use]
+    pub fn evaluate_bone_world_matrices(
+        &self,
+        anim: Option<&SgaAnimation>,
+        time: f32,
+        looping: bool,
+    ) -> BTreeMap<String, [[f32; 4]; 4]> {
+        let world_by_id = self.evaluate_bone_world_matrices_by_id(anim, time, looping);
         let mut out = BTreeMap::new();
         for b in &self.bones {
             if let Some(&w) = world_by_id.get(&b.bone_id) {
@@ -231,8 +242,68 @@ impl SgsCharacter {
         out
     }
 
-    /// Evaluates linear-blend skinning (`HedgeHog3D.dll!0x1007f4c0`) for all meshes at `time`,
-    /// scaling output vertices by `scale` (`0.001` converts `.sgs` millimeters to RBR meters).
+    /// Returns a named bone's evaluated world-space origin `(x, y, z)` scaled by `scale` at
+    /// absolute clip `time` (case-insensitive bone name lookup).
+    #[must_use]
+    pub fn bone_world_position(
+        &self,
+        anim: Option<&SgaAnimation>,
+        time: f32,
+        looping: bool,
+        scale: f32,
+        bone_name: &str,
+    ) -> Option<[f32; 3]> {
+        let target = bone_name.to_ascii_lowercase();
+        let worlds = self.evaluate_bone_world_matrices(anim, time, looping);
+        let m = worlds.get(&target)?;
+        Some([m[3][0] * scale, m[3][1] * scale, m[3][2] * scale])
+    }
+
+    /// Returns a named bone's evaluated world-space origin `(x, y, z)` scaled by `scale` at
+    /// clip-relative `elapsed_s` seconds from `anim.start_time`.
+    #[must_use]
+    pub fn bone_world_position_elapsed(
+        &self,
+        anim: Option<&SgaAnimation>,
+        elapsed_s: f32,
+        looping: bool,
+        scale: f32,
+        bone_name: &str,
+    ) -> Option<[f32; 3]> {
+        let time = anim.map_or(elapsed_s, |a| {
+            if elapsed_s.is_finite() {
+                a.start_time + elapsed_s
+            } else {
+                a.start_time
+            }
+        });
+        self.bone_world_position(anim, time, looping, scale, bone_name)
+    }
+
+    /// Evaluates linear-blend skinning (`HedgeHog3D.dll!0x1007f4c0`) and animated unskinned
+    /// hierarchy meshes (`subtype == 1`, e.g. `SGS/rescuechopper.sgs`) for all meshes at
+    /// clip-relative `elapsed_s` seconds from `anim.start_time`.
+    #[must_use]
+    pub fn evaluate_pose_elapsed(
+        &self,
+        anim: Option<&SgaAnimation>,
+        elapsed_s: f32,
+        looping: bool,
+        scale: f32,
+    ) -> Vec<SgsPosedMesh> {
+        let time = anim.map_or(elapsed_s, |a| {
+            if elapsed_s.is_finite() {
+                a.start_time + elapsed_s
+            } else {
+                a.start_time
+            }
+        });
+        self.evaluate_pose(anim, time, looping, scale)
+    }
+
+    /// Evaluates linear-blend skinning (`HedgeHog3D.dll!0x1007f4c0`) and animated unskinned
+    /// hierarchy meshes (`subtype == 1`) for all meshes at absolute clip `time`, scaling output
+    /// vertices by `scale` (`0.001` converts `.sgs` millimeters to RBR meters).
     ///
     /// Provenance: hedgehog3d_dll:0x10005890, hedgehog3d_dll:0x1007f4c0
     #[must_use]
@@ -243,7 +314,13 @@ impl SgsCharacter {
         looping: bool,
         scale: f32,
     ) -> Vec<SgsPosedMesh> {
-        let bone_worlds = self.evaluate_bone_world_matrices(anim, time, looping);
+        let world_by_id = self.evaluate_bone_world_matrices_by_id(anim, time, looping);
+        let mut bone_worlds = BTreeMap::new();
+        for b in &self.bones {
+            if let Some(&w) = world_by_id.get(&b.bone_id) {
+                bone_worlds.insert(b.name_lower.clone(), w);
+            }
+        }
         let mut posed = Vec::with_capacity(self.meshes.len());
 
         for (mesh_index, mesh) in self.meshes.iter().enumerate() {
@@ -297,8 +374,16 @@ impl SgsCharacter {
                     out_nrm.push(normalize3(acc_n));
                 }
             } else {
-                // Static (unskinned) mesh: transform by NodeTM * ObjectOffsetTM.
-                let m = mat4_mul(&mesh.node_matrix, &mesh.object_offset.to_col_major_mat4());
+                // Unskinned hierarchy mesh (`subtype == 1`, e.g. `SGS/rescuechopper.sgs`
+                // `default`, `rotor`, `Stretcher`, `Cable`, `rotor_b`): resolve animated bone
+                // world matrix by `node_id` (falling back to bone name, then static `node_matrix`),
+                // then multiply by `ObjectOffsetTM`.
+                let node_world = world_by_id
+                    .get(&mesh.node_id)
+                    .copied()
+                    .or_else(|| bone_worlds.get(&mesh.name.to_ascii_lowercase()).copied())
+                    .unwrap_or(mesh.node_matrix);
+                let m = mat4_mul(&node_world, &mesh.object_offset.to_col_major_mat4());
                 for (vi, &p) in mesh.positions.iter().enumerate() {
                     let n = mesh.normals.get(vi).copied().unwrap_or([0.0, 1.0, 0.0]);
                     let tp = transform_point(&m, p);
@@ -829,5 +914,76 @@ mod tests {
                 "expected marshal limbs to move >0.15 m between t=0s and t=4s, got {max_delta:.4} m"
             );
         }
+    }
+
+    #[test]
+    fn rescuechopper_unskinned_hierarchy_animates_and_takeoff_elapsed_starts_at_negative_8s() {
+        let sgs_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/SGS/rescuechopper.sgs");
+        let fly_in_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/SGA/rescuechopper_fly_in.sga");
+        let takeoff_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/SGA/rescuechopper_takeoff.sga");
+        if !sgs_path.exists() || !fly_in_path.exists() || !takeoff_path.exists() {
+            return;
+        }
+        let chopper = SgsCharacter::parse(&std::fs::read(sgs_path).unwrap()).unwrap();
+        let fly_in = SgaAnimation::parse(&std::fs::read(fly_in_path).unwrap()).unwrap();
+        let takeoff = SgaAnimation::parse(&std::fs::read(takeoff_path).unwrap()).unwrap();
+        assert_eq!(chopper.meshes.len(), 5);
+        assert!(chopper.meshes.iter().all(|m| m.skin.is_none()));
+
+        // 1. Unskinned `subtype == 1` meshes (`default`, `rotor`, `Stretcher`, ...) must move
+        //    hundreds of meters during `rescuechopper_fly_in.sga` (0 s -> 10 s).
+        let p0 = chopper.evaluate_pose_elapsed(Some(&fly_in), 0.0, false, 1.0);
+        let p10 = chopper.evaluate_pose_elapsed(Some(&fly_in), 10.0, false, 1.0);
+        let default_disp = ((p10[0].positions[0][0] - p0[0].positions[0][0]).powi(2)
+            + (p10[0].positions[0][1] - p0[0].positions[0][1]).powi(2)
+            + (p10[0].positions[0][2] - p0[0].positions[0][2]).powi(2))
+        .sqrt();
+        assert!(
+            default_disp > 100.0,
+            "rescuechopper unskinned body must move >100 m from t=0 to t=10 s, got {default_disp:.2} m"
+        );
+        let root_start = chopper
+            .bone_world_position_elapsed(Some(&fly_in), 0.0, false, 1.0, "default")
+            .expect("default bone");
+        assert!(
+            root_start[2] < -300.0,
+            "fly_in starts ~357 m out in -Z, got {root_start:?}"
+        );
+
+        // 2. `rescuechopper_takeoff.sga` has `start_time = -8.0`: elapsed `0.0` samples `t = -8.0`
+        //    (local Stretcher track `y ≈ -1.61 m`) and elapsed `8.0` samples `t = 0.0` (`y ≈ -6.49 m`),
+        //    lowering the composed world `Stretcher` bone by ~4.9 m!
+        assert!(
+            (takeoff.start_time - (-8.0)).abs() < 1e-3,
+            "expected rescuechopper_takeoff start_time=-8.0, got {}",
+            takeoff.start_time
+        );
+        let local_start = takeoff
+            .sample_bone_matrix_elapsed("Stretcher", 0.0, false)
+            .expect("local Stretcher at elapsed=0");
+        let local_low = takeoff
+            .sample_bone_matrix_elapsed("Stretcher", 8.0, false)
+            .expect("local Stretcher at elapsed=8");
+        assert!(
+            local_start[3][1] > -2.0 && local_low[3][1] < -6.0,
+            "local Stretcher track must lower from ~-1.61 m (got {:.2}) to ~-6.49 m (got {:.2})",
+            local_start[3][1],
+            local_low[3][1]
+        );
+        let st_start = chopper
+            .bone_world_position_elapsed(Some(&takeoff), 0.0, false, 1.0, "Stretcher")
+            .expect("Stretcher world at elapsed=0");
+        let st_low = chopper
+            .bone_world_position_elapsed(Some(&takeoff), 8.0, false, 1.0, "Stretcher")
+            .expect("Stretcher world at elapsed=8");
+        assert!(
+            st_start[1] - st_low[1] > 4.5,
+            "world Stretcher must descend >4.5 m between elapsed=0 ({:.2}) and elapsed=8 ({:.2})",
+            st_start[1],
+            st_low[1]
+        );
     }
 }

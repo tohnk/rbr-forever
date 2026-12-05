@@ -22,10 +22,18 @@ pub struct ScriptCharacterSpec {
     pub sgs_candidates: Vec<String>,
     /// Idle / pre-trigger `.sga` animation clip path (e.g. `"SGA/anim_left_idle.sga"`).
     pub idle_sga: Option<String>,
-    /// Triggered / active / walk / startle `.sga` animation clip path.
+    /// Primary triggered / active / walk / fly-in `.sga` animation clip path.
     pub action_sga: Option<String>,
+    /// Secondary action `.sga` clips in declaration order (e.g. `animate_b` in
+    /// `load_birdstrike.lua` or `stretcher` in `load_rescuechopper.lua`).
+    pub extra_action_sgas: Vec<String>,
     /// Post-trigger / end idle `.sga` animation clip path.
     pub end_sga: Option<String>,
+    /// Spawn probability denominator parsed from `local LoadOrNot = LuaRandom(1, N)`
+    /// (`200` = 0.5% in global `load_birdstrike.lua`, `1` = 100% in `montblanc/load_birdstrike.lua`).
+    pub spawn_prob_denom: u32,
+    /// `true` when the script invokes `app:LoadCharacterNoCull(...)` (e.g. `load_rescuechopper.lua`).
+    pub no_cull: bool,
 }
 
 /// In-memory index of `Scripts.rbz` (plus loose `Scripts/` overrides) supporting RBR's exact
@@ -209,7 +217,10 @@ pub fn parse_character_lua(script_name: &str, source: &str) -> Option<ScriptChar
     let mut sgs_candidates = Vec::new();
     let mut idle_sga: Option<String> = None;
     let mut action_sga: Option<String> = None;
+    let mut extra_action_sgas: Vec<String> = Vec::new();
     let mut end_sga: Option<String> = None;
+    let mut spawn_prob_denom: u32 = 1;
+    let mut no_cull = false;
 
     for raw_line in source.lines() {
         let line = match raw_line.find("--") {
@@ -219,6 +230,22 @@ pub fn parse_character_lua(script_name: &str, source: &str) -> Option<ScriptChar
         .trim();
         if line.is_empty() {
             continue;
+        }
+        if line.contains("LoadOrNot")
+            && let Some(idx) = line.find("LuaRandom")
+        {
+            let rest = &line[idx + "LuaRandom".len()..];
+            if let Some(open) = rest.find('(')
+                && let Some(close) = rest[open + 1..].find(')')
+            {
+                let args: Vec<&str> = rest[open + 1..open + 1 + close].split(',').collect();
+                if args.len() == 2
+                    && let Ok(n) = args[1].trim().parse::<u32>()
+                    && n >= 1
+                {
+                    spawn_prob_denom = n;
+                }
+            }
         }
         if let Some(rest) = line.strip_prefix("scale") {
             let rest = rest.trim_start();
@@ -230,6 +257,9 @@ pub fn parse_character_lua(script_name: &str, source: &str) -> Option<ScriptChar
             }
         }
         if line.contains("LoadCharacter") {
+            if line.contains("LoadCharacterNoCull") {
+                no_cull = true;
+            }
             let quoted = extract_quoted_strings(line);
             if let Some(sgs) = quoted.iter().find(|q| q.to_ascii_lowercase().ends_with(".sgs")) {
                 let norm = normalize_rel_asset_path(sgs);
@@ -262,8 +292,10 @@ pub fn parse_character_lua(script_name: &str, source: &str) -> Option<ScriptChar
                     }
                 } else if action_sga.is_none() {
                     action_sga = Some(norm);
-                } else if idle_sga.is_none() {
-                    idle_sga = Some(norm);
+                } else if action_sga.as_deref() != Some(norm.as_str())
+                    && !extra_action_sgas.contains(&norm)
+                {
+                    extra_action_sgas.push(norm);
                 }
             }
         }
@@ -282,7 +314,10 @@ pub fn parse_character_lua(script_name: &str, source: &str) -> Option<ScriptChar
         sgs_candidates,
         idle_sga,
         action_sga,
+        extra_action_sgas,
         end_sga,
+        spawn_prob_denom,
+        no_cull,
     })
 }
 
@@ -363,5 +398,33 @@ mod tests {
             .resolve_character_script("pirelli", "load_bird.lua")
             .expect("global fallback bird");
         assert!(bird.sgs_candidates.iter().any(|s| s.to_ascii_lowercase().contains("bird_03")));
+
+        // Bird strike global (1/200) vs France/montblanc (1/1) and 2-leg animation clips.
+        let bs_global = idx
+            .resolve_character_script("pirelli", "load_birdstrike.lua")
+            .expect("global load_birdstrike.lua");
+        assert_eq!(bs_global.spawn_prob_denom, 200);
+        assert!(bs_global.idle_sga.as_deref().unwrap_or("").to_ascii_lowercase().contains("anim_bird_03"));
+        assert!(bs_global.action_sga.as_deref().unwrap_or("").to_ascii_lowercase().contains("anim_bird_strike1a"));
+        assert!(
+            bs_global.extra_action_sgas.iter().any(|s| s.to_ascii_lowercase().contains("anim_bird_strike1b")),
+            "expected animate_b clip in extra_action_sgas: {:?}",
+            bs_global.extra_action_sgas
+        );
+
+        let bs_fr = idx
+            .resolve_character_script("montblanc", "load_birdstrike.lua")
+            .expect("montblanc load_birdstrike.lua");
+        assert_eq!(bs_fr.spawn_prob_denom, 1);
+
+        // Rescue chopper: LoadCharacterNoCull, scale 1.0, flyin + stretcher + idle.
+        let heli = idx
+            .resolve_character_script("pirelli", "load_rescuechopper.lua")
+            .expect("load_rescuechopper.lua");
+        assert!(heli.no_cull);
+        assert!((heli.lua_scale - 1.0).abs() < 1e-6);
+        assert!(heli.action_sga.as_deref().unwrap_or("").to_ascii_lowercase().contains("rescuechopper_fly_in"));
+        assert!(heli.extra_action_sgas.iter().any(|s| s.to_ascii_lowercase().contains("rescuechopper_takeoff")));
+        assert!(heli.idle_sga.as_deref().unwrap_or("").to_ascii_lowercase().contains("rescuechopper.sga"));
     }
 }

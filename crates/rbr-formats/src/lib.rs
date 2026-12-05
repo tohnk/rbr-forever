@@ -28,6 +28,7 @@ pub mod lsp;
 pub mod mat;
 pub mod pacenote;
 pub mod profile;
+pub mod rbrhud;
 pub mod reader;
 pub mod replay;
 pub mod scripts;

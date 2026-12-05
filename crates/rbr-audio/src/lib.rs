@@ -1008,6 +1008,8 @@ struct SoundEffectBank {
     impacts_wood: Vec<Arc<AudioClip>>,
     impacts_panel: Vec<Arc<AudioClip>>,
     impacts_soft: Vec<Arc<AudioClip>>,
+    /// `[IMPACT::VARIOUS]` (`Audio/Impact/Glass/birdhit.wav`, `RBR!0x004b2460` / `0x005f7670`).
+    impacts_birdstrike: Vec<Arc<AudioClip>>,
     /// Localized `Audio/Speech/Broken/<Loc>/*.ogg` (`DamageSpeechKind::ALL` order).
     damage_speech: [Option<Arc<AudioClip>>; 8],
     /// Localized `Audio/RallyIncident/<Loc>/snd_chopper.wav`.
@@ -1630,6 +1632,29 @@ impl AudioEngine {
         };
         let pitch = 0.88 + ((idx % 5) as f32) * 0.06;
         self.play_exterior_one_shot_panned_bus(clip, gain, pitch, pan, dist_bus);
+    }
+
+    /// Triggers a retail birdstrike windscreen impact sound (`Audio/Impact/Glass/birdhit.wav`,
+    /// `[IMPACT::VARIOUS]`, `RBR!0x005f7670` -> `0x004b2460`).
+    ///
+    /// Retail `0x005f7670` gates `CSigBirdstrike` strictly to `damage_level >= 2` (Reduced or
+    /// Realistic; silent when Damage is Off/Safe), and plays at `pitch = 1.0` (`minDist = 3 m`,
+    /// `maxDist = 5 m`).
+    pub fn trigger_birdstrike(&mut self, damage_level: u8) -> bool {
+        if self.muted || damage_level < 2 || self.sfx.impacts_birdstrike.is_empty() {
+            return false;
+        }
+        let idx = self.next_idx(self.sfx.impacts_birdstrike.len());
+        let clip = Arc::clone(&self.sfx.impacts_birdstrike[idx]);
+        let gain = (0.78 * self.audio_ini.amp.impacts).clamp(0.0, 1.0);
+        self.play_one_shot_panned(clip, gain, 1.0, 0.0);
+        true
+    }
+
+    /// Returns true if at least one `[IMPACT::VARIOUS]` birdstrike clip (`birdhit.wav`) is loaded.
+    #[must_use]
+    pub fn has_birdstrike_clip(&self) -> bool {
+        !self.sfx.impacts_birdstrike.is_empty()
     }
 
     /// Triggers a water-crossing splash transient when entering a `.col` water ford.
@@ -2284,6 +2309,9 @@ impl AudioEngine {
                 StageEvent::SuspensionHit { intensity } => {
                     self.trigger_suspension_hit(*intensity);
                 }
+                StageEvent::OutsideAssistanceCarReset { .. }
+                | StageEvent::SpectatorFlipStart { .. }
+                | StageEvent::SpectatorFlipEnd => {}
             }
         }
     }
@@ -3084,6 +3112,19 @@ fn load_sound_effect_bank(
         impacts_soft = load_dir_wavs(&game_root.join("Audio/Impact/Bush"), 6);
     }
 
+    // Retail `[IMPACT::VARIOUS]` (`Audio/Impact/Glass/birdhit.wav`, `RBR!0x004b2460`).
+    let mut impacts_birdstrike: Vec<Arc<AudioClip>> = impact_ini
+        .various
+        .iter()
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if impacts_birdstrike.is_empty()
+        && let Some(c) = load_clip_opt(&game_root.join("Audio/Impact/Glass/birdhit.wav"))
+            .or_else(|| load_dat_clip(dat, "impact/glass/birdhit.wav"))
+    {
+        impacts_birdstrike.push(c);
+    }
+
     // Localized damage speech (`Audio/Speech/Broken/<Loc>/*`) & spectator chopper (`snd_chopper.wav`).
     let (damage_speech, incident_chopper) =
         load_localized_speech_clips(game_root, dat, speech_locale);
@@ -3167,6 +3208,7 @@ fn load_sound_effect_bank(
         impacts_wood,
         impacts_panel,
         impacts_soft,
+        impacts_birdstrike,
         damage_speech,
         incident_chopper,
         incident_sendheli,
@@ -3911,6 +3953,20 @@ mod tests {
                 3,
                 "Non-replay interior mode must enqueue DamageSpeech, IncidentSpeech, and ImpactReaction"
             );
+
+            // 5. Birdstrike audio (`[IMPACT::VARIOUS]` -> `birdhit.wav`) loads from shipped assets
+            //    and enforces retail `damage_level >= 2` gate (`RBR!0x005f7670`).
+            assert!(
+                ae.has_birdstrike_clip(),
+                "shipped audio.dat/Audio/Impact/Glass/birdhit.wav must load into impacts_birdstrike"
+            );
+            let before = ae.pending_command_count();
+            assert!(!ae.trigger_birdstrike(0), "Damage Off must suppress birdhit.wav");
+            assert!(!ae.trigger_birdstrike(1), "Damage Safe must suppress birdhit.wav");
+            assert_eq!(ae.pending_command_count(), before);
+            assert!(ae.trigger_birdstrike(2), "Reduced damage must fire birdhit.wav");
+            assert!(ae.trigger_birdstrike(3), "Realistic damage must fire birdhit.wav");
+            assert_eq!(ae.pending_command_count(), before + 2);
         }
     }
 }

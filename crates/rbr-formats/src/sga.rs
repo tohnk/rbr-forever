@@ -484,6 +484,24 @@ impl SgaAnimation {
         track.sample_matrix(t)
     }
 
+    /// Samples a bone's local 4×4 matrix at clip-relative `elapsed_s` seconds from `start_time`
+    /// (`time = self.start_time + elapsed_s`), handling clips with non-zero or negative
+    /// `start_time` such as `SGA/rescuechopper_takeoff.sga` (`start_time = -8.0`).
+    #[must_use]
+    pub fn sample_bone_matrix_elapsed(
+        &self,
+        bone_name: &str,
+        elapsed_s: f32,
+        looping: bool,
+    ) -> Option<[[f32; 4]; 4]> {
+        let time = if elapsed_s.is_finite() {
+            self.start_time + elapsed_s
+        } else {
+            self.start_time
+        };
+        self.sample_bone_matrix(bone_name, time, looping)
+    }
+
     /// Returns the number of `PrsSampled` matrix tracks in this clip.
     #[must_use]
     pub fn prs_track_count(&self) -> usize {

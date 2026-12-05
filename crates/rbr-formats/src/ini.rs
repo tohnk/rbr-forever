@@ -302,6 +302,29 @@ impl IniDoc {
     pub fn section_count(&self) -> usize {
         self.sections.len()
     }
+
+    /// Returns a new [`IniDoc`] with every `(section, key)` pair from `overlay` merged on top
+    /// of `self` (case-insensitive section and key match, preserving untouched base sections
+    /// and keys — matching `RBRHUD.dll!0x102cbcc0` non-destructively in memory).
+    #[must_use]
+    pub fn merge_overlay(&self, overlay: &Self) -> Self {
+        let mut merged = self.clone();
+        for (sec_key, ov_sec) in &overlay.sections {
+            let target = merged
+                .sections
+                .entry(sec_key.clone())
+                .or_insert_with(|| IniSection {
+                    name: ov_sec.name.clone(),
+                    entries: BTreeMap::new(),
+                });
+            for (k_low, (k_orig, val)) in &ov_sec.entries {
+                target
+                    .entries
+                    .insert(k_low.clone(), (k_orig.clone(), val.clone()));
+            }
+        }
+        merged
+    }
 }
 
 /// Typed entry from `Cars/Cars.ini` (`[Car00]`..`[Car07]`).
@@ -3300,5 +3323,19 @@ EnableEQOnCars=true
             lsec.get_unescaped("Escaped").as_deref(),
             Some("He said \"hi\" ; kept")
         );
+
+        // `IniDoc::merge_overlay`: overrides matched `(section, key)` case-insensitively while
+        // preserving untouched base sections and keys.
+        let base = IniDoc::parse_str(
+            "[i_body]\nFaceBlock0_Shader = CarRim\nFaceBlock1_Shader = CarPaint1\n[Keep]\nA = 1\n",
+        );
+        let ov = IniDoc::parse_str("[I_BODY]\nfaceblock0_shader = CarTextureNoDirt\n[New]\nB = 2\n");
+        let merged = base.merge_overlay(&ov);
+        assert_eq!(merged.get("i_body", "FaceBlock0_Shader"), Some("CarTextureNoDirt"));
+        assert_eq!(merged.get("i_body", "FaceBlock1_Shader"), Some("CarPaint1"));
+        assert_eq!(merged.get("Keep", "A"), Some("1"));
+        assert_eq!(merged.get("New", "B"), Some("2"));
+        // Base remains untouched.
+        assert_eq!(base.get("i_body", "FaceBlock0_Shader"), Some("CarRim"));
     }
 }

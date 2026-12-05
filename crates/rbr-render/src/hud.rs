@@ -1224,6 +1224,8 @@ pub struct HudCustomization {
     pub show_status_bar: bool,
     pub show_virtual_mirror: bool,
     pub hud_scale: f32,
+    /// Optional RSF `Plugins/RBRHUD/Overlays/` preset pack (`Off` by default for Stage A zero-delta).
+    pub rbrhud_overlay_pack: crate::rbrhud::RbrHudOverlayPack,
 }
 
 impl Default for HudCustomization {
@@ -1236,6 +1238,7 @@ impl Default for HudCustomization {
             show_status_bar: true,
             show_virtual_mirror: true,
             hud_scale: 1.0,
+            rbrhud_overlay_pack: crate::rbrhud::RbrHudOverlayPack::Off,
         }
     }
 }
@@ -1314,6 +1317,9 @@ impl HudCustomization {
         if let Some(v) = sec.get_f32("hud_scale") {
             cfg.hud_scale = sanitize_hud_scale(v);
         }
+        if let Some(v) = sec.get("rbrhud_overlay_pack") {
+            cfg.rbrhud_overlay_pack = crate::rbrhud::RbrHudOverlayPack::from_ini_token(v);
+        }
         cfg
     }
 
@@ -1321,7 +1327,7 @@ impl HudCustomization {
     #[must_use]
     pub fn format_ini_section(&self) -> String {
         format!(
-            "[HUD]\nshow_timer = {}\nshow_pacenotes = {}\nshow_dash = {}\nshow_telemetry_graph = {}\nshow_status_bar = {}\nshow_virtual_mirror = {}\nhud_scale = {:.2}\n",
+            "[HUD]\nshow_timer = {}\nshow_pacenotes = {}\nshow_dash = {}\nshow_telemetry_graph = {}\nshow_status_bar = {}\nshow_virtual_mirror = {}\nhud_scale = {:.2}\nrbrhud_overlay_pack = {}\n",
             u8::from(self.show_timer),
             u8::from(self.show_pacenotes),
             u8::from(self.show_dash),
@@ -1329,6 +1335,7 @@ impl HudCustomization {
             u8::from(self.show_status_bar),
             u8::from(self.show_virtual_mirror),
             self.sanitized_scale(),
+            self.rbrhud_overlay_pack.ini_token(),
         )
     }
 }
@@ -2056,6 +2063,7 @@ impl HudRenderer {
         menu: Option<&MenuOverlayState>,
         loading: Option<&LoadingOverlayState>,
         setup: Option<&SetupOverlayState>,
+        screen_fade_alpha: f32,
     ) {
         self.vertices.clear();
         self.indices.clear();
@@ -2072,6 +2080,17 @@ impl HudRenderer {
             verts: &mut self.vertices,
             inds: &mut self.indices,
         };
+
+        // Retail full-screen black fade overlay (`CHUD::UpdateOutsideAssistance` `0x00576710` &
+        // `CRescueHelicopter` `0x0049c1c0`): fades 3D scene behind pause/menu/loading overlays.
+        let fade_a = if screen_fade_alpha.is_finite() {
+            screen_fade_alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if fade_a > 0.001 && loading.is_none() && setup.is_none() && menu.is_none() {
+            b.rect(0.0, 0.0, sw, sh, [0.0, 0.0, 0.0, fade_a]);
+        }
 
         // Overlay draw priority: loading > setup > menu > hud.
         if let Some(loading) = loading {
@@ -2100,7 +2119,11 @@ impl HudRenderer {
                 let mirror_rect = crate::mirror::virtual_mirror_rect(sw, sh, cfg.hud_scale);
                 let mirror_bot = mirror_rect[1] + mirror_rect[3];
 
-                let timer_drawn = hud.dash_mode != HudDashMode::Off && cfg.show_timer;
+                let rbrhud_active = cfg.rbrhud_overlay_pack
+                    != crate::rbrhud::RbrHudOverlayPack::Off
+                    && hud.dash_mode != HudDashMode::Off;
+                let timer_drawn =
+                    !rbrhud_active && hud.dash_mode != HudDashMode::Off && cfg.show_timer;
                 let pn_drawn = cfg.show_pacenotes && hud.pacenote.is_some();
                 let telem_drawn = cfg.show_telemetry_graph
                     && hud.stage_results.is_none()
@@ -2130,7 +2153,7 @@ impl HudRenderer {
                 {
                     draw_telemetry_graph_panel(&mut b, telem, rect, top_s);
                 }
-                let effective_dash = if cfg.show_dash {
+                let effective_dash = if cfg.show_dash && !rbrhud_active {
                     hud.dash_mode
                 } else {
                     HudDashMode::Off
@@ -2169,7 +2192,8 @@ impl HudRenderer {
                 } else {
                     20.0 * base_s
                 };
-                let countdown_drawn = if self.countdown_available
+                let countdown_drawn = if !rbrhud_active
+                    && self.countdown_available
                     && hud.pause_menu.is_none()
                     && hud.stage_results.is_none()
                     && hud.replay_theater.is_none()

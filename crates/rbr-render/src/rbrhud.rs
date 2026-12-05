@@ -1,0 +1,2946 @@
+//! Shared RSF `Plugins/RBRHUD/` runtime evaluator, 3D cockpit offscreen RT gauge renderer,
+//! and 2D screen-space overlay renderer.
+//!
+//! Provenance: `RBRHUD.dll!0x1030bcb0..0x104009de`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use bytemuck::{Pod, Zeroable};
+use rbr_formats::dds::DdsImage;
+use rbr_formats::rbrhud::{
+    RbrHudAtlas, RbrHudConfig, RbrHudDamageCalcMode, RbrHudDrawable, RbrHudDrawableKind,
+    RbrHudEffect, RbrHudEffectFlags, RbrHudElement, RbrHudExpandDir, RbrHudGaugeConfig,
+    RbrHudJustification, RbrHudNumberFormat, RbrHudOverlayPreset, RbrHudPredicate, RbrHudRect,
+    RbrHudTransition, TextureMigrationTable, compute_safe_box_16_9,
+    overlay_element_origin_and_scale, rbrhud_root, resolve_path_ci,
+};
+
+use crate::scene::SceneData;
+
+/// Active 2D overlay pack preset selectable via `F4` or Controls menu (`Off` by default
+/// for 100% Stage A zero-delta behavior).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RbrHudOverlayPack {
+    /// Disabled (`0 MB` VRAM allocated; built-in retail HUD renders normally).
+    #[default]
+    Off,
+    /// Shipped `default_{pre,in,post}_{race,replay}.ini` phase presets.
+    Default,
+    /// Shipped `hotlap_{pre,in,post}_race.ini` (plus `default_*_replay.ini` in replay).
+    Hotlap,
+    /// Shipped `RallyClean.ini`.
+    RallyClean,
+    /// Shipped `RallyCleanEssentials.ini`.
+    RallyCleanEssentials,
+    /// Shipped `RoadbookRecce.ini`.
+    RoadbookRecce,
+}
+
+impl RbrHudOverlayPack {
+    /// Cycles to the next overlay pack (`F4` hotkey).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Default,
+            Self::Default => Self::Hotlap,
+            Self::Hotlap => Self::RallyClean,
+            Self::RallyClean => Self::RallyCleanEssentials,
+            Self::RallyCleanEssentials => Self::RoadbookRecce,
+            Self::RoadbookRecce => Self::Off,
+        }
+    }
+
+    /// Cycles to the previous overlay pack.
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Off => Self::RoadbookRecce,
+            Self::Default => Self::Off,
+            Self::Hotlap => Self::Default,
+            Self::RallyClean => Self::Hotlap,
+            Self::RallyCleanEssentials => Self::RallyClean,
+            Self::RoadbookRecce => Self::RallyCleanEssentials,
+        }
+    }
+
+    /// Short uppercase UI label for menu / toast display.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Default => "RBRHUD DEFAULT",
+            Self::Hotlap => "RBRHUD HOTLAP",
+            Self::RallyClean => "RALLY CLEAN",
+            Self::RallyCleanEssentials => "RALLY CLEAN ESS.",
+            Self::RoadbookRecce => "ROADBOOK RECCE",
+        }
+    }
+
+    /// Stable INI token persisted in `controls.ini` `[HUD]`.
+    #[must_use]
+    pub const fn ini_token(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Default => "Default",
+            Self::Hotlap => "Hotlap",
+            Self::RallyClean => "RallyClean",
+            Self::RallyCleanEssentials => "RallyCleanEssentials",
+            Self::RoadbookRecce => "RoadbookRecce",
+        }
+    }
+
+    /// Parses a persisted INI token back into an overlay pack.
+    #[must_use]
+    pub fn from_ini_token(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "default" => Self::Default,
+            "hotlap" => Self::Hotlap,
+            "rallyclean" | "rally_clean" => Self::RallyClean,
+            "rallycleanessentials" | "rally_clean_essentials" => Self::RallyCleanEssentials,
+            "roadbookrecce" | "roadbook_recce" => Self::RoadbookRecce,
+            _ => Self::Off,
+        }
+    }
+
+    /// Resolves the `Overlays/*.ini` filename for the current stage/replay phase.
+    #[must_use]
+    pub fn preset_filename(self, phase: RbrHudPhase, cfg: &RbrHudConfig) -> Option<String> {
+        match self {
+            Self::Off => None,
+            Self::Default => Some(match phase {
+                RbrHudPhase::PreRace => cfg.pre_race_overlay.clone(),
+                RbrHudPhase::InRace => cfg.in_race_overlay.clone(),
+                RbrHudPhase::PostRace => cfg.post_race_overlay.clone(),
+                RbrHudPhase::PreReplay => cfg.pre_replay_overlay.clone(),
+                RbrHudPhase::InReplay => cfg.in_replay_overlay.clone(),
+                RbrHudPhase::PostReplay => cfg.post_replay_overlay.clone(),
+            }),
+            Self::Hotlap => Some(
+                match phase {
+                    RbrHudPhase::PreRace => "hotlap_pre_race.ini",
+                    RbrHudPhase::InRace => "hotlap_in_race.ini",
+                    RbrHudPhase::PostRace => "hotlap_post_race.ini",
+                    RbrHudPhase::PreReplay => "default_pre_replay.ini",
+                    RbrHudPhase::InReplay => "default_in_replay.ini",
+                    RbrHudPhase::PostReplay => "default_post_replay.ini",
+                }
+                .to_string(),
+            ),
+            Self::RallyClean => Some("RallyClean.ini".to_string()),
+            Self::RallyCleanEssentials => Some("RallyCleanEssentials.ini".to_string()),
+            Self::RoadbookRecce => Some("RoadbookRecce.ini".to_string()),
+        }
+    }
+}
+
+/// Active race/replay phase matching `RBRHUD`'s 6 overlay slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RbrHudPhase {
+    PreRace,
+    #[default]
+    InRace,
+    PostRace,
+    PreReplay,
+    InReplay,
+    PostReplay,
+}
+
+/// Shared live telemetry snapshot feeding both 3D cockpit gauges and 2D screen overlays.
+#[derive(Debug, Clone)]
+pub struct RbrHudTelemetrySnapshot {
+    pub speed_kph: f32,
+    pub rpm: f32,
+    pub rpm_limit: f32,
+    /// RBRHUD gear encoding (`0 = R, 1 = N, 2 = 1st, 3 = 2nd, ...`).
+    pub gear_rbrhud: u8,
+    /// Target upshift RPM for the current gear (`0.0` when disabled / top gear).
+    pub gear_upshift_rpm: f32,
+    pub coolant_temp_c: f32,
+    pub oil_temp_c: f32,
+    pub oil_pressure_bar: f32,
+    pub battery_level_01: f32,
+    pub turbo_pressure_bar: f32,
+    pub fuel_liters: f32,
+    pub engine_off: bool,
+    pub handbrake_on: bool,
+    pub wheel_lock: bool,
+    pub headlights_on: bool,
+    pub wipers_on: bool,
+    /// Normalized processed pedals (`0.0..=1.0`).
+    pub throttle: f32,
+    pub brake: f32,
+    pub clutch: f32,
+    pub handbrake: f32,
+    /// Processed steering (`-1.0..=1.0`) and wheel degrees (`-540..=+540`).
+    pub steering: f32,
+    pub steering_deg: f32,
+    /// Average tyre health `[LF, RF, LR, RR]` in `0.0..=1.0`.
+    pub tyre_health_avg: [f32; 4],
+    pub race_time_s: f32,
+    pub countdown_timer_s: f32,
+    pub countdown_ended: bool,
+    pub finish_line_passed: bool,
+    pub stage_length_m: f32,
+    pub distance_driven_m: f32,
+    /// Split 1, Split 2, Finish distances in meters.
+    pub checkpoint_positions_m: [f32; 3],
+    pub checkpoint_reached_num: u32,
+    pub checkpoint_passed_timer_s: f32,
+    /// PB ghost / delta-time fields.
+    pub delta_times_loaded: bool,
+    pub delta_time_s: f32,
+    pub delta_gain_s: f32,
+    pub delta_target_time_s: f32,
+    pub delta_target_driver: String,
+    pub delta_target_car: String,
+    pub delta_target_date: String,
+    /// Stage / car / rally metadata (`RSF.*`).
+    pub stage_name: String,
+    pub car_name: String,
+    pub car_group_name: String,
+    pub driver_name: String,
+    pub rally_name: String,
+    pub rally_leg_no: u32,
+    pub rally_num_legs: u32,
+    pub rally_stage_no: u32,
+    pub rally_stage_no_in_leg: u32,
+    pub rally_num_stages_in_leg: u32,
+    pub car_id: i32,
+    /// Subsystem damage levels in retail `1..=5` scale (`1 = healthy, 5 = destroyed`).
+    pub damage_radiator: u8,
+    pub damage_engine: u8,
+    pub damage_turbo: u8,
+    pub damage_gearbox: u8,
+    pub damage_clutch: u8,
+    pub damage_diff: u8,
+    pub damage_battery: u8,
+    pub damage_exhaust: u8,
+    pub damage_steering: u8,
+    pub damage_body_front: u8,
+    pub damage_body_rear: u8,
+    pub damage_body_left: u8,
+    pub damage_body_right: u8,
+    pub damage_windshield: u8,
+    /// Per-corner `[LF, RF, LR, RR]` damage levels (`1..=5`).
+    pub damage_wheels: [u8; 4],
+    pub damage_brakes: [u8; 4],
+    pub damage_suspension: [u8; 4],
+    /// Optional exact per-part overrides (keyed by lowercase `Damage*` name) for testing.
+    pub damage_overrides: BTreeMap<String, u8>,
+}
+
+impl Default for RbrHudTelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            speed_kph: 0.0,
+            rpm: 1000.0,
+            rpm_limit: 7500.0,
+            gear_rbrhud: 1,
+            gear_upshift_rpm: 6800.0,
+            coolant_temp_c: 88.0,
+            oil_temp_c: 94.0,
+            oil_pressure_bar: 3.5,
+            battery_level_01: 1.0,
+            turbo_pressure_bar: 1.0,
+            fuel_liters: 40.0,
+            engine_off: false,
+            handbrake_on: false,
+            wheel_lock: false,
+            headlights_on: false,
+            wipers_on: false,
+            throttle: 0.0,
+            brake: 0.0,
+            clutch: 0.0,
+            handbrake: 0.0,
+            steering: 0.0,
+            steering_deg: 0.0,
+            tyre_health_avg: [1.0; 4],
+            race_time_s: 0.0,
+            countdown_timer_s: 0.0,
+            countdown_ended: true,
+            finish_line_passed: false,
+            stage_length_m: 1000.0,
+            distance_driven_m: 0.0,
+            checkpoint_positions_m: [333.0, 666.0, 1000.0],
+            checkpoint_reached_num: 0,
+            checkpoint_passed_timer_s: 0.0,
+            delta_times_loaded: false,
+            delta_time_s: 0.0,
+            delta_gain_s: 0.0,
+            delta_target_time_s: 0.0,
+            delta_target_driver: String::new(),
+            delta_target_car: String::new(),
+            delta_target_date: String::new(),
+            stage_name: String::new(),
+            car_name: String::new(),
+            car_group_name: String::new(),
+            driver_name: String::new(),
+            rally_name: String::new(),
+            rally_leg_no: 1,
+            rally_num_legs: 1,
+            rally_stage_no: 1,
+            rally_stage_no_in_leg: 1,
+            rally_num_stages_in_leg: 1,
+            car_id: 0,
+            damage_radiator: 1,
+            damage_engine: 1,
+            damage_turbo: 1,
+            damage_gearbox: 1,
+            damage_clutch: 1,
+            damage_diff: 1,
+            damage_battery: 1,
+            damage_exhaust: 1,
+            damage_steering: 1,
+            damage_body_front: 1,
+            damage_body_rear: 1,
+            damage_body_left: 1,
+            damage_body_right: 1,
+            damage_windshield: 1,
+            damage_wheels: [1; 4],
+            damage_brakes: [1; 4],
+            damage_suspension: [1; 4],
+            damage_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+impl RbrHudTelemetrySnapshot {
+    /// Converts engine physics gear (`-1 = R, 0 = N, 1.. = forward`) into RBRHUD gear
+    /// encoding (`0 = R, 1 = N, 2.. = forward`).
+    #[must_use]
+    pub fn gear_from_physics(phys_gear: i32) -> u8 {
+        if phys_gear < 0 {
+            0
+        } else if phys_gear == 0 {
+            1
+        } else {
+            (phys_gear + 1).clamp(2, 10) as u8
+        }
+    }
+
+    /// Converts a `0.0..=1.0` normalized damage fraction into retail `1..=5` damage level.
+    #[must_use]
+    pub fn damage_level_from_01(frac: f32) -> u8 {
+        if !frac.is_finite() || frac <= 0.005 {
+            1
+        } else if frac < 0.25 {
+            2
+        } else if frac < 0.50 {
+            3
+        } else if frac < 0.85 {
+            4
+        } else {
+            5
+        }
+    }
+
+    /// Evaluates a numeric telemetry variable (`RBRHUD.dll!0x10394000..0x1039e000`).
+    #[must_use]
+    pub fn eval_numeric(&self, key: &str) -> Option<f32> {
+        let len = self.stage_length_m.max(1.0);
+        let dist = self.distance_driven_m.clamp(0.0, len);
+        let cp1 = self.checkpoint_positions_m[0].clamp(1.0, len);
+        let cp2 = self.checkpoint_positions_m[1].clamp(cp1 + 1.0, len.max(cp1 + 1.0));
+        let cp3 = self.checkpoint_positions_m[2].max(cp2 + 1.0);
+        let rpm_lim = self.rpm_limit.max(1.0);
+
+        match key.trim().to_ascii_lowercase().as_str() {
+            "speedkph" | "speedkmh" => Some(self.speed_kph.abs()),
+            "speedmph" => Some(self.speed_kph.abs() * 0.621_371_2),
+            "rpm" => Some(self.rpm.max(0.0)),
+            "rpmpercent" => Some((self.rpm.max(0.0) / rpm_lim * 100.0).clamp(0.0, 120.0)),
+            "enginerpmlimit" => Some(rpm_lim),
+            "gear" => Some(f32::from(self.gear_rbrhud)),
+            // Retail `0x1039d4e0`: signed `rpm - gear_upshift_rpm` (guarded by `upshift_rpm != 0`).
+            "upshift" => Some(if self.gear_upshift_rpm > 1.0 {
+                self.rpm - self.gear_upshift_rpm
+            } else {
+                -10_000.0
+            }),
+            "coolanttemperaturec" | "watertempc" => Some(self.coolant_temp_c),
+            "coolanttemperaturef" | "watertempf" => Some(self.coolant_temp_c * 1.8 + 32.0),
+            "coolanttemperaturewarning" => {
+                Some(if self.coolant_temp_c > 120.0 { 1.0 } else { 0.0 })
+            }
+            "oiltemperaturec" | "oiltempc" => Some(self.oil_temp_c),
+            "oiltemperaturef" | "oiltempf" => Some(self.oil_temp_c * 1.8 + 32.0),
+            "oiltemperaturewarning" => Some(if self.oil_temp_c > 140.0 { 1.0 } else { 0.0 }),
+            "oilpressurebar" => Some(self.oil_pressure_bar),
+            "oilpressurepsi" => Some(self.oil_pressure_bar * 14.503_774),
+            "oilpressurewarning" => Some(if self.oil_pressure_bar < 0.8 { 1.0 } else { 0.0 }),
+            "batterylevel" | "batteryvoltage" => Some(self.battery_level_01),
+            "batterylevelwarning" => {
+                Some(if self.battery_level_01 < 0.833 { 1.0 } else { 0.0 })
+            }
+            "turbopressurebar" | "boostbar" => Some(self.turbo_pressure_bar),
+            "turbopressurepsi" | "boostpsi" => Some(self.turbo_pressure_bar * 14.503_774),
+            "fuel" | "fuellevel" | "fuelliters" => Some(self.fuel_liters),
+            "engineoff" => Some(if self.engine_off { 1.0 } else { 0.0 }),
+            "handbrakeon" => Some(if self.handbrake_on { 1.0 } else { 0.0 }),
+            "wheellock" => Some(if self.wheel_lock { 1.0 } else { 0.0 }),
+            "headlightson" | "lights" => Some(if self.headlights_on { 1.0 } else { 0.0 }),
+            "wiperson" => Some(if self.wipers_on { 1.0 } else { 0.0 }),
+            "inputthrottleprocessed" | "inputthrottle" | "throttle" => {
+                Some(self.throttle.clamp(0.0, 1.0))
+            }
+            "inputbrakeprocessed" | "inputbrake" | "brake" => Some(self.brake.clamp(0.0, 1.0)),
+            "inputclutchprocessed" | "inputclutch" | "clutch" => Some(self.clutch.clamp(0.0, 1.0)),
+            "inputhandbrakeprocessed" | "inputhandbrake" | "handbrake" => {
+                Some(self.handbrake.clamp(0.0, 1.0))
+            }
+            "inputsteeringprocessed" | "inputsteering" | "steering" => {
+                Some(self.steering.clamp(-1.0, 1.0))
+            }
+            "inputsteeringdeg" => Some(self.steering_deg),
+            "tirehealthlfavg" | "tyrehealthlfavg" => Some(self.tyre_health_avg[0].clamp(0.0, 1.0)),
+            "tirehealthrfavg" | "tyrehealthrfavg" => Some(self.tyre_health_avg[1].clamp(0.0, 1.0)),
+            "tirehealthlravg" | "tyrehealthlravg" => Some(self.tyre_health_avg[2].clamp(0.0, 1.0)),
+            "tirehealthrravg" | "tyrehealthrravg" => Some(self.tyre_health_avg[3].clamp(0.0, 1.0)),
+            "racetime" | "stagetime" => Some(self.race_time_s.max(0.0)),
+            "countdowntimer" => Some(self.countdown_timer_s.max(0.0)),
+            "countdownended" => Some(if self.countdown_ended { 1.0 } else { 0.0 }),
+            "finishlinepassed" => Some(if self.finish_line_passed { 1.0 } else { 0.0 }),
+            "distancedriven" => Some(dist / 1000.0),
+            "distancedrivenmeters" => Some(dist),
+            "distancedrivenpercent" => Some((dist / len).clamp(0.0, 1.0)),
+            "distancetofinish" => Some((len - dist).max(0.0) / 1000.0),
+            "distancetofinishmeters" => Some((len - dist).max(0.0)),
+            "stagelength" | "rsf.stagelength" => Some(len / 1000.0),
+            "checkpoint1position" => Some(cp1 / 1000.0),
+            "checkpoint2position" => Some(cp2 / 1000.0),
+            "checkpoint3position" => Some(cp3 / 1000.0),
+            "checkpoint1drivenpercent" => Some((dist / cp1).clamp(0.0, 1.0)),
+            "checkpoint2drivenpercent" => Some(((dist - cp1) / (cp2 - cp1)).clamp(0.0, 1.0)),
+            "checkpoint3drivenpercent" => Some(((dist - cp2) / (cp3 - cp2)).clamp(0.0, 1.0)),
+            "checkpointreachednum" => Some(self.checkpoint_reached_num as f32),
+            "checkpointpassedtimer" => Some(self.checkpoint_passed_timer_s.max(0.0)),
+            "deltatimesloaded" => Some(if self.delta_times_loaded { 1.0 } else { 0.0 }),
+            "deltatime" => Some(self.delta_time_s),
+            "deltagain" => Some(self.delta_gain_s),
+            "deltatargettime" => Some(self.delta_target_time_s),
+            "rsf.carid" => Some(self.car_id as f32),
+            "rsf.rallylegno" => Some(self.rally_leg_no as f32),
+            "rsf.rallynumoflegs" => Some(self.rally_num_legs as f32),
+            "rsf.rallystageno" => Some(self.rally_stage_no as f32),
+            "rsf.rallystagenoinleg" => Some(self.rally_stage_no_in_leg as f32),
+            "rsf.rallynumofstagesinleg" => Some(self.rally_num_stages_in_leg as f32),
+            _ => None,
+        }
+    }
+
+    /// Evaluates a string telemetry variable (`RSF.*`, `DeltaTarget*`).
+    #[must_use]
+    pub fn eval_string(&self, key: &str) -> Option<&str> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "rsf.stagename" => Some(&self.stage_name),
+            "rsf.carname" => Some(&self.car_name),
+            "rsf.cargroupname" => Some(&self.car_group_name),
+            "rsf.drivername" => Some(&self.driver_name),
+            "rsf.rallyname" => Some(&self.rally_name),
+            "deltatargetdrivername" => Some(&self.delta_target_driver),
+            "deltatargetcarname" => Some(&self.delta_target_car),
+            "deltatargetdate" => Some(&self.delta_target_date),
+            _ => None,
+        }
+    }
+
+    /// Evaluates a boolean truthy condition (`RBRHUD.dll!0x1039d4e0` for `UpShift` `>= 0`).
+    #[must_use]
+    pub fn eval_bool(&self, key: &str) -> bool {
+        let low = key.trim().to_ascii_lowercase();
+        if low == "upshift" {
+            return self.gear_upshift_rpm > 1.0 && self.rpm >= self.gear_upshift_rpm;
+        }
+        if let Some(v) = self.eval_numeric(&low) {
+            return v.abs() > 1e-4;
+        }
+        if let Some(s) = self.eval_string(&low) {
+            return !s.is_empty();
+        }
+        false
+    }
+
+    /// Evaluates a predicate against this telemetry snapshot.
+    #[must_use]
+    pub fn eval_predicate(&self, key: &str, pred: &RbrHudPredicate) -> bool {
+        match pred {
+            RbrHudPredicate::Truthy => self.eval_bool(key),
+            RbrHudPredicate::Threshold(th) => self.eval_numeric(key).is_some_and(|v| v >= *th),
+            RbrHudPredicate::Limit(lim) => self.eval_numeric(key).is_some_and(|v| v <= *lim),
+            RbrHudPredicate::EqualNum(target) => self
+                .eval_numeric(key)
+                .is_some_and(|v| (v - *target).abs() < 1e-3),
+            RbrHudPredicate::EqualStr(target) => self
+                .eval_string(key)
+                .is_some_and(|s| s.eq_ignore_ascii_case(target)),
+            RbrHudPredicate::Range { min, max } => self
+                .eval_numeric(key)
+                .is_some_and(|v| v >= *min && v <= *max),
+        }
+    }
+
+    /// Resolves any of the 66 shipped `Damage*` part keys into retail `1..=5` damage level.
+    #[must_use]
+    pub fn eval_damage_part(&self, part: &str) -> u8 {
+        let low = part.trim().to_ascii_lowercase();
+        if let Some(&ov) = self.damage_overrides.get(&low) {
+            return ov.clamp(1, 5);
+        }
+        let corner = if low.ends_with("lf") {
+            Some(0usize)
+        } else if low.ends_with("rf") {
+            Some(1usize)
+        } else if low.ends_with("lr") || low.ends_with("lb") {
+            Some(2usize)
+        } else if low.ends_with("rr") || low.ends_with("rb") {
+            Some(3usize)
+        } else {
+            None
+        };
+        if let Some(ci) = corner {
+            if low.contains("wheel") || low.contains("tyre") || low.contains("tire") {
+                return self.damage_wheels[ci].clamp(1, 5);
+            }
+            if low.contains("brake") {
+                return self.damage_brakes[ci].clamp(1, 5);
+            }
+            if low.contains("damper")
+                || low.contains("arm")
+                || low.contains("hub")
+                || low.contains("driveshaft")
+                || low.contains("steeringrod")
+                || low.contains("susp")
+            {
+                return self.damage_suspension[ci].clamp(1, 5);
+            }
+        }
+        let lvl = if low.contains("radiator")
+            || low.contains("waterpump")
+            || low.contains("intercooler")
+            || low.contains("cool")
+        {
+            self.damage_radiator
+        } else if low.contains("turbo") {
+            self.damage_turbo
+        } else if low.contains("gear") {
+            self.damage_gearbox
+        } else if low.contains("clutch") {
+            self.damage_clutch
+        } else if low.contains("diff") {
+            self.damage_diff
+        } else if low.contains("battery") || low.contains("alternator") || low.contains("starter") {
+            self.damage_battery
+        } else if low.contains("exhaust") {
+            self.damage_exhaust
+        } else if low.contains("steer") {
+            self.damage_steering
+        } else if low.contains("windshield") || low.contains("windscreen") || low.contains("glass")
+        {
+            self.damage_windshield
+        } else if low.contains("engine")
+            || low.contains("gasket")
+            || low.contains("oil")
+            || low.contains("piston")
+        {
+            self.damage_engine
+        } else if low.contains("rear") || low.contains("trunk") || low.contains("boot") {
+            self.damage_body_rear
+        } else if low.contains("left") || low.contains("doorl") {
+            self.damage_body_left
+        } else if low.contains("right") || low.contains("doorr") {
+            self.damage_body_right
+        } else {
+            self.damage_body_front
+        };
+        lvl.clamp(1, 5)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Evaluator State + 2D Triangle Emission
+// ---------------------------------------------------------------------------
+
+/// One GPU vertex emitted by the shared RBRHUD 2D batcher (`rbrhud.wgsl`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct RbrHudVertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+impl RbrHudVertex {
+    pub(crate) fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 8,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        }
+    }
+}
+
+/// Per-container stateful runtime (90 Hz needle dampers, blink/pulse clock, `autoHideWhenNoDamage`).
+#[derive(Debug, Clone, Default)]
+pub struct RbrHudEvalState {
+    pub elapsed_s: f32,
+    /// Per-drawable `(angle_deg, velocity_deg_s)` for analog `Rotating` needles.
+    needle_state: Vec<(f32, f32, bool)>,
+    /// Previous `Damage` level per drawable index (for `autoHideWhenNoDamage` transition detection).
+    prev_damage_levels: Vec<u8>,
+    /// Remaining reveal time (`s`) when `autoHideWhenNoDamage == true`.
+    pub auto_hide_timer_s: f32,
+    /// First-frame guard (`RBRHUD.dll!0x10352890`: never reveals on frame 0).
+    pub first_frame: bool,
+}
+
+impl RbrHudEvalState {
+    #[must_use]
+    pub fn new(drawable_count: usize) -> Self {
+        Self {
+            elapsed_s: 0.0,
+            needle_state: vec![(0.0, 0.0, false); drawable_count],
+            prev_damage_levels: vec![1; drawable_count],
+            auto_hide_timer_s: 0.0,
+            first_frame: true,
+        }
+    }
+
+    pub fn ensure_len(&mut self, drawable_count: usize) {
+        if self.needle_state.len() != drawable_count {
+            self.needle_state.resize(drawable_count, (0.0, 0.0, false));
+        }
+        if self.prev_damage_levels.len() != drawable_count {
+            self.prev_damage_levels.resize(drawable_count, 1);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.elapsed_s = 0.0;
+        self.needle_state.fill((0.0, 0.0, false));
+        self.prev_damage_levels.fill(1);
+        self.auto_hide_timer_s = 0.0;
+        self.first_frame = true;
+    }
+}
+
+/// Evaluates a piecewise-linear curve `(x, y)` (supporting both ascending and descending `x`).
+#[must_use]
+pub fn eval_piecewise_linear(points: &[(f32, f32)], val: f32) -> f32 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    if points.len() == 1 {
+        return points[0].1;
+    }
+    let ascending = points[points.len() - 1].0 >= points[0].0;
+    if ascending {
+        if val <= points[0].0 {
+            return points[0].1;
+        }
+        if val >= points[points.len() - 1].0 {
+            return points[points.len() - 1].1;
+        }
+        for w in points.windows(2) {
+            let (x0, y0) = w[0];
+            let (x1, y1) = w[1];
+            if val >= x0 && val <= x1 {
+                let denom = (x1 - x0).abs();
+                let t = if denom > 1e-6 {
+                    ((val - x0) / (x1 - x0)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                return y0 + (y1 - y0) * t;
+            }
+        }
+        points[points.len() - 1].1
+    } else {
+        // Descending control points (e.g. `CountdownTimer`: `6.95 -> 0.0, 6.0 -> 1.0`).
+        if val >= points[0].0 {
+            return points[0].1;
+        }
+        if val <= points[points.len() - 1].0 {
+            return points[points.len() - 1].1;
+        }
+        for w in points.windows(2) {
+            let (x0, y0) = w[0];
+            let (x1, y1) = w[1];
+            if val <= x0 && val >= x1 {
+                let denom = (x0 - x1).abs();
+                let t = if denom > 1e-6 {
+                    ((x0 - val) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                return y0 + (y1 - y0) * t;
+            }
+        }
+        points[points.len() - 1].1
+    }
+}
+
+/// Evaluates piecewise-linear per-channel ARGB colour stops (`RBRHUD.dll!0x10400900`).
+#[must_use]
+pub fn eval_colour_stops(stops: &[(f32, [f32; 4])], val: f32, fallback: [f32; 4]) -> [f32; 4] {
+    if stops.is_empty() {
+        return fallback;
+    }
+    if stops.len() == 1 || val <= stops[0].0 {
+        return stops[0].1;
+    }
+    if val >= stops[stops.len() - 1].0 {
+        return stops[stops.len() - 1].1;
+    }
+    for w in stops.windows(2) {
+        let (x0, c0) = w[0];
+        let (x1, c1) = w[1];
+        if val >= x0 && val <= x1 {
+            let denom = (x1 - x0).abs();
+            let t = if denom > 1e-6 {
+                ((val - x0) / (x1 - x0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            return [
+                c0[0] + (c1[0] - c0[0]) * t,
+                c0[1] + (c1[1] - c0[1]) * t,
+                c0[2] + (c1[2] - c0[2]) * t,
+                c0[3] + (c1[3] - c0[3]) * t,
+            ];
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+/// Formats a numeric telemetry value according to `RbrHudNumberFormat`.
+#[must_use]
+pub fn format_rbrhud_number(val: f32, fmt: RbrHudNumberFormat) -> String {
+    let v = if val.is_finite() { val } else { 0.0 };
+    match fmt {
+        RbrHudNumberFormat::Whole | RbrHudNumberFormat::Padded1 => format!("{}", v.trunc() as i64),
+        RbrHudNumberFormat::RoundedWhole => format!("{}", v.round() as i64),
+        RbrHudNumberFormat::Decimal1 => format!("{v:.1}"),
+        RbrHudNumberFormat::Decimal2 => format!("{v:.2}"),
+        RbrHudNumberFormat::Percentage => format!("{}", (v * 100.0).round() as i64),
+        RbrHudNumberFormat::Padded2 => format!("{:02}", v.trunc().max(0.0) as i64),
+        RbrHudNumberFormat::Padded3 => format!("{:03}", v.trunc().max(0.0) as i64),
+        RbrHudNumberFormat::Padded4 => format!("{:04}", v.trunc().max(0.0) as i64),
+        RbrHudNumberFormat::PaddedSpace2 => format!("{:2}", v.trunc() as i64),
+        RbrHudNumberFormat::PaddedSpace3 => format!("{:3}", v.trunc() as i64),
+        RbrHudNumberFormat::PaddedSpace4 => format!("{:4}", v.trunc() as i64),
+        RbrHudNumberFormat::TimeMinSec => {
+            let neg = v < 0.0;
+            let total = v.abs().floor() as u64;
+            let mins = total / 60;
+            let secs = total % 60;
+            if neg {
+                format!("-{mins}:{secs:02}")
+            } else {
+                format!("{mins}:{secs:02}")
+            }
+        }
+        RbrHudNumberFormat::TimeMinSecM => {
+            let neg = v < 0.0;
+            let a = v.abs();
+            let total_tenths = (a * 10.0).floor() as u64;
+            let tenths = total_tenths % 10;
+            let secs = (total_tenths / 10) % 60;
+            let mins = total_tenths / 600;
+            if neg {
+                format!("-{mins}:{secs:02}.{tenths}")
+            } else {
+                format!("{mins}:{secs:02}.{tenths}")
+            }
+        }
+        RbrHudNumberFormat::TimeMinSecMs => {
+            let neg = v < 0.0;
+            let a = v.abs();
+            let total_cs = (a * 100.0).floor() as u64;
+            let cs = total_cs % 100;
+            let secs = (total_cs / 100) % 60;
+            let mins = total_cs / 6000;
+            if neg {
+                format!("-{mins}:{secs:02}.{cs:02}")
+            } else {
+                format!("{mins}:{secs:02}.{cs:02}")
+            }
+        }
+        RbrHudNumberFormat::TimeMinSecMsc => {
+            let neg = v < 0.0;
+            let a = v.abs();
+            let total_ms = (a * 1000.0).floor() as u64;
+            let ms = total_ms % 1000;
+            let secs = (total_ms / 1000) % 60;
+            let mins = total_ms / 60_000;
+            if neg {
+                format!("-{mins}:{secs:02}.{ms:03}")
+            } else {
+                format!("{mins}:{secs:02}.{ms:03}")
+            }
+        }
+        RbrHudNumberFormat::TimeHoursMin => {
+            let total = v.abs().floor() as u64;
+            let hrs = (total / 3600) % 24;
+            let mins = (total / 60) % 60;
+            format!("{hrs:02}:{mins:02}")
+        }
+        RbrHudNumberFormat::TimeHoursMinSec => {
+            let total = v.abs().floor() as u64;
+            let hrs = (total / 3600) % 24;
+            let mins = (total / 60) % 60;
+            let secs = total % 60;
+            format!("{hrs:02}:{mins:02}:{secs:02}")
+        }
+    }
+}
+
+/// Evaluates `Damage` reduction (`0 = Max, 1 = Avg, 2 = Min, other = 0/invalid`) per `RBRHUD.dll!0x103126f3`.
+#[must_use]
+pub fn eval_damage_level(
+    parts: &[String],
+    mode: RbrHudDamageCalcMode,
+    telem: &RbrHudTelemetrySnapshot,
+) -> u8 {
+    if parts.is_empty() {
+        return 0;
+    }
+    match mode {
+        RbrHudDamageCalcMode::Max => parts
+            .iter()
+            .map(|p| telem.eval_damage_part(p))
+            .max()
+            .unwrap_or(0),
+        RbrHudDamageCalcMode::Avg => {
+            let sum: u32 = parts.iter().map(|p| u32::from(telem.eval_damage_part(p))).sum();
+            (sum / parts.len() as u32) as u8
+        }
+        RbrHudDamageCalcMode::Min => parts
+            .iter()
+            .map(|p| telem.eval_damage_part(p))
+            .min()
+            .unwrap_or(0),
+        RbrHudDamageCalcMode::Invalid(_) => 0,
+    }
+}
+
+/// Transforms a top-left pixel coordinate `(px, py)` inside `(target_w, target_h)` into WebGPU clip space.
+#[inline]
+fn px_to_clip(px: f32, py: f32, target_w: f32, target_h: f32) -> [f32; 2] {
+    [
+        (px / target_w) * 2.0 - 1.0,
+        1.0 - (py / target_h) * 2.0,
+    ]
+}
+
+/// Coordinate transform parameters shared between 3D cockpit gauges and 2D screen overlays.
+#[derive(Debug, Clone, Copy)]
+pub struct RbrHudDrawSurfaceParams {
+    pub target_w: f32,
+    pub target_h: f32,
+    pub atlas_w: f32,
+    pub atlas_h: f32,
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub elem_scale_x: f32,
+    pub elem_scale_y: f32,
+    pub opacity: f32,
+    pub active_mode: u32,
+    pub auto_hide_when_no_damage: bool,
+    pub auto_hide_time_s: f32,
+}
+
+/// Evaluates all drawables in painter's order and appends textured 2D triangles to `out_verts`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_drawables_triangles(
+    drawables: &[RbrHudDrawable],
+    effects: &BTreeMap<String, RbrHudEffect>,
+    atlas: &RbrHudAtlas,
+    telem: &RbrHudTelemetrySnapshot,
+    state: &mut RbrHudEvalState,
+    dt_s: f32,
+    params: RbrHudDrawSurfaceParams,
+    out_verts: &mut Vec<RbrHudVertex>,
+) {
+    let dt = if dt_s.is_finite() {
+        dt_s.clamp(0.0, 1.0 / 3.0)
+    } else {
+        0.0
+    };
+    state.ensure_len(drawables.len());
+    state.elapsed_s += dt;
+
+    // 1. Pre-pass for `autoHideWhenNoDamage` (`RBRHUD.dll!0x10352890..0x1035295d`):
+    //    stays hidden on frame 0, resets `auto_hide_timer_s = auto_hide_time_s` whenever
+    //    any `Damage` drawable changes level on subsequent frames.
+    if params.auto_hide_when_no_damage {
+        state.auto_hide_timer_s = (state.auto_hide_timer_s - dt).max(0.0);
+        let mut any_changed = false;
+        for (i, d) in drawables.iter().enumerate() {
+            if let RbrHudDrawableKind::Damage {
+                parts, calc_mode, ..
+            } = &d.kind
+            {
+                let lvl = eval_damage_level(parts, *calc_mode, telem);
+                if !state.first_frame && lvl != state.prev_damage_levels[i] {
+                    any_changed = true;
+                }
+                state.prev_damage_levels[i] = lvl;
+            }
+        }
+        if any_changed {
+            state.auto_hide_timer_s = params.auto_hide_time_s;
+        }
+        state.first_frame = false;
+        if state.auto_hide_timer_s <= 0.0 {
+            return;
+        }
+    } else {
+        state.first_frame = false;
+    }
+
+    if params.opacity <= 0.001 || params.target_w <= 0.0 || params.target_h <= 0.0 {
+        return;
+    }
+
+    let inv_aw = 1.0 / params.atlas_w.max(1.0);
+    let inv_ah = 1.0 / params.atlas_h.max(1.0);
+
+    for (idx, d) in drawables.iter().enumerate() {
+        // Mode filter (`RBRHUD.dll!0x10341839`): `mode == 0` draws on all modes;
+        // `mode >= 1` draws iff `active_mode == mode`.
+        if d.common.mode != 0 && d.common.mode != params.active_mode {
+            continue;
+        }
+
+        // Evaluate attached effects (`AND` visibility default, sequential ColourChange + Pulse).
+        let mut color = d.common.colour;
+        if !d.common.effects.is_empty() {
+            let mut vis_any_defined = false;
+            let mut vis_and = true;
+            let mut vis_or = false;
+            for eff_key in &d.common.effects {
+                let Some(eff) = effects.get(eff_key) else {
+                    continue;
+                };
+                let cond = telem.eval_predicate(&eff.data, &eff.predicate);
+                let mut eff_vis = true;
+                let mut has_vis_rule = false;
+                if eff.flags.has(RbrHudEffectFlags::SHOW) {
+                    has_vis_rule = true;
+                    eff_vis &= cond;
+                }
+                if eff.flags.has(RbrHudEffectFlags::HIDE) {
+                    has_vis_rule = true;
+                    eff_vis &= !cond;
+                }
+                if eff.flags.has(RbrHudEffectFlags::BLINK) {
+                    has_vis_rule = true;
+                    if cond {
+                        let period_s = (eff.blink_speed_ms * 0.001).max(0.02);
+                        let phase = ((state.elapsed_s / period_s).floor() as u64) & 1;
+                        eff_vis &= phase == 0;
+                    }
+                }
+                if has_vis_rule {
+                    vis_any_defined = true;
+                    vis_and &= eff_vis;
+                    vis_or |= eff_vis;
+                }
+                if cond && eff.flags.has(RbrHudEffectFlags::COLOUR_CHANGE) {
+                    color = eff.new_colour;
+                }
+                if cond && eff.flags.has(RbrHudEffectFlags::PULSE) {
+                    let period_s = (eff.pulse_speed_ms * 0.001).max(0.05);
+                    let p = 0.5 + 0.5 * (state.elapsed_s * std::f32::consts::TAU / period_s).cos();
+                    color[3] *= p;
+                }
+            }
+            if vis_any_defined {
+                let visible = if d.common.effect_eval_or {
+                    vis_or
+                } else {
+                    vis_and
+                };
+                if !visible {
+                    continue;
+                }
+            }
+        }
+
+        let base_x = params.origin_x + d.common.xpos * params.elem_scale_x;
+        let base_y = params.origin_y + d.common.ypos * params.elem_scale_y;
+        let sx = d.common.scale * params.elem_scale_x;
+        let sy = d.common.scale * params.elem_scale_y;
+
+        match &d.kind {
+            RbrHudDrawableKind::Permanent { .. } => {}
+            RbrHudDrawableKind::Static { texture } => {
+                color[3] *= params.opacity;
+                if color[3] <= 0.001 {
+                    continue;
+                }
+                if let Some(r) = atlas.object(texture) {
+                    push_rect_quad(
+                        out_verts,
+                        base_x,
+                        base_y,
+                        r.w * sx,
+                        r.h * sy,
+                        r,
+                        d.common.rotation_deg,
+                        None,
+                        color,
+                        inv_aw,
+                        inv_ah,
+                        params.target_w,
+                        params.target_h,
+                    );
+                }
+            }
+            RbrHudDrawableKind::Simple {
+                data,
+                texture,
+                predicate,
+            } => {
+                if !telem.eval_predicate(data, predicate) {
+                    continue;
+                }
+                color[3] *= params.opacity;
+                if color[3] <= 0.001 {
+                    continue;
+                }
+                if let Some(r) = atlas.object(texture) {
+                    push_rect_quad(
+                        out_verts,
+                        base_x,
+                        base_y,
+                        r.w * sx,
+                        r.h * sy,
+                        r,
+                        d.common.rotation_deg,
+                        None,
+                        color,
+                        inv_aw,
+                        inv_ah,
+                        params.target_w,
+                        params.target_h,
+                    );
+                }
+            }
+            RbrHudDrawableKind::Rotating {
+                data,
+                texture,
+                pivot,
+                points,
+                digital,
+                rotation_speed,
+            } => {
+                color[3] *= params.opacity;
+                if color[3] <= 0.001 {
+                    continue;
+                }
+                let val = telem.eval_numeric(data).unwrap_or(0.0);
+                let target_deg = eval_piecewise_linear(points, val);
+                let st = &mut state.needle_state[idx];
+                let angle_deg = if *digital || !st.2 || dt <= 0.0 {
+                    st.0 = target_deg;
+                    st.1 = 0.0;
+                    st.2 = true;
+                    target_deg
+                } else {
+                    // 90 Hz fixed-step damped spring matching `RBRHUD.dll!0x10329d90`.
+                    const H: f32 = 1.0 / 90.0;
+                    let omega = (*rotation_speed * 2.4).clamp(2.5, 55.0);
+                    let zeta = 0.85f32;
+                    let mut rem = dt;
+                    let mut cur = st.0;
+                    let mut vel = st.1;
+                    while rem > 1e-5 {
+                        let step = rem.min(H);
+                        let acc = omega * omega * (target_deg - cur) - 2.0 * zeta * omega * vel;
+                        vel += acc * step;
+                        cur += vel * step;
+                        rem -= step;
+                    }
+                    st.0 = cur;
+                    st.1 = vel;
+                    cur
+                };
+                if let Some(r) = atlas.object(texture) {
+                    let piv = pivot.unwrap_or([r.w * 0.5, r.h * 0.5]);
+                    push_rect_quad(
+                        out_verts,
+                        base_x,
+                        base_y,
+                        r.w * sx,
+                        r.h * sy,
+                        r,
+                        angle_deg,
+                        Some([piv[0] * sx, piv[1] * sy]),
+                        color,
+                        inv_aw,
+                        inv_ah,
+                        params.target_w,
+                        params.target_h,
+                    );
+                }
+            }
+            RbrHudDrawableKind::Expanding {
+                data,
+                texture,
+                direction,
+                points,
+            } => {
+                color[3] *= params.opacity;
+                if color[3] <= 0.001 {
+                    continue;
+                }
+                let val = telem.eval_numeric(data).unwrap_or(0.0);
+                let frac = eval_piecewise_linear(points, val).clamp(0.0, 1.0);
+                if frac < 0.001 {
+                    continue;
+                }
+                if let Some(r) = atlas.object(texture) {
+                    let (mut px, mut py, mut pw, mut ph) = (base_x, base_y, r.w * sx, r.h * sy);
+                    let mut uv_r = r;
+                    match direction {
+                        RbrHudExpandDir::Right => {
+                            pw *= frac;
+                            uv_r.w *= frac;
+                        }
+                        RbrHudExpandDir::Left => {
+                            let cut_w = pw * (1.0 - frac);
+                            let cut_u = uv_r.w * (1.0 - frac);
+                            px += cut_w;
+                            pw -= cut_w;
+                            uv_r.x += cut_u;
+                            uv_r.w -= cut_u;
+                        }
+                        RbrHudExpandDir::Down => {
+                            ph *= frac;
+                            uv_r.h *= frac;
+                        }
+                        RbrHudExpandDir::Up => {
+                            let cut_h = ph * (1.0 - frac);
+                            let cut_v = uv_r.h * (1.0 - frac);
+                            py += cut_h;
+                            ph -= cut_h;
+                            uv_r.y += cut_v;
+                            uv_r.h -= cut_v;
+                        }
+                    }
+                    push_rect_quad(
+                        out_verts,
+                        px,
+                        py,
+                        pw,
+                        ph,
+                        uv_r,
+                        d.common.rotation_deg,
+                        None,
+                        color,
+                        inv_aw,
+                        inv_ah,
+                        params.target_w,
+                        params.target_h,
+                    );
+                }
+            }
+            RbrHudDrawableKind::Pie {
+                data,
+                texture,
+                points,
+            } => {
+                color[3] *= params.opacity;
+                if color[3] <= 0.001 || points.len() < 2 {
+                    continue;
+                }
+                let val = telem.eval_numeric(data).unwrap_or(0.0);
+                let start_deg = points[0].1;
+                let end_deg = eval_piecewise_linear(points, val);
+                if let Some(r) = atlas.object(texture) {
+                    push_pie_fan(
+                        out_verts,
+                        base_x,
+                        base_y,
+                        r.w * sx,
+                        r.h * sy,
+                        r,
+                        start_deg,
+                        end_deg,
+                        color,
+                        inv_aw,
+                        inv_ah,
+                        params.target_w,
+                        params.target_h,
+                    );
+                }
+            }
+            RbrHudDrawableKind::Colour {
+                data,
+                texture,
+                stops,
+            } => {
+                let val = telem.eval_numeric(data).unwrap_or(0.0);
+                color = eval_colour_stops(stops, val, color);
+                color[3] *= params.opacity;
+                if color[3] <= 0.001 {
+                    continue;
+                }
+                if let Some(r) = atlas.object(texture) {
+                    push_rect_quad(
+                        out_verts,
+                        base_x,
+                        base_y,
+                        r.w * sx,
+                        r.h * sy,
+                        r,
+                        d.common.rotation_deg,
+                        None,
+                        color,
+                        inv_aw,
+                        inv_ah,
+                        params.target_w,
+                        params.target_h,
+                    );
+                }
+            }
+            RbrHudDrawableKind::Damage {
+                texture,
+                parts,
+                levels,
+                calc_mode,
+            } => {
+                let lvl = eval_damage_level(parts, *calc_mode, telem);
+                // Retail `1..=5` guard (`RBRHUD.dll!0x103126d0`): `BeamNG` invalid `mode = 84`
+                // leaves `lvl == 0`, preserving drawable's default white `colour`.
+                if (1..=5).contains(&lvl) {
+                    let disp = levels[(lvl - 1) as usize];
+                    if disp.blink {
+                        let phase = ((state.elapsed_s / 0.35).floor() as u64) & 1;
+                        if phase == 1 {
+                            continue;
+                        }
+                    }
+                    color = disp.colour;
+                }
+                color[3] *= params.opacity;
+                if color[3] <= 0.001 {
+                    continue;
+                }
+                if let Some(r) = atlas.object(texture) {
+                    push_rect_quad(
+                        out_verts,
+                        base_x,
+                        base_y,
+                        r.w * sx,
+                        r.h * sy,
+                        r,
+                        d.common.rotation_deg,
+                        None,
+                        color,
+                        inv_aw,
+                        inv_ah,
+                        params.target_w,
+                        params.target_h,
+                    );
+                }
+            }
+            RbrHudDrawableKind::Number {
+                data,
+                font,
+                format,
+                justification,
+                prefix,
+                suffix,
+            } => {
+                color[3] *= params.opacity;
+                if color[3] <= 0.001 {
+                    continue;
+                }
+                let Some(font_def) = atlas.font(font) else {
+                    continue;
+                };
+                let mut text = String::new();
+                if let Some(p) = prefix {
+                    text.push_str(p);
+                }
+                if let Some(var) = data {
+                    if let Some(s) = telem.eval_string(var) {
+                        text.push_str(s);
+                    } else if let Some(v) = telem.eval_numeric(var) {
+                        text.push_str(&format_rbrhud_number(v, *format));
+                    }
+                }
+                if let Some(s) = suffix {
+                    text.push_str(s);
+                }
+                if text.is_empty() {
+                    continue;
+                }
+                let space_w = font_def.space_advance_px() * sx;
+                let mut total_w = 0.0f32;
+                for ch in text.chars() {
+                    if let Some(gr) = font_def.glyph_rect(ch) {
+                        total_w += gr.w * sx;
+                    } else if ch == ' ' {
+                        total_w += space_w;
+                    }
+                }
+                let mut cursor_x = match justification {
+                    RbrHudJustification::Left => base_x,
+                    RbrHudJustification::Center => base_x - total_w * 0.5,
+                    RbrHudJustification::Right => base_x - total_w,
+                };
+                for ch in text.chars() {
+                    if let Some(gr) = font_def.glyph_rect(ch) {
+                        let gw = gr.w * sx;
+                        let gh = gr.h * sy;
+                        push_rect_quad(
+                            out_verts,
+                            cursor_x,
+                            base_y,
+                            gw,
+                            gh,
+                            gr,
+                            0.0,
+                            None,
+                            color,
+                            inv_aw,
+                            inv_ah,
+                            params.target_w,
+                            params.target_h,
+                        );
+                        cursor_x += gw;
+                    } else if ch == ' ' {
+                        cursor_x += space_w;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_rect_quad(
+    out: &mut Vec<RbrHudVertex>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    uv_rect: RbrHudRect,
+    rotation_deg: f32,
+    pivot_override: Option<[f32; 2]>,
+    color: [f32; 4],
+    inv_aw: f32,
+    inv_ah: f32,
+    target_w: f32,
+    target_h: f32,
+) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let u0 = uv_rect.x * inv_aw;
+    let v0 = uv_rect.y * inv_ah;
+    let u1 = (uv_rect.x + uv_rect.w) * inv_aw;
+    let v1 = (uv_rect.y + uv_rect.h) * inv_ah;
+
+    let corners: [[f32; 2]; 4] = if let Some([px, py]) = pivot_override {
+        // `Rotating`: `(x, y)` is the world/screen pivot anchor; sprite local pivot `(px, py)` sits at `(x, y)`.
+        let rad = rotation_deg.to_radians();
+        let (sin_r, cos_r) = rad.sin_cos();
+        let local = [[-px, -py], [w - px, -py], [w - px, h - py], [-px, h - py]];
+        local.map(|[lx, ly]| [x + lx * cos_r - ly * sin_r, y + lx * sin_r + ly * cos_r])
+    } else if rotation_deg.abs() > 1e-4 {
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let rad = rotation_deg.to_radians();
+        let (sin_r, cos_r) = rad.sin_cos();
+        let local = [
+            [-w * 0.5, -h * 0.5],
+            [w * 0.5, -h * 0.5],
+            [w * 0.5, h * 0.5],
+            [-w * 0.5, h * 0.5],
+        ];
+        local.map(|[lx, ly]| [cx + lx * cos_r - ly * sin_r, cy + lx * sin_r + ly * cos_r])
+    } else {
+        [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+    };
+
+    let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+    let v = [0, 1, 2, 3].map(|i| RbrHudVertex {
+        pos: px_to_clip(corners[i][0], corners[i][1], target_w, target_h),
+        uv: uvs[i],
+        color,
+    });
+    out.extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
+}
+
+/// Ray from center `(0, 0)` at clockwise angle `deg` (where `0°` = top `(0, -1)`) intersected
+/// with the unit square `[-1, 1] × [-1, 1]`, returning normalized `[-1, 1]` coordinates.
+fn unit_square_perimeter_point(deg: f32) -> [f32; 2] {
+    let rad = deg.to_radians();
+    let dx = rad.sin();
+    let dy = -rad.cos();
+    let scale = 1.0 / dx.abs().max(dy.abs()).max(1e-6);
+    [dx * scale, dy * scale]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_pie_fan(
+    out: &mut Vec<RbrHudVertex>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    uv_rect: RbrHudRect,
+    start_deg: f32,
+    end_deg: f32,
+    color: [f32; 4],
+    inv_aw: f32,
+    inv_ah: f32,
+    target_w: f32,
+    target_h: f32,
+) {
+    let sweep = (end_deg - start_deg).clamp(-360.0, 360.0);
+    if sweep.abs() < 0.05 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let (lo, hi) = if sweep >= 0.0 {
+        (start_deg, start_deg + sweep)
+    } else {
+        (start_deg + sweep, start_deg)
+    };
+    let mut angles = Vec::with_capacity(8);
+    angles.push(lo);
+    // Insert every square corner angle `45 + 90*k` strictly inside `(lo, hi)`.
+    let k_start = ((lo - 45.0) / 90.0).floor() as i32;
+    let k_end = ((hi - 45.0) / 90.0).ceil() as i32;
+    for k in k_start..=k_end {
+        let a = 45.0 + 90.0 * k as f32;
+        if a > lo + 1e-3 && a < hi - 1e-3 {
+            angles.push(a);
+        }
+    }
+    angles.push(hi);
+
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let uc = (uv_rect.x + uv_rect.w * 0.5) * inv_aw;
+    let vc = (uv_rect.y + uv_rect.h * 0.5) * inv_ah;
+    let center = RbrHudVertex {
+        pos: px_to_clip(cx, cy, target_w, target_h),
+        uv: [uc, vc],
+        color,
+    };
+
+    let make_vert = |deg: f32| -> RbrHudVertex {
+        let [nx, ny] = unit_square_perimeter_point(deg);
+        let px = cx + nx * (w * 0.5);
+        let py = cy + ny * (h * 0.5);
+        let u = (uv_rect.x + (nx * 0.5 + 0.5) * uv_rect.w) * inv_aw;
+        let v = (uv_rect.y + (ny * 0.5 + 0.5) * uv_rect.h) * inv_ah;
+        RbrHudVertex {
+            pos: px_to_clip(px, py, target_w, target_h),
+            uv: [u, v],
+            color,
+        }
+    };
+
+    for seg in angles.windows(2) {
+        let v1 = make_vert(seg[0]);
+        let v2 = make_vert(seg[1]);
+        out.extend_from_slice(&[center, v1, v2]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU Texture Decoding, `texture_migrations.ini` Blit, & `Permanent` Bake
+// ---------------------------------------------------------------------------
+
+/// Decodes a `.png` or `.dds` file into top-level RGBA8 pixels `(width, height, rgba)`.
+pub fn load_rgba8_image(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if ext.as_deref() == Some("dds") {
+        let bytes = fs::read(path).ok()?;
+        let dds = DdsImage::parse(&bytes).ok()?;
+        let rgba = dds.decode_rgba8(0).ok()?;
+        return Some((dds.width, dds.height, rgba));
+    }
+    let img = image::open(path).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some((w, h, img.into_raw()))
+}
+
+/// Applies retail `texture_migrations.ini` normalized UV rect copies from `src_rgba`
+/// (original car texture) onto `dst_rgba` (gauge remapped base texture), matching
+/// `RBRHUD.dll!0x103406b0..0x103409fb` (nearest-neighbor, skipping degenerate/inverted rects).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_texture_migrations_rgba(
+    dst_rgba: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    migrations: &TextureMigrationTable,
+    target_texture_name: &str,
+) -> usize {
+    if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 {
+        return 0;
+    }
+    let rects = migrations.valid_rects(target_texture_name);
+    let mut applied = 0usize;
+    for [x1, y1, x2, y2] in rects {
+        let dx0 = ((x1 * dst_w as f32).floor() as u32).min(dst_w);
+        let dy0 = ((y1 * dst_h as f32).floor() as u32).min(dst_h);
+        let dx1 = ((x2 * dst_w as f32).floor() as u32).min(dst_w);
+        let dy1 = ((y2 * dst_h as f32).floor() as u32).min(dst_h);
+        let sx0 = ((x1 * src_w as f32).floor() as u32).min(src_w);
+        let sy0 = ((y1 * src_h as f32).floor() as u32).min(src_h);
+        let sx1 = ((x2 * src_w as f32).floor() as u32).min(src_w);
+        let sy1 = ((y2 * src_h as f32).floor() as u32).min(src_h);
+        let dw = dx1.saturating_sub(dx0);
+        let dh = dy1.saturating_sub(dy0);
+        let sw = sx1.saturating_sub(sx0);
+        let sh = sy1.saturating_sub(sy0);
+        if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
+            continue;
+        }
+        for ry in 0..dh {
+            let sy = sy0 + ((ry as u64 * sh as u64) / dh as u64) as u32;
+            let dy = dy0 + ry;
+            for rx in 0..dw {
+                let sx = sx0 + ((rx as u64 * sw as u64) / dw as u64) as u32;
+                let dx = dx0 + rx;
+                let si = ((sy as usize * src_w as usize) + sx as usize) * 4;
+                let di = ((dy as usize * dst_w as usize) + dx as usize) * 4;
+                if si + 4 <= src_rgba.len() && di + 4 <= dst_rgba.len() {
+                    dst_rgba[di..di + 4].copy_from_slice(&src_rgba[si..si + 4]);
+                }
+            }
+        }
+        applied += 1;
+    }
+    applied
+}
+
+/// Bakes `type = permanent` drawables (`bmw_m3_e36/flipped/config1.ini`) onto the clean base
+/// RGBA texture once at load using straight-alpha `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_permanent_drawables_rgba(
+    dst_rgba: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    atlas_rgba: &[u8],
+    atlas_w: u32,
+    atlas_h: u32,
+    atlas: &RbrHudAtlas,
+    permanents: &[RbrHudDrawable],
+) {
+    if dst_w == 0 || dst_h == 0 || atlas_w == 0 || atlas_h == 0 {
+        return;
+    }
+    for d in permanents {
+        let RbrHudDrawableKind::Permanent { texture } = &d.kind else {
+            continue;
+        };
+        let Some(rect) = atlas.object(texture) else {
+            continue;
+        };
+        let scale = d.common.scale.max(0.01);
+        let out_w = (rect.w * scale).round().max(1.0) as i32;
+        let out_h = (rect.h * scale).round().max(1.0) as i32;
+        let ox = d.common.xpos.round() as i32;
+        let oy = d.common.ypos.round() as i32;
+        for ry in 0..out_h {
+            let dy = oy + ry;
+            if dy < 0 || dy >= dst_h as i32 {
+                continue;
+            }
+            let sy = (rect.y + (ry as f32 + 0.5) / scale).floor() as i32;
+            if sy < 0 || sy >= atlas_h as i32 {
+                continue;
+            }
+            for rx in 0..out_w {
+                let dx = ox + rx;
+                if dx < 0 || dx >= dst_w as i32 {
+                    continue;
+                }
+                let sx = (rect.x + (rx as f32 + 0.5) / scale).floor() as i32;
+                if sx < 0 || sx >= atlas_w as i32 {
+                    continue;
+                }
+                let si = ((sy as usize * atlas_w as usize) + sx as usize) * 4;
+                let di = ((dy as usize * dst_w as usize) + dx as usize) * 4;
+                if si + 4 > atlas_rgba.len() || di + 4 > dst_rgba.len() {
+                    continue;
+                }
+                let sa = atlas_rgba[si + 3] as f32 / 255.0;
+                if sa <= 0.0 {
+                    continue;
+                }
+                let inv_a = 1.0 - sa;
+                for c in 0..3 {
+                    let s = atlas_rgba[si + c] as f32;
+                    let b = dst_rgba[di + c] as f32;
+                    dst_rgba[di + c] = (s * sa + b * inv_a).clamp(0.0, 255.0).round() as u8;
+                }
+                let da = dst_rgba[di + 3] as f32 / 255.0;
+                dst_rgba[di + 3] = ((sa + da * inv_a) * 255.0).clamp(0.0, 255.0).round() as u8;
+            }
+        }
+    }
+}
+
+/// CPU-side scene descriptor attaching an active dynamic 3D cockpit gauge to `SceneData`.
+#[derive(Debug, Clone)]
+pub struct RbrHudGaugeSceneTarget {
+    /// Index into `SceneData::textures` whose GPU `TextureView` will be replaced by the live RT.
+    pub tex_idx: usize,
+    /// Original remapped texture dimensions (coordinate space of `config` drawables & `DirtyRegion`s).
+    pub orig_width: u32,
+    pub orig_height: u32,
+    /// Clean base RGBA8 pixels (already migrated & with `Permanent` drawables baked).
+    pub base_rgba: Vec<u8>,
+    /// Atlas RGBA8 pixels.
+    pub atlas_width: u32,
+    pub atlas_height: u32,
+    pub atlas_rgba: Vec<u8>,
+    pub atlas: RbrHudAtlas,
+    pub config: RbrHudGaugeConfig,
+}
+
+// ---------------------------------------------------------------------------
+// Shared GPU Pipeline Factory
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct RbrHudUniformRaw {
+    params: [f32; 4],
+}
+
+fn create_rbrhud_pipeline(
+    device: &wgpu::Device,
+    color_format: wgpu::TextureFormat,
+    bgl: &wgpu::BindGroupLayout,
+    label: &str,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("rbrhud_shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("rbrhud.wgsl").into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[bgl],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_rbrhud"),
+            buffers: &[RbrHudVertex::layout()],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_rbrhud"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn create_rbrhud_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("rbrhud_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
+fn downsample_rgba8_if_needed(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    max_dim: u32,
+) -> (u32, u32, std::borrow::Cow<'_, [u8]>) {
+    if w <= max_dim && h <= max_dim {
+        return (w, h, std::borrow::Cow::Borrowed(rgba));
+    }
+    let scale = (max_dim as f32 / w.max(h) as f32).min(1.0);
+    let nw = ((w as f32 * scale).floor() as u32).clamp(1, max_dim);
+    let nh = ((h as f32 * scale).floor() as u32).clamp(1, max_dim);
+    let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    for dy in 0..nh {
+        let sy = ((dy as u64 * h as u64) / nh as u64) as u32;
+        for dx in 0..nw {
+            let sx = ((dx as u64 * w as u64) / nw as u64) as u32;
+            let si = ((sy as usize * w as usize) + sx as usize) * 4;
+            let di = ((dy as usize * nw as usize) + dx as usize) * 4;
+            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+        }
+    }
+    (nw, nh, std::borrow::Cow::Owned(out))
+}
+
+fn upload_srgb_rgba8_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w.max(1) * 4),
+            rows_per_image: Some(h.max(1)),
+        },
+        wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
+    );
+    tex
+}
+
+// ---------------------------------------------------------------------------
+// 3D Cockpit Gauge Offscreen RT Renderer
+// ---------------------------------------------------------------------------
+
+struct GaugeTargetGpu {
+    orig_w: u32,
+    orig_h: u32,
+    gpu_w: u32,
+    gpu_h: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+    base_tex: wgpu::Texture,
+    live_tex: wgpu::Texture,
+    live_view: wgpu::TextureView,
+    atlas_bg: wgpu::BindGroup,
+    atlas: RbrHudAtlas,
+    config: RbrHudGaugeConfig,
+    eval_state: RbrHudEvalState,
+}
+
+/// GPU offscreen RT renderer updating RSF 3D cockpit gauges each frame before the 3D scene pass.
+pub(crate) struct RbrHudGaugeRenderer {
+    bgl: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    uniform_buf: wgpu::Buffer,
+    vertex_buf: wgpu::Buffer,
+    vertex_cap: usize,
+    targets: Vec<GaugeTargetGpu>,
+    pub active_mode: u32,
+    pub max_mode: u32,
+    pub last_vertex_count: usize,
+    scratch_verts: Vec<RbrHudVertex>,
+}
+
+impl RbrHudGaugeRenderer {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let bgl = create_rbrhud_bgl(device);
+        let pipeline = create_rbrhud_pipeline(
+            device,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &bgl,
+            "rbrhud_gauge_rt_pipeline",
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rbrhud_gauge_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let uniform_raw = RbrHudUniformRaw {
+            params: [0.0, 0.0, 0.0, 0.0], // Target is `Rgba8UnormSrgb` -> hardware sRGB encode
+        };
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rbrhud_gauge_uniform"),
+            size: std::mem::size_of::<RbrHudUniformRaw>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        uniform_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::bytes_of(&uniform_raw));
+        uniform_buf.unmap();
+
+        let vertex_cap = 2048;
+        let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rbrhud_gauge_vb"),
+            size: (vertex_cap * std::mem::size_of::<RbrHudVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            bgl,
+            pipeline,
+            sampler,
+            uniform_buf,
+            vertex_buf,
+            vertex_cap,
+            targets: Vec::new(),
+            active_mode: 1,
+            max_mode: 1,
+            last_vertex_count: 0,
+            scratch_verts: Vec::new(),
+        }
+    }
+
+    /// Rebuilds GPU RT targets for `scene.rbrhud_gauges` and returns a map of
+    /// `tex_idx -> live TextureView` to slot directly into `SceneGpuResources`.
+    pub fn load_for_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneData,
+    ) -> BTreeMap<usize, wgpu::TextureView> {
+        self.targets.clear();
+        self.active_mode = 1;
+        self.max_mode = 1;
+        self.last_vertex_count = 0;
+
+        let mut view_overrides = BTreeMap::new();
+        let max_dim = device.limits().max_texture_dimension_2d.max(1024);
+
+        for tgt in &scene.rbrhud_gauges {
+            let (gpu_w, gpu_h, base_bytes) =
+                downsample_rgba8_if_needed(&tgt.base_rgba, tgt.orig_width, tgt.orig_height, max_dim);
+            let (ag_w, ag_h, atlas_bytes) = downsample_rgba8_if_needed(
+                &tgt.atlas_rgba,
+                tgt.atlas_width,
+                tgt.atlas_height,
+                max_dim,
+            );
+
+            let base_tex = upload_srgb_rgba8_texture(
+                device,
+                queue,
+                "rbrhud_gauge_base",
+                gpu_w,
+                gpu_h,
+                &base_bytes,
+                wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            );
+            let live_tex = upload_srgb_rgba8_texture(
+                device,
+                queue,
+                "rbrhud_gauge_live_rt",
+                gpu_w,
+                gpu_h,
+                &base_bytes,
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+            let live_view = live_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let scene_view = live_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let atlas_tex = upload_srgb_rgba8_texture(
+                device,
+                queue,
+                "rbrhud_gauge_atlas",
+                ag_w,
+                ag_h,
+                &atlas_bytes,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            );
+            let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let atlas_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rbrhud_gauge_atlas_bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.uniform_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            self.max_mode = self.max_mode.max(tgt.config.max_mode);
+            view_overrides.insert(tgt.tex_idx, scene_view);
+            self.targets.push(GaugeTargetGpu {
+                orig_w: tgt.orig_width,
+                orig_h: tgt.orig_height,
+                gpu_w,
+                gpu_h,
+                atlas_w: tgt.atlas_width,
+                atlas_h: tgt.atlas_height,
+                base_tex,
+                live_tex,
+                live_view,
+                atlas_bg,
+                eval_state: RbrHudEvalState::new(tgt.config.drawables.len()),
+                atlas: tgt.atlas.clone(),
+                config: tgt.config.clone(),
+            });
+        }
+        view_overrides
+    }
+
+    pub fn target_count(&self) -> usize {
+        self.targets.len()
+    }
+
+    pub fn cycle_mode(&mut self) -> u32 {
+        let max_m = self.max_mode.max(1);
+        self.active_mode = if self.active_mode >= max_m {
+            1
+        } else {
+            self.active_mode + 1
+        };
+        self.active_mode
+    }
+
+    pub fn set_mode(&mut self, mode: u32) {
+        self.active_mode = mode.clamp(1, self.max_mode.max(1));
+    }
+
+    /// Updates all active 3D cockpit gauge RTs (`DirtyRegion` copy + batched 2D draw pass).
+    pub fn render_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        telem: &RbrHudTelemetrySnapshot,
+        dt_s: f32,
+    ) {
+        self.last_vertex_count = 0;
+        if self.targets.is_empty() {
+            return;
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(self.targets.len());
+        self.scratch_verts.clear();
+
+        for tgt in &mut self.targets {
+            let sx = tgt.gpu_w as f32 / tgt.orig_w.max(1) as f32;
+            let sy = tgt.gpu_h as f32 / tgt.orig_h.max(1) as f32;
+
+            // Step 1: restore clean base pixels inside each `DirtyRegion`.
+            for dr in &tgt.config.dirty_regions {
+                let x0 = ((dr.left as f32 * sx).floor() as u32).min(tgt.gpu_w);
+                let y0 = ((dr.top as f32 * sy).floor() as u32).min(tgt.gpu_h);
+                let x1 = ((dr.right as f32 * sx).ceil() as u32).min(tgt.gpu_w);
+                let y1 = ((dr.bottom as f32 * sy).ceil() as u32).min(tgt.gpu_h);
+                let cw = x1.saturating_sub(x0);
+                let ch = y1.saturating_sub(y0);
+                if cw > 0 && ch > 0 {
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tgt.base_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tgt.live_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: cw,
+                            height: ch,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
+
+            // Step 2: evaluate drawables into shared vertex slice.
+            let v_start = self.scratch_verts.len();
+            emit_drawables_triangles(
+                &tgt.config.drawables,
+                &tgt.config.effects,
+                &tgt.atlas,
+                telem,
+                &mut tgt.eval_state,
+                dt_s,
+                RbrHudDrawSurfaceParams {
+                    target_w: tgt.gpu_w as f32,
+                    target_h: tgt.gpu_h as f32,
+                    atlas_w: tgt.atlas_w as f32,
+                    atlas_h: tgt.atlas_h as f32,
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    elem_scale_x: sx,
+                    elem_scale_y: sy,
+                    opacity: 1.0,
+                    active_mode: self.active_mode,
+                    auto_hide_when_no_damage: false,
+                    auto_hide_time_s: 0.0,
+                },
+                &mut self.scratch_verts,
+            );
+            let v_end = self.scratch_verts.len();
+            ranges.push((v_start, v_end));
+        }
+
+        if self.scratch_verts.is_empty() {
+            return;
+        }
+        self.last_vertex_count = self.scratch_verts.len();
+        if self.scratch_verts.len() > self.vertex_cap {
+            self.vertex_cap = self.scratch_verts.len().next_power_of_two();
+            self.vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rbrhud_gauge_vb"),
+                size: (self.vertex_cap * std::mem::size_of::<RbrHudVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&self.scratch_verts));
+
+        for (tgt, (v_start, v_end)) in self.targets.iter().zip(ranges) {
+            if v_end <= v_start {
+                continue;
+            }
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rbrhud_gauge_rt_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &tgt.live_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&self.pipeline);
+            rpass.set_bind_group(0, &tgt.atlas_bg, &[]);
+            rpass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+            rpass.draw(v_start as u32..v_end as u32, 0..1);
+        }
+    }
+
+    /// Copies the live GPU RT texture of `target_idx` to CPU RGBA8 bytes for GPU verification tests.
+    pub fn readback_target_rgba8(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_idx: usize,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let tgt = self.targets.get(target_idx)?;
+        let w = tgt.gpu_w;
+        let h = tgt.gpu_h;
+        let unpadded_bpr = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buf_size = u64::from(padded_bpr) * u64::from(h);
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rbrhud_gauge_readback"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rbrhud_gauge_readback_enc"),
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tgt.live_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().ok()?.ok()?;
+        let data = slice.get_mapped_range();
+        let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+        for row in 0..h as usize {
+            let src_off = row * padded_bpr as usize;
+            let dst_off = row * unpadded_bpr as usize;
+            out[dst_off..dst_off + unpadded_bpr as usize]
+                .copy_from_slice(&data[src_off..src_off + unpadded_bpr as usize]);
+        }
+        drop(data);
+        staging.unmap();
+        Some((w, h, out))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2D Screen-Space Overlay Renderer (Lazy Per-Atlas Cache; 0 MB VRAM When Off)
+// ---------------------------------------------------------------------------
+
+struct CachedOverlayAtlasGpu {
+    width: u32,
+    height: u32,
+    bind_group: wgpu::BindGroup,
+}
+
+struct ActiveOverlayElement {
+    xpos: f32,
+    ypos: f32,
+    scale: f32,
+    opacity: f32,
+    transition_in: RbrHudTransition,
+    element: RbrHudElement,
+    atlas: RbrHudAtlas,
+    atlas_tex_path: PathBuf,
+    eval_state: RbrHudEvalState,
+}
+
+/// GPU 2D screen-space renderer for RSF `Plugins/RBRHUD/Overlays/*.ini` presets.
+///
+/// Allocates zero atlas textures while `pack == RbrHudOverlayPack::Off`.
+pub(crate) struct RbrHudOverlayRenderer {
+    bgl: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    uniform_buf: wgpu::Buffer,
+    vertex_buf: wgpu::Buffer,
+    vertex_cap: usize,
+    game_root: Option<PathBuf>,
+    config: RbrHudConfig,
+    loaded_key: Option<(RbrHudOverlayPack, RbrHudPhase)>,
+    elements: Vec<ActiveOverlayElement>,
+    phase_elapsed_s: f32,
+    /// Lazy GPU texture cache keyed by canonicalized atlas image path (`0` entries when `Off`).
+    atlas_cache: BTreeMap<PathBuf, CachedOverlayAtlasGpu>,
+    pub last_vertex_count: usize,
+    scratch_verts: Vec<RbrHudVertex>,
+}
+
+impl RbrHudOverlayRenderer {
+    pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
+        let bgl = create_rbrhud_bgl(device);
+        let pipeline = create_rbrhud_pipeline(device, color_format, &bgl, "rbrhud_overlay_pipeline");
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("rbrhud_overlay_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let encode_srgb = if color_format.is_srgb() { 0.0 } else { 1.0 };
+        let uniform_raw = RbrHudUniformRaw {
+            params: [encode_srgb, 0.0, 0.0, 0.0],
+        };
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rbrhud_overlay_uniform"),
+            size: std::mem::size_of::<RbrHudUniformRaw>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        uniform_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::bytes_of(&uniform_raw));
+        uniform_buf.unmap();
+
+        let vertex_cap = 2048;
+        let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rbrhud_overlay_vb"),
+            size: (vertex_cap * std::mem::size_of::<RbrHudVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            bgl,
+            pipeline,
+            sampler,
+            uniform_buf,
+            vertex_buf,
+            vertex_cap,
+            game_root: None,
+            config: RbrHudConfig::default(),
+            loaded_key: None,
+            elements: Vec::new(),
+            phase_elapsed_s: 0.0,
+            atlas_cache: BTreeMap::new(),
+            last_vertex_count: 0,
+            scratch_verts: Vec::new(),
+        }
+    }
+
+    pub fn set_game_root(&mut self, root: Option<&Path>) {
+        let same = match (self.game_root.as_deref(), root) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.game_root = root.map(Path::to_path_buf);
+        self.config = root.map(RbrHudConfig::load_or_default).unwrap_or_default();
+        self.loaded_key = None;
+        self.elements.clear();
+        self.atlas_cache.clear();
+    }
+
+    pub fn reset_timers(&mut self) {
+        self.phase_elapsed_s = 0.0;
+        for el in &mut self.elements {
+            el.eval_state.reset();
+        }
+    }
+
+    pub fn cached_atlas_count(&self) -> usize {
+        self.atlas_cache.len()
+    }
+
+    fn ensure_loaded(&mut self, pack: RbrHudOverlayPack, phase: RbrHudPhase) {
+        if pack == RbrHudOverlayPack::Off {
+            self.loaded_key = None;
+            self.elements.clear();
+            return;
+        }
+        if self.loaded_key == Some((pack, phase)) {
+            return;
+        }
+        self.loaded_key = Some((pack, phase));
+        self.elements.clear();
+        self.phase_elapsed_s = 0.0;
+
+        let Some(root) = self.game_root.as_deref() else {
+            return;
+        };
+        let Some(hud_root) = rbrhud_root(root) else {
+            return;
+        };
+        let Some(preset_name) = pack.preset_filename(phase, &self.config) else {
+            return;
+        };
+        let Some(overlays_dir) = resolve_path_ci(&hud_root, "Overlays") else {
+            return;
+        };
+        let Some(elems_dir) = resolve_path_ci(&hud_root, "OverlayElements") else {
+            return;
+        };
+        let Some(preset_path) = resolve_path_ci(&overlays_dir, &preset_name) else {
+            return;
+        };
+        let Ok(preset_bytes) = fs::read(&preset_path) else {
+            return;
+        };
+        let Ok(preset) = RbrHudOverlayPreset::parse(&String::from_utf8_lossy(&preset_bytes)) else {
+            return;
+        };
+
+        for entry in preset.entries {
+            let Some(el_path) = resolve_path_ci(&elems_dir, &entry.element_rel) else {
+                continue;
+            };
+            let Ok(el_bytes) = fs::read(&el_path) else {
+                continue;
+            };
+            let Ok(element) = RbrHudElement::parse(&String::from_utf8_lossy(&el_bytes)) else {
+                continue;
+            };
+            let Some(atlas_ini_path) = resolve_path_ci(&elems_dir, &element.atlas_rel) else {
+                continue;
+            };
+            let Ok(atlas_bytes) = fs::read(&atlas_ini_path) else {
+                continue;
+            };
+            let Ok(atlas) = RbrHudAtlas::parse(&String::from_utf8_lossy(&atlas_bytes)) else {
+                continue;
+            };
+            let Some(atlas_tex_path) = resolve_path_ci(&elems_dir, &atlas.texture_rel) else {
+                continue;
+            };
+            let draw_len = element.drawables.len();
+            self.elements.push(ActiveOverlayElement {
+                xpos: entry.xpos,
+                ypos: entry.ypos,
+                scale: entry.scale,
+                opacity: entry.opacity,
+                transition_in: entry.transition_in,
+                element,
+                atlas,
+                atlas_tex_path,
+                eval_state: RbrHudEvalState::new(draw_len),
+            });
+        }
+    }
+
+    fn ensure_atlas_gpu(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        uniform_buf: &wgpu::Buffer,
+        cache: &mut BTreeMap<PathBuf, CachedOverlayAtlasGpu>,
+        path: &Path,
+    ) -> Option<(u32, u32)> {
+        if let Some(c) = cache.get(path) {
+            return Some((c.width, c.height));
+        }
+        let (orig_w, orig_h, rgba) = load_rgba8_image(path)?;
+        let max_dim = device.limits().max_texture_dimension_2d.max(1024);
+        let (gw, gh, bytes) = downsample_rgba8_if_needed(&rgba, orig_w, orig_h, max_dim);
+        let tex = upload_srgb_rgba8_texture(
+            device,
+            queue,
+            "rbrhud_overlay_atlas",
+            gw,
+            gh,
+            &bytes,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rbrhud_overlay_atlas_bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+            ],
+        });
+        cache.insert(
+            path.to_path_buf(),
+            CachedOverlayAtlasGpu {
+                width: orig_w,
+                height: orig_h,
+                bind_group,
+            },
+        );
+        Some((orig_w, orig_h))
+    }
+
+    /// Renders active 2D RBRHUD overlays onto `target_view` (no-op with 0 VRAM if `Off` or hidden).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        viewport: (u32, u32),
+        pack: RbrHudOverlayPack,
+        phase: RbrHudPhase,
+        telem: &RbrHudTelemetrySnapshot,
+        dt_s: f32,
+        visible: bool,
+    ) {
+        self.last_vertex_count = 0;
+        if !visible || pack == RbrHudOverlayPack::Off || viewport.0 == 0 || viewport.1 == 0 {
+            return;
+        }
+        self.ensure_loaded(pack, phase);
+        if self.elements.is_empty() {
+            return;
+        }
+        let dt = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        self.phase_elapsed_s += dt;
+        let trans_time = match phase {
+            RbrHudPhase::PreReplay | RbrHudPhase::InReplay | RbrHudPhase::PostReplay => {
+                self.config.replay_overlay_transition_time_s
+            }
+            _ => self.config.race_overlay_transition_time_s,
+        };
+        let safe = compute_safe_box_16_9(viewport.0 as f32, viewport.1 as f32);
+
+        self.scratch_verts.clear();
+        let mut batches: Vec<(PathBuf, usize, usize)> = Vec::new();
+
+        for el in &mut self.elements {
+            let Some((atlas_w, atlas_h)) = Self::ensure_atlas_gpu(
+                device,
+                queue,
+                &self.bgl,
+                &self.sampler,
+                &self.uniform_buf,
+                &mut self.atlas_cache,
+                &el.atlas_tex_path,
+            ) else {
+                continue;
+            };
+            let trans_alpha = match el.transition_in {
+                RbrHudTransition::Fade if trans_time > 1e-3 => {
+                    (self.phase_elapsed_s / trans_time).clamp(0.0, 1.0)
+                }
+                _ => 1.0,
+            };
+            let ([ox, oy], elem_scale) =
+                overlay_element_origin_and_scale(safe, el.xpos, el.ypos, el.scale);
+            let v_start = self.scratch_verts.len();
+            emit_drawables_triangles(
+                &el.element.drawables,
+                &el.element.effects,
+                &el.atlas,
+                telem,
+                &mut el.eval_state,
+                dt,
+                RbrHudDrawSurfaceParams {
+                    target_w: viewport.0 as f32,
+                    target_h: viewport.1 as f32,
+                    atlas_w: atlas_w as f32,
+                    atlas_h: atlas_h as f32,
+                    origin_x: ox,
+                    origin_y: oy,
+                    elem_scale_x: elem_scale,
+                    elem_scale_y: elem_scale,
+                    opacity: el.opacity * trans_alpha,
+                    active_mode: 1,
+                    auto_hide_when_no_damage: el.element.auto_hide_when_no_damage,
+                    auto_hide_time_s: el.element.auto_hide_time_s,
+                },
+                &mut self.scratch_verts,
+            );
+            let v_end = self.scratch_verts.len();
+            if v_end > v_start {
+                if let Some(last) = batches.last_mut()
+                    && last.0 == el.atlas_tex_path
+                    && last.2 == v_start
+                {
+                    last.2 = v_end;
+                } else {
+                    batches.push((el.atlas_tex_path.clone(), v_start, v_end));
+                }
+            }
+        }
+
+        if self.scratch_verts.is_empty() || batches.is_empty() {
+            return;
+        }
+        self.last_vertex_count = self.scratch_verts.len();
+        if self.scratch_verts.len() > self.vertex_cap {
+            self.vertex_cap = self.scratch_verts.len().next_power_of_two();
+            self.vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rbrhud_overlay_vb"),
+                size: (self.vertex_cap * std::mem::size_of::<RbrHudVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&self.scratch_verts));
+
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rbrhud_overlay_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        rpass.set_pipeline(&self.pipeline);
+        rpass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+        for (atlas_path, v_start, v_end) in batches {
+            if let Some(cached) = self.atlas_cache.get(&atlas_path) {
+                rpass.set_bind_group(0, &cached.bind_group, &[]);
+                rpass.draw(v_start as u32..v_end as u32, 0..1);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbr_formats::rbrhud::{RbrHudDamageDisp, RbrHudDrawableCommon};
+
+    fn dummy_atlas() -> RbrHudAtlas {
+        RbrHudAtlas::parse(
+            "[MAIN]\n\
+             texture=a.png\n\
+             [Objects]\n\
+             bar=0,0,100,20\n\
+             needle=0,20,20,80\n\
+             pie=0,100,100,100\n\
+             [Font]\n\
+             simplefont=0,200,130,20\n",
+        )
+        .expect("dummy atlas")
+    }
+
+    fn base_params() -> RbrHudDrawSurfaceParams {
+        RbrHudDrawSurfaceParams {
+            target_w: 1000.0,
+            target_h: 1000.0,
+            atlas_w: 1000.0,
+            atlas_h: 1000.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            elem_scale_x: 1.0,
+            elem_scale_y: 1.0,
+            opacity: 1.0,
+            active_mode: 1,
+            auto_hide_when_no_damage: false,
+            auto_hide_time_s: 5.0,
+        }
+    }
+
+    #[test]
+    fn expanding_crops_both_rect_and_uv_and_supports_descending_maps() {
+        let atlas = dummy_atlas();
+        let draw = RbrHudDrawable {
+            common: RbrHudDrawableCommon {
+                name: "cd".to_string(),
+                mode: 0,
+                xpos: 100.0,
+                ypos: 100.0,
+                scale: 1.0,
+                rotation_deg: 0.0,
+                colour: [1.0; 4],
+                effects: vec![],
+                effect_eval_or: false,
+            },
+            kind: RbrHudDrawableKind::Expanding {
+                data: "CountdownTimer".to_string(),
+                texture: "bar".to_string(),
+                direction: RbrHudExpandDir::Up,
+                // Descending countdown map: 6.95 -> 0.0, 6.0 -> 1.0
+                points: vec![(6.95, 0.0), (6.0, 1.0)],
+            },
+        };
+        let mut telem = RbrHudTelemetrySnapshot {
+            countdown_timer_s: 6.475, // exact midpoint -> frac = 0.5
+            ..Default::default()
+        };
+        let mut state = RbrHudEvalState::new(1);
+        let mut verts = Vec::new();
+        emit_drawables_triangles(
+            std::slice::from_ref(&draw),
+            &BTreeMap::new(),
+            &atlas,
+            &telem,
+            &mut state,
+            0.016,
+            base_params(),
+            &mut verts,
+        );
+        assert_eq!(verts.len(), 6);
+        // Upward expansion at 50%: top y should move down by 10 px (from 100 -> 110), UV v0 moves from 0.0 -> 0.01.
+        let min_v = verts.iter().map(|v| v.uv[1]).fold(f32::INFINITY, f32::min);
+        let max_v = verts
+            .iter()
+            .map(|v| v.uv[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_v - 0.01).abs() < 1e-4, "expected v0=0.01, got {min_v}");
+        assert!((max_v - 0.02).abs() < 1e-4, "expected v1=0.02, got {max_v}");
+
+        // Below 0.001 skips emitting any vertices.
+        telem.countdown_timer_s = 7.0;
+        verts.clear();
+        emit_drawables_triangles(
+            &[draw],
+            &BTreeMap::new(),
+            &atlas,
+            &telem,
+            &mut state,
+            0.016,
+            base_params(),
+            &mut verts,
+        );
+        assert!(verts.is_empty());
+    }
+
+    #[test]
+    fn rotating_digital_snaps_while_analog_damps_smoothly_and_pie_spans_quadrants() {
+        let atlas = dummy_atlas();
+        let make_rot = |digital: bool| RbrHudDrawable {
+            common: RbrHudDrawableCommon {
+                name: "rot".to_string(),
+                mode: 0,
+                xpos: 500.0,
+                ypos: 500.0,
+                scale: 1.0,
+                rotation_deg: 0.0,
+                colour: [1.0; 4],
+                effects: vec![],
+                effect_eval_or: false,
+            },
+            kind: RbrHudDrawableKind::Rotating {
+                data: "RPM".to_string(),
+                texture: "needle".to_string(),
+                pivot: Some([10.0, 40.0]),
+                points: vec![(0.0, 0.0), (8000.0, 240.0)],
+                digital,
+                rotation_speed: 10.0,
+            },
+        };
+        let mut telem = RbrHudTelemetrySnapshot {
+            rpm: 0.0,
+            ..Default::default()
+        };
+        let mut st_dig = RbrHudEvalState::new(1);
+        let mut st_ana = RbrHudEvalState::new(1);
+        let mut verts = Vec::new();
+        // Frame 0 initializes at 0 deg
+        emit_drawables_triangles(
+            &[make_rot(true)],
+            &BTreeMap::new(),
+            &atlas,
+            &telem,
+            &mut st_dig,
+            0.016,
+            base_params(),
+            &mut verts,
+        );
+        emit_drawables_triangles(
+            &[make_rot(false)],
+            &BTreeMap::new(),
+            &atlas,
+            &telem,
+            &mut st_ana,
+            0.016,
+            base_params(),
+            &mut verts,
+        );
+        // Step jump to 8000 RPM (240 deg)
+        telem.rpm = 8000.0;
+        verts.clear();
+        emit_drawables_triangles(
+            &[make_rot(true)],
+            &BTreeMap::new(),
+            &atlas,
+            &telem,
+            &mut st_dig,
+            0.016,
+            base_params(),
+            &mut verts,
+        );
+        emit_drawables_triangles(
+            &[make_rot(false)],
+            &BTreeMap::new(),
+            &atlas,
+            &telem,
+            &mut st_ana,
+            0.016,
+            base_params(),
+            &mut verts,
+        );
+        assert!((st_dig.needle_state[0].0 - 240.0).abs() < 1e-3);
+        assert!(
+            st_ana.needle_state[0].0 > 0.5 && st_ana.needle_state[0].0 < 200.0,
+            "analog needle must damp smoothly, got {}",
+            st_ana.needle_state[0].0
+        );
+
+        // Pie spanning -19.5..327 deg cuts all 4 diagonal corners (5 fan triangles = 15 verts).
+        let pie = RbrHudDrawable {
+            common: RbrHudDrawableCommon {
+                name: "pie".to_string(),
+                mode: 0,
+                xpos: 200.0,
+                ypos: 200.0,
+                scale: 1.0,
+                rotation_deg: 0.0,
+                colour: [1.0; 4],
+                effects: vec![],
+                effect_eval_or: false,
+            },
+            kind: RbrHudDrawableKind::Pie {
+                data: "RPM".to_string(),
+                texture: "pie".to_string(),
+                points: vec![(0.0, -19.5), (8000.0, 327.0)],
+            },
+        };
+        verts.clear();
+        let mut st_pie = RbrHudEvalState::new(1);
+        emit_drawables_triangles(
+            &[pie],
+            &BTreeMap::new(),
+            &atlas,
+            &telem,
+            &mut st_pie,
+            0.016,
+            base_params(),
+            &mut verts,
+        );
+        assert_eq!(verts.len(), 15, "4 corner splits -> 5 radial triangles (15 verts)");
+    }
+
+    #[test]
+    fn damage_modes_beamng_invalid_guard_autohide_and_multi_effect_and() {
+        let atlas = dummy_atlas();
+        let mut telem = RbrHudTelemetrySnapshot {
+            damage_radiator: 1,
+            damage_engine: 4,
+            rpm: 6500.0,
+            gear_upshift_rpm: 6800.0,
+            ..Default::default()
+        };
+        let parts = vec!["DamageRadiator".to_string(), "DamageEngine".to_string()];
+        assert_eq!(eval_damage_level(&parts, RbrHudDamageCalcMode::Max, &telem), 4);
+        assert_eq!(eval_damage_level(&parts, RbrHudDamageCalcMode::Avg, &telem), 2);
+        assert_eq!(eval_damage_level(&parts, RbrHudDamageCalcMode::Min, &telem), 1);
+        assert_eq!(
+            eval_damage_level(&parts, RbrHudDamageCalcMode::Invalid(84), &telem),
+            0,
+            "BeamNG invalid mode=84 must evaluate to 0 (default colour fallback)"
+        );
+
+        // `UpShift` signed delta (`6500 - 6800 = -300`, falsy for bool, >= -400 for threshold)
+        assert!((telem.eval_numeric("UpShift").unwrap() - (-300.0)).abs() < 1e-3);
+        assert!(!telem.eval_bool("UpShift"));
+        assert!(telem.eval_predicate("UpShift", &RbrHudPredicate::Threshold(-400.0)));
+        telem.rpm = 6850.0;
+        assert!(telem.eval_bool("UpShift"));
+
+        // `autoHideWhenNoDamage`: hidden on frame 0, reveals on damage level change, hides after 5s.
+        let dmg_draw = RbrHudDrawable {
+            common: RbrHudDrawableCommon {
+                name: "dmg".to_string(),
+                mode: 0,
+                xpos: 0.0,
+                ypos: 0.0,
+                scale: 1.0,
+                rotation_deg: 0.0,
+                colour: [1.0; 4],
+                effects: vec![],
+                effect_eval_or: false,
+            },
+            kind: RbrHudDrawableKind::Damage {
+                texture: "bar".to_string(),
+                parts,
+                levels: [RbrHudDamageDisp {
+                    colour: [1.0, 0.0, 0.0, 1.0],
+                    blink: false,
+                }; 5],
+                calc_mode: RbrHudDamageCalcMode::Max,
+            },
+        };
+        let mut p = base_params();
+        p.auto_hide_when_no_damage = true;
+        p.auto_hide_time_s = 5.0;
+        let mut st = RbrHudEvalState::new(1);
+        let mut verts = Vec::new();
+        emit_drawables_triangles(std::slice::from_ref(&dmg_draw), &BTreeMap::new(), &atlas, &telem, &mut st, 0.016, p, &mut verts);
+        assert!(verts.is_empty(), "frame 0 must stay hidden");
+
+        telem.damage_engine = 5;
+        emit_drawables_triangles(std::slice::from_ref(&dmg_draw), &BTreeMap::new(), &atlas, &telem, &mut st, 0.016, p, &mut verts);
+        assert_eq!(verts.len(), 6, "damage transition must reveal widget");
+
+        // Advance > 5.0 s in 0.25 s steps (dt is capped to 1/3 s) -> auto-hides again!
+        for _ in 0..22 {
+            verts.clear();
+            emit_drawables_triangles(std::slice::from_ref(&dmg_draw), &BTreeMap::new(), &atlas, &telem, &mut st, 0.25, p, &mut verts);
+        }
+        assert!(verts.is_empty(), "widget must hide again after 5.0 s");
+
+        // Multi-effect `AND`: `Show(true)` AND `Hide(true -> false)` = hidden.
+        let mut effs = BTreeMap::new();
+        effs.insert(
+            "e1".to_string(),
+            RbrHudEffect {
+                name: "e1".to_string(),
+                flags: RbrHudEffectFlags(RbrHudEffectFlags::SHOW),
+                data: "CountdownEnded".to_string(),
+                predicate: RbrHudPredicate::Truthy,
+                blink_speed_ms: 500.0,
+                pulse_speed_ms: 500.0,
+                new_colour: [1.0; 4],
+            },
+        );
+        effs.insert(
+            "e2".to_string(),
+            RbrHudEffect {
+                name: "e2".to_string(),
+                flags: RbrHudEffectFlags(RbrHudEffectFlags::HIDE),
+                data: "UpShift".to_string(),
+                predicate: RbrHudPredicate::Truthy,
+                blink_speed_ms: 500.0,
+                pulse_speed_ms: 500.0,
+                new_colour: [1.0; 4],
+            },
+        );
+        let static_d = RbrHudDrawable {
+            common: RbrHudDrawableCommon {
+                name: "s".to_string(),
+                mode: 0,
+                xpos: 0.0,
+                ypos: 0.0,
+                scale: 1.0,
+                rotation_deg: 0.0,
+                colour: [1.0; 4],
+                effects: vec!["e1".to_string(), "e2".to_string()],
+                effect_eval_or: false,
+            },
+            kind: RbrHudDrawableKind::Static {
+                texture: "bar".to_string(),
+            },
+        };
+        verts.clear();
+        let mut st2 = RbrHudEvalState::new(1);
+        emit_drawables_triangles(std::slice::from_ref(&static_d), &effs, &atlas, &telem, &mut st2, 0.016, base_params(), &mut verts);
+        assert!(verts.is_empty(), "AND of Show(true) and Hide(true) must hide");
+        telem.rpm = 5000.0; // UpShift now false -> Hide(false)=true -> Show(true) AND true = visible!
+        emit_drawables_triangles(&[static_d], &effs, &atlas, &telem, &mut st2, 0.016, base_params(), &mut verts);
+        assert_eq!(verts.len(), 6);
+    }
+
+    #[test]
+    fn texture_migrations_rgba_blits_valid_rects_and_skips_malformed() {
+        let mut dst = vec![10u8; 8 * 8 * 4];
+        let src = vec![200u8; 8 * 8 * 4];
+        let table = TextureMigrationTable::parse(
+            "[test.dds]\n\
+             migrations=0.0,0.0,0.5,0.5;0.5,0.75,1.0,0.25;0.25,0.5,0.75,0.5\n",
+        );
+        let applied = apply_texture_migrations_rgba(&mut dst, 8, 8, &src, 8, 8, &table, "test.dds");
+        assert_eq!(applied, 1, "only 1 valid rect should apply; inverted and zero-height skipped");
+        assert_eq!(dst[0], 200, "top-left pixel migrated from src");
+        assert_eq!(dst[(7 * 8 + 7) * 4], 10, "bottom-right pixel untouched");
+    }
+}
