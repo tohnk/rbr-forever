@@ -26666,8 +26666,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             "c_xsara".to_string(),
         );
         worn_rec.set_stage_environment("wet", StageWear::Worn);
-        let mut veh = rbr_physics::VehicleState::default();
-        veh.car_origin_phys = glam::Vec3::ZERO;
+        let veh = rbr_physics::VehicleState {
+            car_origin_phys: glam::Vec3::ZERO,
+            ..rbr_physics::VehicleState::default()
+        };
         worn_rec.record_step(0.0, &veh, &rbr_physics::CarInputs::default(), 0.0);
         let worn_path = tmp_saves.join("worn_wet_run.rbrrpl");
         worn_rec

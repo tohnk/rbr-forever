@@ -634,103 +634,73 @@ fn count_dot_free_exact_k(chunks: &[&str], k: usize) -> DotFreeMatch {
         suffix_subparts[idx] = suffix_subparts[idx + 1] + chunk_parts[idx].len();
     }
 
-    let mut current: Vec<f32> = Vec::with_capacity(k);
-    let mut found: Option<Vec<f32>> = None;
-    let mut ambiguous = false;
-
-    fn dfs(
-        chunk_parts: &[Vec<&str>],
-        suffix_subparts: &[usize],
+    struct DotFreeSearch<'a> {
+        chunk_parts: &'a [Vec<&'a str>],
+        suffix_subparts: &'a [usize],
         k: usize,
-        ci: usize,
-        pi: usize,
-        current: &mut Vec<f32>,
-        found: &mut Option<Vec<f32>>,
-        ambiguous: &mut bool,
-    ) {
-        if *ambiguous {
-            return;
-        }
-        if ci == chunk_parts.len() {
-            if current.len() == k {
-                if found.is_some() {
-                    *ambiguous = true;
-                } else {
-                    *found = Some(current.clone());
-                }
-            }
-            return;
-        }
-        let parts = &chunk_parts[ci];
-        if pi == parts.len() {
-            dfs(
-                chunk_parts,
-                suffix_subparts,
-                k,
-                ci + 1,
-                0,
-                current,
-                found,
-                ambiguous,
-            );
-            return;
-        }
-        let rem_comps = k - current.len();
-        let rem_subparts = (parts.len() - pi) + suffix_subparts[ci + 1];
-        let rem_chunks = chunk_parts.len() - ci;
-        let min_comps = rem_chunks.max(rem_subparts.div_ceil(2));
-        if rem_comps < min_comps || rem_comps > rem_subparts {
-            return;
-        }
-        if let Some(v) = parse_bare_dot_free_float(parts[pi]) {
-            current.push(v);
-            dfs(
-                chunk_parts,
-                suffix_subparts,
-                k,
-                ci,
-                pi + 1,
-                current,
-                found,
-                ambiguous,
-            );
-            current.pop();
-            if *ambiguous {
+        current: Vec<f32>,
+        found: Option<Vec<f32>>,
+        ambiguous: bool,
+    }
+
+    impl DotFreeSearch<'_> {
+        fn dfs(&mut self, ci: usize, pi: usize) {
+            if self.ambiguous {
                 return;
             }
-        }
-        if pi + 1 < parts.len()
-            && let Some(v) = parse_eu_decimal_pair(parts[pi], parts[pi + 1])
-        {
-            current.push(v);
-            dfs(
-                chunk_parts,
-                suffix_subparts,
-                k,
-                ci,
-                pi + 2,
-                current,
-                found,
-                ambiguous,
-            );
-            current.pop();
+            if ci == self.chunk_parts.len() {
+                if self.current.len() == self.k {
+                    if self.found.is_some() {
+                        self.ambiguous = true;
+                    } else {
+                        self.found = Some(self.current.clone());
+                    }
+                }
+                return;
+            }
+            let parts = &self.chunk_parts[ci];
+            if pi == parts.len() {
+                self.dfs(ci + 1, 0);
+                return;
+            }
+            let rem_comps = self.k - self.current.len();
+            let rem_subparts = (parts.len() - pi) + self.suffix_subparts[ci + 1];
+            let rem_chunks = self.chunk_parts.len() - ci;
+            let min_comps = rem_chunks.max(rem_subparts.div_ceil(2));
+            if rem_comps < min_comps || rem_comps > rem_subparts {
+                return;
+            }
+            if let Some(v) = parse_bare_dot_free_float(parts[pi]) {
+                self.current.push(v);
+                self.dfs(ci, pi + 1);
+                self.current.pop();
+                if self.ambiguous {
+                    return;
+                }
+            }
+            if pi + 1 < parts.len()
+                && let Some(v) = parse_eu_decimal_pair(parts[pi], parts[pi + 1])
+            {
+                self.current.push(v);
+                self.dfs(ci, pi + 2);
+                self.current.pop();
+            }
         }
     }
 
-    dfs(
-        &chunk_parts,
-        &suffix_subparts,
+    let mut search = DotFreeSearch {
+        chunk_parts: &chunk_parts,
+        suffix_subparts: &suffix_subparts,
         k,
-        0,
-        0,
-        &mut current,
-        &mut found,
-        &mut ambiguous,
-    );
+        current: Vec::with_capacity(k),
+        found: None,
+        ambiguous: false,
+    };
+    search.dfs(0, 0);
 
-    if ambiguous {
+    if search.ambiguous {
         DotFreeMatch::Ambiguous
-    } else if let Some(v) = found {
+    } else if let Some(v) = search.found {
         DotFreeMatch::Unique(v)
     } else {
         DotFreeMatch::None

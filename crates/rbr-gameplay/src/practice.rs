@@ -263,6 +263,8 @@ mod tests {
             session: StageSessionSnapshot {
                 race_time_s,
                 penalties_s: 0.0,
+                hud_clock_s: race_time_s,
+                race_time_f64_s: f64::from(race_time_s),
                 false_start: false,
                 split1_s: None,
                 split2_s: None,

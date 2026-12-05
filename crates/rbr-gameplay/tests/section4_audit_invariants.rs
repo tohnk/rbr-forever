@@ -3736,16 +3736,20 @@ fn def_s4_1_direct_api_nan_inf_negative_hardening() {
     assert_eq!(inf_node.base_repair_time_s(), 0.0);
 
     // 2. VehicleDamageState::overall_damage_01: NaN channel must not poison aggregate.
-    let mut poisoned_dmg = VehicleDamageState::default();
-    poisoned_dmg.radiator_damage = f32::NAN;
-    poisoned_dmg.engine_health = f32::NEG_INFINITY;
+    let poisoned_dmg = VehicleDamageState {
+        radiator_damage: f32::NAN,
+        engine_health: f32::NEG_INFINITY,
+        ..VehicleDamageState::default()
+    };
     let ov = poisoned_dmg.overall_damage_01();
     assert!(ov.is_finite() && (0.0..=1.0).contains(&ov), "got {ov}");
 
     // 3. ServiceParkSession: poisoned item durations & u32::MAX allowed_minutes.
-    let mut dmg = VehicleDamageState::default();
-    dmg.radiator_damage = 0.8;
-    dmg.turbo_damage = 0.6;
+    let dmg = VehicleDamageState {
+        radiator_damage: 0.8,
+        turbo_damage: 0.6,
+        ..VehicleDamageState::default()
+    };
     let mut sp = ServiceParkSession::from_damage("Test".to_string(), 0, None, &dmg, 20, 2, 4);
     sp.items[0].repair_time_s = f32::NAN;
     sp.items[1].repair_time_s = -500.0;
@@ -3869,7 +3873,7 @@ fn def_s4_2_stage_a_exact_single_f32_chud_140_parity_and_external_mutation_resyn
         "Harwood".to_string(),
         10,
         dl.clone(),
-        markers.clone(),
+        markers,
         PaceNoteScheduler::new(
             Vec::new(),
             PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
@@ -3928,7 +3932,7 @@ fn def_s4_2_stage_a_exact_single_f32_chud_140_parity_and_external_mutation_resyn
         "Harwood".to_string(),
         10,
         dl.clone(),
-        markers.clone(),
+        markers,
         PaceNoteScheduler::new(
             Vec::new(),
             PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
