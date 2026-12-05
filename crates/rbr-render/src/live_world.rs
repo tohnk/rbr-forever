@@ -349,6 +349,7 @@ fn load_character_cached(
                 start_clock_lamp: None,
                 animated_char_idx: Some(char_idx),
                 source_prop_id: None,
+                car_wear_flags: 0,
             });
             continue;
         }
@@ -411,6 +412,7 @@ fn load_character_cached(
                 start_clock_lamp: None,
                 animated_char_idx: Some(char_idx),
                 source_prop_id: None,
+                car_wear_flags: 0,
             });
         }
     }

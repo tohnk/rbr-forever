@@ -3060,6 +3060,18 @@ fn sync_renderer_to_sim_localized(
     renderer.set_knocked_props(rig.sim.knocked_props());
     renderer.update_dynamic_props(&prop_items);
     renderer.update_car_deformation(&st.damage.deform_zones, st.damage.deform_revision);
+    let mud_rgb_srgb = match rig.sim.config.surface {
+        rbr_physics::StageSurface::Snow => [0.66, 0.69, 0.73],
+        rbr_physics::StageSurface::Tarmac => [0.24, 0.22, 0.20],
+        rbr_physics::StageSurface::Gravel => [0.270_588, 0.223_529, 0.137_255],
+    };
+    let window_cracks = [
+        st.damage.windshield_damage.clamp(0.0, 1.0),
+        ((st.damage.deform_zones[2] - 0.35) / 0.55).clamp(0.0, 1.0),
+        ((st.damage.deform_zones[4] - 0.40) / 0.50).clamp(0.0, 1.0),
+        ((st.damage.deform_zones[3] - 0.40) / 0.50).clamp(0.0, 1.0),
+    ];
+    renderer.set_car_wear(st.car_mud_amount, mud_rgb_srgb, window_cracks);
 
     // Sync interior crew visibility, LM_Driver.ini animation, rearview mirror RTT, and 3D START_CLOCK.
     renderer.set_hide_driver_in_cockpit(rig.cam_mode == DriveCameraMode::Cockpit);
@@ -3136,6 +3148,7 @@ fn sync_renderer_to_replay_pose_localized(
     );
     let steer_wheel_rad = (pose.frame.wheel_steer[0] * 8.5).clamp(-4.71, 4.71);
     renderer.set_steering_wheel_angle(steer_wheel_rad);
+    renderer.set_car_wear(0.0, [0.270_588, 0.223_529, 0.137_255], [0.0; 4]);
     renderer.set_driver_anim_input(DriverAnimInput {
         steer_wheel_angle_rad: steer_wheel_rad,
         gear_shift_timer_s: rrig.gear_shift_timer_s,

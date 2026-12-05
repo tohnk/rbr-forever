@@ -303,10 +303,37 @@ impl SgcDeformData {
         zone_damage: &[f32; 64],
         out_positions: &mut [[f32; 3]],
     ) -> f32 {
+        self.evaluate_internal(base_positions, zone_damage, out_positions, None)
+    }
+
+    /// Evaluates both deformed vertex positions and retail per-vertex scrape weights
+    /// (`out_scrape[v] = clamp(acc[v] * 0.01, 0.0, 1.0)`, `HedgeHog3D.dll!0x10003b80` Stream 7).
+    ///
+    /// Provenance: hedgehog3d_dll:0x10003b80
+    pub fn evaluate_with_scrape(
+        &self,
+        base_positions: &[[f32; 3]],
+        zone_damage: &[f32; 64],
+        out_positions: &mut [[f32; 3]],
+        out_scrape: &mut [f32],
+    ) -> f32 {
+        self.evaluate_internal(base_positions, zone_damage, out_positions, Some(out_scrape))
+    }
+
+    fn evaluate_internal(
+        &self,
+        base_positions: &[[f32; 3]],
+        zone_damage: &[f32; 64],
+        out_positions: &mut [[f32; 3]],
+        mut out_scrape: Option<&mut [f32]>,
+    ) -> f32 {
         let n = base_positions
             .len()
             .min(self.displacements.len())
             .min(out_positions.len());
+        if let Some(scrape) = out_scrape.as_deref_mut() {
+            scrape.fill(0.0);
+        }
         if n == 0 {
             return 0.0;
         }
@@ -327,6 +354,11 @@ impl SgcDeformData {
         let mut max_disp = 0.0f32;
         for vi in 0..n {
             let a = acc[vi];
+            if let Some(scrape) = out_scrape.as_deref_mut()
+                && vi < scrape.len()
+            {
+                scrape[vi] = (a * 0.01).clamp(0.0, 1.0);
+            }
             let base = base_positions[vi];
             if a > 1e-5 {
                 let d = self.displacements[vi];
@@ -1280,6 +1312,14 @@ mod tests {
         assert!((out[0][1] - 0.20).abs() < 1e-5);
         assert!((out[1][2] + 0.15).abs() < 1e-5);
         assert!((max_d - 0.20).abs() < 1e-5);
+        let mut scrape = [0.0f32; 2];
+        let max_ds = deform.evaluate_with_scrape(&base, &zones, &mut out, &mut scrape);
+        assert!((max_ds - 0.20).abs() < 1e-5);
+        assert!((scrape[0] - 1.0).abs() < 1e-5, "full zone weight -> scrape 1.0");
+        assert!((scrape[1] - 0.5).abs() < 1e-5, "half zone weight -> scrape 0.5");
+        let zero_zones = [0.0f32; 64];
+        let _ = deform.evaluate_with_scrape(&base, &zero_zones, &mut out, &mut scrape);
+        assert_eq!(scrape, [0.0, 0.0], "pristine zones -> scrape 0.0");
 
         let accent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../out/rbr_game/Cars/ACCENT/ACCENT.sgc");

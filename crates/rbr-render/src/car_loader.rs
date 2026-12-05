@@ -13,9 +13,10 @@ use rbr_formats::sgc::{SgcCarPartKind, SgcMaterial, SgcMesh, SgcScene, SgcWiperS
 
 use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
 use crate::scene::{
-    BtbShaderMode, CarCrewAnchors, CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh,
-    DrawSurface, GpuVertex, LodClass, RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose,
-    TextureAsset, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+    BtbShaderMode, CAR_WEAR_FLAG_GLASS, CAR_WEAR_FLAG_MUD, CAR_WEAR_FLAG_SCRAPE,
+    CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CrewRole, DETACHABLE_PANEL_SLOT_BASE,
+    DeformableCarMesh, DrawSurface, GpuVertex, LodClass, RenderLayer, STEERING_WHEEL_SLOT,
+    SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
 use crate::{RenderError, Result};
 
@@ -224,6 +225,7 @@ pub fn load_car_into_scene_with_cache(
     // hardcode `tex0: 0` with translucent cyan shading, so decoding/uploading car DDS textures
     // would waste VRAM and inflate `car_textures_total`/`resolved`).
     let mut mat_map: BTreeMap<String, ResolvedCarMaterial> = BTreeMap::new();
+    let mut wear_tex = CarWearTextures::default();
     if !opts.as_ghost {
         let tex_index = CarTextureIndex::build(game_root, car_dir, shaders_ini.as_deref());
         let mut mat_specs: BTreeMap<String, CarMaterialSpec> = BTreeMap::new();
@@ -254,6 +256,16 @@ pub fn load_car_into_scene_with_cache(
                 let msg = format!("LOADING CAR TEXTURES ({}/{})", mat_i + 1, total_mats);
                 progress(frac, &msg);
             }
+        }
+        if !opts.preview_only {
+            wear_tex = resolve_car_wear_textures(
+                shaders_ini.as_deref(),
+                &tex_index,
+                &mut loaded_tex_cache,
+                scene,
+                cache,
+                cancel,
+            )?;
         }
         if is_cancelled() {
             return Err(RenderError::Cancelled);
@@ -490,6 +502,27 @@ pub fn load_car_into_scene_with_cache(
             Mat3::from_mat4(mesh_mat)
         };
         let vbase = scene.vertices.len() as u32;
+        let mesh_low = mesh.name.to_ascii_lowercase();
+        let car_local_mat = local_shift * Mat4::from_cols_array_2d(world_arr);
+        let window_slot = detect_car_window_slot(&mesh_low);
+        let window_centroid = if window_slot.is_some() {
+            let mut wmin = Vec3::splat(f32::INFINITY);
+            let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+            for p in &mesh.positions {
+                let lp = car_local_mat.transform_point3(Vec3::from(*p));
+                if lp.is_finite() {
+                    wmin = wmin.min(lp);
+                    wmax = wmax.max(lp);
+                }
+            }
+            if wmin.is_finite() && wmax.is_finite() {
+                Some(0.5 * (wmin + wmax))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         scene.vertices.reserve(mesh.positions.len());
         for i in 0..mesh.positions.len() {
@@ -514,14 +547,31 @@ pub fn load_car_into_scene_with_cache(
             }
             let normal = n.normalize_or(Vec3::Y).to_array();
             let uv = mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            // Precompute retail `HedgeHog3D.dll!0x100165d0` planar `WS_Broken.dds` crack UVs
+            // into `uv1`/`uv2` on car windows, and initialize `uv3 = [0, 0]` so pristine cars
+            // carry exact `0.0` per-vertex scrape weight until deformed.
+            let (uv1, uv2) = if let (Some(slot), Some(c)) = (window_slot, window_centroid) {
+                let lp = car_local_mat.transform_point3(Vec3::from(mesh.positions[i]));
+                let v = 0.5 - (lp.y - c.y) * 2.0;
+                if slot == 0 || slot == 5 {
+                    let u0 = (lp.x - c.x) * 0.6 + 0.625;
+                    let u1 = -(lp.x - c.x) * 0.6 + 0.625;
+                    ([u0, v], [u1, v])
+                } else {
+                    let u0 = (lp.z - c.z) * 0.8 + 0.5;
+                    ([u0, v], [u0, v])
+                }
+            } else {
+                (uv, uv)
+            };
             scene.vertices.push(GpuVertex {
                 position: pos.to_array(),
                 normal,
                 color: [1.0, 1.0, 1.0, 1.0],
                 uv0: uv,
-                uv1: uv,
-                uv2: uv,
-                uv3: uv,
+                uv1,
+                uv2,
+                uv3: [0.0, 0.0],
             });
         }
 
@@ -546,7 +596,6 @@ pub fn load_car_into_scene_with_cache(
             });
         }
 
-        let mesh_low = mesh.name.to_ascii_lowercase();
         let light_switch = if opts.as_ghost {
             None
         } else {
@@ -575,10 +624,6 @@ pub fn load_car_into_scene_with_cache(
                 || mesh_low.contains("windscreen")
                 || mesh_low.contains("glass"));
 
-        // Car-local transform (`local_shift * world_arr`) used for interior rearview mirror anchor
-        // so both `dynamic_car == true` and `dynamic_car == false` store car-local coordinates
-        // (never double-transforming by `car_to_world_static` inside `compute_rearview_camera`).
-        let car_local_mat = local_shift * Mat4::from_cols_array_2d(world_arr);
         let record_mirror_anchor = |indices: &[u16], scene: &mut SceneData| {
             let mut sum = Vec3::ZERO;
             let mut cnt = 0u32;
@@ -614,6 +659,23 @@ pub fn load_car_into_scene_with_cache(
                 push_indices(&mut scene.indices, &mesh.indices, flip_winding);
                 (vbase, ib, (mesh.indices.len() / 3 * 3) as u32)
             };
+            let (w_tex1, w_tex2, car_wear_flags) = if opts.as_ghost
+                || opts.preview_only
+                || is_rearview_mirror
+            {
+                (None, None, 0)
+            } else {
+                classify_car_wear_binding(
+                    &wear_tex,
+                    "",
+                    &mesh_low,
+                    "",
+                    wheel_slot.is_some(),
+                    is_window_mesh,
+                    window_slot,
+                    light_switch.is_some(),
+                )
+            };
             scene.draws.push(DrawSurface {
                 layer: if opts.as_ghost || is_window_mesh {
                     RenderLayer::Transparent
@@ -629,8 +691,8 @@ pub fn load_car_into_scene_with_cache(
                 first_index: ibase,
                 index_count,
                 tex0: 0,
-                tex1: None,
-                tex2: None,
+                tex1: w_tex1,
+                tex2: w_tex2,
                 tex3: None,
                 has_second_tex: false,
                 vert_lerp_blend: false,
@@ -658,6 +720,7 @@ pub fn load_car_into_scene_with_cache(
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: None,
+                car_wear_flags,
             });
             continue;
         }
@@ -752,6 +815,23 @@ pub fn load_car_into_scene_with_cache(
                 (vbase, ib, count as u32)
             };
 
+            let (w_tex1, w_tex2, car_wear_flags) = if opts.as_ghost
+                || opts.preview_only
+                || is_mirror_fb
+            {
+                (None, None, 0)
+            } else {
+                classify_car_wear_binding(
+                    &wear_tex,
+                    &ini_shader,
+                    &mesh_low,
+                    &mat_name_low,
+                    wheel_slot.is_some(),
+                    is_glass,
+                    window_slot,
+                    light_switch.is_some(),
+                )
+            };
             scene.draws.push(DrawSurface {
                 layer: if opts.as_ghost {
                     RenderLayer::Transparent
@@ -767,8 +847,8 @@ pub fn load_car_into_scene_with_cache(
                 first_index: ibase,
                 index_count,
                 tex0: if opts.as_ghost { 0 } else { resolved.tex0 },
-                tex1: None,
-                tex2: None,
+                tex1: w_tex1,
+                tex2: w_tex2,
                 tex3: None,
                 has_second_tex: false,
                 vert_lerp_blend: false,
@@ -834,6 +914,7 @@ pub fn load_car_into_scene_with_cache(
                 start_clock_lamp: None,
                 animated_char_idx: None,
                 source_prop_id: None,
+                car_wear_flags,
             });
         }
     }
@@ -1380,6 +1461,193 @@ fn resolve_material_spec(
     })
 }
 
+/// Optional progressive wear texture indices loaded once per player car (`HedgeHog3D.dll`).
+#[derive(Debug, Default, Clone, Copy)]
+struct CarWearTextures {
+    dirt: Option<usize>,
+    tire_dirt: Option<usize>,
+    scrape: Option<usize>,
+    internal_scrape: Option<usize>,
+    ws_broken: Option<usize>,
+}
+
+/// Maps car window mesh names to retail `HedgeHog3D.dll!0x10017f50` window crack slot indices:
+/// `0 = front`, `1 = RF`, `2 = RB`, `3 = LF`, `4 = LB`, `5 = rear`.
+fn detect_car_window_slot(mesh_low: &str) -> Option<u32> {
+    if !(mesh_low.contains("window") || mesh_low.contains("windscreen")) {
+        return None;
+    }
+    if mesh_low.ends_with("_rf") || mesh_low.contains("window_rf") {
+        Some(1)
+    } else if mesh_low.ends_with("_rb") || mesh_low.contains("window_rb") {
+        Some(2)
+    } else if mesh_low.ends_with("_lf") || mesh_low.contains("window_lf") {
+        Some(3)
+    } else if mesh_low.ends_with("_lb") || mesh_low.contains("window_lb") {
+        Some(4)
+    } else if mesh_low.ends_with("_b") || mesh_low.contains("window_b") || mesh_low.contains("rear") {
+        Some(5)
+    } else {
+        Some(0)
+    }
+}
+
+/// Resolves car wear maps via `<car>_shaders.ini` `FriendlyName` (`Dirt`, `TireDirt`, `Scrape`,
+/// `InternalScrape`) with filename-suffix fallbacks covering 108/108 shipped cars, plus
+/// `Textures/WS_Broken.dds` for 3D cracked windows.
+fn resolve_car_wear_textures(
+    shaders_ini: Option<&IniDoc>,
+    tex_index: &CarTextureIndex,
+    loaded_cache: &mut BTreeMap<String, usize>,
+    scene: &mut SceneData,
+    asset_cache: &AssetCache,
+    cancel: Option<&AtomicBool>,
+) -> Result<CarWearTextures> {
+    let mut dirt_name: Option<String> = None;
+    let mut tire_dirt_name: Option<String> = None;
+    let mut scrape_name: Option<String> = None;
+    let mut int_scrape_name: Option<String> = None;
+
+    if let Some(sh) = shaders_ini {
+        for sec in sh.sections() {
+            let Some(friendly) = sec.get_unquoted("FriendlyName") else {
+                continue;
+            };
+            let fname = sec
+                .get_unquoted("FileName")
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&sec.name)
+                .to_string();
+            match friendly.trim().to_ascii_lowercase().as_str() {
+                "dirt" if dirt_name.is_none() => dirt_name = Some(fname),
+                "tiredirt" if tire_dirt_name.is_none() => tire_dirt_name = Some(fname),
+                "scrape" if scrape_name.is_none() => scrape_name = Some(fname),
+                "internalscrape" if int_scrape_name.is_none() => int_scrape_name = Some(fname),
+                _ => {}
+            }
+        }
+    }
+
+    // Filename suffix fallback (catches `RENAULT_CLIO` missing `FriendlyName = TireDirt`, etc.).
+    let find_suffix = |suffix: &str, exclude: Option<&str>| -> Option<String> {
+        tex_index
+            .by_basename
+            .keys()
+            .find(|k| {
+                k.ends_with(suffix) && exclude.is_none_or(|ex| !k.contains(ex))
+            })
+            .cloned()
+    };
+    if dirt_name.is_none() {
+        dirt_name = find_suffix("_external_mud.dds", Some("dynamic"))
+            .or_else(|| find_suffix("_external_mad.dds", Some("dynamic")));
+    }
+    if tire_dirt_name.is_none() {
+        tire_dirt_name = find_suffix("_external_dynamic_mud.dds", None);
+    }
+    if scrape_name.is_none() {
+        scrape_name = find_suffix("_external_scrape.dds", None);
+    }
+    if int_scrape_name.is_none() {
+        int_scrape_name = find_suffix("_internal_scrape.dds", None);
+    }
+
+    let mut load_opt = |name_opt: Option<&str>| -> Result<Option<usize>> {
+        let Some(fname) = name_opt else {
+            return Ok(None);
+        };
+        let key = fname.to_ascii_lowercase();
+        if let Some(&cached) = loaded_cache.get(&key) {
+            return Ok((cached != 0).then_some(cached));
+        }
+        if let Some(asset) = tex_index.load_texture(fname, asset_cache, cancel)? {
+            let idx = scene.push_texture(asset);
+            loaded_cache.insert(key, idx);
+            Ok(Some(idx))
+        } else {
+            loaded_cache.insert(key, 0);
+            Ok(None)
+        }
+    };
+
+    Ok(CarWearTextures {
+        dirt: load_opt(dirt_name.as_deref())?,
+        tire_dirt: load_opt(tire_dirt_name.as_deref())?,
+        scrape: load_opt(scrape_name.as_deref())?,
+        internal_scrape: load_opt(int_scrape_name.as_deref())?,
+        ws_broken: load_opt(Some("Textures/WS_Broken.dds"))?,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_car_wear_binding(
+    wear: &CarWearTextures,
+    ini_shader: &str,
+    mesh_low: &str,
+    mat_name_low: &str,
+    is_wheel: bool,
+    is_glass: bool,
+    window_slot: Option<u32>,
+    is_light: bool,
+) -> (Option<usize>, Option<usize>, u32) {
+    if let Some(slot) = window_slot
+        && is_glass
+        && let Some(ws) = wear.ws_broken
+    {
+        return (
+            Some(ws),
+            None,
+            CAR_WEAR_FLAG_GLASS | ((slot & 7) << CAR_WEAR_WINDOW_SLOT_SHIFT),
+        );
+    }
+    if is_glass
+        || is_light
+        || ini_shader.contains("nodirt")
+        || ini_shader == "carlight"
+        || ini_shader == "carrim"
+        || ini_shader == "invisible"
+    {
+        return (None, None, 0);
+    }
+    if ini_shader == "carpaintint" {
+        return match wear.internal_scrape {
+            Some(s) => (None, Some(s), CAR_WEAR_FLAG_SCRAPE),
+            None => (None, None, 0),
+        };
+    }
+    if ini_shader == "cartire"
+        || (is_wheel && !mat_name_low.contains("rim") && !mat_name_low.contains("brake"))
+    {
+        return match wear.tire_dirt.or(wear.dirt) {
+            Some(t) => (Some(t), None, CAR_WEAR_FLAG_MUD),
+            None => (None, None, 0),
+        };
+    }
+    if ini_shader == "cartexture" || ini_shader == "carcolor" {
+        return match wear.dirt {
+            Some(d) => (Some(d), None, CAR_WEAR_FLAG_MUD),
+            None => (None, None, 0),
+        };
+    }
+    let is_ext_paint = ini_shader == "carpaint"
+        || (ini_shader.is_empty()
+            && !is_wheel
+            && mesh_low.starts_with("e_")
+            && !mesh_low.contains("light")
+            && !mesh_low.contains("shadow"));
+    if is_ext_paint {
+        let mut flags = 0u32;
+        if wear.dirt.is_some() {
+            flags |= CAR_WEAR_FLAG_MUD;
+        }
+        if wear.scrape.is_some() {
+            flags |= CAR_WEAR_FLAG_SCRAPE;
+        }
+        return (wear.dirt, wear.scrape, flags);
+    }
+    (None, None, 0)
+}
+
 fn resolve_case_insensitive_rel(base: &Path, rel: &str) -> Option<PathBuf> {
     let direct = base.join(rel);
     if direct.is_file() {
@@ -1670,5 +1938,83 @@ mod tests {
             "Textures/ must win deterministically over Options/ even though 'Options' < 'Textures' alphabetically"
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn retail_car_wear_textures_and_window_uvs_resolve_across_shipped_edge_cases() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Cars/XSARA/XSARA.sgc").is_file() {
+            return;
+        }
+        // Check stock XSARA, A8-mud IMPREZA03, missing-TireDirt-tag RENAULT_CLIO, and optional NGP cars.
+        for rel in [
+            "Cars/XSARA/XSARA.sgc",
+            "Cars/IMPREZA03/IMPREZA03.sgc",
+            "Cars/RENAULT_CLIO/RENAULT_CLIO.sgc",
+            "Cars/126P/126P.sgc",
+        ] {
+            if !root.join(rel).is_file() {
+                continue;
+            }
+            let mut scene = SceneData::new();
+            let mut opts = CarLoadOptions::new(rel);
+            opts.tyre = TyreKind::Gravel;
+            opts.dynamic_car = true;
+            load_car_into_scene(&root, &opts, &mut scene).expect("load player car");
+            assert!(
+                scene
+                    .draws
+                    .iter()
+                    .any(|d| (d.car_wear_flags & CAR_WEAR_FLAG_MUD) != 0 && d.tex1.is_some()),
+                "{rel} must resolve at least one mud draw with tex1"
+            );
+            assert!(
+                scene
+                    .draws
+                    .iter()
+                    .any(|d| (d.car_wear_flags & CAR_WEAR_FLAG_SCRAPE) != 0 && d.tex2.is_some()),
+                "{rel} must resolve at least one scrape draw with tex2"
+            );
+            assert!(
+                scene
+                    .draws
+                    .iter()
+                    .any(|d| (d.car_wear_flags & CAR_WEAR_FLAG_GLASS) != 0 && d.tex1.is_some()),
+                "{rel} must resolve 3D cracked glass draw with WS_Broken.dds"
+            );
+            // Pristine scrape-enabled car vertices must start with uv3.x == 0.0 (zero phantom scrape).
+            for d in scene
+                .draws
+                .iter()
+                .filter(|d| (d.car_wear_flags & CAR_WEAR_FLAG_SCRAPE) != 0)
+            {
+                let start = d.first_index as usize;
+                let end = start + d.index_count as usize;
+                for &idx in &scene.indices[start..end] {
+                    let v = scene.vertices[d.vertex_offset as usize + idx as usize];
+                    assert_eq!(
+                        v.uv3[0], 0.0,
+                        "{rel} pristine scrape draw vertex must start with zero scrape weight"
+                    );
+                }
+            }
+            // Preview/turntable and ghost cars must bind zero wear flags and zero extra wear textures.
+            let mut prev_scene = SceneData::new();
+            let mut prev_opts = CarLoadOptions::new(rel);
+            prev_opts.preview_only = true;
+            load_car_into_scene(&root, &prev_opts, &mut prev_scene).expect("load preview car");
+            assert!(
+                prev_scene.draws.iter().all(|d| d.car_wear_flags == 0),
+                "{rel} preview_only must keep car_wear_flags == 0"
+            );
+            let mut ghost_scene = SceneData::new();
+            let mut ghost_opts = CarLoadOptions::new(rel);
+            ghost_opts.as_ghost = true;
+            load_car_into_scene(&root, &ghost_opts, &mut ghost_scene).expect("load ghost car");
+            assert!(
+                ghost_scene.draws.iter().all(|d| d.car_wear_flags == 0),
+                "{rel} as_ghost must keep car_wear_flags == 0"
+            );
+        }
     }
 }

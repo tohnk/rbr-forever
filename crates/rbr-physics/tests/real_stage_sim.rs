@@ -3468,3 +3468,76 @@ fn audit_pass1_ngp75_tyres_clutch_mech_diff_mass_damage_and_brake_init() {
     );
     let _ = StageSurface::Tarmac;
 }
+
+#[test]
+fn retail_car_mud_accumulation_cap_rewind_cfh_and_restart_lifecycle() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).expect("open_game_root");
+    let surfaces = SurfaceDatabase::load_from_vfs(&vfs).expect("load SurfaceDatabase");
+    let (car_name, car_src) =
+        resolve_physics_for_car(&root, None, Some("Abarth Grande Punto S2000")).unwrap();
+    let cfg_tarmac = CarPhysicsConfig::load(&vfs, &car_name, &car_src, StageSurface::Tarmac).unwrap();
+    let cfg_gravel = CarPhysicsConfig::load(&vfs, &car_name, &car_src, StageSurface::Gravel).unwrap();
+    let tyre_tarmac = surfaces.tyre_for_surface(StageSurface::Tarmac);
+    let tyre_gravel = surfaces.tyre_for_surface(StageSurface::Gravel);
+    let tarmac_stage = rbr_physics::flat_test_stage_with_surfaces(37, surfaces.clone());
+    let gravel_stage = rbr_physics::flat_test_stage_with_surfaces(17, surfaces);
+    let gas = CarInputs {
+        throttle: 1.0,
+        auto_shift: true,
+        ..CarInputs::default()
+    };
+
+    // 1. Dry tarmac (`sink_depth == 0`, `road_wetness == 0`) keeps `car_mud_amount == 0.0`.
+    let mut sim_tarmac =
+        VehicleSim::new(cfg_tarmac, tyre_tarmac, &tarmac_stage, Vec3::ZERO, Vec3::NEG_Y);
+    for _ in 0..300 {
+        sim_tarmac.step_fixed(&tarmac_stage, gas, rbr_physics::vehicle::FIXED_DT);
+    }
+    assert_eq!(
+        sim_tarmac.state.car_mud_amount, 0.0,
+        "dry tarmac must accumulate zero mud"
+    );
+
+    // 2. Loose gravel wheelspin accumulates mud monotonically and caps strictly at 0.9.
+    let mut sim_gravel =
+        VehicleSim::new(cfg_gravel, tyre_gravel, &gravel_stage, Vec3::ZERO, Vec3::NEG_Y);
+    for _ in 0..600 {
+        sim_gravel.step_fixed(&gravel_stage, gas, rbr_physics::vehicle::FIXED_DT);
+    }
+    let mid_mud = sim_gravel.state.car_mud_amount;
+    assert!(
+        mid_mud > 1.0e-4 && mid_mud <= 0.9,
+        "gravel launch must accumulate positive mud in (1e-4..=0.9], got {mid_mud}"
+    );
+    let snap_mid = sim_gravel.capture_snapshot();
+
+    // Drive much further and verify cap at 0.9.
+    sim_gravel.state.car_mud_amount = 0.8998;
+    for _ in 0..900 {
+        sim_gravel.step_fixed(&gravel_stage, gas, rbr_physics::vehicle::FIXED_DT);
+    }
+    assert!(
+        sim_gravel.state.car_mud_amount <= 0.9 + 1e-6 && sim_gravel.state.car_mud_amount >= 0.8998,
+        "mud must saturate cleanly at <= 0.9, got {}",
+        sim_gravel.state.car_mud_amount
+    );
+
+    // 3. Quick Rewind snapshot restores exact earlier mud level.
+    sim_gravel.restore_snapshot(&snap_mid);
+    assert_eq!(sim_gravel.state.car_mud_amount, mid_mud);
+
+    // 4. Call-for-Help (`reset_sim_time = false`) preserves mud; full restart zeroes it.
+    sim_gravel.reset_to_pose(&gravel_stage, Vec3::ZERO, Vec3::NEG_Y, false);
+    assert_eq!(
+        sim_gravel.state.car_mud_amount, mid_mud,
+        "Call-for-Help recovery must preserve car_mud_amount"
+    );
+    sim_gravel.reset(&gravel_stage);
+    assert_eq!(
+        sim_gravel.state.car_mud_amount, 0.0,
+        "full stage restart must wash car_mud_amount to 0.0"
+    );
+}
