@@ -18,18 +18,17 @@ use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat3, Mat4, Vec3};
 use rbr_formats::dds::DdsImage;
 use rbr_formats::ini::{CarLightFlareDef, CarLightKind};
-use rbr_formats::lbs::LbsAnimatedPlacement;
+use rbr_formats::lbs::{LbsAnimatedPlacement, LbsAnimationGroup, LbsUvAddressMode};
 use rbr_formats::scripts::ScriptsIndex;
 use rbr_formats::sga::SgaAnimation;
-use rbr_formats::sgc::SgcDetachablePanelKind;
 use rbr_formats::sgs::SgsCharacter;
 
 use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
 use crate::camera::Camera;
 use crate::scene::{
-    AnimatedCharacterInstance, BtbShaderMode, CharacterBehaviorKind, CrewRole, DrawSurface,
-    DynamicPropRenderItem, GpuVertex, LodClass, RenderLayer, SceneData, StartClockDisplayState,
-    TextureAsset, VehicleLightState,
+    AnimatedCharacterInstance, BtbShaderMode, CarLightDamageState, CharacterBehaviorKind, CrewRole,
+    DrawSurface, DynamicPropRenderItem, GpuVertex, LodClass, RenderLayer, SceneData,
+    StartClockDisplayState, TextureAsset, VehicleLightState,
 };
 use crate::{RenderError, Result};
 
@@ -56,6 +55,8 @@ pub struct CharacterSpawnOptions<'a> {
     pub ambient_tint: [f32; 4],
     /// Optional explicit unit scale (`None` auto-detects mm `0.001` vs cm `0.01` vs m `1.0`).
     pub unit_scale_override: Option<f32>,
+    /// Original `.lbs` `(2, 14)` `node_id` for `.dls` `AnimationTrigger` velocity-lead matching (`RR-13`).
+    pub node_id: Option<u32>,
 }
 
 impl Default for CharacterSpawnOptions<'_> {
@@ -71,6 +72,7 @@ impl Default for CharacterSpawnOptions<'_> {
             time_offset_s: 0.0,
             ambient_tint: [1.0, 1.0, 1.0, 1.0],
             unit_scale_override: None,
+            node_id: None,
         }
     }
 }
@@ -321,6 +323,7 @@ fn load_character_cached(
                 bounds_center: draw_center,
                 bounds_min: draw_bounds_min,
                 bounds_max: draw_bounds_max,
+                min_draw_dist: 0.0,
                 max_draw_dist: if opts.transform_slot == 0 { 220.0 } else { 0.0 },
                 vertex_offset: vbase,
                 first_index: ibase,
@@ -332,7 +335,7 @@ fn load_character_cached(
                 has_second_tex: false,
                 vert_lerp_blend: false,
                 btb_shader_mode: BtbShaderMode::Standard,
-                specular_color: [0.3, 0.3, 0.3],
+                specular_color: [1.0, 1.0, 0.15],
                 alpha_cutout: false,
                 alpha_ref: 0.0,
                 lit: true,
@@ -351,6 +354,10 @@ fn load_character_cached(
                 source_prop_id: None,
                 car_wear_flags: 0,
                 car_view_scope: crate::scene::CarViewScope::Both,
+                uv_address_u: LbsUvAddressMode::Repeat,
+                uv_address_v: LbsUvAddressMode::Repeat,
+                lamp_role: None,
+                car_plastic_opacity: false,
             });
             continue;
         }
@@ -381,6 +388,7 @@ fn load_character_cached(
                 bounds_center: draw_center,
                 bounds_min: draw_bounds_min,
                 bounds_max: draw_bounds_max,
+                min_draw_dist: 0.0,
                 max_draw_dist: if opts.transform_slot == 0 { 220.0 } else { 0.0 },
                 vertex_offset: vbase,
                 first_index: ibase,
@@ -392,7 +400,7 @@ fn load_character_cached(
                 has_second_tex: false,
                 vert_lerp_blend: false,
                 btb_shader_mode: BtbShaderMode::Standard,
-                specular_color: [0.22, 0.22, 0.22],
+                specular_color: [1.0, 1.0, 0.15],
                 alpha_cutout: false,
                 alpha_ref: 0.0,
                 lit: true,
@@ -415,6 +423,10 @@ fn load_character_cached(
                 source_prop_id: None,
                 car_wear_flags: 0,
                 car_view_scope: crate::scene::CarViewScope::Both,
+                uv_address_u: LbsUvAddressMode::Repeat,
+                uv_address_v: LbsUvAddressMode::Repeat,
+                lamp_role: None,
+                car_plastic_opacity: false,
             });
         }
     }
@@ -437,6 +449,7 @@ fn load_character_cached(
         behavior: opts.behavior,
         trigger_radius_m: opts.trigger_radius_m,
         triggered_elapsed_s: None,
+        node_id: opts.node_id,
         mesh_slices,
     });
     Ok(())
@@ -575,6 +588,7 @@ pub fn load_interior_crew_into_scene_with_cache(
             time_offset_s: initial_t,
             ambient_tint: [0.95, 0.95, 0.95, 1.0],
             unit_scale_override: None,
+            node_id: None,
         };
         if load_character_cached(game_root, sgs, &opts, &mut cache, scene).is_ok() {
             loaded += 1;
@@ -691,16 +705,22 @@ where
         return 0;
     }
     let placements = scene.stage_animated_placements.clone();
+    let anim_groups: BTreeMap<u32, LbsAnimationGroup> = scene
+        .stage_animation_groups
+        .iter()
+        .cloned()
+        .map(|g| (g.group_id, g))
+        .collect();
     let region = scene.stage_region.clone();
     let start_pos = scene.start_pose.position;
 
-    // Partition placements by role/proximity so every stage shows authentic start-line marshals,
-    // wildlife hazards, photographers, and trackside spectators along the entire driveline without
-    // overloading initial load time.
-    let mut near_start: Vec<(f32, usize)> = Vec::new();
-    let mut wildlife: Vec<usize> = Vec::new();
-    let mut trackside: Vec<usize> = Vec::new();
-
+    // `RR-13`: Roll `.lbs` `(2, 15)` `LbsAnimationGroup` random trigger groups deterministically
+    // within `[min_active, max_active]` (`HedgeHog3D.dll!0x10059690`) and keep ALL surviving
+    // `(2, 14)` trackside actors along the entire stage instead of truncating at a static 44 cap.
+    // Runtime GPU skinning in `Renderer::update_animated_characters` streams only actors within
+    // camera proximity (`<= 125 m`).
+    let mut ungrouped_valid: Vec<usize> = Vec::new();
+    let mut grouped_members: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for (i, pl) in placements.iter().enumerate() {
         let p = Vec3::from(pl.position);
         if !p.is_finite() || p.length() > 50_000.0 {
@@ -714,51 +734,70 @@ where
         {
             continue;
         }
-        let dist = p.distance(start_pos);
-        if base.contains("start_race") || dist <= 90.0 {
-            near_start.push((dist, i));
-        } else if is_wildlife_script(&base) {
-            wildlife.push(i);
+        if pl.group_id != 0 && anim_groups.contains_key(&pl.group_id) {
+            grouped_members.entry(pl.group_id).or_default().push(i);
         } else {
-            trackside.push(i);
+            ungrouped_valid.push(i);
         }
     }
-    near_start.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Prioritize ground wildlife hazards (`deer`/`moose`/`cow`/`kangaroo`/`rabbit`/`sheep`)
-    // and scripted `birdstrike` encounters ahead of ambient `load_bird.lua` flocks so large
-    // flocks never starve stage deer hazards (`track-53_O` / `track-54_O`).
-    wildlife.sort_by_key(|&idx| {
-        let base = placements[idx].load_script_basename();
-        if !base.contains("bird") {
-            0u8
-        } else if base.contains("birdstrike") {
-            1u8
-        } else {
-            2u8
-        }
-    });
 
-    let mut chosen_indices: Vec<usize> = Vec::with_capacity(48);
-    for &(_, idx) in near_start.iter().take(16) {
-        chosen_indices.push(idx);
-    }
-    for &idx in wildlife.iter().take(12) {
-        if !chosen_indices.contains(&idx) {
-            chosen_indices.push(idx);
+    let mut active_indices: Vec<usize> = ungrouped_valid;
+    for (gid, mut members) in grouped_members {
+        let Some(grp) = anim_groups.get(&gid) else {
+            continue;
+        };
+        if grp.max_active == 0 {
+            // Retail non-random groups (`start_race`, `end_race`, `marshal_*`, `birdstrike`) encode
+            // `min_active == 0, max_active == 0` and always spawn every member (`RR-13`).
+            active_indices.extend(members);
+            continue;
         }
+        let lo = (grp.min_active as usize).min(members.len());
+        let hi = (grp.max_active as usize).clamp(lo, members.len());
+        let span = hi.saturating_sub(lo);
+        // Deterministic FNV-style mix over group_id + member count so stages roll reproducibly.
+        let mut h = gid.wrapping_mul(0x9e37_79b9) ^ (members.len() as u32).wrapping_mul(0x85eb_ca6b);
+        h ^= h >> 16;
+        let target_n = if span == 0 {
+            lo
+        } else {
+            lo + (h as usize) % (span + 1)
+        };
+        // Deterministic shuffle by `(node_id ^ h)` before selecting `target_n` members.
+        members.sort_by_key(|&idx| {
+            placements[idx]
+                .node_id
+                .wrapping_mul(0x27d4_eb2d)
+                ^ h
+        });
+        active_indices.extend(members.into_iter().take(target_n));
     }
-    let remaining_budget = 44usize.saturating_sub(chosen_indices.len());
-    if remaining_budget > 0 && !trackside.is_empty() {
-        let step = (trackside.len() as f32 / remaining_budget as f32).max(1.0);
-        let mut acc = 0.0f32;
-        while (acc as usize) < trackside.len() && chosen_indices.len() < 44 {
-            let idx = trackside[acc as usize];
-            if !chosen_indices.contains(&idx) {
-                chosen_indices.push(idx);
-            }
-            acc += step;
-        }
-    }
+
+    // Prioritize start-line marshals & ground wildlife hazards first, then retain all remaining
+    // trackside spectators/marshals up to a generous 320-actor ceiling (covering every shipped stage).
+    active_indices.sort_by(|&a, &b| {
+        let rank = |idx: usize| -> (u8, u32) {
+            let pl = &placements[idx];
+            let base = pl.load_script_basename();
+            let d = Vec3::from(pl.position).distance(start_pos);
+            let tier = if base.contains("start_race") || d <= 90.0 {
+                0
+            } else if is_wildlife_script(&base) && !base.contains("bird") {
+                1
+            } else if base.contains("birdstrike") {
+                2
+            } else if !base.contains("bird") {
+                3
+            } else {
+                4
+            };
+            (tier, (d.clamp(0.0, 50_000.0) * 10.0) as u32)
+        };
+        rank(a).cmp(&rank(b))
+    });
+    const MAX_STAGE_ACTORS: usize = 320;
+    active_indices.truncate(MAX_STAGE_ACTORS);
+    let chosen_indices = active_indices;
 
     let mut cache = CharacterAssetCache::new(game_root, asset_cache);
     let mut spawned = 0usize;
@@ -840,6 +879,7 @@ where
             },
             ambient_tint: pl.ambient_rgba_f32(),
             unit_scale_override: None,
+            node_id: Some(pl.node_id),
         };
         if load_character_cached(game_root, sgs_choice, &opts, &mut cache, scene).is_ok() {
             spawned += 1;
@@ -1570,7 +1610,7 @@ impl LiveWorldRenderer {
         car_body_mat: Mat4,
         flares: &[CarLightFlareDef],
         lights: VehicleLightState,
-        panel_detached: [bool; 7],
+        car_light_damage: CarLightDamageState,
         headlight_damage: [f32; 2],
         wetness: f32,
         start_clock_matrix: Option<Mat4>,
@@ -1631,9 +1671,46 @@ impl LiveWorldRenderer {
             if !lights.is_kind_on(flare.kind) {
                 continue;
             }
-            if flare.kind == CarLightKind::Headlight
-                && panel_detached[SgcDetachablePanelKind::FrontBumper.index()]
-            {
+            let part_b = flare.car_part.as_bytes();
+            let is_left = contains_ascii_ci(part_b, b"_lf")
+                || contains_ascii_ci(part_b, b"_lb")
+                || contains_ascii_ci(part_b, b"_lr")
+                || flare.pos[0] > 0.08;
+            let is_right = contains_ascii_ci(part_b, b"_rf")
+                || contains_ascii_ci(part_b, b"_rb")
+                || contains_ascii_ci(part_b, b"_rr")
+                || flare.pos[0] < -0.08;
+            let lamp_works = match flare.kind {
+                CarLightKind::Headlight => {
+                    if is_left {
+                        car_light_damage.headlight_works[0]
+                    } else if is_right {
+                        car_light_damage.headlight_works[1]
+                    } else {
+                        car_light_damage.headlight_works[0] || car_light_damage.headlight_works[1]
+                    }
+                }
+                CarLightKind::Brake | CarLightKind::Taillight => {
+                    if is_left {
+                        car_light_damage.taillight_works[0]
+                    } else if is_right {
+                        car_light_damage.taillight_works[1]
+                    } else {
+                        car_light_damage.taillight_works[0] || car_light_damage.taillight_works[1]
+                    }
+                }
+                CarLightKind::Reverse => {
+                    if is_left {
+                        car_light_damage.reverse_works[0]
+                    } else if is_right {
+                        car_light_damage.reverse_works[1]
+                    } else {
+                        car_light_damage.reverse_works[0] || car_light_damage.reverse_works[1]
+                    }
+                }
+                CarLightKind::LightGlass => false,
+            };
+            if !lamp_works {
                 continue;
             }
             let dmg_scale = headlight_flare_damage_scale(flare, headlight_damage);

@@ -386,6 +386,7 @@ pub fn parse_tracks_ini(doc: &IniDoc) -> Vec<TrackCatalogEntry> {
 pub struct StageTextureInfo {
     pub textures: Vec<String>,
     pub shadow_textures: Vec<String>,
+    pub specular_textures: Vec<String>,
 }
 
 /// One car camera definition from `<car>.ini` (`[Cam_external]`, `[Cam_bonnet]`, `[Cam_bonnet2]`,
@@ -427,6 +428,132 @@ impl CarCameraDef {
         let fov_x = 2.0 * (half_tan_y * aspect.clamp(1.0, 3.5)).atan();
         fov_x.to_degrees().clamp(45.0, 110.0)
     }
+
+    /// Returns the effective near clip plane clamped to retail's `>= 0.1` floor
+    /// (`HedgeHog3D.dll!0x10066dc0..0x10066e20`, `[0x101b42ec] = 0.1f`).
+    #[must_use]
+    pub fn effective_near(&self) -> f32 {
+        if self.near.is_finite() {
+            self.near.clamp(0.1, 2.0)
+        } else {
+            0.1
+        }
+    }
+}
+
+/// Per-shader material lighting/Fresnel parameters from `<car>_shader_settings_<weather>.ini`
+/// (e.g. `[CarPaint]`, `[CarColor]`, `[CarGlass]`, `[CarIntGlass]`, `[CarPlastic]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarShaderMaterialParams {
+    pub ka: f32,
+    pub kd: f32,
+    pub kf: f32,
+    pub cook_torrance_b: f32,
+    pub cook_torrance_ks: f32,
+    pub cook_torrance_m: f32,
+    pub fresnel_min: f32,
+    pub fresnel_max: f32,
+    pub fresnel_power: f32,
+}
+
+impl Default for CarShaderMaterialParams {
+    fn default() -> Self {
+        Self {
+            ka: 1.0,
+            kd: 1.0,
+            kf: 0.0,
+            cook_torrance_b: 0.0,
+            cook_torrance_ks: 0.0,
+            cook_torrance_m: 0.25,
+            fresnel_min: 0.0,
+            fresnel_max: 0.0,
+            fresnel_power: 1.0,
+        }
+    }
+}
+
+/// Parsed `<car>_shader_settings_<weather>.ini` table keyed by lowercased shader section name.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CarShaderSettings {
+    pub materials: BTreeMap<String, CarShaderMaterialParams>,
+}
+
+impl CarShaderSettings {
+    /// Looks up material parameters by exact (case-insensitive) shader name or base stem
+    /// (e.g. `"CarPaintInt"` falls back to `"carpaint"`).
+    #[must_use]
+    pub fn lookup(&self, shader_name: &str) -> Option<&CarShaderMaterialParams> {
+        let low = shader_name.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return None;
+        }
+        if let Some(m) = self.materials.get(&low) {
+            return Some(m);
+        }
+        if low.contains("intglass") {
+            self.materials.get("carintglass")
+        } else if low.contains("glass") {
+            self.materials.get("carglass")
+        } else if low.contains("paint") {
+            self.materials.get("carpaint").or_else(|| self.materials.get("carcolor"))
+        } else if low.contains("plastic") {
+            self.materials.get("carplastic")
+        } else if low.contains("chrome") {
+            self.materials.get("carchrome")
+        } else {
+            None
+        }
+    }
+}
+
+/// Parses a `<car>_shader_settings_*.ini` document into [`CarShaderSettings`].
+#[must_use]
+pub fn parse_car_shader_settings(doc: &IniDoc) -> CarShaderSettings {
+    let mut materials = BTreeMap::new();
+    for sec in doc.sections() {
+        let low = sec.name.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            continue;
+        }
+        let d = CarShaderMaterialParams::default();
+        let params = CarShaderMaterialParams {
+            ka: sec.get_f32("Ka").filter(|v| v.is_finite()).unwrap_or(d.ka).clamp(0.0, 4.0),
+            kd: sec.get_f32("Kd").filter(|v| v.is_finite()).unwrap_or(d.kd).clamp(0.0, 4.0),
+            kf: sec.get_f32("Kf").filter(|v| v.is_finite()).unwrap_or(d.kf).clamp(0.0, 4.0),
+            cook_torrance_b: sec
+                .get_f32("CookTorranceB")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.cook_torrance_b)
+                .clamp(0.0, 4.0),
+            cook_torrance_ks: sec
+                .get_f32("CookTorranceKs")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.cook_torrance_ks)
+                .clamp(0.0, 4.0),
+            cook_torrance_m: sec
+                .get_f32("CookTorranceM")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.cook_torrance_m)
+                .clamp(0.001, 2.0),
+            fresnel_min: sec
+                .get_f32("FresnelMin")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.fresnel_min)
+                .clamp(0.0, 4.0),
+            fresnel_max: sec
+                .get_f32("FresnelMax")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.fresnel_max)
+                .clamp(0.0, 4.0),
+            fresnel_power: sec
+                .get_f32("FresnelPower")
+                .filter(|v| v.is_finite())
+                .unwrap_or(d.fresnel_power)
+                .clamp(0.1, 16.0),
+        };
+        materials.insert(low, params);
+    }
+    CarShaderSettings { materials }
 }
 
 /// One car-local attachment point (`[Point_dirtspray_*]`, `[Point_exhaust*]`, etc.) in `.sgc` space.
@@ -1074,7 +1201,7 @@ pub fn parse_input_ini(doc: &IniDoc) -> InputSettings {
     }
 }
 
-/// Extracts `[TextureInfo]` texture and shadow-texture arrays from a stage INI.
+/// Extracts `[TextureInfo]` texture, shadow-texture, and specular-texture arrays from a stage INI.
 #[must_use]
 pub fn parse_stage_texture_info(doc: &IniDoc) -> StageTextureInfo {
     let Some(sec) = doc.section("TextureInfo") else {
@@ -1082,8 +1209,10 @@ pub fn parse_stage_texture_info(doc: &IniDoc) -> StageTextureInfo {
     };
     let num_tex = sec.get_u32("NumTextures").unwrap_or(0);
     let num_shadow = sec.get_u32("NumShadowTextures").unwrap_or(0);
+    let num_spec = sec.get_u32("NumSpecularTextures").unwrap_or(0);
     let mut tex_pairs: Vec<(u32, String)> = Vec::new();
     let mut shadow_pairs: Vec<(u32, String)> = Vec::new();
+    let mut spec_pairs: Vec<(u32, String)> = Vec::new();
     for (k, v) in sec.iter() {
         let low = k.to_ascii_lowercase();
         if let Some(rest) = low.strip_prefix("texture")
@@ -1102,13 +1231,25 @@ pub fn parse_stage_texture_info(doc: &IniDoc) -> StageTextureInfo {
             && idx < num_shadow
         {
             shadow_pairs.push((idx, strip_quotes(v).to_string()));
+        } else if let Some(rest) = low.strip_prefix("speculartexture")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && (rest == "0" || !rest.starts_with('0'))
+            && let Ok(idx) = rest.parse::<u32>()
+            && idx < num_spec
+        {
+            spec_pairs.push((idx, strip_quotes(v).to_string()));
         }
     }
-    tex_pairs.sort_by_key(|(i, _)| *i);
-    shadow_pairs.sort_by_key(|(i, _)| *i);
+    let collect_sorted = |mut pairs: Vec<(u32, String)>| -> Vec<String> {
+        pairs.sort_by_key(|(i, _)| *i);
+        pairs.dedup_by_key(|(i, _)| *i);
+        pairs.into_iter().map(|(_, v)| v).collect()
+    };
     StageTextureInfo {
-        textures: tex_pairs.into_iter().map(|(_, v)| v).collect(),
-        shadow_textures: shadow_pairs.into_iter().map(|(_, v)| v).collect(),
+        textures: collect_sorted(tex_pairs),
+        shadow_textures: collect_sorted(shadow_pairs),
+        specular_textures: collect_sorted(spec_pairs),
     }
 }
 

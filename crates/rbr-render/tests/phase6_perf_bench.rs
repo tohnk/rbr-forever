@@ -305,6 +305,7 @@ fn make_base_draw(
         bounds_center: Vec3::ZERO,
         bounds_min: Vec3::splat(f32::INFINITY),
         bounds_max: Vec3::splat(f32::NEG_INFINITY),
+        min_draw_dist: 0.0,
         max_draw_dist: 0.0,
         vertex_offset,
         first_index,
@@ -335,6 +336,10 @@ fn make_base_draw(
         source_prop_id: None,
         car_wear_flags: 0,
         car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
     }
 }
 
@@ -564,8 +569,10 @@ fn build_synthetic_baked_and_instanced_scenes() -> (SceneData, SceneData) {
                     gpu: GpuInstance::from_mat4(mat),
                     bounds_min: mn,
                     bounds_max: mx,
+                    min_draw_dist: 0.0,
                     max_draw_dist: max_d,
                     lod: LodClass::Always,
+                    source_prop_id: None,
                 }
             })
             .collect();
@@ -590,6 +597,8 @@ fn build_synthetic_baked_and_instanced_scenes() -> (SceneData, SceneData) {
             lit: g.lit,
             base_color: [1.0, 1.0, 1.0, 1.0],
             shininess: 16.0,
+            uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+            uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
             instances,
         });
 
@@ -669,8 +678,10 @@ fn build_synthetic_scene_b(game_root: Option<PathBuf>) -> SceneData {
             gpu: GpuInstance::from_mat4(mat),
             bounds_min: mn,
             bounds_max: mx,
+            min_draw_dist: 0.0,
             max_draw_dist: 0.0,
             lod: LodClass::Always,
+            source_prop_id: None,
         });
     }
     scene.instanced_groups.push(InstancedDrawGroup {
@@ -694,6 +705,8 @@ fn build_synthetic_scene_b(game_root: Option<PathBuf>) -> SceneData {
         lit: true,
         base_color: [1.0, 1.0, 1.0, 1.0],
         shininess: 24.0,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         instances,
     });
     scene

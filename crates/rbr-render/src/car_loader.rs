@@ -8,16 +8,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{Mat3, Mat4, Vec3};
 use rbr_formats::dds::DdsImage;
-use rbr_formats::ini::{CarIniData, CarLightKind, IniDoc, parse_car_ini};
+use rbr_formats::ini::{
+    CarIniData, CarLightKind, CarShaderSettings, IniDoc, parse_car_ini, parse_car_shader_settings,
+};
+use rbr_formats::lbs::LbsUvAddressMode;
 use rbr_formats::sgc::{SgcCarPartKind, SgcMaterial, SgcMesh, SgcScene, SgcWiperSide};
 
 use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
 use crate::scene::{
-    BtbShaderMode, CAR_WEAR_FLAG_GLASS, CAR_WEAR_FLAG_MUD, CAR_WEAR_FLAG_SCRAPE,
-    CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarViewScope, CrewRole, DETACHABLE_PANEL_SLOT_BASE,
-    DeformableCarMesh, DrawSurface, GpuVertex, INTERIOR_STEERING_WHEEL_SLOT,
-    INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, LodClass, RenderLayer,
-    STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT,
+    BRAKEDISC_SLOT_BASE, BtbShaderMode, CAR_WEAR_FLAG_GLASS, CAR_WEAR_FLAG_MUD,
+    CAR_WEAR_FLAG_SCRAPE, CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarLampRole, CarViewScope,
+    CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface, GpuVertex,
+    INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, LodClass,
+    RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT,
     WIPER_RIGHT_SLOT,
 };
 use crate::{RenderError, Result};
@@ -198,6 +201,14 @@ pub fn load_car_into_scene_with_cache(
         cache,
         cancel,
     )?;
+    let shader_settings_ini = load_ini_doc_cached(
+        find_sibling_file(car_dir, &format!("{stem_lower}_shader_settings_clear.ini"))
+            .or_else(|| find_any_shader_settings_ini(car_dir)),
+        cache,
+        cancel,
+    )?;
+    let shader_settings: Option<CarShaderSettings> =
+        shader_settings_ini.as_deref().map(parse_car_shader_settings);
     let parsed_car_ini = car_ini.as_deref().map(parse_car_ini);
     let ext_parts = CarPartPresence::detect(&car_scene, car_ini.as_deref());
 
@@ -345,9 +356,17 @@ pub fn load_car_into_scene_with_cache(
         car_to_world_static
     };
 
-    // Track wheel & detachable panel mesh bounds in car-local Y-up space for exact dynamic pivots.
+    // Resolve canonical 4-corner wheel hub rest positions in `local_shift` car space (`RR-2`).
+    // Handles the 11 shipped WRC/Rally2 cars whose tarmac/snow wheel nodes are stacked at one corner
+    // and `208_T16_R5_evo` whose baked wheel centroids are shifted sideways.
+    let rest_wheel_hubs =
+        resolve_car_rest_wheel_hubs(&car_scene, &mesh_worlds, opts.tyre, local_shift);
+
+    // Track wheel, brake-disc, & detachable panel mesh bounds in car-local Y-up space for exact dynamic pivots.
     let mut wheel_mins = [Vec3::splat(f32::INFINITY); 4];
     let mut wheel_maxs = [Vec3::splat(f32::NEG_INFINITY); 4];
+    let mut brakedisc_mins = [Vec3::splat(f32::INFINITY); 4];
+    let mut brakedisc_maxs = [Vec3::splat(f32::NEG_INFINITY); 4];
     let mut panel_mins = [Vec3::splat(f32::INFINITY); 7];
     let mut panel_maxs = [Vec3::splat(f32::NEG_INFINITY); 7];
     let mut has_embedded_crew = false;
@@ -409,6 +428,16 @@ pub fn load_car_into_scene_with_cache(
         };
 
         let wheel_slot = classify_wheel_slot(&mesh.name);
+        let brakedisc_slot = if !opts.as_ghost {
+            classify_brakedisc_slot(&mesh_low)
+        } else {
+            None
+        };
+        let lamp_role = if opts.as_ghost {
+            None
+        } else {
+            classify_car_lamp_role(&mesh_low)
+        };
         let car_part = if opts.dynamic_car && !opts.as_ghost {
             mesh.classify_car_part()
         } else {
@@ -429,6 +458,8 @@ pub fn load_car_into_scene_with_cache(
         let transform_slot = if is_dynamic {
             if let Some(w) = wheel_slot {
                 2 + w as u32 + slot_offset
+            } else if let Some(bd) = brakedisc_slot {
+                BRAKEDISC_SLOT_BASE + bd as u32
             } else if is_steering_wheel {
                 if is_interior_mesh {
                     INTERIOR_STEERING_WHEEL_SLOT
@@ -519,19 +550,106 @@ pub fn load_car_into_scene_with_cache(
         } else {
             (base_transform * Mat4::from_cols_array_2d(world_arr), None)
         };
-        let combined_det = match runtime_node_mat {
-            Some(nm) => (nm * mesh_mat).determinant(),
-            None => mesh_mat.determinant(),
+        // `RR-1`: 3ds Max `.sgc` exporter already pre-inverts local triangle winding on negative-
+        // determinant reflected nodes (verified across 347 meshes on 80/108 shipped cars, plus
+        // `PORSCHE911_SCRS_GrpB.sgc` wipers) while storing standard outward normals mapped by
+        // `M^{-T}`. Never negate `n`, and only flip indices when `combined_det < 0` AND transformed
+        // geometric CW face normals actually disagree with `inv(M)^T * n`.
+        let final_mat = match runtime_node_mat {
+            Some(nm) => nm * mesh_mat,
+            None => mesh_mat,
         };
-        let flip_winding = combined_det < 0.0;
+        let combined_det = final_mat.determinant();
         let mesh_det = mesh_mat.determinant();
         let normal_mat = if mesh_det.abs() > 1e-8 {
             Mat3::from_mat4(mesh_mat).inverse().transpose()
         } else {
             Mat3::from_mat4(mesh_mat)
         };
+        let flip_winding = if combined_det < 0.0 {
+            let final_normal_mat = if combined_det.abs() > 1e-8 {
+                Mat3::from_mat4(final_mat).inverse().transpose()
+            } else {
+                Mat3::from_mat4(final_mat)
+            };
+            let mut agree_sum = 0.0f32;
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let (i0, i1, i2) = (usize::from(tri[0]), usize::from(tri[1]), usize::from(tri[2]));
+                let (Some(&p0r), Some(&p1r), Some(&p2r)) = (
+                    mesh.positions.get(i0),
+                    mesh.positions.get(i1),
+                    mesh.positions.get(i2),
+                ) else {
+                    continue;
+                };
+                let p0 = final_mat.transform_point3(Vec3::from(p0r));
+                let p1 = final_mat.transform_point3(Vec3::from(p1r));
+                let p2 = final_mat.transform_point3(Vec3::from(p2r));
+                let fn_cw = (p1 - p0).cross(p2 - p0);
+                if fn_cw.length_squared() < 1e-12 {
+                    continue;
+                }
+                let n0 = final_normal_mat.mul_vec3(Vec3::from(
+                    mesh.normals.get(i0).copied().unwrap_or([0.0, 1.0, 0.0]),
+                ));
+                let n1 = final_normal_mat.mul_vec3(Vec3::from(
+                    mesh.normals.get(i1).copied().unwrap_or([0.0, 1.0, 0.0]),
+                ));
+                let n2 = final_normal_mat.mul_vec3(Vec3::from(
+                    mesh.normals.get(i2).copied().unwrap_or([0.0, 1.0, 0.0]),
+                ));
+                agree_sum += fn_cw.dot(n0 + n1 + n2);
+            }
+            agree_sum < 0.0
+        } else {
+            false
+        };
         let vbase = scene.vertices.len() as u32;
         let car_local_mat = local_shift * Mat4::from_cols_array_2d(world_arr);
+
+        // `RR-2`: For wheel meshes (`e_wheel_*`), re-center vertices around their own local centroid
+        // so dynamic wheels live at `(0, 0, 0)` (placed by `car_wheel_pivots[wi]` / live physics hubs),
+        // and rotate 180° around Y if a stacked/wrong-side wheel mesh faces inward toward the chassis.
+        let wheel_recenter = if let Some(wi) = wheel_slot {
+            let mut wmin = Vec3::splat(f32::INFINITY);
+            let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+            let mut n_sum = Vec3::ZERO;
+            let car_nmat = {
+                let d = car_local_mat.determinant();
+                if d.abs() > 1e-8 {
+                    Mat3::from_mat4(car_local_mat).inverse().transpose()
+                } else {
+                    Mat3::from_mat4(car_local_mat)
+                }
+            };
+            for (i, p) in mesh.positions.iter().enumerate() {
+                let lp = car_local_mat.transform_point3(Vec3::from(*p));
+                if lp.is_finite() {
+                    wmin = wmin.min(lp);
+                    wmax = wmax.max(lp);
+                }
+                if let Some(&rn) = mesh.normals.get(i) {
+                    let wn = car_nmat.mul_vec3(Vec3::from(rn));
+                    if wn.is_finite() {
+                        n_sum += wn;
+                    }
+                }
+            }
+            if wmin.is_finite() && wmax.is_finite() {
+                let orig_centroid = 0.5 * (wmin + wmax);
+                let target_hub = rest_wheel_hubs[wi].unwrap_or(orig_centroid);
+                let side_sign = if wi == 0 || wi == 2 { 1.0f32 } else { -1.0f32 };
+                let moved = orig_centroid.distance(target_hub) > 0.20;
+                let avg_nx = n_sum.x / (mesh.positions.len().max(1) as f32);
+                let turn_180 = moved && (avg_nx * side_sign) < -0.02;
+                Some((orig_centroid, target_hub, turn_180))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let static_car_frame = base_transform * local_shift.inverse();
         let window_slot = detect_car_window_slot(&mesh_low);
         let window_centroid = if window_slot.is_some() {
             let mut wmin = Vec3::splat(f32::INFINITY);
@@ -554,24 +672,54 @@ pub fn load_car_into_scene_with_cache(
 
         scene.vertices.reserve(mesh.positions.len());
         for i in 0..mesh.positions.len() {
-            let pos = mesh_mat.transform_point3(Vec3::from(mesh.positions[i]));
+            let raw_n = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let (pos, n) = if let Some((orig_c, target_hub, turn_180)) = wheel_recenter {
+                let mut lp = car_local_mat.transform_point3(Vec3::from(mesh.positions[i])) - orig_c;
+                let car_nmat = {
+                    let d = car_local_mat.determinant();
+                    if d.abs() > 1e-8 {
+                        Mat3::from_mat4(car_local_mat).inverse().transpose()
+                    } else {
+                        Mat3::from_mat4(car_local_mat)
+                    }
+                };
+                let mut ln = car_nmat.mul_vec3(Vec3::from(raw_n));
+                if turn_180 {
+                    lp = Vec3::new(-lp.x, lp.y, -lp.z);
+                    ln = Vec3::new(-ln.x, ln.y, -ln.z);
+                }
+                if is_dynamic {
+                    (lp, ln)
+                } else {
+                    let p_car = lp + target_hub;
+                    (
+                        static_car_frame.transform_point3(p_car),
+                        Mat3::from_mat4(static_car_frame).mul_vec3(ln),
+                    )
+                }
+            } else {
+                (
+                    mesh_mat.transform_point3(Vec3::from(mesh.positions[i])),
+                    normal_mat.mul_vec3(Vec3::from(raw_n)),
+                )
+            };
             if is_dynamic && mesh_view_scope != CarViewScope::InteriorOnly && pos.is_finite() {
                 if let Some(wi) = wheel_slot {
-                    wheel_mins[wi] = wheel_mins[wi].min(pos);
-                    wheel_maxs[wi] = wheel_maxs[wi].max(pos);
+                    if let Some((_, target_hub, _)) = wheel_recenter {
+                        wheel_mins[wi] = wheel_mins[wi].min(target_hub);
+                        wheel_maxs[wi] = wheel_maxs[wi].max(target_hub);
+                    } else {
+                        wheel_mins[wi] = wheel_mins[wi].min(pos);
+                        wheel_maxs[wi] = wheel_maxs[wi].max(pos);
+                    }
+                } else if let Some(bi) = brakedisc_slot {
+                    brakedisc_mins[bi] = brakedisc_mins[bi].min(pos);
+                    brakedisc_maxs[bi] = brakedisc_maxs[bi].max(pos);
                 } else if let Some(panel) = detachable_panel {
                     let pi = panel.index();
                     panel_mins[pi] = panel_mins[pi].min(pos);
                     panel_maxs[pi] = panel_maxs[pi].max(pos);
                 }
-            }
-            let raw_n = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
-            let mut n = normal_mat.mul_vec3(Vec3::from(raw_n));
-            // 3ds Max `.sgc` exporter stores normals pre-negated on negative-determinant nodes
-            // (including `PORSCHE911_SCRS_GrpB.sgc` reflected wiper `NodeTM`s); cancel that sign
-            // here so `sign(det(M)) * cof(M)` in `shader.wgsl` yields exact outward world normals.
-            if flip_winding {
-                n = -n;
             }
             let normal = n.normalize_or(Vec3::Y).to_array();
             let uv = mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
@@ -713,6 +861,7 @@ pub fn load_car_into_scene_with_cache(
                 bounds_center: pose.position,
                 bounds_min: Vec3::splat(f32::INFINITY),
                 bounds_max: Vec3::splat(f32::NEG_INFINITY),
+                min_draw_dist: 0.0,
                 max_draw_dist: 0.0,
                 vertex_offset: draw_vbase,
                 first_index: ibase,
@@ -756,6 +905,10 @@ pub fn load_car_into_scene_with_cache(
                 } else {
                     mesh_view_scope
                 },
+                uv_address_u: LbsUvAddressMode::Repeat,
+                uv_address_v: LbsUvAddressMode::Repeat,
+                lamp_role,
+                car_plastic_opacity: false,
             });
             continue;
         }
@@ -816,7 +969,18 @@ pub fn load_car_into_scene_with_cache(
                     || ini_shader.contains("glass")
                     || mat_name_low.contains("glass")
                     || resolved.transparent);
+            // `RR-12`: `CShaderCarPlastic::Load` (`HedgeHog3D.dll!0x1007dc09`) uses
+            // `ZWrite=TRUE, AlphaTest>0 (AlphaRef=0), AlphaBlend=SRCALPHA/INVSRCALPHA, Cull=NONE`
+            // for opacity-mapped plastic rather than hard-clipping at `alpha_ref = 0.35`.
+            let is_car_plastic_opacity = !opts.as_ghost
+                && !is_mirror_fb
+                && resolved.transparent
+                && !is_window_mesh
+                && !ini_shader.contains("glass")
+                && !mat_name_low.contains("glass")
+                && (ini_shader.contains("plastic") || mat_name_low.contains("plastic"));
             let is_cutout = !is_mirror_fb
+                && !is_car_plastic_opacity
                 && resolved.transparent
                 && !is_window_mesh
                 && !ini_shader.contains("glass")
@@ -824,10 +988,55 @@ pub fn load_car_into_scene_with_cache(
 
             let layer = if is_cutout {
                 RenderLayer::Cutout
-            } else if is_glass {
+            } else if is_glass || is_car_plastic_opacity {
                 RenderLayer::Transparent
             } else {
                 RenderLayer::Opaque
+            };
+
+            // `RR-9`: apply per-car `<car>_shader_settings_*.ini` `(Ka, Kd, Kf, Fresnel, CookTorrance)`
+            // when present; default `[1.0, 1.0, 1.0]` preserves existing balance while keeping
+            // semantic material shininess tiers (`104.0` glass, `68.0` paint, `14.0` matte) intact.
+            let mat_lighting_scale = if opts.as_ghost || is_mirror_fb {
+                [1.0, 1.0, 1.0]
+            } else if let Some(ss) = shader_settings.as_ref() {
+                let lookup_key = if !ini_shader.is_empty() {
+                    ini_shader.as_str()
+                } else if is_glass {
+                    if is_interior_mesh {
+                        "carintglass"
+                    } else {
+                        "carglass"
+                    }
+                } else if mesh_low.starts_with("e_") {
+                    "carpaint"
+                } else {
+                    ""
+                };
+                if let Some(p) = ss.lookup(lookup_key) {
+                    let ka = p.ka.clamp(0.40, 1.65);
+                    let kd = p.kd.clamp(0.40, 2.00);
+                    let ct_gloss = if p.cook_torrance_ks > 0.005 && p.cook_torrance_m > 0.01 {
+                        (0.65 + p.cook_torrance_ks / (p.cook_torrance_m + 0.25)).clamp(0.65, 1.35)
+                    } else {
+                        1.0
+                    };
+                    let fresnel_scale = if p.kf > 0.001 || p.fresnel_max > 0.001 {
+                        (p.kf.max(0.25)
+                            * (0.45 + 0.55 * p.fresnel_max.min(2.0))
+                            * ct_gloss)
+                            .clamp(0.20, 1.80)
+                    } else if lookup_key.contains("color") || lookup_key.contains("plastic") {
+                        0.15
+                    } else {
+                        1.0
+                    };
+                    [ka, kd, fresnel_scale]
+                } else {
+                    [1.0, 1.0, 1.0]
+                }
+            } else {
+                [1.0, 1.0, 1.0]
             };
 
             let alpha = if resolved.tex0 == 0 && (is_window_mesh || ini_shader.contains("glass")) {
@@ -880,6 +1089,7 @@ pub fn load_car_into_scene_with_cache(
                 bounds_center: pose.position,
                 bounds_min: Vec3::splat(f32::INFINITY),
                 bounds_max: Vec3::splat(f32::NEG_INFINITY),
+                min_draw_dist: 0.0,
                 max_draw_dist: 0.0,
                 vertex_offset: draw_vbase,
                 first_index: ibase,
@@ -891,9 +1101,13 @@ pub fn load_car_into_scene_with_cache(
                 has_second_tex: false,
                 vert_lerp_blend: false,
                 btb_shader_mode: BtbShaderMode::Standard,
-                specular_color: [1.0, 1.0, 1.0],
-                alpha_cutout: if opts.as_ghost { false } else { is_cutout },
-                alpha_ref: 0.35,
+                specular_color: mat_lighting_scale,
+                alpha_cutout: if opts.as_ghost {
+                    false
+                } else {
+                    is_cutout || is_car_plastic_opacity
+                },
+                alpha_ref: if is_car_plastic_opacity { 0.004 } else { 0.35 },
                 lit: !is_mirror_fb,
                 is_sky: false,
                 emissive_boost,
@@ -967,6 +1181,10 @@ pub fn load_car_into_scene_with_cache(
                 } else {
                     mesh_view_scope
                 },
+                uv_address_u: LbsUvAddressMode::Repeat,
+                uv_address_v: LbsUvAddressMode::Repeat,
+                lamp_role,
+                car_plastic_opacity: is_car_plastic_opacity,
             });
         }
     }
@@ -1013,15 +1231,26 @@ pub fn load_car_into_scene_with_cache(
     }
 
     if opts.as_ghost {
+        scene.ghost_wheels_centered = true;
         for wi in 0..4 {
-            if wheel_mins[wi].x.is_finite() && wheel_maxs[wi].x.is_finite() {
+            if let Some(hub) = rest_wheel_hubs[wi] {
+                scene.ghost_wheel_pivots[wi] = hub;
+            } else if wheel_mins[wi].x.is_finite() && wheel_maxs[wi].x.is_finite() {
                 scene.ghost_wheel_pivots[wi] = (wheel_mins[wi] + wheel_maxs[wi]) * 0.5;
             }
         }
     } else if opts.dynamic_car {
+        scene.car_wheels_centered = true;
         for wi in 0..4 {
-            if wheel_mins[wi].x.is_finite() && wheel_maxs[wi].x.is_finite() {
+            if let Some(hub) = rest_wheel_hubs[wi] {
+                scene.car_wheel_pivots[wi] = hub;
+            } else if wheel_mins[wi].x.is_finite() && wheel_maxs[wi].x.is_finite() {
                 scene.car_wheel_pivots[wi] = (wheel_mins[wi] + wheel_maxs[wi]) * 0.5;
+            }
+            if brakedisc_mins[wi].x.is_finite() && brakedisc_maxs[wi].x.is_finite() {
+                scene.car_brakedisc_pivots[wi] = (brakedisc_mins[wi] + brakedisc_maxs[wi]) * 0.5;
+            } else {
+                scene.car_brakedisc_pivots[wi] = scene.car_wheel_pivots[wi];
             }
         }
         for pi in 0..7 {
@@ -1054,6 +1283,177 @@ fn classify_wheel_slot(name: &str) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// Classifies an `.sgc` exterior brake-disc/upright mesh (`e_brakedisc_*`) into `[LF=0, RF=1, LB=2, RB=3]`
+/// (`RR-2`: 108/108 cars contain `e_brakedisc_*` meshes that must follow corner jounce + steer).
+fn classify_brakedisc_slot(low: &str) -> Option<usize> {
+    if !low.starts_with("e_brakedisc") {
+        return None;
+    }
+    if low.ends_with("_lf") || low.contains("_lf_") {
+        Some(0)
+    } else if low.ends_with("_rf") || low.contains("_rf_") {
+        Some(1)
+    } else if low.ends_with("_lb") || low.ends_with("_lr") || low.contains("_lb_") {
+        Some(2)
+    } else if low.ends_with("_rb") || low.ends_with("_rr") || low.contains("_rb_") {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Classifies lamp glass covers (`lightglass_*`) and night lightpods (`extralight`, `RR-12`).
+fn classify_car_lamp_role(low: &str) -> Option<CarLampRole> {
+    if low.contains("extralight") {
+        return Some(CarLampRole::ExtraLightPod);
+    }
+    if low.contains("lightglass") {
+        if low.ends_with("_lf") || low.contains("_lf_") {
+            return Some(CarLampRole::LightGlassFrontLeft);
+        }
+        if low.ends_with("_rf") || low.contains("_rf_") {
+            return Some(CarLampRole::LightGlassFrontRight);
+        }
+        if low.ends_with("_lb") || low.ends_with("_lr") || low.contains("_lb_") {
+            return Some(CarLampRole::LightGlassRearLeft);
+        }
+        if low.ends_with("_rb") || low.ends_with("_rr") || low.contains("_rb_") {
+            return Some(CarLampRole::LightGlassRearRight);
+        }
+    }
+    None
+}
+
+/// Resolves canonical 4-corner wheel rest hub positions `[LF, RF, LB, RB]` in `local_shift` car space
+/// (`RR-2`). Rejects stacked wheelsets (e.g. `DS3_WRC`, `POLO_R_WRC_2016`, `fiesta_rally2_23`,
+/// `i20_WRC_20`) and shifted centroids (`208_T16_R5_evo`), falling back cleanly to another valid
+/// wheelset, `Point_e_wheel_{lf,rf,lb,rb}` nodes, or `e_brakedisc_{lf,rf,lb,rb}` centroids.
+fn resolve_car_rest_wheel_hubs(
+    car_scene: &SgcScene,
+    mesh_worlds: &[[[f32; 4]; 4]],
+    primary_tyre: TyreKind,
+    local_shift: Mat4,
+) -> [Option<Vec3>; 4] {
+    let hubs_valid = |h: &[Option<Vec3>; 4]| -> bool {
+        let [Some(lf), Some(rf), Some(lb), Some(rb)] = *h else {
+            return false;
+        };
+        let pts = [lf, rf, lb, rb];
+        for i in 0..4 {
+            if !pts[i].is_finite() {
+                return false;
+            }
+            for j in (i + 1)..4 {
+                if pts[i].distance(pts[j]) <= 0.30 {
+                    return false;
+                }
+            }
+        }
+        // In RBR `.sgc` car space: `+X` left, `-X` right, `-Z` front, `+Z` rear.
+        lf.x > 0.25 && lb.x > 0.25 && rf.x < -0.25 && rb.x < -0.25
+    };
+
+    let mut point_hubs = [None; 4];
+    for (i, name) in [
+        "Point_e_wheel_lf",
+        "Point_e_wheel_rf",
+        "Point_e_wheel_lb",
+        "Point_e_wheel_rb",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if let Some(m) = car_scene.find_node_world_matrix(name) {
+            let p = (local_shift * Mat4::from_cols_array_2d(&m)).w_axis.truncate();
+            if p.is_finite() {
+                point_hubs[i] = Some(p);
+            }
+        }
+    }
+
+    let class_centroids = |kind: TyreKind| -> [Option<Vec3>; 4] {
+        let tag = match kind {
+            TyreKind::Tarmac => "tarmac",
+            TyreKind::Gravel => "gravel",
+            TyreKind::Snow => "snow",
+        };
+        let mut mins = [Vec3::splat(f32::INFINITY); 4];
+        let mut maxs = [Vec3::splat(f32::NEG_INFINITY); 4];
+        for (mesh, world_arr) in car_scene.meshes.iter().zip(mesh_worlds) {
+            let low = mesh.name.to_ascii_lowercase();
+            let Some(wi) = classify_wheel_slot(&low) else {
+                continue;
+            };
+            if !low.contains(tag) {
+                continue;
+            }
+            let m = local_shift * Mat4::from_cols_array_2d(world_arr);
+            for p in &mesh.positions {
+                let lp = m.transform_point3(Vec3::from(*p));
+                if lp.is_finite() {
+                    mins[wi] = mins[wi].min(lp);
+                    maxs[wi] = maxs[wi].max(lp);
+                }
+            }
+        }
+        std::array::from_fn(|i| {
+            (mins[i].x.is_finite() && maxs[i].x.is_finite()).then(|| 0.5 * (mins[i] + maxs[i]))
+        })
+    };
+
+    let order = match primary_tyre {
+        TyreKind::Tarmac => [TyreKind::Tarmac, TyreKind::Gravel, TyreKind::Snow],
+        TyreKind::Gravel => [TyreKind::Gravel, TyreKind::Tarmac, TyreKind::Snow],
+        TyreKind::Snow => [TyreKind::Snow, TyreKind::Gravel, TyreKind::Tarmac],
+    };
+    for k in order {
+        let c = class_centroids(k);
+        if hubs_valid(&c) {
+            // Re-match by nearest `Point_e_wheel_*` when available (handles cars like `i20_WRC_20`
+            // where gravel `lb` and `rf` sit at swapped corners).
+            if hubs_valid(&point_hubs) {
+                let pts = [c[0].unwrap(), c[1].unwrap(), c[2].unwrap(), c[3].unwrap()];
+                return std::array::from_fn(|wi| {
+                    let target = point_hubs[wi].unwrap();
+                    pts.iter()
+                        .copied()
+                        .min_by(|a, b| a.distance_squared(target).total_cmp(&b.distance_squared(target)))
+                });
+            }
+            return c;
+        }
+    }
+
+    if hubs_valid(&point_hubs) {
+        return point_hubs;
+    }
+
+    // Final fallback: `e_brakedisc_{lf,rf,lb,rb}` centroids.
+    let mut bd_mins = [Vec3::splat(f32::INFINITY); 4];
+    let mut bd_maxs = [Vec3::splat(f32::NEG_INFINITY); 4];
+    for (mesh, world_arr) in car_scene.meshes.iter().zip(mesh_worlds) {
+        let low = mesh.name.to_ascii_lowercase();
+        let Some(wi) = classify_brakedisc_slot(&low) else {
+            continue;
+        };
+        let m = local_shift * Mat4::from_cols_array_2d(world_arr);
+        for p in &mesh.positions {
+            let lp = m.transform_point3(Vec3::from(*p));
+            if lp.is_finite() {
+                bd_mins[wi] = bd_mins[wi].min(lp);
+                bd_maxs[wi] = bd_maxs[wi].max(lp);
+            }
+        }
+    }
+    let bd_hubs: [Option<Vec3>; 4] = std::array::from_fn(|i| {
+        (bd_mins[i].x.is_finite() && bd_maxs[i].x.is_finite()).then(|| 0.5 * (bd_mins[i] + bd_maxs[i]))
+    });
+    if hubs_valid(&bd_hubs) {
+        return bd_hubs;
+    }
+    point_hubs
 }
 
 fn push_indices(dst: &mut Vec<u32>, src: &[u16], flip_winding: bool) {
@@ -1371,14 +1771,15 @@ fn classify_car_mesh_scope(
         let is_int_dash_light = low == "i_display_lit" && sb.eq_ignore_ascii_case("light");
         if !is_int_dash_light {
             let pred_valid = pred.eq_ignore_ascii_case("on") || pred.eq_ignore_ascii_case("off");
-            if !pred_valid || sb.is_empty() || low.contains("extralight") {
+            let is_night_extralight = !as_ghost && !preview_only && low.contains("extralight");
+            if !is_night_extralight && (!pred_valid || sb.is_empty()) {
                 return None;
             }
             let is_known_light = parsed_car_ini
                 .and_then(|c| c.light_switches.get(&low))
                 .is_some();
             let is_cold_brakedisc = low.contains("brakedisc") && pred.eq_ignore_ascii_case("off");
-            if !is_known_light && !is_cold_brakedisc {
+            if !is_night_extralight && !is_known_light && !is_cold_brakedisc {
                 return None;
             }
         }
@@ -1488,6 +1889,31 @@ fn find_any_shaders_ini(dir: &Path) -> Option<PathBuf> {
         })
         .collect();
     matches.sort();
+    matches.into_iter().next()
+}
+
+fn find_any_shader_settings_ini(dir: &Path) -> Option<PathBuf> {
+    let mut matches: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        let low = n.to_ascii_lowercase();
+                        low.contains("_shader_settings") && low.ends_with(".ini")
+                    })
+        })
+        .collect();
+    matches.sort_by_key(|p| {
+        let is_clear = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().contains("_clear"));
+        (!is_clear, p.clone())
+    });
     matches.into_iter().next()
 }
 

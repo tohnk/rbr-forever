@@ -5,10 +5,11 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use rbr_formats::dds::DdsImage;
+use rbr_formats::dls::DlsAnimationTrigger;
 use rbr_formats::ini::{
     CarIniData, CarLightFlareDef, CarLightKind, TrackWeatherPreset, WeatherPresetKind,
 };
-use rbr_formats::lbs::LbsAnimatedPlacement;
+use rbr_formats::lbs::{LbsAnimatedPlacement, LbsAnimationGroup, LbsUvAddressMode};
 use rbr_formats::sga::SgaAnimation;
 use rbr_formats::sgc::{SgcDeformData, SgcDetachablePanelKind};
 use rbr_formats::sgs::SgsCharacter;
@@ -27,7 +28,8 @@ use rbr_formats::sgs::SgsCharacter;
 /// - `22`: animated cockpit interior steering wheel (`i_steeringwheel`)
 /// - `23`: animated cockpit interior left windshield wiper (`i_wiper_l`)
 /// - `24`: animated cockpit interior right windshield wiper (`i_wiper_r`)
-pub const MAX_MODEL_SLOTS: usize = 25;
+/// - `25..=28`: non-spinning wheel-hub brake discs/uprights `[LF, RF, LB, RB]` (`e_brakedisc_*`)
+pub const MAX_MODEL_SLOTS: usize = 29;
 /// Dynamic model slot for exterior steering wheel (`e_steeringwheel`).
 pub const STEERING_WHEEL_SLOT: u32 = 11;
 /// First dynamic model slot for detachable car panels (`12 + panel.index()`).
@@ -42,6 +44,53 @@ pub const INTERIOR_STEERING_WHEEL_SLOT: u32 = 22;
 pub const INTERIOR_WIPER_LEFT_SLOT: u32 = 23;
 /// Dynamic model slot for interior cockpit right windshield wiper (`i_wiper_r`).
 pub const INTERIOR_WIPER_RIGHT_SLOT: u32 = 24;
+/// First dynamic model slot for wheel-hub brake discs (`25 + wheel_idx`, `RR-2`).
+pub const BRAKEDISC_SLOT_BASE: u32 = 25;
+
+/// Per-lamp retail `CCarLightSystem` damage & visibility state (`RBR!0x004f20c0..0x004f22a0`, `RR-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarLightDamageState {
+    /// Front headlight bulb integrity `[LF, RF]`.
+    pub headlight_works: [bool; 2],
+    /// Front headlight glass lens integrity `[LF, RF]` (hides `lightglass_lf/rf` when `false`).
+    pub headlight_glass_intact: [bool; 2],
+    /// Rear brake/tail lamp bulb integrity `[LB, RB]`.
+    pub taillight_works: [bool; 2],
+    /// Rear taillight glass lens integrity `[LB, RB]` (hides `lightglass_lb/rb` when `false`).
+    pub taillight_glass_intact: [bool; 2],
+    /// Rear reverse lamp bulb integrity `[LB, RB]`.
+    pub reverse_works: [bool; 2],
+    /// Auxiliary night-stage bonnet lightpod (`extralight`) integrity.
+    pub extralight_intact: bool,
+}
+
+impl Default for CarLightDamageState {
+    fn default() -> Self {
+        Self {
+            headlight_works: [true; 2],
+            headlight_glass_intact: [true; 2],
+            taillight_works: [true; 2],
+            taillight_glass_intact: [true; 2],
+            reverse_works: [true; 2],
+            extralight_intact: true,
+        }
+    }
+}
+
+/// Optional lamp-specific visibility role on a car `.sgc` mesh (`RR-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CarLampRole {
+    /// `lightglass_lf` (hidden when `headlight_glass_intact[0] == false`).
+    LightGlassFrontLeft,
+    /// `lightglass_rf` (hidden when `headlight_glass_intact[1] == false`).
+    LightGlassFrontRight,
+    /// `lightglass_lb` / `lightglass_lr` (hidden when `taillight_glass_intact[0] == false`).
+    LightGlassRearLeft,
+    /// `lightglass_rb` / `lightglass_rr` (hidden when `taillight_glass_intact[1] == false`).
+    LightGlassRearRight,
+    /// Night-stage auxiliary lightpod mesh (`extralight`, shown when dusk/night & headlights on).
+    ExtraLightPod,
+}
 
 /// Live vehicle lighting state driving `SwitchBox` mesh visibility and emissive light flares
 /// (`HedgeHog3D.dll!0x10068e30`, `0x10016fd0`).
@@ -217,6 +266,9 @@ pub struct AnimatedCharacterInstance {
     pub trigger_radius_m: f32,
     /// Elapsed seconds since this character was triggered (`None` if still in idle state).
     pub triggered_elapsed_s: Option<f32>,
+    /// Original `.lbs` `(2, 14)` `node_id` for matching `.dls` `AnimationTrigger` velocity-lead
+    /// events (`RBR!0x00477ff0`, `RR-13`).
+    pub node_id: Option<u32>,
     /// Per-mesh `(mesh_index, vertex_start, base_vertices)` slices in `SceneData::vertices`.
     pub mesh_slices: Vec<(usize, u32, Vec<GpuVertex>)>,
 }
@@ -317,6 +369,11 @@ pub enum BtbShaderMode {
     BumpSpecular = 3,
     /// `BTB_DiffuseMultiplyAdd` / `BTB_DiffuseMultiplyAddVertLerp`: `surface * tex2 + tex3`.
     MultiplyAdd = 4,
+    /// Classic `.lbs` `GeomBlocks` with baked `ShadowTexture` (`tex2`, `uv2`, `uv3.x`) and/or
+    /// `SpecularTexture` (`tex3`, `uv0`, `uv3.y`) (`HedgeHog3D.dll!0x100553b0`, `RR-8`).
+    LbsShadowSpec = 5,
+    /// Classic `.lbs` `(1, 8)` translucent animated water surface (`HedgeHog3D.dll!0x10057080`, `RR-4`).
+    LbsWater = 6,
 }
 
 /// Per-frame GPU draw & culling telemetry recorded by [`crate::Renderer::render_to_view`].
@@ -411,8 +468,12 @@ pub struct StaticInstance {
     pub gpu: GpuInstance,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
+    /// Optional per-instance minimum visibility distance in meters (`BTB` `LODIn`, `0.0` = no min).
+    pub min_draw_dist: f32,
     pub max_draw_dist: f32,
     pub lod: LodClass,
+    /// Optional breakable prop ID linking this instanced placement to a knocked rigid body (`RR-10`).
+    pub source_prop_id: Option<u32>,
 }
 
 /// Repeated static stage/BTB mesh rendered via hardware GPU instancing (Model A chunked CPU cull).
@@ -442,6 +503,8 @@ pub struct InstancedDrawGroup {
     pub lit: bool,
     pub base_color: [f32; 4],
     pub shininess: f32,
+    pub uv_address_u: LbsUvAddressMode,
+    pub uv_address_v: LbsUvAddressMode,
     pub instances: Vec<StaticInstance>,
 }
 
@@ -477,6 +540,8 @@ pub struct DrawSurface {
     pub bounds_min: Vec3,
     /// Tight world-space AABB maximum (for static slot `0`) or local-space maximum.
     pub bounds_max: Vec3,
+    /// Optional per-draw minimum visibility distance in meters (`BTB` `LODIn`, `0.0` = no minimum).
+    pub min_draw_dist: f32,
     /// Optional per-draw maximum visibility distance in meters (`0.0` = no extra cap beyond `lod`).
     pub max_draw_dist: f32,
     pub vertex_offset: u32,
@@ -532,6 +597,14 @@ pub struct DrawSurface {
     pub car_wear_flags: u32,
     /// Camera-view visibility scope (`Both`, `ExteriorOnly`, `InteriorOnly`, `HedgeHog3D.dll!0x1001e090`).
     pub car_view_scope: CarViewScope,
+    /// Per-draw sampler UV address modes decoded from `.lbs` `flags2` (`RR-11`).
+    pub uv_address_u: LbsUvAddressMode,
+    pub uv_address_v: LbsUvAddressMode,
+    /// Optional lamp-specific visibility role (`lightglass_*`, `extralight`, `RR-12`).
+    pub lamp_role: Option<CarLampRole>,
+    /// True for opacity-mapped `CarPlastic` draws rendered with `ZWrite=TRUE, AlphaBlend, Cull=NONE`
+    /// (`HedgeHog3D.dll!0x1007dc09`, `RR-12`).
+    pub car_plastic_opacity: bool,
 }
 
 /// One pre-generated RGBA8 mip level (box-filtered off the main GPU thread for cached BTB
@@ -910,6 +983,9 @@ pub struct SceneData {
     /// Repeated static stage/BTB meshes rendered via GPU instancing (Model A chunked CPU cull).
     pub instanced_groups: Vec<InstancedDrawGroup>,
     pub textures: Vec<TextureAsset>,
+    /// Parallel linear-space upload flags for `textures` (`true` uploads as `Unorm` rather than
+    /// `UnormSrgb`, required for BTB normal maps and `.lbs` linear shadow maps; `RR-5`, `RR-8`).
+    pub texture_is_linear: Vec<bool>,
     pub atmosphere: Atmosphere,
     pub start_pose: StageStartPose,
     /// Optional game root path used by `Renderer` to load `Textures/particles.dat` & `Textures/WS_Broken.dds`.
@@ -926,6 +1002,12 @@ pub struct SceneData {
     pub car_light_flares: Vec<CarLightFlareDef>,
     /// Wheel hub pivot centers `[LF, RF, LB, RB]` in car-local `.sgc` Y-up space (after ground-flush shift).
     pub car_wheel_pivots: [Vec3; 4],
+    /// Brake disc / upright pivot centers `[LF, RF, LB, RB]` in car-local `.sgc` Y-up space (`RR-2`).
+    pub car_brakedisc_pivots: [Vec3; 4],
+    /// True when dynamic car wheel vertices were re-centered around local `(0, 0, 0)` (`RR-2`).
+    pub car_wheels_centered: bool,
+    /// True when dynamic ghost wheel vertices were re-centered around local `(0, 0, 0)` (`RR-2`).
+    pub ghost_wheels_centered: bool,
     /// Steering wheel hub `NodeTM` (shifted by `car_ground_offset_y`) in car-local `.sgc` Y-up space.
     pub car_steering_node_matrix: Option<Mat4>,
     /// Interior `i_steeringwheel` hub `NodeTM` (55/108 shipped cars differ from `e_steeringwheel` by `> 1 mm`).
@@ -954,6 +1036,10 @@ pub struct SceneData {
     pub stage_region: String,
     /// Stage-authored trackside animated character/hazard placements decoded from `.lbs` chunk `(2, 0x0e)`.
     pub stage_animated_placements: Vec<LbsAnimatedPlacement>,
+    /// Stage-authored random animated character groups decoded from `.lbs` chunk `(2, 0x0f)` (`RR-13`).
+    pub stage_animation_groups: Vec<LbsAnimationGroup>,
+    /// Stage-authored `.dls` speed-lead character animation triggers (`RBR!0x00477ff0`, `RR-13`).
+    pub stage_animation_triggers: Vec<DlsAnimationTrigger>,
     pub stage_textures_resolved: usize,
     pub stage_textures_total: usize,
     pub car_textures_resolved: usize,
@@ -970,6 +1056,7 @@ impl SceneData {
             draws: Vec::new(),
             instanced_groups: Vec::new(),
             textures: vec![TextureAsset::solid_rgba("<white>", [255, 255, 255, 255])],
+            texture_is_linear: vec![false],
             atmosphere: Atmosphere::default(),
             start_pose: StageStartPose::default(),
             game_root: None,
@@ -979,6 +1066,9 @@ impl SceneData {
             car_ini: None,
             car_light_flares: Vec::new(),
             car_wheel_pivots: [Vec3::ZERO; 4],
+            car_brakedisc_pivots: [Vec3::ZERO; 4],
+            car_wheels_centered: false,
+            ghost_wheels_centered: false,
             car_steering_node_matrix: None,
             car_interior_steering_node_matrix: None,
             car_wiper_left_node: None,
@@ -993,6 +1083,8 @@ impl SceneData {
             car_crew_anchors: CarCrewAnchors::default(),
             stage_region: "pirelli".to_string(),
             stage_animated_placements: Vec::new(),
+            stage_animation_groups: Vec::new(),
+            stage_animation_triggers: Vec::new(),
             stage_textures_resolved: 0,
             stage_textures_total: 0,
             car_textures_resolved: 0,
@@ -1000,11 +1092,27 @@ impl SceneData {
         }
     }
 
-    /// Appends a texture asset and returns its texture table index.
+    /// Appends an sRGB texture asset and returns its texture table index.
     pub fn push_texture(&mut self, tex: TextureAsset) -> usize {
         let idx = self.textures.len();
         self.textures.push(tex);
+        self.texture_is_linear.push(false);
         idx
+    }
+
+    /// Appends a linear (non-sRGB `Unorm`) texture asset (e.g. BTB normal map or `.lbs` shadow
+    /// lightmap) and returns its texture table index (`RR-5`, `RR-8`).
+    pub fn push_linear_texture(&mut self, tex: TextureAsset) -> usize {
+        let idx = self.textures.len();
+        self.textures.push(tex);
+        self.texture_is_linear.push(true);
+        idx
+    }
+
+    /// Returns whether texture slot `idx` should be uploaded in linear UNORM space.
+    #[must_use]
+    pub fn is_texture_linear(&self, idx: usize) -> bool {
+        self.texture_is_linear.get(idx).copied().unwrap_or(false)
     }
 
     /// Releases bulky CPU-side geometry, draw, texture, and animation payloads after GPU upload
@@ -1021,12 +1129,18 @@ impl SceneData {
         self.instanced_groups.shrink_to_fit();
         self.textures.clear();
         self.textures.shrink_to_fit();
+        self.texture_is_linear.clear();
+        self.texture_is_linear.shrink_to_fit();
         self.deformable_car_meshes.clear();
         self.deformable_car_meshes.shrink_to_fit();
         self.animated_characters.clear();
         self.animated_characters.shrink_to_fit();
         self.stage_animated_placements.clear();
         self.stage_animated_placements.shrink_to_fit();
+        self.stage_animation_groups.clear();
+        self.stage_animation_groups.shrink_to_fit();
+        self.stage_animation_triggers.clear();
+        self.stage_animation_triggers.shrink_to_fit();
     }
 
     /// Returns a tight `(bounds_min, bounds_max)` AABB for `draw`, using pre-populated bounds when

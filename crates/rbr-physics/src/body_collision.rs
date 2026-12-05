@@ -51,6 +51,14 @@ pub enum DynamicPropKind {
 pub struct DynamicPropBody {
     pub id: u32,
     pub kind: DynamicPropKind,
+    /// Unified render `source_prop_id` linking this tumbling rigid body back to its authored stage
+    /// mesh (`prop_id` on BTB `CollisionModel == 1`, or `lbs_prop_key(object_id)` on classic `.lbs`
+    /// `(1,6)` `InteractiveObjects`, `RR-10`).
+    pub source_prop_id: Option<u32>,
+    /// Initial center position in physics RH Z-up world space at the instant of knockdown (m).
+    pub initial_pos_phys: Vec3,
+    /// Initial orientation in physics RH Z-up world space at the instant of knockdown.
+    pub initial_rot_phys: Quat,
     /// Center position in physics RH Z-up world space (m).
     pub pos_phys: Vec3,
     /// Rigid-body orientation in physics RH Z-up world space.
@@ -74,6 +82,15 @@ impl DynamicPropBody {
     #[must_use]
     pub fn render_model_matrix(&self) -> Mat4 {
         body_to_render_mat4(self.pos_phys, self.rot_phys)
+    }
+
+    /// Computes the LH Y-up world-space rigid delta matrix (`live * initial.inverse()`) so an
+    /// authored `.lbs` `(1,6)` or BTB static placement matrix `init_mat` transforms smoothly with
+    /// zero discontinuity at impact while preserving scale and handedness (`RR-10`).
+    #[must_use]
+    pub fn render_delta_matrix(&self) -> Mat4 {
+        let init = body_to_render_mat4(self.initial_pos_phys, self.initial_rot_phys);
+        self.render_model_matrix() * init.inverse()
     }
 
     /// Spawns a tumbling detached car panel inheriting the parent chassis's world velocity and
@@ -144,6 +161,9 @@ impl DynamicPropBody {
         Self {
             id,
             kind: DynamicPropKind::DetachedCarPanel(panel),
+            source_prop_id: None,
+            initial_pos_phys: world_pos,
+            initial_rot_phys: car_rot_phys,
             pos_phys: world_pos,
             rot_phys: car_rot_phys,
             vel_phys,
@@ -1655,6 +1675,13 @@ pub fn step_chassis_collision(
                 let id = *next_dynamic_prop_id;
                 *next_dynamic_prop_id = next_dynamic_prop_id.wrapping_add(1);
                 let spec_opt = stage.breakable_prop_spec(prop_id);
+                let source_prop_id = if let Some(oid) = spec_opt.and_then(|s| s.lbs_object_id) {
+                    let key = crate::collision::lbs_prop_key(oid);
+                    knocked_props.insert(key);
+                    Some(key)
+                } else {
+                    Some(prop_id)
+                };
                 let eff_mass = spec_opt.map_or(prop_mass, |s| s.mass_kg).max(6.0);
                 let is_post = spec_opt.map_or(very_soft || prop_mass <= 45.0, |s| s.is_fence);
                 let launch_dir = (-normal).normalize_or(Vec3::Y);
@@ -1708,6 +1735,9 @@ pub fn step_chassis_collision(
                     DynamicPropBody {
                         id,
                         kind,
+                        source_prop_id,
+                        initial_pos_phys: pos_phys,
+                        initial_rot_phys: rot_phys,
                         pos_phys,
                         rot_phys,
                         vel_phys: prop_vel,

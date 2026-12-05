@@ -187,7 +187,13 @@ fn p6_car_turntable_single_stage_and_garage_render_png() {
     let mut renderer = Renderer::new_headless(&stage_scene).expect("create headless renderer");
     let (w, h) = (1280u32, 720u32);
 
-    // Capture baseline stage frame BEFORE opening menu or touching turntable.
+    // Warm up GPU pipelines past Apple Metal's initial shader tier-up (frames 1..2), then capture
+    // baseline stage frame BEFORE opening menu or touching turntable.
+    for _ in 0..2 {
+        let _ = renderer
+            .render_to_rgba8(w, h, &stage_cam)
+            .expect("warmup stage render");
+    }
     let stage_before = renderer
         .render_to_rgba8(w, h, &stage_cam)
         .expect("baseline stage render");
@@ -446,16 +452,25 @@ fn p6_car_turntable_single_stage_and_garage_render_png() {
     let stage_after = renderer
         .render_to_rgba8(w, h, &stage_cam)
         .expect("post-menu stage render");
-    let stage_diff = stage_before
+    let mut diff_samples = Vec::new();
+    let mut stage_diff = 0usize;
+    for (i, (a, b)) in stage_before
         .as_chunks::<4>()
         .0
         .iter()
         .zip(stage_after.as_chunks::<4>().0.iter())
-        .filter(|(a, b)| a[0] != b[0] || a[1] != b[1] || a[2] != b[2])
-        .count();
+        .enumerate()
+    {
+        if a[0] != b[0] || a[1] != b[1] || a[2] != b[2] {
+            stage_diff += 1;
+            if diff_samples.len() < 8 {
+                diff_samples.push((i % w as usize, i / w as usize, *a, *b));
+            }
+        }
+    }
     assert_eq!(
         stage_diff, 0,
-        "opening menu + 3D car turntable must leave the loaded stage 100% pixel-identical on close"
+        "opening menu + 3D car turntable must leave the loaded stage 100% pixel-identical on close; samples={diff_samples:?}"
     );
 }
 

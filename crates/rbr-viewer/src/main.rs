@@ -22,6 +22,7 @@
 //!              [--width 1280] [--height 720] [--screenshot out/renders/shot.png]
 
 mod app_config;
+mod ffb;
 mod folder_picker;
 mod input;
 mod menu;
@@ -81,21 +82,22 @@ use rbr_physics::{
 use rbr_render::asset_cache::{FileStamp, canonicalize_key};
 use rbr_render::renderer::request_device;
 use rbr_render::{
-    AssetCache, Atmosphere, Camera, CameraPreset, CarLoadOptions, DEFAULT_MAX_CACHE_BYTES,
-    DepthOfFieldParams, DetachedPanelPose, DriverAnimInput, DynamicPropRenderItem,
-    EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudCustomization, HudDashMode, HudLampState,
-    HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPacenoteIcon, HudPacenoteLink,
-    HudPacenoteModifiers, HudPracticeBadge, HudState, HudWarnings, LoadingOverlayState, MenuHit,
-    MenuTab, MenuTone, PaceNoteEditorHit, PaceNoteEditorOverlay, PaceNoteEditorRow,
-    PauseMenuOverlay, PostStageResultsOverlay, REPLAY_SPEED_STEPS, RenderError, Renderer,
-    RendererConfig, ReplayCameraPill, ReplayKeyframeMarker, ReplayResetMarker, ReplayTheaterHit,
-    ReplayTheaterLabels, ReplayTheaterOverlay, SceneData, SetupCheckRow, SetupCheckStatus,
-    SetupHit, SetupOverlayState, StageLoadOptions, StartClockDisplayState,
-    TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay, TelemetryGraphSample, TurntableCarKey,
-    TurntablePose, TyreKind, VehicleLightState, WheelEffectInput, WindscreenOverlayInput,
-    adapter_supports_hdr_msaa_4x, global_asset_cache, load_car_into_scene_with_cache,
-    load_stage_with_cache, menu_hit_test, pacenote_editor_hit_test, pause_menu_hit_test,
-    replay_theater_hit_test, replay_theater_scrub_fraction, save_png, setup_hit_test,
+    AssetCache, Atmosphere, Camera, CameraPreset, CarLightDamageState, CarLoadOptions,
+    DEFAULT_MAX_CACHE_BYTES, DepthOfFieldParams, DetachedPanelPose, DriverAnimInput,
+    DynamicPropRenderItem, EffectSurfaceKind, HudBannerDisplay, HudBannerKind, HudCustomization,
+    HudDashMode, HudLampState, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
+    HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, HudPracticeBadge, HudState,
+    HudWarnings, LoadingOverlayState, MenuHit, MenuTab, MenuTone, PaceNoteEditorHit,
+    PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay, PostStageResultsOverlay,
+    REPLAY_SPEED_STEPS, RenderError, Renderer, RendererConfig, ReplayCameraPill,
+    ReplayKeyframeMarker, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
+    ReplayTheaterOverlay, SceneData, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
+    StageLoadOptions, StartClockDisplayState, TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay,
+    TelemetryGraphSample, TurntableCarKey, TurntablePose, TyreKind, VehicleLightState,
+    WheelEffectInput, WindscreenOverlayInput, adapter_supports_hdr_msaa_4x, global_asset_cache,
+    load_car_into_scene_with_cache, load_stage_with_cache, menu_hit_test,
+    pacenote_editor_hit_test, pause_menu_hit_test, replay_theater_hit_test,
+    replay_theater_scrub_fraction, save_png, setup_hit_test,
     spawn_stage_start_marshals_with_cache,
 };
 use winit::application::ApplicationHandler;
@@ -585,6 +587,60 @@ impl DeferredStageAudioSpec {
     }
 }
 
+/// Retail chase camera ring-buffer lag, downhill vertical lift, and stage collision pull-in
+/// state (`RBR!0x00488840`, `RR-7`).
+#[derive(Debug, Clone)]
+struct ChaseCameraState {
+    ring_pos: [Vec3; 64],
+    ring_fwd: [Vec3; 64],
+    ring_head: usize,
+    ring_len: usize,
+    downhill_lift_m: f32,
+    collision_frac: f32,
+}
+
+impl Default for ChaseCameraState {
+    fn default() -> Self {
+        Self {
+            ring_pos: [Vec3::ZERO; 64],
+            ring_fwd: [Vec3::NEG_Z; 64],
+            ring_head: 0,
+            ring_len: 0,
+            downhill_lift_m: 0.0,
+            collision_frac: 1.0,
+        }
+    }
+}
+
+impl ChaseCameraState {
+    fn reset(&mut self) {
+        self.ring_head = 0;
+        self.ring_len = 0;
+        self.downhill_lift_m = 0.0;
+        self.collision_frac = 1.0;
+    }
+
+    fn push_and_sample_lagged_fwd(&mut self, cog: Vec3, fwd_flat: Vec3) -> Vec3 {
+        if self.ring_len > 0 {
+            let last_idx = (self.ring_head + 63) % 64;
+            if !self.ring_pos[last_idx].is_finite()
+                || self.ring_pos[last_idx].distance_squared(cog) > 25.0 * 25.0
+            {
+                self.reset();
+            }
+        }
+        self.ring_pos[self.ring_head] = cog;
+        self.ring_fwd[self.ring_head] = fwd_flat;
+        self.ring_head = (self.ring_head + 1) % 64;
+        self.ring_len = (self.ring_len + 1).min(64);
+
+        let lag = 14usize.min(self.ring_len.saturating_sub(1));
+        let lag_idx = (self.ring_head + 64 - 1 - lag) % 64;
+        let lagged = self.ring_fwd[lag_idx];
+        (lagged * 0.55 + fwd_flat * 0.45).normalize_or(fwd_flat)
+    }
+}
+
 struct DrivingRig<A = Option<AudioEngine>> {
     stage_spec: String,
     car_sgc: String,
@@ -618,6 +674,7 @@ struct DrivingRig<A = Option<AudioEngine>> {
     cam_mode: DriveCameraMode,
     smooth_cam_eye: Vec3,
     smooth_cam_target: Vec3,
+    chase_cam: ChaseCameraState,
     weather_preset: TrackWeatherPreset,
     night_dusk: f32,
     headlights_auto_night: bool,
@@ -729,6 +786,7 @@ impl<A> DrivingRig<A> {
             cam_mode: self.cam_mode,
             smooth_cam_eye: self.smooth_cam_eye,
             smooth_cam_target: self.smooth_cam_target,
+            chase_cam: self.chase_cam,
             weather_preset: self.weather_preset,
             night_dusk: self.night_dusk,
             headlights_auto_night: self.headlights_auto_night,
@@ -1614,6 +1672,7 @@ fn build_driving_rig_prepared(
             },
             smooth_cam_eye: eye,
             smooth_cam_target: target,
+            chase_cam: ChaseCameraState::default(),
             weather_preset: TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0),
             night_dusk: cli.night_dusk,
             headlights_auto_night: false,
@@ -3269,6 +3328,8 @@ fn sync_renderer_to_sim_localized(
     let steer = std::array::from_fn(|i| st.wheels[i].steer_angle);
     let spin = std::array::from_fn(|i| st.wheels[i].spin_angle);
     let jounce = std::array::from_fn(|i| st.wheels[i].visual_jounce_z);
+    let camber = std::array::from_fn(|i| st.wheels[i].camber_angle);
+    renderer.set_vehicle_wheel_camber(camber);
     renderer.set_vehicle_pose(body, steer, spin, jounce);
     renderer.set_steering_wheel_angle(st.steer_wheel_angle_rad);
     renderer.set_wiper_angle(st.wiper_angle_rad);
@@ -3278,14 +3339,33 @@ fn sync_renderer_to_sim_localized(
         headlights: st.headlights_on,
     });
     renderer.set_headlight_damage(st.damage.headlight_damage[0], st.damage.headlight_damage[1]);
+    let rear_l_dmg = st.damage.deform_zones[2].max(st.damage.deform_zones[4]);
+    let rear_r_dmg = st.damage.deform_zones[2].max(st.damage.deform_zones[3]);
+    let front_dmg = st.damage.headlight_damage[0].min(st.damage.headlight_damage[1]);
+    renderer.set_car_light_damage(CarLightDamageState {
+        headlight_works: [
+            st.damage.headlight_damage[0] < 0.99,
+            st.damage.headlight_damage[1] < 0.99,
+        ],
+        headlight_glass_intact: [
+            st.damage.headlight_damage[0] < 0.55,
+            st.damage.headlight_damage[1] < 0.55,
+        ],
+        taillight_works: [rear_l_dmg < 0.85, rear_r_dmg < 0.85],
+        taillight_glass_intact: [rear_l_dmg < 0.55, rear_r_dmg < 0.55],
+        reverse_works: [rear_l_dmg < 0.90, rear_r_dmg < 0.90],
+        extralight_intact: front_dmg < 0.80,
+    });
     renderer.set_night_dusk(rig.night_dusk);
 
-    // Split active 6-DOF tumbling bodies into detached car panels (slots 12..=18) vs breakable props.
+    // Split active 6-DOF tumbling bodies into detached car panels (slots 12..=18), authored-mesh
+    // stage props (`RR-10`), and fallback oriented boxes.
     let mut detached_panels = std::array::from_fn(|pi| DetachedPanelPose {
         detached: st.damage.panel_detached[pi],
         world_matrix: None,
     });
     let mut prop_items = Vec::new();
+    let mut prop_deltas = Vec::new();
     for dp in &rig.sim.dynamic_props {
         match dp.kind {
             DynamicPropKind::DetachedCarPanel(panel) => {
@@ -3293,17 +3373,28 @@ fn sync_renderer_to_sim_localized(
                 detached_panels[panel.index()].world_matrix = Some(dp.render_model_matrix());
             }
             DynamicPropKind::FencePost | DynamicPropKind::BreakableProp => {
-                prop_items.push(DynamicPropRenderItem {
-                    model_matrix: dp.render_model_matrix(),
-                    // Swap Y/Z half-extents to match LH Y-up render axes.
-                    half_extents: Vec3::new(dp.half_extents.x, dp.half_extents.z, dp.half_extents.y),
-                    color_rgb: dp.color_rgb,
-                });
+                if let Some(pid) = dp.source_prop_id
+                    && renderer.has_authored_prop_id(pid)
+                {
+                    prop_deltas.push((pid, dp.render_delta_matrix()));
+                } else {
+                    prop_items.push(DynamicPropRenderItem {
+                        model_matrix: dp.render_model_matrix(),
+                        // Swap Y/Z half-extents to match LH Y-up render axes.
+                        half_extents: Vec3::new(
+                            dp.half_extents.x,
+                            dp.half_extents.z,
+                            dp.half_extents.y,
+                        ),
+                        color_rgb: dp.color_rgb,
+                    });
+                }
             }
         }
     }
     renderer.set_detached_panels(detached_panels);
     renderer.set_knocked_props(rig.sim.knocked_props());
+    renderer.set_knocked_prop_deltas(&prop_deltas);
     renderer.update_dynamic_props(&prop_items);
     renderer.update_car_deformation(&st.damage.deform_zones, st.damage.deform_revision);
     let mud_rgb_srgb = match rig.sim.config.surface {
@@ -3319,11 +3410,15 @@ fn sync_renderer_to_sim_localized(
     ];
     renderer.set_car_wear(st.car_mud_amount, mud_rgb_srgb, window_cracks);
 
-    // Sync interior crew visibility, retail `i_*` cockpit switching, LM_Driver.ini animation,
-    // rearview mirror RTT, and 3D START_CLOCK.
+    // Sync interior crew visibility, retail `i_*` cockpit switching (`Cockpit` & `Backseat`; `RR-7`),
+    // LM_Driver.ini animation, rearview mirror RTT, and 3D START_CLOCK.
     let in_cockpit = rig.cam_mode == DriveCameraMode::Cockpit;
+    let interior_shell = matches!(
+        rig.cam_mode,
+        DriveCameraMode::Cockpit | DriveCameraMode::Backseat
+    );
     renderer.set_hide_driver_in_cockpit(in_cockpit);
-    renderer.set_cockpit_interior_mode(in_cockpit);
+    renderer.set_cockpit_interior_mode(interior_shell);
     let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let (mirror_rtt, mirror_virtual) =
         resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled && hud_show_mirror);
@@ -3342,6 +3437,11 @@ fn sync_renderer_to_sim_localized(
         gear_shift_timer_s: rig.gear_shift_timer_s,
         handbrake_01: rig.last_inputs.handbrake,
     });
+    renderer.evaluate_stage_animation_triggers(
+        rig.session.projection.distance_m,
+        st.linear_vel_phys.length(),
+        st.sim_time_s as f32,
+    );
     renderer.update_animated_characters(st.sim_time_s as f32);
 
     // Update ghost car pose synchronized to stage race clock.
@@ -3437,8 +3537,13 @@ fn sync_renderer_to_replay_pose_localized(
         },
     );
     let in_cockpit = !rrig.director_active && rrig.cam_mode == DriveCameraMode::Cockpit;
+    let interior_shell = !rrig.director_active
+        && matches!(
+            rrig.cam_mode,
+            DriveCameraMode::Cockpit | DriveCameraMode::Backseat
+        );
     renderer.set_hide_driver_in_cockpit(in_cockpit);
-    renderer.set_cockpit_interior_mode(in_cockpit);
+    renderer.set_cockpit_interior_mode(interior_shell);
     let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let effective_mirror_cam = if rrig.director_active {
         DriveCameraMode::FreeFly
@@ -3496,7 +3601,7 @@ fn transform_car_cam_def(
     let target = body_mat.transform_point3(local_target);
     let world_up = body_mat.transform_vector3(local_up).normalize_or(Vec3::Y);
     let cam = Camera::look_at_with_up(eye, target, world_up, def.widescreen_fov_x_deg(aspect))
-        .with_near_plane(def.near);
+        .with_near_plane(def.effective_near());
     (eye, target, cam)
 }
 
@@ -3633,6 +3738,128 @@ fn compute_chase_camera_from_pose(
             Camera::look_at(*prev_eye, *prev_target, 62.0)
         }
     }
+}
+
+/// Probes stage collision geometry along `anchor_render -> eye_render` (`RBR!0x00488840`, `RR-7`)
+/// and returns a safe pull-in fraction in `0.22..=1.0` keeping the chase eye `>= 0.35 m` clear of
+/// banks, walls, and roadside trees.
+fn probe_chase_collision_fraction(
+    stage: &StageCollision,
+    anchor_render: Vec3,
+    eye_render: Vec3,
+) -> Option<f32> {
+    let seg_len = anchor_render.distance(eye_render);
+    if !seg_len.is_finite() || seg_len < 0.5 {
+        return None;
+    }
+    let hit = stage.raycast_segment(render_to_phys(anchor_render), render_to_phys(eye_render))?;
+    let hit_dist = (hit.t * seg_len).clamp(0.0, seg_len);
+    Some(((hit_dist - 0.35) / seg_len).clamp(0.22, 1.0))
+}
+
+/// Retail-faithful chase/onboard camera evaluator incorporating 64-frame heading lag, downhill
+/// vertical lift, stage collision raycast pull-in, and countdown start-orbit (`RBR!0x00488840`, `RR-7`).
+#[allow(clippy::too_many_arguments)]
+fn compute_chase_camera_with_stage(
+    sim: &VehicleSim,
+    stage: &StageCollision,
+    chase_state: &mut ChaseCameraState,
+    countdown_remaining_s: Option<f32>,
+    car_ini: Option<&CarIniData>,
+    ground_offset_y: f32,
+    aspect: f32,
+    mode: DriveCameraMode,
+    prev_eye: &mut Vec3,
+    prev_target: &mut Vec3,
+    dt: f32,
+) -> Camera {
+    if mode != DriveCameraMode::Chase {
+        return compute_chase_camera(
+            sim,
+            car_ini,
+            ground_offset_y,
+            aspect,
+            mode,
+            prev_eye,
+            prev_target,
+            dt,
+        );
+    }
+    let cog = sim.state.render_cog_pos();
+    let fwd = sim.state.render_forward();
+    let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::Z);
+    let (back_dist, up_h, tgt_fwd, tgt_h, fov_x) = if let Some(ext) = car_ini.and_then(|c| c.external)
+    {
+        (
+            (ext.pos[2] + 3.5).clamp(5.6, 8.2),
+            ((ext.pos[1] + ground_offset_y) * 0.82).clamp(1.85, 2.55),
+            (-ext.target[2] + 3.2).clamp(4.0, 7.5),
+            (ext.target[1] + ground_offset_y * 0.6).clamp(0.70, 1.15),
+            ext.widescreen_fov_x_deg(aspect).clamp(62.0, 78.0),
+        )
+    } else {
+        (6.4, 2.15, 4.8, 0.85, 68.0)
+    };
+
+    // Start-orbit mode (`RBR!0x00488840` mode 10) sweeps smoothly from front-3/4 to rear during countdown.
+    let (desired_eye, desired_target) = if let Some(rem_s) = countdown_remaining_s
+        && rem_s.is_finite()
+        && rem_s > 0.05
+    {
+        chase_state.reset();
+        let frac = (rem_s / 5.0).clamp(0.0, 1.0);
+        let orbit_rad = frac * 1.15;
+        let orbit_dir = Mat4::from_rotation_y(orbit_rad)
+            .transform_vector3(-fwd_flat)
+            .normalize_or(-fwd_flat);
+        (
+            cog + orbit_dir * back_dist + Vec3::Y * (up_h + 0.25 * frac),
+            cog + fwd_flat * (tgt_fwd * (1.0 - frac)) + Vec3::Y * tgt_h,
+        )
+    } else {
+        let lagged_fwd = chase_state.push_and_sample_lagged_fwd(cog, fwd_flat);
+        // Downhill vertical lift: when pitching nose-down (`fwd.y < -0.05`), raise chase eye
+        // so the road ahead stays visible over the roof (`RBR!0x00488840`).
+        let target_lift = if fwd.y < -0.05 {
+            ((-fwd.y - 0.05) * 4.2).clamp(0.0, 1.45)
+        } else {
+            0.0
+        };
+        let lift_alpha = if dt > 1e-6 {
+            1.0 - (-5.0 * dt).exp()
+        } else {
+            1.0
+        };
+        chase_state.downhill_lift_m += (target_lift - chase_state.downhill_lift_m) * lift_alpha;
+        (
+            cog - lagged_fwd * back_dist + Vec3::Y * (up_h + chase_state.downhill_lift_m),
+            cog + lagged_fwd * tgt_fwd + Vec3::Y * tgt_h,
+        )
+    };
+
+    let snap = !prev_eye.is_finite()
+        || !prev_target.is_finite()
+        || prev_eye.distance_squared(desired_eye) > 25.0 * 25.0
+        || dt <= 1e-6;
+    if snap {
+        *prev_eye = desired_eye;
+        *prev_target = desired_target;
+        chase_state.collision_frac = 1.0;
+    } else {
+        let alpha = 1.0 - (-8.0 * dt).exp();
+        *prev_eye = prev_eye.lerp(desired_eye, alpha);
+        *prev_target = prev_target.lerp(desired_target, alpha);
+    }
+
+    // Stage collision probe: instant pull-in when obstructed, gentle recovery once clear.
+    let anchor = cog + Vec3::Y * 0.95;
+    if let Some(safe_frac) = probe_chase_collision_fraction(stage, anchor, *prev_eye) {
+        chase_state.collision_frac = chase_state.collision_frac.min(safe_frac);
+    } else if dt > 1e-6 {
+        chase_state.collision_frac = (chase_state.collision_frac + 1.8 * dt).min(1.0);
+    }
+    let final_eye = anchor.lerp(*prev_eye, chase_state.collision_frac);
+    Camera::look_at(final_eye, *prev_target, fov_x)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10717,8 +10944,11 @@ impl ViewerApp {
                 };
                 if let Some(override_mode) = tv_cut_mode {
                     let aspect = self.width as f32 / self.height.max(1) as f32;
-                    self.camera = compute_chase_camera(
+                    self.camera = compute_chase_camera_with_stage(
                         &rig.sim,
+                        &rig.stage_collision,
+                        &mut rig.chase_cam,
+                        None,
                         self.scene.car_ini.as_ref(),
                         self.scene.car_ground_offset_y,
                         aspect,
@@ -10736,8 +10966,15 @@ impl ViewerApp {
                 }
             } else if rig.cam_mode != DriveCameraMode::FreeFly {
                 let aspect = self.width as f32 / self.height.max(1) as f32;
-                self.camera = compute_chase_camera(
+                let countdown_rem = match rig.session.phase {
+                    StagePhase::Countdown { remaining_s } => Some(remaining_s),
+                    _ => None,
+                };
+                self.camera = compute_chase_camera_with_stage(
                     &rig.sim,
+                    &rig.stage_collision,
+                    &mut rig.chase_cam,
+                    countdown_rem,
                     self.scene.car_ini.as_ref(),
                     self.scene.car_ground_offset_y,
                     aspect,
@@ -10759,6 +10996,7 @@ impl ViewerApp {
             }
             self.input_mgr.update_ffb(
                 rig.sim.state.ffb_output,
+                rig.sim.state.ffb_di_magnitude,
                 rig.sim.state.last_impact_impulse_ns,
             );
             let wiper_stroke = rig.sim.take_wiper_stroke();
@@ -21631,8 +21869,8 @@ mod tests {
             expected_car_up
         );
         assert!(
-            (cam_std.effective_near_plane() - 0.0831).abs() < 1e-5,
-            "camera must propagate <car>.ini Near (0.0831), got {}",
+            (cam_std.effective_near_plane() - 0.1).abs() < 1e-5,
+            "camera must clamp <car>.ini Near (0.0831) to retail 0.1 floor (HedgeHog3D!0x10066dc0), got {}",
             cam_std.effective_near_plane()
         );
 
@@ -25847,5 +26085,210 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn heldout_rerbr_wave5_viewer_camera_and_ffb_parity_rr3_rr7() {
+        use glam::{Mat4, Vec3};
+        use rbr_physics::{StageCollision, render_to_phys};
+
+        // 1. RR-3: `InputManager::update_ffb` propagates signed DirectInput constant-force
+        //    magnitudes without discarding sign or throttling to 35 ms.
+        let mut mgr = super::InputManager::new(false);
+        assert!(!mgr.has_constant_force_wheel());
+        mgr.update_ffb(-0.75, -7_500, 0.0);
+        assert_eq!(mgr.constant_force_magnitude(), -7_500);
+        mgr.update_ffb(0.60, 6_000, 0.0);
+        assert_eq!(mgr.constant_force_magnitude(), 6_000);
+        mgr.stop_ffb();
+        assert_eq!(mgr.constant_force_magnitude(), 0);
+
+        // 2. RR-7: `probe_chase_collision_fraction` pulls the chase camera eye safely in front of
+        //    a roadside wall behind the car (`>= 0.35 m` clearance).
+        let make_stage = |verts: Vec<[f32; 3]>, tris: Vec<[u16; 3]>| {
+            let mut bmin = [f32::INFINITY; 3];
+            let mut bmax = [f32::NEG_INFINITY; 3];
+            for v in &verts {
+                for a in 0..3 {
+                    bmin[a] = bmin[a].min(v[a] - 0.1);
+                    bmax[a] = bmax[a].max(v[a] + 0.1);
+                }
+            }
+            let chunk = rbr_formats::col::ColChunk {
+                file_offset: 0,
+                version: 4,
+                kind: 1,
+                tree_path: 0,
+                vertices: verts,
+                bvh_nodes: vec![rbr_formats::col::BvhNode {
+                    aabb: rbr_formats::col::Aabb {
+                        min: bmin,
+                        max: bmax,
+                    },
+                    flags_raw: 1,
+                    kind: rbr_formats::col::BvhNodeKind::Leaf {
+                        first_tri: 0,
+                        tri_count: tris.len(),
+                    },
+                }],
+                triangles: tris
+                    .into_iter()
+                    .map(|indices| rbr_formats::col::ColTriangle {
+                        indices,
+                        flags_raw: 0,
+                        material_maps: [0, 0],
+                        packed_uvs: [0; 6],
+                    })
+                    .collect(),
+                has_brake_wall: false,
+                brake_wall: None,
+                water_volumes: Vec::new(),
+                wet_water_volumes: Vec::new(),
+            };
+            StageCollision::from_parts(
+                rbr_formats::col::ColFile {
+                    root: chunk,
+                    subchunks: Vec::new(),
+                },
+                None,
+                rbr_physics::SurfaceDatabase::default(),
+            )
+        };
+        let wall_p0 = render_to_phys(Vec3::new(-5.0, 0.0, -3.0)).to_array();
+        let wall_p1 = render_to_phys(Vec3::new(5.0, 0.0, -3.0)).to_array();
+        let wall_p2 = render_to_phys(Vec3::new(5.0, 6.0, -3.0)).to_array();
+        let wall_p3 = render_to_phys(Vec3::new(-5.0, 6.0, -3.0)).to_array();
+        let wall_stage = make_stage(
+            vec![wall_p0, wall_p1, wall_p2, wall_p3],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let anchor = Vec3::new(0.0, 1.0, 0.0);
+        let desired_eye = Vec3::new(0.0, 2.0, -6.5);
+        let safe_frac = super::probe_chase_collision_fraction(&wall_stage, anchor, desired_eye)
+            .expect("wall at z=-3 must intersect chase camera ray from z=0 to z=-6.5");
+        let pulled_eye = anchor.lerp(desired_eye, safe_frac);
+        assert!(
+            pulled_eye.z > -2.75 && pulled_eye.z < -1.0,
+            "RR-7: chase eye must pull cleanly in front of z=-3 wall, got z={:.2}",
+            pulled_eye.z
+        );
+
+        // 3. RR-7: `ChaseCameraState` ring-buffer lag & downhill vertical lift & countdown orbit.
+        let mut chase = super::ChaseCameraState::default();
+        let flat_stage = make_stage(
+            vec![
+                [-50.0, -50.0, 0.0],
+                [50.0, -50.0, 0.0],
+                [50.0, 50.0, 0.0],
+                [-50.0, 50.0, 0.0],
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let root = std::path::Path::new("../../out/rbr_game");
+        let vfs = rbr_formats::vfs::RbrVfs::open_game_root(root).expect("open test VFS");
+        let car_src = rbr_formats::vfs::CarPhysicsSource::Vfs {
+            folder: "c_xsara".to_string(),
+        };
+        let cfg = rbr_physics::CarPhysicsConfig::load(
+            &vfs,
+            "stock_slot_0",
+            &car_src,
+            rbr_physics::StageSurface::Tarmac,
+        )
+        .expect("load stock car physics config");
+        let mut sim = rbr_physics::VehicleSim::new(
+            cfg,
+            rbr_physics::SurfaceDatabase::default()
+                .tyre_for_surface(rbr_physics::StageSurface::Tarmac),
+            &flat_stage,
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let mut prev_eye = Vec3::NAN;
+        let mut prev_tgt = Vec3::NAN;
+
+        let orbit_cam = super::compute_chase_camera_with_stage(
+            &sim,
+            &flat_stage,
+            &mut chase,
+            Some(4.5),
+            None,
+            0.0,
+            16.0 / 9.0,
+            super::DriveCameraMode::Chase,
+            &mut prev_eye,
+            &mut prev_tgt,
+            0.016,
+        );
+        prev_eye = Vec3::NAN;
+        let normal_cam = super::compute_chase_camera_with_stage(
+            &sim,
+            &flat_stage,
+            &mut chase,
+            None,
+            None,
+            0.0,
+            16.0 / 9.0,
+            super::DriveCameraMode::Chase,
+            &mut prev_eye,
+            &mut prev_tgt,
+            0.016,
+        );
+        assert!(
+            orbit_cam.eye.distance(normal_cam.eye) > 2.0,
+            "RR-7: countdown start-orbit must sweep off the normal rear chase line"
+        );
+
+        // Downhill pitch (`fwd.y < -0.25`) raises chase eye via downhill vertical lift
+        // (body forward is `-Y` in physics Z-up space, so `+rotation_x` pitches nose down).
+        sim.state.orientation_phys = glam::Quat::from_rotation_x(0.35);
+        assert!(sim.state.render_forward().y < -0.25);
+        let mut prev_eye_dh = Vec3::NAN;
+        let mut prev_tgt_dh = Vec3::NAN;
+        let mut chase_dh = super::ChaseCameraState::default();
+        let dh_cam = super::compute_chase_camera_with_stage(
+            &sim,
+            &flat_stage,
+            &mut chase_dh,
+            None,
+            None,
+            0.0,
+            16.0 / 9.0,
+            super::DriveCameraMode::Chase,
+            &mut prev_eye_dh,
+            &mut prev_tgt_dh,
+            0.0,
+        );
+        assert!(
+            dh_cam.eye.y > normal_cam.eye.y + 0.5,
+            "RR-7: downhill pitch must raise chase camera eye (normal={:.2}, downhill={:.2})",
+            normal_cam.eye.y,
+            dh_cam.eye.y
+        );
+
+        // 4. RR-7: `DriveCameraMode::Backseat` renders interior `i_*` shell while keeping driver visible.
+        let mut sc = rbr_render::SceneData::new();
+        sc.vertices.push(rbr_render::GpuVertex {
+            position: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            color: [1.0; 4],
+            uv0: [0.0; 2],
+            uv1: [0.0; 2],
+            uv2: [0.0; 2],
+            uv3: [0.0; 2],
+        });
+        let mut renderer = rbr_render::Renderer::new_headless(&sc).expect("backseat renderer");
+        let in_cockpit = super::DriveCameraMode::Backseat == super::DriveCameraMode::Cockpit;
+        let interior_shell = matches!(
+            super::DriveCameraMode::Backseat,
+            super::DriveCameraMode::Cockpit | super::DriveCameraMode::Backseat
+        );
+        renderer.set_hide_driver_in_cockpit(in_cockpit);
+        renderer.set_cockpit_interior_mode(interior_shell);
+        assert!(
+            renderer.cockpit_interior_mode(),
+            "RR-7: Backseat camera must activate retail i_* cockpit interior shell"
+        );
+        let _ = Mat4::IDENTITY;
     }
 }

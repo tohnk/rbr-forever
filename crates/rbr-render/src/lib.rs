@@ -73,14 +73,15 @@ pub use particle_atlas::ShippedSpriteAtlases;
 pub use postprocess::{DepthOfFieldParams, HDR_FORMAT, adapter_supports_hdr_msaa_4x};
 pub use renderer::{DriverAnimInput, Renderer, RendererConfig};
 pub use scene::{
-    AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CarCrewAnchors, CarViewScope,
-    CharacterBehaviorKind, CrewRole, DetachedPanelPose, DrawSurface, DynamicPropRenderItem,
-    FrameRenderStats, GpuInstance, GpuVertex, InstancedDrawGroup, LodClass, RenderLayer,
-    Rgba8MipLevel, SceneData, StageStartPose, StartClockDisplayState, StaticInstance,
-    VehicleLightState, build_rgba8_mip_chain,
+    AnimatedCharacterInstance, Atmosphere, BRAKEDISC_SLOT_BASE, BtbShaderMode, CarCrewAnchors,
+    CarLampRole, CarLightDamageState, CarViewScope, CharacterBehaviorKind, CrewRole,
+    DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats, GpuInstance,
+    GpuVertex, InstancedDrawGroup, LodClass, MAX_MODEL_SLOTS, RenderLayer, Rgba8MipLevel,
+    SceneData, StageStartPose, StartClockDisplayState, StaticInstance, VehicleLightState,
+    build_rgba8_mip_chain,
 };
 pub use stage_loader::{
-    StageLoadOptions, load_stage, load_stage_with_cache, load_stage_with_progress,
+    StageLoadOptions, StageWear, load_stage, load_stage_with_cache, load_stage_with_progress,
 };
 pub use turntable::{TurntableCarKey, TurntablePose};
 pub use windscreen::WindscreenOverlayInput;

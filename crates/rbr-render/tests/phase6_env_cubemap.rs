@@ -50,6 +50,7 @@ fn make_draw(vbase: u32, ibase: u32, index_count: u32) -> DrawSurface {
         bounds_center: Vec3::ZERO,
         bounds_min: Vec3::splat(f32::INFINITY),
         bounds_max: Vec3::splat(f32::NEG_INFINITY),
+        min_draw_dist: 0.0,
         max_draw_dist: 0.0,
         vertex_offset: vbase,
         first_index: ibase,
@@ -80,6 +81,10 @@ fn make_draw(vbase: u32, ibase: u32, index_count: u32) -> DrawSurface {
         source_prop_id: None,
         car_wear_flags: 0,
         car_view_scope: CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
     }
 }
 

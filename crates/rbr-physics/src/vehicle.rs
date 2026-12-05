@@ -178,6 +178,8 @@ pub struct WheelState {
     pub compression_vel: f32,
     /// Hub vertical displacement relative to static 1G ride height (m; positive = wheel moves up into arch).
     pub visual_jounce_z: f32,
+    /// Solved 3D wheel hub position in vehicle frame `_VF` (`+X` left, `-Y` forward, `+Z` up, m).
+    pub hub_local_phys: Vec3,
     /// Road-wheel steering angle around car `+Z` (radians; positive turns left).
     pub steer_angle: f32,
     /// Dynamic wheel camber angle relative to chassis (radians; negative = top tilted inward).
@@ -252,6 +254,7 @@ impl Default for WheelState {
             compression_ratio: 0.0,
             compression_vel: 0.0,
             visual_jounce_z: 0.0,
+            hub_local_phys: Vec3::ZERO,
             steer_angle: 0.0,
             camber_angle: 0.0,
             spin_angle: 0.0,
@@ -2027,6 +2030,7 @@ impl VehicleSim {
             let wstate = &mut self.state.wheels[i];
             wstate.steer_angle = steer_angle;
             wstate.camber_angle = camber_angle;
+            wstate.hub_local_phys = hub_vf;
             wstate.compression = comp_now;
             wstate.compression_ratio = (comp_now / wcfg.max_travel.max(0.05)).clamp(0.0, 1.5);
             wstate.compression_vel = -v_next;

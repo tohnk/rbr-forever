@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use glam::{Mat4, Vec3};
 use rbr_formats::btb::{BtbStage, BtbZipBundle, basename_lower};
 use rbr_formats::dds::DdsImage;
+use rbr_formats::lbs::LbsUvAddressMode;
 use rbr_formats::xfile::{XMesh, parse_xforms};
 
 use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
@@ -55,7 +56,7 @@ fn resolve_btb_material(
     xmat_key: &str,
     scene: &mut SceneData,
     tex_zip: &mut BtbZipBundle,
-    resolve_tex: &mut impl FnMut(&mut SceneData, &mut BtbZipBundle, &str) -> Option<usize>,
+    resolve_tex: &mut impl FnMut(&mut SceneData, &mut BtbZipBundle, &str, bool) -> Option<usize>,
 ) -> ResolvedBtbMaterial {
     if let Some(bm) = btb.material(xmat_key) {
         if bm.is_sky {
@@ -73,43 +74,44 @@ fn resolve_btb_material(
                 is_sky: true,
             };
         }
-        let t0 = resolve_tex(scene, tex_zip, &bm.diffuse_basename).unwrap_or(0);
+        let t0 = resolve_tex(scene, tex_zip, &bm.diffuse_basename, false).unwrap_or(0);
         let t1 = bm
             .second_diffuse_basename
             .as_deref()
-            .and_then(|b| resolve_tex(scene, tex_zip, b));
+            .and_then(|b| resolve_tex(scene, tex_zip, b, false));
         let use_second = bm.is_vert_lerp && t1.is_some();
         let (mode, t2, t3) = if bm.is_multiply_add {
             let mult = bm
                 .multiplier_basename
                 .as_deref()
-                .and_then(|b| resolve_tex(scene, tex_zip, b));
+                .and_then(|b| resolve_tex(scene, tex_zip, b, false));
             let add = bm
                 .additive_basename
                 .as_deref()
-                .and_then(|b| resolve_tex(scene, tex_zip, b));
+                .and_then(|b| resolve_tex(scene, tex_zip, b, false));
             (BtbShaderMode::MultiplyAdd, mult, add)
         } else if bm.has_bump && bm.has_specular {
+            // `RR-5`: Upload BTB normal maps in linear UNORM space (`BTB_DiffuseBump*.fx`).
             let norm = bm
                 .normal_basename
                 .as_deref()
-                .and_then(|b| resolve_tex(scene, tex_zip, b));
+                .and_then(|b| resolve_tex(scene, tex_zip, b, true));
             let spec = bm
                 .specular_basename
                 .as_deref()
-                .and_then(|b| resolve_tex(scene, tex_zip, b));
+                .and_then(|b| resolve_tex(scene, tex_zip, b, false));
             (BtbShaderMode::BumpSpecular, norm, spec)
         } else if bm.has_bump {
             let norm = bm
                 .normal_basename
                 .as_deref()
-                .and_then(|b| resolve_tex(scene, tex_zip, b));
+                .and_then(|b| resolve_tex(scene, tex_zip, b, true));
             (BtbShaderMode::Bump, norm, None)
         } else if bm.has_specular {
             let spec = bm
                 .specular_basename
                 .as_deref()
-                .and_then(|b| resolve_tex(scene, tex_zip, b));
+                .and_then(|b| resolve_tex(scene, tex_zip, b, false));
             (BtbShaderMode::Specular, None, spec)
         } else {
             (BtbShaderMode::Standard, None, None)
@@ -128,7 +130,7 @@ fn resolve_btb_material(
             is_sky: false,
         }
     } else {
-        let t0 = resolve_tex(scene, tex_zip, xmat_key).unwrap_or(0);
+        let t0 = resolve_tex(scene, tex_zip, xmat_key, false).unwrap_or(0);
         ResolvedBtbMaterial {
             tex0: t0,
             tex1: None,
@@ -153,6 +155,7 @@ struct BatchAccum {
     has_bounds: bool,
     layer: RenderLayer,
     lod: LodClass,
+    min_draw_dist: f32,
     max_draw_dist: f32,
     tex0: usize,
     tex1: Option<usize>,
@@ -276,40 +279,46 @@ pub fn load_btb_stage_with_cache(
         forward: spawn_fwd,
     };
 
-    // Load textures lazily on demand and deduplicate by lowercased basename (`None` caches misses).
-    let mut tex_slots: HashMap<String, Option<usize>> = HashMap::new();
+    // Load textures lazily on demand and deduplicate by `(lowercased basename, is_linear)` (`RR-5`).
+    let mut tex_slots: HashMap<(String, bool), Option<usize>> = HashMap::new();
     let mut tex_total = 0usize;
     let mut tex_resolved = 0usize;
 
-    let mut resolve_tex =
-        |scene: &mut SceneData, tex_zip: &mut BtbZipBundle, basename: &str| -> Option<usize> {
-            let key = basename_lower(basename);
-            if key.is_empty() {
-                return None;
-            }
-            if let Some(&slot) = tex_slots.get(&key) {
-                return slot;
-            }
-            tex_total += 1;
-            if let Some(asset) =
-                decode_btb_texture_cached(tex_zip, tex_stamp.as_ref(), &key, cache, cancel)
-            {
-                let slot = scene.push_texture(asset);
-                tex_slots.insert(key, Some(slot));
-                tex_resolved += 1;
-                Some(slot)
+    let mut resolve_tex = |scene: &mut SceneData,
+                           tex_zip: &mut BtbZipBundle,
+                           basename: &str,
+                           linear: bool|
+     -> Option<usize> {
+        let key = basename_lower(basename);
+        if key.is_empty() {
+            return None;
+        }
+        let cache_key = (key.clone(), linear);
+        if let Some(&slot) = tex_slots.get(&cache_key) {
+            return slot;
+        }
+        tex_total += 1;
+        if let Some(asset) =
+            decode_btb_texture_cached(tex_zip, tex_stamp.as_ref(), &key, cache, cancel)
+        {
+            let slot = if linear {
+                scene.push_linear_texture(asset)
             } else {
-                tex_slots.insert(key, None);
-                None
-            }
-        };
+                scene.push_texture(asset)
+            };
+            tex_slots.insert(cache_key, Some(slot));
+            tex_resolved += 1;
+            Some(slot)
+        } else {
+            tex_slots.insert(cache_key, None);
+            None
+        }
+    };
 
     // Local per-stage memo table backed by cross-reload `AssetCache` (`Arc<XMesh>`).
     let mut mesh_cache: HashMap<String, Option<Arc<XMesh>>> = HashMap::new();
-    // Spatial + interned-material + LOD-tier (+ optional movable KSH prop ID) draw batch key.
-    // Keeping visible `CollisionModel == 1` instances unmerged under `Some(prop_id)` allows
-    // `Renderer::set_knocked_props` to hide each knocked static prop cleanly on dynamic handoff.
-    type BtbBatchKey = (usize, i32, i32, u8, Option<u32>, bool);
+    // Spatial + interned-material + LOD-tier + LODIn bucket (+ optional movable KSH prop ID) key.
+    type BtbBatchKey = (usize, i32, i32, u8, u16, Option<u32>, bool);
     let mut batches: BTreeMap<BtbBatchKey, BatchAccum> = BTreeMap::new();
     let mut mat_key_ids: HashMap<String, usize> = HashMap::new();
     // Tracks the exact same `next_prop_id` counter over `CollisionModel == 1 | 2` as
@@ -323,6 +332,7 @@ pub fn load_btb_stage_with_cache(
         is_terrain: bool,
         lod_tier: u8,
         lod: LodClass,
+        obj_min_dist: f32,
         obj_max_dist: f32,
     }
     let mut loaded_objs: Vec<LoadedBtbObj> = Vec::with_capacity(btb.objects.len());
@@ -419,6 +429,11 @@ pub fn load_btb_stage_with_cache(
                 (4u8, LodClass::Always, obj.lod_out + 80.0)
             };
 
+        let obj_min_dist = if obj.lod_in.is_finite() && obj.lod_in > 0.0 {
+            obj.lod_in.min(5000.0)
+        } else {
+            0.0
+        };
         if !is_terrain && obj.collision_model != 1 {
             *stem_inst_counts.entry(obj.file_stem.clone()).or_insert(0) += xforms.len();
         }
@@ -429,6 +444,7 @@ pub fn load_btb_stage_with_cache(
             is_terrain,
             lod_tier,
             lod,
+            obj_min_dist,
             obj_max_dist,
         });
     }
@@ -625,8 +641,10 @@ pub fn load_btb_stage_with_cache(
                         gpu,
                         bounds_min: bmin,
                         bounds_max: bmax,
+                        min_draw_dist: entry.obj_min_dist,
                         max_draw_dist: entry.obj_max_dist,
                         lod: entry.lod,
+                        source_prop_id: None,
                     };
                     if det < 0.0 {
                         sm.neg_instances.push(inst);
@@ -698,22 +716,22 @@ pub fn load_btb_stage_with_cache(
                 }
                 let is_up_normal = rm.is_up_normal;
 
+                let lod_in_bucket = entry.obj_min_dist.round().clamp(0.0, u16::MAX as f32) as u16;
                 let batch_key = (
                     mesh_mat_ids[mat_idx],
                     cell_x,
                     cell_z,
                     entry.lod_tier,
+                    lod_in_bucket,
                     instance_prop_id,
                     entry.is_terrain,
                 );
                 let batch = batches.entry(batch_key).or_insert_with(|| {
-                    // `BTB_Diffuse*.fx` uses `CullMode = NONE`: using `RenderLayer::Cutout` gives
-                    // double-sided rendering with depth write, while `alpha_cutout` gates `discard`.
-                    let layer = if rm.alpha_cutout || !entry.is_terrain {
-                        RenderLayer::Cutout
-                    } else {
-                        RenderLayer::Opaque
-                    };
+                    // `RR-5`: Shipped `RX_CONTENT/COMMON/FX/BTB_Diffuse*.fx` sets `CullMode = NONE`
+                    // on EVERY technique (`Default`, `DefaultUp`, `Transparent`, instanced); route
+                    // ALL BTB batches to `RenderLayer::Cutout` (`double_sided_opaque_pipeline` when
+                    // `alpha_cutout == false`, two-pass cutout+fringe when `alpha_cutout == true`).
+                    let layer = RenderLayer::Cutout;
                     BatchAccum {
                         verts: Vec::new(),
                         indices: Vec::new(),
@@ -722,6 +740,7 @@ pub fn load_btb_stage_with_cache(
                         has_bounds: false,
                         layer,
                         lod: entry.lod,
+                        min_draw_dist: entry.obj_min_dist,
                         max_draw_dist: entry.obj_max_dist,
                         tex0: rm.tex0,
                         tex1: rm.tex1,
@@ -866,6 +885,8 @@ pub fn load_btb_stage_with_cache(
                 lit: false,
                 base_color: [1.0, 1.0, 1.0, 1.0],
                 shininess: sm.mat.specular_power,
+                uv_address_u: LbsUvAddressMode::Repeat,
+                uv_address_v: LbsUvAddressMode::Repeat,
                 instances,
             };
             if !sm.pos_instances.is_empty() {
@@ -919,6 +940,7 @@ pub fn load_btb_stage_with_cache(
                 bounds_center: center,
                 bounds_min: batch.min_pos,
                 bounds_max: batch.max_pos,
+                min_draw_dist: batch.min_draw_dist,
                 max_draw_dist: batch.max_draw_dist,
                 vertex_offset: vbase,
                 first_index: ibase,
@@ -949,6 +971,10 @@ pub fn load_btb_stage_with_cache(
                 source_prop_id: batch.source_prop_id,
                 car_wear_flags: 0,
                 car_view_scope: crate::scene::CarViewScope::Both,
+                uv_address_u: LbsUvAddressMode::Repeat,
+                uv_address_v: LbsUvAddressMode::Repeat,
+                lamp_role: None,
+                car_plastic_opacity: false,
             });
             scene.draws.push(DrawSurface {
                 layer: RenderLayer::Transparent,
@@ -956,6 +982,7 @@ pub fn load_btb_stage_with_cache(
                 bounds_center: center,
                 bounds_min: batch.min_pos,
                 bounds_max: batch.max_pos,
+                min_draw_dist: batch.min_draw_dist,
                 max_draw_dist: batch.max_draw_dist,
                 vertex_offset: vbase,
                 first_index: ibase,
@@ -986,6 +1013,10 @@ pub fn load_btb_stage_with_cache(
                 source_prop_id: batch.source_prop_id,
                 car_wear_flags: 0,
                 car_view_scope: crate::scene::CarViewScope::Both,
+                uv_address_u: LbsUvAddressMode::Repeat,
+                uv_address_v: LbsUvAddressMode::Repeat,
+                lamp_role: None,
+                car_plastic_opacity: false,
             });
         } else {
             scene.draws.push(DrawSurface {
@@ -994,6 +1025,7 @@ pub fn load_btb_stage_with_cache(
                 bounds_center: center,
                 bounds_min: batch.min_pos,
                 bounds_max: batch.max_pos,
+                min_draw_dist: batch.min_draw_dist,
                 max_draw_dist: batch.max_draw_dist,
                 vertex_offset: vbase,
                 first_index: ibase,
@@ -1024,6 +1056,10 @@ pub fn load_btb_stage_with_cache(
                 source_prop_id: batch.source_prop_id,
                 car_wear_flags: 0,
                 car_view_scope: crate::scene::CarViewScope::Both,
+                uv_address_u: LbsUvAddressMode::Repeat,
+                uv_address_v: LbsUvAddressMode::Repeat,
+                lamp_role: None,
+                car_plastic_opacity: false,
             });
         }
     }
@@ -1241,6 +1277,7 @@ fn map_btb_uv_channels(
         (BtbShaderMode::Specular, true) => [r0, r2, r0, r1],
         (BtbShaderMode::BumpSpecular | BtbShaderMode::MultiplyAdd, false) => [r0, r0, r1, r2],
         (BtbShaderMode::BumpSpecular | BtbShaderMode::MultiplyAdd, true) => [r0, r3, r1, r2],
+        (BtbShaderMode::LbsShadowSpec | BtbShaderMode::LbsWater, _) => [r0, r1, r2, r3],
     }
 }
 

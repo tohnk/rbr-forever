@@ -340,6 +340,18 @@ struct WaterVolumeEntry {
     max_xy: [f32; 2],
 }
 
+/// High-bit tag distinguishing classic `.lbs`/`.trk` `InteractiveObjects` IDs from sequential
+/// BTB `CollisionModel == 1` `prop_id` values in unified `source_prop_id` / `knocked_props` sets.
+pub const LBS_PROP_KEY_BIT: u32 = 0x8000_0000;
+
+/// Encodes a classic `.lbs` `(1,6)` / `.trk` `ShapeInstance::object_id` into the unified
+/// `source_prop_id` namespace without colliding with sequential BTB `prop_id`s (`1..N`).
+#[inline]
+#[must_use]
+pub const fn lbs_prop_key(object_id: u32) -> u32 {
+    LBS_PROP_KEY_BIT | (object_id & !LBS_PROP_KEY_BIT)
+}
+
 /// Exact geometry and physical metadata for a knockable/moveable trackside or BTB KSH prop
 /// (`rbr_rx.dll!0x1001dee0` `CollisionModel == 1 | Moveable == 1`, `.trk`, `.fnc`).
 #[derive(Debug, Clone, Copy)]
@@ -356,6 +368,8 @@ pub struct BreakablePropSpec {
     pub color_rgb: [f32; 3],
     /// `true` for narrow fence posts/stakes, `false` for bales/markers/boxes.
     pub is_fence: bool,
+    /// Original `.trk` / `.lbs` `(1,6)` placement ID when sourced from a classic stage (`RR-10`).
+    pub lbs_object_id: Option<u32>,
 }
 
 /// Acceleration structure over a stage's `.col` root + subchunk BVHs (or BTB/RX triangle BVH),
@@ -792,6 +806,7 @@ impl StageCollision {
                                 mass_kg: prop_mass_kg,
                                 color_rgb,
                                 is_fence: half_extents_phys.x < 0.15 && half_extents_phys.y < 0.15,
+                                lbs_object_id: None,
                             },
                         );
                     }
@@ -1079,6 +1094,7 @@ impl StageCollision {
                         [0.78, 0.66, 0.28]
                     },
                     is_fence: half_extents.x < 0.15 && half_extents.y < 0.15,
+                    lbs_object_id: None,
                 },
             );
         }
@@ -1162,6 +1178,7 @@ impl StageCollision {
                         [0.78, 0.66, 0.28]
                     },
                     is_fence: hx < 0.15 && hy < 0.15,
+                    lbs_object_id: None,
                 },
             );
         }
@@ -3978,6 +3995,7 @@ fn append_trk_props(
                         mass_kg,
                         color_rgb,
                         is_fence,
+                        lbs_object_id: (inst.object_id != 0).then_some(inst.object_id),
                     },
                 );
             }
@@ -4074,6 +4092,7 @@ fn append_fnc_props(
                     mass_kg: 35.0,
                     color_rgb: [0.58, 0.42, 0.25],
                     is_fence: true,
+                    lbs_object_id: None,
                 },
             );
             let p0_d = p0.as_dvec3();

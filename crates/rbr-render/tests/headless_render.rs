@@ -218,6 +218,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         bounds_center: Vec3::ZERO,
         bounds_min: Vec3::splat(f32::INFINITY),
         bounds_max: Vec3::splat(f32::NEG_INFINITY),
+        min_draw_dist: 0.0,
         max_draw_dist: 0.0,
         vertex_offset: g_v,
         first_index: g_i,
@@ -248,6 +249,10 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         source_prop_id: None,
         car_wear_flags: 0,
         car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
     });
 
     // Overhead occluder quad outside camera view (above eye at y = 5.5) casting shadow onto origin.
@@ -258,6 +263,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         bounds_center: Vec3::new(0.0, 5.5, 0.0),
         bounds_min: Vec3::splat(f32::INFINITY),
         bounds_max: Vec3::splat(f32::NEG_INFINITY),
+        min_draw_dist: 0.0,
         max_draw_dist: 0.0,
         vertex_offset: o_v,
         first_index: o_i,
@@ -288,6 +294,10 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         source_prop_id: None,
         car_wear_flags: 0,
         car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -327,20 +337,15 @@ fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output(
         scene.atmosphere.fog_start = 500.0;
         scene.atmosphere.fog_end = 2000.0;
 
-        let base_tex = scene.textures.len();
-        scene
-            .textures
-            .push(TextureAsset::solid_rgba("grey_diffuse", [165, 165, 165, 255]));
+        let base_tex = scene.push_texture(TextureAsset::solid_rgba("grey_diffuse", [165, 165, 165, 255]));
         let tex2 = tex2_rgba.map(|rgba| {
-            let idx = scene.textures.len();
-            scene.textures.push(TextureAsset::solid_rgba("aux2", rgba));
-            idx
+            if matches!(mode, BtbShaderMode::Bump | BtbShaderMode::BumpSpecular) {
+                scene.push_linear_texture(TextureAsset::solid_rgba("aux2", rgba))
+            } else {
+                scene.push_texture(TextureAsset::solid_rgba("aux2", rgba))
+            }
         });
-        let tex3 = tex3_rgba.map(|rgba| {
-            let idx = scene.textures.len();
-            scene.textures.push(TextureAsset::solid_rgba("aux3", rgba));
-            idx
-        });
+        let tex3 = tex3_rgba.map(|rgba| scene.push_texture(TextureAsset::solid_rgba("aux3", rgba)));
 
         let (v_off, i_off) = push_cw_horizontal_quad(&mut scene, 6.0, 6.0, 0.0, [1.0, 1.0, 1.0, 1.0]);
         scene.draws.push(DrawSurface {
@@ -349,7 +354,8 @@ fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output(
             bounds_center: Vec3::ZERO,
             bounds_min: Vec3::splat(f32::INFINITY),
             bounds_max: Vec3::splat(f32::NEG_INFINITY),
-            max_draw_dist: 0.0,
+            min_draw_dist: 0.0,
+        max_draw_dist: 0.0,
             vertex_offset: v_off,
             first_index: i_off,
             index_count: 6,
@@ -379,6 +385,10 @@ fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output(
             source_prop_id: None,
             car_wear_flags: 0,
         car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
         });
 
         let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -478,6 +488,7 @@ fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
         bounds_center: Vec3::ZERO,
         bounds_min: Vec3::splat(f32::INFINITY),
         bounds_max: Vec3::splat(f32::NEG_INFINITY),
+        min_draw_dist: 0.0,
         max_draw_dist: 0.0,
         vertex_offset: g_v,
         first_index: g_i,
@@ -508,6 +519,10 @@ fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
         source_prop_id: None,
         car_wear_flags: 0,
         car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -901,6 +916,7 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
         bounds_center: Vec3::new(0.0, 0.0, 115.0),
         bounds_min: Vec3::splat(f32::INFINITY),
         bounds_max: Vec3::splat(f32::NEG_INFINITY),
+        min_draw_dist: 0.0,
         max_draw_dist: 0.0,
         vertex_offset: g_v,
         first_index: g_i,
@@ -931,6 +947,10 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
         source_prop_id: None,
         car_wear_flags: 0,
         car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
     });
 
     // Three elevated occluders above the camera's sightline at near (8 m, cascade 0),
@@ -943,7 +963,8 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
             bounds_center: Vec3::new(0.0, y, cz),
             bounds_min: Vec3::splat(f32::INFINITY),
             bounds_max: Vec3::splat(f32::NEG_INFINITY),
-            max_draw_dist: 0.0,
+            min_draw_dist: 0.0,
+        max_draw_dist: 0.0,
             vertex_offset: ov,
             first_index: oi,
             index_count: 6,
@@ -973,6 +994,10 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
             source_prop_id: None,
             car_wear_flags: 0,
         car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
         });
     }
 
@@ -2575,6 +2600,7 @@ fn fast_s6_1_btb_four_uv_channels_sample_independently_on_gpu() {
         bounds_center: Vec3::ZERO,
         bounds_min: Vec3::new(-4.0, -0.1, -4.0),
         bounds_max: Vec3::new(4.0, 0.1, 4.0),
+        min_draw_dist: 0.0,
         max_draw_dist: 0.0,
         vertex_offset: v_off,
         first_index: i_off,
@@ -2605,6 +2631,10 @@ fn fast_s6_1_btb_four_uv_channels_sample_independently_on_gpu() {
         source_prop_id: None,
         car_wear_flags: 0,
         car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("4-UV GPU renderer");
@@ -2942,6 +2972,7 @@ fn retail_interior_cockpit_switching_and_pivots_render_zero_extra_pipelines() {
         bounds_center: Vec3::new(0.0, 0.0, 3.0),
         bounds_min: Vec3::new(-1.0, -1.0, 2.9),
         bounds_max: Vec3::new(1.0, 1.0, 3.1),
+        min_draw_dist: 0.0,
         max_draw_dist: 0.0,
         vertex_offset: base_v,
         first_index: base_i,
@@ -2972,6 +3003,10 @@ fn retail_interior_cockpit_switching_and_pivots_render_zero_extra_pipelines() {
         source_prop_id: None,
         car_wear_flags: 0,
         car_view_scope: rbr_render::CarViewScope::ExteriorOnly,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
     });
     renderer.reload_scene(&synth);
     assert!(!renderer.has_interior_cockpit());
@@ -3194,7 +3229,8 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
             bounds_center: Vec3::new(0.0, 0.0, 4.0),
             bounds_min: Vec3::new(-6.0, -4.0, 3.9),
             bounds_max: Vec3::new(6.0, 4.0, 4.1),
-            max_draw_dist: 0.0,
+            min_draw_dist: 0.0,
+        max_draw_dist: 0.0,
             vertex_offset: bg_v0,
             first_index: bg_i0,
             index_count: 6,
@@ -3224,6 +3260,10 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
             source_prop_id: None,
             car_wear_flags: 0,
             car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
         });
 
         if let Some(a) = alpha_f {
@@ -3244,7 +3284,8 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
                 bounds_center: Vec3::new(0.0, 0.0, 2.0),
                 bounds_min: Vec3::new(-2.0, -2.0, 1.9),
                 bounds_max: Vec3::new(2.0, 2.0, 2.1),
-                max_draw_dist: 0.0,
+                min_draw_dist: 0.0,
+        max_draw_dist: 0.0,
                 vertex_offset: gv0,
                 first_index: gi0,
                 index_count: 6,
@@ -3274,6 +3315,10 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
                 source_prop_id: None,
                 car_wear_flags: 0,
                 car_view_scope: rbr_render::CarViewScope::Both,
+        uv_address_u: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
+        lamp_role: None,
+        car_plastic_opacity: false,
             });
         }
         s

@@ -37,7 +37,7 @@ pub use car_config::{
 };
 pub use collision::{
     BrakeWallHit, BreakablePropSpec, ChassisHit, CollisionObjectKind, DampingVolumeHit,
-    StageCollision, StageSurfaceOutcome, SurfaceHit,
+    LBS_PROP_KEY_BIT, StageCollision, StageSurfaceOutcome, SurfaceHit, lbs_prop_key,
 };
 pub use drivetrain::{
     ClutchBiteMode, DrivetrainOutput, DrivetrainStepInput, NGP_REF_AIR_DENSITY, PowertrainState,

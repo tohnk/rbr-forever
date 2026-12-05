@@ -470,6 +470,9 @@ fn t1_dynamic_props_respect_overhead_deck_invalid_dt_and_rigid_body_sanitizes() 
     let mk_prop = |z: f32| DynamicPropBody {
         id: 1,
         kind: DynamicPropKind::BreakableProp,
+        source_prop_id: None,
+        initial_pos_phys: Vec3::new(0.0, 0.0, z),
+        initial_rot_phys: Quat::IDENTITY,
         pos_phys: Vec3::new(0.0, 0.0, z),
         rot_phys: Quat::IDENTITY,
         vel_phys: Vec3::ZERO,
@@ -1170,6 +1173,9 @@ fn r2_water_open_interval_occlusion_and_finite_quat_norm_overflow() {
     let mut props = [DynamicPropBody {
         id: 1,
         kind: DynamicPropKind::BreakableProp,
+        source_prop_id: None,
+        initial_pos_phys: Vec3::new(0.0, 0.0, 4.0),
+        initial_rot_phys: q_big,
         pos_phys: Vec3::new(0.0, 0.0, 4.0),
         rot_phys: q_big,
         vel_phys: Vec3::ZERO,
