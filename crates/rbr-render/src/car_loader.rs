@@ -911,7 +911,7 @@ pub fn load_car_into_scene_with_cache(
                         alpha,
                     ]
                 },
-                shininess: if is_glass {
+                shininess: if is_glass && !is_cutout {
                     104.0
                 } else if ini_shader.contains("chrome")
                     || mat_name_low.contains("chrome")
@@ -2417,6 +2417,37 @@ mod tests {
                         && (d.car_wear_flags & CAR_WEAR_FLAG_SCRAPE) != 0
                 }),
                 "R-5: Favorit interior scrape texture must resolve Favorit_internal_car_scrape.dds"
+            );
+        }
+
+        // R-6: Non-glass `RenderLayer::Cutout` draws (vents, grilles, wheel spokes, plastic nets)
+        // must NOT receive `CarGlass` shininess (`104.0` -> `env_mip = 0.0` mirror cubemap),
+        // while real `RenderLayer::Transparent` glass draws retain `104.0`.
+        let accent = "Cars/ACCENT/accent.sgc";
+        if root.join(accent).is_file() {
+            let mut acc_scene = SceneData::new();
+            let mut aopts = CarLoadOptions::new(accent);
+            aopts.dynamic_car = true;
+            load_car_into_scene(&root, &aopts, &mut acc_scene).expect("load ACCENT");
+            let cutout_draws: Vec<_> = acc_scene
+                .draws
+                .iter()
+                .filter(|d| d.layer == RenderLayer::Cutout)
+                .collect();
+            assert!(
+                !cutout_draws.is_empty(),
+                "ACCENT must contain at least one RenderLayer::Cutout draw (e.g. e_bumpervents)"
+            );
+            assert!(
+                cutout_draws.iter().all(|d| d.shininess < 100.0),
+                "R-6: non-glass RenderLayer::Cutout draws must not receive CarGlass shininess 104.0"
+            );
+            assert!(
+                acc_scene
+                    .draws
+                    .iter()
+                    .any(|d| d.layer == RenderLayer::Transparent && (d.shininess - 104.0).abs() < 0.5),
+                "R-6: real RenderLayer::Transparent glass draws must retain CarGlass shininess 104.0"
             );
         }
     }

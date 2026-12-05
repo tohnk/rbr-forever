@@ -859,24 +859,25 @@ fn audit_b_a4_exterior_non_tv_view_keeps_wind_when_fmod_bank_owns_event_wind() {
     use std::sync::Arc;
 
     let game_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
-    if !game_root.join("Audio/FMOD").is_dir() {
+    let fmod_dir = game_root.join("AudioFMOD");
+    let bank_path = fmod_dir.join("Citroen_C2_S1600.bank");
+    if !bank_path.is_file() {
         return;
     }
-    // Load any shipped car whose FMOD bank owns `event:/wind`.
-    let candidate_cars = [
-        "Citroen_C2_S1600",
-        "Skoda_Fabia_RS_Rally2",
-        "Peugeot_208_Rally4",
-        "Ford_Fiesta_Rally2",
-        "XSARA",
-    ];
-    let Some(engine_synth) = candidate_cars
-        .iter()
-        .map(|car| EngineSynth::load_for_car(&game_root, car))
-        .find(EngineSynth::has_fmod_wind)
-    else {
-        return;
+    let strings_path = fmod_dir.join("Citroen_C2_S1600.strings.bank");
+    let resolved = ResolvedFmodBank {
+        bank_name: "Citroen_C2_S1600.bank".to_string(),
+        bank_path,
+        strings_path: strings_path.is_file().then_some(strings_path),
+        master_volume: 1.0,
     };
+    let (synth, _summary, _oneshots) =
+        FmodBankSynth::load(&game_root, &resolved).expect("C2 S1600 bank loads");
+    let engine_synth = EngineSynth::from_fmod_synth(synth);
+    assert!(
+        engine_synth.has_fmod_wind(),
+        "A-8: expected Citroen_C2_S1600.bank to own FMOD event:/wind"
+    );
 
     let wind_clip = Arc::new(AudioClip {
         sample_rate: 48_000,
