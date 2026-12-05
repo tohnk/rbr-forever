@@ -2914,10 +2914,15 @@ fn retail_interior_cockpit_switching_and_pivots_render_zero_extra_pipelines() {
         renderer.set_cockpit_interior_mode(false);
         let m_ext = renderer.model_slot_matrix(11);
         renderer.set_cockpit_interior_mode(true);
-        let m_int = renderer.model_slot_matrix(11);
+        let m_ext_cockpit = renderer.model_slot_matrix(11);
+        let m_int = renderer.model_slot_matrix(22);
+        assert_eq!(
+            m_ext, m_ext_cockpit,
+            "5GTT exterior slot 11 must remain invariant in Cockpit mode so CSM shadows stay aligned"
+        );
         assert!(
             (m_ext.w_axis.truncate() - m_int.w_axis.truncate()).length() > 0.02,
-            "5GTT slot 11 must switch between e_steeringwheel and i_steeringwheel NodeTM"
+            "5GTT dedicated interior slot 22 must preserve distinct i_steeringwheel pivot vs exterior slot 11"
         );
     }
 
@@ -3119,5 +3124,192 @@ fn rbr_countdown_start_lights_overlay_and_suppression_gpu() {
     assert!(
         fallback_renderer.last_hud_quad_count() >= 5,
         "missing RBRCountdown assets must fall back to drawing text center banner"
+    );
+}
+
+#[test]
+fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu() {
+    use rbr_render::scene::{
+        INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT, STEERING_WHEEL_SLOT,
+        WIPER_LEFT_SLOT,
+    };
+
+    // R-1: Toggling Cockpit interior mode on XSARA must NOT mutate exterior shadow slots 11/20/21,
+    // while interior slots 22/23 carry the distinct i_* NodeTM transforms.
+    if let Some(root) = game_root() {
+        let xsara = "Cars/XSARA/XSARA.sgc";
+        if root.join(xsara).is_file() {
+            let mut scene = SceneData::new();
+            let mut opts = CarLoadOptions::new(xsara);
+            opts.dynamic_car = true;
+            load_car_into_scene(&root, &opts, &mut scene).expect("load XSARA");
+            let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+
+            renderer.set_cockpit_interior_mode(false);
+            let ext_sw_off = renderer.model_slot_matrix(STEERING_WHEEL_SLOT as usize);
+            let ext_wl_off = renderer.model_slot_matrix(WIPER_LEFT_SLOT as usize);
+            let int_sw_off = renderer.model_slot_matrix(INTERIOR_STEERING_WHEEL_SLOT as usize);
+            let int_wl_off = renderer.model_slot_matrix(INTERIOR_WIPER_LEFT_SLOT as usize);
+
+            renderer.set_cockpit_interior_mode(true);
+            let ext_sw_on = renderer.model_slot_matrix(STEERING_WHEEL_SLOT as usize);
+            let ext_wl_on = renderer.model_slot_matrix(WIPER_LEFT_SLOT as usize);
+            let int_sw_on = renderer.model_slot_matrix(INTERIOR_STEERING_WHEEL_SLOT as usize);
+            let int_wl_on = renderer.model_slot_matrix(INTERIOR_WIPER_LEFT_SLOT as usize);
+
+            assert_eq!(
+                ext_sw_off, ext_sw_on,
+                "R-1: Cockpit mode must not overwrite exterior STEERING_WHEEL_SLOT shadow transform"
+            );
+            assert_eq!(
+                ext_wl_off, ext_wl_on,
+                "R-1: Cockpit mode must not overwrite exterior WIPER_LEFT_SLOT shadow transform"
+            );
+            assert_eq!(int_sw_off, int_sw_on);
+            assert_eq!(int_wl_off, int_wl_on);
+            assert!(
+                (ext_sw_on.w_axis.truncate() - int_sw_on.w_axis.truncate()).length() > 0.05,
+                "R-1: XSARA exterior and interior steering slots must hold their distinct NodeTMs"
+            );
+        }
+    }
+
+    // R-2: Grazing `CarGlass` (`shininess = 104.0`) with `alpha == 0.0` cutout texel must stay
+    // completely invisible (no milky Fresnel sheet), and `alpha == 0.94` frit must NOT drop to 0.85.
+    let make_glass_scene = |alpha_f: Option<f32>| -> SceneData {
+        let mut s = SceneData::new();
+        // Solid bright green backdrop plane behind glass so alpha leakage shows immediately.
+        let bg_v0 = s.vertices.len() as u32;
+        s.vertices.extend_from_slice(&[
+            GpuVertex { position: [-6.0, -4.0, 4.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+            GpuVertex { position: [6.0, -4.0, 4.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [1.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+            GpuVertex { position: [6.0, 4.0, 4.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [1.0, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+            GpuVertex { position: [-6.0, 4.0, 4.0], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+        ]);
+        let bg_i0 = s.indices.len() as u32;
+        s.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        s.draws.push(DrawSurface {
+            layer: RenderLayer::Opaque,
+            lod: LodClass::Always,
+            bounds_center: Vec3::new(0.0, 0.0, 4.0),
+            bounds_min: Vec3::new(-6.0, -4.0, 3.9),
+            bounds_max: Vec3::new(6.0, 4.0, 4.1),
+            max_draw_dist: 0.0,
+            vertex_offset: bg_v0,
+            first_index: bg_i0,
+            index_count: 6,
+            tex0: 0,
+            tex1: None,
+            tex2: None,
+            tex3: None,
+            has_second_tex: false,
+            vert_lerp_blend: false,
+            btb_shader_mode: BtbShaderMode::Standard,
+            specular_color: [0.0; 3],
+            alpha_cutout: false,
+            alpha_ref: 0.0,
+            lit: false,
+            is_sky: false,
+            emissive_boost: 0.0,
+            base_color: [0.08, 0.86, 0.16, 1.0],
+            shininess: 16.0,
+            transform_slot: 0,
+            light_switch: None,
+            detachable_panel: None,
+            crew_role: None,
+            is_rearview_mirror: false,
+            is_player_car: false,
+            start_clock_lamp: None,
+            animated_char_idx: None,
+            source_prop_id: None,
+            car_wear_flags: 0,
+            car_view_scope: rbr_render::CarViewScope::Both,
+        });
+
+        if let Some(a) = alpha_f {
+            // Pure-black CarGlass quad tilted to grazing incidence (~82 deg from view ray).
+            let gv0 = s.vertices.len() as u32;
+            let n = Vec3::new(0.985, 0.0, -0.17).normalize().to_array();
+            s.vertices.extend_from_slice(&[
+                GpuVertex { position: [-2.0, -2.0, 2.0], normal: n, color: [1.0; 4], uv0: [0.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+                GpuVertex { position: [2.0, -2.0, 2.0], normal: n, color: [1.0; 4], uv0: [1.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+                GpuVertex { position: [2.0, 2.0, 2.0], normal: n, color: [1.0; 4], uv0: [1.0, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+                GpuVertex { position: [-2.0, 2.0, 2.0], normal: n, color: [1.0; 4], uv0: [0.0, 1.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+            ]);
+            let gi0 = s.indices.len() as u32;
+            s.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+            s.draws.push(DrawSurface {
+                layer: RenderLayer::Transparent,
+                lod: LodClass::Always,
+                bounds_center: Vec3::new(0.0, 0.0, 2.0),
+                bounds_min: Vec3::new(-2.0, -2.0, 1.9),
+                bounds_max: Vec3::new(2.0, 2.0, 2.1),
+                max_draw_dist: 0.0,
+                vertex_offset: gv0,
+                first_index: gi0,
+                index_count: 6,
+                tex0: 0,
+                tex1: None,
+                tex2: None,
+                tex3: None,
+                has_second_tex: false,
+                vert_lerp_blend: false,
+                btb_shader_mode: BtbShaderMode::Standard,
+                specular_color: [0.0; 3],
+                alpha_cutout: false,
+                alpha_ref: 0.0,
+                lit: true,
+                is_sky: false,
+                emissive_boost: 0.0,
+                base_color: [0.0, 0.0, 0.0, a],
+                shininess: 104.0,
+                transform_slot: 0,
+                light_switch: None,
+                detachable_panel: None,
+                crew_role: None,
+                is_rearview_mirror: false,
+                is_player_car: true,
+                start_clock_lamp: None,
+                animated_char_idx: None,
+                source_prop_id: None,
+                car_wear_flags: 0,
+                car_view_scope: rbr_render::CarViewScope::Both,
+            });
+        }
+        s
+    };
+
+    let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 4.0), 60.0);
+    let mut r_bg = Renderer::new_headless(&make_glass_scene(None)).expect("bg");
+    let img_bg = r_bg.render_to_rgba8(64, 64, &cam).expect("bg render");
+
+    let mut r_cutout = Renderer::new_headless(&make_glass_scene(Some(0.0))).expect("cutout");
+    let img_cutout = r_cutout.render_to_rgba8(64, 64, &cam).expect("cutout render");
+    assert_eq!(
+        count_diff_pixels(&img_bg, &img_cutout, 2),
+        0,
+        "R-2: grazing CarGlass texels with alpha == 0.0 must not receive Fresnel alpha boost"
+    );
+
+    // Semi-opaque black frit (alpha = 0.94) at normal incidence must stay darker than
+    // alpha = 0.85 — verifying it is never clamped downward to 0.85.
+    let mut s_frit_94 = make_glass_scene(Some(0.94));
+    for v in &mut s_frit_94.vertices[4..] {
+        v.normal = [0.0, 0.0, -1.0];
+    }
+    let mut s_frit_85 = make_glass_scene(Some(0.85));
+    for v in &mut s_frit_85.vertices[4..] {
+        v.normal = [0.0, 0.0, -1.0];
+    }
+    let mut r94 = Renderer::new_headless(&s_frit_94).expect("frit94");
+    let img94 = r94.render_to_rgba8(64, 64, &cam).expect("frit94 render");
+    let mut r85 = Renderer::new_headless(&s_frit_85).expect("frit85");
+    let img85 = r85.render_to_rgba8(64, 64, &cam).expect("frit85 render");
+    let center = (32 * 64 + 32) * 4;
+    let g94 = img94[center + 1];
+    let g85 = img85[center + 1];
+    assert!(
+        g94 < g85,
+        "R-2: alpha=0.94 frit (green={g94}) must stay more opaque than alpha=0.85 (green={g85})"
     );
 }

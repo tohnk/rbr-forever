@@ -24,7 +24,7 @@ use rbr_formats::replay::{
 use rbr_formats::season::{AiDriverRoster, RepairPartTree, SeasonData, StageParTimes};
 use rbr_formats::setup::{CarSetupDoc, CarSetupRanges};
 use rbr_formats::sim_rig::{
-    ButtonBinding, HidAxisId, HidButtonId, HidDeviceKey, JoyAction, JoyContext, JoyToKeyBinding,
+    ButtonBinding, CombinedHalf, HidAxisId, HidButtonId, HidDeviceKey, JoyAction, JoyToKeyBinding,
     JoyTriggerType, MAX_AXIS_DEADZONE, MIN_AXIS_SPAN, SimRigAxisKind, SimRigConfig,
 };
 use rbr_formats::trk::TrkFile;
@@ -178,7 +178,7 @@ impl HidCaptureTarget {
             Self::Axis(k) => format!("{} AXIS", k.label()),
             Self::HShifterGate(0) => "H-SHIFTER GATE R".to_string(),
             Self::HShifterGate(g) => format!("H-SHIFTER GATE {g}"),
-            Self::JoyToKey(a) => format!("JOY: {}", a.label()),
+            Self::JoyToKey(a) => a.label().to_string(),
         }
     }
 }
@@ -969,8 +969,19 @@ impl LauncherMenu {
             } else {
                 match session.target {
                     HidCaptureTarget::Axis(kind) => {
-                        let mut best: Option<(HidDeviceKey, HidAxisId, f32, f32, f32)> = None;
-                        for dev in &snap.devices {
+                        // Deterministic priority so `Mapped` axes (especially `ButtonAnalog`
+                        // `[0..1]` triggers on unipolar pedals) strictly beat equal-delta `RawCode`
+                        // duplicates regardless of `HashMap` iteration order.
+                        let axis_rank = |ax: HidAxisId| -> u8 {
+                            match ax {
+                                HidAxisId::Mapped(m) if !kind.is_bipolar() && m.is_01_source() => 0,
+                                HidAxisId::Mapped(m) if kind.is_bipolar() && !m.is_01_source() => 0,
+                                HidAxisId::Mapped(_) => 1,
+                                HidAxisId::RawCode(_) => 2,
+                            }
+                        };
+                        let mut best: Option<(usize, HidDeviceKey, HidAxisId, f32, f32, f32)> = None;
+                        for (dev_idx, dev) in snap.devices.iter().enumerate() {
                             for (&ax_id, &raw) in &dev.axes {
                                 if !raw.is_finite() {
                                     continue;
@@ -978,10 +989,34 @@ impl LauncherMenu {
                                 let key = (dev.key.clone(), ax_id);
                                 if let Some(&baseline) = session.axis_baselines.get(&key) {
                                     let delta = (raw - baseline).abs();
-                                    if delta > HidCaptureSession::AXIS_DELTA_THRESHOLD
-                                        && best.as_ref().is_none_or(|b| delta > b.4)
-                                    {
-                                        best = Some((dev.key.clone(), ax_id, raw, baseline, delta));
+                                    if delta > HidCaptureSession::AXIS_DELTA_THRESHOLD {
+                                        let better = match &best {
+                                            None => true,
+                                            Some(b) => {
+                                                if delta > b.5 + 1e-4 {
+                                                    true
+                                                } else if (delta - b.5).abs() <= 1e-4 {
+                                                    let r_cand = axis_rank(ax_id);
+                                                    let r_best = axis_rank(b.2);
+                                                    r_cand < r_best
+                                                        || (r_cand == r_best
+                                                            && (dev_idx, ax_id.to_token())
+                                                                < (b.0, b.2.to_token()))
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                        };
+                                        if better {
+                                            best = Some((
+                                                dev_idx,
+                                                dev.key.clone(),
+                                                ax_id,
+                                                raw,
+                                                baseline,
+                                                delta,
+                                            ));
+                                        }
                                     }
                                 } else {
                                     // Lazy-first-sample rule: unseen USB pedal reporting its first
@@ -991,20 +1026,40 @@ impl LauncherMenu {
                                 }
                             }
                         }
-                        if let Some((dev_key, ax_id, raw, baseline, _)) = best {
+                        if let Some((_, dev_key, ax_id, raw, baseline, _)) = best {
                             let binding = self.sim_rig_config.axis_mut(kind);
                             binding.device = Some(dev_key.clone());
                             binding.axis = Some(ax_id);
                             binding.cal.rest_baseline = baseline.clamp(-1.0, 1.0);
                             if !kind.is_bipolar() {
-                                if baseline.abs() > 0.65 {
-                                    binding.cal.invert = raw < baseline;
-                                } else {
+                                if !ax_id.is_01_source() && baseline.abs() < 0.25 {
+                                    // Rest-zero bipolar/combined axis (combined pedals, stick
+                                    // handbrake, or RawCode `[0..1]` pedal): bind moved half only.
+                                    binding.cal.combined_half = if raw >= baseline {
+                                        CombinedHalf::PositiveHalf
+                                    } else {
+                                        CombinedHalf::NegativeHalf
+                                    };
                                     binding.cal.invert = false;
+                                } else {
+                                    binding.cal.combined_half = CombinedHalf::Full;
+                                    if baseline.abs() > 0.65 {
+                                        binding.cal.invert = raw < baseline;
+                                    } else {
+                                        binding.cal.invert = false;
+                                    }
                                 }
+                            } else {
+                                binding.cal.combined_half = CombinedHalf::Full;
                             }
                             binding.cal = binding.cal.sanitized();
                             let auto_inv = !kind.is_bipolar() && binding.cal.invert;
+                            let half_suffix = match binding.cal.combined_half {
+                                CombinedHalf::PositiveHalf => ", +HALF",
+                                CombinedHalf::NegativeHalf => ", -HALF",
+                                CombinedHalf::Full if auto_inv => ", AUTO-INVERT",
+                                CombinedHalf::Full => "",
+                            };
                             self.awaiting_hid_capture = None;
                             let _ = self.persist_controls_ini();
                             self.status_message = Some(format!(
@@ -1012,7 +1067,7 @@ impl LauncherMenu {
                                 kind.label(),
                                 dev_key.short_label(),
                                 ax_id.short_label(),
-                                if auto_inv { ", AUTO-INVERT" } else { "" }
+                                half_suffix
                             ));
                             committed_cmd = self.apply_controls_cmd();
                         }
@@ -1025,20 +1080,35 @@ impl LauncherMenu {
                                     && dev.buttons.get(b_id).is_some_and(|&(p, _)| p)
                             })
                         });
-                        let mut rising: Option<(HidDeviceKey, HidButtonId)> = None;
-                        'gate_scan: for dev in &snap.devices {
+                        let btn_rank = |b: HidButtonId| -> u8 {
+                            match b {
+                                HidButtonId::Mapped(_) => 0,
+                                HidButtonId::RawCode(_) => 1,
+                                HidButtonId::AxisThreshold { .. } => 2,
+                            }
+                        };
+                        let mut rising: Option<(usize, HidDeviceKey, HidButtonId)> = None;
+                        for (dev_idx, dev) in snap.devices.iter().enumerate() {
                             for (&btn_id, &(pressed, _)) in &dev.buttons {
                                 if pressed
                                     && !session
                                         .button_baselines
                                         .contains(&(dev.key.clone(), btn_id))
                                 {
-                                    rising = Some((dev.key.clone(), btn_id));
-                                    break 'gate_scan;
+                                    let better = match &rising {
+                                        None => true,
+                                        Some(cur) => {
+                                            (btn_rank(btn_id), dev_idx, btn_id.to_token())
+                                                < (btn_rank(cur.2), cur.0, cur.2.to_token())
+                                        }
+                                    };
+                                    if better {
+                                        rising = Some((dev_idx, dev.key.clone(), btn_id));
+                                    }
                                 }
                             }
                         }
-                        if let Some((dev_key, btn_id)) = rising {
+                        if let Some((_, dev_key, btn_id)) = rising {
                             let new_bind = ButtonBinding {
                                 device: Some(dev_key.clone()),
                                 button: btn_id,
@@ -1078,30 +1148,47 @@ impl LauncherMenu {
                                     && dev.buttons.get(b_id).is_some_and(|&(p, _)| p)
                             })
                         });
-                        let mut rising: Option<(HidDeviceKey, HidButtonId)> = None;
-                        'joy_scan: for dev in &snap.devices {
+                        let btn_rank = |b: HidButtonId| -> u8 {
+                            match b {
+                                HidButtonId::Mapped(_) => 0,
+                                HidButtonId::RawCode(_) => 1,
+                                HidButtonId::AxisThreshold { .. } => 2,
+                            }
+                        };
+                        let mut rising: Option<(usize, HidDeviceKey, HidButtonId)> = None;
+                        for (dev_idx, dev) in snap.devices.iter().enumerate() {
                             for (&btn_id, &(pressed, _)) in &dev.buttons {
                                 if pressed
                                     && !session
                                         .button_baselines
                                         .contains(&(dev.key.clone(), btn_id))
                                 {
-                                    rising = Some((dev.key.clone(), btn_id));
-                                    break 'joy_scan;
+                                    let better = match &rising {
+                                        None => true,
+                                        Some(cur) => {
+                                            (btn_rank(btn_id), dev_idx, btn_id.to_token())
+                                                < (btn_rank(cur.2), cur.0, cur.2.to_token())
+                                        }
+                                    };
+                                    if better {
+                                        rising = Some((dev_idx, dev.key.clone(), btn_id));
+                                    }
                                 }
                             }
                         }
-                        if let Some((dev_key, btn_id)) = rising {
+                        if let Some((_, dev_key, btn_id)) = rising {
                             let new_btn = ButtonBinding {
                                 device: Some(dev_key.clone()),
                                 button: btn_id,
                             };
-                            let existing_trigger = self
+                            let (existing_trigger, existing_context) = self
                                 .sim_rig_config
                                 .joy_to_key
                                 .iter()
                                 .find(|j| j.action == action)
-                                .map_or(JoyTriggerType::Instant, |j| j.trigger);
+                                .map_or((JoyTriggerType::Instant, action.default_context()), |j| {
+                                    (j.trigger, j.context)
+                                });
                             // Replace any prior binding for this action and clear same-button same-trigger conflict.
                             self.sim_rig_config.joy_to_key.retain(|j| {
                                 j.action != action
@@ -1112,7 +1199,7 @@ impl LauncherMenu {
                                 action,
                                 button: new_btn,
                                 trigger: existing_trigger,
-                                context: JoyContext::Driving,
+                                context: existing_context,
                             });
                             self.awaiting_hid_capture = None;
                             let _ = self.persist_controls_ini();
@@ -3858,7 +3945,7 @@ impl LauncherMenu {
                         SIMRIG_ROW_GRIND_VOLUME => {
                             self.sim_rig_config.hshifter.grind_volume =
                                 (self.sim_rig_config.hshifter.grind_volume + fdir * 0.10)
-                                    .clamp(0.0, 1.50);
+                                    .clamp(0.0, 1.0);
                         }
                         SIMRIG_ROW_SEQ_DEBOUNCE => {
                             let next = (i32::from(self.sim_rig_config.hshifter.seq_debounce_ms)
@@ -6711,7 +6798,7 @@ impl LauncherMenu {
             value_text: format!("{:.0}%", hs.grind_volume * 100.0),
             badge: None,
             badge_tone: MenuTone::Accent,
-            bar_01: Some((hs.grind_volume / 1.5).clamp(0.0, 1.0)),
+            bar_01: Some(hs.grind_volume.clamp(0.0, 1.0)),
             checked: None,
         });
         left_rows.push(MenuPanelRow {
@@ -6768,7 +6855,7 @@ impl LauncherMenu {
                 "(UNBOUND)".to_string()
             };
             left_rows.push(MenuPanelRow {
-                label: format!("JOY: {}", act.label()),
+                label: act.label().to_string(),
                 value_text: val,
                 badge: Some(if is_capturing { "CAPTURE" } else { "BIND" }.to_string()),
                 badge_tone: if is_capturing {
@@ -8888,6 +8975,216 @@ mod stage_minimap_tests {
             let rep_m = menu.to_overlay_state().stage_minimap.expect("Replay stage minimap");
             assert!(rep_m.points_2d.len() >= 2);
         }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn audit_b_v4_v5_deterministic_mapped_hid_capture_and_rest_zero_combined_half() {
+        use super::*;
+        use crate::input::{LiveHidDevice, SimRigLiveSnapshot};
+        use rbr_formats::sim_rig::{JoyContext, MappedAxis, MappedButton};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_audit_b_v4_v5_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut menu = LauncherMenu::new(
+            &PathBuf::from("/nonexistent"),
+            tmp_dir.clone(),
+            None,
+            None,
+            "Dry",
+            false,
+            true,
+        );
+        let dev_key = HidDeviceKey::new("DualSense Pad", Some((0x054c, 0x0ce6)), 0);
+
+        // V-4a: Equal-delta trigger capture with BOTH `Mapped(ButtonAnalog(RightTrigger2))` and
+        // `RawCode` in the HashMap must deterministically prefer `Mapped(ButtonAnalog(_))` (`is_01_source() == true`).
+        for _ in 0..8 {
+            menu.awaiting_hid_capture = Some(HidCaptureSession::new(HidCaptureTarget::Axis(
+                SimRigAxisKind::Throttle,
+            )));
+            let mut rest_axes = HashMap::new();
+            rest_axes.insert(HidAxisId::RawCode(0x0003_0005), 0.0);
+            rest_axes.insert(
+                HidAxisId::Mapped(MappedAxis::ButtonAnalog(MappedButton::RightTrigger2)),
+                0.0,
+            );
+            let rest_snap = SimRigLiveSnapshot {
+                devices: vec![LiveHidDevice {
+                    key: dev_key.clone(),
+                    axes: rest_axes,
+                    buttons: HashMap::new(),
+                    ff_supported: false,
+                }],
+                ..SimRigLiveSnapshot::default()
+            };
+            let _ = menu.update_sim_rig_monitor(rest_snap);
+
+            let mut pull_axes = HashMap::new();
+            pull_axes.insert(HidAxisId::RawCode(0x0003_0005), 0.90);
+            pull_axes.insert(
+                HidAxisId::Mapped(MappedAxis::ButtonAnalog(MappedButton::RightTrigger2)),
+                0.90,
+            );
+            let pull_snap = SimRigLiveSnapshot {
+                devices: vec![LiveHidDevice {
+                    key: dev_key.clone(),
+                    axes: pull_axes,
+                    buttons: HashMap::new(),
+                    ff_supported: false,
+                }],
+                ..SimRigLiveSnapshot::default()
+            };
+            let _ = menu.update_sim_rig_monitor(pull_snap);
+            assert_eq!(
+                menu.sim_rig_config.throttle.axis,
+                Some(HidAxisId::Mapped(MappedAxis::ButtonAnalog(
+                    MappedButton::RightTrigger2
+                ))),
+                "V-4: Mapped ButtonAnalog trigger must beat equal-delta RawCode deterministically"
+            );
+            assert_eq!(menu.sim_rig_config.throttle.cal.combined_half, CombinedHalf::Full);
+        }
+
+        // V-4b: Button capture with simultaneous `Mapped(South)` + `RawCode` must deterministically pick `Mapped(South)`.
+        menu.awaiting_hid_capture = Some(HidCaptureSession::new(HidCaptureTarget::JoyToKey(
+            JoyAction::Wipers,
+        )));
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: dev_key.clone(),
+                axes: HashMap::new(),
+                buttons: HashMap::new(),
+                ff_supported: false,
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        let mut press_btns = HashMap::new();
+        press_btns.insert(HidButtonId::RawCode(0x0001_0130), (true, 1.0));
+        press_btns.insert(HidButtonId::Mapped(MappedButton::South), (true, 1.0));
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: dev_key.clone(),
+                axes: HashMap::new(),
+                buttons: press_btns,
+                ff_supported: false,
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        let bound_wiper = menu
+            .sim_rig_config
+            .joy_to_key
+            .iter()
+            .find(|j| j.action == JoyAction::Wipers)
+            .expect("Wipers bound");
+        assert_eq!(
+            bound_wiper.button.button,
+            HidButtonId::Mapped(MappedButton::South),
+            "V-4: Mapped button must beat simultaneous RawCode deterministically"
+        );
+
+        // V-5: Rest-zero bipolar axis (`LeftStickY` pushed negative for combined Brake) MUST set
+        // `CombinedHalf::NegativeHalf` so rest=0.0 outputs 0.0 and raw=-1.0 outputs 1.0!
+        menu.awaiting_hid_capture = Some(HidCaptureSession::new(HidCaptureTarget::Axis(
+            SimRigAxisKind::Brake,
+        )));
+        let mut s0 = HashMap::new();
+        s0.insert(HidAxisId::Mapped(MappedAxis::LeftStickY), 0.0);
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: dev_key.clone(),
+                axes: s0,
+                buttons: HashMap::new(),
+                ff_supported: false,
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        let mut s1 = HashMap::new();
+        s1.insert(HidAxisId::Mapped(MappedAxis::LeftStickY), -0.85);
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: dev_key.clone(),
+                axes: s1,
+                buttons: HashMap::new(),
+                ff_supported: false,
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        assert_eq!(
+            menu.sim_rig_config.brake.cal.combined_half,
+            CombinedHalf::NegativeHalf
+        );
+        assert_eq!(menu.sim_rig_config.brake.cal.calibrate_unipolar(0.0, false), 0.0);
+        assert!(menu.sim_rig_config.brake.cal.calibrate_unipolar(-1.0, false) > 0.95);
+
+        // Re-capturing Brake onto a standard full-range `-1..+1` pedal resets `combined_half = Full`.
+        menu.awaiting_hid_capture = Some(HidCaptureSession::new(HidCaptureTarget::Axis(
+            SimRigAxisKind::Brake,
+        )));
+        let mut f0 = HashMap::new();
+        f0.insert(HidAxisId::Mapped(MappedAxis::LeftZ), -1.0);
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: dev_key.clone(),
+                axes: f0,
+                buttons: HashMap::new(),
+                ff_supported: false,
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        let mut f1 = HashMap::new();
+        f1.insert(HidAxisId::Mapped(MappedAxis::LeftZ), 0.5);
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: dev_key,
+                axes: f1,
+                buttons: HashMap::new(),
+                ff_supported: false,
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        assert_eq!(menu.sim_rig_config.brake.cal.combined_half, CombinedHalf::Full);
+        assert!(!menu.sim_rig_config.brake.cal.invert);
+
+        // Audit B V-10: Joy-to-Key Pause capture preserves `JoyContext::All`, labels never double-prefix
+        // `"JOY: JOY:"`, and grind audio volume clamps to `1.0`.
+        assert!(!HidCaptureTarget::JoyToKey(JoyAction::Pause)
+            .display_label()
+            .contains("JOY: JOY:"));
+        menu.awaiting_hid_capture = Some(HidCaptureSession::new(HidCaptureTarget::JoyToKey(
+            JoyAction::Pause,
+        )));
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: HidDeviceKey::new("DualSense Pad", Some((0x054c, 0x0ce6)), 0),
+                axes: HashMap::new(),
+                buttons: HashMap::new(),
+                ff_supported: false,
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        let mut pause_btns = HashMap::new();
+        pause_btns.insert(HidButtonId::Mapped(MappedButton::Start), (true, 1.0));
+        let _ = menu.update_sim_rig_monitor(SimRigLiveSnapshot {
+            devices: vec![LiveHidDevice {
+                key: HidDeviceKey::new("DualSense Pad", Some((0x054c, 0x0ce6)), 0),
+                axes: HashMap::new(),
+                buttons: pause_btns,
+                ff_supported: false,
+            }],
+            ..SimRigLiveSnapshot::default()
+        });
+        let bound_pause = menu
+            .sim_rig_config
+            .joy_to_key
+            .iter()
+            .find(|j| j.action == JoyAction::Pause)
+            .expect("Pause bound");
+        assert_eq!(bound_pause.context, JoyContext::All);
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -19,20 +19,29 @@ use rbr_formats::sgs::SgsCharacter;
 /// - `2..=5`: car wheels `[LF, RF, LB, RB]`
 /// - `6`: ghost car body
 /// - `7..=10`: ghost wheels `[LF, RF, LB, RB]`
-/// - `11`: animated steering wheel (`e_steeringwheel` / `i_steeringwheel`)
+/// - `11`: animated exterior steering wheel (`e_steeringwheel`)
 /// - `12..=18`: 7 detachable car body panels (`SgcDetachablePanelKind::ALL`)
 /// - `19`: reserved
-/// - `20`: animated left windshield wiper (`e_wiper_l` / `i_wiper_l`)
-/// - `21`: animated right windshield wiper (`e_wiper_r` / `i_wiper_r`)
-pub const MAX_MODEL_SLOTS: usize = 22;
-/// Dynamic model slot for `e_steeringwheel` / `i_steeringwheel`.
+/// - `20`: animated exterior left windshield wiper (`e_wiper_l`)
+/// - `21`: animated exterior right windshield wiper (`e_wiper_r`)
+/// - `22`: animated cockpit interior steering wheel (`i_steeringwheel`)
+/// - `23`: animated cockpit interior left windshield wiper (`i_wiper_l`)
+/// - `24`: animated cockpit interior right windshield wiper (`i_wiper_r`)
+pub const MAX_MODEL_SLOTS: usize = 25;
+/// Dynamic model slot for exterior steering wheel (`e_steeringwheel`).
 pub const STEERING_WHEEL_SLOT: u32 = 11;
 /// First dynamic model slot for detachable car panels (`12 + panel.index()`).
 pub const DETACHABLE_PANEL_SLOT_BASE: u32 = 12;
-/// Dynamic model slot for left windshield wiper (`e_wiper_l` / `i_wiper_l`).
+/// Dynamic model slot for exterior left windshield wiper (`e_wiper_l`).
 pub const WIPER_LEFT_SLOT: u32 = 20;
-/// Dynamic model slot for right windshield wiper (`e_wiper_r` / `i_wiper_r`).
+/// Dynamic model slot for exterior right windshield wiper (`e_wiper_r`).
 pub const WIPER_RIGHT_SLOT: u32 = 21;
+/// Dynamic model slot for interior cockpit steering wheel (`i_steeringwheel`).
+pub const INTERIOR_STEERING_WHEEL_SLOT: u32 = 22;
+/// Dynamic model slot for interior cockpit left windshield wiper (`i_wiper_l`).
+pub const INTERIOR_WIPER_LEFT_SLOT: u32 = 23;
+/// Dynamic model slot for interior cockpit right windshield wiper (`i_wiper_r`).
+pub const INTERIOR_WIPER_RIGHT_SLOT: u32 = 24;
 
 /// Live vehicle lighting state driving `SwitchBox` mesh visibility and emissive light flares
 /// (`HedgeHog3D.dll!0x10068e30`, `0x10016fd0`).

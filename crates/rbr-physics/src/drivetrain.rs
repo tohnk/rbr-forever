@@ -923,6 +923,9 @@ pub struct PowertrainState {
     grind_grace_timer_s: f32,
     /// Pending H-shifter gate tracked by the clutch-bite state machine.
     grind_target_gear: Option<usize>,
+    /// Gear index already committed by the clutch-bite gate (`RBRControls.dll!0x1002f2a8` `0x88(%esi)`)
+    /// so in-flight actuator travel is not aborted by clutch lift, throttle, or the 50 ms torque cut.
+    last_committed_gear: Option<usize>,
 }
 
 impl PowertrainState {
@@ -981,6 +984,7 @@ impl PowertrainState {
             sync_match_timer_s: 0.0,
             grind_grace_timer_s: 0.0,
             grind_target_gear: None,
+            last_committed_gear: None,
         }
     }
 
@@ -993,6 +997,7 @@ impl PowertrainState {
         self.sync_match_timer_s = 0.0;
         self.grind_grace_timer_s = 0.0;
         self.grind_target_gear = None;
+        self.last_committed_gear = None;
     }
 
     /// Requests a gear change via RBR's dog-box actuator + 50 ms shift ignition torque cut.
@@ -1052,6 +1057,7 @@ impl PowertrainState {
             self.gear_engaged = false;
             self.shift_timer_s = 0.0;
             self.shift_crunch_charged = false;
+            self.last_committed_gear = None;
         }
         self.pending_reverse_wear_charged = false;
         if held_gate || self.held_direct_gear == Some(0) {
@@ -1989,17 +1995,28 @@ pub fn step_powertrain(
     }
     let cur_held_direct = input.direct_gear.map(|g| g.min(max_gear_idx));
     if let Some(req_raw) = cur_held_direct {
+        // `RBRControls.dll!0x1002f2a8..0x1002f2b7` & `0x1002f7ea..0x1002f7f0`: once a shift is
+        // committed into the dog-box actuator (`target_gear == last_committed_gear`), never abort
+        // it mid-flight on clutch lift, throttle, or the 50 ms shift torque cut.
+        let already_committed_or_engaged = (req_raw == state.current_gear && state.gear_engaged)
+            || (state.last_committed_gear == Some(req_raw)
+                && state.target_gear == req_raw
+                && req_raw != 1);
         let use_clutch_bite = state.clutch_bite_mode != ClutchBiteMode::Normal
             && !input.auto_clutch
             && (req_raw == 0 || req_raw >= 2)
-            && !(req_raw == state.current_gear && state.gear_engaged);
+            && !already_committed_or_engaged;
         if use_clutch_bite {
+            let signed_expected_rpm =
+                omega_driven * cfg.drive.total_ratio(req_raw) * RPM_PER_RAD_PER_SEC;
+            let engine_rpm = state.engine_omega.max(0.0) * RPM_PER_RAD_PER_SEC;
             if req_raw == 0 && car_speed_mps > 3.0 {
+                state.sync_match_timer_s = 0.0;
+                state.grind_grace_timer_s = 0.0;
+                state.grind_target_gear = None;
+                state.last_committed_gear = None;
                 state.reject_reverse_shift(damage, true, false);
-                let expected_rpm =
-                    (omega_driven * cfg.drive.total_ratio(0)).abs() * RPM_PER_RAD_PER_SEC;
-                let engine_rpm = state.engine_omega.abs() * RPM_PER_RAD_PER_SEC;
-                let diff_rpm = (expected_rpm + engine_rpm).max(600.0);
+                let diff_rpm = (signed_expected_rpm - engine_rpm).abs().max(600.0);
                 state.gear_grinding = true;
                 state.gear_grind_pitch = compute_gear_grind_pitch(diff_rpm);
                 state.gear_grind_intensity = ((diff_rpm - 200.0) / 1500.0).clamp(0.35, 1.0);
@@ -2008,10 +2025,10 @@ pub fn step_powertrain(
                     state.sync_match_timer_s = 0.0;
                     state.grind_grace_timer_s = 0.0;
                     state.grind_target_gear = Some(req_raw);
+                    if state.last_committed_gear != Some(req_raw) {
+                        state.last_committed_gear = None;
+                    }
                 }
-                let expected_rpm =
-                    (omega_driven * cfg.drive.total_ratio(req_raw)).abs() * RPM_PER_RAD_PER_SEC;
-                let engine_rpm = state.engine_omega.abs() * RPM_PER_RAD_PER_SEC;
                 let thresh = if state.clutch_bite_threshold.is_finite() {
                     state.clutch_bite_threshold.clamp(0.05, 0.95)
                 } else {
@@ -2022,6 +2039,9 @@ pub fn step_powertrain(
                 let is_upshift = req_raw >= 2
                     && state.last_driven_gear >= 2
                     && req_raw > state.last_driven_gear;
+                // Keep `signed_expected_rpm` signed (`RBRControls.dll!0x1002f3ed..0x1002f497`) so
+                // opposing shaft rotation (rolling backward + slotting 1st, or rolling forward +
+                // slotting Reverse) fails rev-match and sums shaft speeds in `diff_rpm`.
                 let matched = match state.clutch_bite_mode {
                     ClutchBiteMode::Synchro => {
                         if req_raw == 0 {
@@ -2030,15 +2050,15 @@ pub fn step_powertrain(
                                     && engine_rpm <= cfg.engine.idle_rpm * 1.15)
                         } else if is_upshift {
                             clutch_ok
-                                || (expected_rpm >= 300.0
-                                    && engine_rpm >= 0.90 * expected_rpm
-                                    && engine_rpm <= 1.05 * expected_rpm
+                                || (signed_expected_rpm >= 300.0
+                                    && engine_rpm >= 0.90 * signed_expected_rpm
+                                    && engine_rpm <= 1.05 * signed_expected_rpm
                                     && throttle <= 0.50)
                         } else {
                             clutch_ok
-                                || (expected_rpm >= 300.0
-                                    && engine_rpm >= 0.98 * expected_rpm
-                                    && engine_rpm <= 1.25 * expected_rpm)
+                                || (signed_expected_rpm >= 300.0
+                                    && engine_rpm >= 0.98 * signed_expected_rpm
+                                    && engine_rpm <= 1.25 * signed_expected_rpm)
                         }
                     }
                     ClutchBiteMode::Dogbox => {
@@ -2048,15 +2068,15 @@ pub fn step_powertrain(
                                     && engine_rpm <= cfg.engine.idle_rpm * 1.25)
                         } else if is_upshift {
                             clutch_ok
-                                || (expected_rpm >= 300.0
-                                    && engine_rpm >= 0.60 * expected_rpm
-                                    && engine_rpm <= 1.60 * expected_rpm
+                                || (signed_expected_rpm >= 300.0
+                                    && engine_rpm >= 0.60 * signed_expected_rpm
+                                    && engine_rpm <= 1.60 * signed_expected_rpm
                                     && throttle <= 0.50)
                         } else {
                             clutch_ok
-                                || (expected_rpm >= 300.0
-                                    && engine_rpm >= 0.80 * expected_rpm
-                                    && engine_rpm <= 1.80 * expected_rpm)
+                                || (signed_expected_rpm >= 300.0
+                                    && engine_rpm >= 0.80 * signed_expected_rpm
+                                    && engine_rpm <= 1.80 * signed_expected_rpm)
                         }
                     }
                     ClutchBiteMode::Normal => true,
@@ -2072,12 +2092,14 @@ pub fn step_powertrain(
                         state.request_shift(req_raw);
                         // Rev-matched / clutched shift succeeded cleanly — do not trigger legacy crunch.
                         state.shift_crunch_charged = true;
+                        state.last_committed_gear = Some(req_raw);
                         state.grind_target_gear = None;
                         state.sync_match_timer_s = 0.0;
                     }
                 } else {
                     state.sync_match_timer_s = 0.0;
                     state.grind_grace_timer_s += dt;
+                    state.last_committed_gear = None;
                     // Reject miss-shift into Neutral until driver clutches or rev-matches.
                     state.current_gear = 1;
                     state.target_gear = 1;
@@ -2090,7 +2112,7 @@ pub fn step_powertrain(
                         ClutchBiteMode::Normal => false,
                     };
                     if grind_active {
-                        let diff_rpm = (expected_rpm - engine_rpm).abs();
+                        let diff_rpm = (signed_expected_rpm - engine_rpm).abs();
                         if diff_rpm > 200.0 {
                             let intensity = ((diff_rpm - 200.0) / 1500.0).clamp(0.15, 1.0);
                             state.gear_grinding = true;
@@ -2107,6 +2129,9 @@ pub fn step_powertrain(
             state.sync_match_timer_s = 0.0;
             state.grind_grace_timer_s = 0.0;
             state.grind_target_gear = None;
+            if req_raw == 1 || state.last_committed_gear != Some(req_raw) {
+                state.last_committed_gear = None;
+            }
             let _ = state.admit_gear_request(
                 cfg,
                 damage,
@@ -2122,6 +2147,7 @@ pub fn step_powertrain(
         state.sync_match_timer_s = 0.0;
         state.grind_grace_timer_s = 0.0;
         state.grind_target_gear = None;
+        state.last_committed_gear = None;
     }
 
     if state.torque_cut_timer_s > 0.0 {
@@ -2979,5 +3005,192 @@ mod rpl_damage_snapshot_tests {
         );
         assert!(!st_dog_miss.gear_grinding);
         assert_eq!(st_dog_miss.gear_grind_intensity, 0.0);
+    }
+
+    #[test]
+    fn audit_b_f1_committed_clutch_bite_shift_completes_through_clutch_lift_and_torque_cut() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "ClutchBiteCommitTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let wheel_omega = [60.0f32; 4];
+        let target_rpm_3rd = (60.0 * cfg.drive.total_ratio(4)).abs() * RPM_PER_RAD_PER_SEC;
+        let dt = 1.0 / 300.0;
+
+        // 1. Clutched Synchro 2nd -> 3rd commit (> 4 ms), then immediate clutch lift & full throttle
+        //    during actuator flight MUST finish engaging 3rd without aborting to Neutral or grinding.
+        let mut st = PowertrainState::new(&cfg);
+        let mut dmg = VehicleDamageState::default();
+        st.clutch_bite_mode = ClutchBiteMode::Synchro;
+        st.clutch_bite_threshold = 0.50;
+        st.current_gear = 3;
+        st.target_gear = 3;
+        st.gear_engaged = true;
+        st.engine_omega = (target_rpm_3rd * 1.30) * RAD_PER_SEC_PER_RPM;
+
+        for _ in 0..3 {
+            let _ = step_powertrain(
+                &cfg,
+                &mut st,
+                &mut dmg,
+                PowertrainStepInput {
+                    wheel_omega,
+                    car_speed_mps: 18.0,
+                    throttle: 0.0,
+                    clutch: 0.85,
+                    auto_clutch: false,
+                    direct_gear: Some(4),
+                    dt,
+                    ..PowertrainStepInput::default()
+                },
+            );
+        }
+        assert_eq!(st.target_gear, 4, "Shift should commit after > 4 ms clutched");
+        assert!(!st.gear_engaged || st.current_gear != 4, "Actuator should still be in flight");
+
+        // Now drop clutch to 0.0 and floor throttle mid-flight; shift must complete cleanly!
+        for _ in 0..60 {
+            let _ = step_powertrain(
+                &cfg,
+                &mut st,
+                &mut dmg,
+                PowertrainStepInput {
+                    wheel_omega,
+                    car_speed_mps: 18.0,
+                    throttle: 1.0,
+                    clutch: 0.0,
+                    auto_clutch: false,
+                    direct_gear: Some(4),
+                    dt,
+                    ..PowertrainStepInput::default()
+                },
+            );
+            assert!(!st.gear_grinding, "Committed in-flight shift must never grind");
+            assert!(!st.last_shift_crunched, "Committed in-flight shift must never crunch");
+        }
+        assert_eq!(st.current_gear, 4, "Committed Synchro shift must finish engaging 3rd");
+        assert!(st.gear_engaged);
+        assert_eq!(dmg.gearbox_health, 1.0);
+
+        // 2. Unclutched rev-matched Synchro upshift (0.94 * expected_rpm) survives the 50 ms torque cut.
+        let mut st_rev = PowertrainState::new(&cfg);
+        let mut dmg_rev = VehicleDamageState::default();
+        st_rev.clutch_bite_mode = ClutchBiteMode::Synchro;
+        st_rev.current_gear = 3;
+        st_rev.target_gear = 3;
+        st_rev.gear_engaged = true;
+        st_rev.engine_omega = (target_rpm_3rd * 0.94) * RAD_PER_SEC_PER_RPM;
+
+        for _ in 0..65 {
+            let _ = step_powertrain(
+                &cfg,
+                &mut st_rev,
+                &mut dmg_rev,
+                PowertrainStepInput {
+                    wheel_omega,
+                    car_speed_mps: 18.0,
+                    throttle: 0.15,
+                    clutch: 0.0,
+                    auto_clutch: false,
+                    direct_gear: Some(4),
+                    dt,
+                    ..PowertrainStepInput::default()
+                },
+            );
+            assert!(!st_rev.gear_grinding, "Rev-matched Synchro upshift must not grind mid-flight");
+        }
+        assert_eq!(st_rev.current_gear, 4, "Rev-matched Synchro upshift must engage 3rd");
+        assert!(st_rev.gear_engaged);
+    }
+
+    #[test]
+    fn audit_b_f2_signed_expected_rpm_blocks_opposing_shaft_engagement_and_sums_grind_diff() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "ClutchBiteSignTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let dt = 1.0 / 300.0;
+
+        // 1. Rolling backward (-16 rad/s -> ~-5 m/s) and slotting 1st gear unclutched with engine
+        //    spinning forward at |expected_rpm| MUST reject into Neutral and grind (opposing sign!).
+        let neg_wheels = [-16.0f32; 4];
+        let abs_expected_1st = (16.0 * cfg.drive.total_ratio(2)).abs() * RPM_PER_RAD_PER_SEC;
+        let mut st = PowertrainState::new(&cfg);
+        let mut dmg = VehicleDamageState::default();
+        st.clutch_bite_mode = ClutchBiteMode::Synchro;
+        st.current_gear = 1;
+        st.target_gear = 1;
+        st.gear_engaged = true;
+        st.engine_omega = abs_expected_1st * RAD_PER_SEC_PER_RPM;
+
+        for _ in 0..5 {
+            let _ = step_powertrain(
+                &cfg,
+                &mut st,
+                &mut dmg,
+                PowertrainStepInput {
+                    wheel_omega: neg_wheels,
+                    car_speed_mps: -5.0,
+                    throttle: 0.0,
+                    clutch: 0.0,
+                    auto_clutch: false,
+                    direct_gear: Some(2),
+                    dt,
+                    ..PowertrainStepInput::default()
+                },
+            );
+        }
+        assert_eq!(st.current_gear, 1, "Unclutched 1st while rolling backward must stay in Neutral");
+        assert_eq!(st.target_gear, 1);
+        assert!(st.gear_grinding, "Opposing shaft rotation must grind");
+        assert!(dmg.gearbox_health < 1.0);
+
+        // 2. Rolling forward slowly (+6.5 rad/s -> ~2.0 m/s) and slotting Reverse unclutched when
+        //    engine_rpm equals |expected_rpm|: signed diff sums the two speeds instead of cancelling!
+        let fwd_wheels = [6.5f32; 4];
+        let abs_expected_rev = (6.5 * cfg.drive.total_ratio(0)).abs() * RPM_PER_RAD_PER_SEC;
+        let mut st_rev = PowertrainState::new(&cfg);
+        let mut dmg_rev = VehicleDamageState::default();
+        st_rev.clutch_bite_mode = ClutchBiteMode::Synchro;
+        st_rev.current_gear = 1;
+        st_rev.target_gear = 1;
+        st_rev.gear_engaged = true;
+        st_rev.engine_omega = abs_expected_rev * RAD_PER_SEC_PER_RPM;
+
+        let _ = step_powertrain(
+            &cfg,
+            &mut st_rev,
+            &mut dmg_rev,
+            PowertrainStepInput {
+                wheel_omega: fwd_wheels,
+                car_speed_mps: 2.0,
+                throttle: 0.0,
+                clutch: 0.0,
+                auto_clutch: false,
+                direct_gear: Some(0),
+                dt,
+                ..PowertrainStepInput::default()
+            },
+        );
+        assert_eq!(st_rev.current_gear, 1);
+        assert!(
+            st_rev.gear_grinding,
+            "Forward roll + Reverse must sum opposing shaft RPMs ({:.0} + {:.0}) and grind",
+            abs_expected_rev, abs_expected_rev
+        );
+        assert!(st_rev.gear_grind_intensity > 0.5);
+        assert!(dmg_rev.gearbox_health < 1.0);
     }
 }

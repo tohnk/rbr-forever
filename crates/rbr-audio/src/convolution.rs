@@ -374,6 +374,28 @@ fn fold_fmod_ir_to_stereo(ir: &FmodConvolutionIr) -> (Vec<f32>, Option<Vec<f32>>
                     c1 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c5 + 0.596 * c7,
                 )
             }
+            4 => {
+                // FMOD Quad -> Stereo (`fmod.dll!0x1800f5e50`, `edx=2, r8d=4`):
+                // `L = FL + 0.7071*RL`, `R = FR + 0.7071*RR`.
+                let c0 = f32::from(frame[0]) * SCALE_I16;
+                let c1 = f32::from(frame[1]) * SCALE_I16;
+                let c2 = f32::from(frame[2]) * SCALE_I16;
+                let c3 = f32::from(frame[3]) * SCALE_I16;
+                (c0 + FRAC_1_SQRT_2 * c2, c1 + FRAC_1_SQRT_2 * c3)
+            }
+            5 => {
+                // FMOD 5.0 (FL, FR, C, RL, RR) -> Stereo:
+                // `L = FL + 0.7071*C + 0.7071*RL`, `R = FR + 0.7071*C + 0.7071*RR`.
+                let c0 = f32::from(frame[0]) * SCALE_I16;
+                let c1 = f32::from(frame[1]) * SCALE_I16;
+                let c2 = f32::from(frame[2]) * SCALE_I16;
+                let c3 = f32::from(frame[3]) * SCALE_I16;
+                let c4 = f32::from(frame[4]) * SCALE_I16;
+                (
+                    c0 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c3,
+                    c1 + FRAC_1_SQRT_2 * c2 + FRAC_1_SQRT_2 * c4,
+                )
+            }
             _ => {
                 let mut l_acc = f32::from(frame[0]) * SCALE_I16;
                 let mut r_acc = f32::from(frame[1]) * SCALE_I16;
@@ -766,8 +788,16 @@ impl MonoPartitionedConvolver {
         };
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn process(&mut self, x: f32) -> f32 {
+        self.process_with_activity(x).0
+    }
+
+    /// Processes one mono sample and returns `(output, pre_wet_activity)` so discrete event
+    /// dormancy tracks live FDL tail energy even while an automated `Wet Level` curve is at 0.
+    #[inline]
+    pub(crate) fn process_with_activity(&mut self, x: f32) -> (f32, f32) {
         let xc = if x.is_finite() { x } else { 0.0 };
         if self.wet_ramp_rem > 0 {
             self.wet_gain += self.wet_step;
@@ -785,7 +815,13 @@ impl MonoPartitionedConvolver {
             self.process_block_fft();
         }
         let y = xc * self.dry_gain + wet * self.wet_gain;
-        if y.is_finite() && y.abs() >= 1e-25 { y } else { 0.0 }
+        let out_clean = if y.is_finite() && y.abs() >= 1e-25 {
+            y
+        } else {
+            0.0
+        };
+        let wet_act = if wet.is_finite() { wet.abs() } else { 0.0 };
+        (out_clean, wet_act)
     }
 }
 
@@ -1219,8 +1255,16 @@ impl StereoPartitionedConvolver {
         };
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
+        self.process_stereo_with_activity(l, r).0
+    }
+
+    /// Processes one stereo frame and returns `((ol, or), pre_wet_activity)` so discrete event
+    /// dormancy tracks live FDL tail energy even while an automated `Wet Level` curve is at 0.
+    #[inline]
+    pub(crate) fn process_stereo_with_activity(&mut self, l: f32, r: f32) -> ((f32, f32), f32) {
         let lc = if l.is_finite() { l } else { 0.0 };
         let rc = if r.is_finite() { r } else { 0.0 };
         if self.wet_ramp_rem > 0 {
@@ -1253,10 +1297,19 @@ impl StereoPartitionedConvolver {
 
         let ol = lc * self.dry_gain + wet_l * self.wet_gain;
         let or = rc * self.dry_gain + wet_r * self.wet_gain;
-        (
-            if ol.is_finite() && ol.abs() >= 1e-25 { ol } else { 0.0 },
-            if or.is_finite() && or.abs() >= 1e-25 { or } else { 0.0 },
-        )
+        let ol_clean = if ol.is_finite() && ol.abs() >= 1e-25 {
+            ol
+        } else {
+            0.0
+        };
+        let or_clean = if or.is_finite() && or.abs() >= 1e-25 {
+            or
+        } else {
+            0.0
+        };
+        let wet_act = (if wet_l.is_finite() { wet_l.abs() } else { 0.0 })
+            .max(if wet_r.is_finite() { wet_r.abs() } else { 0.0 });
+        ((ol_clean, or_clean), wet_act)
     }
 }
 
@@ -1493,5 +1546,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn audit_b_a7_fold_fmod_ir_quad_4ch_and_5ch_preserve_all_surround_channels() {
+        // 4ch Quad: FL=0, FR=0, RL=0, RR=10000 -> Right must receive 0.7071 * RR (not dropped!).
+        let ir4 = FmodConvolutionIr {
+            channels: 4,
+            pcm_i16: vec![0, 0, 0, 16_384],
+        };
+        let (l4, r4) = fold_fmod_ir_to_stereo(&ir4);
+        let r4 = r4.expect("stereo fold");
+        assert!(l4[0].abs() < 1e-5);
+        assert!((r4[0] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+
+        // 5ch 5.0: FL=0, FR=0, C=0, RL=16384, RR=0 -> Left receives RL; RR=16384 -> Right receives RR.
+        let ir5 = FmodConvolutionIr {
+            channels: 5,
+            pcm_i16: vec![0, 0, 0, 16_384, 0, 0, 0, 0, 0, 16_384],
+        };
+        let (l5, r5) = fold_fmod_ir_to_stereo(&ir5);
+        let r5 = r5.expect("stereo fold");
+        assert!((l5[0] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+        assert!(r5[0].abs() < 1e-5);
+        assert!(l5[1].abs() < 1e-5);
+        assert!((r5[1] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
     }
 }

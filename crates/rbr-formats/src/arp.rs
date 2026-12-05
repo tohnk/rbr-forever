@@ -116,16 +116,28 @@ impl ArpEntity {
     /// Total polyline distance traveled across decoded `channel 0` body frames, in meters.
     #[must_use]
     pub fn path_length_m(&self) -> f32 {
-        self.body_frames
+        let total: f64 = self
+            .body_frames
             .windows(2)
-            .map(|w| {
-                let dx = w[1].position[0] - w[0].position[0];
-                let dy = w[1].position[1] - w[0].position[1];
-                let dz = w[1].position[2] - w[0].position[2];
-                (dx * dx + dy * dy + dz * dz).sqrt()
-            })
-            .sum()
+            .map(|w| dist3_f32_safe(w[0].position, w[1].position))
+            .sum();
+        if total.is_finite() {
+            total.min(f64::from(f32::MAX)) as f32
+        } else {
+            f32::MAX
+        }
     }
+}
+
+/// Overflow-safe 3D Euclidean distance between two `f32` points computed in `f64` (never overflows
+/// to `+Inf` even for adversarial coordinates near `±f32::MAX`).
+#[inline]
+fn dist3_f32_safe(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = f64::from(b[0]) - f64::from(a[0]);
+    let dy = f64::from(b[1]) - f64::from(a[1]);
+    let dz = f64::from(b[2]) - f64::from(a[2]);
+    let d = (dx * dx + dy * dy + dz * dz).sqrt();
+    if d.is_finite() { d } else { 0.0 }
 }
 
 /// Trailing 8-byte event entry at the end of an `.arp` file (`0x005fe187`).
@@ -419,15 +431,20 @@ impl ArpFile {
 
             let (speed_mps, steer_rad, reverse) = if let Some(pp) = prev_pos {
                 let dt = (raw.time_s - prev_time).max(1e-3);
-                let dx = raw.position[0] - pp[0];
-                let dy = raw.position[1] - pp[1];
-                let dz = raw.position[2] - pp[2];
-                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                let fwd_dot = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+                let dx = f64::from(raw.position[0]) - f64::from(pp[0]);
+                let dy = f64::from(raw.position[1]) - f64::from(pp[1]);
+                let dz = f64::from(raw.position[2]) - f64::from(pp[2]);
+                let dist_f64 = dist3_f32_safe(pp, raw.position);
+                let fwd_dot = dx * f64::from(fwd[0])
+                    + dy * f64::from(fwd[1])
+                    + dz * f64::from(fwd[2]);
                 let rev = fwd_dot < -1e-3;
-                let signed_dist = if rev { -dist } else { dist };
-                wheel_spin_accum += signed_dist / 0.31;
-                let spd = (dist / dt).min(90.0);
+                // Bound per-step wheel spin increment to physical max speed (`90 m/s`) so huge
+                // adversarial teleports near `±1e38` never push `wheel_spin_accum` to `±Inf`/`NaN`.
+                let bounded_step = dist_f64.min(90.0 * f64::from(dt)) as f32;
+                let signed_step = if rev { -bounded_step } else { bounded_step };
+                wheel_spin_accum = (wheel_spin_accum + signed_step / 0.31).clamp(-1.0e7, 1.0e7);
+                let spd = (dist_f64 / f64::from(dt)).min(90.0) as f32;
                 let steer = if let Some(py) = prev_yaw {
                     let dyaw = wrap_angle_pi(yaw - py);
                     let omega_z = dyaw / dt;
@@ -859,6 +876,53 @@ mod tests {
             let mid = rec.sample_at(rec.duration_s() * 0.5).expect("sample_at mid");
             assert!(mid.car_origin_phys.iter().all(|v| v.is_finite()));
             assert!(mid.speed_kmh.is_finite() && mid.speed_kmh >= 0.0);
+        }
+    }
+
+    #[test]
+    fn audit_b_f8_extreme_positions_stay_finite_in_path_length_and_replay_conversion() {
+        let arp = ArpFile {
+            version: 3,
+            entities: vec![ArpEntity {
+                entity_type: ARP_ENTITY_CAR,
+                param: 0,
+                byte_size: 0,
+                block_count: 0,
+                car_header: None,
+                blocks: Vec::new(),
+                body_frames: vec![
+                    ArpBodyFrame {
+                        time_s: 0.0,
+                        position: [-1.0e38, 0.0, 0.0],
+                        raw_quat_i16: [0, 0, 0, i16::MAX],
+                        quat_xyzw: [0.0, 0.0, 0.0, 1.0],
+                        tail: [0u8; 8],
+                    },
+                    ArpBodyFrame {
+                        time_s: 0.02,
+                        position: [1.0e38, 0.0, 0.0],
+                        raw_quat_i16: [0, 0, 0, i16::MAX],
+                        quat_xyzw: [0.0, 0.0, 0.0, 1.0],
+                        tail: [0u8; 8],
+                    },
+                    ArpBodyFrame {
+                        time_s: 0.04,
+                        position: [-1.0e38, 0.0, 0.0],
+                        raw_quat_i16: [0, 0, 0, i16::MAX],
+                        quat_xyzw: [0.0, 0.0, 0.0, 1.0],
+                        tail: [0u8; 8],
+                    },
+                ],
+                raw_unknown_payload: Vec::new(),
+            }],
+            events: Vec::new(),
+            trailing_bytes: 0,
+        };
+        assert!(arp.entities[0].path_length_m().is_finite());
+        let rec = arp.to_replay_recording("Maps/track-79_M", "car-slot-5");
+        for f in &rec.frames {
+            assert!(f.speed_kmh.is_finite());
+            assert!(f.wheel_spin.iter().all(|v| v.is_finite()));
         }
     }
 }

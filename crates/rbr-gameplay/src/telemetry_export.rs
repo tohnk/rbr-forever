@@ -402,8 +402,9 @@ impl TelemetryRecorder {
         {
             self.samples.pop();
         }
-        self.beacons
-            .retain(|b| !b.is_split || b.race_time_s <= limit);
+        // Prune ALL post-rewind beacons (both splits and CFH/Recovery markers) so no beacon
+        // remains stranded past the truncated `.ld` timeline before logging `"Rewind"`.
+        self.beacons.retain(|b| b.race_time_s <= limit);
         self.travel_distance_m = self
             .samples
             .last()
@@ -2367,6 +2368,61 @@ mod tests {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
             assert!(!name.contains(".tmp."), "no temp file may linger: {name}");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_b_v3_penalized_rewind_truncates_on_total_time_and_prunes_post_rewind_beacons() {
+        let dir = unique_test_dir("audit_b_v3");
+        let mut rec = TelemetryRecorder::new(
+            false,
+            false,
+            2,
+            dir.clone(),
+            TelemetryRunMetadata::default(),
+        );
+
+        let mut session = test_session_running();
+        // Simulate a 10 s jump-start penalty active from t = 0 (`total_time_s = 10 + race_time_s`).
+        session.penalties_s = 10.0;
+        for i in 0..10u32 {
+            let t = i as f32 * 0.5;
+            session.race_time_s = t;
+            rec.sample_live(&session, &sample_vehicle(t), &CarInputs::default(), 0.5);
+            if i == 2 {
+                rec.record_beacon("CFH", session.total_time_s(), false); // at total = 11.0 s (before rewind)
+            }
+            if i == 7 {
+                rec.record_beacon("CFH", session.total_time_s(), false); // at total = 13.5 s (after rewind)
+            }
+        }
+        assert_eq!(rec.sample_count(), 10);
+
+        // Rewind to race_time = 2.0 s (`total_time_s = 12.0 s`): keeps samples <= 12.0 s (0..=4 => 5 samples),
+        // preserves the pre-rewind CFH @ 11.0 s, and PRUNES the post-rewind CFH @ 13.5 s before appending "Rewind"!
+        session.race_time_s = 2.0;
+        rec.truncate_after(session.total_time_s());
+        assert_eq!(
+            rec.sample_count(),
+            5,
+            "V-3: penalized rewind passing total_time_s() must preserve samples <= 12.0 s instead of wiping run"
+        );
+        let names: Vec<(&str, f32)> = rec
+            .beacons()
+            .iter()
+            .map(|b| (b.name.as_str(), b.race_time_s))
+            .collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "V-3: post-rewind CFH beacon must be pruned, leaving pre-rewind CFH + Rewind: {names:?}"
+        );
+        assert_eq!(names[0].0, "CFH");
+        assert!((names[0].1 - 11.0).abs() < 1e-3);
+        assert_eq!(names[1].0, "Rewind");
+        assert!((names[1].1 - 12.0).abs() < 1e-3);
+        assert!(rec.beacons()[0].sample_time_s <= rec.beacons()[1].sample_time_s);
 
         let _ = fs::remove_dir_all(&dir);
     }

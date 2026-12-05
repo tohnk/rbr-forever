@@ -1279,7 +1279,11 @@ impl BusDspChain {
                     x * *dry + delayed * *wet
                 }
                 DspStage::Reverb(rev) => rev.process(x),
-                DspStage::Convolution(conv) => conv.process(x),
+                DspStage::Convolution(conv) => {
+                    let (out, wet_act) = conv.process_with_activity(x);
+                    peak = peak.max(wet_act);
+                    out
+                }
             };
             if counts_for_output_peak && x.is_finite() {
                 peak = peak.max(x.abs());
@@ -1489,10 +1493,10 @@ impl StereoBusDspChain {
                     peak = peak.max(pl).max(pr);
                 }
                 StereoDspSegment::Convolution(conv) => {
-                    let (ol, or) = conv.process_stereo(xl, xr);
+                    let ((ol, or), wet_act) = conv.process_stereo_with_activity(xl, xr);
                     xl = ol;
                     xr = or;
-                    peak = peak.max(ol.abs()).max(or.abs());
+                    peak = peak.max(wet_act).max(ol.abs()).max(or.abs());
                 }
             }
         }
@@ -1679,6 +1683,7 @@ pub struct RetailInteriorLp {
     x_prev: f64,
     y_prev: f64,
     prepared_sr: f32,
+    prepared_cutoff_hz: f32,
 }
 
 impl Default for RetailInteriorLp {
@@ -1696,6 +1701,7 @@ impl RetailInteriorLp {
             x_prev: 0.0,
             y_prev: 0.0,
             prepared_sr: 0.0,
+            prepared_cutoff_hz: 0.0,
         };
         lp.prepare(sample_rate, cutoff_hz);
         lp
@@ -1703,16 +1709,18 @@ impl RetailInteriorLp {
 
     pub fn prepare(&mut self, sample_rate: f32, cutoff_hz: f32) {
         let sr = normalize_sample_rate(sample_rate);
-        if (self.prepared_sr - sr).abs() < 0.5 {
+        let fc_f32 = sanitize_f32(cutoff_hz, 1000.0).clamp(50.0, sr * 0.45);
+        if (self.prepared_sr - sr).abs() < 0.5 && (self.prepared_cutoff_hz - fc_f32).abs() < 0.5 {
             return;
         }
         let fs = f64::from(sr);
-        let fc = f64::from(sanitize_f32(cutoff_hz, 1000.0)).clamp(50.0, fs * 0.45);
+        let fc = f64::from(fc_f32);
         let omega = TAU * fc;
         let denom = 2.0 * fs + omega;
         self.b0 = omega / denom;
         self.a1 = (2.0 * fs - omega) / denom;
         self.prepared_sr = sr;
+        self.prepared_cutoff_hz = fc_f32;
     }
 
     pub fn reset(&mut self) {
@@ -1931,5 +1939,16 @@ mod tests {
             let y = lim.process(1.0, 48_000.0);
             assert!(y.is_finite() && y.abs() <= ceiling + 1e-4, "limiter exceeded ceiling: {y}");
         }
+
+        // Audit B A-6: RetailInteriorLp::prepare updates coefficients when cutoff_hz changes at same sr.
+        let mut lp = RetailInteriorLp::new(48_000.0, 1000.0);
+        let y_1k = lp.process(1.0);
+        lp.reset();
+        lp.prepare(48_000.0, 4000.0);
+        let y_4k = lp.process(1.0);
+        assert!(
+            y_4k > y_1k * 2.0,
+            "A-6: prepare() at same sr with higher cutoff must recompute filter ({y_4k} vs {y_1k})"
+        );
     }
 }

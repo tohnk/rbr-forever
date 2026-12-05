@@ -34,7 +34,8 @@ use crate::postprocess::{
 use crate::scene::{
     AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CarViewScope, CharacterBehaviorKind,
     CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DetachedPanelPose,
-    DynamicPropRenderItem, FrameRenderStats, GpuInstance, GpuVertex, LodClass, MAX_MODEL_SLOTS,
+    DynamicPropRenderItem, FrameRenderStats, GpuInstance, GpuVertex, INTERIOR_STEERING_WHEEL_SLOT,
+    INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, LodClass, MAX_MODEL_SLOTS,
     RenderLayer, Rgba8MipLevel, STEERING_WHEEL_SLOT, SceneData, StartClockDisplayState,
     TextureAsset, VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, downsample_rgba8_box,
 };
@@ -1838,30 +1839,26 @@ impl Renderer {
         self.refresh_steering_and_panel_models();
     }
 
-    fn effective_cockpit_interior_mode(&self) -> bool {
-        self.cockpit_interior_mode
-            && self
-                .scene_gpu
-                .as_ref()
-                .is_some_and(|s| s.has_interior_cockpit_draws)
-    }
-
     fn refresh_steering_and_panel_models(&mut self) {
         let body_mat = self.models[1];
-        let use_interior = self.effective_cockpit_interior_mode();
-        let active_steering = if use_interior {
-            self.car_interior_steering_node_matrix
-                .or(self.car_steering_node_matrix)
-        } else {
-            self.car_steering_node_matrix
-        };
-        if let Some(node_m) = active_steering {
+        // Exterior `e_*` (`11, 20, 21`) and interior `i_*` (`22, 23, 24`) steering/wiper models
+        // occupy dedicated slots so Cockpit mode never overwrites CSM shadow-casting `e_*` slots.
+        if let Some(node_m) = self.car_steering_node_matrix {
             // In LH `.sgc` space (+X left, +Y up, -Z forward), rotating around +Z by `-angle`
             // moves the top of the steering wheel (+Y) toward +X (left).
             self.models[STEERING_WHEEL_SLOT as usize] =
                 body_mat * node_m * glam::Mat4::from_rotation_z(-self.steer_wheel_angle_rad);
         } else {
             self.models[STEERING_WHEEL_SLOT as usize] = body_mat;
+        }
+        if let Some(node_m) = self
+            .car_interior_steering_node_matrix
+            .or(self.car_steering_node_matrix)
+        {
+            self.models[INTERIOR_STEERING_WHEEL_SLOT as usize] =
+                body_mat * node_m * glam::Mat4::from_rotation_z(-self.steer_wheel_angle_rad);
+        } else {
+            self.models[INTERIOR_STEERING_WHEEL_SLOT as usize] = body_mat;
         }
         for pi in 0..7 {
             let slot = DETACHABLE_PANEL_SLOT_BASE as usize + pi;
@@ -1877,29 +1874,35 @@ impl Renderer {
                 self.models[slot] = body_mat;
             }
         }
-        let active_wiper_l = if use_interior {
-            self.car_interior_wiper_left_node
-                .or(self.car_wiper_left_node)
-        } else {
-            self.car_wiper_left_node
-        };
-        if let Some((node_m, sign)) = active_wiper_l {
+        if let Some((node_m, sign)) = self.car_wiper_left_node {
             self.models[WIPER_LEFT_SLOT as usize] =
                 body_mat * node_m * glam::Mat4::from_rotation_z(sign * self.wiper_angle_rad);
         } else {
             self.models[WIPER_LEFT_SLOT as usize] = body_mat;
         }
-        let active_wiper_r = if use_interior {
-            self.car_interior_wiper_right_node
-                .or(self.car_wiper_right_node)
+        if let Some((node_m, sign)) = self
+            .car_interior_wiper_left_node
+            .or(self.car_wiper_left_node)
+        {
+            self.models[INTERIOR_WIPER_LEFT_SLOT as usize] =
+                body_mat * node_m * glam::Mat4::from_rotation_z(sign * self.wiper_angle_rad);
         } else {
-            self.car_wiper_right_node
-        };
-        if let Some((node_m, sign)) = active_wiper_r {
+            self.models[INTERIOR_WIPER_LEFT_SLOT as usize] = body_mat;
+        }
+        if let Some((node_m, sign)) = self.car_wiper_right_node {
             self.models[WIPER_RIGHT_SLOT as usize] =
                 body_mat * node_m * glam::Mat4::from_rotation_z(sign * self.wiper_angle_rad);
         } else {
             self.models[WIPER_RIGHT_SLOT as usize] = body_mat;
+        }
+        if let Some((node_m, sign)) = self
+            .car_interior_wiper_right_node
+            .or(self.car_wiper_right_node)
+        {
+            self.models[INTERIOR_WIPER_RIGHT_SLOT as usize] =
+                body_mat * node_m * glam::Mat4::from_rotation_z(sign * self.wiper_angle_rad);
+        } else {
+            self.models[INTERIOR_WIPER_RIGHT_SLOT as usize] = body_mat;
         }
     }
 
@@ -5158,6 +5161,18 @@ fn initial_models_for_scene(scene: &SceneData) -> [glam::Mat4; MAX_MODEL_SLOTS] 
         .map_or(initial_body, |(n, _)| initial_body * n);
     models[WIPER_RIGHT_SLOT as usize] = scene
         .car_wiper_right_node
+        .map_or(initial_body, |(n, _)| initial_body * n);
+    models[INTERIOR_STEERING_WHEEL_SLOT as usize] = scene
+        .car_interior_steering_node_matrix
+        .or(scene.car_steering_node_matrix)
+        .map_or(initial_body, |n| initial_body * n);
+    models[INTERIOR_WIPER_LEFT_SLOT as usize] = scene
+        .car_interior_wiper_left_node
+        .or(scene.car_wiper_left_node)
+        .map_or(initial_body, |(n, _)| initial_body * n);
+    models[INTERIOR_WIPER_RIGHT_SLOT as usize] = scene
+        .car_interior_wiper_right_node
+        .or(scene.car_wiper_right_node)
         .map_or(initial_body, |(n, _)| initial_body * n);
     models
 }

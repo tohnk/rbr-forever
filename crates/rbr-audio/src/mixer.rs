@@ -123,6 +123,9 @@ pub struct AudioVehicleParams {
     /// `RBR!0x00477e46 -> 0x004acba4`; defaults `5.78 m` / `7.82 m` = `17 ms` / `23 ms`).
     pub refl_dist_l_m: f32,
     pub refl_dist_r_m: f32,
+    /// True when `refl_dist_l_m`/`refl_dist_r_m` were explicitly authored by `.dls` `prop_kind 21..22`
+    /// rather than legacy fallback distances (avoids overloading `5.78 m`/`7.82 m` as a sentinel).
+    pub has_dls_refl_distances: bool,
     /// Trackside TV camera Doppler pitch multiplier (`0.78..=1.28`, `1.0` = no shift).
     pub doppler_ratio: f32,
     /// True when an external Trackside TV camera is active (gates ambient birds `RBR!0x004ab1b0`).
@@ -190,6 +193,7 @@ impl Default for AudioVehicleParams {
             wall_reflection_r: 0.0,
             refl_dist_l_m: 5.78,
             refl_dist_r_m: 7.82,
+            has_dls_refl_distances: false,
             doppler_ratio: 1.0,
             tv_cam_active: false,
             heli_level: 0.0,
@@ -292,6 +296,10 @@ struct LoopingVoice {
     loop_start: f64,
     loop_end: f64,
     fade_len: f64,
+    /// When true (`loop_start < fade_len`, e.g. RIFF `smpl` `dwStart == 0` on `heli_r`/`heli_g`),
+    /// crossfades the `[loop_end - fade_len, loop_end)` tail into `[loop_start, loop_start + fade_len)`
+    /// and wraps to `loop_start + fade_len` so the seam is C1-continuous with zero step pop.
+    overlap_fade: bool,
 }
 
 impl LoopingVoice {
@@ -307,21 +315,30 @@ impl LoopingVoice {
             return None;
         }
         let n = clip.samples.len();
-        let (loop_start, loop_end, fade_len) = if let Some((s, e)) = loop_points
+        let (loop_start, loop_end, fade_len, overlap_fade) = if let Some((s, e)) = loop_points
             && (s as usize) < n
             && (e as usize) > (s as usize)
         {
             let start_f = s as f64;
-            let end_f = (e as usize).min(n - 1).max(s as usize + 1) as f64;
-            let fade_f = ((end_f - start_f) * 0.04).min(start_f).min(128.0);
-            (start_f, end_f, fade_f)
+            // RIFF `smpl` `dwEnd` is the inclusive last sample index (`n - 1` for full-clip loops),
+            // so the exclusive loop upper bound is `(e + 1).min(n)`.
+            let end_f = ((e as usize).saturating_add(1)).min(n).max(s as usize + 1) as f64;
+            let span = end_f - start_f;
+            let raw_fade = (span * 0.04).min(128.0);
+            if start_f >= raw_fade {
+                (start_f, end_f, raw_fade, false)
+            } else if raw_fade >= 8.0 && span >= 3.0 * raw_fade {
+                (start_f, end_f, raw_fade, true)
+            } else {
+                (start_f, end_f, 0.0, false)
+            }
         } else if n >= 512 {
             let s = (n as f64) * 0.10;
             let e = (n as f64) * 0.90;
             let f = ((e - s) * 0.08).min(s).min(512.0);
-            (s, e, f)
+            (s, e, f, false)
         } else {
-            (0.0, (n as f64).max(1.0), 0.0)
+            (0.0, (n as f64).max(1.0), 0.0, false)
         };
         Some(Self {
             clip,
@@ -329,6 +346,7 @@ impl LoopingVoice {
             loop_start,
             loop_end,
             fade_len,
+            overlap_fade,
         })
     }
 
@@ -384,20 +402,30 @@ impl LoopingVoice {
         if !inc.is_finite() || inc <= 0.0 {
             return 0.0;
         }
-        let span = (self.loop_end - self.loop_start).max(1.0);
+        let wrap_start = if self.overlap_fade {
+            self.loop_start + self.fade_len
+        } else {
+            self.loop_start
+        };
+        let span = (self.loop_end - wrap_start).max(1.0);
         self.phase += inc;
         if !self.phase.is_finite() {
             self.phase = self.loop_start;
         }
         if self.phase >= self.loop_end {
-            self.phase = self.loop_start + (self.phase - self.loop_start).rem_euclid(span);
+            self.phase = wrap_start + (self.phase - self.loop_end).rem_euclid(span);
         }
         let mut s = self.sample_interp(self.phase, inc);
         let dist = self.loop_end - self.phase;
         if self.fade_len >= 8.0 && dist < self.fade_len {
             let t = ((self.fade_len - dist) / self.fade_len).clamp(0.0, 1.0) as f32;
             let w = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
-            let lead = self.sample_interp(self.loop_start - dist, inc);
+            let lead_pos = if self.overlap_fade {
+                self.loop_start + (self.fade_len - dist)
+            } else {
+                self.loop_start - dist
+            };
+            let lead = self.sample_interp(lead_pos, inc);
             s = s * (1.0 - w) + lead * w;
         }
         if s.is_finite() { s } else { 0.0 }
@@ -777,6 +805,15 @@ pub struct MixerState {
     wall_refl_write: usize,
     wall_refl_lp_l: f32,
     wall_refl_lp_r: f32,
+    /// Dual-tap crossfade state (`RBR!0x004accc5..0x004acce2`) eliminating delay-tap clicks on
+    /// `.dls` spline reflection distance motion and interior↔exterior switches (zero RT allocs).
+    wall_refl_tap_l_cur: usize,
+    wall_refl_tap_l_prev: usize,
+    wall_refl_xfade_l: f32,
+    wall_refl_tap_r_cur: usize,
+    wall_refl_tap_r_prev: usize,
+    wall_refl_xfade_r: f32,
+    wall_refl_taps_init: bool,
     one_shots: Vec<OneShotVoice>,
     codriver_queue: VecDeque<QueuedSpeechClip>,
     active_codriver: Option<OneShotVoice>,
@@ -875,6 +912,13 @@ impl MixerState {
             wall_refl_write: 0,
             wall_refl_lp_l: 0.0,
             wall_refl_lp_r: 0.0,
+            wall_refl_tap_l_cur: 1,
+            wall_refl_tap_l_prev: 1,
+            wall_refl_xfade_l: 1.0,
+            wall_refl_tap_r_cur: 1,
+            wall_refl_tap_r_prev: 1,
+            wall_refl_xfade_r: 1.0,
+            wall_refl_taps_init: false,
             one_shots: Vec::with_capacity(MAX_ONE_SHOTS),
             codriver_queue: VecDeque::with_capacity(MAX_CODRIVER_QUEUE),
             active_codriver: None,
@@ -922,6 +966,9 @@ impl MixerState {
             self.wall_refl_buf.resize(needed_refl, 0.0);
             self.wall_refl_buf.fill(0.0);
             self.wall_refl_write = 0;
+            self.wall_refl_taps_init = false;
+            self.wall_refl_xfade_l = 1.0;
+            self.wall_refl_xfade_r = 1.0;
         }
     }
 
@@ -1367,6 +1414,9 @@ impl MixerState {
         self.wall_refl_write = 0;
         self.wall_refl_lp_l = 0.0;
         self.wall_refl_lp_r = 0.0;
+        self.wall_refl_taps_init = false;
+        self.wall_refl_xfade_l = 1.0;
+        self.wall_refl_xfade_r = 1.0;
         self.smooth_rpm = sanitize_f32(self.params.engine_rpm, 1100.0).clamp(0.0, 20_000.0);
         self.smooth_throttle = 0.0;
         self.smooth_doppler = 1.0;
@@ -1402,6 +1452,9 @@ impl MixerState {
         if self.wall_refl_buf.len() < refl_needed {
             self.wall_refl_buf.resize(refl_needed, 0.0);
             self.wall_refl_write = 0;
+            self.wall_refl_taps_init = false;
+            self.wall_refl_xfade_l = 1.0;
+            self.wall_refl_xfade_r = 1.0;
         }
 
         // Sanitize all telemetry inputs up front so non-finite inputs can never enter recursive state.
@@ -1415,7 +1468,7 @@ impl MixerState {
         // with listener distance `(1 - min(dist, 100)*0.01) * 7000 Hz`, clamped >= 500 Hz.
         let refl_lp_hz = if p.interior_view {
             500.0
-        } else if (p.refl_dist_l_m - 5.78).abs() < 1e-3 && (p.refl_dist_r_m - 7.82).abs() < 1e-3 {
+        } else if !p.has_dls_refl_distances {
             2800.0
         } else {
             ((1.0 - (p.camera_distance_m / 100.0).clamp(0.0, 1.0)) * 7000.0).clamp(500.0, 7000.0)
@@ -1427,7 +1480,9 @@ impl MixerState {
         self.interior_lp_r.prepare(sr, 1000.0);
 
         let amp = self.amp_sounds;
-        let fmod_owns_wind = self.engine.has_fmod_wind() && !p.tv_cam_active;
+        // FMOD `event:/wind` only renders in cockpit (`int_mix > 1e-4`), so exterior Chase/Bonnet/
+        // Bumper views keep stock `Audio/Ambient/wind.wav` active even when an FMOD bank owns wind.
+        let fmod_owns_wind = self.engine.has_fmod_wind() && p.interior_view && !p.tv_cam_active;
         let target_water =
             ((p.water_depth * 0.90).max(p.road_wetness * 0.55) * (p.speed_mps / 14.0).clamp(0.0, 1.0))
                 .clamp(0.0, 0.85);
@@ -1462,8 +1517,16 @@ impl MixerState {
         } else {
             0.0
         };
-        let target_refl_l = p.wall_reflection_l * 0.34 * amp.environmental_reflections;
-        let target_refl_r = p.wall_reflection_r * 0.34 * amp.environmental_reflections;
+        let target_refl_l = if p.vehicle_paused {
+            0.0
+        } else {
+            p.wall_reflection_l * 0.34 * amp.environmental_reflections
+        };
+        let target_refl_r = if p.vehicle_paused {
+            0.0
+        } else {
+            p.wall_reflection_r * 0.34 * amp.environmental_reflections
+        };
         let target_doppler = p.doppler_ratio;
         let target_pan = p.source_pan;
         let target_vehicle_gate = if p.vehicle_paused { 0.0 } else { 1.0 };
@@ -1482,13 +1545,29 @@ impl MixerState {
         }
         let refl_len = self.wall_refl_buf.len();
         // Retail `RBR!0x004acba4`: delay = (dist_m / 340.0) * sr; cockpit pins left reflection to 1.6 m.
-        let eff_dist_l = if p.interior_view && (p.refl_dist_l_m - 5.78).abs() > 1e-3 {
+        let eff_dist_l = if p.interior_view && p.has_dls_refl_distances {
             1.6
         } else {
             p.refl_dist_l_m
         };
         let tap_l = (((eff_dist_l / 340.0) * sr).round() as usize).clamp(1, refl_len - 1);
         let tap_r = (((p.refl_dist_r_m / 340.0) * sr).round() as usize).clamp(1, refl_len - 1);
+        if !self.wall_refl_taps_init {
+            self.wall_refl_tap_l_cur = tap_l;
+            self.wall_refl_tap_l_prev = tap_l;
+            self.wall_refl_xfade_l = 1.0;
+            self.wall_refl_tap_r_cur = tap_r;
+            self.wall_refl_tap_r_prev = tap_r;
+            self.wall_refl_xfade_r = 1.0;
+            self.wall_refl_taps_init = true;
+        } else {
+            self.wall_refl_tap_l_cur = self.wall_refl_tap_l_cur.clamp(1, refl_len - 1);
+            self.wall_refl_tap_l_prev = self.wall_refl_tap_l_prev.clamp(1, refl_len - 1);
+            self.wall_refl_tap_r_cur = self.wall_refl_tap_r_cur.clamp(1, refl_len - 1);
+            self.wall_refl_tap_r_prev = self.wall_refl_tap_r_prev.clamp(1, refl_len - 1);
+        }
+        // ~10 ms linear dual-tap crossfade (`RBR!0x004accc5..0x004acce2`) eliminating tap-snap clicks.
+        let refl_xfade_step = 1.0 / (0.010 * sr).max(16.0);
 
         // Per-wheel target rolling/skid/rumble gains (0=FL, 1=FR, 2=RL, 3=RR).
         let mut wheel_roll_targets = [[0.0f32; 3]; 4];
@@ -1785,12 +1864,44 @@ impl MixerState {
             }
 
             // 2d. Stereo trackside wall/bank early reflections (`RBR!0x004b1bc0`: "Reflection L"/"R").
-            //     Delay line sized proportionally to `sr` (exact 17 ms L / 23 ms R up to 192 kHz)
-            //     with rate-independent 2.8 kHz low-pass damping.
+            //     Dual-tap crossfade (`RBR!0x004accc5..0x004acce2`) prevents zipper clicks across
+            //     `.dls` spline motion and interior↔exterior switches.
             let refl_src = 0.5 * (stage_l + stage_r) * self.smooth_vehicle_gate;
             self.wall_refl_buf[self.wall_refl_write] = if refl_src.is_finite() { refl_src } else { 0.0 };
-            let raw_l = self.wall_refl_buf[(self.wall_refl_write + refl_len - tap_l) % refl_len];
-            let raw_r = self.wall_refl_buf[(self.wall_refl_write + refl_len - tap_r) % refl_len];
+            if self.wall_refl_xfade_l >= 1.0 && self.wall_refl_tap_l_cur != tap_l {
+                self.wall_refl_tap_l_prev = self.wall_refl_tap_l_cur;
+                self.wall_refl_tap_l_cur = tap_l;
+                self.wall_refl_xfade_l = 0.0;
+            }
+            let raw_l = if self.wall_refl_xfade_l < 1.0 {
+                let a = self.wall_refl_buf
+                    [(self.wall_refl_write + refl_len - self.wall_refl_tap_l_prev) % refl_len];
+                let b = self.wall_refl_buf
+                    [(self.wall_refl_write + refl_len - self.wall_refl_tap_l_cur) % refl_len];
+                let t = self.wall_refl_xfade_l;
+                self.wall_refl_xfade_l = (self.wall_refl_xfade_l + refl_xfade_step).min(1.0);
+                a + (b - a) * t
+            } else {
+                self.wall_refl_buf
+                    [(self.wall_refl_write + refl_len - self.wall_refl_tap_l_cur) % refl_len]
+            };
+            if self.wall_refl_xfade_r >= 1.0 && self.wall_refl_tap_r_cur != tap_r {
+                self.wall_refl_tap_r_prev = self.wall_refl_tap_r_cur;
+                self.wall_refl_tap_r_cur = tap_r;
+                self.wall_refl_xfade_r = 0.0;
+            }
+            let raw_r = if self.wall_refl_xfade_r < 1.0 {
+                let a = self.wall_refl_buf
+                    [(self.wall_refl_write + refl_len - self.wall_refl_tap_r_prev) % refl_len];
+                let b = self.wall_refl_buf
+                    [(self.wall_refl_write + refl_len - self.wall_refl_tap_r_cur) % refl_len];
+                let t = self.wall_refl_xfade_r;
+                self.wall_refl_xfade_r = (self.wall_refl_xfade_r + refl_xfade_step).min(1.0);
+                a + (b - a) * t
+            } else {
+                self.wall_refl_buf
+                    [(self.wall_refl_write + refl_len - self.wall_refl_tap_r_cur) % refl_len]
+            };
             self.wall_refl_write = if self.wall_refl_write + 1 >= refl_len {
                 0
             } else {
@@ -1799,9 +1910,12 @@ impl MixerState {
             self.wall_refl_lp_l = smooth_finite(self.wall_refl_lp_l, raw_l, alpha_refl_lp, 0.0);
             self.wall_refl_lp_r = smooth_finite(self.wall_refl_lp_r, raw_r, alpha_refl_lp, 0.0);
 
-            // Apply smooth vehicle pause gate to continuous vehicle + wall reflections.
-            let mut veh_l = stage_l * self.smooth_vehicle_gate + self.wall_refl_lp_l * self.smooth_refl_l;
-            let mut veh_r = stage_r * self.smooth_vehicle_gate + self.wall_refl_lp_r * self.smooth_refl_r;
+            // Apply smooth vehicle pause gate to BOTH continuous vehicle and buffered wall reflections
+            // so long `.dls` delay lines (up to ~0.56 s) silence cleanly with the pause gate.
+            let mut veh_l =
+                (stage_l + self.wall_refl_lp_l * self.smooth_refl_l) * self.smooth_vehicle_gate;
+            let mut veh_r =
+                (stage_r + self.wall_refl_lp_r * self.smooth_refl_r) * self.smooth_vehicle_gate;
 
             // 3. One-shot SFX separated into Stage bus (paused when `vehicle_paused`) and UI bus (always live),
             //    plus zero-Arc scalar gravel ping and ambient bird voices on the Stage bus.
@@ -1877,6 +1991,8 @@ impl MixerState {
                 veh_l += self.interior_lp_l.process(ext_sfx_l);
                 veh_r += self.interior_lp_r.process(ext_sfx_r);
             } else {
+                self.interior_lp_l.reset();
+                self.interior_lp_r.reset();
                 veh_l += ext_sfx_l;
                 veh_r += ext_sfx_r;
             }

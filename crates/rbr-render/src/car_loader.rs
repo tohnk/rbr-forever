@@ -15,8 +15,10 @@ use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_ca
 use crate::scene::{
     BtbShaderMode, CAR_WEAR_FLAG_GLASS, CAR_WEAR_FLAG_MUD, CAR_WEAR_FLAG_SCRAPE,
     CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarViewScope, CrewRole, DETACHABLE_PANEL_SLOT_BASE,
-    DeformableCarMesh, DrawSurface, GpuVertex, LodClass, RenderLayer, STEERING_WHEEL_SLOT,
-    SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+    DeformableCarMesh, DrawSurface, GpuVertex, INTERIOR_STEERING_WHEEL_SLOT,
+    INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, LodClass, RenderLayer,
+    STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT,
+    WIPER_RIGHT_SLOT,
 };
 use crate::{RenderError, Result};
 
@@ -428,11 +430,17 @@ pub fn load_car_into_scene_with_cache(
             if let Some(w) = wheel_slot {
                 2 + w as u32 + slot_offset
             } else if is_steering_wheel {
-                STEERING_WHEEL_SLOT
+                if is_interior_mesh {
+                    INTERIOR_STEERING_WHEEL_SLOT
+                } else {
+                    STEERING_WHEEL_SLOT
+                }
             } else if let Some(side) = wiper_side {
-                match side {
-                    SgcWiperSide::Left => WIPER_LEFT_SLOT,
-                    SgcWiperSide::Right => WIPER_RIGHT_SLOT,
+                match (side, is_interior_mesh) {
+                    (SgcWiperSide::Left, true) => INTERIOR_WIPER_LEFT_SLOT,
+                    (SgcWiperSide::Left, false) => WIPER_LEFT_SLOT,
+                    (SgcWiperSide::Right, true) => INTERIOR_WIPER_RIGHT_SLOT,
+                    (SgcWiperSide::Right, false) => WIPER_RIGHT_SLOT,
                 }
             } else if let Some(panel) = detachable_panel {
                 DETACHABLE_PANEL_SLOT_BASE + panel.index() as u32
@@ -903,7 +911,7 @@ pub fn load_car_into_scene_with_cache(
                         alpha,
                     ]
                 },
-                shininess: if is_glass {
+                shininess: if is_glass && !is_cutout {
                     104.0
                 } else if ini_shader.contains("chrome")
                     || mat_name_low.contains("chrome")
@@ -912,9 +920,6 @@ pub fn load_car_into_scene_with_cache(
                 {
                     92.0
                 } else if wheel_slot.is_some()
-                    || mesh_low.starts_with("i_")
-                    || mesh_low.contains("interior")
-                    || mesh_low.contains("cockpit")
                     || mesh_low.contains("seat")
                     || mesh_low.contains("tyre")
                     || mesh_low.contains("tire")
@@ -922,8 +927,17 @@ pub fn load_car_into_scene_with_cache(
                     || mat_name_low.contains("dash")
                 {
                     14.0
-                } else if ini_shader.contains("paint")
-                    || mesh_low.starts_with("e_")
+                } else if ini_shader.contains("paint") {
+                    // Retail `HedgeHog3D.dll!0x1007d6ab`: `CShaderCarPaintInternal` (`CarPaintInt`)
+                    // and `CarPaint` on cockpit-visible painted panels (`i_bonnet`, `i_body_ext`,
+                    // `i_mirror_l/r`, `i_door_l/r`) keep glossy clearcoat + env cubemap reflections.
+                    68.0
+                } else if mesh_low.starts_with("i_")
+                    || mesh_low.contains("interior")
+                    || mesh_low.contains("cockpit")
+                {
+                    14.0
+                } else if mesh_low.starts_with("e_")
                     || mesh_low.contains("body")
                     || mesh_low.contains("bonnet")
                     || mesh_low.contains("hood")
@@ -1680,10 +1694,10 @@ fn resolve_car_wear_textures(
     asset_cache: &AssetCache,
     cancel: Option<&AtomicBool>,
 ) -> Result<CarWearTextures> {
-    let mut dirt_name: Option<String> = None;
-    let mut tire_dirt_name: Option<String> = None;
-    let mut scrape_name: Option<String> = None;
-    let mut int_scrape_name: Option<String> = None;
+    let mut dirt_cands: Vec<String> = Vec::new();
+    let mut tire_dirt_cands: Vec<String> = Vec::new();
+    let mut scrape_cands: Vec<String> = Vec::new();
+    let mut int_scrape_cands: Vec<String> = Vec::new();
 
     if let Some(sh) = shaders_ini {
         for sec in sh.sections() {
@@ -1696,16 +1710,17 @@ fn resolve_car_wear_textures(
                 .unwrap_or(&sec.name)
                 .to_string();
             match friendly.trim().to_ascii_lowercase().as_str() {
-                "dirt" if dirt_name.is_none() => dirt_name = Some(fname),
-                "tiredirt" if tire_dirt_name.is_none() => tire_dirt_name = Some(fname),
-                "scrape" if scrape_name.is_none() => scrape_name = Some(fname),
-                "internalscrape" if int_scrape_name.is_none() => int_scrape_name = Some(fname),
+                "dirt" => dirt_cands.push(fname),
+                "tiredirt" => tire_dirt_cands.push(fname),
+                "scrape" => scrape_cands.push(fname),
+                "internalscrape" => int_scrape_cands.push(fname),
                 _ => {}
             }
         }
     }
 
-    // Filename suffix fallback (catches `RENAULT_CLIO` missing `FriendlyName = TireDirt`, etc.).
+    // Filename suffix fallbacks (catch missing `FriendlyName` or dead primary INI entries like
+    // `Favorit_shaders.ini` `[Favorit_internal_scrape.dds]` -> `[Favorit_internal_car_scrape.dds]`).
     let find_suffix = |suffix: &str, exclude: Option<&str>| -> Option<String> {
         tex_index
             .by_basename
@@ -1715,44 +1730,46 @@ fn resolve_car_wear_textures(
             })
             .cloned()
     };
-    if dirt_name.is_none() {
-        dirt_name = find_suffix("_external_mud.dds", Some("dynamic"))
-            .or_else(|| find_suffix("_external_mad.dds", Some("dynamic")));
+    if let Some(f) = find_suffix("_external_mud.dds", Some("dynamic"))
+        .or_else(|| find_suffix("_external_mad.dds", Some("dynamic")))
+    {
+        dirt_cands.push(f);
     }
-    if tire_dirt_name.is_none() {
-        tire_dirt_name = find_suffix("_external_dynamic_mud.dds", None);
+    if let Some(f) = find_suffix("_external_dynamic_mud.dds", None) {
+        tire_dirt_cands.push(f);
     }
-    if scrape_name.is_none() {
-        scrape_name = find_suffix("_external_scrape.dds", None);
+    if let Some(f) = find_suffix("_external_scrape.dds", None) {
+        scrape_cands.push(f);
     }
-    if int_scrape_name.is_none() {
-        int_scrape_name = find_suffix("_internal_scrape.dds", None);
+    if let Some(f) = find_suffix("_internal_scrape.dds", None) {
+        int_scrape_cands.push(f);
     }
 
-    let mut load_opt = |name_opt: Option<&str>| -> Result<Option<usize>> {
-        let Some(fname) = name_opt else {
-            return Ok(None);
-        };
-        let key = fname.to_ascii_lowercase();
-        if let Some(&cached) = loaded_cache.get(&key) {
-            return Ok((cached != 0).then_some(cached));
-        }
-        if let Some(asset) = tex_index.load_texture(fname, asset_cache, cancel)? {
-            let idx = scene.push_texture(asset);
-            loaded_cache.insert(key, idx);
-            Ok(Some(idx))
-        } else {
+    let mut load_first = |cands: &[String]| -> Result<Option<usize>> {
+        for fname in cands {
+            let key = fname.to_ascii_lowercase();
+            if let Some(&cached) = loaded_cache.get(&key) {
+                if cached != 0 {
+                    return Ok(Some(cached));
+                }
+                continue;
+            }
+            if let Some(asset) = tex_index.load_texture(fname, asset_cache, cancel)? {
+                let idx = scene.push_texture(asset);
+                loaded_cache.insert(key, idx);
+                return Ok(Some(idx));
+            }
             loaded_cache.insert(key, 0);
-            Ok(None)
         }
+        Ok(None)
     };
 
     Ok(CarWearTextures {
-        dirt: load_opt(dirt_name.as_deref())?,
-        tire_dirt: load_opt(tire_dirt_name.as_deref())?,
-        scrape: load_opt(scrape_name.as_deref())?,
-        internal_scrape: load_opt(int_scrape_name.as_deref())?,
-        ws_broken: load_opt(Some("Textures/WS_Broken.dds"))?,
+        dirt: load_first(&dirt_cands)?,
+        tire_dirt: load_first(&tire_dirt_cands)?,
+        scrape: load_first(&scrape_cands)?,
+        internal_scrape: load_first(&int_scrape_cands)?,
+        ws_broken: load_first(&["Textures/WS_Broken.dds".to_string()])?,
     })
 }
 
@@ -2317,6 +2334,120 @@ mod tests {
                     .iter()
                     .all(|d| d.car_view_scope != CarViewScope::InteriorOnly),
                 "{rel} as_ghost must emit 0 InteriorOnly draws"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_b_r1_r3_cockpit_dedicated_slots_and_painted_i_bonnet_shininess() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let xsara = "Cars/XSARA/XSARA.sgc";
+        if !root.join(xsara).is_file() {
+            return;
+        }
+        let mut scene = SceneData::new();
+        let mut opts = CarLoadOptions::new(xsara);
+        opts.dynamic_car = true;
+        load_car_into_scene(&root, &opts, &mut scene).expect("load XSARA");
+
+        // R-1: Exterior `e_steeringwheel`/`e_wiper_*` use slots 11/20/21 while InteriorOnly
+        // `i_steeringwheel`/`i_wiper_*` use dedicated slots 22/23/24 so Cockpit mode never
+        // overwrites CSM shadow slots.
+        assert!(
+            scene.draws.iter().any(|d| {
+                d.car_view_scope == CarViewScope::ExteriorOnly
+                    && d.transform_slot == STEERING_WHEEL_SLOT
+            }),
+            "XSARA e_steeringwheel must occupy exterior STEERING_WHEEL_SLOT"
+        );
+        assert!(
+            scene.draws.iter().any(|d| {
+                d.car_view_scope == CarViewScope::InteriorOnly
+                    && d.transform_slot == INTERIOR_STEERING_WHEEL_SLOT
+            }),
+            "XSARA i_steeringwheel must occupy dedicated INTERIOR_STEERING_WHEEL_SLOT"
+        );
+        assert!(
+            scene.draws.iter().any(|d| {
+                d.car_view_scope == CarViewScope::InteriorOnly
+                    && d.transform_slot == INTERIOR_WIPER_LEFT_SLOT
+            }),
+            "XSARA i_wiper_l must occupy dedicated INTERIOR_WIPER_LEFT_SLOT"
+        );
+        assert!(
+            scene.draws.iter().all(|d| {
+                !(d.car_view_scope == CarViewScope::InteriorOnly
+                    && matches!(
+                        d.transform_slot,
+                        STEERING_WHEEL_SLOT | WIPER_LEFT_SLOT | WIPER_RIGHT_SLOT
+                    ))
+            }),
+            "InteriorOnly steering/wiper meshes must never share exterior shadow slots 11/20/21"
+        );
+
+        // R-3: Cockpit painted exterior parts (`i_bonnet` with `CarPaintInt`) keep glossy `68.0`
+        // shininess matching `HedgeHog3D.dll!0x1007d6ab` (`CShaderCarPaintInternal`), while matte
+        // cabin interior meshes stay `14.0`.
+        let has_glossy_interior_paint = scene.draws.iter().any(|d| {
+            d.car_view_scope == CarViewScope::InteriorOnly && (d.shininess - 68.0).abs() < 0.5
+        });
+        let has_matte_interior_cabin = scene.draws.iter().any(|d| {
+            d.car_view_scope == CarViewScope::InteriorOnly && (d.shininess - 14.0).abs() < 0.5
+        });
+        assert!(
+            has_glossy_interior_paint,
+            "XSARA cockpit CarPaintInt panels (i_bonnet/i_mirror/i_door) must retain shininess 68.0"
+        );
+        assert!(
+            has_matte_interior_cabin,
+            "XSARA matte cockpit cabin trim must remain shininess 14.0"
+        );
+
+        // R-5: Favorit_shaders.ini lists non-existent `[Favorit_internal_scrape.dds]` before
+        // existing `[Favorit_internal_car_scrape.dds]`; candidate resolution must resolve the second!
+        let favorit = "Cars/Favorit/Favorit.sgc";
+        if root.join(favorit).is_file() {
+            let mut fav_scene = SceneData::new();
+            let mut fopts = CarLoadOptions::new(favorit);
+            fopts.dynamic_car = true;
+            load_car_into_scene(&root, &fopts, &mut fav_scene).expect("load Favorit");
+            assert!(
+                fav_scene.draws.iter().any(|d| {
+                    d.car_view_scope == CarViewScope::InteriorOnly
+                        && (d.car_wear_flags & CAR_WEAR_FLAG_SCRAPE) != 0
+                }),
+                "R-5: Favorit interior scrape texture must resolve Favorit_internal_car_scrape.dds"
+            );
+        }
+
+        // R-6: Non-glass `RenderLayer::Cutout` draws (vents, grilles, wheel spokes, plastic nets)
+        // must NOT receive `CarGlass` shininess (`104.0` -> `env_mip = 0.0` mirror cubemap),
+        // while real `RenderLayer::Transparent` glass draws retain `104.0`.
+        let accent = "Cars/ACCENT/accent.sgc";
+        if root.join(accent).is_file() {
+            let mut acc_scene = SceneData::new();
+            let mut aopts = CarLoadOptions::new(accent);
+            aopts.dynamic_car = true;
+            load_car_into_scene(&root, &aopts, &mut acc_scene).expect("load ACCENT");
+            let cutout_draws: Vec<_> = acc_scene
+                .draws
+                .iter()
+                .filter(|d| d.layer == RenderLayer::Cutout)
+                .collect();
+            assert!(
+                !cutout_draws.is_empty(),
+                "ACCENT must contain at least one RenderLayer::Cutout draw (e.g. e_bumpervents)"
+            );
+            assert!(
+                cutout_draws.iter().all(|d| d.shininess < 100.0),
+                "R-6: non-glass RenderLayer::Cutout draws must not receive CarGlass shininess 104.0"
+            );
+            assert!(
+                acc_scene
+                    .draws
+                    .iter()
+                    .any(|d| d.layer == RenderLayer::Transparent && (d.shininess - 104.0).abs() < 0.5),
+                "R-6: real RenderLayer::Transparent glass draws must retain CarGlass shininess 104.0"
             );
         }
     }

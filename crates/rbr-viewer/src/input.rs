@@ -328,6 +328,51 @@ pub(crate) fn read_bound_axis(
     None
 }
 
+/// Returns `true` when `(device_idx, mapped, raw_code)` is explicitly bound in active driving
+/// `sim_rig.joy_to_key` bindings or enabled `sim_rig.hshifter.gates`, suppressing legacy
+/// hardcoded `EventType::ButtonPressed` gamepad actions so user remaps never double-fire.
+#[must_use]
+pub(crate) fn is_legacy_button_overridden_by_sim_rig(
+    sim_rig: &SimRigConfig,
+    devices: &[LiveHidDevice],
+    device_idx: usize,
+    mapped: Option<MappedButton>,
+    raw_code: Option<u32>,
+) -> bool {
+    let matches_binding = |binding: &ButtonBinding| -> bool {
+        let dev_matches = match resolve_device_index(devices, &binding.device) {
+            Some(idx) => idx == device_idx,
+            None => binding.device.is_none(),
+        };
+        if !dev_matches {
+            return false;
+        }
+        match binding.button {
+            HidButtonId::Mapped(m) => mapped == Some(m),
+            HidButtonId::RawCode(c) => raw_code == Some(c),
+            HidButtonId::AxisThreshold { .. } => false,
+        }
+    };
+    if sim_rig
+        .joy_to_key
+        .iter()
+        .any(|j| j.context.allows(false) && matches_binding(&j.button))
+    {
+        return true;
+    }
+    if sim_rig.hshifter.enabled
+        && sim_rig
+            .hshifter
+            .gates
+            .iter()
+            .flatten()
+            .any(matches_binding)
+    {
+        return true;
+    }
+    false
+}
+
 /// Reads whether a bound digital button / shifter gate / POV hat threshold is pressed across `devices`.
 #[must_use]
 pub(crate) fn read_bound_button(devices: &[LiveHidDevice], binding: &ButtonBinding) -> bool {
@@ -1565,6 +1610,7 @@ impl InputManager {
             self.drain_events();
             self.pad_steer_state = 0.0;
         } else if let Some(gilrs) = self.gilrs.as_mut() {
+            let mut legacy_pressed_events: Vec<(gilrs::GamepadId, Button, u32)> = Vec::new();
             while let Some(ev) = gilrs.next_event() {
                 match ev.event {
                     EventType::Connected => {
@@ -1618,20 +1664,9 @@ impl InputManager {
                             .insert((ev.id, code.into_u32()), (v > 0.5, v));
                     }
                     EventType::ButtonPressed(btn, code) => {
-                        self.raw_buttons
-                            .insert((ev.id, code.into_u32()), (true, 1.0));
-                        let gp = gilrs.gamepad(ev.id);
-                        if routes_pad_actions(gp.name()) {
-                            match btn {
-                                Button::RightTrigger => raw_shift_up = true,
-                                Button::LeftTrigger => raw_shift_down = true,
-                                Button::North => actions.cycle_cam = true,
-                                Button::Select => actions.call_for_help = true,
-                                Button::Start => actions.restart = true,
-                                Button::West => actions.toggle_auto_shift = true,
-                                _ => {}
-                            }
-                        }
+                        let raw_code = code.into_u32();
+                        self.raw_buttons.insert((ev.id, raw_code), (true, 1.0));
+                        legacy_pressed_events.push((ev.id, btn, raw_code));
                     }
                     _ => {}
                 }
@@ -1641,6 +1676,35 @@ impl InputManager {
                 snapshot_connected_gilrs_devices(gilrs, &self.raw_axes, &self.raw_buttons);
             let live_devices: Vec<LiveHidDevice> =
                 live_pairs.iter().map(|(_, d)| d.clone()).collect();
+
+            // Legacy hardcoded gamepad button actions — suppressed per button/device whenever
+            // claimed by an active `sim_rig.joy_to_key` binding or `sim_rig.hshifter` gate.
+            for (ev_id, btn, raw_code) in legacy_pressed_events {
+                let Some(dev_idx) = live_pairs.iter().position(|(id, _)| *id == ev_id) else {
+                    continue;
+                };
+                if !routes_pad_actions(&live_devices[dev_idx].key.name) {
+                    continue;
+                }
+                if is_legacy_button_overridden_by_sim_rig(
+                    &self.sim_rig,
+                    &live_devices,
+                    dev_idx,
+                    map_gilrs_button(btn),
+                    Some(raw_code),
+                ) {
+                    continue;
+                }
+                match btn {
+                    Button::RightTrigger => raw_shift_up = true,
+                    Button::LeftTrigger => raw_shift_down = true,
+                    Button::North => actions.cycle_cam = true,
+                    Button::Select => actions.call_for_help = true,
+                    Button::Start => actions.restart = true,
+                    Button::West => actions.toggle_auto_shift = true,
+                    _ => {}
+                }
+            }
 
             // 1. Multi-USB Joy-to-Key dispatch (driving context).
             if !self.sim_rig.joy_to_key.is_empty() {
@@ -1776,6 +1840,19 @@ impl InputManager {
                     }
                 }
 
+                let primary_dev_idx = live_pairs.iter().position(|(gid, _)| *gid == id);
+                let primary_btn_free = |btn: Button| -> bool {
+                    let Some(dev_idx) = primary_dev_idx else {
+                        return true;
+                    };
+                    !is_legacy_button_overridden_by_sim_rig(
+                        &self.sim_rig,
+                        &live_devices,
+                        dev_idx,
+                        map_gilrs_button(btn),
+                        gp.button_code(btn).map(|c| c.into_u32()),
+                    )
+                };
                 let has_separate_pedals = gp.button_code(Button::RightTrigger2).is_some()
                     || gp.button_code(Button::LeftTrigger2).is_some()
                     || gp.axis_code(Axis::RightZ).is_some()
@@ -1787,7 +1864,8 @@ impl InputManager {
                     lt_btn: gp.button_data(Button::LeftTrigger2).map(|d| d.value()),
                     lt_axis: gp.axis_data(Axis::LeftZ).map(|d| d.value()),
                     combined_axis: gp.axis_data(Axis::LeftStickY).map(|d| d.value()),
-                    handbrake_btn: gp.is_pressed(Button::East) || gp.is_pressed(Button::South),
+                    handbrake_btn: (gp.is_pressed(Button::East) && primary_btn_free(Button::East))
+                        || (gp.is_pressed(Button::South) && primary_btn_free(Button::South)),
                     handbrake_axis: gp.axis_data(Axis::RightStickX).map(|d| d.value()),
                     clutch_axis: gp.axis_data(Axis::RightStickY).map(|d| d.value()),
                 };
@@ -1804,7 +1882,7 @@ impl InputManager {
                     pad_handbrake = hb;
                     pad_used = true;
                 }
-                if gp.is_pressed(Button::RightThumb) {
+                if gp.is_pressed(Button::RightThumb) && primary_btn_free(Button::RightThumb) {
                     pad_ignition = true;
                     pad_used = true;
                 }
@@ -2592,5 +2670,138 @@ mod tests {
         assert_eq!(format_live_axis_bar(1.0, true), "[----|---#]");
         assert_eq!(format_live_axis_bar(0.5, false), "[=====-----]");
         assert_eq!(format_live_axis_bar(f32::NAN, false), "[----------]");
+    }
+
+    #[test]
+    fn audit_b_v2_sim_rig_bindings_suppress_conflicting_legacy_gamepad_buttons() {
+        use rbr_formats::sim_rig::JoyContext;
+        let pad_key = HidDeviceKey::new("Xbox Series Controller", Some((0x045e, 0x0b12)), 0);
+        let wheel_key = HidDeviceKey::new("Logitech G29 Racing Wheel", Some((0x046d, 0xc24f)), 0);
+        let devices = vec![
+            LiveHidDevice {
+                key: pad_key.clone(),
+                axes: HashMap::new(),
+                buttons: HashMap::new(),
+                ff_supported: false,
+            },
+            LiveHidDevice {
+                key: wheel_key.clone(),
+                axes: HashMap::new(),
+                buttons: HashMap::new(),
+                ff_supported: true,
+            },
+        ];
+
+        let mut cfg = SimRigConfig::default();
+        // Bind Start -> Pause (All) and Select -> LongHold CallForHelp (Driving) on Xbox pad.
+        cfg.joy_to_key.push(JoyToKeyBinding {
+            action: JoyAction::Pause,
+            button: ButtonBinding {
+                device: Some(pad_key.clone()),
+                button: HidButtonId::Mapped(MappedButton::Start),
+            },
+            trigger: JoyTriggerType::Instant,
+            context: JoyContext::All,
+        });
+        cfg.joy_to_key.push(JoyToKeyBinding {
+            action: JoyAction::CallForHelp,
+            button: ButtonBinding {
+                device: Some(pad_key.clone()),
+                button: HidButtonId::RawCode(0xDEAD_BEEF),
+            },
+            trigger: JoyTriggerType::LongHold,
+            context: JoyContext::Driving,
+        });
+        // Bind G29 H-shifter gate 1 to North on wheel (device 1).
+        cfg.hshifter.enabled = true;
+        cfg.hshifter.set_gate(
+            1,
+            Some(ButtonBinding {
+                device: Some(wheel_key),
+                button: HidButtonId::Mapped(MappedButton::North),
+            }),
+        );
+
+        // Start & Select on Xbox pad MUST be suppressed from legacy hardcoded Restart/CFH!
+        assert!(is_legacy_button_overridden_by_sim_rig(
+            &cfg,
+            &devices,
+            0,
+            Some(MappedButton::Start),
+            Some(0x01)
+        ));
+        assert!(is_legacy_button_overridden_by_sim_rig(
+            &cfg,
+            &devices,
+            0,
+            Some(MappedButton::Select),
+            Some(0xDEAD_BEEF)
+        ));
+        // Unbound West on Xbox pad MUST still allow legacy toggle_auto_shift.
+        assert!(!is_legacy_button_overridden_by_sim_rig(
+            &cfg,
+            &devices,
+            0,
+            Some(MappedButton::West),
+            Some(0x02)
+        ));
+        // North on G29 (bound to H-shifter gate 1) MUST suppress legacy cycle_cam on G29,
+        // while North on Xbox pad (device 0) remains unsuppressed!
+        assert!(is_legacy_button_overridden_by_sim_rig(
+            &cfg,
+            &devices,
+            1,
+            Some(MappedButton::North),
+            Some(0x03)
+        ));
+        assert!(!is_legacy_button_overridden_by_sim_rig(
+            &cfg,
+            &devices,
+            0,
+            Some(MappedButton::North),
+            Some(0x03)
+        ));
+
+        // V-14: Polled legacy handbrake (South/East) & ignition (RightThumb) suppress when bound,
+        // and `raw_code: None` never falsely matches `RawCode(0)`.
+        cfg.joy_to_key.push(JoyToKeyBinding {
+            action: JoyAction::Wipers,
+            button: ButtonBinding {
+                device: Some(pad_key.clone()),
+                button: HidButtonId::Mapped(MappedButton::South),
+            },
+            trigger: JoyTriggerType::Instant,
+            context: JoyContext::Driving,
+        });
+        cfg.joy_to_key.push(JoyToKeyBinding {
+            action: JoyAction::Headlights,
+            button: ButtonBinding {
+                device: Some(pad_key.clone()),
+                button: HidButtonId::RawCode(0),
+            },
+            trigger: JoyTriggerType::Instant,
+            context: JoyContext::Driving,
+        });
+        assert!(is_legacy_button_overridden_by_sim_rig(
+            &cfg,
+            &devices,
+            0,
+            Some(MappedButton::South),
+            None
+        ));
+        assert!(!is_legacy_button_overridden_by_sim_rig(
+            &cfg,
+            &devices,
+            0,
+            Some(MappedButton::RightThumb),
+            None
+        ));
+        assert!(is_legacy_button_overridden_by_sim_rig(
+            &cfg,
+            &devices,
+            0,
+            Some(MappedButton::RightThumb),
+            Some(0)
+        ));
     }
 }
