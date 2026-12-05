@@ -1474,9 +1474,13 @@ fn build_driving_rig_prepared(
             .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
         (Arc::new(vfs), Arc::new(surfaces))
     };
-    let mut stage_collision =
-        StageCollision::load_stage(&stage_base, &cli.condition, "new", surfaces.as_ref().clone())
-            .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
+    let mut stage_collision = StageCollision::load_stage(
+        &stage_base,
+        &cli.condition,
+        cli.wear.as_folder(),
+        surfaces.as_ref().clone(),
+    )
+    .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
     if is_cancelled() {
         return Err(AsyncLoadError::Cancelled);
     }
@@ -2023,8 +2027,12 @@ fn resimulate_rpl_to_recording_with_vfs(
     };
     let stage_base = resolve_stage_base(&cli.game_root, &stage_spec);
     let rpl_condition = resolve_rpl_condition(cli, rpl);
-    let mut stage_collision =
-        StageCollision::load_stage(&stage_base, rpl_condition, "new", surfaces.as_ref().clone())?;
+    let mut stage_collision = StageCollision::load_stage(
+        &stage_base,
+        rpl_condition,
+        cli.wear.as_folder(),
+        surfaces.as_ref().clone(),
+    )?;
     stage_collision.set_wet_weather_active(resolve_rpl_wet_water(cli, rpl));
     let dominant = stage_collision.dominant_surface();
     let (pack_name, pack_source) =
@@ -2376,8 +2384,13 @@ fn build_replay_scene_from_recording_prepared(
         .unwrap_or_else(|| {
             SurfaceDatabase::load_from_game_root(&cli.game_root).unwrap_or_default()
         });
-    let stage_collision =
-        StageCollision::load_stage(&stage_base, stage_condition, "new", surface_db.clone()).ok();
+    let stage_collision = StageCollision::load_stage(
+        &stage_base,
+        stage_condition,
+        cli.wear.as_folder(),
+        surface_db.clone(),
+    )
+    .ok();
     let dominant_surface = stage_collision
         .as_ref()
         .map_or(StageSurface::Tarmac, StageCollision::dominant_surface);

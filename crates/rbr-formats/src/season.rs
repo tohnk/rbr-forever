@@ -460,10 +460,22 @@ pub struct RepairPartNode {
 }
 
 impl RepairPartNode {
-    /// Base repair duration in seconds (`unmount_time_s + mount_time_s`).
+    /// Base repair duration in seconds (`unmount_time_s + mount_time_s`), sanitized to a finite
+    /// non-negative value.
     #[must_use]
     pub fn base_repair_time_s(&self) -> f32 {
-        (self.unmount_time_s + self.mount_time_s).max(0.0)
+        let u = if self.unmount_time_s.is_finite() {
+            self.unmount_time_s.max(0.0)
+        } else {
+            0.0
+        };
+        let m = if self.mount_time_s.is_finite() {
+            self.mount_time_s.max(0.0)
+        } else {
+            0.0
+        };
+        let sum = u + m;
+        if sum.is_finite() { sum } else { f32::MAX }
     }
 
     /// Recursive base repair duration in seconds across this node and its entire descendant subtree
@@ -473,7 +485,8 @@ impl RepairPartNode {
         let mut total = self.base_repair_time_s();
         let mut stack: Vec<&RepairPartNode> = self.children.iter().collect();
         while let Some(node) = stack.pop() {
-            total += node.base_repair_time_s();
+            let next = total + node.base_repair_time_s();
+            total = if next.is_finite() { next } else { f32::MAX };
             stack.extend(node.children.iter());
         }
         total
@@ -488,6 +501,9 @@ impl RepairPartNode {
     /// Provenance: rbr_sse_non4gb:0x005b0dc0, ngp_dll:0x100f3f44
     #[must_use]
     pub fn scaled_repair_time_s(&self, damage_01: f32, skill_tier: usize, mechanic_count: usize) -> f32 {
+        if !damage_01.is_finite() {
+            return 0.0;
+        }
         let d = damage_01.clamp(0.0, 1.0);
         if d <= 0.001 {
             return 0.0;
@@ -497,7 +513,8 @@ impl RepairPartNode {
             .saturating_sub(1)
             .min(REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
         let crew_mul = REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
-        self.base_repair_time_s() * skill_mul * crew_mul
+        let scaled = self.base_repair_time_s() * skill_mul * crew_mul;
+        if scaled.is_finite() { scaled } else { f32::MAX }
     }
 
     /// Computes hierarchical subtree scaled repair time in seconds (`RBR!0x005b0a50` + `0x005b0dc0`):
@@ -509,6 +526,9 @@ impl RepairPartNode {
         skill_tier: usize,
         mechanic_count: usize,
     ) -> f32 {
+        if !damage_01.is_finite() {
+            return 0.0;
+        }
         let d = damage_01.clamp(0.0, 1.0);
         if d <= 0.001 {
             return 0.0;
@@ -518,7 +538,8 @@ impl RepairPartNode {
             .saturating_sub(1)
             .min(REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
         let crew_mul = REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
-        self.subtree_base_repair_time_s() * skill_mul * crew_mul
+        let scaled = self.subtree_base_repair_time_s() * skill_mul * crew_mul;
+        if scaled.is_finite() { scaled } else { f32::MAX }
     }
 
     /// Flattens this node and all descendants iteratively into `out` in pre-order.

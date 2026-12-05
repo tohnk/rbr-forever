@@ -1580,3 +1580,164 @@ fn rt_zero_alloc_gear_grinding_audio_audibility_decay_pause_and_reset() {
         mixer.reclaim_retired();
     }
 }
+
+#[test]
+fn rt_discrete_multi_hop_return_reopen_and_gen_reclaim_zero_allocs() {
+    use rbr_audio::fmod_synth::{FmodDiscreteRuntime, FmodEvalParams, FmodPcmLoop};
+    use rbr_formats::fmod_studio::{
+        FmodBoundCurve, FmodBusEffect, FmodBusNode, FmodBusOp, FmodCurve, FmodCurvePoint,
+        FmodDspEffectKind, FmodEventGraph, FmodLayerInstrument, FmodSampleRef, FmodSendRoute,
+    };
+    use std::collections::HashMap;
+
+    const SR: f32 = 48_000.0;
+    const T_WET: FmodGuid = FmodGuid([0x91; 16]);
+    const R1: FmodGuid = FmodGuid([0x92; 16]);
+    const R2: FmodGuid = FmodGuid([0x93; 16]);
+
+    let curve = |param: &str, pts: &[(f32, f32)]| FmodBoundCurve {
+        param_name: param.to_string(),
+        curve: FmodCurve {
+            points: pts
+                .iter()
+                .map(|&(x, y)| FmodCurvePoint {
+                    x,
+                    y,
+                    shape: 0.0,
+                    point_type: 0,
+                })
+                .collect(),
+        },
+        map: None,
+    };
+    let echo = |delay_ms: f32| {
+        FmodBusOp::Dsp(FmodBusEffect {
+            guid: FmodGuid([0x99; 16]),
+            dsp_type: 6,
+            bypassed: false,
+            kind: FmodDspEffectKind::Echo {
+                delay_ms,
+                feedback_pct: 0.0,
+                dry_db: -80.0,
+                wet_db: 0.0,
+            },
+            param_curves: Vec::new(),
+        })
+    };
+    let graph = FmodEventGraph {
+        guid: FmodGuid([0x09; 16]),
+        path: "event:/rt_def_audio_multi_hop".to_string(),
+        instruments: vec![FmodLayerInstrument {
+            samples: vec![FmodSampleRef {
+                snd_index: 0,
+                sample_index: 0,
+                sample_name: "imp".to_string(),
+                weight: 100.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            }],
+            is_playlist: false,
+            range_gates: vec![],
+            looping: false,
+            loop_count: 0,
+            base_volume_db: 0.0,
+            base_pitch_semitones: 0.0,
+            autopitch_param: None,
+            autopitch_root: 0.0,
+            fade_curves: vec![],
+            volume_db_curves: vec![],
+            gain_paths: vec![],
+            output_bus: T_WET,
+            has_authored_routing: true,
+            pitch_semitone_curves: vec![],
+            probability_pct: 100.0,
+        }],
+        track_buses: vec![FmodBusNode {
+            guid: T_WET,
+            pre_ops: vec![
+                echo(20.0),
+                FmodBusOp::Send(FmodSendRoute {
+                    target_bus: R1,
+                    level_db: 0.0,
+                    volume_db_curves: vec![curve("state", &[(0.0, 0.0), (1.0, -80.0)])],
+                }),
+            ],
+            pre_effects: vec![],
+            pre_sends: vec![],
+            volume_db: 0.0,
+            volume_db_curves: vec![],
+            post_ops: vec![],
+            post_effects: vec![],
+            post_sends: vec![],
+        }],
+        return_buses: vec![
+            FmodBusNode {
+                guid: R1,
+                pre_ops: vec![FmodBusOp::Send(FmodSendRoute {
+                    target_bus: R2,
+                    level_db: 0.0,
+                    volume_db_curves: vec![curve("distance", &[(0.0, 0.0), (100.0, -80.0)])],
+                })],
+                pre_effects: vec![],
+                pre_sends: vec![],
+                volume_db: -80.0,
+                volume_db_curves: vec![],
+                post_ops: vec![],
+                post_effects: vec![],
+                post_sends: vec![],
+            },
+            FmodBusNode {
+                guid: R2,
+                pre_ops: vec![echo(40.0)],
+                pre_effects: vec![],
+                pre_sends: vec![],
+                volume_db: 0.0,
+                volume_db_curves: vec![curve("state", &[(0.0, 0.0), (1.0, -80.0)])],
+                post_ops: vec![],
+                post_effects: vec![],
+                post_sends: vec![],
+            },
+        ],
+        bus_effects: vec![],
+        master_pre_effects: vec![],
+        master_post_effects: vec![],
+        fluctuation_length_s: 0.0,
+    };
+    let mut pool = HashMap::new();
+    pool.insert(
+        (0, 0),
+        Arc::new(FmodPcmLoop {
+            samples: vec![0.5; 32],
+            sample_rate: SR,
+            stereo: None,
+            loop_start: 0.0,
+            loop_end: 32.0,
+            fade_len: 0.0,
+            has_explicit_loop_points: false,
+        }),
+    );
+    let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
+    let counts = measure_allocs(|| {
+        // Trigger 20 rapid overlapping wet generations (> MAX_DISCRETE_GEN_TAILS = 16) while
+        // toggling live distance reopen and fixed state mute across RT updates.
+        for g in 0..20u32 {
+            let p = FmodEvalParams {
+                state: if g % 3 == 0 { 1.0 } else { 0.0 },
+                distance_m: if g % 2 == 0 { 100.0 } else { 0.0 },
+                ..Default::default()
+            };
+            let _ = rt.trigger(&p, 0.0, 1.0);
+            for _ in 0..64 {
+                let _ = rt.next_stereo_sample(SR, 1.0);
+            }
+            rt.update_listener_bus_gains(&FmodEvalParams {
+                distance_m: 0.0,
+                ..p
+            });
+        }
+        for _ in 0..4096 {
+            let _ = rt.next_stereo_sample(SR, 1.0);
+        }
+    });
+    assert_zero_rt_allocs("DEF-AUDIO multi-hop return reopen + >16 gen tails", counts);
+}

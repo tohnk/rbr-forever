@@ -9344,3 +9344,557 @@ fn heldout_rerbr_round2_audio_ra2_1_to_ra2_3() {
         );
     }
 }
+
+#[test]
+fn def_audio_return_delay_reopen_trigger_fixed_mute_and_gen_reclaim_taps() {
+    use rbr_audio::fmod_synth::{FmodDiscreteRuntime, FmodEvalParams, FmodPcmLoop};
+    use rbr_formats::fmod_studio::{
+        FmodBoundCurve, FmodBusEffect, FmodBusNode, FmodBusOp, FmodConvolutionIr, FmodCurve,
+        FmodCurvePoint, FmodDspEffectKind, FmodEventGraph, FmodGuid, FmodLayerInstrument,
+        FmodSampleRef, FmodSendRoute,
+    };
+
+    const SR: f32 = 48_000.0;
+    const T_DRY: FmodGuid = FmodGuid([0xA1; 16]);
+    const T_WET: FmodGuid = FmodGuid([0xA2; 16]);
+    const R1: FmodGuid = FmodGuid([0xB1; 16]);
+    const R2: FmodGuid = FmodGuid([0xB2; 16]);
+
+    let curve = |param: &str, pts: &[(f32, f32)]| FmodBoundCurve {
+        param_name: param.to_string(),
+        curve: FmodCurve {
+            points: pts
+                .iter()
+                .map(|&(x, y)| FmodCurvePoint {
+                    x,
+                    y,
+                    shape: 0.0,
+                    point_type: 0,
+                })
+                .collect(),
+        },
+        map: None,
+    };
+    let echo_wet_only = |delay_ms: f32| {
+        FmodBusOp::Dsp(FmodBusEffect {
+            guid: FmodGuid([0x66; 16]),
+            dsp_type: 6,
+            bypassed: false,
+            kind: FmodDspEffectKind::Echo {
+                delay_ms,
+                feedback_pct: 0.0,
+                dry_db: -80.0,
+                wet_db: 0.0,
+            },
+            param_curves: Vec::new(),
+        })
+    };
+    let conv_ir_effect = |delay_samples: usize| {
+        let mut ir = vec![0i16; delay_samples + 16];
+        ir[delay_samples] = i16::MAX;
+        FmodBusEffect {
+            guid: FmodGuid([0x77; 16]),
+            dsp_type: 19,
+            bypassed: false,
+            kind: FmodDspEffectKind::ConvolutionReverb {
+                ir_bytes_len: 2 + ir.len() * 2,
+                ir: Some(Arc::new(FmodConvolutionIr {
+                    channels: 1,
+                    pcm_i16: ir,
+                })),
+                wet_db: 0.0,
+                dry_db: -80.0,
+                linked: true,
+                wet_db_curves: Vec::new(),
+            },
+            param_curves: Vec::new(),
+        }
+    };
+    let voice = |state: f32, sample_index: usize, bus: FmodGuid, vols: Vec<FmodBoundCurve>| {
+        FmodLayerInstrument {
+            samples: vec![FmodSampleRef {
+                snd_index: 0,
+                sample_index,
+                sample_name: format!("s{sample_index}"),
+                weight: 100.0,
+                volume_db: 0.0,
+                pitch_semitones: 0.0,
+            }],
+            is_playlist: false,
+            range_gates: vec![("state".to_string(), state, state)],
+            looping: false,
+            loop_count: 0,
+            base_volume_db: 0.0,
+            base_pitch_semitones: 0.0,
+            autopitch_param: None,
+            autopitch_root: 0.0,
+            fade_curves: Vec::new(),
+            volume_db_curves: vols,
+            gain_paths: Vec::new(),
+            output_bus: bus,
+            has_authored_routing: true,
+            pitch_semitone_curves: Vec::new(),
+            probability_pct: 100.0,
+        }
+    };
+    let mono_loop = |samples: Vec<f32>| {
+        let len = samples.len() as f64;
+        Arc::new(FmodPcmLoop {
+            samples,
+            sample_rate: SR,
+            stereo: None,
+            loop_start: 0.0,
+            loop_end: len,
+            fade_len: 0.0,
+            has_explicit_loop_points: false,
+        })
+    };
+    let mut pool: HashMap<(usize, usize), Arc<FmodPcmLoop>> = HashMap::new();
+    // Sample 0: long DC survivor (0.1 for 10,000 samples).
+    pool.insert((0, 0), mono_loop(vec![0.1; 10_000]));
+    // Sample 1: single-sample 0.5 impulse (for exact delay tap verification).
+    let mut imp = vec![0.0f32; 64];
+    imp[0] = 0.5;
+    pool.insert((0, 1), mono_loop(imp));
+    // Sample 2: short 64-sample dry interrupt (0.2).
+    pool.insert((0, 2), mono_loop(vec![0.2; 64]));
+    // Sample 3: long 0.5 DC survivor for trigger-fixed-mute reclamation test.
+    pool.insert((0, 3), mono_loop(vec![0.5; 40_000]));
+    let params = |state: f32, distance_m: f32| FmodEvalParams {
+        state,
+        distance_m,
+        ..Default::default()
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. DEF-AUDIO-RETURN-DELAY-REOPEN:
+    //    (a) 2-hop return send reopen: T_WET[Echo 50ms -> Send(R1)] -> R1[Send(R2, distance)] -> R2[Echo 100ms, fader(state)]
+    //    (b) Return fader reopen into post_ops & master_post ConvolutionReverb
+    //    (c) Silent virtual trigger Gen 3 at 62.5 ms cannot stomp reopened R2's fader before frame 7200
+    // -------------------------------------------------------------------------
+    {
+        let graph = FmodEventGraph {
+            guid: FmodGuid([0x01; 16]),
+            path: "event:/def_return_delay_reopen".to_string(),
+            instruments: vec![
+                voice(0.0, 0, T_DRY, vec![]),
+                voice(1.0, 1, T_WET, vec![]),
+                // Virtual-admissible silent voice at state=2.0 when distance=0 (only audible far away).
+                voice(
+                    2.0,
+                    2,
+                    T_DRY,
+                    vec![curve("distance", &[(0.0, -80.0), (50.0, 0.0)])],
+                ),
+            ],
+            track_buses: vec![
+                FmodBusNode {
+                    guid: T_DRY,
+                    pre_ops: vec![],
+                    pre_effects: vec![],
+                    pre_sends: vec![],
+                    volume_db: 0.0,
+                    volume_db_curves: vec![],
+                    post_ops: vec![],
+                    post_effects: vec![],
+                    post_sends: vec![],
+                },
+                FmodBusNode {
+                    guid: T_WET,
+                    pre_ops: vec![
+                        echo_wet_only(50.0), // 2400 samples
+                        FmodBusOp::Send(FmodSendRoute {
+                            target_bus: R1,
+                            level_db: 0.0,
+                            volume_db_curves: vec![],
+                        }),
+                    ],
+                    pre_effects: vec![],
+                    pre_sends: vec![],
+                    volume_db: -80.0,
+                    volume_db_curves: vec![],
+                    post_ops: vec![],
+                    post_effects: vec![],
+                    post_sends: vec![],
+                },
+            ],
+            return_buses: vec![
+                FmodBusNode {
+                    guid: R1,
+                    pre_ops: vec![FmodBusOp::Send(FmodSendRoute {
+                        target_bus: R2,
+                        level_db: 0.0,
+                        volume_db_curves: vec![curve("distance", &[(0.0, 0.0), (100.0, -80.0)])],
+                    })],
+                    pre_effects: vec![],
+                    pre_sends: vec![],
+                    volume_db: -80.0,
+                    volume_db_curves: vec![],
+                    post_ops: vec![],
+                    post_effects: vec![],
+                    post_sends: vec![],
+                },
+                FmodBusNode {
+                    guid: R2,
+                    pre_ops: vec![echo_wet_only(100.0)], // 4800 samples
+                    pre_effects: vec![],
+                    pre_sends: vec![],
+                    volume_db: 0.0,
+                    volume_db_curves: vec![curve(
+                        "state",
+                        &[(0.0, -80.0), (1.0, 0.0), (2.0, -80.0)],
+                    )],
+                    post_ops: vec![],
+                    post_effects: vec![],
+                    post_sends: vec![],
+                },
+            ],
+            bus_effects: vec![],
+            master_pre_effects: vec![],
+            master_post_effects: vec![],
+            fluctuation_length_s: 0.0,
+        };
+        let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
+        assert!(rt.trigger(&params(0.0, 100.0), 0.0, 1.0)); // Gen 1 survivor (mutes R2)
+        assert!(rt.trigger(&params(1.0, 100.0), 0.0, 1.0)); // Gen 2 impulse (R1->R2 muted by distance)
+        let mut tap_7200 = 0.0f32;
+        for f in 0..7400 {
+            if f == 1200 {
+                // Listener approaches at 25 ms -> reopens R1->R2 send before 50 ms tap arrives!
+                rt.update_listener_bus_gains(&params(1.0, 0.0));
+            }
+            if f == 2401 {
+                rt.update_listener_bus_gains(&params(1.0, 0.0));
+            }
+            if f == 3000 {
+                // Silent virtual Gen 3 (state=2 mutes R2!) admitted while distance=0 must NOT stomp reopened R2 tail!
+                let _ = rt.trigger(&params(2.0, 0.0), 0.0, 1.0);
+                rt.update_listener_bus_gains(&params(1.0, 0.0));
+            }
+            let (l, _) = rt.next_stereo_sample(SR, 1.0);
+            if f == 7200 {
+                tap_7200 = l;
+            }
+        }
+        assert!(
+            (tap_7200 - 0.6).abs() < 1e-3,
+            "DEF-AUDIO-RETURN-DELAY-REOPEN (2-hop send): expected 0.6000 at frame 7200, got {tap_7200:.5}"
+        );
+
+        // Return fader reopen into master_post UPOLS ConvolutionReverb:
+        let graph_fader = FmodEventGraph {
+            guid: FmodGuid([0x02; 16]),
+            path: "event:/def_return_fader_conv_reopen".to_string(),
+            instruments: vec![voice(0.0, 0, T_DRY, vec![]), voice(1.0, 1, T_WET, vec![])],
+            track_buses: vec![
+                FmodBusNode {
+                    guid: T_DRY,
+                    pre_ops: vec![],
+                    pre_effects: vec![],
+                    pre_sends: vec![],
+                    volume_db: -80.0,
+                    volume_db_curves: vec![curve("state", &[(0.0, 0.0), (1.0, -80.0)])],
+                    post_ops: vec![],
+                    post_effects: vec![],
+                    post_sends: vec![],
+                },
+                FmodBusNode {
+                    guid: T_WET,
+                    pre_ops: vec![
+                        echo_wet_only(50.0), // 2400 samples
+                        FmodBusOp::Send(FmodSendRoute {
+                            target_bus: R1,
+                            level_db: 0.0,
+                            volume_db_curves: vec![],
+                        }),
+                    ],
+                    pre_effects: vec![],
+                    pre_sends: vec![],
+                    volume_db: -80.0,
+                    volume_db_curves: vec![],
+                    post_ops: vec![],
+                    post_effects: vec![],
+                    post_sends: vec![],
+                },
+            ],
+            return_buses: vec![FmodBusNode {
+                guid: R1,
+                pre_ops: vec![],
+                pre_effects: vec![],
+                pre_sends: vec![],
+                volume_db: 0.0,
+                volume_db_curves: vec![
+                    curve("distance", &[(0.0, 0.0), (100.0, -80.0)]),
+                    curve("state", &[(0.0, -80.0), (1.0, 0.0)]),
+                ],
+                post_ops: vec![echo_wet_only(100.0)],
+                post_effects: vec![],
+                post_sends: vec![],
+            }],
+            bus_effects: vec![],
+            master_pre_effects: vec![],
+            master_post_effects: vec![conv_ir_effect(480)],
+            fluctuation_length_s: 0.0,
+        };
+        let mut rt_f = FmodDiscreteRuntime::from_graph(&graph_fader, &pool, SR).unwrap();
+        assert!(rt_f.trigger(&params(0.0, 100.0), 0.0, 1.0));
+        assert!(rt_f.trigger(&params(1.0, 100.0), 0.0, 1.0));
+        let mut peak_conv = 0.0f32;
+        for f in 0..8600 {
+            if f == 1200 || f == 2401 || f == 5000 {
+                rt_f.update_listener_bus_gains(&params(1.0, 0.0));
+            }
+            let (l, _) = rt_f.next_stereo_sample(SR, 1.0);
+            if (7500..8500).contains(&f) {
+                peak_conv = peak_conv.max(l.abs());
+            }
+        }
+        assert!(
+            peak_conv > 0.25,
+            "DEF-AUDIO-RETURN-DELAY-REOPEN (return fader + master conv): expected >0.25 tail, got {peak_conv:.5}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. DEF-AUDIO-TRIGGER-FIXED-MUTE:
+    //    (a) Fixed-only muted send (state => -80 dB) behind Echo(10 ms)
+    //    (b) Mixed fixed+live curves (state => -60 dB + distance max -20 dB)
+    //    (c) Fixed-muted fader ahead of post_ops Echo(500 ms)
+    // -------------------------------------------------------------------------
+    for case in 0..3 {
+        let (send_curves, fader_curves, post_ops) = match case {
+            0 => (
+                vec![curve("state", &[(0.0, 0.0), (1.0, -80.0)])],
+                vec![],
+                vec![],
+            ),
+            1 => (
+                vec![
+                    curve("distance", &[(0.0, -20.0), (100.0, -80.0)]),
+                    curve("state", &[(0.0, 0.0), (1.0, -60.0)]),
+                ],
+                vec![],
+                vec![],
+            ),
+            _ => (
+                vec![],
+                vec![curve("state", &[(0.0, 0.0), (1.0, -80.0)])],
+                vec![echo_wet_only(500.0)],
+            ),
+        };
+        let mut t_wet_pre = vec![echo_wet_only(10.0)]; // 480 samples
+        let mut returns = Vec::new();
+        if case < 2 {
+            t_wet_pre.push(FmodBusOp::Send(FmodSendRoute {
+                target_bus: R1,
+                level_db: 0.0,
+                volume_db_curves: send_curves,
+            }));
+            returns.push(FmodBusNode {
+                guid: R1,
+                pre_ops: vec![echo_wet_only(500.0)], // 24,000 samples
+                pre_effects: vec![],
+                pre_sends: vec![],
+                volume_db: 0.0,
+                volume_db_curves: vec![],
+                post_ops: vec![],
+                post_effects: vec![],
+                post_sends: vec![],
+            });
+        }
+        let graph = FmodEventGraph {
+            guid: FmodGuid([0x03; 16]),
+            path: format!("event:/def_fixed_mute_{case}"),
+            instruments: vec![voice(0.0, 3, T_DRY, vec![]), voice(1.0, 1, T_WET, vec![])],
+            track_buses: vec![
+                FmodBusNode {
+                    guid: T_DRY,
+                    pre_ops: vec![],
+                    pre_effects: vec![],
+                    pre_sends: vec![],
+                    volume_db: 0.0,
+                    volume_db_curves: vec![curve("state", &[(0.0, 0.0), (1.0, -12.0)])],
+                    post_ops: vec![],
+                    post_effects: vec![],
+                    post_sends: vec![],
+                },
+                FmodBusNode {
+                    guid: T_WET,
+                    pre_ops: t_wet_pre,
+                    pre_effects: vec![],
+                    pre_sends: vec![],
+                    volume_db: if case < 2 { -80.0 } else { 0.0 },
+                    volume_db_curves: fader_curves,
+                    post_ops,
+                    post_effects: vec![],
+                    post_sends: vec![],
+                },
+            ],
+            return_buses: returns,
+            bus_effects: vec![],
+            master_pre_effects: vec![],
+            master_post_effects: vec![],
+            fluctuation_length_s: 0.0,
+        };
+        let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
+        assert!(rt.trigger(&params(0.0, 0.0), 0.0, 1.0)); // Gen 1 survivor (0.5 on T_DRY)
+        assert!(rt.trigger(&params(1.0, 0.0), 0.0, 1.0)); // Gen 2 dims T_DRY to -12 dB, fixed-mutes downstream 500 ms
+        let mut sample_2000 = 0.0f32;
+        for f in 0..2100 {
+            if f % 64 == 0 {
+                rt.update_listener_bus_gains(&params(1.0, 0.0));
+            }
+            let (l, _) = rt.next_stereo_sample(SR, 1.0);
+            if f == 2000 {
+                sample_2000 = l;
+            }
+        }
+        assert!(
+            (sample_2000 - 0.5).abs() < 1e-3,
+            "DEF-AUDIO-TRIGGER-FIXED-MUTE case {case}: Gen 1 must reclaim 0.5000 by frame 2000, got {sample_2000:.5}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. DEF-AUDIO-GEN-RECLAIM-TAPS:
+    //    (a) 3-gen reclaim: Gen 1 survivor mutes T_WET; Gen 2 feeds T_WET[Echo 100ms];
+    //        Gen 3 short dry interrupt at frames 500..564 (also temporarily muting T_WET!) ->
+    //        Gen 2 reclaims at 576 and emits 0.6000 at frame 4800, then Gen 1 reclaims after!
+    //    (b) Non-owner Gen 2 voice feeds T_WET at frame 600 while dry Gen 3 owns bus (500..700) ->
+    //        Gen 2's tap at frame 5400 outputs 0.6000!
+    // -------------------------------------------------------------------------
+    {
+        let graph = FmodEventGraph {
+            guid: FmodGuid([0x04; 16]),
+            path: "event:/def_gen_reclaim_taps".to_string(),
+            instruments: vec![
+                voice(0.0, 0, T_DRY, vec![]),
+                voice(1.0, 1, T_WET, vec![]),
+                voice(2.0, 2, T_DRY, vec![]),
+            ],
+            track_buses: vec![
+                FmodBusNode {
+                    guid: T_DRY,
+                    pre_ops: vec![],
+                    pre_effects: vec![],
+                    pre_sends: vec![],
+                    volume_db: 0.0,
+                    volume_db_curves: vec![],
+                    post_ops: vec![],
+                    post_effects: vec![],
+                    post_sends: vec![],
+                },
+                FmodBusNode {
+                    guid: T_WET,
+                    pre_ops: vec![echo_wet_only(100.0)], // 4800 samples
+                    pre_effects: vec![],
+                    pre_sends: vec![],
+                    volume_db: 0.0,
+                    volume_db_curves: vec![curve(
+                        "state",
+                        &[(0.0, -80.0), (1.0, 0.0), (2.0, -80.0)],
+                    )],
+                    post_ops: vec![],
+                    post_effects: vec![],
+                    post_sends: vec![],
+                },
+            ],
+            return_buses: vec![],
+            bus_effects: vec![],
+            master_pre_effects: vec![],
+            master_post_effects: vec![],
+            fluctuation_length_s: 0.0,
+        };
+        let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
+        assert!(rt.trigger(&params(0.0, 0.0), 0.0, 1.0)); // Gen 1 survivor (mutes T_WET)
+        assert!(rt.trigger(&params(1.0, 0.0), 0.0, 1.0)); // Gen 2 wet impulse (unmutes T_WET)
+        let mut tap_4800 = 0.0f32;
+        for f in 0..5000 {
+            if f == 500 {
+                // Gen 3 short 64-sample dry interrupt temporarily mutes T_WET!
+                assert!(rt.trigger(&params(2.0, 0.0), 0.0, 1.0));
+            }
+            if f == 576 || f == 4900 {
+                rt.update_listener_bus_gains(&params(2.0, 0.0));
+            }
+            let (l, _) = rt.next_stereo_sample(SR, 1.0);
+            if f == 4800 {
+                tap_4800 = l;
+            }
+        }
+        assert!(
+            (tap_4800 - 0.6).abs() < 1e-3,
+            "DEF-AUDIO-GEN-RECLAIM-TAPS (3-gen): expected 0.6000 at frame 4800, got {tap_4800:.5}"
+        );
+    }
+
+    // (b) Non-owner Gen 2 delayed voice feeds T_WET at frame 600 while Gen 3 owns the bus:
+    {
+        let mut delayed_imp = vec![0.0f32; 650];
+        delayed_imp[600] = 0.5;
+        pool.insert((0, 4), mono_loop(delayed_imp));
+        pool.insert((0, 5), mono_loop(vec![0.2; 200]));
+        let graph = FmodEventGraph {
+            guid: FmodGuid([0x05; 16]),
+            path: "event:/def_gen_reclaim_non_owner".to_string(),
+            instruments: vec![
+                voice(0.0, 0, T_DRY, vec![]),
+                voice(1.0, 4, T_WET, vec![]),
+                voice(2.0, 5, T_DRY, vec![]),
+            ],
+            track_buses: vec![
+                FmodBusNode {
+                    guid: T_DRY,
+                    pre_ops: vec![],
+                    pre_effects: vec![],
+                    pre_sends: vec![],
+                    volume_db: 0.0,
+                    volume_db_curves: vec![],
+                    post_ops: vec![],
+                    post_effects: vec![],
+                    post_sends: vec![],
+                },
+                FmodBusNode {
+                    guid: T_WET,
+                    pre_ops: vec![echo_wet_only(100.0)],
+                    pre_effects: vec![],
+                    pre_sends: vec![],
+                    volume_db: 0.0,
+                    volume_db_curves: vec![curve(
+                        "state",
+                        &[(0.0, -80.0), (1.0, 0.0), (2.0, -80.0)],
+                    )],
+                    post_ops: vec![],
+                    post_effects: vec![],
+                    post_sends: vec![],
+                },
+            ],
+            return_buses: vec![],
+            bus_effects: vec![],
+            master_pre_effects: vec![],
+            master_post_effects: vec![],
+            fluctuation_length_s: 0.0,
+        };
+        let mut rt = FmodDiscreteRuntime::from_graph(&graph, &pool, SR).unwrap();
+        assert!(rt.trigger(&params(0.0, 0.0), 0.0, 1.0)); // Gen 1 survivor
+        assert!(rt.trigger(&params(1.0, 0.0), 0.0, 1.0)); // Gen 2 emits impulse at frame 600
+        let mut tap_5400 = 0.0f32;
+        for f in 0..5600 {
+            if f == 500 {
+                // Gen 3 owns bus across frames 500..700 while Gen 2 feeds T_WET at frame 600!
+                assert!(rt.trigger(&params(2.0, 0.0), 0.0, 1.0));
+            }
+            if f == 720 {
+                rt.update_listener_bus_gains(&params(2.0, 0.0));
+            }
+            let (l, _) = rt.next_stereo_sample(SR, 1.0);
+            if f == 5400 {
+                tap_5400 = l;
+            }
+        }
+        assert!(
+            (tap_5400 - 0.6).abs() < 1e-3,
+            "DEF-AUDIO-GEN-RECLAIM-TAPS (non-owner feed): expected 0.6000 at frame 5400, got {tap_5400:.5}"
+        );
+    }
+}

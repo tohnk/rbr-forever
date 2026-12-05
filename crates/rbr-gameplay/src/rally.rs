@@ -192,8 +192,14 @@ impl ServiceParkSession {
                     continue;
                 }
                 let d = damage.channel_damage_01(ch);
-                if d > 0.01 {
-                    let time_s = part.subtree_scaled_repair_time_s(d, skill_tier, mechanic_count);
+                if d.is_finite() && d > 0.01 {
+                    let d = d.clamp(0.0, 1.0);
+                    let raw_time = part.subtree_scaled_repair_time_s(d, skill_tier, mechanic_count);
+                    let time_s = if raw_time.is_finite() && raw_time >= 0.0 {
+                        raw_time
+                    } else {
+                        0.0
+                    };
                     covered_channels.push(ch);
                     let mut covered_descendants = Vec::new();
                     let mut stack: Vec<&rbr_formats::season::RepairPartNode> =
@@ -261,7 +267,8 @@ impl ServiceParkSession {
                 continue;
             }
             let d = damage.channel_damage_01(ch);
-            if d > 0.01 {
+            if d.is_finite() && d > 0.01 {
+                let d = d.clamp(0.0, 1.0);
                 let skill_mul = rbr_formats::season::REPAIR_SKILL_MULTIPLIERS
                     [skill_tier.min(rbr_formats::season::REPAIR_SKILL_MULTIPLIERS.len() - 1)];
                 let crew_idx = mechanic_count
@@ -296,25 +303,36 @@ impl ServiceParkSession {
     }
 
     /// Total repair duration in seconds for all currently checked items.
+    /// Sanitizes synthetic `NaN`, `±Inf`, and negative `repair_time_s` fields cleanly (`DEF-S4-1`).
     #[must_use]
     pub fn selected_repair_time_s(&self) -> f32 {
         self.items
             .iter()
             .filter(|i| i.selected)
-            .map(|i| i.repair_time_s)
-            .sum()
+            .fold(0.0f32, |acc, i| {
+                if !i.repair_time_s.is_finite() || i.repair_time_s <= 0.0 {
+                    return acc;
+                }
+                let next = acc + i.repair_time_s;
+                if next.is_finite() { next } else { f32::MAX }
+            })
     }
 
     /// Allowed service duration in seconds.
     #[must_use]
     pub const fn allowed_seconds(&self) -> f32 {
-        (self.allowed_minutes * 60) as f32
+        (self.allowed_minutes as u64 * 60) as f32
     }
 
     /// Overtime duration beyond allowed service window (0 if within limit).
     #[must_use]
     pub fn overtime_seconds(&self) -> f32 {
-        (self.selected_repair_time_s() - self.allowed_seconds()).max(0.0)
+        let diff = self.selected_repair_time_s() - self.allowed_seconds();
+        if diff.is_finite() && diff > 0.0 {
+            diff
+        } else {
+            0.0
+        }
     }
 
     /// Authentic RBR overtime penalty in seconds (`10 s` per started minute over allowed window,
@@ -322,10 +340,11 @@ impl ServiceParkSession {
     #[must_use]
     pub fn overtime_penalty_s(&self) -> f32 {
         let over = self.overtime_seconds();
-        if over <= 0.0 {
+        if !over.is_finite() || over <= 0.0 {
             0.0
         } else {
-            (over / 60.0).ceil() * SERVICE_OVERTIME_PENALTY_PER_MIN_S
+            let pen = (over / 60.0).ceil() * SERVICE_OVERTIME_PENALTY_PER_MIN_S;
+            if pen.is_finite() { pen } else { f32::MAX }
         }
     }
 
@@ -441,7 +460,9 @@ impl RallyCampaign {
             };
             let par_time_s = par_times
                 .get(slot.stage_id)
-                .map_or(240.0, |t| t.finish_s);
+                .map(|t| t.finish_s)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(240.0);
             // Authentic retail RBR Service Park schedule (`RBR!0x005d3b9b..0x005d3d30`, `0x005c70c0`):
             // 20 min after SS1 (idx 0) & SS3 (idx 2), 40 min overnight after SS4 (idx 3), none after SS2/SS5/SS6.
             let service_after_minutes = retail_service_after_minutes(idx, slots.len());
@@ -570,7 +591,12 @@ impl RallyCampaign {
     fn simulate_ai_for_stage(&mut self, stage: &RallyStageEntry, stage_idx: usize) {
         let wet = stage.condition != "dry";
         let par_mul = retail_ai_par_multiplier(self.season_tier, stage.stage_id, wet);
-        let scaled_par_s = stage.par_time_s * par_mul;
+        let safe_par_s = if stage.par_time_s.is_finite() && stage.par_time_s > 0.0 {
+            stage.par_time_s
+        } else {
+            240.0
+        };
+        let scaled_par_s = safe_par_s * par_mul;
 
         for entry in &mut self.standings {
             if entry.is_player || entry.retired {
@@ -736,18 +762,45 @@ impl RallyCampaign {
         if self.rally_finished || self.active_service_park.is_some() {
             return;
         }
+        // `DEF-S4-1`: reject synthetic non-finite or negative direct-API stage/penalty times as
+        // a no-op so they can never corrupt standings or win 1st place via `total_cmp`.
+        if !stage_time_s.is_finite()
+            || stage_time_s < 0.0
+            || !penalties_s.is_finite()
+            || penalties_s < 0.0
+        {
+            return;
+        }
+        let player_total_stage = stage_time_s + penalties_s;
+        if !player_total_stage.is_finite() {
+            return;
+        }
+        if let Some(player) = self.standings.iter().find(|e| e.is_player) {
+            let base = if player.total_time_s.is_finite() && player.total_time_s >= 0.0 {
+                player.total_time_s
+            } else {
+                0.0
+            };
+            if !(base + player_total_stage).is_finite() {
+                return;
+            }
+        }
         let Some(stage) = self.itinerary.get(self.current_stage_idx).cloned() else {
             self.rally_finished = true;
             return;
         };
-        let player_total_stage = stage_time_s + penalties_s;
 
         self.persistent_damage = damage_after_stage;
         self.last_stage_bulletins.clear();
 
         if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
+            let base = if player.total_time_s.is_finite() && player.total_time_s >= 0.0 {
+                player.total_time_s
+            } else {
+                0.0
+            };
             player.last_stage_time_s = player_total_stage;
-            player.total_time_s += player_total_stage;
+            player.total_time_s = base + player_total_stage;
         }
         self.simulate_ai_for_stage(&stage, self.current_stage_idx);
 
@@ -796,16 +849,32 @@ impl RallyCampaign {
                 return "RALLY COMPLETE".to_string();
             };
             self.simulate_ai_for_stage(&stage, self.current_stage_idx);
+            let safe_par_s = if stage.par_time_s.is_finite() && stage.par_time_s > 0.0 {
+                stage.par_time_s
+            } else {
+                240.0
+            };
             let worst_ai = self
                 .standings
                 .iter()
-                .filter(|e| !e.is_player && !e.retired && e.last_stage_time_s > 0.0)
+                .filter(|e| {
+                    !e.is_player
+                        && !e.retired
+                        && e.last_stage_time_s.is_finite()
+                        && e.last_stage_time_s > 0.0
+                })
                 .map(|e| e.last_stage_time_s)
-                .fold(stage.par_time_s * 1.25, f32::max);
+                .fold(safe_par_s * 1.25, f32::max);
             let superally_time = worst_ai + 300.0;
             if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
                 player.last_stage_time_s = superally_time;
-                player.total_time_s += superally_time;
+                let base = if player.total_time_s.is_finite() && player.total_time_s >= 0.0 {
+                    player.total_time_s
+                } else {
+                    0.0
+                };
+                let next = base + superally_time;
+                player.total_time_s = if next.is_finite() { next } else { f32::MAX };
             }
             self.standings.sort_by(|a, b| {
                 a.retired
@@ -863,10 +932,21 @@ impl RallyCampaign {
             return 0.0;
         };
         let penalty_s = sp.apply_repairs(&mut self.persistent_damage);
+        let penalty_s = if penalty_s.is_finite() && penalty_s > 0.0 {
+            penalty_s
+        } else {
+            0.0
+        };
         if penalty_s > 0.0
             && let Some(player) = self.standings.iter_mut().find(|s| s.is_player)
         {
-            player.total_time_s += penalty_s;
+            let base = if player.total_time_s.is_finite() && player.total_time_s >= 0.0 {
+                player.total_time_s
+            } else {
+                0.0
+            };
+            let next = base + penalty_s;
+            player.total_time_s = if next.is_finite() { next } else { f32::MAX };
         }
         self.standings.sort_by(|a, b| {
             a.retired
@@ -929,17 +1009,25 @@ impl RallyCampaign {
         out.push_str(&format!("season_tier = {}\n", self.season_tier));
         out.push_str(&format!("current_stage_idx = {}\n", self.current_stage_idx));
         out.push_str(&format!("rally_finished = {}\n", u8::from(self.rally_finished)));
-        out.push_str(&format!(
-            "overall_damage = {:.4}\n",
-            self.persistent_damage.overall_damage_01()
-        ));
+        let overall_dmg = self.persistent_damage.overall_damage_01();
+        let overall_dmg = if overall_dmg.is_finite() {
+            overall_dmg.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        out.push_str(&format!("overall_damage = {overall_dmg:.4}\n"));
         out.push_str("\n[Standings]\n");
         for (i, s) in self.standings.iter().enumerate() {
+            let total_time_s = if s.total_time_s.is_finite() && s.total_time_s >= 0.0 {
+                s.total_time_s
+            } else {
+                0.0
+            };
             out.push_str(&format!(
                 "pos_{:02} = \"{}|{:.2}|{}\"\n",
                 i + 1,
                 s.driver_name,
-                s.total_time_s,
+                total_time_s,
                 s.championship_points
             ));
         }
@@ -1059,6 +1147,11 @@ impl HotseatSession {
         player_name: String,
         rbc_target_s: f32,
     ) -> Self {
+        let rbc_target_s = if rbc_target_s.is_finite() && rbc_target_s > 0.0 {
+            rbc_target_s
+        } else {
+            240.0
+        };
         let drivers = vec![
             HotseatDriver {
                 name: player_name,
@@ -1105,7 +1198,22 @@ impl HotseatSession {
                 "HOTSEAT ROUND ALREADY COMPLETE".to_string()
             };
         }
+        if !raw_time_s.is_finite()
+            || raw_time_s < 0.0
+            || !penalties_s.is_finite()
+            || penalties_s < 0.0
+        {
+            return "INVALID STAGE TIME IGNORED".to_string();
+        }
         let total = raw_time_s + penalties_s;
+        if !total.is_finite() {
+            return "INVALID STAGE TIME IGNORED".to_string();
+        }
+        if let Some(d) = self.drivers.get(self.active_driver_idx)
+            && (!(d.total_time_s + total).is_finite() || !(d.penalties_s + penalties_s).is_finite())
+        {
+            return "INVALID STAGE TIME IGNORED".to_string();
+        }
         if let Some(d) = self.drivers.get_mut(self.active_driver_idx) {
             d.last_stage_time_s = Some(total);
             d.total_time_s += total;

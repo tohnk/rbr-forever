@@ -1515,10 +1515,11 @@ impl VehicleSim {
         let steer_rate = 20.0f32;
         let delta_steer = (target_steer - self.smoothed_steer).clamp(-steer_rate * dt, steer_rate * dt);
         self.smoothed_steer += delta_steer;
-        let rack_pos = self.smoothed_steer
-            * self.config.rack_sign_for_left
+        let rack_scale = self.config.rack_sign_for_left
             * self.config.max_steering_lock
             * self.config.steering_rack_ratio.abs();
+        let rack_pos = self.smoothed_steer * rack_scale;
+        let rack_vel = (delta_steer / dt) * rack_scale;
 
         // Shift cooldown timer & optional sequential auto-shift.
         if self.state.shift_cooldown_s > 0.0 {
@@ -1998,10 +1999,29 @@ impl VehicleSim {
             let alpha_w_step = (next_omega_step - prev_omega_step) / dt;
             let r_hub = hub_world - self.state.cog_pos_phys;
             let axle_inertia_torque = wheel_left_body * (-0.7 * alpha_w_step);
-            if let Some((_, _, _, _, _, _, _, m_tyre_world)) = &grounded_tyre_opt {
-                total_torque += r_hub.cross(f_chassis_vec) + *m_tyre_world + axle_inertia_torque;
+            // Exact retail `CWheel::UpdateKnuckleAngVelLocal` (`rbr_sse_non4gb:0x0053aef0`) &
+            // `CWheel::ComputeGyroscopicTorqueLocal` (`0x0053afb0`, called at `0x0053e879..0x0053e8ba`,
+            // unpatched in `NGP.dll` rev 779): subtracts `omega_knuckle × (0.14 * omega_w * axle)`
+            // from chassis torque on all 4 wheels (grounded + airborne), after kingpin FFB projection.
+            const WHEEL_GYRO_SPIN_INERTIA_KG_M2: f32 = 0.14;
+            let steer_omega = if wcfg.strut.valid && pose.inv_rack.abs() > 0.001 {
+                rack_vel * (pose.inv_arm / pose.inv_rack)
             } else {
-                total_torque += r_hub.cross(f_chassis_vec) + axle_inertia_torque;
+                0.0
+            };
+            let omega_gyro = if prev_omega_step.is_finite() {
+                prev_omega_step
+            } else {
+                0.0
+            };
+            let omega_knuckle_world = self.state.angular_vel_phys + strut_axis_world * steer_omega;
+            let gyro_torque = -omega_knuckle_world
+                .cross(wheel_left_body * (WHEEL_GYRO_SPIN_INERTIA_KG_M2 * omega_gyro));
+            if let Some((_, _, _, _, _, _, _, m_tyre_world)) = &grounded_tyre_opt {
+                total_torque +=
+                    r_hub.cross(f_chassis_vec) + *m_tyre_world + axle_inertia_torque + gyro_torque;
+            } else {
+                total_torque += r_hub.cross(f_chassis_vec) + axle_inertia_torque + gyro_torque;
             }
 
             let comp_now = (wcfg.outer_droop_pos - s_raw.clamp(t_lo, t_hi)).max(0.0);
@@ -2946,6 +2966,149 @@ mod snapshot_tests {
         assert!(
             (air_accel_wot - air_accel_coast) < -1e-3,
             "RP2-1: accelerating airborne wheels (alpha_w > 0) must pitch nose up via -0.7 * alpha_w: wot={air_accel_wot:.6}, coast={air_accel_coast:.6}"
+        );
+    }
+
+    #[test]
+    fn retail_wheel_gyroscopic_precession_signs_magnitude_and_ffb_isolation() {
+        let doc = LspDocument::parse_str("((\"PhysicsEngine\"))").expect("valid LSP");
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "GyroTest".into(),
+            StageSurface::Tarmac,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .expect("minimal CarPhysicsConfig");
+        let stage = flat_test_stage(0);
+        // Zero camber/toe so `wheel_left_vf` is pure +X for exact analytical cross-product checks.
+        for w in &mut cfg.wheels {
+            w.strut.valid = false;
+        }
+        let inv_i = cfg.inertia_diag.recip();
+
+        // 1. Body-yaw precession: forward-spinning wheels (+100 rad/s) + left yaw (+1 rad/s Z)
+        //    -> tau_gyro = -(+1 Z) x (4 * 0.14 * 100 * +X) = -56.0 N*m * Y (outward right roll).
+        let run_gyro_tick = |wheel_omegas: [f32; 4], init_ang_vel: Vec3| -> Vec3 {
+            let mut sim = VehicleSim::new(
+                cfg.clone(),
+                TyreCompound::default_for(StageSurface::Tarmac),
+                &stage,
+                Vec3::new(0.0, 0.0, 20.0),
+                Vec3::NEG_Y,
+            );
+            sim.state.cog_pos_phys.z = 20.0;
+            sim.state.car_origin_phys.z = 20.0;
+            sim.state.angular_vel_phys = init_ang_vel;
+            for (i, w) in sim.state.wheels.iter_mut().enumerate() {
+                w.angular_velocity = wheel_omegas[i];
+            }
+            sim.powertrain.current_gear = 1; // Neutral
+            sim.powertrain.target_gear = 1;
+            sim.powertrain.gear_engaged = true;
+            sim.step_fixed_once(&stage, CarInputs::default());
+            sim.state.angular_vel_phys - init_ang_vel
+        };
+
+        let dw_yaw_spin = run_gyro_tick([100.0; 4], Vec3::new(0.0, 0.0, 1.0));
+        let dw_yaw_zero = run_gyro_tick([0.0; 4], Vec3::new(0.0, 0.0, 1.0));
+        let expected_dw_y = -(4.0 * 0.14 * 100.0 * 1.0) * inv_i.y * FIXED_DT;
+        assert!(
+            dw_yaw_zero.y.abs() < 1e-6,
+            "zero wheel spin must have zero gyro roll: {dw_yaw_zero:?}"
+        );
+        assert!(
+            ((dw_yaw_spin.y - expected_dw_y) / expected_dw_y).abs() < 1e-3,
+            "yaw precession delta_omega_y={:.6} expected={expected_dw_y:.6}",
+            dw_yaw_spin.y
+        );
+
+        // 2. Roll-to-yaw precession: forward spin + right roll (-1 rad/s Y) -> negative yaw (-Z).
+        let dw_roll_spin = run_gyro_tick([100.0; 4], Vec3::new(0.0, -1.0, 0.0));
+        let expected_dw_z = -(4.0 * 0.14 * 100.0 * 1.0) * inv_i.z * FIXED_DT;
+        assert!(
+            ((dw_roll_spin.z - expected_dw_z) / expected_dw_z).abs() < 1e-3,
+            "roll-to-yaw precession delta_omega_z={:.6} expected={expected_dw_z:.6}",
+            dw_roll_spin.z
+        );
+
+        // 3. Pure pitch (+1 rad/s X) parallel to spin axis (+X) -> zero gyro torque.
+        let dw_pitch_spin = run_gyro_tick([100.0; 4], Vec3::new(1.0, 0.0, 0.0));
+        let dw_pitch_zero = run_gyro_tick([0.0; 4], Vec3::new(1.0, 0.0, 0.0));
+        assert!(
+            (dw_pitch_spin.y - dw_pitch_zero.y).abs() < 1e-5
+                && (dw_pitch_spin.z - dw_pitch_zero.z).abs() < 1e-5,
+            "pure pitch must produce zero gyro roll/yaw: spin={dw_pitch_spin:?} zero={dw_pitch_zero:?}"
+        );
+
+        // 4. Front steering-rate gyroscopic coupling & FFB isolation (`0x0053aef0` + `0x0053e78a`)
+        //    using a valid synthetic rear-steer MacPherson strut geometry.
+        let mut steer_cfg = cfg.clone();
+        steer_cfg.rack_sign_for_left = -1.0;
+        steer_cfg.max_steering_lock = 1.0;
+        steer_cfg.steering_rack_ratio = 0.04;
+        for (i, w) in steer_cfg.wheels.iter_mut().enumerate() {
+            let side = if i % 2 == 0 { 1.0f32 } else { -1.0 };
+            let y_ax = if i < 2 { -1.25f32 } else { 1.25 };
+            w.is_steered = i < 2;
+            w.strut = crate::car_config::StrutKinematicsConfig {
+                valid: true,
+                is_left: i % 2 == 0,
+                is_steered: i < 2,
+                top_mount_vf: Vec3::new(side * 0.65, y_ax, 0.55),
+                joint_mount_vf: Vec3::new(side * 0.30, y_ax, 0.0),
+                joint_axis_vf: Vec3::NEG_Y,
+                wishbone_len: 0.35,
+                wishbone_sign: side,
+                steer_mount_vf: Vec3::new(side * 0.25, y_ax + 0.12, 0.0),
+                steer_axis_vf: Vec3::X,
+                steer_rod_len: 0.40,
+                steer_sign: side,
+                rod_mount_sf: Vec3::new(0.0, 0.12, 0.0),
+                hub_point_sf: Vec3::new(0.0, 0.0, 0.0),
+                strut_dim_x: 0.0,
+                strut_dim_z_eff: 0.55,
+                wheel_axis_inclination: 0.0,
+                hub_offset: 0.0,
+            };
+        }
+        let run_steer = |front_omega: f32| -> (f32, f32) {
+            let mut sim = VehicleSim::new(
+                steer_cfg.clone(),
+                TyreCompound::default_for(StageSurface::Tarmac),
+                &stage,
+                Vec3::new(0.0, 0.0, 20.0),
+                Vec3::NEG_Y,
+            );
+            sim.state.cog_pos_phys.z = 20.0;
+            sim.state.car_origin_phys.z = 20.0;
+            sim.state.angular_vel_phys = Vec3::ZERO;
+            sim.state.wheels[0].angular_velocity = front_omega;
+            sim.state.wheels[1].angular_velocity = front_omega;
+            sim.state.wheels[2].angular_velocity = 0.0;
+            sim.state.wheels[3].angular_velocity = 0.0;
+            sim.powertrain.current_gear = 1;
+            sim.powertrain.target_gear = 1;
+            sim.powertrain.gear_engaged = true;
+            sim.step_fixed_once(
+                &stage,
+                CarInputs {
+                    steer: 1.0,
+                    ..CarInputs::default()
+                },
+            );
+            (sim.state.angular_vel_phys.y, sim.state.ffb_torque_nm)
+        };
+        let (roll_spin, ffb_spin) = run_steer(100.0);
+        let (roll_zero, ffb_zero) = run_steer(0.0);
+        assert!(
+            roll_spin < roll_zero - 1e-4,
+            "active left steering with forward-spinning fronts must inject outward right-roll gyro (delta_omega_y < 0): spin={roll_spin:.6}, zero={roll_zero:.6}"
+        );
+        assert_eq!(
+            ffb_spin, ffb_zero,
+            "gyroscopic torque runs after kingpin projection and must not enter steering FFB"
         );
     }
 }

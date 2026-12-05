@@ -417,7 +417,8 @@ pub fn load_btb_stage_with_cache(
 
         let is_terrain = obj.file_stem.to_ascii_lowercase().starts_with("t_");
         let (lod_tier, lod, obj_max_dist) =
-            if is_terrain || obj.lod_out <= 0.0 || obj.lod_out >= 1200.0 {
+            if is_terrain || !obj.lod_out.is_finite() || obj.lod_out <= 0.0 || obj.lod_out >= 1200.0
+            {
                 (0u8, LodClass::Always, 0.0f32)
             } else if obj.lod_out <= 180.0 {
                 (1u8, LodClass::Near, (obj.lod_out + 45.0).max(120.0))

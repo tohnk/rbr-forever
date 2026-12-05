@@ -50,6 +50,8 @@ impl PracticeSector {
 pub struct StageSessionSnapshot {
     pub race_time_s: f32,
     pub penalties_s: f32,
+    /// Exact retail single-`f32` `CHUD+0x140` combined stage clock + penalties accumulator (`DEF-S4-2`).
+    pub hud_clock_s: f32,
     pub false_start: bool,
     pub split1_s: Option<f32>,
     pub split2_s: Option<f32>,

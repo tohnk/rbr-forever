@@ -394,6 +394,13 @@ pub struct StageSession {
     pub phase: StagePhase,
     pub race_time_s: f32,
     pub penalties_s: f32,
+    /// Retail single-`f32` `CHUD+0x140` combined stage clock + penalties accumulator
+    /// (`rbr_sse_non4gb:0x0048260d -> 0x00576710 -> 0x00573d90`, `DEF-S4-2`).
+    hud_clock_s: f32,
+    /// Last internally synchronized `race_time_s.to_bits()` / `penalties_s.to_bits()` so direct
+    /// public field mutations transparently re-anchor `hud_clock_s`.
+    synced_race_time_bits: u32,
+    synced_penalties_bits: u32,
     pub false_start: bool,
     pub split1_s: Option<f32>,
     pub split2_s: Option<f32>,
@@ -605,6 +612,9 @@ impl StageSession {
             phase,
             race_time_s: 0.0,
             penalties_s: 0.0,
+            hud_clock_s: 0.0,
+            synced_race_time_bits: 0.0f32.to_bits(),
+            synced_penalties_bits: 0.0f32.to_bits(),
             false_start: false,
             split1_s: None,
             split2_s: None,
@@ -662,6 +672,8 @@ impl StageSession {
         self.total_steps = 0;
         self.race_time_s = 0.0;
         self.penalties_s = 0.0;
+        self.hud_clock_s = 0.0;
+        self.record_clock_sync();
         self.false_start = false;
         self.split1_s = None;
         self.split2_s = None;
@@ -727,10 +739,35 @@ impl StageSession {
         (self.markers.finish_m - self.projection.distance_m).max(0.0)
     }
 
-    /// Total time including penalties (`race_time_s + penalties_s`).
+    #[inline]
+    fn is_clock_externally_mutated(&self) -> bool {
+        self.race_time_s.to_bits() != self.synced_race_time_bits
+            || self.penalties_s.to_bits() != self.synced_penalties_bits
+    }
+
+    #[inline]
+    fn record_clock_sync(&mut self) {
+        self.synced_race_time_bits = self.race_time_s.to_bits();
+        self.synced_penalties_bits = self.penalties_s.to_bits();
+    }
+
+    #[inline]
+    fn sync_clocks_before_write(&mut self) {
+        if self.is_clock_externally_mutated() {
+            self.hud_clock_s = self.race_time_s + self.penalties_s;
+            self.record_clock_sync();
+        }
+    }
+
+    /// Total time including penalties, matching retail single-`f32` `CHUD+0x140` accumulation
+    /// (`rbr_sse_non4gb:0x0048260d -> 0x00576710 -> 0x00573d90`, `DEF-S4-2`).
     #[must_use]
     pub fn total_time_s(&self) -> f32 {
-        self.race_time_s + self.penalties_s
+        if self.is_clock_externally_mutated() {
+            self.race_time_s + self.penalties_s
+        } else {
+            self.hud_clock_s
+        }
     }
 
     /// Active pacenote for HUD display (falls back to peeking the very first upcoming note while
@@ -818,6 +855,11 @@ impl StageSession {
         StageSessionSnapshot {
             race_time_s: self.race_time_s,
             penalties_s: self.penalties_s,
+            hud_clock_s: if self.is_clock_externally_mutated() {
+                self.race_time_s + self.penalties_s
+            } else {
+                self.hud_clock_s
+            },
             false_start: self.false_start,
             split1_s: self.split1_s,
             split2_s: self.split2_s,
@@ -864,6 +906,8 @@ impl StageSession {
         self.phase = StagePhase::Running;
         self.race_time_s = snap.race_time_s;
         self.penalties_s = snap.penalties_s;
+        self.hud_clock_s = snap.hud_clock_s;
+        self.record_clock_sync();
         self.false_start = snap.false_start;
         self.split1_s = snap.split1_s;
         self.split2_s = snap.split2_s;
@@ -967,6 +1011,8 @@ impl StageSession {
         self.phase = StagePhase::Running;
         self.race_time_s = 0.0;
         self.penalties_s = 0.0;
+        self.hud_clock_s = 0.0;
+        self.record_clock_sync();
         self.false_start = false;
         self.split1_s = None;
         self.split2_s = None;
@@ -1188,10 +1234,13 @@ impl StageSession {
     /// Records a mid-stage roadside spare-wheel change, applying `+90 s` per replaced tyre while
     /// the stage clock is running and displaying a confirmation banner.
     pub fn apply_spare_tyre_change(&mut self, tyres_changed: u8) -> StageEvent {
+        self.sync_clocks_before_write();
         let count = tyres_changed.max(1);
         let penalty_s = if matches!(self.phase, StagePhase::Running) {
             let p = SPARE_TYRE_CHANGE_PENALTY_S * f32::from(count);
             self.penalties_s += p;
+            self.hud_clock_s += p;
+            self.record_clock_sync();
             self.tyres_changed += u32::from(count);
             p
         } else {
@@ -1380,6 +1429,7 @@ impl StageSession {
             return events;
         }
 
+        self.sync_clocks_before_write();
         let was_running = matches!(self.phase, StagePhase::Running);
         let mut jump_started_this_tick = false;
         if let StagePhase::Countdown { remaining_s } = &mut self.phase {
@@ -1429,6 +1479,8 @@ impl StageSession {
                 self.false_start = true;
                 self.race_time_s += rem;
                 self.penalties_s += penalty_s;
+                self.hud_clock_s = (self.hud_clock_s + rem) + penalty_s;
+                self.record_clock_sync();
                 self.phase = StagePhase::Running;
                 events.push(StageEvent::FalseStart { penalty_s });
                 if self.is_championship_rally && new_rally_fs_count >= 4 {
@@ -1464,6 +1516,8 @@ impl StageSession {
                 // race clock by `dt` on the GO crossing frame itself!
                 self.phase = StagePhase::Running;
                 self.race_time_s += dt;
+                self.hud_clock_s += dt;
+                self.record_clock_sync();
                 self.last_beep_sent = Some(0);
                 events.push(StageEvent::CountdownBeep(0));
                 self.banner = Some(StageBanner {
@@ -1480,10 +1534,9 @@ impl StageSession {
                 self.stage_b_active_during_run = true;
             }
             if was_running {
-                self.race_time_s += dt;
-                // Retail `CHUD+0x270` (`RBR!0x00576710` + `0x00573920`): advance timer across the
-                // full `8.5 s` Call-for-Help cooldown window while posting the outside-assistance
-                // penalty on the `1.0 s` crossing inside `[1.0, 4.5)`!
+                // Retail frame loop (`RBR!0x0048260d -> 0x00579df0 -> 0x00576710` BEFORE
+                // `0x00482619 -> 0x00573d90`): post outside-assistance penalty onto single-`f32`
+                // `CHUD+0x140` (`hud_clock_s`) BEFORE advancing the stage timer by `dt` (`DEF-S4-2`).
                 // Stage A (`AuthenticNgp75`): exact retail `addss` + `subss` crossing test.
                 // Stage B (`StageBEnhanced`, `STAGE-B-S4-1`): one-shot latch prevents double charge.
                 if self.outside_assistance_age_s < CALL_FOR_HELP_COOLDOWN_S {
@@ -1503,9 +1556,14 @@ impl StageSession {
                         };
                     if should_charge {
                         self.outside_assistance_charged = true;
-                        self.penalties_s += self.assistance_rule.penalty_s();
+                        let pen = self.assistance_rule.penalty_s();
+                        self.penalties_s += pen;
+                        self.hud_clock_s += pen;
                     }
                 }
+                self.race_time_s += dt;
+                self.hud_clock_s += dt;
+                self.record_clock_sync();
             }
             self.max_speed_kmh = self.max_speed_kmh.max(vehicle.speed_kmh);
             let dist = self.projection.distance_m;

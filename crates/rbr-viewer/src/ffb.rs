@@ -697,6 +697,7 @@ mod linux_abi {
     pub(super) union FfEffectUnion {
         pub(super) constant: FfConstantEffect,
         _periodic_layout: FfPeriodicEffectLayout,
+        _raw: [u8; std::mem::size_of::<FfPeriodicEffectLayout>()],
     }
 
     /// Exact ABI mirror of Linux `<linux/input.h>` `struct ff_effect` (`48 B` on 64-bit, `44 B` on
@@ -708,6 +709,7 @@ mod linux_abi {
         pub(super) direction: u16,
         pub(super) trigger: FfTrigger,
         pub(super) replay: FfReplay,
+        _pad: u16,
         pub(super) u: FfEffectUnion,
     }
 
@@ -723,19 +725,24 @@ mod linux_abi {
     };
 
     pub(super) fn make_constant_effect(id: i16, level: i16) -> FfEffectConstant {
-        // Zero-initialize the full union first so trailing padding/bytes never leak stack garbage.
-        // SAFETY: `FfEffectConstant` is a plain-old-data C struct whose all-zero bit pattern is valid.
-        let mut eff: FfEffectConstant = unsafe { std::mem::zeroed() };
-        eff.kind = FF_CONSTANT;
-        eff.id = id;
-        eff.direction = 0x4000; // 90 deg (X-axis steering wheel)
-        eff.trigger = FfTrigger {
-            button: 0,
-            interval: 0,
-        };
-        eff.replay = FfReplay {
-            length: 0,
-            delay: 0,
+        // Explicit `_pad` + `_raw` byte-array union variant guarantee zero uninitialized padding
+        // bytes across by-value returns in 100% safe Rust (Miri-verified).
+        let mut eff = FfEffectConstant {
+            kind: FF_CONSTANT,
+            id,
+            direction: 0x4000, // 90 deg (X-axis steering wheel)
+            trigger: FfTrigger {
+                button: 0,
+                interval: 0,
+            },
+            replay: FfReplay {
+                length: 0,
+                delay: 0,
+            },
+            _pad: 0,
+            u: FfEffectUnion {
+                _raw: [0u8; std::mem::size_of::<FfPeriodicEffectLayout>()],
+            },
         };
         eff.u.constant = FfConstantEffect {
             level,
@@ -992,6 +999,13 @@ mod tests {
         };
         assert_eq!(u16::from_ne_bytes([raw[0], raw[1]]), linux_abi::FF_CONSTANT);
         assert_eq!(i16::from_ne_bytes([raw[2], raw[3]]), 7);
+        assert_eq!(u16::from_ne_bytes([raw[4], raw[5]]), 0x4000);
+        assert_eq!(&raw[6..16], &[0u8; 10]);
         assert_eq!(i16::from_ne_bytes([raw[16], raw[17]]), -12_345);
+        assert!(
+            raw[18..].iter().all(|&b| b == 0),
+            "envelope and union tail bytes must stay initialized to 0: {:?}",
+            &raw[18..]
+        );
     }
 }
