@@ -202,7 +202,12 @@ pub fn eval_cubic_bezier_vec3(
 /// Provenance: locomotion_dll:0x1003b680
 #[must_use]
 pub fn ease_tcb_u(u: f32, ease_from: f32, ease_to: f32) -> f32 {
-    let u = u.clamp(0.0, 1.0);
+    if !u.is_finite() || u <= 0.0 {
+        return 0.0;
+    }
+    if u >= 1.0 {
+        return 1.0;
+    }
     let mut a = ease_from.max(0.0);
     let mut b = ease_to.max(0.0);
     let sum = a + b;
@@ -216,7 +221,7 @@ pub fn ease_tcb_u(u: f32, ease_from: f32, ease_to: f32) -> f32 {
     let k = 1.0 / (2.0 - a - b);
     if u < a {
         (k / a) * u * u
-    } else if u < 1.0 - b {
+    } else if b <= 0.0 || u <= 1.0 - b {
         (2.0 * u - a) * k
     } else {
         let d = 1.0 - u;
@@ -1014,5 +1019,10 @@ mod tests {
         assert!((ease_tcb_u(0.5, 0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(ease_tcb_u(0.25, 0.5, 0.0) < 0.25, "ease_from must slow departure");
         assert!(ease_tcb_u(0.75, 0.0, 0.5) > 0.75, "ease_to must decelerate into target");
+        // Audit R2-L3: boundary `u = 1.0` with `ease_to = 0.0` must return exact `1.0` (never NaN).
+        assert_eq!(ease_tcb_u(1.0, 0.5, 0.0), 1.0);
+        assert_eq!(ease_tcb_u(0.0, 0.0, 0.5), 0.0);
+        assert_eq!(ease_tcb_u(f32::NAN, 0.5, 0.5), 0.0);
+        assert!(ease_tcb_u(1.0 - f32::EPSILON, 0.5, 0.0).is_finite());
     }
 }

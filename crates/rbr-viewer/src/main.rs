@@ -2518,7 +2518,12 @@ fn build_hud_state_localized(
         HudLampState::Off
     };
     let idle_rpm = rig.sim.config.engine.idle_rpm.max(500.0);
-    let engine_stalled = st.stalled || st.hydrolocked || st.engine_rpm <= 0.375 * idle_rpm;
+    let alive_rpm_thresh = if rig.sim.config.engine.is_ngp_engine {
+        0.375 * idle_rpm
+    } else {
+        40.0 * (60.0 / std::f32::consts::TAU)
+    };
+    let engine_stalled = st.stalled || st.hydrolocked || st.engine_rpm <= alive_rpm_thresh;
     let warnings = HudWarnings {
         coolant,
         alternator,
@@ -9491,80 +9496,89 @@ impl ViewerApp {
                     eprintln!("Warning: {err}");
                     self.menu.status_message = Some(format!("REPLAY SAVE FAILED: {err}"));
                 }
-                let pb_rpl_path = self.menu.replay_path_for_stage(&rig.stage_spec);
-                let school_eval = evaluate_viewer_school_grade(
-                    &self.menu,
-                    self.school_tracker.as_ref(),
-                    res.total_time_s,
-                );
-                let practice_tainted = res.practice_tainted || res.is_retired();
-                // CRITICAL: never consume the Campaign/Hotseat one-shot attempt token on a
-                // practice-tainted finish so pressing `[R]` still retains an official attempt!
-                let attempt_token = if practice_tainted {
-                    None
+                if let Some(reason) = res.retired_reason {
+                    // Authentic retail stage retirement (`RBR!0x00579df0`): preserve the
+                    // `RETIRED` banner (`reason.label()`), never save a PB/ghost or consume
+                    // `run_attempt_token`, and record Rally School failure / retry note without
+                    // mislabeling clean retirements as practice-tainted runs.
+                    let _ = self.menu.record_retirement_for_context(reason);
                 } else {
-                    rig.run_attempt_token.take()
-                };
-                let mut saved_pb_replay_path: Option<String> = None;
-                if self.menu.would_record_pb(
-                    &rig.stage_spec,
-                    res.total_time_s,
-                    &school_eval,
-                    attempt_token,
-                    practice_tainted,
-                ) {
-                    match rec.save_to_file(&pb_rpl_path) {
-                        Ok(()) => {
-                            saved_pb_replay_path =
-                                Some(pb_rpl_path.to_string_lossy().to_string());
+                    let pb_rpl_path = self.menu.replay_path_for_stage(&rig.stage_spec);
+                    let school_eval = evaluate_viewer_school_grade(
+                        &self.menu,
+                        self.school_tracker.as_ref(),
+                        res.total_time_s,
+                    );
+                    let practice_tainted = res.practice_tainted;
+                    // CRITICAL: never consume the Campaign/Hotseat one-shot attempt token on a
+                    // practice-tainted finish so pressing `[R]` still retains an official attempt!
+                    let attempt_token = if practice_tainted {
+                        None
+                    } else {
+                        rig.run_attempt_token.take()
+                    };
+                    let mut saved_pb_replay_path: Option<String> = None;
+                    if self.menu.would_record_pb(
+                        &rig.stage_spec,
+                        res.total_time_s,
+                        &school_eval,
+                        attempt_token,
+                        practice_tainted,
+                    ) {
+                        match rec.save_to_file(&pb_rpl_path) {
+                            Ok(()) => {
+                                saved_pb_replay_path =
+                                    Some(pb_rpl_path.to_string_lossy().to_string());
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "Warning: failed to save PB replay '{}': {err}",
+                                    pb_rpl_path.display()
+                                );
+                            }
                         }
-                        Err(err) => {
-                            eprintln!(
-                                "Warning: failed to save PB replay '{}': {err}",
-                                pb_rpl_path.display()
-                            );
+                        let stage_id = resolve_stage_id_from_spec(&rig.stage_spec);
+                        if stage_id != 0 {
+                            let car_slot =
+                                resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc)
+                                    .unwrap_or(0) as u16;
+                            let gho_path = pb_rpl_path.with_extension("gho");
+                            if let Some(parent) = gho_path.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            let gho =
+                                GhoGhostFile::from_replay_recording(&rec, stage_id, car_slot);
+                            if let Err(err) = fs::write(&gho_path, gho.encode_gho()) {
+                                eprintln!(
+                                    "Warning: failed to save PB ghost '{}': {err}",
+                                    gho_path.display()
+                                );
+                            }
                         }
                     }
-                    let stage_id = resolve_stage_id_from_spec(&rig.stage_spec);
-                    if stage_id != 0 {
-                        let car_slot =
-                            resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc)
-                                .unwrap_or(0) as u16;
-                        let gho_path = pb_rpl_path.with_extension("gho");
-                        if let Some(parent) = gho_path.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        let gho = GhoGhostFile::from_replay_recording(&rec, stage_id, car_slot);
-                        if let Err(err) = fs::write(&gho_path, gho.encode_gho()) {
-                            eprintln!(
-                                "Warning: failed to save PB ghost '{}': {err}",
-                                gho_path.display()
-                            );
-                        }
+                    let (is_pb, mode_banner) = self.menu.submit_finish_for_context(
+                        &rig.stage_spec,
+                        res.raw_time_s,
+                        res.penalties_s,
+                        res.split1_s,
+                        res.split2_s,
+                        &rig.sim.config.name,
+                        Some(&rig.car_sgc),
+                        Some(&rig.launching_profile_name),
+                        saved_pb_replay_path,
+                        rig.sim.damage(),
+                        school_eval,
+                        attempt_token,
+                        practice_tainted,
+                    );
+                    if is_pb && let Some(b) = rig.session.banner.as_mut() {
+                        b.title = "NEW PERSONAL BEST!".to_string();
                     }
-                }
-                let (is_pb, mode_banner) = self.menu.submit_finish_for_context(
-                    &rig.stage_spec,
-                    res.raw_time_s,
-                    res.penalties_s,
-                    res.split1_s,
-                    res.split2_s,
-                    &rig.sim.config.name,
-                    Some(&rig.car_sgc),
-                    Some(&rig.launching_profile_name),
-                    saved_pb_replay_path,
-                    rig.sim.damage(),
-                    school_eval,
-                    attempt_token,
-                    practice_tainted,
-                );
-                if is_pb && let Some(b) = rig.session.banner.as_mut() {
-                    b.title = "NEW PERSONAL BEST!".to_string();
-                }
-                if let (Some(note), Some(b)) = (mode_banner, rig.session.banner.as_mut()) {
-                    b.subtitle = note;
+                    if let (Some(note), Some(b)) = (mode_banner, rig.session.banner.as_mut()) {
+                        b.subtitle = note;
+                    }
                 }
             }
 
@@ -23346,6 +23360,70 @@ mod tests {
         assert!(app.setup_overlay.is_none());
         assert!(app.menu.open);
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn audit_r2_retirement_ui_and_submission_decoupling() {
+        let root = std::path::PathBuf::from("out/rbr_game");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_audit_r2_retire_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut menu = super::LauncherMenu::new(
+            &root,
+            tmp_dir.clone(),
+            None,
+            None,
+            "dry",
+            true,
+            true,
+        );
+        menu.active_run_mode = super::ActiveRunMode::SingleStage;
+        let token_before = menu.active_run_attempt_token();
+        let note =
+            menu.record_retirement_for_context(rbr_gameplay::StageRetireReason::TerminalDamage);
+        assert!(note.contains("TERMINAL DAMAGE"), "got {note}");
+        assert!(!note.contains("PRACTICE"), "clean retirement must not say PRACTICE: {note}");
+        assert_eq!(menu.active_run_attempt_token(), token_before, "retirement must keep retry token");
+        assert!(menu.records.get("Maps/track-41_O").is_none(), "retirement must not record PB");
+
+        let retired_res = rbr_gameplay::StageResult {
+            raw_time_s: 42.5,
+            penalties_s: 0.0,
+            total_time_s: 42.5,
+            split1_s: Some(25.0),
+            split2_s: None,
+            false_start: false,
+            resets_count: 0,
+            impact_count: 1,
+            tyres_changed: 0,
+            max_speed_kmh: 140.0,
+            fidelity_mode: super::FidelityMode::AuthenticNgp75,
+            practice_tainted: false,
+            retired_reason: Some(rbr_gameplay::StageRetireReason::TerminalDamage),
+        };
+        let ov = menu.build_post_stage_results(&retired_res, "Maps/track-41_O", "Harwood", None);
+        assert!(ov.title.contains("RETIRED") || ov.title.contains("DNF"), "got {}", ov.title);
+        assert_eq!(ov.total_time, "DNF");
+        assert_eq!(ov.standings_rows[0].1, "DNF");
+        assert!(ov.mode_badges.iter().any(|(b, _)| b.contains("TERMINAL DAMAGE")));
+        assert!(!ov.bulletins.iter().any(|b| b.contains("PRACTICE")));
+
+        // Rally School retirement records Failed (not PracticeOnly) and renders FAILED title.
+        menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 };
+        let _ = menu.record_retirement_for_context(rbr_gameplay::StageRetireReason::OffStage);
+        assert!(matches!(
+            menu.last_school_outcome,
+            Some(crate::menu::SchoolAttemptOutcome::Failed(_))
+        ));
+        let school_ov =
+            menu.build_post_stage_results(&retired_res, "Maps/track-83_M", "LESSON 1", None);
+        assert!(school_ov.title.contains("FAILED"), "got {}", school_ov.title);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

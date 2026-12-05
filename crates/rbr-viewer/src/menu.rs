@@ -28,7 +28,7 @@ use rbr_formats::vfs::{
 };
 use rbr_gameplay::{
     BannerKind, HotseatSession, RallyCampaign, RallySchoolCurriculum, SchoolMedal, StageBanner,
-    StageResult, format_stage_time,
+    StageResult, StageRetireReason, format_stage_time,
 };
 use rbr_physics::{
     CarPhysicsConfig, FfbSettings, StageCollision, StageSurface, StageSurfaceOutcome,
@@ -1725,6 +1725,22 @@ impl LauncherMenu {
             attempt_token,
             false,
         )
+    }
+
+    /// Records an authentic retail stage retirement (`RBR!0x00579df0`) without saving a PB,
+    /// ghost, Rally School medal, or consuming `active_run_attempt_token` (so pressing `[R]`
+    /// retains a retry attempt without mislabeling a clean retirement as practice-tainted).
+    pub fn record_retirement_for_context(&mut self, reason: StageRetireReason) -> String {
+        let label = reason.label();
+        self.last_school_outcome =
+            if matches!(self.active_run_mode, ActiveRunMode::RallySchool { .. }) {
+                Some(SchoolAttemptOutcome::Failed(label.to_string()))
+            } else {
+                None
+            };
+        let note = format!("{label} — PRESS [R] TO RETRY");
+        self.last_finish_note = Some(note.clone());
+        note
     }
 
     /// Submits a completed stage time using the actual driven `car_sgc` (for Service Park
@@ -3802,10 +3818,16 @@ impl LauncherMenu {
         let mut bulletins = Vec::new();
         let standings_title;
         let title;
+        let retired_reason = res.retired_reason;
+        let dnf_label = self.tr_ui("DNF_ABREV", "DNF");
 
         match self.active_run_mode {
             ActiveRunMode::RallyCampaign => {
-                title = self.tr_ui("HT_STAGE_RES", "STAGE COMPLETE // CHAMPIONSHIP");
+                title = if retired_reason.is_some() {
+                    format!("STAGE RETIRED // {dnf_label}")
+                } else {
+                    self.tr_ui("HT_STAGE_RES", "STAGE COMPLETE // CHAMPIONSHIP")
+                };
                 standings_title = self.tr_ui("OVERALLSTAND", "OVERALL RALLY STANDINGS");
                 if let Some(camp) = &self.active_campaign {
                     for (rank, st) in camp.standings.iter().take(7).enumerate() {
@@ -3833,7 +3855,11 @@ impl LauncherMenu {
                 }
             }
             ActiveRunMode::Hotseat => {
-                title = self.tr_ui("HT_STAGE_RES", "STAGE COMPLETE // HOTSEAT & RBC");
+                title = if retired_reason.is_some() {
+                    format!("STAGE RETIRED // {dnf_label}")
+                } else {
+                    self.tr_ui("HT_STAGE_RES", "STAGE COMPLETE // HOTSEAT & RBC")
+                };
                 standings_title = self.tr_ui("OVERALLSTAND", "HOTSEAT / RBC LEADERBOARD");
                 if let Some(hs) = &self.active_hotseat {
                     for (rank, d) in hs.sorted_standings().iter().take(6).enumerate() {
@@ -3858,6 +3884,17 @@ impl LauncherMenu {
             ActiveRunMode::RallySchool { lesson_idx } => {
                 title = match &self.last_school_outcome {
                     Some(SchoolAttemptOutcome::Failed(_)) => {
+                        if self.locale_code == LocaleCode::Eng {
+                            "RALLY SCHOOL EVALUATION // FAILED".to_string()
+                        } else {
+                            format!(
+                                "{} // {}",
+                                self.tr_ui("PERF_EVAL", "RALLY SCHOOL EVALUATION"),
+                                self.tr_ui("LESFAIL", "FAILED")
+                            )
+                        }
+                    }
+                    None if retired_reason.is_some() => {
                         if self.locale_code == LocaleCode::Eng {
                             "RALLY SCHOOL EVALUATION // FAILED".to_string()
                         } else {
@@ -3916,6 +3953,13 @@ impl LauncherMenu {
                                 MenuTone::Warning,
                             ));
                         }
+                        None if retired_reason.is_some() => {
+                            standings_rows.push((
+                                self.tr_ui("PERF_EVAL", "ATTEMPT RESULT"),
+                                self.tr_ui("LESFAIL", "FAILED"),
+                                MenuTone::Danger,
+                            ));
+                        }
                         None if res.practice_tainted => {
                             standings_rows.push((
                                 "PRACTICE ATTEMPT".to_string(),
@@ -3934,7 +3978,11 @@ impl LauncherMenu {
                 }
             }
             ActiveRunMode::SingleStage => {
-                title = self.tr_ui("HT_STAGE_RES", "STAGE COMPLETE // TIMING SHEET");
+                title = if retired_reason.is_some() {
+                    format!("STAGE RETIRED // {dnf_label}")
+                } else {
+                    self.tr_ui("HT_STAGE_RES", "STAGE COMPLETE // TIMING SHEET")
+                };
                 standings_title = self.tr_ui("OVERALLSTAND", "STAGE BENCHMARKS");
                 let stage_id = parse_track_id_from_spec(stage_spec);
                 let driver_label = launching_profile_name
@@ -3942,8 +3990,16 @@ impl LauncherMenu {
                     .unwrap_or_else(|| self.active_profile_name());
                 standings_rows.push((
                     format!("1. {}", driver_label.to_uppercase()),
-                    format_stage_time(res.total_time_s),
-                    MenuTone::Heading,
+                    if retired_reason.is_some() {
+                        dnf_label.clone()
+                    } else {
+                        format_stage_time(res.total_time_s)
+                    },
+                    if retired_reason.is_some() {
+                        MenuTone::Danger
+                    } else {
+                        MenuTone::Heading
+                    },
                 ));
                 if let Some(pb) = self.records.get(stage_spec) {
                     standings_rows.push((
@@ -3992,6 +4048,9 @@ impl LauncherMenu {
         }
 
         let mut mode_badges = Vec::new();
+        if let Some(reason) = retired_reason {
+            mode_badges.push((reason.label().to_string(), MenuTone::Danger));
+        }
         if res.practice_tainted {
             mode_badges.push(("PRACTICE - NO PB".to_string(), MenuTone::Warning));
         }
@@ -4009,7 +4068,11 @@ impl LauncherMenu {
             } else {
                 "0.0S".to_string()
             },
-            total_time: format_stage_time(res.total_time_s),
+            total_time: if retired_reason.is_some() {
+                dnf_label
+            } else {
+                format_stage_time(res.total_time_s)
+            },
             split1: res
                 .split1_s
                 .map_or_else(|| "--:--.--".to_string(), format_stage_time),

@@ -6806,6 +6806,11 @@ impl ReplayTheaterLayout {
             speed_cycle_rect = Some([sx, speed_pill_y, (right_cursor - sx).max(0.0), speed_pill_h]);
             right_cursor = sx - 8.0 * s;
         }
+        // Guarantee strict non-overlapping timeline clearance even at wide speed labels (`0.25x`)
+        // and wide localized `clean_hide` pills on sub-360p / high-scale viewports.
+        if right_cursor < left_cursor + 14.0 * s {
+            return None;
+        }
 
         let time_x = (right_cursor - time_w).max(left_cursor + 32.0 * s);
         let time_actual_w = (right_cursor - time_x).max(0.0);
@@ -11303,6 +11308,31 @@ mod tests {
                 lay.timeline_hit,
                 sr
             );
+        }
+        // Audit R2-L1: sub-360p / wide speed label (`0.25x`) must never overlap timeline & speed_cycle.
+        let mut narrow_slow = narrow_ov.clone();
+        narrow_slow.speed_scale = 0.25;
+        assert!(
+            super::ReplayTheaterLayout::compute(377.0, 200.0, &narrow_slow).is_none(),
+            "377x200 at 0.25x / 1.35x HUD scale must suppress replay bar rather than overlap"
+        );
+        for &(w, h) in &[(349.0f32, 360.0f32), (377.0, 200.0), (420.0, 240.0)] {
+            if let Some(lay) = super::ReplayTheaterLayout::compute(w, h, &narrow_slow)
+                && let Some(sr) = lay.speed_cycle_rect
+            {
+                assert!(
+                    lay.timeline_track[0] + lay.timeline_track[2] < sr[0] - 0.5,
+                    "timeline_track {:?} touched speed_cycle_rect {:?} at {w}x{h}",
+                    lay.timeline_track,
+                    sr
+                );
+                assert!(
+                    lay.timeline_hit[2] > 0.0 && lay.timeline_hit[0] + lay.timeline_hit[2] <= sr[0],
+                    "timeline_hit {:?} invalid/overlapped {:?} at {w}x{h}",
+                    lay.timeline_hit,
+                    sr
+                );
+            }
         }
     }
 }

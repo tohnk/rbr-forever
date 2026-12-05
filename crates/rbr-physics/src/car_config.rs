@@ -378,6 +378,10 @@ pub struct EngineConfig {
     pub inertia: f32,
     /// Turbocharged engine flag (`EngineType_NGP & 1 != 0`, or stock `Turbo != 0`).
     pub is_turbo: bool,
+    /// NGP 7.5 engine flag (`EngineType_NGP & 2 != 0`, `NGP.dll!0x1004ac30`).
+    /// When `false` (vanilla stock cars), NGP restores stock auto-clutch (`200..275 rad/s`),
+    /// stock clutch capacity (`900.0 N·m`), and stock alive-engine threshold (`40.0 rad/s`).
+    pub is_ngp_engine: bool,
     /// Anti-Lag System (ALS) enabled in setup (`Setup Engine -> Features_NGP & 1 != 0`).
     pub als_enabled: bool,
     /// Full setup `Engine -> Features_NGP` bitmask preserved losslessly across save/reload.
@@ -2855,6 +2859,7 @@ fn parse_engine(
         .clamp(0.06, 0.60);
 
     let engine_type_ngp = f64_eng("EngineType_NGP").map(saturating_u32_f64);
+    let is_ngp_engine = engine_type_ngp.is_some_and(|bits| (bits & 2) != 0);
     let is_turbo = match engine_type_ngp {
         Some(bits) => (bits & 1) != 0,
         None => f64_eng("Turbo").is_some_and(|v| v.is_finite() && v.abs() > 0.5),
@@ -2976,6 +2981,7 @@ fn parse_engine(
         drivetrain_loss,
         inertia,
         is_turbo,
+        is_ngp_engine,
         als_enabled,
         engine_features_ngp,
         torque_cut,

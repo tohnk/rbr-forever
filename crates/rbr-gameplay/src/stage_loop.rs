@@ -762,6 +762,9 @@ impl StageSession {
         self.impact_cooldown_s = 0.0;
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
+        self.total_steps = 0;
+        self.offstage_retire_countdown_s = None;
+        self.terminal_damage_timer_s = 0.0;
         self.practice_tainted = true;
         self.practice_sector = sector;
         self.stage_b_active_during_run |= matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
@@ -1240,6 +1243,7 @@ impl StageSession {
         self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
         self.outside_assistance_charged = true;
         self.offstage_retire_countdown_s = None;
+        self.terminal_damage_timer_s = 0.0;
         let result = StageResult {
             raw_time_s: self.race_time_s,
             penalties_s: self.penalties_s,
@@ -1654,5 +1658,18 @@ mod tests {
             s_dmg.phase,
             StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
         ));
+        // Audit R2-L2: `retire_now` clears `terminal_damage_timer_s`, and `jump_to_sector` clears
+        // `total_steps`, `offstage_retire_countdown_s`, and `terminal_damage_timer_s`.
+        assert_eq!(s_dmg.terminal_damage_timer_s, 0.0);
+        let mut s_jump = make_sess();
+        s_jump.update(&dead, &CarInputs::default(), 0.2);
+        s_jump.arm_offstage_retire();
+        assert!(s_jump.total_steps > 0);
+        assert!(s_jump.offstage_retire_countdown_s.is_some());
+        assert!(s_jump.terminal_damage_timer_s > 0.0);
+        assert!(s_jump.jump_to_sector(PracticeSector::Start, (Vec3::ZERO, Vec3::NEG_Y)).is_some());
+        assert_eq!(s_jump.total_steps, 0);
+        assert_eq!(s_jump.offstage_retire_countdown_s, None);
+        assert_eq!(s_jump.terminal_damage_timer_s, 0.0);
     }
 }

@@ -3119,6 +3119,7 @@ fn audit_pass1_ngp75_tyres_clutch_mech_diff_mass_damage_and_brake_init() {
         None,
     )
     .unwrap();
+    cfg.engine.is_ngp_engine = true;
     cfg.engine.idle_rpm = 1_000.0;
     let idle_omega = cfg.engine.idle_rpm * std::f32::consts::TAU / 60.0;
     let mut pt = PowertrainState::new(&cfg);
@@ -3264,6 +3265,206 @@ fn audit_pass1_ngp75_tyres_clutch_mech_diff_mass_damage_and_brake_init() {
         out_zero.wheel_drive_torque.iter().all(|t| t.abs() < 1e-4),
         "H5 dead clutch (health=0) must transmit 0 torque, got {:?}",
         out_zero.wheel_drive_torque
+    );
+
+    // R2-H1: Mechanical LSD subtracts outboard brake torque (eliminating 21.7x braking over-lock
+    // and clutch-in phantom lock) while allowing left-foot braking to load an airborne Torsen wheel.
+    let mut brk_cfg = fwd.clone();
+    brk_cfg.drive.front_diff.kind = DiffType::Mechanical;
+    brk_cfg.drive.front_diff.lock_accel = 0.50;
+    brk_cfg.drive.front_diff.lock_decel = 0.50;
+    brk_cfg.drive.front_diff.preload_torque = 25.0;
+    brk_cfg.drive.max_brake_pressure_front = 5_000_000.0;
+    // Measure actual front brake torque produced at `brake = 1.0`, `omega = [55, 45, 50, 50] rad/s`.
+    let mut pt_probe = PowertrainState::new(&brk_cfg);
+    pt_probe.engine_omega = 300.0;
+    let probe = step_powertrain(
+        &brk_cfg,
+        &mut pt_probe,
+        &mut VehicleDamageState::default(),
+        PowertrainStepInput {
+            wheel_omega: [55.0, 45.0, 50.0, 50.0],
+            brake: 1.0,
+            clutch: 1.0,
+            auto_clutch: false,
+            dt: 1.0 / 300.0,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let t_brk_fl = probe.wheel_brake_torque_max[0];
+    let t_brk_fr = probe.wheel_brake_torque_max[1];
+    assert!(t_brk_fl > 300.0 && t_brk_fr > 300.0, "expected substantial brake torque, got {t_brk_fl}/{t_brk_fr}");
+    // Clutch-depressed grounded braking: `base = +t_brk` (`T_drive = 0`), so `|base - t_brk| = 0`
+    // and mechanical LSD transfer must fall back to `preload = 25 Nm` (zero phantom lock!).
+    let mut pt_cb = PowertrainState::new(&brk_cfg);
+    pt_cb.engine_omega = 300.0;
+    pt_cb.last_wheel_reaction_torque_nm = Some([t_brk_fl, t_brk_fr, 0.0, 0.0]);
+    let out_cb = step_powertrain(
+        &brk_cfg,
+        &mut pt_cb,
+        &mut VehicleDamageState::default(),
+        PowertrainStepInput {
+            wheel_omega: [55.0, 45.0, 50.0, 50.0],
+            brake: 1.0,
+            clutch: 1.0,
+            auto_clutch: false,
+            dt: 1.0 / 300.0,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let transfer_cb = 0.5 * (out_cb.wheel_drive_torque[1] - out_cb.wheel_drive_torque[0]);
+    assert!(
+        (transfer_cb - 25.0).abs() < 1.0,
+        "R2-H1 clutch-in braking must stay at preload (25 Nm), got {transfer_cb:.2} Nm"
+    );
+    // Grounded braking with `-100 Nm` engine braking per wheel: `base = t_brk + 100`, so
+    // `reaction = 100 Nm` -> `bias_transfer = (3*100 - 100)/4 = 50 Nm` (not ~500+ Nm!).
+    let mut pt_eb = PowertrainState::new(&brk_cfg);
+    pt_eb.engine_omega = 300.0;
+    pt_eb.last_wheel_reaction_torque_nm = Some([t_brk_fl + 100.0, t_brk_fr + 100.0, 0.0, 0.0]);
+    let out_eb = step_powertrain(
+        &brk_cfg,
+        &mut pt_eb,
+        &mut VehicleDamageState::default(),
+        PowertrainStepInput {
+            wheel_omega: [55.0, 45.0, 50.0, 50.0],
+            brake: 1.0,
+            throttle: 0.0,
+            auto_clutch: false,
+            dt: 1.0 / 300.0,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let transfer_eb = 0.5 * (out_eb.wheel_drive_torque[1] - out_eb.wheel_drive_torque[0]);
+    assert!(
+        (transfer_eb - 50.0).abs() < 2.0,
+        "R2-H1 engine-braking + brake cancellation must yield ~50 Nm bias transfer, got {transfer_eb:.2} Nm"
+    );
+    // Airborne 1-wheel lift with left-foot braking (`FL` locked at omega=0, `base=0`, `t_brk > 300`;
+    // `FR` grounded `base = -600`): static caliper loads Torsen well above preload (25 Nm)!
+    let mut pt_lfb = PowertrainState::new(&brk_cfg);
+    pt_lfb.engine_omega = 400.0;
+    pt_lfb.last_wheel_reaction_torque_nm = Some([0.0, -600.0, 0.0, 0.0]);
+    let out_lfb = step_powertrain(
+        &brk_cfg,
+        &mut pt_lfb,
+        &mut VehicleDamageState::default(),
+        PowertrainStepInput {
+            wheel_omega: [0.0, 20.0, 20.0, 20.0],
+            throttle: 1.0,
+            brake: 0.5,
+            car_speed_mps: 10.0,
+            auto_clutch: false,
+            dt: 1.0 / 300.0,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let transfer_lfb = 0.5 * (out_lfb.wheel_drive_torque[0] - out_lfb.wheel_drive_torque[1]);
+    assert!(
+        transfer_lfb > 60.0,
+        "R2-H1 left-foot braking airborne wheel must load Torsen above preload (25 Nm), got {transfer_lfb:.2} Nm"
+    );
+
+    // R2-M1: Stock car (`is_ngp_engine == false`) uses vanilla `200..275 rad/s` auto-clutch,
+    // `900.0 Nm` clutch capacity, and `40.0 rad/s` alive threshold.
+    let mut stock = cfg.clone();
+    stock.engine.is_ngp_engine = false;
+    stock.engine.idle_rpm = 1_000.0;
+    stock.engine.max_torque_nm = 600.0;
+    let mut pt_st = PowertrainState::new(&stock);
+    pt_st.engine_omega = 237.5; // midpoint of vanilla 200..275 rad/s (well above NGP 0.95*idle)
+    pt_st.auto_clutch_pedal = 0.0;
+    let _ = step_powertrain(
+        &stock,
+        &mut pt_st,
+        &mut VehicleDamageState::default(),
+        PowertrainStepInput {
+            wheel_omega: [0.0; 4],
+            throttle: 0.5,
+            auto_clutch: true,
+            dt: 1.0 / 300.0,
+            ..PowertrainStepInput::default()
+        },
+    );
+    assert!(
+        (pt_st.auto_clutch_pedal - 0.5).abs() < 0.02,
+        "R2-M1 stock car auto-clutch must be ~0.5 at 237.5 rad/s, got {}",
+        pt_st.auto_clutch_pedal
+    );
+    // Stock clutch capacity capped at 900 Nm (not 3 * 600 = 1800 Nm).
+    let mut pt_cap_stock = PowertrainState::new(&stock);
+    pt_cap_stock.engine_omega = 500.0;
+    let out_cap_stock = step_powertrain(
+        &stock,
+        &mut pt_cap_stock,
+        &mut VehicleDamageState::default(),
+        PowertrainStepInput {
+            wheel_omega: [0.0; 4],
+            throttle: 1.0,
+            auto_clutch: false,
+            dt: 1.0 / 300.0,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let ratio = stock.drive.total_ratio(2);
+    let eta = 1.0 - stock.engine.drivetrain_loss;
+    let total_stock_tq: f32 = out_cap_stock.wheel_drive_torque.iter().sum();
+    assert!(
+        (total_stock_tq - 900.0 * ratio * eta).abs() < 50.0,
+        "R2-M1 stock clutch cap must clamp near 900*ratio*eta ({:.1}), got {:.1}",
+        900.0 * ratio * eta,
+        total_stock_tq
+    );
+    // Stock alive-omega threshold stays at 40.0 rad/s (not 0.375 * idle_omega = 78.5 rad/s).
+    let mut high_idle_stock = stock.clone();
+    high_idle_stock.engine.idle_rpm = 2_000.0;
+    let mut high_idle_ngp = high_idle_stock.clone();
+    high_idle_ngp.engine.is_ngp_engine = true;
+    let mut pt_water_stock = PowertrainState::new(&high_idle_stock);
+    let mut pt_water_ngp = PowertrainState::new(&high_idle_ngp);
+    pt_water_stock.engine_omega = 60.0; // > 40.0 (stock alive) but < 78.5 (NGP not alive)
+    pt_water_ngp.engine_omega = 60.0;
+    let water_in = PowertrainStepInput {
+        water_depth_m: 1.0,
+        throttle: 1.0,
+        dt: 0.05,
+        ..PowertrainStepInput::default()
+    };
+    let _ = step_powertrain(&high_idle_stock, &mut pt_water_stock, &mut VehicleDamageState::default(), water_in);
+    let _ = step_powertrain(&high_idle_ngp, &mut pt_water_ngp, &mut VehicleDamageState::default(), water_in);
+    assert!(
+        pt_water_stock.water_intake_load > pt_water_ngp.water_intake_load * 5.0,
+        "R2-M1 stock alive threshold (40 rad/s) must differ from NGP (0.375*idle): stock={} ngp={}",
+        pt_water_stock.water_intake_load,
+        pt_water_ngp.water_intake_load
+    );
+
+    // R2-M2: Viscous diff retains `lock_accel` under coast/decel even when `lock_decel == 0.0`.
+    let mut visc = fwd.clone();
+    visc.drive.front_diff.kind = DiffType::Viscous;
+    visc.drive.front_diff.lock_accel = 0.50;
+    visc.drive.front_diff.lock_decel = 0.0;
+    visc.drive.front_diff.preload_torque = 0.0;
+    let mut pt_v = PowertrainState::new(&visc);
+    pt_v.engine_omega = 300.0;
+    let out_v = step_powertrain(
+        &visc,
+        &mut pt_v,
+        &mut VehicleDamageState::default(),
+        PowertrainStepInput {
+            wheel_omega: [60.0, 20.0, 20.0, 20.0],
+            throttle: 0.0,
+            car_speed_mps: 15.0,
+            auto_clutch: false,
+            dt: 1.0 / 300.0,
+            ..PowertrainStepInput::default()
+        },
+    );
+    let visc_axle = out_v.wheel_drive_torque[0] + out_v.wheel_drive_torque[1];
+    let visc_transfer = 0.5 * (out_v.wheel_drive_torque[1] - out_v.wheel_drive_torque[0]);
+    assert!(
+        visc_axle < -10.0 && visc_transfer > 100.0,
+        "R2-M2 viscous diff must lock on decel (axle={visc_axle:.1}, transfer={visc_transfer:.1})"
     );
     let _ = StageSurface::Tarmac;
 }
