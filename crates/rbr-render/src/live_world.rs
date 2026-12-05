@@ -350,6 +350,7 @@ fn load_character_cached(
                 animated_char_idx: Some(char_idx),
                 source_prop_id: None,
                 car_wear_flags: 0,
+                car_view_scope: crate::scene::CarViewScope::Both,
             });
             continue;
         }
@@ -413,6 +414,7 @@ fn load_character_cached(
                 animated_char_idx: Some(char_idx),
                 source_prop_id: None,
                 car_wear_flags: 0,
+                car_view_scope: crate::scene::CarViewScope::Both,
             });
         }
     }

@@ -83,6 +83,7 @@ fn make_draw(vbase: u32, ibase: u32, index_count: u32) -> DrawSurface {
         animated_char_idx: None,
         source_prop_id: None,
         car_wear_flags: 0,
+        car_view_scope: rbr_render::CarViewScope::Both,
     }
 }
 
@@ -510,5 +511,161 @@ fn p6_real_stage_day_wet_night_btb_renders() {
         let _ = save_png(out_dir.join("p6_t1_btb_bareyo.png"), 1280, 720, &btb_rgba);
         let non_black = (0..1280 * 720).filter(|&i| pixel_luma(&btb_rgba, i) > 8.0).count();
         assert!(non_black > 400_000, "BTB Bareyo must render cleanly (non_black={non_black})");
+    }
+}
+
+#[test]
+fn p6_director_dof_zero_delta_off_depth_selective_blur_on_and_reload_reset() {
+    use rbr_render::DepthOfFieldParams;
+
+    // Build a synthetic scene with a high-contrast 8×8 checkerboard texture on TWO planes:
+    // - Left half at `z = 6.0 m` (in-focus foreground plane)
+    // - Right half at `z = 40.0 m` (out-of-focus background plane)
+    let mut scene = SceneData::new();
+    let tex_w = 64u32;
+    let mut checker = vec![0u8; (tex_w * tex_w * 4) as usize];
+    for y in 0..tex_w {
+        for x in 0..tex_w {
+            let on = ((x / 4) + (y / 4)) % 2 == 0;
+            let c = if on { 245u8 } else { 15u8 };
+            let o = ((y * tex_w + x) * 4) as usize;
+            checker[o..o + 4].copy_from_slice(&[c, c, c, 255]);
+        }
+    }
+    let tex_idx = scene.push_texture(rbr_render::scene::TextureAsset::Rgba8 {
+        name: "dof_checker".to_string(),
+        width: tex_w,
+        height: tex_w,
+        data: checker,
+    });
+
+    let mut push_plane = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32, uv_rep: f32| {
+        let vb = scene.vertices.len() as u32;
+        scene.vertices.extend_from_slice(&[
+            GpuVertex { position: [x0, y0, z], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+            GpuVertex { position: [x1, y0, z], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [uv_rep, 0.0], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+            GpuVertex { position: [x1, y1, z], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [uv_rep, uv_rep], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+            GpuVertex { position: [x0, y1, z], normal: [0.0, 0.0, -1.0], color: [1.0; 4], uv0: [0.0, uv_rep], uv1: [0.0; 2], uv2: [0.0; 2], uv3: [0.0; 2] },
+        ]);
+        let ib = scene.indices.len() as u32;
+        // LH Y-up front-facing CW winding when viewed from origin toward `+Z`.
+        scene.indices.extend_from_slice(&[0, 2, 1, 0, 3, 2]);
+        let mut draw = make_draw(vb, ib, 6);
+        draw.tex0 = tex_idx;
+        draw.bounds_center = Vec3::new((x0 + x1) * 0.5, (y0 + y1) * 0.5, z);
+        draw.bounds_min = Vec3::new(x0, y0, z - 0.1);
+        draw.bounds_max = Vec3::new(x1, y1, z + 0.1);
+        scene.draws.push(draw);
+    };
+    // Left half foreground at z = 6 m (`x ∈ [-4.5, -0.3]`), right half background at z = 40 m (`x ∈ [2.0, 32.0]`).
+    push_plane(-4.5, -0.3, -2.6, 2.6, 6.0, 2.5);
+    push_plane(2.0, 32.0, -18.0, 18.0, 40.0, 2.5);
+
+    let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0), 60.0);
+    let region_edge_energy = |rgba: &[u8], w: u32, x0: u32, x1: u32, y0: u32, y1: u32| -> f64 {
+        let mut sum = 0.0f64;
+        let mut n = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let a = pixel_luma(rgba, (y * w + x) as usize) as f64;
+                let b = pixel_luma(rgba, (y * w + x + 1) as usize) as f64;
+                sum += (a - b).abs();
+                n += 1;
+            }
+        }
+        sum / n.max(1) as f64
+    };
+
+    for msaa in [1u32, 4u32] {
+        let cfg = RendererConfig {
+            msaa_samples: msaa,
+            bloom_enabled: false,
+            ..RendererConfig::default()
+        };
+        let mut r = Renderer::new_headless_with_config(&scene, cfg).expect("renderer");
+        let base_pipes = r.pipelines_compiled();
+
+        // 1. DOF OFF: bit-identical baseline & tiny target safety (`1×1`, `2×2`, `3×3`).
+        let base = r.render_to_rgba8(320, 180, &cam).expect("dof off base");
+        r.set_depth_of_field(DepthOfFieldParams {
+            focus_dist_m: 6.0,
+            strength: 0.0,
+        });
+        let off2 = r.render_to_rgba8(320, 180, &cam).expect("dof off explicit");
+        assert_eq!(count_diff_pixels(&base, &off2, 0), 0, "DOF strength=0 must be bit-identical");
+
+        // 2. DOF ON focused at 6.0 m: foreground stays sharp while z=40 m background blurs markedly.
+        r.set_depth_of_field(DepthOfFieldParams {
+            focus_dist_m: 6.0,
+            strength: 0.85,
+        });
+        let dof_on = r.render_to_rgba8(320, 180, &cam).expect("dof on");
+        let fg_base = region_edge_energy(&base, 320, 35, 130, 40, 140);
+        let fg_dof = region_edge_energy(&dof_on, 320, 35, 130, 40, 140);
+        let bg_base = region_edge_energy(&base, 320, 190, 285, 40, 140);
+        let bg_dof = region_edge_energy(&dof_on, 320, 190, 285, 40, 140);
+        assert!(
+            fg_base > 10.0 && bg_base > 10.0,
+            "msaa={msaa}: baseline checker planes must have strong contrast (fg={fg_base:.1}, bg={bg_base:.1})"
+        );
+        assert!(
+            bg_dof < bg_base * 0.65,
+            "msaa={msaa}: out-of-focus background edge energy must drop markedly (bg_base={bg_base:.2} -> bg_dof={bg_dof:.2})"
+        );
+        assert!(
+            fg_dof > fg_base * 0.70,
+            "msaa={msaa}: in-focus foreground plane must stay sharp (fg_base={fg_base:.2} -> fg_dof={fg_dof:.2})"
+        );
+
+        // Tiny target guard with DOF active must never panic or fail validation.
+        for (tw, th) in [(1, 1), (2, 2), (3, 3)] {
+            let tiny = r.render_to_rgba8(tw, th, &cam).expect("tiny dof target");
+            assert_eq!(tiny.len(), (tw * th * 4) as usize);
+        }
+
+        // 3. Post-tonemap overlay (menu) stays unaffected when DOF is requested.
+        let menu = MenuOverlayState {
+            active_tab: MenuTab::SingleStage,
+            stages: Vec::new(),
+            cars: Vec::new(),
+            selected_stage: 0,
+            selected_car: 0,
+            focus: MenuFocusPane::Stages,
+            condition_label: "DRY".to_string(),
+            countdown_enabled: true,
+            ghost_enabled: false,
+            has_pb_replay: false,
+            status_message: Some("HUD STAYS CRISP".to_string()),
+            hovered_tab: None,
+            hovered_row: None,
+            panel: None,
+            stage_minimap: None,
+            car_preview: None,
+        };
+        r.set_menu(Some(menu));
+        let menu_dof = r.render_to_rgba8(320, 180, &cam).expect("menu with dof");
+        r.set_depth_of_field(DepthOfFieldParams::default());
+        let menu_off = r.render_to_rgba8(320, 180, &cam).expect("menu without dof");
+        assert_eq!(
+            count_diff_pixels(&menu_dof, &menu_off, 0),
+            0,
+            "msaa={msaa}: overlay_active must suppress DOF cleanly"
+        );
+        r.set_menu(None);
+
+        // 4. `reload_scene` resets `dof_params` to OFF and compiles `0` extra pipelines.
+        r.set_depth_of_field(DepthOfFieldParams {
+            focus_dist_m: 6.0,
+            strength: 0.9,
+        });
+        r.reload_scene(&scene);
+        assert_eq!(r.pipelines_compiled(), base_pipes, "reload_scene must compile 0 extra pipelines");
+        assert!(!r.depth_of_field().is_active(), "reload_scene must reset DOF to OFF");
+        let after_reload = r.render_to_rgba8(320, 180, &cam).expect("after reload");
+        assert_eq!(
+            count_diff_pixels(&base, &after_reload, 0),
+            0,
+            "msaa={msaa}: reloaded frame must match DOF-off baseline"
+        );
     }
 }

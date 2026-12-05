@@ -321,6 +321,7 @@ pub fn load_stage_with_cache(
                 animated_char_idx: None,
                 source_prop_id: None,
                 car_wear_flags: 0,
+                car_view_scope: crate::scene::CarViewScope::Both,
             });
         }
     }
@@ -682,6 +683,7 @@ fn push_simple_mesh(
         animated_char_idx: None,
         source_prop_id: None,
         car_wear_flags: 0,
+        car_view_scope: crate::scene::CarViewScope::Both,
     });
 }
 

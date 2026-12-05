@@ -13,8 +13,11 @@ use rbr_formats::sgc::SgcDetachablePanelKind;
 use wgpu::util::DeviceExt;
 
 use crate::asset_cache::LoadCacheStats;
-use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
+use crate::camera::{Camera, DEPTH_CLEAR, FAR_PLANE, FrustumPlanes, aabb_distance_sq};
 use crate::effects::{EffectsRenderer, WheelEffectInput};
+use crate::env_cubemap::{
+    AtmosphereCubeKey, ENV_CUBE_MAX_MIP, EnvCubemapRenderer, compute_env_face_view_proj,
+};
 use crate::hud::{
     HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, SetupOverlayState,
     UiLocaleLabels, car_turntable_rects,
@@ -25,14 +28,15 @@ use crate::mirror::{
 };
 use crate::particle_atlas::ShippedSpriteAtlases;
 use crate::postprocess::{
-    HDR_FORMAT, PostProcessRenderer, adapter_supports_hdr_msaa_4x, sanitize_msaa_samples,
+    DepthOfFieldParams, HDR_FORMAT, PostProcessRenderer, adapter_supports_hdr_msaa_4x,
+    sanitize_msaa_samples,
 };
 use crate::scene::{
-    AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CharacterBehaviorKind, CrewRole,
-    DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DetachedPanelPose, DynamicPropRenderItem,
-    FrameRenderStats, GpuInstance, GpuVertex, LodClass, MAX_MODEL_SLOTS, RenderLayer,
-    Rgba8MipLevel, STEERING_WHEEL_SLOT, SceneData, StartClockDisplayState, TextureAsset,
-    VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, downsample_rgba8_box,
+    AnimatedCharacterInstance, Atmosphere, BtbShaderMode, CarViewScope, CharacterBehaviorKind,
+    CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DetachedPanelPose,
+    DynamicPropRenderItem, FrameRenderStats, GpuInstance, GpuVertex, LodClass, MAX_MODEL_SLOTS,
+    RenderLayer, Rgba8MipLevel, STEERING_WHEEL_SLOT, SceneData, StartClockDisplayState,
+    TextureAsset, VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, downsample_rgba8_box,
 };
 use crate::turntable::{CarTurntableRenderer, TurntableCarKey, TurntablePose};
 use crate::windscreen::{WindscreenOverlayInput, WindscreenRenderer};
@@ -96,6 +100,7 @@ struct FrameUniform {
     headlight_params: [f32; 4],
     car_wear_mud: [f32; 4],
     car_window_cracks: [f32; 4],
+    env_params: [f32; 4],
     models: [[[f32; 4]; 4]; MAX_MODEL_SLOTS],
 }
 
@@ -206,6 +211,7 @@ struct GpuDraw {
     crew_role: Option<CrewRole>,
     is_rearview_mirror: bool,
     is_player_car: bool,
+    car_view_scope: CarViewScope,
     start_clock_lamp: Option<bool>,
     source_prop_id: Option<u32>,
 }
@@ -252,6 +258,7 @@ struct GpuInstancedGroup {
 struct InstancedPassSlices {
     shadow: [Range<u32>; SHADOW_CASCADE_COUNT],
     mirror: Range<u32>,
+    env_cube: [Range<u32>; 6],
     main: Range<u32>,
     main_vis_min: glam::Vec3,
     main_vis_max: glam::Vec3,
@@ -290,6 +297,8 @@ struct SceneGpuResources {
     char_draw_indices: Vec<Vec<usize>>,
     headlight_anchors: HeadlightAnchors,
     has_3d_mirror_mesh: bool,
+    has_interior_cockpit_draws: bool,
+    has_player_car: bool,
 }
 
 /// GPU-resident scene and render pipelines backed by `wgpu`.
@@ -361,9 +370,12 @@ pub struct Renderer {
     car_is_dynamic: bool,
     car_wheel_pivots: [glam::Vec3; 4],
     car_steering_node_matrix: Option<glam::Mat4>,
+    car_interior_steering_node_matrix: Option<glam::Mat4>,
     steer_wheel_angle_rad: f32,
     car_wiper_left_node: Option<(glam::Mat4, f32)>,
     car_wiper_right_node: Option<(glam::Mat4, f32)>,
+    car_interior_wiper_left_node: Option<(glam::Mat4, f32)>,
+    car_interior_wiper_right_node: Option<(glam::Mat4, f32)>,
     wiper_angle_rad: f32,
     car_panel_pivots: [glam::Vec3; 7],
     detached_panels: [DetachedPanelPose; 7],
@@ -378,6 +390,7 @@ pub struct Renderer {
     lm_driver_config: LmDriverConfig,
     driver_anim: DriverAnimInput,
     hide_driver_in_cockpit: bool,
+    cockpit_interior_mode: bool,
     start_clock_matrix: Option<glam::Mat4>,
     start_clock_state: StartClockDisplayState,
     car_interior_mirror_pos: Option<glam::Vec3>,
@@ -385,8 +398,10 @@ pub struct Renderer {
     mirror_enabled: bool,
     virtual_mirror_visible: bool,
     mirror_renderer: RearviewMirrorRenderer,
+    env_cubemap: EnvCubemapRenderer,
     ghost_wheel_pivots: [glam::Vec3; 4],
     postprocess: PostProcessRenderer,
+    dof_params: DepthOfFieldParams,
     live_world_renderer: LiveWorldRenderer,
     effects_renderer: EffectsRenderer,
     windscreen_renderer: WindscreenRenderer,
@@ -514,6 +529,22 @@ impl Renderer {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -929,6 +960,14 @@ impl Renderer {
                     ],
                 })
             });
+        let env_cubemap = EnvCubemapRenderer::new(
+            &device,
+            &queue,
+            &frame_bgl,
+            &shadow_array_view,
+            &shadow_sampler,
+            std::mem::size_of::<FrameUniform>() as u64,
+        );
         let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("frame_bg"),
             layout: &frame_bgl,
@@ -944,6 +983,14 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&env_cubemap.env_cube_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&env_cubemap.env_sampler),
                 },
             ],
         });
@@ -1030,6 +1077,8 @@ impl Renderer {
             &tex_bgl,
             &shadow_array_view,
             &shadow_sampler,
+            &env_cubemap.env_cube_view,
+            &env_cubemap.env_sampler,
             &sampler,
             &default_white_view,
             config.color_format,
@@ -1065,9 +1114,9 @@ impl Renderer {
         let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
-        // all persistent sub-renderers (`29` at MSAA 1×, `32` at MSAA 4× with 1× mirror variants).
+        // all persistent sub-renderers (`31` at MSAA 1×, `34` at MSAA 4× with 1× mirror variants).
         let core_pipelines = if mirror_pipelines_1x.is_some() { 12u64 } else { 9u64 };
-        let sub_pipelines = 1 + 1 + 2 + 1 + 4 + 1 + 10;
+        let sub_pipelines = 1 + 1 + 1 + 2 + 1 + 5 + 1 + 10;
         let pipelines_compiled = core_pipelines + sub_pipelines;
         let loaded_game_root = scene.game_root.clone();
         let game_root_atlas_uploads = u64::from(loaded_game_root.is_some());
@@ -1127,9 +1176,12 @@ impl Renderer {
             car_is_dynamic: scene.car_is_dynamic,
             car_wheel_pivots: scene.car_wheel_pivots,
             car_steering_node_matrix: scene.car_steering_node_matrix,
+            car_interior_steering_node_matrix: scene.car_interior_steering_node_matrix,
             steer_wheel_angle_rad: 0.0,
             car_wiper_left_node: scene.car_wiper_left_node,
             car_wiper_right_node: scene.car_wiper_right_node,
+            car_interior_wiper_left_node: scene.car_interior_wiper_left_node,
+            car_interior_wiper_right_node: scene.car_interior_wiper_right_node,
             wiper_angle_rad: 0.0,
             car_panel_pivots: scene.car_panel_pivots,
             detached_panels: [DetachedPanelPose::default(); 7],
@@ -1144,6 +1196,7 @@ impl Renderer {
             lm_driver_config,
             driver_anim: DriverAnimInput::default(),
             hide_driver_in_cockpit: false,
+            cockpit_interior_mode: false,
             start_clock_matrix: scene.start_clock_matrix,
             start_clock_state: StartClockDisplayState::default(),
             car_interior_mirror_pos: scene.car_crew_anchors.interior_mirror_pos,
@@ -1151,8 +1204,10 @@ impl Renderer {
             mirror_enabled: true,
             virtual_mirror_visible: false,
             mirror_renderer,
+            env_cubemap,
             ghost_wheel_pivots: scene.ghost_wheel_pivots,
             postprocess,
+            dof_params: DepthOfFieldParams::default(),
             live_world_renderer,
             effects_renderer,
             windscreen_renderer,
@@ -1193,6 +1248,7 @@ impl Renderer {
                 root,
             );
             self.hud_renderer.reload_icon_atlas(&self.queue, root);
+            self.hud_renderer.reload_countdown_atlas(&self.queue, root);
             self.lm_driver_config = root.map(load_lm_driver_config).unwrap_or_default();
             self.loaded_game_root = scene.game_root.clone();
             self.game_root_atlas_uploads += 1;
@@ -1238,9 +1294,12 @@ impl Renderer {
         self.car_is_dynamic = scene.car_is_dynamic;
         self.car_wheel_pivots = scene.car_wheel_pivots;
         self.car_steering_node_matrix = scene.car_steering_node_matrix;
+        self.car_interior_steering_node_matrix = scene.car_interior_steering_node_matrix;
         self.steer_wheel_angle_rad = 0.0;
         self.car_wiper_left_node = scene.car_wiper_left_node;
         self.car_wiper_right_node = scene.car_wiper_right_node;
+        self.car_interior_wiper_left_node = scene.car_interior_wiper_left_node;
+        self.car_interior_wiper_right_node = scene.car_interior_wiper_right_node;
         self.wiper_angle_rad = 0.0;
         self.car_panel_pivots = scene.car_panel_pivots;
         self.detached_panels = [DetachedPanelPose::default(); 7];
@@ -1254,6 +1313,7 @@ impl Renderer {
         self.animated_characters = scene.animated_characters.clone();
         self.driver_anim = DriverAnimInput::default();
         self.hide_driver_in_cockpit = false;
+        self.cockpit_interior_mode = false;
         self.start_clock_matrix = scene.start_clock_matrix;
         self.start_clock_state = StartClockDisplayState::default();
         self.car_interior_mirror_pos = scene.car_crew_anchors.interior_mirror_pos;
@@ -1265,6 +1325,7 @@ impl Renderer {
         self.menu_state = None;
         self.loading_state = None;
         self.setup_state = None;
+        self.dof_params = DepthOfFieldParams::default();
 
         self.effects_renderer.reset_for_scene(
             scene.atmosphere.weather_kind.is_snow(),
@@ -1274,6 +1335,7 @@ impl Renderer {
         self.live_world_renderer.clear_transient_scene_state();
         self.hud_renderer.clear_last_quad_count();
         self.turntable_renderer.clear_car();
+        self.env_cubemap.reset_for_scene();
 
         self.scene_reloads += 1;
         self.pipelines_reused += self.pipelines_compiled;
@@ -1378,12 +1440,14 @@ impl Renderer {
         self.live_world_renderer.clear_dynamic_props();
         self.knocked_props.clear();
         self.reset_triggered_characters();
+        self.env_cubemap.reset_for_scene();
     }
 
     /// Breaks continuous skidmark ribbon anchors across vehicle teleports (Call-for-Help /
     /// spectator recovery) so grounded wheels never bridge a stretched skidmark across the jump.
     pub fn break_skid_anchors(&mut self) {
         self.effects_renderer.break_skid_anchors();
+        self.env_cubemap.reset_for_scene();
     }
 
     /// Resets proximity-triggered trackside character/wildlife timestamps (e.g. on stage restart
@@ -1774,9 +1838,24 @@ impl Renderer {
         self.refresh_steering_and_panel_models();
     }
 
+    fn effective_cockpit_interior_mode(&self) -> bool {
+        self.cockpit_interior_mode
+            && self
+                .scene_gpu
+                .as_ref()
+                .is_some_and(|s| s.has_interior_cockpit_draws)
+    }
+
     fn refresh_steering_and_panel_models(&mut self) {
         let body_mat = self.models[1];
-        if let Some(node_m) = self.car_steering_node_matrix {
+        let use_interior = self.effective_cockpit_interior_mode();
+        let active_steering = if use_interior {
+            self.car_interior_steering_node_matrix
+                .or(self.car_steering_node_matrix)
+        } else {
+            self.car_steering_node_matrix
+        };
+        if let Some(node_m) = active_steering {
             // In LH `.sgc` space (+X left, +Y up, -Z forward), rotating around +Z by `-angle`
             // moves the top of the steering wheel (+Y) toward +X (left).
             self.models[STEERING_WHEEL_SLOT as usize] =
@@ -1798,13 +1877,25 @@ impl Renderer {
                 self.models[slot] = body_mat;
             }
         }
-        if let Some((node_m, sign)) = self.car_wiper_left_node {
+        let active_wiper_l = if use_interior {
+            self.car_interior_wiper_left_node
+                .or(self.car_wiper_left_node)
+        } else {
+            self.car_wiper_left_node
+        };
+        if let Some((node_m, sign)) = active_wiper_l {
             self.models[WIPER_LEFT_SLOT as usize] =
                 body_mat * node_m * glam::Mat4::from_rotation_z(sign * self.wiper_angle_rad);
         } else {
             self.models[WIPER_LEFT_SLOT as usize] = body_mat;
         }
-        if let Some((node_m, sign)) = self.car_wiper_right_node {
+        let active_wiper_r = if use_interior {
+            self.car_interior_wiper_right_node
+                .or(self.car_wiper_right_node)
+        } else {
+            self.car_wiper_right_node
+        };
+        if let Some((node_m, sign)) = active_wiper_r {
             self.models[WIPER_RIGHT_SLOT as usize] =
                 body_mat * node_m * glam::Mat4::from_rotation_z(sign * self.wiper_angle_rad);
         } else {
@@ -1938,6 +2029,53 @@ impl Renderer {
     /// camera clipping in driver-eye `Cockpit` view (`HedgeHog3D.dll!0x10007620`).
     pub fn set_hide_driver_in_cockpit(&mut self, hide: bool) {
         self.hide_driver_in_cockpit = hide;
+    }
+
+    /// Switches between retail exterior (`e_*`) and high-LOD interior (`i_*`) car model buckets
+    /// (`HedgeHog3D.dll!0x1001e090`), automatically falling back to exterior draws if the active
+    /// scene contains zero `InteriorOnly` draws. Also updates steering wheel & wiper spindle slots
+    /// (`11, 20, 21`) to the active `e_*` vs `i_*` `NodeTM`.
+    pub fn set_cockpit_interior_mode(&mut self, interior: bool) {
+        self.cockpit_interior_mode = interior;
+        self.refresh_steering_and_panel_models();
+    }
+
+    /// Returns whether the active scene contains dedicated `i_*` interior cockpit draws.
+    #[must_use]
+    pub fn has_interior_cockpit(&self) -> bool {
+        self.scene_gpu
+            .as_ref()
+            .is_some_and(|s| s.has_interior_cockpit_draws)
+    }
+
+    /// Returns whether retail `i_*` interior cockpit mode is currently requested.
+    #[must_use]
+    pub const fn cockpit_interior_mode(&self) -> bool {
+        self.cockpit_interior_mode
+    }
+
+    /// Returns the active GPU model transform matrix for dynamic slot `slot` (`0..MAX_MODEL_SLOTS`).
+    #[must_use]
+    pub fn model_slot_matrix(&self, slot: usize) -> glam::Mat4 {
+        self.models.get(slot).copied().unwrap_or(glam::Mat4::IDENTITY)
+    }
+
+    /// Sets optional thin-lens HDR Depth-of-Field parameters (Replay Director camera).
+    /// Setting `strength == 0.0` restores zero-cost `StoreOp::Discard` depth handling.
+    pub fn set_depth_of_field(&mut self, params: DepthOfFieldParams) {
+        self.dof_params = params.sanitized();
+    }
+
+    /// Returns the active sanitized HDR Depth-of-Field parameters.
+    #[must_use]
+    pub const fn depth_of_field(&self) -> DepthOfFieldParams {
+        self.dof_params
+    }
+
+    /// Returns whether `Plugins/RBRCountdown/` digit/dot sprites were loaded into the HUD atlas.
+    #[must_use]
+    pub const fn has_rbr_countdown_atlas(&self) -> bool {
+        self.hud_renderer.countdown_available()
     }
 
     /// Enables or disables the offscreen rearview mirror RTT pass and top-center virtual interior
@@ -2361,6 +2499,7 @@ impl Renderer {
             && (virtual_mirror_drawn || self.has_3d_mirror_mesh)
             && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
         let hl = self.compute_headlight_uniforms();
+        let use_env_cube = self.scene_gpu.as_ref().is_some_and(|s| s.has_player_car);
         let frame_u = FrameUniform {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
@@ -2429,6 +2568,11 @@ impl Renderer {
             ],
             car_wear_mud: self.car_wear_mud,
             car_window_cracks: self.car_window_cracks,
+            env_params: if use_env_cube {
+                [1.0, ENV_CUBE_MAX_MIP, 1.0, 0.0]
+            } else {
+                [0.0; 4]
+            },
             models: self.models.map(|m| m.to_cols_array_2d()),
         };
         self.queue
@@ -2467,6 +2611,7 @@ impl Renderer {
             mirror_u.view_proj = mirror_vp.to_cols_array_2d();
             mirror_u.inv_view_proj = mirror_vp.inverse().to_cols_array_2d();
             mirror_u.eye_pos = mirror_cam.eye.extend(1.0).to_array();
+            mirror_u.env_params = [0.0; 4];
             self.queue.write_buffer(
                 &self.mirror_renderer.frame_buffer,
                 0,
@@ -2475,6 +2620,48 @@ impl Renderer {
             Some((mirror_cam.eye, mirror_frustum))
         } else {
             None
+        };
+
+        // Dynamic 128×128 HDR car environment cubemap scheduling & per-face uniform upload
+        // (`HedgeHog3D.dll!0x10047c70..0x1006a2a0`): 6-face prime on load/teleport/weather change,
+        // 1 face/frame round-robin otherwise (`0` while full-screen menu/loading overlay is active).
+        let env_cube_probe_pos = {
+            let probe_body = if self.models[1].w_axis.w > 0.5 {
+                self.models[1]
+            } else {
+                flare_body
+            };
+            let p = probe_body.transform_point3(glam::Vec3::new(0.0, 0.95, 0.0));
+            if p.is_finite() { p } else { camera.eye }
+        };
+        let env_cube_plan: [Option<(usize, FrustumPlanes)>; 6] = if use_env_cube {
+            let faces = self.env_cubemap.plan_faces(
+                env_cube_probe_pos,
+                AtmosphereCubeKey::from_atmosphere(&atmo),
+                overlay_active,
+            );
+            let mut out = [None; 6];
+            for (slot_idx, face_opt) in faces.into_iter().enumerate() {
+                if let Some(face) = face_opt {
+                    let face_vp = compute_env_face_view_proj(env_cube_probe_pos, face);
+                    let face_frustum = FrustumPlanes::from_reversed_z_view_proj(face_vp);
+                    let mut face_u = frame_u;
+                    face_u.view_proj = face_vp.to_cols_array_2d();
+                    face_u.inv_view_proj = face_vp.inverse().to_cols_array_2d();
+                    face_u.eye_pos = env_cube_probe_pos.extend(1.0).to_array();
+                    face_u.shadow_params[0] = 0.0;
+                    face_u.env_params = [0.0; 4];
+                    self.queue.write_buffer(
+                        &self.env_cubemap.face_frame_buffers[face],
+                        0,
+                        bytemuck::bytes_of(&face_u),
+                    );
+                    out[slot_idx] = Some((face, face_frustum));
+                }
+            }
+            out
+        } else {
+            [None; 6]
         };
 
         let main_frustum = FrustumPlanes::from_reversed_z_view_proj(vp);
@@ -2592,6 +2779,64 @@ impl Renderer {
                         }
                     }
                     slices.mirror = start..(self.instance_cpu_scratch.len() as u32);
+                }
+
+                let env_dist_sq_cap = if g.alpha_cutout {
+                    90.0 * 90.0
+                } else {
+                    220.0 * 220.0
+                };
+                for &(face, face_frustum) in env_cube_plan.iter().flatten() {
+                    let start = self.instance_cpu_scratch.len() as u32;
+                    for ch in &g.chunks {
+                        if !ch.has_non_far {
+                            continue;
+                        }
+                        if culling
+                            && !face_frustum
+                                .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
+                        {
+                            continue;
+                        }
+                        let ch_d2 =
+                            aabb_distance_sq(env_cube_probe_pos, ch.bounds_min, ch.bounds_max);
+                        if ch_d2 > env_dist_sq_cap {
+                            continue;
+                        }
+                        if culling && ch.max_draw_dist_sq > 0.0 && ch_d2 > ch.max_draw_dist_sq {
+                            continue;
+                        }
+                        let slice = &g.instances[ch.first_inst..ch.first_inst + ch.inst_count];
+                        for inst in slice {
+                            if inst.lod == LodClass::Far {
+                                continue;
+                            }
+                            if culling
+                                && !face_frustum.intersects_aabb_center_extents(
+                                    inst.bounds_center,
+                                    inst.bounds_half,
+                                )
+                            {
+                                continue;
+                            }
+                            let d2 = aabb_distance_sq(
+                                env_cube_probe_pos,
+                                inst.bounds_min,
+                                inst.bounds_max,
+                            );
+                            if d2 > env_dist_sq_cap {
+                                continue;
+                            }
+                            if culling
+                                && inst.max_draw_dist_sq > 0.0
+                                && d2 > inst.max_draw_dist_sq
+                            {
+                                continue;
+                            }
+                            self.instance_cpu_scratch.push(inst.gpu);
+                        }
+                    }
+                    slices.env_cube[face] = start..(self.instance_cpu_scratch.len() as u32);
                 }
 
                 // Main camera pass cull (Pass-2 transparent fringe reuses this exact slice!).
@@ -2745,7 +2990,10 @@ impl Renderer {
                 let mut cur_tex_set: Option<usize> = None;
                 let mut cur_uniform_offset: Option<u32> = None;
                 for d in &scene_gpu.draws[opaque_shadow_slice.clone()] {
-                    if d.lod == LodClass::Far || (6..=10).contains(&d.transform_slot) {
+                    if d.lod == LodClass::Far
+                        || (6..=10).contains(&d.transform_slot)
+                        || d.car_view_scope == CarViewScope::InteriorOnly
+                    {
                         continue;
                     }
                     if let Some(want_green) = d.start_clock_lamp
@@ -2850,7 +3098,10 @@ impl Renderer {
                 // 0.2 Shadow alpha-cutout subpass (`cutout_alpha` + `inst_cutout_alpha`):
                 let mut cutout_pipe_bound = false;
                 for d in &scene_gpu.draws[scene_gpu.cutout_alpha_range.clone()] {
-                    if d.lod == LodClass::Far || (6..=10).contains(&d.transform_slot) {
+                    if d.lod == LodClass::Far
+                        || (6..=10).contains(&d.transform_slot)
+                        || d.car_view_scope == CarViewScope::InteriorOnly
+                    {
                         continue;
                     }
                     if let Some(want_green) = d.start_clock_lamp
@@ -3037,6 +3288,7 @@ impl Renderer {
                         || d.crew_role.is_some()
                         || d.is_rearview_mirror
                         || d.is_player_car
+                        || d.car_view_scope == CarViewScope::InteriorOnly
                         || (1..=5).contains(&d.transform_slot)
                         || d.transform_slot >= STEERING_WHEEL_SLOT
                     {
@@ -3141,6 +3393,203 @@ impl Renderer {
             }
         }
 
+        // 0c. Dynamic time-sliced `128 × 128` `Rgba16Float` car environment cubemap RTT passes
+        // (`HedgeHog3D.dll!0x10047c70..0x1006a2a0`) + 5-level 4-tap bilinear HDR mip chain generation.
+        if use_env_cube {
+            let (e_sky_pipe, e_opaque_pipe, e_ds_opaque_pipe, e_cutout_pipe) =
+                match self.mirror_pipelines_1x.as_ref() {
+                    Some((sky, opq, ds_opq)) => (sky, opq, ds_opq, &self.mirror_cutout_pipeline_1x),
+                    None => (
+                        &self.sky_pipeline,
+                        &self.opaque_pipeline,
+                        &self.double_sided_opaque_pipeline,
+                        &self.mirror_cutout_pipeline_1x,
+                    ),
+                };
+            for &(face, face_frustum) in env_cube_plan.iter().flatten() {
+                {
+                    let mut epass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("rbr_car_env_cubemap_face_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &self.env_cubemap.face_mip_views[face][0],
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.env_cubemap.depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    epass.set_pipeline(e_sky_pipe);
+                    epass.set_bind_group(0, &self.env_cubemap.face_frame_bind_groups[face], &[]);
+                    epass.draw(0..3, 0..1);
+
+                    epass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+                    epass.set_vertex_buffer(1, self.instance_gpu_buffer.slice(..));
+                    epass.set_index_buffer(
+                        scene_gpu.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    let mut e_tex: Option<usize> = None;
+                    let mut e_uniform: Option<u32> = None;
+
+                    let env_buckets: [(&wgpu::RenderPipeline, Range<usize>, Range<usize>, f32); 3] =
+                        [
+                            (
+                                e_opaque_pipe,
+                                scene_gpu.sky_solid_range.start..scene_gpu.opaque_range.end,
+                                scene_gpu.inst_opaque_range.clone(),
+                                220.0 * 220.0,
+                            ),
+                            (
+                                e_ds_opaque_pipe,
+                                scene_gpu.cutout_solid_range.clone(),
+                                scene_gpu.inst_cutout_solid_range.clone(),
+                                220.0 * 220.0,
+                            ),
+                            (
+                                e_cutout_pipe,
+                                scene_gpu.sky_cutout_range.start..scene_gpu.cutout_alpha_range.end,
+                                scene_gpu.inst_cutout_alpha_range.clone(),
+                                90.0 * 90.0,
+                            ),
+                        ];
+                    for (pipe, draw_range, inst_range, dist_sq_cap) in env_buckets {
+                        let mut pipe_bound = false;
+                        for d in &scene_gpu.draws[draw_range] {
+                            if d.lod == LodClass::Far
+                                || d.crew_role.is_some()
+                                || d.is_rearview_mirror
+                                || d.is_player_car
+                                || d.car_view_scope == CarViewScope::InteriorOnly
+                                || (1..=10).contains(&d.transform_slot)
+                                || d.transform_slot >= STEERING_WHEEL_SLOT
+                            {
+                                continue;
+                            }
+                            if let Some(want_green) = d.start_clock_lamp
+                                && (!self.start_clock_state.active
+                                    || self.start_clock_state.green_light != want_green)
+                            {
+                                continue;
+                            }
+                            if has_knocked
+                                && let Some(pid) = d.source_prop_id
+                                && self.knocked_props.contains(&pid)
+                            {
+                                continue;
+                            }
+                            if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
+                                if culling_enabled
+                                    && !face_frustum.intersects_aabb_center_extents(
+                                        d.bounds_center,
+                                        d.bounds_half,
+                                    )
+                                {
+                                    continue;
+                                }
+                                let dist_sq = aabb_distance_sq(
+                                    env_cube_probe_pos,
+                                    d.bounds_min,
+                                    d.bounds_max,
+                                );
+                                if dist_sq > dist_sq_cap {
+                                    continue;
+                                }
+                                if culling_enabled
+                                    && d.max_draw_dist_sq > 0.0
+                                    && dist_sq > d.max_draw_dist_sq
+                                {
+                                    continue;
+                                }
+                            }
+                            if !pipe_bound {
+                                epass.set_pipeline(pipe);
+                                pipe_bound = true;
+                            }
+                            if e_tex != Some(d.tex_set_idx) {
+                                epass.set_bind_group(
+                                    1,
+                                    &scene_gpu.tex_set_bind_groups[d.tex_set_idx],
+                                    &[],
+                                );
+                                e_tex = Some(d.tex_set_idx);
+                            }
+                            if e_uniform != Some(d.uniform_offset) {
+                                epass.set_bind_group(
+                                    2,
+                                    &scene_gpu.draw_uniform_bind_group,
+                                    &[d.uniform_offset],
+                                );
+                                e_uniform = Some(d.uniform_offset);
+                            }
+                            epass.draw_indexed(
+                                d.first_index..d.first_index + d.index_count,
+                                d.vertex_offset,
+                                0..1,
+                            );
+                            stats.env_cube_draws_submitted += 1;
+                        }
+                        for gi in inst_range {
+                            let range = self.instance_pass_slices[gi].env_cube[face].clone();
+                            if range.is_empty() {
+                                continue;
+                            }
+                            let g = &scene_gpu.instanced_groups[gi];
+                            if !pipe_bound {
+                                epass.set_pipeline(pipe);
+                                pipe_bound = true;
+                            }
+                            if e_tex != Some(g.tex_set_idx) {
+                                epass.set_bind_group(
+                                    1,
+                                    &scene_gpu.tex_set_bind_groups[g.tex_set_idx],
+                                    &[],
+                                );
+                                e_tex = Some(g.tex_set_idx);
+                            }
+                            if e_uniform != Some(g.uniform_offset) {
+                                epass.set_bind_group(
+                                    2,
+                                    &scene_gpu.draw_uniform_bind_group,
+                                    &[g.uniform_offset],
+                                );
+                                e_uniform = Some(g.uniform_offset);
+                            }
+                            epass.draw_indexed(
+                                g.first_index..g.first_index + g.index_count,
+                                g.vertex_offset,
+                                range,
+                            );
+                            stats.env_cube_draws_submitted += 1;
+                        }
+                    }
+                }
+                self.env_cubemap.generate_mips(&mut encoder, face);
+                stats.env_cube_faces_updated += 1;
+            }
+        }
+
+        let active_dof = if !overlay_active && width >= 4 && height >= 4 && self.dof_params.is_active() {
+            self.dof_params
+        } else {
+            DepthOfFieldParams::default()
+        };
+        let depth_store_op = if active_dof.is_active() {
+            wgpu::StoreOp::Store
+        } else {
+            wgpu::StoreOp::Discard
+        };
+
         {
             let (hdr_view, hdr_resolve, hdr_store, depth_view) =
                 self.postprocess.main_pass_attachments();
@@ -3158,7 +3607,7 @@ impl Renderer {
                     view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
-                        store: wgpu::StoreOp::Discard,
+                        store: depth_store_op,
                     }),
                     stencil_ops: None,
                 }),
@@ -3185,6 +3634,8 @@ impl Renderer {
             let mut scene_vb_bound = true;
             let mut cur_tex_set: Option<usize> = None;
             let mut cur_uniform_offset: Option<u32> = None;
+            let cockpit_interior =
+                self.cockpit_interior_mode && scene_gpu.has_interior_cockpit_draws;
             self.transparent_scratch.clear();
 
             // Helper closure for static main-pass visibility & frustum/LOD culling.
@@ -3210,6 +3661,11 @@ impl Renderer {
                         continue;
                     }
                     if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
+                        continue;
+                    }
+                    if (cockpit_interior && d.car_view_scope == CarViewScope::ExteriorOnly)
+                        || (!cockpit_interior && d.car_view_scope == CarViewScope::InteriorOnly)
+                    {
                         continue;
                     }
                     if !is_draw_light_switch_visible(
@@ -3456,6 +3912,11 @@ impl Renderer {
                 if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
                     continue;
                 }
+                if (cockpit_interior && d.car_view_scope == CarViewScope::ExteriorOnly)
+                    || (!cockpit_interior && d.car_view_scope == CarViewScope::InteriorOnly)
+                {
+                    continue;
+                }
                 if !is_draw_light_switch_visible(
                     car_lights,
                     &detached_panels,
@@ -3700,6 +4161,11 @@ impl Renderer {
                 if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
                     continue;
                 }
+                if (cockpit_interior && d.car_view_scope == CarViewScope::ExteriorOnly)
+                    || (!cockpit_interior && d.car_view_scope == CarViewScope::InteriorOnly)
+                {
+                    continue;
+                }
                 if !is_draw_light_switch_visible(
                     car_lights,
                     &detached_panels,
@@ -3856,13 +4322,16 @@ impl Renderer {
                 .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
         }
 
-        // 3b. Multipass dual-filter bloom + GT-Filmic tone mapping into final LDR `target_view`.
+        // 3b. Multipass dual-filter bloom + GT-Filmic tone mapping (with optional fused HDR DOF).
         self.postprocess.execute_bloom_and_tonemap(
             &self.queue,
             &mut encoder,
             target_view,
             self.bloom_enabled,
             atmo.night_dusk_factor,
+            active_dof,
+            camera.effective_near_plane(),
+            FAR_PLANE,
         );
 
         // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass
@@ -4336,6 +4805,7 @@ fn build_scene_gpu_resources(
                 crew_role: d.crew_role,
                 is_rearview_mirror: d.is_rearview_mirror,
                 is_player_car: d.is_player_car,
+                car_view_scope: d.car_view_scope,
                 start_clock_lamp: d.start_clock_lamp,
                 source_prop_id: d.source_prop_id,
             },
@@ -4365,6 +4835,8 @@ fn build_scene_gpu_resources(
     let mut char_draw_indices: Vec<Vec<usize>> = vec![Vec::new(); scene.animated_characters.len()];
     let mut gpu_draws: Vec<GpuDraw> = Vec::with_capacity(pending_draws.len());
     let mut has_3d_mirror_mesh = false;
+    let mut has_interior_cockpit_draws = false;
+    let mut has_player_car = false;
     for (draw_idx, p) in pending_draws.into_iter().enumerate() {
         if let Some(ci) = p.anim_char_idx
             && ci < char_draw_indices.len()
@@ -4372,6 +4844,8 @@ fn build_scene_gpu_resources(
             char_draw_indices[ci].push(draw_idx);
         }
         has_3d_mirror_mesh |= p.gpu.is_rearview_mirror;
+        has_interior_cockpit_draws |= p.gpu.car_view_scope == CarViewScope::InteriorOnly;
+        has_player_car |= p.gpu.is_player_car;
         gpu_draws.push(p.gpu);
     }
 
@@ -4598,6 +5072,8 @@ fn build_scene_gpu_resources(
         char_draw_indices,
         headlight_anchors,
         has_3d_mirror_mesh,
+        has_interior_cockpit_draws,
+        has_player_car,
     }
 }
 

@@ -379,6 +379,8 @@ fn base_hud(pacenote: Option<HudPacenoteDisplay>) -> HudState {
         speed_kmh: 138.0,
         engine_rpm: 6750.0,
         redline_rpm: 7800.0,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
         turbo_boost_01: 0.78,
         engine_temp_c: 94.0,
         gear_label: "4".to_string(),
@@ -413,6 +415,7 @@ fn base_hud(pacenote: Option<HudPacenoteDisplay>) -> HudState {
         practice_badge: rbr_render::HudPracticeBadge::default(),
         hud_config: rbr_render::HudCustomization::default(),
         telemetry_graph: None,
+        countdown_overlay: None,
     }
 }
 

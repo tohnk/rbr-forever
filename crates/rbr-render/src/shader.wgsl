@@ -32,6 +32,9 @@ struct FrameUniform {
     car_wear_mud: vec4<f32>,
     // 3D window crack intensities (`HedgeHog3D.dll!0x10017f50`): x=front, y=rear, z=left, w=right (0..1).
     car_window_cracks: vec4<f32>,
+    // Dynamic 128×128 HDR car environment cubemap (`HedgeHog3D.dll!0x10047c70..0x1006a2a0`):
+    // x: enabled (1.0 when live cubemap is populated), y: max_mip (5.0), z: reflection intensity, w: reserved.
+    env_params: vec4<f32>,
     // Model transforms: 0=world, 1=car body, 2..5=car wheels, 6..10=ghost, 11=steering wheel,
     // 12..18=detachable panels, 19=reserved, 20=wiper_l, 21=wiper_r
     models: array<mat4x4<f32>, 22>,
@@ -64,6 +67,10 @@ var shadow_map: texture_depth_2d_array;
 var shadow_sampler: sampler_comparison;
 @group(0) @binding(3)
 var<uniform> shadow_cascade: ShadowCascadeUniform;
+@group(0) @binding(4)
+var env_cube: texture_cube<f32>;
+@group(0) @binding(5)
+var env_sampler: sampler;
 
 @group(1) @binding(0)
 var tex0: texture_2d<f32>;
@@ -501,7 +508,12 @@ fn shade_surface(
         return vec4<f32>(vec3<f32>(0.05, 0.06, 0.08) * day_scale_m, 1.0);
     }
 
-    let n_geom = normalize(in.world_normal);
+    let n_len2 = dot(in.world_normal, in.world_normal);
+    let n_geom = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        in.world_normal * inverseSqrt(n_len2),
+        n_len2 > 1e-12,
+    );
     let sun_l = normalize(frame.sun_dir.xyz);
     var shadow_vis = 1.0;
     if (draw.extra.x < 0.5 && (draw.flags.w > 0.5 || draw.spec_color.w <= 0.0)) {
@@ -569,25 +581,61 @@ fn shade_surface(
         let f0 = mix(0.008, 0.055, gloss_t);
         let f_edge = mix(0.035, 0.34, gloss_t);
         let fresnel = (f0 + f_edge * schlick) * (1.0 + wetness * 0.28) * clearcoat_keep;
-        let refl_dir = reflect(-v, n_geom);
-        let refl_col = sample_env_reflection(
-            refl_dir,
-            sun_l,
-            sky_horiz_lin,
-            sky_zenith_lin,
-            shadow_vis,
-            night,
+        let refl_dir_raw = reflect(-v, n_geom);
+        let refl_len2 = dot(refl_dir_raw, refl_dir_raw);
+        let refl_dir = select(
+            vec3<f32>(0.0, 1.0, 0.0),
+            refl_dir_raw * inverseSqrt(refl_len2),
+            refl_len2 > 1e-12,
         );
+        var refl_col: vec3<f32>;
+        if (frame.env_params.x > 0.5) {
+            let max_mip = max(frame.env_params.y, 0.0);
+            let env_rough = mix(0.85, 0.0, pow(gloss_t, 0.65)) * (1.0 - wetness * 0.25);
+            let env_mip = clamp(env_rough * min(max_mip, 4.2), 0.0, max_mip);
+            refl_col = clamp(
+                textureSampleLevel(env_cube, env_sampler, refl_dir, env_mip).rgb,
+                vec3<f32>(0.0),
+                vec3<f32>(8.0),
+            ) * frame.env_params.z;
+        } else {
+            refl_col = sample_env_reflection(
+                refl_dir,
+                sun_l,
+                sky_horiz_lin,
+                sky_zenith_lin,
+                shadow_vis,
+                night,
+            );
+        }
+        // Retail `CarGlass.pso` grazing Fresnel opacity boost so glass turns more reflective
+        // and less see-through at steep incidence angles while remaining clear head-on.
+        if (base_gloss >= 100.0 && alpha < 0.99) {
+            alpha = clamp(alpha + schlick * 0.35 * clearcoat_keep, 0.0, 0.85);
+        }
         let spec_strength = (mix(0.06, 0.36, gloss_t) + wetness * 0.10) * clearcoat_keep;
         let clearcoat_glint = pow(max(dot(n_geom, h), 0.0), shininess * 2.5)
             * shadow_vis * day_scale * (gloss_t * 1.25 + wetness * 0.35) * clearcoat_keep;
         let head_lit = evaluate_headlights(in.world_pos, n_geom, v, lit_surface, wetness);
+        // Positive `spec_color.w` = fixed self-illumination (`_lit` lamps); negative = dusk/night
+        // and headlight-responsive cockpit cluster backlight (legible in shadows, brighter at night).
+        let raw_emissive = draw.spec_color.w;
+        let headlight_on = select(
+            0.0,
+            1.0,
+            frame.headlight_pos_l.w > 0.01 || frame.headlight_pos_r.w > 0.01,
+        );
+        let emissive_gain = select(
+            max(raw_emissive, 0.0),
+            (-raw_emissive) * clamp(max(night * 0.90, headlight_on * 0.85), 0.18, 1.0),
+            raw_emissive < 0.0,
+        );
 
         var coated = lit_surface * (ambient + diff)
             + vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_strength + clearcoat_glint)
             + refl_col * fresnel
             + head_lit
-            + lit_surface * max(draw.spec_color.w, 0.0);
+            + lit_surface * emissive_gain;
 
         // Retail per-vertex matte bare-metal/primer scrape overlay (`CarPaint1.pso` / `CarPaintInternal.pso`).
         if ((wear_flags & 2u) != 0u) {

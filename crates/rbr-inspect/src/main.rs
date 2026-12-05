@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use rbr_formats::arp::ArpFile;
 use rbr_formats::bnk::FmodBank;
 use rbr_formats::btb::{BtbStage, is_btb_stage_dir};
 use rbr_formats::catalog::{GameCatalog, StageFormatKind};
@@ -41,7 +42,7 @@ Usage:
 
 Supported formats:
   .rbz, .zip, .ini, .lsp, .mat, .trk, .col, .dls, .fnc, .lbs/.lb2,
-  .sgc, .sgs, .sga, .dds, .bank, .dat, .rpl, .gho/.ghc, .rbrrpl,
+  .sgc, .sgs, .sga, .dds, .bank, .dat, .rpl, .gho/.ghc, .rbrrpl, .arp,
   .x, .xform, .pro, .rbr, .eng, bstrings.* (LOCF), and BTB stage directories.";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -500,6 +501,20 @@ fn inspect_bytes(
                 rec.header.sample_hz
             ))
         }
+        "arp" => {
+            let arp = ArpFile::parse(bytes)?;
+            Ok(format!(
+                "{label}: ARP (v{}, {} entities, {} blocks, {} body frames, {:.2}s, {:.2}m, {} events, trailing={})\n",
+                arp.version,
+                arp.entities.len(),
+                arp.total_blocks(),
+                arp.body_frames().len(),
+                arp.duration_s(),
+                arp.path_length_m(),
+                arp.events.len(),
+                arp.trailing_bytes
+            ))
+        }
         "x" => {
             let mesh = XMesh::parse(bytes)?;
             Ok(format!(
@@ -643,6 +658,7 @@ fn sweep_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
         ("AudioFMOD", &["bank"][..]),
         ("Physics", &["lsp"][..]),
         ("SavedGames", &["rbr", "pro"][..]),
+        ("sescenes", &["arp"][..]),
     ];
     for (sub, exts) in subdirs {
         let mut files = Vec::new();
@@ -671,6 +687,7 @@ fn sweep_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
                 "lsp" => "lsp",
                 "rbr" => "rbr",
                 "pro" => "pro",
+                "arp" => "arp",
                 _ => "other",
             };
             record(cat, f.display().to_string(), inspect_file(&f));
@@ -696,7 +713,7 @@ fn sweep_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
         }
     }
 
-    // 4. Embedded `.rpl`/`.gho` inside `ghosts.rbz`.
+    // 4. Embedded `.rpl`/`.gho`/`.arp` inside `ghosts.rbz`.
     let ghosts_rbz = root.join("ghosts.rbz");
     if ghosts_rbz.is_file()
         && let Ok(entries) = list_rbz_entries(&ghosts_rbz)
@@ -707,6 +724,8 @@ fn sweep_game_root(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
                 "rpl"
             } else if lower.ends_with(".gho") || lower.ends_with(".ghc") {
                 "gho"
+            } else if lower.ends_with(".arp") {
+                "arp"
             } else {
                 continue;
             };
@@ -892,6 +911,29 @@ mod tests {
                 && damaged_out.contains("detached_panels=1")
                 && damaged_out.contains("splits=[21.50,0.00,63.25]"),
             "unexpected rpl inspect output: {damaged_out}"
+        );
+    }
+
+    #[test]
+    fn inspect_arp_handles_loose_and_ghosts_rbz_members() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let fe = root.join("sescenes/frontend.arp");
+        let fe_out = inspect_spec(fe.to_str().unwrap()).expect("inspect frontend.arp");
+        assert!(
+            fe_out.contains("ARP (v3, 1 entities, 4 blocks, 13 body frames")
+                && fe_out.contains("trailing=0"),
+            "unexpected frontend.arp output: {fe_out}"
+        );
+
+        let rse1 = format!("{}::Ghosts/rse1.arp", root.join("ghosts.rbz").display());
+        let rse1_out = inspect_spec(&rse1).expect("inspect Ghosts/rse1.arp");
+        assert!(
+            rse1_out.contains("ARP (v3, 1 entities, 14 blocks, 818 body frames")
+                && rse1_out.contains("trailing=0"),
+            "unexpected rse1.arp output: {rse1_out}"
         );
     }
 }

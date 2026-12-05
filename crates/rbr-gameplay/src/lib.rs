@@ -5,6 +5,7 @@
 //! `rbr_physics::VehicleState`.
 
 pub mod deterministic_replay;
+pub mod director;
 pub mod driveline;
 pub mod pacenotes;
 pub mod practice;
@@ -23,6 +24,12 @@ pub use deterministic_replay::{
     DeterministicRunSummary, simulate_rpl_deterministically, verify_rpl_bitwise_determinism,
 };
 
+pub use director::{
+    DIRECTOR_FOCUS_MAX_M, DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOV_DEFAULT_DEG, DIRECTOR_FOV_MAX_DEG,
+    DIRECTOR_FOV_MIN_DEG, DIRECTOR_MERGE_EPS_S, DIRECTOR_ROLL_MAX_DEG, DIRECTOR_SELECT_TOL_S,
+    DirectorCameraSample, DirectorKeyframe, DirectorTargetMode, MAX_DIRECTOR_KEYFRAMES,
+    ReplayDirectorTrack, rolled_up_vector,
+};
 pub use driveline::{
     DrivelineProjection, DrivelineSample, DrivelineTrack, ReplayDrivelineCursor,
 };

@@ -337,6 +337,10 @@ pub struct FrameRenderStats {
     pub shadow_instanced_draws: [usize; 3],
     /// Total draws submitted in the offscreen rearview-mirror RTT pass.
     pub mirror_draws_submitted: usize,
+    /// Dynamic car environment cubemap faces rendered this frame (`6` on prime, `1` steady, `0` skipped).
+    pub env_cube_faces_updated: usize,
+    /// Total draws submitted across active car environment cubemap face pass(es) this frame.
+    pub env_cube_draws_submitted: usize,
     /// Total `set_pipeline` calls across shadow, mirror, and main 3D passes.
     pub pipeline_switches: usize,
     /// Total `set_bind_group` calls across shadow, mirror, and main 3D passes.
@@ -439,6 +443,20 @@ pub const CAR_WEAR_FLAG_SCRAPE: u32 = 1 << 1;
 pub const CAR_WEAR_FLAG_GLASS: u32 = 1 << 2;
 pub const CAR_WEAR_WINDOW_SLOT_SHIFT: u32 = 3;
 
+/// Camera-view visibility scope for car `.sgc` surfaces (`HedgeHog3D.dll!0x1001e090`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CarViewScope {
+    /// Rendered in both exterior and cockpit views (stage, wheels, crew, shared rearview mirror).
+    #[default]
+    Both,
+    /// Exterior-only `e_*` car geometry hidden in `Cockpit` view when the car provides `i_*`
+    /// interior geometry.
+    ExteriorOnly,
+    /// Interior-only `i_*` high-LOD cockpit geometry rendered only in `Cockpit` main pass
+    /// (excluded from exterior cameras, CSM shadows, mirror RTT, and env cubemap RTT).
+    InteriorOnly,
+}
+
 /// One draw call over a slice of a scene's vertex/index buffers.
 #[derive(Debug, Clone)]
 pub struct DrawSurface {
@@ -503,6 +521,8 @@ pub struct DrawSurface {
     pub source_prop_id: Option<u32>,
     /// Car wear shader bitmask (`CAR_WEAR_FLAG_*` + window slot in bits `3..=5`); `0` for non-wear draws.
     pub car_wear_flags: u32,
+    /// Camera-view visibility scope (`Both`, `ExteriorOnly`, `InteriorOnly`, `HedgeHog3D.dll!0x1001e090`).
+    pub car_view_scope: CarViewScope,
 }
 
 /// One pre-generated RGBA8 mip level (box-filtered off the main GPU thread for cached BTB
@@ -899,10 +919,16 @@ pub struct SceneData {
     pub car_wheel_pivots: [Vec3; 4],
     /// Steering wheel hub `NodeTM` (shifted by `car_ground_offset_y`) in car-local `.sgc` Y-up space.
     pub car_steering_node_matrix: Option<Mat4>,
+    /// Interior `i_steeringwheel` hub `NodeTM` (55/108 shipped cars differ from `e_steeringwheel` by `> 1 mm`).
+    pub car_interior_steering_node_matrix: Option<Mat4>,
     /// Left windshield wiper spindle `(node_mat, sweep_sign)` (`+1.0`/`-1.0` around local `+Z` to sweep upward).
     pub car_wiper_left_node: Option<(Mat4, f32)>,
     /// Right windshield wiper spindle `(node_mat, sweep_sign)` (`+1.0`/`-1.0` around local `+Z` to sweep upward).
     pub car_wiper_right_node: Option<(Mat4, f32)>,
+    /// Interior `i_wiper_l` spindle `(node_mat, sweep_sign)` (123 wiper pairs differ between `e_*` and `i_*`).
+    pub car_interior_wiper_left_node: Option<(Mat4, f32)>,
+    /// Interior `i_wiper_r` spindle `(node_mat, sweep_sign)`.
+    pub car_interior_wiper_right_node: Option<(Mat4, f32)>,
     /// Centroid of each detachable panel (`SgcDetachablePanelKind::ALL`) in car-local `.sgc` Y-up space.
     pub car_panel_pivots: [Vec3; 7],
     /// Deformable `.sgc` car meshes retaining CPU base vertices & 64-zone weights for live crumple updates.
@@ -945,8 +971,11 @@ impl SceneData {
             car_light_flares: Vec::new(),
             car_wheel_pivots: [Vec3::ZERO; 4],
             car_steering_node_matrix: None,
+            car_interior_steering_node_matrix: None,
             car_wiper_left_node: None,
             car_wiper_right_node: None,
+            car_interior_wiper_left_node: None,
+            car_interior_wiper_right_node: None,
             car_panel_pivots: [Vec3::ZERO; 7],
             deformable_car_meshes: Vec::new(),
             animated_characters: Vec::new(),

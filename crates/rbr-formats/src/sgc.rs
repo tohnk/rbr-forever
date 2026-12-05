@@ -493,10 +493,18 @@ impl SgcMesh {
         if lower == "e_bonnet" || lower == "i_bonnet" {
             return SgcCarPartKind::Detachable(SgcDetachablePanelKind::Bonnet);
         }
-        if lower == "e_door_l" || lower == "e_door_l_mat" {
+        if lower == "e_door_l"
+            || lower == "e_door_l_mat"
+            || lower == "i_door_l"
+            || lower == "i_door_l_mat"
+        {
             return SgcCarPartKind::Detachable(SgcDetachablePanelKind::DoorLeft);
         }
-        if lower == "e_door_r" || lower == "e_door_r_mat" {
+        if lower == "e_door_r"
+            || lower == "e_door_r_mat"
+            || lower == "i_door_r"
+            || lower == "i_door_r_mat"
+        {
             return SgcCarPartKind::Detachable(SgcDetachablePanelKind::DoorRight);
         }
         if lower == "e_exhaust" {
@@ -1349,5 +1357,47 @@ mod tests {
                     == SgcCarPartKind::Detachable(SgcDetachablePanelKind::FrontBumper)
             }));
         }
+    }
+
+    #[test]
+    fn classify_car_part_includes_interior_doors() {
+        let make = |name: &str| SgcMesh {
+            kind: SgcChunkKind::Mesh(1),
+            name: name.to_string(),
+            node_id: 0,
+            parent_id: 0,
+            object_offset: SgcPrs::default(),
+            node_matrix_rows: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            aabb_min: [0.0; 3],
+            aabb_max: [0.0; 3],
+            stream_flags: 0,
+            positions: Vec::new(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            colors_bgra: Vec::new(),
+            indices: Vec::new(),
+            face_blocks: Vec::new(),
+            deform: None,
+        };
+        assert_eq!(
+            make("i_door_l").classify_car_part(),
+            SgcCarPartKind::Detachable(SgcDetachablePanelKind::DoorLeft)
+        );
+        assert_eq!(
+            make("i_door_l_mat").classify_car_part(),
+            SgcCarPartKind::Detachable(SgcDetachablePanelKind::DoorLeft)
+        );
+        assert_eq!(
+            make("i_door_r").classify_car_part(),
+            SgcCarPartKind::Detachable(SgcDetachablePanelKind::DoorRight)
+        );
+        assert_eq!(
+            make("i_door_r_mat").classify_car_part(),
+            SgcCarPartKind::Detachable(SgcDetachablePanelKind::DoorRight)
+        );
     }
 }
