@@ -428,38 +428,352 @@ impl BtbZipBundle {
     }
 }
 
-/// Parses a float tolerating European comma decimal separators (e.g. `"1129,923"` in BTB INIs).
+/// Parses a finite float tolerating European comma decimal separators (e.g. `"1129,923"` or
+/// `"-0,15"` in BTB INIs). Rejects `NaN`, `±inf`, leading/trailing commas, and mixed `'.'`/`','`.
+///
+/// Provenance: rbr_rx_dll:0x10008060, rbr_rx_dll:0x10008bc0
 fn parse_btb_f32(raw: &str) -> Option<f32> {
-    let trimmed = raw.trim().trim_matches('"');
-    trimmed
-        .parse::<f32>()
-        .or_else(|_| trimmed.replace(',', ".").parse::<f32>())
-        .ok()
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = trimmed.parse::<f32>() {
+        return v.is_finite().then_some(v);
+    }
+    if trimmed.contains('.') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut comma_idx: Option<usize> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b',' {
+            if comma_idx.is_some() {
+                return None;
+            }
+            comma_idx = Some(idx);
+        }
+    }
+    let idx = comma_idx?;
+    if idx == 0
+        || idx + 1 >= bytes.len()
+        || !bytes[idx - 1].is_ascii_digit()
+        || !bytes[idx + 1].is_ascii_digit()
+    {
+        return None;
+    }
+    let mut normalized = String::with_capacity(trimmed.len());
+    normalized.push_str(&trimmed[..idx]);
+    normalized.push('.');
+    normalized.push_str(&trimmed[idx + 1..]);
+    normalized.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn strip_outer_and_trailing_comma(raw: &str) -> Option<&str> {
+    let s = raw.trim().trim_matches('"').trim();
+    if s.is_empty() || s.starts_with(',') {
+        return None;
+    }
+    let s = s.strip_suffix(',').map_or(s, str::trim_end);
+    if s.is_empty() || s.ends_with(',') {
+        return None;
+    }
+    Some(s)
+}
+
+/// Splits a dot-decimal tuple (`s.contains('.')`) on `ws+` or `ws* ',' ws*`, rejecting empty
+/// tokens such as `",,"` or `", ,"`.
+fn split_dot_decimal_tokens(s: &str) -> Option<Vec<&str>> {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+    while i < n {
+        let start = i;
+        while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b',' {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        tokens.push(&s[start..i]);
+        while i < n && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i == n {
+            break;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            while i < n && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i == n || bytes[i] == b',' {
+                return None;
+            }
+        }
+    }
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+/// Splits a dot-free tuple (`!s.contains('.')`) strictly on whitespace-containing separators
+/// (`ws+`, `',' ws+`, `ws+ ',' ws*`), rejecting empty chunks or adjacent separator commas.
+fn split_dot_free_chunks(s: &str) -> Option<Vec<&str>> {
+    let mut chunks: Vec<&str> = Vec::new();
+    let mut prev_ended_with_comma = false;
+    for mut piece in s.split_ascii_whitespace() {
+        if piece == "," {
+            if chunks.is_empty() || prev_ended_with_comma {
+                return None;
+            }
+            prev_ended_with_comma = true;
+            continue;
+        }
+        if let Some(rest) = piece.strip_prefix(',') {
+            if chunks.is_empty() || prev_ended_with_comma {
+                return None;
+            }
+            piece = rest;
+        }
+        prev_ended_with_comma = false;
+        if let Some(rest) = piece.strip_suffix(',') {
+            piece = rest;
+            prev_ended_with_comma = true;
+        }
+        if piece.is_empty() || piece.starts_with(',') || piece.ends_with(',') {
+            return None;
+        }
+        chunks.push(piece);
+    }
+    if prev_ended_with_comma || chunks.is_empty() {
+        return None;
+    }
+    Some(chunks)
+}
+
+fn is_valid_eu_int(p: &str) -> bool {
+    let digits = p
+        .strip_prefix('+')
+        .or_else(|| p.strip_prefix('-'))
+        .unwrap_or(p);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_eu_frac(p: &str) -> bool {
+    let bytes = p.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return true;
+    }
+    if bytes[i] != b'e' && bytes[i] != b'E' {
+        return false;
+    }
+    i += 1;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    i < bytes.len() && bytes[i..].iter().all(u8::is_ascii_digit)
+}
+
+fn parse_bare_dot_free_float(p: &str) -> Option<f32> {
+    let rest = p
+        .strip_prefix('+')
+        .or_else(|| p.strip_prefix('-'))
+        .unwrap_or(p);
+    if !is_valid_eu_frac(rest) {
+        return None;
+    }
+    p.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_eu_decimal_pair(int_part: &str, frac_part: &str) -> Option<f32> {
+    if !is_valid_eu_int(int_part) || !is_valid_eu_frac(frac_part) {
+        return None;
+    }
+    let mut buf = String::with_capacity(int_part.len() + 1 + frac_part.len());
+    buf.push_str(int_part);
+    buf.push('.');
+    buf.push_str(frac_part);
+    buf.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+enum DotFreeMatch {
+    None,
+    Unique(Vec<f32>),
+    Ambiguous,
+}
+
+/// Pure-grammar bounded enumerator (`k <= 4`) over dot-free whitespace-separated chunks.
+/// Each chunk must emit `>= 1` component (either a 1-part bare float or a 2-part European
+/// `int,frac` decimal); stops immediately upon finding a second valid parse (`Ambiguous`).
+fn count_dot_free_exact_k(chunks: &[&str], k: usize) -> DotFreeMatch {
+    if chunks.is_empty() || chunks.len() > k {
+        return DotFreeMatch::None;
+    }
+    let mut chunk_parts: Vec<Vec<&str>> = Vec::with_capacity(chunks.len());
+    let mut total_subparts = 0usize;
+    for &chunk in chunks {
+        let parts: Vec<&str> = chunk.split(',').collect();
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+            return DotFreeMatch::None;
+        }
+        total_subparts += parts.len();
+        chunk_parts.push(parts);
+    }
+    if total_subparts < k || total_subparts > 2 * k {
+        return DotFreeMatch::None;
+    }
+
+    let mut suffix_subparts = vec![0usize; chunk_parts.len() + 1];
+    for idx in (0..chunk_parts.len()).rev() {
+        suffix_subparts[idx] = suffix_subparts[idx + 1] + chunk_parts[idx].len();
+    }
+
+    struct DotFreeSearch<'a> {
+        chunk_parts: &'a [Vec<&'a str>],
+        suffix_subparts: &'a [usize],
+        k: usize,
+        current: Vec<f32>,
+        found: Option<Vec<f32>>,
+        ambiguous: bool,
+    }
+
+    impl DotFreeSearch<'_> {
+        fn dfs(&mut self, ci: usize, pi: usize) {
+            if self.ambiguous {
+                return;
+            }
+            if ci == self.chunk_parts.len() {
+                if self.current.len() == self.k {
+                    if self.found.is_some() {
+                        self.ambiguous = true;
+                    } else {
+                        self.found = Some(self.current.clone());
+                    }
+                }
+                return;
+            }
+            let parts = &self.chunk_parts[ci];
+            if pi == parts.len() {
+                self.dfs(ci + 1, 0);
+                return;
+            }
+            let rem_comps = self.k - self.current.len();
+            let rem_subparts = (parts.len() - pi) + self.suffix_subparts[ci + 1];
+            let rem_chunks = self.chunk_parts.len() - ci;
+            let min_comps = rem_chunks.max(rem_subparts.div_ceil(2));
+            if rem_comps < min_comps || rem_comps > rem_subparts {
+                return;
+            }
+            if let Some(v) = parse_bare_dot_free_float(parts[pi]) {
+                self.current.push(v);
+                self.dfs(ci, pi + 1);
+                self.current.pop();
+                if self.ambiguous {
+                    return;
+                }
+            }
+            if pi + 1 < parts.len()
+                && let Some(v) = parse_eu_decimal_pair(parts[pi], parts[pi + 1])
+            {
+                self.current.push(v);
+                self.dfs(ci, pi + 2);
+                self.current.pop();
+            }
+        }
+    }
+
+    let mut search = DotFreeSearch {
+        chunk_parts: &chunk_parts,
+        suffix_subparts: &suffix_subparts,
+        k,
+        current: Vec::with_capacity(k),
+        found: None,
+        ambiguous: false,
+    };
+    search.dfs(0, 0);
+
+    if search.ambiguous {
+        DotFreeMatch::Ambiguous
+    } else if let Some(v) = search.found {
+        DotFreeMatch::Unique(v)
+    } else {
+        DotFreeMatch::None
+    }
 }
 
 /// Parses a 3-component BTB vector such as `colBox=0,15, 1, 0,15` (European comma decimals
-/// separated by `", "`) or `colBox=0.15,1.0,0.15` (dot decimals with or without spaces).
+/// separated by `", "`), spaceless unambiguous European decimals (`0,15,1,25,0,15` or
+/// `-0,15,-1,-0,15`), or dot decimals (`0.15,1.0,0.15`, `0.5 2.0 0.5`). Fails closed (`None`)
+/// on non-finite, malformed, extra-token, or genuinely ambiguous spaceless inputs (`0,15,1,0,15`).
 ///
-/// Provenance: rbr_rx_dll:0x100183e0, rbr_rx_dll:0x1001dee0
+/// Provenance: rbr_rx_dll:0x10008060, rbr_rx_dll:0x10008bc0, rbr_rx_dll:0x100183e0, rbr_rx_dll:0x1001dee0
 fn parse_btb_vec3(raw: &str) -> Option<[f32; 3]> {
-    let trimmed = raw.trim().trim_matches('"');
-    // First try comma+space separated tokens (handles European comma decimals like `0,15, 1, 0,15`).
-    let by_comma_space: Vec<f32> = trimmed
-        .split(", ")
-        .flat_map(|chunk| chunk.split_whitespace())
-        .map(|tok| tok.trim_end_matches(','))
-        .filter_map(parse_btb_f32)
-        .collect();
-    if by_comma_space.len() >= 3 {
-        return Some([by_comma_space[0], by_comma_space[1], by_comma_space[2]]);
+    let s = strip_outer_and_trailing_comma(raw)?;
+    if s.contains('.') {
+        let tokens = split_dot_decimal_tokens(s)?;
+        if tokens.len() != 3 {
+            return None;
+        }
+        let mut out = [0.0f32; 3];
+        for (dst, tok) in out.iter_mut().zip(tokens) {
+            *dst = tok.parse::<f32>().ok().filter(|v| v.is_finite())?;
+        }
+        return Some(out);
     }
-    // Fallback for dot-decimal CSV without spaces (`0.15,1.0,0.15`).
-    let by_comma: Vec<f32> = trimmed
-        .split([',', ' ', '\t'])
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<f32>().ok())
-        .collect();
-    (by_comma.len() >= 3).then(|| [by_comma[0], by_comma[1], by_comma[2]])
+    let chunks = split_dot_free_chunks(s)?;
+    match count_dot_free_exact_k(&chunks, 3) {
+        DotFreeMatch::Unique(vals) => Some([vals[0], vals[1], vals[2]]),
+        DotFreeMatch::None | DotFreeMatch::Ambiguous => None,
+    }
+}
+
+fn parse_btb_driveline_row(raw: &str) -> Option<[f32; 7]> {
+    let s = strip_outer_and_trailing_comma(raw)?;
+    if s.contains('.') {
+        let tokens = split_dot_decimal_tokens(s)?;
+        if tokens.len() != 7 && tokens.len() != 8 {
+            return None;
+        }
+        let mut out = [0.0f32; 7];
+        for (idx, tok) in tokens.iter().enumerate() {
+            let v = tok.parse::<f32>().ok().filter(|v| v.is_finite())?;
+            if idx < 7 {
+                out[idx] = v;
+            }
+        }
+        return Some(out);
+    }
+    let chunks = split_dot_free_chunks(s)?;
+    if chunks.len() == 7 || chunks.len() == 8 {
+        let mut out = [0.0f32; 7];
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let v = parse_btb_f32(chunk)?;
+            if idx < 7 {
+                out[idx] = v;
+            }
+        }
+        return Some(out);
+    }
+    if chunks.len() == 1 {
+        let parts: Vec<&str> = chunks[0].split(',').collect();
+        if parts.len() == 7 || parts.len() == 8 {
+            let mut out = [0.0f32; 7];
+            for (idx, part) in parts.iter().enumerate() {
+                let v = parse_bare_dot_free_float(part)?;
+                if idx < 7 {
+                    out[idx] = v;
+                }
+            }
+            return Some(out);
+        }
+    }
+    None
 }
 
 /// Extracts the lowercased final filename component from either Windows or POSIX paths.
@@ -555,10 +869,13 @@ fn load_sun_dir(dir: &Path) -> [f32; 3] {
         return default;
     };
     if let Some(nums) = parse_btb_vec3(raw) {
-        let len = (nums[0] * nums[0] + nums[1] * nums[1] + nums[2] * nums[2]).sqrt();
-        if len > 1e-4 {
+        let nx = f64::from(nums[0]);
+        let ny = f64::from(nums[1]);
+        let nz = f64::from(nums[2]);
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        if len.is_finite() && len > 1e-4 {
             // Point toward the sun (positive Y up).
-            let mut v = [nums[0] / len, nums[1] / len, nums[2] / len];
+            let mut v = [(nx / len) as f32, (ny / len) as f32, (nz / len) as f32];
             if v[1] < 0.0 {
                 v = [-v[0], -v[1], -v[2]];
             }
@@ -633,11 +950,7 @@ fn load_driveline(dir: &Path) -> Vec<LbsDrivelinePoint> {
     indexed.sort_by_key(|(i, _)| *i);
     let mut pts = Vec::with_capacity(indexed.len());
     for (_, val) in indexed {
-        let nums: Vec<f32> = val
-            .split(',')
-            .filter_map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
-            .collect();
-        if nums.len() >= 7 {
+        if let Some(nums) = parse_btb_driveline_row(val) {
             pts.push(LbsDrivelinePoint {
                 position: [nums[0], nums[1], nums[2]],
                 tangent: [nums[3], nums[4], nums[5]],
@@ -740,43 +1053,65 @@ fn load_pacenotes(dir: &Path) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>) 
 }
 
 fn parse_btb_color3(raw: &str) -> Option<[f32; 3]> {
-    // Supports space-separated (`0.5 0.5 0.5 1.0`), comma-decimal space-separated (`0,5 0,5 0,5`),
-    // European comma-decimal comma-separated (`0,8627451,0,8627451,0,8627451` — 6 or 8 tokens),
-    // and dot-decimal CSV (`0.5, 0.5, 0.5`).
-    let trimmed = raw.trim().trim_matches('"');
-    let vals: Vec<f32> = if trimmed.contains(' ') || trimmed.contains('\t') {
-        trimmed
-            .split_whitespace()
-            .map(|t| t.trim_end_matches(','))
-            .filter_map(parse_btb_f32)
-            .collect()
+    // Supports dot-decimal tuples (`0.5 0.5 0.5 1.0`, `0.5, 0.5, 0.5`), comma-decimal
+    // whitespace-separated (`0,5 0,5 0,5`, `0,5 ,0,6 ,0,7`), and spaceless 6/8-part European
+    // comma-decimal RGB/RGBA (`0,8627451,0,8627451,0,8627451`, `0,4,0,4,0,4,1,0`).
+    let s = strip_outer_and_trailing_comma(raw)?;
+    let vals: Vec<f32> = if s.contains('.') {
+        let tokens = split_dot_decimal_tokens(s)?;
+        if tokens.len() != 3 && tokens.len() != 4 {
+            return None;
+        }
+        let mut parsed = Vec::with_capacity(tokens.len());
+        for tok in tokens {
+            parsed.push(tok.parse::<f32>().ok().filter(|v| v.is_finite())?);
+        }
+        parsed
     } else {
-        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-        if (parts.len() == 6 || parts.len() == 8)
-            && !trimmed.contains('.')
-            && parts
-                .iter()
-                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
-        {
-            parts
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .filter_map(|pair| format!("{}.{}", pair[0], pair[1]).parse::<f32>().ok())
-                .collect()
+        let chunks = split_dot_free_chunks(s)?;
+        if chunks.len() == 3 || chunks.len() == 4 {
+            match count_dot_free_exact_k(&chunks, chunks.len()) {
+                DotFreeMatch::Unique(v) => v,
+                DotFreeMatch::None | DotFreeMatch::Ambiguous => return None,
+            }
+        } else if chunks.len() == 1 {
+            let comma_parts = chunks[0].split(',').count();
+            if comma_parts == 6 {
+                match count_dot_free_exact_k(&chunks, 3) {
+                    DotFreeMatch::Unique(v) => v,
+                    DotFreeMatch::None | DotFreeMatch::Ambiguous => return None,
+                }
+            } else if comma_parts == 8 {
+                match count_dot_free_exact_k(&chunks, 4) {
+                    DotFreeMatch::Unique(v) => v,
+                    DotFreeMatch::None | DotFreeMatch::Ambiguous => return None,
+                }
+            } else {
+                match (
+                    count_dot_free_exact_k(&chunks, 3),
+                    count_dot_free_exact_k(&chunks, 4),
+                ) {
+                    (DotFreeMatch::Unique(v), DotFreeMatch::None)
+                    | (DotFreeMatch::None, DotFreeMatch::Unique(v)) => v,
+                    _ => return None,
+                }
+            }
         } else {
-            parts.into_iter().filter_map(parse_btb_f32).collect()
+            match (
+                count_dot_free_exact_k(&chunks, 3),
+                count_dot_free_exact_k(&chunks, 4),
+            ) {
+                (DotFreeMatch::Unique(v), DotFreeMatch::None)
+                | (DotFreeMatch::None, DotFreeMatch::Unique(v)) => v,
+                _ => return None,
+            }
         }
     };
-    if vals.len() >= 3 && vals[0].is_finite() && vals[1].is_finite() && vals[2].is_finite() {
-        Some([
-            vals[0].clamp(0.0, 2.0),
-            vals[1].clamp(0.0, 2.0),
-            vals[2].clamp(0.0, 2.0),
-        ])
-    } else {
-        None
-    }
+    Some([
+        vals[0].clamp(0.0, 2.0),
+        vals[1].clamp(0.0, 2.0),
+        vals[2].clamp(0.0, 2.0),
+    ])
 }
 
 /// Parses a BTB `materials.ini` document into normalized material records covering all 10
@@ -1174,5 +1509,162 @@ diffuseTexture=grass.dds
             mats["eu_trans_up"].is_up_normal && mats["eu_trans_up"].is_transparent,
             "TransparentUpInstanced must set both is_up_normal and is_transparent"
         );
+    }
+
+    #[test]
+    fn btb_european_comma_decimal_and_ambiguity_hardening() {
+        // parse_btb_f32: accept finite dot & European comma decimals; reject non-finite / malformed.
+        assert_eq!(parse_btb_f32("1129,923"), Some(1129.923));
+        assert_eq!(parse_btb_f32("-0,15"), Some(-0.15));
+        assert_eq!(parse_btb_f32("1,5e-005"), Some(1.5e-5));
+        for bad in ["NaN", "inf", "-inf", "1e99", ",5", "5,", "1.2,3", ""] {
+            assert_eq!(parse_btb_f32(bad), None, "parse_btb_f32 should reject {bad:?}");
+        }
+
+        // parse_btb_vec3: spaceless 6-part European, negatives, scientific, sign-disambiguated 5-part,
+        // partial spacing, space-before-comma, tabs, single trailing comma, mixed-space dot, 3-int.
+        assert_eq!(parse_btb_vec3("0,15,1,25,0,15"), Some([0.15, 1.25, 0.15]));
+        assert_eq!(
+            parse_btb_vec3("-0,843359,-0,503774,0,186968"),
+            Some([-0.843359, -0.503774, 0.186968])
+        );
+        assert_eq!(
+            parse_btb_vec3("1,5e-2,2,5e-1,-3,0e+1"),
+            Some([0.015, 0.25, -30.0])
+        );
+        assert_eq!(parse_btb_vec3("-0,15,-1,-0,15"), Some([-0.15, -1.0, -0.15]));
+        assert_eq!(parse_btb_vec3("0,15, 1,25,0,15"), Some([0.15, 1.25, 0.15]));
+        assert_eq!(parse_btb_vec3("0,15 ,1 ,0,15"), Some([0.15, 1.0, 0.15]));
+        assert_eq!(parse_btb_vec3("0,15 , 1 , 0,15"), Some([0.15, 1.0, 0.15]));
+        assert_eq!(parse_btb_vec3("0,15,\t1,\t0,15"), Some([0.15, 1.0, 0.15]));
+        assert_eq!(parse_btb_vec3("0,15, 1, 0,15,"), Some([0.15, 1.0, 0.15]));
+        assert_eq!(parse_btb_vec3("0.25,1.5,0.25,"), Some([0.25, 1.5, 0.25]));
+        assert_eq!(parse_btb_vec3("0.25, 1.5,0.25"), Some([0.25, 1.5, 0.25]));
+        assert_eq!(parse_btb_vec3("1,2,3"), Some([1.0, 2.0, 3.0]));
+
+        // parse_btb_vec3: must fail closed on ambiguous, extra-token, empty-comma, shifted, non-finite.
+        for bad in [
+            "0,15,1,0,15",
+            "0,15,1,2",
+            "1,2,3,4",
+            "0,15, 1,0,15",
+            "0,15, 1, 0,15, 99",
+            "0.15, 1.0, 0.15, 99.0",
+            ",,",
+            ", ,",
+            ",0.15,1,0.15",
+            "0.15,,1.0,0.15",
+            "0.15, ,1.0,0.15",
+            "0.15, bad, 1.0, 0.15",
+            "inf, 1.0, 0.15",
+            "0.15, NaN, 0.15",
+            "0,-15,1,25,0,15",
+        ] {
+            assert_eq!(parse_btb_vec3(bad), None, "parse_btb_vec3 should reject {bad:?}");
+        }
+
+        // parse_btb_color3 & materials.ini: scientific/RGBA/spaced Euro accepted; ambiguous/NaN rejected.
+        assert_eq!(parse_btb_color3("5,0e-1,5,0e-1,5,0e-1"), Some([0.5, 0.5, 0.5]));
+        assert_eq!(parse_btb_color3("0,4,0,4,0,4,1,0"), Some([0.4, 0.4, 0.4]));
+        assert_eq!(parse_btb_color3("0,5 ,0,6 ,0,7"), Some([0.5, 0.6, 0.7]));
+        assert_eq!(parse_btb_color3("0.5, 0.6,0.7"), Some([0.5, 0.6, 0.7]));
+        for bad in [
+            "0,5,1,1",
+            "0,5,1,0,5",
+            "0,4,0,4,0,4,1",
+            "0.5, bad, 0.7, 0.9",
+            "0,5,0,-5,0,5,1,0",
+        ] {
+            assert_eq!(parse_btb_color3(bad), None, "parse_btb_color3 should reject {bad:?}");
+        }
+        let nan_mat = parse_materials_ini_str(
+            "[m]\neffectName=BTB_DiffuseSpecular\nSpecularPower=NaN\nSpecularColor=0,5,1,1\n",
+        );
+        assert_eq!(nan_mat["m"].specular_power, 8.0);
+        assert_eq!(nan_mat["m"].specular_color, [0.5, 0.5, 0.5]);
+
+        // Driveline row: accepts European comma-space & rejects column-shifted NaN/garbage.
+        let eu_dl = parse_btb_driveline_row(
+            "-821,3818, 561,6915, 10,5, 0,5, 0,5, 0,0, 12,25, 0",
+        )
+        .expect("European comma-space driveline row must parse");
+        assert!((eu_dl[0] - (-821.3818)).abs() < 1e-3);
+        assert!((eu_dl[6] - 12.25).abs() < 1e-4);
+        assert_eq!(
+            parse_btb_driveline_row("1.0, 2.0, NaN, 4.0, 5.0, 6.0, 7.0, 0.0"),
+            None
+        );
+        assert_eq!(
+            parse_btb_driveline_row("1.0, 2.0, bad, 4.0, 5.0, 6.0, 7.0, 0.0"),
+            None
+        );
+    }
+
+    #[test]
+    fn btb_sun_dir_handles_large_finite_vectors_without_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "rbr_btb_sun_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.ini"),
+            "[SETTINGS]\nsunDirection = 1e25, 2e25, 2e25\n",
+        )
+        .unwrap();
+        let sun = load_sun_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        let len = (sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]).sqrt();
+        assert!(sun.iter().all(|v| v.is_finite()) && (len - 1.0).abs() < 1e-4);
+        assert!((sun[1] - (2.0 / 3.0)).abs() < 1e-4, "got {sun:?}");
+    }
+
+    #[test]
+    fn btb_shipped_bareyo_tracks_preserve_colbox_lod_materials_and_driveline() {
+        let rx_tracks = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/RX_CONTENT/Tracks");
+        if !rx_tracks.is_dir() {
+            return;
+        }
+        for name in ["Bareyo", "Bareyo II"] {
+            let dir = rx_tracks.join(name);
+            if !dir.is_dir() {
+                continue;
+            }
+            let stage = BtbStage::load_metadata(&dir).expect("shipped BTB stage must load");
+            let col_boxes: Vec<[f32; 3]> = stage
+                .objects
+                .iter()
+                .filter_map(|o| o.col_box)
+                .collect();
+            assert_eq!(col_boxes.len(), 6, "{name} expected 6 colBox entries");
+            for cb in &col_boxes {
+                assert!(
+                    cb.iter().all(|v| v.is_finite() && *v > 0.0),
+                    "{name} invalid colBox: {cb:?}"
+                );
+                assert!(
+                    (cb[1] - 1.0).abs() < 1e-5 && cb[0] <= 0.2 && cb[2] <= 0.2,
+                    "{name} unexpected colBox dims: {cb:?}"
+                );
+            }
+            assert!(
+                stage
+                    .objects
+                    .iter()
+                    .all(|o| o.lod_in.is_finite() && o.lod_out.is_finite()),
+                "{name} non-finite LOD values"
+            );
+            assert!(
+                stage.materials.len() >= 250
+                    && stage.materials.values().all(|m| {
+                        m.specular_power.is_finite()
+                            && m.specular_color.iter().all(|c| c.is_finite())
+                    }),
+                "{name} invalid material specular fields"
+            );
+            assert_eq!(stage.driveline.len(), 1594, "{name} driveline count mismatch");
+        }
     }
 }

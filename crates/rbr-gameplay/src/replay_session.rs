@@ -4,7 +4,7 @@ use glam::{Mat4, Quat, Vec3};
 use rbr_formats::dls::DlsStageMarkers;
 use rbr_formats::replay::{
     REPLAY_FLAG_RESET_ON_TRACK, REPLAY_FLAG_RESET_TO_START, ReplayFrame, ReplayHeader,
-    ReplayRecording,
+    ReplayRecording, StageWear,
 };
 use rbr_physics::{CarInputs, VehicleState, body_to_render_mat4};
 
@@ -33,12 +33,23 @@ impl ReplayRecorder {
                 stage_time_s: 0.0,
                 penalties_s: 0.0,
                 sample_hz: DEFAULT_SAMPLE_HZ,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: Vec::with_capacity(1800),
             accum_s: 0.0,
             sample_interval_s: 1.0 / DEFAULT_SAMPLE_HZ,
             pending_reset_flags: 0,
         }
+    }
+
+    /// Records the stage surface condition (`"dry"`/`"damp"`/`"wet"`) and wear variant
+    /// (`New`/`Normal`/`Worn`) persisted in the `.rbrrpl` `RBRX` trailer. Preserved across [`Self::reset`].
+    pub fn set_stage_environment(&mut self, condition: impl Into<String>, wear: StageWear) {
+        let cond = condition.into();
+        let trimmed = cond.trim();
+        self.header.stage_condition = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self.header.stage_wear = Some(wear);
     }
 
     pub fn reset(&mut self) {
@@ -526,6 +537,8 @@ mod tests {
                 stage_time_s: 10.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames,
         };

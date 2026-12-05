@@ -45,6 +45,10 @@ pub struct DeterministicReplayConfig {
     pub road_wetness: f32,
     /// Ambient temperature offset in Kelvin relative to ISA sea-level (`288.15 K`, default `0.0`).
     pub ambient_temp_offset_k: f32,
+    /// Optional stage condition metadata (`"dry"`/`"damp"`/`"wet"`) stamped into the emitted `.rbrrpl`.
+    pub stage_condition: Option<String>,
+    /// Optional stage surface wear metadata stamped into the emitted `.rbrrpl`.
+    pub stage_wear: Option<rbr_formats::StageWear>,
 }
 
 impl DeterministicReplayConfig {
@@ -64,6 +68,8 @@ impl DeterministicReplayConfig {
             driveline: None,
             road_wetness: 0.0,
             ambient_temp_offset_k: 0.0,
+            stage_condition: None,
+            stage_wear: None,
         }
     }
 }
@@ -393,6 +399,8 @@ pub fn simulate_rpl_deterministically(
             stage_time_s: duration_s,
             penalties_s: 0.0,
             sample_hz: 300.0 / sample_stride_steps as f32,
+            stage_condition: opts.stage_condition.clone(),
+            stage_wear: opts.stage_wear,
         },
         frames,
     };

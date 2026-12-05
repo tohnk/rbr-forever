@@ -8932,6 +8932,8 @@ mod stage_minimap_tests {
                 stage_time_s: 120.0,
                 penalties_s: 0.0,
                 sample_hz: 60.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![ReplayFrame {
                 time_s: 0.0,

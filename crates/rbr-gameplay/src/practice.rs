@@ -50,6 +50,10 @@ impl PracticeSector {
 pub struct StageSessionSnapshot {
     pub race_time_s: f32,
     pub penalties_s: f32,
+    /// Exact retail single-`f32` `CHUD+0x140` combined stage clock + penalties accumulator (`DEF-S4-2`).
+    pub hud_clock_s: f32,
+    /// Exact `f64` stage driving time accumulator for opt-in `FidelityMode::StageBEnhanced` (`STAGE-B-S4-2`).
+    pub race_time_f64_s: f64,
     pub false_start: bool,
     pub split1_s: Option<f32>,
     pub split2_s: Option<f32>,
@@ -259,6 +263,8 @@ mod tests {
             session: StageSessionSnapshot {
                 race_time_s,
                 penalties_s: 0.0,
+                hud_clock_s: race_time_s,
+                race_time_f64_s: f64::from(race_time_s),
                 false_start: false,
                 split1_s: None,
                 split2_s: None,

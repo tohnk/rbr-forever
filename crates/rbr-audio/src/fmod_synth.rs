@@ -765,23 +765,203 @@ impl FmodVoiceLayer {
     }
 }
 
+/// Load-time sound upper bound over live listener parameters (`LiveParam::ALL`) for a bus fader
+/// or send gate (`DEF-AUDIO-TRIGGER-FIXED-MUTE`).
+#[derive(Debug, Clone, Copy, Default)]
+struct GateLiveBound {
+    has_live_param: bool,
+    live_ub: Option<(f64, f64)>,
+}
+
+fn collect_live_breakpoints(lp: LiveParam, curves: &[&CompiledBoundCurve]) -> Vec<f32> {
+    let (x_min, x_max) = lp.range();
+    let mut bps = vec![x_min, x_max];
+    for c in curves {
+        for pt in &c.inner.curve.points {
+            if pt.x.is_finite() && pt.x > x_min && pt.x < x_max {
+                bps.push(pt.x);
+            }
+        }
+    }
+    bps.sort_unstable_by(f32::total_cmp);
+    bps.dedup();
+    bps
+}
+
+/// Computes a sound load-time `O(K log M)` upper bound `(total_live_ub, total_live_abs)` across
+/// all `LiveParam::ALL` volume-dB curves on a bus fader, send route, or unattached `gain_path`.
+fn compute_db_curves_live_bound(base_db: f32, curves: &[CompiledBoundCurve]) -> GateLiveBound {
+    if base_db <= -79.5 {
+        return GateLiveBound {
+            has_live_param: false,
+            live_ub: None,
+        };
+    }
+    let mut has_live_param = false;
+    let mut total_live_ub = 0.0f64;
+    let mut total_live_abs = 0.0f64;
+    let mut dead = false;
+    for lp in LiveParam::ALL {
+        let pcurves: Vec<&CompiledBoundCurve> = curves
+            .iter()
+            .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
+            .collect();
+        if pcurves.is_empty() {
+            continue;
+        }
+        has_live_param = true;
+        let bps = collect_live_breakpoints(lp, &pcurves);
+        let rmqs: Vec<Option<MapRangeMax<'_>>> = pcurves
+            .iter()
+            .map(|c| {
+                c.inner
+                    .map
+                    .as_ref()
+                    .map(|m| MapRangeMax::new(m, c.map_sorted, c.map_unsorted.as_ref()))
+            })
+            .collect();
+        let mut lp_alive = false;
+        let mut lp_max_db = f64::NEG_INFINITY;
+        let mut lp_max_abs = 0.0f64;
+        for &bp in &bps {
+            let mut db = 0.0f64;
+            let mut abs_db = 0.0f64;
+            let mut pt_dead = false;
+            for vc in &pcurves {
+                let v = f64::from(sanitize_f32(vc.eval(bp), -80.0));
+                if v <= -79.5 {
+                    pt_dead = true;
+                    break;
+                }
+                db += v;
+                abs_db += v.abs();
+            }
+            if !pt_dead {
+                lp_alive = true;
+                lp_max_db = lp_max_db.max(db);
+                lp_max_abs = lp_max_abs.max(abs_db);
+            }
+        }
+        for win in bps.windows(2) {
+            let x_lo = next_up_f32(win[0]);
+            let x_hi = next_down_f32(win[1]);
+            if x_lo > x_hi {
+                continue;
+            }
+            let mut seg_db_ub = 0.0f64;
+            let mut seg_abs_db = 0.0f64;
+            let mut seg_dead = false;
+            for (ci, vc) in pcurves.iter().enumerate() {
+                let ub = curve_segment_ub(vc, rmqs[ci].as_ref(), x_lo, x_hi, -80.0);
+                let ubc = f64::from(sanitize_f32(ub, -80.0));
+                if ubc <= -79.5 {
+                    seg_dead = true;
+                    break;
+                }
+                seg_db_ub += ubc;
+                seg_abs_db += 79.5f64.max(ubc.max(0.0));
+            }
+            if !seg_dead {
+                lp_alive = true;
+                lp_max_db = lp_max_db.max(seg_db_ub);
+                lp_max_abs = lp_max_abs.max(seg_abs_db);
+            }
+        }
+        if !lp_alive {
+            dead = true;
+            break;
+        }
+        total_live_ub += lp_max_db;
+        total_live_abs += lp_max_abs;
+    }
+    GateLiveBound {
+        has_live_param,
+        live_ub: (!dead).then_some((total_live_ub, total_live_abs)),
+    }
+}
+
+/// Evaluates a bus fader or send gate's exact linear gain (bit-identical left-to-right `f32` dB
+/// summation) alongside a sound zero-alloc `can_reopen` flag indicating whether live listener
+/// updates alone can unmute the gate under the current trigger-fixed parameter values
+/// (`DEF-AUDIO-TRIGGER-FIXED-MUTE`).
+#[inline]
+fn eval_gate_gain_and_reopen(
+    base_db: f32,
+    curves: &[CompiledBoundCurve],
+    bound: GateLiveBound,
+    p: &FmodEvalParams,
+) -> (f32, bool) {
+    let mut total_db = base_db;
+    let mut gain_muted = base_db <= -79.5;
+    let mut fixed_muted = base_db <= -79.5;
+    let mut fixed_db = f64::from(base_db);
+    let mut fixed_abs = fixed_db.abs();
+
+    for vc in curves {
+        if gain_muted && (fixed_muted || !bound.has_live_param) {
+            break;
+        }
+        let db = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
+        if !gain_muted {
+            if db <= -79.5 {
+                gain_muted = true;
+            } else {
+                total_db += db;
+            }
+        }
+        if bound.has_live_param && !fixed_muted && LiveParam::from_name(vc.param_name()).is_none() {
+            if db <= -79.5 {
+                fixed_muted = true;
+            } else {
+                let d64 = f64::from(db);
+                fixed_db += d64;
+                fixed_abs += d64.abs();
+            }
+        }
+    }
+
+    let gain = if gain_muted || total_db <= -79.5 {
+        0.0
+    } else {
+        db_to_linear(total_db.clamp(-80.0, 15.0))
+    };
+    let can_reopen = if gain > 1e-6 {
+        true
+    } else if !bound.has_live_param || fixed_muted {
+        false
+    } else if let Some((lub, labs)) = bound.live_ub {
+        let abs_sum = fixed_abs + labs;
+        !abs_sum.is_finite()
+            || abs_sum > 1.0e30
+            || fixed_db + lub + f32_sum_err(1 + curves.len(), abs_sum) > -79.5
+    } else {
+        false
+    };
+    (gain, can_reopen)
+}
+
 /// Compiled send route with `O(log K)` curve evaluation for both sorted and unsorted curves.
 #[derive(Debug, Clone)]
 struct CompiledSendRoute {
     level_db: f32,
     volume_db_curves: Vec<CompiledBoundCurve>,
+    live_bound: GateLiveBound,
 }
 
 impl CompiledSendRoute {
     fn from_send(send: &FmodSendRoute) -> Self {
+        let level_db = sanitize_f32(send.level_db, -80.0);
+        let volume_db_curves: Vec<CompiledBoundCurve> = send
+            .volume_db_curves
+            .iter()
+            .cloned()
+            .map(CompiledBoundCurve::from_bound)
+            .collect();
+        let live_bound = compute_db_curves_live_bound(level_db, &volume_db_curves);
         Self {
-            level_db: send.level_db,
-            volume_db_curves: send
-                .volume_db_curves
-                .iter()
-                .cloned()
-                .map(CompiledBoundCurve::from_bound)
-                .collect(),
+            level_db,
+            volume_db_curves,
+            live_bound,
         }
     }
 }
@@ -794,6 +974,7 @@ enum RuntimeBusOp {
         target_return: usize,
         route: CompiledSendRoute,
         gain: f32,
+        can_reopen: bool,
     },
 }
 
@@ -823,6 +1004,7 @@ fn compile_bus_ops(
                             target_return,
                             route: CompiledSendRoute::from_send(send),
                             gain: 0.0,
+                            can_reopen: false,
                         });
                     }
                 }
@@ -849,6 +1031,7 @@ fn compile_bus_ops(
                 target_return,
                 route: CompiledSendRoute::from_send(send),
                 gain: 0.0,
+                can_reopen: false,
             });
         }
     }
@@ -862,7 +1045,9 @@ struct FmodRuntimeBus {
     post_ops: Vec<RuntimeBusOp>,
     volume_db: f32,
     volume_db_curves: Vec<CompiledBoundCurve>,
+    fader_live_bound: GateLiveBound,
     fader_gain: f32,
+    fader_can_reopen: bool,
 }
 
 impl FmodRuntimeBus {
@@ -885,17 +1070,29 @@ impl FmodRuntimeBus {
             return_index,
             sample_rate,
         );
+        let volume_db = sanitize_f32(node.volume_db, 0.0);
+        let volume_db_curves: Vec<CompiledBoundCurve> = node
+            .volume_db_curves
+            .iter()
+            .cloned()
+            .map(CompiledBoundCurve::from_bound)
+            .collect();
+        let fader_live_bound = compute_db_curves_live_bound(volume_db, &volume_db_curves);
+        let fader_gain = if volume_db <= -79.5 {
+            0.0
+        } else {
+            db_to_linear(volume_db)
+        };
+        let fader_can_reopen =
+            fader_gain > 1e-6 || (fader_live_bound.has_live_param && fader_live_bound.live_ub.is_some());
         Self {
             pre_ops,
             post_ops,
-            volume_db: sanitize_f32(node.volume_db, 0.0),
-            volume_db_curves: node
-                .volume_db_curves
-                .iter()
-                .cloned()
-                .map(CompiledBoundCurve::from_bound)
-                .collect(),
-            fader_gain: db_to_linear(sanitize_f32(node.volume_db, 0.0)),
+            volume_db,
+            volume_db_curves,
+            fader_live_bound,
+            fader_gain,
+            fader_can_reopen,
         }
     }
 
@@ -934,64 +1131,80 @@ impl FmodRuntimeBus {
     }
 
     /// Conservative ringout span in samples for signal entering this bus under current live
-    /// fader/send gains (`return_ringout` must already hold values for indices `> min_dst_return`),
-    /// including downstream master pre+post DSP ringout (`master_ringout`) when this bus feeds master.
+    /// fader/send gains (`return_direct` / `return_delayed` must already hold values for indices
+    /// `> min_dst_return`), tracking upstream delay across arbitrary multi-hop return chains
+    /// (`DEF-AUDIO-RETURN-DELAY-REOPEN`) while excluding downstream spans past trigger-fixed-muted
+    /// gates (`DEF-AUDIO-TRIGGER-FIXED-MUTE`).
     fn live_ringout_samples(
         &self,
-        return_ringout: &[usize],
+        return_direct: &[usize],
+        return_delayed: &[usize],
         min_dst_return: Option<usize>,
         master_ringout: usize,
+        upstream_delayed: bool,
     ) -> usize {
         let mut dsp_sum = 0usize;
+        let mut has_delay = upstream_delayed;
         let mut max_span = 0usize;
         for op in &self.pre_ops {
             match op {
                 RuntimeBusOp::Dsp(chain) => {
-                    dsp_sum = dsp_sum.saturating_add(chain.ringout_samples());
+                    let r = chain.ringout_samples();
+                    if r > 0 {
+                        dsp_sum = dsp_sum.saturating_add(r);
+                        has_delay = true;
+                    }
                 }
                 RuntimeBusOp::Send {
                     target_return,
-                    route,
                     gain,
+                    can_reopen,
+                    ..
                 } => {
-                    let send_active = *gain > 1e-6
-                        || (dsp_sum > 0
-                            && route.level_db > -79.5
-                            && !route.volume_db_curves.is_empty());
+                    let send_active = *gain > 1e-6 || (has_delay && *can_reopen);
                     if send_active
-                        && *target_return < return_ringout.len()
+                        && *target_return < return_direct.len()
                         && min_dst_return.is_none_or(|min| *target_return > min)
                     {
-                        max_span = max_span
-                            .max(dsp_sum.saturating_add(return_ringout[*target_return]));
+                        let dst_span = if has_delay {
+                            return_delayed[*target_return]
+                        } else {
+                            return_direct[*target_return]
+                        };
+                        max_span = max_span.max(dsp_sum.saturating_add(dst_span));
                     }
                 }
             }
         }
         max_span = max_span.max(dsp_sum);
-        let fader_active = self.fader_gain > 1e-6
-            || (dsp_sum > 0 && self.volume_db > -79.5 && !self.volume_db_curves.is_empty());
+        let fader_active = self.fader_gain > 1e-6 || (has_delay && self.fader_can_reopen);
         if fader_active {
             for op in &self.post_ops {
                 match op {
                     RuntimeBusOp::Dsp(chain) => {
-                        dsp_sum = dsp_sum.saturating_add(chain.ringout_samples());
+                        let r = chain.ringout_samples();
+                        if r > 0 {
+                            dsp_sum = dsp_sum.saturating_add(r);
+                            has_delay = true;
+                        }
                     }
                     RuntimeBusOp::Send {
                         target_return,
-                        route,
                         gain,
+                        can_reopen,
+                        ..
                     } => {
-                        let send_active = *gain > 1e-6
-                            || (dsp_sum > 0
-                                && route.level_db > -79.5
-                                && !route.volume_db_curves.is_empty());
+                        let send_active = *gain > 1e-6 || (has_delay && *can_reopen);
                         if send_active
-                            && *target_return < return_ringout.len()
+                            && *target_return < return_direct.len()
                             && min_dst_return.is_none_or(|min| *target_return > min)
                         {
-                            max_span = max_span
-                                .max(dsp_sum.saturating_add(return_ringout[*target_return]));
+                            let dst_span = if has_delay {
+                                return_delayed[*target_return]
+                            } else {
+                                return_direct[*target_return]
+                            };
+                            max_span = max_span.max(dsp_sum.saturating_add(dst_span));
                         }
                     }
                 }
@@ -1013,28 +1226,31 @@ impl FmodRuntimeBus {
     }
 
     fn update_gains(&mut self, p: &FmodEvalParams) {
-        let mut fader_db = self.volume_db;
-        let mut muted = fader_db <= -79.5;
-        if !muted {
-            for vc in &self.volume_db_curves {
-                let db = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
-                if db <= -79.5 {
-                    muted = true;
-                    break;
-                }
-                fader_db += db;
-            }
-        }
-        self.fader_gain = if muted || fader_db <= -79.5 {
-            0.0
-        } else {
-            db_to_linear(fader_db.clamp(-80.0, 15.0))
-        };
+        let (fgain, freopen) = eval_gate_gain_and_reopen(
+            self.volume_db,
+            &self.volume_db_curves,
+            self.fader_live_bound,
+            p,
+        );
+        self.fader_gain = fgain;
+        self.fader_can_reopen = freopen;
 
         for op in self.pre_ops.iter_mut().chain(self.post_ops.iter_mut()) {
             match op {
-                RuntimeBusOp::Send { route, gain, .. } => {
-                    *gain = eval_send_gain(route, p);
+                RuntimeBusOp::Send {
+                    route,
+                    gain,
+                    can_reopen,
+                    ..
+                } => {
+                    let (sgain, sreopen) = eval_gate_gain_and_reopen(
+                        route.level_db,
+                        &route.volume_db_curves,
+                        route.live_bound,
+                        p,
+                    );
+                    *gain = sgain;
+                    *can_reopen = sreopen;
                 }
                 RuntimeBusOp::Dsp(chain) => {
                     chain.update_params(|name| p.get(name));
@@ -1122,24 +1338,10 @@ impl FmodRuntimeBus {
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 fn eval_send_gain(send: &CompiledSendRoute, p: &FmodEvalParams) -> f32 {
-    let mut db = sanitize_f32(send.level_db, -80.0);
-    if db <= -79.5 {
-        return 0.0;
-    }
-    for vc in &send.volume_db_curves {
-        let cdb = sanitize_f32(vc.eval(p.get(vc.param_name())), -80.0);
-        if cdb <= -79.5 {
-            return 0.0;
-        }
-        db += cdb;
-    }
-    if db <= -79.5 {
-        0.0
-    } else {
-        db_to_linear(db.clamp(-80.0, 15.0))
-    }
+    eval_gate_gain_and_reopen(send.level_db, &send.volume_db_curves, send.live_bound, p).0
 }
 
 /// Evaluable continuous FMOD Studio event (e.g. `event:/engine_int`, `event:/wheel`, `event:/ignition`).
@@ -2443,21 +2645,6 @@ impl DiscreteRuntimeInstrument {
             return bounds;
         }
 
-        let collect_bps = |lp: LiveParam, curves: &[&CompiledBoundCurve]| -> Vec<f32> {
-            let (x_min, x_max) = lp.range();
-            let mut bps = vec![x_min, x_max];
-            for c in curves {
-                for pt in &c.inner.curve.points {
-                    if pt.x.is_finite() && pt.x > x_min && pt.x < x_max {
-                        bps.push(pt.x);
-                    }
-                }
-            }
-            bps.sort_unstable_by(f32::total_cmp);
-            bps.dedup();
-            bps
-        };
-
         // 1. Instrument-level `O(K log M)` sound upper bounds per live parameter.
         for lp in LiveParam::ALL {
             let fades: Vec<&CompiledBoundCurve> = fade_curves
@@ -2474,7 +2661,7 @@ impl DiscreteRuntimeInstrument {
             let mut all_c: Vec<&CompiledBoundCurve> = Vec::with_capacity(fades.len() + vols.len());
             all_c.extend_from_slice(&fades);
             all_c.extend_from_slice(&vols);
-            let bps = collect_bps(lp, &all_c);
+            let bps = collect_live_breakpoints(lp, &all_c);
             let fade_rmqs: Vec<Option<MapRangeMax<'_>>> = fades
                 .iter()
                 .map(|c| {
@@ -2624,89 +2811,8 @@ impl DiscreteRuntimeInstrument {
         if output_track.is_none() && !gain_paths.is_empty() {
             bounds.path_live_ub = Vec::with_capacity(gain_paths.len());
             for gp in gain_paths {
-                if gp.base_volume_db <= -79.5 {
-                    bounds.path_live_ub.push(None);
-                    continue;
-                }
-                let mut total_live_ub = 0.0f64;
-                let mut total_live_abs = 0.0f64;
-                let mut path_dead = false;
-                for lp in LiveParam::ALL {
-                    let pcurves: Vec<&CompiledBoundCurve> = gp
-                        .volume_db_curves
-                        .iter()
-                        .filter(|c| LiveParam::from_name(c.param_name()) == Some(lp))
-                        .collect();
-                    if pcurves.is_empty() {
-                        continue;
-                    }
-                    let bps = collect_bps(lp, &pcurves);
-                    let rmqs: Vec<Option<MapRangeMax<'_>>> = pcurves
-                        .iter()
-                        .map(|c| {
-                            c.inner
-                                .map
-                                .as_ref()
-                                .map(|m| MapRangeMax::new(m, c.map_sorted, c.map_unsorted.as_ref()))
-                        })
-                        .collect();
-                    let mut lp_alive = false;
-                    let mut lp_max_db = f64::NEG_INFINITY;
-                    let mut lp_max_abs = 0.0f64;
-                    for &bp in &bps {
-                        let mut db = 0.0f64;
-                        let mut abs_db = 0.0f64;
-                        let mut dead = false;
-                        for vc in &pcurves {
-                            let v = f64::from(sanitize_f32(vc.eval(bp), -80.0));
-                            if v <= -79.5 {
-                                dead = true;
-                                break;
-                            }
-                            db += v;
-                            abs_db += v.abs();
-                        }
-                        if !dead {
-                            lp_alive = true;
-                            lp_max_db = lp_max_db.max(db);
-                            lp_max_abs = lp_max_abs.max(abs_db);
-                        }
-                    }
-                    for win in bps.windows(2) {
-                        let x_lo = next_up_f32(win[0]);
-                        let x_hi = next_down_f32(win[1]);
-                        if x_lo > x_hi {
-                            continue;
-                        }
-                        let mut seg_db_ub = 0.0f64;
-                        let mut seg_abs_db = 0.0f64;
-                        let mut dead = false;
-                        for (ci, vc) in pcurves.iter().enumerate() {
-                            let ub = curve_segment_ub(vc, rmqs[ci].as_ref(), x_lo, x_hi, -80.0);
-                            let ubc = f64::from(sanitize_f32(ub, -80.0));
-                            if ubc <= -79.5 {
-                                dead = true;
-                                break;
-                            }
-                            seg_db_ub += ubc;
-                            seg_abs_db += 79.5f64.max(ubc.max(0.0));
-                        }
-                        if !dead {
-                            lp_alive = true;
-                            lp_max_db = lp_max_db.max(seg_db_ub);
-                            lp_max_abs = lp_max_abs.max(seg_abs_db);
-                        }
-                    }
-                    if !lp_alive {
-                        path_dead = true;
-                        break;
-                    }
-                    total_live_ub += lp_max_db;
-                    total_live_abs += lp_max_abs;
-                }
-                bounds
-                    .path_live_ub
-                    .push((!path_dead).then_some((total_live_ub, total_live_abs)));
+                let gbound = compute_db_curves_live_bound(gp.base_volume_db, &gp.volume_db_curves);
+                bounds.path_live_ub.push(gbound.live_ub);
             }
         }
         bounds
@@ -2943,6 +3049,21 @@ struct DiscreteActiveVoice {
 /// executable `GBUS -> RBUS -> MBUS` track/return/master DSP (e.g., C2 `gear_int` track reverb),
 /// virtual-voice admission for cues that can become audible on listener movement, and
 /// view-specific pause lifetime (`ngpfmod_daemon_x64:0x14000a4f0`).
+/// Fixed capacity for per-generation in-flight DSP tail tracking (`DEF-AUDIO-GEN-RECLAIM-TAPS`,
+/// inline array, zero RT allocations).
+const MAX_DISCRETE_GEN_TAILS: usize = 16;
+
+#[derive(Debug, Clone, Copy)]
+struct DiscreteGenTail {
+    trigger_gen: u64,
+    trigger_params: FmodEvalParams,
+    remaining: usize,
+    samples_since_feed: usize,
+    fed_tracks_mask: u64,
+    fed_high_tracks: bool,
+    fed_master: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct FmodDiscreteRuntime {
     instruments: Vec<DiscreteRuntimeInstrument>,
@@ -2955,13 +3076,16 @@ pub struct FmodDiscreteRuntime {
     /// Pre-allocated per-bus conservative ringout windows (samples) derived strictly from authored
     /// DSP parameters and live send/fader gains (zero RT allocations).
     track_ringout_samples: Vec<usize>,
-    return_ringout_samples: Vec<usize>,
+    /// Two-regime topological return ringout tables (`direct` = no upstream delay before this
+    /// return, `delayed` = nonzero upstream delay ahead of this return; `DEF-AUDIO-RETURN-DELAY-REOPEN`).
+    return_ringout_direct: Vec<usize>,
+    return_ringout_delayed: Vec<usize>,
     /// Conservative ringout span of `master_pre_dsp + master_post_dsp` (samples) for direct-to-master
     /// voices and post-fader track/return outputs.
     master_ringout_samples: usize,
-    /// Feed-driven conservative ringout countdowns (samples) for the current `bus_owner_gen` and
-    /// across any generation; never renewed by mixed survivor output on shared buses.
-    owner_tail_remaining: usize,
+    /// Feed-driven conservative ringout countdowns (samples) per active generation (`DEF-AUDIO-GEN-RECLAIM-TAPS`)
+    /// and global upper bound across any generation; never renewed by mixed survivor output on shared buses.
+    gen_tails: [Option<DiscreteGenTail>; MAX_DISCRETE_GEN_TAILS],
     any_tail_remaining: usize,
     active_voices: [Option<DiscreteActiveVoice>; MAX_DISCRETE_ACTIVE_VOICES],
     last_trigger_params: FmodEvalParams,
@@ -3123,7 +3247,8 @@ impl FmodDiscreteRuntime {
         let track_acc = vec![[0.0; 2]; tracks.len()];
         let return_acc = vec![[0.0; 2]; returns.len()];
         let track_ringout_samples = vec![0usize; tracks.len()];
-        let return_ringout_samples = vec![0usize; returns.len()];
+        let return_ringout_direct = vec![0usize; returns.len()];
+        let return_ringout_delayed = vec![0usize; returns.len()];
         let mut rt = Self {
             instruments,
             tracks,
@@ -3133,9 +3258,10 @@ impl FmodDiscreteRuntime {
             track_acc,
             return_acc,
             track_ringout_samples,
-            return_ringout_samples,
+            return_ringout_direct,
+            return_ringout_delayed,
             master_ringout_samples: 0,
-            owner_tail_remaining: 0,
+            gen_tails: [None; MAX_DISCRETE_GEN_TAILS],
             any_tail_remaining: 0,
             active_voices: [None; MAX_DISCRETE_ACTIVE_VOICES],
             last_trigger_params: FmodEvalParams::default(),
@@ -3184,20 +3310,144 @@ impl FmodDiscreteRuntime {
             .saturating_add(self.master_post_dsp.ringout_samples());
         self.master_ringout_samples = master_ringout;
         // `self.returns` is topologically sorted (every valid send targets `ri_dst > ri`),
-        // so reverse iteration computes transitive live-send ringout in a single pass.
+        // so reverse iteration computes both direct and upstream-delayed transitive ringout
+        // in a single zero-alloc pass (`DEF-AUDIO-RETURN-DELAY-REOPEN`).
         for ri in (0..self.returns.len()).rev() {
-            self.return_ringout_samples[ri] = self.returns[ri].live_ringout_samples(
-                &self.return_ringout_samples,
+            self.return_ringout_direct[ri] = self.returns[ri].live_ringout_samples(
+                &self.return_ringout_direct,
+                &self.return_ringout_delayed,
                 Some(ri),
                 master_ringout,
+                false,
+            );
+            self.return_ringout_delayed[ri] = self.returns[ri].live_ringout_samples(
+                &self.return_ringout_direct,
+                &self.return_ringout_delayed,
+                Some(ri),
+                master_ringout,
+                true,
             );
         }
         for ti in 0..self.tracks.len() {
             self.track_ringout_samples[ti] = self.tracks[ti].live_ringout_samples(
-                &self.return_ringout_samples,
+                &self.return_ringout_direct,
+                &self.return_ringout_delayed,
                 None,
                 master_ringout,
+                false,
             );
+        }
+    }
+
+    #[inline]
+    fn owner_tail_remaining(&self) -> usize {
+        self.gen_tails
+            .iter()
+            .flatten()
+            .find(|gt| gt.trigger_gen == self.bus_owner_gen)
+            .map_or(0, |gt| gt.remaining)
+    }
+
+    #[inline]
+    fn newest_tail_gen(&self) -> Option<(u64, FmodEvalParams)> {
+        self.gen_tails
+            .iter()
+            .flatten()
+            .filter(|gt| gt.remaining > 0)
+            .max_by_key(|gt| gt.trigger_gen)
+            .map(|gt| (gt.trigger_gen, gt.trigger_params))
+    }
+
+    fn record_gen_tail(
+        &mut self,
+        trigger_gen: u64,
+        trigger_params: FmodEvalParams,
+        ringout: usize,
+        output_track: Option<usize>,
+    ) {
+        if ringout == 0 {
+            return;
+        }
+        self.any_tail_remaining = self.any_tail_remaining.max(ringout);
+        let (track_bit, high_track, master_flag) = match output_track {
+            Some(ti) if ti < 64 => (1u64 << ti, false, false),
+            Some(_) => (0u64, true, false),
+            None => (0u64, false, true),
+        };
+        if let Some(gt) = self
+            .gen_tails
+            .iter_mut()
+            .flatten()
+            .find(|gt| gt.trigger_gen == trigger_gen)
+        {
+            gt.remaining = gt.remaining.max(ringout);
+            gt.samples_since_feed = 0;
+            gt.fed_tracks_mask |= track_bit;
+            gt.fed_high_tracks |= high_track;
+            gt.fed_master |= master_flag;
+            return;
+        }
+        let entry = DiscreteGenTail {
+            trigger_gen,
+            trigger_params,
+            remaining: ringout,
+            samples_since_feed: 0,
+            fed_tracks_mask: track_bit,
+            fed_high_tracks: high_track,
+            fed_master: master_flag,
+        };
+        if let Some(slot) = self.gen_tails.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(entry);
+            return;
+        }
+        let owner_gen = self.bus_owner_gen;
+        if let Some((evict_idx, _)) = self
+            .gen_tails
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.map(|gt| (i, gt)))
+            .filter(|(_, gt)| gt.trigger_gen != owner_gen && gt.trigger_gen < trigger_gen)
+            .min_by_key(|(_, gt)| gt.trigger_gen)
+        {
+            self.gen_tails[evict_idx] = Some(entry);
+        }
+    }
+
+    /// Extends active per-generation tail countdowns whenever a bus gain / ownership update opens
+    /// downstream return/post-fader/master ringout on a track that still has an in-flight pre-gate
+    /// tail (`DEF-AUDIO-GEN-RECLAIM-TAPS`).
+    fn reconcile_gen_tails_after_gain_change(&mut self) {
+        let track_count = self.track_ringout_samples.len();
+        let low_limit = track_count.min(64);
+        for gt in self.gen_tails.iter_mut().flatten() {
+            if gt.remaining == 0 {
+                continue;
+            }
+            if gt.fed_tracks_mask != 0 {
+                let mut mask = gt.fed_tracks_mask;
+                while mask != 0 {
+                    let ti = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if ti < low_limit {
+                        let needed =
+                            self.track_ringout_samples[ti].saturating_sub(gt.samples_since_feed);
+                        gt.remaining = gt.remaining.max(needed);
+                    }
+                }
+            }
+            if gt.fed_high_tracks && track_count > 64 {
+                for &span in &self.track_ringout_samples[64..] {
+                    let needed = span.saturating_sub(gt.samples_since_feed);
+                    gt.remaining = gt.remaining.max(needed);
+                }
+            }
+            if gt.fed_master {
+                let needed = self
+                    .master_ringout_samples
+                    .saturating_sub(gt.samples_since_feed);
+                gt.remaining = gt.remaining.max(needed);
+            }
+            self.any_tail_remaining = self.any_tail_remaining.max(gt.remaining);
         }
     }
 
@@ -3230,7 +3480,7 @@ impl FmodDiscreteRuntime {
         self.quiet_window_samples = self.compute_quiet_window_samples();
         self.refresh_bus_ringout_windows();
         if sr_changed {
-            self.owner_tail_remaining = 0;
+            self.gen_tails = [None; MAX_DISCRETE_GEN_TAILS];
             self.any_tail_remaining = 0;
         }
     }
@@ -3241,7 +3491,7 @@ impl FmodDiscreteRuntime {
         self.next_trigger_gen = 0;
         self.bus_owner_gen = 0;
         self.prob_rng = 0x3C6E_F372;
-        self.owner_tail_remaining = 0;
+        self.gen_tails = [None; MAX_DISCRETE_GEN_TAILS];
         self.any_tail_remaining = 0;
         self.tail_active = false;
         self.quiet_samples = 0;
@@ -3280,30 +3530,36 @@ impl FmodDiscreteRuntime {
             }
         }
         // Transfer bus ownership when:
-        // 1. A newly promoted virtual voice is newer than the current owner (or no owner voice or
-        //    feed-driven conservative ringout hold remains), OR
-        // 2. Both the owner's voices AND its feed-driven conservative ringout countdown have
-        //    finished (`!owner_voice_audible && self.owner_tail_remaining == 0`), letting any
-        //    surviving audible voice reclaim its bus controls without ever being pinned by mixed
-        //    survivor output on a shared DSP bus (Exit #2 conservative bound).
-        let mut owner_changed = false;
-        if let Some((tgen, params)) = newest_promoted
-            && (tgen > self.bus_owner_gen
-                || (!owner_voice_audible && self.owner_tail_remaining == 0))
+        // 1. A newly promoted virtual voice is newer than the current owner, OR
+        // 2. Both the owner's voices AND its per-generation conservative ringout countdown have
+        //    finished (`!owner_voice_audible && self.owner_tail_remaining() == 0`), handing control
+        //    to the newest surviving audible voice OR in-flight generation tail (`DEF-AUDIO-GEN-RECLAIM-TAPS`)
+        //    without ever wiping the reclaiming generation's own tail entry.
+        let owner_alive = owner_voice_audible || self.owner_tail_remaining() > 0;
+        let mut best_fallback = newest_audible;
+        if let Some((tgen, tparams)) = self.newest_tail_gen()
+            && best_fallback.is_none_or(|(g, _)| tgen > g)
         {
-            self.bus_owner_gen = tgen;
-            self.last_trigger_params = params;
-            owner_changed = true;
-        } else if !owner_voice_audible
-            && self.owner_tail_remaining == 0
-            && let Some((tgen, params)) = newest_audible
-        {
-            self.bus_owner_gen = tgen;
-            self.last_trigger_params = params;
-            owner_changed = true;
+            best_fallback = Some((tgen, tparams));
         }
-        if owner_changed {
-            self.owner_tail_remaining = 0;
+        if let Some((pgen, pparams)) = newest_promoted
+            && pgen > self.bus_owner_gen
+        {
+            self.bus_owner_gen = pgen;
+            self.last_trigger_params = pparams;
+        } else if !owner_alive {
+            let mut winner = best_fallback;
+            if let Some((pgen, pparams)) = newest_promoted
+                && winner.is_none_or(|(g, _)| pgen >= g)
+            {
+                winner = Some((pgen, pparams));
+            }
+            if let Some((cgen, cparams)) = winner
+                && cgen != self.bus_owner_gen
+            {
+                self.bus_owner_gen = cgen;
+                self.last_trigger_params = cparams;
+            }
         }
         let mut p = self.last_trigger_params;
         p.distance_m = live.distance_m;
@@ -3319,6 +3575,7 @@ impl FmodDiscreteRuntime {
         self.master_pre_dsp.update_params(|name| p.get(name));
         self.master_post_dsp.update_params(|name| p.get(name));
         self.refresh_bus_ringout_windows();
+        self.reconcile_gen_tails_after_gain_change();
     }
 
     #[must_use]
@@ -3480,7 +3737,7 @@ impl FmodDiscreteRuntime {
                 self.refresh_bus_ringout_windows();
                 self.last_trigger_params = *p;
                 self.bus_owner_gen = trigger_gen;
-                self.owner_tail_remaining = 0;
+                self.reconcile_gen_tails_after_gain_change();
             }
             if triggered_audible {
                 self.quiet_samples = 0;
@@ -3502,13 +3759,26 @@ impl FmodDiscreteRuntime {
         if (self.built_sr - sr).abs() > 0.5 {
             self.prepare(sr);
         }
-        self.owner_tail_remaining = self.owner_tail_remaining.saturating_sub(1);
+        if self.any_tail_remaining > 0 {
+            for slot in &mut self.gen_tails {
+                if let Some(gt) = slot {
+                    gt.remaining = gt.remaining.saturating_sub(1);
+                    gt.samples_since_feed = gt.samples_since_feed.saturating_add(1);
+                    if gt.remaining == 0 {
+                        *slot = None;
+                    }
+                }
+            }
+        }
         self.any_tail_remaining = self.any_tail_remaining.saturating_sub(1);
         self.track_acc.fill([0.0; 2]);
         self.return_acc.fill([0.0; 2]);
         let mut master = [0.0f32; 2];
 
         let mut produced_any_voice = false;
+        let mut pending_feeds: [(u64, FmodEvalParams, usize, Option<usize>); MAX_DISCRETE_ACTIVE_VOICES] =
+            [(0, FmodEvalParams::default(), 0, None); MAX_DISCRETE_ACTIVE_VOICES];
+        let mut pending_feed_count = 0usize;
         for slot in &mut self.active_voices {
             let Some(mut v) = *slot else {
                 continue;
@@ -3528,23 +3798,26 @@ impl FmodDiscreteRuntime {
                     self.track_acc[ti][1] += sr_val;
                     if sl.abs().max(sr_val.abs()) > 1e-7 {
                         let ringout = self.track_ringout_samples.get(ti).copied().unwrap_or(0);
-                        if ringout > 0 {
-                            self.any_tail_remaining = self.any_tail_remaining.max(ringout);
-                            if v.trigger_gen == self.bus_owner_gen {
-                                self.owner_tail_remaining = self.owner_tail_remaining.max(ringout);
-                            }
+                        if ringout > 0 && pending_feed_count < MAX_DISCRETE_ACTIVE_VOICES {
+                            pending_feeds[pending_feed_count] =
+                                (v.trigger_gen, v.trigger_params, ringout, Some(ti));
+                            pending_feed_count += 1;
                         }
                     }
                 } else {
                     master[0] += sl;
                     master[1] += sr_val;
-                    if sl.abs().max(sr_val.abs()) > 1e-7 && self.master_ringout_samples > 0 {
-                        self.any_tail_remaining =
-                            self.any_tail_remaining.max(self.master_ringout_samples);
-                        if v.trigger_gen == self.bus_owner_gen {
-                            self.owner_tail_remaining =
-                                self.owner_tail_remaining.max(self.master_ringout_samples);
-                        }
+                    if sl.abs().max(sr_val.abs()) > 1e-7
+                        && self.master_ringout_samples > 0
+                        && pending_feed_count < MAX_DISCRETE_ACTIVE_VOICES
+                    {
+                        pending_feeds[pending_feed_count] = (
+                            v.trigger_gen,
+                            v.trigger_params,
+                            self.master_ringout_samples,
+                            None,
+                        );
+                        pending_feed_count += 1;
                     }
                 }
                 produced_any_voice = true;
@@ -3555,6 +3828,9 @@ impl FmodDiscreteRuntime {
             } else {
                 *slot = Some(v);
             }
+        }
+        for &(tgen, tparams, ringout, output_track) in &pending_feeds[..pending_feed_count] {
+            self.record_gen_tail(tgen, tparams, ringout, output_track);
         }
 
         let mut all_dsp_activity = 0.0f32;
@@ -3571,9 +3847,16 @@ impl FmodDiscreteRuntime {
             master[1] += pr;
         }
         for (ri, rbus) in self.returns.iter_mut().enumerate() {
+            let (rl, rr) = (self.return_acc[ri][0], self.return_acc[ri][1]);
+            if rl.abs().max(rr.abs()) > 1e-7 {
+                let r = self.return_ringout_direct.get(ri).copied().unwrap_or(0);
+                if r > 0 {
+                    self.any_tail_remaining = self.any_tail_remaining.max(r);
+                }
+            }
             let ((pl, pr), act) = rbus.process_stereo_with_activity(
-                self.return_acc[ri][0],
-                self.return_acc[ri][1],
+                rl,
+                rr,
                 sr,
                 &mut self.return_acc,
                 Some(ri),
@@ -3581,6 +3864,9 @@ impl FmodDiscreteRuntime {
             all_dsp_activity = all_dsp_activity.max(act);
             master[0] += pl;
             master[1] += pr;
+        }
+        if master[0].abs().max(master[1].abs()) > 1e-7 && self.master_ringout_samples > 0 {
+            self.any_tail_remaining = self.any_tail_remaining.max(self.master_ringout_samples);
         }
         let ((ml, mr), act_pre) = self
             .master_pre_dsp
@@ -3600,7 +3886,7 @@ impl FmodDiscreteRuntime {
                 self.reset_dsp_only();
                 self.tail_active = false;
                 self.quiet_samples = 0;
-                self.owner_tail_remaining = 0;
+                self.gen_tails = [None; MAX_DISCRETE_GEN_TAILS];
                 self.any_tail_remaining = 0;
             }
         }
@@ -5325,7 +5611,7 @@ mod unsorted_lookup_tests {
             let _ = rt.next_stereo_sample(sr, 1.0);
         }
         assert!(
-            rt.owner_tail_remaining > 0 && rt.any_tail_remaining > 0,
+            rt.owner_tail_remaining() > 0 && rt.any_tail_remaining > 0,
             "A-5: direct-to-master voice must track master convolution tail remaining"
         );
         assert!(

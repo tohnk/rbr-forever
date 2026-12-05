@@ -577,6 +577,8 @@ impl ArpFile {
                 stage_time_s: duration,
                 penalties_s: 0.0,
                 sample_hz,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames,
         }

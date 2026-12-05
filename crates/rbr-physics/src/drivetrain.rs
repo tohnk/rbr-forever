@@ -453,28 +453,35 @@ impl VehicleDamageState {
     /// Aggregate overall vehicle mechanical + body damage severity in `[0.0, 1.0]`.
     #[must_use]
     pub fn overall_damage_01(&self) -> f32 {
-        let eng = 1.0 - self.engine_health.clamp(0.0, 1.0);
-        let cyl = self.cylinder_damage.iter().copied().sum::<f32>() * 0.25;
-        let susp = (self.damper_fade.iter().copied().sum::<f32>()
-            + self.top_mount_damage.iter().copied().sum::<f32>()
-            + self.wheel_axial_damage.iter().copied().sum::<f32>()
-            + self.hub_damage.iter().map(|v| v.abs()).sum::<f32>())
+        let clamp_health = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
+        let clamp_dmg = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let eng = 1.0 - clamp_health(self.engine_health);
+        let cyl = self.cylinder_damage.iter().copied().map(clamp_dmg).sum::<f32>() * 0.25;
+        let susp = (self.damper_fade.iter().copied().map(clamp_dmg).sum::<f32>()
+            + self.top_mount_damage.iter().copied().map(clamp_dmg).sum::<f32>()
+            + self.wheel_axial_damage.iter().copied().map(clamp_dmg).sum::<f32>()
+            + self
+                .hub_damage
+                .iter()
+                .map(|v| clamp_dmg(v.abs()))
+                .sum::<f32>())
             / 16.0;
         let body = self
             .deform_zones
             .iter()
             .copied()
+            .map(clamp_dmg)
             .fold(0.0f32, f32::max)
             .max(
                 self.panel_detached.iter().filter(|&&d| d).count() as f32 / 7.0,
             );
         (eng * 0.24
             + cyl * 0.14
-            + self.radiator_damage * 0.14
-            + self.turbo_damage * 0.10
-            + self.oil_sump_damage * 0.09
-            + (1.0 - self.clutch_health.clamp(0.0, 1.0)) * 0.05
-            + (1.0 - self.gearbox_health.clamp(0.0, 1.0)) * 0.04
+            + clamp_dmg(self.radiator_damage) * 0.14
+            + clamp_dmg(self.turbo_damage) * 0.10
+            + clamp_dmg(self.oil_sump_damage) * 0.09
+            + (1.0 - clamp_health(self.clutch_health)) * 0.05
+            + (1.0 - clamp_health(self.gearbox_health)) * 0.04
             + susp * 0.12
             + body * 0.08)
             .clamp(0.0, 1.0)

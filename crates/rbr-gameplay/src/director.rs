@@ -1108,6 +1108,8 @@ mod tests {
                 stage_time_s: 5.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![ReplayFrame {
                 time_s: 0.0,

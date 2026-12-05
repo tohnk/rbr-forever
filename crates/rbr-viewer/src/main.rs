@@ -162,6 +162,7 @@ struct CliArgs {
     condition: String,
     condition_explicit: bool,
     wear: StageWear,
+    wear_explicit: bool,
     wet_water_override: Option<bool>,
     weather: Option<WeatherPresetKind>,
     night_dusk: f32,
@@ -205,6 +206,7 @@ impl CliArgs {
             condition: "dry".to_string(),
             condition_explicit: false,
             wear: StageWear::Normal,
+            wear_explicit: false,
             wet_water_override: None,
             weather: None,
             night_dusk: 0.0,
@@ -290,6 +292,7 @@ where
     let mut condition = "dry".to_string();
     let mut condition_explicit = false;
     let mut wear = StageWear::Normal;
+    let mut wear_explicit = false;
     let mut weather = None;
     let mut night_dusk = 0.0f32;
     let mut camera = CameraPreset::Start;
@@ -346,6 +349,7 @@ where
                         ));
                     }
                 };
+                wear_explicit = true;
             }
             "--weather" => {
                 let v = args.next().ok_or("--weather requires a value")?;
@@ -490,6 +494,7 @@ where
         condition,
         condition_explicit,
         wear,
+        wear_explicit,
         wet_water_override: None,
         weather,
         night_dusk,
@@ -831,6 +836,8 @@ impl<A> DrivingRig<A> {
 
 struct ReplayRig<A = Option<AudioEngine>> {
     stage_name: String,
+    stage_condition: String,
+    stage_wear: StageWear,
     player: ReplayPlayer,
     driveline: DrivelineTrack,
     tv_driveline_proj: Option<DrivelineProjection>,
@@ -887,6 +894,8 @@ impl<A> ReplayRig<A> {
     fn map_audio<B>(self, f: impl FnOnce(A) -> B) -> ReplayRig<B> {
         ReplayRig {
             stage_name: self.stage_name,
+            stage_condition: self.stage_condition,
+            stage_wear: self.stage_wear,
             player: self.player,
             driveline: self.driveline,
             tv_driveline_proj: self.tv_driveline_proj,
@@ -1474,9 +1483,13 @@ fn build_driving_rig_prepared(
             .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
         (Arc::new(vfs), Arc::new(surfaces))
     };
-    let mut stage_collision =
-        StageCollision::load_stage(&stage_base, &cli.condition, "new", surfaces.as_ref().clone())
-            .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
+    let mut stage_collision = StageCollision::load_stage(
+        &stage_base,
+        &cli.condition,
+        cli.wear.as_folder(),
+        surfaces.as_ref().clone(),
+    )
+    .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
     if is_cancelled() {
         return Err(AsyncLoadError::Cancelled);
     }
@@ -1621,11 +1634,12 @@ fn build_driving_rig_prepared(
         (None, None)
     };
 
-    let recorder = ReplayRecorder::new(
+    let mut recorder = ReplayRecorder::new(
         stage_stem.to_string(),
         car_sgc.to_string(),
         pack_name.clone(),
     );
+    recorder.set_stage_environment(&cli.condition, cli.wear);
     let (tv_cam, dls_reflections, dls_siren_spheres) =
         load_stage_dls_audio_and_tv(&stage_base, &session.driveline);
 
@@ -1929,6 +1943,7 @@ fn sanitize_cli_for_menu_launch(base: &CliArgs) -> CliArgs {
     next.condition = "dry".to_string();
     next.condition_explicit = false;
     next.wear = StageWear::Normal;
+    next.wear_explicit = false;
     next.wet_water_override = None;
     next.weather = None;
     next.night_dusk = 0.0;
@@ -2023,8 +2038,12 @@ fn resimulate_rpl_to_recording_with_vfs(
     };
     let stage_base = resolve_stage_base(&cli.game_root, &stage_spec);
     let rpl_condition = resolve_rpl_condition(cli, rpl);
-    let mut stage_collision =
-        StageCollision::load_stage(&stage_base, rpl_condition, "new", surfaces.as_ref().clone())?;
+    let mut stage_collision = StageCollision::load_stage(
+        &stage_base,
+        rpl_condition,
+        cli.wear.as_folder(),
+        surfaces.as_ref().clone(),
+    )?;
     stage_collision.set_wet_weather_active(resolve_rpl_wet_water(cli, rpl));
     let dominant = stage_collision.dominant_surface();
     let (pack_name, pack_source) =
@@ -2038,6 +2057,8 @@ fn resimulate_rpl_to_recording_with_vfs(
     let (start_pos_phys, start_fwd_phys) = resolve_rpl_stage_start_pose(&stage_base);
 
     let mut cfg = DeterministicReplayConfig::new(&stage_spec, &car_sgc, &pack_name);
+    cfg.stage_condition = Some(rpl_condition.to_string());
+    cfg.stage_wear = Some(cli.wear);
     let is_snow = cli
         .tyre
         .map_or(dominant == StageSurface::Snow, |t| t == TyreKind::Snow);
@@ -2354,9 +2375,23 @@ fn build_replay_scene_from_recording_prepared(
         rec.frames.len()
     );
 
+    let effective_condition = if cli.condition_explicit {
+        cli.condition.as_str()
+    } else {
+        rec.header
+            .stage_condition
+            .as_deref()
+            .unwrap_or(stage_condition)
+    };
+    let effective_wear = if cli.wear_explicit {
+        cli.wear
+    } else {
+        rec.header.stage_wear.unwrap_or(cli.wear)
+    };
+
     let mut stage_opts = StageLoadOptions::new(&rec.header.stage_spec);
-    stage_opts.condition = stage_condition.to_string();
-    stage_opts.wear = cli.wear;
+    stage_opts.condition = effective_condition.to_string();
+    stage_opts.wear = effective_wear;
     let mut scene = load_stage_with_cache(
         &cli.game_root,
         &stage_opts,
@@ -2376,8 +2411,13 @@ fn build_replay_scene_from_recording_prepared(
         .unwrap_or_else(|| {
             SurfaceDatabase::load_from_game_root(&cli.game_root).unwrap_or_default()
         });
-    let stage_collision =
-        StageCollision::load_stage(&stage_base, stage_condition, "new", surface_db.clone()).ok();
+    let stage_collision = StageCollision::load_stage(
+        &stage_base,
+        effective_condition,
+        effective_wear.as_folder(),
+        surface_db.clone(),
+    )
+    .ok();
     let dominant_surface = stage_collision
         .as_ref()
         .map_or(StageSurface::Tarmac, StageCollision::dominant_surface);
@@ -2389,13 +2429,13 @@ fn build_replay_scene_from_recording_prepared(
         &cli.game_root,
         &rec.header.stage_spec,
         cli.weather,
-        stage_condition,
+        effective_condition,
         is_snow,
     );
     scene.atmosphere = Atmosphere::from_weather_preset(&weather_preset);
     scene.atmosphere.night_dusk_factor = cli.night_dusk;
     let headlights_on = cli.night_dusk >= 0.45
-        || stage_condition.eq_ignore_ascii_case("wet")
+        || effective_condition.eq_ignore_ascii_case("wet")
         || weather_preset_wants_headlights(weather_preset.kind);
 
     let mut car_opts = CarLoadOptions::new(&rec.header.car_path);
@@ -2526,6 +2566,8 @@ fn build_replay_scene_from_recording_prepared(
         scene,
         ReplayRig {
             stage_name,
+            stage_condition: effective_condition.to_string(),
+            stage_wear: effective_wear,
             player: ReplayPlayer::new(rec, true),
             driveline,
             tv_driveline_proj: None,
@@ -4484,6 +4526,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 !cli.no_countdown,
                 false,
             );
+            menu.set_wear(cli.wear);
             if let Some(tab) = cli.menu_tab {
                 menu.active_tab = tab;
             }
@@ -5103,6 +5146,7 @@ fn run_window_app(
         r.sim.ffb_settings = menu.ffb_settings;
         r.launching_profile_name = menu.active_profile_name().to_string();
         r.session.set_fidelity_mode(menu.fidelity_mode);
+        r.sim.set_fidelity_mode(menu.fidelity_mode);
         r.virtual_mirror_enabled = menu.hud_config.show_virtual_mirror;
     }
     if let Some(rr) = replay_rig.as_mut() {
@@ -8323,8 +8367,17 @@ impl ViewerApp {
         self.last_frame = Instant::now();
     }
 
-    fn resolve_stage_loading_meta(&self, stage_spec: &str, condition: &str) -> (String, String) {
-        let cond_up = condition.to_ascii_uppercase();
+    fn resolve_stage_loading_meta(
+        &self,
+        stage_spec: &str,
+        condition: &str,
+        wear: StageWear,
+    ) -> (String, String) {
+        let cond_up = match wear {
+            StageWear::Normal => condition.to_ascii_uppercase(),
+            StageWear::New => format!("{} / NEW", condition.to_ascii_uppercase()),
+            StageWear::Worn => format!("{} / WORN", condition.to_ascii_uppercase()),
+        };
         if let Some(st) = self
             .menu
             .catalog
@@ -8444,7 +8497,8 @@ impl ViewerApp {
     fn start_startup_cli_async_load(&mut self) {
         let cli = self.cli.clone();
         let stage_spec = cli.stage.as_deref().unwrap_or("CAR SHOWROOM");
-        let (stage_name, condition_label) = self.resolve_stage_loading_meta(stage_spec, &cli.condition);
+        let (stage_name, condition_label) =
+            self.resolve_stage_loading_meta(stage_spec, &cli.condition, cli.wear);
         let car_name = cli
             .car
             .as_deref()
@@ -8502,6 +8556,7 @@ impl ViewerApp {
         };
         if from_menu_launch {
             rcli.tv_cam = true;
+            rcli.wear = self.menu.current_wear();
         }
         let stage_name = replay_path
             .file_stem()
@@ -8509,7 +8564,11 @@ impl ViewerApp {
             .unwrap_or("REPLAY")
             .replace('_', " ")
             .to_ascii_uppercase();
-        let cond = rcli.condition.to_ascii_uppercase();
+        let cond = match rcli.wear {
+            StageWear::Normal => rcli.condition.to_ascii_uppercase(),
+            StageWear::New => format!("{} / NEW", rcli.condition.to_ascii_uppercase()),
+            StageWear::Worn => format!("{} / WORN", rcli.condition.to_ascii_uppercase()),
+        };
         let asset_cache = Arc::clone(&self.asset_cache);
         let vfs_cache = self.vfs_cache.clone();
 
@@ -8640,12 +8699,14 @@ impl ViewerApp {
                         r.run_attempt_token = committed_token;
                         configure_session_rules_for_menu(&mut r.session, &self.menu);
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
+                        r.sim.set_fidelity_mode(self.menu.fidelity_mode);
                         r.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                     }
                 } else {
                     self.stage_results_dismissed = false;
                     if let Some(r) = new_rig.as_mut() {
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
+                        r.sim.set_fidelity_mode(self.menu.fidelity_mode);
                         r.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                     }
                 }
@@ -8896,6 +8957,7 @@ impl ViewerApp {
                 if let Some(rig) = self.rig.as_mut() {
                     rig.sim.ffb_settings = ffb;
                     rig.session.set_fidelity_mode(fidelity_mode);
+                    rig.sim.set_fidelity_mode(fidelity_mode);
                     rig.virtual_mirror_enabled = hud_config.show_virtual_mirror;
                     let widget_reenabled = (hud_config.show_dash && !prev_hud.show_dash)
                         || (hud_config.show_timer && !prev_hud.show_timer)
@@ -8971,7 +9033,7 @@ impl ViewerApp {
                 if self.async_loading {
                     let mode_label = self.menu.loading_mode_label().to_string();
                     let (stage_name, condition_label) =
-                        self.resolve_stage_loading_meta(&stage_spec, &condition);
+                        self.resolve_stage_loading_meta(&stage_spec, &condition, next_cli.wear);
                     let car_name = self.resolve_car_loading_name(&car_sgc);
                     let profile_name = self.menu.active_profile_name().to_string();
                     let ffb_settings = self.menu.ffb_settings;
@@ -9093,6 +9155,7 @@ impl ViewerApp {
                         rig.run_attempt_token = committed_token;
                         configure_session_rules_for_menu(&mut rig.session, &self.menu);
                         rig.session.set_fidelity_mode(self.menu.fidelity_mode);
+                        rig.sim.set_fidelity_mode(self.menu.fidelity_mode);
                         rig.sim.ffb_settings = self.menu.ffb_settings;
                         if let Some(setup_ov) = setup_override {
                             match setup_ov {
@@ -9174,6 +9237,7 @@ impl ViewerApp {
                 self.prev_cam_eye = None;
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
                 rcli.tv_cam = true;
+                rcli.wear = self.menu.current_wear();
                 match build_replay_scene_and_rig_prepared(
                     &rcli,
                     &replay_path,
@@ -9218,8 +9282,15 @@ impl ViewerApp {
                 if self.async_loading {
                     let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
                     rcli.tv_cam = true;
+                    rcli.wear = self.menu.current_wear();
+                    let rec_cond = recording
+                        .header
+                        .stage_condition
+                        .as_deref()
+                        .unwrap_or("dry");
+                    let rec_wear = recording.header.stage_wear.unwrap_or(rcli.wear);
                     let (stage_name, cond) =
-                        self.resolve_stage_loading_meta(&recording.header.stage_spec, "dry");
+                        self.resolve_stage_loading_meta(&recording.header.stage_spec, rec_cond, rec_wear);
                     let car_name = self.resolve_car_loading_name(&recording.header.car_path);
                     let asset_cache = Arc::clone(&self.asset_cache);
                     let vfs_cache = self.vfs_cache.clone();
@@ -9268,6 +9339,7 @@ impl ViewerApp {
                 self.prev_cam_eye = None;
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
                 rcli.tv_cam = true; // Launch replays straight into `.dls` Trackside TV cameras!
+                rcli.wear = self.menu.current_wear();
                 match build_replay_scene_from_recording_prepared(
                     &rcli,
                     *recording,
@@ -9325,7 +9397,7 @@ impl ViewerApp {
                         label.clone()
                     };
                     let (stage_name, condition_label) =
-                        self.resolve_stage_loading_meta(&stage_spec_hint, &resolved_cond);
+                        self.resolve_stage_loading_meta(&stage_spec_hint, &resolved_cond, rcli.wear);
                     if as_ghost {
                         let selected_car_sgc = self.menu.current_car().map(|c| c.sgc_rel_path.clone());
                         let car_name = selected_car_sgc
@@ -12735,6 +12807,8 @@ mod tests {
                 stage_time_s: 0.0,
                 penalties_s: 0.0,
                 sample_hz: 60.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: Vec::new(),
         };
@@ -16564,6 +16638,8 @@ mod tests {
                 stage_time_s: 2.0 / 30.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![
                 f_sk0,
@@ -16608,6 +16684,8 @@ mod tests {
                     stage_time_s: 2.0 / 30.0,
                     penalties_s: 0.0,
                     sample_hz: 30.0,
+                    stage_condition: None,
+                    stage_wear: None,
                 },
                 frames: vec![
                     rbr_formats::replay::ReplayFrame {
@@ -16693,6 +16771,8 @@ mod tests {
                 stage_time_s: 2.0 / 30.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![
                 rbr_formats::replay::ReplayFrame {
@@ -16803,6 +16883,8 @@ mod tests {
                 stage_time_s: 0.033,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![f0, f1],
         };
@@ -17499,6 +17581,8 @@ mod tests {
                 rbr_gameplay::TracksideTvCameraController::from_dls_or_driveline(Some(dls), &dl);
             let rrig = super::ReplayRig {
                 stage_name: stage_name.to_string(),
+                stage_condition: "dry".to_string(),
+                stage_wear: super::StageWear::Normal,
                 player: rbr_gameplay::ReplayPlayer::new(rec, false),
                 driveline: dl,
                 tv_driveline_proj: None,
@@ -17635,6 +17719,8 @@ mod tests {
                 stage_time_s: frames.last().unwrap().time_s,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames,
         };
@@ -17776,6 +17862,8 @@ mod tests {
                         stage_time_s: cfh_t + 0.25,
                         penalties_s: 0.0,
                         sample_hz: 4.0,
+                        stage_condition: None,
+                        stage_wear: None,
                     },
                     frames: f,
                 };
@@ -17901,6 +17989,8 @@ mod tests {
                             stage_time_s: cfh_t + 4.0 / 30.0,
                             penalties_s: 0.0,
                             sample_hz: 30.0,
+                            stage_condition: None,
+                            stage_wear: None,
                         },
                         frames,
                     };
@@ -18085,6 +18175,8 @@ mod tests {
                         stage_time_s: cfh_t + 3.0 / 30.0,
                         penalties_s: 0.0,
                         sample_hz: 30.0,
+                        stage_condition: None,
+                        stage_wear: None,
                     },
                     frames: f_leg,
                 };
@@ -18246,6 +18338,8 @@ mod tests {
                         stage_time_s: cut_end_t,
                         penalties_s: 0.0,
                         sample_hz: 30.0,
+                        stage_condition: None,
+                        stage_wear: None,
                     },
                     frames: f_cut,
                 };
@@ -18388,6 +18482,8 @@ mod tests {
                     stage_time_s: cfh_t + 0.25,
                     penalties_s: 0.0,
                     sample_hz: 4.0,
+                    stage_condition: None,
+                    stage_wear: None,
                 },
                 frames: f,
             };
@@ -18471,6 +18567,8 @@ mod tests {
                     stage_time_s: respawn_t + 4.0 / 30.0,
                     penalties_s: 0.0,
                     sample_hz: 30.0,
+                    stage_condition: None,
+                    stage_wear: None,
                 },
                 frames: f,
             };
@@ -19265,6 +19363,8 @@ mod tests {
                 stage_time_s: 1.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![sample_replay_frame()],
         };
@@ -19289,6 +19389,8 @@ mod tests {
                 stage_time_s: 1.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![sample_replay_frame()],
         };
@@ -19328,6 +19430,8 @@ mod tests {
                 stage_time_s: 42.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![sample_replay_frame()],
         };
@@ -20099,6 +20203,8 @@ mod tests {
                 stage_time_s: 1.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![sample_replay_frame()],
         };
@@ -20682,6 +20788,8 @@ mod tests {
                 stage_time_s: 10.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![frame, {
                 let mut f2 = frame;
@@ -21562,6 +21670,8 @@ mod tests {
                     stage_time_s: 1.0,
                     penalties_s: 0.0,
                     sample_hz: 30.0,
+                    stage_condition: None,
+                    stage_wear: None,
                 },
                 frames: vec![rbr_formats::replay::ReplayFrame {
                     time_s: 0.0,
@@ -21777,6 +21887,8 @@ mod tests {
                 stage_time_s: 0.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: Vec::new(),
         };
@@ -21827,6 +21939,8 @@ mod tests {
                 stage_time_s: 5.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![rbr_formats::replay::ReplayFrame {
                 time_s: 0.0,
@@ -21987,6 +22101,8 @@ mod tests {
                 stage_time_s: 5.0,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![frame, {
                 let mut f2 = frame;
@@ -23050,6 +23166,8 @@ mod tests {
                 stage_time_s: 1.0,
                 penalties_s: 0.0,
                 sample_hz: 60.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![rbr_formats::replay::ReplayFrame {
                 time_s: 0.0,
@@ -23328,6 +23446,8 @@ mod tests {
                 stage_time_s: 10.0,
                 penalties_s: 0.0,
                 sample_hz: 10.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames,
         };
@@ -23339,6 +23459,8 @@ mod tests {
 
         let rrig = super::ReplayRig {
             stage_name: "HARWOOD".to_string(),
+            stage_condition: "dry".to_string(),
+            stage_wear: super::StageWear::Normal,
             player: rbr_gameplay::ReplayPlayer::new(rec, false),
             driveline: dl,
             tv_driveline_proj: None,
@@ -23621,6 +23743,8 @@ mod tests {
                 stage_time_s: 10.0,
                 penalties_s: 0.0,
                 sample_hz: 5.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames,
         };
@@ -23629,6 +23753,8 @@ mod tests {
             rbr_gameplay::ReplayDirectorTrack::new("Maps/track-41_O", replay_key.clone());
         let rrig = super::ReplayRig {
             stage_name: "HARWOOD".to_string(),
+            stage_condition: "dry".to_string(),
+            stage_wear: super::StageWear::Normal,
             player: rbr_gameplay::ReplayPlayer::new(rec, true),
             driveline: dl,
             tv_driveline_proj: None,
@@ -26529,6 +26655,76 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             "bogus",
         ])
         .is_err());
+        assert!(parsed.wear_explicit);
+
+        // 3. Menu-launched `.rbrrpl` persists and restores recorded `StageWear` & `stage_condition`
+        //    even when the menu `[U]`/`[V]` selectors have changed to a different wear/condition;
+        //    CLI `--wear new` overrides recorded wear; legacy `.rbrrpl` without `RBRX` defaults cleanly.
+        let mut worn_rec = rbr_gameplay::ReplayRecorder::new(
+            "Maps/track-41_O".to_string(),
+            "Cars/XSARA/XSARA.sgc".to_string(),
+            "c_xsara".to_string(),
+        );
+        worn_rec.set_stage_environment("wet", StageWear::Worn);
+        let veh = rbr_physics::VehicleState {
+            car_origin_phys: glam::Vec3::ZERO,
+            ..rbr_physics::VehicleState::default()
+        };
+        worn_rec.record_step(0.0, &veh, &rbr_physics::CarInputs::default(), 0.0);
+        let worn_path = tmp_saves.join("worn_wet_run.rbrrpl");
+        worn_rec
+            .finish(12.3, 0.0)
+            .save_to_file(&worn_path)
+            .expect("save worn wet rbrrpl");
+
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), test_cli_args(root.clone()), None, None);
+        app.menu.set_wear(StageWear::New);
+        app.execute_menu_command_headless(super::MenuCommand::LaunchReplay {
+            replay_path: worn_path.clone(),
+        });
+        let rrig = app
+            .replay_rig
+            .as_ref()
+            .expect("menu LaunchReplay must load RBRX worn/wet replay");
+        assert_eq!(rrig.stage_wear, StageWear::Worn);
+        assert_eq!(rrig.stage_condition, "wet");
+
+        // Explicit CLI `--wear new` overrides recorded `Worn` when launching directly:
+        let mut cli_override = test_cli_args(root.clone());
+        cli_override.wear = StageWear::New;
+        cli_override.wear_explicit = true;
+        let (_scene_ov, rrig_ov) =
+            super::build_replay_scene_and_rig(&cli_override, &worn_path).expect("CLI override load");
+        assert_eq!(rrig_ov.stage_wear, StageWear::New);
+        assert_eq!(rrig_ov.stage_condition, "wet");
+
+        // Legacy `.rbrrpl` without `RBRX` resolves to `StageWear::Normal` under default menu:
+        let legacy_path = tmp_saves.join("legacy_no_rbrx.rbrrpl");
+        rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: "Maps/track-41_O".to_string(),
+                car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                physics_pack: "c_xsara".to_string(),
+                stage_time_s: 10.0,
+                penalties_s: 0.0,
+                sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
+            },
+            frames: vec![sample_replay_frame()],
+        }
+        .save_to_file(&legacy_path)
+        .expect("save legacy rbrrpl");
+        app.menu.set_wear(StageWear::Normal);
+        app.execute_menu_command_headless(super::MenuCommand::LaunchReplay {
+            replay_path: legacy_path,
+        });
+        let rrig_leg = app
+            .replay_rig
+            .as_ref()
+            .expect("menu LaunchReplay must load legacy rbrrpl");
+        assert_eq!(rrig_leg.stage_wear, StageWear::Normal);
+        assert_eq!(rrig_leg.stage_condition, "dry");
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

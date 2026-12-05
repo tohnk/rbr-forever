@@ -271,6 +271,8 @@ fn g1_1_driveline_continuity_on_shipped_bergheim_and_school_a8_and_a9() {
                 stage_time_s: 0.066,
                 penalties_s: 0.0,
                 sample_hz: 30.0,
+                stage_condition: None,
+                stage_wear: None,
             },
             frames: vec![
                 make_frame(0.000, respawn_pos, 0),
@@ -1545,6 +1547,8 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
             stage_time_s: 1.0,
             penalties_s: 0.0,
             sample_hz: 30.0,
+            stage_condition: None,
+            stage_wear: None,
         },
         frames: vec![zero_frame],
     };
@@ -3700,4 +3704,282 @@ fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
     };
     let pkt = NgpTelemetryPacket::from_live(&s_bw, &veh_phys, &CarInputs::default(), None, None, 0.016);
     assert_eq!(pkt.total_steps, 1500, "RG-12: total_steps must come from physics substep counter");
+}
+
+#[test]
+fn def_s4_1_direct_api_nan_inf_negative_hardening() {
+    use rbr_formats::season::RepairPartNode;
+    use rbr_gameplay::ServiceParkSession;
+
+    // 1. RepairPartNode: NaN damage must return 0.0 (not fall through `NaN <= 0.001 == false`)
+    //    and non-finite unmount/mount durations must sanitize cleanly.
+    let node = RepairPartNode {
+        name: "Radiator".to_string(),
+        physics_id: 10,
+        importance: 9,
+        unmount_time_s: 60.0,
+        unmount_min_var_s: 0.0,
+        unmount_max_var_s: 0.0,
+        mount_time_s: 90.0,
+        mount_min_var_s: 0.0,
+        mount_max_var_s: 0.0,
+        children: vec![],
+    };
+    assert_eq!(node.scaled_repair_time_s(f32::NAN, 2, 4), 0.0);
+    assert_eq!(node.subtree_scaled_repair_time_s(f32::NAN, 2, 4), 0.0);
+    assert_eq!(node.subtree_scaled_repair_time_s(f32::NEG_INFINITY, 2, 4), 0.0);
+    let inf_node = RepairPartNode {
+        unmount_time_s: f32::INFINITY,
+        mount_time_s: f32::NAN,
+        ..node.clone()
+    };
+    assert_eq!(inf_node.base_repair_time_s(), 0.0);
+
+    // 2. VehicleDamageState::overall_damage_01: NaN channel must not poison aggregate.
+    let poisoned_dmg = VehicleDamageState {
+        radiator_damage: f32::NAN,
+        engine_health: f32::NEG_INFINITY,
+        ..VehicleDamageState::default()
+    };
+    let ov = poisoned_dmg.overall_damage_01();
+    assert!(ov.is_finite() && (0.0..=1.0).contains(&ov), "got {ov}");
+
+    // 3. ServiceParkSession: poisoned item durations & u32::MAX allowed_minutes.
+    let dmg = VehicleDamageState {
+        radiator_damage: 0.8,
+        turbo_damage: 0.6,
+        ..VehicleDamageState::default()
+    };
+    let mut sp = ServiceParkSession::from_damage("Test".to_string(), 0, None, &dmg, 20, 2, 4);
+    sp.items[0].repair_time_s = f32::NAN;
+    sp.items[1].repair_time_s = -500.0;
+    assert_eq!(sp.selected_repair_time_s(), 0.0);
+    assert_eq!(sp.overtime_seconds(), 0.0);
+    assert_eq!(sp.overtime_penalty_s(), 0.0);
+    sp.items[0].repair_time_s = f32::INFINITY;
+    assert_eq!(sp.selected_repair_time_s(), 0.0);
+    sp.allowed_minutes = u32::MAX;
+    assert!(sp.allowed_seconds().is_finite() && sp.allowed_seconds() > 0.0);
+
+    // 4. RallyCampaign: NaN / -NaN / ±Inf / negative stage times rejected as no-op (zero corruption,
+    //    no bogus 1st-place win or WRC points), and poisoned StageParTimes sanitized.
+    let season = SeasonData {
+        rallies: vec![SeasonRally {
+            name: "Test Rally".to_string(),
+            setup: SeasonRallySetup {
+                rain_chance: 0.0,
+                ..SeasonRallySetup::default()
+            },
+            stages: vec![SeasonStageSlot {
+                season_tier: 1,
+                stage_index: 0,
+                stage_id: 10,
+                time_of_day: 0,
+                tint_set: 0,
+                hour: 9,
+                minute: 0,
+            }],
+        }],
+    };
+    let catalog = GameCatalog::default();
+    let mut par_times = StageParTimes::default();
+    par_times.entries.insert(
+        10,
+        rbr_formats::season::StageParTime {
+            stage_id: 10,
+            cp1_s: 60.0,
+            cp2_s: 120.0,
+            finish_s: f32::NAN,
+        },
+    );
+    let ai_roster = AiDriverRoster {
+        drivers: vec![AiDriverProfile {
+            name: "AI One".to_string(),
+            codriver: "Co".to_string(),
+            photo_id: 0,
+            technique: 80,
+            temperament: 0,
+            gravel_skill: 80,
+            tarmac_skill: 80,
+            snow_skill: 80,
+            wet_skill: 80,
+            speed: 80,
+            endurance: 80,
+            physical_condition: 80,
+            history_string_id: 0,
+            nationality: 0,
+        }],
+    };
+    let mut camp = RallyCampaign::from_season_rally(
+        &season.rallies[0],
+        0,
+        1,
+        1,
+        &catalog,
+        &par_times,
+        ai_roster,
+        "Player",
+    );
+    assert!(camp.itinerary[0].par_time_s.is_finite() && camp.itinerary[0].par_time_s > 0.0);
+    for &(t, p) in &[
+        (f32::NAN, 0.0),
+        (-f32::NAN, 0.0),
+        (f32::NEG_INFINITY, 0.0),
+        (f32::INFINITY, 0.0),
+        (-10.0, 0.0),
+        (100.0, -5.0),
+        (f32::MAX, f32::MAX),
+    ] {
+        camp.record_player_stage_finish(t, p, VehicleDamageState::default(), None);
+        assert!(!camp.rally_finished, "invalid ({t}, {p}) must not advance/finish rally");
+        let player = camp.standings.iter().find(|e| e.is_player).unwrap();
+        assert_eq!(player.total_time_s, 0.0);
+        assert_eq!(player.championship_points, 0);
+    }
+    // Valid finish after rejected calls still succeeds cleanly.
+    camp.record_player_stage_finish(180.0, 10.0, VehicleDamageState::default(), None);
+    assert!(camp.rally_finished);
+    let player = camp.standings.iter().find(|e| e.is_player).unwrap();
+    assert_eq!(player.total_time_s, 190.0);
+    assert!(camp.standings.iter().all(|e| e.total_time_s.is_finite()));
+
+    // 5. HotseatSession: poisoned rbc_target_s & non-finite/negative runs rejected cleanly.
+    let mut hs = HotseatSession::new_rbc(
+        "Maps/track-10_O".to_string(),
+        "Harwood".to_string(),
+        "dry".to_string(),
+        "Driver A".to_string(),
+        f32::NAN,
+    );
+    assert!(hs.rbc_target_s.unwrap().is_finite() && hs.rbc_target_s.unwrap() > 0.0);
+    let _ = hs.record_active_driver_run(f32::NAN, 0.0);
+    let _ = hs.record_active_driver_run(-5.0, 0.0);
+    let _ = hs.record_active_driver_run(100.0, f32::INFINITY);
+    assert!(!hs.round_complete && hs.active_driver_idx == 0);
+    assert_eq!(hs.drivers[0].total_time_s, 0.0);
+}
+
+#[test]
+fn def_s4_2_stage_a_exact_single_f32_chud_140_parity_and_external_mutation_resync() {
+    let dl = straight_driveline(200, 10.0);
+    let markers = DlsStageMarkers {
+        start_m: 0.0,
+        split1_m: Some(600.0),
+        split2_m: Some(1200.0),
+        finish_m: 1900.0,
+        stop_control_m: Some(1950.0),
+    };
+    let mut sess = StageSession::from_parts(
+        "Harwood".to_string(),
+        10,
+        dl.clone(),
+        markers,
+        PaceNoteScheduler::new(
+            Vec::new(),
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        ),
+        Vec3::ZERO,
+        true,
+    );
+    sess.set_outside_assistance_rule(OutsideAssistanceRule::DamageRealistic); // +35 s
+    let mut veh = VehicleState::default();
+    veh.car_origin_phys = Vec3::new(0.0, -20.0, 0.0);
+    veh.cog_pos_phys = veh.car_origin_phys;
+
+    // Tick 120 frames (2.0 s) at 60 Hz, trigger Call-for-Help at frame 120 (+35 s charges on 1.0 s crossing),
+    // then continue to 18,000 frames (300 s total), mirroring retail single-f32 CHUD+0x140 (`0x0048260d -> 0x00482619`).
+    let dt = 1.0f32 / 60.0;
+    let mut ref_hud_clock: f32 = 0.0;
+    let mut ref_oa_age: f32 = 100.0;
+    for frame in 0..18_000usize {
+        if frame == 121 {
+            assert!(
+                sess.trigger_call_for_help().is_some(),
+                "CFH must arm at 2.0 s"
+            );
+            ref_oa_age = 0.0;
+        }
+        // Standalone retail `0x0048260d -> 0x00576710 -> 0x00573d90` reference loop:
+        if ref_oa_age < 8.5 {
+            ref_oa_age += dt;
+            if (1.0..4.5).contains(&ref_oa_age) && (ref_oa_age - dt) < 1.0 {
+                ref_hud_clock += 35.0;
+            }
+        }
+        ref_hud_clock += dt;
+
+        let _ = sess.update(&veh, &CarInputs::default(), dt);
+    }
+    assert_eq!(
+        sess.total_time_s().to_bits(),
+        ref_hud_clock.to_bits(),
+        "DEF-S4-2 Stage A must match single-f32 CHUD+0x140 bit-for-bit (0 ULP): got {} ({:#010x}) vs ref {} ({:#010x}), split sum would be {}",
+        sess.total_time_s(),
+        sess.total_time_s().to_bits(),
+        ref_hud_clock,
+        ref_hud_clock.to_bits(),
+        sess.race_time_s + sess.penalties_s
+    );
+    // Confirm the test actually discriminates against split `race_time_s + penalties_s`!
+    assert_ne!(
+        (sess.race_time_s + sess.penalties_s).to_bits(),
+        ref_hud_clock.to_bits(),
+        "split race_time_s + penalties_s must differ from single-f32 CHUD+0x140 at 300 s + 35 s"
+    );
+
+    // Direct public field mutation resync check (existing test compatibility):
+    let mut s_mut = StageSession::from_parts(
+        "Harwood".to_string(),
+        10,
+        dl.clone(),
+        markers,
+        PaceNoteScheduler::new(
+            Vec::new(),
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        ),
+        Vec3::ZERO,
+        true,
+    );
+    s_mut.race_time_s = 1792.0;
+    s_mut.penalties_s = 10.0;
+    assert_eq!(s_mut.total_time_s(), 1802.0);
+    let evs = s_mut.update(&veh, &CarInputs::default(), dt);
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, StageEvent::StageFinished { .. })),
+        "direct field mutation past 1800 s must still trigger StageTimeLimit retirement"
+    );
+
+    // Stage B (`STAGE-B-S4-2`): drift-free `f64` stage clock stays within <0.1 ms of exact
+    // 335.0 s wall-clock (18,000 * 1/60 + 35 s), whereas Stage A matches retail `334.96274 s`.
+    let mut sess_b = StageSession::from_parts(
+        "Harwood".to_string(),
+        10,
+        dl,
+        markers,
+        PaceNoteScheduler::new(
+            Vec::new(),
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        ),
+        Vec3::ZERO,
+        true,
+    );
+    sess_b.set_outside_assistance_rule(OutsideAssistanceRule::DamageRealistic);
+    sess_b.set_fidelity_mode(rbr_formats::FidelityMode::StageBEnhanced);
+    for frame in 0..18_000usize {
+        if frame == 121 {
+            assert!(sess_b.trigger_call_for_help().is_some());
+        }
+        let _ = sess_b.update(&veh, &CarInputs::default(), dt);
+    }
+    let exact_wall_s = (18_000.0 * f64::from(dt) + 35.0) as f32;
+    assert!(
+        (sess_b.total_time_s() - exact_wall_s).abs() < 1e-4,
+        "STAGE-B-S4-2 f64 clock must match exact wall-clock {exact_wall_s:.5} within 0.1 ms, got {:.5}",
+        sess_b.total_time_s()
+    );
+    assert!(
+        (sess_b.total_time_s() - sess.total_time_s()).abs() > 0.02,
+        "Stage B f64 clock must diverge cleanly from retail single-f32 drift (~37 ms)"
+    );
 }
