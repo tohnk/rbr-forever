@@ -39,11 +39,14 @@ use glam::{Mat4, Vec3};
 use rbr_audio::{
     AudioEngine, ImpactAudioKind, MusicMode, ReplayAudioFrame, SurfaceAudioClass, UiSfxKind,
 };
+use rbr_formats::arp::ArpFile;
 use rbr_formats::catalog::GameCatalog;
 use rbr_formats::digidash::{
     DigidashLayout, MinidashLayout, load_digidash_layout, load_minidash_layout,
 };
-use rbr_formats::dls::{DlsAcousticReflections, DlsCalloutNote, DlsFile, DlsSphere};
+use rbr_formats::dls::{
+    DlsAcousticReflections, DlsCalloutNote, DlsCameraTimelinePlayer, DlsFile, DlsSphere,
+};
 use rbr_formats::ini::{
     CarCameraDef, CarIniData, IniDoc, TrackWeatherPreset, WeatherPresetKind,
     load_track_weather_preset, parse_cars_ini,
@@ -97,11 +100,11 @@ use rbr_render::{
     StageLoadOptions, StageWear, StartClockDisplayState, TELEMETRY_GRAPH_CAPACITY,
     TelemetryGraphOverlay,
     TelemetryGraphSample, TurntableCarKey, TurntablePose, TyreKind, VehicleLightState,
-    WheelEffectInput, WindscreenOverlayInput, adapter_supports_msaa_4x, global_asset_cache,
-    load_car_into_scene_with_cache, load_stage_with_cache, menu_hit_test,
-    pacenote_editor_hit_test, pause_menu_hit_test, replay_theater_hit_test,
-    replay_theater_scrub_fraction, save_png, setup_hit_test,
-    spawn_stage_start_marshals_with_cache,
+    WheelEffectInput, WindscreenOverlayInput, adapter_supports_msaa_4x,
+    arp_pose_to_backdrop_body_matrix, global_asset_cache, load_car_into_scene_with_cache,
+    load_stage_with_cache, menu_hit_test, pacenote_editor_hit_test, pause_menu_hit_test,
+    replay_theater_hit_test, replay_theater_scrub_fraction, sample_backdrop_col_floor_z, save_png,
+    setup_hit_test, spawn_stage_start_marshals_with_cache,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -193,6 +196,7 @@ struct CliArgs {
     msaa_samples: u32,
     force_birdstrike: bool,
     no_rbrhud_gauges: bool,
+    no_3d_backdrop: bool,
     screenshot: Option<PathBuf>,
 }
 
@@ -238,6 +242,7 @@ impl CliArgs {
             msaa_samples: 4,
             force_birdstrike: false,
             no_rbrhud_gauges: false,
+            no_3d_backdrop: false,
             screenshot: None,
         }
     }
@@ -322,6 +327,7 @@ where
     let mut msaa_samples = 4u32;
     let mut force_birdstrike = false;
     let mut no_rbrhud_gauges = false;
+    let mut no_3d_backdrop = false;
     let mut screenshot = None;
 
     while let Some(flag) = args.next() {
@@ -469,6 +475,7 @@ where
             }
             "--force-birdstrike" => force_birdstrike = true,
             "--no-rbrhud-gauges" => no_rbrhud_gauges = true,
+            "--no-3d-backdrop" => no_3d_backdrop = true,
             "--screenshot" | "--out" => {
                 screenshot = Some(PathBuf::from(
                     args.next().ok_or("--screenshot requires a path")?,
@@ -529,6 +536,7 @@ where
         msaa_samples,
         force_birdstrike,
         no_rbrhud_gauges,
+        no_3d_backdrop,
         screenshot,
     };
     validate_cli_args(&cli)?;
@@ -560,7 +568,7 @@ fn usage() -> String {
      [--dusk | --night] [--camera start|chase|overview|car] [--tv-cam] [--drive] [--free-cam] [--drive-test <seconds>] \
      [--record-replay out/saves/run.rbrrpl (or run.rpl with --drive-test)] [--replay <run.rbrrpl|ghost.gho|demo1.rpl>] \
      [--verify-determinism] [--ghost <pb.rbrrpl|ghost.gho>] [--saves <dir>] \
-     [--no-audio] [--no-hud] [--no-countdown] [--telemetry-udp 127.0.0.1:6776] [--list-inputs] \
+     [--no-audio] [--no-hud] [--no-countdown] [--no-3d-backdrop] [--telemetry-udp 127.0.0.1:6776] [--list-inputs] \
      [--width 1280] [--height 720] [--msaa 4|1] [--screenshot out/renders/shot.png] \
      (Omit [game_root] to launch directly into saved folder or GUI Game-Folder Setup)"
         .to_string()
@@ -2002,6 +2010,7 @@ fn build_rpl_ghost_drive_command(
         ghost_recording: Some(Box::new(rec)),
         setup_override,
         initial_damage: None,
+        initial_wear: None,
     }
 }
 
@@ -2855,14 +2864,15 @@ fn build_hud_state_localized(
     let redline_rpm = rig.sim.config.engine.rpm_limit.max(3000.0);
     let max_gear_idx = rig.sim.config.drive.gear_ratios.len().saturating_sub(1);
     let is_top_gear = max_gear_idx >= 2 && st.gear_idx >= max_gear_idx;
+    let shift_gear_idx = st.gear_idx.max(2);
     let shift_upshift_rpm = rig
         .sim
         .config
         .engine
         .upshift_rpm
-        .get(st.gear_idx)
+        .get(shift_gear_idx)
         .copied()
-        .filter(|&r| r > 2000.0);
+        .filter(|&r| r.is_finite() && r > 500.0);
     let countdown_overlay = match sess.phase {
         StagePhase::Countdown { remaining_s } if remaining_s <= 5.0 => {
             Some(remaining_s)
@@ -3120,9 +3130,9 @@ fn build_replay_hud_state_localized(
     let replay_is_top_gear = rig.max_gear_idx >= 2 && replay_gear >= rig.max_gear_idx;
     let replay_upshift_rpm = rig
         .upshift_rpm
-        .get(replay_gear)
+        .get(replay_gear.max(2))
         .copied()
-        .filter(|&r| r > 2000.0);
+        .filter(|&r| r.is_finite() && r > 500.0);
     HudState {
         stage_name: format!("REPLAY: {}", rig.stage_name),
         surface_name,
@@ -5452,6 +5462,8 @@ fn run_window_app(
         turntable_last_cursor: None,
         turntable_orbit: TurntableOrbitState::default(),
         turntable_loader: CarTurntableLoader::default(),
+        backdrop_loader: BackdropSceneLoader::default(),
+        backdrop_runtime: None,
         mouse_pos: (0.0, 0.0),
         menu_wheel_accum: 0.0,
         window_focused: true,
@@ -5877,6 +5889,406 @@ impl CarTurntableLoader {
     }
 }
 
+/// Debounce before swapping the live 3D `sescenes/` backdrop on car/mode changes (0 ms on first load).
+const BACKDROP_DEBOUNCE_MS: u64 = 350;
+
+/// Retail 3D `.arp`/`.dls` backdrop scene kinds (`RBR!0x004628d0`, `0x0044b9b0`, `0x0049d030`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackdropKind {
+    Frontend,
+    ServicePark,
+    Podium,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackdropSceneKey {
+    kind: BackdropKind,
+    stage_stem: String,
+    arp_rel_path: String,
+    car_sgc: Option<String>,
+    tyre: TyreKind,
+}
+
+struct LoadedBackdropBundle {
+    scene: SceneData,
+    arp: Option<ArpFile>,
+    dls: Option<DlsFile>,
+    col_floor_z: Option<f32>,
+}
+
+struct BackdropLoadJob {
+    key: BackdropSceneKey,
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<(u64, std::result::Result<LoadedBackdropBundle, RenderError>)>,
+}
+
+/// Debounced background loader for retail 3D Frontend (`track-4_M`), Service Park (`track-69_M/S`),
+/// and Championship Podium (`track-68_M`) backdrops. Defers spawning while `CarTurntableLoader` is
+/// busy, caches `failed_key` to avoid retry loops on partial installs, and filters stale generations.
+#[derive(Default)]
+struct BackdropSceneLoader {
+    desired_key: Option<BackdropSceneKey>,
+    pending_since: Option<Instant>,
+    loaded_key: Option<BackdropSceneKey>,
+    failed_key: Option<BackdropSceneKey>,
+    next_gen: u64,
+    active_job: Option<BackdropLoadJob>,
+    last_error: Option<String>,
+}
+
+impl BackdropSceneLoader {
+    fn cancel_and_clear(&mut self) {
+        if let Some(job) = self.active_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.desired_key = None;
+        self.pending_since = None;
+        self.loaded_key = None;
+        self.failed_key = None;
+        self.last_error = None;
+    }
+
+    fn cancel_pending_only(&mut self) {
+        if let Some(job) = self.active_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.desired_key = None;
+        self.pending_since = None;
+    }
+
+    fn sync_and_poll_with_spawner<F>(
+        &mut self,
+        desired: Option<BackdropSceneKey>,
+        now: Instant,
+        defer_spawn: bool,
+        mut spawn_worker: F,
+    ) -> Option<(BackdropSceneKey, LoadedBackdropBundle)>
+    where
+        F: FnMut(
+            BackdropSceneKey,
+            u64,
+            Arc<AtomicBool>,
+            mpsc::Sender<(u64, std::result::Result<LoadedBackdropBundle, RenderError>)>,
+        ),
+    {
+        if let Some(ref want) = desired {
+            if self.desired_key.as_ref() != Some(want) {
+                self.desired_key = Some(want.clone());
+                if self.failed_key.as_ref() != Some(want) {
+                    self.failed_key = None;
+                    self.last_error = None;
+                }
+                if let Some(job) = self.active_job.as_ref()
+                    && &job.key != want
+                {
+                    job.cancel.store(true, Ordering::Relaxed);
+                    self.active_job = None;
+                }
+                if self.loaded_key.as_ref() != Some(want) && self.failed_key.as_ref() != Some(want)
+                {
+                    self.pending_since = Some(now);
+                } else {
+                    self.pending_since = None;
+                }
+            }
+        } else {
+            self.desired_key = None;
+            self.pending_since = None;
+            if let Some(job) = self.active_job.take() {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let mut completed: Option<(BackdropSceneKey, LoadedBackdropBundle)> = None;
+        let mut job_done = false;
+        if let Some(job) = self.active_job.as_ref() {
+            match job.rx.try_recv() {
+                Ok((reply_gen, result)) => {
+                    job_done = true;
+                    if reply_gen == job.generation && self.desired_key.as_ref() == Some(&job.key) {
+                        match result {
+                            Ok(bundle) => {
+                                self.loaded_key = Some(job.key.clone());
+                                self.failed_key = None;
+                                self.last_error = None;
+                                completed = Some((job.key.clone(), bundle));
+                            }
+                            Err(RenderError::Cancelled) => {}
+                            Err(err) => {
+                                self.failed_key = Some(job.key.clone());
+                                self.last_error = Some(format!("3D BACKDROP UNAVAILABLE: {err}"));
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    job_done = true;
+                }
+            }
+        }
+        if job_done {
+            self.active_job = None;
+        }
+
+        if !defer_spawn
+            && self.active_job.is_none()
+            && let Some(key) = self.desired_key.clone()
+            && self.loaded_key.as_ref() != Some(&key)
+            && self.failed_key.as_ref() != Some(&key)
+            && let Some(since) = self.pending_since
+        {
+            let debounce = if self.loaded_key.is_none() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(BACKDROP_DEBOUNCE_MS)
+            };
+            if now.saturating_duration_since(since) >= debounce {
+                self.pending_since = None;
+                self.next_gen = self.next_gen.wrapping_add(1);
+                let generation = self.next_gen;
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (tx, rx) = mpsc::channel();
+                spawn_worker(key.clone(), generation, Arc::clone(&cancel), tx);
+                self.active_job = Some(BackdropLoadJob {
+                    key,
+                    generation,
+                    cancel,
+                    rx,
+                });
+            }
+        }
+
+        completed
+    }
+
+    fn sync_and_poll(
+        &mut self,
+        game_root: &Path,
+        desired: Option<BackdropSceneKey>,
+        asset_cache: &Arc<AssetCache>,
+        now: Instant,
+        defer_spawn: bool,
+    ) -> Option<(BackdropSceneKey, LoadedBackdropBundle)> {
+        let root_owned = game_root.to_path_buf();
+        let cache_owned = Arc::clone(asset_cache);
+        self.sync_and_poll_with_spawner(desired, now, defer_spawn, |key, generation, cancel, tx| {
+            let root_bg = root_owned.clone();
+            let cache_bg = Arc::clone(&cache_owned);
+            let tx_bg = tx.clone();
+            let spawn_res = std::thread::Builder::new()
+                .name("rbr-backdrop-loader".to_string())
+                .spawn(move || {
+                    let res = load_backdrop_scene_sync(&root_bg, &key, &cache_bg, Some(&cancel));
+                    let _ = tx_bg.send((generation, res));
+                });
+            if spawn_res.is_err() {
+                let _ = tx.send((
+                    generation,
+                    Err(RenderError::Gpu(
+                        "failed to spawn 3D backdrop loader thread".to_string(),
+                    )),
+                ));
+            }
+        })
+    }
+}
+
+struct BackdropRuntime {
+    key: BackdropSceneKey,
+    arp: Option<ArpFile>,
+    dls: Option<DlsFile>,
+    col_floor_z: Option<f32>,
+    cam_player: Option<DlsCameraTimelinePlayer>,
+    active_event_set: &'static str,
+    active_event_name: &'static str,
+    arp_time_s: f32,
+    actor_time_s: f32,
+}
+
+fn surface_str_to_tyre_kind(surface: &str) -> TyreKind {
+    if surface.eq_ignore_ascii_case("tarmac") {
+        TyreKind::Tarmac
+    } else if surface.eq_ignore_ascii_case("snow") {
+        TyreKind::Snow
+    } else {
+        TyreKind::Gravel
+    }
+}
+
+/// Pure mapping from current [`LauncherMenu`] state to the retail 3D backdrop scene key and
+/// active `(dls_event_set, dls_event_name)` (`RBR!0x004628d0`, `0x0044b9b0`, `0x0049d030`).
+fn desired_backdrop_for_menu(
+    game_root: &Path,
+    menu: &LauncherMenu,
+) -> Option<(BackdropSceneKey, &'static str, &'static str)> {
+    let fallback_car = menu.current_car().map(|c| c.sgc_rel_path.clone());
+    if menu.in_service_park()
+        && let Some(camp) = menu.active_campaign.as_ref()
+    {
+        let stage_surf = camp
+            .current_stage()
+            .map_or("Gravel", |s| s.surface_hint.as_str());
+        let is_snow = stage_surf.eq_ignore_ascii_case("snow")
+            || camp.title.to_ascii_lowercase().contains("arctic")
+            || camp.title.to_ascii_lowercase().contains("snow");
+        let stage_stem = if is_snow && game_root.join("Maps/track-69_S.lbs").is_file() {
+            "Maps/track-69_S"
+        } else {
+            "Maps/track-69_M"
+        };
+        let car_sgc = fallback_car;
+        let event_name = if camp
+            .active_service_park
+            .as_ref()
+            .is_some_and(|sp| sp.items.iter().any(|it| it.selected))
+        {
+            "repair_car"
+        } else {
+            "service_main"
+        };
+        return Some((
+            BackdropSceneKey {
+                kind: BackdropKind::ServicePark,
+                stage_stem: stage_stem.to_string(),
+                arp_rel_path: "sescenes/service.arp".to_string(),
+                car_sgc,
+                tyre: if is_snow {
+                    TyreKind::Snow
+                } else {
+                    surface_str_to_tyre_kind(stage_surf)
+                },
+            },
+            "Driveline",
+            event_name,
+        ));
+    }
+
+    if menu.active_tab == MenuTab::Rally
+        && menu.active_hotseat.is_none()
+        && let Some(camp) = menu.active_campaign.as_ref()
+        && camp.rally_finished
+    {
+        let car_sgc = fallback_car;
+        let surf = camp
+            .itinerary
+            .last()
+            .map_or("Gravel", |s| s.surface_hint.as_str());
+        let podium_event = match camp.player_position() {
+            1 => "first",
+            2 => "second",
+            3 => "third",
+            _ => "loser",
+        };
+        return Some((
+            BackdropSceneKey {
+                kind: BackdropKind::Podium,
+                stage_stem: "Maps/track-68_M".to_string(),
+                arp_rel_path: "sescenes/prize.arp".to_string(),
+                car_sgc,
+                tyre: surface_str_to_tyre_kind(surf),
+            },
+            "Driveline",
+            podium_event,
+        ));
+    }
+
+    let surf_str = if menu.setup_identity.is_some() {
+        menu.setup_surface.as_str()
+    } else {
+        menu.current_stage()
+            .map_or(menu.setup_surface.as_str(), |s| s.surface_hint.as_str())
+    };
+    let frontend_event = match menu.active_tab {
+        MenuTab::SingleStage => "main_menu",
+        MenuTab::Rally => "season_main",
+        MenuTab::School => "RALLYSCHOOL",
+        MenuTab::Garage => "car_tune",
+        MenuTab::Controls => "options",
+        MenuTab::Replays => "new_main",
+    };
+    Some((
+        BackdropSceneKey {
+            kind: BackdropKind::Frontend,
+            stage_stem: "Maps/track-4_M".to_string(),
+            arp_rel_path: "sescenes/frontend.arp".to_string(),
+            car_sgc: fallback_car,
+            tyre: surface_str_to_tyre_kind(surf_str),
+        },
+        "MainMenu",
+        frontend_event,
+    ))
+}
+
+fn load_backdrop_scene_sync(
+    game_root: &Path,
+    key: &BackdropSceneKey,
+    cache: &AssetCache,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<LoadedBackdropBundle, RenderError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(RenderError::Cancelled);
+    }
+    let lbs_path = game_root.join(format!("{}.lbs", key.stage_stem));
+    if !lbs_path.is_file() {
+        return Err(RenderError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("missing backdrop map {}", lbs_path.display()),
+        )));
+    }
+    let mut sopts = StageLoadOptions::new(key.stage_stem.clone());
+    sopts.backdrop_scene = true;
+    let mut scene = load_stage_with_cache(game_root, &sopts, &mut |_, _| {}, cancel, cache)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(RenderError::Cancelled);
+    }
+    if let Some(car_sgc) = key.car_sgc.as_deref()
+        && game_root.join(car_sgc).is_file()
+    {
+        let mut copts = CarLoadOptions::new(car_sgc);
+        copts.dynamic_car = true;
+        copts.preview_only = true;
+        copts.enable_rbrhud_gauges = false;
+        copts.tyre = key.tyre;
+        let _ = load_car_into_scene_with_cache(
+            game_root,
+            &copts,
+            &mut scene,
+            &mut |_, _| {},
+            cancel,
+            cache,
+        );
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(RenderError::Cancelled);
+    }
+    let arp = fs::read(game_root.join(&key.arp_rel_path))
+        .ok()
+        .and_then(|b| ArpFile::parse(&b).ok());
+    let dls = fs::read(game_root.join(format!("{}.dls", key.stage_stem)))
+        .ok()
+        .and_then(|b| DlsFile::parse(&b).ok());
+    let col_floor_z = arp
+        .as_ref()
+        .and_then(|a| a.sample_pose_at(0.0, true))
+        .and_then(|p| {
+            sample_backdrop_col_floor_z(
+                game_root,
+                &key.stage_stem,
+                p.position_phys[0],
+                p.position_phys[1],
+                p.position_phys[2] + 0.5,
+            )
+        });
+    Ok(LoadedBackdropBundle {
+        scene,
+        arp,
+        dls,
+        col_floor_z,
+    })
+}
+
 struct PaceNoteEditorSession {
     selected_row: usize,
     /// `0` = ALL categories, `1..=N` = `catalog.categories()[category_idx - 1]`.
@@ -6153,6 +6565,8 @@ struct ViewerApp {
     turntable_last_cursor: Option<(f64, f64)>,
     turntable_orbit: TurntableOrbitState,
     turntable_loader: CarTurntableLoader,
+    backdrop_loader: BackdropSceneLoader,
+    backdrop_runtime: Option<BackdropRuntime>,
     mouse_pos: (f32, f32),
     menu_wheel_accum: f32,
     window_focused: bool,
@@ -7046,9 +7460,9 @@ impl ViewerApp {
             if !cfg.udp_enabled {
                 rig.telemetry = None;
             } else {
-                let target = cfg.resolved_udp_addr();
+                let targets = cfg.resolved_udp_addrs();
                 if let Some(telem) = rig.telemetry.as_mut() {
-                    if let Err(err) = telem.reconfigure(target, cfg.udp_rate_hz) {
+                    if let Err(err) = telem.reconfigure_endpoints(targets, cfg.udp_rate_hz) {
                         udp_bind_err = Some(err.to_string());
                     }
                 } else {
@@ -7124,6 +7538,154 @@ impl ViewerApp {
         self.menu.preview_loading = self.turntable_loader.is_loading();
         self.menu.preview_has_model = renderer.has_turntable_car();
         self.menu.preview_error = self.turntable_loader.last_error.clone();
+    }
+
+    fn clear_backdrop_scene(&mut self) {
+        self.backdrop_loader.cancel_and_clear();
+        self.backdrop_runtime = None;
+        self.menu.backdrop_active = false;
+    }
+
+    fn apply_backdrop_runtime_frame(&mut self, dt: f32) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let Some(rt) = self.backdrop_runtime.as_mut() else {
+            return;
+        };
+        let step_dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        rt.arp_time_s += step_dt;
+        rt.actor_time_s += step_dt;
+
+        let mut car_pos_phys: Option<[f32; 3]> = None;
+        if let Some(arp) = rt.arp.as_ref()
+            && let Some(pose) = arp.sample_pose_at(rt.arp_time_s, true)
+        {
+            car_pos_phys = Some(pose.position_phys);
+            let (body_mat, ground_y) = arp_pose_to_backdrop_body_matrix(&pose, rt.col_floor_z);
+            renderer.set_vehicle_pose(body_mat, pose.wheel_steer, pose.wheel_spin, pose.wheel_jounce);
+            renderer.update_car_drop_shadow_ground(|_x, _z, _fallback| ground_y);
+        }
+        renderer.update_animated_characters(rt.actor_time_s);
+
+        if let (Some(dls), Some(cam_player)) = (rt.dls.as_ref(), rt.cam_player.as_mut()) {
+            cam_player.advance(step_dt);
+            if let Some(dls_pose) = cam_player.evaluate(dls, car_pos_phys) {
+                let mut cam = Camera::look_at(
+                    Vec3::from(dls_pose.eye_render),
+                    Vec3::from(dls_pose.target_render),
+                    dls_pose.fov_h_deg,
+                );
+                cam.near_plane = dls_pose.near_clip.clamp(0.15, 1.0);
+                self.camera = cam;
+            }
+        }
+    }
+
+    fn update_backdrop_scene(&mut self, dt: f32) {
+        if self.cli.no_3d_backdrop
+            || self.cli.game_root.as_os_str().is_empty()
+            || self.renderer.is_none()
+        {
+            self.backdrop_loader.cancel_pending_only();
+            self.menu.backdrop_active = false;
+            return;
+        }
+        let desired = desired_backdrop_for_menu(&self.cli.game_root, &self.menu);
+        // Never overwrite a live resumable stage or replay scene in the GPU renderer.
+        if self.replay_rig.is_some() {
+            self.backdrop_loader.cancel_pending_only();
+            self.menu.backdrop_active = false;
+            return;
+        }
+        if let Some(rig) = self.rig.as_ref() {
+            let finished = matches!(rig.session.phase, StagePhase::Finished(_));
+            let is_championship_scene = desired
+                .as_ref()
+                .is_some_and(|(k, _, _)| k.kind != BackdropKind::Frontend);
+            if !(finished && is_championship_scene) {
+                self.backdrop_loader.cancel_pending_only();
+                self.menu.backdrop_active = false;
+                return;
+            }
+        }
+
+        let desired_key = desired.as_ref().map(|(k, _, _)| k.clone());
+        let defer_spawn = self.turntable_loader.is_loading();
+        let now = Instant::now();
+        if let Some((key, bundle)) = self.backdrop_loader.sync_and_poll(
+            &self.cli.game_root,
+            desired_key,
+            &self.asset_cache,
+            now,
+            defer_spawn,
+        ) {
+            if self
+                .rig
+                .as_ref()
+                .is_some_and(|r| matches!(r.session.phase, StagePhase::Finished(_)))
+            {
+                self.flush_active_telemetry_recorder("Completed");
+                self.rig = None;
+                self.restore_menu_audio_if_idle();
+            }
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.reload_scene_keep_turntable(&bundle.scene);
+            }
+            let (ev_set, ev_name) = desired
+                .as_ref()
+                .map_or(("MainMenu", "main_menu"), |(_, s, e)| (*s, *e));
+            let cam_player = bundle.dls.as_ref().and_then(|dls| {
+                DlsCameraTimelinePlayer::from_dls(dls, ev_set, ev_name)
+                    .or_else(|| DlsCameraTimelinePlayer::from_dls(dls, "MainMenu", "main_menu"))
+                    .or_else(|| DlsCameraTimelinePlayer::from_dls(dls, "Driveline", "service_main"))
+                    .or_else(|| DlsCameraTimelinePlayer::from_dls(dls, "Driveline", "first"))
+            });
+            self.backdrop_runtime = Some(BackdropRuntime {
+                key,
+                arp: bundle.arp,
+                dls: bundle.dls,
+                col_floor_z: bundle.col_floor_z,
+                cam_player,
+                active_event_set: ev_set,
+                active_event_name: ev_name,
+                arp_time_s: 0.0,
+                actor_time_s: 0.0,
+            });
+            self.apply_backdrop_runtime_frame(0.0);
+        }
+
+        // Zero-reload DLS camera event transition across Launcher tabs / Service Park / Podium ranks.
+        if let (Some(rt), Some((want_key, want_set, want_ev))) =
+            (self.backdrop_runtime.as_mut(), desired.as_ref())
+            && rt.key == *want_key
+            && (rt.active_event_set != *want_set || rt.active_event_name != *want_ev)
+        {
+            if let Some(dls) = rt.dls.as_ref() {
+                let switched = rt
+                    .cam_player
+                    .as_mut()
+                    .is_some_and(|p| p.set_event(dls, want_set, want_ev));
+                if !switched
+                    && let Some(fresh) = DlsCameraTimelinePlayer::from_dls(dls, want_set, want_ev)
+                {
+                    rt.cam_player = Some(fresh);
+                }
+            }
+            rt.active_event_set = *want_set;
+            rt.active_event_name = *want_ev;
+        }
+
+        if self.backdrop_runtime.is_some() {
+            self.apply_backdrop_runtime_frame(dt);
+            self.menu.backdrop_active = true;
+        } else {
+            self.menu.backdrop_active = false;
+        }
     }
 
     fn set_window_title(&mut self, title: String) {
@@ -8194,6 +8756,7 @@ impl ViewerApp {
         self.reset_mouse_drag();
         self.reset_replay_scrub_drag();
         self.clear_turntable_preview();
+        self.clear_backdrop_scene();
         self.flush_active_telemetry_recorder("Switched");
         self.rig = None;
         self.replay_rig = None;
@@ -8494,6 +9057,7 @@ impl ViewerApp {
 
     fn reload_gpu_scene(&mut self, new_scene: SceneData) {
         self.clear_turntable_preview();
+        self.clear_backdrop_scene();
         self.scene = new_scene;
         if self.renderer.is_some() {
             let target_color_format = self.surface_config.as_ref().map(|cfg| cfg.format);
@@ -8694,6 +9258,7 @@ impl ViewerApp {
         self.close_pacenote_editor();
         self.menu.open = false;
         self.clear_turntable_preview();
+        self.clear_backdrop_scene();
         self.reset_mouse_drag();
         self.keys_down.clear();
         self.input_mgr.stop_ffb();
@@ -9119,6 +9684,8 @@ impl ViewerApp {
         match cmd {
             MenuCommand::None => {}
             MenuCommand::CloseResume => {
+                self.backdrop_loader.cancel_pending_only();
+                self.menu.backdrop_active = false;
                 self.input_mgr.reset_steering_state();
                 self.last_frame = Instant::now();
             }
@@ -9262,6 +9829,7 @@ impl ViewerApp {
                 ghost_recording,
                 setup_override,
                 initial_damage,
+                initial_wear,
             } => {
                 if self.active_load.is_some() {
                     return false;
@@ -9340,6 +9908,9 @@ impl ViewerApp {
                                 if let Some(dmg) = initial_damage {
                                     rig.sim.set_stage_start_damage(*dmg);
                                     rig.prev_detached_panels = rig.sim.state.damage.panel_detached;
+                                }
+                                if let Some(wear) = initial_wear {
+                                    rig.sim.set_stage_start_wear(wear);
                                 }
                                 if let Some(grec) = ghost_recording {
                                     if cancel.load(Ordering::Relaxed) {
@@ -9430,6 +10001,9 @@ impl ViewerApp {
                         if let Some(dmg) = initial_damage {
                             rig.sim.set_stage_start_damage(*dmg);
                             rig.prev_detached_panels = rig.sim.state.damage.panel_detached;
+                        }
+                        if let Some(wear) = initial_wear {
+                            rig.sim.set_stage_start_wear(wear);
                         }
                         if let Some(grec) = ghost_recording {
                             let (gcar, gtyre) = resolve_ghost_car_and_tyre(
@@ -10354,6 +10928,7 @@ impl ViewerApp {
                 self.reset_turntable_drag();
             }
             self.update_turntable_preview();
+            self.update_backdrop_scene(dt);
             let music_mode = if self.menu.in_service_park() {
                 MusicMode::ServicePark
             } else {
@@ -10384,6 +10959,7 @@ impl ViewerApp {
             return;
         }
         self.clear_turntable_preview();
+        self.clear_backdrop_scene();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_menu(None);
         }
@@ -11154,10 +11730,11 @@ impl ViewerApp {
                     } else {
                         rig.run_attempt_token.take()
                     };
-                    let _ = self.menu.record_retirement_for_context_full(
+                    let _ = self.menu.record_retirement_for_context_with_wear(
                         reason,
                         Some(&rig.car_sgc),
                         rig.sim.state.damage,
+                        Some(rig.sim.stage_wear()),
                         attempt_token,
                         res.practice_tainted,
                     );
@@ -11221,7 +11798,7 @@ impl ViewerApp {
                             }
                         }
                     }
-                    let (is_pb, mode_banner) = self.menu.submit_finish_for_context(
+                    let (is_pb, mode_banner) = self.menu.submit_finish_for_context_with_wear(
                         &rig.stage_spec,
                         res.raw_time_s,
                         res.penalties_s,
@@ -11232,6 +11809,7 @@ impl ViewerApp {
                         Some(&rig.launching_profile_name),
                         saved_pb_replay_path,
                         rig.sim.damage(),
+                        Some(rig.sim.stage_wear()),
                         school_eval,
                         attempt_token,
                         practice_tainted,
@@ -17737,6 +18315,8 @@ mod tests {
             turntable_last_cursor: None,
             turntable_orbit: super::TurntableOrbitState::default(),
             turntable_loader: super::CarTurntableLoader::default(),
+            backdrop_loader: super::BackdropSceneLoader::default(),
+            backdrop_runtime: None,
             mouse_pos: (0.0, 0.0),
             menu_wheel_accum: 0.0,
             window_focused: true,
@@ -19772,6 +20352,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         let rig = app.rig.as_ref().expect("sanitized LaunchDrive must succeed");
         assert_eq!(rig.stage_spec, "Maps/track-41_O");
@@ -21035,6 +21616,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert!(app.menu.open);
         assert!(
@@ -22678,6 +23260,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert!(!quit);
         let btb_rig = app.rig.as_ref().expect("BTB driving rig loaded");
@@ -22717,6 +23300,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert!(!quit2);
         let snow_rig = app.rig.as_ref().expect("Snow classic rig loaded");
@@ -23087,6 +23671,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert!(
             app.rig.as_ref().unwrap().ghost.is_none(),
@@ -23252,6 +23837,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert_eq!(app.rig.as_ref().unwrap().launching_profile_name, "ALICE");
 
@@ -23457,6 +24043,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert!(
             app.active_load.is_some(),
@@ -23521,6 +24108,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert!(app.active_load.is_some());
         let err_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -23561,6 +24149,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         let cancel_flag = std::sync::Arc::clone(&app.active_load.as_ref().unwrap().cancel);
         let quit_esc = app.handle_key_input_headless(
@@ -25723,6 +26312,8 @@ mod tests {
             turntable_last_cursor: None,
             turntable_orbit: super::TurntableOrbitState::default(),
             turntable_loader: super::CarTurntableLoader::default(),
+            backdrop_loader: super::BackdropSceneLoader::default(),
+            backdrop_runtime: None,
             mouse_pos: (0.0, 0.0),
             menu_wheel_accum: 0.0,
             window_focused: true,
@@ -26224,6 +26815,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 udp_enabled: true,
                 udp_host: "127.0.0.1".into(),
                 udp_port,
+                extra_udp_endpoints: Vec::new(),
                 udp_rate_hz: 60,
                 record_tsv: true,
                 record_motec_ld: true,
@@ -27147,6 +27739,316 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             .expect("menu LaunchReplay must load legacy rbrrpl");
         assert_eq!(rrig_leg.stage_wear, StageWear::Normal);
         assert_eq!(rrig_leg.stage_condition, "dry");
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn backdrop_loader_debounce_cancellation_and_mode_selection() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        // 1. CLI `--no-3d-backdrop` flag parsing.
+        let cli_no_bg = super::parse_args_from([
+            root.to_str().unwrap(),
+            "--menu",
+            "--no-3d-backdrop",
+        ])
+        .expect("parse --no-3d-backdrop");
+        assert!(cli_no_bg.no_3d_backdrop);
+        let cli_default = super::parse_args_from([root.to_str().unwrap(), "--menu"])
+            .expect("parse default menu cli");
+        assert!(!cli_default.no_3d_backdrop);
+
+        // 2. Pure mode & DLS event mapping across Frontend tabs, Service Park (normal + snow), and Podium ranks.
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_backdrop_state_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        let mut menu = super::LauncherMenu::new(&root, tmp_saves.clone(), None, None, "dry", true, true);
+
+        for (tab, exp_event) in [
+            (rbr_render::MenuTab::SingleStage, "main_menu"),
+            (rbr_render::MenuTab::Rally, "season_main"),
+            (rbr_render::MenuTab::School, "RALLYSCHOOL"),
+            (rbr_render::MenuTab::Garage, "car_tune"),
+            (rbr_render::MenuTab::Controls, "options"),
+            (rbr_render::MenuTab::Replays, "new_main"),
+        ] {
+            menu.active_tab = tab;
+            let (key, set, ev) =
+                super::desired_backdrop_for_menu(&root, &menu).expect("frontend backdrop");
+            assert_eq!(key.kind, super::BackdropKind::Frontend);
+            assert_eq!(key.stage_stem, "Maps/track-4_M");
+            assert_eq!(key.arp_rel_path, "sescenes/frontend.arp");
+            assert_eq!(set, "MainMenu");
+            assert_eq!(ev, exp_event, "tab {tab:?}");
+        }
+
+        // Service Park (normal + snow + repair_car selection).
+        let season = rbr_formats::season::SeasonData::load_from_game_root(&root)
+            .expect("load season.dat");
+        let arctic_idx = season
+            .rallies
+            .iter()
+            .position(|r| r.name.to_ascii_lowercase().contains("arctic"))
+            .unwrap_or(0);
+        let par_times = rbr_formats::season::StageParTimes::load_from_misc_rbz(
+            &root,
+            "Misc/aidata.ini",
+        )
+        .unwrap_or_default();
+        let mut camp = rbr_gameplay::RallyCampaign::from_season_index(
+            &season,
+            arctic_idx,
+            0,
+            &menu.catalog,
+            &par_times,
+            rbr_formats::season::AiDriverRoster::load_from_misc_rbz(&root).unwrap_or_default(),
+            menu.active_profile_name(),
+        )
+        .expect("build arctic campaign");
+        camp.title = "Arctic Test".to_string();
+        if let Some(st) = camp.itinerary.first_mut() {
+            st.surface_hint = "Snow".to_string();
+        }
+        let mut sp = rbr_gameplay::ServiceParkSession::from_damage_and_wear(
+            camp.title.clone(),
+            0,
+            None,
+            &rbr_physics::VehicleDamageState::default(),
+            &rbr_physics::StageWearState {
+                tyre_sector_wear: [[0.4; 8]; 4],
+                brake_wear: [0.3; 4],
+            },
+            20,
+            2,
+            4,
+        );
+        sp.items.iter_mut().for_each(|it| it.selected = false);
+        camp.active_service_park = Some(sp);
+        menu.active_campaign = Some(camp);
+        let (sp_key, sp_set, sp_ev) =
+            super::desired_backdrop_for_menu(&root, &menu).expect("snow service park");
+        assert_eq!(sp_key.kind, super::BackdropKind::ServicePark);
+        assert_eq!(sp_key.stage_stem, "Maps/track-69_S");
+        assert_eq!(sp_key.tyre, rbr_render::TyreKind::Snow);
+        assert_eq!(sp_set, "Driveline");
+        assert_eq!(sp_ev, "service_main");
+        if let Some(sp) = menu.active_campaign.as_mut().and_then(|c| c.active_service_park.as_mut())
+            && let Some(first) = sp.items.first_mut()
+        {
+            first.selected = true;
+            let (_, _, ev2) =
+                super::desired_backdrop_for_menu(&root, &menu).expect("repair_car event");
+            assert_eq!(ev2, "repair_car");
+        }
+
+        // Championship Podium ranks (1 -> first, 2 -> second, 3 -> third, 4+ -> loser).
+        menu.active_tab = rbr_render::MenuTab::Rally;
+        let place_player_at = |camp: &mut rbr_gameplay::RallyCampaign, rank_1based: usize| {
+            let p_idx = camp
+                .standings
+                .iter()
+                .position(|s| s.is_player)
+                .expect("player standing");
+            let entry = camp.standings.remove(p_idx);
+            let target = (rank_1based - 1).min(camp.standings.len());
+            camp.standings.insert(target, entry);
+        };
+        if let Some(c) = menu.active_campaign.as_mut() {
+            c.active_service_park = None;
+            c.rally_finished = true;
+            place_player_at(c, 1);
+        }
+        let (p1_key, p1_set, p1_ev) =
+            super::desired_backdrop_for_menu(&root, &menu).expect("podium P1");
+        assert_eq!(p1_key.kind, super::BackdropKind::Podium);
+        assert_eq!(p1_key.stage_stem, "Maps/track-68_M");
+        assert_eq!(p1_set, "Driveline");
+        assert_eq!(p1_ev, "first");
+        place_player_at(menu.active_campaign.as_mut().unwrap(), 2);
+        assert_eq!(
+            super::desired_backdrop_for_menu(&root, &menu).unwrap().2,
+            "second"
+        );
+        place_player_at(menu.active_campaign.as_mut().unwrap(), 3);
+        assert_eq!(
+            super::desired_backdrop_for_menu(&root, &menu).unwrap().2,
+            "third"
+        );
+        place_player_at(menu.active_campaign.as_mut().unwrap(), 4);
+        assert_eq!(
+            super::desired_backdrop_for_menu(&root, &menu).unwrap().2,
+            "loser"
+        );
+
+        // 3. BackdropSceneLoader debounce, defer_spawn, cancellation, stale generation, and failed_key guard.
+        let mut loader = super::BackdropSceneLoader::default();
+        let t0 = std::time::Instant::now();
+        let key_a = super::BackdropSceneKey {
+            kind: super::BackdropKind::Frontend,
+            stage_stem: "Maps/track-4_M".to_string(),
+            arp_rel_path: "sescenes/frontend.arp".to_string(),
+            car_sgc: Some("car_a.sgc".to_string()),
+            tyre: rbr_render::TyreKind::Gravel,
+        };
+        let key_b = super::BackdropSceneKey {
+            car_sgc: Some("car_b.sgc".to_string()),
+            ..key_a.clone()
+        };
+        let key_c = super::BackdropSceneKey {
+            car_sgc: Some("car_c.sgc".to_string()),
+            ..key_a.clone()
+        };
+        let mut spawned = 0usize;
+        // defer_spawn=true holds initial spawn while turntable is loading.
+        assert!(
+            loader
+                .sync_and_poll_with_spawner(Some(key_a.clone()), t0, true, |_, _, _, _| {
+                    spawned += 1;
+                })
+                .is_none()
+        );
+        assert_eq!(spawned, 0, "defer_spawn=true must hold backdrop spawn");
+
+        // defer_spawn=false spawns immediately (0 ms initial delay).
+        let mut cancel_a = None;
+        let mut tx_a = None;
+        let mut gen_a = 0u64;
+        assert!(
+            loader
+                .sync_and_poll_with_spawner(Some(key_a.clone()), t0, false, |_, g, c, tx| {
+                    spawned += 1;
+                    gen_a = g;
+                    cancel_a = Some(c);
+                    tx_a = Some(tx);
+                })
+                .is_none()
+        );
+        assert_eq!(spawned, 1);
+
+        // Mid-flight switch to key_c sets AtomicBool cancel on key_a and ignores stale key_a completion.
+        assert!(
+            loader
+                .sync_and_poll_with_spawner(
+                    Some(key_c.clone()),
+                    t0 + std::time::Duration::from_millis(5),
+                    false,
+                    |_, _, _, _| spawned += 1,
+                )
+                .is_none()
+        );
+        assert!(
+            cancel_a.as_ref().unwrap().load(std::sync::atomic::Ordering::Relaxed),
+            "mid-flight key change must cancel active backdrop job"
+        );
+        // Switch back to key_a immediately (loaded_key is still None -> 0 ms spawn).
+        let mut tx_a2 = None;
+        let mut gen_a2 = 0u64;
+        assert!(
+            loader
+                .sync_and_poll_with_spawner(
+                    Some(key_a.clone()),
+                    t0 + std::time::Duration::from_millis(10),
+                    false,
+                    |_, g, _, tx| {
+                        spawned += 1;
+                        gen_a2 = g;
+                        tx_a2 = Some(tx);
+                    },
+                )
+                .is_none()
+        );
+        assert!(gen_a2 > gen_a);
+        // Complete gen_a2 cleanly.
+        tx_a2
+            .take()
+            .unwrap()
+            .send((
+                gen_a2,
+                Ok(super::LoadedBackdropBundle {
+                    scene: rbr_render::SceneData::new(),
+                    arp: None,
+                    dls: None,
+                    col_floor_z: None,
+                }),
+            ))
+            .unwrap();
+        let done_a = loader.sync_and_poll_with_spawner(
+            Some(key_a.clone()),
+            t0 + std::time::Duration::from_millis(20),
+            false,
+            |_, _, _, _| spawned += 1,
+        );
+        assert!(done_a.is_some());
+        assert_eq!(loader.loaded_key.as_ref(), Some(&key_a));
+        let _ = tx_a;
+
+        // Switching to key_b debounces for 350 ms before spawning.
+        let before_b = spawned;
+        assert!(
+            loader
+                .sync_and_poll_with_spawner(
+                    Some(key_b.clone()),
+                    t0 + std::time::Duration::from_millis(50),
+                    false,
+                    |_, _, _, _| spawned += 1,
+                )
+                .is_none()
+        );
+        assert_eq!(spawned, before_b, "must wait 350 ms debounce before switching backdrop");
+
+        let mut tx_b = None;
+        let mut gen_b = 0u64;
+        assert!(
+            loader
+                .sync_and_poll_with_spawner(
+                    Some(key_b.clone()),
+                    t0 + std::time::Duration::from_millis(450),
+                    false,
+                    |_, g, _, tx| {
+                        spawned += 1;
+                        gen_b = g;
+                        tx_b = Some(tx);
+                    },
+                )
+                .is_none()
+        );
+        assert_eq!(spawned, before_b + 1);
+
+        // Error on key_b records failed_key and prevents infinite retry loop.
+        tx_b.take()
+            .unwrap()
+            .send((
+                gen_b,
+                Err(rbr_render::RenderError::Gpu("missing map".to_string())),
+            ))
+            .unwrap();
+        assert!(
+            loader
+                .sync_and_poll_with_spawner(
+                    Some(key_b.clone()),
+                    t0 + std::time::Duration::from_millis(500),
+                    false,
+                    |_, _, _, _| spawned += 1,
+                )
+                .is_none()
+        );
+        assert_eq!(loader.failed_key.as_ref(), Some(&key_b));
+        assert!(
+            loader
+                .sync_and_poll_with_spawner(
+                    Some(key_b.clone()),
+                    t0 + std::time::Duration::from_millis(2000),
+                    false,
+                    |_, _, _, _| spawned += 1,
+                )
+                .is_none()
+        );
+        assert_eq!(spawned, before_b + 1, "failed_key must suppress retry loop");
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

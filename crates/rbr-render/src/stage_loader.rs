@@ -45,6 +45,9 @@ pub struct StageLoadOptions {
     pub condition: String,
     /// Preferred surface wear variant (`new`/`normal`/`worn`, default `Normal`; `RR-11`).
     pub wear: StageWear,
+    /// When `true`, loads retail 3D backdrop scene actors (`frontend`, `mechanic`, `prize` from
+    /// `.lbs` `(2,14)`) and skips driving set-pieces (`RescueHelicopter`, `CarFlipSpectator`).
+    pub backdrop_scene: bool,
 }
 
 impl StageLoadOptions {
@@ -54,8 +57,104 @@ impl StageLoadOptions {
             stage_stem: stage_stem.into(),
             condition: "dry".to_string(),
             wear: StageWear::Normal,
+            backdrop_scene: false,
         }
     }
+}
+
+/// Samples the highest `.col` surface height (physics Z) directly beneath `(x, y)` at or below
+/// `max_z` for seating retail `sescenes/*.arp` backdrop cars onto the garage floor, service pad,
+/// or championship podium ramp.
+#[must_use]
+pub fn sample_backdrop_col_floor_z(
+    game_root: &Path,
+    stage_stem: &str,
+    x: f32,
+    y: f32,
+    max_z: f32,
+) -> Option<f32> {
+    if !(x.is_finite() && y.is_finite() && max_z.is_finite()) {
+        return None;
+    }
+    let col_path = game_root.join(format!("{stage_stem}.col"));
+    let col_bytes = fs::read(&col_path).ok()?;
+    let col = rbr_formats::col::ColFile::parse(&col_bytes).ok()?;
+    let mut best: Option<f32> = None;
+    let mut scan_mesh = |verts: &[[f32; 3]], tris: &[rbr_formats::col::ColTriangle]| {
+        for t in tris {
+            let Some(&p0) = verts.get(t.indices[0] as usize) else {
+                continue;
+            };
+            let Some(&p1) = verts.get(t.indices[1] as usize) else {
+                continue;
+            };
+            let Some(&p2) = verts.get(t.indices[2] as usize) else {
+                continue;
+            };
+            let v0x = p2[0] - p0[0];
+            let v0y = p2[1] - p0[1];
+            let v1x = p1[0] - p0[0];
+            let v1y = p1[1] - p0[1];
+            let v2x = x - p0[0];
+            let v2y = y - p0[1];
+            let denom = v0x * v1y - v1x * v0y;
+            if denom.abs() < 1e-6 {
+                continue;
+            }
+            let u = (v2x * v1y - v1x * v2y) / denom;
+            let v = (v0x * v2y - v2x * v0y) / denom;
+            if u >= -1e-4 && v >= -1e-4 && u + v <= 1.0001 {
+                let z = p0[2] + u * (p2[2] - p0[2]) + v * (p1[2] - p0[2]);
+                if z.is_finite() && z <= max_z && best.is_none_or(|b| z > b) {
+                    best = Some(z);
+                }
+            }
+        }
+    };
+    scan_mesh(&col.root.vertices, &col.root.triangles);
+    for sub in &col.subchunks {
+        scan_mesh(&sub.vertices, &sub.triangles);
+    }
+    best
+}
+
+/// Converts a sampled retail `.arp` car pose into an LH Y-up [`Renderer::set_vehicle_pose`] body
+/// matrix and drop-shadow ground height `ground_y`.
+///
+/// Because [`load_car_into_scene`] shifts dynamic car `.sgc` meshes by `+car_ground_offset_y` so
+/// tyre bottoms rest at car-local `y = 0.0`, while retail `.arp` `ch0.position` records the
+/// unshifted chassis origin (`~0.16..0.30 m` above `.col` ground), this seats the car directly
+/// onto `col_floor_z` when within `[0.0, 0.60] m` below `pose.position_phys[2]` (falling back to
+/// `-0.25 m` retail chassis clearance).
+#[must_use]
+pub fn arp_pose_to_backdrop_body_matrix(
+    pose: &rbr_formats::arp::ArpPoseSample,
+    col_floor_z: Option<f32>,
+) -> (Mat4, f32) {
+    let q_phys = glam::Quat::from_xyzw(
+        pose.quat_xyzw[0],
+        pose.quat_xyzw[1],
+        pose.quat_xyzw[2],
+        pose.quat_xyzw[3],
+    )
+    .normalize();
+    let mut seated_pos_phys = Vec3::from(pose.position_phys);
+    if let Some(floor_z) = col_floor_z {
+        let clearance = seated_pos_phys.z - floor_z;
+        if (0.0..=0.60).contains(&clearance) {
+            seated_pos_phys.z = floor_z;
+        }
+    } else {
+        seated_pos_phys.z -= 0.25;
+    }
+    let phys_to_render = |v: Vec3| Vec3::new(v.x, v.z, v.y);
+    let body_mat = Mat4::from_cols(
+        phys_to_render(q_phys * Vec3::X).extend(0.0),
+        phys_to_render(q_phys * Vec3::Z).extend(0.0),
+        phys_to_render(q_phys * Vec3::Y).extend(0.0),
+        phys_to_render(seated_pos_phys).extend(1.0),
+    );
+    (body_mat, seated_pos_phys.z)
 }
 
 /// Loads a classic `.lbs` or BTB/RX (`RX_CONTENT/Tracks/...`) stage from `game_root` into a
@@ -881,6 +980,15 @@ pub fn load_stage_with_cache(
 
     // 6. Classic `.fnc` stage fences + `Textures/fence.dat` (`RBR!0x00604610..0x006058c0`, `RR-4`)
     append_fnc_stage_fences(game_root, &stem_path, &mut scene);
+
+    if opts.backdrop_scene {
+        crate::live_world::spawn_backdrop_scene_actors_with_cache(
+            game_root,
+            &mut scene,
+            |_, _, y| y,
+            cache,
+        );
+    }
 
     Ok(scene)
 }

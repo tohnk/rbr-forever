@@ -604,6 +604,90 @@ pub struct VehicleSnapshot {
     pub spare_wheels_remaining: u8,
 }
 
+/// Persistent per-wheel 8-sector tyre tread wear and brake pad wear carried across consecutive
+/// rally stages and preserved across non-tyre Service Park mechanical repairs
+/// (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StageWearState {
+    /// 4 wheels × 8 radial tyre tread sectors in `[0.0, 1.0]` (`0.0` = fresh, `1.0` = worn out).
+    pub tyre_sector_wear: [[f32; 8]; 4],
+    /// 4 wheels brake pad/disc cumulative wear in `[0.0, 1.0]` (`0.0` = fresh, `1.0` = worn out).
+    pub brake_wear: [f32; 4],
+}
+
+impl Default for StageWearState {
+    fn default() -> Self {
+        Self {
+            tyre_sector_wear: [[0.0; 8]; 4],
+            brake_wear: [0.0; 4],
+        }
+    }
+}
+
+impl StageWearState {
+    /// Returns a finite copy clamped to `[0.0, 1.0]` on every sector and brake corner.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let tyre_sector_wear = std::array::from_fn(|w| {
+            std::array::from_fn(|s| {
+                let v = self.tyre_sector_wear[w][s];
+                if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+            })
+        });
+        let brake_wear = std::array::from_fn(|w| {
+            let v = self.brake_wear[w];
+            if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+        });
+        Self {
+            tyre_sector_wear,
+            brake_wear,
+        }
+    }
+
+    /// Peak tread wear across all 4 wheels × 8 sectors (`0.0..=1.0`).
+    #[must_use]
+    pub fn max_tyre_wear_01(&self) -> f32 {
+        self.tyre_sector_wear
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(0.0f32, f32::max)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Mean tread wear across all 4 wheels × 8 sectors (`0.0..=1.0`).
+    #[must_use]
+    pub fn mean_tyre_wear_01(&self) -> f32 {
+        let sum: f32 = self
+            .tyre_sector_wear
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .sum();
+        (sum / 32.0).clamp(0.0, 1.0)
+    }
+
+    /// Peak brake wear across all 4 wheels (`0.0..=1.0`).
+    #[must_use]
+    pub fn max_brake_wear_01(&self) -> f32 {
+        self.brake_wear
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(0.0f32, f32::max)
+            .clamp(0.0, 1.0)
+    }
+
+    /// `true` when both tyre tread wear and brake pad wear are effectively zero.
+    #[must_use]
+    pub fn is_fresh(&self) -> bool {
+        self.max_tyre_wear_01() <= 1e-5 && self.max_brake_wear_01() <= 1e-5
+    }
+}
+
 /// Interactive fixed-timestep NGP 7.5 vehicle simulator.
 #[derive(Debug, Clone)]
 pub struct VehicleSim {
@@ -641,6 +725,7 @@ pub struct VehicleSim {
     ambient_temp_offset_k: f32,
     spare_wheels_remaining: u8,
     stage_start_damage: VehicleDamageState,
+    stage_start_wear: StageWearState,
     spawn_pos_phys: Vec3,
     spawn_fwd_phys: Vec3,
 }
@@ -695,6 +780,7 @@ impl VehicleSim {
             ambient_temp_offset_k: 0.0,
             spare_wheels_remaining: 2,
             stage_start_damage: VehicleDamageState::default(),
+            stage_start_wear: StageWearState::default(),
             spawn_pos_phys: start_pos_phys,
             spawn_fwd_phys: start_fwd_phys,
         };
@@ -902,6 +988,73 @@ impl VehicleSim {
     #[must_use]
     pub const fn damage(&self) -> VehicleDamageState {
         self.state.damage
+    }
+
+    /// Returns the live 4-wheel × 8-sector tyre tread wear matrix (`[0.0, 1.0]`).
+    #[must_use]
+    pub fn tyre_sector_wear(&self) -> [[f32; 8]; 4] {
+        std::array::from_fn(|i| self.tyre_states[i].sector_wear)
+    }
+
+    /// Returns the live 4-wheel brake pad/disc cumulative wear array (`[0.0, 1.0]`).
+    #[must_use]
+    pub const fn brake_wear(&self) -> [f32; 4] {
+        self.powertrain.brake_wear
+    }
+
+    /// Snapshots both live 4×8 tyre sector wear and 4-wheel brake wear for cross-stage rally
+    /// persistence (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+    #[must_use]
+    pub fn stage_wear(&self) -> StageWearState {
+        StageWearState {
+            tyre_sector_wear: self.tyre_sector_wear(),
+            brake_wear: self.brake_wear(),
+        }
+        .sanitized()
+    }
+
+    /// Applies sanitized 4-wheel × 8-sector tyre tread wear to live tyre & telemetry state.
+    pub fn set_tyre_sector_wear(&mut self, wear: [[f32; 8]; 4]) {
+        let clean = StageWearState {
+            tyre_sector_wear: wear,
+            brake_wear: [0.0; 4],
+        }
+        .sanitized()
+        .tyre_sector_wear;
+        for (i, &sectors) in clean.iter().enumerate() {
+            self.tyre_states[i].sector_wear = sectors;
+            self.state.wheels[i].tyre_sector_wear = sectors;
+        }
+    }
+
+    /// Applies sanitized 4-wheel brake wear to live powertrain & telemetry state.
+    pub fn set_brake_wear(&mut self, wear: [f32; 4]) {
+        let clean = StageWearState {
+            tyre_sector_wear: [[0.0; 8]; 4],
+            brake_wear: wear,
+        }
+        .sanitized()
+        .brake_wear;
+        self.powertrain.brake_wear = clean;
+        for (i, &w) in clean.iter().enumerate() {
+            self.state.wheels[i].brake_wear = w;
+        }
+    }
+
+    /// Sets the incoming rally stage baseline tyre & brake wear snapshot AND applies it live, so
+    /// full stage restarts ([`Self::reset`]) restore incoming campaign wear instead of granting
+    /// brand-new tyres/brakes (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+    pub fn set_stage_start_wear(&mut self, wear: StageWearState) {
+        let clean = wear.sanitized();
+        self.stage_start_wear = clean;
+        self.set_tyre_sector_wear(clean.tyre_sector_wear);
+        self.set_brake_wear(clean.brake_wear);
+    }
+
+    /// Returns the stage-start baseline tyre & brake wear snapshot.
+    #[must_use]
+    pub const fn stage_start_wear(&self) -> StageWearState {
+        self.stage_start_wear
     }
 
     /// Toggles windshield wipers on/off (`RBR!0x005f4840`, `RBR!0x004ad490`).
@@ -1141,6 +1294,7 @@ impl VehicleSim {
             let preserved_bite_mode = self.powertrain.clutch_bite_mode;
             let preserved_bite_thresh = self.powertrain.clutch_bite_threshold;
             self.powertrain = PowertrainState::new(&self.config);
+            self.powertrain.brake_wear = self.stage_start_wear.brake_wear;
             self.powertrain.clutch_bite_mode = preserved_bite_mode;
             self.powertrain.clutch_bite_threshold = preserved_bite_thresh;
             if target_damage.hydrolocked {
@@ -1208,6 +1362,7 @@ impl VehicleSim {
             for (i, ts) in self.tyre_states.iter_mut().enumerate() {
                 *ts = TyreDynamicState::new(self.wheel_tyres[i].optimal_temp_k);
                 ts.rim_radius_m = self.wheel_tyres[i].rim_radius;
+                ts.sector_wear = self.stage_start_wear.tyre_sector_wear[i];
             }
         } else {
             // Call-for-Help / pose-only recovery resets transient carcass contact deflection
@@ -3130,6 +3285,59 @@ mod snapshot_tests {
         assert_eq!(
             ffb_spin, ffb_zero,
             "gyroscopic torque runs after kingpin projection and must not enter steering FFB"
+        );
+    }
+
+    #[test]
+    fn stage_start_tyre_and_brake_wear_persists_across_stage_restart_and_call_for_help() {
+        let stage = flat_test_stage(0);
+        let doc = LspDocument::parse_str("((\"PhysicsEngine\"))").expect("valid LSP");
+        let cfg = CarPhysicsConfig::from_documents(
+            "WearTest".into(),
+            StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .expect("minimal CarPhysicsConfig");
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Gravel),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::NEG_Y,
+        );
+        let incoming = StageWearState {
+            tyre_sector_wear: [
+                [0.25, 0.26, 0.27, 0.28, 0.29, 0.30, 0.31, 0.32],
+                [0.10, 0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17],
+                [0.40, 0.41, 0.42, 0.43, 0.44, 0.45, 0.46, 0.47],
+                [0.50, 0.51, 0.52, 0.53, 0.54, 0.55, 0.56, 0.57],
+            ],
+            brake_wear: [0.33, 0.34, 0.21, 0.22],
+        };
+        sim.set_stage_start_wear(incoming);
+        assert_eq!(sim.stage_wear(), incoming);
+        assert_eq!(sim.state.wheels[0].tyre_sector_wear, incoming.tyre_sector_wear[0]);
+        assert_eq!(sim.state.wheels[3].brake_wear, incoming.brake_wear[3]);
+
+        // Mid-stage extra wear survives Call-for-Help (`reset_sim_time == false`), while full
+        // stage restart (`reset`) restores the exact incoming rally-stage baseline (not 0.0).
+        let mid_stage = StageWearState {
+            tyre_sector_wear: [[0.75; 8]; 4],
+            brake_wear: [0.80; 4],
+        };
+        sim.set_tyre_sector_wear(mid_stage.tyre_sector_wear);
+        sim.set_brake_wear(mid_stage.brake_wear);
+        sim.reset_to_pose(&stage, Vec3::new(0.0, -5.0, 0.5), Vec3::NEG_Y, false);
+        assert_eq!(sim.stage_wear(), mid_stage);
+
+        sim.reset(&stage);
+        assert_eq!(
+            sim.stage_wear(),
+            incoming,
+            "full stage restart must restore incoming stage-start tyre & brake wear"
         );
     }
 }

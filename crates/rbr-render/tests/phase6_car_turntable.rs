@@ -265,6 +265,7 @@ fn p6_car_turntable_single_stage_and_garage_render_png() {
             error_text: None,
             hovered: false,
         }),
+        has_3d_backdrop: false,
     };
 
     let ss_rects = car_turntable_rects((w, h), &ss_menu).expect("SingleStage turntable rects");
@@ -510,6 +511,7 @@ fn p6_car_turntable_tyre_swap_and_live_garage_stance() {
             error_text: None,
             hovered: false,
         }),
+        has_3d_backdrop: false,
     };
     let rects = car_turntable_rects((w, h), &menu).expect("turntable rects");
     renderer.set_menu(Some(menu));
@@ -565,5 +567,215 @@ fn p6_car_turntable_tyre_swap_and_live_garage_stance() {
         assert_eq!(diff_out, 0);
         // Most cars have distinct tarmac vs gravel/snow rim/tyre meshes or shading; ensure clean render.
         let _ = diff_in;
+    }
+}
+
+#[test]
+fn sescenes_3d_backdrop_reload_preserves_turntable_spawns_actors_and_renders_all_three_scenes() {
+    let root = game_root_dir();
+    let maps = root.join("Maps");
+    let sescenes = root.join("sescenes");
+    if !(maps.join("track-4_M.lbs").is_file()
+        && maps.join("track-69_M.lbs").is_file()
+        && maps.join("track-68_M.lbs").is_file()
+        && sescenes.join("frontend.arp").is_file()
+        && sescenes.join("service.arp").is_file()
+        && sescenes.join("prize.arp").is_file())
+    {
+        return;
+    }
+
+    let Some(car_sgc) = pick_shipped_car(&root) else {
+        return;
+    };
+    let (w, h) = (1280u32, 720u32);
+    let mut renderer = Renderer::new_headless(&SceneData::new()).expect("headless renderer");
+    let initial_pipelines = renderer.pipelines_compiled();
+
+    // Load a turntable car first to prove `reload_scene_keep_turntable` preserves it with 0 rebuilds.
+    let preview_scene = load_preview_car(&root, &car_sgc, TyreKind::Tarmac);
+    renderer.set_turntable_car(
+        TurntableCarKey {
+            sgc_path: car_sgc.clone(),
+            tyre: TyreKind::Tarmac,
+        },
+        &preview_scene,
+        (Vec3::ZERO, Vec3::ZERO),
+    );
+    assert!(renderer.has_turntable_car());
+
+    let cases = [
+        (
+            "frontend",
+            "Maps/track-4_M",
+            "Maps/track-4_M.dls",
+            "sescenes/frontend.arp",
+            "MainMenu",
+            "main_menu",
+        ),
+        (
+            "service",
+            "Maps/track-69_M",
+            "Maps/track-69_M.dls",
+            "sescenes/service.arp",
+            "Driveline",
+            "service_main",
+        ),
+        (
+            "prize",
+            "Maps/track-68_M",
+            "Maps/track-68_M.dls",
+            "sescenes/prize.arp",
+            "Driveline",
+            "first",
+        ),
+    ];
+
+    for (tag, stage_stem, dls_rel, arp_rel, dls_set, dls_event) in cases {
+        let mut sopts = rbr_render::StageLoadOptions::new(stage_stem);
+        sopts.backdrop_scene = true;
+        let mut scene = rbr_render::load_stage(&root, &sopts)
+            .unwrap_or_else(|e| panic!("load backdrop {stage_stem}: {e}"));
+
+        // Backdrop scenes must spawn LBS actors (Burns/Reid, mechanics, podium crew)
+        // and MUST NOT preload RescueHelicopter or CarFlipSpectator.
+        assert!(
+            !scene.animated_characters.is_empty(),
+            "{tag}: expected retail LBS backdrop actors"
+        );
+        assert!(
+            !scene.animated_characters.iter().any(|c| matches!(
+                c.behavior,
+                rbr_render::scene::CharacterBehaviorKind::RescueHelicopter
+                    | rbr_render::scene::CharacterBehaviorKind::CarFlipSpectator { .. }
+            )),
+            "{tag}: backdrop scene must exclude RescueHelicopter and CarFlipSpectator"
+        );
+
+        // Load player car with preview_only = true (no seated interior crew, matching retail).
+        let mut copts = CarLoadOptions::new(car_sgc.clone());
+        copts.dynamic_car = true;
+        copts.preview_only = true;
+        copts.enable_rbrhud_gauges = false;
+        copts.tyre = TyreKind::Tarmac;
+        load_car_into_scene(&root, &copts, &mut scene)
+            .unwrap_or_else(|e| panic!("load backdrop car {tag}: {e}"));
+
+        let arp = rbr_formats::arp::ArpFile::parse(
+            &std::fs::read(root.join(arp_rel)).expect("read arp"),
+        )
+        .expect("parse arp");
+        let pose = arp.sample_pose_at(0.5, true).expect("sample arp pose");
+        let col_floor_z = rbr_render::sample_backdrop_col_floor_z(
+            &root,
+            stage_stem,
+            pose.position_phys[0],
+            pose.position_phys[1],
+            pose.position_phys[2] + 0.5,
+        );
+        assert!(
+            col_floor_z.is_some(),
+            "{tag}: expected valid .col surface beneath backdrop car"
+        );
+        let (body_mat, ground_y) =
+            rbr_render::arp_pose_to_backdrop_body_matrix(&pose, col_floor_z);
+
+        let dls = rbr_formats::dls::DlsFile::parse(
+            &std::fs::read(root.join(dls_rel)).expect("read dls"),
+        )
+        .expect("parse dls");
+        let mut cam_player =
+            rbr_formats::dls::DlsCameraTimelinePlayer::from_dls(&dls, dls_set, dls_event)
+                .unwrap_or_else(|| panic!("{tag}: missing DLS event {dls_set}/{dls_event}"));
+        cam_player.advance(3.0);
+        let dls_pose = cam_player
+            .evaluate(&dls, Some(pose.position_phys))
+            .expect("eval DLS camera pose");
+
+        renderer.reload_scene_keep_turntable(&scene);
+        assert_eq!(
+            renderer.pipelines_compiled(),
+            initial_pipelines,
+            "{tag}: reload_scene_keep_turntable must compile 0 new pipelines"
+        );
+        assert!(
+            renderer.has_turntable_car(),
+            "{tag}: reload_scene_keep_turntable must preserve active turntable car"
+        );
+        renderer.set_vehicle_pose(body_mat, pose.wheel_steer, pose.wheel_spin, pose.wheel_jounce);
+        renderer.update_car_drop_shadow_ground(|_x, _z, _fallback| ground_y);
+        renderer.update_animated_characters(1.5);
+
+        let mut cam = Camera::look_at(
+            Vec3::from(dls_pose.eye_render),
+            Vec3::from(dls_pose.target_render),
+            dls_pose.fov_h_deg,
+        );
+        cam.near_plane = dls_pose.near_clip.clamp(0.15, 1.0);
+
+        // Save clean 3D backdrop shot to `out/renders/` for visual verification.
+        renderer.set_menu(None);
+        let clean_rgba = renderer
+            .render_to_rgba8(w, h, &cam)
+            .unwrap_or_else(|e| panic!("render {tag} backdrop: {e}"));
+        save_png(
+            renders_dir().join(format!("sescene_backdrop_{tag}_1280.png")),
+            w,
+            h,
+            &clean_rgba,
+        )
+        .expect("save backdrop png");
+
+        // Compare `has_3d_backdrop: true` vs `false` menu scrim border pixels on `frontend`.
+        if tag == "frontend" {
+            let mut menu = MenuOverlayState {
+                active_tab: MenuTab::SingleStage,
+                stages: Vec::new(),
+                cars: Vec::new(),
+                selected_stage: 0,
+                selected_car: 0,
+                focus: MenuFocusPane::Stages,
+                condition_label: "DRY".to_string(),
+                countdown_enabled: true,
+                ghost_enabled: false,
+                has_pb_replay: false,
+                status_message: None,
+                hovered_tab: None,
+                hovered_row: None,
+                panel: None,
+                stage_minimap: None,
+                car_preview: None,
+                has_3d_backdrop: false,
+            };
+            renderer.set_menu(Some(menu.clone()));
+            let opaque_scrim = renderer.render_to_rgba8(w, h, &cam).expect("opaque scrim");
+            menu.has_3d_backdrop = true;
+            renderer.set_menu(Some(menu));
+            let glass_scrim = renderer.render_to_rgba8(w, h, &cam).expect("glass scrim");
+            save_png(
+                renders_dir().join("sescene_frontend_with_menu_1280.png"),
+                w,
+                h,
+                &glass_scrim,
+            )
+            .expect("save frontend menu png");
+            // Outer border pixels (top strip `y < 24`) must visibly reveal the 3D scene when `has_3d_backdrop = true`.
+            let mut border_diff = 0usize;
+            for y in 0..24u32 {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    let d = (opaque_scrim[i] as i32 - glass_scrim[i] as i32).abs()
+                        + (opaque_scrim[i + 1] as i32 - glass_scrim[i + 1] as i32).abs()
+                        + (opaque_scrim[i + 2] as i32 - glass_scrim[i + 2] as i32).abs();
+                    if d > 18 {
+                        border_diff += 1;
+                    }
+                }
+            }
+            assert!(
+                border_diff > 2000,
+                "has_3d_backdrop=true must visibly reveal 3D scene around Launcher borders (border_diff={border_diff})"
+            );
+        }
     }
 }

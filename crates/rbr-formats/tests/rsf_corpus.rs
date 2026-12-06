@@ -1058,6 +1058,88 @@ fn sweep_p3p4_season_locale_setups_replays_and_dls_tv_cameras() {
     let ai = rbr_formats::season::AiDriverRoster::load_from_misc_rbz(&root)
         .expect("parse aidrv.ini");
     assert_eq!(ai.drivers.len(), 14);
+    assert_eq!(ai.teams.len(), 7);
+    assert_eq!(ai.cars.len(), 8);
+    let stock_ai_cfg = rbr_formats::season::AiSimConfig::load_from_misc_rbz(&root)
+        .expect("parse stock Misc/ai/ai.ini");
+    assert_eq!(stock_ai_cfg.tracks.len(), 36);
+    assert_eq!(stock_ai_cfg.stage_par_times().entries.len(), 36);
+
+    // 2b. Full shipped RSF AI Theme Packs corpus (`Misc/ai/themes/`, 7 themes + Stock = 8 packs).
+    let ai_themes = rbr_formats::season::AiThemeCatalog::discover(&root);
+    assert!(
+        ai_themes.packs.len() >= 8,
+        "expected Stock + all 7 shipped RSF AI themes, got {}",
+        ai_themes.packs.len()
+    );
+    for expected in [
+        "stock",
+        "106Cup",
+        "GroupB1985",
+        "IRC2011",
+        "R2Cup",
+        "WRC1981",
+        "WRC1994",
+        "WRC2019",
+    ] {
+        let pack = ai_themes
+            .find_by_id(expected)
+            .unwrap_or_else(|| panic!("missing shipped AI theme '{expected}'"));
+        assert_eq!(pack.roster.drivers.len(), 14, "{expected} driver count");
+        assert_eq!(pack.roster.teams.len(), 7, "{expected} team count");
+        assert_eq!(pack.roster.cars.len(), 8, "{expected} car count");
+        assert_eq!(pack.ai_config.tracks.len(), 36, "{expected} ai.tsv track count");
+        if !pack.is_stock {
+            let times = pack
+                .times
+                .as_ref()
+                .unwrap_or_else(|| panic!("{expected} missing aitimes.tsv"));
+            assert_eq!(
+                times.levels,
+                rbr_formats::season::AI_THEME_DIFFICULTY_LEVELS.to_vec(),
+                "{expected} difficulty levels"
+            );
+            assert_eq!(times.entries.len(), 36 * 12, "{expected} 36x12 stage/level entries");
+            // Verify monotonic difficulty (`lvl33 <= lvl0`) & valid S1 < S2 < FINISH on every stage.
+            let fast = times.par_times_for_level(33);
+            let slow = times.par_times_for_level(0);
+            assert_eq!(fast.entries.len(), 36);
+            for (&stage_id, fpt) in &fast.entries {
+                let spt = slow.get(stage_id).expect("slow stage par");
+                assert!(
+                    fpt.cp1_s > 0.0
+                        && fpt.cp1_s < fpt.cp2_s
+                        && fpt.cp2_s < fpt.finish_s
+                        && fpt.finish_s <= spt.finish_s + 1e-3,
+                    "{expected} stage {stage_id}: invalid/non-monotonic par times"
+                );
+            }
+        }
+    }
+    // Verify CP1252 diacritics preserved verbatim (no replacement chars / C1 controls).
+    let irc = ai_themes.find_by_id("IRC2011").unwrap();
+    assert!(
+        irc.roster
+            .teams
+            .iter()
+            .any(|t| t.manager_name == "Michal Hrabánek"),
+        "IRC2011 CP1252 diacritic Michal Hrabánek must decode cleanly"
+    );
+    let r2 = ai_themes.find_by_id("R2Cup").unwrap();
+    assert!(
+        r2.roster
+            .teams
+            .iter()
+            .any(|t| t.manager_name == "Jörg Schrott"),
+        "R2Cup CP1252 diacritic Jörg Schrott must decode cleanly"
+    );
+    // Pace ratio ordering: WRC2019 (lvl 33) strictly faster than Stock (1.0) strictly faster than 106Cup (lvl 0).
+    let wrc2019_ratio = ai_themes.pace_ratio_for("WRC2019", 33, &times);
+    let cup106_ratio = ai_themes.pace_ratio_for("106Cup", 0, &times);
+    assert!(
+        wrc2019_ratio < 0.90 && cup106_ratio > 1.15,
+        "unexpected pace ratios: wrc2019={wrc2019_ratio:.4}, 106cup={cup106_ratio:.4}"
+    );
 
     // 3. Sweep every Physics/<car>/repair.ini, r_*.lsp, and setups/d_*.lsp across all loose NGP cars.
     let phys_dir = root.join("Physics");

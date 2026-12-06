@@ -693,6 +693,7 @@ fn p6_hud_sdf_typography_and_pacenote_icons_gpu() {
         panel: None,
         stage_minimap: None,
         car_preview: None,
+        has_3d_backdrop: false,
     }));
     let img_menu = renderer.render_to_rgba8(1280, 720, &cam).expect("render menu");
     let _ = save_png(

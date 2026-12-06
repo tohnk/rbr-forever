@@ -55,7 +55,7 @@ pub use tyre::{
     step_tyre_forces, step_tyre_thermal, step_tyre_thermal_full, step_tyre_wear,
 };
 pub use vehicle::{
-    CarInputs, FIXED_DT, FfbSettings, VehicleSim, VehicleSnapshot, VehicleState,
+    CarInputs, FIXED_DT, FfbSettings, StageWearState, VehicleSim, VehicleSnapshot, VehicleState,
     VehicleStateFingerprint, WheelId, WheelState, flat_test_stage, flat_test_stage_with_surfaces,
 };
 

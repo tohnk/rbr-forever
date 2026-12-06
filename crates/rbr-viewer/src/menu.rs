@@ -21,7 +21,10 @@ use rbr_formats::replay::{
     GhoGhostFile, ReplayRecording, RplReplayFile, StageRecord, StageRecordBook,
     peek_replay_stage_hint,
 };
-use rbr_formats::season::{AiDriverRoster, RepairPartTree, SeasonData, StageParTimes};
+use rbr_formats::season::{
+    AI_THEME_DIFFICULTY_LEVELS, AiDriverRoster, AiSimConfig, AiThemeCatalog, AiThemePack,
+    DEFAULT_AI_THEME_DIFFICULTY, RepairPartTree, SeasonData, StageParTimes,
+};
 use rbr_formats::setup::{CarSetupDoc, CarSetupRanges};
 use rbr_formats::sim_rig::{
     ButtonBinding, CombinedHalf, HidAxisId, HidButtonId, HidDeviceKey, JoyAction, JoyToKeyBinding,
@@ -33,11 +36,11 @@ use rbr_formats::vfs::{
 };
 use rbr_gameplay::{
     BannerKind, HotseatSession, RallyCampaign, RallySchoolCurriculum, SchoolMedal, StageBanner,
-    StageResult, StageRetireReason, TelemetryConfig, format_stage_time,
+    StageResult, StageRetireReason, TelemetryConfig, format_stage_time, synthesize_stage_par_time_s,
 };
 use rbr_physics::{
     CarPhysicsConfig, FfbSettings, StageCollision, StageSurface, StageSurfaceOutcome,
-    SurfaceDatabase, VehicleDamageState, resolve_physics_for_car,
+    StageWearState, SurfaceDatabase, VehicleDamageState, resolve_physics_for_car,
 };
 use rbr_render::{
     CarTurntableOverlay, HUD_SCALE_MAX, HUD_SCALE_MIN, HudBannerDisplay, HudBannerKind,
@@ -266,6 +269,7 @@ pub enum MenuCommand {
         ghost_recording: Option<Box<ReplayRecording>>,
         setup_override: Option<LaunchSetupOverride>,
         initial_damage: Option<Box<VehicleDamageState>>,
+        initial_wear: Option<StageWearState>,
     },
     LaunchReplay {
         replay_path: PathBuf,
@@ -363,9 +367,16 @@ pub struct LauncherMenu {
     pub locale_code: LocaleCode,
     pub locale: Option<LocaleStringTable>,
     pub season: SeasonData,
+    /// Stock `Misc/times.ini` fallback table (kept separate so theme switches recompute `par_times` cleanly).
+    pub times_ini_fallback: StageParTimes,
     pub par_times: StageParTimes,
     pub rbc_times: StageParTimes,
     pub ai_roster: AiDriverRoster,
+    pub ai_config: AiSimConfig,
+    /// Discovered Stock + shipped/custom RSF AI Theme Packs (`Misc/ai/themes/*_{ai,aidrv,aitimes}.tsv`).
+    pub ai_theme_catalog: AiThemeCatalog,
+    pub selected_ai_theme_idx: usize,
+    pub ai_difficulty_level: u8,
 
     // [2] Rally & Championship + Service Park + Hotseat/RBC
     pub selected_rally_idx: usize,
@@ -413,6 +424,9 @@ pub struct LauncherMenu {
     /// of that non-symlink BTB directory in its original parent.
     stages_expecting_btb_snapshots: RefCell<Vec<PathBuf>>,
     pub selected_setup_row: usize,
+    /// Active Garage setup save slot (`0` = `CURRENT` legacy file, `1..=9` = `SLOT 001..009`,
+    /// `NGP.dll!0x100d96f0`).
+    pub setup_slot: usize,
 
     // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs, Sim-Rig & Telemetry
     pub input_filter: InputFilterConfig,
@@ -469,6 +483,8 @@ pub struct LauncherMenu {
     pub preview_loading: bool,
     pub preview_has_model: bool,
     pub preview_error: Option<String>,
+    /// True when a live 3D retail `.arp` backdrop (`frontend`, `service`, `prize`) is loaded.
+    pub backdrop_active: bool,
 }
 
 impl LauncherMenu {
@@ -493,14 +509,29 @@ impl LauncherMenu {
             hud_config,
             sim_rig_config,
             telemetry_config,
+            saved_ai_theme,
+            saved_ai_diff,
         ) = load_saved_controls(&saves_dir.join("controls.ini"), base_filter);
         let locale = LocaleStringTable::load_from_game_root(game_root, locale_code.ext()).ok();
         let season = SeasonData::load_from_game_root(game_root).unwrap_or_default();
-        let par_times = StageParTimes::load_from_misc_rbz(game_root, "Misc/times.ini")
+        let times_ini_fallback = StageParTimes::load_from_misc_rbz(game_root, "Misc/times.ini")
             .unwrap_or_default();
         let rbc_times = StageParTimes::load_from_misc_rbz(game_root, "Misc/rbctimes.ini")
-            .unwrap_or_else(|_| par_times.clone());
-        let ai_roster = AiDriverRoster::load_from_misc_rbz(game_root).unwrap_or_default();
+            .unwrap_or_else(|_| times_ini_fallback.clone());
+        let ai_theme_catalog = AiThemeCatalog::discover(game_root);
+        let selected_ai_theme_idx = ai_theme_catalog.index_of(&saved_ai_theme);
+        let active_pack = &ai_theme_catalog.packs[selected_ai_theme_idx];
+        let ai_difficulty_level = active_pack
+            .times
+            .as_ref()
+            .map_or(saved_ai_diff, |t| t.nearest_level(saved_ai_diff));
+        let par_times = ai_theme_catalog.resolve_par_times(
+            &active_pack.id,
+            ai_difficulty_level,
+            &times_ini_fallback,
+        );
+        let ai_roster = active_pack.roster.clone();
+        let ai_config = active_pack.ai_config.clone();
         let voice_packs = PaceNoteCatalog::discover_voice_packs(game_root);
         let pacenote_styles = PaceNoteCatalog::discover_styles(game_root);
         let profiles = DriverProfile::discover_profiles(game_root, &saves_dir);
@@ -625,9 +656,14 @@ impl LauncherMenu {
             locale_code,
             locale,
             season,
+            times_ini_fallback,
             par_times,
             rbc_times,
             ai_roster,
+            ai_config,
+            ai_theme_catalog,
+            selected_ai_theme_idx,
+            ai_difficulty_level,
             selected_rally_idx: 0,
             season_tier: 1,
             active_campaign: None,
@@ -650,6 +686,7 @@ impl LauncherMenu {
             stages_expecting_classic_snapshots: RefCell::new(stages_expecting_classic_snapshots),
             stages_expecting_btb_snapshots: RefCell::new(stages_expecting_btb_snapshots),
             selected_setup_row: 0,
+            setup_slot: 0,
             input_filter,
             ffb_settings,
             fidelity_mode,
@@ -688,6 +725,7 @@ impl LauncherMenu {
             preview_loading: false,
             preview_has_model: false,
             preview_error: None,
+            backdrop_active: false,
         };
         menu.reload_setup_for_selected_car();
         menu.refresh_replay_browser();
@@ -707,6 +745,8 @@ impl LauncherMenu {
             hud_config,
             sim_rig_config,
             telemetry_config,
+            _saved_ai_theme,
+            saved_ai_diff,
         ) = load_saved_controls(&saves_dir.join("controls.ini"), InputFilterConfig::default());
         let bindings = ControlBindings::load_ini(&saves_dir.join("keybindings.ini"));
         let mut school = RallySchoolCurriculum::build(None);
@@ -734,9 +774,14 @@ impl LauncherMenu {
             locale_code,
             locale: None,
             season: SeasonData::default(),
+            times_ini_fallback: StageParTimes::default(),
             par_times: StageParTimes::default(),
             rbc_times: StageParTimes::default(),
             ai_roster: AiDriverRoster::default(),
+            ai_config: AiSimConfig::default(),
+            ai_theme_catalog: AiThemeCatalog::default(),
+            selected_ai_theme_idx: 0,
+            ai_difficulty_level: saved_ai_diff,
             selected_rally_idx: 0,
             season_tier: 1,
             active_campaign: None,
@@ -759,6 +804,7 @@ impl LauncherMenu {
             stages_expecting_classic_snapshots: RefCell::new(Vec::new()),
             stages_expecting_btb_snapshots: RefCell::new(Vec::new()),
             selected_setup_row: 0,
+            setup_slot: 0,
             input_filter,
             ffb_settings,
             fidelity_mode,
@@ -797,6 +843,7 @@ impl LauncherMenu {
             preview_loading: false,
             preview_has_model: false,
             preview_error: None,
+            backdrop_active: false,
         }
     }
 
@@ -897,7 +944,98 @@ impl LauncherMenu {
         let _ = self.persist_controls_ini();
     }
 
-    /// Persists the current `controls.ini` (including `[UI]`, `[FIDELITY]`, `[HUD]`, `[Filter]`,
+    /// Returns the currently selected [`AiThemePack`] (`Stock RBR 2004` or a shipped/custom RSF theme).
+    #[must_use]
+    pub fn active_ai_theme(&self) -> &AiThemePack {
+        self.ai_theme_catalog
+            .packs
+            .get(self.selected_ai_theme_idx)
+            .unwrap_or(&self.ai_theme_catalog.packs[0])
+    }
+
+    /// Active AI theme identifier (`"stock"`, `"WRC2019"`, `"106Cup"`, etc.).
+    #[must_use]
+    pub fn selected_ai_theme_id(&self) -> &str {
+        self.active_ai_theme().id.as_str()
+    }
+
+    /// Re-syncs `ai_roster`, `ai_config`, and `par_times` from `(selected_ai_theme_idx, ai_difficulty_level)`.
+    fn sync_active_ai_theme_assets(&mut self) {
+        if self.ai_theme_catalog.packs.is_empty() {
+            return;
+        }
+        self.selected_ai_theme_idx %= self.ai_theme_catalog.packs.len();
+        let pack = &self.ai_theme_catalog.packs[self.selected_ai_theme_idx];
+        if let Some(times) = &pack.times {
+            self.ai_difficulty_level = times.nearest_level(self.ai_difficulty_level);
+        }
+        let id = pack.id.clone();
+        self.ai_roster = pack.roster.clone();
+        self.ai_config = pack.ai_config.clone();
+        self.par_times = self.ai_theme_catalog.resolve_par_times(
+            &id,
+            self.ai_difficulty_level,
+            &self.times_ini_fallback,
+        );
+    }
+
+    /// Cycles the active AI Theme Pack (`delta = +1` forward, `-1` backward) and persists `[AI]`.
+    pub fn cycle_ai_theme(&mut self, delta: isize) {
+        let len = self.ai_theme_catalog.packs.len();
+        if len <= 1 {
+            return;
+        }
+        self.selected_ai_theme_idx =
+            (self.selected_ai_theme_idx as isize + delta).rem_euclid(len as isize) as usize;
+        self.sync_active_ai_theme_assets();
+        let _ = self.persist_controls_ini();
+        let pack = self.active_ai_theme();
+        let pace_note = if pack.is_stock {
+            "STOCK AI.INI".to_string()
+        } else {
+            format!("PACE LVL {}", self.ai_difficulty_level)
+        };
+        self.status_message = Some(format!(
+            "AI THEME: {} ({pace_note})",
+            pack.display_name.to_uppercase()
+        ));
+    }
+
+    /// Steps the RSF `*_aitimes.tsv` difficulty slider (`0..=33`, step `3`) and persists `[AI]`.
+    pub fn adjust_ai_difficulty(&mut self, delta_steps: isize) {
+        let levels = if !self.active_ai_theme().available_levels.is_empty() {
+            self.active_ai_theme().available_levels.clone()
+        } else {
+            AI_THEME_DIFFICULTY_LEVELS.to_vec()
+        };
+        let cur_idx = levels
+            .iter()
+            .position(|&l| l == self.ai_difficulty_level)
+            .unwrap_or_else(|| {
+                levels
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &l)| l.abs_diff(self.ai_difficulty_level))
+                    .map_or(0, |(i, _)| i)
+            });
+        let next_idx = (cur_idx as isize + delta_steps).clamp(0, (levels.len() - 1) as isize) as usize;
+        self.ai_difficulty_level = levels[next_idx];
+        self.sync_active_ai_theme_assets();
+        let _ = self.persist_controls_ini();
+        let pack = self.active_ai_theme();
+        self.status_message = Some(if pack.is_stock {
+            "AI PACE SLIDER APPLIES TO RSF AI THEMES (PRESS [T] TO SELECT THEME)".to_string()
+        } else {
+            format!(
+                "AI THEME PACE: {} // LVL {} ({})",
+                pack.display_name.to_uppercase(),
+                self.ai_difficulty_level,
+                ai_difficulty_label(self.ai_difficulty_level)
+            )
+        });
+    }
+
+    /// Persists the current `controls.ini` (including `[UI]`, `[AI]`, `[FIDELITY]`, `[HUD]`, `[Filter]`,
     /// `[FFB]`, `[AXIS::*]`, `[HSHIFTER]`, `[JOY_TO_KEY]`, `[TELEMETRY]`) atomically in UTF-8.
     pub fn persist_controls_ini(&self) -> std::io::Result<()> {
         save_controls(
@@ -909,6 +1047,8 @@ impl LauncherMenu {
             &self.hud_config,
             &self.sim_rig_config,
             &self.telemetry_config,
+            self.selected_ai_theme_id(),
+            self.ai_difficulty_level,
         )
     }
 
@@ -1975,7 +2115,25 @@ impl LauncherMenu {
         self.saved_setup_path_for_surface(surf)
     }
 
+    /// Human-readable label for the active Garage setup save slot (`0` = `"CURRENT"`, `1..=9` =
+    /// `"SLOT 001"`..`"SLOT 009"`, `NGP.dll!0x100d96f0`).
+    #[must_use]
+    pub fn setup_slot_label(&self) -> String {
+        if self.setup_slot == 0 {
+            "CURRENT".to_string()
+        } else {
+            format!("SLOT {:03}", self.setup_slot.min(9))
+        }
+    }
+
     fn saved_setup_path_for_surface(&self, surface_stem: &str) -> PathBuf {
+        self.saved_setup_path_for_slot(surface_stem, self.setup_slot)
+    }
+
+    /// Returns the surface-tagged `.lsp` path for an explicit Garage setup slot (`0` preserves the
+    /// backward-compatible legacy filename; `1..=9` append `_001.._009`).
+    #[must_use]
+    pub fn saved_setup_path_for_slot(&self, surface_stem: &str, slot: usize) -> PathBuf {
         let (folder, sgc_rel) = self
             .current_car()
             .map_or(("car", ""), |c| (c.folder_name.as_str(), c.sgc_rel_path.as_str()));
@@ -1998,10 +2156,18 @@ impl LauncherMenu {
         id_bytes.push(0);
         id_bytes.extend_from_slice(sgc_rel.as_bytes());
         let fp = ContentFingerprint::of_bytes(&id_bytes);
-        self.saves_dir.join("setups").join(format!(
-            "{car_slug}_{:016x}{:016x}_{surface_stem}.lsp",
-            fp.hash_a, fp.hash_b
-        ))
+        let slot_clamped = slot.min(9);
+        if slot_clamped == 0 {
+            self.saves_dir.join("setups").join(format!(
+                "{car_slug}_{:016x}{:016x}_{surface_stem}.lsp",
+                fp.hash_a, fp.hash_b
+            ))
+        } else {
+            self.saves_dir.join("setups").join(format!(
+                "{car_slug}_{:016x}{:016x}_{surface_stem}_{slot_clamped:03}.lsp",
+                fp.hash_a, fp.hash_b
+            ))
+        }
     }
 
     #[must_use]
@@ -2286,11 +2452,33 @@ impl LauncherMenu {
 
     /// Full retirement submission with active `car_sgc`, post-crash `damage_after_stage`,
     /// one-shot `attempt_token`, and `practice_tainted` guard (`RBR!0x0048086a..0x004808a8`).
+    #[cfg(test)]
     pub fn record_retirement_for_context_full(
         &mut self,
         reason: StageRetireReason,
         car_sgc: Option<&str>,
         damage_after_stage: VehicleDamageState,
+        attempt_token: Option<u64>,
+        practice_tainted: bool,
+    ) -> String {
+        self.record_retirement_for_context_with_wear(
+            reason,
+            car_sgc,
+            damage_after_stage,
+            None,
+            attempt_token,
+            practice_tainted,
+        )
+    }
+
+    /// Full retirement submission capturing live 4×8 tyre & 4-wheel brake wear alongside
+    /// mechanical damage (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+    pub fn record_retirement_for_context_with_wear(
+        &mut self,
+        reason: StageRetireReason,
+        car_sgc: Option<&str>,
+        damage_after_stage: VehicleDamageState,
+        wear_after_stage: Option<StageWearState>,
         attempt_token: Option<u64>,
         practice_tainted: bool,
     ) -> String {
@@ -2316,10 +2504,18 @@ impl LauncherMenu {
                         .and_then(|c| self.load_repair_tree_for_car(c))
                         .or_else(|| self.load_repair_tree_for_selected_car());
                     if let Some(camp) = self.active_campaign.as_mut() {
-                        let msg = camp.record_player_retirement(
-                            damage_after_stage,
-                            repair_tree.as_ref(),
-                        );
+                        let msg = if let Some(wear) = wear_after_stage {
+                            camp.record_player_retirement_with_wear(
+                                damage_after_stage,
+                                wear,
+                                repair_tree.as_ref(),
+                            )
+                        } else {
+                            camp.record_player_retirement(
+                                damage_after_stage,
+                                repair_tree.as_ref(),
+                            )
+                        };
                         let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
                         self.active_tab = MenuTab::Rally;
                         format!("{label} — {msg}")
@@ -2361,6 +2557,7 @@ impl LauncherMenu {
     /// used during the run), short-circuits immediately with zero writes to PBs, ghosts, profiles,
     /// Championship standings/Service Park, Hotseat turns, or Rally School medals, while keeping
     /// any active `active_run_attempt_token` unconsumed for a subsequent clean `[R]` attempt.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn submit_finish_for_context(
         &mut self,
@@ -2374,6 +2571,44 @@ impl LauncherMenu {
         launching_profile_name: Option<&str>,
         replay_path: Option<String>,
         damage_after_stage: VehicleDamageState,
+        school_trigger_result: Option<Result<SchoolMedal, String>>,
+        attempt_token: Option<u64>,
+        practice_tainted: bool,
+    ) -> (bool, Option<String>) {
+        self.submit_finish_for_context_with_wear(
+            stage_spec,
+            raw_time_s,
+            penalties_s,
+            split1_s,
+            split2_s,
+            car_name,
+            car_sgc,
+            launching_profile_name,
+            replay_path,
+            damage_after_stage,
+            None,
+            school_trigger_result,
+            attempt_token,
+            practice_tainted,
+        )
+    }
+
+    /// Submits a completed stage time with live mechanical damage and 4×8 tyre / 4-wheel brake
+    /// wear capture (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_finish_for_context_with_wear(
+        &mut self,
+        stage_spec: &str,
+        raw_time_s: f32,
+        penalties_s: f32,
+        split1_s: Option<f32>,
+        split2_s: Option<f32>,
+        car_name: &str,
+        car_sgc: Option<&str>,
+        launching_profile_name: Option<&str>,
+        replay_path: Option<String>,
+        damage_after_stage: VehicleDamageState,
+        wear_after_stage: Option<StageWearState>,
         school_trigger_result: Option<Result<SchoolMedal, String>>,
         attempt_token: Option<u64>,
         practice_tainted: bool,
@@ -2404,12 +2639,22 @@ impl LauncherMenu {
                         .and_then(|c| self.load_repair_tree_for_car(c))
                         .or_else(|| self.load_repair_tree_for_selected_car());
                     if let Some(camp) = self.active_campaign.as_mut() {
-                        camp.record_player_stage_finish(
-                            raw_time_s,
-                            penalties_s,
-                            damage_after_stage,
-                            repair_tree.as_ref(),
-                        );
+                        if let Some(wear) = wear_after_stage {
+                            camp.record_player_stage_finish_with_wear(
+                                raw_time_s,
+                                penalties_s,
+                                damage_after_stage,
+                                wear,
+                                repair_tree.as_ref(),
+                            );
+                        } else {
+                            camp.record_player_stage_finish(
+                                raw_time_s,
+                                penalties_s,
+                                damage_after_stage,
+                                repair_tree.as_ref(),
+                            );
+                        }
                         let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
                         if camp.active_service_park.is_some() {
                             banner_note = Some(
@@ -2796,6 +3041,7 @@ impl LauncherMenu {
                         ghost_recording: None,
                         setup_override,
                         initial_damage: None,
+                        initial_wear: None,
                     }
                 } else {
                     self.status_message = Some("SELECT BOTH A STAGE AND A CAR".to_string());
@@ -2844,6 +3090,7 @@ impl LauncherMenu {
                             ghost_recording: None,
                             setup_override,
                             initial_damage: None,
+                            initial_wear: None,
                         };
                     }
                     self.status_message = Some("NO CARS AVAILABLE".to_string());
@@ -2911,6 +3158,18 @@ impl LauncherMenu {
                 if !campaign_visible {
                     self.season_tier = if self.season_tier >= 3 { 1 } else { self.season_tier + 1 };
                 }
+            }
+            KeyCode::KeyT if !campaign_visible => {
+                self.cycle_ai_theme(1);
+            }
+            KeyCode::KeyY if !campaign_visible => {
+                self.cycle_ai_theme(-1);
+            }
+            KeyCode::Minus | KeyCode::Comma if !campaign_visible => {
+                self.adjust_ai_difficulty(-1);
+            }
+            KeyCode::Equal | KeyCode::Period if !campaign_visible => {
+                self.adjust_ai_difficulty(1);
             }
             KeyCode::KeyH if !campaign_visible => {
                 if let Some(st) = self.current_stage().cloned() {
@@ -3000,7 +3259,8 @@ impl LauncherMenu {
                         let next_idx = (prev.rally_index + 1) % total_rallies;
                         let pts = (next_idx > 0
                             && prev.season_tier == self.season_tier
-                            && prev.player_name == player_name)
+                            && prev.player_name == player_name
+                            && prev.ai_theme_id.eq_ignore_ascii_case(self.selected_ai_theme_id()))
                             .then(|| prev.championship_points.clone());
                         (next_idx, pts)
                     } else {
@@ -3015,6 +3275,13 @@ impl LauncherMenu {
                         self.ai_roster.clone(),
                         &player_name,
                     ) {
+                        let pack = self.active_ai_theme();
+                        let camp = camp.with_ai_theme(
+                            pack.id.clone(),
+                            pack.display_name.clone(),
+                            self.ai_difficulty_level,
+                            self.ai_config.clone(),
+                        );
                         let camp = match carried_points.as_ref() {
                             Some(pts) => camp.with_prior_championship_points(pts),
                             None => camp,
@@ -3037,6 +3304,7 @@ impl LauncherMenu {
                     && let Some(st) = camp.current_stage().cloned()
                 {
                     let damage = camp.persistent_damage;
+                    let wear = camp.persistent_wear();
                     let car_sgc = car.sgc_rel_path;
                     let setup_override = self.garage_setup_override_for(
                         &car_sgc,
@@ -3056,6 +3324,7 @@ impl LauncherMenu {
                         ghost_recording: None,
                         setup_override,
                         initial_damage: Some(Box::new(damage)),
+                        initial_wear: Some(wear),
                     };
                 }
                 self.status_message = Some("NO SEASON.DAT RALLIES AVAILABLE".to_string());
@@ -3145,6 +3414,7 @@ impl LauncherMenu {
                     ghost_recording,
                     setup_override,
                     initial_damage: None,
+                    initial_wear: None,
                 };
             }
             _ => {}
@@ -3335,6 +3605,24 @@ impl LauncherMenu {
                 }
                 self.status_message =
                     Some("RESET FAILED: COULD NOT LOAD CAR DEFAULT SETUP".to_string());
+            }
+            KeyCode::Minus | KeyCode::Comma => {
+                self.setup_slot = if self.setup_slot == 0 {
+                    9
+                } else {
+                    self.setup_slot - 1
+                };
+                self.status_message = Some(format!(
+                    "SETUP SLOT: {} ([F] SAVE / [L] LOAD)",
+                    self.setup_slot_label()
+                ));
+            }
+            KeyCode::Equal | KeyCode::Period => {
+                self.setup_slot = (self.setup_slot + 1) % 10;
+                self.status_message = Some(format!(
+                    "SETUP SLOT: {} ([F] SAVE / [L] LOAD)",
+                    self.setup_slot_label()
+                ));
             }
             KeyCode::KeyH => {
                 self.preview_headlights = !self.preview_headlights;
@@ -4355,6 +4643,7 @@ impl LauncherMenu {
                                     ghost_recording: None,
                                     setup_override,
                                     initial_damage: None,
+                                    initial_wear: None,
                                 };
                             }
                             self.status_message = Some("NO CARS AVAILABLE".to_string());
@@ -4396,6 +4685,7 @@ impl LauncherMenu {
                                         ghost_recording: Some(Box::new(rec)),
                                         setup_override,
                                         initial_damage: None,
+                                        initial_wear: None,
                                     };
                                 }
                                 return MenuCommand::LaunchReplayRecording {
@@ -4526,6 +4816,7 @@ impl LauncherMenu {
             panel,
             stage_minimap,
             car_preview,
+            has_3d_backdrop: self.backdrop_active,
         }
     }
 
@@ -5232,10 +5523,34 @@ impl LauncherMenu {
                         MenuTone::Accent,
                     ));
                 }
+                let pack = self.active_ai_theme();
+                let theme_tag = if pack.is_stock {
+                    "STOCK".to_string()
+                } else {
+                    format!("{} L{}", pack.id.to_uppercase(), self.ai_difficulty_level)
+                };
                 if let Some(par) = self.par_times.get(stage_id) {
                     standings_rows.push((
-                        "AI CHAMPIONSHIP PAR".to_string(),
+                        format!("AI PAR ({theme_tag})"),
                         format_stage_time(par.finish_s),
+                        MenuTone::Normal,
+                    ));
+                } else if let Some(st) = self
+                    .catalog
+                    .stages
+                    .iter()
+                    .find(|s| s.spec.eq_ignore_ascii_case(stage_spec))
+                {
+                    let ratio = self.ai_theme_catalog.pace_ratio_for(
+                        &pack.id,
+                        self.ai_difficulty_level,
+                        &self.times_ini_fallback,
+                    );
+                    let est_par =
+                        synthesize_stage_par_time_s(st.length_km, &st.surface_hint, ratio);
+                    standings_rows.push((
+                        format!("AI PAR EST ({theme_tag})"),
+                        format_stage_time(est_par),
                         MenuTone::Normal,
                     ));
                 }
@@ -5599,11 +5914,18 @@ impl LauncherMenu {
                 } else {
                     format!("{}{pts}", format_stage_time(st.total_time_s))
                 };
+                let car_suffix = if !st.is_player && !st.car_name.is_empty() {
+                    let short: String = st.car_name.chars().take(18).collect();
+                    format!(" [{}]", short.to_uppercase())
+                } else {
+                    String::new()
+                };
                 right_lines.push(MenuDetailLine {
                     left: format!(
-                        "{:2}. {}",
+                        "{:2}. {}{}",
                         rank + 1,
-                        st.driver_name.to_uppercase()
+                        st.driver_name.to_uppercase(),
+                        car_suffix,
                     ),
                     right,
                     tone: if st.is_player {
@@ -5646,15 +5968,24 @@ impl LauncherMenu {
                 active_sub_tab: 0,
                 left_rows,
                 selected_row: camp.current_stage_idx,
-                right_title: self.tr_ui("OVERALLSTAND", "RALLY & AI STANDINGS (AIDRV.INI)"),
+                right_title: format!(
+                    "{} ({})",
+                    self.tr_ui("OVERALLSTAND", "RALLY & AI STANDINGS"),
+                    camp.ai_theme_label.to_uppercase()
+                ),
                 right_lines,
                 right_gauge: None,
-                footer_summary: format!(
-                    "ACTIVE: {}  |  POS: P{}  |  CAR DAMAGE: {:.0}%",
-                    camp.title.to_uppercase(),
-                    camp.player_position(),
-                    camp.persistent_damage.overall_damage_01() * 100.0
-                ),
+                footer_summary: {
+                    let wear = camp.persistent_wear();
+                    format!(
+                        "ACTIVE: {}  |  POS: P{}  |  DMG: {:.0}%  |  TYRE WEAR: {:.0}%  |  BRAKE WEAR: {:.0}%",
+                        camp.title.to_uppercase(),
+                        camp.player_position(),
+                        camp.persistent_damage.overall_damage_01() * 100.0,
+                        wear.max_tyre_wear_01() * 100.0,
+                        wear.max_brake_wear_01() * 100.0,
+                    )
+                },
                 footer_actions: if camp.rally_finished {
                     "[ENTER] NEXT CHAMPIONSHIP RALLY   [N] CHANGE RALLY".to_string()
                 } else {
@@ -5685,11 +6016,37 @@ impl LauncherMenu {
             })
             .collect();
 
-        let mut right_lines = vec![MenuDetailLine {
-            left: format!("SEASON TIER {} SCHEDULE", self.season_tier),
-            right: format!("{} AI RIVALS", self.ai_roster.drivers.len()),
-            tone: MenuTone::Heading,
-        }];
+        let pack = self.active_ai_theme();
+        let tier_label = match self.season_tier {
+            1 => self.tr_ui("SROOKIE", "ROOKIE (+30%)"),
+            2 => self.tr_ui("SPROFFS", "PRO (+11%)"),
+            _ => self.tr_ui("SCHAMPION", "CHAMPION (1.00X)"),
+        };
+        let pace_left = if pack.is_stock {
+            "AI PACE: STOCK AI.INI".to_string()
+        } else {
+            format!(
+                "AI PACE: LVL {:02} ({})",
+                self.ai_difficulty_level,
+                ai_difficulty_label(self.ai_difficulty_level)
+            )
+        };
+        let mut right_lines = vec![
+            MenuDetailLine {
+                left: format!("AI THEME: {}", pack.display_name.to_uppercase()),
+                right: format!("{} RIVALS // {}", self.ai_roster.drivers.len(), pack.author.to_uppercase()),
+                tone: MenuTone::Heading,
+            },
+            MenuDetailLine {
+                left: pace_left,
+                right: format!("TIER {}: {}", self.season_tier, tier_label),
+                tone: if !pack.is_stock && self.season_tier < 3 {
+                    MenuTone::Warning
+                } else {
+                    MenuTone::Good
+                },
+            },
+        ];
         if let Some(r) = self.season.rallies.get(self.selected_rally_idx) {
             right_lines.push(MenuDetailLine {
                 left: format!("RALLY: {}", r.name.to_uppercase()),
@@ -5699,11 +6056,12 @@ impl LauncherMenu {
                 ),
                 tone: MenuTone::Accent,
             });
+            let tier_mul = rbr_gameplay::retail_ai_par_multiplier(self.season_tier, 0, false);
             for st in r.stages_for_tier(self.season_tier) {
-                let par = self
-                    .par_times
-                    .get(st.stage_id)
-                    .map_or_else(|| "-".to_string(), |t| format_stage_time(t.finish_s));
+                let par = self.par_times.get(st.stage_id).map_or_else(
+                    || "-".to_string(),
+                    |t| format_stage_time(t.finish_s * tier_mul),
+                );
                 right_lines.push(MenuDetailLine {
                     left: format!(
                         "SS{}  STAGE #{} ({:02}:{:02})",
@@ -5719,21 +6077,31 @@ impl LauncherMenu {
         }
 
         MenuPanelView {
-            header_right: format!("{} RALLIES IN SEASON.DAT", self.season.rallies.len()),
+            header_right: format!(
+                "{} RALLIES // {}",
+                self.season.rallies.len(),
+                pack.display_name.to_uppercase()
+            ),
             left_title: self.tr_ui("RALLY_SEASON", "CHAMPIONSHIP RALLIES (SEASON.DAT)"),
             sub_tabs: Vec::new(),
             active_sub_tab: 0,
             left_rows,
             selected_row: self.selected_rally_idx,
-            right_title: self.tr_ui("SCHEDULE", "RALLY SCHEDULE & WEATHER"),
+            right_title: self.tr_ui("SCHEDULE", "RALLY SCHEDULE & AI THEME"),
             right_lines,
             right_gauge: None,
             footer_summary: format!(
-                "CHAMPIONSHIP SEASON TIER {}  |  TIMED SERVICE PARK EVERY 2 STAGES",
-                self.season_tier
+                "SEASON TIER {}  |  AI: {} ({})  |  SERVICE PARK: SS1/SS3 20M, SS4 40M",
+                self.season_tier,
+                pack.display_name.to_uppercase(),
+                if pack.is_stock {
+                    "STOCK".to_string()
+                } else {
+                    format!("LVL {}", self.ai_difficulty_level)
+                }
             ),
             footer_actions:
-                "[ENTER] START RALLY   [LEFT/RIGHT] TIER (1-3)   [H] 2P HOTSEAT   [B] RB CHALLENGE"
+                "[ENTER] START   [LEFT/RIGHT] TIER   [T] AI THEME   [-/=] PACE   [H] HOTSEAT   [B] RBC"
                     .to_string(),
         }
     }
@@ -6273,6 +6641,11 @@ impl LauncherMenu {
                 tone: MenuTone::Normal,
             },
             MenuDetailLine {
+                left: "ACTIVE SLOT".to_string(),
+                right: self.setup_slot_label(),
+                tone: MenuTone::Accent,
+            },
+            MenuDetailLine {
                 left: "SAVED .LSP SLOT".to_string(),
                 right: slot_text,
                 tone: slot_tone,
@@ -6352,11 +6725,12 @@ impl LauncherMenu {
                 )
             },
             footer_actions: if self.locale_code == LocaleCode::Eng {
-                "[LEFT/RIGHT] ADJUST  [PGUP/DN] COARSE  [F] SAVE .LSP  [L] LOAD .LSP  [R] RESET"
+                "[LEFT/RIGHT] ADJUST  [-/=] SLOT  [F] SAVE .LSP  [L] LOAD .LSP  [R] DEFAULT"
                     .to_string()
             } else {
                 format!(
-                    "[LEFT/RIGHT]   [F] {} .LSP   [L] {} .LSP   [R] {}",
+                    "[LEFT/RIGHT]   [-/=] {}   [F] {} .LSP   [L] {} .LSP   [R] {}",
+                    self.setup_slot_label(),
                     self.tr_ui("SAVE", "SAVE"),
                     self.tr_ui("LOAD", "LOAD"),
                     self.tr_ui("MNU_RESET", "RESET")
@@ -7518,6 +7892,7 @@ fn keycode_to_telemetry_char(code: KeyCode, field: TelemetryTextField) -> Option
     })
 }
 
+#[allow(clippy::type_complexity)]
 fn load_saved_controls(
     path: &Path,
     base_filter: InputFilterConfig,
@@ -7529,6 +7904,8 @@ fn load_saved_controls(
     HudCustomization,
     SimRigConfig,
     TelemetryConfig,
+    String,
+    u8,
 ) {
     let mut filter = base_filter;
     let mut ffb = FfbSettings::default();
@@ -7537,8 +7914,12 @@ fn load_saved_controls(
     let mut hud = HudCustomization::default();
     let mut sim_rig = SimRigConfig::default();
     let mut telemetry = TelemetryConfig::default();
+    let mut ai_theme = "stock".to_string();
+    let mut ai_diff = DEFAULT_AI_THEME_DIFFICULTY;
     let Ok(bytes) = fs::read(path) else {
-        return (filter, ffb, locale, fidelity, hud, sim_rig, telemetry);
+        return (
+            filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff,
+        );
     };
     let doc = IniDoc::parse_utf8_or_latin1(&bytes);
     if let Some(sec) = doc.section("UI")
@@ -7546,6 +7927,20 @@ fn load_saved_controls(
         && let Some(parsed) = LocaleCode::from_code(raw_lang)
     {
         locale = parsed;
+    }
+    if let Some(sec) = doc.section("AI") {
+        if let Some(raw_theme) = sec.get_unquoted("theme") {
+            let trimmed = raw_theme.trim();
+            if !trimmed.is_empty() {
+                ai_theme = trimmed.to_string();
+            }
+        }
+        if let Some(raw_diff) = sec
+            .get_unquoted("difficulty")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            ai_diff = raw_diff.clamp(0, 33) as u8;
+        }
     }
     if let Some(sec) = doc.section("FIDELITY")
         && let Some(raw_mode) = sec.get_unquoted("mode")
@@ -7624,7 +8019,19 @@ fn load_saved_controls(
     if let Some(sec) = doc.section("TELEMETRY") {
         telemetry = TelemetryConfig::from_ini_section(sec);
     }
-    (filter, ffb, locale, fidelity, hud, sim_rig, telemetry)
+    (
+        filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff,
+    )
+}
+
+const fn ai_difficulty_label(level: u8) -> &'static str {
+    match level {
+        0..=6 => "RELAXED",
+        9..=15 => "CLUBMAN",
+        18..=21 => "PRO",
+        24..=27 => "FAST",
+        _ => "ALIEN",
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7637,15 +8044,24 @@ fn save_controls(
     hud: &HudCustomization,
     sim_rig: &SimRigConfig,
     telemetry: &TelemetryConfig,
+    ai_theme_id: &str,
+    ai_difficulty_level: u8,
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
+    let safe_theme = if ai_theme_id.trim().is_empty() {
+        "stock"
+    } else {
+        ai_theme_id.trim()
+    };
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n{}",
+        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n{}",
         locale.ext(),
+        safe_theme,
+        ai_difficulty_level.min(33),
         fidelity.ini_value(),
         hud.format_ini_section(),
         f.steer_digital.rise_rate,
@@ -9331,6 +9747,188 @@ mod stage_minimap_tests {
             .find(|j| j.action == JoyAction::Pause)
             .expect("Pause bound");
         assert_eq!(bound_pause.context, JoyContext::All);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rsf_ai_theme_selector_persists_controls_ini_updates_par_and_guards_championship_points() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Misc/ai/themes/WRC2019_aitimes.tsv").is_file() {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join("rbr_viewer_ai_theme_ui_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut menu = LauncherMenu::new(&root, tmp_dir.clone(), None, None, "dry", true, true);
+        assert!(
+            menu.ai_theme_catalog.packs.len() >= 8,
+            "expected stock + 7 shipped RSF AI themes"
+        );
+        assert_eq!(menu.selected_ai_theme_id(), "stock");
+        menu.active_tab = MenuTab::Rally;
+
+        // Cycle `[T]` until `WRC2019`, then raise pace slider via `[=]` and verify PAR drops.
+        for _ in 0..menu.ai_theme_catalog.packs.len() {
+            if menu.selected_ai_theme_id().eq_ignore_ascii_case("WRC2019") {
+                break;
+            }
+            let _ = menu.handle_key(KeyCode::KeyT, false);
+        }
+        assert_eq!(menu.selected_ai_theme_id(), "WRC2019");
+        let par_before = menu.par_times.get(10).expect("stage 10 par").finish_s;
+        for _ in 0..5 {
+            let _ = menu.handle_key(KeyCode::Equal, false);
+        }
+        assert_eq!(menu.ai_difficulty_level, 33);
+        let par_after = menu.par_times.get(10).expect("stage 10 par lvl 33").finish_s;
+        assert!(
+            par_after < par_before,
+            "raising WRC2019 pace level must shorten stage 10 PAR ({par_after:.2} < {par_before:.2})"
+        );
+        // Verify Rally panel footer shows accurate retail schedule (SS1/SS3 20M, SS4 40M).
+        let panel = menu.build_rally_panel();
+        assert!(panel.footer_summary.contains("SS1/SS3 20M, SS4 40M"));
+        assert!(panel.right_lines[0].left.contains("WRC 2019"));
+
+        // Reload LauncherMenu from the same saves dir: `[AI]` persists across restarts!
+        let reloaded = LauncherMenu::new(&root, tmp_dir.clone(), None, None, "dry", true, true);
+        assert_eq!(reloaded.selected_ai_theme_id(), "WRC2019");
+        assert_eq!(reloaded.ai_difficulty_level, 33);
+
+        // Single Stage post-stage results include themed AI PAR for both classic and BTB stages.
+        let dummy_res = super::StageResult {
+            raw_time_s: 210.0,
+            penalties_s: 0.0,
+            total_time_s: 210.0,
+            split1_s: Some(70.0),
+            split2_s: Some(140.0),
+            false_start: false,
+            resets_count: 0,
+            tyres_changed: 0,
+            retired_reason: None,
+            practice_tainted: false,
+            fidelity_mode: super::FidelityMode::AuthenticNgp75,
+            max_speed_kmh: 145.0,
+            impact_count: 0,
+        };
+        let classic_post =
+            reloaded.build_post_stage_results(&dummy_res, "Maps/track-10_M", "Harwood", None);
+        assert!(
+            classic_post
+                .standings_rows
+                .iter()
+                .any(|(label, _, _)| label.contains("WRC2019 L33")),
+            "classic post-stage results must show themed AI PAR: {:?}",
+            classic_post.standings_rows
+        );
+        if let Some(btb_stage) = reloaded
+            .catalog
+            .stages
+            .iter()
+            .find(|s| s.kind == super::StageFormatKind::BtbRx)
+        {
+            let btb_post = reloaded.build_post_stage_results(
+                &dummy_res,
+                &btb_stage.spec,
+                &btb_stage.display_name,
+                None,
+            );
+            assert!(
+                btb_post
+                    .standings_rows
+                    .iter()
+                    .any(|(label, _, _)| label.contains("AI PAR EST (WRC2019 L33)")),
+                "BTB post-stage results must synthesize themed AI PAR: {:?}",
+                btb_post.standings_rows
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn garage_multi_slot_setup_browser_saves_and_reloads_distinct_slots() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_garage_slots_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut menu = LauncherMenu::new(&root, tmp_dir.clone(), None, None, "dry", true, true);
+        menu.active_tab = MenuTab::Garage;
+        assert!(
+            menu.setup_identity.is_some(),
+            "expected valid default car setup in Garage"
+        );
+        let default_front_spring = menu.setup_doc.corners[0].spring_stiffness;
+        assert_eq!(menu.setup_slot, 0);
+        assert_eq!(menu.setup_slot_label(), "CURRENT");
+
+        // Switch to SLOT 001 (`=` key), nudge front spring up, and save (`F`).
+        menu.handle_key(KeyCode::Equal, false);
+        assert_eq!(menu.setup_slot, 1);
+        assert_eq!(menu.setup_slot_label(), "SLOT 001");
+        menu.selected_setup_row = 0;
+        menu.handle_key(KeyCode::PageDown, false);
+        let slot1_spring = menu.setup_doc.corners[0].spring_stiffness;
+        assert!(
+            (slot1_spring - default_front_spring).abs() > 1.0,
+            "nudge must change front spring rate"
+        );
+        menu.handle_key(KeyCode::KeyF, false);
+        assert!(menu.saved_setup_path().is_file(), "SLOT 001 file must exist");
+
+        // Switch to SLOT 002 (`=` key), reset to default (`R`), nudge down, and save (`F`).
+        menu.handle_key(KeyCode::Equal, false);
+        assert_eq!(menu.setup_slot, 2);
+        assert_eq!(menu.setup_slot_label(), "SLOT 002");
+        menu.handle_key(KeyCode::KeyR, false);
+        assert!((menu.setup_doc.corners[0].spring_stiffness - default_front_spring).abs() < 1e-2);
+        menu.handle_key(KeyCode::PageUp, false);
+        let slot2_spring = menu.setup_doc.corners[0].spring_stiffness;
+        assert!(
+            (slot2_spring - slot1_spring).abs() > 1.0,
+            "SLOT 002 spring ({slot2_spring}) must differ from SLOT 001 ({slot1_spring})"
+        );
+        menu.handle_key(KeyCode::KeyF, false);
+        assert!(menu.saved_setup_path().is_file(), "SLOT 002 file must exist");
+
+        // Legacy CURRENT slot 0 was NOT overwritten by SLOT 001/002 saves.
+        assert!(
+            !menu.saved_setup_path_for_slot(&menu.setup_surface, 0).is_file(),
+            "CURRENT slot 0 must stay distinct from numbered slots"
+        );
+
+        // Reload SLOT 001 (`-` then `L`) -> restores slot1_spring.
+        menu.handle_key(KeyCode::Minus, false);
+        assert_eq!(menu.setup_slot, 1);
+        menu.handle_key(KeyCode::KeyL, false);
+        assert!(
+            (menu.setup_doc.corners[0].spring_stiffness - slot1_spring).abs() < 1.0,
+            "reloading SLOT 001 must restore {slot1_spring}, got {}",
+            menu.setup_doc.corners[0].spring_stiffness
+        );
+
+        // Reload SLOT 002 (`=` then `L`) -> restores slot2_spring.
+        menu.handle_key(KeyCode::Equal, false);
+        assert_eq!(menu.setup_slot, 2);
+        menu.handle_key(KeyCode::KeyL, false);
+        assert!(
+            (menu.setup_doc.corners[0].spring_stiffness - slot2_spring).abs() < 1.0,
+            "reloading SLOT 002 must restore {slot2_spring}, got {}",
+            menu.setup_doc.corners[0].spring_stiffness
+        );
+
+        // `[R]` restores car default.
+        menu.handle_key(KeyCode::KeyR, false);
+        assert!(
+            (menu.setup_doc.corners[0].spring_stiffness - default_front_spring).abs() < 1.0
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
