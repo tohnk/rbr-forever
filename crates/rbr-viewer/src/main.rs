@@ -3727,6 +3727,12 @@ fn sync_renderer_to_sim_with_cam(
         ((st.damage.deform_zones[3] - 0.40) / 0.50).clamp(0.0, 1.0),
     ];
     renderer.set_car_wear(st.car_mud_amount, mud_rgb_srgb, window_cracks);
+    renderer.set_brake_disc_temps([
+        st.wheels[0].brake_surf_temp_k,
+        st.wheels[1].brake_surf_temp_k,
+        st.wheels[2].brake_surf_temp_k,
+        st.wheels[3].brake_surf_temp_k,
+    ]);
 
     // Sync interior crew visibility, retail `i_*` cockpit switching (`Cockpit` & `Backseat`; `RR-7`),
     // LM_Driver.ini animation, rearview mirror RTT, and 3D START_CLOCK.
@@ -4161,6 +4167,11 @@ fn sync_renderer_to_replay_pose_with_cam(
     renderer.set_wiper_angle(wiper_angle_rad);
     renderer.set_night_dusk(rrig.night_dusk);
     renderer.update_precipitation(dt_precip, car_vel_render);
+    let replay_exterior = !matches!(
+        rrig.cam_mode,
+        DriveCameraMode::Cockpit | DriveCameraMode::Backseat
+    ) || rrig.director_active;
+    renderer.update_car_antennas(pose.body_render_mat, replay_exterior, dt_precip);
     let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let cockpit_vis = menu.map_or_else(rbr_render::CockpitVisibilityOverrides::default, |m| {
         m.cockpit_config.visibility
@@ -13598,6 +13609,98 @@ impl ViewerApp {
                     renderer.update_fence_cloth(drive_dt, Some(&car_collider), wind_r);
                 }
                 renderer.update_effects(&wheel_fx, drive_dt);
+                {
+                    let st = &rig.sim.state;
+                    let body_r = st.render_body_matrix();
+                    let car_pos_r = body_r.w_axis.truncate();
+                    let car_vel_r = phys_to_render(st.linear_vel_phys);
+                    let car_ang_vel_r = phys_to_render(st.angular_vel_phys);
+                    let car_right_r = body_r.x_axis.truncate().normalize_or(Vec3::X);
+                    let car_up_r = body_r.y_axis.truncate().normalize_or(Vec3::Y);
+                    let car_back_r = body_r.z_axis.truncate().normalize_or(Vec3::Z);
+                    let car_fwd_r = -car_back_r;
+
+                    // Exhaust vapor, cylinder-damage dark soot, and ALS/overrun backfire pop (`RBR!0x005dea10`).
+                    let mut exhaust_tips = [Vec3::ZERO; 4];
+                    let mut tip_count = 0usize;
+                    if let Some(cini) = self.scene.car_ini.as_ref() {
+                        for ep in cini.exhaust_points.iter().take(4) {
+                            let lp = Vec3::from(ep.pos) + Vec3::Y * self.scene.car_ground_offset_y;
+                            exhaust_tips[tip_count] = body_r.transform_point3(lp);
+                            tip_count += 1;
+                        }
+                    }
+                    if tip_count == 0 {
+                        exhaust_tips[0] =
+                            body_r.transform_point3(Vec3::new(0.45, 0.25, 2.05));
+                        tip_count = 1;
+                    }
+                    let rpm_norm = (st.engine_rpm / st.engine_rpm_limit.max(3000.0)).clamp(0.0, 1.0);
+                    let cyl_sum: f32 = st.damage.cylinder_damage.iter().copied().sum();
+                    let is_arctic = rig.sim.config.surface == StageSurface::Snow
+                        || rig.weather_preset.kind.is_snow();
+                    if !st.stalled && !st.hydrolocked && st.damage.is_engine_alive() {
+                        renderer.emit_car_exhaust(
+                            &exhaust_tips[..tip_count],
+                            car_pos_r,
+                            car_vel_r,
+                            car_ang_vel_r,
+                            car_back_r,
+                            rpm_norm,
+                            inputs.throttle,
+                            cyl_sum,
+                            st.als_backfire_intensity,
+                            is_arctic,
+                            drive_dt,
+                        );
+                    }
+
+                    // Radiator steam & 5%-roll engine bay fire at `[Point_engine]` (`RBR!0x005e2eef`/`0x004ef680`).
+                    let bonnet_local = self
+                        .scene
+                        .car_engine_point
+                        .unwrap_or(Vec3::new(0.0, 0.72, -1.45));
+                    let bonnet_world = body_r.transform_point3(bonnet_local);
+                    renderer.emit_engine_steam_and_fire(
+                        bonnet_world,
+                        car_right_r,
+                        car_fwd_r,
+                        car_up_r,
+                        car_vel_r,
+                        st.damage.radiator_damage,
+                        st.engine_coolant_temp_k,
+                        if st.water_depth_m > 0.08 {
+                            st.water_depth_m * 12.0
+                        } else {
+                            0.0
+                        },
+                        !st.damage.is_engine_alive(),
+                        drive_dt,
+                    );
+
+                    // Retail 8-knot crash debris LUT + rollover 5x multiplier (`RBR!0x005df5f0`).
+                    if st.last_impact_impulse_ns > 1_200.0 {
+                        let ground_y_r = rig
+                            .stage_collision
+                            .ground_below(
+                                st.cog_pos_phys.x,
+                                st.cog_pos_phys.y,
+                                st.cog_pos_phys.z + 2.0,
+                            )
+                            .map_or(car_pos_r.y, |g| g.position.z);
+                        renderer.emit_crash_debris(
+                            car_pos_r + car_up_r * 0.55,
+                            ground_y_r,
+                            car_vel_r,
+                            car_up_r,
+                            st.last_impact_impulse_ns,
+                        );
+                    }
+
+                    // Dynamic roof whip antennas (`HedgeHog3D!0x10019280`/`0x10019000`, exterior views only).
+                    let exterior_antennas = !live_cam_view.interior_shell;
+                    renderer.update_car_antennas(body_r, exterior_antennas, drive_dt);
+                }
                 renderer.update_precipitation(
                     drive_dt,
                     phys_to_render(rig.sim.state.linear_vel_phys),

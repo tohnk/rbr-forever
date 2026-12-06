@@ -500,6 +500,9 @@ pub struct Renderer {
     car_lights: VehicleLightState,
     car_light_damage: CarLightDamageState,
     headlight_damage: [f32; 2],
+    /// Live per-wheel brake disc surface temperatures `[LF, RF, LB, RB]` in Kelvin
+    /// (`>= 573.15 K` / 300 °C illuminates `e_brakedisc_*_lit` rotor overlays).
+    brake_disc_temps_k: [f32; 4],
     car_wear_mud: [f32; 4],
     car_window_cracks: [f32; 4],
     deformable_car_meshes: Vec<DeformableCarMesh>,
@@ -1340,6 +1343,7 @@ impl Renderer {
             scene.atmosphere.weather_kind.is_snow(),
             scene.atmosphere.precipitation_intensity,
         );
+        effects_renderer.set_antennas(&scene.car_antenna_chains);
         let sun_flare_renderer = SunFlareRenderer::new(
             &device,
             &queue,
@@ -1449,6 +1453,7 @@ impl Renderer {
             car_lights: VehicleLightState::default(),
             car_light_damage: CarLightDamageState::default(),
             headlight_damage: [0.0; 2],
+            brake_disc_temps_k: [293.15; 4],
             car_wear_mud: [0.056, 0.037, 0.013, 0.0],
             car_window_cracks: [0.0; 4],
             deformable_car_meshes: scene.deformable_car_meshes.clone(),
@@ -1616,6 +1621,7 @@ impl Renderer {
         self.car_lights = VehicleLightState::default();
         self.car_light_damage = CarLightDamageState::default();
         self.headlight_damage = [0.0; 2];
+        self.brake_disc_temps_k = [293.15; 4];
         self.car_wear_mud = [0.056, 0.037, 0.013, 0.0];
         self.car_window_cracks = [0.0; 4];
         self.deformable_car_meshes = scene.deformable_car_meshes.clone();
@@ -1651,6 +1657,7 @@ impl Renderer {
             scene.atmosphere.weather_kind.is_snow(),
             scene.atmosphere.precipitation_intensity,
         );
+        self.effects_renderer.set_antennas(&scene.car_antenna_chains);
         self.windscreen_renderer.reset_for_scene();
         self.live_world_renderer.clear_transient_scene_state();
         self.sun_flare_renderer.reset_for_scene(&self.queue);
@@ -1809,6 +1816,109 @@ impl Renderer {
     /// wheel-spray particles for the latest simulation step.
     pub fn update_effects(&mut self, wheels: &[WheelEffectInput; 4], dt: f32) {
         self.effects_renderer.update(wheels, dt);
+    }
+
+    /// Updates per-wheel brake rotor surface temperatures `[LF, RF, LB, RB]` in Kelvin,
+    /// toggling thermal `e_brakedisc_*_lit` overlays above `573.15 K` (`300 °C`).
+    pub fn set_brake_disc_temps(&mut self, temps_k: [f32; 4]) {
+        for (dst, &t) in self.brake_disc_temps_k.iter_mut().zip(temps_k.iter()) {
+            *dst = if t.is_finite() { t.clamp(200.0, 2000.0) } else { 293.15 };
+        }
+    }
+
+    /// Emits car exhaust smoke/soot and ALS backfire pop flames (`RBR!0x005dea10`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_car_exhaust(
+        &mut self,
+        tips_world: &[glam::Vec3],
+        car_pos_r: glam::Vec3,
+        car_vel_r: glam::Vec3,
+        car_ang_vel_r: glam::Vec3,
+        car_back_dir_r: glam::Vec3,
+        rpm_norm: f32,
+        throttle: f32,
+        cyl_damage_sum: f32,
+        backfire_pop: f32,
+        is_arctic: bool,
+        dt: f32,
+    ) {
+        self.effects_renderer.emit_car_exhaust(
+            tips_world,
+            car_pos_r,
+            car_vel_r,
+            car_ang_vel_r,
+            car_back_dir_r,
+            rpm_norm,
+            throttle,
+            cyl_damage_sum,
+            backfire_pop,
+            is_arctic,
+            dt,
+        );
+    }
+
+    /// Emits radiator boiling steam and 5%-roll catastrophic engine fire/smoke (`RBR!0x005e2eef`/`0x004ef680`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_engine_steam_and_fire(
+        &mut self,
+        bonnet_center_r: glam::Vec3,
+        car_right_r: glam::Vec3,
+        car_fwd_r: glam::Vec3,
+        car_up_r: glam::Vec3,
+        car_vel_r: glam::Vec3,
+        radiator_damage: f32,
+        coolant_temp_k: f32,
+        water_splash_boost: f32,
+        engine_killed: bool,
+        dt: f32,
+    ) {
+        self.effects_renderer.emit_engine_steam_and_fire(
+            bonnet_center_r,
+            car_right_r,
+            car_fwd_r,
+            car_up_r,
+            car_vel_r,
+            radiator_damage,
+            coolant_temp_k,
+            water_splash_boost,
+            engine_killed,
+            dt,
+        );
+    }
+
+    /// Forces engine bay fire active (deterministic test helper for `RBR!0x004ef680`).
+    pub fn trigger_engine_fire(&mut self) {
+        self.effects_renderer.trigger_engine_fire();
+    }
+
+    /// Emits retail 8-knot LUT crash debris shards + smoke (`RBR!0x005df5f0`/`0x005df570`).
+    pub fn emit_crash_debris(
+        &mut self,
+        impact_pos_r: glam::Vec3,
+        ground_y_r: f32,
+        car_vel_r: glam::Vec3,
+        car_up_r: glam::Vec3,
+        damage_impulse_ns: f32,
+    ) {
+        self.effects_renderer.emit_crash_debris(
+            impact_pos_r,
+            ground_y_r,
+            car_vel_r,
+            car_up_r,
+            damage_impulse_ns,
+        );
+    }
+
+    /// Steps dynamic roof whip antennas (`HedgeHog3D.dll!0x10019280`/`0x10019000`).
+    pub fn update_car_antennas(&mut self, car_world: glam::Mat4, exterior_visible: bool, dt: f32) {
+        self.effects_renderer
+            .update_antennas(car_world, exterior_visible, dt);
+    }
+
+    /// Returns current car-local tip positions of active dynamic roof whip antennas.
+    #[must_use]
+    pub fn antenna_tip_positions(&self) -> Vec<glam::Vec3> {
+        self.effects_renderer.antenna_tip_positions()
     }
 
     /// Hides static stage prop draw surfaces whose `source_prop_id` has been knocked loose into
@@ -4432,6 +4542,7 @@ impl Renderer {
                         car_light_damage,
                         headlight_damage,
                         night_dusk,
+                        self.brake_disc_temps_k,
                         d,
                     ) {
                         continue;
@@ -4560,6 +4671,7 @@ impl Renderer {
                         car_light_damage,
                         headlight_damage,
                         night_dusk,
+                        self.brake_disc_temps_k,
                         d,
                     ) {
                         continue;
@@ -5210,6 +5322,7 @@ impl Renderer {
                         car_light_damage,
                         headlight_damage,
                         night_dusk,
+                        self.brake_disc_temps_k,
                         d,
                     ) {
                         continue;
@@ -5549,6 +5662,7 @@ impl Renderer {
                     car_light_damage,
                     headlight_damage,
                     night_dusk,
+                    self.brake_disc_temps_k,
                     d,
                 ) {
                     continue;
@@ -5852,6 +5966,7 @@ impl Renderer {
                     car_light_damage,
                     headlight_damage,
                     night_dusk,
+                    self.brake_disc_temps_k,
                     d,
                 ) {
                     continue;
@@ -6277,6 +6392,7 @@ fn is_draw_light_switch_visible(
     car_light_damage: CarLightDamageState,
     headlight_damage: [f32; 2],
     night_dusk: f32,
+    brake_disc_temps_k: [f32; 4],
     d: &GpuDraw,
 ) -> bool {
     if d.hidden {
@@ -6308,6 +6424,14 @@ fn is_draw_light_switch_visible(
                 return car_lights.headlights
                     && night_dusk >= 0.35
                     && car_light_damage.extralight_intact;
+            }
+            CarLampRole::BrakeDiscLit(corner) => {
+                let t = brake_disc_temps_k.get(corner as usize).copied().unwrap_or(293.15);
+                return t >= 573.15;
+            }
+            CarLampRole::BrakeDiscCold(corner) => {
+                let t = brake_disc_temps_k.get(corner as usize).copied().unwrap_or(293.15);
+                return t < 573.15;
             }
         }
     }

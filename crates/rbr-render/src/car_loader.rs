@@ -686,7 +686,7 @@ pub fn load_car_into_scene_with_cache(
         let lamp_role = if opts.as_ghost {
             None
         } else {
-            classify_car_lamp_role(&mesh_low)
+            classify_car_lamp_role(&mesh_low, car_ini.as_deref())
         };
         let car_part = if opts.dynamic_car && !opts.as_ghost {
             mesh.classify_car_part()
@@ -1034,6 +1034,7 @@ pub fn load_car_into_scene_with_cache(
         let emissive_boost = match light_switch {
             Some((CarLightKind::Headlight, true)) if is_interior_mesh => 1.25,
             Some((_, true)) => 1.65,
+            _ if matches!(lamp_role, Some(CarLampRole::BrakeDiscLit(_))) => 2.25,
             _ if is_interior_mesh && is_cockpit_cluster_mesh(&mesh_low) => -0.82,
             _ => 0.0,
         };
@@ -1585,6 +1586,51 @@ pub fn load_car_into_scene_with_cache(
             resolve_shifted("D_hand R_handbrake").map(|m| m.w_axis.truncate());
         scene.car_crew_anchors = anchors;
 
+        // Engine bay anchor (`[Point_engine]`) for radiator steam / engine fire (`RBR!0x005dca90`).
+        scene.car_engine_point = parsed_car_ini
+            .as_ref()
+            .and_then(|ci| ci.engine_point)
+            .or_else(|| car_scene.find_point_helper_pos("Point_engine"))
+            .map(|p| local_shift.transform_point3(Vec3::from(p)))
+            .or_else(|| resolve_shifted("Point_engine").map(|m| m.w_axis.truncate()));
+
+        // Dynamic roof whip antenna 4-node chains (`HedgeHog3D.dll!0x10018b00`):
+        // prefer `<car>.ini` `[Point_antenna_01..16]` (62/108 cars), falling back to `.sgc`
+        // `(19, 47)` `Point_antenna_01..16` helper nodes (covers 81+ whip-equipped cars).
+        let mut antenna_chains: Vec<[Vec3; 4]> = parsed_car_ini
+            .as_ref()
+            .map(|ci| {
+                ci.antenna_chains
+                    .iter()
+                    .map(|chain| chain.map(|p| local_shift.transform_point3(Vec3::from(p))))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if antenna_chains.is_empty() {
+            for k in 0..4usize {
+                let mut pts = [Vec3::ZERO; 4];
+                let mut ok = true;
+                for (j, slot) in pts.iter_mut().enumerate() {
+                    let idx = 4 * k + j + 1;
+                    let name = format!("Point_antenna_{idx:02}");
+                    if let Some(p) = car_scene.find_point_helper_pos(&name) {
+                        *slot = local_shift.transform_point3(Vec3::from(p));
+                    } else if let Some(m) = resolve_shifted(&name) {
+                        *slot = m.w_axis.truncate();
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    antenna_chains.push(pts);
+                } else {
+                    break;
+                }
+            }
+        }
+        scene.car_antenna_chains = antenna_chains;
+
         // Attach authentic animated interior driver (`SGS/richard.sgs`) & co-driver (`SGS/robert.sgs`)
         // matching `RBR!0x00466710` (`scripts/richard.lua`, `scripts/robert.lua`), unless the car
         // already includes active embedded static crew meshes (e.g. `fiesta_rally2_23` `e_drivers`).
@@ -1677,10 +1723,31 @@ fn classify_brakedisc_slot(low: &str) -> Option<usize> {
     }
 }
 
-/// Classifies lamp glass covers (`lightglass_*`) and night lightpods (`extralight`, `RR-12`).
-fn classify_car_lamp_role(low: &str) -> Option<CarLampRole> {
+/// Classifies lamp glass covers (`lightglass_*`), night lightpods (`extralight`, `RR-12`), and
+/// hot/cold brake rotor meshes (`e_brakedisc_{lf,rf,lb,rb}[_lit]`).
+fn classify_car_lamp_role(low: &str, car_ini: Option<&IniDoc>) -> Option<CarLampRole> {
     if low.contains("extralight") {
         return Some(CarLampRole::ExtraLightPod);
+    }
+    if low.contains("brakedisc") {
+        if let Some(corner) = classify_brakedisc_slot(low) {
+            let corner_u8 = corner as u8;
+            if low.ends_with("_lit") {
+                return Some(CarLampRole::BrakeDiscLit(corner_u8));
+            }
+            // Only mark cold discs mutually exclusive when `<car>.ini` bound them to `SwitchBox=brake_*`
+            // (not `brakedisc_*`, which stays underneath the glowing overlay).
+            let sw_is_brake = car_ini
+                .and_then(|ini| ini.section(low))
+                .and_then(|sec| sec.get_unquoted("SwitchBox"))
+                .is_some_and(|sb| {
+                    let s = sb.trim().to_ascii_lowercase();
+                    s.starts_with("brake_") && !s.starts_with("brakedisc_")
+                });
+            if sw_is_brake {
+                return Some(CarLampRole::BrakeDiscCold(corner_u8));
+            }
+        }
     }
     if low.contains("lightglass") {
         if low.ends_with("_lf") || low.contains("_lf_") {
@@ -2184,7 +2251,16 @@ fn classify_car_mesh_scope(
                     .is_some();
                 let is_cold_brakedisc =
                     low.contains("brakedisc") && pred.eq_ignore_ascii_case("off");
-                if !is_night_extralight && !is_known_light && !is_cold_brakedisc {
+                let is_hot_brakedisc = !as_ghost
+                    && !preview_only
+                    && low.contains("brakedisc")
+                    && low.ends_with("_lit")
+                    && pred.eq_ignore_ascii_case("on");
+                if !is_night_extralight
+                    && !is_known_light
+                    && !is_cold_brakedisc
+                    && !is_hot_brakedisc
+                {
                     if is_toggleable_int_cockpit_part {
                         default_hidden_in_cockpit = true;
                     } else {
@@ -2195,12 +2271,18 @@ fn classify_car_mesh_scope(
         }
     }
 
-    // Keep `_lit` light meshes for live SwitchBox lighting (skip on ghost & hot brakedisc overlays).
+    // Keep `_lit` light meshes for live SwitchBox lighting AND hot thermal brake discs (`!as_ghost && !preview_only`).
     if low.ends_with("_lit") {
-        if as_ghost || low.contains("brakedisc") {
+        if as_ghost {
             return None;
         }
-        resolve_mesh_light_switch(&low, parsed_car_ini)?;
+        if low.contains("brakedisc") {
+            if preview_only {
+                return None;
+            }
+        } else {
+            resolve_mesh_light_switch(&low, parsed_car_ini)?;
+        }
     }
 
     if is_int {
@@ -3447,17 +3529,18 @@ mod tests {
             let mut opts = CarLoadOptions::new(yaris);
             opts.dynamic_car = true;
             load_car_into_scene(&root, &opts, &mut scene).expect("load YARIS_WRC18");
-            let loaded_brakedisc_indices: usize = scene
+            let loaded_cold_brakedisc_indices: usize = scene
                 .draws
                 .iter()
                 .filter(|d| {
                     d.transform_slot >= BRAKEDISC_SLOT_BASE
                         && d.transform_slot < BRAKEDISC_SLOT_BASE + 4
+                        && !matches!(d.lamp_role, Some(CarLampRole::BrakeDiscLit(_)))
                 })
                 .map(|d| d.index_count as usize)
                 .sum();
             assert_eq!(
-                loaded_brakedisc_indices, 0,
+                loaded_cold_brakedisc_indices, 0,
                 "YARIS_WRC18 cold brakediscs have only FaceBlock0_Shader=Invisible and must emit 0 indices"
             );
         }
@@ -3495,18 +3578,19 @@ mod tests {
             let mut opts = CarLoadOptions::new(evo);
             opts.dynamic_car = true;
             load_car_into_scene(&root, &opts, &mut scene).expect("load LANCER_EVO_X");
-            let loaded_brakedisc_indices: usize = scene
+            let loaded_cold_brakedisc_indices: usize = scene
                 .draws
                 .iter()
                 .filter(|d| {
                     d.transform_slot >= BRAKEDISC_SLOT_BASE
                         && d.transform_slot < BRAKEDISC_SLOT_BASE + 4
+                        && !matches!(d.lamp_role, Some(CarLampRole::BrakeDiscLit(_)))
                 })
                 .map(|d| d.index_count as usize)
                 .sum();
             assert_eq!(
-                loaded_brakedisc_indices, expected_non_inv,
-                "LANCER_EVO_X brakediscs must keep visible FaceBlock0 ({expected_non_inv}) and skip Invisible FaceBlock1 ({skipped_inv})"
+                loaded_cold_brakedisc_indices, expected_non_inv,
+                "LANCER_EVO_X cold brakediscs must keep visible FaceBlock0 ({expected_non_inv}) and skip Invisible FaceBlock1 ({skipped_inv})"
             );
         }
     }

@@ -5343,3 +5343,135 @@ fn btb_rx_scattering_specular_without_color_halving_and_car_cook_torrance_b_gpu(
         "R-4: higher CookTorranceB must boost car specular highlight (lo={ctb_lo:?}, hi={ctb_hi:?})"
     );
 }
+
+#[test]
+fn car_fx_hot_brakediscs_particles_and_whip_antennas_headless_parity() {
+    use glam::{Mat4, Vec3};
+    use rbr_render::{Camera, CarLampRole, CarLoadOptions, Renderer, SceneData, TyreKind, load_car_into_scene};
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+
+    // 1. Real mod car (`Cars/C3_r5/C3_r5.sgc` or fallback synthetic): hot `_lit` brake discs + SGC whip antennas.
+    let mut scene = SceneData::new();
+    scene.game_root = root.is_dir().then(|| root.clone());
+    let mod_car = "Cars/C3_r5/C3_r5.sgc";
+    let has_mod_car = root.join(mod_car).is_file();
+    if has_mod_car {
+        let mut opts = CarLoadOptions::new(mod_car);
+        opts.tyre = TyreKind::Gravel;
+        opts.dynamic_car = true;
+        load_car_into_scene(&root, &opts, &mut scene)
+            .expect("load C3_r5 with hot brakediscs and SGC whip antennas");
+        assert!(
+            scene
+                .draws
+                .iter()
+                .any(|d| matches!(d.lamp_role, Some(CarLampRole::BrakeDiscLit(_)))),
+            "C3_r5 must load thermal BrakeDiscLit meshes when !as_ghost && !preview_only"
+        );
+        assert!(
+            !scene.car_antenna_chains.is_empty(),
+            "C3_r5 must extract SGC Point_antenna_01..04 whip chains"
+        );
+    } else {
+        scene.car_antenna_chains.push([
+            Vec3::new(0.0, 1.40, -0.10),
+            Vec3::new(0.0, 1.60, -0.15),
+            Vec3::new(0.0, 1.80, -0.20),
+            Vec3::new(0.0, 2.00, -0.25),
+        ]);
+    }
+
+    let mut renderer = Renderer::new_headless(&scene).expect("init car fx renderer");
+    let cam = Camera::look_at(Vec3::new(2.2, 0.9, 1.8), Vec3::new(0.0, 0.6, 0.0), 50.0);
+
+    // 2. Cold vs hot brake rotors visibly change rendered output when `_lit` meshes exist.
+    renderer.set_brake_disc_temps([310.0; 4]);
+    let cold_img = renderer.render_to_rgba8(256, 144, &cam).expect("render cold");
+    renderer.set_brake_disc_temps([900.0; 4]);
+    let hot_img = renderer.render_to_rgba8(256, 144, &cam).expect("render hot");
+    if has_mod_car {
+        let diff_px = cold_img
+            .chunks_exact(4)
+            .zip(hot_img.chunks_exact(4))
+            .filter(|(a, b)| {
+                a[0].abs_diff(b[0]) > 4 || a[1].abs_diff(b[1]) > 4 || a[2].abs_diff(b[2]) > 4
+            })
+            .count();
+        assert!(
+            diff_px > 10,
+            "hot brake discs (>= 573.15 K) must visibly change rotor pixels (diff_px={diff_px})"
+        );
+    }
+
+    // 3. Car-mounted particle emitters: exhaust smoke + ALS pop + radiator steam + engine fire + crash debris LUT.
+    renderer.emit_car_exhaust(
+        &[Vec3::new(0.4, 0.3, 2.0)],
+        Vec3::ZERO,
+        Vec3::new(0.0, 0.0, -15.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        0.85,
+        0.9,
+        1.2,
+        0.95,
+        false,
+        0.05,
+    );
+    let (_, p_after_exhaust) = renderer.effect_counts();
+    assert!(
+        p_after_exhaust >= 2,
+        "exhaust + ALS pop (>0.8) + cyl soot must emit particles (got {p_after_exhaust})"
+    );
+
+    renderer.trigger_engine_fire();
+    for _ in 0..8 {
+        renderer.emit_engine_steam_and_fire(
+            Vec3::new(0.0, 0.8, -1.4),
+            Vec3::X,
+            Vec3::NEG_Z,
+            Vec3::Y,
+            Vec3::ZERO,
+            0.8,
+            405.0,
+            0.0,
+            true,
+            0.05,
+        );
+    }
+    let (_, p_after_fire) = renderer.effect_counts();
+    assert!(
+        p_after_fire > p_after_exhaust + 4,
+        "radiator steam + engine fire must emit bonnet particles (before={p_after_exhaust}, after={p_after_fire})"
+    );
+
+    // Crash debris LUT with >45° rollover 5x multiplier (`RBR!0x005df5f0`).
+    renderer.emit_crash_debris(
+        Vec3::new(0.0, 0.6, 0.0),
+        0.0,
+        Vec3::new(0.0, 0.0, -12.0),
+        Vec3::new(0.95, 0.31, 0.0).normalize(), // ~72 deg rollover
+        6_000.0,
+    );
+    let (_, p_after_debris) = renderer.effect_counts();
+    assert!(
+        p_after_debris > p_after_fire + 10,
+        "rollover crash debris LUT must spawn debris shards + smoke (before={p_after_fire}, after={p_after_debris})"
+    );
+
+    // 4. Dynamic roof whip antennas: lateral acceleration deflects tip; >= 1.0 teleport guard resists jump!
+    let tip0 = renderer.antenna_tip_positions()[0];
+    renderer.update_car_antennas(Mat4::from_translation(Vec3::ZERO), true, 1.0 / 60.0);
+    renderer.update_car_antennas(Mat4::from_translation(Vec3::new(0.08, 0.0, 0.0)), true, 1.0 / 60.0);
+    renderer.update_car_antennas(Mat4::from_translation(Vec3::new(0.24, 0.0, 0.0)), true, 1.0 / 60.0);
+    let tip_deflected = renderer.antenna_tip_positions()[0];
+    assert!(
+        (tip_deflected.x - tip0.x).abs() > 1e-4,
+        "lateral car acceleration must deflect whip antenna tip (tip0={tip0:?}, deflected={tip_deflected:?})"
+    );
+    // Render full frame with hot rotors + exhaust/fire/debris + dynamic whip antennas.
+    let fx_img = renderer
+        .render_to_rgba8(256, 144, &cam)
+        .expect("render full car FX + whip antenna frame");
+    assert_eq!(fx_img.len(), 256 * 144 * 4);
+}

@@ -25,10 +25,12 @@ struct FrameUniform {
 @group(0) @binding(0)
 var<uniform> frame: FrameUniform;
 
-// Authentic `Textures/particles.dat` + `Textures/splashalpha.tga` sprite array (`128x128 x 8`, `RBR!0x00465760`):
+// Authentic `Textures/particles.dat` + `Textures/splashalpha.tga` sprite array (`128x128 x 14`, `RBR!0x00465760`):
 // 0=dust (`br1_smoke_a`), 1=smoke (`mb_tiresmoke_a`), 2=snow_plume (`ar_smoke_a`),
 // 3=water_splash (`g_rainsplash`), 4=snowflake (`g_snow01`), 5=skidmarks (`skidmarks.dds` 8-strip),
-// 6=splashcolor (`splashcolor.dds`), 7=splashalpha (`Textures/splashalpha.tga` L8->alpha)
+// 6=splashcolor (`splashcolor.dds`), 7=splashalpha (`Textures/splashalpha.tga` L8->alpha),
+// 8=exhaust/steam (`g_fog.dds`), 9=backfire pop (`g_pop.dds`), 10=engine fire (`g_fire_64.dds`),
+// 11=debris_a (`g_debris_a.dds`), 12=debris_b (`g_debris_b.dds`), 13=debris_c (`g_debris_c.dds`)
 @group(1) @binding(0)
 var particle_tex: texture_2d_array<f32>;
 @group(1) @binding(1)
@@ -38,7 +40,9 @@ struct EffectVsIn {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
-    // x: mode (0=skidmark, 1=dust, 2=tyre_smoke, 3=snow_plume, 4=water_splash, 5=clod, 6=rain_streak, 7=snowflake, 8=water_splash_sheet)
+    // x: mode (0=skidmark, 1=dust, 2=tyre_smoke, 3=snow_plume, 4=water_splash, 5=clod, 6=rain_streak, 7=snowflake,
+    //          8=water_splash_sheet, 9=g_fog exhaust/steam/soot, 10=g_pop backfire flame, 11=g_fire_64 engine fire,
+    //          12..14=g_debris_{a,b,c}, 15=unlit whip antenna quad)
     // y: strip index (0..7) for skidmarks, random seed (0..1) for particles, or scroll time (s) for splash sheets
     @location(3) params: vec2<f32>,
 };
@@ -120,11 +124,28 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
             vec2<f32>(0.01),
             vec2<f32>(0.99),
         );
-    } else {
+    } else if (mode < 8.5) {
         // Retail 3D curved water-crossing splash curtain (`RBR!0x005f0de0`):
         // Stage 0 = `splashcolor.dds` (layer 6) scrolling vertically; Stage 1 = `splashalpha.tga` (layer 7).
         layer = 6;
         sample_uv = vec2<f32>(fract(in.uv.x), fract(in.uv.y + in.params.y * 1.4));
+    } else if (mode < 14.5) {
+        // Car-mounted emitters: 9=g_fog (layer 8), 10=g_pop (layer 9), 11=g_fire_64 (layer 10),
+        // 12..14=g_debris_{a,b,c} (layers 11..13), with per-particle spin variation.
+        layer = i32(clamp(floor(mode - 0.5), 8.0, 13.0));
+        let ang = in.params.y * 6.2831853;
+        let c = cos(ang);
+        let s = sin(ang);
+        let d = in.uv - vec2<f32>(0.5);
+        sample_uv = clamp(
+            vec2<f32>(d.x * c - d.y * s, d.x * s + d.y * c) + vec2<f32>(0.5),
+            vec2<f32>(0.01),
+            vec2<f32>(0.99),
+        );
+    } else {
+        // Unlit dynamic roof whip antenna quad (`HedgeHog3D!0x10019000`, `#323232`).
+        layer = 8;
+        sample_uv = vec2<f32>(0.5);
     }
 
     // `particle_tex` has 1 mip level (`mip_level_count = 1`), so `textureSampleLevel(..., 0.0)`
@@ -198,7 +219,7 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
         alpha *= max(texel.a, radial * 0.75) * radial;
         let flake_base = mix(pow(frame.fog_color.rgb, vec3<f32>(2.2)), vec3<f32>(0.98, 0.99, 1.0), 0.72);
         rgb = flake_base * max(day_scale, 0.16) + beam_rgb * 1.15;
-    } else {
+    } else if (mode < 8.5) {
         // Retail twin-curtain 3D water-crossing splash sheet (`RBR!0x005f0de0`, `0x005f05e0`):
         // `SplashColor.dds` (layer 6) modulated by ambient/sun + headlights, masked by `SplashAlpha.tga` (layer 7).
         // `decode_tga_rgba8` already flipped bottom-up TGA to top-down (`v=0` wispy outer tip, `v~0.7` solid base).
@@ -212,6 +233,33 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
             + pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * 0.62) * day_scale
             + beam_rgb * 1.10;
         rgb = rgb * texel.rgb * light_tint + beam_rgb * 0.25;
+    } else if (mode < 9.5) {
+        // Soft `g_fog.dds` puff (exhaust smoke, dark soot, radiator steam, debris dust).
+        let edge_x = smoothstep(0.0, 0.08, sample_uv.x) * smoothstep(1.0, 0.92, sample_uv.x);
+        let edge_y = smoothstep(0.0, 0.08, sample_uv.y) * smoothstep(1.0, 0.92, sample_uv.y);
+        alpha *= clamp(texel.a * 1.25, 0.0, 1.0) * edge_x * edge_y;
+        let light_tint = (pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * 0.48
+            + pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * 0.62) * day_scale
+            + beam_rgb * 0.95;
+        rgb = mix(rgb, rgb * texel.rgb * 1.35, 0.5) * light_tint;
+    } else if (mode < 11.5) {
+        // Self-emissive unlit flame (`g_pop.dds` ALS backfire & `g_fire_64.dds` engine bay fire).
+        let edge_x = smoothstep(0.0, 0.06, sample_uv.x) * smoothstep(1.0, 0.94, sample_uv.x);
+        let edge_y = smoothstep(0.0, 0.06, sample_uv.y) * smoothstep(1.0, 0.94, sample_uv.y);
+        alpha *= clamp(texel.a * 1.35, 0.0, 1.0) * edge_x * edge_y;
+        rgb = clamp(rgb * texel.rgb * 2.4, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (mode < 14.5) {
+        // Spinning solid crash debris shards (`g_debris_{a,b,c}.dds`, `RBR!0x005df5f0`).
+        alpha *= step(0.18, texel.a);
+        let light_tint = (pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * 0.55
+            + pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * 0.68) * day_scale
+            + beam_rgb;
+        rgb = rgb * texel.rgb * light_tint;
+    } else {
+        // Unlit dynamic roof whip antenna quad (`HedgeHog3D!0x10019000`, `#323232` with smooth edge AA).
+        let across = abs(in.uv.x * 2.0 - 1.0);
+        alpha *= smoothstep(1.0, 0.35, across);
+        rgb *= max(day_scale, 0.25);
     }
 
     if (alpha < 0.01) {

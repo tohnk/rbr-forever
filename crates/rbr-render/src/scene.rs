@@ -92,6 +92,12 @@ pub enum CarLampRole {
     LightGlassRearRight,
     /// Night-stage auxiliary lightpod mesh (`extralight`, shown when dusk/night & headlights on).
     ExtraLightPod,
+    /// Thermal glowing brake rotor mesh (`e_brakedisc_{lf,rf,lb,rb}_lit`, `91/108` mod cars).
+    /// Corner index `0=LF, 1=RF, 2=LB, 3=RB`; shown when `brake_surf_temp_k[corner] >= 573.15 K`.
+    BrakeDiscLit(u8),
+    /// Cold brake rotor mesh on cars whose INI bound it mutually exclusively to `SwitchBox=brake_*`;
+    /// hidden while `BrakeDiscLit(corner)` is glowing hot so the two rotors never z-fight.
+    BrakeDiscCold(u8),
 }
 
 /// Live vehicle lighting state driving `SwitchBox` mesh visibility and emissive light flares
@@ -1666,6 +1672,12 @@ pub struct SceneData {
     pub car_wheel_pivots: [Vec3; 4],
     /// Brake disc / upright pivot centers `[LF, RF, LB, RB]` in car-local `.sgc` Y-up space (`RR-2`).
     pub car_brakedisc_pivots: [Vec3; 4],
+    /// Engine bay anchor point (`[Point_engine]`, shifted into car-local `.sgc` Y-up space)
+    /// used for radiator steam and engine fire emitters (`RBR!0x005dca90`, `0x005e2eef`).
+    pub car_engine_point: Option<Vec3>,
+    /// Dynamic 4-node roof whip antenna rest chains in car-local `.sgc` Y-up space
+    /// (`HedgeHog3D.dll!0x10018b00`, loaded from `<car>.ini` `[Point_antenna_01..16]` or `.sgc` nodes).
+    pub car_antenna_chains: Vec<[Vec3; 4]>,
     /// True when dynamic car wheel vertices were re-centered around local `(0, 0, 0)` (`RR-2`).
     pub car_wheels_centered: bool,
     /// True when dynamic ghost wheel vertices were re-centered around local `(0, 0, 0)` (`RR-2`).
@@ -1737,6 +1749,8 @@ impl SceneData {
             car_light_flares: Vec::new(),
             car_wheel_pivots: [Vec3::ZERO; 4],
             car_brakedisc_pivots: [Vec3::ZERO; 4],
+            car_engine_point: None,
+            car_antenna_chains: Vec::new(),
             car_wheels_centered: false,
             ghost_wheels_centered: false,
             car_steering_node_matrix: None,

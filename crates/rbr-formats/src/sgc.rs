@@ -42,6 +42,8 @@ pub enum SgcChunkKind {
     CollisionMesh,
     /// `(17, 0)`: shadow volume (`RF-13`).
     ShadowVolume,
+    /// `(19, 47)`: named `Point_*` helper node (`Point_antenna_01..16`, `Point_engine`, `Point_gearbox`, etc.).
+    PointHelper,
     /// `(18, 0)` / `(20, 0)` / `(240, 15)`: header/skeleton/palette blocks.
     Aux(u32, u32),
     /// Unclassified `(type, id)`.
@@ -60,6 +62,7 @@ impl SgcChunkKind {
             (14, 0) => Self::SceneMeta,
             (16, 0) => Self::CollisionMesh,
             (17, 0) => Self::ShadowVolume,
+            (19, 47) => Self::PointHelper,
             (18 | 20 | 240, id) => Self::Aux(chunk_type, id),
             _ => Self::Unknown(chunk_type, chunk_id),
         }
@@ -555,6 +558,8 @@ pub struct SgcScene {
     pub materials: Vec<SgcMaterial>,
     pub meshes: Vec<SgcMesh>,
     pub transform_nodes: Vec<SgcTransformNode>,
+    /// Named `(19, 47)` helper nodes decoded from `Aux(18, 0)` (`Point_antenna_*`, `Point_engine`, etc.).
+    pub point_helpers: Vec<SgcTransformNode>,
 }
 
 impl SgcScene {
@@ -572,6 +577,7 @@ impl SgcScene {
         let mut materials = Vec::new();
         let mut meshes = Vec::new();
         let mut transform_nodes = Vec::new();
+        let mut point_helpers = Vec::new();
 
         while !r.is_eof() {
             let hdr_size = r.read_u32()? as usize;
@@ -604,6 +610,14 @@ impl SgcScene {
                         transform_nodes.push(node);
                     }
                 }
+                SgcChunkKind::PointHelper => {
+                    if let Ok(node) = parse_point_helper_node_full(kind, payload) {
+                        point_helpers.push(node);
+                    }
+                }
+                SgcChunkKind::Aux(18, 0) => {
+                    parse_aux18_point_helpers(payload, &mut point_helpers);
+                }
                 _ => {}
             }
         }
@@ -612,6 +626,7 @@ impl SgcScene {
             materials,
             meshes,
             transform_nodes,
+            point_helpers,
         })
     }
 
@@ -730,6 +745,16 @@ impl SgcScene {
         }
         Some(acc)
     }
+
+    /// Returns the car-root `[x, y, z]` position of a named `(19, 47)` `Point_*` helper node
+    /// (case-insensitive, e.g. `"Point_antenna_01"`, `"Point_engine"`).
+    #[must_use]
+    pub fn find_point_helper_pos(&self, target_name: &str) -> Option<[f32; 3]> {
+        self.point_helpers
+            .iter()
+            .find(|n| n.name.eq_ignore_ascii_case(target_name))
+            .map(|n| n.prs.position)
+    }
 }
 
 const MAT4_IDENTITY: [[f32; 4]; 4] = [
@@ -846,6 +871,83 @@ pub(crate) fn read_prs(r: &mut Reader<'_>) -> Result<SgcPrs> {
         scale,
         scale_angle,
         scale_axis,
+    })
+}
+
+fn parse_aux18_point_helpers(payload: &[u8], out: &mut Vec<SgcTransformNode>) {
+    let mut r = Reader::new(payload);
+    let Ok(count) = r.read_u32() else {
+        return;
+    };
+    let count = (count as usize).min(4096);
+    for _ in 0..count {
+        let Ok(hdr_size) = r.read_u32() else {
+            break;
+        };
+        let hdr_size = hdr_size as usize;
+        if hdr_size < 8 || hdr_size > r.remaining() {
+            break;
+        }
+        let Ok(hdr_bytes) = r.read_bytes(hdr_size) else {
+            break;
+        };
+        let mut hr = Reader::new(hdr_bytes);
+        let Ok(ct) = hr.read_u32() else {
+            break;
+        };
+        let Ok(cid) = hr.read_u32() else {
+            break;
+        };
+        let Ok(psz) = r.read_u32() else {
+            break;
+        };
+        let Ok(sub_payload) = r.read_bytes(psz as usize) else {
+            break;
+        };
+        if ct == 19
+            && cid == 47
+            && let Ok(node) =
+                parse_point_helper_node_full(SgcChunkKind::PointHelper, sub_payload)
+        {
+            out.push(node);
+        }
+    }
+}
+
+pub(crate) fn parse_point_helper_node_full(
+    kind: SgcChunkKind,
+    payload: &[u8],
+) -> Result<SgcTransformNode> {
+    let mut r = Reader::new(payload);
+    let name = r.read_cstr()?;
+    let node_id = r.read_u32()?;
+    let parent_id = r.read_u32()?;
+    let mut node_matrix_rows = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    if r.remaining() >= 48 {
+        for row in &mut node_matrix_rows {
+            for cell in row.iter_mut() {
+                *cell = r.read_f32()?;
+            }
+        }
+    }
+    Ok(SgcTransformNode {
+        kind,
+        name,
+        node_id,
+        parent_id,
+        prs: SgcPrs {
+            position: [
+                node_matrix_rows[0][3],
+                node_matrix_rows[1][3],
+                node_matrix_rows[2][3],
+            ],
+            ..SgcPrs::default()
+        },
+        node_matrix_rows,
     })
 }
 
