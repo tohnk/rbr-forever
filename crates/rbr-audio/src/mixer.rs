@@ -1839,15 +1839,14 @@ impl MixerState {
         // `minDist = 1.0 m`, `maxDist = 10.0 m`) when active car has no FMOD `event:/ignition`.
         let legacy_ignition_on =
             !p.vehicle_paused && p.starter_active && !self.engine.has_fmod_ignition();
-        if legacy_ignition_on && !self.ignition_active {
-            if let Some(v) = &mut self.ignition_starter {
-                v.reset();
-            }
+        if legacy_ignition_on
+            && !self.ignition_active
+            && let Some(v) = &mut self.ignition_starter
+        {
+            v.reset();
         }
         self.ignition_active = legacy_ignition_on;
-        let ignition_atten = if p.interior_view {
-            1.0
-        } else if dist_m <= 1.0 {
+        let ignition_atten = if p.interior_view || dist_m <= 1.0 {
             1.0
         } else if dist_m >= 10.0 {
             0.0

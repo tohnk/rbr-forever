@@ -996,11 +996,11 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
     for group in 0..4usize {
         let mut nodes = [[0.0f32; 3]; 4];
         let mut complete = true;
-        for j in 0..4usize {
+        for (j, slot) in nodes.iter_mut().enumerate() {
             let idx = group * 4 + j + 1;
             let name = format!("Point_antenna_{idx:02}");
             if let Some(pos) = doc.section(&name).and_then(|sec| sec.get_vec3("Pos")) {
-                nodes[j] = pos;
+                *slot = pos;
             } else {
                 complete = false;
                 break;

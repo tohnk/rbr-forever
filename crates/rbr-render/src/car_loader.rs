@@ -1729,24 +1729,24 @@ fn classify_car_lamp_role(low: &str, car_ini: Option<&IniDoc>) -> Option<CarLamp
     if low.contains("extralight") {
         return Some(CarLampRole::ExtraLightPod);
     }
-    if low.contains("brakedisc") {
-        if let Some(corner) = classify_brakedisc_slot(low) {
-            let corner_u8 = corner as u8;
-            if low.ends_with("_lit") {
-                return Some(CarLampRole::BrakeDiscLit(corner_u8));
-            }
-            // Only mark cold discs mutually exclusive when `<car>.ini` bound them to `SwitchBox=brake_*`
-            // (not `brakedisc_*`, which stays underneath the glowing overlay).
-            let sw_is_brake = car_ini
-                .and_then(|ini| ini.section(low))
-                .and_then(|sec| sec.get_unquoted("SwitchBox"))
-                .is_some_and(|sb| {
-                    let s = sb.trim().to_ascii_lowercase();
-                    s.starts_with("brake_") && !s.starts_with("brakedisc_")
-                });
-            if sw_is_brake {
-                return Some(CarLampRole::BrakeDiscCold(corner_u8));
-            }
+    if low.contains("brakedisc")
+        && let Some(corner) = classify_brakedisc_slot(low)
+    {
+        let corner_u8 = corner as u8;
+        if low.ends_with("_lit") {
+            return Some(CarLampRole::BrakeDiscLit(corner_u8));
+        }
+        // Only mark cold discs mutually exclusive when `<car>.ini` bound them to `SwitchBox=brake_*`
+        // (not `brakedisc_*`, which stays underneath the glowing overlay).
+        let sw_is_brake = car_ini
+            .and_then(|ini| ini.section(low))
+            .and_then(|sec| sec.get_unquoted("SwitchBox"))
+            .is_some_and(|sb| {
+                let s = sb.trim().to_ascii_lowercase();
+                s.starts_with("brake_") && !s.starts_with("brakedisc_")
+            });
+        if sw_is_brake {
+            return Some(CarLampRole::BrakeDiscCold(corner_u8));
         }
     }
     if low.contains("lightglass") {

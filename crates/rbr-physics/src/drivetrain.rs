@@ -234,9 +234,7 @@ impl VehicleDamageState {
     #[must_use]
     pub const fn panel_state(&self, panel: SgcDetachablePanelKind) -> u8 {
         let idx = panel.index();
-        if self.panel_detached[idx] {
-            2
-        } else if self.panel_state[idx] >= 2 {
+        if self.panel_detached[idx] || self.panel_state[idx] >= 2 {
             2
         } else {
             self.panel_state[idx]

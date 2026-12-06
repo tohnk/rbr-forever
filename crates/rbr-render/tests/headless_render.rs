@@ -5392,8 +5392,10 @@ fn car_fx_hot_brakediscs_particles_and_whip_antennas_headless_parity() {
     let hot_img = renderer.render_to_rgba8(256, 144, &cam).expect("render hot");
     if has_mod_car {
         let diff_px = cold_img
-            .chunks_exact(4)
-            .zip(hot_img.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(hot_img.as_chunks::<4>().0.iter())
             .filter(|(a, b)| {
                 a[0].abs_diff(b[0]) > 4 || a[1].abs_diff(b[1]) > 4 || a[2].abs_diff(b[2]) > 4
             })
