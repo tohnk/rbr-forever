@@ -188,8 +188,9 @@ pub struct ServiceRepairItem {
     pub damage_01: f32,
     pub repair_time_s: f32,
     pub selected: bool,
-    /// Descendant part names inside this node's `repair.ini` subtree covered when ordered (`RBR!0x005b0a50`).
-    pub covered_descendants: Vec<String>,
+    /// Descendant `(physics_id, name)` entries inside this node's `repair.ini` subtree covered when
+    /// ordered (`RBR!0x005b0a50`, `D3-10` — preserves child `physics_id` for typo-resilient repair).
+    pub covered_descendants: Vec<(i32, String)>,
 }
 
 /// Active timed Service Park session between rally legs (`RBR!0x005b0dc0`, `NGP!0x100f3f44`, `0x0058d790`).
@@ -339,7 +340,7 @@ impl ServiceParkSession {
                     let mut stack: Vec<&rbr_formats::season::RepairPartNode> =
                         part.children.iter().collect();
                     while let Some(child) = stack.pop() {
-                        covered_descendants.push(child.name.clone());
+                        covered_descendants.push((child.physics_id, child.name.clone()));
                         if let Some(child_ch) = VehicleDamageState::repair_channel_for_node(
                             child.physics_id,
                             &child.name,
@@ -574,9 +575,9 @@ impl ServiceParkSession {
             }
             damage.repair_node(item.physics_id, &item.part_name);
             Self::maybe_reset_corner_brake_wear(item.physics_id, &item.part_name, brake_wear);
-            for desc in &item.covered_descendants {
-                damage.repair_part(desc);
-                Self::maybe_reset_corner_brake_wear(-1, desc, brake_wear);
+            for (desc_pid, desc_name) in &item.covered_descendants {
+                damage.repair_node(*desc_pid, desc_name);
+                Self::maybe_reset_corner_brake_wear(*desc_pid, desc_name, brake_wear);
             }
         }
         self.overtime_penalty_s()
@@ -2588,5 +2589,68 @@ mod tests {
         assert_eq!(t_wear[0], [0.40; 8], "unselected tyre_LF (106) must preserve LF tyre sectors");
         assert_eq!(b_wear[1], 0.0, "selected brakepadRF (129) must clear RF brake wear");
         assert!((b_wear[0] - 0.50).abs() < 1e-6, "unselected brakepadLF (109) must preserve LF brake wear");
+
+        // D3-10: Typo-named nested descendants carrying a valid `physics_id` must still repair
+        // via `physics_id` when their damaged parent node is repaired.
+        let nested_src = br#"
+        1
+        {
+            23
+            10
+            EngineBlock
+            60.0
+            0.0
+            0.0
+            60.0
+            0.0
+            0.0
+            {
+                129
+                8
+                typo_rf_brkpadd
+                10.0
+                0.0
+                0.0
+                10.0
+                0.0
+                0.0
+            }
+            {
+                130
+                6
+                typo_rf_topmnt
+                10.0
+                0.0
+                0.0
+                10.0
+                0.0
+                0.0
+            }
+        }
+        "#;
+        let nested_tree = rbr_formats::season::RepairPartTree::parse_bytes(nested_src).unwrap();
+        let mut dmg2 = VehicleDamageState {
+            engine_health: 0.5,
+            ..VehicleDamageState::default()
+        };
+        dmg2.top_mount_damage[1] = 0.8;
+        let mut wear2 = StageWearState::default();
+        wear2.brake_wear[1] = 0.75;
+        let sp2 = ServiceParkSession::from_damage_and_wear(
+            "NestedTypo".into(),
+            0,
+            Some(&nested_tree),
+            &dmg2,
+            &wear2,
+            30,
+            2,
+            3,
+        );
+        assert_eq!(sp2.items.len(), 1);
+        let mut tw2 = wear2.tyre_sector_wear;
+        let mut bw2 = wear2.brake_wear;
+        let _ = sp2.apply_repairs_with_wear(&mut dmg2, &mut tw2, &mut bw2);
+        assert_eq!(dmg2.top_mount_damage[1], 0.0, "D3-10: child pid 130 must repair RF top mount despite typo");
+        assert_eq!(bw2[1], 0.0, "D3-10: child pid 129 must clear RF brake wear despite typo");
     }
 }

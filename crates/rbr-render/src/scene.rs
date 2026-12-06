@@ -228,6 +228,24 @@ pub struct CarCrewAnchors {
     pub interior_mirror_pos: Option<Vec3>,
 }
 
+/// Driver-local (meters) `.sgc` cabin anchors extracted for `driver_ik` (`D4-12`):
+/// drives car-specific gearshift/handbrake reach targets (including RHD left-arm reach on
+/// `MAZDA_323_BFMR`) and rim-locked steering-wheel hand tracking.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DriverRigAnchors {
+    /// True on RHD cars (`D_driver_use.x < -0.05`, e.g. `MAZDA_323_BFMR`): shifts & pulls
+    /// handbrake with the LEFT arm while keeping the RIGHT hand locked to the steering wheel.
+    pub is_rhd: bool,
+    /// Car-authored `D_hand R_gear` / `Point_gearbox` target in driver-local meters.
+    pub gear_pos_local_m: Option<Vec3>,
+    /// Car-authored `D_hand R_handbrake` target in driver-local meters.
+    pub handbrake_pos_local_m: Option<Vec3>,
+    /// Car-authored steering wheel hub center in driver-local meters.
+    pub wheel_center_local_m: Option<Vec3>,
+    /// Unit steering wheel rotation axis (`+Z` of steering node) in driver-local space.
+    pub wheel_axis_local: Option<Vec3>,
+}
+
 /// Runtime animation state & proximity behavior for an `.sgs` skinned character instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharacterBehaviorKind {
@@ -304,6 +322,8 @@ pub struct AnimatedCharacterInstance {
     pub birdstrike_armed: bool,
     /// Elapsed playback time (s) for active `CarFlipSpectator` (`0..3.5 s`) or `RescueHelicopter` (`0..24.0 s`).
     pub event_elapsed_s: f32,
+    /// Optional driver-local car cabin anchors for `InteriorDriver` IK (`D4-12`).
+    pub driver_anchors: Option<DriverRigAnchors>,
     /// Per-mesh `(mesh_index, vertex_start, base_vertices)` slices in `SceneData::vertices`.
     pub mesh_slices: Vec<(usize, u32, Vec<GpuVertex>)>,
 }
@@ -720,6 +740,20 @@ impl CockpitVisibilityOverrides {
             CockpitPartKind::Windscreen => matches!(self.windscreen, CockpitPartVisibility::Hide),
         }
     }
+
+    /// Returns `true` when `part` is explicitly forced visible (`Show` / `2`) in cockpit view,
+    /// overriding car `.ini` `Switch=true, Predicate=NotUsed` hides (`NGPCarMenu.ini.sample:256`, `D1-8`).
+    #[must_use]
+    pub const fn shows_in_cockpit(self, part: CockpitPartKind) -> bool {
+        match part {
+            CockpitPartKind::None => false,
+            CockpitPartKind::SteeringWheel => {
+                matches!(self.steering_wheel, CockpitPartVisibility::Show)
+            }
+            CockpitPartKind::Wiper => matches!(self.wipers, CockpitPartVisibility::Show),
+            CockpitPartKind::Windscreen => matches!(self.windscreen, CockpitPartVisibility::Show),
+        }
+    }
 }
 
 /// Camera-view visibility scope for car `.sgc` surfaces (`HedgeHog3D.dll!0x1001e090`).
@@ -806,6 +840,10 @@ pub struct DrawSurface {
     pub car_view_scope: CarViewScope,
     /// Optional cockpit sub-part classification for `NGPCarMenu` visibility toggles.
     pub cockpit_part: CockpitPartKind,
+    /// True for interior toggleable cockpit meshes (`i_steeringwheel`, `i_wiper_l/r`, `i_window_f`)
+    /// authored with `Switch=true, Predicate=NotUsed`: hidden under `Default`/`Hide`, rendered
+    /// only in cockpit view when `CockpitPartVisibility::Show` (`2`) is active (`D1-8`).
+    pub default_hidden_in_cockpit: bool,
     /// Per-draw sampler UV address modes decoded from `.lbs` `flags2` (`RR-11`).
     pub uv_address_u: LbsUvAddressMode,
     pub uv_address_v: LbsUvAddressMode,
@@ -870,6 +908,7 @@ impl Default for DrawSurface {
             car_wear_flags: 0,
             car_view_scope: CarViewScope::Both,
             cockpit_part: CockpitPartKind::None,
+            default_hidden_in_cockpit: false,
             uv_address_u: LbsUvAddressMode::Repeat,
             uv_address_v: LbsUvAddressMode::Repeat,
             lamp_role: None,
@@ -878,7 +917,9 @@ impl Default for DrawSurface {
             uv_scroll_01: [0.0; 4],
             uv_scroll_spec: [0.0; 2],
             car_shader_params: [0.0, 1.0, 3.0, 0.55],
-            car_cook_torrance_bm: [1.3, 35.0],
+            // Negative sentinel `[-1.0, -1.0]` marks non-car / unset `CShaderCarBase` draws so
+            // authored `0.0` values (`CookTorranceB=0` / `CookTorranceM=0`) are preserved verbatim (`D4-6`).
+            car_cook_torrance_bm: [-1.0, -1.0],
         }
     }
 }
@@ -1370,6 +1411,9 @@ impl Atmosphere {
         let prev_scatter_mode = self.scatter_mode;
         let prev_night = self.night_dusk_factor;
         let prev_sun = self.sun_to_dir;
+        // Preserve per-track `<track>/FX/scattering.h` no-op override (`Bareyo` / `Bareyo II`,
+        // `D4-11` / `D4-R2-1`) across post-load `apply_weather_preset` and `[B]` weather toggles.
+        let prev_btb_rx_fog = self.scattering.raw_use_fog && self.use_fog;
         let mut next = Self::from_weather_preset(preset);
         next.scatter_mode = prev_scatter_mode;
         next.night_dusk_factor = prev_night;
@@ -1377,10 +1421,11 @@ impl Atmosphere {
             let sun = prev_sun.normalize();
             next.sun_to_dir = sun;
             next.scattering = RetailScatteringConstants::for_btb_rx(sun);
+            next.scattering.raw_use_fog = prev_btb_rx_fog;
             next.fog_color = [0.51, 0.58, 0.66];
             next.fog_start = 0.0;
             next.fog_end = 4000.0;
-            next.use_fog = true;
+            next.use_fog = prev_btb_rx_fog;
         }
         *self = next;
     }
@@ -1949,17 +1994,37 @@ mod tests {
         assert_eq!(lbs_atmo.scatter_mode, 1);
         assert!((lbs_atmo.night_dusk_factor - 0.4).abs() < 1e-6);
 
-        // BTB stage (`scatter_mode = 2`): must preserve `scatter_mode = 2` and stage-authored sun_dir.
+        // BTB stage (`scatter_mode = 2`): must preserve `scatter_mode = 2`, stage-authored
+        // `sun_dir`, AND track-local `FX/scattering.h` fog flag (`D4-R2-1`).
         let btb_sun = Vec3::new(-0.3, 0.8, 0.5).normalize();
         let mut btb_atmo = Atmosphere {
             scatter_mode: 2,
             sun_to_dir: btb_sun,
+            use_fog: true,
+            scattering: RetailScatteringConstants::for_btb_rx(btb_sun),
             ..Atmosphere::default()
         };
         btb_atmo.apply_weather_preset(&preset);
         assert_eq!(btb_atmo.scatter_mode, 2);
         assert!((btb_atmo.sun_to_dir - btb_sun).length() < 1e-5);
         assert!((Vec3::from(btb_atmo.scattering.sun_dir_c41) - btb_sun).length() < 1e-5);
+        assert!(btb_atmo.use_fog && btb_atmo.scattering.raw_use_fog);
+
+        // No-op `<track>/FX/scattering.h` (`Bareyo` / `Bareyo II`) must stay fog-free after weather preset!
+        let mut bareyo_rx = RetailScatteringConstants::for_btb_rx(btb_sun);
+        bareyo_rx.raw_use_fog = false;
+        let mut bareyo_atmo = Atmosphere {
+            scatter_mode: 2,
+            sun_to_dir: btb_sun,
+            use_fog: false,
+            scattering: bareyo_rx,
+            ..Atmosphere::default()
+        };
+        bareyo_atmo.apply_weather_preset(&preset);
+        assert!(
+            !bareyo_atmo.use_fog && !bareyo_atmo.scattering.raw_use_fog,
+            "D4-R2-1: apply_weather_preset must preserve track-local no-op FX/scattering.h fog=false"
+        );
 
         // M8: `Atmosphere::from_weather_preset` must align `sun_to_dir` with `SunOffset`-adjusted
         // `scattering.sun_dir_c41` (non-zero `SunOffset = 1.0` shifts elevation by 20°).

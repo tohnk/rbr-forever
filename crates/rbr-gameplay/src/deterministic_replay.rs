@@ -88,6 +88,7 @@ pub struct DeterministicRunSummary {
     /// requests across all expanded input ticks (`RBR!0x0049af10` -> `0x00537a80`).
     pub shift_events: usize,
     pub applied_embedded_setup: bool,
+    pub final_gearbox_health: f32,
     pub final_fingerprint: VehicleStateFingerprint,
     /// FNV-1a 64-bit hash folded over exact `f32::to_bits()` pose/velocity/RPM/wheel state of every
     /// sampled frame across the entire trajectory.
@@ -415,6 +416,7 @@ pub fn simulate_rpl_deterministically(
         max_speed_kmh,
         shift_events,
         applied_embedded_setup,
+        final_gearbox_health: sim.state.gearbox_health,
         final_fingerprint: sim.state.fingerprint(),
         trajectory_hash_u64: hash,
     };

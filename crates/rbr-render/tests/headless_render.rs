@@ -1067,17 +1067,24 @@ fn heavy_btb_frustum_and_lod_culling_reduces_draws_with_zero_visual_loss() {
     let mut renderer = Renderer::new_headless(&scene).expect("init Bareyo renderer");
     let cam = Camera::from_preset(CameraPreset::Overview, scene.start_pose);
 
-    // 1. Render with culling OFF (baseline ground truth)
+    // 1. Render with ALL culling OFF (baseline without frustum or retail BTB LODIn/LODOut)
     renderer.set_culling_enabled(false);
     let rgba_unc = renderer.render_to_rgba8(640, 360, &cam).expect("render Bareyo unculled");
     let stats_unc = renderer.last_frame_stats();
 
-    // 2. Render with 6-plane frustum + BTB LOD culling ON
+    // 2. Render with retail BTB LOD culling ON but 6-plane frustum culling OFF
+    renderer.set_frustum_culling_enabled(false);
+    renderer.set_lod_culling_enabled(true);
+    let rgba_lod_only = renderer
+        .render_to_rgba8(640, 360, &cam)
+        .expect("render Bareyo lod-only");
+
+    // 3. Render with BOTH 6-plane frustum + retail BTB LOD culling ON
     renderer.set_culling_enabled(true);
     let rgba_culled = renderer.render_to_rgba8(640, 360, &cam).expect("render Bareyo culled");
     let stats_culled = renderer.last_frame_stats();
 
-    // Verify massive draw reduction (>50% of static draws culled on Bareyo!)
+    // Verify massive draw reduction (>45% of static draws culled on Bareyo!)
     let culled_total = stats_culled.main_draws_culled_frustum + stats_culled.main_draws_culled_lod;
     let culled_pct = (culled_total as f64 / stats_culled.total_draws.max(1) as f64) * 100.0;
     assert!(
@@ -1095,12 +1102,24 @@ fn heavy_btb_frustum_and_lod_culling_reduces_draws_with_zero_visual_loss() {
         stats_unc.main_tris_submitted
     );
 
-    // Verify near-zero visual delta (frustum culling must never drop visible pixels; only distant
-    // BTB `lod_out` bushes beyond authored distance may differ subtly in far horizon).
+    // 6-plane frustum culling alone must never drop visible geometry (<0.1%, allowing only
+    // isolated overlapping foliage alpha-fringe pixels where tighter in-frustum `main_vis_*`
+    // bounds refine painter's-algorithm transparent sort order).
+    let frustum_diff_px = count_diff_pixels(&rgba_lod_only, &rgba_culled, 16);
+    let frustum_diff_pct = (frustum_diff_px as f64 / (640.0 * 360.0)) * 100.0;
+    assert!(
+        frustum_diff_pct < 0.1,
+        "6-plane frustum culling dropped visible pixels on Bareyo: {frustum_diff_px} px ({frustum_diff_pct:.3}%)"
+    );
+
+    // Retail BTB `LODOut` culling (`rbr_rx.dll!0x100168a6`) intentionally hides objects beyond
+    // their authored `LODOut` distance (including Bareyo's `LODOut=22..250 m` roadside walls and
+    // foliage visible un-fogged from the elevated Overview camera once track-local no-op
+    // `FX/scattering.h` is honored), so total frustum+LOD delta stays small (<1.5%).
     let diff_px = count_diff_pixels(&rgba_unc, &rgba_culled, 16);
     let diff_pct = (diff_px as f64 / (640.0 * 360.0)) * 100.0;
     assert!(
-        diff_pct < 0.5,
+        diff_pct < 1.5,
         "frustum/LOD culling caused unexpected visual delta: {diff_px} px ({diff_pct:.3}%)"
     );
 

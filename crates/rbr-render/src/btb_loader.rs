@@ -257,20 +257,28 @@ pub fn load_btb_stage_with_cache(
 
     let mut scene = SceneData::new();
     let sun_to_dir = Vec3::from(btb.sun_dir).normalize_or(Vec3::new(0.55, 0.72, 0.42));
+    // Exact `rbr_rx.dll!0x1001d622..0x1001d68f` (`D4-11`): track-local `<track>/FX/scattering.h`
+    // takes precedence over `RX_CONTENT/COMMON/FX/scattering.h`. Shipped BTB stages such as
+    // `Bareyo` and `Bareyo II` override `Scattering(...)` to `return vColor;` (no-op).
+    let scattering_noop = btb_track_scattering_is_noop(&btb.dir);
+    let mut rx_scattering = RetailScatteringConstants::for_btb_rx(sun_to_dir);
+    if scattering_noop {
+        rx_scattering.raw_use_fog = false;
+    }
     let mut btb_atmo = Atmosphere {
         sun_to_dir,
         ambient_color: [0.40, 0.40, 0.40],
         diffuse_color: [0.96, 0.93, 0.87],
         car_ambient_scale: 1.0,
         car_diffuse_scale: 1.0,
-        use_fog: true,
+        use_fog: !scattering_noop,
         fog_color: [0.51, 0.58, 0.66],
         fog_start: 0.0,
         fog_end: 4000.0,
         sky_zenith: [0.22, 0.44, 0.76],
         sky_horizon: [0.74, 0.82, 0.90],
         scatter_mode: 2,
-        scattering: RetailScatteringConstants::for_btb_rx(sun_to_dir),
+        scattering: rx_scattering,
         ..Atmosphere::default()
     };
     btb_atmo.set_cloud_name("us_clear02");
@@ -323,8 +331,8 @@ pub fn load_btb_stage_with_cache(
 
     // Local per-stage memo table backed by cross-reload `AssetCache` (`Arc<XMesh>`).
     let mut mesh_cache: HashMap<String, Option<Arc<XMesh>>> = HashMap::new();
-    // Spatial + interned-material + LOD-tier + LODIn bucket (+ optional movable KSH prop ID) key.
-    type BtbBatchKey = (usize, i32, i32, u8, u16, Option<u32>, bool);
+    // Spatial + interned-material + quantized LODOut + LODIn buckets (+ optional movable KSH prop ID) key.
+    type BtbBatchKey = (usize, i32, i32, u16, u16, Option<u32>, bool);
     let mut batches: BTreeMap<BtbBatchKey, BatchAccum> = BTreeMap::new();
     let mut mat_key_ids: HashMap<String, usize> = HashMap::new();
     // Tracks the exact same `next_prop_id` counter over `CollisionModel == 1 | 2` as
@@ -336,7 +344,7 @@ pub fn load_btb_stage_with_cache(
         xforms: Arc<[[f32; 16]]>,
         prop_id_base: Option<u32>,
         is_terrain: bool,
-        lod_tier: u8,
+        lod_out_bucket: u16,
         lod: LodClass,
         obj_min_dist: f32,
         obj_max_dist: f32,
@@ -421,29 +429,37 @@ pub fn load_btb_stage_with_cache(
             )?,
         };
 
-        // Exact `rbr_rx.dll!0x100168a6` / `0x100169f4` runtime LOD culling: `[obj+0x6c]` (`LODIn`)
-        // `<= dist <=` `[obj+0x70]` (`LODOut`) with zero artificial margin inflation.
+        // Exact `rbr_rx.dll!0x100168a6` / `0x100169f4` runtime LOD culling: renders iff strictly
+        // `LODIn < dist < LODOut` (`D4-10`). Skip non-terrain objects with `LODOut <= 0`, non-finite
+        // `LODOut`, or inverted `LODIn >= LODOut` BEFORE clamping (after `next_prop_id` reservation
+        // above so KSH prop IDs remain in strict lockstep with `StageCollision`).
         let is_terrain = obj.file_stem.to_ascii_lowercase().starts_with("t_");
-        let (lod_tier, lod, obj_max_dist) =
-            if is_terrain || !obj.lod_out.is_finite() || obj.lod_out <= 0.0 {
-                (0u8, LodClass::Always, 0.0f32)
-            } else {
-                let d = obj.lod_out.min(50_000.0);
-                if d <= 180.0 {
-                    (1u8, LodClass::Near, d)
-                } else if d <= 360.0 {
-                    (2u8, LodClass::Near, d)
-                } else if d < 600.0 {
-                    (3u8, LodClass::Near, d)
-                } else {
-                    (4u8, LodClass::Always, d)
-                }
-            };
-
-        let obj_min_dist = if obj.lod_in.is_finite() && obj.lod_in > 0.0 {
-            obj.lod_in.min(5000.0)
+        let raw_lod_in = if obj.lod_in.is_finite() && obj.lod_in > 0.0 {
+            obj.lod_in
         } else {
             0.0
+        };
+        if !is_terrain
+            && (!obj.lod_out.is_finite() || obj.lod_out <= 0.0 || raw_lod_in >= obj.lod_out)
+        {
+            continue;
+        }
+        let (lod_out_bucket, lod, obj_max_dist) = if is_terrain {
+            (0u16, LodClass::Always, 0.0f32)
+        } else {
+            let d = obj.lod_out.min(50_000.0);
+            let bucket = (d / 15.0).round().clamp(1.0, 4000.0) as u16;
+            let lod_cls = if d < 600.0 {
+                LodClass::Near
+            } else {
+                LodClass::Always
+            };
+            (bucket, lod_cls, d)
+        };
+        let obj_min_dist = if is_terrain {
+            0.0
+        } else {
+            raw_lod_in.min(obj_max_dist)
         };
         if !is_terrain && obj.collision_model != 1 {
             *stem_inst_counts.entry(obj.file_stem.clone()).or_insert(0) += xforms.len();
@@ -453,7 +469,7 @@ pub fn load_btb_stage_with_cache(
             xforms,
             prop_id_base,
             is_terrain,
-            lod_tier,
+            lod_out_bucket,
             lod,
             obj_min_dist,
             obj_max_dist,
@@ -733,7 +749,7 @@ pub fn load_btb_stage_with_cache(
                     mesh_mat_ids[mat_idx],
                     cell_x,
                     cell_z,
-                    entry.lod_tier,
+                    entry.lod_out_bucket,
                     lod_in_bucket,
                     instance_prop_id,
                     entry.is_terrain,
@@ -840,15 +856,14 @@ pub fn load_btb_stage_with_cache(
                         );
                         let blend = mesh.blend_weights.get(vi).copied().unwrap_or(0.0);
 
-                        // Exact `RX_CONTENT/COMMON/FX/BTB_Diffuse*.fx` pixel shader lighting:
-                        // `color.rgb *= saturate(material.ambient + max(0, dot(N, -SunDir)))`
-                        // (`rbr_rx.dll!0x10015890`, `0x10015600`), keeping `color[3] = blend`
-                        // for `BTB_DiffuseVertLerp`.
+                        // Exact `RX_CONTENT/COMMON/FX/BTB_Diffuse*.fx` pixel shader lighting (`D4-9`):
+                        // `color.rgb *= (material.ambient + max(0, dot(N, -SunDir)))` (NO premature
+                        // `<= 1.0` clamp; `scattering.h:46` saturates at the end!), keeping `color[3] = blend`.
                         let ndl = wn.dot(sun_to_dir).max(0.0);
                         let amb = batch.ambient;
-                        let shade_r = (amb[0] + ndl).clamp(0.0, 1.0);
-                        let shade_g = (amb[1] + ndl).clamp(0.0, 1.0);
-                        let shade_b = (amb[2] + ndl).clamp(0.0, 1.0);
+                        let shade_r = (amb[0] + ndl).max(0.0);
+                        let shade_g = (amb[1] + ndl).max(0.0);
+                        let shade_b = (amb[2] + ndl).max(0.0);
                         let alpha = if batch.has_second_tex { blend } else { 1.0 };
 
                         let next_id = batch.verts.len() as u32;
@@ -1308,6 +1323,60 @@ fn map_btb_uv_channels(
     }
 }
 
+/// Detects a track-local `<track>/FX/scattering.h` no-op override (`rbr_rx.dll!0x1001d622`,
+/// `D4-11`): returns `true` when the file exists and defines `Scattering(...)` as a direct
+/// pass-through (`{ return vColor; }`), as shipped by `Bareyo` and `Bareyo II`.
+fn btb_track_scattering_is_noop(track_dir: &Path) -> bool {
+    let candidates = [
+        track_dir.join("FX/scattering.h"),
+        track_dir.join("fx/scattering.h"),
+        track_dir.join("FX/Scattering.h"),
+    ];
+    let Some(bytes) = candidates.iter().find_map(|p| fs::read(p).ok()) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    // Strip `//` line comments and `/* ... */` block comments cleanly.
+    let mut stripped = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' && chars.peek() == Some(&'/') {
+            for nc in chars.by_ref() {
+                if nc == '\n' {
+                    stripped.push('\n');
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            let _ = chars.next();
+            while let Some(nc) = chars.next() {
+                if nc == '*' && chars.peek() == Some(&'/') {
+                    let _ = chars.next();
+                    break;
+                }
+            }
+        } else {
+            stripped.push(c);
+        }
+    }
+    let Some(fn_idx) = stripped.find("Scattering") else {
+        return false;
+    };
+    let rest = &stripped[fn_idx..];
+    let Some(open_brace) = rest.find('{') else {
+        return false;
+    };
+    let after_open = &rest[open_brace + 1..];
+    let Some(close_brace) = after_open.find('}') else {
+        return false;
+    };
+    let body_compact: String = after_open[..close_brace]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    body_compact.eq_ignore_ascii_case("returnvcolor;")
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1402,5 +1471,35 @@ mod tests {
             .collect();
         assert_eq!(prop_ids, vec![2, 3]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn btb_track_local_noop_scattering_header_disables_rx_fog() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("btb_noop_scatter_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("FX")).unwrap();
+        assert!(
+            !btb_track_scattering_is_noop(&dir),
+            "absent FX/scattering.h must keep COMMON/FX scattering enabled"
+        );
+        fs::write(
+            dir.join("FX/scattering.h"),
+            "#define SCATTERING\nfloat4 Scattering(float3 p, float3 e, float3 l, float4 vColor)\n{\n    // pass-through\n    return vColor;\n}\n",
+        )
+        .unwrap();
+        assert!(
+            btb_track_scattering_is_noop(&dir),
+            "no-op pass-through FX/scattering.h must disable RX fog/inscatter"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Also check shipped Bareyo stage if installed.
+        let bareyo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/RX_CONTENT/Tracks/Bareyo");
+        if bareyo.join("FX/scattering.h").is_file() {
+            assert!(btb_track_scattering_is_noop(&bareyo));
+        }
     }
 }

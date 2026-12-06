@@ -1132,6 +1132,7 @@ pub struct AudioEngine {
     service_ambience_level: f32,
     gear_grind_volume: f32,
     crunch_pulse_frames: u8,
+    crunch_pulse_amp: f32,
     tarmac_skid_threshold: f32,
     loose_skid_threshold: f32,
     engine_min_rpm: f32,
@@ -1301,6 +1302,7 @@ impl AudioEngine {
             service_ambience_level: 0.0,
             gear_grind_volume: 0.85,
             crunch_pulse_frames: 0,
+            crunch_pulse_amp: 0.0,
             tarmac_skid_threshold,
             loose_skid_threshold,
             engine_min_rpm: 500.0,
@@ -1320,10 +1322,17 @@ impl AudioEngine {
 
     /// Configures NGP's per-car engine stall/idle audio mute floor (`NGP!0x1004b371` writing
     /// `DAT_10185adc = 0.75 * idle_rpm`, patched into `RBR!0x004b0860` & `0x004b08de`).
+    /// Passing `<= 0.0` or non-finite resets cleanly to vanilla's `500.0 RPM` floor and syncs
+    /// immediately to the RT audio thread's lock-free shared params.
     pub fn set_engine_idle_rpm(&mut self, idle_rpm: f32) {
-        if idle_rpm.is_finite() && idle_rpm > 0.0 {
-            self.engine_min_rpm = (idle_rpm * 0.75).clamp(150.0, 2000.0);
-        }
+        self.engine_min_rpm = if idle_rpm.is_finite() && idle_rpm > 0.0 {
+            (idle_rpm * 0.75).clamp(150.0, 2000.0)
+        } else {
+            500.0
+        };
+        self.shared_params
+            .engine_min_rpm
+            .store(self.engine_min_rpm.to_bits(), Ordering::Relaxed);
     }
 
     /// Returns the active engine audio mute floor in RPM (`500.0` vanilla, `0.75 * idle_rpm` NGP).
@@ -2002,22 +2011,29 @@ impl AudioEngine {
 
         let (gear_grind_intensity, gear_grind_pitch) = if self.muted || self.gear_grind_volume <= 1e-4 {
             self.crunch_pulse_frames = 0;
+        self.crunch_pulse_amp = 0.0;
             (0.0, 1.0)
         } else if vehicle.gear_grinding && vehicle.gear_grind_intensity > 1e-4 {
             self.crunch_pulse_frames = 0;
+        self.crunch_pulse_amp = 0.0;
             (
                 (sanitize_f32(vehicle.gear_grind_intensity, 0.0) * self.gear_grind_volume)
                     .clamp(0.0, 1.0),
                 sanitize_f32(vehicle.gear_grind_pitch, 1.0).clamp(0.5, 2.0),
             )
         } else if vehicle.last_shift_crunched {
-            // Brief 10-frame (~160 ms) metallic crunch pulse for Normal-mode missed shifts / Reverse slam.
+            // Brief 10-frame (~160 ms) metallic crunch pulse scaled by `RBR!0x00509210` amplitude.
+            let amp = sanitize_f32(vehicle.last_crunch_amplitude, 0.75).clamp(0.20, 1.0);
             self.crunch_pulse_frames = 10;
-            (0.75 * self.gear_grind_volume, 1.05)
+            self.crunch_pulse_amp = amp;
+            ((amp * self.gear_grind_volume).clamp(0.0, 1.0), 1.05)
         } else if self.crunch_pulse_frames > 0 {
             self.crunch_pulse_frames -= 1;
             let frac = f32::from(self.crunch_pulse_frames) / 10.0;
-            (0.75 * frac * self.gear_grind_volume, 0.95)
+            (
+                (self.crunch_pulse_amp * frac * self.gear_grind_volume).clamp(0.0, 1.0),
+                0.95,
+            )
         } else {
             (0.0, 1.0)
         };
@@ -2096,7 +2112,7 @@ impl AudioEngine {
         let rpm = sanitize_f32(frame.engine_rpm, 1100.0).clamp(0.0, 20_000.0);
         let throttle = sanitize_f32(frame.throttle, 0.0).clamp(0.0, 1.0);
         let brake = sanitize_f32(frame.brake, 0.0).clamp(0.0, 1.0);
-        let speed_mps = sanitize_f32(frame.speed_mps, 0.0).clamp(0.0, 150.0);
+        let speed_mps = sanitize_f32(frame.speed_mps, 0.0).abs().clamp(0.0, 150.0);
         self.last_throttle = throttle;
 
         let wheel_speeds_kmh = frame
@@ -2468,6 +2484,7 @@ impl AudioEngine {
         self.heli_level = 0.0;
         self.heli_use_cockpit_clip = false;
         self.crunch_pulse_frames = 0;
+        self.crunch_pulse_amp = 0.0;
         self.mailbox
             .request_stage_reset_with_gear(gear_idx, &self.shared_params);
     }
@@ -2490,6 +2507,7 @@ impl AudioEngine {
         self.heli_level = 0.0;
         self.heli_use_cockpit_clip = false;
         self.crunch_pulse_frames = 0;
+        self.crunch_pulse_amp = 0.0;
         self.mailbox
             .request_stage_reset_with_gear(vehicle.gear_idx as i32, &self.shared_params);
     }

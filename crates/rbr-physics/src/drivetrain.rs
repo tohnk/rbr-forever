@@ -176,15 +176,16 @@ pub enum RepairChannel {
 
 impl VehicleDamageState {
     /// Synchronizes aggregate `gearbox_health` from `gear_health[0..10]` without losing uniform
-    /// direct edits (e.g. `VehicleDamageState { gearbox_health: 0.68, ..Default::default() }`).
+    /// direct edits (e.g. `VehicleDamageState { gearbox_health: 0.68, ..Default::default() }`)
+    /// and without artificially healing dead `0.0` gears back up to `0.15` (`RBR!0x00509210`).
     pub fn sync_gearbox_health_from_gears(&mut self) {
         let mut min_g = 1.0f32;
         for &h in &self.gear_health {
             if h.is_finite() {
-                min_g = min_g.min(h.clamp(0.15, 1.0));
+                min_g = min_g.min(h.clamp(0.0, 1.0));
             }
         }
-        self.gearbox_health = self.gearbox_health.clamp(0.15, 1.0).min(min_g);
+        self.gearbox_health = self.gearbox_health.clamp(0.0, 1.0).min(min_g);
     }
 
     /// Returns `true` if the engine is mechanically capable of running or cranking
@@ -308,8 +309,8 @@ impl VehicleDamageState {
             }
         } else {
             snap.drivetrain.gear_health = [gb; 10];
+            snap.drivetrain.gearbox_oil_health = gb;
         }
-        snap.drivetrain.gearbox_oil_health = gb;
 
         let left_intact = u32::from(unit(self.headlight_damage[0], 0.0) < 0.5);
         let right_intact = u32::from(unit(self.headlight_damage[1], 0.0) < 0.5);
@@ -793,7 +794,6 @@ impl VehicleDamageState {
             RepairChannel::EngineBlock => {
                 self.engine_health = 1.0;
                 self.cylinder_damage = [0.0; 4];
-                self.starter_health = 1.0;
                 self.hydrolocked = false;
             }
             RepairChannel::Cylinder(idx) => {
@@ -829,7 +829,6 @@ impl VehicleDamageState {
             RepairChannel::WheelHub(wi) => {
                 self.wheel_axial_damage[wi] = 0.0;
                 self.hub_damage[wi] = 0.0;
-                self.rim_quadrant_damage[wi] = [0.0; 4];
             }
             RepairChannel::WheelRim(wi) => {
                 self.rim_quadrant_damage[wi] = [0.0; 4];
@@ -985,6 +984,10 @@ pub struct PowertrainState {
     pub engine_temp_k: f32,
     pub engine_coolant_temp_k: f32,
     pub radiator_coolant_temp_k: f32,
+    /// Remaining live engine-jacket coolant mass (kg; boils dry above `393.15 K` per
+    /// `RBR!0x0052e400` / `0x005188a9..0x00518906` so block temp climbs into `500–600 K` after
+    /// radiator destruction — `D2-R2-1`).
+    pub engine_coolant_mass_kg: f32,
     /// Live engine oil gallery pressure (Pa) and oil-starvation / high-temp friction drag (N·m).
     pub oil_pressure_pa: f32,
     pub oil_friction_torque_nm: f32,
@@ -1050,17 +1053,25 @@ pub struct PowertrainState {
     last_committed_gear: Option<usize>,
     /// Exhaust afterburn / ALS energy reservoir (`[eng+0x238]`, J; `RBR!0x0050e470`, `0x0051845e`).
     pub als_exhaust_energy_j: f32,
-    /// Per-cylinder exhaust backfire pulse (`[ecx+4*cyl+0x4c]`; `RBR!0x0051845e`).
+    /// Unburned exhaust fuel reservoir (`[eng+0x10]`; `RBR!0x0051845e`, `0x0050e520`).
+    unburned_exhaust_fuel: f32,
+    /// Exhaust backfire pop cooldown timer (`[eng+0x18]`, s; `RBR!0x0050e520`).
+    backfire_cooldown_s: f32,
+    /// Per-cylinder exhaust backfire pulse (`RBR!0x0050e520`).
     pub cyl_backfire: [bool; 4],
-    /// `true` on frames where ALS exhaust afterburn fired a cylinder backfire pop.
+    /// `true` on frames where exhaust afterburn / cut-cylinder unburned fuel fired a pop.
     pub als_backfire_active: bool,
+    /// Exhaust backfire audio intensity (`[eng+0x3c]`, `0.0..=1.0`, `0.0` when inactive).
+    pub als_backfire_intensity: f32,
     /// Active 4-cylinder ignition mask from `RBR!0x00536ee0` (`NGP!DAT_10185abc = 25.0` RPM 2-stage cut).
     pub cyl_firing: [bool; 4],
     /// Retail per-cylinder head-gasket survival probability (`g_cyl_surv[4]`, `RBR!0x0050d870`).
     pub cyl_gasket_survival: [f32; 4],
+    /// Four-stroke cylinder firing stroke accumulator (`rpm / 120 * dt`; `RBR!0x005180d0` `0x5185fe`).
+    cyl_stroke_accum: f32,
     /// Deterministic retail LCG seed (`seed * 0x2000081 - 0x19dc0be3`, `RBR!0x0050d870` / `0x00509210`).
     pub lcg_seed: u32,
-    /// Retail gearbox crunch audio amplitude `sqrt(clamp(|dw| * DAT_1018546c, 0, 0.8) + 0.2)` (`0x00509210`).
+    /// Retail gearbox crunch audio amplitude `sqrt(clamp(I_in * |dw| * DAT_1018546c, 0, 0.8) + 0.2)` (`0x00509210`).
     pub last_crunch_amplitude: f32,
     /// Rolling cylinder firing index (`0..4`) for backfire pulse scheduling.
     backfire_cyl_cursor: u8,
@@ -1094,6 +1105,7 @@ impl PowertrainState {
             engine_temp_k: 363.15,
             engine_coolant_temp_k: 353.15,
             radiator_coolant_temp_k: 345.15,
+            engine_coolant_mass_kg: cfg.engine.thermal.engine_coolant_mass_kg.max(0.5),
             oil_pressure_pa: 350_000.0,
             oil_friction_torque_nm: 0.0,
             auto_clutch_pedal: 1.0,
@@ -1125,10 +1137,14 @@ impl PowertrainState {
             grind_target_gear: None,
             last_committed_gear: None,
             als_exhaust_energy_j: 0.0,
+            unburned_exhaust_fuel: 0.0,
+            backfire_cooldown_s: 0.0,
             cyl_backfire: [false; 4],
             als_backfire_active: false,
+            als_backfire_intensity: 0.0,
             cyl_firing: [true; 4],
             cyl_gasket_survival: [1.0; 4],
+            cyl_stroke_accum: 0.0,
             lcg_seed: 0x1234_5678,
             last_crunch_amplitude: 0.0,
             backfire_cyl_cursor: 0,
@@ -1145,6 +1161,21 @@ impl PowertrainState {
         self.grind_grace_timer_s = 0.0;
         self.grind_target_gear = None;
         self.last_committed_gear = None;
+    }
+
+    /// Clears transient exhaust-fuel, backfire cooldown, 4-stroke accumulator, and edge-triggered
+    /// crunch/backfire flags on Call-for-Help (`reset_to_pose(..., false)`) so stale ALS fuel never
+    /// pops at stationary idle after teleport (`D2-R2-3`).
+    pub fn reset_transient_exhaust_and_stroke_state(&mut self) {
+        self.unburned_exhaust_fuel = 0.0;
+        self.backfire_cooldown_s = 0.0;
+        self.cyl_stroke_accum = 0.0;
+        self.als_backfire_active = false;
+        self.als_backfire_intensity = 0.0;
+        self.cyl_backfire = [false; 4];
+        self.als_exhaust_energy_j = 0.0;
+        self.last_shift_crunched = false;
+        self.last_crunch_amplitude = 0.0;
     }
 
     /// Requests a gear change via RBR's dog-box actuator + 50 ms shift ignition torque cut.
@@ -1192,8 +1223,8 @@ impl PowertrainState {
         let already_rejected = self.last_rejected_gear == Some(0)
             || (pending_passive && self.pending_reverse_wear_charged);
         if !already_rejected {
-            damage.gear_health[0] = (damage.gear_health[0] - 0.08).clamp(0.15, 1.0);
-            damage.gearbox_health = (damage.gearbox_health - 0.08).clamp(0.15, 1.0);
+            damage.gear_health[0] = (damage.gear_health[0] - 0.08).clamp(0.0, 1.0);
+            damage.sync_gearbox_health_from_gears();
             self.last_shift_crunched = true;
             self.last_crunch_amplitude = 1.0;
         }
@@ -1402,10 +1433,49 @@ pub fn evaluate_engine_torque_full(
 /// Evaluates the exact `RBR!0x00536ee0` + `NGP.dll!0x1004ac30` (`DAT_10185abc = 25.0` RPM)
 /// 2-stage soft rev-limiter & torque-cut 4-cylinder firing mask.
 ///
-/// - `torque_cut_active` (`[ecx+0x64] > 0`): `(0, 1, 0, 1)` launch/shift cut
-/// - `rpm > redline_rpm + 25.0`: `(0, 0, 0, 0)` full hard cut
-/// - `0 < rpm - redline_rpm <= 25.0`: `(1, 0, 1, 0)` 2-of-4 soft cut
+/// Evaluates the exact `RBR!0x00536ee0` + `NGP!0x1004ac30` 2-stage soft rev-limiter cylinder
+/// firing mask (`[bool; 4]`) with configurable `soft_window_rpm` (`25.0` RPM when
+/// `EngineType_NGP & 2 != 0` per `NGP!0x1004b34c`, `300.0` RPM on vanilla stock engines per
+/// `NGP!0x1004ad02`):
+///
+/// - `over = rpm - redline_rpm > soft_window_rpm`: `(0, 0, 0, 0)` full hard cut (highest priority)
+/// - `0 < over <= soft_window_rpm`: `(1, 0, 1, 0)` 2-of-4 soft cut
+/// - otherwise if `torque_cut_active` (`[ecx+0x64] > 0`, `0x536f38` `else` branch): `(0, 1, 0, 1)`
 /// - otherwise: `(1, 1, 1, 1)` all cylinders firing
+///
+/// Provenance: rbr_sse_non4gb:0x00536ee0, ngp_dll:0x1004ac30
+#[must_use]
+pub fn evaluate_rev_limiter_cylinder_mask_with_window(
+    rpm: f32,
+    redline_rpm: f32,
+    soft_window_rpm: f32,
+    torque_cut_active: bool,
+) -> [bool; 4] {
+    if !rpm.is_finite() || !redline_rpm.is_finite() {
+        return if torque_cut_active {
+            [false, true, false, true]
+        } else {
+            [true; 4]
+        };
+    }
+    let window = if soft_window_rpm.is_finite() && soft_window_rpm >= 0.0 {
+        soft_window_rpm
+    } else {
+        25.0
+    };
+    let over = rpm - redline_rpm;
+    if over > window {
+        [false; 4]
+    } else if over > 0.0 {
+        [true, false, true, false]
+    } else if torque_cut_active {
+        [false, true, false, true]
+    } else {
+        [true; 4]
+    }
+}
+
+/// Evaluates the NGP `25.0` RPM 2-stage soft rev-limiter cylinder firing mask (`RBR!0x00536ee0`).
 ///
 /// Provenance: rbr_sse_non4gb:0x00536ee0, ngp_dll:0x1004ac30
 #[must_use]
@@ -1414,26 +1484,16 @@ pub fn evaluate_rev_limiter_cylinder_mask(
     redline_rpm: f32,
     torque_cut_active: bool,
 ) -> [bool; 4] {
-    if torque_cut_active {
-        return [false, true, false, true];
-    }
-    if !rpm.is_finite() || !redline_rpm.is_finite() {
-        return [true; 4];
-    }
-    let over = rpm - redline_rpm;
-    if over > 25.0 {
-        [false; 4]
-    } else if over > 0.0 {
-        [true, false, true, false]
-    } else {
-        [true; 4]
-    }
+    evaluate_rev_limiter_cylinder_mask_with_window(rpm, redline_rpm, 25.0, torque_cut_active)
 }
 
 /// Evaluates the exact `RBR!0x00509210` / `0x005093a0` + `NGP.dll!0x100452e0` per-gear crunch wear
-/// and crunch audio amplitude with inertia scaling `s = (EngineInertia + GearboxInertia) / 0.20`.
+/// and crunch audio amplitude using input-side angular impulse `impulse = I_in * |dw|`
+/// (`I_in = EngineInertia + GearBoxInertiaIn`, excluding `GearBoxInertiaOut`) and NGP scaling
+/// `s = I_in / 0.20` (`DAT_10185468 = 0.0005 / s`, `DAT_1018546c = (1/30) / s`) so `I_in` cancels
+/// cleanly against `impulse`.
 ///
-/// Returns the retail crunch audio amplitude `sqrt(clamp(|dw| * DAT_1018546c, 0.0, 0.8) + 0.2)`.
+/// Returns the retail crunch audio amplitude `sqrt(clamp(impulse * DAT_1018546c, 0.0, 0.8) + 0.2)`.
 ///
 /// Provenance: rbr_sse_non4gb:0x00509210, rbr_sse_non4gb:0x005093a0, ngp_dll:0x100452e0
 pub fn apply_gear_crunch_wear(
@@ -1449,29 +1509,34 @@ pub fn apply_gear_crunch_wear(
     } else {
         0.0
     };
-    let inertia_sum = cfg.engine.inertia + cfg.drive.gearbox_inertia_in + cfg.drive.gearbox_inertia_out;
-    let s = if inertia_sum.is_finite() && inertia_sum > 1e-4 {
-        (inertia_sum / 0.20).clamp(0.10, 10.0)
+    // `RBR!0x005094ca`: `[drive+0x664] = EngineInertia`, `[drive+0x674] = GearBoxInertiaIn`
+    // (`GearBoxInertiaOut` is excluded).
+    let i_in = if (cfg.engine.inertia + cfg.drive.gearbox_inertia_in).is_finite()
+        && (cfg.engine.inertia + cfg.drive.gearbox_inertia_in) > 1e-4
+    {
+        cfg.engine.inertia + cfg.drive.gearbox_inertia_in
     } else {
-        1.0
+        0.20
     };
+    let s = (i_in / 0.20).clamp(0.10, 10.0);
     // `NGP.dll!0x10045550..0x100455a9`: `DAT_10185468 = 0.0005 / s`, `DAT_1018546c = (1/30) / s`.
     let dat_10185468 = 0.0005 / s;
     let dat_1018546c = (1.0 / 30.0) / s;
+    let impulse = dw * i_in;
 
     *lcg_seed = lcg_seed.wrapping_mul(0x0200_0081).wrapping_sub(0x19dc_0be3);
-    let rand01 = ((*lcg_seed % 100_001) as f32 * 1e-5).clamp(0.15, 1.0);
+    let rand01 = (*lcg_seed % 100_001) as f32 * 1e-5;
     let coef = if gear_wear_coef.is_finite() {
         gear_wear_coef.max(0.1)
     } else {
         1.0
     };
-    let term = dw * coef * dat_10185468;
-    let delta = (rand01 * term * term).clamp(0.0, 0.35);
+    let term = impulse * coef * dat_10185468;
+    let delta = (rand01 * term * term).max(0.0);
     let g = gear_idx.min(9);
-    damage.gear_health[g] = (damage.gear_health[g] - delta).clamp(0.15, 1.0);
+    damage.gear_health[g] = (damage.gear_health[g] - delta).clamp(0.0, 1.0);
     damage.sync_gearbox_health_from_gears();
-    ((dw * dat_1018546c).clamp(0.0, 0.8) + 0.2).sqrt()
+    ((impulse * dat_1018546c).clamp(0.0, 0.8) + 0.2).sqrt()
 }
 
 /// Evaluates the exact `RBR!0x0050e470` + `NGP.dll!0x1004ac30` ALS / exhaust afterburn fuel-energy
@@ -1665,7 +1730,17 @@ pub fn evaluate_engine_torque_ngp(
             base_torque * idle_throttle + engine_brake * (1.0 - idle_throttle)
         } else {
             let live_rpm = abs_w * RPM_PER_RAD_PER_SEC;
-            let mask = evaluate_rev_limiter_cylinder_mask(live_rpm, eng.rpm_limit, false);
+            let soft_window = if (eng.engine_type_ngp & 2) != 0 {
+                25.0
+            } else {
+                300.0
+            };
+            let mask = evaluate_rev_limiter_cylinder_mask_with_window(
+                live_rpm,
+                eng.rpm_limit,
+                soft_window,
+                false,
+            );
             let firing_frac = mask.iter().filter(|&&on| on).count() as f32 * 0.25;
             base_torque *= firing_frac;
             (1.0 - throttle) * engine_brake + throttle * base_torque
@@ -2051,13 +2126,11 @@ fn step_turbocharger(
     let leak_scale = (1.0 - 0.65 * damage.turbo_damage.clamp(0.0, 1.0)).max(0.15);
 
     // Exact `RBR!0x0050e470` + `0x0051845e..0x005185fa` + `NGP!0x1004ac30`: redline-scaled
-    // (`r = rpm_limit / 8000`) ALS exhaust afterburn fuel-energy factor, `0.1 * flow * 2.215e6` J
-    // exhaust energy injection, and per-cylinder backfire trigger.
+    // (`r = rpm_limit / 8000`) ALS exhaust afterburn fuel-energy factor and `0.1 * flow * 2.215e6` J
+    // exhaust energy injection (backfire reservoir & LCG pop run in `step_exhaust_backfire`).
     let als_factor =
         evaluate_als_afterburn_factor(rpm, cfg.engine.rpm_limit, throttle, damage.is_engine_alive());
     let redline_scale = (cfg.engine.rpm_limit / 8_000.0).clamp(0.25, 2.5);
-    state.cyl_backfire = [false; 4];
-    state.als_backfire_active = false;
     let als_rpm_base = 2_600.0 * redline_scale;
     let als_active = cfg.engine.als_enabled && als_factor > 0.0 && rpm > als_rpm_base;
     let als_floor = if als_active {
@@ -2069,12 +2142,6 @@ fn step_turbocharger(
         let energy_inj_j = 0.1 * flow * 2.215e6 * dt;
         state.als_exhaust_energy_j = (state.als_exhaust_energy_j * (-3.5 * dt).exp() + energy_inj_j)
             .clamp(0.0, 60_000.0);
-        if als_factor > 5.0 && throttle < 0.35 {
-            let cyl = usize::from(state.backfire_cyl_cursor) & 3;
-            state.backfire_cyl_cursor = state.backfire_cyl_cursor.wrapping_add(1) & 3;
-            state.cyl_backfire[cyl] = true;
-            state.als_backfire_active = true;
-        }
         (0.55 * rpm_ramp * (1.0 + 0.03 * (als_factor - 1.0).max(0.0))).clamp(0.0, 0.72)
     } else {
         state.als_exhaust_energy_j *= (-5.0 * dt).exp();
@@ -2202,6 +2269,7 @@ fn step_engine_cooling(
     state: &mut PowertrainState,
     damage: &mut VehicleDamageState,
     engine_torque_nm: f32,
+    throttle: f32,
     engine_firing: bool,
     car_speed_mps: f32,
     ambient_temp_k: f32,
@@ -2216,20 +2284,43 @@ fn step_engine_cooling(
     } else {
         293.15
     };
+    let oil_fric_nm = state.oil_friction_torque_nm.max(0.0);
+    // Use gross indicated torque (before subtracting overheat piston-seizure friction drag) plus
+    // friction heat dissipation so high-temp seizure friction cannot paradoxically shut off
+    // combustion heating or cylinder gasket loading while still firing at WOT (`D2-R2-1`).
+    let gross_torque_nm = (engine_torque_nm + oil_fric_nm).max(0.0);
     let q_combustion = if engine_firing {
-        let mech_power_w = (engine_torque_nm.max(0.0) * state.engine_omega.abs()).max(0.0);
-        mech_power_w * th.dissipated_heat_fraction + 3_500.0
+        let omega = state.engine_omega.abs();
+        let gross_power_w = gross_torque_nm * omega;
+        let fric_heat_w = oil_fric_nm * omega * 0.25;
+        gross_power_w * th.dissipated_heat_fraction + fric_heat_w + 3_500.0
     } else {
         0.0
     };
 
-    // 1. Engine block -> jacket coolant heat transfer (`0x00518890` lines 146-152).
-    //    Active radiator coolant mass interpolates from `RadiatorCoolantMassUpperBound_NGP` down to
-    //    `RadiatorCoolantMassLowerBound_NGP` as radiator damage accumulates.
-    let q_eng_to_cool =
-        th.heat_transfer_coeff * th.coolant_duct_area * (state.engine_temp_k - state.engine_coolant_temp_k);
+    // 1. Engine block -> jacket coolant heat transfer (`0x005188a9..0x00518906`, `D2-R2-1`):
+    //    Once jacket coolant boils dry (`<= 0.001 kg`, `0x795e94`), block-to-coolant transfer drops
+    //    to `0` so sustained radiator destruction lets `engine_temp_k` climb into `500–600 K`.
+    let nom_cool_mass = th.engine_coolant_mass_kg.max(0.5);
+    let live_cool_mass = if state.engine_coolant_mass_kg.is_finite() {
+        state.engine_coolant_mass_kg.clamp(0.0, nom_cool_mass)
+    } else {
+        nom_cool_mass
+    };
+    let cool_frac = (live_cool_mass / nom_cool_mass).clamp(0.0, 1.0);
+    let q_eng_to_cool = if live_cool_mass > 0.001 {
+        th.heat_transfer_coeff
+            * th.coolant_duct_area
+            * cool_frac.sqrt()
+            * (state.engine_temp_k - state.engine_coolant_temp_k)
+    } else {
+        0.0
+    };
+    // Natural air convection off the engine block (~12 W/K): cools an idling/off block back to
+    // ambient while allowing even low-power NA packs (e.g. Fiat 126 ~35 kW) to reach 600 K dry.
+    let q_eng_to_air = 12.0 * (state.engine_temp_k - amb_k);
     let c_eng = (th.engine_mass_kg * 460.0).max(2_000.0);
-    let c_cool = (th.engine_coolant_mass_kg * 4_180.0).max(1_500.0);
+    let c_cool = (live_cool_mass.max(0.25) * 4_180.0).max(1_000.0);
     let rad_dmg = damage.radiator_damage.clamp(0.0, 1.0);
     let rad_mass_live = th.radiator_coolant_mass_max_kg
         + (th.radiator_coolant_mass_min_kg - th.radiator_coolant_mass_max_kg) * rad_dmg;
@@ -2241,6 +2332,7 @@ fn step_engine_cooling(
         ((state.engine_coolant_temp_k - th.thermostat_open_k) / 10.0).clamp(0.02, 1.0);
     let q_circ = th.water_pump_flow_kg_s
         * thermo_open
+        * cool_frac
         * 4_180.0
         * (state.engine_coolant_temp_k - state.radiator_coolant_temp_k);
 
@@ -2250,34 +2342,148 @@ fn step_engine_cooling(
     let q_rad_to_air =
         h_air * th.radiator_area * rad_health * (state.radiator_coolant_temp_k - amb_k);
 
+    // Retail jacket coolant boil-off above `393.15 K` (`RBR!0x0052e400`) + punctured-radiator
+    // pressurized leak (`RBR!0x00518890`, `D2-R2-1`) draining coolant dry on a smashed radiator.
+    if live_cool_mass > 0.0 {
+        let mut dm_loss = 0.0f32;
+        if state.engine_coolant_temp_k > 393.15 {
+            let excess_k = state.engine_coolant_temp_k - 393.15;
+            let boil_w = (q_eng_to_cool - q_circ).max(0.0);
+            dm_loss += (boil_w / 2.26e6 + excess_k * 0.0025) * dt;
+        }
+        if rad_dmg > 0.05 && state.engine_coolant_temp_k > 360.0 {
+            dm_loss += 0.045 * rad_dmg * rad_dmg * dt;
+        }
+        if dm_loss > 0.0 {
+            state.engine_coolant_mass_kg = (live_cool_mass - dm_loss).max(0.0);
+        }
+    }
+
+    // Passive ambient cooling on jacket coolant (`D2-R3-1`: negligible vs wet duct transfer, cools
+    // a dry jacket cleanly back toward ambient instead of freezing permanently at ~418 K).
+    let q_cool_to_air = 12.0 * (state.engine_coolant_temp_k - amb_k);
+
     state.engine_temp_k =
-        (state.engine_temp_k + ((q_combustion - q_eng_to_cool) / c_eng) * dt).clamp(amb_k, 480.0);
+        (state.engine_temp_k + ((q_combustion - q_eng_to_cool - q_eng_to_air) / c_eng) * dt)
+            .clamp(amb_k, 600.0);
     state.engine_coolant_temp_k =
-        (state.engine_coolant_temp_k + ((q_eng_to_cool - q_circ) / c_cool) * dt).clamp(amb_k, 450.0);
+        (state.engine_coolant_temp_k + ((q_eng_to_cool - q_circ - q_cool_to_air) / c_cool) * dt)
+            .clamp(amb_k, 480.0);
     state.radiator_coolant_temp_k =
-        (state.radiator_coolant_temp_k + ((q_circ - q_rad_to_air) / c_rad) * dt).clamp(amb_k, 430.0);
+        (state.radiator_coolant_temp_k + ((q_circ - q_rad_to_air) / c_rad) * dt).clamp(amb_k, 450.0);
 
     // 4. Severe overheat damage above 120 °C (`393.15 K`, `RBR!0x00518b20`, `0x0050d870`,
-    //    `NGP.dll!0x100e73a0` `headGasketDurability`).
-    if state.engine_coolant_temp_k > 393.15 {
+    //    `NGP.dll!0x100e73a0` `headGasketDurability`). Gated on `engine_firing` so a stalled/parked
+    //    engine never silently bleeds `engine_health` to `0.0` while stopped (`D2-R3-1`).
+    if engine_firing && state.engine_coolant_temp_k > 393.15 {
         let excess = (state.engine_coolant_temp_k - 393.15) / 40.0;
         damage.engine_health = (damage.engine_health - excess * 0.025 * dt).clamp(0.0, 1.0);
     }
-    let t_block_k = state.engine_temp_k.max(state.engine_coolant_temp_k);
-    if t_block_k > 400.0 && engine_torque_nm > 40.0 {
-        let load_frac = (engine_torque_nm / cfg.engine.max_torque_nm.max(100.0)).clamp(0.0, 1.0);
-        let thermal_stress_n =
-            (0.6 * load_frac + 0.4) * (395_000.0 + 7_500_000.0 * ((t_block_k - 400.0) / 50.0).clamp(0.0, 2.0));
-        let dur = cfg.engine.head_gasket_durability.max(1.0);
-        for c in 0..4 {
-            let _ = step_cylinder_gasket_wear(
-                t_block_k,
-                thermal_stress_n,
-                &mut damage.cylinder_damage[c],
-                &mut state.cyl_gasket_survival[c],
-                &mut state.lcg_seed,
-                dur,
-            );
+    // `RBR!0x005180d0` (`0x5185fe`) -> `0x0050d870`: roll per-cylinder head-gasket wear once per
+    // 4-stroke combustion event (`rpm / 120` Hz per cylinder) using retail cylinder charge pressure
+    // `(0.6 * burn_frac + 0.4) * p_manifold_pa` (`RBR!0x0050d89f..0x0050d8c1`, `0x00518333..0x00518417`:
+    // ~98 kPa WOT NA to ~280–340 kPa WOT turbo; always below `t_low(400 K) = 405.2 kPa` at normal
+    // temps, and actively blowing head gaskets during dry-block overheat `500–600 K` — `D2-R2-1`).
+    let rpm = state.engine_omega.abs() * RPM_PER_RAD_PER_SEC;
+    if engine_firing && rpm > 100.0 {
+        state.cyl_stroke_accum += (rpm / 120.0) * dt;
+        let strokes = (state.cyl_stroke_accum.floor() as u32).min(4);
+        if strokes > 0 {
+            state.cyl_stroke_accum -= strokes as f32;
+            let t_block_k = state.engine_temp_k.max(state.engine_coolant_temp_k);
+            let thr_01 = if throttle.is_finite() {
+                throttle.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if t_block_k > 400.0 && thr_01 > 0.05 {
+                let p_atm_pa = 101_325.0f32;
+                let p_manifold_pa =
+                    p_atm_pa * (1.0 + state.boost_bar.max(0.0)) * (0.35 + 0.65 * thr_01);
+                let cyl_charge_pa = (0.6 * 0.95 + 0.4) * p_manifold_pa;
+                let dur = cfg.engine.head_gasket_durability.max(1.0);
+                for _ in 0..strokes {
+                    for c in 0..4 {
+                        let _ = step_cylinder_gasket_wear(
+                            t_block_k,
+                            cyl_charge_pa,
+                            &mut damage.cylinder_damage[c],
+                            &mut state.cyl_gasket_survival[c],
+                            &mut state.lcg_seed,
+                            dur,
+                        );
+                    }
+                }
+            }
+        }
+    } else {
+        state.cyl_stroke_accum = 0.0;
+    }
+}
+
+/// Evaluates retail `RBR!0x0050e520` / `0x0051850b` unburned exhaust fuel reservoir and LCG
+/// backfire pop trigger (fed by ALS lifted-throttle afterburn, high-RPM overrun, and rev-limiter
+/// cut cylinders), consuming the reservoir and arming a cooldown on each pop.
+///
+/// Provenance: rbr_sse_non4gb:0x0050e520, rbr_sse_non4gb:0x0051845e, rbr_sse_non4gb:0x0051850b
+fn step_exhaust_backfire(
+    cfg: &CarPhysicsConfig,
+    state: &mut PowertrainState,
+    engine_running: bool,
+    throttle: f32,
+    dt: f32,
+) {
+    state.cyl_backfire = [false; 4];
+    state.als_backfire_active = false;
+    state.als_backfire_intensity = 0.0;
+    if !engine_running || !dt.is_finite() || dt <= 0.0 {
+        state.unburned_exhaust_fuel = 0.0;
+        state.backfire_cooldown_s = 0.0;
+        state.als_exhaust_energy_j = 0.0;
+        return;
+    }
+
+    let rpm = state.engine_omega.abs() * RPM_PER_RAD_PER_SEC;
+    let redline = cfg.engine.rpm_limit.max(1_000.0);
+    let redline_scale = (redline / 8_000.0).clamp(0.25, 2.5);
+    let als_factor = evaluate_als_afterburn_factor(rpm, redline, throttle, true);
+    let als_active = cfg.engine.als_enabled && als_factor > 0.0 && rpm > 2_600.0 * redline_scale;
+
+    // 1. Feed `[eng+0x10]` unburned fuel reservoir from ALS overrun, high-RPM lift, and cut cylinders.
+    if als_active && als_factor > 5.0 && throttle < 0.35 {
+        state.unburned_exhaust_fuel += (als_factor - 4.0) * 0.14 * dt;
+    } else if als_factor > 4.5 && throttle < 0.20 {
+        state.unburned_exhaust_fuel += (als_factor - 4.0) * 0.06 * dt;
+    }
+    let cut_cyls = state.cyl_firing.iter().filter(|&&on| !on).count() as f32;
+    if cut_cyls > 0.0 && throttle > 0.15 {
+        state.unburned_exhaust_fuel += cut_cyls * 0.04 * (rpm / redline).clamp(0.0, 1.2) * dt;
+    }
+    state.unburned_exhaust_fuel = (state.unburned_exhaust_fuel * (-2.2 * dt).exp()).clamp(0.0, 2.0);
+    state.backfire_cooldown_s = (state.backfire_cooldown_s - dt).max(0.0);
+
+    // 2. Retail `RBR!0x0050e520` LCG pop roll with cooldown `[eng+0x18] += 0.1` and reservoir drain.
+    if state.unburned_exhaust_fuel > 0.02 && state.backfire_cooldown_s <= 0.0 {
+        let heat_factor = ((rpm / redline) * 1.15
+            + (state.als_exhaust_energy_j / 4_000.0).clamp(0.0, 0.5))
+        .clamp(0.0, 1.0);
+        let fuel_factor = (state.unburned_exhaust_fuel * 1.8).clamp(0.0, 0.5);
+        // Scale per-step probability for 300 Hz substeps so pops crackle cleanly (~4-10 Hz under ALS).
+        let step_prob = (heat_factor * fuel_factor * (dt * 30.0)).clamp(0.0, 0.5);
+        state.lcg_seed = state
+            .lcg_seed
+            .wrapping_mul(0x0200_0081)
+            .wrapping_sub(0x19dc_0be3);
+        let r01 = (state.lcg_seed % 100_001) as f32 * 1e-5;
+        if r01 < step_prob {
+            let cyl = usize::from(state.backfire_cyl_cursor) & 3;
+            state.backfire_cyl_cursor = state.backfire_cyl_cursor.wrapping_add(1) & 3;
+            state.cyl_backfire[cyl] = true;
+            state.als_backfire_active = true;
+            state.als_backfire_intensity =
+                (0.30 + state.unburned_exhaust_fuel * 2.2).clamp(0.25, 1.0);
+            state.unburned_exhaust_fuel = 0.0;
+            state.backfire_cooldown_s = if als_active { 0.10 } else { 0.18 };
         }
     }
 }
@@ -2403,6 +2609,7 @@ pub fn step_powertrain(
         }
     }
     state.last_shift_crunched = false;
+    state.last_crunch_amplitude = 0.0;
     state.gear_grinding = false;
     state.gear_grind_intensity = 0.0;
     state.gear_grind_pitch = 0.0;
@@ -2597,7 +2804,18 @@ pub fn step_powertrain(
     if state.current_gear != state.target_gear || !state.gear_engaged {
         // Settle both queued and held rejected-Reverse drops into Neutral identically (`last_rejected_gear`
         // only latches crunch wear so a held gate doesn't re-charge wear every tick).
-        let gb_wear_slow = 1.0 + 1.8 * (1.0 - damage.gearbox_health.clamp(0.15, 1.0));
+        // Index per-gear `gear_health[target_gear]` so stripping one gear (e.g. Reverse) does not
+        // slow shifts into healthy forward gears, while preserving legacy uniform `gearbox_health` edits (`D2-9`).
+        let any_per_gear = damage
+            .gear_health
+            .iter()
+            .any(|&h| h.is_finite() && h < 0.9999);
+        let eff_gear_health = if any_per_gear {
+            damage.gear_health[state.target_gear.min(9)]
+        } else {
+            damage.gearbox_health
+        };
+        let gb_wear_slow = 1.0 + 1.8 * (1.0 - eff_gear_health.clamp(0.15, 1.0));
         let t_dis = cfg.drive.gear_disengage_time_s * gb_wear_slow;
         let t_total =
             (cfg.drive.gear_disengage_time_s + cfg.drive.gear_engage_time_s) * gb_wear_slow;
@@ -2757,12 +2975,14 @@ pub fn step_powertrain(
     };
 
     // 4. Turbocharger spool / BOV / ALS ODE (`RBR!0x00517d30`).
-    let boost_mult = if engine_alive && !state.stalled {
+    let engine_running = engine_alive && !state.stalled;
+    let boost_mult = if engine_running {
         step_turbocharger(cfg, state, damage, throttle, dt)
     } else {
         state.turbo_spool = (state.turbo_spool - 2.5 * dt).max(0.0);
         state.turbo_rpm = state.turbo_spool * 180_000.0;
         state.boost_bar = 0.0;
+        state.als_exhaust_energy_j = 0.0;
         0.62
     };
 
@@ -2774,11 +2994,18 @@ pub fn step_powertrain(
         0.0
     };
     let torque_cut_active = state.torque_cut_timer_s > 0.0;
-    state.cyl_firing = evaluate_rev_limiter_cylinder_mask(
+    let soft_rev_window = if (cfg.engine.engine_type_ngp & 2) != 0 {
+        25.0
+    } else {
+        300.0
+    };
+    state.cyl_firing = evaluate_rev_limiter_cylinder_mask_with_window(
         state.engine_omega.abs() * RPM_PER_RAD_PER_SEC,
         cfg.engine.rpm_limit,
+        soft_rev_window,
         torque_cut_active,
     );
+    step_exhaust_backfire(cfg, state, engine_running, throttle, dt);
     let engine_torque_nm = if !engine_alive {
         // Dead engine compression drag + oil friction drag.
         let drag_dir = if state.engine_omega > 1.0 {
@@ -3217,6 +3444,7 @@ pub fn step_powertrain(
         state,
         damage,
         engine_torque_nm,
+        throttle,
         engine_firing,
         car_speed_mps,
         ambient_temp_k,
@@ -3982,7 +4210,10 @@ mod rpl_damage_snapshot_tests {
         step_cylinder_gasket_wear(600.0, 50_000_000.0, &mut dmg_dur10, &mut s10, &mut seed10, 10.0);
         assert!(dmg_dur1 > 0.01 && (dmg_dur1 / dmg_dur10 - 10.0).abs() < 1e-4);
 
-        // P-4: Per-gear gearbox crunch wear & NGP inertia scaling (`0x00509210`, `NGP!0x100452e0`).
+        // P-4 / D2-7: Per-gear gearbox crunch wear & NGP `I_in` cancellation (`0x00509210`,
+        // `0x005094ca`, `NGP!0x10045550`): `impulse = I_in * dw` cancels against `s = I_in / 0.20`,
+        // so light- and heavy-inertia cars incur identical wear & amplitude for the same `dw`
+        // (and `GearBoxInertiaOut` is excluded).
         let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
         let mut cfg_light = CarPhysicsConfig::from_documents(
             "GearWearTest".into(),
@@ -3993,13 +4224,13 @@ mod rpl_damage_snapshot_tests {
             None,
         )
         .unwrap();
-        cfg_light.engine.inertia = 0.08;
-        cfg_light.drive.gearbox_inertia_in = 0.01;
-        cfg_light.drive.gearbox_inertia_out = 0.01; // sum = 0.10 -> s = 0.5 -> wear_scale = 2x
+        cfg_light.engine.inertia = 0.09;
+        cfg_light.drive.gearbox_inertia_in = 0.01; // I_in = 0.10 -> s = 0.5
+        cfg_light.drive.gearbox_inertia_out = 0.50; // must be ignored!
         let mut cfg_heavy = cfg_light.clone();
-        cfg_heavy.engine.inertia = 0.36;
-        cfg_heavy.drive.gearbox_inertia_in = 0.02;
-        cfg_heavy.drive.gearbox_inertia_out = 0.02; // sum = 0.40 -> s = 2.0 -> wear_scale = 0.5x
+        cfg_heavy.engine.inertia = 0.38;
+        cfg_heavy.drive.gearbox_inertia_in = 0.02; // I_in = 0.40 -> s = 2.0
+        cfg_heavy.drive.gearbox_inertia_out = 0.01;
         let mut dmg_l = VehicleDamageState::default();
         let mut dmg_h = VehicleDamageState::default();
         let mut sl = 0x5555_aaaa;
@@ -4007,18 +4238,187 @@ mod rpl_damage_snapshot_tests {
         let amp_l = apply_gear_crunch_wear(&cfg_light, &mut dmg_l, 4, 250.0, 1.0, &mut sl);
         let amp_h = apply_gear_crunch_wear(&cfg_heavy, &mut dmg_h, 4, 250.0, 1.0, &mut sh);
         assert!(
-            dmg_l.gear_health[4] < dmg_h.gear_health[4],
-            "lower inertia must scale DAT_10185468 higher (light={}, heavy={})",
+            (dmg_l.gear_health[4] - dmg_h.gear_health[4]).abs() < 1e-6,
+            "NGP!0x10045550 I_in cancellation must equalize light vs heavy inertia wear (light={}, heavy={})",
             dmg_l.gear_health[4],
             dmg_h.gear_health[4]
         );
+        assert!(
+            dmg_l.gear_health[4] < 1.0 && dmg_l.gear_health[4] > 0.999,
+            "single 250 rad/s crunch wear should be realistic (~0.0005), got {}",
+            dmg_l.gear_health[4]
+        );
         assert_eq!(dmg_l.gear_health[2], 1.0, "crunching 3rd gear must leave 1st gear untouched");
-        assert!(amp_l >= amp_h && amp_h >= 0.44 && amp_l <= 1.001);
+        assert!((amp_l - amp_h).abs() < 1e-5 && amp_l > 0.99);
+        // At 12 rad/s (~115 RPM), impulse*DAT_1018546c = 0.08 << 0.8 (must NOT saturate to 1.0!).
+        let mut s_low = 0x5555_aaaa;
+        let amp_low = apply_gear_crunch_wear(&cfg_light, &mut dmg_l, 4, 12.0, 1.0, &mut s_low);
+        assert!(amp_low < 0.60, "12 rad/s crunch must not saturate (got {amp_low})");
 
-        // P-6: 2-stage soft rev-limiter cylinder mask (`0x00536ee0`, `NGP!DAT_10185abc = 25.0` RPM).
+        // P-6 / D2-10: 2-stage soft rev-limiter cylinder mask (`0x00536ee0`, `NGP!DAT_10185abc`).
+        // Over-redline MUST take precedence over torque_cut_active!
         assert_eq!(evaluate_rev_limiter_cylinder_mask(7990.0, 8000.0, false), [true, true, true, true]);
         assert_eq!(evaluate_rev_limiter_cylinder_mask(8015.0, 8000.0, false), [true, false, true, false]);
-        assert_eq!(evaluate_rev_limiter_cylinder_mask(8030.0, 8000.0, false), [false, false, false, false]);
+        assert_eq!(evaluate_rev_limiter_cylinder_mask(8015.0, 8000.0, true), [true, false, true, false]);
+        assert_eq!(evaluate_rev_limiter_cylinder_mask(8030.0, 8000.0, true), [false, false, false, false]);
         assert_eq!(evaluate_rev_limiter_cylinder_mask(5000.0, 8000.0, true), [false, true, false, true]);
+        // Vanilla 300 RPM window (`EngineType_NGP & 2 == 0`).
+        assert_eq!(
+            evaluate_rev_limiter_cylinder_mask_with_window(8200.0, 8000.0, 300.0, false),
+            [true, false, true, false]
+        );
+        assert_eq!(
+            evaluate_rev_limiter_cylinder_mask_with_window(8310.0, 8000.0, 300.0, false),
+            [false, false, false, false]
+        );
+
+        // D2-9: per-gear `gear_health` accounting:
+        // (a) `reject_reverse_shift` must not double-penalize `gearbox_health` below `min(gear_health)`,
+        // (b) stripping Reverse must not slow healthy forward gear shifts (`gear_health[target_gear]`),
+        // (c) single-gear dog-ring crunch must not overwrite `.rpl` `gearbox_oil_health`.
+        let mut dmg_d29 = VehicleDamageState::default();
+        dmg_d29.gear_health[4] = 0.50;
+        dmg_d29.sync_gearbox_health_from_gears();
+        let mut pt_d29 = PowertrainState::new(&cfg_light);
+        pt_d29.reject_reverse_shift(&mut dmg_d29, false, false);
+        assert!((dmg_d29.gear_health[0] - 0.92).abs() < 1e-6);
+        assert!(
+            (dmg_d29.gearbox_health - 0.50).abs() < 1e-6,
+            "reject_reverse_shift must sync gearbox_health=min(gear_health)=0.50, not double-subtract to 0.42 (got {})",
+            dmg_d29.gearbox_health
+        );
+        let snap_d29 = dmg_d29.to_rpl_damage_snapshot();
+        assert!(
+            (snap_d29.drivetrain.gearbox_oil_health - 1.0).abs() < 1e-6,
+            "per-gear crunch must not overwrite gearbox_oil_health (got {})",
+            snap_d29.drivetrain.gearbox_oil_health
+        );
+        assert!((snap_d29.drivetrain.gear_health[4] - 0.50).abs() < 1e-6);
+
+        // Verify stripping Reverse (0.15) does NOT slow a shift into healthy 2nd gear (`target_gear = 3`).
+        let mut dmg_rev_dead = VehicleDamageState::default();
+        dmg_rev_dead.gear_health[0] = 0.15;
+        dmg_rev_dead.sync_gearbox_health_from_gears();
+        let mut pt_shift = PowertrainState::new(&cfg_light);
+        pt_shift.current_gear = 2;
+        pt_shift.target_gear = 3;
+        pt_shift.gear_engaged = false;
+        let t_nom = cfg_light.drive.gear_disengage_time_s + cfg_light.drive.gear_engage_time_s;
+        let shift_in = PowertrainStepInput {
+            wheel_omega: [20.0; 4],
+            car_speed_mps: 5.0,
+            throttle: 0.0,
+            clutch: 1.0,
+            auto_clutch: true,
+            dt: 0.005,
+            ..PowertrainStepInput::default()
+        };
+        let mut elapsed = 0.0;
+        while elapsed < t_nom + 0.02 {
+            step_powertrain(&cfg_light, &mut pt_shift, &mut dmg_rev_dead, shift_in);
+            elapsed += 0.005;
+        }
+        assert!(
+            pt_shift.gear_engaged && pt_shift.current_gear == 3,
+            "dead Reverse gear must not slow healthy 1st->2nd shift beyond nominal time"
+        );
+
+        // D2-R2-1: Live `step_powertrain` overheat reachability on a real shipped NGP pack with
+        // `radiator_damage = 1.0`: coolant must boil dry, `engine_temp_k` must climb > 500 K,
+        // `cylinder_damage` must grow, and `[NGP] headGasketDurability = 10` must measurably reduce wear!
+        let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if let Ok(vfs) = rbr_formats::vfs::RbrVfs::open_game_root(&game_root)
+            && let Ok((pack_name, pack_src)) = crate::car_config::resolve_physics_for_car(
+                &game_root,
+                Some("Cars/XSARA/XSARA.sgc"),
+                None,
+            )
+            && let Ok(mut cfg1) = crate::car_config::CarPhysicsConfig::load(
+                &vfs,
+                &pack_name,
+                &pack_src,
+                crate::surface::StageSurface::Tarmac,
+            )
+        {
+            cfg1.engine.head_gasket_durability = 1.0;
+            let mut cfg10 = cfg1.clone();
+            cfg10.engine.head_gasket_durability = 10.0;
+            let sim_overheat = |c: &CarPhysicsConfig| -> (f32, f32, f32, [f32; 4]) {
+                let mut pt = PowertrainState::new(c);
+                pt.current_gear = 5;
+                pt.target_gear = 5;
+                pt.gear_engaged = true;
+                let cruise_omega = 5_000.0 * RAD_PER_SEC_PER_RPM;
+                let mut dmg = VehicleDamageState {
+                    radiator_damage: 1.0,
+                    ..VehicleDamageState::default()
+                };
+                let ratio = c.drive.total_ratio(5).max(1.0);
+                let w_om = cruise_omega / ratio;
+                let step_in = PowertrainStepInput {
+                    wheel_omega: [w_om; 4],
+                    car_speed_mps: 25.0,
+                    throttle: 1.0,
+                    clutch: 0.0,
+                    auto_clutch: true,
+                    dt: 0.01,
+                    ..PowertrainStepInput::default()
+                };
+                for _ in 0..16_000 {
+                    // Keep block alive and RPM steady during controlled 160 s thermal durability soak.
+                    dmg.engine_health = 1.0;
+                    pt.engine_omega = cruise_omega;
+                    step_powertrain(c, &mut pt, &mut dmg, step_in);
+                }
+                let cyl_sum: f32 = dmg.cylinder_damage.iter().sum();
+                (pt.engine_temp_k, pt.engine_coolant_mass_kg, cyl_sum, dmg.cylinder_damage)
+            };
+            let (t1, m1, cyl1, d1) = sim_overheat(&cfg1);
+            let (_, _, cyl10, d10) = sim_overheat(&cfg10);
+            assert!(
+                t1 > 550.0 && m1 < 0.01,
+                "D2-R2-1: destroyed radiator WOT must boil coolant dry and heat block > 550 K (T={t1:.1} K, mass={m1:.3} kg)"
+            );
+            assert!(
+                cyl1 > 0.05,
+                "D2-R2-1: live step_powertrain overheat must accumulate cylinder_damage (T={t1:.1} K, cyl1={cyl1:.4}, per_cyl={d1:?})"
+            );
+            assert!(
+                cyl10 < cyl1 * 0.75,
+                "D2-R2-1: headGasketDurability=10 must measurably reduce live gasket wear (dur1={cyl1:.4} {d1:?}, dur10={cyl10:.4} {d10:?})"
+            );
+
+            // D2-R3-1: A dry-jacket stalled/stopped engine must cool back toward ambient and
+            // MUST NOT drain `engine_health` while parked (`engine_firing == false`).
+            let mut pt_park = PowertrainState::new(&cfg1);
+            pt_park.engine_coolant_mass_kg = 0.0;
+            pt_park.engine_coolant_temp_k = 420.0;
+            pt_park.engine_temp_k = 480.0;
+            pt_park.engine_omega = 0.0;
+            pt_park.stalled = true;
+            let mut dmg_park = VehicleDamageState {
+                engine_health: 0.80,
+                radiator_damage: 1.0,
+                ..VehicleDamageState::default()
+            };
+            let park_in = PowertrainStepInput {
+                auto_clutch: false,
+                dt: 0.05,
+                ..PowertrainStepInput::default()
+            };
+            for _ in 0..600 {
+                step_powertrain(&cfg1, &mut pt_park, &mut dmg_park, park_in);
+            }
+            assert!(
+                pt_park.engine_coolant_temp_k < 400.0,
+                "D2-R3-1: dry jacket coolant temp must cool toward ambient when parked (got {:.1} K)",
+                pt_park.engine_coolant_temp_k
+            );
+            assert!(
+                (dmg_park.engine_health - 0.80).abs() < 1e-6,
+                "D2-R3-1: stalled/parked engine must not drain engine_health (got {:.4})",
+                dmg_park.engine_health
+            );
+        }
     }
 }

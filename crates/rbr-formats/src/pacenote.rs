@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::dls::{DlsCalloutNote, DlsTriggerEntry};
+use crate::dls::{DlsCalloutNote, DlsControlNote, DlsTriggerEntry};
 use crate::ini::IniDoc;
 use crate::reader::decode_latin1;
 use crate::vfs::ContentFingerprint;
@@ -619,11 +619,19 @@ impl PaceNoteCatalog {
         if direct.is_file() {
             return Some(direct);
         }
-        // Case-insensitive lookup fallback for Linux/macOS case-sensitive filesystems.
         let want = filename.to_ascii_lowercase();
+        let want_ogg = (!want.ends_with(".ogg")).then(|| format!("{want}.ogg"));
+        if let Some(ref with_ext) = want_ogg {
+            let p_ext = dir.join(with_ext);
+            if p_ext.is_file() {
+                return Some(p_ext);
+            }
+        }
+        // Case-insensitive lookup fallback for Linux/macOS case-sensitive filesystems.
         let entries = fs::read_dir(dir).ok()?;
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().to_ascii_lowercase() == want {
+            let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if low == want || want_ogg.as_deref() == Some(low.as_str()) {
                 return Some(entry.path());
             }
         }
@@ -684,7 +692,7 @@ impl PaceNoteCatalog {
         if prefix_and && let Some(p) = self.resolve_sound("and.ogg") {
             clips.push(p);
         }
-        clips.extend(self.resolve_note_clips(id));
+        clips.extend(self.resolve_note_clips_for_flags(id, note_flags));
         if (note_flags & flags::LONG) != 0
             && let Some(p) = self.resolve_sound("long.ogg")
         {
@@ -740,7 +748,7 @@ impl PaceNoteCatalog {
     /// Resolves the ordered list of `.ogg` voice clips for a pacenote `(id, flags, optional_next_dist)`.
     #[must_use]
     pub fn sound_clips_for(&self, id: u32, note_flags: u32, distance_after_m: Option<f32>) -> Vec<PathBuf> {
-        let snapped = distance_after_m.and_then(snap_retail_distance);
+        let snapped = distance_after_m.and_then(|m| self.quantize_distance_m(m));
         let trailing_link = if (note_flags & flags::STICKY) == 0 && snapped.is_some_and(|s| s <= 10) {
             Some(if id == 27 { "onto.ogg" } else { "into.ogg" })
         } else {
@@ -748,6 +756,67 @@ impl PaceNoteCatalog {
         };
         let explicit_dist = snapped.filter(|&s| s >= 30).map(|s| s as f32);
         self.sound_clips_for_retail(id, note_flags, false, trailing_link, explicit_dist)
+    }
+
+    /// Snaps a positive straight distance in meters to the active catalog's range bucket table
+    /// (`D1-4`), honoring `config/ranges/Extended.ini` buckets (`40, 60, 80, 120, 140, 160, 180,
+    /// 250, 350, 450` m, etc.) filtered to clips shipped in `self.voice_dir`, and falling back to
+    /// retail's 16-bucket table (`RETAIL_DISTANCE_BUCKETS`).
+    #[must_use]
+    pub fn quantize_distance_m(&self, meters: f32) -> Option<u32> {
+        if !meters.is_finite() || meters <= 0.0 {
+            return None;
+        }
+        // Short link distances (`< 22.5 m`) retain exact retail `10 m` (`INTO`/`ONTO`) and `15 m` (`AND`) thresholds.
+        if meters < 22.5 {
+            return snap_retail_distance(meters);
+        }
+        let mut candidates: Vec<u32> = if !self.range_buckets.is_empty() {
+            let with_clips: Vec<u32> = self
+                .range_buckets
+                .iter()
+                .copied()
+                .filter(|&b| b >= 30 && self.resolve_sound(&format!("{b}.ogg")).is_some())
+                .collect();
+            if !with_clips.is_empty() {
+                with_clips
+            } else if self.voice_dir.is_none() {
+                self.range_buckets
+                    .iter()
+                    .copied()
+                    .filter(|&b| b >= 30)
+                    .collect()
+            } else {
+                RETAIL_DISTANCE_BUCKETS
+                    .iter()
+                    .copied()
+                    .filter(|&b| b >= 30)
+                    .collect()
+            }
+        } else {
+            RETAIL_DISTANCE_BUCKETS
+                .iter()
+                .copied()
+                .filter(|&b| b >= 30)
+                .collect()
+        };
+        if candidates.is_empty() {
+            return snap_retail_distance(meters);
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        if meters <= candidates[0] as f32 {
+            return Some(candidates[0]);
+        }
+        for w in candidates.windows(2) {
+            let a = w[0] as f32;
+            let b = w[1] as f32;
+            if meters <= b {
+                let t = (meters - a) / (b - a);
+                return Some(if t < 0.5 { w[0] } else { w[1] });
+            }
+        }
+        candidates.last().copied()
     }
 
     /// Resolves a straight distance in meters (`>= 30 m`) to the nearest numeric distance clip
@@ -760,54 +829,56 @@ impl PaceNoteCatalog {
         if !meters.is_finite() || meters < 22.5 {
             return None;
         }
-        let candidates: &[u32] = if !self.range_buckets.is_empty() {
-            &self.range_buckets
-        } else {
-            &[
-                30, 40, 50, 60, 70, 80, 100, 120, 150, 200, 250, 300, 400, 500, 600, 700, 800, 900,
-                1000,
-            ]
-        };
-        let mut best: Option<(f32, PathBuf)> = None;
-        for &b in candidates {
-            if b < 30 {
-                continue;
-            }
-            let Some(p) = self.resolve_sound(&format!("{b}.ogg")) else {
-                continue;
-            };
-            let diff = (meters - b as f32).abs();
-            if best.as_ref().is_none_or(|(bd, _)| diff < *bd) {
-                best = Some((diff, p));
-            }
-        }
-        if let Some((_, p)) = best {
+        if let Some(bucket) = self.quantize_distance_m(meters).filter(|&b| b >= 30)
+            && let Some(p) = self.resolve_sound(&format!("{bucket}.ogg"))
+        {
             return Some(p);
         }
         let bucket = quantize_callout_distance(meters)?;
         self.resolve_sound(&format!("{bucket}.ogg"))
     }
 
-    /// Resolves all ordered voice clip paths (`Snd0..SndN`) for `note_id` actually present in the
-    /// active voice pack.
+    /// Resolves ONE selected voice take (`Snd0..SndN`) for `(note_id, note_flags)` matching
+    /// `PaceNote.dll!0x10033833..0x10033870` (`D1-2`): when `HAS_TAKE` (`0x0008`) is set, selects
+    /// `take_idx = (note_flags >> 16) & 7`, else take `0`, falling back to the first present take.
     #[must_use]
-    pub fn resolve_note_clips(&self, note_id: u32) -> Vec<PathBuf> {
+    pub fn resolve_note_clips_for_flags(&self, note_id: u32, note_flags: u32) -> Vec<PathBuf> {
         let Some(def) = self.defs.get(&note_id) else {
             return Vec::new();
         };
-        let mut clips = Vec::new();
+        let take_idx = if (note_flags & flags::HAS_TAKE) != 0 {
+            ((note_flags >> 16) & 7) as usize
+        } else {
+            0
+        };
         if !def.sound_files.is_empty() {
+            if let Some(sf) = def.sound_files.get(take_idx)
+                && let Some(p) = self.resolve_sound(sf)
+            {
+                return vec![p];
+            }
+            if let Some(sf) = def.sound_files.first()
+                && let Some(p) = self.resolve_sound(sf)
+            {
+                return vec![p];
+            }
             for sf in &def.sound_files {
                 if let Some(p) = self.resolve_sound(sf) {
-                    clips.push(p);
+                    return vec![p];
                 }
             }
         } else if let Some(sf) = &def.sound_file
             && let Some(p) = self.resolve_sound(sf)
         {
-            clips.push(p);
+            return vec![p];
         }
-        clips
+        Vec::new()
+    }
+
+    /// Resolves the default voice take (`Snd0`) for `note_id` actually present in the active voice pack.
+    #[must_use]
+    pub fn resolve_note_clips(&self, note_id: u32) -> Vec<PathBuf> {
+        self.resolve_note_clips_for_flags(note_id, 0)
     }
 }
 
@@ -851,6 +922,8 @@ pub struct StagePaceNoteOverrides {
     pub stage_spec: String,
     pub style: Option<String>,
     pub notes: Vec<DlsCalloutNote>,
+    /// `PaceNote.dll` dynamic callout control notes (`0x0fea`/`0x0feb`/`0x0ff5`/`0x0ff6`, `D1-1`).
+    pub control_notes: Vec<DlsControlNote>,
 }
 
 impl StagePaceNoteOverrides {
@@ -894,11 +967,25 @@ impl StagePaceNoteOverrides {
     /// Serializes this override set into BTB / `PaceNote.dll` wire-compatible INI text.
     #[must_use]
     pub fn to_btb_ini_string(&self, catalog: &PaceNoteCatalog) -> String {
-        let mut sorted = self.notes.clone();
-        sorted.retain(|n| n.distance_m.is_finite() && !(0x0fea..=0x0fff).contains(&n.note_id));
-        sorted.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        let mut trigs: Vec<DlsTriggerEntry> = Vec::with_capacity(self.notes.len() + self.control_notes.len());
+        for &note in &self.notes {
+            if note.distance_m.is_finite() && !(0x0fea..=0x0fff).contains(&note.note_id) {
+                trigs.push(DlsTriggerEntry::from_callout_note(
+                    note,
+                    catalog.standard_fallback_id(note.note_id),
+                ));
+            }
+        }
+        for &cn in &self.control_notes {
+            if cn.distance_m.is_finite()
+                && matches!(cn.note_id, 0x0fea | 0x0feb | 0x0ff5 | 0x0ff6)
+            {
+                trigs.push(DlsTriggerEntry::from_control_note(cn));
+            }
+        }
+        trigs.sort_by(|a, b| a.distance_m().total_cmp(&b.distance_m()));
 
-        let mut out = String::with_capacity(128 + sorted.len() * 52);
+        let mut out = String::with_capacity(128 + trigs.len() * 52);
         out.push_str("[META]\n");
         out.push_str("version=1\n");
         out.push_str(&format!(
@@ -911,13 +998,9 @@ impl StagePaceNoteOverrides {
             out.push_str(&format!("style={}\n", style.trim()));
         }
         out.push_str("\n[PACENOTES]\n");
-        out.push_str(&format!("count={}\n", sorted.len()));
+        out.push_str(&format!("count={}\n", trigs.len()));
 
-        for (i, note) in sorted.iter().enumerate() {
-            let trig = DlsTriggerEntry::from_callout_note(
-                *note,
-                catalog.standard_fallback_id(note.note_id),
-            );
+        for (i, trig) in trigs.iter().enumerate() {
             out.push_str(&format!(
                 "\n[P{i}]\ntype={}\ndistance={:.3}\nflag={}\n",
                 trig.field0,
@@ -960,6 +1043,7 @@ impl StagePaceNoteOverrides {
         }
 
         let mut notes = Vec::with_capacity(count.min(4096));
+        let mut control_notes = Vec::new();
         for i in 0..count {
             let sec_name = format!("P{i}");
             let Some(sec) = doc.section(&sec_name) else {
@@ -980,6 +1064,10 @@ impl StagePaceNoteOverrides {
                 field1: raw_flags,
                 field2: dist.max(0.0).to_bits(),
             };
+            if let Some(cn) = trig.as_control_note() {
+                control_notes.push(cn);
+                continue;
+            }
             let id = trig.note_id();
             if matches!(id, 21 | 23 | 24) || (0x0fea..=0x0fff).contains(&id) {
                 continue;
@@ -991,11 +1079,13 @@ impl StagePaceNoteOverrides {
             });
         }
         notes.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        control_notes.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
 
         Ok(Self {
             stage_spec,
             style,
             notes,
+            control_notes,
         })
     }
 
@@ -1320,7 +1410,10 @@ fn parse_package_ini(
             }
         }
         let snd = sound_files.first().cloned();
-        let link_hint = sec.get_unquoted("link").map(|raw_l| {
+        // Per `PaceNote.dll!0x10033da0..0x10033fc1` & `doc/config/pacenotes.ini:91-114` (`D1-3`):
+        // absent or empty `link=` means the note is skipped in distance calculation and emits no
+        // short link before it (`PaceNoteLinkHint::Suppress`).
+        let link_hint = sec.get_unquoted("link").map_or(PaceNoteLinkHint::Suppress, |raw_l| {
             let cleaned = strip_ini_comment(raw_l).to_ascii_uppercase();
             if cleaned.is_empty() || matches!(cleaned.as_str(), "NONE" | "OFF" | "FALSE" | "0") {
                 PaceNoteLinkHint::Suppress
@@ -1350,9 +1443,7 @@ fn parse_package_ini(
                 existing.sound_file = snd;
                 existing.sound_files = sound_files;
             }
-            if let Some(lh) = link_hint {
-                existing.link_hint = lh;
-            }
+            existing.link_hint = link_hint;
             if category != PaceNoteCategory::Other {
                 existing.category = category;
             }
@@ -1412,7 +1503,7 @@ fn parse_package_ini(
                     short_code,
                     sound_file: snd,
                     sound_files,
-                    link_hint: link_hint.unwrap_or(PaceNoteLinkHint::Default),
+                    link_hint,
                     severity: sev,
                     direction: dir,
                     category,
@@ -1488,6 +1579,8 @@ fn default_rbr_note_defs() -> HashMap<u32, PaceNoteDef> {
                 sound_files: snd.into_iter().map(str::to_string).collect(),
                 link_hint: if id == 27 {
                     PaceNoteLinkHint::Onto
+                } else if matches!(id, 15 | 22 | 29 | 30 | 31) {
+                    PaceNoteLinkHint::Suppress
                 } else {
                     PaceNoteLinkHint::Default
                 },
@@ -1667,6 +1760,12 @@ mod tests {
                     distance_m: 48.0,
                 },
             ],
+            control_notes: vec![DlsControlNote {
+                note_id: 0x0ff5,
+                flags: flags::STICKY,
+                distance_m: 35.0,
+                value: -1.25,
+            }],
         };
         let saved_path = ov.save_for_stage(&tmp, &cat).expect("save overrides");
         assert!(saved_path.is_file());
@@ -1678,6 +1777,10 @@ mod tests {
             .expect("override present");
         assert_eq!(loaded.style.as_deref(), Some("Numeric"));
         assert_eq!(loaded.notes.len(), 3);
+        assert_eq!(loaded.control_notes.len(), 1);
+        assert_eq!(loaded.control_notes[0].note_id, 0x0ff5);
+        assert_eq!(loaded.control_notes[0].flags, flags::STICKY);
+        assert!((loaded.control_notes[0].value - (-1.25)).abs() < 1e-3);
         // Sorted ascending by distance_m!
         assert_eq!(loaded.notes[0].note_id, 8);
         assert_eq!(loaded.notes[0].flags, flags::TIGHTENS_BAD | flags::NARROWS);
@@ -1782,6 +1885,42 @@ mod tests {
         //    when no native override exists, and prefers native saves when both exist.
         let tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test_my_pacenotes_fallback");
+        // D1-2: Multi-take note selects ONE take via HAS_TAKE ((flags >> 16) & 7), never all takes.
+        let tmp_snd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_pacenote_d1_single_take");
+        let _ = std::fs::remove_dir_all(&tmp_snd);
+        std::fs::create_dir_all(&tmp_snd).unwrap();
+        std::fs::write(tmp_snd.join("jump_a.ogg"), b"a").unwrap();
+        std::fs::write(tmp_snd.join("jump_b.ogg"), b"b").unwrap();
+        let mut take_cat = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
+        take_cat.voice_dir = Some(tmp_snd.clone());
+        take_cat.defs.insert(150, d_jump.clone());
+        let clips_default = take_cat.resolve_note_clips_for_flags(150, 0);
+        assert_eq!(clips_default.len(), 1);
+        assert!(clips_default[0].ends_with("jump_a.ogg"));
+        let clips_take1 =
+            take_cat.resolve_note_clips_for_flags(150, flags::HAS_TAKE | (1u32 << 16));
+        assert_eq!(clips_take1.len(), 1);
+        assert!(clips_take1[0].ends_with("jump_b.ogg"));
+        let _ = std::fs::remove_dir_all(&tmp_snd);
+
+        // D1-3: Omitted `link=` parses as `Suppress` (not `Default`), and D1-4 `Extended.ini` 80 m bucket resolves.
+        let ini_omitted = b"[PACENOTE::BLIND_TEST]\nid=302\nSnd0=blind\n";
+        let mut om_defs = HashMap::new();
+        parse_package_ini(ini_omitted, PaceNoteCategory::Cautions, false, &strings, &mut om_defs);
+        assert_eq!(om_defs[&302].link_hint, PaceNoteLinkHint::Suppress);
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("Plugins/PaceNote/sounds/english/male/steve/80.ogg").is_file() {
+            let steve =
+                PaceNoteCatalog::load_with_options(&root, Some("english/male/steve"), Some("Numeric"));
+            assert_eq!(steve.quantize_distance_m(80.0), Some(80));
+            assert_eq!(steve.quantize_distance_m(40.0), Some(40));
+            assert_eq!(steve.quantize_distance_m(120.0), Some(120));
+            assert_eq!(steve.defs[&302].link_hint, PaceNoteLinkHint::Suppress);
+            assert_eq!(steve.defs[&27].link_hint, PaceNoteLinkHint::Onto);
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
         let saves = tmp.join("saves");
         let game = tmp.join("game");
@@ -1812,6 +1951,7 @@ mod tests {
                 flags: 0,
                 distance_m: 80.0,
             }],
+            control_notes: Vec::new(),
         };
         native
             .save(&StagePaceNoteOverrides::override_path(&saves, "Maps/track-41_O"), &cat)

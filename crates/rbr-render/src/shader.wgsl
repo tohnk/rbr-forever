@@ -265,15 +265,20 @@ fn eval_btb_rx_scattering(
         0.0,
         abs(frame.scatter_hg_c63.x) < 1e-6 || denom <= 1e-5,
     );
-    let safe_brm = select(brm, vec3<f32>(1.0), abs(brm) < vec3<f32>(1e-10));
+    // Exact `rbr_rx.dll!0x10019e53..0x10019ed0` (`D4-11`): `CScattering::Apply` computes
+    // `vOneOverBetaRM = 1.0 / vBetaRayleigh` (not `1.0 / vBetaRayleighMie`), recovered cleanly
+    // from `beta_dr_c59 = beta_r * (3 / (16 * pi))` (`3 / (16 * pi) = 0.059683104`) without
+    // changing the frame uniform layout.
+    let beta_r = frame.scatter_beta_dr_c59.rgb / 0.059683104;
+    let safe_br = select(beta_r, vec3<f32>(1.0), abs(beta_r) < vec3<f32>(1e-10));
     let sun_term = frame.scatter_sun_c55.rgb * frame.scatter_sun_c55.w;
-    // `scattering.h:33-38, 45`: `temp = 1 - ext_exp` -> `-inscatter = (mie+rayleigh)*(ext_exp-1)/brm * insc_mult * sun`
+    // `scattering.h:33-38, 45`: `temp = 1 - ext_exp` -> `-inscatter = (mie+rayleigh)*(ext_exp-1)/beta_r * insc_mult * sun`
     let neg_inscatter = select(
         (frame.scatter_beta_dr_c59.rgb * phase1 + frame.scatter_beta_dm_c60.rgb * phase2)
-            * ((ext_exp - vec3<f32>(1.0)) / safe_brm)
+            * ((ext_exp - vec3<f32>(1.0)) / safe_br)
             * (frame.scatter_terr_c56.w * sun_term),
         vec3<f32>(0.0),
-        abs(brm) < vec3<f32>(1e-10),
+        abs(beta_r) < vec3<f32>(1e-10),
     );
     let ext_sat = clamp(ext_exp * sun_term, vec3<f32>(0.0), vec3<f32>(1.0));
 
@@ -283,7 +288,7 @@ fn eval_btb_rx_scattering(
     let fog_day_srgb = frame.retail_fog_color.rgb * pow(day_scale, 1.0 / 2.2);
     let fog_col_srgb = mix(fog_day_srgb, vec3<f32>(0.06, 0.07, 0.11), smoothstep(0.0, 1.0, night));
 
-    var res_srgb = pow(clamp(lit_rgb_linear, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    var res_srgb = pow(max(lit_rgb_linear, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
     res_srgb = mix(fog_col_srgb, res_srgb, fog);
     res_srgb *= ext_sat;
     res_srgb += clamp(neg_inscatter * pow(day_scale, 1.0 / 2.2), vec3<f32>(0.0), vec3<f32>(0.25));
@@ -426,9 +431,9 @@ fn vs_main(in: VsIn, inst: InstIn) -> VsOut {
         let sun_l = normalize(frame.sun_dir.xyz);
         let ndl = max(dot(world_n, sun_l), 0.0);
         if (frame.cam_fwd.w > 1.5) {
-            // Exact `BTB_Diffuse*.fx` per-material ambient + sun (`rbr_rx.dll!0x10015890`),
-            // matching non-instanced BTB batches and `BTB_DiffuseBump/Specular*.fx` identically.
-            let btb_shade = clamp(draw.spec_color.rgb + vec3<f32>(ndl), vec3<f32>(0.0), vec3<f32>(1.0));
+            // Exact `BTB_Diffuse*.fx` per-material ambient + sun (`rbr_rx.dll!0x10015890`, `D4-9`):
+            // no premature `<= 1.0` saturate (`scattering.h:46` saturates at the end).
+            let btb_shade = max(draw.spec_color.rgb + vec3<f32>(ndl), vec3<f32>(0.0));
             v_color = vec4<f32>(btb_shade, in.color.a);
         } else {
             let hemi = world_n.y * 0.5 + 0.5;
@@ -760,9 +765,12 @@ fn shade_surface(
     let scatter_mode = u32(frame.cam_fwd.w + 0.5);
     var retail_fog_applied = false;
     if (btb_mode == 4u) {
-        // BTB_DiffuseMultiplyAdd.fx / BTB_DiffuseMultiplyAddVertLerp.fx:
-        // color *= multiplierTexture; color += additiveTexture.
-        surface = surface * s2.rgb + s3.rgb;
+        // BTB_DiffuseMultiplyAdd.fx / BTB_DiffuseMultiplyAddVertLerp.fx (`D4-5`):
+        // evaluate `color *= multiplierTexture; color += additiveTexture` in gamma-encoded sRGB.
+        let s_srgb = pow(max(surface, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+        let m_srgb = pow(max(s2.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+        let a_srgb = pow(max(s3.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+        surface = pow(max(s_srgb * m_srgb + a_srgb, vec3<f32>(0.0)), vec3<f32>(2.2));
     }
 
     let to_eye = frame.eye_pos.xyz - in.world_pos;
@@ -819,9 +827,10 @@ fn shade_surface(
         let lit_surface = mix(surface * in.color.rgb, frame.car_wear_mud.rgb, mud_w);
         let ndl = max(dot(n_geom, sun_l), 0.0);
         let hemi = n_geom.y * 0.5 + 0.5;
-        let has_mat_scales = (draw.spec_color.r + draw.spec_color.g + draw.spec_color.b) > 0.001;
-        let mat_ka = select(1.0, max(draw.spec_color.r, 0.05), has_mat_scales);
-        let mat_kd = select(1.0, max(draw.spec_color.g, 0.05), has_mat_scales);
+        let has_ct_authored = draw.uv_scroll_spec.z >= 0.0;
+        let has_mat_scales = has_ct_authored || (draw.spec_color.r + draw.spec_color.g + draw.spec_color.b) > 0.001;
+        let mat_ka = select(1.0, max(draw.spec_color.r, 0.0), has_mat_scales);
+        let mat_kd = select(1.0, max(draw.spec_color.g, 0.0), has_mat_scales);
         let mat_kf = select(1.0, max(draw.spec_color.b, 0.0), has_mat_scales);
         // Retail `CShaderCarBase` (`HedgeHog3D.dll!0x1007ba92..0x1007bc34`):
         // `c80.x = Ka * max(sun_vis, 0.7) * amb_scale`, `c80.y = Kd * diff_scale * sun_vis`,
@@ -871,13 +880,22 @@ fn shade_surface(
             // `CarTexture` / `CarTire` / `CarTextureNoDirt` / `CarColor*`: ZERO specular, ZERO EnvCube.
         } else {
             let base_gloss = max(draw.extra.y, 12.0);
-            let ct_b = select(1.3, draw.uv_scroll_spec.z, draw.uv_scroll_spec.z > 0.001);
-            let ct_m = select(35.0, draw.uv_scroll_spec.w, draw.uv_scroll_spec.w > 0.001);
-            // Retail `CShaderCarBase` (`0x1007b55d`, `0x1007ba92`): `CookTorranceM` controls lobe
-            // tightness (`inv_m2 = 1 / m^2`) and `CookTorranceB` + `sun_vis^2` scale specular gain.
-            let m_tight = clamp(ct_m / 35.0, 0.35, 2.5);
-            let shininess = base_gloss * m_tight * (1.0 + wetness * 0.40);
-            let ct_b_scale = clamp(ct_b / 1.3, 0.15, 3.0);
+            let ct_b = select(1.3, max(draw.uv_scroll_spec.z, 0.0), has_ct_authored);
+            let ct_m = select(35.0, max(draw.uv_scroll_spec.w, 0.0), draw.uv_scroll_spec.w >= 0.0);
+            // Retail `CShaderCarBase` (`HedgeHog3D.dll!0x1007b55d`, `0x1007b792..0x1007b7ce`,
+            // `D4-1` & `D4-6`): `CookTorranceM` is Beckmann roughness `m` (`inv_m2 = 1 / m^2` when
+            // `m > 0`, `1.0` when `m == 0`; smaller `m` = exponentially tighter highlight via exact
+            // Beckmann-to-Blinn-Phong equivalence `alpha_p = 2/m^2 - 2`, while default `m > 1.0`
+            // inherits semantic `base_gloss`). `CookTorranceB == 0` or `CookTorranceKs == 0`
+            // cleanly zeroes specular without artificial floors.
+            let inv_m2 = select(1.0, 1.0 / (ct_m * ct_m), ct_m > 1e-4);
+            let m_shininess = select(
+                clamp(2.0 * inv_m2 - 2.0, 4.0, 256.0),
+                base_gloss,
+                ct_m > 1.0,
+            );
+            let shininess = m_shininess * (1.0 + wetness * 0.40);
+            let ct_b_scale = clamp(ct_b / 1.3, 0.0, 3.0);
             let spec_sun = max(car_sun_vis * car_sun_vis, 0.04);
             let spec_pow = pow(max(dot(n_geom, h), 0.0), shininess)
                 * shadow_vis * spec_sun * ct_b_scale * day_scale;
@@ -885,11 +903,17 @@ fn shade_surface(
             let fmin = draw.car_shader_params.x;
             let fmax = draw.car_shader_params.y;
             let fpow = max(draw.car_shader_params.z, 0.5);
-            let ct_ks = draw.car_shader_params.w;
+            let ct_ks = max(draw.car_shader_params.w, 0.0);
+            let ct_spec_zero = has_ct_authored && (ct_b <= 1e-4 || ct_ks <= 1e-4);
 
             if (shader_class == 5u || shader_class == 6u) {
                 // `CarRim` / `CarLight` (`5u`) & `CarPlastic` (`6u`): specular ONLY, ZERO EnvCube!
-                let spec_s = (0.14 + 0.30 * ct_ks + wetness * 0.08) * (1.0 - mud_w);
+                let raw_spec_s = select(
+                    (0.14 + 0.30 * ct_ks + wetness * 0.08),
+                    (0.55 * ct_ks + wetness * 0.08),
+                    has_ct_authored,
+                );
+                let spec_s = select(raw_spec_s * (1.0 - mud_w), 0.0, ct_spec_zero);
                 coated += vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_s);
             } else {
                 let refl_dir_raw = reflect(-v, n_geom);
@@ -930,7 +954,12 @@ fn shade_surface(
                         0.0,
                         0.95,
                     );
-                    let spec_s = clamp((0.18 + 0.30 * ct_ks + wetness * 0.10) * clearcoat_mask, 0.0, 0.85);
+                    let raw_spec = select(0.18 + 0.30 * ct_ks, 0.62 * ct_ks, has_ct_authored);
+                    let spec_s = select(
+                        clamp((raw_spec + wetness * 0.10) * clearcoat_mask, 0.0, 0.85),
+                        0.0,
+                        ct_spec_zero,
+                    );
                     coated += vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_s) + refl_col * fresnel;
                     if (draw.flags.y < 0.5) {
                         alpha = 1.0;
@@ -943,7 +972,8 @@ fn shade_surface(
                         0.0,
                         0.90,
                     );
-                    let spec_s = clamp(0.16 + 0.28 * ct_ks, 0.0, 0.80);
+                    let raw_spec = select(0.16 + 0.28 * ct_ks, 0.56 * ct_ks, has_ct_authored);
+                    let spec_s = select(clamp(raw_spec, 0.0, 0.80), 0.0, ct_spec_zero);
                     coated += vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_s) + refl_col * fresnel;
                     if (draw.flags.y < 0.5) {
                         alpha = 1.0;
@@ -956,7 +986,12 @@ fn shade_surface(
                     let rc_c = min(refl_col, vec3<f32>(2.0));
                     let glass_env = (rc_c * rc_c)
                         * (0.55 * lin_fresnel * mat_kf * clearcoat_keep * (1.0 + wetness * 0.25));
-                    let spec_s = (0.24 + 0.26 * ct_ks + wetness * 0.12) * clearcoat_keep;
+                    let raw_spec = select(0.24 + 0.26 * ct_ks, 0.68 * ct_ks, has_ct_authored);
+                    let spec_s = select(
+                        (raw_spec + wetness * 0.12) * clearcoat_keep,
+                        0.0,
+                        ct_spec_zero,
+                    );
                     coated += vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_s) + glass_env;
                     if (alpha > 0.01 && alpha < 0.99) {
                         alpha = clamp(alpha + 0.5 * lin_fresnel * clearcoat_keep, alpha, 1.0);
@@ -1020,30 +1055,40 @@ fn shade_surface(
             use_bump,
         );
         let ndl = max(dot(n_eff, sun_l), 0.0);
-        var btb_base_lit: vec3<f32>;
+        // Exact `BTB_Diffuse*Specular*.fx` (`D4-5` & `D4-9`):
+        // - `specularLevel = 0.5` on non-VertLerp (`BTB_DiffuseSpecular.fx:119`, `BTB_DiffuseBumpSpecular.fx:161`)
+        // - `specularLevel = 0.2` on `*VertLerp` (`BTB_DiffuseSpecularVertLerp.fx:146`, `BTB_DiffuseBumpSpecularVertLerp.fx:186`, `draw.flags.x > 1.5`)
+        // - Evaluate `color.xyz * (ambient + diff) + specularMap * sp * specularLevel` in gamma-encoded
+        //   sRGB (with NO premature `<= 1.0` clamp on `ambient + diff`) so specular lobes aren't
+        //   widened 2.2x by `pow(..., 1/2.2)`.
+        let spec_level = select(0.5, 0.2, draw.flags.x > 1.5);
+        let sp = select(0.0, pow(max(dot(n_eff, h), 0.0), max(draw.extra.y, 1.0)), use_spec);
+        var btb_rgb: vec3<f32>;
         if (scatter_mode == 2u) {
-            // Exact `BTB_Diffuse*.fx` unified lighting (`rbr_rx.dll!0x10015890`, `0x10015600`):
-            // `color.xyz *= saturate(material.ambient + max(0, dot(N, -SunDir)))` in sRGB space.
             let mat_amb = clamp(draw.spec_color.rgb, vec3<f32>(0.0), vec3<f32>(2.0));
-            let srgb_light = clamp(mat_amb + vec3<f32>(ndl * shadow_vis), vec3<f32>(0.0), vec3<f32>(1.0));
-            btb_base_lit = pow(srgb_light, vec3<f32>(2.2)) * day_scale
-                + vec3<f32>(0.012, 0.014, 0.022) * night;
+            let srgb_light = max(mat_amb + vec3<f32>(ndl * shadow_vis), vec3<f32>(0.0));
+            let day_srgb = pow(day_scale, 1.0 / 2.2);
+            let surf_srgb = pow(max(surface, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+            let s3_srgb = pow(max(s3.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+            let lit_srgb = surf_srgb * srgb_light * day_srgb
+                + s3_srgb * (sp * spec_level * shadow_vis * day_srgb);
+            btb_rgb = pow(max(lit_srgb, vec3<f32>(0.0)), vec3<f32>(2.2))
+                + surface * vec3<f32>(0.012, 0.014, 0.022) * night;
         } else {
             let hemi = n_eff.y * 0.5 + 0.5;
             let amb = pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * ((0.48 + 0.22 * hemi) * day_scale)
                 + vec3<f32>(0.012, 0.014, 0.022) * night;
             let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * (ndl * 0.72 * shadow_vis * day_scale);
-            btb_base_lit = amb + diff;
+            let base_lin = surface * (amb + diff);
+            if (use_spec) {
+                let base_srgb = pow(max(base_lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+                let s3_srgb = pow(max(s3.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+                let lit_srgb = base_srgb + s3_srgb * (sp * spec_level * shadow_vis * pow(day_scale, 1.0 / 2.2));
+                btb_rgb = pow(max(lit_srgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+            } else {
+                btb_rgb = base_lin;
+            }
         }
-        var spec_term = vec3<f32>(0.0);
-        if (use_spec) {
-            let sp = pow(max(dot(n_eff, h), 0.0), max(draw.extra.y, 1.0));
-            // Exact `BTB_DiffuseSpecular.fx:109-121` & `BTB_DiffuseBumpSpecular.fx:143-163`:
-            // `tex2D(specularMap, uvSpec) * pow(max(0, dot(N, H)), SpecularPower) * 0.5`
-            // (INI `SpecularColor` is NEVER multiplied!).
-            spec_term = s3.rgb * (sp * 0.5 * shadow_vis * day_scale);
-        }
-        var btb_rgb = surface * btb_base_lit + spec_term;
         if (wetness > 0.01 && draw.extra.x < 0.5 && draw.flags.y < 0.5) {
             let up_facing = smoothstep(0.72, 0.97, n_eff.y);
             let greenness = clamp((surface.g - max(surface.r, surface.b)) * 4.5, 0.0, 1.0);
@@ -1186,8 +1231,57 @@ fn shade_surface(
                 );
             }
             lit_rgb = stage_rgb;
+        } else if (scatter_mode == 2u) {
+            // Unified BTB `BTB_Diffuse*.fx` path (`D4-9`): matches `BTB_DiffuseBump/Specular`
+            // exactly so ambient stays unshadowed, no premature `<= 1.0` clamp clips `amb + ndl`,
+            // and no shadow/overcast seam appears between adjacent BTB shader tiles.
+            let is_sky_surf = draw.extra.x > 0.5;
+            let n_btb = select(
+                select(-n_geom, n_geom, is_front),
+                n_geom,
+                draw.flags.y > 0.5 || draw.inst_flags.y > 0.5,
+            );
+            let ndl = max(dot(n_btb, sun_l), 0.0);
+            let mat_amb = clamp(draw.spec_color.rgb, vec3<f32>(0.0), vec3<f32>(2.0));
+            let srgb_light = select(
+                max(mat_amb + vec3<f32>(ndl * shadow_vis), vec3<f32>(0.0)),
+                max(in.color.rgb, vec3<f32>(0.0)),
+                is_sky_surf,
+            );
+            var stage_rgb = surface * (pow(srgb_light, vec3<f32>(2.2)) * day_scale
+                + vec3<f32>(0.012, 0.014, 0.022) * night);
+            if (wetness > 0.01 && !is_sky_surf && draw.flags.y < 0.5) {
+                let up_facing = smoothstep(0.72, 0.97, n_btb.y);
+                let greenness = clamp((surface.g - max(surface.r, surface.b)) * 4.5, 0.0, 1.0);
+                let wet_mask = 1.0 - greenness * 0.88;
+                let p_noise = 0.5
+                    + 0.30 * sin(in.world_pos.x * 0.23 + in.world_pos.z * 0.17)
+                    + 0.20 * cos(in.world_pos.x * 0.11 - in.world_pos.z * 0.29);
+                let puddle = smoothstep(0.32, 0.85, p_noise);
+                stage_rgb *= 1.0 - wetness * up_facing * (0.16 + 0.14 * puddle);
+                let ndv = clamp(dot(n_btb, v), 0.0, 1.0);
+                let grazing = pow(1.0 - ndv, 5.0);
+                let tex_grain = clamp(dot(surface, vec3<f32>(0.299, 0.587, 0.114)) * 3.0, 0.30, 1.10);
+                let fresnel_w = clamp(
+                    (0.008 + 0.12 * grazing) * wetness * up_facing * wet_mask
+                        * (0.35 + 0.65 * puddle) * tex_grain,
+                    0.0,
+                    0.22,
+                );
+                let wet_env_lin = mix(sky_horiz_lin, sky_zenith_lin, 0.35) * (0.55 * day_scale)
+                    + vec3<f32>(0.015, 0.018, 0.028) * night;
+                let wet_spec = pow(max(dot(n_btb, h), 0.0), spec_gloss_wet)
+                    * shadow_vis * day_scale
+                    * spec_alpha_wet * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * 0.26;
+                stage_rgb = mix(stage_rgb, wet_env_lin, fresnel_w)
+                    + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
+            }
+            if (!is_sky_surf) {
+                stage_rgb += evaluate_headlights(in.world_pos, n_btb, v, surface, wetness);
+            }
+            lit_rgb = stage_rgb;
         } else {
-            // BTB (`scatter_mode == 2u`) and legacy/synthetic tests (`scatter_mode == 0u`).
+            // Legacy/synthetic tests (`scatter_mode == 0u`).
             let vcol_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
             let is_sky_surf = draw.extra.x > 0.5;
             let baked_vis = select(
@@ -1264,8 +1358,12 @@ fn shade_surface(
             }
         } else if (scatter_mode == 2u) {
             // Exact `rbr_rx.dll!0x100198b0` / `RX_CONTENT/COMMON/FX/scattering.h` linear fog +
-            // Hoffman-Preetham extinction + `clamp(-inscatter, 0.0, 0.25)` for all BTB geometry.
-            final_rgb = eval_btb_rx_scattering(in.world_pos, sun_l, lit_rgb, day_scale, night);
+            // Hoffman-Preetham extinction + `clamp(-inscatter, 0.0, 0.25)` for BTB geometry,
+            // gated by `retail_fog_params.w` so tracks shipping a no-op `<track>/FX/scattering.h`
+            // (`Bareyo`, `Bareyo II`, `rbr_rx.dll!0x1001d622`) return `lit_rgb` untouched (`D4-11`).
+            if (frame.retail_fog_params.w > 0.5) {
+                final_rgb = eval_btb_rx_scattering(in.world_pos, sun_l, lit_rgb, day_scale, night);
+            }
         } else {
             let dist = length(in.world_pos - frame.eye_pos.xyz);
             let fog_start = frame.fog_color.w;

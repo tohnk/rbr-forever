@@ -441,6 +441,7 @@ pub struct StageSession {
     prev_vel_phys: Vec3,
     bov_cooldown_s: f32,
     backfire_cooldown_s: f32,
+    overrun_fallback_cooldown_s: f32,
     impact_cooldown_s: f32,
     suspension_hit_cooldown_s: f32,
     impact_speech_cooldown_s: f32,
@@ -553,6 +554,7 @@ impl StageSession {
             let catalog =
                 PaceNoteCatalog::load_with_options(game_root, voice_pack, pacenote_style);
             let mut pacenotes = PaceNoteScheduler::new(btb.callout_notes, catalog);
+            pacenotes.set_control_notes(btb.control_notes);
             pacenotes.set_callout_lead_s(callout_lead_s);
             let mut sess = Self::from_parts(
                 btb.info.name,
@@ -695,6 +697,7 @@ impl StageSession {
             prev_vel_phys: Vec3::ZERO,
             bov_cooldown_s: 0.0,
             backfire_cooldown_s: 0.0,
+            overrun_fallback_cooldown_s: 0.0,
             impact_cooldown_s: 0.0,
             suspension_hit_cooldown_s: 0.0,
             impact_speech_cooldown_s: 0.0,
@@ -734,6 +737,10 @@ impl StageSession {
     pub fn apply_pacenote_overrides(&mut self, overrides: &StagePaceNoteOverrides) {
         self.pacenotes
             .replace_notes(overrides.notes.clone(), self.start_dist_m);
+        if !overrides.control_notes.is_empty() {
+            self.pacenotes
+                .set_control_notes(overrides.control_notes.clone());
+        }
     }
 
     fn clear_outside_assistance_and_cinematics(&mut self) {
@@ -781,6 +788,7 @@ impl StageSession {
         self.prev_vel_phys = Vec3::ZERO;
         self.bov_cooldown_s = 0.0;
         self.backfire_cooldown_s = 0.0;
+        self.overrun_fallback_cooldown_s = 0.0;
         self.impact_cooldown_s = 0.0;
         self.suspension_hit_cooldown_s = 0.0;
         self.impact_speech_cooldown_s = 0.0;
@@ -986,6 +994,7 @@ impl StageSession {
             prev_vel_phys: self.prev_vel_phys,
             bov_cooldown_s: self.bov_cooldown_s,
             backfire_cooldown_s: self.backfire_cooldown_s,
+            overrun_fallback_cooldown_s: self.overrun_fallback_cooldown_s,
             impact_cooldown_s: self.impact_cooldown_s,
             suspension_hit_cooldown_s: self.suspension_hit_cooldown_s,
             impact_speech_cooldown_s: self.impact_speech_cooldown_s,
@@ -1045,6 +1054,7 @@ impl StageSession {
         self.prev_vel_phys = snap.prev_vel_phys;
         self.bov_cooldown_s = snap.bov_cooldown_s;
         self.backfire_cooldown_s = snap.backfire_cooldown_s;
+        self.overrun_fallback_cooldown_s = snap.overrun_fallback_cooldown_s;
         self.impact_cooldown_s = snap.impact_cooldown_s;
         self.suspension_hit_cooldown_s = snap.suspension_hit_cooldown_s;
         self.impact_speech_cooldown_s = snap.impact_speech_cooldown_s;
@@ -1162,6 +1172,7 @@ impl StageSession {
         self.prev_vel_phys = Vec3::ZERO;
         self.bov_cooldown_s = 0.0;
         self.backfire_cooldown_s = 0.0;
+        self.overrun_fallback_cooldown_s = 0.0;
         self.impact_cooldown_s = 0.0;
         self.suspension_hit_cooldown_s = 0.0;
         self.impact_speech_cooldown_s = 0.0;
@@ -1450,6 +1461,7 @@ impl StageSession {
         self.total_steps = self.total_steps.wrapping_add(1);
         self.bov_cooldown_s = (self.bov_cooldown_s - dt).max(0.0);
         self.backfire_cooldown_s = (self.backfire_cooldown_s - dt).max(0.0);
+        self.overrun_fallback_cooldown_s = (self.overrun_fallback_cooldown_s - dt).max(0.0);
         self.impact_cooldown_s = (self.impact_cooldown_s - dt).max(0.0);
         self.suspension_hit_cooldown_s = (self.suspension_hit_cooldown_s - dt).max(0.0);
         self.impact_speech_cooldown_s = (self.impact_speech_cooldown_s - dt).max(0.0);
@@ -1497,17 +1509,41 @@ impl StageSession {
             self.prev_gear_idx = vehicle.gear_idx;
         }
 
+        let redline_rpm = if vehicle.engine_rpm_limit.is_finite() && vehicle.engine_rpm_limit > 1_000.0
+        {
+            vehicle.engine_rpm_limit
+        } else {
+            8_000.0
+        };
+        let bov_rpm_thresh = (redline_rpm * 0.5625).min(4_500.0);
+        let overrun_backfire_thresh = redline_rpm * 0.675;
+        if vehicle.als_backfire_active && self.backfire_cooldown_s <= 0.0 {
+            let intensity = if vehicle.als_backfire_intensity > 0.0 {
+                vehicle.als_backfire_intensity.clamp(0.25, 1.0)
+            } else {
+                ((vehicle.engine_rpm - redline_rpm * 0.45) / (redline_rpm * 0.50)).clamp(0.30, 1.0)
+            };
+            events.push(StageEvent::ExhaustBackfire { intensity });
+            self.backfire_cooldown_s = 0.12;
+        }
         if self.prev_throttle > 0.55
             && inputs.throttle < 0.15
-            && vehicle.engine_rpm > 4500.0
+            && vehicle.engine_rpm > bov_rpm_thresh
             && self.bov_cooldown_s <= 0.0
         {
-            let intensity = ((vehicle.engine_rpm - 4000.0) / 3500.0).clamp(0.25, 1.0);
+            let intensity =
+                ((vehicle.engine_rpm - redline_rpm * 0.50) / (redline_rpm * 0.44)).clamp(0.25, 1.0);
             events.push(StageEvent::TurboBlowOff { intensity });
             self.bov_cooldown_s = 0.65;
-            if vehicle.engine_rpm > 5400.0 && self.backfire_cooldown_s <= 0.0 {
+            if vehicle.engine_rpm > overrun_backfire_thresh
+                && self.overrun_fallback_cooldown_s <= 0.0
+                && self.backfire_cooldown_s <= 0.0
+            {
                 events.push(StageEvent::ExhaustBackfire { intensity });
-                self.backfire_cooldown_s = 1.1;
+                // Decouple legacy lift-off overrun throttle-drop cooldown (`1.1 s`) from real
+                // physics `als_backfire_active` crackle pops (`0.12 s` cadence; `D2-R2-4`).
+                self.overrun_fallback_cooldown_s = 1.1;
+                self.backfire_cooldown_s = 0.15;
             }
         }
         self.prev_throttle = inputs.throttle;

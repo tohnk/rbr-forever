@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use zip::ZipArchive;
 
-use crate::dls::{DlsCalloutNote, DlsStageMarkers, DlsTriggerEntry};
+use crate::dls::{DlsCalloutNote, DlsControlNote, DlsStageMarkers, DlsTriggerEntry};
 use crate::ini::IniDoc;
 use crate::lbs::LbsDrivelinePoint;
 use crate::{FormatError, Result};
@@ -152,6 +152,8 @@ pub struct BtbStage {
     pub driveline: Vec<LbsDrivelinePoint>,
     pub stage_markers: Option<DlsStageMarkers>,
     pub callout_notes: Vec<DlsCalloutNote>,
+    /// `PaceNote.dll` dynamic callout control notes (`0x0fea`/`0x0feb`/`0x0ff5`/`0x0ff6`, `D1-1`).
+    pub control_notes: Vec<DlsControlNote>,
     /// Lowercased material key -> [`BtbMaterial`].
     pub materials: HashMap<String, BtbMaterial>,
     /// Lowercased texture basename -> [`BtbMatMap`] (`16×16` surface IDs).
@@ -235,7 +237,7 @@ impl BtbStage {
         let sun_dir = load_sun_dir(dir);
         let spawn = load_spawn(dir);
         let driveline = load_driveline(dir);
-        let (stage_markers, callout_notes) = load_pacenotes(dir);
+        let (stage_markers, callout_notes, control_notes) = load_pacenotes(dir);
         let materials = load_materials(dir)?;
         let mat_maps = load_mat_maps(dir);
         let objects = load_objectlist(dir)?;
@@ -248,6 +250,7 @@ impl BtbStage {
             driveline,
             stage_markers,
             callout_notes,
+            control_notes,
             materials,
             mat_maps,
             objects,
@@ -926,7 +929,7 @@ pub fn load_btb_driveline_and_markers(
     stage_dir: &Path,
 ) -> (Vec<LbsDrivelinePoint>, Option<DlsStageMarkers>) {
     let driveline = load_driveline(stage_dir);
-    let (markers, _) = load_pacenotes(stage_dir);
+    let (markers, _, _) = load_pacenotes(stage_dir);
     (driveline, markers)
 }
 
@@ -964,9 +967,11 @@ fn load_driveline(dir: &Path) -> Vec<LbsDrivelinePoint> {
     pts
 }
 
-fn load_pacenotes(dir: &Path) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>) {
+fn load_pacenotes(
+    dir: &Path,
+) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>, Vec<DlsControlNote>) {
     let Ok(bytes) = fs::read(dir.join("pacenotes.ini")) else {
-        return (None, Vec::new());
+        return (None, Vec::new(), Vec::new());
     };
     let doc = IniDoc::parse_bytes(&bytes);
     let count = doc
@@ -980,6 +985,7 @@ fn load_pacenotes(dir: &Path) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>) 
     let mut stop_m = None;
     let mut splits = Vec::new();
     let mut callouts = Vec::new();
+    let mut control_notes = Vec::new();
 
     let mut indexed_secs: Vec<(usize, &crate::ini::IniSection)> = doc
         .sections()
@@ -1017,7 +1023,12 @@ fn load_pacenotes(dir: &Path) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>) 
             field2: dist.to_bits(),
         };
         let id = trig.note_id();
-        // Skip PaceNote plugin control/filename metadata IDs (0x0fea..=0x0fff).
+        // Capture PaceNote.dll dynamic control notes (`0x0fea`/`0x0feb`/`0x0ff5`/`0x0ff6`, `D1-1`),
+        // skipping other metadata IDs (`0x0fec..=0x0fff`).
+        if let Some(cn) = trig.as_control_note() {
+            control_notes.push(cn);
+            continue;
+        }
         if (0x0fea..=0x0fff).contains(&id) {
             continue;
         }
@@ -1044,6 +1055,7 @@ fn load_pacenotes(dir: &Path) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>) 
 
     splits.sort_by(f32::total_cmp);
     callouts.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    control_notes.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
 
     let markers = finish_m.map(|fin| DlsStageMarkers {
         start_m: start_m.unwrap_or(0.0),
@@ -1052,7 +1064,7 @@ fn load_pacenotes(dir: &Path) -> (Option<DlsStageMarkers>, Vec<DlsCalloutNote>) 
         finish_m: fin,
         stop_control_m: stop_m,
     });
-    (markers, callouts)
+    (markers, callouts, control_notes)
 }
 
 fn parse_btb_color3(raw: &str) -> Option<[f32; 3]> {

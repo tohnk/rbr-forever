@@ -1276,6 +1276,7 @@ pub struct ReplayMetadataSidecar {
     pub finish_time_s: f32,
     pub timestamp_unix: u64,
     pub profile: String,
+    pub retired: bool,
 }
 
 impl ReplayMetadataSidecar {
@@ -1287,39 +1288,54 @@ impl ReplayMetadataSidecar {
     #[must_use]
     pub fn load_for(replay_path: &Path) -> Option<Self> {
         let bytes = fs::read(Self::sidecar_path_for(replay_path)).ok()?;
-        let doc = IniDoc::parse_bytes(&bytes);
+        let doc = IniDoc::parse_utf8_or_latin1(&bytes);
         let sec = doc.section("REPLAY")?;
         Some(Self {
-            stage_spec: sec.get_unquoted("stage_spec").unwrap_or("").to_string(),
-            stage_name: sec.get_unquoted("stage_name").unwrap_or("").to_string(),
-            car_name: sec.get_unquoted("car_name").unwrap_or("").to_string(),
-            fia_class: sec.get_unquoted("fia_class").unwrap_or("").to_string(),
-            surface: sec.get_unquoted("surface").unwrap_or("").to_string(),
+            stage_spec: sec.get_unescaped("stage_spec").unwrap_or_default(),
+            stage_name: sec.get_unescaped("stage_name").unwrap_or_default(),
+            car_name: sec.get_unescaped("car_name").unwrap_or_default(),
+            fia_class: sec.get_unescaped("fia_class").unwrap_or_default(),
+            surface: sec.get_unescaped("surface").unwrap_or_default(),
             finish_time_s: sec.get_f32("finish_time_s").unwrap_or(0.0),
             timestamp_unix: sec
                 .get_unquoted("timestamp_unix")
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(0),
-            profile: sec.get_unquoted("profile").unwrap_or("").to_string(),
+            profile: sec.get_unescaped("profile").unwrap_or_default(),
+            retired: sec.get_bool("retired").unwrap_or(false),
         })
     }
 
     pub fn save_for(&self, replay_path: &Path) -> Result<()> {
         let path = Self::sidecar_path_for(replay_path);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let fmt_val = |raw: &str| -> String {
+            let clean = sanitize_tsv_cell(raw);
+            if needs_ini_val_escape(&clean) || clean.contains('\\') {
+                crate::ini::encode_ini_quoted(&clean)
+            } else {
+                clean
+            }
+        };
         let body = format!(
-            "[REPLAY]\nstage_spec={}\nstage_name={}\ncar_name={}\nfia_class={}\nsurface={}\nfinish_time_s={:.3}\ntimestamp_unix={}\nprofile={}\n",
-            sanitize_tsv_cell(&self.stage_spec),
-            sanitize_tsv_cell(&self.stage_name),
-            sanitize_tsv_cell(&self.car_name),
-            sanitize_tsv_cell(&self.fia_class),
-            sanitize_tsv_cell(&self.surface),
+            "[REPLAY]\nstage_spec={}\nstage_name={}\ncar_name={}\nfia_class={}\nsurface={}\nfinish_time_s={:.3}\ntimestamp_unix={}\nprofile={}\nretired={}\n",
+            fmt_val(&self.stage_spec),
+            fmt_val(&self.stage_name),
+            fmt_val(&self.car_name),
+            fmt_val(&self.fia_class),
+            fmt_val(&self.surface),
             if self.finish_time_s.is_finite() {
                 self.finish_time_s.max(0.0)
             } else {
                 0.0
             },
             self.timestamp_unix,
-            sanitize_tsv_cell(&self.profile),
+            fmt_val(&self.profile),
+            u8::from(self.retired),
         );
         let tmp = path.with_extension("ini.tmp");
         fs::write(&tmp, body.as_bytes())?;
@@ -4252,21 +4268,26 @@ mod tests {
         );
         assert_eq!(loaded.recent_for_stage("Maps/track-41_O", 5).len(), 2);
 
-        let rpl_path = tmp.join("replays/test_pb.rbrrpl");
-        let _ = std::fs::create_dir_all(rpl_path.parent().unwrap());
+        let rpl_path = tmp.join("replays/nested/test_pb.rbrrpl");
         let sidecar = ReplayMetadataSidecar {
             stage_spec: "Maps/track-41_O".to_string(),
-            stage_name: "Harwood Forest".to_string(),
-            car_name: "Citroen Xsara WRC".to_string(),
+            stage_name: "Côte d'Arbroz; \"Special\"".to_string(),
+            car_name: "Citroën Xsara WRC".to_string(),
             fia_class: "WRC".to_string(),
             surface: "Gravel".to_string(),
-            finish_time_s: 241.2,
+            finish_time_s: 0.0,
             timestamp_unix: 2000,
-            profile: "DRIVER".to_string(),
+            profile: "Jörg;Test".to_string(),
+            retired: true,
         };
-        sidecar.save_for(&rpl_path).expect("save sidecar");
+        sidecar.save_for(&rpl_path).expect("save sidecar creates parent dir");
         let loaded_sc = ReplayMetadataSidecar::load_for(&rpl_path).expect("load sidecar");
         assert_eq!(loaded_sc, sidecar);
+
+        // D1-14: CamerasIniDoc must also preserve UTF-8 section names via `parse_utf8_or_latin1`.
+        let cam_utf8 = "[CôteCam]\nFOV=1.0\nNear=0.15\nPos=0.0 1.0 0.0\nTarget=0.0 1.0 -5.0\nUp=0.0 1.0 0.0\nshowExterior=1\n";
+        let cam_doc = crate::ini::CamerasIniDoc::parse_bytes(cam_utf8.as_bytes());
+        assert!(cam_doc.get("CôteCam").is_some(), "UTF-8 camera section must round-trip cleanly");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

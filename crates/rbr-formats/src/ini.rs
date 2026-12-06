@@ -452,16 +452,18 @@ impl CarCameraDef {
         fov_x.to_degrees().clamp(45.0, 110.0)
     }
 
-    /// Returns the effective near clip plane:
-    /// - `NGP.dll!0x100089db`: substitutes `0.5 m` when `.ini` `Near <= 0.01` (or non-finite).
-    /// - `HedgeHog3D.dll!0x10066dc0..0x10066e20` (`[0x101b42ec] = 0.1f`): clamps positive
-    ///   authored values `> 0.01` to `[0.1, 2.0]`.
+    /// Returns the effective near clip plane clamped to `[0.1, 2.0]` per
+    /// `HedgeHog3D.dll!0x10066dc8..0x10066e04` (`[0x101b42ec] = 0.1f`).
+    ///
+    /// Note: `NGP.dll!0x100089db` (`<= 0.01 -> 0.5 m`) applies exclusively to `.dls` stage
+    /// cameras inside `rbr_stage_load_dls` (handled in `rbr_formats::dls`), NOT `<car>.ini`
+    /// onboard cameras.
     #[must_use]
     pub fn effective_near(&self) -> f32 {
-        if !self.near.is_finite() || self.near <= 0.01 {
-            0.5
-        } else {
+        if self.near.is_finite() {
             self.near.clamp(0.1, 2.0)
+        } else {
+            0.1
         }
     }
 }
@@ -1092,10 +1094,10 @@ pub struct CamerasIniDoc {
 }
 
 impl CamerasIniDoc {
-    /// Parses all valid camera sections (`Pos` + `Target` present) from INI bytes.
+    /// Parses all valid camera sections (`Pos` + `Target` present) from INI bytes (UTF-8 or Latin-1).
     #[must_use]
     pub fn parse_bytes(bytes: &[u8]) -> Self {
-        let doc = IniDoc::parse_bytes(bytes);
+        let doc = IniDoc::parse_utf8_or_latin1(bytes);
         let mut out = Self::default();
         for sec in doc.sections() {
             let name = sec.name.trim();
@@ -1239,13 +1241,10 @@ impl CarCameraOverrides {
         saves_dir.join("cameras").join("custom_cameras.ini")
     }
 
-    /// Loads the layered camera override set for `car_folder`:
-    /// 1. Built-in 7 `PaceNote.dll` recce presets (`CamBird`..`CamCondor`)
-    /// 2. Read-only `Plugins/Pacenote/cameras.ini` (if present)
-    /// 3. User `<saves_dir>/cameras/custom_cameras.ini` (if present)
-    /// 4. User `<saves_dir>/cameras/<car_slug>.ini` (highest precedence for per-car slots)
+    /// Loads read-only default custom camera presets (`BUILTIN_PACENOTE_CAMERAS` +
+    /// `Plugins/Pacenote/cameras.ini`, excluding user saves) for `[R]` slot reset (`D1-10`).
     #[must_use]
-    pub fn load_for_car(game_root: Option<&Path>, saves_dir: &Path, car_folder: &str) -> Self {
+    pub fn load_default_custom_presets(game_root: Option<&Path>) -> CamerasIniDoc {
         let mut custom_presets = CamerasIniDoc::default();
         for &(name, def) in &BUILTIN_PACENOTE_CAMERAS {
             custom_presets.insert(name.to_string(), def);
@@ -1269,6 +1268,17 @@ impl CarCameraOverrides {
                 }
             }
         }
+        custom_presets
+    }
+
+    /// Loads the layered camera override set for `car_folder`:
+    /// 1. Built-in 7 `PaceNote.dll` recce presets (`CamBird`..`CamCondor`)
+    /// 2. Read-only `Plugins/Pacenote/cameras.ini` (if present)
+    /// 3. User `<saves_dir>/cameras/custom_cameras.ini` (if present)
+    /// 4. User `<saves_dir>/cameras/<car_slug>.ini` (highest precedence for per-car slots)
+    #[must_use]
+    pub fn load_for_car(game_root: Option<&Path>, saves_dir: &Path, car_folder: &str) -> Self {
+        let mut custom_presets = Self::load_default_custom_presets(game_root);
         if let Some(user_custom) = CamerasIniDoc::load(&Self::custom_presets_path(saves_dir)) {
             for (k, v) in user_custom.entries {
                 custom_presets.insert(k, v);
@@ -2471,41 +2481,76 @@ pub fn load_ngp_shift_delta_rpm(game_root: &Path) -> f32 {
     parse_ngp_shift_delta_rpm(&doc)
 }
 
-/// Parses `[NGP] headGasketDurability` from `RichardBurnsRally.ini` (`NGP.dll!0x100e7210`,
-/// `0x100e73a0`; `ReadMe.NGP.txt:126,718`). Default `1.0`, clamped `>= 1.0`.
+/// Exact C `atoi` leading-integer parser (`NGP.dll!0x100735f0` / `0x100e7457`): skips leading
+/// whitespace, consumes an optional `+`/`-` sign and consecutive ASCII digits, stops at the first
+/// non-digit suffix, and returns `0` when empty or non-numeric.
+fn parse_c_atoi(raw: &str) -> i32 {
+    let s = raw.trim_start();
+    let mut chars = s.chars().peekable();
+    let sign = match chars.peek().copied() {
+        Some('-') => {
+            chars.next();
+            -1i64
+        }
+        Some('+') => {
+            chars.next();
+            1i64
+        }
+        _ => 1i64,
+    };
+    let mut acc: i64 = 0;
+    let mut has_digit = false;
+    while let Some(c) = chars.peek().copied() {
+        if let Some(d) = c.to_digit(10) {
+            has_digit = true;
+            acc = acc.saturating_mul(10).saturating_add(i64::from(d));
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if !has_digit {
+        return 0;
+    }
+    sign.saturating_mul(acc)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// Parses `[NGP] headGasketDurability` from `RichardBurnsRally.ini` (`NGP.dll!0x100735f0` `atoi`
+/// -> `0x100e7457` `cmp edi, 1; jle`, `0x100e73a0`; `ReadMe.NGP.txt:126,718`).
+///
+/// Matches C `atoi` leading-integer truncation: values `<= 1` or unparseable return `1.0`
+/// (unpatched retail behavior), and positive values `>= 2` are returned unclamped.
 #[must_use]
 pub fn parse_ngp_head_gasket_durability(doc: &IniDoc) -> f32 {
     let Some(raw) = doc.get_unquoted("NGP", "headGasketDurability") else {
         return 1.0;
     };
-    match raw.trim().parse::<f32>() {
-        Ok(v) if v.is_finite() && v >= 1.0 => v.min(1000.0),
-        _ => 1.0,
-    }
+    let val = parse_c_atoi(raw);
+    if val <= 1 { 1.0 } else { val as f32 }
 }
 
-/// Static retail/NGP tyre skid sound threshold when `[NGP]` keys are omitted from
-/// `RichardBurnsRally.ini` (`RBR!0x007344d8`, `NGP.dll!0x100f1510..0x100f15ee`).
-pub const DEFAULT_NGP_SKID_SOUND_THRESHOLD: f32 = 1.25;
+/// Default NGP 7.5 tyre skid sound threshold when `[NGP]` keys are omitted from
+/// `RichardBurnsRally.ini` (`NGP.dll!0x100f1510..0x100f15ee`: `100` -> `100 / 100.0 = 1.0`,
+/// unconditionally overwriting `.data` `1.25` placeholders at init).
+pub const DEFAULT_NGP_SKID_SOUND_THRESHOLD: f32 = 1.0;
 
 /// Parses `[NGP] tarmacSkidSoundThreshold` and `[NGP] skidSoundThreshold` from
 /// `RichardBurnsRally.ini` (`NGP.dll!0x100f1510..0x100f15ee` patching `RBR!0x004d619b` &
 /// `0x004d62a6`).
 ///
-/// Each integer percentage is clamped to `[10, 200]` and divided by `100.0` (so `100` -> `1.0`).
-/// Missing or unparseable keys retain retail's static `1.25` threshold (`0x007344d8`).
+/// Each integer percentage is parsed via C `atoi` semantics (`NGP.dll!0x100735f0`: default `100`
+/// when key absent, `0` when present empty/non-numeric), clamped to `[10, 200]`, and divided by
+/// `100.0` (so absent -> `1.0`, `"80%"` -> `0.80`, `""`/`"abc"`/`"1e2"` -> `0.10`).
 ///
-/// Provenance: ngp_dll:0x100f1510, rbr_sse_non4gb:0x004d5fd0
+/// Provenance: ngp_dll:0x100f1510, ngp_dll:0x100735f0, rbr_sse_non4gb:0x004d5fd0
 #[must_use]
 pub fn parse_ngp_skid_sound_thresholds(doc: &IniDoc) -> (f32, f32) {
     let parse_one = |key: &str| -> f32 {
         let Some(raw) = doc.get_unquoted("NGP", key) else {
             return DEFAULT_NGP_SKID_SOUND_THRESHOLD;
         };
-        match raw.trim().parse::<f32>() {
-            Ok(v) if v.is_finite() => (v.clamp(10.0, 200.0)) / 100.0,
-            _ => DEFAULT_NGP_SKID_SOUND_THRESHOLD,
-        }
+        parse_c_atoi(raw).clamp(10, 200) as f32 / 100.0
     };
     (
         parse_one("tarmacSkidSoundThreshold"),
@@ -2514,7 +2559,7 @@ pub fn parse_ngp_skid_sound_thresholds(doc: &IniDoc) -> (f32, f32) {
 }
 
 /// Loads `(tarmac_threshold, loose_threshold)` from `<game_root>/RichardBurnsRally.ini`
-/// (`NGP.dll!0x100f1510..0x100f15ee`), defaulting to `(1.25, 1.25)` when absent.
+/// (`NGP.dll!0x100f1510..0x100f15ee`), defaulting to `(1.0, 1.0)` when absent.
 #[must_use]
 pub fn load_ngp_skid_sound_thresholds(game_root: &Path) -> (f32, f32) {
     let path = game_root.join("RichardBurnsRally.ini");
@@ -4160,13 +4205,18 @@ EnableEQOnCars=true
         assert!((parse_ngp_head_gasket_durability(&d10) - 10.0).abs() < 1e-6);
         let d_bad = IniDoc::parse_bytes(b"[NGP]\nheadGasketDurability = 0\n");
         assert!((parse_ngp_head_gasket_durability(&d_bad) - 1.0).abs() < 1e-6);
+        // D2-6: C `atoi` truncation (`"1.9"` -> `1` -> `1.0`) and no `1000.0` upper cap.
+        let d_frac = IniDoc::parse_bytes(b"[NGP]\nheadGasketDurability = 1.9\n");
+        assert!((parse_ngp_head_gasket_durability(&d_frac) - 1.0).abs() < 1e-6);
+        let d_big = IniDoc::parse_bytes(b"[NGP]\nheadGasketDurability = 2500\n");
+        assert!((parse_ngp_head_gasket_durability(&d_big) - 2500.0).abs() < 1e-6);
     }
 
     #[test]
     fn ngp_skid_sound_thresholds_and_near_plane_substitution() {
-        // Omitted keys use retail static 1.25 (`RBR!0x007344d8`).
+        // D3-2: Omitted keys default to `100 / 100.0 = 1.0` (`NGP.dll!0x100f1510`).
         let empty = IniDoc::parse_bytes(b"[NGP]\n");
-        assert_eq!(parse_ngp_skid_sound_thresholds(&empty), (1.25, 1.25));
+        assert_eq!(parse_ngp_skid_sound_thresholds(&empty), (1.0, 1.0));
 
         // Explicit percentages clamp to [10, 200] / 100.0 (`NGP!0x100f1510`).
         let custom = IniDoc::parse_bytes(
@@ -4179,7 +4229,22 @@ EnableEQOnCars=true
         );
         assert_eq!(parse_ngp_skid_sound_thresholds(&high), (2.0, 1.50));
 
-        // `CarCameraDef::effective_near`: `<= 0.01` -> `0.5` (`NGP!0x100089db`), `0.0831` -> `0.1`.
+        // D3-R2: C `atoi` semantics (`NGP.dll!0x100735f0`): suffix `"80%"` -> `0.80`,
+        // present empty/non-numeric/sci (`""`, `"abc"`, `"1e2"`) -> `0` -> clamped `0.10`.
+        let atoi_cases = IniDoc::parse_bytes(
+            b"[NGP]\ntarmacSkidSoundThreshold = 80%\nskidSoundThreshold = abc\n",
+        );
+        assert_eq!(parse_ngp_skid_sound_thresholds(&atoi_cases), (0.80, 0.10));
+        let atoi_sci_empty = IniDoc::parse_bytes(
+            b"[NGP]\ntarmacSkidSoundThreshold = 1e2\nskidSoundThreshold =\n",
+        );
+        assert_eq!(
+            parse_ngp_skid_sound_thresholds(&atoi_sci_empty),
+            (0.10, 0.10)
+        );
+
+        // D3-1: `CarCameraDef::effective_near` uses `HedgeHog3D.dll!0x10066dc8` `clamp(0.1, 2.0)`
+        // (NOT NGP's `.dls`-only `<= 0.01 -> 0.5` fix, which belongs in `rbr_formats::dls`).
         let cam_zero = CarCameraDef {
             fov_rad: 1.2,
             near: 0.0,
@@ -4188,7 +4253,7 @@ EnableEQOnCars=true
             up: [0.0, 1.0, 0.0],
             show_exterior: true,
         };
-        assert!((cam_zero.effective_near() - 0.5).abs() < 1e-6);
+        assert!((cam_zero.effective_near() - 0.1).abs() < 1e-6);
         let cam_small = CarCameraDef { near: 0.0831, ..cam_zero };
         assert!((cam_small.effective_near() - 0.1).abs() < 1e-6);
     }

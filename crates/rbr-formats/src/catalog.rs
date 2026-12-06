@@ -439,7 +439,14 @@ pub fn infer_fia_class(name: &str) -> String {
         .filter(|t| !t.is_empty())
         .collect();
     let has_tok = |t: &str| tokens.contains(&t);
-    if has_tok("rally1") || low.contains("wrc 20") || low.contains("wrc_20") || has_tok("wrc") {
+    if has_tok("rally1")
+        || low.contains("wrc 20")
+        || low.contains("wrc_20")
+        || low.contains("wrc20")
+        || low.contains("wrc1")
+        || low.contains("wrc_1")
+        || has_tok("wrc")
+    {
         "WRC".to_string()
     } else if has_tok("rally2") || has_tok("r5") {
         "Rally2/R5".to_string()
@@ -449,6 +456,8 @@ pub fn infer_fia_class(name: &str) -> String {
         "Rally4/R2".to_string()
     } else if has_tok("rally5") || has_tok("r1") {
         "Rally5/R1".to_string()
+    } else if has_tok("r4") {
+        "R4".to_string()
     } else if has_tok("r3") || has_tok("r3t") || has_tok("r3c") {
         "R3".to_string()
     } else if has_tok("rgt") {
@@ -486,7 +495,7 @@ fn collect_physics_pack_meta(game_root: &Path) -> Vec<(String, String, CarMetaSu
     let mut packs = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
-        if !p.is_dir() {
+        if !p.is_dir() || !p.join("common.lsp").is_file() {
             continue;
         }
         let pack_name = entry.file_name().to_string_lossy().to_string();
@@ -519,7 +528,9 @@ fn collect_physics_pack_meta(game_root: &Path) -> Vec<(String, String, CarMetaSu
                     if !v.is_empty() {
                         meta.spec_year = Some(v.to_string());
                     }
-                } else if let Some(rest) = t.strip_prefix("3D model") {
+                } else if let Some(rest) =
+                    t.strip_prefix("3D model").or_else(|| t.strip_prefix("model "))
+                {
                     let v = rest.trim();
                     if !v.is_empty() {
                         meta.model_author = Some(v.to_string());
@@ -549,6 +560,7 @@ fn collect_physics_pack_meta(game_root: &Path) -> Vec<(String, String, CarMetaSu
         );
         packs.push((norm, search_haystack, meta));
     }
+    packs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     packs
 }
 
@@ -707,17 +719,100 @@ fn parse_quick_ngp_lsp_specs(
     }
 }
 
+fn expand_two_digit_year(tok: &str) -> Option<&'static str> {
+    match tok {
+        "86" => Some("1986"),
+        "95" => Some("1995"),
+        "06" => Some("2006"),
+        "08" => Some("2008"),
+        "09" => Some("2009"),
+        "12" => Some("2012"),
+        "14" => Some("2014"),
+        "15" => Some("2015"),
+        "16" => Some("2016"),
+        "17" => Some("2017"),
+        "18" => Some("2018"),
+        "19" => Some("2019"),
+        "20" => Some("2020"),
+        "21" => Some("2021"),
+        "22" => Some("2022"),
+        "23" => Some("2023"),
+        "24" => Some("2024"),
+        _ => None,
+    }
+}
+
+fn is_car_brand_only_token(t: &str) -> bool {
+    matches!(
+        t,
+        "peugeot"
+            | "mitsubishi"
+            | "lancer"
+            | "ford"
+            | "fiat"
+            | "citroen"
+            | "subaru"
+            | "renault"
+            | "skoda"
+            | "hyundai"
+            | "toyota"
+            | "opel"
+            | "porsche"
+            | "audi"
+            | "bmw"
+            | "volvo"
+            | "honda"
+            | "mazda"
+            | "lancia"
+            | "lada"
+            | "vw"
+            | "volkswagen"
+            | "mini"
+            | "lotus"
+            | "alpine"
+            | "astonmartin"
+            | "abarth"
+            | "seat"
+            | "mg"
+            | "trabant"
+            | "wartburg"
+    )
+}
+
+fn is_four_digit_year_token(t: &str) -> bool {
+    t.len() == 4
+        && t.bytes().all(|b| b.is_ascii_digit())
+        && (t.starts_with("19") || t.starts_with("20"))
+}
+
 fn split_car_match_tokens(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_ascii_alphanumeric())
+    let mut out = Vec::new();
+    for raw in s
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .map(str::to_ascii_lowercase)
-        .filter(|t| {
-            !t.is_empty()
-                && !matches!(
-                    t.as_str(),
-                    "cars" | "sgc" | "car" | "by" | "ver" | "v1" | "v2" | "v3" | "rally" | "the"
-                )
-        })
-        .collect()
+    {
+        if raw.is_empty()
+            || matches!(
+                raw.as_str(),
+                "cars" | "sgc" | "car" | "by" | "ver" | "v1" | "v2" | "v3" | "rally" | "the"
+            )
+        {
+            continue;
+        }
+        if let Some(yr) = expand_two_digit_year(&raw) {
+            out.push(yr.to_string());
+            continue;
+        }
+        if let Some(rest) = raw.strip_prefix("wrc")
+            && let Some(yr) = expand_two_digit_year(rest)
+        {
+            out.push("wrc".to_string());
+            out.push(yr.to_string());
+            continue;
+        }
+        out.push(raw);
+    }
+    out
 }
 
 fn match_car_meta(folder: &str, packs: &[(String, String, CarMetaSummary)]) -> CarMetaSummary {
@@ -726,18 +821,30 @@ fn match_car_meta(folder: &str, packs: &[(String, String, CarMetaSummary)]) -> C
     if let Some((_, _, meta)) = packs.iter().find(|(norm, _, _)| *norm == key) {
         return meta.clone();
     }
-    // 2. Stock RBR visual folder aliases (`Cars/XSARA`, `Cars/COROLLA`, `Cars/ZR`, etc.).
+    // 2. Stock RBR & RSF visual folder aliases (`Cars/XSARA`, `Cars/126P`, `Cars/FABIA06`, etc., `D1-12`).
     let folder_low = folder.to_ascii_lowercase();
-    let aliases: &[&str] = match folder_low.as_str() {
-        "xsara" => &["citroen xsara wrc", "xsara wrc"],
-        "accent" => &["hyundai accent wrc", "accent wrc"],
-        "corolla" => &["toyota corolla wrc", "corolla wrc"],
-        "lancer_evo_vii" => &["mitsubishi lancer evo vii", "lancer evo vii"],
-        "peugeot_206" => &["peugeot 206 wrc", "206 wrc"],
-        "impreza00" | "subaru00" => &["subaru impreza wrc2000", "impreza wrc2000"],
-        "impreza03" | "subaru03" => &["subaru impreza wrc2003", "impreza wrc2003"],
-        "zr" => &["mg zr s1600", "mg zr"],
-        _ => &[],
+    let (aliases, stock_fallback_class): (&[&str], Option<&str>) = match folder_low.as_str() {
+        "xsara" => (&["citroen xsara wrc", "xsara wrc"], Some("WRC")),
+        "accent" => (&["hyundai accent wrc", "accent wrc"], Some("WRC")),
+        "corolla" => (&["toyota corolla wrc", "corolla wrc"], Some("WRC")),
+        "lancer_evo_vii" => (&["mitsubishi lancer evo vii", "lancer evo vii"], Some("WRC")),
+        "peugeot_206" => (&["peugeot 206 wrc", "206 wrc"], Some("WRC")),
+        "impreza00" | "subaru00" => (&["subaru impreza wrc2000", "impreza wrc2000"], Some("WRC")),
+        "impreza03" | "subaru03" => (
+            &[
+                "subaru impreza gda wrc2003",
+                "subaru impreza wrc2003",
+                "impreza wrc2003",
+            ],
+            Some("WRC"),
+        ),
+        "zr" => (&["mg zr s1600", "mg zr"], Some("S1600")),
+        "126p" => (&["fiat 126 grp2", "fiat 126"], None),
+        "fabia06" => (&["skoda fabia wrc 2006", "fabia wrc 2006"], None),
+        "volvo242le" => (&["volvo 240 turbo grpa", "volvo 240"], None),
+        "impreza95" => (&["subaru impreza gc8 555 grpa", "impreza gc8 555"], None),
+        "p306maxi" => (&["peugeot 306 maxi kit car", "peugeot 306 maxi"], None),
+        _ => (&[], None),
     };
     for alias in aliases {
         let akey = normalize_car_match_key(alias);
@@ -748,8 +855,23 @@ fn match_car_meta(folder: &str, packs: &[(String, String, CarMetaSummary)]) -> C
             return meta.clone();
         }
     }
+    // Stock RBR cars whose physics live in `physics.rbz` (not `Physics/<Pack>/`) must not fall
+    // through to brand-only matching against unrelated NGP models (e.g. `PEUGEOT_206` -> `106`,
+    // `LANCER_EVO_VII` -> `Evo II`; `D1-12`).
+    if let Some(cls) = stock_fallback_class {
+        return CarMetaSummary {
+            fia_class: cls.to_string(),
+            ..CarMetaSummary::default()
+        };
+    }
     // 3. Token-overlap scoring across pack name + 3D model line (mirrors `resolve_physics_for_car`).
     let folder_tokens = split_car_match_tokens(folder);
+    let folder_has_non_brand = folder_tokens.iter().any(|t| !is_car_brand_only_token(t));
+    let folder_years: Vec<&str> = folder_tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|t| is_four_digit_year_token(t))
+        .collect();
     let mut best: Option<(i32, &CarMetaSummary)> = None;
     for (norm, hay, meta) in packs {
         let pack_tokens = split_car_match_tokens(hay);
@@ -758,20 +880,50 @@ fn match_car_meta(folder: &str, packs: &[(String, String, CarMetaSummary)]) -> C
             score += 40;
         }
         let mut matched_tokens = 0i32;
+        let mut non_brand_matches = 0i32;
         for ft in &folder_tokens {
-            if pack_tokens.iter().any(|pt| pt == ft) {
-                matched_tokens += 1;
-                score += if ft.len() >= 3 { 15 } else { 8 };
-            } else if ft.len() >= 3
+            let exact = pack_tokens.iter().any(|pt| pt == ft);
+            let partial = !exact
+                && ft.len() >= 3
+                && !is_four_digit_year_token(ft)
                 && pack_tokens
                     .iter()
-                    .any(|pt| pt.len() >= 3 && (pt.contains(ft.as_str()) || ft.contains(pt.as_str())))
-            {
+                    .any(|pt| pt.len() >= 3 && (pt.contains(ft.as_str()) || ft.contains(pt.as_str())));
+            if exact {
                 matched_tokens += 1;
+                if !is_car_brand_only_token(ft) {
+                    non_brand_matches += 1;
+                }
+                score += if is_four_digit_year_token(ft) {
+                    24
+                } else if ft.len() >= 3 {
+                    15
+                } else {
+                    8
+                };
+            } else if partial {
+                matched_tokens += 1;
+                if !is_car_brand_only_token(ft) {
+                    non_brand_matches += 1;
+                }
                 score += 6;
             }
         }
-        if matched_tokens > 0 && score >= 15 && best.is_none_or(|(bs, _)| score > bs) {
+        if !folder_years.is_empty() {
+            let pack_years: Vec<&str> = pack_tokens
+                .iter()
+                .map(String::as_str)
+                .filter(|t| is_four_digit_year_token(t))
+                .collect();
+            if !pack_years.is_empty() && !folder_years.iter().any(|fy| pack_years.contains(fy)) {
+                score -= 25;
+            }
+        }
+        if matched_tokens > 0
+            && (!folder_has_non_brand || non_brand_matches > 0)
+            && score >= 15
+            && best.is_none_or(|(bs, _)| score > bs)
+        {
             best = Some((score, meta));
         }
     }
@@ -819,5 +971,33 @@ mod tests {
             "expected >= 95 shipped cars with parsed mass/power/drivetrain specs, got {with_specs}/{}",
             cat.cars.len()
         );
+
+        // D1-12 regressions across shipped RSF packs:
+        let find = |folder: &str| {
+            cat.cars
+                .iter()
+                .find(|c| c.folder_name.eq_ignore_ascii_case(folder))
+                .unwrap_or_else(|| panic!("missing car {folder}"))
+        };
+        assert_eq!(find("fiesta_rally2_23").meta.physics_pack.as_deref(), Some("Ford Fiesta Rally2"));
+        assert_eq!(find("i20_rally2").meta.physics_pack.as_deref(), Some("Hyundai i20 N Rally2"));
+        assert_eq!(find("fiesta_wrc_19").meta.physics_pack.as_deref(), Some("Ford Fiesta WRC 2019"));
+        assert_eq!(find("fiesta_wrc_14").meta.physics_pack.as_deref(), Some("Ford Fiesta RS WRC 2014"));
+        assert_eq!(find("i20_WRC_17").meta.physics_pack.as_deref(), Some("Hyundai i20 Coupe WRC 2017"));
+        assert_eq!(find("i20_WRC_20").meta.physics_pack.as_deref(), Some("Hyundai i20 Coupe WRC 2020"));
+        assert_eq!(find("i20_WRC_21").meta.physics_pack.as_deref(), Some("Hyundai i20 Coupe WRC 2021"));
+        assert_eq!(find("PEUGEOT_206").meta.physics_pack, None);
+        assert_eq!(find("PEUGEOT_206").meta.fia_class, "WRC");
+        assert_eq!(find("LANCER_EVO_VII").meta.physics_pack, None);
+        assert_eq!(find("LANCER_EVO_VII").meta.fia_class, "WRC");
+        assert_eq!(find("IMPREZA03").meta.physics_pack.as_deref(), Some("Subaru Impreza GDA WRC2003 (S9) 2006"));
+        assert_eq!(find("IMPREZA03").meta.fia_class, "WRC");
+        assert_eq!(find("126P").meta.physics_pack.as_deref(), Some("Fiat 126 Grp2"));
+        assert_eq!(find("FABIA06").meta.physics_pack.as_deref(), Some("Skoda Fabia WRC 2006"));
+        assert_eq!(find("Volvo242LE").meta.physics_pack.as_deref(), Some("Volvo 240 Turbo GrpA"));
+        assert_eq!(find("impreza95").meta.physics_pack.as_deref(), Some("Subaru Impreza GC8 555 GrpA"));
+        assert_eq!(find("p306maxi").meta.physics_pack.as_deref(), Some("Peugeot 306 Maxi Kit Car"));
+        assert_eq!(find("LANCER_EVO_X").meta.fia_class, "R4");
+        assert!(find("131_Abarth_Gr4").meta.model_author.is_some());
     }
 }

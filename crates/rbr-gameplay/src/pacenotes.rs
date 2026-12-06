@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use rbr_formats::dls::DlsCalloutNote;
+use rbr_formats::dls::{DlsCalloutNote, DlsControlNote};
 use rbr_formats::pacenote::{
     NoteDirection, NoteSeverity, PaceNoteCatalog, PaceNoteLinkHint, flags as pacenote_flags,
     snap_retail_distance,
@@ -66,6 +66,14 @@ pub struct PaceNoteCursorSnapshot {
     pub fired_at_dist_m: Vec<(u32, f32)>,
     /// Retail `CPaceNoteHandler+0x54` pending `AND` link prefixed onto the next spoken note.
     pub pending_and: bool,
+    /// Active `PaceNote.dll` control-note cursor & dynamic lead overrides (`D1-1`).
+    pub next_control_idx: usize,
+    pub active_callout_time_s: f32,
+    pub active_callout_time_sticky: bool,
+    pub active_callout_distance_m: f32,
+    pub active_callout_distance_sticky: bool,
+    pub active_callout_adjust_a: f32,
+    pub active_callout_adjust_sticky: bool,
 }
 
 fn compute_next_link(
@@ -73,10 +81,10 @@ fn compute_next_link(
     flags: u32,
     raw_gap: Option<f32>,
     next_note_id: Option<u32>,
-    link_hint: PaceNoteLinkHint,
+    next_link_hint: PaceNoteLinkHint,
 ) -> Option<PaceNoteLink> {
     let dist = raw_gap?;
-    if (flags & pacenote_flags::STICKY) != 0 || link_hint == PaceNoteLinkHint::Suppress {
+    if (flags & pacenote_flags::STICKY) != 0 || next_link_hint == PaceNoteLinkHint::Suppress {
         return None;
     }
     let snapped = snap_retail_distance(dist)?;
@@ -84,11 +92,13 @@ fn compute_next_link(
         if note_id == 22 || next_note_id.is_some_and(|nid| NO_INTO_NEXT_NOTE_IDS.contains(&nid)) {
             return None;
         }
-        Some(match link_hint {
+        Some(match next_link_hint {
             PaceNoteLinkHint::Onto => PaceNoteLink::Onto,
             PaceNoteLinkHint::Into => PaceNoteLink::Into,
             PaceNoteLinkHint::Default => {
-                if note_id == 27 {
+                // `PaceNote.dll!0x100351a2..0x10035220` (`D1-3`): `link=` comes from the NEXT note
+                // (`%edi`), defaulting `BRIDGE (27)` to `ONTO`.
+                if next_note_id == Some(27) {
                     PaceNoteLink::Onto
                 } else {
                     PaceNoteLink::Into
@@ -103,13 +113,27 @@ fn compute_next_link(
     }
 }
 
-fn compute_next_gap_m(flags: u32, explicit_distance_m: Option<f32>) -> Option<u32> {
+fn compute_next_gap_m(
+    catalog: &PaceNoteCatalog,
+    flags: u32,
+    explicit_distance_m: Option<f32>,
+) -> Option<u32> {
     if (flags & pacenote_flags::NO_LINK) != 0 {
         return None;
     }
     explicit_distance_m
-        .and_then(snap_retail_distance)
+        .and_then(|m| catalog.quantize_distance_m(m))
         .filter(|&b| b >= 30)
+}
+
+fn sanitize_and_sort_control_notes(mut notes: Vec<DlsControlNote>) -> Vec<DlsControlNote> {
+    notes.retain(|n| n.distance_m.is_finite() && n.value.is_finite());
+    for n in &mut notes {
+        n.flags = pacenote_flags::sanitize_callout_flags(n.flags);
+        n.distance_m = n.distance_m.max(0.0);
+    }
+    notes.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+    notes
 }
 
 fn sanitize_and_sort_notes(mut notes: Vec<DlsCalloutNote>) -> Vec<DlsCalloutNote> {
@@ -145,7 +169,14 @@ pub struct PaceNoteScheduler {
     /// Retail `CPaceNoteHandler+0x54` pending `AND` link prefixed onto the next spoken note.
     pending_and: bool,
     /// Optional `PaceNote.dll` dynamic callout control notes (`0x0fea`, `0x0feb`, `0x0ff5`, `0x0ff6`).
-    control_notes: Vec<DlsCalloutNote>,
+    control_notes: Vec<DlsControlNote>,
+    next_control_idx: usize,
+    active_callout_time_s: f32,
+    active_callout_time_sticky: bool,
+    active_callout_distance_m: f32,
+    active_callout_distance_sticky: bool,
+    active_callout_adjust_a: f32,
+    active_callout_adjust_sticky: bool,
 }
 
 impl PaceNoteScheduler {
@@ -177,58 +208,151 @@ impl PaceNoteScheduler {
             active: None,
             pending_and: false,
             control_notes: Vec::new(),
+            next_control_idx: 0,
+            active_callout_time_s: 0.0,
+            active_callout_time_sticky: false,
+            active_callout_distance_m: 0.0,
+            active_callout_distance_sticky: false,
+            active_callout_adjust_a: 0.0,
+            active_callout_adjust_sticky: false,
         }
+    }
+
+    /// Returns the attached `PaceNote.dll` dynamic callout control notes.
+    #[must_use]
+    pub fn control_notes(&self) -> &[DlsControlNote] {
+        &self.control_notes
     }
 
     /// Attaches `PaceNote.dll` dynamic callout control notes (`0x0fea CALLOUT_ADJUST`,
-    /// `0x0feb EMPTY_CALL`, `0x0ff5 CALLOUT_TIME`, `0x0ff6 CALLOUT_DISTANCE`) parsed from `.dls`.
-    pub fn set_control_notes(&mut self, control_notes: Vec<DlsCalloutNote>) {
-        self.control_notes = sanitize_and_sort_notes(control_notes);
+    /// `0x0feb EMPTY_CALL`, `0x0ff5 CALLOUT_TIME`, `0x0ff6 CALLOUT_DISTANCE`) parsed from `.dls`,
+    /// BTB `pacenotes.ini`, or stage override INIs (`D1-1`).
+    pub fn set_control_notes(&mut self, control_notes: Vec<DlsControlNote>) {
+        self.control_notes = sanitize_and_sort_control_notes(control_notes);
+        let cutoff = self.prev_dist_m.unwrap_or(0.0);
+        self.recompute_sticky_controls_up_to(cutoff);
     }
 
-    /// Evaluates active `PaceNote.dll` dynamic callout lead-distance adjustment (`0x10036736..0x10036fe5`)
-    /// at `current_dist_m` and `speed_mps`.
+    fn reset_active_controls(&mut self) {
+        self.active_callout_time_s = 0.0;
+        self.active_callout_time_sticky = false;
+        self.active_callout_distance_m = 0.0;
+        self.active_callout_distance_sticky = false;
+        self.active_callout_adjust_a = 0.0;
+        self.active_callout_adjust_sticky = false;
+    }
+
+    fn clear_non_sticky_controls(&mut self) {
+        if !self.active_callout_time_sticky {
+            self.active_callout_time_s = 0.0;
+        }
+        if !self.active_callout_distance_sticky {
+            self.active_callout_distance_m = 0.0;
+        }
+        if !self.active_callout_adjust_sticky {
+            self.active_callout_adjust_a = 0.0;
+        }
+    }
+
+    fn apply_control_note(&mut self, cn: DlsControlNote) {
+        let sticky = (cn.flags & pacenote_flags::STICKY) != 0;
+        match cn.note_id {
+            CALLOUT_ADJUST_NOTE_ID => {
+                self.active_callout_adjust_a = cn.value;
+                self.active_callout_adjust_sticky = sticky;
+            }
+            CALLOUT_TIME_NOTE_ID => {
+                self.active_callout_time_s = cn.value;
+                self.active_callout_time_sticky = sticky;
+            }
+            CALLOUT_DISTANCE_NOTE_ID => {
+                self.active_callout_distance_m = cn.value;
+                self.active_callout_distance_sticky = sticky;
+            }
+            EMPTY_CALL_NOTE_ID => {
+                self.pending_and = false;
+                self.clear_non_sticky_controls();
+            }
+            _ => {}
+        }
+    }
+
+    /// Replays all sticky control notes at `distance_m <= cutoff_dist_m` and sets `next_control_idx`
+    /// to the first control note strictly after `cutoff_dist_m`.
+    fn recompute_sticky_controls_up_to(&mut self, cutoff_dist_m: f32) {
+        self.reset_active_controls();
+        let mut idx = 0usize;
+        while idx < self.control_notes.len() && self.control_notes[idx].distance_m <= cutoff_dist_m {
+            let cn = self.control_notes[idx];
+            if (cn.flags & pacenote_flags::STICKY) != 0 {
+                self.apply_control_note(cn);
+            }
+            idx += 1;
+        }
+        self.next_control_idx = idx;
+    }
+
+    /// Exact `PaceNote.dll!0x10033535..0x10033598` lead distance formula (`D1-1`):
+    /// `max(0.0, (base_lead_s + callout_time_s) * v + (|a| >= 0.01 ? 0.5 * v^2 / a : 0.0) + callout_distance_m)`.
     #[must_use]
-    fn effective_lead_m(&self, current_dist_m: f32, speed_mps: f32) -> f32 {
-        let base_lead_m = (speed_mps.max(0.0) * self.callout_lead_s).max(0.0);
-        if self.control_notes.is_empty() {
-            return base_lead_m;
-        }
-        let mut lead_s = self.callout_lead_s;
-        let mut dist_off_m = 0.0f32;
-        let mut adjust_active = false;
-        for cn in &self.control_notes {
-            if cn.distance_m > current_dist_m {
-                break;
-            }
-            let sticky = (cn.flags & pacenote_flags::STICKY) != 0;
-            // Non-sticky control notes apply only within a short 40 m zone after their trigger.
-            if !sticky && current_dist_m - cn.distance_m > 40.0 {
-                continue;
-            }
-            match cn.note_id {
-                CALLOUT_ADJUST_NOTE_ID => {
-                    adjust_active = true;
-                }
-                CALLOUT_TIME_NOTE_ID => {
-                    let steps = (cn.flags & 0x0f) as f32;
-                    let delta_s = if steps > 0.0 { steps * 0.5 } else { 1.0 };
-                    lead_s = (lead_s + delta_s).clamp(0.5, 10.0);
-                }
-                CALLOUT_DISTANCE_NOTE_ID => {
-                    let steps = (cn.flags & 0x0f) as f32;
-                    dist_off_m += if steps > 0.0 { steps * 10.0 } else { 20.0 };
-                }
-                _ => {}
-            }
-        }
+    fn current_effective_lead_m(&self, speed_mps: f32) -> f32 {
         let v = speed_mps.max(0.0);
-        let mut lead = (v * lead_s + dist_off_m).max(0.0);
-        if adjust_active {
-            // `PaceNote.dll` braking-distance lookahead `0.5 * v^2 / a` (`a = 7.5 m/s^2`).
-            lead = lead.max(0.5 * v * v / 7.5);
+        let brake_m = if self.active_callout_adjust_a.abs() >= 0.01 {
+            0.5 * v * v / self.active_callout_adjust_a
+        } else {
+            0.0
+        };
+        ((self.callout_lead_s + self.active_callout_time_s) * v
+            + brake_m
+            + self.active_callout_distance_m)
+            .max(0.0)
+    }
+
+    fn note_is_link_suppressed(&self, note_id: u32) -> bool {
+        self.catalog
+            .get(note_id)
+            .is_some_and(|d| d.link_hint == PaceNoteLinkHint::Suppress)
+    }
+
+    fn resolve_next_link_and_gap(
+        &self,
+        note: DlsCalloutNote,
+        following: Option<(f32, u32)>,
+        explicit_dist: Option<(f32, u32)>,
+    ) -> (Option<u32>, Option<PaceNoteLink>) {
+        // Exact `PaceNote.dll!0x10033977 -> 0x100348b0 -> 0x10033e8e -> 0x100351a2` (`D1-R1`):
+        // `link=` suppresses *incoming* link targeting (`%edi`, checked in `explicit_distance_call_after`
+        // & `gap_to_following`), NEVER outgoing links/distances from the current note (`KEEP LEFT`,
+        // `KEEP RIGHT`, `KEEP MIDDLE`, etc. emit their authored `DISTANCE_CALL` and short links).
+        // Only `FINISH (22)` suppresses trailing links/distances.
+        if note.note_id == 22 {
+            return (None, None);
         }
-        lead
+        let target_note_id = explicit_dist
+            .map(|(_, nid)| nid)
+            .or_else(|| following.map(|(_, nid)| nid));
+        let next_link_hint = target_note_id.map_or(PaceNoteLinkHint::Default, |nid| {
+            self.catalog.get(nid).map_or(
+                if nid == 27 {
+                    PaceNoteLinkHint::Onto
+                } else {
+                    PaceNoteLinkHint::Default
+                },
+                |d| d.link_hint,
+            )
+        });
+        let gap_for_link = explicit_dist
+            .map(|(g, _)| g)
+            .or_else(|| following.map(|(g, _)| g));
+        let next_link = compute_next_link(
+            note.note_id,
+            note.flags,
+            gap_for_link,
+            target_note_id,
+            next_link_hint,
+        );
+        let next_gap_m = compute_next_gap_m(&self.catalog, note.flags, explicit_dist.map(|(g, _)| g));
+        (next_gap_m, next_link)
     }
 
     /// Adjusts the co-driver callout lead time (`0.5..=8.0 s`, matching `RBR!0x004783b0`
@@ -371,10 +495,7 @@ impl PaceNoteScheduler {
                     )
                 })
         };
-        let link_hint = self
-            .catalog
-            .get(note.note_id)
-            .map_or(PaceNoteLinkHint::Default, |d| d.link_hint);
+        let (next_gap_m, next_link) = self.resolve_next_link_and_gap(note, following, explicit_dist);
         Some(HudPaceNote {
             note_id: note.note_id,
             flags: note.flags,
@@ -384,14 +505,8 @@ impl PaceNoteScheduler {
             direction,
             note_distance_m: note.distance_m,
             distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
-            next_gap_m: compute_next_gap_m(note.flags, explicit_dist),
-            next_link: compute_next_link(
-                note.note_id,
-                note.flags,
-                explicit_dist.or_else(|| following.map(|(g, _)| g)),
-                following.map(|(_, nid)| nid),
-                link_hint,
-            ),
+            next_gap_m,
+            next_link,
             age_s: 0.0,
         })
     }
@@ -418,14 +533,19 @@ impl PaceNoteScheduler {
         raw_gap_m: Option<f32>,
         current_dist_m: f32,
     ) -> Option<PaceNoteTrigger> {
-        self.preview_trigger_for_note_ext(note, raw_gap_m.map(|g| (g, 0)), raw_gap_m, current_dist_m)
+        self.preview_trigger_for_note_ext(
+            note,
+            raw_gap_m.map(|g| (g, 0)),
+            raw_gap_m.map(|g| (g, 0)),
+            current_dist_m,
+        )
     }
 
     fn preview_trigger_for_note_ext(
         &self,
         note: DlsCalloutNote,
         following: Option<(f32, u32)>,
-        explicit_dist_m: Option<f32>,
+        explicit_dist_m: Option<(f32, u32)>,
         current_dist_m: f32,
     ) -> Option<PaceNoteTrigger> {
         let clean_flags = pacenote_flags::sanitize_callout_flags(note.flags);
@@ -440,19 +560,12 @@ impl PaceNoteScheduler {
                     NoteDirection::None,
                 )
             });
-        let raw_gap_m = explicit_dist_m.or_else(|| following.map(|(g, _)| g));
-        let link_hint = self
-            .catalog
-            .get(note.note_id)
-            .map_or(PaceNoteLinkHint::Default, |d| d.link_hint);
-        let next_link = compute_next_link(
-            note.note_id,
-            clean_flags,
-            raw_gap_m,
-            following.map(|(_, nid)| nid),
-            link_hint,
-        );
-        let next_gap_m = compute_next_gap_m(clean_flags, explicit_dist_m);
+        let clean_note = DlsCalloutNote {
+            flags: clean_flags,
+            ..note
+        };
+        let (next_gap_m, next_link) =
+            self.resolve_next_link_and_gap(clean_note, following, explicit_dist_m);
         let trailing_clip = match next_link {
             Some(PaceNoteLink::Into) => Some("into.ogg"),
             Some(PaceNoteLink::Onto) => Some("onto.ogg"),
@@ -529,6 +642,13 @@ impl PaceNoteScheduler {
             notes_fingerprint: self.notes_fingerprint(),
             fired_at_dist_m,
             pending_and: self.pending_and,
+            next_control_idx: self.next_control_idx,
+            active_callout_time_s: self.active_callout_time_s,
+            active_callout_time_sticky: self.active_callout_time_sticky,
+            active_callout_distance_m: self.active_callout_distance_m,
+            active_callout_distance_sticky: self.active_callout_distance_sticky,
+            active_callout_adjust_a: self.active_callout_adjust_a,
+            active_callout_adjust_sticky: self.active_callout_adjust_sticky,
         }
     }
 
@@ -554,6 +674,13 @@ impl PaceNoteScheduler {
         self.prev_dist_m = snap.prev_dist_m.or(Some(dist));
         self.active = snap.active.clone();
         self.pending_and = snap.pending_and;
+        self.next_control_idx = snap.next_control_idx.min(self.control_notes.len());
+        self.active_callout_time_s = snap.active_callout_time_s;
+        self.active_callout_time_sticky = snap.active_callout_time_sticky;
+        self.active_callout_distance_m = snap.active_callout_distance_m;
+        self.active_callout_distance_sticky = snap.active_callout_distance_sticky;
+        self.active_callout_adjust_a = snap.active_callout_adjust_a;
+        self.active_callout_adjust_sticky = snap.active_callout_adjust_sticky;
         self.fired_at_dist_m.clear();
         self.fired_at_dist_m.resize(self.notes.len(), None);
         for &(idx, fired_dist) in &snap.fired_at_dist_m {
@@ -578,7 +705,20 @@ impl PaceNoteScheduler {
         } else {
             0.0
         };
-        let lead_m = (speed * self.callout_lead_s).max(0.0);
+        // Replay sticky control notes up to `dist` and across the resulting lookahead window (`D1-1`).
+        self.recompute_sticky_controls_up_to(dist);
+        while self.next_control_idx < self.control_notes.len() {
+            let lead_now = self.current_effective_lead_m(speed);
+            let cn = self.control_notes[self.next_control_idx];
+            if cn.distance_m > dist + lead_now {
+                break;
+            }
+            if (cn.flags & pacenote_flags::STICKY) != 0 {
+                self.apply_control_note(cn);
+            }
+            self.next_control_idx += 1;
+        }
+        let lead_m = self.current_effective_lead_m(speed);
         let first_idx = self.notes.partition_point(|n| n.distance_m < dist + 5.0);
         let after_lead = self
             .notes
@@ -602,7 +742,7 @@ impl PaceNoteScheduler {
         self.active = None;
         for idx in first_idx..after_lead {
             let note = self.notes[idx];
-            if note.note_id == DISTANCE_CALL_NOTE_ID {
+            if note.note_id == DISTANCE_CALL_NOTE_ID || note.note_id == EMPTY_CALL_NOTE_ID {
                 continue;
             }
             if let Some((label, short_code, severity, direction)) =
@@ -610,10 +750,8 @@ impl PaceNoteScheduler {
             {
                 let following = self.gap_to_following(idx);
                 let explicit_dist = self.explicit_distance_call_after(idx);
-                let link_hint = self
-                    .catalog
-                    .get(note.note_id)
-                    .map_or(PaceNoteLinkHint::Default, |d| d.link_hint);
+                let (next_gap_m, next_link) =
+                    self.resolve_next_link_and_gap(note, following, explicit_dist);
                 self.active = Some(HudPaceNote {
                     note_id: note.note_id,
                     flags: note.flags,
@@ -623,14 +761,8 @@ impl PaceNoteScheduler {
                     direction,
                     note_distance_m: note.distance_m,
                     distance_ahead_m: (note.distance_m - dist).max(0.0),
-                    next_gap_m: compute_next_gap_m(note.flags, explicit_dist),
-                    next_link: compute_next_link(
-                        note.note_id,
-                        note.flags,
-                        explicit_dist.or_else(|| following.map(|(g, _)| g)),
-                        following.map(|(_, nid)| nid),
-                        link_hint,
-                    ),
+                    next_gap_m,
+                    next_link,
                     age_s: 0.0,
                 });
                 break;
@@ -652,6 +784,7 @@ impl PaceNoteScheduler {
         self.prev_dist_m = Some(dist);
         self.active = None;
         self.pending_and = false;
+        self.recompute_sticky_controls_up_to(dist);
     }
 
     /// Peeks the next unfired pacenote ahead of `current_dist_m` (useful for HUD preview right at
@@ -661,15 +794,14 @@ impl PaceNoteScheduler {
         let mut idx = self.next_idx;
         while let Some(&note) = self.notes.get(idx) {
             if note.note_id != DISTANCE_CALL_NOTE_ID
+                && note.note_id != EMPTY_CALL_NOTE_ID
                 && let Some((label, short_code, severity, direction)) =
                     self.catalog.format_callout(note.note_id, note.flags)
             {
                 let following = self.gap_to_following(idx);
                 let explicit_dist = self.explicit_distance_call_after(idx);
-                let link_hint = self
-                    .catalog
-                    .get(note.note_id)
-                    .map_or(PaceNoteLinkHint::Default, |d| d.link_hint);
+                let (next_gap_m, next_link) =
+                    self.resolve_next_link_and_gap(note, following, explicit_dist);
                 return Some(HudPaceNote {
                     note_id: note.note_id,
                     flags: note.flags,
@@ -679,14 +811,8 @@ impl PaceNoteScheduler {
                     direction,
                     note_distance_m: note.distance_m,
                     distance_ahead_m: (note.distance_m - current_dist_m).max(0.0),
-                    next_gap_m: compute_next_gap_m(note.flags, explicit_dist),
-                    next_link: compute_next_link(
-                        note.note_id,
-                        note.flags,
-                        explicit_dist.or_else(|| following.map(|(g, _)| g)),
-                        following.map(|(_, nid)| nid),
-                        link_hint,
-                    ),
+                    next_gap_m,
+                    next_link,
                     age_s: 0.0,
                 });
             }
@@ -712,10 +838,9 @@ impl PaceNoteScheduler {
         let speed_mps = if speed_mps.is_finite() { speed_mps } else { 0.0 };
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
 
-        // Retail `RBR!0x00477ff0`: exact speed-proportional lookahead `callout_lead_s * dot150`
-        // (no artificial 38 m floor before launch and no 145 m cap at flat-out pace), modulated
-        // only when `PaceNote.dll` control notes (`0x0fea/0x0ff5/0x0ff6`) are authored.
-        let lead_m = self.effective_lead_m(current_dist_m, speed_mps);
+        // Retail `RBR!0x00477ff0` + `PaceNote.dll!0x10033535..0x10033598`: speed-proportional
+        // lookahead modulated by active dynamic control notes (`0x0fea`/`0x0ff5`/`0x0ff6`).
+        let initial_lead_m = self.current_effective_lead_m(speed_mps);
 
         // Re-arm visited notes ONLY when the car physically moves backwards along the driveline
         // AND retreats well behind both where the note was called and its lead trigger point
@@ -730,8 +855,8 @@ impl PaceNoteScheduler {
                 let prev_i = self.next_idx - 1;
                 let note_dist = self.notes[prev_i].distance_m;
                 let rearm_below = self.fired_at_dist_m[prev_i]
-                    .map_or(note_dist - (lead_m + 18.0), |fired_d| {
-                        (fired_d - 18.0).min(note_dist - (lead_m + 18.0))
+                    .map_or(note_dist - (initial_lead_m + 18.0), |fired_d| {
+                        (fired_d - 18.0).min(note_dist - (initial_lead_m + 18.0))
                     });
                 if current_dist_m < rearm_below {
                     self.fired_at_dist_m[prev_i] = None;
@@ -743,23 +868,71 @@ impl PaceNoteScheduler {
             }
             if rewound {
                 self.pending_and = false;
+                let rewind_cutoff = self
+                    .notes
+                    .get(self.next_idx)
+                    .map_or(current_dist_m, |n| (n.distance_m - 1e-3).min(current_dist_m));
+                self.recompute_sticky_controls_up_to(rewind_cutoff);
             }
         }
         self.prev_dist_m = Some(current_dist_m);
 
-        // Catch up if the car somehow jumped far ahead (skip notes > 18m behind the car).
+        // Catch up if the car somehow jumped far ahead (skip notes > 18m behind the car,
+        // applying any sticky control notes passed along the way).
+        while self.next_control_idx < self.control_notes.len()
+            && self.control_notes[self.next_control_idx].distance_m < current_dist_m - 18.0
+        {
+            let cn = self.control_notes[self.next_control_idx];
+            self.next_control_idx += 1;
+            if (cn.flags & pacenote_flags::STICKY) != 0 {
+                self.apply_control_note(cn);
+            }
+        }
         while self.next_idx < self.notes.len()
             && self.notes[self.next_idx].distance_m < current_dist_m - 18.0
         {
-            if self.notes[self.next_idx].note_id == DISTANCE_CALL_NOTE_ID {
+            if matches!(
+                self.notes[self.next_idx].note_id,
+                DISTANCE_CALL_NOTE_ID | EMPTY_CALL_NOTE_ID
+            ) {
                 self.pending_and = false;
             }
             self.next_idx += 1;
         }
 
-        while self.next_idx < self.notes.len()
-            && current_dist_m + lead_m >= self.notes[self.next_idx].distance_m
-        {
+        // Interleave control notes (`0x0fea`/`0x0feb`/`0x0ff5`/`0x0ff6`) and callout notes in
+        // strict driveline distance order (`PaceNote.dll!0x1003393a..0x10033961`, `D1-1`).
+        loop {
+            let lead_m = self.current_effective_lead_m(speed_mps);
+            let trigger_dist = current_dist_m + lead_m;
+            let next_cn_dist = self
+                .control_notes
+                .get(self.next_control_idx)
+                .filter(|cn| cn.distance_m <= trigger_dist)
+                .map(|cn| cn.distance_m);
+            let next_note_dist = self
+                .notes
+                .get(self.next_idx)
+                .filter(|n| n.distance_m <= trigger_dist)
+                .map(|n| n.distance_m);
+
+            match (next_cn_dist, next_note_dist) {
+                (Some(cd), Some(nd)) if cd <= nd => {
+                    let cn = self.control_notes[self.next_control_idx];
+                    self.next_control_idx += 1;
+                    self.apply_control_note(cn);
+                    continue;
+                }
+                (Some(_), None) => {
+                    let cn = self.control_notes[self.next_control_idx];
+                    self.next_control_idx += 1;
+                    self.apply_control_note(cn);
+                    continue;
+                }
+                (_, Some(_)) => {}
+                (None, None) => break,
+            }
+
             let idx = self.next_idx;
             let note = self.notes[idx];
             self.fired_at_dist_m[idx] = Some(current_dist_m);
@@ -769,6 +942,9 @@ impl PaceNoteScheduler {
             // clear pending links and emit no HUD badge.
             if note.note_id == DISTANCE_CALL_NOTE_ID || note.note_id == EMPTY_CALL_NOTE_ID {
                 self.pending_and = false;
+                if note.note_id == EMPTY_CALL_NOTE_ID {
+                    self.clear_non_sticky_controls();
+                }
                 continue;
             }
 
@@ -778,26 +954,15 @@ impl PaceNoteScheduler {
                 continue;
             };
 
+            // Retail `PaceNote.dll!0x1003393a..0x10033961` (`D1-1`): non-sticky control notes
+            // reset to `0.0` immediately after the next spoken pacenote fires.
+            self.clear_non_sticky_controls();
+
             let prefix_and = std::mem::take(&mut self.pending_and);
             let following = self.gap_to_following(idx);
             let explicit_dist = self.explicit_distance_call_after(idx);
-            let gap_for_link = explicit_dist.or_else(|| following.map(|(g, _)| g));
-            let link_hint = self
-                .catalog
-                .get(note.note_id)
-                .map_or(PaceNoteLinkHint::Default, |d| d.link_hint);
-            let next_link = compute_next_link(
-                note.note_id,
-                note.flags,
-                gap_for_link,
-                following.map(|(_, nid)| nid),
-                link_hint,
-            );
-            let next_gap_m = if link_hint == PaceNoteLinkHint::Suppress {
-                None
-            } else {
-                compute_next_gap_m(note.flags, explicit_dist)
-            };
+            let (next_gap_m, next_link) =
+                self.resolve_next_link_and_gap(note, following, explicit_dist);
 
             // Retail `RBR!0x004b5760` + `0x004b6650`: `<= 10 m` appends `INTO`/`ONTO` on this note,
             // while `< 30 m` (15 m bucket) arms `pending_and` so `and.ogg` prefixes the NEXT note!
@@ -851,27 +1016,31 @@ impl PaceNoteScheduler {
         fired
     }
 
-    /// Retail `E12_SeekD` (`RBR!0x00476bf0`) + `E12_DistToNext` (`0x00476b10`, `RG2-1`):
-    /// when the key immediately following `idx` is `DISTANCE_CALL (13)`, measures from that
-    /// `DISTANCE_CALL (13)` marker's distance (corner exit!) to the next non-skip target note
-    /// (skipping retail `0x00476bc4` LUT IDs `[13, 15, 21, 22, 23, 24, 29, 30, 31]`).
-    fn explicit_distance_call_after(&self, idx: usize) -> Option<f32> {
+    /// Retail `E12_SeekD` (`RBR!0x00476bf0`) + `E12_DistToNext` (`0x00476b10`, `RG2-1`) +
+    /// `PaceNote.dll!0x10033da0..0x10033fc1` (`D1-3`): when the key immediately following `idx`
+    /// is `DISTANCE_CALL (13)`, measures from that `DISTANCE_CALL (13)` marker's distance (corner
+    /// exit!) to the next non-skip, non-suppressed target note.
+    fn explicit_distance_call_after(&self, idx: usize) -> Option<(f32, u32)> {
         let next = self.notes.get(idx + 1)?;
         if next.note_id != DISTANCE_CALL_NOTE_ID {
             return None;
         }
         let spoken = self.notes.get(idx + 2..)?.iter().find(|n| {
             !matches!(n.note_id, 13 | 15 | 21 | 22 | 23 | 24 | 29 | 30 | 31)
+                && n.note_id != EMPTY_CALL_NOTE_ID
+                && !self.note_is_link_suppressed(n.note_id)
                 && self.catalog.format_callout(n.note_id, n.flags).is_some()
         })?;
         let gap = spoken.distance_m - next.distance_m;
-        (gap.is_finite() && gap > 0.0).then_some(gap)
+        (gap.is_finite() && gap > 0.0).then_some((gap, spoken.note_id))
     }
 
     fn gap_to_following(&self, idx: usize) -> Option<(f32, u32)> {
         let cur = self.notes.get(idx)?;
         let next = self.notes.get(idx + 1..)?.iter().find(|n| {
             n.note_id != DISTANCE_CALL_NOTE_ID
+                && n.note_id != EMPTY_CALL_NOTE_ID
+                && !self.note_is_link_suppressed(n.note_id)
                 && self.catalog.format_callout(n.note_id, n.flags).is_some()
         })?;
         let gap = next.distance_m - cur.distance_m;
@@ -938,7 +1107,8 @@ mod tests {
         let peek0 = sched.peek_next(0.0).expect("peek first note");
         assert_eq!(peek0.note_id, 0);
         assert_eq!(peek0.flags, pn_flags::DONT_CUT | pn_flags::TIGHTENS_BAD);
-        assert_eq!(peek0.next_link, Some(PaceNoteLink::Into));
+        // D1-3 (`PaceNote.dll!0x100351a2`): `link=` comes from the NEXT note (`27 = Bridge` -> `ONTO`).
+        assert_eq!(peek0.next_link, Some(PaceNoteLink::Onto));
         assert_eq!(peek0.next_gap_m, None);
 
         let mut fired = Vec::new();
@@ -946,8 +1116,8 @@ mod tests {
             fired.extend(sched.update(step as f32 * 10.0, 20.0, 0.016));
         }
         assert_eq!(fired.len(), 7);
-        assert_eq!(fired[0].hud_note.next_link, Some(PaceNoteLink::Into));
-        assert_eq!(fired[1].hud_note.next_link, Some(PaceNoteLink::Onto));
+        assert_eq!(fired[0].hud_note.next_link, Some(PaceNoteLink::Onto));
+        assert_eq!(fired[1].hud_note.next_link, Some(PaceNoteLink::Into));
         assert_eq!(fired[2].hud_note.next_link, Some(PaceNoteLink::And));
         assert_eq!(fired[3].hud_note.next_link, None);
         assert_eq!(fired[4].hud_note.next_link, None);
@@ -1201,46 +1371,90 @@ mod tests {
 
     #[test]
     fn pacenote_scheduler_control_notes_adjust_lead_and_link_hints() {
+        use rbr_formats::dls::DlsControlNote;
+
         let base_cat = PaceNoteCatalog::load_from_game_root(std::path::Path::new("/nonexistent"));
-        let note = DlsCalloutNote {
+        let note1 = DlsCalloutNote {
             note_id: 4,
             flags: 0,
             distance_m: 300.0,
         };
+        let note2 = DlsCalloutNote {
+            note_id: 8,
+            flags: 0,
+            distance_m: 500.0,
+        };
 
         // Baseline: at 40 m/s with 1.5 s lead -> 60 m lead (fires at 240 m, NOT at 195 m).
-        let mut s_base = PaceNoteScheduler::new(vec![note], base_cat.clone());
+        let mut s_base = PaceNoteScheduler::new(vec![note1], base_cat.clone());
         s_base.set_callout_lead_s(1.5);
         assert!(s_base.update(195.0, 40.0, 0.016).is_empty());
 
-        // With sticky `CALLOUT_ADJUST` (`0x0fea`) at 50 m: braking lookahead `0.5 * 40^2 / 7.5 = 106.7 m`
-        // exceeds 60 m, so the 300 m note fires early at 195 m!
-        let mut s_adj = PaceNoteScheduler::new(vec![note], base_cat.clone());
+        // D1-1: Sticky `CALLOUT_ADJUST` (`0x0fea`, a = 8.0 m/s^2) at 50 m adds `0.5 * 40^2 / 8.0 = 100 m`
+        // onto `1.5 * 40 = 60 m` -> `160 m` total lead, so 300 m note fires early at 195 m!
+        let mut s_adj = PaceNoteScheduler::new(vec![note1], base_cat.clone());
         s_adj.set_callout_lead_s(1.5);
-        s_adj.set_control_notes(vec![DlsCalloutNote {
+        s_adj.set_control_notes(vec![DlsControlNote {
             note_id: 0x0fea,
             flags: super::pacenote_flags::STICKY,
             distance_m: 50.0,
+            value: 8.0,
         }]);
         let fired = s_adj.update(195.0, 40.0, 0.016);
-        assert_eq!(fired.len(), 1, "CALLOUT_ADJUST must expand lead distance at high speed");
+        assert_eq!(fired.len(), 1, "CALLOUT_ADJUST must add 0.5*v^2/a lead at high speed");
 
-        // With `CALLOUT_DISTANCE` (`0x0ff6`, steps=5 -> +50 m) at 180 m: 60 + 50 = 110 m lead.
-        let mut s_dist = PaceNoteScheduler::new(vec![note], base_cat);
+        // D1-1: Single-shot `CALLOUT_DISTANCE` (`0x0ff6`, +50 m, non-sticky) at 220 m expands lead
+        // (`60 + 50 = 110 m`) for `note1` @ 300 m, then immediately resets to `0.0` so `note2` @ 500 m
+        // does NOT fire early at 410 m (`410 + 60 = 470 < 500`).
+        let mut s_dist = PaceNoteScheduler::new(vec![note1, note2], base_cat.clone());
         s_dist.set_callout_lead_s(1.5);
-        s_dist.set_control_notes(vec![DlsCalloutNote {
+        s_dist.set_control_notes(vec![DlsControlNote {
             note_id: 0x0ff6,
-            flags: 5,
-            distance_m: 180.0,
+            flags: 0,
+            distance_m: 220.0,
+            value: 50.0,
         }]);
-        assert_eq!(
-            s_dist.update(195.0, 40.0, 0.016).len(),
-            1,
-            "CALLOUT_DISTANCE must add +50 m offset"
+        assert_eq!(s_dist.update(195.0, 40.0, 0.016).len(), 1, "single-shot +50 m fires note1");
+        assert!(
+            s_dist.update(410.0, 40.0, 0.016).is_empty(),
+            "non-sticky CALLOUT_DISTANCE must clear after next spoken callout"
         );
 
-        // Link hint overrides at close gap (`<= 10 m`): `Suppress` clears link, `Into` overrides
-        // note 27 (`Onto` default -> `Into`), `Onto` overrides note 4 (`Into` default -> `Onto`).
+        // D1-1: Negative `CALLOUT_TIME` (-0.5 s) delays trigger (`(1.5 - 0.5) * 40 = 40 m` lead).
+        let mut s_neg = PaceNoteScheduler::new(vec![note1], base_cat.clone());
+        s_neg.set_callout_lead_s(1.5);
+        s_neg.set_control_notes(vec![DlsControlNote {
+            note_id: 0x0ff5,
+            flags: super::pacenote_flags::STICKY,
+            distance_m: 50.0,
+            value: -0.5,
+        }]);
+        assert!(s_neg.update(250.0, 40.0, 0.016).is_empty(), "negative CALLOUT_TIME delays call");
+        assert_eq!(s_neg.update(265.0, 40.0, 0.016).len(), 1);
+
+        // D1-1: `EMPTY_CALL` (`0x0feb`) clears pending `AND` link without emitting a note.
+        let mut s_empty = PaceNoteScheduler::new(
+            vec![
+                DlsCalloutNote { note_id: 4, flags: 0, distance_m: 100.0 },
+                DlsCalloutNote { note_id: 8, flags: 0, distance_m: 118.0 }, // 18 m -> AND
+            ],
+            base_cat,
+        );
+        s_empty.set_control_notes(vec![DlsControlNote {
+            note_id: 0x0feb,
+            flags: 0,
+            distance_m: 110.0,
+            value: 0.0,
+        }]);
+        let f1 = s_empty.update(80.0, 6.0, 0.016); // trigger_dist = 104 -> fires note 4 (arms pending_and)
+        assert_eq!(f1.len(), 1);
+        assert!(s_empty.pending_and);
+        let f2 = s_empty.update(88.0, 6.0, 0.016); // trigger_dist = 112 -> EMPTY_CALL clears pending_and
+        assert!(f2.is_empty());
+        assert!(!s_empty.pending_and, "EMPTY_CALL (0x0feb) must clear pending_and");
+
+        // D1-3: Link hint comes from NEXT note (`next_link_hint`): `Suppress` clears link,
+        // `Default` on `next_note_id == 27` (`Bridge`) emits `Onto`, `Default` on `5` emits `Into`.
         assert_eq!(
             super::compute_next_link(
                 4,
@@ -1253,23 +1467,58 @@ mod tests {
         );
         assert_eq!(
             super::compute_next_link(
+                4,
+                0,
+                Some(5.0),
+                Some(27),
+                rbr_formats::pacenote::PaceNoteLinkHint::Default
+            ),
+            Some(PaceNoteLink::Onto)
+        );
+        assert_eq!(
+            super::compute_next_link(
                 27,
                 0,
                 Some(5.0),
                 Some(5),
-                rbr_formats::pacenote::PaceNoteLinkHint::Into
+                rbr_formats::pacenote::PaceNoteLinkHint::Default
             ),
             Some(PaceNoteLink::Into)
         );
+
+        // D1-R1: `KEEP LEFT (30)` / `KEEP MIDDLE (31)` (`link_hint == Suppress` in shipped
+        // `Extended.ini`) MUST still emit outgoing `DISTANCE_CALL (13)` and short `INTO`/`ONTO`/`AND`
+        // links toward the following non-suppressed corner (`PaceNote.dll!0x10033977 -> 0x100348b0 -> 0x100351a2`).
+        let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let keep_cat = PaceNoteCatalog::load_from_game_root(&game_root);
+        let mut sched_keep = PaceNoteScheduler::new(
+            vec![
+                DlsCalloutNote { distance_m: 100.0, note_id: 30, flags: 0 }, // KEEP LEFT
+                DlsCalloutNote { distance_m: 105.0, note_id: 13, flags: 0 }, // explicit DISTANCE_CALL
+                DlsCalloutNote { distance_m: 165.0, note_id: 2, flags: 0 },  // FIVE RIGHT (65 m -> 60/70 m)
+                DlsCalloutNote { distance_m: 300.0, note_id: 31, flags: 0 }, // KEEP MIDDLE
+                DlsCalloutNote { distance_m: 308.0, note_id: 2, flags: 0 },  // FIVE RIGHT (8 m -> INTO)
+            ],
+            keep_cat,
+        );
+        let ev_keep_dist = sched_keep.update(85.0, 20.0, 0.016);
+        let keep_left = ev_keep_dist
+            .iter()
+            .find(|e| e.hud_note.note_id == 30)
+            .expect("KEEP LEFT fired");
+        assert!(
+            keep_left.hud_note.next_gap_m.is_some(),
+            "D1-R1: KEEP LEFT followed by explicit DISTANCE_CALL (13) must emit straight distance"
+        );
+        let ev_keep_into = sched_keep.update(285.0, 20.0, 0.016);
+        let keep_mid = ev_keep_into
+            .iter()
+            .find(|e| e.hud_note.note_id == 31)
+            .expect("KEEP MIDDLE fired");
         assert_eq!(
-            super::compute_next_link(
-                4,
-                0,
-                Some(5.0),
-                Some(5),
-                rbr_formats::pacenote::PaceNoteLinkHint::Onto
-            ),
-            Some(PaceNoteLink::Onto)
+            keep_mid.hud_note.next_link,
+            Some(PaceNoteLink::Into),
+            "D1-R1: KEEP MIDDLE 8 m before FIVE RIGHT must emit INTO link"
         );
     }
 }
