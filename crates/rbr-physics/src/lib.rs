@@ -32,8 +32,8 @@ pub use body_collision::{
 pub use car_config::{
     ActiveDiffMap, BrakeFadeConfig, BrakeThermalWheelConfig, CarPhysicsConfig, ChassisBoundsConfig,
     DiffConfig, DiffType, DriveConfig, DrivetrainType, EngineConfig, EngineThermalConfig,
-    PhysicsPackSummary, StrutKinematicsConfig, StrutPose, SuspensionEval, WheelConfig,
-    list_physics_packs, resolve_physics_for_car,
+    GearTorqueSummary, PhysicsPackSummary, StaticGeometryReadout, StrutKinematicsConfig, StrutPose,
+    SuspensionEval, WheelConfig, list_physics_packs, resolve_physics_for_car,
 };
 pub use collision::{
     BrakeWallHit, BreakablePropSpec, ChassisHit, CollisionObjectKind, DampingVolumeHit,

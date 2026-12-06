@@ -10941,6 +10941,16 @@ impl ViewerApp {
                             rig.sim.config.wheels[0].bumpstop_damping
                                 * rig.sim.config.wheels[0].bumpstop_rebound_scale,
                         );
+                        self.menu.setup_rear_bumpstop_fallback = (
+                            rig.sim.config.wheels[2].bumpstop_stiffness,
+                            rig.sim.config.wheels[2].bumpstop_damping,
+                            rig.sim.config.wheels[2].bumpstop_damping
+                                * rig.sim.config.wheels[2].bumpstop_rebound_scale,
+                        );
+                        self.menu.setup_stock_fwd_slot2 = !rig.sim.config.setup_ranges.has_ngp_options
+                            && rig.sim.config.setup_ranges.drive_features_ngp == 0
+                            && rig.sim.config.drive.drivetrain == rbr_physics::DrivetrainType::Fwd;
+                        self.menu.setup_preview_cfg = Some(rig.sim.config.clone());
                         let mut extracted = rig.sim.config.extract_setup();
                         extracted.name = preserved_name;
                         extracted.tyre_compound_idx = preserved_tyre_idx;

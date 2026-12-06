@@ -65,6 +65,26 @@ impl RangeSpec {
         v.clamp(lo, hi)
     }
 
+    /// Returns `true` when this parameter is fixed/non-editable (`min == max` or `step <= 0`).
+    #[must_use]
+    pub fn is_locked(self) -> bool {
+        !self.min.is_finite()
+            || !self.max.is_finite()
+            || (self.max - self.min).abs() <= 1e-7
+            || (self.step.is_finite() && self.step <= 1e-7)
+    }
+
+    /// Steps `v` by `delta_steps` using exact retail slider rules (`RBR!0x0054ee80`/`0x0054ef80`):
+    /// no-op when `min == max` or `step <= 0`, otherwise adds `delta_steps * step` and clamps to `[min, max]`.
+    #[must_use]
+    pub fn step_retail(self, v: f32, delta_steps: i32) -> f32 {
+        if self.is_locked() || delta_steps == 0 {
+            return self.clamp_bounds(v);
+        }
+        let base = if v.is_finite() { v } else { self.min };
+        self.clamp_and_snap(base + delta_steps as f32 * self.step)
+    }
+
     /// Steps `v` by `delta_steps` (`+1` / `-1` / etc.), clamping and snapping within bounds.
     #[must_use]
     pub fn nudge(self, v: f32, delta_steps: i32) -> f32 {
@@ -77,6 +97,51 @@ impl RangeSpec {
         };
         let base = if v.is_finite() { v } else { self.min };
         self.clamp_and_snap(base + delta_steps as f32 * step)
+    }
+}
+
+/// Retail decimal precision (`RBR!0x0055036f..0x005504d2`) derived strictly from `step * unit_scale`.
+#[must_use]
+pub fn retail_setup_decimals(step: f32, unit_scale: f32) -> usize {
+    let s = (step * unit_scale).abs();
+    if !s.is_finite() || s <= 0.0 {
+        0
+    } else if s < 1e-5 {
+        6
+    } else if s < 1e-4 {
+        5
+    } else if s < 1e-3 {
+        4
+    } else if s < 1e-2 {
+        3
+    } else if s < 0.1 {
+        2
+    } else if s < 0.999_99 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Formats a setup value using exact `CCarSetupTweakerUI<CReal>::FormatValue` (`RBR!0x00550350`)
+/// unit scaling (`0x00744060`), suffix (`0x007cf438`), and step-driven decimal precision.
+#[must_use]
+pub fn format_retail_setup_value(raw: f32, step: f32, unit_scale: f32, suffix: &str) -> String {
+    let scaled = if raw.is_finite() {
+        raw * unit_scale
+    } else {
+        0.0
+    };
+    let decimals = retail_setup_decimals(step, unit_scale);
+    let clean = if scaled.abs() < 0.5 * 10.0_f32.powi(-(decimals as i32)) {
+        0.0
+    } else {
+        scaled
+    };
+    if suffix.is_empty() {
+        format!("{clean:.prec$}", prec = decimals)
+    } else {
+        format!("{clean:.prec$}{suffix}", prec = decimals)
     }
 }
 
@@ -131,6 +196,10 @@ pub struct CarSetupRanges {
     pub center_diff_torque: RangeSpec,
     pub front_diff_torque: RangeSpec,
     pub rear_diff_torque: RangeSpec,
+    /// NGP 7.5 `DriveOptions -> Features_NGP` bitmask (`NGP.dll!0x10048430`, `0x10023390`, `0x100d7520`).
+    pub drive_features_ngp: u32,
+    /// True when `r_*.lsp` declared NGP option metadata (`Features_NGP`, `*DiffMapLockPct*_NGP`, or `BumpStop*_NGP`).
+    pub has_ngp_options: bool,
     /// NGP 7.5 diff lock map bounds (`*DiffMapLockPct{Min,Max}_NGP / 100.0`, `NGP.dll!0x1005d0d0`).
     pub center_diff_lock_min: f32,
     pub center_diff_lock_max: f32,
@@ -138,6 +207,11 @@ pub struct CarSetupRanges {
     pub front_diff_lock_max: f32,
     pub rear_diff_lock_min: f32,
     pub rear_diff_lock_max: f32,
+    /// `ControlOptions` diff-map lock/speed ranges and handbrake/LFB thresholds (`RBR!0x00551610`, `0x00550750`).
+    pub diff_map_lock: RangeSpec,
+    pub diff_map_speed: RangeSpec,
+    pub center_diff_handbrake_release: RangeSpec,
+    pub left_foot_brake_threshold: RangeSpec,
     pub bumpstop_stiffness_front: RangeSpec,
     pub bumpstop_damping_bump_front: RangeSpec,
     pub bumpstop_damping_rebound_front: RangeSpec,
@@ -149,6 +223,8 @@ pub struct CarSetupRanges {
     pub final_drive_options: (u32, u32),
     /// Legal `(min, max)` slot indices for `DropGearId` from `DropGearOptions{Min,Max}`.
     pub drop_gear_options: (u32, u32),
+    /// Discrete `GearList00..31` ratios (`Gear / Pinion`, `RBR!0x00546f70`).
+    pub gear_list_ratios: Vec<f32>,
     /// `[LF, RF, LB, RB]`.
     pub corners: [CornerRanges; 4],
 }
@@ -160,18 +236,24 @@ impl Default for CarSetupRanges {
             max_steering_lock: RangeSpec::new(0.55, 1.0, 0.01),
             front_roll_bar: RangeSpec::new(0.0, 50_000.0, 200.0),
             rear_roll_bar: RangeSpec::new(0.0, 50_000.0, 200.0),
-            front_brake_pressure: RangeSpec::new(0.0, 9_000_000.0, 50_000.0),
-            rear_brake_pressure: RangeSpec::new(0.0, 9_000_000.0, 50_000.0),
-            handbrake_pct: RangeSpec::new(0.01, 1.0, 0.01),
-            center_diff_torque: RangeSpec::new(0.0, 6_000.0, 50.0),
+            front_brake_pressure: RangeSpec::new(0.0, 9_000_000.0, 10_000.0),
+            rear_brake_pressure: RangeSpec::new(0.0, 9_000_000.0, 10_000.0),
+            handbrake_pct: RangeSpec::new(0.0, 1.0, 0.01),
+            center_diff_torque: RangeSpec::new(0.0, 6_000.0, 10.0),
             front_diff_torque: RangeSpec::new(0.0, 500.0, 10.0),
             rear_diff_torque: RangeSpec::new(0.0, 500.0, 10.0),
+            drive_features_ngp: 0,
+            has_ngp_options: false,
             center_diff_lock_min: 0.0,
             center_diff_lock_max: 1.0,
             front_diff_lock_min: 0.0,
             front_diff_lock_max: 1.0,
             rear_diff_lock_min: 0.0,
             rear_diff_lock_max: 1.0,
+            diff_map_lock: RangeSpec::new(0.0, 1.0, 0.05),
+            diff_map_speed: RangeSpec::new(0.0, 70.0, 0.555_555_6),
+            center_diff_handbrake_release: RangeSpec::new(0.0, 1.0, 0.05),
+            left_foot_brake_threshold: RangeSpec::new(0.0, 1.0, 0.05),
             bumpstop_stiffness_front: RangeSpec::new(50_000.0, 600_000.0, 5_000.0),
             bumpstop_damping_bump_front: RangeSpec::new(2_000.0, 60_000.0, 500.0),
             bumpstop_damping_rebound_front: RangeSpec::new(2_000.0, 60_000.0, 500.0),
@@ -181,43 +263,106 @@ impl Default for CarSetupRanges {
             gear_count: 8,
             final_drive_options: (0, u32::MAX),
             drop_gear_options: (0, u32::MAX),
+            gear_list_ratios: Vec::new(),
             corners: [CornerRanges::default(); 4],
         }
     }
 }
 
 impl CarSetupRanges {
+    /// Zeroed options baseline matching NGP zero-before-parse hooks (`NGP!0x10042570`, `0x100499f0`,
+    /// `0x1005de60`, `0x1005c870`, `0x10011da0`) so omitted `r_*.lsp` keys stay locked at `0..0`.
+    #[must_use]
+    pub fn zeroed(surface: &str) -> Self {
+        let z = RangeSpec::new(0.0, 0.0, 0.0);
+        let zc = CornerRanges {
+            spring_length: z,
+            spring_stiffness: z,
+            helper_spring_length: z,
+            helper_spring_stiffness: z,
+            damping_bump: z,
+            damping_rebound: z,
+            damping_bump_high_speed: z,
+            bump_high_speed_break: z,
+            steering_rod_length: z,
+            wheel_axis_inclination: z,
+            strut_platform_height: z,
+            top_mount_slots: 1,
+            tyre_pressure: z,
+        };
+        Self {
+            surface: surface.to_string(),
+            max_steering_lock: z,
+            front_roll_bar: z,
+            rear_roll_bar: z,
+            front_brake_pressure: z,
+            rear_brake_pressure: z,
+            // Hardcoded `0.0..=1.0 step 0.01` in `NGP!0x100de400`.
+            handbrake_pct: RangeSpec::new(0.0, 1.0, 0.01),
+            center_diff_torque: z,
+            front_diff_torque: z,
+            rear_diff_torque: z,
+            drive_features_ngp: 0,
+            has_ngp_options: false,
+            center_diff_lock_min: 0.0,
+            center_diff_lock_max: 0.0,
+            front_diff_lock_min: 0.0,
+            front_diff_lock_max: 0.0,
+            rear_diff_lock_min: 0.0,
+            rear_diff_lock_max: 0.0,
+            diff_map_lock: z,
+            diff_map_speed: z,
+            center_diff_handbrake_release: z,
+            left_foot_brake_threshold: z,
+            bumpstop_stiffness_front: z,
+            bumpstop_damping_bump_front: z,
+            bumpstop_damping_rebound_front: z,
+            bumpstop_stiffness_rear: z,
+            bumpstop_damping_bump_rear: z,
+            bumpstop_damping_rebound_rear: z,
+            gear_count: 8,
+            final_drive_options: (0, u32::MAX),
+            drop_gear_options: (0, u32::MAX),
+            gear_list_ratios: Vec::new(),
+            corners: [zc; 4],
+        }
+    }
+
     /// Parses a car's `r_{tarmac,gravel,snow}.lsp` range specification.
     ///
-    /// Provenance: rbr_sse_non4gb:0x0048df80
+    /// Uses NGP zero-before-parse semantics (`NGP!0x10042570/0x100499f0/0x1005de60/0x1005c870`)
+    /// so omitted option keys default to `0..0` (locked) rather than leaking fallback ranges.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0048df80, ngp_dll:0x10042570, ngp_dll:0x100499f0, ngp_dll:0x1005de60
     pub fn from_lsp(doc: &LspDocument, surface: &str) -> Result<Self> {
         let root = doc.root_block().ok_or_else(|| FormatError::InvalidData {
             context: "r_*.lsp",
             detail: "missing root block in range .lsp".to_string(),
         })?;
-        // NGP 7.5 per-axle bumpstop bounds (`NGP.dll!0x10059d61–0x10059dc1`):
-        // Default to `0` whenever `DriveOptions` or its `BumpStop*_NGP` bounds are absent so
-        // missing `DriveOptions` blocks never leak generic UI defaults that physics rejects.
-        let zero_bs = RangeSpec::new(0.0, 0.0, 0.0);
-        let mut ranges = Self {
-            surface: surface.to_string(),
-            bumpstop_stiffness_front: zero_bs,
-            bumpstop_damping_bump_front: zero_bs,
-            bumpstop_damping_rebound_front: zero_bs,
-            bumpstop_stiffness_rear: zero_bs,
-            bumpstop_damping_bump_rear: zero_bs,
-            bumpstop_damping_rebound_rear: zero_bs,
-            ..Self::default()
-        };
+        let zero = RangeSpec::new(0.0, 0.0, 0.0);
+        let mut ranges = Self::zeroed(surface);
 
         if let Some(car) = root.sub_block("CarOptions") {
-            ranges.max_steering_lock =
-                read_range(car, "MaxSteeringLockRange", ranges.max_steering_lock);
-            ranges.front_roll_bar = read_range(car, "FrontRollBarStiffness", ranges.front_roll_bar);
-            ranges.rear_roll_bar = read_range(car, "RearRollBarStiffness", ranges.rear_roll_bar);
+            ranges.max_steering_lock = read_range(car, "MaxSteeringLockRange", zero);
+            ranges.front_roll_bar = read_range(car, "FrontRollBarStiffness", zero);
+            ranges.rear_roll_bar = read_range(car, "RearRollBarStiffness", zero);
         }
 
+        if let Some(ctrl) = root.sub_block("ControlOptions") {
+            ranges.diff_map_lock = read_range(ctrl, "DiffMapLockRange", zero);
+            ranges.diff_map_speed = read_range(ctrl, "DiffMapSpeedRange", zero);
+            ranges.center_diff_handbrake_release =
+                read_range(ctrl, "CenterDiffHandbrakeReleaseRange", zero);
+            ranges.left_foot_brake_threshold =
+                read_range(ctrl, "LeftFootBrakeThresholdRange", zero);
+        }
+
+        let mut has_any_ngp_lock_pct = false;
         if let Some(drv) = root.sub_block("DriveOptions") {
+            if let Some(feat) = drv.field_f64("Features_NGP").filter(|v| v.is_finite()) {
+                ranges.drive_features_ngp = feat.clamp(0.0, f64::from(u32::MAX)) as u32;
+                ranges.has_ngp_options = true;
+            }
             if let Some(g) = drv.field_i64("Gears") {
                 ranges.gear_count = g.clamp(4, 8) as u32;
             }
@@ -239,33 +384,58 @@ impl CarSetupRanges {
             ranges.final_drive_options =
                 read_opt_pair("FinalDriveOptionsMin", "FinalDriveOptionsMax");
             ranges.drop_gear_options = read_opt_pair("DropGearOptionsMin", "DropGearOptionsMax");
-            ranges.front_brake_pressure =
-                read_range(drv, "FrontBrakePressure", ranges.front_brake_pressure);
-            ranges.rear_brake_pressure =
-                read_range(drv, "RearBrakePressure", ranges.rear_brake_pressure);
-            ranges.center_diff_torque =
-                read_range(drv, "CenterDiffTorque", ranges.center_diff_torque);
-            ranges.front_diff_torque = read_range(drv, "FrontDiffTorque", ranges.front_diff_torque);
-            ranges.rear_diff_torque = read_range(drv, "RearDiffTorque", ranges.rear_diff_torque);
-            let read_lock_bounds = |prefix: &str| -> (f32, f32) {
-                let lo = drv
+            ranges.front_brake_pressure = read_range(drv, "FrontBrakePressure", zero);
+            ranges.rear_brake_pressure = read_range(drv, "RearBrakePressure", zero);
+            ranges.center_diff_torque = read_range(drv, "CenterDiffTorque", zero);
+            ranges.front_diff_torque = read_range(drv, "FrontDiffTorque", zero);
+            ranges.rear_diff_torque = read_range(drv, "RearDiffTorque", zero);
+
+            // Discrete `GearList00..31` ratio table (`RBR!0x00546f70`: `Pinion != 0 ? Gear/Pinion : 0`).
+            let mut gear_ratios = Vec::with_capacity(32);
+            let mut has_gear_list = false;
+            for i in 0..32 {
+                let p = drv.field_f64(&format!("GearList{i:02}Pinion")).and_then(finite_f32);
+                let g = drv.field_f64(&format!("GearList{i:02}Gear")).and_then(finite_f32);
+                if p.is_some() || g.is_some() {
+                    has_gear_list = true;
+                }
+                let ratio = match (p, g) {
+                    (Some(pinion), Some(gear)) if pinion.abs() > 1e-6 => gear / pinion,
+                    _ => 0.0,
+                };
+                gear_ratios.push(ratio);
+            }
+            if has_gear_list {
+                ranges.gear_list_ratios = gear_ratios;
+            }
+
+            let mut read_lock_bounds = |prefix: &str| -> (f32, f32) {
+                let lo_raw = drv
                     .field_f64(&format!("{prefix}DiffMapLockPctMin_NGP"))
-                    .and_then(finite_f32)
-                    .map_or(0.0, |v| (v * 0.01).clamp(0.0, 1.0));
-                let hi = drv
+                    .and_then(finite_f32);
+                let hi_raw = drv
                     .field_f64(&format!("{prefix}DiffMapLockPctMax_NGP"))
-                    .and_then(finite_f32)
-                    .map_or(1.0, |v| (v * 0.01).clamp(lo, 1.0));
+                    .and_then(finite_f32);
+                if lo_raw.is_some() || hi_raw.is_some() {
+                    has_any_ngp_lock_pct = true;
+                    ranges.has_ngp_options = true;
+                }
+                let lo = lo_raw.map_or(0.0, |v| (v * 0.01).clamp(0.0, 1.0));
+                let hi = hi_raw.map_or(0.0, |v| {
+                    let frac = if (v - 100.0).abs() <= 1e-4 { 1.0 } else { v * 0.01 };
+                    frac.clamp(lo, 1.0)
+                });
                 (lo, hi)
             };
             (ranges.center_diff_lock_min, ranges.center_diff_lock_max) = read_lock_bounds("Center");
             (ranges.front_diff_lock_min, ranges.front_diff_lock_max) = read_lock_bounds("Front");
             (ranges.rear_diff_lock_min, ranges.rear_diff_lock_max) = read_lock_bounds("Rear");
             // NGP 7.5 per-axle bumpstop bounds (`NGP.dll!0x10059d61–0x10059dc1`):
-            // Default to `0` when absent in `r_*.lsp` (stock cars have no NGP bumpstop overrides).
-            let zero_spec = RangeSpec::new(0.0, 0.0, 0.0);
-            let bs_stiff = read_range_suffixed(drv, "BumpStopStiffness", "_NGP", zero_spec);
-            let bs_damp = read_range_suffixed(drv, "BumpStopDamping", "_NGP", zero_spec);
+            let bs_stiff = read_range_suffixed(drv, "BumpStopStiffness", "_NGP", zero);
+            let bs_damp = read_range_suffixed(drv, "BumpStopDamping", "_NGP", zero);
+            if bs_stiff.max > 0.0 || bs_damp.max > 0.0 {
+                ranges.has_ngp_options = true;
+            }
             ranges.bumpstop_stiffness_front = bs_stiff;
             ranges.bumpstop_stiffness_rear = bs_stiff;
             ranges.bumpstop_damping_bump_front = bs_damp;
@@ -273,41 +443,47 @@ impl CarSetupRanges {
             ranges.bumpstop_damping_bump_rear = bs_damp;
             ranges.bumpstop_damping_rebound_rear = bs_damp;
         }
+        // Vanilla RBR (`Features_NGP == 0` and no `*DiffMapLockPct*_NGP`, `NGP!0x100452a2`):
+        // inherit diff-map lock bounds from `ControlOptions.DiffMapLockRange`.
+        if ranges.drive_features_ngp == 0 && !has_any_ngp_lock_pct {
+            let lo = ranges.diff_map_lock.min.clamp(0.0, 1.0);
+            let hi = ranges.diff_map_lock.max.clamp(lo, 1.0);
+            ranges.center_diff_lock_min = lo;
+            ranges.center_diff_lock_max = hi;
+            ranges.front_diff_lock_min = lo;
+            ranges.front_diff_lock_max = hi;
+            ranges.rear_diff_lock_min = lo;
+            ranges.rear_diff_lock_max = hi;
+        }
 
         let suffixes = ["LF", "RF", "LB", "RB"];
         for (i, suf) in suffixes.iter().enumerate() {
             let mut c = ranges.corners[i];
             if let Some(sd) = root.sub_block(&format!("SpringDamperOptions{suf}")) {
-                c.spring_length = read_range(sd, "SpringLength", c.spring_length);
-                c.spring_stiffness = read_range(sd, "SpringStiffness", c.spring_stiffness);
-                c.helper_spring_length =
-                    read_range(sd, "HelperSpringLength", c.helper_spring_length);
-                c.helper_spring_stiffness =
-                    read_range(sd, "HelperSpringStiffness", c.helper_spring_stiffness);
-                c.damping_bump = read_range_any(sd, &["DampBump", "DampingBump"], c.damping_bump);
-                c.damping_rebound =
-                    read_range_any(sd, &["DampRebound", "DampingRebound"], c.damping_rebound);
+                c.spring_length = read_range(sd, "SpringLength", zero);
+                c.spring_stiffness = read_range(sd, "SpringStiffness", zero);
+                c.helper_spring_length = read_range(sd, "HelperSpringLength", zero);
+                c.helper_spring_stiffness = read_range(sd, "HelperSpringStiffness", zero);
+                c.damping_bump = read_range_any(sd, &["DampBump", "DampingBump"], zero);
+                c.damping_rebound = read_range_any(sd, &["DampRebound", "DampingRebound"], zero);
                 c.damping_bump_high_speed = read_range_any(
                     sd,
                     &["DampBumpHiSpeed", "DampingBumpHighSpeed"],
-                    c.damping_bump_high_speed,
+                    zero,
                 );
-                c.bump_high_speed_break =
-                    read_range(sd, "DampSpeedBrake", c.bump_high_speed_break);
+                c.bump_high_speed_break = read_range(sd, "DampSpeedBrake", zero);
             }
             if let Some(wh) = root.sub_block(&format!("WheelOptions{suf}")) {
                 if let Some(n) = wh.field_i64("nTopMountPositions") {
                     // `nTopMountPositions` is the maximum zero-based slot index (`0` = 1 slot, `6` = 7 slots).
                     c.top_mount_slots = (n.clamp(0, 15) + 1) as u32;
                 }
-                c.steering_rod_length = read_range(wh, "SteeringRod", c.steering_rod_length);
-                c.wheel_axis_inclination =
-                    read_range(wh, "WheelAxisIncl", c.wheel_axis_inclination);
-                c.strut_platform_height =
-                    read_range(wh, "PlatformHeight", c.strut_platform_height);
+                c.steering_rod_length = read_range(wh, "SteeringRod", zero);
+                c.wheel_axis_inclination = read_range(wh, "WheelAxisIncl", zero);
+                c.strut_platform_height = read_range(wh, "PlatformHeight", zero);
             }
             if let Some(ty) = root.sub_block(&format!("TyreOptions{suf}")) {
-                c.tyre_pressure = read_range(ty, "Pressure", c.tyre_pressure);
+                c.tyre_pressure = read_range(ty, "Pressure", zero);
             }
             ranges.corners[i] = c;
         }
@@ -321,6 +497,202 @@ impl CarSetupRanges {
         let bytes = src.read_file(vfs, &filename)?;
         let doc = LspDocument::parse_bytes(&bytes)?;
         Self::from_lsp(&doc, surface)
+    }
+
+    /// Decoded NGP drivetrain nibble (`NGP!0x100484c0`): `0`=legacy, `4`=FWD, `5`=RWD, `6`=AWD 50:50, `7`=AWD split.
+    #[must_use]
+    pub const fn drivetrain_type_ngp(&self) -> u8 {
+        (self.drive_features_ngp & 0xF) as u8
+    }
+
+    /// Decoded NGP diff type nibble (`NGP!0x10048430` + `0x10044e60` legacy fallback) for
+    /// `diff_idx`: `0 = Center`, `1 = Front`, `2 = Rear`.
+    /// Returns `0=None, 1=Active, 2=Open, 3=Spool, 4=Mechanical, 5=Viscous`.
+    #[must_use]
+    pub fn diff_type_ngp(&self, diff_idx: usize) -> u8 {
+        let feat = self.drive_features_ngp;
+        if feat > 0 {
+            let dt = feat & 0xF;
+            if dt == 1 {
+                return 1;
+            }
+            if dt == 3 {
+                return if diff_idx == 1 { 1 } else { 0 };
+            }
+            return match diff_idx {
+                0 => ((feat >> 4) & 0xF) as u8,
+                1 => ((feat >> 8) & 0xF) as u8,
+                2 => ((feat >> 12) & 0xF) as u8,
+                _ => 0,
+            };
+        }
+        if self.has_ngp_options {
+            let hi = match diff_idx {
+                0 => self.center_diff_lock_max,
+                1 => self.front_diff_lock_max,
+                2 => self.rear_diff_lock_max,
+                _ => 0.0,
+            };
+            if hi <= 0.0 {
+                2
+            } else if hi < 0.999_9 {
+                4
+            } else {
+                1
+            }
+        } else {
+            // Stock RBR car without `Features_NGP`: active diffs (MG ZR FWD gated by `car_slot == 2`).
+            1
+        }
+    }
+
+    /// Human-readable label for a decoded NGP diff type nibble (`0..=5`).
+    #[must_use]
+    pub const fn diff_type_label(diff_type: u8) -> &'static str {
+        match diff_type {
+            1 => "ACTIVE",
+            2 => "OPEN",
+            3 => "SPOOL",
+            4 => "MECHANICAL",
+            5 => "VISCOUS",
+            _ => "NONE",
+        }
+    }
+
+    /// True when NGP `DampersEnhanced` (4-way dampers) replaces vanilla `CDampersPage` (`NGP!0x10023390`).
+    #[must_use]
+    pub const fn has_dampers_enhanced(&self) -> bool {
+        (self.drive_features_ngp & 0x10000) != 0
+    }
+
+    /// True when NGP `BumpStopSettings` submenu is enabled (all 6 `BumpStop*` keys `> 0`, `NGP!0x10023390`).
+    #[must_use]
+    pub fn has_bumpstop_settings(&self) -> bool {
+        self.bumpstop_stiffness_front.min > 0.0
+            && self.bumpstop_stiffness_front.max >= self.bumpstop_stiffness_front.min
+            && self.bumpstop_stiffness_front.step > 0.0
+            && self.bumpstop_damping_bump_front.min > 0.0
+            && self.bumpstop_damping_bump_front.max >= self.bumpstop_damping_bump_front.min
+            && self.bumpstop_damping_bump_front.step > 0.0
+    }
+
+    /// True when NGP `ProgressiveBumpStops` toggle is enabled (`NGP!0x100d7520`: `Features_NGP & 0x20000`).
+    #[must_use]
+    pub const fn has_progressive_bumpstops(&self) -> bool {
+        (self.drive_features_ngp & 0x20000) != 0
+    }
+
+    /// Retail `CGearsPage` drop-gear option label (`RBR!0x005505b0`: `G_SHORT`/`G_MEDIUM`/`G_LONG`).
+    #[must_use]
+    pub fn drop_gear_label(&self, drop_gear_id: u32) -> &'static str {
+        let idx = drop_gear_id.saturating_sub(self.drop_gear_options.0);
+        match idx {
+            0 => "SHORT",
+            1 => "MEDIUM",
+            2 => "LONG",
+            _ => "CUSTOM",
+        }
+    }
+
+    /// Exact `NGP!0x10044e60` + `RBR!0x00556b30` per-cell range `(min, max, step)` for
+    /// `CDifferentialMapPage`:
+    /// - `mode`: `0 = Center`, `1 = Center L.Foot`, `2 = Front`, `3 = Rear`
+    /// - `col`: `0 = Throttle`, `1 = Brake`, `2 = Speed (m/s)`, `3 = Speed Lock`
+    /// - `row`: `0..=10` (`P0..P100`)
+    /// - `stock_fwd_slot2`: `true` for stock MG ZR S1600 (`car_slot == 2`, `RBR!0x00556b30`)
+    #[must_use]
+    pub fn diff_map_cell_range(
+        &self,
+        mode: usize,
+        col: usize,
+        row: usize,
+        stock_fwd_slot2: bool,
+    ) -> RangeSpec {
+        let locked = RangeSpec::new(0.0, 0.0, 0.0);
+        if mode > 3 || col > 3 || row > 10 {
+            return locked;
+        }
+        // Vanilla MG ZR S1600 FWD (`RBR!0x00556b30`): only Front diff map is active.
+        if !self.has_ngp_options && self.drive_features_ngp == 0 {
+            if stock_fwd_slot2 && mode != 2 {
+                return locked;
+            }
+            return if col == 2 {
+                self.diff_map_speed
+            } else {
+                self.diff_map_lock
+            };
+        }
+
+        let (diff_type, lo, hi) = match mode {
+            0 => (
+                self.diff_type_ngp(0),
+                self.center_diff_lock_min,
+                self.center_diff_lock_max,
+            ),
+            1 => {
+                let lfb_disabled = self.left_foot_brake_threshold.min <= 0.0
+                    && self.left_foot_brake_threshold.max <= 0.0;
+                let center_t = self.diff_type_ngp(0);
+                let dt = if lfb_disabled {
+                    0
+                } else if center_t == 1 {
+                    1
+                } else {
+                    2
+                };
+                (dt, self.center_diff_lock_min, self.center_diff_lock_max)
+            }
+            2 => (
+                self.diff_type_ngp(1),
+                self.front_diff_lock_min,
+                self.front_diff_lock_max,
+            ),
+            3 => (
+                self.diff_type_ngp(2),
+                self.rear_diff_lock_min,
+                self.rear_diff_lock_max,
+            ),
+            _ => (0, 0.0, 0.0),
+        };
+
+        // Col 2 (`Speed`) uses `ControlOptions.DiffMapSpeedRange` (`NGP!0x10044e60`), locked when
+        // non-Active or disabled mode so users aren't confused by unused speed knots.
+        if col == 2 {
+            return if diff_type == 1 {
+                self.diff_map_speed
+            } else {
+                locked
+            };
+        }
+
+        // Col 3 (`SpeedMapFactor`) is Active-only (`diff_type == 1`).
+        if col == 3 && diff_type != 1 {
+            return locked;
+        }
+
+        // Non-Active diffs expose at most row 0, and never `LFCenter`.
+        if diff_type != 1 && (row > 0 || mode == 1) {
+            return locked;
+        }
+
+        // Open (`2`), None (`0`), and Spool (`3`) expose no lock editing.
+        if matches!(diff_type, 0 | 2 | 3) {
+            return locked;
+        }
+
+        // Viscous (`5`): ONLY Throttle `P0` (`col == 0, row == 0`) is editable; Brake `P0` locked to 0.
+        if diff_type == 5 && col != 0 {
+            return locked;
+        }
+
+        let lo_c = lo.clamp(0.0, 1.0);
+        let hi_c = hi.clamp(lo_c, 1.0);
+        if (hi_c - lo_c).abs() <= 1e-7 {
+            RangeSpec::new(lo_c, hi_c, 0.0)
+        } else {
+            RangeSpec::new(lo_c, hi_c, self.diff_map_lock.step)
+        }
     }
 }
 
@@ -1084,6 +1456,105 @@ impl CarSetupDoc {
             c.top_mount_slot = c.top_mount_slot.min(cr.top_mount_slots.saturating_sub(1));
             c.tyre_pressure_pa = cr.tyre_pressure.clamp_and_snap(c.tyre_pressure_pa);
         }
+        self.center_diff_handbrake_release = r
+            .center_diff_handbrake_release
+            .clamp_bounds(self.center_diff_handbrake_release);
+        self.left_foot_brake_threshold = r
+            .left_foot_brake_threshold
+            .clamp_bounds(self.left_foot_brake_threshold);
+    }
+
+    /// Returns the 11-knot curve for `CDifferentialMapPage` (`mode`: `0=Center, 1=LFCenter,
+    /// 2=Front, 3=Rear`; `col`: `0=Throttle, 1=Brake, 2=Speed(m/s), 3=SpeedLock`).
+    #[must_use]
+    pub fn diff_map_column(&self, mode: usize, col: usize) -> Option<&[f32; 11]> {
+        match (mode, col) {
+            (0, 0) => Some(&self.center_diff_throttle),
+            (0, 1) => Some(&self.center_diff_brake),
+            (0, 2) => Some(&self.center_diff_speed_vel),
+            (0, 3) => Some(&self.center_diff_speed_factor),
+            (1, 0) => Some(&self.lf_center_diff_throttle),
+            (1, 1) => Some(&self.lf_center_diff_brake),
+            (1, 2) => Some(&self.lf_center_diff_speed_vel),
+            (1, 3) => Some(&self.lf_center_diff_speed_factor),
+            (2, 0) => Some(&self.front_diff_throttle),
+            (2, 1) => Some(&self.front_diff_brake),
+            (2, 2) => Some(&self.front_diff_speed_vel),
+            (2, 3) => Some(&self.front_diff_speed_factor),
+            (3, 0) => Some(&self.rear_diff_throttle),
+            (3, 1) => Some(&self.rear_diff_brake),
+            (3, 2) => Some(&self.rear_diff_speed_vel),
+            (3, 3) => Some(&self.rear_diff_speed_factor),
+            _ => None,
+        }
+    }
+
+    /// Steps one cell `(mode, col, row)` of `CDifferentialMapPage` by `delta_steps`, enforcing
+    /// exact `NGP!0x10044e60` per-cell bounds and `RBR!0x005547d0` strict monotonic speed knot
+    /// ordering (`speed[row - 1] <= next` on decrement, `next < speed[row + 1]` on increment).
+    /// Returns `true` iff the cell value changed.
+    pub fn step_diff_map_cell(
+        &mut self,
+        ranges: &CarSetupRanges,
+        mode: usize,
+        col: usize,
+        row: usize,
+        delta_steps: i32,
+        stock_fwd_slot2: bool,
+    ) -> bool {
+        if row > 10 || delta_steps == 0 {
+            return false;
+        }
+        let spec = ranges.diff_map_cell_range(mode, col, row, stock_fwd_slot2);
+        if spec.is_locked() {
+            return false;
+        }
+        let curve = match (mode, col) {
+            (0, 0) => &mut self.center_diff_throttle,
+            (0, 1) => &mut self.center_diff_brake,
+            (0, 2) => &mut self.center_diff_speed_vel,
+            (0, 3) => &mut self.center_diff_speed_factor,
+            (1, 0) => &mut self.lf_center_diff_throttle,
+            (1, 1) => &mut self.lf_center_diff_brake,
+            (1, 2) => &mut self.lf_center_diff_speed_vel,
+            (1, 3) => &mut self.lf_center_diff_speed_factor,
+            (2, 0) => &mut self.front_diff_throttle,
+            (2, 1) => &mut self.front_diff_brake,
+            (2, 2) => &mut self.front_diff_speed_vel,
+            (2, 3) => &mut self.front_diff_speed_factor,
+            (3, 0) => &mut self.rear_diff_throttle,
+            (3, 1) => &mut self.rear_diff_brake,
+            (3, 2) => &mut self.rear_diff_speed_vel,
+            (3, 3) => &mut self.rear_diff_speed_factor,
+            _ => return false,
+        };
+        let old = curve[row];
+        let mut candidate = old;
+        let dir = delta_steps.signum();
+        for _ in 0..delta_steps.unsigned_abs() {
+            let next = spec.step_retail(candidate, dir);
+            if col == 2 {
+                // Exact `RBR!0x005547d0` monotonic speed guard:
+                // - decrement (`row > 0`): allowed iff `next >= speed[row - 1]`
+                // - increment (`row < 10`): allowed iff `speed[row + 1] > next`
+                if dir < 0 && row > 0 && next + 1e-6 < curve[row - 1] {
+                    break;
+                }
+                if dir > 0 && row < 10 && next + 1e-6 >= curve[row + 1] {
+                    break;
+                }
+            }
+            if (next - candidate).abs() <= 1e-7 {
+                break;
+            }
+            candidate = next;
+        }
+        if (candidate - old).abs() <= 1e-7 {
+            return false;
+        }
+        curve[row] = candidate;
+        self.present.has_vcu_block = true;
+        true
     }
 
     /// Front brake bias fraction in `[0.0, 1.0]` (`front / (front + rear)`).
@@ -1452,8 +1923,10 @@ pub fn clamp_ngp_setup_param(val: &mut f32, min: f32, max: f32) -> bool {
 pub enum NgpDiffTopology {
     /// Active electronically controlled VCU diff (all 11 knots + speed/LFB active).
     Active = 1,
-    /// Mechanical / viscous / passive LSD (only knot 0 preload active; knots 1..10 zeroed).
+    /// Mechanical / spool LSD (knot 0 throttle & brake preload active; knots 1..10 zeroed).
     Mechanical = 0,
+    /// Viscous coupling (`NGP!0x10044e60`/`0x1005d0d0`: ONLY throttle knot 0 active; brake & speed zeroed).
+    Viscous = 5,
     /// Open differential (all 11 knots zeroed).
     Open = 2,
 }
@@ -1520,8 +1993,16 @@ pub fn validate_ngp_setup_bounds(
     if !setup.handbrake_pct_ngp.is_finite() || setup.handbrake_pct_ngp <= 0.0 {
         setup.handbrake_pct_ngp = 1.0;
     }
-    check(&mut setup.center_diff_handbrake_release, 0.0, 1.0);
-    check(&mut setup.left_foot_brake_threshold, 0.0, 1.0);
+    check(
+        &mut setup.center_diff_handbrake_release,
+        ranges.center_diff_handbrake_release.min.clamp(0.0, 1.0),
+        ranges.center_diff_handbrake_release.max.clamp(0.0, 1.0),
+    );
+    check(
+        &mut setup.left_foot_brake_threshold,
+        ranges.left_foot_brake_threshold.min.clamp(0.0, 1.0),
+        ranges.left_foot_brake_threshold.max.clamp(0.0, 1.0),
+    );
     // Per-axle NGP bumpstop bounds (`NGP.dll!0x10059d61–0x10059ea5`):
     // Only validate/clamp strictly positive setup values when positive range settings are present;
     // never promote an explicit `<= 0.0` value up to `min` (native rejects nonpositive triplets).
@@ -1649,17 +2130,25 @@ pub fn validate_ngp_setup_bounds(
     // Exact `NGP.dll!0x1005d0d0` drivetrain-topology diff map clamping with car-specific
     // `*DiffMapLockPct{Min,Max}_NGP` bounds clamped per knot BEFORE interpolation:
     // - Active: all 11 knots of throttle/brake/speed/LFB maps valid in `[lock_min, lock_max]`
-    // - Mechanical: knot 0 of throttle/brake valid in `[lock_min, lock_max]`, knots 1..10 &
-    //   all speed/LFB knots forced to `0.0`
+    //   (LFB map locked to `0.0` when `LeftFootBrakeThresholdRange{Min,Max} == 0`)
+    // - Mechanical / Viscous: knot 0 of throttle/brake valid in `[lock_min, lock_max]`,
+    //   knots 1..10 & all speed/LFB knots forced to `0.0` (note: UI `NGP!0x10044e60`
+    //   additionally locks Viscous Brake P0 in `diff_map_cell_range`, whereas runtime
+    //   `0x1005d4e1..0x1005d551` only branches on `diff_type == 1` vs `diff_type == 2`)
     // - Open: all 11 knots of every map forced to `0.0`
-    fn clamp_tb_map(curve: &mut [f32; 11], topo: NgpDiffTopology, min_l: f32, max_l: f32) -> usize {
+    fn clamp_tb_map(
+        curve: &mut [f32; 11],
+        topo: NgpDiffTopology,
+        min_l: f32,
+        max_l: f32,
+    ) -> usize {
         let mut count = 0usize;
         let min_c = min_l.clamp(0.0, 1.0);
         let max_c = max_l.clamp(min_c, 1.0);
         for (k, val) in curve.iter_mut().enumerate() {
             let (lo, hi) = match topo {
                 NgpDiffTopology::Active => (min_c, max_c),
-                NgpDiffTopology::Mechanical => {
+                NgpDiffTopology::Mechanical | NgpDiffTopology::Viscous => {
                     if k == 0 { (min_c, max_c) } else { (0.0, 0.0) }
                 }
                 NgpDiffTopology::Open => (0.0, 0.0),
@@ -1681,7 +2170,9 @@ pub fn validate_ngp_setup_bounds(
         let max_c = max_l.clamp(min_c, 1.0);
         let (lo, hi) = match topo {
             NgpDiffTopology::Active => (min_c, max_c),
-            NgpDiffTopology::Mechanical | NgpDiffTopology::Open => (0.0, 0.0),
+            NgpDiffTopology::Mechanical | NgpDiffTopology::Viscous | NgpDiffTopology::Open => {
+                (0.0, 0.0)
+            }
         };
         for val in curve.iter_mut() {
             if !clamp_ngp_setup_param(val, lo, hi) {
@@ -1694,15 +2185,20 @@ pub fn validate_ngp_setup_bounds(
     let (c_lo, c_hi) = (ranges.center_diff_lock_min, ranges.center_diff_lock_max);
     let (f_lo, f_hi) = (ranges.front_diff_lock_min, ranges.front_diff_lock_max);
     let (r_lo, r_hi) = (ranges.rear_diff_lock_min, ranges.rear_diff_lock_max);
+    let lf_center_topo = if ranges.left_foot_brake_threshold.max <= 0.0 && ranges.has_ngp_options {
+        NgpDiffTopology::Open
+    } else {
+        center_topo
+    };
 
     resets += clamp_tb_map(&mut setup.center_diff_throttle, center_topo, c_lo, c_hi);
     resets += clamp_tb_map(&mut setup.center_diff_brake, center_topo, c_lo, c_hi);
     resets += clamp_active_only_map(&mut setup.center_diff_speed_factor, center_topo, c_lo, c_hi);
-    resets += clamp_active_only_map(&mut setup.lf_center_diff_throttle, center_topo, c_lo, c_hi);
-    resets += clamp_active_only_map(&mut setup.lf_center_diff_brake, center_topo, c_lo, c_hi);
+    resets += clamp_active_only_map(&mut setup.lf_center_diff_throttle, lf_center_topo, c_lo, c_hi);
+    resets += clamp_active_only_map(&mut setup.lf_center_diff_brake, lf_center_topo, c_lo, c_hi);
     resets += clamp_active_only_map(
         &mut setup.lf_center_diff_speed_factor,
-        center_topo,
+        lf_center_topo,
         c_lo,
         c_hi,
     );
@@ -1810,5 +2306,91 @@ mod tests {
             geom.corners[2].steering_rod_length,
             ranges.corners[2].steering_rod_length.max
         );
+    }
+
+    #[test]
+    fn retail_unit_formatter_diff_map_gating_and_monotonic_speed_guard() {
+        // Exact `RBR!0x00550350` decimal precision thresholds (`step * scale`).
+        assert_eq!(format_retail_setup_value(0.285, 0.005, 1_000.0, " mm"), "285 mm");
+        assert_eq!(format_retail_setup_value(0.4512, 0.0005, 1_000.0, " mm"), "451.2 mm");
+        assert_eq!(format_retail_setup_value(50_000.0, 500.0, 0.001, " kN/m"), "50.0 kN/m");
+        assert_eq!(format_retail_setup_value(50_000.0, 1_000.0, 0.001, " kN/m"), "50 kN/m");
+        assert_eq!(format_retail_setup_value(7_500_000.0, 10_000.0, 0.001, " kPa"), "7500 kPa");
+        assert_eq!(format_retail_setup_value(0.75, 0.01, 360.0, " deg"), "270 deg");
+        assert_eq!(format_retail_setup_value(0.35, 0.05, 100.0, " %"), "35 %");
+        assert_eq!(format_retail_setup_value(0.25, 0.01, 1.0, " m/s"), "0.25 m/s");
+        assert_eq!(format_retail_setup_value(50.0, 0.555_555_6, 3.6, " km/h"), "180 km/h");
+
+        // Exact `NGP!0x10044e60` per-cell bounds: Viscous (`diff_type == 5`) exposes ONLY
+        // Throttle P0 (`col == 0, row == 0`); Brake P0 and all rows 1..10 are locked to `0..0`.
+        let mut ranges = CarSetupRanges::zeroed("tarmac");
+        ranges.has_ngp_options = true;
+        // AWD 50:50 (6), Viscous center (5), Mechanical front (4), Active rear (1)
+        ranges.drive_features_ngp = 6 | (5 << 4) | (4 << 8) | (1 << 12) | 0x10000 | 0x20000;
+        ranges.center_diff_lock_min = 0.0;
+        ranges.center_diff_lock_max = 1.0;
+        ranges.front_diff_lock_min = 0.0;
+        ranges.front_diff_lock_max = 0.75;
+        ranges.rear_diff_lock_min = 0.0;
+        ranges.rear_diff_lock_max = 1.0;
+        ranges.diff_map_lock = RangeSpec::new(0.0, 1.0, 0.05);
+        ranges.diff_map_speed = RangeSpec::new(0.0, 70.0, 0.555_555_6);
+        ranges.left_foot_brake_threshold = RangeSpec::new(0.0, 0.0, 0.0);
+
+        assert!(ranges.has_dampers_enhanced());
+        assert!(ranges.has_progressive_bumpstops());
+        assert!(!ranges.diff_map_cell_range(0, 0, 0, false).is_locked(), "Viscous center Throttle P0 editable");
+        assert!(ranges.diff_map_cell_range(0, 1, 0, false).is_locked(), "Viscous center Brake P0 locked");
+        assert!(ranges.diff_map_cell_range(0, 0, 1, false).is_locked(), "Viscous center Throttle P1 locked");
+        assert!(ranges.diff_map_cell_range(1, 0, 0, false).is_locked(), "LFCenter locked when LFB threshold 0");
+        assert!(!ranges.diff_map_cell_range(2, 0, 0, false).is_locked(), "Mech front Throttle P0 editable");
+        assert!(!ranges.diff_map_cell_range(2, 1, 0, false).is_locked(), "Mech front Brake P0 editable");
+        assert!(ranges.diff_map_cell_range(2, 0, 1, false).is_locked(), "Mech front Throttle P1 locked");
+        assert!(!ranges.diff_map_cell_range(3, 0, 10, false).is_locked(), "Active rear Throttle P10 editable");
+        assert!(!ranges.diff_map_cell_range(3, 3, 5, false).is_locked(), "Active rear SpeedLock editable");
+
+        // Exact `RBR!0x005547d0` strict monotonic speed knot guard on Active rear Speed column:
+        let mut doc = CarSetupDoc {
+            rear_diff_speed_vel: [
+                0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0,
+            ],
+            ..CarSetupDoc::default()
+        };
+        // Decrementing knot 2 down to 5.0 is allowed (`next >= speed[1]`), going below 5.0 is blocked.
+        assert!(doc.step_diff_map_cell(&ranges, 3, 2, 2, -20, false));
+        assert!(
+            doc.rear_diff_speed_vel[2] + 1e-5 >= doc.rear_diff_speed_vel[1],
+            "knot 2 must never drop below knot 1: {:?}",
+            doc.rear_diff_speed_vel
+        );
+        // Incrementing knot 2 must stay strictly below knot 3 (`15.0`).
+        assert!(doc.step_diff_map_cell(&ranges, 3, 2, 2, 40, false));
+        assert!(
+            doc.rear_diff_speed_vel[2] < doc.rear_diff_speed_vel[3] - 1e-4,
+            "knot 2 must stay strictly below knot 3: {:?}",
+            doc.rear_diff_speed_vel
+        );
+
+        // Exact `NGP!0x1005d0d0` runtime clamp preserves knot 0 while zeroing knots 1..10,
+        // whereas UI `NGP!0x10044e60` (`step_diff_map_cell`) locks Viscous Brake P0.
+        let mut vdoc = CarSetupDoc {
+            center_diff_throttle: [0.45, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            center_diff_brake: [0.35, 0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..CarSetupDoc::default()
+        };
+        assert!(!vdoc.step_diff_map_cell(&ranges, 0, 1, 0, 1, false), "UI refuses to edit Viscous Brake P0");
+        assert!(vdoc.step_diff_map_cell(&ranges, 0, 0, 0, 1, false), "UI edits Viscous Throttle P0");
+        let resets = validate_ngp_setup_bounds(
+            &mut vdoc,
+            &ranges,
+            NgpDiffTopology::Viscous,
+            NgpDiffTopology::Mechanical,
+            NgpDiffTopology::Active,
+        );
+        assert!(resets >= 2);
+        assert!((vdoc.center_diff_throttle[0] - 0.50).abs() < 1e-6);
+        assert_eq!(vdoc.center_diff_throttle[1], 0.0);
+        assert!((vdoc.center_diff_brake[0] - 0.35).abs() < 1e-6);
+        assert_eq!(vdoc.center_diff_brake[1], 0.0);
     }
 }

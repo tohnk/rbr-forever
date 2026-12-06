@@ -385,9 +385,9 @@ pub struct EngineConfig {
     /// Full `EngineType_NGP` bitmask (`NGP.dll!0x1004bcf7`: bit 0 = turbo, bit 1 = NGP clutch/auto-clutch,
     /// bit 3 (`& 8 != 0`) = NGP 7.5 torque/idle/hard-cut model without `boost_mult`).
     pub engine_type_ngp: u32,
-    /// Anti-Lag System (ALS) enabled in setup (`Setup Engine -> Features_NGP & 1 != 0`).
+    /// Anti-Lag System (ALS) active flag (`RBR!0x0050e498` + `EngineType_NGP & 1`: active on turbo engines).
     pub als_enabled: bool,
-    /// Full setup `Engine -> Features_NGP` bitmask preserved losslessly across save/reload.
+    /// Full setup `Engine -> Features_NGP` bitmask (`NGP!0x1004cb70`/`0x100d7520`: bit 0 = `ProgressiveBumpStops`).
     pub engine_features_ngp: u32,
     /// Shift ignition torque cut multiplier (`TorqueCut_NGP`, typically `0.30..0.50`).
     pub torque_cut: f32,
@@ -436,6 +436,8 @@ impl EngineConfig {
 #[derive(Debug, Clone)]
 pub struct DriveConfig {
     pub drivetrain: DrivetrainType,
+    /// Raw `DriveOptions -> Features_NGP` bitmask (`0x10000` = 4-way dampers, `0x20000` = progressive bumpstops).
+    pub features_ngp: u32,
     pub center_diff: DiffConfig,
     pub front_diff: DiffConfig,
     pub rear_diff: DiffConfig,
@@ -449,7 +451,7 @@ pub struct DriveConfig {
     /// Overall gear ratios (gear * final_drive * drop_gear):
     /// index `0` = Reverse (negative), `1` = Neutral (`0.0`), `2..` = forward gears 1..N (positive).
     pub gear_ratios: Vec<f32>,
-    /// Raw `GearList00..23` `(pinion, gear)` teeth pairs from `DriveOptions` for live ratio rebuilds.
+    /// Raw `GearList00..31` `(pinion, gear)` teeth pairs from `DriveOptions` for live ratio rebuilds.
     pub gear_table: Vec<(f32, f32)>,
     /// Authored/selected gear option indices (`GearId0..7`, `FinalDriveId`, `DropGearId`).
     pub gear_ids: [u32; 8],
@@ -1107,6 +1109,36 @@ pub struct PhysicsPackSummary {
     pub source: CarPhysicsSource,
 }
 
+/// Static 1G equilibrium alignment and ride-height readout (`RBR!0x004903d0`, `0x0048ec30..0x0048ecf6`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StaticGeometryReadout {
+    /// Static wheel camber in degrees `[LF, RF, LB, RB]` (negative = top leans inward).
+    pub camber_deg: [f32; 4],
+    /// Static wheel toe in degrees `[LF, RF, LB, RB]` (NGP sign fix: positive = toe-in).
+    pub toe_deg: [f32; 4],
+    /// Static front kingpin caster angle in degrees `[LF, RF]`.
+    pub caster_deg: [f32; 2],
+    /// Static front axle ride height in millimeters (`CS_RIDEH`).
+    pub front_ride_height_mm: f32,
+    /// Static rear axle ride height in millimeters (`CS_RIDEH`).
+    pub rear_ride_height_mm: f32,
+}
+
+/// Retail `CGearsPage` forward-gear summary & torque-vs-speed curve (`RBR!0x0054a990`, `0x00490940`).
+#[derive(Debug, Clone)]
+pub struct GearTorqueSummary {
+    /// 1-based forward gear number (`1..=6`).
+    pub gear_num: u8,
+    /// Combined overall ratio `gear * final_drive / drop_gear`.
+    pub total_ratio: f32,
+    /// Theoretical redline speed (km/h) using retail graph radius `0.315 m`.
+    pub top_speed_kmh: f32,
+    /// Peak wheel torque in this gear (N·m).
+    pub peak_wheel_torque_nm: f32,
+    /// Sampled `(speed_kmh, wheel_torque_nm)` curve knots (`0..=rpm_limit`).
+    pub samples: Vec<(f32, f32)>,
+}
+
 /// Lists all available custom car physics packs under `<game_root>/Physics/` plus stock cars in `physics.rbz`.
 #[must_use]
 pub fn list_physics_packs(game_root: &Path) -> Vec<PhysicsPackSummary> {
@@ -1202,7 +1234,30 @@ pub fn resolve_physics_for_car(
     let packs = list_physics_packs(game_root);
     if let Some(sgc) = car_sgc_hint {
         let normalized = sgc.replace('\\', "/");
-        let tokens: Vec<String> = normalized
+        let expand_two_digit_year = |tok: &str| -> Option<&'static str> {
+            match tok {
+                "86" => Some("1986"),
+                "95" => Some("1995"),
+                "06" => Some("2006"),
+                "08" => Some("2008"),
+                "09" => Some("2009"),
+                "12" => Some("2012"),
+                "14" => Some("2014"),
+                "15" => Some("2015"),
+                "16" => Some("2016"),
+                "17" => Some("2017"),
+                "18" => Some("2018"),
+                "19" => Some("2019"),
+                "20" => Some("2020"),
+                "21" => Some("2021"),
+                "22" => Some("2022"),
+                "23" => Some("2023"),
+                "24" => Some("2024"),
+                _ => None,
+            }
+        };
+        let mut tokens: Vec<String> = Vec::new();
+        for raw in normalized
             .split(['/', '_', '-', '.', ' '])
             .map(str::to_ascii_lowercase)
             .filter(|t| {
@@ -1212,7 +1267,20 @@ pub fn resolve_physics_for_car(
                         "cars" | "sgc" | "car" | "by" | "ver" | "v1" | "v2" | "v3"
                     )
             })
-            .collect();
+        {
+            if let Some(yr) = expand_two_digit_year(&raw) {
+                tokens.push(yr.to_string());
+                continue;
+            }
+            if let Some(rest) = raw.strip_prefix("wrc")
+                && let Some(yr) = expand_two_digit_year(rest)
+            {
+                tokens.push("wrc".to_string());
+                tokens.push(yr.to_string());
+                continue;
+            }
+            tokens.push(raw);
+        }
 
         // Check direct stock visual folder aliases first if no custom pack beats them.
         let folder_stem = Path::new(&normalized)
@@ -1535,7 +1603,7 @@ impl CarPhysicsConfig {
         );
         let setup = &validated;
 
-        self.max_steering_lock = setup.max_steering_lock.abs().clamp(0.25, 2.0);
+        self.max_steering_lock = setup.max_steering_lock.abs().clamp(0.05, 5.0);
         self.front_arb_stiffness = setup.front_roll_bar_stiffness.max(0.0);
         self.rear_arb_stiffness = setup.rear_roll_bar_stiffness.max(0.0);
 
@@ -1604,7 +1672,12 @@ impl CarPhysicsConfig {
         self.drive.max_brake_pressure_rear = setup.max_brake_pressure_rear.max(0.0);
         self.drive.handbrake_percentage = normalize_handbrake_pct(setup.handbrake_pct_ngp);
         self.engine.engine_features_ngp = setup.engine_features_ngp;
-        self.engine.als_enabled = self.engine.is_turbo && (setup.engine_features_ngp & 1) != 0;
+        // Exact `RBR!0x0050e498` + `NGP!0x1005a028`/`0x100d7520`: ALS follows turbo engine type,
+        // while `Engine.Features_NGP & 1` controls NGP `ProgressiveBumpStops` gated by
+        // `DriveOptions.Features_NGP & 0x20000`.
+        self.engine.als_enabled = self.engine.is_turbo;
+        let prog_bs_active =
+            ((self.drive.features_ngp & 0x20000) != 0) && ((setup.engine_features_ngp & 1) != 0);
 
         let corner_weight_n = self.mass * 9.81 * 0.25;
         let bs_k_min = self.drive.bumpstop_stiffness_min;
@@ -1624,6 +1697,7 @@ impl CarPhysicsConfig {
         for (i, w) in self.wheels.iter_mut().enumerate() {
             let c = setup.corners[i];
             let cr = self.setup_ranges.corners[i];
+            w.progressive_bumpstop = prog_bs_active;
             w.spring_length = c.spring_length.clamp(0.0, 2.0);
             w.spring_stiffness = c.spring_stiffness.clamp(0.0, 1_000_000.0);
             w.helper_spring_length = c.helper_spring_length.clamp(0.0, 2.0);
@@ -1940,6 +2014,176 @@ impl CarPhysicsConfig {
         }
     }
 
+    /// Retail static equilibrium alignment & ride-height readout matching `RBR!0x004903d0` +
+    /// `0x0048ec30..0x0048ecf6` with NGP's Toe sign fix (`NGP!DAT_10161a18 = -57.295776` patched
+    /// at `0x0054e690` / `0x0054e870`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004903d0, rbr_sse_non4gb:0x0048ec30, rbr_sse_non4gb:0x0048ec60, rbr_sse_non4gb:0x0048eca0, rbr_sse_non4gb:0x0048ece0
+    #[must_use]
+    pub fn solve_static_geometry(&self) -> StaticGeometryReadout {
+        // Compute static per-corner sprung weight from vehicle mass & CoG position (`_VF`: `-Y` fwd, `+X` left).
+        let front_y = 0.5 * (self.wheels[0].top_mount_vf.y + self.wheels[1].top_mount_vf.y);
+        let rear_y = 0.5 * (self.wheels[2].top_mount_vf.y + self.wheels[3].top_mount_vf.y);
+        let wb = (rear_y - front_y).abs().max(0.5);
+        let front_frac = ((rear_y - self.cog_vf.y) / wb).clamp(0.25, 0.75);
+        let total_weight_n = self.mass * 9.81;
+
+        let mut camber_deg = [0.0f32; 4];
+        let mut toe_deg = [0.0f32; 4];
+        let mut caster_deg = [0.0f32; 2];
+        let mut ride_h_m = [0.0f32; 4];
+
+        for (i, w) in self.wheels.iter().enumerate() {
+            let axle_weight_n = total_weight_n * if w.is_front { front_frac } else { 1.0 - front_frac };
+            // Split axle load laterally by CoG X offset relative to left/right top mounts.
+            let pair = if w.is_front {
+                (self.wheels[0].top_mount_vf.x, self.wheels[1].top_mount_vf.x)
+            } else {
+                (self.wheels[2].top_mount_vf.x, self.wheels[3].top_mount_vf.x)
+            };
+            let track = (pair.0 - pair.1).abs().max(0.5);
+            let left_frac = ((self.cog_vf.x - pair.1) / track).clamp(0.25, 0.75);
+            let corner_total_n = axle_weight_n * if w.is_left { left_frac } else { 1.0 - left_frac };
+            let target_sprung_z_n = (corner_total_n - w.unsprung_mass * 9.81).max(200.0);
+
+            // Bisect `strut_travel` where `spring_force + bumpstop_spring` balances the vertical
+            // corner sprung weight along the strut axis (`strut_axis.z`). Note smaller `travel`
+            // = greater compression = higher upward spring force.
+            let mut lo = w.inner_bump_pos.min(w.outer_droop_pos) - 0.12;
+            let mut hi = w.inner_bump_pos.max(w.outer_droop_pos) + 0.05;
+            for _ in 0..32 {
+                let mid = 0.5 * (lo + hi);
+                let pose = w.strut.solve(mid, 0.0);
+                let sz = pose.strut_axis_vf.z.abs().max(0.5);
+                let ev = w.evaluate_suspension(mid, 0.0, 0.0);
+                let f_up_z = (ev.spring_force_n + ev.bumpstop_spring_n) * sz;
+                if f_up_z > target_sprung_z_n {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let eq_travel = 0.5 * (lo + hi);
+            let pose = w.strut.solve(eq_travel, 0.0);
+
+            // Exact `RBR!0x0048ec60` Camber: `(spindle.z / spindle.x) * (-1 L / +1 R) * 57.29578`.
+            let sx = if pose.spin_axis_vf.x.abs() > 1e-5 {
+                pose.spin_axis_vf.x
+            } else if w.is_left {
+                1.0
+            } else {
+                -1.0
+            };
+            let lr_camber_sign = if w.is_left { -1.0 } else { 1.0 };
+            camber_deg[i] = (pose.spin_axis_vf.z / sx) * lr_camber_sign * 57.295_78;
+
+            // Exact `RBR!0x0048eca0` Toe + NGP sign fix (`-57.295776` at `0x0054e690`/`0x0054e870`):
+            // positive = toe-in, negative = toe-out.
+            let lr_toe_sign = if w.is_left { 1.0 } else { -1.0 };
+            toe_deg[i] = (pose.spin_axis_vf.y / sx) * lr_toe_sign * (-57.295_776);
+
+            // Exact `RBR!0x0048ec30` Caster (front axle only): `(strut.y / strut.z) * 57.29578`.
+            if i < 2 {
+                let sz = if pose.strut_axis_vf.z.abs() > 1e-5 {
+                    pose.strut_axis_vf.z
+                } else {
+                    1.0
+                };
+                caster_deg[i] = (pose.strut_axis_vf.y / sz) * 57.295_78;
+            }
+
+            // Static axle ride height above road plane (`RBR!0x0048ece0`/`0x0048ecf0`), including
+            // tyre vertical compliance (`~220 kN/m` nominal pneumatic sidewall deflection).
+            let tyre_deflect_m = (corner_total_n / 220_000.0).clamp(0.0, 0.04);
+            ride_h_m[i] = ((w.radius - tyre_deflect_m) - pose.hub_vf.z).max(0.0);
+        }
+
+        StaticGeometryReadout {
+            camber_deg,
+            toe_deg,
+            caster_deg,
+            front_ride_height_mm: 0.5 * (ride_h_m[0] + ride_h_m[1]) * 1_000.0,
+            rear_ride_height_mm: 0.5 * (ride_h_m[2] + ride_h_m[3]) * 1_000.0,
+        }
+    }
+
+    /// Retail `CBrakesPage` UI brake bias readout (`RBR!0x00547d10`):
+    /// `f = (FrontPistonArea / FrontRadiusEff) * P_front`, `r = (RearPistonArea / RearRadiusEff) * P_rear`.
+    #[must_use]
+    pub fn retail_ui_brake_bias_front(&self) -> f32 {
+        let f_geo = self.wheels[0].brake_piston_area / self.wheels[0].brake_radius_eff.max(0.05);
+        let r_geo = self.wheels[2].brake_piston_area / self.wheels[2].brake_radius_eff.max(0.05);
+        let f = f_geo * self.drive.max_brake_pressure_front.max(0.0);
+        let r = r_geo * self.drive.max_brake_pressure_rear.max(0.0);
+        let sum = f + r;
+        if sum <= 1e-6 {
+            0.55
+        } else {
+            (f / sum).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Computes retail `CGearsPage` forward-gear ratios, top speeds, and torque-vs-speed curves
+    /// for a candidate `drop_gear_id` (`RBR!0x0054a990`, `0x00490940`, hardcoded `r = 0.315 m`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0054a990, rbr_sse_non4gb:0x00490940
+    #[must_use]
+    pub fn compute_gear_torque_curves(&self, drop_gear_id: u32) -> Vec<GearTorqueSummary> {
+        let ratios: Vec<f32> = if let Ok(v) = validate_and_rebuild_gear_config(
+            &self.drive.gear_table,
+            &self.setup_ranges,
+            self.drive.num_gears,
+            self.drive.gear_ids,
+            self.drive.final_drive_id,
+            drop_gear_id,
+            Some(self.drive.gear_ids),
+            Some(self.drive.final_drive_id),
+            Some(self.drive.drop_gear_id),
+        ) {
+            v.gear_ratios
+        } else {
+            self.drive.gear_ratios.clone()
+        };
+
+        // Exact `RBR!0x00490940` constants: `r = 0.315 m`, 20 knots over `0..9500 RPM` (`0.05 * 158.33333 rev/s`).
+        const RETAIL_GRAPH_RADIUS_M: f32 = 0.315;
+        let rpm_cap = self.engine.rpm_limit.clamp(1_000.0, 12_000.0);
+        let mut out = Vec::new();
+        for (idx, &total_ratio) in ratios.iter().enumerate().skip(2) {
+            if !total_ratio.is_finite() || total_ratio <= 1e-4 {
+                continue;
+            }
+            let gear_num = (idx - 1) as u8;
+            let top_speed_mps =
+                (rpm_cap / 60.0) * std::f32::consts::TAU / total_ratio * RETAIL_GRAPH_RADIUS_M;
+            let top_speed_kmh = top_speed_mps * 3.6;
+            let mut peak_wheel_torque_nm = 0.0f32;
+            let mut samples = Vec::with_capacity(20);
+            for knot in 0..20 {
+                let rpm = (knot as f32) * 500.0;
+                if rpm > rpm_cap + 250.0 {
+                    break;
+                }
+                let rpm_eval = rpm.min(rpm_cap);
+                let eng_tq = self.engine.sample_full_torque_nm(rpm_eval).max(0.0);
+                let wheel_tq = eng_tq * total_ratio;
+                let v_kmh = (rpm_eval / 60.0) * std::f32::consts::TAU / total_ratio
+                    * RETAIL_GRAPH_RADIUS_M
+                    * 3.6;
+                peak_wheel_torque_nm = peak_wheel_torque_nm.max(wheel_tq);
+                samples.push((v_kmh, wheel_tq));
+            }
+            out.push(GearTorqueSummary {
+                gear_num,
+                total_ratio,
+                top_speed_kmh,
+                peak_wheel_torque_nm,
+                samples,
+            });
+        }
+        out
+    }
+
     /// Parses and merges already-parsed `.lsp` documents into a validated `CarPhysicsConfig`.
     ///
     /// Provenance: ngp_dll:0x100599d0, ngp_dll:0x10042490, ngp_dll:0x10045920
@@ -2158,12 +2402,15 @@ impl CarPhysicsConfig {
         let ParsedDrive {
             drive,
             features_ngp,
-            progressive_bumpstops,
+            progressive_bumpstops: has_prog_bs_feature,
             hs_rebound_front,
             hs_rebound_rear,
             bumpstop_front,
             bumpstop_rear,
         } = parsed_drive;
+        // Exact `NGP.dll!0x1005a028` + `0x100d7520`: progressive bumpstops activate iff BOTH
+        // `DriveOptions.Features_NGP & 0x20000` AND `Engine.Features_NGP & 1` are set.
+        let progressive_bumpstops = has_prog_bs_feature && ((engine.engine_features_ngp & 1) != 0);
 
         // Parse 4 wheels: LF, RF, LB, RB.
         let wheel_specs = [
@@ -2340,7 +2587,8 @@ fn diff_topology_for(
     match kind {
         DiffType::Active => NgpDiffTopology::Active,
         DiffType::Open | DiffType::None => NgpDiffTopology::Open,
-        DiffType::Mechanical | DiffType::Viscous | DiffType::Spool => NgpDiffTopology::Mechanical,
+        DiffType::Viscous => NgpDiffTopology::Viscous,
+        DiffType::Mechanical | DiffType::Spool => NgpDiffTopology::Mechanical,
     }
 }
 
@@ -2362,7 +2610,7 @@ fn enforce_diff_map_topology(
                 lf.clamp_knots_to_bounds();
             }
         }
-        NgpDiffTopology::Mechanical => {
+        NgpDiffTopology::Mechanical | NgpDiffTopology::Viscous => {
             diff.active_map.throttle_lock[0] = diff.active_map.throttle_lock[0].clamp(lo, hi);
             diff.active_map.brake_lock[0] = diff.active_map.brake_lock[0].clamp(lo, hi);
             for k in 1..11 {
@@ -2886,7 +3134,9 @@ fn parse_engine(
     let engine_features_ngp = engine_setup
         .and_then(|b| b.field_f64("Features_NGP"))
         .map_or(0, saturating_u32_f64);
-    let als_enabled = is_turbo && (engine_features_ngp & 1) != 0;
+    // Exact `RBR!0x0050e498` + `EngineType_NGP & 1`: ALS is gated on turbo engine type, NOT
+    // `Engine.Features_NGP & 1` (which is NGP `ProgressiveBumpStops`, `NGP!0x1005a028`).
+    let als_enabled = is_turbo;
     let torque_cut = f64_eng("TorqueCut_NGP")
         .and_then(finite_f32)
         .unwrap_or(0.50)
@@ -3230,13 +3480,13 @@ fn parse_drive(
         0.50
     };
 
-    // Parse GearList00..23 (Pinion, Gear) from DriveOptions (only populate `gear_table` when
-    // at least one `GearList*` key is actually present in `DriveOptions`).
+    // Parse GearList00..31 (Pinion, Gear) from DriveOptions (`RBR!0x00546f70`; only populate
+    // `gear_table` when at least one `GearList*` key is actually present in `DriveOptions`).
     let mut gear_table: Vec<(f32, f32)> = Vec::new();
     if let Some(opts) = drive_opts {
-        let mut parsed = Vec::with_capacity(24);
+        let mut parsed = Vec::with_capacity(32);
         let mut has_any_gear_list = false;
-        for i in 0..24 {
+        for i in 0..32 {
             let pk = format!("GearList{i:02}Pinion");
             let gk = format!("GearList{i:02}Gear");
             let p_raw = opts.field_f64(&pk);
@@ -3505,6 +3755,7 @@ fn parse_drive(
 
     let mut cfg = DriveConfig {
         drivetrain,
+        features_ngp: features_ngp_raw,
         center_diff,
         front_diff,
         rear_diff,

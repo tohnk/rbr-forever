@@ -25,7 +25,7 @@ use rbr_formats::season::{
     AI_THEME_DIFFICULTY_LEVELS, AiDriverRoster, AiSimConfig, AiThemeCatalog, AiThemePack,
     DEFAULT_AI_THEME_DIFFICULTY, RepairPartTree, SeasonData, StageParTimes,
 };
-use rbr_formats::setup::{CarSetupDoc, CarSetupRanges};
+use rbr_formats::setup::{CarSetupDoc, CarSetupRanges, RangeSpec, format_retail_setup_value};
 use rbr_formats::sim_rig::{
     ButtonBinding, CombinedHalf, HidAxisId, HidButtonId, HidDeviceKey, JoyAction, JoyToKeyBinding,
     JoyTriggerType, MAX_AXIS_DEADZONE, MIN_AXIS_SPAN, SimRigAxisKind, SimRigConfig,
@@ -39,8 +39,9 @@ use rbr_gameplay::{
     StageResult, StageRetireReason, TelemetryConfig, format_stage_time, synthesize_stage_par_time_s,
 };
 use rbr_physics::{
-    CarPhysicsConfig, FfbSettings, StageCollision, StageSurface, StageSurfaceOutcome,
-    StageWearState, SurfaceDatabase, VehicleDamageState, resolve_physics_for_car,
+    CarPhysicsConfig, DrivetrainType, FfbSettings, StageCollision, StageSurface,
+    StageSurfaceOutcome, StageWearState, SurfaceDatabase, VehicleDamageState,
+    resolve_physics_for_car,
 };
 use rbr_render::{
     CarTurntableOverlay, CockpitPartVisibility, CockpitVisibilityOverrides, HUD_SCALE_MAX,
@@ -265,6 +266,98 @@ impl ControlsSubPage {
     pub const fn prev(self) -> Self {
         Self::from_index((self.index() + Self::ALL.len() - 1) % Self::ALL.len())
     }
+}
+
+/// Sub-pages inside `[4] GARAGE`, covering all 10 retail RBR + NGP 7.5 Car Setup pages,
+/// switched via `[Q]`/`[E]` or clicking header pills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GarageSubPage {
+    /// `CSpringsPage` + Anti-Roll Bars + Steering Lock + Symmetry + Front BumpStop (Row 13).
+    #[default]
+    Springs,
+    /// `CDampersPage` + NGP `DampersEnhanced` (4-way) + `BumpStopSettings` + `ProgressiveBumpStops`.
+    Dampers,
+    /// `CGeometryPageFront` + `CGeometryPageRear` + live `solve_static_geometry()` readouts.
+    Geometry,
+    /// `CDifferentialPage` (Max Torques, Handbrake Release, L.Foot Thresh, NGP Handbrake Pct).
+    DiffTorque,
+    /// `CDifferentialMapPage` (4 modes × 4 columns × 11 knots with NGP `0x10044e60` & monotonic speed).
+    DiffMaps,
+    /// `CBrakesPage` + independent 4-corner `CTyresPage` + `CGearsPage` + `CCarSetupSlots` (`001..127`).
+    BrakesTyresGears,
+}
+
+impl GarageSubPage {
+    pub const ALL: [Self; 6] = [
+        Self::Springs,
+        Self::Dampers,
+        Self::Geometry,
+        Self::DiffTorque,
+        Self::DiffMaps,
+        Self::BrakesTyresGears,
+    ];
+
+    pub const LABELS: [&'static str; 6] = [
+        "SPRINGS",
+        "DAMPERS",
+        "GEOMETRY",
+        "DIFF TORQ",
+        "DIFF MAPS",
+        "BRK/TYR/GR",
+    ];
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Springs => 0,
+            Self::Dampers => 1,
+            Self::Geometry => 2,
+            Self::DiffTorque => 3,
+            Self::DiffMaps => 4,
+            Self::BrakesTyresGears => 5,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Dampers,
+            2 => Self::Geometry,
+            3 => Self::DiffTorque,
+            4 => Self::DiffMaps,
+            5 => Self::BrakesTyresGears,
+            _ => Self::Springs,
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self::from_index((self.index() + 1) % Self::ALL.len())
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        Self::from_index((self.index() + Self::ALL.len() - 1) % Self::ALL.len())
+    }
+
+    #[must_use]
+    pub const fn row_count(self) -> usize {
+        match self {
+            Self::Springs => 14,
+            Self::Dampers => 21,
+            Self::Geometry => 9,
+            Self::DiffTorque => 6,
+            Self::DiffMaps => 13,
+            Self::BrakesTyresGears => 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GarageNudgeOutcome {
+    Unchanged,
+    UiOnly,
+    PhysicsChanged,
 }
 
 /// Target binding currently awaiting live USB HID movement or rising-edge button press.
@@ -499,7 +592,13 @@ pub struct LauncherMenu {
     pub setup_identity: Option<CarPhysicsIdentity>,
     pub setup_surface: String,
     pub setup_front_bumpstop_fallback: (f32, f32, f32),
+    pub setup_rear_bumpstop_fallback: (f32, f32, f32),
     pub setup_bumpstop_supported: bool,
+    /// Cached live `CarPhysicsConfig` for the active Garage car/surface so `build_garage_panel`
+    /// renders live static geometry, gear torque/speed tables, and retail brake bias with zero VFS opens.
+    pub setup_preview_cfg: Option<CarPhysicsConfig>,
+    /// True for stock FWD MG ZR S1600 (`RBR!0x00556b30`: only Front diff map unlocked).
+    pub setup_stock_fwd_slot2: bool,
     /// Cached `(stage_spec_opt, condition_idx, cached_stage_surface)` for the currently selected
     /// stage & condition, stored separately from `setup_surface` / `setup_identity` of the last
     /// successfully loaded setup so Garage redraws and mouse hit-testing never reopen `RbrVfs`
@@ -526,8 +625,19 @@ pub struct LauncherMenu {
     /// of that non-symlink BTB directory in its original parent.
     stages_expecting_btb_snapshots: RefCell<Vec<PathBuf>>,
     pub selected_setup_row: usize,
-    /// Active Garage setup save slot (`0` = `CURRENT` legacy file, `1..=9` = `SLOT 001..009`,
-    /// `NGP.dll!0x100d96f0`).
+    /// Active Garage sub-page (`[Q]`/`[E]` or header pills).
+    pub garage_sub_page: GarageSubPage,
+    /// Retail `CS_SYMMETRY` (`RBR!0x016608e4`, default `true` at `0x0055902e`): links L↔R on
+    /// Springs, Dampers, and Geometry; never links `CTyresPage` (`0x00549420`).
+    pub setup_symmetry: bool,
+    /// When `!setup_symmetry`, edits Right corners (`RF`/`RR`) instead of Left (`LF`/`LR`).
+    pub setup_edit_right: bool,
+    /// Active `CDifferentialMapPage` diff selector (`0`=Center, `1`=Center L.Foot, `2`=Front, `3`=Rear).
+    pub setup_diff_map_mode: usize,
+    /// Active `CDifferentialMapPage` column (`0`=Throttle, `1`=Brake, `2`=Speed, `3`=Speed Lock).
+    pub setup_diff_map_col: usize,
+    /// Active Garage setup save slot (`0` = `CURRENT` legacy file, `1..=127` = `SLOT 001..127`,
+    /// `NGP.dll!0x100f2790` / `0x100d96f0`).
     pub setup_slot: usize,
 
     // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs, Sim-Rig & Telemetry
@@ -784,7 +894,10 @@ impl LauncherMenu {
             setup_identity: None,
             setup_surface: "gravel".to_string(),
             setup_front_bumpstop_fallback: (250_000.0, 20_000.0, 20_000.0),
+            setup_rear_bumpstop_fallback: (250_000.0, 20_000.0, 20_000.0),
             setup_bumpstop_supported: false,
+            setup_preview_cfg: None,
+            setup_stock_fwd_slot2: false,
             selected_stage_surface_cache: None,
             setup_selection_context: None,
             stages_expecting_explicit_surface: RefCell::new(stages_expecting_explicit_surface),
@@ -792,6 +905,11 @@ impl LauncherMenu {
             stages_expecting_classic_snapshots: RefCell::new(stages_expecting_classic_snapshots),
             stages_expecting_btb_snapshots: RefCell::new(stages_expecting_btb_snapshots),
             selected_setup_row: 0,
+            garage_sub_page: GarageSubPage::Springs,
+            setup_symmetry: true,
+            setup_edit_right: false,
+            setup_diff_map_mode: 0,
+            setup_diff_map_col: 0,
             setup_slot: 0,
             input_filter,
             ffb_settings,
@@ -906,7 +1024,10 @@ impl LauncherMenu {
             setup_identity: None,
             setup_surface: "gravel".to_string(),
             setup_front_bumpstop_fallback: (250_000.0, 20_000.0, 20_000.0),
+            setup_rear_bumpstop_fallback: (250_000.0, 20_000.0, 20_000.0),
             setup_bumpstop_supported: false,
+            setup_preview_cfg: None,
+            setup_stock_fwd_slot2: false,
             selected_stage_surface_cache: None,
             setup_selection_context: None,
             stages_expecting_explicit_surface: RefCell::new(HashSet::new()),
@@ -914,6 +1035,11 @@ impl LauncherMenu {
             stages_expecting_classic_snapshots: RefCell::new(Vec::new()),
             stages_expecting_btb_snapshots: RefCell::new(Vec::new()),
             selected_setup_row: 0,
+            garage_sub_page: GarageSubPage::Springs,
+            setup_symmetry: true,
+            setup_edit_right: false,
+            setup_diff_map_mode: 0,
+            setup_diff_map_col: 0,
             setup_slot: 0,
             input_filter,
             ffb_settings,
@@ -2040,6 +2166,8 @@ impl LauncherMenu {
             self.setup_identity = None;
             self.setup_selection_context = None;
             self.setup_bumpstop_supported = false;
+            self.setup_preview_cfg = None;
+            self.setup_stock_fwd_slot2 = false;
             return false;
         };
         let key = format!("{}::{}::{surf}", car.folder_name, car.sgc_rel_path);
@@ -2071,9 +2199,18 @@ impl LauncherMenu {
                 cfg.wheels[0].bumpstop_damping,
                 cfg.wheels[0].bumpstop_damping * cfg.wheels[0].bumpstop_rebound_scale,
             );
+            self.setup_rear_bumpstop_fallback = (
+                cfg.wheels[2].bumpstop_stiffness,
+                cfg.wheels[2].bumpstop_damping,
+                cfg.wheels[2].bumpstop_damping * cfg.wheels[2].bumpstop_rebound_scale,
+            );
+            self.setup_stock_fwd_slot2 = !cfg.setup_ranges.has_ngp_options
+                && cfg.setup_ranges.drive_features_ngp == 0
+                && cfg.drive.drivetrain == DrivetrainType::Fwd;
             // Materialize inherited car defaults without step-grid quantization so Garage
             // displays and saves exact cold-loaded car values until the user nudges a row.
             self.setup_doc = cfg.extract_setup();
+            self.setup_preview_cfg = Some(cfg);
             return true;
         }
 
@@ -2082,6 +2219,8 @@ impl LauncherMenu {
         self.setup_identity = None;
         self.setup_selection_context = None;
         self.setup_bumpstop_supported = false;
+        self.setup_preview_cfg = None;
+        self.setup_stock_fwd_slot2 = false;
         false
     }
 
@@ -2226,14 +2365,14 @@ impl LauncherMenu {
         self.saved_setup_path_for_surface(surf)
     }
 
-    /// Human-readable label for the active Garage setup save slot (`0` = `"CURRENT"`, `1..=9` =
-    /// `"SLOT 001"`..`"SLOT 009"`, `NGP.dll!0x100d96f0`).
+    /// Human-readable label for the active Garage setup save slot (`0` = `"CURRENT"`, `1..=127` =
+    /// `"SLOT 001"`..`"SLOT 127"`, `NGP.dll!0x100f2790` / `0x100d96f0`).
     #[must_use]
     pub fn setup_slot_label(&self) -> String {
         if self.setup_slot == 0 {
             "CURRENT".to_string()
         } else {
-            format!("SLOT {:03}", self.setup_slot.min(9))
+            format!("SLOT {:03}", self.setup_slot.min(127))
         }
     }
 
@@ -2242,7 +2381,7 @@ impl LauncherMenu {
     }
 
     /// Returns the surface-tagged `.lsp` path for an explicit Garage setup slot (`0` preserves the
-    /// backward-compatible legacy filename; `1..=9` append `_001.._009`).
+    /// backward-compatible legacy filename; `1..=127` append `_001.._127`).
     #[must_use]
     pub fn saved_setup_path_for_slot(&self, surface_stem: &str, slot: usize) -> PathBuf {
         let (folder, sgc_rel) = self
@@ -2267,7 +2406,7 @@ impl LauncherMenu {
         id_bytes.push(0);
         id_bytes.extend_from_slice(sgc_rel.as_bytes());
         let fp = ContentFingerprint::of_bytes(&id_bytes);
-        let slot_clamped = slot.min(9);
+        let slot_clamped = slot.min(127);
         if slot_clamped == 0 {
             self.saves_dir.join("setups").join(format!(
                 "{car_slug}_{:016x}{:016x}_{surface_stem}.lsp",
@@ -2278,6 +2417,49 @@ impl LauncherMenu {
                 "{car_slug}_{:016x}{:016x}_{surface_stem}_{slot_clamped:03}.lsp",
                 fp.hash_a, fp.hash_b
             ))
+        }
+    }
+
+    #[must_use]
+    fn garage_row_count(&self) -> usize {
+        self.garage_sub_page.row_count()
+    }
+
+    #[must_use]
+    fn active_front_corner(&self) -> usize {
+        if !self.setup_symmetry && self.setup_edit_right {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[must_use]
+    fn active_rear_corner(&self) -> usize {
+        if !self.setup_symmetry && self.setup_edit_right {
+            3
+        } else {
+            2
+        }
+    }
+
+    #[must_use]
+    fn is_garage_toggle_or_selector_row(&self, row: usize) -> bool {
+        match self.garage_sub_page {
+            GarageSubPage::Springs => matches!(row, 11 | 12),
+            GarageSubPage::Dampers => matches!(row, 18..=20),
+            GarageSubPage::Geometry => matches!(row, 7 | 8),
+            GarageSubPage::DiffTorque => false,
+            GarageSubPage::DiffMaps => matches!(row, 0 | 1),
+            GarageSubPage::BrakesTyresGears => matches!(row, 6 | 7),
+        }
+    }
+
+    /// Re-applies the active `setup_doc` onto the cached preview `CarPhysicsConfig` (zero VFS opens)
+    /// so live static geometry, gear speed/torque curves, and brake bias update immediately.
+    fn sync_setup_preview_cfg(&mut self) {
+        if let Some(cfg) = self.setup_preview_cfg.as_mut() {
+            cfg.apply_setup(&self.setup_doc);
         }
     }
 
@@ -3659,37 +3841,65 @@ impl LauncherMenu {
     }
 
     fn handle_garage_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
-        const GARAGE_ROWS: usize = 16;
+        let garage_rows = self.garage_row_count();
+        self.selected_setup_row = self.selected_setup_row.min(garage_rows.saturating_sub(1));
         match code {
+            KeyCode::KeyQ => {
+                self.garage_sub_page = self.garage_sub_page.prev();
+                self.selected_setup_row = 0;
+                self.hovered_row = None;
+            }
+            KeyCode::KeyE => {
+                self.garage_sub_page = self.garage_sub_page.next();
+                self.selected_setup_row = 0;
+                self.hovered_row = None;
+            }
             KeyCode::ArrowUp | KeyCode::KeyW => {
                 self.selected_setup_row = self.selected_setup_row.saturating_sub(1);
             }
             KeyCode::ArrowDown | KeyCode::KeyS => {
-                self.selected_setup_row = (self.selected_setup_row + 1).min(GARAGE_ROWS - 1);
+                self.selected_setup_row =
+                    (self.selected_setup_row + 1).min(garage_rows.saturating_sub(1));
             }
             KeyCode::ArrowLeft | KeyCode::KeyA => {
-                if self.setup_identity.is_some() && self.nudge_setup_row(self.selected_setup_row, -1) {
+                if self.setup_identity.is_some()
+                    && self.nudge_setup_row(self.selected_setup_row, -1)
+                        == GarageNudgeOutcome::PhysicsChanged
+                {
+                    self.sync_setup_preview_cfg();
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
                     };
                 }
             }
             KeyCode::ArrowRight | KeyCode::KeyD => {
-                if self.setup_identity.is_some() && self.nudge_setup_row(self.selected_setup_row, 1) {
+                if self.setup_identity.is_some()
+                    && self.nudge_setup_row(self.selected_setup_row, 1)
+                        == GarageNudgeOutcome::PhysicsChanged
+                {
+                    self.sync_setup_preview_cfg();
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
                     };
                 }
             }
             KeyCode::PageUp => {
-                if self.setup_identity.is_some() && self.nudge_setup_row(self.selected_setup_row, -5) {
+                if self.setup_identity.is_some()
+                    && self.nudge_setup_row(self.selected_setup_row, -5)
+                        == GarageNudgeOutcome::PhysicsChanged
+                {
+                    self.sync_setup_preview_cfg();
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
                     };
                 }
             }
             KeyCode::PageDown => {
-                if self.setup_identity.is_some() && self.nudge_setup_row(self.selected_setup_row, 5) {
+                if self.setup_identity.is_some()
+                    && self.nudge_setup_row(self.selected_setup_row, 5)
+                        == GarageNudgeOutcome::PhysicsChanged
+                {
+                    self.sync_setup_preview_cfg();
                     return MenuCommand::ApplyLiveSetup {
                         setup: Box::new(self.setup_doc.clone()),
                     };
@@ -3812,7 +4022,17 @@ impl LauncherMenu {
                                 cfg.wheels[0].bumpstop_damping
                                     * cfg.wheels[0].bumpstop_rebound_scale,
                             );
+                            self.setup_rear_bumpstop_fallback = (
+                                cfg.wheels[2].bumpstop_stiffness,
+                                cfg.wheels[2].bumpstop_damping,
+                                cfg.wheels[2].bumpstop_damping
+                                    * cfg.wheels[2].bumpstop_rebound_scale,
+                            );
+                            self.setup_stock_fwd_slot2 = !cfg.setup_ranges.has_ngp_options
+                                && cfg.setup_ranges.drive_features_ngp == 0
+                                && cfg.drive.drivetrain == DrivetrainType::Fwd;
                             self.setup_doc = loaded;
+                            self.setup_preview_cfg = Some(cfg);
                             self.status_message = Some(format!("LOADED SETUP: {}", path.display()));
                             return MenuCommand::ApplyLiveSetup {
                                 setup: Box::new(self.setup_doc.clone()),
@@ -3844,7 +4064,7 @@ impl LauncherMenu {
             }
             KeyCode::Minus | KeyCode::Comma => {
                 self.setup_slot = if self.setup_slot == 0 {
-                    9
+                    127
                 } else {
                     self.setup_slot - 1
                 };
@@ -3854,7 +4074,7 @@ impl LauncherMenu {
                 ));
             }
             KeyCode::Equal | KeyCode::Period => {
-                self.setup_slot = (self.setup_slot + 1) % 10;
+                self.setup_slot = (self.setup_slot + 1) % 128;
                 self.status_message = Some(format!(
                     "SETUP SLOT: {} ([F] SAVE / [L] LOAD)",
                     self.setup_slot_label()
@@ -3877,152 +4097,642 @@ impl LauncherMenu {
         MenuCommand::None
     }
 
-    fn nudge_setup_row(&mut self, row: usize, delta: i32) -> bool {
-        let r = &self.setup_ranges;
-        let s = &mut self.setup_doc;
-        match row {
-            0 => {
-                let v = r.corners[0]
-                    .spring_stiffness
-                    .nudge(s.corners[0].spring_stiffness, delta);
-                s.corners[0].spring_stiffness = v;
-                s.corners[1].spring_stiffness = v;
-                s.present.corners[0].spring_stiffness = true;
-                s.present.corners[1].spring_stiffness = true;
-            }
-            1 => {
-                let v = r.corners[2]
-                    .spring_stiffness
-                    .nudge(s.corners[2].spring_stiffness, delta);
-                s.corners[2].spring_stiffness = v;
-                s.corners[3].spring_stiffness = v;
-                s.present.corners[2].spring_stiffness = true;
-                s.present.corners[3].spring_stiffness = true;
-            }
-            2 => {
-                let v = r.corners[0]
-                    .damping_bump
-                    .nudge(s.corners[0].damping_bump, delta);
-                s.corners[0].damping_bump = v;
-                s.corners[1].damping_bump = v;
-                s.present.corners[0].damping_bump = true;
-                s.present.corners[1].damping_bump = true;
-            }
-            3 => {
-                let v = r.corners[0]
-                    .damping_rebound
-                    .nudge(s.corners[0].damping_rebound, delta);
-                s.corners[0].damping_rebound = v;
-                s.corners[1].damping_rebound = v;
-                s.present.corners[0].damping_rebound = true;
-                s.present.corners[1].damping_rebound = true;
-            }
-            4 => {
-                let v = r.corners[2]
-                    .damping_bump
-                    .nudge(s.corners[2].damping_bump, delta);
-                s.corners[2].damping_bump = v;
-                s.corners[3].damping_bump = v;
-                s.present.corners[2].damping_bump = true;
-                s.present.corners[3].damping_bump = true;
-            }
-            5 => {
-                let v = r.corners[2]
-                    .damping_rebound
-                    .nudge(s.corners[2].damping_rebound, delta);
-                s.corners[2].damping_rebound = v;
-                s.corners[3].damping_rebound = v;
-                s.present.corners[2].damping_rebound = true;
-                s.present.corners[3].damping_rebound = true;
-            }
-            6 => {
-                s.front_roll_bar_stiffness = r
-                    .front_roll_bar
-                    .nudge(s.front_roll_bar_stiffness, delta);
-                s.present.front_roll_bar_stiffness = true;
-            }
-            7 => {
-                s.rear_roll_bar_stiffness =
-                    r.rear_roll_bar.nudge(s.rear_roll_bar_stiffness, delta);
-                s.present.rear_roll_bar_stiffness = true;
-            }
-            8 => {
-                let v = r.corners[0]
-                    .wheel_axis_inclination
-                    .nudge(s.corners[0].wheel_axis_inclination, delta * 3);
-                s.corners[0].wheel_axis_inclination = v;
-                s.corners[1].wheel_axis_inclination = v;
-                s.present.corners[0].wheel_axis_inclination = true;
-                s.present.corners[1].wheel_axis_inclination = true;
-            }
-            9 => {
-                s.max_brake_pressure_front = r
-                    .front_brake_pressure
-                    .nudge(s.max_brake_pressure_front, delta * 5);
-                s.present.max_brake_pressure_front = true;
-            }
-            10 => {
-                s.max_brake_pressure_rear = r
-                    .rear_brake_pressure
-                    .nudge(s.max_brake_pressure_rear, delta * 5);
-                s.present.max_brake_pressure_rear = true;
-            }
-            11 => {
-                s.handbrake_pct_ngp = r.handbrake_pct.nudge(s.handbrake_pct_ngp, delta * 2);
-                s.present.handbrake_pct_ngp = true;
-            }
-            12 => {
-                s.center_diff_max_torque = r
-                    .center_diff_torque
-                    .nudge(s.center_diff_max_torque, delta * 5);
-                s.present.center_diff_max_torque = true;
-            }
-            13 => {
-                let has_bs_ranges = self.setup_bumpstop_supported
-                    && r.bumpstop_stiffness_front.min > 0.0
-                    && r.bumpstop_stiffness_front.max >= r.bumpstop_stiffness_front.min
-                    && r.bumpstop_stiffness_front.step > 0.0
-                    && r.bumpstop_damping_bump_front.min > 0.0
-                    && r.bumpstop_damping_bump_front.max >= r.bumpstop_damping_bump_front.min
-                    && r.bumpstop_damping_bump_front.step > 0.0;
-                if has_bs_ranges {
-                    let (def_k, def_cb, def_cr) = self.setup_front_bumpstop_fallback;
-                    let cur = s.bumpstop_stiffness_front_ngp.unwrap_or(def_k);
-                    s.bumpstop_stiffness_front_ngp =
-                        Some(r.bumpstop_stiffness_front.nudge(cur, delta));
-                    if s.bumpstop_damping_bump_front_ngp.is_none() {
-                        s.bumpstop_damping_bump_front_ngp = Some(def_cb.clamp(
-                            r.bumpstop_damping_bump_front.min,
-                            r.bumpstop_damping_bump_front.max,
-                        ));
-                    }
-                    if s.bumpstop_damping_rebound_front_ngp.is_none() {
-                        s.bumpstop_damping_rebound_front_ngp = Some(def_cr.clamp(
-                            r.bumpstop_damping_rebound_front.min,
-                            r.bumpstop_damping_rebound_front.max,
-                        ));
-                    }
-                    s.present.front_bumpstop_file_invalid = false;
-                } else {
-                    return false;
-                }
-            }
-            14 => {
-                let v = r.corners[0]
-                    .tyre_pressure
-                    .nudge(s.corners[0].tyre_pressure_pa, delta * 5);
-                for i in 0..4 {
-                    s.corners[i].tyre_pressure_pa = v;
-                    s.present.corners[i].tyre_pressure_pa = true;
-                }
-            }
-            15 => {
-                s.engine_features_ngp ^= 1;
-                s.present.engine_features_ngp = true;
-            }
-            _ => return false,
+    fn nudge_corner_f32(
+        &mut self,
+        left: usize,
+        right: usize,
+        delta: i32,
+        range_of: fn(&rbr_formats::setup::CornerRanges) -> RangeSpec,
+        val_of: fn(&rbr_formats::setup::CornerSetup) -> f32,
+        set_val: fn(&mut rbr_formats::setup::CornerSetup, &mut rbr_formats::setup::CornerSetupPresence, f32),
+    ) -> GarageNudgeOutcome {
+        let src = if !self.setup_symmetry && self.setup_edit_right {
+            right
+        } else {
+            left
+        };
+        let spec = range_of(&self.setup_ranges.corners[src]);
+        if spec.is_locked() {
+            return GarageNudgeOutcome::Unchanged;
         }
-        true
+        let old = val_of(&self.setup_doc.corners[src]);
+        let next = spec.step_retail(old, delta);
+        if (next - old).abs() <= 1e-7 {
+            return GarageNudgeOutcome::Unchanged;
+        }
+        if self.setup_symmetry {
+            let v_l = range_of(&self.setup_ranges.corners[left]).clamp_bounds(next);
+            let v_r = range_of(&self.setup_ranges.corners[right]).clamp_bounds(next);
+            set_val(
+                &mut self.setup_doc.corners[left],
+                &mut self.setup_doc.present.corners[left],
+                v_l,
+            );
+            set_val(
+                &mut self.setup_doc.corners[right],
+                &mut self.setup_doc.present.corners[right],
+                v_r,
+            );
+        } else {
+            set_val(
+                &mut self.setup_doc.corners[src],
+                &mut self.setup_doc.present.corners[src],
+                next,
+            );
+        }
+        GarageNudgeOutcome::PhysicsChanged
+    }
+
+    fn nudge_scalar_f32(spec: RangeSpec, field: &mut f32, present: &mut bool, delta: i32) -> GarageNudgeOutcome {
+        if spec.is_locked() {
+            return GarageNudgeOutcome::Unchanged;
+        }
+        let old = *field;
+        let next = spec.step_retail(old, delta);
+        if (next - old).abs() <= 1e-7 {
+            return GarageNudgeOutcome::Unchanged;
+        }
+        *field = next;
+        *present = true;
+        GarageNudgeOutcome::PhysicsChanged
+    }
+
+    fn nudge_axle_bumpstop(&mut self, is_front: bool, field_idx: usize, delta: i32) -> GarageNudgeOutcome {
+        if !self.setup_bumpstop_supported || !self.setup_ranges.has_bumpstop_settings() {
+            return GarageNudgeOutcome::Unchanged;
+        }
+        let (rk, rcb, rcr, fb) = if is_front {
+            (
+                self.setup_ranges.bumpstop_stiffness_front,
+                self.setup_ranges.bumpstop_damping_bump_front,
+                self.setup_ranges.bumpstop_damping_rebound_front,
+                self.setup_front_bumpstop_fallback,
+            )
+        } else {
+            (
+                self.setup_ranges.bumpstop_stiffness_rear,
+                self.setup_ranges.bumpstop_damping_bump_rear,
+                self.setup_ranges.bumpstop_damping_rebound_rear,
+                self.setup_rear_bumpstop_fallback,
+            )
+        };
+        let target_spec = match field_idx {
+            0 => rk,
+            1 => rcb,
+            _ => rcr,
+        };
+        if target_spec.is_locked() {
+            return GarageNudgeOutcome::Unchanged;
+        }
+        let (opt_k, opt_cb, opt_cr, file_invalid) = if is_front {
+            (
+                &mut self.setup_doc.bumpstop_stiffness_front_ngp,
+                &mut self.setup_doc.bumpstop_damping_bump_front_ngp,
+                &mut self.setup_doc.bumpstop_damping_rebound_front_ngp,
+                &mut self.setup_doc.present.front_bumpstop_file_invalid,
+            )
+        } else {
+            (
+                &mut self.setup_doc.bumpstop_stiffness_rear_ngp,
+                &mut self.setup_doc.bumpstop_damping_bump_rear_ngp,
+                &mut self.setup_doc.bumpstop_damping_rebound_rear_ngp,
+                &mut self.setup_doc.present.rear_bumpstop_file_invalid,
+            )
+        };
+        let (cur_opt, fallback_v) = match field_idx {
+            0 => (*opt_k, fb.0),
+            1 => (*opt_cb, fb.1),
+            _ => (*opt_cr, fb.2),
+        };
+        let cur = cur_opt.unwrap_or(fallback_v);
+        let next = target_spec.step_retail(cur, delta);
+        if cur_opt.is_some() && (next - cur).abs() <= 1e-7 {
+            return GarageNudgeOutcome::Unchanged;
+        }
+        match field_idx {
+            0 => *opt_k = Some(next),
+            1 => *opt_cb = Some(next),
+            _ => *opt_cr = Some(next),
+        }
+        if opt_k.is_none() {
+            *opt_k = Some(fb.0.clamp(rk.min, rk.max));
+        }
+        if opt_cb.is_none() {
+            *opt_cb = Some(fb.1.clamp(rcb.min, rcb.max));
+        }
+        if opt_cr.is_none() {
+            *opt_cr = Some(fb.2.clamp(rcr.min, rcr.max));
+        }
+        *file_invalid = false;
+        GarageNudgeOutcome::PhysicsChanged
+    }
+
+    fn nudge_hs_rebound(&mut self, is_front: bool, is_break: bool, delta: i32) -> GarageNudgeOutcome {
+        if !self.setup_ranges.has_dampers_enhanced() {
+            return GarageNudgeOutcome::Unchanged;
+        }
+        let corner_idx = if is_front { 0 } else { 2 };
+        let spec_damp = self.setup_ranges.corners[corner_idx].damping_bump_high_speed;
+        let spec_brk = self.setup_ranges.corners[corner_idx].bump_high_speed_break;
+        let target_spec = if is_break { spec_brk } else { spec_damp };
+        if target_spec.is_locked() {
+            return GarageNudgeOutcome::Unchanged;
+        }
+        let fallback_damp = self.setup_doc.corners[corner_idx]
+            .damping_bump_high_speed
+            .clamp(spec_damp.min.max(spec_damp.step.max(1.0)), spec_damp.max.max(1.0));
+        let fallback_brk = self.setup_doc.corners[corner_idx]
+            .bump_high_speed_break
+            .clamp(spec_brk.min.max(spec_brk.step.max(0.01)), spec_brk.max.max(0.01));
+        let (opt_damp, opt_brk) = if is_front {
+            (
+                &mut self.setup_doc.high_speed_damping_rebound_front_ngp,
+                &mut self.setup_doc.high_speed_break_rebound_front_ngp,
+            )
+        } else {
+            (
+                &mut self.setup_doc.high_speed_damping_rebound_rear_ngp,
+                &mut self.setup_doc.high_speed_break_rebound_rear_ngp,
+            )
+        };
+        let (cur_opt, fallback_v) = if is_break {
+            (*opt_brk, fallback_brk)
+        } else {
+            (*opt_damp, fallback_damp)
+        };
+        let cur = cur_opt.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(fallback_v);
+        let next = target_spec.step_retail(cur, delta);
+        if cur_opt.is_some() && (next - cur).abs() <= 1e-7 {
+            return GarageNudgeOutcome::Unchanged;
+        }
+        if is_break {
+            *opt_brk = Some(next);
+            if opt_damp.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+                *opt_damp = Some(fallback_damp);
+            }
+        } else {
+            *opt_damp = Some(next);
+            if opt_brk.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+                *opt_brk = Some(fallback_brk);
+            }
+        }
+        GarageNudgeOutcome::PhysicsChanged
+    }
+
+    fn nudge_symmetry_or_side(&mut self, is_symmetry_row: bool) -> GarageNudgeOutcome {
+        if is_symmetry_row {
+            self.setup_symmetry = !self.setup_symmetry;
+            GarageNudgeOutcome::UiOnly
+        } else if !self.setup_symmetry {
+            self.setup_edit_right = !self.setup_edit_right;
+            GarageNudgeOutcome::UiOnly
+        } else {
+            GarageNudgeOutcome::Unchanged
+        }
+    }
+
+    fn nudge_setup_row(&mut self, row: usize, delta: i32) -> GarageNudgeOutcome {
+        match self.garage_sub_page {
+            GarageSubPage::Springs => match row {
+                0 => self.nudge_corner_f32(
+                    0,
+                    1,
+                    delta,
+                    |r| r.spring_stiffness,
+                    |c| c.spring_stiffness,
+                    |c, p, v| {
+                        c.spring_stiffness = v;
+                        p.spring_stiffness = true;
+                    },
+                ),
+                1 => self.nudge_corner_f32(
+                    2,
+                    3,
+                    delta,
+                    |r| r.spring_stiffness,
+                    |c| c.spring_stiffness,
+                    |c, p, v| {
+                        c.spring_stiffness = v;
+                        p.spring_stiffness = true;
+                    },
+                ),
+                2 => self.nudge_corner_f32(
+                    0,
+                    1,
+                    delta,
+                    |r| r.spring_length,
+                    |c| c.spring_length,
+                    |c, p, v| {
+                        c.spring_length = v;
+                        p.spring_length = true;
+                    },
+                ),
+                3 => self.nudge_corner_f32(
+                    2,
+                    3,
+                    delta,
+                    |r| r.spring_length,
+                    |c| c.spring_length,
+                    |c, p, v| {
+                        c.spring_length = v;
+                        p.spring_length = true;
+                    },
+                ),
+                4 => self.nudge_corner_f32(
+                    0,
+                    1,
+                    delta,
+                    |r| r.helper_spring_length,
+                    |c| c.helper_spring_length,
+                    |c, p, v| {
+                        c.helper_spring_length = v;
+                        c.helper_spring_min_length = (v * 0.4).clamp(0.0, v);
+                        p.helper_spring_length = true;
+                        p.helper_spring_min_length = true;
+                    },
+                ),
+                5 => self.nudge_corner_f32(
+                    0,
+                    1,
+                    delta,
+                    |r| r.helper_spring_stiffness,
+                    |c| c.helper_spring_stiffness,
+                    |c, p, v| {
+                        c.helper_spring_stiffness = v;
+                        p.helper_spring_stiffness = true;
+                    },
+                ),
+                6 => self.nudge_corner_f32(
+                    2,
+                    3,
+                    delta,
+                    |r| r.helper_spring_length,
+                    |c| c.helper_spring_length,
+                    |c, p, v| {
+                        c.helper_spring_length = v;
+                        c.helper_spring_min_length = (v * 0.4).clamp(0.0, v);
+                        p.helper_spring_length = true;
+                        p.helper_spring_min_length = true;
+                    },
+                ),
+                7 => self.nudge_corner_f32(
+                    2,
+                    3,
+                    delta,
+                    |r| r.helper_spring_stiffness,
+                    |c| c.helper_spring_stiffness,
+                    |c, p, v| {
+                        c.helper_spring_stiffness = v;
+                        p.helper_spring_stiffness = true;
+                    },
+                ),
+                8 => Self::nudge_scalar_f32(
+                    self.setup_ranges.max_steering_lock,
+                    &mut self.setup_doc.max_steering_lock,
+                    &mut self.setup_doc.present.max_steering_lock,
+                    delta,
+                ),
+                9 => Self::nudge_scalar_f32(
+                    self.setup_ranges.front_roll_bar,
+                    &mut self.setup_doc.front_roll_bar_stiffness,
+                    &mut self.setup_doc.present.front_roll_bar_stiffness,
+                    delta,
+                ),
+                10 => Self::nudge_scalar_f32(
+                    self.setup_ranges.rear_roll_bar,
+                    &mut self.setup_doc.rear_roll_bar_stiffness,
+                    &mut self.setup_doc.present.rear_roll_bar_stiffness,
+                    delta,
+                ),
+                11 => self.nudge_symmetry_or_side(true),
+                12 => self.nudge_symmetry_or_side(false),
+                13 => self.nudge_axle_bumpstop(true, 0, delta),
+                _ => GarageNudgeOutcome::Unchanged,
+            },
+            GarageSubPage::Dampers => match row {
+                0 => self.nudge_corner_f32(
+                    0,
+                    1,
+                    delta,
+                    |r| r.damping_bump,
+                    |c| c.damping_bump,
+                    |c, p, v| {
+                        c.damping_bump = v;
+                        p.damping_bump = true;
+                    },
+                ),
+                1 => self.nudge_corner_f32(
+                    0,
+                    1,
+                    delta,
+                    |r| r.damping_rebound,
+                    |c| c.damping_rebound,
+                    |c, p, v| {
+                        c.damping_rebound = v;
+                        p.damping_rebound = true;
+                    },
+                ),
+                2 => self.nudge_corner_f32(
+                    0,
+                    1,
+                    delta,
+                    |r| r.damping_bump_high_speed,
+                    |c| c.damping_bump_high_speed,
+                    |c, p, v| {
+                        c.damping_bump_high_speed = v;
+                        p.damping_bump_high_speed = true;
+                    },
+                ),
+                3 => self.nudge_corner_f32(
+                    0,
+                    1,
+                    delta,
+                    |r| r.bump_high_speed_break,
+                    |c| c.bump_high_speed_break,
+                    |c, p, v| {
+                        c.bump_high_speed_break = v;
+                        p.bump_high_speed_break = true;
+                    },
+                ),
+                4 => self.nudge_corner_f32(
+                    2,
+                    3,
+                    delta,
+                    |r| r.damping_bump,
+                    |c| c.damping_bump,
+                    |c, p, v| {
+                        c.damping_bump = v;
+                        p.damping_bump = true;
+                    },
+                ),
+                5 => self.nudge_corner_f32(
+                    2,
+                    3,
+                    delta,
+                    |r| r.damping_rebound,
+                    |c| c.damping_rebound,
+                    |c, p, v| {
+                        c.damping_rebound = v;
+                        p.damping_rebound = true;
+                    },
+                ),
+                6 => self.nudge_corner_f32(
+                    2,
+                    3,
+                    delta,
+                    |r| r.damping_bump_high_speed,
+                    |c| c.damping_bump_high_speed,
+                    |c, p, v| {
+                        c.damping_bump_high_speed = v;
+                        p.damping_bump_high_speed = true;
+                    },
+                ),
+                7 => self.nudge_corner_f32(
+                    2,
+                    3,
+                    delta,
+                    |r| r.bump_high_speed_break,
+                    |c| c.bump_high_speed_break,
+                    |c, p, v| {
+                        c.bump_high_speed_break = v;
+                        p.bump_high_speed_break = true;
+                    },
+                ),
+                8 => self.nudge_hs_rebound(true, false, delta),
+                9 => self.nudge_hs_rebound(true, true, delta),
+                10 => self.nudge_hs_rebound(false, false, delta),
+                11 => self.nudge_hs_rebound(false, true, delta),
+                12 => self.nudge_axle_bumpstop(true, 0, delta),
+                13 => self.nudge_axle_bumpstop(true, 1, delta),
+                14 => self.nudge_axle_bumpstop(true, 2, delta),
+                15 => self.nudge_axle_bumpstop(false, 0, delta),
+                16 => self.nudge_axle_bumpstop(false, 1, delta),
+                17 => self.nudge_axle_bumpstop(false, 2, delta),
+                18 => {
+                    if !self.setup_ranges.has_progressive_bumpstops() {
+                        return GarageNudgeOutcome::Unchanged;
+                    }
+                    self.setup_doc.engine_features_ngp ^= 1;
+                    self.setup_doc.present.engine_features_ngp = true;
+                    GarageNudgeOutcome::PhysicsChanged
+                }
+                19 => self.nudge_symmetry_or_side(true),
+                20 => self.nudge_symmetry_or_side(false),
+                _ => GarageNudgeOutcome::Unchanged,
+            },
+            GarageSubPage::Geometry => match row {
+                0 => {
+                    let src = self.active_front_corner();
+                    let slots = self.setup_ranges.corners[src].top_mount_slots;
+                    if slots <= 1 {
+                        return GarageNudgeOutcome::Unchanged;
+                    }
+                    let max_slot = slots - 1;
+                    let old = self.setup_doc.corners[src].top_mount_slot.min(max_slot);
+                    let next = (old as i32 + delta).clamp(0, max_slot as i32) as u32;
+                    if next == old {
+                        return GarageNudgeOutcome::Unchanged;
+                    }
+                    if self.setup_symmetry {
+                        let m0 = self.setup_ranges.corners[0].top_mount_slots.saturating_sub(1);
+                        let m1 = self.setup_ranges.corners[1].top_mount_slots.saturating_sub(1);
+                        self.setup_doc.corners[0].top_mount_slot = next.min(m0);
+                        self.setup_doc.corners[1].top_mount_slot = next.min(m1);
+                        self.setup_doc.present.corners[0].top_mount_slot = true;
+                        self.setup_doc.present.corners[1].top_mount_slot = true;
+                    } else {
+                        self.setup_doc.corners[src].top_mount_slot = next;
+                        self.setup_doc.present.corners[src].top_mount_slot = true;
+                    }
+                    GarageNudgeOutcome::PhysicsChanged
+                }
+                1 => self.nudge_corner_f32(
+                    0,
+                    1,
+                    delta,
+                    |r| r.steering_rod_length,
+                    |c| c.steering_rod_length,
+                    |c, p, v| {
+                        c.steering_rod_length = v;
+                        p.steering_rod_length = true;
+                    },
+                ),
+                2 => self.nudge_corner_f32(
+                    0,
+                    1,
+                    delta,
+                    |r| r.strut_platform_height,
+                    |c| c.strut_platform_height,
+                    |c, p, v| {
+                        c.strut_platform_height = v;
+                        p.strut_platform_height = true;
+                    },
+                ),
+                3 => self.nudge_corner_f32(
+                    0,
+                    1,
+                    delta,
+                    |r| r.wheel_axis_inclination,
+                    |c| c.wheel_axis_inclination,
+                    |c, p, v| {
+                        c.wheel_axis_inclination = v;
+                        p.wheel_axis_inclination = true;
+                    },
+                ),
+                4 => self.nudge_corner_f32(
+                    2,
+                    3,
+                    delta,
+                    |r| r.steering_rod_length,
+                    |c| c.steering_rod_length,
+                    |c, p, v| {
+                        c.steering_rod_length = v;
+                        p.steering_rod_length = true;
+                    },
+                ),
+                5 => self.nudge_corner_f32(
+                    2,
+                    3,
+                    delta,
+                    |r| r.strut_platform_height,
+                    |c| c.strut_platform_height,
+                    |c, p, v| {
+                        c.strut_platform_height = v;
+                        p.strut_platform_height = true;
+                    },
+                ),
+                6 => self.nudge_corner_f32(
+                    2,
+                    3,
+                    delta,
+                    |r| r.wheel_axis_inclination,
+                    |c| c.wheel_axis_inclination,
+                    |c, p, v| {
+                        c.wheel_axis_inclination = v;
+                        p.wheel_axis_inclination = true;
+                    },
+                ),
+                7 => self.nudge_symmetry_or_side(true),
+                8 => self.nudge_symmetry_or_side(false),
+                _ => GarageNudgeOutcome::Unchanged,
+            },
+            GarageSubPage::DiffTorque => match row {
+                0 => Self::nudge_scalar_f32(
+                    self.setup_ranges.center_diff_torque,
+                    &mut self.setup_doc.center_diff_max_torque,
+                    &mut self.setup_doc.present.center_diff_max_torque,
+                    delta,
+                ),
+                1 => Self::nudge_scalar_f32(
+                    self.setup_ranges.front_diff_torque,
+                    &mut self.setup_doc.front_diff_max_torque,
+                    &mut self.setup_doc.present.front_diff_max_torque,
+                    delta,
+                ),
+                2 => Self::nudge_scalar_f32(
+                    self.setup_ranges.rear_diff_torque,
+                    &mut self.setup_doc.rear_diff_max_torque,
+                    &mut self.setup_doc.present.rear_diff_max_torque,
+                    delta,
+                ),
+                3 => Self::nudge_scalar_f32(
+                    self.setup_ranges.center_diff_handbrake_release,
+                    &mut self.setup_doc.center_diff_handbrake_release,
+                    &mut self.setup_doc.present.center_diff_handbrake_release,
+                    delta,
+                ),
+                4 => Self::nudge_scalar_f32(
+                    self.setup_ranges.left_foot_brake_threshold,
+                    &mut self.setup_doc.left_foot_brake_threshold,
+                    &mut self.setup_doc.present.left_foot_brake_threshold,
+                    delta,
+                ),
+                5 => Self::nudge_scalar_f32(
+                    self.setup_ranges.handbrake_pct,
+                    &mut self.setup_doc.handbrake_pct_ngp,
+                    &mut self.setup_doc.present.handbrake_pct_ngp,
+                    delta,
+                ),
+                _ => GarageNudgeOutcome::Unchanged,
+            },
+            GarageSubPage::DiffMaps => match row {
+                0 => {
+                    self.setup_diff_map_mode =
+                        (self.setup_diff_map_mode as i32 + delta.signum()).rem_euclid(4) as usize;
+                    GarageNudgeOutcome::UiOnly
+                }
+                1 => {
+                    self.setup_diff_map_col =
+                        (self.setup_diff_map_col as i32 + delta.signum()).rem_euclid(4) as usize;
+                    GarageNudgeOutcome::UiOnly
+                }
+                2..=12 => {
+                    let knot = row - 2;
+                    if self.setup_doc.step_diff_map_cell(
+                        &self.setup_ranges,
+                        self.setup_diff_map_mode,
+                        self.setup_diff_map_col,
+                        knot,
+                        delta,
+                        self.setup_stock_fwd_slot2,
+                    ) {
+                        GarageNudgeOutcome::PhysicsChanged
+                    } else {
+                        GarageNudgeOutcome::Unchanged
+                    }
+                }
+                _ => GarageNudgeOutcome::Unchanged,
+            },
+            GarageSubPage::BrakesTyresGears => match row {
+                0 => Self::nudge_scalar_f32(
+                    self.setup_ranges.front_brake_pressure,
+                    &mut self.setup_doc.max_brake_pressure_front,
+                    &mut self.setup_doc.present.max_brake_pressure_front,
+                    delta,
+                ),
+                1 => Self::nudge_scalar_f32(
+                    self.setup_ranges.rear_brake_pressure,
+                    &mut self.setup_doc.max_brake_pressure_rear,
+                    &mut self.setup_doc.present.max_brake_pressure_rear,
+                    delta,
+                ),
+                // `CTyresPage` (`RBR!0x00549420` `ret 8`): all 4 corners ALWAYS edit independently!
+                2..=5 => {
+                    let corner = row - 2;
+                    Self::nudge_scalar_f32(
+                        self.setup_ranges.corners[corner].tyre_pressure,
+                        &mut self.setup_doc.corners[corner].tyre_pressure_pa,
+                        &mut self.setup_doc.present.corners[corner].tyre_pressure_pa,
+                        delta,
+                    )
+                }
+                6 => {
+                    let (lo, hi) = self.setup_ranges.drop_gear_options;
+                    if lo >= hi || hi == u32::MAX {
+                        return GarageNudgeOutcome::Unchanged;
+                    }
+                    let old = self.setup_doc.drop_gear_id.clamp(lo, hi);
+                    let next = (old as i64 + i64::from(delta.signum()))
+                        .clamp(i64::from(lo), i64::from(hi)) as u32;
+                    if next == old {
+                        return GarageNudgeOutcome::Unchanged;
+                    }
+                    self.setup_doc.drop_gear_id = next;
+                    self.setup_doc.present.drop_gear_id = true;
+                    GarageNudgeOutcome::PhysicsChanged
+                }
+                7 => {
+                    self.setup_slot =
+                        (self.setup_slot as i32 + delta).rem_euclid(128) as usize;
+                    self.status_message = Some(format!(
+                        "SETUP SLOT: {} ([F] SAVE / [L] LOAD)",
+                        self.setup_slot_label()
+                    ));
+                    GarageNudgeOutcome::UiOnly
+                }
+                _ => GarageNudgeOutcome::Unchanged,
+            },
+        }
     }
 
     fn unbind_hid_target(&mut self, target: HidCaptureTarget) -> MenuCommand {
@@ -5365,7 +6075,7 @@ impl LauncherMenu {
             }
             MenuTab::Garage => {
                 let prev = self.selected_setup_row;
-                self.selected_setup_row = clamp_step(prev, 16);
+                self.selected_setup_row = clamp_step(prev, self.garage_row_count());
                 self.selected_setup_row != prev
             }
             MenuTab::Controls => match self.controls_sub_page {
@@ -5424,6 +6134,11 @@ impl LauncherMenu {
             MenuHit::PanelSubTab(idx) => {
                 if self.active_tab == MenuTab::Controls {
                     self.controls_sub_page = ControlsSubPage::from_index(idx);
+                    self.hovered_row = None;
+                    (MenuCommand::None, true)
+                } else if self.active_tab == MenuTab::Garage {
+                    self.garage_sub_page = GarageSubPage::from_index(idx);
+                    self.selected_setup_row = 0;
                     self.hovered_row = None;
                     (MenuCommand::None, true)
                 } else {
@@ -5493,8 +6208,11 @@ impl LauncherMenu {
                         }
                     }
                     MenuTab::Garage => {
-                        self.selected_setup_row = idx.min(15);
-                        if self.selected_setup_row == 15 {
+                        let max_row = self.garage_row_count().saturating_sub(1);
+                        let already = self.selected_setup_row == idx;
+                        self.selected_setup_row = idx.min(max_row);
+                        if already || self.is_garage_toggle_or_selector_row(self.selected_setup_row)
+                        {
                             self.handle_garage_key(KeyCode::ArrowRight, can_resume)
                         } else {
                             MenuCommand::None
@@ -6586,12 +7304,171 @@ impl LauncherMenu {
         }
     }
 
+    fn build_garage_sub_tabs() -> Vec<String> {
+        GarageSubPage::LABELS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+
+    fn garage_norm_bar(v: f32, spec: RangeSpec) -> Option<f32> {
+        if spec.is_locked() {
+            None
+        } else {
+            let span = spec.max - spec.min;
+            if span.abs() < 1e-6 {
+                None
+            } else {
+                Some(((v - spec.min) / span).clamp(0.0, 1.0))
+            }
+        }
+    }
+
+    fn garage_range_row(
+        label: String,
+        raw: f32,
+        spec: RangeSpec,
+        unit_scale: f32,
+        suffix: &str,
+        tone: MenuTone,
+    ) -> MenuPanelRow {
+        let locked = spec.is_locked();
+        MenuPanelRow {
+            label,
+            value_text: format_retail_setup_value(raw, spec.step, unit_scale, suffix),
+            badge: locked.then(|| "FIXED".to_string()),
+            badge_tone: if locked { MenuTone::Muted } else { tone },
+            bar_01: Self::garage_norm_bar(raw, spec),
+            checked: None,
+        }
+    }
+
+    fn garage_symmetry_rows(&self) -> [MenuPanelRow; 2] {
+        let sym_row = MenuPanelRow {
+            label: self.tr_ui("CS_SYMMETRY", "SYMMETRICAL EDITING"),
+            value_text: if self.setup_symmetry {
+                "ON (L=R)".to_string()
+            } else {
+                "OFF (INDEP)".to_string()
+            },
+            badge: None,
+            badge_tone: MenuTone::Accent,
+            bar_01: None,
+            checked: Some(self.setup_symmetry),
+        };
+        let side_row = MenuPanelRow {
+            label: "EDIT CORNER SIDE".to_string(),
+            value_text: if self.setup_symmetry {
+                "BOTH (SYM)".to_string()
+            } else if self.setup_edit_right {
+                "< RIGHT >".to_string()
+            } else {
+                "< LEFT >".to_string()
+            },
+            badge: self.setup_symmetry.then(|| "LINKED".to_string()),
+            badge_tone: if self.setup_symmetry {
+                MenuTone::Muted
+            } else {
+                MenuTone::Accent
+            },
+            bar_01: None,
+            checked: None,
+        };
+        [sym_row, side_row]
+    }
+
+    fn garage_bumpstop_row(
+        &self,
+        label: &str,
+        opt: Option<f32>,
+        fallback: f32,
+        spec: RangeSpec,
+        unit_scale: f32,
+        suffix: &str,
+    ) -> MenuPanelRow {
+        let enabled = self.setup_bumpstop_supported
+            && self.setup_ranges.has_bumpstop_settings()
+            && !spec.is_locked();
+        let val = opt.unwrap_or(fallback);
+        let formatted = format_retail_setup_value(val, spec.step, unit_scale, suffix);
+        let value_text = if !enabled {
+            format!("{formatted} (FIXED)")
+        } else if opt.is_none() {
+            format!("{formatted} (DEF)")
+        } else {
+            formatted
+        };
+        MenuPanelRow {
+            label: label.to_string(),
+            value_text,
+            badge: (!enabled).then(|| "FIXED".to_string()),
+            badge_tone: if enabled {
+                MenuTone::Warning
+            } else {
+                MenuTone::Muted
+            },
+            bar_01: enabled.then(|| Self::garage_norm_bar(val, spec)).flatten(),
+            checked: None,
+        }
+    }
+
+    fn garage_hs_rebound_row(
+        &self,
+        label: &str,
+        opt: Option<f32>,
+        fallback: f32,
+        spec: RangeSpec,
+        unit_scale: f32,
+        suffix: &str,
+    ) -> MenuPanelRow {
+        let enabled = self.setup_ranges.has_dampers_enhanced() && !spec.is_locked();
+        let val = opt.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(fallback);
+        let value_text = if !enabled {
+            "LOCKED (3-WAY)".to_string()
+        } else if opt.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+            format!(
+                "{} (DEF)",
+                format_retail_setup_value(val, spec.step, unit_scale, suffix)
+            )
+        } else {
+            format_retail_setup_value(val, spec.step, unit_scale, suffix)
+        };
+        MenuPanelRow {
+            label: label.to_string(),
+            value_text,
+            badge: (!enabled).then(|| "LOCKED".to_string()),
+            badge_tone: if enabled {
+                MenuTone::Good
+            } else {
+                MenuTone::Muted
+            },
+            bar_01: enabled.then(|| Self::garage_norm_bar(val, spec)).flatten(),
+            checked: None,
+        }
+    }
+
+    fn garage_drivetrain_label(ranges: &CarSetupRanges) -> &'static str {
+        match ranges.drivetrain_type_ngp() {
+            4 => "FWD (NGP)",
+            5 => "RWD (NGP)",
+            6 => "AWD 50:50 (NGP)",
+            7 => "AWD SPLIT (NGP)",
+            1 => "AWD ACTIVE (LEGACY)",
+            3 => "FWD (LEGACY)",
+            _ if ranges.has_ngp_options => "AWD (NGP)",
+            _ => "STOCK RBR",
+        }
+    }
+
     fn build_garage_panel(&self) -> MenuPanelView {
         let has_valid_setup = self.setup_identity.is_some();
         let car_name = self.current_car().map_or("CAR", |c| c.display_name.as_str());
         let stage_spec = self.current_stage().map(|st| st.spec.as_str());
         let cached_surface = self.selected_stage_surface_cache.as_ref().and_then(
-            |(spec, cond, state)| match (spec.as_deref() == stage_spec && *cond == self.condition_idx, state) {
+            |(spec, cond, state)| match (
+                spec.as_deref() == stage_spec && *cond == self.condition_idx,
+                state,
+            ) {
                 (true, CachedStageSurface::Resolved(surf)) => Some(*surf),
                 _ => None,
             },
@@ -6604,6 +7481,8 @@ impl LauncherMenu {
         } else {
             ("NONE YET".to_string(), MenuTone::Muted)
         };
+        let sub_tabs = Self::build_garage_sub_tabs();
+        let active_sub_tab = self.garage_sub_page.index();
 
         if !has_valid_setup {
             let unavailable_row = |label: &str| MenuPanelRow {
@@ -6617,20 +7496,18 @@ impl LauncherMenu {
             let left_rows = vec![
                 unavailable_row("FRONT SPRING RATE"),
                 unavailable_row("REAR SPRING RATE"),
-                unavailable_row("FRONT DAMPER BUMP"),
-                unavailable_row("FRONT DAMPER REBOUND"),
-                unavailable_row("REAR DAMPER BUMP"),
-                unavailable_row("REAR DAMPER REBOUND"),
+                unavailable_row("FRONT SPRING LENGTH"),
+                unavailable_row("REAR SPRING LENGTH"),
+                unavailable_row("FRONT HELPER LENGTH"),
+                unavailable_row("FRONT HELPER STIFF"),
+                unavailable_row("REAR HELPER LENGTH"),
+                unavailable_row("REAR HELPER STIFF"),
+                unavailable_row("MAX STEERING LOCK"),
                 unavailable_row("FRONT ANTI-ROLL BAR"),
                 unavailable_row("REAR ANTI-ROLL BAR"),
-                unavailable_row("FRONT CAMBER INCL"),
-                unavailable_row("FRONT BRAKE PRESSURE"),
-                unavailable_row("REAR BRAKE PRESSURE"),
-                unavailable_row("HANDBRAKE PCT (NGP)"),
-                unavailable_row("CENTER DIFF TORQUE"),
+                unavailable_row("SYMMETRICAL EDITING"),
+                unavailable_row("EDIT CORNER SIDE"),
                 unavailable_row("FRONT BUMPSTOP (NGP)"),
-                unavailable_row("TYRE PRESSURE (ALL)"),
-                unavailable_row("ANTI-LAG SYSTEM (ALS)"),
             ];
             let display_surface = if !surface_known {
                 "UNAVAILABLE".to_string()
@@ -6645,21 +7522,6 @@ impl LauncherMenu {
                 },
                 MenuDetailLine {
                     left: "BRAKE BIAS".to_string(),
-                    right: "UNAVAILABLE".to_string(),
-                    tone: MenuTone::Muted,
-                },
-                MenuDetailLine {
-                    left: "FRONT / REAR DIFF MAX".to_string(),
-                    right: "UNAVAILABLE".to_string(),
-                    tone: MenuTone::Muted,
-                },
-                MenuDetailLine {
-                    left: "MAX STEERING LOCK".to_string(),
-                    right: "UNAVAILABLE".to_string(),
-                    tone: MenuTone::Muted,
-                },
-                MenuDetailLine {
-                    left: "FINAL / DROP GEAR IDS".to_string(),
                     right: "UNAVAILABLE".to_string(),
                     tone: MenuTone::Muted,
                 },
@@ -6692,10 +7554,10 @@ impl LauncherMenu {
             return MenuPanelView {
                 header_right: "GARAGE // SETUP UNAVAILABLE".to_string(),
                 left_title: "CAR SETUP PARAMETERS (.LSP)".to_string(),
-                sub_tabs: Vec::new(),
-                active_sub_tab: 0,
+                sub_tabs,
+                active_sub_tab,
+                selected_row: self.selected_setup_row.min(left_rows.len().saturating_sub(1)),
                 left_rows,
-                selected_row: self.selected_setup_row,
                 right_title: "LIVE SETUP TELEMETRY & .LSP I/O".to_string(),
                 right_lines,
                 right_gauge: None,
@@ -6705,381 +7567,1025 @@ impl LauncherMenu {
                     display_surface
                 ),
                 footer_actions:
-                    "[LEFT/RIGHT] ADJUST  [PGUP/DN] COARSE  [-/=] SLOT  [F] SAVE .LSP  [L] LOAD .LSP  [R] RESET"
+                    "[Q/E] PAGE  [LEFT/RIGHT] ADJUST  [-/=] SLOT  [F] SAVE  [L] LOAD  [R] RESET"
                         .to_string(),
             };
         }
 
         let s = &self.setup_doc;
         let r = &self.setup_ranges;
-        let norm = |v: f32, lo: f32, hi: f32| -> f32 {
-            if (hi - lo).abs() < 1e-6 {
-                0.5
-            } else {
-                ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
-            }
+        let fc = self.active_front_corner();
+        let rc = self.active_rear_corner();
+        let side_tag = if self.setup_symmetry {
+            ""
+        } else if self.setup_edit_right {
+            " (R)"
+        } else {
+            " (L)"
         };
-
-        let spr_lbl = self.tr_ui("CS_SPR_STIFF", "SPRING RATE");
-        let bump_lbl = self.tr_ui("CS_BUMP", "DAMPER BUMP");
-        let reb_lbl = self.tr_ui("CS_REBOUND", "DAMPER REBOUND");
-        let left_rows = vec![
-            MenuPanelRow {
-                label: if self.locale_code == LocaleCode::Eng {
-                    "FRONT SPRING RATE".to_string()
-                } else {
-                    format!("F {spr_lbl}")
-                },
-                value_text: format!("{:.0} N/M", s.corners[0].spring_stiffness),
-                badge: None,
-                badge_tone: MenuTone::Accent,
-                bar_01: Some(norm(
-                    s.corners[0].spring_stiffness,
-                    r.corners[0].spring_stiffness.min,
-                    r.corners[0].spring_stiffness.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: if self.locale_code == LocaleCode::Eng {
-                    "REAR SPRING RATE".to_string()
-                } else {
-                    format!("R {spr_lbl}")
-                },
-                value_text: format!("{:.0} N/M", s.corners[2].spring_stiffness),
-                badge: None,
-                badge_tone: MenuTone::Accent,
-                bar_01: Some(norm(
-                    s.corners[2].spring_stiffness,
-                    r.corners[2].spring_stiffness.min,
-                    r.corners[2].spring_stiffness.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: if self.locale_code == LocaleCode::Eng {
-                    "FRONT DAMPER BUMP".to_string()
-                } else {
-                    format!("F {bump_lbl}")
-                },
-                value_text: format!("{:.0}", s.corners[0].damping_bump),
-                badge: None,
-                badge_tone: MenuTone::Good,
-                bar_01: Some(norm(
-                    s.corners[0].damping_bump,
-                    r.corners[0].damping_bump.min,
-                    r.corners[0].damping_bump.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: if self.locale_code == LocaleCode::Eng {
-                    "FRONT DAMPER REBOUND".to_string()
-                } else {
-                    format!("F {reb_lbl}")
-                },
-                value_text: format!("{:.0}", s.corners[0].damping_rebound),
-                badge: None,
-                badge_tone: MenuTone::Good,
-                bar_01: Some(norm(
-                    s.corners[0].damping_rebound,
-                    r.corners[0].damping_rebound.min,
-                    r.corners[0].damping_rebound.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: if self.locale_code == LocaleCode::Eng {
-                    "REAR DAMPER BUMP".to_string()
-                } else {
-                    format!("R {bump_lbl}")
-                },
-                value_text: format!("{:.0}", s.corners[2].damping_bump),
-                badge: None,
-                badge_tone: MenuTone::Good,
-                bar_01: Some(norm(
-                    s.corners[2].damping_bump,
-                    r.corners[2].damping_bump.min,
-                    r.corners[2].damping_bump.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: if self.locale_code == LocaleCode::Eng {
-                    "REAR DAMPER REBOUND".to_string()
-                } else {
-                    format!("R {reb_lbl}")
-                },
-                value_text: format!("{:.0}", s.corners[2].damping_rebound),
-                badge: None,
-                badge_tone: MenuTone::Good,
-                bar_01: Some(norm(
-                    s.corners[2].damping_rebound,
-                    r.corners[2].damping_rebound.min,
-                    r.corners[2].damping_rebound.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: self.tr_ui("CS_FROLL_STIFF", "FRONT ANTI-ROLL BAR"),
-                value_text: format!("{:.0} N/M", s.front_roll_bar_stiffness),
-                badge: None,
-                badge_tone: MenuTone::Warning,
-                bar_01: Some(norm(
-                    s.front_roll_bar_stiffness,
-                    r.front_roll_bar.min,
-                    r.front_roll_bar.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: self.tr_ui("CS_RROLL_STIFF", "REAR ANTI-ROLL BAR"),
-                value_text: format!("{:.0} N/M", s.rear_roll_bar_stiffness),
-                badge: None,
-                badge_tone: MenuTone::Warning,
-                bar_01: Some(norm(
-                    s.rear_roll_bar_stiffness,
-                    r.rear_roll_bar.min,
-                    r.rear_roll_bar.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: self.tr_ui("CS_CAMBER", "FRONT CAMBER INCL"),
-                value_text: format!("{:+.2} DEG", s.corners[0].wheel_axis_inclination.to_degrees()),
-                badge: None,
-                badge_tone: MenuTone::Accent,
-                bar_01: Some(norm(
-                    s.corners[0].wheel_axis_inclination,
-                    r.corners[0].wheel_axis_inclination.min,
-                    r.corners[0].wheel_axis_inclination.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: self.tr_ui("CS_MAXF_BRK_PSI", "FRONT BRAKE PRESSURE"),
-                value_text: format!("{:.2} MPA", s.max_brake_pressure_front * 1e-6),
-                badge: None,
-                badge_tone: MenuTone::Danger,
-                bar_01: Some(norm(
-                    s.max_brake_pressure_front,
-                    r.front_brake_pressure.min,
-                    r.front_brake_pressure.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: self.tr_ui("CS_MAXR_BRK_PSI", "REAR BRAKE PRESSURE"),
-                value_text: format!("{:.2} MPA", s.max_brake_pressure_rear * 1e-6),
-                badge: None,
-                badge_tone: MenuTone::Danger,
-                bar_01: Some(norm(
-                    s.max_brake_pressure_rear,
-                    r.rear_brake_pressure.min,
-                    r.rear_brake_pressure.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: self.tr_ui("HANDBRAKE", "HANDBRAKE PCT (NGP)"),
-                value_text: format!("{:.0}%", s.handbrake_pct_ngp * 100.0),
-                badge: None,
-                badge_tone: MenuTone::Warning,
-                bar_01: Some(norm(
-                    s.handbrake_pct_ngp,
-                    r.handbrake_pct.min,
-                    r.handbrake_pct.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: self.tr_ui("CS_CDIF_TOR", "CENTER DIFF TORQUE"),
-                value_text: format!("{:.0} NM", s.center_diff_max_torque),
-                badge: None,
-                badge_tone: MenuTone::Heading,
-                bar_01: Some(norm(
-                    s.center_diff_max_torque,
-                    r.center_diff_torque.min,
-                    r.center_diff_torque.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: "FRONT BUMPSTOP (NGP)".to_string(),
-                value_text: if !self.setup_bumpstop_supported {
-                    format!("{:.0} N/M (FIXED)", self.setup_front_bumpstop_fallback.0)
-                } else {
-                    match s.bumpstop_stiffness_front_ngp {
-                        Some(v) => format!("{v:.0} N/M"),
-                        None => format!("{:.0} N/M (DEF)", self.setup_front_bumpstop_fallback.0),
-                    }
-                },
-                badge: None,
-                badge_tone: MenuTone::Warning,
-                bar_01: self.setup_bumpstop_supported.then(|| {
-                    norm(
-                        s.bumpstop_stiffness_front_ngp
-                            .unwrap_or(self.setup_front_bumpstop_fallback.0),
-                        r.bumpstop_stiffness_front.min,
-                        r.bumpstop_stiffness_front.max,
-                    )
-                }),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: self.tr_ui("TYRES", "TYRE PRESSURE (ALL)"),
-                value_text: format!("{:.0} KPA", s.corners[0].tyre_pressure_pa * 1e-3),
-                badge: None,
-                badge_tone: MenuTone::Accent,
-                bar_01: Some(norm(
-                    s.corners[0].tyre_pressure_pa,
-                    r.corners[0].tyre_pressure.min,
-                    r.corners[0].tyre_pressure.max,
-                )),
-                checked: None,
-            },
-            MenuPanelRow {
-                label: "ANTI-LAG SYSTEM (ALS)".to_string(),
-                value_text: if (s.engine_features_ngp & 1) != 0 {
-                    self.tr_ui("ENABLED", "ENABLED")
-                } else {
-                    self.tr_ui("DISABLED", "OFF")
-                },
-                badge: None,
-                badge_tone: MenuTone::Good,
-                bar_01: None,
-                checked: Some((s.engine_features_ngp & 1) != 0),
-            },
-        ];
-
-        let bias_f = s.brake_bias_front() * 100.0;
+        let geom = self
+            .setup_preview_cfg
+            .as_ref()
+            .map(CarPhysicsConfig::solve_static_geometry);
+        let hyd_bias_f = s.brake_bias_front() * 100.0;
+        let ui_bias_f = self
+            .setup_preview_cfg
+            .as_ref()
+            .map_or(hyd_bias_f, |cfg| cfg.retail_ui_brake_bias_front() * 100.0);
         let car_specs_line = self
             .current_car()
             .map_or_else(|| "NGP7".to_string(), |c| c.meta.one_line_specs());
-        let right_lines = vec![
-            MenuDetailLine {
-                left: car_name.to_uppercase(),
-                right: format!("R_{}.LSP", self.setup_surface.to_ascii_uppercase()),
-                tone: MenuTone::Heading,
-            },
-            MenuDetailLine {
-                left: "SPECS".to_string(),
-                right: car_specs_line,
-                tone: MenuTone::Accent,
-            },
-            MenuDetailLine {
-                left: "BRAKE BIAS".to_string(),
-                right: format!("{bias_f:.1}% F / {:.1}% R", 100.0 - bias_f),
-                tone: MenuTone::Accent,
-            },
-            MenuDetailLine {
-                left: "FRONT / REAR DIFF MAX".to_string(),
-                right: format!(
-                    "{:.0} / {:.0} NM",
-                    s.front_diff_max_torque, s.rear_diff_max_torque
-                ),
-                tone: MenuTone::Normal,
-            },
-            MenuDetailLine {
-                left: self.tr_ui("CS_MXSTEER_LCK", "MAX STEERING LOCK"),
-                right: format!("{:.2} TURNS", s.max_steering_lock),
-                tone: MenuTone::Normal,
-            },
-            MenuDetailLine {
-                left: "FINAL / DROP GEAR IDS".to_string(),
-                right: format!("FD {} / DROP {}", s.final_drive_id, s.drop_gear_id),
-                tone: MenuTone::Normal,
-            },
-            MenuDetailLine {
-                left: "ACTIVE SLOT".to_string(),
-                right: self.setup_slot_label(),
-                tone: MenuTone::Accent,
-            },
-            MenuDetailLine {
-                left: "SAVED .LSP SLOT".to_string(),
-                right: slot_text,
-                tone: slot_tone,
-            },
-            MenuDetailLine {
-                left: if surface_known {
-                    "ALL EDITS ARE VALIDATED AGAINST".to_string()
+        let sym_summary = if self.setup_symmetry {
+            "ON (L=R)".to_string()
+        } else if self.setup_edit_right {
+            "OFF (EDIT RIGHT)".to_string()
+        } else {
+            "OFF (EDIT LEFT)".to_string()
+        };
+
+        let mut right_lines = vec![MenuDetailLine {
+            left: car_name.to_uppercase(),
+            right: format!("R_{}.LSP", self.setup_surface.to_ascii_uppercase()),
+            tone: MenuTone::Heading,
+        }];
+
+        let (left_title, right_title, left_rows) = match self.garage_sub_page {
+            GarageSubPage::Springs => {
+                let [sym_row, side_row] = self.garage_symmetry_rows();
+                let spr_lbl = self.tr_ui("CS_SPR_STIFF", "SPRING RATE");
+                let rows = vec![
+                    Self::garage_range_row(
+                        if self.locale_code == LocaleCode::Eng {
+                            format!("FRONT SPRING RATE{side_tag}")
+                        } else {
+                            format!("F {spr_lbl}{side_tag}")
+                        },
+                        s.corners[fc].spring_stiffness,
+                        r.corners[fc].spring_stiffness,
+                        0.001,
+                        " kN/m",
+                        MenuTone::Accent,
+                    ),
+                    Self::garage_range_row(
+                        if self.locale_code == LocaleCode::Eng {
+                            format!("REAR SPRING RATE{side_tag}")
+                        } else {
+                            format!("R {spr_lbl}{side_tag}")
+                        },
+                        s.corners[rc].spring_stiffness,
+                        r.corners[rc].spring_stiffness,
+                        0.001,
+                        " kN/m",
+                        MenuTone::Accent,
+                    ),
+                    Self::garage_range_row(
+                        format!("FRONT SPRING LENGTH{side_tag}"),
+                        s.corners[fc].spring_length,
+                        r.corners[fc].spring_length,
+                        1000.0,
+                        " mm",
+                        MenuTone::Accent,
+                    ),
+                    Self::garage_range_row(
+                        format!("REAR SPRING LENGTH{side_tag}"),
+                        s.corners[rc].spring_length,
+                        r.corners[rc].spring_length,
+                        1000.0,
+                        " mm",
+                        MenuTone::Accent,
+                    ),
+                    Self::garage_range_row(
+                        format!("FRONT HELPER LENGTH{side_tag}"),
+                        s.corners[fc].helper_spring_length,
+                        r.corners[fc].helper_spring_length,
+                        1000.0,
+                        " mm",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        format!("FRONT HELPER STIFF{side_tag}"),
+                        s.corners[fc].helper_spring_stiffness,
+                        r.corners[fc].helper_spring_stiffness,
+                        0.001,
+                        " kN/m",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        format!("REAR HELPER LENGTH{side_tag}"),
+                        s.corners[rc].helper_spring_length,
+                        r.corners[rc].helper_spring_length,
+                        1000.0,
+                        " mm",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        format!("REAR HELPER STIFF{side_tag}"),
+                        s.corners[rc].helper_spring_stiffness,
+                        r.corners[rc].helper_spring_stiffness,
+                        0.001,
+                        " kN/m",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        self.tr_ui("CS_MXSTEER_LCK", "MAX STEERING LOCK"),
+                        s.max_steering_lock,
+                        r.max_steering_lock,
+                        360.0,
+                        " deg",
+                        MenuTone::Heading,
+                    ),
+                    Self::garage_range_row(
+                        self.tr_ui("CS_FROLL_STIFF", "FRONT ANTI-ROLL BAR"),
+                        s.front_roll_bar_stiffness,
+                        r.front_roll_bar,
+                        0.001,
+                        " kN/m",
+                        MenuTone::Warning,
+                    ),
+                    Self::garage_range_row(
+                        self.tr_ui("CS_RROLL_STIFF", "REAR ANTI-ROLL BAR"),
+                        s.rear_roll_bar_stiffness,
+                        r.rear_roll_bar,
+                        0.001,
+                        " kN/m",
+                        MenuTone::Warning,
+                    ),
+                    sym_row,
+                    side_row,
+                    // Row 13 preserves Front BumpStop Stiffness (NGP) slot compatibility.
+                    self.garage_bumpstop_row(
+                        "FRONT BUMPSTOP (NGP)",
+                        s.bumpstop_stiffness_front_ngp,
+                        self.setup_front_bumpstop_fallback.0,
+                        r.bumpstop_stiffness_front,
+                        0.001,
+                        " kN/m",
+                    ),
+                ];
+
+                right_lines.push(MenuDetailLine {
+                    left: "SPECS".to_string(),
+                    right: car_specs_line,
+                    tone: MenuTone::Accent,
+                });
+                if let Some(g) = geom {
+                    right_lines.push(MenuDetailLine {
+                        left: "RIDE HEIGHT F / R".to_string(),
+                        right: format!(
+                            "{:.1} / {:.1} mm",
+                            g.front_ride_height_mm, g.rear_ride_height_mm
+                        ),
+                        tone: MenuTone::Good,
+                    });
+                    right_lines.push(MenuDetailLine {
+                        left: "CAMBER F / R (L)".to_string(),
+                        right: format!("{:+.2} / {:+.2} deg", g.camber_deg[0], g.camber_deg[2]),
+                        tone: MenuTone::Normal,
+                    });
+                }
+                right_lines.push(MenuDetailLine {
+                    left: "SYMMETRY".to_string(),
+                    right: sym_summary,
+                    tone: MenuTone::Normal,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "BRAKE BIAS (UI)".to_string(),
+                    right: format!("{ui_bias_f:.1}% F / {:.1}% R", 100.0 - ui_bias_f),
+                    tone: MenuTone::Accent,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "ACTIVE SLOT".to_string(),
+                    right: self.setup_slot_label(),
+                    tone: MenuTone::Accent,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "SAVED .LSP SLOT".to_string(),
+                    right: slot_text.clone(),
+                    tone: slot_tone,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: if surface_known {
+                        "VALIDATED LIVE AGAINST R_*.LSP".to_string()
+                    } else {
+                        "STAGE SURFACE UNAVAILABLE ([F]/[L] PAUSED)".to_string()
+                    },
+                    right: String::new(),
+                    tone: if surface_known {
+                        MenuTone::Muted
+                    } else {
+                        MenuTone::Warning
+                    },
+                });
+                (
+                    "SPRINGS, HELPERS, ARB & STEERING".to_string(),
+                    "SPRINGS & CHASSIS TELEMETRY".to_string(),
+                    rows,
+                )
+            }
+            GarageSubPage::Dampers => {
+                let [sym_row, side_row] = self.garage_symmetry_rows();
+                let bump_lbl = self.tr_ui("CS_BUMP", "DAMPER BUMP");
+                let reb_lbl = self.tr_ui("CS_REBOUND", "DAMPER REBOUND");
+                let prog_supported = r.has_progressive_bumpstops();
+                let prog_on = prog_supported && (s.engine_features_ngp & 1) != 0;
+                let rows = vec![
+                    Self::garage_range_row(
+                        if self.locale_code == LocaleCode::Eng {
+                            format!("FRONT DAMPER BUMP{side_tag}")
+                        } else {
+                            format!("F {bump_lbl}{side_tag}")
+                        },
+                        s.corners[fc].damping_bump,
+                        r.corners[fc].damping_bump,
+                        0.001,
+                        " kN/m/s",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        if self.locale_code == LocaleCode::Eng {
+                            format!("FRONT DAMPER REBOUND{side_tag}")
+                        } else {
+                            format!("F {reb_lbl}{side_tag}")
+                        },
+                        s.corners[fc].damping_rebound,
+                        r.corners[fc].damping_rebound,
+                        0.001,
+                        " kN/m/s",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        format!("FRONT FAST BUMP{side_tag}"),
+                        s.corners[fc].damping_bump_high_speed,
+                        r.corners[fc].damping_bump_high_speed,
+                        0.001,
+                        " kN/m/s",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        format!("FRONT F.BUMP THRESH{side_tag}"),
+                        s.corners[fc].bump_high_speed_break,
+                        r.corners[fc].bump_high_speed_break,
+                        1.0,
+                        " m/s",
+                        MenuTone::Accent,
+                    ),
+                    Self::garage_range_row(
+                        if self.locale_code == LocaleCode::Eng {
+                            format!("REAR DAMPER BUMP{side_tag}")
+                        } else {
+                            format!("R {bump_lbl}{side_tag}")
+                        },
+                        s.corners[rc].damping_bump,
+                        r.corners[rc].damping_bump,
+                        0.001,
+                        " kN/m/s",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        if self.locale_code == LocaleCode::Eng {
+                            format!("REAR DAMPER REBOUND{side_tag}")
+                        } else {
+                            format!("R {reb_lbl}{side_tag}")
+                        },
+                        s.corners[rc].damping_rebound,
+                        r.corners[rc].damping_rebound,
+                        0.001,
+                        " kN/m/s",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        format!("REAR FAST BUMP{side_tag}"),
+                        s.corners[rc].damping_bump_high_speed,
+                        r.corners[rc].damping_bump_high_speed,
+                        0.001,
+                        " kN/m/s",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        format!("REAR F.BUMP THRESH{side_tag}"),
+                        s.corners[rc].bump_high_speed_break,
+                        r.corners[rc].bump_high_speed_break,
+                        1.0,
+                        " m/s",
+                        MenuTone::Accent,
+                    ),
+                    self.garage_hs_rebound_row(
+                        "FRONT FAST REBOUND (NGP)",
+                        s.high_speed_damping_rebound_front_ngp,
+                        s.corners[0].damping_bump_high_speed,
+                        r.corners[0].damping_bump_high_speed,
+                        0.001,
+                        " kN/m/s",
+                    ),
+                    self.garage_hs_rebound_row(
+                        "FRONT F.REB THRESH (NGP)",
+                        s.high_speed_break_rebound_front_ngp,
+                        s.corners[0].bump_high_speed_break,
+                        r.corners[0].bump_high_speed_break,
+                        1.0,
+                        " m/s",
+                    ),
+                    self.garage_hs_rebound_row(
+                        "REAR FAST REBOUND (NGP)",
+                        s.high_speed_damping_rebound_rear_ngp,
+                        s.corners[2].damping_bump_high_speed,
+                        r.corners[2].damping_bump_high_speed,
+                        0.001,
+                        " kN/m/s",
+                    ),
+                    self.garage_hs_rebound_row(
+                        "REAR F.REB THRESH (NGP)",
+                        s.high_speed_break_rebound_rear_ngp,
+                        s.corners[2].bump_high_speed_break,
+                        r.corners[2].bump_high_speed_break,
+                        1.0,
+                        " m/s",
+                    ),
+                    self.garage_bumpstop_row(
+                        "FRONT BUMPSTOP STIFF",
+                        s.bumpstop_stiffness_front_ngp,
+                        self.setup_front_bumpstop_fallback.0,
+                        r.bumpstop_stiffness_front,
+                        0.001,
+                        " kN/m",
+                    ),
+                    self.garage_bumpstop_row(
+                        "FRONT BUMPSTOP BUMP",
+                        s.bumpstop_damping_bump_front_ngp,
+                        self.setup_front_bumpstop_fallback.1,
+                        r.bumpstop_damping_bump_front,
+                        0.001,
+                        " kN/m/s",
+                    ),
+                    self.garage_bumpstop_row(
+                        "FRONT BUMPSTOP REBOUND",
+                        s.bumpstop_damping_rebound_front_ngp,
+                        self.setup_front_bumpstop_fallback.2,
+                        r.bumpstop_damping_rebound_front,
+                        0.001,
+                        " kN/m/s",
+                    ),
+                    self.garage_bumpstop_row(
+                        "REAR BUMPSTOP STIFF",
+                        s.bumpstop_stiffness_rear_ngp,
+                        self.setup_rear_bumpstop_fallback.0,
+                        r.bumpstop_stiffness_rear,
+                        0.001,
+                        " kN/m",
+                    ),
+                    self.garage_bumpstop_row(
+                        "REAR BUMPSTOP BUMP",
+                        s.bumpstop_damping_bump_rear_ngp,
+                        self.setup_rear_bumpstop_fallback.1,
+                        r.bumpstop_damping_bump_rear,
+                        0.001,
+                        " kN/m/s",
+                    ),
+                    self.garage_bumpstop_row(
+                        "REAR BUMPSTOP REBOUND",
+                        s.bumpstop_damping_rebound_rear_ngp,
+                        self.setup_rear_bumpstop_fallback.2,
+                        r.bumpstop_damping_rebound_rear,
+                        0.001,
+                        " kN/m/s",
+                    ),
+                    MenuPanelRow {
+                        label: "PROGRESSIVE BUMPSTOPS".to_string(),
+                        value_text: if !prog_supported {
+                            "UNSUPPORTED".to_string()
+                        } else if prog_on {
+                            self.tr_ui("ENABLED", "ON")
+                        } else {
+                            self.tr_ui("DISABLED", "OFF")
+                        },
+                        badge: (!prog_supported).then(|| "LOCKED".to_string()),
+                        badge_tone: if prog_supported {
+                            MenuTone::Good
+                        } else {
+                            MenuTone::Muted
+                        },
+                        bar_01: None,
+                        checked: prog_supported.then_some(prog_on),
+                    },
+                    sym_row,
+                    side_row,
+                ];
+
+                right_lines.push(MenuDetailLine {
+                    left: "DAMPER SPEC".to_string(),
+                    right: if r.has_dampers_enhanced() {
+                        "NGP 4-WAY ENHANCED".to_string()
+                    } else {
+                        "3-WAY STANDARD".to_string()
+                    },
+                    tone: if r.has_dampers_enhanced() {
+                        MenuTone::Good
+                    } else {
+                        MenuTone::Normal
+                    },
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "BUMPSTOP TUNING".to_string(),
+                    right: if self.setup_bumpstop_supported && r.has_bumpstop_settings() {
+                        "NGP PER-AXLE".to_string()
+                    } else {
+                        "FIXED (COMMON.LSP)".to_string()
+                    },
+                    tone: MenuTone::Accent,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "PROGRESSIVE BSTOP".to_string(),
+                    right: if !prog_supported {
+                        "UNSUPPORTED".to_string()
+                    } else if prog_on {
+                        "ENABLED (NGP BIT0)".to_string()
+                    } else {
+                        "OFF".to_string()
+                    },
+                    tone: if prog_on {
+                        MenuTone::Good
+                    } else {
+                        MenuTone::Muted
+                    },
+                });
+                let fk = s
+                    .bumpstop_stiffness_front_ngp
+                    .unwrap_or(self.setup_front_bumpstop_fallback.0);
+                let fcb = s
+                    .bumpstop_damping_bump_front_ngp
+                    .unwrap_or(self.setup_front_bumpstop_fallback.1);
+                let fcr = s
+                    .bumpstop_damping_rebound_front_ngp
+                    .unwrap_or(self.setup_front_bumpstop_fallback.2);
+                right_lines.push(MenuDetailLine {
+                    left: "F BSTOP K/CB/CR".to_string(),
+                    right: format!("{:.1} / {:.1} / {:.1}", fk * 1e-3, fcb * 1e-3, fcr * 1e-3),
+                    tone: MenuTone::Normal,
+                });
+                let rk = s
+                    .bumpstop_stiffness_rear_ngp
+                    .unwrap_or(self.setup_rear_bumpstop_fallback.0);
+                let rcb = s
+                    .bumpstop_damping_bump_rear_ngp
+                    .unwrap_or(self.setup_rear_bumpstop_fallback.1);
+                let rcr = s
+                    .bumpstop_damping_rebound_rear_ngp
+                    .unwrap_or(self.setup_rear_bumpstop_fallback.2);
+                right_lines.push(MenuDetailLine {
+                    left: "R BSTOP K/CB/CR".to_string(),
+                    right: format!("{:.1} / {:.1} / {:.1}", rk * 1e-3, rcb * 1e-3, rcr * 1e-3),
+                    tone: MenuTone::Normal,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "SYMMETRY".to_string(),
+                    right: sym_summary,
+                    tone: MenuTone::Normal,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "ACTIVE SLOT".to_string(),
+                    right: self.setup_slot_label(),
+                    tone: MenuTone::Accent,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "SAVED .LSP SLOT".to_string(),
+                    right: slot_text.clone(),
+                    tone: slot_tone,
+                });
+                (
+                    "DAMPERS (3/4-WAY) & BUMPSTOPS".to_string(),
+                    "DAMPER & BUMPSTOP TELEMETRY".to_string(),
+                    rows,
+                )
+            }
+            GarageSubPage::Geometry => {
+                let [sym_row, side_row] = self.garage_symmetry_rows();
+                let tm_slots = r.corners[fc].top_mount_slots;
+                let tm_locked = tm_slots <= 1;
+                let tm_cur = s.corners[fc].top_mount_slot.min(tm_slots.saturating_sub(1));
+                let rows = vec![
+                    MenuPanelRow {
+                        label: format!(
+                            "{}{side_tag}",
+                            self.tr_ui("CS_MNTP_STP", "FRONT TOP MOUNT SLOT")
+                        ),
+                        value_text: if tm_locked {
+                            format!("{tm_cur} (FIXED)")
+                        } else {
+                            format!("{tm_cur} / {}", tm_slots - 1)
+                        },
+                        badge: tm_locked.then(|| "FIXED".to_string()),
+                        badge_tone: if tm_locked {
+                            MenuTone::Muted
+                        } else {
+                            MenuTone::Heading
+                        },
+                        bar_01: (!tm_locked)
+                            .then(|| tm_cur as f32 / (tm_slots.saturating_sub(1).max(1) as f32)),
+                        checked: None,
+                    },
+                    Self::garage_range_row(
+                        format!("FRONT STEERING ROD{side_tag}"),
+                        s.corners[fc].steering_rod_length,
+                        r.corners[fc].steering_rod_length,
+                        1000.0,
+                        " mm",
+                        MenuTone::Accent,
+                    ),
+                    Self::garage_range_row(
+                        format!("FRONT STRUT PLATFORM{side_tag}"),
+                        s.corners[fc].strut_platform_height,
+                        r.corners[fc].strut_platform_height,
+                        1000.0,
+                        " mm",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        format!("FRONT WHEEL AXIS INCL{side_tag}"),
+                        s.corners[fc].wheel_axis_inclination,
+                        r.corners[fc].wheel_axis_inclination,
+                        57.295_78,
+                        " deg",
+                        MenuTone::Accent,
+                    ),
+                    // `CGeometryPageRear` (`RBR!0x00555750`): NO Rear TopMountSlot!
+                    Self::garage_range_row(
+                        format!("REAR STEERING ROD{side_tag}"),
+                        s.corners[rc].steering_rod_length,
+                        r.corners[rc].steering_rod_length,
+                        1000.0,
+                        " mm",
+                        MenuTone::Accent,
+                    ),
+                    Self::garage_range_row(
+                        format!("REAR STRUT PLATFORM{side_tag}"),
+                        s.corners[rc].strut_platform_height,
+                        r.corners[rc].strut_platform_height,
+                        1000.0,
+                        " mm",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        format!("REAR WHEEL AXIS INCL{side_tag}"),
+                        s.corners[rc].wheel_axis_inclination,
+                        r.corners[rc].wheel_axis_inclination,
+                        57.295_78,
+                        " deg",
+                        MenuTone::Accent,
+                    ),
+                    sym_row,
+                    side_row,
+                ];
+
+                if let Some(g) = geom {
+                    right_lines.push(MenuDetailLine {
+                        left: "FRONT CAMBER L / R".to_string(),
+                        right: format!("{:+.2} / {:+.2} deg", g.camber_deg[0], g.camber_deg[1]),
+                        tone: MenuTone::Accent,
+                    });
+                    right_lines.push(MenuDetailLine {
+                        left: "FRONT TOE L / R".to_string(),
+                        right: format!("{:+.2} / {:+.2} deg", g.toe_deg[0], g.toe_deg[1]),
+                        tone: MenuTone::Normal,
+                    });
+                    right_lines.push(MenuDetailLine {
+                        left: "FRONT CASTER L / R".to_string(),
+                        right: format!("{:+.2} / {:+.2} deg", g.caster_deg[0], g.caster_deg[1]),
+                        tone: MenuTone::Normal,
+                    });
+                    right_lines.push(MenuDetailLine {
+                        left: "FRONT RIDE HEIGHT".to_string(),
+                        right: format!("{:.1} mm", g.front_ride_height_mm),
+                        tone: MenuTone::Good,
+                    });
+                    right_lines.push(MenuDetailLine {
+                        left: "REAR CAMBER L / R".to_string(),
+                        right: format!("{:+.2} / {:+.2} deg", g.camber_deg[2], g.camber_deg[3]),
+                        tone: MenuTone::Accent,
+                    });
+                    right_lines.push(MenuDetailLine {
+                        left: "REAR TOE L / R".to_string(),
+                        right: format!("{:+.2} / {:+.2} deg", g.toe_deg[2], g.toe_deg[3]),
+                        tone: MenuTone::Normal,
+                    });
+                    right_lines.push(MenuDetailLine {
+                        left: "REAR RIDE HEIGHT".to_string(),
+                        right: format!("{:.1} mm", g.rear_ride_height_mm),
+                        tone: MenuTone::Good,
+                    });
+                }
+                right_lines.push(MenuDetailLine {
+                    left: "SYMMETRY".to_string(),
+                    right: sym_summary,
+                    tone: MenuTone::Muted,
+                });
+                (
+                    "GEOMETRY (FRONT + REAR ALIGNMENT)".to_string(),
+                    "LIVE STATIC GEOMETRY SOLVER".to_string(),
+                    rows,
+                )
+            }
+            GarageSubPage::DiffTorque => {
+                let rows = vec![
+                    Self::garage_range_row(
+                        self.tr_ui("CS_CDIF_TOR", "MAX CENTER DIFF TORQUE"),
+                        s.center_diff_max_torque,
+                        r.center_diff_torque,
+                        1.0,
+                        " Nm",
+                        MenuTone::Heading,
+                    ),
+                    Self::garage_range_row(
+                        self.tr_ui("CS_FDIF_TOR", "MAX FRONT DIFF TORQUE"),
+                        s.front_diff_max_torque,
+                        r.front_diff_torque,
+                        1.0,
+                        " Nm",
+                        MenuTone::Accent,
+                    ),
+                    Self::garage_range_row(
+                        self.tr_ui("CS_RDIF_TOR", "MAX REAR DIFF TORQUE"),
+                        s.rear_diff_max_torque,
+                        r.rear_diff_torque,
+                        1.0,
+                        " Nm",
+                        MenuTone::Accent,
+                    ),
+                    Self::garage_range_row(
+                        "HANDBRAKE RELEASE".to_string(),
+                        s.center_diff_handbrake_release,
+                        r.center_diff_handbrake_release,
+                        100.0,
+                        " %",
+                        MenuTone::Warning,
+                    ),
+                    Self::garage_range_row(
+                        "LEFTFOOT BRAKE THRESH".to_string(),
+                        s.left_foot_brake_threshold,
+                        r.left_foot_brake_threshold,
+                        100.0,
+                        " %",
+                        MenuTone::Good,
+                    ),
+                    Self::garage_range_row(
+                        "HANDBRAKE PCT (NGP)".to_string(),
+                        s.handbrake_pct_ngp,
+                        r.handbrake_pct,
+                        100.0,
+                        " %",
+                        MenuTone::Warning,
+                    ),
+                ];
+
+                right_lines.push(MenuDetailLine {
+                    left: "DRIVETRAIN".to_string(),
+                    right: Self::garage_drivetrain_label(r).to_string(),
+                    tone: MenuTone::Accent,
+                });
+                let diff_line = |label: &str, diff_idx: usize, lo: f32, hi: f32| MenuDetailLine {
+                    left: label.to_string(),
+                    right: format!(
+                        "{} ({:.0}-{:.0}%)",
+                        CarSetupRanges::diff_type_label(r.diff_type_ngp(diff_idx)),
+                        lo * 100.0,
+                        hi * 100.0
+                    ),
+                    tone: MenuTone::Normal,
+                };
+                right_lines.push(diff_line(
+                    "CENTER DIFF",
+                    0,
+                    r.center_diff_lock_min,
+                    r.center_diff_lock_max,
+                ));
+                right_lines.push(diff_line(
+                    "FRONT DIFF",
+                    1,
+                    r.front_diff_lock_min,
+                    r.front_diff_lock_max,
+                ));
+                right_lines.push(diff_line(
+                    "REAR DIFF",
+                    2,
+                    r.rear_diff_lock_min,
+                    r.rear_diff_lock_max,
+                ));
+                let lfb_enabled = !r.left_foot_brake_threshold.is_locked()
+                    || r.left_foot_brake_threshold.max > 0.0;
+                right_lines.push(MenuDetailLine {
+                    left: "CENTER L.FOOT MAP".to_string(),
+                    right: if lfb_enabled && r.diff_type_ngp(0) == 1 {
+                        "ACTIVE".to_string()
+                    } else {
+                        "LOCKED".to_string()
+                    },
+                    tone: if lfb_enabled && r.diff_type_ngp(0) == 1 {
+                        MenuTone::Good
+                    } else {
+                        MenuTone::Muted
+                    },
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "ACTIVE SLOT".to_string(),
+                    right: self.setup_slot_label(),
+                    tone: MenuTone::Accent,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "SAVED .LSP SLOT".to_string(),
+                    right: slot_text.clone(),
+                    tone: slot_tone,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "PRESS [E] FOR 4X11 DIFF MAPS".to_string(),
+                    right: String::new(),
+                    tone: MenuTone::Muted,
+                });
+                (
+                    "DIFFERENTIALS & HANDBRAKE (NGP)".to_string(),
+                    "NGP DRIVETRAIN & DIFF TOPOLOGY".to_string(),
+                    rows,
+                )
+            }
+            GarageSubPage::DiffMaps => {
+                let mode = self.setup_diff_map_mode.min(3);
+                let col = self.setup_diff_map_col.min(3);
+                let mode_names = ["CENTER", "CENTER L.FOOT", "FRONT", "REAR"];
+                let col_names = [
+                    "THROTTLE (%)",
+                    "BRAKE (%)",
+                    "SPEED (km/h)",
+                    "SPEED LOCK (%)",
+                ];
+                let diff_badge = match mode {
+                    0 => CarSetupRanges::diff_type_label(r.diff_type_ngp(0)),
+                    1 => {
+                        if r.left_foot_brake_threshold.max <= 0.0 && r.has_ngp_options {
+                            "LOCKED"
+                        } else if r.diff_type_ngp(0) == 1 {
+                            "ACTIVE"
+                        } else {
+                            "OPEN"
+                        }
+                    }
+                    2 => CarSetupRanges::diff_type_label(r.diff_type_ngp(1)),
+                    _ => CarSetupRanges::diff_type_label(r.diff_type_ngp(2)),
+                };
+                let mut rows = Vec::with_capacity(13);
+                rows.push(MenuPanelRow {
+                    label: "DIFF MAP".to_string(),
+                    value_text: format!("< {} >", mode_names[mode]),
+                    badge: Some(diff_badge.to_string()),
+                    badge_tone: MenuTone::Heading,
+                    bar_01: None,
+                    checked: None,
+                });
+                rows.push(MenuPanelRow {
+                    label: "MAP COLUMN".to_string(),
+                    value_text: format!("< {} >", col_names[col]),
+                    badge: None,
+                    badge_tone: MenuTone::Accent,
+                    bar_01: None,
+                    checked: None,
+                });
+                let curve = s
+                    .diff_map_column(mode, col)
+                    .copied()
+                    .unwrap_or([0.0; 11]);
+                let (unit_scale, suffix, row_tone) = if col == 2 {
+                    (3.6, " km/h", MenuTone::Accent)
+                } else if col == 3 {
+                    (100.0, " %", MenuTone::Good)
                 } else {
-                    "STAGE SURFACE UNAVAILABLE — DRAFT".to_string()
-                },
-                right: String::new(),
-                tone: if surface_known {
-                    MenuTone::Muted
-                } else {
-                    MenuTone::Warning
-                },
-            },
-            MenuDetailLine {
-                left: if surface_known {
-                    "CAR R_*.LSP MIN/MAX/STEP RANGES".to_string()
-                } else {
-                    "PRESERVED; [F]/[L] DISK I/O PAUSED.".to_string()
-                },
-                right: String::new(),
-                tone: if surface_known {
-                    MenuTone::Muted
-                } else {
-                    MenuTone::Warning
-                },
-            },
-            MenuDetailLine {
-                left: if surface_known {
-                    "AND APPLIED LIVE TO NGP PHYSICS!".to_string()
-                } else {
-                    "RESTORE STAGE ASSETS TO SAVE/LOAD.".to_string()
-                },
-                right: String::new(),
-                tone: if surface_known {
-                    MenuTone::Good
-                } else {
-                    MenuTone::Muted
-                },
-            },
-        ];
+                    (100.0, " %", MenuTone::Heading)
+                };
+                for (knot, &val) in curve.iter().enumerate() {
+                    let spec = r.diff_map_cell_range(mode, col, knot, self.setup_stock_fwd_slot2);
+                    let pct = knot * 10;
+                    let knot_label = match col {
+                        0 => format!("THROTTLE {pct:3}%"),
+                        1 => format!("BRAKE    {pct:3}%"),
+                        2 => format!("SPEED KNOT {knot:02}"),
+                        _ => format!("SPD LOCK   {knot:02}"),
+                    };
+                    rows.push(Self::garage_range_row(
+                        knot_label,
+                        val,
+                        spec,
+                        unit_scale,
+                        suffix,
+                        row_tone,
+                    ));
+                }
+
+                let c_th = s.diff_map_column(mode, 0).copied().unwrap_or([0.0; 11]);
+                let c_br = s.diff_map_column(mode, 1).copied().unwrap_or([0.0; 11]);
+                let c_sp = s.diff_map_column(mode, 2).copied().unwrap_or([0.0; 11]);
+                let c_lk = s.diff_map_column(mode, 3).copied().unwrap_or([0.0; 11]);
+                right_lines.push(MenuDetailLine {
+                    left: format!("MAP: {}", mode_names[mode]),
+                    right: diff_badge.to_string(),
+                    tone: MenuTone::Accent,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "KNOT   TH%   BR%".to_string(),
+                    right: "KM/H   LK%".to_string(),
+                    tone: MenuTone::Muted,
+                });
+                for &k in &[0usize, 2, 4, 6, 8, 10] {
+                    right_lines.push(MenuDetailLine {
+                        left: format!(
+                            "P{:<3}  {:3.0}%  {:3.0}%",
+                            k * 10,
+                            c_th[k] * 100.0,
+                            c_br[k] * 100.0
+                        ),
+                        right: format!("{:3.0}  {:3.0}%", c_sp[k] * 3.6, c_lk[k] * 100.0),
+                        tone: if k == self.selected_setup_row.saturating_sub(2)
+                            && self.selected_setup_row >= 2
+                        {
+                            MenuTone::Heading
+                        } else {
+                            MenuTone::Normal
+                        },
+                    });
+                }
+                right_lines.push(MenuDetailLine {
+                    left: "ACTIVE SLOT".to_string(),
+                    right: self.setup_slot_label(),
+                    tone: MenuTone::Accent,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "SAVED .LSP SLOT".to_string(),
+                    right: slot_text.clone(),
+                    tone: slot_tone,
+                });
+                (
+                    format!("DIFF MAP // {} ({diff_badge})", mode_names[mode]),
+                    "4-COLUMN DIFF MAP TABLE (0..100%)".to_string(),
+                    rows,
+                )
+            }
+            GarageSubPage::BrakesTyresGears => {
+                let (dg_lo, dg_hi) = r.drop_gear_options;
+                let dg_locked = dg_lo >= dg_hi || dg_hi == u32::MAX;
+                let dg_label = r.drop_gear_label(s.drop_gear_id);
+                let rows = vec![
+                    Self::garage_range_row(
+                        self.tr_ui("CS_MAXF_BRK_PSI", "MAX FRONT BRAKE"),
+                        s.max_brake_pressure_front,
+                        r.front_brake_pressure,
+                        0.001,
+                        " kPa",
+                        MenuTone::Danger,
+                    ),
+                    Self::garage_range_row(
+                        self.tr_ui("CS_MAXR_BRK_PSI", "MAX REAR BRAKE"),
+                        s.max_brake_pressure_rear,
+                        r.rear_brake_pressure,
+                        0.001,
+                        " kPa",
+                        MenuTone::Danger,
+                    ),
+                    // `CTyresPage` (`RBR!0x00549420`): 4 independent tyre pressures!
+                    Self::garage_range_row(
+                        "TYRE PRESSURE LF".to_string(),
+                        s.corners[0].tyre_pressure_pa,
+                        r.corners[0].tyre_pressure,
+                        0.001,
+                        " kPa",
+                        MenuTone::Accent,
+                    ),
+                    Self::garage_range_row(
+                        "TYRE PRESSURE RF".to_string(),
+                        s.corners[1].tyre_pressure_pa,
+                        r.corners[1].tyre_pressure,
+                        0.001,
+                        " kPa",
+                        MenuTone::Accent,
+                    ),
+                    Self::garage_range_row(
+                        "TYRE PRESSURE LR".to_string(),
+                        s.corners[2].tyre_pressure_pa,
+                        r.corners[2].tyre_pressure,
+                        0.001,
+                        " kPa",
+                        MenuTone::Accent,
+                    ),
+                    Self::garage_range_row(
+                        "TYRE PRESSURE RR".to_string(),
+                        s.corners[3].tyre_pressure_pa,
+                        r.corners[3].tyre_pressure,
+                        0.001,
+                        " kPa",
+                        MenuTone::Accent,
+                    ),
+                    MenuPanelRow {
+                        label: self.tr_ui("CS_DROP_GEAR", "DROP GEAR"),
+                        value_text: if dg_locked {
+                            format!("{dg_label} (ID {} FIXED)", s.drop_gear_id)
+                        } else {
+                            format!("< {dg_label} (ID {}) >", s.drop_gear_id)
+                        },
+                        badge: dg_locked.then(|| "FIXED".to_string()),
+                        badge_tone: if dg_locked {
+                            MenuTone::Muted
+                        } else {
+                            MenuTone::Heading
+                        },
+                        bar_01: (!dg_locked).then(|| {
+                            (s.drop_gear_id.saturating_sub(dg_lo)) as f32
+                                / (dg_hi.saturating_sub(dg_lo).max(1) as f32)
+                        }),
+                        checked: None,
+                    },
+                    MenuPanelRow {
+                        label: "SETUP SLOT (001-127)".to_string(),
+                        value_text: format!("< {} >", self.setup_slot_label()),
+                        badge: Some(slot_text.clone()),
+                        badge_tone: slot_tone,
+                        bar_01: None,
+                        checked: None,
+                    },
+                ];
+
+                right_lines.push(MenuDetailLine {
+                    left: "BRAKE BIAS (UI)".to_string(),
+                    right: format!("{ui_bias_f:.1}% F / {:.1}% R", 100.0 - ui_bias_f),
+                    tone: MenuTone::Danger,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: "HYDRAULIC BIAS".to_string(),
+                    right: format!("{hyd_bias_f:.1}% F / {:.1}% R", 100.0 - hyd_bias_f),
+                    tone: MenuTone::Muted,
+                });
+                right_lines.push(MenuDetailLine {
+                    left: format!("DROP GEAR: {dg_label}"),
+                    right: format!("FD {} / DG {}", s.final_drive_id, s.drop_gear_id),
+                    tone: MenuTone::Heading,
+                });
+                if let Some(cfg) = self.setup_preview_cfg.as_ref() {
+                    for g in cfg.compute_gear_torque_curves(s.drop_gear_id).into_iter().take(6) {
+                        right_lines.push(MenuDetailLine {
+                            left: format!("GEAR {}  (R {:.2})", g.gear_num, g.total_ratio),
+                            right: format!(
+                                "{:3.0} km/h  {:4.0} Nm",
+                                g.top_speed_kmh, g.peak_wheel_torque_nm
+                            ),
+                            tone: MenuTone::Normal,
+                        });
+                    }
+                }
+                (
+                    "BRAKES, TYRES (4-CORNER), GEARS & SLOTS".to_string(),
+                    "BRAKE BIAS & GEAR TORQUE/SPEED".to_string(),
+                    rows,
+                )
+            }
+        };
 
         MenuPanelView {
             header_right: if surface_known {
                 format!(
-                    "GARAGE // R_{}.LSP BOUNDS",
+                    "GARAGE // {} // R_{}.LSP",
+                    GarageSubPage::LABELS[active_sub_tab],
                     self.setup_surface.to_ascii_uppercase()
                 )
             } else {
                 format!(
-                    "GARAGE // R_{}.LSP (SURFACE UNAVAILABLE)",
-                    self.setup_surface.to_ascii_uppercase()
+                    "GARAGE // {} // SURFACE UNAVAILABLE",
+                    GarageSubPage::LABELS[active_sub_tab]
                 )
             },
-            left_title: self.tr_ui("CARSETT", "CAR SETUP PARAMETERS (.LSP)"),
-            sub_tabs: Vec::new(),
-            active_sub_tab: 0,
+            left_title,
+            sub_tabs,
+            active_sub_tab,
+            selected_row: self
+                .selected_setup_row
+                .min(left_rows.len().saturating_sub(1)),
             left_rows,
-            selected_row: self.selected_setup_row,
-            right_title: "LIVE SETUP TELEMETRY & .LSP I/O".to_string(),
+            right_title,
             right_lines,
             right_gauge: None,
             footer_summary: if surface_known {
                 format!(
-                    "CAR: {}  |  SURFACE: {}  |  BRAKE BIAS: {bias_f:.1}% F",
+                    "CAR: {}  |  SURFACE: {}  |  SLOT: {}  |  BIAS: {ui_bias_f:.1}% F",
                     car_name.to_uppercase(),
-                    self.tr_surface(&self.setup_surface)
+                    self.tr_surface(&self.setup_surface),
+                    self.setup_slot_label(),
                 )
             } else {
                 format!(
-                    "CAR: {}  |  SURFACE: {} (UNAVAILABLE)  |  BRAKE BIAS: {bias_f:.1}% F",
+                    "CAR: {}  |  SURFACE: {} (UNAVAILABLE)  |  SLOT: {}",
                     car_name.to_uppercase(),
-                    self.tr_surface(&self.setup_surface)
+                    self.tr_surface(&self.setup_surface),
+                    self.setup_slot_label(),
                 )
             },
             footer_actions: if self.locale_code == LocaleCode::Eng {
-                "[LEFT/RIGHT] ADJUST  [-/=] SLOT  [F] SAVE .LSP  [L] LOAD .LSP  [R] DEFAULT"
+                "[Q/E] PAGE  [LEFT/RIGHT] ADJUST  [-/=] SLOT  [F] SAVE  [L] LOAD  [R] DEFAULT"
                     .to_string()
             } else {
                 format!(
-                    "[LEFT/RIGHT]   [-/=] {}   [F] {} .LSP   [L] {} .LSP   [R] {}",
+                    "[Q/E]  [LEFT/RIGHT]  [-/=] {}  [F] {}  [L] {}  [R] {}",
                     self.setup_slot_label(),
                     self.tr_ui("SAVE", "SAVE"),
                     self.tr_ui("LOAD", "LOAD"),
@@ -9641,7 +11147,7 @@ mod stage_minimap_tests {
     use winit::keyboard::KeyCode;
 
     use super::{
-        LauncherMenu, build_stage_minimap_preview_for_stage,
+        GarageSubPage, LauncherMenu, MenuCommand, build_stage_minimap_preview_for_stage,
         build_stage_minimap_preview_from_points,
     };
 
@@ -10347,6 +11853,397 @@ mod stage_minimap_tests {
         assert!(
             (menu.setup_doc.corners[0].spring_stiffness - default_front_spring).abs() < 1.0
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn garage_multi_page_subtabs_symmetry_geometry_and_independent_tyres() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_garage_multipage_sym_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut menu = LauncherMenu::new(&root, tmp_dir.clone(), None, None, "dry", true, true);
+        menu.active_tab = MenuTab::Garage;
+        // Pick Citroen Xsara WRC 2006 (rich ranges across springs, helpers, geometry, tyres).
+        if let Some(xsara_idx) = menu
+            .catalog
+            .cars
+            .iter()
+            .position(|c| c.folder_name.eq_ignore_ascii_case("xsara"))
+        {
+            menu.selected_car = xsara_idx;
+            assert!(menu.reload_setup_for_selected_car());
+        }
+        assert_eq!(menu.garage_sub_page, GarageSubPage::Springs);
+        assert!(menu.setup_symmetry, "retail CS_SYMMETRY must default ON");
+
+        // `[E]` cycles all 6 sub-pages and wraps back to Springs; `[Q]` steps backward.
+        let expected_order = [
+            GarageSubPage::Dampers,
+            GarageSubPage::Geometry,
+            GarageSubPage::DiffTorque,
+            GarageSubPage::DiffMaps,
+            GarageSubPage::BrakesTyresGears,
+            GarageSubPage::Springs,
+        ];
+        for expected in expected_order {
+            let cmd = menu.handle_key(KeyCode::KeyE, false);
+            assert!(matches!(cmd, MenuCommand::None));
+            assert_eq!(menu.garage_sub_page, expected);
+            assert_eq!(menu.selected_setup_row, 0);
+        }
+        menu.handle_key(KeyCode::KeyQ, false);
+        assert_eq!(menu.garage_sub_page, GarageSubPage::BrakesTyresGears);
+        menu.handle_key(KeyCode::KeyE, false);
+        assert_eq!(menu.garage_sub_page, GarageSubPage::Springs);
+
+        // Panel sub-tabs expose all 6 pills and `build_garage_panel` stays zero-VFS-open.
+        let panel = menu.to_overlay_state().panel.expect("garage panel");
+        assert_eq!(panel.sub_tabs.len(), 6);
+        assert_eq!(panel.active_sub_tab, 0);
+
+        // With `setup_symmetry == true`, nudging Front Spring Rate moves BOTH LF and RF identically.
+        let lf0 = menu.setup_doc.corners[0].spring_stiffness;
+        let rf0 = menu.setup_doc.corners[1].spring_stiffness;
+        menu.selected_setup_row = 0;
+        let cmd = menu.handle_key(KeyCode::ArrowRight, false);
+        assert!(matches!(cmd, MenuCommand::ApplyLiveSetup { .. }));
+        assert_ne!(menu.setup_doc.corners[0].spring_stiffness, lf0);
+        assert_eq!(
+            menu.setup_doc.corners[0].spring_stiffness,
+            menu.setup_doc.corners[1].spring_stiffness
+        );
+        assert_ne!(menu.setup_doc.corners[1].spring_stiffness, rf0);
+
+        // Helper Spring Length edit (Row 4) keeps `helper_spring_min_length == 0.4 * len`.
+        if !menu.setup_ranges.corners[0].helper_spring_length.is_locked() {
+            menu.selected_setup_row = 4;
+            let _ = menu.handle_key(KeyCode::ArrowRight, false);
+            let hl = menu.setup_doc.corners[0].helper_spring_length;
+            assert!(
+                (menu.setup_doc.corners[0].helper_spring_min_length - hl * 0.4).abs() < 1e-5,
+                "helper_spring_min_length must track 0.4 * helper_spring_length"
+            );
+        }
+
+        // Toggle `CS_SYMMETRY` OFF (Row 11 -> UI-only) and select RIGHT (Row 12 -> UI-only).
+        menu.selected_setup_row = 11;
+        assert!(matches!(
+            menu.handle_key(KeyCode::ArrowRight, false),
+            MenuCommand::None
+        ));
+        assert!(!menu.setup_symmetry);
+        menu.selected_setup_row = 12;
+        assert!(matches!(
+            menu.handle_key(KeyCode::ArrowRight, false),
+            MenuCommand::None
+        ));
+        assert!(menu.setup_edit_right);
+
+        // Asymmetric edit on Front Spring Rate changes ONLY RF, leaving LF untouched!
+        let lf_before = menu.setup_doc.corners[0].spring_stiffness;
+        let rf_before = menu.setup_doc.corners[1].spring_stiffness;
+        menu.selected_setup_row = 0;
+        let cmd = menu.handle_key(KeyCode::ArrowLeft, false);
+        assert!(matches!(cmd, MenuCommand::ApplyLiveSetup { .. }));
+        assert_eq!(menu.setup_doc.corners[0].spring_stiffness, lf_before);
+        assert_ne!(menu.setup_doc.corners[1].spring_stiffness, rf_before);
+
+        // Geometry page: 9 rows (NO Rear TopMountSlot), asymmetric RF WheelAxisIncl updates live Camber R only!
+        menu.garage_sub_page = GarageSubPage::Geometry;
+        let g_panel_before = menu.to_overlay_state().panel.expect("geom panel");
+        assert_eq!(g_panel_before.left_rows.len(), 9);
+        assert!(
+            !g_panel_before
+                .left_rows
+                .iter()
+                .any(|row| row.label.contains("REAR TOP MOUNT")),
+            "CGeometryPageRear must never expose a Rear TopMountSlot row"
+        );
+        let geom_before = menu
+            .setup_preview_cfg
+            .as_ref()
+            .expect("preview cfg")
+            .solve_static_geometry();
+        menu.selected_setup_row = 3; // Front Wheel Axis Incl (RF only because sym=OFF, right=true)
+        // `WheelAxisInclStep = 0.000175 rad` (~0.01 deg); 2× PageDown = 10 steps (~0.10 deg).
+        let cmd = menu.handle_key(KeyCode::PageDown, false);
+        assert!(matches!(cmd, MenuCommand::ApplyLiveSetup { .. }));
+        let cmd2 = menu.handle_key(KeyCode::PageDown, false);
+        assert!(matches!(cmd2, MenuCommand::ApplyLiveSetup { .. }));
+        let geom_after = menu
+            .setup_preview_cfg
+            .as_ref()
+            .expect("preview cfg")
+            .solve_static_geometry();
+        assert!(
+            (geom_after.camber_deg[0] - geom_before.camber_deg[0]).abs() < 1e-4,
+            "LF camber must stay unchanged during asymmetric RF edit"
+        );
+        assert!(
+            (geom_after.camber_deg[1] - geom_before.camber_deg[1]).abs() > 0.05,
+            "RF camber must react live to asymmetric RF WheelAxisInclination edit (before {}, after {})",
+            geom_before.camber_deg[1],
+            geom_after.camber_deg[1]
+        );
+
+        // Turn `CS_SYMMETRY` back ON, switch to `BRK/TYR/GR`: Tyre Pressures MUST stay independent!
+        menu.setup_symmetry = true;
+        menu.garage_sub_page = GarageSubPage::BrakesTyresGears;
+        let p_before = [
+            menu.setup_doc.corners[0].tyre_pressure_pa,
+            menu.setup_doc.corners[1].tyre_pressure_pa,
+            menu.setup_doc.corners[2].tyre_pressure_pa,
+            menu.setup_doc.corners[3].tyre_pressure_pa,
+        ];
+        menu.selected_setup_row = 2; // TYRE PRESSURE LF
+        let cmd = menu.handle_key(KeyCode::PageDown, false);
+        assert!(matches!(cmd, MenuCommand::ApplyLiveSetup { .. }));
+        assert_ne!(menu.setup_doc.corners[0].tyre_pressure_pa, p_before[0]);
+        assert_eq!(
+            menu.setup_doc.corners[1].tyre_pressure_pa, p_before[1],
+            "CTyresPage (RBR!0x00549420) must never link RF when editing LF even with CS_SYMMETRY=ON"
+        );
+        assert_eq!(menu.setup_doc.corners[2].tyre_pressure_pa, p_before[2]);
+        assert_eq!(menu.setup_doc.corners[3].tyre_pressure_pa, p_before[3]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn garage_ngp_4way_dampers_bumpstops_and_progressive_gating() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_garage_ngp_dampers_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut menu = LauncherMenu::new(&root, tmp_dir.clone(), None, None, "dry", true, true);
+        menu.active_tab = MenuTab::Garage;
+
+        // 1. Citroen C3 WRC 2017 (`Features_NGP = 0x31147`): 4-way DampersEnhanced + BumpStopSettings + ProgressiveBumpStops.
+        let Some(c3_idx) = menu.catalog.cars.iter().position(|c| {
+            let low = c.folder_name.to_ascii_lowercase();
+            low.contains("c3_wrc") || low.contains("c3 wrc")
+        }) else {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return;
+        };
+        menu.selected_car = c3_idx;
+        assert!(menu.reload_setup_for_selected_car());
+        assert!(menu.setup_ranges.has_dampers_enhanced());
+        assert!(menu.setup_ranges.has_bumpstop_settings());
+        assert!(menu.setup_ranges.has_progressive_bumpstops());
+
+        menu.garage_sub_page = GarageSubPage::Dampers;
+        // Row 8: Front Fast Rebound (NGP 4-way) unlocks and seeds sibling threshold.
+        menu.selected_setup_row = 8;
+        let cmd = menu.handle_key(KeyCode::ArrowRight, false);
+        assert!(matches!(cmd, MenuCommand::ApplyLiveSetup { .. }));
+        assert!(menu.setup_doc.high_speed_damping_rebound_front_ngp.is_some());
+        assert!(menu.setup_doc.high_speed_break_rebound_front_ngp.is_some());
+
+        // Row 15: Rear BumpStop Stiffness unlocks and seeds Rear Bump/Rebound siblings.
+        menu.selected_setup_row = 15;
+        let cmd = menu.handle_key(KeyCode::ArrowRight, false);
+        assert!(matches!(cmd, MenuCommand::ApplyLiveSetup { .. }));
+        assert!(menu.setup_doc.bumpstop_stiffness_rear_ngp.is_some());
+        assert!(menu.setup_doc.bumpstop_damping_bump_rear_ngp.is_some());
+        assert!(menu.setup_doc.bumpstop_damping_rebound_rear_ngp.is_some());
+
+        // Row 18: Progressive BumpStops toggles `Engine.Features_NGP & 1` without touching ALS.
+        let prog_before = (menu.setup_doc.engine_features_ngp & 1) != 0;
+        menu.selected_setup_row = 18;
+        let cmd = menu.handle_key(KeyCode::ArrowRight, false);
+        assert!(matches!(cmd, MenuCommand::ApplyLiveSetup { .. }));
+        assert_ne!((menu.setup_doc.engine_features_ngp & 1) != 0, prog_before);
+        let preview = menu.setup_preview_cfg.as_ref().expect("preview cfg");
+        assert!(
+            preview
+                .wheels
+                .iter()
+                .all(|w| w.progressive_bumpstop == !prog_before),
+            "toggling ProgressiveBumpStops must update all 4 wheels' progressive_bumpstop"
+        );
+        assert!(
+            preview.engine.als_enabled,
+            "toggling ProgressiveBumpStops must never disable turbo ALS"
+        );
+
+        // 2. Citroen Xsara WRC 2006 (`Features_NGP & 0x30000 == 0`): 4-way & Progressive LOCKED.
+        if let Some(xsara_idx) = menu
+            .catalog
+            .cars
+            .iter()
+            .position(|c| c.folder_name.eq_ignore_ascii_case("xsara"))
+        {
+            menu.selected_car = xsara_idx;
+            assert!(menu.reload_setup_for_selected_car());
+            assert!(!menu.setup_ranges.has_dampers_enhanced());
+            assert!(!menu.setup_ranges.has_progressive_bumpstops());
+            let feat_before = menu.setup_doc.engine_features_ngp;
+            menu.garage_sub_page = GarageSubPage::Dampers;
+            menu.selected_setup_row = 8;
+            assert!(matches!(
+                menu.handle_key(KeyCode::ArrowRight, false),
+                MenuCommand::None
+            ));
+            menu.selected_setup_row = 18;
+            assert!(matches!(
+                menu.handle_key(KeyCode::ArrowRight, false),
+                MenuCommand::None
+            ));
+            assert_eq!(menu.setup_doc.engine_features_ngp, feat_before);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn garage_diff_maps_active_viscous_monotonic_gears_and_slot_127() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_garage_diff_gears_127_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut menu = LauncherMenu::new(&root, tmp_dir.clone(), None, None, "dry", true, true);
+        menu.active_tab = MenuTab::Garage;
+
+        // 1. Active diff maps + monotonic Speed guard (`RBR!0x005547d0`) + Drop Gear live curve on Xsara WRC.
+        if let Some(xsara_idx) = menu
+            .catalog
+            .cars
+            .iter()
+            .position(|c| c.folder_name.eq_ignore_ascii_case("xsara"))
+        {
+            menu.selected_car = xsara_idx;
+            assert!(menu.reload_setup_for_selected_car());
+        }
+        menu.garage_sub_page = GarageSubPage::DiffMaps;
+        menu.setup_diff_map_mode = 0; // Center
+        menu.setup_diff_map_col = 0; // Throttle
+        let th0_before = menu.setup_doc.center_diff_throttle[0];
+        menu.selected_setup_row = 2; // Knot 0 (0%)
+        let cmd = menu.handle_key(KeyCode::ArrowRight, false);
+        assert!(matches!(cmd, MenuCommand::ApplyLiveSetup { .. }));
+        assert_ne!(menu.setup_doc.center_diff_throttle[0], th0_before);
+
+        // Switch to Speed column (`col = 2`) via Row 1 (UI-only) and verify strict monotonic guard!
+        menu.selected_setup_row = 1;
+        assert!(matches!(
+            menu.handle_key(KeyCode::ArrowRight, false),
+            MenuCommand::None
+        ));
+        assert!(matches!(
+            menu.handle_key(KeyCode::ArrowRight, false),
+            MenuCommand::None
+        ));
+        assert_eq!(menu.setup_diff_map_col, 2);
+        // Push knot 0 repeatedly upward: must never reach or exceed knot 1!
+        menu.selected_setup_row = 2;
+        for _ in 0..40 {
+            let _ = menu.handle_key(KeyCode::PageDown, false);
+        }
+        assert!(
+            menu.setup_doc.center_diff_speed_vel[0] < menu.setup_doc.center_diff_speed_vel[1],
+            "RBR!0x005547d0 monotonic speed guard must keep speed[0] ({}) < speed[1] ({})",
+            menu.setup_doc.center_diff_speed_vel[0],
+            menu.setup_doc.center_diff_speed_vel[1]
+        );
+
+        // Viscous diff map (`diff_type == 5`): Throttle P0 editable, Brake P0 & Throttle P10 LOCKED!
+        let mut viscous_ranges = menu.setup_ranges.clone();
+        viscous_ranges.has_ngp_options = true;
+        viscous_ranges.drive_features_ngp = 0x0000_5556; // AWD 50:50 + Viscous Center/Front/Rear
+        viscous_ranges.center_diff_lock_min = 0.0;
+        viscous_ranges.center_diff_lock_max = 0.8;
+        menu.setup_ranges = viscous_ranges;
+        menu.setup_diff_map_mode = 0;
+        menu.setup_diff_map_col = 0; // Throttle
+        menu.selected_setup_row = 2; // P0 editable
+        assert!(matches!(
+            menu.handle_key(KeyCode::ArrowRight, false),
+            MenuCommand::ApplyLiveSetup { .. }
+        ));
+        menu.selected_setup_row = 3; // P10 locked on Viscous
+        assert!(matches!(
+            menu.handle_key(KeyCode::ArrowRight, false),
+            MenuCommand::None
+        ));
+        menu.setup_diff_map_col = 1; // Brake P0 locked on Viscous (`NGP!0x10044e60`)
+        menu.selected_setup_row = 2;
+        assert!(matches!(
+            menu.handle_key(KeyCode::ArrowRight, false),
+            MenuCommand::None
+        ));
+
+        // Restore car defaults via `[R]`, test `CGearsPage` Drop Gear + 127-slot save/load wrap!
+        menu.handle_key(KeyCode::KeyR, false);
+        menu.garage_sub_page = GarageSubPage::BrakesTyresGears;
+        let (dg_lo, dg_hi) = menu.setup_ranges.drop_gear_options;
+        if dg_lo < dg_hi && dg_hi < u32::MAX {
+            let panel_before = menu.to_overlay_state().panel.expect("gears panel");
+            let g1_before = panel_before
+                .right_lines
+                .iter()
+                .find(|l| l.left.starts_with("GEAR 1"))
+                .expect("GEAR 1 curve readout")
+                .right
+                .clone();
+            menu.selected_setup_row = 6; // Drop Gear
+            let dg_before = menu.setup_doc.drop_gear_id;
+            let key = if dg_before < dg_hi {
+                KeyCode::ArrowRight
+            } else {
+                KeyCode::ArrowLeft
+            };
+            let cmd = menu.handle_key(key, false);
+            assert!(matches!(cmd, MenuCommand::ApplyLiveSetup { .. }));
+            assert_ne!(menu.setup_doc.drop_gear_id, dg_before);
+            let panel_after = menu.to_overlay_state().panel.expect("gears panel after");
+            let g1_after = panel_after
+                .right_lines
+                .iter()
+                .find(|l| l.left.starts_with("GEAR 1"))
+                .expect("GEAR 1 curve readout after")
+                .right
+                .clone();
+            assert_ne!(
+                g1_before, g1_after,
+                "changing Drop Gear must immediately update live CGearsPage speed/torque table"
+            );
+        }
+
+        // 127-slot wrap (`NGP!0x100f2790` / `0x100d96f0`): `0 -> Minus -> 127 -> Save -> Equal -> 0`.
+        menu.setup_slot = 0;
+        menu.handle_key(KeyCode::Minus, false);
+        assert_eq!(menu.setup_slot, 127);
+        assert_eq!(menu.setup_slot_label(), "SLOT 127");
+        menu.handle_key(KeyCode::KeyF, false);
+        let p127 = menu.saved_setup_path();
+        assert!(p127.is_file(), "SLOT 127 file must save cleanly");
+        assert!(
+            p127.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("_127.lsp")
+        );
+        menu.handle_key(KeyCode::Equal, false);
+        assert_eq!(menu.setup_slot, 0);
+        assert_eq!(menu.setup_slot_label(), "CURRENT");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
