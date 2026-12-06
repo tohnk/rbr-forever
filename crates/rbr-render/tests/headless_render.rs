@@ -1180,8 +1180,8 @@ fn p4p1_headlights_night_reflections_windscreen_and_particle_atlas_render_on_gpu
     let mut renderer = Renderer::new_headless(&scene).expect("init P4P1 renderer");
     assert_eq!(
         renderer.shipped_sprite_textures_loaded(),
-        14,
-        "expected all 14 authentic particles.dat + splashcolor.dds + splashalpha.tga + WS_Broken.dds + WS_Snow_add.dds sprite textures loaded"
+        20,
+        "expected all 20 authentic particles.dat (incl. g_fog/g_pop/g_fire_64/g_debris_a..c) + splashcolor.dds + splashalpha.tga + WS_Broken.dds + WS_Snow_add.dds sprite textures loaded"
     );
 
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/renders");

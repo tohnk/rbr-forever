@@ -2447,8 +2447,9 @@ impl Renderer {
         self.windscreen_renderer.wiped_count_total()
     }
 
-    /// Returns how many authentic shipped `.dds` sprite textures were decoded from
-    /// `Textures/particles.dat` and `Textures/WS_Broken.dds` (`11` when all shipped assets load).
+    /// Returns how many authentic shipped sprite textures were decoded from
+    /// `Textures/particles.dat`, `Textures/splashalpha.tga`, and windscreen textures
+    /// (`20` when all shipped assets load).
     #[must_use]
     pub const fn shipped_sprite_textures_loaded(&self) -> usize {
         self.shipped_sprite_textures_loaded
