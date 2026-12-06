@@ -615,7 +615,10 @@ impl EngineSynth {
         if let Some(fmod) = &mut self.fmod_synth {
             return fmod.next_stereo_sample(params, sr, doppler);
         }
-        if !params.engine_running || sanitize_f32(params.engine_rpm, 0.0) < 100.0 {
+        // Retail `RBR!0x004b06a0` (`CCarSound::OnEngineNoise`) + NGP `0x004b0860`/`0x004b08de`:
+        // mute engine synthesis whenever `rpm < engine_min_rpm` (vanilla `500.0`, NGP `0.75 * idle_rpm`).
+        let min_rpm = sanitize_f32(params.engine_min_rpm, 500.0).clamp(100.0, 2000.0);
+        if !params.engine_running || sanitize_f32(params.engine_rpm, 0.0) < min_rpm {
             return (0.0, 0.0);
         }
         let s = self.next_eng_or_fallback(
@@ -678,11 +681,15 @@ impl EngineSynth {
         amp_turbo: f32,
         amp_trans: f32,
     ) -> f32 {
+        // Retail `RBR!0x004b06a0` (`CCarSound::OnEngineNoise`): mute below `min_rpm` (`500.0` vanilla,
+        // `0.75 * idle_rpm` NGP `DAT_10185adc`) and clamp `.eng` synthesis RPM to `[min_rpm, 9000.0]`
+        // (`0x00731cd8`).
+        let min_rpm = sanitize_f32(params.engine_min_rpm, 500.0).clamp(100.0, 2000.0);
         let raw_rpm = sanitize_f32(params.engine_rpm, 0.0);
-        if raw_rpm < 100.0 {
+        if raw_rpm < min_rpm {
             return 0.0;
         }
-        let rpm_clamped = raw_rpm.clamp(500.0, 12_000.0);
+        let rpm_clamped = raw_rpm.clamp(min_rpm, 9_000.0);
         let load = sanitize_f32(params.throttle, 0.0).clamp(0.0, 1.0);
         let interior_view = params.interior_view;
         if (self.cabin_sr - sr).abs() > 0.5 {

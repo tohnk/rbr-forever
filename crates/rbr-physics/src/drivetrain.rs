@@ -157,9 +157,11 @@ pub enum RepairChannel {
     Radiator,
     Gearbox,
     Clutch,
+    Starter,
     Damper(usize),
     TopMount(usize),
     WheelHub(usize),
+    WheelRim(usize),
     FrontBumper,
     RearBumper,
     Bonnet,
@@ -589,6 +591,9 @@ impl VehicleDamageState {
         if low == "clutch" {
             return Some(RepairChannel::Clutch);
         }
+        if matches!(low.as_str(), "starter" | "battery") {
+            return Some(RepairChannel::Starter);
+        }
         if let Some(wi) = wheel_index_from_part_name(&low) {
             if low.contains("damper") || low.contains("shock") || low.contains("spring") {
                 return Some(RepairChannel::Damper(wi));
@@ -598,6 +603,9 @@ impl VehicleDamageState {
             }
             if low.contains("hub") || low.contains("axle") {
                 return Some(RepairChannel::WheelHub(wi));
+            }
+            if low.starts_with("wheel") || low.contains("rim") {
+                return Some(RepairChannel::WheelRim(wi));
             }
             return None;
         }
@@ -634,6 +642,56 @@ impl VehicleDamageState {
         None
     }
 
+    /// Maps an RBR `repair.ini` node using its authoritative `physics_id` table first
+    /// (`RBR!0x004f22b0` `NRepair::CCarRepairHandler::ctor`), falling back to [`Self::repair_channel_for_part`]
+    /// only for synthetic/unlisted IDs (e.g. `Cylinder00..03` or `physics_id < 0`).
+    ///
+    /// Resolving by `physics_id` fixes retail `repair.ini` name copy-paste bugs (such as
+    /// `TopMountLF` on `pid=130`) and keeps unmodeled auxiliary IDs (`11, 12, 21, 22, 31, 35..37,
+    /// 41/43/45/47, 90..92`, suspension links `102..104 + 20*w`, and wear-managed tyre/brake
+    /// nodes `106..109 + 20*w`) returning `None` so channels are never double-billed.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004f22b0, ngp_dll:0x10062fa0
+    #[must_use]
+    pub fn repair_channel_for_node(physics_id: i32, part_name: &str) -> Option<RepairChannel> {
+        match physics_id {
+            10 => Some(RepairChannel::Radiator),
+            13 => Some(RepairChannel::OilSystem),
+            20 => Some(RepairChannel::Turbo),
+            23 => Some(RepairChannel::EngineBlock),
+            28 => Some(RepairChannel::Windshield),
+            29 => Some(RepairChannel::Bodywork),
+            30 => Some(RepairChannel::Gearbox),
+            32 => Some(RepairChannel::Clutch),
+            33 | 34 => Some(RepairChannel::Starter),
+            40 => Some(RepairChannel::LeftDoor),
+            42 => Some(RepairChannel::RightDoor),
+            44 => Some(RepairChannel::Bonnet),
+            46 => Some(RepairChannel::Exhaust),
+            50 => Some(RepairChannel::FrontBumper),
+            51 => Some(RepairChannel::RearBumper),
+            52 => Some(RepairChannel::RearWing),
+            53 => Some(RepairChannel::Headlights),
+            101 | 121 | 141 | 161 => Some(RepairChannel::Damper(((physics_id - 101) / 20) as usize)),
+            105 | 115 | 125 | 145 | 165 => {
+                let norm_id = if physics_id == 115 { 125 } else { physics_id };
+                Some(RepairChannel::WheelRim(((norm_id - 105) / 20) as usize))
+            }
+            110 | 130 | 150 | 170 => {
+                Some(RepairChannel::TopMount(((physics_id - 110) / 20) as usize))
+            }
+            111 | 131 | 151 | 171 => {
+                Some(RepairChannel::WheelHub(((physics_id - 111) / 20) as usize))
+            }
+            // Known retail auxiliary / wear-managed IDs intentionally excluded from mechanical
+            // `RepairChannel` billing (`RBR!0x004f22b0`).
+            11 | 12 | 21 | 22 | 31 | 35..=37 | 41 | 43 | 45 | 47 | 90..=92 | 102..=104
+            | 106..=109 | 116 | 122..=124 | 126..=129 | 142..=144 | 146..=149 | 162..=164
+            | 166..=169 => None,
+            _ => Self::repair_channel_for_part(part_name),
+        }
+    }
+
     /// Returns the live damage severity in `[0.0, 1.0]` for a canonical [`RepairChannel`].
     #[must_use]
     pub fn channel_damage_01(&self, channel: RepairChannel) -> f32 {
@@ -654,12 +712,18 @@ impl VehicleDamageState {
             RepairChannel::Radiator => self.radiator_damage.clamp(0.0, 1.0),
             RepairChannel::Gearbox => (1.0 - self.gearbox_health).clamp(0.0, 1.0),
             RepairChannel::Clutch => (1.0 - self.clutch_health).clamp(0.0, 1.0),
+            RepairChannel::Starter => (1.0 - self.starter_health).clamp(0.0, 1.0),
             RepairChannel::Damper(wi) => self.damper_fade[wi].clamp(0.0, 1.0),
             RepairChannel::TopMount(wi) => self.top_mount_damage[wi]
                 .max(self.top_mount_damage_side[wi])
                 .clamp(0.0, 1.0),
             RepairChannel::WheelHub(wi) => self.wheel_axial_damage[wi]
                 .max(self.hub_damage[wi].abs())
+                .clamp(0.0, 1.0),
+            RepairChannel::WheelRim(wi) => self.rim_quadrant_damage[wi]
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max)
                 .clamp(0.0, 1.0),
             RepairChannel::FrontBumper => {
                 if self.panel_detached[SgcDetachablePanelKind::FrontBumper.index()] {
@@ -752,6 +816,9 @@ impl VehicleDamageState {
             RepairChannel::Clutch => {
                 self.clutch_health = 1.0;
             }
+            RepairChannel::Starter => {
+                self.starter_health = 1.0;
+            }
             RepairChannel::Damper(wi) => {
                 self.damper_fade[wi] = 0.0;
             }
@@ -762,6 +829,9 @@ impl VehicleDamageState {
             RepairChannel::WheelHub(wi) => {
                 self.wheel_axial_damage[wi] = 0.0;
                 self.hub_damage[wi] = 0.0;
+                self.rim_quadrant_damage[wi] = [0.0; 4];
+            }
+            RepairChannel::WheelRim(wi) => {
                 self.rim_quadrant_damage[wi] = [0.0; 4];
             }
             RepairChannel::FrontBumper => {
@@ -816,6 +886,14 @@ impl VehicleDamageState {
     /// Provenance: rbr_sse_non4gb:0x005b16f0, rbr_sse_non4gb:0x005b0dc0
     pub fn repair_part(&mut self, part_name: &str) {
         if let Some(ch) = Self::repair_channel_for_part(part_name) {
+            self.repair_channel(ch);
+        }
+    }
+
+    /// Repairs the subsystem corresponding to an RBR `repair.ini` node (`physics_id` first,
+    /// `RBR!0x004f22b0`).
+    pub fn repair_node(&mut self, physics_id: i32, part_name: &str) {
+        if let Some(ch) = Self::repair_channel_for_node(physics_id, part_name) {
             self.repair_channel(ch);
         }
     }

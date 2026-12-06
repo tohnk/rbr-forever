@@ -329,8 +329,20 @@ pub struct AudioVehicleParams {
     pub wheel_grounded: [bool; 4],
     /// Per-wheel road surface classes (`0=FL, 1=FR, 2=RL, 3=RR`).
     pub wheel_surfaces: [SurfaceAudioClass; 4],
-    /// Per-wheel normalized tyre slip (`0.0..=1.0`).
+    /// Per-wheel normalized tyre slip magnitude (`0.0..=4.0`; `1.0` = peak traction,
+    /// `> tarmac/loose threshold` = skidding, `>= 2.0` = full skid per `RBR!0x004d61eb`).
     pub wheel_slips: [f32; 4],
+    /// Per-wheel vertical contact patch normal load in Newtons (`RBR!0x004d61be`, `Fz_N / 5000.0`).
+    pub wheel_normal_loads_n: [f32; 4],
+    /// Per-wheel contact-patch slip velocity in m/s (`RBR!0x004d6245`, `slip_vel * 0.05 + v_mps * 0.1`).
+    pub wheel_slip_vels_mps: [f32; 4],
+    /// NGP `[NGP] tarmacSkidSoundThreshold` (`clamp(val, 10, 200) / 100.0`, static default `1.25`).
+    pub tarmac_skid_threshold: f32,
+    /// NGP `[NGP] skidSoundThreshold` for gravel/snow (`clamp(val, 10, 200) / 100.0`, static default `1.25`).
+    pub loose_skid_threshold: f32,
+    /// Minimum audible engine RPM (`RBR!0x004b06a0` vanilla `500.0`; NGP `0.75 * idle_rpm`,
+    /// `NGP!DAT_10185adc`). Engine audio mutes below this floor.
+    pub engine_min_rpm: f32,
     /// Listener-relative per-wheel stereo pan (`[-1.0, 1.0]` for `[FL, FR, RL, RR]`, `0x1400094b0`).
     pub wheel_pans: [f32; 4],
     /// Active pre-loaded replay music track index (selected on Replay mode entry, `RBR!0x004b4760`).
@@ -390,6 +402,11 @@ impl Default for AudioVehicleParams {
             wheel_grounded: [true; 4],
             wheel_surfaces: [SurfaceAudioClass::Gravel; 4],
             wheel_slips: [0.0; 4],
+            wheel_normal_loads_n: [3200.0; 4],
+            wheel_slip_vels_mps: [0.0; 4],
+            tarmac_skid_threshold: rbr_formats::ini::DEFAULT_NGP_SKID_SOUND_THRESHOLD,
+            loose_skid_threshold: rbr_formats::ini::DEFAULT_NGP_SKID_SOUND_THRESHOLD,
+            engine_min_rpm: 500.0,
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
             replay_track_idx: 0,
             starter_active: false,
@@ -1852,28 +1869,53 @@ impl MixerState {
         // ~10 ms linear dual-tap crossfade (`RBR!0x004accc5..0x004acce2`) eliminating tap-snap clicks.
         let refl_xfade_step = 1.0 / (0.010 * sr).max(16.0);
 
-        // Per-wheel target rolling/skid/rumble gains (0=FL, 1=FR, 2=RL, 3=RR).
+        // Per-wheel target rolling/skid/rumble gains (0=FL, 1=FR, 2=RL, 3=RR) using exact
+        // `CTireSnd::Update` (`RBR!0x004d5fd0`, `0x004d61be..0x004d6399`, `NGP!0x100f1510`).
         let mut wheel_roll_targets = [[0.0f32; 3]; 4];
         let mut wheel_skid_targets = [[0.0f32; 3]; 4];
         let mut wheel_rumble_targets = [0.0f32; 4];
         let mut wheel_speed_mps = [0.0f32; 4];
         for wi in 0..4 {
-            let (spd, grounded, surf, slip) = if p.has_per_wheel_state {
+            let (spd, grounded, surf, slip, normal_load_n, slip_vel_mps) = if p.has_per_wheel_state
+            {
                 (
                     p.wheel_speeds_kmh[wi] / 3.6,
                     if p.wheel_grounded[wi] { 1.0 } else { 0.0 },
                     p.wheel_surfaces[wi],
                     p.wheel_slips[wi],
+                    p.wheel_normal_loads_n[wi],
+                    p.wheel_slip_vels_mps[wi],
                 )
             } else {
-                (p.speed_mps, p.grounded_ratio, p.surface_class, p.tyre_slip)
+                (
+                    p.speed_mps,
+                    p.grounded_ratio,
+                    p.surface_class,
+                    p.tyre_slip * 2.0,
+                    3200.0,
+                    p.tyre_slip * p.speed_mps,
+                )
             };
             wheel_speed_mps[wi] = spd;
             let s_idx = surf.idx();
-            let roll_mag = (spd / 22.0).clamp(0.0, 1.0) * grounded * 0.085 * tire_atten;
-            let skid_mag = slip * grounded * 0.105 * tire_atten;
-            wheel_roll_targets[wi][s_idx] = roll_mag;
-            wheel_skid_targets[wi][s_idx] = skid_mag;
+            let v_mps = spd.max(p.speed_mps);
+            let is_tarmac = matches!(surf, SurfaceAudioClass::Tarmac);
+            let (skidding, retail_gain) = compute_retail_tyre_sound_gain(
+                normal_load_n,
+                slip,
+                v_mps,
+                slip_vel_mps,
+                is_tarmac,
+                p.tarmac_skid_threshold,
+                p.loose_skid_threshold,
+            );
+            if skidding {
+                wheel_roll_targets[wi][s_idx] = 0.0;
+                wheel_skid_targets[wi][s_idx] = retail_gain * grounded * 0.105 * tire_atten;
+            } else {
+                wheel_roll_targets[wi][s_idx] = retail_gain * grounded * 0.085 * tire_atten;
+                wheel_skid_targets[wi][s_idx] = 0.0;
+            }
             // Retail `RBR!0x004d6760..0x004d684b`: `CAR::RUMBLE` is strictly interior-only and
             // silenced on tarmac (`bInsideCar != 0 && surf != Tarmac`).
             let rough_scale = if !p.interior_view {
@@ -2539,6 +2581,59 @@ fn soft_limit(x: f32) -> f32 {
     x.tanh().clamp(-1.0, 1.0)
 }
 
+/// Exact retail/NGP `CTireSnd::Update` 3-factor tyre rolling/skid voice selector and normalized
+/// gain (`RBR!0x004d6197..0x004d6399`, `NGP.dll!0x100f1510..0x100f15ee`).
+///
+/// Returns `(is_skidding, gain_01)`:
+/// - `is_skidding = slip_norm > threshold` (`[ebx+0x2c4]`)
+/// - `load_t = min(1, Fz_N / 5000)`
+/// - `slip_t = 1.0` if `slip_norm >= 2.0`, else `(slip_norm - threshold) * 1.3333334` if
+///   `slip_norm >= threshold`, else `0.5` on tarmac / `0.0` on loose surfaces
+/// - `spd_t = min(1, v_mps / 40)`
+/// - `atten = min(1, slip_vel_mps * 0.05 + v_mps * 0.1)`
+/// - `gain_01 = min(4000, (spd_t + slip_t + load_t) * 2000 * atten) / 4000`
+///
+/// Provenance: rbr_sse_non4gb:0x004d5fd0, ngp_dll:0x100f1510
+#[must_use]
+pub fn compute_retail_tyre_sound_gain(
+    normal_load_n: f32,
+    slip_norm: f32,
+    speed_mps: f32,
+    slip_vel_mps: f32,
+    is_tarmac: bool,
+    tarmac_threshold: f32,
+    loose_threshold: f32,
+) -> (bool, f32) {
+    let fz = sanitize_f32(normal_load_n, 0.0).max(0.0);
+    let slip = sanitize_f32(slip_norm, 0.0).max(0.0);
+    let v = sanitize_f32(speed_mps, 0.0).max(0.0);
+    let sv = sanitize_f32(slip_vel_mps, 0.0).max(0.0);
+    let thresh = sanitize_f32(
+        if is_tarmac {
+            tarmac_threshold
+        } else {
+            loose_threshold
+        },
+        rbr_formats::ini::DEFAULT_NGP_SKID_SOUND_THRESHOLD,
+    )
+    .clamp(0.10, 2.0);
+    let is_skidding = slip > thresh;
+    let load_t = (fz / 5000.0).min(1.0);
+    let slip_t = if slip >= 2.0 {
+        1.0
+    } else if slip >= thresh {
+        ((slip - thresh) * 1.333_333_4).clamp(0.0, 1.0)
+    } else if is_tarmac {
+        0.5
+    } else {
+        0.0
+    };
+    let spd_t = (v / 40.0).min(1.0);
+    let atten = (sv * 0.05 + v * 0.1).min(1.0);
+    let gain = (((spd_t + slip_t + load_t) * 2000.0 * atten).min(4000.0) / 4000.0).clamp(0.0, 1.0);
+    (is_skidding, gain)
+}
+
 #[inline]
 fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
     p.engine_rpm = sanitize_f32(p.engine_rpm, 1100.0).clamp(0.0, 20_000.0);
@@ -2567,10 +2662,25 @@ fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
     p.service_ambience_level = sanitize_f32(p.service_ambience_level, 0.0).clamp(0.0, 1.0);
     p.master_volume = sanitize_f32(p.master_volume, 0.85).clamp(0.0, 1.5);
     p.source_pan = sanitize_f32(p.source_pan, 0.0).clamp(-1.0, 1.0);
+    p.tarmac_skid_threshold = sanitize_f32(
+        p.tarmac_skid_threshold,
+        rbr_formats::ini::DEFAULT_NGP_SKID_SOUND_THRESHOLD,
+    )
+    .clamp(0.10, 2.0);
+    p.loose_skid_threshold = sanitize_f32(
+        p.loose_skid_threshold,
+        rbr_formats::ini::DEFAULT_NGP_SKID_SOUND_THRESHOLD,
+    )
+    .clamp(0.10, 2.0);
+    p.engine_min_rpm = sanitize_f32(p.engine_min_rpm, 500.0).clamp(100.0, 2000.0);
     const DEFAULT_WHEEL_PAN: [f32; 4] = [-0.55, 0.55, -0.55, 0.55];
     for (wi, &def_pan) in DEFAULT_WHEEL_PAN.iter().enumerate() {
         p.wheel_speeds_kmh[wi] = sanitize_f32(p.wheel_speeds_kmh[wi], 0.0).clamp(0.0, 350.0);
-        p.wheel_slips[wi] = sanitize_f32(p.wheel_slips[wi], 0.0).clamp(0.0, 1.0);
+        p.wheel_slips[wi] = sanitize_f32(p.wheel_slips[wi], 0.0).clamp(0.0, 4.0);
+        p.wheel_normal_loads_n[wi] =
+            sanitize_f32(p.wheel_normal_loads_n[wi], 3200.0).clamp(0.0, 30_000.0);
+        p.wheel_slip_vels_mps[wi] =
+            sanitize_f32(p.wheel_slip_vels_mps[wi], 0.0).clamp(0.0, 150.0);
         p.wheel_pans[wi] = sanitize_f32(p.wheel_pans[wi], def_pan).clamp(-1.0, 1.0);
     }
     p

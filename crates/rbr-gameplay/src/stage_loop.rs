@@ -1647,7 +1647,7 @@ impl StageSession {
                     jump_started_this_tick = true;
                 }
             } else if rem > 0.0 {
-                // Retail `CSoundFX` (`0x00578c30`): fire countdown numbers `3`, `2`, `1` once `rem <= 3.0`.
+                // Retail `CHUD::Render` (`0x00578c30`): fire countdown numbers `3`, `2`, `1` once `rem <= 3.0`.
                 if rem <= 3.0 {
                     let count_digit = rem.ceil().clamp(1.0, 3.0) as u8;
                     if self.last_beep_sent != Some(count_digit) {

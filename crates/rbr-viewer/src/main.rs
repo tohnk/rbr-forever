@@ -585,6 +585,7 @@ struct DeferredStageAudioSpec {
     stage_music_slot: u32,
     music_seed: u32,
     initial_gear_idx: i32,
+    engine_idle_rpm: f32,
     pause_initially: bool,
     rain_lvl: f32,
     wind_lvl: f32,
@@ -609,6 +610,7 @@ impl DeferredStageAudioSpec {
         if self.pause_initially {
             eng.set_vehicle_paused(true);
         }
+        eng.set_engine_idle_rpm(self.engine_idle_rpm);
         eng.reset_stage_audio_with_gear(self.initial_gear_idx);
         eng.set_environment_audio(self.rain_lvl, self.wind_lvl, self.crowd_lvl);
         if self.log_init {
@@ -1539,13 +1541,16 @@ fn build_driving_rig_prepared(
     let start_pos_phys = render_to_phys(start_pos_render);
     let start_fwd_phys = render_to_phys(start_fwd_render);
 
-    let sim = VehicleSim::new(
+    let mut sim = VehicleSim::new(
         car_cfg,
         tyre_compound,
         &stage_collision,
         start_pos_phys,
         start_fwd_phys,
     );
+    sim.set_head_gasket_durability(rbr_formats::ini::load_ngp_head_gasket_durability(
+        &cli.game_root,
+    ));
     if is_cancelled() {
         return Err(AsyncLoadError::Cancelled);
     }
@@ -1601,6 +1606,7 @@ fn build_driving_rig_prepared(
             stage_music_slot,
             music_seed: stage_music_slot.wrapping_mul(29).wrapping_add(13),
             initial_gear_idx: sim.state.gear_idx as i32,
+            engine_idle_rpm: sim.config.engine.idle_rpm,
             pause_initially: cli.drive_test_secs.is_none(),
             rain_lvl: 0.0,
             wind_lvl: 0.25,
@@ -2528,6 +2534,7 @@ fn build_replay_scene_from_recording_prepared(
             stage_music_slot: replay_stage_slot,
             music_seed: replay_music_seed,
             initial_gear_idx: i32::from(init_gear),
+            engine_idle_rpm: 0.0,
             pause_initially: true,
             rain_lvl,
             wind_lvl,
@@ -4156,9 +4163,9 @@ fn compute_chase_camera_from_pose(
     }
 }
 
-/// Probes stage collision geometry along `anchor_render -> eye_render` (`RBR!0x00488840`, `RR-7`)
-/// and returns a safe pull-in fraction in `0.22..=1.0` keeping the chase eye `>= 0.35 m` clear of
-/// banks, walls, and roadside trees.
+/// Probes stage collision geometry along `anchor_render -> eye_render` (`RBR!0x00488840`,
+/// `NGP!0x00488850 -> DAT_10185000 = 0.5m`, `RR-7`) and returns a safe pull-in fraction in
+/// `0.22..=1.0` keeping the chase eye `>= 0.60 m` (`near + 0.1 m`) clear of banks, walls, and trees.
 fn probe_chase_collision_fraction(
     stage: &StageCollision,
     anchor_render: Vec3,
@@ -4170,7 +4177,7 @@ fn probe_chase_collision_fraction(
     }
     let hit = stage.raycast_segment(render_to_phys(anchor_render), render_to_phys(eye_render))?;
     let hit_dist = (hit.t * seg_len).clamp(0.0, seg_len);
-    Some(((hit_dist - 0.35) / seg_len).clamp(0.22, 1.0))
+    Some(((hit_dist - 0.60) / seg_len).clamp(0.22, 1.0))
 }
 
 /// Retail-faithful chase/onboard camera evaluator incorporating 64-frame heading lag, downhill
@@ -4217,20 +4224,23 @@ fn compute_chase_camera_with_stage(
         (6.4, 2.15, 4.8, 0.85, 68.0)
     };
 
-    // Start-orbit mode (`RBR!0x00488840` mode 10) sweeps smoothly from front-3/4 to rear during countdown.
+    // Start-orbit mode (`RBR!0x004877bb` + `0x004888ee` mode 10): begins at `PI` (`180°` directly
+    // in front of the car), sweeps at `1.2 rad/s` (`2.62 s` front-to-rear), and arrives smoothly
+    // at `0.0 rad` behind the car before GO with no-snap handoff (`0x004877f3`).
     let (desired_eye, desired_target) = if let Some(rem_s) = countdown_remaining_s
         && rem_s.is_finite()
         && rem_s > 0.05
     {
         chase_state.reset();
-        let frac = (rem_s / 5.0).clamp(0.0, 1.0);
-        let orbit_rad = frac * 1.15;
+        let elapsed_s = (5.0 - rem_s).clamp(0.0, 5.0);
+        let orbit_rad = (std::f32::consts::PI - 1.2 * elapsed_s).max(0.0);
+        let orbit_frac = (orbit_rad / std::f32::consts::PI).clamp(0.0, 1.0);
         let orbit_dir = Mat4::from_rotation_y(orbit_rad)
             .transform_vector3(-fwd_flat)
             .normalize_or(-fwd_flat);
         (
-            cog + orbit_dir * back_dist + Vec3::Y * (up_h + 0.25 * frac),
-            cog + fwd_flat * (tgt_fwd * (1.0 - frac)) + Vec3::Y * tgt_h,
+            cog + orbit_dir * back_dist + Vec3::Y * (up_h + 0.25 * orbit_frac),
+            cog + fwd_flat * (tgt_fwd * (1.0 - orbit_frac)) + Vec3::Y * tgt_h,
         )
     } else {
         let lagged_fwd = chase_state.push_and_sample_lagged_fwd(cog, fwd_flat);
@@ -4275,7 +4285,8 @@ fn compute_chase_camera_with_stage(
         chase_state.collision_frac = (chase_state.collision_frac + 1.8 * dt).min(1.0);
     }
     let final_eye = anchor.lerp(*prev_eye, chase_state.collision_frac);
-    Camera::look_at(final_eye, *prev_target, fov_x)
+    // Exact `NGP!0x00488850 -> DAT_10185000 = 0.5f` chase camera near plane.
+    Camera::look_at(final_eye, *prev_target, fov_x).with_near_plane(0.5)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -28468,6 +28479,66 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             "RR-7: downhill pitch must raise chase camera eye (normal={:.2}, downhill={:.2})",
             normal_cam.eye.y,
             dh_cam.eye.y
+        );
+
+        // G-4: Retail Mode-10 Start-Orbit begins directly in front (`PI`) at `rem_s = 5.0`,
+        // sweeps at `1.2 rad/s` (`2.62 s` front-to-rear), finishes behind car by `rem_s = 2.0`,
+        // and uses NGP's `0.5 m` near plane (`NGP!0x00488850 -> DAT_10185000`).
+        assert!(
+            (normal_cam.effective_near_plane() - 0.5).abs() < 1e-5,
+            "G-4: chase camera near plane must be NGP 0.5 m, got {}",
+            normal_cam.effective_near_plane()
+        );
+        sim.state.orientation_phys = glam::Quat::IDENTITY;
+        let cog = sim.state.render_cog_pos();
+        let fwd = sim.state.render_forward();
+        let mut pe = Vec3::NAN;
+        let mut pt = Vec3::NAN;
+        let mut cs = super::ChaseCameraState::default();
+        let start_orbit_0 = super::compute_chase_camera_with_stage(
+            &sim,
+            &flat_stage,
+            &mut cs,
+            Some(5.0),
+            None,
+            0.0,
+            16.0 / 9.0,
+            super::DriveCameraMode::Chase,
+            &mut pe,
+            &mut pt,
+            0.0,
+        );
+        let dir_start = (start_orbit_0.eye - cog).normalize();
+        assert!(
+            dir_start.dot(fwd) > 0.85,
+            "G-4: Mode-10 start-orbit at t=0 (rem=5s) must start directly in front of car (dot={:.3})",
+            dir_start.dot(fwd)
+        );
+        pe = Vec3::NAN;
+        let start_orbit_done = super::compute_chase_camera_with_stage(
+            &sim,
+            &flat_stage,
+            &mut cs,
+            Some(2.0), // elapsed = 3.0 s > PI / 1.2 = 2.62 s -> settled behind car!
+            None,
+            0.0,
+            16.0 / 9.0,
+            super::DriveCameraMode::Chase,
+            &mut pe,
+            &mut pt,
+            0.0,
+        );
+        let dir_done = (start_orbit_done.eye - cog).normalize();
+        assert!(
+            dir_done.dot(fwd) < -0.85,
+            "G-4: Mode-10 start-orbit after 3.0s (>2.62s) must settle directly behind car (dot={:.3})",
+            dir_done.dot(fwd)
+        );
+        // Verify NGP 0.60 m chase collision clearance on the z=-3.0 wall.
+        assert!(
+            pulled_eye.z >= -2.45,
+            "G-4: chase collision margin must keep eye >= 0.60 m clear of z=-3 wall, got z={:.3}",
+            pulled_eye.z
         );
 
         // 4. RR-7: `DriveCameraMode::Backseat` renders interior `i_*` shell while keeping driver visible.

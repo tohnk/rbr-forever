@@ -244,15 +244,82 @@ impl ServiceParkSession {
         mechanic_count: usize,
     ) -> Self {
         let mechanic_count = mechanic_count.clamp(1, rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len());
+        let clean_wear = wear.sanitized();
         let mut items = Vec::new();
         let mut covered_channels = Vec::new();
+        let mut covered_tyre_corners = [false; 4];
+        let mut covered_brake_corners = [false; 4];
+        let mut tree_has_tyres = false;
+        let mut tree_has_brakes = false;
         if let Some(t) = tree {
-            // Walk hierarchical `repair.ini` tree pre-order (`RBR!0x005b0a50` + `0x005b0dc0`):
-            // ordering a damaged parent bills its full unmount+mount subtree and covers its
-            // descendant repair channels (preventing double-charging children inside an ordered
-            // subtree while keeping independent siblings like `TopMount_LR` and `damper_LB` isolated).
+            // Walk hierarchical `repair.ini` tree pre-order (`RBR!0x005b0a50` + `0x005b0dc0` +
+            // `0x004f22b0` + `NGP!0x10062fa0`):
+            // - Resolve per-corner tyre (`106/126/146/166`) and brake-pad (`109/129/149/169`) wear
+            //   using real `repair.ini` durations (`75 s` NGP wheel/tyre, `480 s` brake pad).
+            // - Resolve mechanical channels by authoritative `physics_id` first (fixing copy-paste
+            //   typos like `TopMountLF` on `pid=130`), billing the parent subtree once and covering
+            //   descendant mechanical and per-corner brake channels.
             for part in t.all_parts() {
-                let Some(ch) = VehicleDamageState::repair_channel_for_part(&part.name) else {
+                if let Some(wi) = Self::tyre_corner_from_node(part.physics_id, &part.name) {
+                    tree_has_tyres = true;
+                    if covered_tyre_corners[wi] {
+                        continue;
+                    }
+                    let d = clean_wear.tyre_sector_wear[wi]
+                        .iter()
+                        .copied()
+                        .fold(0.0f32, f32::max);
+                    if d.is_finite() && d > 0.01 {
+                        let d = d.clamp(0.0, 1.0);
+                        let raw_time = part.scaled_repair_time_s(d, skill_tier, mechanic_count);
+                        let time_s = if raw_time.is_finite() && raw_time >= 0.0 {
+                            raw_time
+                        } else {
+                            0.0
+                        };
+                        covered_tyre_corners[wi] = true;
+                        items.push(ServiceRepairItem {
+                            part_name: part.name.clone(),
+                            physics_id: part.physics_id,
+                            importance: part.importance,
+                            damage_01: d,
+                            repair_time_s: time_s,
+                            selected: true,
+                            covered_descendants: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+                if let Some(wi) = Self::brake_pad_corner_from_node(part.physics_id, &part.name) {
+                    tree_has_brakes = true;
+                    if covered_brake_corners[wi] {
+                        continue;
+                    }
+                    let d = clean_wear.brake_wear[wi];
+                    if d.is_finite() && d > 0.01 {
+                        let d = d.clamp(0.0, 1.0);
+                        let raw_time = part.scaled_repair_time_s(d, skill_tier, mechanic_count);
+                        let time_s = if raw_time.is_finite() && raw_time >= 0.0 {
+                            raw_time
+                        } else {
+                            0.0
+                        };
+                        covered_brake_corners[wi] = true;
+                        items.push(ServiceRepairItem {
+                            part_name: part.name.clone(),
+                            physics_id: part.physics_id,
+                            importance: part.importance,
+                            damage_01: d,
+                            repair_time_s: time_s,
+                            selected: true,
+                            covered_descendants: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+                let Some(ch) =
+                    VehicleDamageState::repair_channel_for_node(part.physics_id, &part.name)
+                else {
                     continue;
                 };
                 if covered_channels.contains(&ch) {
@@ -273,11 +340,18 @@ impl ServiceParkSession {
                         part.children.iter().collect();
                     while let Some(child) = stack.pop() {
                         covered_descendants.push(child.name.clone());
-                        if let Some(child_ch) =
-                            VehicleDamageState::repair_channel_for_part(&child.name)
-                            && !covered_channels.contains(&child_ch)
+                        if let Some(child_ch) = VehicleDamageState::repair_channel_for_node(
+                            child.physics_id,
+                            &child.name,
+                        ) && !covered_channels.contains(&child_ch)
                         {
                             covered_channels.push(child_ch);
+                        }
+                        if let Some(bwi) =
+                            Self::brake_corner_from_node(child.physics_id, &child.name)
+                        {
+                            covered_brake_corners[bwi] = true;
+                            tree_has_brakes = true;
                         }
                         stack.extend(child.children.iter());
                     }
@@ -303,6 +377,7 @@ impl ServiceParkSession {
             ("OilSump", 13, 9, 180.0),
             ("Gearbox", 30, 8, 280.0),
             ("Clutch", 32, 7, 240.0),
+            ("Starter", 33, 8, 220.0),
             ("DamperLF", 101, 7, 130.0),
             ("DamperRF", 121, 7, 130.0),
             ("DamperLB", 141, 7, 130.0),
@@ -315,6 +390,10 @@ impl ServiceParkSession {
             ("HubRF", 131, 6, 140.0),
             ("HubLB", 151, 6, 140.0),
             ("HubRB", 171, 6, 140.0),
+            ("wheel_LF", 105, 7, 75.0),
+            ("wheel_RF", 125, 7, 75.0),
+            ("wheel_LB", 145, 7, 75.0),
+            ("wheel_RB", 165, 7, 75.0),
             ("FrontBumper", 50, 2, 110.0),
             ("RearBumper", 51, 2, 110.0),
             ("Bonnet", 44, 3, 120.0),
@@ -327,7 +406,7 @@ impl ServiceParkSession {
             ("Bodywork", 29, 3, 210.0),
         ];
         for (name, pid, imp, base_s) in fallback_parts {
-            let Some(ch) = VehicleDamageState::repair_channel_for_part(name) else {
+            let Some(ch) = VehicleDamageState::repair_channel_for_node(pid, name) else {
                 continue;
             };
             if covered_channels.contains(&ch) {
@@ -354,7 +433,6 @@ impl ServiceParkSession {
                 });
             }
         }
-        let clean_wear = wear.sanitized();
         let skill_mul = rbr_formats::season::REPAIR_SKILL_MULTIPLIERS
             [skill_tier.min(rbr_formats::season::REPAIR_SKILL_MULTIPLIERS.len() - 1)];
         let crew_idx = mechanic_count
@@ -362,7 +440,7 @@ impl ServiceParkSession {
             .min(rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
         let crew_mul = rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
         let tyre_wear = clean_wear.max_tyre_wear_01();
-        if tyre_wear > 0.01 {
+        if !tree_has_tyres && tyre_wear > 0.01 {
             items.push(ServiceRepairItem {
                 part_name: "Tyres".to_string(),
                 physics_id: 900,
@@ -374,7 +452,7 @@ impl ServiceParkSession {
             });
         }
         let brake_wear = clean_wear.max_brake_wear_01();
-        if brake_wear > 0.01 {
+        if !tree_has_brakes && brake_wear > 0.01 {
             items.push(ServiceRepairItem {
                 part_name: "Brakes".to_string(),
                 physics_id: 901,
@@ -476,6 +554,15 @@ impl ServiceParkSession {
             if !item.selected {
                 continue;
             }
+            if let Some(wi) = Self::tyre_corner_from_node(item.physics_id, &item.part_name) {
+                // Retail `RBR!0x00501010`: per-corner tyre swap resets only corner `wi`'s 8 sectors.
+                tyre_sector_wear[wi] = [0.0; 8];
+                continue;
+            }
+            if let Some(wi) = Self::brake_corner_from_node(item.physics_id, &item.part_name) {
+                brake_wear[wi] = 0.0;
+                continue;
+            }
             let lower = item.part_name.to_ascii_lowercase();
             if lower == "tyres" || lower == "tires" || lower.contains("tyre") || lower.contains("tire") {
                 *tyre_sector_wear = [[0.0; 8]; 4];
@@ -485,18 +572,90 @@ impl ServiceParkSession {
                 *brake_wear = [0.0; 4];
                 continue;
             }
-            damage.repair_part(&item.part_name);
-            Self::maybe_reset_corner_brake_wear(&item.part_name, brake_wear);
+            damage.repair_node(item.physics_id, &item.part_name);
+            Self::maybe_reset_corner_brake_wear(item.physics_id, &item.part_name, brake_wear);
             for desc in &item.covered_descendants {
                 damage.repair_part(desc);
-                Self::maybe_reset_corner_brake_wear(desc, brake_wear);
+                Self::maybe_reset_corner_brake_wear(-1, desc, brake_wear);
             }
         }
         self.overtime_penalty_s()
     }
 
-    fn maybe_reset_corner_brake_wear(part_name: &str, brake_wear: &mut [f32; 4]) {
-        match VehicleDamageState::repair_channel_for_part(part_name) {
+    fn tyre_corner_from_node(physics_id: i32, part_name: &str) -> Option<usize> {
+        match physics_id {
+            106 => Some(0),
+            116 | 126 => Some(1),
+            146 => Some(2),
+            166 => Some(3),
+            _ => {
+                let low = part_name.trim().to_ascii_lowercase();
+                if low.starts_with("tyre") || low.starts_with("tire") {
+                    Self::corner_suffix_index(&low)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn brake_pad_corner_from_node(physics_id: i32, part_name: &str) -> Option<usize> {
+        match physics_id {
+            109 => Some(0),
+            129 => Some(1),
+            149 => Some(2),
+            169 => Some(3),
+            _ => {
+                let low = part_name.trim().to_ascii_lowercase();
+                if low.contains("brakepad") {
+                    Self::corner_suffix_index(&low)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn brake_corner_from_node(physics_id: i32, part_name: &str) -> Option<usize> {
+        match physics_id {
+            107..=109 => Some(0),
+            127..=129 => Some(1),
+            147..=149 => Some(2),
+            167..=169 => Some(3),
+            _ => {
+                let low = part_name.trim().to_ascii_lowercase();
+                if low.contains("brakepad")
+                    || low.contains("brakedisc")
+                    || low.contains("brakecaliper")
+                {
+                    Self::corner_suffix_index(&low)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn corner_suffix_index(low: &str) -> Option<usize> {
+        if low.ends_with("lf") || low.ends_with("_fl") {
+            Some(0)
+        } else if low.ends_with("rf") || low.ends_with("_fr") {
+            Some(1)
+        } else if low.ends_with("lb") || low.ends_with("_rl") || low.ends_with("_lr") {
+            Some(2)
+        } else if low.ends_with("rb") || low.ends_with("_rr") {
+            Some(3)
+        } else {
+            None
+        }
+    }
+
+    fn maybe_reset_corner_brake_wear(physics_id: i32, part_name: &str, brake_wear: &mut [f32; 4]) {
+        if let Some(wi) = Self::brake_corner_from_node(physics_id, part_name) {
+            brake_wear[wi] = 0.0;
+            return;
+        }
+        match VehicleDamageState::repair_channel_for_node(physics_id, part_name) {
             Some(rbr_physics::RepairChannel::WheelHub(i)) if i < 4 => brake_wear[i] = 0.0,
             _ => {}
         }
@@ -2351,5 +2510,83 @@ mod tests {
             "106Cup AI car must map via [0,1,3,4,5,6,7] skipping slot 2: {}",
             ai_106.car_name
         );
+    }
+
+    #[test]
+    fn service_park_repairs_starter_rims_topmount_rf_by_pid_and_per_corner_tyre_brake_wear() {
+        // Synthetic repair.ini reproducing shipped retail quirks:
+        // - `battery` (`34`) and `starter` (`33`) for `RepairChannel::Starter` (billed once)
+        // - `wheel_RF` (`115 -> 125`) and `tyre_RF` (`116 -> 126`) with `0.0/0.0` durations (`-> 75 s`)
+        // - `TopMountLF` typo name on `pid=130` (RF!) resolved authoritatively by `physics_id`
+        // - `brakepadLF` (`109`) & `brakepadRF` (`129`) per-corner brake pad items
+        let ini = concat!(
+            "9\n",
+            "{\n34\n9\nbattery\n60.0\n0.0\n0.0\n60.0\n0.0\n0.0\n}\n",
+            "{\n33\n9\nstarter\n200.0\n0.0\n0.0\n100.0\n0.0\n0.0\n}\n",
+            "{\n105\n10\nwheel_LF\n0.0\n0.0\n0.0\n0.0\n0.0\n0.0\n}\n",
+            "{\n115\n10\nwheel_RF\n0.0\n0.0\n0.0\n0.0\n0.0\n0.0\n}\n",
+            "{\n106\n5\ntyre_LF\n0.0\n0.0\n0.0\n0.0\n0.0\n0.0\n}\n",
+            "{\n116\n10\ntyre_RF\n0.0\n0.0\n0.0\n0.0\n0.0\n0.0\n}\n",
+            "{\n130\n5\nTopMountLF\n0.0\n0.0\n0.0\n100.0\n0.0\n0.0\n}\n",
+            "{\n109\n8\nbrakepadLF\n130.0\n0.0\n0.0\n350.0\n0.0\n0.0\n}\n",
+            "{\n129\n8\nbrakepadRF\n130.0\n0.0\n0.0\n350.0\n0.0\n0.0\n}\n",
+        );
+        let tree = rbr_formats::season::RepairPartTree::parse_bytes(ini.as_bytes()).unwrap();
+
+        let mut dmg = VehicleDamageState {
+            starter_health: 0.35,
+            ..VehicleDamageState::default()
+        };
+        dmg.rim_quadrant_damage[1][2] = 0.60; // RF bent rim
+        dmg.top_mount_damage[1] = 0.55; // RF top mount (despite typo name `TopMountLF` on pid 130!)
+
+        let mut wear = StageWearState::default();
+        wear.tyre_sector_wear[0] = [0.40; 8]; // LF worn
+        wear.tyre_sector_wear[1] = [0.65; 8]; // RF worn
+        wear.brake_wear[0] = 0.50; // LF brake worn
+        wear.brake_wear[1] = 0.70; // RF brake worn
+
+        let mut sp = ServiceParkSession::from_damage_and_wear(
+            "Frontier".into(),
+            0,
+            Some(&tree),
+            &dmg,
+            &wear,
+            30,
+            2, // 1.50x
+            1, // 0.525x
+        );
+        // Must surface battery (deduped against starter), wheel_RF (125), TopMount (130),
+        // tyre_LF (106), tyre_RF (126), brakepadLF (109), brakepadRF (129) — 7 distinct items!
+        assert_eq!(sp.items.len(), 7, "expected 7 jobs, got {:?}", sp.items);
+        let tyre_rf = sp.items.iter().find(|i| i.physics_id == 126).expect("tyre_RF pid 126");
+        let expected_tyre_s = 75.0 * 1.50 * 0.525;
+        assert!(
+            (tyre_rf.repair_time_s - expected_tyre_s).abs() < 1e-3,
+            "NGP tyre_RF time must be 75*1.50*0.525={expected_tyre_s}, got {}",
+            tyre_rf.repair_time_s
+        );
+        let pad_rf = sp.items.iter().find(|i| i.physics_id == 129).expect("brakepadRF pid 129");
+        let expected_pad_s = 480.0 * 1.50 * 0.525;
+        assert!((pad_rf.repair_time_s - expected_pad_s).abs() < 1e-3);
+
+        // Deselect LF tyre & LF brake pad; apply repairs and confirm ONLY RF tyre & RF brake clear,
+        // while starter, RF rim, and RF top-mount are fully repaired!
+        for item in &mut sp.items {
+            if item.physics_id == 106 || item.physics_id == 109 {
+                item.selected = false;
+            }
+        }
+        let mut t_wear = wear.tyre_sector_wear;
+        let mut b_wear = wear.brake_wear;
+        let _ = sp.apply_repairs_with_wear(&mut dmg, &mut t_wear, &mut b_wear);
+
+        assert_eq!(dmg.starter_health, 1.0, "starter must repair via battery/starter pid 34/33");
+        assert_eq!(dmg.rim_quadrant_damage[1], [0.0; 4], "wheel_RF pid 125 must clear RF rim");
+        assert_eq!(dmg.top_mount_damage[1], 0.0, "pid 130 must repair RF top-mount despite name typo");
+        assert_eq!(t_wear[1], [0.0; 8], "selected tyre_RF (126) must clear RF tyre sectors");
+        assert_eq!(t_wear[0], [0.40; 8], "unselected tyre_LF (106) must preserve LF tyre sectors");
+        assert_eq!(b_wear[1], 0.0, "selected brakepadRF (129) must clear RF brake wear");
+        assert!((b_wear[0] - 0.50).abs() < 1e-6, "unselected brakepadLF (109) must preserve LF brake wear");
     }
 }

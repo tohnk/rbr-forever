@@ -452,14 +452,16 @@ impl CarCameraDef {
         fov_x.to_degrees().clamp(45.0, 110.0)
     }
 
-    /// Returns the effective near clip plane clamped to retail's `>= 0.1` floor
-    /// (`HedgeHog3D.dll!0x10066dc0..0x10066e20`, `[0x101b42ec] = 0.1f`).
+    /// Returns the effective near clip plane:
+    /// - `NGP.dll!0x100089db`: substitutes `0.5 m` when `.ini` `Near <= 0.01` (or non-finite).
+    /// - `HedgeHog3D.dll!0x10066dc0..0x10066e20` (`[0x101b42ec] = 0.1f`): clamps positive
+    ///   authored values `> 0.01` to `[0.1, 2.0]`.
     #[must_use]
     pub fn effective_near(&self) -> f32 {
-        if self.near.is_finite() {
-            self.near.clamp(0.1, 2.0)
+        if !self.near.is_finite() || self.near <= 0.01 {
+            0.5
         } else {
-            0.1
+            self.near.clamp(0.1, 2.0)
         }
     }
 }
@@ -2479,6 +2481,50 @@ pub fn parse_ngp_head_gasket_durability(doc: &IniDoc) -> f32 {
     }
 }
 
+/// Static retail/NGP tyre skid sound threshold when `[NGP]` keys are omitted from
+/// `RichardBurnsRally.ini` (`RBR!0x007344d8`, `NGP.dll!0x100f1510..0x100f15ee`).
+pub const DEFAULT_NGP_SKID_SOUND_THRESHOLD: f32 = 1.25;
+
+/// Parses `[NGP] tarmacSkidSoundThreshold` and `[NGP] skidSoundThreshold` from
+/// `RichardBurnsRally.ini` (`NGP.dll!0x100f1510..0x100f15ee` patching `RBR!0x004d619b` &
+/// `0x004d62a6`).
+///
+/// Each integer percentage is clamped to `[10, 200]` and divided by `100.0` (so `100` -> `1.0`).
+/// Missing or unparseable keys retain retail's static `1.25` threshold (`0x007344d8`).
+///
+/// Provenance: ngp_dll:0x100f1510, rbr_sse_non4gb:0x004d5fd0
+#[must_use]
+pub fn parse_ngp_skid_sound_thresholds(doc: &IniDoc) -> (f32, f32) {
+    let parse_one = |key: &str| -> f32 {
+        let Some(raw) = doc.get_unquoted("NGP", key) else {
+            return DEFAULT_NGP_SKID_SOUND_THRESHOLD;
+        };
+        match raw.trim().parse::<f32>() {
+            Ok(v) if v.is_finite() => (v.clamp(10.0, 200.0)) / 100.0,
+            _ => DEFAULT_NGP_SKID_SOUND_THRESHOLD,
+        }
+    };
+    (
+        parse_one("tarmacSkidSoundThreshold"),
+        parse_one("skidSoundThreshold"),
+    )
+}
+
+/// Loads `(tarmac_threshold, loose_threshold)` from `<game_root>/RichardBurnsRally.ini`
+/// (`NGP.dll!0x100f1510..0x100f15ee`), defaulting to `(1.25, 1.25)` when absent.
+#[must_use]
+pub fn load_ngp_skid_sound_thresholds(game_root: &Path) -> (f32, f32) {
+    let path = game_root.join("RichardBurnsRally.ini");
+    let Ok(bytes) = fs::read(&path) else {
+        return (
+            DEFAULT_NGP_SKID_SOUND_THRESHOLD,
+            DEFAULT_NGP_SKID_SOUND_THRESHOLD,
+        );
+    };
+    let doc = IniDoc::parse_bytes(&bytes);
+    parse_ngp_skid_sound_thresholds(&doc)
+}
+
 /// Loads `[NGP] headGasketDurability` from `<game_root>/RichardBurnsRally.ini` (`>= 1.0`).
 #[must_use]
 pub fn load_ngp_head_gasket_durability(game_root: &Path) -> f32 {
@@ -4111,5 +4157,36 @@ EnableEQOnCars=true
         assert!((parse_ngp_head_gasket_durability(&d10) - 10.0).abs() < 1e-6);
         let d_bad = IniDoc::parse_bytes(b"[NGP]\nheadGasketDurability = 0\n");
         assert!((parse_ngp_head_gasket_durability(&d_bad) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ngp_skid_sound_thresholds_and_near_plane_substitution() {
+        // Omitted keys use retail static 1.25 (`RBR!0x007344d8`).
+        let empty = IniDoc::parse_bytes(b"[NGP]\n");
+        assert_eq!(parse_ngp_skid_sound_thresholds(&empty), (1.25, 1.25));
+
+        // Explicit percentages clamp to [10, 200] / 100.0 (`NGP!0x100f1510`).
+        let custom = IniDoc::parse_bytes(
+            b"[NGP]\ntarmacSkidSoundThreshold = 100\nskidSoundThreshold = 5\n",
+        );
+        assert_eq!(parse_ngp_skid_sound_thresholds(&custom), (1.0, 0.10));
+
+        let high = IniDoc::parse_bytes(
+            b"[NGP]\ntarmacSkidSoundThreshold = 350\nskidSoundThreshold = 150\n",
+        );
+        assert_eq!(parse_ngp_skid_sound_thresholds(&high), (2.0, 1.50));
+
+        // `CarCameraDef::effective_near`: `<= 0.01` -> `0.5` (`NGP!0x100089db`), `0.0831` -> `0.1`.
+        let cam_zero = CarCameraDef {
+            fov_rad: 1.2,
+            near: 0.0,
+            pos: [0.0; 3],
+            target: [0.0, 0.0, -3.0],
+            up: [0.0, 1.0, 0.0],
+            show_exterior: true,
+        };
+        assert!((cam_zero.effective_near() - 0.5).abs() < 1e-6);
+        let cam_small = CarCameraDef { near: 0.0831, ..cam_zero };
+        assert!((cam_small.effective_near() - 0.1).abs() < 1e-6);
     }
 }

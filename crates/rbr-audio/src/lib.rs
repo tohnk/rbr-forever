@@ -50,6 +50,7 @@ pub use mixer::{
     AmbientAudioClips, AudioVehicleParams, DistanceBus, MAX_AMBIENT_POINT_VOICES,
     MAX_CODRIVER_PREVIEW_QUEUE, MAX_CODRIVER_QUEUE, MAX_ONE_SHOTS, MAX_RETIRED_CLIPS, MixerState,
     MusicMode, SpeechPriority, SurfaceAudioClass, UiSfxKind, VoiceBus,
+    compute_retail_tyre_sound_gain,
 };
 
 /// Maps an RSF `Plugins/PaceNote/` voice pack path (e.g. `"french/male/christophe"`) to the
@@ -199,6 +200,11 @@ struct AtomicVehicleParams {
     wheel_grounded: [AtomicBool; 4],
     wheel_surfaces: [AtomicU8; 4],
     wheel_slips: [AtomicU32; 4],
+    wheel_normal_loads_n: [AtomicU32; 4],
+    wheel_slip_vels_mps: [AtomicU32; 4],
+    tarmac_skid_threshold: AtomicU32,
+    loose_skid_threshold: AtomicU32,
+    engine_min_rpm: AtomicU32,
     wheel_pans: [AtomicU32; 4],
     replay_track_idx: AtomicU16,
     starter_active: AtomicBool,
@@ -251,6 +257,15 @@ impl AtomicVehicleParams {
             wheel_grounded: init.wheel_grounded.map(AtomicBool::new),
             wheel_surfaces: init.wheel_surfaces.map(|s| AtomicU8::new(s as u8)),
             wheel_slips: init.wheel_slips.map(|v| AtomicU32::new(v.to_bits())),
+            wheel_normal_loads_n: init
+                .wheel_normal_loads_n
+                .map(|v| AtomicU32::new(v.to_bits())),
+            wheel_slip_vels_mps: init
+                .wheel_slip_vels_mps
+                .map(|v| AtomicU32::new(v.to_bits())),
+            tarmac_skid_threshold: AtomicU32::new(init.tarmac_skid_threshold.to_bits()),
+            loose_skid_threshold: AtomicU32::new(init.loose_skid_threshold.to_bits()),
+            engine_min_rpm: AtomicU32::new(init.engine_min_rpm.to_bits()),
             wheel_pans: init.wheel_pans.map(|v| AtomicU32::new(v.to_bits())),
             replay_track_idx: AtomicU16::new(init.replay_track_idx),
             starter_active: AtomicBool::new(init.starter_active),
@@ -379,11 +394,39 @@ impl AtomicVehicleParams {
                 sanitize_f32(p.wheel_slips[wi], 0.0).to_bits(),
                 Ordering::Relaxed,
             );
+            self.wheel_normal_loads_n[wi].store(
+                sanitize_f32(p.wheel_normal_loads_n[wi], 3200.0).to_bits(),
+                Ordering::Relaxed,
+            );
+            self.wheel_slip_vels_mps[wi].store(
+                sanitize_f32(p.wheel_slip_vels_mps[wi], 0.0).to_bits(),
+                Ordering::Relaxed,
+            );
             self.wheel_pans[wi].store(
                 sanitize_f32(p.wheel_pans[wi], def_pan).to_bits(),
                 Ordering::Relaxed,
             );
         }
+        self.tarmac_skid_threshold.store(
+            sanitize_f32(
+                p.tarmac_skid_threshold,
+                rbr_formats::ini::DEFAULT_NGP_SKID_SOUND_THRESHOLD,
+            )
+            .to_bits(),
+            Ordering::Relaxed,
+        );
+        self.loose_skid_threshold.store(
+            sanitize_f32(
+                p.loose_skid_threshold,
+                rbr_formats::ini::DEFAULT_NGP_SKID_SOUND_THRESHOLD,
+            )
+            .to_bits(),
+            Ordering::Relaxed,
+        );
+        self.engine_min_rpm.store(
+            sanitize_f32(p.engine_min_rpm, 500.0).to_bits(),
+            Ordering::Relaxed,
+        );
         self.replay_track_idx
             .store(p.replay_track_idx, Ordering::Relaxed);
         self.starter_active
@@ -493,6 +536,19 @@ impl AtomicVehicleParams {
                 wheel_slips: std::array::from_fn(|i| {
                     f32::from_bits(self.wheel_slips[i].load(Ordering::Relaxed))
                 }),
+                wheel_normal_loads_n: std::array::from_fn(|i| {
+                    f32::from_bits(self.wheel_normal_loads_n[i].load(Ordering::Relaxed))
+                }),
+                wheel_slip_vels_mps: std::array::from_fn(|i| {
+                    f32::from_bits(self.wheel_slip_vels_mps[i].load(Ordering::Relaxed))
+                }),
+                tarmac_skid_threshold: f32::from_bits(
+                    self.tarmac_skid_threshold.load(Ordering::Relaxed),
+                ),
+                loose_skid_threshold: f32::from_bits(
+                    self.loose_skid_threshold.load(Ordering::Relaxed),
+                ),
+                engine_min_rpm: f32::from_bits(self.engine_min_rpm.load(Ordering::Relaxed)),
                 wheel_pans: std::array::from_fn(|i| {
                     f32::from_bits(self.wheel_pans[i].load(Ordering::Relaxed))
                 }),
@@ -1076,6 +1132,9 @@ pub struct AudioEngine {
     service_ambience_level: f32,
     gear_grind_volume: f32,
     crunch_pulse_frames: u8,
+    tarmac_skid_threshold: f32,
+    loose_skid_threshold: f32,
+    engine_min_rpm: f32,
     speech_locale: &'static str,
     music_mode: MusicMode,
     vehicle_paused: bool,
@@ -1173,7 +1232,14 @@ impl AudioEngine {
             mixer = mixer.with_ingame_sound_defs(defs);
         }
 
-        let shared_params = Arc::new(AtomicVehicleParams::new(AudioVehicleParams::default()));
+        let (tarmac_skid_threshold, loose_skid_threshold) =
+            rbr_formats::ini::load_ngp_skid_sound_thresholds(game_root);
+        let init_params = AudioVehicleParams {
+            tarmac_skid_threshold,
+            loose_skid_threshold,
+            ..AudioVehicleParams::default()
+        };
+        let shared_params = Arc::new(AtomicVehicleParams::new(init_params));
         let mailbox = Arc::new(AudioMailbox::new());
 
         let (stream, headless_mixer, sample_rate, device_active) = if headless {
@@ -1235,6 +1301,9 @@ impl AudioEngine {
             service_ambience_level: 0.0,
             gear_grind_volume: 0.85,
             crunch_pulse_frames: 0,
+            tarmac_skid_threshold,
+            loose_skid_threshold,
+            engine_min_rpm: 500.0,
             speech_locale,
             music_mode: MusicMode::Off,
             vehicle_paused: false,
@@ -1247,6 +1316,26 @@ impl AudioEngine {
     #[must_use]
     pub fn audio_ini(&self) -> &AudioIniConfig {
         &self.audio_ini
+    }
+
+    /// Configures NGP's per-car engine stall/idle audio mute floor (`NGP!0x1004b371` writing
+    /// `DAT_10185adc = 0.75 * idle_rpm`, patched into `RBR!0x004b0860` & `0x004b08de`).
+    pub fn set_engine_idle_rpm(&mut self, idle_rpm: f32) {
+        if idle_rpm.is_finite() && idle_rpm > 0.0 {
+            self.engine_min_rpm = (idle_rpm * 0.75).clamp(150.0, 2000.0);
+        }
+    }
+
+    /// Returns the active engine audio mute floor in RPM (`500.0` vanilla, `0.75 * idle_rpm` NGP).
+    #[must_use]
+    pub const fn engine_min_rpm(&self) -> f32 {
+        self.engine_min_rpm
+    }
+
+    /// Returns the loaded `[NGP]` `(tarmacSkidSoundThreshold, skidSoundThreshold)` thresholds.
+    #[must_use]
+    pub const fn skid_sound_thresholds(&self) -> (f32, f32) {
+        (self.tarmac_skid_threshold, self.loose_skid_threshold)
     }
 
     #[must_use]
@@ -1826,28 +1915,36 @@ impl AudioEngine {
         let mut wheel_speeds_kmh = [0.0f32; 4];
         let mut wheel_grounded = [false; 4];
         let mut wheel_slips = [0.0f32; 4];
+        let mut wheel_normal_loads_n = [0.0f32; 4];
+        let mut wheel_slip_vels_mps = [0.0f32; 4];
         let mut wheel_surfaces = [SurfaceAudioClass::Gravel; 4];
 
         for (i, w) in vehicle.wheels.iter().enumerate() {
             let r_eff = sanitize_f32(w.effective_radius_m, 0.315).clamp(0.15, 0.65);
             let omega = sanitize_f32(w.angular_velocity, 0.0).abs();
             // Authentic per-wheel linear tread speed (`0.0` when locked!).
-            wheel_speeds_kmh[i] = (omega * r_eff * 3.6).clamp(0.0, 350.0);
+            let tread_mps = (omega * r_eff).clamp(0.0, 100.0);
+            wheel_speeds_kmh[i] = (tread_mps * 3.6).clamp(0.0, 350.0);
             wheel_grounded[i] = w.grounded;
             wheel_surfaces[i] = SurfaceAudioClass::from_surface_type(wheel_surface_types[i]);
             if w.grounded {
                 grounded += 1;
-                let s = (sanitize_f32(w.slip_ratio, 0.0).abs() * 1.4
-                    + sanitize_f32(w.slip_angle, 0.0).abs() * 2.2)
-                    .clamp(0.0, 1.5);
-                slip_sum += s;
-                wheel_slips[i] =
-                    ((s - 0.14).clamp(0.0, 1.0) * (speed_mps / 4.5).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let sr = sanitize_f32(w.slip_ratio, 0.0).abs();
+                let sa = sanitize_f32(w.slip_angle, 0.0).abs();
+                // Dimensionless retail `CTireSnd::Update` slip magnitude (`1.0` = peak traction,
+                // `> tarmac/loose threshold` = skidding, `>= 2.0` = full skid per `RBR!0x004d61eb`).
+                let slip_norm = (sr / 0.12).hypot(sa / 0.14).clamp(0.0, 4.0);
+                wheel_slips[i] = slip_norm;
+                wheel_normal_loads_n[i] = sanitize_f32(w.normal_load, 0.0).clamp(0.0, 30_000.0);
+                let v_long_slip = (tread_mps - speed_mps).abs();
+                let v_lat_slip = speed_mps * sa.min(std::f32::consts::FRAC_PI_2).sin();
+                wheel_slip_vels_mps[i] = v_long_slip.hypot(v_lat_slip).clamp(0.0, 150.0);
+                slip_sum += (slip_norm * 0.5).clamp(0.0, 1.0);
             }
         }
         let grounded_ratio = grounded as f32 / 4.0;
         let avg_slip = if grounded > 0 {
-            ((slip_sum / grounded as f32) - 0.14).clamp(0.0, 1.0)
+            (slip_sum / grounded as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -1968,10 +2065,17 @@ impl AudioEngine {
                 wheel_grounded,
                 wheel_surfaces,
                 wheel_slips,
+                wheel_normal_loads_n,
+                wheel_slip_vels_mps,
+                tarmac_skid_threshold: self.tarmac_skid_threshold,
+                loose_skid_threshold: self.loose_skid_threshold,
+                engine_min_rpm: self.engine_min_rpm,
                 wheel_pans,
                 replay_track_idx: self.active_replay_track_idx,
                 starter_active: vehicle.starter_active,
-                engine_running: !vehicle.stalled && !vehicle.hydrolocked,
+                engine_running: !vehicle.stalled
+                    && !vehicle.hydrolocked
+                    && sanitize_f32(vehicle.engine_rpm, 0.0) >= self.engine_min_rpm,
                 source_pan: sanitize_f32(source_pan, 0.0).clamp(-1.0, 1.0),
                 door_detached_l: vehicle
                     .damage
@@ -2009,6 +2113,32 @@ impl AudioEngine {
             .find_map(|(&g, &s)| g.then_some(s))
             .unwrap_or(frame.wheel_surfaces[0]);
 
+        let mut wheel_slips = [0.0f32; 4];
+        let mut wheel_normal_loads_n = [0.0f32; 4];
+        let mut wheel_slip_vels_mps = [0.0f32; 4];
+        let mut replay_slip_sum = 0.0f32;
+        for i in 0..4 {
+            if frame.wheel_grounded[i] {
+                let tread_mps = wheel_speeds_kmh[i] / 3.6;
+                let dv = (tread_mps - speed_mps).abs();
+                wheel_slip_vels_mps[i] = dv.clamp(0.0, 150.0);
+                let denom = speed_mps.max(tread_mps);
+                let slip_ratio = if denom > 1.5 {
+                    (dv / denom).clamp(0.0, 1.5)
+                } else {
+                    0.0
+                };
+                wheel_slips[i] = (slip_ratio / 0.12).clamp(0.0, 4.0);
+                wheel_normal_loads_n[i] = 3200.0;
+                replay_slip_sum += (wheel_slips[i] * 0.5).clamp(0.0, 1.0);
+            }
+        }
+        let replay_tyre_slip = if grounded_cnt > 0 {
+            (replay_slip_sum / grounded_cnt as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
         let cur_gen = self.mailbox.current_generation();
         self.shared_params.store_with_gen(
             AudioVehicleParams {
@@ -2025,7 +2155,7 @@ impl AudioEngine {
                 gear_idx: frame.gear_idx,
                 camera_distance_m: sanitize_f32(frame.camera_distance_m, 4.5).clamp(0.0, 1500.0),
                 camera_cone_deg: sanitize_f32(frame.camera_cone_deg, 0.0).clamp(0.0, 180.0),
-                tyre_slip: 0.0,
+                tyre_slip: replay_tyre_slip,
                 grounded_ratio,
                 scrape_intensity: 0.0,
                 gear_grind_intensity: 0.0,
@@ -2055,11 +2185,16 @@ impl AudioEngine {
                 wheel_speeds_kmh,
                 wheel_grounded: frame.wheel_grounded,
                 wheel_surfaces: frame.wheel_surfaces,
-                wheel_slips: [0.0; 4],
+                wheel_slips,
+                wheel_normal_loads_n,
+                wheel_slip_vels_mps,
+                tarmac_skid_threshold: self.tarmac_skid_threshold,
+                loose_skid_threshold: self.loose_skid_threshold,
+                engine_min_rpm: self.engine_min_rpm,
                 wheel_pans: frame.wheel_pans,
                 replay_track_idx: self.active_replay_track_idx,
                 starter_active: false,
-                engine_running: rpm > 200.0,
+                engine_running: rpm >= self.engine_min_rpm,
                 source_pan: sanitize_f32(frame.source_pan, 0.0).clamp(-1.0, 1.0),
                 door_detached_l: false,
                 door_detached_r: false,
@@ -3968,5 +4103,80 @@ mod tests {
             assert!(ae.trigger_birdstrike(3), "Realistic damage must fire birdhit.wav");
             assert_eq!(ae.pending_command_count(), before + 2);
         }
+    }
+
+    #[test]
+    fn retail_tyre_sound_gain_engine_min_rpm_mute_and_replay_skid_slips() {
+        // 1. Exact `CTireSnd::Update` (`RBR!0x004d61be..0x004d6399`): load sensitivity, tarmac
+        //    0.5 sub-threshold floor vs loose 0.0 floor, and custom NGP skid threshold gating.
+        let (skid_unloaded, g_unloaded) =
+            compute_retail_tyre_sound_gain(0.0, 0.5, 20.0, 0.0, false, 1.25, 1.25);
+        let (skid_loaded, g_loaded) =
+            compute_retail_tyre_sound_gain(5000.0, 0.5, 20.0, 0.0, false, 1.25, 1.25);
+        assert!(!skid_unloaded && !skid_loaded);
+        assert!(
+            g_loaded > g_unloaded * 2.5,
+            "5000 N wheel load ({g_loaded:.3}) must be much louder than 0 N unloaded ({g_unloaded:.3})"
+        );
+        let (_, g_tarmac_sub) =
+            compute_retail_tyre_sound_gain(0.0, 0.5, 20.0, 0.0, true, 1.25, 1.25);
+        assert!(
+            (g_tarmac_sub - g_unloaded - 0.25).abs() < 1e-4,
+            "tarmac sub-threshold 0.5 floor must add +0.25 normalized gain (got {g_tarmac_sub:.4} vs {g_unloaded:.4})"
+        );
+        let (skid_default_thresh, _) =
+            compute_retail_tyre_sound_gain(3200.0, 1.10, 20.0, 5.0, true, 1.25, 1.25);
+        let (skid_ngp_100, g_ngp_skid) =
+            compute_retail_tyre_sound_gain(3200.0, 1.10, 20.0, 5.0, true, 1.00, 1.25);
+        assert!(!skid_default_thresh && skid_ngp_100 && g_ngp_skid > 0.3);
+
+        // 2. Engine idle/stall mute floor (`RBR!0x004b06a0` + `NGP!DAT_10185adc = 0.75 * idle_rpm`)
+        //    and `.eng` `9000.0 RPM` upper clamp.
+        let mut synth = EngineSynth::load_for_car(Path::new("/nonexistent_rbr"), "synthetic");
+        let p_bog = AudioVehicleParams {
+            engine_rpm: 420.0,
+            engine_min_rpm: 600.0, // e.g. 800 RPM idle * 0.75
+            engine_running: true,
+            ..AudioVehicleParams::default()
+        };
+        let mut bog_peak = 0.0f32;
+        for _ in 0..256 {
+            bog_peak = bog_peak.max(synth.next_sample_full(&p_bog, 48_000.0).abs());
+        }
+        assert_eq!(bog_peak, 0.0, "engine audio must mute below 0.75*idle_rpm floor");
+
+        let p_above = AudioVehicleParams { engine_rpm: 750.0, ..p_bog };
+        let mut above_peak = 0.0f32;
+        for _ in 0..256 {
+            above_peak = above_peak.max(synth.next_sample_full(&p_above, 48_000.0).abs());
+        }
+        assert!(above_peak > 0.05, "engine audio must sound above 0.75*idle_rpm floor");
+
+        // 3. Replay audio computes real per-wheel slip & slip velocity on locked wheels (instead of 0).
+        let mut ae = AudioEngine::new(Path::new("/nonexistent_rbr"), "synthetic", true);
+        ae.set_engine_idle_rpm(1000.0);
+        assert!((ae.engine_min_rpm() - 750.0).abs() < 1e-4);
+        ae.update_replay_frame(&ReplayAudioFrame {
+            engine_rpm: 600.0, // below 750 RPM mute floor!
+            throttle: 0.0,
+            brake: 1.0,
+            speed_mps: 25.0,
+            gear_idx: 3,
+            wheel_speeds_kmh: [0.0, 0.0, 90.0, 90.0], // fronts locked, rears rolling
+            wheel_grounded: [true; 4],
+            wheel_surfaces: [SurfaceAudioClass::Tarmac; 4],
+            interior_view: false,
+            paused: false,
+            camera_distance_m: 4.5,
+            camera_cone_deg: 10.0,
+            doppler_ratio: 1.0,
+            source_pan: 0.0,
+            wheel_pans: [-0.55, 0.55, -0.55, 0.55],
+            has_turbo: false,
+        });
+        let (loaded, _) = ae.shared_params.load_with_gen();
+        assert!(!loaded.engine_running, "replay engine must mute below engine_min_rpm");
+        assert!(loaded.wheel_slips[0] > 2.0 && loaded.wheel_slip_vels_mps[0] > 20.0);
+        assert!(loaded.wheel_slips[2] < 0.1 && loaded.wheel_slip_vels_mps[2] < 0.5);
     }
 }
