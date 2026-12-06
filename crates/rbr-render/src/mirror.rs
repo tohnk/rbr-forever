@@ -60,38 +60,6 @@ fn vs_mirror(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-fn uchimura_1d(x_in: f32) -> f32 {
-    let x = max(x_in, 0.0);
-    let p = 1.0;
-    let a = 1.0;
-    let m = 0.22;
-    let l = 0.4;
-    let c = 1.18;
-    let l0 = ((p - m) * l) / a;
-    let s0 = m + l0;
-    let s1 = m + a * l0;
-    let c2 = (a * p) / (p - s1);
-    let cp = -c2 / p;
-    let w0 = 1.0 - smoothstep(0.0, m, x);
-    let w2 = step(m + l0, x);
-    let w1 = 1.0 - w0 - w2;
-    let toe = select(0.0, m * pow(max(x / m, 1e-6), c), x > 0.0);
-    let lin = m + a * (x - m);
-    let shd = p - (p - s1) * exp(cp * (x - s0));
-    return clamp(toe * w0 + lin * w1 + shd * w2, 0.0, 1.0);
-}
-
-fn tonemap_gt_filmic(hdr: vec3<f32>) -> vec3<f32> {
-    let c = max(hdr, vec3<f32>(0.0));
-    var mapped = vec3<f32>(uchimura_1d(c.r), uchimura_1d(c.g), uchimura_1d(c.b));
-    let peak = max(c.r, max(c.g, c.b));
-    if (peak > 1.0) {
-        let desat = (peak - 1.0) / (peak + 4.5);
-        mapped = mix(mapped, vec3<f32>(uchimura_1d(peak)), desat);
-    }
-    return mapped;
-}
-
 fn linear_to_srgb_1d(c: f32) -> f32 {
     let x = clamp(c, 0.0, 1.0);
     return select(1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
@@ -122,18 +90,10 @@ fn fs_mirror(in: VsOut) -> @location(0) vec4<f32> {
     // Authentic horizontal mirror flip (`1.0 - inner_u`) so objects on the left stay on the left!
     let sample_uv = vec2<f32>(1.0 - inner_u, inner_v);
     let col = textureSampleLevel(t_mirror, s_mirror, sample_uv, 0.0);
-    let mapped = tonemap_gt_filmic(col.rgb * u_rect.params.x);
-    // Subtle anti-glare mirror glass cool tint + top sunstrip vignette
+    // Subtle anti-glare mirror glass cool tint + top sunstrip vignette (direct LDR sample)
     let vignette = 1.0 - 0.14 * pow(abs(inner_u * 2.0 - 1.0), 2.5);
     let top_tint = mix(0.86, 1.0, smoothstep(0.0, 0.22, inner_v));
-    var tinted = mapped * vec3<f32>(0.94, 0.98, 1.0) * vignette * top_tint;
-    if (encode_srgb) {
-        tinted = vec3<f32>(
-            linear_to_srgb_1d(tinted.r),
-            linear_to_srgb_1d(tinted.g),
-            linear_to_srgb_1d(tinted.b),
-        );
-    }
+    let tinted = col.rgb * vec3<f32>(0.94, 0.98, 1.0) * vignette * top_tint;
     return vec4<f32>(tinted, 1.0);
 }
 "#;
@@ -199,7 +159,7 @@ impl RearviewMirrorRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: crate::postprocess::HDR_FORMAT,
+            format: color_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });

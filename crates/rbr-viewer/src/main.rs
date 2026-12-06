@@ -83,7 +83,7 @@ use rbr_render::asset_cache::{FileStamp, canonicalize_key};
 use rbr_render::renderer::request_device;
 use rbr_render::{
     AssetCache, Atmosphere, Camera, CameraPreset, CarLightDamageState, CarLoadOptions,
-    DEFAULT_MAX_CACHE_BYTES, DepthOfFieldParams, DetachedPanelPose, DriverAnimInput,
+    DEFAULT_MAX_CACHE_BYTES, DetachedPanelPose, DriverAnimInput,
     DynamicPropRenderItem, EffectSurfaceKind, FenceCarCollider, HudBannerDisplay, HudBannerKind,
     HudCustomization,
     HudDashMode, HudLampState, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
@@ -97,7 +97,7 @@ use rbr_render::{
     StageLoadOptions, StageWear, StartClockDisplayState, TELEMETRY_GRAPH_CAPACITY,
     TelemetryGraphOverlay,
     TelemetryGraphSample, TurntableCarKey, TurntablePose, TyreKind, VehicleLightState,
-    WheelEffectInput, WindscreenOverlayInput, adapter_supports_hdr_msaa_4x, global_asset_cache,
+    WheelEffectInput, WindscreenOverlayInput, adapter_supports_msaa_4x, global_asset_cache,
     load_car_into_scene_with_cache, load_stage_with_cache, menu_hit_test,
     pacenote_editor_hit_test, pause_menu_hit_test, replay_theater_hit_test,
     replay_theater_scrub_fraction, save_png, setup_hit_test,
@@ -191,7 +191,6 @@ struct CliArgs {
     width: u32,
     height: u32,
     msaa_samples: u32,
-    bloom_enabled: bool,
     force_birdstrike: bool,
     no_rbrhud_gauges: bool,
     screenshot: Option<PathBuf>,
@@ -237,7 +236,6 @@ impl CliArgs {
             width: 1280,
             height: 720,
             msaa_samples: 4,
-            bloom_enabled: true,
             force_birdstrike: false,
             no_rbrhud_gauges: false,
             screenshot: None,
@@ -322,7 +320,6 @@ where
     let mut width = 1280u32;
     let mut height = 720u32;
     let mut msaa_samples = 4u32;
-    let mut bloom_enabled = true;
     let mut force_birdstrike = false;
     let mut no_rbrhud_gauges = false;
     let mut screenshot = None;
@@ -470,7 +467,6 @@ where
                     _ => return Err(format!("invalid --msaa '{v}' (expected 1 or 4)")),
                 };
             }
-            "--no-bloom" => bloom_enabled = false,
             "--force-birdstrike" => force_birdstrike = true,
             "--no-rbrhud-gauges" => no_rbrhud_gauges = true,
             "--screenshot" | "--out" => {
@@ -531,7 +527,6 @@ where
         width: width.clamp(64, 7680),
         height: height.clamp(64, 4320),
         msaa_samples,
-        bloom_enabled,
         force_birdstrike,
         no_rbrhud_gauges,
         screenshot,
@@ -566,7 +561,7 @@ fn usage() -> String {
      [--record-replay out/saves/run.rbrrpl (or run.rpl with --drive-test)] [--replay <run.rbrrpl|ghost.gho|demo1.rpl>] \
      [--verify-determinism] [--ghost <pb.rbrrpl|ghost.gho>] [--saves <dir>] \
      [--no-audio] [--no-hud] [--no-countdown] [--telemetry-udp 127.0.0.1:6776] [--list-inputs] \
-     [--width 1280] [--height 720] [--msaa 4|1] [--no-bloom] [--screenshot out/renders/shot.png] \
+     [--width 1280] [--height 720] [--msaa 4|1] [--screenshot out/renders/shot.png] \
      (Omit [game_root] to launch directly into saved folder or GUI Game-Folder Setup)"
         .to_string()
 }
@@ -3010,15 +3005,7 @@ fn build_replay_theater_overlay_localized(
             DirectorTargetMode::TrackCar => "TRK",
             DirectorTargetMode::Free => "FREE",
         };
-        let dof_pct = (rig.director_dof_strength * 100.0).round() as i32;
-        if dof_pct > 0 {
-            Some(format!(
-                "DIR {} KF | {mode_tag} | DOF {dof_pct}%",
-                rig.director_track.len()
-            ))
-        } else {
-            Some(format!("DIR {} KF | {mode_tag}", rig.director_track.len()))
-        }
+        Some(format!("DIR {} KF | {mode_tag}", rig.director_track.len()))
     } else {
         None
     };
@@ -4734,7 +4721,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &empty_scene,
                     RendererConfig {
                         msaa_samples: cli.msaa_samples,
-                        bloom_enabled: cli.bloom_enabled,
                         ..RendererConfig::default()
                     },
                 )?;
@@ -4816,7 +4802,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &scene,
                 RendererConfig {
                     msaa_samples: cli.msaa_samples,
-                    bloom_enabled: cli.bloom_enabled,
                     ..RendererConfig::default()
                 },
             )?;
@@ -5213,7 +5198,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &scene,
                 RendererConfig {
                     msaa_samples: cli.msaa_samples,
-                    bloom_enabled: cli.bloom_enabled,
                     ..RendererConfig::default()
                 },
             )?;
@@ -5306,7 +5290,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &scene,
             RendererConfig {
                 msaa_samples: cli.msaa_samples,
-                bloom_enabled: cli.bloom_enabled,
                 ..RendererConfig::default()
             },
         )?;
@@ -6520,9 +6503,6 @@ impl ViewerApp {
                 rrig.last_tv_frame = None;
             }
         }
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.set_depth_of_field(DepthOfFieldParams::default());
-        }
         self.camera.up = Vec3::Y;
         self.prev_cam_eye = None;
         self.reset_mouse_drag();
@@ -6540,9 +6520,6 @@ impl ViewerApp {
             }
         }
         if !active {
-            if let Some(renderer) = self.renderer.as_mut() {
-                renderer.set_depth_of_field(DepthOfFieldParams::default());
-            }
             self.camera.up = Vec3::Y;
         }
         self.prev_cam_eye = None;
@@ -10551,7 +10528,6 @@ impl ViewerApp {
 
                 // Compute replay camera FIRST so 3D distance, cone angle, Doppler, and pan reflect
                 // the current frame's actual listener pose.
-                let mut active_dof = DepthOfFieldParams::default();
                 if rrig.director_active {
                     rrig.last_tv_frame = None;
                     let car_target = pose.render_cog_pos + Vec3::Y * 0.55;
@@ -10571,25 +10547,10 @@ impl ViewerApp {
                         rrig.director_focus_dist_m = sample.authored_focus_dist_m;
                         rrig.director_dof_strength = sample.dof_strength;
                         rrig.director_target_mode = sample.target_mode;
-                        active_dof = DepthOfFieldParams {
-                            focus_dist_m: sample.focus_dist_m,
-                            strength: sample.dof_strength,
-                        };
                     } else {
                         self.camera.fov_x_deg = rrig.director_fov_deg;
                         self.camera.up =
                             rolled_up_vector(self.camera.forward(), rrig.director_roll_deg);
-                        let focus_m = if rrig.director_focus_dist_m > 1e-4 {
-                            rrig.director_focus_dist_m
-                        } else {
-                            (car_target - self.camera.eye)
-                                .length()
-                                .clamp(DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOCUS_MAX_M)
-                        };
-                        active_dof = DepthOfFieldParams {
-                            focus_dist_m: focus_m,
-                            strength: rrig.director_dof_strength,
-                        };
                     }
                 } else if rrig.cam_mode == DriveCameraMode::TracksideTv {
                     let tv = rrig.tv_cam.evaluate(proj.distance_m, car_pos_phys, Vec3::ZERO, dt);
@@ -10838,7 +10799,6 @@ impl ViewerApp {
                     } else {
                         dt * rrig.player.speed_scale
                     };
-                    renderer.set_depth_of_field(active_dof);
                     sync_renderer_to_replay_pose_localized(
                         renderer,
                         rrig,
@@ -12691,7 +12651,8 @@ impl ApplicationHandler for ViewerApp {
             adapter.get_info().name,
             adapter.get_info().backend
         );
-        let msaa_samples = if self.cli.msaa_samples >= 4 && adapter_supports_hdr_msaa_4x(&adapter) {
+        let msaa_samples = if self.cli.msaa_samples >= 4 && adapter_supports_msaa_4x(&adapter, format)
+        {
             4
         } else {
             1
@@ -12704,7 +12665,6 @@ impl ApplicationHandler for ViewerApp {
             RendererConfig {
                 color_format: format,
                 msaa_samples,
-                bloom_enabled: self.cli.bloom_enabled,
             },
             &self.scene,
         )
@@ -23419,15 +23379,13 @@ mod tests {
     }
 
     #[test]
-    fn p6_cli_parses_msaa_and_no_bloom_flags_and_rejects_invalid_msaa() {
+    fn p6_cli_parses_msaa_flag_and_rejects_invalid_msaa() {
         let def = super::parse_args_from(["out/rbr_game"]).expect("default args");
         assert_eq!(def.msaa_samples, 4);
-        assert!(def.bloom_enabled);
 
-        let custom = super::parse_args_from(["out/rbr_game", "--msaa", "1", "--no-bloom"])
-            .expect("custom msaa/bloom args");
+        let custom = super::parse_args_from(["out/rbr_game", "--msaa", "1"])
+            .expect("custom msaa args");
         assert_eq!(custom.msaa_samples, 1);
-        assert!(!custom.bloom_enabled);
 
         assert!(
             super::parse_args_from(["out/rbr_game", "--msaa", "2"]).is_err(),
@@ -23453,7 +23411,6 @@ mod tests {
             "--no-audio",
             "--msaa",
             "1",
-            "--no-bloom",
         ])
         .expect("parse args");
         cli.saves_dir = tmp_saves.clone();
@@ -23464,7 +23421,6 @@ mod tests {
                 &rbr_render::SceneData::new(),
                 rbr_render::RendererConfig {
                     msaa_samples: 1,
-                    bloom_enabled: false,
                     ..rbr_render::RendererConfig::default()
                 },
             )

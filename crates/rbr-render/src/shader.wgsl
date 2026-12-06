@@ -190,7 +190,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let sun_vis = max(1.0 - frame.fog_params.z * 0.88, 0.06)
         * clamp(frame.fog_params.w, 0.25, 1.35)
         * (1.0 - smoothstep(0.15, 0.70, night));
-    col += vec3<f32>(1.0, 0.92, 0.78) * sun_vis * (pow(sun_dot, 24.0) * 0.25 + pow(sun_dot, 512.0) * 2.6);
+    col += vec3<f32>(1.0, 0.92, 0.78) * sun_vis * (pow(sun_dot, 24.0) * 0.25 + pow(sun_dot, 512.0) * 1.4);
 
     return vec4<f32>(col, 1.0);
 }
@@ -386,7 +386,7 @@ fn sample_env_reflection(
     // Crisp sun specular reflection disc attenuated by cloud cover, shadow, and night.
     let sun_dot = max(dot(refl_dir, sun_l), 0.0);
     let sun_vis = max(1.0 - frame.fog_params.z * 0.85, 0.08) * (1.0 - smoothstep(0.15, 0.70, night)) * shadow_vis;
-    env_col += vec3<f32>(1.0, 0.96, 0.88) * sun_vis * (pow(sun_dot, 36.0) * 0.32 + pow(sun_dot, 256.0) * 1.85);
+    env_col += vec3<f32>(1.0, 0.96, 0.88) * sun_vis * (pow(sun_dot, 36.0) * 0.32 + pow(sun_dot, 256.0) * 1.15);
     return env_col;
 }
 
@@ -498,10 +498,9 @@ fn shade_surface(
     wear_glass: vec4<f32>,
 ) -> vec4<f32> {
     // 3D physical rearview mirror glass (`draw.extra.x > 1.5`): when the live mirror RTT pass is
-    // active (`frame.headlight_params.w > 0.5`), pass linear HDR RTT radiance directly into the
-    // main HDR buffer (tonemapped once by `rbr_tonemap_pass`) with subtle cool anti-glare tint.
-    // When mirror RTT is disabled, output a night-adapted dark neutral glass surface rather than
-    // exposing an unshaded daylight interior-atlas texture.
+    // active (`frame.headlight_params.w > 0.5`), pass direct LDR RTT colour through with a subtle
+    // cool anti-glare tint. When mirror RTT is disabled, output a night-adapted dark neutral glass
+    // surface rather than exposing an unshaded daylight interior-atlas texture.
     if (draw.extra.x > 1.5) {
         if (frame.headlight_params.w > 0.5) {
             let tinted = s0.rgb * vec3<f32>(0.94, 0.97, 1.0);
@@ -640,8 +639,6 @@ fn shade_surface(
             alpha = max(alpha, min(alpha + schlick * 0.35 * clearcoat_keep, 0.85));
         }
         let spec_strength = (mix(0.06, 0.36, gloss_t) + wetness * 0.10) * clearcoat_keep;
-        let clearcoat_glint = pow(max(dot(n_geom, h), 0.0), shininess * 2.5)
-            * shadow_vis * day_scale * (gloss_t * 1.25 + wetness * 0.35) * clearcoat_keep;
         let head_lit = evaluate_headlights(in.world_pos, n_geom, v, lit_surface, wetness);
         // Positive `spec_color.w` = fixed self-illumination (`_lit` lamps); negative = dusk/night
         // and headlight-responsive cockpit cluster backlight (legible in shadows, brighter at night).
@@ -658,7 +655,7 @@ fn shade_surface(
         );
 
         var coated = lit_surface * (ambient + diff)
-            + vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_strength + clearcoat_glint)
+            + vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_strength)
             + refl_col * fresnel
             + head_lit
             + lit_surface * emissive_gain;
@@ -735,7 +732,7 @@ fn shade_surface(
                 0.22,
             );
             let wet_spec = pow(max(dot(n_eff, h), 0.0), spec_gloss)
-                * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.52;
+                * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
             btb_rgb = mix(btb_rgb, wet_env_lin, fresnel_w) + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
         }
         if (draw.extra.x < 0.5) {
@@ -818,7 +815,7 @@ fn shade_surface(
                     0.22,
                 );
                 let wet_spec = pow(max(dot(n_geom, h), 0.0), spec_gloss)
-                    * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.52;
+                    * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
                 stage_rgb = mix(stage_rgb, wet_env_lin, fresnel_w)
                     + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
             }
@@ -843,9 +840,8 @@ fn shade_surface(
     let fog_lin = mix(fog_day, vec3<f32>(0.005, 0.007, 0.014), smoothstep(0.0, 1.0, night));
     let final_rgb = mix(lit_rgb, fog_lin, fog_factor);
 
-    // Output clamped linear HDR radiance (bloom + GT-Filmic tone mapping run in `postprocess.wgsl`).
-    let hdr_rgb = clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(32.0));
-    return vec4<f32>(hdr_rgb, alpha);
+    // Faithful DirectX 8.1 retail LDR saturate (no HDR post-process, bloom, or synthetic tonemap).
+    return vec4<f32>(clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
 }
 
 fn sample_car_glass_cracks(uv1: vec2<f32>, uv2: vec2<f32>, wear_flags: u32) -> vec4<f32> {

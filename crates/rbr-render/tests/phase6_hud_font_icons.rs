@@ -461,7 +461,6 @@ fn p6_hud_sdf_typography_and_pacenote_icons_gpu() {
         &scene,
         RendererConfig {
             msaa_samples: 1,
-            bloom_enabled: false,
             ..RendererConfig::default()
         },
     )

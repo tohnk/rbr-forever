@@ -14,7 +14,7 @@ use rbr_formats::lbs::LbsUvAddressMode;
 use wgpu::util::DeviceExt;
 
 use crate::asset_cache::LoadCacheStats;
-use crate::camera::{Camera, DEPTH_CLEAR, FAR_PLANE, FrustumPlanes, aabb_distance_sq};
+use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
 use crate::effects::{EffectsRenderer, WheelEffectInput};
 use crate::env_cubemap::{
     AtmosphereCubeKey, ENV_CUBE_MAX_MIP, EnvCubemapRenderer, compute_env_face_view_proj,
@@ -31,10 +31,6 @@ use crate::mirror::{
     MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, RearviewMirrorRenderer, compute_rearview_camera,
 };
 use crate::particle_atlas::ShippedSpriteAtlases;
-use crate::postprocess::{
-    DepthOfFieldParams, HDR_FORMAT, PostProcessRenderer, adapter_supports_hdr_msaa_4x,
-    sanitize_msaa_samples,
-};
 use crate::rbrhud::{
     RbrHudGaugeRenderer, RbrHudOverlayPack, RbrHudOverlayRenderer, RbrHudPhase,
     RbrHudTelemetrySnapshot,
@@ -64,15 +60,44 @@ const SHADOW_CASCADE_FWD_OFFSETS: [f32; SHADOW_CASCADE_COUNT] = [5.0, 48.0, 155.
 const SHADOW_CASCADE_DEPTH_SPANS: [(f32, f32); SHADOW_CASCADE_COUNT] =
     [(180.0, 110.0), (260.0, 170.0), (380.0, 260.0)];
 
+/// Sanitizes requested MSAA sample count to a core-WebGPU-valid value (`4` or `1`).
+#[must_use]
+pub const fn sanitize_msaa_samples(samples: u32) -> u32 {
+    if samples >= 4 { 4 } else { 1 }
+}
+
+/// Checks whether `adapter` supports 4× hardware MSAA rendering and resolve on `color_format` +
+/// `Depth32Float` (faithful to retail D3D9 MSAA anti-aliasing without HDR/post-process passes).
+#[must_use]
+pub fn adapter_supports_msaa_4x(
+    adapter: &wgpu::Adapter,
+    color_format: wgpu::TextureFormat,
+) -> bool {
+    let col_caps = adapter.get_texture_format_features(color_format);
+    let depth_caps = adapter.get_texture_format_features(wgpu::TextureFormat::Depth32Float);
+    let col_ok = col_caps
+        .allowed_usages
+        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        && col_caps.flags.contains(
+            wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
+                | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE,
+        );
+    let depth_ok = depth_caps
+        .allowed_usages
+        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        && depth_caps
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+    col_ok && depth_ok
+}
+
 /// Renderer initialization configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct RendererConfig {
     /// Target color texture format (e.g. `Rgba8UnormSrgb` for headless PNG, or surface format for window).
     pub color_format: wgpu::TextureFormat,
-    /// Multisample anti-aliasing sample count for the 3D HDR scene pass (`4` or `1`).
+    /// Hardware multisample anti-aliasing sample count (`4` or `1`).
     pub msaa_samples: u32,
-    /// Enables multipass Jimenez dual-filter bloom before GT-Filmic tone mapping.
-    pub bloom_enabled: bool,
 }
 
 impl Default for RendererConfig {
@@ -80,9 +105,15 @@ impl Default for RendererConfig {
         Self {
             color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
             msaa_samples: 4,
-            bloom_enabled: true,
         }
     }
+}
+
+struct FrameTargets {
+    width: u32,
+    height: u32,
+    msaa_view: Option<wgpu::TextureView>,
+    depth_view: wgpu::TextureView,
 }
 
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -339,7 +370,6 @@ pub struct Renderer {
     queue: wgpu::Queue,
     color_format: wgpu::TextureFormat,
     msaa_samples: u32,
-    bloom_enabled: bool,
     supports_bc: bool,
     adapter_name: String,
 
@@ -370,9 +400,9 @@ pub struct Renderer {
     /// Opacity-mapped `CarPlastic` pipeline (`ZWrite=true, AlphaBlend, Cull=None`; `RR-12`).
     car_plastic_blend_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
-    /// Single-pass 1× `Rgba16Float` cutout pipeline used by the 1× rearview mirror RTT pass.
+    /// Single-pass 1× LDR cutout pipeline used by the 1× rearview mirror RTT pass.
     mirror_cutout_pipeline_1x: wgpu::RenderPipeline,
-    /// 1× `Rgba16Float` pipelines `(sky, superbowl_solid, superbowl_cutout, opaque, double_sided_opaque)`
+    /// 1× LDR pipelines `(sky, superbowl_solid, superbowl_cutout, opaque, double_sided_opaque)`
     /// used for the 1× rearview mirror & env-cubemap RTT passes when `msaa_samples > 1`.
     mirror_pipelines_1x: Option<(
         wgpu::RenderPipeline,
@@ -457,8 +487,7 @@ pub struct Renderer {
     mirror_renderer: RearviewMirrorRenderer,
     env_cubemap: EnvCubemapRenderer,
     ghost_wheel_pivots: [glam::Vec3; 4],
-    postprocess: PostProcessRenderer,
-    dof_params: DepthOfFieldParams,
+    frame_targets: Option<FrameTargets>,
     live_world_renderer: LiveWorldRenderer,
     effects_renderer: EffectsRenderer,
     windscreen_renderer: WindscreenRenderer,
@@ -499,11 +528,12 @@ impl Renderer {
         let (device, queue, supports_bc) = request_device(&adapter)?;
         let adapter_name = format!("{} ({:?})", adapter.get_info().name, adapter.get_info().backend);
         let requested_msaa = sanitize_msaa_samples(config.msaa_samples);
-        config.msaa_samples = if requested_msaa > 1 && adapter_supports_hdr_msaa_4x(&adapter) {
-            requested_msaa
-        } else {
-            1
-        };
+        config.msaa_samples =
+            if requested_msaa > 1 && adapter_supports_msaa_4x(&adapter, config.color_format) {
+                requested_msaa
+            } else {
+                1
+            };
         Self::from_device(device, queue, supports_bc, adapter_name, config, scene)
     }
 
@@ -774,7 +804,7 @@ impl Renderer {
                     module: &shader,
                     entry_point: Some("fs_sky"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
+                        format: config.color_format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -822,7 +852,7 @@ impl Renderer {
                     module: &shader,
                     entry_point: Some(frag_entry),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
+                        format: config.color_format,
                         blend,
                         write_mask,
                     })],
@@ -1079,6 +1109,7 @@ impl Renderer {
             &frame_bgl,
             &shadow_array_view,
             &shadow_sampler,
+            config.color_format,
             std::mem::size_of::<FrameUniform>() as u64,
         );
         let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1183,7 +1214,7 @@ impl Renderer {
             base_color: [1.0, 1.0, 1.0, 1.0],
             flags: [0.0, 0.0, 0.0, 0.0], // opaque unlit LED board (`HedgeHog3D.dll!0x100706c0`)
             extra: [0.0, 0.0, 0.0, 0.0],
-            spec_color: [1.0, 1.0, 1.0, 1.85], // HDR self-lit LEDs feeding subtle night bloom
+            spec_color: [1.0, 1.0, 1.0, 1.25], // self-lit LEDs
             inst_flags: [0.0; 4],
         };
         let live_world_renderer = LiveWorldRenderer::new(
@@ -1194,7 +1225,7 @@ impl Renderer {
             &tex_bgl,
             &samplers[0],
             &default_white_view,
-            HDR_FORMAT,
+            config.color_format,
             msaa_samples,
             bytemuck::bytes_of(&prop_draw_uniform),
             bytemuck::bytes_of(&clock_draw_uniform),
@@ -1227,7 +1258,7 @@ impl Renderer {
             &device,
             &queue,
             &shadow_frame_bgl,
-            HDR_FORMAT,
+            config.color_format,
             msaa_samples,
             &atlases,
         );
@@ -1235,7 +1266,6 @@ impl Renderer {
             scene.atmosphere.weather_kind.is_snow(),
             scene.atmosphere.precipitation_intensity,
         );
-        let postprocess = PostProcessRenderer::new(&device, &queue, config.color_format, msaa_samples);
         let windscreen_renderer =
             WindscreenRenderer::new(&device, &queue, config.color_format, &atlases);
         let hud_renderer =
@@ -1243,9 +1273,9 @@ impl Renderer {
         let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
-        // all persistent sub-renderers (`36` at MSAA 1×, `41` at MSAA 4× with 1× mirror variants).
+        // all persistent sub-renderers (`31` at MSAA 1×, `36` at MSAA 4× with 1× mirror variants).
         let core_pipelines = if mirror_pipelines_1x.is_some() { 17u64 } else { 12u64 };
-        let sub_pipelines = 1 + 1 + 1 + 2 + 1 + 5 + 1 + 10 + 2;
+        let sub_pipelines = 1 + 1 + 1 + 2 + 1 + 1 + 10 + 2;
         let pipelines_compiled = core_pipelines + sub_pipelines;
         let loaded_game_root = scene.game_root.clone();
         let game_root_atlas_uploads = u64::from(loaded_game_root.is_some());
@@ -1256,7 +1286,6 @@ impl Renderer {
             queue,
             color_format: config.color_format,
             msaa_samples,
-            bloom_enabled: config.bloom_enabled,
             supports_bc,
             adapter_name,
             tex_bgl,
@@ -1356,8 +1385,7 @@ impl Renderer {
             mirror_renderer,
             env_cubemap,
             ghost_wheel_pivots: scene.ghost_wheel_pivots,
-            postprocess,
-            dof_params: DepthOfFieldParams::default(),
+            frame_targets: None,
             live_world_renderer,
             effects_renderer,
             windscreen_renderer,
@@ -1378,7 +1406,7 @@ impl Renderer {
     }
 
     /// Swaps the active stage/car GPU scene in place while reusing all compiled render pipelines,
-    /// bind group layouts, samplers, shadow CSM targets, HDR/bloom post-processing targets, mirror
+    /// bind group layouts, samplers, shadow CSM targets, direct-LDR MSAA frame targets, mirror
     /// RTT, HUD font/icon atlases, and shipped sprite arrays (zero pipeline recompilation and
     /// zero peak-VRAM doubling).
     pub fn reload_scene(&mut self, scene: &SceneData) {
@@ -1504,7 +1532,6 @@ impl Renderer {
         self.menu_state = None;
         self.loading_state = None;
         self.setup_state = None;
-        self.dof_params = DepthOfFieldParams::default();
 
         self.effects_renderer.reset_for_scene(
             scene.atmosphere.weather_kind.is_snow(),
@@ -1559,13 +1586,12 @@ impl Renderer {
         self.shadows_enabled = enabled;
     }
 
-    /// Returns the active renderer configuration (color format, MSAA sample count, bloom toggle).
+    /// Returns the active renderer configuration (color format and MSAA sample count).
     #[must_use]
     pub const fn config(&self) -> RendererConfig {
         RendererConfig {
             color_format: self.color_format,
             msaa_samples: self.msaa_samples,
-            bloom_enabled: self.bloom_enabled,
         }
     }
 
@@ -1575,15 +1601,56 @@ impl Renderer {
         self.msaa_samples
     }
 
-    /// Returns whether multipass HDR bloom is enabled.
-    #[must_use]
-    pub const fn bloom_enabled(&self) -> bool {
-        self.bloom_enabled
-    }
-
-    /// Enables or disables multipass HDR bloom before GT-Filmic tone mapping.
-    pub fn set_bloom_enabled(&mut self, enabled: bool) {
-        self.bloom_enabled = enabled;
+    fn ensure_frame_targets(&mut self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self
+            .frame_targets
+            .as_ref()
+            .is_some_and(|t| t.width == w && t.height == h)
+        {
+            return;
+        }
+        let msaa_view = if self.msaa_samples > 1 {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("rbr_msaa_color"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: self.msaa_samples,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.color_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            Some(tex.create_view(&wgpu::TextureViewDescriptor::default()))
+        } else {
+            None
+        };
+        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rbr_depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: self.msaa_samples,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.frame_targets = Some(FrameTargets {
+            width: w,
+            height: h,
+            msaa_view,
+            depth_view,
+        });
     }
 
     /// Enables or disables 6-plane AABB frustum and distance-LOD culling (enabled by default).
@@ -2669,18 +2736,6 @@ impl Renderer {
         self.models.get(slot).copied().unwrap_or(glam::Mat4::IDENTITY)
     }
 
-    /// Sets optional thin-lens HDR Depth-of-Field parameters (Replay Director camera).
-    /// Setting `strength == 0.0` restores zero-cost `StoreOp::Discard` depth handling.
-    pub fn set_depth_of_field(&mut self, params: DepthOfFieldParams) {
-        self.dof_params = params.sanitized();
-    }
-
-    /// Returns the active sanitized HDR Depth-of-Field parameters.
-    #[must_use]
-    pub const fn depth_of_field(&self) -> DepthOfFieldParams {
-        self.dof_params
-    }
-
     /// Returns whether `Plugins/RBRCountdown/` digit/dot sprites were loaded into the HUD atlas.
     #[must_use]
     pub const fn has_rbr_countdown_atlas(&self) -> bool {
@@ -3202,7 +3257,7 @@ impl Renderer {
         camera: &Camera,
     ) {
         // Fast path during full-screen async loading or desktop Game-Folder Setup: clear directly
-        // to dark slate and render the SDF overlay card without burning shadow/MSAA 3D/bloom passes.
+        // to dark slate and render the SDF overlay card without burning shadow or 3D scene passes.
         if self.loading_state.is_some() || self.setup_state.is_some() {
             let mut encoder = self
                 .device
@@ -3260,7 +3315,7 @@ impl Renderer {
             return;
         }
 
-        self.postprocess.ensure_targets(&self.device, width, height);
+        self.ensure_frame_targets(width, height);
         let aspect = width as f32 / height.max(1) as f32;
         let vp = camera.view_projection(aspect);
         let inv_vp = vp.inverse();
@@ -4277,8 +4332,8 @@ impl Renderer {
             }
         }
 
-        // 0c. Dynamic time-sliced `128 × 128` `Rgba16Float` car environment cubemap RTT passes
-        // (`HedgeHog3D.dll!0x10047c70..0x1006a2a0`) + 5-level 4-tap bilinear HDR mip chain generation.
+        // 0c. Dynamic time-sliced `128 × 128` LDR car environment cubemap RTT passes
+        // (`HedgeHog3D.dll!0x10047c70..0x1006a2a0`) + 5-level 4-tap bilinear mip chain generation.
         if use_env_cube {
             let (e_sky_pipe, e_sb_solid_pipe, e_sb_cutout_pipe, e_opaque_pipe, e_ds_opaque_pipe, e_cutout_pipe) =
                 match self.mirror_pipelines_1x.as_ref() {
@@ -4480,35 +4535,31 @@ impl Renderer {
             }
         }
 
-        let active_dof = if !overlay_active && width >= 4 && height >= 4 && self.dof_params.is_active() {
-            self.dof_params
-        } else {
-            DepthOfFieldParams::default()
-        };
-        let depth_store_op = if active_dof.is_active() {
-            wgpu::StoreOp::Store
-        } else {
-            wgpu::StoreOp::Discard
-        };
-
         {
-            let (hdr_view, hdr_resolve, hdr_store, depth_view) =
-                self.postprocess.main_pass_attachments();
+            let ft = self
+                .frame_targets
+                .as_ref()
+                .expect("frame targets ensured");
+            let (color_view, resolve_target, color_store) = if let Some(ref msaa) = ft.msaa_view {
+                (msaa, Some(target_view), wgpu::StoreOp::Discard)
+            } else {
+                (target_view, None, wgpu::StoreOp::Store)
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rbr_main_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: hdr_view,
-                    resolve_target: hdr_resolve,
+                    view: color_view,
+                    resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: hdr_store,
+                        store: color_store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
+                    view: &ft.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
-                        store: depth_store_op,
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
@@ -5296,18 +5347,6 @@ impl Renderer {
             self.live_world_renderer
                 .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
         }
-
-        // 3b. Multipass dual-filter bloom + GT-Filmic tone mapping (with optional fused HDR DOF).
-        self.postprocess.execute_bloom_and_tonemap(
-            &self.queue,
-            &mut encoder,
-            target_view,
-            self.bloom_enabled,
-            atmo.night_dusk_factor,
-            active_dof,
-            camera.effective_near_plane(),
-            FAR_PLANE,
-        );
 
         // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass
         // (`WS_Broken.dds`); suppressed while the full-screen launcher menu or loading screen is active.

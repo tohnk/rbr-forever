@@ -154,7 +154,6 @@ fn p6_loading_overlay_gpu_visual_regression_and_fast_path() {
         &scene,
         RendererConfig {
             msaa_samples: 1,
-            bloom_enabled: false,
             ..RendererConfig::default()
         },
     )
