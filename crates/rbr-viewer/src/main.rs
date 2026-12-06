@@ -23853,17 +23853,25 @@ mod tests {
             );
         }
 
-        // Shift into 5th gear (gear_idx = 6), move off-track, call CFH -> next update emits NO GearChanged!
+        // Shift into 5th gear (gear_idx = 6), move off-track past the 2 s retail CFH start gate,
+        // call CFH -> `OutsideAssistanceCarReset` resets gear back to 1st (`gear_idx = 2`) with
+        // zero shift timer and next update emits NO phantom `GearChanged`!
         {
             let r = app.rig.as_mut().unwrap();
             r.sim.select_gear(6);
             r.sim.state.gear_idx = 6;
             r.prev_gear_idx = 6;
             r.session.sync_gear_baseline(6);
+            r.session.race_time_s = 3.0;
             // Put car off-track so CFH triggers cleanly.
             r.session.projection.lateral_offset_m = 40.0;
         }
         app.trigger_call_for_help();
+        assert_eq!(
+            app.rig.as_ref().unwrap().session.resets_count,
+            1,
+            "CFH must trigger once past the 2 s retail start gate"
+        );
         // Retail `0.5 s` behind-black-fade CFH reset (`Audit C M11`): pose stays at t=0.0 s,
         // then teleports cleanly when `OutsideAssistanceCarReset` fires at `0.5 s`.
         for _ in 0..12 {
@@ -23873,6 +23881,10 @@ mod tests {
             let r = app.rig.as_mut().unwrap();
             assert_eq!(r.gear_shift_timer_s, 0.0);
             assert_eq!(r.prev_gear_idx, r.sim.state.gear_idx);
+            assert_eq!(
+                r.sim.state.gear_idx, 2,
+                "CFH reset_to_pose must reset 5th gear back to 1st gear (gear_idx = 2)"
+            );
             let next_events = r.session.update(
                 &r.sim.state,
                 &rbr_physics::CarInputs::default(),
