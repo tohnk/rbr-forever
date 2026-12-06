@@ -482,17 +482,20 @@ pub struct CarShaderMaterialParams {
 }
 
 impl Default for CarShaderMaterialParams {
+    /// Exact retail `CShaderCarBase` INI defaults (`HedgeHog3D.dll!0x1007b55d..0x1007b7ce`):
+    /// `Ka=1.0`, `Kd=1.0`, `Kf=1.0`, `CookTorranceB=1.3`, `CookTorranceKs=0.55`,
+    /// `CookTorranceM=35.0`, `FresnelMin=0.0`, `FresnelMax=1.0`, `FresnelPower=3.0`.
     fn default() -> Self {
         Self {
             ka: 1.0,
             kd: 1.0,
-            kf: 0.0,
-            cook_torrance_b: 0.0,
-            cook_torrance_ks: 0.0,
-            cook_torrance_m: 0.25,
+            kf: 1.0,
+            cook_torrance_b: 1.3,
+            cook_torrance_ks: 0.55,
+            cook_torrance_m: 35.0,
             fresnel_min: 0.0,
-            fresnel_max: 0.0,
-            fresnel_power: 1.0,
+            fresnel_max: 1.0,
+            fresnel_power: 3.0,
         }
     }
 }
@@ -573,7 +576,7 @@ pub fn parse_car_shader_settings(doc: &IniDoc) -> CarShaderSettings {
                 .get_f32("CookTorranceM")
                 .filter(|v| v.is_finite())
                 .unwrap_or(d.cook_torrance_m)
-                .clamp(0.001, 4.0),
+                .clamp(0.001, 128.0),
             fresnel_min: sec
                 .get_f32("FresnelMin")
                 .filter(|v| v.is_finite())
@@ -4188,5 +4191,25 @@ EnableEQOnCars=true
         assert!((cam_zero.effective_near() - 0.5).abs() < 1e-6);
         let cam_small = CarCameraDef { near: 0.0831, ..cam_zero };
         assert!((cam_small.effective_near() - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn car_shader_base_ini_defaults_and_cook_torrance_m_unclamped_to_35() {
+        let def = CarShaderMaterialParams::default();
+        assert!((def.kf - 1.0).abs() < 1e-6);
+        assert!((def.fresnel_max - 1.0).abs() < 1e-6);
+        assert!((def.fresnel_power - 3.0).abs() < 1e-6);
+        assert!((def.cook_torrance_b - 1.3).abs() < 1e-6);
+        assert!((def.cook_torrance_ks - 0.55).abs() < 1e-6);
+        assert!((def.cook_torrance_m - 35.0).abs() < 1e-6);
+
+        // Partial section inherits retail `0x1007b55d` defaults & preserves `CookTorranceM=35.0`.
+        let doc = IniDoc::parse_bytes(b"[CarPaint]\nKa = 1.1\nCookTorranceM = 35.0\n");
+        let parsed = parse_car_shader_settings(&doc);
+        let p = parsed.lookup("CarPaint").unwrap();
+        assert!((p.ka - 1.1).abs() < 1e-6);
+        assert!((p.cook_torrance_m - 35.0).abs() < 1e-5);
+        assert!((p.cook_torrance_b - 1.3).abs() < 1e-5);
+        assert!((p.kf - 1.0).abs() < 1e-5);
     }
 }

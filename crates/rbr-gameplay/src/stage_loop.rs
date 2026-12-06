@@ -448,6 +448,9 @@ pub struct StageSession {
     spoken_damage_mask: u16,
     wrong_way_timer_s: f32,
     wrong_way_cooldown_s: f32,
+    /// True when loaded from a BTB / `rbr_rx.dll` stage directory (`rbr_rx.dll!0x1000d870` &
+    /// `0x1000d8b0` suppress retail wrong-way & off-stage HUD warning timers on BTB stages).
+    pub is_btb_stage: bool,
     /// Immediate retail `CHUD+0x150` wrong-way indicator (`RBR!0x0057969d..0x00579775`, `RG-14`):
     /// `speed > 3.0 m/s && dot(vel, tangent) < 0.0 && dot(car_rear, tangent) > 0.0`.
     pub wrong_way_active: bool,
@@ -551,7 +554,7 @@ impl StageSession {
                 PaceNoteCatalog::load_with_options(game_root, voice_pack, pacenote_style);
             let mut pacenotes = PaceNoteScheduler::new(btb.callout_notes, catalog);
             pacenotes.set_callout_lead_s(callout_lead_s);
-            return Self::from_parts(
+            let mut sess = Self::from_parts(
                 btb.info.name,
                 41, // Classic rbr_rx BTB map slot
                 driveline,
@@ -560,6 +563,8 @@ impl StageSession {
                 start_pos_phys,
                 skip_countdown,
             );
+            sess.is_btb_stage = true;
+            return sess;
         }
 
         let stage_name = stage_base
@@ -696,6 +701,7 @@ impl StageSession {
             spoken_damage_mask: 0,
             wrong_way_timer_s: 0.0,
             wrong_way_cooldown_s: 0.0,
+            is_btb_stage: false,
             wrong_way_active: false,
             offstage_retire_countdown_s: None,
             rescue_heli_retire_countdown_s: None,
@@ -1909,31 +1915,36 @@ impl StageSession {
                 }
 
                 // Retail wrong-way detection (`RBR!0x0057969d..0x00579775`, `RG-14`):
-                // car physics forward is `orientation_phys * Vec3::NEG_Y`, so rear is `+Y`
-                // (`dot(car_rear, dir) > 0.0` <=> `dot(car_fwd, dir) < 0.0`).
-                // Immediate HUD indicator (`CHUD+0x150`) triggers at `speed > 3.0 m/s`;
-                // audio callout retains cooldown debounce (`>= 2.0 s` sustained / `8.0 s` cooldown).
-                let car_fwd_phys = (vehicle.orientation_phys * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
-                let car_rear_phys = -car_fwd_phys;
-                let speed_mps = vehicle.linear_vel_phys.length();
-                let is_wrong_way = speed_mps > 3.0
-                    && vehicle.linear_vel_phys.dot(self.projection.forward_tangent) < 0.0
-                    && car_rear_phys.dot(self.projection.forward_tangent) > 0.0;
-                self.wrong_way_active = is_wrong_way;
-                if is_wrong_way {
-                    self.wrong_way_timer_s += dt;
-                    if self.wrong_way_timer_s >= 2.0 && self.wrong_way_cooldown_s <= 0.0 {
-                        self.wrong_way_timer_s = 0.0;
-                        self.wrong_way_cooldown_s = 8.0;
-                        events.push(StageEvent::IncidentSpeech(IncidentSpeechKind::WrongWay));
-                    }
-                } else {
+                // `rbr_rx.dll!0x1000d870` & `0x1000d8b0` NOP the retail wrong-way/off-stage HUD
+                // warning timers on BTB stages (suppressing false alarms on BTB hairpin/loop drivelines).
+                if self.is_btb_stage {
+                    self.wrong_way_active = false;
                     self.wrong_way_timer_s = 0.0;
+                } else {
+                    let car_fwd_phys =
+                        (vehicle.orientation_phys * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
+                    let car_rear_phys = -car_fwd_phys;
+                    let speed_mps = vehicle.linear_vel_phys.length();
+                    let is_wrong_way = speed_mps > 3.0
+                        && vehicle.linear_vel_phys.dot(self.projection.forward_tangent) < 0.0
+                        && car_rear_phys.dot(self.projection.forward_tangent) > 0.0;
+                    self.wrong_way_active = is_wrong_way;
+                    if is_wrong_way {
+                        self.wrong_way_timer_s += dt;
+                        if self.wrong_way_timer_s >= 2.0 && self.wrong_way_cooldown_s <= 0.0 {
+                            self.wrong_way_timer_s = 0.0;
+                            self.wrong_way_cooldown_s = 8.0;
+                            events.push(StageEvent::IncidentSpeech(IncidentSpeechKind::WrongWay));
+                        }
+                    } else {
+                        self.wrong_way_timer_s = 0.0;
+                    }
                 }
             }
 
-            // Wire `.col` bit-15 `respawn_on_contact` off-stage boundary (`RBR!0x004e4570` / `0x00573950`).
-            if was_running && vehicle.brake_wall_respawn_hit {
+            // Wire `.col` bit-15 `respawn_on_contact` off-stage boundary (`RBR!0x004e4570` / `0x00573950`),
+            // suppressed on BTB stages per `rbr_rx.dll!0x1000d8b0`.
+            if was_running && !self.is_btb_stage && vehicle.brake_wall_respawn_hit {
                 self.arm_offstage_retire();
             }
 
@@ -3031,5 +3042,64 @@ mod tests {
         assert!(!sess.is_rescue_helicopter_active());
         assert_eq!(sess.control_lock_remaining_s, 0.0);
         assert_eq!(sess.screen_fade_alpha(), 0.0);
+    }
+
+    #[test]
+    fn btb_stage_suppresses_wrong_way_and_offstage_warning_timers_per_rbr_rx_0x1000d870() {
+        let samples: Vec<crate::driveline::DrivelineSample> = (0..=60)
+            .map(|i| crate::driveline::DrivelineSample {
+                distance_m: i as f32 * 10.0,
+                position: Vec3::new(0.0, -(i as f32) * 10.0, 0.0),
+                tangent: Vec3::NEG_Y,
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 10.0,
+            split1_m: Some(200.0),
+            split2_m: Some(400.0),
+            finish_m: 580.0,
+            stop_control_m: None,
+        };
+        let sched = PaceNoteScheduler::new(
+            Vec::new(),
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        );
+        let mut sess = StageSession::from_parts(
+            "btb_test".to_string(),
+            41,
+            dl,
+            markers,
+            sched,
+            Vec3::new(0.0, -10.0, 0.0),
+            true,
+        );
+        sess.is_btb_stage = true;
+        // Drive backwards at 10 m/s with brake_wall_respawn_hit = true: BTB must suppress both
+        // wrong_way_active / WrongWay speech AND offstage auto-retire (`rbr_rx.dll!0x1000d870`/`0x1000d8b0`).
+        let mut v_rev = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -200.0, 0.0),
+            orientation_phys: glam::Quat::from_rotation_z(std::f32::consts::PI),
+            linear_vel_phys: Vec3::new(0.0, 10.0, 0.0),
+            brake_wall_respawn_hit: true,
+            ..VehicleState::default()
+        };
+        v_rev.wheels.iter_mut().for_each(|w| w.grounded = true);
+        let mut saw_wrong_way = false;
+        for _ in 0..180 {
+            let evs = sess.update(&v_rev, &CarInputs::default(), 1.0 / 60.0);
+            if evs
+                .iter()
+                .any(|e| matches!(e, StageEvent::IncidentSpeech(IncidentSpeechKind::WrongWay)))
+            {
+                saw_wrong_way = true;
+            }
+        }
+        assert!(!sess.wrong_way_active, "BTB stage must suppress wrong_way_active");
+        assert!(!saw_wrong_way, "BTB stage must suppress WrongWay audio callout");
+        assert!(
+            matches!(sess.phase, StagePhase::Running),
+            "BTB stage must suppress off-stage auto-retire"
+        );
     }
 }

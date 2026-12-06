@@ -3554,10 +3554,14 @@ fn sync_renderer_to_sim_localized(
         }
     };
     renderer.set_start_clock_state(clock_state);
+    let lat_g = ((st.forward_speed_mps * st.angular_vel_phys.z) / 9.81).clamp(-2.0, 2.0);
+    let vert_g = (st.linear_vel_phys.z / 9.81).clamp(-1.5, 1.5);
+    let long_g = (rig.last_inputs.throttle * 0.55 - rig.last_inputs.brake * 1.15).clamp(-2.0, 1.5);
     renderer.set_driver_anim_input(DriverAnimInput {
         steer_wheel_angle_rad: st.steer_wheel_angle_rad,
         gear_shift_timer_s: rig.gear_shift_timer_s,
         handbrake_01: rig.last_inputs.handbrake,
+        shake_accel_local: [lat_g, vert_g, long_g],
     });
     renderer.evaluate_stage_animation_triggers(
         rig.session.projection.distance_m,
@@ -3903,6 +3907,7 @@ fn sync_renderer_to_replay_pose_localized(
         steer_wheel_angle_rad: steer_wheel_rad,
         gear_shift_timer_s: rrig.gear_shift_timer_s,
         handbrake_01: pose.frame.handbrake,
+        shake_accel_local: [0.0; 3],
     });
     renderer.set_vehicle_lights(VehicleLightState {
         brake: pose.frame.brake > 0.05,

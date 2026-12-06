@@ -85,7 +85,7 @@ struct DrawUniform {
     inst_flags: vec4<f32>,
     // Linear UV scroll rates (units/s) for `GeomBlocks` `RL*Anim.vso` (`HedgeHog3D.dll!0x10035013`): xy=uv0, zw=uv1
     uv_scroll_01: vec4<f32>,
-    // xy: uv3 (specular) scroll rate (units/s), zw: reserved
+    // xy: uv3 (specular) scroll rate (units/s), z: CookTorranceB (default 1.3), w: CookTorranceM (default 35.0)
     uv_scroll_spec: vec4<f32>,
     // Retail `CShaderCarBase` per-material constants `[FresnelMin, FresnelMax, FresnelPower, CookTorranceKs]`.
     car_shader_params: vec4<f32>,
@@ -239,6 +239,58 @@ fn eval_retail_scattering(v_to_cam: vec3<f32>, view_z: f32, scale_c66x: f32) -> 
     return res;
 }
 
+// Exact `rbr_rx.dll!0x100198b0` / `0x10019c70` / `RX_CONTENT/COMMON/FX/scattering.h:16-47`
+// atmospheric scattering & linear fog evaluated in gamma-encoded sRGB space (`scatter_mode == 2u`).
+fn eval_btb_rx_scattering(
+    world_pos: vec3<f32>,
+    sun_l: vec3<f32>,
+    lit_rgb_linear: vec3<f32>,
+    day_scale: f32,
+    night: f32,
+) -> vec3<f32> {
+    let v_eye_vert = frame.eye_pos.xyz - world_pos;
+    let dist = length(v_eye_vert);
+    let eye_dir = select(vec3<f32>(0.0, 1.0, 0.0), v_eye_vert / dist, dist > 1e-5);
+    let cos_theta = max(0.0, dot(sun_l, eye_dir));
+    let phase1 = cos_theta * cos_theta + 1.0;
+
+    let brm = frame.scatter_brm_c61.xyz;
+    // `scattering.h:23-24`: `extinction = -vBetaRayleighMie * dist * (1/ln 2); extinction = exp(-extinction)`
+    let ex_arg = clamp(brm * dist * 1.44269504, vec3<f32>(0.0), vec3<f32>(20.0));
+    let ext_exp = exp(ex_arg);
+
+    let denom = frame.scatter_hg_c63.z * cos_theta + frame.scatter_hg_c63.y;
+    let phase2 = select(
+        frame.scatter_hg_c63.x * pow(max(denom, 1e-5), -1.5),
+        0.0,
+        abs(frame.scatter_hg_c63.x) < 1e-6 || denom <= 1e-5,
+    );
+    let safe_brm = select(brm, vec3<f32>(1.0), abs(brm) < vec3<f32>(1e-10));
+    let sun_term = frame.scatter_sun_c55.rgb * frame.scatter_sun_c55.w;
+    // `scattering.h:33-38, 45`: `temp = 1 - ext_exp` -> `-inscatter = (mie+rayleigh)*(ext_exp-1)/brm * insc_mult * sun`
+    let neg_inscatter = select(
+        (frame.scatter_beta_dr_c59.rgb * phase1 + frame.scatter_beta_dm_c60.rgb * phase2)
+            * ((ext_exp - vec3<f32>(1.0)) / safe_brm)
+            * (frame.scatter_terr_c56.w * sun_term),
+        vec3<f32>(0.0),
+        abs(brm) < vec3<f32>(1e-10),
+    );
+    let ext_sat = clamp(ext_exp * sun_term, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    let fog_start = frame.retail_fog_color.w;
+    let fog_end2 = frame.retail_fog_params.x * 2.0;
+    let fog = clamp((fog_end2 - dist) / max(fog_end2 - fog_start, 1.0), 0.0, 1.0);
+    let fog_day_srgb = frame.retail_fog_color.rgb * pow(day_scale, 1.0 / 2.2);
+    let fog_col_srgb = mix(fog_day_srgb, vec3<f32>(0.06, 0.07, 0.11), smoothstep(0.0, 1.0, night));
+
+    var res_srgb = pow(clamp(lit_rgb_linear, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    res_srgb = mix(fog_col_srgb, res_srgb, fog);
+    res_srgb *= ext_sat;
+    res_srgb += clamp(neg_inscatter * pow(day_scale, 1.0 / 2.2), vec3<f32>(0.0), vec3<f32>(0.25));
+    res_srgb = clamp(res_srgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    return pow(res_srgb, vec3<f32>(2.2));
+}
+
 // ---- Procedural Sky Pass (fullscreen triangle) ----
 
 struct SkyOut {
@@ -373,9 +425,16 @@ fn vs_main(in: VsIn, inst: InstIn) -> VsOut {
     if (draw.inst_flags.z > 0.5) {
         let sun_l = normalize(frame.sun_dir.xyz);
         let ndl = max(dot(world_n, sun_l), 0.0);
-        let hemi = world_n.y * 0.5 + 0.5;
-        let shade = clamp(0.42 + 0.42 * ndl + 0.20 * hemi, 0.32, 1.0);
-        v_color = vec4<f32>(shade, shade, shade, in.color.a);
+        if (frame.cam_fwd.w > 1.5) {
+            // Exact `BTB_Diffuse*.fx` per-material ambient + sun (`rbr_rx.dll!0x10015890`),
+            // matching non-instanced BTB batches and `BTB_DiffuseBump/Specular*.fx` identically.
+            let btb_shade = clamp(draw.spec_color.rgb + vec3<f32>(ndl), vec3<f32>(0.0), vec3<f32>(1.0));
+            v_color = vec4<f32>(btb_shade, in.color.a);
+        } else {
+            let hemi = world_n.y * 0.5 + 0.5;
+            let shade = clamp(0.42 + 0.42 * ndl + 0.20 * hemi, 0.32, 1.0);
+            v_color = vec4<f32>(shade, shade, shade, in.color.a);
+        }
     }
 
     let anim_t = frame.env_params.w;
@@ -764,7 +823,13 @@ fn shade_surface(
         let mat_ka = select(1.0, max(draw.spec_color.r, 0.05), has_mat_scales);
         let mat_kd = select(1.0, max(draw.spec_color.g, 0.05), has_mat_scales);
         let mat_kf = select(1.0, max(draw.spec_color.b, 0.0), has_mat_scales);
-        let amb_lin = pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * (frame.ambient_color.w * mat_ka);
+        // Retail `CShaderCarBase` (`HedgeHog3D.dll!0x1007ba92..0x1007bc34`):
+        // `c80.x = Ka * max(sun_vis, 0.7) * amb_scale`, `c80.y = Kd * diff_scale * sun_vis`,
+        // `c79.x = CookTorranceKs * sun_vis^2`.
+        let car_sun_vis = clamp(1.0 - frame.fog_params.z * 0.75, 0.0, 1.0)
+            * (1.0 - smoothstep(0.15, 0.70, night));
+        let amb_lin = pow(frame.ambient_color.rgb, vec3<f32>(2.2))
+            * (frame.ambient_color.w * mat_ka * max(car_sun_vis, 0.7));
         let sky_tint = mix(vec3<f32>(sky_horiz_luma), sky_horiz_lin, 0.30);
         let sky_amb = (amb_lin * 0.38 + sky_tint * 0.16) * day_scale + vec3<f32>(0.015, 0.018, 0.028) * night;
         let ground_amb = vec3<f32>(0.08, 0.08, 0.075) * day_scale * mat_ka;
@@ -773,7 +838,7 @@ fn shade_surface(
         let ambient = select(flat_amb, mix(ground_amb, sky_amb, hemi), use_hemi);
 
         let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2))
-            * (frame.diffuse_color.w * mat_kd * ndl * 0.88 * shadow_vis * day_scale);
+            * (frame.diffuse_color.w * mat_kd * ndl * 0.88 * shadow_vis * max(car_sun_vis, 0.12) * day_scale);
         let head_lit = evaluate_headlights(in.world_pos, n_geom, v, lit_surface, wetness);
         let raw_emissive = draw.spec_color.w;
         let headlight_on = select(
@@ -806,8 +871,16 @@ fn shade_surface(
             // `CarTexture` / `CarTire` / `CarTextureNoDirt` / `CarColor*`: ZERO specular, ZERO EnvCube.
         } else {
             let base_gloss = max(draw.extra.y, 12.0);
-            let shininess = base_gloss * (1.0 + wetness * 0.40);
-            let spec_pow = pow(max(dot(n_geom, h), 0.0), shininess) * shadow_vis * day_scale;
+            let ct_b = select(1.3, draw.uv_scroll_spec.z, draw.uv_scroll_spec.z > 0.001);
+            let ct_m = select(35.0, draw.uv_scroll_spec.w, draw.uv_scroll_spec.w > 0.001);
+            // Retail `CShaderCarBase` (`0x1007b55d`, `0x1007ba92`): `CookTorranceM` controls lobe
+            // tightness (`inv_m2 = 1 / m^2`) and `CookTorranceB` + `sun_vis^2` scale specular gain.
+            let m_tight = clamp(ct_m / 35.0, 0.35, 2.5);
+            let shininess = base_gloss * m_tight * (1.0 + wetness * 0.40);
+            let ct_b_scale = clamp(ct_b / 1.3, 0.15, 3.0);
+            let spec_sun = max(car_sun_vis * car_sun_vis, 0.04);
+            let spec_pow = pow(max(dot(n_geom, h), 0.0), shininess)
+                * shadow_vis * spec_sun * ct_b_scale * day_scale;
             let ndv = clamp(dot(n_geom, v), 0.0, 1.0);
             let fmin = draw.car_shader_params.x;
             let fmax = draw.car_shader_params.y;
@@ -947,17 +1020,30 @@ fn shade_surface(
             use_bump,
         );
         let ndl = max(dot(n_eff, sun_l), 0.0);
-        let hemi = n_eff.y * 0.5 + 0.5;
-        let amb = pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * ((0.48 + 0.22 * hemi) * day_scale)
-            + vec3<f32>(0.012, 0.014, 0.022) * night;
-        let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * (ndl * 0.72 * shadow_vis * day_scale);
+        var btb_base_lit: vec3<f32>;
+        if (scatter_mode == 2u) {
+            // Exact `BTB_Diffuse*.fx` unified lighting (`rbr_rx.dll!0x10015890`, `0x10015600`):
+            // `color.xyz *= saturate(material.ambient + max(0, dot(N, -SunDir)))` in sRGB space.
+            let mat_amb = clamp(draw.spec_color.rgb, vec3<f32>(0.0), vec3<f32>(2.0));
+            let srgb_light = clamp(mat_amb + vec3<f32>(ndl * shadow_vis), vec3<f32>(0.0), vec3<f32>(1.0));
+            btb_base_lit = pow(srgb_light, vec3<f32>(2.2)) * day_scale
+                + vec3<f32>(0.012, 0.014, 0.022) * night;
+        } else {
+            let hemi = n_eff.y * 0.5 + 0.5;
+            let amb = pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * ((0.48 + 0.22 * hemi) * day_scale)
+                + vec3<f32>(0.012, 0.014, 0.022) * night;
+            let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * (ndl * 0.72 * shadow_vis * day_scale);
+            btb_base_lit = amb + diff;
+        }
         var spec_term = vec3<f32>(0.0);
         if (use_spec) {
             let sp = pow(max(dot(n_eff, h), 0.0), max(draw.extra.y, 1.0));
-            // `BTB_DiffuseSpecular.fx` / `BTB_DiffuseBumpSpecular.fx` uses `specularLevel = 0.5`.
-            spec_term = s3.rgb * draw.spec_color.rgb * (sp * 0.5 * shadow_vis * day_scale);
+            // Exact `BTB_DiffuseSpecular.fx:109-121` & `BTB_DiffuseBumpSpecular.fx:143-163`:
+            // `tex2D(specularMap, uvSpec) * pow(max(0, dot(N, H)), SpecularPower) * 0.5`
+            // (INI `SpecularColor` is NEVER multiplied!).
+            spec_term = s3.rgb * (sp * 0.5 * shadow_vis * day_scale);
         }
-        var btb_rgb = surface * (amb + diff) + spec_term;
+        var btb_rgb = surface * btb_base_lit + spec_term;
         if (wetness > 0.01 && draw.extra.x < 0.5 && draw.flags.y < 0.5) {
             let up_facing = smoothstep(0.72, 0.97, n_eff.y);
             let greenness = clamp((surface.g - max(surface.r, surface.b)) * 4.5, 0.0, 1.0);
@@ -1176,6 +1262,10 @@ fn shade_surface(
                 let fog_lin = mix(fog_day, vec3<f32>(0.005, 0.007, 0.014), smoothstep(0.0, 1.0, night));
                 final_rgb = mix(lit_rgb, fog_lin, fog_t);
             }
+        } else if (scatter_mode == 2u) {
+            // Exact `rbr_rx.dll!0x100198b0` / `RX_CONTENT/COMMON/FX/scattering.h` linear fog +
+            // Hoffman-Preetham extinction + `clamp(-inscatter, 0.0, 0.25)` for all BTB geometry.
+            final_rgb = eval_btb_rx_scattering(in.world_pos, sun_l, lit_rgb, day_scale, night);
         } else {
             let dist = length(in.world_pos - frame.eye_pos.xyz);
             let fog_start = frame.fog_color.w;

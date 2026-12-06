@@ -250,6 +250,9 @@ pub struct DriverAnimInput {
     pub gear_shift_timer_s: f32,
     /// Normalized handbrake pull (`0.0..=1.0`).
     pub handbrake_01: f32,
+    /// Car-local inertial acceleration `[lat_g, vert_g, long_g]` driving `CSigIncarShake`
+    /// clamped spine (`B_spine01`/`B_spine02`) and head (`B_head`) sway (`LocoMotion.dll!0x10023000`).
+    pub shake_accel_local: [f32; 3],
 }
 
 /// Live world-space bone poses extracted from the active Rescue Helicopter rig
@@ -3212,124 +3215,137 @@ impl Renderer {
             }
 
             let mut use_elapsed = false;
-            let (active_anim, sample_time, looping) = match ch.behavior {
+            let mut active_anim: Option<&rbr_formats::sga::SgaAnimation> = None;
+            let mut sample_time = 0.0f32;
+            let mut looping = false;
+            let posed_meshes = match ch.behavior {
                 CharacterBehaviorKind::InteriorDriver => {
-                    // Map `LM_Driver.ini` frames (`30 fps`) directly onto `SGA/richard.sga`:
-                    // handbrake pull -> frames 30..40; gearshift pulse -> frames 15..25;
-                    // normal steering -> frame 5 modulated smoothly by steering angle.
-                    let t = if drv.handbrake_01 > 0.12 {
-                        let a = ((drv.handbrake_01 - 0.12) / 0.88).clamp(0.0, 1.0);
-                        (lm.frame_handbrake_start
-                            + (lm.frame_handbrake_pulled - lm.frame_handbrake_start) * a)
-                            / 30.0
-                    } else if drv.gear_shift_timer_s > 0.0 {
-                        let dur = (lm.len_steer_to_gear + lm.len_gear_to_pushed).max(0.2);
-                        let phase = (1.0 - (drv.gear_shift_timer_s / dur).clamp(0.0, 1.0)) * 2.0;
-                        let tri = if phase <= 1.0 { phase } else { 2.0 - phase };
-                        (lm.frame_gear_start
-                            + (lm.frame_gear_pushed - lm.frame_gear_start) * tri.clamp(0.0, 1.0))
-                            / 30.0
-                    } else {
-                        let max_rad = lm.max_steeringwheel_deg.max(20.0).to_radians();
-                        let norm_steer = (drv.steer_wheel_angle_rad / max_rad).clamp(-1.0, 1.0);
-                        // In `SGA/richard.sga` (verified per-frame): frame 0 (`0.0s`) = full left
-                        // lock (`steer > 0`), frame 5 (`Normal = 0.167s`) = straight ahead, frame 10
-                        // (`0.333s`) = full right lock (`steer < 0`).
-                        let center_t = lm.frame_normal / 30.0;
-                        (center_t - norm_steer * center_t).clamp(0.0, center_t * 2.0)
-                    };
-                    (ch.animation.as_ref(), t, false)
+                    // Exact `LocoMotion.dll!0x10022e30` / `0x10022b90` / `0x10022380` / `0x10023000`:
+                    // keeps left hand locked to steering wheel, drives right arm along `LM_Driver.ini`
+                    // cubic Bezier curves, applies clamped `CSigIncarShake` to `B_spine01`/`B_spine02`/`B_head`,
+                    // and re-anchors both hands with analytical 2-bone arm IK.
+                    crate::driver_ik::evaluate_driver_pose_with_ik(
+                        &ch.character,
+                        ch.animation.as_ref(),
+                        lm,
+                        drv,
+                        ch.unit_scale,
+                    )
                 }
                 CharacterBehaviorKind::InteriorCoDriver => {
-                    (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
+                    // Exact `LocoMotion.dll!0x1001e360` (`14.133 s` wrap) + `0x10023000` `InCarShake`.
+                    crate::driver_ik::evaluate_codriver_pose_with_shake(
+                        &ch.character,
+                        ch.animation.as_ref(),
+                        elapsed_s,
+                        ch.time_offset_s,
+                        drv,
+                        ch.unit_scale,
+                    )
                 }
-                CharacterBehaviorKind::TracksideReactive | CharacterBehaviorKind::WildlifeHazard => {
-                    if let (Some(trig_t), Some(act)) = (ch.triggered_elapsed_s, ch.action_animation.as_ref()) {
-                        let dt_trig = (elapsed_s - trig_t).max(0.0);
-                        (Some(act), dt_trig, false)
-                    } else {
-                        (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
-                    }
-                }
-                CharacterBehaviorKind::StartMarshal => {
-                    if self.start_clock_state.active {
-                        let dur = ch.animation.as_ref().map_or(0.0, |a| a.duration().max(0.0));
-                        if self.start_clock_state.green_light {
-                            (ch.animation.as_ref(), dur, false)
-                        } else {
-                            let rem_s = self.start_clock_state.minutes as f32 * 60.0
-                                + self.start_clock_state.seconds as f32
-                                + self.start_clock_state.centiseconds as f32 * 0.01;
-                            let frac = (1.0 - rem_s.clamp(0.0, 5.0) / 5.0).clamp(0.0, 1.0);
-                            (ch.animation.as_ref(), frac * dur, false)
+                _ => {
+                    let (anim_ref, t_s, lp) = match ch.behavior {
+                        CharacterBehaviorKind::TracksideReactive
+                        | CharacterBehaviorKind::WildlifeHazard => {
+                            if let (Some(trig_t), Some(act)) =
+                                (ch.triggered_elapsed_s, ch.action_animation.as_ref())
+                            {
+                                let dt_trig = (elapsed_s - trig_t).max(0.0);
+                                (Some(act), dt_trig, false)
+                            } else {
+                                (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
+                            }
                         }
+                        CharacterBehaviorKind::StartMarshal => {
+                            if self.start_clock_state.active {
+                                let dur =
+                                    ch.animation.as_ref().map_or(0.0, |a| a.duration().max(0.0));
+                                if self.start_clock_state.green_light {
+                                    (ch.animation.as_ref(), dur, false)
+                                } else {
+                                    let rem_s = self.start_clock_state.minutes as f32 * 60.0
+                                        + self.start_clock_state.seconds as f32
+                                        + self.start_clock_state.centiseconds as f32 * 0.01;
+                                    let frac = (1.0 - rem_s.clamp(0.0, 5.0) / 5.0).clamp(0.0, 1.0);
+                                    (ch.animation.as_ref(), frac * dur, false)
+                                }
+                            } else {
+                                (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
+                            }
+                        }
+                        CharacterBehaviorKind::StaticLoop => {
+                            (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
+                        }
+                        CharacterBehaviorKind::CarFlipSpectator { .. } => {
+                            let dur = ch
+                                .action_animation
+                                .as_ref()
+                                .map_or(3.0, |a| a.duration().max(0.1));
+                            if ch.event_elapsed_s < dur || ch.animation.is_none() {
+                                (
+                                    ch.action_animation.as_ref(),
+                                    ch.event_elapsed_s.min(dur),
+                                    false,
+                                )
+                            } else {
+                                (ch.animation.as_ref(), ch.event_elapsed_s - dur, true)
+                            }
+                        }
+                        CharacterBehaviorKind::BirdStrike { .. } => {
+                            let strike_a_dur = ch
+                                .action_animation
+                                .as_ref()
+                                .map_or(0.5, |a| a.duration().max(0.1));
+                            if ch.birdstrike_stage == 1 {
+                                (ch.action_animation.as_ref(), ch.event_elapsed_s, false)
+                            } else if ch.birdstrike_stage == 2 {
+                                (
+                                    ch.secondary_action_animation.as_ref(),
+                                    (ch.event_elapsed_s - strike_a_dur).max(0.0),
+                                    false,
+                                )
+                            } else {
+                                (ch.animation.as_ref(), 0.0, false)
+                            }
+                        }
+                        CharacterBehaviorKind::RescueHelicopter => {
+                            use_elapsed = true;
+                            let fly_in_dur = ch
+                                .action_animation
+                                .as_ref()
+                                .map_or(21.333, |a| a.duration().max(1.0));
+                            let takeoff_dur = ch
+                                .secondary_action_animation
+                                .as_ref()
+                                .map_or(16.0, |a| a.duration().max(1.0));
+                            if ch.event_elapsed_s < fly_in_dur {
+                                (ch.action_animation.as_ref(), ch.event_elapsed_s, false)
+                            } else if ch.event_elapsed_s < fly_in_dur + takeoff_dur
+                                && ch.secondary_action_animation.is_some()
+                            {
+                                (
+                                    ch.secondary_action_animation.as_ref(),
+                                    ch.event_elapsed_s - fly_in_dur,
+                                    false,
+                                )
+                            } else {
+                                (ch.animation.as_ref(), ch.event_elapsed_s, true)
+                            }
+                        }
+                        CharacterBehaviorKind::InteriorDriver
+                        | CharacterBehaviorKind::InteriorCoDriver => unreachable!(),
+                    };
+                    active_anim = anim_ref;
+                    sample_time = t_s;
+                    looping = lp;
+                    if use_elapsed {
+                        ch.character
+                            .evaluate_pose_elapsed(active_anim, sample_time, looping, ch.unit_scale)
                     } else {
-                        (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
+                        ch.character
+                            .evaluate_pose(active_anim, sample_time, looping, ch.unit_scale)
                     }
                 }
-                CharacterBehaviorKind::StaticLoop => {
-                    (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true)
-                }
-                CharacterBehaviorKind::CarFlipSpectator { .. } => {
-                    let dur = ch
-                        .action_animation
-                        .as_ref()
-                        .map_or(3.0, |a| a.duration().max(0.1));
-                    if ch.event_elapsed_s < dur || ch.animation.is_none() {
-                        (ch.action_animation.as_ref(), ch.event_elapsed_s.min(dur), false)
-                    } else {
-                        (ch.animation.as_ref(), ch.event_elapsed_s - dur, true)
-                    }
-                }
-                CharacterBehaviorKind::BirdStrike { .. } => {
-                    let strike_a_dur = ch
-                        .action_animation
-                        .as_ref()
-                        .map_or(0.5, |a| a.duration().max(0.1));
-                    if ch.birdstrike_stage == 1 {
-                        (ch.action_animation.as_ref(), ch.event_elapsed_s, false)
-                    } else if ch.birdstrike_stage == 2 {
-                        (
-                            ch.secondary_action_animation.as_ref(),
-                            (ch.event_elapsed_s - strike_a_dur).max(0.0),
-                            false,
-                        )
-                    } else {
-                        (ch.animation.as_ref(), 0.0, false)
-                    }
-                }
-                CharacterBehaviorKind::RescueHelicopter => {
-                    use_elapsed = true;
-                    let fly_in_dur = ch
-                        .action_animation
-                        .as_ref()
-                        .map_or(21.333, |a| a.duration().max(1.0));
-                    let takeoff_dur = ch
-                        .secondary_action_animation
-                        .as_ref()
-                        .map_or(16.0, |a| a.duration().max(1.0));
-                    if ch.event_elapsed_s < fly_in_dur {
-                        (ch.action_animation.as_ref(), ch.event_elapsed_s, false)
-                    } else if ch.event_elapsed_s < fly_in_dur + takeoff_dur
-                        && ch.secondary_action_animation.is_some()
-                    {
-                        (
-                            ch.secondary_action_animation.as_ref(),
-                            ch.event_elapsed_s - fly_in_dur,
-                            false,
-                        )
-                    } else {
-                        (ch.animation.as_ref(), ch.event_elapsed_s, true)
-                    }
-                }
-            };
-
-            let posed_meshes = if use_elapsed {
-                ch.character
-                    .evaluate_pose_elapsed(active_anim, sample_time, looping, ch.unit_scale)
-            } else {
-                ch.character
-                    .evaluate_pose(active_anim, sample_time, looping, ch.unit_scale)
             };
 
             // Cache live world-space `"default"` and `"Stretcher"` bone poses for Rescue Helicopter.
@@ -6487,7 +6503,12 @@ fn build_scene_gpu_resources(
             ],
             inst_flags: [0.0, 0.0, 0.0, d.car_wear_flags as f32],
             uv_scroll_01: d.uv_scroll_01,
-            uv_scroll_spec: [d.uv_scroll_spec[0], d.uv_scroll_spec[1], 0.0, 0.0],
+            uv_scroll_spec: [
+                d.uv_scroll_spec[0],
+                d.uv_scroll_spec[1],
+                d.car_cook_torrance_bm[0],
+                d.car_cook_torrance_bm[1],
+            ],
             car_shader_params: d.car_shader_params,
         };
         let uniform_offset = intern_uniform(&u);

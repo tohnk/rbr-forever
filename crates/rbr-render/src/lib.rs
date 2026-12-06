@@ -5,6 +5,7 @@ pub mod asset_cache;
 pub mod btb_loader;
 pub mod camera;
 pub mod car_loader;
+pub mod driver_ik;
 pub mod effects;
 pub mod env_cubemap;
 pub mod fence_cloth;
