@@ -364,8 +364,12 @@ pub struct VehicleState {
     pub last_shift_crunched: bool,
     /// Retail gearbox crunch audio amplitude (`RBR!0x00509210`, `0.0` when not crunching).
     pub last_crunch_amplitude: f32,
-    /// `true` on frames where ALS exhaust afterburn fired a cylinder backfire (`RBR!0x0050e470`, `0x0051845e`).
+    /// `true` on frames where ALS exhaust afterburn or rev-limiter overrun fired a backfire pop (`RBR!0x0050e520`).
     pub als_backfire_active: bool,
+    /// Exhaust backfire pop audio intensity (`0.0..=1.0`, `0.0` when inactive).
+    pub als_backfire_intensity: f32,
+    /// Configured engine redline RPM (`RPMLimit`), exposed for redline-scaled audio/events.
+    pub engine_rpm_limit: f32,
     /// `true` while an H-shifter clutch-bite miss-shift is actively grinding gears (`RBRControls.dll`).
     pub gear_grinding: bool,
     /// Normalized live gear-grinding intensity in `[0.0, 1.0]`.
@@ -464,6 +468,8 @@ impl Default for VehicleState {
             last_shift_crunched: false,
             last_crunch_amplitude: 0.0,
             als_backfire_active: false,
+            als_backfire_intensity: 0.0,
+            engine_rpm_limit: 8_000.0,
             gear_grinding: false,
             gear_grind_intensity: 0.0,
             gear_grind_pitch: 0.0,
@@ -958,6 +964,11 @@ impl VehicleSim {
             self.powertrain.low_rpm_steps = self.powertrain.low_rpm_steps.max(120);
             self.powertrain.starter_active = false;
         }
+        for c in 0..4 {
+            if damage.cylinder_damage[c] <= 0.0 {
+                self.powertrain.cyl_gasket_survival[c] = 1.0;
+            }
+        }
         for i in 0..4 {
             self.state.wheels[i].damper_fade = damage.damper_fade[i];
         }
@@ -983,10 +994,10 @@ impl VehicleSim {
         self.set_damage(damage);
     }
 
-    /// Sets the `[NGP] headGasketDurability` divisor (`NGP.dll!0x100e73a0`, clamped `>= 1.0`).
+    /// Sets the `[NGP] headGasketDurability` divisor (`NGP.dll!0x100e73a0`, `>= 1.0`, unclamped).
     pub fn set_head_gasket_durability(&mut self, durability: f32) {
         if durability.is_finite() {
-            self.config.engine.head_gasket_durability = durability.clamp(1.0, 1000.0);
+            self.config.engine.head_gasket_durability = durability.max(1.0);
         }
     }
 
@@ -1369,6 +1380,12 @@ impl VehicleSim {
             self.powertrain.front_diff_lock_nm = 0.0;
             self.powertrain.rear_diff_lock_nm = 0.0;
             self.powertrain.last_shift_crunched = false;
+            self.powertrain.last_crunch_amplitude = 0.0;
+            self.powertrain.als_backfire_active = false;
+            self.powertrain.als_backfire_intensity = 0.0;
+            self.powertrain.cyl_backfire = [false; 4];
+            self.powertrain.als_exhaust_energy_j = 0.0;
+            self.powertrain.cyl_firing = [true; 4];
             self.powertrain.reset_clutch_bite_runtime();
             self.powertrain.last_rejected_gear = None;
             self.powertrain.held_direct_gear = None;
@@ -1452,6 +1469,8 @@ impl VehicleSim {
             last_shift_crunched: false,
             last_crunch_amplitude: 0.0,
             als_backfire_active: false,
+            als_backfire_intensity: 0.0,
+            engine_rpm_limit: self.config.engine.rpm_limit,
             gear_grinding: false,
             gear_grind_intensity: 0.0,
             gear_grind_pitch: 0.0,
@@ -1560,6 +1579,8 @@ impl VehicleSim {
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
         self.state.last_crunch_amplitude = self.powertrain.last_crunch_amplitude;
         self.state.als_backfire_active = self.powertrain.als_backfire_active;
+        self.state.als_backfire_intensity = self.powertrain.als_backfire_intensity;
+        self.state.engine_rpm_limit = self.config.engine.rpm_limit;
         self.state.gear_grinding = self.powertrain.gear_grinding;
         self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
         self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
@@ -1639,6 +1660,8 @@ impl VehicleSim {
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
         self.state.last_crunch_amplitude = self.powertrain.last_crunch_amplitude;
         self.state.als_backfire_active = self.powertrain.als_backfire_active;
+        self.state.als_backfire_intensity = self.powertrain.als_backfire_intensity;
+        self.state.engine_rpm_limit = self.config.engine.rpm_limit;
         self.state.gear_grinding = self.powertrain.gear_grinding;
         self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
         self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
@@ -1673,6 +1696,9 @@ impl VehicleSim {
         let mut frame_brake_wall_respawn = false;
         let mut frame_spectator = false;
         let mut frame_shift_crunched = false;
+        let mut frame_crunch_amplitude = 0.0f32;
+        let mut frame_als_backfire = false;
+        let mut frame_als_backfire_intensity = 0.0f32;
         let mut frame_gear_grinding = false;
         let mut frame_grind_intensity = 0.0f32;
         let mut frame_grind_pitch = 0.0f32;
@@ -1685,6 +1711,10 @@ impl VehicleSim {
             frame_brake_wall_respawn |= self.state.brake_wall_respawn_hit;
             frame_spectator |= self.state.spectator_zone_hit;
             frame_shift_crunched |= self.state.last_shift_crunched;
+            frame_crunch_amplitude = frame_crunch_amplitude.max(self.state.last_crunch_amplitude);
+            frame_als_backfire |= self.state.als_backfire_active;
+            frame_als_backfire_intensity =
+                frame_als_backfire_intensity.max(self.state.als_backfire_intensity);
             frame_gear_grinding |= self.state.gear_grinding;
             frame_grind_intensity = frame_grind_intensity.max(self.state.gear_grind_intensity);
             if self.state.gear_grind_pitch > 0.0 {
@@ -1701,12 +1731,18 @@ impl VehicleSim {
             self.state.brake_wall_respawn_hit = frame_brake_wall_respawn;
             self.state.spectator_zone_hit = frame_spectator;
             self.state.last_shift_crunched = frame_shift_crunched;
+            self.state.last_crunch_amplitude = frame_crunch_amplitude;
+            self.state.als_backfire_active = frame_als_backfire;
+            self.state.als_backfire_intensity = frame_als_backfire_intensity;
             self.state.gear_grinding = frame_gear_grinding;
             self.state.gear_grind_intensity = frame_grind_intensity;
             self.state.gear_grind_pitch = frame_grind_pitch;
         } else {
             self.state.last_impact_impulse_ns = 0.0;
             self.state.last_shift_crunched = false;
+            self.state.last_crunch_amplitude = 0.0;
+            self.state.als_backfire_active = false;
+            self.state.als_backfire_intensity = 0.0;
         }
     }
 
@@ -1885,6 +1921,9 @@ impl VehicleSim {
             });
         let mut hits: [Option<crate::collision::SurfaceHit>; 4] = [None, None, None, None];
         let mut dist_from_hubs = [0.0f32; 4];
+        let mut contact_radii = [0.315f32; 4];
+        let mut rim_drops = [0.0f32; 4];
+        let mut center_min_rs = [0.20f32; 4];
         let mut rim_bottomed = [false; 4];
         let mut cur_compressions = [0.0f32; 4];
         let eff_radii: [f32; 4] = std::array::from_fn(|i| {
@@ -1894,7 +1933,19 @@ impl VehicleSim {
 
         for i in 0..4 {
             let wcfg = &self.config.wheels[i];
-            let eff_r = eff_radii[i];
+            let (center_min_r, shoulder_min_r) = compute_wheel_rim_floor_radii(
+                self.wheel_tyres[i].sidewall_height,
+                self.wheel_tyres[i].rim_radius,
+                self.state.wheels[i].spin_angle,
+                self.state.damage.rim_quadrant_damage[i],
+            );
+            let r_wheel = (self.wheel_tyres[i].sidewall_height + self.wheel_tyres[i].rim_radius)
+                .clamp(0.15, 0.55);
+            let rim_intact = (0.20 + (r_wheel - 0.315)).max(0.05);
+            let rim_drop = (rim_intact - center_min_r).max(0.0);
+            rim_drops[i] = rim_drop;
+            center_min_rs[i] = center_min_r;
+            let eff_r = (eff_radii[i] - rim_drop).max(center_min_r);
             let t_lo = wcfg.inner_bump_pos.min(wcfg.outer_droop_pos) - 0.05;
             let t_hi = wcfg.inner_bump_pos.max(wcfg.outer_droop_pos) + 0.02;
             if !self.strut_travel[i].is_finite() {
@@ -1931,14 +1982,8 @@ impl VehicleSim {
                 .tread_width
                 .max(self.wheel_tyres[i].carcass_width)
                 .clamp(0.12, 0.44);
-            let (center_min_r, shoulder_min_r) = compute_wheel_rim_floor_radii(
-                self.wheel_tyres[i].sidewall_height,
-                self.wheel_tyres[i].rim_radius,
-                self.state.wheels[i].spin_angle,
-                self.state.damage.rim_quadrant_damage[i],
-            );
 
-            if let Some((hit, d_loose, _d_contact_radius, bottomed)) = probe_wheel_three_ray_contact(
+            if let Some((hit, d_loose, d_contact_radius, bottomed)) = probe_wheel_three_ray_contact(
                 stage,
                 hub_world,
                 spin_axis_world,
@@ -1949,6 +1994,7 @@ impl VehicleSim {
                 shoulder_min_r,
             ) {
                 dist_from_hubs[i] = d_loose;
+                contact_radii[i] = d_contact_radius;
                 rim_bottomed[i] = bottomed;
                 hits[i] = Some(hit);
             }
@@ -2035,7 +2081,12 @@ impl VehicleSim {
 
         for i in 0..4 {
             let wcfg = &self.config.wheels[i];
-            let eff_r = eff_radii[i];
+            let eff_r = (eff_radii[i] - rim_drops[i]).max(center_min_rs[i]);
+            let rolling_r_for_tyre = if rim_bottomed[i] {
+                contact_radii[i].clamp(center_min_rs[i], wcfg.radius)
+            } else {
+                (wcfg.radius - rim_drops[i]).max(center_min_rs[i])
+            };
             let t_lo = wcfg.inner_bump_pos.min(wcfg.outer_droop_pos) - 0.05;
             let t_hi = wcfg.inner_bump_pos.max(wcfg.outer_droop_pos) + 0.02;
             // Exact `RBR!0x0053dd79..0x0053dde5`: clamp strut travel at start of tick only.
@@ -2170,7 +2221,7 @@ impl VehicleSim {
                         spin_inertia: wcfg.spin_inertia,
                         drive_torque_nm: drv_out.wheel_drive_torque[i],
                         brake_torque_max_nm: drv_out.wheel_brake_torque_max[i],
-                        radius: wcfg.radius,
+                        radius: rolling_r_for_tyre,
                         pressure_pa: wcfg.tyre_pressure_pa,
                         ambient_temp_k,
                         weather_wetness: self.road_wetness,
@@ -2509,7 +2560,9 @@ impl VehicleSim {
             wstate.tyre_pressure_pa = ts.live_pressure_pa(wcfg.tyre_pressure_pa);
             wstate.puncture_state = ts.puncture_state;
             wstate.inflation_ratio = ts.inflation_ratio(wcfg.tyre_pressure_pa);
-            wstate.effective_radius_m = ts.effective_radius(wcfg.radius, wcfg.tyre_pressure_pa);
+            wstate.effective_radius_m =
+                (ts.effective_radius(wcfg.radius, wcfg.tyre_pressure_pa) - rim_drops[i])
+                    .max(center_min_rs[i]);
             wstate.tyre_surface_temp_k = ts.surface_temp_k;
             wstate.tyre_tread_temp_k = ts.tread_temp_k;
             wstate.tyre_carcass_temp_k = ts.carcass_temp_k;
@@ -2683,6 +2736,8 @@ impl VehicleSim {
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
         self.state.last_crunch_amplitude = self.powertrain.last_crunch_amplitude;
         self.state.als_backfire_active = self.powertrain.als_backfire_active;
+        self.state.als_backfire_intensity = self.powertrain.als_backfire_intensity;
+        self.state.engine_rpm_limit = self.config.engine.rpm_limit;
         self.state.gear_grinding = self.powertrain.gear_grinding;
         self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
         self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
@@ -2930,7 +2985,7 @@ pub fn compute_wheel_rim_floor_radii(
     let d1 = quad_dmg[q1].clamp(0.0, 1.0);
     let dmg0 = d0 + (d1 - d0) * frac;
     let center_min = rim_intact + (rim_collapsed - rim_intact) * dmg0;
-    let shoulder_min = ((1.0 - d1) * rim_intact).max(0.05);
+    let shoulder_min = ((1.0 - dmg0) * rim_intact).max(0.05);
     (center_min, shoulder_min)
 }
 
@@ -2967,12 +3022,55 @@ fn probe_single_wheel_ray(
     let surface_offset =
         hit.material.solid_ground_offset + hit.material.soil_thickness + sine_term;
     let d_loose = d_raw - surface_offset;
-    if d_loose > eff_r {
+    if !d_loose.is_finite() || d_loose > eff_r {
         return None;
     }
     let rim_bottomed = d_loose < min_r;
     let d_contact_radius = d_loose.max(min_r);
     Some((hit, d_loose, d_contact_radius, rim_bottomed))
+}
+
+/// Reconstructs the blended wheel contact normal across two laterally separated ray hits
+/// (`h_inner` at `-l_axis`, `h_outer` at `+l_axis`) per `RBR!0x00539290`: projects ray normals
+/// onto wheel forward `F = U × L`, takes `n_F = max_abs(n_a·F, n_b·F)`, and **replaces** the
+/// `(L, U)` plane components with the unit perpendicular to the actual 3D contact chord
+/// `h_outer.position - h_inner.position` so banked roads are never double-counted and body roll /
+/// camber on flat ground produces exact `0°` lateral tilt.
+///
+/// Provenance: rbr_sse_non4gb:0x00539290
+fn reconstruct_three_ray_secant_normal(
+    h_inner: &crate::collision::SurfaceHit,
+    h_outer: &crate::collision::SurfaceHit,
+    spin_axis_world: Vec3,
+    body_up: Vec3,
+) -> Vec3 {
+    let u_axis = body_up.normalize_or(Vec3::Z);
+    let l_axis = (spin_axis_world - u_axis * spin_axis_world.dot(u_axis))
+        .normalize_or(spin_axis_world.normalize_or(Vec3::X));
+    let f_axis = u_axis.cross(l_axis).normalize_or(Vec3::Y);
+
+    let avg_n = (h_inner.normal + h_outer.normal).normalize_or(u_axis);
+    let n_fa = h_inner.normal.dot(f_axis);
+    let n_fb = h_outer.normal.dot(f_axis);
+    let n_f = if n_fa.abs() >= n_fb.abs() { n_fa } else { n_fb }.clamp(-0.98, 0.98);
+    let perp = (1.0 - n_f * n_f).max(0.0).sqrt();
+
+    let chord = h_outer.position - h_inner.position;
+    let dl = chord.dot(l_axis);
+    let du = chord.dot(u_axis);
+    if !dl.is_finite() || !du.is_finite() || dl.abs() <= 1e-5 {
+        return avg_n;
+    }
+    let mut sec_dir = (l_axis * (-du) + u_axis * dl).normalize_or(u_axis);
+    if sec_dir.dot(u_axis) < 0.0 {
+        sec_dir = -sec_dir;
+    }
+    let n_rec = (f_axis * n_f + sec_dir * perp).normalize_or(avg_n);
+    if n_rec.is_finite() && n_rec.dot(u_axis) > 0.2 {
+        n_rec
+    } else {
+        avg_n
+    }
 }
 
 /// Casts 3 parallel wheel rays (`hub - spin_axis * (tyre_width * 0.5)`, `hub`,
@@ -2993,54 +3091,105 @@ pub fn probe_wheel_three_ray_contact(
     center_min_r: f32,
     shoulder_min_r: f32,
 ) -> Option<(crate::collision::SurfaceHit, f32, f32, bool)> {
-    let half_w = (tyre_width * 0.5).clamp(0.06, 0.22);
+    let safe_tw = if tyre_width.is_finite() {
+        tyre_width
+    } else {
+        0.20
+    };
+    let safe_eff_r = if eff_r.is_finite() && eff_r > 0.05 {
+        eff_r
+    } else {
+        0.315
+    };
+    let safe_c_min = if center_min_r.is_finite() {
+        center_min_r.clamp(0.05, safe_eff_r)
+    } else {
+        0.15f32.min(safe_eff_r)
+    };
+    let safe_s_min = if shoulder_min_r.is_finite() {
+        shoulder_min_r.clamp(0.05, safe_eff_r)
+    } else {
+        0.15f32.min(safe_eff_r)
+    };
+    let half_w = (safe_tw * 0.5).clamp(0.06, 0.22);
     let hit_in = probe_single_wheel_ray(
         stage,
         hub_world - spin_axis_world * half_w,
         body_up,
-        eff_r,
-        shoulder_min_r,
+        safe_eff_r,
+        safe_s_min,
     );
-    let hit_c = probe_single_wheel_ray(stage, hub_world, body_up, eff_r, center_min_r);
+    let hit_c = probe_single_wheel_ray(stage, hub_world, body_up, safe_eff_r, safe_c_min);
     let hit_out = probe_single_wheel_ray(
         stage,
         hub_world + spin_axis_world * half_w,
         body_up,
-        eff_r,
-        shoulder_min_r,
+        safe_eff_r,
+        safe_s_min,
     );
+
+    let blend_pair = |h_inner: crate::collision::SurfaceHit,
+                      d_inner: f32,
+                      rc_inner: f32,
+                      rb_inner: bool,
+                      h_outer: crate::collision::SurfaceHit,
+                      d_outer: f32,
+                      rc_outer: f32,
+                      rb_outer: bool| {
+        let mut blended = if d_outer < d_inner {
+            h_outer.clone()
+        } else {
+            h_inner.clone()
+        };
+        blended.position = 0.5 * (h_inner.position + h_outer.position);
+        blended.normal =
+            reconstruct_three_ray_secant_normal(&h_inner, &h_outer, spin_axis_world, body_up);
+        (
+            blended,
+            0.5 * (d_inner + d_outer),
+            0.5 * (rc_inner + rc_outer),
+            rb_inner || rb_outer,
+        )
+    };
 
     match (hit_in, hit_c, hit_out) {
         (Some((h_in, d_in, rc_in, rb_in)), c_opt, Some((h_out, d_out, rc_out, rb_out))) => {
             let avg_shoulders = 0.5 * (d_in + d_out);
-            let avg_rc = 0.5 * (rc_in + rc_out);
             if let Some((h_c, d_c, rc_c, rb_c)) = c_opt
                 && d_c < avg_shoulders - 1e-5
             {
                 return Some((h_c, d_c, rc_c, rb_c));
             }
-            // `RBR!0x00539290`: blend shoulder normals & tilt toward the steeper lateral road step.
-            // Measure actual terrain height difference `(h_out.position - h_in.position) · body_up`
-            // so static wheel camber on a flat plane never tilts the road normal spuriously!
-            let mid_pos = 0.5 * (h_in.position + h_out.position);
-            let avg_n = (h_in.normal + h_out.normal).normalize_or(body_up);
-            let dz_road = (h_out.position - h_in.position).dot(body_up);
-            let mut blended = if d_out < d_in { h_out } else { h_in };
-            blended.position = mid_pos;
-            let spin_horiz = (spin_axis_world - body_up * spin_axis_world.dot(body_up))
-                .normalize_or(spin_axis_world);
-            let lat_slope = (-dz_road / (2.0 * half_w)).clamp(-0.65, 0.65);
-            let n_tilt = (avg_n + spin_horiz * lat_slope).normalize_or(avg_n);
-            blended.normal = if n_tilt.dot(body_up) > 0.2 {
-                n_tilt
-            } else {
-                avg_n
-            };
-            Some((blended, avg_shoulders, avg_rc, rb_in || rb_out))
+            Some(blend_pair(
+                h_in, d_in, rc_in, rb_in, h_out, d_out, rc_out, rb_out,
+            ))
         }
-        (_, Some(c), _) => Some(c),
-        (Some(in_h), None, None) => Some(in_h),
-        (None, None, Some(out_h)) => Some(out_h),
+        // `RBR!0x0053d520` (`0x53db7f..0x53dc13`): single shoulder + center blends `0.5*(d_c+d_s)`
+        // + secant normal whenever the hitting shoulder is closer (`d_s < d_c`).
+        (Some((h_in, d_in, rc_in, rb_in)), Some((h_c, d_c, rc_c, rb_c)), None) => {
+            if d_in < d_c - 1e-5 {
+                Some(blend_pair(
+                    h_in, d_in, rc_in, rb_in, h_c, d_c, rc_c, rb_c,
+                ))
+            } else {
+                Some((h_c, d_c, rc_c, rb_c))
+            }
+        }
+        (None, Some((h_c, d_c, rc_c, rb_c)), Some((h_out, d_out, rc_out, rb_out))) => {
+            if d_out < d_c - 1e-5 {
+                Some(blend_pair(
+                    h_c, d_c, rc_c, rb_c, h_out, d_out, rc_out, rb_out,
+                ))
+            } else {
+                Some((h_c, d_c, rc_c, rb_c))
+            }
+        }
+        (None, Some(c), None) => Some(c),
+        // `RBR!0x0053d520` (`0x53db9a..0x53dbc7`): single-shoulder-only averages with outer radius
+        // `0.5 * (eff_r + d_s)` (half vertical load when hanging off an edge/ditch).
+        (Some((h_s, d_s, rc_s, rb_s)), None, None) | (None, None, Some((h_s, d_s, rc_s, rb_s))) => {
+            Some((h_s, 0.5 * (safe_eff_r + d_s), 0.5 * (safe_eff_r + rc_s), rb_s))
+        }
         (None, None, None) => None,
     }
 }
@@ -3761,5 +3910,212 @@ mod snapshot_tests {
         );
         assert_eq!(sim.state.linear_vel_phys, Vec3::ZERO, "sub-deadband linear velocity must sleep to zero");
         assert_eq!(sim.state.angular_vel_phys, Vec3::ZERO, "sub-deadband angular velocity must sleep to zero");
+    }
+
+    #[test]
+    fn audit_d_d2_physics_three_ray_rim_als_gasket_crunch_and_durability() {
+        use rbr_formats::col::{Aabb, BvhNode, BvhNodeKind, ColChunk, ColFile, ColTriangle};
+        use rbr_formats::mat::{MaterialMapTile, MaterialSet};
+
+        // D2-1a: Flat horizontal road + 5 deg cornering roll -> MUST return exact 0.00 deg tilt (no phantom roll force).
+        let flat = flat_test_stage(0);
+        let roll = 5.0_f32.to_radians();
+        let body_up_rolled = Vec3::new(-roll.sin(), 0.0, roll.cos());
+        let spin_rolled = Vec3::new(roll.cos(), 0.0, roll.sin());
+        let (hit_flat, _, _, _) = probe_wheel_three_ray_contact(
+            &flat,
+            Vec3::new(0.0, 0.0, 0.25),
+            spin_rolled,
+            body_up_rolled,
+            0.24,
+            0.315,
+            0.20,
+            0.20,
+        )
+        .expect("flat rolled hit");
+        assert!(
+            hit_flat.normal.x.abs() < 1e-4 && (hit_flat.normal.z - 1.0).abs() < 1e-4,
+            "D2-1: flat road under 5 deg roll must stay vertical (0,0,1), got {:?}",
+            hit_flat.normal
+        );
+
+        // D2-1b: Smooth 20 deg banked road + level car -> MUST return exact 20.00 deg normal (no 2x double-count).
+        let bank = 20.0_f32.to_radians();
+        let tan_b = bank.tan();
+        let mk_quad_stage = |verts: Vec<[f32; 3]>| {
+            let chunk = ColChunk {
+                file_offset: 0,
+                version: 4,
+                kind: 1,
+                tree_path: 0,
+                vertices: verts,
+                bvh_nodes: vec![BvhNode {
+                    aabb: Aabb {
+                        min: [-50.0, -50.0, -20.0],
+                        max: [50.0, 50.0, 20.0],
+                    },
+                    flags_raw: 2,
+                    kind: BvhNodeKind::Leaf {
+                        first_tri: 0,
+                        tri_count: 2,
+                    },
+                }],
+                triangles: vec![
+                    ColTriangle {
+                        indices: [0, 1, 2],
+                        flags_raw: 0,
+                        material_maps: [0, 0],
+                        packed_uvs: [0; 6],
+                    },
+                    ColTriangle {
+                        indices: [0, 2, 3],
+                        flags_raw: 0,
+                        material_maps: [0, 0],
+                        packed_uvs: [0; 6],
+                    },
+                ],
+                has_brake_wall: false,
+                brake_wall: None,
+                water_volumes: Vec::new(),
+                wet_water_volumes: Vec::new(),
+            };
+            let mat = MaterialSet {
+                name: "standard dry new".to_string(),
+                maps: vec![MaterialMapTile {
+                    width: 16,
+                    height: 16,
+                    cells: [0u8; 256],
+                }],
+            };
+            StageCollision::from_parts(
+                ColFile {
+                    root: chunk,
+                    subchunks: Vec::new(),
+                },
+                Some(mat),
+                SurfaceDatabase::default(),
+            )
+        };
+        let banked_stage = mk_quad_stage(vec![
+            [-20.0, -20.0, -20.0 * tan_b],
+            [20.0, -20.0, 20.0 * tan_b],
+            [20.0, 20.0, 20.0 * tan_b],
+            [-20.0, 20.0, -20.0 * tan_b],
+        ]);
+        let (hit_bank, _, _, _) = probe_wheel_three_ray_contact(
+            &banked_stage,
+            Vec3::new(0.0, 0.0, 0.25),
+            Vec3::X,
+            Vec3::Z,
+            0.24,
+            0.315,
+            0.20,
+            0.20,
+        )
+        .expect("banked hit");
+        let bank_deg = hit_bank.normal.x.abs().atan2(hit_bank.normal.z).to_degrees();
+        assert!(
+            (bank_deg - 20.0).abs() < 0.15,
+            "D2-1: 20 deg bank must not double-count, got {bank_deg:.2} deg ({:?})",
+            hit_bank.normal
+        );
+
+        // D2-2: `shoulder_min` interpolates smoothly across quadrant boundary (no step discontinuity).
+        let (_, s_before) = compute_wheel_rim_floor_radii(
+            0.115,
+            0.20,
+            std::f32::consts::FRAC_PI_2 - 0.001,
+            [0.0, 1.0, 0.0, 0.0],
+        );
+        let (_, s_after) = compute_wheel_rim_floor_radii(
+            0.115,
+            0.20,
+            std::f32::consts::FRAC_PI_2 + 0.001,
+            [0.0, 1.0, 0.0, 0.0],
+        );
+        assert!(
+            (s_before - s_after).abs() < 0.01,
+            "D2-2: shoulder_min must interpolate continuously across quadrant boundary (before={s_before}, after={s_after})"
+        );
+
+        // D2-3: Single-shoulder-only averages 0.5*(eff_r + d_s), and NaN tyre_width still probes shoulders cleanly.
+        let edge_stage = mk_quad_stage(vec![
+            [0.05, -20.0, 0.0],
+            [20.0, -20.0, 0.0],
+            [20.0, 20.0, 0.0],
+            [0.05, 20.0, 0.0],
+        ]);
+        let (_, d_half, _, _) = probe_wheel_three_ray_contact(
+            &edge_stage,
+            Vec3::new(0.0, 0.0, 0.215),
+            Vec3::X,
+            Vec3::Z,
+            f32::NAN, // must fall back to 0.20 -> half_w=0.10, hitting +0.10 edge only!
+            0.315,
+            0.20,
+            0.20,
+        )
+        .expect("D2-3: NaN tyre_width must still probe +0.10 shoulder cleanly");
+        assert!(
+            (d_half - 0.5 * (0.315 + 0.215)).abs() < 0.02,
+            "D2-3: single-shoulder-only must average 0.5*(eff_r + d_s) (~0.265), got {d_half}"
+        );
+
+        // D2-5 + D2-6 + D2-8: Warm 410 K engine must NOT blow cylinders in 5 s, set_damage resets
+        // cyl_gasket_survival, and last_crunch_amplitude clears on idle ticks & CFH.
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "AuditD2Test".into(),
+            StageSurface::Tarmac,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.engine.is_turbo = true;
+        cfg.engine.als_enabled = true;
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &flat,
+            Vec3::new(0.0, 0.0, 0.6),
+            Vec3::NEG_Y,
+        );
+        sim.set_head_gasket_durability(2_500.0);
+        assert!(
+            (sim.config.engine.head_gasket_durability - 2_500.0).abs() < 1e-3,
+            "D2-6: headGasketDurability must not be capped at 1000"
+        );
+        sim.powertrain.engine_temp_k = 415.0;
+        sim.powertrain.engine_coolant_temp_k = 372.0;
+        for _ in 0..1500 {
+            sim.step_fixed(
+                &flat,
+                CarInputs {
+                    throttle: 1.0,
+                    ..CarInputs::default()
+                },
+                FIXED_DT,
+            );
+        }
+        assert!(
+            sim.state.damage.cylinder_damage.iter().all(|&d| d == 0.0),
+            "D2-5: healthy/warm 415 K engine must not blow cylinders (got {:?})",
+            sim.state.damage.cylinder_damage
+        );
+        sim.powertrain.cyl_gasket_survival = [0.2; 4];
+        sim.set_damage(VehicleDamageState::default());
+        assert_eq!(
+            sim.powertrain.cyl_gasket_survival,
+            [1.0; 4],
+            "D2-6: Service Park repair via set_damage must restore cyl_gasket_survival"
+        );
+        sim.powertrain.last_crunch_amplitude = 0.9;
+        sim.step_fixed(&flat, CarInputs::default(), FIXED_DT);
+        assert_eq!(
+            sim.state.last_crunch_amplitude, 0.0,
+            "D2-8: last_crunch_amplitude must clear to 0.0 on non-crunching ticks"
+        );
     }
 }

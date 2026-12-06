@@ -1497,15 +1497,33 @@ impl StageSession {
             self.prev_gear_idx = vehicle.gear_idx;
         }
 
+        let redline_rpm = if vehicle.engine_rpm_limit.is_finite() && vehicle.engine_rpm_limit > 1_000.0
+        {
+            vehicle.engine_rpm_limit
+        } else {
+            8_000.0
+        };
+        let bov_rpm_thresh = (redline_rpm * 0.5625).min(4_500.0);
+        let overrun_backfire_thresh = redline_rpm * 0.675;
+        if vehicle.als_backfire_active && self.backfire_cooldown_s <= 0.0 {
+            let intensity = if vehicle.als_backfire_intensity > 0.0 {
+                vehicle.als_backfire_intensity.clamp(0.25, 1.0)
+            } else {
+                ((vehicle.engine_rpm - redline_rpm * 0.45) / (redline_rpm * 0.50)).clamp(0.30, 1.0)
+            };
+            events.push(StageEvent::ExhaustBackfire { intensity });
+            self.backfire_cooldown_s = 0.12;
+        }
         if self.prev_throttle > 0.55
             && inputs.throttle < 0.15
-            && vehicle.engine_rpm > 4500.0
+            && vehicle.engine_rpm > bov_rpm_thresh
             && self.bov_cooldown_s <= 0.0
         {
-            let intensity = ((vehicle.engine_rpm - 4000.0) / 3500.0).clamp(0.25, 1.0);
+            let intensity =
+                ((vehicle.engine_rpm - redline_rpm * 0.50) / (redline_rpm * 0.44)).clamp(0.25, 1.0);
             events.push(StageEvent::TurboBlowOff { intensity });
             self.bov_cooldown_s = 0.65;
-            if vehicle.engine_rpm > 5400.0 && self.backfire_cooldown_s <= 0.0 {
+            if vehicle.engine_rpm > overrun_backfire_thresh && self.backfire_cooldown_s <= 0.0 {
                 events.push(StageEvent::ExhaustBackfire { intensity });
                 self.backfire_cooldown_s = 1.1;
             }

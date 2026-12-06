@@ -2076,6 +2076,7 @@ fn resimulate_rpl_to_recording_with_vfs(
     let (pack_name, pack_source) =
         resolve_physics_for_car(&cli.game_root, Some(&car_sgc), cli.physics.as_deref())?;
     let mut car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant)?;
+    car_cfg.engine.head_gasket_durability = load_ngp_head_gasket_durability(&cli.game_root);
     if let Some(setup_path) = &cli.setup_path {
         let setup_doc = CarSetupDoc::load_from_file(setup_path)?;
         car_cfg.apply_setup(&setup_doc);

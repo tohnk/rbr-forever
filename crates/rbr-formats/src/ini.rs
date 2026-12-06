@@ -2471,17 +2471,45 @@ pub fn load_ngp_shift_delta_rpm(game_root: &Path) -> f32 {
     parse_ngp_shift_delta_rpm(&doc)
 }
 
-/// Parses `[NGP] headGasketDurability` from `RichardBurnsRally.ini` (`NGP.dll!0x100e7210`,
-/// `0x100e73a0`; `ReadMe.NGP.txt:126,718`). Default `1.0`, clamped `>= 1.0`.
+/// Parses `[NGP] headGasketDurability` from `RichardBurnsRally.ini` (`NGP.dll!0x100735f0` `atoi`
+/// -> `0x100e7457` `cmp edi, 1; jle`, `0x100e73a0`; `ReadMe.NGP.txt:126,718`).
+///
+/// Matches C `atoi` leading-integer truncation: values `<= 1` or unparseable return `1.0`
+/// (unpatched retail behavior), and positive values `>= 2` are returned unclamped.
 #[must_use]
 pub fn parse_ngp_head_gasket_durability(doc: &IniDoc) -> f32 {
     let Some(raw) = doc.get_unquoted("NGP", "headGasketDurability") else {
         return 1.0;
     };
-    match raw.trim().parse::<f32>() {
-        Ok(v) if v.is_finite() && v >= 1.0 => v.min(1000.0),
-        _ => 1.0,
+    let s = raw.trim_start();
+    let mut chars = s.chars().peekable();
+    let sign = match chars.peek().copied() {
+        Some('-') => {
+            chars.next();
+            -1i64
+        }
+        Some('+') => {
+            chars.next();
+            1i64
+        }
+        _ => 1i64,
+    };
+    let mut acc: i64 = 0;
+    let mut has_digit = false;
+    while let Some(c) = chars.peek().copied() {
+        if let Some(d) = c.to_digit(10) {
+            has_digit = true;
+            acc = acc.saturating_mul(10).saturating_add(i64::from(d));
+            chars.next();
+        } else {
+            break;
+        }
     }
+    if !has_digit {
+        return 1.0;
+    }
+    let val = sign.saturating_mul(acc).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    if val <= 1 { 1.0 } else { val as f32 }
 }
 
 /// Static retail/NGP tyre skid sound threshold when `[NGP]` keys are omitted from
