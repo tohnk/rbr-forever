@@ -101,6 +101,10 @@ pub struct RendererConfig {
     pub color_format: wgpu::TextureFormat,
     /// Hardware multisample anti-aliasing sample count (`4` or `1`).
     pub msaa_samples: u32,
+    /// `[NGP] highQualityCubicEnvironmentMaps` gated by `fixAspectRatio` (`NGP!0x100f1e90`,
+    /// `HedgeHog3D!0x10069f1b`/`0x1006a1b5`): `true` (default) renders Near/Always terrain +
+    /// detail cutout buckets into the `128×128` env cubemap; `false` matches vanilla low-LOD cubemap.
+    pub high_quality_env_cubemap: bool,
 }
 
 impl Default for RendererConfig {
@@ -108,6 +112,7 @@ impl Default for RendererConfig {
         Self {
             color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
             msaa_samples: 4,
+            high_quality_env_cubemap: true,
         }
     }
 }
@@ -455,6 +460,7 @@ pub struct Renderer {
     windscreen_params_override: Option<WindscreenShaderParams>,
     frustum_culling_enabled: bool,
     lod_culling_enabled: bool,
+    high_quality_env_cubemap: bool,
     last_frame_stats: FrameRenderStats,
 
     scene_gpu: Option<SceneGpuResources>,
@@ -1405,6 +1411,7 @@ impl Renderer {
             windscreen_params_override: None,
             frustum_culling_enabled: true,
             lod_culling_enabled: true,
+            high_quality_env_cubemap: config.high_quality_env_cubemap,
             last_frame_stats: FrameRenderStats::default(),
             scene_gpu: Some(scene_gpu),
             instance_gpu_buffer,
@@ -1712,6 +1719,7 @@ impl Renderer {
         RendererConfig {
             color_format: self.color_format,
             msaa_samples: self.msaa_samples,
+            high_quality_env_cubemap: self.high_quality_env_cubemap,
         }
     }
 
@@ -4960,11 +4968,23 @@ impl Renderer {
                                 90.0 * 90.0,
                             ),
                         ];
-                    for (pipe, draw_range, inst_range, dist_sq_cap) in env_buckets {
+                    for (bucket_idx, (pipe, draw_range, inst_range, dist_sq_cap)) in
+                        env_buckets.into_iter().enumerate()
+                    {
+                        // Vanilla `HedgeHog3D!0x10069f1b` (`highQualityCubicEnvironmentMaps=0`)
+                        // skips the secondary detail/cutout object pass in env cubemaps.
+                        if !self.high_quality_env_cubemap && bucket_idx == 4 {
+                            continue;
+                        }
                         let mut pipe_bound = false;
                         for d in &scene_gpu.draws[draw_range] {
+                            let lod_skip = if self.high_quality_env_cubemap {
+                                d.lod == LodClass::Far
+                            } else {
+                                d.lod == LodClass::Near
+                            };
                             if d.hidden
-                                || d.lod == LodClass::Far
+                                || lod_skip
                                 || d.crew_role.is_some()
                                 || d.is_rearview_mirror
                                 || d.is_player_car

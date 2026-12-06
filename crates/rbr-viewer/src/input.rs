@@ -13,7 +13,8 @@ use crate::ffb::{
     ConstantForceController, DEFAULT_FFB_RATE_HZ, compute_constant_force_magnitude,
 };
 use rbr_formats::ini::{
-    IniDoc, InputFilterConfig, InputSettings, parse_input_filter_ini, parse_input_ini,
+    IniDoc, InputFilterConfig, InputSettings, load_ngp_ini_settings, parse_input_filter_ini,
+    parse_input_ini,
 };
 use rbr_formats::profile::{BindAction, ControlBindings};
 use rbr_formats::sim_rig::{
@@ -1173,7 +1174,16 @@ impl InputManager {
                 seq_down_cooldown_s: 0.0,
             };
         }
-        let constant_force = ConstantForceController::probe_native(DEFAULT_FFB_RATE_HZ);
+        let ffb_rate_hz = game_root
+            .map(load_ngp_ini_settings)
+            .map_or(DEFAULT_FFB_RATE_HZ, |ngp| {
+                if ngp.ffb_rate_hz == 0 {
+                    DEFAULT_FFB_RATE_HZ
+                } else {
+                    ngp.ffb_rate_hz.clamp(60, 1000)
+                }
+            });
+        let constant_force = ConstantForceController::probe_native(ffb_rate_hz);
         if let Some(cf_name) = constant_force.device_name() {
             eprintln!(
                 "Constant-force FFB wheel detected: {cf_name} ({} Hz)",

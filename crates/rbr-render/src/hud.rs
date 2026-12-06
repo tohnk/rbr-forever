@@ -7219,8 +7219,10 @@ fn format_compact_speed(speed: f32) -> String {
         format!("{}x", clean.round() as i32)
     } else if ((clean * 10.0) - (clean * 10.0).round()).abs() < 1e-3 {
         format!("{clean:.1}x")
-    } else {
+    } else if ((clean * 100.0) - (clean * 100.0).round()).abs() < 1e-3 {
         format!("{clean:.2}x")
+    } else {
+        format!("{clean:.3}x")
     }
 }
 
