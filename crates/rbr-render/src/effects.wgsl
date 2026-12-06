@@ -197,7 +197,7 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Match main scene atmospheric distance fog (including night fog darkening) & highlight compression.
+    // Match main scene atmospheric distance fog (including night fog darkening) with direct LDR saturate.
     let dist = length(in.world_pos - frame.eye_pos.xyz);
     let fog_start = frame.fog_color.w;
     let fog_end = frame.fog_params.x;
@@ -209,7 +209,5 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
         smoothstep(0.15, 1.0, night),
     );
     let final_rgb = mix(rgb, fog_lin, fog_factor);
-    // Output clamped linear HDR radiance (bloom + GT-Filmic tone mapping run in `postprocess.wgsl`).
-    let hdr_rgb = clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(32.0));
-    return vec4<f32>(hdr_rgb, clamp(alpha, 0.0, 0.92));
+    return vec4<f32>(clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(alpha, 0.0, 0.92));
 }

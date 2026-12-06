@@ -1,18 +1,17 @@
-//! Dynamic time-sliced `128 × 128` `Rgba16Float` 6-face × 5-mip car environment cubemap
+//! Dynamic time-sliced `128 × 128` 6-face × 5-mip car environment cubemap
 //! (`HedgeHog3D.dll!0x10047c70..0x10047ce9`, `0x10069cf0..0x1006a2a0`).
 //!
 //! Renders the live surrounding stage (sky, horizon, terrain, buildings, overhead forest canopy,
 //! weather/overcast/dusk/night) centered on the player's car at 1 face/frame (`10 Hz` @ 60 FPS),
 //! with immediate 6-face priming on scene load, `reload_scene`, `>12 m` teleports/rewinds/scrubs,
-//! or atmosphere/weather/night transitions. Reuses `Renderer`'s existing 1× `Rgba16Float` geometry
-//! pipelines plus a single 4-tap bilinear HDR mipgen pass (`+1` compiled pipeline, `0` rebuilt on reload).
+//! or atmosphere/weather/night transitions. Reuses `Renderer`'s existing 1× LDR geometry
+//! pipelines plus a single 4-tap bilinear mipgen pass (`+1` compiled pipeline, `0` rebuilt on reload).
 
 use std::f32::consts::FRAC_PI_2;
 
 use glam::{Mat4, Vec3};
 
 use crate::camera::FAR_PLANE;
-use crate::postprocess::HDR_FORMAT;
 use crate::scene::Atmosphere;
 
 /// Cubemap face resolution (`128 × 128`, matching retail `HedgeHog3D.dll!0x10047c70`).
@@ -150,16 +149,18 @@ pub(crate) struct EnvCubemapRenderer {
 
 impl EnvCubemapRenderer {
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame_bgl: &wgpu::BindGroupLayout,
         shadow_array_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
+        color_format: wgpu::TextureFormat,
         frame_uniform_size: u64,
     ) -> Self {
         let env_cube_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("car_env_cubemap_hdr"),
+            label: Some("car_env_cubemap"),
             size: wgpu::Extent3d {
                 width: ENV_CUBE_SIZE,
                 height: ENV_CUBE_SIZE,
@@ -168,7 +169,7 @@ impl EnvCubemapRenderer {
             mip_level_count: ENV_CUBE_MIP_COUNT,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: HDR_FORMAT,
+            format: color_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -223,7 +224,7 @@ impl EnvCubemapRenderer {
             ..Default::default()
         });
 
-        // Persistent 1×1×6 black HDR cube fallback bound during cubemap RTT passes so rendering
+        // Persistent 1×1×6 black cube fallback bound during cubemap RTT passes so rendering
         // into `face_mip_views[f][0]` NEVER aliases `env_cube_view` (0 WGPU read/write hazards).
         let default_cube_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("car_env_cubemap_default_black"),
@@ -235,11 +236,11 @@ impl EnvCubemapRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: HDR_FORMAT,
+            format: color_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let zeros = [0u8; 8 * 6];
+        let zeros = [0u8; 4 * 6];
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &default_cube_tex,
@@ -250,7 +251,7 @@ impl EnvCubemapRenderer {
             &zeros,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(8),
+                bytes_per_row: Some(4),
                 rows_per_image: Some(1),
             },
             wgpu::Extent3d {
@@ -349,7 +350,7 @@ impl EnvCubemapRenderer {
                 module: &mip_shader,
                 entry_point: Some("fs_mip"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
+                    format: color_format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],

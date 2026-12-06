@@ -15,7 +15,6 @@ pub mod hud_icons;
 pub mod live_world;
 pub mod mirror;
 pub mod particle_atlas;
-pub mod postprocess;
 pub mod rbrhud;
 pub mod renderer;
 pub mod scene;
@@ -78,8 +77,10 @@ pub use live_world::{
 };
 pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera, virtual_mirror_rect};
 pub use particle_atlas::ShippedSpriteAtlases;
-pub use postprocess::{DepthOfFieldParams, HDR_FORMAT, adapter_supports_hdr_msaa_4x};
-pub use renderer::{DriverAnimInput, RescueHeliPose, Renderer, RendererConfig};
+pub use renderer::{
+    DriverAnimInput, Renderer, RendererConfig, RescueHeliPose, adapter_supports_msaa_4x,
+    sanitize_msaa_samples,
+};
 pub use scene::{
     AnimatedCharacterInstance, Atmosphere, BRAKEDISC_SLOT_BASE, BtbShaderMode, CarCrewAnchors,
     CarLampRole, CarLightDamageState, CarViewScope, CharacterBehaviorKind, CrewRole,

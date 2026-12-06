@@ -1027,12 +1027,8 @@ pub fn load_car_into_scene_with_cache(
             resolve_mesh_light_switch(&mesh_low, parsed_car_ini.as_ref())
         };
         let emissive_boost = match light_switch {
-            Some((CarLightKind::Headlight, true)) if is_interior_mesh => 1.6,
-            Some((CarLightKind::Headlight, true)) => 2.6,
-            Some((CarLightKind::Brake, true)) => 2.4,
-            Some((CarLightKind::Reverse, true)) => 2.0,
-            Some((CarLightKind::Taillight, true)) => 1.5,
-            Some((_, true)) => 1.8,
+            Some((CarLightKind::Headlight, true)) if is_interior_mesh => 1.25,
+            Some((_, true)) => 1.65,
             _ if is_interior_mesh && is_cockpit_cluster_mesh(&mesh_low) => -0.82,
             _ => 0.0,
         };

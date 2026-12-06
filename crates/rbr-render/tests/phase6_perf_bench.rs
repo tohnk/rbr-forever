@@ -719,7 +719,6 @@ fn p6_perf_synthetic_instancing_sorting_hsr_and_reload_parity() {
     let cam = Camera::look_at(Vec3::new(0.0, 3.2, -1.5), Vec3::new(0.0, 1.0, 11.0), 58.0);
     let cfg = RendererConfig {
         msaa_samples: 4,
-        bloom_enabled: true,
         ..RendererConfig::default()
     };
 
@@ -1133,7 +1132,6 @@ fn p6_perf_shipped_bareyo_and_harwood_regression_gate() {
         &harwood_cold,
         RendererConfig {
             msaa_samples: 4,
-            bloom_enabled: true,
             ..RendererConfig::default()
         },
     )
@@ -1331,7 +1329,6 @@ fn p6_perf_shipped_bareyo_and_harwood_regression_gate() {
             &harwood_warm,
             RendererConfig {
                 msaa_samples: 1,
-                bloom_enabled: true,
                 ..RendererConfig::default()
             },
         )

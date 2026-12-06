@@ -1241,9 +1241,7 @@ fn fs_flare(in: VsOut) -> @location(0) vec4<f32> {
     let core = exp(-d * d * 7.5);
     let halo = pow(max(1.0 - d, 0.0), 2.2) * 0.65;
     let intensity = (core + halo) * in.color.a;
-    let col_lin = pow(max(in.color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
-    let hdr_out = min(col_lin * intensity, vec3<f32>(16.0));
-    return vec4<f32>(hdr_out, clamp(intensity, 0.0, 1.0));
+    return vec4<f32>(in.color.rgb * intensity, clamp(intensity, 0.0, 1.0));
 }
 "#;
 
@@ -1836,9 +1834,9 @@ impl LiveWorldRenderer {
                 let r_vec = cam_right * half;
                 let u_vec = cam_up * half;
                 let col = if start_clock_state.green_light {
-                    [0.14, 1.0, 0.22, 2.1 * facing]
+                    [0.14, 1.0, 0.22, 1.65 * facing]
                 } else {
-                    [1.0, 0.14, 0.08, 2.1 * facing]
+                    [1.0, 0.14, 0.08, 1.65 * facing]
                 };
                 for (p, uv) in [
                     (center - r_vec - u_vec, [0.0, 1.0]),
@@ -1937,10 +1935,10 @@ impl LiveWorldRenderer {
             let r_vec = cam_right * half;
             let u_vec = cam_up * half;
             let alpha = match flare.kind {
-                CarLightKind::Brake => 2.8 * facing,
-                CarLightKind::Headlight => 3.0 * dmg_scale * facing,
-                CarLightKind::Reverse => 1.85 * facing,
-                CarLightKind::Taillight => 1.25 * facing,
+                CarLightKind::Brake => 1.35 * facing,
+                CarLightKind::Headlight => 1.45 * dmg_scale * facing,
+                CarLightKind::Reverse => 1.15 * facing,
+                CarLightKind::Taillight => 0.85 * facing,
                 CarLightKind::LightGlass => continue,
             };
             let col = [

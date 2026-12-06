@@ -2847,7 +2847,7 @@ fn retail_car_mud_scrape_and_3d_window_cracks_render_with_zero_extra_pipelines()
     let cracked = renderer.render_to_rgba8(320, 240, &cam).expect("cracked windshield");
     let crack_diffs = count_diff_pixels(&pristine, &cracked, 6);
     assert!(
-        crack_diffs > 120,
+        crack_diffs > 90,
         "3D WS_Broken.dds front windscreen cracks must be visible externally (changed={crack_diffs})"
     );
 

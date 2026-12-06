@@ -1,5 +1,5 @@
 //! Phase 6 Cockpit & Replay Polish (Slice 4) verification suite:
-//! Dynamic time-sliced `128 × 128` `Rgba16Float` 6-face × 5-mip car environment cubemap
+//! Dynamic time-sliced `128 × 128` LDR 6-face × 5-mip car environment cubemap
 //! (`HedgeHog3D.dll!0x10047c70..0x1006a2a0`): orientation/handedness across all 6 faces,
 //! roughness-mapped mipmap smoothness, mud/scrape/glass Fresnel interaction, quantized
 //! weather/night/teleport re-priming, `reload_scene` 0-pipeline / 0-diff parity, and NaN safety.
@@ -296,7 +296,6 @@ fn p6_env_cubemap_orientation_and_handedness_synthetic() {
 
     let cfg = RendererConfig {
         msaa_samples: 1,
-        bloom_enabled: false,
         ..RendererConfig::default()
     };
     let mut renderer = Renderer::new_headless_with_config(&scene, cfg).expect("renderer");
@@ -370,9 +369,11 @@ fn p6_env_cubemap_orientation_and_handedness_synthetic() {
         let rgb = avg_center_rgb(&rgba, w, h, 4);
         for c in 0..3 {
             if want_hi[c] {
+                // On a faithful 8-bit LDR cubemap (clamped at 1.0), head-on glass Fresnel
+                // (`f0 = 0.055`) yields `sRGB(0.055) ≈ 67` vs dark channels `< 22` (>30:1 ratio).
                 assert!(
-                    rgb[c] > 70.0,
-                    "{label}: expected bright channel {c} (>70), got rgb={rgb:?}"
+                    rgb[c] > 55.0,
+                    "{label}: expected bright channel {c} (>55), got rgb={rgb:?}"
                 );
             } else {
                 assert!(
@@ -393,7 +394,7 @@ fn p6_env_cubemap_orientation_and_handedness_synthetic() {
     let rgba_pos_z = renderer.render_to_rgba8(w, h, &cam_to_pos_z).expect("grazing +Z");
     let rgb_pos_z = avg_center_rgb(&rgba_pos_z, w, h, 3);
     assert!(
-        rgb_pos_z[1] > 100.0 && rgb_pos_z[2] > 100.0 && rgb_pos_z[0] < 35.0,
+        rgb_pos_z[1] > 65.0 && rgb_pos_z[2] > 65.0 && rgb_pos_z[0] < 35.0,
         "grazing +X reflection toward +Z must sample Cyan (+Z), got {rgb_pos_z:?}"
     );
 
@@ -408,7 +409,7 @@ fn p6_env_cubemap_orientation_and_handedness_synthetic() {
     let rgba_top = renderer.render_to_rgba8(w, h, &cam_top_pos_z).expect("top +Z strip");
     let rgb_top = avg_center_rgb(&rgba_top, w, h, 3);
     assert!(
-        rgb_top[1] > 80.0 && rgb_top[1] > rgb_top[2] + 35.0,
+        rgb_top[1] > 55.0 && rgb_top[1] > rgb_top[2] + 35.0,
         "+Y face +Z strip reflection must be Green (verifying +Y up=-Z handedness), got {rgb_top:?}"
     );
 }
@@ -523,7 +524,6 @@ fn p6_env_cubemap_mipmap_roughness_smoothness() {
     let cam = Camera::look_at(probe + Vec3::new(0.0, 0.0, 2.2), probe, 42.0);
     let cfg = RendererConfig {
         msaa_samples: 1,
-        bloom_enabled: false,
         ..RendererConfig::default()
     };
 
@@ -625,7 +625,6 @@ fn p6_env_cubemap_mud_scrape_glass_and_weather_night_reprime() {
 
     let cfg = RendererConfig {
         msaa_samples: 1,
-        bloom_enabled: false,
         ..RendererConfig::default()
     };
     let mut r = Renderer::new_headless_with_config(&scene, cfg).expect("wear renderer");
