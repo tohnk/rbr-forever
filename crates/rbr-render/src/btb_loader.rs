@@ -25,8 +25,8 @@ use rbr_formats::xfile::{XMesh, parse_xforms};
 use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
 use crate::scene::{
     Atmosphere, BtbShaderMode, DrawSurface, GpuInstance, GpuVertex, InstancedDrawGroup, LodClass,
-    RenderLayer, Rgba8MipLevel, SceneData, StageStartPose, StaticInstance, TextureAsset,
-    build_rgba8_mip_chain, transform_aabb,
+    RenderLayer, RetailScatteringConstants, Rgba8MipLevel, SceneData, StageStartPose,
+    StaticInstance, TextureAsset, build_rgba8_mip_chain, transform_aabb,
 };
 use crate::{RenderError, Result};
 
@@ -44,7 +44,8 @@ struct ResolvedBtbMaterial {
     tex3: Option<usize>,
     has_second_tex: bool,
     btb_shader_mode: BtbShaderMode,
-    specular_color: [f32; 3],
+    /// Per-material `ambient` RGB from `materials.ini` (`rbr_rx.dll!0x10015890`, default `[0.4; 3]`).
+    ambient: [f32; 3],
     specular_power: f32,
     alpha_cutout: bool,
     is_up_normal: bool,
@@ -67,7 +68,7 @@ fn resolve_btb_material(
                 tex3: None,
                 has_second_tex: false,
                 btb_shader_mode: BtbShaderMode::Standard,
-                specular_color: [0.5, 0.5, 0.5],
+                ambient: bm.ambient,
                 specular_power: 8.0,
                 alpha_cutout: false,
                 is_up_normal: bm.is_up_normal,
@@ -123,7 +124,7 @@ fn resolve_btb_material(
             tex3: t3,
             has_second_tex: use_second,
             btb_shader_mode: mode,
-            specular_color: bm.specular_color,
+            ambient: bm.ambient,
             specular_power: bm.specular_power,
             alpha_cutout: bm.is_transparent,
             is_up_normal: bm.is_up_normal,
@@ -138,7 +139,7 @@ fn resolve_btb_material(
             tex3: None,
             has_second_tex: false,
             btb_shader_mode: BtbShaderMode::Standard,
-            specular_color: [0.5, 0.5, 0.5],
+            ambient: [0.4, 0.4, 0.4],
             specular_power: 8.0,
             alpha_cutout: false,
             is_up_normal: false,
@@ -163,7 +164,7 @@ struct BatchAccum {
     tex3: Option<usize>,
     has_second_tex: bool,
     btb_shader_mode: BtbShaderMode,
-    specular_color: [f32; 3],
+    ambient: [f32; 3],
     specular_power: f32,
     alpha_cutout: bool,
     source_prop_id: Option<u32>,
@@ -258,19 +259,20 @@ pub fn load_btb_stage_with_cache(
     let sun_to_dir = Vec3::from(btb.sun_dir).normalize_or(Vec3::new(0.55, 0.72, 0.42));
     let mut btb_atmo = Atmosphere {
         sun_to_dir,
-        ambient_color: [0.50, 0.52, 0.56],
+        ambient_color: [0.40, 0.40, 0.40],
         diffuse_color: [0.96, 0.93, 0.87],
         car_ambient_scale: 1.0,
         car_diffuse_scale: 1.0,
-        fog_color: [0.68, 0.76, 0.84],
-        fog_start: 180.0,
-        fog_end: 2400.0,
+        use_fog: true,
+        fog_color: [0.51, 0.58, 0.66],
+        fog_start: 0.0,
+        fog_end: 4000.0,
         sky_zenith: [0.22, 0.44, 0.76],
         sky_horizon: [0.74, 0.82, 0.90],
         scatter_mode: 2,
+        scattering: RetailScatteringConstants::for_btb_rx(sun_to_dir),
         ..Atmosphere::default()
     };
-    btb_atmo.scattering.sun_dir_c41 = sun_to_dir.to_array();
     btb_atmo.set_cloud_name("us_clear02");
     scene.atmosphere = btb_atmo;
 
@@ -419,19 +421,23 @@ pub fn load_btb_stage_with_cache(
             )?,
         };
 
+        // Exact `rbr_rx.dll!0x100168a6` / `0x100169f4` runtime LOD culling: `[obj+0x6c]` (`LODIn`)
+        // `<= dist <=` `[obj+0x70]` (`LODOut`) with zero artificial margin inflation.
         let is_terrain = obj.file_stem.to_ascii_lowercase().starts_with("t_");
         let (lod_tier, lod, obj_max_dist) =
-            if is_terrain || !obj.lod_out.is_finite() || obj.lod_out <= 0.0 || obj.lod_out >= 1200.0
-            {
+            if is_terrain || !obj.lod_out.is_finite() || obj.lod_out <= 0.0 {
                 (0u8, LodClass::Always, 0.0f32)
-            } else if obj.lod_out <= 180.0 {
-                (1u8, LodClass::Near, (obj.lod_out + 45.0).max(120.0))
-            } else if obj.lod_out <= 360.0 {
-                (2u8, LodClass::Near, obj.lod_out + 55.0)
-            } else if obj.lod_out < 600.0 {
-                (3u8, LodClass::Near, obj.lod_out + 60.0)
             } else {
-                (4u8, LodClass::Always, obj.lod_out + 80.0)
+                let d = obj.lod_out.min(50_000.0);
+                if d <= 180.0 {
+                    (1u8, LodClass::Near, d)
+                } else if d <= 360.0 {
+                    (2u8, LodClass::Near, d)
+                } else if d < 600.0 {
+                    (3u8, LodClass::Near, d)
+                } else {
+                    (4u8, LodClass::Always, d)
+                }
             };
 
         let obj_min_dist = if obj.lod_in.is_finite() && obj.lod_in > 0.0 {
@@ -754,7 +760,7 @@ pub fn load_btb_stage_with_cache(
                         tex3: rm.tex3,
                         has_second_tex: rm.has_second_tex,
                         btb_shader_mode: rm.btb_shader_mode,
-                        specular_color: rm.specular_color,
+                        ambient: rm.ambient,
                         specular_power: rm.specular_power,
                         alpha_cutout: rm.alpha_cutout,
                         source_prop_id: instance_prop_id,
@@ -834,11 +840,15 @@ pub fn load_btb_stage_with_cache(
                         );
                         let blend = mesh.blend_weights.get(vi).copied().unwrap_or(0.0);
 
-                        // Bake crisp directional sun + hemisphere lighting (`BTB_Diffuse*.fx` PShader)
-                        // into RGB while keeping `color[3] = blend` for `BTB_DiffuseVertLerp`.
+                        // Exact `RX_CONTENT/COMMON/FX/BTB_Diffuse*.fx` pixel shader lighting:
+                        // `color.rgb *= saturate(material.ambient + max(0, dot(N, -SunDir)))`
+                        // (`rbr_rx.dll!0x10015890`, `0x10015600`), keeping `color[3] = blend`
+                        // for `BTB_DiffuseVertLerp`.
                         let ndl = wn.dot(sun_to_dir).max(0.0);
-                        let hemi = wn.y * 0.5 + 0.5;
-                        let shade = (0.42 + 0.42 * ndl + 0.20 * hemi).clamp(0.32, 1.0);
+                        let amb = batch.ambient;
+                        let shade_r = (amb[0] + ndl).clamp(0.0, 1.0);
+                        let shade_g = (amb[1] + ndl).clamp(0.0, 1.0);
+                        let shade_b = (amb[2] + ndl).clamp(0.0, 1.0);
                         let alpha = if batch.has_second_tex { blend } else { 1.0 };
 
                         let next_id = batch.verts.len() as u32;
@@ -846,7 +856,7 @@ pub fn load_btb_stage_with_cache(
                         batch.verts.push(GpuVertex {
                             position: wp.to_array(),
                             normal: wn.to_array(),
-                            color: [shade, shade, shade, alpha],
+                            color: [shade_r, shade_g, shade_b, alpha],
                             uv0,
                             uv1,
                             uv2,
@@ -879,7 +889,9 @@ pub fn load_btb_stage_with_cache(
                 has_second_tex: sm.mat.has_second_tex,
                 vert_lerp_blend: sm.mat.has_second_tex,
                 btb_shader_mode: sm.mat.btb_shader_mode,
-                specular_color: sm.mat.specular_color,
+                // Carry per-material `ambient` (`rbr_rx.dll!0x10015890`) in `specular_color` slot
+                // (`BTB_Diffuse*Specular*.fx` never multiplies INI `SpecularColor`).
+                specular_color: sm.mat.ambient,
                 alpha_cutout: sm.mat.alpha_cutout,
                 alpha_ref: if sm.mat.alpha_cutout {
                     200.0 / 255.0
@@ -959,7 +971,7 @@ pub fn load_btb_stage_with_cache(
                 has_second_tex: batch.has_second_tex,
                 vert_lerp_blend: batch.has_second_tex,
                 btb_shader_mode: batch.btb_shader_mode,
-                specular_color: batch.specular_color,
+                specular_color: batch.ambient,
                 alpha_cutout: true,
                 alpha_ref: 200.0 / 255.0,
                 lit: false,
@@ -1002,7 +1014,7 @@ pub fn load_btb_stage_with_cache(
                 has_second_tex: batch.has_second_tex,
                 vert_lerp_blend: batch.has_second_tex,
                 btb_shader_mode: batch.btb_shader_mode,
-                specular_color: batch.specular_color,
+                specular_color: batch.ambient,
                 alpha_cutout: false,
                 alpha_ref: 0.0,
                 lit: false,
@@ -1046,7 +1058,7 @@ pub fn load_btb_stage_with_cache(
                 has_second_tex: batch.has_second_tex,
                 vert_lerp_blend: batch.has_second_tex,
                 btb_shader_mode: batch.btb_shader_mode,
-                specular_color: batch.specular_color,
+                specular_color: batch.ambient,
                 alpha_cutout: false,
                 alpha_ref: 0.0,
                 lit: false,

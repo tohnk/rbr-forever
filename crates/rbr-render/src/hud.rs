@@ -1418,6 +1418,28 @@ impl HudPracticeBadge {
     }
 }
 
+/// Live in-stage `PaceNote.dll`-compatible Camera & Seat Editor overlay (`[F6]` in Driving/Replay).
+///
+/// Renders a compact translucent right-hand card so the driver sees seat/FOV/target changes live
+/// through the windscreen with zero extra GPU pipelines (`PaceNote.dll!0x10064600..0x10065f95`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraEditorOverlay {
+    /// Car label or active recce preset header (e.g. `"COCKPIT [Cam_internal] — XSARA"`).
+    pub title: String,
+    /// Active camera section name (`"Cam_internal"`, `"Cam_bonnet2"`, `"CamBird"`, etc.).
+    pub slot_label: String,
+    /// Ordered editable parameter rows `(label, formatted_value)`.
+    pub rows: Vec<(String, String)>,
+    /// Highlighted row index (`0..rows.len()`).
+    pub selected_row: usize,
+    /// Active increment step label (`"0.01"`, `"0.10"`, `"1.00"`).
+    pub step_label: String,
+    /// Whether unsaved modifications exist on this car/preset.
+    pub dirty: bool,
+    /// Optional status feedback toast (e.g. `"SAVED TO cameras/xsara.ini"`).
+    pub status_msg: Option<String>,
+}
+
 /// Complete per-frame rally HUD data snapshot passed to [`crate::Renderer::set_hud`].
 #[derive(Debug, Clone)]
 pub struct HudState {
@@ -2097,6 +2119,7 @@ impl HudRenderer {
         menu: Option<&MenuOverlayState>,
         loading: Option<&LoadingOverlayState>,
         setup: Option<&SetupOverlayState>,
+        camera_editor: Option<&CameraEditorOverlay>,
         screen_fade_alpha: f32,
     ) {
         self.vertices.clear();
@@ -2284,8 +2307,14 @@ impl HudRenderer {
                 }
                 if let Some(pause) = &hud.pause_menu {
                     draw_pause_menu_overlay_localized(&mut b, pause, ui_locale, sw, sh, base_s);
+                } else if let Some(cam_ed) = camera_editor
+                    && hud.stage_results.is_none()
+                {
+                    draw_camera_editor_overlay(&mut b, cam_ed, sw, sh, base_s);
                 }
             }
+        } else if let Some(cam_ed) = camera_editor {
+            draw_camera_editor_overlay(&mut b, cam_ed, sw, sh, s);
         }
 
         let quad_count = self.vertices.len() / 4;
@@ -2548,6 +2577,82 @@ impl HudBatch<'_> {
         let w = self.text_width(text, px_scale);
         self.text_shadow(cx - w * 0.5, y, text, px_scale, color);
     }
+}
+
+fn draw_camera_editor_overlay(
+    b: &mut HudBatch<'_>,
+    ed: &CameraEditorOverlay,
+    sw: f32,
+    sh: f32,
+    s: f32,
+) {
+    let pad = 12.0 * s;
+    let row_h = 22.0 * s;
+    let w = (360.0 * s).min(sw * 0.44);
+    let header_h = 46.0 * s;
+    let footer_h = if ed.status_msg.is_some() { 54.0 * s } else { 36.0 * s };
+    let h = (header_h + (ed.rows.len() as f32) * row_h + footer_h + pad).min(sh - 32.0 * s);
+    let x = sw - w - 16.0 * s;
+    let y = ((sh - h) * 0.5).max(16.0 * s);
+
+    b.rect(x, y, w, h, srgb(10, 14, 20, 0.86));
+    b.rect_outline(x, y, w, h, (1.5 * s).max(1.0), srgb(70, 155, 225, 0.90));
+    b.rect(x, y, w, 3.0 * s, srgb(245, 178, 42, 0.95));
+
+    let dirty_tag = if ed.dirty { " *" } else { "" };
+    let hdr = format!("CAMERA EDITOR{dirty_tag}  [STEP {}]", ed.step_label);
+    b.text_shadow_bold(x + pad, y + 8.0 * s, &hdr, 1.55 * s, srgb(245, 200, 75, 1.0));
+    let sub = format!("{}  |  {}", ed.slot_label, ed.title);
+    b.text(x + pad, y + 26.0 * s, &sub, 1.25 * s, srgb(185, 215, 240, 0.95));
+
+    let list_y = y + header_h;
+    for (idx, (label, val)) in ed.rows.iter().enumerate() {
+        let ry = list_y + idx as f32 * row_h;
+        if ry + row_h > y + h - footer_h {
+            break;
+        }
+        let sel = idx == ed.selected_row;
+        if sel {
+            b.rect(x + 6.0 * s, ry, w - 12.0 * s, row_h - 2.0 * s, srgb(44, 96, 152, 0.72));
+        }
+        let lc = if sel {
+            srgb(255, 255, 255, 1.0)
+        } else {
+            srgb(195, 208, 222, 0.92)
+        };
+        let vc = if sel {
+            srgb(255, 224, 110, 1.0)
+        } else {
+            srgb(155, 220, 255, 0.95)
+        };
+        b.text(x + pad, ry + 4.0 * s, label, 1.25 * s, lc);
+        let vw = b.text_width(val, 1.25 * s);
+        b.text(x + w - pad - vw, ry + 4.0 * s, val, 1.25 * s, vc);
+    }
+
+    let fy = y + h - footer_h + 4.0 * s;
+    if let Some(msg) = &ed.status_msg {
+        b.text_bold(x + pad, fy, msg, 1.15 * s, srgb(130, 235, 150, 1.0));
+    }
+    let hint_y = if ed.status_msg.is_some() {
+        fy + 16.0 * s
+    } else {
+        fy
+    };
+    b.text(
+        x + pad,
+        hint_y,
+        "[UP/DN] ROW  [L/R] ADJUST  [TAB] STEP  [M] SLOT",
+        1.05 * s,
+        srgb(170, 185, 200, 0.9),
+    );
+    b.text(
+        x + pad,
+        hint_y + 14.0 * s,
+        "[ENTER/S] SAVE  [R] RESET SLOT  [F6/ESC] CLOSE",
+        1.05 * s,
+        srgb(170, 185, 200, 0.9),
+    );
 }
 
 /// Clamps top-row HUD scale (`Timer`, `Telemetry Graph`, `Pacenote Card`, `Top-Right Badges`)

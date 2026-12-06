@@ -1470,6 +1470,7 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         steer_wheel_angle_rad: 0.0,
         gear_shift_timer_s: 0.0,
         handbrake_01: 0.0,
+        shake_accel_local: [0.0; 3],
     });
     renderer.update_animated_characters(1.2);
     assert!(
@@ -1656,6 +1657,7 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         steer_wheel_angle_rad: -0.6,
         gear_shift_timer_s: 0.25,
         handbrake_01: 0.0,
+        shake_accel_local: [0.0; 3],
     });
     renderer.update_animated_characters(1.5);
     let crew_shift = renderer
@@ -5043,4 +5045,281 @@ fn audit_c_r2_hoffman_sky_non_srgb_and_reflection_preterrain_order_gpu() {
             break;
         }
     }
+}
+
+#[test]
+fn pacenote_camera_editor_overlay_and_cockpit_visibility_gpu() {
+    use rbr_render::{
+        CameraEditorOverlay, CarViewScope, CockpitPartKind, CockpitPartVisibility,
+        CockpitVisibilityOverrides, DrawSurface, GpuVertex, LodClass, RenderLayer,
+    };
+
+    let mut scene = SceneData::new();
+    scene.atmosphere.fog_start = 10_000.0;
+    scene.atmosphere.fog_end = 20_000.0;
+    scene.atmosphere.scatter_mode = 0;
+
+    let vbase = scene.vertices.len() as u32;
+    let ibase = scene.indices.len() as u32;
+    for p in [
+        [-1.5, -1.5, 5.0],
+        [1.5, -1.5, 5.0],
+        [1.5, 1.5, 5.0],
+        [-1.5, 1.5, 5.0],
+    ] {
+        scene.vertices.push(GpuVertex {
+            position: p,
+            normal: [0.0, 0.0, -1.0],
+            color: [0.95, 0.15, 0.15, 1.0],
+            uv0: [0.5, 0.5],
+            uv1: [0.5, 0.5],
+            uv2: [0.0, 0.0],
+            uv3: [0.0, 0.0],
+            weights: [0.0, 0.0],
+        });
+    }
+    scene.indices.extend_from_slice(&[0, 3, 2, 0, 2, 1]);
+    scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        bounds_center: [0.0, 0.0, 5.0].into(),
+        bounds_min: [-1.5, -1.5, 4.9].into(),
+        bounds_max: [1.5, 1.5, 5.1].into(),
+        vertex_offset: vbase,
+        first_index: ibase,
+        index_count: 6,
+        tex0: 0,
+        lit: false,
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        is_player_car: true,
+        car_view_scope: CarViewScope::InteriorOnly,
+        cockpit_part: CockpitPartKind::SteeringWheel,
+        ..DrawSurface::default()
+    });
+
+    let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0), 60.0);
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    renderer.set_sun_flares_enabled(false);
+    renderer.set_cockpit_interior_mode(true);
+
+    let visible_img = renderer
+        .render_to_rgba8(320, 180, &cam)
+        .expect("render wheel visible");
+    renderer.set_cockpit_visibility(CockpitVisibilityOverrides {
+        steering_wheel: CockpitPartVisibility::Hide,
+        ..CockpitVisibilityOverrides::default()
+    });
+    let hidden_img = renderer
+        .render_to_rgba8(320, 180, &cam)
+        .expect("render wheel hidden");
+    let wheel_diff = count_diff_pixels(&visible_img, &hidden_img, 20);
+    assert!(
+        wheel_diff > 2_000,
+        "hiding CockpitPartKind::SteeringWheel must remove wheel draw in cockpit mode (diff={wheel_diff}px)"
+    );
+
+    renderer.set_camera_editor(Some(CameraEditorOverlay {
+        title: "CAMERA EDITOR — XSARA".to_string(),
+        slot_label: "Cam_internal".to_string(),
+        rows: vec![
+            ("SEAT FORE/AFT".to_string(), "+0.850 m".to_string()),
+            ("FOV (4:3)".to_string(), "75.0 deg (1.309 rad)".to_string()),
+        ],
+        selected_row: 0,
+        step_label: "0.01".to_string(),
+        dirty: true,
+        status_msg: Some("SAVED: cameras/xsara.ini".to_string()),
+    }));
+    let editor_img = renderer
+        .render_to_rgba8(640, 360, &cam)
+        .expect("render camera editor");
+    renderer.set_camera_editor(None);
+    let clear_img = renderer
+        .render_to_rgba8(640, 360, &cam)
+        .expect("render without camera editor");
+    let overlay_diff = count_diff_pixels(&editor_img, &clear_img, 12);
+    assert!(
+        overlay_diff > 5_000,
+        "CameraEditorOverlay must draw visible right-hand card pixels (diff={overlay_diff}px)"
+    );
+}
+
+#[test]
+fn btb_rx_scattering_specular_without_color_halving_and_car_cook_torrance_b_gpu() {
+    use rbr_render::scene::{Atmosphere, BtbShaderMode, RetailScatteringConstants};
+
+    let sun = Vec3::new(0.0, std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2);
+    let sample_center = |img: &[u8], w: u32, h: u32| -> [f32; 3] {
+        let idx = (((h / 2) * w + (w / 2)) * 4) as usize;
+        [img[idx] as f32, img[idx + 1] as f32, img[idx + 2] as f32]
+    };
+
+    // 1. R-1 (`rbr_rx.dll!0x100198b0`, `scattering.h`): `scatter_mode == 2` applies linear fog
+    //    (0..4000 m toward `(0.51, 0.58, 0.66)`) + positive Rayleigh inscatter at far distance.
+    let render_btb_quad_at_z = |z_dist: f32| -> [f32; 3] {
+        let mut s = SceneData::new();
+        s.atmosphere = Atmosphere {
+            sun_to_dir: sun,
+            scatter_mode: 2,
+            use_fog: true,
+            fog_color: [0.51, 0.58, 0.66],
+            fog_start: 0.0,
+            fog_end: 4000.0,
+            scattering: RetailScatteringConstants::for_btb_rx(sun),
+            ..Atmosphere::default()
+        };
+        let tex = s.push_texture(TextureAsset::solid_rgba("dark_road", [40, 40, 40, 255]));
+        let half = z_dist * 0.8;
+        let base_v = s.vertices.len() as u32;
+        for p in [
+            [-half, -half, z_dist],
+            [half, -half, z_dist],
+            [half, half, z_dist],
+            [-half, half, z_dist],
+        ] {
+            s.vertices.push(GpuVertex {
+                position: p,
+                normal: [0.0, 0.0, -1.0],
+                color: [0.5, 0.5, 0.5, 1.0],
+                uv0: [0.0, 0.0],
+                uv1: [0.0, 0.0],
+                uv2: [0.0, 0.0],
+                uv3: [0.0, 0.0],
+                weights: [0.0, 0.0],
+            });
+        }
+        let base_i = s.indices.len() as u32;
+        s.indices
+            .extend_from_slice(&[base_v, base_v + 1, base_v + 2, base_v, base_v + 2, base_v + 3]);
+        s.draws.push(DrawSurface {
+            layer: RenderLayer::Cutout,
+            vertex_offset: 0,
+            first_index: base_i,
+            index_count: 6,
+            tex0: tex,
+            btb_shader_mode: BtbShaderMode::Standard,
+            specular_color: [0.4, 0.4, 0.4],
+            bounds_min: Vec3::new(-half, -half, z_dist - 1.0),
+            bounds_max: Vec3::new(half, half, z_dist + 1.0),
+            bounds_center: Vec3::new(0.0, 0.0, z_dist),
+            ..DrawSurface::default()
+        });
+        let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, z_dist), 55.0);
+        let mut r = Renderer::new_headless(&s).expect("btb scatter renderer");
+        r.set_sun_flares_enabled(false);
+        r.set_shadows_enabled(false);
+        let img = r.render_to_rgba8(64, 64, &cam).expect("render btb quad");
+        sample_center(&img, 64, 64)
+    };
+    let near_px = render_btb_quad_at_z(15.0);
+    let far_px = render_btb_quad_at_z(1800.0);
+    assert!(
+        far_px[2] > near_px[2] + 40.0 && far_px[2] > far_px[0] + 10.0,
+        "R-1: BTB RX scattering.h at 1800 m must blend blue-tinted fog/inscatter: near={near_px:?} far={far_px:?}"
+    );
+
+    // 2. R-2 (`BTB_DiffuseSpecular.fx:109-121`): specular highlight must NOT scale by INI SpecularColor!
+    let render_btb_spec = |spec_col_slot: [f32; 3]| -> [f32; 3] {
+        let mut s = SceneData::new();
+        s.atmosphere.sun_to_dir = Vec3::new(0.0, 0.0, -1.0);
+        let diff = s.push_texture(TextureAsset::solid_rgba("diff", [20, 20, 20, 255]));
+        let spec = s.push_texture(TextureAsset::solid_rgba("spec", [255, 255, 255, 255]));
+        for p in [
+            [-5.0, -5.0, 5.0],
+            [5.0, -5.0, 5.0],
+            [5.0, 5.0, 5.0],
+            [-5.0, 5.0, 5.0],
+        ] {
+            s.vertices.push(GpuVertex {
+                position: p,
+                normal: [0.0, 0.0, -1.0],
+                color: [1.0; 4],
+                uv0: [0.0, 0.0],
+                uv1: [0.0, 0.0],
+                uv2: [0.0, 0.0],
+                uv3: [0.0, 0.0],
+                weights: [0.0, 0.0],
+            });
+        }
+        s.indices.extend_from_slice(&[0, 3, 2, 0, 2, 1]);
+        s.draws.push(DrawSurface {
+            layer: RenderLayer::Cutout,
+            first_index: 0,
+            index_count: 6,
+            tex0: diff,
+            tex3: Some(spec),
+            btb_shader_mode: BtbShaderMode::Specular,
+            specular_color: spec_col_slot,
+            shininess: 8.0,
+            bounds_min: Vec3::new(-5.0, -5.0, 4.0),
+            bounds_max: Vec3::new(5.0, 5.0, 6.0),
+            bounds_center: Vec3::new(0.0, 0.0, 5.0),
+            ..DrawSurface::default()
+        });
+        let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0), 55.0);
+        let mut r = Renderer::new_headless(&s).expect("btb spec renderer");
+        r.set_sun_flares_enabled(false);
+        r.set_shadows_enabled(false);
+        let img = r.render_to_rgba8(64, 64, &cam).expect("render btb spec");
+        sample_center(&img, 64, 64)
+    };
+    let spec_a = render_btb_spec([0.1, 0.1, 0.1]);
+    let spec_b = render_btb_spec([1.0, 1.0, 1.0]);
+    assert!(
+        (spec_a[0] - spec_b[0]).abs() < 2.0 && spec_a[0] > 140.0,
+        "R-2: BTB_DiffuseSpecular must ignore SpecularColor (spec_a={spec_a:?}, spec_b={spec_b:?})"
+    );
+
+    // 3. R-4 (`HedgeHog3D.dll!0x1007ba90`): `CookTorranceB` modulates car specular highlight strength.
+    let render_car_ctb = |ct_b: f32| -> [f32; 3] {
+        let mut s = SceneData::new();
+        s.atmosphere.sun_to_dir = Vec3::new(0.0, 0.0, -1.0);
+        let paint = s.push_texture(TextureAsset::solid_rgba("paint", [25, 25, 25, 255]));
+        for p in [
+            [-5.0, -5.0, 5.0],
+            [5.0, -5.0, 5.0],
+            [5.0, 5.0, 5.0],
+            [-5.0, 5.0, 5.0],
+        ] {
+            s.vertices.push(GpuVertex {
+                position: p,
+                normal: [0.0, 0.0, -1.0],
+                color: [1.0; 4],
+                uv0: [0.0, 0.0],
+                uv1: [0.0, 0.0],
+                uv2: [0.0, 0.0],
+                uv3: [0.0, 0.0],
+                weights: [0.0, 0.0],
+            });
+        }
+        s.indices.extend_from_slice(&[0, 3, 2, 0, 2, 1]);
+        s.draws.push(DrawSurface {
+            layer: RenderLayer::Opaque,
+            first_index: 0,
+            index_count: 6,
+            tex0: paint,
+            lit: true,
+            car_wear_flags: 1u32 << 8, // shader_class == 1u (CarPaint)
+            specular_color: [1.0, 1.0, 0.0], // kf = 0 so specular isolates CookTorranceB
+            car_shader_params: [0.0, 1.0, 3.0, 0.55],
+            car_cook_torrance_bm: [ct_b, 35.0],
+            shininess: 32.0,
+            bounds_min: Vec3::new(-5.0, -5.0, 4.0),
+            bounds_max: Vec3::new(5.0, 5.0, 6.0),
+            bounds_center: Vec3::new(0.0, 0.0, 5.0),
+            ..DrawSurface::default()
+        });
+        let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0), 55.0);
+        let mut r = Renderer::new_headless(&s).expect("car ct_b renderer");
+        r.set_sun_flares_enabled(false);
+        r.set_shadows_enabled(false);
+        let img = r.render_to_rgba8(64, 64, &cam).expect("render car ct_b");
+        sample_center(&img, 64, 64)
+    };
+    let ctb_lo = render_car_ctb(0.4);
+    let ctb_hi = render_car_ctb(3.5);
+    assert!(
+        ctb_hi[0] > ctb_lo[0] + 40.0,
+        "R-4: higher CookTorranceB must boost car specular highlight (lo={ctb_lo:?}, hi={ctb_hi:?})"
+    );
 }

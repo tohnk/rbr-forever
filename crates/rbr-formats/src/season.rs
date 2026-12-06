@@ -1752,15 +1752,30 @@ fn parse_repair_node(
             detail: "truncated repair part block".to_string(),
         });
     }
-    let physics_id = tokens[*pos].parse::<i32>().unwrap_or(-1);
+    let raw_physics_id = tokens[*pos].parse::<i32>().unwrap_or(-1);
+    // Exact `NGP.dll!0x10062fa0` hook on `RBR!0x005b16f0`:
+    // 1. Remaps retail RF copy-paste IDs `115 -> 125` (`wheel_RF`) and `116 -> 126` (`tyre_RF`).
+    // 2. Injects `unmount = 30.0 s` (`0x1015b1b8`) and `mount = 45.0 s` (`0x1015b1bc`) = `75.0 s`
+    //    base time whenever `unmount <= 0.0` on any of the 8 wheel/tyre nodes (`105/106/125/126/145/146/165/166`).
+    let physics_id = match raw_physics_id {
+        115 => 125,
+        116 => 126,
+        other => other,
+    };
     let importance = tokens[*pos + 1].parse::<i32>().unwrap_or(0);
     let name = tokens[*pos + 2].clone();
-    let unmount_time_s = tokens[*pos + 3].parse::<f32>().unwrap_or(0.0);
+    let mut unmount_time_s = tokens[*pos + 3].parse::<f32>().unwrap_or(0.0);
     let unmount_min_var_s = tokens[*pos + 4].parse::<f32>().unwrap_or(0.0);
     let unmount_max_var_s = tokens[*pos + 5].parse::<f32>().unwrap_or(0.0);
-    let mount_time_s = tokens[*pos + 6].parse::<f32>().unwrap_or(0.0);
+    let mut mount_time_s = tokens[*pos + 6].parse::<f32>().unwrap_or(0.0);
     let mount_min_var_s = tokens[*pos + 7].parse::<f32>().unwrap_or(0.0);
     let mount_max_var_s = tokens[*pos + 8].parse::<f32>().unwrap_or(0.0);
+    if matches!(physics_id, 105 | 106 | 125 | 126 | 145 | 146 | 165 | 166)
+        && (!unmount_time_s.is_finite() || unmount_time_s <= 0.0)
+    {
+        unmount_time_s = 30.0;
+        mount_time_s = 45.0;
+    }
     *pos += 9;
 
     let mut children = Vec::new();
@@ -1947,5 +1962,71 @@ ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
         assert_eq!(parse_mm_ss_cc("inf:00:00"), None);
         assert_eq!(parse_mm_ss_cc("NaN:00:00"), None);
         assert_eq!(parse_mm_ss_cc("-1:00:00"), None);
+    }
+
+    #[test]
+    fn ngp_repair_tree_remaps_rf_ids_and_injects_wheel_tyre_durations() {
+        let src = br#"
+        4
+        {
+            105
+            10
+            wheel_LF
+            0.0
+            0.0
+            0.0
+            0.0
+            0.0
+            0.0
+        }
+        {
+            115
+            10
+            wheel_RF
+            0.0
+            0.0
+            0.0
+            0.0
+            0.0
+            0.0
+        }
+        {
+            116
+            10
+            tyre_RF
+            0.0
+            0.0
+            0.0
+            0.0
+            0.0
+            0.0
+        }
+        {
+            146
+            8
+            tyre_LB
+            10.0
+            0.0
+            0.0
+            20.0
+            0.0
+            0.0
+        }
+        "#;
+        let tree = RepairPartTree::parse_bytes(src).expect("parse repair tree");
+        let w_lf = tree.find_by_name("wheel_LF").unwrap();
+        let w_rf = tree.find_by_name("wheel_RF").unwrap();
+        let t_rf = tree.find_by_name("tyre_RF").unwrap();
+        let t_lb = tree.find_by_name("tyre_LB").unwrap();
+
+        assert_eq!(w_rf.physics_id, 125, "NGP!0x10062fa0 must remap 115 -> 125");
+        assert_eq!(t_rf.physics_id, 126, "NGP!0x10062fa0 must remap 116 -> 126");
+        for n in [w_lf, w_rf, t_rf] {
+            assert!((n.unmount_time_s - 30.0).abs() < 1e-5);
+            assert!((n.mount_time_s - 45.0).abs() < 1e-5);
+            assert!((n.base_repair_time_s() - 75.0).abs() < 1e-5);
+        }
+        // Explicitly positive unmount time is preserved untouched.
+        assert!((t_lb.base_repair_time_s() - 30.0).abs() < 1e-5);
     }
 }

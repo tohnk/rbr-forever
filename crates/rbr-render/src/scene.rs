@@ -644,6 +644,84 @@ pub const CAR_WEAR_FLAG_HEMI_AMBIENT: u32 = 1 << 11;
 /// `WATER_REFLECTION` vertices carry both texture and vertex transparency.
 pub const CAR_WEAR_FLAG_MODULATE_VCOL_ALPHA: u32 = 1 << 12;
 
+/// Cockpit sub-part classification supporting `NGPCarMenu` per-part cockpit visibility overrides
+/// (`CockpitSteeringWheel`, `CockpitWipers`, `CockpitWindscreen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CockpitPartKind {
+    #[default]
+    None,
+    SteeringWheel,
+    Wiper,
+    Windscreen,
+}
+
+/// Tri-state visibility override matching `NGPCarMenu.ini.sample` (`0=Default`, `1=Hide`, `2=Show`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CockpitPartVisibility {
+    #[default]
+    Default,
+    Hide,
+    Show,
+}
+
+impl CockpitPartVisibility {
+    #[must_use]
+    pub const fn from_ini_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Hide,
+            2 => Self::Show,
+            _ => Self::Default,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_ini_u8(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Hide => 1,
+            Self::Show => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "DEFAULT",
+            Self::Hide => "HIDE",
+            Self::Show => "SHOW",
+        }
+    }
+
+    #[must_use]
+    pub const fn cycle(self, delta: i32) -> Self {
+        let cur = self.to_ini_u8() as i32;
+        Self::from_ini_u8((cur + delta).rem_euclid(3) as u8)
+    }
+}
+
+/// Global cockpit part visibility overrides (`NGPCarMenu.ini.sample:260-275`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CockpitVisibilityOverrides {
+    pub steering_wheel: CockpitPartVisibility,
+    pub wipers: CockpitPartVisibility,
+    pub windscreen: CockpitPartVisibility,
+}
+
+impl CockpitVisibilityOverrides {
+    /// Returns `true` when `part` should be hidden in cockpit/interior view.
+    #[must_use]
+    pub const fn hides_in_cockpit(self, part: CockpitPartKind) -> bool {
+        match part {
+            CockpitPartKind::None => false,
+            CockpitPartKind::SteeringWheel => {
+                matches!(self.steering_wheel, CockpitPartVisibility::Hide)
+            }
+            CockpitPartKind::Wiper => matches!(self.wipers, CockpitPartVisibility::Hide),
+            CockpitPartKind::Windscreen => matches!(self.windscreen, CockpitPartVisibility::Hide),
+        }
+    }
+}
+
 /// Camera-view visibility scope for car `.sgc` surfaces (`HedgeHog3D.dll!0x1001e090`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CarViewScope {
@@ -726,6 +804,8 @@ pub struct DrawSurface {
     pub car_wear_flags: u32,
     /// Camera-view visibility scope (`Both`, `ExteriorOnly`, `InteriorOnly`, `HedgeHog3D.dll!0x1001e090`).
     pub car_view_scope: CarViewScope,
+    /// Optional cockpit sub-part classification for `NGPCarMenu` visibility toggles.
+    pub cockpit_part: CockpitPartKind,
     /// Per-draw sampler UV address modes decoded from `.lbs` `flags2` (`RR-11`).
     pub uv_address_u: LbsUvAddressMode,
     pub uv_address_v: LbsUvAddressMode,
@@ -745,6 +825,9 @@ pub struct DrawSurface {
     /// Retail `CShaderCarBase` per-material constants `[FresnelMin, FresnelMax, FresnelPower, CookTorranceKs]`
     /// (`HedgeHog3D.dll!0x1007b930`; defaults `[0.0, 1.0, 3.0, 0.55]`).
     pub car_shader_params: [f32; 4],
+    /// Retail `CShaderCarBase` `[CookTorranceB, CookTorranceM]` (`HedgeHog3D.dll!0x1007b55d`,
+    /// defaults `[1.3, 35.0]`), uploaded in `DrawUniform::uv_scroll_spec.zw`.
+    pub car_cook_torrance_bm: [f32; 2],
 }
 
 impl Default for DrawSurface {
@@ -786,6 +869,7 @@ impl Default for DrawSurface {
             source_prop_id: None,
             car_wear_flags: 0,
             car_view_scope: CarViewScope::Both,
+            cockpit_part: CockpitPartKind::None,
             uv_address_u: LbsUvAddressMode::Repeat,
             uv_address_v: LbsUvAddressMode::Repeat,
             lamp_role: None,
@@ -794,6 +878,7 @@ impl Default for DrawSurface {
             uv_scroll_01: [0.0; 4],
             uv_scroll_spec: [0.0; 2],
             car_shader_params: [0.0, 1.0, 3.0, 0.55],
+            car_cook_torrance_bm: [1.3, 35.0],
         }
     }
 }
@@ -1107,6 +1192,70 @@ impl RetailScatteringConstants {
             raw_skybox_saturation: fclamp(preset.skybox_saturation, 0.0, 2.0, 0.55),
         }
     }
+
+    /// Exact `rbr_rx.dll!0x100198b0` / `0x10019c70` / `RX_CONTENT/COMMON/FX/scattering.h`
+    /// Hoffman-Preetham scattering tables and linear fog registers for BTB/RX stages:
+    /// - `g = 1.0` -> `vHG = (0.0, 2.0, 2.0)`
+    /// - `ext_mult = 0.54`, `insc_mult = 0.50`, `mie_mult = 0.001`, `rayleigh_mult = 0.03097`
+    /// - `vSunColorIntensity = (1.04367, 1.0126, 0.915236, 94.0)`
+    /// - `vFogColor = (0.51, 0.58, 0.66)`, `FogStartEnd = (0.0, 2000.0)` (effective `0..4000 m`)
+    ///
+    /// Provenance: rbr_rx_dll:0x100198b0, rbr_rx_dll:0x10019c70
+    #[must_use]
+    pub fn for_btb_rx(sun_to_dir: Vec3) -> Self {
+        let sun = if sun_to_dir.is_finite() && sun_to_dir.length_squared() > 1e-8 {
+            sun_to_dir.normalize()
+        } else {
+            Vec3::new(0.55, 0.72, 0.42).normalize()
+        };
+        // Same Hoffman-Preetham physical basis (`n=1.003, pn=0.035, N=2.545e25, 1/lambda=(1.5384615e6, 1.754386e6, 2.1052632e6)`).
+        let beta_r_base = [0.000_697_152_8f32, 0.001_178_913_7, 0.002_444_595_8];
+        let beta_dr_base = [4.160_824e-5f32, 7.036_123e-5, 0.000_145_901_07];
+        let turbidity = 2.0f32;
+        let c_mie = (6.544 * turbidity - 6.51) * 1e-17;
+        let f1 = c_mie * 39.478_42;
+        let beta_m_base = [
+            f1 * 1.363_451_2 * 1.621_301_7e12,
+            f1 * 1.363_451_2 * 2.089_874e12,
+            f1 * 1.363_451_2 * 2.969_529_5e12,
+        ];
+        let beta_dm_base = [
+            f1 * 0.217 * 2.366_863_8e12,
+            f1 * 0.217 * 3.077_870_2e12,
+            f1 * 0.217 * 4.432_133e12,
+        ];
+        let ray_mul = 0.03097f32;
+        let mie_mul = 0.001f32;
+        let mut beta_dr_c59 = [0.0f32; 3];
+        let mut beta_dm_c60 = [0.0f32; 3];
+        let mut brm_c61 = [0.0f32; 3];
+        for i in 0..3 {
+            beta_dr_c59[i] = beta_dr_base[i] * ray_mul;
+            beta_dm_c60[i] = beta_dm_base[i] * mie_mul;
+            brm_c61[i] = beta_r_base[i] * ray_mul + beta_m_base[i] * mie_mul;
+        }
+        Self {
+            sun_dir_c41: sun.to_array(),
+            sun_trans_c55: [1.04367, 1.0126, 0.915236, 94.0],
+            terr_refl_c56: [0.0276, 0.0276, 0.0288],
+            beta_dr_c59,
+            beta_dm_c60,
+            brm_c61,
+            hg_c63: [0.0, 2.0, 2.0], // g = 1.0 -> (1-g^2, 1+g, 2g)
+            extinction: 0.54,
+            inscattering: 0.50,
+            skybox_scale: 90.0,
+            cloud_scale: 8.0,
+            superbowl_scale: 0.2,
+            superbowl_fog_start: 0.0,
+            superbowl_fog_end: 2000.0,
+            raw_fog_start: 0.0,
+            raw_fog_end: 2000.0,
+            raw_fog_rgb: [0.51, 0.58, 0.66],
+            raw_use_fog: true,
+            raw_skybox_saturation: 0.55,
+        }
+    }
 }
 
 /// Lighting, sky gradient, Hoffman-Preetham scattering, fog, and specular parameters extracted
@@ -1227,7 +1376,11 @@ impl Atmosphere {
         if prev_scatter_mode == 2 && prev_sun.is_finite() && prev_sun.length_squared() > 1e-4 {
             let sun = prev_sun.normalize();
             next.sun_to_dir = sun;
-            next.scattering.sun_dir_c41 = sun.to_array();
+            next.scattering = RetailScatteringConstants::for_btb_rx(sun);
+            next.fog_color = [0.51, 0.58, 0.66];
+            next.fog_start = 0.0;
+            next.fog_end = 4000.0;
+            next.use_fog = true;
         }
         *self = next;
     }

@@ -398,6 +398,8 @@ pub struct EngineConfig {
     pub idle_speed_throttle: f32,
     /// Engine cooling, oil gallery, & radiator thermal parameters.
     pub thermal: EngineThermalConfig,
+    /// `[NGP] headGasketDurability` divisor (`NGP.dll!0x100e73a0`, default `1.0`, clamped `>= 1.0`).
+    pub head_gasket_durability: f32,
     /// Per-gear upshift/downshift RPM recommendations from `ControlUnit` (indexed by gear 0..8,
     /// where `0 = R`, `1 = N`, `2..=7 = 1st..6th`).
     pub upshift_rpm: [f32; 8],
@@ -3007,6 +3009,7 @@ fn parse_engine(
         inlet_pipe_area_m2,
         idle_speed_throttle,
         thermal,
+        head_gasket_durability: 1.0,
         upshift_rpm,
         downshift_rpm,
     }

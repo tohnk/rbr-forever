@@ -41,10 +41,11 @@ pub use collision::{
 };
 pub use drivetrain::{
     ClutchBiteMode, DrivetrainOutput, DrivetrainStepInput, NGP_REF_AIR_DENSITY, PowertrainState,
-    PowertrainStepInput, RepairChannel, VehicleDamageState, compute_gear_grind_pitch,
-    evaluate_brake_temp_cof, evaluate_engine_torque, evaluate_engine_torque_full,
-    evaluate_engine_torque_ngp, isa_atmosphere, step_brakes_and_thermal, step_drivetrain,
-    step_powertrain,
+    PowertrainStepInput, RepairChannel, VehicleDamageState, apply_gear_crunch_wear,
+    compute_gear_grind_pitch, evaluate_als_afterburn_factor, evaluate_brake_temp_cof,
+    evaluate_engine_torque, evaluate_engine_torque_full, evaluate_engine_torque_ngp,
+    evaluate_rev_limiter_cylinder_mask, isa_atmosphere, step_brakes_and_thermal,
+    step_cylinder_gasket_wear, step_drivetrain, step_powertrain,
 };
 pub use surface::{
     StageSurface, SurfaceDatabase, SurfaceMaterial, SurfaceType, TyreCompound, WheelTyreOverride,
@@ -56,7 +57,8 @@ pub use tyre::{
 };
 pub use vehicle::{
     CarInputs, FIXED_DT, FfbSettings, StageWearState, VehicleSim, VehicleSnapshot, VehicleState,
-    VehicleStateFingerprint, WheelId, WheelState, flat_test_stage, flat_test_stage_with_surfaces,
+    VehicleStateFingerprint, WheelId, WheelState, compute_wheel_rim_floor_radii, flat_test_stage,
+    flat_test_stage_with_surfaces, probe_wheel_three_ray_contact,
 };
 
 /// Errors produced while loading stage collision, surface tables, or car physics packs.

@@ -18,8 +18,8 @@ use rbr_formats::lsp::LspDocument;
 use rbr_formats::pacenote::{PaceNoteCatalog, VoicePackInfo};
 use rbr_formats::profile::{BindAction, ControlBindings, DriverProfile};
 use rbr_formats::replay::{
-    GhoGhostFile, ReplayRecording, RplReplayFile, StageRecord, StageRecordBook,
-    peek_replay_stage_hint,
+    GhoGhostFile, RaceStatEntry, RaceStatHistory, ReplayRecording, RplReplayFile, StageRecord,
+    StageRecordBook, peek_replay_stage_hint,
 };
 use rbr_formats::season::{
     AI_THEME_DIFFICULTY_LEVELS, AiDriverRoster, AiSimConfig, AiThemeCatalog, AiThemePack,
@@ -43,11 +43,11 @@ use rbr_physics::{
     StageWearState, SurfaceDatabase, VehicleDamageState, resolve_physics_for_car,
 };
 use rbr_render::{
-    CarTurntableOverlay, HUD_SCALE_MAX, HUD_SCALE_MIN, HudBannerDisplay, HudBannerKind,
-    HudCustomization, MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState,
-    MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone, PaceNoteEditorLabels,
-    PostStageResultsOverlay, ReplayTheaterLabels, StageMinimapPreview, StageWear, TurntableCarKey,
-    TyreKind, UiLocaleLabels, menu_hit_test,
+    CarTurntableOverlay, CockpitPartVisibility, CockpitVisibilityOverrides, HUD_SCALE_MAX,
+    HUD_SCALE_MIN, HudBannerDisplay, HudBannerKind, HudCustomization, MenuCarItem, MenuDetailLine,
+    MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab,
+    MenuTone, PaceNoteEditorLabels, PostStageResultsOverlay, ReplayTheaterLabels,
+    StageMinimapPreview, StageWear, TurntableCarKey, TyreKind, UiLocaleLabels, menu_hit_test,
 };
 use winit::keyboard::KeyCode;
 
@@ -112,7 +112,7 @@ pub const SIMRIG_ROW_GATE_START: usize = 29;
 pub const SIMRIG_ROW_JOY_START: usize = SIMRIG_ROW_GATE_START + 7; // 36
 pub const SIMRIG_ROW_COUNT: usize = SIMRIG_ROW_JOY_START + SIMRIG_JOY_ACTIONS.len(); // 46
 
-/// Row offsets on `[5] CONTROLS` Page 2 (`Telemetry`).
+/// Row offsets on `[5] CONTROLS` Page 2 (`Telemetry` + `NGPCarMenu` Global Cockpit/QoL).
 pub const TELEM_ROW_UDP_ENABLED: usize = 0;
 pub const TELEM_ROW_UDP_HOST: usize = 1;
 pub const TELEM_ROW_UDP_PORT: usize = 2;
@@ -121,7 +121,95 @@ pub const TELEM_ROW_RECORD_TSV: usize = 4;
 pub const TELEM_ROW_RECORD_MOTEC: usize = 5;
 pub const TELEM_ROW_RECORD_RATE: usize = 6;
 pub const TELEM_ROW_OUTPUT_DIR: usize = 7;
-pub const TELEMETRY_ROW_COUNT: usize = 8;
+pub const TELEM_ROW_COCKPIT_FOV_OVERRIDE: usize = 8;
+pub const TELEM_ROW_COCKPIT_FOV_DEG: usize = 9;
+pub const TELEM_ROW_COCKPIT_WHEEL: usize = 10;
+pub const TELEM_ROW_COCKPIT_WIPERS: usize = 11;
+pub const TELEM_ROW_COCKPIT_WINDSCREEN: usize = 12;
+pub const TELEM_ROW_PAUSE_FREEZE_CLEAN: usize = 13;
+pub const TELEMETRY_ROW_COUNT: usize = 14;
+
+/// Global `NGPCarMenu`-compatible cockpit FOV, visibility, and offline QoL settings persisted
+/// under `[COCKPIT]` in `<saves_dir>/controls.ini`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CockpitConfig {
+    /// When `true`, overrides `[Cam_internal] FOV` globally (`NGPCarMenu` `CockpitOverrideFOV`).
+    pub override_fov: bool,
+    /// Global cockpit 4:3 FOV in radians (`NGPCarMenu` default `1.3050` ≈ `74.8°`).
+    pub override_fov_rad: f32,
+    /// Per-part visibility overrides (`CockpitSteeringWheel`, `CockpitWipers`, `CockpitWindscreen`).
+    pub visibility: CockpitVisibilityOverrides,
+    /// When `true`, pausing hides the Pause Menu overlay (`NGPCarMenu` `PauseKeyFreezeFrame` clean freeze).
+    pub pause_freeze_clean: bool,
+    /// When `true`, writes a `<replay>.ini` metadata sidecar alongside saved `.rbrrpl` files.
+    pub generate_replay_metadata: bool,
+}
+
+impl Default for CockpitConfig {
+    fn default() -> Self {
+        Self {
+            override_fov: false,
+            override_fov_rad: 1.3050,
+            visibility: CockpitVisibilityOverrides::default(),
+            pause_freeze_clean: false,
+            generate_replay_metadata: true,
+        }
+    }
+}
+
+impl CockpitConfig {
+    #[must_use]
+    pub const fn global_cockpit_fov_override(&self) -> Option<f32> {
+        if self.override_fov {
+            Some(self.override_fov_rad)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn from_ini_section(sec: &rbr_formats::ini::IniSection) -> Self {
+        let mut cfg = Self::default();
+        if let Some(v) = sec.get_bool("override_fov") {
+            cfg.override_fov = v;
+        }
+        if let Some(v) = sec.get_f32("override_fov_rad")
+            && v.is_finite()
+        {
+            cfg.override_fov_rad = v.clamp(0.436, 1.92);
+        }
+        if let Some(v) = sec.get_u32("steering_wheel") {
+            cfg.visibility.steering_wheel = CockpitPartVisibility::from_ini_u8(v as u8);
+        }
+        if let Some(v) = sec.get_u32("wipers") {
+            cfg.visibility.wipers = CockpitPartVisibility::from_ini_u8(v as u8);
+        }
+        if let Some(v) = sec.get_u32("windscreen") {
+            cfg.visibility.windscreen = CockpitPartVisibility::from_ini_u8(v as u8);
+        }
+        if let Some(v) = sec.get_bool("pause_freeze_clean") {
+            cfg.pause_freeze_clean = v;
+        }
+        if let Some(v) = sec.get_bool("generate_replay_metadata") {
+            cfg.generate_replay_metadata = v;
+        }
+        cfg
+    }
+
+    #[must_use]
+    pub fn format_ini_section(&self) -> String {
+        format!(
+            "[COCKPIT]\noverride_fov = {}\noverride_fov_rad = {:.4}\nsteering_wheel = {}\nwipers = {}\nwindscreen = {}\npause_freeze_clean = {}\ngenerate_replay_metadata = {}\n",
+            u8::from(self.override_fov),
+            self.override_fov_rad.clamp(0.436, 1.92),
+            self.visibility.steering_wheel.to_ini_u8(),
+            self.visibility.wipers.to_ini_u8(),
+            self.visibility.windscreen.to_ini_u8(),
+            u8::from(self.pause_freeze_clean),
+            u8::from(self.generate_replay_metadata),
+        )
+    }
+}
 
 /// Sub-pages inside `[5] CONTROLS`, switched via `[Q]`/`[E]` or clicking header pills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -350,6 +438,8 @@ pub struct LauncherMenu {
     pub game_root: PathBuf,
     pub catalog: GameCatalog,
     pub records: StageRecordBook,
+    pub race_history: RaceStatHistory,
+    pub cockpit_config: CockpitConfig,
     pub saves_dir: PathBuf,
     pub selected_stage: usize,
     pub selected_car: usize,
@@ -500,6 +590,7 @@ impl LauncherMenu {
     ) -> Self {
         let catalog = GameCatalog::scan(game_root);
         let records = StageRecordBook::load(&saves_dir.join("records.ini"));
+        let race_history = RaceStatHistory::load(&RaceStatHistory::default_path(&saves_dir));
         let base_filter = load_rbr_input_filter_baseline(game_root);
         let (
             input_filter,
@@ -511,6 +602,7 @@ impl LauncherMenu {
             telemetry_config,
             saved_ai_theme,
             saved_ai_diff,
+            cockpit_config,
         ) = load_saved_controls(&saves_dir.join("controls.ini"), base_filter);
         let locale = LocaleStringTable::load_from_game_root(game_root, locale_code.ext()).ok();
         let season = SeasonData::load_from_game_root(game_root).unwrap_or_default();
@@ -642,6 +734,8 @@ impl LauncherMenu {
             game_root: game_root.to_path_buf(),
             catalog,
             records,
+            race_history,
+            cockpit_config,
             saves_dir,
             selected_stage,
             selected_car,
@@ -737,6 +831,7 @@ impl LauncherMenu {
     #[must_use]
     pub fn empty_unconfigured(saves_dir: PathBuf) -> Self {
         let records = StageRecordBook::load(&saves_dir.join("records.ini"));
+        let race_history = RaceStatHistory::load(&RaceStatHistory::default_path(&saves_dir));
         let (
             input_filter,
             ffb_settings,
@@ -747,6 +842,7 @@ impl LauncherMenu {
             telemetry_config,
             _saved_ai_theme,
             saved_ai_diff,
+            cockpit_config,
         ) = load_saved_controls(&saves_dir.join("controls.ini"), InputFilterConfig::default());
         let bindings = ControlBindings::load_ini(&saves_dir.join("keybindings.ini"));
         let mut school = RallySchoolCurriculum::build(None);
@@ -760,6 +856,8 @@ impl LauncherMenu {
                 cars: Vec::new(),
             },
             records,
+            race_history,
+            cockpit_config,
             saves_dir,
             selected_stage: 0,
             selected_car: 0,
@@ -1049,6 +1147,7 @@ impl LauncherMenu {
             &self.telemetry_config,
             self.selected_ai_theme_id(),
             self.ai_difficulty_level,
+            &self.cockpit_config,
         )
     }
 
@@ -2766,6 +2865,68 @@ impl LauncherMenu {
             if is_pb {
                 let _ = self.records.save(&self.records_path());
             }
+            // Append full `RaceStat`-compatible offline run history (`<saves_dir>/race_history.tsv`).
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let matched_stage = self
+                .catalog
+                .stages
+                .iter()
+                .find(|s| s.spec.eq_ignore_ascii_case(stage_spec));
+            let matched_car = car_sgc
+                .and_then(|sgc| {
+                    self.catalog
+                        .cars
+                        .iter()
+                        .find(|c| c.sgc_rel_path.eq_ignore_ascii_case(sgc))
+                })
+                .or_else(|| self.current_car());
+            let car_folder = matched_car
+                .map_or_else(|| car_name.to_string(), |c| c.folder_name.clone());
+            let fia_class = matched_car.map_or_else(
+                || rbr_formats::catalog::infer_fia_class(car_name),
+                |c| c.meta.fia_class.clone(),
+            );
+            let hist_entry = RaceStatEntry {
+                timestamp_unix: now_unix,
+                stage_spec: stage_spec.to_string(),
+                stage_name: matched_stage
+                    .map_or_else(|| stage_spec.to_string(), |s| s.display_name.clone()),
+                surface: matched_stage
+                    .map_or_else(|| "Gravel".to_string(), |s| s.surface_hint.clone()),
+                length_km: matched_stage.map_or(0.0, |s| s.length_km),
+                format: matched_stage.map_or_else(
+                    || "Classic".to_string(),
+                    |s| match s.kind {
+                        StageFormatKind::ClassicLbs => "Classic".to_string(),
+                        StageFormatKind::BtbRx => "BTB".to_string(),
+                    },
+                ),
+                car_folder,
+                car_name: car_name.to_string(),
+                fia_class,
+                finish_time_s: total_time_s,
+                split1_s,
+                split2_s,
+                penalty_s: penalties_s,
+                transmission: if self.sim_rig_config.hshifter.enabled {
+                    "Manual".to_string()
+                } else {
+                    "Seq".to_string()
+                },
+                tyre_compound: self.current_condition().to_string(),
+                damage_level: "Realistic".to_string(),
+                weather: self.current_condition().to_string(),
+                time_of_day: "Day".to_string(),
+                profile: launching_profile_name
+                    .unwrap_or_else(|| self.active_profile_name())
+                    .to_string(),
+                setup_name: self.setup_slot_label(),
+            };
+            let _ = self
+                .race_history
+                .record_and_save(&RaceStatHistory::default_path(&self.saves_dir), hist_entry);
             let target_prof_idx = launching_profile_name
                 .and_then(|name| {
                     self.profiles
@@ -4519,6 +4680,31 @@ impl LauncherMenu {
                     TELEM_ROW_RECORD_RATE => {
                         self.telemetry_config.cycle_record_rate(dir);
                     }
+                    TELEM_ROW_COCKPIT_FOV_OVERRIDE => {
+                        self.cockpit_config.override_fov = !self.cockpit_config.override_fov;
+                    }
+                    TELEM_ROW_COCKPIT_FOV_DEG => {
+                        let deg = self.cockpit_config.override_fov_rad.to_degrees();
+                        let next_deg = (deg + (dir as f32) * 2.0).clamp(35.0, 105.0);
+                        self.cockpit_config.override_fov_rad = next_deg.to_radians();
+                        self.cockpit_config.override_fov = true;
+                    }
+                    TELEM_ROW_COCKPIT_WHEEL => {
+                        self.cockpit_config.visibility.steering_wheel =
+                            self.cockpit_config.visibility.steering_wheel.cycle(dir);
+                    }
+                    TELEM_ROW_COCKPIT_WIPERS => {
+                        self.cockpit_config.visibility.wipers =
+                            self.cockpit_config.visibility.wipers.cycle(dir);
+                    }
+                    TELEM_ROW_COCKPIT_WINDSCREEN => {
+                        self.cockpit_config.visibility.windscreen =
+                            self.cockpit_config.visibility.windscreen.cycle(dir);
+                    }
+                    TELEM_ROW_PAUSE_FREEZE_CLEAN => {
+                        self.cockpit_config.pause_freeze_clean =
+                            !self.cockpit_config.pause_freeze_clean;
+                    }
                     _ => return MenuCommand::None,
                 }
                 self.telemetry_config = self.telemetry_config.sanitized();
@@ -4531,7 +4717,13 @@ impl LauncherMenu {
                     | TELEM_ROW_UDP_RATE
                     | TELEM_ROW_RECORD_TSV
                     | TELEM_ROW_RECORD_MOTEC
-                    | TELEM_ROW_RECORD_RATE => {
+                    | TELEM_ROW_RECORD_RATE
+                    | TELEM_ROW_COCKPIT_FOV_OVERRIDE
+                    | TELEM_ROW_COCKPIT_FOV_DEG
+                    | TELEM_ROW_COCKPIT_WHEEL
+                    | TELEM_ROW_COCKPIT_WIPERS
+                    | TELEM_ROW_COCKPIT_WINDSCREEN
+                    | TELEM_ROW_PAUSE_FREEZE_CLEAN => {
                         return self.handle_controls_telemetry_key(KeyCode::ArrowRight, _can_resume);
                     }
                     TELEM_ROW_UDP_HOST => {
@@ -4753,6 +4945,7 @@ impl LauncherMenu {
     /// Converts current multi-tab menu state into a [`MenuOverlayState`] snapshot for GPU rendering.
     #[must_use]
     pub fn to_overlay_state(&self) -> MenuOverlayState {
+        let recent_specs = self.race_history.recent_stage_specs(5);
         let stages = self
             .catalog
             .stages
@@ -4761,7 +4954,13 @@ impl LauncherMenu {
                 let pb_text = self
                     .records
                     .get(&s.spec)
-                    .map(|r| format!("PB {}", format_stage_time(r.best_time_s)));
+                    .map(|r| format!("PB {}", format_stage_time(r.best_time_s)))
+                    .or_else(|| {
+                        recent_specs
+                            .iter()
+                            .any(|rs| rs.eq_ignore_ascii_case(&s.spec))
+                            .then(|| "RECENT".to_string())
+                    });
                 let length_text = if s.length_km > 0.05 {
                     format!("{:.1} KM", s.length_km)
                 } else {
@@ -4783,7 +4982,11 @@ impl LauncherMenu {
             .iter()
             .map(|c| MenuCarItem {
                 name: c.display_name.clone(),
-                tag: "NGP7".to_string(),
+                tag: if c.meta.fia_class.is_empty() {
+                    "NGP7".to_string()
+                } else {
+                    c.meta.fia_class.to_uppercase()
+                },
             })
             .collect();
 
@@ -5522,6 +5725,28 @@ impl LauncherMenu {
                         format_stage_time(pb.best_time_s),
                         MenuTone::Good,
                     ));
+                }
+                if let Some(car) = self.current_car() {
+                    if let Some(car_pb) = self
+                        .race_history
+                        .best_for_stage_and_car(stage_spec, &car.folder_name)
+                    {
+                        standings_rows.push((
+                            format!("CAR PB ({})", car.display_name.to_uppercase()),
+                            format_stage_time(car_pb.finish_time_s),
+                            MenuTone::Good,
+                        ));
+                    }
+                    if let Some(cls_pb) = self
+                        .race_history
+                        .best_for_stage_and_class(stage_spec, &car.meta.fia_class)
+                    {
+                        standings_rows.push((
+                            format!("CLASS PB ({})", car.meta.fia_class.to_uppercase()),
+                            format_stage_time(cls_pb.finish_time_s),
+                            MenuTone::Accent,
+                        ));
+                    }
                 }
                 if let Some(rbc) = self.rbc_times.get(stage_id) {
                     standings_rows.push((
@@ -6623,11 +6848,19 @@ impl LauncherMenu {
         ];
 
         let bias_f = s.brake_bias_front() * 100.0;
+        let car_specs_line = self
+            .current_car()
+            .map_or_else(|| "NGP7".to_string(), |c| c.meta.one_line_specs());
         let right_lines = vec![
             MenuDetailLine {
                 left: car_name.to_uppercase(),
                 right: format!("R_{}.LSP", self.setup_surface.to_ascii_uppercase()),
                 tone: MenuTone::Heading,
+            },
+            MenuDetailLine {
+                left: "SPECS".to_string(),
+                right: car_specs_line,
+                tone: MenuTone::Accent,
             },
             MenuDetailLine {
                 left: "BRAKE BIAS".to_string(),
@@ -7616,6 +7849,67 @@ impl LauncherMenu {
                 bar_01: None,
                 checked: None,
             },
+            MenuPanelRow {
+                label: "COCKPIT FOV OVERRIDE".to_string(),
+                value_text: if self.cockpit_config.override_fov {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .to_string(),
+                badge: Some("CAM".to_string()),
+                badge_tone: MenuTone::Good,
+                bar_01: None,
+                checked: Some(self.cockpit_config.override_fov),
+            },
+            MenuPanelRow {
+                label: "COCKPIT GLOBAL FOV".to_string(),
+                value_text: format!("{:.1} DEG", self.cockpit_config.override_fov_rad.to_degrees()),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: Some(
+                    ((self.cockpit_config.override_fov_rad.to_degrees() - 35.0) / 70.0)
+                        .clamp(0.0, 1.0),
+                ),
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "COCKPIT STEERING WHEEL".to_string(),
+                value_text: self.cockpit_config.visibility.steering_wheel.label().to_string(),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "COCKPIT WIPERS".to_string(),
+                value_text: self.cockpit_config.visibility.wipers.label().to_string(),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "COCKPIT WINDSCREEN".to_string(),
+                value_text: self.cockpit_config.visibility.windscreen.label().to_string(),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "PAUSE CLEAN FREEZE".to_string(),
+                value_text: if self.cockpit_config.pause_freeze_clean {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .to_string(),
+                badge: Some("F11".to_string()),
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: Some(self.cockpit_config.pause_freeze_clean),
+            },
         ];
         debug_assert_eq!(left_rows.len(), TELEMETRY_ROW_COUNT);
 
@@ -7918,6 +8212,7 @@ fn load_saved_controls(
     TelemetryConfig,
     String,
     u8,
+    CockpitConfig,
 ) {
     let mut filter = base_filter;
     let mut ffb = FfbSettings::default();
@@ -7928,9 +8223,10 @@ fn load_saved_controls(
     let mut telemetry = TelemetryConfig::default();
     let mut ai_theme = "stock".to_string();
     let mut ai_diff = DEFAULT_AI_THEME_DIFFICULTY;
+    let mut cockpit = CockpitConfig::default();
     let Ok(bytes) = fs::read(path) else {
         return (
-            filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff,
+            filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit,
         );
     };
     let doc = IniDoc::parse_utf8_or_latin1(&bytes);
@@ -8031,8 +8327,11 @@ fn load_saved_controls(
     if let Some(sec) = doc.section("TELEMETRY") {
         telemetry = TelemetryConfig::from_ini_section(sec);
     }
+    if let Some(sec) = doc.section("COCKPIT") {
+        cockpit = CockpitConfig::from_ini_section(sec);
+    }
     (
-        filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff,
+        filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit,
     )
 }
 
@@ -8058,6 +8357,7 @@ fn save_controls(
     telemetry: &TelemetryConfig,
     ai_theme_id: &str,
     ai_difficulty_level: u8,
+    cockpit: &CockpitConfig,
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -8070,7 +8370,7 @@ fn save_controls(
         ai_theme_id.trim()
     };
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n{}",
+        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\n\n[FFB]\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n{}\n{}",
         locale.ext(),
         safe_theme,
         ai_difficulty_level.min(33),
@@ -8089,6 +8389,7 @@ fn save_controls(
         u8::from(ffb.invert),
         sim_rig.format_ini_sections(),
         telemetry.format_ini_section(),
+        cockpit.format_ini_section(),
     );
     rbr_formats::ini::write_atomic_bytes(path, text.as_bytes())
 }

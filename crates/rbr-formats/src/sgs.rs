@@ -198,19 +198,35 @@ impl SgsCharacter {
         })
     }
 
-    /// Evaluates hierarchical bone world matrices keyed by bone ID (in `.sgs` raw units)
+    /// Evaluates per-bone parent-relative local matrices keyed by bone ID (in `.sgs` raw units)
     /// using rest pose overridden by any matching tracks in `anim` at absolute clip `time`.
-    fn evaluate_bone_world_matrices_by_id(
+    #[must_use]
+    pub fn evaluate_bone_local_matrices_by_id(
         &self,
         anim: Option<&SgaAnimation>,
         time: f32,
         looping: bool,
     ) -> BTreeMap<u32, [[f32; 4]; 4]> {
-        let mut by_id: BTreeMap<u32, (&SgsHierarchyBone, [[f32; 4]; 4])> = BTreeMap::new();
+        let mut locals = BTreeMap::new();
         for b in &self.bones {
             let local = anim
                 .and_then(|a| a.sample_bone_matrix(&b.name_lower, time, looping))
                 .unwrap_or(b.local_matrix);
+            locals.insert(b.bone_id, local);
+        }
+        locals
+    }
+
+    /// Resolves hierarchical world-space bone matrices from explicit parent-relative `locals`
+    /// keyed by bone ID (in `.sgs` raw units).
+    #[must_use]
+    pub fn resolve_world_matrices_from_locals(
+        &self,
+        locals: &BTreeMap<u32, [[f32; 4]; 4]>,
+    ) -> BTreeMap<u32, [[f32; 4]; 4]> {
+        let mut by_id: BTreeMap<u32, (&SgsHierarchyBone, [[f32; 4]; 4])> = BTreeMap::new();
+        for b in &self.bones {
+            let local = locals.get(&b.bone_id).copied().unwrap_or(b.local_matrix);
             by_id.insert(b.bone_id, (b, local));
         }
 
@@ -219,6 +235,19 @@ impl SgsCharacter {
             resolve_bone_world(b.bone_id, &by_id, &mut world_by_id);
         }
         world_by_id
+    }
+
+    /// Evaluates hierarchical bone world matrices keyed by bone ID (in `.sgs` raw units)
+    /// using rest pose overridden by any matching tracks in `anim` at absolute clip `time`.
+    #[must_use]
+    pub fn evaluate_bone_world_matrices_by_id(
+        &self,
+        anim: Option<&SgaAnimation>,
+        time: f32,
+        looping: bool,
+    ) -> BTreeMap<u32, [[f32; 4]; 4]> {
+        let locals = self.evaluate_bone_local_matrices_by_id(anim, time, looping);
+        self.resolve_world_matrices_from_locals(&locals)
     }
 
     /// Evaluates hierarchical bone world matrices (in `.sgs` raw units, typically millimeters)
@@ -315,6 +344,17 @@ impl SgsCharacter {
         scale: f32,
     ) -> Vec<SgsPosedMesh> {
         let world_by_id = self.evaluate_bone_world_matrices_by_id(anim, time, looping);
+        self.skin_pose_from_bone_worlds(&world_by_id, scale)
+    }
+
+    /// Skins all meshes in this `.sgs` character from pre-resolved (e.g. IK/shake-adjusted)
+    /// bone world matrices keyed by bone ID (`HedgeHog3D.dll!0x10005890`, `0x1007f4c0`).
+    #[must_use]
+    pub fn skin_pose_from_bone_worlds(
+        &self,
+        world_by_id: &BTreeMap<u32, [[f32; 4]; 4]>,
+        scale: f32,
+    ) -> Vec<SgsPosedMesh> {
         let mut bone_worlds = BTreeMap::new();
         for b in &self.bones {
             if let Some(&w) = world_by_id.get(&b.bone_id) {

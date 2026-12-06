@@ -1989,6 +1989,34 @@ impl DlsFile {
         notes
     }
 
+    /// Extracts `PaceNote.dll` dynamic callout control notes (`0x0fea CALLOUT_ADJUST`,
+    /// `0x0feb EMPTY_CALL`, `0x0ff5 CALLOUT_TIME`, `0x0ff6 CALLOUT_DISTANCE`;
+    /// `PaceNote.dll!0x10036736..0x10036fe5`) sorted ascending by driveline distance.
+    #[must_use]
+    pub fn callout_control_notes(&self) -> Vec<DlsCalloutNote> {
+        let Some(dl) = self.driveline_set() else {
+            return Vec::new();
+        };
+        let mut notes: Vec<DlsCalloutNote> = dl
+            .triggers
+            .iter()
+            .filter_map(|t| {
+                let d = t.distance_m();
+                let id = t.note_id();
+                if !d.is_finite() || !matches!(id, 0x0fea | 0x0feb | 0x0ff5 | 0x0ff6) {
+                    return None;
+                }
+                Some(DlsCalloutNote {
+                    note_id: id,
+                    flags: crate::pacenote::flags::sanitize_callout_flags(t.flags()),
+                    distance_m: d,
+                })
+            })
+            .collect();
+        notes.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        notes
+    }
+
     /// Returns all `"Driveline"` speed-lead animation triggers (`hdr[3]`/`hdr[11]`, `RBR!0x00477ff0`).
     #[must_use]
     pub fn driveline_animation_triggers(&self) -> &[DlsAnimationTrigger] {

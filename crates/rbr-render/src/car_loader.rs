@@ -1171,6 +1171,17 @@ pub fn load_car_into_scene_with_cache(
                 } else {
                     mesh_view_scope
                 },
+                cockpit_part: if opts.as_ghost {
+                    crate::scene::CockpitPartKind::None
+                } else if is_steering_wheel {
+                    crate::scene::CockpitPartKind::SteeringWheel
+                } else if wiper_side.is_some() {
+                    crate::scene::CockpitPartKind::Wiper
+                } else if window_slot == Some(0) {
+                    crate::scene::CockpitPartKind::Windscreen
+                } else {
+                    crate::scene::CockpitPartKind::None
+                },
                 uv_address_u: LbsUvAddressMode::Repeat,
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role,
@@ -1267,11 +1278,11 @@ pub fn load_car_into_scene_with_cache(
             // `RR-9`: apply per-car `<car>_shader_settings_*.ini` `(Ka, Kd, Kf, Fresnel, CookTorrance)`
             // when present; default `[1.0, 1.0, 1.0]` preserves existing balance while keeping
             // semantic material shininess tiers (`104.0` glass, `68.0` paint, `14.0` matte) intact.
-            let (mat_lighting_scale, car_shader_params) = if opts.as_ghost {
+            let (mat_lighting_scale, car_shader_params, car_cook_torrance_bm) = if opts.as_ghost {
                 // `RR-14`: pass `GhostCarSettings.ini` `FadeDistance` in `specular_color[0]`.
-                ([ghost_settings.fade_distance, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55])
+                ([ghost_settings.fade_distance, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [1.3, 35.0])
             } else if is_mirror_fb {
-                ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55])
+                ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [1.3, 35.0])
             } else if let Some(ss) = shader_settings.as_ref() {
                 let lookup_key = if !ini_shader.is_empty() {
                     ini_shader.as_str()
@@ -1287,10 +1298,30 @@ pub fn load_car_into_scene_with_cache(
                     ""
                 };
                 if let Some(p) = ss.lookup(lookup_key) {
-                    let ka = p.ka.clamp(0.40, 1.65);
-                    let kd = p.kd.clamp(0.40, 2.00);
-                    let ct_gloss = if p.cook_torrance_ks > 0.005 && p.cook_torrance_m > 0.01 {
-                        (0.65 + p.cook_torrance_ks / (p.cook_torrance_m + 0.25)).clamp(0.65, 1.35)
+                    // Exact `HedgeHog3D.dll!0x1007b55d..0x1007bc34`: preserve authored `Ka`/`Kd`
+                    // and `CookTorranceB`/`CookTorranceM` without artificial `[0.40..1.65]` truncation.
+                    let ka = if p.ka.is_finite() {
+                        p.ka.clamp(0.05, 8.0)
+                    } else {
+                        1.0
+                    };
+                    let kd = if p.kd.is_finite() {
+                        p.kd.clamp(0.05, 8.0)
+                    } else {
+                        1.0
+                    };
+                    let ct_b = if p.cook_torrance_b.is_finite() {
+                        p.cook_torrance_b.clamp(0.05, 16.0)
+                    } else {
+                        1.3
+                    };
+                    let ct_m = if p.cook_torrance_m.is_finite() && p.cook_torrance_m > 0.001 {
+                        p.cook_torrance_m.clamp(0.001, 128.0)
+                    } else {
+                        35.0
+                    };
+                    let ct_gloss = if p.cook_torrance_ks > 0.005 && ct_m > 0.01 {
+                        (0.65 + p.cook_torrance_ks / (ct_m.min(4.0) + 0.25)).clamp(0.65, 1.35)
                     } else {
                         1.0
                     };
@@ -1324,12 +1355,12 @@ pub fn load_car_into_scene_with_cache(
                     } else {
                         0.55
                     };
-                    ([ka, kd, fresnel_scale], [fmin, fmax, fpow, ct_ks])
+                    ([ka, kd, fresnel_scale], [fmin, fmax, fpow, ct_ks], [ct_b, ct_m])
                 } else {
-                    ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55])
+                    ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [1.3, 35.0])
                 }
             } else {
-                ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55])
+                ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [1.3, 35.0])
             };
 
             let alpha = if resolved.tex0 == 0 && (is_window_mesh || ini_shader.contains("glass")) {
@@ -1512,11 +1543,23 @@ pub fn load_car_into_scene_with_cache(
                 } else {
                     mesh_view_scope
                 },
+                cockpit_part: if opts.as_ghost {
+                    crate::scene::CockpitPartKind::None
+                } else if is_steering_wheel {
+                    crate::scene::CockpitPartKind::SteeringWheel
+                } else if wiper_side.is_some() {
+                    crate::scene::CockpitPartKind::Wiper
+                } else if window_slot == Some(0) {
+                    crate::scene::CockpitPartKind::Windscreen
+                } else {
+                    crate::scene::CockpitPartKind::None
+                },
                 uv_address_u: LbsUvAddressMode::Repeat,
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role,
                 car_plastic_opacity: is_car_plastic_opacity,
                 car_shader_params,
+                car_cook_torrance_bm,
                 ..DrawSurface::default()
             });
         }

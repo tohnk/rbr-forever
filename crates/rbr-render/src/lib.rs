@@ -5,6 +5,7 @@ pub mod asset_cache;
 pub mod btb_loader;
 pub mod camera;
 pub mod car_loader;
+pub mod driver_ik;
 pub mod effects;
 pub mod env_cubemap;
 pub mod fence_cloth;
@@ -42,7 +43,7 @@ pub use fence_cloth::{
     FenceCarCollider, FenceClothChainDef, FenceClothPostDef, FenceClothSim, FenceClothStepReport,
 };
 pub use hud::{
-    CarTurntableOverlay, DEFAULT_NGP_SHIFT_DELTA_RPM, HUD_SCALE_MAX, HUD_SCALE_MIN,
+    CameraEditorOverlay, CarTurntableOverlay, DEFAULT_NGP_SHIFT_DELTA_RPM, HUD_SCALE_MAX, HUD_SCALE_MIN,
     HUD_SCALE_STEP, HudBannerDisplay, HudBannerKind, HudCustomization, HudDashMode, HudLampState,
     HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPracticeBadge, HudPreset, HudState,
     HudWarnings, LoadingOverlayState, MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit,
@@ -89,7 +90,8 @@ pub use scene::{
     CAR_SHADER_CLASS_INT_GLASS, CAR_SHADER_CLASS_MASK, CAR_SHADER_CLASS_PAINT,
     CAR_SHADER_CLASS_PAINT_INT, CAR_SHADER_CLASS_PLASTIC, CAR_SHADER_CLASS_RIM_LIGHT,
     CAR_SHADER_CLASS_SHIFT, CAR_SHADER_CLASS_TEXTURE, CAR_WEAR_FLAG_HEMI_AMBIENT, CarCrewAnchors,
-    CarLampRole, CarLightDamageState, CarViewScope, CharacterBehaviorKind, CrewRole,
+    CarLampRole, CarLightDamageState, CarViewScope, CharacterBehaviorKind, CockpitPartKind,
+    CockpitPartVisibility, CockpitVisibilityOverrides, CrewRole,
     DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats, GpuInstance,
     GpuVertex, InstancedDrawGroup, LodClass, MAX_MODEL_SLOTS, RenderLayer,
     RetailScatteringConstants, Rgba8MipLevel, SceneData, ShadowMode, StageStartPose,

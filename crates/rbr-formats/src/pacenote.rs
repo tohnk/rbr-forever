@@ -118,6 +118,40 @@ impl PaceNoteCategory {
     }
 }
 
+/// Per-note link behavior parsed from `link=` in `Plugins/PaceNote/config/pacenotes/packages/*.ini`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaceNoteLinkHint {
+    #[default]
+    Default,
+    Into,
+    Onto,
+    Suppress,
+}
+
+/// Settings parsed from `Plugins/PaceNote/PaceNote.ini` (`[SETTINGS]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaceNoteIniSettings {
+    pub language: String,
+    pub sounds: String,
+    pub replay_speeds: Vec<f32>,
+    pub show_replay_hud: bool,
+    pub mute_replay_pacenotes: bool,
+    pub no_wrong_way: bool,
+}
+
+impl Default for PaceNoteIniSettings {
+    fn default() -> Self {
+        Self {
+            language: "english".to_string(),
+            sounds: "english/male/steve".to_string(),
+            replay_speeds: vec![0.25, 0.5, 1.0, 2.0, 4.0],
+            show_replay_hud: true,
+            mute_replay_pacenotes: false,
+            no_wrong_way: false,
+        }
+    }
+}
+
 /// Metadata for a single pacenote ID.
 #[derive(Debug, Clone)]
 pub struct PaceNoteDef {
@@ -126,6 +160,10 @@ pub struct PaceNoteDef {
     pub label: String,
     pub short_code: String,
     pub sound_file: Option<String>,
+    /// Full ordered `Snd0..SndN` sequence authored in PaceNote package INIs (falls back to `sound_file`).
+    pub sound_files: Vec<String>,
+    /// Per-note `link=` directive (`INTO` / `ONTO` / empty-suppress / default).
+    pub link_hint: PaceNoteLinkHint,
     pub severity: NoteSeverity,
     pub direction: NoteDirection,
     pub category: PaceNoteCategory,
@@ -215,6 +253,10 @@ pub struct PaceNoteCatalog {
     pub voice_dir: Option<PathBuf>,
     pub active_voice_pack: String,
     pub active_style: String,
+    pub ini_settings: PaceNoteIniSettings,
+    /// Sorted extended range callout buckets parsed from `config/ranges/Extended.ini`
+    /// (`30, 40, 50, 60, 70, 80, 100, 120, 140, 150, 160, 180, 200, 250, ... 1000` m).
+    pub range_buckets: Vec<u32>,
     defs: HashMap<u32, PaceNoteDef>,
 }
 
@@ -318,16 +360,45 @@ impl PaceNoteCatalog {
         let mut defs = default_rbr_note_defs();
         let pn_root = game_root.join("Plugins").join("PaceNote");
 
-        // Resolve voice pack directory from explicit override or `Plugins/PaceNote/PaceNote.ini`.
-        let mut voice_rel = "english/male/steve".to_string();
+        // Resolve PaceNote.ini `[SETTINGS]` (`language`, `sounds`, replay/wrong-way flags).
+        let mut ini_settings = PaceNoteIniSettings::default();
         if let Ok(bytes) = fs::read(pn_root.join("PaceNote.ini")) {
             let ini = IniDoc::parse_bytes(&bytes);
-            if let Some(sec) = ini.section("SETTINGS")
-                && let Some(snd) = sec.get_unquoted("sounds")
-            {
-                voice_rel = snd.replace('\\', "/");
+            if let Some(sec) = ini.section("SETTINGS") {
+                if let Some(snd) = sec.get_unquoted("sounds") {
+                    let s = strip_ini_comment(snd).replace('\\', "/");
+                    if !s.is_empty() {
+                        ini_settings.sounds = s;
+                    }
+                }
+                if let Some(lang) = sec.get_unquoted("language") {
+                    let l = strip_ini_comment(lang).to_ascii_lowercase();
+                    if !l.is_empty() {
+                        ini_settings.language = l;
+                    }
+                }
+                if let Some(speeds) = sec.get_unquoted("replaySpeeds") {
+                    let parsed: Vec<f32> = strip_ini_comment(speeds)
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .filter_map(|t| t.parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 16.0)
+                        .collect();
+                    if !parsed.is_empty() {
+                        ini_settings.replay_speeds = parsed;
+                    }
+                }
+                if let Some(v) = sec.get_bool("showReplayHUD") {
+                    ini_settings.show_replay_hud = v;
+                }
+                if let Some(v) = sec.get_bool("muteReplayPacenotes") {
+                    ini_settings.mute_replay_pacenotes = v;
+                }
+                if let Some(v) = sec.get_bool("noWrongWay") {
+                    ini_settings.no_wrong_way = v;
+                }
             }
         }
+        let mut voice_rel = ini_settings.sounds.clone();
         if let Some(ov) = voice_pack_override
             && !ov.trim().is_empty()
         {
@@ -354,8 +425,13 @@ impl PaceNoteCatalog {
             .to_string();
         let is_default_numeric = active_style.eq_ignore_ascii_case("Numeric");
 
-        // Load English PaceNote display strings from `language/english/pacenotes/packages/*/strings.ini`.
-        let strings = load_english_pacenote_strings(&pn_root);
+        // Load PaceNote display strings from `language/english/` then overlay configured `language/`.
+        let mut strings = load_pacenote_strings_for_lang(&pn_root, "english");
+        if !ini_settings.language.eq_ignore_ascii_case("english") {
+            let localized = load_pacenote_strings_for_lang(&pn_root, &ini_settings.language);
+            strings.extend(localized);
+        }
+        let range_buckets = load_extended_range_buckets(&pn_root);
 
         // Overlay ID -> sound/category/fallback mappings from baseline + Extended package INIs.
         let pkg_dir = pn_root.join("config/pacenotes/packages");
@@ -457,6 +533,8 @@ impl PaceNoteCatalog {
             voice_dir,
             active_voice_pack: voice_rel,
             active_style,
+            ini_settings,
+            range_buckets,
             defs,
         }
     }
@@ -606,12 +684,7 @@ impl PaceNoteCatalog {
         if prefix_and && let Some(p) = self.resolve_sound("and.ogg") {
             clips.push(p);
         }
-        if let Some(def) = self.defs.get(&id)
-            && let Some(snd) = &def.sound_file
-            && let Some(p) = self.resolve_sound(snd)
-        {
-            clips.push(p);
-        }
+        clips.extend(self.resolve_note_clips(id));
         if (note_flags & flags::LONG) != 0
             && let Some(p) = self.resolve_sound("long.ogg")
         {
@@ -678,24 +751,28 @@ impl PaceNoteCatalog {
     }
 
     /// Resolves a straight distance in meters (`>= 30 m`) to the nearest numeric distance clip
-    /// actually shipped in the active voice pack, falling back cleanly across retail RBR's
-    /// standard `[30, 50, 70, 100, 150, 200, 300, 400, 500, 600, 700, 800, 900, 1000]` set
-    /// (and pack-extended `40/60/80/120/250` only when the active pack ships those `.ogg` files).
+    /// actually shipped in the active voice pack, honoring `config/ranges/Extended.ini` buckets
+    /// (`30, 40, 50, 60, 70, 80, 100, 120, 140, 150, 160, 180, 200, 250, ... 1000` m) whenever
+    /// the active sound pack ships that bucket's `.ogg` file and falling back cleanly to retail's
+    /// 16-bucket table.
     #[must_use]
     pub fn resolve_distance_clip(&self, meters: f32) -> Option<PathBuf> {
-        let bucket = quantize_callout_distance(meters)?;
-        // Prefer exact retail 16-bucket snap first (`RBR!0x00572e60`), then probe nearest
-        // available bucket actually present in this sound pack so packs lacking `40/60/80/120/250`
-        // never drop distance callouts.
-        if let Some(p) = self.resolve_sound(&format!("{bucket}.ogg")) {
-            return Some(p);
+        if !meters.is_finite() || meters < 22.5 {
+            return None;
         }
-        const ALL_CANDIDATES: &[u32] = &[
-            30, 40, 50, 60, 70, 80, 100, 120, 150, 200, 250, 300, 400, 500, 600, 700, 800, 900,
-            1000,
-        ];
+        let candidates: &[u32] = if !self.range_buckets.is_empty() {
+            &self.range_buckets
+        } else {
+            &[
+                30, 40, 50, 60, 70, 80, 100, 120, 150, 200, 250, 300, 400, 500, 600, 700, 800, 900,
+                1000,
+            ]
+        };
         let mut best: Option<(f32, PathBuf)> = None;
-        for &b in ALL_CANDIDATES {
+        for &b in candidates {
+            if b < 30 {
+                continue;
+            }
             let Some(p) = self.resolve_sound(&format!("{b}.ogg")) else {
                 continue;
             };
@@ -704,7 +781,33 @@ impl PaceNoteCatalog {
                 best = Some((diff, p));
             }
         }
-        best.map(|(_, p)| p)
+        if let Some((_, p)) = best {
+            return Some(p);
+        }
+        let bucket = quantize_callout_distance(meters)?;
+        self.resolve_sound(&format!("{bucket}.ogg"))
+    }
+
+    /// Resolves all ordered voice clip paths (`Snd0..SndN`) for `note_id` actually present in the
+    /// active voice pack.
+    #[must_use]
+    pub fn resolve_note_clips(&self, note_id: u32) -> Vec<PathBuf> {
+        let Some(def) = self.defs.get(&note_id) else {
+            return Vec::new();
+        };
+        let mut clips = Vec::new();
+        if !def.sound_files.is_empty() {
+            for sf in &def.sound_files {
+                if let Some(p) = self.resolve_sound(sf) {
+                    clips.push(p);
+                }
+            }
+        } else if let Some(sf) = &def.sound_file
+            && let Some(p) = self.resolve_sound(sf)
+        {
+            clips.push(p);
+        }
+        clips
     }
 }
 
@@ -916,6 +1019,44 @@ impl StagePaceNoteOverrides {
         Self::load(&path, stage_spec).map(Some)
     }
 
+    /// Loads saved overrides for `stage_spec` under `saves_dir/pacenotes/` first, falling back to
+    /// read-only `NGPCarMenu` `Plugins/NGPCarMenu/MyPacenotes/` INI files (`<stem>.ini`) when no
+    /// native override exists.
+    pub fn load_for_stage_with_fallback(
+        saves_dir: &Path,
+        game_root: Option<&Path>,
+        stage_spec: &str,
+    ) -> Result<Option<Self>> {
+        if let Some(ov) = Self::load_for_stage(saves_dir, stage_spec)? {
+            return Ok(Some(ov));
+        }
+        let Some(root) = game_root else {
+            return Ok(None);
+        };
+        let my_pn_dir = root.join("Plugins/NGPCarMenu/MyPacenotes");
+        if !my_pn_dir.is_dir() {
+            return Ok(None);
+        }
+        let norm = Self::normalize_stage_key(stage_spec);
+        let stem = norm.rsplit('/').next().unwrap_or(&norm);
+        let wants = [
+            format!("{stem}.ini").to_ascii_lowercase(),
+            format!("{stem}_pacenotes.ini").to_ascii_lowercase(),
+        ];
+        if let Ok(rd) = fs::read_dir(&my_pn_dir) {
+            for ent in rd.flatten() {
+                let fname = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if wants.contains(&fname)
+                    && ent.path().is_file()
+                    && let Ok(ov) = Self::load(&ent.path(), stage_spec)
+                {
+                    return Ok(Some(ov));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Atomically writes this override set to `path` via a sibling `.tmp` file + rename.
     pub fn save(&self, path: &Path, catalog: &PaceNoteCatalog) -> Result<()> {
         if let Some(parent) = path.parent()
@@ -999,9 +1140,12 @@ fn category_from_rel_path(rel: &str) -> PaceNoteCategory {
     PaceNoteCategory::Other
 }
 
-fn load_english_pacenote_strings(pn_root: &Path) -> HashMap<String, String> {
+fn load_pacenote_strings_for_lang(pn_root: &Path, lang: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let lang_pkgs = pn_root.join("language/english/pacenotes/packages");
+    let lang_pkgs = pn_root
+        .join("language")
+        .join(lang)
+        .join("pacenotes/packages");
     let Ok(entries) = fs::read_dir(&lang_pkgs) else {
         return out;
     };
@@ -1027,6 +1171,38 @@ fn load_english_pacenote_strings(pn_root: &Path) -> HashMap<String, String> {
         }
     }
     out
+}
+
+fn load_extended_range_buckets(pn_root: &Path) -> Vec<u32> {
+    let mut buckets: Vec<u32> = Vec::new();
+    let leaf_paths = [
+        pn_root.join("config/ranges/packages/extended/Extended.ini"),
+        pn_root.join("config/ranges/packages/Extended.ini"),
+        pn_root.join("config/ranges/Extended.ini"),
+    ];
+    for p in leaf_paths {
+        let Ok(bytes) = fs::read(&p) else {
+            continue;
+        };
+        let doc = IniDoc::parse_bytes(&bytes);
+        for sec in doc.sections() {
+            if let Some(rest) = sec
+                .name
+                .strip_prefix("RANGE::")
+                .or_else(|| sec.name.strip_prefix("range::"))
+                && let Ok(m) = strip_ini_comment(rest).parse::<u32>()
+                && (10..=2000).contains(&m)
+            {
+                buckets.push(m);
+            }
+        }
+        if !buckets.is_empty() {
+            break;
+        }
+    }
+    buckets.sort_unstable();
+    buckets.dedup();
+    buckets
 }
 
 fn derive_short_code(key: &str, label: &str, dir: NoteDirection) -> String {
@@ -1129,12 +1305,33 @@ fn parse_package_ini(
         {
             continue;
         }
-        let snd = sec
-            .get_unquoted("Snd0")
-            .or_else(|| sec.get_unquoted("snd0"))
-            .map(strip_ini_comment)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.rsplit("::").next().unwrap_or(s).trim().to_string());
+        let mut sound_files: Vec<String> = Vec::new();
+        for si in 0..8 {
+            let key_u = format!("Snd{si}");
+            let key_l = format!("snd{si}");
+            if let Some(raw_s) = sec.get_unquoted(&key_u).or_else(|| sec.get_unquoted(&key_l)) {
+                let cleaned = strip_ini_comment(raw_s);
+                if !cleaned.is_empty() {
+                    let clip = cleaned.rsplit("::").next().unwrap_or(cleaned).trim();
+                    if !clip.is_empty() {
+                        sound_files.push(clip.to_string());
+                    }
+                }
+            }
+        }
+        let snd = sound_files.first().cloned();
+        let link_hint = sec.get_unquoted("link").map(|raw_l| {
+            let cleaned = strip_ini_comment(raw_l).to_ascii_uppercase();
+            if cleaned.is_empty() || matches!(cleaned.as_str(), "NONE" | "OFF" | "FALSE" | "0") {
+                PaceNoteLinkHint::Suppress
+            } else if cleaned == "ONTO" {
+                PaceNoteLinkHint::Onto
+            } else if cleaned == "INTO" {
+                PaceNoteLinkHint::Into
+            } else {
+                PaceNoteLinkHint::Default
+            }
+        });
         let std_fallback = sec
             .get_unquoted("standard")
             .map(strip_ini_comment)
@@ -1149,8 +1346,12 @@ fn parse_package_ini(
         // Update existing entries (always refreshing sound_file/category/fallback; refreshing
         // key/label/short_code when applying a non-Numeric style override) or insert new entries.
         if let Some(existing) = defs.get_mut(&id) {
-            if snd.is_some() {
+            if !sound_files.is_empty() {
                 existing.sound_file = snd;
+                existing.sound_files = sound_files;
+            }
+            if let Some(lh) = link_hint {
+                existing.link_hint = lh;
             }
             if category != PaceNoteCategory::Other {
                 existing.category = category;
@@ -1210,6 +1411,8 @@ fn parse_package_ini(
                     label: pretty_label,
                     short_code,
                     sound_file: snd,
+                    sound_files,
+                    link_hint: link_hint.unwrap_or(PaceNoteLinkHint::Default),
                     severity: sev,
                     direction: dir,
                     category,
@@ -1282,6 +1485,12 @@ fn default_rbr_note_defs() -> HashMap<u32, PaceNoteDef> {
                 label: label.to_string(),
                 short_code: short_code.to_string(),
                 sound_file: snd.map(str::to_string),
+                sound_files: snd.into_iter().map(str::to_string).collect(),
+                link_hint: if id == 27 {
+                    PaceNoteLinkHint::Onto
+                } else {
+                    PaceNoteLinkHint::Default
+                },
                 severity,
                 direction,
                 category,
@@ -1553,5 +1762,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pacenote_link_hints_multi_sound_and_my_pacenotes_fallback() {
+        // 1. Multi-sound Snd0/Snd1 + `link=INTO` / `link=NONE` parsed from package INI.
+        let ini = b"[PACENOTE::CUSTOM_JUMP]\nid=150\nSnd0=jump_a\nSnd1=jump_b\nlink=INTO\n\
+                    [PACENOTE::CUSTOM_QUIET]\nid=151\nSnd0=quiet_a\nlink=NONE\n";
+        let mut defs = HashMap::new();
+        let strings = HashMap::new();
+        parse_package_ini(ini, PaceNoteCategory::Other, false, &strings, &mut defs);
+        let d_jump = defs.get(&150).expect("custom jump");
+        assert_eq!(d_jump.sound_files, vec!["jump_a", "jump_b"]);
+        assert_eq!(d_jump.link_hint, PaceNoteLinkHint::Into);
+        let d_quiet = defs.get(&151).expect("custom quiet");
+        assert_eq!(d_quiet.link_hint, PaceNoteLinkHint::Suppress);
+
+        // 2. `load_for_stage_with_fallback` reads `Plugins/NGPCarMenu/MyPacenotes/<stem>.ini`
+        //    when no native override exists, and prefers native saves when both exist.
+        let tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_my_pacenotes_fallback");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let saves = tmp.join("saves");
+        let game = tmp.join("game");
+        let my_dir = game.join("Plugins/NGPCarMenu/MyPacenotes");
+        std::fs::create_dir_all(&my_dir).unwrap();
+        std::fs::write(
+            my_dir.join("track-41_o.ini"),
+            "[PACENOTES]\ncount=1\n[P0]\ntype=4\ndistance=125.0\nflag=0\n",
+        )
+        .unwrap();
+
+        let from_plugin = StagePaceNoteOverrides::load_for_stage_with_fallback(
+            &saves,
+            Some(&game),
+            "Maps/track-41_O",
+        )
+        .expect("fallback load")
+        .expect("must find MyPacenotes fallback");
+        assert_eq!(from_plugin.notes.len(), 1);
+        assert_eq!(from_plugin.notes[0].note_id, 4);
+
+        let cat = PaceNoteCatalog::load_from_game_root(&game);
+        let native = StagePaceNoteOverrides {
+            stage_spec: "Maps/track-41_O".to_string(),
+            style: Some("Numeric".to_string()),
+            notes: vec![DlsCalloutNote {
+                note_id: 2,
+                flags: 0,
+                distance_m: 80.0,
+            }],
+        };
+        native
+            .save(&StagePaceNoteOverrides::override_path(&saves, "Maps/track-41_O"), &cat)
+            .unwrap();
+        let preferred = StagePaceNoteOverrides::load_for_stage_with_fallback(
+            &saves,
+            Some(&game),
+            "Maps/track-41_O",
+        )
+        .expect("native load")
+        .expect("must find native override");
+        assert_eq!(preferred.notes[0].note_id, 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

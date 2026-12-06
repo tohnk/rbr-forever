@@ -85,6 +85,9 @@ pub struct BtbMaterial {
     pub multiplier_basename: Option<String>,
     /// Optional lowercased basename of `additiveTexture` / `addTexture` (`BTB_DiffuseMultiplyAdd*`).
     pub additive_basename: Option<String>,
+    /// Linear RGB ambient color from `ambient` in `materials.ini` (`rbr_rx.dll!0x10015890`,
+    /// default `[0.4, 0.4, 0.4]` matching all 517 shipped BTB entries).
+    pub ambient: [f32; 3],
     /// Linear RGB specular tint from `SpecularColor` (default `[0.5, 0.5, 0.5]`).
     pub specular_color: [f32; 3],
     /// Blinn-Phong specular exponent from `SpecularPower` (default `8.0`).
@@ -1174,6 +1177,10 @@ fn parse_materials_doc(doc: &IniDoc) -> HashMap<String, BtbMaterial> {
             .or_else(|| sec.get_unquoted("addTexture"))
             .map(basename_lower)
             .filter(|s| !s.is_empty());
+        let ambient = sec
+            .get_unquoted("ambient")
+            .and_then(parse_btb_color3)
+            .unwrap_or([0.4, 0.4, 0.4]);
         let specular_color = sec
             .get_unquoted("SpecularColor")
             .and_then(parse_btb_color3)
@@ -1196,6 +1203,7 @@ fn parse_materials_doc(doc: &IniDoc) -> HashMap<String, BtbMaterial> {
             specular_basename: specular_base,
             multiplier_basename: multiplier_base,
             additive_basename: additive_base,
+            ambient,
             specular_color,
             specular_power,
             is_transparent: tech_low.contains("transparent") || tech_low.contains("alpha"),
@@ -1661,10 +1669,24 @@ diffuseTexture=grass.dds
                     && stage.materials.values().all(|m| {
                         m.specular_power.is_finite()
                             && m.specular_color.iter().all(|c| c.is_finite())
+                            && m.ambient.iter().all(|c| c.is_finite())
                     }),
-                "{name} invalid material specular fields"
+                "{name} invalid material ambient/specular fields"
             );
             assert_eq!(stage.driveline.len(), 1594, "{name} driveline count mismatch");
         }
+    }
+
+    #[test]
+    fn btb_material_parses_per_material_ambient_with_04_default() {
+        let doc = IniDoc::parse_bytes(
+            b"[MATERIALS]\n[m_default]\neffectName=BTB_Diffuse\n\
+              [m_custom]\neffectName=BTB_Diffuse\nambient=0.25,0.35,0.45,1.0\n",
+        );
+        let mats = parse_materials_doc(&doc);
+        assert_eq!(mats["m_default"].ambient, [0.4, 0.4, 0.4]);
+        assert!((mats["m_custom"].ambient[0] - 0.25).abs() < 1e-5);
+        assert!((mats["m_custom"].ambient[1] - 0.35).abs() < 1e-5);
+        assert!((mats["m_custom"].ambient[2] - 0.45).abs() < 1e-5);
     }
 }
