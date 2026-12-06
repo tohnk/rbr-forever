@@ -816,17 +816,34 @@ pub fn apply_zone_impact_damage_for_mass(
         }
     }
 
-    // Evaluate panel detachment thresholds (`RBR!0x0046b160`, `0x004ec040`, `0x004ec070`).
-    // Require a relevant zone impact that either crosses the cumulative threshold freshly or
-    // delivers a substantial new hit (`def_level >= threshold * 0.5`), so individually repaired
-    // panels in Service Park are not immediately re-detached by unrelated hits (e.g. a roof tap)
-    // reading pre-existing unrepaired `deform_zones` from an earlier stage.
-    let mut try_detach = |panel: SgcDetachablePanelKind, cond: bool| {
-        if cond && !damage.panel_detached[panel.index()] {
-            damage.panel_detached[panel.index()] = true;
-            newly_detached.push(panel);
-        }
-    };
+    // Evaluate retail 2-stage panel failure (`RBR!0x0046b160`, `0x004ed200`, `0x004ecb20`,
+    // `0x00521d90`, `0x0051f350`):
+    // - Mounted (`FrontBumper`, `RearBumper`, `RearWing`): single hit `> 2.0 * thresh` (`detach_cond`)
+    //   jumps `0 -> 2` (instant detach); `> thresh` (`loose_cond`) transitions `0 -> 1` (loose/dangling);
+    //   a second `> thresh` hit transitions `1 -> 2` (detach).
+    // - Hinged (`Bonnet`, `DoorLeft`, `DoorRight`, `Exhaust`): `loose_cond` pops the latch `0 -> 1`
+    //   (flapping on 1 hinge); second hit or catastrophic `detach_cond` breaks the hinge `-> 2`.
+    // Require a relevant zone impact so individually repaired panels in Service Park are not
+    // immediately re-detached by unrelated hits reading pre-existing `deform_zones`.
+    let curr_z1 = damage.deform_zones[1];
+    let curr_z2 = damage.deform_zones[2];
+    let curr_z3 = damage.deform_zones[3];
+    let curr_z4 = damage.deform_zones[4];
+    let curr_aero_front = damage.aero_front_damage;
+    let curr_aero_rear = damage.aero_rear_damage;
+    let mut try_panel_damage =
+        |panel: SgcDetachablePanelKind, loose_cond: bool, detach_cond: bool| {
+            let cur = damage.panel_state(panel);
+            if cur >= 2 {
+                return;
+            }
+            if detach_cond || (cur == 1 && loose_cond) {
+                damage.set_panel_state(panel, 2);
+                newly_detached.push(panel);
+            } else if cur == 0 && loose_cond {
+                damage.set_panel_state(panel, 1);
+            }
+        };
     let hit_front = matches!(
         zone,
         DamageZone::FrontCenter | DamageZone::FrontLeft | DamageZone::FrontRight
@@ -856,42 +873,49 @@ pub fn apply_zone_impact_damage_for_mass(
     } else {
         def_neighbor
     };
-    try_detach(
+    try_panel_damage(
         SgcDetachablePanelKind::FrontBumper,
+        hit_front && def_level >= 0.225,
         hit_front
-            && (zone_triggered(prev_z1, damage.deform_zones[1], def_level, 0.45)
-                || (damage.aero_front_damage >= 2
+            && (zone_triggered(prev_z1, curr_z1, def_level, 0.45)
+                || (curr_aero_front >= 2
                     && (prev_aero_front < 2 || impulse_ns > 5_000.0 * ms))),
     );
-    try_detach(
+    try_panel_damage(
         SgcDetachablePanelKind::Bonnet,
-        hit_front && zone_triggered(prev_z1, damage.deform_zones[1], def_level, 0.72),
+        hit_front && def_level >= 0.396,
+        hit_front && zone_triggered(prev_z1, curr_z1, def_level, 0.72),
     );
-    try_detach(
+    try_panel_damage(
         SgcDetachablePanelKind::RearBumper,
+        hit_rear && def_level >= 0.225,
         hit_rear
-            && (zone_triggered(prev_z2, damage.deform_zones[2], def_level, 0.45)
-                || (damage.aero_rear_damage >= 2
+            && (zone_triggered(prev_z2, curr_z2, def_level, 0.45)
+                || (curr_aero_rear >= 2
                     && (prev_aero_rear < 2 || impulse_ns > 5_000.0 * ms))),
     );
-    try_detach(
+    try_panel_damage(
         SgcDetachablePanelKind::RearWing,
+        hit_rear && def_level >= 0.31,
         hit_rear
-            && (zone_triggered(prev_z2, damage.deform_zones[2], def_level, 0.62)
-                || (damage.aero_rear_damage >= 2
+            && (zone_triggered(prev_z2, curr_z2, def_level, 0.62)
+                || (curr_aero_rear >= 2
                     && (prev_aero_rear < 2 || impulse_ns > 5_000.0 * ms))),
     );
-    try_detach(
+    try_panel_damage(
         SgcDetachablePanelKind::Exhaust,
-        hit_rear && zone_triggered(prev_z2, damage.deform_zones[2], def_level, 0.68),
+        hit_rear && def_level >= 0.374,
+        hit_rear && zone_triggered(prev_z2, curr_z2, def_level, 0.68),
     );
-    try_detach(
+    try_panel_damage(
         SgcDetachablePanelKind::DoorLeft,
-        hit_left && zone_triggered(prev_z4, damage.deform_zones[4], left_impact_lvl, 0.78),
+        hit_left && left_impact_lvl >= 0.429,
+        hit_left && zone_triggered(prev_z4, curr_z4, left_impact_lvl, 0.78),
     );
-    try_detach(
+    try_panel_damage(
         SgcDetachablePanelKind::DoorRight,
-        hit_right && zone_triggered(prev_z3, damage.deform_zones[3], right_impact_lvl, 0.78),
+        hit_right && right_impact_lvl >= 0.429,
+        hit_right && zone_triggered(prev_z3, curr_z3, right_impact_lvl, 0.78),
     );
 
     newly_detached
@@ -4176,5 +4200,80 @@ mod tests {
                 "ep={ep}: 2D nullspace sparsification broke Euclidean min-norm: got={got:?} want={want:?}"
             );
         }
+    }
+
+    #[test]
+    fn two_stage_loose_panel_transitions_service_park_cost_and_spring_tether() {
+        let mut dmg = VehicleDamageState::default();
+        // Moderate front hit (~2,600 N·s -> def_level ~0.254 >= 0.225, < 0.45):
+        // FrontBumper transitions 0 -> 1 (loose/dangling, NOT detached yet!).
+        let d1 = apply_zone_impact_damage(DamageZone::FrontCenter, 2_600.0, &mut dmg);
+        assert!(d1.is_empty(), "single moderate hit must loosen, not detach, FrontBumper");
+        assert_eq!(dmg.panel_state(SgcDetachablePanelKind::FrontBumper), 1);
+        assert!(dmg.is_panel_loose(SgcDetachablePanelKind::FrontBumper));
+        assert!(!dmg.is_panel_detached(SgcDetachablePanelKind::FrontBumper));
+        // RearBumper loose cost = 0.4 (`2/5` per `RBR!0x00501360`), detached = 1.0 (`5/5`).
+        let d_rear1 = apply_zone_impact_damage(DamageZone::RearCenter, 2_600.0, &mut dmg);
+        assert!(d_rear1.is_empty());
+        assert_eq!(dmg.panel_state(SgcDetachablePanelKind::RearBumper), 1);
+        assert!(
+            (dmg.part_damage_01("RearBumper") - 0.4).abs() < 1e-5,
+            "loose RearBumper Service Park cost must be 0.4 (2/5)"
+        );
+
+        // HGMD binary snapshot roundtrip preserves intermediate loose state `1`!
+        let enc = dmg.to_rpl_damage_snapshot().encode();
+        let parsed = rbr_formats::replay::RplDamageSnapshot::parse(&enc).unwrap();
+        let rt = VehicleDamageState::from_rpl_damage_snapshot(&parsed);
+        assert_eq!(rt.panel_state(SgcDetachablePanelKind::FrontBumper), 1);
+        assert_eq!(rt.panel_state(SgcDetachablePanelKind::RearBumper), 1);
+
+        // Second moderate hit transitions loose panel `1 -> 2` (detached, cost 1.0)!
+        let d_rear2 = apply_zone_impact_damage(DamageZone::RearCenter, 2_600.0, &mut dmg);
+        assert!(d_rear2.contains(&SgcDetachablePanelKind::RearBumper));
+        assert_eq!(dmg.panel_state(SgcDetachablePanelKind::RearBumper), 2);
+        assert!((dmg.part_damage_01("RearBumper") - 1.0).abs() < 1e-5);
+
+        // Service Park repair resets loose/detached panel cleanly back to state 0.
+        dmg.repair_part("FrontBumper");
+        dmg.repair_part("RearBumper");
+        assert_eq!(dmg.panel_state(SgcDetachablePanelKind::FrontBumper), 0);
+        assert_eq!(dmg.panel_state(SgcDetachablePanelKind::RearBumper), 0);
+
+        // Loose panel spring-damper / aerodynamic flapping steps non-zero angle in VehicleSim!
+        let stage = flat_test_stage(0);
+        let empty = rbr_formats::lsp::LspDocument::parse_str("").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "test_car".to_string(),
+            crate::StageSurface::Gravel,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .expect("default CarPhysicsConfig");
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(crate::StageSurface::Gravel),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.2),
+            Vec3::NEG_Y,
+        );
+        let mut loose_dmg = VehicleDamageState::default();
+        loose_dmg.set_panel_state(SgcDetachablePanelKind::FrontBumper, 1);
+        loose_dmg.set_panel_state(SgcDetachablePanelKind::Bonnet, 1);
+        sim.set_damage(loose_dmg);
+        sim.state.linear_vel_phys = Vec3::new(0.0, -20.0, 0.0);
+        for _ in 0..90 {
+            sim.step_fixed(&stage, CarInputs::default(), 1.0 / 300.0);
+        }
+        assert!(
+            sim.state.panel_loose_angle_rad[SgcDetachablePanelKind::FrontBumper.index()].abs() > 1e-3,
+            "loose FrontBumper must oscillate on spring-damper tether"
+        );
+        assert!(
+            sim.state.panel_loose_angle_rad[SgcDetachablePanelKind::Bonnet.index()] > 1e-2,
+            "loose Bonnet must lift/flap under forward airflow"
+        );
     }
 }

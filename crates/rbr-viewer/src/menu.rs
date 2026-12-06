@@ -11,7 +11,7 @@ use std::sync::Arc;
 use rbr_formats::catalog::{CatalogCar, CatalogStage, GameCatalog, StageFormatKind};
 use rbr_formats::dls::{DlsFile, DlsStageMarkers};
 use rbr_formats::fidelity::FidelityMode;
-use rbr_formats::ini::{IniDoc, InputFilterConfig};
+use rbr_formats::ini::{IniDoc, InputFilterConfig, load_ngp_ini_settings};
 use rbr_formats::lbs::{LbsDrivelinePoint, LbsFile};
 use rbr_formats::locale::{LocaleCode, LocaleStringTable};
 use rbr_formats::lsp::LspDocument;
@@ -725,7 +725,7 @@ impl LauncherMenu {
             saved_ai_theme,
             saved_ai_diff,
             cockpit_config,
-        ) = load_saved_controls(&saves_dir.join("controls.ini"), base_filter);
+        ) = load_saved_controls(&saves_dir.join("controls.ini"), base_filter, Some(game_root));
         let locale = LocaleStringTable::load_from_game_root(game_root, locale_code.ext()).ok();
         let season = SeasonData::load_from_game_root(game_root).unwrap_or_default();
         let times_ini_fallback = StageParTimes::load_from_misc_rbz(game_root, "Misc/times.ini")
@@ -973,7 +973,11 @@ impl LauncherMenu {
             _saved_ai_theme,
             saved_ai_diff,
             cockpit_config,
-        ) = load_saved_controls(&saves_dir.join("controls.ini"), InputFilterConfig::default());
+        ) = load_saved_controls(
+            &saves_dir.join("controls.ini"),
+            InputFilterConfig::default(),
+            None,
+        );
         let bindings = ControlBindings::load_ini(&saves_dir.join("keybindings.ini"));
         let mut school = RallySchoolCurriculum::build(None);
         school.load_progress(&saves_dir.join("school.ini"));
@@ -9813,6 +9817,7 @@ fn keycode_to_telemetry_char(code: KeyCode, field: TelemetryTextField) -> Option
 fn load_saved_controls(
     path: &Path,
     base_filter: InputFilterConfig,
+    game_root: Option<&Path>,
 ) -> (
     InputFilterConfig,
     FfbSettings,
@@ -9827,6 +9832,21 @@ fn load_saved_controls(
 ) {
     let mut filter = base_filter;
     let mut ffb = FfbSettings::default();
+    let mut has_explicit_dz_threshold = false;
+    if let Some(root) = game_root {
+        let ngp = load_ngp_ini_settings(root);
+        ffb.sensitivity_tarmac_pct = ngp.ffb_sensitivity_tarmac.clamp(25.0, 250.0);
+        ffb.sensitivity_gravel_pct = ngp.ffb_sensitivity_gravel.clamp(25.0, 250.0);
+        ffb.sensitivity_snow_pct = ngp.ffb_sensitivity_snow.clamp(25.0, 250.0);
+        ffb.deadzone = ngp.ffb_deadzone.clamp(0.0, 0.25);
+        if ngp.ffb_deadzone_threshold > 0.0 {
+            ffb.deadzone_threshold = ngp.ffb_deadzone_threshold.clamp(0.0, 0.50);
+            has_explicit_dz_threshold = true;
+        }
+        if let Some(inv) = ngp.constant_force_invert {
+            ffb.invert = inv;
+        }
+    }
     let mut locale = LocaleCode::Eng;
     let mut fidelity = FidelityMode::AuthenticNgp75;
     let mut hud = HudCustomization::default();
@@ -9836,6 +9856,9 @@ fn load_saved_controls(
     let mut ai_diff = DEFAULT_AI_THEME_DIFFICULTY;
     let mut cockpit = CockpitConfig::default();
     let Ok(bytes) = fs::read(path) else {
+        if ffb.deadzone > 0.0 && !has_explicit_dz_threshold && ffb.deadzone_threshold <= 0.0 {
+            ffb.deadzone_threshold = DEFAULT_FFB_DEADZONE_THRESHOLD;
+        }
         return (
             filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit,
         );
@@ -9892,7 +9915,6 @@ fn load_saved_controls(
             filter.steer_stick.max_speed_fade = v.clamp(0.0, 0.85);
         }
     }
-    let mut has_explicit_dz_threshold = false;
     if let Some(sec) = doc.section("FFB") {
         if let Some(v) = sec.get_f32("gain")
             && v.is_finite()
@@ -12246,5 +12268,56 @@ mod stage_minimap_tests {
         assert_eq!(menu.setup_slot_label(), "CURRENT");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn load_saved_controls_seeds_ffb_from_ngp_ini_and_lets_controls_ini_override() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_ngp_ffb_seed_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let game = tmp.join("game");
+        let saves = tmp.join("saves");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(
+            game.join("RichardBurnsRally.ini"),
+            "[Settings]\nConstantForceMultiplier = 60\n[NGP]\nForceFeedbackSensitivityTarmac = 140\nForceFeedbackSensitivityGravel = 80\nForceFeedbackSensitivitySnow = 110\nffbDeadZone = 0.06\nffbDeadZoneThreshold = 0.12\n",
+        )
+        .unwrap();
+
+        // Without controls.ini, FFB inherits RichardBurnsRally.ini [NGP] + [Settings].
+        let (_, ffb_seeded, ..) = super::load_saved_controls(
+            &saves.join("controls.ini"),
+            rbr_formats::ini::InputFilterConfig::default(),
+            Some(&game),
+        );
+        assert!((ffb_seeded.sensitivity_tarmac_pct - 140.0).abs() < 1e-4);
+        assert!((ffb_seeded.sensitivity_gravel_pct - 80.0).abs() < 1e-4);
+        assert!((ffb_seeded.sensitivity_snow_pct - 110.0).abs() < 1e-4);
+        assert!((ffb_seeded.deadzone - 0.06).abs() < 1e-5);
+        assert!((ffb_seeded.deadzone_threshold - 0.12).abs() < 1e-5);
+        assert!(ffb_seeded.invert);
+
+        // User controls.ini [FFB] overrides the [NGP] baseline cleanly.
+        std::fs::write(
+            saves.join("controls.ini"),
+            "[FFB]\ntarmac_pct = 95\ninvert = 0\n",
+        )
+        .unwrap();
+        let (_, ffb_over, ..) = super::load_saved_controls(
+            &saves.join("controls.ini"),
+            rbr_formats::ini::InputFilterConfig::default(),
+            Some(&game),
+        );
+        assert!((ffb_over.sensitivity_tarmac_pct - 95.0).abs() < 1e-4);
+        assert!((ffb_over.sensitivity_gravel_pct - 80.0).abs() < 1e-4);
+        assert!(!ffb_over.invert);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

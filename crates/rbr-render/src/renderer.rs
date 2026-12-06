@@ -101,6 +101,10 @@ pub struct RendererConfig {
     pub color_format: wgpu::TextureFormat,
     /// Hardware multisample anti-aliasing sample count (`4` or `1`).
     pub msaa_samples: u32,
+    /// `[NGP] highQualityCubicEnvironmentMaps` gated by `fixAspectRatio` (`NGP!0x100f1e90`,
+    /// `HedgeHog3D!0x10069f1b`/`0x1006a1b5`): `true` (default) renders Near/Always terrain +
+    /// detail cutout buckets into the `128×128` env cubemap; `false` matches vanilla low-LOD cubemap.
+    pub high_quality_env_cubemap: bool,
 }
 
 impl Default for RendererConfig {
@@ -108,6 +112,7 @@ impl Default for RendererConfig {
         Self {
             color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
             msaa_samples: 4,
+            high_quality_env_cubemap: true,
         }
     }
 }
@@ -455,6 +460,7 @@ pub struct Renderer {
     windscreen_params_override: Option<WindscreenShaderParams>,
     frustum_culling_enabled: bool,
     lod_culling_enabled: bool,
+    high_quality_env_cubemap: bool,
     last_frame_stats: FrameRenderStats,
 
     scene_gpu: Option<SceneGpuResources>,
@@ -494,6 +500,9 @@ pub struct Renderer {
     car_lights: VehicleLightState,
     car_light_damage: CarLightDamageState,
     headlight_damage: [f32; 2],
+    /// Live per-wheel brake disc surface temperatures `[LF, RF, LB, RB]` in Kelvin
+    /// (`>= 573.15 K` / 300 °C illuminates `e_brakedisc_*_lit` rotor overlays).
+    brake_disc_temps_k: [f32; 4],
     car_wear_mud: [f32; 4],
     car_window_cracks: [f32; 4],
     deformable_car_meshes: Vec<DeformableCarMesh>,
@@ -1334,6 +1343,7 @@ impl Renderer {
             scene.atmosphere.weather_kind.is_snow(),
             scene.atmosphere.precipitation_intensity,
         );
+        effects_renderer.set_antennas(&scene.car_antenna_chains);
         let sun_flare_renderer = SunFlareRenderer::new(
             &device,
             &queue,
@@ -1405,6 +1415,7 @@ impl Renderer {
             windscreen_params_override: None,
             frustum_culling_enabled: true,
             lod_culling_enabled: true,
+            high_quality_env_cubemap: config.high_quality_env_cubemap,
             last_frame_stats: FrameRenderStats::default(),
             scene_gpu: Some(scene_gpu),
             instance_gpu_buffer,
@@ -1442,6 +1453,7 @@ impl Renderer {
             car_lights: VehicleLightState::default(),
             car_light_damage: CarLightDamageState::default(),
             headlight_damage: [0.0; 2],
+            brake_disc_temps_k: [293.15; 4],
             car_wear_mud: [0.056, 0.037, 0.013, 0.0],
             car_window_cracks: [0.0; 4],
             deformable_car_meshes: scene.deformable_car_meshes.clone(),
@@ -1609,6 +1621,7 @@ impl Renderer {
         self.car_lights = VehicleLightState::default();
         self.car_light_damage = CarLightDamageState::default();
         self.headlight_damage = [0.0; 2];
+        self.brake_disc_temps_k = [293.15; 4];
         self.car_wear_mud = [0.056, 0.037, 0.013, 0.0];
         self.car_window_cracks = [0.0; 4];
         self.deformable_car_meshes = scene.deformable_car_meshes.clone();
@@ -1644,6 +1657,7 @@ impl Renderer {
             scene.atmosphere.weather_kind.is_snow(),
             scene.atmosphere.precipitation_intensity,
         );
+        self.effects_renderer.set_antennas(&scene.car_antenna_chains);
         self.windscreen_renderer.reset_for_scene();
         self.live_world_renderer.clear_transient_scene_state();
         self.sun_flare_renderer.reset_for_scene(&self.queue);
@@ -1712,6 +1726,7 @@ impl Renderer {
         RendererConfig {
             color_format: self.color_format,
             msaa_samples: self.msaa_samples,
+            high_quality_env_cubemap: self.high_quality_env_cubemap,
         }
     }
 
@@ -1801,6 +1816,109 @@ impl Renderer {
     /// wheel-spray particles for the latest simulation step.
     pub fn update_effects(&mut self, wheels: &[WheelEffectInput; 4], dt: f32) {
         self.effects_renderer.update(wheels, dt);
+    }
+
+    /// Updates per-wheel brake rotor surface temperatures `[LF, RF, LB, RB]` in Kelvin,
+    /// toggling thermal `e_brakedisc_*_lit` overlays above `573.15 K` (`300 °C`).
+    pub fn set_brake_disc_temps(&mut self, temps_k: [f32; 4]) {
+        for (dst, &t) in self.brake_disc_temps_k.iter_mut().zip(temps_k.iter()) {
+            *dst = if t.is_finite() { t.clamp(200.0, 2000.0) } else { 293.15 };
+        }
+    }
+
+    /// Emits car exhaust smoke/soot and ALS backfire pop flames (`RBR!0x005dea10`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_car_exhaust(
+        &mut self,
+        tips_world: &[glam::Vec3],
+        car_pos_r: glam::Vec3,
+        car_vel_r: glam::Vec3,
+        car_ang_vel_r: glam::Vec3,
+        car_back_dir_r: glam::Vec3,
+        rpm_norm: f32,
+        throttle: f32,
+        cyl_damage_sum: f32,
+        backfire_pop: f32,
+        is_arctic: bool,
+        dt: f32,
+    ) {
+        self.effects_renderer.emit_car_exhaust(
+            tips_world,
+            car_pos_r,
+            car_vel_r,
+            car_ang_vel_r,
+            car_back_dir_r,
+            rpm_norm,
+            throttle,
+            cyl_damage_sum,
+            backfire_pop,
+            is_arctic,
+            dt,
+        );
+    }
+
+    /// Emits radiator boiling steam and 5%-roll catastrophic engine fire/smoke (`RBR!0x005e2eef`/`0x004ef680`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_engine_steam_and_fire(
+        &mut self,
+        bonnet_center_r: glam::Vec3,
+        car_right_r: glam::Vec3,
+        car_fwd_r: glam::Vec3,
+        car_up_r: glam::Vec3,
+        car_vel_r: glam::Vec3,
+        radiator_damage: f32,
+        coolant_temp_k: f32,
+        water_splash_boost: f32,
+        engine_killed: bool,
+        dt: f32,
+    ) {
+        self.effects_renderer.emit_engine_steam_and_fire(
+            bonnet_center_r,
+            car_right_r,
+            car_fwd_r,
+            car_up_r,
+            car_vel_r,
+            radiator_damage,
+            coolant_temp_k,
+            water_splash_boost,
+            engine_killed,
+            dt,
+        );
+    }
+
+    /// Forces engine bay fire active (deterministic test helper for `RBR!0x004ef680`).
+    pub fn trigger_engine_fire(&mut self) {
+        self.effects_renderer.trigger_engine_fire();
+    }
+
+    /// Emits retail 8-knot LUT crash debris shards + smoke (`RBR!0x005df5f0`/`0x005df570`).
+    pub fn emit_crash_debris(
+        &mut self,
+        impact_pos_r: glam::Vec3,
+        ground_y_r: f32,
+        car_vel_r: glam::Vec3,
+        car_up_r: glam::Vec3,
+        damage_impulse_ns: f32,
+    ) {
+        self.effects_renderer.emit_crash_debris(
+            impact_pos_r,
+            ground_y_r,
+            car_vel_r,
+            car_up_r,
+            damage_impulse_ns,
+        );
+    }
+
+    /// Steps dynamic roof whip antennas (`HedgeHog3D.dll!0x10019280`/`0x10019000`).
+    pub fn update_car_antennas(&mut self, car_world: glam::Mat4, exterior_visible: bool, dt: f32) {
+        self.effects_renderer
+            .update_antennas(car_world, exterior_visible, dt);
+    }
+
+    /// Returns current car-local tip positions of active dynamic roof whip antennas.
+    #[must_use]
+    pub fn antenna_tip_positions(&self) -> Vec<glam::Vec3> {
+        self.effects_renderer.antenna_tip_positions()
     }
 
     /// Hides static stage prop draw surfaces whose `source_prop_id` has been knocked loose into
@@ -2329,8 +2447,9 @@ impl Renderer {
         self.windscreen_renderer.wiped_count_total()
     }
 
-    /// Returns how many authentic shipped `.dds` sprite textures were decoded from
-    /// `Textures/particles.dat` and `Textures/WS_Broken.dds` (`11` when all shipped assets load).
+    /// Returns how many authentic shipped sprite textures were decoded from
+    /// `Textures/particles.dat`, `Textures/splashalpha.tga`, and windscreen textures
+    /// (`20` when all shipped assets load).
     #[must_use]
     pub const fn shipped_sprite_textures_loaded(&self) -> usize {
         self.shipped_sprite_textures_loaded
@@ -2804,6 +2923,12 @@ impl Renderer {
                     }
                     None => glam::Mat4::ZERO,
                 };
+            } else if let Some(local_delta) = state.local_offset {
+                let p = self.car_panel_pivots[pi];
+                self.models[slot] = body_mat
+                    * glam::Mat4::from_translation(p)
+                    * local_delta
+                    * glam::Mat4::from_translation(-p);
             } else {
                 self.models[slot] = body_mat;
             }
@@ -4418,6 +4543,7 @@ impl Renderer {
                         car_light_damage,
                         headlight_damage,
                         night_dusk,
+                        self.brake_disc_temps_k,
                         d,
                     ) {
                         continue;
@@ -4546,6 +4672,7 @@ impl Renderer {
                         car_light_damage,
                         headlight_damage,
                         night_dusk,
+                        self.brake_disc_temps_k,
                         d,
                     ) {
                         continue;
@@ -4960,11 +5087,23 @@ impl Renderer {
                                 90.0 * 90.0,
                             ),
                         ];
-                    for (pipe, draw_range, inst_range, dist_sq_cap) in env_buckets {
+                    for (bucket_idx, (pipe, draw_range, inst_range, dist_sq_cap)) in
+                        env_buckets.into_iter().enumerate()
+                    {
+                        // Vanilla `HedgeHog3D!0x10069f1b` (`highQualityCubicEnvironmentMaps=0`)
+                        // skips the secondary detail/cutout object pass in env cubemaps.
+                        if !self.high_quality_env_cubemap && bucket_idx == 4 {
+                            continue;
+                        }
                         let mut pipe_bound = false;
                         for d in &scene_gpu.draws[draw_range] {
+                            let lod_skip = if self.high_quality_env_cubemap {
+                                d.lod == LodClass::Far
+                            } else {
+                                d.lod == LodClass::Near
+                            };
                             if d.hidden
-                                || d.lod == LodClass::Far
+                                || lod_skip
                                 || d.crew_role.is_some()
                                 || d.is_rearview_mirror
                                 || d.is_player_car
@@ -5184,6 +5323,7 @@ impl Renderer {
                         car_light_damage,
                         headlight_damage,
                         night_dusk,
+                        self.brake_disc_temps_k,
                         d,
                     ) {
                         continue;
@@ -5523,6 +5663,7 @@ impl Renderer {
                     car_light_damage,
                     headlight_damage,
                     night_dusk,
+                    self.brake_disc_temps_k,
                     d,
                 ) {
                     continue;
@@ -5826,6 +5967,7 @@ impl Renderer {
                     car_light_damage,
                     headlight_damage,
                     night_dusk,
+                    self.brake_disc_temps_k,
                     d,
                 ) {
                     continue;
@@ -6251,6 +6393,7 @@ fn is_draw_light_switch_visible(
     car_light_damage: CarLightDamageState,
     headlight_damage: [f32; 2],
     night_dusk: f32,
+    brake_disc_temps_k: [f32; 4],
     d: &GpuDraw,
 ) -> bool {
     if d.hidden {
@@ -6282,6 +6425,14 @@ fn is_draw_light_switch_visible(
                 return car_lights.headlights
                     && night_dusk >= 0.35
                     && car_light_damage.extralight_intact;
+            }
+            CarLampRole::BrakeDiscLit(corner) => {
+                let t = brake_disc_temps_k.get(corner as usize).copied().unwrap_or(293.15);
+                return t >= 573.15;
+            }
+            CarLampRole::BrakeDiscCold(corner) => {
+                let t = brake_disc_temps_k.get(corner as usize).copied().unwrap_or(293.15);
+                return t < 573.15;
             }
         }
     }

@@ -564,6 +564,15 @@ impl EngineSynth {
         self.fmod_synth.is_some()
     }
 
+    /// True when the active FMOD Studio bank provides its own `event:/ignition` starter event.
+    /// When `false`, the mixer falls back to retail `[CAR::IGNITION]` WAV playback (`RBR!0x004ad090`).
+    #[must_use]
+    pub fn has_fmod_ignition(&self) -> bool {
+        self.fmod_synth
+            .as_ref()
+            .is_some_and(FmodBankSynth::has_ignition_event)
+    }
+
     #[must_use]
     pub fn fmod_synth(&self) -> Option<&FmodBankSynth> {
         self.fmod_synth.as_ref()

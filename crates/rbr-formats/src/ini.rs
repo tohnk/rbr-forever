@@ -722,6 +722,10 @@ pub struct CarIniData {
     pub light_points: BTreeMap<String, CarPointDef>,
     /// `[Point_exhaust1]` / `[Point_exhaust2]` exhaust tips.
     pub exhaust_points: Vec<CarPointDef>,
+    /// `[Point_engine]` engine-bay / radiator steam & fire anchor (`RBR!0x005dca90`).
+    pub engine_point: Option<[f32; 3]>,
+    /// Groups of 4 `[Point_antenna_01..16]` whip nodes (`HedgeHog3D.dll!0x10018b00`).
+    pub antenna_chains: Vec<[[f32; 3]; 4]>,
 }
 
 impl CarIniData {
@@ -984,6 +988,31 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
         }
     }
 
+    // Parse `[Point_engine]` and groups of 4 `[Point_antenna_01..16]` (`HedgeHog3D.dll!0x10018b00`).
+    let engine_point = doc
+        .section("Point_engine")
+        .and_then(|sec| sec.get_vec3("Pos"));
+    let mut antenna_chains = Vec::new();
+    for group in 0..4usize {
+        let mut nodes = [[0.0f32; 3]; 4];
+        let mut complete = true;
+        for (j, slot) in nodes.iter_mut().enumerate() {
+            let idx = group * 4 + j + 1;
+            let name = format!("Point_antenna_{idx:02}");
+            if let Some(pos) = doc.section(&name).and_then(|sec| sec.get_vec3("Pos")) {
+                *slot = pos;
+            } else {
+                complete = false;
+                break;
+            }
+        }
+        if complete {
+            antenna_chains.push(nodes);
+        } else {
+            break;
+        }
+    }
+
     CarIniData {
         external: parse_car_camera_section(doc, "Cam_external"),
         bonnet2: parse_car_camera_section(doc, "Cam_bonnet2"),
@@ -999,6 +1028,8 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
         light_switches,
         light_points,
         exhaust_points,
+        engine_point,
+        antenna_chains,
     }
 }
 
@@ -2571,6 +2602,164 @@ pub fn load_ngp_skid_sound_thresholds(game_root: &Path) -> (f32, f32) {
     };
     let doc = IniDoc::parse_bytes(&bytes);
     parse_ngp_skid_sound_thresholds(&doc)
+}
+
+/// Active NGP 7.5 rev 779 `[NGP]` & `[Settings]` INI preferences parsed from `RichardBurnsRally.ini`
+/// (`NGP.dll!0x100646b0`, `0x10073ab0..0x10074f00`, `0x1007a500..0x1007b040`, `0x100824f0`,
+/// `0x1008ddc0`, `0x100f1e90`, `0x1010eac0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NgpIniSettings {
+    /// `[NGP] ForceFeedbackSensitivityTarmac` (default `100.0`).
+    pub ffb_sensitivity_tarmac: f32,
+    /// `[NGP] ForceFeedbackSensitivityGravel` (default `100.0`).
+    pub ffb_sensitivity_gravel: f32,
+    /// `[NGP] ForceFeedbackSensitivitySnow` (default `100.0`).
+    pub ffb_sensitivity_snow: f32,
+    /// Optional per-car-slot `[NGP] ForceFeedbackSensitivity{Tarmac,Gravel,Snow}_Car0..7` (`0.0` = inherit global).
+    pub ffb_sensitivity_tarmac_car: [f32; 8],
+    pub ffb_sensitivity_gravel_car: [f32; 8],
+    pub ffb_sensitivity_snow_car: [f32; 8],
+    /// `[NGP] ffbDeadZone` (default `0.0`).
+    pub ffb_deadzone: f32,
+    /// `[NGP] ffbDeadZoneThreshold` (default `0.0`).
+    pub ffb_deadzone_threshold: f32,
+    /// `[NGP] ffbRate` clamped to `[0, 1000]` Hz (`0` = default driver rate; default `1000` in NGP).
+    pub ffb_rate_hz: u32,
+    /// `[NGP] inputRate` clamped to `[0, 1000]` Hz (default `1000`).
+    pub input_rate_hz: u32,
+    /// `[Settings] ConstantForceMultiplier` negative sign (`< 0` -> inverted FFB; `None` if absent).
+    pub constant_force_invert: Option<bool>,
+    /// `[NGP] fixAspectRatio` (default `true`, gates `highQualityCubicEnvironmentMaps` in `0x100f1e90`).
+    pub fix_aspect_ratio: bool,
+    /// `[NGP] highQualityCubicEnvironmentMaps` (default `true`, effective `fix_aspect_ratio && this`).
+    pub high_quality_cubic_env_maps: bool,
+    /// `[NGP] fixVSync` (default `true`, `0x1010eac0`).
+    pub fix_vsync: bool,
+    /// `[NGP] vSyncActive` (default `true`, `0x100824f0`, falls back to `[Settings] WaitRetrace`).
+    pub vsync_active: bool,
+}
+
+impl Default for NgpIniSettings {
+    fn default() -> Self {
+        Self {
+            ffb_sensitivity_tarmac: 100.0,
+            ffb_sensitivity_gravel: 100.0,
+            ffb_sensitivity_snow: 100.0,
+            ffb_sensitivity_tarmac_car: [0.0; 8],
+            ffb_sensitivity_gravel_car: [0.0; 8],
+            ffb_sensitivity_snow_car: [0.0; 8],
+            ffb_deadzone: 0.0,
+            ffb_deadzone_threshold: 0.0,
+            ffb_rate_hz: 0,
+            input_rate_hz: 1000,
+            constant_force_invert: None,
+            fix_aspect_ratio: true,
+            high_quality_cubic_env_maps: true,
+            fix_vsync: true,
+            vsync_active: true,
+        }
+    }
+}
+
+impl NgpIniSettings {
+    /// Effective `highQualityCubicEnvironmentMaps` flag (`NGP!0x100f1e90`: gated by `fixAspectRatio`).
+    #[must_use]
+    pub const fn effective_high_quality_env_cubemap(&self) -> bool {
+        self.fix_aspect_ratio && self.high_quality_cubic_env_maps
+    }
+
+    /// Effective VSync preference (`NGP!0x1010eac0` -> `0x100824f0`).
+    #[must_use]
+    pub const fn effective_vsync(&self) -> bool {
+        self.vsync_active
+    }
+}
+
+/// Parses active NGP 7.5 `[NGP]` & `[Settings]` preferences from `RichardBurnsRally.ini`.
+///
+/// Provenance: ngp_dll:0x10073ab0, ngp_dll:0x10073c40, ngp_dll:0x10073f50, ngp_dll:0x10074260,
+/// ngp_dll:0x100746e0, ngp_dll:0x10074dd0, ngp_dll:0x1007a500, ngp_dll:0x100f1e90, ngp_dll:0x1010eac0
+#[must_use]
+pub fn parse_ngp_ini_settings(doc: &IniDoc) -> NgpIniSettings {
+    let mut s = NgpIniSettings::default();
+    let parse_bool_def = |sec: &str, key: &str, def: bool| -> bool {
+        let Some(raw) = doc.get_unquoted(sec, key) else {
+            return def;
+        };
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("true") {
+            true
+        } else if t.eq_ignore_ascii_case("false") {
+            false
+        } else {
+            parse_c_atoi(t) != 0
+        }
+    };
+    let parse_f32_opt = |sec: &str, key: &str| -> Option<f32> {
+        doc.get_unquoted(sec, key)
+            .and_then(|raw| raw.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+    };
+
+    if let Some(v) = parse_f32_opt("NGP", "ForceFeedbackSensitivityTarmac") {
+        s.ffb_sensitivity_tarmac = v.clamp(0.0, 1000.0);
+    }
+    if let Some(v) = parse_f32_opt("NGP", "ForceFeedbackSensitivityGravel") {
+        s.ffb_sensitivity_gravel = v.clamp(0.0, 1000.0);
+    }
+    if let Some(v) = parse_f32_opt("NGP", "ForceFeedbackSensitivitySnow") {
+        s.ffb_sensitivity_snow = v.clamp(0.0, 1000.0);
+    }
+    for slot in 0..8usize {
+        if let Some(v) = parse_f32_opt("NGP", &format!("ForceFeedbackSensitivityTarmac_Car{slot}")) {
+            s.ffb_sensitivity_tarmac_car[slot] = v.clamp(0.0, 1000.0);
+        }
+        if let Some(v) = parse_f32_opt("NGP", &format!("ForceFeedbackSensitivityGravel_Car{slot}")) {
+            s.ffb_sensitivity_gravel_car[slot] = v.clamp(0.0, 1000.0);
+        }
+        if let Some(v) = parse_f32_opt("NGP", &format!("ForceFeedbackSensitivitySnow_Car{slot}")) {
+            s.ffb_sensitivity_snow_car[slot] = v.clamp(0.0, 1000.0);
+        }
+    }
+    if let Some(v) = parse_f32_opt("NGP", "ffbDeadZone") {
+        s.ffb_deadzone = v.clamp(0.0, 0.25);
+    }
+    if let Some(v) = parse_f32_opt("NGP", "ffbDeadZoneThreshold") {
+        s.ffb_deadzone_threshold = v.clamp(0.0, 0.50);
+    }
+    if let Some(raw) = doc.get_unquoted("NGP", "ffbRate") {
+        s.ffb_rate_hz = parse_c_atoi(raw).clamp(0, 1000) as u32;
+    }
+    if let Some(raw) = doc.get_unquoted("NGP", "inputRate") {
+        s.input_rate_hz = parse_c_atoi(raw).clamp(0, 1000) as u32;
+    }
+    if let Some(v) = parse_f32_opt("Settings", "ConstantForceMultiplier") {
+        // Retail `ConstantForceMultiplier = -60` is the standard negative sign; positive flips FFB.
+        s.constant_force_invert = Some(v > 0.0);
+    }
+
+    s.fix_aspect_ratio = parse_bool_def("NGP", "fixAspectRatio", true);
+    s.high_quality_cubic_env_maps = parse_bool_def("NGP", "highQualityCubicEnvironmentMaps", true);
+    s.fix_vsync = parse_bool_def("NGP", "fixVSync", true);
+    let wait_retrace = parse_bool_def("Settings", "WaitRetrace", true);
+    s.vsync_active = if s.fix_vsync {
+        parse_bool_def("NGP", "vSyncActive", wait_retrace)
+    } else {
+        wait_retrace
+    };
+    s
+}
+
+/// Loads [`NgpIniSettings`] from `<game_root>/RichardBurnsRally.ini`, returning authentic defaults
+/// when the file is absent.
+#[must_use]
+pub fn load_ngp_ini_settings(game_root: &Path) -> NgpIniSettings {
+    let path = game_root.join("RichardBurnsRally.ini");
+    let Ok(bytes) = fs::read(&path) else {
+        return NgpIniSettings::default();
+    };
+    let doc = IniDoc::parse_bytes(&bytes);
+    parse_ngp_ini_settings(&doc)
 }
 
 /// Loads `[NGP] headGasketDurability` from `<game_root>/RichardBurnsRally.ini` (`>= 1.0`).
@@ -4276,5 +4465,78 @@ EnableEQOnCars=true
         assert!((p.cook_torrance_m - 35.0).abs() < 1e-5);
         assert!((p.cook_torrance_b - 1.3).abs() < 1e-5);
         assert!((p.kf - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parses_ngp_ini_settings_and_car_engine_and_antenna_points() {
+        let def = NgpIniSettings::default();
+        assert!(def.effective_high_quality_env_cubemap());
+        assert!(def.effective_vsync());
+        assert_eq!(def.ffb_rate_hz, 0);
+
+        let doc = IniDoc::parse_str(
+            r#"
+[Settings]
+ConstantForceMultiplier = 60
+WaitRetrace = false
+
+[NGP]
+ForceFeedbackSensitivityTarmac = 145
+ForceFeedbackSensitivityGravel = 85
+ForceFeedbackSensitivitySnow = 115
+ForceFeedbackSensitivityTarmac_Car3 = 210
+ffbDeadZone = 0.08
+ffbDeadZoneThreshold = 0.12
+ffbRate = 500
+inputRate = 400
+fixAspectRatio = false
+highQualityCubicEnvironmentMaps = true
+fixVSync = true
+vSyncActive = false
+"#,
+        );
+        let ngp = parse_ngp_ini_settings(&doc);
+        assert!((ngp.ffb_sensitivity_tarmac - 145.0).abs() < 1e-4);
+        assert!((ngp.ffb_sensitivity_gravel - 85.0).abs() < 1e-4);
+        assert!((ngp.ffb_sensitivity_snow - 115.0).abs() < 1e-4);
+        assert!((ngp.ffb_sensitivity_tarmac_car[3] - 210.0).abs() < 1e-4);
+        assert!((ngp.ffb_deadzone - 0.08).abs() < 1e-5);
+        assert!((ngp.ffb_deadzone_threshold - 0.12).abs() < 1e-5);
+        assert_eq!(ngp.ffb_rate_hz, 500);
+        assert_eq!(ngp.input_rate_hz, 400);
+        assert_eq!(ngp.constant_force_invert, Some(true));
+        // `NGP!0x100f1e90`: `fixAspectRatio=false` gates `highQualityCubicEnvironmentMaps`.
+        assert!(!ngp.effective_high_quality_env_cubemap());
+        assert!(!ngp.effective_vsync());
+
+        // Car INI `[Point_engine]` and `[Point_antenna_01..08]` (2 chains of 4).
+        let car_doc = IniDoc::parse_str(
+            r#"
+[Point_engine]
+Pos = 0.0 0.65 -1.45
+
+[Point_antenna_01]
+Pos = 0.12 1.40 -0.20
+[Point_antenna_02]
+Pos = 0.12 1.60 -0.25
+[Point_antenna_03]
+Pos = 0.12 1.80 -0.30
+[Point_antenna_04]
+Pos = 0.12 2.00 -0.35
+[Point_antenna_05]
+Pos = -0.12 1.40 -0.20
+[Point_antenna_06]
+Pos = -0.12 1.60 -0.25
+[Point_antenna_07]
+Pos = -0.12 1.80 -0.30
+[Point_antenna_08]
+Pos = -0.12 2.00 -0.35
+"#,
+        );
+        let car = parse_car_ini(&car_doc);
+        assert_eq!(car.engine_point, Some([0.0, 0.65, -1.45]));
+        assert_eq!(car.antenna_chains.len(), 2);
+        assert_eq!(car.antenna_chains[0][0], [0.12, 1.40, -0.20]);
+        assert_eq!(car.antenna_chains[1][3], [-0.12, 2.00, -0.35]);
     }
 }

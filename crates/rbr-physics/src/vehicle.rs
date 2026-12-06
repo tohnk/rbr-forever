@@ -382,6 +382,11 @@ pub struct VehicleState {
     pub car_mud_amount: f32,
     /// Mechanical, powertrain, aero, and damper damage state (`NGP!0x1004c830`, `0x100470f0`).
     pub damage: VehicleDamageState,
+    /// Per-panel loose/flapping angular deflection in radians (`RBR!0x00521d90`, `0x0051f350`)
+    /// when `damage.panel_state[i] == 1` (`0.0` when attached or detached).
+    pub panel_loose_angle_rad: [f32; 7],
+    /// Per-panel loose/flapping angular velocity in rad/s.
+    pub panel_loose_vel_rads: [f32; 7],
     /// Number of active rigid-body chassis contacts on the latest physics step.
     pub body_contact_count: u32,
     /// Peak rigid-body normal collision impulse (N·s) recorded in the latest step/frame (`RBR!0x004fc1a0`).
@@ -476,6 +481,8 @@ impl Default for VehicleState {
             road_wetness: 0.0,
             car_mud_amount: 0.0,
             damage: VehicleDamageState::default(),
+            panel_loose_angle_rad: [0.0; 7],
+            panel_loose_vel_rads: [0.0; 7],
             body_contact_count: 0,
             last_impact_impulse_ns: 0.0,
             total_impact_impulse_ns: 0.0,
@@ -2650,6 +2657,107 @@ impl VehicleSim {
             }
         }
         step_dynamic_props(&mut self.dynamic_props, stage, dt);
+        // Step retail 2-stage loose/flapping panels (`RBR!0x00521d90`/`0x00521740` mounted
+        // spring-damper tether `k=-1000, c=-10`; `RBR!0x0051f350` hinged panel wind/inertia
+        // flapping that snaps off `1 -> 2` when hinge reaction impulse exceeds `2000.0`).
+        {
+            let local_vel = rot.conjugate() * self.state.linear_vel_phys;
+            let fwd_spd = (-local_vel.y).max(0.0);
+            let lat_accel = (rot.conjugate() * (total_force / safe_mass)).x;
+            let vert_jolt = ((rot.conjugate() * (total_force / safe_mass)).z - 9.81).clamp(-40.0, 40.0);
+            for panel in rbr_formats::sgc::SgcDetachablePanelKind::ALL {
+                let pi = panel.index();
+                if self.state.damage.panel_state(panel) != 1 {
+                    self.state.panel_loose_angle_rad[pi] = 0.0;
+                    self.state.panel_loose_vel_rads[pi] = 0.0;
+                    continue;
+                }
+                let mut angle = self.state.panel_loose_angle_rad[pi];
+                let mut vel = self.state.panel_loose_vel_rads[pi];
+                match panel {
+                    rbr_formats::sgc::SgcDetachablePanelKind::FrontBumper
+                    | rbr_formats::sgc::SgcDetachablePanelKind::RearBumper
+                    | rbr_formats::sgc::SgcDetachablePanelKind::RearWing => {
+                        // Mounted panel tether (`0x00521740`: `k=-1000`, `c=-10` normalized over
+                        // effective panel rotational inertia `I=25`).
+                        let sag_rest = 0.14f32;
+                        let excite = vert_jolt * 0.18 + lat_accel * 0.12 + fwd_spd * 0.008;
+                        let accel = (-1000.0 * (angle - sag_rest) - 10.0 * vel) / 25.0 + excite;
+                        vel = (vel + accel * dt).clamp(-12.0, 12.0);
+                        angle = (angle + vel * dt).clamp(-0.35, 0.45);
+                    }
+                    rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => {
+                        // Hinged bonnet lifts under dynamic pressure (`0.5 * rho * v^2`) and bumps.
+                        let wind_lift = 0.018 * fwd_spd * fwd_spd;
+                        let accel = wind_lift - 18.0 * angle - 3.5 * vel + vert_jolt * 0.25;
+                        vel = (vel + accel * dt).clamp(-16.0, 16.0);
+                        angle = (angle + vel * dt).clamp(0.0, 1.35);
+                        // Hinge stop reaction impulse (`RBR!0x0051f350` `+-2000.0`): at extreme speed
+                        // or violent bump against the cowl stop, the bonnet tears off (`1 -> 2`).
+                        let reaction = (fwd_spd * fwd_spd * 1.4 + col_report.peak_impulse_ns * 0.45)
+                            * if angle > 1.15 { 1.0 } else { 0.0 };
+                        if reaction > 2_000.0 {
+                            self.state.damage.set_panel_state(panel, 2);
+                            self.state.panel_loose_angle_rad[pi] = 0.0;
+                            self.state.panel_loose_vel_rads[pi] = 0.0;
+                            let id = self.next_dynamic_prop_id;
+                            self.next_dynamic_prop_id = self.next_dynamic_prop_id.wrapping_add(1);
+                            self.dynamic_props.push(DynamicPropBody::new_detached_panel(
+                                id,
+                                panel,
+                                self.state.car_origin_phys,
+                                self.state.cog_pos_phys,
+                                rot,
+                                self.state.linear_vel_phys,
+                                self.state.angular_vel_phys,
+                                &self.config.chassis,
+                            ));
+                            continue;
+                        }
+                    }
+                    rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft
+                    | rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
+                        let dir = if matches!(panel, rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft)
+                        {
+                            1.0f32
+                        } else {
+                            -1.0f32
+                        };
+                        let drive = (dir * lat_accel * 0.35 + fwd_spd * 0.08).clamp(-15.0, 25.0);
+                        let accel = drive - 22.0 * (angle - 0.12) - 4.0 * vel;
+                        vel = (vel + accel * dt).clamp(-14.0, 14.0);
+                        angle = (angle + vel * dt).clamp(0.0, 1.15);
+                        let reaction = (lat_accel.abs() * 85.0 + col_report.peak_impulse_ns * 0.5)
+                            * if angle > 1.0 { 1.0 } else { 0.0 };
+                        if reaction > 2_000.0 {
+                            self.state.damage.set_panel_state(panel, 2);
+                            self.state.panel_loose_angle_rad[pi] = 0.0;
+                            self.state.panel_loose_vel_rads[pi] = 0.0;
+                            let id = self.next_dynamic_prop_id;
+                            self.next_dynamic_prop_id = self.next_dynamic_prop_id.wrapping_add(1);
+                            self.dynamic_props.push(DynamicPropBody::new_detached_panel(
+                                id,
+                                panel,
+                                self.state.car_origin_phys,
+                                self.state.cog_pos_phys,
+                                rot,
+                                self.state.linear_vel_phys,
+                                self.state.angular_vel_phys,
+                                &self.config.chassis,
+                            ));
+                            continue;
+                        }
+                    }
+                    rbr_formats::sgc::SgcDetachablePanelKind::Exhaust => {
+                        let accel = (-1000.0 * (angle - 0.16) - 10.0 * vel) / 25.0 + vert_jolt * 0.20;
+                        vel = (vel + accel * dt).clamp(-12.0, 12.0);
+                        angle = (angle + vel * dt).clamp(0.0, 0.45);
+                    }
+                }
+                self.state.panel_loose_angle_rad[pi] = if angle.is_finite() { angle } else { 0.0 };
+                self.state.panel_loose_vel_rads[pi] = if vel.is_finite() { vel } else { 0.0 };
+            }
+        }
         self.state.body_contact_count = col_report.active_contacts;
         self.state.last_impact_impulse_ns = col_report.peak_impulse_ns;
         self.state.total_impact_impulse_ns += col_report.total_impulse_ns;

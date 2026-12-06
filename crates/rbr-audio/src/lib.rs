@@ -211,6 +211,7 @@ struct AtomicVehicleParams {
     engine_running: AtomicBool,
     door_detached_l: AtomicBool,
     door_detached_r: AtomicBool,
+    all_wheels_offroad: AtomicBool,
 }
 
 impl AtomicVehicleParams {
@@ -272,6 +273,7 @@ impl AtomicVehicleParams {
             engine_running: AtomicBool::new(init.engine_running),
             door_detached_l: AtomicBool::new(init.door_detached_l),
             door_detached_r: AtomicBool::new(init.door_detached_r),
+            all_wheels_offroad: AtomicBool::new(init.all_wheels_offroad),
         }
     }
 
@@ -437,6 +439,8 @@ impl AtomicVehicleParams {
             .store(p.door_detached_l, Ordering::Relaxed);
         self.door_detached_r
             .store(p.door_detached_r, Ordering::Relaxed);
+        self.all_wheels_offroad
+            .store(p.all_wheels_offroad, Ordering::Relaxed);
     }
 
     fn set_master_volume(&self, vol: f32) {
@@ -557,6 +561,7 @@ impl AtomicVehicleParams {
                 engine_running: self.engine_running.load(Ordering::Relaxed),
                 door_detached_l: self.door_detached_l.load(Ordering::Relaxed),
                 door_detached_r: self.door_detached_r.load(Ordering::Relaxed),
+                all_wheels_offroad: self.all_wheels_offroad.load(Ordering::Relaxed),
             },
             param_gen,
         )
@@ -2099,6 +2104,11 @@ impl AudioEngine {
                 door_detached_r: vehicle
                     .damage
                     .is_panel_detached(rbr_formats::sgc::SgcDetachablePanelKind::DoorRight),
+                all_wheels_offroad: wheel_grounded.iter().zip(wheel_surface_types.iter()).all(
+                    |(&g, &st)| {
+                        g && matches!(st, SurfaceType::Grass | SurfaceType::RoughOrUndefined)
+                    },
+                ),
             },
             cur_gen,
         );
@@ -2214,6 +2224,7 @@ impl AudioEngine {
                 source_pan: sanitize_f32(frame.source_pan, 0.0).clamp(-1.0, 1.0),
                 door_detached_l: false,
                 door_detached_r: false,
+                all_wheels_offroad: false,
             },
             cur_gen,
         );
@@ -3060,6 +3071,35 @@ fn load_ambient_clips(
         gravel_pings = load_dir_wavs(&game_root.join("Audio/Impact/Grus"), 8);
     }
 
+    // Retail `RBR!0x004ace10` (all 7 `Audio/Impact/Offroad/01..07.wav` clips) &
+    // `RBR!0x004ad090` (`[CAR::IGNITION]` `Audio/Cars/Effects/ignition.wav`).
+    let effects_ini = load_ini_loose_or_dat(
+        game_root,
+        dat,
+        "Audio/Cars/Effects.ini",
+        "cars/effects.ini",
+    )
+    .map(|d| CarEffectsIni::from_ini(&d))
+    .unwrap_or_default();
+    let mut offroad_brush: Vec<Arc<AudioClip>> = effects_ini
+        .offroad
+        .iter()
+        .take(7)
+        .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .collect();
+    if offroad_brush.is_empty() {
+        offroad_brush = load_dir_wavs(&game_root.join("Audio/Impact/Offroad"), 7);
+    }
+    if offroad_brush.is_empty() {
+        offroad_brush = load_dat_dir_clips(dat, "impact/offroad", ".wav", 7);
+    }
+    let ignition_starter = effects_ini
+        .ignition
+        .iter()
+        .find_map(|p| load_audio_rel(game_root, dat, p, "wav"))
+        .or_else(|| load_clip_opt(&game_root.join("Audio/Cars/Effects/ignition.wav")))
+        .or_else(|| load_dat_clip(dat, "cars/effects/ignition.wav"));
+
     (
         AmbientAudioClips {
             water_normal,
@@ -3071,6 +3111,8 @@ fn load_ambient_clips(
             gravel_pings,
             rumble,
             birds,
+            offroad_brush,
+            ignition_starter,
             heli_interior,
             heli_interior_loop,
             heli_exterior,
@@ -3247,7 +3289,7 @@ fn load_sound_effect_bank(
         .soft
         .iter()
         .take(6)
-        .chain(effects_ini.offroad.iter().take(6))
+        .chain(effects_ini.offroad.iter().take(7))
         .filter_map(|p| load_audio_rel(game_root, dat, p, "wav"))
         .collect();
     if impacts_soft.is_empty() {
@@ -3255,9 +3297,9 @@ fn load_sound_effect_bank(
         if impacts_soft.is_empty() {
             impacts_soft = load_dat_dir_clips(dat, "impact/soft", ".wav", 6);
         }
-        let mut impacts_offroad = load_dir_wavs(&game_root.join("Audio/Impact/Offroad"), 6);
+        let mut impacts_offroad = load_dir_wavs(&game_root.join("Audio/Impact/Offroad"), 7);
         if impacts_offroad.is_empty() {
-            impacts_offroad = load_dat_dir_clips(dat, "impact/offroad", ".wav", 6);
+            impacts_offroad = load_dat_dir_clips(dat, "impact/offroad", ".wav", 7);
         }
         impacts_soft.extend(impacts_offroad);
     }
@@ -4196,5 +4238,130 @@ mod tests {
         assert!(!loaded.engine_running, "replay engine must mute below engine_min_rpm");
         assert!(loaded.wheel_slips[0] > 2.0 && loaded.wheel_slip_vels_mps[0] > 20.0);
         assert!(loaded.wheel_slips[2] < 0.1 && loaded.wheel_slip_vels_mps[2] < 0.5);
+    }
+
+    #[test]
+    fn offroad_brush_scrape_and_legacy_ignition_wav_fallback_parity() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("Audio/Impact/Offroad/01.wav").is_file() {
+            let dat_bytes = std::fs::read(root.join("audio.dat")).ok();
+            let dat_arc = dat_bytes
+                .as_deref()
+                .and_then(|b| DatArchive::parse(b).ok());
+            let dat_ref = dat_bytes
+                .as_deref()
+                .zip(dat_arc.as_ref());
+            let (amb, _, _) = load_ambient_clips(&root, dat_ref);
+            assert_eq!(
+                amb.offroad_brush.len(),
+                7,
+                "RBR!0x004ace10 must load all 7 Audio/Impact/Offroad/01..07.wav clips"
+            );
+            assert!(
+                amb.ignition_starter.is_some(),
+                "RBR!0x004ad090 must load Audio/Cars/Effects/ignition.wav"
+            );
+        }
+
+        // 1. Off-road brush scrape (`0x004ace10`): silent on-road and below 5 km/h; active >= 5 km/h
+        //    off-road and attenuated cleanly beyond maxDist (11 m interior / 20 m exterior).
+        let tone = Arc::new(AudioClip::synth_chime(48_000, &[660.0], 0.25));
+        let eng = EngineSynth::load_for_car(Path::new("/nonexistent"), "synthetic");
+        let mut mixer = MixerState::new(48_000.0, eng, [None, None, None], [None, None, None])
+            .with_ambient_clips(AmbientAudioClips {
+                offroad_brush: vec![Arc::clone(&tone); 7],
+                ignition_starter: Some(Arc::clone(&tone)),
+                ..AmbientAudioClips::default()
+            });
+        mixer.prepare(48_000.0);
+        let peak_of = |m: &mut MixerState, p: AudioVehicleParams, frames: usize| -> f32 {
+            m.set_params(p);
+            let mut buf = vec![0.0f32; frames * 2];
+            m.mix_interleaved(&mut buf, 2);
+            buf.iter().copied().fold(0.0f32, |a, s| a.max(s.abs()))
+        };
+        let base_quiet = AudioVehicleParams {
+            engine_rpm: 0.0,
+            engine_running: false,
+            wind_ambient: 0.0,
+            master_volume: 1.0,
+            ..AudioVehicleParams::default()
+        };
+        // Below 5 km/h (1.0 m/s = 3.6 km/h) -> silent.
+        assert_eq!(
+            peak_of(
+                &mut mixer,
+                AudioVehicleParams {
+                    all_wheels_offroad: true,
+                    speed_mps: 1.0,
+                    camera_distance_m: 4.0,
+                    ..base_quiet
+                },
+                4096,
+            ),
+            0.0,
+            "off-road brush scrape must stay silent below 5.0 km/h"
+        );
+        // At 10 m/s (36 km/h) off-road within 10 m -> fires within 10/36 = 0.28 s.
+        let p_active = peak_of(
+            &mut mixer,
+            AudioVehicleParams {
+                all_wheels_offroad: true,
+                speed_mps: 10.0,
+                camera_distance_m: 4.0,
+                ..base_quiet
+            },
+            20_000,
+        );
+        assert!(p_active > 0.05, "off-road brush scrape must fire >= 5 km/h (peak={p_active})");
+        // Reset & verify > 20 m exterior cutoff (`maxDist = 20.0`).
+        mixer.reset_stage_state();
+        assert_eq!(
+            peak_of(
+                &mut mixer,
+                AudioVehicleParams {
+                    all_wheels_offroad: true,
+                    speed_mps: 10.0,
+                    camera_distance_m: 25.0,
+                    interior_view: false,
+                    ..base_quiet
+                },
+                20_000,
+            ),
+            0.0,
+            "off-road brush scrape must cut off beyond exterior maxDist=20 m"
+        );
+
+        // 2. Legacy `CAR::IGNITION` WAV fallback (`0x004ad090` + NGP `0x4ad199` maxDist=10 m):
+        mixer.reset_stage_state();
+        let ign_near = peak_of(
+            &mut mixer,
+            AudioVehicleParams {
+                starter_active: true,
+                camera_distance_m: 1.0,
+                interior_view: false,
+                ..base_quiet
+            },
+            4096,
+        );
+        assert!(
+            ign_near > 0.05,
+            "legacy CAR::IGNITION WAV must sound while starter_active=true (peak={ign_near})"
+        );
+        mixer.reset_stage_state();
+        let ign_far = peak_of(
+            &mut mixer,
+            AudioVehicleParams {
+                starter_active: true,
+                camera_distance_m: 15.0,
+                interior_view: false,
+                ..base_quiet
+            },
+            4096,
+        );
+        assert_eq!(
+            ign_far, 0.0,
+            "legacy CAR::IGNITION WAV must cut off at maxDist=10 m per NGP 0x4ad199"
+        );
     }
 }

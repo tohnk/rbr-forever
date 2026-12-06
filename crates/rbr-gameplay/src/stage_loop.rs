@@ -452,6 +452,9 @@ pub struct StageSession {
     /// True when loaded from a BTB / `rbr_rx.dll` stage directory (`rbr_rx.dll!0x1000d870` &
     /// `0x1000d8b0` suppress retail wrong-way & off-stage HUD warning timers on BTB stages).
     pub is_btb_stage: bool,
+    /// True when `PaceNote.ini [SETTINGS] noWrongWay = 1` (`PaceNote.dll!0x10079fe0`), suppressing
+    /// the retail wrong-way HUD warning & callout on every stage.
+    pub no_wrong_way: bool,
     /// Immediate retail `CHUD+0x150` wrong-way indicator (`RBR!0x0057969d..0x00579775`, `RG-14`):
     /// `speed > 3.0 m/s && dot(vel, tangent) < 0.0 && dot(car_rear, tangent) > 0.0`.
     pub wrong_way_active: bool,
@@ -657,6 +660,7 @@ impl StageSession {
             )
         };
 
+        let no_wrong_way = pacenotes.catalog().ini_settings.no_wrong_way;
         Self {
             stage_name,
             stage_index,
@@ -705,6 +709,7 @@ impl StageSession {
             wrong_way_timer_s: 0.0,
             wrong_way_cooldown_s: 0.0,
             is_btb_stage: false,
+            no_wrong_way,
             wrong_way_active: false,
             offstage_retire_countdown_s: None,
             rescue_heli_retire_countdown_s: None,
@@ -1953,7 +1958,7 @@ impl StageSession {
                 // Retail wrong-way detection (`RBR!0x0057969d..0x00579775`, `RG-14`):
                 // `rbr_rx.dll!0x1000d870` & `0x1000d8b0` NOP the retail wrong-way/off-stage HUD
                 // warning timers on BTB stages (suppressing false alarms on BTB hairpin/loop drivelines).
-                if self.is_btb_stage {
+                if self.is_btb_stage || self.no_wrong_way {
                     self.wrong_way_active = false;
                     self.wrong_way_timer_s = 0.0;
                 } else {
@@ -3136,6 +3141,58 @@ mod tests {
         assert!(
             matches!(sess.phase, StagePhase::Running),
             "BTB stage must suppress off-stage auto-retire"
+        );
+    }
+
+    #[test]
+    fn pacenote_ini_no_wrong_way_suppresses_wrong_way_on_classic_stage() {
+        let samples: Vec<DrivelineSample> = (0..=60)
+            .map(|i| DrivelineSample {
+                distance_m: i as f32 * 10.0,
+                position: Vec3::new(0.0, -(i as f32 * 10.0), 0.0),
+                tangent: Vec3::new(0.0, -1.0, 0.0),
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 10.0,
+            split1_m: Some(200.0),
+            split2_m: Some(400.0),
+            finish_m: 580.0,
+            stop_control_m: None,
+        };
+        let mut cat = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
+        cat.ini_settings.no_wrong_way = true;
+        let sched = PaceNoteScheduler::new(Vec::new(), cat);
+        let mut sess = StageSession::from_parts(
+            "classic_no_wrong_way".to_string(),
+            41,
+            dl,
+            markers,
+            sched,
+            Vec3::new(0.0, -10.0, 0.0),
+            true,
+        );
+        assert!(!sess.is_btb_stage);
+        assert!(sess.no_wrong_way);
+        let mut v_rev = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -200.0, 0.0),
+            orientation_phys: glam::Quat::from_rotation_z(std::f32::consts::PI),
+            linear_vel_phys: Vec3::new(0.0, 10.0, 0.0),
+            ..VehicleState::default()
+        };
+        v_rev.wheels.iter_mut().for_each(|w| w.grounded = true);
+        for _ in 0..180 {
+            let evs = sess.update(&v_rev, &CarInputs::default(), 1.0 / 60.0);
+            assert!(
+                !evs.iter()
+                    .any(|e| matches!(e, StageEvent::IncidentSpeech(IncidentSpeechKind::WrongWay))),
+                "noWrongWay=1 must suppress WrongWay speech"
+            );
+        }
+        assert!(
+            !sess.wrong_way_active,
+            "noWrongWay=1 must suppress wrong_way_active on classic stages"
         );
     }
 }

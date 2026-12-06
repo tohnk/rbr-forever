@@ -139,14 +139,22 @@ pub struct PaceNoteIniSettings {
     pub no_wrong_way: bool,
 }
 
+/// Default 17 replay speed steps hardcoded in `Plugins/PaceNote.dll` (`0x1001dcb0`).
+pub const DEFAULT_PACENOTE_REPLAY_SPEEDS: [f32; 17] = [
+    0.005, 0.01, 0.03, 0.06, 0.125, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 4.0, 6.0, 8.0,
+    10.0,
+];
+
 impl Default for PaceNoteIniSettings {
     fn default() -> Self {
         Self {
             language: "english".to_string(),
             sounds: "english/male/steve".to_string(),
-            replay_speeds: vec![0.25, 0.5, 1.0, 2.0, 4.0],
-            show_replay_hud: true,
-            mute_replay_pacenotes: false,
+            replay_speeds: DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
+            // Exact `PaceNote.dll` defaults: `showReplayHUD = 0` (`0x10082b04`),
+            // `muteReplayPacenotes = 1` (`0x10032f73`), `noWrongWay = 0` (`0x100738e2`).
+            show_replay_hud: false,
+            mute_replay_pacenotes: true,
             no_wrong_way: false,
         }
     }
@@ -381,7 +389,7 @@ impl PaceNoteCatalog {
                     let parsed: Vec<f32> = strip_ini_comment(speeds)
                         .split(|c: char| c == ',' || c.is_whitespace())
                         .filter_map(|t| t.parse::<f32>().ok())
-                        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 16.0)
+                        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 100.0)
                         .collect();
                     if !parsed.is_empty() {
                         ini_settings.replay_speeds = parsed;
@@ -1965,6 +1973,41 @@ mod tests {
         .expect("must find native override");
         assert_eq!(preferred.notes[0].note_id, 2);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pacenote_ini_defaults_match_retail_dll_and_parse_overrides() {
+        // Retail `PaceNote.dll`: 0x1001dcb0 (17 replaySpeeds), 0x10082b04 (showReplayHUD=0),
+        // 0x10032f73 (muteReplayPacenotes=1), 0x100738e2 (noWrongWay=0).
+        let def = PaceNoteIniSettings::default();
+        assert_eq!(def.replay_speeds.len(), 17);
+        assert!((def.replay_speeds[0] - 0.005).abs() < 1e-6);
+        assert!((def.replay_speeds[16] - 10.0).abs() < 1e-6);
+        assert!(!def.show_replay_hud);
+        assert!(def.mute_replay_pacenotes);
+        assert!(!def.no_wrong_way);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_pn_ini_defaults_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let pn_dir = tmp.join("Plugins/PaceNote");
+        std::fs::create_dir_all(&pn_dir).unwrap();
+        std::fs::write(
+            pn_dir.join("PaceNote.ini"),
+            "[SETTINGS]\nreplaySpeeds=0.05 0.5 1.0 25.0\nshowReplayHUD=1\nmuteReplayPacenotes=0\nnoWrongWay=1\n",
+        )
+        .unwrap();
+        let cat = PaceNoteCatalog::load_from_game_root(&tmp);
+        assert_eq!(cat.ini_settings.replay_speeds, vec![0.05, 0.5, 1.0, 25.0]);
+        assert!(cat.ini_settings.show_replay_hud);
+        assert!(!cat.ini_settings.mute_replay_pacenotes);
+        assert!(cat.ini_settings.no_wrong_way);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

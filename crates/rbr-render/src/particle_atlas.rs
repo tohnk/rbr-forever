@@ -11,10 +11,10 @@ use std::path::Path;
 use rbr_formats::dat::DatArchive;
 use rbr_formats::dds::DdsImage;
 
-/// Uniform texel resolution for 3D particle, skidmark & water-splash sheet array layers (`128×128 × 8`).
+/// Uniform texel resolution for 3D particle, skidmark & water-splash sheet array layers (`128×128 × 14`).
 pub const PARTICLE_LAYER_SIZE: u32 = 128;
-/// Number of layers in the 3D particle/skidmark/water-splash `texture_2d_array`.
-pub const PARTICLE_LAYER_COUNT: u32 = 8;
+/// Number of layers in the 3D particle/skidmark/water-splash/car-FX `texture_2d_array`.
+pub const PARTICLE_LAYER_COUNT: u32 = 14;
 
 pub const PARTICLE_LAYER_DUST: u32 = 0;
 pub const PARTICLE_LAYER_SMOKE: u32 = 1;
@@ -26,6 +26,16 @@ pub const PARTICLE_LAYER_SKIDMARK: u32 = 5;
 pub const PARTICLE_LAYER_SPLASH_COLOR: u32 = 6;
 /// Retail `Textures/splashalpha.tga` feathered L8->alpha water-crossing curtain mask (`RBR!0x005f0320`).
 pub const PARTICLE_LAYER_SPLASH_ALPHA: u32 = 7;
+/// Retail `particles.dat -> g_fog.dds` soft exhaust / radiator steam / soot / debris smoke (`RBR!0x005dea10`).
+pub const PARTICLE_LAYER_EXHAUST_FOG: u32 = 8;
+/// Retail `particles.dat -> g_pop.dds` ALS/overrun exhaust backfire flame (`RBR!0x005deb73`).
+pub const PARTICLE_LAYER_BACKFIRE_POP: u32 = 9;
+/// Retail `particles.dat -> g_fire_64.dds` engine bay fire (`RBR!0x004ef680`, `0x005e2e2d`).
+pub const PARTICLE_LAYER_FIRE: u32 = 10;
+/// Retail `particles.dat -> g_debris_{a,b,c}.dds` crash debris shards (`RBR!0x005df5f0`).
+pub const PARTICLE_LAYER_DEBRIS_A: u32 = 11;
+pub const PARTICLE_LAYER_DEBRIS_B: u32 = 12;
+pub const PARTICLE_LAYER_DEBRIS_C: u32 = 13;
 
 /// Uniform texel resolution for 2D windscreen droplet/wiper/crack/snow array layers (`256×256 × 6`).
 pub const WINDSCREEN_LAYER_SIZE: u32 = 256;
@@ -127,6 +137,42 @@ impl ShippedSpriteAtlases {
             particle_layers.push(rgba);
         } else {
             particle_layers.push(gen_fallback_splash_alpha(PARTICLE_LAYER_SIZE));
+        }
+
+        // Layers 8..13: Car-mounted exhaust, backfire pop, engine fire, and crash debris sprites
+        // (`RBR!0x005dea10`, `0x005e2eef`, `0x004ef680`, `0x005df5f0`).
+        let car_fx_specs: [SpriteLayerSpec; 6] = [
+            (&["g_fog.dds"], gen_fallback_puff),
+            (&["g_pop.dds"], gen_fallback_flame),
+            (&["g_fire_64.dds"], gen_fallback_flame),
+            (&["g_debris_a.dds"], gen_fallback_debris),
+            (&["g_debris_b.dds"], gen_fallback_debris),
+            (&["g_debris_c.dds"], gen_fallback_debris),
+        ];
+        for (idx, (names, fallback)) in car_fx_specs.into_iter().enumerate() {
+            if let Some(mut rgba) = load_from_dat(names, PARTICLE_LAYER_SIZE, true) {
+                // `g_fog.dds` ships with low DXT5 peak alpha (~34/255); normalize peak up to ~210
+                // so per-emitter `base_alpha` cleanly controls exhaust/steam/soot opacity.
+                if idx == 0 {
+                    let max_a = rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|px| px[3])
+                        .max()
+                        .unwrap_or(0);
+                    if max_a > 0 && max_a < 96 {
+                        let scale = 210.0 / f32::from(max_a);
+                        for px in rgba.as_chunks_mut::<4>().0 {
+                            px[3] = (f32::from(px[3]) * scale).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+                loaded += 1;
+                particle_layers.push(rgba);
+            } else {
+                particle_layers.push(fallback(PARTICLE_LAYER_SIZE));
+            }
         }
 
         // ---- 2. 2D Windscreen Raindrop, Wiper-Trail, Crack & Snow Atlas (`256×256 × 6`) ----
@@ -440,6 +486,43 @@ fn gen_fallback_puff(size: u32) -> Vec<u8> {
     out
 }
 
+fn gen_fallback_flame(size: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let u = (x as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let v = (y as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let r = (u * u + v * v).sqrt();
+            let a = (1.0 - r).clamp(0.0, 1.0);
+            let r_ch = (255.0 * a.powf(0.45)).clamp(0.0, 255.0) as u8;
+            let g_ch = (220.0 * a.powf(1.1)).clamp(0.0, 255.0) as u8;
+            let b_ch = (120.0 * a.powf(2.2)).clamp(0.0, 255.0) as u8;
+            let alpha = (a * a * 245.0) as u8;
+            let idx = ((y * size + x) * 4) as usize;
+            out[idx..idx + 4].copy_from_slice(&[r_ch, g_ch, b_ch, alpha]);
+        }
+    }
+    out
+}
+
+fn gen_fallback_debris(size: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let u = (x as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let v = (y as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let ang = v.atan2(u);
+            let poly = 0.62 + 0.22 * (ang * 3.0 + 0.6).cos() + 0.12 * (ang * 5.0).sin();
+            let r = (u * u + v * v).sqrt();
+            let alpha = if r < poly { 235u8 } else { 0u8 };
+            let shade = (140.0 + (1.0 - v) * 45.0).clamp(60.0, 210.0) as u8;
+            let idx = ((y * size + x) * 4) as usize;
+            out[idx..idx + 4].copy_from_slice(&[shade, shade, shade, alpha]);
+        }
+    }
+    out
+}
+
 fn gen_fallback_splash(size: u32) -> Vec<u8> {
     let mut out = vec![0u8; (size * size * 4) as usize];
     for y in 0..size {
@@ -661,8 +744,8 @@ mod tests {
         }
         let atlases = ShippedSpriteAtlases::load(Some(&root));
         assert_eq!(
-            atlases.shipped_textures_loaded, 14,
-            "expected all 8 particle/skidmark/splash-sheet + 4 WS_* + WS_Broken.dds + WS_Snow_add.dds layers to decode"
+            atlases.shipped_textures_loaded, 20,
+            "expected all 14 particle/skidmark/splash/car-fx + 4 WS_* + WS_Broken.dds + WS_Snow_add.dds layers to decode"
         );
         assert_ne!(
             atlases.windscreen_layers[WS_LAYER_SNOW_ADD as usize],

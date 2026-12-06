@@ -49,12 +49,12 @@ use rbr_formats::dls::{
 };
 use rbr_formats::ini::{
     CarCameraDef, CarCameraOverrides, CarIniData, IniDoc, TrackWeatherPreset, WeatherPresetKind,
-    load_track_weather_preset, parse_cars_ini,
+    load_ngp_ini_settings, load_track_weather_preset, parse_cars_ini,
 };
 use rbr_formats::lbs::LbsFile;
 use rbr_formats::pacenote::{
-    NoteDirection, NoteSeverity, PaceNoteCatalog, StagePaceNoteOverrides,
-    flags as pacenote_flags,
+    DEFAULT_PACENOTE_REPLAY_SPEEDS, NoteDirection, NoteSeverity, PaceNoteCatalog,
+    StagePaceNoteOverrides, flags as pacenote_flags,
 };
 use rbr_formats::profile::{BindAction, ControlBindings};
 use rbr_formats::replay::{
@@ -69,7 +69,8 @@ use rbr_gameplay::{
     DIRECTOR_FOV_MAX_DEG, DIRECTOR_FOV_MIN_DEG, DIRECTOR_MERGE_EPS_S,
     DIRECTOR_ROLL_MAX_DEG, DIRECTOR_SELECT_TOL_S, DeterministicReplayConfig, DirectorKeyframe,
     DirectorTargetMode, DrivelineProjection, DrivelineTrack, FidelityMode, IncidentSpeechKind,
-    OutsideAssistanceRule, PaceNoteLink, PracticeCheckpoint, PracticeRewindBuffer, PracticeSector,
+    OutsideAssistanceRule, PaceNoteLink, PaceNoteScheduler, PracticeCheckpoint,
+    PracticeRewindBuffer, PracticeSector,
     PracticeSnapshot, REWIND_STEP_S, ReplayDirectorTrack, ReplayDrivelineCursor, ReplayPlayer,
     ReplayPose, ReplayRecorder, ReplayResetKind, ReplayTimelineSummary, SchoolTriggerSession,
     StageEvent, StagePhase, StageSession, TELEMETRY_SAMPLE_HZ, TelemetryHistory, TelemetryRecorder,
@@ -913,6 +914,12 @@ struct ReplayRig<A = Option<AudioEngine>> {
     director_focus_dist_m: f32,
     director_dof_strength: f32,
     director_status_flash: Option<(String, f32)>,
+    /// Authored `[SETTINGS] replaySpeeds` table from `PaceNote.ini` (`PaceNote.dll!0x1001dcb0`).
+    replay_speeds: Vec<f32>,
+    /// Stage pacenote scheduler for optional replay callouts (`[SETTINGS] muteReplayPacenotes`).
+    pacenotes: Option<PaceNoteScheduler>,
+    /// `[SETTINGS] muteReplayPacenotes` (default `true`, `PaceNote.dll!0x10032f73`).
+    mute_replay_pacenotes: bool,
 }
 
 type PreparedReplayRig = ReplayRig<Option<DeferredStageAudioSpec>>;
@@ -975,6 +982,9 @@ impl<A> ReplayRig<A> {
             director_focus_dist_m: self.director_focus_dist_m,
             director_dof_strength: self.director_dof_strength,
             director_status_flash: self.director_status_flash,
+            replay_speeds: self.replay_speeds,
+            pacenotes: self.pacenotes,
+            mute_replay_pacenotes: self.mute_replay_pacenotes,
         }
     }
 }
@@ -1250,22 +1260,27 @@ const fn tyre_kind_to_stage_surface(t: TyreKind) -> StageSurface {
     }
 }
 
-/// Steps replay playback speed scale across `[0.25x, 0.5x, 1.0x, 2.0x, 4.0x]` (`#7.10` / `RH-6`).
-fn step_replay_speed(cur: f32, faster: bool) -> f32 {
-    const STEPS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+/// Steps replay playback speed scale across the configured `PaceNote.ini` `replaySpeeds` table
+/// (fallback: retail 17-step [`DEFAULT_PACENOTE_REPLAY_SPEEDS`], `PaceNote.dll!0x1001dcb0`).
+fn step_replay_speed(steps: &[f32], cur: f32, faster: bool) -> f32 {
+    let table: &[f32] = if steps.is_empty() {
+        &DEFAULT_PACENOTE_REPLAY_SPEEDS
+    } else {
+        steps
+    };
     if faster {
-        STEPS
+        table
             .iter()
             .copied()
-            .find(|&s| s > cur + 1e-3)
-            .unwrap_or(*STEPS.last().unwrap())
+            .find(|&s| s > cur + 1e-4)
+            .unwrap_or(*table.last().unwrap())
     } else {
-        STEPS
+        table
             .iter()
             .rev()
             .copied()
-            .find(|&s| s < cur - 1e-3)
-            .unwrap_or(STEPS[0])
+            .find(|&s| s < cur - 1e-4)
+            .unwrap_or(table[0])
     }
 }
 
@@ -2556,6 +2571,15 @@ fn build_replay_scene_from_recording_prepared(
     let (tv_cam, dls_reflections, dls_siren_spheres) =
         load_stage_dls_audio_and_tv(&stage_base, &sess_for_dl.driveline);
     let driveline = sess_for_dl.driveline;
+    let pn_ini = sess_for_dl.pacenotes.catalog().ini_settings.clone();
+    let replay_speeds = if pn_ini.replay_speeds.is_empty() {
+        DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec()
+    } else {
+        pn_ini.replay_speeds
+    };
+    let replay_show_hud = !cli.no_hud && pn_ini.show_replay_hud;
+    let mute_replay_pacenotes = pn_ini.mute_replay_pacenotes;
+    let replay_pacenotes = Some(sess_for_dl.pacenotes);
 
     let replay_stage_slot = parse_stage_slot_from_spec(&rec.header.stage_spec);
     let replay_music_seed = replay_stage_slot
@@ -2695,12 +2719,15 @@ fn build_replay_scene_from_recording_prepared(
             director_focus_dist_m: 0.0,
             director_dof_strength: 0.0,
             director_status_flash: None,
+            replay_speeds,
+            pacenotes: replay_pacenotes,
+            mute_replay_pacenotes,
             replay_just_seeked: true,
-            show_hud: !cli.no_hud,
-            dash_mode: if cli.no_hud {
-                HudDashMode::Off
-            } else {
+            show_hud: replay_show_hud,
+            dash_mode: if replay_show_hud {
                 HudDashMode::Digidash
+            } else {
+                HudDashMode::Off
             },
             clean_video: false,
             show_restore_pill: false,
@@ -2737,6 +2764,46 @@ fn build_hud_state(
     build_hud_state_localized(rig, pause_menu, stage_results, school_prompt, bindings, None)
 }
 
+fn hud_pacenote_from_gameplay(pn: rbr_gameplay::HudPaceNote) -> HudPacenoteDisplay {
+    let severity = match pn.severity {
+        NoteSeverity::HairpinOrTight => HudNoteSeverity::HairpinOrTight,
+        NoteSeverity::Medium => HudNoteSeverity::Medium,
+        NoteSeverity::Fast => HudNoteSeverity::Fast,
+        NoteSeverity::Hazard => HudNoteSeverity::Hazard,
+        NoteSeverity::Info => HudNoteSeverity::Info,
+    };
+    let direction = match pn.direction {
+        NoteDirection::Left => HudNoteDirection::Left,
+        NoteDirection::Right => HudNoteDirection::Right,
+        NoteDirection::Straight => HudNoteDirection::Straight,
+        NoteDirection::None => HudNoteDirection::None,
+    };
+    let icon = HudPacenoteIcon::infer(
+        Some(pn.note_id),
+        &pn.short_code,
+        &pn.label,
+        severity,
+        direction,
+    );
+    let next_link = pn.next_link.map(|link| match link {
+        PaceNoteLink::Into => HudPacenoteLink::Into,
+        PaceNoteLink::Onto => HudPacenoteLink::Onto,
+        PaceNoteLink::And => HudPacenoteLink::And,
+    });
+    HudPacenoteDisplay {
+        note_id: Some(pn.note_id),
+        short_code: pn.short_code,
+        label: pn.label,
+        distance_ahead_m: pn.distance_ahead_m,
+        next_gap_m: pn.next_gap_m,
+        severity,
+        direction,
+        icon: Some(icon),
+        modifiers: HudPacenoteModifiers::from_dls_flags(pn.flags),
+        next_link,
+    }
+}
+
 fn build_hud_state_localized(
     rig: &DrivingRig,
     pause_menu: Option<PauseMenuOverlay>,
@@ -2751,45 +2818,7 @@ fn build_hud_state_localized(
     let spare_tyre_key_label = short_key_label(bindings.get(BindAction::SpareTyre));
     let ignition_key_label = short_key_label(bindings.get(BindAction::IgnitionStarter));
 
-    let pacenote = sess.display_pacenote().map(|pn| {
-        let severity = match pn.severity {
-            NoteSeverity::HairpinOrTight => HudNoteSeverity::HairpinOrTight,
-            NoteSeverity::Medium => HudNoteSeverity::Medium,
-            NoteSeverity::Fast => HudNoteSeverity::Fast,
-            NoteSeverity::Hazard => HudNoteSeverity::Hazard,
-            NoteSeverity::Info => HudNoteSeverity::Info,
-        };
-        let direction = match pn.direction {
-            NoteDirection::Left => HudNoteDirection::Left,
-            NoteDirection::Right => HudNoteDirection::Right,
-            NoteDirection::Straight => HudNoteDirection::Straight,
-            NoteDirection::None => HudNoteDirection::None,
-        };
-        let icon = HudPacenoteIcon::infer(
-            Some(pn.note_id),
-            &pn.short_code,
-            &pn.label,
-            severity,
-            direction,
-        );
-        let next_link = pn.next_link.map(|link| match link {
-            PaceNoteLink::Into => HudPacenoteLink::Into,
-            PaceNoteLink::Onto => HudPacenoteLink::Onto,
-            PaceNoteLink::And => HudPacenoteLink::And,
-        });
-        HudPacenoteDisplay {
-            note_id: Some(pn.note_id),
-            short_code: pn.short_code,
-            label: pn.label,
-            distance_ahead_m: pn.distance_ahead_m,
-            next_gap_m: pn.next_gap_m,
-            severity,
-            direction,
-            icon: Some(icon),
-            modifiers: HudPacenoteModifiers::from_dls_flags(pn.flags),
-            next_link,
-        }
-    });
+    let pacenote = sess.display_pacenote().map(hud_pacenote_from_gameplay);
 
     let banner = sess.banner.as_ref().map(|b| {
         if let Some(m) = menu {
@@ -3267,7 +3296,14 @@ fn build_replay_hud_state_localized(
         digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
         minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         mechanical_alert: None,
-        pacenote: None,
+        pacenote: if rig.show_hud && !rig.mute_replay_pacenotes {
+            rig.pacenotes
+                .as_ref()
+                .and_then(|pn| pn.active_note().cloned())
+                .map(hud_pacenote_from_gameplay)
+        } else {
+            None
+        },
         banner,
         pause_menu: None,
         stage_results: None,
@@ -3363,7 +3399,9 @@ fn format_replay_speed_scale(speed_scale: f32) -> String {
     } else {
         1.0
     };
-    if ((clean * 10.0) - (clean * 10.0).round()).abs() > 1e-3 {
+    if ((clean * 100.0) - (clean * 100.0).round()).abs() > 1e-3 {
+        format!("{clean:.3}")
+    } else if ((clean * 10.0) - (clean * 10.0).round()).abs() > 1e-3 {
         format!("{clean:.2}")
     } else {
         format!("{clean:.1}")
@@ -3604,10 +3642,45 @@ fn sync_renderer_to_sim_with_cam(
     renderer.set_night_dusk(rig.night_dusk);
 
     // Split active 6-DOF tumbling bodies into detached car panels (slots 12..=18), authored-mesh
-    // stage props (`RR-10`), and fallback oriented boxes.
-    let mut detached_panels = std::array::from_fn(|pi| DetachedPanelPose {
-        detached: st.damage.panel_detached[pi],
-        world_matrix: None,
+    // stage props (`RR-10`), and fallback oriented boxes. Loose/flapping panels (`panel_state == 1`)
+    // tilt/flap around their `.sgc` pivot (`RBR!0x00521d90`, `0x0051f350`).
+    let mut detached_panels = std::array::from_fn(|pi| {
+        let panel = rbr_formats::sgc::SgcDetachablePanelKind::ALL[pi];
+        let detached = st.damage.is_panel_detached(panel);
+        let local_offset = if !detached && st.damage.is_panel_loose(panel) {
+            let a = st.panel_loose_angle_rad[pi];
+            let m = match panel {
+                rbr_formats::sgc::SgcDetachablePanelKind::FrontBumper
+                | rbr_formats::sgc::SgcDetachablePanelKind::RearBumper => {
+                    glam::Mat4::from_translation(Vec3::new(0.0, -0.06 * a.abs(), 0.0))
+                        * glam::Mat4::from_rotation_z(a * 0.45)
+                        * glam::Mat4::from_rotation_x(a * 0.55)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::RearWing => {
+                    glam::Mat4::from_rotation_z(a * 0.40) * glam::Mat4::from_rotation_x(-a * 0.35)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => {
+                    glam::Mat4::from_rotation_x(a.abs())
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft => {
+                    glam::Mat4::from_rotation_y(-a.abs())
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
+                    glam::Mat4::from_rotation_y(a.abs())
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::Exhaust => {
+                    glam::Mat4::from_rotation_x(-a.abs() * 0.45)
+                }
+            };
+            Some(m)
+        } else {
+            None
+        };
+        DetachedPanelPose {
+            detached,
+            world_matrix: None,
+            local_offset,
+        }
     });
     let mut prop_items = Vec::new();
     let mut prop_deltas = Vec::new();
@@ -3654,6 +3727,12 @@ fn sync_renderer_to_sim_with_cam(
         ((st.damage.deform_zones[3] - 0.40) / 0.50).clamp(0.0, 1.0),
     ];
     renderer.set_car_wear(st.car_mud_amount, mud_rgb_srgb, window_cracks);
+    renderer.set_brake_disc_temps([
+        st.wheels[0].brake_surf_temp_k,
+        st.wheels[1].brake_surf_temp_k,
+        st.wheels[2].brake_surf_temp_k,
+        st.wheels[3].brake_surf_temp_k,
+    ]);
 
     // Sync interior crew visibility, retail `i_*` cockpit switching (`Cockpit` & `Backseat`; `RR-7`),
     // LM_Driver.ini animation, rearview mirror RTT, and 3D START_CLOCK.
@@ -4088,6 +4167,11 @@ fn sync_renderer_to_replay_pose_with_cam(
     renderer.set_wiper_angle(wiper_angle_rad);
     renderer.set_night_dusk(rrig.night_dusk);
     renderer.update_precipitation(dt_precip, car_vel_render);
+    let replay_exterior = !matches!(
+        rrig.cam_mode,
+        DriveCameraMode::Cockpit | DriveCameraMode::Backseat
+    ) || rrig.director_active;
+    renderer.update_car_antennas(pose.body_render_mat, replay_exterior, dt_precip);
     let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let cockpit_vis = menu.map_or_else(rbr_render::CockpitVisibilityOverrides::default, |m| {
         m.cockpit_config.visibility
@@ -7751,12 +7835,17 @@ impl ViewerApp {
             }
             ReplayTheaterHit::CycleSpeed => {
                 if let Some(rrig) = self.replay_rig.as_mut() {
+                    let table: &[f32] = if rrig.replay_speeds.is_empty() {
+                        &DEFAULT_PACENOTE_REPLAY_SPEEDS
+                    } else {
+                        rrig.replay_speeds.as_slice()
+                    };
                     let cur = rrig.player.speed_scale;
-                    let next = REPLAY_SPEED_STEPS
+                    let next = table
                         .iter()
                         .copied()
-                        .find(|&s| s > cur + 1e-3)
-                        .unwrap_or(REPLAY_SPEED_STEPS[0]);
+                        .find(|&s| s > cur + 1e-4)
+                        .unwrap_or(table[0]);
                     rrig.player.speed_scale = next;
                 }
                 self.play_ui_sfx(UiSfxKind::Confirm);
@@ -12480,6 +12569,38 @@ impl ViewerApp {
                     rrig.last_tv_cam_id = None;
                 }
 
+                if let Some(pn) = rrig.pacenotes.as_mut() {
+                    let speed_mps = pose.frame.speed_kmh.abs() / 3.6;
+                    if discontinuity {
+                        pn.resync_for_practice(proj.distance_m, speed_mps);
+                        if let Some(audio) = rrig.audio.as_mut() {
+                            audio.clear_codriver_queue();
+                        }
+                    } else if !rrig.mute_replay_pacenotes
+                        && !rrig.player.paused
+                        && rrig.player.speed_scale > 0.0
+                    {
+                        let triggers = pn.update(
+                            proj.distance_m,
+                            speed_mps,
+                            dt * rrig.player.speed_scale,
+                        );
+                        if !triggers.is_empty()
+                            && !rrig.audio_muted
+                            && let Some(audio) = rrig.audio.as_mut()
+                        {
+                            let evts: Vec<StageEvent> = triggers
+                                .into_iter()
+                                .map(|t| StageEvent::PaceNoteAudio {
+                                    label: t.hud_note.label,
+                                    clips: t.voice_clips,
+                                })
+                                .collect();
+                            audio.handle_stage_events(&evts);
+                        }
+                    }
+                }
+
                 if let Some((_, rem_s)) = rrig.director_status_flash.as_mut() {
                     *rem_s -= dt;
                     if *rem_s <= 0.0 {
@@ -13488,6 +13609,98 @@ impl ViewerApp {
                     renderer.update_fence_cloth(drive_dt, Some(&car_collider), wind_r);
                 }
                 renderer.update_effects(&wheel_fx, drive_dt);
+                {
+                    let st = &rig.sim.state;
+                    let body_r = st.render_body_matrix();
+                    let car_pos_r = body_r.w_axis.truncate();
+                    let car_vel_r = phys_to_render(st.linear_vel_phys);
+                    let car_ang_vel_r = phys_to_render(st.angular_vel_phys);
+                    let car_right_r = body_r.x_axis.truncate().normalize_or(Vec3::X);
+                    let car_up_r = body_r.y_axis.truncate().normalize_or(Vec3::Y);
+                    let car_back_r = body_r.z_axis.truncate().normalize_or(Vec3::Z);
+                    let car_fwd_r = -car_back_r;
+
+                    // Exhaust vapor, cylinder-damage dark soot, and ALS/overrun backfire pop (`RBR!0x005dea10`).
+                    let mut exhaust_tips = [Vec3::ZERO; 4];
+                    let mut tip_count = 0usize;
+                    if let Some(cini) = self.scene.car_ini.as_ref() {
+                        for ep in cini.exhaust_points.iter().take(4) {
+                            let lp = Vec3::from(ep.pos) + Vec3::Y * self.scene.car_ground_offset_y;
+                            exhaust_tips[tip_count] = body_r.transform_point3(lp);
+                            tip_count += 1;
+                        }
+                    }
+                    if tip_count == 0 {
+                        exhaust_tips[0] =
+                            body_r.transform_point3(Vec3::new(0.45, 0.25, 2.05));
+                        tip_count = 1;
+                    }
+                    let rpm_norm = (st.engine_rpm / st.engine_rpm_limit.max(3000.0)).clamp(0.0, 1.0);
+                    let cyl_sum: f32 = st.damage.cylinder_damage.iter().copied().sum();
+                    let is_arctic = rig.sim.config.surface == StageSurface::Snow
+                        || rig.weather_preset.kind.is_snow();
+                    if !st.stalled && !st.hydrolocked && st.damage.is_engine_alive() {
+                        renderer.emit_car_exhaust(
+                            &exhaust_tips[..tip_count],
+                            car_pos_r,
+                            car_vel_r,
+                            car_ang_vel_r,
+                            car_back_r,
+                            rpm_norm,
+                            inputs.throttle,
+                            cyl_sum,
+                            st.als_backfire_intensity,
+                            is_arctic,
+                            drive_dt,
+                        );
+                    }
+
+                    // Radiator steam & 5%-roll engine bay fire at `[Point_engine]` (`RBR!0x005e2eef`/`0x004ef680`).
+                    let bonnet_local = self
+                        .scene
+                        .car_engine_point
+                        .unwrap_or(Vec3::new(0.0, 0.72, -1.45));
+                    let bonnet_world = body_r.transform_point3(bonnet_local);
+                    renderer.emit_engine_steam_and_fire(
+                        bonnet_world,
+                        car_right_r,
+                        car_fwd_r,
+                        car_up_r,
+                        car_vel_r,
+                        st.damage.radiator_damage,
+                        st.engine_coolant_temp_k,
+                        if st.water_depth_m > 0.08 {
+                            st.water_depth_m * 12.0
+                        } else {
+                            0.0
+                        },
+                        !st.damage.is_engine_alive(),
+                        drive_dt,
+                    );
+
+                    // Retail 8-knot crash debris LUT + rollover 5x multiplier (`RBR!0x005df5f0`).
+                    if st.last_impact_impulse_ns > 1_200.0 {
+                        let ground_y_r = rig
+                            .stage_collision
+                            .ground_below(
+                                st.cog_pos_phys.x,
+                                st.cog_pos_phys.y,
+                                st.cog_pos_phys.z + 2.0,
+                            )
+                            .map_or(car_pos_r.y, |g| g.position.z);
+                        renderer.emit_crash_debris(
+                            car_pos_r + car_up_r * 0.55,
+                            ground_y_r,
+                            car_vel_r,
+                            car_up_r,
+                            st.last_impact_impulse_ns,
+                        );
+                    }
+
+                    // Dynamic roof whip antennas (`HedgeHog3D!0x10019280`/`0x10019000`, exterior views only).
+                    let exterior_antennas = !live_cam_view.interior_shell;
+                    renderer.update_car_antennas(body_r, exterior_antennas, drive_dt);
+                }
                 renderer.update_precipitation(
                     drive_dt,
                     phys_to_render(rig.sim.state.linear_vel_phys),
@@ -14159,15 +14372,21 @@ impl ViewerApp {
                         }
                         KeyCode::Equal | KeyCode::NumpadAdd if !repeat => {
                             if let Some(rrig) = self.replay_rig.as_mut() {
-                                rrig.player.speed_scale =
-                                    step_replay_speed(rrig.player.speed_scale, true);
+                                rrig.player.speed_scale = step_replay_speed(
+                                    &rrig.replay_speeds,
+                                    rrig.player.speed_scale,
+                                    true,
+                                );
                             }
                             return false;
                         }
                         KeyCode::Minus | KeyCode::NumpadSubtract if !repeat => {
                             if let Some(rrig) = self.replay_rig.as_mut() {
-                                rrig.player.speed_scale =
-                                    step_replay_speed(rrig.player.speed_scale, false);
+                                rrig.player.speed_scale = step_replay_speed(
+                                    &rrig.replay_speeds,
+                                    rrig.player.speed_scale,
+                                    false,
+                                );
                             }
                             return false;
                         }
@@ -14840,12 +15059,18 @@ impl ApplicationHandler for ViewerApp {
             }
             SurfaceLifecycleAction::Suspend => (self.width.max(1), self.height.max(1)),
         };
+        let ngp_ini = load_ngp_ini_settings(&self.cli.game_root);
+        let present_mode = if ngp_ini.effective_vsync() {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: cfg_w,
             height: cfg_h,
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
@@ -14873,6 +15098,7 @@ impl ApplicationHandler for ViewerApp {
             RendererConfig {
                 color_format: format,
                 msaa_samples,
+                high_quality_env_cubemap: ngp_ini.effective_high_quality_env_cubemap(),
             },
             &self.scene,
         )
@@ -20269,6 +20495,9 @@ mod tests {
                 director_focus_dist_m: 0.0,
                 director_dof_strength: 0.0,
                 director_status_flash: None,
+                replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
+                pacenotes: None,
+                mute_replay_pacenotes: true,
                 replay_just_seeked: true,
                 show_hud: false,
                 dash_mode: super::HudDashMode::Off,
@@ -23493,21 +23722,21 @@ mod tests {
         rrig.audio_muted = true;
         assert_eq!(super::build_replay_hud_state(&rrig, &pose).audio_label, "MUTE");
 
-        // Speed stepping (+/- across [0.25, 0.5, 1.0, 2.0, 4.0]) and Escape opening menu instead of exiting.
+        // Speed stepping (+/- across shipped PaceNote.ini 17-step `replaySpeeds`) and Escape opening menu.
         let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, Some(rrig));
         assert!((app.replay_rig.as_ref().unwrap().player.speed_scale - 1.0).abs() < 1e-4);
         assert!(!app.handle_key_input_headless(KeyCode::Equal, ElementState::Pressed, false));
-        assert!((app.replay_rig.as_ref().unwrap().player.speed_scale - 2.0).abs() < 1e-4);
+        assert!((app.replay_rig.as_ref().unwrap().player.speed_scale - 1.25).abs() < 1e-4);
         assert!(!app.handle_key_input_headless(KeyCode::NumpadAdd, ElementState::Pressed, false));
-        assert!((app.replay_rig.as_ref().unwrap().player.speed_scale - 4.0).abs() < 1e-4);
+        assert!((app.replay_rig.as_ref().unwrap().player.speed_scale - 1.5).abs() < 1e-4);
         assert!(!app.handle_key_input_headless(KeyCode::Minus, ElementState::Pressed, false));
-        assert!((app.replay_rig.as_ref().unwrap().player.speed_scale - 2.0).abs() < 1e-4);
+        assert!((app.replay_rig.as_ref().unwrap().player.speed_scale - 1.25).abs() < 1e-4);
         assert!(!app.handle_key_input_headless(KeyCode::NumpadSubtract, ElementState::Pressed, false));
         assert!((app.replay_rig.as_ref().unwrap().player.speed_scale - 1.0).abs() < 1e-4);
         assert!(!app.handle_key_input_headless(KeyCode::Minus, ElementState::Pressed, false));
-        assert!((app.replay_rig.as_ref().unwrap().player.speed_scale - 0.5).abs() < 1e-4);
+        assert!((app.replay_rig.as_ref().unwrap().player.speed_scale - 0.75).abs() < 1e-4);
         assert!(!app.handle_key_input_headless(KeyCode::Minus, ElementState::Pressed, false));
-        assert!((app.replay_rig.as_ref().unwrap().player.speed_scale - 0.25).abs() < 1e-4);
+        assert!((app.replay_rig.as_ref().unwrap().player.speed_scale - 0.5).abs() < 1e-4);
 
         let should_exit =
             app.handle_key_input_headless(KeyCode::Escape, ElementState::Pressed, false);
@@ -26178,6 +26407,9 @@ mod tests {
             director_focus_dist_m: 0.0,
             director_dof_strength: 0.0,
             director_status_flash: None,
+            replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
+            pacenotes: None,
+            mute_replay_pacenotes: true,
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
@@ -26476,6 +26708,9 @@ mod tests {
             director_focus_dist_m: 0.0,
             director_dof_strength: 0.0,
             director_status_flash: None,
+            replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
+            pacenotes: None,
+            mute_replay_pacenotes: true,
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
