@@ -1234,7 +1234,30 @@ pub fn resolve_physics_for_car(
     let packs = list_physics_packs(game_root);
     if let Some(sgc) = car_sgc_hint {
         let normalized = sgc.replace('\\', "/");
-        let tokens: Vec<String> = normalized
+        let expand_two_digit_year = |tok: &str| -> Option<&'static str> {
+            match tok {
+                "86" => Some("1986"),
+                "95" => Some("1995"),
+                "06" => Some("2006"),
+                "08" => Some("2008"),
+                "09" => Some("2009"),
+                "12" => Some("2012"),
+                "14" => Some("2014"),
+                "15" => Some("2015"),
+                "16" => Some("2016"),
+                "17" => Some("2017"),
+                "18" => Some("2018"),
+                "19" => Some("2019"),
+                "20" => Some("2020"),
+                "21" => Some("2021"),
+                "22" => Some("2022"),
+                "23" => Some("2023"),
+                "24" => Some("2024"),
+                _ => None,
+            }
+        };
+        let mut tokens: Vec<String> = Vec::new();
+        for raw in normalized
             .split(['/', '_', '-', '.', ' '])
             .map(str::to_ascii_lowercase)
             .filter(|t| {
@@ -1244,7 +1267,20 @@ pub fn resolve_physics_for_car(
                         "cars" | "sgc" | "car" | "by" | "ver" | "v1" | "v2" | "v3"
                     )
             })
-            .collect();
+        {
+            if let Some(yr) = expand_two_digit_year(&raw) {
+                tokens.push(yr.to_string());
+                continue;
+            }
+            if let Some(rest) = raw.strip_prefix("wrc")
+                && let Some(yr) = expand_two_digit_year(rest)
+            {
+                tokens.push("wrc".to_string());
+                tokens.push(yr.to_string());
+                continue;
+            }
+            tokens.push(raw);
+        }
 
         // Check direct stock visual folder aliases first if no custom pack beats them.
         let folder_stem = Path::new(&normalized)

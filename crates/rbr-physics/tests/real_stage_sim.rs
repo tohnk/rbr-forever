@@ -4110,4 +4110,21 @@ fn retail_garage_ngp_features_als_prog_bumpstop_steering_lock_geometry_and_gears
     assert!(swept >= 300, "expected >=300 shipped car/surface pairs, swept {swept}");
     assert_eq!(dampers_enh, 48, "expected 48/330 DampersEnhanced (16 cars × 3 surfaces)");
     assert_eq!(prog_bs, 30, "expected 30/330 ProgressiveBumpStops (10 cars × 3 surfaces)");
+
+    // 5. `resolve_physics_for_car` expands `wrc<YY>` and two-digit years consistently with
+    // `catalog.rs` so `Citroen_C3_WRC17` resolves to `Citroen C3 WRC 2017` (not `Citroen C3 R5`)
+    // and `YARIS_WRC18` resolves to `Toyota Yaris WRC 2018` (not `Toyota GR Yaris Rally2`).
+    for (sgc, expected_pack) in [
+        ("Cars/Citroen_C3_WRC17/Citroen_C3_WRC17.sgc", "Citroen C3 WRC 2017"),
+        ("Cars/YARIS_WRC18/YARIS_WRC18.sgc", "Toyota Yaris WRC 2018"),
+        ("Cars/i20_WRC_17/i20_WRC_17.sgc", "Hyundai i20 Coupe WRC 2017"),
+        ("Cars/i20_WRC_20/i20_WRC_20.sgc", "Hyundai i20 Coupe WRC 2020"),
+        ("Cars/fiesta_wrc_19/fiesta_wrc_19.sgc", "Ford Fiesta WRC 2019"),
+    ] {
+        let (resolved, _) = resolve_physics_for_car(&root, Some(sgc), None).unwrap();
+        assert_eq!(
+            resolved, expected_pack,
+            "resolve_physics_for_car({sgc}) must resolve to {expected_pack}, got {resolved}"
+        );
+    }
 }

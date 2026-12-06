@@ -2350,8 +2350,12 @@ mod tests {
         assert!(!ranges.diff_map_cell_range(3, 3, 5, false).is_locked(), "Active rear SpeedLock editable");
 
         // Exact `RBR!0x005547d0` strict monotonic speed knot guard on Active rear Speed column:
-        let mut doc = CarSetupDoc::default();
-        doc.rear_diff_speed_vel = [0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0];
+        let mut doc = CarSetupDoc {
+            rear_diff_speed_vel: [
+                0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0,
+            ],
+            ..CarSetupDoc::default()
+        };
         // Decrementing knot 2 down to 5.0 is allowed (`next >= speed[1]`), going below 5.0 is blocked.
         assert!(doc.step_diff_map_cell(&ranges, 3, 2, 2, -20, false));
         assert!(
