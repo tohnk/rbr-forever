@@ -277,7 +277,9 @@ pub struct LmDriverConfig {
     pub tangent_hand_from_steer: [f32; 3],
     pub tangent_elbow_from_steer: [f32; 3],
     pub tangent_hand_gear_to_steer: [f32; 3],
+    pub tangent_elbow_gear_to_steer: [f32; 3],
     pub tangent_hand_handbrake_to_steer: [f32; 3],
+    pub tangent_elbow_handbrake_to_steer: [f32; 3],
     pub tangent_hand_gear_to_pushed: [f32; 3],
     pub tangent_hand_handbrake_to_pulled: [f32; 3],
     pub tangent_hand_gear_to_handbrake: [f32; 3],
@@ -307,7 +309,9 @@ impl Default for LmDriverConfig {
             tangent_hand_from_steer: [0.0, 0.0, 300.0],
             tangent_elbow_from_steer: [0.0, 0.0, 300.0],
             tangent_hand_gear_to_steer: [0.0, 0.0, -300.0],
+            tangent_elbow_gear_to_steer: [0.0, 0.0, -300.0],
             tangent_hand_handbrake_to_steer: [0.0, 0.0, 300.0],
+            tangent_elbow_handbrake_to_steer: [0.0, 0.0, 300.0],
             tangent_hand_gear_to_pushed: [0.0, 0.0, -100.0],
             tangent_hand_handbrake_to_pulled: [0.0, 0.0, 100.0],
             tangent_hand_gear_to_handbrake: [0.0, 300.0, 0.0],
@@ -401,10 +405,20 @@ impl LmDriverConfig {
             "Hand From Gear to Steeringwheel",
             cfg.tangent_hand_gear_to_steer,
         );
+        cfg.tangent_elbow_gear_to_steer = v3_or(
+            "Animation Tangents",
+            "Elbow From Gear to Steeringwheel",
+            cfg.tangent_elbow_gear_to_steer,
+        );
         cfg.tangent_hand_handbrake_to_steer = v3_or(
             "Animation Tangents",
             "Hand From Handbrake to Steeringwheel",
             cfg.tangent_hand_handbrake_to_steer,
+        );
+        cfg.tangent_elbow_handbrake_to_steer = v3_or(
+            "Animation Tangents",
+            "Elbow From Handbrake to Steeringwheel",
+            cfg.tangent_elbow_handbrake_to_steer,
         );
         cfg.tangent_hand_gear_to_pushed = v3_or(
             "Animation Tangents",

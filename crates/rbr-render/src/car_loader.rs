@@ -1298,42 +1298,35 @@ pub fn load_car_into_scene_with_cache(
                     ""
                 };
                 if let Some(p) = ss.lookup(lookup_key) {
-                    // Exact `HedgeHog3D.dll!0x1007b55d..0x1007bc34`: preserve authored `Ka`/`Kd`
-                    // and `CookTorranceB`/`CookTorranceM` without artificial `[0.40..1.65]` truncation.
+                    // Exact `HedgeHog3D.dll!0x1007b55d..0x1007bc34` (`D4-1` & `D4-6`): preserve
+                    // authored `0.0` values for `Ka`/`Kd`/`Kf`/`CookTorranceB`/`Ks`/`M` (e.g.
+                    // `i20_wrc_21` `Ka = 20.0`, 1,865 `CookTorranceB = 0`, 378 `Kf = 0`).
                     let ka = if p.ka.is_finite() {
-                        p.ka.clamp(0.05, 8.0)
+                        p.ka.clamp(0.0, 20.0)
                     } else {
                         1.0
                     };
                     let kd = if p.kd.is_finite() {
-                        p.kd.clamp(0.05, 8.0)
+                        p.kd.clamp(0.0, 20.0)
                     } else {
                         1.0
                     };
                     let ct_b = if p.cook_torrance_b.is_finite() {
-                        p.cook_torrance_b.clamp(0.05, 16.0)
+                        p.cook_torrance_b.clamp(0.0, 16.0)
                     } else {
                         1.3
                     };
-                    let ct_m = if p.cook_torrance_m.is_finite() && p.cook_torrance_m > 0.001 {
-                        p.cook_torrance_m.clamp(0.001, 128.0)
+                    let ct_m = if p.cook_torrance_m.is_finite() && p.cook_torrance_m >= 0.0 {
+                        p.cook_torrance_m.clamp(0.0, 128.0)
                     } else {
                         35.0
                     };
-                    let ct_gloss = if p.cook_torrance_ks > 0.005 && ct_m > 0.01 {
-                        (0.65 + p.cook_torrance_ks / (ct_m.min(4.0) + 0.25)).clamp(0.65, 1.35)
+                    // Gate EnvCube reflection scale strictly on `p.kf` (`0.0` when `Kf == 0`),
+                    // preventing `fresnel_max = 1.0` default from forcing `>= 0.25` reflection.
+                    let fresnel_scale = if p.kf.is_finite() && p.kf > 0.001 {
+                        (p.kf * (0.45 + 0.55 * p.fresnel_max.clamp(0.0, 2.0))).clamp(0.0, 2.0)
                     } else {
-                        1.0
-                    };
-                    let fresnel_scale = if p.kf > 0.001 || p.fresnel_max > 0.001 {
-                        (p.kf.max(0.25)
-                            * (0.45 + 0.55 * p.fresnel_max.min(2.0))
-                            * ct_gloss)
-                            .clamp(0.20, 1.80)
-                    } else if lookup_key.contains("color") || lookup_key.contains("plastic") {
-                        0.15
-                    } else {
-                        1.0
+                        0.0
                     };
                     let fmin = if p.fresnel_min.is_finite() {
                         p.fresnel_min.clamp(0.0, 1.0)
@@ -1357,10 +1350,10 @@ pub fn load_car_into_scene_with_cache(
                     };
                     ([ka, kd, fresnel_scale], [fmin, fmax, fpow, ct_ks], [ct_b, ct_m])
                 } else {
-                    ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [1.3, 35.0])
+                    ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [-1.0, -1.0])
                 }
             } else {
-                ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [1.3, 35.0])
+                ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [-1.0, -1.0])
             };
 
             let alpha = if resolved.tex0 == 0 && (is_window_mesh || ini_shader.contains("glass")) {

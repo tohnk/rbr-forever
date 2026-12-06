@@ -712,6 +712,8 @@ struct DrivingRig<A = Option<AudioEngine>> {
     minidash_layout: Arc<MinidashLayout>,
     prev_gear_idx: usize,
     gear_shift_timer_s: f32,
+    prev_world_vel_render: Option<Vec3>,
+    filtered_shake_g: [f32; 3],
     audio_muted: bool,
     input_label: String,
     last_inputs: CarInputs,
@@ -825,6 +827,8 @@ impl<A> DrivingRig<A> {
             minidash_layout: self.minidash_layout,
             prev_gear_idx: self.prev_gear_idx,
             gear_shift_timer_s: self.gear_shift_timer_s,
+            prev_world_vel_render: self.prev_world_vel_render,
+            filtered_shake_g: self.filtered_shake_g,
             audio_muted: self.audio_muted,
             input_label: self.input_label,
             last_inputs: self.last_inputs,
@@ -871,6 +875,8 @@ struct ReplayRig<A = Option<AudioEngine>> {
     prev_replay_wheel_spin: [f32; 4],
     prev_replay_gear: u8,
     gear_shift_timer_s: f32,
+    prev_world_vel_render: Option<Vec3>,
+    filtered_shake_g: [f32; 3],
     replay_just_seeked: bool,
     show_hud: bool,
     dash_mode: HudDashMode,
@@ -931,6 +937,8 @@ impl<A> ReplayRig<A> {
             prev_replay_wheel_spin: self.prev_replay_wheel_spin,
             prev_replay_gear: self.prev_replay_gear,
             gear_shift_timer_s: self.gear_shift_timer_s,
+            prev_world_vel_render: self.prev_world_vel_render,
+            filtered_shake_g: self.filtered_shake_g,
             replay_just_seeked: self.replay_just_seeked,
             show_hud: self.show_hud,
             dash_mode: self.dash_mode,
@@ -1727,6 +1735,8 @@ fn build_driving_rig_prepared(
             minidash_layout,
             prev_gear_idx,
             gear_shift_timer_s: 0.0,
+            prev_world_vel_render: None,
+            filtered_shake_g: [0.0; 3],
             audio_muted: cli.no_audio,
             input_label: "KB".to_string(),
             last_inputs: CarInputs::default(),
@@ -2659,6 +2669,8 @@ fn build_replay_scene_from_recording_prepared(
             prev_replay_wheel_spin: [0.0; 4],
             prev_replay_gear: init_gear,
             gear_shift_timer_s: 0.0,
+            prev_world_vel_render: None,
+            filtered_shake_g: [0.0; 3],
             weather_preset,
             night_dusk: cli.night_dusk,
             headlights_on,
@@ -3426,6 +3438,44 @@ fn surface_to_effect_kind(st: SurfaceType, surface_name: &str) -> EffectSurfaceK
     }
 }
 
+/// Updates filtered body-local `[lat_g, vert_g, long_g]` inertial crew shake acceleration
+/// from world-space velocity finite differences `(v_world(t) - v_world(t-dt)) / (dt * 9.81)`
+/// projected into the car's render-space body frame (`+X` left, `+Y` up, `-Z` forward).
+///
+/// Differentiating in world space before projecting into the current body frame captures both
+/// translational acceleration (`dv/dt`) and centripetal cornering acceleration (`omega x v`)
+/// while producing exact `0.0 g` when stationary (e.g. holding brake on countdown or CFH
+/// lockout) or cruising steadily up/down a hill (`D4-8`).
+fn update_body_shake_accel_g(
+    prev_world_vel_render: &mut Option<Vec3>,
+    filtered_shake_g: &mut [f32; 3],
+    world_vel_render: Vec3,
+    body_render_mat: glam::Mat4,
+    dt: f32,
+) {
+    if !world_vel_render.is_finite() || !dt.is_finite() || dt <= 1e-4 {
+        return;
+    }
+    if let Some(prev_vel) = *prev_world_vel_render {
+        let accel_world = (world_vel_render - prev_vel) / (dt * 9.81);
+        if accel_world.is_finite() {
+            let body_left = body_render_mat.x_axis.truncate().normalize_or(Vec3::X);
+            let body_up = body_render_mat.y_axis.truncate().normalize_or(Vec3::Y);
+            let body_fwd = (-body_render_mat.z_axis.truncate()).normalize_or(Vec3::NEG_Z);
+            let raw = [
+                accel_world.dot(body_left).clamp(-2.5, 2.5),
+                accel_world.dot(body_up).clamp(-2.5, 2.5),
+                accel_world.dot(body_fwd).clamp(-2.5, 2.5),
+            ];
+            let alpha = (1.0 - (-dt / 0.08).exp()).clamp(0.0, 1.0);
+            for i in 0..3 {
+                filtered_shake_g[i] += (raw[i] - filtered_shake_g[i]) * alpha;
+            }
+        }
+    }
+    *prev_world_vel_render = Some(world_vel_render);
+}
+
 fn build_wheel_effect_inputs(
     sim: &VehicleSim,
     car_ini: Option<&CarIniData>,
@@ -3600,14 +3650,11 @@ fn sync_renderer_to_sim_localized(
         }
     };
     renderer.set_start_clock_state(clock_state);
-    let lat_g = ((st.forward_speed_mps * st.angular_vel_phys.z) / 9.81).clamp(-2.0, 2.0);
-    let vert_g = (st.linear_vel_phys.z / 9.81).clamp(-1.5, 1.5);
-    let long_g = (rig.last_inputs.throttle * 0.55 - rig.last_inputs.brake * 1.15).clamp(-2.0, 1.5);
     renderer.set_driver_anim_input(DriverAnimInput {
         steer_wheel_angle_rad: st.steer_wheel_angle_rad,
         gear_shift_timer_s: rig.gear_shift_timer_s,
         handbrake_01: rig.last_inputs.handbrake,
-        shake_accel_local: [lat_g, vert_g, long_g],
+        shake_accel_local: rig.filtered_shake_g,
     });
     renderer.evaluate_stage_animation_triggers(
         rig.session.projection.distance_m,
@@ -3953,7 +4000,7 @@ fn sync_renderer_to_replay_pose_localized(
         steer_wheel_angle_rad: steer_wheel_rad,
         gear_shift_timer_s: rrig.gear_shift_timer_s,
         handbrake_01: pose.frame.handbrake,
-        shake_accel_local: [0.0; 3],
+        shake_accel_local: rrig.filtered_shake_g,
     });
     renderer.set_vehicle_lights(VehicleLightState {
         brake: pose.frame.brake > 0.05,
@@ -7171,6 +7218,8 @@ impl ViewerApp {
         rrig.prev_replay_time_s = t;
         rrig.prev_replay_pos_r = None;
         rrig.gear_shift_timer_s = 0.0;
+        rrig.prev_world_vel_render = None;
+        rrig.filtered_shake_g = [0.0; 3];
         rrig.smooth_cam_eye = Vec3::NAN;
         rrig.smooth_cam_target = Vec3::NAN;
         rrig.replay_just_seeked = true;
@@ -11452,6 +11501,8 @@ impl ViewerApp {
             rig.finish_frame_recorded = false;
             rig.prev_gear_idx = rig.sim.state.gear_idx;
             rig.gear_shift_timer_s = 0.0;
+            rig.prev_world_vel_render = None;
+            rig.filtered_shake_g = [0.0; 3];
             rig.smooth_cam_eye = Vec3::NAN;
             rig.smooth_cam_target = Vec3::NAN;
             rig.prev_detached_panels = rig.sim.state.damage.panel_detached;
@@ -11494,6 +11545,8 @@ impl ViewerApp {
         if let Some(rig) = self.rig.as_mut() {
             rig.prev_gear_idx = rig.sim.state.gear_idx;
             rig.gear_shift_timer_s = 0.0;
+            rig.prev_world_vel_render = None;
+            rig.filtered_shake_g = [0.0; 3];
             rig.session.sync_gear_baseline(rig.sim.state.gear_idx);
             rig.prev_detached_panels = rig.sim.state.damage.panel_detached;
             rig.spectator_reset_cooldown_s = 0.0;
@@ -11847,6 +11900,8 @@ impl ViewerApp {
                 .map(SchoolTriggerSession::hud_objective_prompt);
             let bindings = self.input_mgr.bindings().clone();
             if let Some(rig) = self.rig.as_mut() {
+                // Break inertial shake finite-difference baseline across pause (`D4-8`).
+                rig.prev_world_vel_render = None;
                 if let Some(audio) = rig.audio.as_mut() {
                     audio.set_muted(rig.audio_muted);
                     audio.set_vehicle_paused(true);
@@ -11878,6 +11933,8 @@ impl ViewerApp {
             self.evaluate_active_camera_snapshot();
             let bindings = self.input_mgr.bindings().clone();
             if let Some(rig) = self.rig.as_mut() {
+                // Break inertial shake finite-difference baseline across pause (`D4-8`).
+                rig.prev_world_vel_render = None;
                 if let Some(audio) = rig.audio.as_mut() {
                     audio.set_muted(rig.audio_muted);
                     audio.set_vehicle_paused(true);
@@ -11928,6 +11985,8 @@ impl ViewerApp {
             let editor_overlay = self.build_pacenote_editor_overlay();
             let bindings = self.input_mgr.bindings().clone();
             if let Some(rig) = self.rig.as_mut() {
+                // Break inertial shake finite-difference baseline across pause (`D4-8`).
+                rig.prev_world_vel_render = None;
                 if let Some(audio) = rig.audio.as_mut() {
                     audio.set_muted(rig.audio_muted);
                     audio.set_vehicle_paused(true);
@@ -11994,6 +12053,8 @@ impl ViewerApp {
                     rrig.prev_replay_wheel_spin = pose.cumulative_wheel_travel_rad;
                     rrig.prev_replay_gear = pose.frame.gear_idx;
                     rrig.gear_shift_timer_s = 0.0;
+                    rrig.prev_world_vel_render = None;
+                    rrig.filtered_shake_g = [0.0; 3];
                     rrig.tv_cam.reset();
                     rrig.last_tv_cam_id = None;
                     if let Some(renderer) = self.renderer.as_mut() {
@@ -12147,6 +12208,7 @@ impl ViewerApp {
                 });
                 // Audit L14: Divide displacement by replay `frame_dt` (not wall-clock `dt`) so
                 // Trackside TV Doppler & precipitation remain physically accurate at 0.25x..4x.
+                let had_prev_replay_pos = rrig.prev_replay_pos_r.is_some();
                 let car_vel_r = if let Some(prev_pos) = rrig.prev_replay_pos_r
                     && frame_dt > 1e-4
                     && !rrig.player.paused
@@ -12157,6 +12219,17 @@ impl ViewerApp {
                     pose.render_forward.normalize_or(Vec3::Z) * (pose.frame.speed_kmh / 3.6)
                 };
                 rrig.prev_replay_pos_r = Some(pose.render_cog_pos);
+                if rrig.player.paused {
+                    rrig.prev_world_vel_render = None;
+                } else if !discontinuity && had_prev_replay_pos && frame_dt > 1e-4 {
+                    update_body_shake_accel_g(
+                        &mut rrig.prev_world_vel_render,
+                        &mut rrig.filtered_shake_g,
+                        car_vel_r,
+                        pose.body_render_mat,
+                        frame_dt,
+                    );
+                }
 
                 let interior = !rrig.director_active && rrig.cam_mode.is_interior();
                 let to_cam = self.camera.eye - pose.render_cog_pos;
@@ -12237,8 +12310,12 @@ impl ViewerApp {
                 rrig.prev_replay_time_s = pose.frame.time_s;
                 rrig.prev_replay_wheel_spin = pose.cumulative_wheel_travel_rad;
                 rrig.prev_replay_gear = new_gear;
+                let shift_total_dur_s = self
+                    .renderer
+                    .as_ref()
+                    .map_or(0.80, |r| r.driver_shift_total_duration_s());
                 if !discontinuity && !rrig.player.paused && new_gear != old_gear {
-                    rrig.gear_shift_timer_s = 0.50;
+                    rrig.gear_shift_timer_s = shift_total_dur_s;
                 } else if !rrig.player.paused {
                     rrig.gear_shift_timer_s =
                         (rrig.gear_shift_timer_s - dt * rrig.player.speed_scale).max(0.0);
@@ -12492,13 +12569,24 @@ impl ViewerApp {
                 inputs.brake = 1.0;
             }
             rig.last_inputs = inputs;
+            let shift_total_dur_s = self
+                .renderer
+                .as_ref()
+                .map_or(0.80, |r| r.driver_shift_total_duration_s());
             let mut events = if restarted_this_frame {
                 Vec::new()
             } else {
                 rig.sim.update(&rig.stage_collision, inputs, drive_dt);
+                update_body_shake_accel_g(
+                    &mut rig.prev_world_vel_render,
+                    &mut rig.filtered_shake_g,
+                    phys_to_render(rig.sim.state.linear_vel_phys),
+                    rig.sim.state.render_body_matrix(),
+                    drive_dt,
+                );
                 if rig.sim.state.gear_idx != rig.prev_gear_idx {
                     rig.prev_gear_idx = rig.sim.state.gear_idx;
-                    rig.gear_shift_timer_s = 0.50;
+                    rig.gear_shift_timer_s = shift_total_dur_s;
                 } else {
                     rig.gear_shift_timer_s = (rig.gear_shift_timer_s - drive_dt).max(0.0);
                 }
@@ -12512,6 +12600,8 @@ impl ViewerApp {
                         .reset_to_pose(&rig.stage_collision, *pos_phys, *fwd_phys, false);
                     rig.prev_gear_idx = rig.sim.state.gear_idx;
                     rig.gear_shift_timer_s = 0.0;
+                    rig.prev_world_vel_render = None;
+                    rig.filtered_shake_g = [0.0; 3];
                     rig.session.sync_gear_baseline(rig.sim.state.gear_idx);
                     rig.smooth_cam_eye = Vec3::NAN;
                     rig.smooth_cam_target = Vec3::NAN;
@@ -19657,6 +19747,8 @@ mod tests {
                 prev_replay_wheel_spin: [0.0; 4],
                 prev_replay_gear: 2,
                 gear_shift_timer_s: 0.0,
+                prev_world_vel_render: None,
+                filtered_shake_g: [0.0; 3],
                 weather_preset: rbr_formats::ini::TrackWeatherPreset::default_for(
                     rbr_formats::ini::WeatherPresetKind::Clear,
                     0.0,
@@ -25552,6 +25644,8 @@ mod tests {
             prev_replay_wheel_spin: [0.0; 4],
             prev_replay_gear: 4,
             gear_shift_timer_s: 0.0,
+            prev_world_vel_render: None,
+            filtered_shake_g: [0.0; 3],
             weather_preset: rbr_formats::ini::TrackWeatherPreset::default_for(
                 rbr_formats::ini::WeatherPresetKind::Clear,
                 0.0,
@@ -25848,6 +25942,8 @@ mod tests {
             prev_replay_wheel_spin: [0.0; 4],
             prev_replay_gear: 4,
             gear_shift_timer_s: 0.0,
+            prev_world_vel_render: None,
+            filtered_shake_g: [0.0; 3],
             weather_preset: rbr_formats::ini::TrackWeatherPreset::default_for(
                 rbr_formats::ini::WeatherPresetKind::Clear,
                 0.0,
@@ -29462,5 +29558,63 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         }
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn audit_d_body_shake_accel_g_stationary_hill_braking_and_turn_signs() {
+        let mut prev = None;
+        let mut g = [0.0f32; 3];
+        let id = glam::Mat4::IDENTITY;
+
+        // 1. Stationary (even if brake held on countdown/CFH) -> exact 0 g.
+        for _ in 0..10 {
+            super::update_body_shake_accel_g(&mut prev, &mut g, glam::Vec3::ZERO, id, 1.0 / 60.0);
+        }
+        assert_eq!(g, [0.0, 0.0, 0.0]);
+
+        // 2. Steady uphill velocity (+Y climb, -Z forward) -> 0 vertical/longitudinal g.
+        prev = None;
+        g = [0.0; 3];
+        let hill_vel = glam::Vec3::new(0.0, 4.0, -20.0);
+        for _ in 0..20 {
+            super::update_body_shake_accel_g(&mut prev, &mut g, hill_vel, id, 1.0 / 60.0);
+        }
+        assert!(g[0].abs() < 1e-6 && g[1].abs() < 1e-6 && g[2].abs() < 1e-6, "steady hill must produce 0 g: {g:?}");
+
+        // 3. Hard braking along -Z (speed drops 30 -> 20 m/s over 1 s) -> long_g < 0 (~ -1.02 g).
+        prev = None;
+        g = [0.0; 3];
+        for step in 0..=60 {
+            let v = 30.0 - 10.0 * (step as f32 / 60.0);
+            super::update_body_shake_accel_g(
+                &mut prev,
+                &mut g,
+                glam::Vec3::new(0.0, 0.0, -v),
+                id,
+                1.0 / 60.0,
+            );
+        }
+        assert!(g[2] < -0.95 && g[2] > -1.10, "braking must produce ~ -1.02 long_g: {g:?}");
+        assert!(g[0].abs() < 1e-5 && g[1].abs() < 1e-5, "pure braking must have 0 lat/vert g: {g:?}");
+
+        // 4. Steady physics LEFT corner (CCW around +Z_up in RH physics -> `body_to_render_mat4`,
+        //    v = 20 m/s, omega = 0.5 rad/s -> centripetal accel along +X body_left ~ +1.02 g,
+        //    leaning crew right `-X` via `driver_ik`).
+        prev = None;
+        g = [0.0; 3];
+        let dt = 1.0 / 60.0;
+        let omega = 0.5f32;
+        let speed = 20.0f32;
+        for step in 0..=60 {
+            let theta = omega * (step as f32 * dt);
+            let rot = rbr_physics::body_to_render_mat4(
+                glam::Vec3::ZERO,
+                glam::Quat::from_rotation_z(theta),
+            );
+            let fwd = (-rot.z_axis.truncate()).normalize();
+            super::update_body_shake_accel_g(&mut prev, &mut g, fwd * speed, rot, dt);
+        }
+        assert!(g[0] > 0.90 && g[0] < 1.10, "left turn must produce ~ +1.02 lat_g: {g:?}");
+        assert!(g[1].abs() < 1e-5 && g[2].abs() < 0.08, "flat steady turn should be almost purely lateral: {g:?}");
     }
 }

@@ -878,7 +878,9 @@ impl Default for DrawSurface {
             uv_scroll_01: [0.0; 4],
             uv_scroll_spec: [0.0; 2],
             car_shader_params: [0.0, 1.0, 3.0, 0.55],
-            car_cook_torrance_bm: [1.3, 35.0],
+            // Negative sentinel `[-1.0, -1.0]` marks non-car / unset `CShaderCarBase` draws so
+            // authored `0.0` values (`CookTorranceB=0` / `CookTorranceM=0`) are preserved verbatim (`D4-6`).
+            car_cook_torrance_bm: [-1.0, -1.0],
         }
     }
 }

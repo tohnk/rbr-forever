@@ -323,8 +323,8 @@ pub fn load_btb_stage_with_cache(
 
     // Local per-stage memo table backed by cross-reload `AssetCache` (`Arc<XMesh>`).
     let mut mesh_cache: HashMap<String, Option<Arc<XMesh>>> = HashMap::new();
-    // Spatial + interned-material + LOD-tier + LODIn bucket (+ optional movable KSH prop ID) key.
-    type BtbBatchKey = (usize, i32, i32, u8, u16, Option<u32>, bool);
+    // Spatial + interned-material + quantized LODOut + LODIn buckets (+ optional movable KSH prop ID) key.
+    type BtbBatchKey = (usize, i32, i32, u16, u16, Option<u32>, bool);
     let mut batches: BTreeMap<BtbBatchKey, BatchAccum> = BTreeMap::new();
     let mut mat_key_ids: HashMap<String, usize> = HashMap::new();
     // Tracks the exact same `next_prop_id` counter over `CollisionModel == 1 | 2` as
@@ -336,7 +336,7 @@ pub fn load_btb_stage_with_cache(
         xforms: Arc<[[f32; 16]]>,
         prop_id_base: Option<u32>,
         is_terrain: bool,
-        lod_tier: u8,
+        lod_out_bucket: u16,
         lod: LodClass,
         obj_min_dist: f32,
         obj_max_dist: f32,
@@ -421,29 +421,37 @@ pub fn load_btb_stage_with_cache(
             )?,
         };
 
-        // Exact `rbr_rx.dll!0x100168a6` / `0x100169f4` runtime LOD culling: `[obj+0x6c]` (`LODIn`)
-        // `<= dist <=` `[obj+0x70]` (`LODOut`) with zero artificial margin inflation.
+        // Exact `rbr_rx.dll!0x100168a6` / `0x100169f4` runtime LOD culling: renders iff strictly
+        // `LODIn < dist < LODOut` (`D4-10`). Skip non-terrain objects with `LODOut <= 0`, non-finite
+        // `LODOut`, or inverted `LODIn >= LODOut` BEFORE clamping (after `next_prop_id` reservation
+        // above so KSH prop IDs remain in strict lockstep with `StageCollision`).
         let is_terrain = obj.file_stem.to_ascii_lowercase().starts_with("t_");
-        let (lod_tier, lod, obj_max_dist) =
-            if is_terrain || !obj.lod_out.is_finite() || obj.lod_out <= 0.0 {
-                (0u8, LodClass::Always, 0.0f32)
-            } else {
-                let d = obj.lod_out.min(50_000.0);
-                if d <= 180.0 {
-                    (1u8, LodClass::Near, d)
-                } else if d <= 360.0 {
-                    (2u8, LodClass::Near, d)
-                } else if d < 600.0 {
-                    (3u8, LodClass::Near, d)
-                } else {
-                    (4u8, LodClass::Always, d)
-                }
-            };
-
-        let obj_min_dist = if obj.lod_in.is_finite() && obj.lod_in > 0.0 {
-            obj.lod_in.min(5000.0)
+        let raw_lod_in = if obj.lod_in.is_finite() && obj.lod_in > 0.0 {
+            obj.lod_in
         } else {
             0.0
+        };
+        if !is_terrain
+            && (!obj.lod_out.is_finite() || obj.lod_out <= 0.0 || raw_lod_in >= obj.lod_out)
+        {
+            continue;
+        }
+        let (lod_out_bucket, lod, obj_max_dist) = if is_terrain {
+            (0u16, LodClass::Always, 0.0f32)
+        } else {
+            let d = obj.lod_out.min(50_000.0);
+            let bucket = (d / 15.0).round().clamp(1.0, 4000.0) as u16;
+            let lod_cls = if d < 600.0 {
+                LodClass::Near
+            } else {
+                LodClass::Always
+            };
+            (bucket, lod_cls, d)
+        };
+        let obj_min_dist = if is_terrain {
+            0.0
+        } else {
+            raw_lod_in.min(obj_max_dist)
         };
         if !is_terrain && obj.collision_model != 1 {
             *stem_inst_counts.entry(obj.file_stem.clone()).or_insert(0) += xforms.len();
@@ -453,7 +461,7 @@ pub fn load_btb_stage_with_cache(
             xforms,
             prop_id_base,
             is_terrain,
-            lod_tier,
+            lod_out_bucket,
             lod,
             obj_min_dist,
             obj_max_dist,
@@ -733,7 +741,7 @@ pub fn load_btb_stage_with_cache(
                     mesh_mat_ids[mat_idx],
                     cell_x,
                     cell_z,
-                    entry.lod_tier,
+                    entry.lod_out_bucket,
                     lod_in_bucket,
                     instance_prop_id,
                     entry.is_terrain,
@@ -840,15 +848,14 @@ pub fn load_btb_stage_with_cache(
                         );
                         let blend = mesh.blend_weights.get(vi).copied().unwrap_or(0.0);
 
-                        // Exact `RX_CONTENT/COMMON/FX/BTB_Diffuse*.fx` pixel shader lighting:
-                        // `color.rgb *= saturate(material.ambient + max(0, dot(N, -SunDir)))`
-                        // (`rbr_rx.dll!0x10015890`, `0x10015600`), keeping `color[3] = blend`
-                        // for `BTB_DiffuseVertLerp`.
+                        // Exact `RX_CONTENT/COMMON/FX/BTB_Diffuse*.fx` pixel shader lighting (`D4-9`):
+                        // `color.rgb *= (material.ambient + max(0, dot(N, -SunDir)))` (NO premature
+                        // `<= 1.0` clamp; `scattering.h:46` saturates at the end!), keeping `color[3] = blend`.
                         let ndl = wn.dot(sun_to_dir).max(0.0);
                         let amb = batch.ambient;
-                        let shade_r = (amb[0] + ndl).clamp(0.0, 1.0);
-                        let shade_g = (amb[1] + ndl).clamp(0.0, 1.0);
-                        let shade_b = (amb[2] + ndl).clamp(0.0, 1.0);
+                        let shade_r = (amb[0] + ndl).max(0.0);
+                        let shade_g = (amb[1] + ndl).max(0.0);
+                        let shade_b = (amb[2] + ndl).max(0.0);
                         let alpha = if batch.has_second_tex { blend } else { 1.0 };
 
                         let next_id = batch.verts.len() as u32;

@@ -1270,7 +1270,7 @@ impl Renderer {
             spec_color: [1.0, 1.0, 0.15, 0.0],
             inst_flags: [0.0; 4],
             uv_scroll_01: [0.0; 4],
-            uv_scroll_spec: [0.0; 4],
+            uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
             car_shader_params: [0.0, 1.0, 3.0, 0.55],
         };
         let clock_draw_uniform = DrawUniform {
@@ -1280,7 +1280,7 @@ impl Renderer {
             spec_color: [1.0, 1.0, 1.0, 1.25], // self-lit LEDs
             inst_flags: [0.0; 4],
             uv_scroll_01: [0.0; 4],
-            uv_scroll_spec: [0.0; 4],
+            uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
             car_shader_params: [0.0, 1.0, 3.0, 0.55],
         };
         let live_world_renderer = LiveWorldRenderer::new(
@@ -3009,6 +3009,14 @@ impl Renderer {
         self.virtual_mirror_visible = show_virtual_overlay;
     }
 
+    /// Returns total retail gear-shift Bezier duration (`len_steer_to_gear * 2 + len_gear_to_pushed`,
+    /// `0.80 s` with shipped `Misc/LM_Driver.ini`; `D4-4`).
+    #[must_use]
+    pub fn driver_shift_total_duration_s(&self) -> f32 {
+        let lm = &self.lm_driver_config;
+        (lm.len_steer_to_gear.max(0.05) * 2.0 + lm.len_gear_to_pushed.max(0.05)).max(0.25)
+    }
+
     /// Updates live steering, gearshift, and handbrake inputs for `Misc/LM_Driver.ini` interior
     /// driver animation (`LocoMotion.dll!0x1001ea00`).
     pub fn set_driver_anim_input(&mut self, input: DriverAnimInput) {
@@ -4018,13 +4026,19 @@ impl Renderer {
                                 if inst.lod == LodClass::Far {
                                     continue;
                                 }
-                                let Some((gpu, bctr, bhalf, _, _)) = resolve_inst(inst) else {
+                                let Some((gpu, bctr, bhalf, bmin, bmax)) = resolve_inst(inst) else {
                                     continue;
                                 };
                                 if culling {
                                     if skip_short_c2
                                         && inst.max_draw_dist_sq > 0.0
                                         && inst.max_draw_dist_sq <= 225.0 * 225.0
+                                    {
+                                        continue;
+                                    }
+                                    if inst.min_draw_dist_sq > 0.0
+                                        && aabb_distance_sq(camera.eye, bmin, bmax)
+                                            < inst.min_draw_dist_sq
                                     {
                                         continue;
                                     }
@@ -4081,6 +4095,12 @@ impl Renderer {
                                 continue;
                             }
                             if culling
+                                && inst.min_draw_dist_sq > 0.0
+                                && d2 < inst.min_draw_dist_sq
+                            {
+                                continue;
+                            }
+                            if culling
                                 && inst.max_draw_dist_sq > 0.0
                                 && d2 > inst.max_draw_dist_sq
                             {
@@ -4133,6 +4153,12 @@ impl Renderer {
                             }
                             let d2 = aabb_distance_sq(env_cube_probe_pos, bmin, bmax);
                             if d2 > env_dist_sq_cap {
+                                continue;
+                            }
+                            if culling
+                                && inst.min_draw_dist_sq > 0.0
+                                && d2 < inst.min_draw_dist_sq
+                            {
                                 continue;
                             }
                             if culling
@@ -4366,13 +4392,20 @@ impl Renderer {
                     {
                         continue;
                     }
-                    if d.transform_slot == 0
-                        && culling_enabled
-                        && !cascade_frustum
+                    if d.transform_slot == 0 && culling_enabled {
+                        if d.min_draw_dist_sq > 0.0
+                            && aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max)
+                                < d.min_draw_dist_sq
+                        {
+                            stats.shadow_draws_culled += 1;
+                            continue;
+                        }
+                        if !cascade_frustum
                             .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
-                    {
-                        stats.shadow_draws_culled += 1;
-                        continue;
+                        {
+                            stats.shadow_draws_culled += 1;
+                            continue;
+                        }
                     }
                     if !opaque_pipe_bound {
                         spass.set_pipeline(&self.shadow_opaque_pipeline);
@@ -4489,6 +4522,13 @@ impl Renderer {
                         if c == 2
                             && d.max_draw_dist_sq > 0.0
                             && d.max_draw_dist_sq <= 225.0 * 225.0
+                        {
+                            stats.shadow_draws_culled += 1;
+                            continue;
+                        }
+                        if d.min_draw_dist_sq > 0.0
+                            && aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max)
+                                < d.min_draw_dist_sq
                         {
                             stats.shadow_draws_culled += 1;
                             continue;
@@ -4680,6 +4720,12 @@ impl Renderer {
                         }
                         let dist_sq = aabb_distance_sq(mirror_eye, d.bounds_min, d.bounds_max);
                         if dist_sq > 420.0 * 420.0 {
+                            continue;
+                        }
+                        if culling_enabled
+                            && d.min_draw_dist_sq > 0.0
+                            && dist_sq < d.min_draw_dist_sq
+                        {
                             continue;
                         }
                         if culling_enabled
@@ -4915,6 +4961,12 @@ impl Renderer {
                                     d.bounds_max,
                                 );
                                 if dist_sq > dist_sq_cap {
+                                    continue;
+                                }
+                                if culling_enabled
+                                    && d.min_draw_dist_sq > 0.0
+                                    && dist_sq < d.min_draw_dist_sq
+                                {
                                     continue;
                                 }
                                 if culling_enabled
@@ -6367,7 +6419,7 @@ fn build_scene_gpu_resources(
         spec_color: [0.0; 4],
         inst_flags: [0.0; 4],
         uv_scroll_01: [0.0; 4],
-        uv_scroll_spec: [0.0; 4],
+        uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
         car_shader_params: [0.0, 1.0, 3.0, 0.55],
     });
     let static_sway_shadow_uniform_offset = intern_uniform(&DrawUniform {
@@ -6377,7 +6429,7 @@ fn build_scene_gpu_resources(
         spec_color: [0.0; 4],
         inst_flags: [0.0; 4],
         uv_scroll_01: [0.0; 4],
-        uv_scroll_spec: [0.0; 4],
+        uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
         car_shader_params: [0.0, 1.0, 3.0, 0.55],
     });
     let instanced_shadow_uniform_offset = intern_uniform(&DrawUniform {
@@ -6387,7 +6439,7 @@ fn build_scene_gpu_resources(
         spec_color: [0.0; 4],
         inst_flags: [1.0, 0.0, 0.0, 0.0],
         uv_scroll_01: [0.0; 4],
-        uv_scroll_spec: [0.0; 4],
+        uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
         car_shader_params: [0.0, 1.0, 3.0, 0.55],
     });
 
@@ -6688,7 +6740,7 @@ fn build_scene_gpu_resources(
             ],
             inst_flags,
             uv_scroll_01: [0.0; 4],
-            uv_scroll_spec: [0.0; 4],
+            uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
             car_shader_params: [0.0, 1.0, 3.0, 0.55],
         };
         let uniform_offset = intern_uniform(&u);
