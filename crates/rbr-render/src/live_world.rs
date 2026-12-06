@@ -66,6 +66,8 @@ pub struct CharacterSpawnOptions<'a> {
     pub birdstrike_armed: bool,
     /// Seeded windscreen UV `(u ∈ [0.1,0.9], v ∈ [0.3,0.7])` for `BirdStrike`.
     pub birdstrike_uv: [f32; 2],
+    /// Optional driver-local car cabin anchors for `InteriorDriver` IK (`D4-12`).
+    pub driver_anchors: Option<crate::scene::DriverRigAnchors>,
 }
 
 impl Default for CharacterSpawnOptions<'_> {
@@ -87,6 +89,7 @@ impl Default for CharacterSpawnOptions<'_> {
             hidden: false,
             birdstrike_armed: false,
             birdstrike_uv: [0.5, 0.5],
+            driver_anchors: None,
         }
     }
 }
@@ -512,6 +515,7 @@ fn load_character_cached(
         birdstrike_uv: opts.birdstrike_uv,
         birdstrike_armed: opts.birdstrike_armed,
         event_elapsed_s: 0.0,
+        driver_anchors: opts.driver_anchors,
         mesh_slices,
     });
     Ok(())
@@ -619,6 +623,7 @@ pub fn load_interior_crew_into_scene_with_cache(
         let Some(mut anchor) = anchor_opt else {
             continue;
         };
+        let raw_anchor_x = anchor.w_axis.x;
         // Auto-fit `SGS/richard.sgs` (whose frame-5 neutral hand midpoint sits at
         // `(+0.005, +0.765, -0.244)` in driver-anchor space) onto the specific car's
         // `D_hand L` / `D_hand R` steering wheel rim (`LocoMotion.dll!0x1001d630`).
@@ -634,6 +639,56 @@ pub fn load_interior_crew_into_scene_with_cache(
                 .clamp(Vec3::splat(-0.075), Vec3::splat(0.075));
             anchor = Mat4::from_translation(fit_delta) * anchor;
         }
+        // Extract driver-local cabin anchors (`D_hand R_gear`, `D_hand R_handbrake`, steering
+        // wheel hub & axis, and RHD layout flag when `D_driver_use.x < -0.05` — `D4-12`).
+        let driver_anchors = if role == CrewRole::Driver {
+            let det = anchor.determinant();
+            let inv = if det.is_finite() && det.abs() > 1e-6 {
+                Some(anchor.inverse())
+            } else {
+                None
+            };
+            let (wheel_center_local_m, wheel_axis_local) = if let (Some(inv_m), Some(sw_m)) = (
+                inv.filter(|_| det > 0.5),
+                scene
+                    .car_interior_steering_node_matrix
+                    .or(scene.car_steering_node_matrix),
+            ) && sw_m.determinant() > 0.5
+            {
+                let wc = inv_m.transform_point3(sw_m.w_axis.truncate());
+                let wa = inv_m
+                    .transform_vector3(sw_m.z_axis.truncate())
+                    .normalize_or_zero();
+                if wc.is_finite() && wa.length_squared() > 0.5 {
+                    (Some(wc), Some(wa))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+            Some(crate::scene::DriverRigAnchors {
+                is_rhd: raw_anchor_x < -0.05,
+                gear_pos_local_m: inv.and_then(|inv_m| {
+                    scene
+                        .car_crew_anchors
+                        .hand_r_gear_pos
+                        .map(|p| inv_m.transform_point3(p))
+                        .filter(|p| p.is_finite())
+                }),
+                handbrake_pos_local_m: inv.and_then(|inv_m| {
+                    scene
+                        .car_crew_anchors
+                        .hand_r_handbrake_pos
+                        .map(|p| inv_m.transform_point3(p))
+                        .filter(|p| p.is_finite())
+                }),
+                wheel_center_local_m,
+                wheel_axis_local,
+            })
+        } else {
+            None
+        };
         let world_matrix = if dynamic_car {
             anchor
         } else {
@@ -651,6 +706,7 @@ pub fn load_interior_crew_into_scene_with_cache(
             ambient_tint: [0.95, 0.95, 0.95, 1.0],
             unit_scale_override: None,
             node_id: None,
+            driver_anchors,
             ..CharacterSpawnOptions::default()
         };
         if load_character_cached(game_root, sgs, &opts, &mut cache, scene).is_ok() {
@@ -833,6 +889,7 @@ fn preload_living_world_setpieces(
                 birdstrike_armed: false,
                 birdstrike_uv: [0.5, 0.5],
                 secondary_action_sga_rel_path: None,
+                driver_anchors: None,
             };
             if load_character_cached(game_root, sgs_choice, &opts, &mut cache, scene).is_ok() {
                 added += 1;
@@ -868,6 +925,7 @@ fn preload_living_world_setpieces(
             hidden: true,
             birdstrike_armed: false,
             birdstrike_uv: [0.5, 0.5],
+            driver_anchors: None,
         };
         if load_character_cached(game_root, sgs_choice, &opts, &mut cache, scene).is_ok() {
             added += 1;
@@ -1121,6 +1179,7 @@ where
             hidden: is_birdstrike,
             birdstrike_armed,
             birdstrike_uv,
+            driver_anchors: None,
         };
         if load_character_cached(game_root, sgs_choice, &opts, &mut cache, scene).is_ok() {
             spawned += 1;

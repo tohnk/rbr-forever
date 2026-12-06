@@ -265,15 +265,20 @@ fn eval_btb_rx_scattering(
         0.0,
         abs(frame.scatter_hg_c63.x) < 1e-6 || denom <= 1e-5,
     );
-    let safe_brm = select(brm, vec3<f32>(1.0), abs(brm) < vec3<f32>(1e-10));
+    // Exact `rbr_rx.dll!0x10019e53..0x10019ed0` (`D4-11`): `CScattering::Apply` computes
+    // `vOneOverBetaRM = 1.0 / vBetaRayleigh` (not `1.0 / vBetaRayleighMie`), recovered cleanly
+    // from `beta_dr_c59 = beta_r * (3 / (16 * pi))` (`3 / (16 * pi) = 0.059683104`) without
+    // changing the frame uniform layout.
+    let beta_r = frame.scatter_beta_dr_c59.rgb / 0.059683104;
+    let safe_br = select(beta_r, vec3<f32>(1.0), abs(beta_r) < vec3<f32>(1e-10));
     let sun_term = frame.scatter_sun_c55.rgb * frame.scatter_sun_c55.w;
-    // `scattering.h:33-38, 45`: `temp = 1 - ext_exp` -> `-inscatter = (mie+rayleigh)*(ext_exp-1)/brm * insc_mult * sun`
+    // `scattering.h:33-38, 45`: `temp = 1 - ext_exp` -> `-inscatter = (mie+rayleigh)*(ext_exp-1)/beta_r * insc_mult * sun`
     let neg_inscatter = select(
         (frame.scatter_beta_dr_c59.rgb * phase1 + frame.scatter_beta_dm_c60.rgb * phase2)
-            * ((ext_exp - vec3<f32>(1.0)) / safe_brm)
+            * ((ext_exp - vec3<f32>(1.0)) / safe_br)
             * (frame.scatter_terr_c56.w * sun_term),
         vec3<f32>(0.0),
-        abs(brm) < vec3<f32>(1e-10),
+        abs(beta_r) < vec3<f32>(1e-10),
     );
     let ext_sat = clamp(ext_exp * sun_term, vec3<f32>(0.0), vec3<f32>(1.0));
 
@@ -1353,8 +1358,12 @@ fn shade_surface(
             }
         } else if (scatter_mode == 2u) {
             // Exact `rbr_rx.dll!0x100198b0` / `RX_CONTENT/COMMON/FX/scattering.h` linear fog +
-            // Hoffman-Preetham extinction + `clamp(-inscatter, 0.0, 0.25)` for all BTB geometry.
-            final_rgb = eval_btb_rx_scattering(in.world_pos, sun_l, lit_rgb, day_scale, night);
+            // Hoffman-Preetham extinction + `clamp(-inscatter, 0.0, 0.25)` for BTB geometry,
+            // gated by `retail_fog_params.w` so tracks shipping a no-op `<track>/FX/scattering.h`
+            // (`Bareyo`, `Bareyo II`, `rbr_rx.dll!0x1001d622`) return `lit_rgb` untouched (`D4-11`).
+            if (frame.retail_fog_params.w > 0.5) {
+                final_rgb = eval_btb_rx_scattering(in.world_pos, sun_l, lit_rgb, day_scale, night);
+            }
         } else {
             let dist = length(in.world_pos - frame.eye_pos.xyz);
             let fog_start = frame.fog_color.w;

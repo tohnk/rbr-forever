@@ -257,20 +257,28 @@ pub fn load_btb_stage_with_cache(
 
     let mut scene = SceneData::new();
     let sun_to_dir = Vec3::from(btb.sun_dir).normalize_or(Vec3::new(0.55, 0.72, 0.42));
+    // Exact `rbr_rx.dll!0x1001d622..0x1001d68f` (`D4-11`): track-local `<track>/FX/scattering.h`
+    // takes precedence over `RX_CONTENT/COMMON/FX/scattering.h`. Shipped BTB stages such as
+    // `Bareyo` and `Bareyo II` override `Scattering(...)` to `return vColor;` (no-op).
+    let scattering_noop = btb_track_scattering_is_noop(&btb.dir);
+    let mut rx_scattering = RetailScatteringConstants::for_btb_rx(sun_to_dir);
+    if scattering_noop {
+        rx_scattering.raw_use_fog = false;
+    }
     let mut btb_atmo = Atmosphere {
         sun_to_dir,
         ambient_color: [0.40, 0.40, 0.40],
         diffuse_color: [0.96, 0.93, 0.87],
         car_ambient_scale: 1.0,
         car_diffuse_scale: 1.0,
-        use_fog: true,
+        use_fog: !scattering_noop,
         fog_color: [0.51, 0.58, 0.66],
         fog_start: 0.0,
         fog_end: 4000.0,
         sky_zenith: [0.22, 0.44, 0.76],
         sky_horizon: [0.74, 0.82, 0.90],
         scatter_mode: 2,
-        scattering: RetailScatteringConstants::for_btb_rx(sun_to_dir),
+        scattering: rx_scattering,
         ..Atmosphere::default()
     };
     btb_atmo.set_cloud_name("us_clear02");
@@ -1315,6 +1323,60 @@ fn map_btb_uv_channels(
     }
 }
 
+/// Detects a track-local `<track>/FX/scattering.h` no-op override (`rbr_rx.dll!0x1001d622`,
+/// `D4-11`): returns `true` when the file exists and defines `Scattering(...)` as a direct
+/// pass-through (`{ return vColor; }`), as shipped by `Bareyo` and `Bareyo II`.
+fn btb_track_scattering_is_noop(track_dir: &Path) -> bool {
+    let candidates = [
+        track_dir.join("FX/scattering.h"),
+        track_dir.join("fx/scattering.h"),
+        track_dir.join("FX/Scattering.h"),
+    ];
+    let Some(bytes) = candidates.iter().find_map(|p| fs::read(p).ok()) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    // Strip `//` line comments and `/* ... */` block comments cleanly.
+    let mut stripped = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' && chars.peek() == Some(&'/') {
+            for nc in chars.by_ref() {
+                if nc == '\n' {
+                    stripped.push('\n');
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            let _ = chars.next();
+            while let Some(nc) = chars.next() {
+                if nc == '*' && chars.peek() == Some(&'/') {
+                    let _ = chars.next();
+                    break;
+                }
+            }
+        } else {
+            stripped.push(c);
+        }
+    }
+    let Some(fn_idx) = stripped.find("Scattering") else {
+        return false;
+    };
+    let rest = &stripped[fn_idx..];
+    let Some(open_brace) = rest.find('{') else {
+        return false;
+    };
+    let after_open = &rest[open_brace + 1..];
+    let Some(close_brace) = after_open.find('}') else {
+        return false;
+    };
+    let body_compact: String = after_open[..close_brace]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    body_compact.eq_ignore_ascii_case("returnvcolor;")
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1409,5 +1471,35 @@ mod tests {
             .collect();
         assert_eq!(prop_ids, vec![2, 3]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn btb_track_local_noop_scattering_header_disables_rx_fog() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("btb_noop_scatter_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("FX")).unwrap();
+        assert!(
+            !btb_track_scattering_is_noop(&dir),
+            "absent FX/scattering.h must keep COMMON/FX scattering enabled"
+        );
+        fs::write(
+            dir.join("FX/scattering.h"),
+            "#define SCATTERING\nfloat4 Scattering(float3 p, float3 e, float3 l, float4 vColor)\n{\n    // pass-through\n    return vColor;\n}\n",
+        )
+        .unwrap();
+        assert!(
+            btb_track_scattering_is_noop(&dir),
+            "no-op pass-through FX/scattering.h must disable RX fog/inscatter"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Also check shipped Bareyo stage if installed.
+        let bareyo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/RX_CONTENT/Tracks/Bareyo");
+        if bareyo.join("FX/scattering.h").is_file() {
+            assert!(btb_track_scattering_is_noop(&bareyo));
+        }
     }
 }

@@ -309,8 +309,8 @@ impl VehicleDamageState {
             }
         } else {
             snap.drivetrain.gear_health = [gb; 10];
+            snap.drivetrain.gearbox_oil_health = gb;
         }
-        snap.drivetrain.gearbox_oil_health = gb;
 
         let left_intact = u32::from(unit(self.headlight_damage[0], 0.0) < 0.5);
         let right_intact = u32::from(unit(self.headlight_damage[1], 0.0) < 0.5);
@@ -1203,8 +1203,8 @@ impl PowertrainState {
         let already_rejected = self.last_rejected_gear == Some(0)
             || (pending_passive && self.pending_reverse_wear_charged);
         if !already_rejected {
-            damage.gear_health[0] = (damage.gear_health[0] - 0.08).clamp(0.15, 1.0);
-            damage.gearbox_health = (damage.gearbox_health - 0.08).clamp(0.15, 1.0);
+            damage.gear_health[0] = (damage.gear_health[0] - 0.08).clamp(0.0, 1.0);
+            damage.sync_gearbox_health_from_gears();
             self.last_shift_crunched = true;
             self.last_crunch_amplitude = 1.0;
         }
@@ -2726,7 +2726,18 @@ pub fn step_powertrain(
     if state.current_gear != state.target_gear || !state.gear_engaged {
         // Settle both queued and held rejected-Reverse drops into Neutral identically (`last_rejected_gear`
         // only latches crunch wear so a held gate doesn't re-charge wear every tick).
-        let gb_wear_slow = 1.0 + 1.8 * (1.0 - damage.gearbox_health.clamp(0.15, 1.0));
+        // Index per-gear `gear_health[target_gear]` so stripping one gear (e.g. Reverse) does not
+        // slow shifts into healthy forward gears, while preserving legacy uniform `gearbox_health` edits (`D2-9`).
+        let any_per_gear = damage
+            .gear_health
+            .iter()
+            .any(|&h| h.is_finite() && h < 0.9999);
+        let eff_gear_health = if any_per_gear {
+            damage.gear_health[state.target_gear.min(9)]
+        } else {
+            damage.gearbox_health
+        };
+        let gb_wear_slow = 1.0 + 1.8 * (1.0 - eff_gear_health.clamp(0.15, 1.0));
         let t_dis = cfg.drive.gear_disengage_time_s * gb_wear_slow;
         let t_total =
             (cfg.drive.gear_disengage_time_s + cfg.drive.gear_engage_time_s) * gb_wear_slow;
@@ -4180,6 +4191,57 @@ mod rpl_damage_snapshot_tests {
         assert_eq!(
             evaluate_rev_limiter_cylinder_mask_with_window(8310.0, 8000.0, 300.0, false),
             [false, false, false, false]
+        );
+
+        // D2-9: per-gear `gear_health` accounting:
+        // (a) `reject_reverse_shift` must not double-penalize `gearbox_health` below `min(gear_health)`,
+        // (b) stripping Reverse must not slow healthy forward gear shifts (`gear_health[target_gear]`),
+        // (c) single-gear dog-ring crunch must not overwrite `.rpl` `gearbox_oil_health`.
+        let mut dmg_d29 = VehicleDamageState::default();
+        dmg_d29.gear_health[4] = 0.50;
+        dmg_d29.sync_gearbox_health_from_gears();
+        let mut pt_d29 = PowertrainState::new(&cfg_light);
+        pt_d29.reject_reverse_shift(&mut dmg_d29, false, false);
+        assert!((dmg_d29.gear_health[0] - 0.92).abs() < 1e-6);
+        assert!(
+            (dmg_d29.gearbox_health - 0.50).abs() < 1e-6,
+            "reject_reverse_shift must sync gearbox_health=min(gear_health)=0.50, not double-subtract to 0.42 (got {})",
+            dmg_d29.gearbox_health
+        );
+        let snap_d29 = dmg_d29.to_rpl_damage_snapshot();
+        assert!(
+            (snap_d29.drivetrain.gearbox_oil_health - 1.0).abs() < 1e-6,
+            "per-gear crunch must not overwrite gearbox_oil_health (got {})",
+            snap_d29.drivetrain.gearbox_oil_health
+        );
+        assert!((snap_d29.drivetrain.gear_health[4] - 0.50).abs() < 1e-6);
+
+        // Verify stripping Reverse (0.15) does NOT slow a shift into healthy 2nd gear (`target_gear = 3`).
+        let mut dmg_rev_dead = VehicleDamageState::default();
+        dmg_rev_dead.gear_health[0] = 0.15;
+        dmg_rev_dead.sync_gearbox_health_from_gears();
+        let mut pt_shift = PowertrainState::new(&cfg_light);
+        pt_shift.current_gear = 2;
+        pt_shift.target_gear = 3;
+        pt_shift.gear_engaged = false;
+        let t_nom = cfg_light.drive.gear_disengage_time_s + cfg_light.drive.gear_engage_time_s;
+        let shift_in = PowertrainStepInput {
+            wheel_omega: [20.0; 4],
+            car_speed_mps: 5.0,
+            throttle: 0.0,
+            clutch: 1.0,
+            auto_clutch: true,
+            dt: 0.005,
+            ..PowertrainStepInput::default()
+        };
+        let mut elapsed = 0.0;
+        while elapsed < t_nom + 0.02 {
+            step_powertrain(&cfg_light, &mut pt_shift, &mut dmg_rev_dead, shift_in);
+            elapsed += 0.005;
+        }
+        assert!(
+            pt_shift.gear_engaged && pt_shift.current_gear == 3,
+            "dead Reverse gear must not slow healthy 1st->2nd shift beyond nominal time"
         );
     }
 }

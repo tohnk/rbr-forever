@@ -2706,6 +2706,7 @@ impl LauncherMenu {
 
     /// Submits a completed stage time with live mechanical damage and 4×8 tyre / 4-wheel brake
     /// wear capture (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn submit_finish_for_context_with_wear(
         &mut self,
@@ -5594,6 +5595,7 @@ impl LauncherMenu {
     }
 
     /// Builds a retail-style Post-Stage Sector Splits, Rally/Hotseat Leaderboard & AI Bulletin overlay.
+    #[cfg(test)]
     #[must_use]
     pub fn build_post_stage_results(
         &self,

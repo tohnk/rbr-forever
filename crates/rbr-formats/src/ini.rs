@@ -1094,10 +1094,10 @@ pub struct CamerasIniDoc {
 }
 
 impl CamerasIniDoc {
-    /// Parses all valid camera sections (`Pos` + `Target` present) from INI bytes.
+    /// Parses all valid camera sections (`Pos` + `Target` present) from INI bytes (UTF-8 or Latin-1).
     #[must_use]
     pub fn parse_bytes(bytes: &[u8]) -> Self {
-        let doc = IniDoc::parse_bytes(bytes);
+        let doc = IniDoc::parse_utf8_or_latin1(bytes);
         let mut out = Self::default();
         for sec in doc.sections() {
             let name = sec.name.trim();

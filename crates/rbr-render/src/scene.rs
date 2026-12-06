@@ -228,6 +228,24 @@ pub struct CarCrewAnchors {
     pub interior_mirror_pos: Option<Vec3>,
 }
 
+/// Driver-local (meters) `.sgc` cabin anchors extracted for `driver_ik` (`D4-12`):
+/// drives car-specific gearshift/handbrake reach targets (including RHD left-arm reach on
+/// `MAZDA_323_BFMR`) and rim-locked steering-wheel hand tracking.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DriverRigAnchors {
+    /// True on RHD cars (`D_driver_use.x < -0.05`, e.g. `MAZDA_323_BFMR`): shifts & pulls
+    /// handbrake with the LEFT arm while keeping the RIGHT hand locked to the steering wheel.
+    pub is_rhd: bool,
+    /// Car-authored `D_hand R_gear` / `Point_gearbox` target in driver-local meters.
+    pub gear_pos_local_m: Option<Vec3>,
+    /// Car-authored `D_hand R_handbrake` target in driver-local meters.
+    pub handbrake_pos_local_m: Option<Vec3>,
+    /// Car-authored steering wheel hub center in driver-local meters.
+    pub wheel_center_local_m: Option<Vec3>,
+    /// Unit steering wheel rotation axis (`+Z` of steering node) in driver-local space.
+    pub wheel_axis_local: Option<Vec3>,
+}
+
 /// Runtime animation state & proximity behavior for an `.sgs` skinned character instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharacterBehaviorKind {
@@ -304,6 +322,8 @@ pub struct AnimatedCharacterInstance {
     pub birdstrike_armed: bool,
     /// Elapsed playback time (s) for active `CarFlipSpectator` (`0..3.5 s`) or `RescueHelicopter` (`0..24.0 s`).
     pub event_elapsed_s: f32,
+    /// Optional driver-local car cabin anchors for `InteriorDriver` IK (`D4-12`).
+    pub driver_anchors: Option<DriverRigAnchors>,
     /// Per-mesh `(mesh_index, vertex_start, base_vertices)` slices in `SceneData::vertices`.
     pub mesh_slices: Vec<(usize, u32, Vec<GpuVertex>)>,
 }

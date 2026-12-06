@@ -1756,7 +1756,8 @@ fn parse_repair_node(
     // Exact `NGP.dll!0x10062fa0` hook on `RBR!0x005b16f0`:
     // 1. Remaps retail RF copy-paste IDs `115 -> 125` (`wheel_RF`) and `116 -> 126` (`tyre_RF`).
     // 2. Injects `unmount = 30.0 s` (`0x1015b1b8`) and `mount = 45.0 s` (`0x1015b1bc`) = `75.0 s`
-    //    base time whenever `unmount <= 0.0` on any of the 8 wheel/tyre nodes (`105/106/125/126/145/146/165/166`).
+    //    base time whenever `mount_time_s <= 0.0` (`NGP.dll!0x10063188` -> `[ecx + 0x3c]`) on
+    //    any of the 8 wheel/tyre nodes (`105/106/125/126/145/146/165/166`).
     let physics_id = match raw_physics_id {
         115 => 125,
         116 => 126,
@@ -1771,7 +1772,7 @@ fn parse_repair_node(
     let mount_min_var_s = tokens[*pos + 7].parse::<f32>().unwrap_or(0.0);
     let mount_max_var_s = tokens[*pos + 8].parse::<f32>().unwrap_or(0.0);
     if matches!(physics_id, 105 | 106 | 125 | 126 | 145 | 146 | 165 | 166)
-        && (!unmount_time_s.is_finite() || unmount_time_s <= 0.0)
+        && (!mount_time_s.is_finite() || mount_time_s <= 0.0)
     {
         unmount_time_s = 30.0;
         mount_time_s = 45.0;
@@ -1967,7 +1968,7 @@ ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
     #[test]
     fn ngp_repair_tree_remaps_rf_ids_and_injects_wheel_tyre_durations() {
         let src = br#"
-        4
+        5
         {
             105
             10
@@ -1983,7 +1984,7 @@ ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
             115
             10
             wheel_RF
-            0.0
+            12.0
             0.0
             0.0
             0.0
@@ -2005,6 +2006,17 @@ ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
             146
             8
             tyre_LB
+            0.0
+            0.0
+            0.0
+            20.0
+            0.0
+            0.0
+        }
+        {
+            166
+            8
+            tyre_RB
             10.0
             0.0
             0.0
@@ -2018,15 +2030,21 @@ ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
         let w_rf = tree.find_by_name("wheel_RF").unwrap();
         let t_rf = tree.find_by_name("tyre_RF").unwrap();
         let t_lb = tree.find_by_name("tyre_LB").unwrap();
+        let t_rb = tree.find_by_name("tyre_RB").unwrap();
 
         assert_eq!(w_rf.physics_id, 125, "NGP!0x10062fa0 must remap 115 -> 125");
         assert_eq!(t_rf.physics_id, 126, "NGP!0x10062fa0 must remap 116 -> 126");
+        // D3-9: `NGP.dll!0x10063188` gates on `mount_time_s <= 0.0` (`+0x3c`), so `wheel_RF`
+        // (`unmount=12, mount=0`) gets injected `30+45=75 s`, while `tyre_LB` (`unmount=0, mount=20`)
+        // preserves its positive `mount_time_s`!
         for n in [w_lf, w_rf, t_rf] {
             assert!((n.unmount_time_s - 30.0).abs() < 1e-5);
             assert!((n.mount_time_s - 45.0).abs() < 1e-5);
             assert!((n.base_repair_time_s() - 75.0).abs() < 1e-5);
         }
-        // Explicitly positive unmount time is preserved untouched.
-        assert!((t_lb.base_repair_time_s() - 30.0).abs() < 1e-5);
+        assert!((t_lb.unmount_time_s - 0.0).abs() < 1e-5);
+        assert!((t_lb.mount_time_s - 20.0).abs() < 1e-5);
+        assert!((t_lb.base_repair_time_s() - 20.0).abs() < 1e-5);
+        assert!((t_rb.base_repair_time_s() - 30.0).abs() < 1e-5);
     }
 }

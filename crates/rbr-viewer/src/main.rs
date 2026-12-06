@@ -3367,6 +3367,21 @@ fn format_replay_speed_scale(speed_scale: f32) -> String {
 }
 
 fn format_replay_window_title<A>(rrig: &ReplayRig<A>, pose: Option<&ReplayPose>) -> String {
+    format_replay_window_title_with_custom(rrig, pose, None)
+}
+
+fn format_replay_window_title_with_custom<A>(
+    rrig: &ReplayRig<A>,
+    pose: Option<&ReplayPose>,
+    active_custom_camera: Option<&str>,
+) -> String {
+    let cam_tag: String = if rrig.director_active {
+        "DIRECTOR".to_string()
+    } else if let Some(custom) = active_custom_camera {
+        custom.to_ascii_uppercase()
+    } else {
+        rrig.cam_mode.label().to_string()
+    };
     if let Some(pose) = pose {
         let f = &pose.frame;
         let gear_label = match f.gear_idx {
@@ -3385,21 +3400,13 @@ fn format_replay_window_title<A>(rrig: &ReplayRig<A>, pose: Option<&ReplayPose>)
             f.speed_kmh,
             gear_label,
             f.engine_rpm,
-            if rrig.director_active {
-                "DIRECTOR"
-            } else {
-                rrig.cam_mode.label()
-            },
+            cam_tag,
         )
     } else {
         format!(
             "RBR Native | REPLAY: {} | EMPTY REPLAY (0 FRAMES) | [{}]",
             rrig.stage_name,
-            if rrig.director_active {
-                "DIRECTOR"
-            } else {
-                rrig.cam_mode.label()
-            },
+            cam_tag,
         )
     }
 }
@@ -3535,6 +3542,7 @@ fn sync_renderer_to_sim_localized(
         bindings,
         menu,
         None,
+        None,
     );
 }
 
@@ -3548,6 +3556,7 @@ fn sync_renderer_to_sim_with_cam(
     bindings: &ControlBindings,
     menu: Option<&LauncherMenu>,
     cam_view_override: Option<ResolvedCameraViewState>,
+    active_custom_camera: Option<&str>,
 ) {
     let st = &rig.sim.state;
     let body = st.render_body_matrix();
@@ -3718,6 +3727,9 @@ fn sync_renderer_to_sim_with_cam(
         bindings,
         menu,
     );
+    if let Some(custom) = active_custom_camera {
+        hud.camera_label = custom.to_ascii_uppercase();
+    }
     hud.virtual_mirror_active = cam_view.mirror_virtual;
     renderer.set_hud(Some(hud));
 }
@@ -4015,9 +4027,11 @@ fn sync_renderer_to_replay_pose_localized(
         dt_precip,
         menu,
         None,
+        None,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_renderer_to_replay_pose_with_cam(
     renderer: &mut Renderer,
     rrig: &ReplayRig,
@@ -4026,6 +4040,7 @@ fn sync_renderer_to_replay_pose_with_cam(
     dt_precip: f32,
     menu: Option<&LauncherMenu>,
     cam_view_override: Option<ResolvedCameraViewState>,
+    active_custom_camera: Option<&str>,
 ) {
     renderer.set_vehicle_pose(
         pose.body_render_mat,
@@ -4126,6 +4141,11 @@ fn sync_renderer_to_replay_pose_with_cam(
     // Always submit replay `HudState` so `!rrig.show_hud` activates `HudDashMode::Off` while
     // keeping critical banners (e.g. `"REPLAY PAUSED"`) visible.
     let mut replay_hud = build_replay_hud_state_localized(rrig, pose, menu);
+    if !rrig.director_active
+        && let Some(custom) = active_custom_camera
+    {
+        replay_hud.camera_label = custom.to_ascii_uppercase();
+    }
     replay_hud.virtual_mirror_active = cam_view.mirror_virtual;
     renderer.set_hud(Some(replay_hud));
     let (rbrhud_snap, rbrhud_phase) = build_rbrhud_telemetry_replay(rrig, pose);
@@ -9881,15 +9901,22 @@ impl ViewerApp {
             }
             2 => {
                 // Seat Pitch: rotate look vector around horizontal lateral axis keeping look length.
+                // Seed forward horizontal unit `(0, -1)` if looking straight vertically so pitch
+                // tilts cleanly off vertical instead of collapsing `target == pos` (`D1-15`).
                 let v = Vec3::from(def.target) - Vec3::from(def.pos);
                 let len = v.length().max(0.5);
-                let horiz = (v.x * v.x + v.z * v.z).sqrt().max(1e-4);
-                let cur_pitch = v.y.atan2(horiz);
+                let horiz_raw = (v.x * v.x + v.z * v.z).sqrt();
+                let (hx, hz) = if horiz_raw < 1e-4 {
+                    (0.0, -1.0)
+                } else {
+                    (v.x / horiz_raw, v.z / horiz_raw)
+                };
+                let cur_pitch = v.y.atan2(horiz_raw);
                 let next_pitch = (cur_pitch + (dir * step_deg).to_radians()).clamp(-1.35, 1.35);
-                let scale_h = (len * next_pitch.cos()) / horiz;
-                def.target[0] = def.pos[0] + v.x * scale_h;
+                let next_horiz = len * next_pitch.cos();
+                def.target[0] = def.pos[0] + hx * next_horiz;
                 def.target[1] = def.pos[1] + len * next_pitch.sin();
-                def.target[2] = def.pos[2] + v.z * scale_h;
+                def.target[2] = def.pos[2] + hz * next_horiz;
             }
             3 => def.pos[0] += dir * step_m,
             4 => def.pos[1] += dir * step_m,
@@ -10046,7 +10073,7 @@ impl ViewerApp {
                 self.play_ui_sfx(UiSfxKind::Back);
                 self.close_camera_editor();
             }
-            KeyCode::ArrowUp | KeyCode::KeyW => {
+            KeyCode::ArrowUp => {
                 self.play_ui_sfx(UiSfxKind::CursorUp);
                 if let Some(ed) = self.camera_editor.as_mut() {
                     ed.selected_row = if ed.selected_row == 0 {
@@ -10064,10 +10091,10 @@ impl ViewerApp {
                 }
                 self.apply_camera_interior_and_editor_to_renderer();
             }
-            KeyCode::ArrowLeft | KeyCode::KeyA => {
+            KeyCode::ArrowLeft => {
                 self.camera_editor_adjust(-1.0);
             }
-            KeyCode::ArrowRight | KeyCode::KeyD => {
+            KeyCode::ArrowRight => {
                 self.camera_editor_adjust(1.0);
             }
             KeyCode::Tab => {
@@ -12168,6 +12195,7 @@ impl ViewerApp {
                         &bindings,
                         Some(&self.menu),
                         live_cam_view,
+                        self.active_custom_camera.as_deref(),
                     );
                     if clean_freeze {
                         renderer.set_hud(None);
@@ -12223,6 +12251,7 @@ impl ViewerApp {
                         &bindings,
                         Some(&self.menu),
                         live_cam_view,
+                        self.active_custom_camera.as_deref(),
                     );
                 }
             } else if let Some(rrig) = self.replay_rig.as_mut() {
@@ -12241,6 +12270,7 @@ impl ViewerApp {
                         0.0,
                         Some(&self.menu),
                         replay_cam_view,
+                        self.active_custom_camera.as_deref(),
                     );
                 }
             } else {
@@ -12282,6 +12312,7 @@ impl ViewerApp {
                         &bindings,
                         Some(&self.menu),
                         live_cam_view,
+                        self.active_custom_camera.as_deref(),
                     );
                     let mut hud = build_hud_state_localized(
                         rig,
@@ -12291,6 +12322,9 @@ impl ViewerApp {
                         &bindings,
                         Some(&self.menu),
                     );
+                    if let Some(custom) = self.active_custom_camera.as_deref() {
+                        hud.camera_label = custom.to_ascii_uppercase();
+                    }
                     hud.virtual_mirror_active = false;
                     hud.pacenote_editor = editor_overlay;
                     renderer.set_hud(Some(hud));
@@ -12702,12 +12736,17 @@ impl ViewerApp {
                         dt_precip,
                         Some(&self.menu),
                         Some(replay_cam_view),
+                        self.active_custom_camera.as_deref(),
                     );
                 }
                 let needs_title = self.last_window_title.is_empty()
                     || self.last_title_update.elapsed().as_millis() >= 100;
                 if needs_title {
-                    let title = format_replay_window_title(rrig, Some(&pose));
+                    let title = format_replay_window_title_with_custom(
+                        rrig,
+                        Some(&pose),
+                        self.active_custom_camera.as_deref(),
+                    );
                     if let Some(w) = &self.window {
                         w.set_title(&title);
                     }
@@ -12726,12 +12765,22 @@ impl ViewerApp {
                     let (mirror_rtt, mirror_virtual) =
                         resolve_rearview_mirror_flags(rrig.cam_mode, rrig.virtual_mirror_enabled);
                     renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
-                    renderer.set_hud(Some(build_empty_replay_hud_state(rrig)));
+                    let mut empty_hud = build_empty_replay_hud_state(rrig);
+                    if !rrig.director_active
+                        && let Some(custom) = self.active_custom_camera.as_deref()
+                    {
+                        empty_hud.camera_label = custom.to_ascii_uppercase();
+                    }
+                    renderer.set_hud(Some(empty_hud));
                 }
                 if self.menu.status_message.is_none() {
                     self.menu.status_message = Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
                 }
-                let title = format_replay_window_title(rrig, None);
+                let title = format_replay_window_title_with_custom(
+                    rrig,
+                    None,
+                    self.active_custom_camera.as_deref(),
+                );
                 if self.last_window_title != title {
                     if let Some(w) = &self.window {
                         w.set_title(&title);
@@ -13064,9 +13113,14 @@ impl ViewerApp {
                         car_name: rig.sim.config.name.clone(),
                         fia_class,
                         surface: format!("{:?}", rig.sim.config.surface),
-                        finish_time_s: res.total_time_s,
+                        finish_time_s: if res.retired_reason.is_some() {
+                            0.0
+                        } else {
+                            res.total_time_s
+                        },
                         timestamp_unix: ts_unix,
                         profile: rig.launching_profile_name.clone(),
+                        retired: res.retired_reason.is_some(),
                     })
                 } else {
                     None
@@ -13318,6 +13372,7 @@ impl ViewerApp {
                     &bindings,
                     Some(&self.menu),
                     Some(live_cam_view),
+                    self.active_custom_camera.as_deref(),
                 );
                 let (rbrhud_snap, rbrhud_phase) =
                     build_rbrhud_telemetry_live(rig, Some(&self.menu));
@@ -13721,6 +13776,10 @@ impl ViewerApp {
                 } else {
                     ""
                 };
+                let cam_tag = self
+                    .active_custom_camera
+                    .as_deref()
+                    .map_or_else(|| rig.cam_mode.label().to_string(), str::to_ascii_uppercase);
                 let title = format!(
                     "RBR Native | {} | {} | {:3.0} km/h | G{} | {:4.0} RPM | [{}] | {}{}{} (B=Weather T=Time V=Wipers L=Lights)",
                     rig.sim.config.name,
@@ -13728,7 +13787,7 @@ impl ViewerApp {
                     st.speed_kmh,
                     st.gear_label(),
                     st.engine_rpm,
-                    rig.cam_mode.label(),
+                    cam_tag,
                     rig.weather_preset.kind.label(),
                     tod_tag,
                     wiper_tag,
@@ -30021,8 +30080,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             up: [0.0, 1.0, 0.0],
             show_exterior: false,
         };
-        let mut ini = CarIniData::default();
-        ini.bonnet2 = Some(dash_def);
+        let ini = CarIniData {
+            bonnet2: Some(dash_def),
+            ..CarIniData::default()
+        };
         let vs_dash = super::resolve_camera_view_state(
             super::DriveCameraMode::Bonnet,
             Some(&ini),
@@ -30103,6 +30164,37 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(
             rbr_formats::ini::CarCameraOverrides::custom_presets_path(&tmp_saves).is_file(),
             "D1-10: dual save must flush dirty custom_cameras.ini"
+        );
+
+        // D1-15: `W/A/D` must NOT hijack navigation/adjustment while `S` saves; `SEAT PITCH`
+        // from pure vertical look `(0, +1, 0)` must tilt cleanly without collapsing `target == pos`.
+        let row_before = app.camera_editor.as_ref().unwrap().selected_row;
+        let def_before = app.camera_editor_get_def("CamBird");
+        assert!(!app.handle_key_input_headless(KeyCode::KeyW, ElementState::Pressed, false));
+        assert!(!app.handle_key_input_headless(KeyCode::KeyA, ElementState::Pressed, false));
+        assert!(!app.handle_key_input_headless(KeyCode::KeyD, ElementState::Pressed, false));
+        assert_eq!(app.camera_editor.as_ref().unwrap().selected_row, row_before);
+        assert_eq!(app.camera_editor_get_def("CamBird"), def_before);
+
+        app.camera_editor_set_def(
+            "CamBird",
+            rbr_formats::ini::CarCameraDef {
+                fov_rad: 1.0,
+                near: 0.15,
+                pos: [0.0, 10.0, 0.0],
+                target: [0.0, 0.0, 0.0], // pure vertical look (`horiz == 0`)
+                up: [0.0, 1.0, 0.0],
+                show_exterior: true,
+            },
+        );
+        app.camera_editor.as_mut().unwrap().selected_row = 2; // SEAT PITCH
+        assert!(!app.handle_key_input_headless(KeyCode::ArrowRight, ElementState::Pressed, false));
+        let pitched = app.camera_editor_get_def("CamBird");
+        let look_vec = glam::Vec3::from(pitched.target) - glam::Vec3::from(pitched.pos);
+        let horiz_after = (look_vec.x * look_vec.x + look_vec.z * look_vec.z).sqrt();
+        assert!(
+            look_vec.length() > 5.0 && horiz_after > 0.2,
+            "D1-15: SEAT PITCH from vertical must tilt cleanly off vertical without collapsing target==pos (look={look_vec:?})"
         );
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

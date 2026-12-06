@@ -2755,13 +2755,20 @@ impl Renderer {
 
     fn refresh_steering_and_panel_models(&mut self) {
         let body_mat = self.models[1];
+        // Exact `LocoMotion.dll!0x10020ad8` (`D4-12`): scale visual steering wheel rotation from
+        // `±270°` physics lock into `±LM_Driver.ini Max Steeringwheel degrees` so the wheel mesh
+        // stays locked in step with the driver's hands across the entire steering sweep.
+        let visual_steer_rad = crate::driver_ik::visual_steer_wheel_angle_rad(
+            self.steer_wheel_angle_rad,
+            &self.lm_driver_config,
+        );
         // Exterior `e_*` (`11, 20, 21`) and interior `i_*` (`22, 23, 24`) steering/wiper models
         // occupy dedicated slots so Cockpit mode never overwrites CSM shadow-casting `e_*` slots.
         if let Some(node_m) = self.car_steering_node_matrix {
             // In LH `.sgc` space (+X left, +Y up, -Z forward), rotating around +Z by `-angle`
             // moves the top of the steering wheel (+Y) toward +X (left).
             self.models[STEERING_WHEEL_SLOT as usize] =
-                body_mat * node_m * glam::Mat4::from_rotation_z(-self.steer_wheel_angle_rad);
+                body_mat * node_m * glam::Mat4::from_rotation_z(-visual_steer_rad);
         } else {
             self.models[STEERING_WHEEL_SLOT as usize] = body_mat;
         }
@@ -2770,7 +2777,7 @@ impl Renderer {
             .or(self.car_steering_node_matrix)
         {
             self.models[INTERIOR_STEERING_WHEEL_SLOT as usize] =
-                body_mat * node_m * glam::Mat4::from_rotation_z(-self.steer_wheel_angle_rad);
+                body_mat * node_m * glam::Mat4::from_rotation_z(-visual_steer_rad);
         } else {
             self.models[INTERIOR_STEERING_WHEEL_SLOT as usize] = body_mat;
         }
@@ -3238,6 +3245,7 @@ impl Renderer {
                         ch.animation.as_ref(),
                         lm,
                         drv,
+                        ch.driver_anchors.as_ref(),
                         ch.unit_scale,
                     )
                 }

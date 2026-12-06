@@ -18,6 +18,23 @@ use rbr_formats::sga::SgaAnimation;
 use rbr_formats::sgs::{SgsCharacter, SgsPosedMesh};
 
 use crate::renderer::DriverAnimInput;
+use crate::scene::DriverRigAnchors;
+
+/// Physical full-lock steering wheel half-range (`±270°` = `540°` lock-to-lock, `vehicle.rs:2773`).
+pub const PHYSICS_STEER_WHEEL_LOCK_RAD: f32 = 270.0 * std::f32::consts::PI / 180.0;
+
+/// Maps physical steering wheel angle (`±270°`) to exact `LocoMotion.dll!0x10020ad8` visual wheel
+/// rotation (`steer_norm * Max Steeringwheel degrees`).
+#[must_use]
+pub fn visual_steer_wheel_angle_rad(phys_steer_rad: f32, lm: &LmDriverConfig) -> f32 {
+    let norm = if phys_steer_rad.is_finite() {
+        (phys_steer_rad / PHYSICS_STEER_WHEEL_LOCK_RAD).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let max_rad = lm.max_steeringwheel_deg.clamp(20.0, 270.0).to_radians();
+    norm * max_rad
+}
 
 /// Exact retail co-driver animation loop wrap period in seconds (`LocoMotion.dll!0x1001e360`).
 pub const CODRIVER_LOOP_PERIOD_S: f32 = 14.133;
@@ -327,27 +344,52 @@ pub fn apply_incar_shake_to_locals(
 }
 
 /// Evaluates the full interior driver pose with:
-/// 1. Base steering-wheel pose (keeping left arm continuously locked to the wheel),
-/// 2. Right-arm cubic Bezier transition to gear lever or handbrake using `Misc/LM_Driver.ini`
-///    `[Animation Tangents]` & `[Animation Lengths]` (`LocoMotion.dll!0x1001ea00`, `0x10022b90`),
+/// 1. Base steering-wheel pose normalized across the full `±270°` steering lock (`LocoMotion.dll!0x10020ad8`)
+///    plus rigid rim-anchored steering-hand tracking when car wheel anchors are provided (`D4-12`),
+/// 2. Shifting/handbrake arm cubic Bezier transition using `Misc/LM_Driver.ini` `[Animation Tangents]`
+///    & `[Animation Lengths]` (`LocoMotion.dll!0x1001ea00`, `0x10022b90`), targeting car-authored
+///    `D_hand R_gear` / `D_hand R_handbrake` dummies (and using the LEFT arm on RHD cars like
+///    `MAZDA_323_BFMR` while locking the RIGHT hand to the wheel — `D4-12`),
 /// 3. `CSigIncarShake` spine/head inertial sway (`LocoMotion.dll!0x10023000` -> `0x10022f20`),
 /// 4. Analytical 2-bone arm IK (`LocoMotion.dll!0x10022ce0` -> `0x10022380`) anchoring BOTH hands.
 ///
-/// Provenance: locomotion_dll:0x10022e30, locomotion_dll:0x10022380, locomotion_dll:0x10023000
+/// Provenance: locomotion_dll:0x10022e30, locomotion_dll:0x10022380, locomotion_dll:0x10023000, locomotion_dll:0x10020ad8
 #[must_use]
 pub fn evaluate_driver_pose_with_ik(
     ch: &SgsCharacter,
     anim: Option<&SgaAnimation>,
     lm: &LmDriverConfig,
     drv: DriverAnimInput,
+    anchors: Option<&DriverRigAnchors>,
     scale: f32,
 ) -> Vec<SgsPosedMesh> {
-    let max_rad = lm.max_steeringwheel_deg.max(20.0).to_radians();
-    let norm_steer = (drv.steer_wheel_angle_rad / max_rad).clamp(-1.0, 1.0);
+    let worlds = evaluate_driver_bone_worlds_with_ik(ch, anim, lm, drv, anchors, scale);
+    ch.skin_pose_from_bone_worlds(&worlds, scale)
+}
+
+fn evaluate_driver_bone_worlds_with_ik(
+    ch: &SgsCharacter,
+    anim: Option<&SgaAnimation>,
+    lm: &LmDriverConfig,
+    drv: DriverAnimInput,
+    anchors: Option<&DriverRigAnchors>,
+    scale: f32,
+) -> BTreeMap<u32, [[f32; 4]; 4]> {
+    let safe_scale = if scale.is_finite() && scale > 1e-6 {
+        scale
+    } else {
+        0.001
+    };
+    let norm_steer = if drv.steer_wheel_angle_rad.is_finite() {
+        (drv.steer_wheel_angle_rad / PHYSICS_STEER_WHEEL_LOCK_RAD).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let visual_steer_rad = visual_steer_wheel_angle_rad(drv.steer_wheel_angle_rad, lm);
     let center_t = lm.frame_normal / 30.0;
     let steer_t = (center_t - norm_steer * center_t).clamp(0.0, center_t * 2.0);
 
-    // 1. Evaluate base steering pose (left hand + right hand neutral anchors on the steering wheel).
+    // 1. Evaluate base steering pose across full `±270°` steering sweep (`LocoMotion.dll!0x10020ad8`).
     let mut locals = ch.evaluate_bone_local_matrices_by_id(anim, steer_t, false);
     let base_worlds = ch.resolve_world_matrices_from_locals(&locals);
 
@@ -355,13 +397,85 @@ pub fn evaluate_driver_pose_with_ik(
         let id = find_bone_id(ch, name)?;
         worlds.get(&id).map(Mat4::from_cols_array_2d)
     };
-    let hand_l_base = get_world(&base_worlds, "b_hand l");
+    let mut hand_l_base = get_world(&base_worlds, "b_hand l");
     let elbow_l_base = get_world(&base_worlds, "b_lower arm l").map(|m| m.w_axis.truncate());
-    let hand_r_base = get_world(&base_worlds, "b_hand r");
+    let mut hand_r_base = get_world(&base_worlds, "b_hand r");
     let elbow_r_base = get_world(&base_worlds, "b_lower arm r").map(|m| m.w_axis.truncate());
 
-    // 2. Determine right-arm Bezier target when pulling handbrake or shifting gears (`0x10022b90`).
-    let mut right_target: Option<(Vec3, Option<Quat>, Vec3)> = None;
+    // When car steering-wheel hub & axis are available (`D4-12`), rigidly rotate the neutral
+    // frame-5 steering hands by exact `-visual_steer_rad` (`LocoMotion.dll!0x10020d03`) so both
+    // hands stay glued to the rotating wheel rim at every steering angle!
+    let mut rim_anchored = false;
+    if let Some(anc) = anchors
+        && let (Some(wc_m), Some(wa)) = (anc.wheel_center_local_m, anc.wheel_axis_local)
+        && wc_m.is_finite()
+        && wa.length_squared() > 0.5
+    {
+        let neutral_worlds = ch.evaluate_bone_world_matrices_by_id(anim, center_t, false);
+        let wc = wc_m / safe_scale;
+        let rim_rot = Quat::from_axis_angle(wa.normalize(), -visual_steer_rad);
+        let rotate_hand = |m: Mat4| -> Mat4 {
+            let (s, r, p) = m.to_scale_rotation_translation();
+            let p_rot = wc + rim_rot * (p - wc);
+            Mat4::from_scale_rotation_translation(s, (rim_rot * r).normalize(), p_rot)
+        };
+        if let Some(hl_n) = get_world(&neutral_worlds, "b_hand l") {
+            hand_l_base = Some(rotate_hand(hl_n));
+            rim_anchored = true;
+        }
+        if let Some(hr_n) = get_world(&neutral_worlds, "b_hand r") {
+            hand_r_base = Some(rotate_hand(hr_n));
+            rim_anchored = true;
+        }
+    }
+
+    let is_rhd = anchors.is_some_and(|a| a.is_rhd);
+    let (wheel_bones, reach_bones, wheel_hand_base, wheel_elbow_base, reach_hand_base, reach_elbow_base) =
+        if is_rhd {
+            (
+                ["b_upper arm r", "b_lower arm r", "b_hand r"],
+                ["b_upper arm l", "b_lower arm l", "b_hand l"],
+                hand_r_base,
+                elbow_r_base,
+                hand_l_base,
+                elbow_l_base,
+            )
+        } else {
+            (
+                ["b_upper arm l", "b_lower arm l", "b_hand l"],
+                ["b_upper arm r", "b_lower arm r", "b_hand r"],
+                hand_l_base,
+                elbow_l_base,
+                hand_r_base,
+                elbow_r_base,
+            )
+        };
+
+    let reach_shoulder = get_world(&base_worlds, reach_bones[0]).map(|m| m.w_axis.truncate());
+    let mirror_x_if_rhd = |v: Vec3| -> Vec3 {
+        if is_rhd {
+            Vec3::new(-v.x, v.y, v.z)
+        } else {
+            v
+        }
+    };
+    let resolve_car_anchor = |opt_m: Option<Vec3>| -> Option<Vec3> {
+        let p_sgs = opt_m? / safe_scale;
+        if !p_sgs.is_finite() {
+            return None;
+        }
+        if let Some(sh) = reach_shoulder {
+            let d = sh.distance(p_sgs);
+            if !(150.0..=850.0).contains(&d) {
+                return None;
+            }
+        }
+        Some(p_sgs)
+    };
+
+    // 2. Determine shifting/handbrake arm Bezier target (`0x10022b90`), honoring car-authored
+    //    `D_hand R_gear` / `D_hand R_handbrake` anchors & RHD left-arm layout (`D4-12`).
+    let mut reach_target: Option<(Vec3, Option<Quat>, Vec3)> = None;
     if drv.handbrake_01 > 0.05 {
         let a = ((drv.handbrake_01 - 0.05) / 0.95).clamp(0.0, 1.0);
         let reach_len = lm.len_steer_to_handbrake.max(0.05);
@@ -379,38 +493,48 @@ pub fn evaluate_driver_pose_with_ik(
             false,
         );
         if let (Some(h_steer), Some(e_steer), Some(h_hb), Some(e_hb), Some(h_pull), Some(e_pull)) = (
-            hand_r_base,
-            elbow_r_base,
+            reach_hand_base,
+            reach_elbow_base,
             get_world(&hb_start_w, "b_hand r"),
             get_world(&hb_start_w, "b_lower arm r").map(|m| m.w_axis.truncate()),
             get_world(&hb_pulled_w, "b_hand r"),
             get_world(&hb_pulled_w, "b_lower arm r").map(|m| m.w_axis.truncate()),
         ) {
             let (_, rot_steer, pos_steer) = h_steer.to_scale_rotation_translation();
-            let (_, rot_hb, pos_hb) = h_hb.to_scale_rotation_translation();
-            let (_, rot_pull, pos_pull) = h_pull.to_scale_rotation_translation();
-            let t_hand_from = Vec3::from(lm.tangent_hand_from_steer);
-            let t_elbow_from = Vec3::from(lm.tangent_elbow_from_steer);
-            let t_hb_to_steer = Vec3::from(lm.tangent_hand_handbrake_to_steer);
-            let t_elbow_hb_to_steer = Vec3::from(lm.tangent_elbow_handbrake_to_steer);
-            let t_hb_to_pull = Vec3::from(lm.tangent_hand_handbrake_to_pulled);
+            let (_, rot_hb, sga_pos_hb) = h_hb.to_scale_rotation_translation();
+            let (_, rot_pull, sga_pos_pull) = h_pull.to_scale_rotation_translation();
+            let base_hb = mirror_x_if_rhd(sga_pos_hb);
+            let pull_delta = mirror_x_if_rhd(sga_pos_pull - sga_pos_hb);
+            let pos_hb = resolve_car_anchor(anchors.and_then(|anc| anc.handbrake_pos_local_m))
+                .unwrap_or(base_hb);
+            let pos_pull = pos_hb + pull_delta;
+            let anchor_shift = pos_hb - base_hb;
+            let e_hb_adj = mirror_x_if_rhd(e_hb) + anchor_shift * 0.5;
+            let e_pull_adj = mirror_x_if_rhd(e_pull) + anchor_shift * 0.5;
+
+            let t_hand_from = mirror_x_if_rhd(Vec3::from(lm.tangent_hand_from_steer));
+            let t_elbow_from = mirror_x_if_rhd(Vec3::from(lm.tangent_elbow_from_steer));
+            let t_hb_to_steer = mirror_x_if_rhd(Vec3::from(lm.tangent_hand_handbrake_to_steer));
+            let t_elbow_hb_to_steer =
+                mirror_x_if_rhd(Vec3::from(lm.tangent_elbow_handbrake_to_steer));
+            let t_hb_to_pull = mirror_x_if_rhd(Vec3::from(lm.tangent_hand_handbrake_to_pulled));
 
             let (pos, rot, elbow_hint) = if a <= split {
                 let u = (a / split.max(1e-4)).clamp(0.0, 1.0);
                 (
                     eval_cubic_bezier_pos(pos_steer, t_hand_from, pos_hb, -t_hb_to_steer, u),
-                    rot_steer.slerp(rot_hb, u),
-                    eval_cubic_bezier_pos(e_steer, t_elbow_from, e_hb, -t_elbow_hb_to_steer, u),
+                    (!is_rhd).then(|| rot_steer.slerp(rot_hb, u)),
+                    eval_cubic_bezier_pos(e_steer, t_elbow_from, e_hb_adj, -t_elbow_hb_to_steer, u),
                 )
             } else {
                 let u = ((a - split) / (1.0 - split).max(1e-4)).clamp(0.0, 1.0);
                 (
                     eval_cubic_bezier_pos(pos_hb, t_hb_to_pull, pos_pull, t_hb_to_pull * 0.5, u),
-                    rot_hb.slerp(rot_pull, u),
-                    e_hb.lerp(e_pull, u),
+                    (!is_rhd).then(|| rot_hb.slerp(rot_pull, u)),
+                    e_hb_adj.lerp(e_pull_adj, u),
                 )
             };
-            right_target = Some((pos, Some(rot), elbow_hint));
+            reach_target = Some((pos, rot, elbow_hint));
         }
     } else if drv.gear_shift_timer_s > 0.0 {
         let reach_len = lm.len_steer_to_gear.max(0.05);
@@ -422,21 +546,31 @@ pub fn evaluate_driver_pose_with_ik(
         let pushed_w =
             ch.evaluate_bone_world_matrices_by_id(anim, lm.frame_gear_pushed / 30.0, false);
         if let (Some(h_steer), Some(e_steer), Some(h_gear), Some(e_gear), Some(h_push), Some(e_push)) = (
-            hand_r_base,
-            elbow_r_base,
+            reach_hand_base,
+            reach_elbow_base,
             get_world(&gear_w, "b_hand r"),
             get_world(&gear_w, "b_lower arm r").map(|m| m.w_axis.truncate()),
             get_world(&pushed_w, "b_hand r"),
             get_world(&pushed_w, "b_lower arm r").map(|m| m.w_axis.truncate()),
         ) {
             let (_, rot_steer, pos_steer) = h_steer.to_scale_rotation_translation();
-            let (_, rot_gear, pos_gear) = h_gear.to_scale_rotation_translation();
-            let (_, rot_push, pos_push) = h_push.to_scale_rotation_translation();
-            let t_hand_from = Vec3::from(lm.tangent_hand_from_steer);
-            let t_elbow_from = Vec3::from(lm.tangent_elbow_from_steer);
-            let t_gear_to_steer = Vec3::from(lm.tangent_hand_gear_to_steer);
-            let t_elbow_gear_to_steer = Vec3::from(lm.tangent_elbow_gear_to_steer);
-            let t_gear_to_push = Vec3::from(lm.tangent_hand_gear_to_pushed);
+            let (_, rot_gear, sga_pos_gear) = h_gear.to_scale_rotation_translation();
+            let (_, rot_push, sga_pos_push) = h_push.to_scale_rotation_translation();
+            let base_gear = mirror_x_if_rhd(sga_pos_gear);
+            let push_delta = mirror_x_if_rhd(sga_pos_push - sga_pos_gear);
+            let pos_gear = resolve_car_anchor(anchors.and_then(|anc| anc.gear_pos_local_m))
+                .unwrap_or(base_gear);
+            let pos_push = pos_gear + push_delta;
+            let anchor_shift = pos_gear - base_gear;
+            let e_gear_adj = mirror_x_if_rhd(e_gear) + anchor_shift * 0.5;
+            let e_push_adj = mirror_x_if_rhd(e_push) + anchor_shift * 0.5;
+
+            let t_hand_from = mirror_x_if_rhd(Vec3::from(lm.tangent_hand_from_steer));
+            let t_elbow_from = mirror_x_if_rhd(Vec3::from(lm.tangent_elbow_from_steer));
+            let t_gear_to_steer = mirror_x_if_rhd(Vec3::from(lm.tangent_hand_gear_to_steer));
+            let t_elbow_gear_to_steer =
+                mirror_x_if_rhd(Vec3::from(lm.tangent_elbow_gear_to_steer));
+            let t_gear_to_push = mirror_x_if_rhd(Vec3::from(lm.tangent_hand_gear_to_pushed));
 
             // Exact `LocoMotion.dll!0x10022b90..0x10022c3a` (`D4-7`): pass `t_gear_to_steer`
             // unnegated on outbound (`c1 = p0 + (0,0,+100)`, `c2 = p1 - (0,0,-100) = p1 + (0,0,+100)`
@@ -446,11 +580,11 @@ pub fn evaluate_driver_pose_with_ik(
                 let u = (elapsed / reach_len).clamp(0.0, 1.0);
                 (
                     eval_cubic_bezier_pos(pos_steer, t_hand_from, pos_gear, t_gear_to_steer, u),
-                    rot_steer.slerp(rot_gear, u),
+                    (!is_rhd).then(|| rot_steer.slerp(rot_gear, u)),
                     eval_cubic_bezier_pos(
                         e_steer,
                         t_elbow_from,
-                        e_gear,
+                        e_gear_adj,
                         t_elbow_gear_to_steer,
                         u,
                     ),
@@ -459,9 +593,15 @@ pub fn evaluate_driver_pose_with_ik(
                 let u = ((elapsed - reach_len) / push_len).clamp(0.0, 1.0);
                 let tri = if u <= 0.5 { u * 2.0 } else { (1.0 - u) * 2.0 };
                 (
-                    eval_cubic_bezier_pos(pos_gear, t_gear_to_push, pos_push, t_gear_to_push * 0.5, tri),
-                    rot_gear.slerp(rot_push, tri),
-                    e_gear.lerp(e_push, tri),
+                    eval_cubic_bezier_pos(
+                        pos_gear,
+                        t_gear_to_push,
+                        pos_push,
+                        t_gear_to_push * 0.5,
+                        tri,
+                    ),
+                    (!is_rhd).then(|| rot_gear.slerp(rot_push, tri)),
+                    e_gear_adj.lerp(e_push_adj, tri),
                 )
             } else {
                 let u = ((elapsed - reach_len - push_len) / reach_len).clamp(0.0, 1.0);
@@ -474,17 +614,17 @@ pub fn evaluate_driver_pose_with_ik(
                         t_gear_to_steer,
                         rev_u,
                     ),
-                    rot_gear.slerp(rot_steer, u),
+                    (!is_rhd).then(|| rot_gear.slerp(rot_steer, u)),
                     eval_cubic_bezier_pos(
                         e_steer,
                         t_elbow_from,
-                        e_gear,
+                        e_gear_adj,
                         t_elbow_gear_to_steer,
                         rev_u,
                     ),
                 )
             };
-            right_target = Some((pos, Some(rot), elbow_hint));
+            reach_target = Some((pos, rot, elbow_hint));
         }
     }
 
@@ -500,46 +640,25 @@ pub fn evaluate_driver_pose_with_ik(
         base_worlds
     };
 
-    // 4. Re-anchor left hand onto steering wheel via 2-bone arm IK (required after spine sway).
-    if has_shake
-        && let (Some(hl), Some(el)) = (hand_l_base, elbow_l_base)
+    // 4. Re-anchor the wheel-holding hand (left on LHD, right on RHD) onto the steering rim.
+    if (has_shake || rim_anchored)
+        && let (Some(hw), Some(ew)) = (wheel_hand_base, wheel_elbow_base)
     {
-        let (_, rot_l, pos_l) = hl.to_scale_rotation_translation();
-        apply_arm_ik_to_worlds(
-            ch,
-            &mut worlds,
-            ["b_upper arm l", "b_lower arm l", "b_hand l"],
-            pos_l,
-            Some(rot_l),
-            el,
-        );
+        let (_, rot_w, pos_w) = hw.to_scale_rotation_translation();
+        apply_arm_ik_to_worlds(ch, &mut worlds, wheel_bones, pos_w, Some(rot_w), ew);
     }
 
-    // 5. Solve right arm 2-bone IK onto Bezier gear/handbrake target OR re-anchor onto steering wheel.
-    if let Some((pos_r, rot_r, elbow_r)) = right_target {
-        apply_arm_ik_to_worlds(
-            ch,
-            &mut worlds,
-            ["b_upper arm r", "b_lower arm r", "b_hand r"],
-            pos_r,
-            rot_r,
-            elbow_r,
-        );
-    } else if has_shake
-        && let (Some(hr), Some(er)) = (hand_r_base, elbow_r_base)
+    // 5. Solve shifting/handbrake arm onto Bezier target OR lock onto steering rim.
+    if let Some((pos_r, rot_r, elbow_r)) = reach_target {
+        apply_arm_ik_to_worlds(ch, &mut worlds, reach_bones, pos_r, rot_r, elbow_r);
+    } else if (has_shake || rim_anchored)
+        && let (Some(hr), Some(er)) = (reach_hand_base, reach_elbow_base)
     {
         let (_, rot_r, pos_r) = hr.to_scale_rotation_translation();
-        apply_arm_ik_to_worlds(
-            ch,
-            &mut worlds,
-            ["b_upper arm r", "b_lower arm r", "b_hand r"],
-            pos_r,
-            Some(rot_r),
-            er,
-        );
+        apply_arm_ik_to_worlds(ch, &mut worlds, reach_bones, pos_r, Some(rot_r), er);
     }
 
-    ch.skin_pose_from_bone_worlds(&worlds, scale)
+    worlds
 }
 
 /// Evaluates the interior co-driver pose with retail `14.133 s` loop wrap (`LocoMotion.dll!0x1001e360`)
@@ -640,8 +759,10 @@ mod tests {
             gear_shift_timer_s: 0.35,
             ..steer_only
         };
-        let posed_steer = evaluate_driver_pose_with_ik(&ch, Some(&anim), &lm, steer_only, 0.001);
-        let posed_shift = evaluate_driver_pose_with_ik(&ch, Some(&anim), &lm, shifting, 0.001);
+        let posed_steer =
+            evaluate_driver_pose_with_ik(&ch, Some(&anim), &lm, steer_only, None, 0.001);
+        let posed_shift =
+            evaluate_driver_pose_with_ik(&ch, Some(&anim), &lm, shifting, None, 0.001);
         assert_eq!(posed_steer.len(), posed_shift.len());
 
         // Right arm must move measurably during Bezier gearshift reach.
@@ -659,7 +780,8 @@ mod tests {
             shake_accel_local: [1.5, 0.4, -1.2],
             ..steer_only
         };
-        let posed_shake = evaluate_driver_pose_with_ik(&ch, Some(&anim), &lm, shaking, 0.001);
+        let posed_shake =
+            evaluate_driver_pose_with_ik(&ch, Some(&anim), &lm, shaking, None, 0.001);
         let mut shake_disp = 0.0f32;
         for (a, b) in posed_steer[0].positions.iter().zip(&posed_shake[0].positions) {
             let va = Vec3::from(*a);
@@ -746,6 +868,115 @@ mod tests {
                 "D4-2: B_hand rotation R must translate & rotate with forearm IK (disp={:.1} mm, rot={:.1} deg)",
                 new_twist_pos.distance(orig_twist_pos),
                 rot_angle.to_degrees()
+            );
+        }
+
+        // D4-12: Steering normalization across full `±270°` lock (no saturation at `±60°`),
+        // rim-locked steering hands, and RHD left-arm gearshift toward car-authored gear dummy!
+        let rhd_gear_m = Vec3::new(0.28, 0.48, -0.22); // +X = driver's LEFT on RHD `MAZDA_323_BFMR`
+        let wheel_hub_m = Vec3::new(0.0, 0.765, -0.244);
+        let rhd_anchors = DriverRigAnchors {
+            is_rhd: true,
+            gear_pos_local_m: Some(rhd_gear_m),
+            handbrake_pos_local_m: Some(Vec3::new(0.26, 0.40, -0.10)),
+            wheel_center_local_m: Some(wheel_hub_m),
+            wheel_axis_local: Some(Vec3::Z),
+        };
+        let steer_60 = DriverAnimInput {
+            steer_wheel_angle_rad: 60.0_f32.to_radians(),
+            gear_shift_timer_s: 0.0,
+            handbrake_01: 0.0,
+            shake_accel_local: [0.0; 3],
+        };
+        let steer_270 = DriverAnimInput {
+            steer_wheel_angle_rad: 270.0_f32.to_radians(),
+            ..steer_60
+        };
+        let w60 = evaluate_driver_bone_worlds_with_ik(
+            &ch,
+            Some(&anim),
+            &lm,
+            steer_60,
+            Some(&rhd_anchors),
+            0.001,
+        );
+        let w270 = evaluate_driver_bone_worlds_with_ik(
+            &ch,
+            Some(&anim),
+            &lm,
+            steer_270,
+            Some(&rhd_anchors),
+            0.001,
+        );
+        let hl_id = find_bone_id(&ch, "b_hand l").unwrap();
+        let hr_id = find_bone_id(&ch, "b_hand r").unwrap();
+        let hl_60 = Mat4::from_cols_array_2d(&w60[&hl_id]).w_axis.truncate();
+        let hl_270 = Mat4::from_cols_array_2d(&w270[&hl_id]).w_axis.truncate();
+        assert!(
+            hl_60.distance(hl_270) > 25.0,
+            "D4-12: hands must keep rotating smoothly past 60 deg up to 270 deg lock (disp={:.1} mm)",
+            hl_60.distance(hl_270)
+        );
+        // RHD gearshift: LEFT arm reaches toward car-authored `+X` gear anchor while RIGHT hand stays locked!
+        let rhd_shift = DriverAnimInput {
+            steer_wheel_angle_rad: 0.0,
+            gear_shift_timer_s: lm.len_steer_to_gear + lm.len_gear_to_pushed * 0.5,
+            handbrake_01: 0.0,
+            shake_accel_local: [0.0; 3],
+        };
+        let rhd_idle = DriverAnimInput {
+            gear_shift_timer_s: 0.0,
+            ..rhd_shift
+        };
+        let w_idle = evaluate_driver_bone_worlds_with_ik(
+            &ch,
+            Some(&anim),
+            &lm,
+            rhd_idle,
+            Some(&rhd_anchors),
+            0.001,
+        );
+        let w_shift = evaluate_driver_bone_worlds_with_ik(
+            &ch,
+            Some(&anim),
+            &lm,
+            rhd_shift,
+            Some(&rhd_anchors),
+            0.001,
+        );
+        let hl_idle = Mat4::from_cols_array_2d(&w_idle[&hl_id]).w_axis.truncate();
+        let hr_idle = Mat4::from_cols_array_2d(&w_idle[&hr_id]).w_axis.truncate();
+        let hl_shift = Mat4::from_cols_array_2d(&w_shift[&hl_id]).w_axis.truncate();
+        let hr_shift = Mat4::from_cols_array_2d(&w_shift[&hr_id]).w_axis.truncate();
+        assert!(
+            hr_idle.distance(hr_shift) < 1.0,
+            "D4-12 RHD: RIGHT hand must remain locked on steering wheel during shift (drift={:.2} mm)",
+            hr_idle.distance(hr_shift)
+        );
+        assert!(
+            hl_shift.distance(rhd_gear_m * 1000.0) < 60.0 && hl_shift.x > hl_idle.x,
+            "D4-12 RHD: LEFT hand must reach car-authored +X gear anchor (hl_shift={hl_shift:?}, target={:?})",
+            rhd_gear_m * 1000.0
+        );
+
+        // Verify real shipped RHD car `MAZDA_323_BFMR` loads with `is_rhd == true` and valid gear anchor.
+        let mazda = "Cars/MAZDA_323_BFMR/MAZDA_323_BFMR.sgc";
+        if root.join(mazda).is_file() {
+            let mut scene = crate::scene::SceneData::new();
+            let mut opts = crate::car_loader::CarLoadOptions::new(mazda);
+            opts.dynamic_car = true;
+            crate::car_loader::load_car_into_scene(&root, &opts, &mut scene).expect("load MAZDA_323_BFMR");
+            let drv_inst = scene
+                .animated_characters
+                .iter()
+                .find(|c| c.behavior == crate::scene::CharacterBehaviorKind::InteriorDriver)
+                .expect("MAZDA_323_BFMR interior driver");
+            let anc = drv_inst.driver_anchors.expect("driver_anchors populated");
+            assert!(anc.is_rhd, "MAZDA_323_BFMR must be detected as RHD");
+            let gear_m = anc.gear_pos_local_m.expect("MAZDA_323_BFMR D_hand R_gear anchor");
+            assert!(
+                gear_m.x > 0.10,
+                "MAZDA_323_BFMR gearstick must sit on driver's LEFT (+X), got {gear_m:?}"
             );
         }
     }

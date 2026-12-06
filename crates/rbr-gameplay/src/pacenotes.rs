@@ -1047,7 +1047,7 @@ impl PaceNoteScheduler {
 mod tests {
     use std::path::Path;
 
-    use rbr_formats::dls::{DlsCalloutNote, DlsControlNote};
+    use rbr_formats::dls::DlsCalloutNote;
     use rbr_formats::pacenote::{PaceNoteCatalog, flags as pn_flags};
 
     use super::{PaceNoteLink, PaceNoteScheduler};
