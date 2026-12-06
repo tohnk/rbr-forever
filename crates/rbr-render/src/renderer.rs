@@ -2945,6 +2945,12 @@ impl Renderer {
         self.hud_renderer.countdown_available()
     }
 
+    /// Returns the active NGP `[NGP] gearChangeIndicatorDeltaRPM` loaded from `RichardBurnsRally.ini`.
+    #[must_use]
+    pub const fn ngp_shift_delta_rpm(&self) -> f32 {
+        self.hud_renderer.ngp_shift_delta_rpm()
+    }
+
     /// Enables or disables the offscreen rearview mirror RTT pass and top-center virtual interior
     /// mirror overlay.
     pub fn set_rearview_mirror(&mut self, enabled: bool, show_virtual_overlay: bool) {

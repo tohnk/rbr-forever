@@ -37,7 +37,7 @@ use rbr_gameplay::{
 };
 use rbr_physics::{
     CarPhysicsConfig, FfbSettings, StageCollision, StageSurface, StageSurfaceOutcome,
-    SurfaceDatabase, VehicleDamageState, resolve_physics_for_car,
+    StageWearState, SurfaceDatabase, VehicleDamageState, resolve_physics_for_car,
 };
 use rbr_render::{
     CarTurntableOverlay, HUD_SCALE_MAX, HUD_SCALE_MIN, HudBannerDisplay, HudBannerKind,
@@ -266,6 +266,7 @@ pub enum MenuCommand {
         ghost_recording: Option<Box<ReplayRecording>>,
         setup_override: Option<LaunchSetupOverride>,
         initial_damage: Option<Box<VehicleDamageState>>,
+        initial_wear: Option<StageWearState>,
     },
     LaunchReplay {
         replay_path: PathBuf,
@@ -2286,11 +2287,33 @@ impl LauncherMenu {
 
     /// Full retirement submission with active `car_sgc`, post-crash `damage_after_stage`,
     /// one-shot `attempt_token`, and `practice_tainted` guard (`RBR!0x0048086a..0x004808a8`).
+    #[cfg(test)]
     pub fn record_retirement_for_context_full(
         &mut self,
         reason: StageRetireReason,
         car_sgc: Option<&str>,
         damage_after_stage: VehicleDamageState,
+        attempt_token: Option<u64>,
+        practice_tainted: bool,
+    ) -> String {
+        self.record_retirement_for_context_with_wear(
+            reason,
+            car_sgc,
+            damage_after_stage,
+            None,
+            attempt_token,
+            practice_tainted,
+        )
+    }
+
+    /// Full retirement submission capturing live 4×8 tyre & 4-wheel brake wear alongside
+    /// mechanical damage (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+    pub fn record_retirement_for_context_with_wear(
+        &mut self,
+        reason: StageRetireReason,
+        car_sgc: Option<&str>,
+        damage_after_stage: VehicleDamageState,
+        wear_after_stage: Option<StageWearState>,
         attempt_token: Option<u64>,
         practice_tainted: bool,
     ) -> String {
@@ -2316,10 +2339,18 @@ impl LauncherMenu {
                         .and_then(|c| self.load_repair_tree_for_car(c))
                         .or_else(|| self.load_repair_tree_for_selected_car());
                     if let Some(camp) = self.active_campaign.as_mut() {
-                        let msg = camp.record_player_retirement(
-                            damage_after_stage,
-                            repair_tree.as_ref(),
-                        );
+                        let msg = if let Some(wear) = wear_after_stage {
+                            camp.record_player_retirement_with_wear(
+                                damage_after_stage,
+                                wear,
+                                repair_tree.as_ref(),
+                            )
+                        } else {
+                            camp.record_player_retirement(
+                                damage_after_stage,
+                                repair_tree.as_ref(),
+                            )
+                        };
                         let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
                         self.active_tab = MenuTab::Rally;
                         format!("{label} — {msg}")
@@ -2361,6 +2392,7 @@ impl LauncherMenu {
     /// used during the run), short-circuits immediately with zero writes to PBs, ghosts, profiles,
     /// Championship standings/Service Park, Hotseat turns, or Rally School medals, while keeping
     /// any active `active_run_attempt_token` unconsumed for a subsequent clean `[R]` attempt.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn submit_finish_for_context(
         &mut self,
@@ -2374,6 +2406,44 @@ impl LauncherMenu {
         launching_profile_name: Option<&str>,
         replay_path: Option<String>,
         damage_after_stage: VehicleDamageState,
+        school_trigger_result: Option<Result<SchoolMedal, String>>,
+        attempt_token: Option<u64>,
+        practice_tainted: bool,
+    ) -> (bool, Option<String>) {
+        self.submit_finish_for_context_with_wear(
+            stage_spec,
+            raw_time_s,
+            penalties_s,
+            split1_s,
+            split2_s,
+            car_name,
+            car_sgc,
+            launching_profile_name,
+            replay_path,
+            damage_after_stage,
+            None,
+            school_trigger_result,
+            attempt_token,
+            practice_tainted,
+        )
+    }
+
+    /// Submits a completed stage time with live mechanical damage and 4×8 tyre / 4-wheel brake
+    /// wear capture (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_finish_for_context_with_wear(
+        &mut self,
+        stage_spec: &str,
+        raw_time_s: f32,
+        penalties_s: f32,
+        split1_s: Option<f32>,
+        split2_s: Option<f32>,
+        car_name: &str,
+        car_sgc: Option<&str>,
+        launching_profile_name: Option<&str>,
+        replay_path: Option<String>,
+        damage_after_stage: VehicleDamageState,
+        wear_after_stage: Option<StageWearState>,
         school_trigger_result: Option<Result<SchoolMedal, String>>,
         attempt_token: Option<u64>,
         practice_tainted: bool,
@@ -2404,12 +2474,22 @@ impl LauncherMenu {
                         .and_then(|c| self.load_repair_tree_for_car(c))
                         .or_else(|| self.load_repair_tree_for_selected_car());
                     if let Some(camp) = self.active_campaign.as_mut() {
-                        camp.record_player_stage_finish(
-                            raw_time_s,
-                            penalties_s,
-                            damage_after_stage,
-                            repair_tree.as_ref(),
-                        );
+                        if let Some(wear) = wear_after_stage {
+                            camp.record_player_stage_finish_with_wear(
+                                raw_time_s,
+                                penalties_s,
+                                damage_after_stage,
+                                wear,
+                                repair_tree.as_ref(),
+                            );
+                        } else {
+                            camp.record_player_stage_finish(
+                                raw_time_s,
+                                penalties_s,
+                                damage_after_stage,
+                                repair_tree.as_ref(),
+                            );
+                        }
                         let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
                         if camp.active_service_park.is_some() {
                             banner_note = Some(
@@ -2796,6 +2876,7 @@ impl LauncherMenu {
                         ghost_recording: None,
                         setup_override,
                         initial_damage: None,
+                        initial_wear: None,
                     }
                 } else {
                     self.status_message = Some("SELECT BOTH A STAGE AND A CAR".to_string());
@@ -2844,6 +2925,7 @@ impl LauncherMenu {
                             ghost_recording: None,
                             setup_override,
                             initial_damage: None,
+                            initial_wear: None,
                         };
                     }
                     self.status_message = Some("NO CARS AVAILABLE".to_string());
@@ -3037,6 +3119,7 @@ impl LauncherMenu {
                     && let Some(st) = camp.current_stage().cloned()
                 {
                     let damage = camp.persistent_damage;
+                    let wear = camp.persistent_wear();
                     let car_sgc = car.sgc_rel_path;
                     let setup_override = self.garage_setup_override_for(
                         &car_sgc,
@@ -3056,6 +3139,7 @@ impl LauncherMenu {
                         ghost_recording: None,
                         setup_override,
                         initial_damage: Some(Box::new(damage)),
+                        initial_wear: Some(wear),
                     };
                 }
                 self.status_message = Some("NO SEASON.DAT RALLIES AVAILABLE".to_string());
@@ -3145,6 +3229,7 @@ impl LauncherMenu {
                     ghost_recording,
                     setup_override,
                     initial_damage: None,
+                    initial_wear: None,
                 };
             }
             _ => {}
@@ -4355,6 +4440,7 @@ impl LauncherMenu {
                                     ghost_recording: None,
                                     setup_override,
                                     initial_damage: None,
+                                    initial_wear: None,
                                 };
                             }
                             self.status_message = Some("NO CARS AVAILABLE".to_string());
@@ -4396,6 +4482,7 @@ impl LauncherMenu {
                                         ghost_recording: Some(Box::new(rec)),
                                         setup_override,
                                         initial_damage: None,
+                                        initial_wear: None,
                                     };
                                 }
                                 return MenuCommand::LaunchReplayRecording {
@@ -5649,12 +5736,17 @@ impl LauncherMenu {
                 right_title: self.tr_ui("OVERALLSTAND", "RALLY & AI STANDINGS (AIDRV.INI)"),
                 right_lines,
                 right_gauge: None,
-                footer_summary: format!(
-                    "ACTIVE: {}  |  POS: P{}  |  CAR DAMAGE: {:.0}%",
-                    camp.title.to_uppercase(),
-                    camp.player_position(),
-                    camp.persistent_damage.overall_damage_01() * 100.0
-                ),
+                footer_summary: {
+                    let wear = camp.persistent_wear();
+                    format!(
+                        "ACTIVE: {}  |  POS: P{}  |  DMG: {:.0}%  |  TYRE WEAR: {:.0}%  |  BRAKE WEAR: {:.0}%",
+                        camp.title.to_uppercase(),
+                        camp.player_position(),
+                        camp.persistent_damage.overall_damage_01() * 100.0,
+                        wear.max_tyre_wear_01() * 100.0,
+                        wear.max_brake_wear_01() * 100.0,
+                    )
+                },
                 footer_actions: if camp.rally_finished {
                     "[ENTER] NEXT CHAMPIONSHIP RALLY   [N] CHANGE RALLY".to_string()
                 } else {

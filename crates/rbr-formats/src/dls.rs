@@ -43,14 +43,144 @@ pub struct DlsCameraCut {
     pub is_exit: bool,
 }
 
-/// One camera motion spline parsed from `.dls` section 1 (`section_offsets[1]`).
+/// One 44-byte spline control key from `.dls` section 1 (`RBR!0x004791d0..0x00479283`).
+///
+/// Exact binary layout:
+/// - `dword 0`: `flags` (`0x200` = linear `0x00473c90`, `0x400` = step/hold, `0` = cubic Hermite `0x00474790`)
+/// - `dwords 1..=3`: `pos_phys` (RBR RH Z-up world position)
+/// - `dwords 4..=6`: `in_tangent_phys` (stored **negated** at load per `0x00479222..0x00479247`)
+/// - `dwords 7..=9`: `out_tangent_phys`
+/// - `dword 10`: `cum_arc_len_m` (cumulative arc length indexed by `0x00476c70`)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DlsSplineKey {
+    pub flags: u32,
+    pub pos_phys: [f32; 3],
+    pub in_tangent_phys: [f32; 3],
+    pub out_tangent_phys: [f32; 3],
+    pub cum_arc_len_m: f32,
+}
+
+/// One camera motion spline parsed from `.dls` section 1 (`section_offsets[1]`, `RBR!0x004791d0`).
 #[derive(Debug, Clone)]
 pub struct DlsCameraSpline {
     pub group_id: u32,
     pub spline_id: u32,
-    /// Keyframe positions in RBR Physics RH Z-up world space (dwords `1..=3` of each 44-byte key,
-    /// following the leading knot-time dword 0; verified against `RBR!0x00479020`).
+    /// Keyframe positions in RBR Physics RH Z-up world space (mirrors `keys[i].pos_phys`).
     pub points_phys: Vec<[f32; 3]>,
+    /// Full decoded 44-byte Hermite/linear/step spline keys (`RBR!0x004791d0`).
+    pub keys: Vec<DlsSplineKey>,
+}
+
+impl DlsCameraSpline {
+    /// Total authored cumulative arc length in meters (`keys.last().cum_arc_len_m`).
+    #[must_use]
+    pub fn total_length_m(&self) -> f32 {
+        self.keys
+            .last()
+            .map_or(0.0, |k| if k.cum_arc_len_m.is_finite() { k.cum_arc_len_m.max(0.0) } else { 0.0 })
+    }
+
+    /// Evaluates the 3D spline position in RBR RH Z-up space at arc-length distance `dist_m`
+    /// (`RBR!0x00476c70` -> `0x004753a0` -> `0x00474790` / `0x00473c90`).
+    #[must_use]
+    pub fn eval_at_distance(&self, dist_m: f32) -> Option<[f32; 3]> {
+        if self.keys.is_empty() {
+            return self.points_phys.first().copied();
+        }
+        if self.keys.len() == 1 || !dist_m.is_finite() {
+            return Some(self.keys[0].pos_phys);
+        }
+        let d_first = self.keys[0].cum_arc_len_m;
+        if dist_m <= d_first {
+            return Some(self.keys[0].pos_phys);
+        }
+        let last = self.keys[self.keys.len() - 1];
+        if dist_m >= last.cum_arc_len_m {
+            return Some(last.pos_phys);
+        }
+        // Locate segment `[i0, i1]` bracketing `dist_m`.
+        let idx = self.keys.partition_point(|k| k.cum_arc_len_m <= dist_m);
+        let i1 = idx.clamp(1, self.keys.len() - 1);
+        let k0 = self.keys[i1 - 1];
+        let k1 = self.keys[i1];
+        let span = k1.cum_arc_len_m - k0.cum_arc_len_m;
+        if !span.is_finite() || span <= 1e-6 {
+            return Some(k0.pos_phys);
+        }
+        let u = ((dist_m - k0.cum_arc_len_m) / span).clamp(0.0, 1.0);
+        // `RBR!0x004753a0`: `flags & 0x400` = step, `flags & 0x200` = linear, else cubic Hermite.
+        if (k0.flags & 0x400) != 0 {
+            return Some(k0.pos_phys);
+        }
+        if (k0.flags & 0x200) != 0 {
+            return Some([
+                k0.pos_phys[0] + (k1.pos_phys[0] - k0.pos_phys[0]) * u,
+                k0.pos_phys[1] + (k1.pos_phys[1] - k0.pos_phys[1]) * u,
+                k0.pos_phys[2] + (k1.pos_phys[2] - k0.pos_phys[2]) * u,
+            ]);
+        }
+        // Retail cubic Hermite (`RBR!0x00474790`):
+        // P(u) = (2u³ - 3u² + 1)P0 + (-2u³ + 3u²)P1 + (u³ - 2u² + u)out_tan0 + (u³ - u²)in_tan1
+        let u2 = u * u;
+        let u3 = u2 * u;
+        let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+        let h01 = -2.0 * u3 + 3.0 * u2;
+        let h10 = u3 - 2.0 * u2 + u;
+        let h11 = u3 - u2;
+        Some([
+            h00 * k0.pos_phys[0] + h01 * k1.pos_phys[0] + h10 * k0.out_tangent_phys[0] + h11 * k1.in_tangent_phys[0],
+            h00 * k0.pos_phys[1] + h01 * k1.pos_phys[1] + h10 * k0.out_tangent_phys[1] + h11 * k1.in_tangent_phys[1],
+            h00 * k0.pos_phys[2] + h01 * k1.pos_phys[2] + h10 * k0.out_tangent_phys[2] + h11 * k1.in_tangent_phys[2],
+        ])
+    }
+}
+
+/// One animated scalar property keyframe parsed from `.dls` Section 0 `hdr[5]`/`hdr[13]`
+/// (`prop_kind 1..=12`, `RBR!0x00477a50` / `0x00477d80`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DlsPropertyKey {
+    pub ktype: u32,
+    pub time: f32,
+    pub value: f32,
+    pub tangents: [f32; 4],
+}
+
+/// One animated property channel (`prop_kind 1..=12`: `1..3 = pos X/Y/Z`, `4 = spline_dist`,
+/// `5..7 = euler X/Y/Z deg`, `12 = fov_deg`) inside a [`DlsAnimationSet`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DlsPropertyChannel {
+    pub target_id: u32,
+    pub prop_kind: u32,
+    pub flags: u32,
+    pub keys: Vec<DlsPropertyKey>,
+}
+
+impl DlsPropertyChannel {
+    /// Evaluates this property channel at timeline position `t` (clamped at endpoints).
+    #[must_use]
+    pub fn sample(&self, t: f32) -> Option<f32> {
+        if self.keys.is_empty() || !t.is_finite() {
+            return None;
+        }
+        if self.keys.len() == 1 || t <= self.keys[0].time {
+            return Some(self.keys[0].value);
+        }
+        let last = self.keys[self.keys.len() - 1];
+        if t >= last.time {
+            return Some(last.value);
+        }
+        let idx = self.keys.partition_point(|k| k.time <= t);
+        let i1 = idx.clamp(1, self.keys.len() - 1);
+        let a = self.keys[i1 - 1];
+        let b = self.keys[i1];
+        let span = b.time - a.time;
+        if !span.is_finite() || span <= 1e-6 || (a.ktype & 0x400) != 0 {
+            return Some(a.value);
+        }
+        let u = ((t - a.time) / span).clamp(0.0, 1.0);
+        let v = a.value + (b.value - a.value) * u;
+        Some(if v.is_finite() { v } else { a.value })
+    }
 }
 
 /// One 56-byte trackside camera/prop node from `.dls` section 2 (`section_offsets[2]`).
@@ -371,7 +501,8 @@ pub struct DlsCalloutNote {
     pub distance_m: f32,
 }
 
-/// One named sound/event trigger inside an animation set (`local_140[14]`, 20 bytes on disk).
+/// One named timeline/camera event inside an animation set (`local_140[14]`, 20 bytes on disk,
+/// `RBR!0x0047af90` / `0x00478fb0`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DlsNamedEvent {
     pub name: String,
@@ -381,7 +512,47 @@ pub struct DlsNamedEvent {
     pub flags: u32,
 }
 
-/// One animation set from `.dls` section 0 (e.g. `"Driveline"` / `"DriveLine"`).
+impl DlsNamedEvent {
+    /// Decoded timeline start time (`f32::from_bits(field1)`).
+    #[inline]
+    #[must_use]
+    pub fn start_t(&self) -> f32 {
+        let v = f32::from_bits(self.field1);
+        if v.is_finite() { v } else { 0.0 }
+    }
+
+    /// Decoded timeline end time (`f32::from_bits(field2)`).
+    #[inline]
+    #[must_use]
+    pub fn end_t(&self) -> f32 {
+        let v = f32::from_bits(self.field2);
+        if v.is_finite() { v } else { self.start_t() }
+    }
+
+    /// Decoded playback speed (`f32::from_bits(field3)`).
+    #[inline]
+    #[must_use]
+    pub fn speed(&self) -> f32 {
+        let v = f32::from_bits(self.field3);
+        if v.is_finite() { v } else { 0.0 }
+    }
+
+    /// True when playback wraps (`flags & 0x1 != 0 && flags & 0x2 == 0`, `RBR!0x0047a570`).
+    #[inline]
+    #[must_use]
+    pub const fn is_loop(&self) -> bool {
+        (self.flags & 0x1) != 0 && (self.flags & 0x2) == 0
+    }
+
+    /// True when playback reverses direction at bounds (`flags & 0x2 != 0`, `RBR!0x0047a570`).
+    #[inline]
+    #[must_use]
+    pub const fn is_ping_pong(&self) -> bool {
+        (self.flags & 0x2) != 0
+    }
+}
+
+/// One animation set from `.dls` section 0 (e.g. `"Driveline"` / `"MainMenu"`).
 #[derive(Debug, Clone)]
 pub struct DlsAnimationSet {
     pub name: String,
@@ -391,6 +562,8 @@ pub struct DlsAnimationSet {
     pub camera_cuts: Vec<DlsCameraCut>,
     /// Speed-lead character/prop animation triggers (`hdr[3]` at `hdr[11]`, `RBR!0x00477ff0`).
     pub animation_triggers: Vec<DlsAnimationTrigger>,
+    /// Animated camera/node scalar property channels (`prop_kind 1..=12`, `RBR!0x00477a50`).
+    pub property_channels: Vec<DlsPropertyChannel>,
     pub triggers: Vec<DlsTriggerEntry>,
     pub named_events: Vec<DlsNamedEvent>,
     pub spline_data_offset: u32,
@@ -673,8 +846,10 @@ impl DlsFile {
 
                 // `hdr[5]` count at `hdr[13]`: sequential packed animated property channels
                 // (16-byte header `<target_id, prop_kind, n_keys, flags>` + `n_keys * 28`-byte
-                // keyframes `<ktype, dist_m, val, tangents[4]>`). `prop_kind 21..=24` encode
+                // keyframes `<ktype, dist_m, val, tangents[4]>`). `prop_kind 1..=12` drive
+                // camera/node animation (`RBR!0x00477a50`); `prop_kind 21..=24` encode
                 // stage-baked stereo reflection distance/gain (`RBR!0x00477e46 -> 0x004acba4`).
+                let mut property_channels = Vec::new();
                 if hdr[5] > 0 && (hdr[13] as usize) < data.len() {
                     let ch_count = hdr[5] as usize;
                     if ch_count <= 16_384 {
@@ -683,7 +858,7 @@ impl DlsFile {
                             let mut set_refl = DlsAcousticReflections::default();
                             let mut ok = true;
                             for _ in 0..ch_count {
-                                let (Ok(_target_id), Ok(prop_kind), Ok(n_keys_u32), Ok(_flags)) =
+                                let (Ok(target_id), Ok(prop_kind), Ok(n_keys_u32), Ok(ch_flags)) =
                                     (cr.read_u32(), cr.read_u32(), cr.read_u32(), cr.read_u32())
                                 else {
                                     ok = false;
@@ -729,6 +904,52 @@ impl DlsFile {
                                         24 => set_refl.gain_r = keys,
                                         _ => {}
                                     }
+                                } else if matches!(prop_kind, 1..=12) {
+                                    if add_records(n_keys, "dls.prop_channels").is_err() {
+                                        ok = false;
+                                        break;
+                                    }
+                                    let mut keys = Vec::with_capacity(n_keys);
+                                    for _ in 0..n_keys {
+                                        let (
+                                            Ok(ktype),
+                                            Ok(time),
+                                            Ok(value),
+                                            Ok(t0),
+                                            Ok(t1),
+                                            Ok(t2),
+                                            Ok(t3),
+                                        ) = (
+                                            cr.read_u32(),
+                                            cr.read_f32(),
+                                            cr.read_f32(),
+                                            cr.read_f32(),
+                                            cr.read_f32(),
+                                            cr.read_f32(),
+                                            cr.read_f32(),
+                                        ) else {
+                                            ok = false;
+                                            break;
+                                        };
+                                        if time.is_finite() && value.is_finite() {
+                                            keys.push(DlsPropertyKey {
+                                                ktype,
+                                                time,
+                                                value,
+                                                tangents: [t0, t1, t2, t3],
+                                            });
+                                        }
+                                    }
+                                    if !ok {
+                                        break;
+                                    }
+                                    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+                                    property_channels.push(DlsPropertyChannel {
+                                        target_id,
+                                        prop_kind,
+                                        flags: ch_flags,
+                                        keys,
+                                    });
                                 } else if cr.skip(need).is_err() {
                                     ok = false;
                                     break;
@@ -924,6 +1145,7 @@ impl DlsFile {
                     pacenotes,
                     camera_cuts,
                     animation_triggers,
+                    property_channels,
                     triggers,
                     named_events,
                     spline_data_offset: hdr[16],
@@ -960,18 +1182,31 @@ impl DlsFile {
                     }
                     add_records(key_count, "dls.splines")?;
                     let mut points_phys = Vec::with_capacity(key_count);
+                    let mut keys = Vec::with_capacity(key_count);
                     for _ in 0..key_count {
-                        // `RBR!0x00479020`: each 44-byte spline key starts with knot time (dword 0),
-                        // followed by XYZ position (dwords 1..=3), tangents (dwords 4..=9), and flags (dword 10).
-                        let _knot_time = spr.read_f32()?;
-                        let p = spr.read_vec3()?;
-                        spr.skip(28)?;
-                        points_phys.push(p);
+                        // `RBR!0x004791d0..0x00479283`: 44-byte spline key:
+                        // dword 0 = flags (`0`=Hermite, `0x200`=linear, `0x400`=step),
+                        // dwords 1..=3 = pos_phys, dwords 4..=6 = in_tangent (negated at load!),
+                        // dwords 7..=9 = out_tangent, dword 10 = cum_arc_len_m.
+                        let flags = spr.read_u32()?;
+                        let pos_phys = spr.read_vec3()?;
+                        let in_raw = spr.read_vec3()?;
+                        let out_tangent_phys = spr.read_vec3()?;
+                        let cum_arc_len_m = spr.read_f32()?;
+                        points_phys.push(pos_phys);
+                        keys.push(DlsSplineKey {
+                            flags,
+                            pos_phys,
+                            in_tangent_phys: [-in_raw[0], -in_raw[1], -in_raw[2]],
+                            out_tangent_phys,
+                            cum_arc_len_m,
+                        });
                     }
                     camera_splines.push(DlsCameraSpline {
                         group_id,
                         spline_id,
                         points_phys,
+                        keys,
                     });
                 }
             }
@@ -2185,5 +2420,78 @@ mod tests {
         assert_eq!(with_all_refl, 86, "all 86 shipped .dls must parse prop_kind 21..24 reflections");
         assert_eq!(with_heli_cam, 50, "50/86 shipped .dls carry helicopter TV camera flag 0x2");
         assert_eq!(with_siren_sphere, 57, "57/86 shipped .dls carry Section-6 siren/respawn spheres");
+    }
+
+    #[test]
+    fn dls_spline_hermite_arc_length_negated_in_tangent_and_named_events() {
+        // Synthetic Hermite arc: straight chord midpoint is (5, 0, 0), but out_tan=(0, 12, 0) &
+        // negated in_tan=(0, -12, 0) lifts midpoint to Y = +3.0 along exact 0x00474790 basis!
+        let sp = DlsCameraSpline {
+            group_id: 1,
+            spline_id: 1,
+            points_phys: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            keys: vec![
+                DlsSplineKey {
+                    flags: 0,
+                    pos_phys: [0.0, 0.0, 0.0],
+                    in_tangent_phys: [0.0, 0.0, 0.0],
+                    out_tangent_phys: [0.0, 12.0, 0.0],
+                    cum_arc_len_m: 0.0,
+                },
+                DlsSplineKey {
+                    flags: 0,
+                    pos_phys: [10.0, 0.0, 0.0],
+                    in_tangent_phys: [0.0, -12.0, 0.0],
+                    out_tangent_phys: [0.0, 0.0, 0.0],
+                    cum_arc_len_m: 10.0,
+                },
+            ],
+        };
+        assert_eq!(sp.eval_at_distance(0.0), Some([0.0, 0.0, 0.0]));
+        assert_eq!(sp.eval_at_distance(10.0), Some([10.0, 0.0, 0.0]));
+        let mid = sp.eval_at_distance(5.0).expect("midpoint");
+        assert!((mid[0] - 5.0).abs() < 1e-4);
+        assert!(
+            (mid[1] - 3.0).abs() < 1e-4,
+            "Hermite basis (h10=0.125, h11=-0.125) must curve to Y=3.0, got {mid:?}"
+        );
+
+        let maps_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+        let t69 = maps_dir.join("track-69_M.dls");
+        if t69.is_file() {
+            let dls = DlsFile::parse(&std::fs::read(&t69).expect("read track-69_M.dls"))
+                .expect("parse track-69_M.dls");
+            let spline = dls
+                .camera_splines
+                .iter()
+                .find(|s| s.group_id == 258 && s.spline_id == 1)
+                .expect("track-69_M.dls spline (258,1)");
+            assert!(spline.keys.len() >= 2);
+            for w in spline.keys.windows(2) {
+                assert!(w[1].cum_arc_len_m >= w[0].cum_arc_len_m);
+            }
+            assert!(spline.total_length_m() > 40.0);
+            let p0 = spline.eval_at_distance(0.0).expect("p0");
+            let p_end = spline.eval_at_distance(spline.total_length_m()).expect("p_end");
+            assert_eq!(p0, spline.keys[0].pos_phys);
+            assert_eq!(p_end, spline.keys[spline.keys.len() - 1].pos_phys);
+        }
+        let t4 = maps_dir.join("track-4_M.dls");
+        if t4.is_file() {
+            let dls = DlsFile::parse(&std::fs::read(&t4).expect("read track-4_M.dls"))
+                .expect("parse track-4_M.dls");
+            let mm = dls
+                .animation_sets
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("MainMenu"))
+                .expect("MainMenu animation set");
+            let ev_main = mm
+                .named_events
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("main_menu"))
+                .expect("main_menu event");
+            assert!(ev_main.is_loop());
+            assert!(ev_main.end_t() > ev_main.start_t() && ev_main.speed() > 0.0);
+        }
     }
 }

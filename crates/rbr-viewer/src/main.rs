@@ -2002,6 +2002,7 @@ fn build_rpl_ghost_drive_command(
         ghost_recording: Some(Box::new(rec)),
         setup_override,
         initial_damage: None,
+        initial_wear: None,
     }
 }
 
@@ -2855,14 +2856,15 @@ fn build_hud_state_localized(
     let redline_rpm = rig.sim.config.engine.rpm_limit.max(3000.0);
     let max_gear_idx = rig.sim.config.drive.gear_ratios.len().saturating_sub(1);
     let is_top_gear = max_gear_idx >= 2 && st.gear_idx >= max_gear_idx;
+    let shift_gear_idx = st.gear_idx.max(2);
     let shift_upshift_rpm = rig
         .sim
         .config
         .engine
         .upshift_rpm
-        .get(st.gear_idx)
+        .get(shift_gear_idx)
         .copied()
-        .filter(|&r| r > 2000.0);
+        .filter(|&r| r.is_finite() && r > 500.0);
     let countdown_overlay = match sess.phase {
         StagePhase::Countdown { remaining_s } if remaining_s <= 5.0 => {
             Some(remaining_s)
@@ -3120,9 +3122,9 @@ fn build_replay_hud_state_localized(
     let replay_is_top_gear = rig.max_gear_idx >= 2 && replay_gear >= rig.max_gear_idx;
     let replay_upshift_rpm = rig
         .upshift_rpm
-        .get(replay_gear)
+        .get(replay_gear.max(2))
         .copied()
-        .filter(|&r| r > 2000.0);
+        .filter(|&r| r.is_finite() && r > 500.0);
     HudState {
         stage_name: format!("REPLAY: {}", rig.stage_name),
         surface_name,
@@ -9262,6 +9264,7 @@ impl ViewerApp {
                 ghost_recording,
                 setup_override,
                 initial_damage,
+                initial_wear,
             } => {
                 if self.active_load.is_some() {
                     return false;
@@ -9340,6 +9343,9 @@ impl ViewerApp {
                                 if let Some(dmg) = initial_damage {
                                     rig.sim.set_stage_start_damage(*dmg);
                                     rig.prev_detached_panels = rig.sim.state.damage.panel_detached;
+                                }
+                                if let Some(wear) = initial_wear {
+                                    rig.sim.set_stage_start_wear(wear);
                                 }
                                 if let Some(grec) = ghost_recording {
                                     if cancel.load(Ordering::Relaxed) {
@@ -9430,6 +9436,9 @@ impl ViewerApp {
                         if let Some(dmg) = initial_damage {
                             rig.sim.set_stage_start_damage(*dmg);
                             rig.prev_detached_panels = rig.sim.state.damage.panel_detached;
+                        }
+                        if let Some(wear) = initial_wear {
+                            rig.sim.set_stage_start_wear(wear);
                         }
                         if let Some(grec) = ghost_recording {
                             let (gcar, gtyre) = resolve_ghost_car_and_tyre(
@@ -11154,10 +11163,11 @@ impl ViewerApp {
                     } else {
                         rig.run_attempt_token.take()
                     };
-                    let _ = self.menu.record_retirement_for_context_full(
+                    let _ = self.menu.record_retirement_for_context_with_wear(
                         reason,
                         Some(&rig.car_sgc),
                         rig.sim.state.damage,
+                        Some(rig.sim.stage_wear()),
                         attempt_token,
                         res.practice_tainted,
                     );
@@ -11221,7 +11231,7 @@ impl ViewerApp {
                             }
                         }
                     }
-                    let (is_pb, mode_banner) = self.menu.submit_finish_for_context(
+                    let (is_pb, mode_banner) = self.menu.submit_finish_for_context_with_wear(
                         &rig.stage_spec,
                         res.raw_time_s,
                         res.penalties_s,
@@ -11232,6 +11242,7 @@ impl ViewerApp {
                         Some(&rig.launching_profile_name),
                         saved_pb_replay_path,
                         rig.sim.damage(),
+                        Some(rig.sim.stage_wear()),
                         school_eval,
                         attempt_token,
                         practice_tainted,
@@ -19772,6 +19783,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         let rig = app.rig.as_ref().expect("sanitized LaunchDrive must succeed");
         assert_eq!(rig.stage_spec, "Maps/track-41_O");
@@ -21035,6 +21047,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert!(app.menu.open);
         assert!(
@@ -22678,6 +22691,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert!(!quit);
         let btb_rig = app.rig.as_ref().expect("BTB driving rig loaded");
@@ -22717,6 +22731,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert!(!quit2);
         let snow_rig = app.rig.as_ref().expect("Snow classic rig loaded");
@@ -23087,6 +23102,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert!(
             app.rig.as_ref().unwrap().ghost.is_none(),
@@ -23252,6 +23268,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert_eq!(app.rig.as_ref().unwrap().launching_profile_name, "ALICE");
 
@@ -23457,6 +23474,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert!(
             app.active_load.is_some(),
@@ -23521,6 +23539,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         assert!(app.active_load.is_some());
         let err_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -23561,6 +23580,7 @@ mod tests {
             ghost_recording: None,
             setup_override: None,
             initial_damage: None,
+            initial_wear: None,
         });
         let cancel_flag = std::sync::Arc::clone(&app.active_load.as_ref().unwrap().cancel);
         let quit_esc = app.handle_key_input_headless(

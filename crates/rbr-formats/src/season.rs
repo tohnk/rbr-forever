@@ -214,16 +214,43 @@ impl AiDriverProfile {
     }
 }
 
-/// Roster of AI rally drivers loaded from `Misc/ai/aidrv.ini`.
+/// Decodes UTF-8 (stripping an optional UTF-8 BOM) or falls back to Windows-1252 (`0x80..=0x9F`
+/// mapped accurately rather than raw C1 control characters) for RBR/RSF AI INI/TSV text assets.
+#[must_use]
+pub fn decode_utf8_or_cp1252(bytes: &[u8]) -> String {
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(s) = std::str::from_utf8(stripped) {
+        return s.to_string();
+    }
+    const CP1252_80_9F: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+        '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+        '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+        '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    let mut out = String::with_capacity(stripped.len());
+    for &b in stripped {
+        if (0x80..=0x9F).contains(&b) {
+            out.push(CP1252_80_9F[(b - 0x80) as usize]);
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    out
+}
+
+/// Roster of AI rally drivers loaded from `Misc/ai/aidrv.ini` or `Misc/ai/themes/*_aidrv.tsv`.
 #[derive(Debug, Clone, Default)]
 pub struct AiDriverRoster {
     pub drivers: Vec<AiDriverProfile>,
 }
 
 impl AiDriverRoster {
-    /// Parses `Misc/ai/aidrv.ini` (`14` drivers in stock RBR/RSF).
+    /// Parses `Misc/ai/aidrv.ini` or RSF `Misc/ai/themes/*_aidrv.tsv` (`14` drivers in stock/themed
+    /// RBR/RSF), honoring retail's `$` EOF sentinel (`RBR!0x005cb6a5`) and UTF-8/CP1252 decoding.
     pub fn parse_bytes(bytes: &[u8]) -> Result<Self> {
-        let text = decode_latin1(bytes);
+        let full_text = decode_utf8_or_cp1252(bytes);
+        let text = full_text.split('$').next().unwrap_or(&full_text);
         let mut lines = Vec::new();
         for raw in text.lines() {
             let trimmed = raw.split(';').next().unwrap_or("").trim();

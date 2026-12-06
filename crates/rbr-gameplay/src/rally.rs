@@ -16,7 +16,7 @@ use rbr_formats::ini::IniDoc;
 use rbr_formats::season::{
     AiDriverRoster, RepairPartTree, SeasonData, SeasonRally, StageParTimes,
 };
-use rbr_physics::VehicleDamageState;
+use rbr_physics::{StageWearState, VehicleDamageState};
 
 /// WRC-style championship points awarded to the top 8 rally finishers.
 pub const CHAMPIONSHIP_POINTS: [u32; 8] = [10, 8, 6, 5, 4, 3, 2, 1];
@@ -176,6 +176,33 @@ impl ServiceParkSession {
         skill_tier: usize,
         mechanic_count: usize,
     ) -> Self {
+        Self::from_damage_and_wear(
+            rally_name,
+            completed_stage_index,
+            tree,
+            damage,
+            &StageWearState::default(),
+            allowed_minutes,
+            skill_tier,
+            mechanic_count,
+        )
+    }
+
+    /// Builds a Service Park job list from live mechanical [`VehicleDamageState`], persistent
+    /// 4×8-sector tyre & 4-wheel brake [`StageWearState`], and optional car `repair.ini`
+    /// (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_damage_and_wear(
+        rally_name: String,
+        completed_stage_index: usize,
+        tree: Option<&RepairPartTree>,
+        damage: &VehicleDamageState,
+        wear: &StageWearState,
+        allowed_minutes: u32,
+        skill_tier: usize,
+        mechanic_count: usize,
+    ) -> Self {
         let mechanic_count = mechanic_count.clamp(1, rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len());
         let mut items = Vec::new();
         let mut covered_channels = Vec::new();
@@ -287,6 +314,37 @@ impl ServiceParkSession {
                 });
             }
         }
+        let clean_wear = wear.sanitized();
+        let skill_mul = rbr_formats::season::REPAIR_SKILL_MULTIPLIERS
+            [skill_tier.min(rbr_formats::season::REPAIR_SKILL_MULTIPLIERS.len() - 1)];
+        let crew_idx = mechanic_count
+            .saturating_sub(1)
+            .min(rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
+        let crew_mul = rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
+        let tyre_wear = clean_wear.max_tyre_wear_01();
+        if tyre_wear > 0.01 {
+            items.push(ServiceRepairItem {
+                part_name: "Tyres".to_string(),
+                physics_id: 900,
+                importance: 7,
+                damage_01: tyre_wear,
+                repair_time_s: 120.0 * skill_mul * crew_mul,
+                selected: true,
+                covered_descendants: Vec::new(),
+            });
+        }
+        let brake_wear = clean_wear.max_brake_wear_01();
+        if brake_wear > 0.01 {
+            items.push(ServiceRepairItem {
+                part_name: "Brakes".to_string(),
+                physics_id: 901,
+                importance: 6,
+                damage_01: brake_wear,
+                repair_time_s: 150.0 * skill_mul * crew_mul,
+                selected: true,
+                covered_descendants: Vec::new(),
+            });
+        }
         items.sort_by(|a, b| {
             b.importance
                 .cmp(&a.importance)
@@ -358,15 +416,50 @@ impl ServiceParkSession {
     /// Applies all checked repairs (and their covered hierarchical subtrees) to `damage` and
     /// returns any Service Park overtime penalty (s).
     pub fn apply_repairs(&self, damage: &mut VehicleDamageState) -> f32 {
+        let mut ignored_tyres = [[0.0f32; 8]; 4];
+        let mut ignored_brakes = [0.0f32; 4];
+        self.apply_repairs_with_wear(damage, &mut ignored_tyres, &mut ignored_brakes)
+    }
+
+    /// Applies all checked mechanical repairs to `damage` while faithfully preserving
+    /// `tyre_sector_wear` across non-tyre mechanical repairs (`NGP.dll!0x10063250`):
+    /// - `tyre_sector_wear` resets ONLY when an explicit `"Tyres"` / tyre-change item is selected.
+    /// - `brake_wear` resets all 4 corners when `"Brakes"` is selected (or resets a specific
+    ///   corner when its hub/brake assembly `HubLF`/`HubRF`/`HubLB`/`HubRB` is selected).
+    pub fn apply_repairs_with_wear(
+        &self,
+        damage: &mut VehicleDamageState,
+        tyre_sector_wear: &mut [[f32; 8]; 4],
+        brake_wear: &mut [f32; 4],
+    ) -> f32 {
         for item in &self.items {
-            if item.selected {
-                damage.repair_part(&item.part_name);
-                for desc in &item.covered_descendants {
-                    damage.repair_part(desc);
-                }
+            if !item.selected {
+                continue;
+            }
+            let lower = item.part_name.to_ascii_lowercase();
+            if lower == "tyres" || lower == "tires" || lower.contains("tyre") || lower.contains("tire") {
+                *tyre_sector_wear = [[0.0; 8]; 4];
+                continue;
+            }
+            if lower == "brakes" || lower == "brakepads" || lower == "brake_pads" {
+                *brake_wear = [0.0; 4];
+                continue;
+            }
+            damage.repair_part(&item.part_name);
+            Self::maybe_reset_corner_brake_wear(&item.part_name, brake_wear);
+            for desc in &item.covered_descendants {
+                damage.repair_part(desc);
+                Self::maybe_reset_corner_brake_wear(desc, brake_wear);
             }
         }
         self.overtime_penalty_s()
+    }
+
+    fn maybe_reset_corner_brake_wear(part_name: &str, brake_wear: &mut [f32; 4]) {
+        match VehicleDamageState::repair_channel_for_part(part_name) {
+            Some(rbr_physics::RepairChannel::WheelHub(i)) if i < 4 => brake_wear[i] = 0.0,
+            _ => {}
+        }
     }
 }
 
@@ -382,6 +475,11 @@ pub struct RallyCampaign {
     pub standings: Vec<StandingEntry>,
     pub championship_points: BTreeMap<String, u32>,
     pub persistent_damage: VehicleDamageState,
+    /// Persistent 4-wheel × 8-sector tyre tread wear carried across rally legs and preserved
+    /// across non-tyre Service Park mechanical repairs (`NGP.dll!0x10063250`).
+    pub persistent_tyre_sector_wear: [[f32; 8]; 4],
+    /// Persistent 4-wheel brake pad/disc wear carried across rally legs (`RBR!0x004f22b0`).
+    pub persistent_brake_wear: [f32; 4],
     pub active_service_park: Option<ServiceParkSession>,
     pub rally_finished: bool,
     pub player_name: String,
@@ -513,6 +611,8 @@ impl RallyCampaign {
             standings,
             championship_points: BTreeMap::new(),
             persistent_damage: VehicleDamageState::default(),
+            persistent_tyre_sector_wear: [[0.0; 8]; 4],
+            persistent_brake_wear: [0.0; 4],
             active_service_park: None,
             rally_finished: false,
             player_name: player_name.to_string(),
@@ -749,14 +849,45 @@ impl RallyCampaign {
         }
     }
 
-    /// Records the player's completed stage time and live vehicle damage, simulates AI competitor
-    /// stage times deterministically from `aidrv.ini` skill profiles + `times.ini` par times,
-    /// updates standings, and opens the timed Service Park if scheduled after this stage.
+    /// Returns the combined persistent tyre & brake wear state carried into the next rally leg.
+    #[must_use]
+    pub fn persistent_wear(&self) -> StageWearState {
+        StageWearState {
+            tyre_sector_wear: self.persistent_tyre_sector_wear,
+            brake_wear: self.persistent_brake_wear,
+        }
+        .sanitized()
+    }
+
+    /// Records the player's completed stage time and live vehicle damage, preserving existing
+    /// tyre/brake wear state. Prefer [`Self::record_player_stage_finish_with_wear`] when live
+    /// vehicle wear is available.
     pub fn record_player_stage_finish(
         &mut self,
         stage_time_s: f32,
         penalties_s: f32,
         damage_after_stage: VehicleDamageState,
+        repair_tree: Option<&RepairPartTree>,
+    ) {
+        let existing_wear = self.persistent_wear();
+        self.record_player_stage_finish_with_wear(
+            stage_time_s,
+            penalties_s,
+            damage_after_stage,
+            existing_wear,
+            repair_tree,
+        );
+    }
+
+    /// Records the player's completed stage time, live vehicle mechanical damage, and 4×8 tyre /
+    /// 4-wheel brake wear, simulates AI competitors, updates standings, and opens timed Service
+    /// Park if scheduled after this stage (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+    pub fn record_player_stage_finish_with_wear(
+        &mut self,
+        stage_time_s: f32,
+        penalties_s: f32,
+        damage_after_stage: VehicleDamageState,
+        wear_after_stage: StageWearState,
         repair_tree: Option<&RepairPartTree>,
     ) {
         if self.rally_finished || self.active_service_park.is_some() {
@@ -790,7 +921,10 @@ impl RallyCampaign {
             return;
         };
 
+        let clean_wear = wear_after_stage.sanitized();
         self.persistent_damage = damage_after_stage;
+        self.persistent_tyre_sector_wear = clean_wear.tyre_sector_wear;
+        self.persistent_brake_wear = clean_wear.brake_wear;
         self.last_stage_bulletins.clear();
 
         if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
@@ -812,11 +946,12 @@ impl RallyCampaign {
 
         if let Some(service_mins) = stage.service_after_minutes {
             self.apply_ai_service_park(service_mins);
-            self.active_service_park = Some(ServiceParkSession::from_damage(
+            self.active_service_park = Some(ServiceParkSession::from_damage_and_wear(
                 self.title.clone(),
                 self.current_stage_idx,
                 repair_tree,
                 &self.persistent_damage,
+                &clean_wear,
                 service_mins,
                 self.mechanic_skill_tier,
                 self.mechanic_count,
@@ -827,20 +962,30 @@ impl RallyCampaign {
     }
 
     /// Records an authentic retail Championship stage retirement (`RBR!0x0048086a..0x004808a8`,
-    /// `CSigEndRace` `retired = 1`):
-    /// - Under retail Championship rules (`!superally_enabled`), marks the player retired (DNF),
-    ///   simulates AI over the remaining stages, and finalizes championship points for classified finishers.
-    /// - Under optional Superally (`superally_enabled`), applies a nominal +5 min penalty over the
-    ///   slowest classified AI time and advances to Service Park / next stage.
+    /// `CSigEndRace` `retired = 1`), preserving existing tyre/brake wear state.
     pub fn record_player_retirement(
         &mut self,
         damage_after_stage: VehicleDamageState,
         repair_tree: Option<&RepairPartTree>,
     ) -> String {
+        let existing_wear = self.persistent_wear();
+        self.record_player_retirement_with_wear(damage_after_stage, existing_wear, repair_tree)
+    }
+
+    /// Records a Championship stage retirement with explicit live tyre & brake wear capture.
+    pub fn record_player_retirement_with_wear(
+        &mut self,
+        damage_after_stage: VehicleDamageState,
+        wear_after_stage: StageWearState,
+        repair_tree: Option<&RepairPartTree>,
+    ) -> String {
         if self.rally_finished {
             return "RALLY ALREADY FINISHED".to_string();
         }
+        let clean_wear = wear_after_stage.sanitized();
         self.persistent_damage = damage_after_stage;
+        self.persistent_tyre_sector_wear = clean_wear.tyre_sector_wear;
+        self.persistent_brake_wear = clean_wear.brake_wear;
         self.last_stage_bulletins.clear();
 
         if self.superally_enabled {
@@ -883,11 +1028,12 @@ impl RallyCampaign {
             });
             if let Some(service_mins) = stage.service_after_minutes {
                 self.apply_ai_service_park(service_mins);
-                self.active_service_park = Some(ServiceParkSession::from_damage(
+                self.active_service_park = Some(ServiceParkSession::from_damage_and_wear(
                     self.title.clone(),
                     self.current_stage_idx,
                     repair_tree,
                     &self.persistent_damage,
+                    &clean_wear,
                     service_mins,
                     self.mechanic_skill_tier,
                     self.mechanic_count,
@@ -925,13 +1071,18 @@ impl RallyCampaign {
         "RETIRED FROM RALLY (DNF) — PRESS [ENTER] FOR RALLY STANDINGS".to_string()
     }
 
-    /// Commits the active Service Park repairs onto `persistent_damage`, applies any overtime
-    /// penalty to the player's rally total time, closes Service Park, and advances to the next stage.
+    /// Commits the active Service Park repairs onto `persistent_damage` and wear arrays
+    /// (preserving `persistent_tyre_sector_wear` unless `"Tyres"` is explicitly selected per
+    /// `NGP.dll!0x10063250`), applies any overtime penalty, closes Service Park, and advances.
     pub fn commit_service_park(&mut self) -> f32 {
         let Some(sp) = self.active_service_park.take() else {
             return 0.0;
         };
-        let penalty_s = sp.apply_repairs(&mut self.persistent_damage);
+        let penalty_s = sp.apply_repairs_with_wear(
+            &mut self.persistent_damage,
+            &mut self.persistent_tyre_sector_wear,
+            &mut self.persistent_brake_wear,
+        );
         let penalty_s = if penalty_s.is_finite() && penalty_s > 0.0 {
             penalty_s
         } else {
@@ -1016,6 +1167,23 @@ impl RallyCampaign {
             0.0
         };
         out.push_str(&format!("overall_damage = {overall_dmg:.4}\n"));
+        let clean_wear = self.persistent_wear();
+        out.push_str("\n[Wear]\n");
+        for (w, sectors) in clean_wear.tyre_sector_wear.iter().enumerate() {
+            let joined = sectors
+                .iter()
+                .map(|v| format!("{v:.6}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            out.push_str(&format!("tyre_wear_{w} = \"{joined}\"\n"));
+        }
+        let brakes = clean_wear
+            .brake_wear
+            .iter()
+            .map(|v| format!("{v:.6}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&format!("brake_wear = \"{brakes}\"\n"));
         out.push_str("\n[Standings]\n");
         for (i, s) in self.standings.iter().enumerate() {
             let total_time_s = if s.total_time_s.is_finite() && s.total_time_s >= 0.0 {
@@ -1056,6 +1224,33 @@ impl RallyCampaign {
             }
         }
         out
+    }
+
+    /// Reads the saved 4×8-sector tyre wear and 4-wheel brake wear snapshot from `campaign.ini`
+    /// if present.
+    #[must_use]
+    pub fn load_saved_wear(path: &Path) -> Option<StageWearState> {
+        let bytes = fs::read(path).ok()?;
+        let doc = IniDoc::parse_bytes(&bytes);
+        let sec = doc.section("Wear")?;
+        let mut wear = StageWearState::default();
+        for w in 0..4 {
+            if let Some(raw) = sec.get_unquoted(&format!("tyre_wear_{w}")) {
+                for (s, tok) in raw.split(',').take(8).enumerate() {
+                    if let Ok(v) = tok.trim().parse::<f32>() {
+                        wear.tyre_sector_wear[w][s] = v;
+                    }
+                }
+            }
+        }
+        if let Some(raw) = sec.get_unquoted("brake_wear") {
+            for (w, tok) in raw.split(',').take(4).enumerate() {
+                if let Ok(v) = tok.trim().parse::<f32>() {
+                    wear.brake_wear[w] = v;
+                }
+            }
+        }
+        Some(wear.sanitized())
     }
 }
 
@@ -1653,5 +1848,130 @@ mod tests {
         );
         let win_msg = rbc.record_active_driver_run(185.5, 0.0);
         assert!(rbc.round_complete && win_msg.contains("VICTORY"));
+    }
+
+    #[test]
+    fn cross_stage_tyre_and_brake_wear_persists_across_mechanical_repairs_per_ngp_0x10063250() {
+        let rally = SeasonRally {
+            name: "Wear Persistence Rally".to_string(),
+            setup: SeasonRallySetup::default(),
+            stages: (0..3)
+                .map(|idx| SeasonStageSlot {
+                    season_tier: 1,
+                    stage_index: idx,
+                    stage_id: 10 + idx as u32,
+                    time_of_day: 0,
+                    tint_set: 0,
+                    hour: 9 + idx,
+                    minute: 0,
+                })
+                .collect(),
+        };
+        let ai = AiDriverRoster {
+            drivers: vec![AiDriverProfile {
+                name: "Rival".to_string(),
+                codriver: "Co".to_string(),
+                photo_id: 1,
+                technique: 5,
+                temperament: 5,
+                gravel_skill: 5,
+                tarmac_skill: 5,
+                snow_skill: 5,
+                wet_skill: 5,
+                speed: 5,
+                endurance: 5,
+                physical_condition: 9,
+                history_string_id: 0,
+                nationality: 3,
+            }],
+        };
+        let mut camp = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            1,
+            &GameCatalog::default(),
+            &StageParTimes::default(),
+            ai,
+            "Player",
+        );
+
+        let ss1_wear = StageWearState {
+            tyre_sector_wear: [
+                [0.12, 0.14, 0.16, 0.18, 0.20, 0.22, 0.24, 0.26],
+                [0.31, 0.29, 0.27, 0.25, 0.23, 0.21, 0.19, 0.17],
+                [0.08, 0.09, 0.10, 0.11, 0.12, 0.13, 0.14, 0.15],
+                [0.40, 0.41, 0.42, 0.43, 0.44, 0.45, 0.46, 0.47],
+            ],
+            brake_wear: [0.35, 0.37, 0.22, 0.24],
+        };
+        let ss1_dmg = VehicleDamageState {
+            radiator_damage: 0.55,
+            ..VehicleDamageState::default()
+        };
+
+        // Finish SS1 (opens 20-min Service Park): radiator, tyres, and brakes all appear.
+        camp.record_player_stage_finish_with_wear(200.0, 0.0, ss1_dmg, ss1_wear, None);
+        let sp = camp
+            .active_service_park
+            .as_mut()
+            .expect("Service Park opens after SS1");
+        assert!(sp.items.iter().any(|i| i.part_name == "Radiator"));
+        assert!(sp.items.iter().any(|i| i.part_name == "Tyres"));
+        assert!(sp.items.iter().any(|i| i.part_name == "Brakes"));
+
+        // Uncheck Tyres and Brakes so ONLY Radiator mechanical repair runs (`NGP!0x10063250`).
+        for item in &mut sp.items {
+            if item.part_name == "Tyres" || item.part_name == "Brakes" {
+                item.selected = false;
+            }
+        }
+        let _ = camp.commit_service_park();
+        assert!(
+            camp.persistent_damage.radiator_damage < 1e-4,
+            "radiator repair must clear radiator damage"
+        );
+        assert_eq!(
+            camp.persistent_tyre_sector_wear, ss1_wear.tyre_sector_wear,
+            "non-tyre mechanical Service Park repair must preserve 4x8 tyre sector wear bit-for-bit"
+        );
+        assert_eq!(
+            camp.persistent_brake_wear, ss1_wear.brake_wear,
+            "non-brake mechanical Service Park repair must preserve 4-wheel brake wear bit-for-bit"
+        );
+
+        // Saving and reloading `[Wear]` from `campaign.ini` roundtrips accurately.
+        let tmp = std::env::temp_dir().join("rbr_test_campaign_wear.ini");
+        camp.save_summary(&tmp).expect("save campaign.ini");
+        let reloaded = RallyCampaign::load_saved_wear(&tmp).expect("load [Wear]");
+        let _ = fs::remove_file(&tmp);
+        for w in 0..4 {
+            assert!((reloaded.brake_wear[w] - ss1_wear.brake_wear[w]).abs() < 1e-5);
+            for s in 0..8 {
+                assert!(
+                    (reloaded.tyre_sector_wear[w][s] - ss1_wear.tyre_sector_wear[w][s]).abs()
+                        < 1e-5
+                );
+            }
+        }
+
+        // Now explicitly select Tyres + Brakes in Service Park and verify both reset to 0.0.
+        let sp_tyres = ServiceParkSession::from_damage_and_wear(
+            "Test".to_string(),
+            0,
+            None,
+            &camp.persistent_damage,
+            &camp.persistent_wear(),
+            20,
+            2,
+            4,
+        );
+        let _ = sp_tyres.apply_repairs_with_wear(
+            &mut camp.persistent_damage,
+            &mut camp.persistent_tyre_sector_wear,
+            &mut camp.persistent_brake_wear,
+        );
+        assert_eq!(camp.persistent_tyre_sector_wear, [[0.0; 8]; 4]);
+        assert_eq!(camp.persistent_brake_wear, [0.0; 4]);
     }
 }

@@ -2042,6 +2042,41 @@ fn strip_inline_comment(s: &str) -> &str {
     s
 }
 
+/// Default NGP 7.5 shift-light step (`NGP.dll!0x100f1682`: `gearChangeIndicatorDeltaRPM=200`).
+pub const DEFAULT_NGP_SHIFT_DELTA_RPM: f32 = 200.0;
+
+/// Parses `[NGP] gearChangeIndicatorDeltaRPM` from a parsed `RichardBurnsRally.ini` document
+/// (`NGP.dll!0x100f1682..0x100f169a`, `0x1007aea0`).
+///
+/// Missing, malformed, or negative values return [`DEFAULT_NGP_SHIFT_DELTA_RPM`] (`200.0`);
+/// `0` is preserved explicitly (collapses the 7-stage indicator to binary off/red at target RPM).
+#[must_use]
+pub fn parse_ngp_shift_delta_rpm(doc: &IniDoc) -> f32 {
+    let Some(raw) = doc.get_unquoted("NGP", "gearChangeIndicatorDeltaRPM") else {
+        return DEFAULT_NGP_SHIFT_DELTA_RPM;
+    };
+    let Ok(val) = raw.trim().parse::<i32>() else {
+        return DEFAULT_NGP_SHIFT_DELTA_RPM;
+    };
+    if val < 0 {
+        DEFAULT_NGP_SHIFT_DELTA_RPM
+    } else {
+        (val as f32).min(5000.0)
+    }
+}
+
+/// Loads `[NGP] gearChangeIndicatorDeltaRPM` from `<game_root>/RichardBurnsRally.ini` if present
+/// (`NGP.dll!0x100f1682..0x100f169a`), otherwise returns [`DEFAULT_NGP_SHIFT_DELTA_RPM`] (`200.0`).
+#[must_use]
+pub fn load_ngp_shift_delta_rpm(game_root: &Path) -> f32 {
+    let path = game_root.join("RichardBurnsRally.ini");
+    let Ok(bytes) = fs::read(&path) else {
+        return DEFAULT_NGP_SHIFT_DELTA_RPM;
+    };
+    let doc = IniDoc::parse_bytes(&bytes);
+    parse_ngp_shift_delta_rpm(&doc)
+}
+
 /// Road wetness tier decoded by NGP 7.5 `TrackWeatherParser` (`NGP.dll!0x10089ee0`, `0x100666f0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoadWetness {
@@ -3529,5 +3564,20 @@ EnableEQOnCars=true
             assert_eq!(loaded.flares[6].alpha, 210);
             assert_eq!(loaded.flares[5].texture, "flare04.dds");
         }
+    }
+
+    #[test]
+    fn parses_ngp_shift_delta_rpm_matching_ngp_ini_rules() {
+        let d_pos = IniDoc::parse_str("[NGP]\ngearChangeIndicatorDeltaRPM = 150\n");
+        assert!((parse_ngp_shift_delta_rpm(&d_pos) - 150.0).abs() < 1e-6);
+
+        let d_zero = IniDoc::parse_str("[ngp]\ngearchangeindicatordeltarpm=0\n");
+        assert!((parse_ngp_shift_delta_rpm(&d_zero) - 0.0).abs() < 1e-6);
+
+        let d_neg = IniDoc::parse_str("[NGP]\ngearChangeIndicatorDeltaRPM = -5\n");
+        assert!((parse_ngp_shift_delta_rpm(&d_neg) - DEFAULT_NGP_SHIFT_DELTA_RPM).abs() < 1e-6);
+
+        let d_miss = IniDoc::parse_str("[Settings]\nXRes = 1280\n");
+        assert!((parse_ngp_shift_delta_rpm(&d_miss) - DEFAULT_NGP_SHIFT_DELTA_RPM).abs() < 1e-6);
     }
 }

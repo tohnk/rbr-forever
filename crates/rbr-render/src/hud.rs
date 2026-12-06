@@ -55,11 +55,20 @@ impl ShiftLedColor {
 }
 
 /// Evaluates the authentic NGP 7.5 7-stage multi-color dual shift-indicator LED colors
-/// `(left, right)` (`NGP.dll!0x1007aea0`, `ReadMe.NGP.txt` `gearChangeIndicatorDeltaRPM=200`).
+/// `(left, right)` (`NGP.dll!0x1001f810` patching `RBR!0x0055c227`, `ReadMe.NGP.txt`
+/// `[NGP] gearChangeIndicatorDeltaRPM=200`).
 ///
-/// Progression as RPM approaches `threshold = (if is_top_gear { rpm_limit } else { upshift_rpm }) - 25`:
-/// `white-white -> green-white -> green-green -> yellow-green -> yellow-yellow -> red-yellow -> red-red`.
-/// When `delta_rpm <= 0.0`, uses binary `white-white` / `red-red`.
+/// Exact `NGP!0x1001f810` top-down cascade (`diff = target - rpm`, where `target = rpm_limit`
+/// when `is_top_gear` or `upshift_rpm <= 0.0`, else `upshift_rpm`):
+/// - `delta_rpm <= 0.0`: binary `(White, White)` when `diff > 0.0`, `(Red, Red)` when `diff <= 0.0`.
+/// - `delta_rpm > 0.0`:
+///   - `diff > 5*d` -> `(White, White)`
+///   - `4*d < diff <= 5*d` -> `(Green, White)`
+///   - `3*d < diff <= 4*d` -> `(Green, Green)`
+///   - `2*d < diff <= 3*d` -> `(Yellow, Green)`
+///   - `1*d < diff <= 2*d` -> `(Yellow, Yellow)`
+///   - `25.0 < diff <= 1*d` -> `(Red, Yellow)`
+///   - `diff <= 25.0` -> `(Red, Red)`
 #[must_use]
 pub fn ngp_shift_indicator_colors(
     rpm: f32,
@@ -76,7 +85,7 @@ pub fn ngp_shift_indicator_colors(
     let safe_upshift = if upshift_rpm.is_finite() && upshift_rpm > 500.0 {
         upshift_rpm.clamp(500.0, safe_limit)
     } else {
-        safe_limit * 0.93
+        safe_limit
     };
     let safe_rpm = if rpm.is_finite() && rpm > 0.0 {
         rpm
@@ -88,31 +97,31 @@ pub fn ngp_shift_indicator_colors(
     } else {
         safe_upshift
     };
-    let threshold = (target - 25.0).max(500.0);
+    let diff = target - safe_rpm;
 
     if !delta_rpm.is_finite() || delta_rpm <= 0.0 {
-        return if safe_rpm >= threshold {
+        return if diff <= 0.0 {
             (ShiftLedColor::Red, ShiftLedColor::Red)
         } else {
             (ShiftLedColor::White, ShiftLedColor::White)
         };
     }
 
-    let d = delta_rpm.clamp(1.0, 5000.0);
-    if safe_rpm >= threshold {
-        (ShiftLedColor::Red, ShiftLedColor::Red)
-    } else if safe_rpm >= threshold - d {
-        (ShiftLedColor::Red, ShiftLedColor::Yellow)
-    } else if safe_rpm >= threshold - 2.0 * d {
-        (ShiftLedColor::Yellow, ShiftLedColor::Yellow)
-    } else if safe_rpm >= threshold - 3.0 * d {
-        (ShiftLedColor::Yellow, ShiftLedColor::Green)
-    } else if safe_rpm >= threshold - 4.0 * d {
-        (ShiftLedColor::Green, ShiftLedColor::Green)
-    } else if safe_rpm >= threshold - 5.0 * d {
-        (ShiftLedColor::Green, ShiftLedColor::White)
-    } else {
+    let d = delta_rpm.clamp(0.0, 5000.0);
+    if diff > 5.0 * d {
         (ShiftLedColor::White, ShiftLedColor::White)
+    } else if diff > 4.0 * d {
+        (ShiftLedColor::Green, ShiftLedColor::White)
+    } else if diff > 3.0 * d {
+        (ShiftLedColor::Green, ShiftLedColor::Green)
+    } else if diff > 2.0 * d {
+        (ShiftLedColor::Yellow, ShiftLedColor::Green)
+    } else if diff > d {
+        (ShiftLedColor::Yellow, ShiftLedColor::Yellow)
+    } else if diff > 25.0 {
+        (ShiftLedColor::Red, ShiftLedColor::Yellow)
+    } else {
+        (ShiftLedColor::Red, ShiftLedColor::Red)
     }
 }
 
@@ -1418,8 +1427,8 @@ pub struct HudState {
     pub speed_kmh: f32,
     pub engine_rpm: f32,
     pub redline_rpm: f32,
-    /// Optional gear-specific NGP upshift RPM (`CarPhysicsConfig::drive.upshift_rpm[gear]`);
-    /// falls back to `0.93 * redline_rpm` when `None`.
+    /// Optional gear-specific NGP upshift RPM (`CarPhysicsConfig::engine.upshift_rpm[gear.max(2)]`);
+    /// falls back to `redline_rpm` when `None` (`NGP.dll!0x1001f810` -> `0x1005de00`).
     pub shift_upshift_rpm: Option<f32>,
     /// `true` when in the car's highest forward gear (uses `redline_rpm - 25` per `ReadMe.NGP.txt`).
     pub is_top_gear: bool,
@@ -1655,6 +1664,8 @@ pub(crate) struct HudRenderer {
     countdown_tex: wgpu::Texture,
     countdown_available: bool,
     countdown_config: RbrCountdownConfig,
+    /// `[NGP] gearChangeIndicatorDeltaRPM` from `RichardBurnsRally.ini` (`NGP.dll!0x100f1682`).
+    ngp_shift_delta_rpm: f32,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     quad_capacity: usize,
@@ -1946,6 +1957,10 @@ impl HudRenderer {
         let quad_capacity = INITIAL_HUD_QUAD_CAPACITY;
         let (vertex_buffer, index_buffer) = Self::create_quad_buffers(device, quad_capacity);
 
+        let ngp_shift_delta_rpm = game_root.map_or(
+            DEFAULT_NGP_SHIFT_DELTA_RPM,
+            rbr_formats::ini::load_ngp_shift_delta_rpm,
+        );
         Self {
             pipeline,
             bind_group,
@@ -1953,6 +1968,7 @@ impl HudRenderer {
             countdown_tex,
             countdown_available: countdown_atlas.available,
             countdown_config: countdown_atlas.config,
+            ngp_shift_delta_rpm,
             vertex_buffer,
             index_buffer,
             quad_capacity,
@@ -2010,6 +2026,10 @@ impl HudRenderer {
         let atlas = HudCountdownAtlas::load(game_root);
         self.countdown_available = atlas.available;
         self.countdown_config = atlas.config;
+        self.ngp_shift_delta_rpm = game_root.map_or(
+            DEFAULT_NGP_SHIFT_DELTA_RPM,
+            rbr_formats::ini::load_ngp_shift_delta_rpm,
+        );
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.countdown_tex,
@@ -2033,6 +2053,10 @@ impl HudRenderer {
 
     pub(crate) const fn countdown_available(&self) -> bool {
         self.countdown_available
+    }
+
+    pub(crate) const fn ngp_shift_delta_rpm(&self) -> f32 {
+        self.ngp_shift_delta_rpm
     }
 
     pub(crate) const fn quad_capacity(&self) -> usize {
@@ -2159,8 +2183,24 @@ impl HudRenderer {
                     HudDashMode::Off
                 };
                 match effective_dash {
-                    HudDashMode::Digidash => draw_digidash_cluster(&mut b, hud, sw, sh, base_s, hs),
-                    HudDashMode::Minidash => draw_minidash_cluster(&mut b, hud, sw, sh, base_s, hs),
+                    HudDashMode::Digidash => draw_digidash_cluster(
+                        &mut b,
+                        hud,
+                        self.ngp_shift_delta_rpm,
+                        sw,
+                        sh,
+                        base_s,
+                        hs,
+                    ),
+                    HudDashMode::Minidash => draw_minidash_cluster(
+                        &mut b,
+                        hud,
+                        self.ngp_shift_delta_rpm,
+                        sw,
+                        sh,
+                        base_s,
+                        hs,
+                    ),
                     HudDashMode::Off => {}
                 }
                 let status_drawn = hud.dash_mode != HudDashMode::Off
@@ -3215,6 +3255,7 @@ fn draw_pacenote_card(
 fn draw_digidash_cluster(
     b: &mut HudBatch<'_>,
     hud: &HudState,
+    shift_delta_rpm: f32,
     sw: f32,
     sh: f32,
     base_s: f32,
@@ -3322,13 +3363,13 @@ fn draw_digidash_cluster(
     );
 
     // 1. Two top shift-change LEDs (`shift_led_pos[0..2]`) — authentic NGP 7.5 7-stage colors
-    // (`NGP.dll!0x1007aea0`, `ReadMe.NGP.txt` `gearChangeIndicatorDeltaRPM=200`).
+    // (`NGP.dll!0x1001f810`, `ReadMe.NGP.txt` `[NGP] gearChangeIndicatorDeltaRPM`).
     let rpm_limit = finite_clamp(hud.redline_rpm, 1000.0, 25_000.0, 7500.0);
-    let upshift_rpm = hud.shift_upshift_rpm.unwrap_or(rpm_limit * 0.93);
+    let upshift_rpm = hud.shift_upshift_rpm.unwrap_or(rpm_limit);
     let (led_l, led_r) = ngp_shift_indicator_colors(
         hud.engine_rpm,
         upshift_rpm,
-        DEFAULT_NGP_SHIFT_DELTA_RPM,
+        shift_delta_rpm,
         hud.is_top_gear,
         rpm_limit,
     );
@@ -3615,6 +3656,7 @@ fn draw_digidash_cluster(
 fn draw_minidash_cluster(
     b: &mut HudBatch<'_>,
     hud: &HudState,
+    shift_delta_rpm: f32,
     sw: f32,
     sh: f32,
     base_s: f32,
@@ -3728,11 +3770,11 @@ fn draw_minidash_cluster(
 
     // 1. Dual shift-change LEDs (`shift_led_pos[0..2]`) — authentic NGP 7.5 7-stage colors
     let rpm_limit = finite_clamp(hud.redline_rpm, 1000.0, 25_000.0, 7500.0);
-    let upshift_rpm = hud.shift_upshift_rpm.unwrap_or(rpm_limit * 0.93);
+    let upshift_rpm = hud.shift_upshift_rpm.unwrap_or(rpm_limit);
     let (led_l, led_r) = ngp_shift_indicator_colors(
         hud.engine_rpm,
         upshift_rpm,
-        DEFAULT_NGP_SHIFT_DELTA_RPM,
+        shift_delta_rpm,
         hud.is_top_gear,
         rpm_limit,
     );
@@ -9306,7 +9348,15 @@ mod tests {
                 verts: &mut verts,
                 inds: &mut inds,
             };
-            draw_minidash_cluster(&mut batch, hud, 1280.0, 720.0, 1.0, 1.0);
+            draw_minidash_cluster(
+                &mut batch,
+                hud,
+                super::DEFAULT_NGP_SHIFT_DELTA_RPM,
+                1280.0,
+                720.0,
+                1.0,
+                1.0,
+            );
             verts
         };
 
@@ -9411,8 +9461,24 @@ mod tests {
             };
             draw_stage_timer_panel(&mut batch, &hud, 1.0, 1.0);
             draw_pacenote_card(&mut batch, hud.pacenote.as_ref().unwrap(), 1280.0, 1.0, 16.0);
-            draw_minidash_cluster(&mut batch, &hud, 1280.0, 720.0, 1.0, 1.0);
-            draw_digidash_cluster(&mut batch, &hud, 1280.0, 720.0, 1.0, 1.0);
+            draw_minidash_cluster(
+                &mut batch,
+                &hud,
+                super::DEFAULT_NGP_SHIFT_DELTA_RPM,
+                1280.0,
+                720.0,
+                1.0,
+                1.0,
+            );
+            draw_digidash_cluster(
+                &mut batch,
+                &hud,
+                super::DEFAULT_NGP_SHIFT_DELTA_RPM,
+                1280.0,
+                720.0,
+                1.0,
+                1.0,
+            );
 
             let menu = MenuOverlayState {
                 active_tab: MenuTab::Garage,
@@ -9557,7 +9623,15 @@ mod tests {
                     verts: &mut verts,
                     inds: &mut inds,
                 };
-                draw_digidash_cluster(&mut batch, &hud, 1280.0, 720.0, 1.0, 1.0);
+                draw_digidash_cluster(
+                    &mut batch,
+                    &hud,
+                    super::DEFAULT_NGP_SHIFT_DELTA_RPM,
+                    1280.0,
+                    720.0,
+                    1.0,
+                    1.0,
+                );
                 // Extract turbo quads (`w == 14.0, h == 9.0` in screen space).
                 let mut turbo_rects: Vec<(f32, [f32; 4])> = Vec::new();
                 let mut warn_rects: Vec<(f32, f32)> = Vec::new();
@@ -9911,7 +9985,15 @@ mod tests {
             let mut verts = Vec::new();
             let mut inds = Vec::new();
             let mut b = HudBatch { sw, sh, verts: &mut verts, inds: &mut inds };
-            draw_minidash_cluster(&mut b, &hud, sw, sh, s, s);
+            draw_minidash_cluster(
+                &mut b,
+                &hud,
+                super::DEFAULT_NGP_SHIFT_DELTA_RPM,
+                sw,
+                sh,
+                s,
+                s,
+            );
             assert!(
                 verts.len() / 4 > 40,
                 "degenerate layout #{idx} must emit full minidash geometry"
@@ -11855,33 +11937,38 @@ mod tests {
         };
         use crate::hud_countdown::RbrCountdownConfig;
 
-        let up = 7200.0;
+        // Exact `NGP.dll!0x1001f810` boundaries: stages 1..5 use `target - k*d` (NO -25 RPM shift!),
+        // and `25.0` applies ONLY to the final `(Red, Red)` boundary.
+        let up = 7000.0;
         let lim = 7800.0;
         let d = DEFAULT_NGP_SHIFT_DELTA_RPM; // 200.0
-        let thresh = up - 25.0; // 7175.0
-        assert_eq!(ngp_shift_indicator_colors(thresh - 5.0 * d - 1.0, up, d, false, lim), (C::White, C::White));
-        assert_eq!(ngp_shift_indicator_colors(thresh - 5.0 * d, up, d, false, lim), (C::Green, C::White));
-        assert_eq!(ngp_shift_indicator_colors(thresh - 4.0 * d, up, d, false, lim), (C::Green, C::Green));
-        assert_eq!(ngp_shift_indicator_colors(thresh - 3.0 * d, up, d, false, lim), (C::Yellow, C::Green));
-        assert_eq!(ngp_shift_indicator_colors(thresh - 2.0 * d, up, d, false, lim), (C::Yellow, C::Yellow));
-        assert_eq!(ngp_shift_indicator_colors(thresh - d, up, d, false, lim), (C::Red, C::Yellow));
-        assert_eq!(ngp_shift_indicator_colors(thresh, up, d, false, lim), (C::Red, C::Red));
-        assert_eq!(ngp_shift_indicator_colors(thresh + 50.0, up, d, false, lim), (C::Red, C::Red));
+        assert_eq!(ngp_shift_indicator_colors(5990.0, up, d, false, lim), (C::White, C::White));
+        assert_eq!(ngp_shift_indicator_colors(6000.0, up, d, false, lim), (C::Green, C::White));
+        assert_eq!(ngp_shift_indicator_colors(6199.0, up, d, false, lim), (C::Green, C::White));
+        assert_eq!(ngp_shift_indicator_colors(6200.0, up, d, false, lim), (C::Green, C::Green));
+        assert_eq!(ngp_shift_indicator_colors(6400.0, up, d, false, lim), (C::Yellow, C::Green));
+        assert_eq!(ngp_shift_indicator_colors(6600.0, up, d, false, lim), (C::Yellow, C::Yellow));
+        assert_eq!(ngp_shift_indicator_colors(6800.0, up, d, false, lim), (C::Red, C::Yellow));
+        assert_eq!(ngp_shift_indicator_colors(6974.0, up, d, false, lim), (C::Red, C::Yellow));
+        assert_eq!(ngp_shift_indicator_colors(6975.0, up, d, false, lim), (C::Red, C::Red));
+        assert_eq!(ngp_shift_indicator_colors(7050.0, up, d, false, lim), (C::Red, C::Red));
 
-        // Top gear switches threshold from `upshift - 25` to `rpm_limit - 25` (7775.0).
-        let top_thresh = lim - 25.0;
-        assert_eq!(ngp_shift_indicator_colors(thresh, up, d, true, lim), (C::Yellow, C::Green));
-        assert_eq!(ngp_shift_indicator_colors(top_thresh, up, d, true, lim), (C::Red, C::Red));
+        // Top gear switches target from `upshift_rpm` to `rpm_limit` (7800.0).
+        assert_eq!(ngp_shift_indicator_colors(7000.0, up, d, true, lim), (C::Green, C::Green));
+        assert_eq!(ngp_shift_indicator_colors(7775.0, up, d, true, lim), (C::Red, C::Red));
 
-        // `delta_rpm == 0` collapses to binary white-white / red-red (`ReadMe.NGP.txt`).
-        assert_eq!(ngp_shift_indicator_colors(thresh - 1.0, up, 0.0, false, lim), (C::White, C::White));
-        assert_eq!(ngp_shift_indicator_colors(thresh, up, 0.0, false, lim), (C::Red, C::Red));
+        // `delta_rpm == 0` collapses to binary white-white / red-red at `diff <= 0.0` (`rpm >= target`).
+        assert_eq!(ngp_shift_indicator_colors(6990.0, up, 0.0, false, lim), (C::White, C::White));
+        assert_eq!(ngp_shift_indicator_colors(7000.0, up, 0.0, false, lim), (C::Red, C::Red));
+
+        // Missing/zero `upshift_rpm` falls back to `rpm_limit` (`0x1005de00`), NOT `rpm_limit * 0.93`.
+        assert_eq!(ngp_shift_indicator_colors(7200.0, 0.0, d, false, lim), (C::Yellow, C::Green));
+        assert_eq!(ngp_shift_indicator_colors(7200.0, f32::NAN, d, false, lim), (C::Yellow, C::Green));
 
         // Adversarial NaN / Inf / negative inputs stay deterministic without panicking.
         assert_eq!(ngp_shift_indicator_colors(f32::NAN, up, d, false, lim), (C::White, C::White));
         assert_eq!(ngp_shift_indicator_colors(-500.0, up, d, false, lim), (C::White, C::White));
         assert_eq!(ngp_shift_indicator_colors(f32::INFINITY, up, d, false, lim), (C::White, C::White));
-        assert_eq!(ngp_shift_indicator_colors(7200.0, f32::NAN, d, false, lim), (C::Red, C::Yellow));
 
         // RBRCountdown overlay quad counts (mode `params.x == 4.0`).
         let cfg = RbrCountdownConfig::default();
