@@ -255,7 +255,7 @@ impl Default for RbrHudTelemetrySnapshot {
             oil_temp_c: 94.0,
             oil_pressure_bar: 3.5,
             battery_level_01: 1.0,
-            turbo_pressure_bar: 1.0,
+            turbo_pressure_bar: 0.0,
             fuel_liters: 40.0,
             engine_off: false,
             handbrake_on: false,
@@ -395,12 +395,19 @@ impl RbrHudTelemetrySnapshot {
             "oilpressurebar" => Some(self.oil_pressure_bar),
             "oilpressurepsi" => Some(self.oil_pressure_bar * 14.503_774),
             "oilpressurewarning" => Some(if self.oil_pressure_bar < 0.8 { 1.0 } else { 0.0 }),
-            "batterylevel" | "batteryvoltage" => Some(self.battery_level_01),
+            "batterylevel" => Some(self.battery_level_01.clamp(0.0, 1.0)),
+            // Retail `RBRHUD.dll!0x103946c0`: alternator `14.5 V` while engine running, else
+            // `10.4 + battery_level_01 * 2.4` (`10.4..12.8 V`, `Audit C M12`).
+            "batteryvoltage" => Some(if !self.engine_off {
+                14.5
+            } else {
+                self.battery_level_01.clamp(0.0, 1.0) * 2.4 + 10.4
+            }),
             "batterylevelwarning" => {
                 Some(if self.battery_level_01 < 0.833 { 1.0 } else { 0.0 })
             }
-            "turbopressurebar" | "boostbar" => Some(self.turbo_pressure_bar),
-            "turbopressurepsi" | "boostpsi" => Some(self.turbo_pressure_bar * 14.503_774),
+            "turbopressurebar" | "boostbar" => Some(self.turbo_pressure_bar.max(0.0)),
+            "turbopressurepsi" | "boostpsi" => Some(self.turbo_pressure_bar.max(0.0) * 14.503_774),
             "fuel" | "fuellevel" | "fuelliters" => Some(self.fuel_liters),
             "engineoff" => Some(if self.engine_off { 1.0 } else { 0.0 }),
             "engineon" => Some(if self.engine_off { 0.0 } else { 1.0 }),
@@ -2105,6 +2112,12 @@ impl RbrHudGaugeRenderer {
         self.active_mode = mode.clamp(1, self.max_mode.max(1));
     }
 
+    pub fn reset_timers(&mut self) {
+        for tgt in &mut self.targets {
+            tgt.eval_state.reset();
+        }
+    }
+
     /// Updates all active 3D cockpit gauge RTs (`DirtyRegion` copy + batched 2D draw pass).
     pub fn render_frame(
         &mut self,
@@ -2302,6 +2315,7 @@ struct CachedOverlayAtlasGpu {
 }
 
 struct ActiveOverlayElement {
+    element_rel: String,
     xpos: f32,
     ypos: f32,
     scale: f32,
@@ -2311,6 +2325,16 @@ struct ActiveOverlayElement {
     atlas: RbrHudAtlas,
     atlas_tex_path: PathBuf,
     eval_state: RbrHudEvalState,
+}
+
+/// Which built-in HUD widget groups are actively covered by the currently loaded 2D RBRHUD
+/// overlay preset (`Audit C M15`), so partial packs (`RallyClean*`, `RoadbookRecce`) and vanilla
+/// installs without `Plugins/RBRHUD/` never lose uncovered built-in HUD widgets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RbrHudOverlayCoverage {
+    pub covers_dash: bool,
+    pub covers_timer: bool,
+    pub covers_countdown: bool,
 }
 
 /// GPU 2D screen-space renderer for RSF `Plugins/RBRHUD/Overlays/*.ini` presets.
@@ -2420,10 +2444,58 @@ impl RbrHudOverlayRenderer {
         self.atlas_cache.len()
     }
 
+    /// Classifies which built-in HUD widget groups (`dash`, `timer`, `countdown`) are provided by
+    /// the currently loaded 2D RBRHUD overlay elements (`Audit C M15`).
+    #[must_use]
+    pub fn active_coverage(&self) -> RbrHudOverlayCoverage {
+        let mut cov = RbrHudOverlayCoverage::default();
+        for el in &self.elements {
+            let rel_low = el.element_rel.to_ascii_lowercase();
+            if rel_low.contains("digidash") || rel_low.contains("tacho") {
+                cov.covers_dash = true;
+            }
+            if rel_low.contains("timer") {
+                cov.covers_timer = true;
+            }
+            if rel_low.contains("countdown") {
+                cov.covers_countdown = true;
+            }
+            for d in &el.element.drawables {
+                let data_key = match &d.kind {
+                    RbrHudDrawableKind::Simple { data, .. }
+                    | RbrHudDrawableKind::Rotating { data, .. }
+                    | RbrHudDrawableKind::Expanding { data, .. }
+                    | RbrHudDrawableKind::Pie { data, .. }
+                    | RbrHudDrawableKind::Colour { data, .. } => Some(data.as_str()),
+                    RbrHudDrawableKind::Number { data, .. } => data.as_deref(),
+                    RbrHudDrawableKind::Permanent { .. }
+                    | RbrHudDrawableKind::Static { .. }
+                    | RbrHudDrawableKind::Damage { .. } => None,
+                };
+                if let Some(k) = data_key {
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "rpm" | "rpmpercent" | "speedkph" | "speedkmh" | "speedmph" | "gear" => {
+                            cov.covers_dash = true;
+                        }
+                        "racetime" | "racetimeminutes" | "racetimeseconds" => {
+                            cov.covers_timer = true;
+                        }
+                        "countdowntimer" | "countdownended" => {
+                            cov.covers_countdown = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        cov
+    }
+
     fn ensure_loaded(&mut self, pack: RbrHudOverlayPack, phase: RbrHudPhase) {
         if pack == RbrHudOverlayPack::Off {
             self.loaded_key = None;
             self.elements.clear();
+            self.atlas_cache.clear();
             return;
         }
         if self.loaded_key == Some((pack, phase)) {
@@ -2482,6 +2554,7 @@ impl RbrHudOverlayRenderer {
             };
             let draw_len = element.drawables.len();
             self.elements.push(ActiveOverlayElement {
+                element_rel: entry.element_rel,
                 xpos: entry.xpos,
                 ypos: entry.ypos,
                 scale: entry.scale,
@@ -2565,7 +2638,11 @@ impl RbrHudOverlayRenderer {
         visible: bool,
     ) {
         self.last_vertex_count = 0;
-        if !visible || pack == RbrHudOverlayPack::Off || viewport.0 == 0 || viewport.1 == 0 {
+        if pack == RbrHudOverlayPack::Off {
+            self.ensure_loaded(pack, phase);
+            return;
+        }
+        if !visible || viewport.0 == 0 || viewport.1 == 0 {
             return;
         }
         self.ensure_loaded(pack, phase);
@@ -3065,6 +3142,21 @@ mod tests {
         assert_eq!(snap.eval_numeric("SystemTimeHours"), Some(10.0));
         assert_eq!(snap.eval_numeric("SystemTimeMinutes"), Some(10.0));
         assert_eq!(snap.eval_numeric("SystemTimeSeconds"), Some(15.0));
+
+        // 1b. Retail `BatteryVoltage` (`14.5 V` engine running, `10.4 + level * 2.4` engine off,
+        // `Audit C M12`) and gauge `TurboPressureBar` (`0.0` default, `Audit C M13`).
+        assert_eq!(snap.eval_numeric("BatteryLevel"), Some(1.0));
+        assert_eq!(snap.eval_numeric("BatteryVoltage"), Some(14.5));
+        assert_eq!(snap.eval_numeric("TurboPressureBar"), Some(0.0));
+        let off_snap = RbrHudTelemetrySnapshot {
+            engine_off: true,
+            battery_level_01: 0.5,
+            turbo_pressure_bar: 1.25,
+            ..Default::default()
+        };
+        assert!((off_snap.eval_numeric("BatteryVoltage").unwrap() - 11.6).abs() < 1e-4);
+        assert_eq!(off_snap.eval_numeric("BatteryLevel"), Some(0.5));
+        assert!((off_snap.eval_numeric("TurboPressureBar").unwrap() - 1.25).abs() < 1e-4);
 
         // 2. `DrawPie` (`RBRHUD.dll!0x103f6b50`) starts at 0° = bottom-left (0, 1) and sweeps
         //    linearly across 90°=TL (0,0), 180°=TR (1,0), 270°=BR (1,1) (`Audit C H4`).

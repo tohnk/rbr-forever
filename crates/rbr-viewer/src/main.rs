@@ -863,6 +863,7 @@ struct ReplayRig<A = Option<AudioEngine>> {
     last_tv_cam_id: Option<u32>,
     audio: A,
     surface_db: SurfaceDatabase,
+    stage_collision: Option<StageCollision>,
     prev_replay_time_s: f32,
     prev_replay_pos_r: Option<Vec3>,
     prev_replay_wheel_spin: [f32; 4],
@@ -921,6 +922,7 @@ impl<A> ReplayRig<A> {
             last_tv_cam_id: self.last_tv_cam_id,
             audio: f(self.audio),
             surface_db: self.surface_db,
+            stage_collision: self.stage_collision,
             prev_replay_time_s: self.prev_replay_time_s,
             prev_replay_pos_r: self.prev_replay_pos_r,
             prev_replay_wheel_spin: self.prev_replay_wheel_spin,
@@ -2598,6 +2600,7 @@ fn build_replay_scene_from_recording_prepared(
             last_tv_cam_id: None,
             audio,
             surface_db,
+            stage_collision,
             prev_replay_time_s: 0.0,
             prev_replay_pos_r: None,
             prev_replay_wheel_spin: [0.0; 4],
@@ -3680,6 +3683,7 @@ fn build_rbrhud_telemetry_live(
         (false, 0.0, 0.0)
     };
 
+    let engine_off = st.stalled || st.hydrolocked || !st.damage.is_engine_alive();
     let snap = RbrHudTelemetrySnapshot {
         speed_kph: st.speed_kmh,
         ground_speed_kph,
@@ -3698,9 +3702,14 @@ fn build_rbrhud_telemetry_live(
         } else {
             st.damage.engine_health.min(st.damage.starter_health).clamp(0.0, 1.0)
         },
-        turbo_pressure_bar: (1.0 + st.turbo_spool.clamp(0.0, 1.0) * 1.4),
+        // Retail `RBRHUD.dll!0x1039c5b0`: gauge boost pressure in bar (`0.0` at idle / NA / engine off, `Audit C M13`).
+        turbo_pressure_bar: if engine_off {
+            0.0
+        } else {
+            st.boost_bar.max(0.0)
+        },
         fuel_liters: 40.0,
-        engine_off: st.stalled || st.hydrolocked || !st.damage.is_engine_alive(),
+        engine_off,
         handbrake_on: rig.last_inputs.handbrake > 0.15,
         wheel_lock: st.wheels.iter().any(|w| w.angular_velocity.abs() < 0.5) && st.speed_kmh > 12.0,
         wheel_slip,
@@ -3804,7 +3813,11 @@ fn build_rbrhud_telemetry_replay(
         gear_rbrhud: f.gear_idx,
         gear_upshift_rpm: upshift_rpm,
         system_time_s,
-        turbo_pressure_bar: 1.0 + (f.throttle * (f.engine_rpm / 6500.0)).clamp(0.0, 1.0) * 1.4,
+        turbo_pressure_bar: if rrig.has_turbo {
+            (f.throttle * (f.engine_rpm / 6500.0)).clamp(0.0, 1.0) * 1.4
+        } else {
+            0.0
+        },
         handbrake_on: f.handbrake > 0.15,
         throttle: f.throttle,
         brake: f.brake,
@@ -3851,8 +3864,16 @@ fn sync_renderer_to_replay_pose_localized(
         pose.frame.wheel_spin,
         pose.frame.wheel_jounce,
     );
-    let replay_ground_y = pose.body_render_mat.w_axis.y;
-    renderer.update_car_drop_shadow_ground(|_x, _z, _fallback_y| replay_ground_y);
+    let replay_fallback_ground_y = pose.body_render_mat.w_axis.y;
+    if let Some(col) = rrig.stage_collision.as_ref() {
+        renderer.update_car_drop_shadow_ground(|x, z, fallback_y| {
+            let p_phys = render_to_phys(Vec3::new(x, fallback_y, z));
+            col.ground_below(p_phys.x, p_phys.y, p_phys.z + 1.5)
+                .map_or(fallback_y, |g| g.position.z)
+        });
+    } else {
+        renderer.update_car_drop_shadow_ground(|_x, _z, _fallback_y| replay_fallback_ground_y);
+    }
     let steer_wheel_rad = (pose.frame.wheel_steer[0] * 8.5).clamp(-4.71, 4.71);
     renderer.set_steering_wheel_angle(steer_wheel_rad);
     renderer.set_car_wear(0.0, [0.270_588, 0.223_529, 0.137_255], [0.0; 4]);
@@ -10562,36 +10583,23 @@ impl ViewerApp {
         let Some(rig) = self.rig.as_mut() else {
             return;
         };
-        if let Some((pos, fwd, ev)) = rig
+        if let Some((_pos, _fwd, ev)) = rig
             .session
             .trigger_call_for_help_at_velocity(rig.sim.state.linear_vel_phys)
         {
-            rig.sim
-                .reset_to_pose(&rig.stage_collision, pos, fwd, false);
-            rig.prev_gear_idx = rig.sim.state.gear_idx;
-            rig.gear_shift_timer_s = 0.0;
-            rig.session.sync_gear_baseline(rig.sim.state.gear_idx);
-            rig.smooth_cam_eye = Vec3::NAN;
-            rig.smooth_cam_target = Vec3::NAN;
-            self.prev_cam_eye = None;
+            // Retail `RBR!0x004e8df0` / `0x00576710` (`Audit C M11`): fade to black over `0..0.5 s`
+            // and execute the actual physics pose teleport when `StageEvent::OutsideAssistanceCarReset`
+            // fires at `age = 0.5 s` behind the opaque black fade.
             self.input_mgr.reset_steering_state();
             rig.recorder.mark_reset_on_track();
-            if let Some(telem) = rig.telemetry.as_mut() {
-                telem.reset();
-            }
             if let Some(rec) = rig.telemetry_recorder.as_mut() {
                 rec.reset_motion_baseline();
                 rec.record_beacon("CFH", rig.session.total_time_s(), false);
             }
-            rig.tv_cam.reset();
-            if let Some(renderer) = self.renderer.as_mut() {
-                renderer.break_skid_anchors();
-            }
-            if let Some(audio) = rig.audio.as_mut() {
-                audio.reset_stage_audio_with_gear(rig.sim.state.gear_idx as i32);
-                if !rig.audio_muted {
-                    audio.handle_stage_events(&[ev]);
-                }
+            if let Some(audio) = rig.audio.as_mut()
+                && !rig.audio_muted
+            {
+                audio.handle_stage_events(&[ev]);
             }
         } else if let Err(reason) = rig.session.can_call_for_help(rig.sim.state.linear_vel_phys) {
             let subtitle = match reason {
@@ -11616,6 +11624,31 @@ impl ViewerApp {
                 }
                 rig.session.update(&rig.sim.state, &inputs, drive_dt)
             };
+            // Retail `0.5 s` behind-black-fade Call-for-Help car reset (`RBR!0x004e8df0`, `Audit C M11`).
+            let mut outside_assist_car_reset = false;
+            for ev in &events {
+                if let StageEvent::OutsideAssistanceCarReset { pos_phys, fwd_phys } = ev {
+                    rig.sim
+                        .reset_to_pose(&rig.stage_collision, *pos_phys, *fwd_phys, false);
+                    rig.prev_gear_idx = rig.sim.state.gear_idx;
+                    rig.gear_shift_timer_s = 0.0;
+                    rig.session.sync_gear_baseline(rig.sim.state.gear_idx);
+                    rig.smooth_cam_eye = Vec3::NAN;
+                    rig.smooth_cam_target = Vec3::NAN;
+                    self.prev_cam_eye = None;
+                    if let Some(telem) = rig.telemetry.as_mut() {
+                        telem.reset();
+                    }
+                    if let Some(rec) = rig.telemetry_recorder.as_mut() {
+                        rec.reset_motion_baseline();
+                    }
+                    rig.tv_cam.reset();
+                    if let Some(audio) = rig.audio.as_mut() {
+                        audio.reset_stage_audio_with_gear(rig.sim.state.gear_idx as i32);
+                    }
+                    outside_assist_car_reset = true;
+                }
+            }
             if !restarted_this_frame {
                 let pushed = rig
                     .telemetry_history
@@ -11906,6 +11939,9 @@ impl ViewerApp {
                 .map(SchoolTriggerSession::hud_objective_prompt);
             let mut birdstrike_hits_this_frame = 0usize;
             if let Some(renderer) = self.renderer.as_mut() {
+                if outside_assist_car_reset {
+                    renderer.break_skid_anchors();
+                }
                 // Dispatch retail `CSigInitSpectatorFlipAnimation` start/end events (`0x00575ce0`).
                 for ev in &events {
                     match ev {
@@ -18660,6 +18696,7 @@ mod tests {
                 last_tv_cam_id: None,
                 audio: None,
                 surface_db: rbr_physics::SurfaceDatabase::default(),
+                stage_collision: None,
                 prev_replay_time_s: 0.0,
                 prev_replay_pos_r: None,
                 prev_replay_wheel_spin: [0.0; 4],
@@ -22288,6 +22325,11 @@ mod tests {
             r.session.projection.lateral_offset_m = 40.0;
         }
         app.trigger_call_for_help();
+        // Retail `0.5 s` behind-black-fade CFH reset (`Audit C M11`): pose stays at t=0.0 s,
+        // then teleports cleanly when `OutsideAssistanceCarReset` fires at `0.5 s`.
+        for _ in 0..12 {
+            app.update_frame(0.05);
+        }
         {
             let r = app.rig.as_mut().unwrap();
             assert_eq!(r.gear_shift_timer_s, 0.0);
@@ -23483,6 +23525,10 @@ mod tests {
                 < 1e-6,
             "CFH must clear latched steering"
         );
+        // Step across retail `0.5 s` black-fade car reset window (`Audit C M11`).
+        for _ in 0..12 {
+            app.update_frame(0.05);
+        }
         {
             let rig = app.rig.as_ref().unwrap();
             assert_eq!(rig.sim.state.gear_idx, 2);
@@ -24543,6 +24589,7 @@ mod tests {
             last_tv_cam_id: None,
             audio: None,
             surface_db: rbr_physics::SurfaceDatabase::default(),
+            stage_collision: None,
             prev_replay_time_s: 0.0,
             prev_replay_pos_r: None,
             prev_replay_wheel_spin: [0.0; 4],
@@ -24837,6 +24884,7 @@ mod tests {
             last_tv_cam_id: None,
             audio: None,
             surface_db: rbr_physics::SurfaceDatabase::default(),
+            stage_collision: None,
             prev_replay_time_s: 0.0,
             prev_replay_pos_r: None,
             prev_replay_wheel_spin: [0.0; 4],

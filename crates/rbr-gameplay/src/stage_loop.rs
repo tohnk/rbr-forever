@@ -2245,17 +2245,23 @@ pub fn compute_outside_assistance_fade_alpha(age_s: f32) -> f32 {
 
 /// Retail `CRescueHelicopter` fade envelope (`RBR!0x0049c1c0`):
 /// fades in from black over `0..0.5 s` (`1 -> 0`) and fades out to black over `23.5..24.0 s` (`0 -> 1`).
+/// Retail `CRSCameraStateHeli` screen fade alpha (`RBR!0x0049c1c0..0x0049c2ca`):
+/// holds opaque (`1.0`) for `0.0..0.5 s` (red->black incident flash), fades in linearly over
+/// `2.0 s` (`0.5..2.5 s`: `1.0 - (t - 0.5) * 0.5`), stays clear until `22.0 s`, and fades back
+/// to opaque black over `2.0 s` (`22.0..24.0 s`: `1.0 - (24.0 - t) * 0.5`).
 #[must_use]
 pub fn compute_rescue_heli_fade_alpha(elapsed_s: f32) -> f32 {
     if !elapsed_s.is_finite() || elapsed_s < 0.0 {
         return 0.0;
     }
     if elapsed_s < 0.5 {
-        (1.0 - elapsed_s * 2.0).clamp(0.0, 1.0)
-    } else if elapsed_s > RESCUE_HELICOPTER_RETIRE_DELAY_S - 0.5 {
-        ((elapsed_s - (RESCUE_HELICOPTER_RETIRE_DELAY_S - 0.5)) * 2.0).clamp(0.0, 1.0)
-    } else {
+        1.0
+    } else if elapsed_s < 2.5 {
+        (1.0 - (elapsed_s - 0.5) * 0.5).clamp(0.0, 1.0)
+    } else if elapsed_s <= RESCUE_HELICOPTER_RETIRE_DELAY_S - 2.0 {
         0.0
+    } else {
+        (1.0 - (RESCUE_HELICOPTER_RETIRE_DELAY_S - elapsed_s) * 0.5).clamp(0.0, 1.0)
     }
 }
 
@@ -2879,7 +2885,15 @@ mod tests {
             3
         );
 
-        // 3. Rescue Helicopter Champion tier: 24.0 s countdown, 30 s control lock, 0.5 s fades, retire.
+        // 3. Rescue Helicopter Champion tier: 24.0 s countdown, 30 s control lock, retail
+        // `0x0049c1c0` fade curve (`0..0.5` opaque, `0.5..2.5` fade-in, `22..24` fade-out), retire.
+        assert_eq!(compute_rescue_heli_fade_alpha(0.0), 1.0);
+        assert_eq!(compute_rescue_heli_fade_alpha(0.49), 1.0);
+        assert!((compute_rescue_heli_fade_alpha(1.5) - 0.5).abs() < 1e-4);
+        assert_eq!(compute_rescue_heli_fade_alpha(2.5), 0.0);
+        assert_eq!(compute_rescue_heli_fade_alpha(22.0), 0.0);
+        assert!((compute_rescue_heli_fade_alpha(23.0) - 0.5).abs() < 1e-4);
+        assert_eq!(compute_rescue_heli_fade_alpha(24.0), 1.0);
         sess.reset();
         sess.assistance_rule = OutsideAssistanceRule::SeasonTier(3);
         let outcome = sess
@@ -2893,10 +2907,10 @@ mod tests {
         let mut saw_tail_fade = false;
         for _ in 0..(24 * 60 + 5) {
             let _ = sess.update(&v_air, &CarInputs::default(), 1.0 / 60.0);
-            if sess.rescue_heli_elapsed_s > 2.0 && sess.rescue_heli_elapsed_s < 20.0 {
+            if sess.rescue_heli_elapsed_s > 3.0 && sess.rescue_heli_elapsed_s < 20.0 {
                 saw_mid_clear |= sess.rescue_heli_fade_alpha < 0.01;
             }
-            if sess.rescue_heli_elapsed_s > 23.8 && sess.rescue_heli_elapsed_s < 23.99 {
+            if sess.rescue_heli_elapsed_s > 23.0 && sess.rescue_heli_elapsed_s < 23.99 {
                 saw_tail_fade |= sess.rescue_heli_fade_alpha > 0.5;
             }
         }

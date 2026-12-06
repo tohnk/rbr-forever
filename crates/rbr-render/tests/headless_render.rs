@@ -3961,7 +3961,7 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
     );
 
     r_ov.set_rbrhud_telemetry(
-        ov_telem,
+        ov_telem.clone(),
         RbrHudPhase::InRace,
         RbrHudOverlayPack::RallyClean,
         0.5,
@@ -3977,6 +3977,87 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
         rc_delta > 200,
         "RallyClean.ini overlay must visibly render onto frame (delta={rc_delta})"
     );
+
+    // M14: Cycling back to `Off` must immediately drop cached 2D overlay atlas VRAM to `0`.
+    r_ov.set_rbrhud_telemetry(
+        ov_telem.clone(),
+        RbrHudPhase::InRace,
+        RbrHudOverlayPack::Off,
+        0.016,
+    );
+    let _ = r_ov.render_to_rgba8(320, 180, &ov_cam).expect("off overlay clear");
+    assert_eq!(
+        r_ov.rbrhud_overlay_cached_atlas_count(),
+        0,
+        "Audit C M14: cycling back to Off must free cached 2D overlay atlas textures"
+    );
+
+    // M15: Partial `RoadbookRecce` pack (no dash/timer/countdown elements) must NOT suppress
+    // built-in HUD digidash/timer quads (`last_hud_quad_count() >= 20`).
+    let hud_cfg = rbr_render::HudCustomization {
+        rbrhud_overlay_pack: RbrHudOverlayPack::RoadbookRecce,
+        ..rbr_render::HudCustomization::default()
+    };
+    let hud_partial = rbr_render::HudState {
+        stage_name: "HARWOOD".to_string(),
+        surface_name: "GRAVEL".to_string(),
+        race_time_text: "00:42.37".to_string(),
+        penalty_text: None,
+        progress_01: 0.62,
+        distance_remaining_m: 380.0,
+        distance_driven_m: 620.0,
+        speed_kmh: 138.0,
+        engine_rpm: 6400.0,
+        redline_rpm: 7500.0,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
+        turbo_boost_01: 0.5,
+        engine_temp_c: 90.0,
+        gear_label: "5".to_string(),
+        auto_shift: false,
+        throttle: 0.85,
+        brake: 0.0,
+        handbrake: 0.0,
+        steer: 0.0,
+        ffb_output: 0.0,
+        off_track: false,
+        call_for_help_penalty_s: 10.0,
+        call_for_help_key_label: "F".to_string(),
+        camera_label: "CHASE".to_string(),
+        input_label: "KB".to_string(),
+        audio_label: "FMOD".to_string(),
+        dash_mode: rbr_render::HudDashMode::Digidash,
+        warnings: rbr_render::HudWarnings::default(),
+        virtual_mirror_active: false,
+        digidash_layout: None,
+        minidash_layout: None,
+        mechanical_alert: None,
+        pause_menu: None,
+        stage_results: None,
+        pacenote: None,
+        banner: None,
+        replay_theater: None,
+        pacenote_editor: None,
+        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
+        practice_badge: rbr_render::HudPracticeBadge::default(),
+        hud_config: hud_cfg,
+        telemetry_graph: None,
+        countdown_overlay: None,
+    };
+    r_ov.set_hud(Some(hud_partial));
+    r_ov.set_rbrhud_telemetry(
+        ov_telem,
+        RbrHudPhase::InRace,
+        RbrHudOverlayPack::RoadbookRecce,
+        0.5,
+    );
+    let _ = r_ov.render_to_rgba8(320, 180, &ov_cam).expect("roadbook recce");
+    assert!(
+        r_ov.last_hud_quad_count() >= 20,
+        "Audit C M15: RoadbookRecce must keep built-in driving HUD quads active (got {})",
+        r_ov.last_hud_quad_count()
+    );
+    r_ov.set_hud(None);
 
     // 5. Retail non-RBRHUD car (`XSARA`): zero gauge targets, zero emissive mask regressions.
     if root.join("Cars/XSARA/XSARA.sgc").is_file() {

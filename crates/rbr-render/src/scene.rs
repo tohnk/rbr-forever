@@ -635,6 +635,10 @@ pub const CAR_SHADER_CLASS_PLASTIC: u32 = 6;
 pub const CAR_SHADER_CLASS_TEXTURE: u32 = 7;
 /// Hemisphere ambient flag (bit 11): enabled for `CarPaint`, `CarPaintInt`, `CarTexture`, `CarTire`.
 pub const CAR_WEAR_FLAG_HEMI_AMBIENT: u32 = 1 << 11;
+/// Multiply texture alpha by vertex alpha `in.color.a` (`bit 12`): used by retail `.lbs` `(1, 7)`
+/// `reflection_faces` (`HedgeHog3D.dll!0x10057bb5`, `Audit C M7`) whose `DXT3` `REFLEX*.dds` and
+/// `WATER_REFLECTION` vertices carry both texture and vertex transparency.
+pub const CAR_WEAR_FLAG_MODULATE_VCOL_ALPHA: u32 = 1 << 12;
 
 /// Camera-view visibility scope for car `.sgc` surfaces (`HedgeHog3D.dll!0x1001e090`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -1255,11 +1259,19 @@ impl Atmosphere {
             &preset.cloud_name
         });
 
-        let raw_sun = Vec3::from(preset.sun_dir);
-        if raw_sun.is_finite() {
-            let toward_sun = if raw_sun.y < 0.0 { -raw_sun } else { raw_sun };
-            if toward_sun.length_squared() > 1e-4 {
-                atmo.sun_to_dir = toward_sun.normalize();
+        // Align `sun_to_dir` (`frame.sun_dir`) with `SunOffset`-adjusted `scattering.sun_dir_c41`
+        // (`HedgeHog3D.dll!0x10080540..0x100806ae`, `Audit C M8`) so CSM shadows, Beckmann
+        // specular, car/wet specular, sky glow, and sun flares share one sun vector.
+        let scatter_sun = Vec3::from(atmo.scattering.sun_dir_c41);
+        if scatter_sun.is_finite() && scatter_sun.length_squared() > 1e-4 {
+            atmo.sun_to_dir = scatter_sun.normalize();
+        } else {
+            let raw_sun = Vec3::from(preset.sun_dir);
+            if raw_sun.is_finite() {
+                let toward_sun = if raw_sun.y < 0.0 { -raw_sun } else { raw_sun };
+                if toward_sun.length_squared() > 1e-4 {
+                    atmo.sun_to_dir = toward_sun.normalize();
+                }
             }
         }
 
@@ -1782,5 +1794,22 @@ mod tests {
         assert_eq!(btb_atmo.scatter_mode, 2);
         assert!((btb_atmo.sun_to_dir - btb_sun).length() < 1e-5);
         assert!((Vec3::from(btb_atmo.scattering.sun_dir_c41) - btb_sun).length() < 1e-5);
+
+        // M8: `Atmosphere::from_weather_preset` must align `sun_to_dir` with `SunOffset`-adjusted
+        // `scattering.sun_dir_c41` (non-zero `SunOffset = 1.0` shifts elevation by 20°).
+        let mut p_off = TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0);
+        p_off.sun_offset = 1.0;
+        let atmo_off = Atmosphere::from_weather_preset(&p_off);
+        let atmo_zero = Atmosphere::from_weather_preset(&preset);
+        assert!(
+            (atmo_off.sun_to_dir - Vec3::from(atmo_off.scattering.sun_dir_c41)).length() < 1e-5,
+            "sun_to_dir must match scattering.sun_dir_c41"
+        );
+        assert!(
+            atmo_off.sun_to_dir.y > atmo_zero.sun_to_dir.y + 0.15,
+            "SunOffset=+1.0 must elevate sun_to_dir by ~20 deg (got {} vs {})",
+            atmo_off.sun_to_dir.y,
+            atmo_zero.sun_to_dir.y
+        );
     }
 }

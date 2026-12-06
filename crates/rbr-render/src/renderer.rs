@@ -1633,6 +1633,8 @@ impl Renderer {
         self.windscreen_renderer.reset_for_scene();
         self.live_world_renderer.clear_transient_scene_state();
         self.sun_flare_renderer.reset_for_scene(&self.queue);
+        self.rbrhud_overlay_renderer.reset_timers();
+        self.rbrhud_gauge_renderer.reset_timers();
         self.sun_flares_enabled = scene.game_root.is_some() || scene.atmosphere.scatter_mode >= 1;
         self.car_drop_shadow_ground_grid = None;
         self.car_default_ground_y = if scene.car_initial_body_matrix.w_axis.y.is_finite() {
@@ -1821,6 +1823,7 @@ impl Renderer {
         self.hide_car_flip();
         self.set_rescue_helicopter_state(false, 0.0, glam::Vec3::ZERO, 0.0);
         self.rbrhud_overlay_renderer.reset_timers();
+        self.rbrhud_gauge_renderer.reset_timers();
         self.screen_fade_alpha = 0.0;
         self.env_cubemap.reset_for_scene();
     }
@@ -3639,7 +3642,10 @@ impl Renderer {
                 shadow_cascade_count as f32,
             ],
             eye_pos: camera.eye.extend(1.0).to_array(),
-            sun_dir: sun_dir.extend(0.0).to_array(),
+            // `sun_dir.w = 1.0` enables software sRGB encoding on non-sRGB targets (`Audit C M9b`).
+            sun_dir: sun_dir
+                .extend(if self.color_format.is_srgb() { 0.0 } else { 1.0 })
+                .to_array(),
             ambient_color: [
                 atmo.ambient_color[0],
                 atmo.ambient_color[1],
@@ -3866,6 +3872,8 @@ impl Renderer {
                     face_u.view_proj = face_vp.to_cols_array_2d();
                     face_u.inv_view_proj = face_vp.inverse().to_cols_array_2d();
                     face_u.eye_pos = env_cube_probe_pos.extend(1.0).to_array();
+                    // Env cubemap is linear `Rgba16Float` — never software sRGB-encode it.
+                    face_u.sun_dir[3] = 0.0;
                     face_u.shadow_params[0] = 0.0;
                     face_u.env_params = [0.0, 0.0, 0.0, self.water_anim_time_s];
                     face_u.cam_fwd = [
@@ -5786,7 +5794,9 @@ impl Renderer {
         // with same-frame `20×20` depth-buffer occlusion compute pass & additive dazzle veil
         // (`HedgeHog3D.dll!0x100729c0..0x100744d5`); suppressed during menus/loading overlays.
         if self.sun_flares_enabled && !overlay_active {
-            let flare_sun_dir = if atmo.scatter_mode >= 1 {
+            // Classic `.lbs` (`scatter_mode == 1`) uses Hoffman-Preetham `sun_dir_c41`; BTB &
+            // legacy use `sun_dir` (`Audit C M5`).
+            let flare_sun_dir = if atmo.scatter_mode == 1 {
                 glam::Vec3::from(atmo.scattering.sun_dir_c41)
             } else {
                 sun_dir
@@ -5873,6 +5883,14 @@ impl Renderer {
             self.rbrhud_dt_s,
             rbrhud_overlay_visible,
         );
+        let rbrhud_cov = if rbrhud_overlay_visible
+            && self.rbrhud_overlay_pack != RbrHudOverlayPack::Off
+        {
+            self.rbrhud_overlay_renderer.active_coverage()
+        } else {
+            crate::rbrhud::RbrHudOverlayCoverage::default()
+        };
+        self.hud_renderer.set_rbrhud_coverage(rbrhud_cov);
         self.rbrhud_dt_s = 0.0;
 
         if self.hud_state.is_some()

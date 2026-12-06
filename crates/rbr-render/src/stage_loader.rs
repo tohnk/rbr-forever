@@ -862,8 +862,11 @@ pub fn load_stage_with_cache(
                 scene.indices.push(u32::from(tri[2]));
             }
             if bmin.is_finite() && bmax.is_finite() {
+                // Retail `HedgeHog3D.dll!0x10057bb5..0x10057bd8` enables `ALPHABLEND` (`SRCALPHA`/
+                // `INVSRCALPHA`) + `ALPHATEST` (`> 0`) on `(1, 7)` `CHH_KReflectionObject`
+                // (`REFLEX01..05.dds` DXT3 alpha + `WATER_REFLECTION` vertex alpha, `Audit C M7`).
                 scene.draws.push(DrawSurface {
-                    layer: RenderLayer::Opaque,
+                    layer: RenderLayer::Transparent,
                     lod: LodClass::Always,
                     bounds_center: (bmin + bmax) * 0.5,
                     bounds_min: bmin,
@@ -878,6 +881,7 @@ pub fn load_stage_with_cache(
                     base_color: [1.0, 1.0, 1.0, 1.0],
                     uv_address_u: addr_u,
                     uv_address_v: addr_v,
+                    car_wear_flags: crate::scene::CAR_WEAR_FLAG_MODULATE_VCOL_ALPHA,
                     ..DrawSurface::default()
                 });
             }

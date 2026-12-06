@@ -1734,7 +1734,17 @@ impl TrackWeatherPreset {
             skybox_name: "Evening_clear".to_string(),
             skybox_saturation: sky_sat,
             skybox_scale: 90.0,
-            cloud_name: String::new(),
+            cloud_name: match kind {
+                WeatherPresetKind::Clear => "Us_clear02",
+                WeatherPresetKind::PartlyCloudy => "Us_partly_clouded",
+                WeatherPresetKind::Overcast => "Us_overcast",
+                WeatherPresetKind::LightFog | WeatherPresetKind::HeavyFog => "Us_clouded",
+                WeatherPresetKind::LightRain
+                | WeatherPresetKind::HeavyRain
+                | WeatherPresetKind::LightSnow
+                | WeatherPresetKind::HeavySnow => "Us_precipitation",
+            }
+            .to_string(),
             cloud_scale: 8.0,
             rayleigh_multiplier: 0.25,
             mie_multiplier: 0.001,
@@ -1897,15 +1907,29 @@ pub fn load_track_weather_preset(
     }
 
     let mut candidate_files: Vec<std::path::PathBuf> = Vec::new();
+    let track_id_padded = track_id
+        .as_deref()
+        .and_then(|s| s.parse::<u32>().ok())
+        .map(|n| format!("{n:02}"));
     let stage_path = game_root.join(&norm);
     if let Some(parent) = stage_path.parent() {
         if let Some(ref id) = track_id {
             candidate_files.push(parent.join(format!("TrackSettings{id}.ini")));
+            if let Some(ref pad) = track_id_padded
+                && pad != id
+            {
+                candidate_files.push(parent.join(format!("TrackSettings{pad}.ini")));
+            }
         }
         candidate_files.push(parent.join("TrackSettings.ini"));
     }
     if let Some(ref id) = track_id {
         candidate_files.push(game_root.join("Maps").join(format!("TrackSettings{id}.ini")));
+        if let Some(ref pad) = track_id_padded
+            && pad != id
+        {
+            candidate_files.push(game_root.join("Maps").join(format!("TrackSettings{pad}.ini")));
+        }
     }
     candidate_files.push(game_root.join("Maps").join("TrackSettings.ini"));
 
@@ -1940,10 +1964,18 @@ pub fn load_track_weather_preset(
             {
                 score += 75;
             }
-            if let Some(ref id) = track_id
-                && low.starts_with(id)
-            {
-                score += 30;
+            if let Some(ref id) = track_id {
+                let matches_id_prefix = |prefix: &str| {
+                    low.strip_prefix(prefix)
+                        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+                };
+                if matches_id_prefix(id)
+                    || track_id_padded
+                        .as_deref()
+                        .is_some_and(matches_id_prefix)
+                {
+                    score += 30;
+                }
             }
             if let Some(ref tod) = tod_tag
                 && (low.contains(&format!("{tod}_")) || low.contains(&format!("_{tod}_")))
@@ -1969,6 +2001,10 @@ pub fn load_track_weather_preset(
             p.fog_rgb = target.fog_rgb;
             p.fog_start = target.fog_start;
             p.fog_end = target.fog_end;
+            p.superbowl_fog_start = target.superbowl_fog_start;
+            p.superbowl_fog_end = target.superbowl_fog_end;
+            p.cloud_name = target.cloud_name;
+            p.car_shadow_alpha = target.car_shadow_alpha;
             p.skybox_saturation = target.skybox_saturation;
             p.specular_alpha = p.specular_alpha.max(target.specular_alpha);
             p.terrain_reflectance = p.terrain_reflectance.max(target.terrain_reflectance);
@@ -3579,5 +3615,55 @@ EnableEQOnCars=true
 
         let d_miss = IniDoc::parse_str("[Settings]\nXRes = 1280\n");
         assert!((parse_ngp_shift_delta_rpm(&d_miss) - DEFAULT_NGP_SHIFT_DELTA_RPM).abs() < 1e-6);
+    }
+
+    #[test]
+    fn audit_c_m6_m10_track4_zero_padded_prefix_and_weather_fallback_updates_clouds_fog_shadow() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("Maps/TrackSettings.ini").is_file() {
+            // M6: Rally School `track-4_E` must match `[04E_*]`, NEVER `[46E_*]`/`[41..46]`.
+            let p4e = load_track_weather_preset(&root, "Maps/track-4_E", WeatherPresetKind::Clear, 0.0);
+            assert!(
+                p4e.section_name.to_ascii_lowercase().starts_with("04"),
+                "track-4_E must select [04*], got [{}]",
+                p4e.section_name
+            );
+            let p4m = load_track_weather_preset(&root, "Maps/track-4_M", WeatherPresetKind::Clear, 0.0);
+            assert!(
+                p4m.section_name.to_ascii_lowercase().starts_with("04"),
+                "track-4_M must select [04*], got [{}]",
+                p4m.section_name
+            );
+
+            // M10: `B`-key fallback to HeavySnow on a stage whose TrackSettings only provides Clear
+            // must update `cloud_name`, `superbowl_fog_*`, and `car_shadow_alpha` instead of
+            // keeping stale clear-sky values.
+            let tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/audit_c_m10_weather_fallback");
+            let maps = tmp.join("Maps");
+            let _ = std::fs::create_dir_all(&maps);
+            let _ = std::fs::write(
+                maps.join("TrackSettings999.ini"),
+                "[999O_crisp_clear]\n\
+                 SunDir = -0.5 -0.7 0.4\n\
+                 CloudName = Us_clear02\n\
+                 UseFog = false\n\
+                 FogStart = 600\n\
+                 FogEnd = 2400\n\
+                 SuperbowlFogStart = 1000\n\
+                 SuperbowlFogEnd = 4000\n\
+                 Car_Shadow_Alpha = 0.35\n",
+            );
+            let p_snow =
+                load_track_weather_preset(&tmp, "Maps/track-999_O", WeatherPresetKind::HeavySnow, 0.8);
+            let _ = std::fs::remove_dir_all(&tmp);
+            assert_eq!(p_snow.cloud_name.to_ascii_lowercase(), "us_precipitation");
+            assert_eq!(p_snow.car_shadow_alpha, 0.0);
+            assert!(
+                p_snow.superbowl_fog_end <= 200.0,
+                "fallback HeavySnow must tighten superbowl_fog_end, got {}",
+                p_snow.superbowl_fog_end
+            );
+        }
     }
 }
