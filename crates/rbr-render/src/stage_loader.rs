@@ -862,8 +862,13 @@ pub fn load_stage_with_cache(
                 scene.indices.push(u32::from(tri[2]));
             }
             if bmin.is_finite() && bmax.is_finite() {
+                // Retail `HedgeHog3D.dll!0x1007566b -> 0x10030da0` + `0x10057bb5..0x10057bd8`:
+                // `(1, 7)` `CHH_KReflectionObject` renders pre-terrain right after `SuperBowl`
+                // strictly in `.lbs` authoring order (`WATERBOWL`/`REFLEXSKY` first, then
+                // `WATER_REFLECTION`/`REFLECTION`) with `ZWrite=false`, `SRCALPHA/INVSRCALPHA`,
+                // and texture×vertex alpha modulation (`Audit C M7/R2`).
                 scene.draws.push(DrawSurface {
-                    layer: RenderLayer::Opaque,
+                    layer: RenderLayer::Reflection,
                     lod: LodClass::Always,
                     bounds_center: (bmin + bmax) * 0.5,
                     bounds_min: bmin,
@@ -878,6 +883,7 @@ pub fn load_stage_with_cache(
                     base_color: [1.0, 1.0, 1.0, 1.0],
                     uv_address_u: addr_u,
                     uv_address_v: addr_v,
+                    car_wear_flags: crate::scene::CAR_WEAR_FLAG_MODULATE_VCOL_ALPHA,
                     ..DrawSurface::default()
                 });
             }
@@ -898,8 +904,10 @@ pub fn load_stage_with_cache(
                 }
                 _ => (None, false),
             };
-            let scroll0 = wm.tex0.and_then(|t| t.uv_scroll).unwrap_or([0.04, 0.02]);
-            let scroll1 = wm.tex1.and_then(|t| t.uv_scroll).unwrap_or([-0.02, 0.03]);
+            // Retail `HedgeHog3D.dll!0x100571ad..0x100572b7` (`Audit C L4`): zero scroll unless
+            // `(flags & 0x80) != 0` explicitly authored a UV velocity vector.
+            let scroll0 = wm.tex0.and_then(|t| t.uv_scroll).unwrap_or([0.0, 0.0]);
+            let scroll1 = wm.tex1.and_then(|t| t.uv_scroll).unwrap_or([0.0, 0.0]);
             let (_, addr_u, addr_v) = decode_lbs_flags2(wm.flags2);
             let vbase = scene.vertices.len() as u32;
             let ibase = scene.indices.len() as u32;

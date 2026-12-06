@@ -996,14 +996,34 @@ impl VehicleSim {
         std::array::from_fn(|i| self.tyre_states[i].sector_wear)
     }
 
-    /// Returns the live 4-wheel brake pad/disc cumulative wear array (`[0.0, 1.0]`).
-    #[must_use]
-    pub const fn brake_wear(&self) -> [f32; 4] {
-        self.powertrain.brake_wear
+    /// Car-wide brake wear counter limit (`RBR!0x00503f60`, typically `1.5e9`).
+    #[inline]
+    fn brake_wear_limit(&self) -> f32 {
+        let lim = self.config.drive.brake_fade.wear_limit;
+        if lim.is_finite() && lim > 1.0 {
+            lim
+        } else {
+            1.5e9
+        }
     }
 
-    /// Snapshots both live 4×8 tyre sector wear and 4-wheel brake wear for cross-stage rally
-    /// persistence (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+    /// Returns the live 4-wheel normalized brake pad/disc cumulative wear in `[0.0, 1.0]`
+    /// (normalizing raw retail `RBR!0x00503f60` counter units `0.0..wear_limit`).
+    #[must_use]
+    pub fn brake_wear(&self) -> [f32; 4] {
+        let lim = self.brake_wear_limit();
+        std::array::from_fn(|i| {
+            let raw = self.powertrain.brake_wear[i];
+            if raw.is_finite() {
+                (raw / lim).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+    }
+
+    /// Snapshots both live 4×8 tyre sector wear and normalized `[0.0, 1.0]` 4-wheel brake wear
+    /// for cross-stage rally persistence (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
     #[must_use]
     pub fn stage_wear(&self) -> StageWearState {
         StageWearState {
@@ -1027,7 +1047,8 @@ impl VehicleSim {
         }
     }
 
-    /// Applies sanitized 4-wheel brake wear to live powertrain & telemetry state.
+    /// Applies sanitized normalized `[0.0, 1.0]` 4-wheel brake wear to live powertrain & telemetry
+    /// state by scaling into raw retail `RBR!0x00503f60` counter units (`0.0..wear_limit`).
     pub fn set_brake_wear(&mut self, wear: [f32; 4]) {
         let clean = StageWearState {
             tyre_sector_wear: [[0.0; 8]; 4],
@@ -1035,9 +1056,11 @@ impl VehicleSim {
         }
         .sanitized()
         .brake_wear;
-        self.powertrain.brake_wear = clean;
-        for (i, &w) in clean.iter().enumerate() {
-            self.state.wheels[i].brake_wear = w;
+        let lim = self.brake_wear_limit();
+        for (i, &w01) in clean.iter().enumerate() {
+            let raw = w01 * lim;
+            self.powertrain.brake_wear[i] = raw;
+            self.state.wheels[i].brake_wear = raw;
         }
     }
 
@@ -1294,7 +1317,10 @@ impl VehicleSim {
             let preserved_bite_mode = self.powertrain.clutch_bite_mode;
             let preserved_bite_thresh = self.powertrain.clutch_bite_threshold;
             self.powertrain = PowertrainState::new(&self.config);
-            self.powertrain.brake_wear = self.stage_start_wear.brake_wear;
+            for i in 0..4 {
+                self.powertrain.brake_wear[i] =
+                    self.stage_start_wear.brake_wear[i] * self.brake_wear_limit();
+            }
             self.powertrain.clutch_bite_mode = preserved_bite_mode;
             self.powertrain.clutch_bite_threshold = preserved_bite_thresh;
             if target_damage.hydrolocked {
@@ -3320,7 +3346,21 @@ mod snapshot_tests {
         sim.set_stage_start_wear(incoming);
         assert_eq!(sim.stage_wear(), incoming);
         assert_eq!(sim.state.wheels[0].tyre_sector_wear, incoming.tyre_sector_wear[0]);
-        assert_eq!(sim.state.wheels[3].brake_wear, incoming.brake_wear[3]);
+        let lim = sim.config.drive.brake_fade.wear_limit.max(1.0);
+        assert!(
+            (sim.state.wheels[3].brake_wear - incoming.brake_wear[3] * lim).abs() < 1e-2 * lim,
+            "live wheel brake_wear must be scaled to raw retail 0..wear_limit units (got {}, expected {})",
+            sim.state.wheels[3].brake_wear,
+            incoming.brake_wear[3] * lim
+        );
+        // A small raw retail brake counter increment (`1.5e7` = 1% of `1.5e9`) must report ~0.01,
+        // NOT saturate to 1.0 (`Audit C H1`).
+        sim.powertrain.brake_wear[0] = 0.01 * lim;
+        assert!(
+            (sim.stage_wear().brake_wear[0] - 0.01).abs() < 1e-4,
+            "raw 1% brake wear must normalize to 0.01, got {}",
+            sim.stage_wear().brake_wear[0]
+        );
 
         // Mid-stage extra wear survives Call-for-Help (`reset_sim_time == false`), while full
         // stage restart (`reset`) restores the exact incoming rally-stage baseline (not 0.0).
@@ -3338,6 +3378,10 @@ mod snapshot_tests {
             sim.stage_wear(),
             incoming,
             "full stage restart must restore incoming stage-start tyre & brake wear"
+        );
+        assert!(
+            (sim.state.wheels[3].brake_wear - incoming.brake_wear[3] * lim).abs() < 1e-2 * lim,
+            "full stage restart must restore raw retail brake_wear units"
         );
     }
 }

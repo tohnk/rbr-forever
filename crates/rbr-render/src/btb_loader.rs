@@ -270,6 +270,7 @@ pub fn load_btb_stage_with_cache(
         scatter_mode: 2,
         ..Atmosphere::default()
     };
+    btb_atmo.scattering.sun_dir_c41 = sun_to_dir.to_array();
     btb_atmo.set_cloud_name("us_clear02");
     scene.atmosphere = btb_atmo;
 

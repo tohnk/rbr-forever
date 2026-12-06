@@ -722,6 +722,24 @@ impl StageSession {
             .replace_notes(overrides.notes.clone(), self.start_dist_m);
     }
 
+    fn clear_outside_assistance_and_cinematics(&mut self) {
+        self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
+        self.outside_assistance_charged = true;
+        self.rollover_timer_s = 0.0;
+        self.outside_assistance_flip_mode = None;
+        self.outside_assistance_fade_alpha = 0.0;
+        self.outside_assistance_flip_active = false;
+        self.control_lock_remaining_s = 0.0;
+        self.rescue_heli_elapsed_s = 0.0;
+        self.rescue_heli_fade_alpha = 0.0;
+        self.outside_assistance_reset_target = None;
+        self.outside_assistance_reset_dispatched = true;
+        self.outside_assistance_flip_started = false;
+        self.offstage_retire_countdown_s = None;
+        self.rescue_heli_retire_countdown_s = None;
+        self.terminal_damage_timer_s = 0.0;
+    }
+
     /// Resets the stage run cleanly back to the start line (used on `R` full restart).
     pub fn reset(&mut self) {
         self.projection =
@@ -756,21 +774,7 @@ impl StageSession {
         self.wrong_way_timer_s = 0.0;
         self.wrong_way_cooldown_s = 0.0;
         self.wrong_way_active = false;
-        self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
-        self.outside_assistance_charged = true;
-        self.rollover_timer_s = 0.0;
-        self.outside_assistance_flip_mode = None;
-        self.outside_assistance_fade_alpha = 0.0;
-        self.outside_assistance_flip_active = false;
-        self.control_lock_remaining_s = 0.0;
-        self.rescue_heli_elapsed_s = 0.0;
-        self.rescue_heli_fade_alpha = 0.0;
-        self.outside_assistance_reset_target = None;
-        self.outside_assistance_reset_dispatched = true;
-        self.outside_assistance_flip_started = false;
-        self.offstage_retire_countdown_s = None;
-        self.rescue_heli_retire_countdown_s = None;
-        self.terminal_damage_timer_s = 0.0;
+        self.clear_outside_assistance_and_cinematics();
         self.stage_b_active_during_run = matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
         self.practice_tainted = false;
         self.practice_rewinds_used = 0;
@@ -981,8 +985,14 @@ impl StageSession {
             outside_assistance_charged: self.outside_assistance_charged,
             rollover_timer_s: self.rollover_timer_s,
             outside_assistance_flip_mode: self.outside_assistance_flip_mode,
+            outside_assistance_fade_alpha: self.outside_assistance_fade_alpha,
+            outside_assistance_flip_active: self.outside_assistance_flip_active,
+            outside_assistance_reset_target: self.outside_assistance_reset_target,
+            outside_assistance_reset_dispatched: self.outside_assistance_reset_dispatched,
+            outside_assistance_flip_started: self.outside_assistance_flip_started,
             control_lock_remaining_s: self.control_lock_remaining_s,
             rescue_heli_elapsed_s: self.rescue_heli_elapsed_s,
+            rescue_heli_fade_alpha: self.rescue_heli_fade_alpha,
             stage_b_active_during_run: self.stage_b_active_during_run,
             pacenote_cursor: self.pacenotes.capture_cursor(),
         }
@@ -1035,14 +1045,14 @@ impl StageSession {
         self.outside_assistance_charged = snap.outside_assistance_charged;
         self.rollover_timer_s = snap.rollover_timer_s;
         self.outside_assistance_flip_mode = snap.outside_assistance_flip_mode;
-        self.outside_assistance_fade_alpha = 0.0;
-        self.outside_assistance_flip_active = false;
+        self.outside_assistance_fade_alpha = snap.outside_assistance_fade_alpha;
+        self.outside_assistance_flip_active = snap.outside_assistance_flip_active;
         self.control_lock_remaining_s = snap.control_lock_remaining_s;
         self.rescue_heli_elapsed_s = snap.rescue_heli_elapsed_s;
-        self.rescue_heli_fade_alpha = 0.0;
-        self.outside_assistance_reset_target = None;
-        self.outside_assistance_reset_dispatched = true;
-        self.outside_assistance_flip_started = false;
+        self.rescue_heli_fade_alpha = snap.rescue_heli_fade_alpha;
+        self.outside_assistance_reset_target = snap.outside_assistance_reset_target;
+        self.outside_assistance_reset_dispatched = snap.outside_assistance_reset_dispatched;
+        self.outside_assistance_flip_started = snap.outside_assistance_flip_started;
         // Monotonic anti-laundering flags: never cleared by rewind or checkpoint recall!
         self.practice_tainted = true;
         self.practice_rewinds_used = self.practice_rewinds_used.saturating_add(1);
@@ -1145,12 +1155,8 @@ impl StageSession {
         self.wrong_way_timer_s = 0.0;
         self.wrong_way_cooldown_s = 0.0;
         self.wrong_way_active = false;
-        self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
-        self.outside_assistance_charged = true;
         self.total_steps = 0;
-        self.offstage_retire_countdown_s = None;
-        self.rescue_heli_retire_countdown_s = None;
-        self.terminal_damage_timer_s = 0.0;
+        self.clear_outside_assistance_and_cinematics();
         self.practice_tainted = true;
         self.practice_sector = sector;
         self.stage_b_active_during_run |= matches!(self.fidelity_mode, FidelityMode::StageBEnhanced);
@@ -2049,8 +2055,7 @@ impl StageSession {
         if !matches!(self.phase, StagePhase::Running) {
             return;
         }
-        self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
-        self.outside_assistance_charged = true;
+        self.clear_outside_assistance_and_cinematics();
         let result = StageResult {
             raw_time_s: self.effective_raw_time_s(),
             penalties_s: self.penalties_s,
@@ -2087,21 +2092,7 @@ impl StageSession {
         if !matches!(self.phase, StagePhase::Running) {
             return None;
         }
-        self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
-        self.outside_assistance_charged = true;
-        self.rollover_timer_s = 0.0;
-        self.outside_assistance_flip_mode = None;
-        self.outside_assistance_fade_alpha = 0.0;
-        self.outside_assistance_flip_active = false;
-        self.control_lock_remaining_s = 0.0;
-        self.rescue_heli_elapsed_s = 0.0;
-        self.rescue_heli_fade_alpha = 0.0;
-        self.outside_assistance_reset_target = None;
-        self.outside_assistance_reset_dispatched = true;
-        self.outside_assistance_flip_started = false;
-        self.offstage_retire_countdown_s = None;
-        self.rescue_heli_retire_countdown_s = None;
-        self.terminal_damage_timer_s = 0.0;
+        self.clear_outside_assistance_and_cinematics();
         let result = StageResult {
             raw_time_s: self.effective_raw_time_s(),
             penalties_s: self.penalties_s,
@@ -2140,8 +2131,7 @@ impl StageSession {
             return None;
         }
         // Retail `RBR!0x00576791` skips charging once `CHUD+0x144` (clock stopped) is set.
-        self.outside_assistance_age_s = OUTSIDE_ASSISTANCE_INACTIVE_AGE_S;
-        self.outside_assistance_charged = true;
+        self.clear_outside_assistance_and_cinematics();
         let result = StageResult {
             raw_time_s: self.effective_raw_time_s(),
             penalties_s: self.penalties_s,
@@ -2261,17 +2251,23 @@ pub fn compute_outside_assistance_fade_alpha(age_s: f32) -> f32 {
 
 /// Retail `CRescueHelicopter` fade envelope (`RBR!0x0049c1c0`):
 /// fades in from black over `0..0.5 s` (`1 -> 0`) and fades out to black over `23.5..24.0 s` (`0 -> 1`).
+/// Retail `CRSCameraStateHeli` screen fade alpha (`RBR!0x0049c1c0..0x0049c2ca`):
+/// holds opaque (`1.0`) for `0.0..0.5 s` (red->black incident flash), fades in linearly over
+/// `2.0 s` (`0.5..2.5 s`: `1.0 - (t - 0.5) * 0.5`), stays clear until `22.0 s`, and fades back
+/// to opaque black over `2.0 s` (`22.0..24.0 s`: `1.0 - (24.0 - t) * 0.5`).
 #[must_use]
 pub fn compute_rescue_heli_fade_alpha(elapsed_s: f32) -> f32 {
     if !elapsed_s.is_finite() || elapsed_s < 0.0 {
         return 0.0;
     }
     if elapsed_s < 0.5 {
-        (1.0 - elapsed_s * 2.0).clamp(0.0, 1.0)
-    } else if elapsed_s > RESCUE_HELICOPTER_RETIRE_DELAY_S - 0.5 {
-        ((elapsed_s - (RESCUE_HELICOPTER_RETIRE_DELAY_S - 0.5)) * 2.0).clamp(0.0, 1.0)
-    } else {
+        1.0
+    } else if elapsed_s < 2.5 {
+        (1.0 - (elapsed_s - 0.5) * 0.5).clamp(0.0, 1.0)
+    } else if elapsed_s <= RESCUE_HELICOPTER_RETIRE_DELAY_S - 2.0 {
         0.0
+    } else {
+        (1.0 - (RESCUE_HELICOPTER_RETIRE_DELAY_S - elapsed_s) * 0.5).clamp(0.0, 1.0)
     }
 }
 
@@ -2895,7 +2891,15 @@ mod tests {
             3
         );
 
-        // 3. Rescue Helicopter Champion tier: 24.0 s countdown, 30 s control lock, 0.5 s fades, retire.
+        // 3. Rescue Helicopter Champion tier: 24.0 s countdown, 30 s control lock, retail
+        // `0x0049c1c0` fade curve (`0..0.5` opaque, `0.5..2.5` fade-in, `22..24` fade-out), retire.
+        assert_eq!(compute_rescue_heli_fade_alpha(0.0), 1.0);
+        assert_eq!(compute_rescue_heli_fade_alpha(0.49), 1.0);
+        assert!((compute_rescue_heli_fade_alpha(1.5) - 0.5).abs() < 1e-4);
+        assert_eq!(compute_rescue_heli_fade_alpha(2.5), 0.0);
+        assert_eq!(compute_rescue_heli_fade_alpha(22.0), 0.0);
+        assert!((compute_rescue_heli_fade_alpha(23.0) - 0.5).abs() < 1e-4);
+        assert_eq!(compute_rescue_heli_fade_alpha(24.0), 1.0);
         sess.reset();
         sess.assistance_rule = OutsideAssistanceRule::SeasonTier(3);
         let outcome = sess
@@ -2909,10 +2913,10 @@ mod tests {
         let mut saw_tail_fade = false;
         for _ in 0..(24 * 60 + 5) {
             let _ = sess.update(&v_air, &CarInputs::default(), 1.0 / 60.0);
-            if sess.rescue_heli_elapsed_s > 2.0 && sess.rescue_heli_elapsed_s < 20.0 {
+            if sess.rescue_heli_elapsed_s > 3.0 && sess.rescue_heli_elapsed_s < 20.0 {
                 saw_mid_clear |= sess.rescue_heli_fade_alpha < 0.01;
             }
-            if sess.rescue_heli_elapsed_s > 23.8 && sess.rescue_heli_elapsed_s < 23.99 {
+            if sess.rescue_heli_elapsed_s > 23.0 && sess.rescue_heli_elapsed_s < 23.99 {
                 saw_tail_fade |= sess.rescue_heli_fade_alpha > 0.5;
             }
         }
@@ -2924,5 +2928,100 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn audit_c_h7_jump_to_sector_stop_control_and_finish_clear_cinematics_and_control_lock() {
+        let samples: Vec<DrivelineSample> = (0..120)
+            .map(|i| DrivelineSample {
+                position: Vec3::new(0.0, -(i as f32) * 5.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: i as f32 * 5.0,
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 10.0,
+            split1_m: Some(200.0),
+            split2_m: Some(400.0),
+            finish_m: 580.0,
+            stop_control_m: Some(590.0),
+        };
+        let sched = PaceNoteScheduler::new(
+            Vec::new(),
+            PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent")),
+        );
+        let mut sess = StageSession::from_parts(
+            "audit_c_h7".to_string(),
+            41,
+            dl,
+            markers,
+            sched,
+            Vec3::new(0.0, -10.0, 0.0),
+            true,
+        );
+
+        // 1. Jump to sector during active Rescue Helicopter clears fade, heli elapsed, and control lock.
+        sess.assistance_rule = OutsideAssistanceRule::SeasonTier(3);
+        assert!(sess.handle_spectator_incident().is_some());
+        assert!(sess.is_rescue_helicopter_active());
+        assert!(sess.control_lock_remaining_s > 0.0);
+        assert!(sess.screen_fade_alpha() > 0.0);
+        assert!(
+            sess.jump_to_sector(PracticeSector::Split1, (Vec3::new(0.0, -10.0, 0.0), Vec3::NEG_Y))
+                .is_some()
+        );
+        assert!(!sess.is_rescue_helicopter_active());
+        assert_eq!(sess.control_lock_remaining_s, 0.0);
+        assert_eq!(sess.screen_fade_alpha(), 0.0);
+        assert_eq!(sess.rescue_heli_elapsed_s, 0.0);
+        assert!(!sess.outside_assistance_flip_active);
+
+        // 2. `finish_now()` during active Car-Flip clears flip/fade/control lock.
+        let mut v_air = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -200.0, 0.5),
+            ..VehicleState::default()
+        };
+        for w in &mut v_air.wheels {
+            w.grounded = false;
+        }
+        for _ in 0..150 {
+            let _ = sess.update(&v_air, &CarInputs::default(), 1.0 / 60.0);
+        }
+        sess.trigger_call_for_help_at_velocity(Vec3::ZERO)
+            .expect("CFH allowed");
+        for _ in 0..90 {
+            let _ = sess.update(&v_air, &CarInputs::default(), 1.0 / 60.0);
+        }
+        assert!(sess.outside_assistance_flip_active);
+        assert!(sess.control_lock_remaining_s > 0.0);
+        assert!(sess.finish_now().is_some());
+        assert!(!sess.outside_assistance_flip_active);
+        assert_eq!(sess.outside_assistance_flip_mode, None);
+        assert_eq!(sess.control_lock_remaining_s, 0.0);
+        assert_eq!(sess.screen_fade_alpha(), 0.0);
+
+        // 3. `enter_stop_control()` (crossing finish with stop_control_enabled) clears active heli/fade/lock.
+        sess.reset();
+        sess.stop_control_enabled = true;
+        sess.stop_control_sphere = Some(rbr_formats::dls::DlsSphere {
+            center: [0.0, -590.0, 0.0],
+            radius: 10.0,
+        });
+        let _ = sess.jump_to_sector(PracticeSector::Split2, (Vec3::new(0.0, -10.0, 0.0), Vec3::NEG_Y));
+        sess.assistance_rule = OutsideAssistanceRule::SeasonTier(3);
+        assert!(sess.handle_spectator_incident().is_some());
+        assert!(sess.is_rescue_helicopter_active());
+        for y in (410..=590).step_by(15) {
+            let v_step = VehicleState {
+                cog_pos_phys: Vec3::new(0.0, -(y as f32), 0.0),
+                ..VehicleState::default()
+            };
+            let _ = sess.update(&v_step, &CarInputs::default(), 1.0 / 60.0);
+        }
+        assert!(matches!(sess.phase, StagePhase::StopControl { .. }));
+        assert!(!sess.is_rescue_helicopter_active());
+        assert_eq!(sess.control_lock_remaining_s, 0.0);
+        assert_eq!(sess.screen_fade_alpha(), 0.0);
     }
 }

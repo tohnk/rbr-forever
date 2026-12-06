@@ -28,7 +28,8 @@ struct SunOccParams {
     offscreen_fade: f32,
     in_front: u32,
     reset_slew: u32,
-    _pad: [u32; 3],
+    encode_srgb: u32,
+    _pad: [u32; 2],
 }
 
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -37,7 +38,7 @@ struct SunVisState {
     current_vis: f32,
     eff_alpha: f32,
     raw_vis: f32,
-    _pad: f32,
+    encode_srgb: f32,
 }
 
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -75,7 +76,7 @@ struct SunOccParams {
     offscreen_fade: f32,
     in_front: u32,
     reset_slew: u32,
-    _pad0: u32,
+    encode_srgb: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -84,7 +85,7 @@ struct SunVisState {
     current_vis: f32,
     eff_alpha: f32,
     raw_vis: f32,
-    _pad: f32,
+    encode_srgb: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: SunOccParams;
@@ -93,6 +94,7 @@ struct SunVisState {
 
 @compute @workgroup_size(1)
 fn cs_sun_occ() {
+    state.encode_srgb = select(0.0, 1.0, params.encode_srgb != 0u);
     if (params.in_front == 0u || params.offscreen_fade <= 0.0) {
         state.current_vis = 0.0;
         state.eff_alpha = 0.0;
@@ -145,7 +147,7 @@ struct SunOccParams {
     offscreen_fade: f32,
     in_front: u32,
     reset_slew: u32,
-    _pad0: u32,
+    encode_srgb: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -154,7 +156,7 @@ struct SunVisState {
     current_vis: f32,
     eff_alpha: f32,
     raw_vis: f32,
-    _pad: f32,
+    encode_srgb: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: SunOccParams;
@@ -163,6 +165,7 @@ struct SunVisState {
 
 @compute @workgroup_size(1)
 fn cs_sun_occ() {
+    state.encode_srgb = select(0.0, 1.0, params.encode_srgb != 0u);
     if (params.in_front == 0u || params.offscreen_fade <= 0.0) {
         state.current_vis = 0.0;
         state.eff_alpha = 0.0;
@@ -210,7 +213,7 @@ struct SunVisState {
     current_vis: f32,
     eff_alpha: f32,
     raw_vis: f32,
-    _pad: f32,
+    encode_srgb: f32,
 };
 
 @group(0) @binding(0) var<storage, read> state: SunVisState;
@@ -254,15 +257,32 @@ fn vs_sun_flare(in: VsIn) -> VsOut {
     return out;
 }
 
+fn sf_linear_to_srgb_1d(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
+}
+
+fn sf_finish_rgb(rgb_in: vec3<f32>) -> vec3<f32> {
+    let rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (state.encode_srgb > 0.5) {
+        return vec3<f32>(
+            sf_linear_to_srgb_1d(rgb.r),
+            sf_linear_to_srgb_1d(rgb.g),
+            sf_linear_to_srgb_1d(rgb.b),
+        );
+    }
+    return rgb;
+}
+
 @fragment
 fn fs_sun_flare(in: VsOut) -> @location(0) vec4<f32> {
     if (in.layer < -0.5) {
         // Retail `SetGammaRamp` dazzle veil (`HedgeHog3D.dll!0x10073bb0`) in linear additive target.
-        return vec4<f32>(in.color_rgb, in.alpha);
+        return vec4<f32>(sf_finish_rgb(in.color_rgb), in.alpha);
     }
     let layer_idx = i32(clamp(floor(in.layer + 0.5), 0.0, 3.0));
     let s = textureSampleLevel(flare_tex, flare_sampler, in.uv, layer_idx, 0.0);
-    return vec4<f32>(s.rgb * in.color_rgb, in.alpha);
+    return vec4<f32>(sf_finish_rgb(s.rgb * in.color_rgb), in.alpha);
 }
 "#;
 
@@ -285,6 +305,7 @@ pub(crate) struct SunFlareRenderer {
 
     shipped_dds_loaded: usize,
     needs_slew_reset: bool,
+    encode_srgb: bool,
 }
 
 impl SunFlareRenderer {
@@ -426,7 +447,7 @@ impl SunFlareRenderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -555,6 +576,7 @@ impl SunFlareRenderer {
             verts_cpu: Vec::with_capacity(MAX_SUN_QUADS * 4),
             shipped_dds_loaded,
             needs_slew_reset: true,
+            encode_srgb: !color_format.is_srgb(),
         }
     }
 
@@ -654,7 +676,8 @@ impl SunFlareRenderer {
             offscreen_fade,
             in_front: u32::from(in_front),
             reset_slew: u32::from(self.needs_slew_reset),
-            _pad: [0; 3],
+            encode_srgb: u32::from(self.encode_srgb),
+            _pad: [0; 2],
         };
         self.needs_slew_reset = false;
         queue.write_buffer(&self.occ_params_buf, 0, bytemuck::bytes_of(&params));

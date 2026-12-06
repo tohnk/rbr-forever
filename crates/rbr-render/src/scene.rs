@@ -364,6 +364,10 @@ impl GpuVertex {
 pub enum RenderLayer {
     /// Horizon / superbowl distant scenery (drawn before stage opaque, gentler fog).
     Sky,
+    /// Pre-terrain `.lbs` `(1, 7)` `CHH_KReflectionObject` lake/sky reflections drawn right after
+    /// `SuperBowl` and before `Opaque` terrain strictly in `.lbs` authoring order with `ZWrite=false`
+    /// and `SRCALPHA/INVSRCALPHA` (`HedgeHog3D.dll!0x1007566b`, `0x10030da0`, `0x10057bb5`).
+    Reflection,
     /// Solid opaque terrain, road, buildings, props, and opaque car panels.
     Opaque,
     /// Alpha-tested double-sided foliage, fences, rally tape, and transparent track plates.
@@ -635,6 +639,10 @@ pub const CAR_SHADER_CLASS_PLASTIC: u32 = 6;
 pub const CAR_SHADER_CLASS_TEXTURE: u32 = 7;
 /// Hemisphere ambient flag (bit 11): enabled for `CarPaint`, `CarPaintInt`, `CarTexture`, `CarTire`.
 pub const CAR_WEAR_FLAG_HEMI_AMBIENT: u32 = 1 << 11;
+/// Multiply texture alpha by vertex alpha `in.color.a` (`bit 12`): used by retail `.lbs` `(1, 7)`
+/// `reflection_faces` (`HedgeHog3D.dll!0x10057bb5`, `Audit C M7`) whose `DXT3` `REFLEX*.dds` and
+/// `WATER_REFLECTION` vertices carry both texture and vertex transparency.
+pub const CAR_WEAR_FLAG_MODULATE_VCOL_ALPHA: u32 = 1 << 12;
 
 /// Camera-view visibility scope for car `.sgc` surfaces (`HedgeHog3D.dll!0x1001e090`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -1050,22 +1058,25 @@ impl RetailScatteringConstants {
         let g = fclamp(preset.greenstein_value, -0.999, 1.0, 0.8);
         let hg_c63 = [1.0 - g * g, 1.0 + g, 2.0 * g];
 
+        // Preserve signed `FogEnd - FogStart` per retail `HedgeHog3D.dll!0x1007a752..0x1007a7fe`
+        // (`Audit C L3`: e.g. Bergheim night `TrackSettings151.ini [151O_M_crisp_clear]` uses
+        // inverted `FogStart=20, FogEnd=0`, clear beyond 20 m); guard only zero span.
         let raw_fog_start = fclamp(preset.fog_start, -10_000.0, 50_000.0, 160.0);
         let raw_fog_end = {
-            let e = fin(preset.fog_end, raw_fog_start + 800.0);
-            if e <= raw_fog_start + 1.0 {
+            let e = fclamp(preset.fog_end, -10_000.0, 100_000.0, raw_fog_start + 800.0);
+            if (e - raw_fog_start).abs() < 1e-3 {
                 raw_fog_start + 1.0
             } else {
-                e.min(100_000.0)
+                e
             }
         };
         let sb_fog_start = fclamp(preset.superbowl_fog_start, -10_000.0, 50_000.0, raw_fog_start);
         let sb_fog_end = {
-            let e = fin(preset.superbowl_fog_end, sb_fog_start + 800.0);
-            if e <= sb_fog_start + 1.0 {
+            let e = fclamp(preset.superbowl_fog_end, -10_000.0, 100_000.0, sb_fog_start + 800.0);
+            if (e - sb_fog_start).abs() < 1e-3 {
                 sb_fog_start + 1.0
             } else {
-                e.min(100_000.0)
+                e
             }
         };
         let raw_fog_rgb = [
@@ -1202,6 +1213,25 @@ impl Atmosphere {
         }
     }
 
+    /// Applies a [`TrackWeatherPreset`] in place while preserving stage-type `scatter_mode`
+    /// (`1` = classic `.lbs` Hoffman-Preetham, `2` = BTB) and, for BTB stages (`scatter_mode == 2`),
+    /// preserving the stage-authored `sun_to_dir` and syncing `scattering.sun_dir_c41` so sun
+    /// flares stay aligned with BTB lighting (`Audit C H2 / M5`).
+    pub fn apply_weather_preset(&mut self, preset: &TrackWeatherPreset) {
+        let prev_scatter_mode = self.scatter_mode;
+        let prev_night = self.night_dusk_factor;
+        let prev_sun = self.sun_to_dir;
+        let mut next = Self::from_weather_preset(preset);
+        next.scatter_mode = prev_scatter_mode;
+        next.night_dusk_factor = prev_night;
+        if prev_scatter_mode == 2 && prev_sun.is_finite() && prev_sun.length_squared() > 1e-4 {
+            let sun = prev_sun.normalize();
+            next.sun_to_dir = sun;
+            next.scattering.sun_dir_c41 = sun.to_array();
+        }
+        *self = next;
+    }
+
     /// Converts a parsed `Maps/TrackSettings*.ini` [`TrackWeatherPreset`] into GPU-ready lighting,
     /// Hoffman-Preetham scattering, cloud dome, fog, wetness specular, and precipitation parameters
     /// (`HedgeHog3D.dll!0x100526f0`).
@@ -1236,11 +1266,19 @@ impl Atmosphere {
             &preset.cloud_name
         });
 
-        let raw_sun = Vec3::from(preset.sun_dir);
-        if raw_sun.is_finite() {
-            let toward_sun = if raw_sun.y < 0.0 { -raw_sun } else { raw_sun };
-            if toward_sun.length_squared() > 1e-4 {
-                atmo.sun_to_dir = toward_sun.normalize();
+        // Align `sun_to_dir` (`frame.sun_dir`) with `SunOffset`-adjusted `scattering.sun_dir_c41`
+        // (`HedgeHog3D.dll!0x10080540..0x100806ae`, `Audit C M8`) so CSM shadows, Beckmann
+        // specular, car/wet specular, sky glow, and sun flares share one sun vector.
+        let scatter_sun = Vec3::from(atmo.scattering.sun_dir_c41);
+        if scatter_sun.is_finite() && scatter_sun.length_squared() > 1e-4 {
+            atmo.sun_to_dir = scatter_sun.normalize();
+        } else {
+            let raw_sun = Vec3::from(preset.sun_dir);
+            if raw_sun.is_finite() {
+                let toward_sun = if raw_sun.y < 0.0 { -raw_sun } else { raw_sun };
+                if toward_sun.length_squared() > 1e-4 {
+                    atmo.sun_to_dir = toward_sun.normalize();
+                }
             }
         }
 
@@ -1654,10 +1692,16 @@ mod tests {
         {
             assert!(v.is_finite(), "{label}: non-finite scattering value {v}");
         }
-        assert!(sc.raw_fog_end > sc.raw_fog_start, "{label}: inverted fog range");
+        // Retail `HedgeHog3D.dll!0x1007a752..0x1007a7fe` allows signed/inverted fog ranges
+        // (`FogEnd < FogStart`, e.g. Bergheim night `[151O_M_crisp_clear]`), requiring only a
+        // non-degenerate span (`|end - start| >= 1e-3`).
         assert!(
-            sc.superbowl_fog_end > sc.superbowl_fog_start,
-            "{label}: inverted superbowl fog range"
+            (sc.raw_fog_end - sc.raw_fog_start).abs() >= 1e-3,
+            "{label}: degenerate zero-span fog range"
+        );
+        assert!(
+            (sc.superbowl_fog_end - sc.superbowl_fog_start).abs() >= 1e-3,
+            "{label}: degenerate zero-span superbowl fog range"
         );
     }
 
@@ -1736,5 +1780,63 @@ mod tests {
             sections_checked >= 500,
             "expected >= 500 shipped TrackSettings sections swept, got {sections_checked}"
         );
+    }
+
+    #[test]
+    fn audit_c_h2_apply_weather_preset_preserves_scatter_mode_and_btb_sun() {
+        let preset = TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0);
+
+        // Classic `.lbs` stage (`scatter_mode = 1`): must stay `1` after applying weather preset.
+        let mut lbs_atmo = Atmosphere {
+            scatter_mode: 1,
+            night_dusk_factor: 0.4,
+            ..Atmosphere::default()
+        };
+        lbs_atmo.apply_weather_preset(&preset);
+        assert_eq!(lbs_atmo.scatter_mode, 1);
+        assert!((lbs_atmo.night_dusk_factor - 0.4).abs() < 1e-6);
+
+        // BTB stage (`scatter_mode = 2`): must preserve `scatter_mode = 2` and stage-authored sun_dir.
+        let btb_sun = Vec3::new(-0.3, 0.8, 0.5).normalize();
+        let mut btb_atmo = Atmosphere {
+            scatter_mode: 2,
+            sun_to_dir: btb_sun,
+            ..Atmosphere::default()
+        };
+        btb_atmo.apply_weather_preset(&preset);
+        assert_eq!(btb_atmo.scatter_mode, 2);
+        assert!((btb_atmo.sun_to_dir - btb_sun).length() < 1e-5);
+        assert!((Vec3::from(btb_atmo.scattering.sun_dir_c41) - btb_sun).length() < 1e-5);
+
+        // M8: `Atmosphere::from_weather_preset` must align `sun_to_dir` with `SunOffset`-adjusted
+        // `scattering.sun_dir_c41` (non-zero `SunOffset = 1.0` shifts elevation by 20°).
+        let mut p_off = TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0);
+        p_off.sun_offset = 1.0;
+        let atmo_off = Atmosphere::from_weather_preset(&p_off);
+        let atmo_zero = Atmosphere::from_weather_preset(&preset);
+        assert!(
+            (atmo_off.sun_to_dir - Vec3::from(atmo_off.scattering.sun_dir_c41)).length() < 1e-5,
+            "sun_to_dir must match scattering.sun_dir_c41"
+        );
+        assert!(
+            atmo_off.sun_to_dir.y > atmo_zero.sun_to_dir.y + 0.15,
+            "SunOffset=+1.0 must elevate sun_to_dir by ~20 deg (got {} vs {})",
+            atmo_off.sun_to_dir.y,
+            atmo_zero.sun_to_dir.y
+        );
+
+        // L3: Inverted retail fog (`FogStart=20, FogEnd=0`, e.g. `TrackSettings151.ini`) must be
+        // preserved with signed `fog_end < fog_start` instead of clamping to a 1 m black wall.
+        let mut p_inv = TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0);
+        p_inv.use_fog = true;
+        p_inv.fog_start = 20.0;
+        p_inv.fog_end = 0.0;
+        p_inv.superbowl_fog_start = 30.0;
+        p_inv.superbowl_fog_end = 15.0;
+        let atmo_inv = Atmosphere::from_weather_preset(&p_inv);
+        assert_eq!(atmo_inv.scattering.raw_fog_start, 20.0);
+        assert_eq!(atmo_inv.scattering.raw_fog_end, 0.0);
+        assert_eq!(atmo_inv.scattering.superbowl_fog_start, 30.0);
+        assert_eq!(atmo_inv.scattering.superbowl_fog_end, 15.0);
     }
 }

@@ -201,9 +201,10 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
     } else {
         // Retail twin-curtain 3D water-crossing splash sheet (`RBR!0x005f0de0`, `0x005f05e0`):
         // `SplashColor.dds` (layer 6) modulated by ambient/sun + headlights, masked by `SplashAlpha.tga` (layer 7).
+        // `decode_tga_rgba8` already flipped bottom-up TGA to top-down (`v=0` wispy outer tip, `v~0.7` solid base).
         let alpha_uv = vec2<f32>(
             fract(in.uv.x + in.params.y * 0.9),
-            clamp(1.0 - in.uv.y, 0.01, 0.99),
+            clamp(in.uv.y, 0.01, 0.99),
         );
         let splash_a = textureSampleLevel(particle_tex, particle_sampler, alpha_uv, 7, 0.0).a;
         alpha *= splash_a;
@@ -228,6 +229,13 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
         vec3<f32>(0.008, 0.012, 0.022),
         smoothstep(0.15, 1.0, night),
     );
-    let final_rgb = mix(rgb, fog_lin, fog_factor);
-    return vec4<f32>(clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(alpha, 0.0, 0.92));
+    var out_rgb = clamp(mix(rgb, fog_lin, fog_factor), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (frame.sun_dir.w > 0.5) {
+        out_rgb = vec3<f32>(
+            select(1.055 * pow(max(out_rgb.r, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * out_rgb.r, out_rgb.r <= 0.0031308),
+            select(1.055 * pow(max(out_rgb.g, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * out_rgb.g, out_rgb.g <= 0.0031308),
+            select(1.055 * pow(max(out_rgb.b, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * out_rgb.b, out_rgb.b <= 0.0031308),
+        );
+    }
+    return vec4<f32>(out_rgb, clamp(alpha, 0.0, 0.92));
 }

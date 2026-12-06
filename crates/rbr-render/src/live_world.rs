@@ -1319,28 +1319,52 @@ fn vs_flare(in: VsIn) -> VsOut {
     return out;
 }
 
+fn linear_to_srgb_1d(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
+}
+
+fn encode_if_non_srgb(rgb_in: vec3<f32>) -> vec3<f32> {
+    let rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (frame.sun_dir.w > 0.5) {
+        return vec3<f32>(
+            linear_to_srgb_1d(rgb.r),
+            linear_to_srgb_1d(rgb.g),
+            linear_to_srgb_1d(rgb.b),
+        );
+    }
+    return rgb;
+}
+
 @fragment
 fn fs_flare(in: VsOut) -> @location(0) vec4<f32> {
     let s_sun = textureSample(sunflare_tex, flare_sampler, in.uv);
     let s_ref = textureSample(refl_flare_tex, flare_sampler, in.uv);
+    // Decode sRGB flare vertex colours to linear before modulating sRGB-sampled textures (`Audit C M9a`).
+    let lin_col = pow(max(in.color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
     if (in.tex_kind >= 0.5) {
         // Retail `Textures/reflection_flare.tga` (`HedgeHog3D.dll!0x10018670`):
         // white RGB + downward-tapering alpha streak.
         let a = s_ref.a * in.color.a;
-        let rgb = in.color.rgb * s_ref.rgb * a;
+        let rgb = encode_if_non_srgb(lin_col * s_ref.rgb * a);
         return vec4<f32>(rgb, clamp(a, 0.0, 1.0));
     }
     // Retail `Textures/flare/sunflare02.dds` (`HedgeHog3D.dll!0x100707bb`, `0x10016fd0`):
     // radial RGB glow on black background (`A=255`).
-    let rgb = in.color.rgb * s_sun.rgb * in.color.a;
-    let peak = max(rgb.r, max(rgb.g, rgb.b));
-    return vec4<f32>(rgb, clamp(peak, 0.0, 1.0));
+    let rgb_lin = lin_col * s_sun.rgb * in.color.a;
+    let peak = max(rgb_lin.r, max(rgb_lin.g, rgb_lin.b));
+    return vec4<f32>(encode_if_non_srgb(rgb_lin), clamp(peak, 0.0, 1.0));
 }
 "#;
 
 const DROP_SHADOW_SHADER_WGSL: &str = r#"
 struct FrameUniform {
     view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    cascade_view_proj: array<mat4x4<f32>, 3>,
+    cascade_splits: vec4<f32>,
+    eye_pos: vec4<f32>,
+    sun_dir: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -1372,6 +1396,11 @@ fn vs_drop_shadow(in: VsIn) -> VsOut {
     return out;
 }
 
+fn ds_linear_to_srgb_1d(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
+}
+
 @fragment
 fn fs_drop_shadow(in: VsOut) -> @location(0) vec4<f32> {
     let s = textureSample(drop_shadow_tex, drop_shadow_sampler, in.uv);
@@ -1379,7 +1408,15 @@ fn fs_drop_shadow(in: VsOut) -> @location(0) vec4<f32> {
     if (a <= 0.002) {
         discard;
     }
-    return vec4<f32>(s.rgb, a);
+    var rgb = clamp(s.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (frame.sun_dir.w > 0.5) {
+        rgb = vec3<f32>(
+            ds_linear_to_srgb_1d(rgb.r),
+            ds_linear_to_srgb_1d(rgb.g),
+            ds_linear_to_srgb_1d(rgb.b),
+        );
+    }
+    return vec4<f32>(rgb, a);
 }
 "#;
 
@@ -1827,8 +1864,9 @@ impl LiveWorldRenderer {
                 depth_compare: wgpu::CompareFunction::GreaterEqual,
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState {
-                    constant: -2,
-                    slope_scale: -1.0,
+                    // Reversed-Z (`GreaterEqual`): positive bias pulls the decal toward camera (`Audit C M2`).
+                    constant: 2,
+                    slope_scale: 1.0,
                     clamp: 0.0,
                 },
             }),
@@ -2227,13 +2265,14 @@ impl LiveWorldRenderer {
         car_light_damage: CarLightDamageState,
         headlight_damage: [f32; 2],
         wetness: f32,
+        ground_grid: Option<&[[f32; 5]; 9]>,
         start_clock_matrix: Option<Mat4>,
         start_clock_state: StartClockDisplayState,
     ) {
         self.flare_verts_cpu.clear();
         let cam_right = camera.right();
         let cam_up = camera.up_vector();
-        let car_ground_y = car_body_mat.w_axis.y;
+        let fallback_ground_y = car_body_mat.w_axis.y;
         let mut count = 0usize;
 
         // Emit start-clock red/green launch traffic light additive flare FIRST (`HedgeHog3D.dll!0x10070b20`)
@@ -2388,40 +2427,52 @@ impl LiveWorldRenderer {
             count += 1;
 
             if wetness > 0.25 && count < MAX_LIGHT_FLARES {
-                let cam_dist = (camera.eye - world_pos).length();
-                let stretch = (cam_dist * 0.12).clamp(0.28, 1.35);
-                // Keep width horizontal (`Vec3::Y × to_cam`) so the reflection never collapses
-                // under 90° camera roll, and offset horizontally toward camera so `base_pt.y`
-                // stays strictly above `car_ground_y` even for low-slung bumper cameras.
-                let horiz_right = Vec3::Y.cross(to_cam).normalize_or(cam_right);
-                let horiz_to_cam = Vec3::new(to_cam.x, 0.0, to_cam.z).normalize_or_zero();
-                let rx = horiz_right * (half * 0.85);
-                let bottom_y = car_ground_y + 0.03;
-                let top_y = bottom_y + stretch * 0.65;
-                let base_pt = Vec3::new(world_pos.x, bottom_y, world_pos.z) + horiz_to_cam * 0.10;
-                let top_pt = Vec3::new(world_pos.x, top_y, world_pos.z) + horiz_to_cam * 0.10;
-                let refl_alpha = alpha * wetness * 0.28;
-                let rcol = [
-                    flare.color_rgb[0],
-                    flare.color_rgb[1],
-                    flare.color_rgb[2],
-                    refl_alpha,
-                ];
-                let r_corners = [
-                    (base_pt - rx, [0.0, 1.0]),
-                    (base_pt + rx, [1.0, 1.0]),
-                    (top_pt + rx, [1.0, 0.0]),
-                    (top_pt - rx, [0.0, 0.0]),
-                ];
-                for (p, uv) in r_corners {
-                    self.flare_verts_cpu.push(FlareVertex {
-                        position: p.to_array(),
-                        uv,
-                        color: rcol,
-                        tex_kind: 1.0,
-                    });
+                // Anchor wet-road light reflection on probed terrain Y beneath front/rear end
+                // (`Audit C L2`) and attenuate smoothly when airborne over jumps.
+                let probed_ground_y = ground_grid.map_or(fallback_ground_y, |g| {
+                    let row = if flare.pos[2] < 0.0 { 0 } else { 8 };
+                    let gy = g[row][2];
+                    if gy.is_finite() { gy } else { fallback_ground_y }
+                });
+                let air_height = (world_pos.y - probed_ground_y).max(0.0);
+                let air_fade = (1.0 - (air_height - 1.0).max(0.0) * 0.85).clamp(0.0, 1.0);
+                if air_fade > 0.02 {
+                    let cam_dist = (camera.eye - world_pos).length();
+                    let stretch = (cam_dist * 0.12).clamp(0.28, 1.35);
+                    // Keep width horizontal (`Vec3::Y × to_cam`) so the reflection never collapses
+                    // under 90° camera roll, and offset horizontally toward camera so `base_pt.y`
+                    // stays strictly above `probed_ground_y` even for low-slung bumper cameras.
+                    let horiz_right = Vec3::Y.cross(to_cam).normalize_or(cam_right);
+                    let horiz_to_cam = Vec3::new(to_cam.x, 0.0, to_cam.z).normalize_or_zero();
+                    let rx = horiz_right * (half * 0.85);
+                    let bottom_y = probed_ground_y + 0.03;
+                    let top_y = bottom_y + stretch * 0.65;
+                    let base_pt =
+                        Vec3::new(world_pos.x, bottom_y, world_pos.z) + horiz_to_cam * 0.10;
+                    let top_pt = Vec3::new(world_pos.x, top_y, world_pos.z) + horiz_to_cam * 0.10;
+                    let refl_alpha = alpha * wetness * 0.28 * air_fade;
+                    let rcol = [
+                        flare.color_rgb[0],
+                        flare.color_rgb[1],
+                        flare.color_rgb[2],
+                        refl_alpha,
+                    ];
+                    let r_corners = [
+                        (base_pt - rx, [0.0, 1.0]),
+                        (base_pt + rx, [1.0, 1.0]),
+                        (top_pt + rx, [1.0, 0.0]),
+                        (top_pt - rx, [0.0, 0.0]),
+                    ];
+                    for (p, uv) in r_corners {
+                        self.flare_verts_cpu.push(FlareVertex {
+                            position: p.to_array(),
+                            uv,
+                            color: rcol,
+                            tex_kind: 1.0,
+                        });
+                    }
+                    count += 1;
                 }
-                count += 1;
             }
         }
 

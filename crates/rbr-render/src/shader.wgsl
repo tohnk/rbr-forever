@@ -260,6 +260,25 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
     return out;
 }
 
+fn linear_to_srgb_1d(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
+}
+
+fn finish_ldr_output(rgb_in: vec3<f32>, alpha: f32) -> vec4<f32> {
+    var rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    // `frame.sun_dir.w > 0.5` signals a non-sRGB LDR target (`Rgba8Unorm`/`Bgra8Unorm`),
+    // where software sRGB encoding replaces hardware sRGB conversion (`Audit C M9b`).
+    if (frame.sun_dir.w > 0.5) {
+        rgb = vec3<f32>(
+            linear_to_srgb_1d(rgb.r),
+            linear_to_srgb_1d(rgb.g),
+            linear_to_srgb_1d(rgb.b),
+        );
+    }
+    return vec4<f32>(rgb, alpha);
+}
+
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     // Reconstruct world-space view ray from reversed-Z NDC (z=0.9 near -> z=0.1 far).
@@ -289,7 +308,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
             col = mix(col, night_sky, smoothstep(0.0, 1.0, night))
                 + vec3<f32>(0.11, 0.045, 0.015) * dusk_bell * (1.0 - t);
         }
-        return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        return finish_ldr_output(col, 1.0);
     }
 
     let elev = clamp(dir.y, 0.0, 1.0);
@@ -310,7 +329,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         * (1.0 - smoothstep(0.15, 0.70, night));
     col += vec3<f32>(1.0, 0.92, 0.78) * sun_vis * (pow(sun_dot, 24.0) * 0.25 + pow(sun_dot, 512.0) * 1.4);
 
-    return vec4<f32>(col, 1.0);
+    return finish_ldr_output(col, 1.0);
 }
 
 // ---- Main Stage & Car Geometry Pass ----
@@ -646,13 +665,14 @@ fn shade_surface(
             cloud_lin = mix(cloud_lin * day_scale_c, vec3<f32>(0.006, 0.008, 0.014), smoothstep(0.35, 1.0, night_c) * 0.65);
         }
         let cloud_alpha = clamp(in.color.a * alpha_in, 0.0, 1.0);
-        return vec4<f32>(clamp(cloud_lin, vec3<f32>(0.0), vec3<f32>(1.0)), cloud_alpha);
+        return finish_ldr_output(cloud_lin, cloud_alpha);
     }
 
     // 3D physical rearview mirror glass (`draw.extra.x > 1.5`): when the live mirror RTT pass is
     // active (`frame.headlight_params.w > 0.5`), pass direct LDR RTT colour through with a subtle
-    // cool anti-glare tint. When mirror RTT is disabled, output a night-adapted dark neutral glass
-    // surface rather than exposing an unshaded daylight interior-atlas texture.
+    // cool anti-glare tint (already sRGB-encoded when `color_format` is non-sRGB). When mirror
+    // RTT is disabled, output a night-adapted dark neutral glass surface rather than exposing an
+    // unshaded daylight interior-atlas texture.
     if (draw.extra.x > 1.5) {
         if (frame.headlight_params.w > 0.5) {
             let tinted = s0.rgb * vec3<f32>(0.94, 0.97, 1.0);
@@ -660,7 +680,7 @@ fn shade_surface(
         }
         let night_m = clamp(frame.headlight_params.y, 0.0, 1.0);
         let day_scale_m = pow(clamp(1.0 - 0.84 * night_m, 0.12, 1.0), 2.2);
-        return vec4<f32>(vec3<f32>(0.05, 0.06, 0.08) * day_scale_m, 1.0);
+        return finish_ldr_output(vec3<f32>(0.05, 0.06, 0.08) * day_scale_m, 1.0);
     }
 
     let n_len2 = dot(in.world_normal, in.world_normal);
@@ -975,11 +995,9 @@ fn shade_surface(
             let tex_srgb_w = pow(max(surface, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
             var w_srgb = clamp(o_d0_w * tex_srgb_w + o_d1_w, vec3<f32>(0.0), vec3<f32>(1.0));
             if (frame.retail_fog_params.w > 0.5) {
-                let o_fog = clamp(
-                    (frame.retail_fog_params.x - view_z) / max(frame.retail_fog_params.x - frame.retail_fog_color.w, 1.0),
-                    0.0,
-                    1.0,
-                );
+                let f_span = frame.retail_fog_params.x - frame.retail_fog_color.w;
+                let safe_span = select(f_span, 1.0, abs(f_span) < 1e-3);
+                let o_fog = clamp((frame.retail_fog_params.x - view_z) / safe_span, 0.0, 1.0);
                 w_srgb = mix(frame.retail_fog_color.rgb, w_srgb, o_fog);
             }
             retail_fog_applied = true;
@@ -1042,7 +1060,9 @@ fn shade_surface(
             if (frame.retail_fog_params.w > 0.5) {
                 let f_start = select(frame.retail_fog_color.w, frame.retail_fog_params.y, is_sky_surf);
                 let f_end = select(frame.retail_fog_params.x, frame.retail_fog_params.z, is_sky_surf);
-                let o_fog = clamp((f_end - view_z) / max(f_end - f_start, 1.0), 0.0, 1.0);
+                let f_span = f_end - f_start;
+                let safe_span = select(f_span, 1.0, abs(f_span) < 1e-3);
+                let o_fog = clamp((f_end - view_z) / safe_span, 0.0, 1.0);
                 srgb_out = mix(frame.retail_fog_color.rgb, srgb_out, o_fog);
             }
             retail_fog_applied = true;
@@ -1149,7 +1169,9 @@ fn shade_surface(
             if (frame.retail_fog_params.w > 0.5) {
                 let f_start = frame.retail_fog_color.w;
                 let f_end = frame.retail_fog_params.x;
-                let fog_t = 1.0 - clamp((f_end - view_z) / max(f_end - f_start, 1.0), 0.0, 1.0);
+                let f_span = f_end - f_start;
+                let safe_span = select(f_span, 1.0, abs(f_span) < 1e-3);
+                let fog_t = 1.0 - clamp((f_end - view_z) / safe_span, 0.0, 1.0);
                 let fog_day = pow(frame.retail_fog_color.rgb, vec3<f32>(2.2)) * day_scale;
                 let fog_lin = mix(fog_day, vec3<f32>(0.005, 0.007, 0.014), smoothstep(0.0, 1.0, night));
                 final_rgb = mix(lit_rgb, fog_lin, fog_t);
@@ -1168,7 +1190,7 @@ fn shade_surface(
     }
 
     // Faithful DirectX 8.1 retail LDR saturate (no HDR post-process, bloom, or synthetic tonemap).
-    return vec4<f32>(clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+    return finish_ldr_output(final_rgb, alpha);
 }
 
 fn sample_car_glass_cracks(uv1: vec2<f32>, uv2: vec2<f32>, wear_flags: u32) -> vec4<f32> {
@@ -1206,10 +1228,12 @@ fn sample_car_glass_cracks(uv1: vec2<f32>, uv2: vec2<f32>, wear_flags: u32) -> v
 @fragment
 fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let btb_mode = u32(draw.extra.w + 0.5);
+    let wear_flags = u32(draw.inst_flags.w + 0.5);
+    let mod_vcol_alpha = (wear_flags & 4096u) != 0u;
     let uv0_eff = select(in.uv0, in.uv0 + in.uv2 * frame.env_params.w, btb_mode == 6u);
     let s0 = textureSample(tex0, tex_sampler, uv0_eff);
     var surface = s0.rgb * draw.base_color.rgb;
-    var alpha = s0.a * draw.base_color.a;
+    var alpha = s0.a * draw.base_color.a * select(1.0, in.color.a, mod_vcol_alpha);
 
     if (draw.flags.x > 1.5) {
         let s1 = textureSample(tex1, tex_sampler, in.uv1);
@@ -1220,7 +1244,11 @@ fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         let s1 = textureSample(tex1, tex_sampler, uv1_eff);
         let w = clamp(s1.a * in.color.a, 0.0, 1.0);
         surface = mix(surface, s1.rgb, w);
-        alpha = select(1.0, clamp(in.color.a * s0.a * draw.base_color.a, 0.0, 1.0), btb_mode == 6u);
+        alpha = select(
+            1.0,
+            clamp(in.color.a * s0.a * draw.base_color.a, 0.0, 1.0),
+            btb_mode == 6u || mod_vcol_alpha,
+        );
     }
 
     var s2 = vec4<f32>(1.0);
@@ -1242,7 +1270,6 @@ fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         s3 = textureSample(tex3, tex_sampler, in.uv3);
     }
 
-    let wear_flags = u32(draw.inst_flags.w + 0.5);
     var wear_mud_a = 0.0;
     var wear_scrape = vec4<f32>(0.0);
     var wear_glass = vec4<f32>(0.0);

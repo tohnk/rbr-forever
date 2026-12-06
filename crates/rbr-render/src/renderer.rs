@@ -374,6 +374,7 @@ struct SceneGpuResources {
     cutout_alpha_range: Range<usize>,
     transparent_range: Range<usize>,
     car_plastic_range: Range<usize>,
+    reflection_range: Range<usize>,
     instanced_groups: Vec<GpuInstancedGroup>,
     inst_opaque_range: Range<usize>,
     inst_cutout_solid_range: Range<usize>,
@@ -531,6 +532,7 @@ pub struct Renderer {
     rbrhud_phase: RbrHudPhase,
     rbrhud_overlay_pack: RbrHudOverlayPack,
     rbrhud_dt_s: f32,
+    frame_dt_s: f32,
     turntable_renderer: CarTurntableRenderer,
     hud_state: Option<HudState>,
     menu_state: Option<MenuOverlayState>,
@@ -1475,6 +1477,7 @@ impl Renderer {
             rbrhud_phase: RbrHudPhase::InRace,
             rbrhud_overlay_pack: RbrHudOverlayPack::Off,
             rbrhud_dt_s: 0.0,
+            frame_dt_s: 0.0,
             turntable_renderer,
             hud_state: None,
             menu_state: None,
@@ -1633,6 +1636,9 @@ impl Renderer {
         self.windscreen_renderer.reset_for_scene();
         self.live_world_renderer.clear_transient_scene_state();
         self.sun_flare_renderer.reset_for_scene(&self.queue);
+        self.frame_dt_s = 0.0;
+        self.rbrhud_overlay_renderer.reset_timers();
+        self.rbrhud_gauge_renderer.reset_timers();
         self.sun_flares_enabled = scene.game_root.is_some() || scene.atmosphere.scatter_mode >= 1;
         self.car_drop_shadow_ground_grid = None;
         self.car_default_ground_y = if scene.car_initial_body_matrix.w_axis.y.is_finite() {
@@ -1818,7 +1824,10 @@ impl Renderer {
         self.knocked_prop_deltas.clear();
         self.reset_triggered_characters();
         self.reset_fence_cloth();
+        self.hide_car_flip();
+        self.set_rescue_helicopter_state(false, 0.0, glam::Vec3::ZERO, 0.0);
         self.rbrhud_overlay_renderer.reset_timers();
+        self.rbrhud_gauge_renderer.reset_timers();
         self.screen_fade_alpha = 0.0;
         self.env_cubemap.reset_for_scene();
     }
@@ -1836,6 +1845,16 @@ impl Renderer {
         self.rbrhud_phase = phase;
         self.rbrhud_overlay_pack = overlay_pack;
         self.rbrhud_dt_s = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+    }
+
+    /// Provides real-time frame delta time (seconds) for continuous camera-space visual slew
+    /// (such as retail sun-flare occlusion fade in paused Replay Director / FreeFly, `Audit C L1`).
+    pub fn set_frame_dt(&mut self, dt_s: f32) {
+        self.frame_dt_s = if dt_s.is_finite() {
             dt_s.clamp(0.0, 0.25)
         } else {
             0.0
@@ -2449,14 +2468,9 @@ impl Renderer {
     ///
     /// Provenance: hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10067930, rbr_sse_non4gb:0x005e2850
     pub fn set_weather_preset(&mut self, preset: &TrackWeatherPreset) {
-        let prev_night = self.atmosphere.night_dusk_factor;
-        let prev_scatter_mode = self.atmosphere.scatter_mode;
-        let mut atmo = Atmosphere::from_weather_preset(preset);
-        atmo.night_dusk_factor = prev_night;
-        atmo.scatter_mode = prev_scatter_mode;
-        self.atmosphere = atmo;
+        self.atmosphere.apply_weather_preset(preset);
         self.effects_renderer
-            .set_precipitation(preset.kind.is_snow(), atmo.precipitation_intensity);
+            .set_precipitation(preset.kind.is_snow(), self.atmosphere.precipitation_intensity);
     }
 
     /// Selects the directional shadow strategy (`ShadowMode::RetailClassic` vs `ShadowMode::FullCsm`).
@@ -3642,7 +3656,10 @@ impl Renderer {
                 shadow_cascade_count as f32,
             ],
             eye_pos: camera.eye.extend(1.0).to_array(),
-            sun_dir: sun_dir.extend(0.0).to_array(),
+            // `sun_dir.w = 1.0` enables software sRGB encoding on non-sRGB targets (`Audit C M9b`).
+            sun_dir: sun_dir
+                .extend(if self.color_format.is_srgb() { 0.0 } else { 1.0 })
+                .to_array(),
             ambient_color: [
                 atmo.ambient_color[0],
                 atmo.ambient_color[1],
@@ -3784,6 +3801,7 @@ impl Renderer {
             self.car_light_damage,
             self.headlight_damage,
             atmo.wetness,
+            self.car_drop_shadow_ground_grid.as_ref(),
             self.start_clock_matrix,
             self.start_clock_state,
         );
@@ -3869,6 +3887,8 @@ impl Renderer {
                     face_u.view_proj = face_vp.to_cols_array_2d();
                     face_u.inv_view_proj = face_vp.inverse().to_cols_array_2d();
                     face_u.eye_pos = env_cube_probe_pos.extend(1.0).to_array();
+                    // Env cubemap is linear `Rgba16Float` — never software sRGB-encode it.
+                    face_u.sun_dir[3] = 0.0;
                     face_u.shadow_params[0] = 0.0;
                     face_u.env_params = [0.0, 0.0, 0.0, self.water_anim_time_s];
                     face_u.cam_fwd = [
@@ -5170,6 +5190,26 @@ impl Renderer {
                 scene_gpu.sky_cutout_range.clone(),
             );
 
+            // 1c. Pre-terrain `.lbs` `(1, 7)` `CHH_KReflectionObject` lake/sky reflections
+            //     (`HedgeHog3D.dll!0x1007566b -> 0x10030da0`, `0x10057bb5`, `Audit C R2`):
+            //     drawn in exact `.lbs` authoring order (`WATERBOWL`/`REFLEXSKY` before
+            //     `WATER_REFLECTION`/`REFLECTION`) with `ZWrite = false` and `SRCALPHA/INVSRCALPHA`
+            //     so opaque terrain clips reflections to the lake cutout and `(1, 8)` `LbsWater`
+            //     always blends cleanly on top in `2e`.
+            if !scene_gpu.reflection_range.is_empty() {
+                let mut refl_pipe_bound = false;
+                submit_static_main(
+                    &mut pass,
+                    &mut stats,
+                    &self.transparent_pipeline,
+                    &mut refl_pipe_bound,
+                    &mut scene_vb_bound,
+                    &mut cur_tex_set,
+                    &mut cur_uniform_offset,
+                    scene_gpu.reflection_range.clone(),
+                );
+            }
+
             // 2a. `opaque_pipeline` (`opaque` + `inst_opaque` + `dynamic_props`)
             let mut opq_pipe_bound = false;
             submit_static_main(
@@ -5789,10 +5829,19 @@ impl Renderer {
         // with same-frame `20×20` depth-buffer occlusion compute pass & additive dazzle veil
         // (`HedgeHog3D.dll!0x100729c0..0x100744d5`); suppressed during menus/loading overlays.
         if self.sun_flares_enabled && !overlay_active {
-            let flare_sun_dir = if atmo.scatter_mode >= 1 {
+            // Classic `.lbs` (`scatter_mode == 1`) uses Hoffman-Preetham `sun_dir_c41`; BTB &
+            // legacy use `sun_dir` (`Audit C M5`).
+            let flare_sun_dir = if atmo.scatter_mode == 1 {
                 glam::Vec3::from(atmo.scattering.sun_dir_c41)
             } else {
                 sun_dir
+            };
+            // Always supply real frame dt for `Fade Speed = 2.0/s` occlusion slewing even when
+            // paused in Replay Director, FreeFly, or non-RBRHUD callers via `set_frame_dt` (`Audit C L1`).
+            let sun_dt_s = if self.rbrhud_dt_s > 0.0 {
+                self.rbrhud_dt_s
+            } else {
+                self.frame_dt_s
             };
             self.sun_flare_renderer.render(
                 &self.queue,
@@ -5806,7 +5855,7 @@ impl Renderer {
                 flare_sun_dir,
                 atmo.car_shadow_alpha,
                 atmo.night_dusk_factor,
-                self.rbrhud_dt_s,
+                sun_dt_s,
             );
         }
 
@@ -5876,7 +5925,16 @@ impl Renderer {
             self.rbrhud_dt_s,
             rbrhud_overlay_visible,
         );
+        let rbrhud_cov = if rbrhud_overlay_visible
+            && self.rbrhud_overlay_pack != RbrHudOverlayPack::Off
+        {
+            self.rbrhud_overlay_renderer.active_coverage()
+        } else {
+            crate::rbrhud::RbrHudOverlayCoverage::default()
+        };
+        self.hud_renderer.set_rbrhud_coverage(rbrhud_cov);
         self.rbrhud_dt_s = 0.0;
+        self.frame_dt_s = 0.0;
 
         if self.hud_state.is_some()
             || self.menu_state.is_some()
@@ -6132,6 +6190,7 @@ const fn draw_bucket_index(layer: RenderLayer, alpha_cutout: bool, car_plastic_o
         (RenderLayer::Sky, true) => 3,      // sky_cutout -> superbowl_cutout_pipeline
         (RenderLayer::Cutout | RenderLayer::Opaque, true) => 4, // cutout_alpha -> cutout_pipeline
         (RenderLayer::Transparent, _) => 5, // transparent -> transparent_pipeline
+        (RenderLayer::Reflection, _) => 7, // pre-terrain ordered reflection -> transparent_pipeline
     }
 }
 
@@ -6457,16 +6516,22 @@ fn build_scene_gpu_resources(
         });
     }
     pending_draws.sort_by_key(|p| {
-        (
-            p.bucket,
-            p.gpu.tex_set_idx,
-            p.gpu.uniform_offset,
-            p.gpu.vertex_offset,
-            p.gpu.first_index,
-        )
+        if p.bucket == 7 {
+            // Preserve exact `.lbs` authoring order (`WATERBOWL`/`REFLEXSKY` first, then
+            // `WATER_REFLECTION`/`REFLECTION`) matching `HedgeHog3D.dll!0x10030eb0..0x10030ed3`.
+            (p.bucket, p.orig_draw_idx, 0u32, 0i32, 0u32)
+        } else {
+            (
+                p.bucket,
+                p.gpu.tex_set_idx,
+                p.gpu.uniform_offset,
+                p.gpu.vertex_offset,
+                p.gpu.first_index,
+            )
+        }
     });
 
-    let mut bucket_counts = [0usize; 7];
+    let mut bucket_counts = [0usize; 8];
     for p in &pending_draws {
         bucket_counts[p.bucket as usize] += 1;
     }
@@ -6477,6 +6542,7 @@ fn build_scene_gpu_resources(
     let b4 = b3.end..b3.end + bucket_counts[4];
     let b5 = b4.end..b4.end + bucket_counts[5];
     let b6 = b5.end..b5.end + bucket_counts[6];
+    let b7 = b6.end..b6.end + bucket_counts[7];
 
     let mut char_draw_indices: Vec<Vec<usize>> = vec![Vec::new(); scene.animated_characters.len()];
     let mut orig_draw_to_sorted: Vec<Option<usize>> = vec![None; scene.draws.len()];
@@ -6748,6 +6814,7 @@ fn build_scene_gpu_resources(
         cutout_alpha_range: b4,
         transparent_range: b5,
         car_plastic_range: b6,
+        reflection_range: b7,
         instanced_groups,
         inst_opaque_range: ib0,
         inst_cutout_solid_range: ib1,

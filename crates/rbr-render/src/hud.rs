@@ -1677,6 +1677,7 @@ pub(crate) struct HudRenderer {
     vertices: Vec<HudVertex>,
     indices: Vec<u32>,
     ui_locale: UiLocaleLabels,
+    rbrhud_coverage: crate::rbrhud::RbrHudOverlayCoverage,
 }
 
 impl HudRenderer {
@@ -1980,7 +1981,12 @@ impl HudRenderer {
             vertices: Vec::with_capacity(1024),
             indices: Vec::with_capacity(1536),
             ui_locale: UiLocaleLabels::default(),
+            rbrhud_coverage: crate::rbrhud::RbrHudOverlayCoverage::default(),
         }
+    }
+
+    pub(crate) fn set_rbrhud_coverage(&mut self, coverage: crate::rbrhud::RbrHudOverlayCoverage) {
+        self.rbrhud_coverage = coverage;
     }
 
     fn create_quad_buffers(device: &wgpu::Device, quad_capacity: usize) -> (wgpu::Buffer, wgpu::Buffer) {
@@ -2147,11 +2153,15 @@ impl HudRenderer {
                 let mirror_rect = crate::mirror::virtual_mirror_rect(sw, sh, cfg.hud_scale);
                 let mirror_bot = mirror_rect[1] + mirror_rect[3];
 
-                let rbrhud_active = cfg.rbrhud_overlay_pack
+                let rbrhud_pack_on = cfg.rbrhud_overlay_pack
                     != crate::rbrhud::RbrHudOverlayPack::Off
                     && hud.dash_mode != HudDashMode::Off;
+                let rbrhud_covers_timer = rbrhud_pack_on && self.rbrhud_coverage.covers_timer;
+                let rbrhud_covers_dash = rbrhud_pack_on && self.rbrhud_coverage.covers_dash;
+                let rbrhud_covers_countdown =
+                    rbrhud_pack_on && self.rbrhud_coverage.covers_countdown;
                 let timer_drawn =
-                    !rbrhud_active && hud.dash_mode != HudDashMode::Off && cfg.show_timer;
+                    !rbrhud_covers_timer && hud.dash_mode != HudDashMode::Off && cfg.show_timer;
                 let pn_drawn = cfg.show_pacenotes && hud.pacenote.is_some();
                 let telem_drawn = cfg.show_telemetry_graph
                     && hud.stage_results.is_none()
@@ -2181,7 +2191,7 @@ impl HudRenderer {
                 {
                     draw_telemetry_graph_panel(&mut b, telem, rect, top_s);
                 }
-                let effective_dash = if cfg.show_dash && !rbrhud_active {
+                let effective_dash = if cfg.show_dash && !rbrhud_covers_dash {
                     hud.dash_mode
                 } else {
                     HudDashMode::Off
@@ -2236,7 +2246,7 @@ impl HudRenderer {
                 } else {
                     20.0 * base_s
                 };
-                let countdown_drawn = if !rbrhud_active
+                let countdown_drawn = if !rbrhud_covers_countdown
                     && self.countdown_available
                     && hud.pause_menu.is_none()
                     && hud.stage_results.is_none()

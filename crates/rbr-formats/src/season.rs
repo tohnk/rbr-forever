@@ -168,7 +168,12 @@ fn parse_mm_ss_cc(s: &str) -> Option<f32> {
     let min: f32 = parts[0].trim().parse().ok()?;
     let sec: f32 = parts[1].trim().parse().ok()?;
     let cs: f32 = parts[2].trim().parse().ok()?;
-    Some(min * 60.0 + sec + cs * 0.01)
+    if !min.is_finite() || !sec.is_finite() || !cs.is_finite() || min < 0.0 || sec < 0.0 || cs < 0.0
+    {
+        return None;
+    }
+    let total = min * 60.0 + sec + cs * 0.01;
+    (total.is_finite() && total >= 0.0).then_some(total)
 }
 
 /// One AI competitor profile parsed from `Misc/ai/aidrv.ini`.
@@ -890,7 +895,10 @@ impl AiSimConfig {
                 trk.sections[0].par_cum_s,
                 trk.sections[1].par_cum_s,
                 trk.sections[2].par_cum_s,
-            ) && cp1_s > 0.0
+            ) && cp1_s.is_finite()
+                && cp2_s.is_finite()
+                && finish_s.is_finite()
+                && cp1_s > 0.0
                 && cp2_s > cp1_s
                 && finish_s > cp2_s
             {
@@ -1003,7 +1011,10 @@ impl AiThemeTimes {
                     cols.get(c0).and_then(|s| parse_mm_ss_cc(s)),
                     cols.get(c1).and_then(|s| parse_mm_ss_cc(s)),
                     cols.get(c2).and_then(|s| parse_mm_ss_cc(s)),
-                ) && cp1_s > 0.0
+                ) && cp1_s.is_finite()
+                    && cp2_s.is_finite()
+                    && finish_s.is_finite()
+                    && cp1_s > 0.0
                     && cp2_s > cp1_s
                     && finish_s > cp2_s
                 {
@@ -1931,5 +1942,10 @@ ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
         assert_eq!(custom.author, "Tester");
         assert_eq!(custom.roster.drivers[0].name, "Ace Driver");
         assert_eq!(custom.available_levels, vec![0, 33]);
+
+        // Audit C L14: Reject non-finite or negative `MM:SS:CC` strings in `parse_mm_ss_cc`.
+        assert_eq!(parse_mm_ss_cc("inf:00:00"), None);
+        assert_eq!(parse_mm_ss_cc("NaN:00:00"), None);
+        assert_eq!(parse_mm_ss_cc("-1:00:00"), None);
     }
 }

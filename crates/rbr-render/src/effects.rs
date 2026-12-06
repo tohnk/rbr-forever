@@ -508,10 +508,16 @@ impl EffectsRenderer {
         self.rng_state = 0x5EED_CAFE_1234_5678;
     }
 
-    /// Breaks continuous skidmark ribbon anchors across a vehicle teleport (Call-for-Help /
-    /// spectator recovery) without erasing previously laid skidmarks.
+    /// Breaks continuous skidmark & water-splash ribbon anchors across a vehicle teleport
+    /// (Call-for-Help / Quick Rewind / spectator recovery) without erasing previously laid skidmarks.
     pub(crate) fn break_skid_anchors(&mut self) {
         self.wheel_anchors = [None; 4];
+        for s in &mut self.splash_sheets {
+            s.clear();
+        }
+        self.splash_flow = [0.0; 4];
+        self.splash_push_accum = [0.0; 4];
+        self.active_splash_indices = 0;
     }
 
     #[must_use]

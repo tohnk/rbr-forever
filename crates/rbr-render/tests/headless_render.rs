@@ -3961,7 +3961,7 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
     );
 
     r_ov.set_rbrhud_telemetry(
-        ov_telem,
+        ov_telem.clone(),
         RbrHudPhase::InRace,
         RbrHudOverlayPack::RallyClean,
         0.5,
@@ -3977,6 +3977,87 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
         rc_delta > 200,
         "RallyClean.ini overlay must visibly render onto frame (delta={rc_delta})"
     );
+
+    // M14: Cycling back to `Off` must immediately drop cached 2D overlay atlas VRAM to `0`.
+    r_ov.set_rbrhud_telemetry(
+        ov_telem.clone(),
+        RbrHudPhase::InRace,
+        RbrHudOverlayPack::Off,
+        0.016,
+    );
+    let _ = r_ov.render_to_rgba8(320, 180, &ov_cam).expect("off overlay clear");
+    assert_eq!(
+        r_ov.rbrhud_overlay_cached_atlas_count(),
+        0,
+        "Audit C M14: cycling back to Off must free cached 2D overlay atlas textures"
+    );
+
+    // M15: Partial `RoadbookRecce` pack (no dash/timer/countdown elements) must NOT suppress
+    // built-in HUD digidash/timer quads (`last_hud_quad_count() >= 20`).
+    let hud_cfg = rbr_render::HudCustomization {
+        rbrhud_overlay_pack: RbrHudOverlayPack::RoadbookRecce,
+        ..rbr_render::HudCustomization::default()
+    };
+    let hud_partial = rbr_render::HudState {
+        stage_name: "HARWOOD".to_string(),
+        surface_name: "GRAVEL".to_string(),
+        race_time_text: "00:42.37".to_string(),
+        penalty_text: None,
+        progress_01: 0.62,
+        distance_remaining_m: 380.0,
+        distance_driven_m: 620.0,
+        speed_kmh: 138.0,
+        engine_rpm: 6400.0,
+        redline_rpm: 7500.0,
+        shift_upshift_rpm: None,
+        is_top_gear: false,
+        turbo_boost_01: 0.5,
+        engine_temp_c: 90.0,
+        gear_label: "5".to_string(),
+        auto_shift: false,
+        throttle: 0.85,
+        brake: 0.0,
+        handbrake: 0.0,
+        steer: 0.0,
+        ffb_output: 0.0,
+        off_track: false,
+        call_for_help_penalty_s: 10.0,
+        call_for_help_key_label: "F".to_string(),
+        camera_label: "CHASE".to_string(),
+        input_label: "KB".to_string(),
+        audio_label: "FMOD".to_string(),
+        dash_mode: rbr_render::HudDashMode::Digidash,
+        warnings: rbr_render::HudWarnings::default(),
+        virtual_mirror_active: false,
+        digidash_layout: None,
+        minidash_layout: None,
+        mechanical_alert: None,
+        pause_menu: None,
+        stage_results: None,
+        pacenote: None,
+        banner: None,
+        replay_theater: None,
+        pacenote_editor: None,
+        fidelity_mode: rbr_render::FidelityMode::AuthenticNgp75,
+        practice_badge: rbr_render::HudPracticeBadge::default(),
+        hud_config: hud_cfg,
+        telemetry_graph: None,
+        countdown_overlay: None,
+    };
+    r_ov.set_hud(Some(hud_partial));
+    r_ov.set_rbrhud_telemetry(
+        ov_telem,
+        RbrHudPhase::InRace,
+        RbrHudOverlayPack::RoadbookRecce,
+        0.5,
+    );
+    let _ = r_ov.render_to_rgba8(320, 180, &ov_cam).expect("roadbook recce");
+    assert!(
+        r_ov.last_hud_quad_count() >= 20,
+        "Audit C M15: RoadbookRecce must keep built-in driving HUD quads active (got {})",
+        r_ov.last_hud_quad_count()
+    );
+    r_ov.set_hud(None);
 
     // 5. Retail non-RBRHUD car (`XSARA`): zero gauge targets, zero emissive mask regressions.
     if root.join("Cars/XSARA/XSARA.sgc").is_file() {
@@ -4796,4 +4877,170 @@ fn retail_car_drop_shadow_classic_shadow_mode_sun_flares_and_water_splash_sheets
         0,
         "water splash sheets must expire cleanly to 0 indices after >0.60s dry driving"
     );
+}
+
+#[test]
+fn audit_c_r2_hoffman_sky_non_srgb_and_reflection_preterrain_order_gpu() {
+    use rbr_render::scene::CAR_WEAR_FLAG_MODULATE_VCOL_ALPHA;
+    use rbr_render::{DrawSurface, GpuVertex, LodClass, RenderLayer, RendererConfig};
+
+    // 1. R2-M1: Hoffman-Preetham `fs_sky` early return (`scatter_mode == 1`) must software
+    //    sRGB-encode on non-sRGB targets (`Rgba8Unorm`) to match hardware `Rgba8UnormSrgb`.
+    let mut sky_scene = SceneData::new();
+    sky_scene.atmosphere.scatter_mode = 1;
+    sky_scene.atmosphere.sun_to_dir = Vec3::new(0.45, 0.52, 0.72).normalize();
+    sky_scene.atmosphere.scattering.sun_dir_c41 = sky_scene.atmosphere.sun_to_dir.to_array();
+    let cam_sky = Camera::look_at(Vec3::new(0.0, 2.0, 0.0), Vec3::new(10.0, 6.0, 20.0), 60.0);
+
+    let mut r_srgb = Renderer::new_headless_with_config(
+        &sky_scene,
+        RendererConfig {
+            color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            ..RendererConfig::default()
+        },
+    )
+    .expect("srgb sky renderer");
+    r_srgb.set_sun_flares_enabled(false);
+    let img_srgb = r_srgb.render_to_rgba8(64, 64, &cam_sky).expect("srgb sky render");
+
+    let mut r_unorm = Renderer::new_headless_with_config(
+        &sky_scene,
+        RendererConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            ..RendererConfig::default()
+        },
+    )
+    .expect("unorm sky renderer");
+    r_unorm.set_sun_flares_enabled(false);
+    let img_unorm = r_unorm.render_to_rgba8(64, 64, &cam_sky).expect("unorm sky render");
+
+    let mid = (32 * 64 + 32) * 4;
+    let srgb_px = [img_srgb[mid], img_srgb[mid + 1], img_srgb[mid + 2]];
+    let unorm_px = [img_unorm[mid], img_unorm[mid + 1], img_unorm[mid + 2]];
+    assert!(
+        srgb_px[0] > 40 || srgb_px[1] > 40 || srgb_px[2] > 40,
+        "Hoffman-Preetham sky must be visibly bright (got srgb={srgb_px:?})"
+    );
+    for ch in 0..3 {
+        let diff = (i32::from(srgb_px[ch]) - i32::from(unorm_px[ch])).abs();
+        assert!(
+            diff <= 3,
+            "R2-M1: Hoffman-Preetham fs_sky on Rgba8Unorm must match Rgba8UnormSrgb (ch={ch}, srgb={srgb_px:?}, unorm={unorm_px:?})"
+        );
+    }
+
+    // 2. R2-M2: Pre-terrain `RenderLayer::Reflection` draws strictly in authoring order
+    //    (`refl_bg` blue at z=10 first, `refl_fg` green at z=20 second -> green wins despite
+    //    being farther!), clipped by `Opaque` terrain (left half -> red wins), and overlaid by
+    //    `Transparent` water (right half, red alpha=0.5 at z=25 -> blends over green reflection
+    //    despite being farther than both reflections!).
+    let mut rscene = SceneData::new();
+    rscene.atmosphere.fog_start = 10_000.0;
+    rscene.atmosphere.fog_end = 20_000.0;
+    rscene.atmosphere.scatter_mode = 0;
+
+    let push_quad = |s: &mut SceneData,
+                     x0: f32,
+                     x1: f32,
+                     y0: f32,
+                     y1: f32,
+                     z: f32,
+                     color: [f32; 4],
+                     layer: RenderLayer| {
+        let vbase = s.vertices.len() as u32;
+        let ibase = s.indices.len() as u32;
+        let corners = [
+            [x0, y0, z],
+            [x1, y0, z],
+            [x1, y1, z],
+            [x0, y1, z],
+        ];
+        for p in corners {
+            s.vertices.push(GpuVertex {
+                position: p,
+                normal: [0.0, 0.0, -1.0],
+                color,
+                uv0: [0.5, 0.5],
+                uv1: [0.5, 0.5],
+                uv2: [0.0, 0.0],
+                uv3: [0.0, 0.0],
+                weights: [0.0, 0.0],
+            });
+        }
+        // Clockwise winding in LH Y-up (`+X` right, `+Y` up, looking `+Z`) so `Opaque` passes backface culling.
+        s.indices.extend_from_slice(&[0, 3, 2, 0, 2, 1]);
+        s.draws.push(DrawSurface {
+            layer,
+            lod: LodClass::Always,
+            bounds_center: [(x0 + x1) * 0.5, (y0 + y1) * 0.5, z].into(),
+            bounds_min: [x0, y0, z - 0.1].into(),
+            bounds_max: [x1, y1, z + 0.1].into(),
+            vertex_offset: vbase,
+            first_index: ibase,
+            index_count: 6,
+            tex0: 0,
+            lit: false,
+            base_color: [1.0, 1.0, 1.0, color[3]],
+            car_wear_flags: if layer == RenderLayer::Reflection {
+                CAR_WEAR_FLAG_MODULATE_VCOL_ALPHA
+            } else {
+                0
+            },
+            ..DrawSurface::default()
+        });
+    };
+
+    // Authored 1st: blue WATERBOWL reflection closer at z=10.
+    push_quad(&mut rscene, -20.0, 20.0, -20.0, 20.0, 10.0, [0.0, 0.0, 1.0, 1.0], RenderLayer::Reflection);
+    // Authored 2nd: green WATER_REFLECTION farther at z=20 (must paint OVER blue!).
+    push_quad(&mut rscene, -20.0, 20.0, -20.0, 20.0, 20.0, [0.0, 1.0, 0.0, 1.0], RenderLayer::Reflection);
+    // Opaque terrain covering left half (`x < 0`) at z=15 (must clip both reflections!).
+    push_quad(&mut rscene, -20.0, 0.0, -20.0, 20.0, 15.0, [1.0, 0.0, 0.0, 1.0], RenderLayer::Opaque);
+    // Transparent water (50% red) covering right half (`x > 0`) farther at z=25 (must paint OVER green!).
+    push_quad(&mut rscene, 0.0, 20.0, -20.0, 20.0, 25.0, [1.0, 0.0, 0.0, 0.5], RenderLayer::Transparent);
+
+    let cam_r = Camera::look_at(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 10.0), 60.0);
+    let mut r_refl = Renderer::new_headless(&rscene).expect("reflection renderer");
+    r_refl.set_sun_flares_enabled(false);
+    let img_r = r_refl.render_to_rgba8(64, 64, &cam_r).expect("reflection render");
+
+    // In LH Y-up looking down `+Z`, `-X` is screen-left (`col = 16`, opaque red terrain) and
+    // `+X` is screen-right (`col = 48`, lake hole: green reflection + 50% red water).
+    let left_px = &img_r[(32 * 64 + 16) * 4..(32 * 64 + 16) * 4 + 3];
+    let right_px = &img_r[(32 * 64 + 48) * 4..(32 * 64 + 48) * 4 + 3];
+    assert!(
+        left_px[0] > 140 && left_px[1] < 25 && left_px[2] < 25,
+        "R2-M2: opaque terrain must clip pre-terrain reflection (terrain_px={left_px:?})"
+    );
+    assert!(
+        right_px[0] > 90 && right_px[1] > 90 && right_px[2] < 25,
+        "R2-M2: authoring-ordered green reflection must overwrite closer blue reflection AND semi-transparent water must composite on top (lake_px={right_px:?})"
+    );
+
+    // 3. Shipped `.lbs` reflection stage check (`Maps/track-44_E` or `Maps/track-71_M`).
+    if let Some(root) = game_root() {
+        for stage_rel in ["Maps/track-44_E", "Maps/track-71_M"] {
+            if !root.join(format!("{stage_rel}.lbs")).is_file() {
+                continue;
+            }
+            let st = load_stage(&root, &StageLoadOptions::new(stage_rel)).expect("load refl stage");
+            let refl_count = st
+                .draws
+                .iter()
+                .filter(|d| d.layer == RenderLayer::Reflection)
+                .count();
+            assert!(
+                refl_count > 0,
+                "R2-M2: {stage_rel} (1, 7) reflection_faces must emit RenderLayer::Reflection draws"
+            );
+            assert!(
+                !st.draws.iter().any(|d| {
+                    d.layer == RenderLayer::Transparent
+                        && (d.car_wear_flags & CAR_WEAR_FLAG_MODULATE_VCOL_ALPHA) != 0
+                }),
+                "R2-M2: {stage_rel} reflection_faces must not be placed in distance-sorted RenderLayer::Transparent"
+            );
+            break;
+        }
+    }
 }

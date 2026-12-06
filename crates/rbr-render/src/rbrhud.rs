@@ -151,13 +151,18 @@ pub enum RbrHudPhase {
 #[derive(Debug, Clone)]
 pub struct RbrHudTelemetrySnapshot {
     pub speed_kph: f32,
+    /// True ground speed magnitude (`|v_world|` km/h, `RBRHUD.dll!0x103a7ba0`).
+    pub ground_speed_kph: f32,
     pub rpm: f32,
     pub rpm_limit: f32,
     /// RBRHUD gear encoding (`0 = R, 1 = N, 2 = 1st, 3 = 2nd, ...`).
     pub gear_rbrhud: u8,
     /// Target upshift RPM for the current gear (`0.0` when disabled / top gear).
     pub gear_upshift_rpm: f32,
+    /// Target downshift RPM for the current gear (`RBRHUD.dll!0x103961b0`).
+    pub gear_downshift_rpm: f32,
     pub coolant_temp_c: f32,
+    pub radiator_coolant_temp_c: f32,
     pub oil_temp_c: f32,
     pub oil_pressure_bar: f32,
     pub battery_level_01: f32,
@@ -166,6 +171,10 @@ pub struct RbrHudTelemetrySnapshot {
     pub engine_off: bool,
     pub handbrake_on: bool,
     pub wheel_lock: bool,
+    /// Peak longitudinal/combined tyre slip magnitude (`0.0..=1.0`, `RBRHUD.dll!0x10393b40`).
+    pub wheel_slip: f32,
+    /// Wall-clock local/UTC seconds since midnight (`0.0..86400.0`, `SystemTime*`).
+    pub system_time_s: f32,
     pub headlights_on: bool,
     pub wipers_on: bool,
     /// Normalized processed pedals (`0.0..=1.0`).
@@ -235,19 +244,24 @@ impl Default for RbrHudTelemetrySnapshot {
     fn default() -> Self {
         Self {
             speed_kph: 0.0,
+            ground_speed_kph: 0.0,
             rpm: 1000.0,
             rpm_limit: 7500.0,
             gear_rbrhud: 1,
             gear_upshift_rpm: 6800.0,
+            gear_downshift_rpm: 0.0,
             coolant_temp_c: 88.0,
+            radiator_coolant_temp_c: 82.0,
             oil_temp_c: 94.0,
             oil_pressure_bar: 3.5,
             battery_level_01: 1.0,
-            turbo_pressure_bar: 1.0,
+            turbo_pressure_bar: 0.0,
             fuel_liters: 40.0,
             engine_off: false,
             handbrake_on: false,
             wheel_lock: false,
+            wheel_slip: 0.0,
+            system_time_s: 43_200.0,
             headlights_on: false,
             wipers_on: false,
             throttle: 0.0,
@@ -348,10 +362,17 @@ impl RbrHudTelemetrySnapshot {
 
         match key.trim().to_ascii_lowercase().as_str() {
             "speedkph" | "speedkmh" => Some(self.speed_kph.abs()),
+            "groundspeedkph" | "groundspeedkmh" => Some(if self.ground_speed_kph > 0.0 {
+                self.ground_speed_kph.abs()
+            } else {
+                self.speed_kph.abs()
+            }),
             "speedmph" => Some(self.speed_kph.abs() * 0.621_371_2),
             "rpm" => Some(self.rpm.max(0.0)),
             "rpmpercent" => Some((self.rpm.max(0.0) / rpm_lim * 100.0).clamp(0.0, 120.0)),
             "enginerpmlimit" => Some(rpm_lim),
+            // Retail `RBRHUD.dll!0x1039b5d0/0x1039b640`: signed `rpm - rpm_limit`.
+            "rpmlimit" => Some(self.rpm.max(0.0) - rpm_lim),
             "gear" => Some(f32::from(self.gear_rbrhud)),
             // Retail `0x1039d4e0`: signed `rpm - gear_upshift_rpm` (guarded by `upshift_rpm != 0`).
             "upshift" => Some(if self.gear_upshift_rpm > 1.0 {
@@ -359,8 +380,16 @@ impl RbrHudTelemetrySnapshot {
             } else {
                 -10_000.0
             }),
+            // Retail `RBRHUD.dll!0x10396280`: `downshift_rpm[gear] - rpm` guarded by `downshift_rpm != 0`.
+            "downshift" => Some(if self.gear_downshift_rpm > 1.0 {
+                self.gear_downshift_rpm - self.rpm.max(0.0)
+            } else {
+                0.0
+            }),
             "coolanttemperaturec" | "watertempc" => Some(self.coolant_temp_c),
             "coolanttemperaturef" | "watertempf" => Some(self.coolant_temp_c * 1.8 + 32.0),
+            "radiatorcoolanttemperaturec" => Some(self.radiator_coolant_temp_c),
+            "radiatorcoolanttemperaturef" => Some(self.radiator_coolant_temp_c * 1.8 + 32.0),
             "coolanttemperaturewarning" => {
                 Some(if self.coolant_temp_c > 120.0 { 1.0 } else { 0.0 })
             }
@@ -370,18 +399,65 @@ impl RbrHudTelemetrySnapshot {
             "oilpressurebar" => Some(self.oil_pressure_bar),
             "oilpressurepsi" => Some(self.oil_pressure_bar * 14.503_774),
             "oilpressurewarning" => Some(if self.oil_pressure_bar < 0.8 { 1.0 } else { 0.0 }),
-            "batterylevel" | "batteryvoltage" => Some(self.battery_level_01),
+            "batterylevel" => Some(self.battery_level_01.clamp(0.0, 1.0)),
+            // Retail `RBRHUD.dll!0x103946c0`: alternator `14.5 V` while engine running, else
+            // `10.4 + battery_level_01 * 2.4` (`10.4..12.8 V`, `Audit C M12`).
+            "batteryvoltage" => Some(if !self.engine_off {
+                14.5
+            } else {
+                self.battery_level_01.clamp(0.0, 1.0) * 2.4 + 10.4
+            }),
             "batterylevelwarning" => {
                 Some(if self.battery_level_01 < 0.833 { 1.0 } else { 0.0 })
             }
-            "turbopressurebar" | "boostbar" => Some(self.turbo_pressure_bar),
-            "turbopressurepsi" | "boostpsi" => Some(self.turbo_pressure_bar * 14.503_774),
+            "turbopressurebar" | "boostbar" => Some(self.turbo_pressure_bar.max(0.0)),
+            "turbopressurepsi" | "boostpsi" => Some(self.turbo_pressure_bar.max(0.0) * 14.503_774),
             "fuel" | "fuellevel" | "fuelliters" => Some(self.fuel_liters),
             "engineoff" => Some(if self.engine_off { 1.0 } else { 0.0 }),
+            "engineon" => Some(if self.engine_off { 0.0 } else { 1.0 }),
             "handbrakeon" => Some(if self.handbrake_on { 1.0 } else { 0.0 }),
             "wheellock" => Some(if self.wheel_lock { 1.0 } else { 0.0 }),
+            "wheelslip" => Some(if self.wheel_slip.is_finite() {
+                self.wheel_slip.clamp(0.0, 2.0)
+            } else {
+                0.0
+            }),
             "headlightson" | "lights" => Some(if self.headlights_on { 1.0 } else { 0.0 }),
             "wiperson" => Some(if self.wipers_on { 1.0 } else { 0.0 }),
+            "systemtime" => {
+                let t = if self.system_time_s.is_finite() {
+                    self.system_time_s.rem_euclid(86_400.0)
+                } else {
+                    0.0
+                };
+                Some(t)
+            }
+            "systemtimehours" => {
+                let t = if self.system_time_s.is_finite() {
+                    self.system_time_s.rem_euclid(86_400.0)
+                } else {
+                    0.0
+                };
+                Some((t / 3600.0).floor())
+            }
+            "systemtimeminutes" => {
+                let t = if self.system_time_s.is_finite() {
+                    self.system_time_s.rem_euclid(86_400.0)
+                } else {
+                    0.0
+                };
+                Some(((t % 3600.0) / 60.0).floor())
+            }
+            "systemtimeseconds" => {
+                let t = if self.system_time_s.is_finite() {
+                    self.system_time_s.rem_euclid(86_400.0)
+                } else {
+                    0.0
+                };
+                Some((t % 60.0).floor())
+            }
+            "racetimeminutes" => Some(self.race_time_s.max(0.0) / 60.0),
+            "racetimeseconds" => Some(self.race_time_s.max(0.0) % 60.0),
             "inputthrottleprocessed" | "inputthrottle" | "throttle" => {
                 Some(self.throttle.clamp(0.0, 1.0))
             }
@@ -446,12 +522,16 @@ impl RbrHudTelemetrySnapshot {
         }
     }
 
-    /// Evaluates a boolean truthy condition (`RBRHUD.dll!0x1039d4e0` for `UpShift` `>= 0`).
+    /// Evaluates a boolean truthy condition (`RBRHUD.dll!0x1039d4e0` for `UpShift` `>= 0`,
+    /// `0x103962e0` for `DownShift` `rpm <= downshift_rpm` with `downshift_rpm != 0`).
     #[must_use]
     pub fn eval_bool(&self, key: &str) -> bool {
         let low = key.trim().to_ascii_lowercase();
         if low == "upshift" {
             return self.gear_upshift_rpm > 1.0 && self.rpm >= self.gear_upshift_rpm;
+        }
+        if low == "downshift" {
+            return self.gear_downshift_rpm > 1.0 && self.rpm.max(0.0) <= self.gear_downshift_rpm;
         }
         if let Some(v) = self.eval_numeric(&low) {
             return v.abs() > 1e-4;
@@ -465,6 +545,28 @@ impl RbrHudTelemetrySnapshot {
     /// Evaluates a predicate against this telemetry snapshot.
     #[must_use]
     pub fn eval_predicate(&self, key: &str, pred: &RbrHudPredicate) -> bool {
+        let low = key.trim().to_ascii_lowercase();
+        if low == "downshift" {
+            // Retail `RBRHUD.dll!CTelemetryDownShift` (`0x10396280..0x10396322`, `Audit C R2`):
+            // guarded by `downshift_rpm != 0`:
+            // - `Truthy` (`0x103962e0`): `rpm <= downshift_rpm`
+            // - `Threshold(th)` (`0x10396310`): `rpm <= downshift_rpm + th` (e.g. Porsche GT3 RGT `-3900`)
+            // - `Limit(lim)` (`0x103962f0`): `rpm >= downshift_rpm + lim`
+            let rpm = self.rpm.max(0.0);
+            let ds = self.gear_downshift_rpm;
+            return match pred {
+                RbrHudPredicate::Truthy => ds > 1.0 && rpm <= ds,
+                RbrHudPredicate::Threshold(th) => ds > 1.0 && rpm <= ds + *th,
+                RbrHudPredicate::Limit(lim) => ds > 1.0 && rpm >= ds + *lim,
+                RbrHudPredicate::EqualNum(target) => {
+                    ds > 1.0 && ((ds - rpm) - *target).abs() < 1e-3
+                }
+                RbrHudPredicate::Range { min, max } => {
+                    ds > 1.0 && rpm >= ds + *min && rpm <= ds + *max
+                }
+                RbrHudPredicate::EqualStr(_) => false,
+            };
+        }
         match pred {
             RbrHudPredicate::Truthy => self.eval_bool(key),
             RbrHudPredicate::Threshold(th) => self.eval_numeric(key).is_some_and(|v| v >= *th),
@@ -530,8 +632,20 @@ impl RbrHudTelemetrySnapshot {
             self.damage_clutch
         } else if low.contains("diff") {
             self.damage_diff
-        } else if low.contains("battery") || low.contains("alternator") || low.contains("starter") {
+        } else if low.contains("brake") {
+            self.damage_brakes
+                .into_iter()
+                .max()
+                .unwrap_or(1)
+        } else if low.contains("battery")
+            || low.contains("alternator")
+            || low.contains("starter")
+            || low.contains("electrical")
+            || low.contains("ecu")
+        {
             self.damage_battery
+        } else if low.contains("hydraulic") {
+            self.damage_steering.max(self.damage_gearbox)
         } else if low.contains("exhaust") {
             self.damage_exhaust
         } else if low.contains("steer") {
@@ -545,7 +659,12 @@ impl RbrHudTelemetrySnapshot {
             || low.contains("piston")
         {
             self.damage_engine
-        } else if low.contains("rear") || low.contains("trunk") || low.contains("boot") {
+        } else if low.contains("rear")
+            || low.contains("trunk")
+            || low.contains("boot")
+            || low.contains("wing")
+            || low.contains("spoiler")
+        {
             self.damage_body_rear
         } else if low.contains("left") || low.contains("doorl") {
             self.damage_body_left
@@ -1305,33 +1424,47 @@ pub fn emit_drawables_triangles(
                         total_w += space_w;
                     }
                 }
-                let mut cursor_x = match justification {
-                    RbrHudJustification::Left => base_x,
-                    RbrHudJustification::Center => base_x - total_w * 0.5,
-                    RbrHudJustification::Right => base_x - total_w,
+                // Retail `RBRHUD.dll!0x1031bd9f..0x1031bdf3` -> `DrawString` (`0x103f6830`):
+                // rotate both glyph quads and per-glyph baseline advance vectors by `rotation_deg`.
+                let rot_deg = if d.common.rotation_deg.is_finite() {
+                    d.common.rotation_deg
+                } else {
+                    0.0
+                };
+                let (sin_r, cos_r) = rot_deg.to_radians().sin_cos();
+                let mut offset = match justification {
+                    RbrHudJustification::Left => 0.0,
+                    RbrHudJustification::Center => -total_w * 0.5,
+                    RbrHudJustification::Right => -total_w,
                 };
                 for ch in text.chars() {
                     if let Some(gr) = font_def.glyph_rect(ch) {
                         let gw = gr.w * sx;
                         let gh = gr.h * sy;
+                        let gx = base_x + offset * cos_r;
+                        let gy = base_y + offset * sin_r;
                         push_rect_quad(
                             out_verts,
-                            cursor_x,
-                            base_y,
+                            gx,
+                            gy,
                             gw,
                             gh,
                             gr,
-                            0.0,
-                            None,
+                            rot_deg,
+                            if rot_deg.abs() > 1e-4 {
+                                Some([0.0, 0.0])
+                            } else {
+                                None
+                            },
                             color,
                             inv_aw,
                             inv_ah,
                             params.target_w,
                             params.target_h,
                         );
-                        cursor_x += gw;
+                        offset += gw;
                     } else if ch == ' ' {
-                        cursor_x += space_w;
+                        offset += space_w;
                     }
                 }
             }
@@ -1394,14 +1527,24 @@ fn push_rect_quad(
     out.extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
 }
 
-/// Ray from center `(0, 0)` at clockwise angle `deg` (where `0°` = top `(0, -1)`) intersected
-/// with the unit square `[-1, 1] × [-1, 1]`, returning normalized `[-1, 1]` coordinates.
-fn unit_square_perimeter_point(deg: f32) -> [f32; 2] {
-    let rad = deg.to_radians();
-    let dx = rad.sin();
-    let dy = -rad.cos();
-    let scale = 1.0 / dx.abs().max(dy.abs()).max(1e-6);
-    [dx * scale, dy * scale]
+/// Exact `RBRHUD.dll!0x103f6b50..0x103f6d70` (`DrawPie`) linear quad-perimeter mapping in
+/// normalized `[0, 1] × [0, 1]` UV/box coordinates starting at **`0°` = bottom-left `(0, 1)`**
+/// (7:30 o'clock) and sweeping clockwise:
+/// - `0..90`: left edge `(0, 1 - a/90)`
+/// - `90..180`: top edge `((a - 90)/90, 0)`
+/// - `180..270`: right edge `(1, (a - 180)/90)`
+/// - `270..360`: bottom edge `(1 - (a - 270)/90, 1)`
+fn unit_square_perimeter_uv01(deg: f32) -> [f32; 2] {
+    let a = deg.rem_euclid(360.0);
+    if a < 90.0 {
+        [0.0, 1.0 - a / 90.0]
+    } else if a < 180.0 {
+        [(a - 90.0) / 90.0, 0.0]
+    } else if a < 270.0 {
+        [1.0, (a - 180.0) / 90.0]
+    } else {
+        [1.0 - (a - 270.0) / 90.0, 1.0]
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1431,11 +1574,11 @@ fn push_pie_fan(
     };
     let mut angles = Vec::with_capacity(8);
     angles.push(lo);
-    // Insert every square corner angle `45 + 90*k` strictly inside `(lo, hi)`.
-    let k_start = ((lo - 45.0) / 90.0).floor() as i32;
-    let k_end = ((hi - 45.0) / 90.0).ceil() as i32;
+    // Insert every quad corner angle `90 * k` (`0°=BL, 90°=TL, 180°=TR, 270°=BR`) strictly inside `(lo, hi)`.
+    let k_start = (lo / 90.0).floor() as i32;
+    let k_end = (hi / 90.0).ceil() as i32;
     for k in k_start..=k_end {
-        let a = 45.0 + 90.0 * k as f32;
+        let a = 90.0 * k as f32;
         if a > lo + 1e-3 && a < hi - 1e-3 {
             angles.push(a);
         }
@@ -1453,11 +1596,11 @@ fn push_pie_fan(
     };
 
     let make_vert = |deg: f32| -> RbrHudVertex {
-        let [nx, ny] = unit_square_perimeter_point(deg);
-        let px = cx + nx * (w * 0.5);
-        let py = cy + ny * (h * 0.5);
-        let u = (uv_rect.x + (nx * 0.5 + 0.5) * uv_rect.w) * inv_aw;
-        let v = (uv_rect.y + (ny * 0.5 + 0.5) * uv_rect.h) * inv_ah;
+        let [ux, uy] = unit_square_perimeter_uv01(deg);
+        let px = x + ux * w;
+        let py = y + uy * h;
+        let u = (uv_rect.x + ux * uv_rect.w) * inv_aw;
+        let v = (uv_rect.y + uy * uv_rect.h) * inv_ah;
         RbrHudVertex {
             pos: px_to_clip(px, py, target_w, target_h),
             uv: [u, v],
@@ -2016,6 +2159,12 @@ impl RbrHudGaugeRenderer {
         self.active_mode = mode.clamp(1, self.max_mode.max(1));
     }
 
+    pub fn reset_timers(&mut self) {
+        for tgt in &mut self.targets {
+            tgt.eval_state.reset();
+        }
+    }
+
     /// Updates all active 3D cockpit gauge RTs (`DirtyRegion` copy + batched 2D draw pass).
     pub fn render_frame(
         &mut self,
@@ -2213,15 +2362,27 @@ struct CachedOverlayAtlasGpu {
 }
 
 struct ActiveOverlayElement {
+    element_rel: String,
     xpos: f32,
     ypos: f32,
     scale: f32,
     opacity: f32,
     transition_in: RbrHudTransition,
+    transition_out: RbrHudTransition,
     element: RbrHudElement,
     atlas: RbrHudAtlas,
     atlas_tex_path: PathBuf,
     eval_state: RbrHudEvalState,
+}
+
+/// Which built-in HUD widget groups are actively covered by the currently loaded 2D RBRHUD
+/// overlay preset (`Audit C M15`), so partial packs (`RallyClean*`, `RoadbookRecce`) and vanilla
+/// installs without `Plugins/RBRHUD/` never lose uncovered built-in HUD widgets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RbrHudOverlayCoverage {
+    pub covers_dash: bool,
+    pub covers_timer: bool,
+    pub covers_countdown: bool,
 }
 
 /// GPU 2D screen-space renderer for RSF `Plugins/RBRHUD/Overlays/*.ini` presets.
@@ -2239,6 +2400,9 @@ pub(crate) struct RbrHudOverlayRenderer {
     loaded_key: Option<(RbrHudOverlayPack, RbrHudPhase)>,
     elements: Vec<ActiveOverlayElement>,
     phase_elapsed_s: f32,
+    /// Outgoing phase elements fading out via `transitionout=fade` (`Audit C L6`).
+    outgoing_elements: Vec<ActiveOverlayElement>,
+    outgoing_elapsed_s: f32,
     /// Lazy GPU texture cache keyed by canonicalized atlas image path (`0` entries when `Off`).
     atlas_cache: BTreeMap<PathBuf, CachedOverlayAtlasGpu>,
     pub last_vertex_count: usize,
@@ -2298,6 +2462,8 @@ impl RbrHudOverlayRenderer {
             loaded_key: None,
             elements: Vec::new(),
             phase_elapsed_s: 0.0,
+            outgoing_elements: Vec::new(),
+            outgoing_elapsed_s: 0.0,
             atlas_cache: BTreeMap::new(),
             last_vertex_count: 0,
             scratch_verts: Vec::new(),
@@ -2317,11 +2483,15 @@ impl RbrHudOverlayRenderer {
         self.config = root.map(RbrHudConfig::load_or_default).unwrap_or_default();
         self.loaded_key = None;
         self.elements.clear();
+        self.outgoing_elements.clear();
+        self.outgoing_elapsed_s = 0.0;
         self.atlas_cache.clear();
     }
 
     pub fn reset_timers(&mut self) {
         self.phase_elapsed_s = 0.0;
+        self.outgoing_elements.clear();
+        self.outgoing_elapsed_s = 0.0;
         for el in &mut self.elements {
             el.eval_state.reset();
         }
@@ -2331,17 +2501,78 @@ impl RbrHudOverlayRenderer {
         self.atlas_cache.len()
     }
 
+    /// Classifies which built-in HUD widget groups (`dash`, `timer`, `countdown`) are provided by
+    /// the currently loaded 2D RBRHUD overlay elements (`Audit C M15`).
+    #[must_use]
+    pub fn active_coverage(&self) -> RbrHudOverlayCoverage {
+        let mut cov = RbrHudOverlayCoverage::default();
+        for el in &self.elements {
+            let rel_low = el.element_rel.to_ascii_lowercase();
+            if rel_low.contains("digidash") || rel_low.contains("tacho") {
+                cov.covers_dash = true;
+            }
+            if rel_low.contains("timer") {
+                cov.covers_timer = true;
+            }
+            if rel_low.contains("countdown") {
+                cov.covers_countdown = true;
+            }
+            for d in &el.element.drawables {
+                let data_key = match &d.kind {
+                    RbrHudDrawableKind::Simple { data, .. }
+                    | RbrHudDrawableKind::Rotating { data, .. }
+                    | RbrHudDrawableKind::Expanding { data, .. }
+                    | RbrHudDrawableKind::Pie { data, .. }
+                    | RbrHudDrawableKind::Colour { data, .. } => Some(data.as_str()),
+                    RbrHudDrawableKind::Number { data, .. } => data.as_deref(),
+                    RbrHudDrawableKind::Permanent { .. }
+                    | RbrHudDrawableKind::Static { .. }
+                    | RbrHudDrawableKind::Damage { .. } => None,
+                };
+                if let Some(k) = data_key {
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "rpm" | "rpmpercent" | "speedkph" | "speedkmh" | "speedmph" | "gear" => {
+                            cov.covers_dash = true;
+                        }
+                        "racetime" | "racetimeminutes" | "racetimeseconds" => {
+                            cov.covers_timer = true;
+                        }
+                        "countdowntimer" | "countdownended" => {
+                            cov.covers_countdown = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        cov
+    }
+
     fn ensure_loaded(&mut self, pack: RbrHudOverlayPack, phase: RbrHudPhase) {
         if pack == RbrHudOverlayPack::Off {
             self.loaded_key = None;
             self.elements.clear();
+            self.outgoing_elements.clear();
+            self.outgoing_elapsed_s = 0.0;
+            self.atlas_cache.clear();
             return;
         }
         if self.loaded_key == Some((pack, phase)) {
             return;
         }
+        let same_pack_phase_change = self.loaded_key.is_some_and(|(p, ph)| p == pack && ph != phase);
         self.loaded_key = Some((pack, phase));
-        self.elements.clear();
+        self.outgoing_elements.clear();
+        self.outgoing_elapsed_s = 0.0;
+        if same_pack_phase_change {
+            for el in self.elements.drain(..) {
+                if el.transition_out == RbrHudTransition::Fade {
+                    self.outgoing_elements.push(el);
+                }
+            }
+        } else {
+            self.elements.clear();
+        }
         self.phase_elapsed_s = 0.0;
 
         let Some(root) = self.game_root.as_deref() else {
@@ -2393,11 +2624,13 @@ impl RbrHudOverlayRenderer {
             };
             let draw_len = element.drawables.len();
             self.elements.push(ActiveOverlayElement {
+                element_rel: entry.element_rel,
                 xpos: entry.xpos,
                 ypos: entry.ypos,
                 scale: entry.scale,
                 opacity: entry.opacity,
                 transition_in: entry.transition_in,
+                transition_out: entry.transition_out,
                 element,
                 atlas,
                 atlas_tex_path,
@@ -2476,11 +2709,15 @@ impl RbrHudOverlayRenderer {
         visible: bool,
     ) {
         self.last_vertex_count = 0;
-        if !visible || pack == RbrHudOverlayPack::Off || viewport.0 == 0 || viewport.1 == 0 {
+        if pack == RbrHudOverlayPack::Off {
+            self.ensure_loaded(pack, phase);
+            return;
+        }
+        if !visible || viewport.0 == 0 || viewport.1 == 0 {
             return;
         }
         self.ensure_loaded(pack, phase);
-        if self.elements.is_empty() {
+        if self.elements.is_empty() && self.outgoing_elements.is_empty() {
             return;
         }
         let dt = if dt_s.is_finite() {
@@ -2495,10 +2732,76 @@ impl RbrHudOverlayRenderer {
             }
             _ => self.config.race_overlay_transition_time_s,
         };
+        if !self.outgoing_elements.is_empty() {
+            self.outgoing_elapsed_s += dt;
+            if trans_time <= 1e-3 || self.outgoing_elapsed_s >= trans_time {
+                self.outgoing_elements.clear();
+            }
+        }
         let safe = compute_safe_box_16_9(viewport.0 as f32, viewport.1 as f32);
 
         self.scratch_verts.clear();
         let mut batches: Vec<(PathBuf, usize, usize)> = Vec::new();
+
+        // Render outgoing `transitionout=fade` elements first (`Audit C L6`), then incoming elements.
+        let out_alpha_scale = if trans_time > 1e-3 {
+            (1.0 - self.outgoing_elapsed_s / trans_time).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        for el in &mut self.outgoing_elements {
+            if out_alpha_scale <= 0.001 {
+                continue;
+            }
+            let Some((atlas_w, atlas_h)) = Self::ensure_atlas_gpu(
+                device,
+                queue,
+                &self.bgl,
+                &self.sampler,
+                &self.uniform_buf,
+                &mut self.atlas_cache,
+                &el.atlas_tex_path,
+            ) else {
+                continue;
+            };
+            let ([ox, oy], elem_scale) =
+                overlay_element_origin_and_scale(safe, el.xpos, el.ypos, el.scale);
+            let v_start = self.scratch_verts.len();
+            emit_drawables_triangles(
+                &el.element.drawables,
+                &el.element.effects,
+                &el.atlas,
+                telem,
+                &mut el.eval_state,
+                dt,
+                RbrHudDrawSurfaceParams {
+                    target_w: viewport.0 as f32,
+                    target_h: viewport.1 as f32,
+                    atlas_w: atlas_w as f32,
+                    atlas_h: atlas_h as f32,
+                    origin_x: ox,
+                    origin_y: oy,
+                    elem_scale_x: elem_scale,
+                    elem_scale_y: elem_scale,
+                    opacity: el.opacity * out_alpha_scale,
+                    active_mode: 1,
+                    auto_hide_when_no_damage: el.element.auto_hide_when_no_damage,
+                    auto_hide_time_s: el.element.auto_hide_time_s,
+                },
+                &mut self.scratch_verts,
+            );
+            let v_end = self.scratch_verts.len();
+            if v_end > v_start {
+                if let Some(last) = batches.last_mut()
+                    && last.0 == el.atlas_tex_path
+                    && last.2 == v_start
+                {
+                    last.2 = v_end;
+                } else {
+                    batches.push((el.atlas_tex_path.clone(), v_start, v_end));
+                }
+            }
+        }
 
         for el in &mut self.elements {
             let Some((atlas_w, atlas_h)) = Self::ensure_atlas_gpu(
@@ -2946,5 +3249,172 @@ mod tests {
         assert_eq!(applied, 1, "only 1 valid rect should apply; inverted and zero-height skipped");
         assert_eq!(dst[0], 200, "top-left pixel migrated from src");
         assert_eq!(dst[(7 * 8 + 7) * 4], 10, "bottom-right pixel untouched");
+    }
+
+    #[test]
+    fn audit_c_rbrhud_missing_vars_pie_bottom_left_mapping_and_rotated_numbers() {
+        // 1. All 12 newly wired retail RBRHUD variables evaluate cleanly (`Audit C H3`).
+        let snap = RbrHudTelemetrySnapshot {
+            speed_kph: 100.0,
+            ground_speed_kph: 96.5,
+            rpm: 6850.0,
+            rpm_limit: 7000.0,
+            gear_downshift_rpm: 2800.0,
+            radiator_coolant_temp_c: 84.5,
+            wheel_slip: 0.32,
+            engine_off: false,
+            race_time_s: 125.5,
+            system_time_s: 36_615.0, // 10:10:15
+            ..Default::default()
+        };
+        assert_eq!(snap.eval_numeric("EngineOn"), Some(1.0));
+        assert_eq!(snap.eval_numeric("GroundSpeedKPH"), Some(96.5));
+        assert_eq!(snap.eval_numeric("RadiatorCoolantTemperatureC"), Some(84.5));
+        assert_eq!(snap.eval_numeric("WheelSlip"), Some(0.32));
+        assert_eq!(snap.eval_numeric("RPMLimit"), Some(-150.0));
+        assert_eq!(snap.eval_numeric("DownShift"), Some(2800.0 - 6850.0));
+        // 1a. Retail `DownShift` predicate semantics (`RBRHUD.dll!0x10396280..0x10396322`, `Audit C R2`):
+        //     matches shipped `PORSCHE_GT3_RGT/Cosworth/config1.ini [lowrpmlight]` (`threshold = -3900.0`)
+        //     with `downshift_rpm == 0.0` guard in Reverse/Neutral/1st gear.
+        let ds_low = RbrHudTelemetrySnapshot {
+            rpm: 2000.0,
+            gear_downshift_rpm: 6000.0,
+            ..Default::default()
+        };
+        let ds_mid = RbrHudTelemetrySnapshot {
+            rpm: 2500.0,
+            gear_downshift_rpm: 6000.0,
+            ..Default::default()
+        };
+        let ds_high = RbrHudTelemetrySnapshot {
+            rpm: 6500.0,
+            gear_downshift_rpm: 6000.0,
+            ..Default::default()
+        };
+        let ds_zero = RbrHudTelemetrySnapshot {
+            rpm: 0.0,
+            gear_downshift_rpm: 0.0,
+            ..Default::default()
+        };
+        assert!(ds_low.eval_predicate("DownShift", &RbrHudPredicate::Threshold(-3900.0)));
+        assert!(!ds_mid.eval_predicate("DownShift", &RbrHudPredicate::Threshold(-3900.0)));
+        assert!(ds_mid.eval_predicate("DownShift", &RbrHudPredicate::Truthy));
+        assert!(!ds_high.eval_predicate("DownShift", &RbrHudPredicate::Truthy));
+        assert!(ds_mid.eval_predicate("DownShift", &RbrHudPredicate::Limit(-3500.0)));
+        assert!(!ds_low.eval_predicate("DownShift", &RbrHudPredicate::Limit(-3500.0)));
+        assert!(!ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Truthy));
+        assert!(!ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Threshold(-3900.0)));
+        assert!(!ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Threshold(500.0)));
+        assert!(!ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Limit(-1000.0)));
+        assert_eq!(ds_zero.eval_numeric("DownShift"), Some(0.0));
+        assert!((snap.eval_numeric("RaceTimeMinutes").unwrap() - (125.5 / 60.0)).abs() < 1e-4);
+        assert!((snap.eval_numeric("RaceTimeSeconds").unwrap() - 5.5).abs() < 1e-4);
+        assert_eq!(snap.eval_numeric("SystemTime"), Some(36_615.0));
+        assert_eq!(snap.eval_numeric("SystemTimeHours"), Some(10.0));
+        assert_eq!(snap.eval_numeric("SystemTimeMinutes"), Some(10.0));
+        assert_eq!(snap.eval_numeric("SystemTimeSeconds"), Some(15.0));
+
+        // 1b. Retail `BatteryVoltage` (`14.5 V` engine running, `10.4 + level * 2.4` engine off,
+        // `Audit C M12`) and gauge `TurboPressureBar` (`0.0` default, `Audit C M13`).
+        assert_eq!(snap.eval_numeric("BatteryLevel"), Some(1.0));
+        assert_eq!(snap.eval_numeric("BatteryVoltage"), Some(14.5));
+        assert_eq!(snap.eval_numeric("TurboPressureBar"), Some(0.0));
+        let off_snap = RbrHudTelemetrySnapshot {
+            engine_off: true,
+            battery_level_01: 0.5,
+            turbo_pressure_bar: 1.25,
+            ..Default::default()
+        };
+        assert!((off_snap.eval_numeric("BatteryVoltage").unwrap() - 11.6).abs() < 1e-4);
+        assert_eq!(off_snap.eval_numeric("BatteryLevel"), Some(0.5));
+        assert!((off_snap.eval_numeric("TurboPressureBar").unwrap() - 1.25).abs() < 1e-4);
+
+        // 2. `DrawPie` (`RBRHUD.dll!0x103f6b50`) starts at 0° = bottom-left (0, 1) and sweeps
+        //    linearly across 90°=TL (0,0), 180°=TR (1,0), 270°=BR (1,1) (`Audit C H4`).
+        assert_eq!(unit_square_perimeter_uv01(0.0), [0.0, 1.0]);
+        assert_eq!(unit_square_perimeter_uv01(45.0), [0.0, 0.5]);
+        assert_eq!(unit_square_perimeter_uv01(90.0), [0.0, 0.0]);
+        assert_eq!(unit_square_perimeter_uv01(135.0), [0.5, 0.0]);
+        assert_eq!(unit_square_perimeter_uv01(180.0), [1.0, 0.0]);
+        assert_eq!(unit_square_perimeter_uv01(270.0), [1.0, 1.0]);
+        let mut pie_verts = Vec::new();
+        push_pie_fan(
+            &mut pie_verts,
+            0.0,
+            0.0,
+            100.0,
+            100.0,
+            RbrHudRect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 },
+            0.0,
+            180.0,
+            [1.0; 4],
+            0.01,
+            0.01,
+            100.0,
+            100.0,
+        );
+        // 0°..180° crosses exactly one quad corner (90° = TL) -> 2 triangles (6 verts).
+        assert_eq!(pie_verts.len(), 6);
+        assert!((pie_verts[1].uv[0] - 0.0).abs() < 1e-5 && (pie_verts[1].uv[1] - 1.0).abs() < 1e-5);
+        assert!((pie_verts[2].uv[0] - 0.0).abs() < 1e-5 && (pie_verts[2].uv[1] - 0.0).abs() < 1e-5);
+        assert!((pie_verts[5].uv[0] - 1.0).abs() < 1e-5 && (pie_verts[5].uv[1] - 0.0).abs() < 1e-5);
+
+        // 3. Rotated `type = Number` advances glyphs along `(cos 90°, sin 90°) = (0, +1)` (`Audit C H5`).
+        let mut atlas = RbrHudAtlas {
+            texture_rel: String::new(),
+            objects: BTreeMap::new(),
+            fonts: BTreeMap::new(),
+        };
+        atlas.fonts.insert(
+            "f".to_string(),
+            rbr_formats::rbrhud::RbrHudFont::SimpleFont(RbrHudRect {
+                x: 0.0,
+                y: 0.0,
+                w: 130.0, // 10 px per cell across 13 SimpleFont cells
+                h: 20.0,
+            }),
+        );
+        let num_d = RbrHudDrawable {
+            common: RbrHudDrawableCommon {
+                name: "rot_num".to_string(),
+                mode: 0,
+                xpos: 50.0,
+                ypos: 50.0,
+                scale: 1.0,
+                rotation_deg: 90.0,
+                colour: [1.0; 4],
+                effects: Vec::new(),
+                effect_eval_or: false,
+            },
+            kind: RbrHudDrawableKind::Number {
+                data: Some("SpeedKPH".to_string()),
+                font: "f".to_string(),
+                format: RbrHudNumberFormat::Whole,
+                justification: RbrHudJustification::Left,
+                prefix: None,
+                suffix: None,
+            },
+        };
+        let num_snap = RbrHudTelemetrySnapshot {
+            speed_kph: 10.0, // "10" -> 2 glyphs
+            ..Default::default()
+        };
+        let mut num_verts = Vec::new();
+        let mut st = RbrHudEvalState::new(1);
+        emit_drawables_triangles(
+            &[num_d],
+            &BTreeMap::new(),
+            &atlas,
+            &num_snap,
+            &mut st,
+            0.016,
+            base_params(),
+            &mut num_verts,
+        );
+        assert_eq!(num_verts.len(), 12);
+        // Second glyph origin (vert[6]) advances downward (+10 px in 1000px target -> -0.02 clip Y),
+        // NOT rightward (+X in px -> +0.02 clip X).
+        assert!((num_verts[6].pos[0] - num_verts[0].pos[0]).abs() < 1e-4);
+        assert!(((num_verts[6].pos[1] - num_verts[0].pos[1]) - (-0.02)).abs() < 1e-4);
     }
 }

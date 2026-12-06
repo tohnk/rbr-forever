@@ -136,15 +136,26 @@ impl TelemetryConfig {
                 Some(PathBuf::from(trimmed))
             }
         });
+        let primary_addr = SocketAddr::new(
+            if udp_host.eq_ignore_ascii_case("localhost") {
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                udp_host
+                    .parse::<IpAddr>()
+                    .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+            },
+            udp_port,
+        );
         let mut extra_udp_endpoints = Vec::new();
         for raw in &self.extra_udp_endpoints {
-            if extra_udp_endpoints.len() >= 8 {
-                break;
-            }
-            if let Some((canon, _)) = parse_udp_endpoint(raw)
+            if let Some((canon, addr)) = parse_udp_endpoint(raw)
+                && addr != primary_addr
                 && !extra_udp_endpoints.contains(&canon)
             {
                 extra_udp_endpoints.push(canon);
+                if extra_udp_endpoints.len() >= 8 {
+                    break;
+                }
             }
         }
         Self {
@@ -692,6 +703,7 @@ pub struct UdpTelemetryBroadcaster {
     dt_since_last_send: f32,
     has_sent_once: bool,
     packets_sent: u64,
+    alt_bind_error: Option<String>,
     last_error: Option<String>,
     prev_world_vel: Option<Vec3>,
     prev_world_ang_vel: Option<Vec3>,
@@ -738,17 +750,18 @@ impl UdpTelemetryBroadcaster {
             }
         }
         let socket = Self::bind_socket_for(target)?;
-        let needs_alt = extra_targets
+        let alt_target = extra_targets
             .iter()
-            .any(|a| a.is_ipv4() != target.is_ipv4());
-        let alt_family_socket = if needs_alt {
-            extra_targets
-                .iter()
-                .find(|a| a.is_ipv4() != target.is_ipv4())
-                .and_then(|a| Self::bind_socket_for(*a).ok())
-        } else {
-            None
+            .copied()
+            .find(|a| a.is_ipv4() != target.is_ipv4());
+        let (alt_family_socket, alt_bind_error) = match alt_target {
+            Some(a) => match Self::bind_socket_for(a) {
+                Ok(s) => (Some(s), None),
+                Err(e) => (None, Some(format!("alt-family UDP bind failed for {a}: {e}"))),
+            },
+            None => (None, None),
         };
+        let last_error = alt_bind_error.clone();
         Ok(Self {
             socket,
             alt_family_socket,
@@ -759,7 +772,8 @@ impl UdpTelemetryBroadcaster {
             dt_since_last_send: 0.0,
             has_sent_once: false,
             packets_sent: 0,
-            last_error: None,
+            alt_bind_error,
+            last_error,
             prev_world_vel: None,
             prev_world_ang_vel: None,
         })
@@ -806,27 +820,43 @@ impl UdpTelemetryBroadcaster {
         {
             return Ok(false);
         }
-        if self.target.is_ipv4() != target.is_ipv4() {
+        let primary_family_changed = self.target.is_ipv4() != target.is_ipv4();
+        if primary_family_changed {
             self.socket = Self::bind_socket_for(target)?;
         }
-        let needs_alt = extra_targets
+        let alt_target = extra_targets
             .iter()
-            .any(|a| a.is_ipv4() != target.is_ipv4());
-        self.alt_family_socket = if needs_alt {
-            extra_targets
-                .iter()
-                .find(|a| a.is_ipv4() != target.is_ipv4())
-                .and_then(|a| Self::bind_socket_for(*a).ok())
-        } else {
-            None
-        };
+            .copied()
+            .find(|a| a.is_ipv4() != target.is_ipv4());
+        match alt_target {
+            Some(a) => {
+                // Keep existing alt-family socket when its address family did not change (`Audit C L12`).
+                if primary_family_changed || self.alt_family_socket.is_none() {
+                    match Self::bind_socket_for(a) {
+                        Ok(s) => {
+                            self.alt_family_socket = Some(s);
+                            self.alt_bind_error = None;
+                        }
+                        Err(e) => {
+                            self.alt_family_socket = None;
+                            self.alt_bind_error =
+                                Some(format!("alt-family UDP bind failed for {a}: {e}"));
+                        }
+                    }
+                }
+            }
+            None => {
+                self.alt_family_socket = None;
+                self.alt_bind_error = None;
+            }
+        }
         self.target = target;
         self.extra_targets = extra_targets;
         self.rate_hz = clamped_rate;
         self.accum_s = 0.0;
         self.dt_since_last_send = 0.0;
         self.has_sent_once = false;
-        self.last_error = None;
+        self.last_error = self.alt_bind_error.clone();
         Ok(true)
     }
 
@@ -916,6 +946,11 @@ impl UdpTelemetryBroadcaster {
                         }
                     }
                 }
+            } else if first_err.is_none() {
+                first_err = self
+                    .alt_bind_error
+                    .clone()
+                    .or_else(|| Some(format!("no UDP socket bound for alt-family target {extra}")));
             }
         }
         if sent_any {
@@ -1777,5 +1812,25 @@ mod tests {
         assert_eq!(n1, NGP_TELEMETRY_PACKET_SIZE);
         assert_eq!(n2, NGP_TELEMETRY_PACKET_SIZE);
         assert_eq!(&buf1[..n1], &buf2[..n2], "both UDP endpoints must receive identical 664 B packets");
+
+        // Audit C L12: primary duplicates in `extra_udp_endpoints` are stripped BEFORE applying the 8-endpoint cap.
+        let mut extra = vec!["127.0.0.1:6776".to_string(), "127.0.0.1:6776".to_string()];
+        for port in 6777..=6784 {
+            extra.push(format!("127.0.0.1:{port}"));
+        }
+        let cfg = TelemetryConfig {
+            udp_enabled: true,
+            udp_host: "localhost".to_string(),
+            udp_port: 6776,
+            extra_udp_endpoints: extra,
+            ..TelemetryConfig::default()
+        }
+        .sanitized();
+        assert_eq!(
+            cfg.extra_udp_endpoints.len(),
+            8,
+            "all 8 distinct non-primary endpoints must survive after stripping primary duplicates"
+        );
+        assert!(!cfg.extra_udp_endpoints.contains(&"127.0.0.1:6776".to_string()));
     }
 }
