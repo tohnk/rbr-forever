@@ -39,6 +39,10 @@ pub struct RallyStageEntry {
     pub par_time_s: f32,
     /// Per-section PAR durations `(s1, s2 - s1, finish - s2)` (`RBR!0x005cb444`).
     pub sector_par_s: [f32; 3],
+    /// `true` when `par_time_s` was synthesized from stage length rather than looked up in
+    /// `ai.ini`/`*_aitimes.tsv`/`times.ini`, so `rescale_synthesized_par_times` can apply the
+    /// active AI theme's median pace ratio (`Audit C L14`).
+    pub par_synthesized: bool,
     /// If `Some(mins)`, a timed Service Park opens immediately after completing this stage.
     pub service_after_minutes: Option<u32>,
 }
@@ -603,7 +607,7 @@ impl RallyCampaign {
             } else {
                 "dry".to_string()
             };
-            let (par_time_s, sector_par_s) = if let Some(pt) = par_times
+            let (par_time_s, sector_par_s, par_synthesized) = if let Some(pt) = par_times
                 .get(slot.stage_id)
                 .filter(|t| t.finish_s.is_finite() && t.finish_s > 0.0)
             {
@@ -617,10 +621,10 @@ impl RallyCampaign {
                 } else {
                     [pt.finish_s / 3.0; 3]
                 };
-                (pt.finish_s, sectors)
+                (pt.finish_s, sectors, false)
             } else {
                 let synth = synthesize_stage_par_time_s(stage_len_km, &surface_hint, 1.0);
-                (synth, [synth / 3.0; 3])
+                (synth, [synth / 3.0; 3], true)
             };
             // Authentic retail RBR Service Park schedule (`RBR!0x005d3b9b..0x005d3d30`, `0x005c70c0`):
             // 20 min after SS1 (idx 0) & SS3 (idx 2), 40 min overnight after SS4 (idx 3), none after SS2/SS5/SS6.
@@ -637,6 +641,7 @@ impl RallyCampaign {
                 minute: slot.minute,
                 par_time_s,
                 sector_par_s,
+                par_synthesized,
                 service_after_minutes,
             });
         }
@@ -751,6 +756,22 @@ impl RallyCampaign {
         self.ai_theme_label = theme_label.into();
         self.ai_difficulty_level = difficulty_level;
         self.ai_config = ai_config;
+        self
+    }
+
+    /// Rescales any synthesized (non-TSV/non-`ai.ini`) stage PAR times in the itinerary by the
+    /// active AI theme's median pace ratio (`0.70..=1.40`, `Audit C L14`).
+    #[must_use]
+    pub fn with_synthesized_par_pace_ratio(mut self, theme_pace_ratio: f32) -> Self {
+        if theme_pace_ratio.is_finite() && theme_pace_ratio > 0.0 {
+            let ratio = theme_pace_ratio.clamp(0.70, 1.40);
+            for st in &mut self.itinerary {
+                if st.par_synthesized {
+                    st.par_time_s = (st.par_time_s * ratio).clamp(45.0, 2400.0);
+                    st.sector_par_s = [st.par_time_s / 3.0; 3];
+                }
+            }
+        }
         self
     }
 
@@ -1240,8 +1261,12 @@ impl RallyCampaign {
         wear_after_stage: StageWearState,
         repair_tree: Option<&RepairPartTree>,
     ) -> String {
-        if self.rally_finished {
-            return "RALLY ALREADY FINISHED".to_string();
+        if self.rally_finished || self.active_service_park.is_some() {
+            return if self.rally_finished {
+                "RALLY ALREADY FINISHED".to_string()
+            } else {
+                "SERVICE PARK ACTIVE".to_string()
+            };
         }
         let clean_wear = wear_after_stage.sanitized();
         self.persistent_damage = damage_after_stage;

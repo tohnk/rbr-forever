@@ -287,7 +287,7 @@ impl TracksideTvCameraController {
 }
 
 /// Converts a `.dls` `DlsCameraNode::euler_rad` orientation to a unit look direction in RBR
-/// Physics RH Z-up coordinates (`Rz(-z) * Rx(-x) * Ry(-y) * +Y`, verified across shipped `.dls`).
+/// Physics RH Z-up coordinates (`RBR!0x00474420` `Rx(-ex)*Ry(-ey)*Rz(-ez)` Row 1 Forward, `Audit C L8`).
 fn fixed_forward_from_euler(euler_rad: [f32; 3]) -> Vec3 {
     let ex = if euler_rad[0].is_finite() {
         euler_rad[0]
@@ -304,10 +304,10 @@ fn fixed_forward_from_euler(euler_rad: [f32; 3]) -> Vec3 {
     } else {
         0.0
     };
-    let rot = glam::Quat::from_rotation_z(-ez)
-        * glam::Quat::from_rotation_x(-ex)
-        * glam::Quat::from_rotation_y(-ey);
-    (rot * Vec3::Y).normalize_or(Vec3::Y)
+    let (sx, cx) = ex.sin_cos();
+    let (sy, cy) = ey.sin_cos();
+    let (sz, cz) = ez.sin_cos();
+    Vec3::new(sz * cx - cz * sx * sy, cz * cx + sz * sx * sy, -sx * cy).normalize_or(Vec3::Y)
 }
 
 fn sample_polyline(pts: &[[f32; 3]], u01: f32) -> Vec3 {

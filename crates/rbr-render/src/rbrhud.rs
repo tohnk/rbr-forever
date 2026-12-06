@@ -602,8 +602,20 @@ impl RbrHudTelemetrySnapshot {
             self.damage_clutch
         } else if low.contains("diff") {
             self.damage_diff
-        } else if low.contains("battery") || low.contains("alternator") || low.contains("starter") {
+        } else if low.contains("brake") {
+            self.damage_brakes
+                .into_iter()
+                .max()
+                .unwrap_or(1)
+        } else if low.contains("battery")
+            || low.contains("alternator")
+            || low.contains("starter")
+            || low.contains("electrical")
+            || low.contains("ecu")
+        {
             self.damage_battery
+        } else if low.contains("hydraulic") {
+            self.damage_steering.max(self.damage_gearbox)
         } else if low.contains("exhaust") {
             self.damage_exhaust
         } else if low.contains("steer") {
@@ -617,7 +629,12 @@ impl RbrHudTelemetrySnapshot {
             || low.contains("piston")
         {
             self.damage_engine
-        } else if low.contains("rear") || low.contains("trunk") || low.contains("boot") {
+        } else if low.contains("rear")
+            || low.contains("trunk")
+            || low.contains("boot")
+            || low.contains("wing")
+            || low.contains("spoiler")
+        {
             self.damage_body_rear
         } else if low.contains("left") || low.contains("doorl") {
             self.damage_body_left
@@ -2321,6 +2338,7 @@ struct ActiveOverlayElement {
     scale: f32,
     opacity: f32,
     transition_in: RbrHudTransition,
+    transition_out: RbrHudTransition,
     element: RbrHudElement,
     atlas: RbrHudAtlas,
     atlas_tex_path: PathBuf,
@@ -2352,6 +2370,9 @@ pub(crate) struct RbrHudOverlayRenderer {
     loaded_key: Option<(RbrHudOverlayPack, RbrHudPhase)>,
     elements: Vec<ActiveOverlayElement>,
     phase_elapsed_s: f32,
+    /// Outgoing phase elements fading out via `transitionout=fade` (`Audit C L6`).
+    outgoing_elements: Vec<ActiveOverlayElement>,
+    outgoing_elapsed_s: f32,
     /// Lazy GPU texture cache keyed by canonicalized atlas image path (`0` entries when `Off`).
     atlas_cache: BTreeMap<PathBuf, CachedOverlayAtlasGpu>,
     pub last_vertex_count: usize,
@@ -2411,6 +2432,8 @@ impl RbrHudOverlayRenderer {
             loaded_key: None,
             elements: Vec::new(),
             phase_elapsed_s: 0.0,
+            outgoing_elements: Vec::new(),
+            outgoing_elapsed_s: 0.0,
             atlas_cache: BTreeMap::new(),
             last_vertex_count: 0,
             scratch_verts: Vec::new(),
@@ -2430,11 +2453,15 @@ impl RbrHudOverlayRenderer {
         self.config = root.map(RbrHudConfig::load_or_default).unwrap_or_default();
         self.loaded_key = None;
         self.elements.clear();
+        self.outgoing_elements.clear();
+        self.outgoing_elapsed_s = 0.0;
         self.atlas_cache.clear();
     }
 
     pub fn reset_timers(&mut self) {
         self.phase_elapsed_s = 0.0;
+        self.outgoing_elements.clear();
+        self.outgoing_elapsed_s = 0.0;
         for el in &mut self.elements {
             el.eval_state.reset();
         }
@@ -2495,14 +2522,27 @@ impl RbrHudOverlayRenderer {
         if pack == RbrHudOverlayPack::Off {
             self.loaded_key = None;
             self.elements.clear();
+            self.outgoing_elements.clear();
+            self.outgoing_elapsed_s = 0.0;
             self.atlas_cache.clear();
             return;
         }
         if self.loaded_key == Some((pack, phase)) {
             return;
         }
+        let same_pack_phase_change = self.loaded_key.is_some_and(|(p, ph)| p == pack && ph != phase);
         self.loaded_key = Some((pack, phase));
-        self.elements.clear();
+        self.outgoing_elements.clear();
+        self.outgoing_elapsed_s = 0.0;
+        if same_pack_phase_change {
+            for el in self.elements.drain(..) {
+                if el.transition_out == RbrHudTransition::Fade {
+                    self.outgoing_elements.push(el);
+                }
+            }
+        } else {
+            self.elements.clear();
+        }
         self.phase_elapsed_s = 0.0;
 
         let Some(root) = self.game_root.as_deref() else {
@@ -2560,6 +2600,7 @@ impl RbrHudOverlayRenderer {
                 scale: entry.scale,
                 opacity: entry.opacity,
                 transition_in: entry.transition_in,
+                transition_out: entry.transition_out,
                 element,
                 atlas,
                 atlas_tex_path,
@@ -2646,7 +2687,7 @@ impl RbrHudOverlayRenderer {
             return;
         }
         self.ensure_loaded(pack, phase);
-        if self.elements.is_empty() {
+        if self.elements.is_empty() && self.outgoing_elements.is_empty() {
             return;
         }
         let dt = if dt_s.is_finite() {
@@ -2661,10 +2702,76 @@ impl RbrHudOverlayRenderer {
             }
             _ => self.config.race_overlay_transition_time_s,
         };
+        if !self.outgoing_elements.is_empty() {
+            self.outgoing_elapsed_s += dt;
+            if trans_time <= 1e-3 || self.outgoing_elapsed_s >= trans_time {
+                self.outgoing_elements.clear();
+            }
+        }
         let safe = compute_safe_box_16_9(viewport.0 as f32, viewport.1 as f32);
 
         self.scratch_verts.clear();
         let mut batches: Vec<(PathBuf, usize, usize)> = Vec::new();
+
+        // Render outgoing `transitionout=fade` elements first (`Audit C L6`), then incoming elements.
+        let out_alpha_scale = if trans_time > 1e-3 {
+            (1.0 - self.outgoing_elapsed_s / trans_time).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        for el in &mut self.outgoing_elements {
+            if out_alpha_scale <= 0.001 {
+                continue;
+            }
+            let Some((atlas_w, atlas_h)) = Self::ensure_atlas_gpu(
+                device,
+                queue,
+                &self.bgl,
+                &self.sampler,
+                &self.uniform_buf,
+                &mut self.atlas_cache,
+                &el.atlas_tex_path,
+            ) else {
+                continue;
+            };
+            let ([ox, oy], elem_scale) =
+                overlay_element_origin_and_scale(safe, el.xpos, el.ypos, el.scale);
+            let v_start = self.scratch_verts.len();
+            emit_drawables_triangles(
+                &el.element.drawables,
+                &el.element.effects,
+                &el.atlas,
+                telem,
+                &mut el.eval_state,
+                dt,
+                RbrHudDrawSurfaceParams {
+                    target_w: viewport.0 as f32,
+                    target_h: viewport.1 as f32,
+                    atlas_w: atlas_w as f32,
+                    atlas_h: atlas_h as f32,
+                    origin_x: ox,
+                    origin_y: oy,
+                    elem_scale_x: elem_scale,
+                    elem_scale_y: elem_scale,
+                    opacity: el.opacity * out_alpha_scale,
+                    active_mode: 1,
+                    auto_hide_when_no_damage: el.element.auto_hide_when_no_damage,
+                    auto_hide_time_s: el.element.auto_hide_time_s,
+                },
+                &mut self.scratch_verts,
+            );
+            let v_end = self.scratch_verts.len();
+            if v_end > v_start {
+                if let Some(last) = batches.last_mut()
+                    && last.0 == el.atlas_tex_path
+                    && last.2 == v_start
+                {
+                    last.2 = v_end;
+                } else {
+                    batches.push((el.atlas_tex_path.clone(), v_start, v_end));
+                }
+            }
+        }
 
         for el in &mut self.elements {
             let Some((atlas_w, atlas_h)) = Self::ensure_atlas_gpu(

@@ -902,8 +902,10 @@ pub fn load_stage_with_cache(
                 }
                 _ => (None, false),
             };
-            let scroll0 = wm.tex0.and_then(|t| t.uv_scroll).unwrap_or([0.04, 0.02]);
-            let scroll1 = wm.tex1.and_then(|t| t.uv_scroll).unwrap_or([-0.02, 0.03]);
+            // Retail `HedgeHog3D.dll!0x100571ad..0x100572b7` (`Audit C L4`): zero scroll unless
+            // `(flags & 0x80) != 0` explicitly authored a UV velocity vector.
+            let scroll0 = wm.tex0.and_then(|t| t.uv_scroll).unwrap_or([0.0, 0.0]);
+            let scroll1 = wm.tex1.and_then(|t| t.uv_scroll).unwrap_or([0.0, 0.0]);
             let (_, addr_u, addr_v) = decode_lbs_flags2(wm.flags2);
             let vbase = scene.vertices.len() as u32;
             let ibase = scene.indices.len() as u32;

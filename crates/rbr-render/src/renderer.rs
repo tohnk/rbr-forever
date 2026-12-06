@@ -531,6 +531,7 @@ pub struct Renderer {
     rbrhud_phase: RbrHudPhase,
     rbrhud_overlay_pack: RbrHudOverlayPack,
     rbrhud_dt_s: f32,
+    frame_dt_s: f32,
     turntable_renderer: CarTurntableRenderer,
     hud_state: Option<HudState>,
     menu_state: Option<MenuOverlayState>,
@@ -1475,6 +1476,7 @@ impl Renderer {
             rbrhud_phase: RbrHudPhase::InRace,
             rbrhud_overlay_pack: RbrHudOverlayPack::Off,
             rbrhud_dt_s: 0.0,
+            frame_dt_s: 0.0,
             turntable_renderer,
             hud_state: None,
             menu_state: None,
@@ -1633,6 +1635,7 @@ impl Renderer {
         self.windscreen_renderer.reset_for_scene();
         self.live_world_renderer.clear_transient_scene_state();
         self.sun_flare_renderer.reset_for_scene(&self.queue);
+        self.frame_dt_s = 0.0;
         self.rbrhud_overlay_renderer.reset_timers();
         self.rbrhud_gauge_renderer.reset_timers();
         self.sun_flares_enabled = scene.game_root.is_some() || scene.atmosphere.scatter_mode >= 1;
@@ -1841,6 +1844,16 @@ impl Renderer {
         self.rbrhud_phase = phase;
         self.rbrhud_overlay_pack = overlay_pack;
         self.rbrhud_dt_s = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+    }
+
+    /// Provides real-time frame delta time (seconds) for continuous camera-space visual slew
+    /// (such as retail sun-flare occlusion fade in paused Replay Director / FreeFly, `Audit C L1`).
+    pub fn set_frame_dt(&mut self, dt_s: f32) {
+        self.frame_dt_s = if dt_s.is_finite() {
             dt_s.clamp(0.0, 0.25)
         } else {
             0.0
@@ -3787,6 +3800,7 @@ impl Renderer {
             self.car_light_damage,
             self.headlight_damage,
             atmo.wetness,
+            self.car_drop_shadow_ground_grid.as_ref(),
             self.start_clock_matrix,
             self.start_clock_state,
         );
@@ -5801,6 +5815,13 @@ impl Renderer {
             } else {
                 sun_dir
             };
+            // Always supply real frame dt for `Fade Speed = 2.0/s` occlusion slewing even when
+            // paused in Replay Director, FreeFly, or non-RBRHUD callers via `set_frame_dt` (`Audit C L1`).
+            let sun_dt_s = if self.rbrhud_dt_s > 0.0 {
+                self.rbrhud_dt_s
+            } else {
+                self.frame_dt_s
+            };
             self.sun_flare_renderer.render(
                 &self.queue,
                 &mut encoder,
@@ -5813,7 +5834,7 @@ impl Renderer {
                 flare_sun_dir,
                 atmo.car_shadow_alpha,
                 atmo.night_dusk_factor,
-                self.rbrhud_dt_s,
+                sun_dt_s,
             );
         }
 
@@ -5892,6 +5913,7 @@ impl Renderer {
         };
         self.hud_renderer.set_rbrhud_coverage(rbrhud_cov);
         self.rbrhud_dt_s = 0.0;
+        self.frame_dt_s = 0.0;
 
         if self.hud_state.is_some()
             || self.menu_state.is_some()

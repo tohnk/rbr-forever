@@ -1054,22 +1054,25 @@ impl RetailScatteringConstants {
         let g = fclamp(preset.greenstein_value, -0.999, 1.0, 0.8);
         let hg_c63 = [1.0 - g * g, 1.0 + g, 2.0 * g];
 
+        // Preserve signed `FogEnd - FogStart` per retail `HedgeHog3D.dll!0x1007a752..0x1007a7fe`
+        // (`Audit C L3`: e.g. Bergheim night `TrackSettings151.ini [151O_M_crisp_clear]` uses
+        // inverted `FogStart=20, FogEnd=0`, clear beyond 20 m); guard only zero span.
         let raw_fog_start = fclamp(preset.fog_start, -10_000.0, 50_000.0, 160.0);
         let raw_fog_end = {
-            let e = fin(preset.fog_end, raw_fog_start + 800.0);
-            if e <= raw_fog_start + 1.0 {
+            let e = fclamp(preset.fog_end, -10_000.0, 100_000.0, raw_fog_start + 800.0);
+            if (e - raw_fog_start).abs() < 1e-3 {
                 raw_fog_start + 1.0
             } else {
-                e.min(100_000.0)
+                e
             }
         };
         let sb_fog_start = fclamp(preset.superbowl_fog_start, -10_000.0, 50_000.0, raw_fog_start);
         let sb_fog_end = {
-            let e = fin(preset.superbowl_fog_end, sb_fog_start + 800.0);
-            if e <= sb_fog_start + 1.0 {
+            let e = fclamp(preset.superbowl_fog_end, -10_000.0, 100_000.0, sb_fog_start + 800.0);
+            if (e - sb_fog_start).abs() < 1e-3 {
                 sb_fog_start + 1.0
             } else {
-                e.min(100_000.0)
+                e
             }
         };
         let raw_fog_rgb = [
@@ -1685,10 +1688,16 @@ mod tests {
         {
             assert!(v.is_finite(), "{label}: non-finite scattering value {v}");
         }
-        assert!(sc.raw_fog_end > sc.raw_fog_start, "{label}: inverted fog range");
+        // Retail `HedgeHog3D.dll!0x1007a752..0x1007a7fe` allows signed/inverted fog ranges
+        // (`FogEnd < FogStart`, e.g. Bergheim night `[151O_M_crisp_clear]`), requiring only a
+        // non-degenerate span (`|end - start| >= 1e-3`).
         assert!(
-            sc.superbowl_fog_end > sc.superbowl_fog_start,
-            "{label}: inverted superbowl fog range"
+            (sc.raw_fog_end - sc.raw_fog_start).abs() >= 1e-3,
+            "{label}: degenerate zero-span fog range"
+        );
+        assert!(
+            (sc.superbowl_fog_end - sc.superbowl_fog_start).abs() >= 1e-3,
+            "{label}: degenerate zero-span superbowl fog range"
         );
     }
 
@@ -1811,5 +1820,19 @@ mod tests {
             atmo_off.sun_to_dir.y,
             atmo_zero.sun_to_dir.y
         );
+
+        // L3: Inverted retail fog (`FogStart=20, FogEnd=0`, e.g. `TrackSettings151.ini`) must be
+        // preserved with signed `fog_end < fog_start` instead of clamping to a 1 m black wall.
+        let mut p_inv = TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0);
+        p_inv.use_fog = true;
+        p_inv.fog_start = 20.0;
+        p_inv.fog_end = 0.0;
+        p_inv.superbowl_fog_start = 30.0;
+        p_inv.superbowl_fog_end = 15.0;
+        let atmo_inv = Atmosphere::from_weather_preset(&p_inv);
+        assert_eq!(atmo_inv.scattering.raw_fog_start, 20.0);
+        assert_eq!(atmo_inv.scattering.raw_fog_end, 0.0);
+        assert_eq!(atmo_inv.scattering.superbowl_fog_start, 30.0);
+        assert_eq!(atmo_inv.scattering.superbowl_fog_end, 15.0);
     }
 }

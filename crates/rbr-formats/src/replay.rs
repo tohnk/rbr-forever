@@ -492,12 +492,12 @@ impl ReplayRecording {
 
         let mut stage_condition = None;
         let mut stage_wear = None;
-        if r.remaining() >= 4 && &r.as_slice()[r.pos()..r.pos() + 4] == RBRRPL_EXT_MAGIC {
+        if r.remaining() >= 5 && &r.as_slice()[r.pos()..r.pos() + 4] == RBRRPL_EXT_MAGIC {
             let _magic = r.read_array::<4>()?;
             let version = r.read_u8()?;
-            let flags = r.read_u8()?;
-            let wear_code = r.read_u8()?;
             if version == RBRRPL_EXT_VERSION {
+                let flags = r.read_u8()?;
+                let wear_code = r.read_u8()?;
                 if (flags & RBRRPL_EXT_FLAG_HAS_WEAR) != 0 {
                     let wear = StageWear::from_u8(wear_code).ok_or_else(|| {
                         FormatError::InvalidData {
@@ -3867,7 +3867,14 @@ mod tests {
         assert!(ReplayRecording::parse(&worn_bytes[..rbrx_pos + 6]).is_err());
         assert!(ReplayRecording::parse(&worn_bytes[..worn_bytes.len() - 1]).is_err());
 
-        // 5. Unknown future RBRX version > 1 gracefully ignored (forward compatibility).
+        // 5. Unknown future RBRX version > 1 gracefully ignored even when shorter than v1 (`Audit C L13`).
+        let mut short_future = legacy_bytes.clone();
+        short_future.extend_from_slice(b"RBRX");
+        short_future.push(2); // 5-byte v2 trailer (no v1 flags/wear bytes)
+        let parsed_short = ReplayRecording::parse(&short_future).expect("ignore short RBRX v2");
+        assert_eq!(parsed_short.header.stage_wear, None);
+        assert_eq!(parsed_short.header.stage_condition, None);
+
         let mut future_ver = legacy_bytes;
         future_ver.extend_from_slice(b"RBRX");
         future_ver.push(2); // version 2

@@ -995,11 +995,9 @@ fn shade_surface(
             let tex_srgb_w = pow(max(surface, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
             var w_srgb = clamp(o_d0_w * tex_srgb_w + o_d1_w, vec3<f32>(0.0), vec3<f32>(1.0));
             if (frame.retail_fog_params.w > 0.5) {
-                let o_fog = clamp(
-                    (frame.retail_fog_params.x - view_z) / max(frame.retail_fog_params.x - frame.retail_fog_color.w, 1.0),
-                    0.0,
-                    1.0,
-                );
+                let f_span = frame.retail_fog_params.x - frame.retail_fog_color.w;
+                let safe_span = select(f_span, 1.0, abs(f_span) < 1e-3);
+                let o_fog = clamp((frame.retail_fog_params.x - view_z) / safe_span, 0.0, 1.0);
                 w_srgb = mix(frame.retail_fog_color.rgb, w_srgb, o_fog);
             }
             retail_fog_applied = true;
@@ -1062,7 +1060,9 @@ fn shade_surface(
             if (frame.retail_fog_params.w > 0.5) {
                 let f_start = select(frame.retail_fog_color.w, frame.retail_fog_params.y, is_sky_surf);
                 let f_end = select(frame.retail_fog_params.x, frame.retail_fog_params.z, is_sky_surf);
-                let o_fog = clamp((f_end - view_z) / max(f_end - f_start, 1.0), 0.0, 1.0);
+                let f_span = f_end - f_start;
+                let safe_span = select(f_span, 1.0, abs(f_span) < 1e-3);
+                let o_fog = clamp((f_end - view_z) / safe_span, 0.0, 1.0);
                 srgb_out = mix(frame.retail_fog_color.rgb, srgb_out, o_fog);
             }
             retail_fog_applied = true;
@@ -1169,7 +1169,9 @@ fn shade_surface(
             if (frame.retail_fog_params.w > 0.5) {
                 let f_start = frame.retail_fog_color.w;
                 let f_end = frame.retail_fog_params.x;
-                let fog_t = 1.0 - clamp((f_end - view_z) / max(f_end - f_start, 1.0), 0.0, 1.0);
+                let f_span = f_end - f_start;
+                let safe_span = select(f_span, 1.0, abs(f_span) < 1e-3);
+                let fog_t = 1.0 - clamp((f_end - view_z) / safe_span, 0.0, 1.0);
                 let fog_day = pow(frame.retail_fog_color.rgb, vec3<f32>(2.2)) * day_scale;
                 let fog_lin = mix(fog_day, vec3<f32>(0.005, 0.007, 0.014), smoothstep(0.0, 1.0, night));
                 final_rgb = mix(lit_rgb, fog_lin, fog_t);

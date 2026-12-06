@@ -3276,12 +3276,19 @@ impl LauncherMenu {
                         &player_name,
                     ) {
                         let pack = self.active_ai_theme();
-                        let camp = camp.with_ai_theme(
-                            pack.id.clone(),
-                            pack.display_name.clone(),
+                        let theme_ratio = self.ai_theme_catalog.pace_ratio_for(
+                            &pack.id,
                             self.ai_difficulty_level,
-                            self.ai_config.clone(),
+                            &self.times_ini_fallback,
                         );
+                        let camp = camp
+                            .with_ai_theme(
+                                pack.id.clone(),
+                                pack.display_name.clone(),
+                                self.ai_difficulty_level,
+                                self.ai_config.clone(),
+                            )
+                            .with_synthesized_par_pace_ratio(theme_ratio);
                         let camp = match carried_points.as_ref() {
                             Some(pts) => camp.with_prior_championship_points(pts),
                             None => camp,
@@ -6327,6 +6334,11 @@ impl LauncherMenu {
                     tone: MenuTone::Muted,
                 },
                 MenuDetailLine {
+                    left: "ACTIVE SLOT".to_string(),
+                    right: self.setup_slot_label(),
+                    tone: MenuTone::Accent,
+                },
+                MenuDetailLine {
                     left: "SAVED .LSP SLOT".to_string(),
                     right: slot_text,
                     tone: slot_tone,
@@ -6363,7 +6375,7 @@ impl LauncherMenu {
                     display_surface
                 ),
                 footer_actions:
-                    "[LEFT/RIGHT] ADJUST  [PGUP/DN] COARSE  [F] SAVE .LSP  [L] LOAD .LSP  [R] RESET"
+                    "[LEFT/RIGHT] ADJUST  [PGUP/DN] COARSE  [-/=] SLOT  [F] SAVE .LSP  [L] LOAD .LSP  [R] RESET"
                         .to_string(),
             };
         }

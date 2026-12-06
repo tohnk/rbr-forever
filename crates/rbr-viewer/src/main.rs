@@ -3749,7 +3749,7 @@ fn build_rbrhud_telemetry_live(
         rally_stage_no: 1,
         rally_stage_no_in_leg: 1,
         rally_num_stages_in_leg: 1,
-        car_id: 0,
+        car_id: sess.car_index.max(0),
         damage_radiator: dmg_lvl(st.damage.radiator_damage),
         damage_engine: dmg_lvl(1.0 - st.damage.engine_health),
         damage_turbo: dmg_lvl(st.damage.turbo_damage),
@@ -3765,7 +3765,10 @@ fn build_rbrhud_telemetry_live(
         damage_body_right: dmg_lvl(st.damage.deform_zones[3]),
         damage_windshield: dmg_lvl(st.damage.windshield_damage),
         damage_wheels,
-        damage_brakes: [1; 4],
+        damage_brakes: {
+            let bw = rig.sim.brake_wear();
+            std::array::from_fn(|i| dmg_lvl(bw[i]))
+        },
         damage_suspension: damage_susp,
         damage_overrides: std::collections::BTreeMap::new(),
     };
@@ -6075,7 +6078,10 @@ impl BackdropSceneLoader {
                                 self.last_error = None;
                                 completed = Some((job.key.clone(), bundle));
                             }
-                            Err(RenderError::Cancelled) => {}
+                            Err(RenderError::Cancelled) => {
+                                // Re-arm retry debounce instead of permanently stalling (`Audit C L10`).
+                                self.pending_since = Some(now);
+                            }
                             Err(err) => {
                                 self.failed_key = Some(job.key.clone());
                                 self.last_error = Some(format!("3D BACKDROP UNAVAILABLE: {err}"));
@@ -6086,6 +6092,10 @@ impl BackdropSceneLoader {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     job_done = true;
+                    if self.desired_key.as_ref() == Some(&job.key) {
+                        self.failed_key = Some(job.key.clone());
+                        self.last_error = Some("3D BACKDROP WORKER DISCONNECTED".to_string());
+                    }
                 }
             }
         }
@@ -7440,7 +7450,12 @@ impl ViewerApp {
         if let Some(rig) = self.rig.as_ref() {
             if let Some(telem) = rig.telemetry.as_ref() {
                 st.udp_active = true;
-                st.udp_target_label = telem.target().to_string();
+                let extra_n = telem.targets().len().saturating_sub(1);
+                st.udp_target_label = if extra_n > 0 {
+                    format!("{} (+{extra_n})", telem.target())
+                } else {
+                    telem.target().to_string()
+                };
                 st.udp_rate_hz = telem.rate_hz();
                 st.udp_packets_sent = telem.packets_sent();
                 st.udp_last_error = telem.last_error().map(str::to_string);
@@ -7633,6 +7648,7 @@ impl ViewerApp {
         }
         renderer.update_animated_characters(rt.actor_time_s);
 
+        let mut cam_updated = false;
         if let (Some(dls), Some(cam_player)) = (rt.dls.as_ref(), rt.cam_player.as_mut()) {
             cam_player.advance(step_dt);
             if let Some(dls_pose) = cam_player.evaluate(dls, car_pos_phys) {
@@ -7643,7 +7659,15 @@ impl ViewerApp {
                 );
                 cam.near_plane = dls_pose.near_clip.clamp(0.15, 1.0);
                 self.camera = cam;
+                cam_updated = true;
             }
+        }
+        // Fallback exterior camera when `.dls` is missing/corrupt on a partial install (`Audit C L11`).
+        if !cam_updated && let Some(cp) = car_pos_phys {
+            let car_r = phys_to_render(Vec3::from(cp));
+            let target = car_r + Vec3::new(0.0, 0.75, 0.0);
+            let eye = car_r + Vec3::new(4.2, 1.85, -4.6);
+            self.camera = Camera::look_at(eye, target, 52.0);
         }
     }
 
@@ -7741,9 +7765,10 @@ impl ViewerApp {
             rt.active_event_name = *want_ev;
         }
 
-        if self.backdrop_runtime.is_some() {
+        if let Some(rt) = self.backdrop_runtime.as_ref() {
+            let has_valid_cam = rt.cam_player.is_some() || rt.arp.is_some();
             self.apply_backdrop_runtime_frame(dt);
-            self.menu.backdrop_active = true;
+            self.menu.backdrop_active = has_valid_cam;
         } else {
             self.menu.backdrop_active = false;
         }
@@ -10944,6 +10969,9 @@ impl ViewerApp {
     }
 
     fn update_frame(&mut self, dt: f32) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_frame_dt(dt);
+        }
         if self.poll_active_load() {
             return;
         }

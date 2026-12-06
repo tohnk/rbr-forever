@@ -84,25 +84,33 @@ impl DlsCameraSpline {
     /// (`RBR!0x00476c70` -> `0x004753a0` -> `0x00474790` / `0x00473c90`).
     #[must_use]
     pub fn eval_at_distance(&self, dist_m: f32) -> Option<[f32; 3]> {
+        let valid_v3 = |p: [f32; 3]| p[0].is_finite() && p[1].is_finite() && p[2].is_finite();
         if self.keys.is_empty() {
-            return self.points_phys.first().copied();
+            return self.points_phys.first().copied().filter(|&p| valid_v3(p));
         }
         if self.keys.len() == 1 || !dist_m.is_finite() {
-            return Some(self.keys[0].pos_phys);
+            return Some(self.keys[0].pos_phys).filter(|&p| valid_v3(p));
         }
         let d_first = self.keys[0].cum_arc_len_m;
-        if dist_m <= d_first {
-            return Some(self.keys[0].pos_phys);
+        if !d_first.is_finite() || dist_m <= d_first {
+            return Some(self.keys[0].pos_phys).filter(|&p| valid_v3(p));
         }
         let last = self.keys[self.keys.len() - 1];
-        if dist_m >= last.cum_arc_len_m {
-            return Some(last.pos_phys);
+        if !last.cum_arc_len_m.is_finite() || dist_m >= last.cum_arc_len_m {
+            return Some(last.pos_phys).filter(|&p| valid_v3(p));
         }
         // Locate segment `[i0, i1]` bracketing `dist_m`.
-        let idx = self.keys.partition_point(|k| k.cum_arc_len_m <= dist_m);
+        let idx = self
+            .keys
+            .partition_point(|k| k.cum_arc_len_m.is_finite() && k.cum_arc_len_m <= dist_m);
         let i1 = idx.clamp(1, self.keys.len() - 1);
         let k0 = self.keys[i1 - 1];
         let k1 = self.keys[i1];
+        if !valid_v3(k0.pos_phys) || !valid_v3(k1.pos_phys) {
+            return valid_v3(k0.pos_phys)
+                .then_some(k0.pos_phys)
+                .or_else(|| valid_v3(k1.pos_phys).then_some(k1.pos_phys));
+        }
         let span = k1.cum_arc_len_m - k0.cum_arc_len_m;
         if !span.is_finite() || span <= 1e-6 {
             return Some(k0.pos_phys);
@@ -112,7 +120,10 @@ impl DlsCameraSpline {
         if (k0.flags & 0x400) != 0 {
             return Some(k0.pos_phys);
         }
-        if (k0.flags & 0x200) != 0 {
+        if (k0.flags & 0x200) != 0
+            || !valid_v3(k0.out_tangent_phys)
+            || !valid_v3(k1.in_tangent_phys)
+        {
             return Some([
                 k0.pos_phys[0] + (k1.pos_phys[0] - k0.pos_phys[0]) * u,
                 k0.pos_phys[1] + (k1.pos_phys[1] - k0.pos_phys[1]) * u,
@@ -127,11 +138,12 @@ impl DlsCameraSpline {
         let h01 = -2.0 * u3 + 3.0 * u2;
         let h10 = u3 - 2.0 * u2 + u;
         let h11 = u3 - u2;
-        Some([
+        let out = [
             h00 * k0.pos_phys[0] + h01 * k1.pos_phys[0] + h10 * k0.out_tangent_phys[0] + h11 * k1.in_tangent_phys[0],
             h00 * k0.pos_phys[1] + h01 * k1.pos_phys[1] + h10 * k0.out_tangent_phys[1] + h11 * k1.in_tangent_phys[1],
             h00 * k0.pos_phys[2] + h01 * k1.pos_phys[2] + h10 * k0.out_tangent_phys[2] + h11 * k1.in_tangent_phys[2],
-        ])
+        ];
+        if valid_v3(out) { Some(out) } else { Some(k0.pos_phys) }
     }
 }
 
@@ -709,15 +721,15 @@ impl DlsCameraTimelinePlayer {
         }
         let mut t = self.current_t + dt * self.speed * self.direction;
         if (self.flags & 0x2) != 0 {
-            // Ping-pong (`0x2` / `0x3`).
+            // Ping-pong (`0x2` / `0x3`, `RBR!0x0047a5d7` flips velocity sign regardless of speed sign).
             let mut iters = 0u8;
             while (t > self.end_t || t < self.start_t) && iters < 8 {
                 if t > self.end_t {
                     t = self.end_t - (t - self.end_t);
-                    self.direction = -self.direction.abs();
+                    self.direction = -self.direction;
                 } else if t < self.start_t {
                     t = self.start_t + (self.start_t - t);
-                    self.direction = self.direction.abs();
+                    self.direction = -self.direction;
                 }
                 iters += 1;
             }
@@ -900,13 +912,17 @@ fn eval_dls_node_euler_forward(
             _ => {}
         }
     }
-    // Retail DLS Euler convention (`Rz(-ez) * Rx(-ex) * Ry(-ey) * +Y`, matching `tv_camera.rs`).
-    let (sx, cx) = (-euler[0]).sin_cos();
-    let (sz, cz) = (-euler[2]).sin_cos();
-    // Apply Ry(-ey) to (0,1,0) -> (0,1,0), then Rx(-ex) -> (0, cx, sx), then Rz(-ez) -> (-sz*cx, cz*cx, sx).
-    let fx = -sz * cx;
-    let fy = cz * cx;
-    let fz = sx;
+    // Exact retail `RBR!0x00474420` `Rx(-ex) * Ry(-ey) * Rz(-ez)` Row 1 (Forward) (`Audit C L8`):
+    // `M[1,0] = sz*cx - cz*sx*sy`, `M[1,1] = cz*cx + sz*sx*sy`, `M[1,2] = -sx*cy`.
+    let ex = if euler[0].is_finite() { euler[0] } else { 0.0 };
+    let ey = if euler[1].is_finite() { euler[1] } else { 0.0 };
+    let ez = if euler[2].is_finite() { euler[2] } else { 0.0 };
+    let (sx, cx) = ex.sin_cos();
+    let (sy, cy) = ey.sin_cos();
+    let (sz, cz) = ez.sin_cos();
+    let fx = sz * cx - cz * sx * sy;
+    let fy = cz * cx + sz * sx * sy;
+    let fz = -sx * cy;
     let len = (fx * fx + fy * fy + fz * fz).sqrt();
     if len.is_finite() && len > 1e-6 {
         [fx / len, fy / len, fz / len]
@@ -1494,21 +1510,38 @@ impl DlsFile {
                     add_records(key_count, "dls.splines")?;
                     let mut points_phys = Vec::with_capacity(key_count);
                     let mut keys = Vec::with_capacity(key_count);
+                    let mut prev_arc_m = 0.0f32;
                     for _ in 0..key_count {
                         // `RBR!0x004791d0..0x00479283`: 44-byte spline key:
                         // dword 0 = flags (`0`=Hermite, `0x200`=linear, `0x400`=step),
                         // dwords 1..=3 = pos_phys, dwords 4..=6 = in_tangent (negated at load!),
                         // dwords 7..=9 = out_tangent, dword 10 = cum_arc_len_m.
                         let flags = spr.read_u32()?;
-                        let pos_phys = spr.read_vec3()?;
+                        let pos_raw = spr.read_vec3()?;
                         let in_raw = spr.read_vec3()?;
-                        let out_tangent_phys = spr.read_vec3()?;
-                        let cum_arc_len_m = spr.read_f32()?;
+                        let out_raw = spr.read_vec3()?;
+                        let arc_raw = spr.read_f32()?;
+                        let san_v3 = |v: [f32; 3]| {
+                            [
+                                if v[0].is_finite() { v[0] } else { 0.0 },
+                                if v[1].is_finite() { v[1] } else { 0.0 },
+                                if v[2].is_finite() { v[2] } else { 0.0 },
+                            ]
+                        };
+                        let pos_phys = san_v3(pos_raw);
+                        let in_clean = san_v3(in_raw);
+                        let out_tangent_phys = san_v3(out_raw);
+                        let cum_arc_len_m = if arc_raw.is_finite() {
+                            arc_raw.max(prev_arc_m)
+                        } else {
+                            prev_arc_m
+                        };
+                        prev_arc_m = cum_arc_len_m;
                         points_phys.push(pos_phys);
                         keys.push(DlsSplineKey {
                             flags,
                             pos_phys,
-                            in_tangent_phys: [-in_raw[0], -in_raw[1], -in_raw[2]],
+                            in_tangent_phys: [-in_clean[0], -in_clean[1], -in_clean[2]],
                             out_tangent_phys,
                             cum_arc_len_m,
                         });
@@ -2855,5 +2888,82 @@ mod tests {
             assert!(start_pose.eye_render.iter().all(|v| v.is_finite()));
             assert!(end_pose.target_render.iter().all(|v| v.is_finite()));
         }
+    }
+
+    #[test]
+    fn audit_c_l8_l9_fixed_camera_euler_y_and_spline_nan_and_negative_pingpong() {
+        // L8: `RBR!0x00474420` Row 1 Forward depends on `euler[1]` (`ey`) whenever `ex != 0`.
+        let set = DlsAnimationSet {
+            name: "s".to_string(),
+            anim_id_count: 0,
+            anim_ids: Vec::new(),
+            pacenotes: Vec::new(),
+            camera_cuts: Vec::new(),
+            animation_triggers: Vec::new(),
+            property_channels: Vec::new(),
+            triggers: Vec::new(),
+            named_events: Vec::new(),
+            spline_data_offset: 0,
+        };
+        let n0 = DlsCameraNode {
+            id: 1,
+            sub_id: 0,
+            path_group: 0,
+            path_spline: 0,
+            pos_phys: [0.0; 3],
+            euler_rad: [0.5, 0.0, 0.3],
+            extra: [0.0; 3],
+            flags: 0,
+        };
+        let n1 = DlsCameraNode {
+            euler_rad: [0.5, 0.4, 0.3],
+            ..n0
+        };
+        let f0 = eval_dls_node_euler_forward(&set, &n0, 0.0);
+        let f1 = eval_dls_node_euler_forward(&set, &n1, 0.0);
+        let diff = ((f0[0] - f1[0]).powi(2) + (f0[1] - f1[1]).powi(2) + (f0[2] - f1[2]).powi(2)).sqrt();
+        assert!(diff > 0.15, "ey must affect fixed camera forward (diff={diff})");
+
+        // L9a: NaN spline tangent falls back to finite linear interpolation.
+        let sp = DlsCameraSpline {
+            group_id: 1,
+            spline_id: 1,
+            points_phys: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            keys: vec![
+                DlsSplineKey {
+                    flags: 0,
+                    pos_phys: [0.0, 0.0, 0.0],
+                    in_tangent_phys: [0.0; 3],
+                    out_tangent_phys: [f32::NAN, 0.0, 0.0],
+                    cum_arc_len_m: 0.0,
+                },
+                DlsSplineKey {
+                    flags: 0,
+                    pos_phys: [10.0, 0.0, 0.0],
+                    in_tangent_phys: [0.0; 3],
+                    out_tangent_phys: [0.0; 3],
+                    cum_arc_len_m: 10.0,
+                },
+            ],
+        };
+        let p = sp.eval_at_distance(5.0).expect("finite fallback");
+        assert!(p.iter().all(|v| v.is_finite()) && (p[0] - 5.0).abs() < 1e-4);
+
+        // L9b: Negative-speed ping-pong flips direction sign instead of stalling at `start_t`.
+        let mut pl = DlsCameraTimelinePlayer {
+            set_name: "s".to_string(),
+            event_name: "e".to_string(),
+            start_t: 0.0,
+            end_t: 10.0,
+            speed: -2.0,
+            flags: 0x2,
+            current_t: 1.0,
+            direction: 1.0,
+        };
+        pl.advance(1.0); // 1.0 + (-2.0) = -1.0 -> bounces to +1.0 with direction = -1.0 (moving +t)
+        assert!((pl.current_t - 1.0).abs() < 1e-4);
+        assert!(pl.direction < 0.0);
+        pl.advance(1.0); // 1.0 + (-2.0)*(-1.0) = 3.0!
+        assert!((pl.current_t - 3.0).abs() < 1e-4, "must advance away from start_t, got {}", pl.current_t);
     }
 }

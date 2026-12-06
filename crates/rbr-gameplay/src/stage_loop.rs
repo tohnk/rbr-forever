@@ -985,8 +985,14 @@ impl StageSession {
             outside_assistance_charged: self.outside_assistance_charged,
             rollover_timer_s: self.rollover_timer_s,
             outside_assistance_flip_mode: self.outside_assistance_flip_mode,
+            outside_assistance_fade_alpha: self.outside_assistance_fade_alpha,
+            outside_assistance_flip_active: self.outside_assistance_flip_active,
+            outside_assistance_reset_target: self.outside_assistance_reset_target,
+            outside_assistance_reset_dispatched: self.outside_assistance_reset_dispatched,
+            outside_assistance_flip_started: self.outside_assistance_flip_started,
             control_lock_remaining_s: self.control_lock_remaining_s,
             rescue_heli_elapsed_s: self.rescue_heli_elapsed_s,
+            rescue_heli_fade_alpha: self.rescue_heli_fade_alpha,
             stage_b_active_during_run: self.stage_b_active_during_run,
             pacenote_cursor: self.pacenotes.capture_cursor(),
         }
@@ -1039,14 +1045,14 @@ impl StageSession {
         self.outside_assistance_charged = snap.outside_assistance_charged;
         self.rollover_timer_s = snap.rollover_timer_s;
         self.outside_assistance_flip_mode = snap.outside_assistance_flip_mode;
-        self.outside_assistance_fade_alpha = 0.0;
-        self.outside_assistance_flip_active = false;
+        self.outside_assistance_fade_alpha = snap.outside_assistance_fade_alpha;
+        self.outside_assistance_flip_active = snap.outside_assistance_flip_active;
         self.control_lock_remaining_s = snap.control_lock_remaining_s;
         self.rescue_heli_elapsed_s = snap.rescue_heli_elapsed_s;
-        self.rescue_heli_fade_alpha = 0.0;
-        self.outside_assistance_reset_target = None;
-        self.outside_assistance_reset_dispatched = true;
-        self.outside_assistance_flip_started = false;
+        self.rescue_heli_fade_alpha = snap.rescue_heli_fade_alpha;
+        self.outside_assistance_reset_target = snap.outside_assistance_reset_target;
+        self.outside_assistance_reset_dispatched = snap.outside_assistance_reset_dispatched;
+        self.outside_assistance_flip_started = snap.outside_assistance_flip_started;
         // Monotonic anti-laundering flags: never cleared by rewind or checkpoint recall!
         self.practice_tainted = true;
         self.practice_rewinds_used = self.practice_rewinds_used.saturating_add(1);

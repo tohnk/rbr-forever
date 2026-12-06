@@ -2265,13 +2265,14 @@ impl LiveWorldRenderer {
         car_light_damage: CarLightDamageState,
         headlight_damage: [f32; 2],
         wetness: f32,
+        ground_grid: Option<&[[f32; 5]; 9]>,
         start_clock_matrix: Option<Mat4>,
         start_clock_state: StartClockDisplayState,
     ) {
         self.flare_verts_cpu.clear();
         let cam_right = camera.right();
         let cam_up = camera.up_vector();
-        let car_ground_y = car_body_mat.w_axis.y;
+        let fallback_ground_y = car_body_mat.w_axis.y;
         let mut count = 0usize;
 
         // Emit start-clock red/green launch traffic light additive flare FIRST (`HedgeHog3D.dll!0x10070b20`)
@@ -2426,40 +2427,52 @@ impl LiveWorldRenderer {
             count += 1;
 
             if wetness > 0.25 && count < MAX_LIGHT_FLARES {
-                let cam_dist = (camera.eye - world_pos).length();
-                let stretch = (cam_dist * 0.12).clamp(0.28, 1.35);
-                // Keep width horizontal (`Vec3::Y × to_cam`) so the reflection never collapses
-                // under 90° camera roll, and offset horizontally toward camera so `base_pt.y`
-                // stays strictly above `car_ground_y` even for low-slung bumper cameras.
-                let horiz_right = Vec3::Y.cross(to_cam).normalize_or(cam_right);
-                let horiz_to_cam = Vec3::new(to_cam.x, 0.0, to_cam.z).normalize_or_zero();
-                let rx = horiz_right * (half * 0.85);
-                let bottom_y = car_ground_y + 0.03;
-                let top_y = bottom_y + stretch * 0.65;
-                let base_pt = Vec3::new(world_pos.x, bottom_y, world_pos.z) + horiz_to_cam * 0.10;
-                let top_pt = Vec3::new(world_pos.x, top_y, world_pos.z) + horiz_to_cam * 0.10;
-                let refl_alpha = alpha * wetness * 0.28;
-                let rcol = [
-                    flare.color_rgb[0],
-                    flare.color_rgb[1],
-                    flare.color_rgb[2],
-                    refl_alpha,
-                ];
-                let r_corners = [
-                    (base_pt - rx, [0.0, 1.0]),
-                    (base_pt + rx, [1.0, 1.0]),
-                    (top_pt + rx, [1.0, 0.0]),
-                    (top_pt - rx, [0.0, 0.0]),
-                ];
-                for (p, uv) in r_corners {
-                    self.flare_verts_cpu.push(FlareVertex {
-                        position: p.to_array(),
-                        uv,
-                        color: rcol,
-                        tex_kind: 1.0,
-                    });
+                // Anchor wet-road light reflection on probed terrain Y beneath front/rear end
+                // (`Audit C L2`) and attenuate smoothly when airborne over jumps.
+                let probed_ground_y = ground_grid.map_or(fallback_ground_y, |g| {
+                    let row = if flare.pos[2] < 0.0 { 0 } else { 8 };
+                    let gy = g[row][2];
+                    if gy.is_finite() { gy } else { fallback_ground_y }
+                });
+                let air_height = (world_pos.y - probed_ground_y).max(0.0);
+                let air_fade = (1.0 - (air_height - 1.0).max(0.0) * 0.85).clamp(0.0, 1.0);
+                if air_fade > 0.02 {
+                    let cam_dist = (camera.eye - world_pos).length();
+                    let stretch = (cam_dist * 0.12).clamp(0.28, 1.35);
+                    // Keep width horizontal (`Vec3::Y × to_cam`) so the reflection never collapses
+                    // under 90° camera roll, and offset horizontally toward camera so `base_pt.y`
+                    // stays strictly above `probed_ground_y` even for low-slung bumper cameras.
+                    let horiz_right = Vec3::Y.cross(to_cam).normalize_or(cam_right);
+                    let horiz_to_cam = Vec3::new(to_cam.x, 0.0, to_cam.z).normalize_or_zero();
+                    let rx = horiz_right * (half * 0.85);
+                    let bottom_y = probed_ground_y + 0.03;
+                    let top_y = bottom_y + stretch * 0.65;
+                    let base_pt =
+                        Vec3::new(world_pos.x, bottom_y, world_pos.z) + horiz_to_cam * 0.10;
+                    let top_pt = Vec3::new(world_pos.x, top_y, world_pos.z) + horiz_to_cam * 0.10;
+                    let refl_alpha = alpha * wetness * 0.28 * air_fade;
+                    let rcol = [
+                        flare.color_rgb[0],
+                        flare.color_rgb[1],
+                        flare.color_rgb[2],
+                        refl_alpha,
+                    ];
+                    let r_corners = [
+                        (base_pt - rx, [0.0, 1.0]),
+                        (base_pt + rx, [1.0, 1.0]),
+                        (top_pt + rx, [1.0, 0.0]),
+                        (top_pt - rx, [0.0, 0.0]),
+                    ];
+                    for (p, uv) in r_corners {
+                        self.flare_verts_cpu.push(FlareVertex {
+                            position: p.to_array(),
+                            uv,
+                            color: rcol,
+                            tex_kind: 1.0,
+                        });
+                    }
+                    count += 1;
                 }
-                count += 1;
             }
         }
 
