@@ -862,11 +862,13 @@ pub fn load_stage_with_cache(
                 scene.indices.push(u32::from(tri[2]));
             }
             if bmin.is_finite() && bmax.is_finite() {
-                // Retail `HedgeHog3D.dll!0x10057bb5..0x10057bd8` enables `ALPHABLEND` (`SRCALPHA`/
-                // `INVSRCALPHA`) + `ALPHATEST` (`> 0`) on `(1, 7)` `CHH_KReflectionObject`
-                // (`REFLEX01..05.dds` DXT3 alpha + `WATER_REFLECTION` vertex alpha, `Audit C M7`).
+                // Retail `HedgeHog3D.dll!0x1007566b -> 0x10030da0` + `0x10057bb5..0x10057bd8`:
+                // `(1, 7)` `CHH_KReflectionObject` renders pre-terrain right after `SuperBowl`
+                // strictly in `.lbs` authoring order (`WATERBOWL`/`REFLEXSKY` first, then
+                // `WATER_REFLECTION`/`REFLECTION`) with `ZWrite=false`, `SRCALPHA/INVSRCALPHA`,
+                // and texture×vertex alpha modulation (`Audit C M7/R2`).
                 scene.draws.push(DrawSurface {
-                    layer: RenderLayer::Transparent,
+                    layer: RenderLayer::Reflection,
                     lod: LodClass::Always,
                     bounds_center: (bmin + bmax) * 0.5,
                     bounds_min: bmin,

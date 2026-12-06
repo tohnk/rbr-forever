@@ -2852,10 +2852,16 @@ fn build_hud_state_localized(
         school_prompt
     };
     let hud_config = menu.map_or_else(HudCustomization::default, |m| m.hud_config);
-    let (_, virtual_mirror_active) = resolve_rearview_mirror_flags(
-        rig.cam_mode,
-        rig.virtual_mirror_enabled && hud_config.show_virtual_mirror,
-    );
+    let external_cinematic_cam = sess.is_rescue_helicopter_active()
+        || (sess.outside_assistance_flip_active && sess.outside_assistance_flip_mode.is_some());
+    let (_, virtual_mirror_active) = if external_cinematic_cam {
+        (false, false)
+    } else {
+        resolve_rearview_mirror_flags(
+            rig.cam_mode,
+            rig.virtual_mirror_enabled && hud_config.show_virtual_mirror,
+        )
+    };
     let telemetry_graph = if hud_config.show_telemetry_graph {
         Some(Arc::clone(&rig.telemetry_hud_slots[rig.telemetry_hud_active]))
     } else {
@@ -11671,8 +11677,9 @@ impl ViewerApp {
                         rec.reset_motion_baseline();
                     }
                     rig.tv_cam.reset();
+                    rig.last_tv_cam_id = None;
                     if let Some(audio) = rig.audio.as_mut() {
-                        audio.reset_stage_audio_with_gear(rig.sim.state.gear_idx as i32);
+                        audio.reset_stage_audio_for_state(&rig.sim.state);
                     }
                     outside_assist_car_reset = true;
                 }
@@ -11704,34 +11711,20 @@ impl ViewerApp {
             {
                 match outcome {
                     rbr_gameplay::SpectatorIncidentOutcome::ResetToRoad {
-                        pos_phys: pos,
-                        fwd_phys: fwd,
+                        pos_phys: _,
+                        fwd_phys: _,
                         event: ev,
                     } => {
-                        rig.sim
-                            .reset_to_pose(&rig.stage_collision, pos, fwd, false);
-                        rig.prev_gear_idx = rig.sim.state.gear_idx;
-                        rig.gear_shift_timer_s = 0.0;
-                        rig.session.sync_gear_baseline(rig.sim.state.gear_idx);
-                        rig.smooth_cam_eye = Vec3::NAN;
-                        rig.smooth_cam_target = Vec3::NAN;
-                        self.prev_cam_eye = None;
+                        // Retail `RBR!0x004e8df0` / `0x00576710` (`Audit C M11/R2`): fade to black
+                        // over `0..0.5 s` and execute the actual physics pose teleport, audio /
+                        // telemetry / TV-cam reset, and skid/splash break once when
+                        // `StageEvent::OutsideAssistanceCarReset` fires at `age = 0.5 s` behind
+                        // the opaque black fade (never popping at `t = 0.0 s` or double-resetting).
                         self.input_mgr.reset_steering_state();
                         rig.recorder.mark_reset_on_track();
-                        if let Some(telem) = rig.telemetry.as_mut() {
-                            telem.reset();
-                        }
                         if let Some(rec) = rig.telemetry_recorder.as_mut() {
                             rec.reset_motion_baseline();
                             rec.record_beacon("Recovery", rig.session.total_time_s(), false);
-                        }
-                        rig.tv_cam.reset();
-                        rig.last_tv_cam_id = None;
-                        if let Some(audio) = rig.audio.as_mut() {
-                            audio.reset_stage_audio_for_state(&rig.sim.state);
-                        }
-                        if let Some(renderer) = self.renderer.as_mut() {
-                            renderer.break_skid_anchors();
                         }
                         rig.spectator_reset_cooldown_s = 1.5;
                         events.push(ev);
@@ -28186,6 +28179,138 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 .is_none()
         );
         assert_eq!(spawned, before_b + 1, "failed_key must suppress retry loop");
+
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn audit_c_r2_spectator_deferred_reset_and_cinematic_virtual_mirror_suppression() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.exists() {
+            return;
+        }
+        let tmp_saves = std::path::PathBuf::from("../../target/audit_c_r2_viewer_test");
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).expect("create tmp saves");
+
+        let mut cli = test_cli_args(root.clone());
+        cli.stage = Some("Maps/track-88_M".to_string());
+        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        cli.drive = true;
+        cli.no_countdown = true;
+        cli.no_audio = true;
+        cli.no_hud = true;
+        let (_scene, rig) = super::build_scene_and_rig(&cli, None).expect("build track-88 rig");
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, rig, None);
+        app.update_frame(0.05);
+
+        // 1. R2-L2: `build_hud_state_localized` must clear `virtual_mirror_active` during Mode-13
+        //    Car-Flip and Mode-8 Rescue Helicopter exterior cinematic cameras (matching renderer).
+        {
+            let r = app.rig.as_mut().unwrap();
+            r.cam_mode = super::DriveCameraMode::Bonnet;
+            r.virtual_mirror_enabled = true;
+            let bindings = super::ControlBindings::default();
+            let hud_normal =
+                super::build_hud_state_localized(r, None, None, None, &bindings, Some(&app.menu));
+            assert!(
+                hud_normal.virtual_mirror_active,
+                "Bonnet cam with virtual mirror enabled should normally activate virtual_mirror_active"
+            );
+
+            r.session.outside_assistance_flip_active = true;
+            r.session.outside_assistance_flip_mode = Some(1);
+            let hud_flip =
+                super::build_hud_state_localized(r, None, None, None, &bindings, Some(&app.menu));
+            assert!(
+                !hud_flip.virtual_mirror_active,
+                "R2-L2: Mode-13 Car-Flip exterior camera must suppress hud.virtual_mirror_active"
+            );
+            r.session.outside_assistance_flip_active = false;
+            r.session.outside_assistance_flip_mode = None;
+
+            r.session.arm_rescue_helicopter_retire();
+            let hud_heli =
+                super::build_hud_state_localized(r, None, None, None, &bindings, Some(&app.menu));
+            assert!(
+                !hud_heli.virtual_mirror_active,
+                "R2-L2: Mode-8 Rescue Helicopter camera must suppress hud.virtual_mirror_active"
+            );
+            r.session.reset();
+            r.session.phase = rbr_gameplay::StagePhase::Running;
+        }
+
+        // 2. R2-M3: `SpectatorIncidentOutcome::ResetToRoad` must NOT teleport the car at t = 0.0 s
+        //    before black fade; it must defer the physics reset until `age >= 0.5 s` behind black
+        //    fade and never double-reset.
+        let (road_pos, road_fwd) = app
+            .rig
+            .as_ref()
+            .unwrap()
+            .session
+            .driveline
+            .sample_at_distance(0.0)
+            .expect("sample start driveline");
+        let left = glam::Vec3::new(-road_fwd.y, road_fwd.x, 0.0).normalize_or_zero();
+        let off_pos = road_pos + left * 8.0;
+        {
+            let r = app.rig.as_mut().unwrap();
+            r.session.race_time_s = 4.0;
+            r.sim.reset_to_pose(&r.stage_collision, off_pos, road_fwd, false);
+            r.session.update(&r.sim.state, &rbr_physics::CarInputs::default(), 0.02);
+            let cog = r.sim.state.cog_pos_phys;
+            r.stage_collision.add_synthetic_prop_box(
+                cog - glam::Vec3::splat(2.0),
+                cog + glam::Vec3::splat(2.0),
+                200,
+                rbr_physics::CollisionObjectKind::SpectatorZone { prop_id: 1001 },
+            );
+            r.spectator_reset_cooldown_s = 0.0;
+        }
+        // Trigger frame (`age = 0.0 s`): spectator recovery arms cooldown & target, NO immediate teleport!
+        app.update_frame(0.05);
+        {
+            let r = app.rig.as_ref().unwrap();
+            assert!(r.spectator_reset_cooldown_s > 0.0, "spectator recovery must arm cooldown");
+            assert!(
+                r.session.outside_assistance_fade_alpha < 0.5,
+                "R2-M3: spectator reset must stay in pre-0.5s fade window right after trigger (alpha={})",
+                r.session.outside_assistance_fade_alpha
+            );
+            let dist_from_road = (r.sim.state.cog_pos_phys - road_pos).truncate().length();
+            assert!(
+                dist_from_road > 4.0,
+                "R2-M3: car must NOT pop back to road at t = 0.0 s (dist={dist_from_road:.2} m)"
+            );
+        }
+        // Still pre-0.5s (`age = 0.30 s`): car stays off-road while fade closes to black.
+        for _ in 0..6 {
+            app.update_frame(0.05);
+        }
+        {
+            let r = app.rig.as_ref().unwrap();
+            let dist_from_road = (r.sim.state.cog_pos_phys - road_pos).truncate().length();
+            assert!(
+                dist_from_road > 4.0,
+                "R2-M3: car must stay off-road before age = 0.5 s (dist={dist_from_road:.2} m)"
+            );
+        }
+        // Step across 0.50 s behind opaque black fade -> single deferred teleport back to road!
+        for _ in 0..6 {
+            app.update_frame(0.05);
+        }
+        {
+            let r = app.rig.as_ref().unwrap();
+            assert!(
+                r.session.resets_count >= 1,
+                "R2-M3: spectator recovery must record reset count"
+            );
+            let dist_from_road = (r.sim.state.cog_pos_phys - road_pos).truncate().length();
+            assert!(
+                dist_from_road < 2.5,
+                "R2-M3: car must teleport onto road at age >= 0.5 s behind black fade (dist={dist_from_road:.2} m)"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

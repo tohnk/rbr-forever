@@ -364,6 +364,10 @@ impl GpuVertex {
 pub enum RenderLayer {
     /// Horizon / superbowl distant scenery (drawn before stage opaque, gentler fog).
     Sky,
+    /// Pre-terrain `.lbs` `(1, 7)` `CHH_KReflectionObject` lake/sky reflections drawn right after
+    /// `SuperBowl` and before `Opaque` terrain strictly in `.lbs` authoring order with `ZWrite=false`
+    /// and `SRCALPHA/INVSRCALPHA` (`HedgeHog3D.dll!0x1007566b`, `0x10030da0`, `0x10057bb5`).
+    Reflection,
     /// Solid opaque terrain, road, buildings, props, and opaque car panels.
     Opaque,
     /// Alpha-tested double-sided foliage, fences, rally tape, and transparent track plates.

@@ -374,6 +374,7 @@ struct SceneGpuResources {
     cutout_alpha_range: Range<usize>,
     transparent_range: Range<usize>,
     car_plastic_range: Range<usize>,
+    reflection_range: Range<usize>,
     instanced_groups: Vec<GpuInstancedGroup>,
     inst_opaque_range: Range<usize>,
     inst_cutout_solid_range: Range<usize>,
@@ -5189,6 +5190,26 @@ impl Renderer {
                 scene_gpu.sky_cutout_range.clone(),
             );
 
+            // 1c. Pre-terrain `.lbs` `(1, 7)` `CHH_KReflectionObject` lake/sky reflections
+            //     (`HedgeHog3D.dll!0x1007566b -> 0x10030da0`, `0x10057bb5`, `Audit C R2`):
+            //     drawn in exact `.lbs` authoring order (`WATERBOWL`/`REFLEXSKY` before
+            //     `WATER_REFLECTION`/`REFLECTION`) with `ZWrite = false` and `SRCALPHA/INVSRCALPHA`
+            //     so opaque terrain clips reflections to the lake cutout and `(1, 8)` `LbsWater`
+            //     always blends cleanly on top in `2e`.
+            if !scene_gpu.reflection_range.is_empty() {
+                let mut refl_pipe_bound = false;
+                submit_static_main(
+                    &mut pass,
+                    &mut stats,
+                    &self.transparent_pipeline,
+                    &mut refl_pipe_bound,
+                    &mut scene_vb_bound,
+                    &mut cur_tex_set,
+                    &mut cur_uniform_offset,
+                    scene_gpu.reflection_range.clone(),
+                );
+            }
+
             // 2a. `opaque_pipeline` (`opaque` + `inst_opaque` + `dynamic_props`)
             let mut opq_pipe_bound = false;
             submit_static_main(
@@ -6169,6 +6190,7 @@ const fn draw_bucket_index(layer: RenderLayer, alpha_cutout: bool, car_plastic_o
         (RenderLayer::Sky, true) => 3,      // sky_cutout -> superbowl_cutout_pipeline
         (RenderLayer::Cutout | RenderLayer::Opaque, true) => 4, // cutout_alpha -> cutout_pipeline
         (RenderLayer::Transparent, _) => 5, // transparent -> transparent_pipeline
+        (RenderLayer::Reflection, _) => 7, // pre-terrain ordered reflection -> transparent_pipeline
     }
 }
 
@@ -6494,16 +6516,22 @@ fn build_scene_gpu_resources(
         });
     }
     pending_draws.sort_by_key(|p| {
-        (
-            p.bucket,
-            p.gpu.tex_set_idx,
-            p.gpu.uniform_offset,
-            p.gpu.vertex_offset,
-            p.gpu.first_index,
-        )
+        if p.bucket == 7 {
+            // Preserve exact `.lbs` authoring order (`WATERBOWL`/`REFLEXSKY` first, then
+            // `WATER_REFLECTION`/`REFLECTION`) matching `HedgeHog3D.dll!0x10030eb0..0x10030ed3`.
+            (p.bucket, p.orig_draw_idx, 0u32, 0i32, 0u32)
+        } else {
+            (
+                p.bucket,
+                p.gpu.tex_set_idx,
+                p.gpu.uniform_offset,
+                p.gpu.vertex_offset,
+                p.gpu.first_index,
+            )
+        }
     });
 
-    let mut bucket_counts = [0usize; 7];
+    let mut bucket_counts = [0usize; 8];
     for p in &pending_draws {
         bucket_counts[p.bucket as usize] += 1;
     }
@@ -6514,6 +6542,7 @@ fn build_scene_gpu_resources(
     let b4 = b3.end..b3.end + bucket_counts[4];
     let b5 = b4.end..b4.end + bucket_counts[5];
     let b6 = b5.end..b5.end + bucket_counts[6];
+    let b7 = b6.end..b6.end + bucket_counts[7];
 
     let mut char_draw_indices: Vec<Vec<usize>> = vec![Vec::new(); scene.animated_characters.len()];
     let mut orig_draw_to_sorted: Vec<Option<usize>> = vec![None; scene.draws.len()];
@@ -6785,6 +6814,7 @@ fn build_scene_gpu_resources(
         cutout_alpha_range: b4,
         transparent_range: b5,
         car_plastic_range: b6,
+        reflection_range: b7,
         instanced_groups,
         inst_opaque_range: ib0,
         inst_cutout_solid_range: ib1,

@@ -308,7 +308,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
             col = mix(col, night_sky, smoothstep(0.0, 1.0, night))
                 + vec3<f32>(0.11, 0.045, 0.015) * dusk_bell * (1.0 - t);
         }
-        return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        return finish_ldr_output(col, 1.0);
     }
 
     let elev = clamp(dir.y, 0.0, 1.0);

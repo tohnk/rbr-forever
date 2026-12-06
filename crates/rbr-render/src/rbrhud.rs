@@ -380,8 +380,12 @@ impl RbrHudTelemetrySnapshot {
             } else {
                 -10_000.0
             }),
-            // Retail `RBRHUD.dll!0x103961b0`: signed `downshift_rpm[gear] - rpm`.
-            "downshift" => Some(self.gear_downshift_rpm.max(0.0) - self.rpm.max(0.0)),
+            // Retail `RBRHUD.dll!0x10396280`: `downshift_rpm[gear] - rpm` guarded by `downshift_rpm != 0`.
+            "downshift" => Some(if self.gear_downshift_rpm > 1.0 {
+                self.gear_downshift_rpm - self.rpm.max(0.0)
+            } else {
+                0.0
+            }),
             "coolanttemperaturec" | "watertempc" => Some(self.coolant_temp_c),
             "coolanttemperaturef" | "watertempf" => Some(self.coolant_temp_c * 1.8 + 32.0),
             "radiatorcoolanttemperaturec" => Some(self.radiator_coolant_temp_c),
@@ -518,12 +522,16 @@ impl RbrHudTelemetrySnapshot {
         }
     }
 
-    /// Evaluates a boolean truthy condition (`RBRHUD.dll!0x1039d4e0` for `UpShift` `>= 0`).
+    /// Evaluates a boolean truthy condition (`RBRHUD.dll!0x1039d4e0` for `UpShift` `>= 0`,
+    /// `0x103962e0` for `DownShift` `rpm <= downshift_rpm` with `downshift_rpm != 0`).
     #[must_use]
     pub fn eval_bool(&self, key: &str) -> bool {
         let low = key.trim().to_ascii_lowercase();
         if low == "upshift" {
             return self.gear_upshift_rpm > 1.0 && self.rpm >= self.gear_upshift_rpm;
+        }
+        if low == "downshift" {
+            return self.gear_downshift_rpm > 1.0 && self.rpm.max(0.0) <= self.gear_downshift_rpm;
         }
         if let Some(v) = self.eval_numeric(&low) {
             return v.abs() > 1e-4;
@@ -537,6 +545,28 @@ impl RbrHudTelemetrySnapshot {
     /// Evaluates a predicate against this telemetry snapshot.
     #[must_use]
     pub fn eval_predicate(&self, key: &str, pred: &RbrHudPredicate) -> bool {
+        let low = key.trim().to_ascii_lowercase();
+        if low == "downshift" {
+            // Retail `RBRHUD.dll!CTelemetryDownShift` (`0x10396280..0x10396322`, `Audit C R2`):
+            // guarded by `downshift_rpm != 0`:
+            // - `Truthy` (`0x103962e0`): `rpm <= downshift_rpm`
+            // - `Threshold(th)` (`0x10396310`): `rpm <= downshift_rpm + th` (e.g. Porsche GT3 RGT `-3900`)
+            // - `Limit(lim)` (`0x103962f0`): `rpm >= downshift_rpm + lim`
+            let rpm = self.rpm.max(0.0);
+            let ds = self.gear_downshift_rpm;
+            return match pred {
+                RbrHudPredicate::Truthy => ds > 1.0 && rpm <= ds,
+                RbrHudPredicate::Threshold(th) => ds > 1.0 && rpm <= ds + *th,
+                RbrHudPredicate::Limit(lim) => ds > 1.0 && rpm >= ds + *lim,
+                RbrHudPredicate::EqualNum(target) => {
+                    ds > 1.0 && ((ds - rpm) - *target).abs() < 1e-3
+                }
+                RbrHudPredicate::Range { min, max } => {
+                    ds > 1.0 && rpm >= ds + *min && rpm <= ds + *max
+                }
+                RbrHudPredicate::EqualStr(_) => false,
+            };
+        }
         match pred {
             RbrHudPredicate::Truthy => self.eval_bool(key),
             RbrHudPredicate::Threshold(th) => self.eval_numeric(key).is_some_and(|v| v >= *th),
@@ -3243,6 +3273,40 @@ mod tests {
         assert_eq!(snap.eval_numeric("WheelSlip"), Some(0.32));
         assert_eq!(snap.eval_numeric("RPMLimit"), Some(-150.0));
         assert_eq!(snap.eval_numeric("DownShift"), Some(2800.0 - 6850.0));
+        // 1a. Retail `DownShift` predicate semantics (`RBRHUD.dll!0x10396280..0x10396322`, `Audit C R2`):
+        //     matches shipped `PORSCHE_GT3_RGT/Cosworth/config1.ini [lowrpmlight]` (`threshold = -3900.0`)
+        //     with `downshift_rpm == 0.0` guard in Reverse/Neutral/1st gear.
+        let ds_low = RbrHudTelemetrySnapshot {
+            rpm: 2000.0,
+            gear_downshift_rpm: 6000.0,
+            ..Default::default()
+        };
+        let ds_mid = RbrHudTelemetrySnapshot {
+            rpm: 2500.0,
+            gear_downshift_rpm: 6000.0,
+            ..Default::default()
+        };
+        let ds_high = RbrHudTelemetrySnapshot {
+            rpm: 6500.0,
+            gear_downshift_rpm: 6000.0,
+            ..Default::default()
+        };
+        let ds_zero = RbrHudTelemetrySnapshot {
+            rpm: 0.0,
+            gear_downshift_rpm: 0.0,
+            ..Default::default()
+        };
+        assert!(ds_low.eval_predicate("DownShift", &RbrHudPredicate::Threshold(-3900.0)));
+        assert!(!ds_mid.eval_predicate("DownShift", &RbrHudPredicate::Threshold(-3900.0)));
+        assert!(ds_mid.eval_predicate("DownShift", &RbrHudPredicate::Truthy));
+        assert!(!ds_high.eval_predicate("DownShift", &RbrHudPredicate::Truthy));
+        assert!(ds_mid.eval_predicate("DownShift", &RbrHudPredicate::Limit(-3500.0)));
+        assert!(!ds_low.eval_predicate("DownShift", &RbrHudPredicate::Limit(-3500.0)));
+        assert!(!ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Truthy));
+        assert!(!ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Threshold(-3900.0)));
+        assert!(!ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Threshold(500.0)));
+        assert!(!ds_zero.eval_predicate("DownShift", &RbrHudPredicate::Limit(-1000.0)));
+        assert_eq!(ds_zero.eval_numeric("DownShift"), Some(0.0));
         assert!((snap.eval_numeric("RaceTimeMinutes").unwrap() - (125.5 / 60.0)).abs() < 1e-4);
         assert!((snap.eval_numeric("RaceTimeSeconds").unwrap() - 5.5).abs() < 1e-4);
         assert_eq!(snap.eval_numeric("SystemTime"), Some(36_615.0));
