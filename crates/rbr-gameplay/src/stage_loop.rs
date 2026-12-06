@@ -577,14 +577,21 @@ impl StageSession {
             .ok()
             .and_then(|b| DlsFile::parse(&b).ok());
 
-        let (markers, callout_notes, stop_control_sphere) = if let Some(dls) = &dls_opt {
+        let (markers, callout_notes, control_notes, stop_control_sphere) = if let Some(dls) = &dls_opt
+        {
             let m = dls
                 .stage_markers()
                 .unwrap_or_else(|| synth_markers(&driveline, initial_proj.distance_m));
-            (m, dls.callout_notes_for_runtime(), dls.stop_control_sphere)
+            (
+                m,
+                dls.callout_notes_for_runtime(),
+                dls.callout_control_notes(),
+                dls.stop_control_sphere,
+            )
         } else {
             (
                 synth_markers(&driveline, initial_proj.distance_m),
+                Vec::new(),
                 Vec::new(),
                 None,
             )
@@ -592,6 +599,7 @@ impl StageSession {
 
         let catalog = PaceNoteCatalog::load_with_options(game_root, voice_pack, pacenote_style);
         let mut pacenotes = PaceNoteScheduler::new(callout_notes, catalog);
+        pacenotes.set_control_notes(control_notes);
         pacenotes.set_callout_lead_s(callout_lead_s);
 
         let mut sess = Self::from_parts(

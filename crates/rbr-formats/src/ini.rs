@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::reader::decode_latin1;
@@ -842,7 +842,11 @@ fn classify_light_point_name(name_lower: &str) -> Option<CarLightKind> {
     }
 }
 
-fn parse_car_camera_section_backup(sec: &IniSection) -> Option<CarCameraDef> {
+fn default_show_exterior_for_section(section: &str) -> bool {
+    !section.eq_ignore_ascii_case("Cam_internal") && !section.eq_ignore_ascii_case("Cam_backseat")
+}
+
+fn parse_car_camera_section_backup(sec: &IniSection, default_show_exterior: bool) -> Option<CarCameraDef> {
     let pos = sec.get_vec3("Backup_Pos")?;
     let target = sec.get_vec3("Backup_Target")?;
     let up = sec
@@ -862,7 +866,7 @@ fn parse_car_camera_section_backup(sec: &IniSection) -> Option<CarCameraDef> {
     let show_exterior = sec
         .get_bool("Backup_showExterior")
         .or_else(|| sec.get_bool("showExterior"))
-        .unwrap_or(true);
+        .unwrap_or(default_show_exterior);
     Some(CarCameraDef {
         fov_rad,
         near,
@@ -875,17 +879,18 @@ fn parse_car_camera_section_backup(sec: &IniSection) -> Option<CarCameraDef> {
 
 fn parse_car_camera_section(doc: &IniDoc, section: &str) -> Option<CarCameraDef> {
     let sec = doc.section(section)?;
+    let default_ext = default_show_exterior_for_section(section);
     let Some(pos) = sec.get_vec3("Pos") else {
-        return parse_car_camera_section_backup(sec);
+        return parse_car_camera_section_backup(sec, default_ext);
     };
     let Some(target) = sec.get_vec3("Target") else {
-        return parse_car_camera_section_backup(sec);
+        return parse_car_camera_section_backup(sec, default_ext);
     };
     let up = sec.get_vec3("Up").unwrap_or([0.0, 0.0, 1.0]);
     let fov_rad = sec.get_f32("FOV").unwrap_or(std::f32::consts::FRAC_PI_3);
     // `HedgeHog3D.dll!0x10066e14`: near plane is clamped to >= 0.1 m (`[0x101b42ec]`).
     let near = sec.get_f32("Near").unwrap_or(0.1).clamp(0.1, 2.0);
-    let show_exterior = sec.get_bool("showExterior").unwrap_or(true);
+    let show_exterior = sec.get_bool("showExterior").unwrap_or(default_ext);
     Some(CarCameraDef {
         fov_rad,
         near,
@@ -966,7 +971,7 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
         let dy = b.pos[1] - int_cam.pos[1];
         let dz = b.pos[2] - int_cam.pos[2];
         if dx * dx + dy * dy + dz * dz < 0.01
-            && let Some(backup) = parse_car_camera_section_backup(sec)
+            && let Some(backup) = parse_car_camera_section_backup(sec, true)
         {
             bonnet = Some(backup);
         }
@@ -988,6 +993,354 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
         light_points,
         exhaust_points,
     }
+}
+
+/// Built-in 7 recce / helicopter camera presets hardcoded in `Plugins/PaceNote.dll`
+/// (`0x10014200..0x10015100`) and shipped in `Plugins/Pacenote/Cameras.sample.ini`.
+pub const BUILTIN_PACENOTE_CAMERAS: [(&str, CarCameraDef); 7] = [
+    (
+        "CamBird",
+        CarCameraDef {
+            fov_rad: 1.309,
+            near: 0.15,
+            pos: [0.0, 1.53429, 2.32514],
+            target: [0.0, 1.92929, -5.42067],
+            up: [0.0, 1.0, 0.0],
+            show_exterior: true,
+        },
+    ),
+    (
+        "CamEagle",
+        CarCameraDef {
+            fov_rad: 1.309,
+            near: 0.15,
+            pos: [0.0, 6.0, 2.0],
+            target: [0.0, 3.0, -5.0],
+            up: [0.0, 1.0, 0.0],
+            show_exterior: true,
+        },
+    ),
+    (
+        "CamHawk",
+        CarCameraDef {
+            fov_rad: 1.309,
+            near: 0.15,
+            pos: [0.0, 26.0, -14.0],
+            target: [0.0, 2.0, -15.0],
+            up: [0.0, 1.0, 0.0],
+            show_exterior: true,
+        },
+    ),
+    (
+        "CamHeli",
+        CarCameraDef {
+            fov_rad: 1.309,
+            near: 0.15,
+            pos: [0.0, 25.0, 28.0],
+            target: [0.0, 2.0, -15.0],
+            up: [0.0, 1.0, 0.0],
+            show_exterior: true,
+        },
+    ),
+    (
+        "CamHeliLeft",
+        CarCameraDef {
+            fov_rad: 1.309,
+            near: 0.15,
+            pos: [38.0, 25.0, 28.0],
+            target: [0.0, 2.0, -15.0],
+            up: [0.0, 1.0, 0.0],
+            show_exterior: true,
+        },
+    ),
+    (
+        "CamHeliRight",
+        CarCameraDef {
+            fov_rad: 1.309,
+            near: 0.15,
+            pos: [-38.0, 25.0, 28.0],
+            target: [0.0, 2.0, -15.0],
+            up: [0.0, 1.0, 0.0],
+            show_exterior: true,
+        },
+    ),
+    (
+        "CamCondor",
+        CarCameraDef {
+            fov_rad: 1.309,
+            near: 0.15,
+            pos: [0.0, 50.0, 0.01],
+            target: [0.0, 0.0, -0.01],
+            up: [0.0, 1.0, 0.0],
+            show_exterior: true,
+        },
+    ),
+];
+
+/// Parsed `PaceNote.dll` 6-key camera INI (`LoadCamera` `0x1001a630`, `SaveCamera` `0x1001a250`):
+/// each `[<CameraName>]` section carries `FOV`, `Near`, `Pos`, `Target`, `Up`, and `showExterior`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CamerasIniDoc {
+    /// Ordered `(canonical_name, CarCameraDef)` entries preserving section display casing while
+    /// matching case-insensitively on lookup/insert (matching `PaceNote.dll!0x100159fd`).
+    pub entries: Vec<(String, CarCameraDef)>,
+}
+
+impl CamerasIniDoc {
+    /// Parses all valid camera sections (`Pos` + `Target` present) from INI bytes.
+    #[must_use]
+    pub fn parse_bytes(bytes: &[u8]) -> Self {
+        let doc = IniDoc::parse_bytes(bytes);
+        let mut out = Self::default();
+        for sec in doc.sections() {
+            let name = sec.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(def) = parse_car_camera_section(&doc, name) {
+                out.insert(name.to_string(), def);
+            }
+        }
+        out
+    }
+
+    /// Loads a `cameras.ini` file from disk, returning `None` if absent or unreadable.
+    #[must_use]
+    pub fn load(path: &Path) -> Option<Self> {
+        let bytes = fs::read(path).ok()?;
+        Some(Self::parse_bytes(&bytes))
+    }
+
+    /// Case-insensitive lookup by camera section name.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<CarCameraDef> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// Case-insensitive upsert preserving existing slot ordering when replacing.
+    pub fn insert(&mut self, name: String, def: CarCameraDef) {
+        if let Some((_, slot)) = self
+            .entries
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&name))
+        {
+            *slot = def;
+        } else {
+            self.entries.push((name, def));
+        }
+    }
+
+    /// Case-insensitive removal, returning `true` if an entry was removed.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        self.entries.len() != before
+    }
+
+    /// Serializes all camera sections using the exact 6-key `PaceNote.dll` schema (`0x1001a250`).
+    #[must_use]
+    pub fn to_ini_string(&self) -> String {
+        let mut out = String::with_capacity(self.entries.len() * 140);
+        for (name, def) in &self.entries {
+            let clean_name: String = name
+                .chars()
+                .filter(|c| !matches!(c, '[' | ']' | '\r' | '\n'))
+                .collect();
+            if clean_name.is_empty() {
+                continue;
+            }
+            let fov = if def.fov_rad.is_finite() {
+                def.fov_rad.clamp(0.1, std::f32::consts::PI)
+            } else {
+                1.309
+            };
+            let near = def.effective_near();
+            let sanitize = |v: [f32; 3], fallback: [f32; 3]| -> [f32; 3] {
+                if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                    v
+                } else {
+                    fallback
+                }
+            };
+            let pos = sanitize(def.pos, [0.0, 1.0, 0.0]);
+            let tgt = sanitize(def.target, [0.0, 1.0, -5.0]);
+            let up = sanitize(def.up, [0.0, 1.0, 0.0]);
+            out.push_str(&format!(
+                "[{clean_name}]\nFOV={fov:.6}\nNear={near:.4}\nPos={:.5} {:.5} {:.5}\nTarget={:.5} {:.5} {:.5}\nUp={:.5} {:.5} {:.5}\nshowExterior={}\n\n",
+                pos[0],
+                pos[1],
+                pos[2],
+                tgt[0],
+                tgt[1],
+                tgt[2],
+                up[0],
+                up[1],
+                up[2],
+                u8::from(def.show_exterior)
+            ));
+        }
+        out
+    }
+
+    /// Atomically writes this camera INI via sibling temp file + `sync_all` + rename.
+    pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
+        write_atomic_bytes(path, self.to_ini_string().as_bytes())
+    }
+}
+
+/// Non-destructive per-car camera overrides + `PaceNote.dll` recce/custom presets layered safely
+/// outside read-only `out/rbr_game/` under `<saves_dir>/cameras/<car_slug>.ini`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CarCameraOverrides {
+    /// Per-car slot overrides (`Cam_internal`, `Cam_bonnet2`, `Cam_bonnet`, `Cam_backseat`, `Cam_external`).
+    pub per_car: CamerasIniDoc,
+    /// Ordered recce / helicopter / custom presets (`CamBird`..`CamCondor` + `cameras.ini` + user custom).
+    pub custom_presets: CamerasIniDoc,
+}
+
+impl CarCameraOverrides {
+    /// Sanitizes a car folder or `.sgc` stem into a portable lowercase slug for `<saves_dir>/cameras/`.
+    #[must_use]
+    pub fn car_slug(car_folder: &str) -> String {
+        let s: String = car_folder
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .take(64)
+            .collect();
+        if s.is_empty() { "car".to_string() } else { s }
+    }
+
+    /// Returns `<saves_dir>/cameras/<car_slug>.ini`.
+    #[must_use]
+    pub fn per_car_path(saves_dir: &Path, car_folder: &str) -> PathBuf {
+        saves_dir
+            .join("cameras")
+            .join(format!("{}.ini", Self::car_slug(car_folder)))
+    }
+
+    /// Returns `<saves_dir>/cameras/custom_cameras.ini`.
+    #[must_use]
+    pub fn custom_presets_path(saves_dir: &Path) -> PathBuf {
+        saves_dir.join("cameras").join("custom_cameras.ini")
+    }
+
+    /// Loads the layered camera override set for `car_folder`:
+    /// 1. Built-in 7 `PaceNote.dll` recce presets (`CamBird`..`CamCondor`)
+    /// 2. Read-only `Plugins/Pacenote/cameras.ini` (if present)
+    /// 3. User `<saves_dir>/cameras/custom_cameras.ini` (if present)
+    /// 4. User `<saves_dir>/cameras/<car_slug>.ini` (highest precedence for per-car slots)
+    #[must_use]
+    pub fn load_for_car(game_root: Option<&Path>, saves_dir: &Path, car_folder: &str) -> Self {
+        let mut custom_presets = CamerasIniDoc::default();
+        for &(name, def) in &BUILTIN_PACENOTE_CAMERAS {
+            custom_presets.insert(name.to_string(), def);
+        }
+        if let Some(root) = game_root {
+            for rel in [
+                "Plugins/Pacenote/cameras.ini",
+                "Plugins/PaceNote/cameras.ini",
+                "Plugins/Pacenote/Cameras.ini",
+            ] {
+                let p = root.join(rel);
+                if let Some(doc) = CamerasIniDoc::load(&p) {
+                    for (k, v) in doc.entries {
+                        // Ignore standard car-slot sections here (per `PaceNote.dll!0x100159fd`,
+                        // `<car>.ini` wins on car load; custom sections overlay presets).
+                        if !is_standard_car_camera_section(&k) {
+                            custom_presets.insert(k, v);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(user_custom) = CamerasIniDoc::load(&Self::custom_presets_path(saves_dir)) {
+            for (k, v) in user_custom.entries {
+                custom_presets.insert(k, v);
+            }
+        }
+        let per_car =
+            CamerasIniDoc::load(&Self::per_car_path(saves_dir, car_folder)).unwrap_or_default();
+        Self {
+            per_car,
+            custom_presets,
+        }
+    }
+
+    /// Applies global cockpit FOV override (`NGPCarMenu` `CockpitOverrideFOV`) and per-car user
+    /// slot overrides on top of `base` (`<car>.ini`) without mutating `out/rbr_game/`.
+    ///
+    /// Precedence (lowest → highest): `<car>.ini` -> global `CockpitOverrideFOV` -> per-car
+    /// `<saves_dir>/cameras/<car_slug>.ini`.
+    #[must_use]
+    pub fn apply_to_car_ini(
+        &self,
+        base: &CarIniData,
+        global_cockpit_fov_rad: Option<f32>,
+    ) -> CarIniData {
+        let mut out = base.clone();
+        if let Some(fov_rad) = global_cockpit_fov_rad
+            && fov_rad.is_finite()
+            && fov_rad > 0.1
+            && let Some(cam) = out.internal.as_mut()
+        {
+            cam.fov_rad = fov_rad.clamp(0.436, 1.92);
+        }
+        if let Some(c) = self.per_car.get("Cam_external") {
+            out.external = Some(c);
+        }
+        if let Some(c) = self.per_car.get("Cam_bonnet2") {
+            out.bonnet2 = Some(c);
+        }
+        if let Some(c) = self.per_car.get("Cam_bonnet") {
+            out.bonnet = Some(c);
+        }
+        if let Some(c) = self.per_car.get("Cam_internal") {
+            out.internal = Some(c);
+        }
+        if let Some(c) = self.per_car.get("Cam_backseat") {
+            out.backseat = Some(c);
+        }
+        out
+    }
+
+    /// Persists the per-car overrides atomically (or removes the file if empty).
+    pub fn save_per_car(&self, saves_dir: &Path, car_folder: &str) -> io::Result<PathBuf> {
+        let path = Self::per_car_path(saves_dir, car_folder);
+        if self.per_car.entries.is_empty() {
+            if path.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+            return Ok(path);
+        }
+        self.per_car.save_atomic(&path)?;
+        Ok(path)
+    }
+
+    /// Persists the user custom recce/preset overrides atomically.
+    pub fn save_custom_presets(&self, saves_dir: &Path) -> io::Result<PathBuf> {
+        let path = Self::custom_presets_path(saves_dir);
+        self.custom_presets.save_atomic(&path)?;
+        Ok(path)
+    }
+}
+
+fn is_standard_car_camera_section(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Cam_external")
+        || name.eq_ignore_ascii_case("Cam_bonnet2")
+        || name.eq_ignore_ascii_case("Cam_bonnet")
+        || name.eq_ignore_ascii_case("Cam_internal")
+        || name.eq_ignore_ascii_case("Cam_backseat")
 }
 
 /// One steering/pedal filter channel from `PC_InputFilter.ini` (`[STEER::BUTTON_DIGITAL]`,
@@ -3665,5 +4018,64 @@ EnableEQOnCars=true
                 p_snow.superbowl_fog_end
             );
         }
+    }
+
+    #[test]
+    fn pacenote_cameras_ini_roundtrip_and_precedence() {
+        assert_eq!(BUILTIN_PACENOTE_CAMERAS.len(), 7);
+        assert_eq!(BUILTIN_PACENOTE_CAMERAS[0].0, "CamBird");
+        assert_eq!(BUILTIN_PACENOTE_CAMERAS[6].0, "CamCondor");
+
+        // Verify section-aware default `showExterior` when omitted: false for Cam_internal/Cam_backseat,
+        // true for Cam_bonnet/Cam_bonnet2/Cam_external.
+        let base_doc = IniDoc::parse_bytes(
+            b"[Cam_internal]\nFOV=1.20\nNear=0.11\nPos=-0.3 0.9 -0.5\nTarget=-0.3 0.8 -4.0\nUp=0 1 0\n\
+              [Cam_backseat]\nFOV=1.15\nPos=0 0.9 0.4\nTarget=0 0.8 -3.0\n\
+              [Cam_bonnet2]\nFOV=1.25\nPos=0 1.0 -1.2\nTarget=0 0.9 -5.0\n\
+              [Cam_bonnet]\nFOV=1.30\nPos=0 0.6 -1.8\nTarget=0 0.5 -6.0\nshowExterior=0\n",
+        );
+        let base_car = parse_car_ini(&base_doc);
+        assert!(!base_car.internal.unwrap().show_exterior);
+        assert!(!base_car.backseat.unwrap().show_exterior);
+        assert!(base_car.bonnet2.unwrap().show_exterior);
+        assert!(!base_car.bonnet.unwrap().show_exterior);
+
+        let tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_pacenote_cameras_ini");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let saves = tmp.join("saves");
+        let game = tmp.join("game");
+        let _ = std::fs::create_dir_all(game.join("Plugins/Pacenote"));
+        std::fs::write(
+            game.join("Plugins/Pacenote/cameras.ini"),
+            "[CamRecce]\nFOV=1.40\nNear=0.20\nPos=0 12 4\nTarget=0 1 -10\nUp=0 1 0\nshowExterior=1\n",
+        )
+        .unwrap();
+
+        let mut ov = CarCameraOverrides::load_for_car(Some(&game), &saves, "XSARA");
+        assert!(ov.custom_presets.get("CamBird").is_some());
+        assert!(ov.custom_presets.get("CamRecce").is_some());
+
+        // Global cockpit FOV override applies when per-car override is absent.
+        let with_global = ov.apply_to_car_ini(&base_car, Some(1.305));
+        assert!((with_global.internal.unwrap().fov_rad - 1.305).abs() < 1e-4);
+
+        // Per-car override beats global cockpit FOV and round-trips through atomic INI save.
+        let mut custom_int = base_car.internal.unwrap();
+        custom_int.fov_rad = 1.45;
+        custom_int.pos[2] -= 0.15;
+        custom_int.show_exterior = true;
+        ov.per_car.insert("Cam_internal".to_string(), custom_int);
+        let saved_path = ov.save_per_car(&saves, "XSARA").expect("save per-car");
+        assert!(saved_path.is_file());
+
+        let reloaded = CarCameraOverrides::load_for_car(Some(&game), &saves, "XSARA");
+        let effective = reloaded.apply_to_car_ini(&base_car, Some(1.305));
+        let eff_int = effective.internal.unwrap();
+        assert!((eff_int.fov_rad - 1.45).abs() < 1e-4);
+        assert!((eff_int.pos[2] - (-0.65)).abs() < 1e-4);
+        assert!(eff_int.show_exterior);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

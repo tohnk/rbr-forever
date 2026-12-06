@@ -5044,3 +5044,100 @@ fn audit_c_r2_hoffman_sky_non_srgb_and_reflection_preterrain_order_gpu() {
         }
     }
 }
+
+#[test]
+fn pacenote_camera_editor_overlay_and_cockpit_visibility_gpu() {
+    use rbr_render::{
+        CameraEditorOverlay, CarViewScope, CockpitPartKind, CockpitPartVisibility,
+        CockpitVisibilityOverrides, DrawSurface, GpuVertex, LodClass, RenderLayer,
+    };
+
+    let mut scene = SceneData::new();
+    scene.atmosphere.fog_start = 10_000.0;
+    scene.atmosphere.fog_end = 20_000.0;
+    scene.atmosphere.scatter_mode = 0;
+
+    let vbase = scene.vertices.len() as u32;
+    let ibase = scene.indices.len() as u32;
+    for p in [
+        [-1.5, -1.5, 5.0],
+        [1.5, -1.5, 5.0],
+        [1.5, 1.5, 5.0],
+        [-1.5, 1.5, 5.0],
+    ] {
+        scene.vertices.push(GpuVertex {
+            position: p,
+            normal: [0.0, 0.0, -1.0],
+            color: [0.95, 0.15, 0.15, 1.0],
+            uv0: [0.5, 0.5],
+            uv1: [0.5, 0.5],
+            uv2: [0.0, 0.0],
+            uv3: [0.0, 0.0],
+            weights: [0.0, 0.0],
+        });
+    }
+    scene.indices.extend_from_slice(&[0, 3, 2, 0, 2, 1]);
+    scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        bounds_center: [0.0, 0.0, 5.0].into(),
+        bounds_min: [-1.5, -1.5, 4.9].into(),
+        bounds_max: [1.5, 1.5, 5.1].into(),
+        vertex_offset: vbase,
+        first_index: ibase,
+        index_count: 6,
+        tex0: 0,
+        lit: false,
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        is_player_car: true,
+        car_view_scope: CarViewScope::InteriorOnly,
+        cockpit_part: CockpitPartKind::SteeringWheel,
+        ..DrawSurface::default()
+    });
+
+    let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0), 60.0);
+    let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+    renderer.set_sun_flares_enabled(false);
+    renderer.set_cockpit_interior_mode(true);
+
+    let visible_img = renderer
+        .render_to_rgba8(320, 180, &cam)
+        .expect("render wheel visible");
+    renderer.set_cockpit_visibility(CockpitVisibilityOverrides {
+        steering_wheel: CockpitPartVisibility::Hide,
+        ..CockpitVisibilityOverrides::default()
+    });
+    let hidden_img = renderer
+        .render_to_rgba8(320, 180, &cam)
+        .expect("render wheel hidden");
+    let wheel_diff = count_diff_pixels(&visible_img, &hidden_img, 20);
+    assert!(
+        wheel_diff > 2_000,
+        "hiding CockpitPartKind::SteeringWheel must remove wheel draw in cockpit mode (diff={wheel_diff}px)"
+    );
+
+    renderer.set_camera_editor(Some(CameraEditorOverlay {
+        title: "CAMERA EDITOR — XSARA".to_string(),
+        slot_label: "Cam_internal".to_string(),
+        rows: vec![
+            ("SEAT FORE/AFT".to_string(), "+0.850 m".to_string()),
+            ("FOV (4:3)".to_string(), "75.0 deg (1.309 rad)".to_string()),
+        ],
+        selected_row: 0,
+        step_label: "0.01".to_string(),
+        dirty: true,
+        status_msg: Some("SAVED: cameras/xsara.ini".to_string()),
+    }));
+    let editor_img = renderer
+        .render_to_rgba8(640, 360, &cam)
+        .expect("render camera editor");
+    renderer.set_camera_editor(None);
+    let clear_img = renderer
+        .render_to_rgba8(640, 360, &cam)
+        .expect("render without camera editor");
+    let overlay_diff = count_diff_pixels(&editor_img, &clear_img, 12);
+    assert!(
+        overlay_diff > 5_000,
+        "CameraEditorOverlay must draw visible right-hand card pixels (diff={overlay_diff}px)"
+    );
+}

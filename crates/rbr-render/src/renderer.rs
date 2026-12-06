@@ -286,6 +286,7 @@ struct GpuDraw {
     is_rearview_mirror: bool,
     is_player_car: bool,
     car_view_scope: CarViewScope,
+    cockpit_part: crate::scene::CockpitPartKind,
     start_clock_lamp: Option<bool>,
     source_prop_id: Option<u32>,
     hidden: bool,
@@ -507,6 +508,7 @@ pub struct Renderer {
     driver_anim: DriverAnimInput,
     hide_driver_in_cockpit: bool,
     cockpit_interior_mode: bool,
+    cockpit_visibility: crate::scene::CockpitVisibilityOverrides,
     start_clock_matrix: Option<glam::Mat4>,
     start_clock_state: StartClockDisplayState,
     car_interior_mirror_pos: Option<glam::Vec3>,
@@ -535,6 +537,7 @@ pub struct Renderer {
     frame_dt_s: f32,
     turntable_renderer: CarTurntableRenderer,
     hud_state: Option<HudState>,
+    camera_editor_state: Option<crate::hud::CameraEditorOverlay>,
     menu_state: Option<MenuOverlayState>,
     loading_state: Option<LoadingOverlayState>,
     setup_state: Option<SetupOverlayState>,
@@ -1452,6 +1455,7 @@ impl Renderer {
             driver_anim: DriverAnimInput::default(),
             hide_driver_in_cockpit: false,
             cockpit_interior_mode: false,
+            cockpit_visibility: crate::scene::CockpitVisibilityOverrides::default(),
             start_clock_matrix: scene.start_clock_matrix,
             start_clock_state: StartClockDisplayState::default(),
             car_interior_mirror_pos: scene.car_crew_anchors.interior_mirror_pos,
@@ -1480,6 +1484,7 @@ impl Renderer {
             frame_dt_s: 0.0,
             turntable_renderer,
             hud_state: None,
+            camera_editor_state: None,
             menu_state: None,
             loading_state: None,
             setup_state: None,
@@ -2948,6 +2953,20 @@ impl Renderer {
         self.refresh_steering_and_panel_models();
     }
 
+    /// Sets `NGPCarMenu` per-part cockpit visibility overrides (`CockpitSteeringWheel`,
+    /// `CockpitWipers`, `CockpitWindscreen`), applied cleanly during cockpit/interior rendering.
+    pub fn set_cockpit_visibility(
+        &mut self,
+        overrides: crate::scene::CockpitVisibilityOverrides,
+    ) {
+        self.cockpit_visibility = overrides;
+    }
+
+    /// Sets or clears the live in-stage `PaceNote.dll` Camera & Seat Editor overlay (`[F6]`).
+    pub fn set_camera_editor(&mut self, state: Option<crate::hud::CameraEditorOverlay>) {
+        self.camera_editor_state = state;
+    }
+
     /// Returns whether the active scene contains dedicated `i_*` interior cockpit draws.
     #[must_use]
     pub fn has_interior_cockpit(&self) -> bool {
@@ -3546,6 +3565,7 @@ impl Renderer {
                 None,
                 self.loading_state.as_ref(),
                 self.setup_state.as_ref(),
+                None,
                 0.0,
             );
             self.last_frame_stats = FrameRenderStats::default();
@@ -5040,6 +5060,11 @@ impl Renderer {
                     {
                         continue;
                     }
+                    if self.cockpit_interior_mode
+                        && self.cockpit_visibility.hides_in_cockpit(d.cockpit_part)
+                    {
+                        continue;
+                    }
                     if !is_draw_light_switch_visible(
                         car_lights,
                         car_light_damage,
@@ -5368,6 +5393,11 @@ impl Renderer {
                 {
                     continue;
                 }
+                if self.cockpit_interior_mode
+                    && self.cockpit_visibility.hides_in_cockpit(d.cockpit_part)
+                {
+                    continue;
+                }
                 if !is_draw_light_switch_visible(
                     car_lights,
                     car_light_damage,
@@ -5660,6 +5690,11 @@ impl Renderer {
                 {
                     continue;
                 }
+                if self.cockpit_interior_mode
+                    && self.cockpit_visibility.hides_in_cockpit(d.cockpit_part)
+                {
+                    continue;
+                }
                 if !is_draw_light_switch_visible(
                     car_lights,
                     car_light_damage,
@@ -5937,6 +5972,7 @@ impl Renderer {
         self.frame_dt_s = 0.0;
 
         if self.hud_state.is_some()
+            || self.camera_editor_state.is_some()
             || self.menu_state.is_some()
             || self.loading_state.is_some()
             || self.setup_state.is_some()
@@ -5952,6 +5988,7 @@ impl Renderer {
                 self.menu_state.as_ref(),
                 self.loading_state.as_ref(),
                 self.setup_state.as_ref(),
+                self.camera_editor_state.as_ref(),
                 self.screen_fade_alpha,
             );
         } else {
@@ -6499,6 +6536,7 @@ fn build_scene_gpu_resources(
             is_rearview_mirror: d.is_rearview_mirror,
             is_player_car: d.is_player_car,
             car_view_scope: d.car_view_scope,
+            cockpit_part: d.cockpit_part,
             start_clock_lamp: d.start_clock_lamp,
             source_prop_id: d.source_prop_id,
             hidden,

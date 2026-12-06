@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::ini::IniDoc;
 use crate::reader::{Reader, decode_latin1};
@@ -1021,6 +1021,310 @@ impl StageRecordBook {
     #[must_use]
     pub fn get(&self, stage_spec: &str) -> Option<&StageRecord> {
         self.records.get(stage_spec)
+    }
+}
+
+/// One completed offline stage run persisted in `<saves_dir>/race_history.tsv`
+/// (clean-room native equivalent of `Plugins/NGPCarMenu/RaceStat` `F_RallyResult`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RaceStatEntry {
+    pub timestamp_unix: u64,
+    pub stage_spec: String,
+    pub stage_name: String,
+    pub surface: String,
+    pub length_km: f32,
+    pub format: String,
+    pub car_folder: String,
+    pub car_name: String,
+    pub fia_class: String,
+    pub finish_time_s: f32,
+    pub split1_s: Option<f32>,
+    pub split2_s: Option<f32>,
+    pub penalty_s: f32,
+    pub transmission: String,
+    pub tyre_compound: String,
+    pub damage_level: String,
+    pub weather: String,
+    pub time_of_day: String,
+    pub profile: String,
+    pub setup_name: String,
+}
+
+/// Persistent offline stage/rally run history (`<saves_dir>/race_history.tsv`) enabling
+/// `NGPCarMenu` `RaceStat` recent-5 runs, recent-5 stages, per-car PBs, and per-FIA-class PBs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RaceStatHistory {
+    pub entries: Vec<RaceStatEntry>,
+}
+
+const RACE_STAT_TSV_HEADER: &str = "timestamp_unix\tstage_spec\tstage_name\tsurface\tlength_km\tformat\tcar_folder\tcar_name\tfia_class\tfinish_time_s\tsplit1_s\tsplit2_s\tpenalty_s\ttransmission\ttyre_compound\tdamage_level\tweather\ttime_of_day\tprofile\tsetup_name";
+
+fn sanitize_tsv_cell(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\t' | '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+impl RaceStatHistory {
+    /// Default file path `<saves_dir>/race_history.tsv`.
+    #[must_use]
+    pub fn default_path(saves_dir: &Path) -> PathBuf {
+        saves_dir.join("race_history.tsv")
+    }
+
+    /// Loads run history from `path`, returning an empty history if missing or unreadable.
+    #[must_use]
+    pub fn load(path: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut entries = Vec::new();
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || (idx == 0 && trimmed.starts_with("timestamp_unix\t")) {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 13 {
+                continue;
+            }
+            let Ok(finish_time_s) = cols[9].trim().parse::<f32>() else {
+                continue;
+            };
+            if !finish_time_s.is_finite() || finish_time_s <= 0.0 {
+                continue;
+            }
+            let opt_f32 = |s: &str| {
+                s.trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            };
+            entries.push(RaceStatEntry {
+                timestamp_unix: cols[0].trim().parse().unwrap_or(0),
+                stage_spec: cols[1].trim().to_string(),
+                stage_name: cols[2].trim().to_string(),
+                surface: cols[3].trim().to_string(),
+                length_km: cols[4].trim().parse().ok().filter(|v: &f32| v.is_finite()).unwrap_or(0.0),
+                format: cols[5].trim().to_string(),
+                car_folder: cols[6].trim().to_string(),
+                car_name: cols[7].trim().to_string(),
+                fia_class: cols[8].trim().to_string(),
+                finish_time_s,
+                split1_s: opt_f32(cols[10]),
+                split2_s: opt_f32(cols[11]),
+                penalty_s: cols[12].trim().parse().ok().filter(|v: &f32| v.is_finite()).unwrap_or(0.0),
+                transmission: cols.get(13).copied().unwrap_or("").trim().to_string(),
+                tyre_compound: cols.get(14).copied().unwrap_or("").trim().to_string(),
+                damage_level: cols.get(15).copied().unwrap_or("").trim().to_string(),
+                weather: cols.get(16).copied().unwrap_or("").trim().to_string(),
+                time_of_day: cols.get(17).copied().unwrap_or("").trim().to_string(),
+                profile: cols.get(18).copied().unwrap_or("").trim().to_string(),
+                setup_name: cols.get(19).copied().unwrap_or("").trim().to_string(),
+            });
+        }
+        Self { entries }
+    }
+
+    /// Atomically writes the full run history to `path` via a sibling `.tsv.tmp` + rename.
+    pub fn save_atomic(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = String::with_capacity(256 + self.entries.len() * 140);
+        out.push_str(RACE_STAT_TSV_HEADER);
+        out.push('\n');
+        for e in &self.entries {
+            if !e.finish_time_s.is_finite() || e.finish_time_s <= 0.0 {
+                continue;
+            }
+            let s1 = e
+                .split1_s
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map_or_else(String::new, |v| format!("{v:.3}"));
+            let s2 = e
+                .split2_s
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map_or_else(String::new, |v| format!("{v:.3}"));
+            let pen = if e.penalty_s.is_finite() {
+                e.penalty_s.max(0.0)
+            } else {
+                0.0
+            };
+            let len = if e.length_km.is_finite() {
+                e.length_km.max(0.0)
+            } else {
+                0.0
+            };
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{len:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{s1}\t{s2}\t{pen:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                e.timestamp_unix,
+                sanitize_tsv_cell(&e.stage_spec),
+                sanitize_tsv_cell(&e.stage_name),
+                sanitize_tsv_cell(&e.surface),
+                sanitize_tsv_cell(&e.format),
+                sanitize_tsv_cell(&e.car_folder),
+                sanitize_tsv_cell(&e.car_name),
+                sanitize_tsv_cell(&e.fia_class),
+                e.finish_time_s,
+                sanitize_tsv_cell(&e.transmission),
+                sanitize_tsv_cell(&e.tyre_compound),
+                sanitize_tsv_cell(&e.damage_level),
+                sanitize_tsv_cell(&e.weather),
+                sanitize_tsv_cell(&e.time_of_day),
+                sanitize_tsv_cell(&e.profile),
+                sanitize_tsv_cell(&e.setup_name),
+            ));
+        }
+        let tmp = path.with_extension("tsv.tmp");
+        fs::write(&tmp, out.as_bytes())?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Appends one completed run (retaining up to 5,000 most-recent entries) and saves atomically.
+    pub fn record_and_save(&mut self, path: &Path, entry: RaceStatEntry) -> Result<()> {
+        self.entries.push(entry);
+        if self.entries.len() > 5_000 {
+            let excess = self.entries.len() - 5_000;
+            self.entries.drain(0..excess);
+        }
+        self.save_atomic(path)
+    }
+
+    /// Returns up to `limit` most-recent runs on `stage_spec` (newest first).
+    #[must_use]
+    pub fn recent_for_stage(&self, stage_spec: &str, limit: usize) -> Vec<&RaceStatEntry> {
+        self.entries
+            .iter()
+            .rev()
+            .filter(|e| e.stage_spec.eq_ignore_ascii_case(stage_spec))
+            .take(limit)
+            .collect()
+    }
+
+    /// Returns up to `limit` most-recently driven unique stage specs (newest first,
+    /// matching `NGPCarMenu` `RecentMapsMaxCount=5`).
+    #[must_use]
+    pub fn recent_stage_specs(&self, limit: usize) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(limit);
+        for e in self.entries.iter().rev() {
+            if !e.stage_spec.is_empty()
+                && !out.iter().any(|s| s.eq_ignore_ascii_case(&e.stage_spec))
+            {
+                out.push(e.stage_spec.clone());
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Fastest recorded finish on `stage_spec` in the same car (`car_folder`).
+    #[must_use]
+    pub fn best_for_stage_and_car(
+        &self,
+        stage_spec: &str,
+        car_folder: &str,
+    ) -> Option<&RaceStatEntry> {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.stage_spec.eq_ignore_ascii_case(stage_spec)
+                    && e.car_folder.eq_ignore_ascii_case(car_folder)
+            })
+            .min_by(|a, b| a.finish_time_s.total_cmp(&b.finish_time_s))
+    }
+
+    /// Fastest recorded finish on `stage_spec` in the same FIA category (`fia_class`).
+    #[must_use]
+    pub fn best_for_stage_and_class(
+        &self,
+        stage_spec: &str,
+        fia_class: &str,
+    ) -> Option<&RaceStatEntry> {
+        if fia_class.trim().is_empty() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.stage_spec.eq_ignore_ascii_case(stage_spec)
+                    && e.fia_class.eq_ignore_ascii_case(fia_class)
+            })
+            .min_by(|a, b| a.finish_time_s.total_cmp(&b.finish_time_s))
+    }
+}
+
+/// Optional `<replay>.ini` metadata sidecar written alongside saved `.rbrrpl` files
+/// (`NGPCarMenu.ini.sample` `GenerateReplayMetadataFile=1`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReplayMetadataSidecar {
+    pub stage_spec: String,
+    pub stage_name: String,
+    pub car_name: String,
+    pub fia_class: String,
+    pub surface: String,
+    pub finish_time_s: f32,
+    pub timestamp_unix: u64,
+    pub profile: String,
+}
+
+impl ReplayMetadataSidecar {
+    #[must_use]
+    pub fn sidecar_path_for(replay_path: &Path) -> PathBuf {
+        replay_path.with_extension("ini")
+    }
+
+    #[must_use]
+    pub fn load_for(replay_path: &Path) -> Option<Self> {
+        let bytes = fs::read(Self::sidecar_path_for(replay_path)).ok()?;
+        let doc = IniDoc::parse_bytes(&bytes);
+        let sec = doc.section("REPLAY")?;
+        Some(Self {
+            stage_spec: sec.get_unquoted("stage_spec").unwrap_or("").to_string(),
+            stage_name: sec.get_unquoted("stage_name").unwrap_or("").to_string(),
+            car_name: sec.get_unquoted("car_name").unwrap_or("").to_string(),
+            fia_class: sec.get_unquoted("fia_class").unwrap_or("").to_string(),
+            surface: sec.get_unquoted("surface").unwrap_or("").to_string(),
+            finish_time_s: sec.get_f32("finish_time_s").unwrap_or(0.0),
+            timestamp_unix: sec
+                .get_unquoted("timestamp_unix")
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0),
+            profile: sec.get_unquoted("profile").unwrap_or("").to_string(),
+        })
+    }
+
+    pub fn save_for(&self, replay_path: &Path) -> Result<()> {
+        let path = Self::sidecar_path_for(replay_path);
+        let body = format!(
+            "[REPLAY]\nstage_spec={}\nstage_name={}\ncar_name={}\nfia_class={}\nsurface={}\nfinish_time_s={:.3}\ntimestamp_unix={}\nprofile={}\n",
+            sanitize_tsv_cell(&self.stage_spec),
+            sanitize_tsv_cell(&self.stage_name),
+            sanitize_tsv_cell(&self.car_name),
+            sanitize_tsv_cell(&self.fia_class),
+            sanitize_tsv_cell(&self.surface),
+            if self.finish_time_s.is_finite() {
+                self.finish_time_s.max(0.0)
+            } else {
+                0.0
+            },
+            self.timestamp_unix,
+            sanitize_tsv_cell(&self.profile),
+        );
+        let tmp = path.with_extension("ini.tmp");
+        fs::write(&tmp, body.as_bytes())?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
     }
 }
 
@@ -3883,5 +4187,87 @@ mod tests {
         let parsed_future = ReplayRecording::parse(&future_ver).expect("ignore unknown RBRX v2");
         assert_eq!(parsed_future.header.stage_wear, None);
         assert_eq!(parsed_future.header.stage_condition, None);
+    }
+
+    #[test]
+    fn race_stat_history_and_replay_metadata_sidecar_roundtrip() {
+        let tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_race_stat_history");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let path = RaceStatHistory::default_path(&tmp);
+        let mut hist = RaceStatHistory::default();
+        let make_entry = |ts: u64, spec: &str, name: &str, car_folder: &str, car_name: &str, cls: &str, time: f32| {
+            RaceStatEntry {
+                timestamp_unix: ts,
+                stage_spec: spec.to_string(),
+                stage_name: name.to_string(),
+                surface: "Gravel".to_string(),
+                length_km: 6.0,
+                format: "SingleStage".to_string(),
+                car_folder: car_folder.to_string(),
+                car_name: car_name.to_string(),
+                fia_class: cls.to_string(),
+                finish_time_s: time,
+                split1_s: Some(time * 0.33),
+                split2_s: Some(time * 0.66),
+                penalty_s: 0.0,
+                transmission: "Sequential".to_string(),
+                tyre_compound: "Gravel".to_string(),
+                damage_level: "Realistic".to_string(),
+                weather: "Clear".to_string(),
+                time_of_day: "Day".to_string(),
+                profile: "DRIVER".to_string(),
+                setup_name: "Default".to_string(),
+            }
+        };
+        hist.record_and_save(
+            &path,
+            make_entry(1000, "Maps/track-41_O", "Harwood Forest", "XSARA", "Citroen Xsara WRC", "WRC", 245.5),
+        )
+        .expect("save 1");
+        hist.record_and_save(
+            &path,
+            make_entry(2000, "Maps/track-41_O", "Harwood Forest", "IMPREZA03", "Subaru Impreza WRC", "WRC", 241.2),
+        )
+        .expect("save 2");
+        hist.record_and_save(
+            &path,
+            make_entry(3000, "Maps/track-10_O", "Rally School", "XSARA", "Citroen Xsara WRC", "WRC", 95.0),
+        )
+        .expect("save 3");
+
+        let loaded = RaceStatHistory::load(&path);
+        assert_eq!(loaded.entries.len(), 3);
+        assert_eq!(
+            loaded.recent_stage_specs(5),
+            vec!["Maps/track-10_O".to_string(), "Maps/track-41_O".to_string()]
+        );
+        assert_eq!(
+            loaded.best_for_stage_and_car("Maps/track-41_O", "XSARA").map(|e| e.finish_time_s),
+            Some(245.5)
+        );
+        assert_eq!(
+            loaded.best_for_stage_and_class("Maps/track-41_O", "WRC").map(|e| e.finish_time_s),
+            Some(241.2)
+        );
+        assert_eq!(loaded.recent_for_stage("Maps/track-41_O", 5).len(), 2);
+
+        let rpl_path = tmp.join("replays/test_pb.rbrrpl");
+        let _ = std::fs::create_dir_all(rpl_path.parent().unwrap());
+        let sidecar = ReplayMetadataSidecar {
+            stage_spec: "Maps/track-41_O".to_string(),
+            stage_name: "Harwood Forest".to_string(),
+            car_name: "Citroen Xsara WRC".to_string(),
+            fia_class: "WRC".to_string(),
+            surface: "Gravel".to_string(),
+            finish_time_s: 241.2,
+            timestamp_unix: 2000,
+            profile: "DRIVER".to_string(),
+        };
+        sidecar.save_for(&rpl_path).expect("save sidecar");
+        let loaded_sc = ReplayMetadataSidecar::load_for(&rpl_path).expect("load sidecar");
+        assert_eq!(loaded_sc, sidecar);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

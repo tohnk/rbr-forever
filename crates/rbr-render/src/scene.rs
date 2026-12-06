@@ -644,6 +644,84 @@ pub const CAR_WEAR_FLAG_HEMI_AMBIENT: u32 = 1 << 11;
 /// `WATER_REFLECTION` vertices carry both texture and vertex transparency.
 pub const CAR_WEAR_FLAG_MODULATE_VCOL_ALPHA: u32 = 1 << 12;
 
+/// Cockpit sub-part classification supporting `NGPCarMenu` per-part cockpit visibility overrides
+/// (`CockpitSteeringWheel`, `CockpitWipers`, `CockpitWindscreen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CockpitPartKind {
+    #[default]
+    None,
+    SteeringWheel,
+    Wiper,
+    Windscreen,
+}
+
+/// Tri-state visibility override matching `NGPCarMenu.ini.sample` (`0=Default`, `1=Hide`, `2=Show`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CockpitPartVisibility {
+    #[default]
+    Default,
+    Hide,
+    Show,
+}
+
+impl CockpitPartVisibility {
+    #[must_use]
+    pub const fn from_ini_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Hide,
+            2 => Self::Show,
+            _ => Self::Default,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_ini_u8(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Hide => 1,
+            Self::Show => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "DEFAULT",
+            Self::Hide => "HIDE",
+            Self::Show => "SHOW",
+        }
+    }
+
+    #[must_use]
+    pub const fn cycle(self, delta: i32) -> Self {
+        let cur = self.to_ini_u8() as i32;
+        Self::from_ini_u8((cur + delta).rem_euclid(3) as u8)
+    }
+}
+
+/// Global cockpit part visibility overrides (`NGPCarMenu.ini.sample:260-275`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CockpitVisibilityOverrides {
+    pub steering_wheel: CockpitPartVisibility,
+    pub wipers: CockpitPartVisibility,
+    pub windscreen: CockpitPartVisibility,
+}
+
+impl CockpitVisibilityOverrides {
+    /// Returns `true` when `part` should be hidden in cockpit/interior view.
+    #[must_use]
+    pub const fn hides_in_cockpit(self, part: CockpitPartKind) -> bool {
+        match part {
+            CockpitPartKind::None => false,
+            CockpitPartKind::SteeringWheel => {
+                matches!(self.steering_wheel, CockpitPartVisibility::Hide)
+            }
+            CockpitPartKind::Wiper => matches!(self.wipers, CockpitPartVisibility::Hide),
+            CockpitPartKind::Windscreen => matches!(self.windscreen, CockpitPartVisibility::Hide),
+        }
+    }
+}
+
 /// Camera-view visibility scope for car `.sgc` surfaces (`HedgeHog3D.dll!0x1001e090`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CarViewScope {
@@ -726,6 +804,8 @@ pub struct DrawSurface {
     pub car_wear_flags: u32,
     /// Camera-view visibility scope (`Both`, `ExteriorOnly`, `InteriorOnly`, `HedgeHog3D.dll!0x1001e090`).
     pub car_view_scope: CarViewScope,
+    /// Optional cockpit sub-part classification for `NGPCarMenu` visibility toggles.
+    pub cockpit_part: CockpitPartKind,
     /// Per-draw sampler UV address modes decoded from `.lbs` `flags2` (`RR-11`).
     pub uv_address_u: LbsUvAddressMode,
     pub uv_address_v: LbsUvAddressMode,
@@ -786,6 +866,7 @@ impl Default for DrawSurface {
             source_prop_id: None,
             car_wear_flags: 0,
             car_view_scope: CarViewScope::Both,
+            cockpit_part: CockpitPartKind::None,
             uv_address_u: LbsUvAddressMode::Repeat,
             uv_address_v: LbsUvAddressMode::Repeat,
             lamp_role: None,

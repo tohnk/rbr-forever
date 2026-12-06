@@ -1171,6 +1171,17 @@ pub fn load_car_into_scene_with_cache(
                 } else {
                     mesh_view_scope
                 },
+                cockpit_part: if opts.as_ghost {
+                    crate::scene::CockpitPartKind::None
+                } else if is_steering_wheel {
+                    crate::scene::CockpitPartKind::SteeringWheel
+                } else if wiper_side.is_some() {
+                    crate::scene::CockpitPartKind::Wiper
+                } else if window_slot == Some(0) {
+                    crate::scene::CockpitPartKind::Windscreen
+                } else {
+                    crate::scene::CockpitPartKind::None
+                },
                 uv_address_u: LbsUvAddressMode::Repeat,
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role,
@@ -1511,6 +1522,17 @@ pub fn load_car_into_scene_with_cache(
                     CarViewScope::Both
                 } else {
                     mesh_view_scope
+                },
+                cockpit_part: if opts.as_ghost {
+                    crate::scene::CockpitPartKind::None
+                } else if is_steering_wheel {
+                    crate::scene::CockpitPartKind::SteeringWheel
+                } else if wiper_side.is_some() {
+                    crate::scene::CockpitPartKind::Wiper
+                } else if window_slot == Some(0) {
+                    crate::scene::CockpitPartKind::Windscreen
+                } else {
+                    crate::scene::CockpitPartKind::None
                 },
                 uv_address_u: LbsUvAddressMode::Repeat,
                 uv_address_v: LbsUvAddressMode::Repeat,
