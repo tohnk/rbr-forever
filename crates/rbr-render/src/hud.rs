@@ -406,6 +406,10 @@ pub struct MenuOverlayState {
     pub stage_minimap: Option<Arc<StageMinimapPreview>>,
     /// Optional live 3D car turntable showroom card (`SingleStage` bottom-right & `Garage` right-top).
     pub car_preview: Option<CarTurntableOverlay>,
+    /// True when a live 3D retail `.arp` backdrop (`frontend`, `service`, `prize`) is active
+    /// behind the Launcher overlay, lowering scrim opacity (`0.38` outer / `0.86` panel) so the
+    /// 3D scene shines through cleanly while keeping menu typography crisp.
+    pub has_3d_backdrop: bool,
 }
 
 /// Interactive in-stage Pause Menu modal overlay (`Esc` while driving).
@@ -4581,8 +4585,13 @@ fn draw_launcher_menu_localized(
     sh: f32,
     _s: f32,
 ) {
-    // Full-screen translucent carbon scrim
-    b.rect(0.0, 0.0, sw, sh, srgb(6, 10, 18, 0.91));
+    // Full-screen translucent carbon scrim (lighter when a live 3D `.arp` backdrop is active).
+    let (scrim_a, panel_a) = if menu.has_3d_backdrop {
+        (0.38, 0.86)
+    } else {
+        (0.91, 0.96)
+    };
+    b.rect(0.0, 0.0, sw, sh, srgb(6, 10, 18, scrim_a));
 
     let lay = LauncherLayout::compute(sw, sh);
     let s = lay.s;
@@ -4592,7 +4601,7 @@ fn draw_launcher_menu_localized(
     let ph = lay.ph;
 
     // Outer frame + rally red header strip
-    b.rect(px, py, pw, ph, srgb(12, 17, 27, 0.96));
+    b.rect(px, py, pw, ph, srgb(12, 17, 27, panel_a));
     b.rect(px, py, pw, 42.0 * s, srgb(208, 42, 32, 0.96));
     b.rect_outline(px, py, pw, ph, 1.5 * s, srgb(255, 255, 255, 0.16));
 
@@ -9532,6 +9541,7 @@ mod tests {
                     total_descent_m: bad_val,
                 })),
                 car_preview: None,
+                has_3d_backdrop: false,
             };
             draw_launcher_menu(&mut batch, &menu, 1280.0, 720.0, 1.0);
 
@@ -10168,6 +10178,7 @@ mod tests {
                 panel: None,
                 stage_minimap: None,
                 car_preview: None,
+                has_3d_backdrop: false,
             };
 
             // Footer click always yields FooterLaunch (even on ultra-short 640x180).
@@ -10501,6 +10512,7 @@ mod tests {
                 panel: None,
                 stage_minimap: Some(Arc::clone(&dense_preview)),
                 car_preview: None,
+                has_3d_backdrop: false,
             };
 
             let rect_opt = stage_minimap_rect((vw, vh), &ss_menu);
@@ -10723,6 +10735,7 @@ mod tests {
                 panel: None,
                 stage_minimap: Some(Arc::clone(&preview)),
                 car_preview: Some(car_ov.clone()),
+                has_3d_backdrop: false,
             };
 
             let rects_opt = car_turntable_rects((vw, vh), &ss_menu);

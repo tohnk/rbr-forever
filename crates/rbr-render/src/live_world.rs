@@ -681,14 +681,36 @@ where
 pub fn spawn_stage_start_marshals_with_cache<F>(
     game_root: &Path,
     scene: &mut SceneData,
-    mut ground_y_at: F,
+    ground_y_at: F,
     asset_cache: &AssetCache,
 ) -> usize
 where
     F: FnMut(f32, f32, f32) -> f32,
 {
-    let lbs_spawned =
-        spawn_lbs_animated_world(game_root, scene, &mut ground_y_at, asset_cache);
+    spawn_stage_start_marshals_with_options(game_root, scene, ground_y_at, asset_cache, false)
+}
+
+/// Spawns stage-authored trackside actors plus living-world set-pieces (`CarFlipSpectator`,
+/// `RescueHelicopter`), optionally enabling Rally School Lesson 4 `redbull_0..4` arches
+/// (`RBR!0x00569c42`).
+pub fn spawn_stage_start_marshals_with_options<F>(
+    game_root: &Path,
+    scene: &mut SceneData,
+    mut ground_y_at: F,
+    asset_cache: &AssetCache,
+    allow_redbull_arches: bool,
+) -> usize
+where
+    F: FnMut(f32, f32, f32) -> f32,
+{
+    let lbs_spawned = spawn_lbs_animated_world_filtered(
+        game_root,
+        scene,
+        &mut ground_y_at,
+        asset_cache,
+        false,
+        allow_redbull_arches,
+    );
     let mut spawned = if lbs_spawned > 0 {
         lbs_spawned
     } else {
@@ -740,6 +762,28 @@ where
     // regional spectators + `RBR!0x0049bc90` rescue helicopter) so activation is zero-hitch.
     spawned += preload_living_world_setpieces(game_root, scene, asset_cache);
     spawned
+}
+
+/// Spawns retail 3D backdrop scene actors (`frontend` Burns/Reid/Player, `service` mechanics,
+/// `prize` Burns Armani/prizegirl/podium crew from `.lbs` `(2, 14)`) while skipping driving
+/// set-pieces (`RescueHelicopter`, `CarFlipSpectator`) and BTB fallback marshals.
+pub fn spawn_backdrop_scene_actors_with_cache<F>(
+    game_root: &Path,
+    scene: &mut SceneData,
+    mut ground_y_at: F,
+    asset_cache: &AssetCache,
+) -> usize
+where
+    F: FnMut(f32, f32, f32) -> f32,
+{
+    spawn_lbs_animated_world_filtered(
+        game_root,
+        scene,
+        &mut ground_y_at,
+        asset_cache,
+        true,
+        false,
+    )
 }
 
 /// Preloads the 5 hidden regional car-flip spectators (`load_car_flip1..5.lua`, skipping retail
@@ -833,11 +877,13 @@ fn preload_living_world_setpieces(
     added
 }
 
-fn spawn_lbs_animated_world<F>(
+fn spawn_lbs_animated_world_filtered<F>(
     game_root: &Path,
     scene: &mut SceneData,
     ground_y_at: &mut F,
     asset_cache: &AssetCache,
+    include_backdrop_actors: bool,
+    allow_redbull_arches: bool,
 ) -> usize
 where
     F: FnMut(f32, f32, f32) -> f32,
@@ -886,11 +932,12 @@ where
             continue;
         }
         let base = pl.load_script_basename();
-        if base.contains("frontend")
-            || base.contains("prize")
-            || base.contains("mechanic")
-            || base.contains("redbull")
-        {
+        let is_backdrop_actor =
+            base.contains("frontend") || base.contains("prize") || base.contains("mechanic");
+        if is_backdrop_actor && !include_backdrop_actors {
+            continue;
+        }
+        if base.contains("redbull") && !allow_redbull_arches {
             continue;
         }
         if pl.group_id != 0 && anim_groups.contains_key(&pl.group_id) {

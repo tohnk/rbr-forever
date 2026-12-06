@@ -253,6 +253,7 @@ fn p6_stage_minimap_single_stage_and_panel_gpu_render_png() {
         panel: None,
         stage_minimap: Some(Arc::new(bareyo)),
         car_preview: None,
+        has_3d_backdrop: false,
     };
     let ss_rect = stage_minimap_rect((w, h), &ss_menu).expect("SingleStage minimap rect");
     renderer.set_menu(Some(ss_menu));
@@ -370,6 +371,7 @@ fn p6_stage_minimap_single_stage_and_panel_gpu_render_png() {
         }),
         stage_minimap: None,
         car_preview: None,
+        has_3d_backdrop: false,
     };
     renderer.set_menu(Some(base_rally.clone()));
     let rally_without = renderer.render_to_rgba8(w, h, &cam).expect("render Rally without minimap");

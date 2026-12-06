@@ -1488,6 +1488,17 @@ impl Renderer {
     /// RTT, HUD font/icon atlases, and shipped sprite arrays (zero pipeline recompilation and
     /// zero peak-VRAM doubling).
     pub fn reload_scene(&mut self, scene: &SceneData) {
+        self.reload_scene_inner(scene, true);
+    }
+
+    /// Swaps the active 3D Launcher/Service Park/Podium backdrop scene in place with **zero**
+    /// pipeline recompilation while preserving `turntable_renderer` and `menu_state` so the live
+    /// 3D turntable showroom card stays uninterrupted across backdrop transitions.
+    pub fn reload_scene_keep_turntable(&mut self, scene: &SceneData) {
+        self.reload_scene_inner(scene, false);
+    }
+
+    fn reload_scene_inner(&mut self, scene: &SceneData, clear_turntable_and_overlays: bool) {
         // 1. Release old stage/car GPU buffers & textures BEFORE allocating the new scene so
         //    switching between heavy BTB stages never doubles peak VRAM.
         self.scene_gpu = None;
@@ -1608,10 +1619,12 @@ impl Renderer {
         self.virtual_mirror_visible = false;
         self.ghost_wheel_pivots = scene.ghost_wheel_pivots;
 
-        self.hud_state = None;
-        self.menu_state = None;
-        self.loading_state = None;
-        self.setup_state = None;
+        if clear_turntable_and_overlays {
+            self.hud_state = None;
+            self.menu_state = None;
+            self.loading_state = None;
+            self.setup_state = None;
+        }
 
         self.effects_renderer.reset_for_scene(
             scene.atmosphere.weather_kind.is_snow(),
@@ -1628,7 +1641,9 @@ impl Renderer {
             0.0
         };
         self.hud_renderer.clear_last_quad_count();
-        self.turntable_renderer.clear_car();
+        if clear_turntable_and_overlays {
+            self.turntable_renderer.clear_car();
+        }
         self.env_cubemap.reset_for_scene();
 
         self.scene_reloads += 1;

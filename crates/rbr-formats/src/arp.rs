@@ -104,6 +104,46 @@ impl ArpCarHeader {
             }
         })
     }
+    /// Decodes each wheel's retail MacPherson strut rest geometry `(top_mount_z, kingpin_offset,
+    /// min_strut_len)` from `+0x34`, `+0x88`, and `+0x8c` of each 160-byte wheel descriptor
+    /// (`RBR!0x005ff460` -> `0x005ff830` / `0x005ffa02..0x005ffa84`). Returns `None` for any wheel
+    /// whose descriptor does not carry valid positive strut geometry.
+    #[must_use]
+    pub fn wheel_strut_geometry(&self) -> [Option<(f32, f32, f32)>; 4] {
+        std::array::from_fn(|w| {
+            let desc = &self.wheel_descriptors[w];
+            let top_z = f32::from_le_bytes([desc[0x34], desc[0x35], desc[0x36], desc[0x37]]);
+            let kingpin_c0 = f32::from_le_bytes([desc[0x88], desc[0x89], desc[0x8a], desc[0x8b]]);
+            let min_strut_c4 = f32::from_le_bytes([desc[0x8c], desc[0x8d], desc[0x8e], desc[0x8f]]);
+            if top_z.is_finite()
+                && kingpin_c0.is_finite()
+                && min_strut_c4.is_finite()
+                && top_z > 0.05
+                && min_strut_c4 > 0.05
+            {
+                Some((top_z, kingpin_c0, min_strut_c4))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Converts raw `ch1` strut extension (`s = jounce_u8 * max_travel / 255.0`, `RBR!0x005ff770`)
+    /// into relative vertical wheel jounce offset in meters from 1G static ride height (`+` moves
+    /// wheel up into the wheel arch, matching `Renderer::set_vehicle_pose`) using the retail
+    /// effective strut length `L_eff = sqrt((s + c4)^2 + c0^2)` (`RBR!0x005ffa02..0x005ffa84`).
+    #[must_use]
+    pub fn strut_travel_to_visual_jounce(&self, strut_travel_m: [f32; 4]) -> [f32; 4] {
+        let geom = self.wheel_strut_geometry();
+        std::array::from_fn(|w| {
+            if let Some((top_z, c0, c4)) = geom[w] {
+                let l_eff = (strut_travel_m[w] + c4).hypot(c0);
+                (top_z - l_eff).clamp(-0.18, 0.22)
+            } else {
+                0.0
+            }
+        })
+    }
 }
 
 /// Direct sampled car pose from an `.arp` recording (`RBR!0x005f8e80`, `0x005ff770`, `0x005ff790`).
@@ -115,7 +155,10 @@ pub struct ArpPoseSample {
     pub position_phys: [f32; 3],
     /// Normalized unit body orientation quaternion `[x, y, z, w]` in RBR RH Z-up coordinates.
     pub quat_xyzw: [f32; 4],
-    /// Per-wheel suspension jounce in meters (`jounce_u8 * max_travel / 255.0`, `0x005ff770`).
+    /// Raw decoded `channel 1` strut extension in meters (`jounce_u8 * max_travel / 255.0`, `0x005ff770`).
+    pub wheel_strut_travel_m: [f32; 4],
+    /// Relative per-wheel vertical jounce offset from 1G static ride height in meters (`+` = wheel up,
+    /// derived via `RBR!0x005ffa02..0x005ffa84` `top_mount_z - hypot(s + min_strut_len, kingpin)`).
     pub wheel_jounce: [f32; 4],
     /// Per-wheel rotation angle in radians (`spin_u8 * 2π / 255.0`, `0x005ff790`).
     pub wheel_spin: [f32; 4],
@@ -586,9 +629,13 @@ impl ArpFile {
             q0[2] + (q1[2] - q0[2]) * frac,
             q0[3] + (q1[3] - q0[3]) * frac,
         ]);
-        let (wheel_jounce, wheel_spin) = car
+        let (wheel_strut_travel_m, wheel_spin) = car
             .sample_wheels_at(t, stay_on_last_frame)
             .unwrap_or(([0.0; 4], [0.0; 4]));
+        let wheel_jounce = car
+            .car_header
+            .as_ref()
+            .map_or([0.0; 4], |h| h.strut_travel_to_visual_jounce(wheel_strut_travel_m));
         let steer_rad = car
             .sample_steer_at(t)
             .map_or(0.0, |(norm, _)| norm * 0.42);
@@ -600,6 +647,7 @@ impl ArpFile {
                 [0.0; 3]
             },
             quat_xyzw,
+            wheel_strut_travel_m,
             wheel_jounce,
             wheel_spin,
             wheel_steer: [steer_rad, steer_rad, 0.0, 0.0],
@@ -710,8 +758,15 @@ impl ArpFile {
             };
 
             let wheel_jounce = primary_car
-                .and_then(|c| c.sample_wheels_at(raw.time_s, true))
-                .map_or([0.0; 4], |(j, _)| j);
+                .and_then(|c| {
+                    let (strut_s, _) = c.sample_wheels_at(raw.time_s, true)?;
+                    Some(
+                        c.car_header
+                            .as_ref()
+                            .map_or([0.0; 4], |h| h.strut_travel_to_visual_jounce(strut_s)),
+                    )
+                })
+                .unwrap_or([0.0; 4]);
             let wheel_spin = [
                 initial_ch1_spin[0] + wheel_spin_accum,
                 initial_ch1_spin[1] + wheel_spin_accum,
@@ -1181,6 +1236,9 @@ mod tests {
         let mut desc = [[0u8; 160]; 4];
         for (w, travel) in [0.5_f32, 1.0, 0.8, 1.2].into_iter().enumerate() {
             desc[w][8..12].copy_from_slice(&travel.to_le_bytes());
+            desc[w][0x34..0x38].copy_from_slice(&0.70_f32.to_le_bytes());
+            desc[w][0x88..0x8c].copy_from_slice(&(-0.09_f32).to_le_bytes());
+            desc[w][0x8c..0x90].copy_from_slice(&0.435_f32.to_le_bytes());
         }
         let synth = ArpFile {
             version: ARP_VERSION,
@@ -1225,14 +1283,17 @@ mod tests {
             trailing_bytes: 0,
         };
         let p0 = synth.sample_pose_at(0.0, true).expect("t=0 pose");
-        assert!((p0.wheel_jounce[0] - (0x44 as f32 * 0.5 / 255.0)).abs() < 1e-5);
-        assert!((p0.wheel_jounce[1] - (0x42 as f32 * 1.0 / 255.0)).abs() < 1e-5);
+        assert!((p0.wheel_strut_travel_m[0] - (0x44 as f32 * 0.5 / 255.0)).abs() < 1e-5);
+        assert!((p0.wheel_strut_travel_m[1] - (0x42 as f32 * 1.0 / 255.0)).abs() < 1e-5);
         assert!((p0.wheel_spin[0] - (0x80 as f32 * std::f32::consts::TAU / 255.0)).abs() < 1e-5);
         let p_end = synth.sample_pose_at(99.0, true).expect("clamped end pose");
         assert!((p_end.time_s - 0.08).abs() < 1e-5);
-        assert!((p_end.wheel_jounce[0] - (0x88 as f32 * 0.5 / 255.0)).abs() < 1e-5);
+        assert!((p_end.wheel_strut_travel_m[0] - (0x88 as f32 * 0.5 / 255.0)).abs() < 1e-5);
+        // Longer strut extension (`0x88 > 0x44`) droops the wheel downward (more negative visual jounce).
+        assert!(p_end.wheel_jounce[0] < p0.wheel_jounce[0]);
 
-        // Shipped `sescenes/{frontend,service,prize}.arp` decode non-zero ch1 wheel jounce/spin
+        // Shipped `sescenes/{frontend,service,prize}.arp` decode non-zero ch1 strut travel
+        // (`~0.267 m`), near-zero static-rest visual jounce (`|jounce| < 0.02 m` via `0x005ffa02`),
         // and clamp cleanly at `t = 99.0` without wrap or NaN.
         let se_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/sescenes");
         for name in ["frontend.arp", "service.arp", "prize.arp"] {
@@ -1244,7 +1305,12 @@ mod tests {
             let arp = ArpFile::parse(&bytes).expect("parse sescene .arp");
             let s0 = arp.sample_pose_at(0.0, true).expect("sample t=0");
             let s99 = arp.sample_pose_at(99.0, true).expect("sample t=99");
-            assert!(s0.wheel_jounce.iter().all(|&v| v.is_finite() && v > 0.1));
+            assert!(s0.wheel_strut_travel_m.iter().all(|&v| v.is_finite() && v > 0.2));
+            assert!(
+                s0.wheel_jounce.iter().all(|&v| v.is_finite() && v.abs() < 0.02),
+                "{name}: parked wheel visual jounce should sit near 1G static rest, got {:?}",
+                s0.wheel_jounce
+            );
             assert!(s0.wheel_spin.iter().all(|&v| v.is_finite()));
             assert!(s99.position_phys.iter().all(|&v| v.is_finite()));
             assert!((s99.time_s - arp.duration_s()).abs() < 1e-4);

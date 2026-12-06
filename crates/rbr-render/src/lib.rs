@@ -73,8 +73,9 @@ pub use hud_icons::{
 };
 pub use live_world::{
     CharacterSpawnOptions, load_animated_character_into_scene, load_interior_crew_into_scene,
-    load_interior_crew_into_scene_with_cache, spawn_stage_start_marshals,
-    spawn_stage_start_marshals_with_cache,
+    load_interior_crew_into_scene_with_cache, spawn_backdrop_scene_actors_with_cache,
+    spawn_stage_start_marshals, spawn_stage_start_marshals_with_cache,
+    spawn_stage_start_marshals_with_options,
 };
 pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera, virtual_mirror_rect};
 pub use particle_atlas::ShippedSpriteAtlases;
@@ -96,7 +97,8 @@ pub use scene::{
     build_rgba8_mip_chain,
 };
 pub use stage_loader::{
-    StageLoadOptions, StageWear, load_stage, load_stage_with_cache, load_stage_with_progress,
+    StageLoadOptions, StageWear, arp_pose_to_backdrop_body_matrix, load_stage,
+    load_stage_with_cache, load_stage_with_progress, sample_backdrop_col_floor_z,
 };
 pub use turntable::{TurntableCarKey, TurntablePose};
 pub use windscreen::WindscreenOverlayInput;

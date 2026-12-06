@@ -480,6 +480,8 @@ pub struct LauncherMenu {
     pub preview_loading: bool,
     pub preview_has_model: bool,
     pub preview_error: Option<String>,
+    /// True when a live 3D retail `.arp` backdrop (`frontend`, `service`, `prize`) is loaded.
+    pub backdrop_active: bool,
 }
 
 impl LauncherMenu {
@@ -719,6 +721,7 @@ impl LauncherMenu {
             preview_loading: false,
             preview_has_model: false,
             preview_error: None,
+            backdrop_active: false,
         };
         menu.reload_setup_for_selected_car();
         menu.refresh_replay_browser();
@@ -835,6 +838,7 @@ impl LauncherMenu {
             preview_loading: false,
             preview_has_model: false,
             preview_error: None,
+            backdrop_active: false,
         }
     }
 
@@ -4763,6 +4767,7 @@ impl LauncherMenu {
             panel,
             stage_minimap,
             car_preview,
+            has_3d_backdrop: self.backdrop_active,
         }
     }
 
