@@ -10,6 +10,17 @@ use crate::particle_atlas::{PARTICLE_LAYER_SIZE, ShippedSpriteAtlases};
 const MAX_SKID_SEGMENTS: usize = 1600;
 const MAX_PARTICLES: usize = 1024;
 const MAX_PRECIP_PARTICLES: usize = 1200;
+/// Retail 8 twin-curtain 3D water-crossing splash ribbons (`4 wheels × 2 sides`, `RBR!0x005efa34`).
+const SPLASH_SHEET_COUNT: usize = 8;
+const SPLASH_RING_SLICES: usize = 64;
+const SPLASH_VERTS_PER_SLICE: usize = 6;
+const MAX_SPLASH_VERTS: usize = SPLASH_SHEET_COUNT * SPLASH_RING_SLICES * SPLASH_VERTS_PER_SLICE;
+const MAX_SPLASH_INDICES: usize =
+    SPLASH_SHEET_COUNT * (SPLASH_RING_SLICES - 1) * (SPLASH_VERTS_PER_SLICE - 1) * 6;
+const SPLASH_PUSH_CADENCE_S: f32 = 0.05;
+const SPLASH_MAX_AGE_S: f32 = 0.60;
+const SPLASH_CURTAIN_WIDTH_S: f32 = 0.30;
+const SPLASH_GRAVITY: f32 = -20.81;
 
 /// Physical surface classification driving skidmark appearance and wheel-spray particle visuals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +129,54 @@ struct Particle {
     seed: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SplashSlice {
+    pos0: Vec3,
+    vel: Vec3,
+    age: f32,
+    u_coord: f32,
+    intensity: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WaterSplashSheet {
+    slices: Vec<SplashSlice>,
+    u_accum: f32,
+}
+
+impl WaterSplashSheet {
+    fn clear(&mut self) {
+        self.slices.clear();
+        self.u_accum = 0.0;
+    }
+
+    fn age_and_expire(&mut self, dt: f32) {
+        for s in &mut self.slices {
+            s.age += dt;
+        }
+        self.slices
+            .retain(|s| s.age.is_finite() && s.age < SPLASH_MAX_AGE_S && s.pos0.is_finite());
+    }
+
+    fn push_slice(&mut self, pos0: Vec3, vel: Vec3, intensity: f32) {
+        if !pos0.is_finite() || !vel.is_finite() {
+            return;
+        }
+        if self.slices.len() >= SPLASH_RING_SLICES {
+            self.slices.remove(0);
+        }
+        let u_coord = self.u_accum;
+        self.u_accum = (self.u_accum + 0.24) % 64.0;
+        self.slices.push(SplashSlice {
+            pos0,
+            vel,
+            age: 0.0,
+            u_coord,
+            intensity: intensity.clamp(0.15, 1.0),
+        });
+    }
+}
+
 /// GPU pipelines + CPU simulation pools for tyre skidmarks and wheel-spray particles.
 pub(crate) struct EffectsRenderer {
     skid_pipeline: wgpu::RenderPipeline,
@@ -127,6 +186,8 @@ pub(crate) struct EffectsRenderer {
     skid_vb: wgpu::Buffer,
     particle_vb: wgpu::Buffer,
     precip_vb: wgpu::Buffer,
+    splash_vb: wgpu::Buffer,
+    splash_ib: wgpu::Buffer,
     /// Shared static quad index buffer covering `MAX_SKID_SEGMENTS` (`1600 >= 1200 >= 1024`)
     /// quads, uploaded once at creation (0 per-frame IB rebuilds/uploads).
     quad_ib: wgpu::Buffer,
@@ -140,6 +201,11 @@ pub(crate) struct EffectsRenderer {
     particles: Vec<Particle>,
     active_particle_indices: u32,
     active_precip_indices: u32,
+    splash_sheets: [WaterSplashSheet; SPLASH_SHEET_COUNT],
+    splash_flow: [f32; 4],
+    splash_push_accum: [f32; 4],
+    splash_time_s: f32,
+    active_splash_indices: u32,
     rng_state: u64,
 
     precip_is_snow: bool,
@@ -151,6 +217,8 @@ pub(crate) struct EffectsRenderer {
     particle_verts_scratch: Vec<EffectVertex>,
     particle_order_scratch: Vec<(usize, f32)>,
     precip_verts_scratch: Vec<EffectVertex>,
+    splash_verts_scratch: Vec<EffectVertex>,
+    splash_inds_scratch: Vec<u32>,
 }
 
 impl EffectsRenderer {
@@ -294,6 +362,18 @@ impl EffectsRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let splash_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("water_splash_sheet_vb"),
+            size: (MAX_SPLASH_VERTS as u64) * v_size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let splash_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("water_splash_sheet_ib"),
+            size: (MAX_SPLASH_INDICES * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let max_quads = MAX_SKID_SEGMENTS
             .max(MAX_PARTICLES)
             .max(MAX_PRECIP_PARTICLES);
@@ -322,6 +402,8 @@ impl EffectsRenderer {
             skid_vb,
             particle_vb,
             precip_vb,
+            splash_vb,
+            splash_ib,
             quad_ib,
             skid_ring: Vec::with_capacity(MAX_SKID_SEGMENTS),
             skid_cursor: 0,
@@ -332,6 +414,11 @@ impl EffectsRenderer {
             particles: Vec::with_capacity(MAX_PARTICLES),
             active_particle_indices: 0,
             active_precip_indices: 0,
+            splash_sheets: std::array::from_fn(|_| WaterSplashSheet::default()),
+            splash_flow: [0.0; 4],
+            splash_push_accum: [0.0; 4],
+            splash_time_s: 0.0,
+            active_splash_indices: 0,
             rng_state: 0x5EED_CAFE_1234_5678,
             precip_is_snow: false,
             precip_intensity: 0.0,
@@ -341,6 +428,8 @@ impl EffectsRenderer {
             particle_verts_scratch: Vec::with_capacity(MAX_PARTICLES * 4),
             particle_order_scratch: Vec::with_capacity(MAX_PARTICLES),
             precip_verts_scratch: Vec::with_capacity(MAX_PRECIP_PARTICLES * 4),
+            splash_verts_scratch: Vec::with_capacity(MAX_SPLASH_VERTS / 4),
+            splash_inds_scratch: Vec::with_capacity(MAX_SPLASH_INDICES / 4),
         }
     }
 
@@ -370,6 +459,11 @@ impl EffectsRenderer {
         (self.active_precip_indices as usize) / 6
     }
 
+    #[must_use]
+    pub(crate) const fn active_splash_indices(&self) -> u32 {
+        self.active_splash_indices
+    }
+
     pub(crate) fn clear(&mut self) {
         self.skid_ring.clear();
         self.skid_cursor = 0;
@@ -379,6 +473,12 @@ impl EffectsRenderer {
         self.emit_accum = [0.0; 4];
         self.particles.clear();
         self.active_particle_indices = 0;
+        for s in &mut self.splash_sheets {
+            s.clear();
+        }
+        self.splash_flow = [0.0; 4];
+        self.splash_push_accum = [0.0; 4];
+        self.active_splash_indices = 0;
         if !self.precip_time.is_finite() {
             self.precip_time = 0.0;
         }
@@ -507,6 +607,12 @@ impl EffectsRenderer {
             i += 1;
         }
 
+        // 1b. Age and expire existing 8 twin-curtain water-crossing splash ribbons (`RBR!0x005ef450`).
+        self.splash_time_s = (self.splash_time_s + dt) % 1000.0;
+        for sheet in &mut self.splash_sheets {
+            sheet.age_and_expire(dt);
+        }
+
         // 2. Process each wheel for skidmarks & surface-aware particle emission.
         for (wi, w) in wheels.iter().enumerate() {
             if !w.grounded
@@ -632,6 +738,51 @@ impl EffectsRenderer {
                 }
             } else {
                 self.wheel_anchors[wi] = None;
+            }
+
+            // ---- Twin-Curtain 3D Water-Crossing Splash Ribbons (`RBR!0x005de140`, `0x005ea3c0`) ----
+            let in_water = water_depth_m > 0.03 && speed > 1.5;
+            let raw_flow = if in_water {
+                let d_norm = eval_splash_depth_lut(water_depth_m);
+                let s_norm = (speed / 14.0).clamp(0.18, 2.2);
+                d_norm * s_norm
+            } else {
+                0.0
+            };
+            let smooth_k = (1.0 - (-dt * 12.0).exp()).clamp(0.0, 1.0);
+            self.splash_flow[wi] += (raw_flow - self.splash_flow[wi]) * smooth_k;
+            if in_water && self.splash_flow[wi] > 1e-4 {
+                self.splash_push_accum[wi] += dt;
+                let left_idx = wi * 2;
+                let right_idx = wi * 2 + 1;
+                let need_seed = self.splash_sheets[left_idx].slices.is_empty();
+                if need_seed || self.splash_push_accum[wi] >= SPLASH_PUSH_CADENCE_S {
+                    if !need_seed {
+                        self.splash_push_accum[wi] =
+                            (self.splash_push_accum[wi] - SPLASH_PUSH_CADENCE_S).min(SPLASH_PUSH_CADENCE_S);
+                    } else {
+                        self.splash_push_accum[wi] = 0.0;
+                    }
+                    let fwd_w = w.velocity.normalize_or(Vec3::Z);
+                    let side_w = Vec3::Y.cross(fwd_w).normalize_or(Vec3::X);
+                    let flow = self.splash_flow[wi].clamp(0.15, 2.2);
+                    let intensity = (flow * 0.65).clamp(0.25, 1.0);
+                    for (side_slot, side_sign) in [(left_idx, -1.0f32), (right_idx, 1.0f32)] {
+                        let base_pos = w.contact_pos
+                            + side_w * (side_sign * 0.16)
+                            + Vec3::Y * 0.06;
+                        let vel_out = side_w * (side_sign * (2.5 + 2.3 * flow));
+                        let vel_fwd = w.velocity * 0.30 - fwd_w * (1.1 + 0.6 * flow);
+                        let vel_up = Vec3::Y * (4.4 + 3.0 * flow);
+                        self.splash_sheets[side_slot].push_slice(
+                            base_pos,
+                            vel_out + vel_fwd + vel_up,
+                            intensity,
+                        );
+                    }
+                }
+            } else {
+                self.splash_push_accum[wi] = 0.0;
             }
 
             // ---- Surface-Aware Wheel Spray Particles ----
@@ -917,6 +1068,74 @@ impl EffectsRenderer {
             }
         }
 
+        // Build curved 6-vertex parabolic cross-section ribbons for all active water-crossing sheets
+        // (`RBR!0x005ea3c0..0x005ea720`: `t_min = max(age - 0.3, 0)`, `g = -20.81 m/s^2`).
+        self.splash_verts_scratch.clear();
+        self.splash_inds_scratch.clear();
+        for sheet in &self.splash_sheets {
+            let n_slices = sheet.slices.len();
+            if n_slices < 2 {
+                continue;
+            }
+            let base_v = self.splash_verts_scratch.len() as u32;
+            for (si, slice) in sheet.slices.iter().enumerate() {
+                let t_min = (slice.age - SPLASH_CURTAIN_WIDTH_S).max(0.0);
+                let age_frac = ((SPLASH_MAX_AGE_S - slice.age) / SPLASH_MAX_AGE_S).clamp(0.0, 1.0);
+                let end_fade = if si == 0 || si + 1 == n_slices {
+                    0.15
+                } else {
+                    1.0
+                };
+                let alpha = (0.82 * slice.intensity * age_frac.sqrt() * end_fade).clamp(0.0, 0.90);
+                let col = [0.88, 0.93, 0.97, alpha];
+                let params = [8.0, self.splash_time_s];
+                for vi in 0..SPLASH_VERTS_PER_SLICE {
+                    let frac = vi as f32 * 0.2;
+                    let t_i = slice.age + (t_min - slice.age) * frac;
+                    let px = slice.pos0.x + slice.vel.x * t_i;
+                    let pz = slice.pos0.z + slice.vel.z * t_i;
+                    let py = (slice.pos0.y + 0.08).max(
+                        slice.pos0.y
+                            + slice.vel.y * t_i * age_frac
+                            + 0.5 * SPLASH_GRAVITY * t_i * t_i,
+                    );
+                    self.splash_verts_scratch.push(EffectVertex {
+                        position: [px, py, pz],
+                        uv: [slice.u_coord, frac],
+                        color: col,
+                        params,
+                    });
+                }
+            }
+            let stride = SPLASH_VERTS_PER_SLICE as u32;
+            for si in 0..(n_slices - 1) as u32 {
+                let row0 = base_v + si * stride;
+                let row1 = base_v + (si + 1) * stride;
+                for vi in 0..(stride - 1) {
+                    let i00 = row0 + vi;
+                    let i01 = row0 + vi + 1;
+                    let i10 = row1 + vi;
+                    let i11 = row1 + vi + 1;
+                    self.splash_inds_scratch
+                        .extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+                }
+            }
+        }
+        self.active_splash_indices = self.splash_inds_scratch.len().min(MAX_SPLASH_INDICES) as u32;
+        if self.active_splash_indices > 0 {
+            let v_count = self.splash_verts_scratch.len().min(MAX_SPLASH_VERTS);
+            queue.write_buffer(
+                &self.splash_vb,
+                0,
+                bytemuck::cast_slice(&self.splash_verts_scratch[..v_count]),
+            );
+            queue.write_buffer(
+                &self.splash_ib,
+                0,
+                bytemuck::cast_slice(&self.splash_inds_scratch[..self.active_splash_indices as usize]),
+            );
+        }
+
         // Build camera-relative 3D falling rain streaks or swirling snowflakes (`RBR!0x005e2850`).
         self.precip_verts_scratch.clear();
         self.active_precip_indices = 0;
@@ -1066,30 +1285,57 @@ impl EffectsRenderer {
         true
     }
 
-    /// Renders wheel spray particles followed by 3D rain/snow sharing a single pipeline, bind-group,
-    /// and static quad index-buffer setup.
+    /// Renders twin-curtain water-crossing splash sheets, wheel spray particles, and 3D rain/snow
+    /// sharing a single pipeline and atlas bind-group (`0` extra pipelines).
     pub(crate) fn draw_particles_and_precipitation<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         frame_bg: &'a wgpu::BindGroup,
     ) -> bool {
-        if self.active_particle_indices == 0 && self.active_precip_indices == 0 {
+        if self.active_particle_indices == 0
+            && self.active_precip_indices == 0
+            && self.active_splash_indices == 0
+        {
             return false;
         }
         pass.set_pipeline(&self.particle_pipeline);
         pass.set_bind_group(0, frame_bg, &[]);
         pass.set_bind_group(1, &self.atlas_bg, &[]);
-        pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint32);
-        if self.active_particle_indices > 0 {
-            pass.set_vertex_buffer(0, self.particle_vb.slice(..));
-            pass.draw_indexed(0..self.active_particle_indices, 0, 0..1);
+        if self.active_splash_indices > 0 {
+            pass.set_vertex_buffer(0, self.splash_vb.slice(..));
+            pass.set_index_buffer(self.splash_ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.active_splash_indices, 0, 0..1);
         }
-        if self.active_precip_indices > 0 {
-            pass.set_vertex_buffer(0, self.precip_vb.slice(..));
-            pass.draw_indexed(0..self.active_precip_indices, 0, 0..1);
+        if self.active_particle_indices > 0 || self.active_precip_indices > 0 {
+            pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint32);
+            if self.active_particle_indices > 0 {
+                pass.set_vertex_buffer(0, self.particle_vb.slice(..));
+                pass.draw_indexed(0..self.active_particle_indices, 0, 0..1);
+            }
+            if self.active_precip_indices > 0 {
+                pass.set_vertex_buffer(0, self.precip_vb.slice(..));
+                pass.draw_indexed(0..self.active_precip_indices, 0, 0..1);
+            }
         }
         true
     }
+}
+
+/// Retail 6-point piecewise-linear water-depth splash flow LUT (`RBR!0x007d64c0`:
+/// breakpoints `[0.0, 0.025, 0.06, 0.135, 0.2, 0.4]` m).
+fn eval_splash_depth_lut(depth_m: f32) -> f32 {
+    const BP: [f32; 6] = [0.0, 0.025, 0.06, 0.135, 0.20, 0.40];
+    const VAL: [f32; 6] = [0.0, 0.18, 0.45, 0.85, 1.05, 1.40];
+    if depth_m <= BP[0] {
+        return 0.0;
+    }
+    for i in 0..5 {
+        if depth_m <= BP[i + 1] {
+            let t = (depth_m - BP[i]) / (BP[i + 1] - BP[i]);
+            return VAL[i] + (VAL[i + 1] - VAL[i]) * t;
+        }
+    }
+    VAL[5]
 }
 
 /// Maps `EffectSurfaceKind` to its matching column strip (`0..=7`) inside RBR's `256×64`

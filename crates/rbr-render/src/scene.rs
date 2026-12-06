@@ -1022,7 +1022,7 @@ impl RetailScatteringConstants {
         let beta_dm_base = [
             f1 * 0.217 * 2.366_863_8e12,
             f1 * 0.217 * 3.077_870_2e12,
-            f1 * 0.217 * 4.432_133_1e12,
+            f1 * 0.217 * 4.432_133e12,
         ];
         let ray_mul = fclamp(preset.rayleigh_multiplier, 0.0, 100.0, 0.25);
         let mie_mul = fclamp(preset.mie_multiplier, 0.0, 100.0, 0.001);
@@ -1616,5 +1616,125 @@ impl SceneData {
 impl Default for SceneData {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbr_formats::ini::{IniDoc, TrackWeatherPreset, WeatherPresetKind};
+    use std::path::PathBuf;
+
+    fn assert_scattering_finite(label: &str, sc: &RetailScatteringConstants) {
+        for v in sc
+            .sun_dir_c41
+            .iter()
+            .chain(sc.sun_trans_c55.iter())
+            .chain(sc.terr_refl_c56.iter())
+            .chain(sc.beta_dr_c59.iter())
+            .chain(sc.beta_dm_c60.iter())
+            .chain(sc.brm_c61.iter())
+            .chain(sc.hg_c63.iter())
+            .chain(sc.raw_fog_rgb.iter())
+            .chain(
+                [
+                    sc.extinction,
+                    sc.inscattering,
+                    sc.skybox_scale,
+                    sc.cloud_scale,
+                    sc.superbowl_scale,
+                    sc.superbowl_fog_start,
+                    sc.superbowl_fog_end,
+                    sc.raw_fog_start,
+                    sc.raw_fog_end,
+                    sc.raw_skybox_saturation,
+                ]
+                .iter(),
+            )
+        {
+            assert!(v.is_finite(), "{label}: non-finite scattering value {v}");
+        }
+        assert!(sc.raw_fog_end > sc.raw_fog_start, "{label}: inverted fog range");
+        assert!(
+            sc.superbowl_fog_end > sc.superbowl_fog_start,
+            "{label}: inverted superbowl fog range"
+        );
+    }
+
+    #[test]
+    fn retail_scattering_constants_sweep_all_shipped_track_settings_and_nan_fuzz() {
+        // 1. Golden `c63.y = 1 + g` quirk (`HedgeHog3D.dll!0x1007a43a`) & SunOffset shift.
+        let mut p = TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0);
+        p.greenstein_value = 0.8;
+        let sc = RetailScatteringConstants::from_weather_preset(&p);
+        assert_scattering_finite("default_clear", &sc);
+        assert!((sc.hg_c63[0] - 0.36).abs() < 1e-5);
+        assert!((sc.hg_c63[1] - 1.8).abs() < 1e-5, "c63.y must be 1+g (not 1+g^2)");
+        assert!((sc.hg_c63[2] - 1.6).abs() < 1e-5);
+
+        let mut p_off = p.clone();
+        p_off.sun_offset = 1.0;
+        let sc_off = RetailScatteringConstants::from_weather_preset(&p_off);
+        assert!(
+            sc_off.sun_dir_c41[1] > sc.sun_dir_c41[1] + 0.05,
+            "positive SunOffset must raise sun elevation (+20 deg)"
+        );
+
+        // 2. NaN / Inf / g=1.0 / Turbidity=0 / Terrain_Reflectance=0 edge cases.
+        let mut fuzz = TrackWeatherPreset::default_for(WeatherPresetKind::Overcast, 0.0);
+        fuzz.sun_dir = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        fuzz.turbidity = f32::NAN;
+        fuzz.greenstein_value = 1.0;
+        fuzz.rayleigh_multiplier = f32::INFINITY;
+        fuzz.mie_multiplier = f32::NEG_INFINITY;
+        fuzz.terrain_reflectance = 0.0;
+        fuzz.fog_start = f32::NAN;
+        fuzz.fog_end = -1000.0;
+        fuzz.superbowl_scale = f32::NAN;
+        let sc_fuzz = RetailScatteringConstants::from_weather_preset(&fuzz);
+        assert_scattering_finite("nan_fuzz", &sc_fuzz);
+        assert!((sc_fuzz.hg_c63[0]).abs() < 1e-6);
+
+        // 3. Exhaustive sweep over every shipped `Maps/**/TrackSettings*.ini` section (672+ sections).
+        let maps_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+        if !maps_dir.is_dir() {
+            return;
+        }
+        let mut files = Vec::new();
+        let mut stack = vec![maps_dir];
+        while let Some(dir) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for ent in rd.flatten() {
+                    let path = ent.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        let low = name.to_ascii_lowercase();
+                        if low.contains("tracksettings") && low.ends_with(".ini") {
+                            files.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        let mut sections_checked = 0usize;
+        for f in files {
+            let Ok(bytes) = std::fs::read(&f) else {
+                continue;
+            };
+            let doc = IniDoc::parse_bytes(&bytes);
+            for preset in rbr_formats::ini::parse_track_settings_ini(&doc) {
+                let atmo = Atmosphere::from_weather_preset(&preset);
+                assert_scattering_finite(
+                    &format!("{}[{}]", f.display(), preset.section_name),
+                    &atmo.scattering,
+                );
+                sections_checked += 1;
+            }
+        }
+        assert!(
+            sections_checked >= 500,
+            "expected >= 500 shipped TrackSettings sections swept, got {sections_checked}"
+        );
     }
 }

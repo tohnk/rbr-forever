@@ -46,6 +46,7 @@ use crate::scene::{
     TextureAsset, VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, WindscreenShaderParams,
     downsample_rgba8_box, transform_aabb,
 };
+use crate::sun_flares::SunFlareRenderer;
 use crate::turntable::{CarTurntableRenderer, TurntableCarKey, TurntablePose};
 use crate::windscreen::{WindscreenOverlayInput, WindscreenRenderer};
 use crate::{RenderError, Result};
@@ -516,6 +517,10 @@ pub struct Renderer {
     ghost_wheel_pivots: [glam::Vec3; 4],
     frame_targets: Option<FrameTargets>,
     live_world_renderer: LiveWorldRenderer,
+    sun_flare_renderer: SunFlareRenderer,
+    sun_flares_enabled: bool,
+    car_drop_shadow_ground_grid: Option<[[f32; 5]; 9]>,
+    car_default_ground_y: f32,
     effects_renderer: EffectsRenderer,
     windscreen_renderer: WindscreenRenderer,
     shipped_sprite_textures_loaded: usize,
@@ -1319,6 +1324,19 @@ impl Renderer {
             scene.atmosphere.weather_kind.is_snow(),
             scene.atmosphere.precipitation_intensity,
         );
+        let sun_flare_renderer = SunFlareRenderer::new(
+            &device,
+            &queue,
+            config.color_format,
+            msaa_samples,
+            scene.game_root.as_deref(),
+        );
+        let sun_flares_enabled = scene.game_root.is_some() || scene.atmosphere.scatter_mode >= 1;
+        let car_default_ground_y = if scene.car_initial_body_matrix.w_axis.y.is_finite() {
+            scene.car_initial_body_matrix.w_axis.y
+        } else {
+            0.0
+        };
         let windscreen_renderer =
             WindscreenRenderer::new(&device, &queue, config.color_format, &atlases);
         let hud_renderer =
@@ -1326,9 +1344,9 @@ impl Renderer {
         let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
-        // all persistent sub-renderers (`32` at MSAA 1×, `38` at MSAA 4× with 1× mirror/env variants).
+        // all persistent sub-renderers (`34` at MSAA 1×, `40` at MSAA 4× with 1× mirror/env variants).
         let core_pipelines = if mirror_pipelines_1x.is_some() { 19u64 } else { 13u64 };
-        let sub_pipelines = 1 + 1 + 1 + 2 + 1 + 1 + 10 + 2;
+        let sub_pipelines = 2 + 1 + 1 + 1 + 2 + 1 + 1 + 10 + 2;
         let pipelines_compiled = core_pipelines + sub_pipelines;
         let loaded_game_root = scene.game_root.clone();
         let game_root_atlas_uploads = u64::from(loaded_game_root.is_some());
@@ -1443,6 +1461,10 @@ impl Renderer {
             ghost_wheel_pivots: scene.ghost_wheel_pivots,
             frame_targets: None,
             live_world_renderer,
+            sun_flare_renderer,
+            sun_flares_enabled,
+            car_drop_shadow_ground_grid: None,
+            car_default_ground_y,
             effects_renderer,
             windscreen_renderer,
             shipped_sprite_textures_loaded,
@@ -1487,6 +1509,7 @@ impl Renderer {
                 &self.default_white_view,
                 root,
             );
+            self.sun_flare_renderer.reload_assets(&self.queue, root);
             self.hud_renderer.reload_icon_atlas(&self.queue, root);
             self.hud_renderer.reload_countdown_atlas(&self.queue, root);
             self.rbrhud_overlay_renderer.set_game_root(root);
@@ -1596,6 +1619,14 @@ impl Renderer {
         );
         self.windscreen_renderer.reset_for_scene();
         self.live_world_renderer.clear_transient_scene_state();
+        self.sun_flare_renderer.reset_for_scene(&self.queue);
+        self.sun_flares_enabled = scene.game_root.is_some() || scene.atmosphere.scatter_mode >= 1;
+        self.car_drop_shadow_ground_grid = None;
+        self.car_default_ground_y = if scene.car_initial_body_matrix.w_axis.y.is_finite() {
+            scene.car_initial_body_matrix.w_axis.y
+        } else {
+            0.0
+        };
         self.hud_renderer.clear_last_quad_count();
         self.turntable_renderer.clear_car();
         self.env_cubemap.reset_for_scene();
@@ -1698,10 +1729,12 @@ impl Renderer {
             sample_count: self.msaa_samples,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.sun_flare_renderer
+            .update_depth_view(&self.device, &depth_view);
         self.frame_targets = Some(FrameTargets {
             width: w,
             height: h,
@@ -2432,6 +2465,94 @@ impl Renderer {
     #[must_use]
     pub const fn windscreen_params_override(&self) -> Option<WindscreenShaderParams> {
         self.windscreen_params_override
+    }
+
+    /// Enables or disables the retail `Misc/PCFlares.ini` sun lens-flare chain & dazzle pass.
+    pub fn set_sun_flares_enabled(&mut self, enabled: bool) {
+        self.sun_flares_enabled = enabled;
+    }
+
+    /// Returns whether the retail sun lens-flare pass is currently enabled.
+    #[must_use]
+    pub const fn sun_flares_enabled(&self) -> bool {
+        self.sun_flares_enabled
+    }
+
+    /// Number of shipped `Textures/flare/{sunflare02,flare02,flare03,flare04}.dds` sprites decoded.
+    #[must_use]
+    pub const fn sun_flare_shipped_dds_loaded(&self) -> usize {
+        self.sun_flare_renderer.shipped_dds_loaded()
+    }
+
+    /// Returns whether shipped `Textures/car_dpshad2.tga` was decoded for the under-car drop shadow.
+    #[must_use]
+    pub const fn car_drop_shadow_shipped_tga_loaded(&self) -> bool {
+        self.live_world_renderer.drop_shadow_shipped_tga_loaded()
+    }
+
+    /// Returns whether the under-car drop shadow emitted geometry on the most recent frame.
+    #[must_use]
+    pub const fn car_drop_shadow_active(&self) -> bool {
+        self.live_world_renderer.drop_shadow_active()
+    }
+
+    /// Returns `(sunflare02_dds_loaded, reflection_flare_tga_loaded)` for car/wet lamp flares.
+    #[must_use]
+    pub const fn flare_shipped_textures_loaded(&self) -> (bool, bool) {
+        self.live_world_renderer.flare_shipped_textures_loaded()
+    }
+
+    /// Returns the number of active 3D twin-curtain water-crossing splash ribbon indices uploaded.
+    #[must_use]
+    pub const fn active_water_splash_indices(&self) -> u32 {
+        self.effects_renderer.active_splash_indices()
+    }
+
+    /// Samples a `5×9` terrain-conforming ground-height grid beneath the active vehicle pose so
+    /// `Textures/car_dpshad2.tga` hugs crests, cambers, and attenuates cleanly during jumps
+    /// (`RBR!0x006041f8..0x006045df`).
+    pub fn update_car_drop_shadow_ground<F>(&mut self, mut ground_y_at: F)
+    where
+        F: FnMut(f32, f32, f32) -> f32,
+    {
+        let body_mat = if self.car_is_dynamic {
+            self.models[1]
+        } else {
+            self.car_static_body_matrix
+        };
+        let car_pos = body_mat.w_axis.truncate();
+        if !car_pos.is_finite() || body_mat.w_axis.w < 0.5 {
+            self.car_drop_shadow_ground_grid = None;
+            return;
+        }
+        let right_xz =
+            glam::Vec3::new(body_mat.x_axis.x, 0.0, body_mat.x_axis.z).normalize_or(glam::Vec3::X);
+        let raw_back = glam::Vec3::new(body_mat.z_axis.x, 0.0, body_mat.z_axis.z);
+        let back_xz = (raw_back - right_xz * raw_back.dot(right_xz))
+            .normalize_or(glam::Vec3::new(-right_xz.z, 0.0, right_xz.x));
+        let mut grid = [[self.car_default_ground_y; 5]; 9];
+        for (iz, row) in grid.iter_mut().enumerate() {
+            let v = iz as f32 / 8.0;
+            let lz = -2.3 + v * 4.2;
+            for (ix, cell) in row.iter_mut().enumerate() {
+                let u = ix as f32 / 4.0;
+                let lx = -1.0 + u * 2.0;
+                let wp = car_pos + right_xz * lx + back_xz * lz;
+                let gy = ground_y_at(wp.x, wp.z, car_pos.y);
+                *cell = if gy.is_finite() {
+                    gy
+                } else {
+                    self.car_default_ground_y
+                };
+            }
+        }
+        self.car_drop_shadow_ground_grid = Some(grid);
+    }
+
+    /// Clears any custom per-vertex ground height grid, reverting the drop shadow to the flat
+    /// spawn plane (`car_default_ground_y`).
+    pub fn clear_car_drop_shadow_ground(&mut self) {
+        self.car_drop_shadow_ground_grid = None;
     }
 
     /// Advances falling 3D rain streaks or swirling snowflakes (`RBR!0x005e2850`).
@@ -3645,6 +3766,29 @@ impl Renderer {
             self.start_clock_matrix,
             self.start_clock_state,
         );
+        let has_real_car_chassis = self.car_is_dynamic
+            || self.car_static_body_matrix != glam::Mat4::IDENTITY
+            || self
+                .car_wheel_pivots
+                .iter()
+                .any(|p| p.length_squared() > 1e-4);
+        if has_real_car_chassis {
+            self.live_world_renderer.update_car_drop_shadow(
+                &self.queue,
+                flare_body,
+                atmo.car_deep_shadow_alpha,
+                self.car_drop_shadow_ground_grid.as_ref(),
+                self.car_default_ground_y,
+            );
+        } else {
+            self.live_world_renderer.update_car_drop_shadow(
+                &self.queue,
+                glam::Mat4::ZERO,
+                0.0,
+                None,
+                0.0,
+            );
+        }
 
         let mirror_cam_info = if render_mirror_rtt {
             let mirror_cam = compute_rearview_camera(flare_body, self.car_interior_mirror_pos);
@@ -4794,7 +4938,7 @@ impl Renderer {
                     view: &ft.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
-                        store: wgpu::StoreOp::Discard,
+                        store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
@@ -5385,12 +5529,25 @@ impl Renderer {
                 }
             }
 
-            // 2d. Road skidmarks (rendered before `RenderLayer::Transparent` so glass blends over them).
+            // 2d. Road skidmarks & retail under-car drop shadow (`Textures/car_dpshad2.tga`,
+            //     `RBR!0x00605100..0x006045df`), rendered before `Transparent` so glass blends over them.
             let mut need_geom_frame_bg = false;
             if self
                 .effects_renderer
                 .draw_skidmarks(&mut pass, &self.shadow_frame_bind_group)
             {
+                scene_vb_bound = false;
+                cur_tex_set = None;
+                cur_uniform_offset = None;
+                need_geom_frame_bg = true;
+            }
+            if self
+                .live_world_renderer
+                .draw_car_drop_shadow(&mut pass, &self.shadow_frame_bind_group)
+            {
+                stats.pipeline_switches += 1;
+                stats.bind_group_switches += 2;
+                stats.main_bind_group_switches += 2;
                 scene_vb_bound = false;
                 cur_tex_set = None;
                 cur_uniform_offset = None;
@@ -5605,6 +5762,31 @@ impl Renderer {
                 .draw_particles_and_precipitation(&mut pass, &self.shadow_frame_bind_group);
             self.live_world_renderer
                 .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
+        }
+
+        // 3b. Retail screen-space sun lens-flare chain (`Misc/PCFlares.ini` + `Textures/flare/*.dds`)
+        // with same-frame `20×20` depth-buffer occlusion compute pass & additive dazzle veil
+        // (`HedgeHog3D.dll!0x100729c0..0x100744d5`); suppressed during menus/loading overlays.
+        if self.sun_flares_enabled && !overlay_active {
+            let flare_sun_dir = if atmo.scatter_mode >= 1 {
+                glam::Vec3::from(atmo.scattering.sun_dir_c41)
+            } else {
+                sun_dir
+            };
+            self.sun_flare_renderer.render(
+                &self.queue,
+                &mut encoder,
+                target_view,
+                width,
+                height,
+                camera.eye,
+                cam_fwd,
+                vp,
+                flare_sun_dir,
+                atmo.car_shadow_alpha,
+                atmo.night_dusk_factor,
+                self.rbrhud_dt_s,
+            );
         }
 
         // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass

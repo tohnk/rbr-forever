@@ -3444,4 +3444,52 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn retail_car_shader_class_routing_all_ten_families() {
+        assert_eq!(
+            classify_retail_car_shader("carpaint", false, false, false, ""),
+            (CAR_SHADER_CLASS_PAINT, true)
+        );
+        assert_eq!(
+            classify_retail_car_shader("carpaintint", true, false, false, ""),
+            (CAR_SHADER_CLASS_PAINT_INT, true)
+        );
+        assert_eq!(
+            classify_retail_car_shader("carglass", false, true, false, ""),
+            (CAR_SHADER_CLASS_GLASS, false)
+        );
+        assert_eq!(
+            classify_retail_car_shader("carintglass", true, true, false, ""),
+            (CAR_SHADER_CLASS_INT_GLASS, false)
+        );
+        assert_eq!(
+            classify_retail_car_shader("carrim", false, false, false, ""),
+            (CAR_SHADER_CLASS_RIM_LIGHT, false)
+        );
+        assert_eq!(
+            classify_retail_car_shader("carlight", false, false, false, ""),
+            (CAR_SHADER_CLASS_RIM_LIGHT, false)
+        );
+        assert_eq!(
+            classify_retail_car_shader("carplastic", false, false, false, ""),
+            (CAR_SHADER_CLASS_PLASTIC, false)
+        );
+        assert_eq!(
+            classify_retail_car_shader("cartexture", false, false, false, ""),
+            (CAR_SHADER_CLASS_TEXTURE, true)
+        );
+        assert_eq!(
+            classify_retail_car_shader("cartire", false, false, false, ""),
+            (CAR_SHADER_CLASS_TEXTURE, true)
+        );
+        assert_eq!(
+            classify_retail_car_shader("cartexturenodirt", true, false, false, ""),
+            (CAR_SHADER_CLASS_TEXTURE, false)
+        );
+        assert_eq!(
+            classify_retail_car_shader("carcolornodirt", true, false, false, ""),
+            (CAR_SHADER_CLASS_TEXTURE, false)
+        );
+    }
 }

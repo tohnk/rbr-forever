@@ -11,10 +11,10 @@ use std::path::Path;
 use rbr_formats::dat::DatArchive;
 use rbr_formats::dds::DdsImage;
 
-/// Uniform texel resolution for 3D particle & skidmark array layers (`128×128 × 6`).
+/// Uniform texel resolution for 3D particle, skidmark & water-splash sheet array layers (`128×128 × 8`).
 pub const PARTICLE_LAYER_SIZE: u32 = 128;
-/// Number of layers in the 3D particle/skidmark `texture_2d_array`.
-pub const PARTICLE_LAYER_COUNT: u32 = 6;
+/// Number of layers in the 3D particle/skidmark/water-splash `texture_2d_array`.
+pub const PARTICLE_LAYER_COUNT: u32 = 8;
 
 pub const PARTICLE_LAYER_DUST: u32 = 0;
 pub const PARTICLE_LAYER_SMOKE: u32 = 1;
@@ -22,6 +22,10 @@ pub const PARTICLE_LAYER_SNOW_PLUME: u32 = 2;
 pub const PARTICLE_LAYER_WATER_SPLASH: u32 = 3;
 pub const PARTICLE_LAYER_SNOWFLAKE: u32 = 4;
 pub const PARTICLE_LAYER_SKIDMARK: u32 = 5;
+/// Retail `particles.dat -> splashcolor.dds` opaque water-crossing foam color sheet (`RBR!0x005f0de0`).
+pub const PARTICLE_LAYER_SPLASH_COLOR: u32 = 6;
+/// Retail `Textures/splashalpha.tga` feathered L8->alpha water-crossing curtain mask (`RBR!0x005f0320`).
+pub const PARTICLE_LAYER_SPLASH_ALPHA: u32 = 7;
 
 /// Uniform texel resolution for 2D windscreen droplet/wiper/crack/snow array layers (`256×256 × 6`).
 pub const WINDSCREEN_LAYER_SIZE: u32 = 256;
@@ -84,8 +88,8 @@ impl ShippedSpriteAtlases {
 
         type SpriteLayerSpec = (&'static [&'static str], fn(u32) -> Vec<u8>);
 
-        // ---- 1. 3D Particle & Skidmark Atlas (`128×128 × 6`) ----
-        let particle_specs: [SpriteLayerSpec; PARTICLE_LAYER_COUNT as usize] = [
+        // ---- 1. 3D Particle, Skidmark & Water-Splash Sheet Atlas (`128×128 × 8`) ----
+        let particle_specs: [SpriteLayerSpec; 6] = [
             (&["br1_smoke_a.dds", "au_smoke_a.dds", "ho_smoke_a.dds"], gen_fallback_puff),
             (&["mb_tiresmoke_a.dds", "br1_smoke_b.dds"], gen_fallback_puff),
             (&["ar_smoke_a.dds", "ar_tirespray_a.dds"], gen_fallback_puff),
@@ -102,6 +106,27 @@ impl ShippedSpriteAtlases {
             } else {
                 particle_layers.push(fallback(PARTICLE_LAYER_SIZE));
             }
+        }
+
+        // Layer 6: `particles.dat -> splashcolor.dds` (opaque RGB foam color, do NOT alter alpha).
+        if let Some(rgba) = load_from_dat(&["splashcolor.dds"], PARTICLE_LAYER_SIZE, false) {
+            loaded += 1;
+            particle_layers.push(rgba);
+        } else {
+            particle_layers.push(gen_fallback_splash_color(PARTICLE_LAYER_SIZE));
+        }
+
+        // Layer 7: `Textures/splashalpha.tga` (`256×256` L8 -> `[255, 255, 255, luma]`, `RBR!0x005f0320`).
+        let splash_alpha_tga = game_root
+            .map(|r| r.join("Textures/splashalpha.tga"))
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|b| decode_tga_rgba8(&b))
+            .map(|(w, h, rgba)| resample_rgba8(&rgba, w, h, PARTICLE_LAYER_SIZE, PARTICLE_LAYER_SIZE));
+        if let Some(rgba) = splash_alpha_tga {
+            loaded += 1;
+            particle_layers.push(rgba);
+        } else {
+            particle_layers.push(gen_fallback_splash_alpha(PARTICLE_LAYER_SIZE));
         }
 
         // ---- 2. 2D Windscreen Raindrop, Wiper-Trail, Crack & Snow Atlas (`256×256 × 6`) ----
@@ -267,7 +292,101 @@ fn ensure_alpha_from_luma_if_opaque(rgba: &mut [u8]) {
     }
 }
 
-fn resample_rgba8(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+/// Decodes an uncompressed or RLE Truevision TGA (`type 2/10` 24/32-bpp BGR/BGRA or `type 3/11`
+/// 8-bpp grayscale mapped to `[255, 255, 255, luma]` per `RBR!0x005f0400`) into top-down RGBA8.
+#[must_use]
+pub(crate) fn decode_tga_rgba8(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() < 18 {
+        return None;
+    }
+    let id_len = usize::from(bytes[0]);
+    let color_map_type = bytes[1];
+    let img_type = bytes[2];
+    if color_map_type != 0 || !matches!(img_type, 2 | 3 | 10 | 11) {
+        return None;
+    }
+    let width = usize::from(u16::from_le_bytes([bytes[12], bytes[13]]));
+    let height = usize::from(u16::from_le_bytes([bytes[14], bytes[15]]));
+    let bpp = bytes[16];
+    let descriptor = bytes[17];
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    let bytes_per_px: usize = match (img_type, bpp) {
+        (2 | 10, 24) => 3,
+        (2 | 10, 32) => 4,
+        (3 | 11, 8) => 1,
+        _ => return None,
+    };
+    let origin_top = (descriptor & 0x20) != 0;
+    let is_rle = matches!(img_type, 10 | 11);
+    let data = bytes.get(18 + id_len..)?;
+    let pixel_count = width.checked_mul(height)?;
+    let mut raw_rgba = vec![0u8; pixel_count.checked_mul(4)?];
+
+    let decode_px = |src: &[u8]| -> [u8; 4] {
+        match bytes_per_px {
+            1 => [255, 255, 255, src[0]],
+            3 => [src[2], src[1], src[0], 255],
+            4 => [src[2], src[1], src[0], src[3]],
+            _ => [0, 0, 0, 255],
+        }
+    };
+
+    if !is_rle {
+        let needed = pixel_count.checked_mul(bytes_per_px)?;
+        if data.len() < needed {
+            return None;
+        }
+        for i in 0..pixel_count {
+            let px = decode_px(&data[i * bytes_per_px..(i + 1) * bytes_per_px]);
+            raw_rgba[i * 4..i * 4 + 4].copy_from_slice(&px);
+        }
+    } else {
+        let mut src_off = 0usize;
+        let mut dst_px = 0usize;
+        while dst_px < pixel_count {
+            let hdr = *data.get(src_off)?;
+            src_off += 1;
+            let count = usize::from(hdr & 0x7f) + 1;
+            if dst_px + count > pixel_count {
+                return None;
+            }
+            if (hdr & 0x80) != 0 {
+                let slice = data.get(src_off..src_off + bytes_per_px)?;
+                src_off += bytes_per_px;
+                let px = decode_px(slice);
+                for _ in 0..count {
+                    raw_rgba[dst_px * 4..dst_px * 4 + 4].copy_from_slice(&px);
+                    dst_px += 1;
+                }
+            } else {
+                for _ in 0..count {
+                    let slice = data.get(src_off..src_off + bytes_per_px)?;
+                    src_off += bytes_per_px;
+                    let px = decode_px(slice);
+                    raw_rgba[dst_px * 4..dst_px * 4 + 4].copy_from_slice(&px);
+                    dst_px += 1;
+                }
+            }
+        }
+    }
+
+    if !origin_top {
+        let row_bytes = width * 4;
+        for y in 0..(height / 2) {
+            let top = y * row_bytes;
+            let bot = (height - 1 - y) * row_bytes;
+            for x in 0..row_bytes {
+                raw_rgba.swap(top + x, bot + x);
+            }
+        }
+    }
+
+    Some((width as u32, height as u32, raw_rgba))
+}
+
+pub(crate) fn resample_rgba8(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     if sw == dw && sh == dh && src.len() == (dw * dh * 4) as usize {
         return src.to_vec();
     }
@@ -368,6 +487,42 @@ fn gen_fallback_skidmark(size: u32) -> Vec<u8> {
             let a = (soft * rib * 235.0) as u8;
             let idx = ((y * size + x) * 4) as usize;
             out[idx..idx + 4].copy_from_slice(&[225, 225, 225, a]);
+        }
+    }
+    out
+}
+
+fn gen_fallback_splash_color(size: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let u = (x as f32 + 0.5) / size as f32;
+            let v = (y as f32 + 0.5) / size as f32;
+            let froth = 0.80 + 0.14 * (u * std::f32::consts::TAU * 5.0 + v * 14.0).sin()
+                + 0.06 * (u * std::f32::consts::TAU * 11.0 - v * 23.0).cos();
+            let r = (froth * 218.0).clamp(0.0, 255.0) as u8;
+            let g = (froth * 228.0).clamp(0.0, 255.0) as u8;
+            let b = (froth * 236.0).clamp(0.0, 255.0) as u8;
+            let idx = ((y * size + x) * 4) as usize;
+            out[idx..idx + 4].copy_from_slice(&[r, g, b, 255]);
+        }
+    }
+    out
+}
+
+fn gen_fallback_splash_alpha(size: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let u = (x as f32 + 0.5) / size as f32;
+            let v = (y as f32 + 0.5) / size as f32;
+            let jag = 0.08 * (u * std::f32::consts::TAU * 6.0).sin()
+                + 0.05 * (u * std::f32::consts::TAU * 13.0 + 1.2).cos();
+            let top_fade = ((v - (0.14 + jag)) / 0.24).clamp(0.0, 1.0);
+            let bot_fade = ((0.96 - v) / 0.22).clamp(0.0, 1.0);
+            let a = (top_fade * bot_fade * 230.0).clamp(0.0, 255.0) as u8;
+            let idx = ((y * size + x) * 4) as usize;
+            out[idx..idx + 4].copy_from_slice(&[255, 255, 255, a]);
         }
     }
     out
@@ -482,10 +637,12 @@ mod tests {
             atlases.windscreen_layers.len(),
             WINDSCREEN_LAYER_COUNT as usize
         );
-        for layer in &atlases.particle_layers {
+        for (i, layer) in atlases.particle_layers.iter().enumerate() {
             assert_eq!(layer.len(), (PARTICLE_LAYER_SIZE * PARTICLE_LAYER_SIZE * 4) as usize);
             assert!(layer.as_chunks::<4>().0.iter().any(|px| px[3] > 64));
-            assert!(layer.as_chunks::<4>().0.iter().any(|px| px[3] < 32));
+            if i != PARTICLE_LAYER_SPLASH_COLOR as usize {
+                assert!(layer.as_chunks::<4>().0.iter().any(|px| px[3] < 32));
+            }
         }
         for layer in &atlases.windscreen_layers {
             assert_eq!(
@@ -504,8 +661,8 @@ mod tests {
         }
         let atlases = ShippedSpriteAtlases::load(Some(&root));
         assert_eq!(
-            atlases.shipped_textures_loaded, 12,
-            "expected all 6 particle/skidmark + 4 WS_* + WS_Broken.dds + WS_Snow_add.dds layers to decode"
+            atlases.shipped_textures_loaded, 14,
+            "expected all 8 particle/skidmark/splash-sheet + 4 WS_* + WS_Broken.dds + WS_Snow_add.dds layers to decode"
         );
         assert_ne!(
             atlases.windscreen_layers[WS_LAYER_SNOW_ADD as usize],
@@ -528,10 +685,17 @@ mod tests {
                 .map(|px| px[3])
                 .min()
                 .unwrap_or(255);
-            assert!(
-                max_a > 64 && min_a < 180,
-                "particle layer {i} should have translucent alpha variation (min={min_a}, max={max_a})"
-            );
+            if i == PARTICLE_LAYER_SPLASH_COLOR as usize {
+                assert!(
+                    max_a > 64,
+                    "splashcolor.dds layer should decode non-empty opaque foam color"
+                );
+            } else {
+                assert!(
+                    max_a > 64 && min_a < 180,
+                    "particle layer {i} should have translucent alpha variation (min={min_a}, max={max_a})"
+                );
+            }
         }
         for (i, layer) in atlases.windscreen_layers.iter().enumerate() {
             assert_eq!(

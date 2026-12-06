@@ -19,6 +19,7 @@ pub mod rbrhud;
 pub mod renderer;
 pub mod scene;
 pub mod stage_loader;
+mod sun_flares;
 pub mod turntable;
 pub mod windscreen;
 

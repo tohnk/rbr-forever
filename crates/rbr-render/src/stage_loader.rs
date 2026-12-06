@@ -2403,4 +2403,88 @@ mod tests {
         assert!(is_texture_transparent(&make_ref("pine_tree_canopy.dds"), &empty));
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn retail_clouds_lbs_warm_reload_and_foliage_sway_sanitization() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Maps/track-41_M.lbs").is_file() || !root.join("Maps/Clouds.lbs").is_file() {
+            return;
+        }
+        let cache = AssetCache::new(512 * 1024 * 1024);
+        let opts = StageLoadOptions::new("Maps/track-41_M");
+        let s1 = load_stage_with_cache(&root, &opts, &mut |_, _| {}, None, &cache)
+            .expect("cold load track-41_M");
+        let st1 = cache.stats();
+        assert_eq!(s1.shadow_mode, crate::scene::ShadowMode::RetailClassic);
+        assert_eq!(s1.atmosphere.scatter_mode, 1);
+
+        let cloud_stems: Vec<&str> = s1
+            .draws
+            .iter()
+            .filter_map(|d| d.cloud_name.as_deref())
+            .collect();
+        assert_eq!(
+            cloud_stems.len(),
+            12,
+            "Maps/Clouds.lbs must emit all 12 camera-following cloud domes"
+        );
+        for d in s1.draws.iter().filter(|d| d.cloud_name.is_some()) {
+            assert_eq!(d.transform_slot, CAMERA_FOLLOW_SLOT);
+            assert_eq!(d.layer, RenderLayer::Sky);
+        }
+        for corpus_name in [
+            "Us_clear",
+            "Us_clear02",
+            "Us_clouded",
+            "Us_clouded02",
+            "Us_partly_clouded",
+            "Us_partly_clouded02",
+            "Us_overcast",
+            "Us_overcast02",
+            "Us_precipitation",
+            "Us_precipitation02_pc",
+        ] {
+            assert!(
+                cloud_stems
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(corpus_name)),
+                "corpus CloudName '{corpus_name}' must resolve directly in Clouds.lbs"
+            );
+        }
+
+        // Verify ObjectBlocks foliage sway draws emit sanitized finite `uv2/uv3` (no 3.11e36 NaN poison).
+        let sway_draws: Vec<&DrawSurface> = s1
+            .draws
+            .iter()
+            .filter(|d| d.btb_shader_mode == BtbShaderMode::LbsFoliageSway)
+            .collect();
+        assert!(
+            !sway_draws.is_empty(),
+            "Maps/track-41_M must emit LbsFoliageSway draws for ObjectBlocks swaying trees"
+        );
+        let mut active_sway_verts = 0usize;
+        for d in sway_draws {
+            let start = d.first_index as usize;
+            let end = start + d.index_count as usize;
+            for &idx in &s1.indices[start..end] {
+                let v = s1.vertices[d.vertex_offset as usize + idx as usize];
+                assert!(v.uv2[0].is_finite() && v.uv2[1].is_finite() && v.uv3[0].is_finite());
+                if v.uv2[0] == 0.0 {
+                    assert_eq!(v.uv2[1], 0.0, "rigid amp=0 vertices must zero freq to avoid NaN");
+                } else {
+                    active_sway_verts += 1;
+                }
+            }
+        }
+        assert!(active_sway_verts > 0, "expected swaying canopy vertices with amp > 0");
+
+        // Warm reload hits AssetCache for Clouds.lbs + Clouds_textures.rbz!
+        let _s2 = load_stage_with_cache(&root, &opts, &mut |_, _| {}, None, &cache)
+            .expect("warm load track-41_M");
+        let st2 = cache.stats();
+        assert!(
+            st2.mesh_hits > st1.mesh_hits && st2.texture_hits > st1.texture_hits,
+            "warm reload must hit AssetCache for stage + Clouds.lbs meshes and textures (cold={st1:?}, warm={st2:?})"
+        );
+    }
 }
