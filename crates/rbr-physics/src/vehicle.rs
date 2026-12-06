@@ -362,6 +362,10 @@ pub struct VehicleState {
     pub starter_active: bool,
     /// `true` on steps when an unclutched mismatch or high-speed Reverse shift crunched the dog-box.
     pub last_shift_crunched: bool,
+    /// Retail gearbox crunch audio amplitude (`RBR!0x00509210`, `0.0` when not crunching).
+    pub last_crunch_amplitude: f32,
+    /// `true` on frames where ALS exhaust afterburn fired a cylinder backfire (`RBR!0x0050e470`, `0x0051845e`).
+    pub als_backfire_active: bool,
     /// `true` while an H-shifter clutch-bite miss-shift is actively grinding gears (`RBRControls.dll`).
     pub gear_grinding: bool,
     /// Normalized live gear-grinding intensity in `[0.0, 1.0]`.
@@ -458,6 +462,8 @@ impl Default for VehicleState {
             hydrolocked: false,
             starter_active: false,
             last_shift_crunched: false,
+            last_crunch_amplitude: 0.0,
+            als_backfire_active: false,
             gear_grinding: false,
             gear_grind_intensity: 0.0,
             gear_grind_pitch: 0.0,
@@ -977,6 +983,13 @@ impl VehicleSim {
         self.set_damage(damage);
     }
 
+    /// Sets the `[NGP] headGasketDurability` divisor (`NGP.dll!0x100e73a0`, clamped `>= 1.0`).
+    pub fn set_head_gasket_durability(&mut self, durability: f32) {
+        if durability.is_finite() {
+            self.config.engine.head_gasket_durability = durability.clamp(1.0, 1000.0);
+        }
+    }
+
     /// Returns the stage-start baseline mechanical & body damage snapshot (captured for
     /// deterministic `.rpl` v8 `HGMD` export and stage restarts).
     #[must_use]
@@ -1437,6 +1450,8 @@ impl VehicleSim {
             hydrolocked: target_damage.hydrolocked,
             starter_active: self.powertrain.starter_active,
             last_shift_crunched: false,
+            last_crunch_amplitude: 0.0,
+            als_backfire_active: false,
             gear_grinding: false,
             gear_grind_intensity: 0.0,
             gear_grind_pitch: 0.0,
@@ -1543,6 +1558,8 @@ impl VehicleSim {
         self.state.gear_engaged = self.powertrain.gear_engaged;
         self.state.gearbox_health = self.state.damage.gearbox_health;
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
+        self.state.last_crunch_amplitude = self.powertrain.last_crunch_amplitude;
+        self.state.als_backfire_active = self.powertrain.als_backfire_active;
         self.state.gear_grinding = self.powertrain.gear_grinding;
         self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
         self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
@@ -1620,6 +1637,8 @@ impl VehicleSim {
         self.state.gear_engaged = self.powertrain.gear_engaged;
         self.state.gearbox_health = self.state.damage.gearbox_health;
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
+        self.state.last_crunch_amplitude = self.powertrain.last_crunch_amplitude;
+        self.state.als_backfire_active = self.powertrain.als_backfire_active;
         self.state.gear_grinding = self.powertrain.gear_grinding;
         self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
         self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
@@ -1866,6 +1885,7 @@ impl VehicleSim {
             });
         let mut hits: [Option<crate::collision::SurfaceHit>; 4] = [None, None, None, None];
         let mut dist_from_hubs = [0.0f32; 4];
+        let mut rim_bottomed = [false; 4];
         let mut cur_compressions = [0.0f32; 4];
         let eff_radii: [f32; 4] = std::array::from_fn(|i| {
             let wcfg = &self.config.wheels[i];
@@ -1886,27 +1906,50 @@ impl VehicleSim {
             self.strut_travel[i] = self.strut_travel[i].clamp(t_lo, t_hi);
             cur_compressions[i] = wcfg.outer_droop_pos - self.strut_travel[i];
 
-            // Exact `rbr_sse:0x0053b900`, `0x0053d520`, `0x0053dd30`: cast wheel ground rays
-            // directly from the 3D solved hub (`pose.hub_vf`) so `StrutPlatformHeight`,
-            // `SpringLength`, `SpringStiffness`, `HelperSpringLength`, and `TopMountSlot`
-            // all physically shift static ride height.
-            let hub_vf = if damaged_struts[i].valid {
-                damaged_struts[i].solve(self.strut_travel[i], rack_pos).hub_vf
+            // Exact `rbr_sse:0x0053b900`, `0x00539180`, `0x005396e0`, `0x0053d460`, `0x0053d520`,
+            // `0x00539290`, `NGP!0x1003f640`: solve 3D hub + wheel spin axis, cast 3 parallel rays
+            // (`hub ± spin_axis * (tyre_width * 0.5)` and `hub`), apply `NGP!0x1005e920` soil/sine
+            // offset + 4-quadrant rim-floor clamp (`DAT_10185444`/`DAT_10185448`), and blend hits.
+            let (hub_vf, spin_axis_world) = if damaged_struts[i].valid {
+                let p = damaged_struts[i].solve(self.strut_travel[i], rack_pos);
+                (p.hub_vf, (rot * p.wheel_left_vf).normalize_or(body_left))
             } else {
                 let hub_z = damaged_struts[i].top_mount_vf.z
                     - (wcfg.strut_dim_z + wcfg.strut_platform_height + self.strut_travel[i])
                     + wcfg.strut.hub_point_sf.z;
-                Vec3::new(wcfg.hub_xy_vf[0], wcfg.hub_xy_vf[1], hub_z)
+                let sa = if wcfg.is_steered {
+                    self.smoothed_steer * self.config.max_steer_angle_rad
+                } else {
+                    0.0
+                };
+                let (sin_s, cos_s) = sa.sin_cos();
+                let wl = (body_left * cos_s - body_fwd * sin_s).normalize_or(body_left);
+                (Vec3::new(wcfg.hub_xy_vf[0], wcfg.hub_xy_vf[1], hub_z), wl)
             };
             let hub_world = car_origin + rot * hub_vf;
+            let tyre_w = self.wheel_tyres[i]
+                .tread_width
+                .max(self.wheel_tyres[i].carcass_width)
+                .clamp(0.12, 0.44);
+            let (center_min_r, shoulder_min_r) = compute_wheel_rim_floor_radii(
+                self.wheel_tyres[i].sidewall_height,
+                self.wheel_tyres[i].rim_radius,
+                self.state.wheels[i].spin_angle,
+                self.state.damage.rim_quadrant_damage[i],
+            );
 
-            let cast_above = 0.45f32;
-            let ray_start = hub_world + body_up * cast_above;
-            let ray_len = cast_above + eff_r + 0.20;
-            let ray_end = ray_start - body_up * ray_len;
-
-            if let Some(hit) = stage.raycast_segment(ray_start, ray_end) {
-                dist_from_hubs[i] = hit.t * ray_len - cast_above;
+            if let Some((hit, d_loose, _d_contact_radius, bottomed)) = probe_wheel_three_ray_contact(
+                stage,
+                hub_world,
+                spin_axis_world,
+                body_up,
+                tyre_w,
+                eff_r,
+                center_min_r,
+                shoulder_min_r,
+            ) {
+                dist_from_hubs[i] = d_loose;
+                rim_bottomed[i] = bottomed;
                 hits[i] = Some(hit);
             }
         }
@@ -2049,21 +2092,11 @@ impl VehicleSim {
             };
             let hub_world = car_origin + rot * hub_vf;
             let contact_opt = hits[i].as_ref().and_then(|hit| {
-                // Exact `rbr_sse:0x0053d263..0x0053d359` & `NGP.dll!0x1005e990..0x1005eab2` (`RP2-3`):
-                // evaluate each blended material's sine term at its own wavelength `p[11]` (skipping
-                // `p[11] == 0.0`) and sum `(1 - w) * sines(m0) * amp0 + w * sines(m1) * amp1`.
-                let mut sine_term = 0.0f32;
-                for (period, amp) in hit.bump_layers {
-                    if amp > 1e-6 && period > 1e-4 {
-                        let r = std::f32::consts::TAU / period;
-                        let s1 = f64::from(r * hit.position.y).sin() as f32;
-                        let s2 = f64::from(r * hit.position.x).sin() as f32;
-                        sine_term += (s1 + s2) * amp;
-                    }
-                }
-                let surface_offset =
-                    hit.material.solid_ground_offset + hit.material.soil_thickness + sine_term;
-                let tyre_defl = eff_r - dist_from_hubs[i] + surface_offset;
+                // `probe_wheel_three_ray_contact` already evaluated `NGP!0x1005e920` soil/sine
+                // offset and 4-quadrant rim-floor clamping (`RBR!0x0053d460`) per ray.
+                // Stage A fidelity: keep `RBR!0x005394d0` (`800_000` N/m rigid rim impulse)
+                // faithfully inactive (verified unreachable dead code in retail RBR+NGP).
+                let tyre_defl = eff_r - dist_from_hubs[i];
                 if tyre_defl > 0.0 {
                     let align_cos = strut_axis_world.dot(hit.normal).clamp(0.1, 1.0);
                     let r_arm = hit.position - self.state.cog_pos_phys;
@@ -2074,6 +2107,19 @@ impl VehicleSim {
                     let c_tyre = 0.25 * (2.0 * (k_tyre * wcfg.unsprung_mass.max(10.0)).sqrt());
                     let f_tyre_normal =
                         (tyre_defl * k_tyre + v_tyre_comp * c_tyre).clamp(0.0, safe_mass * 45.0);
+                    if rim_bottomed[i] && f_tyre_normal > axle_dmg_low_n {
+                        let q = ((self.state.wheels[i]
+                            .spin_angle
+                            .rem_euclid(std::f32::consts::TAU)
+                            * (4.0 / std::f32::consts::TAU)) as usize)
+                            & 3;
+                        let dmg_step = ((f_tyre_normal - axle_dmg_low_n) * axle_dmg_inv_span)
+                            .clamp(0.0, 1.0)
+                            * 0.15
+                            * dt;
+                        self.state.damage.rim_quadrant_damage[i][q] =
+                            (self.state.damage.rim_quadrant_damage[i][q] + dmg_step).clamp(0.0, 1.0);
+                    }
                     Some((hit, align_cos, r_arm, vel_body_patch, f_tyre_normal))
                 } else {
                     None
@@ -2573,6 +2619,16 @@ impl VehicleSim {
             Vec3::ZERO
         };
 
+        // Exact `RBR!0x0052cc30` (`CRigidBody::IntegrateVelocity`, `NGP!DAT_10161a4c = 4e-7`):
+        // sleep a resting rigid body only when BOTH `|v|^2 < 4e-7` and `|w|^2 < 4e-7` so stationary
+        // cars never creep on slopes while moving vehicles keep exact small aero/suspension torques.
+        if self.state.linear_vel_phys.length_squared() < 4.0e-7
+            && self.state.angular_vel_phys.length_squared() < 4.0e-7
+        {
+            self.state.linear_vel_phys = Vec3::ZERO;
+            self.state.angular_vel_phys = Vec3::ZERO;
+        }
+
         // Integrate position & quaternion orientation.
         self.state.cog_pos_phys += self.state.linear_vel_phys * dt;
         let w = self.state.angular_vel_phys;
@@ -2625,6 +2681,8 @@ impl VehicleSim {
         self.state.hydrolocked = self.state.damage.hydrolocked;
         self.state.starter_active = self.powertrain.starter_active;
         self.state.last_shift_crunched = self.powertrain.last_shift_crunched;
+        self.state.last_crunch_amplitude = self.powertrain.last_crunch_amplitude;
+        self.state.als_backfire_active = self.powertrain.als_backfire_active;
         self.state.gear_grinding = self.powertrain.gear_grinding;
         self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
         self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
@@ -2836,6 +2894,154 @@ impl VehicleSim {
                 self.auto_shift_hold_s = self.config.drive.downshift_delay_s;
             }
         }
+    }
+}
+
+/// Computes `(center_min_radius, shoulder_min_radius)` from NGP 7.5 wheel geometry
+/// (`NGP!0x1003f640`: `DAT_10185444 = 0.15 + delta`, `DAT_10185448 = 0.20 + delta`) and 4-quadrant
+/// rim bend/collapse damage sampled at `spin_angle` (`RBR!0x005396e0`, `0x00539660`).
+///
+/// Provenance: rbr_sse_non4gb:0x005396e0, ngp_dll:0x1003f640
+#[must_use]
+pub fn compute_wheel_rim_floor_radii(
+    sidewall_h: f32,
+    rim_r: f32,
+    spin_angle: f32,
+    quad_dmg: [f32; 4],
+) -> (f32, f32) {
+    let r_wheel = if sidewall_h.is_finite() && rim_r.is_finite() {
+        (sidewall_h + rim_r).clamp(0.18, 0.60)
+    } else {
+        0.315
+    };
+    let delta = r_wheel - 0.315;
+    let rim_collapsed = (0.15 + delta).max(0.05);
+    let rim_intact = (0.20 + delta).max(rim_collapsed);
+    let angle = if spin_angle.is_finite() {
+        spin_angle.rem_euclid(std::f32::consts::TAU)
+    } else {
+        0.0
+    };
+    let q_f = angle * (4.0 / std::f32::consts::TAU);
+    let q0 = (q_f as usize) & 3;
+    let q1 = (q0 + 1) & 3;
+    let frac = (q_f - q_f.floor()).clamp(0.0, 1.0);
+    let d0 = quad_dmg[q0].clamp(0.0, 1.0);
+    let d1 = quad_dmg[q1].clamp(0.0, 1.0);
+    let dmg0 = d0 + (d1 - d0) * frac;
+    let center_min = rim_intact + (rim_collapsed - rim_intact) * dmg0;
+    let shoulder_min = ((1.0 - d1) * rim_intact).max(0.05);
+    (center_min, shoulder_min)
+}
+
+/// Evaluates one wheel ground ray per `RBR!0x0053d460` + `NGP!0x1005e920` (soil thickness,
+/// solid-ground offset, multi-layer road microbump sine wave, outer-radius rejection, and
+/// hard rim-floor clamping).
+///
+/// Returns `(hit, d_loose, d_contact_radius, rim_bottomed)` where `d_loose` is the unclamped
+/// hub-to-ground distance for vertical suspension/bumpstop loading and `d_contact_radius` is
+/// clamped `>= min_r` per `RBR!0x0053d4a1..0x0053d50c` (`[contact+0x64]`).
+fn probe_single_wheel_ray(
+    stage: &StageCollision,
+    origin_world: Vec3,
+    body_up: Vec3,
+    eff_r: f32,
+    min_r: f32,
+) -> Option<(crate::collision::SurfaceHit, f32, f32, bool)> {
+    let cast_above = 0.45f32;
+    let ray_start = origin_world + body_up * cast_above;
+    let ray_len = cast_above + eff_r + 0.20;
+    let ray_end = ray_start - body_up * ray_len;
+    let hit = stage.raycast_segment(ray_start, ray_end)?;
+    let d_raw = hit.t * ray_len - cast_above;
+
+    let mut sine_term = 0.0f32;
+    for (period, amp) in hit.bump_layers {
+        if amp > 1e-6 && period > 1e-4 {
+            let r = std::f32::consts::TAU / period;
+            let s1 = f64::from(r * hit.position.y).sin() as f32;
+            let s2 = f64::from(r * hit.position.x).sin() as f32;
+            sine_term += (s1 + s2) * amp;
+        }
+    }
+    let surface_offset =
+        hit.material.solid_ground_offset + hit.material.soil_thickness + sine_term;
+    let d_loose = d_raw - surface_offset;
+    if d_loose > eff_r {
+        return None;
+    }
+    let rim_bottomed = d_loose < min_r;
+    let d_contact_radius = d_loose.max(min_r);
+    Some((hit, d_loose, d_contact_radius, rim_bottomed))
+}
+
+/// Casts 3 parallel wheel rays (`hub - spin_axis * (tyre_width * 0.5)`, `hub`,
+/// `hub + spin_axis * (tyre_width * 0.5)`) and blends contact distance & lateral kerb/rut normal
+/// per `RBR!0x00539180`, `0x0053d460`, `0x0053d520`, and `0x00539290`.
+///
+/// Returns `(hit, d_loose, d_contact_radius, rim_bottomed)`.
+///
+/// Provenance: rbr_sse_non4gb:0x00539180, rbr_sse_non4gb:0x0053d460, rbr_sse_non4gb:0x0053d520, rbr_sse_non4gb:0x00539290
+#[allow(clippy::too_many_arguments)]
+pub fn probe_wheel_three_ray_contact(
+    stage: &StageCollision,
+    hub_world: Vec3,
+    spin_axis_world: Vec3,
+    body_up: Vec3,
+    tyre_width: f32,
+    eff_r: f32,
+    center_min_r: f32,
+    shoulder_min_r: f32,
+) -> Option<(crate::collision::SurfaceHit, f32, f32, bool)> {
+    let half_w = (tyre_width * 0.5).clamp(0.06, 0.22);
+    let hit_in = probe_single_wheel_ray(
+        stage,
+        hub_world - spin_axis_world * half_w,
+        body_up,
+        eff_r,
+        shoulder_min_r,
+    );
+    let hit_c = probe_single_wheel_ray(stage, hub_world, body_up, eff_r, center_min_r);
+    let hit_out = probe_single_wheel_ray(
+        stage,
+        hub_world + spin_axis_world * half_w,
+        body_up,
+        eff_r,
+        shoulder_min_r,
+    );
+
+    match (hit_in, hit_c, hit_out) {
+        (Some((h_in, d_in, rc_in, rb_in)), c_opt, Some((h_out, d_out, rc_out, rb_out))) => {
+            let avg_shoulders = 0.5 * (d_in + d_out);
+            let avg_rc = 0.5 * (rc_in + rc_out);
+            if let Some((h_c, d_c, rc_c, rb_c)) = c_opt
+                && d_c < avg_shoulders - 1e-5
+            {
+                return Some((h_c, d_c, rc_c, rb_c));
+            }
+            // `RBR!0x00539290`: blend shoulder normals & tilt toward the steeper lateral road step.
+            // Measure actual terrain height difference `(h_out.position - h_in.position) · body_up`
+            // so static wheel camber on a flat plane never tilts the road normal spuriously!
+            let mid_pos = 0.5 * (h_in.position + h_out.position);
+            let avg_n = (h_in.normal + h_out.normal).normalize_or(body_up);
+            let dz_road = (h_out.position - h_in.position).dot(body_up);
+            let mut blended = if d_out < d_in { h_out } else { h_in };
+            blended.position = mid_pos;
+            let spin_horiz = (spin_axis_world - body_up * spin_axis_world.dot(body_up))
+                .normalize_or(spin_axis_world);
+            let lat_slope = (-dz_road / (2.0 * half_w)).clamp(-0.65, 0.65);
+            let n_tilt = (avg_n + spin_horiz * lat_slope).normalize_or(avg_n);
+            blended.normal = if n_tilt.dot(body_up) > 0.2 {
+                n_tilt
+            } else {
+                avg_n
+            };
+            Some((blended, avg_shoulders, avg_rc, rb_in || rb_out))
+        }
+        (_, Some(c), _) => Some(c),
+        (Some(in_h), None, None) => Some(in_h),
+        (None, None, Some(out_h)) => Some(out_h),
+        (None, None, None) => None,
     }
 }
 
@@ -3383,5 +3589,177 @@ mod snapshot_tests {
             (sim.state.wheels[3].brake_wear - incoming.brake_wear[3] * lim).abs() < 1e-2 * lim,
             "full stage restart must restore raw retail brake_wear units"
         );
+    }
+
+    #[test]
+    fn ngp_frontier_three_ray_rim_floor_and_velocity_sleep_deadband() {
+        use rbr_formats::col::{Aabb, BvhNode, BvhNodeKind, ColChunk, ColFile, ColTriangle};
+        use rbr_formats::mat::{MaterialMapTile, MaterialSet};
+
+        // P-1a: 4-quadrant rim-floor clamp (`NGP!0x1003f640` + `RBR!0x005396e0`).
+        let (c_intact, s_intact) = compute_wheel_rim_floor_radii(0.115, 0.200, 0.0, [0.0; 4]);
+        assert!((c_intact - 0.20).abs() < 1e-5, "delta=0 intact rim floor must be 0.20 m, got {c_intact}");
+        assert!((s_intact - 0.20).abs() < 1e-5);
+        let (c_coll, s_coll) = compute_wheel_rim_floor_radii(0.115, 0.200, 0.0, [1.0; 4]);
+        assert!((c_coll - 0.15).abs() < 1e-5, "delta=0 collapsed rim floor must be 0.15 m, got {c_coll}");
+        assert!(s_coll <= 0.051);
+        // Larger wheel (`r_wheel = 0.345 -> delta = +0.030`): intact=0.23, collapsed=0.18.
+        let (c_big, _) = compute_wheel_rim_floor_radii(0.125, 0.220, 0.0, [0.0; 4]);
+        assert!((c_big - 0.23).abs() < 1e-5, "delta=+0.03 intact rim floor must be 0.23 m, got {c_big}");
+
+        // P-1b: 3-ray shoulder contact (`0x00539180`, `0x0053d520`, `0x00539290`) catches a kerb
+        // offset to `+X` (outboard shoulder) where center ray hits flat z=0 and tilts lateral normal!
+        let chunk = ColChunk {
+            file_offset: 0,
+            version: 4,
+            kind: 1,
+            tree_path: 0,
+            // Flat ground `x <= 0.05` at `z = 0.0`, raised kerb `x > 0.05` at `z = 0.08`.
+            vertices: vec![
+                [-10.0, -10.0, 0.0],
+                [0.05, -10.0, 0.0],
+                [0.05, 10.0, 0.0],
+                [-10.0, 10.0, 0.0],
+                [0.05, -10.0, 0.08],
+                [10.0, -10.0, 0.08],
+                [10.0, 10.0, 0.08],
+                [0.05, 10.0, 0.08],
+            ],
+            bvh_nodes: vec![BvhNode {
+                aabb: Aabb {
+                    min: [-10.0, -10.0, -1.0],
+                    max: [10.0, 10.0, 1.0],
+                },
+                flags_raw: 2,
+                kind: BvhNodeKind::Leaf {
+                    first_tri: 0,
+                    tri_count: 4,
+                },
+            }],
+            triangles: vec![
+                ColTriangle {
+                    indices: [0, 1, 2],
+                    flags_raw: 0,
+                    material_maps: [0, 0],
+                    packed_uvs: [0; 6],
+                },
+                ColTriangle {
+                    indices: [0, 2, 3],
+                    flags_raw: 0,
+                    material_maps: [0, 0],
+                    packed_uvs: [0; 6],
+                },
+                ColTriangle {
+                    indices: [4, 5, 6],
+                    flags_raw: 0,
+                    material_maps: [0, 0],
+                    packed_uvs: [0; 6],
+                },
+                ColTriangle {
+                    indices: [4, 6, 7],
+                    flags_raw: 0,
+                    material_maps: [0, 0],
+                    packed_uvs: [0; 6],
+                },
+            ],
+            has_brake_wall: false,
+            brake_wall: None,
+            water_volumes: Vec::new(),
+            wet_water_volumes: Vec::new(),
+        };
+        let col = ColFile {
+            root: chunk,
+            subchunks: Vec::new(),
+        };
+        let mat_set = MaterialSet {
+            name: "standard dry new".to_string(),
+            maps: vec![MaterialMapTile {
+                width: 16,
+                height: 16,
+                cells: [0; 256],
+            }],
+        };
+        let kerb_stage = StageCollision::from_parts(col, Some(mat_set), SurfaceDatabase::default());
+        // Hub at x=0, z=0.28, spin_axis=+X, tyre_width=0.24 -> inboard=-0.12 (z=0, d=0.28),
+        // center=0.0 (z=0, d=0.28), outboard=+0.12 (z=0.08, d=0.20).
+        // avg_shoulders = 0.24 < d_center (0.28) -> picks shoulder blend with tilted lateral normal!
+        let (hit, d_loose, d_rc, _bottomed) = probe_wheel_three_ray_contact(
+            &kerb_stage,
+            Vec3::new(0.0, 0.0, 0.28),
+            Vec3::X,
+            Vec3::Z,
+            0.24,
+            0.315,
+            0.20,
+            0.20,
+        )
+        .expect("3-ray contact must hit kerb");
+        assert!(
+            (d_loose - 0.24).abs() < 0.01 && d_rc >= d_loose - 1e-5,
+            "3-ray contact must blend inboard(0.28)+outboard(0.20) (~0.24 m minus soil offset), got d_loose={d_loose}, d_rc={d_rc}"
+        );
+        assert!(
+            hit.normal.x < -0.15,
+            "raised +X kerb must tilt blended contact normal toward -X, got {:?}",
+            hit.normal
+        );
+        // Hard rim-floor clamp: hub compressed to z=0.10 (d_loose=0.10 < center_min=0.20) clamps
+        // contact radius `[contact+0x64]` to 0.20 while preserving unclamped `d_loose = 0.10`!
+        let (_, d_unc, d_floor, bottomed) = probe_wheel_three_ray_contact(
+            &kerb_stage,
+            Vec3::new(-2.0, 0.0, 0.10),
+            Vec3::X,
+            Vec3::Z,
+            0.24,
+            0.315,
+            0.20,
+            0.20,
+        )
+        .expect("compressed rim floor hit");
+        assert!(bottomed && (d_floor - 0.20).abs() < 1e-4 && (d_unc - 0.10).abs() < 0.01 && d_unc < d_floor);
+
+        // P-5: Rigid-body velocity sleep deadband (`0x0052cc30`, `NGP!DAT_10161a4c = 4e-7`).
+        let stage = flat_test_stage(0);
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "SleepTest".into(),
+            StageSurface::Tarmac,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.6),
+            Vec3::NEG_Y,
+        );
+        for _ in 0..300 {
+            sim.update(
+                &stage,
+                CarInputs {
+                    brake: 1.0,
+                    handbrake: 1.0,
+                    ..CarInputs::default()
+                },
+                FIXED_DT,
+            );
+        }
+        sim.state.linear_vel_phys = Vec3::new(1e-4, 0.0, 0.0); // |v|^2 = 1e-8 < 4e-7
+        sim.state.angular_vel_phys = Vec3::new(0.0, 0.0, 1e-4);
+        sim.update(
+            &stage,
+            CarInputs {
+                brake: 1.0,
+                handbrake: 1.0,
+                ..CarInputs::default()
+            },
+            FIXED_DT,
+        );
+        assert_eq!(sim.state.linear_vel_phys, Vec3::ZERO, "sub-deadband linear velocity must sleep to zero");
+        assert_eq!(sim.state.angular_vel_phys, Vec3::ZERO, "sub-deadband angular velocity must sleep to zero");
     }
 }

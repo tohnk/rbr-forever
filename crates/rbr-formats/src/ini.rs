@@ -2466,6 +2466,30 @@ pub fn load_ngp_shift_delta_rpm(game_root: &Path) -> f32 {
     parse_ngp_shift_delta_rpm(&doc)
 }
 
+/// Parses `[NGP] headGasketDurability` from `RichardBurnsRally.ini` (`NGP.dll!0x100e7210`,
+/// `0x100e73a0`; `ReadMe.NGP.txt:126,718`). Default `1.0`, clamped `>= 1.0`.
+#[must_use]
+pub fn parse_ngp_head_gasket_durability(doc: &IniDoc) -> f32 {
+    let Some(raw) = doc.get_unquoted("NGP", "headGasketDurability") else {
+        return 1.0;
+    };
+    match raw.trim().parse::<f32>() {
+        Ok(v) if v.is_finite() && v >= 1.0 => v.min(1000.0),
+        _ => 1.0,
+    }
+}
+
+/// Loads `[NGP] headGasketDurability` from `<game_root>/RichardBurnsRally.ini` (`>= 1.0`).
+#[must_use]
+pub fn load_ngp_head_gasket_durability(game_root: &Path) -> f32 {
+    let path = game_root.join("RichardBurnsRally.ini");
+    let Ok(bytes) = fs::read(&path) else {
+        return 1.0;
+    };
+    let doc = IniDoc::parse_bytes(&bytes);
+    parse_ngp_head_gasket_durability(&doc)
+}
+
 /// Road wetness tier decoded by NGP 7.5 `TrackWeatherParser` (`NGP.dll!0x10089ee0`, `0x100666f0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoadWetness {
@@ -4077,5 +4101,15 @@ EnableEQOnCars=true
         assert!(eff_int.show_exterior);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ngp_head_gasket_durability_parsing() {
+        let def_doc = IniDoc::parse_bytes(b"[NGP]\n");
+        assert!((parse_ngp_head_gasket_durability(&def_doc) - 1.0).abs() < 1e-6);
+        let d10 = IniDoc::parse_bytes(b"[NGP]\nheadGasketDurability = 10\n");
+        assert!((parse_ngp_head_gasket_durability(&d10) - 10.0).abs() < 1e-6);
+        let d_bad = IniDoc::parse_bytes(b"[NGP]\nheadGasketDurability = 0\n");
+        assert!((parse_ngp_head_gasket_durability(&d_bad) - 1.0).abs() < 1e-6);
     }
 }
