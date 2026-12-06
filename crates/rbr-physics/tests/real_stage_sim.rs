@@ -3977,3 +3977,137 @@ fn stage_a_vs_stage_b_s2_1_wheel_gyroscopic_precession_on_real_xsara_and_lancer(
         );
     }
 }
+
+#[test]
+fn retail_garage_ngp_features_als_prog_bumpstop_steering_lock_geometry_and_gears() {
+    let Some(root) = game_root() else {
+        return;
+    };
+    let vfs = RbrVfs::open_game_root(&root).unwrap();
+    let packs = rbr_physics::list_physics_packs(&root);
+    let load_pack = |name: &str, surface: StageSurface| -> Option<CarPhysicsConfig> {
+        let p = packs.iter().find(|p| p.name == name)?;
+        CarPhysicsConfig::load(&vfs, &p.name, &p.source, surface).ok()
+    };
+
+    // 1. `Citroen Xsara WRC 2006`: turbo (`als_enabled == true`), NO `0x20000` progressive bumpstops.
+    if let Some(mut xsara) = load_pack("Citroen Xsara WRC 2006", StageSurface::Tarmac) {
+        assert!(
+            xsara.engine.is_turbo && xsara.engine.als_enabled,
+            "Xsara WRC (Engine.Features_NGP=0) must have ALS enabled via turbo EngineType_NGP & 1"
+        );
+        assert!(!xsara.setup_ranges.has_progressive_bumpstops());
+        assert!(!xsara.wheels[0].progressive_bumpstop);
+
+        // Toggling Engine.Features_NGP bit 0 on a non-0x20000 car must NOT enable progressive bumpstops.
+        let mut s = xsara.extract_setup();
+        s.engine_features_ngp = 1;
+        s.present.engine_features_ngp = true;
+        xsara.apply_setup(&s);
+        assert!(!xsara.wheels[0].progressive_bumpstop);
+        assert!(xsara.engine.als_enabled);
+
+        // Static geometry equilibrium solver responds physically to camber, toe, and ride height edits.
+        let g0 = xsara.solve_static_geometry();
+        assert!(g0.front_ride_height_mm > 50.0 && g0.front_ride_height_mm < 400.0);
+        assert!(g0.rear_ride_height_mm > 50.0 && g0.rear_ride_height_mm < 400.0);
+        assert!(g0.caster_deg[0] > 0.0 && g0.caster_deg[0] < 25.0);
+
+        let mut s_raised = xsara.extract_setup();
+        s_raised.corners[0].strut_platform_height = xsara.setup_ranges.corners[0].strut_platform_height.max;
+        s_raised.corners[1].strut_platform_height = xsara.setup_ranges.corners[1].strut_platform_height.max;
+        // Strut leans inward (KPI > 0); moving `WheelAxisInclination` toward `0.0` (`max`)
+        // increases negative camber (`-0.87 deg` -> more negative).
+        s_raised.corners[0].wheel_axis_inclination = xsara.setup_ranges.corners[0].wheel_axis_inclination.max;
+        s_raised.corners[1].wheel_axis_inclination = xsara.setup_ranges.corners[1].wheel_axis_inclination.max;
+        xsara.apply_setup(&s_raised);
+        let g1 = xsara.solve_static_geometry();
+        assert!(
+            g1.front_ride_height_mm > g0.front_ride_height_mm + 1.0,
+            "raising StrutPlatformHeight must increase front ride height: {:.1} -> {:.1}",
+            g0.front_ride_height_mm,
+            g1.front_ride_height_mm
+        );
+        assert!(
+            g1.camber_deg[0] < g0.camber_deg[0] - 1.0,
+            "increasing WheelAxisInclination toward 0 must add negative camber: {:.2} -> {:.2}",
+            g0.camber_deg[0],
+            g1.camber_deg[0]
+        );
+
+        // Gear torque curves (`CGearsPage`): Short < Medium < Long top speed.
+        let (dg_lo, dg_hi) = xsara.setup_ranges.drop_gear_options;
+        if dg_hi > dg_lo && dg_hi < u32::MAX {
+            let short = xsara.compute_gear_torque_curves(dg_lo);
+            let long = xsara.compute_gear_torque_curves(dg_hi);
+            assert_eq!(short.len(), xsara.drive.forward_gear_count());
+            assert!(
+                long.last().unwrap().top_speed_kmh > short.last().unwrap().top_speed_kmh + 5.0,
+                "Long drop gear ({:.1} km/h) must exceed Short ({:.1} km/h)",
+                long.last().unwrap().top_speed_kmh,
+                short.last().unwrap().top_speed_kmh
+            );
+        }
+    }
+
+    // 2. `Citroen C3 WRC 2017`: has BOTH `0x10000` (4-way DampersEnhanced) AND `0x20000` (ProgressiveBumpStops).
+    if let Some(mut c3) = load_pack("Citroen C3 WRC 2017", StageSurface::Tarmac) {
+        assert!(c3.setup_ranges.has_dampers_enhanced());
+        assert!(c3.setup_ranges.has_bumpstop_settings());
+        assert!(c3.setup_ranges.has_progressive_bumpstops());
+        assert!(c3.wheels[0].progressive_bumpstop, "C3 WRC default Engine.Features_NGP=1 activates progressive bumpstops");
+        assert!(c3.engine.als_enabled);
+
+        let mut s = c3.extract_setup();
+        s.engine_features_ngp = 0;
+        s.present.engine_features_ngp = true;
+        c3.apply_setup(&s);
+        assert!(!c3.wheels[0].progressive_bumpstop, "clearing Engine.Features_NGP & 1 disables progressive bumpstops live");
+        assert!(c3.engine.als_enabled, "clearing ProgressiveBumpStops must NOT disable turbo ALS");
+    }
+
+    // 3. `Ford Escort Mk V RS Cosworth GrpA`: valid `0.199` MaxSteeringLock must survive `apply_setup`.
+    if let Some(mut escort) = load_pack("Ford Escort Mk V RS Cosworth GrpA", StageSurface::Tarmac) {
+        assert!(escort.setup_ranges.max_steering_lock.min < 0.25);
+        let mut s = escort.extract_setup();
+        s.max_steering_lock = escort.setup_ranges.max_steering_lock.min;
+        s.present.max_steering_lock = true;
+        escort.apply_setup(&s);
+        assert!(
+            (escort.max_steering_lock - escort.setup_ranges.max_steering_lock.min).abs() < 1e-4,
+            "apply_setup must not clip valid 0.199 MaxSteeringLock to 0.25 (got {})",
+            escort.max_steering_lock
+        );
+    }
+
+    // 4. All 110 shipped cars × 3 surfaces: `CarSetupRanges::from_lsp` parses cleanly with 0 false clamps.
+    let mut swept = 0usize;
+    let mut dampers_enh = 0usize;
+    let mut prog_bs = 0usize;
+    for pack in &packs {
+        for surf in [StageSurface::Tarmac, StageSurface::Gravel, StageSurface::Snow] {
+            let Ok(cfg) = CarPhysicsConfig::load(&vfs, &pack.name, &pack.source, surf) else {
+                continue;
+            };
+            swept += 1;
+            if cfg.setup_ranges.has_dampers_enhanced() {
+                dampers_enh += 1;
+            }
+            if cfg.setup_ranges.has_progressive_bumpstops() {
+                prog_bs += 1;
+            }
+            let doc = cfg.extract_setup();
+            let mut copy = cfg.clone();
+            copy.apply_setup(&doc);
+            assert!(
+                (copy.max_steering_lock - cfg.max_steering_lock).abs() < 1e-4,
+                "apply_setup altered default MaxSteeringLock on {} {:?}",
+                pack.name,
+                surf
+            );
+        }
+    }
+    assert!(swept >= 300, "expected >=300 shipped car/surface pairs, swept {swept}");
+    assert_eq!(dampers_enh, 48, "expected 48/330 DampersEnhanced (16 cars × 3 surfaces)");
+    assert_eq!(prog_bs, 30, "expected 30/330 ProgressiveBumpStops (10 cars × 3 surfaces)");
+}
