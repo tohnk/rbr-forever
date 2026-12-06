@@ -1572,6 +1572,7 @@ pub struct TrackWeatherPreset {
     pub fog_end: f32,
     pub superbowl_fog_start: f32,
     pub superbowl_fog_end: f32,
+    pub superbowl_scale: f32,
     pub specular_alpha: f32,
     pub specular_glossiness: f32,
     pub terrain_reflectance: f32,
@@ -1725,6 +1726,7 @@ impl TrackWeatherPreset {
             fog_end,
             superbowl_fog_start: fog_start,
             superbowl_fog_end: fog_end,
+            superbowl_scale: 0.2,
             specular_alpha: spec_alpha,
             specular_glossiness: if wetness > 0.4 { 4.5 } else { 3.2 },
             terrain_reflectance: terr_refl,
@@ -1813,6 +1815,9 @@ pub fn parse_track_settings_ini(doc: &IniDoc) -> Vec<TrackWeatherPreset> {
             superbowl_fog_end: sec
                 .get_f32("SuperbowlFogEnd")
                 .unwrap_or(base.superbowl_fog_end),
+            superbowl_scale: sec
+                .get_f32("Superbowl_Scale")
+                .unwrap_or(base.superbowl_scale),
             specular_alpha: sec.get_f32("Specular_Alpha").unwrap_or(base.specular_alpha),
             specular_glossiness: sec
                 .get_f32("Specular_Glossiness")
@@ -2835,6 +2840,164 @@ impl ImpactSoundIni {
     }
 }
 
+/// One screen-space sun lens-flare element from `Misc/PCFlares.ini` (`HedgeHog3D.dll!0x100729c0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PcFlareEntry {
+    /// Reference quad diameter in pixels at `1024 px` width.
+    pub size: f32,
+    /// Placement along the screen axis from sun (`0.0`) through center (`0.5`) to opposite (`1.0`).
+    pub position: f32,
+    /// Filename under `Textures/flare/` (e.g. `"sunflare02.dds"`, `"flare02.dds"`).
+    pub texture: String,
+    /// When `true`, renders UVs `[0..2]` with `MirrorRepeat` so a quarter-disc sprite mirrors symmetrically.
+    pub mirror_texture: bool,
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+    pub alpha: u8,
+}
+
+/// Parsed `Misc/PCFlares.ini` sun lens-flare chain & dazzle settings (`HedgeHog3D.dll!0x100729c0..0x100740e0`).
+///
+/// Provenance: hedgehog3d_dll:0x100729c0, hedgehog3d_dll:0x10073720
+#[derive(Debug, Clone, PartialEq)]
+pub struct PcFlaresConfig {
+    pub max_angle_deg: f32,
+    pub max_dazzle: f32,
+    pub max_flare_alpha: f32,
+    pub fade_speed: f32,
+    pub flares: Vec<PcFlareEntry>,
+}
+
+impl Default for PcFlaresConfig {
+    fn default() -> Self {
+        let mk = |size, position, texture: &str, mirror_texture, red, green, blue, alpha| {
+            PcFlareEntry {
+                size,
+                position,
+                texture: texture.to_string(),
+                mirror_texture,
+                red,
+                green,
+                blue,
+                alpha,
+            }
+        };
+        Self {
+            max_angle_deg: 30.0,
+            max_dazzle: 0.3,
+            max_flare_alpha: 0.7,
+            fade_speed: 2.0,
+            flares: vec![
+                mk(512.0, 0.0, "sunflare02.dds", false, 255, 255, 255, 255),
+                mk(30.0, 0.4, "flare02.dds", true, 221, 138, 117, 255),
+                mk(96.0, 0.48, "flare03.dds", true, 250, 130, 112, 255),
+                mk(64.0, 0.68, "flare02.dds", true, 251, 210, 115, 255),
+                mk(150.0, 0.75, "flare02.dds", true, 233, 235, 131, 200),
+                mk(40.0, 0.82, "flare04.dds", true, 149, 255, 175, 255),
+                mk(350.0, 0.9, "flare03.dds", true, 98, 226, 249, 210),
+                mk(70.0, 1.1, "flare04.dds", true, 114, 173, 255, 255),
+                mk(40.0, -0.2, "flare03.dds", true, 250, 130, 112, 255),
+            ],
+        }
+    }
+}
+
+impl PcFlaresConfig {
+    /// Parses `Misc/PCFlares.ini`, falling back cleanly to retail defaults on missing or invalid values.
+    #[must_use]
+    pub fn from_ini(doc: &IniDoc) -> Self {
+        let def = Self::default();
+        let settings = doc.section("Settings");
+        let clamp_f = |v: Option<f32>, lo: f32, hi: f32, fallback: f32| {
+            v.filter(|x| x.is_finite())
+                .map_or(fallback, |x| x.clamp(lo, hi))
+        };
+        let max_flares = settings
+            .and_then(|s| s.get_f32("Max Flares"))
+            .filter(|x| x.is_finite())
+            .map_or(def.flares.len(), |n| n.round().clamp(0.0, 64.0) as usize);
+        let max_angle_deg = clamp_f(
+            settings.and_then(|s| s.get_f32("Max Angle")),
+            0.0,
+            180.0,
+            def.max_angle_deg,
+        );
+        let max_dazzle = clamp_f(
+            settings.and_then(|s| s.get_f32("Max Dazzle")),
+            0.0,
+            1.0,
+            def.max_dazzle,
+        );
+        let max_flare_alpha = clamp_f(
+            settings.and_then(|s| s.get_f32("Max Flare Alpha")),
+            0.0,
+            2.0,
+            def.max_flare_alpha,
+        );
+        let fade_speed = clamp_f(
+            settings.and_then(|s| s.get_f32("Fade Speed")),
+            0.05,
+            100.0,
+            def.fade_speed,
+        );
+        let clamp_u8 = |v: Option<f32>, fallback: u8| {
+            v.filter(|x| x.is_finite())
+                .map_or(fallback, |x| x.round().clamp(0.0, 255.0) as u8)
+        };
+        let mut flares = Vec::with_capacity(max_flares);
+        for idx in 0..max_flares {
+            let sec_name = format!("Flare{idx}");
+            let Some(sec) = doc.section(&sec_name) else {
+                continue;
+            };
+            let tex = sec
+                .get_unquoted("Texture")
+                .map(|s| s.trim().replace('\\', "/"))
+                .unwrap_or_default();
+            if tex.is_empty() {
+                continue;
+            }
+            flares.push(PcFlareEntry {
+                size: clamp_f(sec.get_f32("Size"), 0.0, 4096.0, 64.0),
+                position: clamp_f(sec.get_f32("Position"), -4.0, 4.0, 0.0),
+                texture: tex,
+                mirror_texture: sec.get_bool("Mirror Texture").unwrap_or(false),
+                red: clamp_u8(sec.get_f32("Red"), 255),
+                green: clamp_u8(sec.get_f32("Green"), 255),
+                blue: clamp_u8(sec.get_f32("Blue"), 255),
+                alpha: clamp_u8(sec.get_f32("Alpha"), 255),
+            });
+        }
+        if flares.is_empty() && max_flares > 0 {
+            flares = def.flares;
+        }
+        Self {
+            max_angle_deg,
+            max_dazzle,
+            max_flare_alpha,
+            fade_speed,
+            flares,
+        }
+    }
+
+    /// Loads `Misc/PCFlares.ini` from loose files under `game_root` or `misc.rbz`, falling back to
+    /// retail defaults when absent.
+    #[must_use]
+    pub fn load_from_game_root(game_root: &Path) -> Self {
+        for rel in ["Misc/PCFlares.ini", "misc/pcflares.ini"] {
+            if let Ok(bytes) = fs::read(game_root.join(rel)) {
+                return Self::from_ini(&IniDoc::parse_bytes(&bytes));
+            }
+        }
+        let rbz = game_root.join("misc.rbz");
+        if let Ok(bytes) = crate::vfs::read_rbz_entry(&rbz, "Misc/PCFlares.ini") {
+            return Self::from_ini(&IniDoc::parse_bytes(&bytes));
+        }
+        Self::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3337,5 +3500,34 @@ EnableEQOnCars=true
         assert_eq!(merged.get("New", "B"), Some("2"));
         // Base remains untouched.
         assert_eq!(base.get("i_body", "FaceBlock0_Shader"), Some("CarRim"));
+    }
+
+    #[test]
+    fn parses_superbowl_scale_and_shipped_pcflares_ini() {
+        let doc = IniDoc::parse_str(
+            "[41O_M_crisp_clear]\nSunDir = 0.5 -0.6 0.4\nSuperbowl_Scale = 12.5\n",
+        );
+        let presets = parse_track_settings_ini(&doc);
+        assert_eq!(presets.len(), 1);
+        assert!((presets[0].superbowl_scale - 12.5).abs() < 1e-6);
+
+        let def_flares = PcFlaresConfig::default();
+        assert_eq!(def_flares.flares.len(), 9);
+        assert!((def_flares.max_dazzle - 0.3).abs() < 1e-6);
+        assert!((def_flares.max_flare_alpha - 0.7).abs() < 1e-6);
+        assert!((def_flares.fade_speed - 2.0).abs() < 1e-6);
+        assert_eq!(def_flares.flares[0].texture, "sunflare02.dds");
+        assert!(!def_flares.flares[0].mirror_texture);
+        assert!(def_flares.flares[1].mirror_texture);
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("misc.rbz").is_file() {
+            let loaded = PcFlaresConfig::load_from_game_root(&root);
+            assert_eq!(loaded.flares.len(), 9);
+            assert_eq!(loaded.flares[0].size, 512.0);
+            assert_eq!(loaded.flares[8].position, -0.2);
+            assert_eq!(loaded.flares[6].alpha, 210);
+            assert_eq!(loaded.flares[5].texture, "flare04.dds");
+        }
     }
 }

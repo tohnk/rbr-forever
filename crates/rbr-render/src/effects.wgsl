@@ -25,9 +25,10 @@ struct FrameUniform {
 @group(0) @binding(0)
 var<uniform> frame: FrameUniform;
 
-// Authentic `Textures/particles.dat` sprite array (`128x128 x 6`, `RBR!0x00465760`):
+// Authentic `Textures/particles.dat` + `Textures/splashalpha.tga` sprite array (`128x128 x 8`, `RBR!0x00465760`):
 // 0=dust (`br1_smoke_a`), 1=smoke (`mb_tiresmoke_a`), 2=snow_plume (`ar_smoke_a`),
-// 3=water_splash (`g_rainsplash`), 4=snowflake (`g_snow01`), 5=skidmarks (`skidmarks.dds` 8-strip)
+// 3=water_splash (`g_rainsplash`), 4=snowflake (`g_snow01`), 5=skidmarks (`skidmarks.dds` 8-strip),
+// 6=splashcolor (`splashcolor.dds`), 7=splashalpha (`Textures/splashalpha.tga` L8->alpha)
 @group(1) @binding(0)
 var particle_tex: texture_2d_array<f32>;
 @group(1) @binding(1)
@@ -37,8 +38,8 @@ struct EffectVsIn {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
-    // x: mode (0=skidmark, 1=dust, 2=tyre_smoke, 3=snow_plume, 4=water_splash, 5=clod, 6=rain_streak, 7=snowflake)
-    // y: strip index (0..7) for skidmarks, or random seed (0..1) for particles
+    // x: mode (0=skidmark, 1=dust, 2=tyre_smoke, 3=snow_plume, 4=water_splash, 5=clod, 6=rain_streak, 7=snowflake, 8=water_splash_sheet)
+    // y: strip index (0..7) for skidmarks, random seed (0..1) for particles, or scroll time (s) for splash sheets
     @location(3) params: vec2<f32>,
 };
 
@@ -107,7 +108,7 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
             vec2<f32>(0.01),
             vec2<f32>(0.99),
         );
-    } else {
+    } else if (mode < 7.5) {
         // Falling snowflake sprite (`g_snow01.dds`) with full spin variation.
         layer = 4;
         let ang = in.params.y * 6.2831853;
@@ -119,10 +120,16 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
             vec2<f32>(0.01),
             vec2<f32>(0.99),
         );
+    } else {
+        // Retail 3D curved water-crossing splash curtain (`RBR!0x005f0de0`):
+        // Stage 0 = `splashcolor.dds` (layer 6) scrolling vertically; Stage 1 = `splashalpha.tga` (layer 7).
+        layer = 6;
+        sample_uv = vec2<f32>(fract(in.uv.x), fract(in.uv.y + in.params.y * 1.4));
     }
 
-    // Perform textureSample in uniform control flow before any conditional discard.
-    let texel = textureSample(particle_tex, particle_sampler, sample_uv, layer);
+    // `particle_tex` has 1 mip level (`mip_level_count = 1`), so `textureSampleLevel(..., 0.0)`
+    // is exact and valid inside control flow without redundant fetches on non-splash particles.
+    let texel = textureSampleLevel(particle_tex, particle_sampler, sample_uv, layer, 0.0);
 
     let night = clamp(frame.headlight_params.y, 0.0, 1.0);
     let day_scale = mix(1.0, 0.06, smoothstep(0.0, 1.0, night));
@@ -183,7 +190,7 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
         alpha *= core * tip;
         let rain_base = mix(pow(frame.fog_color.rgb, vec3<f32>(2.2)), vec3<f32>(0.92, 0.96, 1.0), 0.55);
         rgb = rain_base * max(day_scale, 0.14) + beam_rgb * 1.25;
-    } else {
+    } else if (mode < 7.5) {
         // Swirling 3D falling snowflake (`g_snow01.dds`, `RBR!0x005e2850`).
         let d_vec = in.uv * 2.0 - vec2<f32>(1.0);
         let r = length(d_vec);
@@ -191,6 +198,19 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
         alpha *= max(texel.a, radial * 0.75) * radial;
         let flake_base = mix(pow(frame.fog_color.rgb, vec3<f32>(2.2)), vec3<f32>(0.98, 0.99, 1.0), 0.72);
         rgb = flake_base * max(day_scale, 0.16) + beam_rgb * 1.15;
+    } else {
+        // Retail twin-curtain 3D water-crossing splash sheet (`RBR!0x005f0de0`, `0x005f05e0`):
+        // `SplashColor.dds` (layer 6) modulated by ambient/sun + headlights, masked by `SplashAlpha.tga` (layer 7).
+        let alpha_uv = vec2<f32>(
+            fract(in.uv.x + in.params.y * 0.9),
+            clamp(1.0 - in.uv.y, 0.01, 0.99),
+        );
+        let splash_a = textureSampleLevel(particle_tex, particle_sampler, alpha_uv, 7, 0.0).a;
+        alpha *= splash_a;
+        let light_tint = (pow(frame.ambient_color.rgb, vec3<f32>(2.2)) * 0.50
+            + pow(frame.diffuse_color.rgb, vec3<f32>(2.2)) * 0.62) * day_scale
+            + beam_rgb * 1.10;
+        rgb = rgb * texel.rgb * light_tint + beam_rgb * 0.25;
     }
 
     if (alpha < 0.01) {

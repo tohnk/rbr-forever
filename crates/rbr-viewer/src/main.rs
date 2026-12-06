@@ -3406,6 +3406,12 @@ fn sync_renderer_to_sim_localized(
     let camber = std::array::from_fn(|i| st.wheels[i].camber_angle);
     renderer.set_vehicle_wheel_camber(camber);
     renderer.set_vehicle_pose(body, steer, spin, jounce);
+    renderer.update_car_drop_shadow_ground(|x, z, fallback_y| {
+        let p = render_to_phys(Vec3::new(x, fallback_y, z));
+        rig.stage_collision
+            .ground_below(p.x, p.y, p.z + 1.5)
+            .map_or(fallback_y, |g| g.position.z)
+    });
     renderer.set_steering_wheel_angle(st.steer_wheel_angle_rad);
     renderer.set_wiper_angle(st.wiper_angle_rad);
     renderer.set_vehicle_lights(VehicleLightState {
@@ -3795,6 +3801,8 @@ fn sync_renderer_to_replay_pose_localized(
         pose.frame.wheel_spin,
         pose.frame.wheel_jounce,
     );
+    let replay_ground_y = pose.body_render_mat.w_axis.y;
+    renderer.update_car_drop_shadow_ground(|_x, _z, _fallback_y| replay_ground_y);
     let steer_wheel_rad = (pose.frame.wheel_steer[0] * 8.5).clamp(-4.71, 4.71);
     renderer.set_steering_wheel_angle(steer_wheel_rad);
     renderer.set_car_wear(0.0, [0.270_588, 0.223_529, 0.137_255], [0.0; 4]);

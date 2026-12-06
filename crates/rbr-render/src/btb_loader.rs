@@ -256,7 +256,7 @@ pub fn load_btb_stage_with_cache(
 
     let mut scene = SceneData::new();
     let sun_to_dir = Vec3::from(btb.sun_dir).normalize_or(Vec3::new(0.55, 0.72, 0.42));
-    scene.atmosphere = Atmosphere {
+    let mut btb_atmo = Atmosphere {
         sun_to_dir,
         ambient_color: [0.50, 0.52, 0.56],
         diffuse_color: [0.96, 0.93, 0.87],
@@ -267,8 +267,11 @@ pub fn load_btb_stage_with_cache(
         fog_end: 2400.0,
         sky_zenith: [0.22, 0.44, 0.76],
         sky_horizon: [0.74, 0.82, 0.90],
+        scatter_mode: 2,
         ..Atmosphere::default()
     };
+    btb_atmo.set_cloud_name("us_clear02");
+    scene.atmosphere = btb_atmo;
 
     // Start pose from `spawn.ini` (identical LH Y-up position & yaw convention to `.lbs` StartLocation).
     let spawn_pos = Vec3::from(btb.spawn.position_render);
@@ -978,6 +981,7 @@ pub fn load_btb_stage_with_cache(
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role: None,
                 car_plastic_opacity: false,
+                ..DrawSurface::default()
             });
             scene.draws.push(DrawSurface {
                 layer: RenderLayer::Transparent,
@@ -1020,6 +1024,7 @@ pub fn load_btb_stage_with_cache(
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role: None,
                 car_plastic_opacity: false,
+                ..DrawSurface::default()
             });
         } else {
             scene.draws.push(DrawSurface {
@@ -1063,6 +1068,7 @@ pub fn load_btb_stage_with_cache(
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role: None,
                 car_plastic_opacity: false,
+                ..DrawSurface::default()
             });
         }
     }
@@ -1280,7 +1286,12 @@ fn map_btb_uv_channels(
         (BtbShaderMode::Specular, true) => [r0, r2, r0, r1],
         (BtbShaderMode::BumpSpecular | BtbShaderMode::MultiplyAdd, false) => [r0, r0, r1, r2],
         (BtbShaderMode::BumpSpecular | BtbShaderMode::MultiplyAdd, true) => [r0, r3, r1, r2],
-        (BtbShaderMode::LbsShadowSpec | BtbShaderMode::LbsWater, _) => [r0, r1, r2, r3],
+        (
+            BtbShaderMode::LbsShadowSpec
+            | BtbShaderMode::LbsWater
+            | BtbShaderMode::LbsFoliageSway,
+            _,
+        ) => [r0, r1, r2, r3],
     }
 }
 

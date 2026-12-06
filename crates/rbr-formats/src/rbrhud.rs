@@ -230,7 +230,7 @@ pub struct RbrHudConfig {
     pub windscreen_opacity: f32,
     /// Whether windscreen opacity only applies to semi-transparent pixels (`alpha < threshold`).
     pub windscreen_transparent_regions_only: bool,
-    /// Alpha threshold preserving opaque windscreen trim (`default 0.95`).
+    /// Alpha threshold preserving opaque windscreen trim (`default 0.85`, `RBRHUD.dll!0x10362c6f`).
     pub windscreen_transparency_threshold: f32,
 }
 
@@ -247,8 +247,8 @@ impl Default for RbrHudConfig {
             race_overlay_transition_time_s: 1.0,
             replay_overlay_transition_time_s: 1.0,
             windscreen_opacity: 1.0,
-            windscreen_transparent_regions_only: false,
-            windscreen_transparency_threshold: 0.95,
+            windscreen_transparent_regions_only: true,
+            windscreen_transparency_threshold: 0.85,
         }
     }
 }
@@ -2443,5 +2443,19 @@ mod tests {
             }
         }
         assert_eq!(element_count, 44, "all 44 shipped .element files must load");
+    }
+
+    #[test]
+    fn rbrhud_windscreen_defaults_match_rbrhud_dll_binary() {
+        let def = RbrHudConfig::default();
+        assert!((def.windscreen_opacity - 1.0).abs() < 1e-6);
+        assert!(
+            def.windscreen_transparent_regions_only,
+            "RBRHUD.dll!0x10362c6f defaults transparentRegionsOnly to true"
+        );
+        assert!(
+            (def.windscreen_transparency_threshold - 0.85).abs() < 1e-6,
+            "RBRHUD.dll!0x10362c6f + CarGlassInternal.pso CTAB default transparencyThreshold to 0.85"
+        );
     }
 }

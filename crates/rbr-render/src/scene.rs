@@ -22,7 +22,7 @@ use rbr_formats::sgs::SgsCharacter;
 /// - `7..=10`: ghost wheels `[LF, RF, LB, RB]`
 /// - `11`: animated exterior steering wheel (`e_steeringwheel`)
 /// - `12..=18`: 7 detachable car body panels (`SgcDetachablePanelKind::ALL`)
-/// - `19`: reserved
+/// - `19`: camera-follow sky/cloud dome (`Mat4::from_translation(eye_pos)`, `CHH_KClouds`)
 /// - `20`: animated exterior left windshield wiper (`e_wiper_l`)
 /// - `21`: animated exterior right windshield wiper (`e_wiper_r`)
 /// - `22`: animated cockpit interior steering wheel (`i_steeringwheel`)
@@ -34,6 +34,8 @@ pub const MAX_MODEL_SLOTS: usize = 29;
 pub const STEERING_WHEEL_SLOT: u32 = 11;
 /// First dynamic model slot for detachable car panels (`12 + panel.index()`).
 pub const DETACHABLE_PANEL_SLOT_BASE: u32 = 12;
+/// Dynamic model slot translating camera-following cloud domes (`Maps/Clouds.lbs`) to `camera.eye`.
+pub const CAMERA_FOLLOW_SLOT: u32 = 19;
 /// Dynamic model slot for exterior left windshield wiper (`e_wiper_l`).
 pub const WIPER_LEFT_SLOT: u32 = 20;
 /// Dynamic model slot for exterior right windshield wiper (`e_wiper_r`).
@@ -410,6 +412,62 @@ pub enum BtbShaderMode {
     LbsShadowSpec = 5,
     /// Classic `.lbs` `(1, 8)` translucent animated water surface (`HedgeHog3D.dll!0x10057080`, `RR-4`).
     LbsWater = 6,
+    /// Classic `.lbs` `ObjectBlocks` wind-swaying foliage (`RLSingleTextureSway.vso`, `HedgeHog3D.dll!0x100671c0`).
+    LbsFoliageSway = 7,
+}
+
+/// Directional stage shadow pipeline strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ShadowMode {
+    /// Faithful retail classic `.lbs` shadow strategy (`HedgeHog3D.dll!0x1006ada0`, `RBR!0x00605100`):
+    /// baked `.lbs` static lightmaps untouched (zero double-shadowing), `car_dpshad2.tga` under-car
+    /// contact decal (`Car_Deep_Shadow_Alpha`), plus car-only directional shadow in cascade 0 scaled
+    /// by exact `Car_Shadow_Alpha` (skipped when `Car_Shadow_Alpha <= 0.005`).
+    RetailClassic,
+    /// Full 3-cascade world + car CSM (`ShadowCaster` parity on community BTB stages & CSM unit tests).
+    #[default]
+    FullCsm,
+}
+
+/// RSF `Plugins/RBRHUD/Shaders/car/ps/general/CarGlassInternal.pso` windscreen opacity controls
+/// (`RBRHUD.dll!0x10362c6f..0x10366597`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindscreenShaderParams {
+    /// Multiplier applied to semi-transparent interior windscreen pixels (`0.0..=1.0`, default `1.0`).
+    pub opacity: f32,
+    /// Alpha cutoff preserving opaque trim/sunstrip when `transparent_regions_only == true` (default `0.85`).
+    pub transparency_threshold: f32,
+    /// When `true` (default), pixels with `tex0.a >= transparency_threshold` retain full `tex0.a`.
+    pub transparent_regions_only: bool,
+}
+
+impl Default for WindscreenShaderParams {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            transparency_threshold: 0.85,
+            transparent_regions_only: true,
+        }
+    }
+}
+
+impl WindscreenShaderParams {
+    #[must_use]
+    pub fn from_rbrhud_config(cfg: &rbr_formats::rbrhud::RbrHudConfig) -> Self {
+        Self {
+            opacity: if cfg.windscreen_opacity.is_finite() {
+                cfg.windscreen_opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+            transparency_threshold: if cfg.windscreen_transparency_threshold.is_finite() {
+                cfg.windscreen_transparency_threshold.clamp(0.0, 1.0)
+            } else {
+                0.85
+            },
+            transparent_regions_only: cfg.windscreen_transparent_regions_only,
+        }
+    }
 }
 
 /// Per-frame GPU draw & culling telemetry recorded by [`crate::Renderer::render_to_view`].
@@ -555,6 +613,28 @@ pub const CAR_WEAR_WINDOW_SLOT_SHIFT: u32 = 3;
 pub const CAR_WEAR_FLAG_EMISSIVE_MASK: u32 = 1 << 6;
 /// RSF `RBRHUD/Shaders/car/vs/fog/CarTextureNoDirt*.vso`: bypass distance fog on cockpit interior draws.
 pub const CAR_WEAR_FLAG_INTERIOR_NO_FOG: u32 = 1 << 7;
+/// Retail `CShaderCar*` material class bit shift inside `car_wear_flags` (bits `8..=10`).
+pub const CAR_SHADER_CLASS_SHIFT: u32 = 8;
+/// 3-bit mask for retail car shader class (`0..=7`).
+pub const CAR_SHADER_CLASS_MASK: u32 = 0x7;
+/// Generic/legacy lit surface (crew, props, fallback meshes without explicit `FaceBlock*_Shader`).
+pub const CAR_SHADER_CLASS_GENERIC: u32 = 0;
+/// `CarPaint` (`CarPaint1.pso`: hemi ambient, specular + EnvCube masked by `tex0.a * (1 - 0.8*mud)`).
+pub const CAR_SHADER_CLASS_PAINT: u32 = 1;
+/// `CarPaintInt` (`CarPaintInternal.pso`: hemi ambient, specular + EnvCube, scrape only, no `tex0.a` mask).
+pub const CAR_SHADER_CLASS_PAINT_INT: u32 = 2;
+/// `CarGlass` (`CarGlass.pso`: flat ambient, specular + `EnvCube^2 * lin_Fresnel`, `+0.5*lin_Fresnel` alpha).
+pub const CAR_SHADER_CLASS_GLASS: u32 = 3;
+/// `CarIntGlass` (`General/CarGlassInternal.pso`: flat ambient, NO spec/EnvCube/fog, RBRHUD windscreen opacity).
+pub const CAR_SHADER_CLASS_INT_GLASS: u32 = 4;
+/// `CarRim` / `CarLight` (`CarRim.pso`: flat ambient, Cook-Torrance specular ONLY, ZERO EnvCube).
+pub const CAR_SHADER_CLASS_RIM_LIGHT: u32 = 5;
+/// `CarPlastic` (`CarPlastic.pso`: flat ambient, Cook-Torrance specular ONLY, ZERO EnvCube).
+pub const CAR_SHADER_CLASS_PLASTIC: u32 = 6;
+/// `CarTexture`/`CarTire`/`CarTextureNoDirt`/`CarColor*`: ZERO specular, ZERO EnvCube.
+pub const CAR_SHADER_CLASS_TEXTURE: u32 = 7;
+/// Hemisphere ambient flag (bit 11): enabled for `CarPaint`, `CarPaintInt`, `CarTexture`, `CarTire`.
+pub const CAR_WEAR_FLAG_HEMI_AMBIENT: u32 = 1 << 11;
 
 /// Camera-view visibility scope for car `.sgc` surfaces (`HedgeHog3D.dll!0x1001e090`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -646,6 +726,68 @@ pub struct DrawSurface {
     /// True for opacity-mapped `CarPlastic` draws rendered with `ZWrite=TRUE, AlphaBlend, Cull=NONE`
     /// (`HedgeHog3D.dll!0x1007dc09`, `RR-12`).
     pub car_plastic_opacity: bool,
+    /// Optional lowercase retail `Clouds.lbs` dome stem (e.g. `"us_clear02"`) for zero-rebuild
+    /// live `B`-key weather switching (`CHH_KClouds`, `HedgeHog3D.dll!0x10067095`).
+    pub cloud_name: Option<String>,
+    /// Linear UV scroll rates `[du0, dv0, du1, dv1]` (units/s) for `GeomBlocks` `RL*Anim.vso`
+    /// (`HedgeHog3D.dll!0x10035013`).
+    pub uv_scroll_01: [f32; 4],
+    /// Linear UV scroll rates `[du_spec, dv_spec]` (units/s) for `RL*Specular*Anim.vso`.
+    pub uv_scroll_spec: [f32; 2],
+    /// Retail `CShaderCarBase` per-material constants `[FresnelMin, FresnelMax, FresnelPower, CookTorranceKs]`
+    /// (`HedgeHog3D.dll!0x1007b930`; defaults `[0.0, 1.0, 3.0, 0.55]`).
+    pub car_shader_params: [f32; 4],
+}
+
+impl Default for DrawSurface {
+    fn default() -> Self {
+        Self {
+            layer: RenderLayer::Opaque,
+            lod: LodClass::Always,
+            bounds_center: Vec3::ZERO,
+            bounds_min: Vec3::splat(f32::INFINITY),
+            bounds_max: Vec3::splat(f32::NEG_INFINITY),
+            min_draw_dist: 0.0,
+            max_draw_dist: 0.0,
+            vertex_offset: 0,
+            first_index: 0,
+            index_count: 0,
+            tex0: 0,
+            tex1: None,
+            tex2: None,
+            tex3: None,
+            has_second_tex: false,
+            vert_lerp_blend: false,
+            btb_shader_mode: BtbShaderMode::Standard,
+            specular_color: [1.0, 1.0, 1.0],
+            alpha_cutout: false,
+            alpha_ref: 0.0,
+            lit: false,
+            is_sky: false,
+            emissive_boost: 0.0,
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            shininess: 32.0,
+            transform_slot: 0,
+            light_switch: None,
+            detachable_panel: None,
+            crew_role: None,
+            is_rearview_mirror: false,
+            is_player_car: false,
+            start_clock_lamp: None,
+            animated_char_idx: None,
+            source_prop_id: None,
+            car_wear_flags: 0,
+            car_view_scope: CarViewScope::Both,
+            uv_address_u: LbsUvAddressMode::Repeat,
+            uv_address_v: LbsUvAddressMode::Repeat,
+            lamp_role: None,
+            car_plastic_opacity: false,
+            cloud_name: None,
+            uv_scroll_01: [0.0; 4],
+            uv_scroll_spec: [0.0; 2],
+            car_shader_params: [0.0, 1.0, 3.0, 0.55],
+        }
+    }
 }
 
 /// One pre-generated RGBA8 mip level (box-filtered off the main GPU thread for cached BTB
@@ -770,8 +912,194 @@ impl TextureAsset {
     }
 }
 
-/// Lighting, sky gradient, fog, and wet-surface specular parameters extracted from `TrackSettings*.ini`
-/// (`HedgeHog3D.dll!0x100526f0`, `0x10067930`).
+/// Exact CPU-precomputed Hoffman-Preetham (2002) atmospheric scattering & fog constants matching
+/// `HedgeHog3D.dll!0x10080540..0x100806d0`, `0x10001040`, and `0x1007a130..0x1007a487`.
+///
+/// Provenance: hedgehog3d_dll:0x10080540, hedgehog3d_dll:0x1007a130
+#[derive(Debug, Clone, Copy)]
+pub struct RetailScatteringConstants {
+    /// `c41`: unit vector pointing **toward** the sun after `SunOffset` elevation adjustment.
+    pub sun_dir_c41: [f32; 3],
+    /// `c55.rgb`: solar transmittance (Rayleigh + Angstrom Mie airmass), `c55.w = Sun_Intensity`.
+    pub sun_trans_c55: [f32; 4],
+    /// `c56.rgb`: `Terrain_Reflectance_RGB * Terrain_Reflectance`.
+    pub terr_refl_c56: [f32; 3],
+    /// `c59.rgb`: `beta_dR = beta_dR_base * Rayleigh_Multiplier`.
+    pub beta_dr_c59: [f32; 3],
+    /// `c60.rgb`: `beta_dM = beta_dM_base * Mie_Multiplier`.
+    pub beta_dm_c60: [f32; 3],
+    /// `c61.rgb`: `brm = beta_R + beta_M`.
+    pub brm_c61: [f32; 3],
+    /// `c63.xyz`: Henyey-Greenstein `[1 - g^2, 1 + g, 2*g]` (retail `0x1007a43a` uses `1 + g`).
+    pub hg_c63: [f32; 3],
+    pub extinction: f32,
+    pub inscattering: f32,
+    pub skybox_scale: f32,
+    pub cloud_scale: f32,
+    pub superbowl_scale: f32,
+    pub superbowl_fog_start: f32,
+    pub superbowl_fog_end: f32,
+    pub raw_fog_start: f32,
+    pub raw_fog_end: f32,
+    pub raw_fog_rgb: [f32; 3],
+    pub raw_use_fog: bool,
+    pub raw_skybox_saturation: f32,
+}
+
+impl Default for RetailScatteringConstants {
+    fn default() -> Self {
+        Self::from_weather_preset(&TrackWeatherPreset::default_for(
+            WeatherPresetKind::Clear,
+            0.0,
+        ))
+    }
+}
+
+impl RetailScatteringConstants {
+    /// Precomputes Hoffman-Preetham scattering registers from a parsed `TrackSettings*.ini` preset
+    /// (`HedgeHog3D.dll!0x10080540`, `0x100806d0`, `0x10001040`, `0x1007a130`, `0x1007a43a`).
+    #[must_use]
+    pub fn from_weather_preset(preset: &TrackWeatherPreset) -> Self {
+        let fin = |v: f32, def: f32| if v.is_finite() { v } else { def };
+        let fclamp = |v: f32, lo: f32, hi: f32, def: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { def }
+        };
+
+        // 1. Sun direction c41 (unit vector toward sun, with SunOffset * 20° elevation shift).
+        let raw_sun = Vec3::new(
+            fin(preset.sun_dir[0], -0.55),
+            fin(preset.sun_dir[1], -0.68),
+            fin(preset.sun_dir[2], 0.48),
+        );
+        let sn = if raw_sun.length_squared() > 1e-8 {
+            raw_sun.normalize()
+        } else {
+            Vec3::new(-0.55, -0.68, 0.48).normalize()
+        };
+        let sun_offset = fclamp(preset.sun_offset, -4.0, 4.0, 0.0);
+        let base_theta = (-sn.y).clamp(-1.0, 1.0).acos();
+        let theta = (base_theta - sun_offset * 0.349_065_87).clamp(0.0, std::f32::consts::FRAC_PI_2);
+        let phi = if sn.x.abs() > 1e-12 {
+            (-sn.z).atan2(-sn.x)
+        } else {
+            4.712_389 // 3*PI/2
+        };
+        let (st, ct) = theta.sin_cos();
+        let (sp, cp) = phi.sin_cos();
+        let sun_dir_c41 = Vec3::new(st * cp, ct, st * sp)
+            .try_normalize()
+            .unwrap_or(Vec3::Y)
+            .to_array();
+
+        // 2. Solar transmittance c55 (0x100806d0).
+        let turbidity = fclamp(preset.turbidity, -10.0, 50.0, 0.0);
+        let theta_deg = theta * 57.295_776;
+        let beta_ang = 0.046_083_66 * turbidity - 0.045_860_26;
+        let denom_m = ct + 0.15 * (93.885 - theta_deg).max(0.1).powf(-1.253);
+        let airmass = (1.0 / denom_m.max(1e-4)).clamp(0.0, 40.0);
+        let lambdas = [0.65f32, 0.57f32, 0.475f32];
+        let mut trans = [1.0f32; 3];
+        for i in 0..3 {
+            let l = lambdas[i];
+            let t_mie = (-airmass * beta_ang * l.powf(-1.3)).clamp(-40.0, 10.0).exp();
+            let t_ray = (-airmass * 0.008_735 * l.powf(-4.08))
+                .clamp(-40.0, 10.0)
+                .exp();
+            trans[i] = fin(t_mie * t_ray, 1.0).clamp(0.0, 16.0);
+        }
+        let sun_intensity = fclamp(preset.sun_intensity, 0.0, 1000.0, 100.0);
+
+        // 3. Rayleigh & Mie scattering coefficients (0x10001040, 0x1007a130).
+        let beta_r_base = [0.000_697_152_8, 0.001_178_913_7, 0.002_444_595_8];
+        let beta_dr_base = [4.160_824e-5, 7.036_123e-5, 0.000_145_901_07];
+        let c_mie = (6.544 * turbidity - 6.51) * 1e-17;
+        let f1 = c_mie * 39.478_42; // 4*pi^2
+        let beta_m_base = [
+            f1 * 1.363_451_2 * 1.621_301_7e12,
+            f1 * 1.363_451_2 * 2.089_874e12,
+            f1 * 1.363_451_2 * 2.969_529_5e12,
+        ];
+        let beta_dm_base = [
+            f1 * 0.217 * 2.366_863_8e12,
+            f1 * 0.217 * 3.077_870_2e12,
+            f1 * 0.217 * 4.432_133e12,
+        ];
+        let ray_mul = fclamp(preset.rayleigh_multiplier, 0.0, 100.0, 0.25);
+        let mie_mul = fclamp(preset.mie_multiplier, 0.0, 100.0, 0.001);
+        let mut beta_dr_c59 = [0.0f32; 3];
+        let mut beta_dm_c60 = [0.0f32; 3];
+        let mut brm_c61 = [0.0f32; 3];
+        for i in 0..3 {
+            let br = beta_r_base[i] * ray_mul;
+            let bm = beta_m_base[i] * mie_mul;
+            beta_dr_c59[i] = fin(beta_dr_base[i] * ray_mul, 0.0);
+            beta_dm_c60[i] = fin(beta_dm_base[i] * mie_mul, 0.0);
+            brm_c61[i] = fin(br + bm, 0.0);
+        }
+
+        // Terrain reflectance c56 = Terrain_Reflectance_RGB * Terrain_Reflectance.
+        let tr = fclamp(preset.terrain_reflectance, 0.0, 10.0, 0.06);
+        let tr_rgb = [
+            fclamp(preset.terrain_reflectance_rgb[0], 0.0, 10.0, 0.46),
+            fclamp(preset.terrain_reflectance_rgb[1], 0.0, 10.0, 0.46),
+            fclamp(preset.terrain_reflectance_rgb[2], 0.0, 10.0, 0.48),
+        ];
+        let terr_refl_c56 = [tr_rgb[0] * tr, tr_rgb[1] * tr, tr_rgb[2] * tr];
+
+        // c63 = [1 - g^2, 1 + g, 2*g] (exact retail quirk 0x1007a43a..0x1007a487).
+        let g = fclamp(preset.greenstein_value, -0.999, 1.0, 0.8);
+        let hg_c63 = [1.0 - g * g, 1.0 + g, 2.0 * g];
+
+        let raw_fog_start = fclamp(preset.fog_start, -10_000.0, 50_000.0, 160.0);
+        let raw_fog_end = {
+            let e = fin(preset.fog_end, raw_fog_start + 800.0);
+            if e <= raw_fog_start + 1.0 {
+                raw_fog_start + 1.0
+            } else {
+                e.min(100_000.0)
+            }
+        };
+        let sb_fog_start = fclamp(preset.superbowl_fog_start, -10_000.0, 50_000.0, raw_fog_start);
+        let sb_fog_end = {
+            let e = fin(preset.superbowl_fog_end, sb_fog_start + 800.0);
+            if e <= sb_fog_start + 1.0 {
+                sb_fog_start + 1.0
+            } else {
+                e.min(100_000.0)
+            }
+        };
+        let raw_fog_rgb = [
+            fclamp(preset.fog_rgb[0], 0.0, 1.0, 0.68),
+            fclamp(preset.fog_rgb[1], 0.0, 1.0, 0.76),
+            fclamp(preset.fog_rgb[2], 0.0, 1.0, 0.86),
+        ];
+
+        Self {
+            sun_dir_c41,
+            sun_trans_c55: [trans[0], trans[1], trans[2], sun_intensity],
+            terr_refl_c56,
+            beta_dr_c59,
+            beta_dm_c60,
+            brm_c61,
+            hg_c63,
+            extinction: fclamp(preset.extinction, 0.0, 10.0, 0.45),
+            inscattering: fclamp(preset.inscattering, 0.0, 10.0, 0.20),
+            skybox_scale: fclamp(preset.skybox_scale, 0.0, 1000.0, 90.0),
+            cloud_scale: fclamp(preset.cloud_scale, 0.0, 1000.0, 8.0),
+            superbowl_scale: fclamp(preset.superbowl_scale, 0.0, 1000.0, 0.2),
+            superbowl_fog_start: sb_fog_start,
+            superbowl_fog_end: sb_fog_end,
+            raw_fog_start,
+            raw_fog_end,
+            raw_fog_rgb,
+            raw_use_fog: preset.use_fog,
+            raw_skybox_saturation: fclamp(preset.skybox_saturation, 0.0, 2.0, 0.55),
+        }
+    }
+}
+
+/// Lighting, sky gradient, Hoffman-Preetham scattering, fog, and specular parameters extracted
+/// from `TrackSettings*.ini` (`HedgeHog3D.dll!0x100526f0`, `0x10067930`).
 ///
 /// Provenance: hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10067930
 #[derive(Debug, Clone, Copy)]
@@ -784,7 +1112,10 @@ pub struct Atmosphere {
     pub diffuse_color: [f32; 3],
     pub car_ambient_scale: f32,
     pub car_diffuse_scale: f32,
+    /// Retail `Car_Shadow_Alpha` (`[0.0..=1.0]`, exact `0.0` on overcast/night/rain).
     pub car_shadow_alpha: f32,
+    /// Retail `Car_Deep_Shadow_Alpha` (`[0.0..=1.0]`, controls `Textures/car_dpshad2.tga` decal).
+    pub car_deep_shadow_alpha: f32,
     pub use_fog: bool,
     pub fog_color: [f32; 3],
     pub fog_start: f32,
@@ -798,7 +1129,9 @@ pub struct Atmosphere {
     pub sky_horizon: [f32; 3],
     /// Surface wetness (`0.0` dry .. `1.0` heavy rain puddles) driving road/car wet specular response.
     pub wetness: f32,
+    /// Raw retail `TrackSettings*.ini` `Specular_Alpha` (`0.0..=1.0`).
     pub specular_alpha: f32,
+    /// Raw retail `TrackSettings*.ini` `Specular_Glossiness` (`0.5..=20.0`, default `4.0`).
     pub specular_glossiness: f32,
     pub terrain_reflectance: f32,
     /// Falling precipitation density (`0.0` none .. `1.0` heavy rain/snow; `RBR!0x004a9b80 * 0.01`).
@@ -806,6 +1139,12 @@ pub struct Atmosphere {
     /// Dusk / night darkness factor (`0.0` daylight .. `0.7` twilight .. `1.0` night) dimming sky &
     /// ambient/stage daylight so dual dynamic car headlight spotlights carve through the dark.
     pub night_dusk_factor: f32,
+    /// Active lowercase `Maps/Clouds.lbs` dome basename (inline ASCII, zero-padded to keep `Copy`).
+    pub cloud_name_buf: [u8; 32],
+    /// Scattering pipeline mode (`0 = Legacy/Synthetic`, `1 = RetailClassicLbs`, `2 = BtbRx`).
+    pub scatter_mode: u32,
+    /// Exact CPU-precomputed Hoffman-Preetham scattering registers (`HedgeHog3D.dll!0x1007a130`).
+    pub scattering: RetailScatteringConstants,
 }
 
 impl Default for Atmosphere {
@@ -819,6 +1158,7 @@ impl Default for Atmosphere {
             car_ambient_scale: 1.1,
             car_diffuse_scale: 1.3,
             car_shadow_alpha: 0.52,
+            car_deep_shadow_alpha: 1.0,
             use_fog: false,
             fog_color: [0.68, 0.76, 0.86],
             fog_start: 160.0,
@@ -830,17 +1170,41 @@ impl Default for Atmosphere {
             sky_horizon: [0.72, 0.81, 0.90],
             wetness: 0.0,
             specular_alpha: 0.22,
-            specular_glossiness: 64.0,
+            specular_glossiness: 4.0,
             terrain_reflectance: 0.06,
             precipitation_intensity: 0.0,
             night_dusk_factor: 0.0,
+            cloud_name_buf: [0u8; 32],
+            scatter_mode: 0,
+            scattering: RetailScatteringConstants::default(),
         }
     }
 }
 
 impl Atmosphere {
+    /// Returns the active lowercase `Maps/Clouds.lbs` basename (e.g. `"us_clear02"`), or `""`.
+    #[must_use]
+    pub fn cloud_name_str(&self) -> &str {
+        let len = self
+            .cloud_name_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.cloud_name_buf.len());
+        std::str::from_utf8(&self.cloud_name_buf[..len]).unwrap_or("")
+    }
+
+    /// Sets the active `Maps/Clouds.lbs` dome basename (lowercased & truncated to 32 ASCII bytes).
+    pub fn set_cloud_name(&mut self, name: &str) {
+        self.cloud_name_buf = [0u8; 32];
+        let trimmed = name.trim();
+        for (dst, src) in self.cloud_name_buf.iter_mut().zip(trimmed.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+    }
+
     /// Converts a parsed `Maps/TrackSettings*.ini` [`TrackWeatherPreset`] into GPU-ready lighting,
-    /// sky, fog, wetness specular, and precipitation parameters (`HedgeHog3D.dll!0x100526f0`).
+    /// Hoffman-Preetham scattering, cloud dome, fog, wetness specular, and precipitation parameters
+    /// (`HedgeHog3D.dll!0x100526f0`).
     ///
     /// Provenance: hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10067930
     #[must_use]
@@ -856,6 +1220,21 @@ impl Atmosphere {
             weather_kind: preset.kind,
             ..Self::default()
         };
+        atmo.scattering = RetailScatteringConstants::from_weather_preset(preset);
+        atmo.set_cloud_name(if preset.cloud_name.trim().is_empty() {
+            match preset.kind {
+                WeatherPresetKind::Clear => "us_clear02",
+                WeatherPresetKind::PartlyCloudy => "us_partly_clouded",
+                WeatherPresetKind::Overcast => "us_overcast",
+                WeatherPresetKind::LightFog | WeatherPresetKind::HeavyFog => "us_clouded",
+                WeatherPresetKind::LightRain
+                | WeatherPresetKind::HeavyRain
+                | WeatherPresetKind::LightSnow
+                | WeatherPresetKind::HeavySnow => "us_precipitation",
+            }
+        } else {
+            &preset.cloud_name
+        });
 
         let raw_sun = Vec3::from(preset.sun_dir);
         if raw_sun.is_finite() {
@@ -892,17 +1271,18 @@ impl Atmosphere {
             fclamp(preset.diffuse_rgb[1] * 1.45 * diff_scale, 0.25, 1.6, 0.90),
             fclamp(preset.diffuse_rgb[2] * 1.45 * diff_scale, 0.25, 1.6, 0.85),
         ];
-        atmo.car_ambient_scale = fclamp(preset.car_ambient_lighting, 0.4, 2.2, 1.0);
-        atmo.car_diffuse_scale = fclamp(preset.car_diffuse_lighting, 0.4, 2.2, 1.0);
-        let raw_shadow_a = fclamp(preset.car_shadow_alpha, 0.20, 0.85, 0.55);
-        atmo.car_shadow_alpha = (raw_shadow_a * (1.0 - overcast * 0.55)).clamp(0.12, 0.65);
+        atmo.car_ambient_scale = fclamp(preset.car_ambient_lighting, 0.15, 2.2, 1.0);
+        atmo.car_diffuse_scale = fclamp(preset.car_diffuse_lighting, 0.15, 2.2, 1.0);
+        // Preserve exact retail `Car_Shadow_Alpha` (`0.0` on overcast/night/rain) and `Car_Deep_Shadow_Alpha`.
+        atmo.car_shadow_alpha = fclamp(preset.car_shadow_alpha, 0.0, 1.0, 0.24);
+        atmo.car_deep_shadow_alpha = fclamp(preset.car_deep_shadow_alpha, 0.0, 1.0, 1.0);
 
         let fog = [
-            fclamp(preset.fog_rgb[0], 0.12, 0.96, 0.72),
-            fclamp(preset.fog_rgb[1], 0.12, 0.96, 0.78),
-            fclamp(preset.fog_rgb[2], 0.12, 0.96, 0.85),
+            fclamp(preset.fog_rgb[0], 0.0, 1.0, 0.72),
+            fclamp(preset.fog_rgb[1], 0.0, 1.0, 0.78),
+            fclamp(preset.fog_rgb[2], 0.0, 1.0, 0.85),
         ];
-        // Neutralize overly saturated blue fog tints on clear skies into realistic pale aerial haze.
+        // Neutralize overly saturated blue fog tints on clear skies for legacy/BTB fallback sky.
         let fog_luma = fog[0] * 0.299 + fog[1] * 0.587 + fog[2] * 0.114;
         let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| {
             [
@@ -977,9 +1357,9 @@ impl Atmosphere {
         }
 
         atmo.wetness = fclamp(preset.wetness, 0.0, 1.0, 0.0);
-        atmo.specular_alpha = fclamp(preset.specular_alpha, 0.05, 0.85, 0.25);
-        // RBR TrackSettings `Specular_Glossiness` is in ~2.5..8.0 scale; map to crisp Phong exponent.
-        atmo.specular_glossiness = fclamp(preset.specular_glossiness * 16.0, 44.0, 128.0, 64.0);
+        // Preserve raw retail `Specular_Alpha` (`0..1`) & `Specular_Glossiness` (`0.5..20`) for Beckmann `RL*Specular*`.
+        atmo.specular_alpha = fclamp(preset.specular_alpha, 0.0, 1.0, 0.25);
+        atmo.specular_glossiness = fclamp(preset.specular_glossiness, 0.5, 20.0, 4.0);
         atmo.terrain_reflectance = fclamp(preset.terrain_reflectance, 0.0, 0.40, 0.06);
         atmo.precipitation_intensity = fclamp(preset.precipitation_intensity, 0.0, 1.0, 0.0);
         atmo
@@ -1028,6 +1408,8 @@ pub struct SceneData {
     /// `UnormSrgb`, required for BTB normal maps and `.lbs` linear shadow maps; `RR-5`, `RR-8`).
     pub texture_is_linear: Vec<bool>,
     pub atmosphere: Atmosphere,
+    /// Directional shadow strategy (`RetailClassic` for classic `.lbs`, `FullCsm` for BTB & CSM tests).
+    pub shadow_mode: ShadowMode,
     pub start_pose: StageStartPose,
     /// Optional game root path used by `Renderer` to load `Textures/particles.dat` & `Textures/WS_Broken.dds`.
     pub game_root: Option<std::path::PathBuf>,
@@ -1106,6 +1488,7 @@ impl SceneData {
             textures: vec![TextureAsset::solid_rgba("<white>", [255, 255, 255, 255])],
             texture_is_linear: vec![false],
             atmosphere: Atmosphere::default(),
+            shadow_mode: ShadowMode::FullCsm,
             start_pose: StageStartPose::default(),
             game_root: None,
             car_initial_body_matrix: Mat4::IDENTITY,
@@ -1233,5 +1616,125 @@ impl SceneData {
 impl Default for SceneData {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbr_formats::ini::{IniDoc, TrackWeatherPreset, WeatherPresetKind};
+    use std::path::PathBuf;
+
+    fn assert_scattering_finite(label: &str, sc: &RetailScatteringConstants) {
+        for v in sc
+            .sun_dir_c41
+            .iter()
+            .chain(sc.sun_trans_c55.iter())
+            .chain(sc.terr_refl_c56.iter())
+            .chain(sc.beta_dr_c59.iter())
+            .chain(sc.beta_dm_c60.iter())
+            .chain(sc.brm_c61.iter())
+            .chain(sc.hg_c63.iter())
+            .chain(sc.raw_fog_rgb.iter())
+            .chain(
+                [
+                    sc.extinction,
+                    sc.inscattering,
+                    sc.skybox_scale,
+                    sc.cloud_scale,
+                    sc.superbowl_scale,
+                    sc.superbowl_fog_start,
+                    sc.superbowl_fog_end,
+                    sc.raw_fog_start,
+                    sc.raw_fog_end,
+                    sc.raw_skybox_saturation,
+                ]
+                .iter(),
+            )
+        {
+            assert!(v.is_finite(), "{label}: non-finite scattering value {v}");
+        }
+        assert!(sc.raw_fog_end > sc.raw_fog_start, "{label}: inverted fog range");
+        assert!(
+            sc.superbowl_fog_end > sc.superbowl_fog_start,
+            "{label}: inverted superbowl fog range"
+        );
+    }
+
+    #[test]
+    fn retail_scattering_constants_sweep_all_shipped_track_settings_and_nan_fuzz() {
+        // 1. Golden `c63.y = 1 + g` quirk (`HedgeHog3D.dll!0x1007a43a`) & SunOffset shift.
+        let mut p = TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0);
+        p.greenstein_value = 0.8;
+        let sc = RetailScatteringConstants::from_weather_preset(&p);
+        assert_scattering_finite("default_clear", &sc);
+        assert!((sc.hg_c63[0] - 0.36).abs() < 1e-5);
+        assert!((sc.hg_c63[1] - 1.8).abs() < 1e-5, "c63.y must be 1+g (not 1+g^2)");
+        assert!((sc.hg_c63[2] - 1.6).abs() < 1e-5);
+
+        let mut p_off = p.clone();
+        p_off.sun_offset = 1.0;
+        let sc_off = RetailScatteringConstants::from_weather_preset(&p_off);
+        assert!(
+            sc_off.sun_dir_c41[1] > sc.sun_dir_c41[1] + 0.05,
+            "positive SunOffset must raise sun elevation (+20 deg)"
+        );
+
+        // 2. NaN / Inf / g=1.0 / Turbidity=0 / Terrain_Reflectance=0 edge cases.
+        let mut fuzz = TrackWeatherPreset::default_for(WeatherPresetKind::Overcast, 0.0);
+        fuzz.sun_dir = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        fuzz.turbidity = f32::NAN;
+        fuzz.greenstein_value = 1.0;
+        fuzz.rayleigh_multiplier = f32::INFINITY;
+        fuzz.mie_multiplier = f32::NEG_INFINITY;
+        fuzz.terrain_reflectance = 0.0;
+        fuzz.fog_start = f32::NAN;
+        fuzz.fog_end = -1000.0;
+        fuzz.superbowl_scale = f32::NAN;
+        let sc_fuzz = RetailScatteringConstants::from_weather_preset(&fuzz);
+        assert_scattering_finite("nan_fuzz", &sc_fuzz);
+        assert!((sc_fuzz.hg_c63[0]).abs() < 1e-6);
+
+        // 3. Exhaustive sweep over every shipped `Maps/**/TrackSettings*.ini` section (672+ sections).
+        let maps_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+        if !maps_dir.is_dir() {
+            return;
+        }
+        let mut files = Vec::new();
+        let mut stack = vec![maps_dir];
+        while let Some(dir) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for ent in rd.flatten() {
+                    let path = ent.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        let low = name.to_ascii_lowercase();
+                        if low.contains("tracksettings") && low.ends_with(".ini") {
+                            files.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        let mut sections_checked = 0usize;
+        for f in files {
+            let Ok(bytes) = std::fs::read(&f) else {
+                continue;
+            };
+            let doc = IniDoc::parse_bytes(&bytes);
+            for preset in rbr_formats::ini::parse_track_settings_ini(&doc) {
+                let atmo = Atmosphere::from_weather_preset(&preset);
+                assert_scattering_finite(
+                    &format!("{}[{}]", f.display(), preset.section_name),
+                    &atmo.scattering,
+                );
+                sections_checked += 1;
+            }
+        }
+        assert!(
+            sections_checked >= 500,
+            "expected >= 500 shipped TrackSettings sections swept, got {sections_checked}"
+        );
     }
 }

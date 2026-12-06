@@ -402,6 +402,7 @@ fn load_character_cached(
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role: None,
                 car_plastic_opacity: false,
+                ..DrawSurface::default()
             });
             continue;
         }
@@ -479,6 +480,7 @@ fn load_character_cached(
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role: None,
                 car_plastic_opacity: false,
+                ..DrawSurface::default()
             });
         }
     }
@@ -1160,12 +1162,19 @@ fn index_sgs_textures(game_root: &Path) -> BTreeMap<String, PathBuf> {
 
 // ---- GPU Dynamic Tumbling Props + 3D Stage-Start Digital Clock + Emissive Light Flares ----
 
+const DROP_SHADOW_COLS: usize = 5;
+const DROP_SHADOW_ROWS: usize = 9;
+const DROP_SHADOW_VERTS: usize = DROP_SHADOW_COLS * DROP_SHADOW_ROWS;
+const DROP_SHADOW_INDICES: usize = (DROP_SHADOW_COLS - 1) * (DROP_SHADOW_ROWS - 1) * 6;
+
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct FlareVertex {
     position: [f32; 3],
     uv: [f32; 2],
     color: [f32; 4],
+    /// `0.0 = Textures/flare/sunflare02.dds` (car/start-clock flares), `1.0 = Textures/reflection_flare.tga` (wet-road streaks).
+    tex_kind: f32,
 }
 
 impl FlareVertex {
@@ -1176,6 +1185,27 @@ impl FlareVertex {
             0 => Float32x3,
             1 => Float32x2,
             2 => Float32x4,
+            3 => Float32,
+        ],
+    };
+}
+
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct DropShadowVertex {
+    position: [f32; 3],
+    uv: [f32; 2],
+    alpha: f32,
+}
+
+impl DropShadowVertex {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x2,
+            2 => Float32,
         ],
     };
 }
@@ -1211,16 +1241,25 @@ struct FrameUniform {
 @group(0) @binding(0)
 var<uniform> frame: FrameUniform;
 
+@group(1) @binding(0)
+var sunflare_tex: texture_2d<f32>;
+@group(1) @binding(1)
+var refl_flare_tex: texture_2d<f32>;
+@group(1) @binding(2)
+var flare_sampler: sampler;
+
 struct VsIn {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) tex_kind: f32,
 };
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) tex_kind: f32,
 };
 
 @vertex
@@ -1229,24 +1268,78 @@ fn vs_flare(in: VsIn) -> VsOut {
     out.clip_pos = frame.view_proj * vec4<f32>(in.position, 1.0);
     out.uv = in.uv;
     out.color = in.color;
+    out.tex_kind = in.tex_kind;
     return out;
 }
 
 @fragment
 fn fs_flare(in: VsOut) -> @location(0) vec4<f32> {
-    let d = length(in.uv * 2.0 - vec2<f32>(1.0));
-    if (d > 1.0) {
+    let s_sun = textureSample(sunflare_tex, flare_sampler, in.uv);
+    let s_ref = textureSample(refl_flare_tex, flare_sampler, in.uv);
+    if (in.tex_kind >= 0.5) {
+        // Retail `Textures/reflection_flare.tga` (`HedgeHog3D.dll!0x10018670`):
+        // white RGB + downward-tapering alpha streak.
+        let a = s_ref.a * in.color.a;
+        let rgb = in.color.rgb * s_ref.rgb * a;
+        return vec4<f32>(rgb, clamp(a, 0.0, 1.0));
+    }
+    // Retail `Textures/flare/sunflare02.dds` (`HedgeHog3D.dll!0x100707bb`, `0x10016fd0`):
+    // radial RGB glow on black background (`A=255`).
+    let rgb = in.color.rgb * s_sun.rgb * in.color.a;
+    let peak = max(rgb.r, max(rgb.g, rgb.b));
+    return vec4<f32>(rgb, clamp(peak, 0.0, 1.0));
+}
+"#;
+
+const DROP_SHADOW_SHADER_WGSL: &str = r#"
+struct FrameUniform {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> frame: FrameUniform;
+
+@group(1) @binding(0)
+var drop_shadow_tex: texture_2d<f32>;
+@group(1) @binding(1)
+var drop_shadow_sampler: sampler;
+
+struct VsIn {
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) alpha: f32,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) alpha: f32,
+};
+
+@vertex
+fn vs_drop_shadow(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip_pos = frame.view_proj * vec4<f32>(in.position, 1.0);
+    out.uv = in.uv;
+    out.alpha = in.alpha;
+    return out;
+}
+
+@fragment
+fn fs_drop_shadow(in: VsOut) -> @location(0) vec4<f32> {
+    let s = textureSample(drop_shadow_tex, drop_shadow_sampler, in.uv);
+    let a = clamp(s.a * in.alpha, 0.0, 1.0);
+    if (a <= 0.002) {
         discard;
     }
-    let core = exp(-d * d * 7.5);
-    let halo = pow(max(1.0 - d, 0.0), 2.2) * 0.65;
-    let intensity = (core + halo) * in.color.a;
-    return vec4<f32>(in.color.rgb * intensity, clamp(intensity, 0.0, 1.0));
+    return vec4<f32>(s.rgb, a);
 }
 "#;
 
 /// GPU sub-renderer managing dynamic tumbling breakable props, the 3D stage-start digital
-/// countdown clock (`HedgeHog3D.dll!0x100706c0`, `0x10070b20`), and additive light flares.
+/// countdown clock (`HedgeHog3D.dll!0x100706c0`, `0x10070b20`), retail `Textures/car_dpshad2.tga`
+/// under-car ground-conforming drop shadow (`RBR!0x00605100..0x006045df`), and textured additive
+/// car / start-clock / wet-road reflection light flares (`sunflare02.dds` & `reflection_flare.tga`).
 pub(crate) struct LiveWorldRenderer {
     // Dynamic tumbling boxes rendered via main `opaque_pipeline`
     prop_vb: wgpu::Buffer,
@@ -1265,12 +1358,27 @@ pub(crate) struct LiveWorldRenderer {
     last_clock_key: Option<([u32; 16], StartClockDisplayState)>,
     clock_shipped_dds_loaded: bool,
 
-    // Emissive car & start-clock light flares rendered with additive blending
+    // Textured emissive car, start-clock & wet-road reflection flares (`sunflare02.dds` + `reflection_flare.tga`)
+    flare_tex_bgl: wgpu::BindGroupLayout,
+    flare_sampler: wgpu::Sampler,
+    flare_tex_bg: wgpu::BindGroup,
     flare_pipeline: wgpu::RenderPipeline,
     flare_vb: wgpu::Buffer,
     flare_ib: wgpu::Buffer,
     flare_verts_cpu: Vec<FlareVertex>,
     active_flare_indices: u32,
+    sunflare_dds_loaded: bool,
+    refl_flare_tga_loaded: bool,
+
+    // Retail ground-conforming under-car drop shadow (`Textures/car_dpshad2.tga`, `RBR!0x00605100..0x006045df`)
+    drop_shadow_tex_bgl: wgpu::BindGroupLayout,
+    drop_shadow_tex_bg: wgpu::BindGroup,
+    drop_shadow_pipeline: wgpu::RenderPipeline,
+    drop_shadow_vb: wgpu::Buffer,
+    drop_shadow_ib: wgpu::Buffer,
+    drop_shadow_verts_cpu: Vec<DropShadowVertex>,
+    drop_shadow_active: bool,
+    drop_shadow_tga_loaded: bool,
 }
 
 /// Computes the `[0.0, 1.0]` intensity attenuation factor for a car light flare given
@@ -1482,13 +1590,56 @@ impl LiveWorldRenderer {
             .copy_from_slice(bytemuck::cast_slice(&clock_idx));
         clock_ib.unmap();
 
+        let flare_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("live_world_clamp_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let flare_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("car_light_flare_tex_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let (flare_tex_bg, sunflare_dds_loaded, refl_flare_tga_loaded) =
+            build_flare_tex_bind_group(device, queue, &flare_tex_bgl, &flare_sampler, game_root);
+
         let flare_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("car_light_flare_shader"),
             source: wgpu::ShaderSource::Wgsl(FLARE_SHADER_WGSL.into()),
         });
         let flare_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("car_light_flare_layout"),
-            bind_group_layouts: &[shadow_frame_bgl],
+            bind_group_layouts: &[shadow_frame_bgl, &flare_tex_bgl],
             push_constant_ranges: &[],
         });
         let flare_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1560,6 +1711,115 @@ impl LiveWorldRenderer {
             .copy_from_slice(bytemuck::cast_slice(&flare_idx));
         flare_ib.unmap();
 
+        let drop_shadow_tex_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("car_drop_shadow_tex_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let (drop_shadow_tex_bg, drop_shadow_tga_loaded) = build_drop_shadow_tex_bind_group(
+            device,
+            queue,
+            &drop_shadow_tex_bgl,
+            &flare_sampler,
+            game_root,
+        );
+        let drop_shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("car_drop_shadow_shader"),
+            source: wgpu::ShaderSource::Wgsl(DROP_SHADOW_SHADER_WGSL.into()),
+        });
+        let drop_shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("car_drop_shadow_layout"),
+            bind_group_layouts: &[shadow_frame_bgl, &drop_shadow_tex_bgl],
+            push_constant_ranges: &[],
+        });
+        let drop_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("car_drop_shadow_pipeline"),
+            layout: Some(&drop_shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &drop_shadow_shader,
+                entry_point: Some("vs_drop_shadow"),
+                buffers: &[DropShadowVertex::LAYOUT],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &drop_shadow_shader,
+                entry_point: Some("fs_drop_shadow"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Cw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: -2,
+                    slope_scale: -1.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                ..Default::default()
+            },
+            multiview: None,
+            cache: None,
+        });
+        let drop_shadow_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("car_drop_shadow_vb"),
+            size: (DROP_SHADOW_VERTS * std::mem::size_of::<DropShadowVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut ds_idx = Vec::with_capacity(DROP_SHADOW_INDICES);
+        for r in 0..(DROP_SHADOW_ROWS - 1) as u32 {
+            for c in 0..(DROP_SHADOW_COLS - 1) as u32 {
+                let i00 = r * DROP_SHADOW_COLS as u32 + c;
+                let i10 = i00 + 1;
+                let i01 = i00 + DROP_SHADOW_COLS as u32;
+                let i11 = i01 + 1;
+                ds_idx.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
+            }
+        }
+        let drop_shadow_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("car_drop_shadow_ib"),
+            size: (ds_idx.len() * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX,
+            mapped_at_creation: true,
+        });
+        drop_shadow_ib
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&ds_idx));
+        drop_shadow_ib.unmap();
+
         Self {
             prop_vb,
             prop_ib,
@@ -1574,11 +1834,24 @@ impl LiveWorldRenderer {
             clock_active: false,
             last_clock_key: None,
             clock_shipped_dds_loaded,
+            flare_tex_bgl,
+            flare_sampler,
+            flare_tex_bg,
             flare_pipeline,
             flare_vb,
             flare_ib,
             flare_verts_cpu: Vec::with_capacity(MAX_LIGHT_FLARES * 4),
             active_flare_indices: 0,
+            sunflare_dds_loaded,
+            refl_flare_tga_loaded,
+            drop_shadow_tex_bgl,
+            drop_shadow_tex_bg,
+            drop_shadow_pipeline,
+            drop_shadow_vb,
+            drop_shadow_ib,
+            drop_shadow_verts_cpu: Vec::with_capacity(DROP_SHADOW_VERTS),
+            drop_shadow_active: false,
+            drop_shadow_tga_loaded,
         }
     }
 
@@ -1726,6 +1999,26 @@ impl LiveWorldRenderer {
             ],
         });
         self.clock_shipped_dds_loaded = clock_shipped_dds_loaded;
+        let (flare_tex_bg, sunflare_dds_loaded, refl_flare_tga_loaded) =
+            build_flare_tex_bind_group(
+                device,
+                queue,
+                &self.flare_tex_bgl,
+                &self.flare_sampler,
+                game_root,
+            );
+        self.flare_tex_bg = flare_tex_bg;
+        self.sunflare_dds_loaded = sunflare_dds_loaded;
+        self.refl_flare_tga_loaded = refl_flare_tga_loaded;
+        let (drop_shadow_tex_bg, drop_shadow_tga_loaded) = build_drop_shadow_tex_bind_group(
+            device,
+            queue,
+            &self.drop_shadow_tex_bgl,
+            &self.flare_sampler,
+            game_root,
+        );
+        self.drop_shadow_tex_bg = drop_shadow_tex_bg;
+        self.drop_shadow_tga_loaded = drop_shadow_tga_loaded;
     }
 
     /// Clears transient per-scene geometry/state when swapping stages via `Renderer::reload_scene`.
@@ -1736,6 +2029,89 @@ impl LiveWorldRenderer {
         self.last_clock_key = None;
         self.flare_verts_cpu.clear();
         self.active_flare_indices = 0;
+        self.drop_shadow_verts_cpu.clear();
+        self.drop_shadow_active = false;
+    }
+
+    /// Rebuilds the `5×9` terrain-conforming retail `Textures/car_dpshad2.tga` under-car drop
+    /// shadow (`RBR!0x00605100..0x006045df`): car-local `x ∈ [-1.0, +1.0]`, `z ∈ [-2.3, +1.9]`,
+    /// upright cull (`car_up.y <= 0`), roll attenuation `asin(car_up.y) * (2/PI)`, height fade
+    /// `clamp(1 - (height - 0.5) * 2, 0, 1)`, and `Car_Deep_Shadow_Alpha`.
+    pub(crate) fn update_car_drop_shadow(
+        &mut self,
+        queue: &wgpu::Queue,
+        body_mat: Mat4,
+        deep_shadow_alpha: f32,
+        ground_grid_override: Option<&[[f32; DROP_SHADOW_COLS]; DROP_SHADOW_ROWS]>,
+        default_ground_y: f32,
+    ) {
+        self.drop_shadow_active = false;
+        if !deep_shadow_alpha.is_finite() || deep_shadow_alpha <= 0.002 {
+            return;
+        }
+        let car_pos = body_mat.w_axis.truncate();
+        if !car_pos.is_finite() || body_mat.w_axis.w < 0.5 {
+            return;
+        }
+        let car_up = body_mat.y_axis.truncate().normalize_or(Vec3::Y);
+        // Upright cull (`RBR!0x00601a9f`): flipped cars emit 0 drop-shadow triangles.
+        if !car_up.is_finite() || car_up.y <= 0.0 {
+            return;
+        }
+        let upright = car_up.y.clamp(0.0, 1.0).asin() * std::f32::consts::FRAC_2_PI;
+        let center_ground_y = ground_grid_override
+            .map_or(default_ground_y, |g| g[DROP_SHADOW_ROWS / 2][DROP_SHADOW_COLS / 2]);
+        let height = car_pos.y - center_ground_y;
+        let height_fade = (1.0 - (height - 0.5) * 2.0).clamp(0.0, 1.0);
+        let final_alpha = deep_shadow_alpha.clamp(0.0, 1.0) * upright * height_fade;
+        if final_alpha <= 0.002 {
+            return;
+        }
+
+        let right_xz = Vec3::new(body_mat.x_axis.x, 0.0, body_mat.x_axis.z).normalize_or(Vec3::X);
+        let raw_back = Vec3::new(body_mat.z_axis.x, 0.0, body_mat.z_axis.z);
+        let back_xz = (raw_back - right_xz * raw_back.dot(right_xz))
+            .normalize_or(Vec3::new(-right_xz.z, 0.0, right_xz.x));
+
+        self.drop_shadow_verts_cpu.clear();
+        for iz in 0..DROP_SHADOW_ROWS {
+            let v = iz as f32 / (DROP_SHADOW_ROWS - 1) as f32;
+            let lz = -2.3 + v * 4.2; // front nose (-2.3 m) -> v=0.0, rear tail (+1.9 m) -> v=1.0
+            for ix in 0..DROP_SHADOW_COLS {
+                let u = ix as f32 / (DROP_SHADOW_COLS - 1) as f32;
+                let lx = -1.0 + u * 2.0; // [-1.0 .. +1.0] m width
+                let wp = car_pos + right_xz * lx + back_xz * lz;
+                let gy = ground_grid_override.map_or(default_ground_y, |g| g[iz][ix]);
+                self.drop_shadow_verts_cpu.push(DropShadowVertex {
+                    position: [wp.x, gy + 0.025, wp.z],
+                    uv: [u, v],
+                    alpha: final_alpha,
+                });
+            }
+        }
+        queue.write_buffer(
+            &self.drop_shadow_vb,
+            0,
+            bytemuck::cast_slice(&self.drop_shadow_verts_cpu),
+        );
+        self.drop_shadow_active = true;
+    }
+
+    pub(crate) fn draw_car_drop_shadow<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        shadow_frame_bg: &'a wgpu::BindGroup,
+    ) -> bool {
+        if !self.drop_shadow_active {
+            return false;
+        }
+        pass.set_pipeline(&self.drop_shadow_pipeline);
+        pass.set_bind_group(0, shadow_frame_bg, &[]);
+        pass.set_bind_group(1, &self.drop_shadow_tex_bg, &[]);
+        pass.set_vertex_buffer(0, self.drop_shadow_vb.slice(..));
+        pass.set_index_buffer(self.drop_shadow_ib.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..DROP_SHADOW_INDICES as u32, 0, 0..1);
+        true
     }
 
     pub(crate) fn draw_start_clock<'a>(
@@ -1848,6 +2224,7 @@ impl LiveWorldRenderer {
                         position: p.to_array(),
                         uv,
                         color: col,
+                        tex_kind: 0.0,
                     });
                 }
                 count += 1;
@@ -1958,6 +2335,7 @@ impl LiveWorldRenderer {
                     position: p.to_array(),
                     uv,
                     color: col,
+                    tex_kind: 0.0,
                 });
             }
             count += 1;
@@ -1993,6 +2371,7 @@ impl LiveWorldRenderer {
                         position: p.to_array(),
                         uv,
                         color: rcol,
+                        tex_kind: 1.0,
                     });
                 }
                 count += 1;
@@ -2044,9 +2423,25 @@ impl LiveWorldRenderer {
         }
         pass.set_pipeline(&self.flare_pipeline);
         pass.set_bind_group(0, shadow_frame_bg, &[]);
+        pass.set_bind_group(1, &self.flare_tex_bg, &[]);
         pass.set_vertex_buffer(0, self.flare_vb.slice(..));
         pass.set_index_buffer(self.flare_ib.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..self.active_flare_indices, 0, 0..1);
+    }
+
+    #[must_use]
+    pub(crate) const fn drop_shadow_shipped_tga_loaded(&self) -> bool {
+        self.drop_shadow_tga_loaded
+    }
+
+    #[must_use]
+    pub(crate) const fn drop_shadow_active(&self) -> bool {
+        self.drop_shadow_active
+    }
+
+    #[must_use]
+    pub(crate) const fn flare_shipped_textures_loaded(&self) -> (bool, bool) {
+        (self.sunflare_dds_loaded, self.refl_flare_tga_loaded)
     }
 
     #[must_use]
@@ -2174,6 +2569,196 @@ fn load_start_clock_digits_rgba(
     fill_rect(ox + 34, 34, ox + 46, 48, lit);
     fill_rect(ox + 34, 80, ox + 46, 94, lit);
     (img, w, h, false)
+}
+
+fn upload_live_rgba8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    srgb: bool,
+) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: if srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        },
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width.max(1) * 4),
+            rows_per_image: Some(height.max(1)),
+        },
+        wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+    );
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn load_sunflare02_rgba(game_root: Option<&Path>) -> (Vec<u8>, u32, u32, bool) {
+    if let Some(root) = game_root {
+        for rel in ["Textures/flare/sunflare02.dds", "Textures/Flare/sunflare02.dds"] {
+            if let Ok(bytes) = std::fs::read(root.join(rel))
+                && let Ok(dds) = DdsImage::parse(&bytes)
+                && let Ok(rgba) = dds.decode_rgba8(0)
+            {
+                return (rgba, dds.width, dds.height, true);
+            }
+        }
+    }
+    let size = 64u32;
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let u = (x as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let v = (y as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let d = u.hypot(v).min(1.0);
+            let core = (-d * d * 7.5).exp();
+            let halo = (1.0 - d).max(0.0).powf(2.2) * 0.65;
+            let val = ((core + halo).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let idx = ((y * size + x) * 4) as usize;
+            out[idx..idx + 4].copy_from_slice(&[val, val, val, 255]);
+        }
+    }
+    (out, size, size, false)
+}
+
+fn load_reflection_flare_rgba(game_root: Option<&Path>) -> (Vec<u8>, u32, u32, bool) {
+    if let Some(root) = game_root {
+        for rel in ["Textures/reflection_flare.tga", "Textures/Reflection_flare.tga"] {
+            if let Ok(bytes) = std::fs::read(root.join(rel))
+                && let Some((w, h, rgba)) = crate::particle_atlas::decode_tga_rgba8(&bytes)
+            {
+                return (rgba, w, h, true);
+            }
+        }
+    }
+    let w = 32u32;
+    let h = 64u32;
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let v = (y as f32 + 0.5) / h as f32;
+        let v_profile = (v / 0.15).clamp(0.0, 1.0) * (1.0 - ((v - 0.15) / 0.65).clamp(0.0, 1.0)).powf(1.8);
+        for x in 0..w {
+            let u = ((x as f32 + 0.5) / w as f32) * 2.0 - 1.0;
+            let horiz = (-u * u * 5.0).exp();
+            let a = ((horiz * v_profile).clamp(0.0, 1.0) * 250.0).round() as u8;
+            let idx = ((y * w + x) * 4) as usize;
+            out[idx..idx + 4].copy_from_slice(&[255, 255, 255, a]);
+        }
+    }
+    (out, w, h, false)
+}
+
+fn load_car_drop_shadow_rgba(game_root: Option<&Path>) -> (Vec<u8>, u32, u32, bool) {
+    if let Some(root) = game_root {
+        for rel in ["Textures/car_dpshad2.tga", "Textures/CAR_DPSHAD2.TGA"] {
+            if let Ok(bytes) = std::fs::read(root.join(rel))
+                && let Some((w, h, rgba)) = crate::particle_atlas::decode_tga_rgba8(&bytes)
+            {
+                return (rgba, w, h, true);
+            }
+        }
+    }
+    let w = 64u32;
+    let h = 128u32;
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let v = (y as f32 + 0.5) / h as f32; // 0 = nose, 1 = tail
+        let half_w = 0.68 + 0.14 * v; // slightly narrower at nose matching retail `car_dpshad2.tga`
+        let dy = ((v - 0.5) / 0.44).abs();
+        for x in 0..w {
+            let dx = (((x as f32 + 0.5) / w as f32) * 2.0 - 1.0).abs() / half_w;
+            let dist = (dx.powf(4.0) + dy.powf(4.0)).powf(0.25);
+            let a = ((1.0 - ((dist - 0.62) / 0.38).clamp(0.0, 1.0)).powf(1.4) * 157.0).round() as u8;
+            let idx = ((y * w + x) * 4) as usize;
+            out[idx..idx + 4].copy_from_slice(&[0, 0, 0, a]);
+        }
+    }
+    (out, w, h, false)
+}
+
+fn build_flare_tex_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    game_root: Option<&Path>,
+) -> (wgpu::BindGroup, bool, bool) {
+    let (sun_rgba, sw, sh, sun_ok) = load_sunflare02_rgba(game_root);
+    let (ref_rgba, rw, rh, ref_ok) = load_reflection_flare_rgba(game_root);
+    let sun_view = upload_live_rgba8(device, queue, "sunflare02_tex", sw, sh, &sun_rgba, true);
+    let ref_view = upload_live_rgba8(device, queue, "reflection_flare_tex", rw, rh, &ref_rgba, true);
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("car_light_flare_tex_bg"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&sun_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&ref_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (bg, sun_ok, ref_ok)
+}
+
+fn build_drop_shadow_tex_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    game_root: Option<&Path>,
+) -> (wgpu::BindGroup, bool) {
+    let (rgba, w, h, ok) = load_car_drop_shadow_rgba(game_root);
+    let view = upload_live_rgba8(device, queue, "car_dpshad2_tex", w, h, &rgba, false);
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("car_drop_shadow_tex_bg"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (bg, ok)
 }
 
 fn append_oriented_box(

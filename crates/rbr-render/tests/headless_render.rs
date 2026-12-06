@@ -254,6 +254,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
 
     // Overhead occluder quad outside camera view (above eye at y = 5.5) casting shadow onto origin.
@@ -299,6 +300,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -390,6 +392,7 @@ fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output(
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
         });
 
         let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -524,6 +527,7 @@ fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -952,6 +956,7 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
 
     // Three elevated occluders above the camera's sightline at near (8 m, cascade 0),
@@ -999,6 +1004,7 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
         });
     }
 
@@ -1154,8 +1160,8 @@ fn p4p1_headlights_night_reflections_windscreen_and_particle_atlas_render_on_gpu
     let mut renderer = Renderer::new_headless(&scene).expect("init P4P1 renderer");
     assert_eq!(
         renderer.shipped_sprite_textures_loaded(),
-        12,
-        "expected all 12 authentic particles.dat + WS_Broken.dds + WS_Snow_add.dds sprite textures loaded"
+        14,
+        "expected all 14 authentic particles.dat + splashcolor.dds + splashalpha.tga + WS_Broken.dds + WS_Snow_add.dds sprite textures loaded"
     );
 
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/renders");
@@ -2637,6 +2643,7 @@ fn fast_s6_1_btb_four_uv_channels_sample_independently_on_gpu() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("4-UV GPU renderer");
@@ -3009,6 +3016,7 @@ fn retail_interior_cockpit_switching_and_pivots_render_zero_extra_pipelines() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
     renderer.reload_scene(&synth);
     assert!(!renderer.has_interior_cockpit());
@@ -3266,6 +3274,7 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
         });
 
         if let Some(a) = alpha_f {
@@ -3321,6 +3330,7 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
             });
         }
         s
@@ -3431,6 +3441,7 @@ fn fnc_cloth_tearing_reset_and_living_world_setpieces_gpu() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
     let pvbase = scene.vertices.len() as u32;
     let pibase = scene.indices.len() as u32;
@@ -3478,6 +3489,7 @@ fn fnc_cloth_tearing_reset_and_living_world_setpieces_gpu() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Clamp,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
     scene.fence_chains.push(FenceClothChainDef {
         span_style,
@@ -3742,6 +3754,7 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Clamp,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
     let mut r_em = Renderer::new_headless(&em_scene).expect("emissive mask renderer");
     let em_cam = Camera::look_at(Vec3::new(0.0, 0.0, 2.2), Vec3::ZERO, 50.0);
@@ -3974,4 +3987,808 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
             "retail XSARA has no RBRHUD gauge and must keep zero emissive mask flags"
         );
     }
+}
+
+#[test]
+fn retail_skydome_clouds_hoffman_preetham_scattering_and_live_switching_gpu() {
+    use rbr_formats::ini::{TrackWeatherPreset, WeatherPresetKind};
+    use rbr_render::Atmosphere;
+
+    // 1. SkyDome Hoffman-Preetham `g = 1.0` looking straight at the sun (`cos_theta = -1.0`):
+    //    must produce zero black/NaN pixels AND match exact `UseFog` + `SkyboxSaturation` fog mix.
+    let mut preset = TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0);
+    preset.greenstein_value = 1.0;
+    preset.use_fog = true;
+    preset.fog_rgb = [0.72, 0.72, 0.72];
+    preset.skybox_saturation = 0.0; // 100% FogRGB whiteout (`127O_N_heavysnow_heavycloud` parity)
+    let mut s_whiteout = SceneData::new();
+    s_whiteout.atmosphere = Atmosphere::from_weather_preset(&preset);
+    s_whiteout.atmosphere.scatter_mode = 1;
+    let sun_dir = Vec3::from(s_whiteout.atmosphere.scattering.sun_dir_c41).normalize();
+    let cam_at_sun = Camera::look_at(Vec3::ZERO, sun_dir * 50.0, 60.0);
+
+    let mut r_sky = Renderer::new_headless(&s_whiteout).expect("sky renderer");
+    r_sky.set_sun_flares_enabled(false);
+    let img_fog0 = r_sky.render_to_rgba8(64, 64, &cam_at_sun).expect("render sat=0");
+    let center = ((32 * 64 + 32) * 4) as usize;
+    let want_fog = (0.72f32 * 255.0).round() as i32;
+    for ch in 0..3 {
+        assert!(
+            (i32::from(img_fog0[center + ch]) - want_fog).abs() <= 6,
+            "UseFog=true, SkyboxSaturation=0.0 must output exact FogRGB (~{want_fog}), got {:?}",
+            &img_fog0[center..center + 3]
+        );
+    }
+
+    // Compare `UseFog=true, SkyboxSaturation=1.0` against `UseFog=false` looking directly at sun (g=1.0).
+    let mut p_sat1 = preset.clone();
+    p_sat1.skybox_saturation = 1.0;
+    r_sky.set_weather_preset(&p_sat1);
+    let img_sat1 = r_sky.render_to_rgba8(64, 64, &cam_at_sun).expect("render sat=1");
+
+    let mut p_nofog = preset.clone();
+    p_nofog.use_fog = false;
+    p_nofog.skybox_saturation = 0.0;
+    r_sky.set_weather_preset(&p_nofog);
+    let img_nofog = r_sky.render_to_rgba8(64, 64, &cam_at_sun).expect("render nofog");
+    assert_eq!(
+        count_diff_pixels(&img_sat1, &img_nofog, 2),
+        0,
+        "SkyboxSaturation=1.0 with UseFog=true must equal UseFog=false bit-for-bit"
+    );
+    // Verify zero NaN/black pixels on the sun disc when Greenstein_Value == 1.0!
+    assert!(
+        img_nofog
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[0] > 0 || px[1] > 0 || px[2] > 0),
+        "g=1.0 at cos_theta=-1.0 must produce zero NaN/black pixels across the sky dome"
+    );
+
+    // 2. Real shipped `Maps/track-41_M` + `Maps/Clouds.lbs`: camera-follow translation invariance
+    //    AND zero-rebuild live `B`-key switching (`Us_clear` -> `Us_overcast` -> `Us_precipitation`).
+    let Some(root) = game_root() else {
+        return;
+    };
+    if !root.join("Maps/track-41_M.lbs").is_file() || !root.join("Maps/Clouds.lbs").is_file() {
+        return;
+    }
+    let stage = load_stage(&root, &StageLoadOptions::new("Maps/track-41_M"))
+        .expect("load track-41_M");
+    let mut r_stage = Renderer::new_headless(&stage).expect("stage renderer");
+    r_stage.set_sun_flares_enabled(false);
+    let base_pipes = r_stage.pipelines_compiled();
+
+    let max_stage_y = stage
+        .draws
+        .iter()
+        .filter(|d| d.cloud_name.is_none())
+        .map(|d| d.bounds_max.y)
+        .filter(|y| y.is_finite())
+        .fold(0.0_f32, f32::max);
+    let cam_y = max_stage_y + 200.0;
+    let cam_up_a = Camera::look_at_with_up(
+        Vec3::new(0.0, cam_y, 0.0),
+        Vec3::new(0.0, cam_y + 100.0, 0.01),
+        Vec3::Z,
+        65.0,
+    );
+    let cam_up_b = Camera::look_at_with_up(
+        Vec3::new(500.0, cam_y, 500.0),
+        Vec3::new(500.0, cam_y + 100.0, 500.01),
+        Vec3::Z,
+        65.0,
+    );
+    let sky_a = r_stage.render_to_rgba8(64, 64, &cam_up_a).expect("cloud at origin");
+    let sky_b = r_stage.render_to_rgba8(64, 64, &cam_up_b).expect("cloud at +500m");
+    let diff_ab = count_diff_pixels(&sky_a, &sky_b, 4);
+    assert!(
+        diff_ab < 64,
+        "camera-following Clouds.lbs dome (models[19]) must stay centered overhead after +500m shift (diff={diff_ab}, cam_y={cam_y:.1})"
+    );
+
+    let mut p_overcast = TrackWeatherPreset::default_for(WeatherPresetKind::Overcast, 0.0);
+    p_overcast.cloud_name = "Us_overcast".to_string();
+    r_stage.set_weather_preset(&p_overcast);
+    let sky_overcast = r_stage.render_to_rgba8(64, 64, &cam_up_a).expect("cloud overcast");
+    assert!(
+        count_diff_pixels(&sky_a, &sky_overcast, 6) > 200,
+        "live set_weather_preset must switch active Clouds.lbs dome & scattering visibly"
+    );
+    assert_eq!(
+        r_stage.pipelines_compiled(),
+        base_pipes,
+        "live cloud/weather switching must compile 0 new pipelines"
+    );
+}
+
+#[test]
+fn retail_foliage_sway_lockstep_and_rl_anim_uv_scroll_gpu() {
+    // 1. Swaying `LbsFoliageSway` cutout quad (`amp=1, freq=2`) + rigid `amp=0` quad with poisoned
+    //    `freq = 3.11e36`: advancing `t = 0 -> PI/2` shifts swaying canopy cleanly with 0 depth cracks
+    //    and 0 NaN corruption on rigid geometry, while directional shadow follows in lockstep.
+    let mut s = SceneData::new();
+    s.atmosphere.sky_horizon = [0.04, 0.05, 0.08];
+    s.atmosphere.sky_zenith = [0.02, 0.03, 0.06];
+    let green_tex = s.push_texture(TextureAsset::solid_rgba("leaf_green", [40, 210, 60, 255]));
+    let red_tex = s.push_texture(TextureAsset::solid_rgba("trunk_red", [220, 45, 45, 255]));
+    // Split 2x1 animated texture: left = bright blue, right = bright yellow.
+    let anim_tex = s.push_texture(TextureAsset::Rgba8 {
+        name: "anim_split".to_string(),
+        width: 2,
+        height: 1,
+        data: vec![20, 80, 240, 255, 245, 220, 20, 255],
+    });
+
+    // Swaying foliage quad centered at x = -0.5, z = 4.0 (amp = 1.0 -> dx = ±0.075 m, freq = 2.0).
+    let sv0 = s.vertices.len() as u32;
+    for p in [
+        [-0.9, -0.5, 4.0],
+        [-0.1, -0.5, 4.0],
+        [-0.1, 0.5, 4.0],
+        [-0.9, 0.5, 4.0],
+    ] {
+        s.vertices.push(GpuVertex {
+            position: p,
+            normal: [0.0, 0.0, -1.0],
+            color: [1.0; 4],
+            uv0: [0.5, 0.5],
+            uv1: [0.5, 0.5],
+            uv2: [1.0, 2.0], // amp=1.0, freq=2.0
+            uv3: [0.0, 0.0], // phase=0.0
+            weights: [0.0, 0.0],
+        });
+    }
+    let si0 = s.indices.len() as u32;
+    s.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    s.draws.push(DrawSurface {
+        layer: RenderLayer::Cutout,
+        vertex_offset: sv0,
+        first_index: si0,
+        index_count: 6,
+        tex0: green_tex,
+        btb_shader_mode: BtbShaderMode::LbsFoliageSway,
+        alpha_cutout: true,
+        alpha_ref: 0.5,
+        ..DrawSurface::default()
+    });
+
+    // Rigid trunk quad at x = +0.5 with `amp = 0.0` AND poisoned `freq = 3.11e36` (WGSL NaN guard!).
+    let rv0 = s.vertices.len() as u32;
+    for p in [
+        [0.1, -0.5, 4.0],
+        [0.9, -0.5, 4.0],
+        [0.9, 0.5, 4.0],
+        [0.1, 0.5, 4.0],
+    ] {
+        s.vertices.push(GpuVertex {
+            position: p,
+            normal: [0.0, 0.0, -1.0],
+            color: [1.0; 4],
+            uv0: [0.5, 0.5],
+            uv1: [0.5, 0.5],
+            uv2: [0.0, 3.11e36],
+            uv3: [0.0, 0.0],
+            weights: [0.0, 0.0],
+        });
+    }
+    let ri0 = s.indices.len() as u32;
+    s.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    s.draws.push(DrawSurface {
+        layer: RenderLayer::Cutout,
+        vertex_offset: rv0,
+        first_index: ri0,
+        index_count: 6,
+        tex0: red_tex,
+        btb_shader_mode: BtbShaderMode::LbsFoliageSway,
+        alpha_cutout: true,
+        alpha_ref: 0.5,
+        ..DrawSurface::default()
+    });
+
+    // Animated `RL*Anim` quad at bottom center scrolling UV0 by +0.5/s.
+    let av0 = s.vertices.len() as u32;
+    for p in [
+        [-0.8, -1.6, 4.0],
+        [0.8, -1.6, 4.0],
+        [0.8, -0.7, 4.0],
+        [-0.8, -0.7, 4.0],
+    ] {
+        s.vertices.push(GpuVertex {
+            position: p,
+            normal: [0.0, 0.0, -1.0],
+            color: [1.0; 4],
+            uv0: [0.25, 0.5],
+            uv1: [0.25, 0.5],
+            uv2: [0.25, 0.5],
+            uv3: [0.25, 0.5],
+            weights: [0.0, 0.0],
+        });
+    }
+    let ai0 = s.indices.len() as u32;
+    // CW front-facing for Left-Handed camera looking along +Z (`opaque_pipeline` has Back culling).
+    s.indices.extend_from_slice(&[0, 3, 2, 0, 2, 1]);
+    s.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        vertex_offset: av0,
+        first_index: ai0,
+        index_count: 6,
+        tex0: anim_tex,
+        uv_scroll_01: [0.5, 0.0, 0.0, 0.0],
+        ..DrawSurface::default()
+    });
+
+    let cam = Camera::look_at(Vec3::new(0.0, -0.3, 0.0), Vec3::new(0.0, -0.3, 4.0), 50.0);
+    let mut r = Renderer::new_headless(&s).expect("sway+anim renderer");
+    r.set_sim_time(0.0);
+    let f0 = r.render_to_rgba8(128, 128, &cam).expect("t=0");
+    // At t = PI/2 with freq = 2.0, cos(PI) = -1 -> dx shifts from +0.075 to -0.075 (0.15 m shift!)
+    // At t = 1.0, RL*Anim uv0.x shifts from 0.25 (blue) -> 0.75 (yellow)!
+    r.set_sim_time(std::f32::consts::FRAC_PI_2);
+    let f_sway = r.render_to_rgba8(128, 128, &cam).expect("t=PI/2");
+    r.set_sim_time(1.0);
+    let f_anim = r.render_to_rgba8(128, 128, &cam).expect("t=1.0");
+
+    // Verify swaying green canopy moved horizontally across the left half (x in 20..64, y in 20..70).
+    let mut sway_green_delta = 0usize;
+    let mut rigid_red_pixels = 0usize;
+    for y in 25..75 {
+        for x in 15..64 {
+            let i = (y * 128 + x) * 4;
+            if f0[i + 1].abs_diff(f_sway[i + 1]) > 40 {
+                sway_green_delta += 1;
+            }
+        }
+        for x in 68..112 {
+            let i = (y * 128 + x) * 4;
+            if f_sway[i] > 120 && f_sway[i + 1] < 80 {
+                rigid_red_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        sway_green_delta >= 20,
+        "LbsFoliageSway must displace swaying foliage cleanly across Equal-depth prepass (delta={sway_green_delta})"
+    );
+    assert!(
+        rigid_red_pixels > 200,
+        "rigid amp=0 vertices with freq=3.11e36 must stay intact and NaN-free (red_px={rigid_red_pixels})"
+    );
+
+    // Verify RL*Anim quad at bottom-center flipped from blue (t=0) to yellow (t=1.0).
+    let anim_px = (102 * 128 + 64) * 4;
+    assert!(
+        f0[anim_px + 2] > f0[anim_px] + 60,
+        "RL*Anim at t=0 should sample blue half, got {:?}",
+        &f0[anim_px..anim_px + 3]
+    );
+    assert!(
+        f_anim[anim_px] > f_anim[anim_px + 2] + 60,
+        "RL*Anim at t=1.0 (+0.5/s scroll) should sample yellow half, got {:?}",
+        &f_anim[anim_px..anim_px + 3]
+    );
+}
+
+#[test]
+fn retail_rbrhud_windscreen_opacity_car_classes_beckmann_and_water_reflections_gpu() {
+    use rbr_render::{
+        CAR_SHADER_CLASS_INT_GLASS, CAR_SHADER_CLASS_PAINT, CAR_SHADER_CLASS_RIM_LIGHT,
+        CAR_SHADER_CLASS_SHIFT, CAR_SHADER_CLASS_TEXTURE, CAR_WEAR_FLAG_HEMI_AMBIENT,
+        WindscreenShaderParams,
+    };
+
+    // 1. RBRHUD `CarGlassInternal.pso` windscreen opacity + threshold + zero specular/EnvCube/fog.
+    let mut ws_scene = SceneData::new();
+    ws_scene.atmosphere.use_fog = true;
+    ws_scene.atmosphere.fog_start = 0.1;
+    ws_scene.atmosphere.fog_end = 1.0;
+    ws_scene.atmosphere.fog_density = 0.92;
+    ws_scene.atmosphere.fog_color = [0.95, 0.1, 0.95];
+    let bg_tex = ws_scene.push_texture(TextureAsset::solid_rgba("bg_green", [20, 220, 40, 255]));
+    // 2x1 windscreen texture: left = translucent tint (alpha=102 ~ 0.40), right = opaque sunstrip (alpha=235 ~ 0.92).
+    let ws_tex = ws_scene.push_texture(TextureAsset::Rgba8 {
+        name: "ws_split".to_string(),
+        width: 2,
+        height: 1,
+        data: vec![12, 12, 18, 102, 12, 12, 18, 235],
+    });
+    // Green backdrop at z=4.
+    let bv0 = ws_scene.vertices.len() as u32;
+    for p in [[-4.0, -4.0, 4.0], [4.0, -4.0, 4.0], [4.0, 4.0, 4.0], [-4.0, 4.0, 4.0]] {
+        ws_scene.vertices.push(GpuVertex {
+            position: p,
+            normal: [0.0, 0.0, -1.0],
+            color: [1.0; 4],
+            uv0: [0.5, 0.5],
+            uv1: [0.5, 0.5],
+            uv2: [0.5, 0.5],
+            uv3: [0.5, 0.5],
+            weights: [0.0, 0.0],
+        });
+    }
+    let bi0 = ws_scene.indices.len() as u32;
+    ws_scene.indices.extend_from_slice(&[0, 3, 2, 0, 2, 1]);
+    ws_scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        vertex_offset: bv0,
+        first_index: bi0,
+        index_count: 6,
+        tex0: bg_tex,
+        specular_color: [1.0, 1.0, 1.0],
+        emissive_boost: 1.0, // self-lit bright green background
+        car_wear_flags: 128, // no fog on background reference
+        ..DrawSurface::default()
+    });
+    // Left half (`u=0.25`, exact `alpha=0.40 < 0.85`) and right half (`u=0.75`, exact `alpha=0.92 >= 0.85`)
+    // as two clean sub-quads so linear texture filtering never blurs across the 0.85 threshold.
+    let wv0 = ws_scene.vertices.len() as u32;
+    for (x0, x1, u) in [(-1.5, -0.05, 0.25_f32), (0.05, 1.5, 0.75_f32)] {
+        for p in [[x0, -1.5, 2.0], [x1, -1.5, 2.0], [x1, 1.5, 2.0], [x0, 1.5, 2.0]] {
+            ws_scene.vertices.push(GpuVertex {
+                position: p,
+                normal: [0.0, 0.0, -1.0],
+                color: [1.0; 4],
+                uv0: [u, 0.5],
+                uv1: [u, 0.5],
+                uv2: [u, 0.5],
+                uv3: [u, 0.5],
+                weights: [0.0, 0.0],
+            });
+        }
+    }
+    let wi0 = ws_scene.indices.len() as u32;
+    ws_scene
+        .indices
+        .extend_from_slice(&[0, 3, 2, 0, 2, 1, 4, 7, 6, 4, 6, 5]);
+    ws_scene.draws.push(DrawSurface {
+        layer: RenderLayer::Transparent,
+        vertex_offset: wv0,
+        first_index: wi0,
+        index_count: 12,
+        tex0: ws_tex,
+        lit: true,
+        shininess: 14.0,
+        car_wear_flags: (CAR_SHADER_CLASS_INT_GLASS << CAR_SHADER_CLASS_SHIFT) | 128,
+        ..DrawSurface::default()
+    });
+
+    let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 4.0), 60.0);
+    let mut r_ws = Renderer::new_headless(&ws_scene).expect("ws renderer");
+    r_ws.set_cockpit_interior_mode(true);
+    r_ws.set_shadows_enabled(false);
+    // Baseline opacity = 1.0: left glass dims green slightly, right opaque sunstrip is nearly black.
+    r_ws.set_windscreen_params(Some(WindscreenShaderParams {
+        opacity: 1.0,
+        transparency_threshold: 0.85,
+        transparent_regions_only: true,
+    }));
+    let img_op1 = r_ws.render_to_rgba8(64, 64, &cam).expect("op=1.0");
+    // Opacity = 0.0 with transparent_regions_only = true: left glass turns 100% clear (bright green),
+    // while right opaque sunstrip (0.92 >= 0.85) stays dark!
+    r_ws.set_windscreen_params(Some(WindscreenShaderParams {
+        opacity: 0.0,
+        transparency_threshold: 0.85,
+        transparent_regions_only: true,
+    }));
+    let img_op0_only = r_ws.render_to_rgba8(64, 64, &cam).expect("op=0 only");
+    // Opacity = 0.0 with transparent_regions_only = false: BOTH halves turn clear!
+    r_ws.set_windscreen_params(Some(WindscreenShaderParams {
+        opacity: 0.0,
+        transparency_threshold: 0.85,
+        transparent_regions_only: false,
+    }));
+    let img_op0_all = r_ws.render_to_rgba8(64, 64, &cam).expect("op=0 all");
+
+    let left_px = (32 * 64 + 16) * 4;
+    let right_px = (32 * 64 + 48) * 4;
+    assert!(
+        img_op0_only[left_px + 1] > img_op1[left_px + 1] + 25,
+        "RBRHUD opacity=0 must make translucent windscreen region clearer (op1={}, op0={})",
+        img_op1[left_px + 1],
+        img_op0_only[left_px + 1]
+    );
+    assert!(
+        img_op0_only[right_px + 1].abs_diff(img_op1[right_px + 1]) <= 4,
+        "transparentRegionsOnly=true must preserve opaque sunstrip (alpha=0.92 >= 0.85): op1={}, op0={}",
+        img_op1[right_px + 1],
+        img_op0_only[right_px + 1]
+    );
+    assert!(
+        img_op0_all[right_px + 1] > img_op0_only[right_px + 1] + 80,
+        "transparentRegionsOnly=false must also clear opaque sunstrip (only={}, all={})",
+        img_op0_only[right_px + 1],
+        img_op0_all[right_px + 1]
+    );
+
+    // 2. Retail `CarPaint` `tex0.a` clearcoat mask + `CarRim` vs `CarTextureNoDirt` specular/EnvCube routing.
+    let mut car_s = SceneData::new();
+    car_s.atmosphere.sun_to_dir = Vec3::new(0.0, 0.0, -1.0);
+    car_s.atmosphere.ambient_color = [0.2, 0.2, 0.2];
+    car_s.atmosphere.diffuse_color = [0.2, 0.2, 0.2];
+    car_s.atmosphere.sky_horizon = [0.95, 0.95, 0.95];
+    car_s.atmosphere.sky_zenith = [0.95, 0.95, 0.95];
+    let matte_tex = car_s.push_texture(TextureAsset::solid_rgba("paint_matte", [28, 28, 28, 0]));
+    let gloss_tex = car_s.push_texture(TextureAsset::solid_rgba("paint_gloss", [28, 28, 28, 255]));
+    let add_quad = |s: &mut SceneData, x0: f32, x1: f32, tex: usize, flags: u32, shin: f32| {
+        let v0 = s.vertices.len() as u32;
+        for p in [[x0, -1.0, 4.0], [x1, -1.0, 4.0], [x1, 1.0, 4.0], [x0, 1.0, 4.0]] {
+            s.vertices.push(GpuVertex {
+                position: p,
+                normal: [0.0, 0.0, -1.0],
+                color: [1.0; 4],
+                uv0: [0.5, 0.5],
+                uv1: [0.5, 0.5],
+                uv2: [0.5, 0.5],
+                uv3: [0.5, 0.5],
+                weights: [0.0, 0.0],
+            });
+        }
+        let i0 = s.indices.len() as u32;
+        s.indices.extend_from_slice(&[0, 3, 2, 0, 2, 1]);
+        s.draws.push(DrawSurface {
+            layer: RenderLayer::Opaque,
+            vertex_offset: v0,
+            first_index: i0,
+            index_count: 6,
+            tex0: tex,
+            lit: true,
+            shininess: shin,
+            car_wear_flags: flags,
+            ..DrawSurface::default()
+        });
+    };
+    add_quad(
+        &mut car_s,
+        -2.0,
+        -1.0,
+        matte_tex,
+        (CAR_SHADER_CLASS_PAINT << CAR_SHADER_CLASS_SHIFT) | CAR_WEAR_FLAG_HEMI_AMBIENT,
+        68.0,
+    );
+    add_quad(
+        &mut car_s,
+        -1.0,
+        0.0,
+        gloss_tex,
+        (CAR_SHADER_CLASS_PAINT << CAR_SHADER_CLASS_SHIFT) | CAR_WEAR_FLAG_HEMI_AMBIENT,
+        68.0,
+    );
+    add_quad(
+        &mut car_s,
+        0.0,
+        1.0,
+        gloss_tex,
+        CAR_SHADER_CLASS_RIM_LIGHT << CAR_SHADER_CLASS_SHIFT,
+        48.0,
+    );
+    add_quad(
+        &mut car_s,
+        1.0,
+        2.0,
+        gloss_tex,
+        CAR_SHADER_CLASS_TEXTURE << CAR_SHADER_CLASS_SHIFT,
+        48.0,
+    );
+    let mut r_mat = Renderer::new_headless(&car_s).expect("car class renderer");
+    r_mat.set_shadows_enabled(false);
+    let img_mat = r_mat.render_to_rgba8(128, 64, &cam).expect("render car classes");
+    let px_matte = (32 * 128 + 22) * 4;
+    let px_gloss = (32 * 128 + 50) * 4;
+    let px_rim = (32 * 128 + 78) * 4;
+    let px_tex = (32 * 128 + 106) * 4;
+    assert_eq!(
+        img_mat[px_matte + 3],
+        255,
+        "CarPaint with tex0.a=0 clearcoat mask must keep opaque framebuffer alpha=255"
+    );
+    assert!(
+        img_mat[px_gloss] > img_mat[px_matte] + 40,
+        "CarPaint tex0.a=1 glossy paint must reflect/highlight dramatically brighter than tex0.a=0 matte trim (matte={}, gloss={})",
+        img_mat[px_matte],
+        img_mat[px_gloss]
+    );
+    assert!(
+        img_mat[px_rim] > img_mat[px_tex] + 35,
+        "CarRim specular-only must highlight at sun half-angle while CarTexture stays matte (rim={}, tex={})",
+        img_mat[px_rim],
+        img_mat[px_tex]
+    );
+
+    // 3. Shipped reflection-bearing stage (`Maps/track-44_E` or `Maps/track-71_M`): `.lbs` `(1, 7)`
+    //    `reflection_faces` emit opaque draws beneath translucent `LbsWater` (`base_color == [1; 4]`).
+    if let Some(root) = game_root() {
+        for stage_rel in ["Maps/track-44_E", "Maps/track-71_M"] {
+            if !root.join(format!("{stage_rel}.lbs")).is_file() {
+                continue;
+            }
+            let st = load_stage(&root, &StageLoadOptions::new(stage_rel)).expect("load water stage");
+            let water_draws: Vec<&DrawSurface> = st
+                .draws
+                .iter()
+                .filter(|d| d.btb_shader_mode == BtbShaderMode::LbsWater)
+                .collect();
+            assert!(!water_draws.is_empty(), "{stage_rel} must emit LbsWater draws");
+            for wd in water_draws {
+                assert_eq!(
+                    wd.base_color, [1.0, 1.0, 1.0, 1.0],
+                    "{stage_rel} water draw must use un-tinted retail [1,1,1,1] base_color"
+                );
+            }
+            break;
+        }
+    }
+}
+
+#[test]
+fn retail_car_drop_shadow_classic_shadow_mode_sun_flares_and_water_splash_sheets_gpu() {
+    use glam::Mat4;
+    use rbr_formats::ini::{TrackWeatherPreset, WeatherPresetKind};
+    use rbr_render::ShadowMode;
+
+    let Some(root) = game_root() else {
+        return;
+    };
+
+    // 1. Under-car ground-conforming drop shadow (`Textures/car_dpshad2.tga`):
+    //    darkens bright ground under chassis, respects `Car_Deep_Shadow_Alpha`, jump height > 1.0 m,
+    //    and 180° inverted upright cull.
+    let mut ds_scene = SceneData::new();
+    ds_scene.game_root = Some(root.clone());
+    ds_scene.car_is_dynamic = true;
+    ds_scene.car_initial_body_matrix = Mat4::IDENTITY;
+    ds_scene.atmosphere.car_deep_shadow_alpha = 1.0;
+    let gv0 = ds_scene.vertices.len() as u32;
+    for p in [[-6.0, 0.0, -6.0], [-6.0, 0.0, 6.0], [6.0, 0.0, 6.0], [6.0, 0.0, -6.0]] {
+        ds_scene.vertices.push(GpuVertex {
+            position: p,
+            normal: [0.0, 1.0, 0.0],
+            color: [1.0; 4],
+            uv0: [0.5, 0.5],
+            uv1: [0.5, 0.5],
+            uv2: [0.5, 0.5],
+            uv3: [0.5, 0.5],
+            weights: [0.0, 0.0],
+        });
+    }
+    let gi0 = ds_scene.indices.len() as u32;
+    ds_scene.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    ds_scene.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        vertex_offset: gv0,
+        first_index: gi0,
+        index_count: 6,
+        tex0: 0,
+        base_color: [0.85, 0.85, 0.85, 1.0],
+        ..DrawSurface::default()
+    });
+    let mut r_ds = Renderer::new_headless(&ds_scene).expect("drop shadow renderer");
+    r_ds.set_shadows_enabled(false);
+    r_ds.set_sun_flares_enabled(false);
+    assert!(
+        r_ds.car_drop_shadow_shipped_tga_loaded(),
+        "Textures/car_dpshad2.tga must decode from out/rbr_game"
+    );
+    assert_eq!(
+        r_ds.sun_flare_shipped_dds_loaded(),
+        4,
+        "all 4 Textures/flare/{{sunflare02,flare02,flare03,flare04}}.dds must decode"
+    );
+    assert_eq!(
+        r_ds.flare_shipped_textures_loaded(),
+        (true, true),
+        "both sunflare02.dds and reflection_flare.tga must decode"
+    );
+
+    let cam_top = Camera::look_at_with_up(
+        Vec3::new(0.0, 6.0, -0.01),
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::Z,
+        55.0,
+    );
+    r_ds.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    let img_grounded = r_ds.render_to_rgba8(64, 64, &cam_top).expect("grounded drop shadow");
+    assert!(r_ds.car_drop_shadow_active());
+
+    // Lift car +1.25 m (> 1.0 m jump fade cutoff) -> drop shadow vanishes completely!
+    r_ds.set_vehicle_pose(
+        Mat4::from_translation(Vec3::new(0.0, 1.25, 0.0)),
+        [0.0; 4],
+        [0.0; 4],
+        [0.0; 4],
+    );
+    let img_airborne = r_ds.render_to_rgba8(64, 64, &cam_top).expect("airborne jump");
+    assert!(!r_ds.car_drop_shadow_active());
+
+    // Roll car 180° upside down -> upright cull suppresses drop shadow!
+    r_ds.set_vehicle_pose(
+        Mat4::from_rotation_z(std::f32::consts::PI),
+        [0.0; 4],
+        [0.0; 4],
+        [0.0; 4],
+    );
+    let img_flipped = r_ds.render_to_rgba8(64, 64, &cam_top).expect("flipped car");
+    assert!(!r_ds.car_drop_shadow_active());
+
+    let c_idx = (32 * 64 + 32) * 4;
+    assert!(
+        img_grounded[c_idx] + 35 < img_airborne[c_idx],
+        "car_dpshad2.tga must visibly darken ground under grounded chassis (grounded={}, airborne={})",
+        img_grounded[c_idx],
+        img_airborne[c_idx]
+    );
+    assert_eq!(
+        count_diff_pixels(&img_airborne, &img_flipped, 2),
+        0,
+        "airborne (>1m) and upside-down (180 deg) must both suppress drop shadow cleanly"
+    );
+
+    // `Car_Deep_Shadow_Alpha = 0.0` suppresses drop shadow even while grounded.
+    let mut p_zero_deep = TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0);
+    p_zero_deep.car_deep_shadow_alpha = 0.0;
+    r_ds.set_weather_preset(&p_zero_deep);
+    r_ds.set_vehicle_pose(Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    let img_zero_deep = r_ds.render_to_rgba8(64, 64, &cam_top).expect("zero deep alpha");
+    assert!(!r_ds.car_drop_shadow_active());
+    assert_eq!(count_diff_pixels(&img_zero_deep, &img_airborne, 2), 0);
+
+    // 2. `ShadowMode::RetailClassic` skips cascades 1 & 2 (car-only cascade 0) and skips ALL
+    //    shadow cascades (`[0, 0, 0]`) when `Car_Shadow_Alpha == 0.0` (overcast).
+    if root.join("Maps/track-41_M.lbs").is_file() && root.join("Cars/xsara/xsara.sgc").is_file() {
+        let mut st = load_stage(&root, &StageLoadOptions::new("Maps/track-41_M"))
+            .expect("load track-41_M");
+        let mut co = CarLoadOptions::new("Cars/xsara/xsara.sgc");
+        co.dynamic_car = true;
+        load_car_into_scene(&root, &co, &mut st).expect("load xsara");
+        let mut r_cls = Renderer::new_headless(&st).expect("classic renderer");
+        assert_eq!(r_cls.shadow_mode(), ShadowMode::RetailClassic);
+        let cam_st = Camera::look_at(
+            st.start_pose.position - st.start_pose.forward * 6.0 + Vec3::Y * 2.5,
+            st.start_pose.position + Vec3::Y * 0.8,
+            55.0,
+        );
+        let mut p_sun = TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0);
+        p_sun.car_shadow_alpha = 0.30;
+        r_cls.set_weather_preset(&p_sun);
+        let _ = r_cls.render_to_rgba8(64, 64, &cam_st).expect("sunny classic");
+        let sunny_draws = r_cls.last_frame_stats().shadow_cascade_draws;
+        assert!(
+            sunny_draws[0] > 0 && sunny_draws[1] == 0 && sunny_draws[2] == 0,
+            "RetailClassic sunny must cast car-only cascade 0 (draws={sunny_draws:?})"
+        );
+        let mut p_ov = TrackWeatherPreset::default_for(WeatherPresetKind::Overcast, 0.0);
+        p_ov.car_shadow_alpha = 0.0;
+        r_cls.set_weather_preset(&p_ov);
+        let _ = r_cls.render_to_rgba8(64, 64, &cam_st).expect("overcast classic");
+        assert_eq!(
+            r_cls.last_frame_stats().shadow_cascade_draws,
+            [0, 0, 0],
+            "RetailClassic with Car_Shadow_Alpha=0.0 must emit 0 shadow cascade draws"
+        );
+    }
+
+    // 3. `Misc/PCFlares.ini` sun lens-flare chain + same-frame 20×20 depth-buffer occlusion & overcast gate.
+    let make_flare_scene = |with_occluder: bool, shadow_alpha: f32| -> SceneData {
+        let mut s = SceneData::new();
+        s.game_root = Some(root.clone());
+        s.atmosphere.sun_to_dir = Vec3::new(0.18, 0.20, 0.96).normalize();
+        s.atmosphere.car_shadow_alpha = shadow_alpha;
+        s.atmosphere.sky_horizon = [0.05, 0.08, 0.14];
+        s.atmosphere.sky_zenith = [0.02, 0.04, 0.08];
+        if with_occluder {
+            let v0 = s.vertices.len() as u32;
+            // Opaque wall blocking the sun's 20×20 patch in screen space.
+            for p in [[-4.0, -4.0, 5.0], [4.0, -4.0, 5.0], [4.0, 4.0, 5.0], [-4.0, 4.0, 5.0]] {
+                s.vertices.push(GpuVertex {
+                    position: p,
+                    normal: [0.0, 0.0, -1.0],
+                    color: [0.1, 0.1, 0.1, 1.0],
+                    uv0: [0.5, 0.5],
+                    uv1: [0.5, 0.5],
+                    uv2: [0.5, 0.5],
+                    uv3: [0.5, 0.5],
+                    weights: [0.0, 0.0],
+                });
+            }
+            let i0 = s.indices.len() as u32;
+            s.indices.extend_from_slice(&[0, 3, 2, 0, 2, 1]);
+            s.draws.push(DrawSurface {
+                layer: RenderLayer::Opaque,
+                vertex_offset: v0,
+                first_index: i0,
+                index_count: 6,
+                tex0: 0,
+                base_color: [0.05, 0.05, 0.05, 1.0],
+                ..DrawSurface::default()
+            });
+        }
+        s
+    };
+    let cam_sun = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0), 60.0);
+    let mut r_fl_open = Renderer::new_headless(&make_flare_scene(false, 0.35)).expect("flare open");
+    r_fl_open.set_sun_flares_enabled(true);
+    let img_fl_open = r_fl_open.render_to_rgba8(128, 128, &cam_sun).expect("render flare open");
+
+    let mut r_fl_occ = Renderer::new_headless(&make_flare_scene(true, 0.35)).expect("flare occ");
+    r_fl_occ.set_sun_flares_enabled(true);
+    let img_fl_occ = r_fl_occ.render_to_rgba8(128, 128, &cam_sun).expect("render flare occ");
+
+    let mut r_fl_ov = Renderer::new_headless(&make_flare_scene(false, 0.0)).expect("flare overcast");
+    r_fl_ov.set_sun_flares_enabled(true);
+    let img_fl_ov = r_fl_ov.render_to_rgba8(128, 128, &cam_sun).expect("render flare overcast");
+
+    let avg_luma = |buf: &[u8]| -> f32 {
+        let mut sum = 0.0f32;
+        for px in buf.as_chunks::<4>().0 {
+            sum += 0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]);
+        }
+        sum / (buf.len() / 4) as f32
+    };
+    let l_open = avg_luma(&img_fl_open);
+    let l_occ = avg_luma(&img_fl_occ);
+    let l_ov = avg_luma(&img_fl_ov);
+    assert!(
+        l_open > l_ov + 18.0,
+        "unoccluded sun flare + dazzle must visibly lift frame vs overcast Car_Shadow_Alpha=0 (open={l_open:.1}, ov={l_ov:.1})"
+    );
+    assert!(
+        l_occ + 18.0 < l_open,
+        "20x20 depth-buffer occlusion wall must extinguish sun flare + dazzle (open={l_open:.1}, occ={l_occ:.1})"
+    );
+
+    // 4. 8 Twin-Curtain 3D Water-Crossing Splash Ribbons (`SplashColor.dds` + `SplashAlpha.tga`):
+    let mut sp_scene = SceneData::new();
+    sp_scene.game_root = Some(root);
+    let mut r_sp = Renderer::new_headless(&sp_scene).expect("splash renderer");
+    r_sp.set_sun_flares_enabled(false);
+    let cam_sp = Camera::look_at(Vec3::new(0.0, 2.2, -5.0), Vec3::new(0.0, 0.8, 1.5), 60.0);
+    let img_dry = r_sp.render_to_rgba8(96, 96, &cam_sp).expect("dry baseline");
+    assert_eq!(r_sp.active_water_splash_indices(), 0);
+
+    let make_wheels = |depth: f32, z_off: f32| -> [WheelEffectInput; 4] {
+        [
+            Vec3::new(-0.8, 0.0, z_off + 1.3),
+            Vec3::new(0.8, 0.0, z_off + 1.3),
+            Vec3::new(-0.8, 0.0, z_off - 1.3),
+            Vec3::new(0.8, 0.0, z_off - 1.3),
+        ]
+        .map(|pos| WheelEffectInput {
+            grounded: true,
+            contact_pos: pos,
+            contact_normal: Vec3::Y,
+            spray_origin: pos + Vec3::Y * 0.15,
+            velocity: Vec3::new(0.0, 0.0, 18.0),
+            slip_ratio: 0.08,
+            slip_angle: 0.0,
+            normal_load: 3500.0,
+            tyre_width: 0.22,
+            surface: EffectSurfaceKind::Water,
+            water_depth_m: depth,
+        })
+    };
+    for step in 0..7 {
+        let w = make_wheels(0.25, step as f32 * 0.35);
+        r_sp.update_effects(&w, 0.05);
+    }
+    let img_splash = r_sp.render_to_rgba8(96, 96, &cam_sp).expect("water splash sheets");
+    assert!(
+        r_sp.active_water_splash_indices() >= 8 * 5 * 6,
+        "all 8 twin-curtain water splash sheets must emit active curved ribbon indices (got {})",
+        r_sp.active_water_splash_indices()
+    );
+    assert!(
+        count_diff_pixels(&img_dry, &img_splash, 10) > 60,
+        "3D water-crossing splash sheets must render visibly on GPU"
+    );
+    // Dry driving for 0.70 s expires all splash slices cleanly back to 0 indices.
+    for _ in 0..14 {
+        let w = make_wheels(0.0, 4.0);
+        r_sp.update_effects(&w, 0.05);
+    }
+    let _ = r_sp.render_to_rgba8(96, 96, &cam_sp).expect("post-dry expire");
+    assert_eq!(
+        r_sp.active_water_splash_indices(),
+        0,
+        "water splash sheets must expire cleanly to 0 indices after >0.60s dry driving"
+    );
 }

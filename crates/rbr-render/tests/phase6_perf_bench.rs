@@ -341,6 +341,7 @@ fn make_base_draw(
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     }
 }
 

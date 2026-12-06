@@ -94,6 +94,7 @@ fn make_draw(vbase: u32, ibase: u32, layer: RenderLayer, lod: LodClass) -> DrawS
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     }
 }
 
@@ -837,7 +838,7 @@ fn s5b_m8_m9_m12_windscreen_nan_clear_snow_layer_and_micro_step_wiper_clearing()
         && root.join("Textures/particles.dat").is_file()
     {
         let atlases = ShippedSpriteAtlases::load(Some(&root));
-        assert_eq!(atlases.shipped_textures_loaded, 12);
+        assert_eq!(atlases.shipped_textures_loaded, 14);
         assert_ne!(
             atlases.windscreen_layers[WS_LAYER_SNOW_ADD as usize],
             atlases.windscreen_layers[WS_LAYER_WIPER_TRAIL as usize]
