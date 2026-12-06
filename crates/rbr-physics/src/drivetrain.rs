@@ -2359,17 +2359,23 @@ fn step_engine_cooling(
         }
     }
 
+    // Passive ambient cooling on jacket coolant (`D2-R3-1`: negligible vs wet duct transfer, cools
+    // a dry jacket cleanly back toward ambient instead of freezing permanently at ~418 K).
+    let q_cool_to_air = 12.0 * (state.engine_coolant_temp_k - amb_k);
+
     state.engine_temp_k =
         (state.engine_temp_k + ((q_combustion - q_eng_to_cool - q_eng_to_air) / c_eng) * dt)
             .clamp(amb_k, 600.0);
     state.engine_coolant_temp_k =
-        (state.engine_coolant_temp_k + ((q_eng_to_cool - q_circ) / c_cool) * dt).clamp(amb_k, 480.0);
+        (state.engine_coolant_temp_k + ((q_eng_to_cool - q_circ - q_cool_to_air) / c_cool) * dt)
+            .clamp(amb_k, 480.0);
     state.radiator_coolant_temp_k =
         (state.radiator_coolant_temp_k + ((q_circ - q_rad_to_air) / c_rad) * dt).clamp(amb_k, 450.0);
 
     // 4. Severe overheat damage above 120 °C (`393.15 K`, `RBR!0x00518b20`, `0x0050d870`,
-    //    `NGP.dll!0x100e73a0` `headGasketDurability`).
-    if state.engine_coolant_temp_k > 393.15 {
+    //    `NGP.dll!0x100e73a0` `headGasketDurability`). Gated on `engine_firing` so a stalled/parked
+    //    engine never silently bleeds `engine_health` to `0.0` while stopped (`D2-R3-1`).
+    if engine_firing && state.engine_coolant_temp_k > 393.15 {
         let excess = (state.engine_coolant_temp_k - 393.15) / 40.0;
         damage.engine_health = (damage.engine_health - excess * 0.025 * dt).clamp(0.0, 1.0);
     }
@@ -4380,6 +4386,38 @@ mod rpl_damage_snapshot_tests {
             assert!(
                 cyl10 < cyl1 * 0.75,
                 "D2-R2-1: headGasketDurability=10 must measurably reduce live gasket wear (dur1={cyl1:.4} {d1:?}, dur10={cyl10:.4} {d10:?})"
+            );
+
+            // D2-R3-1: A dry-jacket stalled/stopped engine must cool back toward ambient and
+            // MUST NOT drain `engine_health` while parked (`engine_firing == false`).
+            let mut pt_park = PowertrainState::new(&cfg1);
+            pt_park.engine_coolant_mass_kg = 0.0;
+            pt_park.engine_coolant_temp_k = 420.0;
+            pt_park.engine_temp_k = 480.0;
+            pt_park.engine_omega = 0.0;
+            pt_park.stalled = true;
+            let mut dmg_park = VehicleDamageState {
+                engine_health: 0.80,
+                radiator_damage: 1.0,
+                ..VehicleDamageState::default()
+            };
+            let park_in = PowertrainStepInput {
+                auto_clutch: false,
+                dt: 0.05,
+                ..PowertrainStepInput::default()
+            };
+            for _ in 0..600 {
+                step_powertrain(&cfg1, &mut pt_park, &mut dmg_park, park_in);
+            }
+            assert!(
+                pt_park.engine_coolant_temp_k < 400.0,
+                "D2-R3-1: dry jacket coolant temp must cool toward ambient when parked (got {:.1} K)",
+                pt_park.engine_coolant_temp_k
+            );
+            assert!(
+                (dmg_park.engine_health - 0.80).abs() < 1e-6,
+                "D2-R3-1: stalled/parked engine must not drain engine_health (got {:.4})",
+                dmg_park.engine_health
             );
         }
     }
