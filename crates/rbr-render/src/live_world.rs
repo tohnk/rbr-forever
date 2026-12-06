@@ -402,6 +402,7 @@ fn load_character_cached(
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role: None,
                 car_plastic_opacity: false,
+                ..DrawSurface::default()
             });
             continue;
         }
@@ -479,6 +480,7 @@ fn load_character_cached(
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role: None,
                 car_plastic_opacity: false,
+                ..DrawSurface::default()
             });
         }
     }

@@ -82,11 +82,16 @@ pub use renderer::{
     sanitize_msaa_samples,
 };
 pub use scene::{
-    AnimatedCharacterInstance, Atmosphere, BRAKEDISC_SLOT_BASE, BtbShaderMode, CarCrewAnchors,
+    AnimatedCharacterInstance, Atmosphere, BRAKEDISC_SLOT_BASE, BtbShaderMode,
+    CAMERA_FOLLOW_SLOT, CAR_SHADER_CLASS_GENERIC, CAR_SHADER_CLASS_GLASS,
+    CAR_SHADER_CLASS_INT_GLASS, CAR_SHADER_CLASS_MASK, CAR_SHADER_CLASS_PAINT,
+    CAR_SHADER_CLASS_PAINT_INT, CAR_SHADER_CLASS_PLASTIC, CAR_SHADER_CLASS_RIM_LIGHT,
+    CAR_SHADER_CLASS_SHIFT, CAR_SHADER_CLASS_TEXTURE, CAR_WEAR_FLAG_HEMI_AMBIENT, CarCrewAnchors,
     CarLampRole, CarLightDamageState, CarViewScope, CharacterBehaviorKind, CrewRole,
     DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats, GpuInstance,
-    GpuVertex, InstancedDrawGroup, LodClass, MAX_MODEL_SLOTS, RenderLayer, Rgba8MipLevel,
-    SceneData, StageStartPose, StartClockDisplayState, StaticInstance, VehicleLightState,
+    GpuVertex, InstancedDrawGroup, LodClass, MAX_MODEL_SLOTS, RenderLayer,
+    RetailScatteringConstants, Rgba8MipLevel, SceneData, ShadowMode, StageStartPose,
+    StartClockDisplayState, StaticInstance, VehicleLightState, WindscreenShaderParams,
     build_rgba8_mip_chain,
 };
 pub use stage_loader::{

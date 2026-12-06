@@ -86,6 +86,7 @@ fn make_draw(vbase: u32, ibase: u32, index_count: u32) -> DrawSurface {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     }
 }
 

@@ -25,10 +25,13 @@ use crate::rbrhud::{
     load_rgba8_image,
 };
 use crate::scene::{
-    BRAKEDISC_SLOT_BASE, BtbShaderMode, CAR_WEAR_FLAG_EMISSIVE_MASK, CAR_WEAR_FLAG_GLASS,
-    CAR_WEAR_FLAG_INTERIOR_NO_FOG, CAR_WEAR_FLAG_MUD, CAR_WEAR_FLAG_SCRAPE,
-    CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarLampRole, CarViewScope, CrewRole,
-    DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface, GpuVertex,
+    BRAKEDISC_SLOT_BASE, BtbShaderMode, CAR_SHADER_CLASS_GENERIC, CAR_SHADER_CLASS_GLASS,
+    CAR_SHADER_CLASS_INT_GLASS, CAR_SHADER_CLASS_PAINT, CAR_SHADER_CLASS_PAINT_INT,
+    CAR_SHADER_CLASS_PLASTIC, CAR_SHADER_CLASS_RIM_LIGHT, CAR_SHADER_CLASS_SHIFT,
+    CAR_SHADER_CLASS_TEXTURE, CAR_WEAR_FLAG_EMISSIVE_MASK, CAR_WEAR_FLAG_GLASS,
+    CAR_WEAR_FLAG_HEMI_AMBIENT, CAR_WEAR_FLAG_INTERIOR_NO_FOG, CAR_WEAR_FLAG_MUD,
+    CAR_WEAR_FLAG_SCRAPE, CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarLampRole, CarViewScope,
+    CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface, GpuVertex,
     INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, LodClass,
     RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT,
     WIPER_RIGHT_SLOT,
@@ -1096,8 +1099,23 @@ pub fn load_car_into_scene_with_cache(
                     light_switch.is_some(),
                 )
             };
-            if !opts.as_ghost && mesh_view_scope == CarViewScope::InteriorOnly {
-                car_wear_flags |= CAR_WEAR_FLAG_INTERIOR_NO_FOG;
+            if !opts.as_ghost && !opts.preview_only && !is_rearview_mirror {
+                let (shader_class, hemi_ambient) = classify_retail_car_shader(
+                    "",
+                    is_interior_mesh,
+                    is_window_mesh,
+                    false,
+                    "",
+                );
+                car_wear_flags |= (shader_class & 0x7) << CAR_SHADER_CLASS_SHIFT;
+                if hemi_ambient {
+                    car_wear_flags |= CAR_WEAR_FLAG_HEMI_AMBIENT;
+                }
+                if mesh_view_scope == CarViewScope::InteriorOnly
+                    || shader_class == CAR_SHADER_CLASS_INT_GLASS
+                {
+                    car_wear_flags |= CAR_WEAR_FLAG_INTERIOR_NO_FOG;
+                }
             }
             scene.draws.push(DrawSurface {
                 layer: if opts.as_ghost || is_window_mesh {
@@ -1157,6 +1175,7 @@ pub fn load_car_into_scene_with_cache(
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role,
                 car_plastic_opacity: false,
+                ..DrawSurface::default()
             });
             continue;
         }
@@ -1248,11 +1267,11 @@ pub fn load_car_into_scene_with_cache(
             // `RR-9`: apply per-car `<car>_shader_settings_*.ini` `(Ka, Kd, Kf, Fresnel, CookTorrance)`
             // when present; default `[1.0, 1.0, 1.0]` preserves existing balance while keeping
             // semantic material shininess tiers (`104.0` glass, `68.0` paint, `14.0` matte) intact.
-            let mat_lighting_scale = if opts.as_ghost {
+            let (mat_lighting_scale, car_shader_params) = if opts.as_ghost {
                 // `RR-14`: pass `GhostCarSettings.ini` `FadeDistance` in `specular_color[0]`.
-                [ghost_settings.fade_distance, 1.0, 1.0]
+                ([ghost_settings.fade_distance, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55])
             } else if is_mirror_fb {
-                [1.0, 1.0, 1.0]
+                ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55])
             } else if let Some(ss) = shader_settings.as_ref() {
                 let lookup_key = if !ini_shader.is_empty() {
                     ini_shader.as_str()
@@ -1285,12 +1304,32 @@ pub fn load_car_into_scene_with_cache(
                     } else {
                         1.0
                     };
-                    [ka, kd, fresnel_scale]
+                    let fmin = if p.fresnel_min.is_finite() {
+                        p.fresnel_min.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let fmax = if p.fresnel_max.is_finite() {
+                        p.fresnel_max.clamp(fmin, 2.0)
+                    } else {
+                        1.0
+                    };
+                    let fpow = if p.fresnel_power.is_finite() && p.fresnel_power > 0.1 {
+                        p.fresnel_power.clamp(0.5, 16.0)
+                    } else {
+                        3.0
+                    };
+                    let ct_ks = if p.cook_torrance_ks.is_finite() {
+                        p.cook_torrance_ks.clamp(0.0, 4.0)
+                    } else {
+                        0.55
+                    };
+                    ([ka, kd, fresnel_scale], [fmin, fmax, fpow, ct_ks])
                 } else {
-                    [1.0, 1.0, 1.0]
+                    ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55])
                 }
             } else {
-                [1.0, 1.0, 1.0]
+                ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55])
             };
 
             let alpha = if resolved.tex0 == 0 && (is_window_mesh || ini_shader.contains("glass")) {
@@ -1344,9 +1383,26 @@ pub fn load_car_into_scene_with_cache(
             } else {
                 (None, emissive_boost)
             };
-            if !opts.as_ghost && mesh_view_scope == CarViewScope::InteriorOnly {
-                car_wear_flags |= CAR_WEAR_FLAG_INTERIOR_NO_FOG;
+            if !opts.as_ghost && !opts.preview_only && !is_mirror_fb {
+                let (shader_class, hemi_ambient) = classify_retail_car_shader(
+                    &ini_shader,
+                    is_interior_mesh,
+                    is_glass,
+                    is_cutout,
+                    &mat_name_low,
+                );
+                car_wear_flags |= (shader_class & 0x7) << CAR_SHADER_CLASS_SHIFT;
+                if hemi_ambient {
+                    car_wear_flags |= CAR_WEAR_FLAG_HEMI_AMBIENT;
+                }
+                if mesh_view_scope == CarViewScope::InteriorOnly
+                    || shader_class == CAR_SHADER_CLASS_INT_GLASS
+                {
+                    car_wear_flags |= CAR_WEAR_FLAG_INTERIOR_NO_FOG;
+                }
             }
+            let is_int_glass_shader =
+                ((car_wear_flags >> CAR_SHADER_CLASS_SHIFT) & 0x7) == CAR_SHADER_CLASS_INT_GLASS;
             scene.draws.push(DrawSurface {
                 layer: if opts.as_ghost {
                     RenderLayer::Transparent
@@ -1398,8 +1454,10 @@ pub fn load_car_into_scene_with_cache(
                         alpha,
                     ]
                 },
-                shininess: if is_glass && !is_cutout {
+                shininess: if is_glass && !is_cutout && !is_int_glass_shader {
                     104.0
+                } else if is_int_glass_shader {
+                    14.0
                 } else if ini_shader.contains("chrome")
                     || mat_name_low.contains("chrome")
                     || mat_name_low.contains("reflect")
@@ -1458,6 +1516,8 @@ pub fn load_car_into_scene_with_cache(
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role,
                 car_plastic_opacity: is_car_plastic_opacity,
+                car_shader_params,
+                ..DrawSurface::default()
             });
         }
     }
@@ -2545,6 +2605,41 @@ fn resolve_car_wear_textures(
         internal_scrape: load_first(&int_scrape_cands)?,
         ws_broken: load_first(&["Textures/WS_Broken.dds".to_string()])?,
     })
+}
+
+/// Maps a car face-block's `<car>.ini` `FaceBlock*_Shader` to its retail `CShaderCar*`
+/// material class (`CAR_SHADER_CLASS_*`, `HedgeHog3D.dll!0x101b210c..0x101b23e0`) and whether
+/// it uses hemisphere ambient (`true` for `CarPaint`, `CarPaintInt`, `CarTexture`, `CarTire`).
+fn classify_retail_car_shader(
+    ini_shader: &str,
+    is_interior_mesh: bool,
+    is_glass: bool,
+    is_cutout: bool,
+    mat_name_low: &str,
+) -> (u32, bool) {
+    match ini_shader {
+        "carpaint" | "carpaint1" => (CAR_SHADER_CLASS_PAINT, true),
+        "carpaintint" | "carpaintinternal" => (CAR_SHADER_CLASS_PAINT_INT, true),
+        "carintglass" | "carglassinternal" => (CAR_SHADER_CLASS_INT_GLASS, false),
+        "carglass" => (CAR_SHADER_CLASS_GLASS, false),
+        "carrim" | "carlight" => (CAR_SHADER_CLASS_RIM_LIGHT, false),
+        "carplastic" => (CAR_SHADER_CLASS_PLASTIC, false),
+        "cartexture" | "cartire" => (CAR_SHADER_CLASS_TEXTURE, true),
+        "cartexturenodirt" | "carcolor" | "carcolornodirt" => (CAR_SHADER_CLASS_TEXTURE, false),
+        _ => {
+            if is_glass && !is_cutout {
+                if is_interior_mesh {
+                    (CAR_SHADER_CLASS_INT_GLASS, false)
+                } else {
+                    (CAR_SHADER_CLASS_GLASS, false)
+                }
+            } else if mat_name_low.contains("plastic") {
+                (CAR_SHADER_CLASS_PLASTIC, false)
+            } else {
+                (CAR_SHADER_CLASS_GENERIC, true)
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

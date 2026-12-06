@@ -2246,6 +2246,10 @@ pub(crate) struct RbrHudOverlayRenderer {
 }
 
 impl RbrHudOverlayRenderer {
+    pub fn config(&self) -> &RbrHudConfig {
+        &self.config
+    }
+
     pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
         let bgl = create_rbrhud_bgl(device);
         let pipeline = create_rbrhud_pipeline(device, color_format, &bgl, "rbrhud_overlay_pipeline");

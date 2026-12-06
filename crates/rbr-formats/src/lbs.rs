@@ -230,6 +230,15 @@ pub struct LbsRenderChunk {
     pub tex_idx0: i32,
     pub tex_idx1: i32,
     pub is_animated: bool,
+    /// Texture 0 UV scroll rates `[du0, dv0]` (units/s) from `RenderChunk` `raw[0x54..0x5c]`
+    /// (`HedgeHog3D.dll!0x10035013..0x10035112`, `RL*Anim.vso` `c85.yz`).
+    pub uv0_scroll: [f32; 2],
+    /// Texture 1 UV scroll rates `[du1, dv1]` (units/s) from `RenderChunk` `raw[0x5c..0x64]`
+    /// (`RLDoubleTexture*Anim.vso` `c86.yz`).
+    pub uv1_scroll: [f32; 2],
+    /// Specular texture UV scroll rates `[du_spec, dv_spec]` (units/s) from `RenderChunk`
+    /// `raw[0x64..0x6c]` (`RL*Specular*Anim.vso` `c87.yz`).
+    pub uv_spec_scroll: [f32; 2],
     /// `1` = near/detail pass, `2` = always-drawn/alpha pass, `3` = far/LOD pass.
     pub lod_group: u8,
 }
@@ -1203,6 +1212,10 @@ fn parse_geom_blocks_chunk(payload: &[u8]) -> Result<Vec<LbsGeomBlock>> {
             let tex_idx0 = hr.read_i32()?;
             let tex_idx1 = hr.read_i32()?;
             let is_animated = raw[0x50] != 0;
+            hr.seek(0x54)?;
+            let uv0_scroll = [hr.read_f32()?, hr.read_f32()?];
+            let uv1_scroll = [hr.read_f32()?, hr.read_f32()?];
+            let uv_spec_scroll = [hr.read_f32()?, hr.read_f32()?];
             let lod_group = raw[0x6c];
 
             let buffer_type = buffer_type_u32 as u8;
@@ -1246,6 +1259,9 @@ fn parse_geom_blocks_chunk(payload: &[u8]) -> Result<Vec<LbsGeomBlock>> {
                 tex_idx0,
                 tex_idx1,
                 is_animated,
+                uv0_scroll,
+                uv1_scroll,
+                uv_spec_scroll,
                 lod_group,
             });
         }
@@ -1870,5 +1886,72 @@ mod tests {
             total_groups >= 1500,
             "expected >=1500 animation groups across shipped .lbs stages, got {total_groups}"
         );
+    }
+
+    #[test]
+    fn render_chunk_parses_animated_uv_scroll_without_shifting_lod_group() {
+        let mut buf = Vec::new();
+        push_lbs_chunk(&mut buf, 9, 9, b"Map built by Wallaby 0.2.9");
+        let mut tex = Vec::new();
+        tex.extend_from_slice(&1u32.to_le_bytes());
+        for f in [3u32, 1, 0, 0] {
+            tex.extend_from_slice(&f.to_le_bytes());
+        }
+        tex.extend_from_slice(b"road.dds\0");
+        push_lbs_chunk(&mut buf, 0, 0x17, &tex);
+
+        let mut gb = Vec::new();
+        gb.extend_from_slice(&1u32.to_le_bytes()); // block_count
+        gb.extend_from_slice(&0u32.to_le_bytes()); // unk
+        // Stream 0 empty
+        gb.extend_from_slice(&0u32.to_le_bytes());
+        gb.extend_from_slice(&0u32.to_le_bytes());
+        // Stream 1: 3 indices, 3 verts (24B each)
+        gb.extend_from_slice(&3u32.to_le_bytes());
+        for idx in [0u16, 1, 2] {
+            gb.extend_from_slice(&idx.to_le_bytes());
+        }
+        gb.extend_from_slice(&3u32.to_le_bytes());
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]] {
+            for c in p {
+                gb.extend_from_slice(&c.to_le_bytes());
+            }
+            gb.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+            gb.extend_from_slice(&0.5f32.to_le_bytes());
+            gb.extend_from_slice(&0.5f32.to_le_bytes());
+        }
+        for _ in 2..9 {
+            gb.extend_from_slice(&0u32.to_le_bytes());
+            gb.extend_from_slice(&0u32.to_le_bytes());
+        }
+        gb.extend_from_slice(&1u32.to_le_bytes()); // 1 render chunk
+        let mut rc = [0u8; 0x70];
+        rc[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // buffer_type = 1
+        rc[0x04..0x08].copy_from_slice(&21u32.to_le_bytes()); // RLSingleTextureAnim vs_id
+        rc[0x10..0x14].copy_from_slice(&1u32.to_le_bytes()); // prim_count = 1
+        rc[0x14..0x18].copy_from_slice(&3u32.to_le_bytes()); // num_vertices = 3
+        rc[0x44..0x48].copy_from_slice(&1u32.to_le_bytes()); // num_textures = 1
+        rc[0x50] = 1; // is_animated = true
+        rc[0x54..0x58].copy_from_slice(&0.25f32.to_le_bytes());
+        rc[0x58..0x5c].copy_from_slice(&(-0.5f32).to_le_bytes());
+        rc[0x5c..0x60].copy_from_slice(&0.125f32.to_le_bytes());
+        rc[0x60..0x64].copy_from_slice(&0.75f32.to_le_bytes());
+        rc[0x64..0x68].copy_from_slice(&(-0.1f32).to_le_bytes());
+        rc[0x68..0x6c].copy_from_slice(&0.2f32.to_le_bytes());
+        rc[0x6c] = 2; // lod_group = 2
+        gb.extend_from_slice(&rc);
+        for f in [0.5f32, 0.0, 0.5, 1.0, 1.0, 1.0] {
+            gb.extend_from_slice(&f.to_le_bytes());
+        }
+        push_lbs_chunk(&mut buf, 1, 0, &gb);
+
+        let stage = LbsStageGeometry::parse(&buf).expect("parse animated render chunk");
+        let parsed = &stage.geom_blocks[0].render_chunks[0];
+        assert!(parsed.is_animated);
+        assert_eq!(parsed.vs_id, 21);
+        assert_eq!(parsed.uv0_scroll, [0.25, -0.5]);
+        assert_eq!(parsed.uv1_scroll, [0.125, 0.75]);
+        assert_eq!(parsed.uv_spec_scroll, [-0.1, 0.2]);
+        assert_eq!(parsed.lod_group, 2);
     }
 }

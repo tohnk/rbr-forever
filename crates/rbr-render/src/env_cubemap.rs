@@ -106,6 +106,14 @@ pub(crate) struct AtmosphereCubeKey {
     sky_h: [i32; 3],
     fog: [i32; 3],
     sun: [i32; 3],
+    cloud_name: [u8; 32],
+    scatter_mode: u32,
+    use_fog: bool,
+    sky_sat_q: i32,
+    sky_scale_q: i32,
+    cloud_scale_q: i32,
+    ext_q: i32,
+    insc_q: i32,
 }
 
 impl AtmosphereCubeKey {
@@ -127,6 +135,14 @@ impl AtmosphereCubeKey {
             sky_h: [q(a.sky_horizon[0]), q(a.sky_horizon[1]), q(a.sky_horizon[2])],
             fog: [q(a.fog_color[0]), q(a.fog_color[1]), q(a.fog_color[2])],
             sun: [q(a.sun_to_dir.x), q(a.sun_to_dir.y), q(a.sun_to_dir.z)],
+            cloud_name: a.cloud_name_buf,
+            scatter_mode: a.scatter_mode,
+            use_fog: a.scattering.raw_use_fog,
+            sky_sat_q: q(a.scattering.raw_skybox_saturation),
+            sky_scale_q: q(a.scattering.skybox_scale),
+            cloud_scale_q: q(a.scattering.cloud_scale),
+            ext_q: q(a.scattering.extinction),
+            insc_q: q(a.scattering.inscattering),
         }
     }
 }
@@ -148,7 +164,6 @@ pub(crate) struct EnvCubemapRenderer {
 }
 
 impl EnvCubemapRenderer {
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: &wgpu::Device,

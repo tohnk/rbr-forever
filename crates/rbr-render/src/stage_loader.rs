@@ -21,8 +21,9 @@ use rbr_formats::vfs::{OpenRbzArchive, list_rbz_entries};
 
 use crate::asset_cache::{AssetCache, CachedTexture, StampedPath, global_asset_cache};
 use crate::scene::{
-    Atmosphere, BtbShaderMode, DrawSurface, GpuInstance, GpuVertex, InstancedDrawGroup, LodClass,
-    RenderLayer, SceneData, StageStartPose, StaticInstance, TextureAsset, transform_aabb,
+    Atmosphere, BtbShaderMode, CAMERA_FOLLOW_SLOT, DrawSurface, GpuInstance, GpuVertex,
+    InstancedDrawGroup, LodClass, RenderLayer, SceneData, ShadowMode, StageStartPose,
+    StaticInstance, TextureAsset, transform_aabb,
 };
 use crate::{RenderError, Result};
 
@@ -90,6 +91,7 @@ pub fn load_stage_with_cache(
         let mut scene =
             crate::btb_loader::load_btb_stage_with_cache(&btb_dir, progress, cancel, cache)?;
         scene.game_root = Some(game_root.to_path_buf());
+        append_retail_clouds(game_root, &opts.condition, cache, cancel, &mut scene)?;
         return Ok(scene);
     }
 
@@ -131,7 +133,9 @@ pub fn load_stage_with_cache(
 
     let mut scene = SceneData::new();
     scene.game_root = Some(game_root.to_path_buf());
+    scene.shadow_mode = ShadowMode::RetailClassic;
     scene.atmosphere = load_stage_atmosphere(game_root, &stem_path, &opts.condition);
+    scene.atmosphere.scatter_mode = 1;
     scene.start_pose = compute_start_pose(&stem_path, &stage);
     scene.stage_animated_placements = stage.header.animated_placements.clone();
     scene.stage_animation_groups = stage.header.animation_groups.clone();
@@ -280,6 +284,7 @@ pub fn load_stage_with_cache(
                     uv_address_u: LbsUvAddressMode::Repeat,
                     uv_address_v: LbsUvAddressMode::Repeat,
                     two_pass_foliage: false,
+                    foliage_sway: false,
                 },
             );
         }
@@ -380,6 +385,21 @@ pub fn load_stage_with_cache(
                 RenderLayer::Opaque
             };
 
+            let san_scroll = |v: f32| if v.is_finite() { v.clamp(-100.0, 100.0) } else { 0.0 };
+            let (uv_scroll_01, uv_scroll_spec) = if rc.is_animated {
+                (
+                    [
+                        san_scroll(rc.uv0_scroll[0]),
+                        san_scroll(rc.uv0_scroll[1]),
+                        san_scroll(rc.uv1_scroll[0]),
+                        san_scroll(rc.uv1_scroll[1]),
+                    ],
+                    [san_scroll(rc.uv_spec_scroll[0]), san_scroll(rc.uv_spec_scroll[1])],
+                )
+            } else {
+                ([0.0; 4], [0.0; 2])
+            };
+
             scene.draws.push(DrawSurface {
                 layer,
                 lod,
@@ -421,6 +441,9 @@ pub fn load_stage_with_cache(
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role: None,
                 car_plastic_opacity: false,
+                uv_scroll_01,
+                uv_scroll_spec,
+                ..DrawSurface::default()
             });
         }
     }
@@ -453,6 +476,10 @@ pub fn load_stage_with_cache(
         } else {
             RenderLayer::Opaque
         };
+        let has_active_sway = mesh
+            .vertices
+            .iter()
+            .any(|v| v.has_sway && v.sway[0].is_finite() && v.sway[0] > 0.0);
         push_simple_mesh(
             &mut scene,
             &mesh.vertices,
@@ -473,6 +500,7 @@ pub fn load_stage_with_cache(
                 uv_address_u: addr_u,
                 uv_address_v: addr_v,
                 two_pass_foliage: is_cutout,
+                foliage_sway: has_active_sway,
             },
         );
     }
@@ -688,8 +716,71 @@ pub fn load_stage_with_cache(
                         uv_address_u: addr_u,
                         uv_address_v: addr_v,
                         two_pass_foliage: false,
+                        foliage_sway: false,
                     },
                 );
+            }
+        }
+    }
+
+    // 4b. Classic `.lbs` `(1, 7)` Reflection geometry (`HedgeHog3D.dll!0x10057de0`): mirrored
+    //     terrain/trees sitting beneath translucent `(1, 8)` water surfaces.
+    for face in &stage.reflection_faces {
+        for rm in &face.meshes {
+            if rm.vertices.is_empty() || rm.indices.len() < 3 {
+                continue;
+            }
+            let (tex0, _) = resolve_tex_slot(&lbs_tex_map, rm.tex0.map(|t| t.tex_idx));
+            let (tex1, has_second) = match rm.tex1 {
+                Some(t) if t.tex_idx >= 0 => {
+                    let (idx, _) = resolve_tex_slot(&lbs_tex_map, Some(t.tex_idx));
+                    (Some(idx), true)
+                }
+                _ => (None, false),
+            };
+            let (_, addr_u, addr_v) = decode_lbs_flags2(rm.flags2);
+            let vbase = scene.vertices.len() as u32;
+            let ibase = scene.indices.len() as u32;
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+            scene.vertices.reserve(rm.vertices.len());
+            for v in &rm.vertices {
+                let mut gv = convert_lbs_vertex(v);
+                let vp = Vec3::from(gv.position);
+                if is_valid_stage_pos(vp) {
+                    bmin = bmin.min(vp);
+                    bmax = bmax.max(vp);
+                } else {
+                    gv.position = [0.0, 0.0, 0.0];
+                }
+                scene.vertices.push(gv);
+            }
+            let tri_count = rm.indices.len() / 3;
+            scene.indices.reserve(tri_count * 3);
+            for tri in rm.indices.as_chunks::<3>().0 {
+                scene.indices.push(u32::from(tri[0]));
+                scene.indices.push(u32::from(tri[1]));
+                scene.indices.push(u32::from(tri[2]));
+            }
+            if bmin.is_finite() && bmax.is_finite() {
+                scene.draws.push(DrawSurface {
+                    layer: RenderLayer::Opaque,
+                    lod: LodClass::Always,
+                    bounds_center: (bmin + bmax) * 0.5,
+                    bounds_min: bmin,
+                    bounds_max: bmax,
+                    vertex_offset: vbase,
+                    first_index: ibase,
+                    index_count: (tri_count * 3) as u32,
+                    tex0,
+                    tex1,
+                    has_second_tex: has_second,
+                    btb_shader_mode: BtbShaderMode::Standard,
+                    base_color: [1.0, 1.0, 1.0, 1.0],
+                    uv_address_u: addr_u,
+                    uv_address_v: addr_v,
+                    ..DrawSurface::default()
+                });
             }
         }
     }
@@ -761,7 +852,7 @@ pub fn load_stage_with_cache(
                     lit: false,
                     is_sky: false,
                     emissive_boost: 0.0,
-                    base_color: [0.88, 0.94, 0.98, 0.78],
+                    base_color: [1.0, 1.0, 1.0, 1.0],
                     shininess: 64.0,
                     transform_slot: 0,
                     light_switch: None,
@@ -778,10 +869,15 @@ pub fn load_stage_with_cache(
                     uv_address_v: addr_v,
                     lamp_role: None,
                     car_plastic_opacity: false,
+                    ..DrawSurface::default()
                 });
             }
         }
     }
+
+    // 5b. Retail camera-following cloud domes (`Maps/Clouds.lbs` + `Maps/Clouds_textures.rbz`,
+    //     `CHH_KClouds`, `HedgeHog3D.dll!0x10058a90..0x1006713d`) for zero-rebuild `B`-key switching.
+    append_retail_clouds(game_root, &opts.condition, cache, cancel, &mut scene)?;
 
     // 6. Classic `.fnc` stage fences + `Textures/fence.dat` (`RBR!0x00604610..0x006058c0`, `RR-4`)
     append_fnc_stage_fences(game_root, &stem_path, &mut scene);
@@ -804,6 +900,7 @@ struct DrawSpec {
     uv_address_u: LbsUvAddressMode,
     uv_address_v: LbsUvAddressMode,
     two_pass_foliage: bool,
+    foliage_sway: bool,
 }
 
 fn push_simple_mesh(
@@ -825,6 +922,23 @@ fn push_simple_mesh(
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
     for v in vertices {
         let mut gv = convert_lbs_vertex(v);
+        if spec.foliage_sway {
+            // Retail `RLSingleTextureSway.vso` (`HedgeHog3D.dll!0x100671c0`): pack sanitized
+            // `[amp, freq, phase]` into `uv2`/`uv3`; zero out rigid vertices (`amp <= 0`) to
+            // neutralize uninitialized exporter garbage (`freq = 3.11e36 -> Inf -> NaN`).
+            if v.has_sway
+                && v.sway[0].is_finite()
+                && v.sway[0] > 0.0
+                && v.sway[1].is_finite()
+                && v.sway[2].is_finite()
+            {
+                gv.uv2 = [v.sway[0].clamp(0.0, 2.0), v.sway[1].clamp(-100.0, 100.0)];
+                gv.uv3 = [v.sway[2].rem_euclid(std::f32::consts::TAU), 0.0];
+            } else {
+                gv.uv2 = [0.0, 0.0];
+                gv.uv3 = [0.0, 0.0];
+            }
+        }
         if let Some(m) = transform {
             let p = m.transform_point3(Vec3::from(gv.position));
             gv.position = p.to_array();
@@ -853,7 +967,7 @@ fn push_simple_mesh(
         }
     }
 
-    let (bounds_min, bounds_max, bounds_center) = if bmin.is_finite() && bmax.is_finite() {
+    let (mut bounds_min, mut bounds_max, bounds_center) = if bmin.is_finite() && bmax.is_finite() {
         (bmin, bmax, (bmin + bmax) * 0.5)
     } else {
         (
@@ -862,6 +976,11 @@ fn push_simple_mesh(
             spec.bounds_center,
         )
     };
+    if spec.foliage_sway {
+        // Pad ±0.08 m on X so frustum culling never clips swaying canopy tips (±0.075 m max).
+        bounds_min.x -= 0.08;
+        bounds_max.x += 0.08;
+    }
 
     let draw = DrawSurface {
         layer: spec.layer,
@@ -880,7 +999,11 @@ fn push_simple_mesh(
         tex3: None,
         has_second_tex: spec.has_second_tex,
         vert_lerp_blend: false,
-        btb_shader_mode: BtbShaderMode::Standard,
+        btb_shader_mode: if spec.foliage_sway {
+            BtbShaderMode::LbsFoliageSway
+        } else {
+            BtbShaderMode::Standard
+        },
         specular_color: [1.0, 1.0, 1.0],
         alpha_cutout: spec.alpha_cutout,
         alpha_ref: spec.alpha_ref,
@@ -904,6 +1027,7 @@ fn push_simple_mesh(
         uv_address_v: spec.uv_address_v,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     };
     scene.draws.push(draw.clone());
     if spec.two_pass_foliage {
@@ -964,6 +1088,219 @@ fn convert_lbs_geom_vertex(v: &LbsVertex) -> GpuVertex {
         uv3,
         weights: [sh_str, sp_str],
     }
+}
+
+/// Loads all 12 retail camera-following cloud domes from `Maps/Clouds.lbs` + `Maps/Clouds_textures.rbz`
+/// (`CHH_KClouds`, `HedgeHog3D.dll!0x10058a90..0x1006713d`) using `cache` for zero-miss warm reloads
+/// and zero-rebuild live `B`-key cloud switching in [`crate::Renderer`].
+fn append_retail_clouds(
+    game_root: &Path,
+    condition: &str,
+    cache: &AssetCache,
+    cancel: Option<&AtomicBool>,
+    scene: &mut SceneData,
+) -> Result<()> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let maps_dir = game_root.join("Maps");
+    let clouds_lbs_path = maps_dir.join("Clouds.lbs");
+    if !clouds_lbs_path.is_file() {
+        return Ok(());
+    }
+    let lbs_stamped = StampedPath::from_path(&clouds_lbs_path);
+    let clouds_stage: Arc<LbsStageGeometry> = if let Some(ref sp) = lbs_stamped
+        && let Some(cached) = cache.get_lbs(sp, None)
+    {
+        cached
+    } else {
+        let Ok(bytes) = fs::read(&clouds_lbs_path) else {
+            return Ok(());
+        };
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        let Ok(parsed) = LbsStageGeometry::parse(&bytes) else {
+            return Ok(());
+        };
+        let arc = Arc::new(parsed);
+        if let Some(ref sp) = lbs_stamped {
+            cache.insert_lbs(sp, None, Arc::clone(&arc));
+        }
+        arc
+    };
+    if clouds_stage.clouds.is_empty() {
+        return Ok(());
+    }
+
+    // Index `Maps/Clouds_textures.rbz` via `AssetCache` so warm reloads incur 0 ZIP directory scans.
+    let clouds_rbz_path = maps_dir.join("Clouds_textures.rbz");
+    let rbz_stamped = StampedPath::from_path(&clouds_rbz_path);
+    let rbz_entries: Arc<[String]> = if let Some(ref sp) = rbz_stamped {
+        if let Some(cached) = cache.get_archive_dir(sp) {
+            cached
+        } else if let Ok(entries) = list_rbz_entries(&clouds_rbz_path) {
+            let arc: Arc<[String]> = entries.into();
+            cache.insert_archive_dir(sp, Arc::clone(&arc));
+            arc
+        } else {
+            Arc::from([])
+        }
+    } else {
+        Arc::from([])
+    };
+
+    let cond_low = match condition.trim().to_ascii_lowercase().as_str() {
+        "damp" => "damp",
+        "wet" => "wet",
+        _ => "dry",
+    };
+    let mut open_rbz: Option<OpenRbzArchive> = None;
+    let mut cloud_tex_map: Vec<usize> = Vec::with_capacity(clouds_stage.header.textures.len());
+    for tref in &clouds_stage.header.textures {
+        if is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        let raw_base = tref
+            .filename
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&tref.filename)
+            .to_ascii_lowercase();
+        let dds_base = raw_base
+            .strip_suffix(".tga")
+            .map_or_else(|| raw_base.clone(), |s| format!("{s}.dds"));
+        let pref_cond = format!("clouds_textures/{cond_low}/{dds_base}");
+        let pref_dry = format!("clouds_textures/dry/{dds_base}");
+        let matched_entry = rbz_entries
+            .iter()
+            .find(|e| e.replace('\\', "/").to_ascii_lowercase() == pref_cond)
+            .or_else(|| {
+                rbz_entries
+                    .iter()
+                    .find(|e| e.replace('\\', "/").to_ascii_lowercase() == pref_dry)
+            })
+            .or_else(|| {
+                rbz_entries.iter().find(|e| {
+                    e.rsplit(['\\', '/'])
+                        .next()
+                        .is_some_and(|b| b.eq_ignore_ascii_case(&dds_base))
+                })
+            });
+        let mut tex_slot = 0usize;
+        if let Some(entry) = matched_entry {
+            if let Some(ref sp) = rbz_stamped
+                && let Some(CachedTexture::Dds(img)) = cache.get_archive_texture(sp, entry)
+            {
+                tex_slot = scene.push_texture(TextureAsset::SharedDds {
+                    name: tref.filename.clone(),
+                    image: img,
+                });
+            } else {
+                if open_rbz.is_none() {
+                    open_rbz = OpenRbzArchive::open(&clouds_rbz_path).ok();
+                }
+                if let Some(rbz) = open_rbz.as_mut()
+                    && let Ok(bytes) = rbz.read_entry(entry)
+                    && let Ok(img) = DdsImage::parse(&bytes)
+                {
+                    let arc = Arc::new(img);
+                    if let Some(ref sp) = rbz_stamped {
+                        cache.insert_archive_texture(sp, entry, CachedTexture::Dds(Arc::clone(&arc)));
+                    }
+                    tex_slot = scene.push_texture(TextureAsset::SharedDds {
+                        name: tref.filename.clone(),
+                        image: arc,
+                    });
+                }
+            }
+        }
+        cloud_tex_map.push(tex_slot);
+    }
+
+    for vo in &clouds_stage.clouds {
+        // Retail `HedgeHog3D.dll!0x10091f90`: strip directory path & `.KSH` extension to basename.
+        let base = vo
+            .name
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&vo.name)
+            .trim();
+        let stem = base
+            .strip_suffix(".KSH")
+            .or_else(|| base.strip_suffix(".ksh"))
+            .unwrap_or(base)
+            .to_ascii_lowercase();
+        if stem.is_empty() {
+            continue;
+        }
+        for mesh in &vo.meshes {
+            if mesh.vertices.is_empty() || mesh.indices.len() < 3 {
+                continue;
+            }
+            let tex0 = mesh
+                .tex_idx0
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| cloud_tex_map.get(i).copied())
+                .unwrap_or(0);
+            let (tex1, has_second) = match mesh.tex_idx1 {
+                Some(i) if i >= 0 => {
+                    let slot = cloud_tex_map.get(i as usize).copied().unwrap_or(0);
+                    (Some(slot), true)
+                }
+                _ => (None, false),
+            };
+            let (_, addr_u, addr_v) = decode_lbs_flags2(mesh.flags2);
+            let vbase = scene.vertices.len() as u32;
+            let ibase = scene.indices.len() as u32;
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+            scene.vertices.reserve(mesh.vertices.len());
+            for v in &mesh.vertices {
+                let gv = convert_lbs_vertex(v);
+                let vp = Vec3::from(gv.position);
+                if vp.is_finite() {
+                    bmin = bmin.min(vp);
+                    bmax = bmax.max(vp);
+                }
+                scene.vertices.push(gv);
+            }
+            let tri_count = mesh.indices.len() / 3;
+            scene.indices.reserve(tri_count * 3);
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                scene.indices.push(u32::from(tri[0]));
+                scene.indices.push(u32::from(tri[1]));
+                scene.indices.push(u32::from(tri[2]));
+            }
+            if !bmin.is_finite() || !bmax.is_finite() {
+                bmin = Vec3::splat(-120.0);
+                bmax = Vec3::splat(120.0);
+            }
+            scene.draws.push(DrawSurface {
+                layer: RenderLayer::Sky,
+                lod: LodClass::Always,
+                bounds_center: (bmin + bmax) * 0.5,
+                bounds_min: bmin,
+                bounds_max: bmax,
+                vertex_offset: vbase,
+                first_index: ibase,
+                index_count: (tri_count * 3) as u32,
+                tex0,
+                tex1,
+                has_second_tex: has_second,
+                btb_shader_mode: BtbShaderMode::Standard,
+                alpha_cutout: false,
+                alpha_ref: 0.0,
+                lit: false,
+                is_sky: true,
+                base_color: [1.0; 4],
+                transform_slot: CAMERA_FOLLOW_SLOT,
+                uv_address_u: addr_u,
+                uv_address_v: addr_v,
+                cloud_name: Some(stem.clone()),
+                ..DrawSurface::default()
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Builds renderable posts and textured span quads for sibling `<stem>.fnc` stage fences using
@@ -1109,6 +1446,7 @@ fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut Scene
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role: None,
                 car_plastic_opacity: false,
+                ..DrawSurface::default()
             });
             Some(idx)
         } else {
@@ -1167,6 +1505,7 @@ fn append_fnc_stage_fences(game_root: &Path, stem_path: &Path, scene: &mut Scene
                 uv_address_v: LbsUvAddressMode::Clamp,
                 lamp_role: None,
                 car_plastic_opacity: false,
+                ..DrawSurface::default()
             });
             Some(idx)
         } else {

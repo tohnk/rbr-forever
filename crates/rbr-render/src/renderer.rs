@@ -17,7 +17,8 @@ use crate::asset_cache::LoadCacheStats;
 use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
 use crate::effects::{EffectsRenderer, WheelEffectInput};
 use crate::env_cubemap::{
-    AtmosphereCubeKey, ENV_CUBE_MAX_MIP, EnvCubemapRenderer, compute_env_face_view_proj,
+    AtmosphereCubeKey, ENV_CUBE_FACE_DIRS, ENV_CUBE_MAX_MIP, EnvCubemapRenderer,
+    compute_env_face_view_proj,
 };
 use crate::fence_cloth::{
     FenceCarCollider, FenceClothChainDef, FenceClothSim, FenceClothStepReport, FenceVertexUpload,
@@ -36,12 +37,13 @@ use crate::rbrhud::{
     RbrHudTelemetrySnapshot,
 };
 use crate::scene::{
-    AnimatedCharacterInstance, Atmosphere, BRAKEDISC_SLOT_BASE, BtbShaderMode, CarLampRole,
-    CarLightDamageState, CarViewScope, CharacterBehaviorKind, CrewRole, DETACHABLE_PANEL_SLOT_BASE,
-    DeformableCarMesh, DetachedPanelPose, DynamicPropRenderItem, FrameRenderStats, GpuInstance,
-    GpuVertex, INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT,
-    LodClass, MAX_MODEL_SLOTS, RenderLayer, Rgba8MipLevel, STEERING_WHEEL_SLOT, SceneData,
-    StartClockDisplayState, TextureAsset, VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+    AnimatedCharacterInstance, Atmosphere, BRAKEDISC_SLOT_BASE, BtbShaderMode, CAMERA_FOLLOW_SLOT,
+    CarLampRole, CarLightDamageState, CarViewScope, CharacterBehaviorKind, CrewRole,
+    DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DetachedPanelPose, DynamicPropRenderItem,
+    FrameRenderStats, GpuInstance, GpuVertex, INTERIOR_STEERING_WHEEL_SLOT,
+    INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, LodClass, MAX_MODEL_SLOTS, RenderLayer,
+    Rgba8MipLevel, STEERING_WHEEL_SLOT, SceneData, ShadowMode, StartClockDisplayState,
+    TextureAsset, VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, WindscreenShaderParams,
     downsample_rgba8_box, transform_aabb,
 };
 use crate::turntable::{CarTurntableRenderer, TurntableCarKey, TurntablePose};
@@ -143,6 +145,18 @@ struct FrameUniform {
     car_window_cracks: [f32; 4],
     env_params: [f32; 4],
     models: [[[f32; 4]; 4]; MAX_MODEL_SLOTS],
+    // Extended retail scattering & windscreen registers (strictly AFTER `models` for prefix ABI).
+    cam_fwd: [f32; 4],
+    scatter_sun_c41: [f32; 4],
+    scatter_sun_c55: [f32; 4],
+    scatter_terr_c56: [f32; 4],
+    scatter_beta_dr_c59: [f32; 4],
+    scatter_beta_dm_c60: [f32; 4],
+    scatter_brm_c61: [f32; 4],
+    scatter_hg_c63: [f32; 4],
+    retail_fog_color: [f32; 4],
+    retail_fog_params: [f32; 4],
+    windscreen_params: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -169,6 +183,9 @@ struct DrawUniform {
     extra: [f32; 4],
     spec_color: [f32; 4],
     inst_flags: [f32; 4],
+    uv_scroll_01: [f32; 4],
+    uv_scroll_spec: [f32; 4],
+    car_shader_params: [f32; 4],
 }
 
 const INITIAL_INSTANCE_CAPACITY: usize = 16_384;
@@ -271,6 +288,7 @@ struct GpuDraw {
     start_clock_lamp: Option<bool>,
     source_prop_id: Option<u32>,
     hidden: bool,
+    is_foliage_sway: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -337,12 +355,16 @@ struct SceneGpuResources {
     index_buffer: wgpu::Buffer,
     draw_uniform_bind_group: wgpu::BindGroup,
     static_shadow_uniform_offset: u32,
+    static_sway_shadow_uniform_offset: u32,
     instanced_shadow_uniform_offset: u32,
     tex_set_bind_groups: Vec<wgpu::BindGroup>,
     white_tex_set_idx: usize,
     unique_tex_sets: usize,
     unique_draw_uniforms: usize,
     total_logical_draws: usize,
+    /// Preloaded `Maps/Clouds.lbs` camera-following cloud domes `(lowercase_stem, GpuDraw)`
+    /// for zero-rebuild live `B`-key weather switching (`CHH_KClouds`).
+    cloud_draws: Vec<(String, GpuDraw)>,
     draws: Vec<GpuDraw>,
     sky_solid_range: Range<usize>,
     opaque_range: Range<usize>,
@@ -390,6 +412,8 @@ pub struct Renderer {
     shadow_opaque_pipeline: wgpu::RenderPipeline,
     shadow_cutout_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
+    /// Camera-following `Maps/Clouds.lbs` alpha-blended dome pipeline (`CHH_KClouds`, `depth_write = false`, `Always`).
+    cloud_pipeline: wgpu::RenderPipeline,
     /// Pre-terrain depth-disabled Superbowl sky-dome pipelines (`HedgeHog3D.dll!0x10052040`, `RR-6`).
     superbowl_solid_pipeline: wgpu::RenderPipeline,
     superbowl_cutout_pipeline: wgpu::RenderPipeline,
@@ -402,9 +426,10 @@ pub struct Renderer {
     transparent_pipeline: wgpu::RenderPipeline,
     /// Single-pass 1× LDR cutout pipeline used by the 1× rearview mirror RTT pass.
     mirror_cutout_pipeline_1x: wgpu::RenderPipeline,
-    /// 1× LDR pipelines `(sky, superbowl_solid, superbowl_cutout, opaque, double_sided_opaque)`
+    /// 1× LDR pipelines `(sky, cloud, superbowl_solid, superbowl_cutout, opaque, double_sided_opaque)`
     /// used for the 1× rearview mirror & env-cubemap RTT passes when `msaa_samples > 1`.
     mirror_pipelines_1x: Option<(
+        wgpu::RenderPipeline,
         wgpu::RenderPipeline,
         wgpu::RenderPipeline,
         wgpu::RenderPipeline,
@@ -419,6 +444,8 @@ pub struct Renderer {
     shadow_cascade_bind_groups: [wgpu::BindGroup; SHADOW_CASCADE_COUNT],
     shadow_cascade_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT],
     shadows_enabled: bool,
+    shadow_mode: ShadowMode,
+    windscreen_params_override: Option<WindscreenShaderParams>,
     culling_enabled: bool,
     last_frame_stats: FrameRenderStats,
 
@@ -881,6 +908,16 @@ impl Renderer {
         };
 
         let sky_pipeline = make_sky_pipeline("sky_pipeline", msaa_samples);
+        let cloud_pipeline = make_geom_pipeline(
+            "cloud_pipeline",
+            "fs_main_opaque",
+            None,
+            false,
+            wgpu::CompareFunction::Always,
+            wgpu::ColorWrites::ALL,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            msaa_samples,
+        );
         let superbowl_solid_pipeline = make_geom_pipeline(
             "superbowl_solid_pipeline",
             "fs_main_opaque",
@@ -974,6 +1011,16 @@ impl Renderer {
         let mirror_pipelines_1x = if msaa_samples > 1 {
             Some((
                 make_sky_pipeline("mirror_sky_pipeline_1x", 1),
+                make_geom_pipeline(
+                    "mirror_cloud_pipeline_1x",
+                    "fs_main_opaque",
+                    None,
+                    false,
+                    wgpu::CompareFunction::Always,
+                    wgpu::ColorWrites::ALL,
+                    Some(wgpu::BlendState::ALPHA_BLENDING),
+                    1,
+                ),
                 make_geom_pipeline(
                     "mirror_superbowl_solid_pipeline_1x",
                     "fs_main_opaque",
@@ -1209,6 +1256,9 @@ impl Renderer {
             extra: [0.0, 12.0, 0.0, 0.0], // slot 0 = world space
             spec_color: [1.0, 1.0, 0.15, 0.0],
             inst_flags: [0.0; 4],
+            uv_scroll_01: [0.0; 4],
+            uv_scroll_spec: [0.0; 4],
+            car_shader_params: [0.0, 1.0, 3.0, 0.55],
         };
         let clock_draw_uniform = DrawUniform {
             base_color: [1.0, 1.0, 1.0, 1.0],
@@ -1216,6 +1266,9 @@ impl Renderer {
             extra: [0.0, 0.0, 0.0, 0.0],
             spec_color: [1.0, 1.0, 1.0, 1.25], // self-lit LEDs
             inst_flags: [0.0; 4],
+            uv_scroll_01: [0.0; 4],
+            uv_scroll_spec: [0.0; 4],
+            car_shader_params: [0.0, 1.0, 3.0, 0.55],
         };
         let live_world_renderer = LiveWorldRenderer::new(
             &device,
@@ -1273,8 +1326,8 @@ impl Renderer {
         let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
-        // all persistent sub-renderers (`31` at MSAA 1×, `36` at MSAA 4× with 1× mirror variants).
-        let core_pipelines = if mirror_pipelines_1x.is_some() { 17u64 } else { 12u64 };
+        // all persistent sub-renderers (`32` at MSAA 1×, `38` at MSAA 4× with 1× mirror/env variants).
+        let core_pipelines = if mirror_pipelines_1x.is_some() { 19u64 } else { 13u64 };
         let sub_pipelines = 1 + 1 + 1 + 2 + 1 + 1 + 10 + 2;
         let pipelines_compiled = core_pipelines + sub_pipelines;
         let loaded_game_root = scene.game_root.clone();
@@ -1302,6 +1355,7 @@ impl Renderer {
             shadow_opaque_pipeline,
             shadow_cutout_pipeline,
             sky_pipeline,
+            cloud_pipeline,
             superbowl_solid_pipeline,
             superbowl_cutout_pipeline,
             opaque_pipeline,
@@ -1319,6 +1373,8 @@ impl Renderer {
             shadow_cascade_bind_groups,
             shadow_cascade_views,
             shadows_enabled: true,
+            shadow_mode: scene.shadow_mode,
+            windscreen_params_override: None,
             culling_enabled: true,
             last_frame_stats: FrameRenderStats::default(),
             scene_gpu: Some(scene_gpu),
@@ -1482,6 +1538,7 @@ impl Renderer {
         self.last_frame_stats = FrameRenderStats::default();
 
         self.atmosphere = scene.atmosphere;
+        self.shadow_mode = scene.shadow_mode;
         self.models = initial_models_for_scene(scene);
         self.car_static_body_matrix = scene.car_initial_body_matrix;
         self.car_is_dynamic = scene.car_is_dynamic;
@@ -2345,11 +2402,36 @@ impl Renderer {
     /// Provenance: hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10067930, rbr_sse_non4gb:0x005e2850
     pub fn set_weather_preset(&mut self, preset: &TrackWeatherPreset) {
         let prev_night = self.atmosphere.night_dusk_factor;
+        let prev_scatter_mode = self.atmosphere.scatter_mode;
         let mut atmo = Atmosphere::from_weather_preset(preset);
         atmo.night_dusk_factor = prev_night;
+        atmo.scatter_mode = prev_scatter_mode;
         self.atmosphere = atmo;
         self.effects_renderer
             .set_precipitation(preset.kind.is_snow(), atmo.precipitation_intensity);
+    }
+
+    /// Selects the directional shadow strategy (`ShadowMode::RetailClassic` vs `ShadowMode::FullCsm`).
+    pub fn set_shadow_mode(&mut self, mode: ShadowMode) {
+        self.shadow_mode = mode;
+    }
+
+    /// Returns the active directional shadow strategy.
+    #[must_use]
+    pub const fn shadow_mode(&self) -> ShadowMode {
+        self.shadow_mode
+    }
+
+    /// Overrides RSF `RBRHUD` `CarGlassInternal.pso` windscreen opacity controls (`None` reverts to
+    /// `Plugins/RBRHUD/config.ini` loaded by `RbrHudOverlayRenderer`).
+    pub fn set_windscreen_params(&mut self, params: Option<WindscreenShaderParams>) {
+        self.windscreen_params_override = params;
+    }
+
+    /// Returns the active RSF `RBRHUD` windscreen opacity override, if set.
+    #[must_use]
+    pub const fn windscreen_params_override(&self) -> Option<WindscreenShaderParams> {
+        self.windscreen_params_override
     }
 
     /// Advances falling 3D rain streaks or swirling snowflakes (`RBR!0x005e2850`).
@@ -3343,10 +3425,17 @@ impl Renderer {
         } else {
             camera.eye
         };
+        let shadows_active = self.shadows_enabled
+            && (self.shadow_mode == ShadowMode::FullCsm || atmo.car_shadow_alpha > 0.005);
+        let shadow_cascade_count = if self.shadow_mode == ShadowMode::RetailClassic {
+            1
+        } else {
+            SHADOW_CASCADE_COUNT
+        };
         let mut cascade_vps = [glam::Mat4::IDENTITY; SHADOW_CASCADE_COUNT];
         let mut cascade_frustums = [FrustumPlanes::from_standard_ortho_view_proj(glam::Mat4::IDENTITY); SHADOW_CASCADE_COUNT];
-        if self.shadows_enabled {
-            for c in 0..SHADOW_CASCADE_COUNT {
+        if shadows_active {
+            for c in 0..shadow_cascade_count {
                 let fwd_off = if c == 0 && !(has_car && car_pos.distance(camera.eye) < 110.0) {
                     10.0
                 } else {
@@ -3392,6 +3481,14 @@ impl Renderer {
             && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
         let hl = self.compute_headlight_uniforms();
         let use_env_cube = self.scene_gpu.as_ref().is_some_and(|s| s.has_player_car);
+        let sc = atmo.scattering;
+        let ws = self.windscreen_params_override.unwrap_or_else(|| {
+            WindscreenShaderParams::from_rbrhud_config(self.rbrhud_overlay_renderer.config())
+        });
+        let is_internal_cam = self.cockpit_interior_mode || self.hide_driver_in_cockpit;
+        let mut frame_models = self.models.map(|m| m.to_cols_array_2d());
+        frame_models[CAMERA_FOLLOW_SLOT as usize] =
+            glam::Mat4::from_translation(camera.eye).to_cols_array_2d();
         let frame_u = FrameUniform {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
@@ -3400,7 +3497,7 @@ impl Renderer {
                 SHADOW_CASCADE_HALF_EXTENTS[0],
                 SHADOW_CASCADE_HALF_EXTENTS[1],
                 SHADOW_CASCADE_HALF_EXTENTS[2],
-                SHADOW_CASCADE_COUNT as f32,
+                shadow_cascade_count as f32,
             ],
             eye_pos: camera.eye.extend(1.0).to_array(),
             sun_dir: sun_dir.extend(0.0).to_array(),
@@ -3436,7 +3533,7 @@ impl Renderer {
                 1.0,
             ],
             shadow_params: [
-                if self.shadows_enabled { 1.0 } else { 0.0 },
+                if shadows_active { 1.0 } else { 0.0 },
                 1.0 / SHADOW_MAP_SIZE as f32,
                 atmo.car_shadow_alpha,
                 0.042,
@@ -3465,7 +3562,63 @@ impl Renderer {
             } else {
                 [0.0, 0.0, 0.0, self.water_anim_time_s]
             },
-            models: self.models.map(|m| m.to_cols_array_2d()),
+            models: frame_models,
+            cam_fwd: [cam_fwd.x, cam_fwd.y, cam_fwd.z, atmo.scatter_mode as f32],
+            scatter_sun_c41: [
+                sc.sun_dir_c41[0],
+                sc.sun_dir_c41[1],
+                sc.sun_dir_c41[2],
+                sc.extinction,
+            ],
+            scatter_sun_c55: sc.sun_trans_c55,
+            scatter_terr_c56: [
+                sc.terr_refl_c56[0],
+                sc.terr_refl_c56[1],
+                sc.terr_refl_c56[2],
+                sc.inscattering,
+            ],
+            scatter_beta_dr_c59: [
+                sc.beta_dr_c59[0],
+                sc.beta_dr_c59[1],
+                sc.beta_dr_c59[2],
+                sc.skybox_scale,
+            ],
+            scatter_beta_dm_c60: [
+                sc.beta_dm_c60[0],
+                sc.beta_dm_c60[1],
+                sc.beta_dm_c60[2],
+                sc.cloud_scale,
+            ],
+            scatter_brm_c61: [
+                sc.brm_c61[0],
+                sc.brm_c61[1],
+                sc.brm_c61[2],
+                sc.superbowl_scale,
+            ],
+            scatter_hg_c63: [
+                sc.hg_c63[0],
+                sc.hg_c63[1],
+                sc.hg_c63[2],
+                sc.raw_skybox_saturation,
+            ],
+            retail_fog_color: [
+                sc.raw_fog_rgb[0],
+                sc.raw_fog_rgb[1],
+                sc.raw_fog_rgb[2],
+                sc.raw_fog_start,
+            ],
+            retail_fog_params: [
+                sc.raw_fog_end,
+                sc.superbowl_fog_start,
+                sc.superbowl_fog_end,
+                if sc.raw_use_fog { 1.0 } else { 0.0 },
+            ],
+            windscreen_params: [
+                ws.opacity,
+                ws.transparency_threshold,
+                if ws.transparent_regions_only { 1.0 } else { 0.0 },
+                if is_internal_cam { 1.0 } else { 0.0 },
+            ],
         };
         self.queue
             .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame_u));
@@ -3498,11 +3651,21 @@ impl Renderer {
             let mirror_aspect = MIRROR_RTT_WIDTH as f32 / MIRROR_RTT_HEIGHT as f32;
             let mirror_vp = mirror_cam.view_projection(mirror_aspect);
             let mirror_frustum = FrustumPlanes::from_reversed_z_view_proj(mirror_vp);
+            let mirror_fwd = mirror_cam.forward();
             let mut mirror_u = frame_u;
             mirror_u.view_proj = mirror_vp.to_cols_array_2d();
             mirror_u.inv_view_proj = mirror_vp.inverse().to_cols_array_2d();
             mirror_u.eye_pos = mirror_cam.eye.extend(1.0).to_array();
             mirror_u.env_params = [0.0, 0.0, 0.0, self.water_anim_time_s];
+            mirror_u.cam_fwd = [
+                mirror_fwd.x,
+                mirror_fwd.y,
+                mirror_fwd.z,
+                atmo.scatter_mode as f32,
+            ];
+            mirror_u.models[CAMERA_FOLLOW_SLOT as usize] =
+                glam::Mat4::from_translation(mirror_cam.eye).to_cols_array_2d();
+            mirror_u.windscreen_params[3] = 0.0;
             self.queue.write_buffer(
                 &self.mirror_renderer.frame_buffer,
                 0,
@@ -3536,12 +3699,22 @@ impl Renderer {
                 if let Some(face) = face_opt {
                     let face_vp = compute_env_face_view_proj(env_cube_probe_pos, face);
                     let face_frustum = FrustumPlanes::from_reversed_z_view_proj(face_vp);
+                    let face_fwd = ENV_CUBE_FACE_DIRS[face].0;
                     let mut face_u = frame_u;
                     face_u.view_proj = face_vp.to_cols_array_2d();
                     face_u.inv_view_proj = face_vp.inverse().to_cols_array_2d();
                     face_u.eye_pos = env_cube_probe_pos.extend(1.0).to_array();
                     face_u.shadow_params[0] = 0.0;
                     face_u.env_params = [0.0, 0.0, 0.0, self.water_anim_time_s];
+                    face_u.cam_fwd = [
+                        face_fwd.x,
+                        face_fwd.y,
+                        face_fwd.z,
+                        atmo.scatter_mode as f32,
+                    ];
+                    face_u.models[CAMERA_FOLLOW_SLOT as usize] =
+                        glam::Mat4::from_translation(env_cube_probe_pos).to_cols_array_2d();
+                    face_u.windscreen_params[3] = 0.0;
                     self.queue.write_buffer(
                         &self.env_cubemap.face_frame_buffers[face],
                         0,
@@ -3603,7 +3776,7 @@ impl Renderer {
             };
             for (gi, g) in scene_gpu.instanced_groups.iter().enumerate() {
                 let slices = &mut self.instance_pass_slices[gi];
-                if self.shadows_enabled {
+                if shadows_active && self.shadow_mode == ShadowMode::FullCsm {
                     for (c, c_frustum) in cascade_frustums.iter().enumerate() {
                         let start = self.instance_cpu_scratch.len() as u32;
                         let skip_short_c2 = c == 2 && g.alpha_cutout;
@@ -3885,13 +4058,29 @@ impl Renderer {
             self.rbrhud_dt_s,
         );
 
-        // 0. Real-time 3-cascade directional sunlight shadow map depth passes (`2048×2048 × 3`).
-        if self.shadows_enabled {
+        let active_cloud_draw: Option<&GpuDraw> = if scene_gpu.cloud_draws.is_empty() {
+            None
+        } else {
+            let want = atmo.cloud_name_str();
+            scene_gpu
+                .cloud_draws
+                .iter()
+                .find(|(name, _)| !want.is_empty() && name.eq_ignore_ascii_case(want))
+                .or_else(|| scene_gpu.cloud_draws.first())
+                .map(|(_, d)| d)
+        };
+
+        // 0. Real-time directional sunlight shadow map depth passes (`2048×2048`):
+        //    - `ShadowMode::RetailClassic`: cascade 0 car-only when `Car_Shadow_Alpha > 0.005`
+        //      (eliminates double-shadowing of baked `.lbs` hills & overcast shadow pass overhead).
+        //    - `ShadowMode::FullCsm`: full 3-cascade world + car CSM (BTB stages & CSM tests).
+        if shadows_active {
+            let retail_car_only = self.shadow_mode == ShadowMode::RetailClassic;
             let opaque_shadow_slice =
                 scene_gpu.opaque_range.start..scene_gpu.cutout_solid_range.end;
             let inst_opaque_shadow_slice =
                 scene_gpu.inst_opaque_range.start..scene_gpu.inst_cutout_solid_range.end;
-            for (c, cascade_frustum) in cascade_frustums.iter().enumerate() {
+            for (c, cascade_frustum) in cascade_frustums[..shadow_cascade_count].iter().enumerate() {
                 let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("rbr_shadow_csm_pass"),
                     color_attachments: &[],
@@ -3915,15 +4104,19 @@ impl Renderer {
 
                 // 0.1 Shadow opaque subpass (`opaque` + `cutout_solid` + instanced opaque/solid):
                 // `fragment: None` reads 0 textures -> bind `white_tex_set_idx` ONCE & reuse shared
-                // `static_shadow_uniform_offset` / `instanced_shadow_uniform_offset`!
+                // `static_shadow_uniform_offset` / `static_sway_shadow_uniform_offset` / `instanced_shadow_uniform_offset`!
                 let mut opaque_pipe_bound = false;
                 let mut cur_tex_set: Option<usize> = None;
                 let mut cur_uniform_offset: Option<u32> = None;
                 for d in &scene_gpu.draws[opaque_shadow_slice.clone()] {
                     if d.lod == LodClass::Far
                         || (6..=10).contains(&d.transform_slot)
+                        || d.transform_slot == CAMERA_FOLLOW_SLOT
                         || d.car_view_scope == CarViewScope::InteriorOnly
                     {
+                        continue;
+                    }
+                    if retail_car_only && !d.is_player_car && d.transform_slot == 0 {
                         continue;
                     }
                     if let Some(want_green) = d.start_clock_lamp
@@ -3974,7 +4167,11 @@ impl Renderer {
                         opaque_pipe_bound = true;
                     }
                     let u_off = if d.transform_slot == 0 {
-                        scene_gpu.static_shadow_uniform_offset
+                        if d.is_foliage_sway {
+                            scene_gpu.static_sway_shadow_uniform_offset
+                        } else {
+                            scene_gpu.static_shadow_uniform_offset
+                        }
                     } else {
                         d.uniform_offset
                     };
@@ -3991,39 +4188,41 @@ impl Renderer {
                     );
                     stats.shadow_cascade_draws[c] += 1;
                 }
-                for gi in inst_opaque_shadow_slice.clone() {
-                    let range = self.instance_pass_slices[gi].shadow[c].clone();
-                    if range.is_empty() {
-                        continue;
-                    }
-                    if !opaque_pipe_bound {
-                        spass.set_pipeline(&self.shadow_opaque_pipeline);
-                        stats.pipeline_switches += 1;
-                        spass.set_bind_group(
-                            1,
-                            &scene_gpu.tex_set_bind_groups[scene_gpu.white_tex_set_idx],
-                            &[],
+                if !retail_car_only {
+                    for gi in inst_opaque_shadow_slice.clone() {
+                        let range = self.instance_pass_slices[gi].shadow[c].clone();
+                        if range.is_empty() {
+                            continue;
+                        }
+                        if !opaque_pipe_bound {
+                            spass.set_pipeline(&self.shadow_opaque_pipeline);
+                            stats.pipeline_switches += 1;
+                            spass.set_bind_group(
+                                1,
+                                &scene_gpu.tex_set_bind_groups[scene_gpu.white_tex_set_idx],
+                                &[],
+                            );
+                            stats.bind_group_switches += 1;
+                            stats.shadow_bind_group_switches += 1;
+                            cur_tex_set = Some(scene_gpu.white_tex_set_idx);
+                            opaque_pipe_bound = true;
+                        }
+                        let u_off = scene_gpu.instanced_shadow_uniform_offset;
+                        if cur_uniform_offset != Some(u_off) {
+                            spass.set_bind_group(2, &scene_gpu.draw_uniform_bind_group, &[u_off]);
+                            stats.bind_group_switches += 1;
+                            stats.shadow_bind_group_switches += 1;
+                            cur_uniform_offset = Some(u_off);
+                        }
+                        let g = &scene_gpu.instanced_groups[gi];
+                        spass.draw_indexed(
+                            g.first_index..g.first_index + g.index_count,
+                            g.vertex_offset,
+                            range,
                         );
-                        stats.bind_group_switches += 1;
-                        stats.shadow_bind_group_switches += 1;
-                        cur_tex_set = Some(scene_gpu.white_tex_set_idx);
-                        opaque_pipe_bound = true;
+                        stats.shadow_cascade_draws[c] += 1;
+                        stats.shadow_instanced_draws[c] += 1;
                     }
-                    let u_off = scene_gpu.instanced_shadow_uniform_offset;
-                    if cur_uniform_offset != Some(u_off) {
-                        spass.set_bind_group(2, &scene_gpu.draw_uniform_bind_group, &[u_off]);
-                        stats.bind_group_switches += 1;
-                        stats.shadow_bind_group_switches += 1;
-                        cur_uniform_offset = Some(u_off);
-                    }
-                    let g = &scene_gpu.instanced_groups[gi];
-                    spass.draw_indexed(
-                        g.first_index..g.first_index + g.index_count,
-                        g.vertex_offset,
-                        range,
-                    );
-                    stats.shadow_cascade_draws[c] += 1;
-                    stats.shadow_instanced_draws[c] += 1;
                 }
 
                 // 0.2 Shadow alpha-cutout subpass (`cutout_alpha` + `inst_cutout_alpha`):
@@ -4031,8 +4230,12 @@ impl Renderer {
                 for d in &scene_gpu.draws[scene_gpu.cutout_alpha_range.clone()] {
                     if d.lod == LodClass::Far
                         || (6..=10).contains(&d.transform_slot)
+                        || d.transform_slot == CAMERA_FOLLOW_SLOT
                         || d.car_view_scope == CarViewScope::InteriorOnly
                     {
+                        continue;
+                    }
+                    if retail_car_only && !d.is_player_car && d.transform_slot == 0 {
                         continue;
                     }
                     if let Some(want_green) = d.start_clock_lamp
@@ -4108,44 +4311,46 @@ impl Renderer {
                     );
                     stats.shadow_cascade_draws[c] += 1;
                 }
-                for gi in scene_gpu.inst_cutout_alpha_range.clone() {
-                    let range = self.instance_pass_slices[gi].shadow[c].clone();
-                    if range.is_empty() {
-                        continue;
-                    }
-                    let g = &scene_gpu.instanced_groups[gi];
-                    if !cutout_pipe_bound {
-                        spass.set_pipeline(&self.shadow_cutout_pipeline);
-                        stats.pipeline_switches += 1;
-                        cutout_pipe_bound = true;
-                    }
-                    if cur_tex_set != Some(g.tex_set_idx) {
-                        spass.set_bind_group(
-                            1,
-                            &scene_gpu.tex_set_bind_groups[g.tex_set_idx],
-                            &[],
+                if !retail_car_only {
+                    for gi in scene_gpu.inst_cutout_alpha_range.clone() {
+                        let range = self.instance_pass_slices[gi].shadow[c].clone();
+                        if range.is_empty() {
+                            continue;
+                        }
+                        let g = &scene_gpu.instanced_groups[gi];
+                        if !cutout_pipe_bound {
+                            spass.set_pipeline(&self.shadow_cutout_pipeline);
+                            stats.pipeline_switches += 1;
+                            cutout_pipe_bound = true;
+                        }
+                        if cur_tex_set != Some(g.tex_set_idx) {
+                            spass.set_bind_group(
+                                1,
+                                &scene_gpu.tex_set_bind_groups[g.tex_set_idx],
+                                &[],
+                            );
+                            stats.bind_group_switches += 1;
+                            stats.shadow_bind_group_switches += 1;
+                            cur_tex_set = Some(g.tex_set_idx);
+                        }
+                        if cur_uniform_offset != Some(g.uniform_offset) {
+                            spass.set_bind_group(
+                                2,
+                                &scene_gpu.draw_uniform_bind_group,
+                                &[g.uniform_offset],
+                            );
+                            stats.bind_group_switches += 1;
+                            stats.shadow_bind_group_switches += 1;
+                            cur_uniform_offset = Some(g.uniform_offset);
+                        }
+                        spass.draw_indexed(
+                            g.first_index..g.first_index + g.index_count,
+                            g.vertex_offset,
+                            range,
                         );
-                        stats.bind_group_switches += 1;
-                        stats.shadow_bind_group_switches += 1;
-                        cur_tex_set = Some(g.tex_set_idx);
+                        stats.shadow_cascade_draws[c] += 1;
+                        stats.shadow_instanced_draws[c] += 1;
                     }
-                    if cur_uniform_offset != Some(g.uniform_offset) {
-                        spass.set_bind_group(
-                            2,
-                            &scene_gpu.draw_uniform_bind_group,
-                            &[g.uniform_offset],
-                        );
-                        stats.bind_group_switches += 1;
-                        stats.shadow_bind_group_switches += 1;
-                        cur_uniform_offset = Some(g.uniform_offset);
-                    }
-                    spass.draw_indexed(
-                        g.first_index..g.first_index + g.index_count,
-                        g.vertex_offset,
-                        range,
-                    );
-                    stats.shadow_cascade_draws[c] += 1;
-                    stats.shadow_instanced_draws[c] += 1;
                 }
             }
         }
@@ -4155,7 +4360,7 @@ impl Renderer {
         if let Some((mirror_eye, mirror_frustum)) = mirror_cam_info {
             let (m_sky_pipe, m_sb_solid_pipe, m_sb_cutout_pipe, m_opaque_pipe, m_ds_opaque_pipe, m_cutout_pipe) =
                 match self.mirror_pipelines_1x.as_ref() {
-                    Some((sky, sb_s, sb_c, opq, ds_opq)) => {
+                    Some((sky, _cloud, sb_s, sb_c, opq, ds_opq)) => {
                         (sky, sb_s, sb_c, opq, ds_opq, &self.mirror_cutout_pipeline_1x)
                     }
                     None => (
@@ -4335,13 +4540,20 @@ impl Renderer {
         // 0c. Dynamic time-sliced `128 × 128` LDR car environment cubemap RTT passes
         // (`HedgeHog3D.dll!0x10047c70..0x1006a2a0`) + 5-level 4-tap bilinear mip chain generation.
         if use_env_cube {
-            let (e_sky_pipe, e_sb_solid_pipe, e_sb_cutout_pipe, e_opaque_pipe, e_ds_opaque_pipe, e_cutout_pipe) =
+            let (e_sky_pipe, e_cloud_pipe, e_sb_solid_pipe, e_sb_cutout_pipe, e_opaque_pipe, e_ds_opaque_pipe, e_cutout_pipe) =
                 match self.mirror_pipelines_1x.as_ref() {
-                    Some((sky, sb_s, sb_c, opq, ds_opq)) => {
-                        (sky, sb_s, sb_c, opq, ds_opq, &self.mirror_cutout_pipeline_1x)
-                    }
+                    Some((sky, cloud, sb_s, sb_c, opq, ds_opq)) => (
+                        sky,
+                        cloud,
+                        sb_s,
+                        sb_c,
+                        opq,
+                        ds_opq,
+                        &self.mirror_cutout_pipeline_1x,
+                    ),
                     None => (
                         &self.sky_pipeline,
+                        &self.cloud_pipeline,
                         &self.superbowl_solid_pipeline,
                         &self.superbowl_cutout_pipeline,
                         &self.opaque_pipeline,
@@ -4384,6 +4596,29 @@ impl Renderer {
                     );
                     let mut e_tex: Option<usize> = None;
                     let mut e_uniform: Option<u32> = None;
+
+                    // Retail EnvCubemap (`0x10069cf0`/`0x1006a2b0`): `SkyBox -> Active Cloud -> SuperBowl -> Terrain`.
+                    if let Some(cd) = active_cloud_draw {
+                        epass.set_pipeline(e_cloud_pipe);
+                        epass.set_bind_group(
+                            1,
+                            &scene_gpu.tex_set_bind_groups[cd.tex_set_idx],
+                            &[],
+                        );
+                        epass.set_bind_group(
+                            2,
+                            &scene_gpu.draw_uniform_bind_group,
+                            &[cd.uniform_offset],
+                        );
+                        epass.draw_indexed(
+                            cd.first_index..cd.first_index + cd.index_count,
+                            cd.vertex_offset,
+                            0..1,
+                        );
+                        e_tex = Some(cd.tex_set_idx);
+                        e_uniform = Some(cd.uniform_offset);
+                        stats.env_cube_draws_submitted += 1;
+                    }
 
                     let env_buckets: [(&wgpu::RenderPipeline, Range<usize>, Range<usize>, f32); 5] =
                         [
@@ -4719,6 +4954,30 @@ impl Renderer {
                     stats.main_tris_submitted += u64::from(d.index_count / 3);
                 }
             };
+
+            // 1a. Active retail camera-following cloud dome (`Maps/Clouds.lbs`, `CHH_KClouds`,
+            //     `HedgeHog3D.dll!0x10029bf0`): drawn strictly between `SkyDome` and `SuperBowl`.
+            if let Some(cd) = active_cloud_draw {
+                pass.set_pipeline(&self.cloud_pipeline);
+                stats.pipeline_switches += 1;
+                pass.set_bind_group(1, &scene_gpu.tex_set_bind_groups[cd.tex_set_idx], &[]);
+                pass.set_bind_group(
+                    2,
+                    &scene_gpu.draw_uniform_bind_group,
+                    &[cd.uniform_offset],
+                );
+                stats.bind_group_switches += 2;
+                stats.main_bind_group_switches += 2;
+                cur_tex_set = Some(cd.tex_set_idx);
+                cur_uniform_offset = Some(cd.uniform_offset);
+                pass.draw_indexed(
+                    cd.first_index..cd.first_index + cd.index_count,
+                    cd.vertex_offset,
+                    0..1,
+                );
+                stats.main_draws_submitted += 1;
+                stats.main_tris_submitted += u64::from(cd.index_count / 3);
+            }
 
             // 1b. Pre-terrain Superbowl sky dome (`HedgeHog3D.dll!0x10052040`, `RR-6`):
             //     `depth_write = false`, `depth_compare = Always`, `cull_mode = None` so far-horizon
@@ -5785,13 +6044,26 @@ fn build_scene_gpu_resources(
         })
     };
 
-    // Reserve shared opaque shadow-pass uniforms (slot 0 non-instanced & instanced).
+    // Reserve shared opaque shadow-pass uniforms (slot 0 static, slot 0 swaying foliage, & instanced).
     let static_shadow_uniform_offset = intern_uniform(&DrawUniform {
         base_color: [1.0; 4],
         flags: [0.0; 4],
         extra: [0.0; 4],
         spec_color: [0.0; 4],
         inst_flags: [0.0; 4],
+        uv_scroll_01: [0.0; 4],
+        uv_scroll_spec: [0.0; 4],
+        car_shader_params: [0.0, 1.0, 3.0, 0.55],
+    });
+    let static_sway_shadow_uniform_offset = intern_uniform(&DrawUniform {
+        base_color: [1.0; 4],
+        flags: [0.0; 4],
+        extra: [0.0, 0.0, 0.0, BtbShaderMode::LbsFoliageSway as u32 as f32],
+        spec_color: [0.0; 4],
+        inst_flags: [0.0; 4],
+        uv_scroll_01: [0.0; 4],
+        uv_scroll_spec: [0.0; 4],
+        car_shader_params: [0.0, 1.0, 3.0, 0.55],
     });
     let instanced_shadow_uniform_offset = intern_uniform(&DrawUniform {
         base_color: [1.0; 4],
@@ -5799,6 +6071,9 @@ fn build_scene_gpu_resources(
         extra: [0.0; 4],
         spec_color: [0.0; 4],
         inst_flags: [1.0, 0.0, 0.0, 0.0],
+        uv_scroll_01: [0.0; 4],
+        uv_scroll_spec: [0.0; 4],
+        car_shader_params: [0.0, 1.0, 3.0, 0.55],
     });
 
     let mut tex_set_cache: BTreeMap<(usize, usize, usize, usize, usize), usize> = BTreeMap::new();
@@ -5849,6 +6124,7 @@ fn build_scene_gpu_resources(
         gpu: GpuDraw,
     }
     let mut pending_draws: Vec<PendingDraw> = Vec::with_capacity(scene.draws.len());
+    let mut cloud_draws: Vec<(String, GpuDraw)> = Vec::new();
     for (orig_draw_idx, d) in scene.draws.iter().enumerate() {
         if d.index_count == 0 {
             continue;
@@ -5891,7 +6167,9 @@ fn build_scene_gpu_resources(
                 if d.lit { 1.0 } else { 0.0 },
             ],
             extra: [
-                if d.is_rearview_mirror {
+                if d.cloud_name.is_some() {
+                    3.0
+                } else if d.is_rearview_mirror {
                     2.0
                 } else if d.is_sky {
                     1.0
@@ -5909,6 +6187,9 @@ fn build_scene_gpu_resources(
                 d.emissive_boost,
             ],
             inst_flags: [0.0, 0.0, 0.0, d.car_wear_flags as f32],
+            uv_scroll_01: d.uv_scroll_01,
+            uv_scroll_spec: [d.uv_scroll_spec[0], d.uv_scroll_spec[1], 0.0, 0.0],
+            car_shader_params: d.car_shader_params,
         };
         let uniform_offset = intern_uniform(&u);
 
@@ -5935,35 +6216,41 @@ fn build_scene_gpu_resources(
             .animated_char_idx
             .and_then(|ci| scene.animated_characters.get(ci))
             .is_some_and(|ch| ch.hidden);
+        let gpu_draw = GpuDraw {
+            layer: d.layer,
+            lod: d.lod,
+            bounds_center,
+            bounds_half,
+            bounds_min,
+            bounds_max,
+            min_draw_dist_sq,
+            max_draw_dist_sq,
+            vertex_offset: d.vertex_offset as i32,
+            first_index: d.first_index,
+            index_count: d.index_count,
+            tex_set_idx: set_idx,
+            uniform_offset,
+            transform_slot: d.transform_slot,
+            light_switch: d.light_switch,
+            lamp_role: d.lamp_role,
+            crew_role: d.crew_role,
+            is_rearview_mirror: d.is_rearview_mirror,
+            is_player_car: d.is_player_car,
+            car_view_scope: d.car_view_scope,
+            start_clock_lamp: d.start_clock_lamp,
+            source_prop_id: d.source_prop_id,
+            hidden,
+            is_foliage_sway: d.btb_shader_mode == BtbShaderMode::LbsFoliageSway,
+        };
+        if let Some(ref cloud_stem) = d.cloud_name {
+            cloud_draws.push((cloud_stem.to_ascii_lowercase(), gpu_draw));
+            continue;
+        }
         pending_draws.push(PendingDraw {
             bucket,
             orig_draw_idx,
             anim_char_idx: d.animated_char_idx,
-            gpu: GpuDraw {
-                layer: d.layer,
-                lod: d.lod,
-                bounds_center,
-                bounds_half,
-                bounds_min,
-                bounds_max,
-                min_draw_dist_sq,
-                max_draw_dist_sq,
-                vertex_offset: d.vertex_offset as i32,
-                first_index: d.first_index,
-                index_count: d.index_count,
-                tex_set_idx: set_idx,
-                uniform_offset,
-                transform_slot: d.transform_slot,
-                light_switch: d.light_switch,
-                lamp_role: d.lamp_role,
-                crew_role: d.crew_role,
-                is_rearview_mirror: d.is_rearview_mirror,
-                is_player_car: d.is_player_car,
-                car_view_scope: d.car_view_scope,
-                start_clock_lamp: d.start_clock_lamp,
-                source_prop_id: d.source_prop_id,
-                hidden,
-            },
+            gpu: gpu_draw,
         });
     }
     pending_draws.sort_by_key(|p| {
@@ -6072,6 +6359,9 @@ fn build_scene_gpu_resources(
                 0.0,
             ],
             inst_flags,
+            uv_scroll_01: [0.0; 4],
+            uv_scroll_spec: [0.0; 4],
+            car_shader_params: [0.0, 1.0, 3.0, 0.55],
         };
         let uniform_offset = intern_uniform(&u);
         let transparent_uniform_offset = if g.has_transparent_pass {
@@ -6230,7 +6520,8 @@ fn build_scene_gpu_resources(
         }],
     });
 
-    let total_logical_draws = gpu_draws.len() + inst_logical_draws;
+    let total_logical_draws =
+        gpu_draws.len() + inst_logical_draws + usize::from(!cloud_draws.is_empty());
     let headlight_anchors = HeadlightAnchors::from_flares(&scene.car_light_flares);
 
     SceneGpuResources {
@@ -6238,12 +6529,14 @@ fn build_scene_gpu_resources(
         index_buffer,
         draw_uniform_bind_group,
         static_shadow_uniform_offset,
+        static_sway_shadow_uniform_offset,
         instanced_shadow_uniform_offset,
         tex_set_bind_groups,
         white_tex_set_idx,
         unique_tex_sets,
         unique_draw_uniforms,
         total_logical_draws,
+        cloud_draws,
         draws: gpu_draws,
         sky_solid_range: b0,
         opaque_range: b1,

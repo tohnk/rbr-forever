@@ -254,6 +254,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
 
     // Overhead occluder quad outside camera view (above eye at y = 5.5) casting shadow onto origin.
@@ -299,6 +300,7 @@ fn directional_shadow_map_darkens_occluded_ground_pixels() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -390,6 +392,7 @@ fn btb_secondary_shaders_produce_distinct_bump_specular_and_multiply_add_output(
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
         });
 
         let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -524,6 +527,7 @@ fn dynamic_skidmarks_and_particles_render_visibly_on_gpu() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
@@ -952,6 +956,7 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
 
     // Three elevated occluders above the camera's sightline at near (8 m, cascade 0),
@@ -999,6 +1004,7 @@ fn csm_three_cascades_cast_shadows_at_near_mid_and_far_distances() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
         });
     }
 
@@ -2637,6 +2643,7 @@ fn fast_s6_1_btb_four_uv_channels_sample_independently_on_gpu() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
 
     let mut renderer = Renderer::new_headless(&scene).expect("4-UV GPU renderer");
@@ -3009,6 +3016,7 @@ fn retail_interior_cockpit_switching_and_pivots_render_zero_extra_pipelines() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
     renderer.reload_scene(&synth);
     assert!(!renderer.has_interior_cockpit());
@@ -3266,6 +3274,7 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
         });
 
         if let Some(a) = alpha_f {
@@ -3321,6 +3330,7 @@ fn audit_b_r1_r2_cockpit_shadow_slots_isolated_and_carglass_alpha_preserved_gpu(
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
             });
         }
         s
@@ -3431,6 +3441,7 @@ fn fnc_cloth_tearing_reset_and_living_world_setpieces_gpu() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Repeat,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
     let pvbase = scene.vertices.len() as u32;
     let pibase = scene.indices.len() as u32;
@@ -3478,6 +3489,7 @@ fn fnc_cloth_tearing_reset_and_living_world_setpieces_gpu() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Clamp,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
     scene.fence_chains.push(FenceClothChainDef {
         span_style,
@@ -3742,6 +3754,7 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
         uv_address_v: rbr_formats::lbs::LbsUvAddressMode::Clamp,
         lamp_role: None,
         car_plastic_opacity: false,
+        ..DrawSurface::default()
     });
     let mut r_em = Renderer::new_headless(&em_scene).expect("emissive mask renderer");
     let em_cam = Camera::look_at(Vec3::new(0.0, 0.0, 2.2), Vec3::ZERO, 50.0);

@@ -36,9 +36,33 @@ struct FrameUniform {
     // x: enabled (1.0 when live cubemap is populated), y: max_mip (5.0), z: reflection intensity, w: elapsed time (s) for water scroll.
     env_params: vec4<f32>,
     // Model transforms: 0=world, 1=car body, 2..5=car wheels, 6..10=ghost, 11=e_steeringwheel,
-    // 12..18=detachable panels, 19=reserved, 20=e_wiper_l, 21=e_wiper_r,
+    // 12..18=detachable panels, 19=camera-follow cloud dome, 20=e_wiper_l, 21=e_wiper_r,
     // 22=i_steeringwheel, 23=i_wiper_l, 24=i_wiper_r, 25..28=e_brakedisc_{lf,rf,lb,rb}
     models: array<mat4x4<f32>, 29>,
+    // ---- Extended retail scattering & windscreen registers (strictly AFTER `models` for prefix ABI) ----
+    // xyz: unit camera forward, w: scatter_mode (0=Legacy/Synthetic, 1=RetailClassicLbs, 2=BtbRx)
+    cam_fwd: vec4<f32>,
+    // xyz: c41 unit sun_dir (after SunOffset), w: Extinction
+    scatter_sun_c41: vec4<f32>,
+    // rgb: c55 solar transmittance, w: Sun_Intensity
+    scatter_sun_c55: vec4<f32>,
+    // rgb: c56 Terrain_Reflectance_RGB * Terrain_Reflectance, w: Inscattering
+    scatter_terr_c56: vec4<f32>,
+    // rgb: c59 beta_dR, w: Skybox_Scale
+    scatter_beta_dr_c59: vec4<f32>,
+    // rgb: c60 beta_dM, w: Cloud_Scale
+    scatter_beta_dm_c60: vec4<f32>,
+    // rgb: c61 brm = beta_R + beta_M, w: Superbowl_Scale
+    scatter_brm_c61: vec4<f32>,
+    // xyz: c63 Henyey-Greenstein [1-g^2, 1+g, 2*g], w: raw SkyboxSaturation
+    scatter_hg_c63: vec4<f32>,
+    // rgb: raw TrackSettings FogRGB, w: raw FogStart
+    retail_fog_color: vec4<f32>,
+    // x: raw FogEnd, y: SuperbowlFogStart, z: SuperbowlFogEnd, w: raw UseFog (0/1)
+    retail_fog_params: vec4<f32>,
+    // RSF RBRHUD CarGlassInternal.pso (`RBRHUD.dll!0x10362c6f`):
+    // x: opacity (0..1), y: transparency_threshold (0..1), z: transparent_regions_only (0/1), w: is_internal_cam (0/1)
+    windscreen_params: vec4<f32>,
 };
 
 struct ShadowCascadeUniform {
@@ -50,14 +74,21 @@ struct DrawUniform {
     base_color: vec4<f32>,
     // x: second_tex_mode (0=none, 1=RLDoubleTexture, 2=BTB_VertLerp), y: alpha_cutout, z: alpha_ref, w: lit
     flags: vec4<f32>,
-    // x: is_sky (0=normal, 1=sky, 2=rearview mirror), y: shininess / SpecularPower, z: transform_slot (0..21), w: btb_shader_mode (0..4)
+    // x: is_sky (0=normal, 1=superbowl sky, 2=rearview mirror, 3=cloud dome), y: shininess / SpecularPower,
+    // z: transform_slot (0..28), w: btb_shader_mode (0..7)
     extra: vec4<f32>,
-    // rgb: SpecularColor (BTB materials.ini), w: emissive_boost (>= 0.0 for active `_lit` car light meshes)
+    // rgb: SpecularColor (BTB materials.ini) or car (Ka, Kd, Kf), w: emissive_boost (>= 0.0 for active `_lit` car light meshes)
     spec_color: vec4<f32>,
     // x: use_instance_matrix (1=slot-1 GpuInstance, 0=frame.models[slot]),
     // y: btb_up_normal (1=force world_n=(0,1,0)), z: btb_vertex_shade (1=bake sun+hemi shade into color.rgb),
-    // w: car_wear_flags bitmask (bit0=mud tex1, bit1=scrape tex2, bit2=glass crack tex1, bits3..5=window slot)
+    // w: car_wear_flags bitmask (bit0=mud, bit1=scrape, bit2=glass, bits3..5=win_slot, bit6=emmask, bit7=no_fog, bits8..10=shader_class, bit11=hemi)
     inst_flags: vec4<f32>,
+    // Linear UV scroll rates (units/s) for `GeomBlocks` `RL*Anim.vso` (`HedgeHog3D.dll!0x10035013`): xy=uv0, zw=uv1
+    uv_scroll_01: vec4<f32>,
+    // xy: uv3 (specular) scroll rate (units/s), zw: reserved
+    uv_scroll_spec: vec4<f32>,
+    // Retail `CShaderCarBase` per-material constants `[FresnelMin, FresnelMax, FresnelPower, CookTorranceKs]`.
+    car_shader_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -120,20 +151,38 @@ fn resolve_model_matrix(inst: InstIn) -> mat4x4<f32> {
     return frame.models[slot];
 }
 
+// Retail `RLSingleTextureSway.vso` (`HedgeHog3D.dll!0x100671c0..0x100674c4`):
+// `pos' = pos + (0.075 * amp * cos(freq * t_s + phase), 0.0, 0.0)`.
+// Rigid vertices (`amp <= 0.0`) bypass `cos(...)` strictly so uninitialized exporter garbage never NaNs.
+fn apply_foliage_sway(pos: vec3<f32>, uv2: vec2<f32>, uv3: vec2<f32>) -> vec3<f32> {
+    let btb_mode = u32(draw.extra.w + 0.5);
+    if (btb_mode != 7u) {
+        return pos;
+    }
+    let amp = uv2.x;
+    if (amp <= 0.0) {
+        return pos;
+    }
+    let dx = 0.075 * amp * cos(uv2.y * frame.env_params.w + uv3.x);
+    return vec3<f32>(pos.x + dx, pos.y, pos.z);
+}
+
 @vertex
 fn vs_shadow(in: VsIn, inst: InstIn) -> @builtin(position) vec4<f32> {
     let model = resolve_model_matrix(inst);
-    let world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
+    let local_p = apply_foliage_sway(in.position, in.uv2, in.uv3);
+    let world_p = (model * vec4<f32>(local_p, 1.0)).xyz;
     return shadow_cascade.light_view_proj * vec4<f32>(world_p, 1.0);
 }
 
 @vertex
 fn vs_shadow_cutout(in: VsIn, inst: InstIn) -> ShadowCutoutOut {
     let model = resolve_model_matrix(inst);
-    let world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
+    let local_p = apply_foliage_sway(in.position, in.uv2, in.uv3);
+    let world_p = (model * vec4<f32>(local_p, 1.0)).xyz;
     var out: ShadowCutoutOut;
     out.clip_pos = shadow_cascade.light_view_proj * vec4<f32>(world_p, 1.0);
-    out.uv0 = in.uv0;
+    out.uv0 = in.uv0 + draw.uv_scroll_01.xy * frame.env_params.w;
     return out;
 }
 
@@ -143,6 +192,51 @@ fn fs_shadow_cutout(in: ShadowCutoutOut) {
     if (draw.flags.y > 0.5 && a < draw.flags.z) {
         discard;
     }
+}
+
+// ---- Retail Hoffman-Preetham Atmospheric Scattering (`HedgeHog3D.dll!0x1007a130..0x1007a487`) ----
+
+struct RetailScatterResult {
+    ext: vec3<f32>,
+    inscatter: vec3<f32>,
+};
+
+// Evaluates exact D3D8 Hoffman-Preetham extinction & inscattering in gamma-encoded sRGB space
+// with IEEE-754 NaN guards for `Greenstein_Value >= 1.0` (`517/672` sections) and `brm <= 0` (`7/672`).
+// `v_to_cam`: unit vector pointing TOWARD the camera (`normalize(cam_pos - world_pos)`).
+fn eval_retail_scattering(v_to_cam: vec3<f32>, view_z: f32, scale_c66x: f32) -> RetailScatterResult {
+    let cos_theta = min(dot(v_to_cam, frame.scatter_sun_c41.xyz), 0.0);
+    let phase1 = cos_theta * cos_theta + 1.0;
+    let denom = frame.scatter_hg_c63.z * cos_theta + frame.scatter_hg_c63.y;
+    let phase2 = select(
+        frame.scatter_hg_c63.x * pow(max(denom, 1e-5), -1.5),
+        0.0,
+        abs(frame.scatter_hg_c63.x) < 1e-6 || denom <= 1e-5,
+    );
+    let s = max(view_z, 0.0) * max(scale_c66x, 0.0);
+    let brm = frame.scatter_brm_c61.xyz;
+    let ex = clamp(brm * s, vec3<f32>(-4.0), vec3<f32>(40.0));
+    let fex = exp(-ex);
+    let safe_brm = select(brm, vec3<f32>(1.0), abs(brm) < vec3<f32>(1e-10));
+    let one_minus_fex_over_brm = select(
+        (vec3<f32>(1.0) - fex) / safe_brm,
+        vec3<f32>(s),
+        abs(brm) < vec3<f32>(1e-10),
+    );
+    let sun_term = frame.scatter_sun_c55.rgb * frame.scatter_sun_c55.w;
+    let raw_ext = fex * frame.scatter_terr_c56.rgb * (frame.scatter_sun_c41.w * sun_term);
+    let has_terr_refl = max(
+        frame.scatter_terr_c56.r,
+        max(frame.scatter_terr_c56.g, frame.scatter_terr_c56.b),
+    ) > 1e-5;
+    let eff_ext = select(vec3<f32>(2.0), raw_ext, has_terr_refl);
+    let inscatter = (frame.scatter_beta_dr_c59.rgb * phase1 + frame.scatter_beta_dm_c60.rgb * phase2)
+        * one_minus_fex_over_brm
+        * (frame.scatter_terr_c56.w * sun_term);
+    var res: RetailScatterResult;
+    res.ext = eff_ext;
+    res.inscatter = inscatter;
+    return res;
 }
 
 // ---- Procedural Sky Pass (fullscreen triangle) ----
@@ -172,10 +266,34 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let near_w = frame.inv_view_proj * vec4<f32>(in.ndc, 0.9, 1.0);
     let far_w = frame.inv_view_proj * vec4<f32>(in.ndc, 0.1, 1.0);
     let dir = normalize((far_w.xyz / far_w.w) - (near_w.xyz / near_w.w));
+    let night = clamp(frame.headlight_params.y, 0.0, 1.0);
+
+    // Retail `CHH_KSkyBox` / `SkyDome.vso` (`HedgeHog3D.dll!0x1002e9f0`): pure Hoffman-Preetham
+    // inscattering on `R = 100.0` sphere mixed with `FogRGB` by `clamp(SkyboxSaturation, 0, 1)` when `UseFog`.
+    if (frame.cam_fwd.w >= 0.5) {
+        let cf_len2 = dot(frame.cam_fwd.xyz, frame.cam_fwd.xyz);
+        let cf = select(vec3<f32>(0.0, 0.0, 1.0), frame.cam_fwd.xyz * inverseSqrt(cf_len2), cf_len2 > 1e-8);
+        let view_z = 100.0 * max(dot(dir, cf), 0.0);
+        let sc = eval_retail_scattering(-dir, view_z, frame.scatter_beta_dr_c59.w);
+        var sky_srgb = clamp(sc.inscatter, vec3<f32>(0.0), vec3<f32>(1.0));
+        if (frame.retail_fog_params.w > 0.5) {
+            let sky_sat = clamp(frame.scatter_hg_c63.w, 0.0, 1.0);
+            sky_srgb = mix(frame.retail_fog_color.rgb, sky_srgb, sky_sat);
+        }
+        var col = pow(clamp(sky_srgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+        if (night > 0.001) {
+            let elev = clamp(dir.y, 0.0, 1.0);
+            let t = pow(elev, 0.55);
+            let dusk_bell = clamp(sin(night * 3.14159265), 0.0, 1.0);
+            let night_sky = mix(vec3<f32>(0.007, 0.010, 0.019), vec3<f32>(0.0018, 0.0028, 0.0075), t);
+            col = mix(col, night_sky, smoothstep(0.0, 1.0, night))
+                + vec3<f32>(0.11, 0.045, 0.015) * dusk_bell * (1.0 - t);
+        }
+        return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
 
     let elev = clamp(dir.y, 0.0, 1.0);
     let t = pow(elev, 0.55);
-    let night = clamp(frame.headlight_params.y, 0.0, 1.0);
     let dusk_bell = clamp(sin(night * 3.14159265), 0.0, 1.0);
     let horiz_day = pow(frame.sky_horizon.rgb, vec3<f32>(2.2));
     let zenith_day = pow(frame.sky_zenith.rgb, vec3<f32>(2.2));
@@ -212,7 +330,8 @@ struct VsOut {
 @vertex
 fn vs_main(in: VsIn, inst: InstIn) -> VsOut {
     let model = resolve_model_matrix(inst);
-    let world_p = (model * vec4<f32>(in.position, 1.0)).xyz;
+    let local_p = apply_foliage_sway(in.position, in.uv2, in.uv3);
+    let world_p = (model * vec4<f32>(local_p, 1.0)).xyz;
     // Transform normals by `sign(det(M)) * cof(M) = |det(M)| * M^{-T}` so reflected (`det < 0`,
     // e.g. `PORSCHE911_SCRS_GrpB.sgc` wipers or mirrored BTB instances) and non-uniformly scaled
     // slots keep accurate outward normals without NaN on zeroed hidden slots.
@@ -240,15 +359,16 @@ fn vs_main(in: VsIn, inst: InstIn) -> VsOut {
         v_color = vec4<f32>(shade, shade, shade, in.color.a);
     }
 
+    let anim_t = frame.env_params.w;
     var out: VsOut;
     out.clip_pos = frame.view_proj * vec4<f32>(world_p, 1.0);
     out.world_pos = world_p;
     out.world_normal = world_n;
     out.color = v_color;
-    out.uv0 = in.uv0;
-    out.uv1 = in.uv1;
+    out.uv0 = in.uv0 + draw.uv_scroll_01.xy * anim_t;
+    out.uv1 = in.uv1 + draw.uv_scroll_01.zw * anim_t;
     out.uv2 = in.uv2;
-    out.uv3 = in.uv3;
+    out.uv3 = in.uv3 + draw.uv_scroll_spec.xy * anim_t;
     out.weights = in.weights;
     return out;
 }
@@ -305,12 +425,16 @@ fn sample_cascade_pcf(
 }
 
 // 3-cascade directional CSM shadow map lookup with smooth cascade-border cross-fading.
+// In `ShadowMode::RetailClassic` (`cascade_splits.w < 1.5`), samples ONLY cascade 0 (car-only).
 fn sample_shadow_pcf(world_pos: vec3<f32>, world_n: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
     if (frame.shadow_params.x < 0.5) {
         return 1.0;
     }
     // Cascade 0: near crisp car/road shadows (~20 m half-extent, ~2 cm/texel).
     let c0 = sample_cascade_pcf(world_pos, world_n, sun_dir, 0, 1.0);
+    if (frame.cascade_splits.w < 1.5) {
+        return mix(1.0, c0.x, c0.y);
+    }
     if (c0.y > 0.99) {
         return c0.x;
     }
@@ -497,6 +621,34 @@ fn shade_surface(
     wear_scrape: vec4<f32>,
     wear_glass: vec4<f32>,
 ) -> vec4<f32> {
+    // Retail `CHH_KClouds` camera-following cloud dome (`draw.extra.x > 2.5`, `HedgeHog3D.dll!0x10029bf0`):
+    // evaluates Hoffman-Preetham `Clouds*.vso` in D3D8 sRGB space with `Cloud_Scale`, `UseFog` +
+    // `SkyboxSaturation` fog blend, and horizon-fade `vcol.a * tex0.a` alpha.
+    if (draw.extra.x > 2.5) {
+        let to_eye_c = frame.eye_pos.xyz - in.world_pos;
+        let v_c = select(vec3<f32>(0.0, -1.0, 0.0), normalize(to_eye_c), dot(to_eye_c, to_eye_c) > 1e-10);
+        let cf_len2 = dot(frame.cam_fwd.xyz, frame.cam_fwd.xyz);
+        let cf = select(vec3<f32>(0.0, 0.0, 1.0), frame.cam_fwd.xyz * inverseSqrt(cf_len2), cf_len2 > 1e-8);
+        let view_z_c = max(dot(in.world_pos - frame.eye_pos.xyz, cf), 0.0);
+        let sc_c = eval_retail_scattering(v_c, view_z_c, frame.scatter_beta_dm_c60.w);
+        let o_d0_c = clamp(in.color.rgb * sc_c.ext, vec3<f32>(0.0), vec3<f32>(1.0));
+        let o_d1_c = clamp(sc_c.inscatter, vec3<f32>(0.0), vec3<f32>(1.0));
+        let tex_srgb_c = pow(max(surface_in, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+        var cloud_srgb = clamp(o_d0_c * tex_srgb_c + o_d1_c, vec3<f32>(0.0), vec3<f32>(1.0));
+        if (frame.retail_fog_params.w > 0.5) {
+            let sky_sat = clamp(frame.scatter_hg_c63.w, 0.0, 1.0);
+            cloud_srgb = mix(frame.retail_fog_color.rgb, cloud_srgb, sky_sat);
+        }
+        let night_c = clamp(frame.headlight_params.y, 0.0, 1.0);
+        var cloud_lin = pow(clamp(cloud_srgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+        if (night_c > 0.001) {
+            let day_scale_c = pow(clamp(1.0 - 0.86 * night_c, 0.12, 1.0), 2.2);
+            cloud_lin = mix(cloud_lin * day_scale_c, vec3<f32>(0.006, 0.008, 0.014), smoothstep(0.35, 1.0, night_c) * 0.65);
+        }
+        let cloud_alpha = clamp(in.color.a * alpha_in, 0.0, 1.0);
+        return vec4<f32>(clamp(cloud_lin, vec3<f32>(0.0), vec3<f32>(1.0)), cloud_alpha);
+    }
+
     // 3D physical rearview mirror glass (`draw.extra.x > 1.5`): when the live mirror RTT pass is
     // active (`frame.headlight_params.w > 0.5`), pass direct LDR RTT colour through with a subtle
     // cool anti-glare tint. When mirror RTT is disabled, output a night-adapted dark neutral glass
@@ -526,6 +678,8 @@ fn shade_surface(
     var surface = surface_in;
     var alpha = alpha_in;
     let btb_mode = u32(draw.extra.w + 0.5);
+    let scatter_mode = u32(frame.cam_fwd.w + 0.5);
+    var retail_fog_applied = false;
     if (btb_mode == 4u) {
         // BTB_DiffuseMultiplyAdd.fx / BTB_DiffuseMultiplyAddVertLerp.fx:
         // color *= multiplierTexture; color += additiveTexture.
@@ -536,9 +690,18 @@ fn shade_surface(
     let v = select(n_geom, normalize(to_eye), dot(to_eye, to_eye) > 1e-10);
     let h_raw = sun_l + v;
     let h = select(n_geom, normalize(h_raw), dot(h_raw, h_raw) > 1e-8);
+    let cf_len2 = dot(frame.cam_fwd.xyz, frame.cam_fwd.xyz);
+    let cam_fwd_n = select(vec3<f32>(0.0, 0.0, 1.0), frame.cam_fwd.xyz * inverseSqrt(cf_len2), cf_len2 > 1e-8);
+    let view_z = max(dot(in.world_pos - frame.eye_pos.xyz, cam_fwd_n), 0.0);
     let wetness = clamp(frame.weather_params.x, 0.0, 1.0);
-    let spec_alpha = clamp(frame.weather_params.y, 0.05, 0.85);
-    let spec_gloss = clamp(frame.weather_params.z, 40.0, 128.0);
+    let spec_alpha_raw = clamp(frame.weather_params.y, 0.0, 1.0);
+    let spec_alpha_wet = clamp(frame.weather_params.y, 0.05, 0.85);
+    let spec_gloss_raw = clamp(frame.weather_params.z, 0.5, 20.0);
+    let spec_gloss_wet = select(
+        clamp(frame.weather_params.z * 16.0, 44.0, 128.0),
+        clamp(frame.weather_params.z, 40.0, 128.0),
+        frame.weather_params.z >= 25.0,
+    );
     let terr_refl = clamp(frame.weather_params.w, 0.0, 0.40);
     let night = clamp(frame.headlight_params.y, 0.0, 1.0);
     // Perceptually linear dusk/night darkening curve in linear RGB space:
@@ -565,9 +728,10 @@ fn shade_surface(
         lit_rgb = pow(clamp(draw.base_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2))
             * max(day_scale, 0.18);
     } else if (draw.flags.w > 0.5) {
-        // Lit car / character / dynamic prop surface: neutral hemisphere ambient + directional sun
-        // + material-tiered Schlick Fresnel environment clearcoat (`HedgeHog3D.dll` paint/glass/matte)
-        // + progressive retail mud, per-vertex scrape, and 3D cracked glass (`CarPaint1.pso`, `0x10017f50`).
+        // Lit car / character / dynamic prop surface (`HedgeHog3D.dll!0x1007b930..0x1007e3d0` + RSF `RBRHUD`):
+        // authoritative `FaceBlock*_Shader` class routing (bits 8..=10) + bit 11 hemisphere ambient flag.
+        let shader_class = (wear_flags >> 8u) & 7u;
+        let use_hemi_flag = (wear_flags & 2048u) != 0u;
         let mud_w = select(
             0.0,
             clamp(wear_mud_a * frame.car_wear_mud.w, 0.0, 1.0),
@@ -576,9 +740,6 @@ fn shade_surface(
         let lit_surface = mix(surface * in.color.rgb, frame.car_wear_mud.rgb, mud_w);
         let ndl = max(dot(n_geom, sun_l), 0.0);
         let hemi = n_geom.y * 0.5 + 0.5;
-        // Linear car ambient/diffuse scaling (`Maps/TrackSettings.ini` `Car_Ambient/Diffuse_Lighting`
-        // carried in `frame.{ambient,diffuse}_color.w`) applied POST-`pow(2.2)` strictly to car draws,
-        // modulated by per-material `<car>_shader_settings_*.ini` `(Ka, Kd, Fresnel)` in `draw.spec_color.rgb` (`RR-9`).
         let has_mat_scales = (draw.spec_color.r + draw.spec_color.g + draw.spec_color.b) > 0.001;
         let mat_ka = select(1.0, max(draw.spec_color.r, 0.05), has_mat_scales);
         let mat_kd = select(1.0, max(draw.spec_color.g, 0.05), has_mat_scales);
@@ -587,61 +748,13 @@ fn shade_surface(
         let sky_tint = mix(vec3<f32>(sky_horiz_luma), sky_horiz_lin, 0.30);
         let sky_amb = (amb_lin * 0.38 + sky_tint * 0.16) * day_scale + vec3<f32>(0.015, 0.018, 0.028) * night;
         let ground_amb = vec3<f32>(0.08, 0.08, 0.075) * day_scale * mat_ka;
-        let ambient = mix(ground_amb, sky_amb, hemi);
+        let flat_amb = (amb_lin * 0.45 + sky_tint * 0.08) * day_scale + vec3<f32>(0.015, 0.018, 0.028) * night;
+        let use_hemi = (shader_class == 0u) || use_hemi_flag;
+        let ambient = select(flat_amb, mix(ground_amb, sky_amb, hemi), use_hemi);
 
         let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2))
             * (frame.diffuse_color.w * mat_kd * ndl * 0.88 * shadow_vis * day_scale);
-        let base_gloss = max(draw.extra.y, 12.0);
-        let shininess = base_gloss * (1.0 + wetness * 0.40);
-        let spec_pow = pow(max(dot(n_geom, h), 0.0), shininess) * shadow_vis * day_scale;
-
-        // Tiered reflectivity by material gloss: matte/interior (<=20), painted body (~68), glass/chrome (>=90).
-        // Mud damps clearcoat specular & Fresnel reflection by `(1.0 - mud_w)` (`CarPaint1.pso`).
-        let clearcoat_keep = 1.0 - mud_w;
-        let gloss_t = clamp((base_gloss - 18.0) / 86.0, 0.0, 1.0);
-        let ndv = clamp(dot(n_geom, v), 0.0, 1.0);
-        let schlick = pow(1.0 - ndv, 4.5);
-        let f0 = mix(0.008, 0.055, gloss_t);
-        let f_edge = mix(0.035, 0.34, gloss_t);
-        let fresnel = (f0 + f_edge * schlick) * (1.0 + wetness * 0.28) * clearcoat_keep * mat_kf;
-        let refl_dir_raw = reflect(-v, n_geom);
-        let refl_len2 = dot(refl_dir_raw, refl_dir_raw);
-        let refl_dir = select(
-            vec3<f32>(0.0, 1.0, 0.0),
-            refl_dir_raw * inverseSqrt(refl_len2),
-            refl_len2 > 1e-12,
-        );
-        var refl_col: vec3<f32>;
-        if (frame.env_params.x > 0.5) {
-            let max_mip = max(frame.env_params.y, 0.0);
-            let env_rough = mix(0.85, 0.0, pow(gloss_t, 0.65)) * (1.0 - wetness * 0.25);
-            let env_mip = clamp(env_rough * min(max_mip, 4.2), 0.0, max_mip);
-            refl_col = clamp(
-                textureSampleLevel(env_cube, env_sampler, refl_dir, env_mip).rgb,
-                vec3<f32>(0.0),
-                vec3<f32>(8.0),
-            ) * frame.env_params.z;
-        } else {
-            refl_col = sample_env_reflection(
-                refl_dir,
-                sun_l,
-                sky_horiz_lin,
-                sky_zenith_lin,
-                shadow_vis,
-                night,
-            );
-        }
-        // Retail `CarGlass.pso` grazing Fresnel opacity boost so glass turns more reflective
-        // and less see-through at steep incidence angles while remaining clear head-on.
-        // Skip fully transparent cutout texels (`alpha <= 0.01`) and never clamp semi-opaque
-        // window frits/decals (`alpha > 0.85`) downward.
-        if (base_gloss >= 100.0 && alpha > 0.01 && alpha < 0.99) {
-            alpha = max(alpha, min(alpha + schlick * 0.35 * clearcoat_keep, 0.85));
-        }
-        let spec_strength = (mix(0.06, 0.36, gloss_t) + wetness * 0.10) * clearcoat_keep;
         let head_lit = evaluate_headlights(in.world_pos, n_geom, v, lit_surface, wetness);
-        // Positive `spec_color.w` = fixed self-illumination (`_lit` lamps); negative = dusk/night
-        // and headlight-responsive cockpit cluster backlight (legible in shadows, brighter at night).
         let raw_emissive = draw.spec_color.w;
         let headlight_on = select(
             0.0,
@@ -654,11 +767,122 @@ fn shade_surface(
             raw_emissive < 0.0,
         );
 
-        var coated = lit_surface * (ambient + diff)
-            + vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_strength)
-            + refl_col * fresnel
-            + head_lit
-            + lit_surface * emissive_gain;
+        var coated = lit_surface * (ambient + diff) + head_lit + lit_surface * emissive_gain;
+
+        if (shader_class == 4u) {
+            // Retail `CarIntGlass` (`General/CarGlassInternal.pso`) + RSF `RBRHUD` windscreen opacity
+            // (`RBRHUD.dll!0x10366540`): flat ambient + diff, ZERO specular, ZERO EnvCube, ZERO Fresnel alpha boost.
+            if (frame.windscreen_params.w > 0.5) {
+                let ws_opacity = clamp(frame.windscreen_params.x, 0.0, 1.0);
+                let ws_thresh = clamp(frame.windscreen_params.y, 0.0, 1.0);
+                if (frame.windscreen_params.z > 0.5) {
+                    let keep = select(0.0, 1.0, alpha >= ws_thresh);
+                    alpha = min(alpha * ws_opacity + keep, alpha);
+                } else {
+                    alpha = alpha * ws_opacity;
+                }
+            }
+        } else if (shader_class == 7u) {
+            // `CarTexture` / `CarTire` / `CarTextureNoDirt` / `CarColor*`: ZERO specular, ZERO EnvCube.
+        } else {
+            let base_gloss = max(draw.extra.y, 12.0);
+            let shininess = base_gloss * (1.0 + wetness * 0.40);
+            let spec_pow = pow(max(dot(n_geom, h), 0.0), shininess) * shadow_vis * day_scale;
+            let ndv = clamp(dot(n_geom, v), 0.0, 1.0);
+            let fmin = draw.car_shader_params.x;
+            let fmax = draw.car_shader_params.y;
+            let fpow = max(draw.car_shader_params.z, 0.5);
+            let ct_ks = draw.car_shader_params.w;
+
+            if (shader_class == 5u || shader_class == 6u) {
+                // `CarRim` / `CarLight` (`5u`) & `CarPlastic` (`6u`): specular ONLY, ZERO EnvCube!
+                let spec_s = (0.14 + 0.30 * ct_ks + wetness * 0.08) * (1.0 - mud_w);
+                coated += vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_s);
+            } else {
+                let refl_dir_raw = reflect(-v, n_geom);
+                let refl_len2 = dot(refl_dir_raw, refl_dir_raw);
+                let refl_dir = select(
+                    vec3<f32>(0.0, 1.0, 0.0),
+                    refl_dir_raw * inverseSqrt(refl_len2),
+                    refl_len2 > 1e-12,
+                );
+                let gloss_t = clamp((base_gloss - 18.0) / 86.0, 0.0, 1.0);
+                var refl_col: vec3<f32>;
+                if (frame.env_params.x > 0.5) {
+                    let max_mip = max(frame.env_params.y, 0.0);
+                    let env_rough = mix(0.85, 0.0, pow(gloss_t, 0.65)) * (1.0 - wetness * 0.25);
+                    let env_mip = clamp(env_rough * min(max_mip, 4.2), 0.0, max_mip);
+                    refl_col = clamp(
+                        textureSampleLevel(env_cube, env_sampler, refl_dir, env_mip).rgb,
+                        vec3<f32>(0.0),
+                        vec3<f32>(8.0),
+                    ) * frame.env_params.z;
+                } else {
+                    refl_col = sample_env_reflection(
+                        refl_dir,
+                        sun_l,
+                        sky_horiz_lin,
+                        sky_zenith_lin,
+                        shadow_vis,
+                        night,
+                    );
+                }
+
+                if (shader_class == 1u) {
+                    // `CarPaint` (`CarPaint1.pso` / RSF `RBRHUD`): clearcoat masked by `tex0.a * (1 - 0.8 * mud)`.
+                    let clearcoat_mask = s0.a * (1.0 - 0.8 * mud_w);
+                    let fresnel_curve = clamp(fmin + (fmax - fmin) * pow(1.0 - ndv, fpow), 0.0, 1.5);
+                    let fresnel = clamp(
+                        (0.025 + 0.32 * fresnel_curve) * (1.0 + wetness * 0.25) * mat_kf * clearcoat_mask,
+                        0.0,
+                        0.95,
+                    );
+                    let spec_s = clamp((0.18 + 0.30 * ct_ks + wetness * 0.10) * clearcoat_mask, 0.0, 0.85);
+                    coated += vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_s) + refl_col * fresnel;
+                    if (draw.flags.y < 0.5) {
+                        alpha = 1.0;
+                    }
+                } else if (shader_class == 2u) {
+                    // `CarPaintInt` (`CarPaintInternal.pso`): unmasked clearcoat, no mud.
+                    let fresnel_curve = clamp(fmin + (fmax - fmin) * pow(1.0 - ndv, fpow), 0.0, 1.5);
+                    let fresnel = clamp(
+                        (0.020 + 0.28 * fresnel_curve) * mat_kf,
+                        0.0,
+                        0.90,
+                    );
+                    let spec_s = clamp(0.16 + 0.28 * ct_ks, 0.0, 0.80);
+                    coated += vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_s) + refl_col * fresnel;
+                    if (draw.flags.y < 0.5) {
+                        alpha = 1.0;
+                    }
+                } else if (shader_class == 3u) {
+                    // Exterior `CarGlass` (`CarGlass.pso`): linear Fresnel, `EnvCube^2` crisp glass reflection,
+                    // `+0.5 * lin_fresnel` grazing opacity boost (preserving `alpha <= 0.01` cutout guard).
+                    let clearcoat_keep = 1.0 - mud_w;
+                    let lin_fresnel = clamp(fmin + (fmax - fmin) * (1.0 - ndv), 0.0, 1.5);
+                    let rc_c = min(refl_col, vec3<f32>(2.0));
+                    let glass_env = (rc_c * rc_c)
+                        * (0.55 * lin_fresnel * mat_kf * clearcoat_keep * (1.0 + wetness * 0.25));
+                    let spec_s = (0.24 + 0.26 * ct_ks + wetness * 0.12) * clearcoat_keep;
+                    coated += vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_s) + glass_env;
+                    if (alpha > 0.01 && alpha < 0.99) {
+                        alpha = clamp(alpha + 0.5 * lin_fresnel * clearcoat_keep, alpha, 1.0);
+                    }
+                } else {
+                    // Generic/legacy (`0u` — crew, props, synthetic tests): preserve calibrated heuristic.
+                    let clearcoat_keep = 1.0 - mud_w;
+                    let schlick = pow(1.0 - ndv, 4.5);
+                    let f0 = mix(0.008, 0.055, gloss_t);
+                    let f_edge = mix(0.035, 0.34, gloss_t);
+                    let fresnel = (f0 + f_edge * schlick) * (1.0 + wetness * 0.28) * clearcoat_keep * mat_kf;
+                    if (base_gloss >= 100.0 && alpha > 0.01 && alpha < 0.99) {
+                        alpha = max(alpha, min(alpha + schlick * 0.35 * clearcoat_keep, 0.85));
+                    }
+                    let spec_strength = (mix(0.06, 0.36, gloss_t) + wetness * 0.10) * clearcoat_keep;
+                    coated += vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_strength) + refl_col * fresnel;
+                }
+            }
+        }
 
         // RSF `RBRHUD/Shaders/car/ps/fog/CarTextureNoDirtEmMask.pso`:
         // `s3.a` = always-on self-illumination (digital screens/LEDs);
@@ -673,7 +897,8 @@ fn shade_surface(
 
         // Retail per-vertex matte bare-metal/primer scrape overlay (`CarPaint1.pso` / `CarPaintInternal.pso`).
         if ((wear_flags & 2u) != 0u) {
-            let scrape_w = clamp(in.uv3.x * wear_scrape.a, 0.0, 1.0);
+            let mud_damp = select(1.0, 1.0 - 0.8 * mud_w, shader_class == 1u);
+            let scrape_w = clamp(in.uv3.x * wear_scrape.a, 0.0, 1.0) * mud_damp;
             if (scrape_w > 0.001) {
                 let scrape_rgb = wear_scrape.rgb * in.color.rgb;
                 let scrape_head = evaluate_headlights(in.world_pos, n_geom, v, scrape_rgb, 0.0);
@@ -731,8 +956,8 @@ fn shade_surface(
                 0.0,
                 0.22,
             );
-            let wet_spec = pow(max(dot(n_eff, h), 0.0), spec_gloss)
-                * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
+            let wet_spec = pow(max(dot(n_eff, h), 0.0), spec_gloss_wet)
+                * spec_alpha_wet * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
             btb_rgb = mix(btb_rgb, wet_env_lin, fresnel_w) + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
         }
         if (draw.extra.x < 0.5) {
@@ -740,70 +965,96 @@ fn shade_surface(
         }
         lit_rgb = btb_rgb;
     } else if (btb_mode == 6u) {
-        // Classic `.lbs` `(1, 8)` translucent animated water surface (`HedgeHog3D.dll!0x10057080`, `RR-4`).
-        let vcol_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
-        let t_s = frame.env_params.w;
-        let ripple_x = sin(in.world_pos.x * 1.9 + t_s * 2.4) * cos(in.world_pos.z * 1.4 - t_s * 1.7) * 0.06;
-        let ripple_z = cos(in.world_pos.x * 1.3 - t_s * 1.9) * sin(in.world_pos.z * 2.1 + t_s * 2.2) * 0.06;
-        let n_water = normalize(vec3<f32>(n_geom.x + ripple_x, max(n_geom.y, 0.55), n_geom.z + ripple_z));
-        let ndv = clamp(dot(n_water, v), 0.0, 1.0);
-        let fresnel = clamp(0.04 + 0.62 * pow(1.0 - ndv, 4.0), 0.04, 0.72);
-        let refl_dir = reflect(-v, n_water);
-        let refl_col = sample_env_reflection(refl_dir, sun_l, sky_horiz_lin, sky_zenith_lin, shadow_vis, night);
-        let sun_glint = pow(max(dot(n_water, h), 0.0), 72.0) * shadow_vis * day_scale * 0.65;
-        let overcast_dim = (1.0 - frame.fog_params.z * 0.16) * day_scale;
-        let base_water = surface * vcol_lin * overcast_dim;
-        var w_rgb = mix(base_water, refl_col, fresnel) + vec3<f32>(0.98, 0.96, 0.92) * sun_glint;
-        w_rgb += evaluate_headlights(in.world_pos, n_water, v, surface * vcol_lin, 0.85);
-        lit_rgb = w_rgb;
-        alpha = clamp(alpha * 0.72 + fresnel * 0.25, 0.28, 0.92);
+        // Faithful retail `WaterSingleTexture` / `WaterDoubleTexture` (`HedgeHog3D.dll!0x10057080`):
+        // clean scrolled dual-texture surface over `.lbs` `(1, 7)` reflection chunks with exact `v0.a * s0.a` alpha.
+        alpha = clamp(in.color.a * s0.a * draw.base_color.a, 0.0, 1.0);
+        if (scatter_mode == 1u) {
+            let sc_w = eval_retail_scattering(v, view_z, 1.0);
+            let o_d0_w = clamp(in.color.rgb * sc_w.ext, vec3<f32>(0.0), vec3<f32>(1.0));
+            let o_d1_w = clamp(sc_w.inscatter, vec3<f32>(0.0), vec3<f32>(1.0));
+            let tex_srgb_w = pow(max(surface, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+            var w_srgb = clamp(o_d0_w * tex_srgb_w + o_d1_w, vec3<f32>(0.0), vec3<f32>(1.0));
+            if (frame.retail_fog_params.w > 0.5) {
+                let o_fog = clamp(
+                    (frame.retail_fog_params.x - view_z) / max(frame.retail_fog_params.x - frame.retail_fog_color.w, 1.0),
+                    0.0,
+                    1.0,
+                );
+                w_srgb = mix(frame.retail_fog_color.rgb, w_srgb, o_fog);
+            }
+            retail_fog_applied = true;
+            lit_rgb = pow(clamp(w_srgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)) * day_scale
+                + evaluate_headlights(
+                    in.world_pos,
+                    n_geom,
+                    v,
+                    surface * pow(o_d0_w, vec3<f32>(2.2)),
+                    0.65,
+                );
+        } else {
+            let vcol_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+            let overcast_dim = (1.0 - frame.fog_params.z * 0.16) * day_scale;
+            lit_rgb = surface * vcol_lin * overcast_dim
+                + evaluate_headlights(in.world_pos, n_geom, v, surface * vcol_lin, 0.65);
+        }
     } else {
         // Pre-lit stage geometry (classic `.lbs` + `BTB_Diffuse` / `BTB_DiffuseMultiplyAdd`):
-        // D3D9 baked vertex colour modulation linearized for sRGB target + directional shadow darkening
-        // + baked `.lbs` `ShadowTexture`/`SpecularTexture` (`btb_mode == 5u`, `RR-8`)
-        // + energy-conserving rain-soaked darkening & subtle grazing puddle sheen (`HedgeHog3D.dll!0x100526f0`).
-        let vcol_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
         if (draw.spec_color.w > 0.0) {
             // Self-illuminated unlit LED / launch lamp (`START_CLOCK` digits & red/green lamps,
             // `HedgeHog3D.dll!0x100706c0`): bypass shadow/overcast/night darkening so LEDs stay bright.
+            let vcol_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
             lit_rgb = surface * vcol_lin * draw.spec_color.w;
-        } else {
+        } else if (scatter_mode == 1u) {
+            // Retail classic `.lbs` Hoffman-Preetham extinction + inscattering + Beckmann `RL*Specular*`
+            // + baked `.lbs` `ShadowTexture` + car directional shadow + exact `UseFog` linear fog.
             let is_sky_surf = draw.extra.x > 0.5;
-            var eff_shadow_vis = shadow_vis;
-            if (btb_mode == 5u && !is_sky_surf) {
-                // Classic `.lbs` `GeomBlocks` baked `ShadowTexture` (`tex2` L8 linear, strength `weights.x`).
-                let baked_vis = mix(1.0, clamp(s2.r, 0.0, 1.0), clamp(in.weights.x, 0.0, 1.0));
-                eff_shadow_vis = min(eff_shadow_vis, baked_vis);
-            }
-            let shadow_mod = select(
-                mix(1.0 - frame.shadow_params.z, 1.0, eff_shadow_vis),
+            let scale_c66x = select(1.0, frame.scatter_brm_c61.w, is_sky_surf);
+            let sc = eval_retail_scattering(v, view_z, scale_c66x);
+            let o_d0 = clamp(in.color.rgb * sc.ext, vec3<f32>(0.0), vec3<f32>(1.0));
+            let o_d1 = clamp(sc.inscatter, vec3<f32>(0.0), vec3<f32>(1.0));
+            let tex_srgb = pow(max(surface, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+            let baked_vis = select(
+                1.0,
+                mix(1.0, clamp(s2.r, 0.0, 1.0), clamp(in.weights.x, 0.0, 1.0)),
+                btb_mode == 5u && !is_sky_surf,
+            );
+            let dyn_shadow_mod = select(
+                mix(1.0 - frame.shadow_params.z, 1.0, shadow_vis),
                 1.0,
                 is_sky_surf,
             );
-            // Dim pre-lit terrain under overcast/storm skies and dusk/night so headlights illuminate dark roads.
-            let overcast_dim = select(
-                (1.0 - frame.fog_params.z * 0.16) * day_scale,
-                (1.0 - frame.fog_params.z * 0.20) * (day_scale * 0.72),
-                is_sky_surf,
-            );
-            var stage_rgb = surface * vcol_lin * shadow_mod * overcast_dim;
+            var srgb_out = o_d0 * tex_srgb * baked_vis * dyn_shadow_mod;
             if (btb_mode == 5u && !is_sky_surf && in.weights.y > 0.001) {
-                // Classic `.lbs` `GeomBlocks` `SpecularTexture` (`tex3` sampled at `in.uv3 = v.uv_spec`,
-                // strength `weights.y`, `RR2-3`).
-                let spec_s = pow(max(dot(n_geom, h), 0.0), spec_gloss)
-                    * spec_alpha * clamp(in.weights.y, 0.0, 1.0) * eff_shadow_vis * day_scale;
-                stage_rgb += s3.rgb * spec_s * 0.45;
+                let ndh = dot(n_geom, h);
+                if (ndh > 0.05) {
+                    let ndh2 = ndh * ndh;
+                    let d = exp2((1.0 - 1.0 / ndh2) * spec_gloss_raw) / (ndh2 * ndh2);
+                    let spec_f = clamp(d * spec_alpha_raw * clamp(in.weights.y, 0.0, 1.0) * 4.0, 0.0, 1.0);
+                    let s3_srgb = pow(max(s3.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+                    srgb_out = clamp(
+                        srgb_out + s3_srgb * (spec_f * baked_vis * shadow_vis),
+                        vec3<f32>(0.0),
+                        vec3<f32>(1.0),
+                    );
+                }
             }
+            srgb_out = clamp(srgb_out + o_d1, vec3<f32>(0.0), vec3<f32>(1.0));
+            if (frame.retail_fog_params.w > 0.5) {
+                let f_start = select(frame.retail_fog_color.w, frame.retail_fog_params.y, is_sky_surf);
+                let f_end = select(frame.retail_fog_params.x, frame.retail_fog_params.z, is_sky_surf);
+                let o_fog = clamp((f_end - view_z) / max(f_end - f_start, 1.0), 0.0, 1.0);
+                srgb_out = mix(frame.retail_fog_color.rgb, srgb_out, o_fog);
+            }
+            retail_fog_applied = true;
+            var stage_rgb = pow(clamp(srgb_out, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)) * day_scale;
             if (wetness > 0.01 && !is_sky_surf && draw.flags.y < 0.5) {
                 let up_facing = smoothstep(0.72, 0.97, n_geom.y);
-                // Keep grass/moss verges matte & darker when rain-soaked rather than shiny mirrors.
                 let greenness = clamp((surface.g - max(surface.r, surface.b)) * 4.5, 0.0, 1.0);
                 let wet_mask = 1.0 - greenness * 0.88;
                 let p_noise = 0.5
                     + 0.30 * sin(in.world_pos.x * 0.23 + in.world_pos.z * 0.17)
                     + 0.20 * cos(in.world_pos.x * 0.11 - in.world_pos.z * 0.29);
                 let puddle = smoothstep(0.32, 0.85, p_noise);
-                // Rain-soaked asphalt & gravel darkens porous diffuse albedo while preserving grain contrast.
                 stage_rgb *= 1.0 - wetness * up_facing * (0.18 + 0.14 * puddle);
                 let ndv = clamp(dot(n_geom, v), 0.0, 1.0);
                 let grazing = pow(1.0 - ndv, 5.0);
@@ -814,8 +1065,72 @@ fn shade_surface(
                     0.0,
                     0.22,
                 );
-                let wet_spec = pow(max(dot(n_geom, h), 0.0), spec_gloss)
-                    * spec_alpha * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
+                let wet_spec = pow(max(dot(n_geom, h), 0.0), spec_gloss_wet)
+                    * spec_alpha_wet * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
+                stage_rgb = mix(stage_rgb, wet_env_lin, fresnel_w)
+                    + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
+            }
+            if (!is_sky_surf) {
+                stage_rgb += evaluate_headlights(
+                    in.world_pos,
+                    n_geom,
+                    v,
+                    surface * pow(o_d0, vec3<f32>(2.2)),
+                    wetness,
+                );
+            }
+            lit_rgb = stage_rgb;
+        } else {
+            // BTB (`scatter_mode == 2u`) and legacy/synthetic tests (`scatter_mode == 0u`).
+            let vcol_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+            let is_sky_surf = draw.extra.x > 0.5;
+            let baked_vis = select(
+                1.0,
+                mix(1.0, clamp(s2.r, 0.0, 1.0), clamp(in.weights.x, 0.0, 1.0)),
+                btb_mode == 5u && !is_sky_surf,
+            );
+            let dyn_shadow_mod = select(
+                mix(1.0 - frame.shadow_params.z, 1.0, shadow_vis),
+                1.0,
+                is_sky_surf,
+            );
+            let shadow_mod = baked_vis * dyn_shadow_mod;
+            let overcast_dim = select(
+                (1.0 - frame.fog_params.z * 0.16) * day_scale,
+                (1.0 - frame.fog_params.z * 0.20) * (day_scale * 0.72),
+                is_sky_surf,
+            );
+            var stage_rgb = surface * vcol_lin * shadow_mod * overcast_dim;
+            if (btb_mode == 5u && !is_sky_surf && in.weights.y > 0.001) {
+                // Retail Beckmann `RL*Specular*` lobe (`HedgeHog3D.dll!0x100553b0`, `RR2-3`).
+                let ndh = dot(n_geom, h);
+                if (ndh > 0.05) {
+                    let ndh2 = ndh * ndh;
+                    let d = exp2((1.0 - 1.0 / ndh2) * spec_gloss_raw) / (ndh2 * ndh2);
+                    let spec_srgb = clamp(d * spec_alpha_raw * clamp(in.weights.y, 0.0, 1.0) * 4.0, 0.0, 1.0);
+                    stage_rgb += s3.rgb * (pow(spec_srgb, 2.2) * baked_vis * shadow_vis * day_scale);
+                }
+            }
+            if (wetness > 0.01 && !is_sky_surf && draw.flags.y < 0.5) {
+                let up_facing = smoothstep(0.72, 0.97, n_geom.y);
+                let greenness = clamp((surface.g - max(surface.r, surface.b)) * 4.5, 0.0, 1.0);
+                let wet_mask = 1.0 - greenness * 0.88;
+                let p_noise = 0.5
+                    + 0.30 * sin(in.world_pos.x * 0.23 + in.world_pos.z * 0.17)
+                    + 0.20 * cos(in.world_pos.x * 0.11 - in.world_pos.z * 0.29);
+                let puddle = smoothstep(0.32, 0.85, p_noise);
+                stage_rgb *= 1.0 - wetness * up_facing * (0.18 + 0.14 * puddle);
+                let ndv = clamp(dot(n_geom, v), 0.0, 1.0);
+                let grazing = pow(1.0 - ndv, 5.0);
+                let tex_grain = clamp(dot(surface, vec3<f32>(0.299, 0.587, 0.114)) * 3.0, 0.30, 1.10);
+                let fresnel_w = clamp(
+                    (0.008 + 0.12 * grazing) * wetness * up_facing * wet_mask
+                        * (0.25 + 0.75 * puddle) * (0.55 + 0.45 * tex_grain) * (0.75 + terr_refl * 1.8),
+                    0.0,
+                    0.22,
+                );
+                let wet_spec = pow(max(dot(n_geom, h), 0.0), spec_gloss_wet)
+                    * spec_alpha_wet * wetness * up_facing * wet_mask * (0.25 + 0.75 * puddle) * sun_vis_wet * 0.26;
                 stage_rgb = mix(stage_rgb, wet_env_lin, fresnel_w)
                     + vec3<f32>(0.95, 0.96, 0.98) * wet_spec;
             }
@@ -827,18 +1142,30 @@ fn shade_surface(
     }
 
     // Distance atmospheric fog (`Maps/TrackSettings*.ini`: FogStart/FogEnd/FogRed/Green/Blue).
-    let dist = length(in.world_pos - frame.eye_pos.xyz);
-    let fog_start = frame.fog_color.w;
-    let fog_end = frame.fog_params.x;
-    let fog_max = clamp(frame.fog_params.y, 0.18, 0.92);
-    let raw_fog = clamp((dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0);
-    var fog_factor = select(raw_fog * fog_max, raw_fog * (fog_max * 0.55), draw.extra.x > 0.5);
-    if ((wear_flags & 128u) != 0u) {
-        fog_factor = 0.0;
+    var final_rgb = lit_rgb;
+    if (!retail_fog_applied && (wear_flags & 128u) == 0u) {
+        if (scatter_mode == 1u) {
+            // Classic `.lbs` cars / self-lit draws follow the stage's exact retail `UseFog` flag.
+            if (frame.retail_fog_params.w > 0.5) {
+                let f_start = frame.retail_fog_color.w;
+                let f_end = frame.retail_fog_params.x;
+                let fog_t = 1.0 - clamp((f_end - view_z) / max(f_end - f_start, 1.0), 0.0, 1.0);
+                let fog_day = pow(frame.retail_fog_color.rgb, vec3<f32>(2.2)) * day_scale;
+                let fog_lin = mix(fog_day, vec3<f32>(0.005, 0.007, 0.014), smoothstep(0.0, 1.0, night));
+                final_rgb = mix(lit_rgb, fog_lin, fog_t);
+            }
+        } else {
+            let dist = length(in.world_pos - frame.eye_pos.xyz);
+            let fog_start = frame.fog_color.w;
+            let fog_end = frame.fog_params.x;
+            let fog_max = clamp(frame.fog_params.y, 0.18, 0.92);
+            let raw_fog = clamp((dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0);
+            let fog_factor = select(raw_fog * fog_max, raw_fog * (fog_max * 0.55), draw.extra.x > 0.5);
+            let fog_day = pow(frame.fog_color.rgb, vec3<f32>(2.2));
+            let fog_lin = mix(fog_day, vec3<f32>(0.005, 0.007, 0.014), smoothstep(0.0, 1.0, night));
+            final_rgb = mix(lit_rgb, fog_lin, fog_factor);
+        }
     }
-    let fog_day = pow(frame.fog_color.rgb, vec3<f32>(2.2));
-    let fog_lin = mix(fog_day, vec3<f32>(0.005, 0.007, 0.014), smoothstep(0.0, 1.0, night));
-    let final_rgb = mix(lit_rgb, fog_lin, fog_factor);
 
     // Faithful DirectX 8.1 retail LDR saturate (no HDR post-process, bloom, or synthetic tonemap).
     return vec4<f32>(clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
@@ -893,7 +1220,7 @@ fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         let s1 = textureSample(tex1, tex_sampler, uv1_eff);
         let w = clamp(s1.a * in.color.a, 0.0, 1.0);
         surface = mix(surface, s1.rgb, w);
-        alpha = select(1.0, max(alpha, s1.a), btb_mode == 6u);
+        alpha = select(1.0, clamp(in.color.a * s0.a * draw.base_color.a, 0.0, 1.0), btb_mode == 6u);
     }
 
     var s2 = vec4<f32>(1.0);
