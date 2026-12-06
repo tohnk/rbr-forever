@@ -7460,9 +7460,9 @@ impl ViewerApp {
             if !cfg.udp_enabled {
                 rig.telemetry = None;
             } else {
-                let target = cfg.resolved_udp_addr();
+                let targets = cfg.resolved_udp_addrs();
                 if let Some(telem) = rig.telemetry.as_mut() {
-                    if let Err(err) = telem.reconfigure(target, cfg.udp_rate_hz) {
+                    if let Err(err) = telem.reconfigure_endpoints(targets, cfg.udp_rate_hz) {
                         udp_bind_err = Some(err.to_string());
                     }
                 } else {
@@ -26815,6 +26815,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 udp_enabled: true,
                 udp_host: "127.0.0.1".into(),
                 udp_port,
+                extra_udp_endpoints: Vec::new(),
                 udp_rate_hz: 60,
                 record_tsv: true,
                 record_motec_ld: true,

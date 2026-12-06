@@ -40,6 +40,9 @@ pub struct TelemetryConfig {
     pub udp_enabled: bool,
     pub udp_host: String,
     pub udp_port: u16,
+    /// Optional additional `host:port` UDP fan-out destinations matching `NGP.dll!0x100c8270`
+    /// (`udpTelemetryEndpoints`, persisted as comma-separated `udp_extra_endpoints`).
+    pub extra_udp_endpoints: Vec<String>,
     pub udp_rate_hz: u16,
     pub record_tsv: bool,
     pub record_motec_ld: bool,
@@ -54,6 +57,7 @@ impl Default for TelemetryConfig {
             udp_enabled: false,
             udp_host: TELEMETRY_DEFAULT_UDP_HOST.to_string(),
             udp_port: TELEMETRY_DEFAULT_UDP_PORT,
+            extra_udp_endpoints: Vec::new(),
             udp_rate_hz: TELEMETRY_DEFAULT_UDP_RATE_HZ,
             record_tsv: false,
             record_motec_ld: false,
@@ -61,6 +65,37 @@ impl Default for TelemetryConfig {
             output_dir: None,
         }
     }
+}
+
+/// Parses a single `host:port` endpoint string (supporting `localhost`, IPv4, or `[IPv6]:port`
+/// with ports in `1024..=65535`), returning `(canonical_string, SocketAddr)`.
+fn parse_udp_endpoint(raw: &str) -> Option<(String, SocketAddr)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c == '\0' || c == ';')
+    {
+        return None;
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        if addr.port() < 1024 {
+            return None;
+        }
+        return Some((addr.to_string(), addr));
+    }
+    let (host, port_s) = trimmed.rsplit_once(':')?;
+    let port = port_s.parse::<u16>().ok()?;
+    if port < 1024 {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        let addr = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port);
+        return Some((format!("localhost:{port}"), addr));
+    }
+    let ip = host.parse::<IpAddr>().ok()?;
+    let addr = SocketAddr::new(ip, port);
+    Some((addr.to_string(), addr))
 }
 
 impl TelemetryConfig {
@@ -101,10 +136,22 @@ impl TelemetryConfig {
                 Some(PathBuf::from(trimmed))
             }
         });
+        let mut extra_udp_endpoints = Vec::new();
+        for raw in &self.extra_udp_endpoints {
+            if extra_udp_endpoints.len() >= 8 {
+                break;
+            }
+            if let Some((canon, _)) = parse_udp_endpoint(raw)
+                && !extra_udp_endpoints.contains(&canon)
+            {
+                extra_udp_endpoints.push(canon);
+            }
+        }
         Self {
             udp_enabled: self.udp_enabled,
             udp_host,
             udp_port,
+            extra_udp_endpoints,
             udp_rate_hz,
             record_tsv: self.record_tsv,
             record_motec_ld: self.record_motec_ld,
@@ -132,6 +179,23 @@ impl TelemetryConfig {
                 .unwrap_or_else(|_| IpAddr::from([127, 0, 0, 1]))
         };
         SocketAddr::new(ip, s.udp_port)
+    }
+
+    /// Resolves all active UDP destinations (`[primary, ...extra_udp_endpoints]`), deduplicated
+    /// while preserving primary-first order (`NGP.dll!0x100c8270` multi-endpoint fan-out).
+    #[must_use]
+    pub fn resolved_udp_addrs(&self) -> Vec<SocketAddr> {
+        let s = self.sanitized();
+        let primary = s.resolved_udp_addr();
+        let mut addrs = vec![primary];
+        for raw in &s.extra_udp_endpoints {
+            if let Some((_, addr)) = parse_udp_endpoint(raw)
+                && !addrs.contains(&addr)
+            {
+                addrs.push(addr);
+            }
+        }
+        addrs
     }
 
     /// Resolves the telemetry disk output folder (`output_dir`, or `<saves_dir>/telemetry`).
@@ -178,6 +242,16 @@ impl TelemetryConfig {
         if let Some(port) = sec.get_unquoted("udp_port").and_then(|s| s.parse::<u16>().ok()) {
             cfg.udp_port = port;
         }
+        if let Some(extra) = sec
+            .get_unescaped("udp_extra_endpoints")
+            .or_else(|| sec.get_unescaped("udpTelemetryEndpoints"))
+        {
+            cfg.extra_udp_endpoints = extra
+                .split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect();
+        }
         if let Some(rate) = sec
             .get_unquoted("udp_rate_hz")
             .and_then(|s| s.parse::<u16>().ok())
@@ -214,7 +288,8 @@ impl TelemetryConfig {
             .as_ref()
             .and_then(|p| p.to_str())
             .unwrap_or("");
-        format!(
+        let extra_str = s.extra_udp_endpoints.join(",");
+        let mut out = format!(
             "[TELEMETRY]\nudp_enabled = {}\nudp_host = {}\nudp_port = {}\nudp_rate_hz = {}\nrecord_tsv = {}\nrecord_motec_ld = {}\nrecord_rate_hz = {}\noutput_dir = {}\n",
             u8::from(s.udp_enabled),
             encode_ini_quoted(&s.udp_host),
@@ -224,7 +299,14 @@ impl TelemetryConfig {
             u8::from(s.record_motec_ld),
             s.record_rate_hz,
             encode_ini_quoted(dir_str),
-        )
+        );
+        if !extra_str.is_empty() {
+            out.push_str(&format!(
+                "udp_extra_endpoints = {}\n",
+                encode_ini_quoted(&extra_str)
+            ));
+        }
+        out
     }
 }
 
@@ -598,10 +680,13 @@ impl NgpTelemetryPacket {
     }
 }
 
-/// Non-blocking UDP broadcaster sending 664-byte NGP 7.5 telemetry packets to external apps.
+/// Non-blocking UDP broadcaster sending 664-byte NGP 7.5 telemetry packets to one or more
+/// external apps (`NGP.dll!0x100c8270` multi-endpoint fan-out).
 pub struct UdpTelemetryBroadcaster {
     socket: UdpSocket,
+    alt_family_socket: Option<UdpSocket>,
     target: SocketAddr,
+    extra_targets: Vec<SocketAddr>,
     rate_hz: u16,
     accum_s: f32,
     dt_since_last_send: f32,
@@ -629,10 +714,46 @@ impl UdpTelemetryBroadcaster {
     }
 
     pub fn bind_with_rate(target: SocketAddr, rate_hz: u16) -> std::io::Result<Self> {
+        Self::bind_with_endpoints(vec![target], rate_hz)
+    }
+
+    /// Binds a non-blocking UDP broadcaster fanning each 664-byte packet out to all deduplicated
+    /// `targets` (`NGP.dll!0x100c8270`).
+    pub fn bind_with_endpoints(
+        mut targets: Vec<SocketAddr>,
+        rate_hz: u16,
+    ) -> std::io::Result<Self> {
+        if targets.is_empty() {
+            targets.push(
+                NGP_DEFAULT_UDP_ADDR
+                    .parse()
+                    .expect("default NGP UDP addr valid"),
+            );
+        }
+        let target = targets[0];
+        let mut extra_targets = Vec::new();
+        for addr in targets.into_iter().skip(1) {
+            if addr != target && !extra_targets.contains(&addr) {
+                extra_targets.push(addr);
+            }
+        }
         let socket = Self::bind_socket_for(target)?;
+        let needs_alt = extra_targets
+            .iter()
+            .any(|a| a.is_ipv4() != target.is_ipv4());
+        let alt_family_socket = if needs_alt {
+            extra_targets
+                .iter()
+                .find(|a| a.is_ipv4() != target.is_ipv4())
+                .and_then(|a| Self::bind_socket_for(*a).ok())
+        } else {
+            None
+        };
         Ok(Self {
             socket,
+            alt_family_socket,
             target,
+            extra_targets,
             rate_hz: rate_hz.clamp(1, 200),
             accum_s: 0.0,
             dt_since_last_send: 0.0,
@@ -651,23 +772,56 @@ impl UdpTelemetryBroadcaster {
         if !clean.udp_enabled {
             return Ok(None);
         }
-        Self::bind_with_rate(clean.resolved_udp_addr(), clean.udp_rate_hz).map(Some)
+        Self::bind_with_endpoints(clean.resolved_udp_addrs(), clean.udp_rate_hz).map(Some)
     }
 
-    /// Updates target address and/or send rate live.
+    /// Updates target address and/or send rate live (single-endpoint convenience wrapper).
+    pub fn reconfigure(&mut self, target: SocketAddr, rate_hz: u16) -> std::io::Result<bool> {
+        self.reconfigure_endpoints(vec![target], rate_hz)
+    }
+
+    /// Updates primary + extra fan-out target addresses and/or send rate live (`NGP.dll!0x100c8270`).
     ///
     /// - Returns `Ok(false)` without touching the socket or finite-difference motion baseline when
-    ///   `(target, rate_hz)` is unchanged.
-    /// - Reuses the existing ephemeral socket in place unless the IPv4/IPv6 address family changed.
-    pub fn reconfigure(&mut self, target: SocketAddr, rate_hz: u16) -> std::io::Result<bool> {
+    ///   `(targets, rate_hz)` is unchanged.
+    /// - Reuses the existing ephemeral socket in place unless the primary IPv4/IPv6 family changed.
+    pub fn reconfigure_endpoints(
+        &mut self,
+        targets: Vec<SocketAddr>,
+        rate_hz: u16,
+    ) -> std::io::Result<bool> {
+        let Some(&target) = targets.first() else {
+            return Ok(false);
+        };
+        let mut extra_targets = Vec::new();
+        for addr in targets.into_iter().skip(1) {
+            if addr != target && !extra_targets.contains(&addr) {
+                extra_targets.push(addr);
+            }
+        }
         let clamped_rate = rate_hz.clamp(1, 200);
-        if self.target == target && self.rate_hz == clamped_rate {
+        if self.target == target
+            && self.extra_targets == extra_targets
+            && self.rate_hz == clamped_rate
+        {
             return Ok(false);
         }
         if self.target.is_ipv4() != target.is_ipv4() {
             self.socket = Self::bind_socket_for(target)?;
         }
+        let needs_alt = extra_targets
+            .iter()
+            .any(|a| a.is_ipv4() != target.is_ipv4());
+        self.alt_family_socket = if needs_alt {
+            extra_targets
+                .iter()
+                .find(|a| a.is_ipv4() != target.is_ipv4())
+                .and_then(|a| Self::bind_socket_for(*a).ok())
+        } else {
+            None
+        };
         self.target = target;
+        self.extra_targets = extra_targets;
         self.rate_hz = clamped_rate;
         self.accum_s = 0.0;
         self.dt_since_last_send = 0.0;
@@ -689,6 +843,14 @@ impl UdpTelemetryBroadcaster {
     #[must_use]
     pub const fn target(&self) -> SocketAddr {
         self.target
+    }
+
+    #[must_use]
+    pub fn targets(&self) -> Vec<SocketAddr> {
+        let mut out = Vec::with_capacity(1 + self.extra_targets.len());
+        out.push(self.target);
+        out.extend_from_slice(&self.extra_targets);
+        out
     }
 
     #[must_use]
@@ -731,16 +893,35 @@ impl UdpTelemetryBroadcaster {
             .is_finite()
             .then_some(vehicle.angular_vel_phys);
         let bytes = pkt.encode_le();
+        let mut sent_any = false;
+        let mut first_err: Option<String> = None;
         match self.socket.send_to(&bytes, self.target) {
-            Ok(_) => {
-                self.packets_sent = self.packets_sent.saturating_add(1);
-                self.last_error = None;
-            }
+            Ok(_) => sent_any = true,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => {
-                self.last_error = Some(e.to_string());
+            Err(e) => first_err = Some(e.to_string()),
+        }
+        for &extra in &self.extra_targets {
+            let sock = if extra.is_ipv4() == self.target.is_ipv4() {
+                Some(&self.socket)
+            } else {
+                self.alt_family_socket.as_ref()
+            };
+            if let Some(s) = sock {
+                match s.send_to(&bytes, extra) {
+                    Ok(_) => sent_any = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e.to_string());
+                        }
+                    }
+                }
             }
         }
+        if sent_any {
+            self.packets_sent = self.packets_sent.saturating_add(1);
+        }
+        self.last_error = first_err;
     }
 
     /// Rate-paced live UDP emit honoring [`Self::rate_hz`]. Uses actual elapsed `dt_since_last_send`
@@ -1502,5 +1683,99 @@ mod tests {
 
         hist.clear();
         assert!(hist.is_empty());
+    }
+
+    #[test]
+    fn udp_telemetry_multi_endpoint_fans_out_664b_packet_to_all_sockets() {
+        let rx1 = UdpSocket::bind("127.0.0.1:0").expect("bind rx1");
+        rx1.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        let addr1 = rx1.local_addr().unwrap();
+
+        let rx2 = UdpSocket::bind("127.0.0.1:0").expect("bind rx2");
+        rx2.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        let addr2 = rx2.local_addr().unwrap();
+
+        // Round-trip `udp_extra_endpoints` through `[TELEMETRY]` INI serialization, plus check
+        // NGP's `udpTelemetryEndpoints` alias and malformed/duplicate filtering.
+        let cfg = TelemetryConfig {
+            udp_enabled: true,
+            udp_host: "127.0.0.1".to_string(),
+            udp_port: addr1.port(),
+            extra_udp_endpoints: vec![
+                addr2.to_string(),
+                addr2.to_string(), // duplicate must dedup
+                "bad;endpoint".to_string(),
+                "127.0.0.1:80".to_string(), // privileged port rejected
+            ],
+            ..TelemetryConfig::default()
+        };
+        let ini_text = cfg.format_ini_section();
+        let doc = rbr_formats::ini::IniDoc::parse_utf8_or_latin1(ini_text.as_bytes());
+        let parsed = TelemetryConfig::from_ini_section(doc.section("TELEMETRY").unwrap());
+        assert_eq!(parsed.resolved_udp_addrs(), vec![addr1, addr2]);
+
+        let ngp_alias = format!(
+            "[TELEMETRY]\nudp_enabled = 1\nudp_host = \"127.0.0.1\"\nudp_port = {}\nudpTelemetryEndpoints = \"{}\"\n",
+            addr1.port(),
+            addr2
+        );
+        let doc_alias = rbr_formats::ini::IniDoc::parse_utf8_or_latin1(ngp_alias.as_bytes());
+        let parsed_alias =
+            TelemetryConfig::from_ini_section(doc_alias.section("TELEMETRY").unwrap());
+        assert_eq!(parsed_alias.resolved_udp_addrs(), vec![addr1, addr2]);
+
+        let mut bcast = UdpTelemetryBroadcaster::from_config(&parsed)
+            .expect("bind multi-endpoint broadcaster")
+            .expect("enabled broadcaster");
+        assert_eq!(bcast.targets(), vec![addr1, addr2]);
+
+        let state = VehicleState {
+            speed_kmh: 112.5,
+            ..VehicleState::default()
+        };
+        let track = crate::DrivelineTrack::from_samples(vec![
+            crate::DrivelineSample {
+                position: Vec3::ZERO,
+                tangent: Vec3::NEG_Y,
+                distance_m: 0.0,
+            },
+            crate::DrivelineSample {
+                position: Vec3::new(0.0, -500.0, 0.0),
+                tangent: Vec3::NEG_Y,
+                distance_m: 500.0,
+            },
+        ]);
+        let session = StageSession::from_parts(
+            "Multi-UDP Stage".to_string(),
+            1,
+            track,
+            rbr_formats::dls::DlsStageMarkers {
+                start_m: 0.0,
+                split1_m: Some(150.0),
+                split2_m: Some(300.0),
+                finish_m: 500.0,
+                stop_control_m: None,
+            },
+            crate::PaceNoteScheduler::new(
+                Vec::new(),
+                rbr_formats::pacenote::PaceNoteCatalog::load_from_game_root(std::path::Path::new(
+                    "/nonexistent",
+                )),
+            ),
+            Vec3::ZERO,
+            true,
+        );
+        bcast.send_live(&session, &state, &CarInputs::default(), 1.0 / 60.0);
+        assert_eq!(bcast.packets_sent(), 1);
+
+        let mut buf1 = [0u8; 1024];
+        let mut buf2 = [0u8; 1024];
+        let (n1, _) = rx1.recv_from(&mut buf1).expect("rx1 must receive 664 B packet");
+        let (n2, _) = rx2.recv_from(&mut buf2).expect("rx2 must receive 664 B packet");
+        assert_eq!(n1, NGP_TELEMETRY_PACKET_SIZE);
+        assert_eq!(n2, NGP_TELEMETRY_PACKET_SIZE);
+        assert_eq!(&buf1[..n1], &buf2[..n2], "both UDP endpoints must receive identical 664 B packets");
     }
 }

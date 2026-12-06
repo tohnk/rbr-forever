@@ -691,14 +691,14 @@ where
 }
 
 /// Spawns stage-authored trackside actors plus living-world set-pieces (`CarFlipSpectator`,
-/// `RescueHelicopter`), optionally enabling Rally School Lesson 4 `redbull_0..4` arches
-/// (`RBR!0x00569c42`).
+/// `RescueHelicopter`), optionally enabling Rally School Perfect-medal (`medal == 4`,
+/// `RBR!0x00569c42`) `redbull_0..4` celebration actors (`LOAD_REDBULL_BURNS/PLAYER/CAN*`).
 pub fn spawn_stage_start_marshals_with_options<F>(
     game_root: &Path,
     scene: &mut SceneData,
     mut ground_y_at: F,
     asset_cache: &AssetCache,
-    allow_redbull_arches: bool,
+    allow_redbull_celebration: bool,
 ) -> usize
 where
     F: FnMut(f32, f32, f32) -> f32,
@@ -709,7 +709,7 @@ where
         &mut ground_y_at,
         asset_cache,
         false,
-        allow_redbull_arches,
+        allow_redbull_celebration,
     );
     let mut spawned = if lbs_spawned > 0 {
         lbs_spawned
@@ -2920,5 +2920,40 @@ mod tests {
         // Contrast: naive `cam_right` under 90° roll is nearly collinear with `Vec3::Y`!
         let naive_area = (cam_right * 0.50).cross(Vec3::Y * 0.50).length();
         assert!(naive_area < 0.05, "expected naive cam_right to collapse under 90° roll");
+    }
+
+    #[test]
+    fn redbull_celebration_actors_gated_by_allow_flag_on_rally_school_track() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Maps/track-80_M.lbs").is_file() {
+            return;
+        }
+        let cache = super::AssetCache::new(crate::DEFAULT_MAX_CACHE_BYTES);
+        let opts = crate::StageLoadOptions::new("Maps/track-80_M");
+        let mut s_driving = crate::load_stage_with_cache(&root, &opts, &mut |_, _| {}, None, &cache)
+            .expect("load track-80_M");
+        let mut s_celebrate = s_driving.clone();
+
+        super::spawn_stage_start_marshals_with_options(&root, &mut s_driving, |_, _, y| y, &cache, false);
+        super::spawn_stage_start_marshals_with_options(&root, &mut s_celebrate, |_, _, y| y, &cache, true);
+
+        let driving_rb = s_driving
+            .animated_characters
+            .iter()
+            .filter(|c| c.name.to_ascii_lowercase().contains("redbull"))
+            .count();
+        let celebrate_rb = s_celebrate
+            .animated_characters
+            .iter()
+            .filter(|c| c.name.to_ascii_lowercase().contains("redbull"))
+            .count();
+        assert_eq!(
+            driving_rb, 0,
+            "normal driving must skip RBR!0x00569c42 redbull_* celebration actors"
+        );
+        assert!(
+            celebrate_rb > 0,
+            "allow_redbull_celebration=true must spawn track-80_M redbull_* celebration actors"
+        );
     }
 }

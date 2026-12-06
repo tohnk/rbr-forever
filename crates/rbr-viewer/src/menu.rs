@@ -424,6 +424,9 @@ pub struct LauncherMenu {
     /// of that non-symlink BTB directory in its original parent.
     stages_expecting_btb_snapshots: RefCell<Vec<PathBuf>>,
     pub selected_setup_row: usize,
+    /// Active Garage setup save slot (`0` = `CURRENT` legacy file, `1..=9` = `SLOT 001..009`,
+    /// `NGP.dll!0x100d96f0`).
+    pub setup_slot: usize,
 
     // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs, Sim-Rig & Telemetry
     pub input_filter: InputFilterConfig,
@@ -683,6 +686,7 @@ impl LauncherMenu {
             stages_expecting_classic_snapshots: RefCell::new(stages_expecting_classic_snapshots),
             stages_expecting_btb_snapshots: RefCell::new(stages_expecting_btb_snapshots),
             selected_setup_row: 0,
+            setup_slot: 0,
             input_filter,
             ffb_settings,
             fidelity_mode,
@@ -800,6 +804,7 @@ impl LauncherMenu {
             stages_expecting_classic_snapshots: RefCell::new(Vec::new()),
             stages_expecting_btb_snapshots: RefCell::new(Vec::new()),
             selected_setup_row: 0,
+            setup_slot: 0,
             input_filter,
             ffb_settings,
             fidelity_mode,
@@ -2110,7 +2115,25 @@ impl LauncherMenu {
         self.saved_setup_path_for_surface(surf)
     }
 
+    /// Human-readable label for the active Garage setup save slot (`0` = `"CURRENT"`, `1..=9` =
+    /// `"SLOT 001"`..`"SLOT 009"`, `NGP.dll!0x100d96f0`).
+    #[must_use]
+    pub fn setup_slot_label(&self) -> String {
+        if self.setup_slot == 0 {
+            "CURRENT".to_string()
+        } else {
+            format!("SLOT {:03}", self.setup_slot.min(9))
+        }
+    }
+
     fn saved_setup_path_for_surface(&self, surface_stem: &str) -> PathBuf {
+        self.saved_setup_path_for_slot(surface_stem, self.setup_slot)
+    }
+
+    /// Returns the surface-tagged `.lsp` path for an explicit Garage setup slot (`0` preserves the
+    /// backward-compatible legacy filename; `1..=9` append `_001.._009`).
+    #[must_use]
+    pub fn saved_setup_path_for_slot(&self, surface_stem: &str, slot: usize) -> PathBuf {
         let (folder, sgc_rel) = self
             .current_car()
             .map_or(("car", ""), |c| (c.folder_name.as_str(), c.sgc_rel_path.as_str()));
@@ -2133,10 +2156,18 @@ impl LauncherMenu {
         id_bytes.push(0);
         id_bytes.extend_from_slice(sgc_rel.as_bytes());
         let fp = ContentFingerprint::of_bytes(&id_bytes);
-        self.saves_dir.join("setups").join(format!(
-            "{car_slug}_{:016x}{:016x}_{surface_stem}.lsp",
-            fp.hash_a, fp.hash_b
-        ))
+        let slot_clamped = slot.min(9);
+        if slot_clamped == 0 {
+            self.saves_dir.join("setups").join(format!(
+                "{car_slug}_{:016x}{:016x}_{surface_stem}.lsp",
+                fp.hash_a, fp.hash_b
+            ))
+        } else {
+            self.saves_dir.join("setups").join(format!(
+                "{car_slug}_{:016x}{:016x}_{surface_stem}_{slot_clamped:03}.lsp",
+                fp.hash_a, fp.hash_b
+            ))
+        }
     }
 
     #[must_use]
@@ -3574,6 +3605,24 @@ impl LauncherMenu {
                 }
                 self.status_message =
                     Some("RESET FAILED: COULD NOT LOAD CAR DEFAULT SETUP".to_string());
+            }
+            KeyCode::Minus | KeyCode::Comma => {
+                self.setup_slot = if self.setup_slot == 0 {
+                    9
+                } else {
+                    self.setup_slot - 1
+                };
+                self.status_message = Some(format!(
+                    "SETUP SLOT: {} ([F] SAVE / [L] LOAD)",
+                    self.setup_slot_label()
+                ));
+            }
+            KeyCode::Equal | KeyCode::Period => {
+                self.setup_slot = (self.setup_slot + 1) % 10;
+                self.status_message = Some(format!(
+                    "SETUP SLOT: {} ([F] SAVE / [L] LOAD)",
+                    self.setup_slot_label()
+                ));
             }
             KeyCode::KeyH => {
                 self.preview_headlights = !self.preview_headlights;
@@ -6592,6 +6641,11 @@ impl LauncherMenu {
                 tone: MenuTone::Normal,
             },
             MenuDetailLine {
+                left: "ACTIVE SLOT".to_string(),
+                right: self.setup_slot_label(),
+                tone: MenuTone::Accent,
+            },
+            MenuDetailLine {
                 left: "SAVED .LSP SLOT".to_string(),
                 right: slot_text,
                 tone: slot_tone,
@@ -6671,11 +6725,12 @@ impl LauncherMenu {
                 )
             },
             footer_actions: if self.locale_code == LocaleCode::Eng {
-                "[LEFT/RIGHT] ADJUST  [PGUP/DN] COARSE  [F] SAVE .LSP  [L] LOAD .LSP  [R] RESET"
+                "[LEFT/RIGHT] ADJUST  [-/=] SLOT  [F] SAVE .LSP  [L] LOAD .LSP  [R] DEFAULT"
                     .to_string()
             } else {
                 format!(
-                    "[LEFT/RIGHT]   [F] {} .LSP   [L] {} .LSP   [R] {}",
+                    "[LEFT/RIGHT]   [-/=] {}   [F] {} .LSP   [L] {} .LSP   [R] {}",
+                    self.setup_slot_label(),
                     self.tr_ui("SAVE", "SAVE"),
                     self.tr_ui("LOAD", "LOAD"),
                     self.tr_ui("MNU_RESET", "RESET")
@@ -9789,6 +9844,91 @@ mod stage_minimap_tests {
                 btb_post.standings_rows
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn garage_multi_slot_setup_browser_saves_and_reloads_distinct_slots() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_garage_slots_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut menu = LauncherMenu::new(&root, tmp_dir.clone(), None, None, "dry", true, true);
+        menu.active_tab = MenuTab::Garage;
+        assert!(
+            menu.setup_identity.is_some(),
+            "expected valid default car setup in Garage"
+        );
+        let default_front_spring = menu.setup_doc.corners[0].spring_stiffness;
+        assert_eq!(menu.setup_slot, 0);
+        assert_eq!(menu.setup_slot_label(), "CURRENT");
+
+        // Switch to SLOT 001 (`=` key), nudge front spring up, and save (`F`).
+        menu.handle_key(KeyCode::Equal, false);
+        assert_eq!(menu.setup_slot, 1);
+        assert_eq!(menu.setup_slot_label(), "SLOT 001");
+        menu.selected_setup_row = 0;
+        menu.handle_key(KeyCode::PageDown, false);
+        let slot1_spring = menu.setup_doc.corners[0].spring_stiffness;
+        assert!(
+            (slot1_spring - default_front_spring).abs() > 1.0,
+            "nudge must change front spring rate"
+        );
+        menu.handle_key(KeyCode::KeyF, false);
+        assert!(menu.saved_setup_path().is_file(), "SLOT 001 file must exist");
+
+        // Switch to SLOT 002 (`=` key), reset to default (`R`), nudge down, and save (`F`).
+        menu.handle_key(KeyCode::Equal, false);
+        assert_eq!(menu.setup_slot, 2);
+        assert_eq!(menu.setup_slot_label(), "SLOT 002");
+        menu.handle_key(KeyCode::KeyR, false);
+        assert!((menu.setup_doc.corners[0].spring_stiffness - default_front_spring).abs() < 1e-2);
+        menu.handle_key(KeyCode::PageUp, false);
+        let slot2_spring = menu.setup_doc.corners[0].spring_stiffness;
+        assert!(
+            (slot2_spring - slot1_spring).abs() > 1.0,
+            "SLOT 002 spring ({slot2_spring}) must differ from SLOT 001 ({slot1_spring})"
+        );
+        menu.handle_key(KeyCode::KeyF, false);
+        assert!(menu.saved_setup_path().is_file(), "SLOT 002 file must exist");
+
+        // Legacy CURRENT slot 0 was NOT overwritten by SLOT 001/002 saves.
+        assert!(
+            !menu.saved_setup_path_for_slot(&menu.setup_surface, 0).is_file(),
+            "CURRENT slot 0 must stay distinct from numbered slots"
+        );
+
+        // Reload SLOT 001 (`-` then `L`) -> restores slot1_spring.
+        menu.handle_key(KeyCode::Minus, false);
+        assert_eq!(menu.setup_slot, 1);
+        menu.handle_key(KeyCode::KeyL, false);
+        assert!(
+            (menu.setup_doc.corners[0].spring_stiffness - slot1_spring).abs() < 1.0,
+            "reloading SLOT 001 must restore {slot1_spring}, got {}",
+            menu.setup_doc.corners[0].spring_stiffness
+        );
+
+        // Reload SLOT 002 (`=` then `L`) -> restores slot2_spring.
+        menu.handle_key(KeyCode::Equal, false);
+        assert_eq!(menu.setup_slot, 2);
+        menu.handle_key(KeyCode::KeyL, false);
+        assert!(
+            (menu.setup_doc.corners[0].spring_stiffness - slot2_spring).abs() < 1.0,
+            "reloading SLOT 002 must restore {slot2_spring}, got {}",
+            menu.setup_doc.corners[0].spring_stiffness
+        );
+
+        // `[R]` restores car default.
+        menu.handle_key(KeyCode::KeyR, false);
+        assert!(
+            (menu.setup_doc.corners[0].spring_stiffness - default_front_spring).abs() < 1.0
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
