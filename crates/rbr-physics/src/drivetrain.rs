@@ -102,8 +102,13 @@ pub struct VehicleDamageState {
     /// Monotonic revision bumped whenever `deform_zones` changes (signals GPU mesh re-upload).
     pub deform_revision: u32,
     /// Detachment flags for the 7 body panels in [`SgcDetachablePanelKind::ALL`] order
-    /// (`RBR!0x0046b160`, `0x004ec040`, `0x004ec070`).
+    /// (`RBR!0x0046b160`, `0x004ec040`, `0x004ec070`). Kept in sync with `panel_state[i] >= 2`.
     pub panel_detached: [bool; 7],
+    /// Retail 2-stage panel failure state in [`SgcDetachablePanelKind::ALL`] order:
+    /// `0` = attached, `1` = loose/dangling or latch-popped flapping (`RBR!0x00521d90`,
+    /// `0x004ecb20`, Service Park cost `2/5`), `2` = fully detached (`RBR!0x00522100`, `0x0051fd00`,
+    /// Service Park cost `5/5`).
+    pub panel_state: [u8; 7],
     /// Windshield fracture severity in `[0.0, 1.0]` (`0.0` intact .. `1.0` spiderweb cracked via
     /// `Textures/WS_Broken.dds`, `RBR!0x00451770`, `0x005f7d40`).
     pub windshield_damage: f32,
@@ -136,6 +141,7 @@ impl Default for VehicleDamageState {
             deform_zones: [0.0; 64],
             deform_revision: 0,
             panel_detached: [false; 7],
+            panel_state: [0; 7],
             windshield_damage: 0.0,
             headlight_damage: [0.0; 2],
         }
@@ -220,7 +226,36 @@ impl VehicleDamageState {
     /// Returns `true` if the given car body panel has detached from the chassis (`RBR!0x0046b160`).
     #[must_use]
     pub const fn is_panel_detached(&self, panel: SgcDetachablePanelKind) -> bool {
-        self.panel_detached[panel.index()]
+        let idx = panel.index();
+        self.panel_detached[idx] || self.panel_state[idx] >= 2
+    }
+
+    /// Returns retail 2-stage failure state (`0` = attached, `1` = loose/flapping, `2` = detached).
+    #[must_use]
+    pub const fn panel_state(&self, panel: SgcDetachablePanelKind) -> u8 {
+        let idx = panel.index();
+        if self.panel_detached[idx] {
+            2
+        } else if self.panel_state[idx] >= 2 {
+            2
+        } else {
+            self.panel_state[idx]
+        }
+    }
+
+    /// True when the panel is in intermediate state `1` (dangling on spring tether or flapping on hinge).
+    #[must_use]
+    pub const fn is_panel_loose(&self, panel: SgcDetachablePanelKind) -> bool {
+        self.panel_state(panel) == 1
+    }
+
+    /// Updates a panel's 2-stage state (`0` = attached, `1` = loose/flapping, `2` = detached) while
+    /// keeping `panel_detached` synchronized.
+    pub fn set_panel_state(&mut self, panel: SgcDetachablePanelKind, state: u8) {
+        let idx = panel.index();
+        let clamped = state.min(2);
+        self.panel_state[idx] = clamped;
+        self.panel_detached[idx] = clamped >= 2;
     }
 
     /// Writes this [`VehicleDamageState`] into an existing retail [`RplDamageSnapshot`],
@@ -267,33 +302,27 @@ impl VehicleDamageState {
         }
 
         // Mounted panels (`[FrontBumper, RearBumper, RearWing, Unused]`, `0=attached, 1=loose, 2=detached`).
-        snap.mounted_panels[0] = if self.panel_detached[SgcDetachablePanelKind::FrontBumper.index()]
-        {
-            2
-        } else {
-            u32::from(self.aero_front_damage.min(2))
-        };
-        snap.mounted_panels[1] =
-            if self.panel_detached[SgcDetachablePanelKind::RearBumper.index()] {
-                2
-            } else {
-                0
-            };
-        snap.mounted_panels[2] = if self.panel_detached[SgcDetachablePanelKind::RearWing.index()] {
-            2
-        } else {
-            u32::from(self.aero_rear_damage.min(2))
-        };
+        let fb_st = self.panel_state(SgcDetachablePanelKind::FrontBumper);
+        let rb_st = self.panel_state(SgcDetachablePanelKind::RearBumper);
+        let rw_st = self.panel_state(SgcDetachablePanelKind::RearWing);
+        snap.mounted_panels[0] = u32::from(fb_st.max(self.aero_front_damage.min(2)));
+        snap.mounted_panels[1] = u32::from(rb_st);
+        snap.mounted_panels[2] = u32::from(rw_st.max(self.aero_rear_damage.min(2)));
 
-        // Hinged panels (`[0=DoorLeft, 1=DoorRight, 2=Bonnet, 3=Exhaust]`, `[attached, lock, spring]`).
-        snap.hinged_panels[0][0] =
-            u32::from(!self.panel_detached[SgcDetachablePanelKind::DoorLeft.index()]);
-        snap.hinged_panels[1][0] =
-            u32::from(!self.panel_detached[SgcDetachablePanelKind::DoorRight.index()]);
-        snap.hinged_panels[2][0] =
-            u32::from(!self.panel_detached[SgcDetachablePanelKind::Bonnet.index()]);
-        snap.hinged_panels[3][0] =
-            u32::from(!self.panel_detached[SgcDetachablePanelKind::Exhaust.index()]);
+        // Hinged panels (`[0=DoorLeft, 1=DoorRight, 2=Bonnet, 3=Exhaust]`, `[attached, lock, spring]`,
+        // `RBR!0x004ecb20`: latch popped `lock=0, attached=1` -> loose/flapping state `1`).
+        let dl_st = self.panel_state(SgcDetachablePanelKind::DoorLeft);
+        let dr_st = self.panel_state(SgcDetachablePanelKind::DoorRight);
+        let bn_st = self.panel_state(SgcDetachablePanelKind::Bonnet);
+        let ex_st = self.panel_state(SgcDetachablePanelKind::Exhaust);
+        snap.hinged_panels[0][0] = u32::from(dl_st < 2);
+        snap.hinged_panels[0][1] = u32::from(dl_st == 0);
+        snap.hinged_panels[1][0] = u32::from(dr_st < 2);
+        snap.hinged_panels[1][1] = u32::from(dr_st == 0);
+        snap.hinged_panels[2][0] = u32::from(bn_st < 2);
+        snap.hinged_panels[2][1] = u32::from(bn_st == 0);
+        snap.hinged_panels[3][0] = u32::from(ex_st < 2);
+        snap.hinged_panels[3][1] = u32::from(ex_st == 0);
 
         let broken_ws = (unit(self.windshield_damage, 0.0) * 9.0).round() as usize;
         for (i, slot) in snap.windshield.iter_mut().enumerate() {
@@ -392,14 +421,24 @@ impl VehicleDamageState {
             wheel_axial_damage[c] = unit(snap.wheels[c][5], 0.0);
         }
 
-        let mut panel_detached = [false; 7];
-        panel_detached[SgcDetachablePanelKind::FrontBumper.index()] = snap.mounted_panels[0] >= 2;
-        panel_detached[SgcDetachablePanelKind::RearBumper.index()] = snap.mounted_panels[1] >= 2;
-        panel_detached[SgcDetachablePanelKind::RearWing.index()] = snap.mounted_panels[2] >= 2;
-        panel_detached[SgcDetachablePanelKind::Bonnet.index()] = snap.hinged_panels[2][0] == 0;
-        panel_detached[SgcDetachablePanelKind::DoorLeft.index()] = snap.hinged_panels[0][0] == 0;
-        panel_detached[SgcDetachablePanelKind::DoorRight.index()] = snap.hinged_panels[1][0] == 0;
-        panel_detached[SgcDetachablePanelKind::Exhaust.index()] = snap.hinged_panels[3][0] == 0;
+        let mut panel_state = [0u8; 7];
+        panel_state[SgcDetachablePanelKind::FrontBumper.index()] = snap.mounted_panels[0].min(2) as u8;
+        panel_state[SgcDetachablePanelKind::RearBumper.index()] = snap.mounted_panels[1].min(2) as u8;
+        panel_state[SgcDetachablePanelKind::RearWing.index()] = snap.mounted_panels[2].min(2) as u8;
+        let decode_hinged = |h: [u32; 3]| -> u8 {
+            if h[0] == 0 {
+                2
+            } else if h[1] == 0 {
+                1
+            } else {
+                0
+            }
+        };
+        panel_state[SgcDetachablePanelKind::DoorLeft.index()] = decode_hinged(snap.hinged_panels[0]);
+        panel_state[SgcDetachablePanelKind::DoorRight.index()] = decode_hinged(snap.hinged_panels[1]);
+        panel_state[SgcDetachablePanelKind::Bonnet.index()] = decode_hinged(snap.hinged_panels[2]);
+        panel_state[SgcDetachablePanelKind::Exhaust.index()] = decode_hinged(snap.hinged_panels[3]);
+        let panel_detached = panel_state.map(|s| s >= 2);
 
         let aero_front_damage = snap.mounted_panels[0].min(2) as u8;
         let aero_rear_damage = snap.mounted_panels[2].min(2) as u8;
@@ -439,6 +478,7 @@ impl VehicleDamageState {
             deform_zones,
             deform_revision: u32::from(any_deform),
             panel_detached,
+            panel_state,
             windshield_damage,
             headlight_damage: [left_broken as f32 * 0.5, right_broken as f32 * 0.5],
         }
@@ -504,7 +544,15 @@ impl VehicleDamageState {
             .map(clamp_dmg)
             .fold(0.0f32, f32::max)
             .max(
-                self.panel_detached.iter().filter(|&&d| d).count() as f32 / 7.0,
+                SgcDetachablePanelKind::ALL
+                    .iter()
+                    .map(|&p| match self.panel_state(p) {
+                        2 => 1.0f32,
+                        1 => 0.4f32,
+                        _ => 0.0f32,
+                    })
+                    .sum::<f32>()
+                    / 7.0,
             );
         (eng * 0.24
             + cyl * 0.14
@@ -726,55 +774,43 @@ impl VehicleDamageState {
                 .copied()
                 .fold(0.0f32, f32::max)
                 .clamp(0.0, 1.0),
-            RepairChannel::FrontBumper => {
-                if self.panel_detached[SgcDetachablePanelKind::FrontBumper.index()] {
-                    1.0
-                } else {
-                    (self.aero_front_damage as f32 * 0.5).clamp(0.0, 1.0)
-                }
-            }
-            RepairChannel::RearBumper => {
-                if self.panel_detached[SgcDetachablePanelKind::RearBumper.index()] {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            RepairChannel::Bonnet => {
-                if self.panel_detached[SgcDetachablePanelKind::Bonnet.index()] {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            RepairChannel::RearWing => {
-                if self.panel_detached[SgcDetachablePanelKind::RearWing.index()] {
-                    1.0
-                } else {
-                    (self.aero_rear_damage as f32 * 0.5).clamp(0.0, 1.0)
-                }
-            }
-            RepairChannel::LeftDoor => {
-                if self.panel_detached[SgcDetachablePanelKind::DoorLeft.index()] {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            RepairChannel::RightDoor => {
-                if self.panel_detached[SgcDetachablePanelKind::DoorRight.index()] {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            RepairChannel::Exhaust => {
-                if self.panel_detached[SgcDetachablePanelKind::Exhaust.index()] {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
+            // Exact `RBR!0x00501360..0x005013a2` Service Park cost ratio: loose (`1`) = `2/5` (`0.4`),
+            // detached (`2`) = `5/5` (`1.0`).
+            RepairChannel::FrontBumper => match self.panel_state(SgcDetachablePanelKind::FrontBumper) {
+                2 => 1.0,
+                1 => (self.aero_front_damage as f32 * 0.5).max(0.4).clamp(0.0, 1.0),
+                _ => (self.aero_front_damage as f32 * 0.5).clamp(0.0, 1.0),
+            },
+            RepairChannel::RearBumper => match self.panel_state(SgcDetachablePanelKind::RearBumper) {
+                2 => 1.0,
+                1 => 0.4,
+                _ => 0.0,
+            },
+            RepairChannel::Bonnet => match self.panel_state(SgcDetachablePanelKind::Bonnet) {
+                2 => 1.0,
+                1 => 0.4,
+                _ => 0.0,
+            },
+            RepairChannel::RearWing => match self.panel_state(SgcDetachablePanelKind::RearWing) {
+                2 => 1.0,
+                1 => (self.aero_rear_damage as f32 * 0.5).max(0.4).clamp(0.0, 1.0),
+                _ => (self.aero_rear_damage as f32 * 0.5).clamp(0.0, 1.0),
+            },
+            RepairChannel::LeftDoor => match self.panel_state(SgcDetachablePanelKind::DoorLeft) {
+                2 => 1.0,
+                1 => 0.4,
+                _ => 0.0,
+            },
+            RepairChannel::RightDoor => match self.panel_state(SgcDetachablePanelKind::DoorRight) {
+                2 => 1.0,
+                1 => 0.4,
+                _ => 0.0,
+            },
+            RepairChannel::Exhaust => match self.panel_state(SgcDetachablePanelKind::Exhaust) {
+                2 => 1.0,
+                1 => 0.4,
+                _ => 0.0,
+            },
             RepairChannel::Windshield => self.windshield_damage.clamp(0.0, 1.0),
             RepairChannel::Headlights => self.headlight_damage[0]
                 .max(self.headlight_damage[1])
@@ -834,27 +870,27 @@ impl VehicleDamageState {
                 self.rim_quadrant_damage[wi] = [0.0; 4];
             }
             RepairChannel::FrontBumper => {
-                self.panel_detached[SgcDetachablePanelKind::FrontBumper.index()] = false;
+                self.set_panel_state(SgcDetachablePanelKind::FrontBumper, 0);
                 self.aero_front_damage = 0;
             }
             RepairChannel::RearBumper => {
-                self.panel_detached[SgcDetachablePanelKind::RearBumper.index()] = false;
+                self.set_panel_state(SgcDetachablePanelKind::RearBumper, 0);
             }
             RepairChannel::Bonnet => {
-                self.panel_detached[SgcDetachablePanelKind::Bonnet.index()] = false;
+                self.set_panel_state(SgcDetachablePanelKind::Bonnet, 0);
             }
             RepairChannel::RearWing => {
-                self.panel_detached[SgcDetachablePanelKind::RearWing.index()] = false;
+                self.set_panel_state(SgcDetachablePanelKind::RearWing, 0);
                 self.aero_rear_damage = 0;
             }
             RepairChannel::LeftDoor => {
-                self.panel_detached[SgcDetachablePanelKind::DoorLeft.index()] = false;
+                self.set_panel_state(SgcDetachablePanelKind::DoorLeft, 0);
             }
             RepairChannel::RightDoor => {
-                self.panel_detached[SgcDetachablePanelKind::DoorRight.index()] = false;
+                self.set_panel_state(SgcDetachablePanelKind::DoorRight, 0);
             }
             RepairChannel::Exhaust => {
-                self.panel_detached[SgcDetachablePanelKind::Exhaust.index()] = false;
+                self.set_panel_state(SgcDetachablePanelKind::Exhaust, 0);
             }
             RepairChannel::Windshield => {
                 self.windshield_damage = 0.0;
@@ -3551,6 +3587,7 @@ mod rpl_damage_snapshot_tests {
             deform_zones: [0.0; 64],
             deform_revision: 3,
             panel_detached: [true, false, false, true, true, false, true],
+            panel_state: [2, 1, 0, 2, 2, 1, 2],
             windshield_damage: 5.0 / 9.0,
             headlight_damage: [1.0, 0.0],
         };

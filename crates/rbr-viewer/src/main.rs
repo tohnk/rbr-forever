@@ -3642,10 +3642,45 @@ fn sync_renderer_to_sim_with_cam(
     renderer.set_night_dusk(rig.night_dusk);
 
     // Split active 6-DOF tumbling bodies into detached car panels (slots 12..=18), authored-mesh
-    // stage props (`RR-10`), and fallback oriented boxes.
-    let mut detached_panels = std::array::from_fn(|pi| DetachedPanelPose {
-        detached: st.damage.panel_detached[pi],
-        world_matrix: None,
+    // stage props (`RR-10`), and fallback oriented boxes. Loose/flapping panels (`panel_state == 1`)
+    // tilt/flap around their `.sgc` pivot (`RBR!0x00521d90`, `0x0051f350`).
+    let mut detached_panels = std::array::from_fn(|pi| {
+        let panel = rbr_formats::sgc::SgcDetachablePanelKind::ALL[pi];
+        let detached = st.damage.is_panel_detached(panel);
+        let local_offset = if !detached && st.damage.is_panel_loose(panel) {
+            let a = st.panel_loose_angle_rad[pi];
+            let m = match panel {
+                rbr_formats::sgc::SgcDetachablePanelKind::FrontBumper
+                | rbr_formats::sgc::SgcDetachablePanelKind::RearBumper => {
+                    glam::Mat4::from_translation(Vec3::new(0.0, -0.06 * a.abs(), 0.0))
+                        * glam::Mat4::from_rotation_z(a * 0.45)
+                        * glam::Mat4::from_rotation_x(a * 0.55)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::RearWing => {
+                    glam::Mat4::from_rotation_z(a * 0.40) * glam::Mat4::from_rotation_x(-a * 0.35)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => {
+                    glam::Mat4::from_rotation_x(a.abs())
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft => {
+                    glam::Mat4::from_rotation_y(-a.abs())
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
+                    glam::Mat4::from_rotation_y(a.abs())
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::Exhaust => {
+                    glam::Mat4::from_rotation_x(-a.abs() * 0.45)
+                }
+            };
+            Some(m)
+        } else {
+            None
+        };
+        DetachedPanelPose {
+            detached,
+            world_matrix: None,
+            local_offset,
+        }
     });
     let mut prop_items = Vec::new();
     let mut prop_deltas = Vec::new();

@@ -679,6 +679,7 @@ fn live_rally_world_lights_steering_deform_props_and_sga_characters_render_on_gp
         world_matrix: Some(
             Mat4::from_translation(Vec3::new(0.8, 1.1, 3.0)) * Mat4::from_rotation_x(0.75),
         ),
+        local_offset: None,
     };
     renderer.set_detached_panels(panels);
     renderer.update_dynamic_props(&[DynamicPropRenderItem {

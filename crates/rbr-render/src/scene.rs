@@ -339,12 +339,15 @@ pub struct DynamicPropRenderItem {
     pub color_rgb: [f32; 3],
 }
 
-/// Optional per-panel detached world transform submitted to `Renderer::set_detached_panels`.
+/// Optional per-panel detached/loose transform submitted to `Renderer::set_detached_panels`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DetachedPanelPose {
     pub detached: bool,
     /// Active tumbling rigid-body transform in LH Y-up render space (`None` if evicted).
     pub world_matrix: Option<Mat4>,
+    /// Optional local-space sag/flap transform applied around the panel pivot while in retail
+    /// state `1` (loose/dangling or latch-popped flapping, `RBR!0x00521d90`/`0x0051f350`).
+    pub local_offset: Option<Mat4>,
 }
 
 /// Interleaved GPU vertex used for both stage geometry (unlit/pre-lit) and car geometry (lit).

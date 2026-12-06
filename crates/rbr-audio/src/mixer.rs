@@ -357,6 +357,9 @@ pub struct AudioVehicleParams {
     /// signal into the corresponding cabin reflection channel when a door is torn off.
     pub door_detached_l: bool,
     pub door_detached_r: bool,
+    /// True when all 4 wheels are grounded on off-road foliage/grass/rough surfaces (`RBR!0x004ace10`,
+    /// `0x004d5fa0`): enables the periodic `Audio/Impact/Offroad/01..07.wav` brush-scrape scheduler.
+    pub all_wheels_offroad: bool,
 }
 
 impl Default for AudioVehicleParams {
@@ -414,6 +417,7 @@ impl Default for AudioVehicleParams {
             source_pan: 0.0,
             door_detached_l: false,
             door_detached_r: false,
+            all_wheels_offroad: false,
         }
     }
 }
@@ -432,6 +436,10 @@ pub struct AmbientAudioClips {
     pub rumble: Option<Arc<AudioClip>>,
     /// Ambient forest/crow clips (`Audio/Ambient/europe.ini` `bird1..7`, loose RSF overrides).
     pub birds: Vec<Arc<AudioClip>>,
+    /// All 7 off-road foliage/brush scrape clips (`Audio/Impact/Offroad/01..07.wav`, `RBR!0x004ace10`).
+    pub offroad_brush: Vec<Arc<AudioClip>>,
+    /// Legacy `[CAR::IGNITION]` starter cranking WAV (`Audio/Cars/Effects/ignition.wav`, `RBR!0x004ad090`).
+    pub ignition_starter: Option<Arc<AudioClip>>,
     /// Cockpit/in-stage helicopter rotor loop (`Audio/Ambient/heli_r.wav` + WAV `smpl` loop points).
     pub heli_interior: Option<Arc<AudioClip>>,
     pub heli_interior_loop: Option<(u32, u32)>,
@@ -997,6 +1005,15 @@ pub struct MixerState {
     service_fx_voices: [Option<GravelPingVoice>; MAX_AMBIENT_POINT_VOICES],
     service_fx_countdown: i32,
     service_fx_rng: u32,
+    /// Off-road brush scrape scheduler (`RBR!0x004ace10`, 7 `Impact/Offroad/01..07.wav` clips, zero RT alloc).
+    offroad_brush_clips: Vec<Arc<AudioClip>>,
+    offroad_brush_voices: [Option<GravelPingVoice>; MAX_AMBIENT_POINT_VOICES],
+    offroad_brush_countdown: i32,
+    offroad_brush_rng: u32,
+    /// Legacy `[CAR::IGNITION]` starter WAV fallback (`RBR!0x004ad090`, NGP `0x4ad199` maxDist=10 m).
+    ignition_starter: Option<LoopingVoice>,
+    ignition_active: bool,
+    smooth_ignition_gain: f32,
     rain_synth: ProceduralRainSynth,
     interior_lp_l: RetailInteriorLp,
     interior_lp_r: RetailInteriorLp,
@@ -1105,6 +1122,13 @@ impl MixerState {
             service_fx_voices: [None; MAX_AMBIENT_POINT_VOICES],
             service_fx_countdown: (sr * 1.5) as i32,
             service_fx_rng: 0x9E37_79B9,
+            offroad_brush_clips: Vec::new(),
+            offroad_brush_voices: [None; MAX_AMBIENT_POINT_VOICES],
+            offroad_brush_countdown: 0,
+            offroad_brush_rng: 0x6D2B_79F5,
+            ignition_starter: None,
+            ignition_active: false,
+            smooth_ignition_gain: 0.0,
             rain_synth,
             interior_lp_l: RetailInteriorLp::new(sr, 1000.0),
             interior_lp_r: RetailInteriorLp::new(sr, 1000.0),
@@ -1232,6 +1256,12 @@ impl MixerState {
             .into_iter()
             .filter(|c| c.sample_rate > 0 && !c.samples.is_empty())
             .collect();
+        self.offroad_brush_clips = clips
+            .offroad_brush
+            .into_iter()
+            .filter(|c| c.sample_rate > 0 && !c.samples.is_empty())
+            .collect();
+        self.ignition_starter = clips.ignition_starter.and_then(LoopingVoice::new);
         for (i, wb) in self.wheel_banks.iter_mut().enumerate() {
             wb.set_rumble(clips.rumble.clone(), i as f64 * 0.27);
         }
@@ -1626,6 +1656,14 @@ impl MixerState {
         }
         self.gravel_voices = [None; MAX_GRAVEL_VOICES];
         self.bird_voices = [None; MAX_AMBIENT_POINT_VOICES];
+        self.offroad_brush_voices = [None; MAX_AMBIENT_POINT_VOICES];
+        self.offroad_brush_countdown = 0;
+        self.offroad_brush_rng = 0x6D2B_79F5;
+        self.ignition_active = false;
+        self.smooth_ignition_gain = 0.0;
+        if let Some(v) = &mut self.ignition_starter {
+            v.reset();
+        }
         let sr = normalize_sample_rate(self.sample_rate);
         self.bird_countdown = (sr * 2.0) as i32;
         self.bird_next_idx = 0;
@@ -1797,6 +1835,30 @@ impl MixerState {
         } else {
             0.0
         };
+        // Legacy `[CAR::IGNITION]` starter WAV fallback (`RBR!0x004ad090` + NGP `0x4ad199` fix:
+        // `minDist = 1.0 m`, `maxDist = 10.0 m`) when active car has no FMOD `event:/ignition`.
+        let legacy_ignition_on =
+            !p.vehicle_paused && p.starter_active && !self.engine.has_fmod_ignition();
+        if legacy_ignition_on && !self.ignition_active {
+            if let Some(v) = &mut self.ignition_starter {
+                v.reset();
+            }
+        }
+        self.ignition_active = legacy_ignition_on;
+        let ignition_atten = if p.interior_view {
+            1.0
+        } else if dist_m <= 1.0 {
+            1.0
+        } else if dist_m >= 10.0 {
+            0.0
+        } else {
+            (1.0 / dist_m).clamp(0.0, 1.0) * (1.0 - (dist_m - 1.0) / 9.0).max(0.0)
+        };
+        let target_ignition_gain = if legacy_ignition_on {
+            0.55 * amp.engine * ignition_atten
+        } else {
+            0.0
+        };
         // Retail `RBR!0x004b1344..0x004b139c` (`RA2-4`): reflection gain ramps `128..256` (`0.5..1.0`)
         // over `0..4500 RPM` for ALL non-Replay driving (both interior & exterior; bypassed only in Replay).
         let refl_rpm_ramp = if p.music_mode == MusicMode::Replay || p.tv_cam_active {
@@ -1962,6 +2024,8 @@ impl MixerState {
                 smooth_finite(self.smooth_heli_gain, target_heli, alpha_fast, 0.0);
             self.smooth_service_bg_gain =
                 smooth_finite(self.smooth_service_bg_gain, target_service_bg, alpha_music, 0.0);
+            self.smooth_ignition_gain =
+                smooth_finite(self.smooth_ignition_gain, target_ignition_gain, alpha_fast, 0.0);
             self.smooth_refl_l = smooth_finite(self.smooth_refl_l, target_refl_l, alpha_fast, 0.0);
             self.smooth_refl_r = smooth_finite(self.smooth_refl_r, target_refl_r, alpha_fast, 0.0);
             self.smooth_vehicle_gate =
@@ -2093,6 +2157,11 @@ impl MixerState {
                     let gp = self.smooth_grind_pitch.clamp(0.5, 2.0);
                     env_mono += v.next_sample(sr, gp) * self.smooth_grind_gain;
                 }
+                if self.smooth_ignition_gain > 1e-4
+                    && let Some(v) = &mut self.ignition_starter
+                {
+                    env_mono += v.next_sample(sr, self.smooth_doppler) * self.smooth_ignition_gain;
+                }
                 if self.smooth_wind_gain > 1e-4
                     && let Some(v) = &mut self.ambient_wind
                 {
@@ -2173,6 +2242,66 @@ impl MixerState {
                     let pings_per_sec = 2.5 + 14.0 * p.gravel_debris_rate;
                     let gap = (sr / pings_per_sec) * (0.45 + u0 * 1.15);
                     self.gravel_ping_countdown = gap.clamp(900.0, sr * 1.5) as i32;
+                }
+            }
+
+            // 2c-i. Periodic off-road foliage/brush scrape scheduler (`RBR!0x004ace10`):
+            //       fires 1 of 7 `Audio/Impact/Offroad/01..07.wav` clips when `speed_kmh >= 5.0`
+            //       and all 4 wheels are on off-road surfaces; resets timer to `0` on-road,
+            //       cadence `10.0 / speed_kmh`, `minDist = 10 m`, `maxDist = 11 m` (int) / `20 m` (ext).
+            let offroad_speed_kmh = p.speed_mps * 3.6;
+            if p.vehicle_paused || !p.all_wheels_offroad {
+                self.offroad_brush_countdown = 0;
+            } else if !self.offroad_brush_clips.is_empty() && offroad_speed_kmh >= 5.0 {
+                let max_d = if p.interior_view { 11.0 } else { 20.0 };
+                let brush_atten = if dist_m <= 10.0 {
+                    1.0
+                } else if dist_m >= max_d {
+                    0.0
+                } else {
+                    (1.0 - (dist_m - 10.0) / (max_d - 10.0)).clamp(0.0, 1.0)
+                };
+                self.offroad_brush_countdown -= 1;
+                if self.offroad_brush_countdown <= 0 {
+                    let gap = ((10.0 / offroad_speed_kmh) * sr).clamp(sr * 0.05, sr * 2.5);
+                    self.offroad_brush_countdown = gap as i32;
+                    if brush_atten > 1e-4 {
+                        let mut x = self.offroad_brush_rng;
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        self.offroad_brush_rng = x;
+                        let idx = (x as usize) % self.offroad_brush_clips.len();
+                        let u0 = ((x >> 8) & 0xFF) as f32 / 255.0;
+                        let u1 = ((x >> 16) & 0xFF) as f32 / 255.0;
+                        let pan = (u0 * 2.0 - 1.0) * 0.78;
+                        let pitch = 0.92 + u1 * 0.18;
+                        let gain = (0.28 + 0.20 * ((offroad_speed_kmh - 5.0) / 60.0).clamp(0.0, 1.0))
+                            * if p.interior_view { 0.80 } else { 0.95 }
+                            * brush_atten;
+                        let slot = self
+                            .offroad_brush_voices
+                            .iter()
+                            .position(Option::is_none)
+                            .unwrap_or_else(|| {
+                                self.offroad_brush_voices
+                                    .iter()
+                                    .enumerate()
+                                    .max_by(|(_, a), (_, b)| {
+                                        let pa = a.map_or(0.0, |v| v.phase);
+                                        let pb = b.map_or(0.0, |v| v.phase);
+                                        pa.total_cmp(&pb)
+                                    })
+                                    .map_or(0, |(i, _)| i)
+                            });
+                        self.offroad_brush_voices[slot] = Some(GravelPingVoice {
+                            clip_idx: idx,
+                            phase: 0.0,
+                            gain: gain.clamp(0.0, 2.0),
+                            pitch: pitch.clamp(0.25, 4.0),
+                            pan: sanitize_f32(pan, 0.0).clamp(-1.0, 1.0),
+                        });
+                    }
                 }
             }
 
@@ -2288,6 +2417,19 @@ impl MixerState {
                     };
                     let pan = v.pan;
                     if let Some(s) = v.next_sample(&self.gravel_pings, sr) {
+                        let (pl, pr) = pan_gains(pan);
+                        ext_sfx_l += s * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        ext_sfx_r += s * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                    } else {
+                        *slot = None;
+                    }
+                }
+                for slot in &mut self.offroad_brush_voices {
+                    let Some(v) = slot.as_mut() else {
+                        continue;
+                    };
+                    let pan = v.pan;
+                    if let Some(s) = v.next_sample(&self.offroad_brush_clips, sr) {
                         let (pl, pr) = pan_gains(pan);
                         ext_sfx_l += s * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
                         ext_sfx_r += s * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;

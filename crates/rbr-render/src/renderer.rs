@@ -2812,6 +2812,12 @@ impl Renderer {
                     }
                     None => glam::Mat4::ZERO,
                 };
+            } else if let Some(local_delta) = state.local_offset {
+                let p = self.car_panel_pivots[pi];
+                self.models[slot] = body_mat
+                    * glam::Mat4::from_translation(p)
+                    * local_delta
+                    * glam::Mat4::from_translation(-p);
             } else {
                 self.models[slot] = body_mat;
             }
