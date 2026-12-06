@@ -48,8 +48,8 @@ use rbr_formats::dls::{
     DlsAcousticReflections, DlsCalloutNote, DlsCameraTimelinePlayer, DlsFile, DlsSphere,
 };
 use rbr_formats::ini::{
-    BUILTIN_PACENOTE_CAMERAS, CarCameraDef, CarCameraOverrides, CarIniData, IniDoc,
-    TrackWeatherPreset, WeatherPresetKind, load_track_weather_preset, parse_cars_ini,
+    CarCameraDef, CarCameraOverrides, CarIniData, IniDoc, TrackWeatherPreset, WeatherPresetKind,
+    load_track_weather_preset, parse_cars_ini,
 };
 use rbr_formats::lbs::LbsFile;
 use rbr_formats::pacenote::{
@@ -120,8 +120,8 @@ use crate::app_config::{
 use crate::folder_picker::{FolderPickerOutcome, read_clipboard_text, spawn_folder_picker};
 use crate::input::{InputManager, short_key_label};
 use crate::menu::{
-    ActiveRunMode, LaunchSetupOverride, LauncherMenu, MenuCommand, resolve_stage_base,
-    resolve_stage_spec_for_id,
+    ActiveRunMode, DrivenRunMetadata, LaunchSetupOverride, LauncherMenu, MenuCommand,
+    resolve_stage_base, resolve_stage_spec_for_id,
 };
 #[cfg(test)]
 use crate::menu::{
@@ -685,6 +685,7 @@ struct DrivingRig<A = Option<AudioEngine>> {
     stage_spec: String,
     car_sgc: String,
     launching_profile_name: String,
+    launched_setup_name: String,
     stage_collision: StageCollision,
     sim: VehicleSim,
     session: StageSession,
@@ -803,6 +804,7 @@ impl<A> DrivingRig<A> {
             stage_spec: self.stage_spec,
             car_sgc: self.car_sgc,
             launching_profile_name: self.launching_profile_name,
+            launched_setup_name: self.launched_setup_name,
             stage_collision: self.stage_collision,
             sim: self.sim,
             session: self.session,
@@ -1707,6 +1709,7 @@ fn build_driving_rig_prepared(
             stage_spec: stage_stem.to_string(),
             car_sgc: car_sgc.to_string(),
             launching_profile_name: String::new(),
+            launched_setup_name: String::new(),
             stage_collision,
             sim,
             session,
@@ -3523,6 +3526,29 @@ fn sync_renderer_to_sim_localized(
     bindings: &ControlBindings,
     menu: Option<&LauncherMenu>,
 ) {
+    sync_renderer_to_sim_with_cam(
+        renderer,
+        rig,
+        pause_menu,
+        stage_results,
+        school_prompt,
+        bindings,
+        menu,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_renderer_to_sim_with_cam(
+    renderer: &mut Renderer,
+    rig: &DrivingRig,
+    pause_menu: Option<PauseMenuOverlay>,
+    stage_results: Option<PostStageResultsOverlay>,
+    school_prompt: Option<String>,
+    bindings: &ControlBindings,
+    menu: Option<&LauncherMenu>,
+    cam_view_override: Option<ResolvedCameraViewState>,
+) {
     let st = &rig.sim.state;
     let body = st.render_body_matrix();
     let steer = std::array::from_fn(|i| st.wheels[i].steer_angle);
@@ -3623,24 +3649,26 @@ fn sync_renderer_to_sim_localized(
     let external_cinematic_cam = rig.session.is_rescue_helicopter_active()
         || (rig.session.outside_assistance_flip_active
             && rig.session.outside_assistance_flip_mode.is_some());
-    let in_cockpit = !external_cinematic_cam && rig.cam_mode == DriveCameraMode::Cockpit;
-    let interior_shell = !external_cinematic_cam
-        && matches!(
+    let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
+    let cockpit_vis = menu.map_or_else(rbr_render::CockpitVisibilityOverrides::default, |m| {
+        m.cockpit_config.visibility
+    });
+    let cam_view = cam_view_override.unwrap_or_else(|| {
+        resolve_camera_view_state(
             rig.cam_mode,
-            DriveCameraMode::Cockpit | DriveCameraMode::Backseat
-        );
-    renderer.set_hide_driver_in_cockpit(in_cockpit);
-    renderer.set_cockpit_interior_mode(interior_shell);
+            None,
+            None,
+            external_cinematic_cam,
+            rig.virtual_mirror_enabled && hud_show_mirror,
+            cockpit_vis,
+        )
+    });
+    renderer.set_hide_driver_in_cockpit(cam_view.hide_driver);
+    renderer.set_cockpit_interior_mode(cam_view.interior_shell);
     if let Some(m) = menu {
         renderer.set_cockpit_visibility(m.cockpit_config.visibility);
     }
-    let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
-    let (mirror_rtt, mirror_virtual) = if external_cinematic_cam {
-        (false, false)
-    } else {
-        resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled && hud_show_mirror)
-    };
-    renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
+    renderer.set_rearview_mirror(cam_view.mirror_rtt, cam_view.mirror_virtual);
     let clock_state = match rig.session.phase {
         StagePhase::Countdown { remaining_s } => {
             StartClockDisplayState::from_seconds(remaining_s, false)
@@ -3682,14 +3710,16 @@ fn sync_renderer_to_sim_localized(
         renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
     }
 
-    renderer.set_hud(Some(build_hud_state_localized(
+    let mut hud = build_hud_state_localized(
         rig,
         pause_menu,
         stage_results,
         school_prompt,
         bindings,
         menu,
-    )));
+    );
+    hud.virtual_mirror_active = cam_view.mirror_virtual;
+    renderer.set_hud(Some(hud));
 }
 
 fn build_rbrhud_telemetry_live(
@@ -3977,6 +4007,26 @@ fn sync_renderer_to_replay_pose_localized(
     dt_precip: f32,
     menu: Option<&LauncherMenu>,
 ) {
+    sync_renderer_to_replay_pose_with_cam(
+        renderer,
+        rrig,
+        pose,
+        car_vel_render,
+        dt_precip,
+        menu,
+        None,
+    );
+}
+
+fn sync_renderer_to_replay_pose_with_cam(
+    renderer: &mut Renderer,
+    rrig: &ReplayRig,
+    pose: &ReplayPose,
+    car_vel_render: Vec3,
+    dt_precip: f32,
+    menu: Option<&LauncherMenu>,
+    cam_view_override: Option<ResolvedCameraViewState>,
+) {
     renderer.set_vehicle_pose(
         pose.body_render_mat,
         pose.frame.wheel_steer,
@@ -4019,10 +4069,24 @@ fn sync_renderer_to_replay_pose_localized(
     renderer.set_wiper_angle(wiper_angle_rad);
     renderer.set_night_dusk(rrig.night_dusk);
     renderer.update_precipitation(dt_precip, car_vel_render);
+    let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
+    let cockpit_vis = menu.map_or_else(rbr_render::CockpitVisibilityOverrides::default, |m| {
+        m.cockpit_config.visibility
+    });
+    let cam_view = cam_view_override.unwrap_or_else(|| {
+        resolve_camera_view_state(
+            rrig.cam_mode,
+            None,
+            None,
+            rrig.director_active,
+            rrig.virtual_mirror_enabled && !rrig.clean_video && hud_show_mirror,
+            cockpit_vis,
+        )
+    });
     renderer.update_windscreen(
         dt_precip,
         WindscreenOverlayInput {
-            visible: !rrig.director_active && rrig.cam_mode.has_windscreen(),
+            visible: cam_view.show_windscreen,
             precip_intensity: rrig.weather_preset.precipitation_intensity,
             is_snow: rrig.weather_preset.kind.is_snow(),
             speed_mps: car_vel_render.length(),
@@ -4032,28 +4096,12 @@ fn sync_renderer_to_replay_pose_localized(
             crack_damage: 0.0,
         },
     );
-    let in_cockpit = !rrig.director_active && rrig.cam_mode == DriveCameraMode::Cockpit;
-    let interior_shell = !rrig.director_active
-        && matches!(
-            rrig.cam_mode,
-            DriveCameraMode::Cockpit | DriveCameraMode::Backseat
-        );
-    renderer.set_hide_driver_in_cockpit(in_cockpit);
-    renderer.set_cockpit_interior_mode(interior_shell);
+    renderer.set_hide_driver_in_cockpit(cam_view.hide_driver);
+    renderer.set_cockpit_interior_mode(cam_view.interior_shell);
     if let Some(m) = menu {
         renderer.set_cockpit_visibility(m.cockpit_config.visibility);
     }
-    let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
-    let effective_mirror_cam = if rrig.director_active {
-        DriveCameraMode::FreeFly
-    } else {
-        rrig.cam_mode
-    };
-    let (mirror_rtt, mirror_virtual) = resolve_rearview_mirror_flags(
-        effective_mirror_cam,
-        rrig.virtual_mirror_enabled && !rrig.clean_video && hud_show_mirror,
-    );
-    renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
+    renderer.set_rearview_mirror(cam_view.mirror_rtt, cam_view.mirror_virtual);
     renderer.set_start_clock_state(StartClockDisplayState::from_seconds(
         rrig.player.time_s,
         true,
@@ -4077,7 +4125,9 @@ fn sync_renderer_to_replay_pose_localized(
     renderer.set_ghost_pose(false, glam::Mat4::ZERO, [0.0; 4], [0.0; 4], [0.0; 4]);
     // Always submit replay `HudState` so `!rrig.show_hud` activates `HudDashMode::Off` while
     // keeping critical banners (e.g. `"REPLAY PAUSED"`) visible.
-    renderer.set_hud(Some(build_replay_hud_state_localized(rrig, pose, menu)));
+    let mut replay_hud = build_replay_hud_state_localized(rrig, pose, menu);
+    replay_hud.virtual_mirror_active = cam_view.mirror_virtual;
+    renderer.set_hud(Some(replay_hud));
     let (rbrhud_snap, rbrhud_phase) = build_rbrhud_telemetry_replay(rrig, pose);
     let rbrhud_pack = if rrig.show_hud && !rrig.clean_video {
         menu.map_or(RbrHudOverlayPack::Off, |m| m.hud_config.rbrhud_overlay_pack)
@@ -5605,6 +5655,7 @@ fn run_window_app(
     if let Some(r) = rig.as_mut() {
         r.sim.ffb_settings = menu.ffb_settings;
         r.launching_profile_name = menu.active_profile_name().to_string();
+        r.launched_setup_name = menu.setup_slot_label();
         r.session.set_fidelity_mode(menu.fidelity_mode);
         r.sim.set_fidelity_mode(menu.fidelity_mode);
         r.virtual_mirror_enabled = menu.hud_config.show_virtual_mirror;
@@ -5663,6 +5714,7 @@ fn run_window_app(
         menu_wheel_accum: 0.0,
         window_focused: true,
         pause_menu_open: false,
+        pause_menu_force_overlay: false,
         pause_menu_selected: 0,
         pause_menu_hovered: None,
         pacenote_editor: None,
@@ -6556,6 +6608,69 @@ fn resolve_camera_interior_flags(
     (hide_driver, interior_shell)
 }
 
+/// Canonical per-frame camera interior/exterior state derived from `<car>.ini` `showExterior`,
+/// active `PaceNote` custom camera preset, and `CockpitVisibilityOverrides` (`D1-6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedCameraViewState {
+    hide_driver: bool,
+    interior_shell: bool,
+    mirror_rtt: bool,
+    mirror_virtual: bool,
+    show_windscreen: bool,
+    audio_interior: bool,
+}
+
+fn resolve_camera_view_state(
+    cam_mode: DriveCameraMode,
+    car_ini: Option<&CarIniData>,
+    custom_cam: Option<&CarCameraDef>,
+    external_cinematic_cam: bool,
+    virtual_mirror_allowed: bool,
+    cockpit_vis: rbr_render::CockpitVisibilityOverrides,
+) -> ResolvedCameraViewState {
+    let (hide_driver, interior_shell) =
+        resolve_camera_interior_flags(cam_mode, car_ini, custom_cam, external_cinematic_cam);
+    if external_cinematic_cam {
+        return ResolvedCameraViewState {
+            hide_driver: false,
+            interior_shell: false,
+            mirror_rtt: false,
+            mirror_virtual: false,
+            show_windscreen: false,
+            audio_interior: false,
+        };
+    }
+    let custom_exterior = custom_cam.is_some_and(|d| d.show_exterior);
+    let mirror_virtual = if custom_cam.is_some() {
+        interior_shell && virtual_mirror_allowed
+    } else {
+        let (_, virt) = resolve_rearview_mirror_flags(cam_mode, virtual_mirror_allowed);
+        virt
+    };
+    let mirror_rtt = if custom_exterior {
+        false
+    } else if custom_cam.is_some() {
+        interior_shell || mirror_virtual
+    } else {
+        interior_shell || mirror_virtual || cam_mode.sees_physical_mirror()
+    };
+    let show_windscreen =
+        interior_shell && cockpit_vis.windscreen != rbr_render::CockpitPartVisibility::Hide;
+    let audio_interior = if custom_cam.is_some() {
+        interior_shell
+    } else {
+        interior_shell || cam_mode.is_interior()
+    };
+    ResolvedCameraViewState {
+        hide_driver,
+        interior_shell,
+        mirror_rtt,
+        mirror_virtual,
+        show_windscreen,
+        audio_interior,
+    }
+}
+
 fn slot_to_drive_camera_mode(slot: &str) -> Option<DriveCameraMode> {
     if slot.eq_ignore_ascii_case("Cam_internal") {
         Some(DriveCameraMode::Cockpit)
@@ -6639,8 +6754,15 @@ struct CameraEditorSession {
     slot_name: String,
     selected_row: usize,
     step_tier: usize,
-    dirty: bool,
+    per_car_dirty: bool,
+    custom_dirty: bool,
     status_msg: Option<String>,
+}
+
+impl CameraEditorSession {
+    const fn is_dirty(&self) -> bool {
+        self.per_car_dirty || self.custom_dirty
+    }
 }
 
 struct PaceNoteEditorSession {
@@ -6925,6 +7047,10 @@ struct ViewerApp {
     menu_wheel_accum: f32,
     window_focused: bool,
     pause_menu_open: bool,
+    /// Two-stage CleanFreeze -> PauseMenu reveal flag (`D1-5`): when `pause_freeze_clean` is
+    /// enabled, 1st `Esc` enters clean freeze (`false`), 2nd `Esc` reveals Pause Menu (`true`),
+    /// and 3rd `Esc` resumes driving.
+    pause_menu_force_overlay: bool,
     pause_menu_selected: usize,
     pause_menu_hovered: Option<usize>,
     pacenote_editor: Option<PaceNoteEditorSession>,
@@ -7131,8 +7257,14 @@ impl ViewerApp {
         }
     }
 
+    fn is_pause_clean_freeze(&self) -> bool {
+        self.pause_menu_open
+            && self.menu.cockpit_config.pause_freeze_clean
+            && !self.pause_menu_force_overlay
+    }
+
     fn build_pause_overlay(&self) -> Option<PauseMenuOverlay> {
-        if !self.pause_menu_open || self.menu.cockpit_config.pause_freeze_clean {
+        if !self.pause_menu_open || self.is_pause_clean_freeze() {
             return None;
         }
         let stage_name = self
@@ -8610,6 +8742,7 @@ impl ViewerApp {
                     stage_spec: rig.stage_spec.clone(),
                     style: Some(rig.session.pacenotes.catalog().active_style.clone()),
                     notes: rig.session.pacenotes.notes().to_vec(),
+                    control_notes: rig.session.pacenotes.control_notes().to_vec(),
                 };
                 match ov.save_for_stage(&self.cli.saves_dir, rig.session.pacenotes.catalog()) {
                     Ok(_) => {
@@ -8824,11 +8957,12 @@ impl ViewerApp {
         }
         let rig = self.rig.as_ref()?;
         if let StagePhase::Finished(res) = &rig.session.phase {
-            Some(self.menu.build_post_stage_results(
+            Some(self.menu.build_post_stage_results_for_car(
                 res,
                 &rig.stage_spec,
                 &rig.session.stage_name,
                 Some(&rig.launching_profile_name),
+                Some(&rig.car_sgc),
             ))
         } else {
             None
@@ -8842,6 +8976,7 @@ impl ViewerApp {
     }
 
     fn activate_pause_menu_choice_headless(&mut self, idx: usize) -> bool {
+        self.pause_menu_force_overlay = false;
         match idx {
             PAUSE_IDX_RESUME => {
                 // Resume Stage
@@ -9481,35 +9616,70 @@ impl ViewerApp {
         self.car_camera_overrides.custom_presets.get(name)
     }
 
-    fn apply_camera_interior_and_editor_to_renderer(&mut self) {
+    fn resolve_live_camera_view_state(
+        &self,
+        rig: &DrivingRig,
+        virtual_mirror_allowed: bool,
+    ) -> ResolvedCameraViewState {
         let custom_def = self.active_custom_camera_def();
         let eff_ini = self.effective_car_ini();
+        let external_cinematic_cam = rig.session.is_rescue_helicopter_active()
+            || (rig.session.outside_assistance_flip_active
+                && rig.session.outside_assistance_flip_mode.is_some());
+        resolve_camera_view_state(
+            rig.cam_mode,
+            eff_ini,
+            custom_def.as_ref(),
+            external_cinematic_cam,
+            virtual_mirror_allowed,
+            self.menu.cockpit_config.visibility,
+        )
+    }
+
+    fn resolve_replay_camera_view_state(
+        &self,
+        rrig: &ReplayRig,
+        virtual_mirror_allowed: bool,
+    ) -> ResolvedCameraViewState {
+        let custom_def = self.active_custom_camera_def();
+        let eff_ini = self.effective_car_ini();
+        resolve_camera_view_state(
+            rrig.cam_mode,
+            eff_ini,
+            custom_def.as_ref(),
+            rrig.director_active,
+            virtual_mirror_allowed,
+            self.menu.cockpit_config.visibility,
+        )
+    }
+
+    fn apply_camera_interior_and_editor_to_renderer(&mut self) {
         let vis = self.menu.cockpit_config.visibility;
         let editor_overlay = self.build_camera_editor_overlay();
-        let flags = if let Some(rig) = &self.rig {
-            let external_cinematic_cam = rig.session.is_rescue_helicopter_active()
-                || (rig.session.outside_assistance_flip_active
-                    && rig.session.outside_assistance_flip_mode.is_some());
-            Some(resolve_camera_interior_flags(
-                rig.cam_mode,
-                eff_ini,
-                custom_def.as_ref(),
-                external_cinematic_cam,
+        let suppress_virtual_mirror =
+            self.is_pause_clean_freeze() || self.pacenote_editor.is_some();
+        let hud_show_mirror = self.menu.hud_config.show_virtual_mirror;
+        let view_state = if let Some(rig) = &self.rig {
+            Some(self.resolve_live_camera_view_state(
+                rig,
+                !suppress_virtual_mirror && rig.virtual_mirror_enabled && hud_show_mirror,
             ))
         } else {
             self.replay_rig.as_ref().map(|rrig| {
-                resolve_camera_interior_flags(
-                    rrig.cam_mode,
-                    eff_ini,
-                    custom_def.as_ref(),
-                    rrig.director_active,
+                self.resolve_replay_camera_view_state(
+                    rrig,
+                    !suppress_virtual_mirror
+                        && rrig.virtual_mirror_enabled
+                        && !rrig.clean_video
+                        && hud_show_mirror,
                 )
             })
         };
         if let Some(renderer) = self.renderer.as_mut() {
-            if let Some((hide_driver, interior_shell)) = flags {
-                renderer.set_hide_driver_in_cockpit(hide_driver);
-                renderer.set_cockpit_interior_mode(interior_shell);
+            if let Some(vs) = view_state {
+                renderer.set_hide_driver_in_cockpit(vs.hide_driver);
+                renderer.set_cockpit_interior_mode(vs.interior_shell);
+                renderer.set_rearview_mirror(vs.mirror_rtt, vs.mirror_virtual);
             }
             renderer.set_cockpit_visibility(vis);
             renderer.set_camera_editor(editor_overlay);
@@ -9610,7 +9780,8 @@ impl ViewerApp {
             slot_name,
             selected_row: 0,
             step_tier: 0,
-            dirty: false,
+            per_car_dirty: false,
+            custom_dirty: false,
             status_msg: None,
         });
         self.evaluate_active_camera_snapshot();
@@ -9739,8 +9910,13 @@ impl ViewerApp {
             _ => return,
         }
         self.camera_editor_set_def(&slot, def);
+        let is_std = slot_to_drive_camera_mode(&slot).is_some();
         if let Some(ed) = self.camera_editor.as_mut() {
-            ed.dirty = true;
+            if is_std {
+                ed.per_car_dirty = true;
+            } else {
+                ed.custom_dirty = true;
+            }
             ed.status_msg = None;
         }
         self.evaluate_active_camera_snapshot();
@@ -9748,31 +9924,73 @@ impl ViewerApp {
     }
 
     fn camera_editor_save(&mut self) {
-        let Some(slot) = self.camera_editor.as_ref().map(|e| e.slot_name.clone()) else {
+        let Some((slot, per_car_dirty, custom_dirty)) = self
+            .camera_editor
+            .as_ref()
+            .map(|e| (e.slot_name.clone(), e.per_car_dirty, e.custom_dirty))
+        else {
             return;
         };
         let is_std = slot_to_drive_camera_mode(&slot).is_some();
-        let res = if is_std {
+        let save_per_car = per_car_dirty || (!custom_dirty && is_std);
+        let save_custom = custom_dirty || (!per_car_dirty && !is_std);
+        let mut saved_names: Vec<String> = Vec::new();
+        let mut first_err: Option<String> = None;
+        let mut per_car_ok = !save_per_car;
+        let mut custom_ok = !save_custom;
+
+        if save_per_car {
             let folder = self.active_car_folder();
-            self.car_camera_overrides
+            match self
+                .car_camera_overrides
                 .save_per_car(&self.cli.saves_dir, &folder)
-        } else {
-            self.car_camera_overrides
-                .save_custom_presets(&self.cli.saves_dir)
-        };
-        if let Some(ed) = self.camera_editor.as_mut() {
-            match res {
+            {
                 Ok(path) => {
-                    ed.dirty = false;
+                    per_car_ok = true;
                     let fname = path
                         .file_name()
                         .and_then(|s| s.to_str())
-                        .unwrap_or("cameras.ini");
-                    ed.status_msg = Some(format!("SAVED: cameras/{fname}"));
+                        .unwrap_or("car.ini")
+                        .to_string();
+                    saved_names.push(format!("cameras/{fname}"));
                 }
                 Err(err) => {
-                    ed.status_msg = Some(format!("SAVE FAILED: {err}"));
+                    first_err = Some(err.to_string());
                 }
+            }
+        }
+        if save_custom {
+            match self
+                .car_camera_overrides
+                .save_custom_presets(&self.cli.saves_dir)
+            {
+                Ok(path) => {
+                    custom_ok = true;
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("custom_cameras.ini")
+                        .to_string();
+                    saved_names.push(format!("cameras/{fname}"));
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(ed) = self.camera_editor.as_mut() {
+            if per_car_ok && save_per_car {
+                ed.per_car_dirty = false;
+            }
+            if custom_ok && save_custom {
+                ed.custom_dirty = false;
+            }
+            if let Some(err) = first_err {
+                ed.status_msg = Some(format!("SAVE FAILED: {err}"));
+            } else {
+                ed.status_msg = Some(format!("SAVED: {}", saved_names.join(" + ")));
             }
         }
         self.apply_camera_interior_and_editor_to_renderer();
@@ -9782,20 +10000,33 @@ impl ViewerApp {
         let Some(slot) = self.camera_editor.as_ref().map(|e| e.slot_name.clone()) else {
             return;
         };
-        if slot_to_drive_camera_mode(&slot).is_some() {
+        let mut reset_applied = false;
+        let is_std = slot_to_drive_camera_mode(&slot).is_some();
+        if is_std {
             self.car_camera_overrides.per_car.remove(&slot);
             self.refresh_car_camera_overrides(false);
-        } else if let Some(&(_, builtin)) = BUILTIN_PACENOTE_CAMERAS
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&slot))
-        {
-            self.car_camera_overrides
-                .custom_presets
-                .insert(slot.clone(), builtin);
+            reset_applied = true;
+        } else {
+            let default_presets =
+                CarCameraOverrides::load_default_custom_presets(Some(&self.cli.game_root));
+            if let Some(def) = default_presets.get(&slot) {
+                self.car_camera_overrides
+                    .custom_presets
+                    .insert(slot.clone(), def);
+                reset_applied = true;
+            }
         }
         if let Some(ed) = self.camera_editor.as_mut() {
-            ed.dirty = true;
-            ed.status_msg = Some(format!("RESET SLOT: {slot}"));
+            if reset_applied {
+                if is_std {
+                    ed.per_car_dirty = true;
+                } else {
+                    ed.custom_dirty = true;
+                }
+                ed.status_msg = Some(format!("RESET SLOT: {slot}"));
+            } else {
+                ed.status_msg = Some(format!("NO DEFAULT FOR SLOT: {slot}"));
+            }
         }
         self.evaluate_active_camera_snapshot();
         self.apply_camera_interior_and_editor_to_renderer();
@@ -9916,7 +10147,7 @@ impl ViewerApp {
             rows,
             selected_row: ed.selected_row.min(CAMERA_EDITOR_ROW_COUNT - 1),
             step_label: step_label.to_string(),
-            dirty: ed.dirty,
+            dirty: ed.is_dirty(),
             status_msg: ed.status_msg.clone(),
         })
     }
@@ -9939,7 +10170,11 @@ impl ViewerApp {
                         .and_then(|s| s.to_str())
                         .unwrap_or("screenshot.png");
                     self.menu.status_message = Some(format!("SCREENSHOT SAVED: {fname}"));
-                    if let Some(rig) = self.rig.as_mut() {
+                    // Skip in-stage notice banner while paused so consecutive `[F11]` shots on a
+                    // frozen frame never burn `"SCREENSHOT"` into subsequent PNGs (`D1-5`).
+                    if !self.pause_menu_open
+                        && let Some(rig) = self.rig.as_mut()
+                    {
                         rig.session.show_notice(
                             "SCREENSHOT",
                             format!("Saved screenshots/{fname}"),
@@ -10425,6 +10660,7 @@ impl ViewerApp {
                     let committed_token = self.menu.commit_launched_drive();
                     self.stage_results_dismissed = false;
                     if let Some(r) = new_rig.as_mut() {
+                        r.launched_setup_name = self.menu.setup_slot_label();
                         r.run_attempt_token = committed_token;
                         configure_session_rules_for_menu(&mut r.session, &self.menu);
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
@@ -10889,6 +11125,7 @@ impl ViewerApp {
                 {
                     if let Some(rig) = new_rig.as_mut() {
                         rig.launching_profile_name = self.menu.active_profile_name().to_string();
+                        rig.launched_setup_name = self.menu.setup_slot_label();
                         rig.run_attempt_token = committed_token;
                         configure_session_rules_for_menu(&mut rig.session, &self.menu);
                         rig.session.set_fidelity_mode(self.menu.fidelity_mode);
@@ -11887,28 +12124,42 @@ impl ViewerApp {
             renderer.set_menu(None);
         }
 
-        // In-Stage Pause Menu modal: freeze physics/stage clock, play subtle frontend music & keep UI SFX live.
+        // In-Stage Pause Menu / Clean Freeze modal (`D1-5`): freeze physics/stage clock & FFB.
+        // In `pause_freeze_clean` mode (`is_pause_clean_freeze()`), keep `MusicMode::Off` and hide
+        // HUD, RBRHUD, and virtual mirror for clean `[F11]` screenshot capture.
         if self.pause_menu_open {
             self.reset_mouse_drag();
             self.reset_replay_scrub_drag();
             self.input_mgr.drain_events();
             self.input_mgr.stop_ffb();
+            let clean_freeze = self.is_pause_clean_freeze();
             let pause_overlay = self.build_pause_overlay();
             let school_prompt = self
                 .school_tracker
                 .as_ref()
                 .map(SchoolTriggerSession::hud_objective_prompt);
             let bindings = self.input_mgr.bindings().clone();
+            let hud_show_mirror = self.menu.hud_config.show_virtual_mirror;
+            let live_cam_view = self.rig.as_ref().map(|rig| {
+                self.resolve_live_camera_view_state(
+                    rig,
+                    !clean_freeze && rig.virtual_mirror_enabled && hud_show_mirror,
+                )
+            });
             if let Some(rig) = self.rig.as_mut() {
                 // Break inertial shake finite-difference baseline across pause (`D4-8`).
                 rig.prev_world_vel_render = None;
                 if let Some(audio) = rig.audio.as_mut() {
                     audio.set_muted(rig.audio_muted);
                     audio.set_vehicle_paused(true);
-                    audio.set_music_mode(MusicMode::Frontend);
+                    audio.set_music_mode(if clean_freeze {
+                        MusicMode::Off
+                    } else {
+                        MusicMode::Frontend
+                    });
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
-                    sync_renderer_to_sim_localized(
+                    sync_renderer_to_sim_with_cam(
                         renderer,
                         rig,
                         pause_overlay,
@@ -11916,7 +12167,17 @@ impl ViewerApp {
                         school_prompt,
                         &bindings,
                         Some(&self.menu),
+                        live_cam_view,
                     );
+                    if clean_freeze {
+                        renderer.set_hud(None);
+                        renderer.set_rbrhud_telemetry(
+                            RbrHudTelemetrySnapshot::default(),
+                            RbrHudPhase::InRace,
+                            RbrHudOverlayPack::Off,
+                            0.0,
+                        );
+                    }
                 }
             }
             self.apply_camera_interior_and_editor_to_renderer();
@@ -11932,6 +12193,19 @@ impl ViewerApp {
             self.input_mgr.stop_ffb();
             self.evaluate_active_camera_snapshot();
             let bindings = self.input_mgr.bindings().clone();
+            let hud_show_mirror = self.menu.hud_config.show_virtual_mirror;
+            let live_cam_view = self.rig.as_ref().map(|rig| {
+                self.resolve_live_camera_view_state(
+                    rig,
+                    rig.virtual_mirror_enabled && hud_show_mirror,
+                )
+            });
+            let replay_cam_view = self.replay_rig.as_ref().map(|rrig| {
+                self.resolve_replay_camera_view_state(
+                    rrig,
+                    rrig.virtual_mirror_enabled && !rrig.clean_video && hud_show_mirror,
+                )
+            });
             if let Some(rig) = self.rig.as_mut() {
                 // Break inertial shake finite-difference baseline across pause (`D4-8`).
                 rig.prev_world_vel_render = None;
@@ -11940,7 +12214,7 @@ impl ViewerApp {
                     audio.set_vehicle_paused(true);
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
-                    sync_renderer_to_sim_localized(
+                    sync_renderer_to_sim_with_cam(
                         renderer,
                         rig,
                         None,
@@ -11948,6 +12222,7 @@ impl ViewerApp {
                         None,
                         &bindings,
                         Some(&self.menu),
+                        live_cam_view,
                     );
                 }
             } else if let Some(rrig) = self.replay_rig.as_mut() {
@@ -11958,13 +12233,14 @@ impl ViewerApp {
                 if let Some(pose) = rrig.player.sample_at(rrig.player.time_s)
                     && let Some(renderer) = self.renderer.as_mut()
                 {
-                    sync_renderer_to_replay_pose_localized(
+                    sync_renderer_to_replay_pose_with_cam(
                         renderer,
                         rrig,
                         &pose,
                         Vec3::ZERO,
                         0.0,
                         Some(&self.menu),
+                        replay_cam_view,
                     );
                 }
             } else {
@@ -11984,6 +12260,10 @@ impl ViewerApp {
             self.input_mgr.stop_ffb();
             let editor_overlay = self.build_pacenote_editor_overlay();
             let bindings = self.input_mgr.bindings().clone();
+            let live_cam_view = self
+                .rig
+                .as_ref()
+                .map(|rig| self.resolve_live_camera_view_state(rig, false));
             if let Some(rig) = self.rig.as_mut() {
                 // Break inertial shake finite-difference baseline across pause (`D4-8`).
                 rig.prev_world_vel_render = None;
@@ -11993,7 +12273,7 @@ impl ViewerApp {
                     audio.set_music_mode(MusicMode::Off);
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
-                    sync_renderer_to_sim_localized(
+                    sync_renderer_to_sim_with_cam(
                         renderer,
                         rig,
                         None,
@@ -12001,9 +12281,8 @@ impl ViewerApp {
                         None,
                         &bindings,
                         Some(&self.menu),
+                        live_cam_view,
                     );
-                    let (mirror_rtt, _) = resolve_rearview_mirror_flags(rig.cam_mode, false);
-                    renderer.set_rearview_mirror(mirror_rtt, false);
                     let mut hud = build_hud_state_localized(
                         rig,
                         None,
@@ -12019,6 +12298,9 @@ impl ViewerApp {
             } else {
                 self.pacenote_editor = None;
             }
+            // Enforce canonical `showExterior` & active custom recce camera (`CamBird`/`CamHeli`)
+            // in `[O]` Pacenote Editor modal too (`D1-6`).
+            self.apply_camera_interior_and_editor_to_renderer();
             return;
         }
 
@@ -12231,7 +12513,17 @@ impl ViewerApp {
                     );
                 }
 
-                let interior = !rrig.director_active && rrig.cam_mode.is_interior();
+                let replay_cam_view = resolve_camera_view_state(
+                    rrig.cam_mode,
+                    replay_eff_ini,
+                    replay_custom_cam.as_ref(),
+                    rrig.director_active,
+                    rrig.virtual_mirror_enabled
+                        && !rrig.clean_video
+                        && self.menu.hud_config.show_virtual_mirror,
+                    self.menu.cockpit_config.visibility,
+                );
+                let interior = replay_cam_view.audio_interior;
                 let to_cam = self.camera.eye - pose.render_cog_pos;
                 let cam_dist_m = if interior { 0.5 } else { to_cam.length() };
                 let cam_cone_deg = if interior || cam_dist_m <= 1e-3 {
@@ -12402,13 +12694,14 @@ impl ViewerApp {
                     } else {
                         dt * rrig.player.speed_scale
                     };
-                    sync_renderer_to_replay_pose_localized(
+                    sync_renderer_to_replay_pose_with_cam(
                         renderer,
                         rrig,
                         &pose,
                         car_vel_r,
                         dt_precip,
                         Some(&self.menu),
+                        Some(replay_cam_view),
                     );
                 }
                 let needs_title = self.last_window_title.is_empty()
@@ -12483,6 +12776,7 @@ impl ViewerApp {
     ) {
         if pad_actions.pause && self.rig.is_some() {
             self.pause_menu_open = true;
+            self.pause_menu_force_overlay = false;
             self.pause_menu_selected = 0;
             self.pause_menu_hovered = None;
             self.keys_down.clear();
@@ -12878,7 +13172,25 @@ impl ViewerApp {
                             }
                         }
                     }
-                    let (is_pb, mode_banner) = self.menu.submit_finish_for_context_with_wear(
+                    let run_meta = DrivenRunMetadata {
+                        auto_shift: Some(rig.auto_shift),
+                        tyre_compound: Some(rig.sim.tyre.name.clone()),
+                        damage_level: Some("Realistic".to_string()),
+                        weather: Some(rig.weather_preset.kind.label().to_string()),
+                        time_of_day: Some(
+                            if rig.night_dusk >= 0.65 {
+                                "Night"
+                            } else if rig.night_dusk >= 0.25 {
+                                "Dusk"
+                            } else {
+                                "Day"
+                            }
+                            .to_string(),
+                        ),
+                        setup_name: (!rig.launched_setup_name.is_empty())
+                            .then(|| rig.launched_setup_name.clone()),
+                    };
+                    let (is_pb, mode_banner) = self.menu.submit_finish_for_context_with_meta(
                         &rig.stage_spec,
                         res.raw_time_s,
                         res.penalties_s,
@@ -12893,6 +13205,7 @@ impl ViewerApp {
                         school_eval,
                         attempt_token,
                         practice_tainted,
+                        Some(&run_meta),
                     );
                     if is_pb && let Some(b) = rig.session.banner.as_mut() {
                         b.title = "NEW PERSONAL BEST!".to_string();
@@ -12907,7 +13220,23 @@ impl ViewerApp {
             let external_cinematic_cam = rig.session.is_rescue_helicopter_active()
                 || (rig.session.outside_assistance_flip_active
                     && rig.session.outside_assistance_flip_mode.is_some());
-            let interior = !external_cinematic_cam && rig.cam_mode.is_interior();
+            let drive_custom_cam_pre = self
+                .active_custom_camera
+                .as_deref()
+                .and_then(|name| self.car_camera_overrides.custom_presets.get(name));
+            let drive_eff_ini_pre = self
+                .effective_car_ini
+                .as_ref()
+                .or(self.scene.car_ini.as_ref());
+            let live_cam_view = resolve_camera_view_state(
+                rig.cam_mode,
+                drive_eff_ini_pre,
+                drive_custom_cam_pre.as_ref(),
+                external_cinematic_cam,
+                rig.virtual_mirror_enabled && self.menu.hud_config.show_virtual_mirror,
+                self.menu.cockpit_config.visibility,
+            );
+            let interior = live_cam_view.audio_interior;
             let wheel_fx = build_wheel_effect_inputs(
                 &rig.sim,
                 self.scene.car_ini.as_ref(),
@@ -12916,11 +13245,12 @@ impl ViewerApp {
             let stage_results = if !self.stage_results_dismissed
                 && let StagePhase::Finished(res) = &rig.session.phase
             {
-                Some(self.menu.build_post_stage_results(
+                Some(self.menu.build_post_stage_results_for_car(
                     res,
                     &rig.stage_spec,
                     &rig.session.stage_name,
                     Some(&rig.launching_profile_name),
+                    Some(&rig.car_sgc),
                 ))
             } else {
                 None
@@ -12979,7 +13309,7 @@ impl ViewerApp {
                 }
                 renderer.set_screen_fade_alpha(rig.session.screen_fade_alpha());
 
-                sync_renderer_to_sim_localized(
+                sync_renderer_to_sim_with_cam(
                     renderer,
                     rig,
                     None,
@@ -12987,6 +13317,7 @@ impl ViewerApp {
                     school_prompt,
                     &bindings,
                     Some(&self.menu),
+                    Some(live_cam_view),
                 );
                 let (rbrhud_snap, rbrhud_phase) =
                     build_rbrhud_telemetry_live(rig, Some(&self.menu));
@@ -13030,7 +13361,7 @@ impl ViewerApp {
                 renderer.update_windscreen(
                     drive_dt,
                     WindscreenOverlayInput {
-                        visible: !external_cinematic_cam && rig.cam_mode.has_windscreen(),
+                        visible: live_cam_view.show_windscreen,
                         precip_intensity: rig.weather_preset.precipitation_intensity,
                         is_snow: rig.weather_preset.kind.is_snow(),
                         speed_mps: rig.sim.state.forward_speed_mps,
@@ -13510,7 +13841,7 @@ impl ViewerApp {
                     return false;
                 }
 
-                // In-Stage Pause Menu modal keyboard navigation (`Esc`, arrows, `Enter`).
+                // In-Stage Pause Menu / Clean Freeze modal keyboard navigation (`D1-5`).
                 if self.pause_menu_open {
                     if repeat
                         && matches!(
@@ -13520,10 +13851,24 @@ impl ViewerApp {
                     {
                         return false;
                     }
+                    if self.is_pause_clean_freeze() {
+                        // Clean freeze hides the Pause Menu visually: block blind arrow/W/S/Enter/Space
+                        // navigation so clicks or keypresses can never trigger Restart/CFH/Quit.
+                        // Pressing `Esc` transitions CleanFreeze -> PauseMenu (2nd stage) so Pause Menu
+                        // actions remain reachable without disabling the setting (`D1-5`).
+                        if code == KeyCode::Escape {
+                            self.play_ui_sfx(UiSfxKind::Confirm);
+                            self.pause_menu_force_overlay = true;
+                            self.pause_menu_selected = 0;
+                            self.pause_menu_hovered = None;
+                        }
+                        return false;
+                    }
                     match code {
                         KeyCode::Escape => {
                             self.play_ui_sfx(UiSfxKind::Back);
                             self.pause_menu_open = false;
+                            self.pause_menu_force_overlay = false;
                             self.pause_menu_hovered = None;
                             self.keys_down.clear();
                             self.input_mgr.reset_steering_state();
@@ -13597,6 +13942,7 @@ impl ViewerApp {
                         self.input_mgr.stop_ffb();
                         self.reset_mouse_drag();
                         self.pause_menu_open = true;
+                        self.pause_menu_force_overlay = false;
                         self.pause_menu_selected = 0;
                         self.pause_menu_hovered = None;
                         self.keys_down.clear();
@@ -14576,15 +14922,20 @@ impl ApplicationHandler for ViewerApp {
                         return;
                     }
                     if self.pause_menu_open {
-                        if let Some(idx) = pause_menu_hit_test(
-                            (self.width, self.height),
-                            (mx, my),
-                            PAUSE_MENU_ITEMS.len(),
-                        ) {
+                        if !self.is_pause_clean_freeze()
+                            && let Some(idx) = pause_menu_hit_test(
+                                (self.width, self.height),
+                                (mx, my),
+                                PAUSE_MENU_ITEMS.len(),
+                            )
+                        {
                             self.play_ui_sfx(UiSfxKind::Confirm);
                             self.pause_menu_selected = idx;
                             self.activate_pause_menu_choice(idx, event_loop);
                         }
+                        return;
+                    }
+                    if self.camera_editor.is_some() {
                         return;
                     }
                     if self.pacenote_editor.is_some()
@@ -14616,7 +14967,10 @@ impl ApplicationHandler for ViewerApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.active_load.is_some() || self.setup_overlay.is_some() {
+                if self.active_load.is_some()
+                    || self.setup_overlay.is_some()
+                    || self.camera_editor.is_some()
+                {
                     return;
                 }
                 if self.menu.open {
@@ -14659,14 +15013,21 @@ impl ApplicationHandler for ViewerApp {
                     return;
                 }
                 if self.pause_menu_open {
-                    self.pause_menu_hovered = pause_menu_hit_test(
-                        (self.width, self.height),
-                        (mx, my),
-                        PAUSE_MENU_ITEMS.len(),
-                    );
-                    if let Some(idx) = self.pause_menu_hovered {
-                        self.pause_menu_selected = idx;
+                    if self.is_pause_clean_freeze() {
+                        self.pause_menu_hovered = None;
+                    } else {
+                        self.pause_menu_hovered = pause_menu_hit_test(
+                            (self.width, self.height),
+                            (mx, my),
+                            PAUSE_MENU_ITEMS.len(),
+                        );
+                        if let Some(idx) = self.pause_menu_hovered {
+                            self.pause_menu_selected = idx;
+                        }
                     }
+                    return;
+                }
+                if self.camera_editor.is_some() {
                     return;
                 }
                 if self.pacenote_editor.is_some()
@@ -19459,6 +19820,7 @@ mod tests {
             menu_wheel_accum: 0.0,
             window_focused: true,
             pause_menu_open: false,
+            pause_menu_force_overlay: false,
             pause_menu_selected: 0,
             pause_menu_hovered: None,
             pacenote_editor: None,
@@ -27482,6 +27844,7 @@ mod tests {
             menu_wheel_accum: 0.0,
             window_focused: true,
             pause_menu_open: false,
+            pause_menu_force_overlay: false,
             pause_menu_selected: 0,
             pause_menu_hovered: None,
             pacenote_editor: None,
@@ -29616,5 +29979,131 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         }
         assert!(g[0] > 0.90 && g[0] < 1.10, "left turn must produce ~ +1.02 lat_g: {g:?}");
         assert!(g[1].abs() < 1e-5 && g[2].abs() < 0.08, "flat steady turn should be almost purely lateral: {g:?}");
+    }
+
+    #[test]
+    fn audit_d_d1_clean_freeze_camera_view_and_dual_save() {
+        use rbr_formats::ini::{CarCameraDef, CarIniData};
+        use rbr_render::{CockpitPartVisibility, CockpitVisibilityOverrides};
+        use winit::event::ElementState;
+        use winit::keyboard::KeyCode;
+
+        // D1-6: Canonical `resolve_camera_view_state` enforces `showExterior` & custom cameras
+        // across Mirror RTT, Virtual Mirror, 2D Windscreen, and 3D Audio interior mix.
+        let cam_heli = CarCameraDef {
+            fov_rad: 1.31,
+            near: 0.5,
+            pos: [0.0, 20.0, 30.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            show_exterior: true,
+        };
+        let vis_def = CockpitVisibilityOverrides::default();
+        let vs_heli = super::resolve_camera_view_state(
+            super::DriveCameraMode::Cockpit,
+            None,
+            Some(&cam_heli),
+            false,
+            true,
+            vis_def,
+        );
+        assert!(!vs_heli.interior_shell && !vs_heli.hide_driver);
+        assert!(!vs_heli.mirror_virtual && !vs_heli.mirror_rtt);
+        assert!(!vs_heli.show_windscreen && !vs_heli.audio_interior);
+
+        // Dashcam `[Cam_bonnet2]` with `showExterior = 0` (`i20_WRC_21`): enables physical mirror RTT
+        // and 2D windscreen even when virtual mirror is off, and hides windscreen when `Hide` is set.
+        let dash_def = CarCameraDef {
+            fov_rad: 1.40,
+            near: 0.11,
+            pos: [0.3, 0.9, -1.2],
+            target: [0.3, 0.8, -5.0],
+            up: [0.0, 1.0, 0.0],
+            show_exterior: false,
+        };
+        let mut ini = CarIniData::default();
+        ini.bonnet2 = Some(dash_def);
+        let vs_dash = super::resolve_camera_view_state(
+            super::DriveCameraMode::Bonnet,
+            Some(&ini),
+            None,
+            false,
+            false,
+            vis_def,
+        );
+        assert!(vs_dash.interior_shell && vs_dash.mirror_rtt && !vs_dash.mirror_virtual);
+        assert!(vs_dash.show_windscreen && vs_dash.audio_interior);
+        let mut vis_hide_ws = vis_def;
+        vis_hide_ws.windscreen = CockpitPartVisibility::Hide;
+        let vs_dash_nows = super::resolve_camera_view_state(
+            super::DriveCameraMode::Bonnet,
+            Some(&ini),
+            None,
+            false,
+            false,
+            vis_hide_ws,
+        );
+        assert!(!vs_dash_nows.show_windscreen);
+
+        // D1-5: Clean Freeze hides Pause Menu, ignores blind `ArrowDown`/`Enter` (cannot Quit/Restart),
+        // reveals Pause Menu on 2nd `Esc`, and resumes on 3rd `Esc`.
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("Maps/track-41_O.lbs").is_file() {
+            return;
+        }
+        let tmp_saves = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_audit_d_d1_viewer");
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        let mut cli = test_cli_args(root.clone());
+        cli.saves_dir = tmp_saves.clone();
+        cli.stage = Some("Maps/track-41_O".to_string());
+        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli.clone(), None, None);
+        let (scene, rig) = super::build_scene_and_rig(&cli, None).expect("build rig");
+        app.scene = scene;
+        app.rig = rig;
+        app.refresh_car_camera_overrides(true);
+        app.menu.open = false;
+        app.menu.cockpit_config.pause_freeze_clean = true;
+
+        // 1st Esc -> Clean Freeze (overlay hidden, blind Enter/ArrowDown ignored).
+        assert!(!app.handle_key_input_headless(KeyCode::Escape, ElementState::Pressed, false));
+        assert!(app.pause_menu_open && app.is_pause_clean_freeze());
+        assert!(app.build_pause_overlay().is_none());
+        let sel0 = app.pause_menu_selected;
+        assert!(!app.handle_key_input_headless(KeyCode::ArrowDown, ElementState::Pressed, false));
+        assert_eq!(app.pause_menu_selected, sel0, "clean freeze must ignore blind ArrowDown");
+        assert!(!app.handle_key_input_headless(KeyCode::Enter, ElementState::Pressed, false));
+        assert!(app.pause_menu_open, "clean freeze must ignore blind Enter");
+
+        // 2nd Esc -> reveals Pause Menu overlay.
+        assert!(!app.handle_key_input_headless(KeyCode::Escape, ElementState::Pressed, false));
+        assert!(app.pause_menu_open && !app.is_pause_clean_freeze());
+        assert!(app.build_pause_overlay().is_some());
+
+        // 3rd Esc -> resumes driving.
+        assert!(!app.handle_key_input_headless(KeyCode::Escape, ElementState::Pressed, false));
+        assert!(!app.pause_menu_open);
+
+        // D1-10: Editing standard `Cam_internal`, cycling to `CamBird`, editing it, and pressing
+        // Save writes BOTH `cameras/xsara.ini` AND `cameras/custom_cameras.ini`!
+        app.rig.as_mut().unwrap().cam_mode = super::DriveCameraMode::Cockpit;
+        assert!(!app.handle_key_input_headless(KeyCode::F6, ElementState::Pressed, false));
+        assert!(!app.handle_key_input_headless(KeyCode::ArrowRight, ElementState::Pressed, false));
+        for _ in 0..5 {
+            assert!(!app.handle_key_input_headless(KeyCode::KeyM, ElementState::Pressed, false));
+        }
+        assert_eq!(app.active_custom_camera.as_deref(), Some("CamBird"));
+        assert!(!app.handle_key_input_headless(KeyCode::ArrowRight, ElementState::Pressed, false));
+        assert!(!app.handle_key_input_headless(KeyCode::Enter, ElementState::Pressed, false));
+        assert!(
+            rbr_formats::ini::CarCameraOverrides::per_car_path(&tmp_saves, "XSARA").is_file(),
+            "D1-10: dual save must flush dirty per-car camera INI"
+        );
+        assert!(
+            rbr_formats::ini::CarCameraOverrides::custom_presets_path(&tmp_saves).is_file(),
+            "D1-10: dual save must flush dirty custom_cameras.ini"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_saves);
     }
 }

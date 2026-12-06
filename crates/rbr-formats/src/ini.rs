@@ -1241,13 +1241,10 @@ impl CarCameraOverrides {
         saves_dir.join("cameras").join("custom_cameras.ini")
     }
 
-    /// Loads the layered camera override set for `car_folder`:
-    /// 1. Built-in 7 `PaceNote.dll` recce presets (`CamBird`..`CamCondor`)
-    /// 2. Read-only `Plugins/Pacenote/cameras.ini` (if present)
-    /// 3. User `<saves_dir>/cameras/custom_cameras.ini` (if present)
-    /// 4. User `<saves_dir>/cameras/<car_slug>.ini` (highest precedence for per-car slots)
+    /// Loads read-only default custom camera presets (`BUILTIN_PACENOTE_CAMERAS` +
+    /// `Plugins/Pacenote/cameras.ini`, excluding user saves) for `[R]` slot reset (`D1-10`).
     #[must_use]
-    pub fn load_for_car(game_root: Option<&Path>, saves_dir: &Path, car_folder: &str) -> Self {
+    pub fn load_default_custom_presets(game_root: Option<&Path>) -> CamerasIniDoc {
         let mut custom_presets = CamerasIniDoc::default();
         for &(name, def) in &BUILTIN_PACENOTE_CAMERAS {
             custom_presets.insert(name.to_string(), def);
@@ -1271,6 +1268,17 @@ impl CarCameraOverrides {
                 }
             }
         }
+        custom_presets
+    }
+
+    /// Loads the layered camera override set for `car_folder`:
+    /// 1. Built-in 7 `PaceNote.dll` recce presets (`CamBird`..`CamCondor`)
+    /// 2. Read-only `Plugins/Pacenote/cameras.ini` (if present)
+    /// 3. User `<saves_dir>/cameras/custom_cameras.ini` (if present)
+    /// 4. User `<saves_dir>/cameras/<car_slug>.ini` (highest precedence for per-car slots)
+    #[must_use]
+    pub fn load_for_car(game_root: Option<&Path>, saves_dir: &Path, car_folder: &str) -> Self {
+        let mut custom_presets = Self::load_default_custom_presets(game_root);
         if let Some(user_custom) = CamerasIniDoc::load(&Self::custom_presets_path(saves_dir)) {
             for (k, v) in user_custom.entries {
                 custom_presets.insert(k, v);

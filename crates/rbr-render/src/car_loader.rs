@@ -499,7 +499,7 @@ pub fn load_car_into_scene_with_cache(
     let mut min_y = f32::INFINITY;
     let mut wheel_min_y = f32::INFINITY;
     for (mesh, world_arr) in car_scene.meshes.iter().zip(&mesh_worlds) {
-        let Some(scope) = classify_car_mesh_scope(
+        let Some((scope, _)) = classify_car_mesh_scope(
             mesh,
             opts.tyre,
             car_ini.as_deref(),
@@ -625,22 +625,24 @@ pub fn load_car_into_scene_with_cache(
         {
             return Err(RenderError::Cancelled);
         }
-        let Some(mesh_view_scope) = (if opts.as_ghost && has_ghost_mesh {
-            let low_name = mesh.name.to_ascii_lowercase();
-            low_name
-                .starts_with("ghost_")
-                .then_some(CarViewScope::Both)
-        } else {
-            classify_car_mesh_scope(
-                mesh,
-                opts.tyre,
-                car_ini.as_deref(),
-                parsed_car_ini.as_ref(),
-                opts.as_ghost,
-                opts.preview_only,
-                ext_parts,
-            )
-        }) else {
+        let Some((mesh_view_scope, default_hidden_in_cockpit)) =
+            (if opts.as_ghost && has_ghost_mesh {
+                let low_name = mesh.name.to_ascii_lowercase();
+                low_name
+                    .starts_with("ghost_")
+                    .then_some((CarViewScope::Both, false))
+            } else {
+                classify_car_mesh_scope(
+                    mesh,
+                    opts.tyre,
+                    car_ini.as_deref(),
+                    parsed_car_ini.as_ref(),
+                    opts.as_ghost,
+                    opts.preview_only,
+                    ext_parts,
+                )
+            })
+        else {
             continue;
         };
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
@@ -1182,6 +1184,7 @@ pub fn load_car_into_scene_with_cache(
                 } else {
                     crate::scene::CockpitPartKind::None
                 },
+                default_hidden_in_cockpit,
                 uv_address_u: LbsUvAddressMode::Repeat,
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role,
@@ -1547,6 +1550,7 @@ pub fn load_car_into_scene_with_cache(
                 } else {
                     crate::scene::CockpitPartKind::None
                 },
+                default_hidden_in_cockpit,
                 uv_address_u: LbsUvAddressMode::Repeat,
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role,
@@ -2101,7 +2105,7 @@ fn classify_car_mesh_scope(
     as_ghost: bool,
     preview_only: bool,
     parts: CarPartPresence,
-) -> Option<CarViewScope> {
+) -> Option<(CarViewScope, bool)> {
     let low = mesh.name.to_ascii_lowercase();
     let is_interior_fallback_for_ext = !as_ghost
         && ((low == "i_steeringwheel" && !parts.ext_steering_wheel)
@@ -2117,7 +2121,7 @@ fn classify_car_mesh_scope(
 
     // Ghost & garage turntable previews stay strictly exterior-only (zero interior vertex overhead).
     if is_int && (as_ghost || preview_only) {
-        return is_interior_fallback_for_ext.then_some(CarViewScope::Both);
+        return is_interior_fallback_for_ext.then_some((CarViewScope::Both, false));
     }
 
     // Skip shadow planes, lightcones, spare wheels, and premove helpers.
@@ -2145,8 +2149,12 @@ fn classify_car_mesh_scope(
     // Retail `HedgeHog3D.dll!0x1001fc70` + `0x10005bc0` + `0x10068e30`: `CGeomObjectCarSwitched`
     // starts hidden (`is_visible = 0`) and only turns on when `SwitchBox` matches `Predicate`
     // (`"on"` or `"off"`). Sections with `Switch = true` and `Predicate = NotUsed` (disabled
-    // static crew, lightpods, plates, `_lit` lamps) stay hidden — with an explicit allowance for
-    // illuminated interior display overlays (`i_display_lit` with `SwitchBox = light`).
+    // static crew, lightpods, plates, `_lit` lamps) stay hidden — with explicit allowances for:
+    // 1. Illuminated interior display overlays (`i_display_lit` with `SwitchBox = light`).
+    // 2. Toggleable interior cockpit parts (`i_steeringwheel`, `i_wiper_l`, `i_wiper_r`, `i_window_f`)
+    //    retained as `default_hidden_in_cockpit = true` so `NGPCarMenu` `Show` (`2`) can force them
+    //    visible in cockpit view (`D1-8`).
+    let mut default_hidden_in_cockpit = false;
     if let Some(ini) = car_ini
         && let Some(sec) = ini.section(&mesh.name)
         && sec.get_bool("Switch") == Some(true)
@@ -2154,18 +2162,35 @@ fn classify_car_mesh_scope(
         let pred = sec.get_unquoted("Predicate").unwrap_or("").trim();
         let sb = sec.get_unquoted("SwitchBox").unwrap_or("").trim();
         let is_int_dash_light = low == "i_display_lit" && sb.eq_ignore_ascii_case("light");
+        let is_toggleable_int_cockpit_part = !as_ghost
+            && !preview_only
+            && matches!(
+                low.as_str(),
+                "i_steeringwheel" | "i_wiper_l" | "i_wiper_r" | "i_window_f"
+            );
         if !is_int_dash_light {
             let pred_valid = pred.eq_ignore_ascii_case("on") || pred.eq_ignore_ascii_case("off");
             let is_night_extralight = !as_ghost && !preview_only && low.contains("extralight");
             if !is_night_extralight && (!pred_valid || sb.is_empty()) {
-                return None;
+                if is_toggleable_int_cockpit_part {
+                    default_hidden_in_cockpit = true;
+                } else {
+                    return None;
+                }
             }
-            let is_known_light = parsed_car_ini
-                .and_then(|c| c.light_switches.get(&low))
-                .is_some();
-            let is_cold_brakedisc = low.contains("brakedisc") && pred.eq_ignore_ascii_case("off");
-            if !is_night_extralight && !is_known_light && !is_cold_brakedisc {
-                return None;
+            if !default_hidden_in_cockpit {
+                let is_known_light = parsed_car_ini
+                    .and_then(|c| c.light_switches.get(&low))
+                    .is_some();
+                let is_cold_brakedisc =
+                    low.contains("brakedisc") && pred.eq_ignore_ascii_case("off");
+                if !is_night_extralight && !is_known_light && !is_cold_brakedisc {
+                    if is_toggleable_int_cockpit_part {
+                        default_hidden_in_cockpit = true;
+                    } else {
+                        return None;
+                    }
+                }
             }
         }
     }
@@ -2179,11 +2204,16 @@ fn classify_car_mesh_scope(
     }
 
     if is_int {
-        return Some(if is_interior_fallback_for_ext {
-            CarViewScope::Both
-        } else {
-            CarViewScope::InteriorOnly
-        });
+        return Some((
+            if default_hidden_in_cockpit {
+                CarViewScope::InteriorOnly
+            } else if is_interior_fallback_for_ext {
+                CarViewScope::Both
+            } else {
+                CarViewScope::InteriorOnly
+            },
+            default_hidden_in_cockpit,
+        ));
     }
 
     // Keep only the active tyre compound wheels.
@@ -2198,9 +2228,9 @@ fn classify_car_mesh_scope(
     }
 
     if as_ghost || preview_only || low.starts_with("e_wheel_") {
-        Some(CarViewScope::Both)
+        Some((CarViewScope::Both, false))
     } else {
-        Some(CarViewScope::ExteriorOnly)
+        Some((CarViewScope::ExteriorOnly, false))
     }
 }
 

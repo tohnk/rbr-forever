@@ -129,6 +129,18 @@ pub const TELEM_ROW_COCKPIT_WINDSCREEN: usize = 12;
 pub const TELEM_ROW_PAUSE_FREEZE_CLEAN: usize = 13;
 pub const TELEMETRY_ROW_COUNT: usize = 14;
 
+/// Snapshot of actual driven stage conditions passed from `DrivingRig` into `race_history.tsv`
+/// recording so history entries reflect the completed run rather than mutable menu cursors (`D1-13`).
+#[derive(Debug, Clone, Default)]
+pub struct DrivenRunMetadata {
+    pub auto_shift: Option<bool>,
+    pub tyre_compound: Option<String>,
+    pub damage_level: Option<String>,
+    pub weather: Option<String>,
+    pub time_of_day: Option<String>,
+    pub setup_name: Option<String>,
+}
+
 /// Global `NGPCarMenu`-compatible cockpit FOV, visibility, and offline QoL settings persisted
 /// under `[COCKPIT]` in `<saves_dir>/controls.ini`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2712,6 +2724,44 @@ impl LauncherMenu {
         attempt_token: Option<u64>,
         practice_tainted: bool,
     ) -> (bool, Option<String>) {
+        self.submit_finish_for_context_with_meta(
+            stage_spec,
+            raw_time_s,
+            penalties_s,
+            split1_s,
+            split2_s,
+            car_name,
+            car_sgc,
+            launching_profile_name,
+            replay_path,
+            damage_after_stage,
+            wear_after_stage,
+            school_trigger_result,
+            attempt_token,
+            practice_tainted,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_finish_for_context_with_meta(
+        &mut self,
+        stage_spec: &str,
+        raw_time_s: f32,
+        penalties_s: f32,
+        split1_s: Option<f32>,
+        split2_s: Option<f32>,
+        car_name: &str,
+        car_sgc: Option<&str>,
+        launching_profile_name: Option<&str>,
+        replay_path: Option<String>,
+        damage_after_stage: VehicleDamageState,
+        wear_after_stage: Option<StageWearState>,
+        school_trigger_result: Option<Result<SchoolMedal, String>>,
+        attempt_token: Option<u64>,
+        practice_tainted: bool,
+        run_meta: Option<&DrivenRunMetadata>,
+    ) -> (bool, Option<String>) {
         if practice_tainted {
             self.last_school_outcome = if matches!(self.active_run_mode, ActiveRunMode::RallySchool { .. }) {
                 Some(SchoolAttemptOutcome::PracticeOnly)
@@ -2910,19 +2960,36 @@ impl LauncherMenu {
                 split1_s,
                 split2_s,
                 penalty_s: penalties_s,
-                transmission: if self.sim_rig_config.hshifter.enabled {
+                transmission: if run_meta.and_then(|m| m.auto_shift).unwrap_or(false) {
+                    "Auto".to_string()
+                } else if self.sim_rig_config.hshifter.enabled {
                     "Manual".to_string()
                 } else {
                     "Seq".to_string()
                 },
-                tyre_compound: self.current_condition().to_string(),
-                damage_level: "Realistic".to_string(),
-                weather: self.current_condition().to_string(),
-                time_of_day: "Day".to_string(),
+                tyre_compound: run_meta
+                    .and_then(|m| m.tyre_compound.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| self.current_condition().to_string()),
+                damage_level: run_meta
+                    .and_then(|m| m.damage_level.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Realistic".to_string()),
+                weather: run_meta
+                    .and_then(|m| m.weather.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| self.current_condition().to_string()),
+                time_of_day: run_meta
+                    .and_then(|m| m.time_of_day.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Day".to_string()),
                 profile: launching_profile_name
                     .unwrap_or_else(|| self.active_profile_name())
                     .to_string(),
-                setup_name: self.setup_slot_label(),
+                setup_name: run_meta
+                    .and_then(|m| m.setup_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| self.setup_slot_label()),
             };
             let _ = self
                 .race_history
@@ -4633,9 +4700,10 @@ impl LauncherMenu {
             }
             KeyCode::KeyR => {
                 self.telemetry_config = TelemetryConfig::default();
+                self.cockpit_config = CockpitConfig::default();
                 let _ = self.persist_controls_ini();
                 self.status_message =
-                    Some("RESET TELEMETRY SETTINGS TO DEFAULTS (ALL OFF)".to_string());
+                    Some("RESET TELEMETRY & COCKPIT SETTINGS TO DEFAULTS".to_string());
                 return self.apply_controls_cmd();
             }
             KeyCode::Backspace | KeyCode::Delete => {
@@ -4951,16 +5019,17 @@ impl LauncherMenu {
             .stages
             .iter()
             .map(|s| {
-                let pb_text = self
-                    .records
-                    .get(&s.spec)
-                    .map(|r| format!("PB {}", format_stage_time(r.best_time_s)))
-                    .or_else(|| {
-                        recent_specs
-                            .iter()
-                            .any(|rs| rs.eq_ignore_ascii_case(&s.spec))
-                            .then(|| "RECENT".to_string())
-                    });
+                let is_recent = recent_specs
+                    .iter()
+                    .any(|rs| rs.eq_ignore_ascii_case(&s.spec));
+                let pb_text = match (self.records.get(&s.spec), is_recent) {
+                    (Some(r), true) => {
+                        Some(format!("RECENT · PB {}", format_stage_time(r.best_time_s)))
+                    }
+                    (Some(r), false) => Some(format!("PB {}", format_stage_time(r.best_time_s))),
+                    (None, true) => Some("RECENT".to_string()),
+                    (None, false) => None,
+                };
                 let length_text = if s.length_km > 0.05 {
                     format!("{:.1} KM", s.length_km)
                 } else {
@@ -5488,6 +5557,12 @@ impl LauncherMenu {
                                     | TELEM_ROW_RECORD_TSV
                                     | TELEM_ROW_RECORD_MOTEC
                                     | TELEM_ROW_RECORD_RATE
+                                    | TELEM_ROW_COCKPIT_FOV_OVERRIDE
+                                    | TELEM_ROW_COCKPIT_FOV_DEG
+                                    | TELEM_ROW_COCKPIT_WHEEL
+                                    | TELEM_ROW_COCKPIT_WIPERS
+                                    | TELEM_ROW_COCKPIT_WINDSCREEN
+                                    | TELEM_ROW_PAUSE_FREEZE_CLEAN
                             ) {
                                 self.handle_controls_telemetry_key(KeyCode::ArrowRight, can_resume)
                             } else if already
@@ -5526,6 +5601,26 @@ impl LauncherMenu {
         stage_spec: &str,
         stage_name: &str,
         launching_profile_name: Option<&str>,
+    ) -> PostStageResultsOverlay {
+        self.build_post_stage_results_for_car(
+            res,
+            stage_spec,
+            stage_name,
+            launching_profile_name,
+            None,
+        )
+    }
+
+    /// Builds a Post-Stage overlay resolving `CAR PB` / `CLASS PB` against the actually driven
+    /// `driven_car_sgc` (falling back to `self.current_car()` only when `None`; `D1-13`).
+    #[must_use]
+    pub fn build_post_stage_results_for_car(
+        &self,
+        res: &StageResult,
+        stage_spec: &str,
+        stage_name: &str,
+        launching_profile_name: Option<&str>,
+        driven_car_sgc: Option<&str>,
     ) -> PostStageResultsOverlay {
         let mut standings_rows = Vec::new();
         let mut bulletins = Vec::new();
@@ -5726,7 +5821,15 @@ impl LauncherMenu {
                         MenuTone::Good,
                     ));
                 }
-                if let Some(car) = self.current_car() {
+                let driven_car = driven_car_sgc
+                    .and_then(|sgc| {
+                        self.catalog
+                            .cars
+                            .iter()
+                            .find(|c| c.sgc_rel_path.eq_ignore_ascii_case(sgc))
+                    })
+                    .or_else(|| self.current_car());
+                if let Some(car) = driven_car {
                     if let Some(car_pb) = self
                         .race_history
                         .best_for_stage_and_car(stage_spec, &car.folder_name)

@@ -290,6 +290,7 @@ struct GpuDraw {
     is_player_car: bool,
     car_view_scope: CarViewScope,
     cockpit_part: crate::scene::CockpitPartKind,
+    default_hidden_in_cockpit: bool,
     start_clock_lamp: Option<bool>,
     source_prop_id: Option<u32>,
     hidden: bool,
@@ -5128,7 +5129,13 @@ impl Renderer {
                     {
                         continue;
                     }
-                    if self.cockpit_interior_mode
+                    if d.default_hidden_in_cockpit {
+                        if !(self.cockpit_interior_mode
+                            && self.cockpit_visibility.shows_in_cockpit(d.cockpit_part))
+                        {
+                            continue;
+                        }
+                    } else if self.cockpit_interior_mode
                         && self.cockpit_visibility.hides_in_cockpit(d.cockpit_part)
                     {
                         continue;
@@ -5461,7 +5468,13 @@ impl Renderer {
                 {
                     continue;
                 }
-                if self.cockpit_interior_mode
+                if d.default_hidden_in_cockpit {
+                    if !(self.cockpit_interior_mode
+                        && self.cockpit_visibility.shows_in_cockpit(d.cockpit_part))
+                    {
+                        continue;
+                    }
+                } else if self.cockpit_interior_mode
                     && self.cockpit_visibility.hides_in_cockpit(d.cockpit_part)
                 {
                     continue;
@@ -5758,7 +5771,13 @@ impl Renderer {
                 {
                     continue;
                 }
-                if self.cockpit_interior_mode
+                if d.default_hidden_in_cockpit {
+                    if !(self.cockpit_interior_mode
+                        && self.cockpit_visibility.shows_in_cockpit(d.cockpit_part))
+                    {
+                        continue;
+                    }
+                } else if self.cockpit_interior_mode
                     && self.cockpit_visibility.hides_in_cockpit(d.cockpit_part)
                 {
                     continue;
@@ -6169,12 +6188,17 @@ impl Renderer {
         for row in 0..height as usize {
             let start = row * padded_bpr as usize;
             let row_bytes = &mapped[start..start + unpadded_bpr as usize];
+            // Force opaque framebuffer alpha (`255`) for offscreen/screenshot RGBA8 readback:
+            // opaque pipelines write `s0.a * base_color.a` into color alpha, which would otherwise
+            // leave transparent checkerboard holes in saved `[F11]` PNG screenshots (`D1-7`).
             if is_bgra {
                 for px in row_bytes.as_chunks::<4>().0 {
-                    rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 }
             } else {
-                rgba.extend_from_slice(row_bytes);
+                for px in row_bytes.as_chunks::<4>().0 {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
             }
         }
         drop(mapped);
@@ -6610,6 +6634,7 @@ fn build_scene_gpu_resources(
             is_player_car: d.is_player_car,
             car_view_scope: d.car_view_scope,
             cockpit_part: d.cockpit_part,
+            default_hidden_in_cockpit: d.default_hidden_in_cockpit,
             start_clock_lamp: d.start_clock_lamp,
             source_prop_id: d.source_prop_id,
             hidden,

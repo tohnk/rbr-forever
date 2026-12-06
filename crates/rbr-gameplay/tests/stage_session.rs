@@ -374,6 +374,7 @@ fn stage_session_overrides_survive_reset_and_preserve_markers() {
                 distance_m: orig_markers.start_m + 140.0,
             },
         ],
+        control_notes: Vec::new(),
     };
     sess.apply_pacenote_overrides(&ov);
     assert_eq!(sess.markers, orig_markers, "markers must never be altered by pacenote overrides");

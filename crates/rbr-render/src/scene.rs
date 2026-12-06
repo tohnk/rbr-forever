@@ -720,6 +720,20 @@ impl CockpitVisibilityOverrides {
             CockpitPartKind::Windscreen => matches!(self.windscreen, CockpitPartVisibility::Hide),
         }
     }
+
+    /// Returns `true` when `part` is explicitly forced visible (`Show` / `2`) in cockpit view,
+    /// overriding car `.ini` `Switch=true, Predicate=NotUsed` hides (`NGPCarMenu.ini.sample:256`, `D1-8`).
+    #[must_use]
+    pub const fn shows_in_cockpit(self, part: CockpitPartKind) -> bool {
+        match part {
+            CockpitPartKind::None => false,
+            CockpitPartKind::SteeringWheel => {
+                matches!(self.steering_wheel, CockpitPartVisibility::Show)
+            }
+            CockpitPartKind::Wiper => matches!(self.wipers, CockpitPartVisibility::Show),
+            CockpitPartKind::Windscreen => matches!(self.windscreen, CockpitPartVisibility::Show),
+        }
+    }
 }
 
 /// Camera-view visibility scope for car `.sgc` surfaces (`HedgeHog3D.dll!0x1001e090`).
@@ -806,6 +820,10 @@ pub struct DrawSurface {
     pub car_view_scope: CarViewScope,
     /// Optional cockpit sub-part classification for `NGPCarMenu` visibility toggles.
     pub cockpit_part: CockpitPartKind,
+    /// True for interior toggleable cockpit meshes (`i_steeringwheel`, `i_wiper_l/r`, `i_window_f`)
+    /// authored with `Switch=true, Predicate=NotUsed`: hidden under `Default`/`Hide`, rendered
+    /// only in cockpit view when `CockpitPartVisibility::Show` (`2`) is active (`D1-8`).
+    pub default_hidden_in_cockpit: bool,
     /// Per-draw sampler UV address modes decoded from `.lbs` `flags2` (`RR-11`).
     pub uv_address_u: LbsUvAddressMode,
     pub uv_address_v: LbsUvAddressMode,
@@ -870,6 +888,7 @@ impl Default for DrawSurface {
             car_wear_flags: 0,
             car_view_scope: CarViewScope::Both,
             cockpit_part: CockpitPartKind::None,
+            default_hidden_in_cockpit: false,
             uv_address_u: LbsUvAddressMode::Repeat,
             uv_address_v: LbsUvAddressMode::Repeat,
             lamp_role: None,

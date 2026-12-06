@@ -457,6 +457,56 @@ impl DlsTriggerEntry {
         f32::from_bits(self.field2)
     }
 
+    /// Decodes `PaceNote.dll` signed centi-unit control value from the upper 16 bits of `field0`
+    /// (`PaceNote.dll!0x10033a04..0x10033a70`: `movswl 0x2(%ebx), %eax; cvtdq2ps; divss [100.0f]`).
+    #[inline]
+    #[must_use]
+    pub fn control_value(&self) -> f32 {
+        f32::from((self.field0 >> 16) as i16) / 100.0
+    }
+
+    /// Decodes a `PaceNote.dll` dynamic callout control note (`0x0fea CALLOUT_ADJUST`,
+    /// `0x0feb EMPTY_CALL`, `0x0ff5 CALLOUT_TIME`, `0x0ff6 CALLOUT_DISTANCE`) if this trigger
+    /// carries one (`D1-1`).
+    #[inline]
+    #[must_use]
+    pub fn as_control_note(&self) -> Option<DlsControlNote> {
+        let d = self.distance_m();
+        let id = self.note_id();
+        if !d.is_finite() || !matches!(id, 0x0fea | 0x0feb | 0x0ff5 | 0x0ff6) {
+            return None;
+        }
+        Some(DlsControlNote {
+            note_id: id,
+            flags: crate::pacenote::flags::sanitize_callout_flags(self.flags()),
+            distance_m: d.max(0.0),
+            value: self.control_value(),
+        })
+    }
+
+    /// Encodes a [`DlsControlNote`] back into a 12-byte `PaceNote.dll` trigger entry preserving
+    /// the signed centi-unit payload in `field0 >> 16` (`PaceNote.dll!0x10033a04`).
+    #[must_use]
+    pub fn from_control_note(cn: DlsControlNote) -> Self {
+        let clean = crate::pacenote::flags::sanitize_callout_flags(cn.flags);
+        let dist = if cn.distance_m.is_finite() {
+            cn.distance_m.max(0.0)
+        } else {
+            0.0
+        };
+        let centi = if cn.value.is_finite() {
+            (cn.value * 100.0).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+        } else {
+            0
+        };
+        let field0 = (u32::from(centi as u16) << 16) | (cn.note_id & 0xffff);
+        Self {
+            field0,
+            field1: clean,
+            field2: dist.to_bits(),
+        }
+    }
+
     /// Encodes a [`DlsCalloutNote`] into a 12-byte retail / `PaceNote.dll` trigger entry
     /// (`PaceNote.dll!0x1000ee40..0x1000ef21`, `BtbFile::writePaceNote!0x1002f687..0x1002f695`).
     ///
@@ -511,6 +561,22 @@ pub struct DlsCalloutNote {
     pub note_id: u32,
     pub flags: u32,
     pub distance_m: f32,
+}
+
+/// One decoded `PaceNote.dll` dynamic callout control note (`0x0fea CALLOUT_ADJUST`,
+/// `0x0feb EMPTY_CALL`, `0x0ff5 CALLOUT_TIME`, `0x0ff6 CALLOUT_DISTANCE`) with signed
+/// centi-unit payload (`PaceNote.dll!0x10033a04..0x10033a70`, `D1-1`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DlsControlNote {
+    pub note_id: u32,
+    pub flags: u32,
+    pub distance_m: f32,
+    /// Decoded signed parameter value (`(field0 >> 16) as i16 as f32 / 100.0`):
+    /// - `0x0fea CALLOUT_ADJUST`: deceleration `a` (m/s^2)
+    /// - `0x0ff5 CALLOUT_TIME`: lead time shift (s, signed)
+    /// - `0x0ff6 CALLOUT_DISTANCE`: lead distance shift (m, signed)
+    /// - `0x0feb EMPTY_CALL`: unused (`0.0`)
+    pub value: f32,
 }
 
 /// One named timeline/camera event inside an animation set (`local_140[14]`, 20 bytes on disk,
@@ -2003,27 +2069,16 @@ impl DlsFile {
 
     /// Extracts `PaceNote.dll` dynamic callout control notes (`0x0fea CALLOUT_ADJUST`,
     /// `0x0feb EMPTY_CALL`, `0x0ff5 CALLOUT_TIME`, `0x0ff6 CALLOUT_DISTANCE`;
-    /// `PaceNote.dll!0x10036736..0x10036fe5`) sorted ascending by driveline distance.
+    /// `PaceNote.dll!0x10033a04..0x10033a70`, `D1-1`) sorted ascending by driveline distance.
     #[must_use]
-    pub fn callout_control_notes(&self) -> Vec<DlsCalloutNote> {
+    pub fn callout_control_notes(&self) -> Vec<DlsControlNote> {
         let Some(dl) = self.driveline_set() else {
             return Vec::new();
         };
-        let mut notes: Vec<DlsCalloutNote> = dl
+        let mut notes: Vec<DlsControlNote> = dl
             .triggers
             .iter()
-            .filter_map(|t| {
-                let d = t.distance_m();
-                let id = t.note_id();
-                if !d.is_finite() || !matches!(id, 0x0fea | 0x0feb | 0x0ff5 | 0x0ff6) {
-                    return None;
-                }
-                Some(DlsCalloutNote {
-                    note_id: id,
-                    flags: crate::pacenote::flags::sanitize_callout_flags(t.flags()),
-                    distance_m: d,
-                })
-            })
+            .filter_map(DlsTriggerEntry::as_control_note)
             .collect();
         notes.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
         notes

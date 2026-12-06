@@ -553,6 +553,7 @@ impl StageSession {
             let catalog =
                 PaceNoteCatalog::load_with_options(game_root, voice_pack, pacenote_style);
             let mut pacenotes = PaceNoteScheduler::new(btb.callout_notes, catalog);
+            pacenotes.set_control_notes(btb.control_notes);
             pacenotes.set_callout_lead_s(callout_lead_s);
             let mut sess = Self::from_parts(
                 btb.info.name,
@@ -734,6 +735,10 @@ impl StageSession {
     pub fn apply_pacenote_overrides(&mut self, overrides: &StagePaceNoteOverrides) {
         self.pacenotes
             .replace_notes(overrides.notes.clone(), self.start_dist_m);
+        if !overrides.control_notes.is_empty() {
+            self.pacenotes
+                .set_control_notes(overrides.control_notes.clone());
+        }
     }
 
     fn clear_outside_assistance_and_cinematics(&mut self) {
