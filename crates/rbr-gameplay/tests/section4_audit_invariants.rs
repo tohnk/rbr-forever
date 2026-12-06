@@ -2747,9 +2747,12 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         &opts,
     );
     assert_eq!(res_reslam.summary.shift_events, 1);
-    assert_ne!(
-        res_reslam.summary.trajectory_hash_u64, res_hold.summary.trajectory_hash_u64,
-        "releasing Reverse gate must disarm lockout so a fresh slam charges wear again"
+    assert!(
+        (res_hold.summary.final_gearbox_health - 0.92).abs() < 1e-4
+            && (res_reslam.summary.final_gearbox_health - 0.84).abs() < 1e-4,
+        "releasing Reverse gate must disarm lockout so a fresh slam charges wear again (hold={}, reslam={})",
+        res_hold.summary.final_gearbox_health,
+        res_reslam.summary.final_gearbox_health
     );
 
     // 6. High-rate 600 Hz v8 replay (where even ticks run 0 physics substeps because 300 < 600):
@@ -2852,9 +2855,12 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
         res_600_hold.summary.final_fingerprint, res_hold.summary.final_fingerprint,
         "600 Hz 24-tick unbroken Reverse hold must match 300 Hz 12-tick hold (live 0.92 health) bit-for-bit"
     );
-    assert_ne!(
-        res_600_rel.summary.trajectory_hash_u64, res_600_hold.summary.trajectory_hash_u64,
-        "600 Hz zero-substep gate release must disarm Reverse lockout so a second slam pays wear"
+    assert!(
+        (res_600_hold.summary.final_gearbox_health - 0.92).abs() < 1e-4
+            && (res_600_rel.summary.final_gearbox_health - 0.84).abs() < 1e-4,
+        "600 Hz zero-substep gate release must disarm Reverse lockout so a second slam pays wear (hold={}, rel={})",
+        res_600_hold.summary.final_gearbox_health,
+        res_600_rel.summary.final_gearbox_health
     );
 
     // 7. High-rate 600 Hz and 720 Hz queued/held Reverse arbitration at input-sample boundaries:
@@ -2938,21 +2944,32 @@ fn g2_3_rpl_shift_dispatch_per_tick_and_rle_split_invariance() {
             res_same.summary.trajectory_hash_u64, res_q1.summary.trajectory_hash_u64,
             "{hz} Hz same-sample queued+held Reverse must deduplicate to 1 charge (0.92)"
         );
-        assert_ne!(
-            res_q2.summary.trajectory_hash_u64, res_q1.summary.trajectory_hash_u64,
-            "{hz} Hz two separate queued Reverse samples must diverge from single charge (0.84 vs 0.92)"
+        assert!(
+            (res_q1.summary.final_gearbox_health - 0.92).abs() < 1e-4
+                && (res_same.summary.final_gearbox_health - 0.92).abs() < 1e-4,
+            "{hz} Hz single / deduplicated Reverse charge must yield 0.92 health (q1={}, same={})",
+            res_q1.summary.final_gearbox_health,
+            res_same.summary.final_gearbox_health
         );
-        assert_eq!(
-            res_q_then_h.summary.trajectory_hash_u64, res_q2.summary.trajectory_hash_u64,
-            "{hz} Hz separate queued then fresh held Reverse must charge 2x (0.84), not merge across zero-substep ticks"
+        assert!(
+            (res_q2.summary.final_gearbox_health - 0.84).abs() < 1e-4,
+            "{hz} Hz two separate queued Reverse samples must charge 2x (0.84 vs 0.92), got {}",
+            res_q2.summary.final_gearbox_health
         );
-        assert_eq!(
-            res_h_rel_on.summary.trajectory_hash_u64, res_h_rel_before.summary.trajectory_hash_u64,
-            "{hz} Hz releasing held Reverse on the queued-Reverse sample must match releasing one zero-substep tick earlier (0.84)"
+        assert!(
+            (res_q_then_h.summary.final_gearbox_health - 0.84).abs() < 1e-4
+                && res_q_then_h.summary.trajectory_hash_u64 == res_q2.summary.trajectory_hash_u64,
+            "{hz} Hz separate queued then fresh held Reverse must charge 2x (0.84), not merge across zero-substep ticks (got {})",
+            res_q_then_h.summary.final_gearbox_health
         );
-        assert_ne!(
-            res_h_rel_on.summary.trajectory_hash_u64, res_q1.summary.trajectory_hash_u64,
-            "{hz} Hz held Reverse released on queued-Reverse sample must pay both wear charges (0.84)"
+        assert!(
+            (res_h_rel_on.summary.final_gearbox_health - 0.84).abs() < 1e-4
+                && (res_h_rel_before.summary.final_gearbox_health - 0.84).abs() < 1e-4
+                && res_h_rel_on.summary.trajectory_hash_u64
+                    == res_h_rel_before.summary.trajectory_hash_u64,
+            "{hz} Hz releasing held Reverse on the queued-Reverse sample must match releasing one zero-substep tick earlier (0.84; on={}, before={})",
+            res_h_rel_on.summary.final_gearbox_health,
+            res_h_rel_before.summary.final_gearbox_health
         );
     }
 }

@@ -2481,16 +2481,10 @@ pub fn load_ngp_shift_delta_rpm(game_root: &Path) -> f32 {
     parse_ngp_shift_delta_rpm(&doc)
 }
 
-/// Parses `[NGP] headGasketDurability` from `RichardBurnsRally.ini` (`NGP.dll!0x100735f0` `atoi`
-/// -> `0x100e7457` `cmp edi, 1; jle`, `0x100e73a0`; `ReadMe.NGP.txt:126,718`).
-///
-/// Matches C `atoi` leading-integer truncation: values `<= 1` or unparseable return `1.0`
-/// (unpatched retail behavior), and positive values `>= 2` are returned unclamped.
-#[must_use]
-pub fn parse_ngp_head_gasket_durability(doc: &IniDoc) -> f32 {
-    let Some(raw) = doc.get_unquoted("NGP", "headGasketDurability") else {
-        return 1.0;
-    };
+/// Exact C `atoi` leading-integer parser (`NGP.dll!0x100735f0` / `0x100e7457`): skips leading
+/// whitespace, consumes an optional `+`/`-` sign and consecutive ASCII digits, stops at the first
+/// non-digit suffix, and returns `0` when empty or non-numeric.
+fn parse_c_atoi(raw: &str) -> i32 {
     let s = raw.trim_start();
     let mut chars = s.chars().peekable();
     let sign = match chars.peek().copied() {
@@ -2516,9 +2510,23 @@ pub fn parse_ngp_head_gasket_durability(doc: &IniDoc) -> f32 {
         }
     }
     if !has_digit {
-        return 1.0;
+        return 0;
     }
-    let val = sign.saturating_mul(acc).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    sign.saturating_mul(acc)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// Parses `[NGP] headGasketDurability` from `RichardBurnsRally.ini` (`NGP.dll!0x100735f0` `atoi`
+/// -> `0x100e7457` `cmp edi, 1; jle`, `0x100e73a0`; `ReadMe.NGP.txt:126,718`).
+///
+/// Matches C `atoi` leading-integer truncation: values `<= 1` or unparseable return `1.0`
+/// (unpatched retail behavior), and positive values `>= 2` are returned unclamped.
+#[must_use]
+pub fn parse_ngp_head_gasket_durability(doc: &IniDoc) -> f32 {
+    let Some(raw) = doc.get_unquoted("NGP", "headGasketDurability") else {
+        return 1.0;
+    };
+    let val = parse_c_atoi(raw);
     if val <= 1 { 1.0 } else { val as f32 }
 }
 
@@ -2531,20 +2539,18 @@ pub const DEFAULT_NGP_SKID_SOUND_THRESHOLD: f32 = 1.0;
 /// `RichardBurnsRally.ini` (`NGP.dll!0x100f1510..0x100f15ee` patching `RBR!0x004d619b` &
 /// `0x004d62a6`).
 ///
-/// Each integer percentage is parsed via C `atoi` semantics (default `100` when absent),
-/// clamped to `[10, 200]`, and divided by `100.0` (so default `100` -> `1.0`).
+/// Each integer percentage is parsed via C `atoi` semantics (`NGP.dll!0x100735f0`: default `100`
+/// when key absent, `0` when present empty/non-numeric), clamped to `[10, 200]`, and divided by
+/// `100.0` (so absent -> `1.0`, `"80%"` -> `0.80`, `""`/`"abc"`/`"1e2"` -> `0.10`).
 ///
-/// Provenance: ngp_dll:0x100f1510, rbr_sse_non4gb:0x004d5fd0
+/// Provenance: ngp_dll:0x100f1510, ngp_dll:0x100735f0, rbr_sse_non4gb:0x004d5fd0
 #[must_use]
 pub fn parse_ngp_skid_sound_thresholds(doc: &IniDoc) -> (f32, f32) {
     let parse_one = |key: &str| -> f32 {
         let Some(raw) = doc.get_unquoted("NGP", key) else {
             return DEFAULT_NGP_SKID_SOUND_THRESHOLD;
         };
-        match raw.trim().parse::<f32>() {
-            Ok(v) if v.is_finite() => (v.trunc().clamp(10.0, 200.0)) / 100.0,
-            _ => DEFAULT_NGP_SKID_SOUND_THRESHOLD,
-        }
+        parse_c_atoi(raw).clamp(10, 200) as f32 / 100.0
     };
     (
         parse_one("tarmacSkidSoundThreshold"),
@@ -4222,6 +4228,20 @@ EnableEQOnCars=true
             b"[NGP]\ntarmacSkidSoundThreshold = 350\nskidSoundThreshold = 150\n",
         );
         assert_eq!(parse_ngp_skid_sound_thresholds(&high), (2.0, 1.50));
+
+        // D3-R2: C `atoi` semantics (`NGP.dll!0x100735f0`): suffix `"80%"` -> `0.80`,
+        // present empty/non-numeric/sci (`""`, `"abc"`, `"1e2"`) -> `0` -> clamped `0.10`.
+        let atoi_cases = IniDoc::parse_bytes(
+            b"[NGP]\ntarmacSkidSoundThreshold = 80%\nskidSoundThreshold = abc\n",
+        );
+        assert_eq!(parse_ngp_skid_sound_thresholds(&atoi_cases), (0.80, 0.10));
+        let atoi_sci_empty = IniDoc::parse_bytes(
+            b"[NGP]\ntarmacSkidSoundThreshold = 1e2\nskidSoundThreshold =\n",
+        );
+        assert_eq!(
+            parse_ngp_skid_sound_thresholds(&atoi_sci_empty),
+            (0.10, 0.10)
+        );
 
         // D3-1: `CarCameraDef::effective_near` uses `HedgeHog3D.dll!0x10066dc8` `clamp(0.1, 2.0)`
         // (NOT NGP's `.dls`-only `<= 0.01 -> 0.5` fix, which belongs in `rbr_formats::dls`).

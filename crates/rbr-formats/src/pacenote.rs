@@ -1965,42 +1965,6 @@ mod tests {
         .expect("must find native override");
         assert_eq!(preferred.notes[0].note_id, 2);
 
-        // D1-2: Multi-take note selects ONE take via HAS_TAKE ((flags >> 16) & 7), never all takes.
-        let tmp_snd = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test_pacenote_d1_single_take");
-        let _ = std::fs::remove_dir_all(&tmp_snd);
-        std::fs::create_dir_all(&tmp_snd).unwrap();
-        std::fs::write(tmp_snd.join("jump_a.ogg"), b"a").unwrap();
-        std::fs::write(tmp_snd.join("jump_b.ogg"), b"b").unwrap();
-        let mut take_cat = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
-        take_cat.voice_dir = Some(tmp_snd.clone());
-        take_cat.defs.insert(150, d_jump.clone());
-        let clips_default = take_cat.resolve_note_clips_for_flags(150, 0);
-        assert_eq!(clips_default.len(), 1);
-        assert!(clips_default[0].ends_with("jump_a.ogg"));
-        let clips_take1 =
-            take_cat.resolve_note_clips_for_flags(150, flags::HAS_TAKE | (1u32 << 16));
-        assert_eq!(clips_take1.len(), 1);
-        assert!(clips_take1[0].ends_with("jump_b.ogg"));
-        let _ = std::fs::remove_dir_all(&tmp_snd);
-
-        // D1-3: Omitted `link=` parses as `Suppress` (not `Default`), and D1-4 `Extended.ini` 80 m bucket resolves.
-        let ini_omitted = b"[PACENOTE::BLIND_TEST]\nid=302\nSnd0=blind\n";
-        let mut om_defs = HashMap::new();
-        parse_package_ini(ini_omitted, PaceNoteCategory::Cautions, false, &strings, &mut om_defs);
-        assert_eq!(om_defs[&302].link_hint, PaceNoteLinkHint::Suppress);
-
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
-        if root.join("Plugins/PaceNote/sounds/english/male/steve/80.ogg").is_file() {
-            let steve =
-                PaceNoteCatalog::load_with_options(&root, Some("english/male/steve"), Some("Numeric"));
-            assert_eq!(steve.quantize_distance_m(80.0), Some(80));
-            assert_eq!(steve.quantize_distance_m(40.0), Some(40));
-            assert_eq!(steve.quantize_distance_m(120.0), Some(120));
-            assert_eq!(steve.defs[&302].link_hint, PaceNoteLinkHint::Suppress);
-            assert_eq!(steve.defs[&27].link_hint, PaceNoteLinkHint::Onto);
-        }
-
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

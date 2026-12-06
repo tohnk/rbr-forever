@@ -1411,6 +1411,9 @@ impl Atmosphere {
         let prev_scatter_mode = self.scatter_mode;
         let prev_night = self.night_dusk_factor;
         let prev_sun = self.sun_to_dir;
+        // Preserve per-track `<track>/FX/scattering.h` no-op override (`Bareyo` / `Bareyo II`,
+        // `D4-11` / `D4-R2-1`) across post-load `apply_weather_preset` and `[B]` weather toggles.
+        let prev_btb_rx_fog = self.scattering.raw_use_fog && self.use_fog;
         let mut next = Self::from_weather_preset(preset);
         next.scatter_mode = prev_scatter_mode;
         next.night_dusk_factor = prev_night;
@@ -1418,10 +1421,11 @@ impl Atmosphere {
             let sun = prev_sun.normalize();
             next.sun_to_dir = sun;
             next.scattering = RetailScatteringConstants::for_btb_rx(sun);
+            next.scattering.raw_use_fog = prev_btb_rx_fog;
             next.fog_color = [0.51, 0.58, 0.66];
             next.fog_start = 0.0;
             next.fog_end = 4000.0;
-            next.use_fog = true;
+            next.use_fog = prev_btb_rx_fog;
         }
         *self = next;
     }
@@ -1990,17 +1994,37 @@ mod tests {
         assert_eq!(lbs_atmo.scatter_mode, 1);
         assert!((lbs_atmo.night_dusk_factor - 0.4).abs() < 1e-6);
 
-        // BTB stage (`scatter_mode = 2`): must preserve `scatter_mode = 2` and stage-authored sun_dir.
+        // BTB stage (`scatter_mode = 2`): must preserve `scatter_mode = 2`, stage-authored
+        // `sun_dir`, AND track-local `FX/scattering.h` fog flag (`D4-R2-1`).
         let btb_sun = Vec3::new(-0.3, 0.8, 0.5).normalize();
         let mut btb_atmo = Atmosphere {
             scatter_mode: 2,
             sun_to_dir: btb_sun,
+            use_fog: true,
+            scattering: RetailScatteringConstants::for_btb_rx(btb_sun),
             ..Atmosphere::default()
         };
         btb_atmo.apply_weather_preset(&preset);
         assert_eq!(btb_atmo.scatter_mode, 2);
         assert!((btb_atmo.sun_to_dir - btb_sun).length() < 1e-5);
         assert!((Vec3::from(btb_atmo.scattering.sun_dir_c41) - btb_sun).length() < 1e-5);
+        assert!(btb_atmo.use_fog && btb_atmo.scattering.raw_use_fog);
+
+        // No-op `<track>/FX/scattering.h` (`Bareyo` / `Bareyo II`) must stay fog-free after weather preset!
+        let mut bareyo_rx = RetailScatteringConstants::for_btb_rx(btb_sun);
+        bareyo_rx.raw_use_fog = false;
+        let mut bareyo_atmo = Atmosphere {
+            scatter_mode: 2,
+            sun_to_dir: btb_sun,
+            use_fog: false,
+            scattering: bareyo_rx,
+            ..Atmosphere::default()
+        };
+        bareyo_atmo.apply_weather_preset(&preset);
+        assert!(
+            !bareyo_atmo.use_fog && !bareyo_atmo.scattering.raw_use_fog,
+            "D4-R2-1: apply_weather_preset must preserve track-local no-op FX/scattering.h fog=false"
+        );
 
         // M8: `Atmosphere::from_weather_preset` must align `sun_to_dir` with `SunOffset`-adjusted
         // `scattering.sun_dir_c41` (non-zero `SunOffset = 1.0` shifts elevation by 20°).

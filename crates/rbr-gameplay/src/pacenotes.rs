@@ -320,7 +320,12 @@ impl PaceNoteScheduler {
         following: Option<(f32, u32)>,
         explicit_dist: Option<(f32, u32)>,
     ) -> (Option<u32>, Option<PaceNoteLink>) {
-        if self.note_is_link_suppressed(note.note_id) {
+        // Exact `PaceNote.dll!0x10033977 -> 0x100348b0 -> 0x10033e8e -> 0x100351a2` (`D1-R1`):
+        // `link=` suppresses *incoming* link targeting (`%edi`, checked in `explicit_distance_call_after`
+        // & `gap_to_following`), NEVER outgoing links/distances from the current note (`KEEP LEFT`,
+        // `KEEP RIGHT`, `KEEP MIDDLE`, etc. emit their authored `DISTANCE_CALL` and short links).
+        // Only `FINISH (22)` suppresses trailing links/distances.
+        if note.note_id == 22 {
             return (None, None);
         }
         let target_note_id = explicit_dist
@@ -1479,6 +1484,41 @@ mod tests {
                 rbr_formats::pacenote::PaceNoteLinkHint::Default
             ),
             Some(PaceNoteLink::Into)
+        );
+
+        // D1-R1: `KEEP LEFT (30)` / `KEEP MIDDLE (31)` (`link_hint == Suppress` in shipped
+        // `Extended.ini`) MUST still emit outgoing `DISTANCE_CALL (13)` and short `INTO`/`ONTO`/`AND`
+        // links toward the following non-suppressed corner (`PaceNote.dll!0x10033977 -> 0x100348b0 -> 0x100351a2`).
+        let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let keep_cat = PaceNoteCatalog::load_from_game_root(&game_root);
+        let mut sched_keep = PaceNoteScheduler::new(
+            vec![
+                DlsCalloutNote { distance_m: 100.0, note_id: 30, flags: 0 }, // KEEP LEFT
+                DlsCalloutNote { distance_m: 105.0, note_id: 13, flags: 0 }, // explicit DISTANCE_CALL
+                DlsCalloutNote { distance_m: 165.0, note_id: 2, flags: 0 },  // FIVE RIGHT (65 m -> 60/70 m)
+                DlsCalloutNote { distance_m: 300.0, note_id: 31, flags: 0 }, // KEEP MIDDLE
+                DlsCalloutNote { distance_m: 308.0, note_id: 2, flags: 0 },  // FIVE RIGHT (8 m -> INTO)
+            ],
+            keep_cat,
+        );
+        let ev_keep_dist = sched_keep.update(85.0, 20.0, 0.016);
+        let keep_left = ev_keep_dist
+            .iter()
+            .find(|e| e.hud_note.note_id == 30)
+            .expect("KEEP LEFT fired");
+        assert!(
+            keep_left.hud_note.next_gap_m.is_some(),
+            "D1-R1: KEEP LEFT followed by explicit DISTANCE_CALL (13) must emit straight distance"
+        );
+        let ev_keep_into = sched_keep.update(285.0, 20.0, 0.016);
+        let keep_mid = ev_keep_into
+            .iter()
+            .find(|e| e.hud_note.note_id == 31)
+            .expect("KEEP MIDDLE fired");
+        assert_eq!(
+            keep_mid.hud_note.next_link,
+            Some(PaceNoteLink::Into),
+            "D1-R1: KEEP MIDDLE 8 m before FIVE RIGHT must emit INTO link"
         );
     }
 }

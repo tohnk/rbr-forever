@@ -2813,16 +2813,24 @@ fn p4p3_clutch_thermal_wear_gearbox_crunch_hydrolock_and_weather_wetness() {
     }
     assert!(pt_w.stalled, "hydrolocked engine must NOT restart with ignition starter");
 
-    // 4. Severe coolant overheat (> 130 C / 403.15 K) induces progressive cylinder wear (`RBR!0x0050d870`).
-    let mut pt_oh = PowertrainState::new(&cfg);
-    let mut dmg_oh = VehicleDamageState::default();
+    // 4. Severe dry-jacket block overheat (`RBR!0x0050d870`, `D2-R2-1`: `t_low(600 K) = 60.8 kPa <
+    //    turbo charge pressure`) induces progressive cylinder head-gasket wear under combustion load.
+    let mut turbo_cfg = cfg.clone();
+    turbo_cfg.engine.is_turbo = true;
+    let mut pt_oh = PowertrainState::new(&turbo_cfg);
+    let mut dmg_oh = VehicleDamageState {
+        radiator_damage: 1.0,
+        ..VehicleDamageState::default()
+    };
+    pt_oh.engine_coolant_mass_kg = 0.0;
     pt_oh.engine_coolant_temp_k = 415.0;
-    pt_oh.engine_temp_k = 425.0;
-    for _ in 0..600 {
-        pt_oh.engine_coolant_temp_k = 415.0;
-        pt_oh.engine_omega = 5_000.0 * RAD_PER_SEC_PER_RPM;
+    pt_oh.engine_temp_k = 600.0;
+    for _ in 0..30_000 {
+        dmg_oh.engine_health = 1.0;
+        pt_oh.engine_temp_k = 600.0;
+        pt_oh.engine_omega = 5_500.0 * RAD_PER_SEC_PER_RPM;
         let _ = step_powertrain(
-            &cfg,
+            &turbo_cfg,
             &mut pt_oh,
             &mut dmg_oh,
             PowertrainStepInput {
@@ -2837,7 +2845,7 @@ fn p4p3_clutch_thermal_wear_gearbox_crunch_hydrolock_and_weather_wetness() {
     }
     assert!(
         dmg_oh.cylinder_damage.iter().all(|&c| c > 0.008),
-        "142 C coolant overheat must wear cylinders via RBR!0x0050d870: {:?}",
+        "600 K dry-block overheat must wear all 4 cylinders via RBR!0x0050d870: {:?}",
         dmg_oh.cylinder_damage
     );
 

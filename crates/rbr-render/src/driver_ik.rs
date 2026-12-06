@@ -229,9 +229,15 @@ fn apply_arm_ik_to_worlds(
         let (_, r_arm, _) = m_h_after_arm.to_scale_rotation_translation();
         let (_, r_des, _) = desired_h.to_scale_rotation_translation();
         let q_rel = r_des * r_arm.conjugate();
-        // Swing-twist decomposition: extract axial twist around `forearm_axis` and apply half.
+        // Swing-twist decomposition: extract axial twist around `forearm_axis` and apply half
+        // (guarded against 180 deg perpendicular wrist swing where `q_twist` has zero norm — `D4-R2-2`).
         let proj = forearm_axis * Vec3::new(q_rel.x, q_rel.y, q_rel.z).dot(forearm_axis);
-        let q_twist = Quat::from_xyzw(proj.x, proj.y, proj.z, q_rel.w).normalize();
+        let q_raw = Quat::from_xyzw(proj.x, proj.y, proj.z, q_rel.w);
+        let q_twist = if q_raw.length_squared() > 1e-8 {
+            q_raw.normalize()
+        } else {
+            Quat::IDENTITY
+        };
         let q_half = Quat::IDENTITY.slerp(q_twist, 0.5);
         Mat4::from_translation(e_new) * Mat4::from_quat(q_half) * Mat4::from_translation(-e_new)
     } else {

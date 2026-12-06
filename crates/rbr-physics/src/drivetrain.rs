@@ -984,6 +984,10 @@ pub struct PowertrainState {
     pub engine_temp_k: f32,
     pub engine_coolant_temp_k: f32,
     pub radiator_coolant_temp_k: f32,
+    /// Remaining live engine-jacket coolant mass (kg; boils dry above `393.15 K` per
+    /// `RBR!0x0052e400` / `0x005188a9..0x00518906` so block temp climbs into `500–600 K` after
+    /// radiator destruction — `D2-R2-1`).
+    pub engine_coolant_mass_kg: f32,
     /// Live engine oil gallery pressure (Pa) and oil-starvation / high-temp friction drag (N·m).
     pub oil_pressure_pa: f32,
     pub oil_friction_torque_nm: f32,
@@ -1101,6 +1105,7 @@ impl PowertrainState {
             engine_temp_k: 363.15,
             engine_coolant_temp_k: 353.15,
             radiator_coolant_temp_k: 345.15,
+            engine_coolant_mass_kg: cfg.engine.thermal.engine_coolant_mass_kg.max(0.5),
             oil_pressure_pa: 350_000.0,
             oil_friction_torque_nm: 0.0,
             auto_clutch_pedal: 1.0,
@@ -1156,6 +1161,21 @@ impl PowertrainState {
         self.grind_grace_timer_s = 0.0;
         self.grind_target_gear = None;
         self.last_committed_gear = None;
+    }
+
+    /// Clears transient exhaust-fuel, backfire cooldown, 4-stroke accumulator, and edge-triggered
+    /// crunch/backfire flags on Call-for-Help (`reset_to_pose(..., false)`) so stale ALS fuel never
+    /// pops at stationary idle after teleport (`D2-R2-3`).
+    pub fn reset_transient_exhaust_and_stroke_state(&mut self) {
+        self.unburned_exhaust_fuel = 0.0;
+        self.backfire_cooldown_s = 0.0;
+        self.cyl_stroke_accum = 0.0;
+        self.als_backfire_active = false;
+        self.als_backfire_intensity = 0.0;
+        self.cyl_backfire = [false; 4];
+        self.als_exhaust_energy_j = 0.0;
+        self.last_shift_crunched = false;
+        self.last_crunch_amplitude = 0.0;
     }
 
     /// Requests a gear change via RBR's dog-box actuator + 50 ms shift ignition torque cut.
@@ -2249,6 +2269,7 @@ fn step_engine_cooling(
     state: &mut PowertrainState,
     damage: &mut VehicleDamageState,
     engine_torque_nm: f32,
+    throttle: f32,
     engine_firing: bool,
     car_speed_mps: f32,
     ambient_temp_k: f32,
@@ -2263,20 +2284,43 @@ fn step_engine_cooling(
     } else {
         293.15
     };
+    let oil_fric_nm = state.oil_friction_torque_nm.max(0.0);
+    // Use gross indicated torque (before subtracting overheat piston-seizure friction drag) plus
+    // friction heat dissipation so high-temp seizure friction cannot paradoxically shut off
+    // combustion heating or cylinder gasket loading while still firing at WOT (`D2-R2-1`).
+    let gross_torque_nm = (engine_torque_nm + oil_fric_nm).max(0.0);
     let q_combustion = if engine_firing {
-        let mech_power_w = (engine_torque_nm.max(0.0) * state.engine_omega.abs()).max(0.0);
-        mech_power_w * th.dissipated_heat_fraction + 3_500.0
+        let omega = state.engine_omega.abs();
+        let gross_power_w = gross_torque_nm * omega;
+        let fric_heat_w = oil_fric_nm * omega * 0.25;
+        gross_power_w * th.dissipated_heat_fraction + fric_heat_w + 3_500.0
     } else {
         0.0
     };
 
-    // 1. Engine block -> jacket coolant heat transfer (`0x00518890` lines 146-152).
-    //    Active radiator coolant mass interpolates from `RadiatorCoolantMassUpperBound_NGP` down to
-    //    `RadiatorCoolantMassLowerBound_NGP` as radiator damage accumulates.
-    let q_eng_to_cool =
-        th.heat_transfer_coeff * th.coolant_duct_area * (state.engine_temp_k - state.engine_coolant_temp_k);
+    // 1. Engine block -> jacket coolant heat transfer (`0x005188a9..0x00518906`, `D2-R2-1`):
+    //    Once jacket coolant boils dry (`<= 0.001 kg`, `0x795e94`), block-to-coolant transfer drops
+    //    to `0` so sustained radiator destruction lets `engine_temp_k` climb into `500–600 K`.
+    let nom_cool_mass = th.engine_coolant_mass_kg.max(0.5);
+    let live_cool_mass = if state.engine_coolant_mass_kg.is_finite() {
+        state.engine_coolant_mass_kg.clamp(0.0, nom_cool_mass)
+    } else {
+        nom_cool_mass
+    };
+    let cool_frac = (live_cool_mass / nom_cool_mass).clamp(0.0, 1.0);
+    let q_eng_to_cool = if live_cool_mass > 0.001 {
+        th.heat_transfer_coeff
+            * th.coolant_duct_area
+            * cool_frac.sqrt()
+            * (state.engine_temp_k - state.engine_coolant_temp_k)
+    } else {
+        0.0
+    };
+    // Natural air convection off the engine block (~12 W/K): cools an idling/off block back to
+    // ambient while allowing even low-power NA packs (e.g. Fiat 126 ~35 kW) to reach 600 K dry.
+    let q_eng_to_air = 12.0 * (state.engine_temp_k - amb_k);
     let c_eng = (th.engine_mass_kg * 460.0).max(2_000.0);
-    let c_cool = (th.engine_coolant_mass_kg * 4_180.0).max(1_500.0);
+    let c_cool = (live_cool_mass.max(0.25) * 4_180.0).max(1_000.0);
     let rad_dmg = damage.radiator_damage.clamp(0.0, 1.0);
     let rad_mass_live = th.radiator_coolant_mass_max_kg
         + (th.radiator_coolant_mass_min_kg - th.radiator_coolant_mass_max_kg) * rad_dmg;
@@ -2288,6 +2332,7 @@ fn step_engine_cooling(
         ((state.engine_coolant_temp_k - th.thermostat_open_k) / 10.0).clamp(0.02, 1.0);
     let q_circ = th.water_pump_flow_kg_s
         * thermo_open
+        * cool_frac
         * 4_180.0
         * (state.engine_coolant_temp_k - state.radiator_coolant_temp_k);
 
@@ -2297,8 +2342,26 @@ fn step_engine_cooling(
     let q_rad_to_air =
         h_air * th.radiator_area * rad_health * (state.radiator_coolant_temp_k - amb_k);
 
+    // Retail jacket coolant boil-off above `393.15 K` (`RBR!0x0052e400`) + punctured-radiator
+    // pressurized leak (`RBR!0x00518890`, `D2-R2-1`) draining coolant dry on a smashed radiator.
+    if live_cool_mass > 0.0 {
+        let mut dm_loss = 0.0f32;
+        if state.engine_coolant_temp_k > 393.15 {
+            let excess_k = state.engine_coolant_temp_k - 393.15;
+            let boil_w = (q_eng_to_cool - q_circ).max(0.0);
+            dm_loss += (boil_w / 2.26e6 + excess_k * 0.0025) * dt;
+        }
+        if rad_dmg > 0.05 && state.engine_coolant_temp_k > 360.0 {
+            dm_loss += 0.045 * rad_dmg * rad_dmg * dt;
+        }
+        if dm_loss > 0.0 {
+            state.engine_coolant_mass_kg = (live_cool_mass - dm_loss).max(0.0);
+        }
+    }
+
     state.engine_temp_k =
-        (state.engine_temp_k + ((q_combustion - q_eng_to_cool) / c_eng) * dt).clamp(amb_k, 600.0);
+        (state.engine_temp_k + ((q_combustion - q_eng_to_cool - q_eng_to_air) / c_eng) * dt)
+            .clamp(amb_k, 600.0);
     state.engine_coolant_temp_k =
         (state.engine_coolant_temp_k + ((q_eng_to_cool - q_circ) / c_cool) * dt).clamp(amb_k, 480.0);
     state.radiator_coolant_temp_k =
@@ -2311,8 +2374,10 @@ fn step_engine_cooling(
         damage.engine_health = (damage.engine_health - excess * 0.025 * dt).clamp(0.0, 1.0);
     }
     // `RBR!0x005180d0` (`0x5185fe`) -> `0x0050d870`: roll per-cylinder head-gasket wear once per
-    // 4-stroke combustion event (`rpm / 120` Hz per cylinder) using physical peak combustion force
-    // (~25–135 kN, staying safely below `t_low(400 K) = 405.2 kN` until severe overheat > ~540 K).
+    // 4-stroke combustion event (`rpm / 120` Hz per cylinder) using retail cylinder charge pressure
+    // `(0.6 * burn_frac + 0.4) * p_manifold_pa` (`RBR!0x0050d89f..0x0050d8c1`, `0x00518333..0x00518417`:
+    // ~98 kPa WOT NA to ~280–340 kPa WOT turbo; always below `t_low(400 K) = 405.2 kPa` at normal
+    // temps, and actively blowing head gaskets during dry-block overheat `500–600 K` — `D2-R2-1`).
     let rpm = state.engine_omega.abs() * RPM_PER_RAD_PER_SEC;
     if engine_firing && rpm > 100.0 {
         state.cyl_stroke_accum += (rpm / 120.0) * dt;
@@ -2320,15 +2385,22 @@ fn step_engine_cooling(
         if strokes > 0 {
             state.cyl_stroke_accum -= strokes as f32;
             let t_block_k = state.engine_temp_k.max(state.engine_coolant_temp_k);
-            if t_block_k > 400.0 && engine_torque_nm > 10.0 {
-                let cyl_peak_force_n =
-                    25_000.0 + (engine_torque_nm.max(0.0) * 180.0).clamp(0.0, 110_000.0);
+            let thr_01 = if throttle.is_finite() {
+                throttle.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if t_block_k > 400.0 && thr_01 > 0.05 {
+                let p_atm_pa = 101_325.0f32;
+                let p_manifold_pa =
+                    p_atm_pa * (1.0 + state.boost_bar.max(0.0)) * (0.35 + 0.65 * thr_01);
+                let cyl_charge_pa = (0.6 * 0.95 + 0.4) * p_manifold_pa;
                 let dur = cfg.engine.head_gasket_durability.max(1.0);
                 for _ in 0..strokes {
                     for c in 0..4 {
                         let _ = step_cylinder_gasket_wear(
                             t_block_k,
-                            cyl_peak_force_n,
+                            cyl_charge_pa,
                             &mut damage.cylinder_damage[c],
                             &mut state.cyl_gasket_survival[c],
                             &mut state.lcg_seed,
@@ -3366,6 +3438,7 @@ pub fn step_powertrain(
         state,
         damage,
         engine_torque_nm,
+        throttle,
         engine_firing,
         car_speed_mps,
         ambient_temp_k,
@@ -4243,5 +4316,71 @@ mod rpl_damage_snapshot_tests {
             pt_shift.gear_engaged && pt_shift.current_gear == 3,
             "dead Reverse gear must not slow healthy 1st->2nd shift beyond nominal time"
         );
+
+        // D2-R2-1: Live `step_powertrain` overheat reachability on a real shipped NGP pack with
+        // `radiator_damage = 1.0`: coolant must boil dry, `engine_temp_k` must climb > 500 K,
+        // `cylinder_damage` must grow, and `[NGP] headGasketDurability = 10` must measurably reduce wear!
+        let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if let Ok(vfs) = rbr_formats::vfs::RbrVfs::open_game_root(&game_root)
+            && let Ok((pack_name, pack_src)) = crate::car_config::resolve_physics_for_car(
+                &game_root,
+                Some("Cars/XSARA/XSARA.sgc"),
+                None,
+            )
+            && let Ok(mut cfg1) = crate::car_config::CarPhysicsConfig::load(
+                &vfs,
+                &pack_name,
+                &pack_src,
+                crate::surface::StageSurface::Tarmac,
+            )
+        {
+            cfg1.engine.head_gasket_durability = 1.0;
+            let mut cfg10 = cfg1.clone();
+            cfg10.engine.head_gasket_durability = 10.0;
+            let sim_overheat = |c: &CarPhysicsConfig| -> (f32, f32, f32, [f32; 4]) {
+                let mut pt = PowertrainState::new(c);
+                pt.current_gear = 5;
+                pt.target_gear = 5;
+                pt.gear_engaged = true;
+                let cruise_omega = 5_000.0 * RAD_PER_SEC_PER_RPM;
+                let mut dmg = VehicleDamageState {
+                    radiator_damage: 1.0,
+                    ..VehicleDamageState::default()
+                };
+                let ratio = c.drive.total_ratio(5).max(1.0);
+                let w_om = cruise_omega / ratio;
+                let step_in = PowertrainStepInput {
+                    wheel_omega: [w_om; 4],
+                    car_speed_mps: 25.0,
+                    throttle: 1.0,
+                    clutch: 0.0,
+                    auto_clutch: true,
+                    dt: 0.01,
+                    ..PowertrainStepInput::default()
+                };
+                for _ in 0..16_000 {
+                    // Keep block alive and RPM steady during controlled 160 s thermal durability soak.
+                    dmg.engine_health = 1.0;
+                    pt.engine_omega = cruise_omega;
+                    step_powertrain(c, &mut pt, &mut dmg, step_in);
+                }
+                let cyl_sum: f32 = dmg.cylinder_damage.iter().sum();
+                (pt.engine_temp_k, pt.engine_coolant_mass_kg, cyl_sum, dmg.cylinder_damage)
+            };
+            let (t1, m1, cyl1, d1) = sim_overheat(&cfg1);
+            let (_, _, cyl10, d10) = sim_overheat(&cfg10);
+            assert!(
+                t1 > 550.0 && m1 < 0.01,
+                "D2-R2-1: destroyed radiator WOT must boil coolant dry and heat block > 550 K (T={t1:.1} K, mass={m1:.3} kg)"
+            );
+            assert!(
+                cyl1 > 0.05,
+                "D2-R2-1: live step_powertrain overheat must accumulate cylinder_damage (T={t1:.1} K, cyl1={cyl1:.4}, per_cyl={d1:?})"
+            );
+            assert!(
+                cyl10 < cyl1 * 0.75,
+                "D2-R2-1: headGasketDurability=10 must measurably reduce live gasket wear (dur1={cyl1:.4} {d1:?}, dur10={cyl10:.4} {d10:?})"
+            );
+        }
     }
 }

@@ -969,6 +969,10 @@ impl VehicleSim {
                 self.powertrain.cyl_gasket_survival[c] = 1.0;
             }
         }
+        if damage.radiator_damage <= 0.0 {
+            self.powertrain.engine_coolant_mass_kg =
+                self.config.engine.thermal.engine_coolant_mass_kg.max(0.5);
+        }
         for i in 0..4 {
             self.state.wheels[i].damper_fade = damage.damper_fade[i];
         }
@@ -1193,11 +1197,18 @@ impl VehicleSim {
         self.powertrain.target_gear = self.powertrain.target_gear.min(max_gear);
         self.powertrain.reset_clutch_bite_runtime();
         self.powertrain.last_shift_crunched = false;
+        self.powertrain.last_crunch_amplitude = 0.0;
+        self.powertrain.als_backfire_active = false;
+        self.powertrain.als_backfire_intensity = 0.0;
+        self.powertrain.cyl_backfire = [false; 4];
         self.state = snap.state.clone();
         self.state.gear_idx = self.powertrain.current_gear;
         self.state.target_gear = self.powertrain.target_gear;
         self.state.road_wetness = self.road_wetness;
         self.state.last_shift_crunched = false;
+        self.state.last_crunch_amplitude = 0.0;
+        self.state.als_backfire_active = false;
+        self.state.als_backfire_intensity = 0.0;
         self.state.gear_grinding = false;
         self.state.gear_grind_intensity = 0.0;
         self.state.gear_grind_pitch = 0.0;
@@ -1379,12 +1390,7 @@ impl VehicleSim {
             self.powertrain.center_diff_lock_nm = 0.0;
             self.powertrain.front_diff_lock_nm = 0.0;
             self.powertrain.rear_diff_lock_nm = 0.0;
-            self.powertrain.last_shift_crunched = false;
-            self.powertrain.last_crunch_amplitude = 0.0;
-            self.powertrain.als_backfire_active = false;
-            self.powertrain.als_backfire_intensity = 0.0;
-            self.powertrain.cyl_backfire = [false; 4];
-            self.powertrain.als_exhaust_energy_j = 0.0;
+            self.powertrain.reset_transient_exhaust_and_stroke_state();
             self.powertrain.cyl_firing = [true; 4];
             self.powertrain.reset_clutch_bite_runtime();
             self.powertrain.last_rejected_gear = None;
@@ -1933,15 +1939,26 @@ impl VehicleSim {
 
         for i in 0..4 {
             let wcfg = &self.config.wheels[i];
+            // Exact `NGP.dll!0x10041304` (`D2-R2-2`): NGP shifts `DAT_10185444`/`DAT_10185448`
+            // by `(CarcassRadius_NGP + TreadDepth_NGP) - 0.315`, NOT `SidewallHeight + RimRadius`
+            // (legacy `RimRadius = 0.24` tarmac / `0.20` gravel has no `_NGP` override and would
+            // misplace small-wheel rim floors by up to `+96 mm` on Fiat 126).
             let (center_min_r, shoulder_min_r) = compute_wheel_rim_floor_radii(
-                self.wheel_tyres[i].sidewall_height,
-                self.wheel_tyres[i].rim_radius,
+                self.wheel_tyres[i].carcass_radius,
+                self.wheel_tyres[i].tread_depth,
                 self.state.wheels[i].spin_angle,
                 self.state.damage.rim_quadrant_damage[i],
             );
-            let r_wheel = (self.wheel_tyres[i].sidewall_height + self.wheel_tyres[i].rim_radius)
-                .clamp(0.15, 0.55);
-            let rim_intact = (0.20 + (r_wheel - 0.315)).max(0.05);
+            let r_wheel = if self.wheel_tyres[i].carcass_radius.is_finite()
+                && self.wheel_tyres[i].tread_depth.is_finite()
+            {
+                (self.wheel_tyres[i].carcass_radius + self.wheel_tyres[i].tread_depth)
+                    .clamp(0.18, 0.60)
+            } else {
+                0.315
+            };
+            let rim_collapsed = (0.15 + (r_wheel - 0.315)).max(0.05);
+            let rim_intact = (0.20 + (r_wheel - 0.315)).max(rim_collapsed);
             let rim_drop = (rim_intact - center_min_r).max(0.0);
             rim_drops[i] = rim_drop;
             center_min_rs[i] = center_min_r;
@@ -2083,9 +2100,11 @@ impl VehicleSim {
             let wcfg = &self.config.wheels[i];
             let eff_r = (eff_radii[i] - rim_drops[i]).max(center_min_rs[i]);
             let rolling_r_for_tyre = if rim_bottomed[i] {
-                contact_radii[i].clamp(center_min_rs[i], wcfg.radius)
+                let hi = wcfg.radius.max(0.05);
+                let lo = center_min_rs[i].min(hi);
+                contact_radii[i].clamp(lo, hi)
             } else {
-                (wcfg.radius - rim_drops[i]).max(center_min_rs[i])
+                (wcfg.radius - rim_drops[i]).max(center_min_rs[i].min(wcfg.radius))
             };
             let t_lo = wcfg.inner_bump_pos.min(wcfg.outer_droop_pos) - 0.05;
             let t_hi = wcfg.inner_bump_pos.max(wcfg.outer_droop_pos) + 0.02;
@@ -2959,13 +2978,13 @@ impl VehicleSim {
 /// Provenance: rbr_sse_non4gb:0x005396e0, ngp_dll:0x1003f640
 #[must_use]
 pub fn compute_wheel_rim_floor_radii(
-    sidewall_h: f32,
-    rim_r: f32,
+    carcass_radius: f32,
+    tread_depth: f32,
     spin_angle: f32,
     quad_dmg: [f32; 4],
 ) -> (f32, f32) {
-    let r_wheel = if sidewall_h.is_finite() && rim_r.is_finite() {
-        (sidewall_h + rim_r).clamp(0.18, 0.60)
+    let r_wheel = if carcass_radius.is_finite() && tread_depth.is_finite() {
+        (carcass_radius + tread_depth).clamp(0.18, 0.60)
     } else {
         0.315
     };
@@ -2981,8 +3000,16 @@ pub fn compute_wheel_rim_floor_radii(
     let q0 = (q_f as usize) & 3;
     let q1 = (q0 + 1) & 3;
     let frac = (q_f - q_f.floor()).clamp(0.0, 1.0);
-    let d0 = quad_dmg[q0].clamp(0.0, 1.0);
-    let d1 = quad_dmg[q1].clamp(0.0, 1.0);
+    let d0 = if quad_dmg[q0].is_finite() {
+        quad_dmg[q0].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let d1 = if quad_dmg[q1].is_finite() {
+        quad_dmg[q1].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let dmg0 = d0 + (d1 - d0) * frac;
     let center_min = rim_intact + (rim_collapsed - rim_intact) * dmg0;
     let shoulder_min = ((1.0 - dmg0) * rim_intact).max(0.05);
@@ -4037,6 +4064,12 @@ mod snapshot_tests {
             (s_before - s_after).abs() < 0.01,
             "D2-2: shoulder_min must interpolate continuously across quadrant boundary (before={s_before}, after={s_after})"
         );
+        // D2-R2-2: Small-wheel NGP car (`Fiat 126`: carcass 0.228 + tread 0.007 = 0.235 m)
+        // must yield `center_min = 0.120 m`, and `NaN` quad_dmg must stay finite without panicking!
+        let (c_126, _) = compute_wheel_rim_floor_radii(0.228, 0.007, 0.0, [0.0; 4]);
+        assert!((c_126 - 0.120).abs() < 1e-5, "Fiat 126 rim floor must be 0.120 m, got {c_126}");
+        let (c_nan, s_nan) = compute_wheel_rim_floor_radii(0.308, 0.007, 0.0, [f32::NAN; 4]);
+        assert!(c_nan.is_finite() && s_nan.is_finite());
 
         // D2-3: Single-shoulder-only averages 0.5*(eff_r + d_s), and NaN tyre_width still probes shoulders cleanly.
         let edge_stage = mk_quad_stage(vec![

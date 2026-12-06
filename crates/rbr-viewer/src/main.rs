@@ -903,7 +903,7 @@ struct ReplayRig<A = Option<AudioEngine>> {
     upshift_rpm: [f32; 8],
     max_gear_idx: usize,
     has_turbo: bool,
-    eff_wheel_radius_m: f32,
+    wheel_radii_m: [f32; 4],
     director_active: bool,
     director_track: ReplayDirectorTrack,
     director_pose_edited: bool,
@@ -965,7 +965,7 @@ impl<A> ReplayRig<A> {
             upshift_rpm: self.upshift_rpm,
             max_gear_idx: self.max_gear_idx,
             has_turbo: self.has_turbo,
-            eff_wheel_radius_m: self.eff_wheel_radius_m,
+            wheel_radii_m: self.wheel_radii_m,
             director_active: self.director_active,
             director_track: self.director_track,
             director_pose_edited: self.director_pose_edited,
@@ -1175,10 +1175,6 @@ impl DriveCameraMode {
 
     const fn is_interior(self) -> bool {
         matches!(self, Self::Bonnet | Self::Cockpit | Self::Backseat)
-    }
-
-    const fn has_windscreen(self) -> bool {
-        matches!(self, Self::Cockpit | Self::Backseat)
     }
 
     const fn wants_virtual_mirror(self) -> bool {
@@ -2267,11 +2263,12 @@ fn parse_stage_slot_from_spec(stage_spec: &str) -> u32 {
 /// Computes per-wheel linear tread speeds (km/h) from wheel spin angles. During live playback
 /// `ReplayPlayer` supplies `pose.unwrapped_wheel_spin` (`unwrapped_spin = true`), measuring the
 /// exact same canonical cumulative wheel trajectory used for rendering even across skipped frames.
-/// Converts replay per-wheel spin deltas into tread speeds (km/h) using the car's resolved
-/// effective rolling radius (`eff_wheel_radius_m`, fallback `0.315 m`) so small-wheel NGP cars
-/// (e.g. Fiat 126 `0.235 m`, R5 GT Turbo `0.265 m`) never trigger false straight-line skid screech.
+/// Converts replay per-wheel spin deltas into tread speeds (km/h) using each corner's resolved
+/// NGP rolling radius (`CarcassRadius_NGP + TreadDepth_NGP` via `cfg.wheels[i].radius`, fallback
+/// `0.315 m`) so small-wheel & staggered NGP cars (e.g. Fiat 126 `0.235 m`, R5 GT Turbo `0.265 m`,
+/// Fiesta R2 tarmac `[0.315, 0.315, 0.295, 0.295]`) never trigger false skid screech (`D3-R1`).
 #[allow(clippy::too_many_arguments)]
-fn compute_replay_wheel_speeds_kmh_with_radius(
+fn compute_replay_wheel_speeds_kmh_with_radii(
     prev_spin: [f32; 4],
     cur_spin: [f32; 4],
     dt_s: f32,
@@ -2280,17 +2277,18 @@ fn compute_replay_wheel_speeds_kmh_with_radius(
     unwrapped_spin: bool,
     signed_motion_hint: Option<f32>,
     wheel_braked: [bool; 4],
-    eff_wheel_radius_m: f32,
+    wheel_radii_m: [f32; 4],
 ) -> [f32; 4] {
     if !dt_s.is_finite() || dt_s <= 1e-4 {
         return [fallback_speed_kmh.abs().clamp(0.0, 350.0); 4];
     }
-    let radius_m = if eff_wheel_radius_m.is_finite() && eff_wheel_radius_m > 0.05 {
-        eff_wheel_radius_m.clamp(0.15, 0.55)
-    } else {
-        0.315
-    };
     std::array::from_fn(|i| {
+        let r_raw = wheel_radii_m[i];
+        let radius_m = if r_raw.is_finite() && r_raw > 0.05 {
+            r_raw.clamp(0.15, 0.55)
+        } else {
+            0.315
+        };
         let delta = rbr_formats::replay::unwrap_replay_wheel_delta(
             prev_spin[i],
             cur_spin[i],
@@ -2316,7 +2314,7 @@ fn compute_replay_wheel_speeds_kmh(
     signed_motion_hint: Option<f32>,
     wheel_braked: [bool; 4],
 ) -> [f32; 4] {
-    compute_replay_wheel_speeds_kmh_with_radius(
+    compute_replay_wheel_speeds_kmh_with_radii(
         prev_spin,
         cur_spin,
         dt_s,
@@ -2325,7 +2323,7 @@ fn compute_replay_wheel_speeds_kmh(
         unwrapped_spin,
         signed_motion_hint,
         wheel_braked,
-        0.315,
+        [0.315; 4],
     )
 }
 
@@ -2577,7 +2575,7 @@ fn build_replay_scene_from_recording_prepared(
         replay_upshift_rpm,
         replay_max_gear_idx,
         replay_has_turbo,
-        replay_eff_wheel_radius_m,
+        replay_wheel_radii_m,
     ) = {
         let vfs_opt = match vfs_cache {
             Some(vc) => vc.get_or_open(&cli.game_root).ok().map(|(v, _)| v),
@@ -2600,9 +2598,15 @@ fn build_replay_scene_from_recording_prepared(
                 cfg.engine.upshift_rpm,
                 cfg.drive.gear_ratios.len().saturating_sub(1).max(2),
                 cfg.engine.is_turbo,
-                cfg.eff_wheel_radius.clamp(0.15, 0.55),
+                cfg.wheels.map(|w| {
+                    if w.radius.is_finite() && w.radius > 0.05 {
+                        w.radius.clamp(0.15, 0.55)
+                    } else {
+                        0.315
+                    }
+                }),
             ),
-            None => (7800.0, 0.0, [0.0; 8], 7, false, 0.315),
+            None => (7800.0, 0.0, [0.0; 8], 7, false, [0.315; 4]),
         }
     };
 
@@ -2681,7 +2685,7 @@ fn build_replay_scene_from_recording_prepared(
             upshift_rpm: replay_upshift_rpm,
             max_gear_idx: replay_max_gear_idx,
             has_turbo: replay_has_turbo,
-            eff_wheel_radius_m: replay_eff_wheel_radius_m,
+            wheel_radii_m: replay_wheel_radii_m,
             director_active: false,
             director_track,
             director_pose_edited: false,
@@ -5493,13 +5497,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             rig.cam_mode = cam_mode;
+            let dt_cam_view = resolve_camera_view_state(
+                cam_mode,
+                scene.car_ini.as_ref(),
+                None,
+                cam_mode == DriveCameraMode::TracksideTv,
+                rig.virtual_mirror_enabled && menu.hud_config.show_virtual_mirror,
+                menu.cockpit_config.visibility,
+            );
             for (wheels_fx, vel_r, dt_fx) in &drive_test_effect_frames {
                 renderer.update_effects(wheels_fx, *dt_fx);
                 renderer.update_precipitation(*dt_fx, *vel_r);
                 renderer.update_windscreen(
                     *dt_fx,
                     WindscreenOverlayInput {
-                        visible: cam_mode.has_windscreen(),
+                        visible: dt_cam_view.show_windscreen,
                         precip_intensity: rig.weather_preset.precipitation_intensity,
                         is_snow: rig.weather_preset.kind.is_snow(),
                         speed_mps: vel_r.length(),
@@ -5511,7 +5523,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             renderer.set_ui_locale(menu.build_ui_locale_labels());
-            sync_renderer_to_sim_localized(
+            sync_renderer_to_sim_with_cam(
                 &mut renderer,
                 rig,
                 None,
@@ -5519,6 +5531,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 &menu.bindings,
                 Some(&menu),
+                Some(dt_cam_view),
+                None,
             );
             let mut eye = Vec3::NAN;
             let mut target = Vec3::NAN;
@@ -9813,6 +9827,16 @@ impl ViewerApp {
         self.camera_editor = None;
         self.keys_down.clear();
         self.input_mgr.reset_steering_state();
+        // Reset smoothed chase camera so closing `[F6]` during Countdown Chase snaps cleanly
+        // back to the active Countdown/Chase pose instead of lerping through the car (`D3-R3`).
+        if let Some(rig) = self.rig.as_mut() {
+            rig.smooth_cam_eye = Vec3::NAN;
+            rig.smooth_cam_target = Vec3::NAN;
+        }
+        if let Some(rrig) = self.replay_rig.as_mut() {
+            rrig.smooth_cam_eye = Vec3::NAN;
+            rrig.smooth_cam_target = Vec3::NAN;
+        }
         self.last_frame = Instant::now();
         self.apply_camera_interior_and_editor_to_renderer();
     }
@@ -12186,6 +12210,21 @@ impl ViewerApp {
                     });
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
+                    if let Some(cam_view) = live_cam_view {
+                        renderer.update_windscreen(
+                            0.0,
+                            WindscreenOverlayInput {
+                                visible: cam_view.show_windscreen,
+                                precip_intensity: rig.weather_preset.precipitation_intensity,
+                                is_snow: rig.weather_preset.kind.is_snow(),
+                                speed_mps: rig.sim.state.forward_speed_mps,
+                                water_depth_m: rig.sim.state.water_depth_m,
+                                wiper_angle_rad: rig.sim.state.wiper_angle_rad,
+                                wipers_active: rig.sim.state.wiper_active,
+                                crack_damage: rig.sim.state.damage.windshield_damage,
+                            },
+                        );
+                    }
                     sync_renderer_to_sim_with_cam(
                         renderer,
                         rig,
@@ -12242,6 +12281,21 @@ impl ViewerApp {
                     audio.set_vehicle_paused(true);
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
+                    if let Some(cam_view) = live_cam_view {
+                        renderer.update_windscreen(
+                            0.0,
+                            WindscreenOverlayInput {
+                                visible: cam_view.show_windscreen,
+                                precip_intensity: rig.weather_preset.precipitation_intensity,
+                                is_snow: rig.weather_preset.kind.is_snow(),
+                                speed_mps: rig.sim.state.forward_speed_mps,
+                                water_depth_m: rig.sim.state.water_depth_m,
+                                wiper_angle_rad: rig.sim.state.wiper_angle_rad,
+                                wipers_active: rig.sim.state.wiper_active,
+                                crack_damage: rig.sim.state.damage.windshield_damage,
+                            },
+                        );
+                    }
                     sync_renderer_to_sim_with_cam(
                         renderer,
                         rig,
@@ -12303,6 +12357,21 @@ impl ViewerApp {
                     audio.set_music_mode(MusicMode::Off);
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
+                    if let Some(cam_view) = live_cam_view {
+                        renderer.update_windscreen(
+                            0.0,
+                            WindscreenOverlayInput {
+                                visible: cam_view.show_windscreen,
+                                precip_intensity: rig.weather_preset.precipitation_intensity,
+                                is_snow: rig.weather_preset.kind.is_snow(),
+                                speed_mps: rig.sim.state.forward_speed_mps,
+                                water_depth_m: rig.sim.state.water_depth_m,
+                                wiper_angle_rad: rig.sim.state.wiper_angle_rad,
+                                wipers_active: rig.sim.state.wiper_active,
+                                crack_damage: rig.sim.state.damage.windshield_damage,
+                            },
+                        );
+                    }
                     sync_renderer_to_sim_with_cam(
                         renderer,
                         rig,
@@ -12611,7 +12680,7 @@ impl ViewerApp {
                 let wheel_speeds_kmh = if discontinuity {
                     [pose.frame.speed_kmh.abs().clamp(0.0, 350.0); 4]
                 } else {
-                    compute_replay_wheel_speeds_kmh_with_radius(
+                    compute_replay_wheel_speeds_kmh_with_radii(
                         rrig.prev_replay_wheel_spin,
                         pose.cumulative_wheel_travel_rad,
                         frame_dt,
@@ -12620,7 +12689,7 @@ impl ViewerApp {
                         true,
                         replay_fwd_disp,
                         [false; 4],
-                        rrig.eff_wheel_radius_m,
+                        rrig.wheel_radii_m,
                     )
                 };
                 // Use recorded per-wheel contact flags when present (eliminates airborne false-grounded
@@ -20180,7 +20249,7 @@ mod tests {
                 upshift_rpm: [0.0; 8],
                 max_gear_idx: 7,
                 has_turbo: false,
-                eff_wheel_radius_m: 0.315,
+                wheel_radii_m: [0.315; 4],
                 director_active: false,
                 director_track: rbr_gameplay::ReplayDirectorTrack::default(),
                 director_pose_edited: false,
@@ -26077,7 +26146,7 @@ mod tests {
             upshift_rpm: [0.0; 8],
             max_gear_idx: 7,
             has_turbo: false,
-            eff_wheel_radius_m: 0.315,
+            wheel_radii_m: [0.315; 4],
             director_active: false,
             director_track: rbr_gameplay::ReplayDirectorTrack::default(),
             director_pose_edited: false,
@@ -26375,7 +26444,7 @@ mod tests {
             upshift_rpm: [0.0; 8],
             max_gear_idx: 7,
             has_turbo: false,
-            eff_wheel_radius_m: 0.315,
+            wheel_radii_m: [0.315; 4],
             director_active: false,
             director_track,
             director_pose_edited: false,
@@ -30195,6 +30264,36 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!(
             look_vec.length() > 5.0 && horiz_after > 0.2,
             "D1-15: SEAT PITCH from vertical must tilt cleanly off vertical without collapsing target==pos (look={look_vec:?})"
+        );
+
+        // D3-R3: Closing `[F6]` Camera Editor must reset `smooth_cam_eye`/`target` to NaN so
+        // Countdown Chase snaps cleanly instead of lerping through the car.
+        app.rig.as_mut().unwrap().smooth_cam_eye = glam::Vec3::new(1.0, 2.0, 3.0);
+        app.rig.as_mut().unwrap().smooth_cam_target = glam::Vec3::new(0.0, 1.0, 0.0);
+        app.close_camera_editor();
+        assert!(
+            app.rig.as_ref().unwrap().smooth_cam_eye.is_nan()
+                && app.rig.as_ref().unwrap().smooth_cam_target.is_nan(),
+            "D3-R3: close_camera_editor must reset smooth_cam_eye & smooth_cam_target to NaN"
+        );
+
+        // D3-R1: Per-wheel NGP rolling radii (`CarcassRadius_NGP + TreadDepth_NGP`, including
+        // small-wheel Fiat 126 `0.235 m` and staggered Fiesta R2 `[0.315, 0.315, 0.295, 0.295]`).
+        let speeds_stag = super::compute_replay_wheel_speeds_kmh_with_radii(
+            [0.0; 4],
+            [10.0; 4],
+            0.1,
+            100.0,
+            4,
+            true,
+            Some(1.0),
+            [false; 4],
+            [0.235, 0.235, 0.295, 0.295],
+        );
+        assert!(
+            (speeds_stag[0] - 100.0 * 0.235 * 3.6).abs() < 0.05
+                && (speeds_stag[2] - 100.0 * 0.295 * 3.6).abs() < 0.05,
+            "D3-R1: replay wheel speeds must use per-corner NGP radii (got {speeds_stag:?})"
         );
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }
