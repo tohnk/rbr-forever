@@ -1183,7 +1183,9 @@ pub fn load_car_into_scene_with_cache(
                 .unwrap_or("")
                 .to_ascii_lowercase();
 
-            if ini_mat_name.is_some_and(|m| m.eq_ignore_ascii_case("null")) {
+            if ini_mat_name.is_some_and(|m| m.eq_ignore_ascii_case("null"))
+                || ini_shader == "invisible"
+            {
                 continue;
             }
 
@@ -3269,6 +3271,81 @@ mod tests {
                     .iter()
                     .any(|d| d.layer == RenderLayer::Transparent && (d.shininess - 104.0).abs() < 0.5),
                 "R-6: real RenderLayer::Transparent glass draws must retain CarGlass shininess 104.0"
+            );
+        }
+    }
+
+    #[test]
+    fn retail_invisible_shader_faceblocks_are_skipped() {
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        let yaris = "Cars/YARIS_WRC18/yaris_wrc.sgc";
+        if root.join(yaris).is_file() {
+            // YARIS_WRC18 cold `e_brakedisc_{lf,rf,lb,rb}` meshes carry ONLY `FaceBlock0_Shader=Invisible`,
+            // so skipping `Invisible` emits 0 brakedisc draws instead of 4,656 placeholder indices.
+            let mut scene = SceneData::new();
+            let mut opts = CarLoadOptions::new(yaris);
+            opts.dynamic_car = true;
+            load_car_into_scene(&root, &opts, &mut scene).expect("load YARIS_WRC18");
+            let loaded_brakedisc_indices: usize = scene
+                .draws
+                .iter()
+                .filter(|d| {
+                    d.transform_slot >= BRAKEDISC_SLOT_BASE
+                        && d.transform_slot < BRAKEDISC_SLOT_BASE + 4
+                })
+                .map(|d| d.index_count as usize)
+                .sum();
+            assert_eq!(
+                loaded_brakedisc_indices, 0,
+                "YARIS_WRC18 cold brakediscs have only FaceBlock0_Shader=Invisible and must emit 0 indices"
+            );
+        }
+
+        let evo = "Cars/LANCER_EVO_X/lancer_evo_X.sgc";
+        if root.join(evo).is_file() {
+            let sgc = SgcScene::parse(&std::fs::read(root.join(evo)).expect("read lancer_evo_X.sgc"))
+                .expect("parse lancer_evo_X.sgc");
+            let ini = IniDoc::parse_bytes(
+                &std::fs::read(root.join("Cars/LANCER_EVO_X/lancer_evo_X.ini"))
+                    .expect("read lancer_evo_X.ini"),
+            );
+            let mut expected_non_inv = 0usize;
+            let mut skipped_inv = 0usize;
+            for mesh in &sgc.meshes {
+                let low = mesh.name.to_ascii_lowercase();
+                if !low.contains("brakedisc") || low.ends_with("_lit") {
+                    continue;
+                }
+                let sec = ini.section(&mesh.name);
+                for (i, fb) in mesh.face_blocks.iter().enumerate() {
+                    let count = fb.prim_count as usize * 3;
+                    let sh = sec
+                        .and_then(|s| s.get_unquoted(&format!("FaceBlock{i}_Shader")))
+                        .unwrap_or("");
+                    if sh.eq_ignore_ascii_case("invisible") {
+                        skipped_inv += count;
+                    } else {
+                        expected_non_inv += count;
+                    }
+                }
+            }
+            assert!(skipped_inv > 0 && expected_non_inv > 0);
+            let mut scene = SceneData::new();
+            let mut opts = CarLoadOptions::new(evo);
+            opts.dynamic_car = true;
+            load_car_into_scene(&root, &opts, &mut scene).expect("load LANCER_EVO_X");
+            let loaded_brakedisc_indices: usize = scene
+                .draws
+                .iter()
+                .filter(|d| {
+                    d.transform_slot >= BRAKEDISC_SLOT_BASE
+                        && d.transform_slot < BRAKEDISC_SLOT_BASE + 4
+                })
+                .map(|d| d.index_count as usize)
+                .sum();
+            assert_eq!(
+                loaded_brakedisc_indices, expected_non_inv,
+                "LANCER_EVO_X brakediscs must keep visible FaceBlock0 ({expected_non_inv}) and skip Invisible FaceBlock1 ({skipped_inv})"
             );
         }
     }
