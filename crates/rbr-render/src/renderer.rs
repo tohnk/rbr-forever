@@ -453,7 +453,8 @@ pub struct Renderer {
     shadows_enabled: bool,
     shadow_mode: ShadowMode,
     windscreen_params_override: Option<WindscreenShaderParams>,
-    culling_enabled: bool,
+    frustum_culling_enabled: bool,
+    lod_culling_enabled: bool,
     last_frame_stats: FrameRenderStats,
 
     scene_gpu: Option<SceneGpuResources>,
@@ -1402,7 +1403,8 @@ impl Renderer {
             shadows_enabled: true,
             shadow_mode: scene.shadow_mode,
             windscreen_params_override: None,
-            culling_enabled: true,
+            frustum_culling_enabled: true,
+            lod_culling_enabled: true,
             last_frame_stats: FrameRenderStats::default(),
             scene_gpu: Some(scene_gpu),
             instance_gpu_buffer,
@@ -1775,7 +1777,18 @@ impl Renderer {
 
     /// Enables or disables 6-plane AABB frustum and distance-LOD culling (enabled by default).
     pub fn set_culling_enabled(&mut self, enabled: bool) {
-        self.culling_enabled = enabled;
+        self.frustum_culling_enabled = enabled;
+        self.lod_culling_enabled = enabled;
+    }
+
+    /// Enables or disables 6-plane AABB frustum culling independently of retail distance-LOD culling.
+    pub fn set_frustum_culling_enabled(&mut self, enabled: bool) {
+        self.frustum_culling_enabled = enabled;
+    }
+
+    /// Enables or disables retail `LODIn`/`LODOut` distance culling independently of frustum culling.
+    pub fn set_lod_culling_enabled(&mut self, enabled: bool) {
+        self.lod_culling_enabled = enabled;
     }
 
     /// Returns draw/triangle submission and frustum/LOD culling telemetry from the most recent frame.
@@ -3990,7 +4003,8 @@ impl Renderer {
         if !scene_gpu.instanced_groups.is_empty() {
             self.instance_pass_slices
                 .resize(scene_gpu.instanced_groups.len(), InstancedPassSlices::default());
-            let culling = self.culling_enabled;
+            let frustum_culling = self.frustum_culling_enabled;
+            let lod_culling = self.lod_culling_enabled;
             let resolve_inst = |inst: &GpuCulledInstance| -> Option<(GpuInstance, glam::Vec3, glam::Vec3, glam::Vec3, glam::Vec3)> {
                 if let Some(pid) = inst.source_prop_id {
                     if let Some(&delta) = self.knocked_prop_deltas.get(&pid) {
@@ -4023,7 +4037,7 @@ impl Renderer {
                                 continue;
                             }
                             let bypass_chunk_aabb = ch.has_breakable_prop && has_knocked_deltas;
-                            if culling
+                            if frustum_culling
                                 && !bypass_chunk_aabb
                                 && !c_frustum
                                     .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
@@ -4038,7 +4052,7 @@ impl Renderer {
                                 let Some((gpu, bctr, bhalf, bmin, bmax)) = resolve_inst(inst) else {
                                     continue;
                                 };
-                                if culling {
+                                if lod_culling {
                                     if skip_short_c2
                                         && inst.max_draw_dist_sq > 0.0
                                         && inst.max_draw_dist_sq <= 225.0 * 225.0
@@ -4051,9 +4065,11 @@ impl Renderer {
                                     {
                                         continue;
                                     }
-                                    if !c_frustum.intersects_aabb_center_extents(bctr, bhalf) {
-                                        continue;
-                                    }
+                                }
+                                if frustum_culling
+                                    && !c_frustum.intersects_aabb_center_extents(bctr, bhalf)
+                                {
+                                    continue;
                                 }
                                 self.instance_cpu_scratch.push(gpu);
                             }
@@ -4074,7 +4090,7 @@ impl Renderer {
                         }
                         let bypass_chunk_aabb = ch.has_breakable_prop && has_knocked_deltas;
                         if !bypass_chunk_aabb {
-                            if culling
+                            if frustum_culling
                                 && !mirror_frustum
                                     .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
                             {
@@ -4084,7 +4100,7 @@ impl Renderer {
                             if ch_d2 > 420.0 * 420.0 {
                                 continue;
                             }
-                            if culling && ch.max_draw_dist_sq > 0.0 && ch_d2 > ch.max_draw_dist_sq {
+                            if lod_culling && ch.max_draw_dist_sq > 0.0 && ch_d2 > ch.max_draw_dist_sq {
                                 continue;
                             }
                         }
@@ -4096,20 +4112,22 @@ impl Renderer {
                             let Some((gpu, bctr, bhalf, bmin, bmax)) = resolve_inst(inst) else {
                                 continue;
                             };
-                            if culling && !mirror_frustum.intersects_aabb_center_extents(bctr, bhalf) {
+                            if frustum_culling
+                                && !mirror_frustum.intersects_aabb_center_extents(bctr, bhalf)
+                            {
                                 continue;
                             }
                             let d2 = aabb_distance_sq(mirror_eye, bmin, bmax);
                             if d2 > 420.0 * 420.0 {
                                 continue;
                             }
-                            if culling
+                            if lod_culling
                                 && inst.min_draw_dist_sq > 0.0
                                 && d2 < inst.min_draw_dist_sq
                             {
                                 continue;
                             }
-                            if culling
+                            if lod_culling
                                 && inst.max_draw_dist_sq > 0.0
                                 && d2 > inst.max_draw_dist_sq
                             {
@@ -4134,7 +4152,7 @@ impl Renderer {
                         }
                         let bypass_chunk_aabb = ch.has_breakable_prop && has_knocked_deltas;
                         if !bypass_chunk_aabb {
-                            if culling
+                            if frustum_culling
                                 && !face_frustum
                                     .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
                             {
@@ -4145,7 +4163,7 @@ impl Renderer {
                             if ch_d2 > env_dist_sq_cap {
                                 continue;
                             }
-                            if culling && ch.max_draw_dist_sq > 0.0 && ch_d2 > ch.max_draw_dist_sq {
+                            if lod_culling && ch.max_draw_dist_sq > 0.0 && ch_d2 > ch.max_draw_dist_sq {
                                 continue;
                             }
                         }
@@ -4157,20 +4175,22 @@ impl Renderer {
                             let Some((gpu, bctr, bhalf, bmin, bmax)) = resolve_inst(inst) else {
                                 continue;
                             };
-                            if culling && !face_frustum.intersects_aabb_center_extents(bctr, bhalf) {
+                            if frustum_culling
+                                && !face_frustum.intersects_aabb_center_extents(bctr, bhalf)
+                            {
                                 continue;
                             }
                             let d2 = aabb_distance_sq(env_cube_probe_pos, bmin, bmax);
                             if d2 > env_dist_sq_cap {
                                 continue;
                             }
-                            if culling
+                            if lod_culling
                                 && inst.min_draw_dist_sq > 0.0
                                 && d2 < inst.min_draw_dist_sq
                             {
                                 continue;
                             }
-                            if culling
+                            if lod_culling
                                 && inst.max_draw_dist_sq > 0.0
                                 && d2 > inst.max_draw_dist_sq
                             {
@@ -4191,16 +4211,16 @@ impl Renderer {
                 for ch in &g.chunks {
                     let bypass_chunk_aabb = ch.has_breakable_prop && has_knocked_deltas;
                     if !bypass_chunk_aabb {
-                        if culling
+                        if frustum_culling
                             && !main_frustum
                                 .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
                         {
                             culled_frustum += ch.inst_count;
                             continue;
                         }
-                        if (culling && ch.max_draw_dist_sq > 0.0) || !ch.has_always_lod {
+                        if (lod_culling && ch.max_draw_dist_sq > 0.0) || !ch.has_always_lod {
                             let ch_d2 = aabb_distance_sq(camera.eye, ch.bounds_min, ch.bounds_max);
-                            if culling && ch.max_draw_dist_sq > 0.0 && ch_d2 > ch.max_draw_dist_sq {
+                            if lod_culling && ch.max_draw_dist_sq > 0.0 && ch_d2 > ch.max_draw_dist_sq {
                                 culled_lod += ch.inst_count;
                                 continue;
                             }
@@ -4219,20 +4239,25 @@ impl Renderer {
                         let Some((gpu, bctr, bhalf, bmin, bmax)) = resolve_inst(inst) else {
                             continue;
                         };
-                        if culling && !main_frustum.intersects_aabb_center_extents(bctr, bhalf) {
+                        if frustum_culling
+                            && !main_frustum.intersects_aabb_center_extents(bctr, bhalf)
+                        {
                             culled_frustum += 1;
                             continue;
                         }
-                        let need_aabb_d2 = (culling
+                        let need_aabb_d2 = (lod_culling
                             && (inst.max_draw_dist_sq > 0.0 || inst.min_draw_dist_sq > 0.0))
                             || inst.lod == LodClass::Near;
                         if need_aabb_d2 {
                             let d2 = aabb_distance_sq(camera.eye, bmin, bmax);
-                            if culling && inst.min_draw_dist_sq > 0.0 && d2 < inst.min_draw_dist_sq {
+                            if lod_culling
+                                && inst.min_draw_dist_sq > 0.0
+                                && d2 < inst.min_draw_dist_sq
+                            {
                                 culled_lod += 1;
                                 continue;
                             }
-                            if culling
+                            if lod_culling
                                 && inst.max_draw_dist_sq > 0.0
                                 && d2 > inst.max_draw_dist_sq
                             {
@@ -4292,7 +4317,8 @@ impl Renderer {
             );
         }
 
-        let culling_enabled = self.culling_enabled;
+        let frustum_culling_enabled = self.frustum_culling_enabled;
+        let lod_culling_enabled = self.lod_culling_enabled;
         let car_lights = self.car_lights;
         let car_light_damage = self.car_light_damage;
         let headlight_damage = self.headlight_damage;
@@ -4401,16 +4427,18 @@ impl Renderer {
                     {
                         continue;
                     }
-                    if d.transform_slot == 0 && culling_enabled {
-                        if d.min_draw_dist_sq > 0.0
+                    if d.transform_slot == 0 {
+                        if lod_culling_enabled
+                            && d.min_draw_dist_sq > 0.0
                             && aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max)
                                 < d.min_draw_dist_sq
                         {
                             stats.shadow_draws_culled += 1;
                             continue;
                         }
-                        if !cascade_frustum
-                            .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
+                        if frustum_culling_enabled
+                            && !cascade_frustum
+                                .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
                         {
                             stats.shadow_draws_culled += 1;
                             continue;
@@ -4527,23 +4555,26 @@ impl Renderer {
                     {
                         continue;
                     }
-                    if d.transform_slot == 0 && culling_enabled {
-                        if c == 2
-                            && d.max_draw_dist_sq > 0.0
-                            && d.max_draw_dist_sq <= 225.0 * 225.0
-                        {
-                            stats.shadow_draws_culled += 1;
-                            continue;
+                    if d.transform_slot == 0 {
+                        if lod_culling_enabled {
+                            if c == 2
+                                && d.max_draw_dist_sq > 0.0
+                                && d.max_draw_dist_sq <= 225.0 * 225.0
+                            {
+                                stats.shadow_draws_culled += 1;
+                                continue;
+                            }
+                            if d.min_draw_dist_sq > 0.0
+                                && aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max)
+                                    < d.min_draw_dist_sq
+                            {
+                                stats.shadow_draws_culled += 1;
+                                continue;
+                            }
                         }
-                        if d.min_draw_dist_sq > 0.0
-                            && aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max)
-                                < d.min_draw_dist_sq
-                        {
-                            stats.shadow_draws_culled += 1;
-                            continue;
-                        }
-                        if !cascade_frustum
-                            .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
+                        if frustum_culling_enabled
+                            && !cascade_frustum
+                                .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
                         {
                             stats.shadow_draws_culled += 1;
                             continue;
@@ -4721,7 +4752,7 @@ impl Renderer {
                         continue;
                     }
                     if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
-                        if culling_enabled
+                        if frustum_culling_enabled
                             && !mirror_frustum
                                 .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
                         {
@@ -4731,13 +4762,13 @@ impl Renderer {
                         if dist_sq > 420.0 * 420.0 {
                             continue;
                         }
-                        if culling_enabled
+                        if lod_culling_enabled
                             && d.min_draw_dist_sq > 0.0
                             && dist_sq < d.min_draw_dist_sq
                         {
                             continue;
                         }
-                        if culling_enabled
+                        if lod_culling_enabled
                             && d.max_draw_dist_sq > 0.0
                             && dist_sq > d.max_draw_dist_sq
                         {
@@ -4956,7 +4987,7 @@ impl Renderer {
                                 continue;
                             }
                             if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
-                                if culling_enabled
+                                if frustum_culling_enabled
                                     && !face_frustum.intersects_aabb_center_extents(
                                         d.bounds_center,
                                         d.bounds_half,
@@ -4972,13 +5003,13 @@ impl Renderer {
                                 if dist_sq > dist_sq_cap {
                                     continue;
                                 }
-                                if culling_enabled
+                                if lod_culling_enabled
                                     && d.min_draw_dist_sq > 0.0
                                     && dist_sq < d.min_draw_dist_sq
                                 {
                                     continue;
                                 }
-                                if culling_enabled
+                                if lod_culling_enabled
                                     && d.max_draw_dist_sq > 0.0
                                     && dist_sq > d.max_draw_dist_sq
                                 {
@@ -5163,26 +5194,26 @@ impl Renderer {
                         continue;
                     }
                     if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
-                        if culling_enabled
+                        if frustum_culling_enabled
                             && !main_frustum
                                 .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
                         {
                             stats.main_draws_culled_frustum += 1;
                             continue;
                         }
-                        let need_aabb_d2 = (culling_enabled
+                        let need_aabb_d2 = (lod_culling_enabled
                             && (d.max_draw_dist_sq > 0.0 || d.min_draw_dist_sq > 0.0))
                             || d.lod == LodClass::Near;
                         if need_aabb_d2 {
                             let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
-                            if culling_enabled
+                            if lod_culling_enabled
                                 && d.min_draw_dist_sq > 0.0
                                 && dist_sq < d.min_draw_dist_sq
                             {
                                 stats.main_draws_culled_lod += 1;
                                 continue;
                             }
-                            if culling_enabled
+                            if lod_culling_enabled
                                 && d.max_draw_dist_sq > 0.0
                                 && dist_sq > d.max_draw_dist_sq
                             {
@@ -5502,26 +5533,26 @@ impl Renderer {
                     continue;
                 }
                 if d.transform_slot == 0 && d.layer != RenderLayer::Sky {
-                    if culling_enabled
+                    if frustum_culling_enabled
                         && !main_frustum
                             .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
                     {
                         stats.main_draws_culled_frustum += 1;
                         continue;
                     }
-                    let need_aabb_d2 = (culling_enabled
+                    let need_aabb_d2 = (lod_culling_enabled
                         && (d.max_draw_dist_sq > 0.0 || d.min_draw_dist_sq > 0.0))
                         || d.lod == LodClass::Near;
                     if need_aabb_d2 {
                         let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
-                        if culling_enabled
+                        if lod_culling_enabled
                             && d.min_draw_dist_sq > 0.0
                             && dist_sq < d.min_draw_dist_sq
                         {
                             stats.main_draws_culled_lod += 1;
                             continue;
                         }
-                        if culling_enabled
+                        if lod_culling_enabled
                             && d.max_draw_dist_sq > 0.0
                             && dist_sq > d.max_draw_dist_sq
                         {
@@ -5805,26 +5836,26 @@ impl Renderer {
                     continue;
                 }
                 if d.transform_slot == 0 {
-                    if culling_enabled
+                    if frustum_culling_enabled
                         && !main_frustum
                             .intersects_aabb_center_extents(d.bounds_center, d.bounds_half)
                     {
                         stats.main_draws_culled_frustum += 1;
                         continue;
                     }
-                    let need_aabb_d2 = (culling_enabled
+                    let need_aabb_d2 = (lod_culling_enabled
                         && (d.max_draw_dist_sq > 0.0 || d.min_draw_dist_sq > 0.0))
                         || d.lod == LodClass::Near;
                     if need_aabb_d2 {
                         let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
-                        if culling_enabled
+                        if lod_culling_enabled
                             && d.min_draw_dist_sq > 0.0
                             && dist_sq < d.min_draw_dist_sq
                         {
                             stats.main_draws_culled_lod += 1;
                             continue;
                         }
-                        if culling_enabled
+                        if lod_culling_enabled
                             && d.max_draw_dist_sq > 0.0
                             && dist_sq > d.max_draw_dist_sq
                         {
