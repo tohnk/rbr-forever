@@ -85,7 +85,7 @@ use rbr_physics::{
 use rbr_render::asset_cache::{FileStamp, canonicalize_key};
 use rbr_render::renderer::request_device;
 use rbr_render::{
-    AssetCache, Atmosphere, Camera, CameraPreset, CarLightDamageState, CarLoadOptions,
+    AssetCache, Camera, CameraPreset, CarLightDamageState, CarLoadOptions,
     DEFAULT_MAX_CACHE_BYTES, DetachedPanelPose, DriverAnimInput,
     DynamicPropRenderItem, EffectSurfaceKind, FenceCarCollider, HudBannerDisplay, HudBannerKind,
     HudCustomization,
@@ -2448,7 +2448,7 @@ fn build_replay_scene_from_recording_prepared(
         effective_condition,
         is_snow,
     );
-    scene.atmosphere = Atmosphere::from_weather_preset(&weather_preset);
+    scene.atmosphere.apply_weather_preset(&weather_preset);
     scene.atmosphere.night_dusk_factor = cli.night_dusk;
     let headlights_on = cli.night_dusk >= 0.45
         || effective_condition.eq_ignore_ascii_case("wet")
@@ -3503,16 +3503,25 @@ fn sync_renderer_to_sim_localized(
 
     // Sync interior crew visibility, retail `i_*` cockpit switching (`Cockpit` & `Backseat`; `RR-7`),
     // LM_Driver.ini animation, rearview mirror RTT, and 3D START_CLOCK.
-    let in_cockpit = rig.cam_mode == DriveCameraMode::Cockpit;
-    let interior_shell = matches!(
-        rig.cam_mode,
-        DriveCameraMode::Cockpit | DriveCameraMode::Backseat
-    );
+    // Force exterior rendering & disable virtual mirror during Mode-8 Rescue Helicopter and
+    // Mode-13 Car-Flip exterior cameras (`Audit C H8`).
+    let external_cinematic_cam = rig.session.is_rescue_helicopter_active()
+        || (rig.session.outside_assistance_flip_active
+            && rig.session.outside_assistance_flip_mode.is_some());
+    let in_cockpit = !external_cinematic_cam && rig.cam_mode == DriveCameraMode::Cockpit;
+    let interior_shell = !external_cinematic_cam
+        && matches!(
+            rig.cam_mode,
+            DriveCameraMode::Cockpit | DriveCameraMode::Backseat
+        );
     renderer.set_hide_driver_in_cockpit(in_cockpit);
     renderer.set_cockpit_interior_mode(interior_shell);
     let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
-    let (mirror_rtt, mirror_virtual) =
-        resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled && hud_show_mirror);
+    let (mirror_rtt, mirror_virtual) = if external_cinematic_cam {
+        (false, false)
+    } else {
+        resolve_rearview_mirror_flags(rig.cam_mode, rig.virtual_mirror_enabled && hud_show_mirror)
+    };
     renderer.set_rearview_mirror(mirror_rtt, mirror_virtual);
     let clock_state = match rig.session.phase {
         StagePhase::Countdown { remaining_s } => {
@@ -3601,7 +3610,28 @@ fn build_rbrhud_telemetry_live(
             .filter(|&r| r > 2000.0)
             .unwrap_or(0.0)
     };
+    let downshift_rpm = rig
+        .sim
+        .config
+        .engine
+        .downshift_rpm
+        .get(st.gear_idx)
+        .copied()
+        .filter(|&r| r.is_finite() && r > 0.0)
+        .unwrap_or(0.0);
     let coolant_c = (st.engine_coolant_temp_k - 273.15).clamp(40.0, 150.0);
+    let radiator_coolant_c = (st.radiator_coolant_temp_k - 273.15).clamp(20.0, 150.0);
+    let ground_speed_kph = st.linear_vel_phys.length() * 3.6;
+    let wheel_slip = st
+        .wheels
+        .iter()
+        .filter(|w| w.grounded)
+        .map(|w| w.slip_ratio.abs())
+        .filter(|v| v.is_finite())
+        .fold(0.0f32, f32::max);
+    let system_time_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(43_200.0, |d| (d.as_secs_f64().rem_euclid(86_400.0)) as f32);
     let oil_health = st
         .damage
         .engine_health
@@ -3652,11 +3682,14 @@ fn build_rbrhud_telemetry_live(
 
     let snap = RbrHudTelemetrySnapshot {
         speed_kph: st.speed_kmh,
+        ground_speed_kph,
         rpm: st.engine_rpm,
         rpm_limit: rig.sim.config.engine.rpm_limit.max(3000.0),
         gear_rbrhud: st.gear_idx.min(10) as u8,
         gear_upshift_rpm: upshift_rpm,
+        gear_downshift_rpm: downshift_rpm,
         coolant_temp_c: coolant_c,
+        radiator_coolant_temp_c: radiator_coolant_c,
         oil_temp_c: (coolant_c + 6.0).clamp(45.0, 165.0),
         oil_pressure_bar: (0.4 + 4.2 * oil_health * (st.engine_rpm / 4000.0).clamp(0.25, 1.15))
             .clamp(0.0, 6.0),
@@ -3670,6 +3703,8 @@ fn build_rbrhud_telemetry_live(
         engine_off: st.stalled || st.hydrolocked || !st.damage.is_engine_alive(),
         handbrake_on: rig.last_inputs.handbrake > 0.15,
         wheel_lock: st.wheels.iter().any(|w| w.angular_velocity.abs() < 0.5) && st.speed_kmh > 12.0,
+        wheel_slip,
+        system_time_s,
         headlights_on: st.headlights_on,
         wipers_on: st.wiper_active,
         throttle: rig.last_inputs.throttle,
@@ -3758,12 +3793,17 @@ fn build_rbrhud_telemetry_replay(
     } else {
         RbrHudPhase::InReplay
     };
+    let system_time_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(43_200.0, |d| (d.as_secs_f64().rem_euclid(86_400.0)) as f32);
     let snap = RbrHudTelemetrySnapshot {
         speed_kph: f.speed_kmh,
+        ground_speed_kph: f.speed_kmh,
         rpm: f.engine_rpm,
         rpm_limit: rrig.redline_rpm.max(3000.0),
         gear_rbrhud: f.gear_idx,
         gear_upshift_rpm: upshift_rpm,
+        system_time_s,
         turbo_pressure_bar: 1.0 + (f.throttle * (f.engine_rpm / 6500.0)).clamp(0.0, 1.0) * 1.4,
         handbrake_on: f.handbrake > 0.15,
         throttle: f.throttle,
@@ -4481,7 +4521,7 @@ fn build_scene_and_rig_prepared(
             &cli.condition,
             is_snow,
         );
-        scene.atmosphere = Atmosphere::from_weather_preset(&weather_preset);
+        scene.atmosphere.apply_weather_preset(&weather_preset);
         scene.atmosphere.night_dusk_factor = cli.night_dusk;
         let weather_wants_lights = cli.condition.eq_ignore_ascii_case("wet")
             || weather_preset_wants_headlights(weather_preset.kind);
@@ -4520,7 +4560,7 @@ fn build_scene_and_rig_prepared(
             &cli.condition,
             is_snow,
         );
-        scene.atmosphere = Atmosphere::from_weather_preset(&weather_preset);
+        scene.atmosphere.apply_weather_preset(&weather_preset);
         scene.atmosphere.night_dusk_factor = cli.night_dusk;
     }
 
@@ -10659,10 +10699,24 @@ impl ViewerApp {
                 audio.reset_stage_audio_for_state(&rig.sim.state);
             }
         }
+        let fade_alpha_after_restore = self
+            .rig
+            .as_ref()
+            .map_or(0.0, |rig| rig.session.screen_fade_alpha());
+        let heli_active_after_restore = self
+            .rig
+            .as_ref()
+            .is_some_and(|rig| rig.session.is_rescue_helicopter_active());
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.break_skid_anchors();
             renderer.invalidate_car_deformation();
             renderer.reset_triggered_characters();
+            renderer.reset_fence_cloth();
+            renderer.hide_car_flip();
+            if !heli_active_after_restore {
+                renderer.set_rescue_helicopter_state(false, 0.0, Vec3::ZERO, 0.0);
+            }
+            renderer.set_screen_fade_alpha(fade_alpha_after_restore);
             if clear_effects {
                 renderer.clear_effects();
             }
@@ -11078,6 +11132,7 @@ impl ViewerApp {
                     rrig.last_tv_cam_id = None;
                     if let Some(renderer) = self.renderer.as_mut() {
                         renderer.reset_triggered_characters();
+                        renderer.reset_fence_cloth();
                         renderer.clear_windscreen();
                     }
                 }
@@ -11824,7 +11879,10 @@ impl ViewerApp {
             }
 
             let wheel_surfs = wheel_surface_types(rig);
-            let interior = rig.cam_mode.is_interior();
+            let external_cinematic_cam = rig.session.is_rescue_helicopter_active()
+                || (rig.session.outside_assistance_flip_active
+                    && rig.session.outside_assistance_flip_mode.is_some());
+            let interior = !external_cinematic_cam && rig.cam_mode.is_interior();
             let wheel_fx = build_wheel_effect_inputs(
                 &rig.sim,
                 self.scene.car_ini.as_ref(),
@@ -11870,6 +11928,9 @@ impl ViewerApp {
                         }
                         _ => {}
                     }
+                }
+                if !rig.session.outside_assistance_flip_active {
+                    renderer.hide_car_flip();
                 }
                 // Sync Rescue Helicopter 3D rig (`SGS/rescuechopper.sgs`, `RBR!0x0049bc90`).
                 if rig.session.is_rescue_helicopter_active() {
@@ -11941,7 +12002,7 @@ impl ViewerApp {
                 renderer.update_windscreen(
                     drive_dt,
                     WindscreenOverlayInput {
-                        visible: rig.cam_mode.has_windscreen(),
+                        visible: !external_cinematic_cam && rig.cam_mode.has_windscreen(),
                         precip_intensity: rig.weather_preset.precipitation_intensity,
                         is_snow: rig.weather_preset.kind.is_snow(),
                         speed_mps: rig.sim.state.forward_speed_mps,

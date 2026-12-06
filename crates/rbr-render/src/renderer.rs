@@ -1818,6 +1818,8 @@ impl Renderer {
         self.knocked_prop_deltas.clear();
         self.reset_triggered_characters();
         self.reset_fence_cloth();
+        self.hide_car_flip();
+        self.set_rescue_helicopter_state(false, 0.0, glam::Vec3::ZERO, 0.0);
         self.rbrhud_overlay_renderer.reset_timers();
         self.screen_fade_alpha = 0.0;
         self.env_cubemap.reset_for_scene();
@@ -2449,14 +2451,9 @@ impl Renderer {
     ///
     /// Provenance: hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10067930, rbr_sse_non4gb:0x005e2850
     pub fn set_weather_preset(&mut self, preset: &TrackWeatherPreset) {
-        let prev_night = self.atmosphere.night_dusk_factor;
-        let prev_scatter_mode = self.atmosphere.scatter_mode;
-        let mut atmo = Atmosphere::from_weather_preset(preset);
-        atmo.night_dusk_factor = prev_night;
-        atmo.scatter_mode = prev_scatter_mode;
-        self.atmosphere = atmo;
+        self.atmosphere.apply_weather_preset(preset);
         self.effects_renderer
-            .set_precipitation(preset.kind.is_snow(), atmo.precipitation_intensity);
+            .set_precipitation(preset.kind.is_snow(), self.atmosphere.precipitation_intensity);
     }
 
     /// Selects the directional shadow strategy (`ShadowMode::RetailClassic` vs `ShadowMode::FullCsm`).

@@ -1202,6 +1202,25 @@ impl Atmosphere {
         }
     }
 
+    /// Applies a [`TrackWeatherPreset`] in place while preserving stage-type `scatter_mode`
+    /// (`1` = classic `.lbs` Hoffman-Preetham, `2` = BTB) and, for BTB stages (`scatter_mode == 2`),
+    /// preserving the stage-authored `sun_to_dir` and syncing `scattering.sun_dir_c41` so sun
+    /// flares stay aligned with BTB lighting (`Audit C H2 / M5`).
+    pub fn apply_weather_preset(&mut self, preset: &TrackWeatherPreset) {
+        let prev_scatter_mode = self.scatter_mode;
+        let prev_night = self.night_dusk_factor;
+        let prev_sun = self.sun_to_dir;
+        let mut next = Self::from_weather_preset(preset);
+        next.scatter_mode = prev_scatter_mode;
+        next.night_dusk_factor = prev_night;
+        if prev_scatter_mode == 2 && prev_sun.is_finite() && prev_sun.length_squared() > 1e-4 {
+            let sun = prev_sun.normalize();
+            next.sun_to_dir = sun;
+            next.scattering.sun_dir_c41 = sun.to_array();
+        }
+        *self = next;
+    }
+
     /// Converts a parsed `Maps/TrackSettings*.ini` [`TrackWeatherPreset`] into GPU-ready lighting,
     /// Hoffman-Preetham scattering, cloud dome, fog, wetness specular, and precipitation parameters
     /// (`HedgeHog3D.dll!0x100526f0`).
@@ -1736,5 +1755,32 @@ mod tests {
             sections_checked >= 500,
             "expected >= 500 shipped TrackSettings sections swept, got {sections_checked}"
         );
+    }
+
+    #[test]
+    fn audit_c_h2_apply_weather_preset_preserves_scatter_mode_and_btb_sun() {
+        let preset = TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0);
+
+        // Classic `.lbs` stage (`scatter_mode = 1`): must stay `1` after applying weather preset.
+        let mut lbs_atmo = Atmosphere {
+            scatter_mode: 1,
+            night_dusk_factor: 0.4,
+            ..Atmosphere::default()
+        };
+        lbs_atmo.apply_weather_preset(&preset);
+        assert_eq!(lbs_atmo.scatter_mode, 1);
+        assert!((lbs_atmo.night_dusk_factor - 0.4).abs() < 1e-6);
+
+        // BTB stage (`scatter_mode = 2`): must preserve `scatter_mode = 2` and stage-authored sun_dir.
+        let btb_sun = Vec3::new(-0.3, 0.8, 0.5).normalize();
+        let mut btb_atmo = Atmosphere {
+            scatter_mode: 2,
+            sun_to_dir: btb_sun,
+            ..Atmosphere::default()
+        };
+        btb_atmo.apply_weather_preset(&preset);
+        assert_eq!(btb_atmo.scatter_mode, 2);
+        assert!((btb_atmo.sun_to_dir - btb_sun).length() < 1e-5);
+        assert!((Vec3::from(btb_atmo.scattering.sun_dir_c41) - btb_sun).length() < 1e-5);
     }
 }
