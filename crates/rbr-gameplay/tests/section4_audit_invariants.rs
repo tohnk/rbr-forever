@@ -1076,6 +1076,7 @@ fn g1_5_finland_season_lookup_dnf_zero_points_and_campaign_hotseat_guards() {
             history_string_id: 0,
             nationality: 3,
         }],
+        ..AiDriverRoster::default()
     };
     let mut camp = RallyCampaign::from_season_rally(
         &rally,
@@ -3005,6 +3006,7 @@ fn g2_4_rally_campaign_carries_championship_points_across_rallies() {
             history_string_id: 0,
             nationality: 1,
         }],
+        ..AiDriverRoster::default()
     };
 
     // Rally 0: Player wins (10 pts), R. Burns P2 (8 pts).
@@ -3561,6 +3563,7 @@ fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
             history_string_id: 0,
             nationality: 1,
         }],
+        ..AiDriverRoster::default()
     };
     let mut camp = RallyCampaign::from_season_rally(
         &rally,
@@ -3809,6 +3812,7 @@ fn def_s4_1_direct_api_nan_inf_negative_hardening() {
             history_string_id: 0,
             nationality: 0,
         }],
+        ..AiDriverRoster::default()
     };
     let mut camp = RallyCampaign::from_season_rally(
         &season.rallies[0],

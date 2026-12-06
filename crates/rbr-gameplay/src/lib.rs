@@ -47,7 +47,7 @@ pub use rally::{
     HotseatDriver, HotseatMode, HotseatSession, RallyCampaign, RallyStageEntry,
     SERVICE_OVERNIGHT_MINUTES, SERVICE_OVERTIME_PENALTY_PER_MIN_S, SERVICE_PRE_RALLY_MINUTES,
     SERVICE_SHORT_MINUTES, ServiceParkSession, ServiceRepairItem, StandingEntry,
-    retail_ai_par_multiplier, retail_service_after_minutes,
+    retail_ai_par_multiplier, retail_service_after_minutes, synthesize_stage_par_time_s,
 };
 pub use replay_session::{
     ReplayPlayer, ReplayPose, ReplayRecorder, ReplayResetKind, ReplayTimelineSummary,

@@ -239,23 +239,76 @@ pub fn decode_utf8_or_cp1252(bytes: &[u8]) -> String {
     out
 }
 
-/// Roster of AI rally drivers loaded from `Misc/ai/aidrv.ini` or `Misc/ai/themes/*_aidrv.tsv`.
+/// Retail team-to-car-slot mapping (`RBR!0x005d1080`): 7 teams × 2 drivers map to car slots
+/// `[0, 1, 3, 4, 5, 6, 7]`, skipping Slot `2` (`MG ZR` in stock `aidrv.ini`).
+pub const AI_TEAM_CAR_SLOTS: [usize; 7] = [0, 1, 3, 4, 5, 6, 7];
+
+/// Retail 21-entry driver/manager nationality enum (`0..=20`) mapped to `bstrings.*` keys
+/// (`RBR!0x005bc8e0` `CSeasonCompetitorDataUI`).
+pub const AI_NATIONALITY_BSTRING_KEYS: [&str; 21] = [
+    "N_SE", "N_NO", "N_US", "N_UK", "N_JP", "N_HU", "N_FR", "N_GE", "N_IT", "N_PO", "N_UR",
+    "N_DA", "N_FI", "N_BE", "N_ES", "N_SC", "N_SP", "N_WA", "N_AR", "N_BZ", "N_RU",
+];
+
+/// Valid RSF `*_aitimes.tsv` difficulty slider levels in ascending order (`0` easiest .. `33` fastest).
+pub const AI_THEME_DIFFICULTY_LEVELS: [u8; 12] = [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33];
+
+/// Default RSF `*_aitimes.tsv` difficulty slider level (mid-pack balanced pace).
+pub const DEFAULT_AI_THEME_DIFFICULTY: u8 = 18;
+
+/// One AI rally team profile parsed from `Misc/ai/aidrv.ini` or `Misc/ai/themes/*_aidrv.tsv`
+/// (`RBR!0x005d6e70`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiTeamProfile {
+    pub name: String,
+    pub budget: u8,
+    pub manager_style: u8,
+    pub mechanics_count: u8,
+    pub engineering_skill: u8,
+    pub tech_specialities: Vec<u8>,
+    pub tech_difficulties: Vec<u8>,
+    pub history_string_id: i32,
+    pub manager_nationality: u8,
+    pub manager_name: String,
+}
+
+/// One AI car rating slot (`0..=7`) parsed from `Misc/ai/aidrv.ini` or `*_aidrv.tsv`
+/// (`RBR!0x005cd020`), including RSF `; CarID <u32>` comment metadata when present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiCarProfile {
+    pub car_id: Option<u32>,
+    pub name: String,
+    pub control: u8,
+    pub power: u8,
+    pub handling: u8,
+    pub durability: u8,
+}
+
+/// Roster of AI rally drivers, teams, and cars loaded from `Misc/ai/aidrv.ini` or
+/// `Misc/ai/themes/*_aidrv.tsv` (`RBR!0x005cb670`, `0x005d1080`).
 #[derive(Debug, Clone, Default)]
 pub struct AiDriverRoster {
     pub drivers: Vec<AiDriverProfile>,
+    pub teams: Vec<AiTeamProfile>,
+    pub cars: Vec<AiCarProfile>,
 }
 
 impl AiDriverRoster {
-    /// Parses `Misc/ai/aidrv.ini` or RSF `Misc/ai/themes/*_aidrv.tsv` (`14` drivers in stock/themed
-    /// RBR/RSF), honoring retail's `$` EOF sentinel (`RBR!0x005cb6a5`) and UTF-8/CP1252 decoding.
+    /// Parses `Misc/ai/aidrv.ini` or RSF `Misc/ai/themes/*_aidrv.tsv` (`14` drivers, `7` teams,
+    /// `8` cars in stock/themed RBR/RSF), honoring retail's `$` EOF sentinel (`RBR!0x005cb6a5`),
+    /// `; CarID <u32>` comments, and UTF-8/CP1252 decoding.
     pub fn parse_bytes(bytes: &[u8]) -> Result<Self> {
         let full_text = decode_utf8_or_cp1252(bytes);
         let text = full_text.split('$').next().unwrap_or(&full_text);
-        let mut lines = Vec::new();
+        let mut lines: Vec<(String, Option<u32>)> = Vec::new();
+        let mut pending_car_id: Option<u32> = None;
         for raw in text.lines() {
+            if let Some(id) = parse_car_id_comment(raw) {
+                pending_car_id = Some(id);
+            }
             let trimmed = raw.split(';').next().unwrap_or("").trim();
             if !trimmed.is_empty() {
-                lines.push(trimmed.to_string());
+                lines.push((trimmed.to_string(), pending_car_id.take()));
             }
         }
         if lines.is_empty() {
@@ -264,30 +317,30 @@ impl AiDriverRoster {
                 detail: "empty AI driver file".to_string(),
             });
         }
-        let count: usize = lines[0].parse().map_err(|_| FormatError::Syntax {
+        let count: usize = lines[0].0.parse().map_err(|_| FormatError::Syntax {
             format: "aidrv.ini",
             line: 1,
-            detail: format!("expected driver count, got '{}'", lines[0]),
+            detail: format!("expected driver count, got '{}'", lines[0].0),
         })?;
         let avail_drivers = lines.len().saturating_sub(1) / 14;
         let actual_count = count.min(avail_drivers);
         let mut drivers = Vec::with_capacity(actual_count);
         let mut cursor = 1usize;
         for _ in 0..actual_count {
-            let name = lines[cursor].clone();
-            let photo_id = lines[cursor + 1].parse::<i32>().unwrap_or(0);
-            let technique = lines[cursor + 2].parse::<u8>().unwrap_or(3);
-            let temperament = lines[cursor + 3].parse::<u8>().unwrap_or(0);
-            let gravel_skill = lines[cursor + 4].parse::<u8>().unwrap_or(3);
-            let tarmac_skill = lines[cursor + 5].parse::<u8>().unwrap_or(3);
-            let snow_skill = lines[cursor + 6].parse::<u8>().unwrap_or(3);
-            let wet_skill = lines[cursor + 7].parse::<u8>().unwrap_or(3);
-            let speed = lines[cursor + 8].parse::<u8>().unwrap_or(3);
-            let endurance = lines[cursor + 9].parse::<u8>().unwrap_or(3);
-            let physical_condition = lines[cursor + 10].parse::<u8>().unwrap_or(9);
-            let history_string_id = lines[cursor + 11].parse::<i32>().unwrap_or(0);
-            let nationality = lines[cursor + 12].parse::<u8>().unwrap_or(0);
-            let codriver = lines[cursor + 13].clone();
+            let name = lines[cursor].0.clone();
+            let photo_id = lines[cursor + 1].0.parse::<i32>().unwrap_or(0);
+            let technique = lines[cursor + 2].0.parse::<u8>().unwrap_or(3);
+            let temperament = lines[cursor + 3].0.parse::<u8>().unwrap_or(0);
+            let gravel_skill = lines[cursor + 4].0.parse::<u8>().unwrap_or(3);
+            let tarmac_skill = lines[cursor + 5].0.parse::<u8>().unwrap_or(3);
+            let snow_skill = lines[cursor + 6].0.parse::<u8>().unwrap_or(3);
+            let wet_skill = lines[cursor + 7].0.parse::<u8>().unwrap_or(3);
+            let speed = lines[cursor + 8].0.parse::<u8>().unwrap_or(3);
+            let endurance = lines[cursor + 9].0.parse::<u8>().unwrap_or(3);
+            let physical_condition = lines[cursor + 10].0.parse::<u8>().unwrap_or(9);
+            let history_string_id = lines[cursor + 11].0.parse::<i32>().unwrap_or(0);
+            let nationality = lines[cursor + 12].0.parse::<u8>().unwrap_or(0);
+            let codriver = lines[cursor + 13].0.clone();
             cursor += 14;
             drivers.push(AiDriverProfile {
                 name,
@@ -306,13 +359,1009 @@ impl AiDriverRoster {
                 nationality,
             });
         }
-        Ok(Self { drivers })
+
+        // Section 2: Teams (`RBR!0x005d6e70`). Optional for compact synthetic fixtures.
+        let mut teams = Vec::new();
+        if cursor < lines.len()
+            && let Ok(team_count) = lines[cursor].0.parse::<usize>()
+        {
+            cursor += 1;
+            let capped = team_count.min(64);
+            for _ in 0..capped {
+                if cursor + 9 >= lines.len() {
+                    break;
+                }
+                let name = lines[cursor].0.clone();
+                let budget = lines[cursor + 1].0.parse::<u8>().unwrap_or(3);
+                let manager_style = lines[cursor + 2].0.parse::<u8>().unwrap_or(1);
+                let mechanics_count = lines[cursor + 3].0.parse::<u8>().unwrap_or(5);
+                let engineering_skill = lines[cursor + 4].0.parse::<u8>().unwrap_or(3);
+                let num_spec = lines[cursor + 5].0.parse::<usize>().unwrap_or(0);
+                cursor += 6;
+                let tech_specialities = if num_spec > 0 && cursor < lines.len() {
+                    let parts = lines[cursor]
+                        .0
+                        .split_whitespace()
+                        .filter_map(|t| t.parse::<u8>().ok())
+                        .collect();
+                    cursor += 1;
+                    parts
+                } else {
+                    Vec::new()
+                };
+                if cursor >= lines.len() {
+                    break;
+                }
+                let num_diff = lines[cursor].0.parse::<usize>().unwrap_or(0);
+                cursor += 1;
+                let tech_difficulties = if num_diff > 0 && cursor < lines.len() {
+                    let parts = lines[cursor]
+                        .0
+                        .split_whitespace()
+                        .filter_map(|t| t.parse::<u8>().ok())
+                        .collect();
+                    cursor += 1;
+                    parts
+                } else {
+                    Vec::new()
+                };
+                if cursor + 2 >= lines.len() {
+                    break;
+                }
+                let history_string_id = lines[cursor].0.parse::<i32>().unwrap_or(0);
+                let manager_nationality = lines[cursor + 1].0.parse::<u8>().unwrap_or(0);
+                let manager_name = lines[cursor + 2].0.clone();
+                cursor += 3;
+                teams.push(AiTeamProfile {
+                    name,
+                    budget,
+                    manager_style,
+                    mechanics_count,
+                    engineering_skill,
+                    tech_specialities,
+                    tech_difficulties,
+                    history_string_id,
+                    manager_nationality,
+                    manager_name,
+                });
+            }
+        }
+
+        // Section 3: Cars (`RBR!0x005cd020`, 8 slots `0..=7`). Optional for compact synthetic fixtures.
+        let mut cars = Vec::new();
+        if cursor < lines.len()
+            && let Ok(car_count) = lines[cursor].0.parse::<usize>()
+        {
+            cursor += 1;
+            let capped = car_count.min(64);
+            for _ in 0..capped {
+                if cursor + 4 >= lines.len() {
+                    break;
+                }
+                let (ref name, car_id) = lines[cursor];
+                let control = lines[cursor + 1].0.parse::<u8>().unwrap_or(3);
+                let power = lines[cursor + 2].0.parse::<u8>().unwrap_or(3);
+                let handling = lines[cursor + 3].0.parse::<u8>().unwrap_or(3);
+                let durability = lines[cursor + 4].0.parse::<u8>().unwrap_or(3);
+                cursor += 5;
+                cars.push(AiCarProfile {
+                    car_id,
+                    name: name.clone(),
+                    control,
+                    power,
+                    handling,
+                    durability,
+                });
+            }
+        }
+
+        Ok(Self {
+            drivers,
+            teams,
+            cars,
+        })
+    }
+
+    /// Maps 0-based driver index to their retail `(team, car)` assignment (`RBR!0x005d1080`:
+    /// 2 drivers per team, teams `0..7` assigned to car slots `[0, 1, 3, 4, 5, 6, 7]` skipping Slot 2).
+    #[must_use]
+    pub fn driver_team_and_car(
+        &self,
+        driver_idx: usize,
+    ) -> (Option<&AiTeamProfile>, Option<&AiCarProfile>) {
+        let team_idx = driver_idx / 2;
+        let team = self.teams.get(team_idx);
+        let car = AI_TEAM_CAR_SLOTS
+            .get(team_idx)
+            .and_then(|&slot| self.cars.get(slot))
+            .or_else(|| self.cars.get(team_idx));
+        (team, car)
     }
 
     pub fn load_from_misc_rbz(game_root: &Path) -> Result<Self> {
         let bytes = read_rbz_entry(&game_root.join("misc.rbz"), "Misc/ai/aidrv.ini")?;
         Self::parse_bytes(&bytes)
     }
+}
+
+fn parse_car_id_comment(raw_line: &str) -> Option<u32> {
+    let trimmed = raw_line.trim_start();
+    let after_semi = trimmed.strip_prefix(';')?;
+    let rest = after_semi.trim_start();
+    let lower = rest.to_ascii_lowercase();
+    let after_key = lower.strip_prefix("carid")?;
+    let tail = after_key.trim_start_matches([' ', '\t', ':', '=']);
+    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+/// One driver temperament row from `Misc/ai/ai.ini` (`0=Aggressive..4=Perfectionist`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AiTemperamentParams {
+    pub accident_chance: f32,
+    pub inspired_chance: f32,
+    pub mood_resist: [f32; 5],
+}
+
+/// One mistake severity tier from `Misc/ai/ai.ini` (`0x005cc230`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AiMistakeType {
+    pub max_roll: u8,
+    pub desc_string_id: i32,
+    pub min_penalty_s: f32,
+    pub max_penalty_s: f32,
+    pub light_dmg_prob: u8,
+    pub med_dmg_prob: u8,
+    pub heavy_dmg_prob: u8,
+    pub injury_delta: i8,
+}
+
+/// One of the 3 sections for a classic stage inside `Misc/ai/ai.ini` / `*_ai.tsv` (`RBR!0x005cb2b0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AiTrackSection {
+    /// Cumulative PAR time at the end of this section (`None` for `#SPLIT1_TIME#`/`#SPLIT2_TIME#`/`#FINISH_TIME#` templates).
+    pub par_cum_s: Option<f32>,
+    /// Retail material index: `0 = Gravel`, `1 = Tarmac`, `2 = Ice/Snow`.
+    pub material: u8,
+    /// Two `(check_type, check_value)` pairs (`type: 0=Curves, 1=Rough, 2=Obstacles, 3=Straights`; `val: 1..=5`).
+    pub checks: [(u8, u8); 2],
+    pub acc_table: u8,
+}
+
+/// One 3-section stage block inside `Misc/ai/ai.ini` / `*_ai.tsv`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AiTrackConfig {
+    pub stage_id: u32,
+    pub default_wet: bool,
+    pub sections: [AiTrackSection; 3],
+}
+
+impl AiTrackConfig {
+    /// Returns the 3 per-section PAR durations `(s1, s2 - s1, finish - s2)` (`RBR!0x005cb444`)
+    /// when all 3 cumulative PAR times are concrete and monotonic.
+    #[must_use]
+    pub fn sector_par_durations_s(&self) -> Option<[f32; 3]> {
+        let c0 = self.sections[0].par_cum_s?;
+        let c1 = self.sections[1].par_cum_s?;
+        let c2 = self.sections[2].par_cum_s?;
+        if !(c0.is_finite() && c1.is_finite() && c2.is_finite() && c0 > 0.0 && c1 > c0 && c2 > c1)
+        {
+            return None;
+        }
+        Some([c0, c1 - c0, c2 - c1])
+    }
+}
+
+/// Master retail AI simulation table parsed from `Misc/ai/ai.ini` or RSF `*_ai.tsv`
+/// (`RBR!0x005caa70`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiSimConfig {
+    pub mistake_table: [[u8; 18]; 5],
+    pub skill_check_modifiers: [i8; 5],
+    pub par_time_low: [f32; 5],
+    pub par_time_high: [f32; 5],
+    pub tech_speciality_ignore_pct: u8,
+    pub temperaments: [AiTemperamentParams; 5],
+    pub mistake_types: Vec<AiMistakeType>,
+    /// `CAICarDmgPenaltyTable` (`RBR!0x005c9240`): `(damage_sum, penalty_s)`.
+    pub damage_penalties: Vec<(u32, f32)>,
+    pub tracks: BTreeMap<u32, AiTrackConfig>,
+}
+
+impl Default for AiSimConfig {
+    /// Authentic stock `Misc/ai/ai.ini` defaults so synthetic tests and fallbacks match retail RBR.
+    fn default() -> Self {
+        Self {
+            mistake_table: [
+                [20, 15, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 1, 1, 1, 1, 1, 1],
+                [25, 25, 23, 20, 17, 15, 12, 10, 8, 7, 5, 3, 2, 1, 1, 1, 1, 1],
+                [30, 30, 29, 26, 23, 20, 17, 13, 10, 9, 7, 5, 3, 2, 1, 1, 1, 1],
+                [35, 35, 30, 27, 25, 23, 20, 17, 15, 12, 10, 7, 5, 4, 3, 2, 1, 1],
+                [45, 40, 35, 30, 27, 25, 23, 22, 20, 18, 15, 13, 10, 8, 5, 3, 2, 1],
+            ],
+            skill_check_modifiers: [-3, -1, 0, 1, 3],
+            par_time_low: [-0.05, -0.11, -0.15, -0.22, -0.30],
+            par_time_high: [4.225, 2.425, 0.975, 0.50, 0.20],
+            tech_speciality_ignore_pct: 50,
+            temperaments: [
+                AiTemperamentParams {
+                    accident_chance: 1.6,
+                    inspired_chance: 3.5,
+                    mood_resist: [0.0, 0.5, 0.0, 0.0, 0.0],
+                },
+                AiTemperamentParams {
+                    accident_chance: 0.8,
+                    inspired_chance: 0.5,
+                    mood_resist: [0.5, 0.0, 0.0, 0.0, 0.0],
+                },
+                AiTemperamentParams {
+                    accident_chance: 0.25,
+                    inspired_chance: 0.0,
+                    mood_resist: [0.0; 5],
+                },
+                AiTemperamentParams {
+                    accident_chance: 2.0,
+                    inspired_chance: 5.5,
+                    mood_resist: [0.5, 0.5, 1.0, 0.5, 0.5],
+                },
+                AiTemperamentParams {
+                    accident_chance: 1.2,
+                    inspired_chance: 1.3,
+                    mood_resist: [0.0; 5],
+                },
+            ],
+            mistake_types: vec![
+                AiMistakeType { max_roll: 10, desc_string_id: 0, min_penalty_s: 0.5, max_penalty_s: 4.5, light_dmg_prob: 50, med_dmg_prob: 0, heavy_dmg_prob: 0, injury_delta: -25 },
+                AiMistakeType { max_roll: 12, desc_string_id: 0, min_penalty_s: 1.0, max_penalty_s: 6.5, light_dmg_prob: 70, med_dmg_prob: 5, heavy_dmg_prob: 0, injury_delta: -5 },
+                AiMistakeType { max_roll: 14, desc_string_id: 0, min_penalty_s: 3.0, max_penalty_s: 10.5, light_dmg_prob: 70, med_dmg_prob: 20, heavy_dmg_prob: 1, injury_delta: -4 },
+                AiMistakeType { max_roll: 16, desc_string_id: 0, min_penalty_s: 3.5, max_penalty_s: 16.5, light_dmg_prob: 40, med_dmg_prob: 30, heavy_dmg_prob: 10, injury_delta: -1 },
+                AiMistakeType { max_roll: 18, desc_string_id: 0, min_penalty_s: 4.0, max_penalty_s: 35.0, light_dmg_prob: 50, med_dmg_prob: 40, heavy_dmg_prob: 50, injury_delta: 0 },
+                AiMistakeType { max_roll: 20, desc_string_id: 0, min_penalty_s: 6.0, max_penalty_s: 75.0, light_dmg_prob: 50, med_dmg_prob: 50, heavy_dmg_prob: 50, injury_delta: 1 },
+                AiMistakeType { max_roll: 21, desc_string_id: 0, min_penalty_s: 18.0, max_penalty_s: 120.0, light_dmg_prob: 40, med_dmg_prob: 60, heavy_dmg_prob: 70, injury_delta: 2 },
+                AiMistakeType { max_roll: 22, desc_string_id: 0, min_penalty_s: 50.0, max_penalty_s: 220.0, light_dmg_prob: 40, med_dmg_prob: 70, heavy_dmg_prob: 80, injury_delta: 3 },
+                AiMistakeType { max_roll: 23, desc_string_id: 0, min_penalty_s: 50.0, max_penalty_s: 340.0, light_dmg_prob: 30, med_dmg_prob: 50, heavy_dmg_prob: 100, injury_delta: 4 },
+                AiMistakeType { max_roll: 24, desc_string_id: 0, min_penalty_s: -1.0, max_penalty_s: -1.0, light_dmg_prob: 0, med_dmg_prob: 0, heavy_dmg_prob: 80, injury_delta: 5 },
+                AiMistakeType { max_roll: 25, desc_string_id: 0, min_penalty_s: -1.0, max_penalty_s: -1.0, light_dmg_prob: 0, med_dmg_prob: 0, heavy_dmg_prob: 90, injury_delta: 5 },
+            ],
+            damage_penalties: vec![
+                (0, 0.0),
+                (1, 0.5),
+                (2, 1.5),
+                (3, 3.5),
+                (4, 4.5),
+                (5, 6.5),
+                (6, 7.5),
+                (7, 8.5),
+                (8, 9.5),
+                (9, 10.5),
+                (10, 11.5),
+            ],
+            tracks: BTreeMap::new(),
+        }
+    }
+}
+
+impl AiSimConfig {
+    /// Parses `Misc/ai/ai.ini` or an RSF `<Theme>_ai.tsv` template (`RBR!0x005caa70`).
+    ///
+    /// Accepts both concrete `MM:SS:CC` PAR times (stock `ai.ini`) and `#SPLIT1_TIME#` /
+    /// `#SPLIT2_TIME#` / `#FINISH_TIME#` placeholders (RSF theme `*_ai.tsv`).
+    pub fn parse_bytes(bytes: &[u8]) -> Result<Self> {
+        let full_text = decode_utf8_or_cp1252(bytes);
+        let text = full_text.split('$').next().unwrap_or(&full_text);
+        let lines: Vec<String> = text
+            .lines()
+            .filter_map(|raw| {
+                let s = raw.split(';').next().unwrap_or("").trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            })
+            .collect();
+        if lines.len() < 40 {
+            return Err(FormatError::InvalidData {
+                context: "ai.ini",
+                detail: format!("truncated ai.ini ({} data lines)", lines.len()),
+            });
+        }
+        let mut cfg = Self::default();
+        let mut cur = 0usize;
+        let next_line = |c: &mut usize| -> Option<&str> {
+            let line = lines.get(*c)?;
+            *c += 1;
+            Some(line.as_str())
+        };
+
+        // 1. 5x18 mistake table.
+        for row in &mut cfg.mistake_table {
+            let Some(l) = next_line(&mut cur) else {
+                break;
+            };
+            for (dst, tok) in row.iter_mut().zip(l.split_whitespace()) {
+                if let Ok(v) = tok.parse::<u8>() {
+                    *dst = v;
+                }
+            }
+        }
+        // 2. 5 skill check modifiers.
+        if let Some(l) = next_line(&mut cur) {
+            for (dst, tok) in cfg.skill_check_modifiers.iter_mut().zip(l.split_whitespace()) {
+                if let Ok(v) = tok.parse::<i8>() {
+                    *dst = v;
+                }
+            }
+        }
+        // 3. par_time_low[5] & par_time_high[5].
+        if let Some(l) = next_line(&mut cur) {
+            for (dst, tok) in cfg.par_time_low.iter_mut().zip(l.split_whitespace()) {
+                if let Ok(v) = tok.parse::<f32>()
+                    && v.is_finite()
+                {
+                    *dst = v;
+                }
+            }
+        }
+        if let Some(l) = next_line(&mut cur) {
+            for (dst, tok) in cfg.par_time_high.iter_mut().zip(l.split_whitespace()) {
+                if let Ok(v) = tok.parse::<f32>()
+                    && v.is_finite()
+                {
+                    *dst = v;
+                }
+            }
+        }
+        // 4. 8 driver + 8 codriver injury chances.
+        cur = (cur + 16).min(lines.len());
+        // 5. tech_speciality_ignore_pct.
+        if let Some(l) = next_line(&mut cur)
+            && let Ok(v) = l.parse::<u8>()
+        {
+            cfg.tech_speciality_ignore_pct = v;
+        }
+        // 6. 8 car part repair (value, time) + 3 blow limits + 6 breakdown ratio lines.
+        cur = (cur + 17).min(lines.len());
+        // 7. 5 temperaments × 3 lines.
+        for temp in &mut cfg.temperaments {
+            let acc = next_line(&mut cur)
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(temp.accident_chance);
+            let insp = next_line(&mut cur)
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(temp.inspired_chance);
+            let mut mood = temp.mood_resist;
+            if let Some(l) = next_line(&mut cur) {
+                for (dst, tok) in mood.iter_mut().zip(l.split_whitespace()) {
+                    if let Ok(v) = tok.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        *dst = v;
+                    }
+                }
+            }
+            *temp = AiTemperamentParams {
+                accident_chance: acc,
+                inspired_chance: insp,
+                mood_resist: mood,
+            };
+        }
+        // 8. Accident tables (`num_tables`, each: `num_entries`, then `num_entries * 5` lines).
+        if let Some(l) = next_line(&mut cur)
+            && let Ok(num_tables) = l.parse::<usize>()
+        {
+            for _ in 0..num_tables.min(32) {
+                let Some(el) = next_line(&mut cur) else {
+                    break;
+                };
+                let n = el.parse::<usize>().unwrap_or(0).min(512);
+                cur = (cur + n * 5).min(lines.len());
+            }
+        }
+        // 9. Mistake type table (`num_entries`, each 7 lines).
+        if let Some(l) = next_line(&mut cur)
+            && let Ok(num_mistakes) = l.parse::<usize>()
+        {
+            let mut parsed = Vec::with_capacity(num_mistakes.min(64));
+            for _ in 0..num_mistakes.min(64) {
+                if cur + 6 >= lines.len() {
+                    break;
+                }
+                let max_roll = lines[cur].parse::<u8>().unwrap_or(10);
+                let desc_string_id = lines[cur + 1].parse::<i32>().unwrap_or(0);
+                let mut pen_toks = lines[cur + 2].split_whitespace();
+                let min_penalty_s = pen_toks
+                    .next()
+                    .and_then(|t| t.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.5);
+                let max_penalty_s = pen_toks
+                    .next()
+                    .and_then(|t| t.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(min_penalty_s);
+                let light_dmg_prob = lines[cur + 3].parse::<u8>().unwrap_or(0);
+                let med_dmg_prob = lines[cur + 4].parse::<u8>().unwrap_or(0);
+                let heavy_dmg_prob = lines[cur + 5].parse::<u8>().unwrap_or(0);
+                let injury_delta = lines[cur + 6].parse::<i8>().unwrap_or(0);
+                cur += 7;
+                parsed.push(AiMistakeType {
+                    max_roll,
+                    desc_string_id,
+                    min_penalty_s,
+                    max_penalty_s,
+                    light_dmg_prob,
+                    med_dmg_prob,
+                    heavy_dmg_prob,
+                    injury_delta,
+                });
+            }
+            if !parsed.is_empty() {
+                cfg.mistake_types = parsed;
+            }
+        }
+        // 10. Car damage time penalties (`CAICarDmgPenaltyTable` `0x005c9240`).
+        if let Some(l) = next_line(&mut cur)
+            && let Ok(num_dmg) = l.parse::<usize>()
+        {
+            let mut penalties = Vec::with_capacity(num_dmg.min(64));
+            for _ in 0..num_dmg.min(64) {
+                let Some(dl) = next_line(&mut cur) else {
+                    break;
+                };
+                let mut toks = dl.split_whitespace();
+                if let (Some(k), Some(t)) = (toks.next(), toks.next())
+                    && let (Ok(dmg_sum), Some(pen_s)) = (k.parse::<u32>(), parse_mm_ss_cc(t))
+                {
+                    penalties.push((dmg_sum, pen_s));
+                }
+            }
+            if !penalties.is_empty() {
+                cfg.damage_penalties = penalties;
+            }
+        }
+        // 11. Track blocks (`num_tracks`, each: `stage_id`, `wet_flag`, 3 × 7 section lines).
+        if let Some(l) = next_line(&mut cur)
+            && let Ok(num_tracks) = l.parse::<usize>()
+        {
+            for _ in 0..num_tracks.min(256) {
+                if cur + 22 >= lines.len() {
+                    break;
+                }
+                let Ok(stage_id) = lines[cur].parse::<u32>() else {
+                    break;
+                };
+                let default_wet = lines[cur + 1].parse::<u8>().unwrap_or(0) != 0;
+                cur += 2;
+                let mut sections = [AiTrackSection {
+                    par_cum_s: None,
+                    material: 0,
+                    checks: [(0, 3), (0, 3)],
+                    acc_table: 0,
+                }; 3];
+                for sec in &mut sections {
+                    let par_cum_s = parse_mm_ss_cc(&lines[cur]);
+                    let material = lines[cur + 1].parse::<u8>().unwrap_or(0).min(2);
+                    let c0_t = lines[cur + 2].parse::<u8>().unwrap_or(0).min(3);
+                    let c0_v = lines[cur + 3].parse::<u8>().unwrap_or(3).clamp(1, 5);
+                    let c1_t = lines[cur + 4].parse::<u8>().unwrap_or(0).min(3);
+                    let c1_v = lines[cur + 5].parse::<u8>().unwrap_or(3).clamp(1, 5);
+                    let acc_table = lines[cur + 6].parse::<u8>().unwrap_or(0);
+                    cur += 7;
+                    *sec = AiTrackSection {
+                        par_cum_s,
+                        material,
+                        checks: [(c0_t, c0_v), (c1_t, c1_v)],
+                        acc_table,
+                    };
+                }
+                cfg.tracks.insert(
+                    stage_id,
+                    AiTrackConfig {
+                        stage_id,
+                        default_wet,
+                        sections,
+                    },
+                );
+            }
+        }
+
+        Ok(cfg)
+    }
+
+    pub fn load_from_misc_rbz(game_root: &Path) -> Result<Self> {
+        let bytes = read_rbz_entry(&game_root.join("misc.rbz"), "Misc/ai/ai.ini")?;
+        Self::parse_bytes(&bytes)
+    }
+
+    /// Extracts all stages with concrete `MM:SS:CC` PAR times (stock `Misc/ai/ai.ini`) into a
+    /// [`StageParTimes`] lookup table.
+    #[must_use]
+    pub fn stage_par_times(&self) -> StageParTimes {
+        let mut entries = BTreeMap::new();
+        for (&stage_id, trk) in &self.tracks {
+            if let (Some(cp1_s), Some(cp2_s), Some(finish_s)) = (
+                trk.sections[0].par_cum_s,
+                trk.sections[1].par_cum_s,
+                trk.sections[2].par_cum_s,
+            ) && cp1_s > 0.0
+                && cp2_s > cp1_s
+                && finish_s > cp2_s
+            {
+                entries.insert(
+                    stage_id,
+                    StageParTime {
+                        stage_id,
+                        cp1_s,
+                        cp2_s,
+                        finish_s,
+                    },
+                );
+            }
+        }
+        StageParTimes { entries }
+    }
+
+    /// Looks up the retail `CAICarDmgPenaltyTable` time loss (s) for excess car part damage.
+    #[must_use]
+    pub fn damage_penalty_s(&self, excess_damage: u32) -> f32 {
+        if excess_damage == 0 || self.damage_penalties.is_empty() {
+            return 0.0;
+        }
+        let mut best = 0.0f32;
+        for &(threshold, pen_s) in &self.damage_penalties {
+            if excess_damage >= threshold {
+                best = pen_s;
+            }
+        }
+        best
+    }
+}
+
+/// 12-level RSF AI theme par times matrix parsed from `Misc/ai/themes/<Theme>_aitimes.tsv`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AiThemeTimes {
+    /// Sorted ascending difficulty levels present in this TSV (shipped: `[0, 3, ..., 33]`).
+    pub levels: Vec<u8>,
+    /// Stage par times keyed by `(stage_id, difficulty_level)`.
+    pub entries: BTreeMap<(u32, u8), StageParTime>,
+}
+
+impl AiThemeTimes {
+    /// Parses `<Theme>_aitimes.tsv` by keying off Line 2 `{L}_S1` / `{L}_S2` / `{L}_FINISH`
+    /// headers (immune to Line 1 trailing-tab column count differences in `WRC1981` vs `WRC1994`).
+    pub fn parse_bytes(bytes: &[u8]) -> Result<Self> {
+        let text = decode_utf8_or_cp1252(bytes);
+        let mut raw_lines = text.lines().filter(|l| !l.trim().is_empty());
+        // Skip Line 1 (`;<Theme>ai\t33...`) if it starts with ';', else treat it as the header row.
+        let first = raw_lines.next().ok_or_else(|| FormatError::InvalidData {
+            context: "aitimes.tsv",
+            detail: "empty aitimes.tsv".to_string(),
+        })?;
+        let header_line = if first.trim_start().starts_with(';') {
+            raw_lines.next().ok_or_else(|| FormatError::InvalidData {
+                context: "aitimes.tsv",
+                detail: "missing header row in aitimes.tsv".to_string(),
+            })?
+        } else {
+            first
+        };
+
+        // Map column indices for each difficulty level `{L}_S1`, `{L}_S2`, `{L}_FINISH`.
+        let mut level_cols: BTreeMap<u8, [Option<usize>; 3]> = BTreeMap::new();
+        for (col_idx, raw_col) in header_line.split('\t').enumerate() {
+            let col = raw_col.trim();
+            if col.eq_ignore_ascii_case("ID") || col.is_empty() {
+                continue;
+            }
+            if let Some((lvl_str, slot_str)) = col.split_once('_')
+                && let Ok(lvl) = lvl_str.parse::<u8>()
+            {
+                let slot = match slot_str.to_ascii_uppercase().as_str() {
+                    "S1" => Some(0),
+                    "S2" => Some(1),
+                    "FINISH" => Some(2),
+                    _ => None,
+                };
+                if let Some(s_idx) = slot {
+                    level_cols.entry(lvl).or_insert([None; 3])[s_idx] = Some(col_idx);
+                }
+            }
+        }
+        let complete_levels: Vec<(u8, [usize; 3])> = level_cols
+            .into_iter()
+            .filter_map(|(lvl, cols)| match cols {
+                [Some(c0), Some(c1), Some(c2)] => Some((lvl, [c0, c1, c2])),
+                _ => None,
+            })
+            .collect();
+        if complete_levels.is_empty() {
+            return Err(FormatError::InvalidData {
+                context: "aitimes.tsv",
+                detail: "no complete {L}_S1/{L}_S2/{L}_FINISH difficulty columns found".to_string(),
+            });
+        }
+
+        let mut entries = BTreeMap::new();
+        for row in raw_lines {
+            let trimmed = row.trim();
+            if trimmed.is_empty() || trimmed.starts_with(';') || trimmed == "$" {
+                continue;
+            }
+            let cols: Vec<&str> = row.split('\t').collect();
+            let Some(stage_id) = cols.first().and_then(|c| c.trim().parse::<u32>().ok()) else {
+                continue;
+            };
+            for &(lvl, [c0, c1, c2]) in &complete_levels {
+                if let (Some(cp1_s), Some(cp2_s), Some(finish_s)) = (
+                    cols.get(c0).and_then(|s| parse_mm_ss_cc(s)),
+                    cols.get(c1).and_then(|s| parse_mm_ss_cc(s)),
+                    cols.get(c2).and_then(|s| parse_mm_ss_cc(s)),
+                ) && cp1_s > 0.0
+                    && cp2_s > cp1_s
+                    && finish_s > cp2_s
+                {
+                    entries.insert(
+                        (stage_id, lvl),
+                        StageParTime {
+                            stage_id,
+                            cp1_s,
+                            cp2_s,
+                            finish_s,
+                        },
+                    );
+                }
+            }
+        }
+
+        Ok(Self {
+            levels: complete_levels.into_iter().map(|(l, _)| l).collect(),
+            entries,
+        })
+    }
+
+    /// Snaps `level` to the nearest available difficulty level in this theme TSV.
+    #[must_use]
+    pub fn nearest_level(&self, level: u8) -> u8 {
+        self.levels
+            .iter()
+            .copied()
+            .min_by_key(|&l| l.abs_diff(level))
+            .unwrap_or(DEFAULT_AI_THEME_DIFFICULTY)
+    }
+
+    /// Extracts a [`StageParTimes`] table for all stages at the nearest available `level`.
+    #[must_use]
+    pub fn par_times_for_level(&self, level: u8) -> StageParTimes {
+        let snapped = self.nearest_level(level);
+        let mut out = BTreeMap::new();
+        for (&(stage_id, lvl), &pt) in &self.entries {
+            if lvl == snapped {
+                out.insert(stage_id, pt);
+            }
+        }
+        StageParTimes { entries: out }
+    }
+
+    /// Computes the median finish-time ratio `theme_finish / stock_finish` across all shared
+    /// classic stages at `level` (e.g. `~0.85` for `WRC2019` L33, `~1.08` for `106Cup` L18),
+    /// used to scale synthetic PAR times for BTB/RSF stages accurately.
+    #[must_use]
+    pub fn pace_ratio_vs_stock(&self, level: u8, stock_par: &StageParTimes) -> f32 {
+        let themed = self.par_times_for_level(level);
+        let mut ratios: Vec<f32> = themed
+            .entries
+            .iter()
+            .filter_map(|(&stage_id, pt)| {
+                let stock = stock_par.get(stage_id)?;
+                if stock.finish_s > 1.0 && pt.finish_s > 1.0 {
+                    let r = pt.finish_s / stock.finish_s;
+                    if r.is_finite() { Some(r) } else { None }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if ratios.is_empty() {
+            return 1.0;
+        }
+        ratios.sort_by(f32::total_cmp);
+        let mid = ratios.len() / 2;
+        let median = if ratios.len() % 2 == 1 {
+            ratios[mid]
+        } else {
+            0.5 * (ratios[mid - 1] + ratios[mid])
+        };
+        median.clamp(0.70, 1.40)
+    }
+}
+
+/// One selectable offline AI Theme Pack (`"stock"` from `misc.rbz`, or a shipped/user-dropped
+/// `Misc/ai/themes/<Stem>_{ai,aidrv,aitimes}.tsv` pack).
+#[derive(Debug, Clone)]
+pub struct AiThemePack {
+    pub id: String,
+    pub display_name: String,
+    pub author: String,
+    pub is_stock: bool,
+    pub readme_excerpt: Option<String>,
+    pub roster: AiDriverRoster,
+    pub ai_config: AiSimConfig,
+    pub times: Option<AiThemeTimes>,
+    pub available_levels: Vec<u8>,
+}
+
+/// Catalog of all discovered AI themes (index `0` is always Stock RBR 2004, followed by
+/// alphabetically sorted themes from `Misc/ai/themes/`).
+#[derive(Debug, Clone)]
+pub struct AiThemeCatalog {
+    pub packs: Vec<AiThemePack>,
+    /// Stock `Misc/ai/ai.ini` PAR times baseline (used for BTB/RSF theme pace ratio scaling).
+    pub stock_ai_par: StageParTimes,
+}
+
+impl Default for AiThemeCatalog {
+    fn default() -> Self {
+        Self {
+            packs: vec![AiThemePack {
+                id: "stock".to_string(),
+                display_name: "Stock RBR 2004".to_string(),
+                author: "SCi / Warthog".to_string(),
+                is_stock: true,
+                readme_excerpt: None,
+                roster: AiDriverRoster::default(),
+                ai_config: AiSimConfig::default(),
+                times: None,
+                available_levels: Vec::new(),
+            }],
+            stock_ai_par: StageParTimes::default(),
+        }
+    }
+}
+
+impl AiThemeCatalog {
+    /// Discovers Stock RBR 2004 (`misc.rbz`) plus every complete AI theme pack under
+    /// `<game_root>/Misc/ai/themes/` (all 7 shipped RSF packs + any user-dropped themes).
+    #[must_use]
+    pub fn discover(game_root: &Path) -> Self {
+        let stock_roster = AiDriverRoster::load_from_misc_rbz(game_root).unwrap_or_default();
+        let stock_ai = AiSimConfig::load_from_misc_rbz(game_root).unwrap_or_default();
+        let mut stock_ai_par = stock_ai.stage_par_times();
+        if stock_ai_par.entries.is_empty() {
+            stock_ai_par =
+                StageParTimes::load_from_misc_rbz(game_root, "Misc/times.ini").unwrap_or_default();
+        }
+        let mut packs = vec![AiThemePack {
+            id: "stock".to_string(),
+            display_name: "Stock RBR 2004".to_string(),
+            author: "SCi / Warthog".to_string(),
+            is_stock: true,
+            readme_excerpt: None,
+            roster: stock_roster.clone(),
+            ai_config: stock_ai.clone(),
+            times: None,
+            available_levels: Vec::new(),
+        }];
+
+        let themes_dir = game_root.join("Misc").join("ai").join("themes");
+        let Ok(rd) = std::fs::read_dir(&themes_dir) else {
+            return Self {
+                packs,
+                stock_ai_par,
+            };
+        };
+
+        // Group files by case-preserving stem (deduplicated case-insensitively).
+        #[derive(Default)]
+        struct ThemeFiles {
+            stem: String,
+            ai_tsv: Option<std::path::PathBuf>,
+            aidrv_tsv: Option<std::path::PathBuf>,
+            aitimes_tsv: Option<std::path::PathBuf>,
+            readme_txt: Option<std::path::PathBuf>,
+        }
+        let mut by_key: BTreeMap<String, ThemeFiles> = BTreeMap::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_ascii_lowercase();
+            let (stem_len, slot) = if lower.ends_with("_aidrv.tsv") {
+                (fname.len() - "_aidrv.tsv".len(), 1u8)
+            } else if lower.ends_with("_aitimes.tsv") {
+                (fname.len() - "_aitimes.tsv".len(), 2u8)
+            } else if lower.ends_with("_ai.tsv") {
+                (fname.len() - "_ai.tsv".len(), 0u8)
+            } else if lower.ends_with("_readme.txt") {
+                (fname.len() - "_readme.txt".len(), 3u8)
+            } else {
+                continue;
+            };
+            if stem_len == 0 {
+                continue;
+            }
+            let stem = &fname[..stem_len];
+            let key = stem.to_ascii_lowercase();
+            let slot_entry = by_key.entry(key).or_insert_with(|| ThemeFiles {
+                stem: stem.to_string(),
+                ..ThemeFiles::default()
+            });
+            match slot {
+                0 => slot_entry.ai_tsv = Some(path),
+                1 => slot_entry.aidrv_tsv = Some(path),
+                2 => slot_entry.aitimes_tsv = Some(path),
+                3 => slot_entry.readme_txt = Some(path),
+                _ => {}
+            }
+        }
+
+        let mut discovered = Vec::new();
+        for tf in by_key.into_values() {
+            if tf.aidrv_tsv.is_none() && tf.ai_tsv.is_none() {
+                continue;
+            }
+            let aidrv_bytes = tf.aidrv_tsv.as_ref().and_then(|p| std::fs::read(p).ok());
+            let ai_bytes = tf.ai_tsv.as_ref().and_then(|p| std::fs::read(p).ok());
+            let times_bytes = tf.aitimes_tsv.as_ref().and_then(|p| std::fs::read(p).ok());
+
+            let roster = aidrv_bytes
+                .as_deref()
+                .and_then(|b| AiDriverRoster::parse_bytes(b).ok())
+                .filter(|r| !r.drivers.is_empty())
+                .unwrap_or_else(|| stock_roster.clone());
+            let ai_config = ai_bytes
+                .as_deref()
+                .and_then(|b| AiSimConfig::parse_bytes(b).ok())
+                .unwrap_or_else(|| stock_ai.clone());
+            let times = times_bytes
+                .as_deref()
+                .and_then(|b| AiThemeTimes::parse_bytes(b).ok());
+            let available_levels = times
+                .as_ref()
+                .map(|t| t.levels.clone())
+                .unwrap_or_default();
+
+            let (mut display_name, mut author) = aidrv_bytes
+                .as_deref()
+                .and_then(parse_theme_header_meta)
+                .or_else(|| ai_bytes.as_deref().and_then(parse_theme_header_meta))
+                .unwrap_or_else(|| (tf.stem.clone(), String::new()));
+            if display_name.is_empty() {
+                display_name = tf.stem.clone();
+            }
+            if author.is_empty() {
+                author = "RSF Community".to_string();
+            }
+            let readme_excerpt = tf.readme_txt.as_ref().and_then(|p| {
+                let bytes = std::fs::read(p).ok()?;
+                let text = decode_utf8_or_cp1252(&bytes);
+                let excerpt: String = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if excerpt.is_empty() {
+                    None
+                } else {
+                    Some(excerpt)
+                }
+            });
+
+            discovered.push(AiThemePack {
+                id: tf.stem,
+                display_name,
+                author,
+                is_stock: false,
+                readme_excerpt,
+                roster,
+                ai_config,
+                times,
+                available_levels,
+            });
+        }
+        discovered.sort_by_key(|a| a.id.to_ascii_lowercase());
+        packs.extend(discovered);
+
+        Self {
+            packs,
+            stock_ai_par,
+        }
+    }
+
+    #[must_use]
+    pub fn find_by_id(&self, id: &str) -> Option<&AiThemePack> {
+        self.packs
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(id))
+    }
+
+    #[must_use]
+    pub fn index_of(&self, id: &str) -> usize {
+        self.packs
+            .iter()
+            .position(|p| p.id.eq_ignore_ascii_case(id))
+            .unwrap_or(0)
+    }
+
+    /// Resolves stage PAR times for `(theme_id, difficulty_level)`:
+    /// - Themed pack with `aitimes.tsv` -> `aitimes.par_times_for_level(level)`
+    /// - Stock / pack without `aitimes.tsv` -> `ai_config.stage_par_times()`, falling back to `times.ini`.
+    #[must_use]
+    pub fn resolve_par_times(
+        &self,
+        theme_id: &str,
+        difficulty_level: u8,
+        fallback_times_ini: &StageParTimes,
+    ) -> StageParTimes {
+        let pack = self.find_by_id(theme_id).unwrap_or(&self.packs[0]);
+        if let Some(times) = &pack.times {
+            let themed = times.par_times_for_level(difficulty_level);
+            if !themed.entries.is_empty() {
+                return themed;
+            }
+        }
+        let from_ai = pack.ai_config.stage_par_times();
+        if !from_ai.entries.is_empty() {
+            return from_ai;
+        }
+        if !self.stock_ai_par.entries.is_empty() {
+            return self.stock_ai_par.clone();
+        }
+        fallback_times_ini.clone()
+    }
+
+    /// Returns the median pace multiplier of `(theme_id, difficulty_level)` relative to stock RBR
+    /// (`1.0` for stock; `< 1.0` faster such as `WRC2019`; `> 1.0` slower such as `106Cup`).
+    #[must_use]
+    pub fn pace_ratio_for(
+        &self,
+        theme_id: &str,
+        difficulty_level: u8,
+        fallback_times_ini: &StageParTimes,
+    ) -> f32 {
+        let Some(pack) = self.find_by_id(theme_id) else {
+            return 1.0;
+        };
+        let Some(times) = &pack.times else {
+            return 1.0;
+        };
+        let baseline = if !self.stock_ai_par.entries.is_empty() {
+            &self.stock_ai_par
+        } else {
+            fallback_times_ini
+        };
+        times.pace_ratio_vs_stock(difficulty_level, baseline)
+    }
+}
+
+fn parse_theme_header_meta(bytes: &[u8]) -> Option<(String, String)> {
+    let text = decode_utf8_or_cp1252(bytes);
+    for line in text.lines().take(8) {
+        let trimmed = line.trim().trim_start_matches(';').trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("theme:") {
+            let after_theme = trimmed["theme:".len()..].trim();
+            if let Some(pos) = after_theme.to_ascii_lowercase().find("author:") {
+                let name = after_theme[..pos].trim().to_string();
+                let author = after_theme[pos + "author:".len()..].trim().to_string();
+                return Some((name, author));
+            }
+            return Some((after_theme.to_string(), String::new()));
+        }
+    }
+    None
 }
 
 /// Climate & weather probabilities for one Championship rally (`Misc/Season/<Rally>/setup.lsp`).
@@ -799,5 +1848,88 @@ mod tests {
             rad.scaled_repair_time_s(1.0, 4, 3) < rad.scaled_repair_time_s(1.0, 0, 3),
             "higher mechanic skill tier (Expert) must repair strictly faster than Inexperienced"
         );
+    }
+
+    #[test]
+    fn ai_driver_roster_cp1252_dollar_sentinel_car_id_and_team_slot_map() {
+        // Synthetic aidrv with CP1252 manager name (`Jörg` = 0xF6, `Hrabánek` = 0xE1),
+        // CarID comments, 3 teams (checking team 2 -> car slot 3 skipping slot 2), and `$` tail.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"; Theme: Test Era   Author: QA\r\n");
+        raw.extend_from_slice(b"6 ; drivers\r\n");
+        for i in 0..6 {
+            raw.extend_from_slice(format!("Driver {i}\r\n0\r\n4\r\n1\r\n4\r\n4\r\n3\r\n3\r\n5\r\n4\r\n9\r\n0\r\n6\r\nCo {i}\r\n").as_bytes());
+        }
+        raw.extend_from_slice(b"3 ; teams\r\n");
+        raw.extend_from_slice(b"Team Zero\r\n5\r\n1\r\n6\r\n4\r\n1\r\n0\r\n1\r\n2\r\n4\r\n7\r\nJ");
+        raw.push(0xF6);
+        raw.extend_from_slice(b"rg Schrott\r\n");
+        raw.extend_from_slice(b"Team One\r\n4\r\n2\r\n5\r\n3\r\n2\r\n1 4\r\n1\r\n5\r\n4\r\n5\r\nMichal Hrab");
+        raw.push(0xE1);
+        raw.extend_from_slice(b"nek\r\n");
+        raw.extend_from_slice(b"Team Two\r\n3\r\n0\r\n4\r\n3\r\n1\r\n3\r\n1\r\n6\r\n4\r\n3\r\nBoss Two\r\n");
+        raw.extend_from_slice(b"4 ; cars\r\n");
+        raw.extend_from_slice(b"; CarID 101\t; note\r\nCar Slot 0\r\n5\r\n5\r\n5\r\n4\r\n");
+        raw.extend_from_slice(b"; CarID 102\r\nCar Slot 1\r\n4\r\n4\r\n4\r\n4\r\n");
+        raw.extend_from_slice(b"; CarID 0\r\nMG ZR Skipped\r\n3\r\n3\r\n3\r\n2\r\n");
+        raw.extend_from_slice(b"; CarID 103\r\nCar Slot 3\r\n5\r\n4\r\n5\r\n5\r\n");
+        raw.extend_from_slice(b"$\r\nGARBAGE AFTER DOLLAR SENTINEL\r\n");
+
+        let roster = AiDriverRoster::parse_bytes(&raw).expect("parse aidrv");
+        assert_eq!(roster.drivers.len(), 6);
+        assert_eq!(roster.teams.len(), 3);
+        assert_eq!(roster.cars.len(), 4);
+        assert_eq!(roster.teams[0].manager_name, "Jörg Schrott");
+        assert_eq!(roster.teams[1].manager_name, "Michal Hrabánek");
+        assert_eq!(roster.teams[1].tech_specialities, vec![1, 4]);
+        assert_eq!(roster.cars[0].car_id, Some(101));
+        assert_eq!(roster.cars[3].car_id, Some(103));
+        // Retail `RBR!0x005d1080`: driver 4 -> Team 2 -> Car Slot 3 (skipping Slot 2 MG ZR!).
+        let (t2, c2) = roster.driver_team_and_car(4);
+        assert_eq!(t2.unwrap().name, "Team Two");
+        assert_eq!(c2.unwrap().name, "Car Slot 3");
+        assert_eq!(c2.unwrap().car_id, Some(103));
+
+        // UTF-8 with BOM roundtrip.
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice("Sébastien Loeb".as_bytes());
+        assert_eq!(decode_utf8_or_cp1252(&bom), "Sébastien Loeb");
+    }
+
+    #[test]
+    fn ai_theme_times_and_custom_theme_discovery_handle_edge_headers() {
+        // Line 1 has uneven tab count (WRC1981/WRC1994 quirk); Line 2 headers are authoritative.
+        let tsv = b";Testai\t33\t\t\t0\n\
+ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
+10\t01:30:00\t03:00:00\t04:00:00\t01:45:00\t03:30:00\t04:40:00\n\
+13\t01:00:00\t02:00:00\t03:00:00\t01:12:00\t02:24:00\t03:36:00\n";
+        let times = AiThemeTimes::parse_bytes(tsv).expect("parse aitimes");
+        assert_eq!(times.levels, vec![0, 33]);
+        assert_eq!(times.nearest_level(30), 33);
+        assert_eq!(times.nearest_level(6), 0);
+        let fast = times.par_times_for_level(33);
+        let slow = times.par_times_for_level(0);
+        assert!(fast.get(10).unwrap().finish_s < slow.get(10).unwrap().finish_s);
+
+        // Discover synthetic drop-in custom theme from a temp game_root.
+        let tmp_root = std::env::temp_dir().join("rbr_test_custom_ai_theme");
+        let themes_dir = tmp_root.join("Misc/ai/themes");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        std::fs::write(
+            themes_dir.join("CustomRally_aidrv.tsv"),
+            b";CustomRally\n; Theme: Custom 2026   Author: Tester\n1\nAce Driver\n0\n5\n0\n5\n5\n5\n5\n5\n5\n9\n0\n3\nAce Co\n$\n",
+        )
+        .unwrap();
+        std::fs::write(themes_dir.join("CustomRally_aitimes.tsv"), tsv).unwrap();
+        let cat = AiThemeCatalog::discover(&tmp_root);
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        assert_eq!(cat.packs.len(), 2);
+        assert!(cat.packs[0].is_stock);
+        let custom = cat.find_by_id("CustomRally").expect("discovered custom theme");
+        assert_eq!(custom.display_name, "Custom 2026");
+        assert_eq!(custom.author, "Tester");
+        assert_eq!(custom.roster.drivers[0].name, "Ace Driver");
+        assert_eq!(custom.available_levels, vec![0, 33]);
     }
 }
