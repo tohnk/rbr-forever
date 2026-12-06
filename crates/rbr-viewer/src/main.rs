@@ -895,6 +895,7 @@ struct ReplayRig<A = Option<AudioEngine>> {
     upshift_rpm: [f32; 8],
     max_gear_idx: usize,
     has_turbo: bool,
+    eff_wheel_radius_m: f32,
     director_active: bool,
     director_track: ReplayDirectorTrack,
     director_pose_edited: bool,
@@ -954,6 +955,7 @@ impl<A> ReplayRig<A> {
             upshift_rpm: self.upshift_rpm,
             max_gear_idx: self.max_gear_idx,
             has_turbo: self.has_turbo,
+            eff_wheel_radius_m: self.eff_wheel_radius_m,
             director_active: self.director_active,
             director_track: self.director_track,
             director_pose_edited: self.director_pose_edited,
@@ -1684,9 +1686,6 @@ fn build_driving_rig_prepared(
         if tv_cam.is_authored_dls() { " [DLS]" } else { " [AUTO]" },
     );
 
-    let eye = start_pos_render - start_fwd_render * 5.8 + Vec3::Y * 2.1;
-    let target = start_pos_render + start_fwd_render * 8.0 + Vec3::Y * 0.9;
-
     // Always load canonical 1280 digidash layout (`hud.rs` scales uniformly from its 368×278
     // reference canvas, preventing crushed/overlapping layouts when `--width < 1280`; `#8 RH-7`).
     let digidash_layout = Arc::new(load_digidash_layout(&cli.game_root, 1280));
@@ -1736,8 +1735,10 @@ fn build_driving_rig_prepared(
             } else {
                 DriveCameraMode::Chase
             },
-            smooth_cam_eye: eye,
-            smooth_cam_target: target,
+            // Initialize smooth chase pose to NaN so frame 1 snaps cleanly onto Mode-10 Start-Orbit
+            // (in front of the car) instead of lerping through the car mesh from rear to front (`D3-3`).
+            smooth_cam_eye: Vec3::NAN,
+            smooth_cam_target: Vec3::NAN,
             chase_cam: ChaseCameraState::default(),
             weather_preset: TrackWeatherPreset::default_for(WeatherPresetKind::Clear, 0.0),
             night_dusk: cli.night_dusk,
@@ -2076,7 +2077,8 @@ fn resimulate_rpl_to_recording_with_vfs(
     let (pack_name, pack_source) =
         resolve_physics_for_car(&cli.game_root, Some(&car_sgc), cli.physics.as_deref())?;
     let mut car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant)?;
-    car_cfg.engine.head_gasket_durability = load_ngp_head_gasket_durability(&cli.game_root);
+    car_cfg.engine.head_gasket_durability =
+        rbr_formats::ini::load_ngp_head_gasket_durability(&cli.game_root);
     if let Some(setup_path) = &cli.setup_path {
         let setup_doc = CarSetupDoc::load_from_file(setup_path)?;
         car_cfg.apply_setup(&setup_doc);
@@ -2252,8 +2254,11 @@ fn parse_stage_slot_from_spec(stage_spec: &str) -> u32 {
 /// Computes per-wheel linear tread speeds (km/h) from wheel spin angles. During live playback
 /// `ReplayPlayer` supplies `pose.unwrapped_wheel_spin` (`unwrapped_spin = true`), measuring the
 /// exact same canonical cumulative wheel trajectory used for rendering even across skipped frames.
+/// Converts replay per-wheel spin deltas into tread speeds (km/h) using the car's resolved
+/// effective rolling radius (`eff_wheel_radius_m`, fallback `0.315 m`) so small-wheel NGP cars
+/// (e.g. Fiat 126 `0.235 m`, R5 GT Turbo `0.265 m`) never trigger false straight-line skid screech.
 #[allow(clippy::too_many_arguments)]
-fn compute_replay_wheel_speeds_kmh(
+fn compute_replay_wheel_speeds_kmh_with_radius(
     prev_spin: [f32; 4],
     cur_spin: [f32; 4],
     dt_s: f32,
@@ -2262,10 +2267,16 @@ fn compute_replay_wheel_speeds_kmh(
     unwrapped_spin: bool,
     signed_motion_hint: Option<f32>,
     wheel_braked: [bool; 4],
+    eff_wheel_radius_m: f32,
 ) -> [f32; 4] {
     if !dt_s.is_finite() || dt_s <= 1e-4 {
         return [fallback_speed_kmh.abs().clamp(0.0, 350.0); 4];
     }
+    let radius_m = if eff_wheel_radius_m.is_finite() && eff_wheel_radius_m > 0.05 {
+        eff_wheel_radius_m.clamp(0.15, 0.55)
+    } else {
+        0.315
+    };
     std::array::from_fn(|i| {
         let delta = rbr_formats::replay::unwrap_replay_wheel_delta(
             prev_spin[i],
@@ -2277,8 +2288,32 @@ fn compute_replay_wheel_speeds_kmh(
             signed_motion_hint,
             wheel_braked[i],
         );
-        ((delta.abs() / dt_s) * 0.315 * 3.6).clamp(0.0, 350.0)
+        ((delta.abs() / dt_s) * radius_m * 3.6).clamp(0.0, 350.0)
     })
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
+fn compute_replay_wheel_speeds_kmh(
+    prev_spin: [f32; 4],
+    cur_spin: [f32; 4],
+    dt_s: f32,
+    fallback_speed_kmh: f32,
+    gear_idx: u8,
+    unwrapped_spin: bool,
+    signed_motion_hint: Option<f32>,
+    wheel_braked: [bool; 4],
+) -> [f32; 4] {
+    compute_replay_wheel_speeds_kmh_with_radius(
+        prev_spin,
+        cur_spin,
+        dt_s,
+        fallback_speed_kmh,
+        gear_idx,
+        unwrapped_spin,
+        signed_motion_hint,
+        wheel_braked,
+        0.315,
+    )
 }
 
 /// Resolves `(car_sgc_path, audio_car_slot, audio_car_name)` for replay loading.
@@ -2523,43 +2558,14 @@ fn build_replay_scene_from_recording_prepared(
         0.0
     };
     let wind_lvl = 0.25 + 0.50 * weather_preset.precipitation_intensity;
-    // Skip creating an unused headless `AudioEngine` on static `--replay --screenshot` renders.
-    let audio = if cli.no_audio || cli.screenshot.is_some() {
-        None
-    } else {
-        Some(DeferredStageAudioSpec {
-            game_root: cli.game_root.clone(),
-            car_slot: replay_car_slot,
-            car_name: replay_audio_car_name,
-            headless: cfg!(test),
-            stage_music_slot: replay_stage_slot,
-            music_seed: replay_music_seed,
-            initial_gear_idx: i32::from(init_gear),
-            engine_idle_rpm: 0.0,
-            pause_initially: true,
-            rain_lvl,
-            wind_lvl,
-            crowd_lvl: 0.55,
-            voice_pack: None,
-            log_init: false,
-        })
-    };
-
-    let stage_name = rec
-        .header
-        .stage_spec
-        .rsplit('/')
-        .next()
-        .unwrap_or(&rec.header.stage_spec)
-        .to_string();
-
-    let eye = scene.start_pose.position - scene.start_pose.forward * 6.0 + Vec3::Y * 2.2;
-    let target = scene.start_pose.position + scene.start_pose.forward * 6.0 + Vec3::Y * 0.9;
-
-    let digidash_layout = Arc::new(load_digidash_layout(&cli.game_root, 1280));
-    let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, 1280));
-    let timeline = analyze_replay_timeline(&rec, &driveline, Some(&sess_for_dl.markers));
-    let (replay_redline_rpm, replay_upshift_rpm, replay_max_gear_idx, replay_has_turbo) = {
+    let (
+        replay_redline_rpm,
+        replay_idle_rpm,
+        replay_upshift_rpm,
+        replay_max_gear_idx,
+        replay_has_turbo,
+        replay_eff_wheel_radius_m,
+    ) = {
         let vfs_opt = match vfs_cache {
             Some(vc) => vc.get_or_open(&cli.game_root).ok().map(|(v, _)| v),
             None => RbrVfs::open_game_root(&cli.game_root).ok().map(Arc::new),
@@ -2577,13 +2583,49 @@ fn build_replay_scene_from_recording_prepared(
         match loaded_cfg {
             Some(cfg) => (
                 cfg.engine.rpm_limit.max(3000.0),
+                cfg.engine.idle_rpm,
                 cfg.engine.upshift_rpm,
                 cfg.drive.gear_ratios.len().saturating_sub(1).max(2),
                 cfg.engine.is_turbo,
+                cfg.eff_wheel_radius.clamp(0.15, 0.55),
             ),
-            None => (7800.0, [0.0; 8], 7, false),
+            None => (7800.0, 0.0, [0.0; 8], 7, false, 0.315),
         }
     };
+
+    // Skip creating an unused headless `AudioEngine` on static `--replay --screenshot` renders.
+    let audio = if cli.no_audio || cli.screenshot.is_some() {
+        None
+    } else {
+        Some(DeferredStageAudioSpec {
+            game_root: cli.game_root.clone(),
+            car_slot: replay_car_slot,
+            car_name: replay_audio_car_name,
+            headless: cfg!(test),
+            stage_music_slot: replay_stage_slot,
+            music_seed: replay_music_seed,
+            initial_gear_idx: i32::from(init_gear),
+            engine_idle_rpm: replay_idle_rpm,
+            pause_initially: true,
+            rain_lvl,
+            wind_lvl,
+            crowd_lvl: 0.55,
+            voice_pack: None,
+            log_init: false,
+        })
+    };
+
+    let stage_name = rec
+        .header
+        .stage_spec
+        .rsplit('/')
+        .next()
+        .unwrap_or(&rec.header.stage_spec)
+        .to_string();
+
+    let digidash_layout = Arc::new(load_digidash_layout(&cli.game_root, 1280));
+    let minidash_layout = Arc::new(load_minidash_layout(&cli.game_root, 1280));
+    let timeline = analyze_replay_timeline(&rec, &driveline, Some(&sess_for_dl.markers));
 
     let replay_key = ReplayDirectorTrack::replay_key_for_recording(&rec);
     let director_track = ReplayDirectorTrack::load_for_replay(
@@ -2624,6 +2666,7 @@ fn build_replay_scene_from_recording_prepared(
             upshift_rpm: replay_upshift_rpm,
             max_gear_idx: replay_max_gear_idx,
             has_turbo: replay_has_turbo,
+            eff_wheel_radius_m: replay_eff_wheel_radius_m,
             director_active: false,
             director_track,
             director_pose_edited: false,
@@ -2656,8 +2699,10 @@ fn build_replay_scene_from_recording_prepared(
             } else {
                 DriveCameraMode::Chase
             },
-            smooth_cam_eye: eye,
-            smooth_cam_target: target,
+            // Initialize smooth chase pose to NaN so frame 1 snaps cleanly onto Mode-10 Start-Orbit
+            // (in front of the car) instead of lerping through the car mesh from rear to front (`D3-3`).
+            smooth_cam_eye: Vec3::NAN,
+            smooth_cam_target: Vec3::NAN,
         },
     ))
 }
@@ -4083,7 +4128,8 @@ fn compute_chase_camera_from_pose(
                 *prev_eye = prev_eye.lerp(desired_eye, alpha);
                 *prev_target = prev_target.lerp(desired_target, alpha);
             }
-            Camera::look_at(*prev_eye, *prev_target, fov_x)
+            // Exact `NGP!0x00488850 -> DAT_10185000 = 0.5f` chase camera near plane (`D3-7`).
+            Camera::look_at(*prev_eye, *prev_target, fov_x).with_near_plane(0.5)
         }
         DriveCameraMode::Bonnet => {
             if let Some(def) = car_ini.and_then(|c| c.bonnet2.or(c.bonnet)) {
@@ -4230,18 +4276,24 @@ fn compute_chase_camera_with_stage(
         (6.4, 2.15, 4.8, 0.85, 68.0)
     };
 
-    // Start-orbit mode (`RBR!0x004877bb` + `0x004888ee` mode 10): begins at `PI` (`180°` directly
-    // in front of the car), sweeps at `1.2 rad/s` (`2.62 s` front-to-rear), and arrives smoothly
-    // at `0.0 rad` behind the car before GO with no-snap handoff (`0x004877f3`).
+    // Start-orbit mode (`RBR!0x004877bb`, `0x004888b1..0x00488937`, `0x00488b2e..0x00488bbc` mode 10):
+    // begins at `PI` (`180°` in front of the car) at `DEFAULT_COUNTDOWN_S` (`7.0 s`), orbits smoothly
+    // around the right/co-driver side (`-orbit_rad` in LH Y-up where `+X`=left, `-X`=right) at
+    // `0.3 rad/s` during the 2 s pre-countdown (`7..5 s`) and `1.2 rad/s` during the 5 s countdown,
+    // arriving seamlessly at `0.0 rad` behind the car before GO with no-snap handoff (`0x004877f3`).
     let (desired_eye, desired_target) = if let Some(rem_s) = countdown_remaining_s
         && rem_s.is_finite()
         && rem_s > 0.05
     {
         chase_state.reset();
-        let elapsed_s = (5.0 - rem_s).clamp(0.0, 5.0);
-        let orbit_rad = (std::f32::consts::PI - 1.2 * elapsed_s).max(0.0);
+        let total_cd = rbr_gameplay::stage_loop::DEFAULT_COUNTDOWN_S;
+        let pre_span = (total_cd - 5.0).max(0.0);
+        let pre_elapsed = (total_cd - rem_s).clamp(0.0, pre_span);
+        let active_elapsed = (5.0 - rem_s).clamp(0.0, 5.0);
+        let orbit_rad =
+            (std::f32::consts::PI - 0.3 * pre_elapsed - 1.2 * active_elapsed).max(0.0);
         let orbit_frac = (orbit_rad / std::f32::consts::PI).clamp(0.0, 1.0);
-        let orbit_dir = Mat4::from_rotation_y(orbit_rad)
+        let orbit_dir = Mat4::from_rotation_y(-orbit_rad)
             .transform_vector3(-fwd_flat)
             .normalize_or(-fwd_flat);
         (
@@ -9630,7 +9682,7 @@ impl ViewerApp {
                 def.fov_rad = next_deg.to_radians();
             }
             10 => {
-                def.near = (def.near + dir * step_m).clamp(0.10, 2.00);
+                def.near = (def.effective_near() + dir * step_m).clamp(0.10, 2.00);
             }
             11 => {
                 def.show_exterior = !def.show_exterior;
@@ -12160,7 +12212,7 @@ impl ViewerApp {
                 let wheel_speeds_kmh = if discontinuity {
                     [pose.frame.speed_kmh.abs().clamp(0.0, 350.0); 4]
                 } else {
-                    compute_replay_wheel_speeds_kmh(
+                    compute_replay_wheel_speeds_kmh_with_radius(
                         rrig.prev_replay_wheel_spin,
                         pose.cumulative_wheel_travel_rad,
                         frame_dt,
@@ -12169,6 +12221,7 @@ impl ViewerApp {
                         true,
                         replay_fwd_disp,
                         [false; 4],
+                        rrig.eff_wheel_radius_m,
                     )
                 };
                 // Use recorded per-wheel contact flags when present (eliminates airborne false-grounded
@@ -12245,7 +12298,7 @@ impl ViewerApp {
                         engine_rpm: pose.frame.engine_rpm,
                         throttle: pose.frame.throttle,
                         brake: pose.frame.brake,
-                        speed_mps: pose.frame.speed_kmh / 3.6,
+                        speed_mps: pose.frame.speed_kmh.abs() / 3.6,
                         gear_idx: i32::from(new_gear),
                         wheel_speeds_kmh,
                         wheel_grounded,
@@ -19614,6 +19667,7 @@ mod tests {
                 upshift_rpm: [0.0; 8],
                 max_gear_idx: 7,
                 has_turbo: false,
+                eff_wheel_radius_m: 0.315,
                 director_active: false,
                 director_track: rbr_gameplay::ReplayDirectorTrack::default(),
                 director_pose_edited: false,
@@ -25508,6 +25562,7 @@ mod tests {
             upshift_rpm: [0.0; 8],
             max_gear_idx: 7,
             has_turbo: false,
+            eff_wheel_radius_m: 0.315,
             director_active: false,
             director_track: rbr_gameplay::ReplayDirectorTrack::default(),
             director_pose_edited: false,
@@ -25803,6 +25858,7 @@ mod tests {
             upshift_rpm: [0.0; 8],
             max_gear_idx: 7,
             has_turbo: false,
+            eff_wheel_radius_m: 0.315,
             director_active: false,
             director_track,
             director_pose_edited: false,
@@ -28487,9 +28543,10 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             dh_cam.eye.y
         );
 
-        // G-4: Retail Mode-10 Start-Orbit begins directly in front (`PI`) at `rem_s = 5.0`,
-        // sweeps at `1.2 rad/s` (`2.62 s` front-to-rear), finishes behind car by `rem_s = 2.0`,
-        // and uses NGP's `0.5 m` near plane (`NGP!0x00488850 -> DAT_10185000`).
+        // G-4 / D3-3: Retail Mode-10 Start-Orbit begins directly in front (`PI`) at launch
+        // (`rem_s = DEFAULT_COUNTDOWN_S = 7.0`), sweeps around the right/co-driver side (`-X`)
+        // at `0.3 rad/s` during `7..5 s` and `1.2 rad/s` during `5..0 s`, finishes behind car by
+        // `rem_s = 2.0`, and uses NGP's `0.5 m` near plane (`NGP!0x00488850 -> DAT_10185000`).
         assert!(
             (normal_cam.effective_near_plane() - 0.5).abs() < 1e-5,
             "G-4: chase camera near plane must be NGP 0.5 m, got {}",
@@ -28505,7 +28562,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             &sim,
             &flat_stage,
             &mut cs,
-            Some(5.0),
+            Some(rbr_gameplay::stage_loop::DEFAULT_COUNTDOWN_S),
             None,
             0.0,
             16.0 / 9.0,
@@ -28516,16 +28573,37 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         );
         let dir_start = (start_orbit_0.eye - cog).normalize();
         assert!(
-            dir_start.dot(fwd) > 0.85,
-            "G-4: Mode-10 start-orbit at t=0 (rem=5s) must start directly in front of car (dot={:.3})",
+            dir_start.dot(fwd) > 0.90,
+            "G-4/D3-3: Mode-10 start-orbit at launch (rem=7s) must start directly in front of car (dot={:.3})",
             dir_start.dot(fwd)
+        );
+        // Mid-sweep (`rem_s = 4.2 s`, orbit_rad ≈ PI/2): must sweep along right/co-driver side (`-X` in LH Y-up).
+        pe = Vec3::NAN;
+        let start_orbit_mid = super::compute_chase_camera_with_stage(
+            &sim,
+            &flat_stage,
+            &mut cs,
+            Some(4.2),
+            None,
+            0.0,
+            16.0 / 9.0,
+            super::DriveCameraMode::Chase,
+            &mut pe,
+            &mut pt,
+            0.0,
+        );
+        assert!(
+            start_orbit_mid.eye.x < cog.x - 3.0,
+            "D3-3: Mode-10 start-orbit must sweep around the right/co-driver side (-X), got eye={:?}, cog={:?}",
+            start_orbit_mid.eye,
+            cog
         );
         pe = Vec3::NAN;
         let start_orbit_done = super::compute_chase_camera_with_stage(
             &sim,
             &flat_stage,
             &mut cs,
-            Some(2.0), // elapsed = 3.0 s > PI / 1.2 = 2.62 s -> settled behind car!
+            Some(2.0), // orbit_rad = 0.0 -> settled behind car!
             None,
             0.0,
             16.0 / 9.0,

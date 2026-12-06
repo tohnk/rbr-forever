@@ -791,9 +791,18 @@ impl DlsCameraTimelinePlayer {
         {
             fov_h_deg = v;
         }
+        // Exact `NGP.dll!0x100089bd..0x100089ee` (`rbr_stage_load_dls` hook): substitute `0.5 m`
+        // (`DAT_10185000`) whenever DLS Section-3 `desc.param5 <= 0.01 m` (or non-finite).
         let near_clip = desc
-            .map(|d| d.param5)
-            .filter(|&v| v.is_finite() && (0.05..=2.0).contains(&v))
+            .map(|d| {
+                if !d.param5.is_finite() || d.param5 <= 0.01 {
+                    0.5
+                } else if d.param5 <= 2.0 {
+                    d.param5.max(0.05)
+                } else {
+                    0.25
+                }
+            })
             .unwrap_or(0.25);
 
         let target_id = desc.map_or(0, |d| d.target_id);
@@ -1883,9 +1892,12 @@ impl DlsFile {
             } else {
                 None
             };
-            let near_clip = if desc.param5.is_finite() && desc.param5 >= 0.05 && desc.param5 <= 50.0
-            {
-                desc.param5
+            // Exact `NGP.dll!0x100089bd..0x100089ee` (`rbr_stage_load_dls` hook): substitute `0.5 m`
+            // (`DAT_10185000`) whenever DLS Section-3 `desc.param5 <= 0.01 m` (or non-finite).
+            let near_clip = if !desc.param5.is_finite() || desc.param5 <= 0.01 {
+                0.5
+            } else if desc.param5 <= 50.0 {
+                desc.param5.max(0.05)
             } else {
                 0.15
             };

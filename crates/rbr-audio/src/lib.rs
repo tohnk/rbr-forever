@@ -1322,10 +1322,17 @@ impl AudioEngine {
 
     /// Configures NGP's per-car engine stall/idle audio mute floor (`NGP!0x1004b371` writing
     /// `DAT_10185adc = 0.75 * idle_rpm`, patched into `RBR!0x004b0860` & `0x004b08de`).
+    /// Passing `<= 0.0` or non-finite resets cleanly to vanilla's `500.0 RPM` floor and syncs
+    /// immediately to the RT audio thread's lock-free shared params.
     pub fn set_engine_idle_rpm(&mut self, idle_rpm: f32) {
-        if idle_rpm.is_finite() && idle_rpm > 0.0 {
-            self.engine_min_rpm = (idle_rpm * 0.75).clamp(150.0, 2000.0);
-        }
+        self.engine_min_rpm = if idle_rpm.is_finite() && idle_rpm > 0.0 {
+            (idle_rpm * 0.75).clamp(150.0, 2000.0)
+        } else {
+            500.0
+        };
+        self.shared_params
+            .engine_min_rpm
+            .store(self.engine_min_rpm.to_bits(), Ordering::Relaxed);
     }
 
     /// Returns the active engine audio mute floor in RPM (`500.0` vanilla, `0.75 * idle_rpm` NGP).
@@ -2105,7 +2112,7 @@ impl AudioEngine {
         let rpm = sanitize_f32(frame.engine_rpm, 1100.0).clamp(0.0, 20_000.0);
         let throttle = sanitize_f32(frame.throttle, 0.0).clamp(0.0, 1.0);
         let brake = sanitize_f32(frame.brake, 0.0).clamp(0.0, 1.0);
-        let speed_mps = sanitize_f32(frame.speed_mps, 0.0).clamp(0.0, 150.0);
+        let speed_mps = sanitize_f32(frame.speed_mps, 0.0).abs().clamp(0.0, 150.0);
         self.last_throttle = throttle;
 
         let wheel_speeds_kmh = frame

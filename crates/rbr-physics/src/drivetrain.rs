@@ -794,7 +794,6 @@ impl VehicleDamageState {
             RepairChannel::EngineBlock => {
                 self.engine_health = 1.0;
                 self.cylinder_damage = [0.0; 4];
-                self.starter_health = 1.0;
                 self.hydrolocked = false;
             }
             RepairChannel::Cylinder(idx) => {
@@ -830,7 +829,6 @@ impl VehicleDamageState {
             RepairChannel::WheelHub(wi) => {
                 self.wheel_axial_damage[wi] = 0.0;
                 self.hub_damage[wi] = 0.0;
-                self.rim_quadrant_damage[wi] = [0.0; 4];
             }
             RepairChannel::WheelRim(wi) => {
                 self.rim_quadrant_damage[wi] = [0.0; 4];
