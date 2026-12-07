@@ -80,7 +80,7 @@ A slice is complete when all of the following pass:
 
 1. **Discriminating Tests & Tooling:** New tests exercise real mechanics against authentic RSF assets/binaries and fail without the fix. Use installed verifiers (`clippy`, `rust-analyzer`, `Miri`, `Kani`, `proptest`, `cargo-fuzz` under `out/fuzz_*`, `Unicorn` under `out/unicorn_*`, `CodeQL`, `REA / Ghidra`) whenever they can settle a claim; never invoke `lldb` autonomously unless requested by the user.
 2. **Tests:** `cargo test --workspace --release` (`0` failures).
-3. **Clippy:** `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings).
+3. **Clippy (all 3 OSes):** `./scripts/clippy-all-os.sh` (`0` warnings across macOS, Linux, and Windows).
 4. **Release Build:** `cargo build --release -p rbr-viewer` compiles cleanly.
 5. **SQLite Recovery Map:** When `analysis/knowledge/` changes, `python3 -B analysis/tools/build_map.py` passes with `0` unresolved `claim_support` links.
 6. **Clean Archive Separation:** Log completed implementation milestones in [plan-archive.md](plan-archive.md), completed Phase 5 passes in [audit-archive.md](audit-archive.md), cross-branch/user-deferred handoffs in [deferred-to-audit.md](deferred-to-audit.md), and Stage B retail quirks in [stage-b-backlog.md](stage-b-backlog.md). Fix all in-scope bugs before merging ([swarm-workflow.md](swarm-workflow.md)).
