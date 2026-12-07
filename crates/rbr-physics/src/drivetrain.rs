@@ -1109,8 +1109,10 @@ pub struct PowertrainState {
     pub als_exhaust_energy_j: f32,
     /// Unburned exhaust fuel reservoir (`[eng+0x10]`; `RBR!0x0051845e`, `0x0050e520`).
     unburned_exhaust_fuel: f32,
-    /// Exhaust backfire pop cooldown timer (`[eng+0x18]`, s; `RBR!0x0050e520`).
-    backfire_cooldown_s: f32,
+    /// Elapsed time since unburned fuel entered exhaust (`[eng+0x14]`, s; `RBR!0x0050e520`).
+    backfire_elapsed_s: f32,
+    /// Next LCG roll time threshold (`[eng+0x18]`, s, incremented `+= 0.1` per roll; `RBR!0x0050e520`).
+    backfire_next_roll_s: f32,
     /// Per-cylinder exhaust backfire pulse (`RBR!0x0050e520`).
     pub cyl_backfire: [bool; 4],
     /// `true` on frames where exhaust afterburn / cut-cylinder unburned fuel fired a pop.
@@ -1181,7 +1183,7 @@ impl PowertrainState {
             starter_hold_s: 0.0,
             last_wheel_reaction_torque_nm: None,
             clutch_bite_mode: ClutchBiteMode::Normal,
-            clutch_bite_threshold: 0.50,
+            clutch_bite_threshold: rbr_formats::sim_rig::DEFAULT_CLUTCH_BITE_THRESHOLD,
             gear_grinding: false,
             gear_grind_intensity: 0.0,
             gear_grind_pitch: 0.0,
@@ -1192,7 +1194,8 @@ impl PowertrainState {
             last_committed_gear: None,
             als_exhaust_energy_j: 0.0,
             unburned_exhaust_fuel: 0.0,
-            backfire_cooldown_s: 0.0,
+            backfire_elapsed_s: 0.0,
+            backfire_next_roll_s: 0.0,
             cyl_backfire: [false; 4],
             als_backfire_active: false,
             als_backfire_intensity: 0.0,
@@ -1222,7 +1225,8 @@ impl PowertrainState {
     /// pops at stationary idle after teleport (`D2-R2-3`).
     pub fn reset_transient_exhaust_and_stroke_state(&mut self) {
         self.unburned_exhaust_fuel = 0.0;
-        self.backfire_cooldown_s = 0.0;
+        self.backfire_elapsed_s = 0.0;
+        self.backfire_next_roll_s = 0.0;
         self.cyl_stroke_accum = 0.0;
         self.als_backfire_active = false;
         self.als_backfire_intensity = 0.0;
@@ -1238,7 +1242,7 @@ impl PowertrainState {
     /// that pending shift cleanly (immediately if still engaged, or re-engaging `current_gear`
     /// if already disengaged).
     ///
-    /// Provenance: rbr_sse_non4gb:0x00508570, rbr_sse_non4gb:0x00537160
+    /// Provenance: rbr_sse_non4gb:0x00537b70, rbr_sse_non4gb:0x00508570, rbr_sse_non4gb:0x00537160
     pub fn request_shift(&mut self, target_gear: usize) {
         if target_gear != 0 {
             self.pending_reverse_wear_charged = false;
@@ -1641,7 +1645,7 @@ pub fn evaluate_als_afterburn_factor(
 ///
 /// Returns the computed failure probability `prob = p^2` in `[0.0, 1.0]`.
 ///
-/// Provenance: rbr_sse_non4gb:0x0050d870, ngp_dll:0x100e7210, ngp_dll:0x100e73a0
+/// Provenance: rbr_sse_non4gb:0x0050d870, ngp_dll:0x100e73a0
 pub fn step_cylinder_gasket_wear(
     t_block_k: f32,
     load_n: f32,
@@ -2396,23 +2400,6 @@ fn step_engine_cooling(
     let q_rad_to_air =
         h_air * th.radiator_area * rad_health * (state.radiator_coolant_temp_k - amb_k);
 
-    // Retail jacket coolant boil-off above `393.15 K` (`RBR!0x0052e400`) + punctured-radiator
-    // pressurized leak (`RBR!0x00518890`, `D2-R2-1`) draining coolant dry on a smashed radiator.
-    if live_cool_mass > 0.0 {
-        let mut dm_loss = 0.0f32;
-        if state.engine_coolant_temp_k > 393.15 {
-            let excess_k = state.engine_coolant_temp_k - 393.15;
-            let boil_w = (q_eng_to_cool - q_circ).max(0.0);
-            dm_loss += (boil_w / 2.26e6 + excess_k * 0.0025) * dt;
-        }
-        if rad_dmg > 0.05 && state.engine_coolant_temp_k > 360.0 {
-            dm_loss += 0.045 * rad_dmg * rad_dmg * dt;
-        }
-        if dm_loss > 0.0 {
-            state.engine_coolant_mass_kg = (live_cool_mass - dm_loss).max(0.0);
-        }
-    }
-
     // Passive ambient cooling on jacket coolant (`D2-R3-1`: negligible vs wet duct transfer, cools
     // a dry jacket cleanly back toward ambient instead of freezing permanently at ~418 K).
     let q_cool_to_air = 12.0 * (state.engine_coolant_temp_k - amb_k);
@@ -2426,11 +2413,30 @@ fn step_engine_cooling(
     state.radiator_coolant_temp_k =
         (state.radiator_coolant_temp_k + ((q_circ - q_rad_to_air) / c_rad) * dt).clamp(amb_k, 450.0);
 
+    // Retail jacket coolant boil-off (`rbr_sse_non4gb:0x0052e400`) + punctured-radiator leak:
+    // when liquid coolant remains (`live_cool_mass > 0`) and `T > 393.15 K`, boil off
+    // `m_boil = (T - 393.15) * c_p * m_cool / L_vap` and clamp liquid temperature at `393.15 K`
+    // (`0x52e43c`). Dry jackets (`live_cool_mass == 0`) are not clamped so dry overheat & cooling
+    // trajectories remain physically intact.
+    if live_cool_mass > 0.0 {
+        let mut mass = live_cool_mass;
+        if state.engine_coolant_temp_k > 393.15 {
+            let excess_k = state.engine_coolant_temp_k - 393.15;
+            let m_boil = (excess_k * 4_180.0 * mass) / 2.26e6;
+            mass = (mass - m_boil).max(0.0);
+            state.engine_coolant_temp_k = 393.15;
+        }
+        if rad_dmg > 0.05 && state.engine_coolant_temp_k > 360.0 {
+            mass = (mass - 0.045 * rad_dmg * rad_dmg * dt).max(0.0);
+        }
+        state.engine_coolant_mass_kg = mass;
+    }
+
     // 4. Severe overheat damage above 120 °C (`393.15 K`, `RBR!0x00518b20`, `0x0050d870`,
     //    `NGP.dll!0x100e73a0` `headGasketDurability`). Gated on `engine_firing` so a stalled/parked
     //    engine never silently bleeds `engine_health` to `0.0` while stopped (`D2-R3-1`).
-    if engine_firing && state.engine_coolant_temp_k > 393.15 {
-        let excess = (state.engine_coolant_temp_k - 393.15) / 40.0;
+    if engine_firing && (state.engine_coolant_temp_k > 393.15 || state.engine_temp_k > 440.0) {
+        let excess = ((state.engine_coolant_temp_k - 393.15).max(state.engine_temp_k - 440.0)) / 40.0;
         damage.engine_health = (damage.engine_health - excess * 0.025 * dt).clamp(0.0, 1.0);
     }
     // `RBR!0x005180d0` (`0x5185fe`) -> `0x0050d870`: roll per-cylinder head-gasket wear once per
@@ -2492,7 +2498,8 @@ fn step_exhaust_backfire(
     state.als_backfire_intensity = 0.0;
     if !engine_running || !dt.is_finite() || dt <= 0.0 {
         state.unburned_exhaust_fuel = 0.0;
-        state.backfire_cooldown_s = 0.0;
+        state.backfire_elapsed_s = 0.0;
+        state.backfire_next_roll_s = 0.0;
         state.als_exhaust_energy_j = 0.0;
         return;
     }
@@ -2513,32 +2520,38 @@ fn step_exhaust_backfire(
     if cut_cyls > 0.0 && throttle > 0.15 {
         state.unburned_exhaust_fuel += cut_cyls * 0.04 * (rpm / redline).clamp(0.0, 1.2) * dt;
     }
-    state.unburned_exhaust_fuel = (state.unburned_exhaust_fuel * (-2.2 * dt).exp()).clamp(0.0, 2.0);
-    state.backfire_cooldown_s = (state.backfire_cooldown_s - dt).max(0.0);
+    state.unburned_exhaust_fuel = state.unburned_exhaust_fuel.clamp(0.0, 2.0);
 
-    // 2. Retail `RBR!0x0050e520` LCG pop roll with cooldown `[eng+0x18] += 0.1` and reservoir drain.
-    if state.unburned_exhaust_fuel > 0.02 && state.backfire_cooldown_s <= 0.0 {
-        let heat_factor = ((rpm / redline) * 1.15
-            + (state.als_exhaust_energy_j / 4_000.0).clamp(0.0, 0.5))
-        .clamp(0.0, 1.0);
-        let fuel_factor = (state.unburned_exhaust_fuel * 1.8).clamp(0.0, 0.5);
-        // Scale per-step probability for 300 Hz substeps so pops crackle cleanly (~4-10 Hz under ALS).
-        let step_prob = (heat_factor * fuel_factor * (dt * 30.0)).clamp(0.0, 0.5);
-        state.lcg_seed = state
-            .lcg_seed
-            .wrapping_mul(0x0200_0081)
-            .wrapping_sub(0x19dc_0be3);
-        let r01 = (state.lcg_seed % 100_001) as f32 * 1e-5;
-        if r01 < step_prob {
-            let cyl = usize::from(state.backfire_cyl_cursor) & 3;
-            state.backfire_cyl_cursor = state.backfire_cyl_cursor.wrapping_add(1) & 3;
-            state.cyl_backfire[cyl] = true;
-            state.als_backfire_active = true;
-            state.als_backfire_intensity =
-                (0.30 + state.unburned_exhaust_fuel * 2.2).clamp(0.25, 1.0);
-            state.unburned_exhaust_fuel = 0.0;
-            state.backfire_cooldown_s = if als_active { 0.10 } else { 0.18 };
+    // 2. Exact retail `rbr_sse_non4gb:0x0050e520` backfire pop roll:
+    //    if `fuel > 0.0`: when `elapsed > next_roll`, roll LCG `(seed * 0x02000081 - 0x19dc0be3) % 100001 * 1e-5`,
+    //    increment `next_roll += 0.1`, compare against `min(elapsed * 40.0, 1.0) * min(fuel * 999.9999, 0.9)`,
+    //    and on pop output `intensity = min(fuel * 50.0, 1.0)` and clear `(fuel, elapsed, next_roll)`.
+    if state.unburned_exhaust_fuel > 0.0 {
+        if state.backfire_elapsed_s > state.backfire_next_roll_s {
+            state.lcg_seed = state
+                .lcg_seed
+                .wrapping_mul(0x0200_0081)
+                .wrapping_sub(0x19dc_0be3);
+            let r01 = (state.lcg_seed % 100_001) as f32 * 1e-5;
+            let threshold = (state.backfire_elapsed_s * 40.0).min(1.0)
+                * (state.unburned_exhaust_fuel * 999.9999).min(0.9);
+            state.backfire_next_roll_s += 0.1;
+            if r01 < threshold {
+                let cyl = usize::from(state.backfire_cyl_cursor) & 3;
+                state.backfire_cyl_cursor = state.backfire_cyl_cursor.wrapping_add(1) & 3;
+                state.cyl_backfire[cyl] = true;
+                state.als_backfire_active = true;
+                state.als_backfire_intensity = (state.unburned_exhaust_fuel * 50.0).min(1.0);
+                state.unburned_exhaust_fuel = 0.0;
+                state.backfire_elapsed_s = 0.0;
+                state.backfire_next_roll_s = 0.0;
+                return;
+            }
         }
+        state.backfire_elapsed_s += dt;
+    } else {
+        state.backfire_elapsed_s = 0.0;
+        state.backfire_next_roll_s = 0.0;
     }
 }
 
@@ -2557,7 +2570,7 @@ pub struct PowertrainStepInput {
     pub handbrake: f32,
     pub clutch: f32,
     pub auto_clutch: bool,
-    /// Ignition starter button held (`NGP.dll!0x10045770`, `RBR!0x004c28c0`).
+    /// Ignition starter button held (`NGP.dll!0x10045770`).
     pub ignition_starter: bool,
     /// Direct H-shifter gear gate (`Some(0)` Reverse, `Some(1)` Neutral, `Some(2..=7)` Gears 1..6;
     /// `None` for sequential/automatic mode — `RBR!0x00537a80` `RPL_FLAG_DIRECT_GEAR`).
@@ -2968,7 +2981,7 @@ pub fn step_powertrain(
         state.low_rpm_steps = state.low_rpm_steps.max(107);
     }
 
-    // 3. Stall ring & NGP starter motor (`NGP!0x1004b9d0` lines 620-634, `0x10045770`, `RBR!0x004c28c0`).
+    // 3. Stall ring & NGP starter motor (`NGP!0x1004b9d0` lines 620-634, `0x10045770`).
     //    In manual-clutch mode (`!auto_clutch`), a stalled engine requires holding the Ignition
     //    Starter button (`ignition_starter = true`) to crank at `80 Nm` (`0x10045770`).
     let idle_omega = cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM;
@@ -3275,7 +3288,8 @@ pub fn step_powertrain(
         );
     }
 
-    // 7b. Clutch disc thermal ODE & permanent slip wear (`NGP.dll!0x100452e0`, `RBR!0x00500e90`).
+    // 7b. Clutch disc thermal ODE & permanent slip wear (heuristic thermal fade model;
+    //     discrete `NRepair::CClutchDamage` thresholds live in `clutch_damage_level` `RBR!0x00500e90`).
     let inertia_scale = ((cfg.drive.gearbox_inertia_in + cfg.drive.gearbox_inertia_out) / 0.2)
         .clamp(0.4, 2.5);
     let c_clutch = 3_800.0 * inertia_scale;
@@ -4561,6 +4575,92 @@ mod rpl_damage_snapshot_tests {
         assert!(
             lr_front_fail < 1e-3 && lr_rear_fail < 1e-3,
             "failed hydraulics must zero active diff lock torque (front_lr={lr_front_fail:.3}, rear_lr={lr_rear_fail:.3})"
+        );
+    }
+
+    #[test]
+    fn stage1b2_l17_exhaust_backfire_exact_0x0050e520_lcg_and_intensity() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "BackfireTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut st = PowertrainState::new(&cfg);
+        st.engine_omega = 5_000.0 * RAD_PER_SEC_PER_RPM;
+        // Choose an LCG seed whose next roll `(seed*0x02000081 - 0x19dc0be3) % 100001 * 1e-5` is < 0.05.
+        let mut seed = 1u32;
+        loop {
+            let next = seed.wrapping_mul(0x0200_0081).wrapping_sub(0x19dc_0be3);
+            if ((next % 100_001) as f32 * 1e-5) < 0.05 {
+                break;
+            }
+            seed += 1;
+        }
+        st.lcg_seed = seed;
+        // First step seeds elapsed > 0 with unburned fuel = 0.01 (below old heuristic 0.02 gate),
+        // then second step rolls against exact `min(elapsed*40,1)*min(fuel*999.9999,0.9)`.
+        st.unburned_exhaust_fuel = 0.01;
+        // Step with dt = 0.05 at zero throttle so elapsed accumulates if needed and rolls.
+        let mut popped_intensity = 0.0f32;
+        for _ in 0..3 {
+            st.unburned_exhaust_fuel = 0.01;
+            st.lcg_seed = seed;
+            step_exhaust_backfire(&cfg, &mut st, true, 0.5, 0.05);
+            if st.als_backfire_active {
+                popped_intensity = st.als_backfire_intensity;
+                break;
+            }
+        }
+        // `0x0050e5f1`: intensity = min(fuel * 50.0, 1.0) = 0.50 (after exponential decay or exact fuel=0.01).
+        assert!(
+            popped_intensity > 0.40 && popped_intensity <= 0.51,
+            "RBR!0x0050e520 must pop on fuel=0.01 with intensity=min(fuel*50,1)~0.50, got {popped_intensity}"
+        );
+    }
+
+    #[test]
+    fn stage1b2_l19_coolant_boiloff_clamps_liquid_temp_at_393_15k() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "CoolantBoilTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut st = PowertrainState::new(&cfg);
+        st.engine_omega = 6_000.0 * RAD_PER_SEC_PER_RPM;
+        st.engine_temp_k = 520.0;
+        st.engine_coolant_temp_k = 393.1;
+        st.engine_coolant_mass_kg = 2.0;
+        let mut dmg = VehicleDamageState {
+            radiator_damage: 0.9,
+            ..VehicleDamageState::default()
+        };
+        for _ in 0..10 {
+            st.engine_temp_k = 520.0;
+            step_engine_cooling(&cfg, &mut st, &mut dmg, 250_000.0, 293.15, true, 1.0, 5.0, 0.1);
+            assert!(
+                st.engine_coolant_mass_kg > 0.5,
+                "expected liquid coolant remaining during short boil test"
+            );
+            assert!(
+                st.engine_coolant_temp_k <= 393.15 + 1e-4,
+                "RBR!0x0052e400 must clamp liquid coolant temp at 393.15 K while liquid remains, got {}",
+                st.engine_coolant_temp_k
+            );
+        }
+        assert!(
+            st.engine_coolant_mass_kg < 1.99,
+            "excess heat above 393.15 K must boil off liquid coolant mass (got {})",
+            st.engine_coolant_mass_kg
         );
     }
 }

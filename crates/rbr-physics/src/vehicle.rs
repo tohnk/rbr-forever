@@ -401,7 +401,7 @@ pub struct VehicleState {
     pub water_depth_m: f32,
     /// `true` while the `.col` stage boundary brake-wall restoring force is engaged.
     pub brake_wall_active: bool,
-    /// `true` while overlapping a signal-only `0x4000` brake-wall segment (`RBR!0x004991c0` Rally School cone/obstacle).
+    /// `true` while overlapping a signal-only `0x4000` brake-wall segment (Rally School cone/obstacle).
     pub soft_brake_wall_hit: bool,
     /// `true` while overlapping a `0x8000` respawn-on-contact brake-wall boundary (`RBR!0x004e4570`).
     pub brake_wall_respawn_hit: bool,
@@ -1792,7 +1792,7 @@ impl VehicleSim {
     /// Advances simulation by exactly one fixed timestep `dt` (seconds).
     /// Non-finite or non-positive `dt` values are rejected cleanly without mutating state.
     ///
-    /// Provenance: rbr_sse_non4gb:0x004ea720, rbr_sse_non4gb:0x004e9930, rbr_sse_non4gb:0x004ea300, rbr_sse_non4gb:0x004e7dc0, rbr_sse_non4gb:0x004e7ff0, rbr_sse_non4gb:0x0052e090, rbr_sse_non4gb:0x0052dbd0, rbr_sse_non4gb:0x0053dd30, rbr_sse_non4gb:0x0053ab90, rbr_sse_non4gb:0x0053ab00, rbr_sse_non4gb:0x0053ac50, ngp_dll:0x100599d0, ngp_dll:0x10059fe0, ngp_dll:0x100b7f20, ngp_dll:0x100470f0
+    /// Provenance: rbr_sse_non4gb:0x004e6730, rbr_sse_non4gb:0x00539900, rbr_sse_non4gb:0x004ea720, rbr_sse_non4gb:0x004e9930, rbr_sse_non4gb:0x004ea300, rbr_sse_non4gb:0x004e7dc0, rbr_sse_non4gb:0x004e7ff0, rbr_sse_non4gb:0x0052e090, rbr_sse_non4gb:0x0052dbd0, rbr_sse_non4gb:0x0053dd30, rbr_sse_non4gb:0x0053ab90, rbr_sse_non4gb:0x0053ab00, rbr_sse_non4gb:0x0053ac50, ngp_dll:0x100599d0, ngp_dll:0x10059fe0, ngp_dll:0x100b7f20, ngp_dll:0x100470f0
     pub fn step_fixed(&mut self, stage: &StageCollision, inputs: CarInputs, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
@@ -2197,7 +2197,7 @@ impl VehicleSim {
             let inv_m_wheel = 1.0 / wcfg.unsprung_mass.max(5.0);
 
             // Compute unilateral vertical tyre deflection & contact normal force against terrain
-            // directly from the 3D solved hub (`rbr_sse:0x0053d263..0x0053d520`, `NGP!0x1005e920`).
+            // directly from the 3D solved hub (`NGP!0x1005e920`, replacing stock `0x0053d230`).
             let strut_axis_world = if wcfg.strut.valid {
                 (rot * pose.strut_axis_vf).normalize_or(body_up)
             } else {

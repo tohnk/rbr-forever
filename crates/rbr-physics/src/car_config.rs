@@ -851,7 +851,7 @@ impl WheelConfig {
     ///   positive = rebound/extending).
     /// - `damper_fade`: damper damage fade in `[0.0, 1.0]`.
     ///
-    /// Provenance: rbr_sse_non4gb:0x0052e090, rbr_sse_non4gb:0x0052dbd0, ngp_dll:0x100599d0, ngp_dll:0x10059fe0
+    /// Provenance: rbr_sse_non4gb:0x0052dd70, rbr_sse_non4gb:0x0052e090, rbr_sse_non4gb:0x0052dbd0, ngp_dll:0x100599d0, ngp_dll:0x10059fe0
     #[must_use]
     pub fn evaluate_suspension(
         &self,
@@ -2267,7 +2267,7 @@ impl CarPhysicsConfig {
     /// `0x0048ec30..0x0048ecf6` with NGP's Toe sign fix (`NGP!DAT_10161a18 = -57.295776` patched
     /// at `0x0054e690` / `0x0054e870`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x004903d0, rbr_sse_non4gb:0x0048ec30, rbr_sse_non4gb:0x0048ec60, rbr_sse_non4gb:0x0048eca0, rbr_sse_non4gb:0x0048ece0
+    /// Provenance: rbr_sse_non4gb:0x0048f680, rbr_sse_non4gb:0x004903d0, rbr_sse_non4gb:0x0048ec30, rbr_sse_non4gb:0x0048ec60, rbr_sse_non4gb:0x0048eca0, rbr_sse_non4gb:0x0048ece0
     #[must_use]
     pub fn solve_static_geometry(&self) -> StaticGeometryReadout {
         // Compute static per-corner sprung weight from vehicle mass & CoG position (`_VF`: `-Y` fwd, `+X` left).
@@ -4113,6 +4113,9 @@ fn parse_drive(
     })
 }
 
+/// Parses one wheel block using `NPhysics::CWheel::CDef` ctor stock defaults (`rbr_sse_non4gb:0x005387e0`).
+///
+/// Provenance: rbr_sse_non4gb:0x005387e0
 #[allow(clippy::too_many_arguments)]
 fn parse_wheel(
     w_def: Option<LspBlock<'_>>,
@@ -4317,6 +4320,12 @@ fn parse_wheel(
                 .and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))
                 .or_else(|| drive_surf.and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP")))
                 .or_else(|| drive_common.and_then(|b| b.field_f64("TyreHeatFlowFtr_NGP"))),
+        ),
+        flex_heat_ftr: finite_f32_opt(
+            tyre_def
+                .and_then(|b| b.field_f64("FlexHeatFtr_NGP"))
+                .or_else(|| drive_surf.and_then(|b| b.field_f64("FlexHeatFtr_NGP")))
+                .or_else(|| drive_common.and_then(|b| b.field_f64("FlexHeatFtr_NGP"))),
         ),
     };
     let raw_pressure = finite_f32_opt(tyre_setup.and_then(|b| b.field_f64("Pressure")))
