@@ -3659,17 +3659,23 @@ fn sync_renderer_to_sim_with_cam(
                 rbr_formats::sgc::SgcDetachablePanelKind::RearWing => {
                     glam::Mat4::from_rotation_z(a * 0.40) * glam::Mat4::from_rotation_x(-a * 0.35)
                 }
+                // Car-local render frame: `+X = left`, `+Y = up`, `-Z = forward`.
+                // Around the cowl/A-pillar/flange hinge (`car_panel_hinge_pivots[pi]`):
+                // - Bonnet (`Δz < 0`): `+X` rotation lifts the nose upward (`+y`).
+                // - DoorLeft (`Δz > 0`): `+Y` rotation swings the rear edge outward (`+x`).
+                // - DoorRight (`Δz > 0`): `-Y` rotation swings the rear edge outward (`-x`).
+                // - Exhaust (`Δz > 0`): `+X` rotation sags the rear tailpipe downward (`-y`).
                 rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => {
                     glam::Mat4::from_rotation_x(a.abs())
                 }
                 rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft => {
-                    glam::Mat4::from_rotation_y(-a.abs())
-                }
-                rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
                     glam::Mat4::from_rotation_y(a.abs())
                 }
+                rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
+                    glam::Mat4::from_rotation_y(-a.abs())
+                }
                 rbr_formats::sgc::SgcDetachablePanelKind::Exhaust => {
-                    glam::Mat4::from_rotation_x(-a.abs() * 0.45)
+                    glam::Mat4::from_rotation_x(a.abs() * 0.45)
                 }
             };
             Some(m)

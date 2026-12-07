@@ -248,12 +248,18 @@ impl VehicleDamageState {
     }
 
     /// Updates a panel's 2-stage state (`0` = attached, `1` = loose/flapping, `2` = detached) while
-    /// keeping `panel_detached` synchronized.
+    /// keeping `panel_detached` and `aero_{front,rear}_damage` synchronized (`RBR!0x00501360`,
+    /// `NGP!0x100470f0`).
     pub fn set_panel_state(&mut self, panel: SgcDetachablePanelKind, state: u8) {
         let idx = panel.index();
         let clamped = state.min(2);
         self.panel_state[idx] = clamped;
         self.panel_detached[idx] = clamped >= 2;
+        match panel {
+            SgcDetachablePanelKind::FrontBumper => self.aero_front_damage = clamped,
+            SgcDetachablePanelKind::RearWing => self.aero_rear_damage = clamped,
+            _ => {}
+        }
     }
 
     /// Writes this [`VehicleDamageState`] into an existing retail [`RplDamageSnapshot`],
@@ -774,10 +780,13 @@ impl VehicleDamageState {
                 .clamp(0.0, 1.0),
             // Exact `RBR!0x00501360..0x005013a2` Service Park cost ratio: loose (`1`) = `2/5` (`0.4`),
             // detached (`2`) = `5/5` (`1.0`).
-            RepairChannel::FrontBumper => match self.panel_state(SgcDetachablePanelKind::FrontBumper) {
+            RepairChannel::FrontBumper => match self
+                .panel_state(SgcDetachablePanelKind::FrontBumper)
+                .max(self.aero_front_damage.min(2))
+            {
                 2 => 1.0,
-                1 => (self.aero_front_damage as f32 * 0.5).max(0.4).clamp(0.0, 1.0),
-                _ => (self.aero_front_damage as f32 * 0.5).clamp(0.0, 1.0),
+                1 => 0.4,
+                _ => 0.0,
             },
             RepairChannel::RearBumper => match self.panel_state(SgcDetachablePanelKind::RearBumper) {
                 2 => 1.0,
@@ -789,10 +798,13 @@ impl VehicleDamageState {
                 1 => 0.4,
                 _ => 0.0,
             },
-            RepairChannel::RearWing => match self.panel_state(SgcDetachablePanelKind::RearWing) {
+            RepairChannel::RearWing => match self
+                .panel_state(SgcDetachablePanelKind::RearWing)
+                .max(self.aero_rear_damage.min(2))
+            {
                 2 => 1.0,
-                1 => (self.aero_rear_damage as f32 * 0.5).max(0.4).clamp(0.0, 1.0),
-                _ => (self.aero_rear_damage as f32 * 0.5).clamp(0.0, 1.0),
+                1 => 0.4,
+                _ => 0.0,
             },
             RepairChannel::LeftDoor => match self.panel_state(SgcDetachablePanelKind::DoorLeft) {
                 2 => 1.0,

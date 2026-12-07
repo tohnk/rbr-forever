@@ -53,6 +53,30 @@ pub use mixer::{
     compute_retail_tyre_sound_gain,
 };
 
+/// Exact 80-entry retail on-road material ID table from `RichardBurnsRally_SSE.exe!0x007c5870..0x007c59b0`
+/// queried by `rbr_tire_snd_is_offroad_material` (`RBR!0x004d5fa0`, called from `0x004d5fd0` to
+/// gate off-road brush scrapes `0x004ace10`). Includes `Water_Surface` (`157`) so water splashes
+/// never trigger dry brush scrapes, and excludes all 12 `Dirt_*` verges, snowwalls, and bendables.
+///
+/// Provenance: rbr_sse_non4gb:0x004d5fa0, rbr_sse_non4gb:0x004d5fd0, rbr_sse_non4gb:0x004ace10
+const RETAIL_ONROAD_MATERIAL_IDS: [u32; 80] = [
+    1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19, 21, 22, 23, 37, 38, 39, 41, 42, 43, 45,
+    46, 47, 49, 50, 51, 53, 54, 55, 65, 66, 67, 69, 70, 71, 72, 74, 75, 77, 78, 79, 81, 82, 83,
+    85, 86, 87, 101, 102, 103, 117, 118, 119, 153, 154, 155, 156, 157, 177, 178, 179, 181, 182,
+    183, 185, 186, 187, 189, 190, 191, 193, 194, 195, 197, 198, 199,
+];
+
+/// Returns `true` when a grounded wheel's material ID is off-road per `RBR!0x004d5fa0`
+/// (`0x007c5870..0x007c59b0`). When `surface_id == 0` (synthetic tests without an authored RBR
+/// material ID), falls back to `SurfaceType::Grass`.
+#[must_use]
+pub fn is_offroad_material_id(surface_id: u32, surface_type: SurfaceType) -> bool {
+    if surface_id == 0 {
+        return matches!(surface_type, SurfaceType::Grass);
+    }
+    RETAIL_ONROAD_MATERIAL_IDS.binary_search(&surface_id).is_err()
+}
+
 /// Maps an RSF `Plugins/PaceNote/` voice pack path (e.g. `"french/male/christophe"`) to the
 /// retail 3-letter `Audio/Speech/Broken/<Loc>/` & `Audio/RallyIncident/<Loc>/` directory
 /// (`RBR!0x004b8030`: `Czh`, `Eng`, `Fre`, `Ger`, `Ita`, `Pol`, `Spa`; defaults to `"Eng"`).
@@ -2104,17 +2128,15 @@ impl AudioEngine {
                 door_detached_r: vehicle
                     .damage
                     .is_panel_detached(rbr_formats::sgc::SgcDetachablePanelKind::DoorRight),
-                all_wheels_offroad: wheel_grounded.iter().zip(wheel_surface_types.iter()).all(
-                    |(&g, &st)| {
-                        g && matches!(st, SurfaceType::Grass | SurfaceType::RoughOrUndefined)
-                    },
-                ),
+                all_wheels_offroad: vehicle.wheels.iter().all(|w| {
+                    w.grounded && is_offroad_material_id(u32::from(w.surface_id), w.surface_type)
+                }),
             },
             cur_gen,
         );
     }
 
-    /// Updates continuous engine and tyre roll audio from a full recorded replay telemetry frame
+        /// Updates continuous engine and tyre roll audio from a full recorded replay telemetry frame
     /// (preserving gear, brake, per-wheel spin/surfaces, 3D camera distance/cone, Doppler, and pan).
     pub fn update_replay_frame(&mut self, frame: &ReplayAudioFrame) {
         self.mailbox.try_reclaim_off_thread();
@@ -4362,6 +4384,50 @@ mod tests {
         assert_eq!(
             ign_far, 0.0,
             "legacy CAR::IGNITION WAV must cut off at maxDist=10 m per NGP 0x4ad199"
+        );
+
+        // 3. Audit E (`E2-M1`, `E2-M2`): exact 80-entry retail `0x004d5fa0` material table
+        //    (Water_Surface=157 is ON-road; Dirt_*=133, Snowwall=62, Bendable=201 are OFF-road)
+        //    and `audio.ini [AMP::SOUNDS]` `offtrack` / `ignition` volume scalar routing.
+        assert!(!is_offroad_material_id(157, SurfaceType::RoughOrUndefined));
+        assert!(!is_offroad_material_id(1, SurfaceType::Tarmac));
+        assert!(is_offroad_material_id(133, SurfaceType::Gravel));
+        assert!(is_offroad_material_id(62, SurfaceType::Snow));
+        assert!(is_offroad_material_id(201, SurfaceType::RoughOrUndefined));
+        let mut zero_cfg = rbr_formats::ini::AudioIniConfig::default();
+        zero_cfg.amp.offtrack = 0.0;
+        zero_cfg.amp.ignition = 0.0;
+        zero_cfg.amp.engine = 1.0;
+        let mut zero_mixer = mixer.with_audio_ini(&zero_cfg, None);
+        zero_mixer.reset_stage_state();
+        assert_eq!(
+            peak_of(
+                &mut zero_mixer,
+                AudioVehicleParams {
+                    all_wheels_offroad: true,
+                    speed_mps: 10.0,
+                    camera_distance_m: 4.0,
+                    ..base_quiet
+                },
+                20_000,
+            ),
+            0.0,
+            "amp.offtrack == 0.0 must silence off-road brush scrape"
+        );
+        zero_mixer.reset_stage_state();
+        assert_eq!(
+            peak_of(
+                &mut zero_mixer,
+                AudioVehicleParams {
+                    starter_active: true,
+                    camera_distance_m: 1.0,
+                    interior_view: false,
+                    ..base_quiet
+                },
+                4096,
+            ),
+            0.0,
+            "amp.ignition == 0.0 must silence legacy CAR::IGNITION even when amp.engine == 1.0"
         );
     }
 }

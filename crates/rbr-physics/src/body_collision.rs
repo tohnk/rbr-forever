@@ -666,6 +666,16 @@ pub fn apply_zone_impact_damage_for_mass(
     car_mass_kg: f32,
     damage: &mut VehicleDamageState,
 ) -> Vec<SgcDetachablePanelKind> {
+    apply_zone_impact_damage_for_mass_with_cooldown(zone, impulse_ns, car_mass_kg, damage, None)
+}
+
+pub(crate) fn apply_zone_impact_damage_for_mass_with_cooldown(
+    zone: DamageZone,
+    impulse_ns: f32,
+    car_mass_kg: f32,
+    damage: &mut VehicleDamageState,
+    mut loosen_cooldown_s: Option<&mut [f32; 7]>,
+) -> Vec<SgcDetachablePanelKind> {
     let mut newly_detached = Vec::new();
     let ms = if car_mass_kg.is_finite() && car_mass_kg > 0.0 {
         (car_mass_kg * NGP_DAMAGE_REF_INV_MASS).clamp(0.1, 10.0)
@@ -695,8 +705,6 @@ pub fn apply_zone_impact_damage_for_mass(
     let prev_z2 = damage.deform_zones[2];
     let prev_z3 = damage.deform_zones[3];
     let prev_z4 = damage.deform_zones[4];
-    let prev_aero_front = damage.aero_front_damage;
-    let prev_aero_rear = damage.aero_rear_damage;
 
     match zone {
         DamageZone::FrontCenter => {
@@ -708,11 +716,6 @@ pub fn apply_zone_impact_damage_for_mass(
                 for c in &mut damage.cylinder_damage {
                     *c = (*c + cyl_add).clamp(0.0, 1.0);
                 }
-            }
-            if impulse_ns > 5_000.0 * ms {
-                damage.aero_front_damage = damage.aero_front_damage.max(2);
-            } else if impulse_ns > 1_800.0 * ms {
-                damage.aero_front_damage = damage.aero_front_damage.max(1);
             }
             damage.headlight_damage[0] = (damage.headlight_damage[0] + sev * 0.70).clamp(0.0, 1.0);
             damage.headlight_damage[1] = (damage.headlight_damage[1] + sev * 0.70).clamp(0.0, 1.0);
@@ -733,11 +736,6 @@ pub fn apply_zone_impact_damage_for_mass(
             // Neighbor zone propagation into radiator & engine (`FUN_004f12a0` lines 158-167).
             damage.radiator_damage = (damage.radiator_damage + sev * 0.35).clamp(0.0, 1.0);
             damage.engine_health = (damage.engine_health - sev * 0.18).clamp(0.0, 1.0);
-            if impulse_ns > 5_500.0 * ms {
-                damage.aero_front_damage = damage.aero_front_damage.max(2);
-            } else if impulse_ns > 2_000.0 * ms {
-                damage.aero_front_damage = damage.aero_front_damage.max(1);
-            }
             damage.headlight_damage[wi] = (damage.headlight_damage[wi] + sev * 0.95).clamp(0.0, 1.0);
             if sev > 0.35 {
                 damage.windshield_damage =
@@ -755,11 +753,6 @@ pub fn apply_zone_impact_damage_for_mass(
             }
         }
         DamageZone::RearCenter => {
-            if impulse_ns > 5_000.0 * ms {
-                damage.aero_rear_damage = damage.aero_rear_damage.max(2);
-            } else if impulse_ns > 1_800.0 * ms {
-                damage.aero_rear_damage = damage.aero_rear_damage.max(1);
-            }
             for z in [2, 21, 22, 23, 24] {
                 accum(damage, z, def_level);
             }
@@ -767,11 +760,6 @@ pub fn apply_zone_impact_damage_for_mass(
         DamageZone::RearLeft | DamageZone::RearRight => {
             let wi = if zone == DamageZone::RearLeft { 2 } else { 3 };
             damage.damper_fade[wi] = (damage.damper_fade[wi] + sev * 0.75).clamp(0.0, 1.0);
-            if impulse_ns > 5_500.0 * ms {
-                damage.aero_rear_damage = damage.aero_rear_damage.max(2);
-            } else if impulse_ns > 2_200.0 * ms {
-                damage.aero_rear_damage = damage.aero_rear_damage.max(1);
-            }
             let (side_z, sub_zones) = if zone == DamageZone::RearLeft {
                 (4, [21, 22, 25, 26])
             } else {
@@ -820,28 +808,36 @@ pub fn apply_zone_impact_damage_for_mass(
     // `0x00521d90`, `0x0051f350`):
     // - Mounted (`FrontBumper`, `RearBumper`, `RearWing`): single hit `> 2.0 * thresh` (`detach_cond`)
     //   jumps `0 -> 2` (instant detach); `> thresh` (`loose_cond`) transitions `0 -> 1` (loose/dangling);
-    //   a second `> thresh` hit transitions `1 -> 2` (detach).
+    //   a distinct second `> thresh` hit (outside post-loosen cooldown) transitions `1 -> 2` (detach).
     // - Hinged (`Bonnet`, `DoorLeft`, `DoorRight`, `Exhaust`): `loose_cond` pops the latch `0 -> 1`
-    //   (flapping on 1 hinge); second hit or catastrophic `detach_cond` breaks the hinge `-> 2`.
-    // Require a relevant zone impact so individually repaired panels in Service Park are not
-    // immediately re-detached by unrelated hits reading pre-existing `deform_zones`.
+    //   (flapping on 1 hinge); second distinct hit or catastrophic `detach_cond` breaks the hinge `-> 2`.
+    // - `set_panel_state` atomically syncs `aero_front_damage` (`FrontBumper`) and `aero_rear_damage`
+    //   (`RearWing`) (`0/1/2`, matching `mounted_panels[0|2]` & `NGP!0x100470f0`).
     let curr_z1 = damage.deform_zones[1];
     let curr_z2 = damage.deform_zones[2];
     let curr_z3 = damage.deform_zones[3];
     let curr_z4 = damage.deform_zones[4];
-    let curr_aero_front = damage.aero_front_damage;
-    let curr_aero_rear = damage.aero_rear_damage;
     let mut try_panel_damage =
         |panel: SgcDetachablePanelKind, loose_cond: bool, detach_cond: bool| {
             let cur = damage.panel_state(panel);
             if cur >= 2 {
                 return;
             }
-            if detach_cond || (cur == 1 && loose_cond) {
+            let pi = panel.index();
+            let in_cooldown = loosen_cooldown_s
+                .as_deref()
+                .is_some_and(|cd| cd[pi] > 0.0);
+            if detach_cond || (cur == 1 && loose_cond && !in_cooldown) {
                 damage.set_panel_state(panel, 2);
+                if let Some(cd) = loosen_cooldown_s.as_deref_mut() {
+                    cd[pi] = 0.0;
+                }
                 newly_detached.push(panel);
             } else if cur == 0 && loose_cond {
                 damage.set_panel_state(panel, 1);
+                if let Some(cd) = loosen_cooldown_s.as_deref_mut() {
+                    cd[pi] = 0.25;
+                }
             }
         };
     let hit_front = matches!(
@@ -873,13 +869,22 @@ pub fn apply_zone_impact_damage_for_mass(
     } else {
         def_neighbor
     };
+    let front_catastrophic = impulse_ns
+        > if zone == DamageZone::FrontCenter {
+            5_000.0 * ms
+        } else {
+            5_500.0 * ms
+        };
+    let rear_catastrophic = impulse_ns
+        > if zone == DamageZone::RearCenter {
+            5_000.0 * ms
+        } else {
+            5_500.0 * ms
+        };
     try_panel_damage(
         SgcDetachablePanelKind::FrontBumper,
         hit_front && def_level >= 0.225,
-        hit_front
-            && (zone_triggered(prev_z1, curr_z1, def_level, 0.45)
-                || (curr_aero_front >= 2
-                    && (prev_aero_front < 2 || impulse_ns > 5_000.0 * ms))),
+        hit_front && (zone_triggered(prev_z1, curr_z1, def_level, 0.45) || front_catastrophic),
     );
     try_panel_damage(
         SgcDetachablePanelKind::Bonnet,
@@ -889,18 +894,12 @@ pub fn apply_zone_impact_damage_for_mass(
     try_panel_damage(
         SgcDetachablePanelKind::RearBumper,
         hit_rear && def_level >= 0.225,
-        hit_rear
-            && (zone_triggered(prev_z2, curr_z2, def_level, 0.45)
-                || (curr_aero_rear >= 2
-                    && (prev_aero_rear < 2 || impulse_ns > 5_000.0 * ms))),
+        hit_rear && (zone_triggered(prev_z2, curr_z2, def_level, 0.45) || rear_catastrophic),
     );
     try_panel_damage(
         SgcDetachablePanelKind::RearWing,
         hit_rear && def_level >= 0.31,
-        hit_rear
-            && (zone_triggered(prev_z2, curr_z2, def_level, 0.62)
-                || (curr_aero_rear >= 2
-                    && (prev_aero_rear < 2 || impulse_ns > 5_000.0 * ms))),
+        hit_rear && (zone_triggered(prev_z2, curr_z2, def_level, 0.62) || rear_catastrophic),
     );
     try_panel_damage(
         SgcDetachablePanelKind::Exhaust,
@@ -945,6 +944,48 @@ pub fn step_chassis_collision(
     knocked_props: &mut BTreeSet<u32>,
     dynamic_props: &mut Vec<DynamicPropBody>,
     next_dynamic_prop_id: &mut u32,
+) -> ChassisStepReport {
+    let mut local_cooldown = [0.0f32; 7];
+    step_chassis_collision_with_cooldown(
+        stage,
+        bounds,
+        cog_vf,
+        mass_kg,
+        inertia_diag,
+        dt,
+        cog_pos,
+        rot,
+        linear_vel,
+        angular_vel,
+        total_force,
+        total_torque,
+        damage,
+        knocked_props,
+        dynamic_props,
+        next_dynamic_prop_id,
+        &mut local_cooldown,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_chassis_collision_with_cooldown(
+    stage: &StageCollision,
+    bounds: &ChassisBoundsConfig,
+    cog_vf: Vec3,
+    mass_kg: f32,
+    inertia_diag: Vec3,
+    dt: f32,
+    cog_pos: &mut Vec3,
+    rot: Quat,
+    linear_vel: &mut Vec3,
+    angular_vel: &mut Vec3,
+    total_force: &mut Vec3,
+    total_torque: &mut Vec3,
+    damage: &mut VehicleDamageState,
+    knocked_props: &mut BTreeSet<u32>,
+    dynamic_props: &mut Vec<DynamicPropBody>,
+    next_dynamic_prop_id: &mut u32,
+    panel_loosen_cooldown_s: &mut [f32; 7],
 ) -> ChassisStepReport {
     let mut report = ChassisStepReport::default();
     if !dt.is_finite()
@@ -1303,8 +1344,13 @@ pub fn step_chassis_collision(
     report.peak_impulse_ns = report.peak_impulse_ns.max(hard_tick_impulse);
     for (z_idx, &zone_imp) in zone_impulses.iter().enumerate() {
         if zone_imp > 0.0 {
-            let detached =
-                apply_zone_impact_damage_for_mass(ALL_ZONES[z_idx], zone_imp, safe_mass, damage);
+            let detached = apply_zone_impact_damage_for_mass_with_cooldown(
+                ALL_ZONES[z_idx],
+                zone_imp,
+                safe_mass,
+                damage,
+                Some(panel_loosen_cooldown_s),
+            );
             spawn_detached_panels(
                 detached,
                 *linear_vel,
@@ -1654,8 +1700,13 @@ pub fn step_chassis_collision(
     }
     for (z_idx, &zone_imp) in break_zone_impulses.iter().enumerate() {
         if zone_imp > 0.0 {
-            let detached =
-                apply_zone_impact_damage_for_mass(ALL_ZONES[z_idx], zone_imp, safe_mass, damage);
+            let detached = apply_zone_impact_damage_for_mass_with_cooldown(
+                ALL_ZONES[z_idx],
+                zone_imp,
+                safe_mass,
+                damage,
+                Some(panel_loosen_cooldown_s),
+            );
             spawn_detached_panels(
                 detached,
                 *linear_vel,
@@ -4212,6 +4263,66 @@ mod tests {
         assert_eq!(dmg.panel_state(SgcDetachablePanelKind::FrontBumper), 1);
         assert!(dmg.is_panel_loose(SgcDetachablePanelKind::FrontBumper));
         assert!(!dmg.is_panel_detached(SgcDetachablePanelKind::FrontBumper));
+        // Audit E (`E2-M4`): loose FrontBumper Service Park cost must be exact 0.4 (`2/5`), not 0.5.
+        assert!(
+            (dmg.part_damage_01("FrontBumper") - 0.4).abs() < 1e-5,
+            "loose FrontBumper Service Park cost must be exact 0.4 (2/5), got {}",
+            dmg.part_damage_01("FrontBumper")
+        );
+        // Audit E (`E2-M4`): two moderate 3,300 N·s RearCenter hits loosen then detach RearWing
+        // AND sync `aero_rear_damage` to `2` (0% downforce on a wingless car).
+        let mut wing_dmg = VehicleDamageState::default();
+        assert!(apply_zone_impact_damage(DamageZone::RearCenter, 3_300.0, &mut wing_dmg).is_empty());
+        assert_eq!(wing_dmg.panel_state(SgcDetachablePanelKind::RearWing), 1);
+        assert_eq!(wing_dmg.aero_rear_damage, 1);
+        assert!((wing_dmg.part_damage_01("RearWing") - 0.4).abs() < 1e-5);
+        let d_wing2 = apply_zone_impact_damage(DamageZone::RearCenter, 3_300.0, &mut wing_dmg);
+        assert!(d_wing2.contains(&SgcDetachablePanelKind::RearWing));
+        assert_eq!(wing_dmg.panel_state(SgcDetachablePanelKind::RearWing), 2);
+        assert_eq!(wing_dmg.aero_rear_damage, 2);
+
+        // Audit E (`E2-H2`): multi-zone single-substep moderate hit (`FrontLeft` + `FrontCenter`
+        // both 2,600 N·s sharing a cooldown array) must loosen FrontBumper (`0 -> 1`) without
+        // immediately detaching (`1 -> 2`) within the same impact.
+        let mut mz_dmg = VehicleDamageState::default();
+        let mut cd = [0.0f32; 7];
+        let ref_mass = 1.0 / NGP_DAMAGE_REF_INV_MASS;
+        assert!(
+            apply_zone_impact_damage_for_mass_with_cooldown(
+                DamageZone::FrontLeft,
+                2_600.0,
+                ref_mass,
+                &mut mz_dmg,
+                Some(&mut cd),
+            )
+            .is_empty()
+        );
+        assert_eq!(mz_dmg.panel_state(SgcDetachablePanelKind::FrontBumper), 1);
+        assert!(
+            apply_zone_impact_damage_for_mass_with_cooldown(
+                DamageZone::FrontCenter,
+                2_600.0,
+                ref_mass,
+                &mut mz_dmg,
+                Some(&mut cd),
+            )
+            .is_empty(),
+            "same-impact multi-zone FrontLeft+FrontCenter hit must not escalate 0 -> 1 -> 2"
+        );
+        assert_eq!(mz_dmg.panel_state(SgcDetachablePanelKind::FrontBumper), 1);
+        // After cooldown expires, a distinct second moderate hit cleanly detaches `1 -> 2`.
+        cd = [0.0; 7];
+        assert!(
+            apply_zone_impact_damage_for_mass_with_cooldown(
+                DamageZone::FrontCenter,
+                2_600.0,
+                ref_mass,
+                &mut mz_dmg,
+                Some(&mut cd),
+            )
+            .contains(&SgcDetachablePanelKind::FrontBumper)
+        );
+        assert_eq!(mz_dmg.panel_state(SgcDetachablePanelKind::FrontBumper), 2);
         // RearBumper loose cost = 0.4 (`2/5` per `RBR!0x00501360`), detached = 1.0 (`5/5`).
         let d_rear1 = apply_zone_impact_damage(DamageZone::RearCenter, 2_600.0, &mut dmg);
         assert!(d_rear1.is_empty());

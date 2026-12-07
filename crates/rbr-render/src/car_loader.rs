@@ -610,6 +610,7 @@ pub fn load_car_into_scene_with_cache(
     let mut brakedisc_maxs = [Vec3::splat(f32::NEG_INFINITY); 4];
     let mut panel_mins = [Vec3::splat(f32::INFINITY); 7];
     let mut panel_maxs = [Vec3::splat(f32::NEG_INFINITY); 7];
+    let mut panel_node_origins: [Option<Vec3>; 7] = [None; 7];
     let mut has_embedded_crew = false;
 
     // Emit GPU draws for every visible exterior (`e_*`) & interior (`i_*`) mesh & face block.
@@ -969,6 +970,16 @@ pub fn load_car_into_scene_with_cache(
                     let pi = panel.index();
                     panel_mins[pi] = panel_mins[pi].min(pos);
                     panel_maxs[pi] = panel_maxs[pi].max(pos);
+                    if panel_node_origins[pi].is_none() {
+                        let raw_node_m = Mat4::from_cols_array_2d(node_arr);
+                        let raw_origin = raw_node_m.w_axis.truncate();
+                        if raw_origin.is_finite() && raw_origin.length_squared() > 1e-4 {
+                            let shifted = (local_shift * raw_node_m).w_axis.truncate();
+                            if shifted.is_finite() {
+                                panel_node_origins[pi] = Some(shifted);
+                            }
+                        }
+                    }
                 }
             }
             let normal = n.normalize_or(Vec3::Y).to_array();
@@ -1674,7 +1685,43 @@ pub fn load_car_into_scene_with_cache(
         }
         for pi in 0..7 {
             if panel_mins[pi].x.is_finite() && panel_maxs[pi].x.is_finite() {
-                scene.car_panel_pivots[pi] = (panel_mins[pi] + panel_maxs[pi]) * 0.5;
+                let min = panel_mins[pi];
+                let max = panel_maxs[pi];
+                let cen = (min + max) * 0.5;
+                scene.car_panel_pivots[pi] = cen;
+                // Hinged panels (`Bonnet`, `DoorLeft`, `DoorRight`, `Exhaust`) pivot around their
+                // authored `.sgc` `NodeTM` hinge origin (or AABB hinge edge when `NodeTM == 0`,
+                // e.g. `124_Abarth_RGT`) in car-local `+X=left, +Y=up, -Z=forward` coordinates.
+                let fallback_hinge = match rbr_formats::sgc::SgcDetachablePanelKind::ALL[pi] {
+                    rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => Vec3::new(cen.x, max.y, max.z),
+                    rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft => {
+                        Vec3::new(max.x, cen.y, min.z)
+                    }
+                    rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
+                        Vec3::new(min.x, cen.y, min.z)
+                    }
+                    rbr_formats::sgc::SgcDetachablePanelKind::Exhaust => {
+                        Vec3::new(cen.x, cen.y, min.z)
+                    }
+                    rbr_formats::sgc::SgcDetachablePanelKind::FrontBumper
+                    | rbr_formats::sgc::SgcDetachablePanelKind::RearBumper
+                    | rbr_formats::sgc::SgcDetachablePanelKind::RearWing => cen,
+                };
+                let is_hinged = matches!(
+                    rbr_formats::sgc::SgcDetachablePanelKind::ALL[pi],
+                    rbr_formats::sgc::SgcDetachablePanelKind::Bonnet
+                        | rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft
+                        | rbr_formats::sgc::SgcDetachablePanelKind::DoorRight
+                        | rbr_formats::sgc::SgcDetachablePanelKind::Exhaust
+                );
+                scene.car_panel_hinge_pivots[pi] = if is_hinged
+                    && let Some(orig) = panel_node_origins[pi]
+                    && orig.clamp(min, max).distance(orig) <= 0.50
+                {
+                    orig
+                } else {
+                    fallback_hinge
+                };
             }
         }
     }

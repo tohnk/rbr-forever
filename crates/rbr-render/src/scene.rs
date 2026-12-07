@@ -1694,8 +1694,13 @@ pub struct SceneData {
     pub car_interior_wiper_left_node: Option<(Mat4, f32)>,
     /// Interior `i_wiper_r` spindle `(node_mat, sweep_sign)`.
     pub car_interior_wiper_right_node: Option<(Mat4, f32)>,
-    /// Centroid of each detachable panel (`SgcDetachablePanelKind::ALL`) in car-local `.sgc` Y-up space.
+    /// Centroid of each detachable panel (`SgcDetachablePanelKind::ALL`) in car-local `.sgc` Y-up space
+    /// (used as tumbling 6-DOF center-of-mass pivot once detached).
     pub car_panel_pivots: [Vec3; 7],
+    /// Hinge/mount pivot of each detachable panel (`SgcDetachablePanelKind::ALL`) in car-local `.sgc`
+    /// Y-up space, sourced from authored `.sgc` `NodeTM` origins with AABB hinge-edge fallback
+    /// (used for retail 2-stage loose/flapping rotation before detachment).
+    pub car_panel_hinge_pivots: [Vec3; 7],
     /// Deformable `.sgc` car meshes retaining CPU base vertices & 64-zone weights for live crumple updates.
     pub deformable_car_meshes: Vec<DeformableCarMesh>,
     /// Live `.sgs` skinned characters animated by `.sga` clips (marshals, spectators, driver).
@@ -1760,6 +1765,7 @@ impl SceneData {
             car_interior_wiper_left_node: None,
             car_interior_wiper_right_node: None,
             car_panel_pivots: [Vec3::ZERO; 7],
+            car_panel_hinge_pivots: [Vec3::ZERO; 7],
             deformable_car_meshes: Vec::new(),
             animated_characters: Vec::new(),
             fence_chains: Vec::new(),

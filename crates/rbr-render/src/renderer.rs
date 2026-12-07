@@ -495,6 +495,7 @@ pub struct Renderer {
     car_interior_wiper_right_node: Option<(glam::Mat4, f32)>,
     wiper_angle_rad: f32,
     car_panel_pivots: [glam::Vec3; 7],
+    car_panel_hinge_pivots: [glam::Vec3; 7],
     detached_panels: [DetachedPanelPose; 7],
     car_light_flares: Vec<CarLightFlareDef>,
     car_lights: VehicleLightState,
@@ -1448,6 +1449,7 @@ impl Renderer {
             car_interior_wiper_right_node: scene.car_interior_wiper_right_node,
             wiper_angle_rad: 0.0,
             car_panel_pivots: scene.car_panel_pivots,
+            car_panel_hinge_pivots: scene.car_panel_hinge_pivots,
             detached_panels: [DetachedPanelPose::default(); 7],
             car_light_flares: scene.car_light_flares.clone(),
             car_lights: VehicleLightState::default(),
@@ -1616,6 +1618,7 @@ impl Renderer {
         self.car_interior_wiper_right_node = scene.car_interior_wiper_right_node;
         self.wiper_angle_rad = 0.0;
         self.car_panel_pivots = scene.car_panel_pivots;
+        self.car_panel_hinge_pivots = scene.car_panel_hinge_pivots;
         self.detached_panels = [DetachedPanelPose::default(); 7];
         self.car_light_flares = scene.car_light_flares.clone();
         self.car_lights = VehicleLightState::default();
@@ -2924,7 +2927,7 @@ impl Renderer {
                     None => glam::Mat4::ZERO,
                 };
             } else if let Some(local_delta) = state.local_offset {
-                let p = self.car_panel_pivots[pi];
+                let p = self.car_panel_hinge_pivots[pi];
                 self.models[slot] = body_mat
                     * glam::Mat4::from_translation(p)
                     * local_delta
