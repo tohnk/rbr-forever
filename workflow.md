@@ -1,7 +1,7 @@
 # RSF RBR Reconstruction — Engineering & Reverse-Engineering Workflow
 
-Updated: 2026-12-03  
-Goals & Roadmap: [plan.md](plan.md) · Swarm Workflow: [swarm-workflow.md](swarm-workflow.md) · Deferred-to-Audit Queue: [deferred-to-audit.md](deferred-to-audit.md) · Implementation Archive (Phases 1–4): [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md)
+Updated: 2026-12-07  
+Goals & Roadmap: [plan.md](plan.md) · Parity Roadmap: [parity-roadmap.md](parity-roadmap.md) · Swarm Workflow: [swarm-workflow.md](swarm-workflow.md) · Deferred-to-Audit Queue: [deferred-to-audit.md](deferred-to-audit.md) · Implementation Archive (Phases 1–4): [plan-archive.md](plan-archive.md) · Audit Archive: [audit-archive.md](audit-archive.md)
 
 ---
 
