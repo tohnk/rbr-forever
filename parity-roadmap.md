@@ -7,7 +7,7 @@ Active plan: [plan.md](plan.md) · Engineering & RE Workflow: [workflow.md](work
 
 ## Purpose & Boundaries
 
-Replace educated estimates of *"how much of offline RSF RBR is ported and how close is it in look and behavior?"* with a **two-stage, deterministic measurement and closure plan** — running **Stage 1 (Bottom-Up Semantic Triage)** first to establish an exhaustive static accounting of consequential code and close remaining faithful gaps, followed by **Stage 2 (Top-Down Runtime Oracle & Playtest Verification)** to prove end-to-end look, sound, driving feel, and hardware parity against live Windows RSF RBR.
+Replace educated estimates of *"how much of offline RSF RBR is ported and how close is it in look and behavior?"* with a **two-stage, deterministic measurement and closure plan** — running **Stage 1 (Bottom-Up)** first (**1A** schema & inventory tooling → **1B** Rust → Ghidra verification & bug-fix sweep of our existing codebase → **1C** Ghidra → Rust residual frontier triage → **1D** close prioritized missing gaps), followed by **Stage 2 (Top-Down Runtime Oracle & Playtest Verification)** to prove end-to-end look, sound, driving feel, and hardware parity against live Windows RSF RBR.
 
 - **Strictly faithful offline RSF RBR scope:** Applies to `main` (offline RBR 1.02 SSE + NGP 7.5 rev 779 + RSF/BTB content and shipped offline RSF plugins, direct-LDR hardware MSAA `1×`/`4×`). Modern visual remaster features (HDR, modern bloom, volumetric clouds, SSR, GI, TAA) remain out of scope for `main` and deferred to a future `enhanced` branch.
 - **Anti-circularity & non-destructive invariant:** All binary triage verdicts flow strictly one-way from shipped binaries and assets (`out/rbr_game/`, `out/rbr_binaries/`). Never delete raw rows in `analysis/recovery/index.sqlite`, and never discard code heuristically without recording an auditable semantic disposition.
@@ -43,7 +43,14 @@ Read-only snapshot of `analysis/recovery/index.sqlite` across the 6 Ghidra-index
 
 ---
 
-## 2. Stage 1 (Do First) — Bottom-Up Exhaustive Semantic Triage & Consequential-Gap Closure
+## 2. Stage 1 (Do First) — Bottom-Up Verification, Semantic Triage & Consequential-Gap Closure
+
+Stage 1 intentionally verifies **Ours → Binary (Stage 1B) BEFORE Binary → Ours (Stage 1C)**:
+
+- **Why this order:** Across `crates/*/src/`, our code already cites hundreds of retail binary VAs (`rbr-physics` `467`, `rbr-formats` `378`, `rbr-render` `309`, `rbr-gameplay` `164`, `rbr-audio` `101`, `rbr-viewer` `70`) with far fewer `impl_refs` logged in `symbols.jsonl` (`795` symbols total; `rbr-gameplay` `56`, `rbr-audio` `54`, `rbr-viewer` `77`). Walking our well-structured `98` Rust source files first drains `ported_unlogged` in modular order and shakes out unanchored heuristics/bugs in our own code, so when Stage 1C flips to Ghidra → Rust, everything left unmapped in Ghidra is almost purely either `plumbing_irrelevant` or genuinely `missing_consequential` — eliminating repeated cross-repo searches across `210k` LOC.
+- **Two mandatory guardrails:**
+  1. **Separate native/Stage-B Rust from retail-behavior Rust up front:** Tag `wgpu` buffer/pipeline glue, `AssetCache`, OS folder picker, Stage B QoL (Practice/Rewind, HUD customization, telemetry graphs), and clean-room `DirectorsCut` explicitly as `native_rust` / `stage_b` so Ghidra matching focuses strictly on retail-behavior code.
+  2. **Preserve anti-circularity & partial-match honesty:** Never promote a comment VA to `L4` without checking the actual Ghidra decompilation; if a Rust function implements only part of a Ghidra routine (e.g. 2 of 4 branches), mark the binary function `L2` and record the missing branches as `missing_consequential` so Stage 1C does not treat them as closed.
 
 ### 2.1 Semantic Disposition Taxonomy
 
@@ -52,9 +59,9 @@ Every uncovered substantive cluster/function in the 6 Ghidra-indexed binaries (s
 | Verdict | Meaning | Counts in Consequential Denominator? |
 | --- | --- | --- |
 | `ported_verified` | Decompiled/verified and mapped to Rust (`symbols.jsonl` L3/L4 + `impl_refs`). | Yes (numerator + denominator) |
-| `ported_unlogged` | Retail behavior is already faithfully implemented in Rust; log/upgrade into `symbols.jsonl` with `impl_refs` once verified. | Yes (numerator + denominator) |
+| `ported_unlogged` | Retail behavior is already faithfully implemented in Rust; verify against Ghidra and promote into `symbols.jsonl` (`L4`, or `L2` if partial) during Stage 1B. | Yes (numerator + denominator) |
 | `plumbing_irrelevant` | Win32/D3D8/DirectSound/DirectInput COM & HAL glue, C++ STL/iostream/allocator/logging boilerplate, or legacy 4:3 bitmap menu widget plumbing superseded by our native Rust architecture. | No (explicitly excluded with rationale + VA pointer) |
-| `missing_consequential` | Genuine unported offline RSF RBR behavior, visual/audio effect, game-mode rule, or UI capability. | Yes (denominator only → feeds closure queue) |
+| `missing_consequential` | Genuine unported offline RSF RBR behavior, visual/audio effect, game-mode rule, or UI capability. | Yes (denominator only → feeds Stage 1D closure queue) |
 | `out_of_scope` | RSF online servers, anti-cheat, RSF-encrypted stages, CD/DRM checks, Win32 installer/launcher updater. | No (out of project scope) |
 
 ### 2.2 Non-Circular Consequential Static Coverage Metric
@@ -66,27 +73,34 @@ $$\text{Consequential Coverage} = \frac{\text{ported\_verified} + \text{ported\_
 
 ### 2.3 Execution Sequence
 
-1. **Step 1A — Disposition Ledger & `build_map.py` View *(Sequential, main session)*:**
-   - Add a non-destructive knowledge ledger (e.g. `analysis/knowledge/triage_dispositions.jsonl`) validated by `analysis/tools/build_map.py` against `(artifact_id, entry_va)` in `functions`/`function_triage`, with a summary view (`v_consequential_coverage`) reporting `ported_verified`, `ported_unlogged`, `plumbing_irrelevant`, `missing_consequential`, `out_of_scope`, and `undecided` by binary and subsystem.
-   - Support cluster-level attribution (RTTI class / `call_islands` ID + evidence note) so every excluded plumbing cluster is auditable in one query.
-2. **Step 1B — Parallel Cluster-First Semantic Triage *(`/swarm` — 5 read-only `inherit` investigators)*:**
-   - Triage by **RTTI class, `call_islands`, `v_l34_frontier`, `v_unmapped_ngp_targets`, and `v_ngp_core_uncovered`** rather than one-by-one across ~10k loose functions:
-     1. **`race_loop_ui` (`394.1 KB` uncov):** `rbr_sse_non4gb` + `ngp_dll` menus, Options/Audio/Video screens, profiles, season/school/career rules.
-     2. **`rendering` + `btb_rx_stages` + `animation_locomotion` (`448.6 KB` uncov):** `hedgehog3d_dll`, `rbr_sse_non4gb` rendering & `CPC_ImageFilter` (`filter.rbz`), `rbr_rx_dll`, `locomotion_dll`.
-     3. **`physics_ngp` + `collision_stage` (`389.5 KB` uncov):** `rbr_sse_non4gb` + `ngp_dll` remaining physics, damage (`CCarDamageHandler`), and world-contact helpers.
-     4. **`audio_fmod` + `assets_vfs` + `input_ffb_plugins` (`192.0 KB` uncov):** `ngpfmod_daemon_x64`, `rbr_sse_non4gb`, `ngp_dll` sound/VFS/input/FFB helpers.
-     5. **`(unassigned)` (`407.4 KB`) + `unclassified_app` (`430.3 KB`) gray-zone sweep:** verify no consequential engine island is misfiled outside assigned subsystems.
-   - Reconcile in the main session: upgrade `ported_unlogged` entries into `analysis/knowledge/symbols.jsonl`, log `plumbing_irrelevant`/`out_of_scope` clusters into `triage_dispositions.jsonl`, and consolidate every verified `missing_consequential` item into a ranked implementation queue.
-   - *(Optional accelerator if a Windows RSF RBR install is available during Stage 1:* capture a dynamic function-execution trace across driving, crashes, replays, menus, Service Park, and Rally School to tag executed "hot" functions first and prioritize them ahead of cold/startup code.)*
-3. **Step 1C — Shipped Asset & Unindexed RSF Plugin Accounting + Consequential Gap Closure:**
-   - Complete the companion inventory for unindexed offline RSF plugins (`openRBRTriples.dll`, `openRBRVR.dll`, `GaugerPlugin.dll`, plus any remaining `RBRHUD`/`RBRControls`/`PaceNote`/`RBRCountdown`/`NGPCarMenu` edges) and every unwired `out/rbr_game/` asset folder.
-   - Implement prioritized `missing_consequential` gaps (grouped by crate/subsystem on clean feature branches, passing the full `GEMINI.md` merge gate) so Stage 2 runs against a feature-complete faithful baseline.
+1. **Step 1A — Disposition Ledger, `build_map.py` View & Rust Inventory Tooling *(Done)*:**
+   - Added `analysis/knowledge/triage_dispositions.jsonl` (`scope: function|rtti_class|island`, strict validation against stale L3/L4 entries, conflicting cluster verdicts, and non-active buckets) + `triage_dispositions` table and `v_function_effective_verdict` / `v_consequential_coverage` / `v_consequential_coverage_by_subsystem` views (including `[min_consequential_pct_kb..consequential_pct_kb]` bounds) in `analysis/recovery/schema.sql`, `analysis/tools/build_map.py`, `analysis/knowledge/ontology.jsonl`, and `analysis/tools/map_query.py` (`frontier --kind consequential`, `show`, `fts --type disposition`).
+   - Added `analysis/knowledge/rust_module_classifications.jsonl` (`98/98` production source files classified 1:1: `82` `retail_behavior`/`mixed` across Slices `1B-1..1B-4`, `16` `native_rust`/`stage_b`) and `analysis/tools/rust_inventory.py` (`check`, `summary`, `slice`, `unlogged`, `stale-refs`).
+   - **Live Stage 1A baseline:** `in_scope_game + unclassified_app = 2,864.2 KB` (`decided = 21.0%`, `conseq_bounds = [21.0%..100.0%]`, `undecided >128B = 4,907` fns / `1,789.3 KB`); `rust_inventory.py` immediately surfaced **`133` already-cited binary functions (`72.5 KB`) below L3** (incl. `rbr_sse_non4gb:0x00606270` `6,676 B`, `0x0048f680` `3,340 B`, `0x005caa70` `3,023 B`, `0x004f3030` `2,321 B`, `rbr_rx_dll:0x10021fa0` `1,998 B`) and **`13` stale `symbols.jsonl` `impl_refs`** to clean up during Stage 1B.
+2. **Step 1B — Rust → Ghidra ("Ours → Binary") Verification & Bug-Fix Sweep *(Per-crate/subsystem branches; `/swarm` read-only discovery → main-session fixes + `symbols.jsonl` upgrades)*:**
+   - Systematically walk every `retail_behavior` module across all 6 runtime crates in scoped slice branches (per [GEMINI.md](GEMINI.md)), verifying equations, constants, clamps, state transitions, and asset loaders directly against Ghidra decompilation:
+     - **Slice 1B-1:** `rbr-audio` + `rbr-gameplay` (highest unlogged VA-mention-to-`impl_refs` ratio: `101`/`164` VA mentions vs `54`/`56` `impl_refs`).
+     - **Slice 1B-2:** `rbr-formats` + `rbr-physics` (verify remaining unanchored parsers and older Phase 1–4 helpers; `378`/`467` VA mentions vs `254`/`256` `impl_refs`).
+     - **Slice 1B-3:** `rbr-render` (audit retail shader/lighting/FX/camera/world/RBRHUD/IK modules against `hedgehog3d_dll`, `rbr_rx_dll`, `locomotion_dll`, `rbr_sse_non4gb`; separate `wgpu`/`AssetCache`/turntable `native_rust`).
+     - **Slice 1B-4:** `rbr-viewer` (audit input/FFB/garage/menu/replay/driving wiring against `rbr_sse_non4gb`, `ngp_dll`, `rbrcontrols_dll`, `pacenote_dll`; separate desktop/setup/Stage B `native_rust`).
+   - For each slice: fix any parity bugs discovered along the way (with discriminating tests), add canonical `/// Provenance:` tags, promote verified binary routines to `symbols.jsonl` (`L4`, or `L2` + `missing_consequential` for partial branches), and pass the full merge gate.
+3. **Step 1C — Ghidra → Rust ("Binary → Ours") Residual Frontier Triage *(`/swarm` — 5 read-only `inherit` investigators)*:**
+   - Once Stage 1B has mapped and verified all our existing Rust code, flip direction and inspect ONLY what remains uncovered in `index.sqlite` (`in_scope_game` + `unclassified_app`), grouped by RTTI class, `call_islands`, `v_l34_frontier`, `v_unmapped_ngp_targets`, and `v_ngp_core_uncovered`:
+     1. **`race_loop_ui`:** remaining `rbr_sse_non4gb` + `ngp_dll` menus, Options/Audio/Video screens, profiles, season/school/career rules.
+     2. **`rendering` + `btb_rx_stages` + `animation_locomotion`:** remaining `hedgehog3d_dll`, `rbr_sse_non4gb` rendering & `CPC_ImageFilter` (`filter.rbz`), `rbr_rx_dll`, `locomotion_dll`.
+     3. **`physics_ngp` + `collision_stage`:** remaining `rbr_sse_non4gb` + `ngp_dll` physics, damage (`CCarDamageHandler`), and world-contact helpers.
+     4. **`audio_fmod` + `assets_vfs` + `input_ffb_plugins`:** remaining `ngpfmod_daemon_x64`, `rbr_sse_non4gb`, `ngp_dll` sound/VFS/input/FFB helpers.
+     5. **`(unassigned)` + `unclassified_app` gray-zone sweep:** verify no consequential engine island is misfiled outside assigned subsystems.
+   - Reconcile in the main session: record every cluster in `triage_dispositions.jsonl` (`plumbing_irrelevant`, `missing_consequential`, or `out_of_scope`) until `undecided = 0`, and complete the companion inventory for unindexed offline RSF plugins (`openRBRTriples.dll`, `openRBRVR.dll`, `GaugerPlugin.dll`, plus residual `RBRHUD`/`RBRControls`/`PaceNote`/`RBRCountdown`/`NGPCarMenu` edges) and unwired `out/rbr_game/` assets.
+   - *(Optional accelerator if a Windows RSF RBR install is available during Stage 1C:* capture a dynamic function-execution trace across driving, crashes, replays, menus, Service Park, and Rally School to prioritize executed "hot" functions ahead of cold/startup code.)*
+4. **Step 1D — Close Prioritized `missing_consequential` Gaps *(Feature branches)*:**
+   - Implement the finalized offline RSF RBR `missing_consequential` backlog from Stage 1B/1C (Options/Audio UI, Windows DirectInput FFB, `Audio/RS` Rally School voiceovers, podium ambience, `filter.rbz`, roadside crash set-piece, `acci*/weat*.ini`, plus any newly surfaced consequential clusters and chosen display plugins) on clean feature branches passing the `GEMINI.md` merge gate, so Stage 2 runs against a complete faithful baseline.
 
 ---
 
 ## 3. Known Faithful-Parity Gap Baseline (2026-12-07 Verified Inventory)
 
-Before Stage 1B finishes scanning the remaining Ghidra clusters, our asset and codebase audit against `out/rbr_game/` and `crates/*/src/` already identifies these concrete offline RSF RBR gaps (strictly zero modern remaster enhancements):
+Before Stage 1B/1C finish auditing our codebase and the remaining Ghidra clusters, our asset and codebase audit against `out/rbr_game/` and `crates/*/src/` already identifies these concrete offline RSF RBR gaps (strictly zero modern remaster enhancements):
 
 | Priority / Crate | Verified Missing Offline RSF RBR Items | Evidence / Asset Source |
 | --- | --- | --- |
@@ -94,7 +108,7 @@ Before Stage 1B finishes scanning the remaining Ghidra clusters, our asset and c
 | **2. `rbr-render`** | Shipped offline RSF display plugins: `openRBRTriples.dll` (multi-viewport triple-screen + bezel), `openRBRVR.dll` (OpenXR/OpenVR), `GaugerPlugin.dll` (legacy 2D analog gauges); retail Replay post-processing filters (`filter.rbz` `23` shaders: `CPC_ImageFilter`, `CTrailFilter`, `CRadialFilter` `"Fake motion blur"`, `CSepiaFilter`, `CNegativeFilter`, `CPaintingFilter`/`kuwahara`, `CRobertsFilter`, `CGaussianFilter`); roadside crashed AI car set-piece (`Scripts.rbz` `load_crashcar_site0..2.lua` / `load_crashdriver*` / `load_crashcodriver*`); `VertexShaders/fog/IO{Single,Double}Texture.vso`, `Misc/Part2D.ini` (`[Effect Break]`/`[Effect Bug Splash]`/`[Effect Rain]`) + `WS_Rain_Blur*.dds`, remaining `LocoMotion.dll` TCB tracks. | `out/rbr_game/Plugins/`, `filter.rbz`, `Scripts.rbz`, `VertexShaders/fog/`, `misc.rbz`, `index.sqlite` |
 | **3. `rbr-audio`** | `Audio/RS/<lang>/*.ogg` (`2,255` Rally School instructor voiceover clips, `33.1 MB` across 7 languages, ~38% of `audio.dat`); `Audio/Ambient/Prize/01..05.wav` (`1.6 MB` podium applause); `Audio/Season/{up,down}.wav`; per-bus mixer gain APIs (`master`/`engine`/`sfx`/`speech`/`music`); vanilla non-English `audio.dat` pacenotes (`Audio/Speech/{Czh..Spa}`, `Num*`, `CoOther.ini`/`Numother.ini`, mitigated when RSF `Plugins/Pacenote/` voice packs are present). | `out/rbr_game/audio.dat`, `rbr_sse_non4gb` `VCRallySchoolSnd`, `crates/rbr-audio/src/lib.rs` |
 | **4. `rbr-gameplay`** | Retail Season AI accident & weather probability tables (`Misc/ai/acci*.ini`, `weat*.ini`, `bad_w.ini`, `nice_w.ini`, `CAICarDmgPenaltyTable` `0x005caa70`); Rally School `Audio/RS` cue trigger wiring in `school.rs`; `Misc/maps.m2b` / `maps.rmb` 2D rally maps. | `out/rbr_game/misc.rbz`, `crates/rbr-gameplay/src/{rally,school}.rs` |
-| **5. `rbr-physics` & `rbr-formats`** | Core offline NGP 7.5 rev 779 physics and asset parsing are effectively feature-complete; Stage 1B will confirm whether any long-tail helpers (`CCarDamageHandler` `0x004ed370`, world-contact helpers `0x004e1370`/`0x004e1eb0`) contain unported edge-case mechanics, plus minor ancillary parsers supporting the items above. | `index.sqlite`, `crates/rbr-physics/`, `crates/rbr-formats/` |
+| **5. `rbr-physics` & `rbr-formats`** | Core offline NGP 7.5 rev 779 physics and asset parsing are effectively feature-complete; Stage 1B/1C will confirm whether any unanchored Phase 1–4 helpers or long-tail binary routines (`CCarDamageHandler` `0x004ed370`, world-contact helpers `0x004e1370`/`0x004e1eb0`) contain unported edge-case mechanics, plus minor ancillary parsers supporting the items above. | `index.sqlite`, `crates/rbr-physics/`, `crates/rbr-formats/` |
 
 ---
 
@@ -121,9 +135,9 @@ $$\text{Overall Closeness} = \sum_{i=1}^{5} w_i \cdot (\text{Breadth}_i \times \
 ## 5. Stage Exit Criteria
 
 - **Stage 1 Complete (Bottom-Up):**
-  1. `undecided = 0` across all substantive `>128 B` `in_scope_game` functions (`4,093` fns / `1,517.5 KB`), `unclassified_app` (`430.3 KB`), unindexed offline RSF plugins, and `out/rbr_game/` asset categories.
-  2. `build_map.py` validates every disposition with `0` unresolved links and publishes an exact, non-circular `Consequential Coverage` percentage.
-  3. All agreed high/medium `missing_consequential` gaps (Options/Audio UI, Windows FFB, `Audio/RS` Rally School voiceovers, podium ambience, `filter.rbz`, roadside crash set-piece, `acci*/weat*.ini`, plus any newly surfaced binary-frontier gaps and chosen display plugins) are closed and verified under the `GEMINI.md` merge gate.
+  1. **1A + 1B (Ours → Binary):** Every `crates/*/src/` file is classified (`retail_behavior` vs `native_rust`/`stage_b`), every retail-behavior module is verified against Ghidra with discovered parity bugs fixed and discriminating tests merged, and verified routines are logged in `symbols.jsonl` (`L4`, or `L2` + `missing_consequential` for partial branches).
+  2. **1C (Binary → Ours):** `undecided = 0` across all substantive `>128 B` `in_scope_game` functions (`4,093` fns / `1,517.5 KB`), `unclassified_app` (`430.3 KB`), unindexed offline RSF plugins, and `out/rbr_game/` asset categories; `build_map.py` validates every disposition with `0` unresolved links and publishes an exact, non-circular `Consequential Coverage` percentage.
+  3. **1D (Gap Closure):** All agreed high/medium `missing_consequential` gaps (Options/Audio UI, Windows FFB, `Audio/RS` Rally School voiceovers, podium ambience, `filter.rbz`, roadside crash set-piece, `acci*/weat*.ini`, plus any newly surfaced binary-frontier gaps and chosen display plugins) are closed and verified under the `GEMINI.md` merge gate.
 - **Stage 2 Complete (Top-Down):**
   1. Live Windows RSF RBR side-by-side capture suites (physics telemetry, matched-camera frames, matched-replay audio) executed and archived with measured error bounds and resolved regressions.
   2. Real-rig human playtest scorecard signed off across gravel/tarmac/snow + BTB + dusk/night/rain + 3D Frontend/Service/Podium scenes.

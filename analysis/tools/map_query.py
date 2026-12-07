@@ -13,8 +13,8 @@ Usage:
   python3 -B analysis/tools/map_query.py class <pattern> [--methods]
   python3 -B analysis/tools/map_query.py hooks [--module PAT] [--target VA] [--unmapped]
   python3 -B analysis/tools/map_query.py strings <pattern> [--artifact ART]
-  python3 -B analysis/tools/map_query.py fts <query> [--type claim|gap|symbol|subsystem|asset_format]
-  python3 -B analysis/tools/map_query.py frontier [--kind summary|l34|ngp|rtti|gray]
+  python3 -B analysis/tools/map_query.py fts <query> [--type claim|gap|symbol|subsystem|asset_format|disposition]
+  python3 -B analysis/tools/map_query.py frontier [--kind summary|consequential|l34|ngp|rtti|gray]
   python3 -B analysis/tools/map_query.py sql "<SELECT ...>"
 """
 
@@ -228,6 +228,16 @@ def cmd_show(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         )
     if row["notes"]:
         print(f"notes: {row['notes']}")
+    disp_row = conn.execute(
+        "SELECT verdict, cluster_ref, subsystem_id, rationale, evidence_ref FROM triage_dispositions WHERE artifact_id = ? AND entry_va = ?",
+        (a, ev),
+    ).fetchone()
+    if disp_row:
+        print(
+            f"disposition={disp_row['verdict']}  cluster={disp_row['cluster_ref'] or '-'}  "
+            f"sub={disp_row['subsystem_id'] or '-'}  ev={disp_row['evidence_ref'] or '-'}"
+        )
+        print(f"  rationale: {disp_row['rationale']}")
 
     callers = conn.execute(
         """
@@ -797,6 +807,35 @@ def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
             )
         return 0
 
+    if kind == "consequential":
+        print("=== Consequential Coverage by Binary & Bucket (v_consequential_coverage) ===")
+        for r in conn.execute("SELECT * FROM v_consequential_coverage"):
+            if art and r["artifact_id"] != art:
+                continue
+            cmin = f"{r['min_consequential_pct_kb']:>5.1f}%" if r["min_consequential_pct_kb"] is not None else "   n/a"
+            cmax = f"{r['consequential_pct_kb']:>5.1f}%" if r["consequential_pct_kb"] is not None else "   n/a"
+            print(
+                f"  {r['artifact_id']:19s} [{r['triage_bucket']:16s}] tot={r['total_kb']:>6.1f}KB  "
+                f"ver={r['ported_verified_kb']:>5.1f} unlog={r['ported_unlogged_kb']:>5.1f} "
+                f"miss={r['missing_consequential_kb']:>5.1f} plumb={r['plumbing_irrelevant_kb']:>5.1f} "
+                f"oos={r['out_of_scope_kb']:>4.1f} undec={r['undecided_kb']:>6.1f} (>128B={r['undecided_gt128_fns']:>4}/{r['undecided_gt128_kb']:>6.1f}KB)  "
+                f"dec={r['decided_pct_kb']:>5.1f}% bounds=[{cmin}..{cmax}]"
+            )
+        print("\n=== Consequential Coverage by Subsystem (v_consequential_coverage_by_subsystem) ===")
+        for r in conn.execute("SELECT * FROM v_consequential_coverage_by_subsystem"):
+            if args.subsystem and r["subsystem_id"] != args.subsystem:
+                continue
+            cmin = f"{r['min_consequential_pct_kb']:>5.1f}%" if r["min_consequential_pct_kb"] is not None else "   n/a"
+            cmax = f"{r['consequential_pct_kb']:>5.1f}%" if r["consequential_pct_kb"] is not None else "   n/a"
+            print(
+                f"  {r['subsystem_id']:22s} tot={r['total_kb']:>6.1f}KB  "
+                f"ver={r['ported_verified_kb']:>5.1f} unlog={r['ported_unlogged_kb']:>5.1f} "
+                f"miss={r['missing_consequential_kb']:>5.1f} plumb={r['plumbing_irrelevant_kb']:>5.1f} "
+                f"undec={r['undecided_kb']:>6.1f} (>128B={r['undecided_gt128_fns']:>4}/{r['undecided_gt128_kb']:>6.1f}KB)  "
+                f"dec={r['decided_pct_kb']:>5.1f}% bounds=[{cmin}..{cmax}]"
+            )
+        return 0
+
     if kind == "l34":
         conds: list[str] = []
         params: list[Any] = []
@@ -919,11 +958,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fts = sub.add_parser("fts", help="Full-text search over knowledge_fts")
     p_fts.add_argument("query", help="FTS5 MATCH query")
-    p_fts.add_argument("--type", choices=("subsystem", "claim", "gap", "asset_format", "symbol"), default=None)
+    p_fts.add_argument("--type", choices=("subsystem", "claim", "gap", "asset_format", "symbol", "disposition"), default=None)
     p_fts.add_argument("--limit", type=int, default=25)
 
     p_fr = sub.add_parser("frontier", help="Show Schema v2 coverage summary or gap queues")
-    p_fr.add_argument("--kind", choices=("summary", "l34", "ngp", "rtti", "gray"), default="summary")
+    p_fr.add_argument("--kind", choices=("summary", "consequential", "l34", "ngp", "rtti", "gray"), default="summary")
     p_fr.add_argument("--artifact", default=None)
     p_fr.add_argument("--subsystem", default=None)
     p_fr.add_argument("--limit", type=int, default=40)

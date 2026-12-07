@@ -30,6 +30,7 @@ import build_codeql_map  # noqa: E402
 import build_map  # noqa: E402
 import graph_triage  # noqa: E402
 import map_query  # noqa: E402
+import rust_inventory  # noqa: E402
 
 
 def _build_synthetic_pe32(
@@ -600,6 +601,270 @@ class MapQueryTests(unittest.TestCase):
         src = (TOOLS_DIR / "build_map.py").read_text(encoding="utf-8")
         self.assertIn("range(max(0, ngp_text_sz - 4))", src)
         self.assertNotIn("range(ngp_text_sz - 5)", src)
+
+
+class Stage1ATriageAndRustInventoryTests(unittest.TestCase):
+    def _seed_triage_fixture(self, conn: sqlite3.Connection) -> None:
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+        conn.execute(
+            "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) "
+            "VALUES ('rbr_sse_non4gb', 'executable', 'RBR.exe', 4096, ?, 'x86', 32, 4194304, 'RBR exe')",
+            ("a" * 64,),
+        )
+        conn.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES ('rendering', 'Rendering', 1, 'Render')")
+        conn.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES ('physics_ngp', 'Physics', 2, 'Physics')")
+        conn.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES ('rev1', 'rbr_sse_non4gb', 'test', '1')")
+
+        # 5 functions:
+        #   0x401000: L4 ported_verified (1024 B, in_scope_game, rendering)
+        #   0x402000: L0 uncovered (1024 B, in_scope_game, rendering, rtti=CD3DWrap, island=1)
+        #   0x403000: L0 uncovered (1024 B, in_scope_game, rendering, rtti=CD3DWrap, island=1) -> overridden by function scope
+        #   0x404000: L0 uncovered (1024 B, unclassified_app, None, rtti='', island=2)
+        #   0x405000: L0 excluded  (512 B, third_party_lib)
+        fn_rows = [
+            (0x00401000, 1024, "rbr_ported_fn", "rendering", "L4", "in_scope_game", "", None),
+            (0x00402000, 1024, "FUN_00402000", "rendering", "L0", "in_scope_game", "CD3DWrap", 1),
+            (0x00403000, 1024, "FUN_00403000", "rendering", "L0", "in_scope_game", "CD3DWrap", 1),
+            (0x00404000, 1024, "FUN_00404000", None, "L0", "unclassified_app", "", 2),
+            (0x00405000, 512, "FUN_00405000", None, "L0", "third_party_lib", "", None),
+        ]
+        for va, sz, nm, sub, cov, bucket, rtti, isl in fn_rows:
+            conn.execute(
+                "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, size_bytes, name, classification, subsystem_id, decompile_status, coverage_level) "
+                "VALUES ('rbr_sse_non4gb', 'rev1', 'ram', ?, ?, ?, 'local', ?, 'ok', ?)",
+                (va, sz, nm, sub, cov),
+            )
+            conn.execute(
+                "INSERT INTO function_triage(artifact_id, entry_va, ghidra_name, body_bytes, display_name, inferred_subsystem, rtti_class, island_id, triage_bucket, triage_reason) "
+                "VALUES ('rbr_sse_non4gb', ?, ?, ?, ?, ?, ?, ?, ?, 'test')",
+                (va, nm, sz, nm, sub, rtti, isl, bucket),
+            )
+
+    def test_triage_dispositions_cluster_override_bounds_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "index.sqlite"
+            conn = sqlite3.connect(db_path)
+            self._seed_triage_fixture(conn)
+            cur = conn.cursor()
+
+            # Cluster rule classifies CD3DWrap (0x402000, 0x403000) as plumbing_irrelevant;
+            # function-scoped override promotes 0x403000 to missing_consequential;
+            # island rule classifies gray-zone 0x404000 as ported_unlogged in physics_ngp.
+            loaded = build_map.load_triage_dispositions(
+                cur,
+                [
+                    {
+                        "scope": "rtti_class",
+                        "artifact_id": "rbr_sse_non4gb",
+                        "rtti_class": "CD3DWrap",
+                        "verdict": "plumbing_irrelevant",
+                        "rationale": "Pure D3D8 COM wrapper",
+                        "evidence_ref": "rbr_sse_non4gb:CD3DWrap",
+                    },
+                    {
+                        "scope": "function",
+                        "artifact_id": "rbr_sse_non4gb",
+                        "va": "0x00403000",
+                        "verdict": "missing_consequential",
+                        "subsystem_id": "rendering",
+                        "cluster_ref": "CD3DWrap",
+                        "rationale": "Retail filter pass needed in Rust",
+                        "evidence_ref": "rbr_sse_non4gb:0x00403000",
+                    },
+                    {
+                        "scope": "island",
+                        "artifact_id": "rbr_sse_non4gb",
+                        "island_id": 2,
+                        "verdict": "ported_unlogged",
+                        "subsystem_id": "physics_ngp",
+                        "rationale": "Already implemented in rbr-physics",
+                        "evidence_ref": "rbr_sse_non4gb:island=2",
+                    },
+                ],
+            )
+            self.assertEqual(loaded, 3)
+
+            # Verify FTS indexes dispositions cleanly
+            fts_cnt = build_map.populate_knowledge_fts(cur, unlock_rerbr=False)
+            self.assertEqual(fts_cnt, 5)  # 2 subsystems + 3 dispositions
+
+            # Verify exact consequential coverage & collapsed bounds when undecided == 0
+            row_core = cur.execute(
+                "SELECT total_kb, ported_verified_kb, ported_unlogged_kb, missing_consequential_kb, "
+                "plumbing_irrelevant_kb, undecided_kb, decided_pct_kb, min_consequential_pct_kb, consequential_pct_kb "
+                "FROM v_consequential_coverage WHERE artifact_id='rbr_sse_non4gb' AND triage_bucket='in_scope_game'"
+            ).fetchone()
+            # 3 KB total: 1 KB verified + 1 KB missing + 1 KB plumbing + 0 KB undecided -> 1/(1+1) = 50.0%
+            self.assertEqual(row_core, (3.0, 1.0, 0.0, 1.0, 1.0, 0.0, 100.0, 50.0, 50.0))
+
+            # Gray-zone 0x404000 moved into physics_ngp in subsystem view!
+            sub_phys = cur.execute(
+                "SELECT total_kb, ported_unlogged_kb, undecided_kb, min_consequential_pct_kb, consequential_pct_kb "
+                "FROM v_consequential_coverage_by_subsystem WHERE subsystem_id='physics_ngp'"
+            ).fetchone()
+            self.assertEqual(sub_phys, (1.0, 1.0, 0.0, 100.0, 100.0))
+
+            conn.commit()
+            conn.close()
+
+            # CLI integration: map_query frontier --kind consequential, show, and fts --type disposition
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = map_query.main(["--db", str(db_path), "frontier", "--kind", "consequential"])
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn("bounds=[ 50.0%.. 50.0%]", out.getvalue())
+
+            out2, err2 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out2), redirect_stderr(err2):
+                rc2 = map_query.main(["--db", str(db_path), "show", "rbr:0x00403000"])
+            self.assertEqual(rc2, 0, err2.getvalue())
+            self.assertIn("disposition=missing_consequential", out2.getvalue())
+
+            out3, err3 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out3), redirect_stderr(err3):
+                rc3 = map_query.main(["--db", str(db_path), "fts", "filter", "--type", "disposition"])
+            self.assertEqual(rc3, 0, err3.getvalue())
+            self.assertIn("0x00403000", out3.getvalue())
+
+    def test_triage_dispositions_rejects_stale_l4_conflicts_and_bad_buckets(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        self._seed_triage_fixture(conn)
+        cur = conn.cursor()
+
+        # 1) Stale function disposition on already-L4 function MUST fail
+        with self.assertRaisesRegex(RuntimeError, "stale disposition"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "function", "artifact_id": "rbr_sse_non4gb", "va": "0x00401000", "verdict": "ported_unlogged", "rationale": "stale"}],
+            )
+        # 2) Function in excluded bucket (third_party_lib) MUST fail
+        with self.assertRaisesRegex(RuntimeError, "third_party_lib"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "function", "artifact_id": "rbr_sse_non4gb", "va": "0x00405000", "verdict": "plumbing_irrelevant", "rationale": "bad bucket"}],
+            )
+        # 3) Conflicting cluster verdicts on overlapping RTTI class + island MUST fail
+        with self.assertRaisesRegex(RuntimeError, "conflicting cluster verdicts"):
+            build_map.load_triage_dispositions(
+                cur,
+                [
+                    {"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CD3DWrap", "verdict": "plumbing_irrelevant", "rationale": "a"},
+                    {"scope": "island", "artifact_id": "rbr_sse_non4gb", "island_id": 1, "verdict": "missing_consequential", "rationale": "b"},
+                ],
+            )
+        # 4) Empty cluster MUST fail
+        with self.assertRaisesRegex(RuntimeError, "matched 0 eligible"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CDoesNotExist", "verdict": "plumbing_irrelevant", "rationale": "empty"}],
+            )
+        conn.close()
+
+    def test_rust_inventory_prod_split_unlogged_stale_refs_and_bijection_check(self) -> None:
+        sample_rs = '''
+//! Retail parser (`RBR!0x00402000`, `RBR!0x00402020`).
+/// Provenance: rbr_sse_non4gb:0x00401000
+pub fn parse_good() -> &'static str {
+    let _s = r#"not a brace } inside raw string"#;
+    "ok"
+}
+
+#[cfg(test)]
+mod tests {
+    // Must NOT be counted as production fn or production VA mention: `RBR!0x00404000`
+    #[test]
+    fn unit_only() {
+        let _ = super::parse_good();
+    }
+}
+'''
+        prod = rust_inventory.split_prod_lines(sample_rs, is_rust=True)
+        prod_text = "\n".join(l for _, l in prod)
+        self.assertIn("pub fn parse_good", prod_text)
+        self.assertNotIn("fn unit_only", prod_text)
+        self.assertNotIn("0x00404000", prod_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            crates_dir = troot / "crates"
+            mod_file = crates_dir / "rbr-formats" / "src" / "demo.rs"
+            mod_file.parent.mkdir(parents=True, exist_ok=True)
+            mod_file.write_text(sample_rs, encoding="utf-8")
+
+            # Seed DB fixture
+            db_path = troot / "index.sqlite"
+            conn = sqlite3.connect(db_path)
+            self._seed_triage_fixture(conn)
+            conn.commit()
+            conn.close()
+
+            cls_path = troot / "rust_module_classifications.jsonl"
+            cls_path.write_text(
+                json.dumps(
+                    {
+                        "path": "crates/rbr-formats/src/demo.rs",
+                        "role": "retail_behavior",
+                        "slice": "1B-2",
+                        "stage1b_status": "pending",
+                        "target_artifacts": ["rbr_sse_non4gb"],
+                        "notes": "Demo parser",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sym_path = troot / "symbols.jsonl"
+            sym_path.write_text(
+                json.dumps(
+                    {
+                        "artifact_id": "rbr_sse_non4gb",
+                        "va": "0x00401000",
+                        "name": "rbr_ported_fn",
+                        "subsystem_id": "rendering",
+                        "coverage_level": "L4",
+                        "impl_refs": [
+                            "crates/rbr-formats/src/demo.rs::parse_good",
+                            "crates/rbr-formats/src/demo.rs::renamed_missing_fn",
+                        ],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            ro = map_query.open_ro(db_path)
+            try:
+                modules, db_idx, symbols, errors = rust_inventory.build_inventory(
+                    troot, crates_dir, cls_path, sym_path, ro
+                )
+                self.assertEqual(errors, [])
+                self.assertEqual(len(modules), 1)
+                self.assertEqual(modules[0].prod_fns, 1)
+                self.assertEqual(modules[0].prov_tags, 1)
+
+                # Both 0x00402000 (exact) and 0x00402020 (mid_function inside 0x00402000) collapse to 1 unlogged L0 fn;
+                # 0x00401000 is L4 (excluded); 0x00404000 is inside #[cfg(test)] (excluded).
+                unlogged = rust_inventory.collect_unlogged_vas(modules, db_idx)
+                self.assertEqual(len(unlogged), 1)
+                self.assertEqual(unlogged[0]["entry_va"], 0x00402000)
+                self.assertEqual(unlogged[0]["match_kind"], "exact")
+
+                # Stale impl_ref detector catches `renamed_missing_fn` but NOT `parse_good`
+                stale = rust_inventory.find_stale_impl_refs(troot, symbols)
+                self.assertEqual(len(stale), 1)
+                self.assertIn("renamed_missing_fn", stale[0][1])
+
+                # Adding an unclassified file fails strict bijection validation
+                (crates_dir / "rbr-formats" / "src" / "extra.rs").write_text("pub fn x() {}\n", encoding="utf-8")
+                errs2 = rust_inventory.validate_classifications(
+                    crates_dir, troot, rust_inventory.load_jsonl(cls_path), valid_artifacts=db_idx["artifacts"]
+                )
+                self.assertTrue(any("extra.rs" in e for e in errs2))
+            finally:
+                ro.close()
 
 
 if __name__ == "__main__":

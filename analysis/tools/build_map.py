@@ -241,6 +241,13 @@ def populate_knowledge_fts(cur: sqlite3.Cursor, *, unlock_rerbr: bool = False) -
            WHERE address_space = 'ram' AND name NOT LIKE 'FUN_%' AND notes <> ''"""
     ).fetchall():
         fts_rows.append(("symbol", r[0], r[1], r[2]))
+    for r in cur.execute(
+        """SELECT artifact_id || ':' || entry_hex,
+                  verdict || CASE WHEN cluster_ref <> '' THEN ' ' || cluster_ref ELSE '' END,
+                  COALESCE(subsystem_id, '') || ' ' || rationale || ' ' || evidence_ref
+           FROM triage_dispositions"""
+    ).fetchall():
+        fts_rows.append(("disposition", r[0], r[1], r[2]))
     cur.executemany(
         "INSERT INTO knowledge_fts(entity_type, entity_id, title, body) VALUES (?, ?, ?, ?)",
         fts_rows,
@@ -249,6 +256,161 @@ def populate_knowledge_fts(cur: sqlite3.Cursor, *, unlock_rerbr: bool = False) -
     if fts_actual != len(fts_rows):
         raise RuntimeError(f"knowledge_fts row count mismatch: expected {len(fts_rows)}, got {fts_actual}")
     return fts_actual
+
+
+VALID_DISPOSITION_VERDICTS: frozenset[str] = frozenset(
+    {"ported_unlogged", "plumbing_irrelevant", "missing_consequential", "out_of_scope"}
+)
+VALID_DISPOSITION_SCOPES: frozenset[str] = frozenset({"function", "rtti_class", "island"})
+
+
+def load_triage_dispositions(cur: sqlite3.Cursor, rows: list[dict]) -> int:
+    """Validate and load curated Stage 1 semantic dispositions into `triage_dispositions`.
+
+    Supports `scope` values:
+      - `function` (default): exact `(artifact_id, va)` row; overrides cluster rules, rejects
+        duplicates, rejects non-active buckets, and rejects functions already at L3/L4.
+      - `rtti_class`: expands over non-L3/L4 `in_scope_game`/`unclassified_app` functions
+        matching `(artifact_id, rtti_class)`.
+      - `island`: expands over non-L3/L4 `in_scope_game`/`unclassified_app` functions
+        matching `(artifact_id, island_id)`.
+    """
+    if not rows:
+        return 0
+
+    cluster_entries: list[dict] = []
+    func_entries: list[dict] = []
+    for idx, row in enumerate(rows, 1):
+        scope = str(row.get("scope", "function")).strip()
+        if scope not in VALID_DISPOSITION_SCOPES:
+            raise RuntimeError(f"triage_dispositions.jsonl row #{idx}: invalid scope {scope!r}")
+        verdict = str(row.get("verdict", "")).strip()
+        if verdict not in VALID_DISPOSITION_VERDICTS:
+            raise RuntimeError(f"triage_dispositions.jsonl row #{idx}: invalid verdict {verdict!r}")
+        rationale = str(row.get("rationale", "")).strip()
+        if not rationale:
+            raise RuntimeError(f"triage_dispositions.jsonl row #{idx}: empty rationale")
+        art = str(row.get("artifact_id", "")).strip()
+        if not art:
+            raise RuntimeError(f"triage_dispositions.jsonl row #{idx}: missing artifact_id")
+        if scope == "function":
+            func_entries.append(row)
+        else:
+            cluster_entries.append(row)
+
+    # Resolved map: (artifact_id, entry_va) -> (verdict, cluster_ref, subsystem_id, rationale, evidence_ref)
+    resolved: dict[tuple[str, int], tuple[str, str, str | None, str, str]] = {}
+
+    # Pass 1: expand cluster-scoped rules (`rtti_class`, `island`)
+    for row in cluster_entries:
+        scope = str(row["scope"]).strip()
+        art = str(row["artifact_id"]).strip()
+        verdict = str(row["verdict"]).strip()
+        sub = row.get("subsystem_id")
+        sub_id = str(sub).strip() if sub else None
+        rationale = str(row["rationale"]).strip()
+        ev_ref = str(row.get("evidence_ref", "")).strip()
+
+        if scope == "rtti_class":
+            rtti_cls = str(row.get("rtti_class", "")).strip()
+            if not rtti_cls:
+                raise RuntimeError(f"triage_dispositions.jsonl: rtti_class scope missing rtti_class for {art}")
+            cluster_ref = str(row.get("cluster_ref", "")).strip() or f"rtti:{rtti_cls}"
+            members = cur.execute(
+                """SELECT ft.entry_va
+                   FROM function_triage ft
+                   LEFT JOIN functions f
+                     ON f.artifact_id = ft.artifact_id AND f.address_space = 'ram' AND f.entry_va = ft.entry_va
+                   WHERE ft.artifact_id = ?
+                     AND ft.rtti_class = ?
+                     AND ft.triage_bucket IN ('in_scope_game', 'unclassified_app')
+                     AND COALESCE(f.coverage_level, 'L0') NOT IN ('L3', 'L4')
+                   ORDER BY ft.entry_va""",
+                (art, rtti_cls),
+            ).fetchall()
+        else:
+            if "island_id" not in row or row["island_id"] is None:
+                raise RuntimeError(f"triage_dispositions.jsonl: island scope missing island_id for {art}")
+            island_id = int(row["island_id"])
+            cluster_ref = str(row.get("cluster_ref", "")).strip() or f"island:{island_id}"
+            members = cur.execute(
+                """SELECT ft.entry_va
+                   FROM function_triage ft
+                   LEFT JOIN functions f
+                     ON f.artifact_id = ft.artifact_id AND f.address_space = 'ram' AND f.entry_va = ft.entry_va
+                   WHERE ft.artifact_id = ?
+                     AND ft.island_id = ?
+                     AND ft.triage_bucket IN ('in_scope_game', 'unclassified_app')
+                     AND COALESCE(f.coverage_level, 'L0') NOT IN ('L3', 'L4')
+                   ORDER BY ft.entry_va""",
+                (art, island_id),
+            ).fetchall()
+
+        if not members:
+            raise RuntimeError(
+                f"triage_dispositions.jsonl: cluster {art}:{cluster_ref} matched 0 eligible non-L3/L4 functions"
+            )
+        for (va,) in members:
+            key = (art, int(va))
+            prev = resolved.get(key)
+            if prev is not None and prev[0] != verdict:
+                raise RuntimeError(
+                    f"triage_dispositions.jsonl: conflicting cluster verdicts for {art}:0x{va:08x}: "
+                    f"{prev[1]}={prev[0]} vs {cluster_ref}={verdict}"
+                )
+            if prev is None:
+                resolved[key] = (verdict, cluster_ref, sub_id, rationale, ev_ref)
+
+    # Pass 2: validate and apply exact `function`-scoped rules (override any cluster rule)
+    seen_fn_keys: set[tuple[str, int]] = set()
+    for row in func_entries:
+        art = str(row["artifact_id"]).strip()
+        raw_va = row.get("va")
+        if raw_va is None:
+            raise RuntimeError(f"triage_dispositions.jsonl: function scope missing va for {art}")
+        va = int(raw_va, 16) if isinstance(raw_va, str) else int(raw_va)
+        key = (art, va)
+        if key in seen_fn_keys:
+            raise RuntimeError(f"triage_dispositions.jsonl: duplicate function disposition for {art}:0x{va:08x}")
+        seen_fn_keys.add(key)
+
+        trow = cur.execute(
+            """SELECT ft.triage_bucket, COALESCE(f.coverage_level, 'L0')
+               FROM function_triage ft
+               LEFT JOIN functions f
+                 ON f.artifact_id = ft.artifact_id AND f.address_space = 'ram' AND f.entry_va = ft.entry_va
+               WHERE ft.artifact_id = ? AND ft.entry_va = ?""",
+            (art, va),
+        ).fetchone()
+        if trow is None:
+            raise RuntimeError(f"triage_dispositions.jsonl: function not found in function_triage: {art}:0x{va:08x}")
+        bucket, cov = trow[0], trow[1]
+        if bucket not in ("in_scope_game", "unclassified_app"):
+            raise RuntimeError(
+                f"triage_dispositions.jsonl: {art}:0x{va:08x} is in bucket {bucket!r} (only in_scope_game/unclassified_app eligible)"
+            )
+        if cov in ("L3", "L4"):
+            raise RuntimeError(
+                f"triage_dispositions.jsonl: stale disposition for {art}:0x{va:08x} already covered at {cov} (remove now that it is ported_verified)"
+            )
+
+        verdict = str(row["verdict"]).strip()
+        cluster_ref = str(row.get("cluster_ref", "")).strip()
+        sub = row.get("subsystem_id")
+        sub_id = str(sub).strip() if sub else None
+        rationale = str(row["rationale"]).strip()
+        ev_ref = str(row.get("evidence_ref", "")).strip()
+        resolved[key] = (verdict, cluster_ref, sub_id, rationale, ev_ref)
+
+    for (art, va) in sorted(resolved):
+        verdict, cluster_ref, sub_id, rationale, ev_ref = resolved[(art, va)]
+        cur.execute(
+            """INSERT INTO triage_dispositions
+               (artifact_id, entry_va, verdict, cluster_ref, subsystem_id, rationale, evidence_ref)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (art, va, verdict, cluster_ref, sub_id, rationale, ev_ref),
+        )
+    return len(resolved)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1154,6 +1316,10 @@ def main(argv: list[str] | None = None) -> int:
     # 8b. Schema v2: Ingest Ghidra 12.2 headless exports, PE MSVC RTTI/vtables, and non-destructive triage
     ghidra_stats = graph_triage.ingest_ghidra_and_triage(cur, ROOT, GHIDRA_EXPORTS_DIR, ensure_revision)
 
+    # 8c. Curated Stage 1 semantic dispositions (analysis/knowledge/triage_dispositions.jsonl)
+    dispositions_raw = load_jsonl(KNOWLEDGE_DIR / "triage_dispositions.jsonl")
+    triage_dispositions_applied = load_triage_dispositions(cur, dispositions_raw)
+
     # 9. Load ontology + enforce completeness (F4)
     ont = load_jsonl(KNOWLEDGE_DIR / "ontology.jsonl")
     for row in ont:
@@ -1216,7 +1382,7 @@ def main(argv: list[str] | None = None) -> int:
         "artifacts", "analysis_revisions", "evidence", "segments", "functions", "pe_imports",
         "pe_exports", "strings", "call_edges", "binary_hooks", "static_lib_bands",
         "rtti_classes", "vtable_slots", "class_ctors", "func_strings", "func_imports",
-        "function_triage", "call_islands", "asset_formats", "claims", "claim_support",
+        "function_triage", "call_islands", "triage_dispositions", "asset_formats", "claims", "claim_support",
         "gaps", "ontology_tables", "ontology_edge_kinds",
     ]:
         cnt = vconn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
@@ -1225,6 +1391,32 @@ def main(argv: list[str] | None = None) -> int:
         print("\nCore engine summary (v_core_engine_summary, in_scope_game):")
         for row in vconn.execute("SELECT artifact_id, core_fns, core_kb, substantive_fns_gt128, l34_fns, l34_kb, l34_pct_kb FROM v_core_engine_summary ORDER BY artifact_id"):
             print(f"  {row[0]:20} fns={row[1]:>5}  kb={row[2]:>6.1f}  >128B={row[3]:>4}  L3/L4={row[4]:>3} ({row[5]:>5.1f} KB / {row[6]:>4.1f}%)")
+        cc = vconn.execute(
+            """SELECT
+                   ROUND(SUM(CASE WHEN effective_verdict = 'ported_verified' THEN body_bytes ELSE 0 END)/1024.0, 1),
+                   ROUND(SUM(CASE WHEN effective_verdict = 'ported_unlogged' THEN body_bytes ELSE 0 END)/1024.0, 1),
+                   ROUND(SUM(CASE WHEN effective_verdict = 'missing_consequential' THEN body_bytes ELSE 0 END)/1024.0, 1),
+                   ROUND(SUM(CASE WHEN effective_verdict = 'plumbing_irrelevant' THEN body_bytes ELSE 0 END)/1024.0, 1),
+                   ROUND(SUM(CASE WHEN effective_verdict = 'out_of_scope' THEN body_bytes ELSE 0 END)/1024.0, 1),
+                   ROUND(SUM(CASE WHEN effective_verdict = 'undecided' THEN body_bytes ELSE 0 END)/1024.0, 1),
+                   SUM(CASE WHEN effective_verdict = 'undecided' AND body_bytes > 128 THEN 1 ELSE 0 END),
+                   ROUND(SUM(CASE WHEN effective_verdict = 'undecided' AND body_bytes > 128 THEN body_bytes ELSE 0 END)/1024.0, 1),
+                   ROUND(SUM(body_bytes)/1024.0, 1)
+               FROM v_function_effective_verdict"""
+        ).fetchone()
+        if cc and cc[8]:
+            decided_kb = cc[8] - cc[5]
+            decided_pct = 100.0 * decided_kb / cc[8]
+            conseq_den = cc[0] + cc[1] + cc[2]
+            min_den = conseq_den + cc[5]
+            conseq_max = f"{100.0 * (cc[0] + cc[1]) / conseq_den:.1f}%" if conseq_den > 0 else "n/a"
+            conseq_min = f"{100.0 * (cc[0] + cc[1]) / min_den:.1f}%" if min_den > 0 else "n/a"
+            print(
+                f"  Consequential triage (in_scope_game + unclassified_app = {cc[8]:.1f} KB): "
+                f"verified={cc[0]:.1f}KB unlogged={cc[1]:.1f}KB missing={cc[2]:.1f}KB "
+                f"plumbing={cc[3]:.1f}KB oos={cc[4]:.1f}KB undecided={cc[5]:.1f}KB (>128B: {cc[6]} fns / {cc[7]:.1f}KB) "
+                f"| decided={decided_pct:.1f}% conseq_bounds=[{conseq_min}..{conseq_max}]"
+            )
         frontier_cnt = vconn.execute("SELECT COUNT(*) FROM v_l34_frontier").fetchone()[0]
         ngp_unmapped_cnt = vconn.execute("SELECT COUNT(*) FROM v_unmapped_ngp_targets WHERE triage_bucket = 'in_scope_game'").fetchone()[0]
         rtti_uncov_cnt = vconn.execute("SELECT COUNT(*) FROM v_uncovered_rtti_classes").fetchone()[0]
@@ -1237,6 +1429,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {row[0]:16} -> {row[1]:16} {row[2]:18} rows={row[3]:>5} uniq_va={row[4]:>5} uniq_fn={row[5]:>4}")
     unresolved = vconn.execute("SELECT COUNT(*) FROM v_unresolved_claim_support").fetchone()[0]
     print(f"\nCurated symbols applied: {curated_symbols_applied}")
+    print(f"Triage dispositions applied: {triage_dispositions_applied}")
     print(f"Unresolved claim_support links: {unresolved}")
     stat1 = vconn.execute("SELECT COUNT(*) FROM sqlite_stat1").fetchone()[0]
     print(f"sqlite_stat1 rows (ANALYZE): {stat1}")

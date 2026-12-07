@@ -443,6 +443,24 @@ CREATE TABLE gap_artifacts (
     PRIMARY KEY (gap_id, artifact_id, va)
 ) STRICT;
 
+-- Curated semantic dispositions for uncovered binary procedures/clusters
+-- (source of truth: analysis/knowledge/triage_dispositions.jsonl).
+-- Strictly one-way: depends ONLY on shipped binaries/assets and verified manual RE.
+CREATE TABLE triage_dispositions (
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+    entry_va INTEGER NOT NULL CHECK (entry_va >= 0),
+    entry_hex TEXT GENERATED ALWAYS AS (printf('0x%08x', entry_va)) STORED,
+    verdict TEXT NOT NULL CHECK (verdict IN (
+        'ported_unlogged', 'plumbing_irrelevant', 'missing_consequential', 'out_of_scope'
+    )),
+    cluster_ref TEXT NOT NULL DEFAULT '',
+    subsystem_id TEXT REFERENCES subsystems(id),
+    rationale TEXT NOT NULL CHECK (length(trim(rationale)) > 0),
+    evidence_ref TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (artifact_id, entry_va)
+) STRICT;
+CREATE INDEX triage_dispositions_verdict ON triage_dispositions(verdict, artifact_id);
+
 -- Built-in ontology tables (F4, F6) — import refuses undocumented tables or edge kinds.
 CREATE TABLE ontology_tables (
     table_name TEXT PRIMARY KEY,
@@ -657,5 +675,135 @@ SELECT
 FROM function_triage ft
 WHERE ft.triage_bucket = 'unclassified_app'
 ORDER BY ft.body_bytes DESC;
+
+-- Effective semantic verdict for every in_scope_game and unclassified_app procedure.
+-- Mutually exclusive partition: ported_verified | ported_unlogged | missing_consequential
+-- | plumbing_irrelevant | out_of_scope | undecided.
+CREATE VIEW v_function_effective_verdict AS
+SELECT
+    ft.artifact_id,
+    ft.entry_va,
+    ft.entry_hex,
+    ft.body_bytes,
+    ft.triage_bucket,
+    ft.triage_reason,
+    ft.display_name,
+    ft.rtti_class,
+    ft.island_id,
+    COALESCE(
+        td.subsystem_id,
+        ft.inferred_subsystem,
+        CASE WHEN ft.triage_bucket = 'unclassified_app' THEN '(unclassified_app)' ELSE '(unassigned)' END
+    ) AS effective_subsystem,
+    CASE
+        WHEN f.coverage_level IN ('L3', 'L4') THEN 'ported_verified'
+        WHEN td.verdict IS NOT NULL THEN td.verdict
+        ELSE 'undecided'
+    END AS effective_verdict,
+    COALESCE(td.cluster_ref, '') AS cluster_ref,
+    COALESCE(td.rationale, '') AS rationale,
+    COALESCE(td.evidence_ref, '') AS evidence_ref
+FROM function_triage ft
+LEFT JOIN functions f
+    ON f.artifact_id = ft.artifact_id
+   AND f.address_space = 'ram'
+   AND f.entry_va = ft.entry_va
+LEFT JOIN triage_dispositions td
+    ON td.artifact_id = ft.artifact_id
+   AND td.entry_va = ft.entry_va
+WHERE ft.triage_bucket IN ('in_scope_game', 'unclassified_app');
+
+CREATE VIEW v_consequential_coverage AS
+SELECT
+    artifact_id,
+    triage_bucket,
+    COUNT(*) AS total_fns,
+    ROUND(SUM(body_bytes) / 1024.0, 1) AS total_kb,
+    SUM(CASE WHEN effective_verdict = 'ported_verified' THEN 1 ELSE 0 END) AS ported_verified_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'ported_verified' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS ported_verified_kb,
+    SUM(CASE WHEN effective_verdict = 'ported_unlogged' THEN 1 ELSE 0 END) AS ported_unlogged_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'ported_unlogged' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS ported_unlogged_kb,
+    SUM(CASE WHEN effective_verdict = 'missing_consequential' THEN 1 ELSE 0 END) AS missing_consequential_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'missing_consequential' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS missing_consequential_kb,
+    SUM(CASE WHEN effective_verdict = 'plumbing_irrelevant' THEN 1 ELSE 0 END) AS plumbing_irrelevant_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'plumbing_irrelevant' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS plumbing_irrelevant_kb,
+    SUM(CASE WHEN effective_verdict = 'out_of_scope' THEN 1 ELSE 0 END) AS out_of_scope_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'out_of_scope' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS out_of_scope_kb,
+    SUM(CASE WHEN effective_verdict = 'undecided' THEN 1 ELSE 0 END) AS undecided_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'undecided' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS undecided_kb,
+    SUM(CASE WHEN effective_verdict = 'undecided' AND body_bytes > 128 THEN 1 ELSE 0 END) AS undecided_gt128_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'undecided' AND body_bytes > 128 THEN body_bytes ELSE 0 END) / 1024.0, 1) AS undecided_gt128_kb,
+    ROUND(
+        100.0 * SUM(CASE WHEN effective_verdict <> 'undecided' THEN body_bytes ELSE 0 END)
+        / MAX(SUM(body_bytes), 1),
+        1
+    ) AS decided_pct_kb,
+    CASE
+        WHEN SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential', 'undecided') THEN body_bytes ELSE 0 END) = 0
+        THEN NULL
+        ELSE ROUND(
+            100.0 * SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged') THEN body_bytes ELSE 0 END)
+            / SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential', 'undecided') THEN body_bytes ELSE 0 END),
+            1
+        )
+    END AS min_consequential_pct_kb,
+    CASE
+        WHEN SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential') THEN body_bytes ELSE 0 END) = 0
+        THEN NULL
+        ELSE ROUND(
+            100.0 * SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged') THEN body_bytes ELSE 0 END)
+            / SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential') THEN body_bytes ELSE 0 END),
+            1
+        )
+    END AS consequential_pct_kb
+FROM v_function_effective_verdict
+GROUP BY artifact_id, triage_bucket
+ORDER BY triage_bucket, total_kb DESC;
+
+CREATE VIEW v_consequential_coverage_by_subsystem AS
+SELECT
+    effective_subsystem AS subsystem_id,
+    COUNT(*) AS total_fns,
+    ROUND(SUM(body_bytes) / 1024.0, 1) AS total_kb,
+    SUM(CASE WHEN effective_verdict = 'ported_verified' THEN 1 ELSE 0 END) AS ported_verified_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'ported_verified' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS ported_verified_kb,
+    SUM(CASE WHEN effective_verdict = 'ported_unlogged' THEN 1 ELSE 0 END) AS ported_unlogged_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'ported_unlogged' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS ported_unlogged_kb,
+    SUM(CASE WHEN effective_verdict = 'missing_consequential' THEN 1 ELSE 0 END) AS missing_consequential_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'missing_consequential' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS missing_consequential_kb,
+    SUM(CASE WHEN effective_verdict = 'plumbing_irrelevant' THEN 1 ELSE 0 END) AS plumbing_irrelevant_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'plumbing_irrelevant' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS plumbing_irrelevant_kb,
+    SUM(CASE WHEN effective_verdict = 'out_of_scope' THEN 1 ELSE 0 END) AS out_of_scope_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'out_of_scope' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS out_of_scope_kb,
+    SUM(CASE WHEN effective_verdict = 'undecided' THEN 1 ELSE 0 END) AS undecided_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'undecided' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS undecided_kb,
+    SUM(CASE WHEN effective_verdict = 'undecided' AND body_bytes > 128 THEN 1 ELSE 0 END) AS undecided_gt128_fns,
+    ROUND(SUM(CASE WHEN effective_verdict = 'undecided' AND body_bytes > 128 THEN body_bytes ELSE 0 END) / 1024.0, 1) AS undecided_gt128_kb,
+    ROUND(
+        100.0 * SUM(CASE WHEN effective_verdict <> 'undecided' THEN body_bytes ELSE 0 END)
+        / MAX(SUM(body_bytes), 1),
+        1
+    ) AS decided_pct_kb,
+    CASE
+        WHEN SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential', 'undecided') THEN body_bytes ELSE 0 END) = 0
+        THEN NULL
+        ELSE ROUND(
+            100.0 * SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged') THEN body_bytes ELSE 0 END)
+            / SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential', 'undecided') THEN body_bytes ELSE 0 END),
+            1
+        )
+    END AS min_consequential_pct_kb,
+    CASE
+        WHEN SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential') THEN body_bytes ELSE 0 END) = 0
+        THEN NULL
+        ELSE ROUND(
+            100.0 * SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged') THEN body_bytes ELSE 0 END)
+            / SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential') THEN body_bytes ELSE 0 END),
+            1
+        )
+    END AS consequential_pct_kb
+FROM v_function_effective_verdict
+GROUP BY effective_subsystem
+ORDER BY undecided_gt128_kb DESC, total_kb DESC;
 
 COMMIT;
