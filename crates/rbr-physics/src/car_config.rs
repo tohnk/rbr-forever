@@ -1256,42 +1256,178 @@ pub fn resolve_physics_for_car(
                 _ => None,
             }
         };
-        let mut tokens: Vec<String> = Vec::new();
-        for raw in normalized
-            .split(['/', '_', '-', '.', ' '])
-            .map(str::to_ascii_lowercase)
-            .filter(|t| {
-                !t.is_empty()
-                    && !matches!(
-                        t.as_str(),
-                        "cars" | "sgc" | "car" | "by" | "ver" | "v1" | "v2" | "v3"
-                    )
-            })
-        {
-            if let Some(yr) = expand_two_digit_year(&raw) {
-                tokens.push(yr.to_string());
-                continue;
+        let is_four_digit_year = |t: &str| -> bool {
+            t.len() == 4
+                && t.bytes().all(|b| b.is_ascii_digit())
+                && (t.starts_with("19") || t.starts_with("20"))
+        };
+        let is_brand_only = |t: &str| -> bool {
+            matches!(
+                t,
+                "peugeot"
+                    | "mitsubishi"
+                    | "lancer"
+                    | "ford"
+                    | "fiat"
+                    | "citroen"
+                    | "subaru"
+                    | "renault"
+                    | "skoda"
+                    | "hyundai"
+                    | "toyota"
+                    | "opel"
+                    | "porsche"
+                    | "audi"
+                    | "bmw"
+                    | "volvo"
+                    | "honda"
+                    | "mazda"
+                    | "lancia"
+                    | "lada"
+                    | "vw"
+                    | "volkswagen"
+                    | "mini"
+                    | "lotus"
+                    | "alpine"
+                    | "abarth"
+                    | "seat"
+                    | "mg"
+                    | "trabant"
+                    | "wartburg"
+            )
+        };
+        let is_class_token = |t: &str| -> bool {
+            matches!(
+                t,
+                "wrc"
+                    | "r5"
+                    | "r4"
+                    | "r3"
+                    | "r3t"
+                    | "r2"
+                    | "r1"
+                    | "rally2"
+                    | "rally3"
+                    | "rally4"
+                    | "s2000"
+                    | "s1600"
+                    | "rgt"
+                    | "grp4"
+                    | "grpa"
+                    | "grpb"
+                    | "grp2"
+                    | "n4"
+                    | "kit"
+            )
+        };
+        let push_unique = |vec: &mut Vec<String>, s: String| {
+            if !s.is_empty() && !vec.iter().any(|x| x == &s) {
+                vec.push(s);
             }
-            if let Some(rest) = raw.strip_prefix("wrc")
-                && let Some(yr) = expand_two_digit_year(rest)
-            {
-                tokens.push("wrc".to_string());
-                tokens.push(yr.to_string());
-                continue;
+        };
+        let tokenize = |text: &str, expand_short_years: bool| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            let raw_parts: Vec<String> = text
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .map(str::to_ascii_lowercase)
+                .filter(|t| !t.is_empty())
+                .collect();
+            let mut prev_was_version = false;
+            for raw in raw_parts {
+                if matches!(raw.as_str(), "v1" | "v2" | "v3" | "ver") {
+                    prev_was_version = true;
+                    continue;
+                }
+                let after_ver = prev_was_version;
+                prev_was_version = false;
+                if after_ver && raw.bytes().all(|b| b.is_ascii_digit()) {
+                    // Skip version patch numbers such as `v1_21` (`LANCER_EVO_X_v1_21`).
+                    continue;
+                }
+                if matches!(raw.as_str(), "cars" | "sgc" | "car" | "by" | "rally" | "the") {
+                    continue;
+                }
+                if expand_short_years
+                    && let Some(yr) = expand_two_digit_year(&raw)
+                {
+                    push_unique(&mut out, yr.to_string());
+                    continue;
+                }
+                if let Some(rest) = raw.strip_prefix("wrc")
+                    && let Some(yr) = expand_two_digit_year(rest)
+                {
+                    push_unique(&mut out, "wrc".to_string());
+                    push_unique(&mut out, yr.to_string());
+                    continue;
+                }
+                if let Some(rest) = raw.strip_prefix("wrc")
+                    && is_four_digit_year(rest)
+                {
+                    push_unique(&mut out, "wrc".to_string());
+                    push_unique(&mut out, rest.to_string());
+                    continue;
+                }
+                if raw == "gr4" {
+                    push_unique(&mut out, "grp4".to_string());
+                    continue;
+                }
+                if raw == "gra" {
+                    push_unique(&mut out, "grpa".to_string());
+                    continue;
+                }
+                if raw == "grb" {
+                    push_unique(&mut out, "grpb".to_string());
+                    continue;
+                }
+                if raw == "gr2" {
+                    push_unique(&mut out, "grp2".to_string());
+                    continue;
+                }
+                // Split compound alpha+digit model names like `clio4` -> `clio` + `iv`, `911sc` -> `911` + `sc`.
+                if let Some(rest) = raw.strip_prefix("clio")
+                    && !rest.is_empty()
+                    && rest.bytes().all(|b| b.is_ascii_digit())
+                {
+                    push_unique(&mut out, "clio".to_string());
+                    match rest {
+                        "2" => push_unique(&mut out, "ii".to_string()),
+                        "3" => push_unique(&mut out, "iii".to_string()),
+                        "4" => push_unique(&mut out, "iv".to_string()),
+                        "5" => push_unique(&mut out, "v".to_string()),
+                        _ => push_unique(&mut out, rest.to_string()),
+                    }
+                    continue;
+                }
+                if let Some(rest) = raw.strip_prefix("911")
+                    && !rest.is_empty()
+                    && rest.bytes().all(|b| b.is_ascii_alphabetic())
+                {
+                    push_unique(&mut out, "911".to_string());
+                    push_unique(&mut out, rest.to_string());
+                    continue;
+                }
+                // Drop noise 1-char prefixes (e.g. `f` in `F_Fiesta_R5`), but keep meaningful
+                // 1-char generation suffixes (`x` in `Evo X`, `v` in `Clio V`).
+                if raw.len() == 1 && !matches!(raw.as_str(), "x" | "v") {
+                    continue;
+                }
+                push_unique(&mut out, raw);
             }
-            tokens.push(raw);
-        }
+            out
+        };
 
-        // Check direct stock visual folder aliases first if no custom pack beats them.
         let folder_stem = Path::new(&normalized)
             .parent()
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
+        let file_stem = Path::new(&normalized)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
 
-        // Exact stock RBR visual folder -> preferred NGP 7 or stock pack aliases so e.g.
-        // `Cars/xsara` selects AWD Xsara WRC and `Cars/impreza00`/`Cars/impreza03` resolve to
-        // Subaru Impreza 2000/2003 rather than falling back to Citroen Xsara.
+        // Exact stock RBR & RSF visual folder -> preferred NGP 7 or stock pack aliases
+        // (aligned with `rbr_formats::catalog::match_car_meta`).
         let preferred_aliases: &[&str] = match folder_stem.as_str() {
             "xsara" => &["citroen xsara wrc", "c_xsara"],
             "accent" => &["hyundai accent wrc", "h_accent"],
@@ -1309,6 +1445,11 @@ pub fn resolve_physics_for_car(
             ],
             "corolla" => &["toyota corolla wrc", "t_coroll"],
             "zr" => &["mg zr", "mg_zr"],
+            "126p" => &["fiat 126 grp2", "fiat 126"],
+            "fabia06" => &["skoda fabia wrc 2006", "fabia wrc 2006"],
+            "volvo242le" => &["volvo 240 turbo grpa", "volvo 240"],
+            "impreza95" => &["subaru impreza gc8 555 grpa", "impreza gc8 555"],
+            "p306maxi" => &["peugeot 306 maxi kit car", "peugeot 306 maxi"],
             _ => &[],
         };
         for alias in preferred_aliases {
@@ -1320,36 +1461,142 @@ pub fn resolve_physics_for_car(
             }
         }
 
-        let mut best: Option<(usize, &PhysicsPackSummary)> = None;
+        let mut tokens = tokenize(&folder_stem, true);
+        for tok in tokenize(&file_stem, true) {
+            push_unique(&mut tokens, tok);
+        }
+        let query_years: Vec<&str> = tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|t| is_four_digit_year(t))
+            .collect();
+        let query_classes: Vec<&str> = tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|t| is_class_token(t))
+            .collect();
+        let query_has_non_brand = tokens.iter().any(|t| !is_brand_only(t));
+
+        let mut best: Option<(i32, &PhysicsPackSummary)> = None;
         for pack in &packs {
-            let mut score = 0usize;
-            let hay_name = pack.name.to_ascii_lowercase();
-            let hay_model = pack
+            let name_tokens = tokenize(&pack.name, false);
+            let model_tokens = pack
                 .model_hint
                 .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            // Prefer custom NGP 7 packs slightly on ties since they match RSF visual models.
-            let is_custom = matches!(pack.source, CarPhysicsSource::Directory(_));
+                .map(|m| tokenize(m, false))
+                .unwrap_or_default();
+            let mut all_pack_tokens = name_tokens.clone();
+            for mt in &model_tokens {
+                push_unique(&mut all_pack_tokens, mt.clone());
+            }
+
+            let mut score = 0i32;
+            let mut matched = 0i32;
+            let mut non_brand_matched = 0i32;
             for tok in &tokens {
-                if tok.len() < 2 {
-                    continue;
-                }
-                if hay_name.contains(tok) {
-                    score += 4 + tok.len();
-                }
-                if hay_model.contains(tok) {
-                    score += 3 + tok.len();
+                let in_name_exact = name_tokens.iter().any(|pt| pt == tok);
+                let in_model_exact = model_tokens.iter().any(|pt| pt == tok);
+                let in_any_partial = !in_name_exact
+                    && !in_model_exact
+                    && tok.len() >= 3
+                    && !is_four_digit_year(tok)
+                    && !is_class_token(tok)
+                    && all_pack_tokens.iter().any(|pt| {
+                        pt.len() >= 3 && (pt.contains(tok.as_str()) || tok.contains(pt.as_str()))
+                    });
+                if in_name_exact || in_model_exact {
+                    matched += 1;
+                    if !is_brand_only(tok) {
+                        non_brand_matched += 1;
+                    }
+                    let weight = if is_four_digit_year(tok) {
+                        26
+                    } else if is_class_token(tok) {
+                        20
+                    } else if tok.len() >= 3 {
+                        16
+                    } else {
+                        14
+                    };
+                    // Avoid double-counting identical `name` + `model_hint` hits; award a small
+                    // preference when the authoritative pack name itself matches.
+                    score += if in_name_exact { weight } else { weight - 2 };
+                } else if in_any_partial {
+                    matched += 1;
+                    if !is_brand_only(tok) {
+                        non_brand_matched += 1;
+                    }
+                    score += 6;
                 }
             }
-            // Exact stock folder match (`xsara` -> `c_xsara`, `accent` -> `h_accent`, etc.)
-            if !folder_stem.is_empty() && hay_name.contains(&folder_stem) {
-                score += 10;
+
+            if matched == 0 || (query_has_non_brand && non_brand_matched == 0) {
+                continue;
             }
-            if score > 0 && is_custom {
+
+            // Penalize explicit year mismatch (e.g. `fiesta_wrc_14` vs `Ford Fiesta WRC 2019`).
+            if !query_years.is_empty() {
+                let pack_years: Vec<&str> = name_tokens
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|t| is_four_digit_year(t))
+                    .collect();
+                if !pack_years.is_empty() && !query_years.iter().any(|qy| pack_years.contains(qy)) {
+                    score -= 30;
+                }
+            }
+
+            // Penalize explicit FIA class mismatch (e.g. `F_Fiesta_R5` vs `Fiesta Mk VI S2000`).
+            if !query_classes.is_empty() {
+                let pack_classes: Vec<&str> = name_tokens
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|t| is_class_token(t))
+                    .collect();
+                if !pack_classes.is_empty()
+                    && !query_classes.iter().any(|qc| pack_classes.contains(qc))
+                {
+                    score -= 22;
+                }
+            }
+
+            // Prefer tighter pack names on equal query-token hits (e.g. `Ford Fiesta R2` over
+            // `Ford Fiesta Mk VIII R2`, `Ford Fiesta R5` over `Ford Fiesta R5 Evo`).
+            let unmatched_name_tokens = name_tokens
+                .iter()
+                .filter(|pt| !tokens.iter().any(|qt| qt == *pt))
+                .count() as i32;
+            score -= unmatched_name_tokens * 2;
+
+            // Exact folder-name match (preserving punctuation such as `audit-punto` vs `audit.punto`)
+            // and normalized stem bonus.
+            let hay_name_low = pack.name.to_ascii_lowercase();
+            if !folder_stem.is_empty() {
+                if hay_name_low == folder_stem {
+                    score += 100;
+                } else if hay_name_low.contains(&folder_stem) {
+                    score += 18;
+                }
+            }
+            let norm_folder: String = folder_stem
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            let norm_pack: String = hay_name_low
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if norm_folder.len() >= 4
+                && (norm_pack.contains(&norm_folder) || norm_folder.contains(&norm_pack))
+            {
+                score += 12;
+            }
+
+            if matches!(pack.source, CarPhysicsSource::Directory(_)) {
                 score += 2;
             }
-            if score > best.map_or(0, |(s, _)| s) {
+
+            if score > 0 && best.is_none_or(|(bs, _)| score > bs) {
                 best = Some((score, pack));
             }
         }
@@ -2044,7 +2291,9 @@ impl CarPhysicsConfig {
             let track = (pair.0 - pair.1).abs().max(0.5);
             let left_frac = ((self.cog_vf.x - pair.1) / track).clamp(0.25, 0.75);
             let corner_total_n = axle_weight_n * if w.is_left { left_frac } else { 1.0 - left_frac };
-            let target_sprung_z_n = (corner_total_n - w.unsprung_mass * 9.81).max(200.0);
+            // `RBR!0x00490409..0x0049042e` balances `(1.0 / Car.InverseMass) * 9.81` directly
+            // without subtracting `unsprung_mass * 9.81`.
+            let target_sprung_z_n = corner_total_n.max(200.0);
 
             // Bisect `strut_travel` where `spring_force + bumpstop_spring` balances the vertical
             // corner sprung weight along the strut axis (`strut_axis.z`). Note smaller `travel`
@@ -2092,10 +2341,12 @@ impl CarPhysicsConfig {
                 caster_deg[i] = (pose.strut_axis_vf.y / sz) * 57.295_78;
             }
 
-            // Static axle ride height above road plane (`RBR!0x0048ece0`/`0x0048ecf0`), including
-            // tyre vertical compliance (`~220 kN/m` nominal pneumatic sidewall deflection).
-            let tyre_deflect_m = (corner_total_n / 220_000.0).clamp(0.0, 0.04);
-            ride_h_m[i] = ((w.radius - tyre_deflect_m) - pose.hub_vf.z).max(0.0);
+            // Static axle ride height above road plane (`RBR!0x0048f6b3..0x00490930`,
+            // `0x0048ece0`/`0x0048ecf0`): measures `vecJointMount_VF.z` above ground plane using
+            // retail hardcoded `radius = 0.315 m` (`0x72fca8`) and `tyre_stiffness = 300_000 N/m`
+            // (`0x72fca4`).
+            let tyre_deflect_m = (corner_total_n / 300_000.0).clamp(0.0, 0.05);
+            ride_h_m[i] = (w.strut.joint_mount_vf.z + (0.315 - tyre_deflect_m) - pose.hub_vf.z).max(0.0);
         }
 
         StaticGeometryReadout {
@@ -4425,12 +4676,18 @@ fn read_pack_model_hint(dir: &Path) -> Option<String> {
         if p.is_file() && p.extension().is_none() {
             let text = fs::read_to_string(&p).ok()?;
             for line in text.lines() {
-                if line.to_ascii_lowercase().contains("3d model") {
-                    let rest = line
-                        .split_once("model")
-                        .or_else(|| line.split_once("Model"))
-                        .map(|(_, r)| r.trim())
-                        .unwrap_or(line.trim());
+                let trimmed = line.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.contains("3d model")
+                    || lower.starts_with("model ")
+                    || lower.starts_with("model\t")
+                    || lower.starts_with("model:")
+                {
+                    let rest = if let Some(idx) = lower.find("model") {
+                        trimmed[idx + 5..].trim_start_matches([':', ' ', '\t']).trim()
+                    } else {
+                        trimmed
+                    };
                     if !rest.is_empty() {
                         return Some(rest.to_string());
                     }

@@ -11043,6 +11043,25 @@ impl ViewerApp {
                         let mut extracted = rig.sim.config.extract_setup();
                         extracted.name = preserved_name;
                         extracted.tyre_compound_idx = preserved_tyre_idx;
+                        // Preserve parked UI values when HS rebound was disabled by stepping its
+                        // threshold/damping to `0.0` (so physics stays OFF while the user's paired
+                        // damping/threshold isn't silently wiped on live apply).
+                        if extracted.high_speed_break_rebound_front_ngp.is_none()
+                            && extracted.high_speed_damping_rebound_front_ngp.is_none()
+                        {
+                            extracted.high_speed_break_rebound_front_ngp =
+                                setup.high_speed_break_rebound_front_ngp;
+                            extracted.high_speed_damping_rebound_front_ngp =
+                                setup.high_speed_damping_rebound_front_ngp;
+                        }
+                        if extracted.high_speed_break_rebound_rear_ngp.is_none()
+                            && extracted.high_speed_damping_rebound_rear_ngp.is_none()
+                        {
+                            extracted.high_speed_break_rebound_rear_ngp =
+                                setup.high_speed_break_rebound_rear_ngp;
+                            extracted.high_speed_damping_rebound_rear_ngp =
+                                setup.high_speed_damping_rebound_rear_ngp;
+                        }
                         self.menu.setup_doc = extracted;
                     }
                 }

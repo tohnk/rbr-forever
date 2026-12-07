@@ -82,7 +82,20 @@ impl RangeSpec {
             return self.clamp_bounds(v);
         }
         let base = if v.is_finite() { v } else { self.min };
-        self.clamp_and_snap(base + delta_steps as f32 * self.step)
+        let stepped = (f64::from(base) + f64::from(delta_steps) * f64::from(self.step)) as f32;
+        let clamped = self.clamp_bounds(stepped);
+        let eps = (self.step.abs() * 1e-4).max(1e-7);
+        let lo = self.min.min(self.max);
+        let hi = self.min.max(self.max);
+        if (clamped - lo).abs() <= eps {
+            lo
+        } else if (clamped - hi).abs() <= eps {
+            hi
+        } else if lo <= 0.0 && hi >= 0.0 && clamped.abs() <= eps {
+            0.0
+        } else {
+            clamped
+        }
     }
 
     /// Steps `v` by `delta_steps` (`+1` / `-1` / etc.), clamping and snapping within bounds.
@@ -101,10 +114,13 @@ impl RangeSpec {
 }
 
 /// Retail decimal precision (`RBR!0x0055036f..0x005504d2`) derived strictly from `step * unit_scale`.
+///
+/// Note: in `RBR!0x0055036f`, `s = 0.0 < 1e-5` selects `6` decimals (`"%.6f"`), NOT `0`, so fixed
+/// fractional parameters (`step == 0`, e.g. `0.3 m/s`, `1191.8 mm`, `-0.86 deg`) are never truncated.
 #[must_use]
 pub fn retail_setup_decimals(step: f32, unit_scale: f32) -> usize {
     let s = (step * unit_scale).abs();
-    if !s.is_finite() || s <= 0.0 {
+    if !s.is_finite() {
         0
     } else if s < 1e-5 {
         6
@@ -132,16 +148,38 @@ pub fn format_retail_setup_value(raw: f32, step: f32, unit_scale: f32, suffix: &
     } else {
         0.0
     };
-    let decimals = retail_setup_decimals(step, unit_scale);
+    let fixed_zero_step = !step.is_finite() || step.abs() <= 1e-7;
+    let decimals = if fixed_zero_step {
+        if scaled.abs() >= 100.0 {
+            3
+        } else if scaled.abs() >= 1.0 {
+            4
+        } else {
+            6
+        }
+    } else {
+        retail_setup_decimals(step, unit_scale)
+    };
     let clean = if scaled.abs() < 0.5 * 10.0_f32.powi(-(decimals as i32)) {
         0.0
     } else {
         scaled
     };
+    let mut num = format!("{clean:.prec$}", prec = decimals);
+    // When `step <= 0` (`RBR!0x0055036f` `"%.6f"` branch), trim redundant trailing zeros so fixed
+    // fractional bounds like `0.3 m/s` or `1191.8 mm` render cleanly without truncating to integer.
+    if fixed_zero_step && num.contains('.') {
+        while num.ends_with('0') {
+            num.pop();
+        }
+        if num.ends_with('.') {
+            num.pop();
+        }
+    }
     if suffix.is_empty() {
-        format!("{clean:.prec$}", prec = decimals)
+        num
     } else {
-        format!("{clean:.prec$}{suffix}", prec = decimals)
+        format!("{num}{suffix}")
     }
 }
 
@@ -1338,7 +1376,9 @@ impl CarSetupDoc {
 
     /// Clamps and snaps every editable field strictly to the car's `r_*.lsp` ranges.
     pub fn clamp_to_ranges(&mut self, r: &CarSetupRanges) {
-        self.max_steering_lock = r.max_steering_lock.clamp_and_snap(self.max_steering_lock);
+        // `MaxSteeringLockRange` on 306/330 shipped `r_*.lsp` files has non-integer `(max-min)/step`
+        // (e.g. `0.749..0.751 step 0.01`, default `0.750`); clamp without grid snapping (`RBR!0x0054ee80`).
+        self.max_steering_lock = r.max_steering_lock.clamp_bounds(self.max_steering_lock);
         self.front_roll_bar_stiffness = r
             .front_roll_bar
             .clamp_and_snap(self.front_roll_bar_stiffness);
@@ -1447,9 +1487,11 @@ impl CarSetupDoc {
                 .bump_high_speed_break
                 .clamp_bounds(c.bump_high_speed_break);
             c.steering_rod_length = cr.steering_rod_length.clamp_and_snap(c.steering_rod_length);
+            // `WheelAxisIncl` on 300/330 shipped `r_*.lsp` files has non-integer `(max-min)/step`
+            // (e.g. `-0.3..0.0 step 0.000175`); clamp without grid snapping (`RBR!0x0054ee80`).
             c.wheel_axis_inclination = cr
                 .wheel_axis_inclination
-                .clamp_and_snap(c.wheel_axis_inclination);
+                .clamp_bounds(c.wheel_axis_inclination);
             c.strut_platform_height = cr
                 .strut_platform_height
                 .clamp_and_snap(c.strut_platform_height);
@@ -1537,10 +1579,10 @@ impl CarSetupDoc {
                 // Exact `RBR!0x005547d0` monotonic speed guard:
                 // - decrement (`row > 0`): allowed iff `next >= speed[row - 1]`
                 // - increment (`row < 10`): allowed iff `speed[row + 1] > next`
-                if dir < 0 && row > 0 && next + 1e-6 < curve[row - 1] {
+                if dir < 0 && row > 0 && next + 1e-4 < curve[row - 1] {
                     break;
                 }
-                if dir > 0 && row < 10 && next + 1e-6 >= curve[row + 1] {
+                if dir > 0 && row < 10 && next + 1e-4 >= curve[row + 1] {
                     break;
                 }
             }
@@ -2320,6 +2362,20 @@ mod tests {
         assert_eq!(format_retail_setup_value(0.35, 0.05, 100.0, " %"), "35 %");
         assert_eq!(format_retail_setup_value(0.25, 0.01, 1.0, " m/s"), "0.25 m/s");
         assert_eq!(format_retail_setup_value(50.0, 0.555_555_6, 3.6, " km/h"), "180 km/h");
+        // Audit E (`E1-M2`): `step == 0.0` (`RBR!0x0055036f` `"%.6f"` branch) must NOT truncate
+        // fixed fractional bounds (`0.3 m/s`, `1191.8 mm`, `-0.86 deg`) to integers.
+        assert_eq!(retail_setup_decimals(0.0, 1.0), 6);
+        assert_eq!(format_retail_setup_value(0.3, 0.0, 1.0, " m/s"), "0.3 m/s");
+        assert_eq!(format_retail_setup_value(1.1918, 0.0, 1_000.0, " mm"), "1191.8 mm");
+        assert_eq!(format_retail_setup_value(-0.86, 0.0, 1.0, " deg"), "-0.86 deg");
+        // Audit E (`E1-H2`): `step_retail` clamps `base + delta * step` without grid-snapping
+        // (`RBR!0x0054ee80`/`0x0054ef80`), so `MaxSteeringLockRange` `0.749..0.751 step 0.01`
+        // stepping Right from `0.750` reaches `0.751` instead of trapping at `0.749`.
+        let lock_spec = RangeSpec { min: 0.749, max: 0.751, step: 0.01 };
+        assert!((lock_spec.step_retail(0.750, 1) - 0.751).abs() < 1e-6);
+        assert!((lock_spec.step_retail(0.750, -1) - 0.749).abs() < 1e-6);
+        let incl_spec = RangeSpec { min: -0.3, max: 0.0, step: 0.000_175 };
+        assert!((incl_spec.step_retail(-0.0001, 1) - 0.0).abs() < 1e-6);
 
         // Exact `NGP!0x10044e60` per-cell bounds: Viscous (`diff_type == 5`) exposes ONLY
         // Throttle P0 (`col == 0, row == 0`); Brake P0 and all rows 1..10 are locked to `0..0`.

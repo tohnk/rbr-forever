@@ -3844,9 +3844,21 @@ impl LauncherMenu {
         MenuCommand::None
     }
 
+    fn is_garage_ui_only_row(&self, row: usize) -> bool {
+        matches!(
+            (self.garage_sub_page, row),
+            (GarageSubPage::Springs, 11 | 12)
+                | (GarageSubPage::Dampers, 19 | 20)
+                | (GarageSubPage::Geometry, 7 | 8)
+                | (GarageSubPage::DiffMaps, 0 | 1)
+                | (GarageSubPage::BrakesTyresGears, 7)
+        )
+    }
+
     fn handle_garage_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
         let garage_rows = self.garage_row_count();
         self.selected_setup_row = self.selected_setup_row.min(garage_rows.saturating_sub(1));
+        let rally_school_locked = matches!(self.active_run_mode, ActiveRunMode::RallySchool { .. });
         match code {
             KeyCode::KeyQ => {
                 self.garage_sub_page = self.garage_sub_page.prev();
@@ -3866,6 +3878,11 @@ impl LauncherMenu {
                     (self.selected_setup_row + 1).min(garage_rows.saturating_sub(1));
             }
             KeyCode::ArrowLeft | KeyCode::KeyA => {
+                if rally_school_locked && !self.is_garage_ui_only_row(self.selected_setup_row) {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
                 if self.setup_identity.is_some()
                     && self.nudge_setup_row(self.selected_setup_row, -1)
                         == GarageNudgeOutcome::PhysicsChanged
@@ -3877,6 +3894,11 @@ impl LauncherMenu {
                 }
             }
             KeyCode::ArrowRight | KeyCode::KeyD => {
+                if rally_school_locked && !self.is_garage_ui_only_row(self.selected_setup_row) {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
                 if self.setup_identity.is_some()
                     && self.nudge_setup_row(self.selected_setup_row, 1)
                         == GarageNudgeOutcome::PhysicsChanged
@@ -3888,6 +3910,11 @@ impl LauncherMenu {
                 }
             }
             KeyCode::PageUp => {
+                if rally_school_locked && !self.is_garage_ui_only_row(self.selected_setup_row) {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
                 if self.setup_identity.is_some()
                     && self.nudge_setup_row(self.selected_setup_row, -5)
                         == GarageNudgeOutcome::PhysicsChanged
@@ -3899,6 +3926,11 @@ impl LauncherMenu {
                 }
             }
             KeyCode::PageDown => {
+                if rally_school_locked && !self.is_garage_ui_only_row(self.selected_setup_row) {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
                 if self.setup_identity.is_some()
                     && self.nudge_setup_row(self.selected_setup_row, 5)
                         == GarageNudgeOutcome::PhysicsChanged
@@ -3955,6 +3987,11 @@ impl LauncherMenu {
                 }
             }
             KeyCode::KeyL => {
+                if rally_school_locked {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
                 let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
                 let stage_spec = self.current_stage().map(|s| s.spec.clone());
                 let (key, surf) = match self.current_selection_setup_key_strict(vfs_opt.as_ref()) {
@@ -4054,6 +4091,11 @@ impl LauncherMenu {
                 }
             }
             KeyCode::KeyR => {
+                if rally_school_locked {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
                 self.setup_car_key.clear();
                 self.setup_selection_context = None;
                 self.selected_stage_surface_cache = None;
@@ -4242,12 +4284,33 @@ impl LauncherMenu {
         if target_spec.is_locked() {
             return GarageNudgeOutcome::Unchanged;
         }
-        let fallback_damp = self.setup_doc.corners[corner_idx]
-            .damping_bump_high_speed
-            .clamp(spec_damp.min.max(spec_damp.step.max(1.0)), spec_damp.max.max(1.0));
-        let fallback_brk = self.setup_doc.corners[corner_idx]
-            .bump_high_speed_break
-            .clamp(spec_brk.min.max(spec_brk.step.max(0.01)), spec_brk.max.max(0.01));
+        let safe_clamp_pos = |val: f32, spec: RangeSpec, min_floor: f32| -> f32 {
+            let s_lo = spec.min.min(spec.max);
+            let s_hi = spec.min.max(spec.max);
+            let step_pos = if spec.step.is_finite() && spec.step > 0.0 {
+                spec.step
+            } else {
+                min_floor
+            };
+            let hi = if s_hi.is_finite() && s_hi > 0.0 {
+                s_hi
+            } else {
+                min_floor
+            };
+            let lo = s_lo.max(step_pos.min(hi)).min(hi);
+            let base = if val.is_finite() { val } else { lo };
+            base.clamp(lo, hi)
+        };
+        let fallback_damp = safe_clamp_pos(
+            self.setup_doc.corners[corner_idx].damping_bump_high_speed,
+            spec_damp,
+            1.0,
+        );
+        let fallback_brk = safe_clamp_pos(
+            self.setup_doc.corners[corner_idx].bump_high_speed_break,
+            spec_brk,
+            0.01,
+        );
         let (opt_damp, opt_brk) = if is_front {
             (
                 &mut self.setup_doc.high_speed_damping_rebound_front_ngp,
@@ -4259,24 +4322,26 @@ impl LauncherMenu {
                 &mut self.setup_doc.high_speed_break_rebound_rear_ngp,
             )
         };
-        let (cur_opt, fallback_v) = if is_break {
-            (*opt_brk, fallback_brk)
-        } else {
-            (*opt_damp, fallback_damp)
-        };
-        let cur = cur_opt.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(fallback_v);
+        let cur_opt = if is_break { *opt_brk } else { *opt_damp };
+        // When HS rebound is OFF (`None` or `<= 0.0`), step directly from `0.0` (so `+1` reaches
+        // `spec.step`, e.g. `0.01 m/s`, never jumping to Bump HS `0.31 m/s`), and do NOT wipe the
+        // paired damping value when stepping threshold down to `0.00 m/s` (`OFF`).
+        let cur = cur_opt.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        if cur <= 0.0 && delta < 0 {
+            return GarageNudgeOutcome::Unchanged;
+        }
         let next = target_spec.step_retail(cur, delta);
         if cur_opt.is_some() && (next - cur).abs() <= 1e-7 {
             return GarageNudgeOutcome::Unchanged;
         }
         if is_break {
             *opt_brk = Some(next);
-            if opt_damp.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+            if next > 0.0 && opt_damp.is_none_or(|v| !v.is_finite() || v <= 0.0) {
                 *opt_damp = Some(fallback_damp);
             }
         } else {
             *opt_damp = Some(next);
-            if opt_brk.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+            if next > 0.0 && opt_brk.is_none_or(|v| !v.is_finite() || v <= 0.0) {
                 *opt_brk = Some(fallback_brk);
             }
         }
@@ -7420,28 +7485,31 @@ impl LauncherMenu {
         &self,
         label: &str,
         opt: Option<f32>,
-        fallback: f32,
+        pair_opt: Option<f32>,
         spec: RangeSpec,
         unit_scale: f32,
         suffix: &str,
     ) -> MenuPanelRow {
         let enabled = self.setup_ranges.has_dampers_enhanced() && !spec.is_locked();
-        let val = opt.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(fallback);
+        let val_opt = opt.filter(|v| v.is_finite() && *v > 0.0);
+        let pair_active =
+            val_opt.is_some() && pair_opt.is_some_and(|v| v.is_finite() && v > 0.0);
+        let val = val_opt.unwrap_or(0.0);
         let value_text = if !enabled {
             "LOCKED (3-WAY)".to_string()
-        } else if opt.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+        } else if pair_active {
+            format_retail_setup_value(val, spec.step, unit_scale, suffix)
+        } else {
             format!(
-                "{} (DEF)",
+                "{} (OFF)",
                 format_retail_setup_value(val, spec.step, unit_scale, suffix)
             )
-        } else {
-            format_retail_setup_value(val, spec.step, unit_scale, suffix)
         };
         MenuPanelRow {
             label: label.to_string(),
             value_text,
             badge: (!enabled).then(|| "LOCKED".to_string()),
-            badge_tone: if enabled {
+            badge_tone: if enabled && pair_active {
                 MenuTone::Good
             } else {
                 MenuTone::Muted
@@ -7876,7 +7944,7 @@ impl LauncherMenu {
                     self.garage_hs_rebound_row(
                         "FRONT FAST REBOUND (NGP)",
                         s.high_speed_damping_rebound_front_ngp,
-                        s.corners[0].damping_bump_high_speed,
+                        s.high_speed_break_rebound_front_ngp,
                         r.corners[0].damping_bump_high_speed,
                         0.001,
                         " kN/m/s",
@@ -7884,7 +7952,7 @@ impl LauncherMenu {
                     self.garage_hs_rebound_row(
                         "FRONT F.REB THRESH (NGP)",
                         s.high_speed_break_rebound_front_ngp,
-                        s.corners[0].bump_high_speed_break,
+                        s.high_speed_damping_rebound_front_ngp,
                         r.corners[0].bump_high_speed_break,
                         1.0,
                         " m/s",
@@ -7892,7 +7960,7 @@ impl LauncherMenu {
                     self.garage_hs_rebound_row(
                         "REAR FAST REBOUND (NGP)",
                         s.high_speed_damping_rebound_rear_ngp,
-                        s.corners[2].damping_bump_high_speed,
+                        s.high_speed_break_rebound_rear_ngp,
                         r.corners[2].damping_bump_high_speed,
                         0.001,
                         " kN/m/s",
@@ -7900,7 +7968,7 @@ impl LauncherMenu {
                     self.garage_hs_rebound_row(
                         "REAR F.REB THRESH (NGP)",
                         s.high_speed_break_rebound_rear_ngp,
-                        s.corners[2].bump_high_speed_break,
+                        s.high_speed_damping_rebound_rear_ngp,
                         r.corners[2].bump_high_speed_break,
                         1.0,
                         " m/s",
@@ -12073,6 +12141,53 @@ mod stage_minimap_tests {
         assert!(matches!(cmd, MenuCommand::ApplyLiveSetup { .. }));
         assert!(menu.setup_doc.high_speed_damping_rebound_front_ngp.is_some());
         assert!(menu.setup_doc.high_speed_break_rebound_front_ngp.is_some());
+
+        // Audit E (`E1-H3`): Stepping Front F.Reb Threshold (row 9) down to `0.00 m/s` disables
+        // HS rebound (`OFF`, never displaying Bump `(DEF)`), preserves paired damping, and
+        // stepping Right once from `0.00` advances cleanly to `spec.step` (`0.01 m/s`).
+        let saved_damp = menu.setup_doc.high_speed_damping_rebound_front_ngp;
+        menu.selected_setup_row = 9;
+        for _ in 0..80 {
+            let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        }
+        assert_eq!(menu.setup_doc.high_speed_break_rebound_front_ngp, Some(0.0));
+        assert_eq!(menu.setup_doc.high_speed_damping_rebound_front_ngp, saved_damp);
+        let panel_off = menu.build_garage_panel();
+        assert!(
+            panel_off.left_rows[9].value_text.contains("(OFF)")
+                && !panel_off.left_rows[9].value_text.contains("(DEF)"),
+            "0.00 m/s HS rebound threshold must render as (OFF), got {}",
+            panel_off.left_rows[9].value_text
+        );
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        let brk_after_one_step = menu
+            .setup_doc
+            .high_speed_break_rebound_front_ngp
+            .expect("re-enabled threshold");
+        assert!(
+            (brk_after_one_step - menu.setup_ranges.corners[0].bump_high_speed_break.step).abs()
+                < 1e-5,
+            "stepping Right once from OFF must land on spec.step, got {brk_after_one_step}"
+        );
+
+        // Audit E (`E1-M3`): While in Rally School, physics-mutating Garage keys (`ArrowRight`,
+        // `KeyL`, `KeyR`) must NOT mutate `setup_doc` or `setup_preview_cfg`.
+        let doc_before_school = menu.setup_doc.clone();
+        menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 };
+        menu.selected_setup_row = 8;
+        assert!(matches!(
+            menu.handle_key(KeyCode::ArrowRight, true),
+            MenuCommand::None
+        ));
+        assert!(matches!(
+            menu.handle_key(KeyCode::KeyR, true),
+            MenuCommand::None
+        ));
+        assert_eq!(
+            menu.setup_doc.high_speed_damping_rebound_front_ngp,
+            doc_before_school.high_speed_damping_rebound_front_ngp
+        );
+        menu.active_run_mode = super::ActiveRunMode::SingleStage;
 
         // Row 15: Rear BumpStop Stiffness unlocks and seeds Rear Bump/Rebound siblings.
         menu.selected_setup_row = 15;
