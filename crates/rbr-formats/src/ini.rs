@@ -928,7 +928,7 @@ fn parse_car_point_section(doc: &IniDoc, section: &str) -> Option<CarPointDef> {
 pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
     let mut light_switches = BTreeMap::new();
     let mut light_points = BTreeMap::new();
-    let mut exhaust_points = Vec::new();
+    let mut exhaust_named: Vec<(String, CarPointDef)> = Vec::new();
 
     for sec in doc.sections() {
         let lower = sec.name.to_ascii_lowercase();
@@ -946,7 +946,7 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
         if lower.starts_with("point_exhaust") {
             if let Some(pos) = sec.get_vec3("Pos") {
                 let normal = sec.get_vec3("Normal").unwrap_or([0.0, 0.0, 1.0]);
-                exhaust_points.push(CarPointDef { pos, normal });
+                exhaust_named.push((lower, CarPointDef { pos, normal }));
             }
             continue;
         }
@@ -972,6 +972,12 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
             }
         }
     }
+
+    // Sort `[Point_exhaust*]` canonically so `[Point_exhaust1]` is always slot 0 (`RBR!0x005dea10`),
+    // even on cars whose `.ini` authors `[Point_exhaust2]` before `[Point_exhaust1]`
+    // (`208_T16_R5_evo`, `F_Fiesta_R5`, `PORSCHE911GT3RS`).
+    exhaust_named.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let exhaust_points: Vec<CarPointDef> = exhaust_named.into_iter().map(|(_, p)| p).collect();
 
     let internal = parse_car_camera_section(doc, "Cam_internal");
     // Some RSF `NGPCarMenu`-edited cars overwrite `[Cam_bonnet]` `Pos`/`Target` with the driver's

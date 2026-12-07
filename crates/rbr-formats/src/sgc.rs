@@ -746,14 +746,53 @@ impl SgcScene {
         Some(acc)
     }
 
-    /// Returns the car-root `[x, y, z]` position of a named `(19, 47)` `Point_*` helper node
-    /// (case-insensitive, e.g. `"Point_antenna_01"`, `"Point_engine"`).
+    /// Returns the chained car-root `[x, y, z]` position of a named `(19, 47)` `Point_*` helper
+    /// node (case-insensitive, e.g. `"Point_antenna_01"`, `"Point_engine"`), walking `parent_id`
+    /// across `point_helpers`, `transform_nodes`, and `meshes` identically to
+    /// [`Self::find_node_world_matrix`].
     #[must_use]
     pub fn find_point_helper_pos(&self, target_name: &str) -> Option<[f32; 3]> {
-        self.point_helpers
+        let target_node = self
+            .point_helpers
             .iter()
-            .find(|n| n.name.eq_ignore_ascii_case(target_name))
-            .map(|n| n.prs.position)
+            .find(|n| n.name.eq_ignore_ascii_case(target_name))?;
+        let target_id = target_node.node_id;
+
+        let mut local_node_tms: BTreeMap<u32, (u32, [[f32; 4]; 4])> = BTreeMap::new();
+        for n in &self.point_helpers {
+            local_node_tms.insert(n.node_id, (n.parent_id, n.node_matrix_col_major()));
+        }
+        for n in &self.transform_nodes {
+            local_node_tms
+                .entry(n.node_id)
+                .or_insert((n.parent_id, n.node_matrix_col_major()));
+        }
+        for m in &self.meshes {
+            local_node_tms
+                .entry(m.node_id)
+                .or_insert((m.parent_id, m.node_matrix_col_major()));
+        }
+
+        let mut chain = Vec::new();
+        let mut cur = target_id;
+        for _ in 0..64 {
+            let Some(&(pid, mat)) = local_node_tms.get(&cur) else {
+                break;
+            };
+            if pid == u32::MAX || pid == cur || !local_node_tms.contains_key(&pid) {
+                if cur == target_id {
+                    chain.push(mat);
+                }
+                break;
+            }
+            chain.push(mat);
+            cur = pid;
+        }
+        let mut acc = MAT4_IDENTITY;
+        for mat in chain.into_iter().rev() {
+            acc = mat4_mul(acc, mat);
+        }
+        Some([acc[3][0], acc[3][1], acc[3][2]])
     }
 }
 
@@ -922,16 +961,24 @@ pub(crate) fn parse_point_helper_node_full(
     let name = r.read_cstr()?;
     let node_id = r.read_u32()?;
     let parent_id = r.read_u32()?;
-    let mut node_matrix_rows = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-    ];
-    if r.remaining() >= 48 {
-        for row in &mut node_matrix_rows {
-            for cell in row.iter_mut() {
-                *cell = r.read_f32()?;
+    if r.remaining() < 48 {
+        return Err(FormatError::UnexpectedEof {
+            offset: r.pos(),
+            needed: 48,
+            available: r.remaining(),
+        });
+    }
+    let mut node_matrix_rows = [[0.0f32; 4]; 3];
+    for row in &mut node_matrix_rows {
+        for cell in row.iter_mut() {
+            let v = r.read_f32()?;
+            if !v.is_finite() {
+                return Err(FormatError::InvalidData {
+                    context: "sgc_point_helper",
+                    detail: format!("non-finite transform entry in PointHelper '{name}'"),
+                });
             }
+            *cell = v;
         }
     }
     Ok(SgcTransformNode {

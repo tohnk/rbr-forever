@@ -612,6 +612,21 @@ pub fn load_car_into_scene_with_cache(
     let mut panel_maxs = [Vec3::splat(f32::NEG_INFINITY); 7];
     let mut panel_node_origins: [Option<Vec3>; 7] = [None; 7];
     let mut has_embedded_crew = false;
+    // Pre-scan sibling `e_brakedisc_{lf,rf,lb,rb}_lit` vertex counts so coplanar identical cold
+    // rotors (`SwitchBox=brakedisc_*`, 91 shipped pairs) are tagged `BrakeDiscCold` to prevent
+    // Z-fighting when glowing, while keeping caliper-bearing cold meshes (`Lotus_Exige`) visible.
+    let mut lit_brakedisc_verts = [0usize; 4];
+    if !opts.as_ghost && !opts.preview_only {
+        for m in &car_scene.meshes {
+            let low = m.name.to_ascii_lowercase();
+            if low.contains("brakedisc")
+                && low.ends_with("_lit")
+                && let Some(corner) = classify_brakedisc_slot(&low)
+            {
+                lit_brakedisc_verts[corner] = lit_brakedisc_verts[corner].max(m.positions.len());
+            }
+        }
+    }
 
     // Emit GPU draws for every visible exterior (`e_*`) & interior (`i_*`) mesh & face block.
     for (mesh_idx, ((mesh, node_arr), world_arr)) in car_scene
@@ -687,7 +702,12 @@ pub fn load_car_into_scene_with_cache(
         let lamp_role = if opts.as_ghost {
             None
         } else {
-            classify_car_lamp_role(&mesh_low, car_ini.as_deref())
+            classify_car_lamp_role(
+                &mesh_low,
+                car_ini.as_deref(),
+                mesh.positions.len(),
+                &lit_brakedisc_verts,
+            )
         };
         let car_part = if opts.dynamic_car && !opts.as_ghost {
             mesh.classify_car_part()
@@ -1043,9 +1063,9 @@ pub fn load_car_into_scene_with_cache(
             resolve_mesh_light_switch(&mesh_low, parsed_car_ini.as_ref())
         };
         let emissive_boost = match light_switch {
+            _ if matches!(lamp_role, Some(CarLampRole::BrakeDiscLit(_))) => 2.25,
             Some((CarLightKind::Headlight, true)) if is_interior_mesh => 1.25,
             Some((_, true)) => 1.65,
-            _ if matches!(lamp_role, Some(CarLampRole::BrakeDiscLit(_))) => 2.25,
             _ if is_interior_mesh && is_cockpit_cluster_mesh(&mesh_low) => -0.82,
             _ => 0.0,
         };
@@ -1606,40 +1626,20 @@ pub fn load_car_into_scene_with_cache(
             .or_else(|| resolve_shifted("Point_engine").map(|m| m.w_axis.truncate()));
 
         // Dynamic roof whip antenna 4-node chains (`HedgeHog3D.dll!0x10018b00`):
-        // prefer `<car>.ini` `[Point_antenna_01..16]` (62/108 cars), falling back to `.sgc`
-        // `(19, 47)` `Point_antenna_01..16` helper nodes (covers 81+ whip-equipped cars).
-        let mut antenna_chains: Vec<[Vec3; 4]> = parsed_car_ini
+        // strictly read from `<car>.ini` `[Point_antenna_01..16]` (never falling back to unused
+        // `.sgc` donor-chassis helpers, which float above roofs or duplicate static meshes on
+        // 20 shipped RSF cars), filtering degenerate zero-length mod chains (`500_Abarth_R3T`,
+        // `Citroen_C3_WRC17`).
+        let antenna_chains: Vec<[Vec3; 4]> = parsed_car_ini
             .as_ref()
             .map(|ci| {
                 ci.antenna_chains
                     .iter()
                     .map(|chain| chain.map(|p| local_shift.transform_point3(Vec3::from(p))))
+                    .filter(|chain| (chain[3] - chain[0]).length_squared() >= 1e-6)
                     .collect()
             })
             .unwrap_or_default();
-        if antenna_chains.is_empty() {
-            for k in 0..4usize {
-                let mut pts = [Vec3::ZERO; 4];
-                let mut ok = true;
-                for (j, slot) in pts.iter_mut().enumerate() {
-                    let idx = 4 * k + j + 1;
-                    let name = format!("Point_antenna_{idx:02}");
-                    if let Some(p) = car_scene.find_point_helper_pos(&name) {
-                        *slot = local_shift.transform_point3(Vec3::from(p));
-                    } else if let Some(m) = resolve_shifted(&name) {
-                        *slot = m.w_axis.truncate();
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    antenna_chains.push(pts);
-                } else {
-                    break;
-                }
-            }
-        }
         scene.car_antenna_chains = antenna_chains;
 
         // Attach authentic animated interior driver (`SGS/richard.sgs`) & co-driver (`SGS/robert.sgs`)
@@ -1772,7 +1772,12 @@ fn classify_brakedisc_slot(low: &str) -> Option<usize> {
 
 /// Classifies lamp glass covers (`lightglass_*`), night lightpods (`extralight`, `RR-12`), and
 /// hot/cold brake rotor meshes (`e_brakedisc_{lf,rf,lb,rb}[_lit]`).
-fn classify_car_lamp_role(low: &str, car_ini: Option<&IniDoc>) -> Option<CarLampRole> {
+fn classify_car_lamp_role(
+    low: &str,
+    car_ini: Option<&IniDoc>,
+    mesh_vert_count: usize,
+    lit_brakedisc_verts: &[usize; 4],
+) -> Option<CarLampRole> {
     if low.contains("extralight") {
         return Some(CarLampRole::ExtraLightPod);
     }
@@ -1783,8 +1788,10 @@ fn classify_car_lamp_role(low: &str, car_ini: Option<&IniDoc>) -> Option<CarLamp
         if low.ends_with("_lit") {
             return Some(CarLampRole::BrakeDiscLit(corner_u8));
         }
-        // Only mark cold discs mutually exclusive when `<car>.ini` bound them to `SwitchBox=brake_*`
-        // (not `brakedisc_*`, which stays underneath the glowing overlay).
+        // Hide the cold rotor while glowing (`>= 573.15 K`) when `<car>.ini` binds it to
+        // `SwitchBox=brake_*` OR when a sibling `_lit` rotor has matching geometry (eliminating
+        // coplanar Z-fighting across 91 shipped `SwitchBox=brakedisc_*` pairs while keeping
+        // caliper+rotor cold meshes like `Lotus_Exige` visible).
         let sw_is_brake = car_ini
             .and_then(|ini| ini.section(low))
             .and_then(|sec| sec.get_unquoted("SwitchBox"))
@@ -1792,7 +1799,9 @@ fn classify_car_lamp_role(low: &str, car_ini: Option<&IniDoc>) -> Option<CarLamp
                 let s = sb.trim().to_ascii_lowercase();
                 s.starts_with("brake_") && !s.starts_with("brakedisc_")
             });
-        if sw_is_brake {
+        let lit_verts = lit_brakedisc_verts[corner];
+        let coplanar_lit_sibling = lit_verts > 0 && mesh_vert_count <= lit_verts.saturating_mul(5) / 4;
+        if sw_is_brake || coplanar_lit_sibling {
             return Some(CarLampRole::BrakeDiscCold(corner_u8));
         }
     }

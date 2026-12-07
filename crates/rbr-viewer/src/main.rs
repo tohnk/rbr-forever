@@ -13637,36 +13637,45 @@ impl ViewerApp {
                 {
                     let st = &rig.sim.state;
                     let body_r = st.render_body_matrix();
-                    let car_pos_r = body_r.w_axis.truncate();
+                    // `st.linear_vel_phys` is CoG velocity (`vehicle.rs:2813`); `phys_to_render`
+                    // has `det = -1` (Y/Z reflection), so `P(ω_p × r_p) = -(P ω_p) × (P r_p)`.
+                    let car_pos_r = st.render_cog_pos();
                     let car_vel_r = phys_to_render(st.linear_vel_phys);
-                    let car_ang_vel_r = phys_to_render(st.angular_vel_phys);
+                    let car_ang_vel_r = -phys_to_render(st.angular_vel_phys);
                     let car_right_r = body_r.x_axis.truncate().normalize_or(Vec3::X);
                     let car_up_r = body_r.y_axis.truncate().normalize_or(Vec3::Y);
                     let car_back_r = body_r.z_axis.truncate().normalize_or(Vec3::Z);
                     let car_fwd_r = -car_back_r;
 
-                    // Exhaust vapor, cylinder-damage dark soot, and ALS/overrun backfire pop (`RBR!0x005dea10`).
-                    let mut exhaust_tips = [Vec3::ZERO; 4];
-                    let mut tip_count = 0usize;
-                    if let Some(cini) = self.scene.car_ini.as_ref() {
-                        for ep in cini.exhaust_points.iter().take(4) {
-                            let lp = Vec3::from(ep.pos) + Vec3::Y * self.scene.car_ground_offset_y;
-                            exhaust_tips[tip_count] = body_r.transform_point3(lp);
-                            tip_count += 1;
-                        }
-                    }
-                    if tip_count == 0 {
-                        exhaust_tips[0] =
-                            body_r.transform_point3(Vec3::new(0.45, 0.25, 2.05));
-                        tip_count = 1;
-                    }
+                    // Exhaust vapor, cylinder-damage dark soot, and ALS/overrun backfire pop
+                    // (`RBR!0x005dea10`: emits from `[Point_exhaust1]` slot 0 only; falls back to
+                    // underbody stub `[Point_exhaust2]` only if `e_exhaust` has detached).
+                    let exhaust_tip = if let Some(cini) = self.scene.car_ini.as_ref()
+                        && !cini.exhaust_points.is_empty()
+                    {
+                        let ep_idx = if st
+                            .damage
+                            .is_panel_detached(rbr_formats::sgc::SgcDetachablePanelKind::Exhaust)
+                            && cini.exhaust_points.len() > 1
+                        {
+                            1
+                        } else {
+                            0
+                        };
+                        let lp = Vec3::from(cini.exhaust_points[ep_idx].pos)
+                            + Vec3::Y * self.scene.car_ground_offset_y;
+                        body_r.transform_point3(lp)
+                    } else {
+                        // Rear-axle-origin `.sgc` fallback (`+Z = rear`).
+                        body_r.transform_point3(Vec3::new(0.45, 0.25, 0.75))
+                    };
                     let rpm_norm = (st.engine_rpm / st.engine_rpm_limit.max(3000.0)).clamp(0.0, 1.0);
                     let cyl_sum: f32 = st.damage.cylinder_damage.iter().copied().sum();
                     let is_arctic = rig.sim.config.surface == StageSurface::Snow
                         || rig.weather_preset.kind.is_snow();
                     if !st.stalled && !st.hydrolocked && st.damage.is_engine_alive() {
                         renderer.emit_car_exhaust(
-                            &exhaust_tips[..tip_count],
+                            &[exhaust_tip],
                             car_pos_r,
                             car_vel_r,
                             car_ang_vel_r,
@@ -13684,7 +13693,7 @@ impl ViewerApp {
                     let bonnet_local = self
                         .scene
                         .car_engine_point
-                        .unwrap_or(Vec3::new(0.0, 0.72, -1.45));
+                        .unwrap_or(Vec3::new(0.0, 0.72, -2.65));
                     let bonnet_world = body_r.transform_point3(bonnet_local);
                     renderer.emit_engine_steam_and_fire(
                         bonnet_world,
@@ -13694,7 +13703,10 @@ impl ViewerApp {
                         car_vel_r,
                         st.damage.radiator_damage,
                         st.engine_coolant_temp_k,
-                        if st.water_depth_m > 0.08 {
+                        if st.engine_coolant_temp_k > 343.15
+                            && st.water_depth_m > 0.08
+                            && st.speed_kmh > 5.0
+                        {
                             st.water_depth_m * 12.0
                         } else {
                             0.0
@@ -13714,7 +13726,7 @@ impl ViewerApp {
                             )
                             .map_or(car_pos_r.y, |g| g.position.z);
                         renderer.emit_crash_debris(
-                            car_pos_r + car_up_r * 0.55,
+                            car_pos_r + car_up_r * 0.20,
                             ground_y_r,
                             car_vel_r,
                             car_up_r,
