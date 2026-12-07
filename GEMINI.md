@@ -28,6 +28,6 @@ Docs: [plan.md](plan.md) · [swarm-workflow.md](swarm-workflow.md) · [workflow.
 
 Before merging any branch to `main`:
 1. `cargo test --workspace --release` (`0` failures)
-2. `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings)
+2. `./scripts/clippy-all-os.sh` (`0` warnings across macOS, Linux, and Windows; all targets, all features, and `unused-crate-dependencies`)
 3. `cargo build --release -p rbr-viewer`
 4. `python3 -B analysis/tools/build_map.py` (when `analysis/knowledge/` changes)
