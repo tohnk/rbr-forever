@@ -962,13 +962,23 @@ impl VehicleSim {
     /// Replaces the live vehicle damage state (e.g. applying Service Park repairs or injecting
     /// damage in tests), keeping all published `VehicleState` & `PowertrainState` fields in sync.
     pub fn set_damage(&mut self, mut damage: VehicleDamageState) {
-        // Normalize raw `panel_detached` / `panel_state` fields and clear stale hinge oscillation.
+        // Normalize raw `panel_detached` / `panel_state` / `aero_*_damage` fields and clear stale
+        // hinge oscillation (`E2-L2`, `E2-R2-M1`).
         for panel in rbr_formats::sgc::SgcDetachablePanelKind::ALL {
             let pi = panel.index();
+            let aero = match panel {
+                rbr_formats::sgc::SgcDetachablePanelKind::FrontBumper => {
+                    damage.aero_front_damage.min(2)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::RearWing => {
+                    damage.aero_rear_damage.min(2)
+                }
+                _ => 0,
+            };
             let st = if damage.panel_detached[pi] {
                 2
             } else {
-                damage.panel_state[pi].min(2)
+                damage.panel_state[pi].min(2).max(aero)
             };
             damage.set_panel_state(panel, st);
         }
@@ -1020,8 +1030,8 @@ impl VehicleSim {
     /// restarts ([`Self::reset`]) restore the incoming campaign baseline rather than repairing the
     /// car to pristine or keeping crash damage from the aborted attempt.
     pub fn set_stage_start_damage(&mut self, damage: VehicleDamageState) {
-        self.stage_start_damage = damage;
         self.set_damage(damage);
+        self.stage_start_damage = self.state.damage;
     }
 
     /// Sets the `[NGP] headGasketDurability` divisor (`NGP.dll!0x100e73a0`, `>= 1.0`, unclamped).

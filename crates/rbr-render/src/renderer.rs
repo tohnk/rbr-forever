@@ -497,6 +497,7 @@ pub struct Renderer {
     wiper_angle_rad: f32,
     car_panel_pivots: [glam::Vec3; 7],
     car_panel_hinge_pivots: [glam::Vec3; 7],
+    car_bonnet_hinge_sign: f32,
     detached_panels: [DetachedPanelPose; 7],
     car_light_flares: Vec<CarLightFlareDef>,
     car_lights: VehicleLightState,
@@ -1451,6 +1452,7 @@ impl Renderer {
             wiper_angle_rad: 0.0,
             car_panel_pivots: scene.car_panel_pivots,
             car_panel_hinge_pivots: scene.car_panel_hinge_pivots,
+            car_bonnet_hinge_sign: scene.car_bonnet_hinge_sign,
             detached_panels: [DetachedPanelPose::default(); 7],
             car_light_flares: scene.car_light_flares.clone(),
             car_lights: VehicleLightState::default(),
@@ -1620,6 +1622,7 @@ impl Renderer {
         self.wiper_angle_rad = 0.0;
         self.car_panel_pivots = scene.car_panel_pivots;
         self.car_panel_hinge_pivots = scene.car_panel_hinge_pivots;
+        self.car_bonnet_hinge_sign = scene.car_bonnet_hinge_sign;
         self.detached_panels = [DetachedPanelPose::default(); 7];
         self.car_light_flares = scene.car_light_flares.clone();
         self.car_lights = VehicleLightState::default();
@@ -2450,6 +2453,13 @@ impl Renderer {
     #[must_use]
     pub const fn windscreen_wiped_total(&self) -> u64 {
         self.windscreen_renderer.wiped_count_total()
+    }
+
+    /// Returns the loaded car's bonnet hinge lift rotation sign (`+1.0` cowl-hinged, `-1.0`
+    /// front-hinged/mid-engine) so loose bonnets always lift upward away from the engine bay.
+    #[must_use]
+    pub const fn bonnet_hinge_lift_sign(&self) -> f32 {
+        self.car_bonnet_hinge_sign
     }
 
     /// Updates `[NGP]` `fixAspectRatio && highQualityCubicEnvironmentMaps` live (e.g. after a

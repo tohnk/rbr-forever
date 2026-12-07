@@ -1714,14 +1714,25 @@ pub fn load_car_into_scene_with_cache(
                         | rbr_formats::sgc::SgcDetachablePanelKind::DoorRight
                         | rbr_formats::sgc::SgcDetachablePanelKind::Exhaust
                 );
-                scene.car_panel_hinge_pivots[pi] = if is_hinged
+                let hinge = if is_hinged
                     && let Some(orig) = panel_node_origins[pi]
                     && orig.clamp(min, max).distance(orig) <= 0.50
+                    && (!matches!(
+                        rbr_formats::sgc::SgcDetachablePanelKind::ALL[pi],
+                        rbr_formats::sgc::SgcDetachablePanelKind::Exhaust
+                    ) || orig.z <= cen.z)
                 {
                     orig
                 } else {
                     fallback_hinge
                 };
+                scene.car_panel_hinge_pivots[pi] = hinge;
+                if matches!(
+                    rbr_formats::sgc::SgcDetachablePanelKind::ALL[pi],
+                    rbr_formats::sgc::SgcDetachablePanelKind::Bonnet
+                ) {
+                    scene.car_bonnet_hinge_sign = if hinge.z >= cen.z { 1.0 } else { -1.0 };
+                }
             }
         }
     }

@@ -973,10 +973,17 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
         }
     }
 
-    // Sort `[Point_exhaust*]` canonically so `[Point_exhaust1]` is always slot 0 (`RBR!0x005dea10`),
-    // even on cars whose `.ini` authors `[Point_exhaust2]` before `[Point_exhaust1]`
-    // (`208_T16_R5_evo`, `F_Fiesta_R5`, `PORSCHE911GT3RS`).
-    exhaust_named.sort_by(|(a, _), (b, _)| a.cmp(b));
+    // Sort `[Point_exhaust*]` numerically by suffix so `[Point_exhaust1]` is always slot 0
+    // (`RBR!0x005dea10`), even when `[Point_exhaust2]` appears first (`208_T16_R5_evo`, `F_Fiesta_R5`,
+    // `PORSCHE911GT3RS`) or zero-padded `[Point_exhaust03]`/`04` exist (`MINI_WRC01B`, `E3-R2-L1`).
+    exhaust_named.sort_by(|(a, _), (b, _)| {
+        let num = |s: &str| {
+            s.strip_prefix("point_exhaust")
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(u32::MAX)
+        };
+        num(a).cmp(&num(b)).then_with(|| a.cmp(b))
+    });
     let exhaust_points: Vec<CarPointDef> = exhaust_named.into_iter().map(|(_, p)| p).collect();
 
     let internal = parse_car_camera_section(doc, "Cam_internal");

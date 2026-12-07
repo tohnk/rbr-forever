@@ -1057,6 +1057,8 @@ fn eval_retail_gate_grade(gate: &DlsSchoolGate, cur_dist_m: f32) -> u8 {
 fn vehicle_damage_severity_max(damage: &rbr_physics::VehicleDamageState) -> u8 {
     if damage.panel_detached.iter().any(|&d| d)
         || damage.panel_state.iter().any(|&s| s >= 2)
+        || damage.aero_front_damage >= 2
+        || damage.aero_rear_damage >= 2
         || damage.hydrolocked
         || !damage.is_engine_alive()
     {
@@ -1070,10 +1072,11 @@ fn vehicle_damage_severity_max(damage: &rbr_physics::VehicleDamageState) -> u8 {
         .max(1.0 - damage.clutch_health)
         .max(damage.windshield_damage)
         .max(damage.headlight_damage[0])
-        .max(damage.headlight_damage[1])
-        .max(f32::from(damage.aero_front_damage) * 0.5)
-        .max(f32::from(damage.aero_rear_damage) * 0.5);
-    if damage.panel_state.contains(&1) {
+        .max(damage.headlight_damage[1]);
+    if damage.panel_state.contains(&1)
+        || damage.aero_front_damage == 1
+        || damage.aero_rear_damage == 1
+    {
         worst = worst.max(0.4);
     }
     for &z in &damage.deform_zones {

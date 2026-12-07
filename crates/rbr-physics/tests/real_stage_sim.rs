@@ -4132,6 +4132,8 @@ fn retail_garage_ngp_features_als_prog_bumpstop_steering_lock_geometry_and_gears
         ("Cars/LANCER_EVO_X/lancer_evo_X.sgc", "Mitsubishi Lancer Evo X R4 (V1.2)"),
         ("Cars/LANCER_EVO_X_v1_21/lancer_evo_X.sgc", "Mitsubishi Lancer Evo X R4 (V1.2)"),
         ("Cars/Porsche_911SC/Porsche_911SC.sgc", "Porsche 911 SC 3.0 Grp4"),
+        ("Cars/RENAULT_CLIO/Renault_Clio.sgc", "Renault Clio 16S Williams GrpA"),
+        ("Cars/PORSCHE_GT3_RGT/PORSCHE_GT3_RGT.sgc", "Porsche 911 GT3 RS (2010) RGT"),
     ] {
         let (resolved, _) = resolve_physics_for_car(&root, Some(sgc), None).unwrap();
         assert_eq!(

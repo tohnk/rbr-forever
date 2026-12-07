@@ -1450,6 +1450,8 @@ pub fn resolve_physics_for_car(
             "volvo242le" => &["volvo 240 turbo grpa", "volvo 240"],
             "impreza95" => &["subaru impreza gc8 555 grpa", "impreza gc8 555"],
             "p306maxi" => &["peugeot 306 maxi kit car", "peugeot 306 maxi"],
+            "renault_clio" => &["renault clio 16s williams grpa"],
+            "porsche_gt3_rgt" => &["porsche 911 gt3 rs (2010) rgt"],
             _ => &[],
         };
         for alias in preferred_aliases {

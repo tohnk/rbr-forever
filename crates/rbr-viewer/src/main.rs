@@ -3750,7 +3750,7 @@ fn sync_renderer_to_sim_with_cam(
                 // - DoorRight (`Δz > 0`): `-Y` rotation swings the rear edge outward (`-x`).
                 // - Exhaust (`Δz > 0`): `+X` rotation sags the rear tailpipe downward (`-y`).
                 rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => {
-                    glam::Mat4::from_rotation_x(a.abs())
+                    glam::Mat4::from_rotation_x(a.abs() * renderer.bonnet_hinge_lift_sign())
                 }
                 rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft => {
                     glam::Mat4::from_rotation_y(a.abs())
@@ -4274,7 +4274,9 @@ fn sync_renderer_to_replay_pose_with_cam(
                 rbr_formats::sgc::SgcDetachablePanelKind::RearWing => {
                     glam::Mat4::from_rotation_z(a * 0.40) * glam::Mat4::from_rotation_x(-a * 0.35)
                 }
-                rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => glam::Mat4::from_rotation_x(a),
+                rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => {
+                    glam::Mat4::from_rotation_x(a * renderer.bonnet_hinge_lift_sign())
+                }
                 rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft => {
                     glam::Mat4::from_rotation_y(a)
                 }
