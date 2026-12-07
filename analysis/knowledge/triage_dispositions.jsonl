@@ -1,0 +1,30 @@
+# Stage 1 semantic dispositions for uncovered binary procedures/clusters.
+# Loaded & validated by `analysis/tools/build_map.py` into `triage_dispositions`
+# (surfaced by `v_consequential_coverage` and `v_consequential_coverage_by_subsystem`).
+#
+# Strict anti-circularity invariant:
+#   - Every entry MUST cite concrete binary evidence (Ghidra VA / RTTI class / island / imports / strings).
+#   - Never hide uninspected functions inside `plumbing_irrelevant`.
+#   - Functions already at L3/L4 in `symbols.jsonl` are automatically `ported_verified` and MUST NOT
+#     appear as `scope: "function"` rows here (stale entries fail `build_map.py`).
+#
+# Supported JSONL record formats (one JSON object per non-comment line):
+#   1) Single function (default when "scope" is omitted):
+#      {"scope": "function", "artifact_id": "rbr_sse_non4gb", "va": "0x00622a40",
+#       "verdict": "missing_consequential", "subsystem_id": "rendering",
+#       "cluster_ref": "CPC_ImageFilter", "rationale": "Retail filter.rbz post-filter ctor.",
+#       "evidence_ref": "rbr_sse_non4gb:0x00622a40"}
+#   2) RTTI class cluster (expands to all non-L3/L4 in_scope_game/unclassified_app members):
+#      {"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CSomeComWrapper",
+#       "verdict": "plumbing_irrelevant", "rationale": "Pure D3D8 COM wrapper.",
+#       "evidence_ref": "rbr_sse_non4gb:vtable=0x..."}
+#   3) Call-graph island cluster (expands to all non-L3/L4 in_scope_game/unclassified_app members):
+#      {"scope": "island", "artifact_id": "ngp_dll", "island_id": 42,
+#       "verdict": "plumbing_irrelevant", "rationale": "C++ iostream debug logger.",
+#       "evidence_ref": "ngp_dll:island=42"}
+#
+# Valid verdicts:
+#   - "ported_unlogged"       (retail behavior exists in Rust; promote to symbols.jsonl during Stage 1B)
+#   - "plumbing_irrelevant"   (Win32/D3D8/DSound/DInput COM/HAL, STL/logging, superseded legacy UI chrome)
+#   - "missing_consequential" (real unported offline RSF RBR behavior/effect/UI -> feeds Stage 1D)
+#   - "out_of_scope"          (RSF online/anti-cheat, encrypted stages, DRM/CD check)
