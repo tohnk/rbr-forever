@@ -4971,16 +4971,16 @@ impl LauncherMenu {
                     5 => {
                         self.ffb_settings.sensitivity_tarmac_pct =
                             (self.ffb_settings.sensitivity_tarmac_pct + dir * 5.0)
-                                .clamp(25.0, 250.0);
+                                .clamp(25.0, 1000.0);
                     }
                     6 => {
                         self.ffb_settings.sensitivity_gravel_pct =
                             (self.ffb_settings.sensitivity_gravel_pct + dir * 5.0)
-                                .clamp(25.0, 250.0);
+                                .clamp(25.0, 1000.0);
                     }
                     7 => {
                         self.ffb_settings.sensitivity_snow_pct =
-                            (self.ffb_settings.sensitivity_snow_pct + dir * 5.0).clamp(25.0, 250.0);
+                            (self.ffb_settings.sensitivity_snow_pct + dir * 5.0).clamp(25.0, 1000.0);
                     }
                     8 => {
                         self.ffb_settings.deadzone =
@@ -8760,7 +8760,7 @@ impl LauncherMenu {
                 value_text: format!("{:.0}%", ffb.sensitivity_tarmac_pct),
                 badge: None,
                 badge_tone: MenuTone::Accent,
-                bar_01: Some(((ffb.sensitivity_tarmac_pct - 25.0) / 225.0).clamp(0.0, 1.0)),
+                bar_01: Some(((ffb.sensitivity_tarmac_pct - 25.0) / 975.0).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -8772,7 +8772,7 @@ impl LauncherMenu {
                 value_text: format!("{:.0}%", ffb.sensitivity_gravel_pct),
                 badge: None,
                 badge_tone: MenuTone::Warning,
-                bar_01: Some(((ffb.sensitivity_gravel_pct - 25.0) / 225.0).clamp(0.0, 1.0)),
+                bar_01: Some(((ffb.sensitivity_gravel_pct - 25.0) / 975.0).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -8784,7 +8784,7 @@ impl LauncherMenu {
                 value_text: format!("{:.0}%", ffb.sensitivity_snow_pct),
                 badge: None,
                 badge_tone: MenuTone::Accent,
-                bar_01: Some(((ffb.sensitivity_snow_pct - 25.0) / 225.0).clamp(0.0, 1.0)),
+                bar_01: Some(((ffb.sensitivity_snow_pct - 25.0) / 975.0).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -9900,17 +9900,23 @@ fn load_saved_controls(
 ) {
     let mut filter = base_filter;
     let mut ffb = FfbSettings::default();
-    let mut has_explicit_dz_threshold = false;
     if let Some(root) = game_root {
         let ngp = load_ngp_ini_settings(root);
-        ffb.sensitivity_tarmac_pct = ngp.ffb_sensitivity_tarmac.clamp(25.0, 250.0);
-        ffb.sensitivity_gravel_pct = ngp.ffb_sensitivity_gravel.clamp(25.0, 250.0);
-        ffb.sensitivity_snow_pct = ngp.ffb_sensitivity_snow.clamp(25.0, 250.0);
-        ffb.deadzone = ngp.ffb_deadzone.clamp(0.0, 0.25);
-        if ngp.ffb_deadzone_threshold > 0.0 {
-            ffb.deadzone_threshold = ngp.ffb_deadzone_threshold.clamp(0.0, 0.50);
-            has_explicit_dz_threshold = true;
+        // `NGP.dll!0x100414b4..0x100415e9`: `<= 0` means disabled/unchanged (`100%`), with no
+        // 250% upper cap (DD wheels routinely use `300..1000`, floored at `1.0` at `0x100415ce`).
+        if ngp.ffb_sensitivity_tarmac > 0.0 {
+            ffb.sensitivity_tarmac_pct = ngp.ffb_sensitivity_tarmac.clamp(1.0, 1000.0);
         }
+        if ngp.ffb_sensitivity_gravel > 0.0 {
+            ffb.sensitivity_gravel_pct = ngp.ffb_sensitivity_gravel.clamp(1.0, 1000.0);
+        }
+        if ngp.ffb_sensitivity_snow > 0.0 {
+            ffb.sensitivity_snow_pct = ngp.ffb_sensitivity_snow.clamp(1.0, 1000.0);
+        }
+        // `NGP.dll!0x10064844`: `ffbDeadZoneThreshold <= 0` disables deadzone clipping (never
+        // fabricate `0.10` from `[NGP]`!).
+        ffb.deadzone = ngp.ffb_deadzone.clamp(0.0, 0.25);
+        ffb.deadzone_threshold = ngp.ffb_deadzone_threshold.clamp(0.0, 0.50);
         if let Some(inv) = ngp.constant_force_invert {
             ffb.invert = inv;
         }
@@ -9924,9 +9930,6 @@ fn load_saved_controls(
     let mut ai_diff = DEFAULT_AI_THEME_DIFFICULTY;
     let mut cockpit = CockpitConfig::default();
     let Ok(bytes) = fs::read(path) else {
-        if ffb.deadzone > 0.0 && !has_explicit_dz_threshold && ffb.deadzone_threshold <= 0.0 {
-            ffb.deadzone_threshold = DEFAULT_FFB_DEADZONE_THRESHOLD;
-        }
         return (
             filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit,
         );
@@ -9983,6 +9986,8 @@ fn load_saved_controls(
             filter.steer_stick.max_speed_fade = v.clamp(0.0, 0.85);
         }
     }
+    let mut controls_ini_authored_dz = false;
+    let mut controls_ini_authored_dz_threshold = false;
     if let Some(sec) = doc.section("FFB") {
         if let Some(v) = sec.get_f32("gain")
             && v.is_finite()
@@ -9992,28 +9997,29 @@ fn load_saved_controls(
         if let Some(v) = sec.get_f32("tarmac_pct")
             && v.is_finite()
         {
-            ffb.sensitivity_tarmac_pct = v.clamp(25.0, 250.0);
+            ffb.sensitivity_tarmac_pct = v.clamp(1.0, 1000.0);
         }
         if let Some(v) = sec.get_f32("gravel_pct")
             && v.is_finite()
         {
-            ffb.sensitivity_gravel_pct = v.clamp(25.0, 250.0);
+            ffb.sensitivity_gravel_pct = v.clamp(1.0, 1000.0);
         }
         if let Some(v) = sec.get_f32("snow_pct")
             && v.is_finite()
         {
-            ffb.sensitivity_snow_pct = v.clamp(25.0, 250.0);
+            ffb.sensitivity_snow_pct = v.clamp(1.0, 1000.0);
         }
         if let Some(v) = sec.get_f32("deadzone")
             && v.is_finite()
         {
             ffb.deadzone = v.clamp(0.0, 0.25);
+            controls_ini_authored_dz = true;
         }
         if let Some(v) = sec.get_f32("deadzone_threshold")
             && v.is_finite()
         {
             ffb.deadzone_threshold = v.clamp(0.0, 0.50);
-            has_explicit_dz_threshold = true;
+            controls_ini_authored_dz_threshold = true;
         }
         if let Some(v) = sec.get_f32("invert")
             && v.is_finite()
@@ -10021,7 +10027,13 @@ fn load_saved_controls(
             ffb.invert = v.abs() > 0.5;
         }
     }
-    if ffb.deadzone > 0.0 && !has_explicit_dz_threshold && ffb.deadzone_threshold <= 0.0 {
+    // Legacy migration ONLY when `controls.ini` itself authored `deadzone > 0` without
+    // `deadzone_threshold` (never fabricate `0.10` for `[NGP]` INI values!).
+    if controls_ini_authored_dz
+        && !controls_ini_authored_dz_threshold
+        && ffb.deadzone > 0.0
+        && ffb.deadzone_threshold <= 0.0
+    {
         ffb.deadzone_threshold = DEFAULT_FFB_DEADZONE_THRESHOLD;
     }
     sim_rig = SimRigConfig::from_ini(&doc);
@@ -12432,6 +12444,46 @@ mod stage_minimap_tests {
         assert!((ffb_over.sensitivity_tarmac_pct - 95.0).abs() < 1e-4);
         assert!((ffb_over.sensitivity_gravel_pct - 80.0).abs() < 1e-4);
         assert!(!ffb_over.invert);
+
+        // Audit E (`E4-H2`, `E4-M2`):
+        // - `<= 0` in `[NGP]` means disabled/unchanged (`100%`, never clamped to `25%`),
+        // - DD wheel values `> 250%` (e.g. `350%`) are preserved up to `1000%`,
+        // - `[NGP] ffbDeadZone > 0` with omitted/zero `ffbDeadZoneThreshold` stays `0.0`
+        //   (never fabricates `0.10`), while legacy `controls.ini` authoring `deadzone` without
+        //   `deadzone_threshold` still migrates to `0.10`.
+        std::fs::write(
+            game.join("RichardBurnsRally.ini"),
+            "[NGP]\nForceFeedbackSensitivityTarmac = 0\nForceFeedbackSensitivityGravel = 350\nForceFeedbackSensitivitySnow = -5\nffbDeadZone = 0.04\n",
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(saves.join("controls.ini"));
+        let (_, ffb_ngp_edge, ..) = super::load_saved_controls(
+            &saves.join("controls.ini"),
+            rbr_formats::ini::InputFilterConfig::default(),
+            Some(&game),
+        );
+        assert!((ffb_ngp_edge.sensitivity_tarmac_pct - 100.0).abs() < 1e-4);
+        assert!((ffb_ngp_edge.sensitivity_gravel_pct - 350.0).abs() < 1e-4);
+        assert!((ffb_ngp_edge.sensitivity_snow_pct - 100.0).abs() < 1e-4);
+        assert!((ffb_ngp_edge.deadzone - 0.04).abs() < 1e-5);
+        assert!(
+            ffb_ngp_edge.deadzone_threshold.abs() < 1e-6,
+            "E4-M2: [NGP] ffbDeadZone without threshold must NOT fabricate 0.10 (got {})",
+            ffb_ngp_edge.deadzone_threshold
+        );
+
+        std::fs::write(saves.join("controls.ini"), "[FFB]\ndeadzone = 0.05\n").unwrap();
+        let (_, ffb_legacy_ctrl, ..) = super::load_saved_controls(
+            &saves.join("controls.ini"),
+            rbr_formats::ini::InputFilterConfig::default(),
+            Some(&game),
+        );
+        assert!((ffb_legacy_ctrl.deadzone - 0.05).abs() < 1e-5);
+        assert!(
+            (ffb_legacy_ctrl.deadzone_threshold - super::DEFAULT_FFB_DEADZONE_THRESHOLD).abs()
+                < 1e-5,
+            "legacy controls.ini deadzone without threshold must keep 0.10 migration"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

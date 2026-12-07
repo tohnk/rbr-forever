@@ -324,6 +324,7 @@ struct GpuInstanceChunk {
     /// `0.0` means at least one instance in the chunk has no extra `max_draw_dist` cap.
     max_draw_dist_sq: f32,
     has_non_far: bool,
+    has_non_near: bool,
     has_always_lod: bool,
     has_breakable_prop: bool,
     first_inst: usize,
@@ -2450,6 +2451,15 @@ impl Renderer {
         self.windscreen_renderer.wiped_count_total()
     }
 
+    /// Updates `[NGP]` `fixAspectRatio && highQualityCubicEnvironmentMaps` live (e.g. after a
+    /// first-run Setup or live game-folder switch) without rebuilding GPU pipelines.
+    pub fn set_high_quality_env_cubemap(&mut self, enabled: bool) {
+        if self.high_quality_env_cubemap != enabled {
+            self.high_quality_env_cubemap = enabled;
+            self.env_cubemap.reset_for_scene();
+        }
+    }
+
     /// Returns how many authentic shipped sprite textures were decoded from
     /// `Textures/particles.dat`, `Textures/splashalpha.tga`, and windscreen textures
     /// (`20` when all shipped assets load).
@@ -4272,62 +4282,86 @@ impl Renderer {
                 } else {
                     220.0 * 220.0
                 };
-                for &(face, face_frustum) in env_cube_plan.iter().flatten() {
-                    let start = self.instance_cpu_scratch.len() as u32;
-                    for ch in &g.chunks {
-                        if !ch.has_non_far {
-                            continue;
-                        }
-                        let bypass_chunk_aabb = ch.has_breakable_prop && has_knocked_deltas;
-                        if !bypass_chunk_aabb {
-                            if frustum_culling
-                                && !face_frustum
-                                    .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
-                            {
-                                continue;
-                            }
-                            let ch_d2 =
-                                aabb_distance_sq(env_cube_probe_pos, ch.bounds_min, ch.bounds_max);
-                            if ch_d2 > env_dist_sq_cap {
-                                continue;
-                            }
-                            if lod_culling && ch.max_draw_dist_sq > 0.0 && ch_d2 > ch.max_draw_dist_sq {
-                                continue;
-                            }
-                        }
-                        let slice = &g.instances[ch.first_inst..ch.first_inst + ch.inst_count];
-                        for inst in slice {
-                            if inst.lod == LodClass::Far {
-                                continue;
-                            }
-                            let Some((gpu, bctr, bhalf, bmin, bmax)) = resolve_inst(inst) else {
-                                continue;
-                            };
-                            if frustum_culling
-                                && !face_frustum.intersects_aabb_center_extents(bctr, bhalf)
-                            {
-                                continue;
-                            }
-                            let d2 = aabb_distance_sq(env_cube_probe_pos, bmin, bmax);
-                            if d2 > env_dist_sq_cap {
-                                continue;
-                            }
-                            if lod_culling
-                                && inst.min_draw_dist_sq > 0.0
-                                && d2 < inst.min_draw_dist_sq
-                            {
-                                continue;
-                            }
-                            if lod_culling
-                                && inst.max_draw_dist_sq > 0.0
-                                && d2 > inst.max_draw_dist_sq
-                            {
-                                continue;
-                            }
-                            self.instance_cpu_scratch.push(gpu);
-                        }
+                if !self.high_quality_env_cubemap && g.alpha_cutout {
+                    for &(face, _) in env_cube_plan.iter().flatten() {
+                        let start = self.instance_cpu_scratch.len() as u32;
+                        slices.env_cube[face] = start..start;
                     }
-                    slices.env_cube[face] = start..(self.instance_cpu_scratch.len() as u32);
+                } else {
+                    for &(face, face_frustum) in env_cube_plan.iter().flatten() {
+                        let start = self.instance_cpu_scratch.len() as u32;
+                        for ch in &g.chunks {
+                            if self.high_quality_env_cubemap {
+                                if !ch.has_non_far {
+                                    continue;
+                                }
+                            } else if !ch.has_non_near {
+                                continue;
+                            }
+                            let bypass_chunk_aabb = ch.has_breakable_prop && has_knocked_deltas;
+                            if !bypass_chunk_aabb {
+                                if frustum_culling
+                                    && !face_frustum.intersects_aabb_center_extents(
+                                        ch.bounds_center,
+                                        ch.bounds_half,
+                                    )
+                                {
+                                    continue;
+                                }
+                                let ch_d2 = aabb_distance_sq(
+                                    env_cube_probe_pos,
+                                    ch.bounds_min,
+                                    ch.bounds_max,
+                                );
+                                if ch_d2 > env_dist_sq_cap {
+                                    continue;
+                                }
+                                if lod_culling
+                                    && ch.max_draw_dist_sq > 0.0
+                                    && ch_d2 > ch.max_draw_dist_sq
+                                {
+                                    continue;
+                                }
+                            }
+                            let slice = &g.instances[ch.first_inst..ch.first_inst + ch.inst_count];
+                            for inst in slice {
+                                if self.high_quality_env_cubemap {
+                                    if inst.lod == LodClass::Far {
+                                        continue;
+                                    }
+                                } else if inst.lod == LodClass::Near {
+                                    continue;
+                                }
+                                let Some((gpu, bctr, bhalf, bmin, bmax)) = resolve_inst(inst)
+                                else {
+                                    continue;
+                                };
+                                if frustum_culling
+                                    && !face_frustum.intersects_aabb_center_extents(bctr, bhalf)
+                                {
+                                    continue;
+                                }
+                                let d2 = aabb_distance_sq(env_cube_probe_pos, bmin, bmax);
+                                if d2 > env_dist_sq_cap {
+                                    continue;
+                                }
+                                if lod_culling
+                                    && inst.min_draw_dist_sq > 0.0
+                                    && d2 < inst.min_draw_dist_sq
+                                {
+                                    continue;
+                                }
+                                if lod_culling
+                                    && inst.max_draw_dist_sq > 0.0
+                                    && d2 > inst.max_draw_dist_sq
+                                {
+                                    continue;
+                                }
+                                self.instance_cpu_scratch.push(gpu);
+                            }
+                        }
+                        slices.env_cube[face] = start..(self.instance_cpu_scratch.len() as u32);
+                    }
                 }
 
                 // Main camera pass cull (Pass-2 transparent fringe reuses this exact slice!).
@@ -7022,6 +7056,7 @@ fn build_scene_gpu_resources(
             let mut max_d2 = 0.0f32;
             let mut has_unlimited = false;
             let mut has_non_far = false;
+            let mut has_non_near = false;
             let mut has_always_lod = false;
             let mut has_breakable_prop = false;
             for inst in &instances[first_inst..end_inst] {
@@ -7034,6 +7069,9 @@ fn build_scene_gpu_resources(
                 }
                 if inst.lod != LodClass::Far {
                     has_non_far = true;
+                }
+                if inst.lod != LodClass::Near {
+                    has_non_near = true;
                 }
                 if inst.lod == LodClass::Always {
                     has_always_lod = true;
@@ -7049,6 +7087,7 @@ fn build_scene_gpu_resources(
                 bounds_max: cmax,
                 max_draw_dist_sq: if has_unlimited { 0.0 } else { max_d2 },
                 has_non_far,
+                has_non_near,
                 has_always_lod,
                 has_breakable_prop,
                 first_inst,

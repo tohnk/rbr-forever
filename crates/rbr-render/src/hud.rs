@@ -7884,13 +7884,23 @@ fn draw_replay_theater_bar(
     }
 
     // Speed pills (`0.25x..4x`) or ultra-narrow CycleSpeed pill.
+    // When `PaceNote.ini` `replaySpeeds` puts `speed_scale` on a non-preset value (e.g. `1.25x`,
+    // `0.005x`, `10x`), display the exact formatted speed on the active pill instead of showing
+    // a stale quick-preset label (`E4-M6`).
     let active_speed = active_replay_speed_index(overlay.speed_scale);
+    let exact_preset = (REPLAY_SPEED_STEPS[active_speed] - overlay.speed_scale).abs() < 1e-3;
     if !lay.speed_rects.is_empty() {
         let px_scale = 1.08 * s;
+        let custom_lbl = (!exact_preset).then(|| format_compact_speed(overlay.speed_scale));
         for (idx, &r) in lay.speed_rects.iter().enumerate() {
             let active = idx == active_speed;
             let hov = matches!(overlay.hovered, Some(ReplayTheaterHit::Speed(h)) if h == idx);
-            draw_replay_pill(b, r, REPLAY_SPEED_LABELS[idx], px_scale, s, active, hov);
+            let lbl = if active && let Some(ref custom) = custom_lbl {
+                custom.as_str()
+            } else {
+                REPLAY_SPEED_LABELS[idx]
+            };
+            draw_replay_pill(b, r, lbl, px_scale, s, active, hov);
         }
     } else if let Some(r) = lay.speed_cycle_rect {
         let lbl = format_compact_speed(overlay.speed_scale);

@@ -212,7 +212,6 @@ impl ConstantForceController {
     }
 
     /// Updates the constant-force streaming cadence (Hz), clamped to `60..=1000`.
-    #[cfg(test)]
     pub fn set_rate_hz(&self, rate_hz: u32) {
         self.shared
             .rate_hz

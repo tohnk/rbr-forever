@@ -1260,8 +1260,55 @@ const fn tyre_kind_to_stage_surface(t: TyreKind) -> StageSurface {
     }
 }
 
+/// Applies `[NGP] ForceFeedbackSensitivity{Tarmac,Gravel,Snow}_Car0..7` per-car-slot overrides
+/// (`NGP.dll!0x100414b4..0x100415e9`) on top of `base` when launching a `Cars.ini` slot `0..=7`,
+/// without clobbering explicit user edits saved in `controls.ini`.
+fn effective_ffb_for_car_slot(
+    base: rbr_physics::FfbSettings,
+    game_root: &Path,
+    car_slot: Option<usize>,
+) -> rbr_physics::FfbSettings {
+    let Some(slot) = car_slot.filter(|&s| s < 8) else {
+        return base;
+    };
+    let ngp = load_ngp_ini_settings(game_root);
+    let mut out = base;
+    let global_tarmac = if ngp.ffb_sensitivity_tarmac > 0.0 {
+        ngp.ffb_sensitivity_tarmac.clamp(1.0, 1000.0)
+    } else {
+        100.0
+    };
+    let global_gravel = if ngp.ffb_sensitivity_gravel > 0.0 {
+        ngp.ffb_sensitivity_gravel.clamp(1.0, 1000.0)
+    } else {
+        100.0
+    };
+    let global_snow = if ngp.ffb_sensitivity_snow > 0.0 {
+        ngp.ffb_sensitivity_snow.clamp(1.0, 1000.0)
+    } else {
+        100.0
+    };
+    if ngp.ffb_sensitivity_tarmac_car[slot] > 0.0
+        && (out.sensitivity_tarmac_pct - global_tarmac).abs() < 1e-3
+    {
+        out.sensitivity_tarmac_pct = ngp.ffb_sensitivity_tarmac_car[slot].clamp(1.0, 1000.0);
+    }
+    if ngp.ffb_sensitivity_gravel_car[slot] > 0.0
+        && (out.sensitivity_gravel_pct - global_gravel).abs() < 1e-3
+    {
+        out.sensitivity_gravel_pct = ngp.ffb_sensitivity_gravel_car[slot].clamp(1.0, 1000.0);
+    }
+    if ngp.ffb_sensitivity_snow_car[slot] > 0.0
+        && (out.sensitivity_snow_pct - global_snow).abs() < 1e-3
+    {
+        out.sensitivity_snow_pct = ngp.ffb_sensitivity_snow_car[slot].clamp(1.0, 1000.0);
+    }
+    out
+}
+
 /// Steps replay playback speed scale across the configured `PaceNote.ini` `replaySpeeds` table
 /// (fallback: retail 17-step [`DEFAULT_PACENOTE_REPLAY_SPEEDS`], `PaceNote.dll!0x1001dcb0`).
+/// Order-independent so unsorted authored `replaySpeeds` lists still step monotonically.
 fn step_replay_speed(steps: &[f32], cur: f32, faster: bool) -> f32 {
     let table: &[f32] = if steps.is_empty() {
         &DEFAULT_PACENOTE_REPLAY_SPEEDS
@@ -1272,15 +1319,30 @@ fn step_replay_speed(steps: &[f32], cur: f32, faster: bool) -> f32 {
         table
             .iter()
             .copied()
-            .find(|&s| s > cur + 1e-4)
-            .unwrap_or(*table.last().unwrap())
+            .filter(|&s| s.is_finite() && s > cur + 1e-4)
+            .min_by(f32::total_cmp)
+            .unwrap_or_else(|| {
+                table
+                    .iter()
+                    .copied()
+                    .filter(|s| s.is_finite())
+                    .max_by(f32::total_cmp)
+                    .unwrap_or(1.0)
+            })
     } else {
         table
             .iter()
-            .rev()
             .copied()
-            .find(|&s| s < cur - 1e-4)
-            .unwrap_or(table[0])
+            .filter(|&s| s.is_finite() && s < cur - 1e-4)
+            .max_by(f32::total_cmp)
+            .unwrap_or_else(|| {
+                table
+                    .iter()
+                    .copied()
+                    .filter(|s| s.is_finite())
+                    .min_by(f32::total_cmp)
+                    .unwrap_or(1.0)
+            })
     }
 }
 
@@ -3296,7 +3358,9 @@ fn build_replay_hud_state_localized(
         digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
         minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         mechanical_alert: None,
-        pacenote: if rig.show_hud && !rig.mute_replay_pacenotes {
+        // `PaceNote.dll!0x10033356`: `muteReplayPacenotes` mutes co-driver audio ONLY;
+        // replay HUD pacenote icon visibility is controlled separately by `showReplayHUD` (`0x10082bc0`).
+        pacenote: if rig.show_hud && !rig.clean_video {
             rig.pacenotes
                 .as_ref()
                 .and_then(|pn| pn.active_note().cloned())
@@ -5179,6 +5243,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &scene,
                 RendererConfig {
                     msaa_samples: cli.msaa_samples,
+                    high_quality_env_cubemap: load_ngp_ini_settings(&cli.game_root)
+                        .effective_high_quality_env_cubemap(),
                     ..RendererConfig::default()
                 },
             )?;
@@ -5575,6 +5641,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &scene,
                 RendererConfig {
                     msaa_samples: cli.msaa_samples,
+                    high_quality_env_cubemap: load_ngp_ini_settings(&cli.game_root)
+                        .effective_high_quality_env_cubemap(),
                     ..RendererConfig::default()
                 },
             )?;
@@ -5677,6 +5745,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &scene,
             RendererConfig {
                 msaa_samples: cli.msaa_samples,
+                high_quality_env_cubemap: load_ngp_ini_settings(&cli.game_root)
+                    .effective_high_quality_env_cubemap(),
                 ..RendererConfig::default()
             },
         )?;
@@ -5777,7 +5847,11 @@ fn run_window_app(
         RbrControlsCarInfo::default()
     };
     if let Some(r) = rig.as_mut() {
-        r.sim.ffb_settings = menu.ffb_settings;
+        r.sim.ffb_settings = effective_ffb_for_car_slot(
+            menu.ffb_settings,
+            &cli.game_root,
+            resolve_car_slot_from_cars_ini(&cli.game_root, &r.car_sgc),
+        );
         r.launching_profile_name = menu.active_profile_name().to_string();
         r.launched_setup_name = menu.setup_slot_label();
         r.session.set_fidelity_mode(menu.fidelity_mode);
@@ -7850,8 +7924,16 @@ impl ViewerApp {
                     let next = table
                         .iter()
                         .copied()
-                        .find(|&s| s > cur + 1e-4)
-                        .unwrap_or(table[0]);
+                        .filter(|&s| s.is_finite() && s > cur + 1e-4)
+                        .min_by(f32::total_cmp)
+                        .unwrap_or_else(|| {
+                            table
+                                .iter()
+                                .copied()
+                                .filter(|s| s.is_finite())
+                                .min_by(f32::total_cmp)
+                                .unwrap_or(1.0)
+                        });
                     rrig.player.speed_scale = next;
                 }
                 self.play_ui_sfx(UiSfxKind::Confirm);
@@ -9455,14 +9537,32 @@ impl ViewerApp {
         self.prev_applied_hud_config = new_menu.hud_config;
         self.menu = new_menu;
 
-        // 6. Close Setup & refresh GPU game-root atlases via `Renderer::reload_scene` (0 pipelines rebuilt!).
+        // 6. Close Setup, refresh `[NGP]` VSync & cubemap quality, and refresh GPU game-root
+        //    atlases via `Renderer::reload_scene` (0 pipelines rebuilt!).
+        let ngp_ini = load_ngp_ini_settings(&resolved);
         self.setup_overlay = None;
         self.reload_gpu_scene(empty_scene_for_root(&resolved));
         if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_high_quality_env_cubemap(ngp_ini.effective_high_quality_env_cubemap());
             renderer.set_setup(None);
             renderer.set_loading(None);
             renderer.set_hud(None);
             renderer.set_menu(Some(self.menu.to_overlay_state()));
+            if let (Some(surface), Some(cfg)) =
+                (self.surface.as_ref(), self.surface_config.as_mut())
+            {
+                let next_pm = if ngp_ini.effective_vsync() {
+                    wgpu::PresentMode::AutoVsync
+                } else {
+                    wgpu::PresentMode::AutoNoVsync
+                };
+                if cfg.present_mode != next_pm {
+                    cfg.present_mode = next_pm;
+                    if self.surface_lifecycle.should_render() {
+                        surface.configure(renderer.device(), cfg);
+                    }
+                }
+            }
         }
 
         // 7. Start frontend audio stream & reset timers/title.
@@ -10647,7 +10747,11 @@ impl ViewerApp {
                 )?;
                 if let Some(r) = rig.as_mut() {
                     r.launching_profile_name = profile_name;
-                    r.sim.ffb_settings = ffb_settings;
+                    r.sim.ffb_settings = effective_ffb_for_car_slot(
+                        ffb_settings,
+                        &cli.game_root,
+                        resolve_car_slot_from_cars_ini(&cli.game_root, &r.car_sgc),
+                    );
                 }
                 Ok(AsyncLoadPayload::Drive {
                     scene: Box::new(scene),
@@ -11097,7 +11201,11 @@ impl ViewerApp {
                     renderer.set_ui_locale(self.menu.build_ui_locale_labels());
                 }
                 if let Some(rig) = self.rig.as_mut() {
-                    rig.sim.ffb_settings = ffb;
+                    rig.sim.ffb_settings = effective_ffb_for_car_slot(
+                        ffb,
+                        &self.cli.game_root,
+                        resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc),
+                    );
                     rig.session.set_fidelity_mode(fidelity_mode);
                     rig.sim.set_fidelity_mode(fidelity_mode);
                     rig.virtual_mirror_enabled = hud_config.show_virtual_mirror;
@@ -11211,7 +11319,11 @@ impl ViewerApp {
                             )?;
                             if let Some(rig) = new_rig.as_mut() {
                                 rig.launching_profile_name = profile_name;
-                                rig.sim.ffb_settings = ffb_settings;
+                                rig.sim.ffb_settings = effective_ffb_for_car_slot(
+                                    ffb_settings,
+                                    &game_root,
+                                    resolve_car_slot_from_cars_ini(&game_root, &rig.car_sgc),
+                                );
                                 if let Some(setup_ov) = setup_override {
                                     match setup_ov {
                                         LaunchSetupOverride::Authored(setup) => {
@@ -11305,7 +11417,11 @@ impl ViewerApp {
                         configure_session_rules_for_menu(&mut rig.session, &self.menu);
                         rig.session.set_fidelity_mode(self.menu.fidelity_mode);
                         rig.sim.set_fidelity_mode(self.menu.fidelity_mode);
-                        rig.sim.ffb_settings = self.menu.ffb_settings;
+                        rig.sim.ffb_settings = effective_ffb_for_car_slot(
+                            self.menu.ffb_settings,
+                            &self.cli.game_root,
+                            resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc),
+                        );
                         if let Some(setup_ov) = setup_override {
                             match setup_ov {
                                 LaunchSetupOverride::Authored(setup) => {
@@ -11643,7 +11759,14 @@ impl ViewerApp {
                                 )?;
                                 if let Some(rig) = new_rig.as_mut() {
                                     rig.launching_profile_name = profile_name;
-                                    rig.sim.ffb_settings = ffb_settings;
+                                    rig.sim.ffb_settings = effective_ffb_for_car_slot(
+                                        ffb_settings,
+                                        &next_cli.game_root,
+                                        resolve_car_slot_from_cars_ini(
+                                            &next_cli.game_root,
+                                            &rig.car_sgc,
+                                        ),
+                                    );
                                     if let Some(setup_ov) = setup_override {
                                         match setup_ov {
                                             LaunchSetupOverride::Authored(setup) => {
@@ -12601,16 +12724,14 @@ impl ViewerApp {
                         if let Some(audio) = rrig.audio.as_mut() {
                             audio.clear_codriver_queue();
                         }
-                    } else if !rrig.mute_replay_pacenotes
-                        && !rrig.player.paused
-                        && rrig.player.speed_scale > 0.0
-                    {
+                    } else if !rrig.player.paused && rrig.player.speed_scale > 0.0 {
                         let triggers = pn.update(
                             proj.distance_m,
                             speed_mps,
                             dt * rrig.player.speed_scale,
                         );
                         if !triggers.is_empty()
+                            && !rrig.mute_replay_pacenotes
                             && !rrig.audio_muted
                             && let Some(audio) = rrig.audio.as_mut()
                         {
@@ -30590,5 +30711,53 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             "D3-R1: replay wheel speeds must use per-corner NGP radii (got {speeds_stag:?})"
         );
         let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn audit_e_slice4_ffb_per_car_and_replay_speed_parity() {
+        // E4-H2: `_Car0..7` overrides apply on top of `[NGP]` global baseline without clobbering
+        // explicit user edits from `controls.ini`.
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_audite_s4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("RichardBurnsRally.ini"),
+            "[NGP]\nForceFeedbackSensitivityTarmac = 0\nForceFeedbackSensitivityGravel = 140\nForceFeedbackSensitivityTarmac_Car3 = 320\nForceFeedbackSensitivityGravel_Car3 = 260\n",
+        )
+        .unwrap();
+
+        let seeded = rbr_physics::FfbSettings {
+            sensitivity_tarmac_pct: 100.0,
+            sensitivity_gravel_pct: 140.0,
+            ..rbr_physics::FfbSettings::default()
+        };
+        let slot3 = super::effective_ffb_for_car_slot(seeded, &tmp, Some(3));
+        assert!((slot3.sensitivity_tarmac_pct - 320.0).abs() < 1e-4);
+        assert!((slot3.sensitivity_gravel_pct - 260.0).abs() < 1e-4);
+
+        // User-overridden `controls.ini` tarmac (90%) stays intact while untouched gravel uses Car3.
+        let user_edited = rbr_physics::FfbSettings {
+            sensitivity_tarmac_pct: 90.0,
+            sensitivity_gravel_pct: 140.0,
+            ..rbr_physics::FfbSettings::default()
+        };
+        let slot3_user = super::effective_ffb_for_car_slot(user_edited, &tmp, Some(3));
+        assert!((slot3_user.sensitivity_tarmac_pct - 90.0).abs() < 1e-4);
+        assert!((slot3_user.sensitivity_gravel_pct - 260.0).abs() < 1e-4);
+
+        // E4-M6: Unsorted `replaySpeeds` (`[2.0, 1.0, 0.5]`) must still step monotonically.
+        let unsorted = [2.0_f32, 1.0, 0.5];
+        assert!((super::step_replay_speed(&unsorted, 2.0, true) - 2.0).abs() < 1e-6);
+        assert!((super::step_replay_speed(&unsorted, 0.5, false) - 0.5).abs() < 1e-6);
+        assert!((super::step_replay_speed(&unsorted, 1.0, true) - 2.0).abs() < 1e-6);
+        assert!((super::step_replay_speed(&unsorted, 1.0, false) - 0.5).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
