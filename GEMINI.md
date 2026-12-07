@@ -1,6 +1,6 @@
 # RSF RBR — Project Rules
 
-Docs: [plan.md](plan.md) · [swarm-workflow.md](swarm-workflow.md) · [workflow.md](workflow.md) · [deferred-to-audit.md](deferred-to-audit.md) · [stage-b-backlog.md](stage-b-backlog.md)
+Docs: [plan.md](plan.md) · [parity-roadmap.md](parity-roadmap.md) · [swarm-workflow.md](swarm-workflow.md) · [workflow.md](workflow.md) · [deferred-to-audit.md](deferred-to-audit.md) · [stage-b-backlog.md](stage-b-backlog.md)
 
 ## Hard Boundaries
 
