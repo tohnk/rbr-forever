@@ -140,7 +140,9 @@ impl Default for IngameDistanceEnvelopes {
             tire: DistanceEnvelope::new(10.0, 40.0, 0.0),
             turbo: DistanceEnvelope::new(10.0, 50.0, 0.0),
             blow_off_valve: DistanceEnvelope::new(10.0, 50.0, 0.0),
-            gravel: DistanceEnvelope::new(3.0, 10.0, 0.0),
+            // Retail `CGravelSnd::Update` (`RBR!0x004d7330` @ `0x004d7529..0x004d753c`) hardcodes
+            // `MinDistance = 1.0 m` (`0x3f800000`) and `MaxDistance = 10.0 m` (`0x41200000`).
+            gravel: DistanceEnvelope::new(1.0, 10.0, 0.0),
             impact_ranged: DistanceEnvelope::new(3.0, 100.0, 0.0),
             impact_hard: DistanceEnvelope::new(3.0, 50.0, 0.0),
             impact_soft_metal: DistanceEnvelope::new(10.0, 30.0, 0.0),
@@ -172,8 +174,10 @@ impl IngameDistanceEnvelopes {
         if let Some(d) = defs.get("BLOWOFFVALVE") {
             out.blow_off_valve = DistanceEnvelope::from_def(d);
         }
+        // Retail `CGravelSnd::Update` (`RBR!0x004d7330` @ `0x004d7529..0x004d753c`) hardcodes
+        // `MinDistance = 1.0 m` & `MaxDistance = 10.0 m`, ignoring `SOUNDDEF::GRAVEL`'s `3.0 m`.
         if let Some(d) = defs.get("GRAVEL") {
-            out.gravel = DistanceEnvelope::from_def(d);
+            out.gravel = DistanceEnvelope::new(1.0, 10.0, d.outside_volume);
         }
         if let Some(d) = defs.get("RANGED") {
             out.impact_ranged = DistanceEnvelope::from_def(d);
@@ -1492,7 +1496,9 @@ impl MixerState {
     }
 
     /// Priority-aware speech enqueue with optional immediate queue + active-speech purge
-    /// (`RBR!0x004b7d22..0x004b7d43` `CRallyIncidentSnd` for `SpectatorChopper`).
+    /// (`RBR!0x004dd4d0` `CDXSpeech::SpInsert`, `RBR!0x004b7d22..0x004b7d43` `CRallyIncidentSnd` for `SpectatorChopper`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004dd4d0
     pub fn try_enqueue_speech_clip_with_purge(
         &mut self,
         clip: Arc<AudioClip>,
@@ -1598,6 +1604,8 @@ impl MixerState {
     }
 
     /// Clears queued and active co-driver clips, retiring them off-thread (zero RT frees).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004dd600
     pub fn clear_codriver_queue(&mut self) {
         while let Some(q) = self.codriver_queue.pop_front() {
             self.retire_clip(q.clip);
@@ -2826,4 +2834,31 @@ fn sanitize_params(mut p: AudioVehicleParams) -> AudioVehicleParams {
         p.wheel_pans[wi] = sanitize_f32(p.wheel_pans[wi], def_pan).clamp(-1.0, 1.0);
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage1b1_l2b_gravel_ping_uses_retail_1m_10m_envelope() {
+        // Retail `RBR!0x004d7529..0x004d753c` (`CGravelSnd::Update`) hardcodes `MaxDistance = 10.0`
+        // and `MinDistance = 1.0`, overriding `[SOUNDDEF::GRAVEL]`'s `MinDistance = 3.0`.
+        let def_env = IngameDistanceEnvelopes::default();
+        let gain_1m = def_env.gravel.eval(1.0, false);
+        let gain_2m = def_env.gravel.eval(2.0, false);
+        assert!(
+            (gain_1m - 1.0).abs() < 1e-6 && gain_2m < 0.7,
+            "L2b: gravel ping must attenuate at 2.0 m (MinDistance=1.0 m), got 1m={gain_1m:.4}, 2m={gain_2m:.4}"
+        );
+        let ini_str = "[SOUNDDEF::GRAVEL]\nVolume=1.0\nMinDistance=3.0\nMaxDistance=10.0\nOutsideVolume=0.0\n";
+        let doc = rbr_formats::ini::IniDoc::parse_str(ini_str);
+        let defs = IngameSoundDefs::from_ini(&doc);
+        let from_ini = IngameDistanceEnvelopes::from_ini(&defs);
+        let ini_2m = from_ini.gravel.eval(2.0, false);
+        assert!(
+            ini_2m < 0.7,
+            "L2b: gravel ping must ignore SOUNDDEF::GRAVEL MinDistance=3.0 per 0x004d7535, got 2m={ini_2m:.4}"
+        );
+    }
 }

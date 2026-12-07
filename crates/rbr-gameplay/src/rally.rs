@@ -189,11 +189,11 @@ pub struct ServiceRepairItem {
     pub repair_time_s: f32,
     pub selected: bool,
     /// Descendant `(physics_id, name)` entries inside this node's `repair.ini` subtree covered when
-    /// ordered (`RBR!0x005b0a50`, `D3-10` — preserves child `physics_id` for typo-resilient repair).
+    /// ordered (`RBR!0x005b0b50`, `D3-10` — preserves child `physics_id` for typo-resilient repair).
     pub covered_descendants: Vec<(i32, String)>,
 }
 
-/// Active timed Service Park session between rally legs (`RBR!0x005b0dc0`, `NGP!0x100f3f44`, `0x0058d790`).
+/// Active timed Service Park session between rally legs (`RBR!0x005b0dc0`, `NGP!0x100f3f44`, `0x005cf330`).
 #[derive(Debug, Clone)]
 pub struct ServiceParkSession {
     pub rally_name: String,
@@ -253,7 +253,7 @@ impl ServiceParkSession {
         let mut tree_has_tyres = false;
         let mut tree_has_brakes = false;
         if let Some(t) = tree {
-            // Walk hierarchical `repair.ini` tree pre-order (`RBR!0x005b0a50` + `0x005b0dc0` +
+            // Walk hierarchical `repair.ini` tree pre-order (`RBR!0x005b0b50` + `0x005b0dc0` +
             // `0x004f22b0` + `NGP!0x10062fa0`):
             // - Resolve per-corner tyre (`106/126/146/166`) and brake-pad (`109/129/149/169`) wear
             //   using real `repair.ini` durations (`75 s` NGP wheel/tyre, `480 s` brake pad).
@@ -1325,8 +1325,8 @@ impl RallyCampaign {
     }
 
     /// Native campaign inter-leg AI car servicing after a Service Park stage: clears/reduces carried
-    /// 8-part AI damage using each team's mechanic crew count & engineering skill (note: retail
-    /// `RBR!0x005c9f80` is post-stage AI morale/mood update, not Service Park repair).
+    /// 8-part AI damage using each team's mechanic crew count & engineering skill (native campaign
+    /// maintenance heuristic; retail post-stage AI morale update is separate).
     fn apply_ai_service_park(&mut self, service_minutes: u32) {
         let base_capacity = if service_minutes >= SERVICE_OVERNIGHT_MINUTES {
             8.0f32

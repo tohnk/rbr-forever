@@ -306,6 +306,10 @@ impl ReplayPlayer {
         Some(pose)
     }
 
+    /// Samples the interpolated replay pose at playback timestamp `t_s` (`RBR!0x00493650` /
+    /// `0x004939f0` / `0x00492460` shortest-arc SLERP).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00493650, rbr_sse_non4gb:0x004939f0, rbr_sse_non4gb:0x00492460
     #[must_use]
     pub fn sample_at(&self, t_s: f32) -> Option<ReplayPose> {
         let frame = self.recording.sample_at(t_s)?;

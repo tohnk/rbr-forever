@@ -424,6 +424,8 @@ impl TelemetryRecorder {
     /// - Never performs disk I/O; stops appending cleanly if [`MAX_RECORDED_TELEMETRY_SAMPLES`] is
     ///   reached.
     /// - Returns `true` when a sample was appended.
+    ///
+    /// Provenance: ngp_dll:0x100b6bb0, ngp_dll:0x100bfb00
     pub fn sample_live(
         &mut self,
         session: &StageSession,
@@ -556,8 +558,10 @@ impl TelemetryRecorder {
                 brake_wear_raw,
                 deflection: san(w.strut_travel_raw_m),
                 deflection_vel: defl_vel,
-                inner_bump_deflection_vel: defl_vel.min(0.0),
-                outer_bump_deflection_vel: defl_vel.max(0.0),
+                // Retail `ngp_dll:0x100bfb00` (`0x100c0406`/`0x100c043e`) reads `[wheel+0xee8/+0xeec]`
+                // verbatim without splitting `defl_vel` by sign (`0.0` when unset).
+                inner_bump_deflection_vel: 0.0,
+                outer_bump_deflection_vel: 0.0,
                 temperature_k: san(w.tyre_surface_temp_k),
                 pressure_pa: san(w.tyre_pressure_pa),
                 segment_temps_k: std::array::from_fn(|s| san(w.tyre_sector_temps_k[s])),
@@ -2526,6 +2530,35 @@ mod tests {
             "H2: MoTeC .ld pitch must be radians (~0.25), got {pitch_ld}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage1b1_l3_inner_outer_bump_deflection_vel_not_synthesized() {
+        // Retail `ngp_dll:0x100bfb00` (`0x100c0406`/`0x100c043e`) never synthesizes
+        // `inner/outerBumpDeflectionVelocity` via `defl_vel.min(0)/max(0)`.
+        let dir = unique_test_dir("stage1b1_l3");
+        let sess = test_session_running();
+        let mut rec = TelemetryRecorder::new(
+            true,
+            false,
+            50,
+            dir.clone(),
+            TelemetryRunMetadata::default(),
+        );
+        let mut v = sample_vehicle(0.0);
+        v.wheels[0].compression_vel = -2.5; // defl_vel = +2.5
+        v.wheels[1].compression_vel = 1.8; // defl_vel = -1.8
+        assert!(rec.sample_live(&sess, &v, &CarInputs::default(), 0.02));
+        let sample = rec.samples.last().expect("recorded sample");
+        assert_eq!(
+            sample.wheels[0].outer_bump_deflection_vel, 0.0,
+            "L3: outer_bump_deflection_vel must not be synthesized from defl_vel.max(0)"
+        );
+        assert_eq!(
+            sample.wheels[1].inner_bump_deflection_vel, 0.0,
+            "L3: inner_bump_deflection_vel must not be synthesized from defl_vel.min(0)"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

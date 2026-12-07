@@ -64,7 +64,7 @@ pub const RESCUE_HELICOPTER_RETIRE_DELAY_S: f32 = 24.0;
 /// shared by manual Call-for-Help (`RBR!0x004e91f0`) and non-retirement spectator recovery
 /// (`RBR!0x004e8fa0` -> `0x004e8df0`).
 ///
-/// Provenance: rbr_sse_4gb:0x00576710, rbr_sse_4gb:0x004e8df0, rbr_sse_4gb:0x004e8fa0
+/// Provenance: rbr_sse_non4gb:0x00576710, rbr_sse_non4gb:0x004e8df0, rbr_sse_non4gb:0x004e8fa0
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OutsideAssistanceRule {
     /// Non-season damage indices `0` (Off) or `1` (Safe) -> `+10 s`.
@@ -1231,7 +1231,7 @@ impl StageSession {
     /// - outside-assistance cooldown timer `>= 8.5 s` (`0x00746890`, preventing pending penalty overwrite)
     /// - 3D vehicle linear speed `<= 1.5 m/s` (`0x0072dcdc`)
     ///
-    /// Provenance: rbr_sse_4gb:0x0056a620, rbr_sse_4gb:0x00573920, rbr_sse_4gb:0x004e7730
+    /// Provenance: rbr_sse_non4gb:0x0056a620, rbr_sse_non4gb:0x00573920, rbr_sse_non4gb:0x004e7730
     pub fn can_call_for_help(&self, linear_vel_phys: Vec3) -> Result<(), CallForHelpRejectReason> {
         if !matches!(self.phase, StagePhase::Running) {
             return Err(CallForHelpRejectReason::NotRunning);
@@ -1257,7 +1257,7 @@ impl StageSession {
     /// (`self.prev_vel_phys`), applying all retail `RBR!0x0056a620` / `0x00573920` / `0x004e7730`
     /// gates and the `RBR!0x00576710` outside-assistance penalty (`10`/`20`/`35 s`).
     ///
-    /// Provenance: rbr_sse_4gb:0x0056a620, rbr_sse_4gb:0x004e7730, rbr_sse_4gb:0x00576710
+    /// Provenance: rbr_sse_non4gb:0x0056a620, rbr_sse_non4gb:0x004e7730, rbr_sse_non4gb:0x00576710
     pub fn trigger_call_for_help(&mut self) -> Option<(Vec3, Vec3, StageEvent)> {
         self.trigger_call_for_help_at_velocity(self.prev_vel_phys)
     }
@@ -1265,7 +1265,7 @@ impl StageSession {
     /// Same as [`Self::trigger_call_for_help`], checking the supplied live 3D linear velocity
     /// `linear_vel_phys` against all retail Call-for-Help gates before any state mutation.
     ///
-    /// Provenance: rbr_sse_4gb:0x0056a620, rbr_sse_4gb:0x00573920, rbr_sse_4gb:0x004e7730, rbr_sse_4gb:0x00576710
+    /// Provenance: rbr_sse_non4gb:0x0056a620, rbr_sse_non4gb:0x00573920, rbr_sse_non4gb:0x004e7730, rbr_sse_non4gb:0x00576710
     pub fn trigger_call_for_help_at_velocity(
         &mut self,
         linear_vel_phys: Vec3,
@@ -1320,7 +1320,7 @@ impl StageSession {
     ///   `0`, summoning the rescue helicopter (`24.0 s` countdown -> `StageRetireReason::SpectatorIncident`)
     ///   instead of resetting the car onto the road.
     ///
-    /// Provenance: rbr_sse_4gb:0x004e8fa0, rbr_sse_4gb:0x005665f0, rbr_sse_4gb:0x00579e29, rbr_sse_4gb:0x0049c170
+    /// Provenance: rbr_sse_non4gb:0x004e8fa0, rbr_sse_non4gb:0x005665f0, rbr_sse_non4gb:0x00579e29, rbr_sse_non4gb:0x0049c170
     pub fn handle_spectator_incident(&mut self) -> Option<SpectatorIncidentOutcome> {
         if !matches!(self.phase, StagePhase::Running) {
             return None;
@@ -1350,7 +1350,7 @@ impl StageSession {
     /// gate `RBR!0x005665f0` shuts: this arms the `24.0 s` rescue-helicopter retirement countdown
     /// and returns `None` instead of resetting to the road.
     ///
-    /// Provenance: rbr_sse_4gb:0x004e8fa0, rbr_sse_4gb:0x004e8df0, rbr_sse_4gb:0x005665f0, rbr_sse_4gb:0x00576710
+    /// Provenance: rbr_sse_non4gb:0x004e8fa0, rbr_sse_non4gb:0x004e8df0, rbr_sse_non4gb:0x005665f0, rbr_sse_non4gb:0x00576710
     pub fn trigger_spectator_recovery(&mut self) -> Option<(Vec3, Vec3, StageEvent)> {
         if !matches!(self.phase, StagePhase::Running) {
             return None;
@@ -1966,11 +1966,19 @@ impl StageSession {
                         (vehicle.orientation_phys * Vec3::NEG_Y).normalize_or(Vec3::NEG_Y);
                     let car_rear_phys = -car_fwd_phys;
                     let speed_mps = vehicle.linear_vel_phys.length();
-                    let is_wrong_way = speed_mps > 3.0
-                        && vehicle.linear_vel_phys.dot(self.projection.forward_tangent) < 0.0
-                        && car_rear_phys.dot(self.projection.forward_tangent) > 0.0;
-                    self.wrong_way_active = is_wrong_way;
-                    if is_wrong_way {
+                    // Retail `RBR!0x005796d8..0x00579775`: clear `CHUD+0x150 = 0` when moving
+                    // forward or facing forward; when both wrong-way dot tests hold, `speed > 3.0`
+                    // latches `1` while `speed <= 3.0` (`jbe 0x579775`) preserves the latched bit.
+                    let vel_wrong_way =
+                        vehicle.linear_vel_phys.dot(self.projection.forward_tangent) < 0.0;
+                    let rear_along_road =
+                        car_rear_phys.dot(self.projection.forward_tangent) > 0.0;
+                    if !vel_wrong_way || !rear_along_road {
+                        self.wrong_way_active = false;
+                    } else if speed_mps > 3.0 {
+                        self.wrong_way_active = true;
+                    }
+                    if self.wrong_way_active {
                         self.wrong_way_timer_s += dt;
                         if self.wrong_way_timer_s >= 2.0 && self.wrong_way_cooldown_s <= 0.0 {
                             self.wrong_way_timer_s = 0.0;
@@ -3287,6 +3295,66 @@ mod tests {
             sess.outside_assistance_flip_mode,
             Some(2),
             "M9: StageSession CFH with nose pointing toward road must select flip_mode 2"
+        );
+    }
+
+    #[test]
+    fn stage1b1_l6_wrong_way_active_preserves_retail_latch_below_3mps() {
+        // Retail `RBR!0x005796d8..0x00579775`: once `CHUD+0x150` latches `true` (`speed > 3.0`
+        // while facing and moving wrong-way), slowing to `<= 3.0 m/s` (`jbe 0x579775`) while
+        // STILL moving and facing backwards MUST keep `wrong_way_active == true`.
+        let samples: Vec<DrivelineSample> = (0..40)
+            .map(|i| DrivelineSample {
+                distance_m: i as f32 * 10.0,
+                position: Vec3::new(0.0, -(i as f32 * 10.0), 0.0),
+                tangent: Vec3::new(0.0, -1.0, 0.0),
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 10.0,
+            split1_m: None,
+            split2_m: None,
+            finish_m: 380.0,
+            stop_control_m: None,
+        };
+        let cat = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
+        let sched = PaceNoteScheduler::new(Vec::new(), cat);
+        let mut sess = StageSession::from_parts(
+            "wrong_way_latch".to_string(),
+            10,
+            dl,
+            markers,
+            sched,
+            Vec3::new(0.0, -50.0, 0.0),
+            true,
+        );
+        sess.phase = StagePhase::Running;
+        let facing_backwards = glam::Quat::from_rotation_z(std::f32::consts::PI);
+        let mut v = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -50.0, 0.0),
+            orientation_phys: facing_backwards,
+            linear_vel_phys: Vec3::new(0.0, 5.0, 0.0), // opposite driveline (-Y) at 5 m/s
+            ..VehicleState::default()
+        };
+        sess.update(&v, &CarInputs::default(), 0.05);
+        sess.update(&v, &CarInputs::default(), 0.05);
+        assert!(sess.wrong_way_active, "must latch true at 5.0 m/s backwards");
+
+        // Decelerate to 2.0 m/s still facing & moving backwards -> must stay latched true!
+        v.linear_vel_phys = Vec3::new(0.0, 2.0, 0.0);
+        sess.update(&v, &CarInputs::default(), 0.05);
+        assert!(
+            sess.wrong_way_active,
+            "L6: RBR!0x0057975d must preserve latched wrong_way_active at 2.0 m/s (<= 3.0 m/s)"
+        );
+
+        // Now move forward (dot(vel, fwd) >= 0) -> must clear immediately!
+        v.linear_vel_phys = Vec3::new(0.0, -1.0, 0.0);
+        sess.update(&v, &CarInputs::default(), 0.05);
+        assert!(
+            !sess.wrong_way_active,
+            "L6: moving along driveline must clear latched wrong_way_active"
         );
     }
 }

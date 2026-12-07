@@ -2190,7 +2190,7 @@ pub struct ProceduralRainSynth {
     pink_b2: f32,
     exterior_hp: f32,
     exterior_prev: f32,
-    cabin_lp: Biquad,
+    cabin_lp: RetailInteriorLp,
     cabin_sr: f32,
     drop_env: f32,
     drop_freq: f32,
@@ -2208,7 +2208,7 @@ impl Default for ProceduralRainSynth {
             pink_b2: 0.0,
             exterior_hp: 0.0,
             exterior_prev: 0.0,
-            cabin_lp: Biquad::lowpass(48_000.0, 300.0, 0.707),
+            cabin_lp: RetailInteriorLp::new(48_000.0, 300.0),
             cabin_sr: 48_000.0,
             drop_env: 0.0,
             drop_freq: 1400.0,
@@ -2235,11 +2235,11 @@ impl ProceduralRainSynth {
         (self.next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0
     }
 
-    /// Pre-prepares the 300 Hz cabin low-pass filter for `sample_rate` off the RT thread.
+    /// Pre-prepares the 300 Hz 1st-order rain low-pass filter (`RBR!0x004dde60`) off the RT thread.
     pub fn prepare(&mut self, sample_rate: f32) {
         let sr = normalize_sample_rate(sample_rate);
         if (self.cabin_sr - sr).abs() > 0.5 {
-            self.cabin_lp = Biquad::lowpass(sr, 300.0, 0.707);
+            self.cabin_lp.prepare(sr, 300.0);
             self.cabin_sr = sr;
         }
     }
@@ -2271,7 +2271,7 @@ impl ProceduralRainSynth {
     pub fn next_sample(&mut self, rain_intensity: f32, interior_view: bool, sample_rate: f32) -> f32 {
         let sr = normalize_sample_rate(sample_rate);
         if (self.cabin_sr - sr).abs() > 0.5 {
-            self.cabin_lp = Biquad::lowpass(sr, 300.0, 0.707);
+            self.cabin_lp.prepare(sr, 300.0);
             self.cabin_sr = sr;
         }
         let target = sanitize_f32(rain_intensity, 0.0).clamp(0.0, 1.0);
@@ -2335,13 +2335,14 @@ impl ProceduralRainSynth {
         let drop = self.drop_phase.sin() * self.drop_env;
 
         let raw = self.exterior_hp * 0.45 + drop * 0.55;
-        // 3. Authentic `RBR!0x004d1a34..0x004d1ab7` (`E30Rain::Vf08`, `RA-13`):
-        //    gain `1.0` with 300 Hz LP inside vs gain `2.0` unfiltered outside.
+        // 3. Authentic `RBR!0x004d1a34..0x004d1b45` (`E30Rain::Vf08`, `0x004dde60`/`0x004ddeb0`):
+        //    retail runs the 1st-order `300 Hz` bilinear lowpass on BOTH interior (`gain = 1.0`,
+        //    all 3 channels) and exterior (`gain = 2.0`, L/R `300 Hz` LP, ch2 `0 Hz` muted).
         let filtered = self.cabin_lp.process(raw);
         let out = if interior_view {
             filtered * self.smooth_gain * 0.36
         } else {
-            raw * self.smooth_gain * 0.72
+            filtered * self.smooth_gain * 0.72
         };
         if out.is_finite() { out } else { 0.0 }
     }
@@ -2707,6 +2708,37 @@ mod tests {
         assert!(
             (ratio - 0.703).abs() < 0.03,
             "M4: 1kHz band cut (-1.0) must match retail 0.25 dry + neighbor skirts (~0.703), got {ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn stage1b1_l1_rain_exterior_applies_retail_300hz_1st_order_lp() {
+        // Retail `RBR!0x004d1a34..0x004d1b45` (`E30Rain::Vf08`): both interior (`gain=1.0`) and
+        // exterior (`gain=2.0`) run the 1st-order `300 Hz` `RetailInteriorLp` (`0x004dde60`),
+        // so exterior rain must NOT pass unfiltered broadband noise (>2 kHz ZCR).
+        let mut rain_ext = ProceduralRainSynth::default();
+        let mut rain_int = ProceduralRainSynth::default();
+        let sr = 48_000.0f32;
+        let ext: Vec<f32> = (0..24_000).map(|_| rain_ext.next_sample(0.9, false, sr)).collect();
+        let int: Vec<f32> = (0..24_000).map(|_| rain_int.next_sample(0.9, true, sr)).collect();
+        let zcr_hz = |buf: &[f32]| -> f32 {
+            let crossings = buf.windows(2).filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0)).count();
+            crossings as f32 * sr / (2.0 * buf.len().max(1) as f32)
+        };
+        let rms = |buf: &[f32]| -> f32 {
+            (buf.iter().map(|&x| f64::from(x * x)).sum::<f64>() / buf.len().max(1) as f64).sqrt()
+                as f32
+        };
+        let ext_zcr = zcr_hz(&ext[4800..]);
+        let ext_rms = rms(&ext[4800..]);
+        let int_rms = rms(&int[4800..]);
+        assert!(
+            ext_zcr < 1200.0,
+            "L1: exterior rain must pass through retail 300 Hz 1st-order LP (expected ZCR < 1200 Hz, got {ext_zcr:.1} Hz)"
+        );
+        assert!(
+            ext_rms > int_rms * 1.5 && int_rms > 0.003,
+            "L1: exterior rain gain (2.0) must remain ~2x louder than interior (1.0): ext={ext_rms:.5} int={int_rms:.5}"
         );
     }
 }

@@ -1405,6 +1405,8 @@ impl AudioEngine {
 
     /// Reloads localized `Audio/Speech/Broken/<Loc>/*.ogg` and `Audio/RallyIncident/<Loc>/snd_chopper.wav`
     /// off the RT thread when the user switches co-driver voice pack (`RBR!0x004b8030`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004b8030
     pub fn set_speech_locale_for_voice_pack(&mut self, game_root: &Path, voice_pack: Option<&str>) {
         let loc = locale_dir_for_voice_pack(voice_pack);
         if loc == self.speech_locale {
@@ -1501,15 +1503,24 @@ impl AudioEngine {
     }
 
     /// Exact retail `RBR!0x004b2ed0..0x004b2ff6` `[IMPACT::RANGED]` index selector:
-    /// returns `None` below `power < 200.0` (`0x730890`), otherwise
-    /// `floor((power - 200.0) * 0.005) + (jitter % 3)` clamped to `0..len`.
+    /// returns `None` below `power < 200.0` (`0x730890`), otherwise computes
+    /// `idx = floor((power - 200.0) * 0.005) + (jitter % 3)`; if `idx >= len`, retail
+    /// `0x004b2f2a..0x004b2f40` top-caps to `len - 1 - (jitter % 3)` (spanning the last 3 clips).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004b2ed0
     #[must_use]
     pub fn ranged_impact_index(power: f32, jitter: usize, len: usize) -> Option<usize> {
         if len == 0 || !power.is_finite() || power < 200.0 {
             return None;
         }
         let base = ((power - 200.0) * 0.005).max(0.0).floor() as usize;
-        Some((base + (jitter % 3)).min(len - 1))
+        let j = jitter % 3;
+        let idx = base + j;
+        if idx < len {
+            Some(idx)
+        } else {
+            Some(len.saturating_sub(1 + j))
+        }
     }
 
     /// Triggers the retail trackside spectator airhorn/siren (`Audio/Ambient/siren.wav`,
@@ -1661,7 +1672,9 @@ impl AudioEngine {
     }
 
     /// Triggers a retail suspension bottom-out/jounce thump (`Effects.ini` `[CAR::SUSPENSION]`,
-    /// `RBR!0x004d785f`), scaled by `audio.ini[AMP::SOUNDS].Suspension` with interior LP gating.
+    /// `RBR!0x004d77c0` / `0x004d785f`), scaled by `audio.ini[AMP::SOUNDS].Suspension` with interior LP gating.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004d77c0
     pub fn trigger_suspension_hit(&mut self, intensity: f32) {
         if self.muted || self.sfx.suspension_hits.is_empty() {
             return;
@@ -1709,7 +1722,8 @@ impl AudioEngine {
             if let Some(idx) = Self::ranged_impact_index(power, jitter, self.sfx.impacts_ranged.len())
             {
                 let clip = Arc::clone(&self.sfx.impacts_ranged[idx]);
-                let pitch = 0.94 + (jitter as f32) * 0.04;
+                // Retail `RBR!0x004b2fe3`: `SetPitch(1.0f)` (`0x3f800000`), no pitch jitter.
+                let pitch = 1.0;
                 self.play_exterior_one_shot_panned_bus(
                     clip,
                     gain,
@@ -1936,7 +1950,9 @@ impl AudioEngine {
     }
 
     /// Full-fidelity spatial vehicle telemetry update carrying explicit listener-relative per-wheel
-    /// stereo pans (`[FL, FR, RL, RR]` from `compute_wheel_pans`, matching `0x1400094b0`).
+    /// stereo pans (`[FL, FR, RL, RR]` from `compute_wheel_pans`, matching `0x1400094b0` & `NGP!0x100b4290`).
+    ///
+    /// Provenance: ngp_dll:0x100b4290, ngpfmod_daemon_x64:0x1400094b0
     #[allow(clippy::too_many_arguments)]
     pub fn update_vehicle_spatial(
         &mut self,
@@ -2291,6 +2307,8 @@ impl AudioEngine {
 
     /// Dispatches discrete stage gameplay & mechanical events into authored FMOD discrete graphs,
     /// legacy one-shot SFX fallbacks (only when the bank event is missing), and co-driver voice clips.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00577550
     pub fn handle_stage_events(&mut self, events: &[StageEvent]) {
         if self.muted {
             return;
@@ -4460,5 +4478,43 @@ mod tests {
             1,
             "M5: exterior view must allow spectator siren one-shot"
         );
+    }
+
+    #[test]
+    fn stage1b1_l2a_ranged_impact_topcap_and_unity_pitch() {
+        // Retail `RBR!0x004b2ed0..0x004b2ff6`: overflow index top-caps to `len - 1 - (jitter % 3)`
+        // (varying across clips 17..=19 instead of pinning at 19), and `0x004b2fe3` sets pitch `1.0f`.
+        assert_eq!(AudioEngine::ranged_impact_index(9999.0, 0, 20), Some(19));
+        assert_eq!(
+            AudioEngine::ranged_impact_index(9999.0, 1, 20),
+            Some(18),
+            "L2a: overflow with jitter=1 must select len - 1 - 1 = 18"
+        );
+        assert_eq!(
+            AudioEngine::ranged_impact_index(9999.0, 2, 20),
+            Some(17),
+            "L2a: overflow with jitter=2 must select len - 1 - 2 = 17"
+        );
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("audio.dat").is_file() {
+            let mut ae = AudioEngine::new(&root, "XSARA", true);
+            ae.last_interior_view = false;
+            for _ in 0..3 {
+                ae.trigger_impact(0.95, ImpactAudioKind::HardWall, 0.0);
+            }
+            for (_seq, cmd) in ae.mailbox.inner.lock().unwrap().queue.drain(..) {
+                if let AudioCommand::PlayOneShot {
+                    pitch,
+                    distance_bus: DistanceBus::ImpactRanged,
+                    ..
+                } = cmd
+                {
+                    assert!(
+                        (pitch - 1.0).abs() < 1e-6,
+                        "L2a: RBR!0x004b2fe3 plays [IMPACT::RANGED] at fixed pitch 1.0, got {pitch}"
+                    );
+                }
+            }
+        }
     }
 }

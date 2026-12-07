@@ -477,9 +477,17 @@ fn p3p3_spatial_sfx_rain_wipers_wheel_event_and_befx_dsp() {
     assert!(rms(&int_samples) > 0.003, "interior rain too quiet: {}", rms(&int_samples));
     let ext_zcr = zero_crossing_rate_hz(&ext_samples, 48_000.0);
     let int_zcr = zero_crossing_rate_hz(&int_samples, 48_000.0);
+    // Retail `RBR!0x004d1a34..0x004d1b45` (`E30Rain::Vf08`): BOTH interior (`gain = 1.0`) and
+    // exterior (`gain = 2.0`) run the 1st-order `300 Hz` LP (`0x004dde60`), keeping ZCR low.
     assert!(
-        int_zcr < ext_zcr * 0.65,
-        "interior 300 Hz cabin filter should lower rain ZCR: ext={ext_zcr:.1}Hz int={int_zcr:.1}Hz"
+        int_zcr < 1200.0 && ext_zcr < 1200.0,
+        "both interior and exterior rain run retail 300 Hz 1st-order LP: ext={ext_zcr:.1}Hz int={int_zcr:.1}Hz"
+    );
+    assert!(
+        rms(&ext_samples) > rms(&int_samples) * 1.5,
+        "exterior rain gain (2.0) must exceed interior gain (1.0): ext={:.5} int={:.5}",
+        rms(&ext_samples),
+        rms(&int_samples)
     );
 
     // 3. Real RSF FMOD bank `event:/wheel` + `LIST[BEFX]` DSP chain + `audio.dat` spatial SFX.

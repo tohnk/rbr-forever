@@ -3566,7 +3566,7 @@ fn r3_closes_all_six_signoff_r2_findings() {
             engine_running: false,
             wind_ambient: 0.0,
             gravel_debris_rate: 1.0,
-            camera_distance_m: 2.0, // within `[SOUNDDEF::GRAVEL]` MinDistance = 3.0 m
+            camera_distance_m: 1.0, // within retail `CGravelSnd::Update` (`0x004d7535`) MinDistance = 1.0 m
             master_volume: 1.0,
             ..AudioVehicleParams::default()
         });
@@ -8938,7 +8938,10 @@ fn heldout_rerbr_wave3_audio_parity() {
     assert_eq!(AudioEngine::ranged_impact_index(200.0, 0, 20), Some(0));
     assert_eq!(AudioEngine::ranged_impact_index(200.0, 2, 20), Some(2));
     assert_eq!(AudioEngine::ranged_impact_index(2200.0, 0, 20), Some(10));
-    assert_eq!(AudioEngine::ranged_impact_index(9999.0, 2, 20), Some(19));
+    // Retail `RBR!0x004b2f2a..0x004b2f40`: overflow top-caps to `len - 1 - (jitter % 3)` (`19/18/17`).
+    assert_eq!(AudioEngine::ranged_impact_index(9999.0, 0, 20), Some(19));
+    assert_eq!(AudioEngine::ranged_impact_index(9999.0, 1, 20), Some(18));
+    assert_eq!(AudioEngine::ranged_impact_index(9999.0, 2, 20), Some(17));
 
     if root.join("audio.dat").is_file() {
         let mut ae = AudioEngine::new(&root, "XSARA", true);
