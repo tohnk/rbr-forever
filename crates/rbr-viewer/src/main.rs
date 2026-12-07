@@ -12902,8 +12902,13 @@ impl ViewerApp {
                     } else {
                         rrig.smooth_cam_eye = tv.eye_render;
                         rrig.smooth_cam_target = tv.target_render;
-                        self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
-                            .with_near_plane(tv.near_clip);
+                        self.camera = Camera::look_at_with_up(
+                            tv.eye_render,
+                            tv.target_render,
+                            tv.up_render,
+                            tv.fov_deg,
+                        )
+                        .with_near_plane(tv.near_clip);
                     }
                 } else {
                     rrig.last_tv_frame = None;
@@ -14059,8 +14064,13 @@ impl ViewerApp {
                 } else {
                     rig.smooth_cam_eye = tv.eye_render;
                     rig.smooth_cam_target = tv.target_render;
-                    self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
-                        .with_near_plane(tv.near_clip);
+                    self.camera = Camera::look_at_with_up(
+                        tv.eye_render,
+                        tv.target_render,
+                        tv.up_render,
+                        tv.fov_deg,
+                    )
+                    .with_near_plane(tv.near_clip);
                 }
             } else if rig.cam_mode != DriveCameraMode::FreeFly {
                 let aspect = self.width as f32 / self.height.max(1) as f32;

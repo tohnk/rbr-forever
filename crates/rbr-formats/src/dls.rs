@@ -223,6 +223,14 @@ pub struct DlsCameraDescriptor {
 }
 
 impl DlsCameraDescriptor {
+    /// True when this TV camera descriptor carries retail's knockable cameraman bit (`flags & 0x1`,
+    /// preserved in RAM `cam+0x10 & 0x1` at `RBR!0x0047a138` and tested by `RBR!0x00486970`).
+    #[inline]
+    #[must_use]
+    pub const fn is_knockable_cam(&self) -> bool {
+        (self.flags & 0x1) != 0
+    }
+
     /// True when this TV camera descriptor carries retail's helicopter camera bit (`flags & 0x2`,
     /// mapped to `0x4` at `RBR!0x0047a13b..0x0047a14e` and consumed by `CSoundEffects::UpdateHeli`
     /// `RBR!0x004d5800`).
@@ -367,6 +375,8 @@ pub struct DlsTvCameraZone {
     pub pos_phys: [f32; 3],
     pub euler_rad: [f32; 3],
     pub fov_deg: f32,
+    /// Handheld camera shake intensity `[0.0, 1.0]` (`desc.param3` at `[cam+0x0c]`, consumed by
+    /// `RBR!0x0048a096` -> `0x0049f6e0` / `0x0049fbc0`).
     pub zoom_or_lead: f32,
     /// Near clip plane (`desc.param5`, loaded into `cam+0x290` at `RBR!0x0048a149`).
     pub near_clip: f32,
@@ -377,6 +387,9 @@ pub struct DlsTvCameraZone {
     /// True when the authored `.dls` Section-3 descriptor sets helicopter flag `flags & 0x2`
     /// (`RBR!0x0047a13b` -> `CSoundEffects::UpdateHeli` `0x004d5800`).
     pub is_helicopter: bool,
+    /// True when the authored `.dls` Section-3 descriptor sets knockable trackside cameraman bit
+    /// `flags & 0x1` (`RBR!0x0047a138` -> `0x00486970` / `0x00475150` / `0x00474f20`).
+    pub is_knockable: bool,
     /// Resolved authored target node position in RBR Physics RH Z-up space when `mode == TracksideLookAtNode`.
     pub target_pos_phys: Option<[f32; 3]>,
     /// Optional crane/dolly spline waypoints in RBR Physics RH Z-up space.
@@ -1986,6 +1999,7 @@ impl DlsFile {
                 mode,
                 track_player_car,
                 is_helicopter,
+                is_knockable: desc.is_knockable_cam(),
                 target_pos_phys,
                 path_points_phys,
             });

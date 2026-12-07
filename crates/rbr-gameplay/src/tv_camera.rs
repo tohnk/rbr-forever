@@ -1,5 +1,5 @@
 //! Trackside broadcast TV camera controller driven by `.dls` authored camera zones
-//! (`RBR!0x00479020`, `0x00475d40`) with automatic driveline fallback for BTB/RX stages.
+//! (`RBR!0x00479020`, `0x00475d40`, `0x00489f70`) with automatic driveline fallback for BTB/RX stages.
 
 use glam::Vec3;
 use rbr_formats::dls::{DlsFile, DlsTvCameraMode, DlsTvCameraZone};
@@ -12,6 +12,9 @@ use crate::driveline::DrivelineTrack;
 pub struct TvCameraFrame {
     pub eye_render: Vec3,
     pub target_render: Vec3,
+    /// Camera reference `up` vector in `rbr-render` LH Y-up world space (carries retail handheld
+    /// shake roll perturbation from `RBR!0x0049fbc0`).
+    pub up_render: Vec3,
     /// Authored camera eye position in RBR Physics RH Z-up world space (for `.dls` Sec6 siren checks).
     pub eye_phys: Vec3,
     pub fov_deg: f32,
@@ -29,6 +32,9 @@ pub struct TvCameraFrame {
     pub is_helicopter: bool,
     /// True when the active camera tracks the player car from trackside/helicopter (`target_id == -1`).
     pub track_player_car: bool,
+    /// True when a knockable trackside cameraman (`flags & 0x1`) has been knocked down by a close
+    /// high-speed car pass (`RBR!0x00486970` -> `0x00475150` / `0x00474f20`).
+    pub knocked_down: bool,
 }
 
 impl TvCameraFrame {
@@ -44,14 +50,110 @@ impl TvCameraFrame {
     }
 }
 
+/// Retail 3-band Catmull-Rom random handheld camera shake oscillator
+/// (`RBR!0x0049faf0` ctor, `0x0049f6e0` update, `0x0049f870` Catmull-Rom eval,
+/// `0x0049fbc0` handheld shake, `0x0049fad0` knockback tumble band).
+///
+/// Provenance: rbr_sse_non4gb:0x0049f6e0, rbr_sse_non4gb:0x0049fbc0, rbr_sse_non4gb:0x0049fad0
+#[derive(Debug, Clone)]
+struct HandheldShakeOscillator {
+    rng_state: u32,
+    pool: [Vec3; 7],
+    band_idx: [[usize; 4]; 3],
+    phase: [f32; 3],
+    var_hz: f32,
+}
+
+impl HandheldShakeOscillator {
+    fn new() -> Self {
+        let mut osc = Self {
+            rng_state: 0x51a7_c0de,
+            pool: [Vec3::ZERO; 7],
+            band_idx: [[0, 1, 2, 3], [0, 1, 2, 3], [3, 4, 5, 6]],
+            phase: [0.0; 3],
+            var_hz: 0.0,
+        };
+        osc.reseed();
+        osc
+    }
+
+    fn next_rand_u15(&mut self) -> u32 {
+        // MSVC CRT `rand()` LCG (`0x729540`) for deterministic, retail-range `[0, 32767]` draws.
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(214_013)
+            .wrapping_add(2_531_011);
+        (self.rng_state >> 16) & 0x7fff
+    }
+
+    fn reseed(&mut self) {
+        self.rng_state = 0x51a7_c0de;
+        for i in 0..self.pool.len() {
+            let x = (self.next_rand_u15() as f32) * (2.0 / 32_767.0) - 1.0;
+            let y = (self.next_rand_u15() as f32) * (2.0 / 32_767.0) - 1.0;
+            let z = (self.next_rand_u15() as f32) * (2.0 / 32_767.0) - 1.0;
+            self.pool[i] = Vec3::new(x, y, z);
+        }
+        self.band_idx = [[0, 1, 2, 3], [0, 1, 2, 3], [3, 4, 5, 6]];
+        self.phase = [0.0; 3];
+        self.var_hz = 0.0;
+    }
+
+    /// Advances the 3 Catmull-Rom shake bands (`0.6 Hz`, `3.0 Hz`, `var_hz`; `RBR!0x0049f6e0`).
+    fn update(&mut self, dt: f32) {
+        let freqs = [0.6_f32, 3.0_f32, self.var_hz.max(0.0)];
+        for (b, &hz) in freqs.iter().enumerate() {
+            self.phase[b] += dt * hz;
+            if self.phase[b] >= 1.0 {
+                self.phase[b] = 0.0;
+                let r = self.next_rand_u15() as f32;
+                let pick = ((r * (1.0 / 32_768.0) * 7.0) as usize).min(6);
+                let w = &mut self.band_idx[b];
+                w[0] = w[1];
+                w[1] = w[2];
+                w[2] = w[3];
+                w[3] = pick;
+            }
+        }
+    }
+
+    /// Evaluates Catmull-Rom cubic Hermite over band `b`'s 4 control points (`RBR!0x0049f870`).
+    fn eval_band(&self, b: usize) -> Vec3 {
+        let t = self.phase[b].clamp(0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let p0 = self.pool[self.band_idx[b][0]];
+        let p1 = self.pool[self.band_idx[b][1]];
+        let p2 = self.pool[self.band_idx[b][2]];
+        let p3 = self.pool[self.band_idx[b][3]];
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h10 = t3 - 2.0 * t2 + t;
+        let h11 = t3 - t2;
+        let m1 = 0.5 * (p2 - p0);
+        let m2 = 0.5 * (p3 - p1);
+        p1 * h00 + p2 * h01 + m1 * h10 + m2 * h11
+    }
+}
+
+/// Per-zone runtime state for knockable trackside cameramen (`RBR!0x00475150` / `0x00474f20`).
+#[derive(Debug, Clone, Copy, Default)]
+struct KnockbackZoneState {
+    knocked_down: bool,
+    timer: f32,
+    look_vec: Vec3,
+    up_normal: Vec3,
+    shake_offset: Vec3,
+}
+
 /// Evaluates trackside TV replay cameras along the stage driveline.
 #[derive(Debug, Clone)]
 pub struct TracksideTvCameraController {
     zones: Vec<DlsTvCameraZone>,
     authored_dls: bool,
-    smoothed_target_phys: Option<Vec3>,
-    smoothed_eye_phys: Option<Vec3>,
-    last_zone_idx: Option<usize>,
+    shake: HandheldShakeOscillator,
+    knockback: Vec<KnockbackZoneState>,
+    last_up_phys: Vec3,
 }
 
 impl TracksideTvCameraController {
@@ -62,13 +164,7 @@ impl TracksideTvCameraController {
         if let Some(dls) = dls {
             let zones = dls.tv_camera_zones();
             if !zones.is_empty() {
-                return Self {
-                    zones,
-                    authored_dls: true,
-                    smoothed_target_phys: None,
-                    smoothed_eye_phys: None,
-                    last_zone_idx: None,
-                };
+                return Self::from_zones(zones, true);
             }
         }
         let zones = synthesize_driveline_tv_cameras(driveline);
@@ -78,12 +174,13 @@ impl TracksideTvCameraController {
     /// Builds a TV camera controller directly from resolved `DlsTvCameraZone` records.
     #[must_use]
     pub fn from_zones(zones: Vec<DlsTvCameraZone>, authored_dls: bool) -> Self {
+        let n = zones.len();
         Self {
             zones,
             authored_dls,
-            smoothed_target_phys: None,
-            smoothed_eye_phys: None,
-            last_zone_idx: None,
+            shake: HandheldShakeOscillator::new(),
+            knockback: vec![KnockbackZoneState::default(); n],
+            last_up_phys: Vec3::Z,
         }
     }
 
@@ -97,24 +194,30 @@ impl TracksideTvCameraController {
         self.authored_dls
     }
 
-    /// Resets smoothed aim state across stage restarts, recoveries, or replay seeks/wraps so the
-    /// next `evaluate` snaps cleanly even if the car remains inside the same camera zone.
+    /// Resets handheld shake and trackside cameraman knockback state across stage restarts,
+    /// recoveries, or replay seeks/wraps.
     pub fn reset(&mut self) {
-        self.smoothed_target_phys = None;
-        self.smoothed_eye_phys = None;
-        self.last_zone_idx = None;
+        self.shake.reseed();
+        for kb in &mut self.knockback {
+            *kb = KnockbackZoneState::default();
+        }
+        self.last_up_phys = Vec3::Z;
     }
 
     /// Evaluates the active trackside TV camera for the car at `(driveline_dist_m, car_pos_phys)`.
     ///
-    /// Respects all `.dls` camera target modes (`RBR!0x00474ee0`, `0x00489f70`, `0x0049f6e0`):
-    /// 1. `CutToOnboardMode4` (`-16`/`-15`) & `CutToChaseMode1` (`-14`): car-mounted cut overrides.
-    /// 2. `Helicopter` (`-1` + helicopter flag): elevated aerial follow camera (`0x0049f6e0`).
-    /// 3. `TracksideFollowCar` (`-1`): broadcast pan + telephoto zoom.
-    /// 4. `TracksideLookAtNode` (`target_pos_phys = Some(pos)`): aims statically at authored target node.
-    /// 5. `TracksideFixed` (`target_id == 0`): aims statically along authored `euler_rad`.
+    /// Exact retail `VCCamera::UpdateTV` (`RBR!0x00489f70`, `0x00474ee0`):
+    /// - Empty/NULL active zone falls back to Chase Mode 1 (`RBR!0x0048a15b`, `near_clip = 1.0`).
+    /// - `CutToOnboardMode4` (`-16`/`-15`) & `CutToChaseMode1` (`-14`): car-mounted cut overrides.
+    /// - `TracksideFollowCar` & `Helicopter` (`target_id == -1`): exact look-at to `car_pos_phys`
+    ///   when `param3 == 0.0`, or 3-band Catmull-Rom handheld shake (`0x0049f6e0` + `0x0049fbc0`,
+    ///   scales `0.1 * param3` & `0.04 * param3`) when `param3 != 0.0`. `fov_deg` and `near_clip`
+    ///   are copied verbatim (`0x0048a140..0x0048a14f`) with NO distance-based FOV zoom or
+    ///   non-spline helicopter standoff (`flags & 0x2` only drives heli audio `0x004d5800`).
+    /// - `TracksideLookAtNode` (`target_pos_phys = Some(pos)`) & `TracksideFixed` (`target_id == 0`):
+    ///   checks knockable trackside cameraman near-miss (`0x00486970` -> `0x00475150` / `0x00474f20`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x00474ee0, rbr_sse_non4gb:0x00489f70, rbr_sse_non4gb:0x0049f6e0
+    /// Provenance: rbr_sse_non4gb:0x00474ee0, rbr_sse_non4gb:0x00489f70, rbr_sse_non4gb:0x0049f6e0, rbr_sse_non4gb:0x0049fbc0, rbr_sse_non4gb:0x0049fad0, rbr_sse_non4gb:0x00486970, rbr_sse_non4gb:0x00475150, rbr_sse_non4gb:0x00474f20
     #[must_use]
     pub fn evaluate(
         &mut self,
@@ -124,20 +227,24 @@ impl TracksideTvCameraController {
         dt: f32,
     ) -> TvCameraFrame {
         if self.zones.is_empty() {
-            let eye_phys = car_pos_phys + Vec3::new(10.0, 12.0, 4.5);
+            // Retail `RBR!0x00489f86 -> 0x0048a15b`: NULL active TV camera falls back to Chase
+            // Mode 1 (`0x00486530`) with `near_clip = 1.0`.
+            let eye_phys = car_pos_phys + Vec3::new(0.0, 5.0, 2.0);
             return TvCameraFrame {
                 eye_render: phys_to_render(eye_phys),
                 target_render: phys_to_render(car_pos_phys + Vec3::new(0.0, 0.0, 0.8)),
+                up_render: Vec3::Y,
                 eye_phys,
                 fov_deg: 55.0,
-                near_clip: 0.15,
+                near_clip: 1.0,
                 active_cam_id: 0,
                 zone_index: 0,
                 total_zones: 0,
                 authored_dls: false,
-                mode: DlsTvCameraMode::TracksideFollowCar,
+                mode: DlsTvCameraMode::CutToChaseMode1,
                 is_helicopter: false,
-                track_player_car: true,
+                track_player_car: false,
+                knocked_down: false,
             };
         }
 
@@ -165,13 +272,10 @@ impl TracksideTvCameraController {
             });
 
         let z = &self.zones[zone_idx];
-        let cut_switched = self.last_zone_idx != Some(zone_idx);
-        self.last_zone_idx = Some(zone_idx);
 
-        // Crane/dolly spline interpolation when the `.dls` node references a camera path spline,
-        // or smooth aerial follow when `mode == DlsTvCameraMode::Helicopter` without a spline
-        // (`RBR!0x0049f6e0` / `0x0049fbc0`).
-        let mut eye_phys =
+        // Crane/dolly/helicopter spline interpolation when the `.dls` node references a camera path
+        // spline; static authored `pos_phys` otherwise (`RBR!0x00474f00`).
+        let base_eye_phys =
             if z.path_points_phys.len() >= 2 && z.exit_m.is_finite() && z.exit_m > z.enter_m {
                 let u = ((driveline_dist_m - z.enter_m) / (z.exit_m - z.enter_m)).clamp(0.0, 1.0);
                 sample_polyline(&z.path_points_phys, u)
@@ -179,99 +283,105 @@ impl TracksideTvCameraController {
                 Vec3::from(z.pos_phys)
             };
 
-        if z.mode == DlsTvCameraMode::Helicopter && z.path_points_phys.len() < 2 {
-            // Aerial helicopter camera follows the car smoothly from an elevated vantage derived
-            // from the authored node's altitude above the road, keeping clear lateral standoff.
-            let node_pos = Vec3::from(z.pos_phys);
-            let node_rel = node_pos - car_pos_phys;
-            let desired_height = node_rel.z.clamp(12.0, 45.0);
-            let horiz = Vec3::new(node_rel.x, node_rel.y, 0.0);
-            let desired_eye = if cut_switched || horiz.length() <= 65.0 {
-                // While near the authored aerial node, hold its elevated side offset and glide with the car.
-                let side_dir = horiz.normalize_or(Vec3::new(0.6, 0.8, 0.0));
-                let standoff = horiz.length().clamp(16.0, 34.0);
-                car_pos_phys + side_dir * standoff + Vec3::new(0.0, 0.0, desired_height)
-            } else {
-                let lead_xy = Vec3::new(car_vel_phys.x, car_vel_phys.y, 0.0) * 0.45;
-                let dir = horiz.normalize_or(Vec3::new(0.6, 0.8, 0.0));
-                car_pos_phys + lead_xy + dir * 24.0 + Vec3::new(0.0, 0.0, desired_height)
-            };
-            eye_phys = match self.smoothed_eye_phys {
-                Some(prev)
-                    if !cut_switched
-                        && prev.is_finite()
-                        && prev.distance_squared(desired_eye) <= 80.0 * 80.0 =>
-                {
-                    let alpha = 1.0 - (-dt * 2.8).exp();
-                    prev.lerp(desired_eye, alpha)
-                }
-                _ => desired_eye,
-            };
-            self.smoothed_eye_phys = Some(eye_phys);
-        } else {
-            self.smoothed_eye_phys = None;
-        }
+        let mut eye_phys = base_eye_phys;
+        let mut up_phys = Vec3::Z;
+        let mut knocked_down = false;
+        let fov_deg = z.fov_deg;
 
-        let (target_phys, fov_deg) = match z.mode {
+        let target_phys = match z.mode {
             DlsTvCameraMode::TracksideFollowCar | DlsTvCameraMode::Helicopter => {
-                // Subtle look-ahead + smooth broadcast pan damping; snap immediately on camera cut
-                // or large position jump (> 25 m, e.g. same-zone restart/seek/teleport).
-                let desired_target_phys =
-                    car_pos_phys + Vec3::new(0.0, 0.0, 0.85) + car_vel_phys * 0.06;
-                let target_phys = match self.smoothed_target_phys {
-                    Some(prev)
-                        if !cut_switched
-                            && prev.is_finite()
-                            && prev.distance_squared(desired_target_phys) <= 25.0 * 25.0 =>
-                    {
-                        let alpha = 1.0 - (-dt * 14.0).exp();
-                        prev.lerp(desired_target_phys, alpha)
-                    }
-                    _ => desired_target_phys,
-                };
-                self.smoothed_target_phys = Some(target_phys);
-
-                // Dynamic broadcast telephoto zoom applies to ground trackside pan cams (`TracksideFollowCar`);
-                // helicopter cameras (`RBR!0x0049f6e0`) keep their authored aerial lens FOV.
-                let fov_deg = if z.mode == DlsTvCameraMode::TracksideFollowCar {
-                    let dist_to_car = (target_phys - eye_phys).length();
-                    let zoom_factor = (z.zoom_or_lead.clamp(0.0, 0.65))
-                        * ((dist_to_car - 18.0) / 90.0).clamp(0.0, 1.0);
-                    (z.fov_deg * (1.0 - zoom_factor * 0.55)).clamp(10.0, 88.0)
+                // `RBR!0x0048a08c..0x0048a11b`: `target_id == -1`.
+                let shake_intensity = if z.zoom_or_lead.is_finite() {
+                    z.zoom_or_lead
                 } else {
-                    z.fov_deg.clamp(10.0, 88.0)
+                    0.0
                 };
-                (target_phys, fov_deg)
+                if shake_intensity != 0.0 {
+                    // `RBR!0x0049f6e0` + `0x0049fbc0`: 3-band Catmull-Rom handheld shake.
+                    self.shake.update(dt);
+                    let dir = (car_pos_phys - base_eye_phys).normalize_or(Vec3::Y);
+                    let s0 = self.shake.eval_band(0) * (0.1 * shake_intensity);
+                    let s1 = self.shake.eval_band(1) * (0.04 * shake_intensity);
+                    let s_sum = s0 + s1;
+                    eye_phys = base_eye_phys + s_sum;
+                    up_phys = (Vec3::Z + s_sum * 0.5).normalize_or(Vec3::Z);
+                    eye_phys + dir + s_sum
+                } else {
+                    // Exact look-at to `car_pos_phys` (`0x0048a0d7..0x0048a118`).
+                    car_pos_phys
+                }
             }
             DlsTvCameraMode::CutToOnboardMode4 | DlsTvCameraMode::CutToChaseMode1 => {
                 // Car-mounted cut sentinel (`-16/-15` onboard Mode 4, `-14` chase Mode 1): viewer
                 // replaces the camera pose directly from the live/replay car mount; supply a sane
                 // car-tracking fallback pose for headless callers.
-                self.smoothed_target_phys = None;
-                (
-                    car_pos_phys + Vec3::new(0.0, 0.0, 0.85),
-                    z.fov_deg.clamp(10.0, 88.0),
-                )
+                car_pos_phys + Vec3::new(0.0, 0.0, 0.85)
             }
             DlsTvCameraMode::TracksideLookAtNode => {
-                self.smoothed_target_phys = None;
-                let target = z.target_pos_phys.map_or_else(
-                    || eye_phys + fixed_forward_from_euler(z.euler_rad) * 40.0,
+                // `RBR!0x0048a11d` -> `0x00486970` + `0x00474f20` (non-null target node takes
+                // look-at branch at `0x00474f32`).
+                z.target_pos_phys.map_or_else(
+                    || eye_phys + fixed_basis_from_euler(z.euler_rad).0 * 40.0,
                     Vec3::from,
-                );
-                (target, z.fov_deg.clamp(10.0, 88.0))
+                )
             }
             DlsTvCameraMode::TracksideFixed => {
-                // Fixed-angle `.dls` camera (`target_id == 0`): aim strictly along authored orientation.
-                self.smoothed_target_phys = None;
-                let fwd_phys = fixed_forward_from_euler(z.euler_rad);
-                (eye_phys + fwd_phys * 40.0, z.fov_deg.clamp(10.0, 88.0))
+                // `RBR!0x0048a11d` -> `0x00486970` (knockable cameraman check) + `0x00474f20`.
+                let kb = &mut self.knockback[zone_idx];
+                if z.is_knockable && !kb.knocked_down {
+                    let speed = car_vel_phys.length();
+                    if speed.is_finite() && speed >= 16.666_668 {
+                        let to_cam = base_eye_phys - car_pos_phys;
+                        let dist = to_cam.length();
+                        if dist.is_finite() && (0.01..=5.0).contains(&dist) {
+                            let dot = (to_cam / dist).dot(car_vel_phys / speed);
+                            if dot < -0.7 {
+                                // Trigger `RBR!0x00475150`: `flags |= 2`, `timer = 2.0`,
+                                // `var_hz = timer^3`, capture tumble basis scaled by `dist / speed`.
+                                let (fwd, up) = fixed_basis_from_euler(z.euler_rad);
+                                let scale = dist / speed;
+                                kb.knocked_down = true;
+                                kb.timer = 2.0;
+                                kb.look_vec = fwd * scale;
+                                kb.up_normal = up;
+                                self.shake.var_hz = kb.timer * kb.timer * kb.timer;
+                                let band2_init = self.shake.eval_band(2);
+                                kb.shake_offset = band2_init - kb.look_vec;
+                            }
+                        }
+                    }
+                }
+                if kb.knocked_down {
+                    knocked_down = true;
+                    // `RBR!0x00474f74..0x00475108`: tumble while `timer > 0.0`, decay at `1.5/s`.
+                    if kb.timer > 0.0 {
+                        self.shake.var_hz = kb.timer * kb.timer * kb.timer;
+                        self.shake.update(dt);
+                        let mut look = self.shake.eval_band(2) - kb.shake_offset;
+                        let up_dot = look.dot(kb.up_normal);
+                        if up_dot < 0.0 {
+                            look += kb.up_normal * (-2.0 * up_dot);
+                        }
+                        kb.look_vec = look;
+                        kb.timer = (kb.timer - 1.5 * dt).max(0.0);
+                    }
+                    up_phys = self.last_up_phys;
+                    eye_phys + kb.look_vec.normalize_or(Vec3::Y)
+                } else {
+                    let (fwd_phys, basis_up) = fixed_basis_from_euler(z.euler_rad);
+                    up_phys = basis_up;
+                    eye_phys + fwd_phys * 40.0
+                }
             }
         };
+
+        self.last_up_phys = up_phys;
+        let up_render = phys_dir_to_render(up_phys).normalize_or(Vec3::Y);
 
         TvCameraFrame {
             eye_render: phys_to_render(eye_phys),
             target_render: phys_to_render(target_phys),
+            up_render,
             eye_phys,
             fov_deg,
             near_clip: z.near_clip,
@@ -282,13 +392,21 @@ impl TracksideTvCameraController {
             mode: z.mode,
             is_helicopter: z.is_helicopter,
             track_player_car: z.track_player_car,
+            knocked_down,
         }
     }
 }
 
-/// Converts a `.dls` `DlsCameraNode::euler_rad` orientation to a unit look direction in RBR
-/// Physics RH Z-up coordinates (`RBR!0x00474420` `Rx(-ex)*Ry(-ey)*Rz(-ez)` Row 1 Forward, `Audit C L8`).
-fn fixed_forward_from_euler(euler_rad: [f32; 3]) -> Vec3 {
+/// Converts a direction vector from RBR Physics RH Z-up `(x, y, z)` to `rbr-render` LH Y-up
+/// `(-x, z, -y)` (same linear basis as `phys_to_render`).
+#[inline]
+fn phys_dir_to_render(v: Vec3) -> Vec3 {
+    Vec3::new(-v.x, v.z, -v.y)
+}
+
+/// Converts a `.dls` `DlsCameraNode::euler_rad` orientation to `(forward, up)` unit vectors in
+/// RBR Physics RH Z-up coordinates (`RBR!0x00474420` / `0x004745a0` `Rx(-ex)*Ry(-ey)*Rz(-ez)`).
+fn fixed_basis_from_euler(euler_rad: [f32; 3]) -> (Vec3, Vec3) {
     let ex = if euler_rad[0].is_finite() {
         euler_rad[0]
     } else {
@@ -307,7 +425,11 @@ fn fixed_forward_from_euler(euler_rad: [f32; 3]) -> Vec3 {
     let (sx, cx) = ex.sin_cos();
     let (sy, cy) = ey.sin_cos();
     let (sz, cz) = ez.sin_cos();
-    Vec3::new(sz * cx - cz * sx * sy, cz * cx + sz * sx * sy, -sx * cy).normalize_or(Vec3::Y)
+    let fwd = Vec3::new(sz * cx - cz * sx * sy, cz * cx + sz * sx * sy, -sx * cy)
+        .normalize_or(Vec3::Y);
+    let up = Vec3::new(sz * sx + cz * cx * sy, cz * sx - sz * cx * sy, cx * cy)
+        .normalize_or(Vec3::Z);
+    (fwd, up)
 }
 
 fn sample_polyline(pts: &[[f32; 3]], u01: f32) -> Vec3 {
@@ -348,14 +470,137 @@ fn synthesize_driveline_tv_cameras(driveline: &DrivelineTrack) -> Vec<DlsTvCamer
             pos_phys: pos.to_array(),
             euler_rad: [0.0; 3],
             fov_deg: 56.0,
-            zoom_or_lead: 0.30,
-            near_clip: 0.15,
+            zoom_or_lead: 0.0,
+            near_clip: 0.5,
             mode: rbr_formats::dls::DlsTvCameraMode::TracksideFollowCar,
             track_player_car: true,
             is_helicopter: false,
+            is_knockable: false,
             target_pos_phys: None,
             path_points_phys: Vec::new(),
         });
     }
     zones
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage1b1_m7_m8_verbatim_fov_static_non_spline_heli_and_empty_chase_fallback() {
+        // M7a: `TracksideFollowCar` with `param3 = 0.5` at 100 m must preserve authored `fov_deg`
+        // verbatim (`RBR!0x0048a140`, NO distance-based telephoto zoom) AND apply handheld shake.
+        let mut tv_shake = TracksideTvCameraController::from_zones(
+            vec![DlsTvCameraZone {
+                cam_id: 1001,
+                enter_m: 0.0,
+                exit_m: 500.0,
+                pos_phys: [0.0, 0.0, 4.0],
+                euler_rad: [0.0; 3],
+                fov_deg: 64.0,
+                zoom_or_lead: 0.5,
+                near_clip: 0.5,
+                mode: DlsTvCameraMode::TracksideFollowCar,
+                track_player_car: true,
+                is_helicopter: false,
+                is_knockable: false,
+                target_pos_phys: None,
+                path_points_phys: Vec::new(),
+            }],
+            true,
+        );
+        let f = tv_shake.evaluate(
+            100.0,
+            Vec3::new(0.0, -100.0, 0.0),
+            Vec3::new(0.0, -25.0, 0.0),
+            0.05,
+        );
+        assert!(
+            (f.fov_deg - 64.0).abs() < 1e-4,
+            "M7: retail copies authored fov_deg verbatim (64.0), got {}",
+            f.fov_deg
+        );
+        assert!(
+            (f.eye_phys - Vec3::new(0.0, 0.0, 4.0)).length() > 1e-4,
+            "M7: param3=0.5 must apply retail handheld shake perturbation to eye_phys"
+        );
+
+        // M7b: Non-spline helicopter camera (`track-52` cam `62542` pattern) must stay at authored
+        // `pos_phys` rather than teleporting to a fabricated 16..34 m standoff.
+        let mut heli = TracksideTvCameraController::from_zones(
+            vec![DlsTvCameraZone {
+                cam_id: 62542,
+                enter_m: 0.0,
+                exit_m: 500.0,
+                pos_phys: [80.0, -20.0, 35.0],
+                euler_rad: [0.0; 3],
+                fov_deg: 15.0,
+                zoom_or_lead: 0.0,
+                near_clip: 0.5,
+                mode: DlsTvCameraMode::Helicopter,
+                track_player_car: true,
+                is_helicopter: true,
+                is_knockable: false,
+                target_pos_phys: None,
+                path_points_phys: Vec::new(),
+            }],
+            true,
+        );
+        let hf = heli.evaluate(
+            50.0,
+            Vec3::new(0.0, -50.0, 0.0),
+            Vec3::new(0.0, -20.0, 0.0),
+            0.016,
+        );
+        assert!(
+            (hf.eye_phys - Vec3::new(80.0, -20.0, 35.0)).length() < 1e-3,
+            "M7: non-spline heli cam must stay at authored pos_phys, got {:?}",
+            hf.eye_phys
+        );
+
+        // M8a: Knockable trackside cameraman (`flags & 0x1`) triggers tumble when car blasts past
+        // at >= 16.67 m/s within 5 m with `dot(normalize(cam - car), vel_dir) < -0.7`.
+        let mut kb = TracksideTvCameraController::from_zones(
+            vec![DlsTvCameraZone {
+                cam_id: 2002,
+                enter_m: 0.0,
+                exit_m: 200.0,
+                pos_phys: [0.0, 0.0, 2.0],
+                euler_rad: [0.0; 3],
+                fov_deg: 55.0,
+                zoom_or_lead: 0.0,
+                near_clip: 0.5,
+                mode: DlsTvCameraMode::TracksideFixed,
+                track_player_car: false,
+                is_helicopter: false,
+                is_knockable: true,
+                target_pos_phys: None,
+                path_points_phys: Vec::new(),
+            }],
+            true,
+        );
+        // Slow pass (10 m/s < 16.67 m/s): must NOT knock down.
+        let slow = kb.evaluate(10.0, Vec3::new(0.0, -3.0, 2.0), Vec3::new(0.0, -10.0, 0.0), 0.02);
+        assert!(!slow.knocked_down);
+        // High-speed pass (20 m/s, car just passed cam at y=-3 going -Y -> cam-car=(0,+3,0), dot=-1.0 < -0.7): knocks down!
+        let hit = kb.evaluate(10.0, Vec3::new(0.0, -3.0, 2.0), Vec3::new(0.0, -20.0, 0.0), 0.02);
+        assert!(hit.knocked_down, "M8: high-speed near pass must knock down flags&1 cameraman");
+        let hit2 = kb.evaluate(11.0, Vec3::new(0.0, -5.0, 2.0), Vec3::new(0.0, -20.0, 0.0), 0.1);
+        assert!(hit2.knocked_down);
+        assert!(
+            (hit2.target_render - slow.target_render).length() > 1e-3,
+            "M8: knocked-down cameraman must tumble aim vector"
+        );
+        kb.reset();
+        let after_reset = kb.evaluate(10.0, Vec3::new(0.0, -10.0, 2.0), Vec3::ZERO, 0.02);
+        assert!(!after_reset.knocked_down);
+
+        // M8b: Empty TV camera zone list must fall back to Chase Mode 1 (`RBR!0x0048a15b`) with
+        // `near_clip == 1.0`.
+        let mut empty = TracksideTvCameraController::from_zones(Vec::new(), false);
+        let ef = empty.evaluate(10.0, Vec3::ZERO, Vec3::ZERO, 0.016);
+        assert_eq!(ef.mode, DlsTvCameraMode::CutToChaseMode1);
+        assert!((ef.near_clip - 1.0).abs() < 1e-4);
+    }
 }

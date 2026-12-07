@@ -59,7 +59,6 @@ pub const NGP_ALL_TSV_COLUMN_COUNT: usize = 190;
 /// Total MoTeC `.ld` numeric channels (`185` `ngp2MoTeC.exe!0x140231c70` channels + `handbrake`).
 pub const MOTEC_CHANNEL_COUNT: usize = 186;
 
-const NGP_RAD_TO_DEG: f32 = 57.295_778;
 const CORNER_PREFIXES: [&str; 4] = ["LF", "RF", "LB", "RB"];
 
 #[inline]
@@ -199,9 +198,9 @@ struct RecordedTelemetryFrame {
     car_ang_vel: [f32; 3],
     car_lin_acc: [f32; 3],
     car_ang_acc: [f32; 3],
-    roll_deg: f32,
-    pitch_deg: f32,
-    yaw_deg: f32,
+    roll_rad: f32,
+    pitch_rad: f32,
+    yaw_rad: f32,
     avg_lin_acc: [f32; 3],
     avg_ang_acc: [f32; 3],
     wheels: [RecordedWheel; 4],
@@ -515,36 +514,35 @@ impl TelemetryRecorder {
             _ => Vec3::ZERO,
         };
 
-        // Car-body relative vectors (`-local.x, -local.y, +local.z` matches NGP +X right, +Y fwd, +Z up).
+        // Retail `NGP.dll!0x100bfb00` (`0x100c011d..0x100c0233`) + `0x100b6bb0`:
+        // - `vecRelative*` exports raw world-frame `car_phys+0x1c0/+0x190/+0x230/+0x240`.
+        // - `vec*Car` & `vecAvg*Car` export raw RBR car-body frame `inv_rot * world_vec`
+        //   (`+X left, -Y forward, +Z up`, NO `-x, -y` negation — `xorps -0.0` runs ONLY in
+        //   the UDP packer `NGP.dll!0x100ccf70`, never in TSV/MoTeC).
         let local_vel_raw = inv_rot * lin_vel;
         let local_ang_raw = inv_rot * ang_vel;
         let local_lin_acc_raw = inv_rot * world_lin_acc;
         let local_ang_acc_raw = inv_rot * world_ang_acc;
-        let rel_lin_vel = Vec3::new(-local_vel_raw.x, -local_vel_raw.y, local_vel_raw.z);
-        let rel_ang_vel = Vec3::new(-local_ang_raw.x, -local_ang_raw.y, local_ang_raw.z);
-        let rel_lin_acc = Vec3::new(-local_lin_acc_raw.x, -local_lin_acc_raw.y, local_lin_acc_raw.z);
-        let rel_ang_acc = Vec3::new(-local_ang_acc_raw.x, -local_ang_acc_raw.y, local_ang_acc_raw.z);
 
         // Smoothed average car-frame accelerations (`vecAvgLinearAccelerationCar` / `Angular`).
         if self.prev_world_vel.is_some() {
-            self.avg_lin_acc = self.avg_lin_acc.lerp(rel_lin_acc, 0.35);
-            self.avg_ang_acc = self.avg_ang_acc.lerp(rel_ang_acc, 0.35);
+            self.avg_lin_acc = self.avg_lin_acc.lerp(local_lin_acc_raw, 0.35);
+            self.avg_ang_acc = self.avg_ang_acc.lerp(local_ang_acc_raw, 0.35);
         } else {
             self.avg_lin_acc = Vec3::ZERO;
             self.avg_ang_acc = Vec3::ZERO;
         }
 
-        // Exact `NGP.dll!0x100b6bb0` orientation angles (degrees).
+        // Exact `NGP.dll!0x100b6bb0` (`0x100b6d58..0x100b6dae`) orientation angles in RADIANS
+        // (`* 57.2957795` runs ONLY in UDP packer `0x100ccf70`, never in TSV `0x100bfb00`/MoTeC).
         let local_up = inv_rot * Vec3::Z;
         let local_down = inv_rot * Vec3::NEG_Z;
         let car_y_world = rot * Vec3::Y;
-        let roll_deg =
-            (ngp_signed_vector_angle(Vec3::X, local_down, Vec3::Y) - std::f32::consts::FRAC_PI_2)
-                * NGP_RAD_TO_DEG;
-        let pitch_deg =
-            (ngp_signed_vector_angle(Vec3::Y, local_up, Vec3::X) - std::f32::consts::FRAC_PI_2)
-                * NGP_RAD_TO_DEG;
-        let yaw_deg = ngp_signed_vector_angle(car_y_world, Vec3::X, Vec3::Z) * NGP_RAD_TO_DEG;
+        let roll_rad =
+            ngp_signed_vector_angle(Vec3::X, local_down, Vec3::Y) - std::f32::consts::FRAC_PI_2;
+        let pitch_rad =
+            ngp_signed_vector_angle(Vec3::Y, local_up, Vec3::X) - std::f32::consts::FRAC_PI_2;
+        let yaw_rad = ngp_signed_vector_angle(car_y_world, Vec3::X, Vec3::Z);
 
         let wheels = std::array::from_fn(|i| {
             let w = &vehicle.wheels[i];
@@ -598,17 +596,17 @@ impl TelemetryRecorder {
             engine_coolant_temp_k: san(vehicle.engine_coolant_temp_k),
             engine_temp_k: san(vehicle.engine_temp_k),
             position: san_vec3(vehicle.cog_pos_phys),
-            rel_lin_vel: san_vec3(rel_lin_vel),
-            rel_ang_vel: san_vec3(rel_ang_vel),
-            rel_lin_acc: san_vec3(rel_lin_acc),
-            rel_ang_acc: san_vec3(rel_ang_acc),
-            car_lin_vel: san_vec3(lin_vel),
-            car_ang_vel: san_vec3(ang_vel),
-            car_lin_acc: san_vec3(world_lin_acc),
-            car_ang_acc: san_vec3(world_ang_acc),
-            roll_deg: san(roll_deg),
-            pitch_deg: san(pitch_deg),
-            yaw_deg: san(yaw_deg),
+            rel_lin_vel: san_vec3(lin_vel),
+            rel_ang_vel: san_vec3(ang_vel),
+            rel_lin_acc: san_vec3(world_lin_acc),
+            rel_ang_acc: san_vec3(world_ang_acc),
+            car_lin_vel: san_vec3(local_vel_raw),
+            car_ang_vel: san_vec3(local_ang_raw),
+            car_lin_acc: san_vec3(local_lin_acc_raw),
+            car_ang_acc: san_vec3(local_ang_acc_raw),
+            roll_rad: san(roll_rad),
+            pitch_rad: san(pitch_rad),
+            yaw_rad: san(yaw_rad),
             avg_lin_acc: san_vec3(self.avg_lin_acc),
             avg_ang_acc: san_vec3(self.avg_ang_acc),
             wheels,
@@ -781,9 +779,9 @@ impl TelemetryRecorder {
             let _ = write!(
                 out,
                 "{}\t{}\t{}\t",
-                fmt_f32(f.roll_deg),
-                fmt_f32(f.pitch_deg),
-                fmt_f32(f.yaw_deg),
+                fmt_f32(f.roll_rad),
+                fmt_f32(f.pitch_rad),
+                fmt_f32(f.yaw_rad),
             );
 
             for v in [f.avg_lin_acc, f.avg_ang_acc] {
@@ -1537,9 +1535,9 @@ fn extract_motec_f32(f: &RecordedTelemetryFrame, ext: ChannelExtractor) -> f32 {
         E::CarAngVel(i) => f.car_ang_vel[i],
         E::CarLinAcc(i) => f.car_lin_acc[i],
         E::CarAngAcc(i) => f.car_ang_acc[i],
-        E::Roll => f.roll_deg,
-        E::Pitch => f.pitch_deg,
-        E::Yaw => f.yaw_deg,
+        E::Roll => f.roll_rad,
+        E::Pitch => f.pitch_rad,
+        E::Yaw => f.yaw_rad,
         E::AvgLinAcc(i) => f.avg_lin_acc[i],
         E::AvgAngAcc(i) => f.avg_ang_acc[i],
         E::WheelDeflection(c) => f.wheels[c].deflection,
@@ -2425,6 +2423,108 @@ mod tests {
         assert_eq!(names[1].0, "Rewind");
         assert!((names[1].1 - 12.0).abs() < 1e-3);
         assert!(rec.beacons()[0].sample_time_s <= rec.beacons()[1].sample_time_s);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage1b1_h1_h2_tsv_and_motec_frames_and_radian_angles() {
+        let dir = unique_test_dir("stage1b1_h1_h2");
+        let mut rec = TelemetryRecorder::new(
+            true,
+            true,
+            50,
+            dir.clone(),
+            TelemetryRunMetadata {
+                start_utc_override: Some((1_796_444_521, 0)),
+                ..TelemetryRunMetadata::default()
+            },
+        );
+
+        let session = test_session_running();
+        let inputs = CarInputs::default();
+
+        // Sample 0: Yaw car +90 deg around Z so car forward (-Y) points along world +X;
+        // set world linear velocity (20, 0, 0) (pure forward along car -Y).
+        // Retail `NGP.dll!0x100bfb00` + `0x100b6bb0`:
+        // - `vecRelativeLinearVelocity` = raw world `(20, 0, 0)`
+        // - `vecLinearVelocityCar` = `inv_rot * world` = `(0, -20, 0)` (raw RBR body frame, NO -x/-y flip).
+        let mut v0 = sample_vehicle(0.0);
+        v0.orientation_phys = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        v0.linear_vel_phys = Vec3::new(20.0, 0.0, 0.0);
+        v0.angular_vel_phys = Vec3::new(1.0, 0.0, 0.0);
+        assert!(rec.sample_live(&session, &v0, &inputs, 0.02));
+
+        // Sample 1: Pitch car nose-up +0.25 rad (`Quat::from_rotation_x(-0.25)` in RBR RH `+X left,
+        // -Y forward, +Z up`); TSV & MoTeC `pitch` must emit radians (~+0.25), NOT degrees (~14.32),
+        // matching `NGP.dll!0x100b6bb0` + `0x100bfb00`.
+        let mut v1 = sample_vehicle(0.02);
+        v1.orientation_phys = Quat::from_rotation_x(-0.25);
+        v1.linear_vel_phys = Vec3::new(20.0, 0.0, 0.0);
+        assert!(rec.sample_live(&session, &v1, &inputs, 0.02));
+
+        let report = rec.flush("Finished").unwrap();
+        let tsv_text = fs::read_to_string(report.tsv_path.unwrap()).unwrap();
+        let lines: Vec<&str> = tsv_text.lines().collect();
+        let cols: Vec<&str> = lines[0].trim_end_matches('\t').split('\t').collect();
+        let r0: Vec<&str> = lines[1].trim_end_matches('\t').split('\t').collect();
+        let r1: Vec<&str> = lines[2].trim_end_matches('\t').split('\t').collect();
+        let col_f32 = |row: &[&str], name: &str| -> f32 {
+            let idx = cols.iter().position(|&c| c == name).unwrap();
+            row[idx].parse::<f32>().unwrap()
+        };
+
+        // H1: `vecRelativeLinearVelocity` is world frame `(20, 0, 0)`.
+        assert!(
+            (col_f32(&r0, "vecRelativeLinearVelocity.x") - 20.0).abs() < 1e-3
+                && col_f32(&r0, "vecRelativeLinearVelocity.y").abs() < 1e-3,
+            "H1: vecRelativeLinearVelocity must be world frame (20,0,0), got ({},{},{})",
+            col_f32(&r0, "vecRelativeLinearVelocity.x"),
+            col_f32(&r0, "vecRelativeLinearVelocity.y"),
+            col_f32(&r0, "vecRelativeLinearVelocity.z"),
+        );
+        // H1: `vecLinearVelocityCar` is un-negated RBR car frame `inv_rot * (20,0,0) = (0, -20, 0)`.
+        assert!(
+            col_f32(&r0, "vecLinearVelocityCar.x").abs() < 1e-3
+                && (col_f32(&r0, "vecLinearVelocityCar.y") - (-20.0)).abs() < 1e-3,
+            "H1: vecLinearVelocityCar must be raw RBR car frame (0,-20,0), got ({},{},{})",
+            col_f32(&r0, "vecLinearVelocityCar.x"),
+            col_f32(&r0, "vecLinearVelocityCar.y"),
+            col_f32(&r0, "vecLinearVelocityCar.z"),
+        );
+
+        // H2: TSV `pitch` must be in radians (~+0.25), not degrees (~14.32).
+        let pitch_tsv = col_f32(&r1, "pitch");
+        assert!(
+            (pitch_tsv - 0.25).abs() < 1e-3,
+            "H2: TSV pitch must be radians (~0.25), got {pitch_tsv}"
+        );
+
+        // H2: MoTeC `.ld` `pitch` channel sample 1 must also be in radians (~+0.25).
+        let ld_bytes = fs::read(report.ld_path.unwrap()).unwrap();
+        let mut ch_off = u32::from_le_bytes(ld_bytes[8..12].try_into().unwrap()) as usize;
+        let mut pitch_ld = None;
+        while ch_off != 0 {
+            let next_off =
+                u32::from_le_bytes(ld_bytes[ch_off + 4..ch_off + 8].try_into().unwrap()) as usize;
+            let data_ptr =
+                u32::from_le_bytes(ld_bytes[ch_off + 8..ch_off + 12].try_into().unwrap()) as usize;
+            let name_raw = &ld_bytes[ch_off + 32..ch_off + 64];
+            let name_end = name_raw.iter().position(|&b| b == 0).unwrap_or(32);
+            if &name_raw[..name_end] == b"pitch" {
+                let s1 = f32::from_le_bytes(
+                    ld_bytes[data_ptr + 4..data_ptr + 8].try_into().unwrap(),
+                );
+                pitch_ld = Some(s1);
+                break;
+            }
+            ch_off = next_off;
+        }
+        let pitch_ld = pitch_ld.expect("H2: MoTeC .ld must contain 'pitch' channel");
+        assert!(
+            (pitch_ld - 0.25).abs() < 1e-3,
+            "H2: MoTeC .ld pitch must be radians (~0.25), got {pitch_ld}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
