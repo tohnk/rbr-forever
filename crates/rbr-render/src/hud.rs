@@ -7215,14 +7215,19 @@ fn format_compact_speed(speed: f32) -> String {
     } else {
         1.0
     };
-    if (clean - clean.round()).abs() < 1e-3 {
+    if clean >= 0.001 && (clean - clean.round()).abs() < 1e-3 {
         format!("{}x", clean.round() as i32)
-    } else if ((clean * 10.0) - (clean * 10.0).round()).abs() < 1e-3 {
+    } else if clean >= 0.001 && ((clean * 10.0) - (clean * 10.0).round()).abs() < 1e-3 {
         format!("{clean:.1}x")
-    } else if ((clean * 100.0) - (clean * 100.0).round()).abs() < 1e-3 {
+    } else if clean >= 0.001 && ((clean * 100.0) - (clean * 100.0).round()).abs() < 1e-3 {
         format!("{clean:.2}x")
-    } else {
+    } else if clean >= 0.001 {
         format!("{clean:.3}x")
+    } else if clean >= 1e-4 {
+        let s = format!("{clean:.4}");
+        format!("{}x", s.trim_end_matches('0').trim_end_matches('.'))
+    } else {
+        format!("{clean:.1e}x")
     }
 }
 

@@ -2012,6 +2012,7 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
             wheel_pans: [pan; 4],
             paused: false,
             has_turbo: false,
+            all_wheels_offroad: false,
         });
         let _ = ae.mix_offline(9600);
         let pcm = ae.mix_offline(4800);

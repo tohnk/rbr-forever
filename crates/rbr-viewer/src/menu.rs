@@ -2156,6 +2156,8 @@ impl LauncherMenu {
                 self.setup_identity = None;
                 self.setup_selection_context = None;
                 self.setup_bumpstop_supported = false;
+                self.setup_preview_cfg = None;
+                self.setup_stock_fwd_slot2 = false;
                 return false;
             }
         };
@@ -2426,7 +2428,11 @@ impl LauncherMenu {
 
     #[must_use]
     fn garage_row_count(&self) -> usize {
-        self.garage_sub_page.row_count()
+        if self.setup_identity.is_none() {
+            14
+        } else {
+            self.garage_sub_page.row_count()
+        }
     }
 
     #[must_use]
@@ -5162,7 +5168,7 @@ impl LauncherMenu {
             }
             KeyCode::KeyR => {
                 self.input_filter = load_rbr_input_filter_baseline(&self.game_root);
-                self.ffb_settings = FfbSettings::default();
+                self.ffb_settings = seed_ffb_from_ngp_ini(&self.game_root);
                 self.fidelity_mode = FidelityMode::AuthenticNgp75;
                 self.hud_config = HudCustomization::default();
                 self.bindings = ControlBindings::default();
@@ -7519,7 +7525,10 @@ impl LauncherMenu {
         }
     }
 
-    fn garage_drivetrain_label(ranges: &CarSetupRanges) -> &'static str {
+    fn garage_drivetrain_label(ranges: &CarSetupRanges, stock_fwd_slot2: bool) -> &'static str {
+        if stock_fwd_slot2 {
+            return "FWD (STOCK)";
+        }
         match ranges.drivetrain_type_ngp() {
             4 => "FWD (NGP)",
             5 => "RWD (NGP)",
@@ -8310,18 +8319,27 @@ impl LauncherMenu {
 
                 right_lines.push(MenuDetailLine {
                     left: "DRIVETRAIN".to_string(),
-                    right: Self::garage_drivetrain_label(r).to_string(),
+                    right: Self::garage_drivetrain_label(r, self.setup_stock_fwd_slot2).to_string(),
                     tone: MenuTone::Accent,
                 });
-                let diff_line = |label: &str, diff_idx: usize, lo: f32, hi: f32| MenuDetailLine {
-                    left: label.to_string(),
-                    right: format!(
-                        "{} ({:.0}-{:.0}%)",
-                        CarSetupRanges::diff_type_label(r.diff_type_ngp(diff_idx)),
-                        lo * 100.0,
-                        hi * 100.0
-                    ),
-                    tone: MenuTone::Normal,
+                let diff_line = |label: &str, diff_idx: usize, lo: f32, hi: f32| {
+                    if self.setup_stock_fwd_slot2 && diff_idx != 1 {
+                        return MenuDetailLine {
+                            left: label.to_string(),
+                            right: "NONE".to_string(),
+                            tone: MenuTone::Muted,
+                        };
+                    }
+                    MenuDetailLine {
+                        left: label.to_string(),
+                        right: format!(
+                            "{} ({:.0}-{:.0}%)",
+                            CarSetupRanges::diff_type_label(r.diff_type_ngp(diff_idx)),
+                            lo * 100.0,
+                            hi * 100.0
+                        ),
+                        tone: MenuTone::Normal,
+                    }
                 };
                 right_lines.push(diff_line(
                     "CENTER DIFF",
@@ -8341,8 +8359,9 @@ impl LauncherMenu {
                     r.rear_diff_lock_min,
                     r.rear_diff_lock_max,
                 ));
-                let lfb_enabled = !r.left_foot_brake_threshold.is_locked()
-                    || r.left_foot_brake_threshold.max > 0.0;
+                let lfb_enabled = !self.setup_stock_fwd_slot2
+                    && (!r.left_foot_brake_threshold.is_locked()
+                        || r.left_foot_brake_threshold.max > 0.0);
                 right_lines.push(MenuDetailLine {
                     left: "CENTER L.FOOT MAP".to_string(),
                     right: if lfb_enabled && r.diff_type_ngp(0) == 1 {
@@ -8387,19 +8406,23 @@ impl LauncherMenu {
                     "SPEED (km/h)",
                     "SPEED LOCK (%)",
                 ];
-                let diff_badge = match mode {
-                    0 => CarSetupRanges::diff_type_label(r.diff_type_ngp(0)),
-                    1 => {
-                        if r.left_foot_brake_threshold.max <= 0.0 && r.has_ngp_options {
-                            "LOCKED"
-                        } else if r.diff_type_ngp(0) == 1 {
-                            "ACTIVE"
-                        } else {
-                            "OPEN"
+                let diff_badge = if self.setup_stock_fwd_slot2 && mode != 2 {
+                    if mode == 1 { "LOCKED" } else { "NONE" }
+                } else {
+                    match mode {
+                        0 => CarSetupRanges::diff_type_label(r.diff_type_ngp(0)),
+                        1 => {
+                            if r.left_foot_brake_threshold.max <= 0.0 && r.has_ngp_options {
+                                "LOCKED"
+                            } else if r.diff_type_ngp(0) == 1 {
+                                "ACTIVE"
+                            } else {
+                                "OPEN"
+                            }
                         }
+                        2 => CarSetupRanges::diff_type_label(r.diff_type_ngp(1)),
+                        _ => CarSetupRanges::diff_type_label(r.diff_type_ngp(2)),
                     }
-                    2 => CarSetupRanges::diff_type_label(r.diff_type_ngp(1)),
-                    _ => CarSetupRanges::diff_type_label(r.diff_type_ngp(2)),
                 };
                 let mut rows = Vec::with_capacity(13);
                 rows.push(MenuPanelRow {
@@ -9882,6 +9905,30 @@ fn keycode_to_telemetry_char(code: KeyCode, field: TelemetryTextField) -> Option
 }
 
 #[allow(clippy::type_complexity)]
+fn seed_ffb_from_ngp_ini(game_root: &Path) -> FfbSettings {
+    let mut ffb = FfbSettings::default();
+    let ngp = load_ngp_ini_settings(game_root);
+    // `NGP.dll!0x100414b4..0x100415e9`: `<= 0` means disabled/unchanged (`100%`), with no
+    // 250% upper cap (DD wheels routinely use `300..1000`, floored at `1.0` at `0x100415ce`).
+    if ngp.ffb_sensitivity_tarmac > 0.0 {
+        ffb.sensitivity_tarmac_pct = ngp.ffb_sensitivity_tarmac.clamp(1.0, 1000.0);
+    }
+    if ngp.ffb_sensitivity_gravel > 0.0 {
+        ffb.sensitivity_gravel_pct = ngp.ffb_sensitivity_gravel.clamp(1.0, 1000.0);
+    }
+    if ngp.ffb_sensitivity_snow > 0.0 {
+        ffb.sensitivity_snow_pct = ngp.ffb_sensitivity_snow.clamp(1.0, 1000.0);
+    }
+    // `NGP.dll!0x10064844`: `ffbDeadZoneThreshold <= 0` disables deadzone clipping (never
+    // fabricate `0.10` from `[NGP]`!).
+    ffb.deadzone = ngp.ffb_deadzone.clamp(0.0, 0.25);
+    ffb.deadzone_threshold = ngp.ffb_deadzone_threshold.clamp(0.0, 0.50);
+    if let Some(inv) = ngp.constant_force_invert {
+        ffb.invert = inv;
+    }
+    ffb
+}
+
 fn load_saved_controls(
     path: &Path,
     base_filter: InputFilterConfig,
@@ -9899,28 +9946,7 @@ fn load_saved_controls(
     CockpitConfig,
 ) {
     let mut filter = base_filter;
-    let mut ffb = FfbSettings::default();
-    if let Some(root) = game_root {
-        let ngp = load_ngp_ini_settings(root);
-        // `NGP.dll!0x100414b4..0x100415e9`: `<= 0` means disabled/unchanged (`100%`), with no
-        // 250% upper cap (DD wheels routinely use `300..1000`, floored at `1.0` at `0x100415ce`).
-        if ngp.ffb_sensitivity_tarmac > 0.0 {
-            ffb.sensitivity_tarmac_pct = ngp.ffb_sensitivity_tarmac.clamp(1.0, 1000.0);
-        }
-        if ngp.ffb_sensitivity_gravel > 0.0 {
-            ffb.sensitivity_gravel_pct = ngp.ffb_sensitivity_gravel.clamp(1.0, 1000.0);
-        }
-        if ngp.ffb_sensitivity_snow > 0.0 {
-            ffb.sensitivity_snow_pct = ngp.ffb_sensitivity_snow.clamp(1.0, 1000.0);
-        }
-        // `NGP.dll!0x10064844`: `ffbDeadZoneThreshold <= 0` disables deadzone clipping (never
-        // fabricate `0.10` from `[NGP]`!).
-        ffb.deadzone = ngp.ffb_deadzone.clamp(0.0, 0.25);
-        ffb.deadzone_threshold = ngp.ffb_deadzone_threshold.clamp(0.0, 0.50);
-        if let Some(inv) = ngp.constant_force_invert {
-            ffb.invert = inv;
-        }
-    }
+    let mut ffb = game_root.map_or_else(FfbSettings::default, seed_ffb_from_ngp_ini);
     let mut locale = LocaleCode::Eng;
     let mut fidelity = FidelityMode::AuthenticNgp75;
     let mut hud = HudCustomization::default();

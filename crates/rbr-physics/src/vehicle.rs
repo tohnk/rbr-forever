@@ -961,8 +961,20 @@ impl VehicleSim {
 
     /// Replaces the live vehicle damage state (e.g. applying Service Park repairs or injecting
     /// damage in tests), keeping all published `VehicleState` & `PowertrainState` fields in sync.
-    pub fn set_damage(&mut self, damage: VehicleDamageState) {
+    pub fn set_damage(&mut self, mut damage: VehicleDamageState) {
+        // Normalize raw `panel_detached` / `panel_state` fields and clear stale hinge oscillation.
+        for panel in rbr_formats::sgc::SgcDetachablePanelKind::ALL {
+            let pi = panel.index();
+            let st = if damage.panel_detached[pi] {
+                2
+            } else {
+                damage.panel_state[pi].min(2)
+            };
+            damage.set_panel_state(panel, st);
+        }
         self.state.damage = damage;
+        self.state.panel_loose_angle_rad = [0.0; 7];
+        self.state.panel_loose_vel_rads = [0.0; 7];
         self.panel_loosen_cooldown_s = [0.0; 7];
         self.state.oil_level = damage.oil_level;
         self.state.gearbox_health = damage.gearbox_health;
@@ -2731,16 +2743,19 @@ impl VehicleSim {
                             self.state.panel_loose_vel_rads[pi] = 0.0;
                             let id = self.next_dynamic_prop_id;
                             self.next_dynamic_prop_id = self.next_dynamic_prop_id.wrapping_add(1);
-                            self.dynamic_props.push(DynamicPropBody::new_detached_panel(
-                                id,
-                                panel,
-                                self.state.car_origin_phys,
-                                self.state.cog_pos_phys,
-                                rot,
-                                self.state.linear_vel_phys,
-                                self.state.angular_vel_phys,
-                                &self.config.chassis,
-                            ));
+                            crate::body_collision::push_dynamic_prop(
+                                &mut self.dynamic_props,
+                                DynamicPropBody::new_detached_panel(
+                                    id,
+                                    panel,
+                                    self.state.car_origin_phys,
+                                    self.state.cog_pos_phys,
+                                    rot,
+                                    self.state.linear_vel_phys,
+                                    self.state.angular_vel_phys,
+                                    &self.config.chassis,
+                                ),
+                            );
                             continue;
                         }
                     }
@@ -2768,16 +2783,19 @@ impl VehicleSim {
                             self.state.panel_loose_vel_rads[pi] = 0.0;
                             let id = self.next_dynamic_prop_id;
                             self.next_dynamic_prop_id = self.next_dynamic_prop_id.wrapping_add(1);
-                            self.dynamic_props.push(DynamicPropBody::new_detached_panel(
-                                id,
-                                panel,
-                                self.state.car_origin_phys,
-                                self.state.cog_pos_phys,
-                                rot,
-                                self.state.linear_vel_phys,
-                                self.state.angular_vel_phys,
-                                &self.config.chassis,
-                            ));
+                            crate::body_collision::push_dynamic_prop(
+                                &mut self.dynamic_props,
+                                DynamicPropBody::new_detached_panel(
+                                    id,
+                                    panel,
+                                    self.state.car_origin_phys,
+                                    self.state.cog_pos_phys,
+                                    rot,
+                                    self.state.linear_vel_phys,
+                                    self.state.angular_vel_phys,
+                                    &self.config.chassis,
+                                ),
+                            );
                             continue;
                         }
                     }

@@ -2367,8 +2367,8 @@ impl CarPhysicsConfig {
         let f = f_geo * self.drive.max_brake_pressure_front.max(0.0);
         let r = r_geo * self.drive.max_brake_pressure_rear.max(0.0);
         let sum = f + r;
-        if sum <= 1e-6 {
-            0.55
+        if !f.is_finite() || !sum.is_finite() || sum <= 1e-6 {
+            0.0
         } else {
             (f / sum).clamp(0.0, 1.0)
         }
@@ -3632,33 +3632,52 @@ fn parse_drive(
             .unwrap_or(default)
     };
 
-    let parse_active_map = |prefix: &str, opt_prefix: &str, def_t0: f32, def_b0: f32| -> ActiveDiffMap {
-        let mut m = ActiveDiffMap::default();
-        for i in 0..11 {
-            let t_def = if i == 0 && vcu_setup.is_none() { def_t0 } else { 0.0 };
-            let b_def = if i == 0 && vcu_setup.is_none() { def_b0 } else { 0.0 };
-            m.throttle_lock[i] = vcu_f(&format!("{prefix}DiffThrottle_{i:02}"), t_def).clamp(0.0, 1.0);
-            m.brake_lock[i] = vcu_f(&format!("{prefix}DiffBrake_{i:02}"), b_def).clamp(0.0, 1.0);
-            m.speed_knots_mps[i] =
-                vcu_f(&format!("{prefix}SpeedMapVelocity_{i:02}"), m.speed_knots_mps[i]).max(0.0);
-            m.speed_lock[i] = vcu_f(&format!("{prefix}SpeedMapFactor_{i:02}"), 0.0).clamp(0.0, 1.0);
-        }
-        m.lock_min = drive_opts
-            .and_then(|b| b.field_f64(&format!("{opt_prefix}DiffMapLockPctMin_NGP")))
-            .and_then(finite_f32)
-            .map_or(0.0, |v| (v / 100.0).clamp(0.0, 1.0));
-        m.lock_max = drive_opts
-            .and_then(|b| b.field_f64(&format!("{opt_prefix}DiffMapLockPctMax_NGP")))
-            .and_then(finite_f32)
-            .map_or(1.0, |v| (v / 100.0).clamp(m.lock_min, 1.0));
-        m.sanitize_speed_knots();
-        m
-    };
+    let parse_active_map =
+        |prefix: &str, lock_min: f32, lock_max: f32, def_t0: f32, def_b0: f32| -> ActiveDiffMap {
+            let mut m = ActiveDiffMap::default();
+            for i in 0..11 {
+                let t_def = if i == 0 && vcu_setup.is_none() { def_t0 } else { 0.0 };
+                let b_def = if i == 0 && vcu_setup.is_none() { def_b0 } else { 0.0 };
+                m.throttle_lock[i] = vcu_f(&format!("{prefix}DiffThrottle_{i:02}"), t_def).clamp(0.0, 1.0);
+                m.brake_lock[i] = vcu_f(&format!("{prefix}DiffBrake_{i:02}"), b_def).clamp(0.0, 1.0);
+                m.speed_knots_mps[i] =
+                    vcu_f(&format!("{prefix}SpeedMapVelocity_{i:02}"), m.speed_knots_mps[i]).max(0.0);
+                m.speed_lock[i] = vcu_f(&format!("{prefix}SpeedMapFactor_{i:02}"), 0.0).clamp(0.0, 1.0);
+            }
+            m.lock_min = lock_min.clamp(0.0, 1.0);
+            m.lock_max = lock_max.clamp(m.lock_min, 1.0);
+            m.sanitize_speed_knots();
+            m
+        };
 
-    let center_active_map = parse_active_map("Center", "Center", 0.35, 0.25);
-    let lf_center_map = parse_active_map("LFCenter", "Center", 0.0, 0.0);
-    let front_active_map = parse_active_map("Front", "Front", 0.30, 0.20);
-    let rear_active_map = parse_active_map("Rear", "Rear", 0.45, 0.30);
+    let center_active_map = parse_active_map(
+        "Center",
+        setup_ranges.center_diff_lock_min,
+        setup_ranges.center_diff_lock_max,
+        0.35,
+        0.25,
+    );
+    let lf_center_map = parse_active_map(
+        "LFCenter",
+        setup_ranges.center_diff_lock_min,
+        setup_ranges.center_diff_lock_max,
+        0.0,
+        0.0,
+    );
+    let front_active_map = parse_active_map(
+        "Front",
+        setup_ranges.front_diff_lock_min,
+        setup_ranges.front_diff_lock_max,
+        0.30,
+        0.20,
+    );
+    let rear_active_map = parse_active_map(
+        "Rear",
+        setup_ranges.rear_diff_lock_min,
+        setup_ranges.rear_diff_lock_max,
+        0.45,
+        0.30,
+    );
 
     let mut center_diff = DiffConfig {
         kind: center_kind,

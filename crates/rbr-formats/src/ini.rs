@@ -2633,7 +2633,7 @@ pub struct NgpIniSettings {
     pub ffb_rate_hz: u32,
     /// `[NGP] inputRate` clamped to `[0, 1000]` Hz (default `1000`).
     pub input_rate_hz: u32,
-    /// `[Settings] ConstantForceMultiplier` negative sign (`< 0` -> inverted FFB; `None` if absent).
+    /// `[Settings] ConstantForceMultiplier` positive sign (`> 0` -> inverted FFB; shipped `-60` -> `Some(false)`; `None` if absent).
     pub constant_force_invert: Option<bool>,
     /// `[NGP] fixAspectRatio` (default `true`, gates `highQualityCubicEnvironmentMaps` in `0x100f1e90`).
     pub fix_aspect_ratio: bool,

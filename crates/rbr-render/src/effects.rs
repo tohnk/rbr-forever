@@ -750,6 +750,25 @@ impl EffectsRenderer {
         self.antennas.iter().map(|a| a.pos[3]).collect()
     }
 
+    /// Ensures space in `self.particles` for high-priority bursts (`g_pop`, `g_debris_*`) by
+    /// evicting the oldest low-priority wheel-dust/spray particle (`mode <= 6.5`) when full (`E3-L2`).
+    fn make_burst_room(&mut self) -> bool {
+        if self.particles.len() < MAX_PARTICLES {
+            return true;
+        }
+        if let Some((idx, _)) = self
+            .particles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.mode <= 6.5)
+            .max_by(|(_, a), (_, b)| a.age.total_cmp(&b.age))
+        {
+            self.particles.swap_remove(idx);
+            return true;
+        }
+        false
+    }
+
     /// Emits retail exhaust vapor (`g_exhaust`/`g_exhaust_arctic`), damaged-cylinder dark soot
     /// (`g_exhaust_broken`), and ALS/overrun backfire pop flames (`g_pop`) at `[Point_exhaust*]`
     /// (`RBR!0x005dea10`, `0x00518cf0`, `0x0050e520`).
@@ -835,7 +854,7 @@ impl EffectsRenderer {
                 let r_world = tip - car_pos_r;
                 let base_vel = car_vel_r * 0.95 + car_ang_vel_r.cross(r_world);
                 for _ in 0..pop_count {
-                    if self.particles.len() >= MAX_PARTICLES {
+                    if !self.make_burst_room() {
                         break;
                     }
                     let seed = self.next_rand01();
@@ -1152,7 +1171,7 @@ impl EffectsRenderer {
         };
         for (cnt, size, mode) in counts {
             for _ in 0..cnt {
-                if self.particles.len() >= MAX_PARTICLES {
+                if !self.make_burst_room() {
                     break;
                 }
                 let ang = self.next_rand01() * std::f32::consts::TAU;
@@ -1179,7 +1198,7 @@ impl EffectsRenderer {
         }
         let smoke_cnt = eval_lut(&LUT_SMOKE).min(24);
         for _ in 0..smoke_cnt {
-            if self.particles.len() >= MAX_PARTICLES {
+            if !self.make_burst_room() {
                 break;
             }
             let ang = self.next_rand01() * std::f32::consts::TAU;
@@ -1698,7 +1717,7 @@ impl EffectsRenderer {
                 (self.skid_ring.as_slice(), &[][..])
             };
             let total_skids = tail.len() + head.len();
-            let fade_tail = total_skids >= 64;
+            let fade_tail = total_skids >= MAX_SKID_SEGMENTS - 32;
             for (idx, q) in tail.iter().chain(head.iter()).enumerate() {
                 if fade_tail && idx < 32 {
                     let fade = (idx + 1) as f32 * 0.03125;
@@ -1762,7 +1781,7 @@ impl EffectsRenderer {
                 params,
             });
         };
-        let is_additive_flame = |mode: f32| mode >= 9.5 && mode < 11.5;
+        let is_additive_flame = |mode: f32| (9.5..11.5).contains(&mode);
         if !self.particles.is_empty() {
             let cam_right = camera.right();
             let cam_up = camera.up_vector();

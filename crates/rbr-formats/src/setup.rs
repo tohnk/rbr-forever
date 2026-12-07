@@ -463,7 +463,7 @@ impl CarSetupRanges {
                     let frac = if (v - 100.0).abs() <= 1e-4 { 1.0 } else { v * 0.01 };
                     frac.clamp(lo, 1.0)
                 });
-                (lo, hi)
+                (lo.min(hi), hi)
             };
             (ranges.center_diff_lock_min, ranges.center_diff_lock_max) = read_lock_bounds("Center");
             (ranges.front_diff_lock_min, ranges.front_diff_lock_max) = read_lock_bounds("Front");
@@ -513,8 +513,9 @@ impl CarSetupRanges {
             }
             if let Some(wh) = root.sub_block(&format!("WheelOptions{suf}")) {
                 if let Some(n) = wh.field_i64("nTopMountPositions") {
-                    // `nTopMountPositions` is the maximum zero-based slot index (`0` = 1 slot, `6` = 7 slots).
-                    c.top_mount_slots = (n.clamp(0, 15) + 1) as u32;
+                    // `nTopMountPositions` is the maximum zero-based slot index (`0` = 1 slot,
+                    // `7` = 8 slots, matching `WheelConfig::top_mount_slots: [Vec3; 8]`).
+                    c.top_mount_slots = (n.clamp(0, 7) + 1) as u32;
                 }
                 c.steering_rod_length = read_range(wh, "SteeringRod", zero);
                 c.wheel_axis_inclination = read_range(wh, "WheelAxisIncl", zero);
@@ -1600,13 +1601,16 @@ impl CarSetupDoc {
     }
 
     /// Front brake bias fraction in `[0.0, 1.0]` (`front / (front + rear)`).
+    /// Returns `0.0` when total pressure is zero or non-finite (`RBR!0x00547d79..0x00547d9f`).
     #[must_use]
     pub fn brake_bias_front(&self) -> f32 {
-        let total = self.max_brake_pressure_front + self.max_brake_pressure_rear;
-        if total <= 1.0 {
-            0.55
+        let f = self.max_brake_pressure_front;
+        let r = self.max_brake_pressure_rear;
+        let total = f + r;
+        if !f.is_finite() || !total.is_finite() || total <= 1e-6 {
+            0.0
         } else {
-            (self.max_brake_pressure_front / total).clamp(0.0, 1.0)
+            (f / total).clamp(0.0, 1.0)
         }
     }
 

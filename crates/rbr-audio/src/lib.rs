@@ -149,6 +149,8 @@ pub struct ReplayAudioFrame {
     pub wheel_pans: [f32; 4],
     /// Whether the replayed vehicle is turbocharged (`RA2-3`; naturally-aspirated cars emit zero boost).
     pub has_turbo: bool,
+    /// `true` when all 4 wheels are grounded on off-road materials per `RBR!0x004d5fa0` (`E2-L3`).
+    pub all_wheels_offroad: bool,
 }
 
 impl Default for ReplayAudioFrame {
@@ -170,6 +172,7 @@ impl Default for ReplayAudioFrame {
             source_pan: 0.0,
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
             has_turbo: false,
+            all_wheels_offroad: false,
         }
     }
 }
@@ -2246,7 +2249,7 @@ impl AudioEngine {
                 source_pan: sanitize_f32(frame.source_pan, 0.0).clamp(-1.0, 1.0),
                 door_detached_l: false,
                 door_detached_r: false,
-                all_wheels_offroad: false,
+                all_wheels_offroad: frame.all_wheels_offroad,
             },
             cur_gen,
         );
@@ -2279,6 +2282,7 @@ impl AudioEngine {
             source_pan: 0.0,
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
             has_turbo: false,
+            all_wheels_offroad: false,
         });
     }
 
@@ -4255,6 +4259,7 @@ mod tests {
             source_pan: 0.0,
             wheel_pans: [-0.55, 0.55, -0.55, 0.55],
             has_turbo: false,
+            all_wheels_offroad: false,
         });
         let (loaded, _) = ae.shared_params.load_with_gen();
         assert!(!loaded.engine_running, "replay engine must mute below engine_min_rpm");
@@ -4265,7 +4270,7 @@ mod tests {
     #[test]
     fn offroad_brush_scrape_and_legacy_ignition_wav_fallback_parity() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
-        if root.join("Audio/Impact/Offroad/01.wav").is_file() {
+        if root.join("audio.dat").is_file() {
             let dat_bytes = std::fs::read(root.join("audio.dat")).ok();
             let dat_arc = dat_bytes
                 .as_deref()

@@ -920,6 +920,8 @@ struct ReplayRig<A = Option<AudioEngine>> {
     pacenotes: Option<PaceNoteScheduler>,
     /// `[SETTINGS] muteReplayPacenotes` (default `true`, `PaceNote.dll!0x10032f73`).
     mute_replay_pacenotes: bool,
+    /// Stage-start body panel states decoded from `.rpl` `HGMD` snapshot (`0=attached, 1=loose, 2=detached`).
+    hgmd_panel_states: [u8; 7],
 }
 
 type PreparedReplayRig = ReplayRig<Option<DeferredStageAudioSpec>>;
@@ -985,6 +987,7 @@ impl<A> ReplayRig<A> {
             replay_speeds: self.replay_speeds,
             pacenotes: self.pacenotes,
             mute_replay_pacenotes: self.mute_replay_pacenotes,
+            hgmd_panel_states: self.hgmd_panel_states,
         }
     }
 }
@@ -2264,28 +2267,35 @@ fn build_replay_scene_and_rig_prepared(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("rpl"));
-    let (rec, resolved_condition) = if is_rpl {
+    let (rec, resolved_condition, hgmd_panel_states) = if is_rpl {
         progress(0.05, "PARSING RETAIL .RPL REPLAY");
         let rpl = load_rpl_file_or_rbz(&cli.game_root, replay_path)?;
         if is_cancelled() {
             return Err(AsyncLoadError::Cancelled);
         }
         let cond = resolve_rpl_condition(cli, &rpl).to_string();
+        let panel_states = rpl
+            .damage_snapshot
+            .as_ref()
+            .map_or([0u8; 7], |snap| {
+                rbr_physics::VehicleDamageState::from_rpl_damage_snapshot(snap).panel_state
+            });
         progress(0.12, "SIMULATING 300 HZ DETERMINISTIC .RPL");
         let rec = resimulate_rpl_to_recording_with_vfs(cli, &rpl, &label, vfs_cache)?;
         if is_cancelled() {
             return Err(AsyncLoadError::Cancelled);
         }
-        (rec, cond)
+        (rec, cond, panel_states)
     } else {
         progress(0.08, "READING REPLAY RECORDING");
         (
             ReplayRecording::load_any_from_file(replay_path)
                 .map_err(|e| AsyncLoadError::Failed(e.to_string()))?,
             cli.condition.clone(),
+            [0u8; 7],
         )
     };
-    build_replay_scene_from_recording_prepared(
+    let (scene, mut prep) = build_replay_scene_from_recording_prepared(
         cli,
         rec,
         &label,
@@ -2294,7 +2304,9 @@ fn build_replay_scene_and_rig_prepared(
         vfs_cache,
         &mut |p, msg| progress(0.24 + p * 0.70, msg),
         cancel,
-    )
+    )?;
+    prep.hgmd_panel_states = hgmd_panel_states;
+    Ok((scene, prep))
 }
 
 fn build_replay_scene_and_rig(
@@ -2784,6 +2796,7 @@ fn build_replay_scene_from_recording_prepared(
             replay_speeds,
             pacenotes: replay_pacenotes,
             mute_replay_pacenotes,
+            hgmd_panel_states: [0; 7],
             replay_just_seeked: true,
             show_hud: replay_show_hud,
             dash_mode: if replay_show_hud {
@@ -3458,12 +3471,19 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
 }
 
 fn format_replay_speed_scale(speed_scale: f32) -> String {
-    let clean = if speed_scale.is_finite() {
+    let clean = if speed_scale.is_finite() && speed_scale > 0.0 {
         speed_scale
     } else {
         1.0
     };
-    if ((clean * 100.0) - (clean * 100.0).round()).abs() > 1e-3 {
+    if clean < 0.001 {
+        if clean >= 1e-4 {
+            let s = format!("{clean:.4}");
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            format!("{clean:.1e}")
+        }
+    } else if ((clean * 100.0) - (clean * 100.0).round()).abs() > 1e-3 {
         format!("{clean:.3}")
     } else if ((clean * 10.0) - (clean * 10.0).round()).abs() > 1e-3 {
         format!("{clean:.2}")
@@ -4237,11 +4257,46 @@ fn sync_renderer_to_replay_pose_with_cam(
     renderer.set_wiper_angle(wiper_angle_rad);
     renderer.set_night_dusk(rrig.night_dusk);
     renderer.update_precipitation(dt_precip, car_vel_render);
-    let replay_exterior = !matches!(
-        rrig.cam_mode,
-        DriveCameraMode::Cockpit | DriveCameraMode::Backseat
-    ) || rrig.director_active;
-    renderer.update_car_antennas(pose.body_render_mat, replay_exterior, dt_precip);
+    // Apply recorded `HGMD` body-panel states in replay (`E2-L3`) and reset hot brake discs (`E3-L1`).
+    let replay_panels: [DetachedPanelPose; 7] = std::array::from_fn(|pi| {
+        let panel = rbr_formats::sgc::SgcDetachablePanelKind::ALL[pi];
+        let state = rrig.hgmd_panel_states[pi];
+        let detached = state >= 2;
+        let local_offset = if state == 1 {
+            let a = 0.14f32;
+            let m = match panel {
+                rbr_formats::sgc::SgcDetachablePanelKind::FrontBumper
+                | rbr_formats::sgc::SgcDetachablePanelKind::RearBumper => {
+                    glam::Mat4::from_translation(Vec3::new(0.0, -0.06 * a, 0.0))
+                        * glam::Mat4::from_rotation_z(a * 0.45)
+                        * glam::Mat4::from_rotation_x(a * 0.55)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::RearWing => {
+                    glam::Mat4::from_rotation_z(a * 0.40) * glam::Mat4::from_rotation_x(-a * 0.35)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => glam::Mat4::from_rotation_x(a),
+                rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft => {
+                    glam::Mat4::from_rotation_y(a)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
+                    glam::Mat4::from_rotation_y(-a)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::Exhaust => {
+                    glam::Mat4::from_rotation_x(a * 0.45)
+                }
+            };
+            Some(m)
+        } else {
+            None
+        };
+        DetachedPanelPose {
+            detached,
+            world_matrix: None,
+            local_offset,
+        }
+    });
+    renderer.set_detached_panels(replay_panels);
+    renderer.set_brake_disc_temps([293.15; 4]);
     let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let cockpit_vis = menu.map_or_else(rbr_render::CockpitVisibilityOverrides::default, |m| {
         m.cockpit_config.visibility
@@ -4256,6 +4311,8 @@ fn sync_renderer_to_replay_pose_with_cam(
             cockpit_vis,
         )
     });
+    let replay_exterior = !cam_view.interior_shell;
+    renderer.update_car_antennas(pose.body_render_mat, replay_exterior, dt_precip);
     renderer.update_windscreen(
         dt_precip,
         WindscreenOverlayInput {
@@ -7568,6 +7625,7 @@ impl ViewerApp {
             audio.reset_stage_audio_with_gear(i32::from(dest_gear));
         }
         if let Some(renderer) = self.renderer.as_mut() {
+            renderer.break_skid_anchors();
             renderer.reset_triggered_characters();
             renderer.reset_fence_cloth();
             renderer.clear_windscreen();
@@ -9888,27 +9946,38 @@ impl ViewerApp {
         let suppress_virtual_mirror =
             self.is_pause_clean_freeze() || self.pacenote_editor.is_some();
         let hud_show_mirror = self.menu.hud_config.show_virtual_mirror;
-        let view_state = if let Some(rig) = &self.rig {
-            Some(self.resolve_live_camera_view_state(
-                rig,
-                !suppress_virtual_mirror && rig.virtual_mirror_enabled && hud_show_mirror,
-            ))
-        } else {
-            self.replay_rig.as_ref().map(|rrig| {
-                self.resolve_replay_camera_view_state(
+        let (view_state, car_body_mat) = if let Some(rig) = &self.rig {
+            (
+                Some(self.resolve_live_camera_view_state(
+                    rig,
+                    !suppress_virtual_mirror && rig.virtual_mirror_enabled && hud_show_mirror,
+                )),
+                Some(rig.sim.state.render_body_matrix()),
+            )
+        } else if let Some(rrig) = &self.replay_rig {
+            (
+                Some(self.resolve_replay_camera_view_state(
                     rrig,
                     !suppress_virtual_mirror
                         && rrig.virtual_mirror_enabled
                         && !rrig.clean_video
                         && hud_show_mirror,
-                )
-            })
+                )),
+                rrig.player
+                    .sample_at(rrig.player.time_s)
+                    .map(|p| p.body_render_mat),
+            )
+        } else {
+            (None, None)
         };
         if let Some(renderer) = self.renderer.as_mut() {
             if let Some(vs) = view_state {
                 renderer.set_hide_driver_in_cockpit(vs.hide_driver);
                 renderer.set_cockpit_interior_mode(vs.interior_shell);
                 renderer.set_rearview_mirror(vs.mirror_rtt, vs.mirror_virtual);
+                if let Some(body_mat) = car_body_mat {
+                    renderer.update_car_antennas(body_mat, !vs.interior_shell, 0.0);
+                }
             }
             renderer.set_cockpit_visibility(vis);
             renderer.set_camera_editor(editor_overlay);
@@ -12690,6 +12759,7 @@ impl ViewerApp {
                     rrig.tv_cam.reset();
                     rrig.last_tv_cam_id = None;
                     if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.break_skid_anchors();
                         renderer.reset_triggered_characters();
                         renderer.reset_fence_cloth();
                         renderer.clear_windscreen();
@@ -13043,6 +13113,11 @@ impl ViewerApp {
                     } else {
                         rrig.last_tv_cam_id = None;
                     }
+                    let replay_all_wheels_offroad = wheel_grounded.iter().all(|&g| g)
+                        && rbr_audio::is_offroad_material_id(
+                            u32::from(pose.frame.surface_id),
+                            rrig.surface_db.material(pose.frame.surface_id).surface_type,
+                        );
                     audio.update_replay_frame(&ReplayAudioFrame {
                         engine_rpm: pose.frame.engine_rpm,
                         throttle: pose.frame.throttle,
@@ -13060,6 +13135,7 @@ impl ViewerApp {
                         source_pan,
                         wheel_pans,
                         has_turbo: rrig.has_turbo,
+                        all_wheels_offroad: replay_all_wheels_offroad,
                     });
                     if !discontinuity && !rrig.player.paused && new_gear != old_gear {
                         audio.handle_stage_events(&[StageEvent::GearChanged {
@@ -20656,6 +20732,7 @@ mod tests {
                 replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
                 pacenotes: None,
                 mute_replay_pacenotes: true,
+                hgmd_panel_states: [0; 7],
                 replay_just_seeked: true,
                 show_hud: false,
                 dash_mode: super::HudDashMode::Off,
@@ -26568,6 +26645,7 @@ mod tests {
             replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
             pacenotes: None,
             mute_replay_pacenotes: true,
+            hgmd_panel_states: [0; 7],
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
@@ -26869,6 +26947,7 @@ mod tests {
             replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
             pacenotes: None,
             mute_replay_pacenotes: true,
+            hgmd_panel_states: [0; 7],
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,

@@ -1973,6 +1973,7 @@ impl Renderer {
         self.rbrhud_overlay_renderer.reset_timers();
         self.rbrhud_gauge_renderer.reset_timers();
         self.screen_fade_alpha = 0.0;
+        self.brake_disc_temps_k = [293.15; 4];
         self.env_cubemap.reset_for_scene();
     }
 
