@@ -513,7 +513,9 @@ impl ServiceParkSession {
     }
 
     /// Authentic RBR overtime penalty in seconds (`10 s` per started minute over allowed window,
-    /// matching `MSG_REPAIR_PEN` in `RBR!0x0058d790`).
+    /// `RBR!0x005cf330`; formatted in UI as `MSG_REPAIR_PEN` by `0x0058d790`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cf330
     #[must_use]
     pub fn overtime_penalty_s(&self) -> f32 {
         let over = self.overtime_seconds();
@@ -706,9 +708,9 @@ pub struct RallyCampaign {
     ai_config: AiSimConfig,
     /// Per-AI-driver rally false-start count (`RBR!0x005c95e2`: `[10, 60, 180]`, 4th retires).
     ai_false_starts: BTreeMap<String, u8>,
-    /// Per-AI-driver carried non-retiring crash damage severity (`0..=10` integer units matching
-    /// `CAICarDmgPenaltyTable` `RBR!0x005c9240`, repaired at Service Park per `0x005c9f80`).
-    ai_damage_carryover: BTreeMap<String, f32>,
+    /// Per-AI-driver 8-part carried crash damage slots (`0..=4` per part, matching
+    /// `RBR!0x005ccf80` + `0x005ccd70` sum feeding `CAICarDmgPenaltyTable` `RBR!0x005c9240`).
+    ai_part_damage: BTreeMap<String, [u8; 8]>,
 }
 
 impl RallyCampaign {
@@ -862,7 +864,7 @@ impl RallyCampaign {
             ai_roster,
             ai_config: AiSimConfig::default(),
             ai_false_starts: BTreeMap::new(),
-            ai_damage_carryover: BTreeMap::new(),
+            ai_part_damage: BTreeMap::new(),
         }
     }
 
@@ -1022,60 +1024,78 @@ impl RallyCampaign {
                 .wrapping_add(stage.stage_id.wrapping_mul(2_654_435_761))
                 .wrapping_add((stage_idx as u32).wrapping_mul(0x9e37_79b9));
 
+            let mut rng_state = base_hash | 1;
+            let mut next_rand_u15 = || -> u32 {
+                rng_state = rng_state
+                    .wrapping_mul(214_013)
+                    .wrapping_add(2_531_011);
+                (rng_state >> 16) & 0x7fff
+            };
+
+            let mut parts = self
+                .ai_part_damage
+                .get(&entry.driver_name)
+                .copied()
+                .unwrap_or([0u8; 8]);
+            let phys_cond = drv.map_or(5, |d| d.physical_condition);
+
             let mut ai_time = 0.0f32;
             let mut retired_now = false;
 
-            // 1. Progressive false-start check (`RBR!0x005c95e2`: `[10, 60, 180]`, 4th excludes).
-            let fs_roll = ((base_hash ^ 0x517c_c1b7) % 1000) as f32 / 1000.0;
-            let fs_prob = match tech {
-                1 => 0.025,
-                2 => 0.012,
-                3 => 0.005,
-                4 => 0.002,
-                _ => 0.001,
-            };
-            if fs_roll < fs_prob {
-                let fs_count = self
-                    .ai_false_starts
-                    .entry(entry.driver_name.clone())
-                    .or_insert(0);
-                let prev = *fs_count;
-                *fs_count = prev.saturating_add(1);
-                if prev >= 3 {
-                    retired_now = true;
-                    self.last_stage_bulletins.push(AiStageBulletin {
-                        driver_name: entry.driver_name.clone(),
-                        stage_name: stage.stage_name.clone(),
-                        section: "FIRST",
-                        kind: AiBulletinKind::FalseStart,
-                        time_loss_s: 0.0,
-                        retired: true,
-                        headline: format!("{} EXCLUDED (4TH JUMP START)", entry.driver_name),
-                    });
-                } else {
-                    let pen = AI_FALSE_START_PENALTIES_S[usize::from(prev)];
-                    ai_time += pen;
-                    self.last_stage_bulletins.push(AiStageBulletin {
-                        driver_name: entry.driver_name.clone(),
-                        stage_name: stage.stage_name.clone(),
-                        section: "FIRST",
-                        kind: AiBulletinKind::FalseStart,
-                        time_loss_s: pen,
-                        retired: false,
-                        headline: format!("{} JUMP START PENALTY (+{pen:.0}S)", entry.driver_name),
-                    });
+            // 1. Progressive false-start check (`RBR!0x005c950a..0x005c9615`):
+            //    gated on `[ai+0xbc] > 2 && !has_part_dmg_ge_4(0x5ccda0)` and prior_fs <= 4;
+            //    rolls `(rand() % 1000) * 0.1 < [15.0, 1.0, 0.25, 0.1, 0.01][prior_fs]`.
+            const RETAIL_FS_PROBS_PCT: [f32; 5] = [15.0, 1.0, 0.25, 0.1, 0.01];
+            let prior_fs = self
+                .ai_false_starts
+                .get(&entry.driver_name)
+                .copied()
+                .unwrap_or(0);
+            let has_terminal_part_dmg = parts.iter().any(|&p| p >= 4);
+            if phys_cond > 2 && !has_terminal_part_dmg && usize::from(prior_fs) < RETAIL_FS_PROBS_PCT.len() {
+                let fs_roll_pct = ((next_rand_u15() % 1000) as f32) * 0.1;
+                if fs_roll_pct < RETAIL_FS_PROBS_PCT[usize::from(prior_fs)] {
+                    let fs_count = self
+                        .ai_false_starts
+                        .entry(entry.driver_name.clone())
+                        .or_insert(0);
+                    let prev = *fs_count;
+                    *fs_count = prev.saturating_add(1);
+                    if prev >= 3 {
+                        retired_now = true;
+                        self.last_stage_bulletins.push(AiStageBulletin {
+                            driver_name: entry.driver_name.clone(),
+                            stage_name: stage.stage_name.clone(),
+                            section: "FIRST",
+                            kind: AiBulletinKind::FalseStart,
+                            time_loss_s: 0.0,
+                            retired: true,
+                            headline: format!("{} EXCLUDED (4TH JUMP START)", entry.driver_name),
+                        });
+                    } else {
+                        let pen = AI_FALSE_START_PENALTIES_S[usize::from(prev)];
+                        ai_time += pen;
+                        self.last_stage_bulletins.push(AiStageBulletin {
+                            driver_name: entry.driver_name.clone(),
+                            stage_name: stage.stage_name.clone(),
+                            section: "FIRST",
+                            kind: AiBulletinKind::FalseStart,
+                            time_loss_s: pen,
+                            retired: false,
+                            headline: format!(
+                                "{} JUMP START PENALTY (+{pen:.0}S)",
+                                entry.driver_name
+                            ),
+                        });
+                    }
                 }
             }
 
             // 2. Three retail stage sections (`sec = 0..3`, `RBR!0x005c96b0..0x005c9dd4`).
-            let mut dmg_units = self
-                .ai_damage_carryover
-                .get(&entry.driver_name)
-                .copied()
-                .unwrap_or(0.0);
             if !retired_now {
                 for sec in 0..3 {
-                    let mut sec_time = sector_pars[sec] * par_mul;
+                    let base_sec_par = sector_pars[sec] * par_mul;
+                    let mut sec_time = base_sec_par;
                     let sec_cfg = track_cfg.map(|t| t.sections[sec]);
                     let mat = sec_cfg.map_or(default_mat, |s| s.material);
                     let checks = sec_cfg.map_or([(0u8, 3u8), (1u8, 3u8)], |s| s.checks);
@@ -1099,7 +1119,7 @@ impl RallyCampaign {
                     let mut avg_skill_acc = 0i32;
                     let mut avg_val_acc = 0i32;
 
-                    for (c_idx, &(check_type, check_val)) in checks.iter().enumerate() {
+                    for &(check_type, check_val) in &checks {
                         let (skill_sum, par_idx) = match check_type {
                             0 => (
                                 mat_mod + i32::from(tech) + i32::from(car_hand) + i32::from(car_ctrl),
@@ -1120,28 +1140,25 @@ impl RallyCampaign {
                             ),
                         };
                         let par_i = par_idx.clamp(1, 5) - 1;
-                        let step_hash = base_hash
-                            .wrapping_mul(1_664_525)
-                            .wrapping_add(((sec * 2 + c_idx) as u32).wrapping_mul(1_013_904_223));
-                        let u_par = (step_hash % 1000) as f32 / 1000.0;
+                        let u_par = (next_rand_u15() % 1000) as f32 / 1000.0;
                         let lo = self.ai_config.par_time_low[par_i];
                         let hi = self.ai_config.par_time_high[par_i];
                         sec_time += lo + u_par * (hi - lo);
 
+                        // Retail `0x005c985c..0x005c98fc`: add `wet` (`0`/`1`) to `check_val`
+                        // (clamped `<= 5`), index `mistake_table[eff_check_val-1][skill_sum]`,
+                        // and trigger when `(rand() % 100) <= ftol(base_pct * accident_chance)`.
+                        let eff_check_val = check_val.saturating_add(u8::from(wet)).clamp(1, 5);
                         avg_skill_acc += skill_sum;
-                        avg_val_acc += i32::from(check_val);
+                        avg_val_acc += i32::from(eff_check_val);
 
-                        // Retail mistake probability table (`mistake_table[check_val-1][skill_sum] * temperament.accident_chance`).
-                        let row_i = usize::from(check_val.clamp(1, 5) - 1);
+                        let row_i = usize::from(eff_check_val - 1);
                         let col_i = skill_sum.clamp(0, 17) as usize;
                         let base_pct = f32::from(self.ai_config.mistake_table[row_i][col_i]);
-                        let wet_mul = if wet { 1.25 } else { 1.0 };
-                        // Scale per-check mistake chance cleanly to match 6-checks-per-stage rally attrition.
-                        let mistake_prob = (base_pct * temp.accident_chance * wet_mul * 0.0012).clamp(0.0, 0.35);
-                        let m_roll = ((step_hash >> 11) % 10_000) as f32 / 10_000.0;
-                        if m_roll < mistake_prob {
+                        let mistake_thresh = (base_pct * temp.accident_chance).max(0.0).trunc() as u32;
+                        if (next_rand_u15() % 100) <= mistake_thresh {
                             sec_accidents += 1;
-                            let sev_roll = ((step_hash >> 20) % 25) as u8 + 1;
+                            let sev_roll = (next_rand_u15() % 25) as u8 + 1;
                             let m_type = self
                                 .ai_config
                                 .mistake_types
@@ -1151,7 +1168,7 @@ impl RallyCampaign {
                             if let Some(mt) = m_type {
                                 if mt.min_penalty_s < 0.0 {
                                     retired_now = true;
-                                    let (kind, verb) = if (step_hash & 1) == 0 {
+                                    let (kind, verb) = if (next_rand_u15() & 1) == 0 {
                                         (AiBulletinKind::DamageRetire, "RETIRED (CRASH DAMAGE)")
                                     } else {
                                         (AiBulletinKind::MechanicalFailure, "RETIRED (MECHANICAL)")
@@ -1170,22 +1187,64 @@ impl RallyCampaign {
                                     });
                                     break;
                                 }
-                                let u_pen = ((step_hash >> 4) % 100) as f32 / 100.0;
+                                let u_pen = (next_rand_u15() % 100) as f32 / 100.0;
                                 let pen = mt.min_penalty_s
                                     + u_pen * (mt.max_penalty_s - mt.min_penalty_s).max(0.0);
                                 sec_time += pen;
-                                // Team `tech_specialities` ignore chance (`50%` in `ai.ini`) + car durability.
-                                let part_id = ((step_hash >> 7) % 8) as u8;
-                                let is_spec = team.is_some_and(|t| {
-                                    t.tech_specialities.contains(&part_id)
-                                });
-                                let ignore_roll = ((step_hash >> 15) % 100) as u8;
-                                let dmg_ignored = is_spec
-                                    && ignore_roll < self.ai_config.tech_speciality_ignore_pct;
-                                if !dmg_ignored && mt.med_dmg_prob + mt.heavy_dmg_prob > 0 {
-                                    let dur_scale = (6.0 - f32::from(car_dur)) * 0.25;
-                                    dmg_units = (dmg_units + dur_scale.clamp(0.5, 2.0)).min(10.0);
+
+                                // Retail 8-part damage model (`0x005c9a70..0x005c9bd3` -> `0x005ccf80`):
+                                // check heavy (3), medium (2), and light (1) damage probabilities
+                                // independently, gated by team `tech_specialities` ignore chance.
+                                let dmg_tiers = [
+                                    (mt.heavy_dmg_prob, 3u8),
+                                    (mt.med_dmg_prob, 2u8),
+                                    (mt.light_dmg_prob, 1u8),
+                                ];
+                                for (prob_pct, tier) in dmg_tiers {
+                                    if prob_pct == 0 || (next_rand_u15() % 100) >= u32::from(prob_pct) {
+                                        continue;
+                                    }
+                                    let part_id = (next_rand_u15() % 8) as u8;
+                                    let is_spec = team
+                                        .is_some_and(|t| t.tech_specialities.contains(&part_id));
+                                    if is_spec
+                                        && (next_rand_u15() % 100)
+                                            < u32::from(self.ai_config.tech_speciality_ignore_pct)
+                                    {
+                                        continue;
+                                    }
+                                    let slot = &mut parts[usize::from(part_id)];
+                                    if *slot == 3 {
+                                        // `0x005ccf8c..0x005ccfd6`: already at heavy damage (3),
+                                        // durability-scaled chance to escalate to terminal (4).
+                                        let terminal_chance = 60u32.saturating_sub(u32::from(car_dur) * 10);
+                                        if (next_rand_u15() % 100) < terminal_chance {
+                                            *slot = 4;
+                                            retired_now = true;
+                                            break;
+                                        }
+                                    } else if *slot < tier {
+                                        *slot = tier;
+                                    } else if *slot == tier && *slot < 3 {
+                                        *slot += 1;
+                                    }
                                 }
+                                if retired_now {
+                                    self.last_stage_bulletins.push(AiStageBulletin {
+                                        driver_name: entry.driver_name.clone(),
+                                        stage_name: stage.stage_name.clone(),
+                                        section: SEC_LABELS[sec],
+                                        kind: AiBulletinKind::MechanicalFailure,
+                                        time_loss_s: 0.0,
+                                        retired: true,
+                                        headline: format!(
+                                            "{} RETIRED (MECHANICAL) IN {} SECTOR",
+                                            entry.driver_name, SEC_LABELS[sec]
+                                        ),
+                                    });
+                                    break;
+                                }
+
                                 let (kind, headline) = if pen >= 12.0 {
                                     (
                                         AiBulletinKind::Accident,
@@ -1221,19 +1280,28 @@ impl RallyCampaign {
                     }
 
                     // Retail inspired driving bonus (`0x005c9c89..0x005c9d73`): 0 accidents in section.
+                    // Clamps `margin` to `[1, 99]` (out-of-range defaults to `1`), triggers when
+                    // `(rand() % 100) <= ftol(margin * inspired_chance)`, and subtracts
+                    // `base_sec_par * (pct_100 * 0.01)`.
                     if sec_accidents == 0 && temp.inspired_chance > 0.0 {
-                        let margin = (avg_skill_acc / 2 - avg_val_acc / 2).max(0) as f32;
-                        let insp_prob = (temp.inspired_chance * margin * 0.004).clamp(0.0, 0.25);
-                        let i_hash = base_hash.wrapping_add((sec as u32 + 1) * 0x27d4_eb2d);
-                        let i_roll = (i_hash % 1000) as f32 / 1000.0;
-                        if i_roll < insp_prob {
-                            let pct = 0.001 + ((i_hash >> 10) % 10) as f32 * 0.001;
-                            sec_time *= 1.0 - pct;
+                        let raw_margin = (avg_skill_acc / 2) - (avg_val_acc / 2);
+                        let margin = if (1..=99).contains(&raw_margin) {
+                            raw_margin
+                        } else {
+                            1
+                        };
+                        let insp_thresh = (margin as f32 * temp.inspired_chance).max(0.0).trunc() as u32;
+                        if (next_rand_u15() % 100) <= insp_thresh {
+                            let pct_100 = ((next_rand_u15() as f32 / 32_767.0)
+                                * (avg_skill_acc.max(0) as f32 * 0.05))
+                                .clamp(0.1, 1.0);
+                            sec_time -= base_sec_par * (pct_100 * 0.01);
                         }
                     }
 
-                    // Retail `CAICarDmgPenaltyTable` (`0x005c9d73..0x005c9dd4`): excess damage penalty.
-                    let dmg_sum = dmg_units.round() as u32;
+                    // Retail `CAICarDmgPenaltyTable` (`0x005c9d73..0x005c9dd4` + `0x005ccd70`):
+                    // sum 8 per-part damage slots and penalize excess over driver technique.
+                    let dmg_sum: u32 = parts.iter().map(|&p| u32::from(p)).sum();
                     let dmg_excess = dmg_sum.saturating_sub(u32::from(tech));
                     if dmg_excess > 0 {
                         sec_time += self.ai_config.damage_penalty_s(dmg_excess);
@@ -1243,9 +1311,8 @@ impl RallyCampaign {
                 }
             }
 
-            if dmg_units > 0.0 {
-                self.ai_damage_carryover
-                    .insert(entry.driver_name.clone(), dmg_units);
+            if parts.iter().any(|&p| p > 0) {
+                self.ai_part_damage.insert(entry.driver_name.clone(), parts);
             }
             if retired_now {
                 entry.retired = true;
@@ -1257,13 +1324,14 @@ impl RallyCampaign {
         }
     }
 
-    /// Services AI cars after a Service Park stage (`RBR!0x005c9f80`): clears/reduces carried AI
-    /// damage using each team's mechanic crew count & engineering skill.
+    /// Native campaign inter-leg AI car servicing after a Service Park stage: clears/reduces carried
+    /// 8-part AI damage using each team's mechanic crew count & engineering skill (note: retail
+    /// `RBR!0x005c9f80` is post-stage AI morale/mood update, not Service Park repair).
     fn apply_ai_service_park(&mut self, service_minutes: u32) {
         let base_capacity = if service_minutes >= SERVICE_OVERNIGHT_MINUTES {
-            6.0f32
+            8.0f32
         } else {
-            3.0f32
+            4.0f32
         };
         for entry in &mut self.standings {
             if entry.is_player || entry.retired {
@@ -1279,14 +1347,24 @@ impl RallyCampaign {
                     0.65 + f32::from(t.mechanics_count.clamp(1, 6)) * 0.08
                         + f32::from(t.engineering_skill.clamp(1, 5)) * 0.06
                 });
-            let repair_capacity = base_capacity * team_bonus;
-            if let Some(dmg) = self.ai_damage_carryover.get_mut(&entry.driver_name)
-                && *dmg > 0.0
-            {
-                if *dmg > repair_capacity {
-                    entry.total_time_s += SERVICE_OVERTIME_PENALTY_PER_MIN_S;
+            let mut budget = (base_capacity * team_bonus).round() as u32;
+            if let Some(parts) = self.ai_part_damage.get_mut(&entry.driver_name) {
+                let total_dmg: u32 = parts.iter().map(|&p| u32::from(p)).sum();
+                if total_dmg > 0 {
+                    if total_dmg > budget {
+                        entry.total_time_s += SERVICE_OVERTIME_PENALTY_PER_MIN_S;
+                    }
+                    // Repair highest-severity slots first within mechanic capacity budget.
+                    for slot in parts.iter_mut() {
+                        let d = u32::from(*slot);
+                        if d == 0 || budget == 0 {
+                            continue;
+                        }
+                        let fixed = d.min(budget);
+                        *slot = (d - fixed) as u8;
+                        budget -= fixed;
+                    }
                 }
-                *dmg = (*dmg - repair_capacity).max(0.0);
             }
         }
     }
@@ -2652,5 +2730,83 @@ mod tests {
         let _ = sp2.apply_repairs_with_wear(&mut dmg2, &mut tw2, &mut bw2);
         assert_eq!(dmg2.top_mount_damage[1], 0.0, "D3-10: child pid 130 must repair RF top mount despite typo");
         assert_eq!(bw2[1], 0.0, "D3-10: child pid 129 must clear RF brake wear despite typo");
+    }
+
+    #[test]
+    fn stage1b1_m10_ai_stage_simulator_matches_retail_0x005c94e0_rates() {
+        // Retail `RBR!0x005c94e0`:
+        // - False-start rate at `prior_fs = 0` is `15.0%` (`[15.0, 1.0, 0.25, 0.1, 0.01][prior_fs]`),
+        //   NOT pre-fix `tech=4 -> 0.2%`.
+        // - Wet mistake rate shifts `check_val + 1` (clamped <= 5) and rolls `(rand % 100) <= ftol(base_pct * accident_chance)`
+        //   directly, NOT pre-fix `* 0.0012` (~8x suppression).
+        let drivers: Vec<AiDriverProfile> = (0..60)
+            .map(|i| AiDriverProfile {
+                name: format!("RetailAI_{i:02}"),
+                codriver: "Co".to_string(),
+                photo_id: i,
+                technique: 4, // pre-fix gave 0.2% FS rate (expected 0.12 / 60 = 0!)
+                temperament: 0,
+                gravel_skill: 2,
+                tarmac_skill: 2,
+                snow_skill: 2,
+                wet_skill: 2,
+                speed: 2,
+                endurance: 4,
+                physical_condition: 9, // > 2 -> eligible for false-start check
+                history_string_id: 0,
+                nationality: 0,
+            })
+            .collect();
+        let rally = SeasonRally {
+            name: "Retail AI Parity".to_string(),
+            setup: SeasonRallySetup {
+                rain_chance: 100.0,
+                ..SeasonRallySetup::default()
+            },
+            stages: vec![SeasonStageSlot {
+                season_tier: 1,
+                stage_index: 0,
+                stage_id: 10,
+                time_of_day: 0,
+                tint_set: 0,
+                hour: 9,
+                minute: 0,
+            }],
+        };
+        let mut camp = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            1,
+            &GameCatalog::default(),
+            &StageParTimes::default(),
+            AiDriverRoster {
+                drivers,
+                ..AiDriverRoster::default()
+            },
+            "Player",
+        );
+        // Ensure wet condition deterministically.
+        camp.itinerary[0].condition = "wet".to_string();
+        camp.record_player_stage_finish(200.0, 0.0, VehicleDamageState::default(), None);
+
+        let fs_count = camp
+            .last_stage_bulletins
+            .iter()
+            .filter(|b| b.kind == AiBulletinKind::FalseStart)
+            .count();
+        assert!(
+            fs_count >= 3,
+            "M10: retail 15% prior_fs=0 false-start rate across 60 drivers should yield >=3 false starts (expected ~9), got {fs_count}"
+        );
+        let mistake_count = camp
+            .last_stage_bulletins
+            .iter()
+            .filter(|b| b.kind != AiBulletinKind::FalseStart)
+            .count();
+        assert!(
+            mistake_count >= 15,
+            "M10: retail direct mistake_table wet lookup across 60 drivers should yield >=15 mistakes, got {mistake_count}"
+        );
     }
 }

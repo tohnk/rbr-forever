@@ -497,7 +497,7 @@ pub struct StageSession {
     outside_assistance_reset_dispatched: bool,
     outside_assistance_flip_started: bool,
     /// Last car local right axis in RH Z-up physics space (for `flip_mode 2/3` side test).
-    last_car_right_phys: Vec3,
+    last_car_forward_phys: Vec3,
     /// True during Championship rally runs so progressive false-start penalties `[10, 15, 30, 600]`
     /// and 4th false-start exclusion apply (`RBR!0x005d0810`, `0x0057954b`).
     pub is_championship_rally: bool,
@@ -728,7 +728,7 @@ impl StageSession {
             outside_assistance_reset_target: None,
             outside_assistance_reset_dispatched: true,
             outside_assistance_flip_started: false,
-            last_car_right_phys: Vec3::X,
+            last_car_forward_phys: Vec3::NEG_Y,
             is_championship_rally: false,
             rally_false_starts_prior: 0,
             stop_control_sphere: None,
@@ -1282,7 +1282,7 @@ impl StageSession {
         let flip_mode = compute_outside_assistance_flip_mode(
             self.rollover_timer_s,
             self.prev_car_pos_phys,
-            self.last_car_right_phys,
+            self.last_car_forward_phys,
             self.projection.nearest_point,
         );
         self.outside_assistance_flip_mode = Some(flip_mode);
@@ -1371,7 +1371,7 @@ impl StageSession {
         let flip_mode = compute_outside_assistance_flip_mode(
             self.rollover_timer_s,
             self.prev_car_pos_phys,
-            self.last_car_right_phys,
+            self.last_car_forward_phys,
             self.projection.nearest_point,
         );
         self.outside_assistance_flip_mode = Some(flip_mode);
@@ -1739,7 +1739,7 @@ impl StageSession {
             } else {
                 self.rollover_timer_s = 0.0;
             }
-            self.last_car_right_phys = vehicle.orientation_phys * Vec3::X;
+            self.last_car_forward_phys = vehicle.orientation_phys * Vec3::NEG_Y;
             if self.control_lock_remaining_s > 0.0 {
                 self.control_lock_remaining_s = (self.control_lock_remaining_s - dt).max(0.0);
             }
@@ -2265,13 +2265,16 @@ fn parse_stage_index(stage_name: &str) -> i32 {
     digits.parse::<i32>().unwrap_or(0)
 }
 
-/// Computes retail car-flip mode (`1` = rollover, `2` = roadside push right, `3` = push left;
+/// Computes retail car-flip mode (`1` = rollover, `2` = roadside push forwards / default,
+/// `3` = roadside push backwards when nose points away from driveline;
 /// `RBR!0x004e8e36..0x004e8e87`, `0x004e7910`).
+///
+/// Provenance: rbr_sse_non4gb:0x004e7910, rbr_sse_non4gb:0x004e8df0
 #[must_use]
 pub fn compute_outside_assistance_flip_mode(
     rollover_timer_s: f32,
     car_pos_phys: Vec3,
-    car_right_phys: Vec3,
+    car_forward_phys: Vec3,
     driveline_pt_phys: Vec3,
 ) -> u8 {
     if rollover_timer_s.is_finite() && rollover_timer_s > 1.0 {
@@ -2279,13 +2282,15 @@ pub fn compute_outside_assistance_flip_mode(
     }
     let offset = car_pos_phys - driveline_pt_phys;
     let dist = offset.length();
+    // `RBR!0x004e79b2..0x004e7a70`: returns `0` iff `dist > 2.0` and `dot(world_fwd, dir) > 0.35`,
+    // else `1`; then `0x004e8e6b` (`neg eax; sbb eax, eax; add eax, 3`) maps `0 -> 3`, `1 -> 2`.
     if dist.is_finite() && dist > 2.0 {
         let dir = offset / dist;
-        if car_right_phys.normalize_or(Vec3::X).dot(dir) > 0.35 {
-            return 2;
+        if car_forward_phys.normalize_or(Vec3::NEG_Y).dot(dir) > 0.35 {
+            return 3;
         }
     }
-    3
+    2
 }
 
 /// Retail `CHUD::UpdateOutsideAssistance` 4.5 s fade envelope (`RBR!0x00576710`):
@@ -2941,14 +2946,14 @@ mod tests {
         assert!(max_fade_before_1s >= 0.99 && min_fade_mid <= 0.01 && max_fade_tail >= 0.99);
         assert_eq!(sess.control_lock_remaining_s, 0.0);
 
-        // 2. Roadside push flip_mode 2 vs 3 by driveline side.
+        // 2. Roadside push flip_mode 3 (nose away from road) vs 2 (nose toward road / dist <= 2 m).
         assert_eq!(
-            compute_outside_assistance_flip_mode(0.0, Vec3::new(4.0, 0.0, 0.0), Vec3::X, Vec3::ZERO),
-            2
+            compute_outside_assistance_flip_mode(0.0, Vec3::new(0.0, -4.0, 0.0), Vec3::NEG_Y, Vec3::ZERO),
+            3
         );
         assert_eq!(
-            compute_outside_assistance_flip_mode(0.0, Vec3::new(-4.0, 0.0, 0.0), Vec3::X, Vec3::ZERO),
-            3
+            compute_outside_assistance_flip_mode(0.0, Vec3::new(0.0, 4.0, 0.0), Vec3::NEG_Y, Vec3::ZERO),
+            2
         );
 
         // 3. Rescue Helicopter Champion tier: 24.0 s countdown, 30 s control lock, retail
@@ -3193,6 +3198,95 @@ mod tests {
         assert!(
             !sess.wrong_way_active,
             "noWrongWay=1 must suppress wrong_way_active on classic stages"
+        );
+    }
+
+    #[test]
+    fn stage1b1_m9_outside_assistance_flip_mode_uses_body_forward_and_retail_polarity() {
+        // Retail `RBR!0x004e7910` + `0x004e8e6b` (`neg eax; sbb eax, eax; add eax, 3`):
+        // - `dist <= 2.0` -> `0x004e7910` returns `1` -> `flip_mode = 2`.
+        assert_eq!(
+            compute_outside_assistance_flip_mode(0.0, Vec3::new(1.0, 0.0, 0.0), Vec3::NEG_Y, Vec3::ZERO),
+            2,
+            "M9: dist <= 2.0 must return flip_mode 2 (push forward)"
+        );
+        // - `dist > 2.0` with car nose (`Vec3::NEG_Y`) pointing directly away from driveline
+        //   (`offset = (0, -5, 0)`, `dot(NEG_Y, NEG_Y) = +1.0 > 0.35`): `0x004e7910` returns `0` -> `flip_mode = 3`.
+        assert_eq!(
+            compute_outside_assistance_flip_mode(0.0, Vec3::new(0.0, -5.0, 0.0), Vec3::NEG_Y, Vec3::ZERO),
+            3,
+            "M9: nose pointing away from road (dot > 0.35) must return flip_mode 3 (push backwards)"
+        );
+        // - `dist > 2.0` with car nose (`Vec3::NEG_Y`) pointing toward driveline
+        //   (`offset = (0, +5, 0)`, `dot(NEG_Y, Y) = -1.0 <= 0.35`): `0x004e7910` returns `1` -> `flip_mode = 2`.
+        assert_eq!(
+            compute_outside_assistance_flip_mode(0.0, Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, Vec3::ZERO),
+            2,
+            "M9: nose pointing toward road (dot <= 0.35) must return flip_mode 2 (push forwards)"
+        );
+
+        // Live `StageSession` seam: verify `StageSession::update` tracks `orientation_phys * Vec3::NEG_Y`
+        // (body-forward, NOT body-left `Vec3::X`)!
+        let samples: Vec<DrivelineSample> = (0..=60)
+            .map(|i| DrivelineSample {
+                distance_m: i as f32 * 10.0,
+                position: Vec3::new(0.0, -(i as f32 * 10.0), 0.0),
+                tangent: Vec3::new(0.0, -1.0, 0.0),
+            })
+            .collect();
+        let dl = DrivelineTrack::from_samples(samples);
+        let markers = DlsStageMarkers {
+            start_m: 10.0,
+            split1_m: Some(200.0),
+            split2_m: Some(400.0),
+            finish_m: 580.0,
+            stop_control_m: None,
+        };
+        let cat = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
+        let sched = PaceNoteScheduler::new(Vec::new(), cat);
+        let mut sess = StageSession::from_parts(
+            "flip_mode_test".to_string(),
+            10,
+            dl,
+            markers,
+            sched,
+            Vec3::new(0.0, -10.0, 0.0),
+            true,
+        );
+        // Driveline runs along -Y at x=0. Place car at x=+5 (offset = (+5, 0, 0) away from road).
+        // Yaw car +90 deg (`Quat::from_rotation_z(+FRAC_PI_2)`): body-forward `rot * NEG_Y = (+1, 0, 0)`
+        // points directly AWAY from road (`dot = +1.0 > 0.35`) -> must select `flip_mode == 3`!
+        sess.phase = StagePhase::Running;
+        sess.race_time_s = 10.0;
+        let mut v_away = VehicleState {
+            cog_pos_phys: Vec3::new(5.0, -15.0, 0.0),
+            orientation_phys: glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            linear_vel_phys: Vec3::ZERO,
+            ..VehicleState::default()
+        };
+        v_away.wheels.iter_mut().for_each(|w| w.grounded = true);
+        let _ = sess.update(&v_away, &CarInputs::default(), 0.02);
+        assert!(
+            sess.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some(),
+            "CFH must succeed once running past min race time"
+        );
+        assert_eq!(
+            sess.outside_assistance_flip_mode,
+            Some(3),
+            "M9: StageSession CFH with nose pointing away from road must select flip_mode 3"
+        );
+        // Now rotate 180 deg (`Quat::from_rotation_z(-FRAC_PI_2)` -> nose pointing TOWARD road `(-1,0,0)`):
+        // must select `flip_mode == 2`!
+        sess.reset();
+        sess.phase = StagePhase::Running;
+        sess.race_time_s = 10.0;
+        v_away.orientation_phys = glam::Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
+        let _ = sess.update(&v_away, &CarInputs::default(), 0.02);
+        assert!(sess.trigger_call_for_help_at_velocity(Vec3::ZERO).is_some());
+        assert_eq!(
+            sess.outside_assistance_flip_mode,
+            Some(2),
+            "M9: StageSession CFH with nose pointing toward road must select flip_mode 2"
         );
     }
 }

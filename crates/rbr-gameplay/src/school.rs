@@ -509,6 +509,16 @@ impl SchoolTriggerSession {
         }
     }
 
+    /// Records an event-driven off-stage / course-boundary abort (`RBR!0x004984d0` / `0x004984e0`
+    /// setting `[school+0x48] = 1`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004984d0, rbr_sse_non4gb:0x004984e0
+    pub fn record_retire_boundary_abort(&mut self) {
+        if self.failed_reason.is_none() {
+            self.failed_reason = Some("LEFT SCHOOL COURSE BOUNDARY".to_string());
+        }
+    }
+
     /// Updates scripted Rally School gate criteria each frame from speed, yaw, and handbrake.
     pub fn update(
         &mut self,
@@ -633,8 +643,9 @@ impl SchoolTriggerSession {
         };
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
 
-        // Retail `RBR!0x00499033..0x004990c9` + `0x00497b10`: L-infinity norm strictly `< 2.0 m`
-        // for B1 (idx 0) and A5 (idx 10); for other lessons retail leaves `offset_linf = 0.0`.
+        // Retail `RBR!0x00499033..0x004990c9` + `0x00497b10`: initializes `offset_linf = 0.0` and
+        // computes L-infinity norm strictly `< 2.0 m` ONLY for B1 (idx 0) and A5 (idx 10); for all
+        // other lessons with type-4 stop gates (`B3`, `A6`), `2.0 > 0.0` holds unconditionally.
         let yard_stop_position_ok = if self.requires_yard_stop_linf_2m {
             spline_offset_phys.is_some_and(|[dx, dy, dz]| {
                 dx.is_finite()
@@ -643,7 +654,7 @@ impl SchoolTriggerSession {
                     && dx.abs().max(dy.abs()).max(dz.abs()) < 2.0
             })
         } else {
-            !off_track
+            true
         };
 
         self.peak_speed_kmh = self.peak_speed_kmh.max(speed_kmh);
@@ -672,7 +683,7 @@ impl SchoolTriggerSession {
                     // Exact retail control & speed predicates (`0x00498bb0` & `0x00498e10`):
                     // types 1/6 -> brake (+0x4), types 2/7 -> throttle (+0x0),
                     // types 3/8 -> handbrake (+0x8, ONLY handbrake!),
-                    // type 4 -> speed <= 1 km/h AND (L-inf < 2.0 m on B1/A5, else !off_track),
+                    // type 4 -> speed <= 1 km/h AND (L-inf < 2.0 m on B1/A5, else unconditional),
                     // type 5 -> speed <= 1 km/h.
                     let triggered = match g.gate_type {
                         1 | 6 => brake > 0.04,
@@ -734,11 +745,12 @@ impl SchoolTriggerSession {
             self.brake_stop_completed = true;
         }
 
+        // Retail `CSchoolExercise` (`RBR!0x004982e0`, `0x004984d0`/`0x004984e0`) has NO synthetic
+        // driveline lateral-offset failure timer; `[school+0x48]` is set only by off-stage/retire
+        // boundary events (`record_retire_boundary_abort`). Keep tracking `off_track_time_s` for
+        // telemetry/HUD diagnostics only.
         if off_track {
             self.off_track_time_s += dt;
-            if self.off_track_time_s > self.max_off_track_s && self.failed_reason.is_none() {
-                self.failed_reason = Some("LEFT SCHOOL COURSE BOUNDARY".to_string());
-            }
         }
     }
 
@@ -1377,5 +1389,60 @@ mod tests {
             .expect("B6 instructor ghost falls back to rse5.arp");
         assert_eq!(b6_ghost.frames.len(), 1181);
         assert!((b6_ghost.duration_s() - 94.40).abs() < 0.05);
+    }
+
+    #[test]
+    fn stage1b1_m12_m13_school_non_b1_a5_stop_gate_and_no_synthetic_offtrack_timer() {
+        let school = RallySchoolCurriculum::build(None);
+        // M12: `B3` (lesson idx 2, NOT B1/A5) has a type-4 stop gate; retail `RBR!0x00499038..0x004990c9`
+        // leaves `offset_linf = 0.0` for non-B1/A5 lessons so stopping inside the gate window passes
+        // even when `off_track = true`!
+        let b3 = school.lessons.iter().find(|l| l.code == "B3").expect("B3");
+        let mut tr_b3 = SchoolTriggerSession::for_lesson(b3);
+        let ex_b3 = tr_b3.exercise.clone().expect("B3 must have embedded exercise");
+        let stop_gate = ex_b3
+            .gates
+            .iter()
+            .find(|g| g.gate_type == 4)
+            .expect("B3 must have a type-4 stop gate");
+        let gate_d = stop_gate.distance_m;
+
+        // First drive 5.0 s with `off_track = true` (M13): retail has NO synthetic 4.5 s lateral
+        // off-track failure timer (`[school+0x48]` is event-driven only via `0x004984d0`/`0x004984e0`).
+        for _ in 0..50 {
+            tr_b3.update_with_pose_inputs(
+                60.0,
+                0.0,
+                0.5,
+                0.0,
+                0.0,
+                Some(gate_d - 30.0),
+                None,
+                true,
+                0.1,
+            );
+        }
+        assert!(
+            tr_b3.failed_reason.is_none(),
+            "M13: driving 5.0 s off-centerline must NOT trigger synthetic 4.5 s failure timer, got {:?}",
+            tr_b3.failed_reason
+        );
+
+        // Now stop inside B3's type-4 stop gate with `off_track = true` (M12).
+        tr_b3.update_with_pose_inputs(
+            0.5,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            Some(gate_d),
+            None,
+            true,
+            0.1,
+        );
+        assert!(
+            tr_b3.brake_stop_completed,
+            "M12: non-B1/A5 type-4 stop gate (B3) must complete at speed<=1 km/h regardless of off_track"
+        );
     }
 }
