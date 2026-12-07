@@ -1566,7 +1566,10 @@ impl RepairPartNode {
     }
 
     /// Recursive base repair duration in seconds across this node and its entire descendant subtree
-    /// (`RBR!0x005b0a50` `Ma50`: unmounting children first, repairing node, remounting node + children).
+    /// (`RBR!0x005b0b50` `GetEstimatedSubtreeRepairTime`: unmounting children first, repairing node,
+    /// remounting node + children unconditionally).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b0b50
     #[must_use]
     pub fn subtree_base_repair_time_s(&self) -> f32 {
         let mut total = self.base_repair_time_s();
@@ -1604,8 +1607,10 @@ impl RepairPartNode {
         if scaled.is_finite() { scaled } else { f32::MAX }
     }
 
-    /// Computes hierarchical subtree scaled repair time in seconds (`RBR!0x005b0a50` + `0x005b0dc0`):
+    /// Computes hierarchical subtree scaled repair time in seconds (`RBR!0x005b0b50` + `0x005b0dc0`):
     /// sums `unmount + mount` across this node and all descendants scaled by `skill_mul * crew_mul`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b0b50, rbr_sse_non4gb:0x005b0dc0
     #[must_use]
     pub fn subtree_scaled_repair_time_s(
         &self,

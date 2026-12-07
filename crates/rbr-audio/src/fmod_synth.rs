@@ -5221,34 +5221,42 @@ impl FmodBankSynth {
         }
 
         // Discrete view-specific stereo+DSP runtimes (`gear_int/ext`, `backfire_int/ext`, `blowoff_int/ext`)
-        // honoring daemon `0x14000a4f0` view-specific pause lifetime independently of whether the
-        // opposite camera view has playable samples (freeze inactive view's cursor & DSP tail!).
+        // honoring daemon `0x14000a4f0` (`0x14000a799..0x14000a9cf`):
+        // - `gear_int/ext` pause only on inactive view.
+        // - `backfire_int/ext` & `blowoff_int/ext` pause on BOTH inactive view AND `engine_paused`
+        //   (`!params.engine_running`, freezing phase & DSP tail immediately on stall/crank).
         if int_mix > 1e-4 {
-            for rt in [
-                self.gear_int_rt.as_mut(),
-                self.backfire_int_rt.as_mut(),
-                self.blowoff_int_rt.as_mut(),
-            ]
-            .into_iter()
-            .flatten()
-            {
+            if let Some(rt) = self.gear_int_rt.as_mut() {
                 let (l, r) = rt.next_stereo_sample(sr, doppler);
                 mix_l += l * int_mix;
                 mix_r += r * int_mix;
             }
+            if !engine_paused {
+                for rt in [self.backfire_int_rt.as_mut(), self.blowoff_int_rt.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let (l, r) = rt.next_stereo_sample(sr, doppler);
+                    mix_l += l * int_mix;
+                    mix_r += r * int_mix;
+                }
+            }
         }
         if ext_mix > 1e-4 {
-            for rt in [
-                self.gear_ext_rt.as_mut(),
-                self.backfire_ext_rt.as_mut(),
-                self.blowoff_ext_rt.as_mut(),
-            ]
-            .into_iter()
-            .flatten()
-            {
+            if let Some(rt) = self.gear_ext_rt.as_mut() {
                 let (l, r) = rt.next_stereo_sample(sr, doppler);
                 mix_l += l * ext_mix;
                 mix_r += r * ext_mix;
+            }
+            if !engine_paused {
+                for rt in [self.backfire_ext_rt.as_mut(), self.blowoff_ext_rt.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let (l, r) = rt.next_stereo_sample(sr, doppler);
+                    mix_l += l * ext_mix;
+                    mix_r += r * ext_mix;
+                }
             }
         }
 
@@ -5635,6 +5643,112 @@ mod unsorted_lookup_tests {
         assert!(
             tail_peak > 0.01,
             "A-5: preserved master convolution FDL tail must emerge when wet ramps up (peak={tail_peak:.5})"
+        );
+    }
+
+    #[test]
+    fn stage1b1_m6_discrete_blowoff_and_backfire_pause_when_engine_not_running() {
+        let sr = 48_000.0f32;
+        let samples: Vec<f32> = (0..4096)
+            .map(|i| 0.5 * ((i as f32 / sr) * 600.0 * std::f32::consts::TAU).sin())
+            .collect();
+        let mut pool = HashMap::new();
+        pool.insert(
+            (0usize, 0usize),
+            Arc::new(FmodPcmLoop::from_mono(48_000, samples).expect("pcm")),
+        );
+        let make_rt = |path: &str| -> FmodDiscreteRuntime {
+            let graph = FmodEventGraph {
+                guid: FmodGuid([7; 16]),
+                path: path.into(),
+                fluctuation_length_s: 0.0,
+                instruments: vec![FmodLayerInstrument {
+                    samples: vec![rbr_formats::fmod_studio::FmodSampleRef {
+                        snd_index: 0,
+                        sample_index: 0,
+                        sample_name: "pop".into(),
+                        weight: 100.0,
+                        volume_db: 0.0,
+                        pitch_semitones: 0.0,
+                    }],
+                    is_playlist: false,
+                    range_gates: Vec::new(),
+                    looping: false,
+                    loop_count: 0,
+                    base_volume_db: 0.0,
+                    base_pitch_semitones: 0.0,
+                    autopitch_param: None,
+                    autopitch_root: 0.0,
+                    fade_curves: Vec::new(),
+                    volume_db_curves: Vec::new(),
+                    gain_paths: Vec::new(),
+                    output_bus: FmodGuid::default(),
+                    has_authored_routing: false,
+                    pitch_semitone_curves: Vec::new(),
+                    probability_pct: 100.0,
+                }],
+                bus_effects: Vec::new(),
+                track_buses: Vec::new(),
+                return_buses: Vec::new(),
+                master_pre_effects: Vec::new(),
+                master_post_effects: Vec::new(),
+            };
+            FmodDiscreteRuntime::from_graph(&graph, &pool, sr).expect("runtime")
+        };
+
+        let mut bank = FmodBankSynth {
+            bank_name: "test".into(),
+            master_volume: 1.0,
+            engine_int: None,
+            engine_ext: None,
+            turbo: None,
+            transmission: None,
+            wind: None,
+            ignition: None,
+            wheels: [None, None, None, None],
+            gear_int_rt: None,
+            gear_ext_rt: None,
+            backfire_int_rt: Some(make_rt("event:/backfire_int")),
+            backfire_ext_rt: None,
+            blowoff_int_rt: Some(make_rt("event:/blowoff_int")),
+            blowoff_ext_rt: None,
+            last_gear_idx: 2,
+            pending_accepted_shift: None,
+            discrete_rng: 1,
+            last_eval: FmodEvalParams::default(),
+            smooth_int_mix: 1.0,
+            control_countdown: 0,
+        };
+        let p_run = AudioVehicleParams {
+            engine_rpm: 4500.0,
+            throttle: 0.5,
+            interior_view: true,
+            engine_running: true,
+            ..AudioVehicleParams::default()
+        };
+        let eval_p = FmodEvalParams::default();
+        bank.blowoff_int_rt.as_mut().unwrap().trigger(&eval_p, 0.0, 1.0);
+        bank.backfire_int_rt.as_mut().unwrap().trigger(&eval_p, 0.0, 1.0);
+
+        let mut peak_running = 0.0f32;
+        for _ in 0..64 {
+            let (l, r) = bank.next_stereo_sample(&p_run, sr, 1.0);
+            peak_running = peak_running.max(l.abs()).max(r.abs());
+        }
+        assert!(peak_running > 0.05, "blowoff/backfire must sound while running");
+
+        let p_stopped = AudioVehicleParams {
+            engine_running: false,
+            ..p_run
+        };
+        let mut peak_stopped = 0.0f32;
+        for _ in 0..128 {
+            let (l, r) = bank.next_stereo_sample(&p_stopped, sr, 1.0);
+            peak_stopped = peak_stopped.max(l.abs()).max(r.abs());
+        }
+        assert_eq!(
+            peak_stopped, 0.0,
+            "M6: blowoff_int & backfire_int must pause/silence immediately when !engine_running"
         );
     }
 }

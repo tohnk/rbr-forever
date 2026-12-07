@@ -76,10 +76,16 @@ pub struct ReplayDrivelineCursor {
     pub snapped_ahead_idx: Option<usize>,
 }
 
-/// Ordered stage driveline polyline loaded from `.lbs` (primary) or `.trk` (fallback).
+/// Ordered stage driveline spline loaded from `.lbs` (primary) or `.trk` (fallback).
+///
+/// Preserves raw retail cubic Hermite tangents (`RBR!0x0050a650`, `ngp_dll:0x10016ae0`) alongside
+/// unit forward tangents for callers inspecting `samples()`.
 #[derive(Debug, Clone)]
 pub struct DrivelineTrack {
     samples: Vec<DrivelineSample>,
+    /// Raw retail Hermite tangents (`m_i`, in meters per unit segment parameter) preserved from
+    /// `.lbs`/`.trk` or explicit Hermite inputs; empty when inputs carry unit tangents only.
+    raw_hermite_tangents: Vec<Vec3>,
 }
 
 impl DrivelineTrack {
@@ -137,6 +143,7 @@ impl DrivelineTrack {
 
         Self {
             samples: Vec::new(),
+            raw_hermite_tangents: Vec::new(),
         }
     }
 
@@ -160,9 +167,35 @@ impl DrivelineTrack {
                 }
             }
 
+            // Capture raw tangents before normalizing `samples[i].tangent`. Retail `.lbs`/`.trk`
+            // drivelines store unnormalized cubic Hermite tangents `m_i` scaled to segment length,
+            // whereas BTB `driveline.ini` and synthetic unit-tangent inputs carry `|t| ≈ 1.0`.
+            let has_raw_hermite = samples.iter().any(|s| {
+                s.tangent.is_finite()
+                    && s.tangent.length() > 1e-3
+                    && (s.tangent.length() - 1.0).abs() > 0.05
+            });
+            let raw_hermite_tangents = if has_raw_hermite {
+                samples
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        if s.tangent.is_finite() && s.tangent.length_squared() >= 1e-4 {
+                            s.tangent
+                        } else if i + 1 < samples.len() {
+                            samples[i + 1].position - s.position
+                        } else {
+                            s.position - samples[i - 1].position
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
             // Ensure every sample has a valid normalized forward tangent.
             for i in 0..samples.len() {
-                if samples[i].tangent.length_squared() < 1e-4 {
+                if !samples[i].tangent.is_finite() || samples[i].tangent.length_squared() < 1e-4 {
                     let dir = if i + 1 < samples.len() {
                         samples[i + 1].position - samples[i].position
                     } else {
@@ -173,8 +206,15 @@ impl DrivelineTrack {
                     samples[i].tangent = samples[i].tangent.normalize();
                 }
             }
+            return Self {
+                samples,
+                raw_hermite_tangents,
+            };
         }
-        Self { samples }
+        Self {
+            samples,
+            raw_hermite_tangents: Vec::new(),
+        }
     }
 
     #[must_use]
@@ -805,23 +845,35 @@ impl DrivelineTrack {
 
             let ab = b.position - a.position;
             let ab_len_sq = ab.length_squared();
-            let t = if ab_len_sq > 1e-6 {
+            let mut t = if ab_len_sq > 1e-6 {
                 ((pos_phys - a.position).dot(ab) / ab_len_sq).clamp(t_min, t_max)
             } else {
                 t_min
             };
-            let pt = a.position + ab * t;
+            // Refine onto the exact retail cubic Hermite segment (`RBR!0x0050a650` /
+            // `ngp_dll:0x10016ae0`) via 2 Gauss-Newton steps (exact no-op on straight segments).
+            let (mut pt, mut seg_dir) = self.eval_hermite_segment(i, t);
+            for _ in 0..2 {
+                let deriv = self.eval_hermite_deriv(i, t);
+                let d_sq = deriv.length_squared();
+                if d_sq > 1e-6 {
+                    let step = (pos_phys - pt).dot(deriv) / d_sq;
+                    let next_t = (t + step).clamp(t_min, t_max);
+                    if (next_t - t).abs() < 1e-5 {
+                        break;
+                    }
+                    t = next_t;
+                    let eval = self.eval_hermite_segment(i, t);
+                    pt = eval.0;
+                    seg_dir = eval.1;
+                }
+            }
             let diff = pos_phys - pt;
             // Weight XY strongly while still respecting Z for overpasses/hairpin switchbacks.
             let dist_sq = diff.x * diff.x + diff.y * diff.y + 0.35 * diff.z * diff.z;
             if dist_sq < best_dist_sq {
                 best_dist_sq = dist_sq;
                 let horiz_off = (diff.x * diff.x + diff.y * diff.y).sqrt();
-                let seg_dir = if ab_len_sq > 1e-6 {
-                    ab.normalize()
-                } else {
-                    a.tangent.lerp(b.tangent, t).normalize_or(Vec3::NEG_Y)
-                };
                 best = DrivelineProjection {
                     distance_m: a.distance_m + seg_span * t,
                     nearest_point: pt,
@@ -836,7 +888,53 @@ impl DrivelineTrack {
         best
     }
 
-    /// Interpolates `(position_phys, forward_tangent_phys)` at an exact driveline distance (m).
+    /// Evaluates segment `idx` at parameter `u ∈ [0, 1]` using the exact retail cubic Hermite
+    /// basis (`RBR!0x0050a650`, `ngp_dll:0x10016ae0`):
+    /// `a = 2p0 - 2p1 + m0 + m1`, `b = -3p0 + 3p1 - 2m0 - m1`, `c = m0`, `d = p0`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0050a650, ngp_dll:0x10016ae0
+    #[inline]
+    fn hermite_coeffs(&self, idx: usize) -> (Vec3, Vec3, Vec3, Vec3) {
+        let p0 = self.samples[idx].position;
+        let p1 = self.samples[idx + 1].position;
+        let (m0, m1) = if self.raw_hermite_tangents.len() == self.samples.len() {
+            (
+                self.raw_hermite_tangents[idx],
+                self.raw_hermite_tangents[idx + 1],
+            )
+        } else {
+            let chord_len = (p1 - p0).length();
+            (
+                self.samples[idx].tangent * chord_len,
+                self.samples[idx + 1].tangent * chord_len,
+            )
+        };
+        let a = 2.0 * p0 - 2.0 * p1 + m0 + m1;
+        let b = -3.0 * p0 + 3.0 * p1 - 2.0 * m0 - m1;
+        (a, b, m0, p0)
+    }
+
+    #[inline]
+    fn eval_hermite_deriv(&self, idx: usize, u: f32) -> Vec3 {
+        let (a, b, c, _) = self.hermite_coeffs(idx);
+        (3.0 * a * u + 2.0 * b) * u + c
+    }
+
+    #[inline]
+    fn eval_hermite_segment(&self, idx: usize, u: f32) -> (Vec3, Vec3) {
+        let (a, b, c, d) = self.hermite_coeffs(idx);
+        let pos = ((a * u + b) * u + c) * u + d;
+        let deriv = (3.0 * a * u + 2.0 * b) * u + c;
+        let chord_dir = (self.samples[idx + 1].position - d)
+            .normalize_or(self.samples[idx].tangent.normalize_or(Vec3::NEG_Y));
+        let fwd = deriv.normalize_or(chord_dir);
+        (pos, fwd)
+    }
+
+    /// Interpolates `(position_phys, forward_tangent_phys)` at an exact driveline distance (m)
+    /// via retail cubic Hermite spline evaluation (`RBR!0x0050a650`, `ngp_dll:0x10016ae0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0050a650, ngp_dll:0x10016ae0
     #[must_use]
     pub fn sample_at_distance(&self, dist_m: f32) -> Option<(Vec3, Vec3)> {
         if self.samples.is_empty() {
@@ -855,13 +953,48 @@ impl DrivelineTrack {
             .samples
             .partition_point(|s| s.distance_m < dist_m)
             .saturating_sub(1);
+        let next_idx = (idx + 1).min(self.samples.len() - 1);
+        if next_idx == idx {
+            let s = self.samples[idx];
+            return Some((s.position, s.tangent.normalize_or(Vec3::NEG_Y)));
+        }
         let a = self.samples[idx];
-        let b = self.samples[(idx + 1).min(self.samples.len() - 1)];
+        let b = self.samples[next_idx];
         let span = (b.distance_m - a.distance_m).max(1e-5);
         let t = ((dist_m - a.distance_m) / span).clamp(0.0, 1.0);
-        let pos = a.position.lerp(b.position, t);
-        let fwd = (b.position - a.position)
-            .normalize_or(a.tangent.lerp(b.tangent, t).normalize_or(Vec3::NEG_Y));
-        Some((pos, fwd))
+        Some(self.eval_hermite_segment(idx, t))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage1b1_l5_driveline_evaluates_retail_cubic_hermite_spline() {
+        // Retail `RBR!0x0050a650` / `ngp_dll:0x10016ae0` evaluate driveline segments via cubic
+        // Hermite (`a = 2p0 - 2p1 + m0 + m1`, `b = -3p0 + 3p1 - 2m0 - m1`, `c = m0`, `d = p0`).
+        // A 90-degree curve segment with `p0=(0,0,0)`, `p1=(10,-10,0)` and perpendicular tangents
+        // `m0=(0,-14.142136,0)`, `m1=(14.142136,0,0)` bows outward at `u=0.5` to `(3.232,-6.768,0)`,
+        // strictly off the linear chord midpoint `(5,-5,0)`.
+        let l = (10.0_f32 * 10.0 + 10.0 * 10.0).sqrt();
+        let dl = DrivelineTrack::from_samples(vec![
+            DrivelineSample {
+                position: Vec3::new(0.0, 0.0, 0.0),
+                tangent: Vec3::new(0.0, -l, 0.0),
+                distance_m: 0.0,
+            },
+            DrivelineSample {
+                position: Vec3::new(10.0, -10.0, 0.0),
+                tangent: Vec3::new(l, 0.0, 0.0),
+                distance_m: 15.708,
+            },
+        ]);
+        let (mid_pos, _mid_fwd) = dl.sample_at_distance(15.708 * 0.5).expect("midpoint");
+        let expected_mid = Vec3::new(5.0 - 0.125 * l, -5.0 - 0.125 * l, 0.0);
+        assert!(
+            (mid_pos - expected_mid).length() < 1e-2,
+            "L5: driveline midpoint must follow retail cubic Hermite {expected_mid:?}, got {mid_pos:?}"
+        );
     }
 }

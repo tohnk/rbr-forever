@@ -23,7 +23,7 @@ pub const CALLOUT_DISTANCE_NOTE_ID: u32 = 0x0ff6;
 /// (`RBR!0x004b663f`).
 pub const DISTANCE_CALL_NOTE_ID: u32 = 13;
 
-/// Default retail co-driver callout lead time in seconds (`RBR!0x00477ff0`, `DAT_01660b74 = 4.0`).
+/// Default retail co-driver callout lead time in seconds (`RBR!0x004783b0`, `DAT_01660b74 = 4.0`).
 pub const DEFAULT_CALLOUT_LEAD_S: f32 = 4.0;
 
 /// Retail `CPaceNoteHandler` `NO_INTO` next-note IDs that suppress trailing `INTO`/`ONTO` (`0x004b6650`).
@@ -161,7 +161,7 @@ pub struct PaceNoteScheduler {
     /// Car driveline distance at which each note was fired (`None` if unfired/re-armed).
     fired_at_dist_m: Vec<Option<f32>>,
     catalog: PaceNoteCatalog,
-    /// Co-driver callout lead time in seconds (`RBR!0x00477ff0` `DAT_01660b74`, default `4.0 s`).
+    /// Co-driver callout lead time in seconds (`RBR!0x004783b0` `DAT_01660b74`, default `4.0 s`).
     callout_lead_s: f32,
     next_idx: usize,
     prev_dist_m: Option<f32>,
@@ -355,11 +355,13 @@ impl PaceNoteScheduler {
         (next_gap_m, next_link)
     }
 
-    /// Adjusts the co-driver callout lead time (`0.5..=8.0 s`, matching `RBR!0x004783b0`
-    /// `DAT_01660b74`, `0.5 s` per square).
+    /// Adjusts the co-driver callout lead time (`0.05..=8.0 s`, matching `RBR!0x0056d968` /
+    /// `0x00596868` `DAT_01660b74` UI slider bounds: min `0.05 s`, max `8.0 s`, step `0.5 s`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0056d968, rbr_sse_non4gb:0x004783b0
     pub fn set_callout_lead_s(&mut self, lead_s: f32) {
         if lead_s.is_finite() {
-            self.callout_lead_s = lead_s.clamp(0.5, 8.0);
+            self.callout_lead_s = lead_s.clamp(0.05, 8.0);
         }
     }
 
@@ -824,7 +826,7 @@ impl PaceNoteScheduler {
     /// Advances the scheduler for the car's current driveline distance and driveline-tangent speed
     /// (`dot150`, m/s), returning any newly triggered pacenotes (and their `.ogg` voice clip lists).
     ///
-    /// Provenance: rbr_sse_non4gb:0x00477ff0, rbr_sse_non4gb:0x00476bf0, rbr_sse_non4gb:0x004b5760, rbr_sse_non4gb:0x004b663f
+    /// Provenance: rbr_sse_non4gb:0x004783b0, rbr_sse_non4gb:0x00476bf0, rbr_sse_non4gb:0x004b5760, rbr_sse_non4gb:0x004b663f
     pub fn update(
         &mut self,
         current_dist_m: f32,
@@ -838,7 +840,7 @@ impl PaceNoteScheduler {
         let speed_mps = if speed_mps.is_finite() { speed_mps } else { 0.0 };
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
 
-        // Retail `RBR!0x00477ff0` + `PaceNote.dll!0x10033535..0x10033598`: speed-proportional
+        // Retail `RBR!0x004783b0` (`0x0047883a`) + `PaceNote.dll!0x10033535..0x10033598`: speed-proportional
         // lookahead modulated by active dynamic control notes (`0x0fea`/`0x0ff5`/`0x0ff6`).
         let initial_lead_m = self.current_effective_lead_m(speed_mps);
 
@@ -1519,6 +1521,25 @@ mod tests {
             keep_mid.hud_note.next_link,
             Some(PaceNoteLink::Into),
             "D1-R1: KEEP MIDDLE 8 m before FIVE RIGHT must emit INTO link"
+        );
+    }
+
+    #[test]
+    fn stage1b1_l7_callout_lead_accepts_retail_0_05s_minimum() {
+        // Retail `RBR!0x0056d968` (`DAT_01660b74` slider): min = `0.05 s`, max = `8.0 s`, step = `0.5 s`.
+        let cat = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
+        let mut sched = PaceNoteScheduler::new(Vec::new(), cat);
+        sched.set_callout_lead_s(0.05);
+        assert!(
+            (sched.callout_lead_s() - 0.05).abs() < 1e-6,
+            "L7: set_callout_lead_s(0.05) must accept retail 0.05 s minimum, got {}",
+            sched.callout_lead_s()
+        );
+        sched.set_callout_lead_s(0.01);
+        assert!(
+            (sched.callout_lead_s() - 0.05).abs() < 1e-6,
+            "L7: sub-minimum lead must clamp to 0.05 s, got {}",
+            sched.callout_lead_s()
         );
     }
 }

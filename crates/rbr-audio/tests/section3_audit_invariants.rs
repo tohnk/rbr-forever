@@ -3566,7 +3566,7 @@ fn r3_closes_all_six_signoff_r2_findings() {
             engine_running: false,
             wind_ambient: 0.0,
             gravel_debris_rate: 1.0,
-            camera_distance_m: 2.0, // within `[SOUNDDEF::GRAVEL]` MinDistance = 3.0 m
+            camera_distance_m: 1.0, // within retail `CGravelSnd::Update` (`0x004d7535`) MinDistance = 1.0 m
             master_volume: 1.0,
             ..AudioVehicleParams::default()
         });
@@ -3612,8 +3612,8 @@ fn r3_closes_all_six_signoff_r2_findings() {
         let render_backfire_at = |dist_m: f32, cone_deg: f32| {
             let mut synth = FmodBankSynth::load(&root, &resolved).unwrap().0;
             let p = AudioVehicleParams {
-                engine_rpm: 0.0,
-                engine_running: false,
+                engine_rpm: 4000.0,
+                engine_running: true,
                 starter_active: false,
                 interior_view: false,
                 camera_distance_m: dist_m,
@@ -3621,13 +3621,15 @@ fn r3_closes_all_six_signoff_r2_findings() {
                 ..AudioVehicleParams::default()
             };
             synth.sync_listener_from_params(&p);
+            let mut base = synth.clone();
             assert!(synth.trigger_backfire(false, 1.0, 0.5, 0.25));
-            let mut out = Vec::with_capacity(8_000);
+            let mut diff = Vec::with_capacity(8_000);
             for _ in 0..8_000 {
                 let (l, r) = synth.next_stereo_sample(&p, 48_000.0, 1.0);
-                out.push(0.5 * (l + r));
+                let (bl, br) = base.next_stereo_sample(&p, 48_000.0, 1.0);
+                diff.push(0.5 * ((l - bl) + (r - br)));
             }
-            rms(&out)
+            rms(&diff)
         };
         let near_rms = render_backfire_at(5.0, 0.0);
         let far_rms = render_backfire_at(500.0, 170.0);
@@ -3637,31 +3639,50 @@ fn r3_closes_all_six_signoff_r2_findings() {
         );
 
         // Also test via full `AudioEngine` pipeline (`update_vehicle_with_camera` + `ExhaustBackfire`).
-        let mut ae_far = AudioEngine::new_for_slot(&root, None, "Exige_S_RGT", true);
-        let mut ae_near = AudioEngine::new_for_slot(&root, None, "Exige_S_RGT", true);
-        assert!(
-            ae_near
-                .fmod_bank
-                .as_ref()
-                .is_some_and(|b| b.bank_name.eq_ignore_ascii_case("Exige_S_RGT.bank")),
-            "expected Exige_S_RGT.bank, got {:?}",
-            ae_near.fmod_bank
-        );
-        ae_far.set_environment_audio(0.0, 0.0, 0.0);
-        ae_near.set_environment_audio(0.0, 0.0, 0.0);
-        let v_off = VehicleState {
-            engine_rpm: 0.0,
-            stalled: true,
-            starter_active: false,
-            gear_idx: 1,
-            ..VehicleState::default()
+        let run_exige_ae = |dist_m: f32, cone_deg: f32| {
+            let mut ae_trig = AudioEngine::new_for_slot(&root, None, "Exige_S_RGT", true);
+            let mut ae_base = AudioEngine::new_for_slot(&root, None, "Exige_S_RGT", true);
+            assert!(
+                ae_trig
+                    .fmod_bank
+                    .as_ref()
+                    .is_some_and(|b| b.bank_name.eq_ignore_ascii_case("Exige_S_RGT.bank")),
+                "expected Exige_S_RGT.bank, got {:?}",
+                ae_trig.fmod_bank
+            );
+            ae_trig.set_environment_audio(0.0, 0.0, 0.0);
+            ae_base.set_environment_audio(0.0, 0.0, 0.0);
+            let v_run = VehicleState {
+                engine_rpm: 4000.0,
+                stalled: false,
+                starter_active: false,
+                gear_idx: 2,
+                ..VehicleState::default()
+            };
+            ae_trig.update_vehicle_with_camera(
+                &v_run,
+                &CarInputs::default(),
+                SurfaceType::Tarmac,
+                false,
+                dist_m,
+                cone_deg,
+            );
+            ae_base.update_vehicle_with_camera(
+                &v_run,
+                &CarInputs::default(),
+                SurfaceType::Tarmac,
+                false,
+                dist_m,
+                cone_deg,
+            );
+            ae_trig.handle_stage_events(&[StageEvent::ExhaustBackfire { intensity: 1.0 }]);
+            let p_trig = ae_trig.mix_offline(8_000);
+            let p_base = ae_base.mix_offline(8_000);
+            let diff: Vec<f32> = p_trig.iter().zip(&p_base).map(|(a, b)| a - b).collect();
+            rms(&diff)
         };
-        ae_near.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, 5.0, 0.0);
-        ae_far.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, 500.0, 170.0);
-        ae_near.handle_stage_events(&[StageEvent::ExhaustBackfire { intensity: 1.0 }]);
-        ae_far.handle_stage_events(&[StageEvent::ExhaustBackfire { intensity: 1.0 }]);
-        let near_ae = rms(&ae_near.mix_offline(8_000));
-        let far_ae = rms(&ae_far.mix_offline(8_000));
+        let near_ae = run_exige_ae(5.0, 0.0);
+        let far_ae = run_exige_ae(500.0, 170.0);
         assert!(
             near_ae > 0.005 && far_ae < 1e-6,
             "AudioEngine Exige backfire_ext 5 m ({near_ae:.5}) vs 500 m ({far_ae:.6}) must honor 3D distance"
@@ -3672,8 +3693,8 @@ fn r3_closes_all_six_signoff_r2_findings() {
             let mut s_trig = FmodBankSynth::load(&root, &resolved).unwrap().0;
             s_trig.prepare(sr);
             let p_int = AudioVehicleParams {
-                engine_rpm: 0.0,
-                engine_running: false,
+                engine_rpm: 4000.0,
+                engine_running: true,
                 starter_active: false,
                 interior_view: true,
                 camera_distance_m: 5.0,
@@ -3924,6 +3945,7 @@ fn r4_closes_all_signoff_r3_findings() {
     if root.join("AudioFMOD/DS3_R1.bank").is_file() {
         let run_ds3 = |move_far_mid_cue: bool, start_far: bool| {
             let mut ae = AudioEngine::new_for_slot(&root, None, "DS3_R1", true);
+            let mut ae_base = AudioEngine::new_for_slot(&root, None, "DS3_R1", true);
             assert!(
                 ae.fmod_bank
                     .as_ref()
@@ -3932,22 +3954,28 @@ fn r4_closes_all_signoff_r3_findings() {
                 ae.fmod_bank
             );
             ae.set_environment_audio(0.0, 0.0, 0.0);
-            let v_off = VehicleState {
-                engine_rpm: 0.0,
-                stalled: true,
+            ae_base.set_environment_audio(0.0, 0.0, 0.0);
+            let v_run = VehicleState {
+                engine_rpm: 4000.0,
+                stalled: false,
                 starter_active: false,
-                gear_idx: 1,
+                gear_idx: 2,
                 ..VehicleState::default()
             };
             let d0 = if start_far { 500.0 } else { 5.0 };
-            ae.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, d0, 0.0);
+            ae.update_vehicle_with_camera(&v_run, &CarInputs::default(), SurfaceType::Tarmac, false, d0, 0.0);
+            ae_base.update_vehicle_with_camera(&v_run, &CarInputs::default(), SurfaceType::Tarmac, false, d0, 0.0);
             ae.handle_stage_events(&[StageEvent::ExhaustBackfire { intensity: 1.0 }]);
             let _head = ae.mix_offline(512);
+            let _head_b = ae_base.mix_offline(512);
             if move_far_mid_cue {
-                ae.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, 500.0, 0.0);
+                ae.update_vehicle_with_camera(&v_run, &CarInputs::default(), SurfaceType::Tarmac, false, 500.0, 0.0);
+                ae_base.update_vehicle_with_camera(&v_run, &CarInputs::default(), SurfaceType::Tarmac, false, 500.0, 0.0);
             }
             let tail = ae.mix_offline(9600);
-            rms(&tail)
+            let tail_b = ae_base.mix_offline(9600);
+            let diff: Vec<f32> = tail.iter().zip(&tail_b).map(|(a, b)| a - b).collect();
+            rms(&diff)
         };
         let steady_near = run_ds3(false, false);
         let steady_far = run_ds3(false, true);
@@ -3960,19 +3988,27 @@ fn r4_closes_all_signoff_r3_findings() {
         // Sol R4 #3: Triggering DS3_R1 backfire_ext OUT OF RANGE (500 m) and moving INTO RANGE
         // (5 m) after 512 frames must keep the eligible voice advancing and become audible on approach!
         let mut ae_app = AudioEngine::new_for_slot(&root, None, "DS3_R1", true);
+        let mut ae_app_base = AudioEngine::new_for_slot(&root, None, "DS3_R1", true);
         ae_app.set_environment_audio(0.0, 0.0, 0.0);
-        let v_off = VehicleState {
-            engine_rpm: 0.0,
-            stalled: true,
+        ae_app_base.set_environment_audio(0.0, 0.0, 0.0);
+        let v_run = VehicleState {
+            engine_rpm: 4000.0,
+            stalled: false,
             starter_active: false,
-            gear_idx: 1,
+            gear_idx: 2,
             ..VehicleState::default()
         };
-        ae_app.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, 500.0, 0.0);
+        ae_app.update_vehicle_with_camera(&v_run, &CarInputs::default(), SurfaceType::Tarmac, false, 500.0, 0.0);
+        ae_app_base.update_vehicle_with_camera(&v_run, &CarInputs::default(), SurfaceType::Tarmac, false, 500.0, 0.0);
         ae_app.handle_stage_events(&[StageEvent::ExhaustBackfire { intensity: 1.0 }]);
-        let head_far = ae_app.mix_offline(512);
-        ae_app.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, 5.0, 0.0);
-        let tail_near = ae_app.mix_offline(9600);
+        let head_far_p = ae_app.mix_offline(512);
+        let head_far_b = ae_app_base.mix_offline(512);
+        let head_far: Vec<f32> = head_far_p.iter().zip(&head_far_b).map(|(a, b)| a - b).collect();
+        ae_app.update_vehicle_with_camera(&v_run, &CarInputs::default(), SurfaceType::Tarmac, false, 5.0, 0.0);
+        ae_app_base.update_vehicle_with_camera(&v_run, &CarInputs::default(), SurfaceType::Tarmac, false, 5.0, 0.0);
+        let tail_near_p = ae_app.mix_offline(9600);
+        let tail_near_b = ae_app_base.mix_offline(9600);
+        let tail_near: Vec<f32> = tail_near_p.iter().zip(&tail_near_b).map(|(a, b)| a - b).collect();
         assert!(
             rms(&head_far) < 1e-6 && rms(&tail_near) > steady_near * 0.6,
             "DS3_R1 backfire_ext started at 500 m must be silent far ({:.6}) and audible on approach ({:.6} vs near {steady_near:.6})",
@@ -8460,16 +8496,22 @@ fn heldout_rerbr_wave3_audio_parity() {
     let exige_path = root.join("AudioFMOD/Exige_S_RGT.bank");
     if exige_path.is_file() {
         let mut ae = AudioEngine::new_for_slot(&root, None, "Exige_S_RGT", true);
+        let mut ae_base = AudioEngine::new_for_slot(&root, None, "Exige_S_RGT", true);
         ae.set_environment_audio(0.0, 0.0, 0.0);
-        let v_off = VehicleState {
-            engine_rpm: 0.0,
-            stalled: true,
-            gear_idx: 1,
+        ae_base.set_environment_audio(0.0, 0.0, 0.0);
+        let v_run = VehicleState {
+            engine_rpm: 4000.0,
+            stalled: false,
+            gear_idx: 2,
             ..VehicleState::default()
         };
-        ae.update_vehicle_with_camera(&v_off, &CarInputs::default(), SurfaceType::Tarmac, false, 5.0, 15.0);
+        ae.update_vehicle_with_camera(&v_run, &CarInputs::default(), SurfaceType::Tarmac, false, 5.0, 15.0);
+        ae_base.update_vehicle_with_camera(&v_run, &CarInputs::default(), SurfaceType::Tarmac, false, 5.0, 15.0);
         ae.handle_stage_events(&[StageEvent::ExhaustBackfire { intensity: 0.45 }]);
-        let rms_sub_7150 = rms(&ae.mix_offline(8_000));
+        let p_trig = ae.mix_offline(8_000);
+        let p_base = ae_base.mix_offline(8_000);
+        let diff: Vec<f32> = p_trig.iter().zip(&p_base).map(|(a, b)| a - b).collect();
+        let rms_sub_7150 = rms(&diff);
         assert!(
             rms_sub_7150 > 0.005,
             "RA-3: discrete ExhaustBackfire(0.45) must trigger FMOD backfire_ext (got rms={rms_sub_7150:.6})"
@@ -8896,7 +8938,10 @@ fn heldout_rerbr_wave3_audio_parity() {
     assert_eq!(AudioEngine::ranged_impact_index(200.0, 0, 20), Some(0));
     assert_eq!(AudioEngine::ranged_impact_index(200.0, 2, 20), Some(2));
     assert_eq!(AudioEngine::ranged_impact_index(2200.0, 0, 20), Some(10));
-    assert_eq!(AudioEngine::ranged_impact_index(9999.0, 2, 20), Some(19));
+    // Retail `RBR!0x004b2f2a..0x004b2f40`: overflow top-caps to `len - 1 - (jitter % 3)` (`19/18/17`).
+    assert_eq!(AudioEngine::ranged_impact_index(9999.0, 0, 20), Some(19));
+    assert_eq!(AudioEngine::ranged_impact_index(9999.0, 1, 20), Some(18));
+    assert_eq!(AudioEngine::ranged_impact_index(9999.0, 2, 20), Some(17));
 
     if root.join("audio.dat").is_file() {
         let mut ae = AudioEngine::new(&root, "XSARA", true);

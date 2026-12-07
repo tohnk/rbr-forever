@@ -17,20 +17,28 @@ use crate::decoder::{
 };
 use crate::dsp::{RetailCarTenBandEq, RetailInteriorLp, normalize_sample_rate};
 use crate::fmod_synth::{FmodBankSynth, FmodOneShotBank};
-use crate::mixer::AudioVehicleParams;
+use crate::mixer::{AudioVehicleParams, MusicMode};
 
-/// Retail `RBR!0x004d99f0` (`MixScale`): stateless 4:1 compressor above `±0.5` (`±0x4000` in i16).
+/// Retail `RBR!0x004d99f0` (`MixScale`): applies Q8 load+RPM pre-gain
+/// `pre_gain = 1.0 + 0.5 * load + min(rpm, 8000.0) / 8000.0` (`[1.0, 2.5]`) BEFORE the stateless
+/// 4:1 compressor above `±0.5` (`±0x4000` in i16).
+///
+/// Provenance: rbr_sse_non4gb:0x004d99f0
 #[inline]
-pub(crate) fn mix_scale_compress(x: f32) -> f32 {
+pub(crate) fn mix_scale_compress(x: f32, load: f32, rpm: f32) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }
-    if x > 0.5 {
-        0.5 + (x - 0.5) * 0.25
-    } else if x < -0.5 {
-        -0.5 + (x + 0.5) * 0.25
+    let l = sanitize_f32(load, 0.0).clamp(0.0, 1.0);
+    let r = sanitize_f32(rpm, 0.0).clamp(0.0, 8_000.0);
+    let pre_gain = 1.0 + 0.5 * l + r / 8_000.0;
+    let s = x * pre_gain;
+    if s > 0.5 {
+        0.5 + (s - 0.5) * 0.25
+    } else if s < -0.5 {
+        -0.5 + (s + 0.5) * 0.25
     } else {
-        x
+        s
     }
 }
 
@@ -314,9 +322,15 @@ pub struct EngineSynth {
     trans_loop: Option<MechanicalLoop>,
     /// Hardcoded `400.0 Hz` 1-pole bilinear cabin low-pass (`RBR!0x004ceda0 -> 0x004dde60`).
     cabin_lp: RetailInteriorLp,
-    /// Retail `RBR!0x004cee01..0x004cee73` + `0x004ddf30` (`RA2-5`): additive 1-pole `200.0 Hz`
-    /// low-pass shelf applied outside above `2500 RPM` with linear gain `(rpm - 2500) * 0.0004 * 2.0`.
+    /// Retail `RBR!0x004cee01..0x004cee73` + `0x004ddf30` (`RA2-5`): additive 1-pole low-pass shelf
+    /// (`Cars.ini` `Car%d_LowShelfFrequency`, shipped `200 Hz`, retail ctor default `300 Hz`) applied
+    /// outside above `2500 RPM` with uncapped linear gain `(rpm - 2500) * 0.0004 * 2.0`.
     low_shelf_lp: RetailInteriorLp,
+    /// Retail `RBR!0x004cee78..0x004cef5f`: exterior TV/Replay directional 1-pole filter
+    /// (`dot > 0` -> `LP(22050 - dot*21500, sr)` gain `2.0`; `dot <= 0` -> additive `450 Hz` low-shelf).
+    tv_dir_lp: RetailInteriorLp,
+    /// Configured `Cars.ini` `Car%d_LowShelfFrequency` (Hz, shipped `200.0`).
+    low_shelf_freq_hz: f32,
     /// Optional retail 10-band car EQ (`audio.ini` `EnableEQOnCars`, non-FMOD path only; `RBR!0x004dda40`).
     car_eq: RetailCarTenBandEq,
     cabin_sr: f32,
@@ -365,6 +379,8 @@ impl EngineSynth {
                 trans_loop: None,
                 cabin_lp: RetailInteriorLp::new(48_000.0, 400.0),
                 low_shelf_lp: RetailInteriorLp::new(48_000.0, 200.0),
+                tv_dir_lp: RetailInteriorLp::new(48_000.0, 450.0),
+                low_shelf_freq_hz: 200.0,
                 car_eq: RetailCarTenBandEq::default(),
                 cabin_sr: 48_000.0,
             };
@@ -416,6 +432,8 @@ impl EngineSynth {
                 trans_loop,
                 cabin_lp: RetailInteriorLp::new(48_000.0, 400.0),
                 low_shelf_lp: RetailInteriorLp::new(48_000.0, 200.0),
+                tv_dir_lp: RetailInteriorLp::new(48_000.0, 450.0),
+                low_shelf_freq_hz: 200.0,
                 car_eq: RetailCarTenBandEq::default(),
                 cabin_sr: 48_000.0,
             },
@@ -459,6 +477,8 @@ impl EngineSynth {
             trans_loop: None,
             cabin_lp: RetailInteriorLp::new(48_000.0, 400.0),
             low_shelf_lp: RetailInteriorLp::new(48_000.0, 200.0),
+            tv_dir_lp: RetailInteriorLp::new(48_000.0, 450.0),
+            low_shelf_freq_hz: 200.0,
             car_eq: RetailCarTenBandEq::default(),
             cabin_sr: 48_000.0,
         }
@@ -479,6 +499,8 @@ impl EngineSynth {
             trans_loop: None,
             cabin_lp: RetailInteriorLp::new(48_000.0, 400.0),
             low_shelf_lp: RetailInteriorLp::new(48_000.0, 200.0),
+            tv_dir_lp: RetailInteriorLp::new(48_000.0, 450.0),
+            low_shelf_freq_hz: 200.0,
             car_eq: RetailCarTenBandEq::default(),
             cabin_sr: 48_000.0,
         }
@@ -494,7 +516,8 @@ impl EngineSynth {
             // Retail `RBR!0x004ceda0`: hardcoded `400.0 Hz` 1-pole bilinear LP inside cabin;
             // `Car%d_LowShelfAmp = 2.0 dB @ 200.0 Hz` applied outside > 2500 RPM (`0x004cee1c`).
             self.cabin_lp.prepare(sr, 400.0);
-            self.low_shelf_lp.prepare(sr, 200.0);
+            self.low_shelf_lp.prepare(sr, self.low_shelf_freq_hz);
+            self.tv_dir_lp.prepare(sr, 450.0);
             self.cabin_sr = sr;
         }
         self.car_eq.prepare(sr);
@@ -542,6 +565,7 @@ impl EngineSynth {
         }
         self.cabin_lp.reset();
         self.low_shelf_lp.reset();
+        self.tv_dir_lp.reset();
         self.car_eq.reset();
         for l in &mut self.on_load {
             l.reset();
@@ -703,7 +727,8 @@ impl EngineSynth {
         let interior_view = params.interior_view;
         if (self.cabin_sr - sr).abs() > 0.5 {
             self.cabin_lp.prepare(sr, 400.0);
-            self.low_shelf_lp.prepare(sr, 200.0);
+            self.low_shelf_lp.prepare(sr, self.low_shelf_freq_hz);
+            self.tv_dir_lp.prepare(sr, 450.0);
             self.car_eq.prepare(sr);
             self.cabin_sr = sr;
         }
@@ -711,9 +736,7 @@ impl EngineSynth {
         let raw = if !self.on_load.is_empty() {
             let on = eval_band_stack(&mut self.on_load, rpm_clamped, sr, doppler_pitch);
             let off = eval_band_stack(&mut self.off_load, rpm_clamped, sr, doppler_pitch);
-            let blended = off * (1.0 - load) + on * load;
-            let gain = 0.62 + 0.38 * load;
-            blended * gain
+            off * (1.0 - load) + on * load
         } else {
             // Pure harmonic fallback (4-cylinder boxer firing at 2 * RPM / 60 Hz)
             let f0 = f64::from((rpm_clamped / 30.0) * doppler_pitch);
@@ -726,23 +749,42 @@ impl EngineSynth {
             (sig as f32) * (0.28 + 0.35 * load)
         };
 
-        // 1. Retail `RBR!0x004d99f0` (`MixScale`) 4:1 compressor above `±0.5` + optional 10-band EQ.
-        let compressed = mix_scale_compress(raw);
-        let eqed = self.car_eq.process(compressed, load);
+        // 1. Retail `RBR!0x004cebc0` exact DSP order:
+        //    10-band Car EQ (`0x004ced2a` -> `0x004ddb90`) BEFORE `MixScale` (`0x004ced49` -> `0x004d99f0`).
+        //    `MixScale` applies `[1.0, 2.5]` Q8 load+RPM pre-gain and 4:1 peak compression above `±0.5`.
+        let eqed = self.car_eq.process(raw, load);
+        let compressed = mix_scale_compress(eqed, load, rpm_clamped);
 
-        // 2. Retail `RBR!0x004ced85..0x004cee35` (`E30Engine::Vf08`):
+        // 2. Retail `RBR!0x004ced85..0x004cef5f` (`E30Engine::Vf08`):
         //    - Inside cabin: hardcoded `400.0 Hz` 1-pole bilinear LP (`0x004dde60`) at gain `2.0`.
-        //    - Outside cabin: bypass interior LP; apply `200 Hz` low-shelf ONLY above `2500 RPM`,
-        //      attenuated by `[SOUNDDEF::EXHAUST]` 3D distance rolloff.
+        //    - Outside TV/Replay (`cam == 8 || mode == 7`, `0x004cee78..0x004cef5f`): directional filter
+        //      driven by `dot = -cos(camera_cone_deg)`: `dot > 0` runs `LP(22050 - dot*21500, sr)` gain `2.0`;
+        //      `dot <= 0` runs additive `450 Hz` low-shelf (`x + 2.0 * LP_450Hz(x)`).
+        //    - Outside normal: additive `low_shelf_freq_hz` low-shelf (`0x004ddf30`) above `2500 RPM`
+        //      with uncapped linear gain `(rpm - 2500.0) * 0.0004 * 2.0`.
+        //
+        // Provenance: rbr_sse_non4gb:0x004cebc0, rbr_sse_non4gb:0x004ddf30
         let eng_out = if interior_view {
-            (self.cabin_lp.process(eqed) * 2.0).clamp(-1.5, 1.5) * amp_engine
+            (self.cabin_lp.process(compressed) * 2.0).clamp(-1.5, 1.5) * amp_engine
+        } else if params.tv_cam_active || params.music_mode == MusicMode::Replay {
+            let cone_rad = sanitize_f32(params.camera_cone_deg, 15.0)
+                .clamp(0.0, 180.0)
+                .to_radians();
+            let dir_dot = -cone_rad.cos();
+            let filtered = if dir_dot > 0.0 {
+                let cutoff_hz = (22_050.0 - dir_dot * 21_500.0).clamp(550.0, 22_050.0);
+                self.tv_dir_lp.prepare(sr, cutoff_hz);
+                (self.tv_dir_lp.process(compressed) * 2.0).clamp(-4.0, 4.0)
+            } else {
+                self.tv_dir_lp.prepare(sr, 450.0);
+                let lp450 = self.tv_dir_lp.process(compressed);
+                (compressed + lp450 * 2.0).clamp(-4.0, 4.0)
+            };
+            filtered * exhaust_atten * amp_engine
         } else {
-            // Exact `RBR!0x004cee01..0x004cee73` + `0x004ddf30` (`RA2-5`): additive 1-pole `200 Hz`
-            // low-pass shelf `x + gain * LP_200Hz(x)` with linear `gain = (rpm - 2500) * 0.0004 * 2.0`
-            // (reaching `+2.0` linear = `+9.5 dB` at 5000 RPM, capped at `2.5`).
-            let lp200 = self.low_shelf_lp.process(eqed);
-            let shelf_gain = ((rpm_clamped - 2500.0).max(0.0) * 0.0004 * 2.0).min(2.5);
-            let shelved = (eqed + lp200 * shelf_gain).clamp(-2.5, 2.5);
+            let lp_low = self.low_shelf_lp.process(compressed);
+            let shelf_gain = (rpm_clamped - 2500.0).max(0.0) * 0.0004 * 2.0;
+            let shelved = (compressed + lp_low * shelf_gain).clamp(-6.0, 6.0);
             shelved * exhaust_atten * amp_engine
         };
 
@@ -837,5 +879,109 @@ fn select_eng_filename(car_name: &str) -> &'static str {
         "subaru2.eng"
     } else {
         "subaru.eng"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mixer::MusicMode;
+
+    #[test]
+    fn stage1b1_m2_m3_mix_scale_pregain_eq_order_and_tv_directional_filter() {
+        let sr = 44_100.0f32;
+        let tone_samples: Vec<f32> = (0..4096)
+            .map(|i| 0.35 * ((i as f32 / sr) * 4000.0 * std::f32::consts::TAU).sin())
+            .collect();
+        let layer = EngLayer {
+            rpm: 4000.0,
+            sample_rate: sr,
+            samples: tone_samples,
+            phase: 0.0,
+            loop_start: 0.0,
+            loop_end: 4095.0,
+            fade_len: 0.0,
+        };
+        let mut synth = EngineSynth {
+            bank_label: "test".into(),
+            fmod_bank: None,
+            fmod_synth: None,
+            on_load: vec![layer.clone()],
+            off_load: vec![layer],
+            turbo_loop: None,
+            trans_loop: None,
+            fallback_phase: 0.0,
+            cabin_lp: RetailInteriorLp::new(sr, 400.0),
+            low_shelf_lp: RetailInteriorLp::new(sr, 200.0),
+            tv_dir_lp: RetailInteriorLp::new(sr, 450.0),
+            low_shelf_freq_hz: 200.0,
+            cabin_sr: sr,
+            car_eq: RetailCarTenBandEq::default(),
+        };
+
+        // M3b: Exterior TV head-on (`tv_cam_active=true`, `camera_cone_deg=180.0` -> `dot=+1.0`):
+        // retail applies 550 Hz LP (`22050 - 21500 = 550 Hz`), heavily attenuating a 4 kHz tone
+        // compared to tail-on (`camera_cone_deg=0.0` -> `dot=-1.0`, additive 450 Hz low-shelf).
+        let mut head_on = synth.clone();
+        let mut tail_on = synth.clone();
+        let p_head = AudioVehicleParams {
+            engine_rpm: 4000.0,
+            throttle: 1.0,
+            interior_view: false,
+            tv_cam_active: true,
+            camera_cone_deg: 180.0,
+            music_mode: MusicMode::Off,
+            ..AudioVehicleParams::default()
+        };
+        let p_tail = AudioVehicleParams {
+            camera_cone_deg: 0.0,
+            ..p_head
+        };
+        let mut e_head = 0.0f64;
+        let mut e_tail = 0.0f64;
+        for i in 0..2048 {
+            let yh = head_on.next_eng_or_fallback(&p_head, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            let yt = tail_on.next_eng_or_fallback(&p_tail, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            if i >= 512 {
+                e_head += f64::from(yh * yh);
+                e_tail += f64::from(yt * yt);
+            }
+        }
+        let rms_head = (e_head / 1536.0).sqrt();
+        let rms_tail = (e_tail / 1536.0).sqrt();
+        assert!(
+            rms_head < rms_tail * 0.55,
+            "M3: TV head-on 550 Hz LP must strongly muffle 4 kHz tone vs tail-on (head={rms_head:.4}, tail={rms_tail:.4})"
+        );
+
+        // M2: Pure constant `0.35` DC layer at `load=1.0, rpm=8000` (pre-gain = 2.5 -> 0.875 ->
+        // 4:1 compressed to `0.5 + (0.875 - 0.5)*0.25 = 0.59375`; interior 400 Hz LP gain 2.0 -> ~1.1875).
+        let dc_layer = EngLayer {
+            rpm: 8000.0,
+            sample_rate: sr,
+            samples: vec![0.35; 256],
+            phase: 0.0,
+            loop_start: 0.0,
+            loop_end: 255.0,
+            fade_len: 0.0,
+        };
+        synth.on_load = vec![dc_layer.clone()];
+        synth.off_load = vec![dc_layer];
+        synth.reset();
+        let p_dc = AudioVehicleParams {
+            engine_rpm: 8000.0,
+            throttle: 1.0,
+            interior_view: true,
+            ..AudioVehicleParams::default()
+        };
+        let mut y_dc = 0.0f32;
+        for _ in 0..2000 {
+            y_dc = synth.next_eng_or_fallback(&p_dc, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        }
+        // Expected: `0.59375 * 2.0 = 1.1875` (pre-fix without `[1.0, 2.5]` pre-gain: `0.35 * 2.0 = 0.70`).
+        assert!(
+            (y_dc - 1.1875).abs() < 0.05,
+            "M2: MixScale [1.0, 2.5] load+RPM pre-gain at 8000 RPM full load must drive 0.35 -> 0.59375 (*2 = 1.1875), got {y_dc:.4}"
+        );
     }
 }

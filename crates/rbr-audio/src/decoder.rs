@@ -391,6 +391,8 @@ pub fn decode_wav_loop_points(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// Decodes PCM (8/16/24/32-bit) or IEEE-754 float (32-bit) WAV bytes preserving stereo channels
 /// and applying ITU-R BS.775 downmix for multichannel/surround layouts.
+///
+/// Provenance: rbr_sse_non4gb:0x004dd740
 pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoAudioClip> {
     if bytes.len() > MAX_COMPRESSED_AUDIO_BYTES {
         return Err(AudioError::Decode(format!(
@@ -695,6 +697,8 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<AudioClip> {
 /// Decodes an Ogg Vorbis stream preserving stereo channels (`ba.ogg`, `sp.ogg`, replay music),
 /// pre-validating all Ogg/Vorbis headers before `lewton` allocates and converting chained logical
 /// streams to the initial stream's sample rate.
+///
+/// Provenance: rbr_sse_non4gb:0x004dc2b0
 pub fn decode_ogg_stereo(bytes: &[u8]) -> Result<StereoAudioClip> {
     if bytes.len() > MAX_COMPRESSED_AUDIO_BYTES {
         return Err(AudioError::Decode(format!(

@@ -12902,8 +12902,13 @@ impl ViewerApp {
                     } else {
                         rrig.smooth_cam_eye = tv.eye_render;
                         rrig.smooth_cam_target = tv.target_render;
-                        self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
-                            .with_near_plane(tv.near_clip);
+                        self.camera = Camera::look_at_with_up(
+                            tv.eye_render,
+                            tv.target_render,
+                            tv.up_render,
+                            tv.fov_deg,
+                        )
+                        .with_near_plane(tv.near_clip);
                     }
                 } else {
                     rrig.last_tv_frame = None;
@@ -14059,8 +14064,13 @@ impl ViewerApp {
                 } else {
                     rig.smooth_cam_eye = tv.eye_render;
                     rig.smooth_cam_target = tv.target_render;
-                    self.camera = Camera::look_at(tv.eye_render, tv.target_render, tv.fov_deg)
-                        .with_near_plane(tv.near_clip);
+                    self.camera = Camera::look_at_with_up(
+                        tv.eye_render,
+                        tv.target_render,
+                        tv.up_render,
+                        tv.fov_deg,
+                    )
+                    .with_near_plane(tv.near_clip);
                 }
             } else if rig.cam_mode != DriveCameraMode::FreeFly {
                 let aspect = self.width as f32 / self.height.max(1) as f32;
@@ -30413,9 +30423,11 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 "R2-M3: spectator recovery must record reset count"
             );
             let dist_from_road = (r.sim.state.cog_pos_phys - road_pos).truncate().length();
+            let road_proj = r.session.driveline.project(r.sim.state.cog_pos_phys, Some(0));
             assert!(
-                dist_from_road < 2.5,
-                "R2-M3: car must teleport onto road at age >= 0.5 s behind black fade (dist={dist_from_road:.2} m)"
+                road_proj.lateral_offset_m < 1.0 && dist_from_road < 3.5,
+                "R2-M3: car must teleport onto road at age >= 0.5 s behind black fade (lat={:.2} m, dist={dist_from_road:.2} m)",
+                road_proj.lateral_offset_m
             );
         }
 

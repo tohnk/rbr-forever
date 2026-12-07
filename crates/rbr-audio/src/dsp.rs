@@ -2190,7 +2190,7 @@ pub struct ProceduralRainSynth {
     pink_b2: f32,
     exterior_hp: f32,
     exterior_prev: f32,
-    cabin_lp: Biquad,
+    cabin_lp: RetailInteriorLp,
     cabin_sr: f32,
     drop_env: f32,
     drop_freq: f32,
@@ -2208,7 +2208,7 @@ impl Default for ProceduralRainSynth {
             pink_b2: 0.0,
             exterior_hp: 0.0,
             exterior_prev: 0.0,
-            cabin_lp: Biquad::lowpass(48_000.0, 300.0, 0.707),
+            cabin_lp: RetailInteriorLp::new(48_000.0, 300.0),
             cabin_sr: 48_000.0,
             drop_env: 0.0,
             drop_freq: 1400.0,
@@ -2235,11 +2235,11 @@ impl ProceduralRainSynth {
         (self.next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0
     }
 
-    /// Pre-prepares the 300 Hz cabin low-pass filter for `sample_rate` off the RT thread.
+    /// Pre-prepares the 300 Hz 1st-order rain low-pass filter (`RBR!0x004dde60`) off the RT thread.
     pub fn prepare(&mut self, sample_rate: f32) {
         let sr = normalize_sample_rate(sample_rate);
         if (self.cabin_sr - sr).abs() > 0.5 {
-            self.cabin_lp = Biquad::lowpass(sr, 300.0, 0.707);
+            self.cabin_lp.prepare(sr, 300.0);
             self.cabin_sr = sr;
         }
     }
@@ -2271,7 +2271,7 @@ impl ProceduralRainSynth {
     pub fn next_sample(&mut self, rain_intensity: f32, interior_view: bool, sample_rate: f32) -> f32 {
         let sr = normalize_sample_rate(sample_rate);
         if (self.cabin_sr - sr).abs() > 0.5 {
-            self.cabin_lp = Biquad::lowpass(sr, 300.0, 0.707);
+            self.cabin_lp.prepare(sr, 300.0);
             self.cabin_sr = sr;
         }
         let target = sanitize_f32(rain_intensity, 0.0).clamp(0.0, 1.0);
@@ -2335,13 +2335,14 @@ impl ProceduralRainSynth {
         let drop = self.drop_phase.sin() * self.drop_env;
 
         let raw = self.exterior_hp * 0.45 + drop * 0.55;
-        // 3. Authentic `RBR!0x004d1a34..0x004d1ab7` (`E30Rain::Vf08`, `RA-13`):
-        //    gain `1.0` with 300 Hz LP inside vs gain `2.0` unfiltered outside.
+        // 3. Authentic `RBR!0x004d1a34..0x004d1b45` (`E30Rain::Vf08`, `0x004dde60`/`0x004ddeb0`):
+        //    retail runs the 1st-order `300 Hz` bilinear lowpass on BOTH interior (`gain = 1.0`,
+        //    all 3 channels) and exterior (`gain = 2.0`, L/R `300 Hz` LP, ch2 `0 Hz` muted).
         let filtered = self.cabin_lp.process(raw);
         let out = if interior_view {
             filtered * self.smooth_gain * 0.36
         } else {
-            raw * self.smooth_gain * 0.72
+            filtered * self.smooth_gain * 0.72
         };
         if out.is_finite() { out } else { 0.0 }
     }
@@ -2431,18 +2432,48 @@ struct BandpassSection {
 }
 
 impl BandpassSection {
-    fn prepare(sample_rate: f32, center_hz: f32, q: f32) -> Self {
+    /// Exact retail `RBR!0x004dda80` Mode 1 10-band graphic EQ coefficients at 44.1 kHz
+    /// (`rbr_sse_non4gb:0x007c5b50`, `(gamma, alpha, beta)` per band `31..16000 Hz`).
+    /// Difference equation (`RBR!0x004ddc41..0x004ddc81`):
+    /// `y[n] = alpha * (x[n] - x[n-2]) + beta * y[n-1] - gamma * y[n-2]`.
+    const RETAIL_MODE1_44K1: [(f64, f64, f64); 10] = [
+        (0.996_916, 0.001_542, 1.996_896),  //    31 Hz
+        (0.993_841, 0.003_080, 1.993_763),  //    62 Hz
+        (0.987_743, 0.006_129, 1.987_428),  //   125 Hz
+        (0.975_221, 0.012_389, 1.973_968),  //   250 Hz
+        (0.951_056, 0.024_472, 1.946_108),  //   500 Hz
+        (0.904_508, 0.047_746, 1.885_211),  //  1000 Hz
+        (0.817_790, 0.091_105, 1.744_488),  //  2000 Hz
+        (0.668_572, 0.165_714, 1.404_859),  //  4000 Hz
+        (0.448_613, 0.275_693, 0.605_187),  //  8000 Hz
+        (0.242_012, 0.378_994, -0.808_471), // 16000 Hz
+    ];
+
+    /// Prepares one band of retail Mode 1 10-band Car EQ (`RBR!0x004dda80`, `0x007c5b50`),
+    /// exact at `44100 Hz` and bilinearly bandwidth/frequency-scaled to arbitrary `sample_rate`
+    /// while preserving exact unity (`0 dB`) peak response at center frequency.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004dda80
+    fn prepare_retail_mode1(sample_rate: f32, band_idx: usize) -> Self {
         let sr = f64::from(normalize_sample_rate(sample_rate));
-        let f0 = f64::from(center_hz).clamp(20.0, sr * 0.45);
-        let q = f64::from(q).clamp(0.5, 8.0);
-        let w0 = TAU * f0 / sr;
-        let alpha = w0.sin() / (2.0 * q);
-        let a0 = 1.0 + alpha;
-        // Constant 0 dB peak gain bandpass: H(z) = (alpha - alpha*z^-2) / (a0 - 2cos(w0)*z^-1 + (1-alpha)*z^-2)
+        let (gamma44, alpha44, beta44) = Self::RETAIL_MODE1_44K1[band_idx.min(9)];
+        let (b0, a1, a2) = if (sr - 44_100.0).abs() < 1.0 {
+            (alpha44, -beta44, gamma44)
+        } else {
+            let scale = 44_100.0 / sr;
+            let cos_w44 = (beta44 / (1.0 + gamma44)).clamp(-1.0, 1.0);
+            let w_sr = (cos_w44.acos() * scale).clamp(1e-4, std::f64::consts::PI * 0.92);
+            let tan_half_bw44 = (1.0 - gamma44) / (1.0 + gamma44);
+            let tan_half_bw_sr = (tan_half_bw44 * scale).clamp(1e-5, 4.0);
+            let gamma = (1.0 - tan_half_bw_sr) / (1.0 + tan_half_bw_sr);
+            let alpha = 0.5 * (1.0 - gamma);
+            let beta = (1.0 + gamma) * w_sr.cos();
+            (alpha, -beta, gamma)
+        };
         Self {
-            b0: alpha / a0,
-            a1: (-2.0 * w0.cos()) / a0,
-            a2: (1.0 - alpha) / a0,
+            b0,
+            a1,
+            a2,
             x1: 0.0,
             x2: 0.0,
             y1: 0.0,
@@ -2520,13 +2551,16 @@ impl RetailCarTenBandEq {
         self.enabled
     }
 
+    /// Prepares all 10 Mode 1 bandpass filters (`RBR!0x004dda80`, table `0x007c5b50`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004dda80
     pub fn prepare(&mut self, sample_rate: f32) {
         let sr = normalize_sample_rate(sample_rate);
         if (self.prepared_sr - sr).abs() < 0.5 {
             return;
         }
-        for (i, &hz) in Self::BAND_HZ.iter().enumerate() {
-            self.bands[i] = BandpassSection::prepare(sr, hz, 1.414);
+        for i in 0..10 {
+            self.bands[i] = BandpassSection::prepare_retail_mode1(sr, i);
         }
         self.prepared_sr = sr;
     }
@@ -2537,8 +2571,11 @@ impl RetailCarTenBandEq {
         }
     }
 
-    /// Evaluates the parallel 10-band engine EQ interpolated by `load` (`0.0..=1.0`), matching
-    /// `RBR!0x004cebc0` (`g[i] = lerp(noload[i], fullload[i], load)`) and summing with dry signal.
+    /// Evaluates the retail parallel 10-band engine EQ interpolated by `load` (`0.0..=1.0`),
+    /// matching `RBR!0x004cecf3` + `0x004ddb90`:
+    /// `y = 0.25 * x + sum_{i=0..10} ((lerp(noload[i], fullload[i], load) + 1.0) * bp_i(x))`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004ddb90
     #[inline]
     pub fn process(&mut self, x: f32, load: f32) -> f32 {
         if !self.enabled {
@@ -2546,17 +2583,16 @@ impl RetailCarTenBandEq {
         }
         let xf = if x.is_finite() { f64::from(x) } else { 0.0 };
         let l = sanitize_f32(load, 0.0).clamp(0.0, 1.0);
-        let mut acc = xf;
+        // `RBR!0x004ddbd5`: `sar eax, 0xa` gives `0.25 * x` dry floor (`-12 dB` when a band is cut to `-1.0`).
+        let mut acc = 0.25 * xf;
         for i in 0..10 {
-            let g = f64::from(self.noload[i] + (self.fullload[i] - self.noload[i]) * l);
+            let g = f64::from(self.noload[i] + (self.fullload[i] - self.noload[i]) * l) + 1.0;
             let bp = self.bands[i].process(xf);
-            if g.abs() > 1e-6 {
-                acc += g * bp;
-            }
+            acc += g * bp;
         }
         let y = acc as f32;
         if y.is_finite() {
-            y.clamp(-4.0, 4.0)
+            y.clamp(-8.0, 8.0)
         } else {
             0.0
         }
@@ -2627,6 +2663,82 @@ mod tests {
         assert!(
             y_4k > y_1k * 2.0,
             "A-6: prepare() at same sr with higher cutoff must recompute filter ({y_4k} vs {y_1k})"
+        );
+    }
+
+    #[test]
+    fn stage1b1_m4_car_10band_eq_0_25_dry_floor_and_prewarped_mode1_q() {
+        // Retail `RBR!0x004ddb90` + `0x004cecf3` (`0x007c5b50`): `y = 0.25*x + sum((1.0+ini)*bp_i(x))`.
+        // 1. All bands cut to `-1.0` (`gain[i] = 0.0`) leaves exact retail `0.25` (`-12 dB`) dry floor.
+        let mut eq_all_cut = RetailCarTenBandEq::default();
+        eq_all_cut.prepare(44_100.0);
+        eq_all_cut.configure(true, [-1.0; 10], [-1.0; 10]);
+        let mut e_in = 0.0f64;
+        let mut e_all_cut = 0.0f64;
+        for i in 0..4410 {
+            let x = ((i as f32 / 44_100.0) * 1000.0 * std::f32::consts::TAU).sin();
+            let y = eq_all_cut.process(x, 0.0);
+            if i >= 1500 {
+                e_in += f64::from(x * x);
+                e_all_cut += f64::from(y * y);
+            }
+        }
+        let ratio_all = (e_all_cut / e_in).sqrt();
+        assert!(
+            (ratio_all - 0.25).abs() < 1e-3,
+            "M4: all bands -1.0 must yield exact retail 0.25 dry floor, got {ratio_all:.4}"
+        );
+
+        // 2. Cutting ONLY band 5 (1 kHz) to `-1.0` sets band 5 gain to `0.0` while keeping the
+        //    `0.25` dry floor + adjacent 500 Hz / 2 kHz skirts (~0.70), never pre-fix ~0.00 notch!
+        let mut eq = RetailCarTenBandEq::default();
+        eq.prepare(44_100.0);
+        let mut cut_1k = [0.0f32; 10];
+        cut_1k[5] = -1.0;
+        eq.configure(true, cut_1k, cut_1k);
+        let mut e_out = 0.0f64;
+        for i in 0..4410 {
+            let x = ((i as f32 / 44_100.0) * 1000.0 * std::f32::consts::TAU).sin();
+            let y = eq.process(x, 0.0);
+            if i >= 1500 {
+                e_out += f64::from(y * y);
+            }
+        }
+        let ratio = (e_out / e_in).sqrt();
+        assert!(
+            (ratio - 0.703).abs() < 0.03,
+            "M4: 1kHz band cut (-1.0) must match retail 0.25 dry + neighbor skirts (~0.703), got {ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn stage1b1_l1_rain_exterior_applies_retail_300hz_1st_order_lp() {
+        // Retail `RBR!0x004d1a34..0x004d1b45` (`E30Rain::Vf08`): both interior (`gain=1.0`) and
+        // exterior (`gain=2.0`) run the 1st-order `300 Hz` `RetailInteriorLp` (`0x004dde60`),
+        // so exterior rain must NOT pass unfiltered broadband noise (>2 kHz ZCR).
+        let mut rain_ext = ProceduralRainSynth::default();
+        let mut rain_int = ProceduralRainSynth::default();
+        let sr = 48_000.0f32;
+        let ext: Vec<f32> = (0..24_000).map(|_| rain_ext.next_sample(0.9, false, sr)).collect();
+        let int: Vec<f32> = (0..24_000).map(|_| rain_int.next_sample(0.9, true, sr)).collect();
+        let zcr_hz = |buf: &[f32]| -> f32 {
+            let crossings = buf.windows(2).filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0)).count();
+            crossings as f32 * sr / (2.0 * buf.len().max(1) as f32)
+        };
+        let rms = |buf: &[f32]| -> f32 {
+            (buf.iter().map(|&x| f64::from(x * x)).sum::<f64>() / buf.len().max(1) as f64).sqrt()
+                as f32
+        };
+        let ext_zcr = zcr_hz(&ext[4800..]);
+        let ext_rms = rms(&ext[4800..]);
+        let int_rms = rms(&int[4800..]);
+        assert!(
+            ext_zcr < 1200.0,
+            "L1: exterior rain must pass through retail 300 Hz 1st-order LP (expected ZCR < 1200 Hz, got {ext_zcr:.1} Hz)"
+        );
+        assert!(
+            ext_rms > int_rms * 1.5 && int_rms > 0.003,
+            "L1: exterior rain gain (2.0) must remain ~2x louder than interior (1.0): ext={ext_rms:.5} int={int_rms:.5}"
         );
     }
 }

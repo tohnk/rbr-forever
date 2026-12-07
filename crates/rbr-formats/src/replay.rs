@@ -732,9 +732,11 @@ impl ReplayRecording {
         })
     }
 
-    /// Samples an interpolated [`ReplayFrame`] at playback timestamp `t_s` (smooth pose & wheels).
-    /// Non-finite `wheel_spin` entries are sanitized so rendered wheels and ghosts never receive
-    /// `NaN` or `±Inf` rotation transforms.
+    /// Samples an interpolated [`ReplayFrame`] at playback timestamp `t_s` (smooth pose & wheels,
+    /// using exact retail `RBR!0x00492460` shortest-arc SLERP). Non-finite `wheel_spin` entries
+    /// are sanitized so rendered wheels and ghosts never receive `NaN` or `±Inf` rotation transforms.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00492460
     #[must_use]
     pub fn sample_at(&self, t_s: f32) -> Option<ReplayFrame> {
         if self.frames.is_empty() {
@@ -789,22 +791,64 @@ impl ReplayRecording {
             ]
         };
 
-        // Shortest-arc normalized linear interpolation for quaternion orientation.
-        let dot = a.orientation_xyzw[0] * b.orientation_xyzw[0]
-            + a.orientation_xyzw[1] * b.orientation_xyzw[1]
-            + a.orientation_xyzw[2] * b.orientation_xyzw[2]
-            + a.orientation_xyzw[3] * b.orientation_xyzw[3];
-        let bq = if dot < 0.0 {
+        // Exact retail shortest-arc spherical linear interpolation (`RBR!0x00492460`):
+        // hemisphere flip on `dot < 0.0`, `acos`/`sin` SLERP for `dot <= 0.99999` (`0x72fedc`),
+        // linear fallback above `0.99999` (and safe linear fallback for degenerate zero quats).
+        let qa_raw = a.orientation_xyzw;
+        let qb_raw = b.orientation_xyzw;
+        let qa_len =
+            (qa_raw[0] * qa_raw[0] + qa_raw[1] * qa_raw[1] + qa_raw[2] * qa_raw[2] + qa_raw[3] * qa_raw[3])
+                .sqrt();
+        let qb_len =
+            (qb_raw[0] * qb_raw[0] + qb_raw[1] * qb_raw[1] + qb_raw[2] * qb_raw[2] + qb_raw[3] * qb_raw[3])
+                .sqrt();
+        let q = if qa_len > 1e-6 && qb_len > 1e-6 {
+            let qa = [
+                qa_raw[0] / qa_len,
+                qa_raw[1] / qa_len,
+                qa_raw[2] / qa_len,
+                qa_raw[3] / qa_len,
+            ];
+            let qb = [
+                qb_raw[0] / qb_len,
+                qb_raw[1] / qb_len,
+                qb_raw[2] / qb_len,
+                qb_raw[3] / qb_len,
+            ];
+            let raw_dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+            let (dot, sign) = if raw_dot < 0.0 {
+                (-raw_dot, -1.0f32)
+            } else {
+                (raw_dot, 1.0f32)
+            };
+            let (w0, w1) = if dot <= 0.99999 {
+                let theta = dot.clamp(-1.0, 1.0).acos();
+                let inv_sin = 1.0 / theta.sin().max(1e-6);
+                (
+                    ((1.0 - t) * theta).sin() * inv_sin,
+                    (t * theta).sin() * inv_sin * sign,
+                )
+            } else {
+                (1.0 - t, t * sign)
+            };
             [
-                -b.orientation_xyzw[0],
-                -b.orientation_xyzw[1],
-                -b.orientation_xyzw[2],
-                -b.orientation_xyzw[3],
+                w0 * qa[0] + w1 * qb[0],
+                w0 * qa[1] + w1 * qb[1],
+                w0 * qa[2] + w1 * qb[2],
+                w0 * qa[3] + w1 * qb[3],
             ]
         } else {
-            b.orientation_xyzw
+            let dot = qa_raw[0] * qb_raw[0]
+                + qa_raw[1] * qb_raw[1]
+                + qa_raw[2] * qb_raw[2]
+                + qa_raw[3] * qb_raw[3];
+            let bq = if dot < 0.0 {
+                [-qb_raw[0], -qb_raw[1], -qb_raw[2], -qb_raw[3]]
+            } else {
+                qb_raw
+            };
+            lerp4(qa_raw, bq)
         };
-        let q = lerp4(a.orientation_xyzw, bq);
         let qlen = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
             .sqrt()
             .max(1e-6);
@@ -4290,5 +4334,46 @@ mod tests {
         assert!(cam_doc.get("CôteCam").is_some(), "UTF-8 camera section must round-trip cleanly");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stage1b1_l4_replay_sample_at_uses_exact_retail_0x00492460_slerp() {
+        // Retail `RBR!0x00492460` uses exact shortest-arc spherical linear interpolation (`dot <= 0.99999`),
+        // NOT NLERP. Between 0° and 150° around Z at t=0.25, exact SLERP yields 37.5°, while NLERP lags ~6.8°.
+        let angle_b = 150.0_f32.to_radians();
+        let qa = [0.0f32, 0.0, 0.0, 1.0];
+        let qb = [0.0f32, 0.0, (angle_b * 0.5).sin(), (angle_b * 0.5).cos()];
+        let make_frame = |time_s: f32, orientation_xyzw: [f32; 4]| ReplayFrame {
+            time_s,
+            car_origin_phys: [0.0; 3],
+            orientation_xyzw,
+            speed_kmh: 0.0,
+            engine_rpm: 0.0,
+            gear_idx: 0,
+            surface_id: 0,
+            flags: 0,
+            throttle: 0.0,
+            brake: 0.0,
+            steer: 0.0,
+            handbrake: 0.0,
+            wheel_steer: [0.0; 4],
+            wheel_spin: [0.0; 4],
+            wheel_jounce: [0.0; 4],
+        };
+        let f0 = make_frame(0.0, qa);
+        let f1 = make_frame(1.0, qb);
+        let rec = ReplayRecording {
+            header: ReplayHeader::default(),
+            frames: vec![f0, f1],
+        };
+        let sampled = rec.sample_at(0.25).expect("sampled frame");
+        let got_angle = 2.0 * sampled.orientation_xyzw[2].atan2(sampled.orientation_xyzw[3]);
+        let expected_angle = 37.5_f32.to_radians();
+        assert!(
+            (got_angle - expected_angle).abs() < 1e-4,
+            "L4: ReplayRecording::sample_at must use exact SLERP (expected {:.4} rad, got {:.4} rad)",
+            expected_angle,
+            got_angle
+        );
     }
 }

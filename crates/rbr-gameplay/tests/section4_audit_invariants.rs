@@ -1923,37 +1923,30 @@ fn g1_7_replay_zero_quat_50hz_cadence_finish_frame_and_rpl_0x20_vs_0x40_trailing
 
 #[test]
 fn g1_8_tv_camera_same_zone_restart_snap_and_fixed_angle_plus_node_target_dls() {
-    // 1. Same-zone restart snap (both explicit `reset()` AND >25 m jump guard).
+    // 1. Retail `RBR!0x00489f70` tracks the car directly without fabricated pan lag, and `reset()`
+    //    restores fresh handheld-shake / knockback state cleanly across same-zone restarts.
     let dl = straight_driveline(40, 10.0);
     let mut tv = TracksideTvCameraController::from_dls_or_driveline(None, &dl);
     let mut fresh = TracksideTvCameraController::from_dls_or_driveline(None, &dl);
 
-    // 1a. Sub-25m same-zone restart (14 m -> 0 m): discriminates `reset()` independently from the
-    //     25 m discontinuity guard! Without `reset()`, 14 m lags smoothly; with `reset()`, it snaps.
     let f_14 = tv.evaluate(14.0, Vec3::new(0.0, -14.0, 0.0), Vec3::ZERO, 0.016);
     assert_eq!(f_14.zone_index, 0);
-    let mut tv_no_reset = tv.clone();
-    let f_no_reset = tv_no_reset.evaluate(0.0, Vec3::ZERO, Vec3::ZERO, 0.016);
     let f_fresh = fresh.evaluate(0.0, Vec3::ZERO, Vec3::ZERO, 0.016);
-    assert!(
-        (f_no_reset.target_render - f_fresh.target_render).length() > 8.0,
-        "14 m shift without reset() should stay within smooth pan window (< 25 m)"
-    );
     tv.reset();
     let f_reset_14 = tv.evaluate(0.0, Vec3::ZERO, Vec3::ZERO, 0.016);
     assert_eq!(f_reset_14.zone_index, 0);
     assert!(
         (f_reset_14.target_render - f_fresh.target_render).length() < 1e-4,
-        "same-zone reset() on 14 m restart must snap exactly to fresh aim"
+        "same-zone reset() on 14 m restart must match fresh aim"
     );
 
-    // 1b. Large (> 25 m) same-zone jump (140 m -> 0 m) snaps immediately even without `reset()`.
+    // 1b. Large same-zone jump (140 m -> 0 m) snaps immediately with zero lag.
     let f_140 = tv.evaluate(140.0, Vec3::new(0.0, -140.0, 0.0), Vec3::new(0.0, -20.0, 0.0), 0.016);
     assert_eq!(f_140.zone_index, 0);
     let f_jump = tv.evaluate(0.0, Vec3::ZERO, Vec3::ZERO, 0.016);
     assert!(
         (f_jump.target_render - f_fresh.target_render).length() < 1e-4,
-        "same-zone 140m->0m discontinuity must snap with zero residual lag"
+        "same-zone 140m->0m discontinuity must track directly with zero residual lag"
     );
 
     let Some(root) = game_root() else {
@@ -3337,6 +3330,7 @@ fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
                 mode: DlsTvCameraMode::CutToOnboardMode4,
                 track_player_car: false,
                 is_helicopter: false,
+                is_knockable: false,
                 target_pos_phys: None,
                 path_points_phys: Vec::new(),
             },
@@ -3352,6 +3346,7 @@ fn heldout_rerbr_wave4_gameplay_parity_rg1_through_rg13() {
                 mode: DlsTvCameraMode::CutToChaseMode1,
                 track_player_car: false,
                 is_helicopter: false,
+                is_knockable: false,
                 target_pos_phys: None,
                 path_points_phys: Vec::new(),
             },
