@@ -3,9 +3,11 @@
 //! (`Misc/LM_Driver.ini`).
 //!
 //! Independently derived from:
-//! - `RichardBurnsRally_SSE.exe!0x00577840` (`HUD::LoadDigidashLayout` — resolution buckets
-//!   `<800 -> 640`, `<1024 -> 800`, `<1280 -> 1024`, `>=1280 -> 1280` + shipped `1600`,
-//!   `$` sentinel truncation, `;` line comments, reverse-ordered 28-segment rev bar)
+//! - `RichardBurnsRally_SSE.exe!0x00577840` (`HUD::LoadDigidashLayout` — retail loads
+//!   `<800 -> 640`, `<1024 -> 800`, `<1280 -> 1024`, `>=1280 -> 1280` [scaling `hud_pos` at
+//!   `0x578b8b` when `width > 1601`, never directly opening `digidash_1600.ini`]; shipped
+//!   `digidash_1600.ini`/`minidash_1600.ini` are still supported via `dash_resolution_bucket`
+//!   with `1280` fallback; `$` sentinel truncation, `;` line comments, reverse-ordered 28-segment rev bar)
 //! - `RichardBurnsRally_SSE.exe!0x00575ea0` (`HUD::ParseMinidashLayout`)
 //! - `RichardBurnsRally_SSE.exe!0x00594820` (`DIGIDASH` / `MINIMAL` / `DIGIDASH_SZ` options)
 //! - `LocoMotion.dll!0x1001ea00` (`CLM_CharacterDriver::LoadDriverIni`, `Misc\LM_Driver.ini`)
@@ -273,7 +275,7 @@ pub struct LmDriverConfig {
     pub len_handbrake_to_pulled: f32,
     pub len_gear_to_handbrake: f32,
     pub len_steeringwheel_gear: f32,
-    // `[Animation Tangents]` (mm offsets used for Bezier hand/elbow transition arcs)
+    // `[Animation Tangents]` (all 18 mm-offset keys read by `LocoMotion.dll!0x1001ea00`)
     pub tangent_hand_from_steer: [f32; 3],
     pub tangent_elbow_from_steer: [f32; 3],
     pub tangent_hand_gear_to_steer: [f32; 3],
@@ -281,8 +283,17 @@ pub struct LmDriverConfig {
     pub tangent_hand_handbrake_to_steer: [f32; 3],
     pub tangent_elbow_handbrake_to_steer: [f32; 3],
     pub tangent_hand_gear_to_pushed: [f32; 3],
+    pub tangent_hand_pushed_to_gear: [f32; 3],
+    pub tangent_elbow_gear_to_pushed: [f32; 3],
+    pub tangent_elbow_pushed_to_gear: [f32; 3],
     pub tangent_hand_handbrake_to_pulled: [f32; 3],
+    pub tangent_hand_pulled_to_handbrake: [f32; 3],
+    pub tangent_elbow_handbrake_to_pulled: [f32; 3],
+    pub tangent_elbow_pulled_to_handbrake: [f32; 3],
     pub tangent_hand_gear_to_handbrake: [f32; 3],
+    pub tangent_hand_handbrake_to_gear: [f32; 3],
+    pub tangent_elbow_gear_to_handbrake: [f32; 3],
+    pub tangent_elbow_handbrake_to_gear: [f32; 3],
 }
 
 impl Default for LmDriverConfig {
@@ -313,8 +324,17 @@ impl Default for LmDriverConfig {
             tangent_hand_handbrake_to_steer: [0.0, 0.0, 300.0],
             tangent_elbow_handbrake_to_steer: [0.0, 0.0, 300.0],
             tangent_hand_gear_to_pushed: [0.0, 0.0, -100.0],
+            tangent_hand_pushed_to_gear: [0.0, 0.0, -100.0],
+            tangent_elbow_gear_to_pushed: [0.0, 0.0, -100.0],
+            tangent_elbow_pushed_to_gear: [0.0, 0.0, -100.0],
             tangent_hand_handbrake_to_pulled: [0.0, 0.0, 100.0],
+            tangent_hand_pulled_to_handbrake: [0.0, 0.0, 100.0],
+            tangent_elbow_handbrake_to_pulled: [0.0, 0.0, 100.0],
+            tangent_elbow_pulled_to_handbrake: [0.0, 0.0, 100.0],
             tangent_hand_gear_to_handbrake: [0.0, 300.0, 0.0],
+            tangent_hand_handbrake_to_gear: [0.0, 300.0, 0.0],
+            tangent_elbow_gear_to_handbrake: [0.0, 300.0, 0.0],
+            tangent_elbow_handbrake_to_gear: [0.0, 300.0, 0.0],
         }
     }
 }
@@ -425,15 +445,60 @@ impl LmDriverConfig {
             "Hand From Gear to Gear Pushed",
             cfg.tangent_hand_gear_to_pushed,
         );
+        cfg.tangent_hand_pushed_to_gear = v3_or(
+            "Animation Tangents",
+            "Hand From Gear Pushed to Gear",
+            cfg.tangent_hand_pushed_to_gear,
+        );
+        cfg.tangent_elbow_gear_to_pushed = v3_or(
+            "Animation Tangents",
+            "Elbow From Gear to Gear Pushed",
+            cfg.tangent_elbow_gear_to_pushed,
+        );
+        cfg.tangent_elbow_pushed_to_gear = v3_or(
+            "Animation Tangents",
+            "Elbow From Gear Pushed to Gear",
+            cfg.tangent_elbow_pushed_to_gear,
+        );
         cfg.tangent_hand_handbrake_to_pulled = v3_or(
             "Animation Tangents",
             "Hand From Handbrake to Handbrake Pulled",
             cfg.tangent_hand_handbrake_to_pulled,
         );
+        cfg.tangent_hand_pulled_to_handbrake = v3_or(
+            "Animation Tangents",
+            "Hand From Handbrake Pulled to Handbrake",
+            cfg.tangent_hand_pulled_to_handbrake,
+        );
+        cfg.tangent_elbow_handbrake_to_pulled = v3_or(
+            "Animation Tangents",
+            "Elbow From Handbrake to Handbrake Pulled",
+            cfg.tangent_elbow_handbrake_to_pulled,
+        );
+        cfg.tangent_elbow_pulled_to_handbrake = v3_or(
+            "Animation Tangents",
+            "Elbow From Handbrake Pulled to Handbrake",
+            cfg.tangent_elbow_pulled_to_handbrake,
+        );
         cfg.tangent_hand_gear_to_handbrake = v3_or(
             "Animation Tangents",
             "Hand From Gear to Handbrake",
             cfg.tangent_hand_gear_to_handbrake,
+        );
+        cfg.tangent_hand_handbrake_to_gear = v3_or(
+            "Animation Tangents",
+            "Hand From Handbrake to Gear",
+            cfg.tangent_hand_handbrake_to_gear,
+        );
+        cfg.tangent_elbow_gear_to_handbrake = v3_or(
+            "Animation Tangents",
+            "Elbow From Gear to Handbrake",
+            cfg.tangent_elbow_gear_to_handbrake,
+        );
+        cfg.tangent_elbow_handbrake_to_gear = v3_or(
+            "Animation Tangents",
+            "Elbow From Handbrake to Gear",
+            cfg.tangent_elbow_handbrake_to_gear,
         );
         cfg
     }
@@ -655,5 +720,31 @@ mod tests {
     fn rejects_truncated_digidash_ini() {
         assert!(DigidashLayout::parse("855 715 195 $").is_err());
         assert!(MinidashLayout::parse("950 745 $").is_err());
+    }
+
+    #[test]
+    fn stage1b2_l10_lm_driver_parses_all_18_animation_tangent_keys() {
+        let synth = r#"
+[Animation Tangents]
+Hand From Gear Pushed to Gear = 1 2 3
+Elbow From Gear to Gear Pushed = 4 5 6
+Elbow From Gear Pushed to Gear = 7 8 9
+Hand From Handbrake Pulled to Handbrake = 10 11 12
+Elbow From Handbrake to Handbrake Pulled = 13 14 15
+Elbow From Handbrake Pulled to Handbrake = 16 17 18
+Hand From Handbrake to Gear = 19 20 21
+Elbow From Gear to Handbrake = 22 23 24
+Elbow From Handbrake to Gear = 25 26 27
+"#;
+        let cfg = LmDriverConfig::parse(synth);
+        assert_eq!(cfg.tangent_hand_pushed_to_gear, [1.0, 2.0, 3.0]);
+        assert_eq!(cfg.tangent_elbow_gear_to_pushed, [4.0, 5.0, 6.0]);
+        assert_eq!(cfg.tangent_elbow_pushed_to_gear, [7.0, 8.0, 9.0]);
+        assert_eq!(cfg.tangent_hand_pulled_to_handbrake, [10.0, 11.0, 12.0]);
+        assert_eq!(cfg.tangent_elbow_handbrake_to_pulled, [13.0, 14.0, 15.0]);
+        assert_eq!(cfg.tangent_elbow_pulled_to_handbrake, [16.0, 17.0, 18.0]);
+        assert_eq!(cfg.tangent_hand_handbrake_to_gear, [19.0, 20.0, 21.0]);
+        assert_eq!(cfg.tangent_elbow_gear_to_handbrake, [22.0, 23.0, 24.0]);
+        assert_eq!(cfg.tangent_elbow_handbrake_to_gear, [25.0, 26.0, 27.0]);
     }
 }

@@ -29,33 +29,35 @@ pub struct RetailFenceStyle {
     pub layer_step: f32,
 }
 
-/// Exact retail `g_fenceTypes` style table (`RichardBurnsRally_SSE.exe!0x007d81a0`).
+/// Exact retail `g_fenceTypes` style table (`RichardBurnsRally_SSE.exe!0x007d81a0`, 1-based `id` `1..=15`).
+///
+/// Provenance: rbr_sse_non4gb:0x006029b0
 pub const RETAIL_FENCE_STYLES: [RetailFenceStyle; 15] = [
     // 0: FENCE_TAPE (3 m, tearable 9×2, 0.074 m band, 14x U tile)
-    RetailFenceStyle { id: 0, tearable: true, cols: 9, rows: 2, band_height: 0.074, u0: 0.0, v0: 0.0, u1: 14.0, v1: 1.0, layers: 1, layer_step: 0.0 },
+    RetailFenceStyle { id: 1, tearable: true, cols: 9, rows: 2, band_height: 0.074, u0: 0.0, v0: 0.0, u1: 14.0, v1: 1.0, layers: 1, layer_step: 0.0 },
     // 1: FENCE_TAPE (6 m, tearable 17×2, 0.074 m band, 28x U tile)
-    RetailFenceStyle { id: 1, tearable: true, cols: 17, rows: 2, band_height: 0.074, u0: 0.0, v0: 0.0, u1: 28.0, v1: 1.0, layers: 1, layer_step: 0.0 },
+    RetailFenceStyle { id: 2, tearable: true, cols: 17, rows: 2, band_height: 0.074, u0: 0.0, v0: 0.0, u1: 28.0, v1: 1.0, layers: 1, layer_step: 0.0 },
     // 2: FENCE_NET (3 m, non-tearable 9×5, 0.900 m band, 32×27.125 UV)
-    RetailFenceStyle { id: 2, tearable: false, cols: 9, rows: 5, band_height: 0.900, u0: 0.0, v0: 0.0, u1: 32.0, v1: 27.125, layers: 1, layer_step: 0.0 },
+    RetailFenceStyle { id: 3, tearable: false, cols: 9, rows: 5, band_height: 0.900, u0: 0.0, v0: 0.0, u1: 32.0, v1: 27.125, layers: 1, layer_step: 0.0 },
     // 3: FENCE_NET (6 m, non-tearable 9×5, 0.900 m band, 64×27.125 UV)
-    RetailFenceStyle { id: 3, tearable: false, cols: 9, rows: 5, band_height: 0.900, u0: 0.0, v0: 0.0, u1: 64.0, v1: 27.125, layers: 1, layer_step: 0.0 },
-    // 4..5: post UV sub-rect 0 (`Signs_road.dds` strip)
-    RetailFenceStyle { id: 4, tearable: false, cols: 0, rows: 0, band_height: 0.074, u0: 0.961, v0: 0.031, u1: 0.992, v1: 0.730, layers: 1, layer_step: 0.0 },
-    RetailFenceStyle { id: 5, tearable: false, cols: 0, rows: 0, band_height: 0.900, u0: 0.961, v0: 0.031, u1: 0.992, v1: 0.730, layers: 1, layer_step: 0.0 },
+    RetailFenceStyle { id: 4, tearable: false, cols: 9, rows: 5, band_height: 0.900, u0: 0.0, v0: 0.0, u1: 64.0, v1: 27.125, layers: 1, layer_step: 0.0 },
+    // 4..5: post UV sub-rect 0 (`Signs_road.dds` strip; `0x007d81a0`: tearable=1, rows=2/5)
+    RetailFenceStyle { id: 5, tearable: true, cols: 0, rows: 2, band_height: 0.074, u0: 0.961, v0: 0.031, u1: 0.992, v1: 0.730, layers: 1, layer_step: 0.0 },
+    RetailFenceStyle { id: 6, tearable: true, cols: 0, rows: 5, band_height: 0.900, u0: 0.961, v0: 0.031, u1: 0.992, v1: 0.730, layers: 1, layer_step: 0.0 },
     // 6..7: post UV sub-rect 1
-    RetailFenceStyle { id: 6, tearable: false, cols: 0, rows: 0, band_height: 0.074, u0: 0.816, v0: 0.031, u1: 0.848, v1: 0.730, layers: 1, layer_step: 0.0 },
-    RetailFenceStyle { id: 7, tearable: false, cols: 0, rows: 0, band_height: 0.900, u0: 0.816, v0: 0.031, u1: 0.848, v1: 0.730, layers: 1, layer_step: 0.0 },
+    RetailFenceStyle { id: 7, tearable: true, cols: 0, rows: 2, band_height: 0.074, u0: 0.816, v0: 0.031, u1: 0.848, v1: 0.730, layers: 1, layer_step: 0.0 },
+    RetailFenceStyle { id: 8, tearable: true, cols: 0, rows: 5, band_height: 0.900, u0: 0.816, v0: 0.031, u1: 0.848, v1: 0.730, layers: 1, layer_step: 0.0 },
     // 8..9: post UV sub-rect 2
-    RetailFenceStyle { id: 8, tearable: false, cols: 0, rows: 0, band_height: 0.074, u0: 0.863, v0: 0.027, u1: 0.895, v1: 0.730, layers: 1, layer_step: 0.0 },
-    RetailFenceStyle { id: 9, tearable: false, cols: 0, rows: 0, band_height: 0.900, u0: 0.863, v0: 0.027, u1: 0.895, v1: 0.730, layers: 1, layer_step: 0.0 },
+    RetailFenceStyle { id: 9, tearable: true, cols: 0, rows: 2, band_height: 0.074, u0: 0.863, v0: 0.027, u1: 0.895, v1: 0.730, layers: 1, layer_step: 0.0 },
+    RetailFenceStyle { id: 10, tearable: true, cols: 0, rows: 5, band_height: 0.900, u0: 0.863, v0: 0.027, u1: 0.895, v1: 0.730, layers: 1, layer_step: 0.0 },
     // 10..11: post UV sub-rect 3
-    RetailFenceStyle { id: 10, tearable: false, cols: 0, rows: 0, band_height: 0.074, u0: 0.910, v0: 0.027, u1: 0.941, v1: 0.730, layers: 1, layer_step: 0.0 },
-    RetailFenceStyle { id: 11, tearable: false, cols: 0, rows: 0, band_height: 0.900, u0: 0.910, v0: 0.027, u1: 0.941, v1: 0.730, layers: 1, layer_step: 0.0 },
+    RetailFenceStyle { id: 11, tearable: true, cols: 0, rows: 2, band_height: 0.074, u0: 0.910, v0: 0.027, u1: 0.941, v1: 0.730, layers: 1, layer_step: 0.0 },
+    RetailFenceStyle { id: 12, tearable: true, cols: 0, rows: 5, band_height: 0.900, u0: 0.910, v0: 0.027, u1: 0.941, v1: 0.730, layers: 1, layer_step: 0.0 },
     // 12..13: BARBED_WIRE (3/6 m, non-tearable, 2 layers dropped by 0.4 m, 0.074 m band)
-    RetailFenceStyle { id: 12, tearable: false, cols: 9, rows: 2, band_height: 0.074, u0: 0.0, v0: 0.0, u1: 14.0, v1: 1.0, layers: 2, layer_step: 0.4 },
-    RetailFenceStyle { id: 13, tearable: false, cols: 17, rows: 2, band_height: 0.074, u0: 0.0, v0: 0.0, u1: 28.0, v1: 1.0, layers: 2, layer_step: 0.4 },
-    // 14: barbed wire post UV sub-rect
-    RetailFenceStyle { id: 14, tearable: false, cols: 0, rows: 0, band_height: 0.074, u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0, layers: 2, layer_step: 0.4 },
+    RetailFenceStyle { id: 13, tearable: false, cols: 9, rows: 2, band_height: 0.074, u0: 0.0, v0: 0.0, u1: 14.0, v1: 1.0, layers: 2, layer_step: 0.4 },
+    RetailFenceStyle { id: 14, tearable: false, cols: 17, rows: 2, band_height: 0.074, u0: 0.0, v0: 0.0, u1: 28.0, v1: 1.0, layers: 2, layer_step: 0.4 },
+    // 14: barbed wire post UV sub-rect (`0x007d81a0`: tearable=0, rows=2)
+    RetailFenceStyle { id: 15, tearable: false, cols: 0, rows: 2, band_height: 0.074, u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0, layers: 2, layer_step: 0.4 },
 ];
 
 /// Retail span top elevation above post foot (`RBR!0x00604610` `[0x795e14] = 1.0f`).
@@ -121,6 +123,8 @@ impl FenceChain {
 
     /// `true` for barbed wire styles (`attrs[0] ∈ {12, 13}`, skipping ambient wind/gravity in
     /// `NStickSystem::ApplyForces` `RBR!0x006080e0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x006080e0
     #[must_use]
     pub const fn is_barbed_wire(&self) -> bool {
         matches!(self.attrs[0], 12 | 13)
@@ -136,6 +140,9 @@ pub struct FncFile {
 }
 
 impl FncFile {
+    /// Parses a `.fnc` v2 stage fence file (`rbr_sse_non4gb:0x006038c0`, `0x006058c0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x006038c0, rbr_sse_non4gb:0x006058c0
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let version = r.read_u32()?;
@@ -270,5 +277,29 @@ mod tests {
             FncFile::parse(&bad),
             Err(FormatError::UnsupportedVersion { version: 99, .. })
         ));
+    }
+
+    #[test]
+    fn stage1b2_l13_retail_fence_styles_match_0x007d81a0() {
+        for (i, st) in RETAIL_FENCE_STYLES.iter().enumerate() {
+            assert_eq!(
+                st.id,
+                (i as u32) + 1,
+                "g_fenceTypes[{i}].id must be 1-based ({}) per 0x007d81a0",
+                i + 1
+            );
+        }
+        assert_eq!(RETAIL_FENCE_STYLES[12].id, 13);
+        assert_eq!(RETAIL_FENCE_STYLES[13].id, 14);
+        for i in [4usize, 6, 8, 10] {
+            assert!(RETAIL_FENCE_STYLES[i].tearable);
+            assert_eq!(RETAIL_FENCE_STYLES[i].rows, 2);
+        }
+        for i in [5usize, 7, 9, 11] {
+            assert!(RETAIL_FENCE_STYLES[i].tearable);
+            assert_eq!(RETAIL_FENCE_STYLES[i].rows, 5);
+        }
+        assert!(!RETAIL_FENCE_STYLES[14].tearable);
+        assert_eq!(RETAIL_FENCE_STYLES[14].rows, 2);
     }
 }

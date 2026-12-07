@@ -116,14 +116,19 @@ impl DlsCameraSpline {
             return Some(k0.pos_phys);
         }
         let u = ((dist_m - k0.cum_arc_len_m) / span).clamp(0.0, 1.0);
-        // `RBR!0x004753a0`: `flags & 0x400` = step, `flags & 0x200` = linear, else cubic Hermite.
+        // `RBR!0x004753a0`: tests `flags & 0x200` (linear, `0x475408`) BEFORE `flags & 0x400`
+        // (step, `0x475433`), else cubic Hermite (`0x00474790`).
+        if (k0.flags & 0x200) != 0 {
+            return Some([
+                k0.pos_phys[0] + (k1.pos_phys[0] - k0.pos_phys[0]) * u,
+                k0.pos_phys[1] + (k1.pos_phys[1] - k0.pos_phys[1]) * u,
+                k0.pos_phys[2] + (k1.pos_phys[2] - k0.pos_phys[2]) * u,
+            ]);
+        }
         if (k0.flags & 0x400) != 0 {
             return Some(k0.pos_phys);
         }
-        if (k0.flags & 0x200) != 0
-            || !valid_v3(k0.out_tangent_phys)
-            || !valid_v3(k1.in_tangent_phys)
-        {
+        if !valid_v3(k0.out_tangent_phys) || !valid_v3(k1.in_tangent_phys) {
             return Some([
                 k0.pos_phys[0] + (k1.pos_phys[0] - k0.pos_phys[0]) * u,
                 k0.pos_phys[1] + (k1.pos_phys[1] - k0.pos_phys[1]) * u,
@@ -167,8 +172,26 @@ pub struct DlsPropertyChannel {
     pub keys: Vec<DlsPropertyKey>,
 }
 
+/// Retail 1D cubic Hermite evaluator (`rbr_sse_non4gb:0x00474a30`).
+#[inline]
+fn eval_dls_hermite_1d(u: f32, p0: f32, p1: f32, m0: f32, m1: f32) -> f32 {
+    let u2 = u * u;
+    let u3 = u2 * u;
+    (2.0 * u3 - 3.0 * u2 + 1.0) * p0
+        + (3.0 * u2 - 2.0 * u3) * p1
+        + (u3 - 2.0 * u2 + u) * m0
+        + (u3 - u2) * m1
+}
+
 impl DlsPropertyChannel {
-    /// Evaluates this property channel at timeline position `t` (clamped at endpoints).
+    /// Evaluates this property channel at timeline position `t` (clamped at endpoints) matching
+    /// retail `rbr_sse_non4gb:0x00478140` + `0x00474a30`:
+    /// - `(ktype & 0x200) != 0` (checked first, `0x4781ef`): linear interpolation,
+    /// - `(ktype & 0x400) != 0` (checked second, `0x478237`): step hold at `a.value`,
+    /// - otherwise: 2D parametric cubic Hermite `(T(u), V(u))` solved via 3 bisection steps
+    ///   (`ebp = 3`, `0x478290..0x4782ee`) + 1 secant step (`0x4782f0..0x478360`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00478140, rbr_sse_non4gb:0x00474a30
     #[must_use]
     pub fn sample(&self, t: f32) -> Option<f32> {
         if self.keys.is_empty() || !t.is_finite() {
@@ -186,11 +209,42 @@ impl DlsPropertyChannel {
         let a = self.keys[i1 - 1];
         let b = self.keys[i1];
         let span = b.time - a.time;
-        if !span.is_finite() || span <= 1e-6 || (a.ktype & 0x400) != 0 {
+        if (a.ktype & 0x200) != 0 {
+            if !span.is_finite() || span <= 1e-6 {
+                return Some(a.value);
+            }
+            let u = ((t - a.time) / span).clamp(0.0, 1.0);
+            let v = a.value + (b.value - a.value) * u;
+            return Some(if v.is_finite() { v } else { a.value });
+        }
+        if (a.ktype & 0x400) != 0 || !span.is_finite() || span <= 1e-6 {
             return Some(a.value);
         }
-        let u = ((t - a.time) / span).clamp(0.0, 1.0);
-        let v = a.value + (b.value - a.value) * u;
+
+        // Retail `0x0047823c..0x0047836f`: 3-step bisection on T(u) followed by 1 secant step.
+        let eval_t = |u: f32| eval_dls_hermite_1d(u, a.time, b.time, a.tangents[2], b.tangents[0]);
+        let mut lo = 0.0f32;
+        let mut hi = 1.0f32;
+        let mut mid = 0.5f32;
+        let mut t_mid = eval_t(mid);
+        for _ in 0..3 {
+            if t > t_mid {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            mid = (hi - lo) * 0.5 + lo;
+            t_mid = eval_t(mid);
+        }
+        let t_lo = eval_t(lo);
+        let t_hi = eval_t(hi);
+        let denom = t_hi - t_lo;
+        let u = if denom.is_finite() && denom.abs() > 1e-12 {
+            lo + (t - t_lo) * (hi - lo) / denom
+        } else {
+            mid
+        };
+        let v = eval_dls_hermite_1d(u, a.value, b.value, a.tangents[3], b.tangents[1]);
         Some(if v.is_finite() { v } else { a.value })
     }
 }
@@ -436,7 +490,9 @@ pub struct DlsSchoolExercise {
 /// Verified against real vanilla (`track-10_O.dls`) and RSF (`127-Loch Ard/track-127_N.dls`) stages:
 /// - `field0`: note / marker type ID (`21` = Start, `23` = Split, `22` = Finish, `24` = Stop Control,
 ///   `0..=11` / `25..=26` / `102` / `112` = corners, `13` = distance call, `14..=20` / `27..=32` = hazards/line)
-/// - `field1`: modifier bitflags (`0x0004` Long, `0x0010` Tightens, `0x0400` Don't Cut, `0x2000` Caution)
+/// - `field1`: modifier bitflags (see [`crate::pacenote::flags`]: `0x0001` Narrows, `0x0002` Wide Out,
+///   `0x0004` Tightens, `0x0008` Don't Cut, `0x0010` Cut, `0x0020` Crest, `0x0040` Plus,
+///   `0x0080` Minus, `0x0100` Maybe, `0x0200` Long)
 /// - `field2`: raw IEEE-754 `f32` bits of the driveline distance in meters (`distance_m()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DlsTriggerEntry {
@@ -3074,5 +3130,122 @@ mod tests {
         assert!(pl.direction < 0.0);
         pl.advance(1.0); // 1.0 + (-2.0)*(-1.0) = 3.0!
         assert!((pl.current_t - 3.0).abs() < 1e-4, "must advance away from start_t, got {}", pl.current_t);
+    }
+
+    #[test]
+    fn stage1b2_m1_dls_property_channel_hermite_and_flag_precedence() {
+        // 1. Non-linear/non-step (`ktype = 0x101`) must use retail `0x00478140` 2D parametric
+        //    cubic Hermite (`T(u), V(u)` via `0x00474a30`), NOT linear interpolation.
+        let ch = DlsPropertyChannel {
+            target_id: 1,
+            prop_kind: 4,
+            flags: 0,
+            keys: vec![
+                DlsPropertyKey {
+                    ktype: 0x101,
+                    time: 0.0,
+                    value: 0.0,
+                    tangents: [0.0, 0.0, 0.5, 4.0],
+                },
+                DlsPropertyKey {
+                    ktype: 0x101,
+                    time: 2.0,
+                    value: 2.0,
+                    tangents: [0.5, -2.0, 0.0, 0.0],
+                },
+            ],
+        };
+        // At u = 0.5: T(0.5) = 0.5*(0+2) + 0.125*(0.5 - 0.5) = 1.0 exactly,
+        // so V(0.5) = 0.5*(0+2) + 0.125*(4.0 - (-2.0)) = 1.75 (linear would give 1.0).
+        let v = ch.sample(1.0).expect("hermite midpoint");
+        assert!(
+            (v - 1.75).abs() < 1e-3,
+            "expected retail 2D Hermite V(u=0.5)=1.75, got {v}"
+        );
+
+        // 2. Flag precedence (`0x4781ef` tests 0x200 linear BEFORE `0x478237` tests 0x400 step).
+        let both_flags = DlsPropertyChannel {
+            target_id: 1,
+            prop_kind: 1,
+            flags: 0,
+            keys: vec![
+                DlsPropertyKey {
+                    ktype: 0x600,
+                    time: 0.0,
+                    value: 0.0,
+                    tangents: [0.0; 4],
+                },
+                DlsPropertyKey {
+                    ktype: 0x600,
+                    time: 1.0,
+                    value: 10.0,
+                    tangents: [0.0; 4],
+                },
+            ],
+        };
+        let v_both = both_flags.sample(0.5).expect("0x600 midpoint");
+        assert!(
+            (v_both - 5.0).abs() < 1e-5,
+            "ktype 0x600 (0x200|0x400) must take linear (5.0) before step (0.0), got {v_both}"
+        );
+
+        // 3. Shipped corpus regression check (`track-61_O.dls` prop_kind=4 spline distance).
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Maps/track-61_O.dls");
+        if path.exists() {
+            let bytes = std::fs::read(&path).expect("read track-61_O.dls");
+            let dls = DlsFile::parse(&bytes).expect("parse track-61_O.dls");
+            let mut found = false;
+            for set in &dls.animation_sets {
+                for chan in &set.property_channels {
+                    if chan.prop_kind == 4
+                        && let Some(first) = chan.keys.first()
+                        && let Some(last) = chan.keys.last()
+                        && first.time <= 2574.66
+                        && last.time >= 2574.66
+                    {
+                        let s = chan.sample(2574.66).unwrap();
+                        if (s - 1765.361).abs() < 0.2 {
+                            found = true;
+                        }
+                    }
+                }
+            }
+            assert!(
+                found,
+                "track-61_O.dls prop_kind=4 channel at t=2574.66 must match retail Hermite 1765.361 (not linear 2446.465)"
+            );
+        }
+    }
+
+    #[test]
+    fn stage1b2_l1_dls_spline_linear_flag_precedes_step_flag() {
+        let sp = DlsCameraSpline {
+            group_id: 1,
+            spline_id: 1,
+            points_phys: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            keys: vec![
+                DlsSplineKey {
+                    flags: 0x600,
+                    pos_phys: [0.0, 0.0, 0.0],
+                    in_tangent_phys: [0.0; 3],
+                    out_tangent_phys: [0.0; 3],
+                    cum_arc_len_m: 0.0,
+                },
+                DlsSplineKey {
+                    flags: 0x600,
+                    pos_phys: [10.0, 0.0, 0.0],
+                    in_tangent_phys: [0.0; 3],
+                    out_tangent_phys: [0.0; 3],
+                    cum_arc_len_m: 10.0,
+                },
+            ],
+        };
+        let p = sp.eval_at_distance(5.0).expect("0x600 midpoint");
+        assert!(
+            (p[0] - 5.0).abs() < 1e-4,
+            "0x004753a0 tests 0x200 linear before 0x400 step; expected 5.0, got {}",
+            p[0]
+        );
     }
 }

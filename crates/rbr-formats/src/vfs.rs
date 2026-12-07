@@ -136,6 +136,15 @@ impl RbrVfs {
         &self.mounted_archives
     }
 
+    /// Resolves `rel_path` matching retail `NLBLib2::NFileCore::CFile::Open`
+    /// (`rbr_sse_non4gb:0x00401ba0`, `hedgehog3d_dll:0x1009f3b0`):
+    /// 1. Loose file under game root (always overrides archives),
+    /// 2. Mounted top-level `.rbz` index,
+    /// 3. Parent-directory `.rbz` walk: for every `/` prefix `<prefix>/<tail>`, if loose
+    ///    `<prefix>.rbz` exists on disk, searches inside it for `<stem>/<tail>` or `<tail>`
+    ///    (e.g. `Maps/track-41_M_textures/damp/foo.dds` -> `Maps/track-41_M_textures.rbz`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00401ba0, hedgehog3d_dll:0x1009f3b0
     fn locate(&self, rel_path: &str) -> Option<VfsEntry> {
         let key = normalize_rel_path(rel_path);
         if let Some(p) = self.loose_index.get(&key) {
@@ -146,6 +155,40 @@ impl RbrVfs {
                 archive_path: archive_path.clone(),
                 entry_name: entry_name.clone(),
             });
+        }
+        // Walk every `/` prefix from deepest to shallowest (`0x00401ba0`), checking whether
+        // `<prefix>.rbz` exists loosely and contains `<stem>/<tail>` or `<tail>`.
+        for (slash_idx, ch) in key.rmatch_indices('/') {
+            let _ = ch;
+            let prefix = &key[..slash_idx];
+            let tail = &key[slash_idx + 1..];
+            if prefix.is_empty() || tail.is_empty() {
+                continue;
+            }
+            let cand_rbz_key = format!("{prefix}.rbz");
+            let Some(archive_path) = self.loose_index.get(&cand_rbz_key) else {
+                continue;
+            };
+            let stem = prefix.rsplit('/').next().unwrap_or(prefix);
+            let want_with_stem = format!("{stem}/{tail}");
+            let Ok(file) = File::open(archive_path) else {
+                continue;
+            };
+            let Ok(zip) = ZipArchive::new(file) else {
+                continue;
+            };
+            for raw_name in zip.file_names() {
+                if raw_name.ends_with('/') || raw_name.ends_with('\\') {
+                    continue;
+                }
+                let norm = normalize_rel_path(raw_name);
+                if norm == want_with_stem || norm == tail {
+                    return Some(VfsEntry::Rbz {
+                        archive_path: archive_path.clone(),
+                        entry_name: raw_name.to_string(),
+                    });
+                }
+            }
         }
         None
     }
@@ -580,5 +623,37 @@ mod tests {
             read_zip_entry_bounded(&mut cursor2, u64::MAX, 1024, "too_big.bin"),
             Err(FormatError::InvalidData { context: "zip", .. })
         ));
+    }
+
+    #[test]
+    fn stage1b2_l3_vfs_walks_parent_directory_rbz_archives() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!("rbr_stage1b2_l3_vfs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Maps")).expect("mkdir Maps");
+
+        // Create `Maps/foo.rbz` containing member `foo/bar.txt` and `foo/override.txt`
+        // (matching retail `Maps/track-10_O_textures.rbz` -> `track-10_O_textures/dry/...`).
+        {
+            let file = File::create(tmp.join("Maps/foo.rbz")).expect("create foo.rbz");
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("foo/bar.txt", opts).unwrap();
+            zw.write_all(b"from_sub_rbz").unwrap();
+            zw.start_file("foo/override.txt", opts).unwrap();
+            zw.write_all(b"from_rbz").unwrap();
+            zw.finish().unwrap();
+        }
+        // Loose file overrides the `.rbz` member.
+        fs::create_dir_all(tmp.join("Maps/foo")).unwrap();
+        fs::write(tmp.join("Maps/foo/override.txt"), b"from_loose").unwrap();
+
+        let vfs = RbrVfs::open_game_root(&tmp).expect("open_game_root");
+        assert!(vfs.exists("Maps/foo/bar.txt"), "parent-dir .rbz walk must locate Maps/foo/bar.txt");
+        assert_eq!(vfs.read("Maps/foo/bar.txt").unwrap(), b"from_sub_rbz");
+        assert_eq!(vfs.read("Maps/foo/override.txt").unwrap(), b"from_loose");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

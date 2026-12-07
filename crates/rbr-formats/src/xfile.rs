@@ -48,6 +48,8 @@ pub struct XMesh {
 }
 
 /// Parses a `.xform` binary file containing `N` packed 64-byte (`16 × f32`) D3D9 4×4 matrices.
+///
+/// Provenance: rbr_rx_dll:0x1001dc40
 pub fn parse_xforms(data: &[u8]) -> Result<Vec<[f32; 16]>> {
     if data.len() < 64 {
         return Err(FormatError::InvalidData {
@@ -83,6 +85,8 @@ enum XToken {
 
 impl XMesh {
     /// Parses a binary DirectX `.x` file (`xof 0302bin 0032` / `xof 0303bin 0032`).
+    ///
+    /// Provenance: rbr_rx_dll:0x10018e60, rbr_rx_dll:0x1001eaa0
     pub fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < 16 || &data[0..4] != b"xof " {
             return Err(FormatError::InvalidMagic {

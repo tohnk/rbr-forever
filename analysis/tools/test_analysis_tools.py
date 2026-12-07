@@ -763,6 +763,31 @@ class Stage1ATriageAndRustInventoryTests(unittest.TestCase):
             )
         conn.close()
 
+    def test_claim_subjects_never_override_curated_symbol_downgrade(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        self._seed_triage_fixture(conn)
+        cur = conn.cursor()
+        # Curated downgrade at L1 (0x402000) vs uncurated subject at L0 (0x403000)
+        cur.execute(
+            "UPDATE functions SET coverage_level = 'L1' WHERE artifact_id='rbr_sse_non4gb' AND entry_va=?",
+            (0x00402000,),
+        )
+        claim = {"id": "CLM-TEST", "subsystem_id": "rendering", "status": "supported"}
+        curated = {("rbr_sse_non4gb", 0x00402000)}
+
+        self.assertFalse(
+            build_map.apply_claim_subject_coverage(cur, claim, {"artifact_id": "rbr_sse_non4gb", "va": 0x00402000}, curated)
+        )
+        self.assertTrue(
+            build_map.apply_claim_subject_coverage(cur, claim, {"artifact_id": "rbr_sse_non4gb", "va": 0x00403000}, curated)
+        )
+        cov = dict(
+            cur.execute("SELECT entry_va, coverage_level FROM functions WHERE artifact_id='rbr_sse_non4gb'").fetchall()
+        )
+        self.assertEqual(cov[0x00402000], "L1")
+        self.assertEqual(cov[0x00403000], "L4")
+        conn.close()
+
     def test_rust_inventory_prod_split_unlogged_stale_refs_and_bijection_check(self) -> None:
         sample_rs = '''
 //! Retail parser (`RBR!0x00402000`, `RBR!0x00402020`).

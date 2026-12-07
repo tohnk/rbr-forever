@@ -601,11 +601,15 @@ pub fn parse_car_shader_settings(doc: &IniDoc) -> CarShaderSettings {
 }
 
 /// Retail `Cars/GhostCarSettings.ini` `[Settings]` parameters (`HedgeHog3D.dll!0x1007ecb0`, `RR-14`).
+///
+/// Provenance: hedgehog3d_dll:0x1007ecb0
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GhostCarSettings {
-    /// Flat ghost ambient RGB tint (`Ambient`, default `[0.5, 0.5, 0.7]`).
+    /// Flat ghost ambient RGB tint (`Ambient`, binary default `[0.5, 0.5, 0.5]` at `0x101b41d8`;
+    /// shipped `Cars/GhostCarSettings.ini` sets `0.5 0.5 0.7`).
     pub ambient: [f32; 3],
-    /// Distance-squared divisor (`FadeDistance`, default `100.0` -> `alpha = min(dist^2 / FadeDistance, MaxOpacity)`).
+    /// Distance-squared divisor (`FadeDistance`, default `100.0`; `0.0` replaced with `1.0` at
+    /// `0x1007ef38..0x1007ef5d` -> `alpha = min(dist^2 / FadeDistance, MaxOpacity)`).
     pub fade_distance: f32,
     /// Maximum ghost opacity (`MaxOpacity`, default `0.7`).
     pub max_opacity: f32,
@@ -614,14 +618,16 @@ pub struct GhostCarSettings {
 impl Default for GhostCarSettings {
     fn default() -> Self {
         Self {
-            ambient: [0.5, 0.5, 0.7],
+            ambient: [0.5, 0.5, 0.5],
             fade_distance: 100.0,
             max_opacity: 0.7,
         }
     }
 }
 
-/// Parses `Cars/GhostCarSettings.ini` into [`GhostCarSettings`] (`RR-14`).
+/// Parses `Cars/GhostCarSettings.ini` into [`GhostCarSettings`] (`HedgeHog3D.dll!0x1007ecb0`, `RR-14`).
+///
+/// Provenance: hedgehog3d_dll:0x1007ecb0
 #[must_use]
 pub fn parse_ghost_car_settings(doc: &IniDoc) -> GhostCarSettings {
     let mut out = GhostCarSettings::default();
@@ -631,18 +637,18 @@ pub fn parse_ghost_car_settings(doc: &IniDoc) -> GhostCarSettings {
     if let Some(a) = sec.get_vec3("Ambient")
         && a.iter().all(|v| v.is_finite())
     {
-        out.ambient = [a[0].clamp(0.0, 2.0), a[1].clamp(0.0, 2.0), a[2].clamp(0.0, 2.0)];
+        out.ambient = a;
     }
     if let Some(fd) = sec.get_f32("FadeDistance")
         && fd.is_finite()
-        && fd > 0.0
     {
-        out.fade_distance = fd.clamp(1.0, 100_000.0);
+        // `HedgeHog3D.dll!0x1007ef38..0x1007ef5d`: replaces `== 0.0` with `1.0`, otherwise unclamped.
+        out.fade_distance = if fd == 0.0 { 1.0 } else { fd };
     }
     if let Some(mo) = sec.get_f32("MaxOpacity")
         && mo.is_finite()
     {
-        out.max_opacity = mo.clamp(0.0, 1.0);
+        out.max_opacity = mo;
     }
     out
 }
@@ -2494,22 +2500,23 @@ fn strip_inline_comment(s: &str) -> &str {
 pub const DEFAULT_NGP_SHIFT_DELTA_RPM: f32 = 200.0;
 
 /// Parses `[NGP] gearChangeIndicatorDeltaRPM` from a parsed `RichardBurnsRally.ini` document
-/// (`NGP.dll!0x100f1682..0x100f169a`, `0x1007aea0`).
+/// (`NGP.dll!0x100f0820` `0x100f15f4..0x100f169a`, `0x1007aea0`).
 ///
-/// Missing, malformed, or negative values return [`DEFAULT_NGP_SHIFT_DELTA_RPM`] (`200.0`);
-/// `0` is preserved explicitly (collapses the 7-stage indicator to binary off/red at target RPM).
+/// Matches NGP's C `atoi` helper (`0x100735f0`, default `200` when absent): negative parsed values
+/// fall back to [`DEFAULT_NGP_SHIFT_DELTA_RPM`] (`200.0`); non-numeric present values parse as `0`
+/// via `atoi`; positive values are unclamped (`0` collapses the 7-stage indicator to binary off/red).
+///
+/// Provenance: ngp_dll:0x100f0820, ngp_dll:0x1007aea0
 #[must_use]
 pub fn parse_ngp_shift_delta_rpm(doc: &IniDoc) -> f32 {
     let Some(raw) = doc.get_unquoted("NGP", "gearChangeIndicatorDeltaRPM") else {
         return DEFAULT_NGP_SHIFT_DELTA_RPM;
     };
-    let Ok(val) = raw.trim().parse::<i32>() else {
-        return DEFAULT_NGP_SHIFT_DELTA_RPM;
-    };
+    let val = parse_c_atoi(raw);
     if val < 0 {
         DEFAULT_NGP_SHIFT_DELTA_RPM
     } else {
-        (val as f32).min(5000.0)
+        val as f32
     }
 }
 
@@ -2800,7 +2807,7 @@ pub enum RoadWetness {
 
 impl RoadWetness {
     /// Returns the normalized NGP surface water factor (`0.0` dry, `0.45` damp, `0.90` wet)
-    /// feeding `CTyre` wetness grip (`RBR!0x00531c70`).
+    /// feeding `CTyre` wetness grip (`RBR!0x00534e70`).
     #[must_use]
     pub const fn water_factor(self) -> f32 {
         match self {
@@ -2827,8 +2834,14 @@ pub struct TrackWeatherEntry {
 /// Parses `Maps/TrackSettings.ini` sections following `NGP.dll!0x10089ee0`
 /// (`rbr::legacy::support::TrackWeatherParser::readTrackSettings`) and `0x100d27d0`.
 ///
-/// Section headers follow `<map_id><time_char>_<tintSet>_<sky>[_<conditions>]` (e.g.
-/// `01m_crisp_clear`, `41n_wet_heavyrain`, `10d_hazy_lightsnow`).
+/// Section headers follow either:
+/// - 3-part: `<map_id><M|E|N>_<conditions>_<sky>` (e.g. `04E_crisp_clear`, `01m_crisp_clear`)
+/// - 4-part: `<map_id><O|S>_<M|E|N>_<conditions>_<sky>` (e.g. `20O_N_norain_lightcloud`,
+///   `69S_E_nosnow_heavycloud`)
+///
+/// Matches NGP's reverse token extraction (`0x1008a2ee..0x1008a585`): `sky = parts[n-1]`,
+/// `conditions = parts[n-2]`, `time_of_day = parts[n-3]` (when 4-part) or `parts[0]` suffix
+/// (when 3-part), and `tint_set` = trailing letter of `parts[0]`.
 ///
 /// Provenance: ngp_dll:0x10089ee0, ngp_dll:0x10087290, ngp_dll:0x100666f0, ngp_dll:0x100d27d0
 #[must_use]
@@ -2844,43 +2857,53 @@ pub fn parse_track_settings_weather(doc: &IniDoc) -> Vec<TrackWeatherEntry> {
         let Ok(map_id) = digits.parse::<u32>() else {
             continue;
         };
-        let suffix = &head[digits.len()..];
-        let time_of_day = match suffix.to_ascii_lowercase().as_str() {
-            "m" => "morning",
-            "e" => "evening",
-            "n" => "noon",
-            _ => "default",
-        }
-        .to_string();
-        let tint_set = parts[1].to_ascii_lowercase();
-        let sky = parts[2].to_ascii_lowercase();
-        let conditions = if parts.len() >= 4 {
-            parts[3..].join("_").to_ascii_lowercase()
-        } else if sky.contains("rain") || sky.contains("snow") || sky.contains("fog") {
-            sky.clone()
+        let suffix = head[digits.len()..].to_ascii_lowercase();
+        let sky = parts[parts.len() - 1].to_ascii_lowercase();
+        let conditions = parts[parts.len() - 2].to_ascii_lowercase();
+        let (tint_set, tod_token) = if parts.len() >= 4 {
+            let tod = parts[parts.len() - 3].to_ascii_lowercase();
+            let tint = if suffix.is_empty() {
+                tod.clone()
+            } else {
+                suffix
+            };
+            (tint, tod)
         } else {
-            "normal".to_string()
+            (suffix.clone(), suffix)
+        };
+        let time_of_day = match tod_token.as_str() {
+            "m" => "morning".to_string(),
+            "e" => "evening".to_string(),
+            "n" => "noon".to_string(),
+            "" => "default".to_string(),
+            other => other.to_string(),
         };
 
-        let combined = format!("{tint_set}_{sky}_{conditions}");
-        let road_wetness = if combined.contains("heavyrain")
-            || combined.contains("wet")
-            || combined.contains("heavysnow")
-        {
+        let is_wet = matches!(conditions.as_str(), "heavyrain" | "heavysnow" | "wet")
+            || matches!(sky.as_str(), "heavyrain" | "heavysnow" | "wet")
+            || conditions.contains("heavyrain")
+            || conditions.contains("heavysnow")
+            || sky.contains("heavyrain")
+            || sky.contains("heavysnow");
+        let is_damp = matches!(
+            conditions.as_str(),
+            "lightrain" | "lightsnow" | "heavyfog" | "damp" | "rain"
+        ) || matches!(
+            sky.as_str(),
+            "lightrain" | "lightsnow" | "heavyfog" | "damp" | "rain"
+        ) || (conditions.contains("rain") && !conditions.contains("norain"))
+            || (sky.contains("rain") && !sky.contains("norain"));
+        let road_wetness = if is_wet {
             RoadWetness::Wet
-        } else if combined.contains("lightrain")
-            || combined.contains("rain")
-            || combined.contains("damp")
-            || combined.contains("lightsnow")
-            || combined.contains("heavyfog")
-        {
+        } else if is_damp {
             RoadWetness::Damp
         } else {
             RoadWetness::Dry
         };
         let good_weather = road_wetness == RoadWetness::Dry
-            && !combined.contains("heavycloud")
-            && !combined.contains("fog");
+            && !sky.contains("heavycloud")
+            && !conditions.contains("fog")
+            && !sky.contains("fog");
 
         out.push(TrackWeatherEntry {
             section: sec.clone(),
@@ -3376,6 +3399,8 @@ impl ServiceSfxIni {
 }
 
 /// One `[SOUNDDEF::*]` attenuation definition from `Audio/Ingame.ini` (`RBR!0x004d48e0`).
+///
+/// Provenance: rbr_sse_non4gb:0x004d48e0
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IngameSoundDef {
     pub volume: f32,
@@ -3387,21 +3412,25 @@ pub struct IngameSoundDef {
 impl Default for IngameSoundDef {
     fn default() -> Self {
         Self {
-            volume: 1.0,
+            volume: 0.0,
             outside_volume: 0.0,
-            min_distance: 10.0,
-            max_distance: 50.0,
+            min_distance: 0.0,
+            max_distance: 0.0,
         }
     }
 }
 
-/// Parsed `Audio/Ingame.ini` (`[SOUNDDEF::*]`, 15 entries; `RBR!0x004d4a70`).
+/// Parsed `Audio/Ingame.ini` (`[SOUNDDEF::*]`, 15 entries; `RBR!0x004d48e0`, `0x004d4a70`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IngameSoundDefs {
     pub defs: BTreeMap<String, IngameSoundDef>,
 }
 
 impl IngameSoundDefs {
+    /// Parses `[SOUNDDEF::*]` sections matching `rbr_sse_non4gb:0x004d48e0` (all 4 keys default
+    /// to `0.0f` unclamped via `CIni::GetFloat` `0x00495c10`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004d48e0
     #[must_use]
     pub fn from_ini(doc: &IniDoc) -> Self {
         let mut defs = BTreeMap::new();
@@ -3410,11 +3439,16 @@ impl IngameSoundDefs {
             let Some(kind) = lower.strip_prefix("sounddef::") else {
                 continue;
             };
+            let f_or_zero = |k: &str| {
+                sec.get_f32(k)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+            };
             let def = IngameSoundDef {
-                volume: sec.get_f32("Volume").unwrap_or(1.0).clamp(0.0, 2.0),
-                outside_volume: sec.get_f32("OutsideVolume").unwrap_or(0.0).clamp(0.0, 2.0),
-                min_distance: sec.get_f32("MinDistance").unwrap_or(10.0).max(0.1),
-                max_distance: sec.get_f32("MaxDistance").unwrap_or(50.0).max(0.1),
+                volume: f_or_zero("Volume"),
+                outside_volume: f_or_zero("OutsideVolume"),
+                min_distance: f_or_zero("MinDistance"),
+                max_distance: f_or_zero("MaxDistance"),
             };
             defs.insert(kind.to_string(), def);
         }
@@ -4570,5 +4604,137 @@ Pos = -0.12 2.00 -0.35
         assert_eq!(car.antenna_chains.len(), 2);
         assert_eq!(car.antenna_chains[0][0], [0.12, 1.40, -0.20]);
         assert_eq!(car.antenna_chains[1][3], [-0.12, 2.00, -0.35]);
+    }
+
+    #[test]
+    fn stage1b2_m2_track_settings_norain_and_four_part_overcast() {
+        let synth = IniDoc::parse_str(
+            r#"
+[20O_N_norain_lightcloud]
+AmbientRed = 0.5
+[41O_M_lightrain_heavycloud]
+AmbientRed = 0.4
+[20O_E_heavyrain_heavycloud]
+AmbientRed = 0.3
+[69S_E_nosnow_heavycloud]
+AmbientRed = 0.5
+[04E_crisp_clear]
+AmbientRed = 0.6
+"#,
+        );
+        let entries = parse_track_settings_weather(&synth);
+        let norain = entries
+            .iter()
+            .find(|e| e.section.eq_ignore_ascii_case("20O_N_norain_lightcloud"))
+            .expect("20O_N_norain_lightcloud");
+        assert_eq!(norain.map_id, 20);
+        assert_eq!(norain.tint_set, "o");
+        assert_eq!(norain.time_of_day, "noon");
+        assert_eq!(norain.conditions, "norain");
+        assert_eq!(norain.sky, "lightcloud");
+        assert_eq!(norain.road_wetness, RoadWetness::Dry);
+
+        let lightrain = entries
+            .iter()
+            .find(|e| e.section.eq_ignore_ascii_case("41O_M_lightrain_heavycloud"))
+            .expect("41O_M_lightrain_heavycloud");
+        assert_eq!(lightrain.tint_set, "o");
+        assert_eq!(lightrain.time_of_day, "morning");
+        assert_eq!(lightrain.conditions, "lightrain");
+        assert_eq!(lightrain.sky, "heavycloud");
+        assert_eq!(lightrain.road_wetness, RoadWetness::Damp);
+
+        let heavyrain = entries
+            .iter()
+            .find(|e| e.section.eq_ignore_ascii_case("20O_E_heavyrain_heavycloud"))
+            .expect("20O_E_heavyrain_heavycloud");
+        assert_eq!(heavyrain.road_wetness, RoadWetness::Wet);
+
+        let nosnow = entries
+            .iter()
+            .find(|e| e.section.eq_ignore_ascii_case("69S_E_nosnow_heavycloud"))
+            .expect("69S_E_nosnow_heavycloud");
+        assert_eq!(nosnow.tint_set, "s");
+        assert_eq!(nosnow.time_of_day, "evening");
+        assert_eq!(nosnow.conditions, "nosnow");
+        assert_eq!(nosnow.sky, "heavycloud");
+        assert_eq!(nosnow.road_wetness, RoadWetness::Dry);
+
+        let crisp = entries
+            .iter()
+            .find(|e| e.section.eq_ignore_ascii_case("04E_crisp_clear"))
+            .expect("04E_crisp_clear");
+        assert_eq!(crisp.tint_set, "e");
+        assert_eq!(crisp.time_of_day, "evening");
+        assert_eq!(crisp.conditions, "crisp");
+        assert_eq!(crisp.sky, "clear");
+        assert_eq!(crisp.road_wetness, RoadWetness::Dry);
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Maps/TrackSettings.ini");
+        if path.exists() {
+            let bytes = std::fs::read(&path).expect("read TrackSettings.ini");
+            let doc = IniDoc::parse_bytes(&bytes);
+            let parsed = parse_track_settings_weather(&doc);
+            let norain_secs: Vec<_> = parsed
+                .iter()
+                .filter(|e| e.section.to_ascii_lowercase().contains("norain"))
+                .collect();
+            assert_eq!(norain_secs.len(), 42);
+            for e in norain_secs {
+                assert_eq!(
+                    e.road_wetness,
+                    RoadWetness::Dry,
+                    "shipped section {} must be Dry, got {:?}",
+                    e.section,
+                    e.road_wetness
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stage1b2_l4_l5_l6_ghost_ingame_and_ngp_shift_delta_parity() {
+        // L4: `HedgeHog3D.dll!0x1007ecb0` defaults Ambient to [0.5, 0.5, 0.5],
+        // replaces FadeDistance == 0.0 with 1.0, and does not clamp 0.5 up to 1.0.
+        let empty = IniDoc::parse_str("");
+        let def_ghost = parse_ghost_car_settings(&empty);
+        assert_eq!(def_ghost.ambient, [0.5, 0.5, 0.5]);
+        let zero_fd = parse_ghost_car_settings(&IniDoc::parse_str("[Settings]\nFadeDistance = 0\n"));
+        assert!((zero_fd.fade_distance - 1.0).abs() < 1e-6);
+        let half_fd =
+            parse_ghost_car_settings(&IniDoc::parse_str("[Settings]\nFadeDistance = 0.5\n"));
+        assert!((half_fd.fade_distance - 0.5).abs() < 1e-6);
+
+        // L5: `RBR!0x004d48e0` defaults all 4 IngameSoundDef keys to 0.0 unclamped.
+        let defs = IngameSoundDefs::from_ini(&IniDoc::parse_str("[SOUNDDEF::EXHAUST]\nVolume = 2.5\n"));
+        let exh = defs.get("exhaust").expect("exhaust");
+        assert!((exh.volume - 2.5).abs() < 1e-6);
+        assert_eq!(exh.outside_volume, 0.0);
+        assert_eq!(exh.min_distance, 0.0);
+        assert_eq!(exh.max_distance, 0.0);
+
+        // L6: `NGP.dll!0x100f0820` uses C `atoi` (< 0 -> 200.0) with no 5000.0 upper clamp.
+        assert!(
+            (parse_ngp_shift_delta_rpm(&IniDoc::parse_str(
+                "[NGP]\ngearChangeIndicatorDeltaRPM = 150rpm\n"
+            )) - 150.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (parse_ngp_shift_delta_rpm(&IniDoc::parse_str(
+                "[NGP]\ngearChangeIndicatorDeltaRPM = abc\n"
+            )) - 0.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (parse_ngp_shift_delta_rpm(&IniDoc::parse_str(
+                "[NGP]\ngearChangeIndicatorDeltaRPM = 6000\n"
+            )) - 6000.0)
+                .abs()
+                < 1e-6
+        );
     }
 }

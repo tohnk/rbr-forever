@@ -49,14 +49,22 @@ pub struct EngPart {
     pub secondary_wave: Option<EngWaveTrack>,
 }
 
-/// Complete parsed `.eng` multi-RPM engine audio bank.
+/// Complete parsed `.eng` multi-RPM engine audio bank (`rbr_sse_non4gb:0x004bc370`).
 #[derive(Debug, Clone)]
 pub struct EngSound {
     pub version: u32,
     pub parts: Vec<EngPart>,
+    /// Optional trailing `(a, b)` float curve present in `version != 0x100` (`0x101`) `.eng`
+    /// files (`rbr_sse_non4gb:0x004bc4a1..0x004bc4fb`, `[this+0x105c]`, `[this+0x1050]`, `[this+0x1054]`;
+    /// e.g. 3 entries in shipped `Saxo.eng`).
+    pub trailing_curve_a: Vec<f32>,
+    pub trailing_curve_b: Vec<f32>,
 }
 
 impl EngSound {
+    /// Parses a stock RBR `.eng` (`ENGI`/`PART`/`WAVE`) bank matching `rbr_sse_non4gb:0x004bc370`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004bc370
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let magic = r.read_array::<4>()?;
@@ -137,7 +145,33 @@ impl EngSound {
             });
         }
 
-        Ok(Self { version, parts })
+        // Retail `CEngine::Load` (`0x004bc4a1..0x004bc4fb`): for `version != 0x100`, reads trailing
+        // `count: u32` followed by two `f32[count]` arrays (`[this+0x1050]` and `[this+0x1054]`).
+        let mut trailing_curve_a = Vec::new();
+        let mut trailing_curve_b = Vec::new();
+        if version != 0x100 && r.remaining() >= 4 {
+            let count = r.read_u32()? as usize;
+            if count > 0
+                && count <= 4096
+                && count.checked_mul(8).is_some_and(|need| need <= r.remaining())
+            {
+                trailing_curve_a.reserve(count);
+                trailing_curve_b.reserve(count);
+                for _ in 0..count {
+                    trailing_curve_a.push(r.read_f32()?);
+                }
+                for _ in 0..count {
+                    trailing_curve_b.push(r.read_f32()?);
+                }
+            }
+        }
+
+        Ok(Self {
+            version,
+            parts,
+            trailing_curve_a,
+            trailing_curve_b,
+        })
     }
 }
 
@@ -196,7 +230,9 @@ fn parse_wave_block(r: &mut Reader<'_>) -> Result<EngWaveTrack> {
 
     Ok(EngWaveTrack {
         version,
-        sample_rate: sample_rate.clamp(8_000, 96_000),
+        // `CWave::Load` (`rbr_sse_non4gb:0x004dd6b0`) preserves the raw header sample rate;
+        // audio consumers clamp/guard before resampling.
+        sample_rate,
         samples,
         grain_offsets,
         grain_cycles,
@@ -310,5 +346,49 @@ mod tests {
         assert!(sec.grain_offsets.is_empty());
         assert_eq!(eng.parts[1].rpm, 5000.0);
         assert!(eng.parts[1].secondary_wave.is_none());
+    }
+
+    #[test]
+    fn stage1b2_l8_eng_preserves_raw_sample_rate() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"ENGI");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(b"PART");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&2000u32.to_le_bytes());
+        buf.extend_from_slice(&100u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(&0x100u32.to_le_bytes());
+        buf.extend_from_slice(&4000u32.to_le_bytes()); // raw sample_rate < 8000
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 4]);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        let eng = EngSound::parse(&buf).unwrap();
+        assert_eq!(
+            eng.parts[0].sample_rate, 4000,
+            "0x004dd6b0 preserves raw WAVE header sample_rate without clamping"
+        );
+        assert!(eng.trailing_curve_a.is_empty());
+        assert!(eng.trailing_curve_b.is_empty());
+
+        // Corpus check against shipped `Saxo.eng` inside `audio.dat` (`version == 0x101`, `count = 3`).
+        let audio_dat = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/audio.dat");
+        if audio_dat.is_file() {
+            let raw = std::fs::read(&audio_dat).expect("read audio.dat");
+            let dat = crate::dat::DatArchive::parse(&raw).expect("parse audio.dat");
+            let entry = dat.find_file("Saxo.eng").expect("Saxo.eng in audio.dat");
+            let saxo_bytes = dat.entry_bytes(&raw, entry).expect("Saxo.eng bytes");
+            let saxo = EngSound::parse(saxo_bytes).expect("parse Saxo.eng");
+            assert_eq!(saxo.version, 0x101);
+            assert_eq!(saxo.trailing_curve_a.len(), 3);
+            assert_eq!(saxo.trailing_curve_b.len(), 3);
+            assert!((saxo.trailing_curve_a[0] - 3.277).abs() < 0.01);
+            assert!((saxo.trailing_curve_b[2] - 1.0).abs() < 0.01);
+        }
     }
 }

@@ -80,6 +80,9 @@ pub struct TrkFile {
 }
 
 impl TrkFile {
+    /// Parses a stage `.trk` file (`rbr_sse_non4gb:0x0046ed20`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0046ed20
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let mut out = Self::default();
@@ -213,6 +216,9 @@ impl TrkFile {
     }
 }
 
+/// Parses `.trk` driveline points (`rbr_sse_non4gb:0x0046a530`).
+///
+/// Provenance: rbr_sse_non4gb:0x0046a530
 fn parse_driveline_chunk(payload: &[u8]) -> Result<Vec<TrkDrivelinePoint>> {
     let mut r = Reader::new(payload);
     let count = r.read_u32()? as usize;
@@ -245,6 +251,9 @@ fn parse_driveline_chunk(payload: &[u8]) -> Result<Vec<TrkDrivelinePoint>> {
     Ok(pts)
 }
 
+/// Parses `.trk` shape collision meshes (`rbr_sse_non4gb:0x0046e300`, `[x, y, z, w]` quat order).
+///
+/// Provenance: rbr_sse_non4gb:0x0046e300
 fn parse_shape_meshes_chunk(payload: &[u8]) -> Result<Vec<ShapeCollisionMesh>> {
     let mut r = Reader::new(payload);
     let mesh_count = r.read_u32()? as usize;

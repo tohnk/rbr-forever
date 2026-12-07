@@ -11,7 +11,7 @@
 //!   optional name table, and sample data block.
 //! - FSB5 Vorbis (`mode = 15`) payloads store a sequence of `u16_le`-length-prefixed raw Vorbis
 //!   audio packets (`blocksize_0 = 256`, `blocksize_1 = 2048`), terminated by `0x0000` or EOF.
-//! - The 90 FMOD Vorbis codebook setup packets (`\x05vorbis...`) are extracted dynamically at
+//! - The 161 FMOD Vorbis codebook setup packets (`\x05vorbis...`) are extracted dynamically at
 //!   runtime from the user's `Plugins/NGP/bin/{x64,arm64,x86}/fmod.dll` PE image (located directly
 //!   preceding the `"FMOD Vorbis Codec"` marker and verified 100% by IEEE 802.3 CRC32).
 
@@ -31,9 +31,11 @@ const FSB5_MAGIC: &[u8; 4] = b"FSB5";
 const FMOD_VORBIS_MARKER: &[u8] = b"FMOD Vorbis Codec";
 const VORBIS_SETUP_MAGIC: &[u8; 7] = b"\x05vorbis";
 
-/// Standard FSB5 frequency lookup table indexed by the 4-bit frequency code (`bits 1..5`).
+/// Standard FSB5 frequency lookup table indexed by the 4-bit frequency code (`bits 1..5`,
+/// `fmod.dll` x64 `.rdata:0x180149ae0`: `[4000, 8000, 11000, 12000, 16000, 22050, 24000, 32000]`
+/// followed by `44100, 48000, 96000`).
 const FSB5_FREQUENCIES: [u32; 16] = [
-    4_000, 8_000, 11_000, 11_025, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 96_000, 0, 0, 0,
+    4_000, 8_000, 11_000, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 96_000, 0, 0, 0,
     0, 0,
 ];
 
@@ -69,7 +71,7 @@ impl Fsb5Mode {
 }
 
 /// One sample descriptor inside an `FSB5` sub-container.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Fsb5Sample {
     pub index: usize,
     pub name: String,
@@ -79,6 +81,8 @@ pub struct Fsb5Sample {
     pub loop_points: Option<(u32, u32)>,
     /// Vorbis codebook setup CRC32 (present in FSB5 `mode == 15` Vorbis chunk type `11`).
     pub vorbis_crc32: Option<u32>,
+    /// Optional peak volume float (`fmod.dll!0x180016811`, chunk type `13`, clamped `>= 0.0`).
+    pub peak_volume: Option<f32>,
     /// Byte range `[data_start..data_end)` within the `.bank` file.
     pub data_start: usize,
     pub data_end: usize,
@@ -115,7 +119,7 @@ pub struct FmodVorbisCodebookTable {
 impl FmodVorbisCodebookTable {
     /// Loads the Vorbis setup header table from `game_root/Plugins/NGP/bin/{x64,arm64,x86}/fmod.dll`.
     ///
-    /// Provenance: `fmod.dll` `.rdata` Vorbis setup table preceding `"FMOD Vorbis Codec"` (`90/90` CRC32-verified entries).
+    /// Provenance: `fmod.dll` `.rdata` Vorbis setup table preceding `"FMOD Vorbis Codec"` (`161/161` CRC32-verified entries).
     pub fn load_from_game_root(game_root: &Path) -> Result<Self> {
         const CANDIDATES: &[&str] = &[
             "Plugins/NGP/bin/x64/fmod.dll",
@@ -821,10 +825,11 @@ fn parse_fsb5(snd_tail: &[u8], abs_base: usize) -> Result<Fsb5Section> {
         const FSB5_CHANNELS: [u32; 4] = [1, 2, 6, 8];
         let mut channels = FSB5_CHANNELS[((word >> 5) & 0x3) as usize];
         let rel_data_off = (((word >> 7) & 0x07FF_FFFF) as usize) << 5;
-        let sample_count = ((word >> 34) & 0x3FFF_FFFF) as u32;
+        let mut sample_count = ((word >> 34) & 0x3FFF_FFFF) as u32;
 
         let mut loop_points = None;
         let mut vorbis_crc32 = None;
+        let mut peak_volume = None;
 
         if has_chunks {
             loop {
@@ -847,6 +852,10 @@ fn parse_fsb5(snd_tail: &[u8], abs_base: usize) -> Result<Fsb5Section> {
                     });
                 }
                 match ctype {
+                    0 if csize >= 4 => {
+                        // `fmod.dll!0x18001679c`: FSB5 sample-count u32 override.
+                        sample_count = sr.read_u32()?;
+                    }
                     1 if csize >= 1 => {
                         channels = u32::from(sr.read_u8()?);
                     }
@@ -860,6 +869,13 @@ fn parse_fsb5(snd_tail: &[u8], abs_base: usize) -> Result<Fsb5Section> {
                     }
                     11 if csize >= 4 => {
                         vorbis_crc32 = Some(sr.read_u32()?);
+                    }
+                    13 if csize >= 4 => {
+                        // `fmod.dll!0x180016811`: FSB5 peak volume float (`maxss 0.0f`).
+                        let pv = sr.read_f32()?;
+                        if pv.is_finite() {
+                            peak_volume = Some(pv.max(0.0));
+                        }
                     }
                     14 if csize >= 4 => {
                         // `fmod.dll!0x1800167ab..0x1800167c4`: FSB5 extended channel-count override
@@ -885,6 +901,7 @@ fn parse_fsb5(snd_tail: &[u8], abs_base: usize) -> Result<Fsb5Section> {
             sample_count,
             loop_points,
             vorbis_crc32,
+            peak_volume,
             rel_data_off,
         ));
     }
@@ -926,10 +943,10 @@ fn parse_fsb5(snd_tail: &[u8], abs_base: usize) -> Result<Fsb5Section> {
     let abs_data_limit = abs_data_base.saturating_add(data_size);
     let mut samples = Vec::with_capacity(num_samples);
     for i in 0..num_samples {
-        let (idx, sample_rate, channels, sample_count, loop_points, vorbis_crc32, rel_off) =
+        let (idx, sample_rate, channels, sample_count, loop_points, vorbis_crc32, peak_volume, rel_off) =
             raw_samples[i];
         let next_rel = if i + 1 < num_samples {
-            raw_samples[i + 1].6
+            raw_samples[i + 1].7
         } else {
             data_size
         };
@@ -946,6 +963,7 @@ fn parse_fsb5(snd_tail: &[u8], abs_base: usize) -> Result<Fsb5Section> {
             sample_count,
             loop_points,
             vorbis_crc32,
+            peak_volume,
             data_start,
             data_end,
         });
@@ -991,5 +1009,48 @@ mod tests {
         assert_eq!(pe.va_to_raw(0x1000_1200), None);
         assert_eq!(pe.va_to_raw(0x1000_4080), Some(0x0480));
         assert_eq!(pe.va_to_raw(0x1000_4100), None);
+    }
+
+    #[test]
+    fn stage1b2_l9_fsb5_freq_index3_and_chunk0_sample_count_override() {
+        // Construct minimal RIFF/FEV /SND /FSB5 bank with freq_idx = 3 (`12_000 Hz` per fmod.dll 0x180149ae0)
+        // and metadata chunk type 0 overriding sample_count to 4242.
+        let mut fsb = Vec::new();
+        fsb.extend_from_slice(b"FSB5");
+        fsb.extend_from_slice(&1u32.to_le_bytes()); // version
+        fsb.extend_from_slice(&1u32.to_le_bytes()); // num_samples
+        fsb.extend_from_slice(&24u32.to_le_bytes()); // shdr_size: 8B packed + 8B chunk0 + 8B chunk13
+        fsb.extend_from_slice(&0u32.to_le_bytes()); // name_size
+        fsb.extend_from_slice(&4u32.to_le_bytes()); // data_size
+        fsb.extend_from_slice(&2u32.to_le_bytes()); // mode = PCM16
+        fsb.extend_from_slice(&[0u8; 32]); // zero/flags/hash/guid (total 60B header)
+        // Packed sample header: bit0=1 (has_chunks), bits1..5=3 (freq_idx=3 -> 12000), sample_count=100
+        let packed: u64 = 1u64 | (3u64 << 1) | (100u64 << 34);
+        fsb.extend_from_slice(&packed.to_le_bytes());
+        // Chunk type 0 (`sample_count` override): more=1, csize=4, ctype=0
+        let ch0: u32 = 1u32 | (4u32 << 1);
+        fsb.extend_from_slice(&ch0.to_le_bytes());
+        fsb.extend_from_slice(&4242u32.to_le_bytes());
+        // Chunk type 13 (`peak_volume` float): more=0, csize=4, ctype=13
+        let ch13: u32 = (4u32 << 1) | (13u32 << 25);
+        fsb.extend_from_slice(&ch13.to_le_bytes());
+        fsb.extend_from_slice(&0.75f32.to_le_bytes());
+        fsb.extend_from_slice(&[0u8; 4]); // data
+
+        let mut bank = Vec::new();
+        let snd_size = fsb.len() as u32;
+        let riff_size = 4 + 8 + snd_size;
+        bank.extend_from_slice(b"RIFF");
+        bank.extend_from_slice(&riff_size.to_le_bytes());
+        bank.extend_from_slice(b"FEV ");
+        bank.extend_from_slice(b"SND ");
+        bank.extend_from_slice(&snd_size.to_le_bytes());
+        bank.extend_from_slice(&fsb);
+
+        let parsed = FmodBank::parse(&bank).expect("parse synthetic FSB5 bank");
+        let s = &parsed.fsb5_sections[0].samples[0];
+        assert_eq!(s.sample_rate, 12_000, "FSB5_FREQUENCIES[3] must be 12_000 per fmod.dll:0x180149ae0");
+        assert_eq!(s.sample_count, 4242, "chunk type 0 must override sample_count per fmod.dll:0x18001679c");
+        assert_eq!(s.peak_volume, Some(0.75), "chunk type 13 must parse peak_volume float per fmod.dll:0x180016811");
     }
 }

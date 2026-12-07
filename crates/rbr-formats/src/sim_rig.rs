@@ -15,9 +15,11 @@ use crate::ini::{IniDoc, IniSection, encode_ini_quoted};
 pub const MIN_AXIS_SPAN: f32 = 0.10;
 /// Maximum allowed inner axis deadzone (`45%`).
 pub const MAX_AXIS_DEADZONE: f32 = 0.45;
-/// Default clutch bite point threshold (`RBRControls.dll` `0x1002f220`).
-pub const DEFAULT_CLUTCH_BITE_THRESHOLD: f32 = 0.50;
-/// Default sequential paddle debounce window in milliseconds (`DeadzoneByTimeMSecGearShift`).
+/// Default clutch bite point threshold (`RBRControls.dll!0x10003497` ctor initializes
+/// `ClutchThreshold` `[eax+0xcc]` to `0x3eb33333` = `0.35f`, compared in `0x1002f220`).
+pub const DEFAULT_CLUTCH_BITE_THRESHOLD: f32 = 0.35;
+/// Default sequential paddle debounce window in milliseconds (native HID bounce-suppression
+/// default; `RBRControls.dll!0x1002ef0b` `DeadzoneByTimeMSecGearShift` defaults to `0` ms).
 pub const DEFAULT_SEQ_DEBOUNCE_MS: u16 = 60;
 
 /// Stable identity for a connected USB HID gamepad, wheelbase, pedal set, handbrake, or shifter.
@@ -1821,5 +1823,13 @@ seq_debounce_ms = 99999
         let gate_dev = parsed.hshifter.gates[2].as_ref().unwrap().device.as_ref().unwrap();
         assert_eq!(gate_dev.match_score(&dev), 4);
         assert_eq!(parsed.steer.device.as_ref(), Some(gate_dev));
+    }
+
+    #[test]
+    fn stage1b2_l11_clutch_bite_threshold_matches_rbrcontrols_ctor() {
+        assert!(
+            (DEFAULT_CLUTCH_BITE_THRESHOLD - 0.35).abs() < 1e-6,
+            "RBRControls.dll!0x10003497 initializes ClutchThreshold to 0.35f (0x3eb33333), got {DEFAULT_CLUTCH_BITE_THRESHOLD}"
+        );
     }
 }

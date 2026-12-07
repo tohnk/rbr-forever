@@ -690,6 +690,8 @@ impl SgcScene {
     /// Resolves the final column-major world matrix for every mesh in `self.meshes`,
     /// following `HedgeHog3D.dll!0x100029d0` + `0x1000c310`:
     /// `mesh_world = chained_node_tm * mesh.object_offset`, skipping the car root (`parent == -1`).
+    ///
+    /// Provenance: hedgehog3d_dll:0x100029d0
     #[must_use]
     pub fn compute_mesh_world_matrices(&self) -> Vec<[[f32; 4]; 4]> {
         self.compute_mesh_node_matrices()

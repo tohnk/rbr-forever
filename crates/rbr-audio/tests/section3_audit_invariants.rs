@@ -1950,6 +1950,8 @@ fn t2_9_t2_10_t2_11_replay_doppler_gate_isolation_high_rate_reflections_and_ster
                 grain_offsets: Vec::new(),
                 secondary_wave: None,
             }],
+            trailing_curve_a: Vec::new(),
+            trailing_curve_b: Vec::new(),
         };
         let engine = EngineSynth::from_eng("imp.eng".to_string(), &eng_sound, None);
         let mut m = MixerState::new(sr, engine, [None, None, None], [None, None, None]);

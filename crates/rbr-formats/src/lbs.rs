@@ -27,6 +27,8 @@ use crate::reader::{Reader, decode_latin1};
 use crate::{FormatError, Result};
 
 /// Exact byte strides of the 9 `GeomBlocks` vertex streams (`HedgeHog3D.dll!0x1005f1e0`..`0x1005fd60`).
+///
+/// Provenance: hedgehog3d_dll:0x1005f1e0
 pub const GEOM_STREAM_STRIDES: [usize; 9] = [16, 24, 48, 36, 60, 32, 56, 44, 68];
 
 /// Known `.lbs` / `.lb2` chunk `(type, id)` classifications observed across vanilla & RSF stages.
@@ -144,6 +146,8 @@ pub enum LbsUvAddressMode {
 
 /// Decodes `(two_sided, address_u, address_v)` from an `.lbs` `ObjectBlocks`/`SimpleMesh` `flags2`
 /// word (`HedgeHog3D.dll!0x10050d10..0x10050d96`).
+///
+/// Provenance: hedgehog3d_dll:0x10050d10
 #[inline]
 #[must_use]
 pub const fn decode_lbs_flags2(flags2: u32) -> (bool, LbsUvAddressMode, LbsUvAddressMode) {
@@ -1562,6 +1566,9 @@ fn parse_clouds_chunk(payload: &[u8]) -> Result<LbsVisibleObject> {
     parse_sky_like_chunk(payload, false, "lbs.clouds")
 }
 
+/// Parses `.lbs` VisibleObjects / Clouds mesh lists (`HedgeHog3D.dll!0x10058a90`).
+///
+/// Provenance: hedgehog3d_dll:0x10058a90
 fn parse_sky_like_chunk(
     payload: &[u8],
     has_center: bool,

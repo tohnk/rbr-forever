@@ -113,6 +113,8 @@ impl TyreDynamicState {
     /// Ideal-gas live inflation pressure (Pa) scaled from `setup_pressure_pa` at `init_gas_temp_k`
     /// (`NGP.dll!0x1005b36e -> 0x100b8040`), reduced by any active puncture bleed down to
     /// atmospheric floor (`101_325 Pa`).
+    ///
+    /// Provenance: ngp_dll:0x100b8040
     #[must_use]
     pub fn live_pressure_pa(&self, setup_pressure_pa: f32) -> f32 {
         let nominal = if setup_pressure_pa.is_finite() {
@@ -828,8 +830,15 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
         dt,
     );
 
+    // `NGP.dll!0x1005bcd0` (`0x1005bd03..0x1005bda6`): multiplies `(0.1 * min(|deg|, 10)^2 + 1.0)`
+    // by positive `TyreDef+0x100` (`FlexHeatFtr_NGP`, default `1.0`).
+    let flex_heat_ftr = if tyre.flex_heat_ftr.is_finite() && tyre.flex_heat_ftr > 0.0 {
+        tyre.flex_heat_ftr
+    } else {
+        1.0
+    };
     let camber_deg_clamped = inclination_deg.abs().min(10.0);
-    let camber_heat_scale = 0.1 * camber_deg_clamped * camber_deg_clamped + 1.0;
+    let camber_heat_scale = (0.1 * camber_deg_clamped * camber_deg_clamped + 1.0) * flex_heat_ftr;
     let rolling_heat_power = (rolling_resistance_torque * next_wheel_omega).abs() * camber_heat_scale;
     let slip_power = (force_long * v_slip_long_final).abs() + (force_lat * v_slip_lat).abs();
     step_tyre_thermal_full(
@@ -1242,14 +1251,15 @@ pub fn evaluate_tyre_forces(
     out
 }
 
-/// Exact NGP 7.5 inclination grip factor (`NGP.dll` camber wrapper).
+/// Exact NGP 7.5 inclination grip factor (`NGP.dll!0x1005bec0` camber helper, called from
+/// `0x1005bcd0` — note `0x1005bec0` is unexported in Ghidra's `functions` table).
 ///
 /// Negative `deg` (top of tyre leans INWARD, standard rally negative camber) adds `+1%/deg`
 /// cornering grip up to `1.05` across `-5°..-10°`, then drops `-2.5%/deg` beyond `-10°`.
 /// Positive `deg` (top leans outward under body roll) loses `1%/deg` up to `+5°` and
 /// `1.25%/deg` past `+5°`. Returns `(grip_scale, also_scale_cornering_stiffness)`.
 ///
-/// Provenance: ngp_dll:0x1005bec0
+/// Provenance: ngp_dll:0x1005bcd0
 #[must_use]
 pub fn ngp_inclination_grip_scale(deg: f32) -> (f32, bool) {
     if !deg.is_finite() {
@@ -1512,6 +1522,85 @@ mod wave6_low_tests {
         assert!(
             ratio > 1.018 && ratio < 1.032,
             "RP-18: loose grip_static_soil must skip 2.5% speed_grip_scale vs solid grip_static: soil={p_soil:.1}, solid={p_solid:.1}, ratio={ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn stage1b2_l20_flex_heat_ftr_ngp_scales_camber_rolling_heat() {
+        let doc_base = rbr_formats::lsp::LspDocument::parse_str(
+            r#"(("PhysicsEngine" DefManager (("Wheel" ("CAR_WHEEL_LF" Tyre ("Tyre"))))))"#,
+        )
+        .unwrap();
+        let doc_hot = rbr_formats::lsp::LspDocument::parse_str(
+            r#"(("PhysicsEngine" DefManager (("Wheel" ("CAR_WHEEL_LF" Tyre ("Tyre" FlexHeatFtr_NGP 3.0))))))"#,
+        )
+        .unwrap();
+        let cfg_base = crate::car_config::CarPhysicsConfig::from_documents(
+            "FlexBase".into(),
+            crate::surface::StageSurface::Tarmac,
+            &doc_base,
+            &doc_base,
+            None,
+            None,
+        )
+        .unwrap();
+        let cfg_hot = crate::car_config::CarPhysicsConfig::from_documents(
+            "FlexHot".into(),
+            crate::surface::StageSurface::Tarmac,
+            &doc_hot,
+            &doc_hot,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg_base.wheels[0].tyre_override.flex_heat_ftr, None);
+        assert_eq!(cfg_hot.wheels[0].tyre_override.flex_heat_ftr, Some(3.0));
+
+        let base_compound = TyreCompound::default_for(crate::surface::StageSurface::Tarmac);
+        let t_base = base_compound.with_car_ngp_overrides(cfg_base.mass, &cfg_base.wheels[0].tyre_override);
+        let t_hot = base_compound.with_car_ngp_overrides(cfg_hot.mass, &cfg_hot.wheels[0].tyre_override);
+        assert!((t_base.flex_heat_ftr - 1.0).abs() < 1e-6);
+        assert!((t_hot.flex_heat_ftr - 3.0).abs() < 1e-6);
+        let surf = SurfaceMaterial::synthetic_tarmac();
+
+        let run_temp_rise = |tyre: &TyreCompound| -> f32 {
+            let mut st = TyreDynamicState::new(293.15);
+            let r = tyre.carcass_radius;
+            let v = 30.0f32;
+            let omega = v / r;
+            let t0 = st.carcass_temp_k;
+            for _ in 0..200 {
+                let _ = step_tyre_forces(
+                    &TyreStepInput {
+                        tyre,
+                        surface: &surf,
+                        normal_load_n: 4_000.0,
+                        v_long: v,
+                        v_lat: 0.0,
+                        wheel_omega: omega,
+                        spin_angle: 0.0,
+                        spin_inertia: 1.1,
+                        drive_torque_nm: 0.0,
+                        brake_torque_max_nm: 0.0,
+                        radius: r,
+                        pressure_pa: 200_000.0,
+                        ambient_temp_k: 293.15,
+                        weather_wetness: 0.0,
+                        tyre_heat_scale: 1.0,
+                        camber_sin_left: 0.0,
+                        inclination_sin_outward: 5.0f32.to_radians().sin(),
+                        dt: 1.0 / 300.0,
+                    },
+                    &mut st,
+                );
+            }
+            st.carcass_temp_k - t0
+        };
+        let dt_base = run_temp_rise(&t_base);
+        let dt_hot = run_temp_rise(&t_hot);
+        assert!(
+            dt_base > 0.005 && dt_hot > dt_base * 2.0,
+            "NGP!0x1005bcd0 FlexHeatFtr_NGP=3.0 must scale rolling flex heat (>2x temp rise vs 1.0): base={dt_base:.4} K, hot={dt_hot:.4} K"
         );
     }
 }

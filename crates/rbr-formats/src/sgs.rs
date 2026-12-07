@@ -108,7 +108,7 @@ impl SgsCharacter {
     /// trailing `t=22` shape chunks (`REDBULL_prize_01.sgs`, `moose_01.sgs`) whose written
     /// `payload_size` stops before an unframed tail.
     ///
-    /// Provenance: hedgehog3d_dll:0x100072a0, hedgehog3d_dll:0x1000b490, hedgehog3d_dll:0x1000bb50, locomotion_dll:0x10014c20
+    /// Provenance: hedgehog3d_dll:0x100072a0, hedgehog3d_dll:0x1000b490, hedgehog3d_dll:0x1000bb50, locomotion_dll:0x10014c20, locomotion_dll:0x10015280
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let magic = r.read_array::<23>()?;
@@ -349,6 +349,8 @@ impl SgsCharacter {
 
     /// Skins all meshes in this `.sgs` character from pre-resolved (e.g. IK/shake-adjusted)
     /// bone world matrices keyed by bone ID (`HedgeHog3D.dll!0x10005890`, `0x1007f4c0`).
+    ///
+    /// Provenance: hedgehog3d_dll:0x10005890, hedgehog3d_dll:0x1007f4c0
     #[must_use]
     pub fn skin_pose_from_bone_worlds(
         &self,

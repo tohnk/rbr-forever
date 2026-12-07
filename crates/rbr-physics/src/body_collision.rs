@@ -331,7 +331,7 @@ pub struct ChassisStepReport {
     pub broken_props_delta: u32,
     pub water_depth_m: f32,
     pub brake_wall_active: bool,
-    /// `true` when overlapping a signal-only `0x4000` brake-wall segment (`RBR!0x004991c0` Rally School obstacle).
+    /// `true` when overlapping a signal-only `0x4000` brake-wall segment (Rally School obstacle).
     pub soft_brake_wall_hit: bool,
     /// `true` when overlapping a `0x8000` respawn-on-contact brake-wall segment (`RBR!0x004e4570`).
     pub brake_wall_respawn_hit: bool,
@@ -1921,9 +1921,10 @@ pub(crate) fn step_chassis_collision_with_cooldown(
                 }
             }
 
-            // 4b. Exact `RBR!0x00529640` outward-velocity brake-wall stop (`BrakeWallBuffer = 2.0 m`,
-            //     `BrakeWallFactor = 2.0`): acts ONLY on outward velocity (`v_in < 0.0`), applying
-            //     zero lateral restoring force when moving parallel or inward.
+            // 4b. Exact `rbr_sse_non4gb:0x00529640` outward-velocity brake-wall stop
+            //     (`BrakeWallBuffer = 2.0 m`, `BrakeWallFactor = 2.0`): acts ONLY on outward
+            //     velocity (`v_in < 0.0`), applying `dv = a * BrakeWallFactor * dt` unclamped
+            //     when `(-v_in) / a > dt` (`0x5296ac..0x5296dc`).
             let n3 = Vec3::new(bw.inward_normal.x, bw.inward_normal.y, 0.0);
             let v_in = linear_vel.dot(n3);
             if v_in < 0.0 {
@@ -1932,7 +1933,7 @@ pub(crate) fn step_chassis_collision_with_cooldown(
                 if d_rem > 0.01 {
                     let a = (v_in * v_in) / (d_rem * 2.0);
                     if a > 1e-6 && dt < (-v_in) / a {
-                        dv = (a * BRAKE_WALL_FACTOR * dt).min(-v_in);
+                        dv = a * BRAKE_WALL_FACTOR * dt;
                     }
                 }
                 *linear_vel += n3 * dv;
@@ -1954,9 +1955,9 @@ pub(crate) fn step_chassis_collision_with_cooldown(
         }
     }
 
-    // Pass 5: `.col` water volume hydrodynamic splash drag (`RBR!0x004fb110` quads):
-    // quadratic fluid drag `0.5 * rho_water * Cd_splash * A_submerged * v^2` opposing horizontal
-    // velocity plus hydrodynamic yaw damping.
+    // Pass 5: `.col` water volume hydrodynamic splash drag (unanchored heuristic on top of
+    // `RBR!0x004fb110` quads: quadratic fluid drag `0.5 * rho_water * Cd_splash * A_submerged * v^2`
+    // opposing horizontal velocity plus hydrodynamic yaw damping).
     let hull_bottom_z = cog_pos.z - (cog_vf.z - bounds.bottom_z).max(0.10);
     let water_depth = stage.query_water_depth(Vec3::new(cog_pos.x, cog_pos.y, hull_bottom_z));
     report.water_depth_m = water_depth;
@@ -4385,6 +4386,100 @@ mod tests {
         assert!(
             sim.state.panel_loose_angle_rad[SgcDetachablePanelKind::Bonnet.index()] > 1e-2,
             "loose Bonnet must lift/flap under forward airflow"
+        );
+    }
+
+    #[test]
+    fn stage1b2_l18_brake_wall_stop_matches_unclamped_0x00529640() {
+        use rbr_formats::col::{BrakeWall, BrakeWallNode, BrakeWallSegment, ColChunk, ColFile};
+        // Outer edge along y = -8.0 (`inward_normal = +Y`), ribbon from y = 0..-8.
+        // Place car at y = -5.94 -> `dist_to_outer = 2.06 m`, `d_rem = 2.06 - 2.00 = 0.06 m > 0.01`.
+        // With `v_in = -30.0`, `dt = 1/300`:
+        //   a = 30^2 / (2 * 0.06) = 7500 m/s^2, t_stop = 30 / 7500 = 0.004 s > dt (0.003333 s).
+        // Retail `0x00529640` applies `dv = a * 2.0 * dt = 50.0` (NOT capped at `-v_in = 30.0`),
+        // yielding `v_y = -30.0 + 50.0 = +20.0`.
+        let root = ColChunk {
+            file_offset: 0,
+            version: 4,
+            kind: 3,
+            tree_path: 0,
+            vertices: Vec::new(),
+            bvh_nodes: Vec::new(),
+            triangles: Vec::new(),
+            has_brake_wall: true,
+            brake_wall: Some(BrakeWall {
+                vertices: Vec::new(),
+                nodes: vec![BrakeWallNode {
+                    center: [0.0, -4.0],
+                    half_extents: [10.0, 4.0],
+                    leaf_start: 0,
+                    leaf_count: 1,
+                    left_child: None,
+                    right_child: None,
+                }],
+                leaf_segment_indices: vec![0],
+                segments: vec![BrakeWallSegment {
+                    inner_a: [10.0, 0.0],
+                    outer_a: [10.0, -8.0],
+                    inner_b: [-10.0, 0.0],
+                    outer_b: [-10.0, -8.0],
+                    inward_normal: [0.0, 1.0],
+                    soft_only: false,
+                    respawn_on_contact: false,
+                }],
+            }),
+            water_volumes: Vec::new(),
+            wet_water_volumes: Vec::new(),
+        };
+        let stage = StageCollision::from_parts(
+            ColFile {
+                root,
+                subchunks: Vec::new(),
+            },
+            None,
+            crate::surface::SurfaceDatabase::default(),
+        );
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = crate::car_config::CarPhysicsConfig::from_documents(
+            "BwStopTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut cog_pos = Vec3::new(0.0, -5.94, 4.0);
+        let mut linear_vel = Vec3::new(0.0, -30.0, 0.0);
+        let mut angular_vel = Vec3::ZERO;
+        let mut total_force = Vec3::ZERO;
+        let mut total_torque = Vec3::ZERO;
+        let mut damage = VehicleDamageState::default();
+        let mut knocked = BTreeSet::new();
+        let mut dyn_props = Vec::new();
+        let mut next_id = 1u32;
+        let _ = step_chassis_collision(
+            &stage,
+            &cfg.chassis,
+            cfg.cog_vf,
+            cfg.mass,
+            cfg.inertia_diag,
+            1.0 / 300.0,
+            &mut cog_pos,
+            Quat::IDENTITY,
+            &mut linear_vel,
+            &mut angular_vel,
+            &mut total_force,
+            &mut total_torque,
+            &mut damage,
+            &mut knocked,
+            &mut dyn_props,
+            &mut next_id,
+        );
+        assert!(
+            (linear_vel.y - 20.0).abs() < 0.2,
+            "RBR!0x00529640 applies unclamped dv = a*2*dt (expected v_y ~ +20.0, not capped 0.0), got {}",
+            linear_vel.y
         );
     }
 }

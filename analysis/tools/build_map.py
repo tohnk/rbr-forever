@@ -264,6 +264,30 @@ VALID_DISPOSITION_VERDICTS: frozenset[str] = frozenset(
 VALID_DISPOSITION_SCOPES: frozenset[str] = frozenset({"function", "rtti_class", "island"})
 
 
+def apply_claim_subject_coverage(
+    cur: sqlite3.Cursor,
+    claim: dict,
+    subj: dict,
+    curated_symbol_keys: set[tuple[str, int]],
+) -> bool:
+    """Promote uncurated claim subjects to L3/L4 without overriding explicit `symbols.jsonl` grades."""
+    va = subj.get("va")
+    if va is None:
+        return False
+    art = subj["artifact_id"]
+    va_int = int(va)
+    if (art, va_int) in curated_symbol_keys:
+        return False
+    lvl = "L4" if claim["status"] == "supported" else "L3"
+    cur.execute(
+        """UPDATE functions SET coverage_level = ?, subsystem_id = COALESCE(subsystem_id, ?)
+           WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?
+             AND coverage_level IN ('L0', 'L1', 'L2', 'L3', 'G')""",
+        (lvl, claim["subsystem_id"], art, va_int),
+    )
+    return cur.rowcount > 0
+
+
 def load_triage_dispositions(cur: sqlite3.Cursor, rows: list[dict]) -> int:
     """Validate and load curated Stage 1 semantic dispositions into `triage_dispositions`.
 
@@ -1265,14 +1289,7 @@ def main(argv: list[str] | None = None) -> int:
                 "INSERT INTO claim_subjects(claim_id, artifact_id, va, role) VALUES (?, ?, ?, ?)",
                 (c["id"], subj["artifact_id"], subj.get("va"), subj.get("role", "subject")),
             )
-            if subj.get("va") is not None:
-                lvl = "L4" if c["status"] == "supported" else "L3"
-                cur.execute(
-                    """UPDATE functions SET coverage_level = ?, subsystem_id = COALESCE(subsystem_id, ?)
-                       WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?
-                         AND coverage_level IN ('L0', 'L1', 'L2', 'L3', 'G')""",
-                    (lvl, c["subsystem_id"], subj["artifact_id"], subj["va"]),
-                )
+            apply_claim_subject_coverage(cur, c, subj, seen_sym_keys)
         for sup in c.get("rests_on") or []:
             ok, detail = resolve_support(sup["fact_kind"], sup["fact_key"])
             cur.execute(

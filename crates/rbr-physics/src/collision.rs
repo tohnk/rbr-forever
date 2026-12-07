@@ -506,6 +506,8 @@ impl StageCollision {
 
     /// Loads `<stage_stem>.col` and sibling `<stage_stem>.mat` (or a BTB/RX stage directory under
     /// `RX_CONTENT/Tracks/<stage>/`) along with `SurfaceDatabase`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004fdff0
     pub fn load_stage(
         stage_base_path: &Path,
         weather: &str,
@@ -582,7 +584,7 @@ impl StageCollision {
     /// RH Z-up physics space per `rbr_rx.dll!0x10022770`, with `mat.ini` 16×16 surface IDs, plus
     /// `CollisionModel == 1|2` KSH `colBox` prop boxes per `rbr_rx.dll!0x1001dee0`).
     ///
-    /// Provenance: rbr_rx_dll:0x10022770, rbr_rx_dll:0x10022c10, rbr_rx_dll:0x1001dee0
+    /// Provenance: rbr_rx_dll:0x10022770, rbr_rx_dll:0x10022c10, rbr_rx_dll:0x1001dee0, rbr_rx_dll:0x1001dc40
     pub fn load_btb_stage(stage_dir: &Path, surfaces: SurfaceDatabase) -> Result<Self> {
         let btb = BtbStage::load_metadata(stage_dir)?;
         let mut objs_zip = btb.open_objects_archive()?;
@@ -1372,7 +1374,7 @@ impl StageCollision {
     /// Uses unbounded-depth stack + unique-node visited tracking so deep trees (depth >= 64) and
     /// DAGs with shared subtrees never silently drop reachable leaves.
     ///
-    /// Provenance: rbr_sse_non4gb:0x004e3f10, rbr_sse_non4gb:0x004e3a10, rbr_sse_non4gb:0x004e4570
+    /// Provenance: rbr_sse_non4gb:0x004e3dc0, rbr_sse_non4gb:0x004e3f10, rbr_sse_non4gb:0x004e3a10, rbr_sse_non4gb:0x004e4570
     #[must_use]
     pub fn query_brake_wall(&self, pos_xy: Vec2, buffer_m: f32) -> Option<BrakeWallHit> {
         if !pos_xy.is_finite() || !buffer_m.is_finite() {
@@ -4124,6 +4126,8 @@ fn aabbs_overlap(a: &Aabb, b: &Aabb) -> bool {
 
 /// Exact 15-axis Separating Axis Theorem OBB-vs-OBB overlap (`RBR!0x004f3030`).
 /// Returns `(contact_pos, push_normal, depth_01, volume_factor)` on overlap.
+///
+/// Provenance: rbr_sse_non4gb:0x004f3030
 fn overlap_obb_obb(
     c_a: Vec3,
     u_a: [Vec3; 3],
@@ -4233,7 +4237,16 @@ fn overlap_obb_obb(
     Some((contact_pos, push_normal, depth_01, volume_factor))
 }
 
-/// Exact OBB-vs-Sphere overlap (`RBR!0x004f2ce0`).
+/// Exact OBB-vs-Sphere overlap matching retail `rbr_sse_non4gb:0x004f2ce0`:
+/// - Expanded-box containment `|local_i| < e_i + r` (`0x4f2d67..0x4f2d9c`),
+/// - Wholly-inside branch `|local_i| < e_i - r` on all 3 axes (`depth_01 = 1.0`, `contact = c_s`),
+/// - Partial branch `depth_01 = max_i(1 - |local_i| / (e_i + r))` (`0x4f2e4f..0x4f2ec1`),
+/// - Explicitly sets `volume_factor = 0.0` (`0x4f2f23..0x4f2f29`) so `0x0052c220` applies viscous
+///   drag only with zero `5,000 N` restoring push,
+/// - Normalizes `contact - c_s` when `|contact - c_s|^2 > 0.9`, else falls back to `Vec3::Z`
+///   (`0x4f2faf..0x4f300d`).
+///
+/// Provenance: rbr_sse_non4gb:0x004f2ce0
 fn overlap_obb_sphere(
     c_a: Vec3,
     u_a: [Vec3; 3],
@@ -4243,32 +4256,45 @@ fn overlap_obb_sphere(
 ) -> Option<(Vec3, Vec3, f32, f32)> {
     let rel = c_s - c_a;
     let local = Vec3::new(rel.dot(u_a[0]), rel.dot(u_a[1]), rel.dot(u_a[2]));
-    let clamped = local.clamp(-e_a, e_a);
-    let diff = local - clamped;
-    let dist_sq = diff.length_squared();
-    if dist_sq > radius * radius {
+    let abs_x = local.x.abs();
+    let abs_y = local.y.abs();
+    let abs_z = local.z.abs();
+    let rx = e_a.x + radius;
+    let ry = e_a.y + radius;
+    let rz = e_a.z + radius;
+    if !(abs_x < rx && abs_y < ry && abs_z < rz) {
         return None;
     }
-    let closest_world = c_a + u_a[0] * clamped.x + u_a[1] * clamped.y + u_a[2] * clamped.z;
-    let to_car = c_a - c_s;
-    let dist = to_car.length();
-    let max_reach = (e_a.x * u_a[0].dot(to_car).abs()
-        + e_a.y * u_a[1].dot(to_car).abs()
-        + e_a.z * u_a[2].dot(to_car).abs())
-        / dist.max(1e-5)
-        + radius;
-    let depth_01 = if dist > 1e-5 && max_reach > 1e-5 {
-        (1.0 - (dist / max_reach).min(1.0)).clamp(0.0, 1.0)
+
+    let (contact_pos, depth_01) =
+        if (e_a.x - abs_x) > radius && (e_a.y - abs_y) > radius && (e_a.z - abs_z) > radius {
+            (c_s, 1.0f32)
+        } else {
+            let best_extent = if abs_x > abs_y {
+                if abs_z > abs_x { e_a.z } else { e_a.x }
+            } else if abs_z > abs_y {
+                e_a.z
+            } else {
+                e_a.y
+            };
+            let dx = if rx > 1e-6 { 1.0 - abs_x / rx } else { 1.0 };
+            let dy = if ry > 1e-6 { 1.0 - abs_y / ry } else { 1.0 };
+            let dz = if rz > 1e-6 { 1.0 - abs_z / rz } else { 1.0 };
+            let depth = dx.max(dy).max(dz).clamp(0.0, 1.0);
+            let dir = rel.normalize_or_zero();
+            (c_a + dir * best_extent, depth)
+        };
+
+    // Retail `0x4f2f23..0x4f2f29`: `volume_factor = 0.0` on sphere damping volumes.
+    let volume_factor = 0.0f32;
+    let diff = contact_pos - c_s;
+    let dist_sq = diff.length_squared();
+    let push_normal = if dist_sq > 0.9 {
+        diff / dist_sq.sqrt()
     } else {
-        1.0
+        Vec3::Z
     };
-    let push_normal = if dist < 1e-4 {
-        Vec3::ZERO
-    } else {
-        to_car / dist
-    };
-    let volume_factor = (e_a.x * e_a.y * e_a.z * 4.0 * depth_01).min(2.0);
-    Some((closest_world, push_normal, depth_01, volume_factor))
+    Some((contact_pos, push_normal, depth_01, volume_factor))
 }
 
 fn prop_tri_aabb(t: &PropColTri) -> Aabb {
@@ -5611,5 +5637,42 @@ mod tests {
         );
         assert!((layers[0].0).abs() < 1e-6 && (layers[0].1).abs() < 1e-6);
         assert!((layers[1].0 - 0.80).abs() < 1e-5 && (layers[1].1 - 0.002).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stage1b2_l16_overlap_obb_sphere_zero_volume_factor_and_z_fallback() {
+        // 1. Overlapping sphere with `|contact - c_s|^2 <= 0.9` -> `volume_factor == 0.0` & `push_normal == Vec3::Z`.
+        let hit_close = overlap_obb_sphere(
+            Vec3::ZERO,
+            [Vec3::X, Vec3::Y, Vec3::Z],
+            Vec3::new(0.5, 0.5, 0.5),
+            Vec3::new(0.1, 0.1, 0.1),
+            1.5,
+        )
+        .expect("overlapping sphere damping volume");
+        let (_contact, push_normal, depth_01, volume_factor) = hit_close;
+        assert_eq!(
+            volume_factor, 0.0,
+            "RBR!0x004f2ce0 (`0x4f2f23`) zeroes volume_factor for sphere damping volumes so 0x0052c220 applies zero 5000N restoring push"
+        );
+        assert!(depth_01 > 0.0 && depth_01 <= 1.0);
+        assert_eq!(
+            push_normal,
+            Vec3::Z,
+            "RBR!0x004f2ce0 (`0x4f2faf..0x4f300d`) falls back to Vec3::Z when |contact - center|^2 <= 0.9"
+        );
+
+        // 2. Sphere wholly inside OBB (`e_i - |local_i| > r` on all 3 axes) -> `depth_01 == 1.0`, `volume_factor == 0.0`, `push_normal == Vec3::Z`.
+        let hit_inside = overlap_obb_sphere(
+            Vec3::ZERO,
+            [Vec3::X, Vec3::Y, Vec3::Z],
+            Vec3::new(2.0, 2.0, 2.0),
+            Vec3::new(0.1, 0.1, 0.1),
+            0.5,
+        )
+        .expect("wholly inside sphere");
+        assert_eq!(hit_inside.2, 1.0);
+        assert_eq!(hit_inside.3, 0.0);
+        assert_eq!(hit_inside.1, Vec3::Z);
     }
 }
