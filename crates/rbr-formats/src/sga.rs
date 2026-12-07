@@ -237,7 +237,7 @@ pub fn eval_bezier_float_2d(
     oms2 * oms * y0 + 3.0 * oms2 * s * cy1 + 3.0 * oms * s2 * cy2 + s2 * s * y1
 }
 
-/// Evaluates a 3D cubic Bezier curve (`LocoMotion.dll!0x10032760`) given endpoints `p0, p1` and
+/// Evaluates a 3D cubic Bezier curve given endpoints `p0, p1` and
 /// tangent offsets `out_tan, in_tan` (`Misc/LM_Driver.ini` `[Animation Tangents]`).
 #[must_use]
 pub fn eval_cubic_bezier_vec3(

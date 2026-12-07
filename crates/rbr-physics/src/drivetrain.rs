@@ -4521,10 +4521,10 @@ mod rpl_damage_snapshot_tests {
         };
         cfg.drive.center_diff.kind = DiffType::Active;
         cfg.drive.center_diff.preload_torque = 1_000.0;
-        cfg.drive.center_diff.active_map = full_lock_map.clone();
+        cfg.drive.center_diff.active_map = full_lock_map;
         cfg.drive.front_diff.kind = DiffType::Active;
         cfg.drive.front_diff.preload_torque = 600.0;
-        cfg.drive.front_diff.active_map = full_lock_map.clone();
+        cfg.drive.front_diff.active_map = full_lock_map;
         cfg.drive.rear_diff.kind = DiffType::Active;
         cfg.drive.rear_diff.preload_torque = 600.0;
         cfg.drive.rear_diff.active_map = full_lock_map;
