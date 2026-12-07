@@ -1282,21 +1282,26 @@ impl StereoPartitionedConvolver {
             self.out_block_r[self.pos]
         };
 
-        if self.in_overlap_r.is_empty() {
-            // `linked == true` (`fmod.dll!0x1800f59f6`): mono-sum input before room IR convolution.
-            self.in_overlap_l[self.block_size + self.pos] = 0.5 * (lc + rc);
+        let (dry_l, dry_r) = if self.in_overlap_r.is_empty() {
+            // `linked == true` (`fmod.dll!0x1800f59c0` -> `0x18010c2c4` & `0x1800f5bd6..0x1800f5bf8`):
+            // downmix stereo input as `FRAC_1_SQRT_2 * (L + R)` (`0x180173250`) and feed that same
+            // mono-summed buffer into both the room IR convolver and the dry output path.
+            let mono_in = std::f32::consts::FRAC_1_SQRT_2 * (lc + rc);
+            self.in_overlap_l[self.block_size + self.pos] = mono_in;
+            (mono_in, mono_in)
         } else {
             self.in_overlap_l[self.block_size + self.pos] = lc;
             self.in_overlap_r[self.block_size + self.pos] = rc;
-        }
+            (lc, rc)
+        };
         self.pos += 1;
         if self.pos >= self.block_size {
             self.pos = 0;
             self.process_block_fft();
         }
 
-        let ol = lc * self.dry_gain + wet_l * self.wet_gain;
-        let or = rc * self.dry_gain + wet_r * self.wet_gain;
+        let ol = dry_l * self.dry_gain + wet_l * self.wet_gain;
+        let or = dry_r * self.dry_gain + wet_r * self.wet_gain;
         let ol_clean = if ol.is_finite() && ol.abs() >= 1e-25 {
             ol
         } else {
@@ -1407,7 +1412,11 @@ mod tests {
             &ir_1ch, 48_000.0, b, 0.0, -80.0, true, &[],
         )
         .unwrap();
-        let x_mid: Vec<f32> = x_l.iter().zip(&x_r).map(|(a, b)| 0.5 * (a + b)).collect();
+        let x_mid: Vec<f32> = x_l
+            .iter()
+            .zip(&x_r)
+            .map(|(a, b)| FRAC_1_SQRT_2 * (a + b))
+            .collect();
         let h_1ch_scaled: Vec<f32> = h_l.iter().map(|&v| v * FRAC_1_SQRT_2).collect();
         let ref_1ch = direct_convolve(&x_mid, &h_1ch_scaled);
         let mut max_1ch_err = 0.0f32;
@@ -1571,5 +1580,41 @@ mod tests {
         assert!(r5[0].abs() < 1e-5);
         assert!(l5[1].abs() < 1e-5);
         assert!((r5[1] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stage1b1_m1_linked_convolver_uses_frac_1_sqrt_2_wet_and_mono_dry() {
+        // Unit stereo impulse IR `[32767, 32767]` (normalized ~1.0 on both L & R).
+        let ir = FmodConvolutionIr {
+            channels: 2,
+            pcm_i16: vec![32_767, 32_767, 0, 0, 0, 0, 0, 0],
+        };
+        let b = 4usize;
+        // 1. Wet path (`wet=0 dB, dry=-80 dB`): impulse `(1.0, 0.0)` must produce `(FRAC_1_SQRT_2, FRAC_1_SQRT_2)`.
+        let mut wet_conv =
+            StereoPartitionedConvolver::new_with_block_size(&ir, 48_000.0, b, 0.0, -80.0, true, &[])
+                .unwrap();
+        let mut out_wet = (0.0f32, 0.0f32);
+        for n in 0..(b + 1) {
+            let (l, r) = if n == 0 { (1.0, 0.0) } else { (0.0, 0.0) };
+            out_wet = wet_conv.process_stereo(l, r);
+        }
+        assert!(
+            (out_wet.0 - FRAC_1_SQRT_2).abs() < 1e-3 && (out_wet.1 - FRAC_1_SQRT_2).abs() < 1e-3,
+            "M1: linked convolver wet must use FRAC_1_SQRT_2*(L+R) (~0.7071), got {:?}",
+            out_wet
+        );
+
+        // 2. Dry path (`wet=-80 dB, dry=0 dB`, `linked=true`): impulse `(1.0, 0.0)` must output
+        //    mono-summed dry `(FRAC_1_SQRT_2, FRAC_1_SQRT_2)` per `fmod.dll!0x1800f5bd6..0x1800f5bf8`.
+        let mut dry_conv =
+            StereoPartitionedConvolver::new_with_block_size(&ir, 48_000.0, b, -80.0, 0.0, true, &[])
+                .unwrap();
+        let dry0 = dry_conv.process_stereo(1.0, 0.0);
+        assert!(
+            (dry0.0 - FRAC_1_SQRT_2).abs() < 1e-3 && (dry0.1 - FRAC_1_SQRT_2).abs() < 1e-3,
+            "M1: linked convolver dry must mono-sum with FRAC_1_SQRT_2 (~0.7071), got {:?}",
+            dry0
+        );
     }
 }

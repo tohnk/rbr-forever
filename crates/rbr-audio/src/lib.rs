@@ -1513,11 +1513,14 @@ impl AudioEngine {
     }
 
     /// Triggers the retail trackside spectator airhorn/siren (`Audio/Ambient/siren.wav`,
-    /// `RBR!0x004d5d00 -> 0x004d5bf0`, `RA2-1`): retail sets `DS3DMODE_HEADRELATIVE` at
+    /// `RBR!0x004d5d00 -> 0x004d5bf0`, `RA2-1`): retail returns immediately when `[g_pSoundMgr+0x106ec]`
+    /// (`bInsideCar`) is nonzero (`0x004d5bfc..0x004d5c0d`), otherwise sets `DS3DMODE_HEADRELATIVE` at
     /// `5..=20 m` from the trackside camera/listener (`MinDistance = 1 m`, `MaxDistance = 30 m`),
     /// NOT car-to-camera distance, scaled by `audio.ini[AMP::SOUNDS].Horn`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004d5bf0
     pub fn trigger_spectator_siren(&mut self) {
-        if self.muted {
+        if self.muted || self.last_interior_view {
             return;
         }
         if let Some(clip) = &self.sfx.siren {
@@ -4433,6 +4436,29 @@ mod tests {
             ),
             0.0,
             "amp.ignition == 0.0 must silence legacy CAR::IGNITION even when amp.engine == 1.0"
+        );
+    }
+
+    #[test]
+    fn stage1b1_m5_spectator_siren_muted_in_interior_view() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("audio.dat").is_file() {
+            return;
+        }
+        let mut ae = AudioEngine::new(&root, "XSARA", true);
+        ae.last_interior_view = true;
+        ae.trigger_spectator_siren();
+        assert_eq!(
+            ae.pending_command_count(),
+            0,
+            "M5: RBR!0x004d5bf0 must suppress spectator siren when bInsideCar (last_interior_view) is true"
+        );
+        ae.last_interior_view = false;
+        ae.trigger_spectator_siren();
+        assert_eq!(
+            ae.pending_command_count(),
+            1,
+            "M5: exterior view must allow spectator siren one-shot"
         );
     }
 }
