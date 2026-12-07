@@ -601,11 +601,15 @@ pub fn parse_car_shader_settings(doc: &IniDoc) -> CarShaderSettings {
 }
 
 /// Retail `Cars/GhostCarSettings.ini` `[Settings]` parameters (`HedgeHog3D.dll!0x1007ecb0`, `RR-14`).
+///
+/// Provenance: hedgehog3d_dll:0x1007ecb0
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GhostCarSettings {
-    /// Flat ghost ambient RGB tint (`Ambient`, default `[0.5, 0.5, 0.7]`).
+    /// Flat ghost ambient RGB tint (`Ambient`, binary default `[0.5, 0.5, 0.5]` at `0x101b41d8`;
+    /// shipped `Cars/GhostCarSettings.ini` sets `0.5 0.5 0.7`).
     pub ambient: [f32; 3],
-    /// Distance-squared divisor (`FadeDistance`, default `100.0` -> `alpha = min(dist^2 / FadeDistance, MaxOpacity)`).
+    /// Distance-squared divisor (`FadeDistance`, default `100.0`; `0.0` replaced with `1.0` at
+    /// `0x1007ef38..0x1007ef5d` -> `alpha = min(dist^2 / FadeDistance, MaxOpacity)`).
     pub fade_distance: f32,
     /// Maximum ghost opacity (`MaxOpacity`, default `0.7`).
     pub max_opacity: f32,
@@ -614,14 +618,16 @@ pub struct GhostCarSettings {
 impl Default for GhostCarSettings {
     fn default() -> Self {
         Self {
-            ambient: [0.5, 0.5, 0.7],
+            ambient: [0.5, 0.5, 0.5],
             fade_distance: 100.0,
             max_opacity: 0.7,
         }
     }
 }
 
-/// Parses `Cars/GhostCarSettings.ini` into [`GhostCarSettings`] (`RR-14`).
+/// Parses `Cars/GhostCarSettings.ini` into [`GhostCarSettings`] (`HedgeHog3D.dll!0x1007ecb0`, `RR-14`).
+///
+/// Provenance: hedgehog3d_dll:0x1007ecb0
 #[must_use]
 pub fn parse_ghost_car_settings(doc: &IniDoc) -> GhostCarSettings {
     let mut out = GhostCarSettings::default();
@@ -631,18 +637,18 @@ pub fn parse_ghost_car_settings(doc: &IniDoc) -> GhostCarSettings {
     if let Some(a) = sec.get_vec3("Ambient")
         && a.iter().all(|v| v.is_finite())
     {
-        out.ambient = [a[0].clamp(0.0, 2.0), a[1].clamp(0.0, 2.0), a[2].clamp(0.0, 2.0)];
+        out.ambient = a;
     }
     if let Some(fd) = sec.get_f32("FadeDistance")
         && fd.is_finite()
-        && fd > 0.0
     {
-        out.fade_distance = fd.clamp(1.0, 100_000.0);
+        // `HedgeHog3D.dll!0x1007ef38..0x1007ef5d`: replaces `== 0.0` with `1.0`, otherwise unclamped.
+        out.fade_distance = if fd == 0.0 { 1.0 } else { fd };
     }
     if let Some(mo) = sec.get_f32("MaxOpacity")
         && mo.is_finite()
     {
-        out.max_opacity = mo.clamp(0.0, 1.0);
+        out.max_opacity = mo;
     }
     out
 }
@@ -2494,22 +2500,23 @@ fn strip_inline_comment(s: &str) -> &str {
 pub const DEFAULT_NGP_SHIFT_DELTA_RPM: f32 = 200.0;
 
 /// Parses `[NGP] gearChangeIndicatorDeltaRPM` from a parsed `RichardBurnsRally.ini` document
-/// (`NGP.dll!0x100f1682..0x100f169a`, `0x1007aea0`).
+/// (`NGP.dll!0x100f0820` `0x100f15f4..0x100f169a`, `0x1007aea0`).
 ///
-/// Missing, malformed, or negative values return [`DEFAULT_NGP_SHIFT_DELTA_RPM`] (`200.0`);
-/// `0` is preserved explicitly (collapses the 7-stage indicator to binary off/red at target RPM).
+/// Matches NGP's C `atoi` helper (`0x100735f0`, default `200` when absent): negative parsed values
+/// fall back to [`DEFAULT_NGP_SHIFT_DELTA_RPM`] (`200.0`); non-numeric present values parse as `0`
+/// via `atoi`; positive values are unclamped (`0` collapses the 7-stage indicator to binary off/red).
+///
+/// Provenance: ngp_dll:0x100f0820, ngp_dll:0x1007aea0
 #[must_use]
 pub fn parse_ngp_shift_delta_rpm(doc: &IniDoc) -> f32 {
     let Some(raw) = doc.get_unquoted("NGP", "gearChangeIndicatorDeltaRPM") else {
         return DEFAULT_NGP_SHIFT_DELTA_RPM;
     };
-    let Ok(val) = raw.trim().parse::<i32>() else {
-        return DEFAULT_NGP_SHIFT_DELTA_RPM;
-    };
+    let val = parse_c_atoi(raw);
     if val < 0 {
         DEFAULT_NGP_SHIFT_DELTA_RPM
     } else {
-        (val as f32).min(5000.0)
+        val as f32
     }
 }
 
@@ -3392,6 +3399,8 @@ impl ServiceSfxIni {
 }
 
 /// One `[SOUNDDEF::*]` attenuation definition from `Audio/Ingame.ini` (`RBR!0x004d48e0`).
+///
+/// Provenance: rbr_sse_non4gb:0x004d48e0
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IngameSoundDef {
     pub volume: f32,
@@ -3403,21 +3412,25 @@ pub struct IngameSoundDef {
 impl Default for IngameSoundDef {
     fn default() -> Self {
         Self {
-            volume: 1.0,
+            volume: 0.0,
             outside_volume: 0.0,
-            min_distance: 10.0,
-            max_distance: 50.0,
+            min_distance: 0.0,
+            max_distance: 0.0,
         }
     }
 }
 
-/// Parsed `Audio/Ingame.ini` (`[SOUNDDEF::*]`, 15 entries; `RBR!0x004d4a70`).
+/// Parsed `Audio/Ingame.ini` (`[SOUNDDEF::*]`, 15 entries; `RBR!0x004d48e0`, `0x004d4a70`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IngameSoundDefs {
     pub defs: BTreeMap<String, IngameSoundDef>,
 }
 
 impl IngameSoundDefs {
+    /// Parses `[SOUNDDEF::*]` sections matching `rbr_sse_non4gb:0x004d48e0` (all 4 keys default
+    /// to `0.0f` unclamped via `CIni::GetFloat` `0x00495c10`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004d48e0
     #[must_use]
     pub fn from_ini(doc: &IniDoc) -> Self {
         let mut defs = BTreeMap::new();
@@ -3426,11 +3439,16 @@ impl IngameSoundDefs {
             let Some(kind) = lower.strip_prefix("sounddef::") else {
                 continue;
             };
+            let f_or_zero = |k: &str| {
+                sec.get_f32(k)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+            };
             let def = IngameSoundDef {
-                volume: sec.get_f32("Volume").unwrap_or(1.0).clamp(0.0, 2.0),
-                outside_volume: sec.get_f32("OutsideVolume").unwrap_or(0.0).clamp(0.0, 2.0),
-                min_distance: sec.get_f32("MinDistance").unwrap_or(10.0).max(0.1),
-                max_distance: sec.get_f32("MaxDistance").unwrap_or(50.0).max(0.1),
+                volume: f_or_zero("Volume"),
+                outside_volume: f_or_zero("OutsideVolume"),
+                min_distance: f_or_zero("MinDistance"),
+                max_distance: f_or_zero("MaxDistance"),
             };
             defs.insert(kind.to_string(), def);
         }
@@ -4673,5 +4691,50 @@ AmbientRed = 0.6
                 );
             }
         }
+    }
+
+    #[test]
+    fn stage1b2_l4_l5_l6_ghost_ingame_and_ngp_shift_delta_parity() {
+        // L4: `HedgeHog3D.dll!0x1007ecb0` defaults Ambient to [0.5, 0.5, 0.5],
+        // replaces FadeDistance == 0.0 with 1.0, and does not clamp 0.5 up to 1.0.
+        let empty = IniDoc::parse_str("");
+        let def_ghost = parse_ghost_car_settings(&empty);
+        assert_eq!(def_ghost.ambient, [0.5, 0.5, 0.5]);
+        let zero_fd = parse_ghost_car_settings(&IniDoc::parse_str("[Settings]\nFadeDistance = 0\n"));
+        assert!((zero_fd.fade_distance - 1.0).abs() < 1e-6);
+        let half_fd =
+            parse_ghost_car_settings(&IniDoc::parse_str("[Settings]\nFadeDistance = 0.5\n"));
+        assert!((half_fd.fade_distance - 0.5).abs() < 1e-6);
+
+        // L5: `RBR!0x004d48e0` defaults all 4 IngameSoundDef keys to 0.0 unclamped.
+        let defs = IngameSoundDefs::from_ini(&IniDoc::parse_str("[SOUNDDEF::EXHAUST]\nVolume = 2.5\n"));
+        let exh = defs.get("exhaust").expect("exhaust");
+        assert!((exh.volume - 2.5).abs() < 1e-6);
+        assert_eq!(exh.outside_volume, 0.0);
+        assert_eq!(exh.min_distance, 0.0);
+        assert_eq!(exh.max_distance, 0.0);
+
+        // L6: `NGP.dll!0x100f0820` uses C `atoi` (< 0 -> 200.0) with no 5000.0 upper clamp.
+        assert!(
+            (parse_ngp_shift_delta_rpm(&IniDoc::parse_str(
+                "[NGP]\ngearChangeIndicatorDeltaRPM = 150rpm\n"
+            )) - 150.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (parse_ngp_shift_delta_rpm(&IniDoc::parse_str(
+                "[NGP]\ngearChangeIndicatorDeltaRPM = abc\n"
+            )) - 0.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (parse_ngp_shift_delta_rpm(&IniDoc::parse_str(
+                "[NGP]\ngearChangeIndicatorDeltaRPM = 6000\n"
+            )) - 6000.0)
+                .abs()
+                < 1e-6
+        );
     }
 }

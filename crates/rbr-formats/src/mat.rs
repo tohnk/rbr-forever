@@ -38,6 +38,8 @@ impl MaterialMapTile {
 
     /// Looks up the surface material ID at normalized `(u, v)` using NGP's exact `FUN_1004dfb0`
     /// 2D clamped indexing (`(int)(u * 16.0)` and `(int)(v * 16.0)` clamped to `0..=15`).
+    ///
+    /// Provenance: ngp_dll:0x1004dfb0
     #[must_use]
     pub fn sample_uv_ngp(&self, u: f32, v: f32) -> u8 {
         let ui = ((u * 16.0) as i32).clamp(0, 15) as usize;
@@ -74,6 +76,9 @@ pub struct MatFile {
 }
 
 impl MatFile {
+    /// Parses a stage `.mat` material table (`rbr_sse_non4gb:0x0046a460`, `0x0046a290`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0046a290, rbr_sse_non4gb:0x0046a460
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let num_sets = r.read_u32()? as usize;

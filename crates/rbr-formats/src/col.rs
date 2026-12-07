@@ -254,6 +254,9 @@ pub struct ColFile {
 }
 
 impl ColFile {
+    /// Parses a stage `.col` OC7R collision file (`rbr_sse_non4gb:0x004fe570`, `0x004ffc60`, `0x004fdff0`, `0x004fe810`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004fe570, rbr_sse_non4gb:0x004ffc60, rbr_sse_non4gb:0x004fdff0, rbr_sse_non4gb:0x004fe810
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let magic = r.read_array::<4>()?;

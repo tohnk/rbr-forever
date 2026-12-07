@@ -295,6 +295,11 @@ fn vanilla_track_display_name(stem: &str) -> String {
     }
 }
 
+/// Infers the stage surface classification matching retail `rbr_sse_non4gb:0x004a1330`:
+/// `10..=18 -> SNOW (2)`, `41..=49 | 73 | 85 | 86 | 94 -> TARMAC (1)`, else `GRAVEL (0)`
+/// (with text heuristics for custom/named stages without classic track IDs).
+///
+/// Provenance: rbr_sse_non4gb:0x004a1330
 fn infer_surface_hint(name: &str, stem: &Path) -> String {
     let low = name.to_ascii_lowercase();
     let stem_low = stem
@@ -304,14 +309,14 @@ fn infer_surface_hint(name: &str, stem: &Path) -> String {
         .to_ascii_lowercase();
     let track_id = extract_vanilla_track_id(&stem_low);
     if low.contains("snow")
-        || matches!(track_id, Some(10..=15))
+        || matches!(track_id, Some(10..=18))
         || stem.to_string_lossy().to_ascii_lowercase().contains("snow")
     {
         "SNOW".to_string()
     } else if low.contains("tarmac")
         || low.contains("bergheim")
         || low.contains("cote")
-        || matches!(track_id, Some(41..=46))
+        || matches!(track_id, Some(41..=49 | 73 | 85 | 86 | 94))
     {
         "TARMAC".to_string()
     } else {
@@ -319,6 +324,9 @@ fn infer_surface_hint(name: &str, stem: &Path) -> String {
     }
 }
 
+/// Scans `RX_CONTENT/Tracks/*` for BTB RX stages (`rbr_rx_dll:0x100077e0`, `0x10007920`).
+///
+/// Provenance: rbr_rx_dll:0x100077e0, rbr_rx_dll:0x10007920
 fn scan_btb_stages(game_root: &Path, out: &mut Vec<CatalogStage>) {
     for sub in ["RX_CONTENT/Tracks", "RX_CONTENT/TRACKS"] {
         let tracks_dir = game_root.join(sub);
@@ -999,5 +1007,25 @@ mod tests {
         assert_eq!(find("p306maxi").meta.physics_pack.as_deref(), Some("Peugeot 306 Maxi Kit Car"));
         assert_eq!(find("LANCER_EVO_X").meta.fia_class, "R4");
         assert!(find("131_Abarth_Gr4").meta.model_author.is_some());
+    }
+
+    #[test]
+    fn stage1b2_l12_infer_surface_hint_matches_retail_0x004a1330() {
+        for id in [73, 85, 86, 94, 47, 48, 49] {
+            let p = Path::new("Maps").join(format!("track-{id}_M"));
+            assert_eq!(
+                infer_surface_hint(&format!("track-{id}_M"), &p),
+                "TARMAC",
+                "RBR!0x004a1330 classifies stage id {id} as TARMAC"
+            );
+        }
+        for id in [16, 17, 18] {
+            let p = Path::new("Maps").join(format!("track-{id}_O"));
+            assert_eq!(
+                infer_surface_hint(&format!("track-{id}_O"), &p),
+                "SNOW",
+                "RBR!0x004a1330 classifies stage id {id} as SNOW"
+            );
+        }
     }
 }

@@ -5,7 +5,7 @@
 //! - `0x10014660` (`CLM_AnimationControllerPRSSampled`, chunk `(7, 0x21)`)
 //! - `0x10014380` (48-byte 3×4 column-major matrix reader)
 //! - `0x10017420` (XYZ float track, chunk `(8, 0x1f)`), `0x10017970` (scale track, chunk `(10, 0)`),
-//!   `0x100171c0` / `0x100160f0` (Bezier `0x26` / TCB `0x2a` / Linear `0x2d` float keys)
+//!   `0x100171c0` / `0x100160f0` (Bezier `0x26` / TCB `0x2a` / Linear `0x2e` float keys)
 //!
 //! Verified across all 137 shipped `.sga` files under `SGA/`.
 
@@ -41,27 +41,93 @@ pub struct SgaFloatTrack {
     pub keys: Vec<SgaFloatKey>,
 }
 
+/// Exact `LocoMotion.dll!0x10031300` cyclic time wrap into `[t0, t1]`.
+#[inline]
+fn wrap_ort_time(t0: f32, t1: f32, t: f32) -> f32 {
+    let span = t1 - t0;
+    if !span.is_finite() || span <= 0.0 {
+        return t;
+    }
+    let rem = (t - t0) % span;
+    if t < t0 { rem + t1 } else { rem + t0 }
+}
+
+/// Exact `LocoMotion.dll!0x10031350` out-of-range cycle counter for `ORT == 3` (oscillate).
+#[inline]
+fn count_ort_cycles(t0: f32, t1: f32, t: f32) -> u32 {
+    let span = t1 - t0;
+    if !span.is_finite() || span <= 0.0 {
+        return 1;
+    }
+    if t < t0 {
+        (((t - t0).abs() / span).floor() as u32).saturating_add(1)
+    } else if t > t1 {
+        (((t - t1).abs() / span).floor() as u32).saturating_add(1)
+    } else {
+        0
+    }
+}
+
 impl SgaFloatTrack {
-    /// Evaluates the scalar track at `time` using `LocoMotion.dll`'s Kochanek-Bartels TCB
-    /// (`0x10032360`), cubic Bezier/Hermite (`0x10032760`), or Linear (`0x2d`) interpolation.
+    /// Evaluates the scalar track at `time` using `LocoMotion.dll`'s out-of-range time remapper
+    /// (`0x10031480` -> `0x10031300`/`0x10031350`: `0`=clamp, `1`/`2`=cycle, `3`=oscillate) and
+    /// Kochanek-Bartels TCB (`0x10031e80`, `0x10031fb0`, `0x1003b680`), 2D cubic Bezier
+    /// (`0x10031940`, `0x100319d0`), or Linear (`0x2e`) interpolation.
     ///
-    /// Provenance: locomotion_dll:0x10032360, locomotion_dll:0x10032760, locomotion_dll:0x100160f0
+    /// Provenance: locomotion_dll:0x10031e80, locomotion_dll:0x10031940, locomotion_dll:0x100319d0, locomotion_dll:0x10032360, locomotion_dll:0x10031fb0, locomotion_dll:0x1003b680, locomotion_dll:0x100160f0
     #[must_use]
     pub fn sample(&self, time: f32) -> f32 {
         let Some(first) = self.keys.first() else {
             return 0.0;
         };
         let n = self.keys.len();
-        if n == 1 || time <= first.time {
+        if n == 1 || !time.is_finite() {
             return first.value;
         }
         let last = &self.keys[n - 1];
-        if time >= last.time {
+        let t0 = first.time;
+        let t1 = last.time;
+        let mut t = time;
+        if t <= t0 {
+            match self.pre_ort {
+                0 => return first.value,
+                1 | 2 => t = wrap_ort_time(t0, t1, t),
+                3 => {
+                    let cycles = count_ort_cycles(t0, t1, t);
+                    let wrapped = wrap_ort_time(t0, t1, t);
+                    t = if (cycles & 1) != 0 {
+                        t1 - (wrapped - t0)
+                    } else {
+                        wrapped
+                    };
+                }
+                _ => return first.value,
+            }
+        } else if t >= t1 {
+            match self.post_ort {
+                0 => return last.value,
+                1 | 2 => t = wrap_ort_time(t0, t1, t),
+                3 => {
+                    let cycles = count_ort_cycles(t0, t1, t);
+                    let wrapped = wrap_ort_time(t0, t1, t);
+                    t = if (cycles & 1) != 0 {
+                        t1 - (wrapped - t0)
+                    } else {
+                        wrapped
+                    };
+                }
+                _ => return last.value,
+            }
+        }
+        if t <= t0 {
+            return first.value;
+        }
+        if t >= t1 {
             return last.value;
         }
         let idx = self
             .keys
-            .partition_point(|k| k.time <= time)
+            .partition_point(|k| k.time <= t)
             .saturating_sub(1);
         let next = (idx + 1).min(n - 1);
         let a = &self.keys[idx];
@@ -70,7 +136,7 @@ impl SgaFloatTrack {
         if span <= 1e-6 {
             return a.value;
         }
-        let u = ((time - a.time) / span).clamp(0.0, 1.0);
+        let u = ((t - a.time) / span).clamp(0.0, 1.0);
         match self.key_kind {
             // Kochanek-Bartels TCB (`LocoMotion.dll!0x10031e80`, `0x10031fb0`, `0x1003b680`)
             0x2a => {
@@ -626,6 +692,9 @@ pub(crate) fn read_locomotion_mat4(r: &mut Reader<'_>) -> Result<[[f32; 4]; 4]> 
 /// with no C-string prefix (native concatenates `"::x"`, `"::y"`, `"::z"` in RAM).
 ///
 /// Provenance: locomotion_dll:0x10017420, locomotion_dll:0x100171c0
+/// Parses an XYZ position controller (`LocoMotion.dll!0x10017420`).
+///
+/// Provenance: locomotion_dll:0x10017420
 fn parse_xyz_float_track(payload: &[u8]) -> Result<SgaTrackData> {
     let mut r = Reader::new(payload);
     let mut tracks = [
@@ -759,6 +828,9 @@ fn parse_float_track(payload: &[u8]) -> Result<SgaFloatTrack> {
 /// Parses a framed `(10, 0)` 3D scale controller (`LocoMotion.dll!0x10017970` -> `0x10016c90`):
 /// inner chunk `(0x0d, key_kind)` containing `(pre_ort, post_ort, key_count)` followed by packed
 /// Bezier (`0x25`, 80 B), TCB (`0x29`, 52 B), or Linear (`0x2d`, 32 B) scale keys.
+///
+/// Provenance: locomotion_dll:0x10017970, locomotion_dll:0x10016c90
+/// Parses a scale controller (`LocoMotion.dll!0x10017970`, `0x10016c90`).
 ///
 /// Provenance: locomotion_dll:0x10017970, locomotion_dll:0x10016c90
 fn parse_scale_track(payload: &[u8]) -> Result<SgaTrackData> {
@@ -1042,5 +1114,43 @@ mod tests {
         assert_eq!(ease_tcb_u(0.0, 0.0, 0.5), 0.0);
         assert_eq!(ease_tcb_u(f32::NAN, 0.5, 0.5), 0.0);
         assert!(ease_tcb_u(1.0 - f32::EPSILON, 0.5, 0.0).is_finite());
+    }
+
+    #[test]
+    fn stage1b2_l15_sga_float_track_pre_post_ort_cycle_and_oscillate() {
+        let mk = |pre_ort: u32, post_ort: u32| SgaFloatTrack {
+            pre_ort,
+            post_ort,
+            key_kind: 0x2e, // Linear
+            keys: vec![
+                SgaFloatKey {
+                    time: 0.0,
+                    value: 0.0,
+                    tension_or_in: 0.0,
+                    continuity_or_out: 0.0,
+                    bias: 0.0,
+                    in_y_or_ease_to: 0.0,
+                    out_y_or_ease_from: 0.0,
+                },
+                SgaFloatKey {
+                    time: 10.0,
+                    value: 100.0,
+                    tension_or_in: 0.0,
+                    continuity_or_out: 0.0,
+                    bias: 0.0,
+                    in_y_or_ease_to: 0.0,
+                    out_y_or_ease_from: 0.0,
+                },
+            ],
+        };
+        // post_ort = 2 (cycle): t=12.5 wraps to 2.5 -> value 25.0 (not clamped 100.0).
+        let cyc = mk(2, 2);
+        assert!((cyc.sample(12.5) - 25.0).abs() < 1e-4, "post_ort=2 cycle at 12.5 got {}", cyc.sample(12.5));
+        assert!((cyc.sample(-2.5) - 75.0).abs() < 1e-4, "pre_ort=2 cycle at -2.5 got {}", cyc.sample(-2.5));
+        // post_ort = 3 (oscillate / ping-pong): t=12.0 reflects to 8.0 -> value 80.0; t=22.0 -> 20.0.
+        let osc = mk(3, 3);
+        assert!((osc.sample(12.0) - 80.0).abs() < 1e-4, "post_ort=3 ping-pong at 12.0 got {}", osc.sample(12.0));
+        assert!((osc.sample(22.0) - 20.0).abs() < 1e-4, "post_ort=3 ping-pong at 22.0 got {}", osc.sample(22.0));
+        assert!((osc.sample(-2.0) - 20.0).abs() < 1e-4, "pre_ort=3 ping-pong at -2.0 got {}", osc.sample(-2.0));
     }
 }

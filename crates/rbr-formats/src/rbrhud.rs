@@ -230,7 +230,8 @@ pub struct RbrHudConfig {
     pub windscreen_opacity: f32,
     /// Whether windscreen opacity only applies to semi-transparent pixels (`alpha < threshold`).
     pub windscreen_transparent_regions_only: bool,
-    /// Alpha threshold preserving opaque windscreen trim (`default 0.85`, `RBRHUD.dll!0x10362c6f`).
+    /// Alpha threshold preserving opaque windscreen trim (`default 0.85`, `RBRHUD.dll!0x10362e38`;
+    /// `Opacity = 1.0` at `0x10362c6f`, `transparentRegionsOnly = true` at `0x10362d55`).
     pub windscreen_transparency_threshold: f32,
 }
 

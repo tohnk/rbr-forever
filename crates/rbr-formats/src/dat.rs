@@ -1,7 +1,7 @@
-//! `CHELALIC` archive container parser (`audio.dat`, `Physics/physics.dat`).
+//! `CHELALIC` archive container parser (`audio.dat`, `season.dat`, `Textures/{fence,particles,splash}.dat`).
 //!
-//! Independently derived from `out/rbr_game/audio.dat` (88.3 MB, 3,593 entries) and
-//! `Physics/physics.dat` (1.17 MB):
+//! Independently derived from `rbr_sse_non4gb:0x00483580` / `0x004834a0` / `0x00483400` /
+//! `0x004837d0` / `0x004838a0` and `out/rbr_game/audio.dat` (88.3 MB, 3,593 entries):
 //! - Header (`16` bytes): `magic = b"CHELALIC"`, `node_count: u32`, `data_start: u32`
 //! - Repeated `node_count` times (terminated cleanly at `data_start`):
 //!   - `data_offset: u32` (relative to `data_start`, `0` for directories)
@@ -41,10 +41,13 @@ const MAX_DAT_DEPTH: usize = 128;
 const MAX_DAT_TOTAL_PATH_BYTES: usize = 16 * 1024 * 1024;
 
 impl DatArchive {
+    /// Parses a `CHELALIC` `.dat` archive matching `rbr_sse_non4gb:0x00483580` / `0x004834a0`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00483580, rbr_sse_non4gb:0x004834a0
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut hr = Reader::new(data);
         let magic = hr.read_array::<8>()?;
-        if &magic != DAT_MAGIC {
+        if !magic.eq_ignore_ascii_case(DAT_MAGIC) {
             return Err(FormatError::InvalidMagic {
                 expected: "CHELALIC",
                 actual: format!("{magic:02x?}"),
@@ -89,7 +92,8 @@ impl DatArchive {
                 None => raw_name,
             };
             let name = decode_latin1(trimmed);
-            let is_dir = size == 0 && child_count > 0;
+            // `rbr_sse_non4gb:0x004834a0` (`0x48350f`): directory classification is `child_count != 0`.
+            let is_dir = child_count != 0;
             let abs_offset = data_start
                 .checked_add(rel_offset)
                 .ok_or_else(|| FormatError::InvalidData {
@@ -180,12 +184,15 @@ impl DatArchive {
         })
     }
 
-    /// Finds the first non-directory entry matching `filename` (case-insensitive).
+    /// Finds the first non-directory entry matching `filename` (case-insensitive), including
+    /// valid 0-byte leaf files (`rbr_sse_non4gb:0x00483400`, `0x004837d0`, `0x004838a0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00483400, rbr_sse_non4gb:0x004837d0
     #[must_use]
     pub fn find_file(&self, filename: &str) -> Option<&DatEntry> {
         self.entries
             .iter()
-            .find(|e| !e.is_dir && e.size > 0 && e.name.eq_ignore_ascii_case(filename))
+            .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(filename))
     }
 
     /// Finds the first non-directory entry whose normalized `full_path` ends with `path_suffix`
@@ -198,7 +205,7 @@ impl DatArchive {
             .to_ascii_lowercase();
         let slash_needle = format!("/{needle}");
         self.entries.iter().find(|e| {
-            if e.is_dir || e.size == 0 {
+            if e.is_dir {
                 return false;
             }
             let low = e.full_path.to_ascii_lowercase();
@@ -276,5 +283,26 @@ mod tests {
         let arc = DatArchive::parse(&buf).unwrap();
         let e = arc.find_file("TEST.WAV").unwrap();
         assert_eq!(arc.entry_bytes(&buf, e), Some(payload.as_slice()));
+    }
+
+    #[test]
+    fn stage1b2_l7_dat_case_insensitive_magic_and_zero_byte_leaf() {
+        let name = b"empty.txt\0\0\0";
+        let data_start = 16u32 + 20 + name.len() as u32;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"chelalic"); // lowercase magic (`_stricmp` in 0x00483580)
+        buf.extend_from_slice(&1u32.to_le_bytes()); // node_count
+        buf.extend_from_slice(&data_start.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // rel_offset
+        buf.extend_from_slice(&0u32.to_le_bytes()); // size = 0 (leaf file!)
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // child_count = 0 -> leaf, not dir
+        buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        buf.extend_from_slice(name);
+
+        let arc = DatArchive::parse(&buf).expect("lowercase chelalic must parse");
+        let e = arc.find_file("empty.txt").expect("0-byte leaf file must be found");
+        assert!(!e.is_dir);
+        assert_eq!(arc.entry_bytes(&buf, e), Some(&[][..]));
     }
 }

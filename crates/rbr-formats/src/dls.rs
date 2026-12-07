@@ -116,14 +116,19 @@ impl DlsCameraSpline {
             return Some(k0.pos_phys);
         }
         let u = ((dist_m - k0.cum_arc_len_m) / span).clamp(0.0, 1.0);
-        // `RBR!0x004753a0`: `flags & 0x400` = step, `flags & 0x200` = linear, else cubic Hermite.
+        // `RBR!0x004753a0`: tests `flags & 0x200` (linear, `0x475408`) BEFORE `flags & 0x400`
+        // (step, `0x475433`), else cubic Hermite (`0x00474790`).
+        if (k0.flags & 0x200) != 0 {
+            return Some([
+                k0.pos_phys[0] + (k1.pos_phys[0] - k0.pos_phys[0]) * u,
+                k0.pos_phys[1] + (k1.pos_phys[1] - k0.pos_phys[1]) * u,
+                k0.pos_phys[2] + (k1.pos_phys[2] - k0.pos_phys[2]) * u,
+            ]);
+        }
         if (k0.flags & 0x400) != 0 {
             return Some(k0.pos_phys);
         }
-        if (k0.flags & 0x200) != 0
-            || !valid_v3(k0.out_tangent_phys)
-            || !valid_v3(k1.in_tangent_phys)
-        {
+        if !valid_v3(k0.out_tangent_phys) || !valid_v3(k1.in_tangent_phys) {
             return Some([
                 k0.pos_phys[0] + (k1.pos_phys[0] - k0.pos_phys[0]) * u,
                 k0.pos_phys[1] + (k1.pos_phys[1] - k0.pos_phys[1]) * u,
@@ -485,7 +490,9 @@ pub struct DlsSchoolExercise {
 /// Verified against real vanilla (`track-10_O.dls`) and RSF (`127-Loch Ard/track-127_N.dls`) stages:
 /// - `field0`: note / marker type ID (`21` = Start, `23` = Split, `22` = Finish, `24` = Stop Control,
 ///   `0..=11` / `25..=26` / `102` / `112` = corners, `13` = distance call, `14..=20` / `27..=32` = hazards/line)
-/// - `field1`: modifier bitflags (`0x0004` Long, `0x0010` Tightens, `0x0400` Don't Cut, `0x2000` Caution)
+/// - `field1`: modifier bitflags (see [`crate::pacenote::flags`]: `0x0001` Narrows, `0x0002` Wide Out,
+///   `0x0004` Tightens, `0x0008` Don't Cut, `0x0010` Cut, `0x0020` Crest, `0x0040` Plus,
+///   `0x0080` Minus, `0x0100` Maybe, `0x0200` Long)
 /// - `field2`: raw IEEE-754 `f32` bits of the driveline distance in meters (`distance_m()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DlsTriggerEntry {
@@ -3209,5 +3216,36 @@ mod tests {
                 "track-61_O.dls prop_kind=4 channel at t=2574.66 must match retail Hermite 1765.361 (not linear 2446.465)"
             );
         }
+    }
+
+    #[test]
+    fn stage1b2_l1_dls_spline_linear_flag_precedes_step_flag() {
+        let sp = DlsCameraSpline {
+            group_id: 1,
+            spline_id: 1,
+            points_phys: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            keys: vec![
+                DlsSplineKey {
+                    flags: 0x600,
+                    pos_phys: [0.0, 0.0, 0.0],
+                    in_tangent_phys: [0.0; 3],
+                    out_tangent_phys: [0.0; 3],
+                    cum_arc_len_m: 0.0,
+                },
+                DlsSplineKey {
+                    flags: 0x600,
+                    pos_phys: [10.0, 0.0, 0.0],
+                    in_tangent_phys: [0.0; 3],
+                    out_tangent_phys: [0.0; 3],
+                    cum_arc_len_m: 10.0,
+                },
+            ],
+        };
+        let p = sp.eval_at_distance(5.0).expect("0x600 midpoint");
+        assert!(
+            (p[0] - 5.0).abs() < 1e-4,
+            "0x004753a0 tests 0x200 linear before 0x400 step; expected 5.0, got {}",
+            p[0]
+        );
     }
 }

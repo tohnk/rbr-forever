@@ -3742,6 +3742,8 @@ mod tests {
             &rbr_formats::eng::EngSound {
                 version: 0x100,
                 parts: Vec::new(),
+                trailing_curve_a: Vec::new(),
+                trailing_curve_b: Vec::new(),
             },
             None,
         );
@@ -3834,6 +3836,8 @@ mod tests {
             &rbr_formats::eng::EngSound {
                 version: 0x100,
                 parts: Vec::new(),
+                trailing_curve_a: Vec::new(),
+                trailing_curve_b: Vec::new(),
             },
             None,
         );

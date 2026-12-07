@@ -572,7 +572,7 @@ pub struct AiSimConfig {
     pub tech_speciality_ignore_pct: u8,
     pub temperaments: [AiTemperamentParams; 5],
     pub mistake_types: Vec<AiMistakeType>,
-    /// `CAICarDmgPenaltyTable` (`RBR!0x005c9240`): `(damage_sum, penalty_s)`.
+    /// `CAICarDmgPenaltyTable` (`RBR!0x005caa70`): `(damage_sum, penalty_s)`.
     pub damage_penalties: Vec<(u32, f32)>,
     pub tracks: BTreeMap<u32, AiTrackConfig>,
 }

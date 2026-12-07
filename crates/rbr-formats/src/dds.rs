@@ -97,6 +97,8 @@ pub struct DdsImage {
 
 impl DdsImage {
     /// Parses a `.dds` byte buffer, validating the header and extracting all complete mip levels.
+    ///
+    /// Provenance: hedgehog3d_dll:0x100487a0, hedgehog3d_dll:0x10048db0, rbr_rx_dll:0x1001cee0, rbr_sse_non4gb:0x00465930
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let magic = r.read_array::<4>()?;

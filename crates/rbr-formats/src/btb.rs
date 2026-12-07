@@ -800,6 +800,9 @@ fn normalize_mat_key(key: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Loads BTB track info from `track.ini` (`rbr_rx_dll:0x10007920`).
+///
+/// Provenance: rbr_rx_dll:0x10007920
 fn load_track_info(dir: &Path) -> BtbTrackInfo {
     let fallback_name = dir
         .file_name()
@@ -1232,6 +1235,9 @@ fn parse_materials_doc(doc: &IniDoc) -> HashMap<String, BtbMaterial> {
     out
 }
 
+/// Loads BTB `matmaps.ini` surface bindings (`rbr_rx_dll:0x10021fa0`, `0x100218c0`).
+///
+/// Provenance: rbr_rx_dll:0x10021fa0, rbr_rx_dll:0x100218c0
 fn load_mat_maps(dir: &Path) -> HashMap<String, BtbMatMap> {
     let Ok(bytes) = fs::read(dir.join("mat.ini")) else {
         return HashMap::new();
@@ -1319,10 +1325,12 @@ fn load_objectlist(dir: &Path) -> Result<Vec<BtbObjectDef>> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(1);
         let lod_in = sec.get_unquoted("LODIn").and_then(parse_btb_f32).unwrap_or(0.0);
+        // `rbr_rx.dll!0x100183e0` (`0x10018573..0x1001859c`): missing `LODOut` defaults to
+        // `LODOut^2 = [0x10052cdc] = 1_000_000.0f` (`1_000.0` m).
         let lod_out = sec
             .get_unquoted("LODOut")
             .and_then(parse_btb_f32)
-            .unwrap_or(10_000.0);
+            .unwrap_or(1_000.0);
         let visible = sec
             .get_unquoted("Visible")
             .and_then(|s| s.trim().parse::<i32>().ok())
@@ -1700,5 +1708,25 @@ diffuseTexture=grass.dds
         assert!((mats["m_custom"].ambient[0] - 0.25).abs() < 1e-5);
         assert!((mats["m_custom"].ambient[1] - 0.35).abs() < 1e-5);
         assert!((mats["m_custom"].ambient[2] - 0.45).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stage1b2_l14_btb_objectlist_missing_lod_out_defaults_to_1000() {
+        let tmp = std::env::temp_dir().join(format!("rbr_stage1b2_l14_btb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("objectlist.ini"),
+            "[OBJECTS]\ncount = 1\n[Object_0]\nfile = tree\nxform = tree_xf\n",
+        )
+        .unwrap();
+        let objs = load_objectlist(&tmp).expect("load_objectlist");
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(objs.len(), 1);
+        assert!(
+            (objs[0].lod_out - 1000.0).abs() < 1e-3,
+            "rbr_rx.dll!0x100183e0 defaults missing LODOut^2 to 1_000_000.0 (LODOut=1000.0), got {}",
+            objs[0].lod_out
+        );
     }
 }

@@ -202,7 +202,7 @@ impl BinaryRbrProfile {
         let current_index = read_u32(&plain, &mut cur)?;
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            // `E69Profile::SerializeA` (`RBR!0x0059a380`, 1016 bytes per entry):
+            // `CProfile::Deserialize` (`RBR!0x0059a4d0`, 1016 bytes per entry; writer is `0x0059a380`):
             // 32 B name + 17*4 B school medals + 4 B w468 + 15*4 B counters + 4 B record_count
             // + 37*20 B records + 4 B marker (100) + 100 B unlock flags + 4 B `FORP` end tag.
             if cur + 1016 > plain.len() {
@@ -235,9 +235,16 @@ impl BinaryRbrProfile {
             let mut unlocked_mask = [0u8; PROFILE_UNLOCK_SLOT_COUNT];
             unlocked_mask.copy_from_slice(&plain[cur..cur + PROFILE_UNLOCK_SLOT_COUNT]);
             cur += PROFILE_UNLOCK_SLOT_COUNT;
-            if &plain[cur..cur + 4] == b"FORP" {
-                cur += 4;
+            if &plain[cur..cur + 4] != b"FORP" {
+                return Err(FormatError::InvalidData {
+                    context: "pf*.rbr",
+                    detail: format!(
+                        "missing trailing FORP end tag at offset {cur:#x} (got {:02x?})",
+                        &plain[cur..cur + 4]
+                    ),
+                });
             }
+            cur += 4;
             entries.push(BinaryRbrProfileEntry {
                 name,
                 school_medals,
@@ -884,6 +891,41 @@ mod tests {
             loaded.get(BindAction::Headlights),
             "",
             "cleared conflict must persist as UNBOUND rather than reverting to default KeyL"
+        );
+    }
+
+    #[test]
+    fn stage1b2_l2_binary_profile_enforces_forp_end_tag() {
+        // Build valid `BINARY_RBR_PROFILE_SIZE` decrypted profile with 1 entry ending in "FORP".
+        let mut plain = vec![0u8; BINARY_RBR_PROFILE_SIZE];
+        plain[4..8].copy_from_slice(&BINARY_RBR_PROFILE_VERSION.to_le_bytes());
+        let mut cur = 420usize;
+        plain[cur..cur + 4].copy_from_slice(b"FORP");
+        cur += 4;
+        plain[cur..cur + 4].copy_from_slice(&1u32.to_le_bytes()); // count
+        cur += 4;
+        plain[cur..cur + 4].copy_from_slice(&0u32.to_le_bytes()); // current_index
+        cur += 4;
+        plain[cur..cur + 4].copy_from_slice(b"TEST");
+        let marker_off = cur + 32 + RALLY_SCHOOL_LESSON_COUNT * 4 + 4 + 15 * 4 + 4 + 37 * 20;
+        plain[marker_off..marker_off + 4].copy_from_slice(&100u32.to_le_bytes());
+        let end_tag_off = marker_off + 4 + PROFILE_UNLOCK_SLOT_COUNT;
+        plain[end_tag_off..end_tag_off + 4].copy_from_slice(b"FORP");
+        let crc = rbr_save_checksum(&plain[4..]);
+        plain[0..4].copy_from_slice(&crc.to_le_bytes());
+
+        let mut valid_enc = plain.clone();
+        encrypt_rbr_save_bytes(&mut valid_enc);
+        assert!(BinaryRbrProfile::parse(&valid_enc).is_ok());
+
+        let mut bad_plain = plain;
+        bad_plain[end_tag_off + 3] = b'X'; // "FORX"
+        let bad_crc = rbr_save_checksum(&bad_plain[4..]);
+        bad_plain[0..4].copy_from_slice(&bad_crc.to_le_bytes());
+        encrypt_rbr_save_bytes(&mut bad_plain);
+        assert!(
+            BinaryRbrProfile::parse(&bad_plain).is_err(),
+            "0x0059a4d0 must reject missing/corrupted FORP end tag"
         );
     }
 }
