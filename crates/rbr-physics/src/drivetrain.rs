@@ -77,6 +77,9 @@ pub struct VehicleDamageState {
     /// Per-gear dog-ring / synchro health (`[drive_dmg + 4*gear + 0x48]`, `RBR!0x00509210`,
     /// `0=R, 1=N, 2..=7=1st..6th`). Synchronized with `gearbox_health`.
     pub gear_health: [f32; 10],
+    /// Active-differential hydraulic circuit intact (`[CDrive::CDamage+0x90]`, `RBR!0x00504570`);
+    /// when `false`, `CDrive::SetDiffLock` forces all active differential lock pressure to `0.0`.
+    pub hydraulics_intact: bool,
     /// Starter motor / battery cranking health in `[0.0, 1.0]` (`NGP.dll!0x100457ab..0x100458d8`).
     pub starter_health: f32,
     /// `true` once deep-water intake ingestion (`water_depth_m > 0.48 m`) has hydrolocked the engine.
@@ -128,6 +131,7 @@ impl Default for VehicleDamageState {
             clutch_health: 1.0,
             gearbox_health: 1.0,
             gear_health: [1.0; 10],
+            hydraulics_intact: true,
             starter_health: 1.0,
             hydrolocked: false,
             aero_front_damage: 0,
@@ -344,6 +348,7 @@ impl VehicleDamageState {
             snap.drivetrain.gear_health = [gb; 10];
             snap.drivetrain.gearbox_oil_health = gb;
         }
+        snap.drivetrain.hydraulics_intact = u32::from(self.hydraulics_intact);
 
         let left_intact = u32::from(unit(self.headlight_damage[0], 0.0) < 0.5);
         let right_intact = u32::from(unit(self.headlight_damage[1], 0.0) < 0.5);
@@ -407,6 +412,7 @@ impl VehicleDamageState {
             min_gear = min_gear.min(v);
         }
         let gearbox_health = min_gear.min(unit(snap.drivetrain.gearbox_oil_health, 1.0));
+        let hydraulics_intact = snap.drivetrain.hydraulics_intact != 0;
 
         let mut damper_fade = [0.0f32; 4];
         let mut top_mount_damage = [0.0f32; 4];
@@ -469,6 +475,7 @@ impl VehicleDamageState {
             clutch_health,
             gearbox_health,
             gear_health,
+            hydraulics_intact,
             starter_health: 1.0,
             hydrolocked,
             aero_front_damage,
@@ -858,6 +865,7 @@ impl VehicleDamageState {
             RepairChannel::Gearbox => {
                 self.gearbox_health = 1.0;
                 self.gear_health = [1.0; 10];
+                self.hydraulics_intact = true;
             }
             RepairChannel::Clutch => {
                 self.clutch_health = 1.0;
@@ -3285,8 +3293,10 @@ pub fn step_powertrain(
     // 8. VCU Active Differential lock map evaluation (`RBR!0x005376e0` + `NGP!0x10048e00`):
     //    - Left-foot braking switches to `LFCenterDiff*` only when `LeftFootBrakeThreshold > 0`
     //      and BOTH throttle and brake strictly exceed it.
-    //    - Exact `rbr_sse:0x005045ba..0x005045f4` (`CDrive::SetDiffLock`, `RP-17`): each active
-    //      diff channel fades linearly over its own axle angular speed `|omega|` in `1.0..2.0 rad/s`.
+    //    - Exact `rbr_sse_non4gb:0x00504570` (`CDrive::SetDiffLock`): when `[CDrive::CDamage+0x90]`
+    //      (`hydraulics_intact`) is `false`, lock pressure is forced directly to `0.0` (`0x504593..0x5045b8`);
+    //      otherwise each active diff channel fades linearly over its own axle angular speed `|omega|`
+    //      in `1.0..2.0 rad/s` (`0x5045ba..0x5045f4`, `RP-17`).
     let lft = cfg.drive.left_foot_brake_threshold;
     let left_foot_braking = lft > 0.0 && throttle > lft && brake > lft;
     let front_axle_omega = 0.5 * (wheel_omega[0] + wheel_omega[1]);
@@ -3295,42 +3305,45 @@ pub fn step_powertrain(
     let front_active_gate = (front_axle_omega.abs() - 1.0).clamp(0.0, 1.0);
     let rear_active_gate = (rear_axle_omega.abs() - 1.0).clamp(0.0, 1.0);
     let center_active_gate = (center_axle_omega.abs() - 1.0).clamp(0.0, 1.0);
-    let center_active_lock_nm = if cfg.drive.center_diff.kind == DiffType::Active {
-        let map = if left_foot_braking {
-            cfg.drive
-                .center_diff
-                .lf_active_map
-                .as_ref()
-                .unwrap_or(&cfg.drive.center_diff.active_map)
+    let center_active_lock_nm =
+        if damage.hydraulics_intact && cfg.drive.center_diff.kind == DiffType::Active {
+            let map = if left_foot_braking {
+                cfg.drive
+                    .center_diff
+                    .lf_active_map
+                    .as_ref()
+                    .unwrap_or(&cfg.drive.center_diff.active_map)
+            } else {
+                &cfg.drive.center_diff.active_map
+            };
+            map.evaluate(throttle, brake, car_speed_mps)
+                * center_active_gate
+                * cfg.drive.center_diff.preload_torque
         } else {
-            &cfg.drive.center_diff.active_map
+            0.0
         };
-        map.evaluate(throttle, brake, car_speed_mps)
-            * center_active_gate
-            * cfg.drive.center_diff.preload_torque
-    } else {
-        0.0
-    };
-    let front_active_lock_nm = if cfg.drive.front_diff.kind == DiffType::Active {
-        cfg.drive
-            .front_diff
-            .active_map
-            .evaluate(throttle, brake, car_speed_mps)
-            * front_active_gate
-            * cfg.drive.front_diff.preload_torque
-    } else {
-        0.0
-    };
-    let rear_active_lock_nm = if cfg.drive.rear_diff.kind == DiffType::Active {
-        cfg.drive
-            .rear_diff
-            .active_map
-            .evaluate(throttle, brake, car_speed_mps)
-            * rear_active_gate
-            * cfg.drive.rear_diff.preload_torque
-    } else {
-        0.0
-    };
+    let front_active_lock_nm =
+        if damage.hydraulics_intact && cfg.drive.front_diff.kind == DiffType::Active {
+            cfg.drive
+                .front_diff
+                .active_map
+                .evaluate(throttle, brake, car_speed_mps)
+                * front_active_gate
+                * cfg.drive.front_diff.preload_torque
+        } else {
+            0.0
+        };
+    let rear_active_lock_nm =
+        if damage.hydraulics_intact && cfg.drive.rear_diff.kind == DiffType::Active {
+            cfg.drive
+                .rear_diff
+                .active_map
+                .evaluate(throttle, brake, car_speed_mps)
+                * rear_active_gate
+                * cfg.drive.rear_diff.preload_torque
+        } else {
+            0.0
+        };
 
     // 9. Two-layer brake thermal, temperature COF fade, pad wear, and Spool transfer (evaluated
     //    before differential reaction-torque reconstruction matching `NGP.dll!0x10048e00`).
@@ -3584,6 +3597,7 @@ mod rpl_damage_snapshot_tests {
             clutch_health: 0.52,
             gearbox_health: 0.68,
             gear_health: [0.68; 10],
+            hydraulics_intact: false,
             starter_health: 1.0,
             hydrolocked: false,
             aero_front_damage: 2,
@@ -3617,6 +3631,7 @@ mod rpl_damage_snapshot_tests {
         assert!((rt.oil_sump_damage - dmg.oil_sump_damage).abs() < 1e-6);
         assert!((rt.clutch_health - dmg.clutch_health).abs() < 1e-6);
         assert!((rt.gearbox_health - dmg.gearbox_health).abs() < 1e-5);
+        assert!(!rt.hydraulics_intact);
         assert!(!rt.hydrolocked);
         assert_eq!(rt.aero_front_damage, 2);
         assert_eq!(rt.aero_rear_damage, 1);
@@ -4467,5 +4482,85 @@ mod rpl_damage_snapshot_tests {
                 dmg_park.engine_health
             );
         }
+    }
+
+    #[test]
+    fn stage1b2_m4_active_diff_hydraulics_damage_lockout() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "HydraulicsLockoutTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.drive.drivetrain = DrivetrainType::Awd;
+        let full_lock_map = crate::car_config::ActiveDiffMap {
+            throttle_lock: [1.0; 11],
+            brake_lock: [0.0; 11],
+            speed_knots_mps: [0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0],
+            speed_lock: [1.0; 11],
+            lock_min: 0.0,
+            lock_max: 1.0,
+        };
+        cfg.drive.center_diff.kind = DiffType::Active;
+        cfg.drive.center_diff.preload_torque = 1_000.0;
+        cfg.drive.center_diff.active_map = full_lock_map.clone();
+        cfg.drive.front_diff.kind = DiffType::Active;
+        cfg.drive.front_diff.preload_torque = 600.0;
+        cfg.drive.front_diff.active_map = full_lock_map.clone();
+        cfg.drive.rear_diff.kind = DiffType::Active;
+        cfg.drive.rear_diff.preload_torque = 600.0;
+        cfg.drive.rear_diff.active_map = full_lock_map;
+
+        let step_in = PowertrainStepInput {
+            wheel_omega: [6.0, 4.0, 3.5, 2.5],
+            car_speed_mps: 12.0,
+            throttle: 0.9,
+            clutch: 1.0,
+            dt: 1.0 / 720.0,
+            ..PowertrainStepInput::default()
+        };
+
+        let mut st_ok = PowertrainState::new(&cfg);
+        st_ok.current_gear = 2;
+        st_ok.target_gear = 2;
+        st_ok.gear_engaged = true;
+        let mut dmg_ok = VehicleDamageState::default();
+        let out_ok = step_powertrain(&cfg, &mut st_ok, &mut dmg_ok, step_in);
+
+        // Build failed-hydraulics damage via retail `RplDamageSnapshot` (`CDrive::CDamage+0x90 == 0`).
+        let mut snap = RplDamageSnapshot::default();
+        snap.drivetrain.hydraulics_intact = 0;
+        let mut dmg_fail = VehicleDamageState::from_rpl_damage_snapshot(&snap);
+        assert!(!dmg_fail.hydraulics_intact);
+        assert_eq!(
+            dmg_fail.to_rpl_damage_snapshot().drivetrain.hydraulics_intact,
+            0,
+            "failed hydraulics_intact must round-trip through RplDamageSnapshot"
+        );
+
+        let mut st_fail = PowertrainState::new(&cfg);
+        st_fail.current_gear = 2;
+        st_fail.target_gear = 2;
+        st_fail.gear_engaged = true;
+        let out_fail = step_powertrain(&cfg, &mut st_fail, &mut dmg_fail, step_in);
+
+        // Intact hydraulics transfers strong locking torque across front/rear and left/right;
+        // failed hydraulics (`0x00504570`) must zero all active diff lock pressure (L == R on each axle,
+        // F/R delta purely from base torque split with zero active lock transfer).
+        let lr_front_ok = (out_ok.wheel_drive_torque[1] - out_ok.wheel_drive_torque[0]).abs();
+        let lr_front_fail = (out_fail.wheel_drive_torque[1] - out_fail.wheel_drive_torque[0]).abs();
+        let lr_rear_fail = (out_fail.wheel_drive_torque[3] - out_fail.wheel_drive_torque[2]).abs();
+        assert!(
+            lr_front_ok > 100.0,
+            "intact active front diff must transfer torque across L/R (got {lr_front_ok:.2})"
+        );
+        assert!(
+            lr_front_fail < 1e-3 && lr_rear_fail < 1e-3,
+            "failed hydraulics must zero active diff lock torque (front_lr={lr_front_fail:.3}, rear_lr={lr_rear_fail:.3})"
+        );
     }
 }

@@ -2800,7 +2800,7 @@ pub enum RoadWetness {
 
 impl RoadWetness {
     /// Returns the normalized NGP surface water factor (`0.0` dry, `0.45` damp, `0.90` wet)
-    /// feeding `CTyre` wetness grip (`RBR!0x00531c70`).
+    /// feeding `CTyre` wetness grip (`RBR!0x00534e70`).
     #[must_use]
     pub const fn water_factor(self) -> f32 {
         match self {
@@ -2827,8 +2827,14 @@ pub struct TrackWeatherEntry {
 /// Parses `Maps/TrackSettings.ini` sections following `NGP.dll!0x10089ee0`
 /// (`rbr::legacy::support::TrackWeatherParser::readTrackSettings`) and `0x100d27d0`.
 ///
-/// Section headers follow `<map_id><time_char>_<tintSet>_<sky>[_<conditions>]` (e.g.
-/// `01m_crisp_clear`, `41n_wet_heavyrain`, `10d_hazy_lightsnow`).
+/// Section headers follow either:
+/// - 3-part: `<map_id><M|E|N>_<conditions>_<sky>` (e.g. `04E_crisp_clear`, `01m_crisp_clear`)
+/// - 4-part: `<map_id><O|S>_<M|E|N>_<conditions>_<sky>` (e.g. `20O_N_norain_lightcloud`,
+///   `69S_E_nosnow_heavycloud`)
+///
+/// Matches NGP's reverse token extraction (`0x1008a2ee..0x1008a585`): `sky = parts[n-1]`,
+/// `conditions = parts[n-2]`, `time_of_day = parts[n-3]` (when 4-part) or `parts[0]` suffix
+/// (when 3-part), and `tint_set` = trailing letter of `parts[0]`.
 ///
 /// Provenance: ngp_dll:0x10089ee0, ngp_dll:0x10087290, ngp_dll:0x100666f0, ngp_dll:0x100d27d0
 #[must_use]
@@ -2844,43 +2850,53 @@ pub fn parse_track_settings_weather(doc: &IniDoc) -> Vec<TrackWeatherEntry> {
         let Ok(map_id) = digits.parse::<u32>() else {
             continue;
         };
-        let suffix = &head[digits.len()..];
-        let time_of_day = match suffix.to_ascii_lowercase().as_str() {
-            "m" => "morning",
-            "e" => "evening",
-            "n" => "noon",
-            _ => "default",
-        }
-        .to_string();
-        let tint_set = parts[1].to_ascii_lowercase();
-        let sky = parts[2].to_ascii_lowercase();
-        let conditions = if parts.len() >= 4 {
-            parts[3..].join("_").to_ascii_lowercase()
-        } else if sky.contains("rain") || sky.contains("snow") || sky.contains("fog") {
-            sky.clone()
+        let suffix = head[digits.len()..].to_ascii_lowercase();
+        let sky = parts[parts.len() - 1].to_ascii_lowercase();
+        let conditions = parts[parts.len() - 2].to_ascii_lowercase();
+        let (tint_set, tod_token) = if parts.len() >= 4 {
+            let tod = parts[parts.len() - 3].to_ascii_lowercase();
+            let tint = if suffix.is_empty() {
+                tod.clone()
+            } else {
+                suffix
+            };
+            (tint, tod)
         } else {
-            "normal".to_string()
+            (suffix.clone(), suffix)
+        };
+        let time_of_day = match tod_token.as_str() {
+            "m" => "morning".to_string(),
+            "e" => "evening".to_string(),
+            "n" => "noon".to_string(),
+            "" => "default".to_string(),
+            other => other.to_string(),
         };
 
-        let combined = format!("{tint_set}_{sky}_{conditions}");
-        let road_wetness = if combined.contains("heavyrain")
-            || combined.contains("wet")
-            || combined.contains("heavysnow")
-        {
+        let is_wet = matches!(conditions.as_str(), "heavyrain" | "heavysnow" | "wet")
+            || matches!(sky.as_str(), "heavyrain" | "heavysnow" | "wet")
+            || conditions.contains("heavyrain")
+            || conditions.contains("heavysnow")
+            || sky.contains("heavyrain")
+            || sky.contains("heavysnow");
+        let is_damp = matches!(
+            conditions.as_str(),
+            "lightrain" | "lightsnow" | "heavyfog" | "damp" | "rain"
+        ) || matches!(
+            sky.as_str(),
+            "lightrain" | "lightsnow" | "heavyfog" | "damp" | "rain"
+        ) || (conditions.contains("rain") && !conditions.contains("norain"))
+            || (sky.contains("rain") && !sky.contains("norain"));
+        let road_wetness = if is_wet {
             RoadWetness::Wet
-        } else if combined.contains("lightrain")
-            || combined.contains("rain")
-            || combined.contains("damp")
-            || combined.contains("lightsnow")
-            || combined.contains("heavyfog")
-        {
+        } else if is_damp {
             RoadWetness::Damp
         } else {
             RoadWetness::Dry
         };
         let good_weather = road_wetness == RoadWetness::Dry
-            && !combined.contains("heavycloud")
-            && !combined.contains("fog");
+            && !sky.contains("heavycloud")
+            && !conditions.contains("fog")
+            && !sky.contains("fog");
 
         out.push(TrackWeatherEntry {
             section: sec.clone(),
@@ -4570,5 +4586,92 @@ Pos = -0.12 2.00 -0.35
         assert_eq!(car.antenna_chains.len(), 2);
         assert_eq!(car.antenna_chains[0][0], [0.12, 1.40, -0.20]);
         assert_eq!(car.antenna_chains[1][3], [-0.12, 2.00, -0.35]);
+    }
+
+    #[test]
+    fn stage1b2_m2_track_settings_norain_and_four_part_overcast() {
+        let synth = IniDoc::parse_str(
+            r#"
+[20O_N_norain_lightcloud]
+AmbientRed = 0.5
+[41O_M_lightrain_heavycloud]
+AmbientRed = 0.4
+[20O_E_heavyrain_heavycloud]
+AmbientRed = 0.3
+[69S_E_nosnow_heavycloud]
+AmbientRed = 0.5
+[04E_crisp_clear]
+AmbientRed = 0.6
+"#,
+        );
+        let entries = parse_track_settings_weather(&synth);
+        let norain = entries
+            .iter()
+            .find(|e| e.section.eq_ignore_ascii_case("20O_N_norain_lightcloud"))
+            .expect("20O_N_norain_lightcloud");
+        assert_eq!(norain.map_id, 20);
+        assert_eq!(norain.tint_set, "o");
+        assert_eq!(norain.time_of_day, "noon");
+        assert_eq!(norain.conditions, "norain");
+        assert_eq!(norain.sky, "lightcloud");
+        assert_eq!(norain.road_wetness, RoadWetness::Dry);
+
+        let lightrain = entries
+            .iter()
+            .find(|e| e.section.eq_ignore_ascii_case("41O_M_lightrain_heavycloud"))
+            .expect("41O_M_lightrain_heavycloud");
+        assert_eq!(lightrain.tint_set, "o");
+        assert_eq!(lightrain.time_of_day, "morning");
+        assert_eq!(lightrain.conditions, "lightrain");
+        assert_eq!(lightrain.sky, "heavycloud");
+        assert_eq!(lightrain.road_wetness, RoadWetness::Damp);
+
+        let heavyrain = entries
+            .iter()
+            .find(|e| e.section.eq_ignore_ascii_case("20O_E_heavyrain_heavycloud"))
+            .expect("20O_E_heavyrain_heavycloud");
+        assert_eq!(heavyrain.road_wetness, RoadWetness::Wet);
+
+        let nosnow = entries
+            .iter()
+            .find(|e| e.section.eq_ignore_ascii_case("69S_E_nosnow_heavycloud"))
+            .expect("69S_E_nosnow_heavycloud");
+        assert_eq!(nosnow.tint_set, "s");
+        assert_eq!(nosnow.time_of_day, "evening");
+        assert_eq!(nosnow.conditions, "nosnow");
+        assert_eq!(nosnow.sky, "heavycloud");
+        assert_eq!(nosnow.road_wetness, RoadWetness::Dry);
+
+        let crisp = entries
+            .iter()
+            .find(|e| e.section.eq_ignore_ascii_case("04E_crisp_clear"))
+            .expect("04E_crisp_clear");
+        assert_eq!(crisp.tint_set, "e");
+        assert_eq!(crisp.time_of_day, "evening");
+        assert_eq!(crisp.conditions, "crisp");
+        assert_eq!(crisp.sky, "clear");
+        assert_eq!(crisp.road_wetness, RoadWetness::Dry);
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Maps/TrackSettings.ini");
+        if path.exists() {
+            let bytes = std::fs::read(&path).expect("read TrackSettings.ini");
+            let doc = IniDoc::parse_bytes(&bytes);
+            let parsed = parse_track_settings_weather(&doc);
+            let norain_secs: Vec<_> = parsed
+                .iter()
+                .filter(|e| e.section.to_ascii_lowercase().contains("norain"))
+                .collect();
+            assert_eq!(norain_secs.len(), 42);
+            for e in norain_secs {
+                assert_eq!(
+                    e.road_wetness,
+                    RoadWetness::Dry,
+                    "shipped section {} must be Dry, got {:?}",
+                    e.section,
+                    e.road_wetness
+                );
+            }
+        }
     }
 }

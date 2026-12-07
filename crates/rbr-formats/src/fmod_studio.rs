@@ -1671,6 +1671,43 @@ pub fn resolve_fmod_bank_for_car(
 ///
 /// Provenance: ngpfmod_daemon_x64:0x1400085a0, ngpfmod_daemon_x64:0x14000b430
 #[must_use]
+/// Parses an `AudioFMOD.ini` boolean following `NGP.dll!0x1006dd10`:
+/// returns `true` ONLY on case-insensitive `"true"` or `atoi(val) == 1` (after `GetPrivateProfileStringA`
+/// quote stripping); `"false"`, `"0"`, `"no"`, `"off"`, `"2"`, `""`, etc. all return `false`.
+fn parse_audiofmod_ini_bool(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("true") {
+        return true;
+    }
+    if s.eq_ignore_ascii_case("false") || s.is_empty() {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    let neg = if bytes.first() == Some(&b'-') {
+        idx = 1;
+        true
+    } else if bytes.first() == Some(&b'+') {
+        idx = 1;
+        false
+    } else {
+        false
+    };
+    let start = idx;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == start {
+        return false;
+    }
+    let parsed = s[start..idx].parse::<i64>().unwrap_or(0);
+    let val = if neg { -parsed } else { parsed };
+    val == 1
+}
+
+/// Resolves the best `.bank` file inside `<game_root>/AudioFMOD` for a given car slot/name.
+///
+/// Provenance: ngp_dll:0x1006dd10, ngp_dll:0x1006d490, ngpfmod_daemon_x64:0x1400052e0, ngpfmod_daemon_x64:0x140002bc0, ngpfmod_daemon_x64:0x140003090, ngpfmod_daemon_x64:0x14000b430
 pub fn resolve_fmod_bank_for_car_slot(
     game_root: &Path,
     car_slot: Option<usize>,
@@ -1686,7 +1723,9 @@ pub fn resolve_fmod_bank_for_car_slot(
         .or_else(|| parse_slot_hint(car_name))
         .or_else(|| car_folder.and_then(parse_slot_hint));
 
-    // Parse `AudioFMOD/AudioFMOD.ini` for `enableFMOD` and optional `[CarXX]` `bankName`/`masterVolume`.
+    // Parse `AudioFMOD/AudioFMOD.ini` for `enableFMOD` (`NGP.dll!0x1006dd10`) and optional
+    // `[CarXX]` `bankName`/`masterVolume` (`NgpFmodDaemon.exe!0x140002bc0`, `GetPrivateProfileStringA`
+    // strips matching enclosing quotes). Absent `AudioFMOD.ini` stays enabled for offline usability.
     let mut override_bank_name: Option<String> = None;
     let mut master_volume = 1.0f32;
     let ini_path = fmod_dir.join("AudioFMOD.ini");
@@ -1694,22 +1733,22 @@ pub fn resolve_fmod_bank_for_car_slot(
         && let Ok(bytes) = fs::read(&ini_path)
     {
         let doc = IniDoc::parse_bytes(&bytes);
-        if let Some(val) = doc.get("Settings", "enableFMOD")
-            && (val.eq_ignore_ascii_case("false") || val == "0")
+        if let Some(val) = doc.get_unquoted("Settings", "enableFMOD")
+            && !parse_audiofmod_ini_bool(val)
         {
             return None;
         }
         if let Some(slot) = effective_slot {
             let section = format!("Car{slot:02}");
-            if let Some(vol_str) = doc.get(&section, "masterVolume")
+            if let Some(vol_str) = doc.get_unquoted(&section, "masterVolume")
                 && let Ok(v) = vol_str.trim().parse::<f32>()
                 && v.is_finite()
             {
                 // `NgpFmodDaemon.exe` (`0x14000b430`): clamps `< 0.0` to `0.0`, preserving explicit `0.0` mute.
                 master_volume = v.max(0.0);
             }
-            if let Some(bn) = doc.get(&section, "bankName") {
-                let clean = bn.trim().trim_matches('"');
+            if let Some(bn) = doc.get_unquoted(&section, "bankName") {
+                let clean = bn.trim();
                 if !clean.is_empty() {
                     override_bank_name = Some(clean.to_string());
                 }
@@ -3530,5 +3569,54 @@ mod tests {
         );
         // Spot-check empty-IR count (2 referenced + 1 unreferenced GBUS in Peugeot_208_Rally4).
         assert!(empty_ir >= 2, "expected empty DATA IR bypass instances, got {empty_ir}");
+    }
+
+    #[test]
+    fn stage1b2_m3_audiofmod_ini_bool_and_quoted_values() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_stage1b2_m3_fmod_{}",
+            std::process::id()
+        ));
+        let fmod_dir = tmp.join("AudioFMOD");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&fmod_dir).expect("mkdir AudioFMOD");
+        fs::write(fmod_dir.join("test_car.bank"), b"RIFF0000").expect("write dummy bank");
+
+        for disabled in ["no", "off", "2", "", "\"false\"", "\"0\""] {
+            fs::write(
+                fmod_dir.join("AudioFMOD.ini"),
+                format!("[Settings]\nenableFMOD = {disabled}\n[Car00]\nbankName = test_car\n"),
+            )
+            .expect("write ini");
+            assert!(
+                resolve_fmod_bank_for_car_slot(&tmp, Some(0), "Car00", None).is_none(),
+                "enableFMOD={disabled} must disable FMOD per NGP!0x1006dd10"
+            );
+        }
+
+        fs::write(
+            fmod_dir.join("AudioFMOD.ini"),
+            "[Settings]\nenableFMOD = \"true\"\n[Car00]\nbankName = \"test_car\"\nmasterVolume = \"0.5\"\n",
+        )
+        .expect("write quoted true ini");
+        let resolved = resolve_fmod_bank_for_car_slot(&tmp, Some(0), "Car00", None)
+            .expect("quoted true must enable FMOD");
+        assert!(
+            (resolved.master_volume - 0.5).abs() < 1e-6,
+            "quoted masterVolume=\"0.5\" must parse as 0.5, got {}",
+            resolved.master_volume
+        );
+
+        fs::write(
+            fmod_dir.join("AudioFMOD.ini"),
+            "[Settings]\nenableFMOD = \"1\"\n[Car00]\nbankName = test_car\n",
+        )
+        .expect("write quoted 1 ini");
+        assert!(
+            resolve_fmod_bank_for_car_slot(&tmp, Some(0), "Car00", None).is_some(),
+            "quoted 1 must enable FMOD per NGP!0x1006dd10 atoi == 1"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
