@@ -920,6 +920,8 @@ struct ReplayRig<A = Option<AudioEngine>> {
     pacenotes: Option<PaceNoteScheduler>,
     /// `[SETTINGS] muteReplayPacenotes` (default `true`, `PaceNote.dll!0x10032f73`).
     mute_replay_pacenotes: bool,
+    /// Stage-start body panel states decoded from `.rpl` `HGMD` snapshot (`0=attached, 1=loose, 2=detached`).
+    hgmd_panel_states: [u8; 7],
 }
 
 type PreparedReplayRig = ReplayRig<Option<DeferredStageAudioSpec>>;
@@ -985,6 +987,7 @@ impl<A> ReplayRig<A> {
             replay_speeds: self.replay_speeds,
             pacenotes: self.pacenotes,
             mute_replay_pacenotes: self.mute_replay_pacenotes,
+            hgmd_panel_states: self.hgmd_panel_states,
         }
     }
 }
@@ -1260,8 +1263,55 @@ const fn tyre_kind_to_stage_surface(t: TyreKind) -> StageSurface {
     }
 }
 
+/// Applies `[NGP] ForceFeedbackSensitivity{Tarmac,Gravel,Snow}_Car0..7` per-car-slot overrides
+/// (`NGP.dll!0x100414b4..0x100415e9`) on top of `base` when launching a `Cars.ini` slot `0..=7`,
+/// without clobbering explicit user edits saved in `controls.ini`.
+fn effective_ffb_for_car_slot(
+    base: rbr_physics::FfbSettings,
+    game_root: &Path,
+    car_slot: Option<usize>,
+) -> rbr_physics::FfbSettings {
+    let Some(slot) = car_slot.filter(|&s| s < 8) else {
+        return base;
+    };
+    let ngp = load_ngp_ini_settings(game_root);
+    let mut out = base;
+    let global_tarmac = if ngp.ffb_sensitivity_tarmac > 0.0 {
+        ngp.ffb_sensitivity_tarmac.clamp(1.0, 1000.0)
+    } else {
+        100.0
+    };
+    let global_gravel = if ngp.ffb_sensitivity_gravel > 0.0 {
+        ngp.ffb_sensitivity_gravel.clamp(1.0, 1000.0)
+    } else {
+        100.0
+    };
+    let global_snow = if ngp.ffb_sensitivity_snow > 0.0 {
+        ngp.ffb_sensitivity_snow.clamp(1.0, 1000.0)
+    } else {
+        100.0
+    };
+    if ngp.ffb_sensitivity_tarmac_car[slot] > 0.0
+        && (out.sensitivity_tarmac_pct - global_tarmac).abs() < 1e-3
+    {
+        out.sensitivity_tarmac_pct = ngp.ffb_sensitivity_tarmac_car[slot].clamp(1.0, 1000.0);
+    }
+    if ngp.ffb_sensitivity_gravel_car[slot] > 0.0
+        && (out.sensitivity_gravel_pct - global_gravel).abs() < 1e-3
+    {
+        out.sensitivity_gravel_pct = ngp.ffb_sensitivity_gravel_car[slot].clamp(1.0, 1000.0);
+    }
+    if ngp.ffb_sensitivity_snow_car[slot] > 0.0
+        && (out.sensitivity_snow_pct - global_snow).abs() < 1e-3
+    {
+        out.sensitivity_snow_pct = ngp.ffb_sensitivity_snow_car[slot].clamp(1.0, 1000.0);
+    }
+    out
+}
+
 /// Steps replay playback speed scale across the configured `PaceNote.ini` `replaySpeeds` table
 /// (fallback: retail 17-step [`DEFAULT_PACENOTE_REPLAY_SPEEDS`], `PaceNote.dll!0x1001dcb0`).
+/// Order-independent so unsorted authored `replaySpeeds` lists still step monotonically.
 fn step_replay_speed(steps: &[f32], cur: f32, faster: bool) -> f32 {
     let table: &[f32] = if steps.is_empty() {
         &DEFAULT_PACENOTE_REPLAY_SPEEDS
@@ -1272,15 +1322,30 @@ fn step_replay_speed(steps: &[f32], cur: f32, faster: bool) -> f32 {
         table
             .iter()
             .copied()
-            .find(|&s| s > cur + 1e-4)
-            .unwrap_or(*table.last().unwrap())
+            .filter(|&s| s.is_finite() && s > cur + 1e-4)
+            .min_by(f32::total_cmp)
+            .unwrap_or_else(|| {
+                table
+                    .iter()
+                    .copied()
+                    .filter(|s| s.is_finite())
+                    .max_by(f32::total_cmp)
+                    .unwrap_or(1.0)
+            })
     } else {
         table
             .iter()
-            .rev()
             .copied()
-            .find(|&s| s < cur - 1e-4)
-            .unwrap_or(table[0])
+            .filter(|&s| s.is_finite() && s < cur - 1e-4)
+            .max_by(f32::total_cmp)
+            .unwrap_or_else(|| {
+                table
+                    .iter()
+                    .copied()
+                    .filter(|s| s.is_finite())
+                    .min_by(f32::total_cmp)
+                    .unwrap_or(1.0)
+            })
     }
 }
 
@@ -2202,28 +2267,35 @@ fn build_replay_scene_and_rig_prepared(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("rpl"));
-    let (rec, resolved_condition) = if is_rpl {
+    let (rec, resolved_condition, hgmd_panel_states) = if is_rpl {
         progress(0.05, "PARSING RETAIL .RPL REPLAY");
         let rpl = load_rpl_file_or_rbz(&cli.game_root, replay_path)?;
         if is_cancelled() {
             return Err(AsyncLoadError::Cancelled);
         }
         let cond = resolve_rpl_condition(cli, &rpl).to_string();
+        let panel_states = rpl
+            .damage_snapshot
+            .as_ref()
+            .map_or([0u8; 7], |snap| {
+                rbr_physics::VehicleDamageState::from_rpl_damage_snapshot(snap).panel_state
+            });
         progress(0.12, "SIMULATING 300 HZ DETERMINISTIC .RPL");
         let rec = resimulate_rpl_to_recording_with_vfs(cli, &rpl, &label, vfs_cache)?;
         if is_cancelled() {
             return Err(AsyncLoadError::Cancelled);
         }
-        (rec, cond)
+        (rec, cond, panel_states)
     } else {
         progress(0.08, "READING REPLAY RECORDING");
         (
             ReplayRecording::load_any_from_file(replay_path)
                 .map_err(|e| AsyncLoadError::Failed(e.to_string()))?,
             cli.condition.clone(),
+            [0u8; 7],
         )
     };
-    build_replay_scene_from_recording_prepared(
+    let (scene, mut prep) = build_replay_scene_from_recording_prepared(
         cli,
         rec,
         &label,
@@ -2232,7 +2304,9 @@ fn build_replay_scene_and_rig_prepared(
         vfs_cache,
         &mut |p, msg| progress(0.24 + p * 0.70, msg),
         cancel,
-    )
+    )?;
+    prep.hgmd_panel_states = hgmd_panel_states;
+    Ok((scene, prep))
 }
 
 fn build_replay_scene_and_rig(
@@ -2722,6 +2796,7 @@ fn build_replay_scene_from_recording_prepared(
             replay_speeds,
             pacenotes: replay_pacenotes,
             mute_replay_pacenotes,
+            hgmd_panel_states: [0; 7],
             replay_just_seeked: true,
             show_hud: replay_show_hud,
             dash_mode: if replay_show_hud {
@@ -3296,7 +3371,9 @@ fn build_replay_hud_state_localized(
         digidash_layout: Some(Arc::clone(&rig.digidash_layout)),
         minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         mechanical_alert: None,
-        pacenote: if rig.show_hud && !rig.mute_replay_pacenotes {
+        // `PaceNote.dll!0x10033356`: `muteReplayPacenotes` mutes co-driver audio ONLY;
+        // replay HUD pacenote icon visibility is controlled separately by `showReplayHUD` (`0x10082bc0`).
+        pacenote: if rig.show_hud && !rig.clean_video {
             rig.pacenotes
                 .as_ref()
                 .and_then(|pn| pn.active_note().cloned())
@@ -3394,12 +3471,19 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
 }
 
 fn format_replay_speed_scale(speed_scale: f32) -> String {
-    let clean = if speed_scale.is_finite() {
+    let clean = if speed_scale.is_finite() && speed_scale > 0.0 {
         speed_scale
     } else {
         1.0
     };
-    if ((clean * 100.0) - (clean * 100.0).round()).abs() > 1e-3 {
+    if clean < 0.001 {
+        if clean >= 1e-4 {
+            let s = format!("{clean:.4}");
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            format!("{clean:.1e}")
+        }
+    } else if ((clean * 100.0) - (clean * 100.0).round()).abs() > 1e-3 {
         format!("{clean:.3}")
     } else if ((clean * 10.0) - (clean * 10.0).round()).abs() > 1e-3 {
         format!("{clean:.2}")
@@ -3659,17 +3743,23 @@ fn sync_renderer_to_sim_with_cam(
                 rbr_formats::sgc::SgcDetachablePanelKind::RearWing => {
                     glam::Mat4::from_rotation_z(a * 0.40) * glam::Mat4::from_rotation_x(-a * 0.35)
                 }
+                // Car-local render frame: `+X = left`, `+Y = up`, `-Z = forward`.
+                // Around the cowl/A-pillar/flange hinge (`car_panel_hinge_pivots[pi]`):
+                // - Bonnet (`Δz < 0`): `+X` rotation lifts the nose upward (`+y`).
+                // - DoorLeft (`Δz > 0`): `+Y` rotation swings the rear edge outward (`+x`).
+                // - DoorRight (`Δz > 0`): `-Y` rotation swings the rear edge outward (`-x`).
+                // - Exhaust (`Δz > 0`): `+X` rotation sags the rear tailpipe downward (`-y`).
                 rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => {
-                    glam::Mat4::from_rotation_x(a.abs())
+                    glam::Mat4::from_rotation_x(a.abs() * renderer.bonnet_hinge_lift_sign())
                 }
                 rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft => {
-                    glam::Mat4::from_rotation_y(-a.abs())
-                }
-                rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
                     glam::Mat4::from_rotation_y(a.abs())
                 }
+                rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
+                    glam::Mat4::from_rotation_y(-a.abs())
+                }
                 rbr_formats::sgc::SgcDetachablePanelKind::Exhaust => {
-                    glam::Mat4::from_rotation_x(-a.abs() * 0.45)
+                    glam::Mat4::from_rotation_x(a.abs() * 0.45)
                 }
             };
             Some(m)
@@ -4167,11 +4257,48 @@ fn sync_renderer_to_replay_pose_with_cam(
     renderer.set_wiper_angle(wiper_angle_rad);
     renderer.set_night_dusk(rrig.night_dusk);
     renderer.update_precipitation(dt_precip, car_vel_render);
-    let replay_exterior = !matches!(
-        rrig.cam_mode,
-        DriveCameraMode::Cockpit | DriveCameraMode::Backseat
-    ) || rrig.director_active;
-    renderer.update_car_antennas(pose.body_render_mat, replay_exterior, dt_precip);
+    // Apply recorded `HGMD` body-panel states in replay (`E2-L3`) and reset hot brake discs (`E3-L1`).
+    let replay_panels: [DetachedPanelPose; 7] = std::array::from_fn(|pi| {
+        let panel = rbr_formats::sgc::SgcDetachablePanelKind::ALL[pi];
+        let state = rrig.hgmd_panel_states[pi];
+        let detached = state >= 2;
+        let local_offset = if state == 1 {
+            let a = 0.14f32;
+            let m = match panel {
+                rbr_formats::sgc::SgcDetachablePanelKind::FrontBumper
+                | rbr_formats::sgc::SgcDetachablePanelKind::RearBumper => {
+                    glam::Mat4::from_translation(Vec3::new(0.0, -0.06 * a, 0.0))
+                        * glam::Mat4::from_rotation_z(a * 0.45)
+                        * glam::Mat4::from_rotation_x(a * 0.55)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::RearWing => {
+                    glam::Mat4::from_rotation_z(a * 0.40) * glam::Mat4::from_rotation_x(-a * 0.35)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => {
+                    glam::Mat4::from_rotation_x(a * renderer.bonnet_hinge_lift_sign())
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft => {
+                    glam::Mat4::from_rotation_y(a)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
+                    glam::Mat4::from_rotation_y(-a)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::Exhaust => {
+                    glam::Mat4::from_rotation_x(a * 0.45)
+                }
+            };
+            Some(m)
+        } else {
+            None
+        };
+        DetachedPanelPose {
+            detached,
+            world_matrix: None,
+            local_offset,
+        }
+    });
+    renderer.set_detached_panels(replay_panels);
+    renderer.set_brake_disc_temps([293.15; 4]);
     let hud_show_mirror = menu.is_none_or(|m| m.hud_config.show_virtual_mirror);
     let cockpit_vis = menu.map_or_else(rbr_render::CockpitVisibilityOverrides::default, |m| {
         m.cockpit_config.visibility
@@ -4186,6 +4313,8 @@ fn sync_renderer_to_replay_pose_with_cam(
             cockpit_vis,
         )
     });
+    let replay_exterior = !cam_view.interior_shell;
+    renderer.update_car_antennas(pose.body_render_mat, replay_exterior, dt_precip);
     renderer.update_windscreen(
         dt_precip,
         WindscreenOverlayInput {
@@ -5173,6 +5302,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &scene,
                 RendererConfig {
                     msaa_samples: cli.msaa_samples,
+                    high_quality_env_cubemap: load_ngp_ini_settings(&cli.game_root)
+                        .effective_high_quality_env_cubemap(),
                     ..RendererConfig::default()
                 },
             )?;
@@ -5569,6 +5700,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &scene,
                 RendererConfig {
                     msaa_samples: cli.msaa_samples,
+                    high_quality_env_cubemap: load_ngp_ini_settings(&cli.game_root)
+                        .effective_high_quality_env_cubemap(),
                     ..RendererConfig::default()
                 },
             )?;
@@ -5671,6 +5804,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &scene,
             RendererConfig {
                 msaa_samples: cli.msaa_samples,
+                high_quality_env_cubemap: load_ngp_ini_settings(&cli.game_root)
+                    .effective_high_quality_env_cubemap(),
                 ..RendererConfig::default()
             },
         )?;
@@ -5771,7 +5906,11 @@ fn run_window_app(
         RbrControlsCarInfo::default()
     };
     if let Some(r) = rig.as_mut() {
-        r.sim.ffb_settings = menu.ffb_settings;
+        r.sim.ffb_settings = effective_ffb_for_car_slot(
+            menu.ffb_settings,
+            &cli.game_root,
+            resolve_car_slot_from_cars_ini(&cli.game_root, &r.car_sgc),
+        );
         r.launching_profile_name = menu.active_profile_name().to_string();
         r.launched_setup_name = menu.setup_slot_label();
         r.session.set_fidelity_mode(menu.fidelity_mode);
@@ -7488,6 +7627,7 @@ impl ViewerApp {
             audio.reset_stage_audio_with_gear(i32::from(dest_gear));
         }
         if let Some(renderer) = self.renderer.as_mut() {
+            renderer.break_skid_anchors();
             renderer.reset_triggered_characters();
             renderer.reset_fence_cloth();
             renderer.clear_windscreen();
@@ -7844,8 +7984,16 @@ impl ViewerApp {
                     let next = table
                         .iter()
                         .copied()
-                        .find(|&s| s > cur + 1e-4)
-                        .unwrap_or(table[0]);
+                        .filter(|&s| s.is_finite() && s > cur + 1e-4)
+                        .min_by(f32::total_cmp)
+                        .unwrap_or_else(|| {
+                            table
+                                .iter()
+                                .copied()
+                                .filter(|s| s.is_finite())
+                                .min_by(f32::total_cmp)
+                                .unwrap_or(1.0)
+                        });
                     rrig.player.speed_scale = next;
                 }
                 self.play_ui_sfx(UiSfxKind::Confirm);
@@ -9449,14 +9597,32 @@ impl ViewerApp {
         self.prev_applied_hud_config = new_menu.hud_config;
         self.menu = new_menu;
 
-        // 6. Close Setup & refresh GPU game-root atlases via `Renderer::reload_scene` (0 pipelines rebuilt!).
+        // 6. Close Setup, refresh `[NGP]` VSync & cubemap quality, and refresh GPU game-root
+        //    atlases via `Renderer::reload_scene` (0 pipelines rebuilt!).
+        let ngp_ini = load_ngp_ini_settings(&resolved);
         self.setup_overlay = None;
         self.reload_gpu_scene(empty_scene_for_root(&resolved));
         if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_high_quality_env_cubemap(ngp_ini.effective_high_quality_env_cubemap());
             renderer.set_setup(None);
             renderer.set_loading(None);
             renderer.set_hud(None);
             renderer.set_menu(Some(self.menu.to_overlay_state()));
+            if let (Some(surface), Some(cfg)) =
+                (self.surface.as_ref(), self.surface_config.as_mut())
+            {
+                let next_pm = if ngp_ini.effective_vsync() {
+                    wgpu::PresentMode::AutoVsync
+                } else {
+                    wgpu::PresentMode::AutoNoVsync
+                };
+                if cfg.present_mode != next_pm {
+                    cfg.present_mode = next_pm;
+                    if self.surface_lifecycle.should_render() {
+                        surface.configure(renderer.device(), cfg);
+                    }
+                }
+            }
         }
 
         // 7. Start frontend audio stream & reset timers/title.
@@ -9782,27 +9948,38 @@ impl ViewerApp {
         let suppress_virtual_mirror =
             self.is_pause_clean_freeze() || self.pacenote_editor.is_some();
         let hud_show_mirror = self.menu.hud_config.show_virtual_mirror;
-        let view_state = if let Some(rig) = &self.rig {
-            Some(self.resolve_live_camera_view_state(
-                rig,
-                !suppress_virtual_mirror && rig.virtual_mirror_enabled && hud_show_mirror,
-            ))
-        } else {
-            self.replay_rig.as_ref().map(|rrig| {
-                self.resolve_replay_camera_view_state(
+        let (view_state, car_body_mat) = if let Some(rig) = &self.rig {
+            (
+                Some(self.resolve_live_camera_view_state(
+                    rig,
+                    !suppress_virtual_mirror && rig.virtual_mirror_enabled && hud_show_mirror,
+                )),
+                Some(rig.sim.state.render_body_matrix()),
+            )
+        } else if let Some(rrig) = &self.replay_rig {
+            (
+                Some(self.resolve_replay_camera_view_state(
                     rrig,
                     !suppress_virtual_mirror
                         && rrig.virtual_mirror_enabled
                         && !rrig.clean_video
                         && hud_show_mirror,
-                )
-            })
+                )),
+                rrig.player
+                    .sample_at(rrig.player.time_s)
+                    .map(|p| p.body_render_mat),
+            )
+        } else {
+            (None, None)
         };
         if let Some(renderer) = self.renderer.as_mut() {
             if let Some(vs) = view_state {
                 renderer.set_hide_driver_in_cockpit(vs.hide_driver);
                 renderer.set_cockpit_interior_mode(vs.interior_shell);
                 renderer.set_rearview_mirror(vs.mirror_rtt, vs.mirror_virtual);
+                if let Some(body_mat) = car_body_mat {
+                    renderer.update_car_antennas(body_mat, !vs.interior_shell, 0.0);
+                }
             }
             renderer.set_cockpit_visibility(vis);
             renderer.set_camera_editor(editor_overlay);
@@ -10641,7 +10818,11 @@ impl ViewerApp {
                 )?;
                 if let Some(r) = rig.as_mut() {
                     r.launching_profile_name = profile_name;
-                    r.sim.ffb_settings = ffb_settings;
+                    r.sim.ffb_settings = effective_ffb_for_car_slot(
+                        ffb_settings,
+                        &cli.game_root,
+                        resolve_car_slot_from_cars_ini(&cli.game_root, &r.car_sgc),
+                    );
                 }
                 Ok(AsyncLoadPayload::Drive {
                     scene: Box::new(scene),
@@ -11043,6 +11224,25 @@ impl ViewerApp {
                         let mut extracted = rig.sim.config.extract_setup();
                         extracted.name = preserved_name;
                         extracted.tyre_compound_idx = preserved_tyre_idx;
+                        // Preserve parked UI values when HS rebound was disabled by stepping its
+                        // threshold/damping to `0.0` (so physics stays OFF while the user's paired
+                        // damping/threshold isn't silently wiped on live apply).
+                        if extracted.high_speed_break_rebound_front_ngp.is_none()
+                            && extracted.high_speed_damping_rebound_front_ngp.is_none()
+                        {
+                            extracted.high_speed_break_rebound_front_ngp =
+                                setup.high_speed_break_rebound_front_ngp;
+                            extracted.high_speed_damping_rebound_front_ngp =
+                                setup.high_speed_damping_rebound_front_ngp;
+                        }
+                        if extracted.high_speed_break_rebound_rear_ngp.is_none()
+                            && extracted.high_speed_damping_rebound_rear_ngp.is_none()
+                        {
+                            extracted.high_speed_break_rebound_rear_ngp =
+                                setup.high_speed_break_rebound_rear_ngp;
+                            extracted.high_speed_damping_rebound_rear_ngp =
+                                setup.high_speed_damping_rebound_rear_ngp;
+                        }
                         self.menu.setup_doc = extracted;
                     }
                 }
@@ -11072,7 +11272,11 @@ impl ViewerApp {
                     renderer.set_ui_locale(self.menu.build_ui_locale_labels());
                 }
                 if let Some(rig) = self.rig.as_mut() {
-                    rig.sim.ffb_settings = ffb;
+                    rig.sim.ffb_settings = effective_ffb_for_car_slot(
+                        ffb,
+                        &self.cli.game_root,
+                        resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc),
+                    );
                     rig.session.set_fidelity_mode(fidelity_mode);
                     rig.sim.set_fidelity_mode(fidelity_mode);
                     rig.virtual_mirror_enabled = hud_config.show_virtual_mirror;
@@ -11186,7 +11390,11 @@ impl ViewerApp {
                             )?;
                             if let Some(rig) = new_rig.as_mut() {
                                 rig.launching_profile_name = profile_name;
-                                rig.sim.ffb_settings = ffb_settings;
+                                rig.sim.ffb_settings = effective_ffb_for_car_slot(
+                                    ffb_settings,
+                                    &game_root,
+                                    resolve_car_slot_from_cars_ini(&game_root, &rig.car_sgc),
+                                );
                                 if let Some(setup_ov) = setup_override {
                                     match setup_ov {
                                         LaunchSetupOverride::Authored(setup) => {
@@ -11280,7 +11488,11 @@ impl ViewerApp {
                         configure_session_rules_for_menu(&mut rig.session, &self.menu);
                         rig.session.set_fidelity_mode(self.menu.fidelity_mode);
                         rig.sim.set_fidelity_mode(self.menu.fidelity_mode);
-                        rig.sim.ffb_settings = self.menu.ffb_settings;
+                        rig.sim.ffb_settings = effective_ffb_for_car_slot(
+                            self.menu.ffb_settings,
+                            &self.cli.game_root,
+                            resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc),
+                        );
                         if let Some(setup_ov) = setup_override {
                             match setup_ov {
                                 LaunchSetupOverride::Authored(setup) => {
@@ -11618,7 +11830,14 @@ impl ViewerApp {
                                 )?;
                                 if let Some(rig) = new_rig.as_mut() {
                                     rig.launching_profile_name = profile_name;
-                                    rig.sim.ffb_settings = ffb_settings;
+                                    rig.sim.ffb_settings = effective_ffb_for_car_slot(
+                                        ffb_settings,
+                                        &next_cli.game_root,
+                                        resolve_car_slot_from_cars_ini(
+                                            &next_cli.game_root,
+                                            &rig.car_sgc,
+                                        ),
+                                    );
                                     if let Some(setup_ov) = setup_override {
                                         match setup_ov {
                                             LaunchSetupOverride::Authored(setup) => {
@@ -12542,6 +12761,7 @@ impl ViewerApp {
                     rrig.tv_cam.reset();
                     rrig.last_tv_cam_id = None;
                     if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.break_skid_anchors();
                         renderer.reset_triggered_characters();
                         renderer.reset_fence_cloth();
                         renderer.clear_windscreen();
@@ -12576,16 +12796,14 @@ impl ViewerApp {
                         if let Some(audio) = rrig.audio.as_mut() {
                             audio.clear_codriver_queue();
                         }
-                    } else if !rrig.mute_replay_pacenotes
-                        && !rrig.player.paused
-                        && rrig.player.speed_scale > 0.0
-                    {
+                    } else if !rrig.player.paused && rrig.player.speed_scale > 0.0 {
                         let triggers = pn.update(
                             proj.distance_m,
                             speed_mps,
                             dt * rrig.player.speed_scale,
                         );
                         if !triggers.is_empty()
+                            && !rrig.mute_replay_pacenotes
                             && !rrig.audio_muted
                             && let Some(audio) = rrig.audio.as_mut()
                         {
@@ -12897,6 +13115,11 @@ impl ViewerApp {
                     } else {
                         rrig.last_tv_cam_id = None;
                     }
+                    let replay_all_wheels_offroad = wheel_grounded.iter().all(|&g| g)
+                        && rbr_audio::is_offroad_material_id(
+                            u32::from(pose.frame.surface_id),
+                            rrig.surface_db.material(pose.frame.surface_id).surface_type,
+                        );
                     audio.update_replay_frame(&ReplayAudioFrame {
                         engine_rpm: pose.frame.engine_rpm,
                         throttle: pose.frame.throttle,
@@ -12914,6 +13137,7 @@ impl ViewerApp {
                         source_pan,
                         wheel_pans,
                         has_turbo: rrig.has_turbo,
+                        all_wheels_offroad: replay_all_wheels_offroad,
                     });
                     if !discontinuity && !rrig.player.paused && new_gear != old_gear {
                         audio.handle_stage_events(&[StageEvent::GearChanged {
@@ -13612,36 +13836,45 @@ impl ViewerApp {
                 {
                     let st = &rig.sim.state;
                     let body_r = st.render_body_matrix();
-                    let car_pos_r = body_r.w_axis.truncate();
+                    // `st.linear_vel_phys` is CoG velocity (`vehicle.rs:2813`); `phys_to_render`
+                    // has `det = -1` (Y/Z reflection), so `P(ω_p × r_p) = -(P ω_p) × (P r_p)`.
+                    let car_pos_r = st.render_cog_pos();
                     let car_vel_r = phys_to_render(st.linear_vel_phys);
-                    let car_ang_vel_r = phys_to_render(st.angular_vel_phys);
+                    let car_ang_vel_r = -phys_to_render(st.angular_vel_phys);
                     let car_right_r = body_r.x_axis.truncate().normalize_or(Vec3::X);
                     let car_up_r = body_r.y_axis.truncate().normalize_or(Vec3::Y);
                     let car_back_r = body_r.z_axis.truncate().normalize_or(Vec3::Z);
                     let car_fwd_r = -car_back_r;
 
-                    // Exhaust vapor, cylinder-damage dark soot, and ALS/overrun backfire pop (`RBR!0x005dea10`).
-                    let mut exhaust_tips = [Vec3::ZERO; 4];
-                    let mut tip_count = 0usize;
-                    if let Some(cini) = self.scene.car_ini.as_ref() {
-                        for ep in cini.exhaust_points.iter().take(4) {
-                            let lp = Vec3::from(ep.pos) + Vec3::Y * self.scene.car_ground_offset_y;
-                            exhaust_tips[tip_count] = body_r.transform_point3(lp);
-                            tip_count += 1;
-                        }
-                    }
-                    if tip_count == 0 {
-                        exhaust_tips[0] =
-                            body_r.transform_point3(Vec3::new(0.45, 0.25, 2.05));
-                        tip_count = 1;
-                    }
+                    // Exhaust vapor, cylinder-damage dark soot, and ALS/overrun backfire pop
+                    // (`RBR!0x005dea10`: emits from `[Point_exhaust1]` slot 0 only; falls back to
+                    // underbody stub `[Point_exhaust2]` only if `e_exhaust` has detached).
+                    let exhaust_tip = if let Some(cini) = self.scene.car_ini.as_ref()
+                        && !cini.exhaust_points.is_empty()
+                    {
+                        let ep_idx = if st
+                            .damage
+                            .is_panel_detached(rbr_formats::sgc::SgcDetachablePanelKind::Exhaust)
+                            && cini.exhaust_points.len() > 1
+                        {
+                            1
+                        } else {
+                            0
+                        };
+                        let lp = Vec3::from(cini.exhaust_points[ep_idx].pos)
+                            + Vec3::Y * self.scene.car_ground_offset_y;
+                        body_r.transform_point3(lp)
+                    } else {
+                        // Rear-axle-origin `.sgc` fallback (`+Z = rear`).
+                        body_r.transform_point3(Vec3::new(0.45, 0.25, 0.75))
+                    };
                     let rpm_norm = (st.engine_rpm / st.engine_rpm_limit.max(3000.0)).clamp(0.0, 1.0);
                     let cyl_sum: f32 = st.damage.cylinder_damage.iter().copied().sum();
                     let is_arctic = rig.sim.config.surface == StageSurface::Snow
                         || rig.weather_preset.kind.is_snow();
                     if !st.stalled && !st.hydrolocked && st.damage.is_engine_alive() {
                         renderer.emit_car_exhaust(
-                            &exhaust_tips[..tip_count],
+                            &[exhaust_tip],
                             car_pos_r,
                             car_vel_r,
                             car_ang_vel_r,
@@ -13659,7 +13892,7 @@ impl ViewerApp {
                     let bonnet_local = self
                         .scene
                         .car_engine_point
-                        .unwrap_or(Vec3::new(0.0, 0.72, -1.45));
+                        .unwrap_or(Vec3::new(0.0, 0.72, -2.65));
                     let bonnet_world = body_r.transform_point3(bonnet_local);
                     renderer.emit_engine_steam_and_fire(
                         bonnet_world,
@@ -13669,7 +13902,10 @@ impl ViewerApp {
                         car_vel_r,
                         st.damage.radiator_damage,
                         st.engine_coolant_temp_k,
-                        if st.water_depth_m > 0.08 {
+                        if st.engine_coolant_temp_k > 343.15
+                            && st.water_depth_m > 0.08
+                            && st.speed_kmh > 5.0
+                        {
                             st.water_depth_m * 12.0
                         } else {
                             0.0
@@ -13689,7 +13925,7 @@ impl ViewerApp {
                             )
                             .map_or(car_pos_r.y, |g| g.position.z);
                         renderer.emit_crash_debris(
-                            car_pos_r + car_up_r * 0.55,
+                            car_pos_r + car_up_r * 0.20,
                             ground_y_r,
                             car_vel_r,
                             car_up_r,
@@ -20498,6 +20734,7 @@ mod tests {
                 replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
                 pacenotes: None,
                 mute_replay_pacenotes: true,
+                hgmd_panel_states: [0; 7],
                 replay_just_seeked: true,
                 show_hud: false,
                 dash_mode: super::HudDashMode::Off,
@@ -26410,6 +26647,7 @@ mod tests {
             replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
             pacenotes: None,
             mute_replay_pacenotes: true,
+            hgmd_panel_states: [0; 7],
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
@@ -26711,6 +26949,7 @@ mod tests {
             replay_speeds: rbr_formats::pacenote::DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec(),
             pacenotes: None,
             mute_replay_pacenotes: true,
+            hgmd_panel_states: [0; 7],
             replay_just_seeked: true,
             show_hud: true,
             dash_mode: super::HudDashMode::Digidash,
@@ -30553,5 +30792,53 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             "D3-R1: replay wheel speeds must use per-corner NGP radii (got {speeds_stag:?})"
         );
         let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn audit_e_slice4_ffb_per_car_and_replay_speed_parity() {
+        // E4-H2: `_Car0..7` overrides apply on top of `[NGP]` global baseline without clobbering
+        // explicit user edits from `controls.ini`.
+        let tmp = std::env::temp_dir().join(format!(
+            "rbr_audite_s4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("RichardBurnsRally.ini"),
+            "[NGP]\nForceFeedbackSensitivityTarmac = 0\nForceFeedbackSensitivityGravel = 140\nForceFeedbackSensitivityTarmac_Car3 = 320\nForceFeedbackSensitivityGravel_Car3 = 260\n",
+        )
+        .unwrap();
+
+        let seeded = rbr_physics::FfbSettings {
+            sensitivity_tarmac_pct: 100.0,
+            sensitivity_gravel_pct: 140.0,
+            ..rbr_physics::FfbSettings::default()
+        };
+        let slot3 = super::effective_ffb_for_car_slot(seeded, &tmp, Some(3));
+        assert!((slot3.sensitivity_tarmac_pct - 320.0).abs() < 1e-4);
+        assert!((slot3.sensitivity_gravel_pct - 260.0).abs() < 1e-4);
+
+        // User-overridden `controls.ini` tarmac (90%) stays intact while untouched gravel uses Car3.
+        let user_edited = rbr_physics::FfbSettings {
+            sensitivity_tarmac_pct: 90.0,
+            sensitivity_gravel_pct: 140.0,
+            ..rbr_physics::FfbSettings::default()
+        };
+        let slot3_user = super::effective_ffb_for_car_slot(user_edited, &tmp, Some(3));
+        assert!((slot3_user.sensitivity_tarmac_pct - 90.0).abs() < 1e-4);
+        assert!((slot3_user.sensitivity_gravel_pct - 260.0).abs() < 1e-4);
+
+        // E4-M6: Unsorted `replaySpeeds` (`[2.0, 1.0, 0.5]`) must still step monotonically.
+        let unsorted = [2.0_f32, 1.0, 0.5];
+        assert!((super::step_replay_speed(&unsorted, 2.0, true) - 2.0).abs() < 1e-6);
+        assert!((super::step_replay_speed(&unsorted, 0.5, false) - 0.5).abs() < 1e-6);
+        assert!((super::step_replay_speed(&unsorted, 1.0, true) - 2.0).abs() < 1e-6);
+        assert!((super::step_replay_speed(&unsorted, 1.0, false) - 0.5).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

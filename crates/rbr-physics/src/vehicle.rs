@@ -10,7 +10,9 @@ use std::collections::BTreeSet;
 
 use glam::{Mat3, Mat4, Quat, Vec3};
 
-use crate::body_collision::{DynamicPropBody, step_chassis_collision, step_dynamic_props};
+use crate::body_collision::{
+    DynamicPropBody, step_chassis_collision_with_cooldown, step_dynamic_props,
+};
 use crate::car_config::CarPhysicsConfig;
 use crate::collision::StageCollision;
 use crate::drivetrain::{
@@ -734,6 +736,9 @@ pub struct VehicleSim {
     knocked_props: BTreeSet<u32>,
     /// Active 6-DOF tumbling breakable trackside props and detached car body panels.
     pub dynamic_props: Vec<DynamicPropBody>,
+    /// Per-panel post-loosen cooldown (`0.25 s`) preventing a single multi-zone or multi-substep
+    /// moderate collision from immediately escalating `0 -> 1 -> 2` (`RBR!0x004ed200`).
+    panel_loosen_cooldown_s: [f32; 7],
     next_dynamic_prop_id: u32,
     headlights_on: bool,
     wiper_active: bool,
@@ -789,6 +794,7 @@ impl VehicleSim {
             accum_dt: 0.0,
             knocked_props: BTreeSet::new(),
             dynamic_props: Vec::new(),
+            panel_loosen_cooldown_s: [0.0; 7],
             next_dynamic_prop_id: 1,
             headlights_on: false,
             wiper_active: false,
@@ -955,8 +961,31 @@ impl VehicleSim {
 
     /// Replaces the live vehicle damage state (e.g. applying Service Park repairs or injecting
     /// damage in tests), keeping all published `VehicleState` & `PowertrainState` fields in sync.
-    pub fn set_damage(&mut self, damage: VehicleDamageState) {
+    pub fn set_damage(&mut self, mut damage: VehicleDamageState) {
+        // Normalize raw `panel_detached` / `panel_state` / `aero_*_damage` fields and clear stale
+        // hinge oscillation (`E2-L2`, `E2-R2-M1`).
+        for panel in rbr_formats::sgc::SgcDetachablePanelKind::ALL {
+            let pi = panel.index();
+            let aero = match panel {
+                rbr_formats::sgc::SgcDetachablePanelKind::FrontBumper => {
+                    damage.aero_front_damage.min(2)
+                }
+                rbr_formats::sgc::SgcDetachablePanelKind::RearWing => {
+                    damage.aero_rear_damage.min(2)
+                }
+                _ => 0,
+            };
+            let st = if damage.panel_detached[pi] {
+                2
+            } else {
+                damage.panel_state[pi].min(2).max(aero)
+            };
+            damage.set_panel_state(panel, st);
+        }
         self.state.damage = damage;
+        self.state.panel_loose_angle_rad = [0.0; 7];
+        self.state.panel_loose_vel_rads = [0.0; 7];
+        self.panel_loosen_cooldown_s = [0.0; 7];
         self.state.oil_level = damage.oil_level;
         self.state.gearbox_health = damage.gearbox_health;
         self.state.hydrolocked = damage.hydrolocked;
@@ -1001,8 +1030,8 @@ impl VehicleSim {
     /// restarts ([`Self::reset`]) restore the incoming campaign baseline rather than repairing the
     /// car to pristine or keeping crash damage from the aborted attempt.
     pub fn set_stage_start_damage(&mut self, damage: VehicleDamageState) {
-        self.stage_start_damage = damage;
         self.set_damage(damage);
+        self.stage_start_damage = self.state.damage;
     }
 
     /// Sets the `[NGP] headGasketDurability` divisor (`NGP.dll!0x100e73a0`, `>= 1.0`, unclamped).
@@ -1356,6 +1385,7 @@ impl VehicleSim {
         let engine_alive = target_damage.is_engine_alive();
 
         if reset_sim_time {
+            self.panel_loosen_cooldown_s = [0.0; 7];
             let preserved_bite_mode = self.powertrain.clutch_bite_mode;
             let preserved_bite_thresh = self.powertrain.clutch_bite_threshold;
             self.powertrain = PowertrainState::new(&self.config);
@@ -2052,10 +2082,24 @@ impl VehicleSim {
             let v_fwd = self.state.linear_vel_phys.dot(body_fwd);
             if v_fwd.abs() > 1e-4 {
                 let q = (v_fwd / 41.666_668) * (v_fwd / 41.666_668);
+                let front_aero = self
+                    .state
+                    .damage
+                    .aero_front_damage
+                    .max(self.state.damage.panel_state(
+                        rbr_formats::sgc::SgcDetachablePanelKind::FrontBumper,
+                    ));
+                let rear_aero = self
+                    .state
+                    .damage
+                    .aero_rear_damage
+                    .max(self.state.damage.panel_state(
+                        rbr_formats::sgc::SgcDetachablePanelKind::RearWing,
+                    ));
                 let mut front_coeff = self.config.front_downforce_150kmh
-                    * VehicleDamageState::aero_scale(self.state.damage.aero_front_damage);
+                    * VehicleDamageState::aero_scale(front_aero);
                 let mut rear_coeff = self.config.rear_downforce_150kmh
-                    * VehicleDamageState::aero_scale(self.state.damage.aero_rear_damage);
+                    * VehicleDamageState::aero_scale(rear_aero);
                 if v_fwd < 0.0 {
                     if front_coeff > 0.0 {
                         front_coeff *= -0.5;
@@ -2613,7 +2657,10 @@ impl VehicleSim {
 
         // 4. Multi-contact rigid-body chassis collision, wall-scraping friction, trackside
         //    props/fences, `.col` brake walls, `.col` water drag, and zone-routed damage.
-        let col_report = step_chassis_collision(
+        for cd in &mut self.panel_loosen_cooldown_s {
+            *cd = (*cd - dt).max(0.0);
+        }
+        let col_report = step_chassis_collision_with_cooldown(
             stage,
             &self.config.chassis,
             self.config.cog_vf,
@@ -2630,6 +2677,7 @@ impl VehicleSim {
             &mut self.knocked_props,
             &mut self.dynamic_props,
             &mut self.next_dynamic_prop_id,
+            &mut self.panel_loosen_cooldown_s,
         );
         // Heavy corner chassis/rock/kerb impacts can puncture the adjacent tyre.
         for i in 0..4 {
@@ -2663,8 +2711,11 @@ impl VehicleSim {
         {
             let local_vel = rot.conjugate() * self.state.linear_vel_phys;
             let fwd_spd = (-local_vel.y).max(0.0);
-            let lat_accel = (rot.conjugate() * (total_force / safe_mass)).x;
-            let vert_jolt = ((rot.conjugate() * (total_force / safe_mass)).z - 9.81).clamp(-40.0, 40.0);
+            let local_accel = rot.conjugate() * (total_force / safe_mass);
+            let lat_accel = local_accel.x;
+            // `total_force` already includes `safe_mass * gravity_z`, so `local_accel.z` is true
+            // net vertical acceleration (`0.0` at rest on flat ground, `-9.81` in freefall).
+            let vert_jolt = local_accel.z.clamp(-40.0, 40.0);
             for panel in rbr_formats::sgc::SgcDetachablePanelKind::ALL {
                 let pi = panel.index();
                 if self.state.damage.panel_state(panel) != 1 {
@@ -2702,32 +2753,39 @@ impl VehicleSim {
                             self.state.panel_loose_vel_rads[pi] = 0.0;
                             let id = self.next_dynamic_prop_id;
                             self.next_dynamic_prop_id = self.next_dynamic_prop_id.wrapping_add(1);
-                            self.dynamic_props.push(DynamicPropBody::new_detached_panel(
-                                id,
-                                panel,
-                                self.state.car_origin_phys,
-                                self.state.cog_pos_phys,
-                                rot,
-                                self.state.linear_vel_phys,
-                                self.state.angular_vel_phys,
-                                &self.config.chassis,
-                            ));
+                            crate::body_collision::push_dynamic_prop(
+                                &mut self.dynamic_props,
+                                DynamicPropBody::new_detached_panel(
+                                    id,
+                                    panel,
+                                    self.state.car_origin_phys,
+                                    self.state.cog_pos_phys,
+                                    rot,
+                                    self.state.linear_vel_phys,
+                                    self.state.angular_vel_phys,
+                                    &self.config.chassis,
+                                ),
+                            );
                             continue;
                         }
                     }
                     rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft
                     | rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
+                        // Physics body frame is `+X = left`: a left turn (`lat_accel > 0`) throws
+                        // unlatched doors toward `-X` (`DoorRight` opens outward, `DoorLeft` closes).
                         let dir = if matches!(panel, rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft)
                         {
-                            1.0f32
-                        } else {
                             -1.0f32
+                        } else {
+                            1.0f32
                         };
-                        let drive = (dir * lat_accel * 0.35 + fwd_spd * 0.08).clamp(-15.0, 25.0);
-                        let accel = drive - 22.0 * (angle - 0.12) - 4.0 * vel;
+                        let drive = (dir * lat_accel * 1.45 + fwd_spd * 0.16).clamp(-18.0, 36.0);
+                        let accel = drive - 16.0 * (angle - 0.12) - 3.5 * vel;
                         vel = (vel + accel * dt).clamp(-14.0, 14.0);
                         angle = (angle + vel * dt).clamp(0.0, 1.15);
-                        let reaction = (lat_accel.abs() * 85.0 + col_report.peak_impulse_ns * 0.5)
+                        let reaction = (lat_accel.abs() * 140.0
+                            + fwd_spd * 18.0
+                            + col_report.peak_impulse_ns * 0.5)
                             * if angle > 1.0 { 1.0 } else { 0.0 };
                         if reaction > 2_000.0 {
                             self.state.damage.set_panel_state(panel, 2);
@@ -2735,16 +2793,19 @@ impl VehicleSim {
                             self.state.panel_loose_vel_rads[pi] = 0.0;
                             let id = self.next_dynamic_prop_id;
                             self.next_dynamic_prop_id = self.next_dynamic_prop_id.wrapping_add(1);
-                            self.dynamic_props.push(DynamicPropBody::new_detached_panel(
-                                id,
-                                panel,
-                                self.state.car_origin_phys,
-                                self.state.cog_pos_phys,
-                                rot,
-                                self.state.linear_vel_phys,
-                                self.state.angular_vel_phys,
-                                &self.config.chassis,
-                            ));
+                            crate::body_collision::push_dynamic_prop(
+                                &mut self.dynamic_props,
+                                DynamicPropBody::new_detached_panel(
+                                    id,
+                                    panel,
+                                    self.state.car_origin_phys,
+                                    self.state.cog_pos_phys,
+                                    rot,
+                                    self.state.linear_vel_phys,
+                                    self.state.angular_vel_phys,
+                                    &self.config.chassis,
+                                ),
+                            );
                             continue;
                         }
                     }

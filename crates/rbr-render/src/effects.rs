@@ -237,6 +237,7 @@ impl WaterSplashSheet {
 pub(crate) struct EffectsRenderer {
     skid_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
+    particle_additive_pipeline: wgpu::RenderPipeline,
     atlas_bg: wgpu::BindGroup,
     atlas_tex: wgpu::Texture,
     skid_vb: wgpu::Buffer,
@@ -256,6 +257,8 @@ pub(crate) struct EffectsRenderer {
     emit_accum: [f32; 4],
     particles: Vec<Particle>,
     active_particle_indices: u32,
+    active_additive_particle_start: u32,
+    active_additive_particle_count: u32,
     active_precip_indices: u32,
     splash_sheets: [WaterSplashSheet; SPLASH_SHEET_COUNT],
     splash_flow: [f32; 4],
@@ -274,6 +277,7 @@ pub(crate) struct EffectsRenderer {
     exhaust_accum: f32,
     exhaust_broken_accum: f32,
     engine_steam_level: f32,
+    engine_steam_accum: f32,
     engine_fire_active: bool,
     engine_fire_rolled: bool,
     engine_fire_accum: f32,
@@ -284,6 +288,7 @@ pub(crate) struct EffectsRenderer {
     antenna_prev_anchor_world: Option<Vec3>,
     antenna_prev_delta: Vec3,
     antenna_step_accum_s: f32,
+    antenna_elapsed_s: f32,
     antenna_visible: bool,
     antenna_car_world: Mat4,
 
@@ -365,7 +370,7 @@ impl EffectsRenderer {
             push_constant_ranges: &[],
         });
 
-        let make_pipe = |label: &str, bias: wgpu::DepthBiasState| {
+        let make_pipe = |label: &str, bias: wgpu::DepthBiasState, blend: wgpu::BlendState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
@@ -380,7 +385,7 @@ impl EffectsRenderer {
                     entry_point: Some("fs_effect"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: color_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        blend: Some(blend),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -414,8 +419,30 @@ impl EffectsRenderer {
                 slope_scale: 1.0,
                 clamp: 0.0,
             },
+            wgpu::BlendState::ALPHA_BLENDING,
         );
-        let particle_pipeline = make_pipe("particle_pipeline", wgpu::DepthBiasState::default());
+        let particle_pipeline = make_pipe(
+            "particle_pipeline",
+            wgpu::DepthBiasState::default(),
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+        // Retail `PS_British.ini` `BLEND_ADD` for `g_pop.dds` & `g_fire_64.dds` flames.
+        let particle_additive_pipeline = make_pipe(
+            "particle_additive_pipeline",
+            wgpu::DepthBiasState::default(),
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            },
+        );
 
         let v_size = std::mem::size_of::<EffectVertex>() as u64;
         let skid_vb = device.create_buffer(&wgpu::BufferDescriptor {
@@ -471,6 +498,7 @@ impl EffectsRenderer {
         Self {
             skid_pipeline,
             particle_pipeline,
+            particle_additive_pipeline,
             atlas_bg,
             atlas_tex,
             skid_vb,
@@ -487,6 +515,8 @@ impl EffectsRenderer {
             emit_accum: [0.0; 4],
             particles: Vec::with_capacity(MAX_PARTICLES),
             active_particle_indices: 0,
+            active_additive_particle_start: 0,
+            active_additive_particle_count: 0,
             active_precip_indices: 0,
             splash_sheets: std::array::from_fn(|_| WaterSplashSheet::default()),
             splash_flow: [0.0; 4],
@@ -502,6 +532,7 @@ impl EffectsRenderer {
             exhaust_accum: 0.0,
             exhaust_broken_accum: 0.0,
             engine_steam_level: 0.0,
+            engine_steam_accum: 0.0,
             engine_fire_active: false,
             engine_fire_rolled: false,
             engine_fire_accum: 0.0,
@@ -510,6 +541,7 @@ impl EffectsRenderer {
             antenna_prev_anchor_world: None,
             antenna_prev_delta: Vec3::ZERO,
             antenna_step_accum_s: 0.0,
+            antenna_elapsed_s: 0.0,
             antenna_visible: false,
             antenna_car_world: Mat4::IDENTITY,
             skid_verts_scratch: Vec::with_capacity(MAX_SKID_SEGMENTS * 4),
@@ -561,6 +593,8 @@ impl EffectsRenderer {
         self.emit_accum = [0.0; 4];
         self.particles.clear();
         self.active_particle_indices = 0;
+        self.active_additive_particle_start = 0;
+        self.active_additive_particle_count = 0;
         for s in &mut self.splash_sheets {
             s.clear();
         }
@@ -571,6 +605,7 @@ impl EffectsRenderer {
         self.exhaust_accum = 0.0;
         self.exhaust_broken_accum = 0.0;
         self.engine_steam_level = 0.0;
+        self.engine_steam_accum = 0.0;
         self.engine_fire_active = false;
         self.engine_fire_rolled = false;
         self.engine_fire_accum = 0.0;
@@ -578,6 +613,7 @@ impl EffectsRenderer {
         self.antenna_prev_anchor_world = None;
         self.antenna_prev_delta = Vec3::ZERO;
         self.antenna_step_accum_s = 0.0;
+        self.antenna_elapsed_s = 0.0;
         for a in &mut self.antennas {
             a.reset();
         }
@@ -622,6 +658,8 @@ impl EffectsRenderer {
         self.active_splash_indices = 0;
         self.antenna_prev_anchor_world = None;
         self.antenna_prev_delta = Vec3::ZERO;
+        self.antenna_step_accum_s = 0.0;
+        self.antenna_elapsed_s = 0.0;
         for a in &mut self.antennas {
             a.reset();
         }
@@ -629,15 +667,23 @@ impl EffectsRenderer {
 
     /// Configures dynamic 4-node roof whip antenna rest chains for the active car (`HedgeHog3D!0x10018b00`).
     pub(crate) fn set_antennas(&mut self, chains: &[[Vec3; 4]]) {
-        self.antennas = chains.iter().take(4).copied().map(AntennaWhipState::new).collect();
+        self.antennas = chains
+            .iter()
+            .filter(|c| (c[3] - c[0]).length_squared() >= 1e-6)
+            .take(4)
+            .copied()
+            .map(AntennaWhipState::new)
+            .collect();
         self.antenna_prev_anchor_world = None;
         self.antenna_prev_delta = Vec3::ZERO;
         self.antenna_step_accum_s = 0.0;
+        self.antenna_elapsed_s = 0.0;
         self.antenna_visible = false;
     }
 
     /// Steps the exact `HedgeHog3D.dll!0x100152d0`/`0x10019280` 4-node XZ spring-damper at fixed
-    /// 60 Hz cadence, with retail `|accel_world| >= 1.0` teleport guard and `!ghost && exterior` gate.
+    /// 60 Hz cadence, normalizing displacement by elapsed wall time so high/low/jittery frame
+    /// rates match 60 Hz with zero steady-state cruise thrashing.
     pub(crate) fn update_antennas(&mut self, car_world: Mat4, exterior_visible: bool, dt: f32) {
         self.antenna_car_world = car_world;
         self.antenna_visible = exterior_visible && !self.antennas.is_empty();
@@ -651,30 +697,48 @@ impl EffectsRenderer {
         let Some(prev_anchor) = self.antenna_prev_anchor_world else {
             self.antenna_prev_anchor_world = Some(anchor_world);
             self.antenna_prev_delta = Vec3::ZERO;
+            self.antenna_step_accum_s = 0.0;
+            self.antenna_elapsed_s = 0.0;
             return;
         };
         const FIXED_ANTENNA_DT: f32 = 1.0 / 60.0;
-        self.antenna_step_accum_s = (self.antenna_step_accum_s + dt.clamp(0.0, 0.1)).min(0.1);
-        let inv_car = car_world.inverse();
-        while self.antenna_step_accum_s >= FIXED_ANTENNA_DT {
-            self.antenna_step_accum_s -= FIXED_ANTENNA_DT;
-            let delta = prev_anchor - anchor_world;
-            let accel_world = delta - self.antenna_prev_delta;
-            self.antenna_prev_delta = delta;
-            self.antenna_prev_anchor_world = Some(anchor_world);
-            let mag = accel_world.length();
-            if mag >= 5.0 {
-                for a in &mut self.antennas {
-                    a.reset();
-                }
-                self.antenna_prev_delta = Vec3::ZERO;
-                break;
+        let dt_c = dt.clamp(0.0, 0.1);
+        self.antenna_elapsed_s = (self.antenna_elapsed_s + dt_c).min(0.25);
+        self.antenna_step_accum_s = (self.antenna_step_accum_s + dt_c).min(0.1);
+        if self.antenna_step_accum_s < FIXED_ANTENNA_DT {
+            return;
+        }
+        let steps = (self.antenna_step_accum_s / FIXED_ANTENNA_DT).floor().max(1.0) as usize;
+        self.antenna_step_accum_s -= steps as f32 * FIXED_ANTENNA_DT;
+        let elapsed = self.antenna_elapsed_s.max(1e-4);
+        let total_delta = prev_anchor - anchor_world;
+        let target_delta_60hz = total_delta * (FIXED_ANTENNA_DT / elapsed);
+        self.antenna_prev_anchor_world = Some(anchor_world);
+        self.antenna_elapsed_s = 0.0;
+
+        let total_accel = target_delta_60hz - self.antenna_prev_delta;
+        if !total_delta.is_finite()
+            || !total_accel.is_finite()
+            || total_delta.length() >= 5.0
+            || total_accel.length() >= 5.0
+        {
+            for a in &mut self.antennas {
+                a.reset();
             }
+            self.antenna_prev_delta = Vec3::ZERO;
+            return;
+        }
+        let per_step_accel = total_accel / steps as f32;
+        let inv_car = car_world.inverse();
+        for _ in 0..steps {
+            self.antenna_prev_delta += per_step_accel;
             // Exact `HedgeHog3D!0x10015404` teleport guard (`>= 1.0f`).
-            if mag < 1.0 {
-                let accel_local = inv_car.transform_vector3(accel_world);
-                for a in &mut self.antennas {
-                    a.step_local_accel(accel_local);
+            if per_step_accel.length() < 1.0 {
+                let accel_local = inv_car.transform_vector3(per_step_accel);
+                if accel_local.is_finite() {
+                    for a in &mut self.antennas {
+                        a.step_local_accel(accel_local);
+                    }
                 }
             }
         }
@@ -684,6 +748,25 @@ impl EffectsRenderer {
     #[must_use]
     pub(crate) fn antenna_tip_positions(&self) -> Vec<Vec3> {
         self.antennas.iter().map(|a| a.pos[3]).collect()
+    }
+
+    /// Ensures space in `self.particles` for high-priority bursts (`g_pop`, `g_debris_*`) by
+    /// evicting the oldest low-priority wheel-dust/spray particle (`mode <= 6.5`) when full (`E3-L2`).
+    fn make_burst_room(&mut self) -> bool {
+        if self.particles.len() < MAX_PARTICLES {
+            return true;
+        }
+        if let Some((idx, _)) = self
+            .particles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.mode <= 6.5)
+            .max_by(|(_, a), (_, b)| a.age.total_cmp(&b.age))
+        {
+            self.particles.swap_remove(idx);
+            return true;
+        }
+        false
     }
 
     /// Emits retail exhaust vapor (`g_exhaust`/`g_exhaust_arctic`), damaged-cylinder dark soot
@@ -704,24 +787,63 @@ impl EffectsRenderer {
         is_arctic: bool,
         dt: f32,
     ) {
-        if tips_world.is_empty() || !dt.is_finite() || dt <= 0.0 {
+        if tips_world.is_empty()
+            || !dt.is_finite()
+            || dt <= 0.0
+            || !car_pos_r.is_finite()
+            || !car_vel_r.is_finite()
+            || !car_ang_vel_r.is_finite()
+        {
             return;
         }
         let dt_clamped = dt.clamp(0.0, 0.1);
-        let rate_raw = (0.18 + rpm_norm.clamp(0.0, 1.0) * 0.55 + throttle.clamp(0.0, 1.0) * 0.27)
-            .clamp(0.0, 1.0);
-        // `RBR!0x00518cf6`: smoothed exhaust flow `0.7 * cur + 0.3 * prev`.
-        self.exhaust_rate_smooth = 0.7 * rate_raw + 0.3 * self.exhaust_rate_smooth;
+        let safe_rpm = if rpm_norm.is_finite() {
+            rpm_norm.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let safe_thr = if throttle.is_finite() {
+            throttle.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let safe_cyl = if cyl_damage_sum.is_finite() {
+            cyl_damage_sum.max(0.0)
+        } else {
+            0.0
+        };
+        let safe_pop = if backfire_pop.is_finite() {
+            backfire_pop.max(0.0)
+        } else {
+            0.0
+        };
+        if !self.exhaust_rate_smooth.is_finite() {
+            self.exhaust_rate_smooth = 0.0;
+        }
+        if !self.exhaust_accum.is_finite() {
+            self.exhaust_accum = 0.0;
+        }
+        if !self.exhaust_broken_accum.is_finite() {
+            self.exhaust_broken_accum = 0.0;
+        }
+        let rate_raw = (0.18 + safe_rpm * 0.55 + safe_thr * 0.27).clamp(0.0, 1.0);
+        // Framerate-independent exponential smoothing matching `RBR!0x00518cf6` `0.7 * cur + 0.3 * prev` at 30 Hz.
+        let smooth_alpha = 1.0 - (-dt_clamped * 36.12).exp();
+        self.exhaust_rate_smooth += smooth_alpha * (rate_raw - self.exhaust_rate_smooth);
         self.exhaust_accum += self.exhaust_rate_smooth * 2.0 * (dt_clamped * 30.0);
-        let soot = (0.5 * cyl_damage_sum).clamp(0.0, 1.0);
+        let soot = (0.5 * safe_cyl).clamp(0.0, 1.0);
         self.exhaust_broken_accum += soot * (dt_clamped * 24.0);
 
-        let pop_count = if backfire_pop > 0.8 {
-            (((backfire_pop - 0.8) * 25.0).floor() as usize).clamp(1, 2)
+        let pop_count = if safe_pop > 0.8 {
+            (((safe_pop - 0.8) * 25.0).floor() as usize).clamp(1, 2)
         } else {
             0
         };
-        let back_dir = car_back_dir_r.normalize_or(Vec3::Z);
+        let back_dir = if car_back_dir_r.is_finite() {
+            car_back_dir_r.normalize_or(Vec3::Z)
+        } else {
+            Vec3::Z
+        };
 
         // 1. `g_pop_emitter` (`0x005deb73`, sprite `g_pop.dds`, life `0.13 s`, size `0.27..0.28`).
         if pop_count > 0 {
@@ -732,7 +854,7 @@ impl EffectsRenderer {
                 let r_world = tip - car_pos_r;
                 let base_vel = car_vel_r * 0.95 + car_ang_vel_r.cross(r_world);
                 for _ in 0..pop_count {
-                    if self.particles.len() >= MAX_PARTICLES {
+                    if !self.make_burst_room() {
                         break;
                     }
                     let seed = self.next_rand01();
@@ -764,8 +886,8 @@ impl EffectsRenderer {
         let mut spawned = 0usize;
         while self.exhaust_accum >= 1.0 && spawned < 4 {
             self.exhaust_accum -= 1.0;
-            spawned += 1;
             let tip = tips_world[spawned % tips_world.len()];
+            spawned += 1;
             if !tip.is_finite() || self.particles.len() >= MAX_PARTICLES {
                 continue;
             }
@@ -794,8 +916,8 @@ impl EffectsRenderer {
         let mut broken_spawned = 0usize;
         while self.exhaust_broken_accum >= 1.0 && broken_spawned < 4 {
             self.exhaust_broken_accum -= 1.0;
-            broken_spawned += 1;
             let tip = tips_world[broken_spawned % tips_world.len()];
+            broken_spawned += 1;
             if !tip.is_finite() || self.particles.len() >= MAX_PARTICLES {
                 continue;
             }
@@ -844,47 +966,91 @@ impl EffectsRenderer {
         engine_killed: bool,
         dt: f32,
     ) {
-        if !bonnet_center_r.is_finite() || !dt.is_finite() || dt <= 0.0 {
+        if !bonnet_center_r.is_finite()
+            || !car_right_r.is_finite()
+            || !car_fwd_r.is_finite()
+            || !car_up_r.is_finite()
+            || !car_vel_r.is_finite()
+            || !dt.is_finite()
+            || dt <= 0.0
+        {
             return;
         }
         let dt_clamped = dt.clamp(0.0, 0.1);
+        let safe_rad = if radiator_damage.is_finite() {
+            radiator_damage.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let safe_coolant = if coolant_temp_k.is_finite() {
+            coolant_temp_k
+        } else {
+            293.15
+        };
+        let safe_splash = if water_splash_boost.is_finite() && water_splash_boost > 0.0 {
+            water_splash_boost
+        } else {
+            0.0
+        };
+        if !self.engine_steam_level.is_finite() {
+            self.engine_steam_level = 0.0;
+        }
+        if !self.engine_steam_accum.is_finite() {
+            self.engine_steam_accum = 0.0;
+        }
         let sample_bonnet = |this: &mut Self| -> Vec3 {
             let u = (this.next_rand01() - 0.5) * 0.75;
             let v = (this.next_rand01() - 0.5) * 0.85;
             bonnet_center_r + car_right_r * u + car_fwd_r * v + car_up_r * 0.12
         };
 
-        // 1. Radiator steam (`0x00518610` -> `0x005dd400` -> `0x005e2eef`):
-        if radiator_damage > 0.05 && coolant_temp_k > 373.15 {
-            let boil = ((coolant_temp_k - 373.15) / 25.0).clamp(0.25, 2.0);
-            self.engine_steam_level = (self.engine_steam_level
-                + radiator_damage.clamp(0.0, 1.0) * boil * 14.0 * dt_clamped)
-                .min(10.0);
+        // 1. Radiator steam (`0x00518610` -> `0x005dd400` -> `0x005e2eef`): framerate-independent
+        //    `dt` accumulator (~12..30/s across 30..240 FPS) and `dt`-scaled water splash boost.
+        if safe_rad > 0.05 && safe_coolant > 373.15 {
+            let boil = ((safe_coolant - 373.15) / 25.0).clamp(0.25, 2.0);
+            self.engine_steam_level =
+                (self.engine_steam_level + safe_rad * boil * 14.0 * dt_clamped).min(10.0);
         }
-        if water_splash_boost > 0.0 {
-            self.engine_steam_level = (self.engine_steam_level + water_splash_boost * 0.1).min(10.0);
+        if safe_splash > 0.0 {
+            self.engine_steam_level =
+                (self.engine_steam_level + safe_splash * 6.0 * dt_clamped).min(10.0);
         }
         if self.engine_steam_level > 0.0 {
-            if self.engine_steam_level >= 2.5 && self.particles.len() < MAX_PARTICLES {
-                let pos = sample_bonnet(self);
-                let seed = self.next_rand01();
-                self.particles.push(Particle {
-                    pos,
-                    vel: car_vel_r * 0.5 + car_up_r * (1.2 + seed * 0.6),
-                    age: 0.0,
-                    lifetime: 1.0,
-                    size_start: 0.75,
-                    size_end: 1.50,
-                    color: [0.96, 0.97, 1.0],
-                    base_alpha: 0.68,
-                    gravity: 0.45,
-                    drag: 1.8,
-                    mode: 9.0,
-                    seed,
-                    stop_y: None,
-                });
+            if self.engine_steam_level >= 2.5 {
+                let rate_hz = (self.engine_steam_level * 3.2).clamp(8.0, 28.0);
+                self.engine_steam_accum += rate_hz * dt_clamped;
+                let mut steam_spawned = 0usize;
+                while self.engine_steam_accum >= 1.0
+                    && steam_spawned < 4
+                    && self.particles.len() < MAX_PARTICLES
+                {
+                    self.engine_steam_accum -= 1.0;
+                    steam_spawned += 1;
+                    let pos = sample_bonnet(self);
+                    let seed = self.next_rand01();
+                    self.particles.push(Particle {
+                        pos,
+                        vel: car_vel_r * 0.5 + car_up_r * (1.2 + seed * 0.6),
+                        age: 0.0,
+                        lifetime: 1.0,
+                        size_start: 0.75,
+                        size_end: 1.50,
+                        color: [0.96, 0.97, 1.0],
+                        base_alpha: 0.68,
+                        gravity: 0.45,
+                        drag: 1.8,
+                        mode: 9.0,
+                        seed,
+                        stop_y: None,
+                    });
+                }
+                self.engine_steam_accum = self.engine_steam_accum.min(4.0);
+            } else {
+                self.engine_steam_accum = 0.0;
             }
             self.engine_steam_level = (self.engine_steam_level - dt_clamped * 2.5).max(0.0);
+        } else {
+            self.engine_steam_accum = 0.0;
         }
 
         // 2. Engine fire (`0x004ef680`: 5% roll on catastrophic engine kill -> `g_fire` 20/s + `g_firesmoke`).
@@ -957,7 +1123,11 @@ impl EffectsRenderer {
         car_up_r: Vec3,
         damage_impulse_ns: f32,
     ) {
-        if !impact_pos_r.is_finite() || !damage_impulse_ns.is_finite() || damage_impulse_ns <= 1_000.0
+        if !impact_pos_r.is_finite()
+            || !car_vel_r.is_finite()
+            || !car_up_r.is_finite()
+            || !damage_impulse_ns.is_finite()
+            || damage_impulse_ns <= 1_000.0
         {
             return;
         }
@@ -1001,7 +1171,7 @@ impl EffectsRenderer {
         };
         for (cnt, size, mode) in counts {
             for _ in 0..cnt {
-                if self.particles.len() >= MAX_PARTICLES {
+                if !self.make_burst_room() {
                     break;
                 }
                 let ang = self.next_rand01() * std::f32::consts::TAU;
@@ -1028,7 +1198,7 @@ impl EffectsRenderer {
         }
         let smoke_cnt = eval_lut(&LUT_SMOKE).min(24);
         for _ in 0..smoke_cnt {
-            if self.particles.len() >= MAX_PARTICLES {
+            if !self.make_burst_room() {
                 break;
             }
             let ang = self.next_rand01() * std::f32::consts::TAU;
@@ -1547,7 +1717,7 @@ impl EffectsRenderer {
                 (self.skid_ring.as_slice(), &[][..])
             };
             let total_skids = tail.len() + head.len();
-            let fade_tail = total_skids >= 64;
+            let fade_tail = total_skids >= MAX_SKID_SEGMENTS - 32;
             for (idx, q) in tail.iter().chain(head.iter()).enumerate() {
                 if fade_tail && idx < 32 {
                     let fade = (idx + 1) as f32 * 0.03125;
@@ -1569,6 +1739,49 @@ impl EffectsRenderer {
 
         self.particle_verts_scratch.clear();
         self.active_particle_indices = 0;
+        self.active_additive_particle_start = 0;
+        self.active_additive_particle_count = 0;
+        let push_particle_quad = |verts: &mut Vec<EffectVertex>, p: Particle, cam_right: Vec3, cam_up: Vec3| {
+            let t = (p.age / p.lifetime).clamp(0.0, 1.0);
+            let size = p.size_start + (p.size_end - p.size_start) * t.sqrt();
+            let half = size * 0.5;
+            // Smooth fade-in over first 12%, gentle fade-out toward end of life.
+            let fade_in = (t / 0.12).clamp(0.0, 1.0);
+            let fade_out = (1.0 - t) * (1.0 - t * 0.35);
+            let alpha = (p.base_alpha * fade_in * fade_out).clamp(0.0, 0.92);
+            if alpha < 0.01 {
+                return;
+            }
+            let r = cam_right * half;
+            let u = cam_up * half;
+            let col = [p.color[0], p.color[1], p.color[2], alpha];
+            let params = [p.mode, p.seed];
+            verts.push(EffectVertex {
+                position: (p.pos - r + u).to_array(),
+                uv: [0.0, 0.0],
+                color: col,
+                params,
+            });
+            verts.push(EffectVertex {
+                position: (p.pos + r + u).to_array(),
+                uv: [1.0, 0.0],
+                color: col,
+                params,
+            });
+            verts.push(EffectVertex {
+                position: (p.pos + r - u).to_array(),
+                uv: [1.0, 1.0],
+                color: col,
+                params,
+            });
+            verts.push(EffectVertex {
+                position: (p.pos - r - u).to_array(),
+                uv: [0.0, 1.0],
+                color: col,
+                params,
+            });
+        };
+        let is_additive_flame = |mode: f32| (9.5..11.5).contains(&mode);
         if !self.particles.is_empty() {
             let cam_right = camera.right();
             let cam_up = camera.up_vector();
@@ -1582,52 +1795,18 @@ impl EffectsRenderer {
             self.particle_order_scratch
                 .sort_by(|a, b| b.1.total_cmp(&a.1));
 
+            // 1. Alpha-blended particles (dust, smoke, steam, debris).
             for i in 0..self.particle_order_scratch.len() {
                 let idx = self.particle_order_scratch[i].0;
                 let p = self.particles[idx];
-                let t = (p.age / p.lifetime).clamp(0.0, 1.0);
-                let size = p.size_start + (p.size_end - p.size_start) * t.sqrt();
-                let half = size * 0.5;
-                // Smooth fade-in over first 12%, gentle fade-out toward end of life.
-                let fade_in = (t / 0.12).clamp(0.0, 1.0);
-                let fade_out = (1.0 - t) * (1.0 - t * 0.35);
-                let alpha = (p.base_alpha * fade_in * fade_out).clamp(0.0, 0.92);
-                if alpha < 0.01 {
-                    continue;
+                if !is_additive_flame(p.mode) {
+                    push_particle_quad(&mut self.particle_verts_scratch, p, cam_right, cam_up);
                 }
-                let r = cam_right * half;
-                let u = cam_up * half;
-                let col = [p.color[0], p.color[1], p.color[2], alpha];
-                let params = [p.mode, p.seed];
-                self.particle_verts_scratch.push(EffectVertex {
-                    position: (p.pos - r + u).to_array(),
-                    uv: [0.0, 0.0],
-                    color: col,
-                    params,
-                });
-                self.particle_verts_scratch.push(EffectVertex {
-                    position: (p.pos + r + u).to_array(),
-                    uv: [1.0, 0.0],
-                    color: col,
-                    params,
-                });
-                self.particle_verts_scratch.push(EffectVertex {
-                    position: (p.pos + r - u).to_array(),
-                    uv: [1.0, 1.0],
-                    color: col,
-                    params,
-                });
-                self.particle_verts_scratch.push(EffectVertex {
-                    position: (p.pos - r - u).to_array(),
-                    uv: [0.0, 1.0],
-                    color: col,
-                    params,
-                });
             }
         }
 
         // Dynamic roof whip antennas (`HedgeHog3D.dll!0x10019000`): rendered as tapered `#323232`
-        // camera-facing quads in the existing particle buffer (`mode = 15.0`, 0 new GPU pipelines),
+        // camera-facing quads in the alpha-blended range of the particle buffer (`mode = 15.0`),
         // with retail distance fade `clamp(1.0 - (d - 1.5) / 30.0, 0.0, 1.0)`.
         if self.antenna_visible && !self.antennas.is_empty() {
             let car_pos = self.antenna_car_world.w_axis.truncate();
@@ -1680,6 +1859,26 @@ impl EffectsRenderer {
         }
 
         self.active_particle_indices = ((self.particle_verts_scratch.len() / 4) * 6) as u32;
+        self.active_additive_particle_start = self.active_particle_indices;
+
+        // 2. Additive-blended flame particles (`g_pop.dds`, `g_fire_64.dds`; `PS_British.ini` `BLEND_ADD`).
+        if !self.particles.is_empty() {
+            let cam_right = camera.right();
+            let cam_up = camera.up_vector();
+            for i in 0..self.particle_order_scratch.len() {
+                if self.particle_verts_scratch.len() + 4 > MAX_PARTICLE_QUADS * 4 {
+                    break;
+                }
+                let idx = self.particle_order_scratch[i].0;
+                let p = self.particles[idx];
+                if is_additive_flame(p.mode) {
+                    push_particle_quad(&mut self.particle_verts_scratch, p, cam_right, cam_up);
+                }
+            }
+        }
+        let total_particle_indices = ((self.particle_verts_scratch.len() / 4) * 6) as u32;
+        self.active_additive_particle_count =
+            total_particle_indices.saturating_sub(self.active_additive_particle_start);
         if !self.particle_verts_scratch.is_empty() {
             queue.write_buffer(
                 &self.particle_vb,
@@ -1913,6 +2112,7 @@ impl EffectsRenderer {
         frame_bg: &'a wgpu::BindGroup,
     ) -> bool {
         if self.active_particle_indices == 0
+            && self.active_additive_particle_count == 0
             && self.active_precip_indices == 0
             && self.active_splash_indices == 0
         {
@@ -1926,7 +2126,10 @@ impl EffectsRenderer {
             pass.set_index_buffer(self.splash_ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.active_splash_indices, 0, 0..1);
         }
-        if self.active_particle_indices > 0 || self.active_precip_indices > 0 {
+        if self.active_particle_indices > 0
+            || self.active_additive_particle_count > 0
+            || self.active_precip_indices > 0
+        {
             pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint32);
             if self.active_particle_indices > 0 {
                 pass.set_vertex_buffer(0, self.particle_vb.slice(..));
@@ -1935,6 +2138,12 @@ impl EffectsRenderer {
             if self.active_precip_indices > 0 {
                 pass.set_vertex_buffer(0, self.precip_vb.slice(..));
                 pass.draw_indexed(0..self.active_precip_indices, 0, 0..1);
+            }
+            if self.active_additive_particle_count > 0 {
+                pass.set_pipeline(&self.particle_additive_pipeline);
+                pass.set_vertex_buffer(0, self.particle_vb.slice(..));
+                let start = self.active_additive_particle_start;
+                pass.draw_indexed(start..start + self.active_additive_particle_count, 0, 0..1);
             }
         }
         true

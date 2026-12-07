@@ -4111,20 +4111,56 @@ fn retail_garage_ngp_features_als_prog_bumpstop_steering_lock_geometry_and_gears
     assert_eq!(dampers_enh, 48, "expected 48/330 DampersEnhanced (16 cars × 3 surfaces)");
     assert_eq!(prog_bs, 30, "expected 30/330 ProgressiveBumpStops (10 cars × 3 surfaces)");
 
-    // 5. `resolve_physics_for_car` expands `wrc<YY>` and two-digit years consistently with
-    // `catalog.rs` so `Citroen_C3_WRC17` resolves to `Citroen C3 WRC 2017` (not `Citroen C3 R5`)
-    // and `YARIS_WRC18` resolves to `Toyota Yaris WRC 2018` (not `Toyota GR Yaris Rally2`).
+    // 5. `resolve_physics_for_car` expands `wrc<YY>` / two-digit years / RSF folder aliases
+    // consistently with `catalog.rs` across all previously misrouted shipped cars (`E1-H1`).
     for (sgc, expected_pack) in [
         ("Cars/Citroen_C3_WRC17/Citroen_C3_WRC17.sgc", "Citroen C3 WRC 2017"),
         ("Cars/YARIS_WRC18/YARIS_WRC18.sgc", "Toyota Yaris WRC 2018"),
         ("Cars/i20_WRC_17/i20_WRC_17.sgc", "Hyundai i20 Coupe WRC 2017"),
         ("Cars/i20_WRC_20/i20_WRC_20.sgc", "Hyundai i20 Coupe WRC 2020"),
         ("Cars/fiesta_wrc_19/fiesta_wrc_19.sgc", "Ford Fiesta WRC 2019"),
+        ("Cars/126P/126p.sgc", "Fiat 126 Grp2"),
+        ("Cars/Volvo242LE/Volvo242LE.sgc", "Volvo 240 Turbo GrpA"),
+        ("Cars/p306maxi/p306maxi.sgc", "Peugeot 306 Maxi Kit Car"),
+        ("Cars/FABIA06/fabia06.sgc", "Skoda Fabia WRC 2006"),
+        ("Cars/impreza95/impreza95.sgc", "Subaru Impreza GC8 555 GrpA"),
+        ("Cars/fiesta_wrc_14/fiesta_wrc_14.sgc", "Ford Fiesta RS WRC 2014"),
+        ("Cars/131_Abarth_Gr4/131_Abarth_Gr4.sgc", "Fiat 131 Abarth Grp4"),
+        ("Cars/Clio4_R3T/Clio4_R3T.sgc", "Renault Clio IV R3T"),
+        ("Cars/F_Fiesta_R5/F_Fiesta_R5.sgc", "Ford Fiesta R5"),
+        ("Cars/fiesta_r2/fiesta_r2.sgc", "Ford Fiesta R2"),
+        ("Cars/LANCER_EVO_X/lancer_evo_X.sgc", "Mitsubishi Lancer Evo X R4 (V1.2)"),
+        ("Cars/LANCER_EVO_X_v1_21/lancer_evo_X.sgc", "Mitsubishi Lancer Evo X R4 (V1.2)"),
+        ("Cars/Porsche_911SC/Porsche_911SC.sgc", "Porsche 911 SC 3.0 Grp4"),
+        ("Cars/RENAULT_CLIO/Renault_Clio.sgc", "Renault Clio 16S Williams GrpA"),
+        ("Cars/PORSCHE_GT3_RGT/PORSCHE_GT3_RGT.sgc", "Porsche 911 GT3 RS (2010) RGT"),
     ] {
         let (resolved, _) = resolve_physics_for_car(&root, Some(sgc), None).unwrap();
         assert_eq!(
             resolved, expected_pack,
             "resolve_physics_for_car({sgc}) must resolve to {expected_pack}, got {resolved}"
+        );
+    }
+    let (evo9_resolved, _) =
+        resolve_physics_for_car(&root, Some("Cars/evo_IX/evo_IX.sgc"), None).unwrap();
+    assert!(
+        evo9_resolved.contains("Evo IX"),
+        "Cars/evo_IX must resolve to Mitsubishi Lancer Evo IX, got {evo9_resolved}"
+    );
+
+    // 6. Audit E (`E1-M1`): `solve_static_geometry` includes `vecJointMount_VF.z` (`RBR!0x004906f9`),
+    // matching retail tarmac ride heights (`~215..265 mm`) on R5/WRC cars instead of clipping to `~20 mm`.
+    if let Some(polo) = load_pack("VW Polo GTI R5", StageSurface::Tarmac) {
+        let g = polo.solve_static_geometry();
+        assert!(
+            g.front_ride_height_mm > 190.0 && g.front_ride_height_mm < 260.0,
+            "VW Polo GTI R5 tarmac front ride height should match retail ~224 mm, got {:.1}",
+            g.front_ride_height_mm
+        );
+        assert!(
+            g.rear_ride_height_mm > 200.0 && g.rear_ride_height_mm < 275.0,
+            "VW Polo GTI R5 tarmac rear ride height should match retail ~245 mm, got {:.1}",
+            g.rear_ride_height_mm
         );
     }
 }

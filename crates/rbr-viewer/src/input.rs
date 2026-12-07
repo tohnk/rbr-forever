@@ -1133,12 +1133,22 @@ impl InputManager {
         Self::new_with_game_root(enable_gamepad, None)
     }
 
-    /// Reloads `PC_InputFilter.ini` and `input.ini` from `game_root` after a live game-folder
-    /// switch without resetting the active `gilrs` HID connection.
+    /// Reloads `PC_InputFilter.ini`, `input.ini`, and `[NGP] ffbRate` from `game_root` after a
+    /// live game-folder switch without resetting the active `gilrs` HID connection.
     pub fn reload_game_root_configs(&mut self, game_root: Option<&Path>) {
         let (filter, settings) = load_rbr_input_configs(game_root);
         self.filter = filter;
         self.settings = settings;
+        let ffb_rate_hz = game_root
+            .map(load_ngp_ini_settings)
+            .map_or(DEFAULT_FFB_RATE_HZ, |ngp| {
+                if ngp.ffb_rate_hz == 0 {
+                    DEFAULT_FFB_RATE_HZ
+                } else {
+                    ngp.ffb_rate_hz.clamp(60, 1000)
+                }
+            });
+        self.constant_force.set_rate_hz(ffb_rate_hz);
     }
 
     /// Initializes the input manager, loading `PC_InputFilter.ini` (fallback `PC_InputFilter.ini.bak`)

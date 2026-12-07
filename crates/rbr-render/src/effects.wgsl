@@ -277,7 +277,14 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
         vec3<f32>(0.008, 0.012, 0.022),
         smoothstep(0.15, 1.0, night),
     );
-    var out_rgb = clamp(mix(rgb, fog_lin, fog_factor), vec3<f32>(0.0), vec3<f32>(1.0));
+    var out_rgb: vec3<f32>;
+    if (mode >= 9.5 && mode < 11.5) {
+        // Additive flames (`BLEND_ADD` in `PS_British.ini` for `g_pop`/`g_fire_64`): attenuate
+        // brightness by distance fog instead of mixing toward daytime fog color.
+        out_rgb = clamp(rgb * (1.0 - fog_factor), vec3<f32>(0.0), vec3<f32>(1.0));
+    } else {
+        out_rgb = clamp(mix(rgb, fog_lin, fog_factor), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     if (frame.sun_dir.w > 0.5) {
         out_rgb = vec3<f32>(
             select(1.055 * pow(max(out_rgb.r, 1e-6), 1.0 / 2.4) - 0.055, 12.92 * out_rgb.r, out_rgb.r <= 0.0031308),

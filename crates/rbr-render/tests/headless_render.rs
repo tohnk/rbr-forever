@@ -5369,10 +5369,40 @@ fn car_fx_hot_brakediscs_particles_and_whip_antennas_headless_parity() {
                 .any(|d| matches!(d.lamp_role, Some(CarLampRole::BrakeDiscLit(_)))),
             "C3_r5 must load thermal BrakeDiscLit meshes when !as_ghost && !preview_only"
         );
+        // Audit E (`E3-M1`): BrakeDiscLit must receive emissive_boost == 2.25 (not shadowed by 1.65).
         assert!(
-            !scene.car_antenna_chains.is_empty(),
-            "C3_r5 must extract SGC Point_antenna_01..04 whip chains"
+            scene.draws.iter().any(|d| {
+                matches!(d.lamp_role, Some(CarLampRole::BrakeDiscLit(_)))
+                    && (d.emissive_boost - 2.25).abs() < 1e-4
+            }),
+            "BrakeDiscLit draws must use emissive_boost == 2.25"
         );
+        // Audit E (`E3-H3`): C3_r5 omits `[Point_antenna_*]` in C3_r5.ini — must NOT fabricate
+        // ghost whips from donor `.sgc` Aux(18,0) helpers (`HedgeHog3D!0x10018b00`).
+        assert!(
+            scene.car_antenna_chains.is_empty(),
+            "C3_r5 omits [Point_antenna_*] in C3_r5.ini and must not spawn donor .sgc whips"
+        );
+        // Load an INI-equipped car (`124_Abarth_RGT` or `XSARA`) to verify INI whip chains load cleanly!
+        let ini_antenna_car = "Cars/XSARA/XSARA.sgc";
+        if root.join(ini_antenna_car).is_file() {
+            let mut xs_scene = SceneData::new();
+            let mut xs_opts = CarLoadOptions::new(ini_antenna_car);
+            xs_opts.dynamic_car = true;
+            load_car_into_scene(&root, &xs_opts, &mut xs_scene).expect("load XSARA.sgc");
+            assert!(
+                !xs_scene.car_antenna_chains.is_empty(),
+                "XSARA.ini [Point_antenna_01..04] must populate dynamic whip antenna chains"
+            );
+            scene.car_antenna_chains = xs_scene.car_antenna_chains;
+        } else {
+            scene.car_antenna_chains.push([
+                Vec3::new(0.0, 1.40, -0.10),
+                Vec3::new(0.0, 1.60, -0.15),
+                Vec3::new(0.0, 1.80, -0.20),
+                Vec3::new(0.0, 2.00, -0.25),
+            ]);
+        }
     } else {
         scene.car_antenna_chains.push([
             Vec3::new(0.0, 1.40, -0.10),
@@ -5461,8 +5491,23 @@ fn car_fx_hot_brakediscs_particles_and_whip_antennas_headless_parity() {
         "rollover crash debris LUT must spawn debris shards + smoke (before={p_after_fire}, after={p_after_debris})"
     );
 
-    // 4. Dynamic roof whip antennas: lateral acceleration deflects tip; >= 1.0 teleport guard resists jump!
+    // 4. Dynamic roof whip antennas: lateral acceleration deflects tip; steady-state 144 Hz cruise
+    //    produces zero thrashing (`E3-H1`); >= 1.0 teleport guard resists jump!
     let tip0 = renderer.antenna_tip_positions()[0];
+    // Constant-velocity 35 m/s cruise at 144 Hz must produce zero steady-state tip thrashing!
+    renderer.clear_effects();
+    for step in 0..48 {
+        let z = -35.0 * (step as f32 / 144.0);
+        renderer.update_car_antennas(Mat4::from_translation(Vec3::new(0.0, 0.0, z)), true, 1.0 / 144.0);
+    }
+    let tip_cruise = renderer.antenna_tip_positions()[0];
+    assert!(
+        (tip_cruise - tip0).length() < 2e-3,
+        "steady 35 m/s cruise at 144 Hz must not thrash whip antenna tip (delta={})",
+        (tip_cruise - tip0).length()
+    );
+    // Lateral acceleration deflects tip cleanly.
+    renderer.clear_effects();
     renderer.update_car_antennas(Mat4::from_translation(Vec3::ZERO), true, 1.0 / 60.0);
     renderer.update_car_antennas(Mat4::from_translation(Vec3::new(0.08, 0.0, 0.0)), true, 1.0 / 60.0);
     renderer.update_car_antennas(Mat4::from_translation(Vec3::new(0.24, 0.0, 0.0)), true, 1.0 / 60.0);
@@ -5470,6 +5515,39 @@ fn car_fx_hot_brakediscs_particles_and_whip_antennas_headless_parity() {
     assert!(
         (tip_deflected.x - tip0.x).abs() > 1e-4,
         "lateral car acceleration must deflect whip antenna tip (tip0={tip0:?}, deflected={tip_deflected:?})"
+    );
+    // Audit E (`E3-M3`): NaN exhaust input must NOT poison accumulators; subsequent valid call emits!
+    renderer.emit_car_exhaust(
+        &[Vec3::new(0.4, 0.3, 0.75)],
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::Z,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        false,
+        0.05,
+    );
+    let (_, p_pre_rec) = renderer.effect_counts();
+    renderer.emit_car_exhaust(
+        &[Vec3::new(0.4, 0.3, 0.75)],
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::Z,
+        0.9,
+        0.9,
+        0.0,
+        0.95,
+        false,
+        0.05,
+    );
+    let (_, p_post_rec) = renderer.effect_counts();
+    assert!(
+        p_post_rec > p_pre_rec,
+        "exhaust emitter must recover cleanly after NaN inputs (pre={p_pre_rec}, post={p_post_rec})"
     );
     // Render full frame with hot rotors + exhaust/fire/debris + dynamic whip antennas.
     let fx_img = renderer

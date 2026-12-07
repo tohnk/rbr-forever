@@ -928,7 +928,7 @@ fn parse_car_point_section(doc: &IniDoc, section: &str) -> Option<CarPointDef> {
 pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
     let mut light_switches = BTreeMap::new();
     let mut light_points = BTreeMap::new();
-    let mut exhaust_points = Vec::new();
+    let mut exhaust_named: Vec<(String, CarPointDef)> = Vec::new();
 
     for sec in doc.sections() {
         let lower = sec.name.to_ascii_lowercase();
@@ -946,7 +946,7 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
         if lower.starts_with("point_exhaust") {
             if let Some(pos) = sec.get_vec3("Pos") {
                 let normal = sec.get_vec3("Normal").unwrap_or([0.0, 0.0, 1.0]);
-                exhaust_points.push(CarPointDef { pos, normal });
+                exhaust_named.push((lower, CarPointDef { pos, normal }));
             }
             continue;
         }
@@ -972,6 +972,19 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
             }
         }
     }
+
+    // Sort `[Point_exhaust*]` numerically by suffix so `[Point_exhaust1]` is always slot 0
+    // (`RBR!0x005dea10`), even when `[Point_exhaust2]` appears first (`208_T16_R5_evo`, `F_Fiesta_R5`,
+    // `PORSCHE911GT3RS`) or zero-padded `[Point_exhaust03]`/`04` exist (`MINI_WRC01B`, `E3-R2-L1`).
+    exhaust_named.sort_by(|(a, _), (b, _)| {
+        let num = |s: &str| {
+            s.strip_prefix("point_exhaust")
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(u32::MAX)
+        };
+        num(a).cmp(&num(b)).then_with(|| a.cmp(b))
+    });
+    let exhaust_points: Vec<CarPointDef> = exhaust_named.into_iter().map(|(_, p)| p).collect();
 
     let internal = parse_car_camera_section(doc, "Cam_internal");
     // Some RSF `NGPCarMenu`-edited cars overwrite `[Cam_bonnet]` `Pos`/`Target` with the driver's
@@ -2627,7 +2640,7 @@ pub struct NgpIniSettings {
     pub ffb_rate_hz: u32,
     /// `[NGP] inputRate` clamped to `[0, 1000]` Hz (default `1000`).
     pub input_rate_hz: u32,
-    /// `[Settings] ConstantForceMultiplier` negative sign (`< 0` -> inverted FFB; `None` if absent).
+    /// `[Settings] ConstantForceMultiplier` positive sign (`> 0` -> inverted FFB; shipped `-60` -> `Some(false)`; `None` if absent).
     pub constant_force_invert: Option<bool>,
     /// `[NGP] fixAspectRatio` (default `true`, gates `highQualityCubicEnvironmentMaps` in `0x100f1e90`).
     pub fix_aspect_ratio: bool,
@@ -2635,7 +2648,8 @@ pub struct NgpIniSettings {
     pub high_quality_cubic_env_maps: bool,
     /// `[NGP] fixVSync` (default `true`, `0x1010eac0`).
     pub fix_vsync: bool,
-    /// `[NGP] vSyncActive` (default `true`, `0x100824f0`, falls back to `[Settings] WaitRetrace`).
+    /// `[NGP] vSyncActive` (`NGP.dll!0x10082520`, default `true` when `fixVSync=1`;
+    /// falls back to vanilla `[Settings] WaitRetrace` default `false` ONLY when `fixVSync=0`).
     pub vsync_active: bool,
 }
 
@@ -2650,7 +2664,7 @@ impl Default for NgpIniSettings {
             ffb_sensitivity_snow_car: [0.0; 8],
             ffb_deadzone: 0.0,
             ffb_deadzone_threshold: 0.0,
-            ffb_rate_hz: 0,
+            ffb_rate_hz: 1000,
             input_rate_hz: 1000,
             constant_force_invert: None,
             fix_aspect_ratio: true,
@@ -2741,9 +2755,12 @@ pub fn parse_ngp_ini_settings(doc: &IniDoc) -> NgpIniSettings {
     s.fix_aspect_ratio = parse_bool_def("NGP", "fixAspectRatio", true);
     s.high_quality_cubic_env_maps = parse_bool_def("NGP", "highQualityCubicEnvironmentMaps", true);
     s.fix_vsync = parse_bool_def("NGP", "fixVSync", true);
-    let wait_retrace = parse_bool_def("Settings", "WaitRetrace", true);
+    // Vanilla `RBR!0x0044cccc` defaults `[Settings] WaitRetrace` to `0` (`false`);
+    // `NGP.dll!0x10082520..0x100825be` reads `[NGP] vSyncActive` with hardcoded default `1` (`true`)
+    // and never falls back to `[Settings] WaitRetrace` when `fixVSync = 1`.
+    let wait_retrace = parse_bool_def("Settings", "WaitRetrace", false);
     s.vsync_active = if s.fix_vsync {
-        parse_bool_def("NGP", "vSyncActive", wait_retrace)
+        parse_bool_def("NGP", "vSyncActive", true)
     } else {
         wait_retrace
     };
@@ -4472,7 +4489,22 @@ EnableEQOnCars=true
         let def = NgpIniSettings::default();
         assert!(def.effective_high_quality_env_cubemap());
         assert!(def.effective_vsync());
-        assert_eq!(def.ffb_rate_hz, 0);
+        assert_eq!(def.ffb_rate_hz, 1000);
+
+        // Audit E (`E4-H1`): With default `fixVSync=1`, omitted `vSyncActive` defaults to `true`
+        // even when `[Settings] WaitRetrace=false`; with `fixVSync=0`, omitted `WaitRetrace`
+        // defaults to vanilla RBR's `false` (`RBR!0x0044cccc`).
+        let ngp_vsync_default = parse_ngp_ini_settings(&IniDoc::parse_str(
+            "[Settings]\nWaitRetrace = false\n[NGP]\nfixVSync = 1\n",
+        ));
+        assert!(ngp_vsync_default.effective_vsync());
+        let vanilla_vsync_default =
+            parse_ngp_ini_settings(&IniDoc::parse_str("[NGP]\nfixVSync = 0\n"));
+        assert!(!vanilla_vsync_default.effective_vsync());
+        let vanilla_vsync_on = parse_ngp_ini_settings(&IniDoc::parse_str(
+            "[Settings]\nWaitRetrace = true\n[NGP]\nfixVSync = 0\n",
+        ));
+        assert!(vanilla_vsync_on.effective_vsync());
 
         let doc = IniDoc::parse_str(
             r#"

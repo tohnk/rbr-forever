@@ -1854,7 +1854,7 @@ impl MixerState {
             (1.0 / dist_m).clamp(0.0, 1.0) * (1.0 - (dist_m - 1.0) / 9.0).max(0.0)
         };
         let target_ignition_gain = if legacy_ignition_on {
-            0.55 * amp.engine * ignition_atten
+            0.55 * amp.ignition * ignition_atten
         } else {
             0.0
         };
@@ -2264,7 +2264,7 @@ impl MixerState {
                 if self.offroad_brush_countdown <= 0 {
                     let gap = ((10.0 / offroad_speed_kmh) * sr).clamp(sr * 0.05, sr * 2.5);
                     self.offroad_brush_countdown = gap as i32;
-                    if brush_atten > 1e-4 {
+                    if brush_atten > 1e-4 && amp.offtrack > 1e-4 {
                         let mut x = self.offroad_brush_rng;
                         x ^= x << 13;
                         x ^= x >> 17;
@@ -2277,6 +2277,7 @@ impl MixerState {
                         let pitch = 0.92 + u1 * 0.18;
                         let gain = (0.28 + 0.20 * ((offroad_speed_kmh - 5.0) / 60.0).clamp(0.0, 1.0))
                             * if p.interior_view { 0.80 } else { 0.95 }
+                            * amp.offtrack
                             * brush_atten;
                         let slot = self
                             .offroad_brush_voices

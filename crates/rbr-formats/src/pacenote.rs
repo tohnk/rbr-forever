@@ -268,11 +268,39 @@ pub struct PaceNoteCatalog {
     defs: HashMap<u32, PaceNoteDef>,
 }
 
+fn resolve_child_case_insensitive(parent: &Path, name: &str) -> PathBuf {
+    let exact = parent.join(name);
+    if exact.exists() {
+        return exact;
+    }
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            {
+                return entry.path();
+            }
+        }
+    }
+    exact
+}
+
+fn resolve_pacenote_root(game_root: &Path) -> PathBuf {
+    let plugins = resolve_child_case_insensitive(game_root, "Plugins");
+    let canonical = plugins.join("Pacenote");
+    if canonical.is_dir() {
+        return canonical;
+    }
+    resolve_child_case_insensitive(&plugins, "PaceNote")
+}
+
 impl PaceNoteCatalog {
-    /// Discovers all installed `.ogg` co-driver voice packs under `Plugins/PaceNote/sounds/`.
+    /// Discovers all installed `.ogg` co-driver voice packs under `Plugins/Pacenote/sounds/`.
     #[must_use]
     pub fn discover_voice_packs(game_root: &Path) -> Vec<VoicePackInfo> {
-        let sounds_root = game_root.join("Plugins/PaceNote/sounds");
+        let sounds_root = resolve_pacenote_root(game_root).join("sounds");
         let mut packs = Vec::new();
         if !sounds_root.is_dir() {
             return packs;
@@ -329,7 +357,7 @@ impl PaceNoteCatalog {
     /// under `Plugins/PaceNote/config/pacenotes/`.
     #[must_use]
     pub fn discover_styles(game_root: &Path) -> Vec<String> {
-        let dir = game_root.join("Plugins/PaceNote/config/pacenotes");
+        let dir = resolve_pacenote_root(game_root).join("config/pacenotes");
         let mut styles = Vec::new();
         if let Ok(entries) = fs::read_dir(&dir) {
             for e in entries.flatten() {
@@ -366,11 +394,11 @@ impl PaceNoteCatalog {
         style_override: Option<&str>,
     ) -> Self {
         let mut defs = default_rbr_note_defs();
-        let pn_root = game_root.join("Plugins").join("PaceNote");
+        let pn_root = resolve_pacenote_root(game_root);
 
         // Resolve PaceNote.ini `[SETTINGS]` (`language`, `sounds`, replay/wrong-way flags).
         let mut ini_settings = PaceNoteIniSettings::default();
-        if let Ok(bytes) = fs::read(pn_root.join("PaceNote.ini")) {
+        if let Ok(bytes) = fs::read(resolve_child_case_insensitive(&pn_root, "PaceNote.ini")) {
             let ini = IniDoc::parse_bytes(&bytes);
             if let Some(sec) = ini.section("SETTINGS") {
                 if let Some(snd) = sec.get_unquoted("sounds") {

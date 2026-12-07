@@ -7215,14 +7215,19 @@ fn format_compact_speed(speed: f32) -> String {
     } else {
         1.0
     };
-    if (clean - clean.round()).abs() < 1e-3 {
+    if clean >= 0.001 && (clean - clean.round()).abs() < 1e-3 {
         format!("{}x", clean.round() as i32)
-    } else if ((clean * 10.0) - (clean * 10.0).round()).abs() < 1e-3 {
+    } else if clean >= 0.001 && ((clean * 10.0) - (clean * 10.0).round()).abs() < 1e-3 {
         format!("{clean:.1}x")
-    } else if ((clean * 100.0) - (clean * 100.0).round()).abs() < 1e-3 {
+    } else if clean >= 0.001 && ((clean * 100.0) - (clean * 100.0).round()).abs() < 1e-3 {
         format!("{clean:.2}x")
-    } else {
+    } else if clean >= 0.001 {
         format!("{clean:.3}x")
+    } else if clean >= 1e-4 {
+        let s = format!("{clean:.4}");
+        format!("{}x", s.trim_end_matches('0').trim_end_matches('.'))
+    } else {
+        format!("{clean:.1e}x")
     }
 }
 
@@ -7233,6 +7238,19 @@ fn active_replay_speed_index(speed: f32) -> usize {
         .enumerate()
         .min_by(|(_, a), (_, b)| (**a - clean).abs().total_cmp(&(**b - clean).abs()))
         .map_or(2, |(i, _)| i)
+}
+
+fn replay_speed_pill_labels(speed_scale: f32) -> (usize, [std::borrow::Cow<'static, str>; 5]) {
+    let active_speed = active_replay_speed_index(speed_scale);
+    let exact_preset = (REPLAY_SPEED_STEPS[active_speed] - speed_scale).abs() < 1e-3;
+    let labels = std::array::from_fn(|idx| {
+        if idx == active_speed && !exact_preset {
+            std::borrow::Cow::Owned(format_compact_speed(speed_scale))
+        } else {
+            std::borrow::Cow::Borrowed(REPLAY_SPEED_LABELS[idx])
+        }
+    });
+    (active_speed, labels)
 }
 
 impl ReplayTheaterLayout {
@@ -7324,7 +7342,9 @@ impl ReplayTheaterLayout {
         let speed_gap = 3.0 * s;
         let speed_pill_h = 24.0 * s;
         let speed_pill_y = row1_y + (row1_h - speed_pill_h) * 0.5;
-        let speed_nat_widths: [f32; 5] = REPLAY_SPEED_LABELS
+        let (_, speed_labels) = replay_speed_pill_labels(overlay.speed_scale);
+        let speed_nat_widths: [f32; 5] = speed_labels
+            .each_ref()
             .map(|lbl| (measure_hud_text_width(lbl, speed_scale_px) + 10.0 * s).max(24.0 * s));
         let total_speed_w: f32 =
             speed_nat_widths.iter().sum::<f32>() + speed_gap * (REPLAY_SPEED_LABELS.len() - 1) as f32;
@@ -7884,13 +7904,16 @@ fn draw_replay_theater_bar(
     }
 
     // Speed pills (`0.25x..4x`) or ultra-narrow CycleSpeed pill.
-    let active_speed = active_replay_speed_index(overlay.speed_scale);
+    // When `PaceNote.ini` `replaySpeeds` puts `speed_scale` on a non-preset value (e.g. `1.25x`,
+    // `0.005x`, `10x`), display the exact formatted speed on the active pill instead of showing
+    // a stale quick-preset label (`E4-M6`).
+    let (active_speed, speed_labels) = replay_speed_pill_labels(overlay.speed_scale);
     if !lay.speed_rects.is_empty() {
         let px_scale = 1.08 * s;
         for (idx, &r) in lay.speed_rects.iter().enumerate() {
             let active = idx == active_speed;
             let hov = matches!(overlay.hovered, Some(ReplayTheaterHit::Speed(h)) if h == idx);
-            draw_replay_pill(b, r, REPLAY_SPEED_LABELS[idx], px_scale, s, active, hov);
+            draw_replay_pill(b, r, speed_labels[idx].as_ref(), px_scale, s, active, hov);
         }
     } else if let Some(r) = lay.speed_cycle_rect {
         let lbl = format_compact_speed(overlay.speed_scale);

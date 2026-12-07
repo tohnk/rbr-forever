@@ -2156,6 +2156,8 @@ impl LauncherMenu {
                 self.setup_identity = None;
                 self.setup_selection_context = None;
                 self.setup_bumpstop_supported = false;
+                self.setup_preview_cfg = None;
+                self.setup_stock_fwd_slot2 = false;
                 return false;
             }
         };
@@ -2426,7 +2428,11 @@ impl LauncherMenu {
 
     #[must_use]
     fn garage_row_count(&self) -> usize {
-        self.garage_sub_page.row_count()
+        if self.setup_identity.is_none() {
+            14
+        } else {
+            self.garage_sub_page.row_count()
+        }
     }
 
     #[must_use]
@@ -3844,9 +3850,21 @@ impl LauncherMenu {
         MenuCommand::None
     }
 
+    fn is_garage_ui_only_row(&self, row: usize) -> bool {
+        matches!(
+            (self.garage_sub_page, row),
+            (GarageSubPage::Springs, 11 | 12)
+                | (GarageSubPage::Dampers, 19 | 20)
+                | (GarageSubPage::Geometry, 7 | 8)
+                | (GarageSubPage::DiffMaps, 0 | 1)
+                | (GarageSubPage::BrakesTyresGears, 7)
+        )
+    }
+
     fn handle_garage_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
         let garage_rows = self.garage_row_count();
         self.selected_setup_row = self.selected_setup_row.min(garage_rows.saturating_sub(1));
+        let rally_school_locked = matches!(self.active_run_mode, ActiveRunMode::RallySchool { .. });
         match code {
             KeyCode::KeyQ => {
                 self.garage_sub_page = self.garage_sub_page.prev();
@@ -3866,6 +3884,11 @@ impl LauncherMenu {
                     (self.selected_setup_row + 1).min(garage_rows.saturating_sub(1));
             }
             KeyCode::ArrowLeft | KeyCode::KeyA => {
+                if rally_school_locked && !self.is_garage_ui_only_row(self.selected_setup_row) {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
                 if self.setup_identity.is_some()
                     && self.nudge_setup_row(self.selected_setup_row, -1)
                         == GarageNudgeOutcome::PhysicsChanged
@@ -3877,6 +3900,11 @@ impl LauncherMenu {
                 }
             }
             KeyCode::ArrowRight | KeyCode::KeyD => {
+                if rally_school_locked && !self.is_garage_ui_only_row(self.selected_setup_row) {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
                 if self.setup_identity.is_some()
                     && self.nudge_setup_row(self.selected_setup_row, 1)
                         == GarageNudgeOutcome::PhysicsChanged
@@ -3888,6 +3916,11 @@ impl LauncherMenu {
                 }
             }
             KeyCode::PageUp => {
+                if rally_school_locked && !self.is_garage_ui_only_row(self.selected_setup_row) {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
                 if self.setup_identity.is_some()
                     && self.nudge_setup_row(self.selected_setup_row, -5)
                         == GarageNudgeOutcome::PhysicsChanged
@@ -3899,6 +3932,11 @@ impl LauncherMenu {
                 }
             }
             KeyCode::PageDown => {
+                if rally_school_locked && !self.is_garage_ui_only_row(self.selected_setup_row) {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
                 if self.setup_identity.is_some()
                     && self.nudge_setup_row(self.selected_setup_row, 5)
                         == GarageNudgeOutcome::PhysicsChanged
@@ -3955,6 +3993,11 @@ impl LauncherMenu {
                 }
             }
             KeyCode::KeyL => {
+                if rally_school_locked {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
                 let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
                 let stage_spec = self.current_stage().map(|s| s.spec.clone());
                 let (key, surf) = match self.current_selection_setup_key_strict(vfs_opt.as_ref()) {
@@ -4054,6 +4097,11 @@ impl LauncherMenu {
                 }
             }
             KeyCode::KeyR => {
+                if rally_school_locked {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
                 self.setup_car_key.clear();
                 self.setup_selection_context = None;
                 self.selected_stage_surface_cache = None;
@@ -4242,12 +4290,33 @@ impl LauncherMenu {
         if target_spec.is_locked() {
             return GarageNudgeOutcome::Unchanged;
         }
-        let fallback_damp = self.setup_doc.corners[corner_idx]
-            .damping_bump_high_speed
-            .clamp(spec_damp.min.max(spec_damp.step.max(1.0)), spec_damp.max.max(1.0));
-        let fallback_brk = self.setup_doc.corners[corner_idx]
-            .bump_high_speed_break
-            .clamp(spec_brk.min.max(spec_brk.step.max(0.01)), spec_brk.max.max(0.01));
+        let safe_clamp_pos = |val: f32, spec: RangeSpec, min_floor: f32| -> f32 {
+            let s_lo = spec.min.min(spec.max);
+            let s_hi = spec.min.max(spec.max);
+            let step_pos = if spec.step.is_finite() && spec.step > 0.0 {
+                spec.step
+            } else {
+                min_floor
+            };
+            let hi = if s_hi.is_finite() && s_hi > 0.0 {
+                s_hi
+            } else {
+                min_floor
+            };
+            let lo = s_lo.max(step_pos.min(hi)).min(hi);
+            let base = if val.is_finite() { val } else { lo };
+            base.clamp(lo, hi)
+        };
+        let fallback_damp = safe_clamp_pos(
+            self.setup_doc.corners[corner_idx].damping_bump_high_speed,
+            spec_damp,
+            1.0,
+        );
+        let fallback_brk = safe_clamp_pos(
+            self.setup_doc.corners[corner_idx].bump_high_speed_break,
+            spec_brk,
+            0.01,
+        );
         let (opt_damp, opt_brk) = if is_front {
             (
                 &mut self.setup_doc.high_speed_damping_rebound_front_ngp,
@@ -4259,24 +4328,26 @@ impl LauncherMenu {
                 &mut self.setup_doc.high_speed_break_rebound_rear_ngp,
             )
         };
-        let (cur_opt, fallback_v) = if is_break {
-            (*opt_brk, fallback_brk)
-        } else {
-            (*opt_damp, fallback_damp)
-        };
-        let cur = cur_opt.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(fallback_v);
+        let cur_opt = if is_break { *opt_brk } else { *opt_damp };
+        // When HS rebound is OFF (`None` or `<= 0.0`), step directly from `0.0` (so `+1` reaches
+        // `spec.step`, e.g. `0.01 m/s`, never jumping to Bump HS `0.31 m/s`), and do NOT wipe the
+        // paired damping value when stepping threshold down to `0.00 m/s` (`OFF`).
+        let cur = cur_opt.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        if cur <= 0.0 && delta < 0 {
+            return GarageNudgeOutcome::Unchanged;
+        }
         let next = target_spec.step_retail(cur, delta);
         if cur_opt.is_some() && (next - cur).abs() <= 1e-7 {
             return GarageNudgeOutcome::Unchanged;
         }
         if is_break {
             *opt_brk = Some(next);
-            if opt_damp.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+            if next > 0.0 && opt_damp.is_none_or(|v| !v.is_finite() || v <= 0.0) {
                 *opt_damp = Some(fallback_damp);
             }
         } else {
             *opt_damp = Some(next);
-            if opt_brk.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+            if next > 0.0 && opt_brk.is_none_or(|v| !v.is_finite() || v <= 0.0) {
                 *opt_brk = Some(fallback_brk);
             }
         }
@@ -4906,16 +4977,16 @@ impl LauncherMenu {
                     5 => {
                         self.ffb_settings.sensitivity_tarmac_pct =
                             (self.ffb_settings.sensitivity_tarmac_pct + dir * 5.0)
-                                .clamp(25.0, 250.0);
+                                .clamp(25.0, 1000.0);
                     }
                     6 => {
                         self.ffb_settings.sensitivity_gravel_pct =
                             (self.ffb_settings.sensitivity_gravel_pct + dir * 5.0)
-                                .clamp(25.0, 250.0);
+                                .clamp(25.0, 1000.0);
                     }
                     7 => {
                         self.ffb_settings.sensitivity_snow_pct =
-                            (self.ffb_settings.sensitivity_snow_pct + dir * 5.0).clamp(25.0, 250.0);
+                            (self.ffb_settings.sensitivity_snow_pct + dir * 5.0).clamp(25.0, 1000.0);
                     }
                     8 => {
                         self.ffb_settings.deadzone =
@@ -5097,7 +5168,7 @@ impl LauncherMenu {
             }
             KeyCode::KeyR => {
                 self.input_filter = load_rbr_input_filter_baseline(&self.game_root);
-                self.ffb_settings = FfbSettings::default();
+                self.ffb_settings = seed_ffb_from_ngp_ini(&self.game_root);
                 self.fidelity_mode = FidelityMode::AuthenticNgp75;
                 self.hud_config = HudCustomization::default();
                 self.bindings = ControlBindings::default();
@@ -7420,28 +7491,31 @@ impl LauncherMenu {
         &self,
         label: &str,
         opt: Option<f32>,
-        fallback: f32,
+        pair_opt: Option<f32>,
         spec: RangeSpec,
         unit_scale: f32,
         suffix: &str,
     ) -> MenuPanelRow {
         let enabled = self.setup_ranges.has_dampers_enhanced() && !spec.is_locked();
-        let val = opt.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(fallback);
+        let val_opt = opt.filter(|v| v.is_finite() && *v > 0.0);
+        let pair_active =
+            val_opt.is_some() && pair_opt.is_some_and(|v| v.is_finite() && v > 0.0);
+        let val = val_opt.unwrap_or(0.0);
         let value_text = if !enabled {
             "LOCKED (3-WAY)".to_string()
-        } else if opt.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+        } else if pair_active {
+            format_retail_setup_value(val, spec.step, unit_scale, suffix)
+        } else {
             format!(
-                "{} (DEF)",
+                "{} (OFF)",
                 format_retail_setup_value(val, spec.step, unit_scale, suffix)
             )
-        } else {
-            format_retail_setup_value(val, spec.step, unit_scale, suffix)
         };
         MenuPanelRow {
             label: label.to_string(),
             value_text,
             badge: (!enabled).then(|| "LOCKED".to_string()),
-            badge_tone: if enabled {
+            badge_tone: if enabled && pair_active {
                 MenuTone::Good
             } else {
                 MenuTone::Muted
@@ -7451,7 +7525,10 @@ impl LauncherMenu {
         }
     }
 
-    fn garage_drivetrain_label(ranges: &CarSetupRanges) -> &'static str {
+    fn garage_drivetrain_label(ranges: &CarSetupRanges, stock_fwd_slot2: bool) -> &'static str {
+        if stock_fwd_slot2 {
+            return "FWD (STOCK)";
+        }
         match ranges.drivetrain_type_ngp() {
             4 => "FWD (NGP)",
             5 => "RWD (NGP)",
@@ -7876,7 +7953,7 @@ impl LauncherMenu {
                     self.garage_hs_rebound_row(
                         "FRONT FAST REBOUND (NGP)",
                         s.high_speed_damping_rebound_front_ngp,
-                        s.corners[0].damping_bump_high_speed,
+                        s.high_speed_break_rebound_front_ngp,
                         r.corners[0].damping_bump_high_speed,
                         0.001,
                         " kN/m/s",
@@ -7884,7 +7961,7 @@ impl LauncherMenu {
                     self.garage_hs_rebound_row(
                         "FRONT F.REB THRESH (NGP)",
                         s.high_speed_break_rebound_front_ngp,
-                        s.corners[0].bump_high_speed_break,
+                        s.high_speed_damping_rebound_front_ngp,
                         r.corners[0].bump_high_speed_break,
                         1.0,
                         " m/s",
@@ -7892,7 +7969,7 @@ impl LauncherMenu {
                     self.garage_hs_rebound_row(
                         "REAR FAST REBOUND (NGP)",
                         s.high_speed_damping_rebound_rear_ngp,
-                        s.corners[2].damping_bump_high_speed,
+                        s.high_speed_break_rebound_rear_ngp,
                         r.corners[2].damping_bump_high_speed,
                         0.001,
                         " kN/m/s",
@@ -7900,7 +7977,7 @@ impl LauncherMenu {
                     self.garage_hs_rebound_row(
                         "REAR F.REB THRESH (NGP)",
                         s.high_speed_break_rebound_rear_ngp,
-                        s.corners[2].bump_high_speed_break,
+                        s.high_speed_damping_rebound_rear_ngp,
                         r.corners[2].bump_high_speed_break,
                         1.0,
                         " m/s",
@@ -8242,18 +8319,27 @@ impl LauncherMenu {
 
                 right_lines.push(MenuDetailLine {
                     left: "DRIVETRAIN".to_string(),
-                    right: Self::garage_drivetrain_label(r).to_string(),
+                    right: Self::garage_drivetrain_label(r, self.setup_stock_fwd_slot2).to_string(),
                     tone: MenuTone::Accent,
                 });
-                let diff_line = |label: &str, diff_idx: usize, lo: f32, hi: f32| MenuDetailLine {
-                    left: label.to_string(),
-                    right: format!(
-                        "{} ({:.0}-{:.0}%)",
-                        CarSetupRanges::diff_type_label(r.diff_type_ngp(diff_idx)),
-                        lo * 100.0,
-                        hi * 100.0
-                    ),
-                    tone: MenuTone::Normal,
+                let diff_line = |label: &str, diff_idx: usize, lo: f32, hi: f32| {
+                    if self.setup_stock_fwd_slot2 && diff_idx != 1 {
+                        return MenuDetailLine {
+                            left: label.to_string(),
+                            right: "NONE".to_string(),
+                            tone: MenuTone::Muted,
+                        };
+                    }
+                    MenuDetailLine {
+                        left: label.to_string(),
+                        right: format!(
+                            "{} ({:.0}-{:.0}%)",
+                            CarSetupRanges::diff_type_label(r.diff_type_ngp(diff_idx)),
+                            lo * 100.0,
+                            hi * 100.0
+                        ),
+                        tone: MenuTone::Normal,
+                    }
                 };
                 right_lines.push(diff_line(
                     "CENTER DIFF",
@@ -8273,8 +8359,9 @@ impl LauncherMenu {
                     r.rear_diff_lock_min,
                     r.rear_diff_lock_max,
                 ));
-                let lfb_enabled = !r.left_foot_brake_threshold.is_locked()
-                    || r.left_foot_brake_threshold.max > 0.0;
+                let lfb_enabled = !self.setup_stock_fwd_slot2
+                    && (!r.left_foot_brake_threshold.is_locked()
+                        || r.left_foot_brake_threshold.max > 0.0);
                 right_lines.push(MenuDetailLine {
                     left: "CENTER L.FOOT MAP".to_string(),
                     right: if lfb_enabled && r.diff_type_ngp(0) == 1 {
@@ -8319,19 +8406,23 @@ impl LauncherMenu {
                     "SPEED (km/h)",
                     "SPEED LOCK (%)",
                 ];
-                let diff_badge = match mode {
-                    0 => CarSetupRanges::diff_type_label(r.diff_type_ngp(0)),
-                    1 => {
-                        if r.left_foot_brake_threshold.max <= 0.0 && r.has_ngp_options {
-                            "LOCKED"
-                        } else if r.diff_type_ngp(0) == 1 {
-                            "ACTIVE"
-                        } else {
-                            "OPEN"
+                let diff_badge = if self.setup_stock_fwd_slot2 && mode != 2 {
+                    if mode == 1 { "LOCKED" } else { "NONE" }
+                } else {
+                    match mode {
+                        0 => CarSetupRanges::diff_type_label(r.diff_type_ngp(0)),
+                        1 => {
+                            if r.left_foot_brake_threshold.max <= 0.0 && r.has_ngp_options {
+                                "LOCKED"
+                            } else if r.diff_type_ngp(0) == 1 {
+                                "ACTIVE"
+                            } else {
+                                "OPEN"
+                            }
                         }
+                        2 => CarSetupRanges::diff_type_label(r.diff_type_ngp(1)),
+                        _ => CarSetupRanges::diff_type_label(r.diff_type_ngp(2)),
                     }
-                    2 => CarSetupRanges::diff_type_label(r.diff_type_ngp(1)),
-                    _ => CarSetupRanges::diff_type_label(r.diff_type_ngp(2)),
                 };
                 let mut rows = Vec::with_capacity(13);
                 rows.push(MenuPanelRow {
@@ -8692,7 +8783,7 @@ impl LauncherMenu {
                 value_text: format!("{:.0}%", ffb.sensitivity_tarmac_pct),
                 badge: None,
                 badge_tone: MenuTone::Accent,
-                bar_01: Some(((ffb.sensitivity_tarmac_pct - 25.0) / 225.0).clamp(0.0, 1.0)),
+                bar_01: Some(((ffb.sensitivity_tarmac_pct - 25.0) / 975.0).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -8704,7 +8795,7 @@ impl LauncherMenu {
                 value_text: format!("{:.0}%", ffb.sensitivity_gravel_pct),
                 badge: None,
                 badge_tone: MenuTone::Warning,
-                bar_01: Some(((ffb.sensitivity_gravel_pct - 25.0) / 225.0).clamp(0.0, 1.0)),
+                bar_01: Some(((ffb.sensitivity_gravel_pct - 25.0) / 975.0).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -8716,7 +8807,7 @@ impl LauncherMenu {
                 value_text: format!("{:.0}%", ffb.sensitivity_snow_pct),
                 badge: None,
                 badge_tone: MenuTone::Accent,
-                bar_01: Some(((ffb.sensitivity_snow_pct - 25.0) / 225.0).clamp(0.0, 1.0)),
+                bar_01: Some(((ffb.sensitivity_snow_pct - 25.0) / 975.0).clamp(0.0, 1.0)),
                 checked: None,
             },
             MenuPanelRow {
@@ -9814,6 +9905,30 @@ fn keycode_to_telemetry_char(code: KeyCode, field: TelemetryTextField) -> Option
 }
 
 #[allow(clippy::type_complexity)]
+fn seed_ffb_from_ngp_ini(game_root: &Path) -> FfbSettings {
+    let mut ffb = FfbSettings::default();
+    let ngp = load_ngp_ini_settings(game_root);
+    // `NGP.dll!0x100414b4..0x100415e9`: `<= 0` means disabled/unchanged (`100%`), with no
+    // 250% upper cap (DD wheels routinely use `300..1000`, floored at `1.0` at `0x100415ce`).
+    if ngp.ffb_sensitivity_tarmac > 0.0 {
+        ffb.sensitivity_tarmac_pct = ngp.ffb_sensitivity_tarmac.clamp(1.0, 1000.0);
+    }
+    if ngp.ffb_sensitivity_gravel > 0.0 {
+        ffb.sensitivity_gravel_pct = ngp.ffb_sensitivity_gravel.clamp(1.0, 1000.0);
+    }
+    if ngp.ffb_sensitivity_snow > 0.0 {
+        ffb.sensitivity_snow_pct = ngp.ffb_sensitivity_snow.clamp(1.0, 1000.0);
+    }
+    // `NGP.dll!0x10064844`: `ffbDeadZoneThreshold <= 0` disables deadzone clipping (never
+    // fabricate `0.10` from `[NGP]`!).
+    ffb.deadzone = ngp.ffb_deadzone.clamp(0.0, 0.25);
+    ffb.deadzone_threshold = ngp.ffb_deadzone_threshold.clamp(0.0, 0.50);
+    if let Some(inv) = ngp.constant_force_invert {
+        ffb.invert = inv;
+    }
+    ffb
+}
+
 fn load_saved_controls(
     path: &Path,
     base_filter: InputFilterConfig,
@@ -9831,22 +9946,7 @@ fn load_saved_controls(
     CockpitConfig,
 ) {
     let mut filter = base_filter;
-    let mut ffb = FfbSettings::default();
-    let mut has_explicit_dz_threshold = false;
-    if let Some(root) = game_root {
-        let ngp = load_ngp_ini_settings(root);
-        ffb.sensitivity_tarmac_pct = ngp.ffb_sensitivity_tarmac.clamp(25.0, 250.0);
-        ffb.sensitivity_gravel_pct = ngp.ffb_sensitivity_gravel.clamp(25.0, 250.0);
-        ffb.sensitivity_snow_pct = ngp.ffb_sensitivity_snow.clamp(25.0, 250.0);
-        ffb.deadzone = ngp.ffb_deadzone.clamp(0.0, 0.25);
-        if ngp.ffb_deadzone_threshold > 0.0 {
-            ffb.deadzone_threshold = ngp.ffb_deadzone_threshold.clamp(0.0, 0.50);
-            has_explicit_dz_threshold = true;
-        }
-        if let Some(inv) = ngp.constant_force_invert {
-            ffb.invert = inv;
-        }
-    }
+    let mut ffb = game_root.map_or_else(FfbSettings::default, seed_ffb_from_ngp_ini);
     let mut locale = LocaleCode::Eng;
     let mut fidelity = FidelityMode::AuthenticNgp75;
     let mut hud = HudCustomization::default();
@@ -9856,9 +9956,6 @@ fn load_saved_controls(
     let mut ai_diff = DEFAULT_AI_THEME_DIFFICULTY;
     let mut cockpit = CockpitConfig::default();
     let Ok(bytes) = fs::read(path) else {
-        if ffb.deadzone > 0.0 && !has_explicit_dz_threshold && ffb.deadzone_threshold <= 0.0 {
-            ffb.deadzone_threshold = DEFAULT_FFB_DEADZONE_THRESHOLD;
-        }
         return (
             filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit,
         );
@@ -9915,6 +10012,8 @@ fn load_saved_controls(
             filter.steer_stick.max_speed_fade = v.clamp(0.0, 0.85);
         }
     }
+    let mut controls_ini_authored_dz = false;
+    let mut controls_ini_authored_dz_threshold = false;
     if let Some(sec) = doc.section("FFB") {
         if let Some(v) = sec.get_f32("gain")
             && v.is_finite()
@@ -9924,28 +10023,29 @@ fn load_saved_controls(
         if let Some(v) = sec.get_f32("tarmac_pct")
             && v.is_finite()
         {
-            ffb.sensitivity_tarmac_pct = v.clamp(25.0, 250.0);
+            ffb.sensitivity_tarmac_pct = v.clamp(1.0, 1000.0);
         }
         if let Some(v) = sec.get_f32("gravel_pct")
             && v.is_finite()
         {
-            ffb.sensitivity_gravel_pct = v.clamp(25.0, 250.0);
+            ffb.sensitivity_gravel_pct = v.clamp(1.0, 1000.0);
         }
         if let Some(v) = sec.get_f32("snow_pct")
             && v.is_finite()
         {
-            ffb.sensitivity_snow_pct = v.clamp(25.0, 250.0);
+            ffb.sensitivity_snow_pct = v.clamp(1.0, 1000.0);
         }
         if let Some(v) = sec.get_f32("deadzone")
             && v.is_finite()
         {
             ffb.deadzone = v.clamp(0.0, 0.25);
+            controls_ini_authored_dz = true;
         }
         if let Some(v) = sec.get_f32("deadzone_threshold")
             && v.is_finite()
         {
             ffb.deadzone_threshold = v.clamp(0.0, 0.50);
-            has_explicit_dz_threshold = true;
+            controls_ini_authored_dz_threshold = true;
         }
         if let Some(v) = sec.get_f32("invert")
             && v.is_finite()
@@ -9953,7 +10053,13 @@ fn load_saved_controls(
             ffb.invert = v.abs() > 0.5;
         }
     }
-    if ffb.deadzone > 0.0 && !has_explicit_dz_threshold && ffb.deadzone_threshold <= 0.0 {
+    // Legacy migration ONLY when `controls.ini` itself authored `deadzone > 0` without
+    // `deadzone_threshold` (never fabricate `0.10` for `[NGP]` INI values!).
+    if controls_ini_authored_dz
+        && !controls_ini_authored_dz_threshold
+        && ffb.deadzone > 0.0
+        && ffb.deadzone_threshold <= 0.0
+    {
         ffb.deadzone_threshold = DEFAULT_FFB_DEADZONE_THRESHOLD;
     }
     sim_rig = SimRigConfig::from_ini(&doc);
@@ -12074,6 +12180,53 @@ mod stage_minimap_tests {
         assert!(menu.setup_doc.high_speed_damping_rebound_front_ngp.is_some());
         assert!(menu.setup_doc.high_speed_break_rebound_front_ngp.is_some());
 
+        // Audit E (`E1-H3`): Stepping Front F.Reb Threshold (row 9) down to `0.00 m/s` disables
+        // HS rebound (`OFF`, never displaying Bump `(DEF)`), preserves paired damping, and
+        // stepping Right once from `0.00` advances cleanly to `spec.step` (`0.01 m/s`).
+        let saved_damp = menu.setup_doc.high_speed_damping_rebound_front_ngp;
+        menu.selected_setup_row = 9;
+        for _ in 0..80 {
+            let _ = menu.handle_key(KeyCode::ArrowLeft, false);
+        }
+        assert_eq!(menu.setup_doc.high_speed_break_rebound_front_ngp, Some(0.0));
+        assert_eq!(menu.setup_doc.high_speed_damping_rebound_front_ngp, saved_damp);
+        let panel_off = menu.build_garage_panel();
+        assert!(
+            panel_off.left_rows[9].value_text.contains("(OFF)")
+                && !panel_off.left_rows[9].value_text.contains("(DEF)"),
+            "0.00 m/s HS rebound threshold must render as (OFF), got {}",
+            panel_off.left_rows[9].value_text
+        );
+        let _ = menu.handle_key(KeyCode::ArrowRight, false);
+        let brk_after_one_step = menu
+            .setup_doc
+            .high_speed_break_rebound_front_ngp
+            .expect("re-enabled threshold");
+        assert!(
+            (brk_after_one_step - menu.setup_ranges.corners[0].bump_high_speed_break.step).abs()
+                < 1e-5,
+            "stepping Right once from OFF must land on spec.step, got {brk_after_one_step}"
+        );
+
+        // Audit E (`E1-M3`): While in Rally School, physics-mutating Garage keys (`ArrowRight`,
+        // `KeyL`, `KeyR`) must NOT mutate `setup_doc` or `setup_preview_cfg`.
+        let doc_before_school = menu.setup_doc.clone();
+        menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: 0 };
+        menu.selected_setup_row = 8;
+        assert!(matches!(
+            menu.handle_key(KeyCode::ArrowRight, true),
+            MenuCommand::None
+        ));
+        assert!(matches!(
+            menu.handle_key(KeyCode::KeyR, true),
+            MenuCommand::None
+        ));
+        assert_eq!(
+            menu.setup_doc.high_speed_damping_rebound_front_ngp,
+            doc_before_school.high_speed_damping_rebound_front_ngp
+        );
+        menu.active_run_mode = super::ActiveRunMode::SingleStage;
+
         // Row 15: Rear BumpStop Stiffness unlocks and seeds Rear Bump/Rebound siblings.
         menu.selected_setup_row = 15;
         let cmd = menu.handle_key(KeyCode::ArrowRight, false);
@@ -12317,6 +12470,46 @@ mod stage_minimap_tests {
         assert!((ffb_over.sensitivity_tarmac_pct - 95.0).abs() < 1e-4);
         assert!((ffb_over.sensitivity_gravel_pct - 80.0).abs() < 1e-4);
         assert!(!ffb_over.invert);
+
+        // Audit E (`E4-H2`, `E4-M2`):
+        // - `<= 0` in `[NGP]` means disabled/unchanged (`100%`, never clamped to `25%`),
+        // - DD wheel values `> 250%` (e.g. `350%`) are preserved up to `1000%`,
+        // - `[NGP] ffbDeadZone > 0` with omitted/zero `ffbDeadZoneThreshold` stays `0.0`
+        //   (never fabricates `0.10`), while legacy `controls.ini` authoring `deadzone` without
+        //   `deadzone_threshold` still migrates to `0.10`.
+        std::fs::write(
+            game.join("RichardBurnsRally.ini"),
+            "[NGP]\nForceFeedbackSensitivityTarmac = 0\nForceFeedbackSensitivityGravel = 350\nForceFeedbackSensitivitySnow = -5\nffbDeadZone = 0.04\n",
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(saves.join("controls.ini"));
+        let (_, ffb_ngp_edge, ..) = super::load_saved_controls(
+            &saves.join("controls.ini"),
+            rbr_formats::ini::InputFilterConfig::default(),
+            Some(&game),
+        );
+        assert!((ffb_ngp_edge.sensitivity_tarmac_pct - 100.0).abs() < 1e-4);
+        assert!((ffb_ngp_edge.sensitivity_gravel_pct - 350.0).abs() < 1e-4);
+        assert!((ffb_ngp_edge.sensitivity_snow_pct - 100.0).abs() < 1e-4);
+        assert!((ffb_ngp_edge.deadzone - 0.04).abs() < 1e-5);
+        assert!(
+            ffb_ngp_edge.deadzone_threshold.abs() < 1e-6,
+            "E4-M2: [NGP] ffbDeadZone without threshold must NOT fabricate 0.10 (got {})",
+            ffb_ngp_edge.deadzone_threshold
+        );
+
+        std::fs::write(saves.join("controls.ini"), "[FFB]\ndeadzone = 0.05\n").unwrap();
+        let (_, ffb_legacy_ctrl, ..) = super::load_saved_controls(
+            &saves.join("controls.ini"),
+            rbr_formats::ini::InputFilterConfig::default(),
+            Some(&game),
+        );
+        assert!((ffb_legacy_ctrl.deadzone - 0.05).abs() < 1e-5);
+        assert!(
+            (ffb_legacy_ctrl.deadzone_threshold - super::DEFAULT_FFB_DEADZONE_THRESHOLD).abs()
+                < 1e-5,
+            "legacy controls.ini deadzone without threshold must keep 0.10 migration"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
