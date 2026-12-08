@@ -309,6 +309,52 @@ def parse_msvc32_rtti_and_ctors(
     return {"classes": classes, "vtable_slots": vtable_slots, "ctors": ctors}
 
 
+_CTOR_DOMAIN_PRIORITY: dict[str, int] = {
+    "physics_vehicle": 3,
+    "rendering_fx": 3,
+    "animation": 3,
+    "audio_pacenote": 3,
+    "input_ffb": 3,
+    "replay_ghost": 3,
+    "gameplay_world": 3,
+    "app_other": 3,
+    "ui_menu_hud": 2,
+    "platform_hal": 1,
+    "out_of_scope_remnant": 1,
+    "signal_slot_glue": 0,
+    "third_party_stl_boost": 0,
+}
+
+_UI_LOGIC_CLASS_KEYWORDS: tuple[str, ...] = (
+    "SMenuSettings::",
+    "Page",
+    "ResultsUI",
+    "ResultUI",
+    "AwardUI",
+    "School",
+    "Season",
+    "Challenge",
+    "Daemon",
+    "Settings",
+    "SelectParts",
+    "ProfileLoad",
+    "PluginMenu",
+    "Map3D",
+    "MenuSaving",
+    "Retire",
+    "Prize",
+    "Forecast",
+    "Bulletin",
+    "InputFilter",
+    "InputRemapper",
+    "ControlConfig",
+)
+
+_NON_HAL_ONLY_USER32_APIS: frozenset[str] = frozenset(
+    {"MessageBoxA", "MessageBoxW", "PostQuitMessage", "CallWindowProcA", "CallWindowProcW"}
+)
+
+
 def classify_rtti_domain(dem: str) -> str:
     d = dem
     if any(
@@ -345,7 +391,7 @@ def classify_rtti_domain(dem: str) -> str:
         )
     ):
         return "signal_slot_glue"
-    if any(k in d for k in ("DualShock", "MemoryUnit", "Multiplayer", "DeveloperSettings", "PhysicsDebugSettings", "CDevEmitterStatsUI")):
+    if any(k in d for k in ("DualShock", "MemoryUnit", "DeveloperSettings", "PhysicsDebugSettings", "CDevEmitterStatsUI")):
         return "out_of_scope_remnant"
     if any(k in d for k in ("MyDirect3D", "IDirect3D", "IUnknown", "CDirectSound", "CDirectInput", "C3DMixer", "CD3DHandler", "CWin", "CPCKeyboard", "CPCMouse", "CPCJoystick")):
         return "platform_hal"
@@ -353,10 +399,10 @@ def classify_rtti_domain(dem: str) -> str:
         return "physics_vehicle"
     if any(k in d for k in ("Replay", "Ghost")):
         return "replay_ghost"
-    if any(k in d for k in ("Menu", "GUI", "Font", "Text", "Hud", "HUD", "Dialog", "Screen", "Page", "Widget", "ButtonUI", "SliderUI", "HeadingUI", "ListUI", "UI")):
-        return "ui_menu_hud"
     if any(k in d for k in ("Camera", "Render", "Light", "Shader", "Particle", "Sky", "Weather", "Rain", "Fog", "Shadow", "Texture", "CHH_", "NHedgehog", "Geom", "Mesh", "Water", "EnvMap", "Windscreen", "Wiper", "NFilter::", "NStickSystem::")):
         return "rendering_fx"
+    if any(k in d for k in ("Menu", "GUI", "Font", "WTEXT", "UIText", "TextItem", "TextBox", "Hud", "HUD", "Dialog", "Screen", "Page", "Widget", "ButtonUI", "SliderUI", "HeadingUI", "ListUI", "UI")):
+        return "ui_menu_hud"
     if any(k in d for k in ("CLM_", "LocoMotion", "Anim", "Skeleton", "Character", "Driver")):
         return "animation"
     if any(k in d for k in ("Sound", "Audio", "Voice", "Music", "FMod", "FMOD", "Pacenote", "COgg")):
@@ -366,6 +412,19 @@ def classify_rtti_domain(dem: str) -> str:
     if any(k in d for k in ("Stage", "Track", "Season", "Rally", "School", "AI", "Spectator", "Marshal", "Animal", "GameMode", "Application", "World")):
         return "gameplay_world"
     return "app_other"
+
+
+def choose_primary_ctor_class(clss: list[str]) -> str:
+    """Pick the strongest owning class from all vtable refs inside a constructor/destructor.
+
+    Ranks real application domains above UI/HAL/OOS/signal-slot/STL subobjects, breaking
+    same-tier ties by last occurrence (most-derived in MSVC construction order).
+    """
+    best_idx = max(
+        range(len(clss)),
+        key=lambda i: (_CTOR_DOMAIN_PRIORITY.get(classify_rtti_domain(clss[i]), 0), i),
+    )
+    return clss[best_idx]
 
 
 def detect_static_lib_bands(
@@ -600,11 +659,11 @@ def ingest_ghidra_and_triage(
         re.I,
     )
     oos_str_re = re.compile(
-        r"DualShock|MemoryUnit|Multiplayer|PhysicsDebug|DeveloperSettings|rallysimfans\.hu|rsf_online|anticheat|DxDiag_DirectPlay|szNetworkNotes",
+        r"DualShock|MemoryUnit|PhysicsDebug|DeveloperSettings|rallysimfans\.hu|rsf_online|anticheat|DxDiag_DirectPlay|szNetworkNotes",
         re.I,
     )
     ngp_infra_str_re = re.compile(
-        r"File Header\n|Machine:|boost::asio|boost::property_tree|Plugins/NGP/telemetry|/telemetry-|Fullscreen Window|Center Menu|Aspect Ratio|VirtualProtect|WriteProcessMemory",
+        r"File Header\n|Machine:|boost::asio|boost::property_tree|Fullscreen Window|Center Menu|VirtualProtect|WriteProcessMemory",
         re.I,
     )
     re_tolua_fn = re.compile(r"(?:#ferror|invalid 'self') in function '([^']+)'")
@@ -723,7 +782,7 @@ def ingest_ghidra_and_triage(
                 clss = fn_ctor_classes[fva]
                 for c in clss:
                     fn_rtti_domains[fva].add(classify_rtti_domain(c))
-                chosen = clss[-1]
+                chosen = choose_primary_ctor_class(clss)
                 fn_primary_rtti[fva] = (chosen, "ctor_dtor", classify_rtti_domain(chosen))
             if fva in fn_vtable_classes:
                 vlist = fn_vtable_classes[fva]
@@ -817,7 +876,9 @@ def ingest_ghidra_and_triage(
             for f in ram_funcs:
                 if f["is_thunk"] or f["name"].startswith(("Unwind@", "Catch@", "Catch_All@")):
                     continue
-                if curated_meta.get((art_id, f["va"]), ("", "", "L0", ""))[2] in ("L3", "L4"):
+                if (art_id, f["va"]) in ngp_patched_map:
+                    continue
+                if curated_meta.get((art_id, f["va"]), ("", "", "L0", ""))[2] in ("L2", "L3", "L4", "G"):
                     continue
                 fp = normalized_x86_fingerprint(pe_bytes, pe_secs, f["va"], f["body_bytes"], f["insn_count"])
                 if fp and fp in rbr_fingerprints:
@@ -844,7 +905,7 @@ def ingest_ghidra_and_triage(
                 else:
                     ngp_bypass_status[vva] = "ngp_partially_bypassed"
 
-        curated_vas = {va for (a, va), (_, _, cov, _) in curated_meta.items() if a == art_id and cov in ("L2", "L3", "L4")}
+        curated_vas = {va for (a, va), (_, _, cov, _) in curated_meta.items() if a == art_id and cov in ("L2", "L3", "L4", "G")}
         ngp_patched_vas = {va for (a, va) in ngp_patched_map if a == art_id}
         lib_bands = detect_static_lib_bands(
             art_id, t_start, t_end, ram_funcs, func_str_vals, fn_rtti_domains, curated_vas, ngp_patched_vas
@@ -856,7 +917,10 @@ def ingest_ghidra_and_triage(
                     return lbl
             return None
 
-        # 1-hop exclusive private helper RTTI propagation (true call edges only)
+        # 1-hop exclusive private helper RTTI propagation (true call edges only).
+        # Never propagate signal_slot_glue / STL / OOS / HAL domains: a CConnection::Invoke thunk
+        # calls the real receiver game callback (not a private helper of CConnection).
+        _no_priv_prop_domains = ("signal_slot_glue", "third_party_stl_boost", "out_of_scope_remnant", "platform_hal")
         fn_inferred_rtti: dict[int, tuple[str, str, str]] = {}
         for f in ram_funcs:
             va = f["va"]
@@ -865,20 +929,33 @@ def ingest_ghidra_and_triage(
             callers = rev_direct_call.get(va, set())
             if not callers:
                 continue
-            caller_classes = {fn_primary_rtti[c][0] for c in callers if c in fn_primary_rtti}
-            if len(caller_classes) == 1 and len([c for c in callers if c in fn_primary_rtti]) == len(callers):
+            if not all(c in fn_primary_rtti for c in callers):
+                continue
+            caller_doms = {fn_primary_rtti[c][2] for c in callers}
+            if any(d in _no_priv_prop_domains for d in caller_doms):
+                continue
+            caller_classes = {fn_primary_rtti[c][0] for c in callers}
+            if len(caller_classes) == 1:
                 cls = next(iter(caller_classes))
                 fn_inferred_rtti[va] = (cls, "private_helper", classify_rtti_domain(cls))
 
-        # Layer C: Exclusive UI widget closure in rbr_sse_non4gb (true call edges only)
+        # Layer C: Exclusive pure UI widget-chrome closure in rbr_sse_non4gb (true call edges only).
+        # Excludes tolua script bindings, NGP-patched targets, SMenuSettings/Options/Garage/Season/School
+        # logic classes, and >256B constructors that merely embed widget subobjects inline.
         ui_exclusive_set: set[int] = set()
         if art_id == "rbr_sse_non4gb":
             for f in ram_funcs:
                 va = f["va"]
-                _r_cls, _, r_dom = fn_primary_rtti.get(va) or fn_inferred_rtti.get(va) or ("", "", "")
-                if r_dom == "ui_menu_hud":
-                    ui_exclusive_set.add(va)
-                elif any(s.startswith(("#ferror in function", "invalid 'self' in function")) for s in func_str_vals.get(va, ())):
+                if (art_id, va) in ngp_patched_map:
+                    continue
+                if curated_meta.get((art_id, va), ("", "", "L0", ""))[2] in ("L2", "L3", "L4", "G"):
+                    continue
+                r_cls, r_role, r_dom = fn_primary_rtti.get(va) or fn_inferred_rtti.get(va) or ("", "", "")
+                if (
+                    r_dom == "ui_menu_hud"
+                    and not any(k in r_cls for k in _UI_LOGIC_CLASS_KEYWORDS)
+                    and (r_role.startswith("vfn_") or f["body_bytes"] <= 256)
+                ):
                     ui_exclusive_set.add(va)
             while True:
                 added = 0
@@ -886,7 +963,9 @@ def ingest_ghidra_and_triage(
                     for v in direct_call_adj.get(u, ()):
                         if v in ui_exclusive_set or (art_id, v) in ngp_patched_map:
                             continue
-                        if curated_meta.get((art_id, v), ("", "", "L0", ""))[2] in ("L3", "L4"):
+                        if curated_meta.get((art_id, v), ("", "", "L0", ""))[2] in ("L2", "L3", "L4", "G"):
+                            continue
+                        if ram_fn_by_va[v]["body_bytes"] > 256:
                             continue
                         if any(game_str_re.search(s) for s in func_str_vals.get(v, ())):
                             continue
@@ -945,7 +1024,7 @@ def ingest_ghidra_and_triage(
                 str_set = set(strs)
                 is_ngp_status_menu = "Next Generation Physics" in str_set and "Patch" in str_set and "Status" in str_set
                 is_explicit_non_native = c_cov in ("L3", "L4") and any(
-                    k in nlow for k in ("non-native:", "subsumed:", "async signal", "memory patch installer")
+                    k in nlow for k in ("non-native:", "memory patch installer")
                 )
                 is_runtime_handler = (art_id, va) in hook_handlers
                 if va in NGP_PATCH_INSTALLERS or is_ngp_status_menu:
@@ -956,6 +1035,7 @@ def ingest_ghidra_and_triage(
                     ngp_infra_set.add(va)
                 elif (
                     not is_runtime_handler
+                    and c_cov not in ("L2", "L3", "L4", "G")
                     and any(ngp_infra_str_re.search(s) for s in strs)
                     and not any(k in s for s in strs for k in ("_NGP", "AudioFMOD", "CAR_WHEEL", "SpringStiffness", "Tire", "Tyre"))
                 ):
@@ -970,7 +1050,7 @@ def ingest_ghidra_and_triage(
                         if (art_id, v) in hook_handlers:
                             continue
                         _, _, vc, vn = curated_meta.get((art_id, v), ("", "", "L0", ""))
-                        if vc in ("L3", "L4") and "non-native:" not in vn.lower() and "subsumed:" not in vn.lower():
+                        if vc in ("L2", "L3", "L4", "G") and "non-native:" not in vn.lower():
                             continue
                         if any(game_str_re.search(s) or "object block" in s.lower() or "geom block" in s.lower() for s in func_str_vals.get(v, ())):
                             continue
@@ -1018,7 +1098,7 @@ def ingest_ghidra_and_triage(
 
             _c_name, _c_sub, c_cov, c_notes = curated_meta.get((art_id, va), ("", "", "L0", ""))
             notes_low = c_notes.lower()
-            c_non_native = 1 if (c_cov in ("L3", "L4") and any(k in notes_low for k in ("non-native:", "subsumed:", "win32-only", "d3d9-only", "dsound-only"))) else 0
+            c_non_native = 1 if (c_cov in ("L3", "L4") and any(k in notes_low for k in ("non-native:", "win32-only", "d3d9-only", "dsound-only"))) else 0
             is_patched = 1 if (art_id, va) in ngp_patched_map else 0
             is_handler = 1 if (art_id, va) in hook_handlers else 0
             bypass = ngp_bypass_status.get(va, "")
@@ -1027,11 +1107,17 @@ def ingest_ghidra_and_triage(
             strs = func_str_vals.get(va, [])
             imps = func_imports_map.get(va, set())
             imp_dlls = {dll for dll, _ in imps}
+            hal_apis = {api for dll, api in imps if dll in hal_dlls}
             band = in_lib_band(va)
 
             has_game_str = any(game_str_re.search(s) for s in strs)
             has_lib_str = any(lib_str_re.search(s) for s in strs)
             has_oos_str = any(oos_str_re.search(s) for s in strs)
+            calls_curated_game = any(
+                curated_meta.get((art_id, c), ("", "", "L0", ""))[2] in ("L2", "L3", "L4", "G")
+                for c in direct_call_adj.get(va, ())
+            )
+            has_non_hal_user32_only = bool(hal_apis) and hal_apis.issubset(_NON_HAL_ONLY_USER32_APIS)
 
             if is_eh:
                 bucket, reason = "compiler_eh_thunk", "msvc_eh_funclet"
@@ -1050,18 +1136,18 @@ def ingest_ghidra_and_triage(
                 bucket, reason = "cross_binary_duplicate", f"dup_of:{duplicate_of[va]}"
             elif va in ngp_infra_set:
                 bucket, reason = "plugin_infra_or_patcher", ("ngp_patch_installer" if va in NGP_PATCH_INSTALLERS else "ngp_infra_telemetry_or_async")
-            elif bypass == "ngp_replaced_dead" and not is_patched:
-                bucket, reason = "replaced_by_ngp", "all_static_callers_patched_no_exeref"
-            elif c_cov in ("L2", "L3", "L4") and not c_non_native:
+            elif c_cov in ("L2", "L3", "L4", "G") and not c_non_native:
                 bucket, reason = "in_scope_game", f"curated_{c_cov}"
             elif c_non_native:
                 bucket, reason = "platform_hal", "curated_non_native_or_subsumed"
+            elif bypass == "ngp_replaced_dead" and not is_patched:
+                bucket, reason = "replaced_by_ngp", "all_static_callers_patched_no_exeref"
             elif tolua_fn_names.get(va) in tolua_debug_names:
                 bucket, reason = "out_of_scope", f"tolua_debug_toggle:{tolua_fn_names[va]}"
-            elif va in ui_exclusive_set:
-                bucket, reason = "ui_menu_widget", (f"ui_rtti:{r_cls}" if r_cls else "ui_exclusive_helper_or_tolua")
             elif is_patched:
                 bucket, reason = "in_scope_game", "ngp_patched_target"
+            elif va in ui_exclusive_set:
+                bucket, reason = "ui_menu_widget", (f"ui_rtti:{r_cls}" if r_cls else "ui_exclusive_helper")
             elif r_dom == "out_of_scope_remnant" or (has_oos_str and not has_game_str):
                 bucket, reason = "out_of_scope", f"remnant_or_oos:{r_cls or 'string'}"
             elif has_lib_str and not has_game_str and not r_cls:
@@ -1072,17 +1158,19 @@ def ingest_ghidra_and_triage(
                 or "std::" in gns
             ):
                 bucket, reason = "third_party_lib", f"ghidra_fid:{gns or gname}"
-            elif r_dom == "signal_slot_glue":
+            elif r_dom == "signal_slot_glue" and (_r_role.startswith("vfn_") or body_b <= 96):
                 bucket, reason = "trivial_or_signal_glue", f"signal_slot_rtti:{r_cls}"
             elif va in hal_exclusive_set:
                 bucket, reason = "platform_hal", f"hal_rtti_or_subtree:{r_cls or 'callee'}"
             elif r_cls:
-                bucket, reason = "in_scope_game", f"app_rtti:{r_dom}"
+                bucket, reason = "in_scope_game", (
+                    "app_rtti:signal_host_ctor" if r_dom == "signal_slot_glue" else f"app_rtti:{r_dom}"
+                )
             elif has_game_str:
                 bucket, reason = "in_scope_game", "game_string_ref"
             elif is_handler:
                 bucket, reason = "in_scope_game", "plugin_hook_handler"
-            elif (imp_dlls & hal_dlls) and not has_game_str:
+            elif (imp_dlls & hal_dlls) and not has_game_str and not (body_b > 256 and (calls_curated_game or has_non_hal_user32_only)):
                 reason = "hal_import_large_spotcheck" if body_b > 256 else "hal_import_direct"
                 bucket = "platform_hal"
             elif body_b <= 24 and out_deg[va] == 0:

@@ -1320,6 +1320,319 @@ mod tests {
             self.assertIn("priv 0x00402300", out)
             self.assertIn("private_helper", out)
 
+    def test_audit_pre_wave0_rtti_domain_classification(self) -> None:
+        # Texture / TextData classes must NOT match "Text" -> ui_menu_hud
+        self.assertEqual(graph_triage.classify_rtti_domain("NHedgehog::NTextureManager::CTextureManager"), "rendering_fx")
+        self.assertEqual(graph_triage.classify_rtti_domain("NHedgehog::CHH_ShaderTexture"), "rendering_fx")
+        self.assertEqual(graph_triage.classify_rtti_domain("CPC_TextureLoader"), "rendering_fx")
+        self.assertEqual(graph_triage.classify_rtti_domain("NLBLib2::CVBBase<SPosNormal, NTextureDefs>"), "rendering_fx")
+        self.assertEqual(graph_triage.classify_rtti_domain("NLBLib2::NFileCore::CTextData"), "app_other")
+        # Offline Hotseat Multiplayer must NOT be out_of_scope_remnant
+        self.assertNotEqual(graph_triage.classify_rtti_domain("CMultiplayerModeDescUI"), "out_of_scope_remnant")
+        self.assertNotEqual(graph_triage.classify_rtti_domain("SMenuSettings::SMultiplayerSettings"), "out_of_scope_remnant")
+        # Genuine UI widget chrome and dev remnants remain classified accurately
+        self.assertEqual(graph_triage.classify_rtti_domain("CButtonMenuItemUI"), "ui_menu_hud")
+        self.assertEqual(graph_triage.classify_rtti_domain("SMenuSettings::SDeveloperSettings"), "out_of_scope_remnant")
+
+    def test_audit_pre_wave0_graph_triage_false_exclusions(self) -> None:
+        """Discriminating regression test for all Pre-Wave-0 graph_triage false-exclusion fixes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            exp_dir = troot / "out" / "ghidra_exports"
+            exp_dir.mkdir(parents=True, exist_ok=True)
+
+            # Build synthetic RBR.exe with 3 MSVC RTTI classes in .rdata:
+            #   1) CConnection<CCar>ABVCSigCarControl (vfn0=0x401000, ctors=[0x401200, 0x401300])
+            #   2) CLM_CharacterDriver                (vfn0=0x401380, ctors=[0x401300] — lower vtable VA than CConnection!)
+            #   3) CButtonMenuItem                    (vfn0=0x401700 [NGP-patched], vfn1=0x401780 [pure widget])
+            #   4) CNewSliderUI<MVCLocaleString>      (vfn0=0x401580, ctors=[0x401500 (400B Options page ctor)])
+            image_base = 0x00400000
+            text_va = image_base + 0x1000
+            rdata_va = image_base + 0x2000
+
+            va_conn_vfn0 = text_va + 0x000      # 0x401000: 28B CConnection::Invoke -> calls 0x401040
+            va_conn_cb = text_va + 0x040        # 0x401040: 400B real game signal callback (exclusive callee of vfn0)
+            va_nonvirt_ctor = text_va + 0x200   # 0x401200: 300B non-virtual game class ctor referencing only CConnection
+            va_driver_ctor = text_va + 0x300    # 0x401300: 200B CLM_CharacterDriver ctor referencing both Driver & CConnection
+            va_driver_vfn0 = text_va + 0x380    # 0x401380: 40B CLM_CharacterDriver::vfn_00
+            va_tolua_char = text_va + 0x400     # 0x401400: 200B tolua::LoadCharacter
+            va_opts_ctor = text_va + 0x500      # 0x401500: 400B Options menu ctor embedding CNewSliderUI
+            va_slider_vfn0 = text_va + 0x580    # 0x401580: 40B CNewSliderUI::vfn_00
+            va_btn_patched = text_va + 0x700    # 0x401700: 120B NGP-patched CButtonMenuItem::vfn_00
+            va_btn_plain = text_va + 0x780      # 0x401780: 40B unpatched CButtonMenuItem::vfn_00
+            va_hotseat = text_va + 0x800        # 0x401800: 300B offline Hotseat ("MULTIPLAYER")
+            va_caller_pat = text_va + 0x900     # 0x401900: 64B NGP-patched caller with E8 call to 0x401980
+            va_curated_l4 = text_va + 0x980     # 0x401980: 300B curated L4 function called only by patched 0x401900
+
+            rdata = bytearray(0x600)
+            def write_rtti_class(slot_idx: int, mangled: bytes, vfns: list[int]) -> int:
+                base = slot_idx * 0x100
+                td = rdata_va + base + 0x00
+                bcd = rdata_va + base + 0x60
+                barr = rdata_va + base + 0x70
+                chd = rdata_va + base + 0x80
+                col = rdata_va + base + 0xA0
+                vtbl = rdata_va + base + 0xC4
+                rdata[base + 8 : base + 8 + len(mangled) + 1] = mangled + b"\x00"
+                struct.pack_into("<I", rdata, base + 0x60, td)
+                struct.pack_into("<I", rdata, base + 0x70, bcd)
+                struct.pack_into("<IIII", rdata, base + 0x80, 0, 0, 1, barr)
+                struct.pack_into("<IIIII", rdata, base + 0xA0, 0, 0, 0, td, chd)
+                struct.pack_into("<I", rdata, base + 0xC0, col)
+                for i, fp in enumerate(vfns):
+                    struct.pack_into("<I", rdata, base + 0xC4 + i * 4, fp)
+                return vtbl
+
+            # Deliberately put CLM_CharacterDriver at lower vtable VA than CConnection so old `clss[-1]` picks CConnection!
+            vtbl_driver = write_rtti_class(0, b".?AVCLM_CharacterDriver@@", [va_driver_vfn0])
+            vtbl_conn = write_rtti_class(1, b".?AV?$CConnection@VCCar@@ABVCSigCarControl@@@@", [va_conn_vfn0])
+            vtbl_btn = write_rtti_class(2, b".?AVCButtonMenuItem@@", [va_btn_patched, va_btn_plain])
+            vtbl_slider = write_rtti_class(3, b".?AV?$CNewSliderUI@MVCLocaleString@@@@", [va_slider_vfn0])
+
+            text = bytearray(b"\x90" * 0xC00)
+            # Embed vtable stores in constructors
+            text[0x204:0x20A] = b"\xC7\x01" + struct.pack("<I", vtbl_conn)
+            text[0x304:0x30A] = b"\xC7\x01" + struct.pack("<I", vtbl_driver)
+            text[0x30C:0x312] = b"\xC7\x01" + struct.pack("<I", vtbl_conn)
+            text[0x504:0x50A] = b"\xC7\x01" + struct.pack("<I", vtbl_slider)
+            # Embed E8 relative call from 0x401908 -> 0x401980 so Layer B sees caller patched!
+            call_site = va_caller_pat + 8
+            rel = va_curated_l4 - (call_site + 5)
+            text[0x908:0x90D] = b"\xE8" + struct.pack("<i", rel)
+
+            rbr_pe = _build_synthetic_pe32(image_base=image_base, text_rva=0x1000, rdata_rva=0x2000, text_payload=bytes(text), rdata_payload=bytes(rdata))
+            rbr_path = troot / "out" / "rbr_binaries" / "vanilla" / "RichardBurnsRally_SSE.exe"
+            rbr_path.parent.mkdir(parents=True, exist_ok=True)
+            rbr_path.write_bytes(rbr_pe)
+            rbr_sha = hashlib.sha256(rbr_pe).hexdigest()
+
+            ngp_pe = _build_synthetic_pe32(image_base=0x10000000, text_rva=0x1000, text_payload=b"\x90" * 0x200)
+            ngp_path = troot / "out" / "rbr_game" / "Plugins" / "NGP.dll"
+            ngp_path.parent.mkdir(parents=True, exist_ok=True)
+            ngp_path.write_bytes(ngp_pe)
+            ngp_sha = hashlib.sha256(ngp_pe).hexdigest()
+
+            rx_pe = _build_synthetic_pe32(image_base=0x10000000, text_rva=0x1000, text_payload=b"\x90" * 0x200)
+            rx_path = troot / "out" / "rbr_game" / "Plugins" / "rbr_rx.dll"
+            rx_path.write_bytes(rx_pe)
+            rx_sha = hashlib.sha256(rx_pe).hexdigest()
+
+            def mk_fn(va: int, sz: int, name: str | None = None) -> dict:
+                return {
+                    "va": va,
+                    "name": name or f"FUN_{va:08x}",
+                    "namespace": "Global",
+                    "source": "DEFAULT",
+                    "is_external": False,
+                    "is_thunk": False,
+                    "thunk_target_ext": False,
+                    "thunk_target_ns": "",
+                    "thunk_target_name": "",
+                    "body_bytes": sz,
+                    "body_ranges": 1,
+                    "insn_count": max(1, sz // 4),
+                    "indirect_calls": 0,
+                }
+
+            rbr_export = {
+                "program": {"name": "RichardBurnsRally_SSE.exe", "ghidra_version": "12.2", "sha256": rbr_sha},
+                "segments": [{"name": ".text", "start": text_va, "end": text_va + 0x1000}],
+                "entry_points": [{"va": va_conn_vfn0}],
+                "strings": [
+                    {"va": 0x00402500, "value": "#ferror in function 'LoadCharacter'."},
+                    {"va": 0x00402540, "value": "MULTIPLAYER"},
+                ],
+                "symbols": [],
+                "func_strings": [
+                    {"func_va": va_tolua_char, "str_va": 0x00402500},
+                    {"func_va": va_hotseat, "str_va": 0x00402540},
+                ],
+                "func_sym_refs": [],
+                "functions": [
+                    mk_fn(va_conn_vfn0, 28),
+                    mk_fn(va_conn_cb, 400),
+                    mk_fn(va_nonvirt_ctor, 300),
+                    mk_fn(va_driver_ctor, 200),
+                    mk_fn(va_driver_vfn0, 40),
+                    mk_fn(va_tolua_char, 200),
+                    mk_fn(va_opts_ctor, 400),
+                    mk_fn(va_slider_vfn0, 40),
+                    mk_fn(va_btn_patched, 120),
+                    mk_fn(va_btn_plain, 40),
+                    mk_fn(va_hotseat, 300),
+                    mk_fn(va_caller_pat, 64),
+                    mk_fn(va_curated_l4, 300),
+                ],
+                "call_edges": [
+                    {"caller": va_conn_vfn0, "callee": va_conn_cb, "callee_ext": False, "kind": "call"},
+                    {"caller": va_caller_pat, "callee": va_curated_l4, "callee_ext": False, "kind": "call"},
+                ],
+            }
+            (exp_dir / "rbr_sse_non4gb.json").write_text(json.dumps(rbr_export), encoding="utf-8")
+
+            ngp_export = {
+                "program": {"name": "NGP.dll", "ghidra_version": "12.2", "sha256": ngp_sha},
+                "segments": [{"name": ".text", "start": 0x10001000, "end": 0x10100000}],
+                "entry_points": [{"va": 0x100499F0}],
+                "strings": [{"va": 0x10080000, "value": "Plugins/NGP/telemetry"}],
+                "symbols": [],
+                "func_strings": [{"func_va": 0x100C3E00, "str_va": 0x10080000}],
+                "func_sym_refs": [],
+                "functions": [
+                    mk_fn(0x100499F0, 26),
+                    mk_fn(0x10049D50, 400),
+                    mk_fn(0x100C3E00, 400),
+                ],
+                "call_edges": [
+                    {"caller": 0x100499F0, "callee": 0x10049D50, "callee_ext": False, "kind": "call"},
+                ],
+            }
+            (exp_dir / "ngp_dll.json").write_text(json.dumps(ngp_export), encoding="utf-8")
+
+            rx_export = {
+                "program": {"name": "rbr_rx.dll", "ghidra_version": "12.2", "sha256": rx_sha},
+                "segments": [{"name": ".text", "start": 0x10001000, "end": 0x10030000}],
+                "entry_points": [{"va": 0x100107F0}],
+                "strings": [],
+                "symbols": [],
+                "func_strings": [],
+                "func_sym_refs": [],
+                "functions": [
+                    mk_fn(0x100107F0, 500),
+                    mk_fn(0x1001D510, 300),
+                ],
+                "call_edges": [
+                    {"caller": 0x100107F0, "callee": 0x1001D510, "callee_ext": False, "kind": "call"},
+                    {"caller": 0x100107F0, "callee": 1, "callee_ext": True, "callee_ns": "USER32.DLL", "callee_name": "CallWindowProcA", "kind": "external_call"},
+                ],
+            }
+            (exp_dir / "rbr_rx_dll.json").write_text(json.dumps(rx_export), encoding="utf-8")
+
+            conn = sqlite3.connect(":memory:")
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            conn.execute("PRAGMA foreign_keys = ON;")
+            cur = conn.cursor()
+            for art_id, kind, rel_p, pe_b, sha, base in [
+                ("rbr_sse_non4gb", "executable", "out/rbr_binaries/vanilla/RichardBurnsRally_SSE.exe", rbr_pe, rbr_sha, image_base),
+                ("ngp_dll", "dll", "out/rbr_game/Plugins/NGP.dll", ngp_pe, ngp_sha, 0x10000000),
+                ("rbr_rx_dll", "dll", "out/rbr_game/Plugins/rbr_rx.dll", rx_pe, rx_sha, 0x10000000),
+            ]:
+                cur.execute(
+                    "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES (?, ?, ?, ?, ?, 'x86', 32, ?, 'test')",
+                    (art_id, kind, rel_p, len(pe_b), sha, base),
+                )
+                cur.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES (?, ?, 'test', '1')", (f"rev_{art_id}", art_id))
+            for sid in ("physics_ngp", "rendering", "btb_rx_stages", "race_loop_ui"):
+                cur.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES (?, ?, 1, 'd')", (sid, sid))
+
+            # Seed curated symbols: L4 in RBR (0x401980), L4 "Subsumed:" in NGP (0x100499f0), L4 in rbr_rx (0x1001d510)
+            cur.execute(
+                "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification, subsystem_id, decompile_status, coverage_level, notes) "
+                "VALUES ('rbr_sse_non4gb', 'rev_rbr_sse_non4gb', 'ram', ?, 'rbr_gearbox_crunch_audio_amplitude', 'local', 'physics_ngp', 'ok', 'L4', 'Verified gearbox crunch')",
+                (va_curated_l4,),
+            )
+            cur.execute(
+                "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification, subsystem_id, decompile_status, coverage_level, notes) "
+                "VALUES ('ngp_dll', 'rev_ngp_dll', 'ram', ?, 'ngp_ntweak_vtable_parse_drive', 'local', 'physics_ngp', 'ok', 'L4', 'Subsumed: CBase::Parse vtable swap delegating to NGP parser')",
+                (0x100499F0,),
+            )
+            cur.execute(
+                "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification, subsystem_id, decompile_status, coverage_level, notes) "
+                "VALUES ('rbr_rx_dll', 'rev_rbr_rx_dll', 'ram', ?, 'rx_load_fx_shader_with_track_override', 'local', 'btb_rx_stages', 'ok', 'L4', 'Verified fx loader')",
+                (0x1001D510,),
+            )
+            # NGP hooks: one patching va_btn_patched, one call_patch at call_site inside va_caller_pat -> va_curated_l4
+            cur.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, source_func_va, target_artifact_id, target_va, target_func_va, hook_kind, status, summary) "
+                "VALUES ('hk_btn', 'ngp_dll', 269437392, 'rbr_sse_non4gb', ?, ?, 'code_patch', 'verified', 'patch btn')",
+                (va_btn_patched, va_btn_patched),
+            )
+            cur.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, source_func_va, target_artifact_id, target_va, target_func_va, hook_kind, status, summary) "
+                "VALUES ('hk_call', 'ngp_dll', 269437392, 'rbr_sse_non4gb', ?, ?, 'call_patch', 'verified', 'patch call')",
+                (call_site + 1, va_caller_pat),
+            )
+
+            def ensure_rev(art_id: str, tool: str, ver: str, digest: str | None) -> str:
+                rid = f"{art_id}:{tool}:{ver}"
+                cur.execute(
+                    "INSERT OR IGNORE INTO analysis_revisions(id, artifact_id, tool, tool_version, profile_digest) VALUES (?, ?, ?, ?, ?)",
+                    (rid, art_id, tool, ver, digest),
+                )
+                return rid
+
+            graph_triage.ingest_ghidra_and_triage(cur, troot, exp_dir, ensure_rev)
+            rows = {
+                (a, va): (b, r, cls)
+                for a, va, b, r, cls in cur.execute(
+                    "SELECT artifact_id, entry_va, triage_bucket, triage_reason, rtti_class FROM function_triage"
+                ).fetchall()
+            }
+
+            # 1) signal_slot_glue: 28B Invoke stays trivial_or_signal_glue; 400B callback, 300B non-virtual ctor, and Driver ctor do NOT!
+            self.assertEqual(rows[("rbr_sse_non4gb", va_conn_vfn0)][0], "trivial_or_signal_glue")
+            self.assertIn(rows[("rbr_sse_non4gb", va_conn_cb)][0], ("in_scope_game", "unclassified_app"))
+            self.assertIn(rows[("rbr_sse_non4gb", va_nonvirt_ctor)][0], ("in_scope_game", "unclassified_app"))
+            self.assertEqual(rows[("rbr_sse_non4gb", va_driver_ctor)][0], "in_scope_game")
+            self.assertEqual(rows[("rbr_sse_non4gb", va_driver_ctor)][2], "CLM_CharacterDriver")
+
+            # 2) ui_menu_widget: tolua::LoadCharacter, >256B Options ctor, and NGP-patched button stay active; plain 40B widget stays excluded
+            self.assertIn(rows[("rbr_sse_non4gb", va_tolua_char)][0], ("in_scope_game", "unclassified_app"))
+            self.assertIn(rows[("rbr_sse_non4gb", va_opts_ctor)][0], ("in_scope_game", "unclassified_app"))
+            self.assertEqual(rows[("rbr_sse_non4gb", va_btn_patched)][0], "in_scope_game")
+            self.assertEqual(rows[("rbr_sse_non4gb", va_btn_plain)][0], "ui_menu_widget")
+
+            # 3) out_of_scope: offline Hotseat ("MULTIPLAYER") must NOT be out_of_scope
+            self.assertNotEqual(rows[("rbr_sse_non4gb", va_hotseat)][0], "out_of_scope")
+
+            # 4) replaced_by_ngp must NOT override curated L4
+            self.assertEqual(rows[("rbr_sse_non4gb", va_curated_l4)][0], "in_scope_game")
+
+            # 5) NGP "Subsumed:" L4 + its exclusive L0 callee + telemetry path must NOT be plugin_infra_or_patcher
+            self.assertEqual(rows[("ngp_dll", 0x100499F0)][0], "in_scope_game")
+            self.assertEqual(rows[("ngp_dll", 0x10049D50)][0], "in_scope_game")
+            self.assertNotEqual(rows[("ngp_dll", 0x100C3E00)][0], "plugin_infra_or_patcher")
+
+            # 6) rbr_rx WndProc (>256B calling curated L4 shader loader) must NOT be platform_hal
+            self.assertEqual(rows[("rbr_rx_dll", 0x100107F0)][0], "in_scope_game")
+            conn.close()
+
+    def test_audit_pre_wave0_bad_subsystem_and_gap_preserves_l2(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        self._seed_pre_stage1c_fixture(conn)
+        cur = conn.cursor()
+
+        # Unknown subsystem_id must raise a contextual RuntimeError (not a generic IntegrityError)
+        with self.assertRaisesRegex(RuntimeError, "unknown subsystem_id"):
+            build_map.load_triage_dispositions(
+                cur,
+                [
+                    {
+                        "scope": "function",
+                        "artifact_id": "rbr_sse_non4gb",
+                        "va": "0x00403000",
+                        "verdict": "missing_consequential",
+                        "subsystem_id": "no_such_subsystem",
+                        "rationale": "bad sub",
+                    }
+                ],
+            )
+
+        # Marking a gap on an L2 symbol must preserve L2 (only L0/L1 become 'G')
+        cur.execute("UPDATE functions SET coverage_level = 'L2' WHERE artifact_id='rbr_sse_non4gb' AND entry_va=?", (0x00403000,))
+        build_map.apply_gap_artifact_coverage(cur, "rbr_sse_non4gb", 0x00403000, "open")
+        build_map.apply_gap_artifact_coverage(cur, "rbr_sse_non4gb", 0x00403100, "open")
+        cov = dict(
+            cur.execute(
+                "SELECT entry_va, coverage_level FROM functions WHERE artifact_id='rbr_sse_non4gb' AND entry_va IN (?, ?)",
+                (0x00403000, 0x00403100),
+            ).fetchall()
+        )
+        self.assertEqual(cov[0x00403000], "L2")
+        self.assertEqual(cov[0x00403100], "G")
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
