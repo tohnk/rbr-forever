@@ -909,4 +909,95 @@ FROM v_function_effective_verdict
 GROUP BY effective_subsystem
 ORDER BY undecided_gt128_kb DESC, total_kb DESC;
 
+-- 1-hop undecided active-pool functions adjacent (caller OR callee) to ANY already-decided
+-- active function (ported_verified, ported_unlogged, missing_consequential, plumbing_irrelevant,
+-- or out_of_scope). Built to drive Wave 3+ call-graph expansion once RTTI/string handles thin out.
+CREATE VIEW v_decided_frontier AS
+WITH decided_nbrs AS (
+    SELECT
+        u.artifact_id,
+        u.entry_va AS undec_va,
+        d.entry_va AS nbr_va,
+        d.effective_verdict AS nbr_verdict,
+        d.display_name AS nbr_name,
+        'calls' AS dir
+    FROM v_function_effective_verdict u
+    JOIN call_edges ce
+        ON ce.artifact_id = u.artifact_id
+       AND ce.caller_va = u.entry_va
+       AND ce.callee_space = 'ram'
+       AND ce.edge_kind IN ('direct', 'tail', 'vtable', 'fnptr')
+    JOIN v_function_effective_verdict d
+        ON d.artifact_id = ce.artifact_id
+       AND d.entry_va = ce.callee_va
+       AND d.effective_verdict <> 'undecided'
+    WHERE u.effective_verdict = 'undecided'
+      AND d.entry_va <> u.entry_va
+    UNION
+    SELECT
+        u.artifact_id,
+        u.entry_va AS undec_va,
+        d.entry_va AS nbr_va,
+        d.effective_verdict AS nbr_verdict,
+        d.display_name AS nbr_name,
+        'called_by' AS dir
+    FROM v_function_effective_verdict u
+    JOIN call_edges ce
+        ON ce.artifact_id = u.artifact_id
+       AND ce.callee_space = 'ram'
+       AND ce.callee_va = u.entry_va
+       AND ce.edge_kind IN ('direct', 'tail', 'vtable', 'fnptr')
+    JOIN v_function_effective_verdict d
+        ON d.artifact_id = ce.artifact_id
+       AND d.entry_va = ce.caller_va
+       AND d.effective_verdict <> 'undecided'
+    WHERE u.effective_verdict = 'undecided'
+      AND d.entry_va <> u.entry_va
+),
+dedup_nbrs AS (
+    SELECT
+        artifact_id,
+        undec_va,
+        nbr_va,
+        MIN(nbr_verdict) AS nbr_verdict,
+        MIN(nbr_name) AS nbr_name,
+        CASE WHEN COUNT(*) > 1 THEN 'both' ELSE MIN(dir) END AS dir
+    FROM decided_nbrs
+    GROUP BY artifact_id, undec_va, nbr_va
+)
+SELECT
+    u.artifact_id,
+    u.entry_va,
+    u.entry_hex,
+    u.body_bytes,
+    u.triage_bucket,
+    u.effective_subsystem,
+    u.display_name,
+    u.rtti_class,
+    u.island_id,
+    ft.is_ngp_patched,
+    CASE
+        WHEN u.rtti_class <> '' OR EXISTS (
+            SELECT 1 FROM func_strings fs
+            WHERE fs.artifact_id = u.artifact_id AND fs.func_va = u.entry_va
+        ) THEN 1 ELSE 0
+    END AS has_rtti_or_strings,
+    COUNT(*) AS decided_neighbor_count,
+    SUM(CASE WHEN dn.nbr_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential') THEN 1 ELSE 0 END) AS conseq_neighbor_count,
+    SUM(CASE WHEN dn.nbr_verdict IN ('plumbing_irrelevant', 'out_of_scope') THEN 1 ELSE 0 END) AS plumbing_neighbor_count,
+    GROUP_CONCAT(dn.dir || ':' || dn.nbr_name || '[' || dn.nbr_verdict || ']', ', ') AS decided_neighbors,
+    (SELECT GROUP_CONCAT(value, ' | ') FROM (
+        SELECT value FROM func_strings fs
+        WHERE fs.artifact_id = u.artifact_id AND fs.func_va = u.entry_va
+        ORDER BY fs.str_va LIMIT 2
+    )) AS sample_strings
+FROM v_function_effective_verdict u
+JOIN function_triage ft
+    ON ft.artifact_id = u.artifact_id AND ft.entry_va = u.entry_va
+JOIN dedup_nbrs dn
+    ON dn.artifact_id = u.artifact_id AND dn.undec_va = u.entry_va
+WHERE u.effective_verdict = 'undecided'
+GROUP BY u.artifact_id, u.entry_va
+ORDER BY conseq_neighbor_count DESC, decided_neighbor_count DESC, u.body_bytes DESC;
+
 COMMIT;
