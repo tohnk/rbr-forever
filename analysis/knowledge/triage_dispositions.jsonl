@@ -6,20 +6,27 @@
 #   - Every entry MUST cite concrete binary evidence (Ghidra VA / RTTI class / island / imports / strings).
 #   - Never hide uninspected functions inside `plumbing_irrelevant`.
 #   - Functions already at L3/L4 in `symbols.jsonl` are automatically `ported_verified` and MUST NOT
-#     appear as `scope: "function"` rows here (stale entries fail `build_map.py`).
+#     appear in `scope: "function"`, `scope: "function_group"`, or `exclude_vas` (stale entries fail `build_map.py`).
 #
 # Supported JSONL record formats (one JSON object per non-comment line):
-#   1) Single function (default when "scope" is omitted):
+#   1) Single function (default when "scope" is omitted; Pass 2 explicit VA):
 #      {"scope": "function", "artifact_id": "rbr_sse_non4gb", "va": "0x00622a40",
 #       "verdict": "missing_consequential", "subsystem_id": "rendering",
 #       "cluster_ref": "CPC_ImageFilter", "rationale": "Retail filter.rbz post-filter ctor.",
 #       "evidence_ref": "rbr_sse_non4gb:0x00622a40"}
-#   2) RTTI class cluster (expands to all non-L3/L4 in_scope_game/unclassified_app members):
+#   2) Explicit function group (Pass 2 explicit VA list for non-RTTI / giant-island vertical slices; requires cluster_ref):
+#      {"scope": "function_group", "artifact_id": "ngp_dll", "cluster_ref": "ngp_boost_log",
+#       "vas": ["0x10010000", "0x10010100"], "verdict": "plumbing_irrelevant",
+#       "subsystem_id": "physics_ngp", "rationale": "Verified Boost logger helpers.",
+#       "evidence_ref": "ngp_dll:0x10010000,0x10010100"}
+#   3) RTTI class cluster (Pass 1 dynamic expansion over non-L3/L4 active members; optional `roles` from
+#      ["vtable", "ctor_dtor", "private_helper"] and optional `exclude_vas` to leave blocked VAs undecided):
 #      {"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CSomeComWrapper",
-#       "verdict": "plumbing_irrelevant", "rationale": "Pure D3D8 COM wrapper.",
+#       "roles": ["vtable"], "exclude_vas": ["0x00403000"],
+#       "verdict": "plumbing_irrelevant", "rationale": "Pure D3D8 COM vtable boilerplate.",
 #       "evidence_ref": "rbr_sse_non4gb:vtable=0x..."}
-#   3) Call-graph island cluster (expands to all non-L3/L4 in_scope_game/unclassified_app members):
-#      {"scope": "island", "artifact_id": "ngp_dll", "island_id": 42,
+#   4) Call-graph island cluster (Pass 1 dynamic expansion over non-L3/L4 active members; optional `exclude_vas`):
+#      {"scope": "island", "artifact_id": "ngp_dll", "island_id": 42, "exclude_vas": ["0x10020000"],
 #       "verdict": "plumbing_irrelevant", "rationale": "C++ iostream debug logger.",
 #       "evidence_ref": "ngp_dll:island=42"}
 #
