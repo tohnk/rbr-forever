@@ -1803,6 +1803,10 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"Path escapes repository root in {ctx}: {rel_path}")
         return resolved_p
 
+    # 6a. Backfill RAM functions discovered in Ghidra 12.2 headless exports (e.g. vtable-seeded
+    # virtual methods absent from older REA bundles) BEFORE applying curated symbols/claims/gaps.
+    ghidra_backfilled_fns = graph_triage.backfill_ghidra_functions(cur, ROOT, GHIDRA_EXPORTS_DIR, ensure_revision)
+
     # 6b. Curated binary symbol enrichment (analysis/knowledge/symbols.jsonl)
     # Applied BEFORE claim_support resolution so resolved_detail records recovered names.
     symbols = load_jsonl(KNOWLEDGE_DIR / "symbols.jsonl")
@@ -2094,9 +2098,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"| decided={decided_pct:.1f}% decided_rate={conseq_dec} conseq_bounds=[{conseq_min}..{conseq_max}]"
             )
         frontier_cnt = vconn.execute("SELECT COUNT(*) FROM v_l34_frontier").fetchone()[0]
+        dec_1hop_cnt = vconn.execute("SELECT COUNT(*) FROM v_decided_frontier WHERE body_bytes > 128").fetchone()[0]
         ngp_unmapped_cnt = vconn.execute("SELECT COUNT(*) FROM v_unmapped_ngp_targets WHERE triage_bucket = 'in_scope_game'").fetchone()[0]
         rtti_uncov_cnt = vconn.execute("SELECT COUNT(*) FROM v_uncovered_rtti_classes").fetchone()[0]
-        print(f"  Gap queues: v_l34_frontier={frontier_cnt}, v_unmapped_ngp_targets(core)={ngp_unmapped_cnt}, v_uncovered_rtti_classes={rtti_uncov_cnt}")
+        print(f"  Gap queues: v_l34_frontier={frontier_cnt}, v_decided_frontier(>128B)={dec_1hop_cnt}, v_unmapped_ngp_targets(core)={ngp_unmapped_cnt}, v_uncovered_rtti_classes={rtti_uncov_cnt}")
     print("\nFunctions per binary (ram vs external):")
     for row in vconn.execute("SELECT artifact_id, address_space, COUNT(*) FROM functions GROUP BY artifact_id, address_space ORDER BY artifact_id, address_space"):
         print(f"  {row[0]:20} {row[1]:10} {row[2]:>7}")

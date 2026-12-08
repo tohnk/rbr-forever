@@ -14,7 +14,8 @@ Usage:
   python3 -B analysis/tools/map_query.py hooks [--module PAT] [--target VA] [--unmapped]
   python3 -B analysis/tools/map_query.py strings <pattern> [--artifact ART]
   python3 -B analysis/tools/map_query.py fts <query> [--type claim|gap|symbol|subsystem|asset_format|disposition]
-  python3 -B analysis/tools/map_query.py frontier [--kind summary|consequential|l34|ngp|rtti|rtti-partial|islands|gray]
+  python3 -B analysis/tools/map_query.py frontier [--kind summary|consequential|l34|decided-1hop|ngp|rtti|rtti-partial|islands|gray]
+  python3 -B analysis/tools/map_query.py audit-plumbing [--artifact ART] [--cluster SUBSTR] [--min-bytes 64] [--min-fp 2]
   python3 -B analysis/tools/map_query.py sql "<SELECT ...>"
 """
 
@@ -22,7 +23,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -1142,6 +1145,39 @@ def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
             )
         return 0
 
+    if kind == "decided-1hop":
+        conds = ["body_bytes >= ?"]
+        params = [args.min_bytes]
+        if art:
+            conds.append("artifact_id = ?")
+            params.append(art)
+        if args.subsystem:
+            conds.append("effective_subsystem = ?")
+            params.append(args.subsystem)
+        if args.conseq_only:
+            conds.append("conseq_neighbor_count > 0")
+        if args.no_handles_only:
+            conds.append("has_rtti_or_strings = 0")
+        where = "WHERE " + " AND ".join(conds)
+        tot_row = conn.execute(
+            f"SELECT COUNT(*), ROUND(COALESCE(SUM(body_bytes), 0) / 1024.0, 1) FROM v_decided_frontier {where}",
+            params,
+        ).fetchone()
+        params.append(args.limit)
+        rows = conn.execute(f"SELECT * FROM v_decided_frontier {where} LIMIT ?", params).fetchall()
+        print(
+            f"=== 1-Hop Decided Frontier ({len(rows)} shown / {tot_row[0]} matching, {tot_row[1]} KB, min_bytes={args.min_bytes}) ==="
+        )
+        for r in rows:
+            h_tag = "RS" if r["has_rtti_or_strings"] else "--"
+            nbr_preview = _sanitize_preview(r["decided_neighbors"] or "")[:120]
+            print(
+                f"  {r['artifact_id']}:{r['entry_hex']} {r['body_bytes']:>5}B [{h_tag}] "
+                f"nbr={r['decided_neighbor_count']:>2} (conseq={r['conseq_neighbor_count']:>2},plumb={r['plumbing_neighbor_count']:>2}) "
+                f"sub={r['effective_subsystem']:18s} {r['display_name']}  <- {nbr_preview}"
+            )
+        return 0
+
     if kind == "ngp":
         if art and art != "ngp_dll":
             print(f"map_query: --kind ngp only covers ngp_dll (got --artifact {art})", file=sys.stderr)
@@ -1301,6 +1337,260 @@ def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     return 0
 
 
+_FP_ARITH_RE = re.compile(
+    r"\b(?:addss|subss|mulss|divss|sqrtss|addsd|subsd|mulsd|divsd|sqrtsd|"
+    r"addps|subps|mulps|divps|comiss|ucomiss|comisd|ucomisd|"
+    r"fadd|faddp|fsub|fsubp|fsubr|fsubrp|fmul|fmulp|fdiv|fdivp|fdivr|fdivrp|"
+    r"fsqrt|fcom|fcomp|fcompp|fcomi|fcomip|fucom|fucomp|fucompp|fucomi|fucomip|fsin|fcos)\b"
+)
+_GLOBAL_WRITE_RE = re.compile(
+    r"\b(?:mov|movss|movsd|movaps|movups|fst|fstp|fist|fistp|add|sub|inc|dec|or|and|xor)\s+"
+    r"(?:byte|word|dword|qword|xmmword)\s+ptr\s+\[(?:0x)?([0-9a-fA-F]{6,16})\]\s*,"
+)
+_OBJDUMP_ADDR_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s")
+
+
+def audit_plumbing_candidates(
+    conn: sqlite3.Connection,
+    *,
+    artifact: str | None = None,
+    cluster: str | None = None,
+    min_bytes: int = 64,
+    max_bytes: int = 0,
+    min_fp: int = 2,
+    objdump_bin: str = "objdump",
+) -> tuple[int, list[dict[str, Any]]]:
+    """Scan `plumbing_irrelevant` `in_scope_game` functions (including `<3 KB`) for FP arithmetic,
+    writable `.data` global mutations, non-`exe_ref` hooks, and 1-hop consequential neighbors."""
+    conds = [
+        "d.verdict = 'plumbing_irrelevant'",
+        "v.triage_bucket = 'in_scope_game'",
+        "v.body_bytes >= ?",
+    ]
+    params: list[Any] = [min_bytes]
+    if max_bytes > 0:
+        conds.append("v.body_bytes <= ?")
+        params.append(max_bytes)
+    if artifact:
+        conds.append("d.artifact_id = ?")
+        params.append(artifact)
+    if cluster:
+        conds.append("d.cluster_ref LIKE ?")
+        params.append(f"%{cluster}%")
+
+    rows = conn.execute(
+        f"""
+        SELECT d.artifact_id, d.entry_va, v.entry_hex, v.body_bytes,
+               v.effective_subsystem, v.display_name, d.cluster_ref,
+               COALESCE(f.end_va, d.entry_va + v.body_bytes) AS end_va
+        FROM triage_dispositions d
+        JOIN v_function_effective_verdict v
+          ON v.artifact_id = d.artifact_id AND v.entry_va = d.entry_va
+        LEFT JOIN functions f
+          ON f.artifact_id = d.artifact_id AND f.address_space = 'ram' AND f.entry_va = d.entry_va
+        WHERE {' AND '.join(conds)}
+        """,
+        params,
+    ).fetchall()
+    if not rows:
+        return 0, []
+
+    # Pre-index cluster sizes and subsystem fanout for catch-all detection.
+    cluster_stats: dict[tuple[str, str], tuple[int, int]] = {}
+    for art_id, cref, cnt, nsub in conn.execute(
+        """
+        SELECT d.artifact_id, d.cluster_ref, COUNT(*), COUNT(DISTINCT v.effective_subsystem)
+        FROM triage_dispositions d
+        JOIN v_function_effective_verdict v
+          ON v.artifact_id = d.artifact_id AND v.entry_va = d.entry_va
+        WHERE d.verdict = 'plumbing_irrelevant' AND d.cluster_ref <> ''
+        GROUP BY d.artifact_id, d.cluster_ref
+        """
+    ):
+        cluster_stats[(art_id, cref)] = (cnt, nsub)
+
+    # Pre-index non-exe_ref binary hooks targeting candidate functions.
+    hook_counts: dict[tuple[str, int], int] = {}
+    for art_id, fva, cnt in conn.execute(
+        """
+        SELECT target_artifact_id, target_func_va, COUNT(*)
+        FROM binary_hooks
+        WHERE target_func_va IS NOT NULL AND hook_kind <> 'exe_ref'
+        GROUP BY target_artifact_id, target_func_va
+        """
+    ):
+        hook_counts[(art_id, fva)] = cnt
+
+    # Pre-index consequential (ported_verified / ported_unlogged / missing_consequential) 1-hop neighbors.
+    conseq_nbrs: dict[tuple[str, int], int] = {}
+    for art_id, fva, cnt in conn.execute(
+        """
+        WITH c_edges AS (
+            SELECT d.artifact_id, d.entry_va AS pva, n.entry_va AS nva
+            FROM triage_dispositions d
+            JOIN call_edges ce ON ce.artifact_id = d.artifact_id AND ce.caller_va = d.entry_va
+              AND ce.callee_space = 'ram' AND ce.edge_kind IN ('direct', 'tail', 'vtable', 'fnptr')
+            JOIN v_function_effective_verdict n ON n.artifact_id = ce.artifact_id AND n.entry_va = ce.callee_va
+              AND n.effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential')
+            WHERE d.verdict = 'plumbing_irrelevant'
+            UNION
+            SELECT d.artifact_id, d.entry_va AS pva, n.entry_va AS nva
+            FROM triage_dispositions d
+            JOIN call_edges ce ON ce.artifact_id = d.artifact_id AND ce.callee_space = 'ram' AND ce.callee_va = d.entry_va
+              AND ce.edge_kind IN ('direct', 'tail', 'vtable', 'fnptr')
+            JOIN v_function_effective_verdict n ON n.artifact_id = ce.artifact_id AND n.entry_va = ce.caller_va
+              AND n.effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential')
+            WHERE d.verdict = 'plumbing_irrelevant'
+        )
+        SELECT artifact_id, pva, COUNT(DISTINCT nva) FROM c_edges GROUP BY artifact_id, pva
+        """
+    ):
+        conseq_nbrs[(art_id, fva)] = cnt
+
+    # Pre-index writable non-exec segments (.data/.bss) per artifact for global-write checks.
+    writable_segs: dict[str, list[tuple[int, int]]] = {}
+    for art_id, s_start, s_end in conn.execute(
+        "SELECT artifact_id, start_va, end_va FROM segments WHERE writable = 1 AND executable = 0"
+    ):
+        writable_segs.setdefault(art_id, []).append((s_start, s_end))
+
+    art_paths = dict(conn.execute("SELECT id, rel_path FROM artifacts").fetchall())
+    by_art: dict[str, list[sqlite3.Row]] = {}
+    for r in rows:
+        by_art.setdefault(r["artifact_id"], []).append(r)
+
+    fp_counts: dict[tuple[str, int], int] = {}
+    gw_counts: dict[tuple[str, int], int] = {}
+
+    for art_id, rlist in by_art.items():
+        rel = art_paths.get(art_id, "")
+        bin_path = (ROOT / rel) if rel else None
+        if not bin_path or not bin_path.is_file():
+            continue
+        w_ranges = writable_segs.get(art_id, [])
+        # Build sorted non-overlapping range index (preferring function_ranges when present).
+        fn_vas = {r["entry_va"] for r in rlist}
+        range_rows = conn.execute(
+            "SELECT entry_va, start_va, end_va FROM function_ranges WHERE artifact_id = ? ORDER BY start_va",
+            (art_id,),
+        ).fetchall()
+        spans: list[tuple[int, int, int]] = [
+            (rr[1], rr[2], rr[0]) for rr in range_rows if rr[0] in fn_vas
+        ]
+        covered_vas = {sp[2] for sp in spans}
+        for r in rlist:
+            if r["entry_va"] not in covered_vas:
+                spans.append((r["entry_va"], r["end_va"], r["entry_va"]))
+        spans.sort()
+        if not spans:
+            continue
+        try:
+            with subprocess.Popen(
+                [objdump_bin, "-d", "-M", "intel", str(bin_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ) as proc:
+                idx = 0
+                n_spans = len(spans)
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    m = _OBJDUMP_ADDR_RE.match(line)
+                    if not m:
+                        continue
+                    addr = int(m.group(1), 16)
+                    while idx < n_spans and addr >= spans[idx][1]:
+                        idx += 1
+                    if idx >= n_spans:
+                        continue
+                    s_start, s_end, fva = spans[idx]
+                    if s_start <= addr < s_end:
+                        key = (art_id, fva)
+                        if _FP_ARITH_RE.search(line):
+                            fp_counts[key] = fp_counts.get(key, 0) + 1
+                        gm = _GLOBAL_WRITE_RE.search(line)
+                        if gm and w_ranges:
+                            gva = int(gm.group(1), 16)
+                            if any(a <= gva < b for a, b in w_ranges):
+                                gw_counts[key] = gw_counts.get(key, 0) + 1
+        except OSError:
+            continue
+
+    flagged: list[dict[str, Any]] = []
+    for r in rows:
+        key = (r["artifact_id"], r["entry_va"])
+        fp = fp_counts.get(key, 0)
+        gw = gw_counts.get(key, 0)
+        hk = hook_counts.get(key, 0)
+        cn = conseq_nbrs.get(key, 0)
+        csz, csubs = cluster_stats.get((r["artifact_id"], r["cluster_ref"]), (1, 1))
+        mixed_catchall = csz >= 10 and csubs >= 2
+        if hk > 0 or fp >= min_fp or (gw > 0 and (cn > 0 or mixed_catchall)):
+            flagged.append(
+                {
+                    "artifact_id": r["artifact_id"],
+                    "entry_va": r["entry_va"],
+                    "entry_hex": r["entry_hex"],
+                    "body_bytes": r["body_bytes"],
+                    "effective_subsystem": r["effective_subsystem"],
+                    "display_name": r["display_name"],
+                    "cluster_ref": r["cluster_ref"],
+                    "cluster_size": csz,
+                    "cluster_subsystems": csubs,
+                    "mixed_catchall": mixed_catchall,
+                    "fp_ops": fp,
+                    "global_writes": gw,
+                    "non_exeref_hooks": hk,
+                    "conseq_neighbors": cn,
+                }
+            )
+    flagged.sort(
+        key=lambda x: (
+            -(1 if x["non_exeref_hooks"] > 0 else 0),
+            -(1 if x["mixed_catchall"] and (x["fp_ops"] > 0 or x["global_writes"] > 0) else 0),
+            -x["conseq_neighbors"],
+            -x["fp_ops"],
+            -x["global_writes"],
+            -x["body_bytes"],
+        )
+    )
+    return len(rows), flagged
+
+
+def cmd_audit_plumbing(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    art = resolve_artifact(args.artifact)
+    scanned, flagged = audit_plumbing_candidates(
+        conn,
+        artifact=art,
+        cluster=args.cluster,
+        min_bytes=args.min_bytes,
+        max_bytes=args.max_bytes,
+        min_fp=args.min_fp,
+    )
+    print(
+        f"=== Plumbing Anti-Shortcut Audit ({len(flagged)} flagged / {scanned} scanned in_scope_game "
+        f"plumbing_irrelevant fns, min_bytes={args.min_bytes}, max_bytes={args.max_bytes or 'unbounded'}, min_fp={args.min_fp}) ==="
+    )
+    for item in flagged[: args.limit]:
+        tags = []
+        if item["non_exeref_hooks"]:
+            tags.append(f"hooks={item['non_exeref_hooks']}")
+        if item["mixed_catchall"]:
+            tags.append(f"CATCHALL({item['cluster_size']}fns/{item['cluster_subsystems']}subs)")
+        if item["conseq_neighbors"]:
+            tags.append(f"conseq_nbr={item['conseq_neighbors']}")
+        if item["fp_ops"]:
+            tags.append(f"fp={item['fp_ops']}")
+        if item["global_writes"]:
+            tags.append(f"gwrite={item['global_writes']}")
+        print(
+            f"  {item['artifact_id']}:{item['entry_hex']} {item['body_bytes']:>5}B "
+            f"sub={item['effective_subsystem']:18s} [{' '.join(tags)}] "
+            f"{item['display_name']}  cluster={item['cluster_ref']}"
+        )
+    return 0
+
+
 def cmd_sql(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     cur = conn.execute(args.query)
     cols = [d[0] for d in (cur.description or ())]
@@ -1366,12 +1656,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_fr = sub.add_parser("frontier", help="Show Schema v2 coverage summary or gap queues")
     p_fr.add_argument(
         "--kind",
-        choices=("summary", "consequential", "l34", "ngp", "rtti", "rtti-partial", "islands", "gray"),
+        choices=("summary", "consequential", "l34", "decided-1hop", "ngp", "rtti", "rtti-partial", "islands", "gray"),
         default="summary",
     )
     p_fr.add_argument("--artifact", default=None)
     p_fr.add_argument("--subsystem", default=None)
+    p_fr.add_argument("--min-bytes", type=int, default=129, help="Minimum body_bytes for --kind decided-1hop (default: 129)")
+    p_fr.add_argument("--conseq-only", action="store_true", help="Only show rows with >=1 ported_verified/missing_consequential neighbor (--kind decided-1hop)")
+    p_fr.add_argument("--no-handles-only", action="store_true", help="Only show stringless & RTTI-less functions (--kind decided-1hop)")
     p_fr.add_argument("--limit", type=int, default=40)
+
+    p_ap = sub.add_parser(
+        "audit-plumbing",
+        help="Scan plumbing_irrelevant in_scope_game functions (including <3 KB) for FP ops, global writes, hooks, and catch-all leaks",
+    )
+    p_ap.add_argument("--artifact", default=None)
+    p_ap.add_argument("--cluster", default=None, help="Substring filter on cluster_ref")
+    p_ap.add_argument("--min-bytes", type=int, default=64)
+    p_ap.add_argument("--max-bytes", type=int, default=0, help="Upper size bound in bytes (0 = unbounded)")
+    p_ap.add_argument("--min-fp", type=int, default=2, help="Minimum SSE/x87 FP arithmetic/cmp ops to flag")
+    p_ap.add_argument("--limit", type=int, default=60)
 
     p_sql = sub.add_parser("sql", help="Run a read-only SQL query against the recovery map")
     p_sql.add_argument("query", help="Read-only SELECT / WITH query (ATTACH, PRAGMA, writes, and rerbr_* columns denied)")
@@ -1398,6 +1702,7 @@ def main(argv: list[str] | None = None) -> int:
             "strings": cmd_strings,
             "fts": cmd_fts,
             "frontier": cmd_frontier,
+            "audit-plumbing": cmd_audit_plumbing,
             "sql": cmd_sql,
         }
         return dispatch[args.command](conn, args)

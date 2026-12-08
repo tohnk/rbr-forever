@@ -740,12 +740,49 @@ def cmd_unlogged(
     return 0
 
 
-def cmd_stale_refs(root: Path, symbols: list[dict[str, Any]]) -> int:
+def find_unanchored_active_l34(
+    conn: sqlite3.Connection, symbols: list[dict[str, Any]]
+) -> list[tuple[str, str, str]]:
+    """Return active-pool (`in_scope_game`/`unclassified_app`) L3/L4 symbols whose `impl_refs` is empty."""
+    sym_map: dict[tuple[str, int], dict[str, Any]] = {}
+    for sym in symbols:
+        va_raw = sym.get("va")
+        if va_raw is None:
+            continue
+        va = int(va_raw, 16) if isinstance(va_raw, str) else int(va_raw)
+        sym_map[(sym["artifact_id"], va)] = sym
+    rows = conn.execute(
+        """
+        SELECT v.artifact_id, v.entry_va, v.entry_hex, f.coverage_level, f.name
+        FROM v_function_effective_verdict v
+        JOIN functions f
+          ON f.artifact_id = v.artifact_id AND f.address_space = 'ram' AND f.entry_va = v.entry_va
+        WHERE v.effective_verdict = 'ported_verified'
+        ORDER BY v.artifact_id, v.entry_va
+        """
+    ).fetchall()
+    missing: list[tuple[str, str, str]] = []
+    for art_id, va, entry_hex, cov, name in rows:
+        sym = sym_map.get((art_id, va))
+        if not sym or not sym.get("impl_refs"):
+            missing.append((f"{art_id}:{entry_hex}", cov, name))
+    return missing
+
+
+def cmd_stale_refs(
+    root: Path, symbols: list[dict[str, Any]], conn: sqlite3.Connection | None = None
+) -> int:
     stale = find_stale_impl_refs(root, symbols)
-    print(f"=== symbols.jsonl impl_refs check ({len(symbols)} symbols): {len(stale)} stale ===")
+    unanchored = find_unanchored_active_l34(conn, symbols) if conn is not None else []
+    print(
+        f"=== symbols.jsonl impl_refs check ({len(symbols)} symbols): "
+        f"{len(stale)} stale, {len(unanchored)} active L3/L4 missing impl_refs ==="
+    )
     for sym_key, ref, reason in stale:
         print(f"  {sym_key:28s} {reason:28s} {ref}")
-    return 0 if not stale else 1
+    for sym_key, cov, name in unanchored:
+        print(f"  {sym_key:28s} {'active_' + cov + '_empty_impl_refs':28s} {name}")
+    return 0 if (not stale and not unanchored) else 1
 
 
 def cmd_check(errors: list[str], total_files: int) -> int:
@@ -798,7 +835,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "unlogged":
             return cmd_unlogged(modules, db_idx, slice_filter=args.slice, crate_filter=args.crate, limit=args.limit)
         if args.command == "stale-refs":
-            return cmd_stale_refs(ROOT, symbols)
+            return cmd_stale_refs(ROOT, symbols, conn)
         if args.command == "check":
             return cmd_check(errors, len(modules))
         return 2

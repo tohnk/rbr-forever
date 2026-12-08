@@ -3008,5 +3008,380 @@ mod tests {
             self.assertEqual(va_rows.get(("rbr_sse_non4gb", "0x0040babe")), ("helper", 1))
 
 
+class PreWave3HygieneToolingTests(unittest.TestCase):
+    """Discriminating unit tests for vtable-seed backfill, v_decided_frontier,
+    audit-plumbing (<3 KB FP/global-write/hook gate), and active L3/L4 impl_refs gate."""
+
+    @staticmethod
+    def _new_db() -> sqlite3.Connection:
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        return conn
+
+    def test_backfill_ghidra_functions_inserts_new_ram_and_checks_sha256(self) -> None:
+        conn = self._new_db()
+        cur = conn.cursor()
+        sha = "a" * 64
+        cur.execute(
+            "INSERT INTO artifacts (id, kind, rel_path, size_bytes, sha256, arch, bits, role) "
+            "VALUES ('locomotion_dll', 'dll', 'LocoMotion.dll', 1000, ?, 'x86', 32, 'engine_dll')",
+            (sha,),
+        )
+        cur.execute(
+            "INSERT INTO analysis_revisions (id, artifact_id, tool, tool_version) "
+            "VALUES ('rev_orig', 'locomotion_dll', 'rea', '1.0')"
+        )
+        cur.execute(
+            "INSERT INTO functions (artifact_id, revision_id, address_space, entry_va, end_va, size_bytes, name, classification, decompile_status, coverage_level) "
+            "VALUES ('locomotion_dll', 'rev_orig', 'ram', ?, ?, 120, 'my_existing', 'local', 'ok', 'L4')",
+            (0x10001000, 0x10001078),
+        )
+
+        def ensure_rev(art: str, tool: str, ver: str, _sha: str | None) -> str:
+            rid = f"rev_{art}_{tool}_{ver}"
+            cur.execute(
+                "INSERT OR IGNORE INTO analysis_revisions (id, artifact_id, tool, tool_version) VALUES (?, ?, ?, ?)",
+                (rid, art, tool, ver),
+            )
+            return rid
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exp_dir = Path(tmp)
+            payload = {
+                "program": {"sha256": sha, "ghidra_version": "12.2"},
+                "functions": [
+                    {"va": 0x10001000, "name": "FUN_10001000", "body_bytes": 120, "is_external": False, "is_thunk": False},
+                    {
+                        "va": 0x10022E30,
+                        "name": "FUN_10022e30",
+                        "body_bytes": 680,
+                        "ranges": [[0x10022E30, 0x100230D8]],
+                        "is_external": False,
+                        "is_thunk": False,
+                    },
+                    {
+                        "va": 0x100230E0,
+                        "name": "thunk_FUN_10022e30",
+                        "body_bytes": 5,
+                        "is_external": False,
+                        "is_thunk": True,
+                        "thunk_target_va": 0x10022E30,
+                    },
+                    {"va": 0x99990000, "name": "EXT_foo", "body_bytes": 4, "is_external": True, "is_thunk": False},
+                ],
+            }
+            (exp_dir / "locomotion_dll.json").write_text(json.dumps(payload), encoding="utf-8")
+            inserted = graph_triage.backfill_ghidra_functions(cur, Path(tmp), exp_dir, ensure_rev)
+            self.assertEqual(inserted, 2)
+
+            rows = {
+                r["entry_va"]: dict(r)
+                for r in cur.execute(
+                    "SELECT entry_va, end_va, size_bytes, name, classification, thunk_target_va, decompile_status, coverage_level "
+                    "FROM functions WHERE artifact_id = 'locomotion_dll' AND address_space = 'ram'"
+                )
+            }
+            self.assertEqual(set(rows.keys()), {0x10001000, 0x10022E30, 0x100230E0})
+            self.assertEqual(rows[0x10001000]["name"], "my_existing")
+            self.assertEqual(rows[0x10001000]["coverage_level"], "L4")
+            self.assertEqual(rows[0x10022E30]["decompile_status"], "not_attempted")
+            self.assertEqual(rows[0x10022E30]["end_va"], 0x100230D8)
+            self.assertEqual(rows[0x10022E30]["size_bytes"], 680)
+            self.assertEqual(rows[0x100230E0]["classification"], "thunk")
+            self.assertEqual(rows[0x100230E0]["thunk_target_va"], 0x10022E30)
+
+            # SHA-256 mismatch must fail loudly rather than silently backfilling wrong binary
+            payload["program"]["sha256"] = "b" * 64
+            (exp_dir / "locomotion_dll.json").write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                graph_triage.backfill_ghidra_functions(cur, Path(tmp), exp_dir, ensure_rev)
+        conn.close()
+
+    def test_v_decided_frontier_and_cli_filters(self) -> None:
+        conn = self._new_db()
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO artifacts (id, kind, rel_path, size_bytes, sha256, arch, bits, role) "
+            "VALUES ('rbr_sse_non4gb', 'executable', 'RBR.exe', 1000, ?, 'x86', 32, 'target')",
+            ("0" * 64,),
+        )
+        cur.execute("INSERT INTO analysis_revisions (id, artifact_id, tool, tool_version) VALUES ('rev1', 'rbr_sse_non4gb', 'ghidra', '12.2')")
+        cur.execute("INSERT INTO subsystems (id, title, slice_order, description) VALUES ('gameplay_core', 'Gameplay Core', 1, 'desc')")
+
+        fn_specs = [
+            (0x00401000, "ported_anchor", "L4", 400, "", "gameplay_core"),
+            (0x00401100, "missing_anchor", "L2", 350, "", "gameplay_core"),
+            (0x00401200, "plumb_anchor", "L1", 200, "", "gameplay_core"),
+            (0x00402000, "undec_conseq_rtti", "L0", 300, "CWind", "gameplay_core"),
+            (0x00402100, "undec_plumb_nohandle", "L0", 250, "", "gameplay_core"),
+            (0x00402200, "undec_tiny", "L0", 60, "", "gameplay_core"),
+            (0x00402300, "undec_isolated", "L0", 400, "", "gameplay_core"),
+        ]
+        for va, name, cov, sz, rtti_cls, sub in fn_specs:
+            cur.execute(
+                "INSERT INTO functions (artifact_id, revision_id, address_space, entry_va, end_va, size_bytes, name, classification, subsystem_id, decompile_status, coverage_level) "
+                "VALUES ('rbr_sse_non4gb', 'rev1', 'ram', ?, ?, ?, ?, 'local', ?, 'ok', ?)",
+                (va, va + sz, sz, name, sub, cov),
+            )
+            cur.execute(
+                "INSERT INTO function_triage (artifact_id, entry_va, ghidra_name, body_bytes, rtti_class, rtti_role, rtti_domain, display_name, inferred_subsystem, triage_bucket, triage_reason) "
+                "VALUES ('rbr_sse_non4gb', ?, ?, ?, ?, ?, ?, ?, ?, 'in_scope_game', 'test')",
+                (va, name, sz, rtti_cls, "vfn_00" if rtti_cls else "", "gameplay_world" if rtti_cls else "", name, sub),
+            )
+        cur.execute(
+            "INSERT INTO triage_dispositions (artifact_id, entry_va, verdict, cluster_ref, subsystem_id, rationale, evidence_ref) "
+            "VALUES ('rbr_sse_non4gb', ?, 'missing_consequential', '', 'gameplay_core', 'gap', 'ghidra')",
+            (0x00401100,),
+        )
+        cur.execute(
+            "INSERT INTO triage_dispositions (artifact_id, entry_va, verdict, cluster_ref, subsystem_id, rationale, evidence_ref) "
+            "VALUES ('rbr_sse_non4gb', ?, 'plumbing_irrelevant', '', 'gameplay_core', 'plumb', 'ghidra')",
+            (0x00401200,),
+        )
+        edges = [
+            # Mutual bidirectional edge between 0x00402000 and 0x00401000 (must count as 1 decided neighbor, not 2)
+            (0x00401000, 0x00402000),
+            (0x00402000, 0x00401000),
+            # Self-edge on 0x00402000 (must be ignored)
+            (0x00402000, 0x00402000),
+            # Second consequential neighbor: 0x00402000 -> 0x00401100
+            (0x00402000, 0x00401100),
+            # Plumbing-only neighbor: 0x00401200 -> 0x00402100
+            (0x00401200, 0x00402100),
+            # Tiny undecided neighbor: 0x00401000 -> 0x00402200
+            (0x00401000, 0x00402200),
+        ]
+        for caller, callee in edges:
+            cur.execute(
+                "INSERT INTO call_edges (artifact_id, caller_va, callee_space, callee_va, edge_kind) "
+                "VALUES ('rbr_sse_non4gb', ?, 'ram', ?, 'direct')",
+                (caller, callee),
+            )
+
+        view_rows = {r["entry_va"]: dict(r) for r in cur.execute("SELECT * FROM v_decided_frontier")}
+        self.assertEqual(set(view_rows.keys()), {0x00402000, 0x00402100, 0x00402200})
+        self.assertNotIn(0x00402300, view_rows)
+
+        r_conseq = view_rows[0x00402000]
+        self.assertEqual(r_conseq["decided_neighbor_count"], 2)
+        self.assertEqual(r_conseq["conseq_neighbor_count"], 2)
+        self.assertEqual(r_conseq["plumbing_neighbor_count"], 0)
+        self.assertEqual(r_conseq["has_rtti_or_strings"], 1)
+
+        r_plumb = view_rows[0x00402100]
+        self.assertEqual(r_plumb["decided_neighbor_count"], 1)
+        self.assertEqual(r_plumb["conseq_neighbor_count"], 0)
+        self.assertEqual(r_plumb["plumbing_neighbor_count"], 1)
+        self.assertEqual(r_plumb["has_rtti_or_strings"], 0)
+
+        def run_cli(*cli_args: str) -> str:
+            parser = map_query.build_parser()
+            ns = parser.parse_args(["frontier", "--kind", "decided-1hop", *cli_args])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = map_query.cmd_frontier(conn, ns)
+            self.assertEqual(rc, 0)
+            return buf.getvalue()
+
+        out_default = run_cli()
+        self.assertIn("0x00402000", out_default)
+        self.assertIn("0x00402100", out_default)
+        self.assertNotIn("0x00402200", out_default)
+
+        out_conseq = run_cli("--conseq-only")
+        self.assertIn("0x00402000", out_conseq)
+        self.assertNotIn("0x00402100", out_conseq)
+
+        out_no_handles = run_cli("--no-handles-only")
+        self.assertIn("0x00402100", out_no_handles)
+        self.assertNotIn("0x00402000", out_no_handles)
+
+        out_all_sizes = run_cli("--min-bytes", "0")
+        self.assertIn("0x00402200", out_all_sizes)
+        conn.close()
+
+    def test_audit_plumbing_candidates_detects_fp_gwrite_hooks_and_catchalls(self) -> None:
+        conn = self._new_db()
+        cur = conn.cursor()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_bin = t / "fake.exe"
+            fake_bin.write_bytes(b"MZ" + b"\x00" * 64)
+            fake_objdump = t / "stub_objdump.py"
+            fake_objdump.write_text(
+                "\n".join([
+                    "#!/usr/bin/env python3",
+                    "lines = [",
+                    '    "  4aa474:\tf3 0f 59 c1          \tmulss  xmm0,xmm1",',
+                    '    "  4aa478:\tf3 0f 58 c2          \taddss  xmm0,xmm2",',
+                    '    "  4aa47c:\tf3 0f 11 05 10 00 80 00\tmovss  dword ptr [0x800010],xmm0",',
+                    '    "  4bb004:\t31 c0                \txor    eax,eax",',
+                    '    "  4cc004:\t31 c0                \txor    eax,eax",',
+                    '    "  4dd004:\tc7 05 20 00 80 00 01 00 00 00\tmov    dword ptr [0x800020],0x1",',
+                    '    "  4ee004:\tc7 05 20 00 75 00 01 00 00 00\tmov    dword ptr [0x750020],0x1",',
+                    "]",
+                    'print("\\n".join(lines))',
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_objdump, 0o755)
+
+            cur.execute(
+                "INSERT INTO artifacts (id, kind, rel_path, size_bytes, sha256, arch, bits, role) "
+                "VALUES ('rbr_sse_non4gb', 'executable', 'fake.exe', 66, ?, 'x86', 32, 'target')",
+                ("0" * 64,),
+            )
+            cur.execute(
+                "INSERT INTO artifacts (id, kind, rel_path, size_bytes, sha256, arch, bits, role) "
+                "VALUES ('ngp_dll', 'dll', 'NGP.dll', 66, ?, 'x86', 32, 'plugin')",
+                ("1" * 64,),
+            )
+            cur.execute("INSERT INTO analysis_revisions (id, artifact_id, tool, tool_version) VALUES ('rev1', 'rbr_sse_non4gb', 'ghidra', '12.2')")
+            cur.execute("INSERT INTO subsystems (id, title, slice_order, description) VALUES ('gameplay_core', 'Gameplay Core', 1, 'desc')")
+            cur.execute("INSERT INTO subsystems (id, title, slice_order, description) VALUES ('rendering', 'Rendering', 2, 'desc')")
+            # Writable .data (0x800000..0x810000) vs read-only .rdata (0x750000..0x760000)
+            cur.execute(
+                "INSERT INTO segments (artifact_id, revision_id, name, start_va, end_va, readable, writable, executable, initialized) "
+                "VALUES ('rbr_sse_non4gb', 'rev1', '.data', ?, ?, 1, 1, 0, 1)",
+                (0x00800000, 0x00810000),
+            )
+            cur.execute(
+                "INSERT INTO segments (artifact_id, revision_id, name, start_va, end_va, readable, writable, executable, initialized) "
+                "VALUES ('rbr_sse_non4gb', 'rev1', '.rdata', ?, ?, 1, 0, 0, 1)",
+                (0x00750000, 0x00760000),
+            )
+
+            # Consequential neighbor anchor
+            cur.execute(
+                "INSERT INTO functions (artifact_id, revision_id, address_space, entry_va, end_va, size_bytes, name, classification, subsystem_id, decompile_status, coverage_level) "
+                "VALUES ('rbr_sse_non4gb', 'rev1', 'ram', ?, ?, 300, 'conseq_anchor', 'local', 'gameplay_core', 'ok', 'L4')",
+                (0x00401000, 0x0040112C),
+            )
+            cur.execute(
+                "INSERT INTO function_triage (artifact_id, entry_va, ghidra_name, body_bytes, display_name, inferred_subsystem, triage_bucket, triage_reason) "
+                "VALUES ('rbr_sse_non4gb', ?, 'conseq_anchor', 300, 'conseq_anchor', 'gameplay_core', 'in_scope_game', 'test')",
+                (0x00401000,),
+            )
+
+            # 10-function mixed-subsystem catch-all cluster containing 0x004aa470 (<3 KB FP + .data write)
+            plumb_fns = [
+                (0x004AA470, 228, "gameplay_core", "mixed_catchall"),
+                (0x004BB000, 180, "rendering", "clean_cluster"),
+                (0x004CC000, 150, "gameplay_core", "hooked_cluster"),
+                (0x004DD000, 140, "gameplay_core", "gwrite_nbr_cluster"),
+                (0x004EE000, 140, "gameplay_core", "rdata_only_cluster"),
+            ]
+            # Add 9 sibling fillers in `mixed_catchall` spanning a second subsystem (`rendering`)
+            for i in range(9):
+                plumb_fns.append((0x004F0000 + i * 0x40, 40, "rendering", "mixed_catchall"))
+
+            for va, sz, sub, cref in plumb_fns:
+                cur.execute(
+                    "INSERT INTO functions (artifact_id, revision_id, address_space, entry_va, end_va, size_bytes, name, classification, subsystem_id, decompile_status, coverage_level) "
+                    "VALUES ('rbr_sse_non4gb', 'rev1', 'ram', ?, ?, ?, ?, 'local', ?, 'ok', 'L1')",
+                    (va, va + sz, sz, f"FUN_{va:08x}", sub),
+                )
+                cur.execute(
+                    "INSERT INTO function_triage (artifact_id, entry_va, ghidra_name, body_bytes, display_name, inferred_subsystem, triage_bucket, triage_reason) "
+                    "VALUES ('rbr_sse_non4gb', ?, ?, ?, ?, ?, 'in_scope_game', 'test')",
+                    (va, f"FUN_{va:08x}", sz, f"FUN_{va:08x}", sub),
+                )
+                cur.execute(
+                    "INSERT INTO triage_dispositions (artifact_id, entry_va, verdict, cluster_ref, subsystem_id, rationale, evidence_ref) "
+                    "VALUES ('rbr_sse_non4gb', ?, 'plumbing_irrelevant', ?, ?, 'plumb', 'ghidra')",
+                    (va, cref, sub),
+                )
+
+            # Hook on 0x004cc000 and consequential edge into 0x004dd000
+            cur.execute(
+                "INSERT INTO binary_hooks (id, source_artifact_id, target_artifact_id, target_va, target_func_va, hook_kind, status, summary) "
+                "VALUES ('hk_1', 'ngp_dll', 'rbr_sse_non4gb', ?, ?, 'inline_jmp', 'verified', 'test hook')",
+                (0x004CC000, 0x004CC000),
+            )
+            cur.execute(
+                "INSERT INTO call_edges (artifact_id, caller_va, callee_space, callee_va, edge_kind) "
+                "VALUES ('rbr_sse_non4gb', ?, 'ram', ?, 'direct')",
+                (0x00401000, 0x004DD000),
+            )
+
+            with mock.patch.object(map_query, "ROOT", t):
+                scanned, flagged = map_query.audit_plumbing_candidates(
+                    conn, min_bytes=64, max_bytes=3072, min_fp=2, objdump_bin=str(fake_objdump)
+                )
+            self.assertEqual(scanned, 5)
+            flagged_by_va = {item["entry_va"]: item for item in flagged}
+            self.assertEqual(set(flagged_by_va.keys()), {0x004AA470, 0x004CC000, 0x004DD000})
+            # Hooked function must rank #1
+            self.assertEqual(flagged[0]["entry_va"], 0x004CC000)
+            self.assertEqual(flagged_by_va[0x004AA470]["fp_ops"], 2)
+            self.assertEqual(flagged_by_va[0x004AA470]["global_writes"], 1)
+            self.assertTrue(flagged_by_va[0x004AA470]["mixed_catchall"])
+            self.assertEqual(flagged_by_va[0x004DD000]["global_writes"], 1)
+            self.assertEqual(flagged_by_va[0x004DD000]["conseq_neighbors"], 1)
+            self.assertNotIn(0x004BB000, flagged_by_va)
+            self.assertNotIn(0x004EE000, flagged_by_va)
+        conn.close()
+
+    def test_find_unanchored_active_l34_and_stale_refs_gate(self) -> None:
+        conn = self._new_db()
+        cur = conn.cursor()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            rs_file = t / "crates" / "rbr-physics" / "src" / "demo.rs"
+            rs_file.parent.mkdir(parents=True)
+            rs_file.write_text("pub fn real_fn() {}\n", encoding="utf-8")
+
+            for art_id in ("rbr_sse_non4gb", "ngp_dll"):
+                cur.execute(
+                    "INSERT INTO artifacts (id, kind, rel_path, size_bytes, sha256, arch, bits, role) "
+                    "VALUES (?, 'executable', 'x', 100, ?, 'x86', 32, 'target')",
+                    (art_id, "0" * 64),
+                )
+                cur.execute(
+                    "INSERT INTO analysis_revisions (id, artifact_id, tool, tool_version) VALUES (?, ?, 'ghidra', '12.2')",
+                    (f"rev_{art_id}", art_id),
+                )
+            cur.execute("INSERT INTO subsystems (id, title, slice_order, description) VALUES ('physics_ngp', 'Physics', 1, 'desc')")
+
+            for art_id, va, name, bucket in [
+                ("rbr_sse_non4gb", 0x00401000, "anchored_fn", "in_scope_game"),
+                ("rbr_sse_non4gb", 0x00401100, "unanchored_fn", "in_scope_game"),
+                ("ngp_dll", 0x100F49D0, "ngp_installer_fn", "plugin_infra_or_patcher"),
+            ]:
+                cur.execute(
+                    "INSERT INTO functions (artifact_id, revision_id, address_space, entry_va, end_va, size_bytes, name, classification, subsystem_id, decompile_status, coverage_level) "
+                    "VALUES (?, ?, 'ram', ?, ?, 200, ?, 'local', 'physics_ngp', 'ok', 'L4')",
+                    (art_id, f"rev_{art_id}", va, va + 200, name),
+                )
+                cur.execute(
+                    "INSERT INTO function_triage (artifact_id, entry_va, ghidra_name, body_bytes, display_name, inferred_subsystem, triage_bucket, triage_reason) "
+                    "VALUES (?, ?, ?, 200, ?, 'physics_ngp', ?, 'test')",
+                    (art_id, va, name, name, bucket),
+                )
+
+            symbols = [
+                {"artifact_id": "rbr_sse_non4gb", "va": "0x00401000", "name": "anchored_fn", "impl_refs": ["crates/rbr-physics/src/demo.rs::real_fn"]},
+                {"artifact_id": "rbr_sse_non4gb", "va": "0x00401100", "name": "unanchored_fn", "impl_refs": []},
+                {"artifact_id": "ngp_dll", "va": "0x100f49d0", "name": "ngp_installer_fn", "impl_refs": []},
+            ]
+            missing = rust_inventory.find_unanchored_active_l34(conn, symbols)
+            self.assertEqual(missing, [("rbr_sse_non4gb:0x00401100", "L4", "unanchored_fn")])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_fail = rust_inventory.cmd_stale_refs(t, symbols, conn)
+            self.assertEqual(rc_fail, 1)
+            self.assertIn("active_L4_empty_impl_refs", buf.getvalue())
+
+            symbols[1]["impl_refs"] = ["crates/rbr-physics/src/demo.rs::real_fn"]
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc_ok = rust_inventory.cmd_stale_refs(t, symbols, conn)
+            self.assertEqual(rc_ok, 0)
+            self.assertIn("0 stale, 0 active L3/L4 missing impl_refs", buf2.getvalue())
+        conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

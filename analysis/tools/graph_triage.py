@@ -1202,6 +1202,79 @@ def detect_static_lib_bands(
     return bands
 
 
+def backfill_ghidra_functions(
+    cur: sqlite3.Cursor,
+    root: Path,
+    exports_dir: Path,
+    ensure_revision: Callable[[str, str, str, str | None], str],
+) -> int:
+    """Insert any RAM functions discovered in Ghidra 12.2 headless exports (e.g. vtable-seeded
+    virtual methods) that are absent from earlier REA evidence bundles, BEFORE curated
+    symbols.jsonl / claims.jsonl / gaps.jsonl are applied."""
+    if not exports_dir.is_dir():
+        return 0
+    inserted = 0
+    for art_id, _rel_path, _bits in GHIDRA_ARTIFACTS:
+        exp_path = exports_dir / f"{art_id}.json"
+        if not exp_path.is_file():
+            continue
+        d = json.loads(exp_path.read_text(encoding="utf-8"))
+        prog = d["program"]
+        art_row = cur.execute("SELECT sha256 FROM artifacts WHERE id = ?", (art_id,)).fetchone()
+        if not art_row:
+            continue
+        if prog.get("sha256") and prog["sha256"].lower() != art_row[0].lower():
+            raise RuntimeError(f"SHA-256 mismatch for {exp_path}: export={prog['sha256']} vs artifact={art_row[0]}")
+        ghidra_ver = str(prog.get("ghidra_version") or "12.2")
+        rev_id = ensure_revision(art_id, "ghidra_headless", ghidra_ver, prog.get("sha256"))
+        existing = {
+            r[0]
+            for r in cur.execute(
+                "SELECT entry_va FROM functions WHERE artifact_id = ? AND address_space = 'ram'",
+                (art_id,),
+            )
+        }
+        to_insert = []
+        for f in d.get("functions") or []:
+            if f.get("is_external"):
+                continue
+            va = int(f["va"])
+            if va in existing:
+                continue
+            body_bytes = int(f.get("body_bytes") or 0)
+            ranges = f.get("ranges") or []
+            end_va = max((int(r[1]) for r in ranges), default=va + max(body_bytes, 1))
+            cls = "thunk" if f.get("is_thunk") else "local"
+            tva = int(f["thunk_target_va"]) if f.get("is_thunk") and int(f.get("thunk_target_va", -1)) >= 0 else None
+            to_insert.append(
+                (
+                    art_id,
+                    rev_id,
+                    "ram",
+                    va,
+                    end_va,
+                    body_bytes,
+                    f.get("name") or f"FUN_{va:08x}",
+                    cls,
+                    tva,
+                    None,
+                    "not_attempted",
+                    "L0",
+                    "",
+                )
+            )
+        if to_insert:
+            cur.executemany(
+                """INSERT INTO functions
+                   (artifact_id, revision_id, address_space, entry_va, end_va, size_bytes, name,
+                    classification, thunk_target_va, subsystem_id, decompile_status, coverage_level, notes)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                to_insert,
+            )
+            inserted += len(to_insert)
+    return inserted
+
+
 def ingest_ghidra_and_triage(
     cur: sqlite3.Cursor,
     root: Path,
