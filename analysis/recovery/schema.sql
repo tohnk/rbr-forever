@@ -560,6 +560,44 @@ WHERE ft.triage_bucket = 'in_scope_game'
 GROUP BY COALESCE(ft.inferred_subsystem, '(unassigned)')
 ORDER BY core_kb DESC;
 
+-- Effective semantic verdict for every in_scope_game and unclassified_app procedure.
+-- Mutually exclusive partition: ported_verified | ported_unlogged | missing_consequential
+-- | plumbing_irrelevant | out_of_scope | undecided.
+CREATE VIEW v_function_effective_verdict AS
+SELECT
+    ft.artifact_id,
+    ft.entry_va,
+    ft.entry_hex,
+    ft.body_bytes,
+    ft.triage_bucket,
+    ft.triage_reason,
+    ft.display_name,
+    ft.rtti_class,
+    ft.rtti_role,
+    ft.island_id,
+    COALESCE(
+        td.subsystem_id,
+        ft.inferred_subsystem,
+        CASE WHEN ft.triage_bucket = 'unclassified_app' THEN '(unclassified_app)' ELSE '(unassigned)' END
+    ) AS effective_subsystem,
+    CASE
+        WHEN f.coverage_level IN ('L3', 'L4') THEN 'ported_verified'
+        WHEN td.verdict IS NOT NULL THEN td.verdict
+        ELSE 'undecided'
+    END AS effective_verdict,
+    COALESCE(td.cluster_ref, '') AS cluster_ref,
+    COALESCE(td.rationale, '') AS rationale,
+    COALESCE(td.evidence_ref, '') AS evidence_ref
+FROM function_triage ft
+LEFT JOIN functions f
+    ON f.artifact_id = ft.artifact_id
+   AND f.address_space = 'ram'
+   AND f.entry_va = ft.entry_va
+LEFT JOIN triage_dispositions td
+    ON td.artifact_id = ft.artifact_id
+   AND td.entry_va = ft.entry_va
+WHERE ft.triage_bucket IN ('in_scope_game', 'unclassified_app');
+
 CREATE VIEW v_l34_frontier AS
 SELECT
     ft2.artifact_id,
@@ -584,11 +622,14 @@ JOIN function_triage ft2
     ON ft2.artifact_id = ce.artifact_id AND ft2.entry_va = ce.callee_va
 LEFT JOIN functions f2
     ON f2.artifact_id = ce.artifact_id AND f2.address_space = 'ram' AND f2.entry_va = ce.callee_va
+LEFT JOIN triage_dispositions td2
+    ON td2.artifact_id = ft2.artifact_id AND td2.entry_va = ft2.entry_va
 WHERE ce.callee_space = 'ram'
   AND ce.edge_kind IN ('direct', 'tail', 'vtable', 'fnptr')
   AND f1.coverage_level IN ('L3', 'L4')
   AND ft1.triage_bucket = 'in_scope_game'
   AND COALESCE(f2.coverage_level, 'L0') NOT IN ('L3', 'L4')
+  AND td2.entry_va IS NULL
   AND ft2.triage_bucket = 'in_scope_game'
   AND ft2.body_bytes > 128
 GROUP BY ft2.artifact_id, ft2.entry_va
@@ -616,9 +657,13 @@ LEFT JOIN functions f
     ON f.artifact_id = ft.artifact_id
    AND f.address_space = 'ram'
    AND f.entry_va = ft.entry_va
+LEFT JOIN triage_dispositions td
+    ON td.artifact_id = ft.artifact_id
+   AND td.entry_va = ft.entry_va
 WHERE ft.artifact_id = 'rbr_sse_non4gb'
   AND ft.is_ngp_patched = 1
   AND COALESCE(f.coverage_level, 'L0') NOT IN ('L3', 'L4')
+  AND td.entry_va IS NULL
 ORDER BY ft.body_bytes DESC;
 
 CREATE VIEW v_uncovered_rtti_classes AS
@@ -634,6 +679,13 @@ SELECT
 FROM rtti_classes
 WHERE covered_fns = 0
   AND domain NOT IN ('third_party_stl_boost', 'signal_slot_glue', 'out_of_scope_remnant', 'platform_hal', 'ui_menu_hud')
+  AND EXISTS (
+      SELECT 1
+      FROM v_function_effective_verdict v
+      WHERE v.artifact_id = rtti_classes.artifact_id
+        AND v.rtti_class = rtti_classes.demangled_name
+        AND v.effective_verdict = 'undecided'
+  )
 ORDER BY total_own_bytes DESC;
 
 CREATE VIEW v_ngp_core_uncovered AS
@@ -654,9 +706,13 @@ LEFT JOIN functions f
     ON f.artifact_id = ft.artifact_id
    AND f.address_space = 'ram'
    AND f.entry_va = ft.entry_va
+LEFT JOIN triage_dispositions td
+    ON td.artifact_id = ft.artifact_id
+   AND td.entry_va = ft.entry_va
 WHERE ft.artifact_id = 'ngp_dll'
   AND ft.triage_bucket = 'in_scope_game'
   AND COALESCE(f.coverage_level, 'L0') NOT IN ('L3', 'L4')
+  AND td.entry_va IS NULL
 ORDER BY ft.body_bytes DESC;
 
 CREATE VIEW v_gray_zone_audit AS
@@ -666,43 +722,13 @@ SELECT
     ft.body_bytes,
     ft.in_deg,
     ft.out_deg,
+    ft.island_id,
     ft.display_name,
     (SELECT GROUP_CONCAT(value, ' | ') FROM (
         SELECT value FROM func_strings fs
         WHERE fs.artifact_id = ft.artifact_id AND fs.func_va = ft.entry_va
         ORDER BY fs.str_va LIMIT 3
     )) AS sample_strings
-FROM function_triage ft
-WHERE ft.triage_bucket = 'unclassified_app'
-ORDER BY ft.body_bytes DESC;
-
--- Effective semantic verdict for every in_scope_game and unclassified_app procedure.
--- Mutually exclusive partition: ported_verified | ported_unlogged | missing_consequential
--- | plumbing_irrelevant | out_of_scope | undecided.
-CREATE VIEW v_function_effective_verdict AS
-SELECT
-    ft.artifact_id,
-    ft.entry_va,
-    ft.entry_hex,
-    ft.body_bytes,
-    ft.triage_bucket,
-    ft.triage_reason,
-    ft.display_name,
-    ft.rtti_class,
-    ft.island_id,
-    COALESCE(
-        td.subsystem_id,
-        ft.inferred_subsystem,
-        CASE WHEN ft.triage_bucket = 'unclassified_app' THEN '(unclassified_app)' ELSE '(unassigned)' END
-    ) AS effective_subsystem,
-    CASE
-        WHEN f.coverage_level IN ('L3', 'L4') THEN 'ported_verified'
-        WHEN td.verdict IS NOT NULL THEN td.verdict
-        ELSE 'undecided'
-    END AS effective_verdict,
-    COALESCE(td.cluster_ref, '') AS cluster_ref,
-    COALESCE(td.rationale, '') AS rationale,
-    COALESCE(td.evidence_ref, '') AS evidence_ref
 FROM function_triage ft
 LEFT JOIN functions f
     ON f.artifact_id = ft.artifact_id
@@ -711,7 +737,10 @@ LEFT JOIN functions f
 LEFT JOIN triage_dispositions td
     ON td.artifact_id = ft.artifact_id
    AND td.entry_va = ft.entry_va
-WHERE ft.triage_bucket IN ('in_scope_game', 'unclassified_app');
+WHERE ft.triage_bucket = 'unclassified_app'
+  AND COALESCE(f.coverage_level, 'L0') NOT IN ('L3', 'L4')
+  AND td.entry_va IS NULL
+ORDER BY ft.body_bytes DESC;
 
 CREATE VIEW v_consequential_coverage AS
 SELECT
