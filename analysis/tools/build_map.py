@@ -42,7 +42,7 @@ BINS_DIR = ROOT / "out" / "rbr_binaries"
 DB_PATH = ROOT / "analysis" / "recovery" / "index.sqlite"
 TMP_DB_PATH = ROOT / "analysis" / "recovery" / "index.sqlite.tmp"
 
-BUILDER_VERSION = "0.3.0"
+BUILDER_VERSION = "0.4.0"
 
 ARTIFACTS_SPEC = [
     ("rbr_sse_non4gb", "executable", "out/rbr_binaries/vanilla/RichardBurnsRally_SSE.exe", "x86", 32, 0x00400000, "Rally7App.pdb", "Base RBR 1.02 SSE executable (identical to Non4GB)"),
@@ -261,7 +261,136 @@ def populate_knowledge_fts(cur: sqlite3.Cursor, *, unlock_rerbr: bool = False) -
 VALID_DISPOSITION_VERDICTS: frozenset[str] = frozenset(
     {"ported_unlogged", "plumbing_irrelevant", "missing_consequential", "out_of_scope"}
 )
-VALID_DISPOSITION_SCOPES: frozenset[str] = frozenset({"function", "rtti_class", "island"})
+VALID_DISPOSITION_SCOPES: frozenset[str] = frozenset({"function", "function_group", "rtti_class", "island"})
+VALID_RTTI_ROLES: frozenset[str] = frozenset({"vtable", "ctor_dtor", "private_helper"})
+_RTTI_ROLE_ORDER: tuple[str, ...] = ("vtable", "ctor_dtor", "private_helper")
+_COMMON_DISPOSITION_KEYS: frozenset[str] = frozenset(
+    {"scope", "artifact_id", "verdict", "rationale", "subsystem_id", "cluster_ref", "evidence_ref"}
+)
+_SCOPE_ALLOWED_KEYS: dict[str, frozenset[str]] = {
+    "function": _COMMON_DISPOSITION_KEYS | {"va"},
+    "function_group": _COMMON_DISPOSITION_KEYS | {"vas"},
+    "rtti_class": _COMMON_DISPOSITION_KEYS | {"rtti_class", "roles", "exclude_vas"},
+    "island": _COMMON_DISPOSITION_KEYS | {"island_id", "exclude_vas"},
+}
+
+
+def _parse_disposition_va(raw: object, context: str) -> int:
+    """Parse a disposition virtual address (non-negative int or `0x...` hex string)."""
+    if isinstance(raw, bool) or raw is None:
+        raise RuntimeError(f"triage_dispositions.jsonl: invalid VA {raw!r} in {context}")
+    if isinstance(raw, int):
+        va = raw
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s.lower().startswith("0x"):
+            raise RuntimeError(
+                f"triage_dispositions.jsonl: string VA {raw!r} in {context} must use '0x...' hex prefix"
+            )
+        try:
+            va = int(s, 16)
+        except ValueError as err:
+            raise RuntimeError(f"triage_dispositions.jsonl: malformed hex VA {raw!r} in {context}") from err
+    else:
+        raise RuntimeError(
+            f"triage_dispositions.jsonl: invalid VA type {type(raw).__name__} in {context}"
+        )
+    if va < 0:
+        raise RuntimeError(f"triage_dispositions.jsonl: negative VA {va} in {context}")
+    return va
+
+
+def _parse_va_list(raw: object, *, field: str, context: str, allow_empty: bool) -> list[int]:
+    """Parse and deduplicate-check a list of virtual addresses."""
+    if not isinstance(raw, list):
+        raise RuntimeError(f"triage_dispositions.jsonl: {field} in {context} must be a JSON list")
+    if not allow_empty and not raw:
+        raise RuntimeError(f"triage_dispositions.jsonl: {field} in {context} must be non-empty")
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        va = _parse_disposition_va(item, f"{context}.{field}")
+        if va in seen:
+            raise RuntimeError(
+                f"triage_dispositions.jsonl: duplicate VA 0x{va:08x} inside {context}.{field}"
+            )
+        seen.add(va)
+        out.append(va)
+    return out
+
+
+def _parse_rtti_roles(raw: object, context: str) -> list[str] | None:
+    """Validate optional `roles` filter on `scope: rtti_class`."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw:
+        raise RuntimeError(
+            f"triage_dispositions.jsonl: roles in {context} must be a non-empty list from {sorted(VALID_RTTI_ROLES)}"
+        )
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise RuntimeError(f"triage_dispositions.jsonl: invalid role {item!r} in {context}")
+        tok = item.strip()
+        if tok not in VALID_RTTI_ROLES:
+            raise RuntimeError(
+                f"triage_dispositions.jsonl: invalid role {tok!r} in {context} (allowed: {sorted(VALID_RTTI_ROLES)})"
+            )
+        if tok in seen:
+            raise RuntimeError(f"triage_dispositions.jsonl: duplicate role {tok!r} in {context}")
+        seen.add(tok)
+    return [r for r in _RTTI_ROLE_ORDER if r in seen]
+
+
+def _opt_str(row: dict, key: str, context: str) -> str:
+    val = row.get(key)
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        raise RuntimeError(f"triage_dispositions.jsonl: {key} in {context} must be a string")
+    return val.strip()
+
+
+def _validate_explicit_disposition_va(
+    cur: sqlite3.Cursor,
+    art: str,
+    va: int,
+    source_label: str,
+    seen_explicit_keys: dict[tuple[str, int], str],
+) -> None:
+    """Enforce uniqueness, active-bucket membership, and non-L3/L4 freshness for explicit VAs."""
+    key = (art, va)
+    prev_src = seen_explicit_keys.get(key)
+    if prev_src is not None:
+        raise RuntimeError(
+            f"triage_dispositions.jsonl: duplicate explicit disposition for {art}:0x{va:08x} "
+            f"({prev_src} vs {source_label})"
+        )
+    seen_explicit_keys[key] = source_label
+
+    trow = cur.execute(
+        """SELECT ft.triage_bucket, COALESCE(f.coverage_level, 'L0')
+           FROM function_triage ft
+           LEFT JOIN functions f
+             ON f.artifact_id = ft.artifact_id AND f.address_space = 'ram' AND f.entry_va = ft.entry_va
+           WHERE ft.artifact_id = ? AND ft.entry_va = ?""",
+        (art, va),
+    ).fetchone()
+    if trow is None:
+        raise RuntimeError(
+            f"triage_dispositions.jsonl: function not found in function_triage: {art}:0x{va:08x} ({source_label})"
+        )
+    bucket, cov = trow[0], trow[1]
+    if bucket not in ("in_scope_game", "unclassified_app"):
+        raise RuntimeError(
+            f"triage_dispositions.jsonl: {art}:0x{va:08x} ({source_label}) is in bucket {bucket!r} "
+            "(only in_scope_game/unclassified_app eligible)"
+        )
+    if cov in ("L3", "L4"):
+        raise RuntimeError(
+            f"triage_dispositions.jsonl: stale disposition for {art}:0x{va:08x} ({source_label}) "
+            f"already covered at {cov} (remove now that it is ported_verified)"
+        )
 
 
 def apply_claim_subject_coverage(
@@ -292,71 +421,105 @@ def load_triage_dispositions(cur: sqlite3.Cursor, rows: list[dict]) -> int:
     """Validate and load curated Stage 1 semantic dispositions into `triage_dispositions`.
 
     Supports `scope` values:
-      - `function` (default): exact `(artifact_id, va)` row; overrides cluster rules, rejects
-        duplicates, rejects non-active buckets, and rejects functions already at L3/L4.
-      - `rtti_class`: expands over non-L3/L4 `in_scope_game`/`unclassified_app` functions
-        matching `(artifact_id, rtti_class)`.
-      - `island`: expands over non-L3/L4 `in_scope_game`/`unclassified_app` functions
-        matching `(artifact_id, island_id)`.
+      - `rtti_class` (Pass 1 dynamic cluster): expands over non-L3/L4 `in_scope_game`/`unclassified_app`
+        functions matching `(artifact_id, rtti_class)`, with optional `roles` filter
+        (`["vtable"|"ctor_dtor"|"private_helper"]`) and optional `exclude_vas` list.
+      - `island` (Pass 1 dynamic cluster): expands over non-L3/L4 `in_scope_game`/`unclassified_app`
+        functions matching `(artifact_id, island_id)`, with optional `exclude_vas` list.
+      - `function_group` (Pass 2 explicit VA list): explicit non-empty `vas` list with required
+        `cluster_ref`; overrides Pass-1 clusters, rejects duplicates/non-active buckets/L3-L4.
+      - `function` (Pass 2 explicit single VA, default): exact `(artifact_id, va)` row; overrides
+        Pass-1 clusters, rejects duplicates (including vs `function_group`), non-active buckets,
+        and functions already at L3/L4.
     """
     if not rows:
         return 0
 
-    cluster_entries: list[dict] = []
-    func_entries: list[dict] = []
+    cluster_entries: list[tuple[int, dict]] = []
+    group_entries: list[tuple[int, dict]] = []
+    func_entries: list[tuple[int, dict]] = []
     for idx, row in enumerate(rows, 1):
-        scope = str(row.get("scope", "function")).strip()
+        if not isinstance(row, dict):
+            raise RuntimeError(f"triage_dispositions.jsonl row #{idx}: expected JSON object")
+        row_label = f"row #{idx}"
+        raw_scope = row.get("scope", "function")
+        scope = raw_scope.strip() if isinstance(raw_scope, str) else ""
         if scope not in VALID_DISPOSITION_SCOPES:
-            raise RuntimeError(f"triage_dispositions.jsonl row #{idx}: invalid scope {scope!r}")
-        verdict = str(row.get("verdict", "")).strip()
+            raise RuntimeError(f"triage_dispositions.jsonl {row_label}: invalid scope {raw_scope!r}")
+        unknown_keys = sorted(set(row.keys()) - _SCOPE_ALLOWED_KEYS[scope])
+        if unknown_keys:
+            raise RuntimeError(
+                f"triage_dispositions.jsonl {row_label} (scope={scope}): unsupported/misplaced keys {unknown_keys}"
+            )
+        verdict = _opt_str(row, "verdict", row_label)
         if verdict not in VALID_DISPOSITION_VERDICTS:
-            raise RuntimeError(f"triage_dispositions.jsonl row #{idx}: invalid verdict {verdict!r}")
-        rationale = str(row.get("rationale", "")).strip()
+            raise RuntimeError(f"triage_dispositions.jsonl {row_label}: invalid verdict {row.get('verdict')!r}")
+        rationale = _opt_str(row, "rationale", row_label)
         if not rationale:
-            raise RuntimeError(f"triage_dispositions.jsonl row #{idx}: empty rationale")
-        art = str(row.get("artifact_id", "")).strip()
+            raise RuntimeError(f"triage_dispositions.jsonl {row_label}: empty rationale")
+        art = _opt_str(row, "artifact_id", row_label)
         if not art:
-            raise RuntimeError(f"triage_dispositions.jsonl row #{idx}: missing artifact_id")
+            raise RuntimeError(f"triage_dispositions.jsonl {row_label}: missing artifact_id")
+        # Validate optional string fields upfront so JSON null/non-string never turns into "None"
+        _opt_str(row, "subsystem_id", row_label)
+        _opt_str(row, "cluster_ref", row_label)
+        _opt_str(row, "evidence_ref", row_label)
         if scope == "function":
-            func_entries.append(row)
+            func_entries.append((idx, row))
+        elif scope == "function_group":
+            group_entries.append((idx, row))
         else:
-            cluster_entries.append(row)
+            cluster_entries.append((idx, row))
 
-    # Resolved map: (artifact_id, entry_va) -> (verdict, cluster_ref, subsystem_id, rationale, evidence_ref)
-    resolved: dict[tuple[str, int], tuple[str, str, str | None, str, str]] = {}
-
-    # Pass 1: expand cluster-scoped rules (`rtti_class`, `island`)
-    for row in cluster_entries:
+    # Pass 1: expand dynamic cluster-scoped rules (`rtti_class`, `island`)
+    cluster_resolved: dict[tuple[str, int], tuple[str, str, str | None, str, str]] = {}
+    cluster_excluded: dict[tuple[str, int], str] = {}
+    for idx, row in cluster_entries:
         scope = str(row["scope"]).strip()
-        art = str(row["artifact_id"]).strip()
-        verdict = str(row["verdict"]).strip()
-        sub = row.get("subsystem_id")
-        sub_id = str(sub).strip() if sub else None
-        rationale = str(row["rationale"]).strip()
-        ev_ref = str(row.get("evidence_ref", "")).strip()
+        art = _opt_str(row, "artifact_id", f"row #{idx}")
+        verdict = _opt_str(row, "verdict", f"row #{idx}")
+        sub_s = _opt_str(row, "subsystem_id", f"row #{idx}")
+        sub_id = sub_s or None
+        rationale = _opt_str(row, "rationale", f"row #{idx}")
+        ev_ref = _opt_str(row, "evidence_ref", f"row #{idx}")
+        row_ctx = f"row #{idx} ({art})"
 
         if scope == "rtti_class":
-            rtti_cls = str(row.get("rtti_class", "")).strip()
+            rtti_cls = _opt_str(row, "rtti_class", row_ctx)
             if not rtti_cls:
-                raise RuntimeError(f"triage_dispositions.jsonl: rtti_class scope missing rtti_class for {art}")
-            cluster_ref = str(row.get("cluster_ref", "")).strip() or f"rtti:{rtti_cls}"
+                raise RuntimeError(f"triage_dispositions.jsonl: rtti_class scope missing rtti_class for {row_ctx}")
+            roles = _parse_rtti_roles(row.get("roles"), f"{row_ctx} rtti:{rtti_cls}")
+            role_suffix = f"[{','.join(roles)}]" if roles else ""
+            cluster_ref = _opt_str(row, "cluster_ref", row_ctx) or f"rtti:{rtti_cls}{role_suffix}"
+            role_clauses: list[str] = []
+            if roles:
+                if "vtable" in roles:
+                    role_clauses.append("ft.rtti_role LIKE 'vfn_%'")
+                if "ctor_dtor" in roles:
+                    role_clauses.append("ft.rtti_role = 'ctor_dtor'")
+                if "private_helper" in roles:
+                    role_clauses.append("ft.rtti_role = 'private_helper'")
+            role_sql = f" AND ({' OR '.join(role_clauses)})" if role_clauses else ""
             members = cur.execute(
-                """SELECT ft.entry_va
-                   FROM function_triage ft
-                   LEFT JOIN functions f
-                     ON f.artifact_id = ft.artifact_id AND f.address_space = 'ram' AND f.entry_va = ft.entry_va
-                   WHERE ft.artifact_id = ?
-                     AND ft.rtti_class = ?
-                     AND ft.triage_bucket IN ('in_scope_game', 'unclassified_app')
-                     AND COALESCE(f.coverage_level, 'L0') NOT IN ('L3', 'L4')
-                   ORDER BY ft.entry_va""",
+                f"""SELECT ft.entry_va
+                    FROM function_triage ft
+                    LEFT JOIN functions f
+                      ON f.artifact_id = ft.artifact_id AND f.address_space = 'ram' AND f.entry_va = ft.entry_va
+                    WHERE ft.artifact_id = ?
+                      AND ft.rtti_class = ?{role_sql}
+                      AND ft.triage_bucket IN ('in_scope_game', 'unclassified_app')
+                      AND COALESCE(f.coverage_level, 'L0') NOT IN ('L3', 'L4')
+                    ORDER BY ft.entry_va""",
                 (art, rtti_cls),
             ).fetchall()
         else:
-            if "island_id" not in row or row["island_id"] is None:
-                raise RuntimeError(f"triage_dispositions.jsonl: island scope missing island_id for {art}")
-            island_id = int(row["island_id"])
-            cluster_ref = str(row.get("cluster_ref", "")).strip() or f"island:{island_id}"
+            raw_isl = row.get("island_id")
+            if raw_isl is None or isinstance(raw_isl, bool) or not isinstance(raw_isl, int) or raw_isl < 1:
+                raise RuntimeError(
+                    f"triage_dispositions.jsonl: island scope requires positive integer island_id for {row_ctx}"
+                )
+            island_id = raw_isl
+            cluster_ref = _opt_str(row, "cluster_ref", row_ctx) or f"island:{island_id}"
             members = cur.execute(
                 """SELECT ft.entry_va
                    FROM function_triage ft
@@ -370,61 +533,91 @@ def load_triage_dispositions(cur: sqlite3.Cursor, rows: list[dict]) -> int:
                 (art, island_id),
             ).fetchall()
 
-        if not members:
-            raise RuntimeError(
-                f"triage_dispositions.jsonl: cluster {art}:{cluster_ref} matched 0 eligible non-L3/L4 functions"
+        exclude_vas: list[int] = []
+        if row.get("exclude_vas") is not None:
+            exclude_vas = _parse_va_list(
+                row["exclude_vas"], field="exclude_vas", context=f"{art}:{cluster_ref}", allow_empty=True
             )
-        for (va,) in members:
-            key = (art, int(va))
-            prev = resolved.get(key)
+
+        eligible_vas = [int(va) for (va,) in members]
+        eligible_set = set(eligible_vas)
+        for ex_va in exclude_vas:
+            if ex_va not in eligible_set:
+                raise RuntimeError(
+                    f"triage_dispositions.jsonl: exclude_vas entry {art}:0x{ex_va:08x} in {cluster_ref} "
+                    "is not an eligible non-L3/L4 member of this cluster (typo, wrong role, or already L3/L4)"
+                )
+
+        exclude_set = set(exclude_vas)
+        remaining = [va for va in eligible_vas if va not in exclude_set]
+        if not remaining:
+            suffix = " after exclude_vas" if exclude_set else ""
+            raise RuntimeError(
+                f"triage_dispositions.jsonl: cluster {art}:{cluster_ref} matched 0 eligible non-L3/L4 functions{suffix}"
+            )
+
+        for ex_va in exclude_vas:
+            cluster_excluded.setdefault((art, ex_va), cluster_ref)
+
+        for va in remaining:
+            key = (art, va)
+            prev = cluster_resolved.get(key)
             if prev is not None and prev[0] != verdict:
                 raise RuntimeError(
                     f"triage_dispositions.jsonl: conflicting cluster verdicts for {art}:0x{va:08x}: "
                     f"{prev[1]}={prev[0]} vs {cluster_ref}={verdict}"
                 )
             if prev is None:
-                resolved[key] = (verdict, cluster_ref, sub_id, rationale, ev_ref)
+                cluster_resolved[key] = (verdict, cluster_ref, sub_id, rationale, ev_ref)
 
-    # Pass 2: validate and apply exact `function`-scoped rules (override any cluster rule)
-    seen_fn_keys: set[tuple[str, int]] = set()
-    for row in func_entries:
-        art = str(row["artifact_id"]).strip()
+    # Order-independent symmetric check: a VA explicitly excluded by one Pass-1 cluster
+    # must not be silently claimed by another Pass-1 cluster.
+    for key, ex_ref in sorted(cluster_excluded.items()):
+        claimed = cluster_resolved.get(key)
+        if claimed is not None:
+            raise RuntimeError(
+                f"triage_dispositions.jsonl: conflicting cluster exclusion for {key[0]}:0x{key[1]:08x}: "
+                f"excluded by {ex_ref} but claimed by {claimed[1]}={claimed[0]}"
+            )
+
+    # Pass 2: validate and apply explicit VA rules (`function_group` and `function`; override Pass-1 clusters)
+    resolved: dict[tuple[str, int], tuple[str, str, str | None, str, str]] = dict(cluster_resolved)
+    seen_explicit_keys: dict[tuple[str, int], str] = {}
+
+    for idx, row in group_entries:
+        row_label = f"row #{idx}"
+        art = _opt_str(row, "artifact_id", row_label)
+        cluster_ref = _opt_str(row, "cluster_ref", row_label)
+        if not cluster_ref:
+            raise RuntimeError(
+                f"triage_dispositions.jsonl {row_label}: function_group scope requires non-empty cluster_ref for {art}"
+            )
+        vas = _parse_va_list(
+            row.get("vas"), field="vas", context=f"{row_label} ({art}:{cluster_ref})", allow_empty=False
+        )
+        verdict = _opt_str(row, "verdict", row_label)
+        sub_id = _opt_str(row, "subsystem_id", row_label) or None
+        rationale = _opt_str(row, "rationale", row_label)
+        ev_ref = _opt_str(row, "evidence_ref", row_label)
+        src_lbl = f"function_group:{cluster_ref}"
+        for va in vas:
+            _validate_explicit_disposition_va(cur, art, va, src_lbl, seen_explicit_keys)
+            resolved[(art, va)] = (verdict, cluster_ref, sub_id, rationale, ev_ref)
+
+    for idx, row in func_entries:
+        row_label = f"row #{idx}"
+        art = _opt_str(row, "artifact_id", row_label)
         raw_va = row.get("va")
         if raw_va is None:
-            raise RuntimeError(f"triage_dispositions.jsonl: function scope missing va for {art}")
-        va = int(raw_va, 16) if isinstance(raw_va, str) else int(raw_va)
-        key = (art, va)
-        if key in seen_fn_keys:
-            raise RuntimeError(f"triage_dispositions.jsonl: duplicate function disposition for {art}:0x{va:08x}")
-        seen_fn_keys.add(key)
-
-        trow = cur.execute(
-            """SELECT ft.triage_bucket, COALESCE(f.coverage_level, 'L0')
-               FROM function_triage ft
-               LEFT JOIN functions f
-                 ON f.artifact_id = ft.artifact_id AND f.address_space = 'ram' AND f.entry_va = ft.entry_va
-               WHERE ft.artifact_id = ? AND ft.entry_va = ?""",
-            (art, va),
-        ).fetchone()
-        if trow is None:
-            raise RuntimeError(f"triage_dispositions.jsonl: function not found in function_triage: {art}:0x{va:08x}")
-        bucket, cov = trow[0], trow[1]
-        if bucket not in ("in_scope_game", "unclassified_app"):
-            raise RuntimeError(
-                f"triage_dispositions.jsonl: {art}:0x{va:08x} is in bucket {bucket!r} (only in_scope_game/unclassified_app eligible)"
-            )
-        if cov in ("L3", "L4"):
-            raise RuntimeError(
-                f"triage_dispositions.jsonl: stale disposition for {art}:0x{va:08x} already covered at {cov} (remove now that it is ported_verified)"
-            )
-
-        verdict = str(row["verdict"]).strip()
-        cluster_ref = str(row.get("cluster_ref", "")).strip()
-        sub = row.get("subsystem_id")
-        sub_id = str(sub).strip() if sub else None
-        rationale = str(row["rationale"]).strip()
-        ev_ref = str(row.get("evidence_ref", "")).strip()
-        resolved[key] = (verdict, cluster_ref, sub_id, rationale, ev_ref)
+            raise RuntimeError(f"triage_dispositions.jsonl {row_label}: function scope missing va for {art}")
+        va = _parse_disposition_va(raw_va, f"{row_label} ({art})")
+        _validate_explicit_disposition_va(cur, art, va, "function", seen_explicit_keys)
+        verdict = _opt_str(row, "verdict", row_label)
+        cluster_ref = _opt_str(row, "cluster_ref", row_label)
+        sub_id = _opt_str(row, "subsystem_id", row_label) or None
+        rationale = _opt_str(row, "rationale", row_label)
+        ev_ref = _opt_str(row, "evidence_ref", row_label)
+        resolved[(art, va)] = (verdict, cluster_ref, sub_id, rationale, ev_ref)
 
     for (art, va) in sorted(resolved):
         verdict, cluster_ref, sub_id, rationale, ev_ref = resolved[(art, va)]
@@ -1410,28 +1603,29 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {row[0]:20} fns={row[1]:>5}  kb={row[2]:>6.1f}  >128B={row[3]:>4}  L3/L4={row[4]:>3} ({row[5]:>5.1f} KB / {row[6]:>4.1f}%)")
         cc = vconn.execute(
             """SELECT
-                   ROUND(SUM(CASE WHEN effective_verdict = 'ported_verified' THEN body_bytes ELSE 0 END)/1024.0, 1),
-                   ROUND(SUM(CASE WHEN effective_verdict = 'ported_unlogged' THEN body_bytes ELSE 0 END)/1024.0, 1),
-                   ROUND(SUM(CASE WHEN effective_verdict = 'missing_consequential' THEN body_bytes ELSE 0 END)/1024.0, 1),
-                   ROUND(SUM(CASE WHEN effective_verdict = 'plumbing_irrelevant' THEN body_bytes ELSE 0 END)/1024.0, 1),
-                   ROUND(SUM(CASE WHEN effective_verdict = 'out_of_scope' THEN body_bytes ELSE 0 END)/1024.0, 1),
-                   ROUND(SUM(CASE WHEN effective_verdict = 'undecided' THEN body_bytes ELSE 0 END)/1024.0, 1),
+                   SUM(CASE WHEN effective_verdict = 'ported_verified' THEN body_bytes ELSE 0 END),
+                   SUM(CASE WHEN effective_verdict = 'ported_unlogged' THEN body_bytes ELSE 0 END),
+                   SUM(CASE WHEN effective_verdict = 'missing_consequential' THEN body_bytes ELSE 0 END),
+                   SUM(CASE WHEN effective_verdict = 'plumbing_irrelevant' THEN body_bytes ELSE 0 END),
+                   SUM(CASE WHEN effective_verdict = 'out_of_scope' THEN body_bytes ELSE 0 END),
+                   SUM(CASE WHEN effective_verdict = 'undecided' THEN body_bytes ELSE 0 END),
                    SUM(CASE WHEN effective_verdict = 'undecided' AND body_bytes > 128 THEN 1 ELSE 0 END),
-                   ROUND(SUM(CASE WHEN effective_verdict = 'undecided' AND body_bytes > 128 THEN body_bytes ELSE 0 END)/1024.0, 1),
-                   ROUND(SUM(body_bytes)/1024.0, 1)
+                   SUM(CASE WHEN effective_verdict = 'undecided' AND body_bytes > 128 THEN body_bytes ELSE 0 END),
+                   SUM(body_bytes)
                FROM v_function_effective_verdict"""
         ).fetchone()
         if cc and cc[8]:
-            decided_kb = cc[8] - cc[5]
-            decided_pct = 100.0 * decided_kb / cc[8]
-            conseq_den = cc[0] + cc[1] + cc[2]
-            min_den = conseq_den + cc[5]
-            conseq_max = f"{100.0 * (cc[0] + cc[1]) / conseq_den:.1f}%" if conseq_den > 0 else "n/a"
-            conseq_min = f"{100.0 * (cc[0] + cc[1]) / min_den:.1f}%" if min_den > 0 else "n/a"
+            ver_b, unlog_b, miss_b, plumb_b, oos_b, undec_b, undec_gt128_fns, undec_gt128_b, tot_b = cc
+            decided_pct = 100.0 * (tot_b - undec_b) / tot_b
+            conseq_den = ver_b + unlog_b + miss_b
+            min_den = conseq_den + undec_b
+            conseq_max = f"{100.0 * (ver_b + unlog_b) / conseq_den:.1f}%" if conseq_den > 0 else "n/a"
+            conseq_min = f"{100.0 * (ver_b + unlog_b) / min_den:.1f}%" if min_den > 0 else "n/a"
             print(
-                f"  Consequential triage (in_scope_game + unclassified_app = {cc[8]:.1f} KB): "
-                f"verified={cc[0]:.1f}KB unlogged={cc[1]:.1f}KB missing={cc[2]:.1f}KB "
-                f"plumbing={cc[3]:.1f}KB oos={cc[4]:.1f}KB undecided={cc[5]:.1f}KB (>128B: {cc[6]} fns / {cc[7]:.1f}KB) "
+                f"  Consequential triage (in_scope_game + unclassified_app = {tot_b / 1024.0:.1f} KB): "
+                f"verified={ver_b / 1024.0:.1f}KB unlogged={unlog_b / 1024.0:.1f}KB missing={miss_b / 1024.0:.1f}KB "
+                f"plumbing={plumb_b / 1024.0:.1f}KB oos={oos_b / 1024.0:.1f}KB undecided={undec_b / 1024.0:.1f}KB "
+                f"(>128B: {undec_gt128_fns} fns / {undec_gt128_b / 1024.0:.1f}KB) "
                 f"| decided={decided_pct:.1f}% conseq_bounds=[{conseq_min}..{conseq_max}]"
             )
         frontier_cnt = vconn.execute("SELECT COUNT(*) FROM v_l34_frontier").fetchone()[0]

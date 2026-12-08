@@ -14,7 +14,7 @@ Usage:
   python3 -B analysis/tools/map_query.py hooks [--module PAT] [--target VA] [--unmapped]
   python3 -B analysis/tools/map_query.py strings <pattern> [--artifact ART]
   python3 -B analysis/tools/map_query.py fts <query> [--type claim|gap|symbol|subsystem|asset_format|disposition]
-  python3 -B analysis/tools/map_query.py frontier [--kind summary|consequential|l34|ngp|rtti|gray]
+  python3 -B analysis/tools/map_query.py frontier [--kind summary|consequential|l34|ngp|rtti|rtti-partial|islands|gray]
   python3 -B analysis/tools/map_query.py sql "<SELECT ...>"
 """
 
@@ -154,6 +154,12 @@ def _fmt_va(va: int | None) -> str:
     if va is None:
         return "-"
     return f"0x{va:08x}"
+
+
+def _sanitize_preview(text: str | None) -> str:
+    if not text:
+        return ""
+    return text.replace("\r", "\\r").replace("\n", "\\n")
 
 
 def _resolve_func_matches(conn: sqlite3.Connection, art: str | None, va: int) -> list[sqlite3.Row]:
@@ -529,10 +535,13 @@ def cmd_outline(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
                        COALESCE(ft.in_deg, 0) AS in_deg,
                        COALESCE(ft.triage_bucket, '') AS bucket,
                        COALESCE(ft.is_ngp_patched, 0) AS patched,
-                       COALESCE(ft.rtti_class, '') AS rtti_class
+                       COALESCE(ft.rtti_class, '') AS rtti_class,
+                       COALESCE(td.verdict, '') AS disposition
                 FROM functions f
                 LEFT JOIN function_triage ft
                   ON ft.artifact_id = f.artifact_id AND ft.entry_va = f.entry_va
+                LEFT JOIN triage_dispositions td
+                  ON td.artifact_id = f.artifact_id AND td.entry_va = f.entry_va
                 WHERE f.artifact_id = ? AND f.address_space = 'ram' AND f.entry_va = ?
                 """,
                 (a, fva),
@@ -576,9 +585,10 @@ def cmd_outline(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
 
         shared = depth > 0 and m["in_deg"] > args.max_callers
         shared_tag = f" [shared in_deg={m['in_deg']}]" if shared else ""
+        disp_tag = f" disp={m['disposition']}" if m["disposition"] else ""
         print(
             f"{indent}{prefix}{_fmt_va(fva)} {m['display_name']} "
-            f"[{m['coverage_level']} {m['body_bytes']}B {m['bucket'] or '-'}]{tag}{shared_tag}{hint_s}"
+            f"[{m['coverage_level']} {m['body_bytes']}B {m['bucket'] or '-'}{disp_tag}]{tag}{shared_tag}{hint_s}"
         )
         if shared or depth >= args.depth:
             return
@@ -625,6 +635,7 @@ def cmd_class(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         params,
     ).fetchall()
     print(f"Matched {len(rows)} RTTI classes (limit={args.limit}):")
+    shown_priv_classes: set[tuple[str, str]] = set()
     for r in rows:
         print(
             f"  {r['artifact_id']}:{r['vtable_hex']}  {r['demangled_name']}  "
@@ -633,17 +644,98 @@ def cmd_class(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         )
         if args.methods:
             ctors = conn.execute(
-                "SELECT func_va FROM class_ctors WHERE artifact_id = ? AND vtable_va = ? ORDER BY func_va",
+                """
+                SELECT cc.func_va,
+                       COALESCE(f.coverage_level, 'L0') AS cov,
+                       COALESCE(ft.body_bytes, f.size_bytes, 0) AS body_bytes,
+                       COALESCE(ft.triage_bucket, '-') AS bucket,
+                       COALESCE(ft.rtti_role, '-') AS rtti_role,
+                       COALESCE(ft.display_name, f.name, '') AS display_name,
+                       CASE
+                           WHEN f.coverage_level IN ('L3', 'L4') THEN 'ported_verified'
+                           WHEN td.verdict IS NOT NULL THEN td.verdict
+                           WHEN ft.triage_bucket IN ('in_scope_game', 'unclassified_app') THEN 'undecided'
+                           ELSE '-'
+                       END AS verdict
+                FROM class_ctors cc
+                LEFT JOIN functions f
+                  ON f.artifact_id = cc.artifact_id AND f.address_space = 'ram' AND f.entry_va = cc.func_va
+                LEFT JOIN function_triage ft
+                  ON ft.artifact_id = cc.artifact_id AND ft.entry_va = cc.func_va
+                LEFT JOIN triage_dispositions td
+                  ON td.artifact_id = cc.artifact_id AND td.entry_va = cc.func_va
+                WHERE cc.artifact_id = ? AND cc.vtable_va = ?
+                ORDER BY cc.func_va
+                """,
                 (r["artifact_id"], r["vtable_va"]),
             ).fetchall()
             for c in ctors:
-                print(f"      ctor {_fmt_va(c['func_va'])}")
+                print(
+                    f"      ctor {_fmt_va(c['func_va'])}  "
+                    f"[{c['cov']} {c['verdict']} {c['body_bytes']}B {c['bucket']} {c['rtti_role']}] {c['display_name']}".rstrip()
+                )
             slots = conn.execute(
-                "SELECT slot_idx, func_va FROM vtable_slots WHERE artifact_id = ? AND vtable_va = ? ORDER BY slot_idx",
+                """
+                SELECT vs.slot_idx, vs.func_va,
+                       COALESCE(f.coverage_level, 'L0') AS cov,
+                       COALESCE(ft.body_bytes, f.size_bytes, 0) AS body_bytes,
+                       COALESCE(ft.triage_bucket, '-') AS bucket,
+                       COALESCE(ft.rtti_role, '-') AS rtti_role,
+                       COALESCE(ft.display_name, f.name, '') AS display_name,
+                       CASE
+                           WHEN f.coverage_level IN ('L3', 'L4') THEN 'ported_verified'
+                           WHEN td.verdict IS NOT NULL THEN td.verdict
+                           WHEN ft.triage_bucket IN ('in_scope_game', 'unclassified_app') THEN 'undecided'
+                           ELSE '-'
+                       END AS verdict
+                FROM vtable_slots vs
+                LEFT JOIN functions f
+                  ON f.artifact_id = vs.artifact_id AND f.address_space = 'ram' AND f.entry_va = vs.func_va
+                LEFT JOIN function_triage ft
+                  ON ft.artifact_id = vs.artifact_id AND ft.entry_va = vs.func_va
+                LEFT JOIN triage_dispositions td
+                  ON td.artifact_id = vs.artifact_id AND td.entry_va = vs.func_va
+                WHERE vs.artifact_id = ? AND vs.vtable_va = ?
+                ORDER BY vs.slot_idx
+                """,
                 (r["artifact_id"], r["vtable_va"]),
             ).fetchall()
             for s in slots:
-                print(f"      vfn[{s['slot_idx']:02d}] {_fmt_va(s['func_va'])}")
+                print(
+                    f"      vfn[{s['slot_idx']:02d}] {_fmt_va(s['func_va'])}  "
+                    f"[{s['cov']} {s['verdict']} {s['body_bytes']}B {s['bucket']} {s['rtti_role']}] {s['display_name']}".rstrip()
+                )
+            cls_key = (r["artifact_id"], r["demangled_name"])
+            if cls_key not in shown_priv_classes:
+                shown_priv_classes.add(cls_key)
+                privs = conn.execute(
+                    """
+                    SELECT ft.entry_va,
+                           COALESCE(f.coverage_level, 'L0') AS cov,
+                           ft.body_bytes,
+                           ft.triage_bucket AS bucket,
+                           ft.display_name,
+                           CASE
+                               WHEN f.coverage_level IN ('L3', 'L4') THEN 'ported_verified'
+                               WHEN td.verdict IS NOT NULL THEN td.verdict
+                               WHEN ft.triage_bucket IN ('in_scope_game', 'unclassified_app') THEN 'undecided'
+                               ELSE '-'
+                           END AS verdict
+                    FROM function_triage ft
+                    LEFT JOIN functions f
+                      ON f.artifact_id = ft.artifact_id AND f.address_space = 'ram' AND f.entry_va = ft.entry_va
+                    LEFT JOIN triage_dispositions td
+                      ON td.artifact_id = ft.artifact_id AND td.entry_va = ft.entry_va
+                    WHERE ft.artifact_id = ? AND ft.rtti_class = ? AND ft.rtti_role = 'private_helper'
+                    ORDER BY ft.body_bytes DESC, ft.entry_va
+                    """,
+                    cls_key,
+                ).fetchall()
+                for p in privs:
+                    print(
+                        f"      priv {_fmt_va(p['entry_va'])}  "
+                        f"[{p['cov']} {p['verdict']} {p['body_bytes']}B {p['bucket']} private_helper] {p['display_name']}".rstrip()
+                    )
     return 0
 
 
@@ -863,7 +955,7 @@ def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         for r in rows:
             print(
                 f"  ngp_dll:{r['entry_hex']} {r['body_bytes']:>5}B deg=({r['in_deg']},{r['out_deg']}) "
-                f"handler={r['is_hook_handler']} {r['display_name']}  {r['sample_strings'] or ''}"
+                f"handler={r['is_hook_handler']} {r['display_name']}  {_sanitize_preview(r['sample_strings'])}"
             )
         return 0
 
@@ -883,6 +975,97 @@ def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
             )
         return 0
 
+    if kind == "rtti-partial":
+        conds = [
+            "v.effective_verdict = 'undecided'",
+            "v.rtti_class <> ''",
+            """EXISTS (
+                SELECT 1
+                FROM v_function_effective_verdict v2
+                WHERE v2.artifact_id = v.artifact_id
+                  AND v2.rtti_class = v.rtti_class
+                  AND v2.effective_verdict = 'ported_verified'
+            )""",
+        ]
+        params = []
+        if art:
+            conds.append("v.artifact_id = ?")
+            params.append(art)
+        if args.subsystem:
+            conds.append("v.effective_subsystem = ?")
+            params.append(args.subsystem)
+        params.append(args.limit)
+        rows = conn.execute(
+            f"""
+            SELECT v.artifact_id,
+                   v.rtti_class,
+                   COUNT(*) AS undec_fns,
+                   ROUND(SUM(v.body_bytes) / 1024.0, 1) AS undec_kb,
+                   SUM(CASE WHEN v.rtti_role LIKE 'vfn_%' THEN 1 ELSE 0 END) AS vfn_cnt,
+                   SUM(CASE WHEN v.rtti_role = 'ctor_dtor' THEN 1 ELSE 0 END) AS ctor_cnt,
+                   SUM(CASE WHEN v.rtti_role = 'private_helper' THEN 1 ELSE 0 END) AS priv_cnt
+            FROM v_function_effective_verdict v
+            WHERE {' AND '.join(conds)}
+            GROUP BY v.artifact_id, v.rtti_class
+            ORDER BY SUM(v.body_bytes) DESC, v.rtti_class
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        print(f"=== Illuminated RTTI Classes with Undecided Methods ({len(rows)} shown) ===")
+        for r in rows:
+            print(
+                f"  {r['artifact_id']:19s} {r['undec_kb']:>5.1f}KB ({r['undec_fns']:>3} undec: "
+                f"vfn={r['vfn_cnt']:>2} ctor={r['ctor_cnt']:>2} priv={r['priv_cnt']:>2})  {r['rtti_class']}"
+            )
+        return 0
+
+    if kind == "islands":
+        conds = ["ci.fn_count < 200", "v.effective_verdict = 'undecided'"]
+        params = []
+        if art:
+            conds.append("ci.artifact_id = ?")
+            params.append(art)
+        if args.subsystem:
+            conds.append("v.effective_subsystem = ?")
+            params.append(args.subsystem)
+        params.append(args.limit)
+        rows = conn.execute(
+            f"""
+            SELECT ci.artifact_id,
+                   ci.island_id,
+                   ci.dominant_bucket,
+                   COUNT(*) AS undec_fns,
+                   ROUND(SUM(v.body_bytes) / 1024.0, 1) AS undec_kb,
+                   ci.top_classes,
+                   ci.top_subsystems,
+                   ci.top_strings
+            FROM call_islands ci
+            JOIN v_function_effective_verdict v
+              ON v.artifact_id = ci.artifact_id AND v.island_id = ci.island_id
+            WHERE {' AND '.join(conds)}
+            GROUP BY ci.artifact_id, ci.island_id
+            ORDER BY SUM(v.body_bytes) DESC, ci.island_id
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        print(f"=== Small Undecided Call Islands (<200 fns; {len(rows)} shown) ===")
+        for r in rows:
+            meta = []
+            if r["top_subsystems"]:
+                meta.append(f"sub={_sanitize_preview(r['top_subsystems'])}")
+            if r["top_classes"]:
+                meta.append(f"cls={_sanitize_preview(r['top_classes'])[:80]}")
+            if r["top_strings"]:
+                meta.append(f"str={_sanitize_preview(r['top_strings'])[:80]}")
+            meta_s = "  " + " | ".join(meta) if meta else ""
+            print(
+                f"  {r['artifact_id']:19s} island={r['island_id']:<4} [{r['dominant_bucket']:16s}] "
+                f"{r['undec_kb']:>5.1f}KB ({r['undec_fns']:>3} undec){meta_s}"
+            )
+        return 0
+
     params = []
     where = ""
     if art:
@@ -894,7 +1077,7 @@ def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     for r in rows:
         print(
             f"  {r['artifact_id']}:{r['entry_hex']} {r['body_bytes']:>5}B deg=({r['in_deg']},{r['out_deg']}) "
-            f"{r['display_name']}  {r['sample_strings'] or ''}"
+            f"island={r['island_id'] or '-'} {r['display_name']}  {_sanitize_preview(r['sample_strings'])}"
         )
     return 0
 
@@ -962,7 +1145,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fts.add_argument("--limit", type=int, default=25)
 
     p_fr = sub.add_parser("frontier", help="Show Schema v2 coverage summary or gap queues")
-    p_fr.add_argument("--kind", choices=("summary", "consequential", "l34", "ngp", "rtti", "gray"), default="summary")
+    p_fr.add_argument(
+        "--kind",
+        choices=("summary", "consequential", "l34", "ngp", "rtti", "rtti-partial", "islands", "gray"),
+        default="summary",
+    )
     p_fr.add_argument("--artifact", default=None)
     p_fr.add_argument("--subsystem", default=None)
     p_fr.add_argument("--limit", type=int, default=40)

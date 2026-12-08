@@ -898,6 +898,428 @@ mod tests {
             finally:
                 ro.close()
 
+    def _seed_pre_stage1c_fixture(self, conn: sqlite3.Connection) -> None:
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+        conn.execute(
+            "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) "
+            "VALUES ('rbr_sse_non4gb', 'executable', 'RBR.exe', 4096, ?, 'x86', 32, 4194304, 'RBR exe')",
+            ("a" * 64,),
+        )
+        conn.execute(
+            "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) "
+            "VALUES ('ngp_dll', 'dll', 'NGP.dll', 4096, ?, 'x86', 32, 268435456, 'NGP dll')",
+            ("b" * 64,),
+        )
+        conn.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES ('rendering', 'Rendering', 1, 'Render')")
+        conn.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES ('physics_ngp', 'Physics', 2, 'Physics')")
+        conn.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES ('rev_rbr', 'rbr_sse_non4gb', 'test', '1')")
+        conn.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES ('rev_ngp', 'ngp_dll', 'test', '1')")
+
+        # (art, rev, va, sz, name, sub, cov, bucket, rtti, role, island, ngp_patched)
+        fn_rows = [
+            ("rbr_sse_non4gb", "rev_rbr", 0x00401000, 1024, "rbr_mixed_vfn0", "rendering", "L4", "in_scope_game", "CMixed", "vfn_00", 1, 0),
+            ("rbr_sse_non4gb", "rev_rbr", 0x00402000, 512, "FUN_00402000", "rendering", "L0", "in_scope_game", "CMixed", "vfn_01", 1, 1),
+            ("rbr_sse_non4gb", "rev_rbr", 0x00402100, 512, "FUN_00402100", "rendering", "L0", "in_scope_game", "CMixed", "vfn_02_shared_x3", 1, 0),
+            ("rbr_sse_non4gb", "rev_rbr", 0x00402200, 512, "FUN_00402200", "rendering", "L0", "in_scope_game", "CMixed", "ctor_dtor", 1, 0),
+            ("rbr_sse_non4gb", "rev_rbr", 0x00402300, 512, "FUN_00402300", "rendering", "L0", "in_scope_game", "CMixed", "private_helper", 1, 0),
+            ("rbr_sse_non4gb", "rev_rbr", 0x00402800, 512, "FUN_00402800", "rendering", "L0", "in_scope_game", "CUncov", "vfn_00", 1, 0),
+            ("rbr_sse_non4gb", "rev_rbr", 0x00403000, 512, "FUN_00403000", None, "L0", "in_scope_game", "", "", 1, 0),
+            ("rbr_sse_non4gb", "rev_rbr", 0x00403100, 512, "FUN_00403100", None, "L0", "in_scope_game", "", "", 1, 0),
+            ("rbr_sse_non4gb", "rev_rbr", 0x00404000, 512, "FUN_00404000", None, "L0", "unclassified_app", "", "", 2, 0),
+            ("rbr_sse_non4gb", "rev_rbr", 0x00404100, 512, "FUN_00404100", None, "L0", "unclassified_app", "", "", 2, 0),
+            ("rbr_sse_non4gb", "rev_rbr", 0x00405000, 256, "FUN_00405000", None, "L0", "third_party_lib", "", "", None, 0),
+            ("ngp_dll", "rev_ngp", 0x10050000, 512, "FUN_10050000", "physics_ngp", "L0", "in_scope_game", "", "", 3, 0),
+        ]
+        for art, rev, va, sz, nm, sub, cov, bucket, rtti, role, isl, patched in fn_rows:
+            conn.execute(
+                "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, size_bytes, name, classification, subsystem_id, decompile_status, coverage_level) "
+                "VALUES (?, ?, 'ram', ?, ?, ?, 'local', ?, 'ok', ?)",
+                (art, rev, va, sz, nm, sub, cov),
+            )
+            conn.execute(
+                "INSERT INTO function_triage(artifact_id, entry_va, ghidra_name, body_bytes, display_name, inferred_subsystem, rtti_class, rtti_role, island_id, is_ngp_patched, triage_bucket, triage_reason) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'test')",
+                (art, va, nm, sz, nm, sub, rtti, role, isl, patched, bucket),
+            )
+
+        # Call edge from L4 0x00401000 -> 0x00402000 (>128B) to exercise v_l34_frontier + outline
+        conn.execute(
+            "INSERT INTO call_edges(artifact_id, caller_va, callee_space, callee_va, edge_kind) "
+            "VALUES ('rbr_sse_non4gb', ?, 'ram', ?, 'direct')",
+            (0x00401000, 0x00402000),
+        )
+        # RTTI metadata for CMixed (covered_fns=1) and CUncov (covered_fns=0)
+        conn.execute(
+            "INSERT INTO rtti_classes(artifact_id, vtable_va, col_va, demangled_name, raw_mangled, domain, bases_json, slot_count, ctor_count, covered_fns, total_own_bytes) "
+            "VALUES ('rbr_sse_non4gb', ?, ?, 'CMixed', '.?AVCMixed@@', 'rendering', '[]', 3, 1, 1, 2560)",
+            (0x00700000, 0x006FFFF0),
+        )
+        conn.execute(
+            "INSERT INTO rtti_classes(artifact_id, vtable_va, col_va, demangled_name, raw_mangled, domain, bases_json, slot_count, ctor_count, covered_fns, total_own_bytes) "
+            "VALUES ('rbr_sse_non4gb', ?, ?, 'CUncov', '.?AVCUncov@@', 'rendering', '[]', 1, 0, 0, 512)",
+            (0x00700100, 0x007000F0),
+        )
+        for sidx, fva in [(0, 0x00401000), (1, 0x00402000), (2, 0x00402100)]:
+            conn.execute(
+                "INSERT INTO vtable_slots(artifact_id, class_name, vtable_va, slot_idx, func_va) VALUES ('rbr_sse_non4gb', 'CMixed', ?, ?, ?)",
+                (0x00700000, sidx, fva),
+            )
+        conn.execute(
+            "INSERT INTO vtable_slots(artifact_id, class_name, vtable_va, slot_idx, func_va) VALUES ('rbr_sse_non4gb', 'CUncov', ?, 0, ?)",
+            (0x00700100, 0x00402800),
+        )
+        conn.execute(
+            "INSERT INTO class_ctors(artifact_id, class_name, vtable_va, func_va) VALUES ('rbr_sse_non4gb', 'CMixed', ?, ?)",
+            (0x00700000, 0x00402200),
+        )
+        # Call islands: island 1 is giant (>=200 fns), island 2 & 3 are small (<200 fns)
+        conn.execute(
+            "INSERT INTO call_islands(artifact_id, island_id, fn_count, total_bytes, l34_count, ngp_patched_count, dominant_bucket, top_classes, top_subsystems, top_strings) "
+            "VALUES ('rbr_sse_non4gb', 1, 500, 5120, 1, 1, 'in_scope_game', 'CMixed(5)', 'rendering(6)', '')"
+        )
+        conn.execute(
+            "INSERT INTO call_islands(artifact_id, island_id, fn_count, total_bytes, l34_count, ngp_patched_count, dominant_bucket, top_classes, top_subsystems, top_strings) "
+            "VALUES ('rbr_sse_non4gb', 2, 2, 1024, 0, 0, 'unclassified_app', '', '', 'line1\nline2')"
+        )
+        conn.execute(
+            "INSERT INTO call_islands(artifact_id, island_id, fn_count, total_bytes, l34_count, ngp_patched_count, dominant_bucket, top_classes, top_subsystems, top_strings) "
+            "VALUES ('ngp_dll', 3, 1, 512, 0, 0, 'in_scope_game', '', 'physics_ngp(1)', 'ngp_str')"
+        )
+
+    def test_pre_stage1c_function_group_exclude_vas_and_rtti_roles(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        self._seed_pre_stage1c_fixture(conn)
+        cur = conn.cursor()
+
+        loaded = build_map.load_triage_dispositions(
+            cur,
+            [
+                # 1) rtti_class filtered to vtable only, excluding shared slot 0x00402100 -> matches ONLY 0x00402000
+                {
+                    "scope": "rtti_class",
+                    "artifact_id": "rbr_sse_non4gb",
+                    "rtti_class": "CMixed",
+                    "roles": ["vtable"],
+                    "exclude_vas": ["0x00402100"],
+                    "verdict": "plumbing_irrelevant",
+                    "rationale": "Vtable slot 0x402000 verified COM boilerplate; 0x402100 blocked",
+                },
+                # 2) Disjoint roles on the SAME RTTI class with a different verdict -> matches ONLY 0x00402200
+                {
+                    "scope": "rtti_class",
+                    "artifact_id": "rbr_sse_non4gb",
+                    "rtti_class": "CMixed",
+                    "roles": ["ctor_dtor"],
+                    "verdict": "missing_consequential",
+                    "subsystem_id": "rendering",
+                    "rationale": "Ctor initializes gameplay render state",
+                },
+                # 3) island with exclude_vas -> matches 0x00404000, leaves 0x00404100 undecided
+                {
+                    "scope": "island",
+                    "artifact_id": "rbr_sse_non4gb",
+                    "island_id": 2,
+                    "exclude_vas": ["0x00404100"],
+                    "verdict": "plumbing_irrelevant",
+                    "rationale": "Small helper island; 0x404100 still under review",
+                },
+                # 4) function_group over non-RTTI giant-island VAs
+                {
+                    "scope": "function_group",
+                    "artifact_id": "rbr_sse_non4gb",
+                    "cluster_ref": "non_rtti_physics_slice",
+                    "vas": ["0x00403000", "0x00403100"],
+                    "verdict": "missing_consequential",
+                    "subsystem_id": "physics_ngp",
+                    "rationale": "Verified unported non-RTTI physics helper pair",
+                    "evidence_ref": "rbr_sse_non4gb:0x00403000,0x00403100",
+                },
+            ],
+        )
+        self.assertEqual(loaded, 5)
+
+        disps = {
+            (a, va): (v, cref, sub)
+            for a, va, v, cref, sub in cur.execute(
+                "SELECT artifact_id, entry_va, verdict, cluster_ref, subsystem_id FROM triage_dispositions"
+            ).fetchall()
+        }
+        self.assertEqual(disps[("rbr_sse_non4gb", 0x00402000)], ("plumbing_irrelevant", "rtti:CMixed[vtable]", None))
+        self.assertEqual(disps[("rbr_sse_non4gb", 0x00402200)], ("missing_consequential", "rtti:CMixed[ctor_dtor]", "rendering"))
+        self.assertEqual(disps[("rbr_sse_non4gb", 0x00404000)], ("plumbing_irrelevant", "island:2", None))
+        self.assertEqual(disps[("rbr_sse_non4gb", 0x00403000)], ("missing_consequential", "non_rtti_physics_slice", "physics_ngp"))
+        self.assertEqual(disps[("rbr_sse_non4gb", 0x00403100)], ("missing_consequential", "non_rtti_physics_slice", "physics_ngp"))
+        # Excluded VAs (0x402100, 0x404100) and private_helper (0x402300) MUST remain undecided (no row in triage_dispositions)
+        for undecided_va in (0x00402100, 0x00402300, 0x00404100):
+            self.assertNotIn(("rbr_sse_non4gb", undecided_va), disps)
+
+        # Verify v_function_effective_verdict exposes rtti_role and conserves 100% of active bytes
+        verdicts = {
+            va: (v, role)
+            for va, v, role in cur.execute(
+                "SELECT entry_va, effective_verdict, rtti_role FROM v_function_effective_verdict WHERE artifact_id='rbr_sse_non4gb'"
+            ).fetchall()
+        }
+        self.assertEqual(verdicts[0x00401000], ("ported_verified", "vfn_00"))
+        self.assertEqual(verdicts[0x00402000], ("plumbing_irrelevant", "vfn_01"))
+        self.assertEqual(verdicts[0x00402100], ("undecided", "vfn_02_shared_x3"))
+        self.assertEqual(verdicts[0x00402200], ("missing_consequential", "ctor_dtor"))
+        self.assertEqual(verdicts[0x00402300], ("undecided", "private_helper"))
+        self.assertEqual(verdicts[0x00404100], ("undecided", ""))
+
+        # Verify Pass-2 function_group cleanly overrides a Pass-1 cluster rule and Pass-2 function can claim an excluded VA
+        cur.execute("DELETE FROM triage_dispositions")
+        loaded2 = build_map.load_triage_dispositions(
+            cur,
+            [
+                {
+                    "scope": "rtti_class",
+                    "artifact_id": "rbr_sse_non4gb",
+                    "rtti_class": "CMixed",
+                    "roles": ["vtable", "ctor_dtor"],
+                    "exclude_vas": ["0x00402100"],
+                    "verdict": "plumbing_irrelevant",
+                    "rationale": "Base vtable+ctor rule",
+                },
+                {
+                    "scope": "function_group",
+                    "artifact_id": "rbr_sse_non4gb",
+                    "cluster_ref": "override_pair",
+                    "vas": ["0x00402200", "0x00403000"],
+                    "verdict": "missing_consequential",
+                    "rationale": "Explicit override of 0x402200 + non-RTTI 0x403000",
+                },
+                {
+                    "scope": "function",
+                    "artifact_id": "rbr_sse_non4gb",
+                    "va": "0x00402100",
+                    "verdict": "out_of_scope",
+                    "rationale": "Explicit verdict on previously excluded VA",
+                },
+            ],
+        )
+        self.assertEqual(loaded2, 4)
+        vmap2 = dict(
+            cur.execute("SELECT entry_va, verdict FROM triage_dispositions WHERE artifact_id='rbr_sse_non4gb'").fetchall()
+        )
+        self.assertEqual(
+            vmap2,
+            {
+                0x00402000: "plumbing_irrelevant",
+                0x00402100: "out_of_scope",
+                0x00402200: "missing_consequential",
+                0x00403000: "missing_consequential",
+            },
+        )
+        conn.close()
+
+    def test_pre_stage1c_disposition_validation_and_conflict_guards(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        self._seed_pre_stage1c_fixture(conn)
+        cur = conn.cursor()
+
+        # 1) function_group errors: missing cluster_ref, empty vas, duplicate VA inside vas, overlap with function, stale L4, bad bucket
+        with self.assertRaisesRegex(RuntimeError, "requires non-empty cluster_ref"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "function_group", "artifact_id": "rbr_sse_non4gb", "vas": ["0x00403000"], "verdict": "plumbing_irrelevant", "rationale": "x"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "must be non-empty"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "function_group", "artifact_id": "rbr_sse_non4gb", "cluster_ref": "g1", "vas": [], "verdict": "plumbing_irrelevant", "rationale": "x"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "duplicate VA"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "function_group", "artifact_id": "rbr_sse_non4gb", "cluster_ref": "g1", "vas": ["0x00403000", "0x00403000"], "verdict": "plumbing_irrelevant", "rationale": "x"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "duplicate explicit disposition"):
+            build_map.load_triage_dispositions(
+                cur,
+                [
+                    {"scope": "function_group", "artifact_id": "rbr_sse_non4gb", "cluster_ref": "g1", "vas": ["0x00403000"], "verdict": "plumbing_irrelevant", "rationale": "x"},
+                    {"scope": "function", "artifact_id": "rbr_sse_non4gb", "va": "0x00403000", "verdict": "missing_consequential", "rationale": "y"},
+                ],
+            )
+        with self.assertRaisesRegex(RuntimeError, "stale disposition"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "function_group", "artifact_id": "rbr_sse_non4gb", "cluster_ref": "g1", "vas": ["0x00401000"], "verdict": "plumbing_irrelevant", "rationale": "stale"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "third_party_lib"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "function_group", "artifact_id": "rbr_sse_non4gb", "cluster_ref": "g1", "vas": ["0x00405000"], "verdict": "plumbing_irrelevant", "rationale": "bad"}],
+            )
+
+        # 2) exclude_vas errors: typo/non-member, wrong role, stale L4, emptying cluster, symmetric cluster exclusion conflict
+        with self.assertRaisesRegex(RuntimeError, "not an eligible non-L3/L4 member"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CMixed", "exclude_vas": ["0x00409999"], "verdict": "plumbing_irrelevant", "rationale": "typo"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "not an eligible non-L3/L4 member"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CMixed", "roles": ["vtable"], "exclude_vas": ["0x00402200"], "verdict": "plumbing_irrelevant", "rationale": "wrong role"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "not an eligible non-L3/L4 member"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CMixed", "exclude_vas": ["0x00401000"], "verdict": "plumbing_irrelevant", "rationale": "stale L4"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "matched 0 eligible non-L3/L4 functions after exclude_vas"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CUncov", "exclude_vas": ["0x00402800"], "verdict": "plumbing_irrelevant", "rationale": "emptied"}],
+            )
+        # Order-independent exclusion conflict between rtti_class (excludes 0x402000) and island 1 (claims 0x402000)
+        rule_a = {"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CMixed", "roles": ["vtable"], "exclude_vas": ["0x00402000"], "verdict": "plumbing_irrelevant", "rationale": "a"}
+        rule_b = {"scope": "island", "artifact_id": "rbr_sse_non4gb", "island_id": 1, "verdict": "plumbing_irrelevant", "rationale": "b"}
+        for pair in ([rule_a, rule_b], [rule_b, rule_a]):
+            with self.assertRaisesRegex(RuntimeError, "conflicting cluster exclusion"):
+                build_map.load_triage_dispositions(cur, pair)
+
+        # 3) roles & key hygiene errors
+        with self.assertRaisesRegex(RuntimeError, "invalid role"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CMixed", "roles": ["vtable_only"], "verdict": "plumbing_irrelevant", "rationale": "bad role"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "unsupported/misplaced keys"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "island", "artifact_id": "rbr_sse_non4gb", "island_id": 2, "roles": ["vtable"], "verdict": "plumbing_irrelevant", "rationale": "misplaced"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "unsupported/misplaced keys"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "function_group", "artifact_id": "rbr_sse_non4gb", "cluster_ref": "g", "vas": ["0x00403000"], "exclude_vas": ["0x00403100"], "verdict": "plumbing_irrelevant", "rationale": "misplaced"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "must use '0x...' hex prefix"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "function", "artifact_id": "rbr_sse_non4gb", "va": "4198400", "verdict": "plumbing_irrelevant", "rationale": "decimal str"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "positive integer island_id"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "island", "artifact_id": "rbr_sse_non4gb", "island_id": True, "verdict": "plumbing_irrelevant", "rationale": "bool island"}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "empty rationale"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "function", "artifact_id": "rbr_sse_non4gb", "va": "0x00403000", "verdict": "plumbing_irrelevant", "rationale": None}],
+            )
+        with self.assertRaisesRegex(RuntimeError, "requires non-empty cluster_ref"):
+            build_map.load_triage_dispositions(
+                cur,
+                [{"scope": "function_group", "artifact_id": "rbr_sse_non4gb", "cluster_ref": None, "vas": ["0x00403000"], "verdict": "plumbing_irrelevant", "rationale": "null cref"}],
+            )
+        conn.close()
+
+    def test_pre_stage1c_frontier_views_exclude_disposed_and_map_query_wave0_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "index.sqlite"
+            conn = sqlite3.connect(db_path)
+            self._seed_pre_stage1c_fixture(conn)
+            conn.commit()
+            conn.close()
+
+            def run_q(*qargs: str) -> tuple[int, str, str]:
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = map_query.main(["--db", str(db_path), *qargs])
+                return rc, out.getvalue(), err.getvalue()
+
+            # Before dispositions: every queue shows the undecided rows, plus Wave 0 rtti-partial & islands
+            rc, out, err = run_q("frontier", "--kind", "l34")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("0x00402000", out)
+
+            rc, out, err = run_q("hooks", "--unmapped")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("0x00402000", out)
+
+            rc, out, err = run_q("frontier", "--kind", "rtti")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("CUncov", out)
+
+            rc, out, err = run_q("frontier", "--kind", "ngp")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("0x10050000", out)
+
+            rc, out, err = run_q("frontier", "--kind", "gray")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("0x00404000", out)
+            self.assertIn("island=2", out)
+
+            rc, out, err = run_q("frontier", "--kind", "rtti-partial")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("CMixed", out)
+            self.assertIn("vfn= 2 ctor= 1 priv= 1", out)
+
+            rc, out, err = run_q("frontier", "--kind", "islands")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("island=2", out)
+            self.assertIn("island=3", out)
+            self.assertNotIn("island=1", out)  # giant >=200 fn island excluded
+            self.assertIn("line1\\nline2", out)  # embedded newline sanitized
+
+            # Now dispose 0x402000, CUncov, island 2 (0x404000+0x404100), and ngp 0x10050000
+            rw = sqlite3.connect(db_path)
+            rw.execute("PRAGMA foreign_keys = ON;")
+            build_map.load_triage_dispositions(
+                rw.cursor(),
+                [
+                    {"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CMixed", "roles": ["vtable"], "exclude_vas": ["0x00402100"], "verdict": "plumbing_irrelevant", "rationale": "vfn1 plumbing"},
+                    {"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CUncov", "verdict": "plumbing_irrelevant", "rationale": "uncov plumbing"},
+                    {"scope": "island", "artifact_id": "rbr_sse_non4gb", "island_id": 2, "verdict": "plumbing_irrelevant", "rationale": "small island"},
+                    {"scope": "function_group", "artifact_id": "ngp_dll", "cluster_ref": "ngp_batch", "vas": ["0x10050000"], "verdict": "missing_consequential", "subsystem_id": "physics_ngp", "rationale": "ngp gap"},
+                ],
+            )
+            rw.commit()
+            rw.close()
+
+            # After dispositions: all 5 frontier views & islands drop the decided items cleanly
+            for cmd, absent in [
+                (("frontier", "--kind", "l34"), "0x00402000"),
+                (("hooks", "--unmapped"), "0x00402000"),
+                (("frontier", "--kind", "rtti"), "CUncov"),
+                (("frontier", "--kind", "ngp"), "0x10050000"),
+                (("frontier", "--kind", "gray"), "0x00404000"),
+                (("frontier", "--kind", "islands"), "island=2"),
+                (("frontier", "--kind", "islands"), "island=3"),
+            ]:
+                rc, out, err = run_q(*cmd)
+                self.assertEqual(rc, 0, err)
+                self.assertNotIn(absent, out, f"{cmd} still contained disposed {absent}")
+
+            # rtti-partial still shows CMixed (3 remaining undecided: vfn=1, ctor=1, priv=1)
+            rc, out, err = run_q("frontier", "--kind", "rtti-partial")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("CMixed", out)
+            self.assertIn("vfn= 1 ctor= 1 priv= 1", out)
+
+            # outline displays inline disp=plumbing_irrelevant on 0x00402000
+            rc, out, err = run_q("outline", "rbr:0x00401000", "--depth", "2")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("0x00402000", out)
+            self.assertIn("disp=plumbing_irrelevant", out)
+
+            # class --methods displays enriched ctor, vfn, and private_helper lines
+            rc, out, err = run_q("class", "CMixed", "--methods")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("ctor 0x00402200", out)
+            self.assertIn("vfn[01] 0x00402000", out)
+            self.assertIn("plumbing_irrelevant", out)
+            self.assertIn("priv 0x00402300", out)
+            self.assertIn("private_helper", out)
+
 
 if __name__ == "__main__":
     unittest.main()
