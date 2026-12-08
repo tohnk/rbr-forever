@@ -16,8 +16,8 @@
 //!    `/dev/input/event*` `EVIOCSFF` `FF_CONSTANT` on Linux), cleanly returning disconnected when
 //!    no constant-force steering wheel is attached so gamepads fall back to `gilrs` rumble.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -25,11 +25,13 @@ use std::time::Duration;
 /// (`DI_FFNOMINALMAX` / `FF_FFNOMINALMAX`, `RBR!0x004c8c60`).
 pub const DI_FF_NOMINALMAX: i32 = 10_000;
 
-/// Default constant-force streaming cadence (Hz), matching modern sim-wheel & NGP `ffbRate` usage.
-pub const DEFAULT_FFB_RATE_HZ: u32 = 360;
-/// Minimum allowed constant-force update rate (Hz).
-pub const MIN_FFB_RATE_HZ: u32 = 60;
-/// Maximum allowed constant-force update rate (Hz).
+/// Default constant-force streaming cadence (Hz), matching retail `[NGP] ffbRate` (`1000 Hz`,
+/// `NGP.dll!0x1008ddc0`).
+pub const DEFAULT_FFB_RATE_HZ: u32 = 1_000;
+/// Minimum allowed non-zero async constant-force update rate (Hz; `0` disables the background
+/// thread for synchronous delivery, `NGP.dll!0x1008ddc0`, `0x10099705`, `0x10099817`).
+pub const MIN_FFB_RATE_HZ: u32 = 1;
+/// Maximum allowed constant-force update rate (Hz, `NGP.dll!0x1008ddc0`).
 pub const MAX_FFB_RATE_HZ: u32 = 1_000;
 
 /// Converts normalized signed steering FFB output (`-1.0..=+1.0`) to a signed DirectInput /
@@ -78,6 +80,49 @@ pub trait ConstantForceBackend: Send {
     fn stop(&mut self);
 }
 
+struct BackendDriverState {
+    backend: Box<dyn ConstantForceBackend>,
+    was_active: bool,
+    last_sent: i32,
+}
+
+impl BackendDriverState {
+    fn sync_from_shared(&mut self, shared: &ConstantForceShared) -> bool {
+        let active = shared.active.load(Ordering::Acquire);
+        if active {
+            let mag = shared
+                .target_mag
+                .load(Ordering::Relaxed)
+                .clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX);
+            if !self.was_active || mag != self.last_sent {
+                if !self.backend.set_constant_force(mag) {
+                    self.backend.stop();
+                    shared.connected.store(false, Ordering::Release);
+                    self.was_active = false;
+                    self.last_sent = 0;
+                    return false;
+                }
+                self.last_sent = mag;
+                self.was_active = true;
+                shared.updates_sent.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if self.was_active {
+            let _ = self.backend.set_constant_force(0);
+            self.backend.stop();
+            self.was_active = false;
+            self.last_sent = 0;
+        }
+        true
+    }
+
+    fn shutdown_stop(&mut self) {
+        let _ = self.backend.set_constant_force(0);
+        self.backend.stop();
+        self.was_active = false;
+        self.last_sent = 0;
+    }
+}
+
 struct ConstantForceShared {
     target_mag: AtomicI32,
     active: AtomicBool,
@@ -85,14 +130,20 @@ struct ConstantForceShared {
     shutdown: AtomicBool,
     connected: AtomicBool,
     updates_sent: AtomicU64,
+    wake_lock: Mutex<()>,
+    wake_cv: Condvar,
 }
 
 /// Lock-free high-cadence controller for a connected directional constant-force steering wheel.
 ///
-/// When no constant-force wheel is attached, no background thread is spawned (`is_connected() ==
-/// false`) and callers cleanly fall back to `gilrs` rumble for gamepads.
+/// Honors retail `[NGP] ffbRate` (`NGP.dll!0x1008ddc0`, `0x10099390`, `0x10099705`, `0x10099817`):
+/// - `0 Hz`: disables the background thread and drives the backend synchronously on the caller thread.
+/// - `1..=1000 Hz`: streams signed torque on a dedicated worker with period `1_000_000 / hz` us.
+/// - When no constant-force wheel is attached, no background thread is spawned (`is_connected() ==
+///   false`) and callers cleanly fall back to `gilrs` rumble for gamepads.
 pub struct ConstantForceController {
     shared: Arc<ConstantForceShared>,
+    backend: Option<Arc<Mutex<BackendDriverState>>>,
     device_name: Option<String>,
     worker: Option<JoinHandle<()>>,
 }
@@ -109,14 +160,17 @@ impl ConstantForceController {
                 shutdown: AtomicBool::new(false),
                 connected: AtomicBool::new(false),
                 updates_sent: AtomicU64::new(0),
+                wake_lock: Mutex::new(()),
+                wake_cv: Condvar::new(),
             }),
+            backend: None,
             device_name: None,
             worker: None,
         }
     }
 
-    /// Probes the host OS for an attached constant-force steering wheel and starts a dedicated
-    /// streaming worker thread at `rate_hz` (`60..=1000 Hz`) if one is present.
+    /// Probes the host OS for an attached constant-force steering wheel and starts streaming at
+    /// `rate_hz` (`0` = synchronous / no thread, `1..=1000 Hz` = async worker) if one is present.
     #[must_use]
     pub fn probe_native(rate_hz: u32) -> Self {
         match probe_os_backend() {
@@ -125,11 +179,14 @@ impl ConstantForceController {
         }
     }
 
-    /// Attaches an explicit [`ConstantForceBackend`] (native or test mock) and starts the
-    /// high-cadence constant-force worker thread.
+    /// Attaches an explicit [`ConstantForceBackend`] (native or test mock).
+    ///
+    /// When `rate_hz == 0` (`NGP.dll!0x10099390`/`0x10099705`), no worker thread is spawned and
+    /// constant-force commands execute synchronously inside [`Self::set_target_magnitude`] and
+    /// [`Self::stop`]. For `rate_hz >= 1` (clamped to `1..=1000 Hz`), spawns the streaming worker.
     #[must_use]
-    pub fn with_backend(mut backend: Box<dyn ConstantForceBackend>, rate_hz: u32) -> Self {
-        let clamped_hz = rate_hz.clamp(MIN_FFB_RATE_HZ, MAX_FFB_RATE_HZ);
+    pub fn with_backend(backend: Box<dyn ConstantForceBackend>, rate_hz: u32) -> Self {
+        let clamped_hz = rate_hz.min(MAX_FFB_RATE_HZ);
         let device_name = backend.device_name().to_string();
         let shared = Arc::new(ConstantForceShared {
             target_mag: AtomicI32::new(0),
@@ -138,45 +195,62 @@ impl ConstantForceController {
             shutdown: AtomicBool::new(false),
             connected: AtomicBool::new(true),
             updates_sent: AtomicU64::new(0),
+            wake_lock: Mutex::new(()),
+            wake_cv: Condvar::new(),
         });
+        let backend_arc = Arc::new(Mutex::new(BackendDriverState {
+            backend,
+            was_active: false,
+            last_sent: i32::MIN,
+        }));
+
+        if clamped_hz == 0 {
+            return Self {
+                shared,
+                backend: Some(backend_arc),
+                device_name: Some(device_name),
+                worker: None,
+            };
+        }
+
         let worker_shared = Arc::clone(&shared);
+        let worker_backend = Arc::clone(&backend_arc);
         let worker = thread::Builder::new()
             .name("rbr-ffb-constant-force".to_string())
             .spawn(move || {
-                let mut was_active = false;
-                let mut last_sent = i32::MIN;
                 while !worker_shared.shutdown.load(Ordering::Acquire) {
-                    let active = worker_shared.active.load(Ordering::Acquire);
-                    if active {
-                        let mag = worker_shared
-                            .target_mag
-                            .load(Ordering::Relaxed)
-                            .clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX);
-                        if !was_active || mag != last_sent {
-                            if !backend.set_constant_force(mag) {
-                                backend.stop();
-                                worker_shared.connected.store(false, Ordering::Release);
-                                break;
-                            }
-                            last_sent = mag;
-                            was_active = true;
-                            worker_shared.updates_sent.fetch_add(1, Ordering::Relaxed);
-                        }
-                    } else if was_active {
-                        let _ = backend.set_constant_force(0);
-                        backend.stop();
-                        was_active = false;
-                        last_sent = 0;
-                    }
                     let hz = worker_shared
                         .rate_hz
                         .load(Ordering::Relaxed)
-                        .clamp(MIN_FFB_RATE_HZ, MAX_FFB_RATE_HZ);
-                    let period_us = (1_000_000u64 / u64::from(hz)).max(500);
-                    thread::sleep(Duration::from_micros(period_us));
+                        .min(MAX_FFB_RATE_HZ);
+                    if hz == 0 {
+                        // Switched to synchronous mode (`[NGP] ffbRate = 0`): park cleanly until
+                        // shutdown or a non-zero rate update.
+                        if let Ok(guard) = worker_shared.wake_lock.lock() {
+                            drop(worker_shared.wake_cv.wait(guard));
+                        }
+                        continue;
+                    }
+                    let keep_going = match worker_backend.lock() {
+                        Ok(mut drv) => drv.sync_from_shared(&worker_shared),
+                        Err(_) => false,
+                    };
+                    if !keep_going {
+                        break;
+                    }
+                    let clamped_async_hz = hz.clamp(MIN_FFB_RATE_HZ, MAX_FFB_RATE_HZ);
+                    let period_us = (1_000_000u64 / u64::from(clamped_async_hz)).max(1);
+                    if let Ok(guard) = worker_shared.wake_lock.lock() {
+                        drop(
+                            worker_shared
+                                .wake_cv
+                                .wait_timeout(guard, Duration::from_micros(period_us)),
+                        );
+                    }
                 }
-                let _ = backend.set_constant_force(0);
-                backend.stop();
+                if let Ok(mut drv) = worker_backend.lock() {
+                    drv.shutdown_stop();
+                }
             })
             .ok();
 
@@ -184,6 +258,7 @@ impl ConstantForceController {
         shared.connected.store(connected, Ordering::Release);
         Self {
             shared,
+            backend: connected.then_some(backend_arc),
             device_name: connected.then_some(device_name),
             worker,
         }
@@ -205,17 +280,22 @@ impl ConstantForceController {
         }
     }
 
-    /// Active update cadence in Hz (`60..=1000`).
+    /// Active update cadence in Hz (`0` = synchronous/no worker thread, `1..=1000` = async Hz).
     #[must_use]
     pub fn rate_hz(&self) -> u32 {
         self.shared.rate_hz.load(Ordering::Relaxed)
     }
 
-    /// Updates the constant-force streaming cadence (Hz), clamped to `60..=1000`.
+    /// Updates the constant-force streaming cadence (Hz), clamped to `0..=1000` (`0` = sync mode).
     pub fn set_rate_hz(&self, rate_hz: u32) {
         self.shared
             .rate_hz
-            .store(rate_hz.clamp(MIN_FFB_RATE_HZ, MAX_FFB_RATE_HZ), Ordering::Relaxed);
+            .store(rate_hz.min(MAX_FFB_RATE_HZ), Ordering::Relaxed);
+        self.shared.wake_cv.notify_all();
+    }
+
+    fn is_synchronous_delivery(&self) -> bool {
+        self.worker.is_none() || self.shared.rate_hz.load(Ordering::Relaxed) == 0
     }
 
     /// Publishes a new signed constant-force target (`-10_000..=+10_000`) with zero throttling.
@@ -223,12 +303,25 @@ impl ConstantForceController {
         let clamped = di_magnitude.clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX);
         self.shared.target_mag.store(clamped, Ordering::Relaxed);
         self.shared.active.store(true, Ordering::Release);
+        if self.is_synchronous_delivery()
+            && self.is_connected()
+            && let Some(backend) = &self.backend
+            && let Ok(mut drv) = backend.lock()
+        {
+            let _ = drv.sync_from_shared(&self.shared);
+        }
     }
 
-    /// Immediately zeroes target torque and instructs the worker to stop constant-force output.
+    /// Immediately zeroes target torque and instructs the backend/worker to stop constant-force output.
     pub fn stop(&self) {
         self.shared.target_mag.store(0, Ordering::Relaxed);
         self.shared.active.store(false, Ordering::Release);
+        if self.is_synchronous_delivery()
+            && let Some(backend) = &self.backend
+            && let Ok(mut drv) = backend.lock()
+        {
+            let _ = drv.sync_from_shared(&self.shared);
+        }
     }
 
     /// Most recently published signed constant-force magnitude (`-10_000..=+10_000`).
@@ -255,8 +348,13 @@ impl Drop for ConstantForceController {
         self.shared.target_mag.store(0, Ordering::Relaxed);
         self.shared.active.store(false, Ordering::Release);
         self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.wake_cv.notify_all();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
+        } else if let Some(backend) = &self.backend
+            && let Ok(mut drv) = backend.lock()
+        {
+            drv.shutdown_stop();
         }
     }
 }
@@ -1006,5 +1104,60 @@ mod tests {
             "envelope and union tail bytes must stay initialized to 0: {:?}",
             &raw[18..]
         );
+    }
+
+    #[test]
+    fn stage1b4_if_m2_ffb_rate_zero_sync_low_hz_and_default_1000() {
+        // Retail NGP.dll!0x1008ddc0 / 0x10099705 / 0x10099817:
+        // default 1000 Hz, 0 = synchronous/disabled thread, 1..=1000 Hz with no 60 Hz floor.
+        assert_eq!(
+            DEFAULT_FFB_RATE_HZ, 1_000,
+            "IF-M2: NGP default [NGP] ffbRate must be 1000 Hz"
+        );
+
+        let log_sync = Arc::new(Mutex::new(Vec::<i32>::new()));
+        let stops_sync = Arc::new(Mutex::new(0usize));
+        let ctrl_sync = ConstantForceController::with_backend(
+            Box::new(MockWheel {
+                log: Arc::clone(&log_sync),
+                stops: Arc::clone(&stops_sync),
+            }),
+            0,
+        );
+        assert!(ctrl_sync.is_connected());
+        assert_eq!(ctrl_sync.rate_hz(), 0, "IF-M2: ffbRate=0 must keep rate_hz() == 0 (sync)");
+        // Synchronous delivery executes immediately on the caller thread with zero sleep.
+        ctrl_sync.set_target_magnitude(-4_500);
+        assert_eq!(
+            *log_sync.lock().unwrap(),
+            vec![-4_500],
+            "IF-M2: ffbRate=0 must synchronously deliver constant force without sleeping for a worker"
+        );
+        ctrl_sync.set_target_magnitude(3_250);
+        assert_eq!(*log_sync.lock().unwrap(), vec![-4_500, 3_250]);
+        ctrl_sync.stop();
+        assert_eq!(ctrl_sync.last_commanded_magnitude(), 0);
+        assert!(*stops_sync.lock().unwrap() >= 1);
+        drop(ctrl_sync);
+
+        let log_low = Arc::new(Mutex::new(Vec::<i32>::new()));
+        let stops_low = Arc::new(Mutex::new(0usize));
+        let ctrl_low = ConstantForceController::with_backend(
+            Box::new(MockWheel {
+                log: Arc::clone(&log_low),
+                stops: Arc::clone(&stops_low),
+            }),
+            30,
+        );
+        assert_eq!(
+            ctrl_low.rate_hz(),
+            30,
+            "IF-M2: valid NGP ffbRate in 1..59 Hz must NOT be clamped up to 60 Hz"
+        );
+        ctrl_low.set_rate_hz(1);
+        assert_eq!(ctrl_low.rate_hz(), 1, "IF-M2: 1 Hz is the valid NGP minimum async rate");
+        ctrl_low.set_rate_hz(2_500);
+        assert_eq!(ctrl_low.rate_hz(), 1_000, "IF-M2: rates above 1000 Hz clamp to 1000 Hz");
+        drop(ctrl_low);
     }
 }

@@ -435,10 +435,12 @@ struct JoyHoldSlot {
     hold_s: f32,
     fired_short: bool,
     fired_long: bool,
+    armed_release: bool,
 }
 
-/// Stateful joy-to-key evaluator supporting `Instant`, `ShortHold` (500 ms), `LongHold` (1000 ms),
-/// shared-button Short vs Long disambiguation, `JoyContext` (`All`/`Driving`/`Menu`), and held actions.
+/// Stateful joy-to-key evaluator supporting `Instant`, `ShortHold` (750 ms), `LongHold` (1500 ms),
+/// retail `+25 ms` activation margin (`RBRControls.dll!0x10016a5b`), shared-button `350 ms` release
+/// window (`0x10016a7d`), `JoyContext` (`All`/`Driving`/`Menu`), and held actions.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct JoyToKeyEvaluator {
     slots: Vec<JoyHoldSlot>,
@@ -462,6 +464,10 @@ impl JoyToKeyEvaluator {
         }
         let dt = dt_s.clamp(0.0, 0.1);
         let mut any_active = false;
+        let short_arm_s = JoyTriggerType::SHORT_HOLD_S + JoyTriggerType::HOLD_MARGIN_S - 1e-5;
+        let short_cancel_s =
+            JoyTriggerType::SHORT_HOLD_S + JoyTriggerType::SHARED_RELEASE_WINDOW_S - 1e-5;
+        let long_fire_s = JoyTriggerType::LONG_HOLD_S + JoyTriggerType::HOLD_MARGIN_S - 1e-5;
 
         for (idx, bind) in bindings.iter().enumerate() {
             let slot = &mut self.slots[idx];
@@ -497,28 +503,29 @@ impl JoyToKeyEvaluator {
                 JoyTriggerType::ShortHold => {
                     if pressed {
                         slot.hold_s += dt;
-                        if !has_sibling_long
-                            && !slot.fired_short
-                            && slot.hold_s >= JoyTriggerType::SHORT_HOLD_S
-                        {
+                        if has_sibling_long {
+                            if slot.hold_s >= short_arm_s && slot.hold_s < short_cancel_s {
+                                slot.armed_release = true;
+                            } else if slot.hold_s >= short_cancel_s {
+                                slot.armed_release = false;
+                            }
+                        } else if !slot.fired_short && slot.hold_s >= short_arm_s {
                             slot.fired_short = true;
                             fire = true;
                         }
                     } else if slot.was_pressed {
-                        if has_sibling_long
-                            && slot.hold_s >= JoyTriggerType::SHORT_HOLD_S
-                            && slot.hold_s < JoyTriggerType::LONG_HOLD_S
-                        {
+                        if has_sibling_long && slot.armed_release {
                             fire = true;
                         }
                         slot.hold_s = 0.0;
                         slot.fired_short = false;
+                        slot.armed_release = false;
                     }
                 }
                 JoyTriggerType::LongHold => {
                     if pressed {
                         slot.hold_s += dt;
-                        if !slot.fired_long && slot.hold_s >= JoyTriggerType::LONG_HOLD_S {
+                        if !slot.fired_long && slot.hold_s >= long_fire_s {
                             slot.fired_long = true;
                             fire = true;
                         }
@@ -1142,11 +1149,7 @@ impl InputManager {
         let ffb_rate_hz = game_root
             .map(load_ngp_ini_settings)
             .map_or(DEFAULT_FFB_RATE_HZ, |ngp| {
-                if ngp.ffb_rate_hz == 0 {
-                    DEFAULT_FFB_RATE_HZ
-                } else {
-                    ngp.ffb_rate_hz.clamp(60, 1000)
-                }
+                ngp.ffb_rate_hz.min(crate::ffb::MAX_FFB_RATE_HZ)
             });
         self.constant_force.set_rate_hz(ffb_rate_hz);
     }
@@ -1187,11 +1190,7 @@ impl InputManager {
         let ffb_rate_hz = game_root
             .map(load_ngp_ini_settings)
             .map_or(DEFAULT_FFB_RATE_HZ, |ngp| {
-                if ngp.ffb_rate_hz == 0 {
-                    DEFAULT_FFB_RATE_HZ
-                } else {
-                    ngp.ffb_rate_hz.clamp(60, 1000)
-                }
+                ngp.ffb_rate_hz.min(crate::ffb::MAX_FFB_RATE_HZ)
             });
         let constant_force = ConstantForceController::probe_native(ffb_rate_hz);
         if let Some(cf_name) = constant_force.device_name() {
@@ -1671,6 +1670,7 @@ impl InputManager {
 
         let mut raw_shift_up = false;
         let mut raw_shift_down = false;
+        let effective_hpattern = self.effective_hpattern_enabled();
 
         if !self.window_focused {
             self.drain_events();
@@ -1981,7 +1981,10 @@ impl InputManager {
                         }
                     }
                 }
-            } else {
+            } else if should_poll_legacy_dedicated_shifter(
+                &self.sim_rig.hshifter,
+                effective_hpattern,
+            ) {
                 for (id, gp) in gilrs.gamepads() {
                     if !gp.is_connected()
                         || !is_dedicated_shifter_name(gp.name())
@@ -2180,6 +2183,16 @@ fn apply_deadzone(raw: f32, deadzone: f32) -> f32 {
     }
     let norm = ((mag - deadzone) / (1.0 - deadzone)).clamp(0.0, 1.0);
     norm.copysign(raw)
+}
+
+pub(crate) fn should_poll_legacy_dedicated_shifter(
+    hs: &HShifterConfig,
+    effective_hpattern: bool,
+) -> bool {
+    // Retail `RBRControls.dll!0x1002f149..0x1002f1e7`: never poll legacy standalone USB H-shifter
+    // gates when H-shifter is disabled, when explicit gates are already bound, or when Sequential
+    // mode / a sequential car disables H-pattern shifting.
+    hs.enabled && !hs.has_any_gate_bound() && effective_hpattern
 }
 
 #[cfg(test)]
@@ -2649,7 +2662,7 @@ mod tests {
         assert_eq!(tracker.update_with_mode(None, false), Some(3), "AutoNeutral=false keeps last gate");
         assert_eq!(tracker.update_with_mode(None, true), Some(1), "AutoNeutral=true returns Neutral");
 
-        // 3. Joy-to-Key: shared button ShortHold (500ms) vs LongHold (1000ms) + POV hat + Context.
+        // 3. Joy-to-Key: shared button ShortHold (750 ms + 25 ms, 350 ms window) vs LongHold (1500 ms + 25 ms) + POV hat + Context.
         let shared_btn = b1_test;
         let pov_btn = ButtonBinding {
             device: Some(box0_key),
@@ -2685,11 +2698,11 @@ mod tests {
         eval.update(&bindings, &devices, true, 0.1, &mut act);
         assert!(!act.pacenote_earlier && !act.wipers && !act.headlights);
 
-        // Hold for 650 ms in driving -> POV fires on frame 0 only; release at 650 ms fires ONLY ShortHold!
+        // Hold for 850 ms in driving -> POV fires on frame 0 only; release at 850 ms fires ONLY ShortHold!
         let mut pov_fires = 0usize;
         let mut short_fires = 0usize;
         let mut long_fires = 0usize;
-        for _ in 0..13 {
+        for _ in 0..17 {
             let mut a = PadActions::default();
             eval.update(&bindings, &devices, false, 0.05, &mut a);
             if a.pacenote_earlier {
@@ -2706,15 +2719,15 @@ mod tests {
         assert_eq!(short_fires, 0, "ShortHold with LongHold sibling waits for release");
         assert_eq!(long_fires, 0);
 
-        // Release shared button at 650 ms -> fires ShortHold only.
+        // Release shared button at 850 ms -> fires ShortHold only.
         let mut released_devs = devices.clone();
         released_devs[3].buttons.clear();
         let mut a_rel = PadActions::default();
         eval.update(&bindings, &released_devs, false, 0.05, &mut a_rel);
         assert!(a_rel.wipers && !a_rel.headlights);
 
-        // Hold for 1050 ms -> fires LongHold at >= 1000 ms, and release does NOT fire ShortHold!
-        for _ in 0..21 {
+        // Hold for 1550 ms -> fires LongHold at >= 1525 ms, and release does NOT fire ShortHold!
+        for _ in 0..31 {
             let mut a = PadActions::default();
             eval.update(&bindings, &devices, false, 0.05, &mut a);
             if a.wipers {
@@ -2869,5 +2882,141 @@ mod tests {
             Some(MappedButton::RightThumb),
             Some(0)
         ));
+    }
+
+    #[test]
+    fn stage1b4_if_m1_joy_to_key_retail_750_1500_ms_and_350_ms_shared_cutoff() {
+        use rbr_formats::sim_rig::JoyContext;
+        let box_key = HidDeviceKey::new("Button Box", Some((0x1209, 0x0001)), 0);
+        let btn = ButtonBinding {
+            device: Some(box_key.clone()),
+            button: HidButtonId::RawCode(1),
+        };
+        let mut pressed_devs = vec![LiveHidDevice {
+            key: box_key.clone(),
+            axes: HashMap::new(),
+            buttons: HashMap::new(),
+            ff_supported: false,
+        }];
+        pressed_devs[0].buttons.insert(HidButtonId::RawCode(1), (true, 1.0));
+        let released_devs = vec![LiveHidDevice {
+            key: box_key,
+            axes: HashMap::new(),
+            buttons: HashMap::new(),
+            ff_supported: false,
+        }];
+        let bindings = vec![
+            JoyToKeyBinding {
+                action: JoyAction::Wipers,
+                button: btn.clone(),
+                trigger: JoyTriggerType::ShortHold,
+                context: JoyContext::Driving,
+            },
+            JoyToKeyBinding {
+                action: JoyAction::Headlights,
+                button: btn,
+                trigger: JoyTriggerType::LongHold,
+                context: JoyContext::Driving,
+            },
+        ];
+
+        // (a) Hold 600 ms and release -> NEITHER fires (retail ShortHold threshold is 750 + 25 = 775 ms).
+        let mut eval = JoyToKeyEvaluator::default();
+        for _ in 0..12 {
+            let mut a = PadActions::default();
+            eval.update(&bindings, &pressed_devs, false, 0.05, &mut a);
+            assert!(!a.wipers && !a.headlights);
+        }
+        let mut rel = PadActions::default();
+        eval.update(&bindings, &released_devs, false, 0.05, &mut rel);
+        assert!(
+            !rel.wipers && !rel.headlights,
+            "IF-M1: releasing at 600 ms must NOT fire ShortHold (retail threshold 775 ms)"
+        );
+
+        // (b) Hold 850 ms (inside [775 ms, 1100 ms)) and release -> ONLY ShortHold fires.
+        for _ in 0..17 {
+            let mut a = PadActions::default();
+            eval.update(&bindings, &pressed_devs, false, 0.05, &mut a);
+            assert!(!a.wipers && !a.headlights);
+        }
+        let mut rel2 = PadActions::default();
+        eval.update(&bindings, &released_devs, false, 0.05, &mut rel2);
+        assert!(
+            rel2.wipers && !rel2.headlights,
+            "IF-M1: releasing at 850 ms must fire ShortHold only"
+        );
+
+        // (c) Hold 1250 ms (past 750 + 350 = 1100 ms cutoff, before 1525 ms LongHold) and release -> NEITHER fires!
+        for _ in 0..25 {
+            let mut a = PadActions::default();
+            eval.update(&bindings, &pressed_devs, false, 0.05, &mut a);
+            assert!(
+                !a.wipers && !a.headlights,
+                "IF-M1: holding 1250 ms must NOT fire LongHold (retail threshold 1525 ms)"
+            );
+        }
+        let mut rel3 = PadActions::default();
+        eval.update(&bindings, &released_devs, false, 0.05, &mut rel3);
+        assert!(
+            !rel3.wipers && !rel3.headlights,
+            "IF-M1: releasing at 1250 ms (past 1100 ms cutoff) must fire neither ShortHold nor LongHold"
+        );
+
+        // (d) Hold 1550 ms -> ONLY LongHold fires while held; release fires neither.
+        let mut long_fired = false;
+        for _ in 0..31 {
+            let mut a = PadActions::default();
+            eval.update(&bindings, &pressed_devs, false, 0.05, &mut a);
+            assert!(!a.wipers);
+            if a.headlights {
+                long_fired = true;
+            }
+        }
+        assert!(long_fired, "IF-M1: holding 1550 ms must fire LongHold");
+        let mut rel4 = PadActions::default();
+        eval.update(&bindings, &released_devs, false, 0.05, &mut rel4);
+        assert!(!rel4.wipers && !rel4.headlights);
+    }
+
+    #[test]
+    fn stage1b4_if_m3_disabled_or_sequential_hshifter_never_polls_legacy_shifter() {
+        let mut hs_disabled_bound = HShifterConfig {
+            enabled: false,
+            ..HShifterConfig::default()
+        };
+        hs_disabled_bound.set_gate(
+            1,
+            Some(ButtonBinding {
+                device: None,
+                button: HidButtonId::RawCode(1),
+            }),
+        );
+        assert!(
+            !should_poll_legacy_dedicated_shifter(&hs_disabled_bound, true),
+            "IF-M3: disabled H-shifter with bound gates must NOT fall back to legacy shifter"
+        );
+
+        let hs_disabled_default = HShifterConfig {
+            enabled: false,
+            ..HShifterConfig::default()
+        };
+        assert!(
+            !should_poll_legacy_dedicated_shifter(&hs_disabled_default, true),
+            "IF-M3: disabled H-shifter must NOT fall back to legacy shifter"
+        );
+
+        let hs_seq = HShifterConfig {
+            enabled: true,
+            ..HShifterConfig::default()
+        };
+        assert!(
+            !should_poll_legacy_dedicated_shifter(&hs_seq, false),
+            "IF-M3: sequential mode / sequential car must NOT poll legacy H-shifter"
+        );
+        assert!(
+            should_poll_legacy_dedicated_shifter(&hs_seq, true),
+            "IF-M3: enabled unbound H-shifter on H-pattern car may poll legacy dedicated shifter"
+        );
     }
 }
