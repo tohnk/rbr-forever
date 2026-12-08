@@ -1007,12 +1007,12 @@ pub fn parse_car_ini(doc: &IniDoc) -> CarIniData {
         }
     }
 
-    // Parse `[Point_engine]` and groups of 4 `[Point_antenna_01..16]` (`HedgeHog3D.dll!0x10018b00`).
+    // Parse `[Point_engine]` and consecutive 4-node `[Point_antenna_%02d]` chains (`HedgeHog3D.dll!0x10018b00`).
     let engine_point = doc
         .section("Point_engine")
         .and_then(|sec| sec.get_vec3("Pos"));
     let mut antenna_chains = Vec::new();
-    for group in 0..4usize {
+    for group in 0usize.. {
         let mut nodes = [[0.0f32; 3]; 4];
         let mut complete = true;
         for (j, slot) in nodes.iter_mut().enumerate() {
@@ -4735,6 +4735,21 @@ AmbientRed = 0.6
             )) - 6000.0)
                 .abs()
                 < 1e-6
+        );
+    }
+
+    #[test]
+    fn stage1b3_l3_car_ini_parses_unbounded_antenna_chains() {
+        let mut ini = String::new();
+        for idx in 1..=20 {
+            ini.push_str(&format!("[Point_antenna_{idx:02}]\nPos = 0.0 {idx}.0 0.0\n"));
+        }
+        let doc = IniDoc::parse_str(&ini);
+        let parsed = parse_car_ini(&doc);
+        assert_eq!(
+            parsed.antenna_chains.len(),
+            5,
+            "L3: HedgeHog3D!0x10018b00 parses all consecutive 4-node Point_antenna_%02d chains without a 4-chain cap"
         );
     }
 }

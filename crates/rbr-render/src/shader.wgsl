@@ -1,3 +1,5 @@
+// Provenance: hedgehog3d_dll:0x1007a130, hedgehog3d_dll:0x1002e9f0, hedgehog3d_dll:0x10029bf0, hedgehog3d_dll:0x1002f0c0, hedgehog3d_dll:0x1002f600, hedgehog3d_dll:0x100553b0, hedgehog3d_dll:0x10057080, hedgehog3d_dll:0x100671c0, hedgehog3d_dll:0x100706c0, hedgehog3d_dll:0x1007b3e0, hedgehog3d_dll:0x1007b930, hedgehog3d_dll:0x1007bc60, hedgehog3d_dll:0x1007d380, hedgehog3d_dll:0x1007df00, hedgehog3d_dll:0x10017f50, hedgehog3d_dll:0x100165d0, hedgehog3d_dll:0x10001230, rbr_rx_dll:0x100198b0, rbr_rx_dll:0x10019c70, rbr_rx_dll:0x10015600, rbr_rx_dll:0x10015890, rbr_rx_dll:0x1001d510, rbr_rx_dll:0x1001d7e0, rbrhud_dll:0x10366540, rbrhud_dll:0x103698e0
+
 struct FrameUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
@@ -16,7 +18,7 @@ struct FrameUniform {
     shadow_params: vec4<f32>,
     // x: wetness (0..1), y: specular_alpha, z: specular_glossiness, w: terrain_reflectance
     weather_params: vec4<f32>,
-    // Dual dynamic car headlight spotlight cones (`RBR!0x00469210`, `HedgeHog3D.dll!0x10016fd0`).
+    // Dual dynamic car headlight spotlight cones (`RBRHUD.dll!0x103698e0`, RSF `RL*.pso` extension).
     // xyz: world bulb position, w: intensity (0..1, 0 when off or detached/smashed)
     headlight_pos_l: vec4<f32>,
     // xyz: world unit beam aim direction, w: beam range (m)
@@ -224,12 +226,9 @@ fn eval_retail_scattering(v_to_cam: vec3<f32>, view_z: f32, scale_c66x: f32) -> 
         abs(brm) < vec3<f32>(1e-10),
     );
     let sun_term = frame.scatter_sun_c55.rgb * frame.scatter_sun_c55.w;
-    let raw_ext = fex * frame.scatter_terr_c56.rgb * (frame.scatter_sun_c41.w * sun_term);
-    let has_terr_refl = max(
-        frame.scatter_terr_c56.r,
-        max(frame.scatter_terr_c56.g, frame.scatter_terr_c56.b),
-    ) > 1e-5;
-    let eff_ext = select(vec3<f32>(2.0), raw_ext, has_terr_refl);
+    // Exact `HedgeHog3D.dll!0x1007a130` (`RLSingleTexture.vso`: `mul r3, r1, c56`):
+    // no zero-reflectance fallback (preserves shipped `[01m_crisp_clear]` `Terrain_Reflectance = 0`).
+    let eff_ext = fex * frame.scatter_terr_c56.rgb * (frame.scatter_sun_c41.w * sun_term);
     let inscatter = (frame.scatter_beta_dr_c59.rgb * phase1 + frame.scatter_beta_dm_c60.rgb * phase2)
         * one_minus_fex_over_brm
         * (frame.scatter_terr_c56.w * sun_term);
@@ -597,7 +596,7 @@ fn sample_env_reflection(
     return env_col;
 }
 
-// Evaluates a single car headlamp spotlight cone onto world geometry (`RBR!0x00469210`).
+// Evaluates a single car headlamp spotlight cone onto world geometry (`RBRHUD.dll!0x103698e0`).
 fn eval_one_headlight(
     light_pos: vec3<f32>,
     intensity: f32,
@@ -640,7 +639,7 @@ fn eval_one_headlight(
     let beam_col = pow(max(frame.headlight_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2))
         * (intensity * cone * atten);
 
-    // Forward specular glint on wet asphalt/gravel road ahead (`HedgeHog3D.dll!0x10018670`).
+    // Forward specular glint on wet asphalt/gravel road ahead (`RBRHUD.dll!0x103698e0` spotlight beam).
     let hl_h_raw = l_dir + v;
     let hl_h = select(world_n, normalize(hl_h_raw), dot(hl_h_raw, hl_h_raw) > 1e-8);
     let hl_spec_pow = mix(20.0, 68.0, wetness);

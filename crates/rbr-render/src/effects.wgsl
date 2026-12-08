@@ -1,3 +1,5 @@
+// Provenance: rbr_sse_non4gb:0x005df2e0, rbr_sse_non4gb:0x005ecc30, rbr_sse_non4gb:0x005ed100, rbr_sse_non4gb:0x005ee360, rbr_sse_non4gb:0x005f0320, rbr_sse_non4gb:0x005f05e0, rbr_sse_non4gb:0x005f0de0
+
 struct FrameUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,

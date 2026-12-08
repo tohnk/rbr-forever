@@ -1,4 +1,6 @@
 //! Loads RBR 1.02 and RSF custom cars (`.sgc` + `<car>.ini` + `Textures/*.dds`) into [`SceneData`].
+//!
+//! Provenance: hedgehog3d_dll:0x1001e090, hedgehog3d_dll:0x1001fde0, hedgehog3d_dll:0x1001fc70, hedgehog3d_dll:0x10017f50, hedgehog3d_dll:0x100165d0, hedgehog3d_dll:0x10018b00, hedgehog3d_dll:0x1003e190, hedgehog3d_dll:0x1007b3e0, hedgehog3d_dll:0x1007b930, hedgehog3d_dll:0x1007d380, hedgehog3d_dll:0x10016fd0, hedgehog3d_dll:0x10068e30, hedgehog3d_dll:0x1000a7c0, rbr_sse_non4gb:0x00469210, rbr_sse_non4gb:0x0046b160, rbr_sse_non4gb:0x0046d980, rbr_sse_non4gb:0x005f4a30, locomotion_dll:0x1001d630
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -1633,7 +1635,7 @@ pub fn load_car_into_scene_with_cache(
             .or_else(|| resolve_shifted("Point_engine").map(|m| m.w_axis.truncate()));
 
         // Dynamic roof whip antenna 4-node chains (`HedgeHog3D.dll!0x10018b00`):
-        // strictly read from `<car>.ini` `[Point_antenna_01..16]` (never falling back to unused
+        // strictly read from `<car>.ini` `[Point_antenna_%02d]` (never falling back to unused
         // `.sgc` donor-chassis helpers, which float above roofs or duplicate static meshes on
         // 20 shipped RSF cars), filtering degenerate zero-length mod chains (`500_Abarth_R3T`,
         // `Citroen_C3_WRC17`).
@@ -2846,7 +2848,7 @@ fn classify_retail_car_shader(
     mat_name_low: &str,
 ) -> (u32, bool) {
     match ini_shader {
-        "carpaint" | "carpaint1" => (CAR_SHADER_CLASS_PAINT, true),
+        "carpaint" | "carpaint1" | "carpaint transparent" => (CAR_SHADER_CLASS_PAINT, true),
         "carpaintint" | "carpaintinternal" => (CAR_SHADER_CLASS_PAINT_INT, true),
         "carintglass" | "carglassinternal" => (CAR_SHADER_CLASS_INT_GLASS, false),
         "carglass" => (CAR_SHADER_CLASS_GLASS, false),
@@ -2907,7 +2909,7 @@ fn classify_car_wear_binding(
     {
         return (None, None, 0);
     }
-    if ini_shader == "carpaintint" {
+    if ini_shader == "carpaintint" || ini_shader == "carpaintinternal" {
         return match wear.internal_scrape {
             Some(s) => (None, Some(s), CAR_WEAR_FLAG_SCRAPE),
             None => (None, None, 0),
@@ -2927,8 +2929,10 @@ fn classify_car_wear_binding(
             None => (None, None, 0),
         };
     }
-    let is_ext_paint = ini_shader == "carpaint"
-        || (ini_shader.is_empty()
+    let is_ext_paint = matches!(
+        ini_shader,
+        "carpaint" | "carpaint1" | "carpaint transparent"
+    ) || (ini_shader.is_empty()
             && !is_wheel
             && mesh_low.starts_with("e_")
             && !mesh_low.contains("light")
@@ -3799,6 +3803,38 @@ mod tests {
             classify_car_mesh_scope(&pc_premove, TyreKind::Tarmac, None, None, false, false, parts),
             None,
             "M2: pc_e_premove helper must remain excluded"
+        );
+    }
+
+    #[test]
+    fn stage1b3_l2_car_wear_and_shader_match_carpaint_aliases() {
+        let wear = CarWearTextures {
+            dirt: Some(1),
+            tire_dirt: None,
+            scrape: Some(2),
+            internal_scrape: Some(3),
+            gloss: Some(4),
+            ws_broken: Some(5),
+        };
+        assert_eq!(
+            classify_car_wear_binding(&wear, "carpaint1", "e_hood", "body", false, false, None, false),
+            (Some(1), Some(2), CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE),
+            "L2: carpaint1 must bind exterior dirt + scrape"
+        );
+        assert_eq!(
+            classify_car_wear_binding(&wear, "carpaintinternal", "i_door", "int", false, false, None, false),
+            (None, Some(3), CAR_WEAR_FLAG_SCRAPE),
+            "L2: carpaintinternal must bind internal scrape"
+        );
+        assert_eq!(
+            classify_car_wear_binding(&wear, "carpaint transparent", "e_light_ramp", "body", false, false, None, false),
+            (Some(1), Some(2), CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE),
+            "L2: 'carpaint transparent' must bind exterior dirt + scrape"
+        );
+        assert_eq!(
+            classify_retail_car_shader("carpaint transparent", false, false, false, ""),
+            (CAR_SHADER_CLASS_PAINT, true),
+            "L2: 'carpaint transparent' must classify as CAR_SHADER_CLASS_PAINT"
         );
     }
 }

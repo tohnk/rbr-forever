@@ -1,3 +1,4 @@
+// Provenance: rbrhud_dll:0x103f4c02..0x103f4d5e
 // Shared 2D textured triangle shader for RSF `Plugins/RBRHUD/` 3D cockpit gauge RTs
 // and 2D screen-space overlays (non-premultiplied `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`).
 

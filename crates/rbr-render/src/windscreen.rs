@@ -1,9 +1,11 @@
 //! 2D interior windscreen raindrop accumulation, wiper-blade arc clearing, fading wiper trails,
 //! and impact-driven cracked glass (`Textures/WS_Broken.dds`) overlay.
 //!
-//! Independently derived from RBR's `NParticleSystem2D::CParticleSystem` (`RBR!0x00451770`,
-//! `0x005f23f0`, `0x005f3960`, `0x005f55d0`, `0x005f5960`, `0x005f5c30`, `0x005f5ff0`,
-//! `0x005f6820`, `0x005f7d40`).
+//! Independently derived from RBR's `NParticleSystem2D::CParticleSystem` (`RBR!0x00450d60`,
+//! `0x00451770`, `0x00451e00`, `0x00451f00`, `0x005f23f0`, `0x005f3960`, `0x005f5960`,
+//! `0x005f5c30`, `0x005f5ff0`, `0x005f6820`, `0x005f7d40`).
+//!
+//! Provenance: rbr_sse_non4gb:0x00450d60, rbr_sse_non4gb:0x00451770, rbr_sse_non4gb:0x00451e00, rbr_sse_non4gb:0x00451f00, rbr_sse_non4gb:0x005f2270, rbr_sse_non4gb:0x005f23f0, rbr_sse_non4gb:0x005f3960, rbr_sse_non4gb:0x005f5960, rbr_sse_non4gb:0x005f5c30, rbr_sse_non4gb:0x005f5ff0, rbr_sse_non4gb:0x005f6820, rbr_sse_non4gb:0x005f7d40
 
 use bytemuck::{Pod, Zeroable};
 
@@ -17,12 +19,16 @@ const MAX_WIPER_TRAILS: usize = 48;
 /// Maximum screen-space quads: 2 quads/drop (sub+add) + trails + 1 full-screen crack quad.
 const MAX_WS_QUADS: usize = MAX_DROPS * 2 + MAX_WIPER_TRAILS + 4;
 
-/// Left and right wiper pivot positions in normalized windscreen UV `(x in 0..1, y in 0..1 top->bottom)`
-/// matching RBR's twin bottom-hinged wipers (`DAT_0167e820` / `DAT_0167e828` in `0x005f5960`).
-const LEFT_WIPER_PIVOT: [f32; 2] = [0.27, 1.06];
-const RIGHT_WIPER_PIVOT: [f32; 2] = [0.76, 1.06];
-const WIPER_R_MIN: f32 = 0.26;
-const WIPER_R_MAX: f32 = 0.74;
+/// Asymmetric twin parallel wiper pivots & inner/outer radii in normalized windscreen UV
+/// `(x in 0..1, y in 0..1 top->bottom)` matching retail `RBR!0x005f8a50` (`DAT_0167e820` /
+/// `DAT_0167e828` in `0x005f5960`: left `(0.30, 0.0)` `R ∈ [0.27, 0.94]`, right `(1.10, 0.0)`
+/// `R ∈ [0.50, 0.92]` in bottom-up windscreen UV -> `v = 1.0` in top-down UV).
+const LEFT_WIPER_PIVOT: [f32; 2] = [0.30, 1.0];
+const LEFT_WIPER_R_MIN: f32 = 0.27;
+const LEFT_WIPER_R_MAX: f32 = 0.94;
+const RIGHT_WIPER_PIVOT: [f32; 2] = [1.10, 1.0];
+const RIGHT_WIPER_R_MIN: f32 = 0.50;
+const RIGHT_WIPER_R_MAX: f32 = 0.92;
 
 /// Aspect-compensated horizontal span factor shared identically by wiper droplet clearing and
 /// rendered wiper-trail arcs so wiper sweeps stay circular across 4:3, 16:9, and 21:9 viewports.
@@ -60,6 +66,8 @@ struct WindscreenDrop {
 #[derive(Debug, Clone, Copy)]
 struct WiperTrailQuad {
     pivot: [f32; 2],
+    r_min: f32,
+    r_max: f32,
     angle_a: f32,
     angle_b: f32,
     age_s: f32,
@@ -386,7 +394,7 @@ impl WindscreenRenderer {
     /// Advances 2D windscreen droplet accumulation, airflow streaking (`RBR!0x005f3960`,
     /// `0x005f6820`), and dual wiper-blade sweep clearing (`RBR!0x005f5960`, `0x005f5ff0`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x005f23f0, rbr_sse_non4gb:0x005f3960, rbr_sse_non4gb:0x005f55d0, rbr_sse_non4gb:0x005f5960, rbr_sse_non4gb:0x005f5ff0, rbr_sse_non4gb:0x005f6820
+    /// Provenance: rbr_sse_non4gb:0x005f23f0, rbr_sse_non4gb:0x005f3960, rbr_sse_non4gb:0x005f5960, rbr_sse_non4gb:0x005f5ff0, rbr_sse_non4gb:0x005f6820
     pub(crate) fn step(&mut self, dt: f32, raw_input: WindscreenOverlayInput) {
         if !self.spawn_accum.is_finite() {
             self.spawn_accum = 0.0;
@@ -426,12 +434,17 @@ impl WindscreenRenderer {
         let trail_arc = (cur_blade_ang - self.last_trail_blade_ang).abs();
         if trail_arc > 0.02 {
             if input.precip_intensity > 0.05 || !self.drops.is_empty() {
-                for pivot in [LEFT_WIPER_PIVOT, RIGHT_WIPER_PIVOT] {
+                for (pivot, r_min, r_max) in [
+                    (LEFT_WIPER_PIVOT, LEFT_WIPER_R_MIN, LEFT_WIPER_R_MAX),
+                    (RIGHT_WIPER_PIVOT, RIGHT_WIPER_R_MIN, RIGHT_WIPER_R_MAX),
+                ] {
                     if self.trails.len() >= MAX_WIPER_TRAILS {
                         self.trails.remove(0);
                     }
                     self.trails.push(WiperTrailQuad {
                         pivot,
+                        r_min,
+                        r_max,
                         angle_a: self.last_trail_blade_ang,
                         angle_b: cur_blade_ang,
                         age_s: 0.0,
@@ -514,11 +527,27 @@ impl WindscreenRenderer {
             let new_l = point_blade_side([d.u, d.v], LEFT_WIPER_PIVOT, cur_blade_ang, x_scale);
             let new_r = point_blade_side([d.u, d.v], RIGHT_WIPER_PIVOT, cur_blade_ang, x_scale);
             if blade_moved || input.wipers_active {
-                if new_l != d.side_left && point_in_wiper_band([d.u, d.v], LEFT_WIPER_PIVOT, x_scale) {
+                if new_l != d.side_left
+                    && point_in_wiper_band(
+                        [d.u, d.v],
+                        LEFT_WIPER_PIVOT,
+                        LEFT_WIPER_R_MIN,
+                        LEFT_WIPER_R_MAX,
+                        x_scale,
+                    )
+                {
                     wiped_this_step += 1;
                     return false;
                 }
-                if new_r != d.side_right && point_in_wiper_band([d.u, d.v], RIGHT_WIPER_PIVOT, x_scale) {
+                if new_r != d.side_right
+                    && point_in_wiper_band(
+                        [d.u, d.v],
+                        RIGHT_WIPER_PIVOT,
+                        RIGHT_WIPER_R_MIN,
+                        RIGHT_WIPER_R_MAX,
+                        x_scale,
+                    )
+                {
                     wiped_this_step += 1;
                     return false;
                 }
@@ -557,10 +586,10 @@ impl WindscreenRenderer {
             if alpha < 0.008 {
                 continue;
             }
-            let p0 = polar_point(tr.pivot, tr.angle_a, WIPER_R_MIN, x_scale);
-            let p1 = polar_point(tr.pivot, tr.angle_a, WIPER_R_MAX, x_scale);
-            let p2 = polar_point(tr.pivot, tr.angle_b, WIPER_R_MAX, x_scale);
-            let p3 = polar_point(tr.pivot, tr.angle_b, WIPER_R_MIN, x_scale);
+            let p0 = polar_point(tr.pivot, tr.angle_a, tr.r_min, x_scale);
+            let p1 = polar_point(tr.pivot, tr.angle_a, tr.r_max, x_scale);
+            let p2 = polar_point(tr.pivot, tr.angle_b, tr.r_max, x_scale);
+            let p3 = polar_point(tr.pivot, tr.angle_b, tr.r_min, x_scale);
             push_uv_quad(
                 &mut self.verts_cpu,
                 [p0, p1, p2, p3],
@@ -745,14 +774,20 @@ fn point_blade_side(pt: [f32; 2], pivot: [f32; 2], angle: f32, x_scale: f32) -> 
     (bx * dy - by * dx) > 0.0
 }
 
-fn point_in_wiper_band(pt: [f32; 2], pivot: [f32; 2], x_scale: f32) -> bool {
+fn point_in_wiper_band(
+    pt: [f32; 2],
+    pivot: [f32; 2],
+    r_min: f32,
+    r_max: f32,
+    x_scale: f32,
+) -> bool {
     let dx = (pt[0] - pivot[0]) / x_scale;
     let dy = pivot[1] - pt[1];
     if dy < 0.0 {
         return false;
     }
     let r2 = dx * dx + dy * dy;
-    r2 > WIPER_R_MIN * WIPER_R_MIN && r2 < WIPER_R_MAX * WIPER_R_MAX
+    r2 > r_min * r_min && r2 < r_max * r_max
 }
 
 fn polar_point(pivot: [f32; 2], angle: f32, r: f32, x_scale: f32) -> [f32; 2] {
@@ -798,11 +833,11 @@ mod tests {
     fn s5b_l15_aspect_aware_wiper_band_matches_polar_point_across_aspects() {
         for aspect in [4.0 / 3.0, 16.0 / 9.0, 21.0 / 9.0] {
             let x_scale = effective_wiper_x_scale(aspect);
-            let mid_r = 0.5 * (WIPER_R_MIN + WIPER_R_MAX);
+            let mid_r = 0.5 * (LEFT_WIPER_R_MIN + LEFT_WIPER_R_MAX);
             let ang = 0.9f32;
             let pt = polar_point(LEFT_WIPER_PIVOT, ang, mid_r, x_scale);
             assert!(
-                point_in_wiper_band(pt, LEFT_WIPER_PIVOT, x_scale),
+                point_in_wiper_band(pt, LEFT_WIPER_PIVOT, LEFT_WIPER_R_MIN, LEFT_WIPER_R_MAX, x_scale),
                 "polar_point on wiper arm must lie inside wiper band at aspect={aspect:.2} (x_scale={x_scale:.3})"
             );
             // Slightly ahead vs behind blade angle must report opposite blade sides.
@@ -916,7 +951,7 @@ mod tests {
         // Dim snow/add texture (sRGB 72/255 = 0.065 linear, glint ~0.40 linear << bg 0.75 linear):
         // Under ALPHA_BLENDING over bg=0.75 (~224 sRGB), blending ~0.40 over 0.75 DARKENS (< 224),
         // whereas retail Additive (SRCALPHA + ONE) STRICTLY BRIGHTENS (> 224)!
-        for px in atlases.windscreen_layers[WS_LAYER_SNOW_ADD as usize].chunks_exact_mut(4) {
+        for px in atlases.windscreen_layers[WS_LAYER_SNOW_ADD as usize].as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[72, 72, 72, 255]);
         }
         let mut ws = WindscreenRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, &atlases);
@@ -965,6 +1000,8 @@ mod tests {
         // BOTH strictly inside the quad and above glass_mask cutoff!
         ws.trails.push(WiperTrailQuad {
             pivot: [0.5, 1.0],
+            r_min: 0.26,
+            r_max: 0.74,
             angle_a: 1.0,
             angle_b: 2.14,
             age_s: 0.0,
@@ -980,6 +1017,32 @@ mod tests {
         assert!(
             right_px <= 2 && left_px >= 12,
             "M11: DXT1 WS_Wiper_Trail (a=255, split RGB 0/255) must yield dark right={right_px} and lit left={left_px} (pre-fix ignores RGB so right==left)"
+        );
+    }
+
+    #[test]
+    fn stage1b3_l11_windscreen_asymmetric_retail_wiper_pivots_and_unmasked_crack() {
+        // 1. Asymmetric twin parallel wiper pivots matching `RBR!0x005f8a50`:
+        //    left (0.30, 1.0) R in [0.27, 0.94], right (1.10, 1.0) R in [0.50, 0.92].
+        assert!((LEFT_WIPER_PIVOT[0] - 0.30).abs() < 1e-4 && (LEFT_WIPER_PIVOT[1] - 1.0).abs() < 1e-4);
+        assert!((RIGHT_WIPER_PIVOT[0] - 1.10).abs() < 1e-4 && (RIGHT_WIPER_PIVOT[1] - 1.0).abs() < 1e-4);
+        // 2. Cracked glass (`WS_Broken.dds`, params.y = 2.0) must not be masked off at v = 0.85.
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("adapter");
+        let (device, queue, _) = crate::renderer::request_device(&adapter).expect("device");
+        let mut atlases = ShippedSpriteAtlases::load(None);
+        for px in atlases.windscreen_layers[WS_LAYER_BROKEN as usize].as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let mut ws = WindscreenRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, &atlases);
+        ws.last_input.visible = true;
+        ws.last_input.crack_damage = 1.0;
+        let rgba = render_windscreen_over_bg(&mut ws, &device, &queue, 0.0, 32, 32);
+        let bottom_px = rgba[(28 * 32 + 16) * 4]; // v = 28.5/32 = 0.89 (below old glass_mask 0.80 cutoff!)
+        assert!(
+            bottom_px > 120,
+            "L11: WS_Broken.dds crack overlay must not be clipped out at v=0.89 by glass_mask (got {bottom_px})"
         );
     }
 }

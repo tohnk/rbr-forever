@@ -5,6 +5,8 @@
 //! `countdown_0000_0.png..countdown_0005_5.png` digits (downsampled to `256×256` Lanczos3) plus
 //! `countdown_dot.png` (`32×32`) into one persistent `1024×512` `Rgba8UnormSrgb` GPU atlas so
 //! `HudRenderer` draws start lights on its existing pipeline with `0` extra render pipelines.
+//!
+//! Provenance: RBRCountdown.dll!0x10003520, RBRCountdown.dll!0x1000cc00..0x1000d069, RBRCountdown.dll!0x1000c970..0x1000cbf0, RBRCountdown.dll!0x1000d8d0..0x1000daf8
 
 use std::fs;
 use std::path::{Path, PathBuf};

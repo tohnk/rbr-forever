@@ -182,6 +182,7 @@ fn make_editor_hud() -> HudState {
         shift_upshift_rpm: None,
         is_top_gear: false,
         turbo_boost_01: 0.0,
+        turbo_pressure_pa: None,
         engine_temp_c: 88.0,
         gear_label: "N".to_string(),
         auto_shift: true,
@@ -257,9 +258,13 @@ fn p6_pacenote_editor_split_wings_and_zero_diff_center_corridor_gpu() {
         54.0,
     );
 
-    // 1. Baseline 3D render with NO HUD and NO virtual mirror.
+    // 1. Prime dynamic 6-face env cubemap & Metal 4× MSAA pipeline state, then capture the
+    //    steady-state baseline 3D render with NO HUD and NO virtual mirror.
     renderer.set_rearview_mirror(true, false);
     renderer.set_hud(None);
+    let _prime = renderer
+        .render_to_rgba8(1280, 720, &cam)
+        .expect("prime renderer");
     let baseline = renderer
         .render_to_rgba8(1280, 720, &cam)
         .expect("render baseline");

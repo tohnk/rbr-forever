@@ -9,6 +9,8 @@
 //! - Bakes directional sun + hemisphere ambient shading into vertex RGB while preserving
 //!   `vertex.color.a` for `BTB_DiffuseVertLerp` blending (`colorA * (1 - w) + colorB * w`).
 //! - Batches instanced geometry spatially by `(material, 250m grid cell, LOD)` for high FPS.
+//!
+//! Provenance: rbr_rx_dll:0x1001fff0, rbr_rx_dll:0x1001d7e0, rbr_rx_dll:0x1001eaa0, rbr_rx_dll:0x100183e0, rbr_rx_dll:0x10015890, rbr_rx_dll:0x10015600, rbr_rx_dll:0x10016700, rbr_rx_dll:0x10019c70, rbr_rx_dll:0x1001d510, rbr_rx_dll:0x100205b0, rbr_rx_dll:0x10020740
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -61,8 +63,9 @@ fn resolve_btb_material(
 ) -> ResolvedBtbMaterial {
     if let Some(bm) = btb.material(xmat_key) {
         if bm.is_sky {
+            let t0 = resolve_tex(scene, tex_zip, &bm.diffuse_basename, false).unwrap_or(0);
             return ResolvedBtbMaterial {
-                tex0: 0,
+                tex0: t0,
                 tex1: None,
                 tex2: None,
                 tex3: None,
@@ -167,6 +170,7 @@ struct BatchAccum {
     ambient: [f32; 3],
     specular_power: f32,
     alpha_cutout: bool,
+    is_sky: bool,
     source_prop_id: Option<u32>,
 }
 
@@ -429,38 +433,29 @@ pub fn load_btb_stage_with_cache(
             )?,
         };
 
-        // Exact `rbr_rx.dll!0x100168a6` / `0x100169f4` runtime LOD culling: renders iff strictly
-        // `LODIn < dist < LODOut` (`D4-10`). Skip non-terrain objects with `LODOut <= 0`, non-finite
-        // `LODOut`, or inverted `LODIn >= LODOut` BEFORE clamping (after `next_prop_id` reservation
-        // above so KSH prop IDs remain in strict lockstep with `StageCollision`).
+        // Exact `rbr_rx.dll!0x100168a6` / `0x100169f4` / `0x100184ef` runtime LOD culling:
+        // renders iff strictly `LODIn <= dist < LODOut` uniformly across all objects (including
+        // `t_*` terrain). Skip entries with `LODOut <= 0`, non-finite `LODOut`, or inverted
+        // `LODIn >= LODOut` BEFORE clamping (after `next_prop_id` reservation above so KSH prop
+        // IDs remain in strict lockstep with `StageCollision`).
         let is_terrain = obj.file_stem.to_ascii_lowercase().starts_with("t_");
         let raw_lod_in = if obj.lod_in.is_finite() && obj.lod_in > 0.0 {
             obj.lod_in
         } else {
             0.0
         };
-        if !is_terrain
-            && (!obj.lod_out.is_finite() || obj.lod_out <= 0.0 || raw_lod_in >= obj.lod_out)
-        {
+        if !obj.lod_out.is_finite() || obj.lod_out <= 0.0 || raw_lod_in >= obj.lod_out {
             continue;
         }
-        let (lod_out_bucket, lod, obj_max_dist) = if is_terrain {
-            (0u16, LodClass::Always, 0.0f32)
+        let d = obj.lod_out.min(50_000.0);
+        let lod_out_bucket = (d / 15.0).round().clamp(1.0, 4000.0) as u16;
+        let lod = if d < 600.0 {
+            LodClass::Near
         } else {
-            let d = obj.lod_out.min(50_000.0);
-            let bucket = (d / 15.0).round().clamp(1.0, 4000.0) as u16;
-            let lod_cls = if d < 600.0 {
-                LodClass::Near
-            } else {
-                LodClass::Always
-            };
-            (bucket, lod_cls, d)
+            LodClass::Always
         };
-        let obj_min_dist = if is_terrain {
-            0.0
-        } else {
-            raw_lod_in.min(obj_max_dist)
-        };
+        let obj_max_dist = d;
+        let obj_min_dist = raw_lod_in.min(obj_max_dist);
         if !is_terrain && obj.collision_model != 1 {
             *stem_inst_counts.entry(obj.file_stem.clone()).or_insert(0) += xforms.len();
         }
@@ -506,7 +501,12 @@ pub fn load_btb_stage_with_cache(
             continue;
         };
 
+        let has_sky_mat = mesh
+            .materials
+            .iter()
+            .any(|m| btb.material(&m.texture_name).is_some_and(|bm| bm.is_sky));
         let can_instance = !entry.is_terrain
+            && !has_sky_mat
             && obj.collision_model != 1
             && stem_inst_counts
                 .get(&obj.file_stem)
@@ -739,9 +739,6 @@ pub fn load_btb_stage_with_cache(
                 let mat_idx = (mesh.tri_materials.get(tri_i).copied().unwrap_or(0) as usize)
                     .min(mat_count - 1);
                 let rm = mesh_mat_resolved[mat_idx];
-                if rm.is_sky {
-                    continue;
-                }
                 let is_up_normal = rm.is_up_normal;
 
                 let lod_in_bucket = entry.obj_min_dist.round().clamp(0.0, u16::MAX as f32) as u16;
@@ -757,9 +754,13 @@ pub fn load_btb_stage_with_cache(
                 let batch = batches.entry(batch_key).or_insert_with(|| {
                     // `RR-5`: Shipped `RX_CONTENT/COMMON/FX/BTB_Diffuse*.fx` sets `CullMode = NONE`
                     // on EVERY technique (`Default`, `DefaultUp`, `Transparent`, instanced); route
-                    // ALL BTB batches to `RenderLayer::Cutout` (`double_sided_opaque_pipeline` when
-                    // `alpha_cutout == false`, two-pass cutout+fringe when `alpha_cutout == true`).
-                    let layer = RenderLayer::Cutout;
+                    // non-sky BTB batches to `RenderLayer::Cutout` and `BTB_Sky` (`rbr_rx.dll!0x100205b0`)
+                    // to `RenderLayer::Sky`.
+                    let layer = if rm.is_sky {
+                        RenderLayer::Sky
+                    } else {
+                        RenderLayer::Cutout
+                    };
                     BatchAccum {
                         verts: Vec::new(),
                         indices: Vec::new(),
@@ -779,6 +780,7 @@ pub fn load_btb_stage_with_cache(
                         ambient: rm.ambient,
                         specular_power: rm.specular_power,
                         alpha_cutout: rm.alpha_cutout,
+                        is_sky: rm.is_sky,
                         source_prop_id: instance_prop_id,
                     }
                 });
@@ -1033,7 +1035,7 @@ pub fn load_btb_stage_with_cache(
                 alpha_cutout: false,
                 alpha_ref: 0.0,
                 lit: false,
-                is_sky: false,
+                is_sky: batch.is_sky,
                 emissive_boost: 0.0,
                 base_color: [1.0, 1.0, 1.0, 1.0],
                 shininess: batch.specular_power,
@@ -1077,7 +1079,7 @@ pub fn load_btb_stage_with_cache(
                 alpha_cutout: false,
                 alpha_ref: 0.0,
                 lit: false,
-                is_sky: false,
+                is_sky: batch.is_sky,
                 emissive_boost: 0.0,
                 base_color: [1.0, 1.0, 1.0, 1.0],
                 shininess: batch.specular_power,

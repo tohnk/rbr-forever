@@ -1,3 +1,7 @@
+// Provenance: rbr_sse_non4gb:0x00450d60, rbr_sse_non4gb:0x00451770, rbr_sse_non4gb:0x00451e00, rbr_sse_non4gb:0x00451f00
+// Note: retail NParticleSystem2D uses D3D9 fixed-function FVF 0x142 (not CarGlassInternal.pso),
+// dispatched by Ghidra-missed CWindscreenRenderer::Render (rbr_sse_non4gb:0x00452020..0x004521d5).
+
 struct WsVsIn {
     @location(0) pos_ndc: vec2<f32>,
     @location(1) uv: vec2<f32>,
@@ -78,8 +82,9 @@ fn fs_windscreen(in: WsVsOut) -> @location(0) vec4<f32> {
         return encode_ws_out(clamp(streak_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
     }
     if (in.params.y > 1.5) {
-        // Cracked windshield (`Textures/WS_Broken.dds`, Alpha Blend): crisp specular glass fractures.
-        let alpha = texel.a * in.color.a * glass_mask;
+        // Cracked windshield (`Textures/WS_Broken.dds`, Alpha Blend): render across the full
+        // windshield surface without heuristic `glass_mask` cutoff (`RBR!0x00451f00`).
+        let alpha = texel.a * in.color.a;
         if (alpha < 0.01) {
             discard;
         }

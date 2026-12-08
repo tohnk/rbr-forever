@@ -1,4 +1,6 @@
 //! Unified GPU-ready scene representation shared by stage and car loaders.
+//!
+//! Provenance: hedgehog3d_dll:0x10080540, hedgehog3d_dll:0x10080670, hedgehog3d_dll:0x100806d0, hedgehog3d_dll:0x10001040, hedgehog3d_dll:0x1007a130, hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10066f00, hedgehog3d_dll:0x10067930, hedgehog3d_dll:0x10027590, hedgehog3d_dll:0x10027900, rbr_rx_dll:0x100198b0, rbr_rx_dll:0x10019c70, rbr_sse_non4gb:0x00445380, rbr_sse_non4gb:0x0043d550, rbr_sse_non4gb:0x005f71e0, rbr_sse_non4gb:0x005f7670, rbr_sse_non4gb:0x00602240
 
 use std::sync::Arc;
 
@@ -268,10 +270,10 @@ pub enum CharacterBehaviorKind {
     /// Trackside wildlife hazard (`deer_01`, `moose_01`, `bird_03`, etc.) bolting when car approaches.
     WildlifeHazard,
     /// Preloaded car-flip / roadside push regional spectator (`load_car_flip1..5.lua`,
-    /// `RBR!0x00445910` / `0x0043d550`, `slot` in `0..=4`).
+    /// `RBR!0x00445380` / `0x0043d550`, `slot` in `0..=4`).
     CarFlipSpectator { slot: u8 },
     /// Retail 2-leg windscreen bird strike (`load_birdstrike.lua`, `run_birdstrike.lua`,
-    /// `RBR!0x00446370` / `0x005f7670`).
+    /// `RBR!0x005f71e0` / `0x005f7670`).
     BirdStrike {
         /// Retail `LuaRandom(1, N)` denominator (`1` in `montblanc`, `200` elsewhere).
         spawn_prob_denom: u32,
@@ -865,7 +867,7 @@ pub struct DrawSurface {
     /// (`HedgeHog3D.dll!0x1007dc09`, `RR-12`).
     pub car_plastic_opacity: bool,
     /// When `true` on a [`RenderLayer::Transparent`] draw (e.g. retail `CarGlass` / `CarIntGlass`
-    /// car windows, `HedgeHog3D.dll!0x1007c0f0`), renders through `car_transparent_pipeline` with
+    /// car windows, `HedgeHog3D.dll!0x1007b930` / `0x1001e168`), renders through `car_transparent_pipeline` with
     /// retail `D3DCULL_CW` backface culling instead of double-sided `transparent_pipeline`.
     pub cull_backface: bool,
     /// Optional lowercase retail `Clouds.lbs` dome stem (e.g. `"us_clear02"`) for zero-rebuild
@@ -1717,7 +1719,7 @@ pub struct SceneData {
     pub deformable_car_meshes: Vec<DeformableCarMesh>,
     /// Live `.sgs` skinned characters animated by `.sga` clips (marshals, spectators, driver).
     pub animated_characters: Vec<AnimatedCharacterInstance>,
-    /// Dynamic tearing `.fnc` stage fence chains (`NStickSystem`, `RBR!0x00600600..0x00609d50`).
+    /// Dynamic tearing `.fnc` stage fence chains (`NStickSystem`, `RBR!0x00602240`).
     pub fence_chains: Vec<crate::fence_cloth::FenceClothChainDef>,
     /// Live RSF `Plugins/RBRHUD/gauges/` offscreen RT targets bound onto car cockpit textures.
     pub rbrhud_gauges: Vec<crate::rbrhud::RbrHudGaugeSceneTarget>,

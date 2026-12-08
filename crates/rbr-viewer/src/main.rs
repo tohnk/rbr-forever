@@ -2933,7 +2933,7 @@ fn build_hud_state_localized(
         "OFF".to_string()
     };
 
-    let engine_temp_c = (st.engine_coolant_temp_k - 273.15).clamp(40.0, 150.0);
+    let engine_temp_c = (st.engine_coolant_temp_k - 273.15).clamp(0.0, 999.0);
     let distance_driven_m = (sess.stage_length_m() - sess.distance_to_finish_m()).max(0.0);
     // Authentic 6-slot retail warning lamp mapping (`RBR!0x0057a230`, table `0x007d1900`):
     // Slot 0 coolant (>120 warn / >130 crit), Slot 1 alternator (<0.8 / <0.5),
@@ -3091,6 +3091,11 @@ fn build_hud_state_localized(
         shift_upshift_rpm,
         is_top_gear,
         turbo_boost_01: st.turbo_spool.clamp(0.0, 1.0),
+        turbo_pressure_pa: Some(if engine_stalled {
+            0.0
+        } else {
+            101_325.0 + st.boost_bar.max(0.0) * 100_000.0
+        }),
         engine_temp_c,
         gear_label: st.gear_label(),
         auto_shift: rig.auto_shift,
@@ -3335,6 +3340,7 @@ fn build_replay_hud_state_localized(
         shift_upshift_rpm: replay_upshift_rpm,
         is_top_gear: replay_is_top_gear,
         turbo_boost_01: (f.throttle * (f.engine_rpm / 6500.0)).clamp(0.0, 1.0),
+        turbo_pressure_pa: None,
         engine_temp_c: 90.0,
         gear_label,
         auto_shift: true,
@@ -3416,6 +3422,7 @@ fn build_empty_replay_hud_state(rig: &ReplayRig) -> HudState {
         shift_upshift_rpm: None,
         is_top_gear: false,
         turbo_boost_01: 0.0,
+        turbo_pressure_pa: None,
         engine_temp_c: 90.0,
         gear_label: "N".to_string(),
         auto_shift: true,

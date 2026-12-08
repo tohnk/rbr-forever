@@ -1,5 +1,7 @@
 //! Real-time dynamic tyre skidmarks and surface-aware dust, gravel, snow, water, and smoke
 //! particles rendered via preallocated `wgpu` dynamic vertex/index buffers.
+//!
+//! Provenance: rbr_sse_non4gb:0x0049bf90, rbr_sse_non4gb:0x0049c170, rbr_sse_non4gb:0x004a9e60, rbr_sse_non4gb:0x004ef680, rbr_sse_non4gb:0x00518610, rbr_sse_non4gb:0x00518cf0, rbr_sse_non4gb:0x005da450, rbr_sse_non4gb:0x005de140, rbr_sse_non4gb:0x005dea10, rbr_sse_non4gb:0x005df570, rbr_sse_non4gb:0x005df5f0, rbr_sse_non4gb:0x005e2850, rbr_sse_non4gb:0x005e3050, rbr_sse_non4gb:0x005e9010, rbr_sse_non4gb:0x005e9120, rbr_sse_non4gb:0x005ea3c0, rbr_sse_non4gb:0x005ea720, rbr_sse_non4gb:0x005ed100, rbr_sse_non4gb:0x005ee360, rbr_sse_non4gb:0x005f05e0, rbr_sse_non4gb:0x005f0de0, ngp_dll:0x1003a210, ngp_dll:0x1003b2b0, ngp_dll:0x1003b570, hedgehog3d_dll:0x100152d0, hedgehog3d_dll:0x10018b00, hedgehog3d_dll:0x10019000, hedgehog3d_dll:0x10019280, hedgehog3d_dll:0x10019560
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -2150,11 +2152,11 @@ impl EffectsRenderer {
     }
 }
 
-/// Retail 6-point piecewise-linear water-depth splash flow LUT (`RBR!0x007d64c0`:
-/// breakpoints `[0.0, 0.025, 0.06, 0.135, 0.2, 0.4]` m).
+/// Retail 6-point piecewise-linear water-depth splash flow LUT (`RBR!0x005de140`, `.data:0x007d64c0`,
+/// `.rdata:0x0074d6c4..0x0074d724`: all 5 retail tables are identically `0.0` across `[0.0, 0.025]` m).
 fn eval_splash_depth_lut(depth_m: f32) -> f32 {
     const BP: [f32; 6] = [0.0, 0.025, 0.06, 0.135, 0.20, 0.40];
-    const VAL: [f32; 6] = [0.0, 0.18, 0.45, 0.85, 1.05, 1.40];
+    const VAL: [f32; 6] = [0.0, 0.0, 0.45, 0.85, 1.05, 1.40];
     if depth_m <= BP[0] {
         return 0.0;
     }
@@ -2341,5 +2343,16 @@ mod tests {
             1.0,
             "M8: PS_MontBlanc.ini maps wet/water skidmarks to column 1 (not 3)"
         );
+    }
+
+    #[test]
+    fn stage1b3_l8_splash_depth_lut_zero_at_25mm_threshold() {
+        assert_eq!(
+            eval_splash_depth_lut(0.025),
+            0.0,
+            "L8: RBR!0x005de140 splash depth LUTs are all 0.0 across [0.0, 0.025] m"
+        );
+        assert_eq!(eval_splash_depth_lut(0.02), 0.0);
+        assert!(eval_splash_depth_lut(0.06) > 0.0);
     }
 }

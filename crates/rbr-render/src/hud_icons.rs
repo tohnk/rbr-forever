@@ -6,6 +6,8 @@
 //! loads the authentic color-coded RSF pacenote icons directly. Whenever `game_root` is absent or
 //! missing those files, synthesizes crisp 4×-supersampled analytic-SDF fallback icons into the
 //! exact same `4×4` atlas layout.
+//!
+//! Provenance: rbr_sse_non4gb:0x005721c0, rbr_sse_non4gb:0x00574090, rbr_sse_non4gb:0x004b5540, rbr_sse_non4gb:0x004b5760, pacenote_dll:0x1002db3e, pacenote_dll:0x10041480
 
 use std::fs;
 use std::path::Path;
@@ -119,8 +121,8 @@ impl HudPacenoteIcon {
     ) -> Self {
         if let Some(id) = note_id {
             match id {
-                0 | 11 => return Self::Hairpin,
-                1 | 10 | 102 | 112 => return Self::Square90,
+                0 | 11 | 102 | 112 => return Self::Hairpin,
+                1 | 10 => return Self::Square90,
                 2 | 9 => return Self::Corner3Tight,
                 3 | 8 => return Self::Corner4Medium,
                 4 | 7 => return Self::Corner5Fast,
@@ -247,7 +249,10 @@ impl HudPacenoteModifiers {
     }
 }
 
-/// Short connector callout between consecutive notes (`< 15 m` = `INTO`/`ONTO`, `15..35 m` = `AND`).
+/// Short connector callout between consecutive notes (`<= 10 m` = `INTO`/`ONTO`, `< 30 m` = `AND`,
+/// `RBR!0x004b5760`).
+///
+/// Provenance: rbr_sse_non4gb:0x004b5760
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudPacenoteLink {
     Into,

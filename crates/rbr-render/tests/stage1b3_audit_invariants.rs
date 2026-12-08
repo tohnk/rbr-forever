@@ -4,7 +4,7 @@
 //! `RichardBurnsRally_SSE.exe` / `HedgeHog3D.dll` / `LocoMotion.dll` / `rbr_rx.dll` / `RBRHUD.dll`
 //! parity fix.
 
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use rbr_formats::ini::{TrackWeatherPreset, WeatherPresetKind};
 use rbr_render::scene::{
     Atmosphere, BtbShaderMode, CAR_SHADER_CLASS_GLASS, CAR_SHADER_CLASS_PAINT,
@@ -12,7 +12,7 @@ use rbr_render::scene::{
     DrawSurface, GpuVertex, LodClass, RenderLayer, RetailScatteringConstants, SceneData,
     TextureAsset,
 };
-use rbr_render::{Camera, Renderer};
+use rbr_render::{Camera, Renderer, load_btb_stage};
 
 fn push_facing_quad(s: &mut SceneData, z: f32, half: f32, normal: Vec3, weights: [f32; 2]) -> (u32, u32) {
     let v0 = s.vertices.len() as u32;
@@ -446,5 +446,147 @@ fn stage1b3_m6_car_lighting_and_per_car_hoffman_preetham_scattering() {
     assert!(
         b >= 40,
         "M6: car at 300 m under retail scattering must receive per-car c67 inscatter (expected blue >= 40, got {b})"
+    );
+}
+
+/// Stage 1B-3 L1 (`btb_loader.rs:442-463, 552, 742`): emit `BTB_Sky` materials (`is_sky = true`)
+/// instead of discarding them, and preserve authored `LODIn`/`LODOut` on `t_*` terrain objects
+/// matching `rbr_rx.dll!0x100205b0` / `0x100168a6`.
+#[test]
+fn stage1b3_l1_btb_sky_emitted_and_terrain_preserves_lod() {
+    let tmp = std::env::temp_dir().join("rbr_stage1b3_l1_btb_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let track_dir = tmp.join("RX_CONTENT/Tracks/TestBtbL1");
+    let objs_dir = track_dir.join("Objects");
+    let tex_dir = track_dir.join("Textures");
+    std::fs::create_dir_all(&objs_dir).unwrap();
+    std::fs::create_dir_all(&tex_dir).unwrap();
+    std::fs::write(
+        track_dir.join("spawn.ini"),
+        "[SPAWN]\nm12=0\nm13=0\nm14=0\nangleZ=0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        track_dir.join("materials.ini"),
+        "[MATERIALS]\n\
+         [sky_mat]\neffectName=BTB_Sky\ntechniqueName=Default\ndiffuseTexture=sky.dds\n\
+         [terr_mat]\neffectName=BTB_Diffuse\ntechniqueName=Default\ndiffuseTexture=terr.dds\n",
+    )
+    .unwrap();
+    std::fs::write(
+        track_dir.join("objectlist.ini"),
+        "[OBJECTS]\ncount=2\n\
+         [Object_0]\nfile=o_sky\nxform=o_sky\ncloneCount=1\nLODIn=0\nLODOut=10000\nVisible=1\n\
+         [Object_1]\nfile=t_far\nxform=t_far\ncloneCount=1\nLODIn=100\nLODOut=500\nVisible=1\n",
+    )
+    .unwrap();
+
+    fn build_x(mat_name: &str) -> Vec<u8> {
+        fn push_name(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn push_ints(buf: &mut Vec<u8>, vals: &[u32]) {
+            buf.extend_from_slice(&6u16.to_le_bytes());
+            buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        fn push_floats(buf: &mut Vec<u8>, vals: &[f32]) {
+            buf.extend_from_slice(&7u16.to_le_bytes());
+            buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut x_bin = Vec::new();
+        x_bin.extend_from_slice(b"xof 0303bin 0032");
+        push_name(&mut x_bin, "Mesh");
+        x_bin.extend_from_slice(&10u16.to_le_bytes());
+        push_ints(&mut x_bin, &[3]);
+        push_floats(&mut x_bin, &[0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+        push_ints(&mut x_bin, &[1, 3, 0, 1, 2]);
+        push_name(&mut x_bin, "MeshMaterialList");
+        x_bin.extend_from_slice(&10u16.to_le_bytes());
+        push_ints(&mut x_bin, &[1, 1, 0]);
+        push_name(&mut x_bin, "Material");
+        x_bin.extend_from_slice(&10u16.to_le_bytes());
+        push_floats(&mut x_bin, &[1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        push_name(&mut x_bin, "TextureFilename");
+        x_bin.extend_from_slice(&10u16.to_le_bytes());
+        push_str(&mut x_bin, mat_name);
+        x_bin.extend_from_slice(&11u16.to_le_bytes());
+        x_bin.extend_from_slice(&11u16.to_le_bytes());
+        x_bin.extend_from_slice(&11u16.to_le_bytes());
+        x_bin.extend_from_slice(&11u16.to_le_bytes());
+        x_bin
+    }
+
+    std::fs::write(objs_dir.join("o_sky.x"), build_x("sky_mat")).unwrap();
+    std::fs::write(objs_dir.join("t_far.x"), build_x("terr_mat")).unwrap();
+    let id_bytes: Vec<u8> = Mat4::IDENTITY
+        .to_cols_array()
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    std::fs::write(objs_dir.join("o_sky.xform"), &id_bytes).unwrap();
+    std::fs::write(objs_dir.join("t_far.xform"), &id_bytes).unwrap();
+
+    let scene = load_btb_stage(&track_dir).expect("load synthetic L1 BTB");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    assert!(
+        scene.draws.iter().any(|d| d.is_sky && d.layer == RenderLayer::Sky),
+        "L1: BTB_Sky draw must be emitted with is_sky=true (pre-fix discards it)"
+    );
+    let terr = scene
+        .draws
+        .iter()
+        .find(|d| !d.is_sky)
+        .expect("t_far terrain draw");
+    assert!(
+        (terr.min_draw_dist - 100.0).abs() < 1e-3 && (terr.max_draw_dist - 500.0).abs() < 1e-3,
+        "L1: t_far must preserve authored LODIn=100, LODOut=500 (pre-fix zeroes both), got min={} max={}",
+        terr.min_draw_dist,
+        terr.max_draw_dist
+    );
+}
+
+/// Stage 1B-3 L5 (`shader.wgsl:228-232`): `eval_retail_scattering` must not substitute `vec3(2.0)`
+/// when `Terrain_Reflectance == 0` (`HedgeHog3D.dll!0x1007a130`, shipped `[01m_crisp_clear]`).
+#[test]
+fn stage1b3_l5_retail_scattering_zero_terrain_reflectance_no_2x_fallback() {
+    let mut s = SceneData::new();
+    s.atmosphere.scatter_mode = 1;
+    let mut sc = retail_unit_scatter(false);
+    sc.terr_refl_c56 = [0.0, 0.0, 0.0];
+    sc.inscattering = 0.0;
+    s.atmosphere.scattering = sc;
+    let white = s.push_texture(TextureAsset::solid_rgba("w", [255, 255, 255, 255]));
+    let (v0, i0) = push_facing_quad(&mut s, 4.0, 4.0, Vec3::NEG_Z, [0.0, 0.0]);
+    s.draws.push(DrawSurface {
+        layer: RenderLayer::Opaque,
+        lod: LodClass::Always,
+        vertex_offset: v0,
+        first_index: i0,
+        index_count: 6,
+        tex0: white,
+        ..DrawSurface::default()
+    });
+    let mut r = Renderer::new_headless(&s).expect("l5 renderer");
+    r.set_shadows_enabled(false);
+    let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 4.0), 60.0);
+    let rgba = r.render_to_rgba8(32, 32, &cam).expect("l5 render");
+    let px = rgba[(16 * 32 + 16) * 4];
+    assert!(
+        px <= 2,
+        "L5: Terrain_Reflectance=0 must yield 0 extinction (black), not 2x fallback (got {px})"
     );
 }

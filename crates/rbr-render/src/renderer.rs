@@ -1,5 +1,7 @@
 //! Native `wgpu` Metal/Vulkan/DX12 renderer with hardware BC1/BC2/BC3 texture compression
 //! (plus automatic CPU RGBA8 fallback) and both headless offscreen & interactive surface output.
+//!
+//! Provenance: hedgehog3d_dll:0x10029bf0, hedgehog3d_dll:0x1002f0c0, hedgehog3d_dll:0x10030da0, hedgehog3d_dll:0x1002f600, hedgehog3d_dll:0x1002db00, hedgehog3d_dll:0x10069cf0, hedgehog3d_dll:0x1006a2b0, hedgehog3d_dll:0x10066f00, hedgehog3d_dll:0x10068e30, hedgehog3d_dll:0x100152d0, hedgehog3d_dll:0x10015530, hedgehog3d_dll:0x10017f50, hedgehog3d_dll:0x10018b00, hedgehog3d_dll:0x10019000, hedgehog3d_dll:0x10019280, hedgehog3d_dll:0x10003b80, hedgehog3d_dll:0x10005890, hedgehog3d_dll:0x10007620, hedgehog3d_dll:0x1001fde0, hedgehog3d_dll:0x10066260, hedgehog3d_dll:0x100706c0, hedgehog3d_dll:0x10073720, hedgehog3d_dll:0x100740e0, ngp_dll:0x100f1e90, rbr_rx_dll:0x10016700, rbr_rx_dll:0x100205b0, rbr_sse_non4gb:0x0047e1e0, rbr_sse_non4gb:0x004f20c0, rbr_sse_non4gb:0x004f2150, rbr_sse_non4gb:0x0043d550, rbr_sse_non4gb:0x0049bc90, rbr_sse_non4gb:0x0049bf90, rbr_sse_non4gb:0x0049c170, rbr_sse_non4gb:0x004525d0, rbr_sse_non4gb:0x00452610, rbr_sse_non4gb:0x005f71e0, rbr_sse_non4gb:0x005f7670, rbr_sse_non4gb:0x00602240, rbr_sse_non4gb:0x00605100, rbr_sse_non4gb:0x00603fe0, rbr_sse_non4gb:0x00605670
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -428,7 +430,7 @@ pub struct Renderer {
     sky_pipeline: wgpu::RenderPipeline,
     /// Camera-following `Maps/Clouds.lbs` alpha-blended dome pipeline (`CHH_KClouds`, `depth_write = false`, `Always`).
     cloud_pipeline: wgpu::RenderPipeline,
-    /// Pre-terrain depth-disabled Superbowl sky-dome pipelines (`HedgeHog3D.dll!0x10052040`, `RR-6`).
+    /// Pre-terrain depth-disabled Superbowl sky-dome pipelines (`HedgeHog3D.dll!0x1002f0c0`, `RR-6`).
     superbowl_solid_pipeline: wgpu::RenderPipeline,
     superbowl_cutout_pipeline: wgpu::RenderPipeline,
     opaque_pipeline: wgpu::RenderPipeline,
@@ -439,7 +441,7 @@ pub struct Renderer {
     car_plastic_blend_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
     /// Backface-culled transparent pipeline for retail `CarGlass` / `CarIntGlass` windows
-    /// (`HedgeHog3D.dll!0x1007c0f0`: `D3DCULL_CW` so exterior and interior glass shells cull cleanly).
+    /// (`HedgeHog3D.dll!0x1007b930` / `0x1001e168`: `D3DCULL_CW` so exterior and interior glass shells cull cleanly).
     car_transparent_pipeline: wgpu::RenderPipeline,
     /// Single-pass 1× LDR cutout pipeline used by the 1× rearview mirror RTT pass.
     mirror_cutout_pipeline_1x: wgpu::RenderPipeline,
@@ -2385,7 +2387,6 @@ impl Renderer {
             } else {
                 glam::Mat3::IDENTITY
             };
-            let flip_winding = world_det.is_finite() && world_det < 0.0;
             let mut char_min = glam::Vec3::splat(f32::INFINITY);
             let mut char_max = glam::Vec3::splat(f32::NEG_INFINITY);
 
@@ -2411,10 +2412,7 @@ impl Renderer {
                         char_min = char_min.min(wp);
                         char_max = char_max.max(wp);
                     }
-                    let mut wn = normal_mat.mul_vec3(glam::Vec3::from(norm));
-                    if flip_winding {
-                        wn = -wn;
-                    }
+                    let wn = normal_mat.mul_vec3(glam::Vec3::from(norm));
                     v.position = wp.to_array();
                     v.normal = wn.normalize_or(glam::Vec3::Y).to_array();
                     self.skin_gpu_scratch.push(v);
@@ -2719,7 +2717,7 @@ impl Renderer {
 
     /// Samples a `5×9` terrain-conforming ground-height grid beneath the active vehicle pose so
     /// `Textures/car_dpshad2.tga` hugs crests, cambers, and attenuates cleanly during jumps
-    /// (`RBR!0x006041f8..0x006045df`).
+    /// (`RBR!0x00601a60`, `0x00603fe0`, `0x00605670`).
     pub fn update_car_drop_shadow_ground<F>(&mut self, mut ground_y_at: F)
     where
         F: FnMut(f32, f32, f32) -> f32,
@@ -2859,7 +2857,7 @@ impl Renderer {
     }
 
     /// Computes world-space left & right dynamic car headlight spotlight uniforms
-    /// (`RBR!0x00469210`, `HedgeHog3D.dll!0x10016fd0`) using precomputed scene headlight anchors.
+    /// (`RBRHUD.dll!0x103698e0` RSF world spotlight cones) using precomputed scene headlight anchors.
     fn compute_headlight_uniforms(&self) -> HeadlightUniforms {
         let night = self.atmosphere.night_dusk_factor.clamp(0.0, 1.0);
         let base_on = self.car_lights.headlights;
@@ -3588,7 +3586,6 @@ impl Renderer {
             } else {
                 glam::Mat3::IDENTITY
             };
-            let flip_winding = world_det.is_finite() && world_det < 0.0;
             let mut char_min = glam::Vec3::splat(f32::INFINITY);
             let mut char_max = glam::Vec3::splat(f32::NEG_INFINITY);
 
@@ -3614,10 +3611,7 @@ impl Renderer {
                         char_min = char_min.min(wp);
                         char_max = char_max.max(wp);
                     }
-                    let mut wn = normal_mat.mul_vec3(glam::Vec3::from(norm));
-                    if flip_winding {
-                        wn = -wn;
-                    }
+                    let wn = normal_mat.mul_vec3(glam::Vec3::from(norm));
                     v.position = wp.to_array();
                     v.normal = wn.normalize_or(glam::Vec3::Y).to_array();
                     self.skin_gpu_scratch.push(v);
@@ -5506,7 +5500,7 @@ impl Renderer {
                 stats.main_tris_submitted += u64::from(cd.index_count / 3);
             }
 
-            // 1b. Pre-terrain Superbowl sky dome (`HedgeHog3D.dll!0x10052040`, `RR-6`):
+            // 1b. Pre-terrain Superbowl sky dome (`HedgeHog3D.dll!0x1002f0c0`, `RR-6`):
             //     `depth_write = false`, `depth_compare = Always`, `cull_mode = None` so far-horizon
             //     superbowl backdrops always paint behind terrain and never occlude stage geometry.
             let mut sb_solid_bound = false;
@@ -5945,7 +5939,7 @@ impl Renderer {
             }
 
             // 2d. Road skidmarks & retail under-car drop shadow (`Textures/car_dpshad2.tga`,
-            //     `RBR!0x00605100..0x006045df`), rendered before `Transparent` so glass blends over them.
+            //     `RBR!0x00601a60`, `0x00603fe0`, `0x00605670`), rendered before `Transparent` so glass blends over them.
             let mut need_geom_frame_bg = false;
             if self
                 .effects_renderer

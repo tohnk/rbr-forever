@@ -6,9 +6,11 @@
 //! - `0x10022b90`: Paired Hand+Elbow cubic Bezier trajectory evaluation
 //! - `0x10022e30`: `CLM_CharacterIncarPeople::Update` (left-hand wheel lock + right-arm reach)
 //! - `0x10022ce0` -> `0x10022380`: Analytical law-of-cosines 2-bone arm IK solver
-//! - `0x10023000` -> `0x10022f20`: `CSigIncarShake` clamped spine (`B_spine01`/`B_spine02`) &
+//! - `0x10023000`: `CSigIncarShake` clamped spine (`B_spine01`/`B_spine02`) &
 //!   head (`B_head`) inertial sway followed by arm IK re-anchoring
-//! - `0x1001e360`: `CLM_CharacterCoDriver::Update` (`14.133 s` animation loop wrap)
+//! - `0x1001e360`: `CLM_CharacterCoDriver::Update` (`424/30 = 14.1333332 s` animation loop wrap)
+//!
+//! Provenance: locomotion_dll:0x1001e360, locomotion_dll:0x1001ea00, locomotion_dll:0x10021ea0, locomotion_dll:0x10022380, locomotion_dll:0x10022b90, locomotion_dll:0x10022ce0, locomotion_dll:0x10023000, locomotion_dll:0x10027190
 
 use std::collections::BTreeMap;
 
@@ -36,8 +38,9 @@ pub fn visual_steer_wheel_angle_rad(phys_steer_rad: f32, lm: &LmDriverConfig) ->
     norm * max_rad
 }
 
-/// Exact retail co-driver animation loop wrap period in seconds (`LocoMotion.dll!0x1001e360`).
-pub const CODRIVER_LOOP_PERIOD_S: f32 = 14.133;
+/// Exact retail co-driver animation loop wrap period in seconds (`LocoMotion.dll!0x1001e360`,
+/// `.rdata:0x1005971c` = `0x41622222` = `424.0 / 30.0 = 14.1333332`).
+pub const CODRIVER_LOOP_PERIOD_S: f32 = 424.0 / 30.0;
 
 /// Evaluates a cubic Hermite/Bezier transition curve (`LocoMotion.dll!0x10022b90`) between
 /// endpoints `(p0, p1)` with endpoint tangents `(t0, t1)` (in `.sgs` millimeter units matching
@@ -268,7 +271,7 @@ fn apply_arm_ik_to_worlds(
     }
 }
 
-/// Applies clamped `CSigIncarShake` inertial sway (`LocoMotion.dll!0x10023000` -> `0x10022f20`)
+/// Applies clamped `CSigIncarShake` inertial sway (`LocoMotion.dll!0x10023000`)
 /// to `B_spine01`, `B_spine02`, and `B_head` in **character world space** (`+X = left`, `+Y = up`,
 /// `-Z = forward`, `+Z = backward` in `richard.sgs`/`robert.sgs`), conjugated into each bone's
 /// parent frame so permuted 3ds Max bone-local axes never cross-couple braking into head yaw or
@@ -302,7 +305,7 @@ pub fn apply_incar_shake_to_locals(
         return;
     }
 
-    // Retail clamped sway angles (`0x10022f20`): spine absorbs lean & pitch, head lags slightly further.
+    // Retail clamped sway angles (`0x10023000`): spine absorbs lean & pitch, head lags slightly further.
     let bones_and_weights: [(&str, f32, f32); 3] = [
         ("b_spine01", 0.35, 8.0f32.to_radians()),
         ("b_spine02", 0.40, 10.0f32.to_radians()),
@@ -356,7 +359,7 @@ pub fn apply_incar_shake_to_locals(
 ///    & `[Animation Lengths]` (`LocoMotion.dll!0x1001ea00`, `0x10022b90`), targeting car-authored
 ///    `D_hand R_gear` / `D_hand R_handbrake` dummies (and using the LEFT arm on RHD cars like
 ///    `MAZDA_323_BFMR` while locking the RIGHT hand to the wheel — `D4-12`),
-/// 3. `CSigIncarShake` spine/head inertial sway (`LocoMotion.dll!0x10023000` -> `0x10022f20`),
+/// 3. `CSigIncarShake` spine/head inertial sway (`LocoMotion.dll!0x10023000`),
 /// 4. Analytical 2-bone arm IK (`LocoMotion.dll!0x10022ce0` -> `0x10022380`) anchoring BOTH hands.
 ///
 /// Provenance: locomotion_dll:0x10022e30, locomotion_dll:0x10022380, locomotion_dll:0x10023000, locomotion_dll:0x10020ad8
@@ -524,6 +527,11 @@ fn evaluate_driver_bone_worlds_with_ik(
             let t_elbow_hb_to_steer =
                 mirror_x_if_rhd(Vec3::from(lm.tangent_elbow_handbrake_to_steer));
             let t_hb_to_pull = mirror_x_if_rhd(Vec3::from(lm.tangent_hand_handbrake_to_pulled));
+            let t_pull_to_hb = mirror_x_if_rhd(Vec3::from(lm.tangent_hand_pulled_to_handbrake));
+            let t_elbow_hb_to_pull =
+                mirror_x_if_rhd(Vec3::from(lm.tangent_elbow_handbrake_to_pulled));
+            let t_elbow_pull_to_hb =
+                mirror_x_if_rhd(Vec3::from(lm.tangent_elbow_pulled_to_handbrake));
 
             let (pos, rot, elbow_hint) = if a <= split {
                 let u = (a / split.max(1e-4)).clamp(0.0, 1.0);
@@ -536,10 +544,18 @@ fn evaluate_driver_bone_worlds_with_ik(
                 )
             } else {
                 let u = ((a - split) / (1.0 - split).max(1e-4)).clamp(0.0, 1.0);
+                // Exact `LocoMotion.dll!0x100200fe..0x10020111`: evaluate full INI cubic Hermite
+                // splines for both hand and elbow during handbrake pull.
                 (
-                    eval_cubic_bezier_pos(pos_hb, t_hb_to_pull, pos_pull, t_hb_to_pull * 0.5, u),
+                    eval_cubic_bezier_pos(pos_hb, t_hb_to_pull, pos_pull, t_pull_to_hb, u),
                     (!is_rhd).then(|| rot_hb.slerp(rot_pull, u)),
-                    e_hb_adj.lerp(e_pull_adj, u),
+                    eval_cubic_bezier_pos(
+                        e_hb_adj,
+                        t_elbow_hb_to_pull,
+                        e_pull_adj,
+                        t_elbow_pull_to_hb,
+                        u,
+                    ),
                 )
             };
             reach_target = Some((pos, rot, elbow_hint));
@@ -579,6 +595,11 @@ fn evaluate_driver_bone_worlds_with_ik(
             let t_elbow_gear_to_steer =
                 mirror_x_if_rhd(Vec3::from(lm.tangent_elbow_gear_to_steer));
             let t_gear_to_push = mirror_x_if_rhd(Vec3::from(lm.tangent_hand_gear_to_pushed));
+            let t_push_to_gear = mirror_x_if_rhd(Vec3::from(lm.tangent_hand_pushed_to_gear));
+            let t_elbow_gear_to_push =
+                mirror_x_if_rhd(Vec3::from(lm.tangent_elbow_gear_to_pushed));
+            let t_elbow_push_to_gear =
+                mirror_x_if_rhd(Vec3::from(lm.tangent_elbow_pushed_to_gear));
 
             // Exact `LocoMotion.dll!0x10022b90..0x10022c3a` (`D4-7`): pass `t_gear_to_steer`
             // unnegated on outbound (`c1 = p0 + (0,0,+100)`, `c2 = p1 - (0,0,-100) = p1 + (0,0,+100)`
@@ -600,16 +621,24 @@ fn evaluate_driver_bone_worlds_with_ik(
             } else if elapsed <= reach_len + push_len {
                 let u = ((elapsed - reach_len) / push_len).clamp(0.0, 1.0);
                 let tri = if u <= 0.5 { u * 2.0 } else { (1.0 - u) * 2.0 };
+                // Exact `LocoMotion.dll!0x1001f866..0x1001f879`: evaluate full INI cubic Hermite
+                // splines for both hand and elbow during gear push.
                 (
                     eval_cubic_bezier_pos(
                         pos_gear,
                         t_gear_to_push,
                         pos_push,
-                        t_gear_to_push * 0.5,
+                        t_push_to_gear,
                         tri,
                     ),
                     (!is_rhd).then(|| rot_gear.slerp(rot_push, tri)),
-                    e_gear_adj.lerp(e_push_adj, tri),
+                    eval_cubic_bezier_pos(
+                        e_gear_adj,
+                        t_elbow_gear_to_push,
+                        e_push_adj,
+                        t_elbow_push_to_gear,
+                        tri,
+                    ),
                 )
             } else {
                 let u = ((elapsed - reach_len - push_len) / reach_len).clamp(0.0, 1.0);
@@ -636,7 +665,7 @@ fn evaluate_driver_bone_worlds_with_ik(
         }
     }
 
-    // 3. Apply `CSigIncarShake` spine & head inertial sway (`0x10023000` -> `0x10022f20`) and
+    // 3. Apply `CSigIncarShake` spine & head inertial sway (`0x10023000`) and
     //    re-resolve world matrices before arm IK so shoulders shift realistically while hands stay locked.
     let has_shake = drv.shake_accel_local.iter().any(|v| v.is_finite() && v.abs() > 1e-4);
     if has_shake {
@@ -670,7 +699,7 @@ fn evaluate_driver_bone_worlds_with_ik(
 }
 
 /// Evaluates the interior co-driver pose with retail `14.133 s` loop wrap (`LocoMotion.dll!0x1001e360`)
-/// and shared `CSigIncarShake` spine/head sway (`LocoMotion.dll!0x10023000` -> `0x10022f20`).
+/// and shared `CSigIncarShake` spine/head sway (`LocoMotion.dll!0x10023000`).
 ///
 /// Provenance: locomotion_dll:0x1001e360, locomotion_dll:0x10023000
 #[must_use]
@@ -1000,11 +1029,13 @@ mod tests {
         }
         let ch = SgsCharacter::parse(&std::fs::read(&sgs_path).unwrap()).unwrap();
         let anim = SgaAnimation::parse(&std::fs::read(&sga_path).unwrap()).unwrap();
-        let mut lm_pos = LmDriverConfig::default();
-        lm_pos.tangent_hand_from_steer = [0.0, 0.0, 0.0];
-        lm_pos.tangent_elbow_from_steer = [0.0, 0.0, 0.0];
-        lm_pos.tangent_hand_handbrake_to_steer = [0.0, 0.0, 300.0];
-        lm_pos.tangent_elbow_handbrake_to_steer = [0.0, 0.0, 300.0];
+        let lm_pos = LmDriverConfig {
+            tangent_hand_from_steer: [0.0, 0.0, 0.0],
+            tangent_elbow_from_steer: [0.0, 0.0, 0.0],
+            tangent_hand_handbrake_to_steer: [0.0, 0.0, 300.0],
+            tangent_elbow_handbrake_to_steer: [0.0, 0.0, 300.0],
+            ..LmDriverConfig::default()
+        };
 
         let mut lm_zero = lm_pos.clone();
         lm_zero.tangent_hand_handbrake_to_steer = [0.0, 0.0, 0.0];
@@ -1030,6 +1061,96 @@ mod tests {
         assert!(
             hz_pos < hz_zero - 15.0,
             "M9: unnegated m1=+300 must shift midpoint Z negatively per LM!0x1001fca9 (hz_pos={hz_pos:.2}, hz_zero={hz_zero:.2})"
+        );
+    }
+
+    #[test]
+    fn stage1b3_l9_driver_ik_pull_and_push_hold_use_ini_hermite_tangents() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game");
+        let sgs_path = root.join("SGS/richard.sgs");
+        let sga_path = root.join("SGA/richard.sga");
+        if !sgs_path.is_file() || !sga_path.is_file() {
+            return;
+        }
+        let ch = SgsCharacter::parse(&std::fs::read(&sgs_path).unwrap()).unwrap();
+        let anim = SgaAnimation::parse(&std::fs::read(&sga_path).unwrap()).unwrap();
+        let hr_id = find_bone_id(&ch, "b_hand r").unwrap();
+        let er_id = find_bone_id(&ch, "b_lower arm r").unwrap();
+
+        // 1. Handbrake pull hold phase (`a > split`): must consume `tangent_hand_pulled_to_handbrake`
+        //    and `tangent_elbow_handbrake_to_pulled` / `tangent_elbow_pulled_to_handbrake`.
+        let lm_a = LmDriverConfig {
+            tangent_hand_handbrake_to_pulled: [0.0; 3],
+            tangent_hand_pulled_to_handbrake: [0.0, 0.0, 0.0],
+            tangent_elbow_handbrake_to_pulled: [0.0, 0.0, 0.0],
+            tangent_elbow_pulled_to_handbrake: [0.0, 0.0, 0.0],
+            ..LmDriverConfig::default()
+        };
+        let mut lm_b = lm_a.clone();
+        lm_b.tangent_hand_pulled_to_handbrake = [0.0, 0.0, 320.0];
+        lm_b.tangent_elbow_handbrake_to_pulled = [0.0, 320.0, 0.0];
+        lm_b.tangent_elbow_pulled_to_handbrake = [0.0, -320.0, 0.0];
+
+        let split = lm_a.len_steer_to_handbrake / (lm_a.len_steer_to_handbrake + lm_a.len_handbrake_to_pulled);
+        let a_pull = 0.5 * (split + 1.0);
+        let inp_hb = DriverAnimInput {
+            steer_wheel_angle_rad: 0.0,
+            gear_shift_timer_s: 0.0,
+            handbrake_01: 0.05 + 0.95 * a_pull,
+            shake_accel_local: [0.0; 3],
+        };
+        let wa = evaluate_driver_bone_worlds_with_ik(&ch, Some(&anim), &lm_a, inp_hb, None, 0.001);
+        let wb = evaluate_driver_bone_worlds_with_ik(&ch, Some(&anim), &lm_b, inp_hb, None, 0.001);
+        let dh_hb = (Mat4::from_cols_array_2d(&wa[&hr_id]).w_axis.truncate()
+            - Mat4::from_cols_array_2d(&wb[&hr_id]).w_axis.truncate())
+        .length();
+        let de_hb = (Mat4::from_cols_array_2d(&wa[&er_id]).w_axis.truncate()
+            - Mat4::from_cols_array_2d(&wb[&er_id]).w_axis.truncate())
+        .length();
+        assert!(
+            dh_hb > 10.0 && de_hb > 5.0,
+            "L9: handbrake pull phase must use INI pulled_to_handbrake hand & elbow Hermite tangents (dh={dh_hb:.2}, de={de_hb:.2})"
+        );
+
+        // 2. Gear push hold phase (`reach_len < elapsed < reach_len + push_len`):
+        let lm_ga = LmDriverConfig {
+            tangent_hand_gear_to_pushed: [0.0; 3],
+            tangent_hand_pushed_to_gear: [0.0; 3],
+            tangent_elbow_gear_to_pushed: [0.0; 3],
+            tangent_elbow_pushed_to_gear: [0.0; 3],
+            ..LmDriverConfig::default()
+        };
+        let mut lm_gb = lm_ga.clone();
+        lm_gb.tangent_hand_pushed_to_gear = [0.0, 0.0, 320.0];
+        lm_gb.tangent_elbow_gear_to_pushed = [0.0, 320.0, 0.0];
+        lm_gb.tangent_elbow_pushed_to_gear = [0.0, -320.0, 0.0];
+
+        let inp_gear = DriverAnimInput {
+            steer_wheel_angle_rad: 0.0,
+            gear_shift_timer_s: lm_ga.len_steer_to_gear + 0.75 * lm_ga.len_gear_to_pushed,
+            handbrake_01: 0.0,
+            shake_accel_local: [0.0; 3],
+        };
+        let wga = evaluate_driver_bone_worlds_with_ik(&ch, Some(&anim), &lm_ga, inp_gear, None, 0.001);
+        let wgb = evaluate_driver_bone_worlds_with_ik(&ch, Some(&anim), &lm_gb, inp_gear, None, 0.001);
+        let dh_g = (Mat4::from_cols_array_2d(&wga[&hr_id]).w_axis.truncate()
+            - Mat4::from_cols_array_2d(&wgb[&hr_id]).w_axis.truncate())
+        .length();
+        let de_g = (Mat4::from_cols_array_2d(&wga[&er_id]).w_axis.truncate()
+            - Mat4::from_cols_array_2d(&wgb[&er_id]).w_axis.truncate())
+        .length();
+        assert!(
+            dh_g > 10.0 && de_g > 5.0,
+            "L9: gear push phase must use INI pushed_to_gear hand & elbow Hermite tangents (dh={dh_g:.2}, de={de_g:.2})"
+        );
+    }
+
+    #[test]
+    fn stage1b3_l10_codriver_loop_period_exact_424_over_30() {
+        assert!(
+            (CODRIVER_LOOP_PERIOD_S - (424.0 / 30.0)).abs() < 1e-6,
+            "L10: LocoMotion.dll!0x1005971c loop period is 424/30 = 14.1333332s, got {CODRIVER_LOOP_PERIOD_S}"
         );
     }
 }

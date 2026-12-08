@@ -6,6 +6,8 @@
 //! Field (SDF) `DejaVuSans.ttf` glyph atlas (`ab_glyph` + exact linear-time EDT) and a
 //! `512 × 512` `Rgba8UnormSrgb` `4 × 4` pacenote icon atlas (loaded from RBR/RSF's shipped
 //! `Generic/PC_Generic_*.bnk` + `PC_*_01.dds` with crisp procedural SDF fallback).
+//!
+//! Provenance: rbr_sse_non4gb:0x0055adc0, rbr_sse_non4gb:0x0055af30, rbr_sse_non4gb:0x0055b300, rbr_sse_non4gb:0x0055b410, rbr_sse_non4gb:0x0055baf0, rbr_sse_non4gb:0x0055c2d0, rbr_sse_non4gb:0x0055c840, rbr_sse_non4gb:0x00571730, rbr_sse_non4gb:0x00571ac0, rbr_sse_non4gb:0x00571e80, rbr_sse_non4gb:0x00572050, rbr_sse_non4gb:0x005721c0, rbr_sse_non4gb:0x00572660, rbr_sse_non4gb:0x005727b0, rbr_sse_non4gb:0x00572b50, rbr_sse_non4gb:0x00574090, rbr_sse_non4gb:0x00575460, rbr_sse_non4gb:0x00575ea0, rbr_sse_non4gb:0x00576710, rbr_sse_non4gb:0x005768d0, rbr_sse_non4gb:0x00576ea0, rbr_sse_non4gb:0x00577840, rbr_sse_non4gb:0x00578c30, rbr_sse_non4gb:0x005799f0, rbr_sse_non4gb:0x00579df0, rbr_sse_non4gb:0x00591c80, rbr_sse_non4gb:0x00594820, rbr_sse_non4gb:0x0049c1c0, ngp_dll:0x1001f810, ngp_dll:0x1005de00, ngp_dll:0x1007aea0, ngp_dll:0x100f0820
 
 use std::path::Path;
 use std::sync::Arc;
@@ -28,7 +30,9 @@ const SDF_BIAS_BOLD: f32 = 0.47;
 /// Default NGP 7.5 shift-light step (`ReadMe.NGP.txt`: `gearChangeIndicatorDeltaRPM=200`).
 pub const DEFAULT_NGP_SHIFT_DELTA_RPM: f32 = 200.0;
 
-/// Authentic NGP 7.5 dual shift-light LED color (`NGP.dll!0x1007aea0`).
+/// Authentic NGP 7.5 dual shift-light LED color (`NGP.dll!0x1001f810`, `0x1005de00`, `0x1007aea0`).
+///
+/// Provenance: ngp_dll:0x1001f810, ngp_dll:0x1005de00, ngp_dll:0x1007aea0
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShiftLedColor {
     White,
@@ -850,7 +854,7 @@ impl HudDashMode {
     }
 }
 
-/// Severity level for an authentic RBR Digidash/Minidash warning lamp (`RBR!0x0057a230` / `0x007d1900`).
+/// Severity level for an authentic RBR Digidash/Minidash warning lamp (`RBR!0x00579df0` / `0x007d1900`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HudLampState {
     #[default]
@@ -861,10 +865,10 @@ pub enum HudLampState {
     Critical,
 }
 
-/// Six authentic RBR Digidash/Minidash warning indicator lamps (`RBR!0x0057a230`, table `0x007d1900`,
+/// Six authentic RBR Digidash/Minidash warning indicator lamps (`RBR!0x00579df0`, table `0x007d1900`,
 /// `Misc/digidash_*.ini` warning slots `0..6`).
 ///
-/// Provenance: rbr_sse_non4gb:0x0057a230
+/// Provenance: rbr_sse_non4gb:0x00579df0, rbr_sse_non4gb:0x0055b410, rbr_sse_non4gb:0x00572050
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HudWarnings {
     /// Slot 0: Coolant temperature (`> 120°C` warn, `> 130°C` critical 0.5 s blink).
@@ -1458,8 +1462,11 @@ pub struct HudState {
     pub shift_upshift_rpm: Option<f32>,
     /// `true` when in the car's highest forward gear (uses `redline_rpm - 25` per `ReadMe.NGP.txt`).
     pub is_top_gear: bool,
-    /// Normalized turbo boost pressure in `0.0..=1.0` (maps to RBR's 7 visible turbo segments).
+    /// Normalized turbo boost pressure in `0.0..=1.0` (legacy fallback when `turbo_pressure_pa` is `None`).
     pub turbo_boost_01: f32,
+    /// Optional retail absolute manifold/turbo pressure in Pascals (`RBR!0x0055b300` / `0x00572b50`:
+    /// 9 thresholds `75_000..=275_000 Pa` in `25_000 Pa` steps; `101_325 Pa` atmospheric idle lights 2 bars).
+    pub turbo_pressure_pa: Option<f32>,
     /// Engine coolant temperature in Celsius (nominal `88°C`, rises under load / radiator damage).
     pub engine_temp_c: f32,
     pub gear_label: String,
@@ -1690,7 +1697,7 @@ pub(crate) struct HudRenderer {
     countdown_tex: wgpu::Texture,
     countdown_available: bool,
     countdown_config: RbrCountdownConfig,
-    /// `[NGP] gearChangeIndicatorDeltaRPM` from `RichardBurnsRally.ini` (`NGP.dll!0x100f1682`).
+    /// `[NGP] gearChangeIndicatorDeltaRPM` from `RichardBurnsRally.ini` (`NGP.dll!0x100f0820`).
     ngp_shift_delta_rpm: f32,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -3590,8 +3597,15 @@ fn draw_digidash_cluster(
         );
     }
 
-    // 4. Turbo boost bar (`vis_turbo`, up to 7 strictly-increasing on-canvas segments)
+    // 4. Turbo boost bar (`vis_turbo`, up to 7 on-canvas segments matching `RBR!0x0055b300` /
+    //    `0x00572b50` absolute pressure thresholds `75..=275 kPa` in `25 kPa` steps when
+    //    `turbo_pressure_pa` is supplied, falling back to normalized `turbo_boost_01`).
+    const RETAIL_TURBO_THRESHOLDS_PA: [f32; 9] = [
+        75_000.0, 100_000.0, 125_000.0, 150_000.0, 175_000.0, 200_000.0, 225_000.0, 250_000.0,
+        275_000.0,
+    ];
     let boost = finite_clamp(hud.turbo_boost_01, 0.0, 1.0, 0.0);
+    let turbo_pa = hud.turbo_pressure_pa.filter(|v| v.is_finite());
     if (0..450).contains(&layout.turbo_label_pos[0])
         && (0..450).contains(&layout.turbo_label_pos[1])
     {
@@ -3607,7 +3621,11 @@ fn draw_digidash_cluster(
     let t_cnt = vis_turbo.len().max(1);
     for (ti, [tx, ty]) in vis_turbo.iter().enumerate() {
         let frac = (ti as f32 + 0.5) / t_cnt as f32;
-        let lit = boost >= frac;
+        let lit = if let Some(pa) = turbo_pa {
+            pa >= RETAIL_TURBO_THRESHOLDS_PA[ti.min(RETAIL_TURBO_THRESHOLDS_PA.len() - 1)]
+        } else {
+            boost >= frac
+        };
         let col = if !lit {
             srgb(34, 46, 62, 0.55)
         } else if frac < 0.72 {
@@ -3672,7 +3690,9 @@ fn draw_digidash_cluster(
     b.text_shadow(spd_x, spd_y, &spd_txt, 3.3 * s, srgb(248, 252, 255, 1.0));
     b.text(spd_x + 4.0 * s, clamp_y(spd_y - 13.0 * s, 10.0 * s), "KM/H", 1.05 * s, srgb(156, 176, 200, 0.90));
 
-    let eng_temp = finite_clamp(hud.engine_temp_c, 40.0, 140.0, 90.0);
+    // Retail `RBR!0x0055c1c7..0x0055c1fc` / `0x0055b670`: 3-digit coolant temp `0..999°C`
+    // (no artificial `[40, 140]` clamp).
+    let eng_temp = finite_clamp(hud.engine_temp_c, 0.0, 999.0, 90.0);
     let tmp_txt = format!("{:3.0}C", eng_temp);
     let tmp_w = b.text_width(&tmp_txt, 1.65 * s);
     let raw_tmp_x = if (0..450).contains(&layout.engine_temp_pos[0]) {
@@ -3729,7 +3749,7 @@ fn draw_digidash_cluster(
     let d2_y = clamp_y(raw_d2_y.max(d1_y + 14.0 * s), 14.0 * s);
     b.text(d1_x, d2_y, &d2_txt, 1.3 * s, srgb(248, 200, 88, 0.95));
 
-    // 8. Six authentic retail warning indicator lamps (`RBR!0x0057a230`, `0x007d1900`, 0.5 s critical blink).
+    // 8. Six authentic retail warning indicator lamps (`RBR!0x00579df0`, `0x007d1900`, 0.5 s critical blink).
     let blink_on = !hud.warnings.critical_blink_off;
     let warn_specs = [
         ("T", hud.warnings.coolant),
@@ -4062,7 +4082,7 @@ fn draw_minidash_cluster(
     };
     b.text(lbl_x, lbl_y, "KM/H", 1.0 * s, srgb(165, 180, 200, 0.9));
 
-    // 5. Six authentic retail warning indicator lamps (`RBR!0x0057a230`, `0x007d1900`, 0.5 s critical blink).
+    // 5. Six authentic retail warning indicator lamps (`RBR!0x00579df0`, `0x007d1900`, 0.5 s critical blink).
     let blink_on = !hud.warnings.critical_blink_off;
     let warn_specs = [
         ("T", hud.warnings.coolant),
@@ -9460,6 +9480,7 @@ mod tests {
             shift_upshift_rpm: None,
             is_top_gear: false,
             turbo_boost_01: 0.5,
+            turbo_pressure_pa: None,
             engine_temp_c: 92.0,
             gear_label: "3".to_string(),
             auto_shift: false,
@@ -9568,6 +9589,7 @@ mod tests {
                 shift_upshift_rpm: None,
                 is_top_gear: false,
                 turbo_boost_01: bad_val,
+                turbo_pressure_pa: None,
                 engine_temp_c: bad_val,
                 gear_label: "3".to_string(),
                 auto_shift: false,
@@ -9734,6 +9756,7 @@ mod tests {
             shift_upshift_rpm: None,
             is_top_gear: false,
                     turbo_boost_01: boost,
+                    turbo_pressure_pa: None,
                     engine_temp_c: 92.0,
                     gear_label: "4".to_string(),
                     auto_shift: false,
@@ -9955,6 +9978,7 @@ mod tests {
             shift_upshift_rpm: None,
             is_top_gear: false,
                 turbo_boost_01: 0.4,
+                turbo_pressure_pa: None,
                 engine_temp_c: 90.0,
                 gear_label: "3".to_string(),
                 auto_shift: false,
@@ -10109,6 +10133,7 @@ mod tests {
             shift_upshift_rpm: None,
             is_top_gear: false,
                 turbo_boost_01: 0.6,
+                turbo_pressure_pa: None,
                 engine_temp_c: 92.0,
                 gear_label: "4".to_string(),
                 auto_shift: false,
@@ -10198,6 +10223,7 @@ mod tests {
             shift_upshift_rpm: None,
             is_top_gear: false,
                 turbo_boost_01: 0.4,
+                turbo_pressure_pa: None,
                 engine_temp_c: 90.0,
                 gear_label: "3".to_string(),
                 auto_shift: false,
@@ -11470,6 +11496,7 @@ mod tests {
             shift_upshift_rpm: None,
             is_top_gear: false,
             turbo_boost_01: 0.5,
+            turbo_pressure_pa: None,
             engine_temp_c: 90.0,
             gear_label: "4".to_string(),
             auto_shift: true,
@@ -11659,6 +11686,7 @@ mod tests {
             shift_upshift_rpm: None,
             is_top_gear: false,
             turbo_boost_01: 0.72,
+            turbo_pressure_pa: None,
             engine_temp_c: 91.0,
             gear_label: "4".to_string(),
             auto_shift: true,
@@ -12180,6 +12208,7 @@ mod tests {
             shift_upshift_rpm: Some(6400.0),
             is_top_gear: false,
             turbo_boost_01: 0.0,
+            turbo_pressure_pa: None,
             engine_temp_c: 90.0,
             gear_label: "3".to_string(),
             auto_shift: false,
@@ -12220,7 +12249,9 @@ mod tests {
         // At 6000 RPM on a 6500 RPM WRC car, retail `0x0055af30` lights exactly 16 of 27 bars (aligned to printed '6'),
         // whereas buggy linear `6000/6500` lights 26 bars past the printed '8'!
         let lit_rev_quads = verts
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|q| {
                 let c = q[0].color;
                 // Revmeter LED quads are solid color (params[0] == 0.0), alpha >= 0.97, green/amber/red
@@ -12234,5 +12265,152 @@ mod tests {
             (15..=18).contains(&lit_rev_quads),
             "M14: Digidash at 6000 RPM (redline=6500) must light ~16 non-linear bars aligned to '6' (pre-fix lights ~26), got {lit_rev_quads}"
         );
+    }
+
+    #[test]
+    fn stage1b3_l13_digidash_coolant_temp_unclamped_0_to_999() {
+        use super::{HudBatch, HudDashMode, HudState, HudWarnings, draw_digidash_cluster};
+        let render_temp = |temp_c: f32| -> Vec<f32> {
+            let mut verts = Vec::new();
+            let mut inds = Vec::new();
+            let hud = HudState {
+                stage_name: "TEST".to_string(),
+                surface_name: "GRAVEL".to_string(),
+                race_time_text: "00:00.00".to_string(),
+                penalty_text: None,
+                progress_01: 0.0,
+                distance_remaining_m: 1000.0,
+                distance_driven_m: 0.0,
+                speed_kmh: 0.0,
+                engine_rpm: 1000.0,
+                redline_rpm: 6500.0,
+                shift_upshift_rpm: None,
+                is_top_gear: false,
+                turbo_boost_01: 0.0,
+                turbo_pressure_pa: None,
+                engine_temp_c: temp_c,
+                gear_label: "N".to_string(),
+                auto_shift: false,
+                throttle: 0.0,
+                brake: 0.0,
+                handbrake: 0.0,
+                steer: 0.0,
+                ffb_output: 0.0,
+                off_track: false,
+                call_for_help_penalty_s: 10.0,
+                call_for_help_key_label: "F".to_string(),
+                camera_label: "COCKPIT".to_string(),
+                input_label: "KB".to_string(),
+                audio_label: "FMOD".to_string(),
+                dash_mode: HudDashMode::Digidash,
+                warnings: HudWarnings::default(),
+                virtual_mirror_active: false,
+                digidash_layout: None,
+                minidash_layout: None,
+                mechanical_alert: None,
+                pacenote: None,
+                banner: None,
+                pause_menu: None,
+                stage_results: None,
+                replay_theater: None,
+                pacenote_editor: None,
+                fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+                practice_badge: HudPracticeBadge::default(),
+                hud_config: HudCustomization::default(),
+                telemetry_graph: None,
+                countdown_overlay: None,
+            };
+            {
+                let mut b = HudBatch { sw: 1280.0, sh: 720.0, verts: &mut verts, inds: &mut inds };
+                draw_digidash_cluster(&mut b, &hud, 150.0, 1280.0, 720.0, 1.0, 1.0);
+            }
+            verts.iter().flat_map(|v| [v.uv[0], v.uv[1]]).collect()
+        };
+        assert_ne!(
+            render_temp(148.0),
+            render_temp(140.0),
+            "L13: Digidash coolant temp 148C must not be clamped to 140C (RBR!0x0055c1c7)"
+        );
+        assert_ne!(
+            render_temp(25.0),
+            render_temp(40.0),
+            "L13: Digidash coolant temp 25C must not be clamped to 40C (RBR!0x0055c1c7)"
+        );
+    }
+
+    #[test]
+    fn stage1b3_l14_digidash_turbo_bar_uses_retail_pa_thresholds() {
+        use super::{HudBatch, HudDashMode, HudState, HudWarnings, draw_digidash_cluster};
+        let count_lit_turbo = |pa: f32| -> usize {
+            let mut verts = Vec::new();
+            let mut inds = Vec::new();
+            let hud = HudState {
+                stage_name: "TEST".to_string(),
+                surface_name: "GRAVEL".to_string(),
+                race_time_text: "00:00.00".to_string(),
+                penalty_text: None,
+                progress_01: 0.0,
+                distance_remaining_m: 1000.0,
+                distance_driven_m: 0.0,
+                speed_kmh: 0.0,
+                engine_rpm: 1000.0,
+                redline_rpm: 6500.0,
+                shift_upshift_rpm: None,
+                is_top_gear: false,
+                turbo_boost_01: 0.0,
+                turbo_pressure_pa: Some(pa),
+                engine_temp_c: 90.0,
+                gear_label: "N".to_string(),
+                auto_shift: false,
+                throttle: 0.0,
+                brake: 0.0,
+                handbrake: 0.0,
+                steer: 0.0,
+                ffb_output: 0.0,
+                off_track: false,
+                call_for_help_penalty_s: 10.0,
+                call_for_help_key_label: "F".to_string(),
+                camera_label: "COCKPIT".to_string(),
+                input_label: "KB".to_string(),
+                audio_label: "FMOD".to_string(),
+                dash_mode: HudDashMode::Digidash,
+                warnings: HudWarnings::default(),
+                virtual_mirror_active: false,
+                digidash_layout: None,
+                minidash_layout: None,
+                mechanical_alert: None,
+                pacenote: None,
+                banner: None,
+                pause_menu: None,
+                stage_results: None,
+                replay_theater: None,
+                pacenote_editor: None,
+                fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+                practice_badge: HudPracticeBadge::default(),
+                hud_config: HudCustomization::default(),
+                telemetry_graph: None,
+                countdown_overlay: None,
+            };
+            {
+                let mut b = HudBatch { sw: 1280.0, sh: 720.0, verts: &mut verts, inds: &mut inds };
+                draw_digidash_cluster(&mut b, &hud, 150.0, 1280.0, 720.0, 1.0, 1.0);
+            }
+            // Lit turbo segments are solid-color quads (`params[0] < 0.5`, alpha >= 0.95) in cyan `(52,182,248)` or orange `(248,152,28)`.
+            verts
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|q| {
+                    let c = q[0].color;
+                    q[0].params[0] < 0.5
+                        && c[3] >= 0.95
+                        && ((c[2] > 0.9 && c[1] > 0.45 && c[0] < 0.15)
+                            || (c[0] > 0.9 && c[1] > 0.25 && c[1] < 0.45 && c[2] < 0.05))
+                })
+                .count()
+        };
+        assert_eq!(count_lit_turbo(101_325.0), 2, "L14: atmospheric 101.3 kPa lights 2 bars (>=75, >=100 kPa)");
+        assert_eq!(count_lit_turbo(175_000.0), 5, "L14: 175 kPa lights 5 bars");
+        assert_eq!(count_lit_turbo(225_000.0), 7, "L14: 225 kPa lights all 7 visible bars");
     }
 }

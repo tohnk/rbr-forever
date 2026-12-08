@@ -117,6 +117,7 @@ fn make_base_driving_hud(telem: Option<Arc<TelemetryGraphOverlay>>, cfg: HudCust
         shift_upshift_rpm: None,
         is_top_gear: false,
         turbo_boost_01: 0.86,
+        turbo_pressure_pa: None,
         engine_temp_c: 92.0,
         gear_label: "4".to_string(),
         auto_shift: true,

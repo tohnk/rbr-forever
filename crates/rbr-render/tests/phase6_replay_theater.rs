@@ -78,6 +78,7 @@ fn make_replay_theater_hud(
         shift_upshift_rpm: None,
         is_top_gear: false,
         turbo_boost_01: 0.72,
+        turbo_pressure_pa: None,
         engine_temp_c: 91.0,
         gear_label: "4".to_string(),
         auto_shift: true,

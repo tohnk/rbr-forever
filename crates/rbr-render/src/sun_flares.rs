@@ -1,6 +1,8 @@
 //! Retail screen-space sun lens-flare chain (`Misc/PCFlares.ini` + `Textures/flare/*.dds`),
 //! same-frame `20×20` depth-buffer occlusion compute pass, and additive dazzle veil
 //! (`HedgeHog3D.dll!0x100729c0..0x100744d5`).
+//!
+//! Provenance: hedgehog3d_dll:0x100729c0, hedgehog3d_dll:0x10073720, hedgehog3d_dll:0x100740e0
 
 use std::fs;
 use std::path::Path;
@@ -735,8 +737,9 @@ impl SunFlareRenderer {
             }
         }
 
-        // Fullscreen additive white dazzle veil matching retail `SetGammaRamp` lift (`0x10073bb0`).
-        let dazzle_alpha = (self.config.max_dazzle * 0.55).clamp(0.0, 0.45);
+        // Fullscreen additive neutral-white dazzle veil matching retail `SetGammaRamp` lift (`0x10073bb0`):
+        // applies `Max_Dazzle * eff_alpha` uniformly across R/G/B with no 0.55x reduction or warm tint.
+        let dazzle_alpha = self.config.max_dazzle.clamp(0.0, 1.0);
         if dazzle_alpha > 0.001 {
             for (ndc, uv) in [
                 ([-1.0, 1.0], [0.0, 0.0]),
@@ -747,7 +750,7 @@ impl SunFlareRenderer {
                 self.verts_cpu.push(SunFlareVertex {
                     ndc_pos: ndc,
                     uv,
-                    color_rgb: [1.0, 0.98, 0.93],
+                    color_rgb: [1.0, 1.0, 1.0],
                     alpha_scale: dazzle_alpha,
                     layer: -1.0,
                 });
@@ -900,4 +903,129 @@ fn gen_fallback_flare_layer(layer: u32, size: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage1b3_l6_sun_dazzle_veil_neutral_white_unscaled_max_dazzle() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("adapter");
+        let (device, queue, _) = crate::renderer::request_device(&adapter).expect("device");
+        let mut sf = SunFlareRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            1,
+            None,
+        );
+        sf.config.flares.clear();
+        sf.config.max_dazzle = 0.30;
+
+        let (w, h) = (32u32, 32u32);
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sf_test_depth"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        sf.update_depth_view(&device, &depth_view);
+
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sf_test_color"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        // Clear color to neutral 0.25 and depth to 0.0 (reversed-Z sky = unoccluded sun).
+        {
+            let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sf_test_clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.25, g: 0.25, b: 0.25, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+        let cam = crate::Camera::look_at(Vec3::ZERO, Vec3::Z * 10.0, 60.0);
+        let vp = cam.view_projection(1.0);
+        sf.render(
+            &queue,
+            &mut enc,
+            &color_view,
+            w,
+            h,
+            cam.eye,
+            Vec3::Z,
+            vp,
+            Vec3::Z,
+            0.5, // car_shadow_alpha * 2.0 = 1.0 -> eff_alpha = 1.0
+            0.0,
+            0.0,
+        );
+        let bytes_per_row = (w * 4).div_ceil(256) * 256;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sf_test_readback"),
+            size: u64::from(bytes_per_row * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            color_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let data = slice.get_mapped_range();
+        let o = 16 * bytes_per_row as usize + 16 * 4;
+        let (r, g, b) = (data[o], data[o + 1], data[o + 2]);
+        drop(data);
+        staging.unmap();
+        // Neutral white lift of 0.30 over 0.25 = 0.55 (~140/255) on all 3 channels equally;
+        // pre-fix lifts by 0.30 * 0.55 = 0.165 (~106/255) with warm tint (r > b).
+        assert_eq!(r, g, "L6: dazzle veil must be neutral white (r={r}, g={g}, b={b})");
+        assert_eq!(g, b, "L6: dazzle veil must be neutral white (r={r}, g={g}, b={b})");
+        assert!(
+            r >= 132,
+            "L6: Max_Dazzle=0.30 over 0.25 bg must lift to ~140 (pre-fix 0.55x gives ~106), got {r}"
+        );
+    }
 }

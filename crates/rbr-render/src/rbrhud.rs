@@ -1,7 +1,7 @@
 //! Shared RSF `Plugins/RBRHUD/` runtime evaluator, 3D cockpit offscreen RT gauge renderer,
 //! and 2D screen-space overlay renderer.
 //!
-//! Provenance: `RBRHUD.dll!0x1030bcb0..0x104009de`.
+//! Provenance: rbrhud_dll:0x1030bcb0..0x104009de, rbrhud_dll:0x103126d0, rbrhud_dll:0x10326e33, rbrhud_dll:0x10329d90, rbrhud_dll:0x103406b0, rbrhud_dll:0x10352890, rbrhud_dll:0x1037ae50, rbrhud_dll:0x1038f810, rbrhud_dll:0x10394360, rbrhud_dll:0x10395e70, rbrhud_dll:0x10396280, rbrhud_dll:0x103990a0, rbrhud_dll:0x1039a370, rbrhud_dll:0x1039b5d0, rbrhud_dll:0x1039c5b0, rbrhud_dll:0x1039d4e0, rbrhud_dll:0x1039d620, rbrhud_dll:0x103b5d70, rbrhud_dll:0x103f4c02, rbrhud_dll:0x103f6830, rbrhud_dll:0x103f6b50, rbrhud_dll:0x10400900
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -546,6 +546,23 @@ impl RbrHudTelemetrySnapshot {
     #[must_use]
     pub fn eval_predicate(&self, key: &str, pred: &RbrHudPredicate) -> bool {
         let low = key.trim().to_ascii_lowercase();
+        if low == "upshift" {
+            // Retail `RBRHUD.dll!CTelemetryUpShift` (`0x1039d620`/`0x1039d640`/`0x1039d670`):
+            // ALL predicates (`Truthy`, `Limit`, `Threshold`, `EqualNum`, `Range`) require
+            // `gear_upshift_rpm != 0.0` (returns false in Neutral/Reverse/top gear).
+            if self.gear_upshift_rpm <= 1.0 {
+                return false;
+            }
+            let diff = self.rpm - self.gear_upshift_rpm;
+            return match pred {
+                RbrHudPredicate::Truthy => diff >= 0.0,
+                RbrHudPredicate::Threshold(th) => diff >= *th,
+                RbrHudPredicate::Limit(lim) => diff <= *lim,
+                RbrHudPredicate::EqualNum(target) => (diff - *target).abs() < 1e-3,
+                RbrHudPredicate::Range { min, max } => diff >= *min && diff <= *max,
+                RbrHudPredicate::EqualStr(_) => false,
+            };
+        }
         if low == "downshift" {
             // Retail `RBRHUD.dll!CTelemetryDownShift` (`0x10396280..0x10396322`, `Audit C R2`):
             // guarded by `downshift_rpm != 0`:
@@ -3492,12 +3509,12 @@ mod tests {
             let mut telem = RbrHudTelemetrySnapshot { rpm: 0.0, ..Default::default() };
             let mut st = RbrHudEvalState::new(1);
             let mut verts = Vec::new();
-            emit_drawables_triangles(&[needle.clone()], &BTreeMap::new(), &atlas, &telem, &mut st, 1.0 / hz as f32, base_params(), &mut verts);
+            emit_drawables_triangles(std::slice::from_ref(needle), &BTreeMap::new(), &atlas, &telem, &mut st, 1.0 / hz as f32, base_params(), &mut verts);
             telem.rpm = 8000.0;
             let mut peak = 0.0f32;
             for _ in 0..hz {
                 verts.clear();
-                emit_drawables_triangles(&[needle.clone()], &BTreeMap::new(), &atlas, &telem, &mut st, 1.0 / hz as f32, base_params(), &mut verts);
+                emit_drawables_triangles(std::slice::from_ref(needle), &BTreeMap::new(), &atlas, &telem, &mut st, 1.0 / hz as f32, base_params(), &mut verts);
                 peak = peak.max(st.needle_state[0].0);
             }
             (st.needle_state[0].0, peak)
@@ -3523,5 +3540,30 @@ mod tests {
             peak_underdamped > peak_120 + 25.0,
             "M13: dampingRatio must actively control needle overshoot (zeta=0.5 peak={peak_underdamped}, zeta=2.0 peak={peak_120})"
         );
+    }
+
+    #[test]
+    fn stage1b3_l12_upshift_predicate_guards_zero_upshift_rpm() {
+        let snap = RbrHudTelemetrySnapshot {
+            rpm: 4000.0,
+            gear_upshift_rpm: 0.0,
+            ..Default::default()
+        };
+        assert!(
+            !snap.eval_predicate("UpShift", &RbrHudPredicate::Limit(0.0)),
+            "L12: UpShift Limit(0.0) must be false when gear_upshift_rpm == 0 (RBRHUD!0x1039d640)"
+        );
+        assert!(
+            !snap.eval_predicate("UpShift", &RbrHudPredicate::Range { min: -20_000.0, max: 0.0 }),
+            "L12: UpShift Range must be false when gear_upshift_rpm == 0"
+        );
+        // Active gear with upshift_rpm > 0 still evaluates signed `rpm - upshift_rpm`:
+        let active = RbrHudTelemetrySnapshot {
+            rpm: 6200.0,
+            gear_upshift_rpm: 6500.0,
+            ..Default::default()
+        };
+        assert!(active.eval_predicate("UpShift", &RbrHudPredicate::Limit(0.0)));
+        assert!(!active.eval_predicate("UpShift", &RbrHudPredicate::Threshold(0.0)));
     }
 }

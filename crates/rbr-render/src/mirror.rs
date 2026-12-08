@@ -4,6 +4,8 @@
 //! Feeds both 3D cockpit mirror glass meshes (`i_mirror_intglass`, `i_mirrorglass_*`) via a
 //! standard `tex_bgl` bind group AND a crisp toggleable virtual rearview mirror bar in interior
 //! camera views (`Cockpit` / `Bonnet` / `Bumper`).
+//!
+//! Provenance: stage_b (native Stage B rearview mirror RTT & virtual mirror overlay; verified 0 retail anchors in HedgeHog3D.dll, RichardBurnsRally_SSE.exe, NGP.dll, and RBRHUD.dll)
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
