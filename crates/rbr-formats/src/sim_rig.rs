@@ -1195,20 +1195,27 @@ impl JoyAction {
     }
 }
 
-/// Button trigger cadence (`RBRControls.dll`: `0=Instant`, `1=Short` 500 ms, `2=Long` 1000 ms).
+/// Button trigger cadence (`RBRControls.dll!0x10150e3c`: `0=Instant`, `1=Short` 750 ms, `2=Long` 1500 ms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum JoyTriggerType {
     #[default]
     Instant,
-    /// Fires on release after holding `500..1000 ms` (or immediately at 500 ms if no LongHold shares button).
+    /// Fires on release after holding `775..1100 ms` when sharing a button with `LongHold`
+    /// (`RBRControls.dll!0x10016a5b..0x10016a95`), or immediately at `775 ms` when unshared.
     ShortHold,
-    /// Fires after holding `>= 1000 ms`.
+    /// Fires after holding `>= 1525 ms` (`1500 ms + 25 ms` margin, `RBRControls.dll!0x10016a5b`).
     LongHold,
 }
 
 impl JoyTriggerType {
-    pub const SHORT_HOLD_S: f32 = 0.50;
-    pub const LONG_HOLD_S: f32 = 1.00;
+    /// Retail `RBRControls.dll` threshold table at `0x10150e3c` (`[0, 750, 1500]` ms).
+    pub const SHORT_HOLD_S: f32 = 0.75;
+    pub const LONG_HOLD_S: f32 = 1.50;
+    /// Retail `RBRControls.dll!0x10016a5b` (`threshold_ms + 25 ms` = `0x19`) hold activation margin.
+    pub const HOLD_MARGIN_S: f32 = 0.025;
+    /// Retail `RBRControls.dll!0x10016a7d` (`0x15e` = `350 ms`) shared-button release window past
+    /// `SHORT_HOLD_S` (`[775 ms, 1100 ms)`).
+    pub const SHARED_RELEASE_WINDOW_S: f32 = 0.350;
 
     #[must_use]
     pub const fn as_ini(self) -> &'static str {

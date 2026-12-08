@@ -20,6 +20,23 @@
 //!              [--saves <dir>] [--no-audio] [--no-hud] [--no-countdown]
 //!              [--telemetry-udp <addr:port>] [--list-inputs]
 //!              [--width 1280] [--height 720] [--screenshot out/renders/shot.png]
+//!
+//! Provenance:
+//! - Driving loop, VSync & render/HUD wiring: `ngp_dll:0x10037b20` (1/144 s stall clamp),
+//!   `0x10074260` / `0x10074dd0` / `0x10082360` / `0x100824f0` (NGP VSync),
+//!   `0x1005f920` (tyre particle contact), `0x100e1250` (GAME-only telemetry);
+//!   `rbr_sse_non4gb:0x0047e1e0` (`CApplication::Draw`), `0x004ea020` (`CCar` render/telemetry
+//!   signals), `0x00578c30` / `0x005799f0` / `0x00579df0` / `0x00594820` (`CHUD` dash & warning
+//!   lamps), `0x005f6be0` (windscreen visibility gate).
+//! - Cameras, 3D menu backdrops & race transitions: `rbr_sse_non4gb:0x004663f0` (car camera LookAt),
+//!   `0x00469210` (`<car>.ini` cameras), `0x00485010` / `0x0049bc90` (Mode-8 Rescue Heli),
+//!   `0x00487680` / `0x00488840` (camera modes & chase), `0x00487980` (Mode-13 car flip),
+//!   `0x005601e0` / `0x00560290` / `0x00567110` / `0x00567220` (Frontend/Service/Podium `.arp` &
+//!   DLS backdrops), `0x00480810` (`EndRace`), `0x00498e10` / `0x004991c0` (Rally School hooks).
+//! - Spatial audio & plugins: `ngpfmod_daemon_x64:0x1400094b0` (FMOD 3D listener/emitters),
+//!   `rbr_sse_non4gb:0x004b1bc0` (wall reflections), `0x004d5d00` (spectator siren),
+//!   `pacenote_dll:0x1001dcb0` / `0x10082bc0` (replay speeds & `showReplayHUD`),
+//!   `rbrhud_dll:0x1039c5b0` (boost) / `0x103a19b0` (`InputSteeringDeg`).
 
 mod app_config;
 mod ffb;
@@ -628,8 +645,8 @@ impl DeferredStageAudioSpec {
     }
 }
 
-/// Retail chase camera ring-buffer lag, downhill vertical lift, and stage collision pull-in
-/// state (`RBR!0x00488840`, `RR-7`).
+/// Retail chase camera ring-buffer lag, downhill vertical lift, look-back orbit yaw, and stage
+/// collision pull-in state (`RBR!0x00488840`, `RR-7`).
 #[derive(Debug, Clone)]
 struct ChaseCameraState {
     ring_pos: [Vec3; 64],
@@ -637,6 +654,7 @@ struct ChaseCameraState {
     ring_head: usize,
     ring_len: usize,
     downhill_lift_m: f32,
+    look_back_yaw_rad: f32,
     collision_frac: f32,
 }
 
@@ -648,6 +666,7 @@ impl Default for ChaseCameraState {
             ring_head: 0,
             ring_len: 0,
             downhill_lift_m: 0.0,
+            look_back_yaw_rad: 0.0,
             collision_frac: 1.0,
         }
     }
@@ -658,7 +677,26 @@ impl ChaseCameraState {
         self.ring_head = 0;
         self.ring_len = 0;
         self.downhill_lift_m = 0.0;
+        self.look_back_yaw_rad = 0.0;
         self.collision_frac = 1.0;
+    }
+
+    /// Retail look-back orbit yaw integrator (`RBR!0x00488a65..0x00488b0b`):
+    /// - Held: `yaw += (PI - yaw) * dt * 2.0`
+    /// - Released while `yaw != 0.0`: if `|yaw - TAU| < 0.020943951` (`1.2 deg`), snaps to `0.0`,
+    ///   otherwise `yaw += (TAU - yaw) * dt * 2.0`.
+    fn step_look_back_yaw(&mut self, look_back_held: bool, dt: f32) -> f32 {
+        let rate = (dt.max(0.0) * 2.0).min(1.0);
+        if look_back_held {
+            self.look_back_yaw_rad += (std::f32::consts::PI - self.look_back_yaw_rad) * rate;
+        } else if self.look_back_yaw_rad != 0.0 {
+            if (self.look_back_yaw_rad - std::f32::consts::TAU).abs() < 0.020_943_95 {
+                self.look_back_yaw_rad = 0.0;
+            } else {
+                self.look_back_yaw_rad += (std::f32::consts::TAU - self.look_back_yaw_rad) * rate;
+            }
+        }
+        self.look_back_yaw_rad
     }
 
     fn push_and_sample_lagged_fwd(&mut self, cog: Vec3, fwd_flat: Vec3) -> Vec3 {
@@ -705,7 +743,7 @@ struct DrivingRig<A = Option<AudioEngine>> {
     tv_cam: TracksideTvCameraController,
     dls_reflections: DlsAcousticReflections,
     dls_siren_spheres: Vec<DlsSphere>,
-    last_tv_cam_id: Option<u32>,
+    siren_state: SpectatorSirenState,
     auto_shift: bool,
     manual_clutch: bool,
     dash_mode: HudDashMode,
@@ -821,7 +859,7 @@ impl<A> DrivingRig<A> {
             tv_cam: self.tv_cam,
             dls_reflections: self.dls_reflections,
             dls_siren_spheres: self.dls_siren_spheres,
-            last_tv_cam_id: self.last_tv_cam_id,
+            siren_state: self.siren_state,
             auto_shift: self.auto_shift,
             manual_clutch: self.manual_clutch,
             dash_mode: self.dash_mode,
@@ -869,7 +907,8 @@ struct ReplayRig<A = Option<AudioEngine>> {
     tv_cam: TracksideTvCameraController,
     dls_reflections: DlsAcousticReflections,
     dls_siren_spheres: Vec<DlsSphere>,
-    last_tv_cam_id: Option<u32>,
+    dls_stage_markers: Option<rbr_formats::dls::DlsStageMarkers>,
+    siren_state: SpectatorSirenState,
     audio: A,
     surface_db: SurfaceDatabase,
     stage_collision: Option<StageCollision>,
@@ -939,7 +978,8 @@ impl<A> ReplayRig<A> {
             tv_cam: self.tv_cam,
             dls_reflections: self.dls_reflections,
             dls_siren_spheres: self.dls_siren_spheres,
-            last_tv_cam_id: self.last_tv_cam_id,
+            dls_stage_markers: self.dls_stage_markers,
+            siren_state: self.siren_state,
             audio: f(self.audio),
             surface_db: self.surface_db,
             stage_collision: self.stage_collision,
@@ -1135,6 +1175,7 @@ fn friendly_car_display_name(car_spec: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DriveCameraMode {
     Chase,
+    ChaseFar,
     Bonnet,
     Bumper,
     Cockpit,
@@ -1145,8 +1186,9 @@ enum DriveCameraMode {
 }
 
 impl DriveCameraMode {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Chase,
+        Self::ChaseFar,
         Self::Bonnet,
         Self::Bumper,
         Self::Cockpit,
@@ -1162,7 +1204,8 @@ impl DriveCameraMode {
 
     const fn next(self) -> Self {
         match self {
-            Self::Chase => Self::Bonnet,
+            Self::Chase => Self::ChaseFar,
+            Self::ChaseFar => Self::Bonnet,
             Self::Bonnet => Self::Bumper,
             Self::Bumper => Self::Cockpit,
             Self::Cockpit => Self::Backseat,
@@ -1176,6 +1219,7 @@ impl DriveCameraMode {
     const fn label(self) -> &'static str {
         match self {
             Self::Chase => "CHASE",
+            Self::ChaseFar => "CHASE 2",
             Self::Bonnet => "BONNET",
             Self::Bumper => "BUMPER",
             Self::Cockpit => "COCKPIT",
@@ -1232,6 +1276,124 @@ fn load_stage_dls_audio_and_tv(
         None => (DlsAcousticReflections::default(), Vec::new()),
     };
     (tv_cam, reflections, siren_spheres)
+}
+
+/// Retail `CSoundEffects` spectator siren camera-cut alternation state (`RBR!0x004d5d00`).
+///
+/// Tracks `[esi+0x50]` (`last_tv_cam_id`) and `[esi+0x54]` (`cooldown_skip_next`): after
+/// `siren.wav` fires on a TV camera cut, the immediately following camera cut clears the latch
+/// and is skipped before another siren can trigger.
+#[derive(Debug, Clone, Copy, Default)]
+struct SpectatorSirenState {
+    last_tv_cam_id: Option<u32>,
+    cooldown_skip_next: bool,
+}
+
+impl SpectatorSirenState {
+    fn clear_cam(&mut self) {
+        self.last_tv_cam_id = None;
+    }
+
+    fn reset(&mut self) {
+        self.last_tv_cam_id = None;
+        self.cooldown_skip_next = false;
+    }
+
+    /// Evaluates one trackside TV camera observation per `RBR!0x004d5d33..0x004d5dcc`.
+    fn evaluate_tv_cut(
+        &mut self,
+        active_cam_id: u32,
+        eligible: bool,
+        speed_kmh: f32,
+        inside_siren_sphere: bool,
+    ) -> bool {
+        let switched = self.last_tv_cam_id != Some(active_cam_id);
+        let had_prev = self.last_tv_cam_id.is_some();
+        self.last_tv_cam_id = Some(active_cam_id);
+        if !switched || !had_prev {
+            return false;
+        }
+        if self.cooldown_skip_next {
+            self.cooldown_skip_next = false;
+            return false;
+        }
+        if speed_kmh.abs() < 70.0 {
+            self.cooldown_skip_next = false;
+            return false;
+        }
+        if eligible && inside_siren_sphere {
+            self.cooldown_skip_next = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Evaluates the retail Mode-13 Spectator Car-Flip camera pose in RBR Z-up physics space
+/// (`RBR!0x00487980`, `0x004e5530`, `0x0043c630`, `0x006015f0`).
+///
+/// - `target = driveline_pos + 1.5 * driveline_fwd` (`0x487a5b..0x487a97`)
+/// - Level world-Z-up orthonormal basis independent of car roll/pitch (`0x487a9a..0x487bd0`):
+///   `up = (0, 0, 1)`, `right = normalize(fwd × up)`, `fwd_flat = normalize(up × right)`
+/// - `eye = target + off.x * right + off.y * fwd_flat + off.z * up`
+/// - Up to 3 raycast occlusion resolution iterations (`0x487cc0..0x487eda`) with `0.10 m` Z bump
+/// - Final vertical `eye.z ± 10.0 m` ground clamp: `eye.z = max(eye.z, ground_z) + 1.0` (`0x487f02..0x487f73`).
+fn compute_car_flip_camera_pose<F>(
+    driveline_pos: Vec3,
+    driveline_fwd: Vec3,
+    flip_mode: u8,
+    mut raycast: F,
+) -> (Vec3, Vec3)
+where
+    F: FnMut(Vec3, Vec3) -> Option<(Vec3, f32)>,
+{
+    let local_off = match flip_mode {
+        1 => Vec3::new(-6.63, 2.668, 0.967),
+        2 => Vec3::new(3.709, 3.709, 1.041),
+        _ => Vec3::new(-3.919, -4.49, 0.86),
+    };
+    let fwd = driveline_fwd.normalize_or(Vec3::NEG_Y);
+    let target = driveline_pos + fwd * 1.5;
+    let up = Vec3::Z;
+    let right = fwd.cross(up).normalize_or(Vec3::X);
+    let fwd_flat = up.cross(right).normalize_or(Vec3::NEG_Y);
+    let mut eye = target + right * local_off.x + fwd_flat * local_off.y + up * local_off.z;
+
+    let diff = eye - target;
+    let dist = diff.length();
+    if dist > 1e-4 {
+        let perp_up = up - diff * (diff.z / (dist * dist));
+        for _ in 0..3 {
+            let Some((hit1_pos, hit1_t)) = raycast(target, eye) else {
+                break;
+            };
+            if let Some((hit2_pos, hit2_t)) = raycast(eye, target)
+                && (1.0 - hit1_t) > hit2_t
+            {
+                eye = (hit1_pos + hit2_pos) * 0.5;
+            }
+            let probe_start = eye + perp_up * 10.0;
+            if let Some((hit3_pos, _)) = raycast(probe_start, eye) {
+                let v = hit3_pos - target;
+                let v_len = v.length();
+                if v_len > 1e-4 {
+                    eye = target + v * (dist / v_len);
+                }
+                eye.z += 0.1;
+            }
+        }
+    }
+
+    let g_from = Vec3::new(eye.x, eye.y, eye.z + 10.0);
+    let g_to = Vec3::new(eye.x, eye.y, eye.z - 10.0);
+    if let Some((g_pos, _)) = raycast(g_from, g_to)
+        && g_pos.z > eye.z
+    {
+        eye.z = g_pos.z;
+    }
+    eye.z += 1.0;
+    (eye, target)
 }
 
 fn siren_spheres_contain(spheres: &[DlsSphere], pos_phys: Vec3) -> bool {
@@ -1801,7 +1963,7 @@ fn build_driving_rig_prepared(
             tv_cam,
             dls_reflections,
             dls_siren_spheres,
-            last_tv_cam_id: None,
+            siren_state: SpectatorSirenState::default(),
             auto_shift: true,
             manual_clutch: false,
             dash_mode: if cli.no_hud {
@@ -2645,6 +2807,7 @@ fn build_replay_scene_from_recording_prepared(
     let (tv_cam, dls_reflections, dls_siren_spheres) =
         load_stage_dls_audio_and_tv(&stage_base, &sess_for_dl.driveline);
     let driveline = sess_for_dl.driveline;
+    let dls_stage_markers = Some(sess_for_dl.markers);
     let pn_ini = sess_for_dl.pacenotes.catalog().ini_settings.clone();
     let replay_speeds = if pn_ini.replay_speeds.is_empty() {
         DEFAULT_PACENOTE_REPLAY_SPEEDS.to_vec()
@@ -2765,7 +2928,8 @@ fn build_replay_scene_from_recording_prepared(
             tv_cam,
             dls_reflections,
             dls_siren_spheres,
-            last_tv_cam_id: None,
+            dls_stage_markers,
+            siren_state: SpectatorSirenState::default(),
             audio,
             surface_db,
             stage_collision,
@@ -3378,7 +3542,7 @@ fn build_replay_hud_state_localized(
         minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         mechanical_alert: None,
         // `PaceNote.dll!0x10033356`: `muteReplayPacenotes` mutes co-driver audio ONLY;
-        // replay HUD pacenote icon visibility is controlled separately by `showReplayHUD` (`0x10082bc0`).
+        // replay HUD pacenote icon visibility is controlled separately by `showReplayHUD` (`PaceNote.dll!0x10082bc0`).
         pacenote: if rig.show_hud && !rig.clean_video {
             rig.pacenotes
                 .as_ref()
@@ -3914,6 +4078,63 @@ fn sync_renderer_to_sim_with_cam(
     renderer.set_hud(Some(hud));
 }
 
+fn resolve_rbrhud_checkpoints(
+    markers: &rbr_formats::dls::DlsStageMarkers,
+    stage_len: f32,
+) -> (f32, f32) {
+    let start_m = markers.start_m;
+    let cp1 = markers
+        .split1_m
+        .map(|s| (s - start_m).clamp(0.0, stage_len))
+        .filter(|&d| d > 0.0 && d < stage_len)
+        .unwrap_or(stage_len / 3.0);
+    let cp2 = markers
+        .split2_m
+        .map(|s| (s - start_m).clamp(0.0, stage_len))
+        .filter(|&d| d > cp1 && d < stage_len)
+        .unwrap_or((stage_len * 2.0) / 3.0);
+    (cp1, cp2)
+}
+
+fn rbrhud_campaign_metadata(menu: Option<&LauncherMenu>) -> (String, u32, u32, u32, u32, u32) {
+    let Some(m) = menu else {
+        return ("Quick Stage".to_string(), 1, 1, 1, 1, 1);
+    };
+    if m.active_run_mode != ActiveRunMode::RallyCampaign {
+        return ("Quick Stage".to_string(), 1, 1, 1, 1, 1);
+    }
+    let Some(camp) = m.active_campaign.as_ref() else {
+        return ("Quick Stage".to_string(), 1, 1, 1, 1, 1);
+    };
+    let total_stages = camp.itinerary.len().max(1);
+    let cur_idx = camp.current_stage_idx.min(total_stages - 1);
+    let mut legs: Vec<(usize, usize)> = Vec::new();
+    let mut leg_start = 0usize;
+    for (idx, entry) in camp.itinerary.iter().enumerate() {
+        let is_last = idx + 1 == camp.itinerary.len();
+        if entry.service_after_minutes.is_some() || is_last {
+            legs.push((leg_start, idx));
+            leg_start = idx + 1;
+        }
+    }
+    if legs.is_empty() {
+        legs.push((0, 0));
+    }
+    let (leg_idx, &(l_start, l_end)) = legs
+        .iter()
+        .enumerate()
+        .find(|&(_, &(s, e))| cur_idx >= s && cur_idx <= e)
+        .unwrap_or((0, &legs[0]));
+    (
+        camp.title.clone(),
+        (leg_idx + 1) as u32,
+        legs.len() as u32,
+        (cur_idx + 1) as u32,
+        (cur_idx - l_start + 1) as u32,
+        (l_end - l_start + 1) as u32,
+    )
+}
+
 fn build_rbrhud_telemetry_live(
     rig: &DrivingRig,
     menu: Option<&LauncherMenu>,
@@ -3922,8 +4143,15 @@ fn build_rbrhud_telemetry_live(
     let sess = &rig.session;
     let stage_len = sess.stage_length_m().max(1.0);
     let dist_driven = (stage_len - sess.distance_to_finish_m()).clamp(0.0, stage_len);
-    let cp1 = stage_len / 3.0;
-    let cp2 = (stage_len * 2.0) / 3.0;
+    let (cp1, cp2) = resolve_rbrhud_checkpoints(&sess.markers, stage_len);
+    let (
+        rally_name,
+        rally_leg_no,
+        rally_num_legs,
+        rally_stage_no,
+        rally_stage_no_in_leg,
+        rally_num_stages_in_leg,
+    ) = rbrhud_campaign_metadata(menu);
     let cp_reached = u32::from(sess.split1_s.is_some())
         + u32::from(sess.split2_s.is_some())
         + u32::from(matches!(
@@ -4058,7 +4286,9 @@ fn build_rbrhud_telemetry_live(
         brake: rig.last_inputs.brake,
         clutch: rig.last_inputs.clutch,
         handbrake: rig.last_inputs.handbrake,
-        steering: rig.last_inputs.steer,
+        // Retail `RBRHUD.dll!0x103a19b0` & `InputDisplay.element`: clockwise-positive
+        // (`-1.0 / -deg = left`, `+1.0 / +deg = right`); `CarInputs.steer` is `+1.0 = left`.
+        steering: -rig.last_inputs.steer,
         steering_deg: -st.steer_wheel_angle_rad.to_degrees(),
         tyre_health_avg,
         race_time_s: sess.total_time_s(),
@@ -4081,12 +4311,12 @@ fn build_rbrhud_telemetry_live(
         car_name,
         car_group_name: String::new(),
         driver_name,
-        rally_name: "Quick Stage".to_string(),
-        rally_leg_no: 1,
-        rally_num_legs: 1,
-        rally_stage_no: 1,
-        rally_stage_no_in_leg: 1,
-        rally_num_stages_in_leg: 1,
+        rally_name,
+        rally_leg_no,
+        rally_num_legs,
+        rally_stage_no,
+        rally_stage_no_in_leg,
+        rally_num_stages_in_leg,
         car_id: sess.car_index.max(0),
         damage_radiator: dmg_lvl(st.damage.radiator_damage),
         damage_engine: dmg_lvl(1.0 - st.damage.engine_health),
@@ -4124,8 +4354,12 @@ fn build_rbrhud_telemetry_replay(
         .map_or((rrig.player.time_s * 20.0).min(stage_len), |p| {
             p.distance_m.clamp(0.0, stage_len)
         });
-    let cp1 = stage_len / 3.0;
-    let cp2 = (stage_len * 2.0) / 3.0;
+    let (cp1, cp2) = rrig
+        .dls_stage_markers
+        .as_ref()
+        .map_or((stage_len / 3.0, (stage_len * 2.0) / 3.0), |m| {
+            resolve_rbrhud_checkpoints(m, stage_len)
+        });
     let gear_idx = usize::from(f.gear_idx);
     let is_top_gear = rrig.max_gear_idx >= 2 && gear_idx >= rrig.max_gear_idx;
     let upshift_rpm = if is_top_gear {
@@ -4163,8 +4397,9 @@ fn build_rbrhud_telemetry_replay(
         throttle: f.throttle,
         brake: f.brake,
         handbrake: f.handbrake,
-        steering: f.steer,
-        steering_deg: f.steer * 270.0,
+        // Match retail `RBRHUD.dll!0x103a19b0` clockwise-positive convention (`-1.0 / -deg = left`).
+        steering: -f.steer,
+        steering_deg: -f.steer * 270.0,
         race_time_s: rrig.player.time_s,
         countdown_ended: true,
         finish_line_passed: phase == RbrHudPhase::PostReplay,
@@ -4437,26 +4672,31 @@ fn compute_chase_camera_from_pose(
     let right = Vec3::Y.cross(fwd_flat).normalize_or(Vec3::X);
 
     match mode {
-        DriveCameraMode::Chase => {
+        DriveCameraMode::Chase | DriveCameraMode::ChaseFar => {
             // Use authentic `<car>.ini` `[Cam_external]` geometry & Hor+ FOV scaled cleanly so the
             // full car body, rear tyres, ground shadow, skidmarks, and dust plumes stay in frame.
-            let (desired_eye, desired_target, fov_x) = if let Some(ext) = car_ini.and_then(|c| c.external) {
-                let back_dist = (ext.pos[2] + 3.5).clamp(5.6, 8.2);
-                let up_h = ((ext.pos[1] + ground_offset_y) * 0.82).clamp(1.85, 2.55);
-                let tgt_fwd = (-ext.target[2] + 3.2).clamp(4.0, 7.5);
-                let tgt_h = (ext.target[1] + ground_offset_y * 0.6).clamp(0.70, 1.15);
-                (
-                    cog - fwd_flat * back_dist + Vec3::Y * up_h,
-                    cog + fwd_flat * tgt_fwd + Vec3::Y * tgt_h,
-                    ext.widescreen_fov_x_deg(aspect).clamp(62.0, 78.0),
-                )
-            } else {
-                (
-                    cog - fwd_flat * 6.4 + Vec3::Y * 2.15,
-                    cog + fwd_flat * 4.8 + Vec3::Y * 0.85,
-                    68.0,
-                )
-            };
+            // Mode-2 Far Chase (`RBR!0x0048888c..0x0048889b`): `2.0x` radius, `0.6x` elevation.
+            let (mut back_dist, mut up_h, tgt_fwd, tgt_h, fov_x) =
+                if let Some(ext) = car_ini.and_then(|c| c.external) {
+                    (
+                        (ext.pos[2] + 3.5).clamp(5.6, 8.2),
+                        ((ext.pos[1] + ground_offset_y) * 0.82).clamp(1.85, 2.55),
+                        (-ext.target[2] + 3.2).clamp(4.0, 7.5),
+                        (ext.target[1] + ground_offset_y * 0.6).clamp(0.70, 1.15),
+                        ext.widescreen_fov_x_deg(aspect).clamp(62.0, 78.0),
+                    )
+                } else {
+                    (6.4, 2.15, 4.8, 0.85, 68.0)
+                };
+            if mode == DriveCameraMode::ChaseFar {
+                let dh = (up_h - tgt_h).max(0.0);
+                let radius = back_dist.hypot(dh) * 2.0;
+                let elev = dh.atan2(back_dist) * 0.6;
+                back_dist = radius * elev.cos();
+                up_h = tgt_h + radius * elev.sin();
+            }
+            let desired_eye = cog - fwd_flat * back_dist + Vec3::Y * up_h;
+            let desired_target = cog + fwd_flat * tgt_fwd + Vec3::Y * tgt_h;
             let snap = !prev_eye.is_finite()
                 || !prev_target.is_finite()
                 || prev_eye.distance_squared(desired_eye) > 25.0 * 25.0
@@ -4469,7 +4709,7 @@ fn compute_chase_camera_from_pose(
                 *prev_eye = prev_eye.lerp(desired_eye, alpha);
                 *prev_target = prev_target.lerp(desired_target, alpha);
             }
-            // Exact `NGP!0x00488850 -> DAT_10185000 = 0.5f` chase camera near plane (`D3-7`).
+            // Exact `RBR!0x00488850` (patched by `NGP.dll!0x100f45a0` -> `DAT_10185000 = 0.5f`) chase near plane (`D3-7`).
             Camera::look_at(*prev_eye, *prev_target, fov_x).with_near_plane(0.5)
         }
         DriveCameraMode::Bonnet => {
@@ -4557,7 +4797,7 @@ fn compute_chase_camera_from_pose(
 }
 
 /// Probes stage collision geometry along `anchor_render -> eye_render` (`RBR!0x00488840`,
-/// `NGP!0x00488850 -> DAT_10185000 = 0.5m`, `RR-7`) and returns a safe pull-in fraction in
+/// `RBR!0x00488850` patched by `NGP.dll!0x100f45a0 -> DAT_10185000 = 0.5m`, `RR-7`) and returns a safe pull-in fraction in
 /// `0.22..=1.0` keeping the chase eye `>= 0.60 m` (`near + 0.1 m`) clear of banks, walls, and trees.
 fn probe_chase_collision_fraction(
     stage: &StageCollision,
@@ -4589,7 +4829,7 @@ fn compute_chase_camera_with_stage(
     prev_target: &mut Vec3,
     dt: f32,
 ) -> Camera {
-    if mode != DriveCameraMode::Chase {
+    if !matches!(mode, DriveCameraMode::Chase | DriveCameraMode::ChaseFar) {
         return compute_chase_camera(
             sim,
             car_ini,
@@ -4604,18 +4844,26 @@ fn compute_chase_camera_with_stage(
     let cog = sim.state.render_cog_pos();
     let fwd = sim.state.render_forward();
     let fwd_flat = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::Z);
-    let (back_dist, up_h, tgt_fwd, tgt_h, fov_x) = if let Some(ext) = car_ini.and_then(|c| c.external)
-    {
-        (
-            (ext.pos[2] + 3.5).clamp(5.6, 8.2),
-            ((ext.pos[1] + ground_offset_y) * 0.82).clamp(1.85, 2.55),
-            (-ext.target[2] + 3.2).clamp(4.0, 7.5),
-            (ext.target[1] + ground_offset_y * 0.6).clamp(0.70, 1.15),
-            ext.widescreen_fov_x_deg(aspect).clamp(62.0, 78.0),
-        )
-    } else {
-        (6.4, 2.15, 4.8, 0.85, 68.0)
-    };
+    let (mut back_dist, mut up_h, tgt_fwd, tgt_h, fov_x) =
+        if let Some(ext) = car_ini.and_then(|c| c.external) {
+            (
+                (ext.pos[2] + 3.5).clamp(5.6, 8.2),
+                ((ext.pos[1] + ground_offset_y) * 0.82).clamp(1.85, 2.55),
+                (-ext.target[2] + 3.2).clamp(4.0, 7.5),
+                (ext.target[1] + ground_offset_y * 0.6).clamp(0.70, 1.15),
+                ext.widescreen_fov_x_deg(aspect).clamp(62.0, 78.0),
+            )
+        } else {
+            (6.4, 2.15, 4.8, 0.85, 68.0)
+        };
+    if mode == DriveCameraMode::ChaseFar {
+        // Retail Mode-2 Far Chase (`RBR!0x0048888c..0x0048889b`): `2.0x` distance, `0.6x` elevation.
+        let dh = (up_h - tgt_h).max(0.0);
+        let radius = back_dist.hypot(dh) * 2.0;
+        let elev = dh.atan2(back_dist) * 0.6;
+        back_dist = radius * elev.cos();
+        up_h = tgt_h + radius * elev.sin();
+    }
 
     // Start-orbit mode (`RBR!0x004877bb`, `0x004888b1..0x00488937`, `0x00488b2e..0x00488bbc` mode 10):
     // begins at `PI` (`180°` in front of the car) at `DEFAULT_COUNTDOWN_S` (`7.0 s`), orbits smoothly
@@ -4643,23 +4891,32 @@ fn compute_chase_camera_with_stage(
         )
     } else {
         let lagged_fwd = chase_state.push_and_sample_lagged_fwd(cog, fwd_flat);
-        // Downhill vertical lift: when pitching nose-down (`fwd.y < -0.05`), raise chase eye
-        // so the road ahead stays visible over the roof (`RBR!0x00488840`).
-        let target_lift = if fwd.y < -0.05 {
-            ((-fwd.y - 0.05) * 4.2).clamp(0.0, 1.45)
+        // Retail downhill vertical lift (`RBR!0x004889d9..0x00488a2a`):
+        // `target = max(0.0, -fwd.y) * 5.0`, linear `cur += (target - cur) * dt`, clamped `[0.0, 2.5]`.
+        let downhill_slope = (-fwd.y).max(0.0);
+        let target_lift = downhill_slope * 5.0;
+        if dt > 1e-6 {
+            chase_state.downhill_lift_m = (chase_state.downhill_lift_m
+                + (target_lift - chase_state.downhill_lift_m) * dt)
+                .clamp(0.0, 2.5);
         } else {
-            0.0
-        };
-        let lift_alpha = if dt > 1e-6 {
-            1.0 - (-5.0 * dt).exp()
+            chase_state.downhill_lift_m = target_lift.clamp(0.0, 2.5);
+        }
+        let lb_yaw = chase_state.look_back_yaw_rad;
+        if lb_yaw.abs() > 1e-5 {
+            let orbit_dir = Mat4::from_rotation_y(-lb_yaw)
+                .transform_vector3(-lagged_fwd)
+                .normalize_or(-lagged_fwd);
+            (
+                cog + orbit_dir * back_dist + Vec3::Y * (up_h + chase_state.downhill_lift_m),
+                cog - orbit_dir * tgt_fwd + Vec3::Y * tgt_h,
+            )
         } else {
-            1.0
-        };
-        chase_state.downhill_lift_m += (target_lift - chase_state.downhill_lift_m) * lift_alpha;
-        (
-            cog - lagged_fwd * back_dist + Vec3::Y * (up_h + chase_state.downhill_lift_m),
-            cog + lagged_fwd * tgt_fwd + Vec3::Y * tgt_h,
-        )
+            (
+                cog - lagged_fwd * back_dist + Vec3::Y * (up_h + chase_state.downhill_lift_m),
+                cog + lagged_fwd * tgt_fwd + Vec3::Y * tgt_h,
+            )
+        }
     };
 
     let snap = !prev_eye.is_finite()
@@ -4684,7 +4941,7 @@ fn compute_chase_camera_with_stage(
         chase_state.collision_frac = (chase_state.collision_frac + 1.8 * dt).min(1.0);
     }
     let final_eye = anchor.lerp(*prev_eye, chase_state.collision_frac);
-    // Exact `NGP!0x00488850 -> DAT_10185000 = 0.5f` chase camera near plane.
+    // Exact `RBR!0x00488850` (patched by `NGP.dll!0x100f45a0` -> `DAT_10185000 = 0.5f`) chase near plane.
     Camera::look_at(final_eye, *prev_target, fov_x).with_near_plane(0.5)
 }
 
@@ -4777,7 +5034,7 @@ fn driveline_autopilot(rig: &DrivingRig) -> CarInputs {
 }
 
 /// Maps a loaded [`TrackWeatherPreset`] into live physics `(road_wetness, ambient_temp_offset_k)`
-/// feeding tyre wetness friction (`RBR!0x00531c70`, `NGP.dll!0x10089ee0`) and engine cooling.
+/// feeding tyre wetness friction (`RBR!0x00534e70`) and engine cooling.
 fn weather_physics_conditions(preset: &TrackWeatherPreset) -> (f32, f32) {
     let (min_wet, temp_off_k) = match preset.kind {
         WeatherPresetKind::Clear => (0.0, 0.0),
@@ -6408,7 +6665,7 @@ impl CarTurntableLoader {
 /// Debounce before swapping the live 3D `sescenes/` backdrop on car/mode changes (0 ms on first load).
 const BACKDROP_DEBOUNCE_MS: u64 = 350;
 
-/// Retail 3D `.arp`/`.dls` backdrop scene kinds (`RBR!0x004628d0`, `0x0044b9b0`, `0x0049d030`).
+/// Retail 3D `.arp`/`.dls` backdrop scene kinds (`RBR!0x005601e0`, `0x00560290`, `0x00567110`, `0x00567220`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackdropKind {
     Frontend,
@@ -6641,7 +6898,7 @@ fn surface_str_to_tyre_kind(surface: &str) -> TyreKind {
 }
 
 /// Pure mapping from current [`LauncherMenu`] state to the retail 3D backdrop scene key and
-/// active `(dls_event_set, dls_event_name)` (`RBR!0x004628d0`, `0x0044b9b0`, `0x0049d030`).
+/// active `(dls_event_set, dls_event_name)` (`RBR!0x005601e0`, `0x00560290`, `0x00567110`, `0x00567220`).
 fn desired_backdrop_for_menu(
     game_root: &Path,
     menu: &LauncherMenu,
@@ -6862,6 +7119,7 @@ fn resolve_camera_interior_flags(
         DriveCameraMode::Bonnet => car_ini.and_then(|c| c.bonnet2.or(c.bonnet)),
         DriveCameraMode::Bumper => car_ini.and_then(|c| c.bonnet.or(c.bonnet2)),
         DriveCameraMode::Chase
+        | DriveCameraMode::ChaseFar
         | DriveCameraMode::TracksideHero
         | DriveCameraMode::TracksideTv
         | DriveCameraMode::FreeFly => return (false, false),
@@ -6957,7 +7215,7 @@ fn drive_camera_mode_to_slot(mode: DriveCameraMode) -> &'static str {
         DriveCameraMode::Bonnet => "Cam_bonnet2",
         DriveCameraMode::Bumper => "Cam_bonnet",
         DriveCameraMode::Backseat => "Cam_backseat",
-        DriveCameraMode::Chase => "Cam_external",
+        DriveCameraMode::Chase | DriveCameraMode::ChaseFar => "Cam_external",
         DriveCameraMode::TracksideHero
         | DriveCameraMode::TracksideTv
         | DriveCameraMode::FreeFly => "Cam_internal",
@@ -7359,7 +7617,25 @@ fn apply_launch_drive_outcome<T, E: std::fmt::Display>(
 
 /// Resolves the retail `CSigOutsideAssistance` penalty rule (`RBR!0x00576710`) for the currently
 /// committed launcher mode: Championship stages use the active campaign's `season_tier` (`1/2/3`
-/// -> `+10/+20/+35 s`), while non-campaign modes default to Safe/Off (`+10 s`).
+/// -> `+10/+20/+35 s`), while non-campaign modes follow the active Realistic damage model (`+35 s`,
+/// matching `[0x01660850] == 3` in `RBR!0x005767bd..0x00576801` and `RBR!0x005f7670`).
+const fn birdstrike_damage_level(rule: OutsideAssistanceRule) -> u8 {
+    match rule {
+        OutsideAssistanceRule::DamageOffOrSafe => 1,
+        OutsideAssistanceRule::DamageReduced => 2,
+        OutsideAssistanceRule::DamageRealistic => 3,
+        OutsideAssistanceRule::SeasonTier(tier) => {
+            if tier <= 1 {
+                1
+            } else if tier == 2 {
+                2
+            } else {
+                3
+            }
+        }
+    }
+}
+
 fn outside_assistance_rule_for_menu(menu: &LauncherMenu) -> OutsideAssistanceRule {
     if menu.active_run_mode == ActiveRunMode::RallyCampaign {
         let tier = menu
@@ -7368,7 +7644,7 @@ fn outside_assistance_rule_for_menu(menu: &LauncherMenu) -> OutsideAssistanceRul
             .map_or(menu.season_tier, |c| c.season_tier);
         OutsideAssistanceRule::SeasonTier(tier)
     } else {
-        OutsideAssistanceRule::DamageOffOrSafe
+        OutsideAssistanceRule::DamageRealistic
     }
 }
 
@@ -10014,7 +10290,7 @@ impl ViewerApp {
                 DriveCameraMode::Bonnet => eff.and_then(|c| c.bonnet2),
                 DriveCameraMode::Bumper => eff.and_then(|c| c.bonnet),
                 DriveCameraMode::Backseat => eff.and_then(|c| c.backseat),
-                DriveCameraMode::Chase => eff.and_then(|c| c.external),
+                DriveCameraMode::Chase | DriveCameraMode::ChaseFar => eff.and_then(|c| c.external),
                 _ => None,
             };
             from_ini.unwrap_or_else(|| fallback_camera_def_for_slot(slot))
@@ -12766,7 +13042,7 @@ impl ViewerApp {
                     rrig.prev_world_vel_render = None;
                     rrig.filtered_shake_g = [0.0; 3];
                     rrig.tv_cam.reset();
-                    rrig.last_tv_cam_id = None;
+                    rrig.siren_state.reset();
                     if let Some(renderer) = self.renderer.as_mut() {
                         renderer.break_skid_anchors();
                         renderer.reset_triggered_characters();
@@ -12793,7 +13069,7 @@ impl ViewerApp {
                     rrig.smooth_cam_eye = Vec3::NAN;
                     rrig.smooth_cam_target = Vec3::NAN;
                     rrig.tv_cam.reset();
-                    rrig.last_tv_cam_id = None;
+                    rrig.siren_state.reset();
                 }
 
                 if let Some(pn) = rrig.pacenotes.as_mut() {
@@ -13111,21 +13387,16 @@ impl ViewerApp {
                         .last_tv_frame
                         .filter(|_| !rrig.director_active && rrig.cam_mode == DriveCameraMode::TracksideTv)
                     {
-                        let switched = rrig.last_tv_cam_id != Some(tv.active_cam_id);
-                        let had_prev = rrig.last_tv_cam_id.is_some();
-                        rrig.last_tv_cam_id = Some(tv.active_cam_id);
-                        if switched
-                            && had_prev
-                            && !interior
-                            && !rrig.player.paused
-                            && pose.frame.speed_kmh.abs() > 70.0
-                            && !tv.is_car_cut()
-                            && siren_spheres_contain(&rrig.dls_siren_spheres, tv.eye_phys)
-                        {
+                        if rrig.siren_state.evaluate_tv_cut(
+                            tv.active_cam_id,
+                            !interior && !rrig.player.paused && !tv.is_car_cut(),
+                            pose.frame.speed_kmh,
+                            siren_spheres_contain(&rrig.dls_siren_spheres, tv.eye_phys),
+                        ) {
                             audio.trigger_spectator_siren();
                         }
                     } else {
-                        rrig.last_tv_cam_id = None;
+                        rrig.siren_state.clear_cam();
                     }
                     let replay_all_wheels_offroad = wheel_grounded.iter().all(|&g| g)
                         && rbr_audio::is_offroad_material_id(
@@ -13392,7 +13663,7 @@ impl ViewerApp {
                         rec.reset_motion_baseline();
                     }
                     rig.tv_cam.reset();
-                    rig.last_tv_cam_id = None;
+                    rig.siren_state.reset();
                     if let Some(audio) = rig.audio.as_mut() {
                         audio.reset_stage_audio_for_state(&rig.sim.state);
                     }
@@ -14004,23 +14275,24 @@ impl ViewerApp {
             } else if rig.session.outside_assistance_flip_active
                 && let Some(flip_mode) = rig.session.outside_assistance_flip_mode
             {
-                // Retail Mode-13 Spectator Car-Flip camera (`RBR!0x00487980`): car-local RBR Z-up
-                // offset clamped `>= ground_z + 1.0 m`, aiming at `car_pos + 1.5 * car_fwd`.
-                let local_off_phys = match flip_mode {
-                    1 => Vec3::new(-6.63, 2.668, 0.967),
-                    2 => Vec3::new(3.709, 3.709, 1.041),
-                    _ => Vec3::new(-3.919, -4.49, 0.86),
-                };
-                let car_p = rig.sim.state.cog_pos_phys;
-                let car_fwd = rig.sim.state.orientation_phys * Vec3::NEG_Y;
-                let mut eye_p = car_p + rig.sim.state.orientation_phys * local_off_phys;
-                if let Some(g) = rig
-                    .stage_collision
-                    .ground_below(eye_p.x, eye_p.y, eye_p.z + 5.0)
-                {
-                    eye_p.z = eye_p.z.max(g.position.z + 1.0);
-                }
-                let target_p = car_p + car_fwd * 1.5;
+                // Retail Mode-13 Spectator Car-Flip camera (`RBR!0x00487980`, `0x004e5530`):
+                // driveline world-Z-up orthonormal frame, 3-iter occlusion avoidance, `±10 m` ground clamp.
+                let (dl_pos, dl_fwd) = rig
+                    .session
+                    .driveline
+                    .sample_at_distance(rig.session.projection.distance_m)
+                    .unwrap_or_else(|| {
+                        let fallback_fwd = (rig.sim.state.orientation_phys * Vec3::NEG_Y)
+                            .with_z(0.0)
+                            .normalize_or(Vec3::NEG_Y);
+                        (rig.sim.state.cog_pos_phys, fallback_fwd)
+                    });
+                let (eye_p, target_p) =
+                    compute_car_flip_camera_pose(dl_pos, dl_fwd, flip_mode, |from, to| {
+                        rig.stage_collision
+                            .raycast_segment(from, to)
+                            .map(|h| (h.position, h.t))
+                    });
                 self.camera =
                     Camera::look_at(phys_to_render(eye_p), phys_to_render(target_p), 52.0);
             } else if let Some(custom_def) = drive_custom_cam {
@@ -14085,6 +14357,12 @@ impl ViewerApp {
                     StagePhase::Countdown { remaining_s } => Some(remaining_s),
                     _ => None,
                 };
+                if matches!(rig.cam_mode, DriveCameraMode::Chase | DriveCameraMode::ChaseFar) {
+                    rig.chase_cam
+                        .step_look_back_yaw(pad_actions.look_back_held, drive_dt);
+                } else {
+                    rig.chase_cam.look_back_yaw_rad = 0.0;
+                }
                 self.camera = compute_chase_camera_with_stage(
                     &rig.sim,
                     &rig.stage_collision,
@@ -14098,8 +14376,10 @@ impl ViewerApp {
                     &mut rig.smooth_cam_target,
                     drive_dt,
                 );
-                if pad_actions.look_back_held {
-                    // Joy-to-Key Look Back: mirror view ray 180 deg behind the vehicle cleanly.
+                if pad_actions.look_back_held
+                    && !matches!(rig.cam_mode, DriveCameraMode::Chase | DriveCameraMode::ChaseFar)
+                {
+                    // Onboard/interior Look Back: mirror view ray 180 deg behind the vehicle cleanly.
                     let car_pos_r = rig.sim.state.render_cog_pos();
                     let car_fwd_r = rig.sim.state.render_forward().normalize_or(Vec3::NEG_Z);
                     let eye = car_pos_r + Vec3::Y * 1.15 - car_fwd_r * 0.25;
@@ -14202,20 +14482,16 @@ impl ViewerApp {
                 };
                 audio.set_tv_camera_audio(tv_active, heli_lvl, heli_cockpit);
                 if let Some(tv) = active_tv_frame {
-                    let switched = rig.last_tv_cam_id != Some(tv.active_cam_id);
-                    let had_prev = rig.last_tv_cam_id.is_some();
-                    rig.last_tv_cam_id = Some(tv.active_cam_id);
-                    if switched
-                        && had_prev
-                        && !interior
-                        && rig.sim.state.speed_kmh.abs() > 70.0
-                        && !tv.is_car_cut()
-                        && siren_spheres_contain(&rig.dls_siren_spheres, tv.eye_phys)
-                    {
+                    if rig.siren_state.evaluate_tv_cut(
+                        tv.active_cam_id,
+                        !interior && !tv.is_car_cut(),
+                        rig.sim.state.speed_kmh,
+                        siren_spheres_contain(&rig.dls_siren_spheres, tv.eye_phys),
+                    ) {
                         audio.trigger_spectator_siren();
                     }
                 } else {
-                    rig.last_tv_cam_id = None;
+                    rig.siren_state.clear_cam();
                 }
 
                 let to_cam = self.camera.eye - rig.sim.state.render_cog_pos();
@@ -14293,12 +14569,7 @@ impl ViewerApp {
                 }
                 if birdstrike_hits_this_frame > 0 {
                     // Retail `RBR!0x005f7670`: gate `birdhit.wav` to Reduced/Realistic damage (`>= 2`).
-                    let dmg_lvl: u8 = match rig.session.assistance_rule {
-                        OutsideAssistanceRule::DamageOffOrSafe => 1,
-                        OutsideAssistanceRule::DamageReduced => 2,
-                        OutsideAssistanceRule::DamageRealistic => 3,
-                        OutsideAssistanceRule::SeasonTier(tier) => tier.clamp(1, 3),
-                    };
+                    let dmg_lvl = birdstrike_damage_level(rig.session.assistance_rule);
                     for _ in 0..birdstrike_hits_this_frame {
                         audio.trigger_birdstrike(dmg_lvl);
                     }
@@ -20717,7 +20988,8 @@ mod tests {
                 tv_cam,
                 dls_reflections: rbr_formats::dls::DlsAcousticReflections::default(),
                 dls_siren_spheres: Vec::new(),
-                last_tv_cam_id: None,
+                dls_stage_markers: None,
+                siren_state: super::SpectatorSirenState::default(),
                 audio: None,
                 surface_db: rbr_physics::SurfaceDatabase::default(),
                 stage_collision: None,
@@ -26630,7 +26902,8 @@ mod tests {
             tv_cam,
             dls_reflections: rbr_formats::dls::DlsAcousticReflections::default(),
             dls_siren_spheres: Vec::new(),
-            last_tv_cam_id: None,
+            dls_stage_markers: None,
+            siren_state: super::SpectatorSirenState::default(),
             audio: None,
             surface_db: rbr_physics::SurfaceDatabase::default(),
             stage_collision: None,
@@ -26932,7 +27205,8 @@ mod tests {
             tv_cam,
             dls_reflections: rbr_formats::dls::DlsAcousticReflections::default(),
             dls_siren_spheres: Vec::new(),
-            last_tv_cam_id: None,
+            dls_stage_markers: None,
+            siren_state: super::SpectatorSirenState::default(),
             audio: None,
             surface_db: rbr_physics::SurfaceDatabase::default(),
             stage_collision: None,
@@ -26992,14 +27266,15 @@ mod tests {
         let mut app = make_headless_viewer_app(&root, tmp_saves.clone(), cli, None, Some(rrig));
         app.menu.open = false;
 
-        // 1. Toggle DIRECTOR via `[G]` and verify camera pill `8` active.
+        // 1. Toggle DIRECTOR via `[G]` and verify trailing DIRECTOR camera pill is active.
+        let dir_idx = super::DriveCameraMode::ALL.len();
         assert!(!app.replay_rig.as_ref().unwrap().director_active);
         let _ = app.handle_key_input_headless(KeyCode::KeyG, ElementState::Pressed, false);
         assert!(app.replay_rig.as_ref().unwrap().director_active);
         let ov = super::build_replay_theater_overlay(app.replay_rig.as_ref().unwrap());
-        assert_eq!(ov.cameras.len(), 9);
-        assert_eq!(ov.cameras[8].label, "DIRECTOR");
-        assert_eq!(ov.active_camera, 8);
+        assert_eq!(ov.cameras.len(), dir_idx + 1);
+        assert_eq!(ov.cameras[dir_idx].label, "DIRECTOR");
+        assert_eq!(ov.active_camera, dir_idx);
 
         // 2. Frame KF0 @ t=0.0 with roll +20°, FOV -8° (50°), DOF 0.40, Free mode, verify roll
         //    survives mouse drag and WASD while paused!
@@ -29646,7 +29921,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         // G-4 / D3-3: Retail Mode-10 Start-Orbit begins directly in front (`PI`) at launch
         // (`rem_s = DEFAULT_COUNTDOWN_S = 7.0`), sweeps around the right/co-driver side (`-X`)
         // at `0.3 rad/s` during `7..5 s` and `1.2 rad/s` during `5..0 s`, finishes behind car by
-        // `rem_s = 2.0`, and uses NGP's `0.5 m` near plane (`NGP!0x00488850 -> DAT_10185000`).
+        // `rem_s = 2.0`, and uses NGP's `0.5 m` near plane (`RBR!0x00488850` / `NGP.dll!0x100f45a0`).
         assert!(
             (normal_cam.effective_near_plane() - 0.5).abs() < 1e-5,
             "G-4: chase camera near plane must be NGP 0.5 m, got {}",
@@ -30859,5 +31134,455 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         assert!((super::step_replay_speed(&unsorted, 1.0, false) - 0.5).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stage1b4_mm_h1_mode13_car_flip_camera_driveline_basis_occlusion_and_ground_clamp() {
+        use glam::Vec3;
+        let dl_pos = Vec3::new(10.0, 20.0, 5.0);
+        let dl_fwd = Vec3::new(0.0, -1.0, 0.0);
+        // Upside-down car (rolled 180 deg around forward axis) sitting at a displaced CoG.
+        let rolled_q = glam::Quat::from_rotation_y(std::f32::consts::PI);
+        let car_pos = Vec3::new(12.0, 19.0, 5.4);
+
+        // Ground plane at z = 5.0, no horizontal obstacles:
+        let _ = (rolled_q, car_pos);
+        let (eye, target) = super::compute_car_flip_camera_pose(
+            dl_pos,
+            dl_fwd,
+            1,
+            |from, to| {
+                // Vertical ground ray only (x,y unchanged, crosses z = 5.0).
+                if (from.x - to.x).abs() < 1e-4
+                    && (from.y - to.y).abs() < 1e-4
+                    && from.z >= 5.0
+                    && to.z <= 5.0
+                {
+                    let t = (from.z - 5.0) / (from.z - to.z);
+                    Some((Vec3::new(from.x, from.y, 5.0), t))
+                } else {
+                    None
+                }
+            },
+        );
+        // Retail `RBR!0x00487980`: target = driveline_pos + 1.5 * driveline_fwd.
+        let expected_target = dl_pos + dl_fwd * 1.5;
+        assert!(
+            target.distance(expected_target) < 1e-4,
+            "MM-H1: target must be driveline_pos + 1.5 * driveline_fwd ({expected_target:?}), got {target:?}"
+        );
+        // World-Z-up orthonormal basis: right = fwd x Z = (-1, 0, 0), fwd_flat = Z x right = (0, -1, 0).
+        // Mode 1 offset = (-6.63, 2.668, 0.967) -> eye_xy = target + (-6.63)*(-1,0,0) + 2.668*(0,-1,0)
+        // = (10 + 6.63, 18.5 - 2.668) = (16.63, 15.832), eye_z = max(5.967, 5.0) + 1.0 = 6.967!
+        assert!(
+            (eye.x - 16.63).abs() < 1e-3 && (eye.y - 15.832).abs() < 1e-3,
+            "MM-H1: eye XY must use retail driveline world-Z-up basis independent of car roll, got {eye:?}"
+        );
+        assert!(
+            (eye.z - 6.967).abs() < 1e-3,
+            "MM-H1: eye Z must be max(eye_z, ground_z) + 1.0 = 6.967, got {}",
+            eye.z
+        );
+
+        // Occlusion pass test: wall blocking target -> eye triggers occlusion adjustment.
+        let mut horiz_calls = 0usize;
+        let (eye_occ, _) = super::compute_car_flip_camera_pose(
+            dl_pos,
+            dl_fwd,
+            1,
+            |from, to| {
+                let is_vert = (from.x - to.x).abs() < 1e-4 && (from.y - to.y).abs() < 1e-4;
+                if is_vert {
+                    Some((Vec3::new(from.x, from.y, 5.0), 0.5))
+                } else {
+                    horiz_calls += 1;
+                    // First horizontal probe hits a thick obstacle; reverse & perp_up probes hit and bump eye upward.
+                    if horiz_calls <= 3 {
+                        Some((from.lerp(to, 0.4), 0.4))
+                    } else {
+                        None
+                    }
+                }
+            },
+        );
+        assert!(
+            horiz_calls >= 3,
+            "MM-H1: Mode-13 must execute retail occlusion raycast loop (calls={horiz_calls})"
+        );
+        assert!(
+            eye_occ.z > eye.z + 0.05,
+            "MM-H1: occlusion push + 0.1 m Z bump must lift camera clear of obstacle (base={}, occ={})",
+            eye.z,
+            eye_occ.z
+        );
+    }
+
+    #[test]
+    fn stage1b4_mm_h2_non_campaign_cfh_penalty_realistic_and_birdstrike_enabled() {
+        let root = std::path::Path::new("../../out/rbr_game");
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_1b4_h2_{}",
+            std::process::id()
+        ));
+        let mut menu = super::LauncherMenu::new(root, tmp_saves.clone(), None, None, "dry", true, false);
+        menu.active_run_mode = super::ActiveRunMode::SingleStage;
+        let rule = super::outside_assistance_rule_for_menu(&menu);
+        assert_eq!(
+            rule,
+            rbr_gameplay::OutsideAssistanceRule::DamageRealistic,
+            "MM-H2: non-campaign realistic damage must use DamageRealistic (+35 s)"
+        );
+        assert!((rule.penalty_s() - 35.0).abs() < 1e-4);
+        assert!(
+            super::birdstrike_damage_level(rule) >= 2,
+            "MM-H2: Single Stage birdstrike dmg_lvl must be >= 2 so birdhit.wav plays"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn stage1b4_mm_m1_spectator_siren_alternation_cooldown_and_70_kmh_inclusive() {
+        let mut siren = super::SpectatorSirenState::default();
+        // Initial camera observation (no prior camera): never fires.
+        assert!(!siren.evaluate_tv_cut(1, true, 70.0, true));
+        // Cut 1 -> 2 at exact 70.0 km/h (>= 70.0 inclusive): fires and latches cooldown!
+        assert!(
+            siren.evaluate_tv_cut(2, true, 70.0, true),
+            "MM-M1: siren must fire at speed_kmh == 70.0 (>= 70.0)"
+        );
+        // Cut 2 -> 3 immediately after firing: retail `[esi+0x54]` skips this cut and clears latch!
+        assert!(
+            !siren.evaluate_tv_cut(3, true, 120.0, true),
+            "MM-M1: immediately following camera cut must be skipped by retail 1-camera cooldown latch"
+        );
+        // Cut 3 -> 4: latch cleared, fires again!
+        assert!(
+            siren.evaluate_tv_cut(4, true, 120.0, true),
+            "MM-M1: next cut after cooldown skip must fire again"
+        );
+    }
+
+    #[test]
+    fn stage1b4_mm_m2_rbrhud_steering_polarity_dls_splits_and_campaign_metadata() {
+        use glam::Vec3;
+        let root = std::path::Path::new("../../out/rbr_game");
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_1b4_m2_{}",
+            std::process::id()
+        ));
+        let mut cli = test_cli_args(root.to_path_buf());
+        cli.stage = Some("Maps/track-88_M".to_string());
+        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        cli.drive = true;
+        cli.no_countdown = true;
+        cli.no_audio = true;
+        cli.no_hud = true;
+        let (_scene, rig_opt) = super::build_scene_and_rig(&cli, None).expect("build rig");
+        let mut rig = rig_opt.expect("driving rig");
+        // Set non-thirds `.dls` splits and left-turn steer (+1.0 in CarInputs, +270 deg in steer_wheel_angle_rad).
+        rig.session.markers.start_m = 100.0;
+        rig.session.markers.split1_m = Some(350.0);
+        rig.session.markers.split2_m = Some(900.0);
+        rig.session.markers.finish_m = 1500.0;
+        rig.last_inputs.steer = 1.0; // +1.0 = full left turn
+        rig.sim.state.steer_wheel_angle_rad = 270.0_f32.to_radians();
+
+        let mut menu = super::LauncherMenu::new(root, tmp_saves.clone(), None, None, "dry", true, false);
+        menu.active_run_mode = super::ActiveRunMode::RallyCampaign;
+        let season = rbr_formats::season::SeasonData::load_from_game_root(root)
+            .expect("load season.dat");
+        let par_times = rbr_formats::season::StageParTimes::default();
+        let mut camp = rbr_gameplay::RallyCampaign::from_season_index(
+            &season,
+            0,
+            2,
+            &menu.catalog,
+            &par_times,
+            rbr_formats::season::AiDriverRoster::default(),
+            menu.active_profile_name(),
+        )
+        .expect("build campaign");
+        camp.title = "Rally Great Britain".to_string();
+        camp.current_stage_idx = 2;
+        camp.itinerary = vec![
+            rbr_gameplay::RallyStageEntry {
+                stage_index: 0,
+                stage_id: 41,
+                stage_spec: "Maps/track-41_M".to_string(),
+                stage_name: "SS1".to_string(),
+                surface_hint: "Gravel".to_string(),
+                condition: "dry".to_string(),
+                hour: 9,
+                minute: 0,
+                par_time_s: 180.0,
+                sector_par_s: [60.0; 3],
+                par_synthesized: false,
+                service_after_minutes: None,
+            },
+            rbr_gameplay::RallyStageEntry {
+                stage_index: 1,
+                stage_id: 42,
+                stage_spec: "Maps/track-42_M".to_string(),
+                stage_name: "SS2".to_string(),
+                surface_hint: "Gravel".to_string(),
+                condition: "dry".to_string(),
+                hour: 10,
+                minute: 0,
+                par_time_s: 180.0,
+                sector_par_s: [60.0; 3],
+                par_synthesized: false,
+                service_after_minutes: Some(45),
+            },
+            rbr_gameplay::RallyStageEntry {
+                stage_index: 2,
+                stage_id: 43,
+                stage_spec: "Maps/track-43_M".to_string(),
+                stage_name: "SS3".to_string(),
+                surface_hint: "Gravel".to_string(),
+                condition: "dry".to_string(),
+                hour: 13,
+                minute: 0,
+                par_time_s: 180.0,
+                sector_par_s: [60.0; 3],
+                par_synthesized: false,
+                service_after_minutes: None,
+            },
+        ];
+        menu.active_campaign = Some(camp);
+
+        let (live, _) = super::build_rbrhud_telemetry_live(&rig, Some(&menu));
+        assert!(
+            live.steering < -0.9 && live.steering_deg < -200.0,
+            "MM-M2: left turn must produce negative steering & steering_deg in RBRHUD clockwise-positive convention (got steering={}, deg={})",
+            live.steering,
+            live.steering_deg
+        );
+        assert!(
+            (live.checkpoint_positions_m[0] - 250.0).abs() < 1e-2
+                && (live.checkpoint_positions_m[1] - 800.0).abs() < 1e-2,
+            "MM-M2: live RBRHUD checkpoints must use .dls split1/split2 minus start_m (250, 800), got {:?}",
+            live.checkpoint_positions_m
+        );
+        assert_eq!(live.rally_name, "Rally Great Britain");
+        assert_eq!(live.rally_stage_no, 3);
+        assert_eq!(live.rally_leg_no, 2);
+        assert_eq!(live.rally_num_legs, 2);
+        assert_eq!(live.rally_stage_no_in_leg, 1);
+        assert_eq!(live.rally_num_stages_in_leg, 1);
+
+        // Replay steering & steering_deg must match live clockwise-positive polarity.
+        let frame0 = rbr_formats::replay::ReplayFrame {
+            time_s: 0.0,
+            car_origin_phys: [0.0; 3],
+            orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            speed_kmh: 60.0,
+            engine_rpm: 5000.0,
+            gear_idx: 3,
+            surface_id: 1,
+            flags: 0,
+            throttle: 0.5,
+            brake: 0.0,
+            steer: 1.0, // full left
+            handbrake: 0.0,
+            wheel_steer: [0.0; 4],
+            wheel_spin: [0.0; 4],
+            wheel_jounce: [0.0; 4],
+        };
+        let rec = rbr_formats::replay::ReplayRecording {
+            header: rbr_formats::replay::ReplayHeader {
+                stage_spec: "Maps/track-88_M".to_string(),
+                car_path: "Cars/XSARA/XSARA.sgc".to_string(),
+                physics_pack: "XSARA".to_string(),
+                stage_time_s: 1.0,
+                penalties_s: 0.0,
+                sample_hz: 60.0,
+                stage_condition: None,
+                stage_wear: None,
+            },
+            frames: vec![frame0],
+        };
+        let rrig = super::ReplayRig {
+            stage_name: "Rally School".to_string(),
+            stage_condition: "dry".to_string(),
+            stage_wear: super::StageWear::New,
+            player: rbr_gameplay::ReplayPlayer::new(rec, true),
+            driveline: rig.session.driveline.clone(),
+            tv_driveline_proj: None,
+            tv_driveline_cursor: rbr_gameplay::ReplayDrivelineCursor::default(),
+            tv_cam: rbr_gameplay::TracksideTvCameraController::from_dls_or_driveline(
+                None,
+                &rig.session.driveline,
+            ),
+            dls_reflections: rbr_formats::dls::DlsAcousticReflections::default(),
+            dls_siren_spheres: Vec::new(),
+            dls_stage_markers: None,
+            siren_state: super::SpectatorSirenState::default(),
+            audio: None,
+            surface_db: rbr_physics::SurfaceDatabase::default(),
+            stage_collision: None,
+            prev_replay_time_s: 0.0,
+            prev_replay_pos_r: None,
+            prev_replay_wheel_spin: [0.0; 4],
+            prev_replay_gear: 3,
+            gear_shift_timer_s: 0.0,
+            prev_world_vel_render: None,
+            filtered_shake_g: [0.0; 3],
+            replay_just_seeked: false,
+            show_hud: true,
+            dash_mode: super::HudDashMode::Digidash,
+            clean_video: false,
+            show_restore_pill: false,
+            scrub_dragging: false,
+            scrub_was_paused: false,
+            theater_hovered: None,
+            timeline: super::ReplayTimelineSummary::default(),
+            last_tv_frame: None,
+            virtual_mirror_enabled: true,
+            digidash_layout: rig.digidash_layout.clone(),
+            minidash_layout: rig.minidash_layout.clone(),
+            audio_muted: true,
+            cam_mode: super::DriveCameraMode::Chase,
+            smooth_cam_eye: Vec3::NAN,
+            smooth_cam_target: Vec3::NAN,
+            weather_preset: rbr_formats::ini::TrackWeatherPreset::default_for(
+                rbr_formats::ini::WeatherPresetKind::Clear,
+                0.0,
+            ),
+            night_dusk: 0.0,
+            headlights_on: false,
+            redline_rpm: 7500.0,
+            upshift_rpm: [0.0; 8],
+            max_gear_idx: 7,
+            has_turbo: true,
+            wheel_radii_m: [0.32; 4],
+            director_active: false,
+            director_track: rbr_gameplay::ReplayDirectorTrack::new("Maps/track-88_M", "k"),
+            director_pose_edited: false,
+            director_target_mode: rbr_gameplay::DirectorTargetMode::TrackCar,
+            director_fov_deg: rbr_gameplay::DIRECTOR_FOV_DEFAULT_DEG,
+            director_roll_deg: 0.0,
+            director_focus_dist_m: 12.0,
+            director_dof_strength: 0.0,
+            director_status_flash: None,
+            replay_speeds: vec![1.0],
+            pacenotes: None,
+            mute_replay_pacenotes: true,
+            hgmd_panel_states: [0; 7],
+        };
+        let pose = rrig.player.sample_at(0.0).expect("sample replay pose");
+        let (rep, _) = super::build_rbrhud_telemetry_replay(&rrig, &pose);
+        assert!(
+            rep.steering < -0.9 && rep.steering_deg < -200.0,
+            "MM-M2: replay left turn must match live negative RBRHUD convention (got steering={}, deg={})",
+            rep.steering,
+            rep.steering_deg
+        );
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn stage1b4_mm_m3_chase_far_downhill_2p5m_lift_and_smooth_lookback_orbit() {
+        use glam::Vec3;
+        // 1. Mode-2 Far Chase must exist in `DriveCameraMode::ALL` with ~2.0x chase distance and 0.6x elevation.
+        assert!(
+            super::DriveCameraMode::ALL
+                .iter()
+                .any(|m| m.label() == "CHASE 2"),
+            "MM-M3: DriveCameraMode::ALL must include retail Mode-2 Far Chase ('CHASE 2')"
+        );
+
+        // 2. Retail downhill lift ceiling is 2.5 m (`target = (-fwd.y) * 5.0`, linear `cur += (target - cur) * dt`, clamped 0..=2.5).
+        let root = std::path::Path::new("../../out/rbr_game");
+        let mut cli = test_cli_args(root.to_path_buf());
+        cli.stage = Some("Maps/track-88_M".to_string());
+        cli.car = Some("Cars/XSARA/XSARA.sgc".to_string());
+        cli.drive = true;
+        cli.no_countdown = true;
+        cli.no_audio = true;
+        cli.no_hud = true;
+        let (_scene, rig_opt) = super::build_scene_and_rig(&cli, None).expect("build rig");
+        let mut rig = rig_opt.expect("driving rig");
+        // Verify Mode-2 Far Chase radius is exact 2.0x Mode-1 Near Chase (with no obstacle pull-in).
+        let mut pe_near = Vec3::NAN;
+        let mut pt_near = Vec3::NAN;
+        let cam_near = super::compute_chase_camera(
+            &rig.sim,
+            None,
+            0.0,
+            16.0 / 9.0,
+            super::DriveCameraMode::Chase,
+            &mut pe_near,
+            &mut pt_near,
+            0.0,
+        );
+        let mut pe_far = Vec3::NAN;
+        let mut pt_far = Vec3::NAN;
+        let cam_far = super::compute_chase_camera(
+            &rig.sim,
+            None,
+            0.0,
+            16.0 / 9.0,
+            super::DriveCameraMode::ChaseFar,
+            &mut pe_far,
+            &mut pt_far,
+            0.0,
+        );
+        let cog_r = rig.sim.state.render_cog_pos() + Vec3::Y * 0.85;
+        let d_near = (cam_near.eye - cog_r).length();
+        let d_far = (cam_far.eye - cog_r).length();
+        assert!(
+            ((d_far / d_near) - 2.0).abs() < 0.02,
+            "MM-M3: ChaseFar distance must be 2.0x Chase (near={d_near:.3}, far={d_far:.3}, ratio={:.3})",
+            d_far / d_near
+        );
+        // Steep downhill slope: -fwd.y = sin(PI/6) = 0.50 -> target_lift = 0.50 * 5.0 = 2.5 m.
+        rig.sim.state.orientation_phys = glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_6);
+        let mut chase = super::ChaseCameraState::default();
+        let mut pe = Vec3::NAN;
+        let mut pt = Vec3::NAN;
+        for _ in 0..400 {
+            let _ = super::compute_chase_camera_with_stage(
+                &rig.sim,
+                &rig.stage_collision,
+                &mut chase,
+                None,
+                None,
+                0.0,
+                16.0 / 9.0,
+                super::DriveCameraMode::Chase,
+                &mut pe,
+                &mut pt,
+                0.05,
+            );
+        }
+        assert!(
+            (chase.downhill_lift_m - 2.5).abs() < 0.02,
+            "MM-M3: downhill lift at -fwd.y=0.50 must converge to 2.5 m (got {})",
+            chase.downhill_lift_m
+        );
+
+        // 3. Retail look-back orbits smoothly toward PI at `2.0 * dt` (not instantaneous PI snap).
+        let mut cs_lb = super::ChaseCameraState::default();
+        let y1 = cs_lb.step_look_back_yaw(true, 0.1);
+        assert!(
+            (y1 - std::f32::consts::PI * 0.2).abs() < 1e-4,
+            "MM-M3: look-back must orbit smoothly via (PI - yaw) * dt * 2.0 (expected {:.4}, got {:.4})",
+            std::f32::consts::PI * 0.2,
+            y1
+        );
+        // Release: orbits forward toward TAU (2*PI) and snaps to 0 within 0.020943951 rad (~1.2 deg).
+        let y2 = cs_lb.step_look_back_yaw(false, 0.1);
+        assert!(
+            y2 > y1 && y2 < std::f32::consts::TAU,
+            "MM-M3: releasing look-back must orbit toward TAU before snapping to 0 (got {y2})"
+        );
+        for _ in 0..80 {
+            cs_lb.step_look_back_yaw(false, 0.05);
+        }
+        assert_eq!(
+            cs_lb.step_look_back_yaw(false, 0.05),
+            0.0,
+            "MM-M3: look-back yaw must snap cleanly to 0.0 within 0.020944 rad of TAU"
+        );
     }
 }

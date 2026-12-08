@@ -1,5 +1,19 @@
 //! Multi-tab native GPU Launcher, Championship Rally & Service Park, Rally School,
 //! Car Setup Garage (`.lsp` + `r_*.lsp`), Controls/FFB Calibration, and Replay/Ghost Browser.
+//!
+//! Provenance:
+//! - Garage setup UI, symmetry & NGP extensions: `rbr_sse_non4gb:0x00547b00` (`CS_SYMMETRY`),
+//!   `0x005488e0` (`CGeometryPageFront` sync), `0x0054e650` / `0x0054e830` (geometry readouts),
+//!   `0x00550750` (`CDifferentialTorquePage`), `0x00550990` (`CSpringsPage`),
+//!   `0x00550fd0` (`CDampersPage`), `0x00551610` (`CDifferentialMapPage`),
+//!   `0x00554b30` (`CTyresPage`), `0x00554de0` (`CBrakesPage`), `0x00554f80` / `0x00555750`
+//!   (`CGeometryPageFront`/`Rear`), `0x00555b60` (`CRollbarPage`), `0x00556120` (`CGearsPage`),
+//!   `0x00556df0` / `0x00556f70` / `0x00558c60` (`CAR_TUNE` submenus), `0x00559190` / `0x0057df40`
+//!   (setup slots & delete); `ngp_dll:0x100174f0`, `0x10017740`, `0x100177b0`, `0x100178e0`,
+//!   `0x10022eb0`, `0x100d70b0`, `0x100d7e70`, `0x100d96f0`, `0x100daed0`, `0x100daf30`,
+//!   `0x100dc120`, `0x100de110`, `0x100de400`.
+//! - Controls, input remapping, telemetry & end-race transitions: `rbr_sse_non4gb:0x0057b420`
+//!   (`CInputRemapperUI`), `0x00480810` (`EndRace` dispatch), `ngp_dll:0x100e1250` (telemetry UI).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -637,7 +651,7 @@ pub struct LauncherMenu {
     /// Active `CDifferentialMapPage` column (`0`=Throttle, `1`=Brake, `2`=Speed, `3`=Speed Lock).
     pub setup_diff_map_col: usize,
     /// Active Garage setup save slot (`0` = `CURRENT` legacy file, `1..=127` = `SLOT 001..127`,
-    /// `NGP.dll!0x100f2790` / `0x100d96f0`).
+    /// `NGP.dll!0x100d96f0`, `RBR!0x0057df40`, `RBR!0x00559190`).
     pub setup_slot: usize,
 
     // [5] Controls, Key Rebinding, FFB Calibration, Co-Driver Voice Packs, Sim-Rig & Telemetry
@@ -2372,7 +2386,7 @@ impl LauncherMenu {
     }
 
     /// Human-readable label for the active Garage setup save slot (`0` = `"CURRENT"`, `1..=127` =
-    /// `"SLOT 001"`..`"SLOT 127"`, `NGP.dll!0x100f2790` / `0x100d96f0`).
+    /// `"SLOT 001"`..`"SLOT 127"`, `NGP.dll!0x100d96f0`, `RBR!0x0057df40`, `RBR!0x00559190`).
     #[must_use]
     pub fn setup_slot_label(&self) -> String {
         if self.setup_slot == 0 {
@@ -3230,7 +3244,7 @@ impl LauncherMenu {
 
     /// Processes a discrete keypress while the multi-tab overlay is open.
     pub fn handle_key(&mut self, code: KeyCode, can_resume: bool) -> MenuCommand {
-        // Live interactive keybinding capture (`RBR!0x0055d220`: `CControlConfigUI`)!
+        // Live interactive keybinding capture (`RBR!0x0057b420`: `CInputRemapperUI`)!
         if let Some(action) = self.awaiting_rebind {
             if code == KeyCode::Escape {
                 self.awaiting_rebind = None;
@@ -4113,6 +4127,57 @@ impl LauncherMenu {
                 }
                 self.status_message =
                     Some("RESET FAILED: COULD NOT LOAD CAR DEFAULT SETUP".to_string());
+            }
+            KeyCode::Delete | KeyCode::Backspace => {
+                if rally_school_locked {
+                    self.status_message =
+                        Some("RALLY SCHOOL SETUP IS LOCKED FOR THIS EXERCISE".to_string());
+                    return MenuCommand::None;
+                }
+                let vfs_opt = RbrVfs::open_game_root(&self.game_root).ok();
+                let stage_spec = self.current_stage().map(|s| s.spec.clone());
+                match self.current_selection_setup_key_strict(vfs_opt.as_ref()) {
+                    SelectionSurfaceKey::Resolved(_key, surf) => {
+                        self.selected_stage_surface_cache = Some((
+                            stage_spec,
+                            self.condition_idx,
+                            CachedStageSurface::Resolved(surf),
+                        ));
+                        let path = self.saved_setup_path_for_surface(surf);
+                        if path.is_file() {
+                            match fs::remove_file(&path) {
+                                Ok(()) => {
+                                    self.status_message = Some(format!(
+                                        "DELETED SETUP {}: {}",
+                                        self.setup_slot_label(),
+                                        path.display()
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.status_message = Some(format!("DELETE FAILED: {e}"));
+                                }
+                            }
+                        } else {
+                            self.status_message = Some(format!(
+                                "NO SAVED SETUP AT {} TO DELETE",
+                                self.setup_slot_label()
+                            ));
+                        }
+                    }
+                    SelectionSurfaceKey::SurfaceUnavailable => {
+                        self.selected_stage_surface_cache = Some((
+                            stage_spec,
+                            self.condition_idx,
+                            CachedStageSurface::Unavailable,
+                        ));
+                        self.status_message =
+                            Some("DELETE REFUSED: STAGE SURFACE UNAVAILABLE".to_string());
+                    }
+                    SelectionSurfaceKey::NoCar => {
+                        self.status_message =
+                            Some("DELETE REFUSED: NO CAR SELECTED".to_string());
+                    }
+                }
             }
             KeyCode::Minus | KeyCode::Comma => {
                 self.setup_slot = if self.setup_slot == 0 {
@@ -12402,7 +12467,7 @@ mod stage_minimap_tests {
             );
         }
 
-        // 127-slot wrap (`NGP!0x100f2790` / `0x100d96f0`): `0 -> Minus -> 127 -> Save -> Equal -> 0`.
+        // 127-slot wrap (`NGP.dll!0x100d96f0`, `RBR!0x0057df40`): `0 -> Minus -> 127 -> Save -> Equal -> 0`.
         menu.setup_slot = 0;
         menu.handle_key(KeyCode::Minus, false);
         assert_eq!(menu.setup_slot, 127);
@@ -12512,5 +12577,53 @@ mod stage_minimap_tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stage1b4_mm_l1_garage_delete_removes_saved_setup_slot() {
+        let root = std::path::Path::new("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_1b4_mml1_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+
+        let mut menu = super::LauncherMenu::new(
+            root,
+            tmp_saves.clone(),
+            Some("Maps/track-41_M"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            true,
+            true,
+        );
+        menu.active_tab = super::MenuTab::Garage;
+        assert!(menu.reload_setup_for_selected_car());
+        // Select slot 1 (`SLOT 001`), save setup via `KeyF`, verify file exists.
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Equal, false);
+        assert_eq!(menu.setup_slot_label(), "SLOT 001");
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyF, false);
+        let slot1_path = menu.saved_setup_path_for_slot(&menu.setup_surface, 1);
+        assert!(slot1_path.is_file(), "setup slot 1 file must exist after KeyF save");
+
+        // Retail `RBR!0x0057df40` (`CCarSettingsLoadBoxUI` `'DELETE'`): Delete removes saved slot file.
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Delete, false);
+        assert!(
+            !slot1_path.exists(),
+            "MM-L1: pressing Delete on Garage tab must remove saved setup file {}",
+            slot1_path.display()
+        );
+        assert!(
+            menu.status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("DELETED")),
+            "MM-L1: status_message must confirm deletion (got {:?})",
+            menu.status_message
+        );
+        let _ = std::fs::remove_dir_all(&tmp_saves);
     }
 }
