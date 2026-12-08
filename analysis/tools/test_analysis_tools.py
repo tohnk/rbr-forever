@@ -2921,6 +2921,92 @@ mod tests {
             unpack_rsf.extract_archive(zpath, dest)
             self.assertEqual(ro_file.read_text(encoding="utf-8"), "new")
 
+    def test_convergence_r3_codeql_doc_comments_and_cfg_test(self) -> None:
+        """Discriminating regression test for CQS-R3-1 (/// //! /** /*! doc comments) and CQS-R3-2 (doc-commented #[cfg(test)] fn)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            src = t / "src"
+            rs_path = src / "crates" / "rbr-physics" / "src" / "doc_demo.rs"
+            rs_path.parent.mkdir(parents=True)
+            rs_path.write_text(
+                "\n".join([
+                    "//! Module-level provenance: RBR!0x00401000",
+                    "",
+                    "pub struct Demo;",
+                    "",
+                    "/// Provenance: NGP!0x10023450",
+                    "pub fn prod_doc_fn() {",
+                    '    let _s = "/// RBR!0x00409999 not a comment";',
+                    "    /** Block doc: RBR!0x00401080 */",
+                    "}",
+                    "",
+                    "/// Test-only helper citing RBR!0x004f22b0",
+                    "#[cfg(test)]",
+                    "fn doc_before_cfg_test() {",
+                    "    let _ = \"TestOnlyKey_NGP\";",
+                    "}",
+                    "",
+                    "/// Plain comment inside cfg(test) module",
+                    "#[cfg(test)]",
+                    "mod inner_tests {",
+                    "    //! Inner doc inside test mod: RBR!0x0040cafe",
+                    "    /// Outer doc inside test mod: RBR!0x0040babe",
+                    "    fn helper() {}",
+                    "}",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            csv_dir = t / "csv"
+            csv_dir.mkdir()
+            # Simulate CodeQL Rust export: Function start_line includes leading `///` (line 5 for prod_doc_fn, line 11 for doc_before_cfg_test),
+            # while CodeQL `from Comment c` emits ZERO `///`/`//!`/`/**` doc comments into comments.csv.
+            (csv_dir / "functions.csv").write_text(
+                "file,start_line,end_line,name,impl_target,visibility,is_test\n"
+                "crates/rbr-physics/src/doc_demo.rs,5,9,prod_doc_fn,,pub,0\n"
+                "crates/rbr-physics/src/doc_demo.rs,11,15,doc_before_cfg_test,,private,0\n"
+                "crates/rbr-physics/src/doc_demo.rs,21,22,helper,,private,0\n",
+                encoding="utf-8",
+            )
+            (csv_dir / "types.csv").write_text("file,start_line,end_line,kind,name,member_count\n", encoding="utf-8")
+            (csv_dir / "calls.csv").write_text("caller_file,caller_line,caller_name,callee_file,callee_line,callee_name,call_line\n", encoding="utf-8")
+            (csv_dir / "string_keys.csv").write_text(
+                "file,line,fn_name,fn_line,literal\n"
+                'crates/rbr-physics/src/doc_demo.rs,14,doc_before_cfg_test,11,"""TestOnlyKey_NGP"""\n',
+                encoding="utf-8",
+            )
+            (csv_dir / "numeric_constants.csv").write_text("file,line,fn_name,fn_line,kind,literal\n", encoding="utf-8")
+            (csv_dir / "comments.csv").write_text("file,line,text\n", encoding="utf-8")
+
+            out_db = t / "ours.sqlite"
+            build_codeql_map.build_sqlite(
+                {k: csv_dir / f"{k}.csv" for k in ("functions", "types", "calls", "string_keys", "numeric_constants", "comments")},
+                out_db,
+                src_root=src,
+            )
+            oc = sqlite3.connect(out_db)
+            fn_flags = dict(oc.execute("SELECT name, is_test FROM functions").fetchall())
+            va_rows = {
+                (art, va_hex): (fn_name, is_test)
+                for art, va_hex, fn_name, is_test in oc.execute(
+                    "SELECT artifact_id, va_hex, fn_name, is_test FROM va_anchors"
+                ).fetchall()
+            }
+            sk_flags = dict(oc.execute("SELECT value, is_test FROM string_keys").fetchall())
+            oc.close()
+
+            # CQS-R3-2: doc-commented #[cfg(test)] function must be is_test=1
+            self.assertEqual(fn_flags, {"prod_doc_fn": 0, "doc_before_cfg_test": 1, "helper": 1})
+            self.assertEqual(sk_flags, {"TestOnlyKey_NGP": 1})
+
+            # CQS-R3-1: ///, //!, /** doc comments extracted; string literal ignored; test-only doc comments marked is_test=1
+            self.assertEqual(va_rows.get(("rbr_sse_non4gb", "0x00401000")), ("", 0))
+            self.assertEqual(va_rows.get(("ngp_dll", "0x10023450")), ("prod_doc_fn", 0))
+            self.assertEqual(va_rows.get(("rbr_sse_non4gb", "0x00401080")), ("prod_doc_fn", 0))
+            self.assertNotIn(("rbr_sse_non4gb", "0x00409999"), va_rows)
+            self.assertEqual(va_rows.get(("rbr_sse_non4gb", "0x004f22b0")), ("doc_before_cfg_test", 1))
+            self.assertEqual(va_rows.get(("rbr_sse_non4gb", "0x0040cafe")), ("", 1))
+            self.assertEqual(va_rows.get(("rbr_sse_non4gb", "0x0040babe")), ("helper", 1))
+
 
 if __name__ == "__main__":
     unittest.main()

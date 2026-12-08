@@ -310,12 +310,132 @@ def run_queries(db_dir: Path, csv_dir: Path) -> dict[str, Path]:
     return out_csvs
 
 
-def _resolve_prod_lines_for_file(
+def extract_rust_doc_comments(text: str) -> list[tuple[int, str, bool]]:
+    """Lex Rust source and extract `(1-based lineno, text, is_inner_doc)` for `///`, `//!`, `/**`, `/*!` doc comments.
+
+    Respects normal/byte/C strings, raw strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`), char literals,
+    and nested `/* ... */` block comments so string literals and non-doc `////` / `/**/` / `/***` comments are ignored.
+    """
+    out: list[tuple[int, str, bool]] = []
+    n = len(text)
+    i = 0
+    lineno = 1
+
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            lineno += 1
+            i += 1
+            continue
+
+        # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        nxt2 = text[i : i + 2]
+        if (ch == "r" or nxt2 in ("br", "cr")) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            start = i + (2 if nxt2 in ("br", "cr") else 1)
+            j = start
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - start
+                closing = '"' + "#" * hashes
+                i = j + 1
+                while i < n:
+                    if text.startswith(closing, i):
+                        i += len(closing)
+                        break
+                    if text[i] == "\n":
+                        lineno += 1
+                    i += 1
+                continue
+
+        # Normal / byte / C string literal
+        if ch == '"':
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\":
+                    if i + 1 < n and text[i + 1] == "\n":
+                        lineno += 1
+                    i += 2
+                    continue
+                if c == "\n":
+                    lineno += 1
+                elif c == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+
+        # Char literal (avoid confusing Rust lifetimes `'a` / `'static`)
+        if ch == "'":
+            if i + 1 < n and text[i + 1] == "\\":
+                k = i + 2
+                while k < n and k < i + 14 and text[k] not in ("'", "\n"):
+                    k += 1
+                if k < n and text[k] == "'":
+                    i = k + 1
+                    continue
+            elif i + 2 < n and text[i + 1] != "\n" and text[i + 2] == "'":
+                i += 3
+                continue
+            i += 1
+            continue
+
+        # Line comment (`//`, `///`, `//!`, `////`)
+        if nxt2 == "//":
+            eol = text.find("\n", i)
+            end = n if eol == -1 else eol
+            if text[i : i + 3] == "//!":
+                out.append((lineno, text[i:end], True))
+            elif text[i : i + 3] == "///" and (i + 3 >= end or text[i + 3] != "/"):
+                out.append((lineno, text[i:end], False))
+            i = end
+            continue
+
+        # Block comment (`/*`, `/**`, `/*!`, nested)
+        if nxt2 == "/*":
+            is_inner = text[i : i + 3] == "/*!"
+            is_outer = text[i : i + 3] == "/**" and i + 3 < n and text[i + 3] not in ("*", "/")
+            is_doc = is_inner or is_outer
+            buf: list[str] = ["/*"] if is_doc else []
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                c2 = text[i : i + 2]
+                if c2 == "/*":
+                    depth += 1
+                    if is_doc:
+                        buf.append("/*")
+                    i += 2
+                elif c2 == "*/":
+                    depth -= 1
+                    if is_doc:
+                        buf.append("*/")
+                    i += 2
+                elif text[i] == "\n":
+                    if is_doc and buf:
+                        out.append((lineno, "".join(buf), is_inner))
+                        buf = []
+                    lineno += 1
+                    i += 1
+                else:
+                    if is_doc:
+                        buf.append(text[i])
+                    i += 1
+            if is_doc and buf:
+                out.append((lineno, "".join(buf), is_inner))
+            continue
+
+        i += 1
+    return out
+
+
+def _resolve_source_info(
     rel: str,
     src_root: Path | None,
-    cache: dict[str, set[int] | None],
-) -> set[int] | None:
-    """Return the set of 1-based production line numbers for `rel` (excluding `#[cfg(test)]` blocks/items)."""
+    cache: dict[str, tuple[set[int], list[str], str] | None],
+) -> tuple[set[int], list[str], str] | None:
+    """Return `(prod_lines_set, raw_lines, full_text)` for a `.rs` file if readable from the indexed snapshot."""
     if rel in cache:
         return cache[rel]
     if not rel.endswith(".rs"):
@@ -326,11 +446,20 @@ def _resolve_prod_lines_for_file(
         if p.is_file():
             text = p.read_text(encoding="utf-8", errors="replace")
             prod = rust_inventory.split_prod_lines(text, is_rust=True)
-            lines_set = {ln for ln, _ in prod}
-            cache[rel] = lines_set
-            return lines_set
+            info = ({ln for ln, _ in prod}, text.splitlines(), text)
+            cache[rel] = info
+            return info
     cache[rel] = None
     return None
+
+
+def _resolve_prod_lines_for_file(
+    rel: str,
+    src_root: Path | None,
+    cache: dict[str, tuple[set[int], list[str], str] | None],
+) -> set[int] | None:
+    info = _resolve_source_info(rel, src_root, cache)
+    return info[0] if info is not None else None
 
 
 def build_sqlite(csvs: dict[str, Path], out_db: Path, *, src_root: Path | None = None) -> None:
@@ -439,7 +568,8 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path, *, src_root: Path | None =
     crate_fns: Counter[str] = Counter()
     crate_types: Counter[str] = Counter()
     fns_by_file: dict[str, list[tuple[int, int, str, int]]] = defaultdict(list)
-    prod_lines_cache: dict[str, set[int] | None] = {}
+    src_info_cache: dict[str, tuple[set[int], list[str], str] | None] = {}
+    indexed_rs_files: set[str] = set()
 
     def _is_test_path(rel: str) -> bool:
         return "/tests/" in rel or rel.endswith("_test.rs")
@@ -464,11 +594,13 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path, *, src_root: Path | None =
             vis = r["visibility"]
             raw_is_test = r.get("is_test")
             ql_is_test = bool(raw_is_test is not None and str(raw_is_test).strip() != "" and int(raw_is_test) != 0)
-            prod_lines = _resolve_prod_lines_for_file(rel, src_root, prod_lines_cache)
-            src_is_test = prod_lines is not None and sline not in prod_lines
+            prod_lines = _resolve_prod_lines_for_file(rel, src_root, src_info_cache)
+            src_is_test = prod_lines is not None and (sline not in prod_lines or eline not in prod_lines)
             is_test = 1 if (ql_is_test or _is_test_path(rel) or src_is_test) else 0
             rows.append((crate, rel, sline, eline, name, impl_t, qual, vis, is_test))
             crate_files[crate].add(rel)
+            if rel.endswith(".rs"):
+                indexed_rs_files.add(rel)
             crate_fns[crate] += 1
             fns_by_file[rel].append((sline, eline, qual, is_test))
         cur.executemany(
@@ -498,6 +630,8 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path, *, src_root: Path | None =
                 )
             )
             crate_files[crate].add(rel)
+            if rel.endswith(".rs"):
+                indexed_rs_files.add(rel)
             crate_types[crate] += 1
         cur.executemany(
             "INSERT INTO types (crate,file,start_line,end_line,kind,name,member_count) "
@@ -537,7 +671,9 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path, *, src_root: Path | None =
             line = int(r["line"])
             raw = r["literal"]
             val = unquote_rust_string(raw)
-            prod_lines = _resolve_prod_lines_for_file(rel, src_root, prod_lines_cache)
+            prod_lines = _resolve_prod_lines_for_file(rel, src_root, src_info_cache)
+            if rel.endswith(".rs"):
+                indexed_rs_files.add(rel)
             sk_is_test = (
                 1
                 if (
@@ -588,51 +724,90 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path, *, src_root: Path | None =
             rows,
         )
 
-    def resolve_fn_for_comment(rel: str, line: int) -> tuple[str, int]:
-        # Either enclosed within a function body, or immediately preceding a function (within 20 lines).
+    _RE_INTERVENING_ITEM = re.compile(
+        r"^(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|const|static|type|trait|impl|mod|use|fn|macro_rules!)\b"
+    )
+
+    def resolve_fn_for_comment(rel: str, line: int, *, allow_lookahead: bool = True) -> tuple[str, int]:
+        # Either enclosed within a function body/doc-span, or directly preceding a function (within 20 lines
+        # with no intervening declaration/statement/block terminator when source lines are available).
         best = ""
         best_is_test = 0
         for sline, eline, qual, it in fns_by_file.get(rel, []):
             if sline <= line <= eline:
                 best = qual
                 best_is_test = it
-            elif line < sline <= line + 20 and not best:
+            elif allow_lookahead and line < sline <= line + 20 and not best:
+                sinfo = _resolve_source_info(rel, src_root, src_info_cache)
+                if sinfo is not None:
+                    raw_lines = sinfo[1]
+                    blocked = False
+                    for k in range(line + 1, sline):
+                        if 1 <= k <= len(raw_lines):
+                            ls = raw_lines[k - 1].strip()
+                            if not ls or ls.startswith(("//", "/*", "*", "*/", "#[")):
+                                continue
+                            if _RE_INTERVENING_ITEM.match(ls) or ls.endswith((";", "{", "}")):
+                                blocked = True
+                                break
+                    if blocked:
+                        return "", 0
                 return qual, it
         return best, best_is_test
 
+    seen_anchors: set[tuple[str, int, str, int]] = set()
+    va_rows: list[tuple[str, str, int, str, str, int, str, str, str, int]] = []
+
+    def _record_comment_anchors(rel: str, line: int, text: str, *, is_inner_doc: bool = False) -> None:
+        matched_vas = extract_comment_va_anchors(text)
+        if not matched_vas:
+            return
+        crate = infer_crate(rel)
+        fn_name, fn_is_test = resolve_fn_for_comment(rel, line, allow_lookahead=not is_inner_doc)
+        prod_lines = _resolve_prod_lines_for_file(rel, src_root, src_info_cache)
+        va_is_test = (
+            1
+            if (
+                _is_test_path(rel)
+                or (prod_lines is not None and line not in prod_lines)
+                or fn_is_test == 1
+            )
+            else 0
+        )
+        for art, va, kind in matched_vas:
+            key = (rel, line, art, va)
+            if key in seen_anchors:
+                continue
+            seen_anchors.add(key)
+            va_hex = f"0x{va:08x}" if va <= 0xFFFFFFFF else f"0x{va:09x}"
+            va_rows.append((crate, rel, line, fn_name, art, va, va_hex, kind, text.strip(), va_is_test))
+
     with csvs["comments"].open(newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
-        seen_anchors: set[tuple[str, int, str, int]] = set()
-        rows = []
         for r in reader:
             rel = r["file"]
-            crate = infer_crate(rel)
-            line = int(r["line"])
-            text = r["text"]
-            fn_name, fn_is_test = resolve_fn_for_comment(rel, line)
-            prod_lines = _resolve_prod_lines_for_file(rel, src_root, prod_lines_cache)
-            va_is_test = (
-                1
-                if (
-                    _is_test_path(rel)
-                    or (prod_lines is not None and line not in prod_lines)
-                    or fn_is_test == 1
-                )
-                else 0
-            )
-            matched_vas = extract_comment_va_anchors(text)
+            if rel.endswith(".rs"):
+                indexed_rs_files.add(rel)
+            _record_comment_anchors(rel, int(r["line"]), r["text"], is_inner_doc=False)
 
-            for art, va, kind in matched_vas:
-                key = (rel, line, art, va)
-                if key in seen_anchors:
-                    continue
-                seen_anchors.add(key)
-                va_hex = f"0x{va:08x}" if va <= 0xFFFFFFFF else f"0x{va:09x}"
-                rows.append((crate, rel, line, fn_name, art, va, va_hex, kind, text.strip(), va_is_test))
-        cur.executemany(
-            "INSERT INTO va_anchors VALUES (?,?,?,?,?,?,?,?,?,?)",
-            rows,
-        )
+    # Supplement `comments.csv` with Rust doc comments (`///`, `//!`, `/**`, `/*!`) because
+    # `codeql/rust-all 0.2.26` stores them in `DocComment` (no `text` column) rather than `Comment`.
+    if src_root is not None and (src_root / "crates").is_dir():
+        for p in sorted((src_root / "crates").rglob("*.rs")):
+            if p.is_file():
+                indexed_rs_files.add(p.relative_to(src_root).as_posix())
+
+    for rel in sorted(indexed_rs_files):
+        sinfo = _resolve_source_info(rel, src_root, src_info_cache)
+        if sinfo is None:
+            continue
+        for doc_line, doc_text, is_inner in extract_rust_doc_comments(sinfo[2]):
+            _record_comment_anchors(rel, doc_line, doc_text, is_inner_doc=is_inner)
+
+    cur.executemany(
+        "INSERT INTO va_anchors VALUES (?,?,?,?,?,?,?,?,?,?)",
+        va_rows,
+    )
 
     all_crates = sorted(set(crate_files.keys()) | set(crate_fns.keys()) | set(crate_types.keys()))
     cur.executemany(
@@ -1177,7 +1352,8 @@ def main() -> int:
 
     ensure_db(db_dir, rebuild=args.rebuild_db)
     csvs = run_queries(db_dir, csv_dir)
-    build_sqlite(csvs, out_db)
+    ours_src = OUT_CODEQL / "ours-src"
+    build_sqlite(csvs, out_db, src_root=ours_src if ours_src.is_dir() else ROOT)
     run_two_way_audit(out_db, args.report_json)
     return 0
 
