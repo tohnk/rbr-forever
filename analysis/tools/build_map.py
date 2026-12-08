@@ -1858,9 +1858,20 @@ def main(argv: list[str] | None = None) -> int:
             ),
         )
         for subj in c.get("subjects") or []:
+            raw_sva = subj.get("va")
+            if raw_sva is None:
+                sva_int = 0
+            elif isinstance(raw_sva, bool):
+                raise RuntimeError(f"claims.jsonl {c['id']}: invalid boolean subject VA {raw_sva!r}")
+            elif isinstance(raw_sva, str) and raw_sva.strip().lower().startswith("0x"):
+                sva_int = int(raw_sva.strip(), 16)
+            elif isinstance(raw_sva, int):
+                sva_int = raw_sva
+            else:
+                raise RuntimeError(f"claims.jsonl {c['id']}: invalid subject VA {raw_sva!r}")
             cur.execute(
                 "INSERT INTO claim_subjects(claim_id, artifact_id, va, role) VALUES (?, ?, ?, ?)",
-                (c["id"], subj["artifact_id"], subj.get("va"), subj.get("role", "subject")),
+                (c["id"], subj["artifact_id"], sva_int, subj.get("role", "subject")),
             )
             apply_claim_subject_coverage(cur, c, subj, seen_sym_keys)
         for sup in c.get("rests_on") or []:
@@ -1995,14 +2006,15 @@ def main(argv: list[str] | None = None) -> int:
             decided_pct = 100.0 * (tot_b - undec_b) / tot_b
             conseq_den = ver_b + unlog_b + miss_b
             min_den = conseq_den + undec_b
-            conseq_max = f"{100.0 * (ver_b + unlog_b) / conseq_den:.1f}%" if conseq_den > 0 else "n/a"
+            conseq_dec = f"{100.0 * (ver_b + unlog_b) / conseq_den:.1f}%" if conseq_den > 0 else "n/a"
             conseq_min = f"{100.0 * (ver_b + unlog_b) / min_den:.1f}%" if min_den > 0 else "n/a"
+            conseq_max = f"{100.0 * (ver_b + unlog_b + undec_b) / min_den:.1f}%" if min_den > 0 else "n/a"
             print(
                 f"  Consequential triage (in_scope_game + unclassified_app = {tot_b / 1024.0:.1f} KB): "
                 f"verified={ver_b / 1024.0:.1f}KB unlogged={unlog_b / 1024.0:.1f}KB missing={miss_b / 1024.0:.1f}KB "
                 f"plumbing={plumb_b / 1024.0:.1f}KB oos={oos_b / 1024.0:.1f}KB undecided={undec_b / 1024.0:.1f}KB "
                 f"(>128B: {undec_gt128_fns} fns / {undec_gt128_b / 1024.0:.1f}KB) "
-                f"| decided={decided_pct:.1f}% conseq_bounds=[{conseq_min}..{conseq_max}]"
+                f"| decided={decided_pct:.1f}% decided_rate={conseq_dec} conseq_bounds=[{conseq_min}..{conseq_max}]"
             )
         frontier_cnt = vconn.execute("SELECT COUNT(*) FROM v_l34_frontier").fetchone()[0]
         ngp_unmapped_cnt = vconn.execute("SELECT COUNT(*) FROM v_unmapped_ngp_targets WHERE triage_bucket = 'in_scope_game'").fetchone()[0]

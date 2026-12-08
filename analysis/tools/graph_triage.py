@@ -1123,10 +1123,11 @@ def ingest_ghidra_and_triage(
         ram_fn_set = {f["va"] for f in ram_funcs}
         ram_fn_by_va = {f["va"]: f for f in ram_funcs}
 
-        # Populate exact non-overlapping functions.size_bytes / end_va
+        # Populate exact non-overlapping functions.size_bytes / end_va and function_ranges (SQI-4)
         ram_fn_ranges = build_ram_fn_ranges(ram_funcs, t_end, pe_bytes, pe_secs, allow_split_slack=False)
+        ram_fn_ranges_db = build_ram_fn_ranges(ram_funcs, t_end, pe_bytes, pe_secs, allow_split_slack=True)
         fn_end_by_va: dict[int, int] = {}
-        for rs, re_, entry in ram_fn_ranges:
+        for rs, re_, entry in ram_fn_ranges_db:
             prev_e = fn_end_by_va.get(entry)
             if prev_e is None or re_ > prev_e:
                 fn_end_by_va[entry] = re_
@@ -1135,6 +1136,11 @@ def ingest_ghidra_and_triage(
                SET size_bytes = ?, end_va = COALESCE(end_va, ?)
                WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?""",
             [(f["body_bytes"], fn_end_by_va.get(f["va"], f["va"] + max(f["body_bytes"], 1)), art_id, f["va"]) for f in ram_funcs],
+        )
+        cur.executemany(
+            """INSERT OR IGNORE INTO function_ranges(artifact_id, start_va, end_va, entry_va)
+               VALUES (?, ?, ?, ?)""",
+            [(art_id, rs, re_, entry) for rs, re_, entry in ram_fn_ranges_db],
         )
 
         str_by_va = {s["va"]: s["value"] for s in d["strings"]}

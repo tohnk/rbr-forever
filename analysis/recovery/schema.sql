@@ -120,6 +120,17 @@ CREATE INDEX functions_art_va ON functions(artifact_id, entry_va) WHERE address_
 CREATE INDEX functions_name ON functions(artifact_id, name);
 CREATE INDEX functions_subsystem ON functions(subsystem_id);
 
+-- Exact non-overlapping function body intervals [start_va, end_va) -> entry_va.
+-- Uses exact Ghidra AddressRange lists when exported, otherwise clamped pre-int3 ranges.
+CREATE TABLE function_ranges (
+    artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+    start_va INTEGER NOT NULL CHECK (start_va >= 0),
+    end_va INTEGER NOT NULL CHECK (end_va > start_va),
+    entry_va INTEGER NOT NULL CHECK (entry_va >= 0),
+    PRIMARY KEY (artifact_id, start_va)
+) STRICT;
+CREATE INDEX function_ranges_entry ON function_ranges(artifact_id, entry_va);
+
 CREATE TABLE pe_imports (
     artifact_id TEXT NOT NULL REFERENCES artifacts(id),
     dll_name TEXT NOT NULL,
@@ -381,12 +392,13 @@ CREATE TABLE claims (
 ) STRICT;
 
 -- Normalized link table: claim -> binary/address subjects (F3).
+-- Uses va=0 sentinel for artifact-wide claims (va_hex is NULL when va=0), matching gap_artifacts.
 CREATE TABLE claim_subjects (
     claim_id TEXT NOT NULL REFERENCES claims(id),
     artifact_id TEXT NOT NULL REFERENCES artifacts(id),
-    va INTEGER CHECK (va IS NULL OR va >= 0),
+    va INTEGER NOT NULL DEFAULT 0 CHECK (va >= 0),
     va_hex TEXT GENERATED ALWAYS AS (
-        CASE WHEN va IS NULL THEN NULL ELSE printf('0x%08x', va) END
+        CASE WHEN va = 0 THEN NULL ELSE printf('0x%08x', va) END
     ) STORED,
     role TEXT NOT NULL DEFAULT 'subject',
     PRIMARY KEY (claim_id, artifact_id, va, role)
@@ -603,7 +615,8 @@ SELECT
     ft2.artifact_id,
     ft2.entry_hex,
     ft2.body_bytes,
-    COALESCE(ft2.inferred_subsystem, '') AS inferred_subsystem,
+    COALESCE(ft2.inferred_subsystem, '(unassigned)') AS inferred_subsystem,
+    COALESCE(ft2.inferred_subsystem, '(unassigned)') AS effective_subsystem,
     ft2.display_name,
     COUNT(DISTINCT ce.caller_va) AS called_by_l34_count,
     GROUP_CONCAT(DISTINCT ft1.display_name) AS calling_l34_fns,
@@ -627,7 +640,6 @@ LEFT JOIN triage_dispositions td2
 WHERE ce.callee_space = 'ram'
   AND ce.edge_kind IN ('direct', 'tail', 'vtable', 'fnptr')
   AND f1.coverage_level IN ('L3', 'L4')
-  AND ft1.triage_bucket = 'in_scope_game'
   AND COALESCE(f2.coverage_level, 'L0') NOT IN ('L3', 'L4')
   AND td2.entry_va IS NULL
   AND ft2.triage_bucket = 'in_scope_game'
@@ -637,12 +649,17 @@ ORDER BY called_by_l34_count DESC, ft2.body_bytes DESC;
 
 CREATE VIEW v_unmapped_ngp_targets AS
 SELECT
+    ft.artifact_id,
     ft.entry_hex,
     ft.body_bytes,
     ft.ngp_patch_sites,
     ft.ngp_patch_modules,
     ft.ngp_bypass_status,
     ft.triage_bucket,
+    COALESCE(
+        ft.inferred_subsystem,
+        CASE WHEN ft.triage_bucket = 'unclassified_app' THEN '(unclassified_app)' ELSE '(unassigned)' END
+    ) AS effective_subsystem,
     ft.rtti_domain,
     ft.display_name,
     ft.in_deg,
@@ -660,38 +677,64 @@ LEFT JOIN functions f
 LEFT JOIN triage_dispositions td
     ON td.artifact_id = ft.artifact_id
    AND td.entry_va = ft.entry_va
-WHERE ft.artifact_id = 'rbr_sse_non4gb'
+WHERE ft.triage_bucket IN ('in_scope_game', 'unclassified_app')
   AND ft.is_ngp_patched = 1
   AND COALESCE(f.coverage_level, 'L0') NOT IN ('L3', 'L4')
   AND td.entry_va IS NULL
 ORDER BY ft.body_bytes DESC;
 
 CREATE VIEW v_uncovered_rtti_classes AS
+WITH rtti_meta AS (
+    SELECT
+        artifact_id,
+        demangled_name,
+        printf(
+            '0x%08x',
+            COALESCE(MIN(CASE WHEN vtable_offset = 0 THEN vtable_va END), MIN(vtable_va))
+        ) AS vtable_hex,
+        MIN(domain) AS domain,
+        SUM(slot_count) AS slot_count,
+        SUM(ctor_count) AS ctor_count,
+        MAX(bases_json) AS bases_json
+    FROM rtti_classes
+    GROUP BY artifact_id, demangled_name
+)
 SELECT
-    artifact_id,
-    domain,
-    demangled_name,
-    vtable_hex,
-    slot_count,
-    ctor_count,
-    ROUND(total_own_bytes / 1024.0, 2) AS own_kb,
-    bases_json
-FROM rtti_classes
-WHERE covered_fns = 0
-  AND domain NOT IN ('third_party_stl_boost', 'signal_slot_glue', 'out_of_scope_remnant', 'platform_hal', 'ui_menu_hud')
-  AND EXISTS (
+    v.artifact_id,
+    COALESCE(rm.domain, 'app_other') AS domain,
+    v.rtti_class AS demangled_name,
+    COALESCE(rm.vtable_hex, '-') AS vtable_hex,
+    COALESCE(rm.slot_count, 0) AS slot_count,
+    COALESCE(rm.ctor_count, 0) AS ctor_count,
+    COUNT(*) AS undec_fns,
+    ROUND(SUM(v.body_bytes) / 1024.0, 2) AS undec_kb,
+    ROUND(SUM(v.body_bytes) / 1024.0, 2) AS own_kb,
+    CASE
+        WHEN COUNT(DISTINCT v.effective_subsystem) = 1 THEN MIN(v.effective_subsystem)
+        ELSE '(mixed)'
+    END AS effective_subsystem,
+    COALESCE(rm.bases_json, '[]') AS bases_json
+FROM v_function_effective_verdict v
+LEFT JOIN rtti_meta rm
+    ON rm.artifact_id = v.artifact_id
+   AND rm.demangled_name = v.rtti_class
+WHERE v.rtti_class <> ''
+  AND v.effective_verdict = 'undecided'
+  AND NOT EXISTS (
       SELECT 1
-      FROM v_function_effective_verdict v
-      WHERE v.artifact_id = rtti_classes.artifact_id
-        AND v.rtti_class = rtti_classes.demangled_name
-        AND v.effective_verdict = 'undecided'
+      FROM v_function_effective_verdict v2
+      WHERE v2.artifact_id = v.artifact_id
+        AND v2.rtti_class = v.rtti_class
+        AND v2.effective_verdict IN ('ported_verified', 'ported_unlogged')
   )
-ORDER BY total_own_bytes DESC;
+GROUP BY v.artifact_id, v.rtti_class
+ORDER BY SUM(v.body_bytes) DESC, v.rtti_class;
 
 CREATE VIEW v_ngp_core_uncovered AS
 SELECT
     ft.entry_hex,
     ft.body_bytes,
+    COALESCE(ft.inferred_subsystem, '(unassigned)') AS effective_subsystem,
     ft.in_deg,
     ft.out_deg,
     ft.is_hook_handler,
@@ -720,6 +763,7 @@ SELECT
     ft.artifact_id,
     ft.entry_hex,
     ft.body_bytes,
+    COALESCE(ft.inferred_subsystem, '(unclassified_app)') AS effective_subsystem,
     ft.in_deg,
     ft.out_deg,
     ft.island_id,
@@ -777,6 +821,15 @@ SELECT
         )
     END AS min_consequential_pct_kb,
     CASE
+        WHEN SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential', 'undecided') THEN body_bytes ELSE 0 END) = 0
+        THEN NULL
+        ELSE ROUND(
+            100.0 * SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'undecided') THEN body_bytes ELSE 0 END)
+            / SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential', 'undecided') THEN body_bytes ELSE 0 END),
+            1
+        )
+    END AS max_consequential_pct_kb,
+    CASE
         WHEN SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential') THEN body_bytes ELSE 0 END) = 0
         THEN NULL
         ELSE ROUND(
@@ -822,6 +875,15 @@ SELECT
             1
         )
     END AS min_consequential_pct_kb,
+    CASE
+        WHEN SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential', 'undecided') THEN body_bytes ELSE 0 END) = 0
+        THEN NULL
+        ELSE ROUND(
+            100.0 * SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'undecided') THEN body_bytes ELSE 0 END)
+            / SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential', 'undecided') THEN body_bytes ELSE 0 END),
+            1
+        )
+    END AS max_consequential_pct_kb,
     CASE
         WHEN SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential') THEN body_bytes ELSE 0 END) = 0
         THEN NULL

@@ -2071,6 +2071,219 @@ mod tests {
             self.assertEqual(rows2[("rbr_rx_dll", 0x100018C0)][0], "in_scope_game")
             conn2.close()
 
+    def test_convergence_r1_sqi_views_filters_and_rust_inventory(self) -> None:
+        """Discriminating regression tests for SQI-1..SQI-9."""
+        # SQI-5: canonical ARTIFACT_ALIASES shared across map_query & rust_inventory, including RichardBurnsRally_SSE.exe
+        self.assertEqual(map_query.resolve_artifact("NGP.dll"), "ngp_dll")
+        self.assertEqual(map_query.resolve_artifact("hh3d"), "hedgehog3d_dll")
+        self.assertEqual(map_query.resolve_artifact("RichardBurnsRally_SSE.exe"), "rbr_sse_non4gb")
+        self.assertEqual(map_query.resolve_artifact("RBR_SSE_NON4GB"), "rbr_sse_non4gb")
+        self.assertIs(rust_inventory.KNOWN_ARTIFACT_ALIASES, map_query.ARTIFACT_ALIASES)
+
+        sample_rs = "\n".join([
+            "// RichardBurnsRally_SSE.exe!0x004b0140 and LM!0x1001fca9 and NgpFmodDaemon.exe!0x0000000140001000",
+            "pub const unsafe fn fast_step() {}",
+            '#[cfg(test)] mod tests { const S: &std::ffi::CStr = cr#"a " { b"#; fn t() {} }',
+            '#[cfg(test)] mod external_tests;',
+            '#[cfg(all(test, feature = "slow"))] mod slow_tests { fn s() {} }',
+            '#[cfg(test)] pub(crate) struct TestOnly { x: u32 }',
+            '#[cfg(test)] use super::foo; // trailing comment',
+            '#[cfg(test)]',
+            '#[allow(',
+            '    dead_code,',
+            ')]',
+            'fn helper_test_only() {}',
+            'pub fn real_prod_after() {}',
+        ])
+        # SQI-6: lexer & split_prod_lines handle cr#, same-line/compound cfg(test), pub struct, trailing comment, multiline attr, const unsafe fn
+        prod_lines = rust_inventory.split_prod_lines(sample_rs, is_rust=True)
+        prod_text = "\n".join(ln for _, ln in prod_lines)
+        self.assertIn("pub const unsafe fn fast_step()", prod_text)
+        self.assertIn("pub fn real_prod_after()", prod_text)
+        self.assertNotIn("fn t()", prod_text)
+        self.assertNotIn("fn s()", prod_text)
+        self.assertNotIn("TestOnly", prod_text)
+        self.assertNotIn("helper_test_only", prod_text)
+        self.assertIsNotNone(rust_inventory.RE_FN_DECL.match("pub const unsafe fn fast_step() {}"))
+
+        mentions = [
+            (rust_inventory.KNOWN_ARTIFACT_ALIASES[m.group(1).lower()], int(m.group(2), 16))
+            for m in rust_inventory.RE_VA_MENTION.finditer(prod_text)
+        ]
+        self.assertIn(("rbr_sse_non4gb", 0x004B0140), mentions)
+        self.assertIn(("locomotion_dll", 0x1001FCA9), mentions)
+        self.assertIn(("ngpfmod_daemon_x64", 0x140001000), mentions)
+
+        # SQI-3: find_stale_impl_refs ignores comments/tests and checks qualifiers + declarations
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            f = troot / "crates" / "demo" / "src" / "lib.rs"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(
+                "\n".join([
+                    "// StageSession::step mentioned only in comment",
+                    "pub struct StageSession;",
+                    "impl StageSession {",
+                    "    pub fn update(&mut self) { let _local_only = 1; }",
+                    "}",
+                    "#[cfg(test)]",
+                    "mod tests {",
+                    "    fn test_it() { for step in 0..3 {} }",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            stale = rust_inventory.find_stale_impl_refs(
+                troot,
+                [
+                    {"artifact_id": "rbr_sse_non4gb", "va": "0x00401000", "impl_refs": ["crates/demo/src/lib.rs::StageSession::step"]},
+                    {"artifact_id": "rbr_sse_non4gb", "va": "0x00401010", "impl_refs": ["crates/demo/src/lib.rs::NoSuchType::update"]},
+                    {"artifact_id": "rbr_sse_non4gb", "va": "0x00401020", "impl_refs": ["crates/demo/src/lib.rs::StageSession::_local_only"]},
+                    {"artifact_id": "rbr_sse_non4gb", "va": "0x00401030", "impl_refs": ["crates/demo/src/lib.rs::StageSession::update"]},
+                ],
+            )
+            stale_refs = {r for _, r, _ in stale}
+            self.assertIn("crates/demo/src/lib.rs::StageSession::step", stale_refs)
+            self.assertIn("crates/demo/src/lib.rs::NoSuchType::update", stale_refs)
+            self.assertIn("crates/demo/src/lib.rs::StageSession::_local_only", stale_refs)
+            self.assertNotIn("crates/demo/src/lib.rs::StageSession::update", stale_refs)
+
+        # SQI-1, SQI-2, SQI-4, SQI-7, SQI-8, SQI-9 on a synthetic schema v2 DB
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "sqi.sqlite"
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            conn.execute("PRAGMA foreign_keys = ON;")
+            cur = conn.cursor()
+            cur.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+            for aid, kind in [("rbr_sse_non4gb", "executable"), ("hedgehog3d_dll", "dll"), ("ngp_dll", "dll")]:
+                cur.execute(
+                    "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES (?, ?, ?, 100, ?, 'x86', 32, 4194304, 'test')",
+                    (aid, kind, f"out/{aid}", "a" * 64),
+                )
+                cur.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES (?, ?, 't', '1')", (f"rev_{aid}", aid))
+            for sid in ("physics_ngp", "rendering"):
+                cur.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES (?, ?, 1, 'd')", (sid, sid))
+
+            # SQI-8: artifact-wide claim_subjects row with va=0 (NULL va_hex) must succeed
+            cur.execute("INSERT INTO claims(id, subsystem_id, status, statement) VALUES ('CLM-ART', 'physics_ngp', 'supported', 'artifact-wide')")
+            cur.execute("INSERT INTO claim_subjects(claim_id, artifact_id, va, role) VALUES ('CLM-ART', 'rbr_sse_non4gb', 0, 'subject')")
+            self.assertIsNone(cur.execute("SELECT va_hex FROM claim_subjects WHERE claim_id='CLM-ART'").fetchone()[0])
+
+            # Seed functions & function_triage for SQI-1, SQI-2, SQI-4, SQI-7, SQI-9:
+            # 1) CPrivateCov: covered_fns=0 on rtti_classes, but has 1 L4 private_helper + 1 undec vfn -> MUST be in rtti-partial ONLY (not rtti)
+            # 2) CSharedBase: covered_fns=1 on rtti_classes (inherited), 0 L4 rows in function_triage, 1 undec vfn -> MUST be in rtti ONLY (not dropped!)
+            # 3) CMenuRescued: domain='ui_menu_hud', in_scope_game undec -> MUST appear in rtti (not dropped by stale domain filter!)
+            # 4) hedgehog3d_dll NGP-patched active function (0x10048db0) + non-active third_party_lib NGP-patched fn (0x004ad8b0) -> SQI-2
+            # 5) plugin_infra_or_patcher L4 caller (0x100f49d0) calling active >128B callee (0x10050000) -> SQI-7
+            # 6) Barely-decided unclassified_app with 1KB missing + 9KB undecided -> SQI-9 max_consequential_pct_kb == 90.0
+            fn_rows = [
+                ("rbr_sse_non4gb", 0x00401000, "priv_l4", "L4", "in_scope_game", 512, "CPrivateCov", "private_helper", "physics_ngp", 0, ""),
+                ("rbr_sse_non4gb", 0x00401200, "priv_undec", "L0", "in_scope_game", 512, "CPrivateCov", "vfn_00", "physics_ngp", 0, ""),
+                ("rbr_sse_non4gb", 0x00402000, "shared_undec", "L0", "in_scope_game", 1024, "CSharedBase", "vfn_01", "physics_ngp", 0, ""),
+                ("rbr_sse_non4gb", 0x00403000, "menu_rescued", "L0", "in_scope_game", 1024, "CMenuRescued", "ctor_dtor", None, 0, ""),
+                ("rbr_sse_non4gb", 0x004AD8B0, "stl_len_err", "L0", "third_party_lib", 256, "", "", None, 1, "Sound"),
+                ("rbr_sse_non4gb", 0x00405000, "gray_miss", "L0", "unclassified_app", 1024, "", "", None, 0, ""),
+                ("rbr_sse_non4gb", 0x00406000, "gray_undec", "L0", "unclassified_app", 9216, "", "", None, 0, ""),
+                ("rbr_sse_non4gb", 0x00407000, "oos_fn", "L0", "in_scope_game", 1024, "", "", "rendering", 0, ""),
+                ("hedgehog3d_dll", 0x10048DB0, "hh_tex_ini", "L2", "in_scope_game", 2970, "", "", "rendering", 1, "Track Loading"),
+                ("ngp_dll", 0x100F49D0, "ngp_inst", "L4", "plugin_infra_or_patcher", 4096, "", "", "physics_ngp", 0, ""),
+                ("ngp_dll", 0x10050000, "ngp_core_callee", "L0", "in_scope_game", 512, "", "", None, 0, ""),
+            ]
+            for aid, va, nm, cov, bkt, bsz, rcls, rrole, sub, is_pat, mods in fn_rows:
+                cur.execute(
+                    "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification, subsystem_id, coverage_level) VALUES (?, ?, 'ram', ?, ?, 'local', ?, ?)",
+                    (aid, f"rev_{aid}", va, nm, sub, cov),
+                )
+                cur.execute(
+                    "INSERT INTO function_triage(artifact_id, entry_va, ghidra_name, body_bytes, body_ranges, display_name, rtti_class, rtti_role, inferred_subsystem, is_ngp_patched, ngp_patch_sites, ngp_patch_modules, triage_bucket, triage_reason) "
+                    "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'test')",
+                    (aid, va, nm, bsz, nm, rcls, rrole, sub, is_pat, is_pat, mods, bkt),
+                )
+            cur.execute(
+                "INSERT INTO rtti_classes(artifact_id, vtable_va, demangled_name, raw_mangled, domain, slot_count, ctor_count, covered_fns, total_own_bytes) VALUES "
+                "('rbr_sse_non4gb', 4202496, 'CPrivateCov', '.?AVCPrivateCov@@', 'physics', 1, 0, 0, 512),"
+                "('rbr_sse_non4gb', 4202752, 'CSharedBase', '.?AVCSharedBase@@', 'physics', 2, 0, 1, 1024),"
+                "('rbr_sse_non4gb', 4203008, 'CMenuRescued', '.?AVCMenuRescued@@', 'ui_menu_hud', 1, 1, 0, 1024)"
+            )
+            cur.execute(
+                "INSERT INTO call_edges(artifact_id, caller_va, callee_space, callee_va, edge_kind) VALUES ('ngp_dll', ?, 'ram', ?, 'direct')",
+                (0x100F49D0, 0x10050000),
+            )
+            cur.execute(
+                "INSERT INTO triage_dispositions(artifact_id, entry_va, verdict, rationale) VALUES "
+                "('rbr_sse_non4gb', ?, 'missing_consequential', 'm'),"
+                "('rbr_sse_non4gb', ?, 'out_of_scope', 'oos')",
+                (0x00405000, 0x00407000),
+            )
+            # SQI-4: non-overlapping function_ranges + binary_hooks fallback
+            cur.execute(
+                "INSERT INTO function_ranges(artifact_id, start_va, end_va, entry_va) VALUES "
+                "('rbr_sse_non4gb', ?, ?, ?), ('rbr_sse_non4gb', ?, ?, ?)",
+                (0x00402000, 0x00402100, 0x00402000, 0x00402300, 0x00402400, 0x00402000),
+            )
+            cur.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, target_artifact_id, target_va, target_func_va, hook_kind, status) VALUES ('hk_split', 'ngp_dll', 'rbr_sse_non4gb', ?, ?, 'code_patch', 'verified')",
+                (0x00402550, 0x00402000),
+            )
+            conn.commit()
+
+            # Check SQI-4 resolution via function_ranges + binary_hooks
+            db_idx = rust_inventory.load_db_index(conn)
+            self.assertEqual(rust_inventory.resolve_va_in_db(db_idx, "rbr_sse_non4gb", 0x00402320)[:2], ("mid_function", 0x00402000))
+            self.assertEqual(rust_inventory.resolve_va_in_db(db_idx, "rbr_sse_non4gb", 0x00402180)[:2], ("not_found", None))
+            self.assertEqual(rust_inventory.resolve_va_in_db(db_idx, "rbr_sse_non4gb", 0x00402550)[:2], ("mid_function", 0x00402000))
+
+            # Check SQI-1 partition
+            uncov_rtti = {r[0] for r in cur.execute("SELECT demangled_name FROM v_uncovered_rtti_classes").fetchall()}
+            self.assertEqual(uncov_rtti, {"CSharedBase", "CMenuRescued"})
+            self.assertNotIn("CPrivateCov", uncov_rtti)
+
+            # Check SQI-2 v_unmapped_ngp_targets includes hedgehog3d_dll and drops third_party_lib
+            unmap_ngp = {(r[0], r[1]) for r in cur.execute("SELECT artifact_id, entry_hex FROM v_unmapped_ngp_targets").fetchall()}
+            self.assertIn(("hedgehog3d_dll", "0x10048db0"), unmap_ngp)
+            self.assertNotIn(("rbr_sse_non4gb", "0x004ad8b0"), unmap_ngp)
+
+            # Check SQI-9 max_consequential_pct_kb on barely-decided unclassified_app (P=0, M=1KB, U=9KB -> min=0.0, max=90.0)
+            cc_row = cur.execute(
+                "SELECT min_consequential_pct_kb, max_consequential_pct_kb, consequential_pct_kb FROM v_consequential_coverage WHERE artifact_id='rbr_sse_non4gb' AND triage_bucket='unclassified_app'"
+            ).fetchone()
+            self.assertEqual(cc_row, (0.0, 90.0, 0.0))
+
+            # Check SQI-7 v_l34_frontier: includes ngp callee of plugin_infra L4 and uses '(unassigned)'
+            l34_rows = cur.execute("SELECT artifact_id, entry_hex, inferred_subsystem FROM v_l34_frontier").fetchall()
+            self.assertIn(("ngp_dll", "0x10050000", "(unassigned)"), l34_rows)
+            conn.close()
+
+            def run_q(*qargs: str) -> tuple[int, str, str]:
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = map_query.main(["--db", str(db_path), *qargs])
+                return rc, out.getvalue(), err.getvalue()
+
+            # SQI-2 CLI filters on hooks --unmapped
+            rc, out, err = run_q("hooks", "--unmapped", "--artifact", "hh3d", "--module", "Track")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("hedgehog3d_dll:0x10048db0", out)
+            rc_bad, _, err_bad = run_q("hooks", "--unmapped", "--handler", "0x10001000")
+            self.assertNotEqual(rc_bad, 0)
+
+            # SQI-7 CLI: consequential subsystem prints oos=, l34 honors '(unassigned)', ngp honors --subsystem
+            rc, out, err = run_q("frontier", "--kind", "consequential")
+            self.assertEqual(rc, 0, err)
+            sub_section = out.split("Consequential Coverage by Subsystem", 1)[1]
+            self.assertIn("oos=", sub_section)
+            rc, out, err = run_q("frontier", "--kind", "l34", "--subsystem", "(unassigned)")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("0x10050000", out)
+            rc, out, err = run_q("frontier", "--kind", "rtti", "--subsystem", "physics_ngp")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("CSharedBase", out)
+            self.assertNotIn("CMenuRescued", out)
+            rc, out, err = run_q("frontier", "--kind", "ngp", "--artifact", "rbr")
+            self.assertNotEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
