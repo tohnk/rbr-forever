@@ -3474,13 +3474,6 @@ fn draw_digidash_cluster(
     // Subtle LCD screen inner frame
     b.rect(ox + 4.0 * s, oy + 4.0 * s, panel_w - 8.0 * s, dash_h - 6.0 * s, srgb(14, 21, 30, 0.72));
 
-    let rpm_ratio = finite_clamp(
-        hud.engine_rpm / finite_clamp(hud.redline_rpm, 1000.0, 25_000.0, 7500.0),
-        0.0,
-        1.05,
-        0.0,
-    );
-
     // 1. Two top shift-change LEDs (`shift_led_pos[0..2]`) — authentic NGP 7.5 7-stage colors
     // (`NGP.dll!0x1001f810`, `ReadMe.NGP.txt` `[NGP] gearChangeIndicatorDeltaRPM`).
     let rpm_limit = finite_clamp(hud.redline_rpm, 1000.0, 25_000.0, 7500.0);
@@ -3514,18 +3507,30 @@ fn draw_digidash_cluster(
         }
     }
 
-    // 2. Authentic 28-segment curved L-arc revmeter (`rev_led_pos[0..28]`, low -> high RPM)
+    // 2. Authentic 27-bar non-linear L-arc revmeter matching `RBR!0x0055af30` / `0x005727b0`
+    // (`[2000, 2333, 2666, 3000..=8750 step 250]`) aligned 1:1 to printed `1..8` (`X1000`) labels.
+    const RETAIL_DIGIDASH_RPM_THRESHOLDS: [f32; 27] = [
+        2000.0, 2333.0, 2666.0, 3000.0, 3250.0, 3500.0, 3750.0, 4000.0, 4250.0, 4500.0, 4750.0,
+        5000.0, 5250.0, 5500.0, 5750.0, 6000.0, 6250.0, 6500.0, 6750.0, 7000.0, 7250.0, 7500.0,
+        7750.0, 8000.0, 8250.0, 8500.0, 8750.0,
+    ];
+    let engine_rpm = if hud.engine_rpm.is_finite() {
+        hud.engine_rpm.max(0.0)
+    } else {
+        0.0
+    };
     let on_screen_leds: Vec<(usize, [i32; 2])> = layout
         .rev_led_pos
         .iter()
         .copied()
         .enumerate()
+        .take(27)
         .filter(|(_, [lx, ly])| (0..450).contains(lx) && (0..450).contains(ly))
         .collect();
     let total_leds = on_screen_leds.len().max(1);
-    for (order, (_, [lx, ly])) in on_screen_leds.iter().enumerate() {
+    for (order, (bar_idx, [lx, ly])) in on_screen_leds.iter().enumerate() {
         let frac = (order as f32 + 0.5) / total_leds as f32;
-        let lit = rpm_ratio >= frac;
+        let lit = engine_rpm >= RETAIL_DIGIDASH_RPM_THRESHOLDS[*bar_idx];
         let color = if !lit {
             srgb(38, 46, 56, 0.62)
         } else if frac < 0.62 {
@@ -3880,13 +3885,6 @@ fn draw_minidash_cluster(
         srgb(14, 21, 30, 0.68),
     );
 
-    let rpm_ratio = finite_clamp(
-        hud.engine_rpm / finite_clamp(hud.redline_rpm, 1000.0, 25_000.0, 7500.0),
-        0.0,
-        1.05,
-        0.0,
-    );
-
     // 1. Dual shift-change LEDs (`shift_led_pos[0..2]`) — authentic NGP 7.5 7-stage colors
     let rpm_limit = finite_clamp(hud.redline_rpm, 1000.0, 25_000.0, 7500.0);
     let upshift_rpm = hud.shift_upshift_rpm.unwrap_or(rpm_limit);
@@ -3948,12 +3946,23 @@ fn draw_minidash_cluster(
         (ox + panel_w - 48.0 * s).max(rpm_leg_x + 70.0 * s)
     };
 
+    // Authentic Minidash 23-bar middle slice `esi in 2..25` (`2666..=8250 RPM`, `RBR!0x0055b295..0x0055b2a6`).
+    const RETAIL_MINIDASH_RPM_THRESHOLDS: [f32; 23] = [
+        2666.0, 3000.0, 3250.0, 3500.0, 3750.0, 4000.0, 4250.0, 4500.0, 4750.0, 5000.0, 5250.0,
+        5500.0, 5750.0, 6000.0, 6250.0, 6500.0, 6750.0, 7000.0, 7250.0, 7500.0, 7750.0, 8000.0,
+        8250.0,
+    ];
+    let engine_rpm = if hud.engine_rpm.is_finite() {
+        hud.engine_rpm.max(0.0)
+    } else {
+        0.0
+    };
     let vert_segs = 6usize;
-    let horiz_segs = 10usize;
+    let horiz_segs = 17usize;
     let total_segs = vert_segs + horiz_segs;
-    for i in 0..total_segs {
+    for (i, &rpm_thresh) in RETAIL_MINIDASH_RPM_THRESHOLDS.iter().enumerate() {
         let frac = (i as f32 + 0.5) / total_segs as f32;
-        let col = if rpm_ratio < frac {
+        let col = if engine_rpm < rpm_thresh {
             srgb(38, 44, 54, 0.62)
         } else if frac < 0.65 {
             srgb(46, 214, 88, 0.98)
@@ -3970,8 +3979,8 @@ fn draw_minidash_cluster(
         } else {
             let hi = i - vert_segs;
             let span_x = (rpm_right_x - (rpm_leg_x + 16.0 * s)).max(40.0 * s);
-            let gap = 2.0 * s;
-            let seg_w = ((span_x - gap * (horiz_segs as f32 - 1.0)) / horiz_segs as f32).max(4.0 * s);
+            let gap = 1.5 * s;
+            let seg_w = ((span_x - gap * (horiz_segs as f32 - 1.0)) / horiz_segs as f32).max(2.5 * s);
             let sx = rpm_leg_x + 16.0 * s + hi as f32 * (seg_w + gap);
             b.rect(sx, rpm_top_y, seg_w, 10.0 * s, col);
         }
@@ -12150,5 +12159,80 @@ mod tests {
             assert!(!draw_rbr_countdown_overlay(&mut b, -1.05, cfg, 1920.0, 1080.0, 1.5, 1.0, 40.0));
         }
         assert_eq!(verts.len(), 0);
+    }
+
+    #[test]
+    fn stage1b3_m14_digidash_and_minidash_use_retail_nonlinear_rpm_table() {
+        use super::{HudBatch, HudDashMode, HudState, HudWarnings, draw_digidash_cluster};
+        let mut verts = Vec::new();
+        let mut inds = Vec::new();
+        let hud = HudState {
+            stage_name: "TEST".to_string(),
+            surface_name: "GRAVEL".to_string(),
+            race_time_text: "00:00.00".to_string(),
+            penalty_text: None,
+            progress_01: 0.0,
+            distance_remaining_m: 1000.0,
+            distance_driven_m: 0.0,
+            speed_kmh: 90.0,
+            engine_rpm: 6000.0,
+            redline_rpm: 6500.0,
+            shift_upshift_rpm: Some(6400.0),
+            is_top_gear: false,
+            turbo_boost_01: 0.0,
+            engine_temp_c: 90.0,
+            gear_label: "3".to_string(),
+            auto_shift: false,
+            throttle: 0.5,
+            brake: 0.0,
+            handbrake: 0.0,
+            steer: 0.0,
+            ffb_output: 0.0,
+            off_track: false,
+            call_for_help_penalty_s: 10.0,
+            call_for_help_key_label: "F".to_string(),
+            camera_label: "COCKPIT".to_string(),
+            input_label: "KB".to_string(),
+            audio_label: "FMOD".to_string(),
+            dash_mode: HudDashMode::Digidash,
+            warnings: HudWarnings::default(),
+            virtual_mirror_active: false,
+            digidash_layout: None,
+            minidash_layout: None,
+            mechanical_alert: None,
+            pacenote: None,
+            banner: None,
+            pause_menu: None,
+            stage_results: None,
+            replay_theater: None,
+            pacenote_editor: None,
+            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            practice_badge: HudPracticeBadge::default(),
+            hud_config: HudCustomization::default(),
+            telemetry_graph: None,
+            countdown_overlay: None,
+        };
+        {
+            let mut b = HudBatch { sw: 1280.0, sh: 720.0, verts: &mut verts, inds: &mut inds };
+            draw_digidash_cluster(&mut b, &hud, 150.0, 1280.0, 720.0, 1.0, 1.0);
+        }
+        // Count lit revmeter LED quads (colored green/amber/red: alpha >= 0.97, non-white, excluding shift LEDs):
+        // At 6000 RPM on a 6500 RPM WRC car, retail `0x0055af30` lights exactly 16 of 27 bars (aligned to printed '6'),
+        // whereas buggy linear `6000/6500` lights 26 bars past the printed '8'!
+        let lit_rev_quads = verts
+            .chunks_exact(4)
+            .filter(|q| {
+                let c = q[0].color;
+                // Revmeter LED quads are solid color (params[0] == 0.0), alpha >= 0.97, green/amber/red
+                q[0].params[0] < 0.5
+                    && c[3] >= 0.97
+                    && ((c[1] > 0.7 && c[0] < 0.3) || (c[0] > 0.8 && c[1] > 0.5 && c[2] < 0.2) || (c[0] > 0.8 && c[1] < 0.3 && c[2] < 0.2))
+            })
+            .count();
+        // Exclude up to 2 shift LEDs & turbo bars (turbo_boost_01 = 0 -> 0 turbo bars)
+        assert!(
+            (15..=18).contains(&lit_rev_quads),
+            "M14: Digidash at 6000 RPM (redline=6500) must light ~16 non-linear bars aligned to '6' (pre-fix lights ~26), got {lit_rev_quads}"
+        );
     }
 }

@@ -1381,9 +1381,9 @@ impl Renderer {
         let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
-        // all persistent sub-renderers (`35` at MSAA 1×, `41` at MSAA 4× with 1× mirror/env variants).
+        // all persistent sub-renderers (`37` at MSAA 1×, `43` at MSAA 4× with 1× mirror/env variants).
         let core_pipelines = if mirror_pipelines_1x.is_some() { 20u64 } else { 14u64 };
-        let sub_pipelines = 2 + 1 + 1 + 1 + 2 + 1 + 1 + 10 + 2;
+        let sub_pipelines = 2 + 1 + 1 + 1 + 2 + 1 + 3 + 10 + 2;
         let pipelines_compiled = core_pipelines + sub_pipelines;
         let loaded_game_root = scene.game_root.clone();
         let game_root_atlas_uploads = u64::from(loaded_game_root.is_some());

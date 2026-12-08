@@ -527,10 +527,12 @@ fn evaluate_driver_bone_worlds_with_ik(
 
             let (pos, rot, elbow_hint) = if a <= split {
                 let u = (a / split.max(1e-4)).clamp(0.0, 1.0);
+                // Exact `LocoMotion.dll!0x1001fca9..0x1001fcc0`: pass `Hand/Elbow From Handbrake
+                // to Steeringwheel` unnegated into Hermite `m1`, matching gearshift `0x1001f44b`.
                 (
-                    eval_cubic_bezier_pos(pos_steer, t_hand_from, pos_hb, -t_hb_to_steer, u),
+                    eval_cubic_bezier_pos(pos_steer, t_hand_from, pos_hb, t_hb_to_steer, u),
                     (!is_rhd).then(|| rot_steer.slerp(rot_hb, u)),
-                    eval_cubic_bezier_pos(e_steer, t_elbow_from, e_hb_adj, -t_elbow_hb_to_steer, u),
+                    eval_cubic_bezier_pos(e_steer, t_elbow_from, e_hb_adj, t_elbow_hb_to_steer, u),
                 )
             } else {
                 let u = ((a - split) / (1.0 - split).max(1e-4)).clamp(0.0, 1.0);
@@ -985,5 +987,49 @@ mod tests {
                 "MAZDA_323_BFMR gearstick must sit on driver's LEFT (+X), got {gear_m:?}"
             );
         }
+    }
+
+    #[test]
+    fn stage1b3_m9_handbrake_reach_uses_unnegated_hermite_tangents() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game");
+        let sgs_path = root.join("SGS/richard.sgs");
+        let sga_path = root.join("SGA/richard.sga");
+        if !sgs_path.is_file() || !sga_path.is_file() {
+            return;
+        }
+        let ch = SgsCharacter::parse(&std::fs::read(&sgs_path).unwrap()).unwrap();
+        let anim = SgaAnimation::parse(&std::fs::read(&sga_path).unwrap()).unwrap();
+        let mut lm_pos = LmDriverConfig::default();
+        lm_pos.tangent_hand_from_steer = [0.0, 0.0, 0.0];
+        lm_pos.tangent_elbow_from_steer = [0.0, 0.0, 0.0];
+        lm_pos.tangent_hand_handbrake_to_steer = [0.0, 0.0, 300.0];
+        lm_pos.tangent_elbow_handbrake_to_steer = [0.0, 0.0, 300.0];
+
+        let mut lm_zero = lm_pos.clone();
+        lm_zero.tangent_hand_handbrake_to_steer = [0.0, 0.0, 0.0];
+        lm_zero.tangent_elbow_handbrake_to_steer = [0.0, 0.0, 0.0];
+
+        // Midpoint of steering -> handbrake reach (`a = 0.5 * split`):
+        // Unnegated Hermite `m1 = +300` contributes `-0.125 * 300 = -37.5 mm` along Z relative to `m1 = 0`,
+        // whereas negated `-m1` erroneously pushes `+37.5 mm` along Z (`+75 mm` discrepancy).
+        let reach_len = lm_pos.len_steer_to_handbrake.max(0.05);
+        let pull_len = lm_pos.len_handbrake_to_pulled.max(0.05);
+        let split = reach_len / (reach_len + pull_len);
+        let inp = DriverAnimInput {
+            steer_wheel_angle_rad: 0.0,
+            gear_shift_timer_s: 0.0,
+            handbrake_01: 0.05 + 0.95 * 0.5 * split,
+            shake_accel_local: [0.0; 3],
+        };
+        let w_pos = evaluate_driver_bone_worlds_with_ik(&ch, Some(&anim), &lm_pos, inp, None, 0.001);
+        let w_zero = evaluate_driver_bone_worlds_with_ik(&ch, Some(&anim), &lm_zero, inp, None, 0.001);
+        let hr_id = find_bone_id(&ch, "b_hand r").unwrap();
+        let hz_pos = Mat4::from_cols_array_2d(&w_pos[&hr_id]).w_axis.z;
+        let hz_zero = Mat4::from_cols_array_2d(&w_zero[&hr_id]).w_axis.z;
+        assert!(
+            hz_pos < hz_zero - 15.0,
+            "M9: unnegated m1=+300 must shift midpoint Z negatively per LM!0x1001fca9 (hz_pos={hz_pos:.2}, hz_zero={hz_zero:.2})"
+        );
     }
 }

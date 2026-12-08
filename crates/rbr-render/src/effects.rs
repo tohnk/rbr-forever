@@ -1282,7 +1282,7 @@ impl EffectsRenderer {
                 base_alpha: (0.28 + 0.34 * intensity).clamp(0.0, 0.65),
                 gravity: -0.35,
                 drag: 2.2,
-                mode: 0.0,
+                mode: if is_snow { 3.0 } else { 1.0 },
                 seed,
                 stop_y: None,
             });
@@ -2174,8 +2174,8 @@ const fn skid_strip_index(surface: EffectSurfaceKind) -> f32 {
         EffectSurfaceKind::Tarmac => 4.0,
         EffectSurfaceKind::Gravel => 7.0,
         EffectSurfaceKind::Dirt | EffectSurfaceKind::Grass => 5.0,
-        EffectSurfaceKind::Snow => 0.0,
-        EffectSurfaceKind::Water => 3.0,
+        EffectSurfaceKind::Snow => 7.0,
+        EffectSurfaceKind::Water => 1.0,
     }
 }
 
@@ -2274,4 +2274,72 @@ fn hash_u32_unit(mut x: u32) -> f32 {
     x = x.wrapping_mul(0x846C_A68B);
     x ^= x >> 16;
     (x & 0x00FF_FFFF) as f32 * (1.0 / 16_777_216.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage1b3_m7_helicopter_downwash_emits_dust_and_snow_modes() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("adapter");
+        let (device, queue, _) = crate::renderer::request_device(&adapter).expect("device");
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("test_frame_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let atlases = ShippedSpriteAtlases::load(None);
+        let mut fx = EffectsRenderer::new(
+            &device,
+            &queue,
+            &frame_bgl,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            1,
+            &atlases,
+        );
+        fx.emit_helicopter_downwash(Vec3::ZERO, 1.0, false, 0.05);
+        assert!(!fx.particles.is_empty(), "expected dust downwash particles");
+        assert!(
+            fx.particles.iter().all(|p| (p.mode - 1.0).abs() < 1e-4),
+            "M7: non-snow helicopter downwash must emit dust mode=1.0 (not skidmark 0.0), got {:?}",
+            fx.particles.first().map(|p| p.mode)
+        );
+        fx.particles.clear();
+        fx.emit_helicopter_downwash(Vec3::ZERO, 1.0, true, 0.05);
+        assert!(!fx.particles.is_empty(), "expected snow downwash particles");
+        assert!(
+            fx.particles.iter().all(|p| (p.mode - 3.0).abs() < 1e-4),
+            "M7: snow helicopter downwash must emit snow mode=3.0 (not skidmark 0.0), got {:?}",
+            fx.particles.first().map(|p| p.mode)
+        );
+    }
+
+    #[test]
+    fn stage1b3_m8_skid_strip_index_matches_ps_ini_columns() {
+        assert_eq!(skid_strip_index(EffectSurfaceKind::Tarmac), 4.0);
+        assert_eq!(skid_strip_index(EffectSurfaceKind::Gravel), 7.0);
+        assert_eq!(skid_strip_index(EffectSurfaceKind::Grass), 5.0);
+        assert_eq!(skid_strip_index(EffectSurfaceKind::Dirt), 5.0);
+        assert_eq!(
+            skid_strip_index(EffectSurfaceKind::Snow),
+            7.0,
+            "M8: PS_Arctic.ini / PS_BTBSnow.ini map Arctic/Snow skidmarks to column 7 (not 0)"
+        );
+        assert_eq!(
+            skid_strip_index(EffectSurfaceKind::Water),
+            1.0,
+            "M8: PS_MontBlanc.ini maps wet/water skidmarks to column 1 (not 3)"
+        );
+    }
 }

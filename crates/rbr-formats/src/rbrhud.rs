@@ -1159,6 +1159,10 @@ pub enum RbrHudDrawableKind {
         digital: bool,
         /// Spring speed multiplier (`rotationspeed`, default `10.0`).
         rotation_speed: f32,
+        /// Spring stiffness `k` (`springconstant`, default `30.0`, `RBRHUD.dll!0x10326e33`).
+        spring_constant: f32,
+        /// Damping ratio `zeta` (`dampingratio`, default `2.0`, `RBRHUD.dll!0x10326e33`).
+        damping_ratio: f32,
     },
     /// Rect + UV clipped progress bar (`type = Expanding`).
     Expanding {
@@ -1477,6 +1481,8 @@ fn parse_section_into_lists(
                         points: parse_rotation_points(kvs),
                         digital: kv_bool(kvs, "digital").unwrap_or(false),
                         rotation_speed: kv_f32(kvs, "rotationspeed").unwrap_or(10.0).max(0.1),
+                        spring_constant: kv_f32(kvs, "springconstant").unwrap_or(30.0).max(0.01),
+                        damping_ratio: kv_f32(kvs, "dampingratio").unwrap_or(2.0).max(0.0),
                     },
                 });
             }
@@ -2458,5 +2464,41 @@ mod tests {
             (def.windscreen_transparency_threshold - 0.85).abs() < 1e-6,
             "RBRHUD.dll!0x10362c6f + CarGlassInternal.pso CTAB default transparencyThreshold to 0.85"
         );
+    }
+
+    #[test]
+    fn stage1b3_m13_rotating_drawable_parses_spring_and_damping() {
+        let ini = "[main]\natlas = test.atlas\n\
+                   [needle_def]\ntype = Rotating\ndata = RPM\ntexture = n\n\
+                   [needle_custom]\ntype = Rotating\ndata = RPM\ntexture = n\n\
+                   rotationSpeed = 12.5\nspringConstant = 45.0\ndampingRatio = 1.25\n";
+        let elem = RbrHudElement::parse(ini).expect("parse element");
+        assert_eq!(elem.drawables.len(), 2);
+        match &elem.drawables[0].kind {
+            RbrHudDrawableKind::Rotating {
+                rotation_speed,
+                spring_constant,
+                damping_ratio,
+                ..
+            } => {
+                assert!((rotation_speed - 10.0).abs() < 1e-5);
+                assert!((spring_constant - 30.0).abs() < 1e-5);
+                assert!((damping_ratio - 2.0).abs() < 1e-5);
+            }
+            other => panic!("expected Rotating, got {other:?}"),
+        }
+        match &elem.drawables[1].kind {
+            RbrHudDrawableKind::Rotating {
+                rotation_speed,
+                spring_constant,
+                damping_ratio,
+                ..
+            } => {
+                assert!((rotation_speed - 12.5).abs() < 1e-5);
+                assert!((spring_constant - 45.0).abs() < 1e-5);
+                assert!((damping_ratio - 1.25).abs() < 1e-5);
+            }
+            other => panic!("expected Rotating, got {other:?}"),
+        }
     }
 }
