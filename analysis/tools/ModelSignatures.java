@@ -151,7 +151,7 @@ public class ModelSignatures extends HeadlessScript {
         try {
             for (Address entry : graph.getValues()) {
                 Function f = fm.getFunctionAt(entry);
-                if (f == null || f.isExternal()) continue;
+                if (f == null || f.isExternal() || f.isThunk()) continue;
                 Parameter result = f.getReturn();
                 if (result != null && result.getSource().isLowerOrEqualPriorityThan(SourceType.ANALYSIS)) {
                     f.setReturn(result.getDataType(), result.getVariableStorage(), SourceType.DEFAULT);

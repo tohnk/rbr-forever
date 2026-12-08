@@ -35,6 +35,14 @@ string literalKind(NumberLiteralExpr n) {
   n instanceof IntegerLiteralExpr and result = "int"
 }
 
+string signedLiteralText(NumberLiteralExpr n) {
+  exists(PrefixExpr p | p.getOperatorName() = "-" and p.getExpr() = n) and
+  result = "-" + n.getTextValue()
+  or
+  not exists(PrefixExpr p | p.getOperatorName() = "-" and p.getExpr() = n) and
+  result = n.getTextValue()
+}
+
 from NumberLiteralExpr n
 where
   n.fromSource() and
@@ -52,4 +60,4 @@ select
   enclosingFnName(n) as fn_name,
   enclosingFnLine(n) as fn_line,
   literalKind(n) as kind,
-  n.getTextValue() as literal
+  signedLiteralText(n) as literal

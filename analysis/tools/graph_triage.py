@@ -614,6 +614,151 @@ def parse_msvc32_rtti_and_ctors(
     return {"classes": classes, "vtable_slots": vtable_slots, "ctors": ctors}
 
 
+def parse_msvc64_rtti_and_ctors(
+    pe_bytes: bytes,
+    ram_fn_set: set[int],
+    ram_fn_ranges: list[tuple[int, int]] | list[tuple[int, int, int]],
+) -> dict[str, Any]:
+    """Direct PE32+ `.rdata` MSVC x64 RTTI (`sig==1` RVA-based COL + 8-byte vtables) and RIP-relative LEA ctor scan."""
+    img_base, secs = parse_pe_sections(pe_bytes)
+    if ".rdata" not in secs or ".text" not in secs:
+        return {"classes": [], "vtable_slots": [], "ctors": []}
+
+    r_va, r_raw, r_sz = secs[".rdata"]
+    t_va, t_raw, t_sz = secs[".text"]
+    rdata = pe_bytes[r_raw : r_raw + r_sz]
+    tbytes = pe_bytes[t_raw : t_raw + t_sz]
+
+    def read_td_name(td_rva: int) -> str | None:
+        if td_rva == 0:
+            return None
+        td_va = img_base + td_rva
+        raw = read_pe_va(pe_bytes, secs, td_va + 16, 256)
+        if not raw or not raw.startswith((b".?AV", b".?AU")):
+            return None
+        nul = raw.find(b"\x00")
+        if nul <= 4:
+            return None
+        return raw[:nul].decode("ascii", "ignore")
+
+    def read_bases(chd_rva: int) -> list[str]:
+        if chd_rva == 0:
+            return []
+        hdr = read_pe_va(pe_bytes, secs, img_base + chd_rva, 16)
+        if not hdr or len(hdr) < 16:
+            return []
+        _sig, _attrs, num_bases, barr_rva = struct.unpack_from("<IIII", hdr, 0)
+        if num_bases == 0 or num_bases > 64 or barr_rva == 0:
+            return []
+        raw_arr = read_pe_va(pe_bytes, secs, img_base + barr_rva, num_bases * 4)
+        if not raw_arr or len(raw_arr) < num_bases * 4:
+            return []
+        bases: list[str] = []
+        for idx in range(num_bases):
+            bcd_rva = struct.unpack_from("<I", raw_arr, idx * 4)[0]
+            if bcd_rva == 0:
+                continue
+            bcd = read_pe_va(pe_bytes, secs, img_base + bcd_rva, 4)
+            if not bcd or len(bcd) < 4:
+                continue
+            btd_rva = struct.unpack_from("<I", bcd, 0)[0]
+            bname = read_td_name(btd_rva)
+            if bname:
+                bases.append(demangle_msvc_rtti(bname))
+        return bases
+
+    col_map: dict[int, tuple[str, str, int, list[str]]] = {}
+    for off in range(0, max(0, len(rdata) - 24 + 1), 4):
+        sig, voff, cd, td_rva, chd_rva, self_rva = struct.unpack_from("<IIIIII", rdata, off)
+        if sig != 1 or voff > 0x4000 or cd > 0x4000:
+            continue
+        col_va = r_va + off
+        if self_rva != col_va - img_base:
+            continue
+        raw_name = read_td_name(td_rva)
+        if not raw_name:
+            continue
+        dem = demangle_msvc_rtti(raw_name)
+        bases = read_bases(chd_rva)
+        col_map[col_va] = (raw_name, dem, voff, bases)
+
+    classes: list[dict[str, Any]] = []
+    vtable_slots: list[tuple[str, int, int, int]] = []
+    vtable_to_class: dict[int, str] = {}
+
+    for off in range(0, max(0, len(rdata) - 16 + 1), 8):
+        col_va = struct.unpack_from("<Q", rdata, off)[0]
+        if col_va not in col_map:
+            continue
+        raw_name, dem, voff, bases = col_map[col_va]
+        vtable_va = r_va + off + 8
+        slots: list[tuple[int, int]] = []
+        slot_idx = 0
+        k = off + 8
+        while k + 8 <= len(rdata) and slot_idx < 256:
+            fp = struct.unpack_from("<Q", rdata, k)[0]
+            if t_va <= fp < t_va + t_sz:
+                if fp in ram_fn_set:
+                    slots.append((slot_idx, fp))
+                slot_idx += 1
+                k += 8
+            else:
+                break
+        if slot_idx == 0:
+            continue
+        vtable_to_class[vtable_va] = dem
+        classes.append(
+            {
+                "raw_mangled": raw_name,
+                "demangled": dem,
+                "bases": bases[1:] if (bases and bases[0] == dem) else bases,
+                "vtable_offset": voff,
+                "col_va": col_va,
+                "vtable_va": vtable_va,
+                "slot_count": slot_idx,
+            }
+        )
+        for sidx, fp in slots:
+            vtable_slots.append((dem, vtable_va, sidx, fp))
+
+    norm_ranges: list[tuple[int, int, int]] = sorted(
+        (r[0], r[1], r[2] if len(r) >= 3 else r[0]) for r in ram_fn_ranges
+    )
+    just_starts = [s for s, _, _ in norm_ranges]
+
+    def containing_fn(va: int) -> int | None:
+        idx = bisect.bisect_right(just_starts, va) - 1
+        if idx >= 0:
+            s, e, entry = norm_ranges[idx]
+            if s <= va < e:
+                return entry
+        return None
+
+    ctor_hits: dict[tuple[int, int], tuple[int, str]] = {}
+    if vtable_to_class:
+        for i in range(0, max(0, len(tbytes) - 6)):
+            b0 = tbytes[i]
+            if b0 in (0x48, 0x4C) and tbytes[i + 1] == 0x8D and (tbytes[i + 2] & 0xC7) == 0x05:
+                disp = struct.unpack_from("<i", tbytes, i + 3)[0]
+                target = t_va + i + 7 + disp
+                if target in vtable_to_class:
+                    insn_va = t_va + i
+                    fva = containing_fn(insn_va)
+                    if fva is not None:
+                        key = (target, fva)
+                        prev = ctor_hits.get(key)
+                        if prev is None or insn_va > prev[0]:
+                            ctor_hits[key] = (insn_va, vtable_to_class[target])
+
+    ctors = [
+        (dem, vtable_va, fva)
+        for (vtable_va, fva), (insn_va, dem) in sorted(
+            ctor_hits.items(), key=lambda kv: (kv[0][1], kv[1][0], kv[0][0])
+        )
+    ]
+    return {"classes": classes, "vtable_slots": vtable_slots, "ctors": ctors}
+
+
 _CTOR_DOMAIN_PRIORITY: dict[str, int] = {
     "physics_vehicle": 3,
     "rendering_fx": 3,
@@ -1143,6 +1288,43 @@ def ingest_ghidra_and_triage(
             [(art_id, rs, re_, entry) for rs, re_, entry in ram_fn_ranges_db],
         )
 
+        # BM-7: backfill missing segments & strings from Ghidra exports (e.g. ngpfmod_daemon_x64)
+        seg_rows = [
+            (
+                art_id,
+                rev_id,
+                seg["name"],
+                "ram",
+                int(seg["start"]),
+                int(seg["end"]),
+                1 if seg.get("r") else 0,
+                1 if seg.get("w") else 0,
+                1 if seg.get("x") else 0,
+                1 if seg.get("init") else 0,
+            )
+            for seg in d.get("segments") or []
+            if int(seg["end"]) > int(seg["start"])
+        ]
+        if seg_rows:
+            has_segs = cur.execute("SELECT 1 FROM segments WHERE artifact_id = ? LIMIT 1", (art_id,)).fetchone()
+            if not has_segs:
+                cur.executemany(
+                    """INSERT OR IGNORE INTO segments
+                       (artifact_id, revision_id, name, address_space, start_va, end_va, readable, writable, executable, initialized)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    seg_rows,
+                )
+        raw_str_rows = [
+            (art_id, rev_id, int(s["va"]), s["value"], "US-ASCII", len(s["value"].encode("utf-8", "ignore")))
+            for s in d.get("strings") or []
+            if s.get("value") is not None
+        ]
+        if raw_str_rows:
+            cur.executemany(
+                "INSERT OR IGNORE INTO strings(artifact_id, revision_id, va, value, encoding, byte_length) VALUES (?, ?, ?, ?, ?, ?)",
+                raw_str_rows,
+            )
+
         str_by_va = {s["va"]: s["value"] for s in d["strings"]}
         func_str_map: dict[int, list[tuple[int, str]]] = defaultdict(list)
         func_str_vals: dict[int, list[str]] = defaultdict(list)
@@ -1155,21 +1337,28 @@ def ingest_ghidra_and_triage(
         if bits == 32:
             rtti_data = parse_msvc32_rtti_and_ctors(pe_bytes, ram_fn_set, ram_fn_ranges)
         else:
-            vfts = [s for s in d["symbols"] if s["name"] == "vftable"]
-            classes64 = [
-                {
-                    "raw_mangled": s["namespace"],
-                    "demangled": s["namespace"],
-                    "bases": [],
-                    "vtable_offset": 0,
-                    "col_va": 0,
-                    "vtable_va": s["va"],
-                    "slot_count": 0,
-                }
-                for s in vfts
-            ]
-            ctors64 = [(sr["sym_ns"], sr["sym_va"], sr["func_va"]) for sr in d["func_sym_refs"] if sr["sym_name"] == "vftable"]
-            rtti_data = {"classes": classes64, "vtable_slots": [], "ctors": ctors64}
+            rtti_data = parse_msvc64_rtti_and_ctors(pe_bytes, ram_fn_set, ram_fn_ranges)
+            known_vtbls = {c["vtable_va"]: c["demangled"] for c in rtti_data["classes"]}
+            for s in d["symbols"]:
+                if s["name"] == "vftable" and s["va"] not in known_vtbls:
+                    known_vtbls[s["va"]] = s["namespace"]
+                    rtti_data["classes"].append(
+                        {
+                            "raw_mangled": s["namespace"],
+                            "demangled": s["namespace"],
+                            "bases": [],
+                            "vtable_offset": 0,
+                            "col_va": 0,
+                            "vtable_va": s["va"],
+                            "slot_count": 0,
+                        }
+                    )
+            seen_ctors64 = {(vva, fva) for _cn, vva, fva in rtti_data["ctors"]}
+            for sr in d["func_sym_refs"]:
+                if sr["sym_name"] == "vftable" and (sr["sym_va"], sr["func_va"]) not in seen_ctors64:
+                    seen_ctors64.add((sr["sym_va"], sr["func_va"]))
+                    cls_nm = known_vtbls.get(sr["sym_va"], sr["sym_ns"])
+                    rtti_data["ctors"].append((cls_nm, sr["sym_va"], sr["func_va"]))
 
         fn_vtable_classes: dict[int, list[tuple[str, int]]] = defaultdict(list)
         for cls_name, _vva, sidx, fva in rtti_data["vtable_slots"]:
@@ -1300,7 +1489,7 @@ def ingest_ghidra_and_triage(
                         q.append(v)
             return vis
 
-        ep_direct = bfs(direct_ref_adj, eps)
+        ep_direct = bfs(direct_call_adj, eps)
         ep_vtable = bfs(vtable_adj, eps)
 
         # Layer A: Cross-binary exact duplicate detection (Warthog NLBLib2 in HedgeHog3D & LocoMotion vs RBR.exe)

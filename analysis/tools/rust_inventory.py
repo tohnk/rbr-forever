@@ -347,12 +347,23 @@ def validate_classifications(
             errors.append(f"{path}: invalid stage1b_status {status!r}")
         if role in ("native_rust", "stage_b") and status != "not_applicable":
             errors.append(f"{path}: {role} module must have stage1b_status='not_applicable', got {status!r}")
+        if role in ("retail_behavior", "mixed") and status == "not_applicable":
+            errors.append(f"{path}: {role} module cannot have stage1b_status='not_applicable'")
         if role in ("retail_behavior", "mixed") and slc == "none":
             errors.append(f"{path}: {role} module must be assigned a Stage 1B slice (1B-1..1B-4)")
-        if valid_artifacts is not None:
-            for art in rec.get("target_artifacts") or []:
-                if art not in valid_artifacts:
-                    errors.append(f"{path}: unknown target_artifact {art!r}")
+        if role in ("native_rust", "stage_b") and slc != "none":
+            errors.append(f"{path}: {role} module must have slice='none', got {slc!r}")
+        raw_tarts = rec.get("target_artifacts")
+        if raw_tarts is not None and not isinstance(raw_tarts, list):
+            errors.append(f"{path}: target_artifacts must be a JSON list, got {type(raw_tarts).__name__}")
+        else:
+            tarts = raw_tarts or []
+            if role in ("native_rust", "stage_b") and tarts:
+                errors.append(f"{path}: {role} module must have empty target_artifacts, got {tarts!r}")
+            if valid_artifacts is not None:
+                for art in tarts:
+                    if not isinstance(art, str) or art not in valid_artifacts:
+                        errors.append(f"{path}: unknown target_artifact {art!r}")
 
     missing = sorted(disk_files - seen)
     for m in missing:
@@ -536,7 +547,12 @@ def build_inventory(
     stats_by_path: dict[str, ModuleStats] = {}
     modules: list[ModuleStats] = []
     for rec in classifications:
-        p = root / rec["path"]
+        rel = rec.get("path")
+        if not isinstance(rel, str) or not rel.strip() or rel in stats_by_path:
+            continue
+        if len(rel.split("/")) < 3:
+            continue
+        p = root / rel
         if not p.is_file():
             continue
         st = scan_module(root, rec)

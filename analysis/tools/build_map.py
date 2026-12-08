@@ -23,7 +23,6 @@ import re
 import sqlite3
 import struct
 import sys
-import urllib.parse
 import zipfile
 from collections import Counter
 from datetime import datetime, timezone
@@ -756,8 +755,8 @@ def _parse_disposition_va(raw: object, context: str) -> int:
         raise RuntimeError(
             f"triage_dispositions.jsonl: invalid VA type {type(raw).__name__} in {context}"
         )
-    if va < 0:
-        raise RuntimeError(f"triage_dispositions.jsonl: negative VA {va} in {context}")
+    if va < 0 or va >= (1 << 63):
+        raise RuntimeError(f"triage_dispositions.jsonl: out-of-range 64-bit VA {va} in {context}")
     return va
 
 
@@ -1130,6 +1129,13 @@ def load_triage_dispositions(cur: sqlite3.Cursor, rows: list[dict]) -> int:
         ev_ref = _opt_str(row, "evidence_ref", row_label)
         resolved[(art, va)] = (verdict, cluster_ref, sub_id, rationale, ev_ref)
 
+    # Reject any Pass-1 cluster rule that is 100% shadowed by Pass-2 explicit overrides (dead rule).
+    for art, _verdict, cluster_ref, _sub_id, _rationale, _ev_ref, remaining, _ex in cluster_claims:
+        if all((art, va) in seen_explicit_keys for va in remaining):
+            raise RuntimeError(
+                f"triage_dispositions.jsonl: Pass-1 cluster rule {art}:{cluster_ref} is 100% shadowed by Pass-2 explicit overrides"
+            )
+
     for (art, va) in sorted(resolved):
         verdict, cluster_ref, sub_id, rationale, ev_ref = resolved[(art, va)]
         cur.execute(
@@ -1377,7 +1383,7 @@ def main(argv: list[str] | None = None) -> int:
                     total_b = body.get("total_bytes")
                     cur.execute(
                         "UPDATE functions SET end_va = ?, size_bytes = ? WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?",
-                        (end_va + 1 if end_va == start_va else end_va, total_b, art_id, start_va),
+                        (end_va + 1, total_b, art_id, start_va),
                     )
 
             elif op == "procedure_callees" and isinstance(nr, list):
@@ -1741,6 +1747,19 @@ def main(argv: list[str] | None = None) -> int:
                 (f"sample:{fid}", fid, srel, ssz),
             )
 
+    ref_quarantine_dir = (ROOT / "out" / "ref").resolve()
+
+    def _validate_repo_rel_file(rel_path: str, ctx: str) -> Path:
+        p_raw = Path(rel_path)
+        if p_raw.is_absolute():
+            raise RuntimeError(f"Absolute path disallowed in {ctx}: {rel_path}")
+        resolved_p = (ROOT / p_raw).resolve()
+        if resolved_p == ref_quarantine_dir or ref_quarantine_dir in resolved_p.parents:
+            raise RuntimeError(f"Holdout out/ref/ path disallowed in {ctx}: {rel_path}")
+        if not resolved_p.is_relative_to(ROOT.resolve()):
+            raise RuntimeError(f"Path escapes repository root in {ctx}: {rel_path}")
+        return resolved_p
+
     # 6b. Curated binary symbol enrichment (analysis/knowledge/symbols.jsonl)
     # Applied BEFORE claim_support resolution so resolved_detail records recovered names.
     symbols = load_jsonl(KNOWLEDGE_DIR / "symbols.jsonl")
@@ -1749,7 +1768,19 @@ def main(argv: list[str] | None = None) -> int:
     for sym in symbols:
         art = sym["artifact_id"]
         raw_va = sym["va"]
-        va = int(raw_va, 16) if isinstance(raw_va, str) else int(raw_va)
+        if isinstance(raw_va, bool):
+            raise RuntimeError(f"Invalid boolean VA in symbols.jsonl for {art}: {raw_va!r}")
+        if isinstance(raw_va, str):
+            s_va = raw_va.strip()
+            if not s_va.lower().startswith("0x"):
+                raise RuntimeError(f"String VA in symbols.jsonl must use '0x...' hex prefix for {art}: {raw_va!r}")
+            va = int(s_va, 16)
+        elif isinstance(raw_va, int):
+            va = raw_va
+        else:
+            raise RuntimeError(f"Invalid VA type in symbols.jsonl for {art}: {raw_va!r}")
+        if va < 0 or va >= (1 << 63):
+            raise RuntimeError(f"Out-of-range VA in symbols.jsonl for {art}: {raw_va!r}")
         key = (art, va)
         if key in seen_sym_keys:
             raise RuntimeError(f"Duplicate symbol entry in symbols.jsonl: {art}:0x{va:08x}")
@@ -1765,7 +1796,8 @@ def main(argv: list[str] | None = None) -> int:
         impl_refs = sym.get("impl_refs") or []
         for ref in impl_refs:
             rel_file = ref.split("::", 1)[0]
-            if not (ROOT / rel_file).is_file():
+            ref_path = _validate_repo_rel_file(rel_file, f"symbols.jsonl impl_refs ({art}:0x{va:08x})")
+            if not ref_path.is_file():
                 raise RuntimeError(f"Missing impl_ref file in symbols.jsonl for {art}:0x{va:08x}: {rel_file}")
         if impl_refs:
             refs_tag = "impl=[" + ", ".join(impl_refs) + "]"
@@ -1834,7 +1866,7 @@ def main(argv: list[str] | None = None) -> int:
             row = cur.execute("SELECT operation FROM evidence WHERE id = ?", (fact_key,)).fetchone()
             return (1, f"op={row[0]}") if row else (0, "evidence not found")
         if fact_kind == "file":
-            p = ROOT / fact_key
+            p = _validate_repo_rel_file(fact_key, "claim_support(file)")
             return (1, f"size={p.stat().st_size}") if p.is_file() else (0, "file missing")
         if fact_kind == "string":
             art, va_hex = fact_key.split(":", 1)
@@ -1951,6 +1983,9 @@ def main(argv: list[str] | None = None) -> int:
     missing_ont = sorted(actual - documented)
     if missing_ont:
         raise RuntimeError(f"Undocumented tables/views missing from ontology.jsonl: {missing_ont}")
+    stale_ont = sorted(documented - actual)
+    if stale_ont:
+        raise RuntimeError(f"Stale tables/views in ontology.jsonl absent from schema: {stale_ont}")
 
     # 10. Populate FTS5 search index (F5)
     populate_knowledge_fts(cur, unlock_rerbr=unlock_rerbr)
@@ -1971,8 +2006,7 @@ def main(argv: list[str] | None = None) -> int:
     os.replace(TMP_DB_PATH, DB_PATH)
 
     # Print verification report
-    encoded_db = urllib.parse.quote(str(DB_PATH.resolve()), safe="/")
-    vconn = sqlite3.connect(f"file:{encoded_db}?mode=ro", uri=True)
+    vconn = sqlite3.connect(f"{DB_PATH.resolve().as_uri()}?mode=ro", uri=True)
     vconn.execute("PRAGMA query_only = ON;")
     print(f"Built {DB_PATH} ({DB_PATH.stat().st_size / 1e6:.2f} MB)")
     for tbl in [

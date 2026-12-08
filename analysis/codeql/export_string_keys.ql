@@ -29,8 +29,15 @@ int enclosingFnLine(AstNode n) {
   result = 0
 }
 
-from StringLiteralExpr s
-where s.fromSource() and not s.isFromMacroExpansion()
+from LiteralExpr s
+where
+  s.fromSource() and
+  not s.isFromMacroExpansion() and
+  (
+    s instanceof StringLiteralExpr
+    or
+    s.getTextValue().regexpMatch("(?s)^[bc]r?#*\".*\"#*$")
+  )
 select
   s.getLocation().getFile().getRelativePath() as file,
   s.getLocation().getStartLine() as line,

@@ -24,7 +24,6 @@ import argparse
 import os
 import sqlite3
 import sys
-import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -165,8 +164,7 @@ def open_ro(db_path: Path) -> sqlite3.Connection:
     resolved = db_path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"SQLite recovery map not found: {resolved}")
-    encoded = urllib.parse.quote(str(resolved), safe="/")
-    conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON;")
     try:
@@ -483,12 +481,12 @@ def cmd_refs(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     if art:
         hook_cond = (
             "((target_artifact_id = ? AND (target_va = ? OR target_func_va = ?)) "
-            "OR (source_artifact_id = ? AND (handler_va = ? OR source_func_va = ?)))"
+            "OR (source_artifact_id = ? AND (handler_va = ? OR source_func_va = ? OR source_site_va = ?)))"
         )
-        hook_params: list[Any] = [art, va, va, art, va, va, args.limit]
+        hook_params: list[Any] = [art, va, va, art, va, va, va, args.limit]
     else:
-        hook_cond = "(target_va = ? OR target_func_va = ? OR handler_va = ? OR source_func_va = ?)"
-        hook_params = [va, va, va, va, args.limit]
+        hook_cond = "(target_va = ? OR target_func_va = ? OR handler_va = ? OR source_func_va = ? OR source_site_va = ?)"
+        hook_params = [va, va, va, va, va, args.limit]
     hooks = conn.execute(
         f"""
         SELECT id, source_artifact_id, source_func_va, target_artifact_id, target_va,
@@ -593,7 +591,8 @@ def cmd_outline(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         ).fetchall()
         return " | ".join(repr(r["value"][:40]) for r in srows)
 
-    visited: set[int] = set()
+    # Track the shallowest depth at which each node was actually expanded (`args.depth + 1` if seen unexpanded at leaf depth).
+    best_expanded_depth: dict[int, int] = {}
     printed = [0]
 
     def walk(fva: int, depth: int, edge_kind: str) -> None:
@@ -615,10 +614,12 @@ def cmd_outline(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         hint_s = f"  -- {hints}" if hints else ""
         prefix = f"[{edge_kind}] " if depth > 0 else ""
 
-        if fva in visited:
+        prev_depth = best_expanded_depth.get(fva)
+        will_expand = not (depth > 0 and m["in_deg"] > args.max_callers) and depth < args.depth
+        if prev_depth is not None and (not will_expand or prev_depth <= depth):
             print(f"{indent}{prefix}{_fmt_va(fva)} {m['display_name']} [seen]")
             return
-        visited.add(fva)
+        best_expanded_depth[fva] = depth if will_expand else (prev_depth if prev_depth is not None else args.depth + 1)
 
         shared = depth > 0 and m["in_deg"] > args.max_callers
         shared_tag = f" [shared in_deg={m['in_deg']}]" if shared else ""
@@ -627,7 +628,7 @@ def cmd_outline(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
             f"{indent}{prefix}{_fmt_va(fva)} {m['display_name']} "
             f"[{m['coverage_level']} {m['body_bytes']}B {m['bucket'] or '-'}{disp_tag}]{tag}{shared_tag}{hint_s}"
         )
-        if shared or depth >= args.depth:
+        if not will_expand:
             return
 
         edges = conn.execute(
@@ -653,9 +654,9 @@ def cmd_outline(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
 
 def cmd_class(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     art = resolve_artifact(args.artifact)
-    pat = f"%{args.pattern}%"
+    pat = f"%{_like_escape(args.pattern)}%"
     params: list[Any] = [pat, pat]
-    where = "(demangled_name LIKE ? OR raw_mangled LIKE ?)"
+    where = "(demangled_name LIKE ? ESCAPE '\\' OR raw_mangled LIKE ? ESCAPE '\\')"
     if art:
         where += " AND artifact_id = ?"
         params.append(art)
@@ -835,14 +836,20 @@ def cmd_hooks(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         conds.append("(source_artifact_id = ? OR target_artifact_id = ?)")
         params.extend([art, art])
     if args.module:
-        conds.append("source_module_label LIKE ?")
-        params.append(f"%{args.module}%")
+        conds.append("source_module_label LIKE ? ESCAPE '\\'")
+        params.append(f"%{_like_escape(args.module)}%")
     if args.target:
-        tva = parse_va(args.target)
+        t_art, tva = parse_target(args.target)
+        if t_art:
+            conds.append("target_artifact_id = ?")
+            params.append(t_art)
         conds.append("(target_va = ? OR target_func_va = ?)")
         params.extend([tva, tva])
     if args.handler:
-        hva = parse_va(args.handler)
+        h_art, hva = parse_target(args.handler)
+        if h_art:
+            conds.append("source_artifact_id = ?")
+            params.append(h_art)
         conds.append("handler_va = ?")
         params.append(hva)
     where = ("WHERE " + " AND ".join(conds)) if conds else ""
@@ -871,8 +878,9 @@ def cmd_hooks(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
 
 def cmd_strings(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     art = resolve_artifact(args.artifact)
-    params: list[Any] = [f"%{args.pattern}%"]
-    where = "fs.value LIKE ?"
+    esc_pat = f"%{_like_escape(args.pattern)}%"
+    params: list[Any] = [esc_pat]
+    where = "fs.value LIKE ? ESCAPE '\\'"
     if art:
         where += " AND fs.artifact_id = ?"
         params.append(art)
@@ -904,8 +912,8 @@ def cmd_strings(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         return 0
 
     # Fallback: raw strings table if no function xref matched
-    sparams: list[Any] = [f"%{args.pattern}%"]
-    swhere = "value LIKE ?"
+    sparams: list[Any] = [esc_pat]
+    swhere = "value LIKE ? ESCAPE '\\'"
     if art:
         swhere += " AND artifact_id = ?"
         sparams.append(art)

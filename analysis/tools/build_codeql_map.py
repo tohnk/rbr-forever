@@ -78,18 +78,33 @@ _RUST_ESC_MAP = {
     "t": "\t",
     "0": "\0",
 }
-_RUST_ESC_RE = re.compile(r'\\(["\'\\nrt0])')
+_RUST_RAW_STR_RE = re.compile(r'^(?:b|c)?r(#*)"(.*)"\1$', re.DOTALL)
+_RUST_ESC_RE = re.compile(
+    r'\\(?:\r?\n[ \t]*|x([0-9a-fA-F]{2})|u\{([0-9a-fA-F_]{1,6})\}|(["\'\\nrt0]))'
+)
+
+
+def _replace_rust_escape(m: re.Match[str]) -> str:
+    if m.group(1) is not None:
+        return chr(int(m.group(1), 16))
+    if m.group(2) is not None:
+        cp = int(m.group(2).replace("_", ""), 16)
+        return chr(cp) if 0 <= cp <= 0x10FFFF else m.group(0)
+    if m.group(3) is not None:
+        return _RUST_ESC_MAP[m.group(3)]
+    # Line continuation (`\<newline>[ \t]*`) collapses to empty string
+    return ""
 
 
 def unquote_rust_string(raw: str) -> str:
     s = raw.strip()
-    if s.startswith('r#"') and s.endswith('"#') and len(s) >= 5:
-        return s[3:-2]
-    if s.startswith('r"') and s.endswith('"') and len(s) >= 3:
-        return s[2:-1]
+    m_raw = _RUST_RAW_STR_RE.match(s)
+    if m_raw:
+        return m_raw.group(2)
+    if s.startswith(('b"', 'c"')) and s.endswith('"') and len(s) >= 3:
+        return _RUST_ESC_RE.sub(_replace_rust_escape, s[2:-1])
     if s.startswith('"') and s.endswith('"') and len(s) >= 2:
-        inner = s[1:-1]
-        return _RUST_ESC_RE.sub(lambda m: _RUST_ESC_MAP[m.group(1)], inner)
+        return _RUST_ESC_RE.sub(_replace_rust_escape, s[1:-1])
     return s
 
 

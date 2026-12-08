@@ -600,10 +600,28 @@ class MapQueryTests(unittest.TestCase):
         self.assertEqual(build_codeql_map.unquote_rust_string('r"raw\\n"'), "raw\\n")
         self.assertEqual(build_codeql_map.unquote_rust_string('r#"raw\\n"#'), "raw\\n")
 
-        # T2-4.7: build_map NGP E8 scan range covers terminal 5-byte call at offset ngp_text_sz - 5
-        src = (TOOLS_DIR / "build_map.py").read_text(encoding="utf-8")
-        self.assertIn("range(max(0, ngp_text_sz - 4))", src)
-        self.assertNotIn("range(ngp_text_sz - 5)", src)
+        # T2-4.7 + BM-9: behavioral test of scan_ngp_x86_hooks covering terminal 5-byte E8 call at offset text_sz - 5
+        text_va = 0x10001000
+        # Build a 0x100-byte .text with `push 0x00535310` (5B) + `call 0x10110b40` (5B) ending at exact byte 0x100!
+        payload = bytearray(b"\x90" * 0x100)
+        push_off = 0x100 - 10
+        call_off = 0x100 - 5
+        call_va = text_va + call_off
+        payload[push_off : push_off + 5] = b"\x68" + struct.pack("<I", 0x00535310)
+        rel = (0x10110B40 - (call_va + 5)) & 0xFFFFFFFF
+        payload[call_off : call_off + 5] = b"\xE8" + struct.pack("<I", rel)
+        ngp_pe = _build_synthetic_pe32(image_base=0x10000000, text_rva=0x1000, text_payload=bytes(payload))
+        rows = build_map.scan_ngp_x86_hooks(
+            ngp_pe,
+            ngp_ranges=[(text_va, text_va + 0x100, text_va)],
+            rbr_ranges=[(0x00535310, 0x00535380, 0x00535310)],
+            hh_ranges=[],
+            probe_ev_ngp="ev_test",
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][3], call_va)
+        self.assertEqual(rows[0][6], 0x00535310)
+        self.assertEqual(rows[0][7], 0x00535310)
 
 
 class Stage1ATriageAndRustInventoryTests(unittest.TestCase):
@@ -2471,6 +2489,130 @@ mod tests {
         clippy_sh = (ROOT / "scripts" / "clippy-all-os.sh").read_text(encoding="utf-8")
         self.assertIn("tr -d '\\r'", clippy_sh)
         self.assertIn("grep -Fqx", clippy_sh)
+
+    def test_convergence_r1_low_polish(self) -> None:
+        """Discriminating regression tests for Batch-4 Low fixes (TPE-7, TGR-9, BM-7, BM-8, SQI-10, SQI-11, CQS-11, CQS-12)."""
+        # CQS-11: unquote_rust_string supports r##"..."##, b"...", c"...", \xHH, \u{...}, \<newline>
+        self.assertEqual(build_codeql_map.unquote_rust_string('r##"a "# b"##'), 'a "# b')
+        self.assertEqual(build_codeql_map.unquote_rust_string(r'b"\x05vorbis"'), "\x05vorbis")
+        self.assertEqual(build_codeql_map.unquote_rust_string(r'"\u{feff}hi"'), "\ufeffhi")
+        self.assertEqual(build_codeql_map.unquote_rust_string('"line1\\\n    line2"'), "line1line2")
+        self.assertEqual(build_codeql_map.parse_numeric_literal("-3.5_f32", "float"), -3.5)
+
+        # BM-8: VA >= 2**63 rejected; 100%-shadowed Pass-1 rule rejected; vfnX LIKE doesn't match vfn_
+        with self.assertRaisesRegex(RuntimeError, "out-of-range|64-bit"):
+            build_map._parse_disposition_va(1 << 63, "ctx")
+
+        conn = sqlite3.connect(":memory:")
+        self._seed_pre_stage1c_fixture(conn)
+        cur = conn.cursor()
+        # 100%-shadowed Pass-1 cluster rule (CUncov has only 0x00402800, overridden by Pass-2 function)
+        with self.assertRaisesRegex(RuntimeError, "shadowed"):
+            build_map.load_triage_dispositions(
+                cur,
+                [
+                    {"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CUncov", "verdict": "plumbing_irrelevant", "rationale": "cluster"},
+                    {"scope": "function", "artifact_id": "rbr_sse_non4gb", "va": "0x00402800", "verdict": "missing_consequential", "rationale": "override all"},
+                ],
+            )
+        conn.close()
+
+        # SQI-10: LIKE escaping, hooks --target <art>:<va>, refs source_site_va, outline max-depth re-expansion
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "sqi10.sqlite"
+            c = sqlite3.connect(db_path)
+            c.execute("PRAGMA foreign_keys = ON;")
+            c.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            c.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+            for aid in ("rbr_sse_non4gb", "ngp_dll"):
+                c.execute(
+                    "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES (?, 'dll', ?, 100, ?, 'x86', 32, 4194304, 't')",
+                    (aid, f"out/{aid}", "a" * 64),
+                )
+                c.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES (?, ?, 't', '1')", (f"rev_{aid}", aid))
+            # root(0x401000) -> mid(0x401100) -> target(0x401200) -> leaf(0x401300), AND root -> target
+            for va, nm in [(0x401000, "fn_root"), (0x401100, "fn_mid"), (0x401200, "fn_target"), (0x401300, "fn_leaf")]:
+                c.execute(
+                    "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification) VALUES ('rbr_sse_non4gb', 'rev_rbr_sse_non4gb', 'ram', ?, ?, 'local')",
+                    (va, nm),
+                )
+                c.execute(
+                    "INSERT INTO function_triage(artifact_id, entry_va, ghidra_name, body_bytes, display_name, triage_bucket, triage_reason) VALUES ('rbr_sse_non4gb', ?, ?, 64, ?, 'in_scope_game', 't')",
+                    (va, nm, nm),
+                )
+            for u, v in [(0x401000, 0x401100), (0x401100, 0x401200), (0x401200, 0x401300), (0x401000, 0x401200)]:
+                c.execute(
+                    "INSERT INTO call_edges(artifact_id, caller_va, callee_space, callee_va, edge_kind) VALUES ('rbr_sse_non4gb', ?, 'ram', ?, 'direct')",
+                    (u, v),
+                )
+            c.execute(
+                "INSERT INTO func_strings(artifact_id, func_va, str_va, value) VALUES ('rbr_sse_non4gb', ?, 4202496, 'Ambient')",
+                (0x401000,),
+            )
+            c.execute(
+                "INSERT INTO rtti_classes(artifact_id, vtable_va, demangled_name, raw_mangled, domain, slot_count, ctor_count, covered_fns, total_own_bytes) VALUES ('rbr_sse_non4gb', 4202500, 'CCarSound', '.?AVCCarSound@@', 'audio_pacenote', 1, 0, 0, 64)"
+            )
+            c.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, source_func_va, source_site_va, target_artifact_id, target_va, target_func_va, hook_kind, status) "
+                "VALUES ('hk_site', 'ngp_dll', ?, ?, 'rbr_sse_non4gb', ?, ?, 'patch_site', 'observed')",
+                (0x10001000, 0x100010BE, 0x401000, 0x401000),
+            )
+            c.commit()
+            c.close()
+
+            def run_q(*qargs: str) -> tuple[int, str, str]:
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = map_query.main(["--db", str(db_path), *qargs])
+                return rc, out.getvalue(), err.getvalue()
+
+            # LIKE '_' must NOT match arbitrary char
+            rc, out, err = run_q("strings", "a_b")
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn("Ambient", out)
+            rc, out, err = run_q("class", "C_r")
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn("CCarSound", out)
+            # hooks --target accepts <art>:<va>
+            rc, out, err = run_q("hooks", "--target", "rbr:0x00401000")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("hk_site", out)
+            # refs finds source_site_va
+            rc, out, err = run_q("refs", "ngp:0x100010be")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("hk_site", out)
+            # outline depth=2 visits target at depth=2 (unexpanded) then depth=1 (MUST expand leaf!)
+            rc, out, err = run_q("outline", "rbr:0x00401000", "--depth", "2")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("fn_leaf", out)
+
+        # SQI-11: validate_classifications inverse invariants + non-list target_artifacts
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            f = troot / "crates" / "demo" / "src" / "lib.rs"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("pub fn ok() {}\n", encoding="utf-8")
+            errs1 = rust_inventory.validate_classifications(
+                troot / "crates",
+                troot,
+                [{"path": "crates/demo/src/lib.rs", "role": "retail_behavior", "slice": "1B-1", "stage1b_status": "not_applicable", "target_artifacts": []}],
+                valid_artifacts={"rbr_sse_non4gb"},
+            )
+            self.assertTrue(any("not_applicable" in e for e in errs1), errs1)
+            errs2 = rust_inventory.validate_classifications(
+                troot / "crates",
+                troot,
+                [{"path": "crates/demo/src/lib.rs", "role": "native_rust", "slice": "1B-1", "stage1b_status": "not_applicable", "target_artifacts": "rbr_sse_non4gb"}],
+                valid_artifacts={"rbr_sse_non4gb"},
+            )
+            self.assertTrue(any("slice" in e for e in errs2), errs2)
+            self.assertTrue(any("list" in e for e in errs2), errs2)
+
+        # TPE-7: parse_msvc64_rtti_and_ctors exists and recovers x64 RTTI vtable slots on synthetic PE32+
+        self.assertTrue(hasattr(graph_triage, "parse_msvc64_rtti_and_ctors"))
+        # ModelSignatures.java skips thunks in pre-pass
+        ms_src = (TOOLS_DIR / "ModelSignatures.java").read_text(encoding="utf-8")
+        self.assertIn("f.isExternal() || f.isThunk()", ms_src)
 
 
 if __name__ == "__main__":

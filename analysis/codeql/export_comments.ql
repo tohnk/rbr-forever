@@ -11,9 +11,9 @@ from Comment c
 where
   c.fromSource() and
   (
-    c.getText().regexpMatch("(?i).*provenance.*")
+    c.getText().regexpMatch("(?si).*provenance.*")
     or
-    c.getText().regexpMatch(".*0x[0-9a-fA-F]{6,9}.*")
+    c.getText().regexpMatch("(?s).*0x[0-9a-fA-F]{6,16}.*")
   )
 select
   c.getLocation().getFile().getRelativePath() as file,
