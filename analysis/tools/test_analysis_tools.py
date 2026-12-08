@@ -288,7 +288,8 @@ class BuildMapAndCodeQLHelperTests(unittest.TestCase):
 
         self.assertEqual(build_codeql_map.infer_artifact_from_va(0x00535310, ""), "rbr_sse_non4gb")
         self.assertEqual(build_codeql_map.infer_artifact_from_va(0x14000A4F0, ""), "ngpfmod_daemon_x64")
-        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10059FE0, ""), "ngp_dll")
+        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10059FE0, "ngp suspension"), "ngp_dll")
+        self.assertIsNone(build_codeql_map.infer_artifact_from_va(0x10059FE0, ""))
         self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10012000, "rbr_rx btb loader"), "rbr_rx_dll")
         self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10020000, "hedgehog sgc mesh"), "hedgehog3d_dll")
         self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10030000, "locomotion sga bone"), "locomotion_dll")
@@ -532,11 +533,13 @@ class MapQueryTests(unittest.TestCase):
             self.assertEqual(rc_tgt, 0)
             self.assertIn("hk_susp", out_tgt)
 
-            # 6) T1-11.7: build_codeql_map.open_recovery_ro opens RECOVERY_DB strictly read-only
+            # 6) T1-11.7 + CQS-5: build_codeql_map.open_recovery_ro opens strictly read-only with authorizer
             ro_conn = build_codeql_map.open_recovery_ro(db_path)
             try:
-                with self.assertRaises(sqlite3.OperationalError):
+                with self.assertRaises((sqlite3.OperationalError, sqlite3.DatabaseError)):
                     ro_conn.execute("DELETE FROM claims")
+                with self.assertRaises(sqlite3.DatabaseError):
+                    ro_conn.execute("SELECT rerbr_reference FROM subsystems")
             finally:
                 ro_conn.close()
 
@@ -2283,6 +2286,191 @@ mod tests {
             self.assertNotIn("CMenuRescued", out)
             rc, out, err = run_q("frontier", "--kind", "ngp", "--artifact", "rbr")
             self.assertNotEqual(rc, 0)
+
+    def test_convergence_r1_cqs_codeql_and_scripts(self) -> None:
+        """Discriminating regression tests for CQS-1, CQS-3..CQS-10."""
+        import importlib.util
+        import zipfile
+
+        # CQS-1: unified ARTIFACT_ALIASES, fmod 0x180000000, no silent fallback to ngp_dll, mixed-line bare VAs
+        self.assertIs(build_codeql_map.ARTIFACT_ALIASES, map_query.ARTIFACT_ALIASES)
+        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x180012340, ""), "fmod_dll_x64")
+        self.assertIsNone(build_codeql_map.infer_artifact_from_va(0x10059FE0, ""))
+        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10059FE0, "ngp physics"), "ngp_dll")
+        # Unknown explicit prefix must NOT fall through to ngp_dll; known RSF plugins must map accurately; mixed line keeps bare VA
+        anchors = build_codeql_map.extract_comment_va_anchors(
+            "/// Provenance: PaceNote.dll!0x10033870, UnknownMod.dll!0x10012340, RBR!0x004b0140 / 0x004b0200, fmod.dll!0x180010000"
+        )
+        art_vas = {(a, v) for a, v, _ in anchors}
+        self.assertIn(("pacenote_dll", 0x10033870), art_vas)
+        self.assertNotIn(("ngp_dll", 0x10012340), art_vas)
+        self.assertNotIn(("ngp_dll", 0x10033870), art_vas)
+        self.assertIn(("rbr_sse_non4gb", 0x004B0140), art_vas)
+        self.assertIn(("rbr_sse_non4gb", 0x004B0200), art_vas)
+        self.assertIn(("fmod_dll_x64", 0x180010000), art_vas)
+
+        # CQS-7: parse_numeric_literal must NOT strip f32/f64 from hex integers
+        self.assertEqual(build_codeql_map.parse_numeric_literal("0x10f32", "int"), float(0x10F32))
+        self.assertEqual(build_codeql_map.parse_numeric_literal("0xf32", "int"), float(0xF32))
+        self.assertEqual(build_codeql_map.parse_numeric_literal("0x0040f64", "int"), float(0x0040F64))
+
+        # CQS-4: collect_real_lsp_keys parses named sub-block `Bendable_01_NGP ("..."` and strips `;` comments
+        lsp_counts = build_codeql_map.parse_lsp_keys_from_text(
+            '; Commented_NGP 1.0\nBendable_01_NGP ("Bendable_01_NGP"\n  Key_NGP 2.5 ; FakeInComment_NGP 9\n)\n'
+        )
+        self.assertIn("Bendable_01_NGP", lsp_counts)
+        self.assertIn("Key_NGP", lsp_counts)
+        self.assertNotIn("Commented_NGP", lsp_counts)
+        self.assertNotIn("FakeInComment_NGP", lsp_counts)
+
+        # CQS-5: open_recovery_ro enforces quarantine metadata, authorizer, and out/ref/ path guard
+        with tempfile.TemporaryDirectory() as tmp:
+            unredacted = Path(tmp) / "unredacted.sqlite"
+            c = sqlite3.connect(unredacted)
+            c.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            c.commit()
+            c.close()
+            with self.assertRaises(sqlite3.DatabaseError):
+                build_codeql_map.open_recovery_ro(unredacted)
+            with self.assertRaises((PermissionError, sqlite3.DatabaseError)):
+                build_codeql_map.open_recovery_ro(ROOT / "out" / "ref" / "anything.sqlite")
+
+        # CQS-6 + CQS-8 + CQS-4 dynamic diff template + is_test handling in _run_two_way_audit_impl
+        with tempfile.TemporaryDirectory() as tmp:
+            ours_p = Path(tmp) / "ours.sqlite"
+            rec_p = Path(tmp) / "rec.sqlite"
+            rep_p = Path(tmp) / "rep.json"
+
+            # Build minimal quarantined recovery DB
+            rc = sqlite3.connect(rec_p)
+            rc.execute("PRAGMA foreign_keys = ON;")
+            rc.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            rc.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+            for aid in ("ngp_dll", "rbr_sse_non4gb"):
+                rc.execute(
+                    "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES (?, 'dll', ?, 100, ?, 'x86', 32, 268435456, 't')",
+                    (aid, f"out/{aid}", "a" * 64),
+                )
+                rc.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES (?, ?, 't', '1')", (f"rev_{aid}", aid))
+            rc.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES ('physics_ngp', 'Phys', 1, 'd')")
+            # Handler 0x100ee0b0 is native L4 with word "async" in notes (MUST NOT be non_native!)
+            rc.execute(
+                "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, end_va, size_bytes, name, classification, subsystem_id, coverage_level, notes) "
+                "VALUES ('ngp_dll', 'rev_ngp_dll', 'ram', ?, ?, 256, 'ngp_engine_fire_signal_async', 'local', 'physics_ngp', 'L4', 'Native Rust async signal bridge | impl=[crates/rbr-physics/src/a.rs]')",
+                (0x100EE0B0, 0x100EE1B0),
+            )
+            rc.execute(
+                "INSERT INTO function_triage(artifact_id, entry_va, ghidra_name, body_bytes, display_name, inferred_subsystem, triage_bucket, triage_reason) "
+                "VALUES ('ngp_dll', ?, 'FUN_100ee0b0', 256, 'ngp_engine_fire_signal_async', 'physics_ngp', 'in_scope_game', 'curated_L4')",
+                (0x100EE0B0,),
+            )
+            rc.execute(
+                "INSERT INTO function_ranges(artifact_id, start_va, end_va, entry_va) VALUES ('ngp_dll', ?, ?, ?)",
+                (0x100EE0B0, 0x100EE1B0, 0x100EE0B0),
+            )
+            rc.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, source_func_va, target_artifact_id, target_va, handler_va, hook_kind, status) "
+                "VALUES ('hk_async', 'ngp_dll', ?, 'rbr_sse_non4gb', ?, ?, 'call_patch', 'verified')",
+                (0x100F49D0, 0x00401000, 0x100EE0B0),
+            )
+            rc.commit()
+            rc.close()
+
+            # Build minimal ours.sqlite with test-only anchor vs mid-function prod anchor + new DiffMap template
+            oc = sqlite3.connect(ours_p)
+            oc.executescript(
+                """
+                CREATE TABLE crates(name TEXT PRIMARY KEY, file_count INT, fn_count INT, type_count INT);
+                CREATE TABLE functions(id INTEGER PRIMARY KEY, crate TEXT, file TEXT, start_line INT, end_line INT, name TEXT, impl_target TEXT, qual_name TEXT, visibility TEXT, is_test INT);
+                CREATE TABLE types(id INTEGER PRIMARY KEY, crate TEXT, file TEXT, start_line INT, end_line INT, kind TEXT, name TEXT, member_count INT);
+                CREATE TABLE call_edges(caller_crate TEXT, caller_file TEXT, caller_line INT, caller_name TEXT, callee_crate TEXT, callee_file TEXT, callee_line INT, callee_name TEXT, call_line INT);
+                CREATE TABLE string_keys(crate TEXT, file TEXT, line INT, fn_name TEXT, fn_line INT, raw_literal TEXT, value TEXT);
+                CREATE TABLE numeric_constants(crate TEXT, file TEXT, line INT, fn_name TEXT, fn_line INT, kind TEXT, raw_literal TEXT, numeric_val REAL);
+                CREATE TABLE va_anchors(crate TEXT, file TEXT, line INT, fn_name TEXT, artifact_id TEXT, va INT, va_hex TEXT, anchor_kind TEXT, raw_comment TEXT);
+                INSERT INTO crates VALUES ('rbr-viewer', 1, 2, 0), ('rbr-formats', 1, 1, 0);
+                INSERT INTO functions VALUES (1, 'rbr-viewer', 'crates/rbr-viewer/src/main.rs', 1, 10, 'prod_fn', '', 'prod_fn', 'pub', 0);
+                INSERT INTO functions VALUES (2, 'rbr-viewer', 'crates/rbr-viewer/src/main.rs', 20, 30, 'inline_test_fn', '', 'inline_test_fn', 'private', 1);
+                INSERT INTO functions VALUES (3, 'rbr-formats', 'crates/rbr-formats/src/setup.rs', 1, 10, 'parse', '', 'parse', 'pub', 0);
+                INSERT INTO string_keys VALUES ('rbr-formats', 'crates/rbr-formats/src/setup.rs', 2, 'parse', 1, '"Center"', 'Center');
+                INSERT INTO string_keys VALUES ('rbr-formats', 'crates/rbr-formats/src/setup.rs', 3, 'parse', 1, '"{prefix}DiffMapLockPctMin_NGP"', '{prefix}DiffMapLockPctMin_NGP');
+                INSERT INTO string_keys VALUES ('rbr-formats', 'crates/rbr-formats/tests/t.rs', 4, 'test_fn', 1, '"TestOnlyKey_NGP"', 'TestOnlyKey_NGP');
+                INSERT INTO va_anchors VALUES ('rbr-viewer', 'crates/rbr-viewer/src/main.rs', 5, 'prod_fn', 'ngp_dll', 269410512, '0x100ee0d0', 'qualified_comment', 'NGP!0x100ee0d0');
+                INSERT INTO va_anchors VALUES ('rbr-viewer', 'crates/rbr-viewer/src/main.rs', 25, 'inline_test_fn', 'ngp_dll', 269410480, '0x100ee0b0', 'qualified_comment', 'NGP!0x100ee0b0');
+                """
+            )
+            oc.commit()
+            oc.close()
+
+            oc_ro = sqlite3.connect(ours_p)
+            rc_ro = build_codeql_map.open_recovery_ro(rec_p)
+            out_buf = io.StringIO()
+            with mock.patch.object(
+                build_codeql_map,
+                "collect_real_lsp_keys",
+                return_value={"CenterDiffMapLockPctMin_NGP": 10, "TestOnlyKey_NGP": 5},
+            ):
+                with redirect_stdout(out_buf):
+                    build_codeql_map._run_two_way_audit_impl(oc_ro, rc_ro, rep_p)
+            oc_ro.close()
+            rc_ro.close()
+
+            rep = json.loads(rep_p.read_text(encoding="utf-8"))
+            # CQS-6: 0x100ee0b0 must NOT be classified non_native (and mid-fn prod anchor 0x100ee0d0 anchors it!)
+            self.assertEqual(len(rep["handlers_non_native"]), 0)
+            self.assertEqual(len(rep["handlers_anchored"]), 1)
+            # CQS-4: {prefix}DiffMapLockPctMin_NGP resolves CenterDiffMapLockPctMin_NGP; TestOnlyKey_NGP in /tests/ is excluded
+            self.assertEqual(rep["ngp_lsp_keys_present"], 1)
+            missing_names = [k for k, _ in rep["ngp_lsp_keys_missing"]]
+            self.assertNotIn("CenterDiffMapLockPctMin_NGP", missing_names)
+            self.assertIn("TestOnlyKey_NGP", missing_names)
+            # CQS-8: rbr-viewer appears in non-test anchor breakdown with anchored_fns=1 (excluding inline_test_fn)
+            self.assertIn("rbr-viewer", out_buf.getvalue())
+            self.assertIn("non_test_fns=   1  anchored_fns=  1", out_buf.getvalue())
+
+        # CQS-3 + CQS-10: scripts/unpack_rsf.py rejects traversal, absolute/drive paths, symlinks, non-contiguous splits
+        spec = importlib.util.spec_from_file_location("unpack_rsf", ROOT / "scripts" / "unpack_rsf.py")
+        assert spec and spec.loader
+        unpack_rsf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(unpack_rsf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # Symlink zip entry rejected before extraction
+            bad_sym_zip = t / "sym.zip"
+            with zipfile.ZipFile(bad_sym_zip, "w") as zf:
+                zi = zipfile.ZipInfo("evil_link.dll")
+                zi.create_system = 3
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, "/etc/passwd")
+            with self.assertRaisesRegex(RuntimeError, "symlink|unsafe"):
+                unpack_rsf.validate_archive_entries(bad_sym_zip)
+
+            # Traversal and Windows drive path rejected
+            bad_trav_zip = t / "trav.zip"
+            with zipfile.ZipFile(bad_trav_zip, "w") as zf:
+                zf.writestr("../escape.dll", b"x")
+            with self.assertRaisesRegex(RuntimeError, "unsafe|traversal"):
+                unpack_rsf.validate_archive_entries(bad_trav_zip)
+
+            bad_drv_zip = t / "drv.zip"
+            with zipfile.ZipFile(bad_drv_zip, "w") as zf:
+                zf.writestr("C:\\Windows\\evil.dll", b"x")
+            with self.assertRaisesRegex(RuntimeError, "unsafe|absolute|drive"):
+                unpack_rsf.validate_archive_entries(bad_drv_zip)
+
+            # Non-contiguous split parts (001, 003) rejected
+            src_d = t / "src"
+            src_d.mkdir()
+            (src_d / "rbr_install.7z.001").write_bytes(b"a")
+            (src_d / "rbr_install.7z.003").write_bytes(b"c")
+            with mock.patch.object(unpack_rsf, "SRC_DIR", src_d), mock.patch.object(unpack_rsf, "TMP_DIR", t / "tmp"):
+                with self.assertRaisesRegex(RuntimeError, "contiguous|missing"):
+                    unpack_rsf.assemble_split_rbr_install()
+
+        # CQS-9: clippy-all-os.sh strips CR from rustc/rustup output and uses grep -Fqx
+        clippy_sh = (ROOT / "scripts" / "clippy-all-os.sh").read_text(encoding="utf-8")
+        self.assertIn("tr -d '\\r'", clippy_sh)
+        self.assertIn("grep -Fqx", clippy_sh)
 
 
 if __name__ == "__main__":

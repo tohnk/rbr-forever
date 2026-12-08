@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-HOST_TRIPLE="$(rustc -vV | awk '/^host: / { print $2 }')"
+HOST_TRIPLE="$(rustc -vV | tr -d '\r' | awk '/^host: / { print $2 }')"
 REQUIRED_TARGETS=(
   "aarch64-apple-darwin"
   "x86_64-unknown-linux-gnu"
@@ -42,14 +42,14 @@ cargo clippy --workspace --lib --bins --all-features -- -D warnings -D unused-cr
 
 INSTALLED_TARGETS=""
 if command -v rustup >/dev/null 2>&1; then
-  INSTALLED_TARGETS="$(rustup target list --installed)"
+  INSTALLED_TARGETS="$(rustup target list --installed | tr -d '\r')"
 fi
 
 for target in "${REQUIRED_TARGETS[@]}"; do
   if [[ "$target" == "$HOST_TRIPLE" ]]; then
     continue
   fi
-  if ! grep -qx "$target" <<<"$INSTALLED_TARGETS"; then
+  if ! grep -Fqx "$target" <<<"$INSTALLED_TARGETS"; then
     echo "ERROR: required cross-target '${target}' is not installed." >&2
     echo "Install it with: rustup target add ${target}" >&2
     exit 1

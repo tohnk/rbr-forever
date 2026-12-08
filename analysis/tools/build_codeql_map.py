@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build a reverse-direction CodeQL -> SQLite source map and run a 2-way self-audit
-against analysis/recovery/index.sqlite (zero rerbr access in default --target ours mode).
+against analysis/recovery/index.sqlite (strictly read-only and rerbr-quarantined).
 
 Usage:
   python3 analysis/tools/build_codeql_map.py [--rebuild-db] [--report-json out/codeql/audit_report.json]
@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import json
 import os
@@ -16,21 +17,28 @@ import re
 import sqlite3
 import subprocess
 import sys
-import urllib.parse
 import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+ROOT = TOOLS_DIR.parent.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import map_query  # noqa: E402
+
 CODEQL_DIR = ROOT / "analysis" / "codeql"
 OUT_CODEQL = ROOT / "out" / "codeql"
 RECOVERY_DB = ROOT / "analysis" / "recovery" / "index.sqlite"
 GAME_DIR = ROOT / "out" / "rbr_game"
+REF_DIR = (ROOT / "out" / "ref").resolve()
 
 
 def default_recovery_db() -> Path:
     env_db = os.environ.get("RBR_RECOVERY_DB", "").strip()
     return Path(env_db) if env_db else RECOVERY_DB
+
 
 QUERIES = [
     ("functions", "export_functions.ql"),
@@ -41,30 +49,12 @@ QUERIES = [
     ("comments", "export_comments.ql"),
 ]
 
-ARTIFACT_ALIASES = {
-    "rbr_sse_non4gb": "rbr_sse_non4gb",
-    "rbr": "rbr_sse_non4gb",
-    "richardburnsrally_sse.exe": "rbr_sse_non4gb",
-    "ngp_dll": "ngp_dll",
-    "ngp": "ngp_dll",
-    "ngp.dll": "ngp_dll",
-    "hedgehog3d_dll": "hedgehog3d_dll",
-    "hh": "hedgehog3d_dll",
-    "hedgehog3d.dll": "hedgehog3d_dll",
-    "locomotion_dll": "locomotion_dll",
-    "locomotion.dll": "locomotion_dll",
-    "rbr_rx_dll": "rbr_rx_dll",
-    "rbr_rx.dll": "rbr_rx_dll",
-    "rx": "rbr_rx_dll",
-    "ngpfmod_daemon_x64": "ngpfmod_daemon_x64",
-    "ngpfmoddaemon.exe": "ngpfmod_daemon_x64",
-    "fmod_dll_x64": "fmod_dll_x64",
-}
+ARTIFACT_ALIASES: dict[str, str] = map_query.ARTIFACT_ALIASES
 
 RE_PROV_PAIR = re.compile(
-    r"\b([A-Za-z0-9_.]+)\s*(?::|!)\s*0x([0-9a-fA-F]{6,9})\b"
+    r"\b([A-Za-z0-9_.]+)\s*(?::|!)\s*0x([0-9a-fA-F]{6,16})\b"
 )
-RE_RAW_HEX = re.compile(r"\b0x([0-9a-fA-F]{6,9})\b")
+RE_RAW_HEX = re.compile(r"\b0x([0-9a-fA-F]{6,16})\b")
 
 
 def run(cmd: list[str], cwd: Path | None = None) -> None:
@@ -103,40 +93,136 @@ def unquote_rust_string(raw: str) -> str:
     return s
 
 
+_INT_SUFFIXES = ("u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "u128", "i128", "usize", "isize")
+_FLOAT_SUFFIXES = ("f32", "f64")
+
+
 def parse_numeric_literal(raw: str, kind: str) -> float | None:
     s = raw.strip().replace("_", "")
-    for suf in ("f32", "f64", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "u128", "i128", "usize", "isize"):
-        if s.endswith(suf):
-            s = s[: -len(suf)]
-            break
+    sign = 1.0
+    if s.startswith("-"):
+        sign = -1.0
+        s = s[1:].strip()
+    is_radix_int = s.startswith(("0x", "0X", "0b", "0B", "0o", "0O"))
+    if kind == "float" and not is_radix_int:
+        for suf in _FLOAT_SUFFIXES:
+            if s.endswith(suf):
+                s = s[: -len(suf)]
+                break
+    else:
+        for suf in _INT_SUFFIXES:
+            if s.endswith(suf):
+                s = s[: -len(suf)]
+                break
     try:
-        if kind == "float":
-            return float(s)
+        if kind == "float" and not is_radix_int:
+            return sign * float(s)
         if s.startswith(("0x", "0X")):
-            return float(int(s, 16))
+            return sign * float(int(s, 16))
         if s.startswith(("0b", "0B")):
-            return float(int(s, 2))
+            return sign * float(int(s, 2))
         if s.startswith(("0o", "0O")):
-            return float(int(s, 8))
-        return float(int(s, 10))
+            return sign * float(int(s, 8))
+        return sign * float(int(s, 10))
     except ValueError:
         return None
 
 
+_DLL_32_ARTIFACTS: frozenset[str] = frozenset(
+    {
+        "ngp_dll",
+        "hedgehog3d_dll",
+        "locomotion_dll",
+        "rbr_rx_dll",
+        "pacenote_dll",
+        "rbrhud_dll",
+        "rbrcountdown_dll",
+        "rbrcontrols_dll",
+        "rsfstub_dll",
+    }
+)
+
+
+def _artifact_compatible_with_va(art: str, va: int) -> bool:
+    if 0x180000000 <= va <= 0x18FFFFFFF:
+        return art == "fmod_dll_x64"
+    if 0x140000000 <= va <= 0x14FFFFFFF:
+        return art == "ngpfmod_daemon_x64"
+    if 0x00400000 <= va <= 0x00800000:
+        return art in ("rbr_sse_non4gb", "rbr_sse_4gb", "rbr_sse_4gb_sm3")
+    if 0x10000000 <= va <= 0x10FFFFFF:
+        return art in _DLL_32_ARTIFACTS
+    return False
+
+
 def infer_artifact_from_va(va: int, text_low: str) -> str | None:
+    if 0x180000000 <= va <= 0x18FFFFFFF:
+        return "fmod_dll_x64"
     if 0x140000000 <= va <= 0x14FFFFFFF:
         return "ngpfmod_daemon_x64"
     if 0x00400000 <= va <= 0x00800000:
         return "rbr_sse_non4gb"
-    if 0x10000000 <= va <= 0x102FFFFF:
+    if 0x10000000 <= va <= 0x10FFFFFF:
         if "rbr_rx" in text_low or "btb" in text_low or "rxtrack" in text_low:
             return "rbr_rx_dll"
-        if "hedgehog" in text_low or "sgc" in text_low or "lbs" in text_low:
+        if "hedgehog" in text_low or "hh3d" in text_low or "sgc" in text_low or "lbs" in text_low:
             return "hedgehog3d_dll"
         if "locomotion" in text_low or "sga" in text_low:
             return "locomotion_dll"
-        return "ngp_dll"
+        if "pacenote" in text_low:
+            return "pacenote_dll"
+        if "rbrhud" in text_low:
+            return "rbrhud_dll"
+        if "rbrcontrols" in text_low:
+            return "rbrcontrols_dll"
+        if "rbrcountdown" in text_low:
+            return "rbrcountdown_dll"
+        if "rsfstub" in text_low:
+            return "rsfstub_dll"
+        if "ngp" in text_low:
+            return "ngp_dll"
+        # Ambiguous 0x10000000-base DLL VA without explicit DLL context: never default to ngp_dll.
+        return None
     return None
+
+
+def extract_comment_va_anchors(text: str) -> list[tuple[str, int, str]]:
+    """Extract `(artifact_id, va, anchor_kind)` triples from a comment, preserving mixed-line bare VAs
+    while never letting unknown explicit `<prefix>!0x...` tokens fall through to `ngp_dll`."""
+    text_low = text.lower()
+    is_prov = "provenance:" in text_low
+    matched_vas: list[tuple[str, int, str]] = []
+    covered_spans: list[tuple[int, int]] = []
+    known_art_positions: list[tuple[int, str]] = []
+
+    for m in RE_PROV_PAIR.finditer(text):
+        covered_spans.append((m.start(), m.end()))
+        art_raw = m.group(1).lower()
+        art = ARTIFACT_ALIASES.get(art_raw)
+        if not art:
+            # Explicit unknown prefix: cover span so RE_RAW_HEX will NOT misattribute it.
+            continue
+        va = int(m.group(2), 16)
+        kind = "provenance_tag" if is_prov else "qualified_comment"
+        matched_vas.append((art, va, kind))
+        known_art_positions.append((m.end(), art))
+
+    for m in RE_RAW_HEX.finditer(text):
+        ms, me = m.start(), m.end()
+        if any(cs <= ms and me <= ce for cs, ce in covered_spans):
+            continue
+        va = int(m.group(1), 16)
+        # Prefer the most recent preceding explicit artifact on this line if address-band compatible.
+        art: str | None = None
+        for pos, k_art in reversed(known_art_positions):
+            if pos <= ms and _artifact_compatible_with_va(k_art, va):
+                art = k_art
+                break
+        if art is None:
+            art = infer_artifact_from_va(va, text_low)
+        if art:
+            matched_vas.append((art, va, "inline_va"))
+    return matched_vas
 
 
 def sync_ours_source() -> Path:
@@ -325,7 +411,11 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path) -> None:
             impl_t = r["impl_target"]
             qual = f"{impl_t}::{name}" if impl_t else name
             vis = r["visibility"]
-            is_test = 1 if ("/tests/" in rel or rel.endswith("_test.rs")) else 0
+            raw_is_test = r.get("is_test")
+            if raw_is_test is not None and str(raw_is_test).strip() != "":
+                is_test = 1 if int(raw_is_test) != 0 else 0
+            else:
+                is_test = 1 if ("/tests/" in rel or rel.endswith("_test.rs")) else 0
             rows.append((crate, rel, sline, eline, name, impl_t, qual, vis, is_test))
             crate_files[crate].add(rel)
             crate_fns[crate] += 1
@@ -454,26 +544,8 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path) -> None:
             crate = infer_crate(rel)
             line = int(r["line"])
             text = r["text"]
-            text_low = text.lower()
-            is_prov = "provenance:" in text_low
             fn_name = resolve_fn_for_comment(rel, line)
-
-            matched_vas: list[tuple[str, int, str]] = []
-            for m in RE_PROV_PAIR.finditer(text):
-                art_raw = m.group(1).lower()
-                art = ARTIFACT_ALIASES.get(art_raw)
-                if not art:
-                    continue
-                va = int(m.group(2), 16)
-                kind = "provenance_tag" if is_prov else "qualified_comment"
-                matched_vas.append((art, va, kind))
-
-            if not matched_vas:
-                for m in RE_RAW_HEX.finditer(text):
-                    va = int(m.group(1), 16)
-                    art = infer_artifact_from_va(va, text_low)
-                    if art:
-                        matched_vas.append((art, va, "inline_va"))
+            matched_vas = extract_comment_va_anchors(text)
 
             for art, va, kind in matched_vas:
                 key = (rel, line, art, va)
@@ -500,17 +572,42 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path) -> None:
     print(f"Built {out_db} ({out_db.stat().st_size / (1024 * 1024):.2f} MB)", flush=True)
 
 
+def _strip_lsp_comment(line: str) -> str:
+    """Strip `;` comments from a `.lsp` line outside double-quoted strings."""
+    in_str = False
+    for i, ch in enumerate(line):
+        if ch == '"':
+            in_str = not in_str
+        elif ch == ";" and not in_str:
+            return line[:i]
+    return line
+
+
+def parse_lsp_keys_from_text(text: str) -> dict[str, int]:
+    """Count uncommented `.lsp` keys (including `(Key ...`, `Key val`, and named sub-blocks `Block ("..."`)."""
+    key_counts: Counter[str] = Counter()
+    re_key = re.compile(r"^\s*\(\s*([A-Za-z][A-Za-z0-9_]*)\b")
+    re_kv = re.compile(r'^\s*([A-Za-z][A-Za-z0-9_]*)\s+[-0-9."(]')
+    for raw_line in text.splitlines():
+        line = _strip_lsp_comment(raw_line)
+        if not line.strip():
+            continue
+        m = re_key.match(line)
+        if m:
+            key_counts[m.group(1)] += 1
+            continue
+        m = re_kv.match(line)
+        if m:
+            key_counts[m.group(1)] += 1
+    return dict(key_counts)
+
+
 def collect_real_lsp_keys() -> dict[str, int]:
     """Scan all real .lsp files in out/rbr_game/physics.rbz and Physics/ to count keys."""
     key_counts: Counter[str] = Counter()
-    re_key = re.compile(r'^\s*\(\s*([A-Za-z][A-Za-z0-9_]*)\b', re.MULTILINE)
-    re_kv = re.compile(r'^\s*([A-Za-z][A-Za-z0-9_]*)\s+[-0-9."]', re.MULTILINE)
 
     def scan_text(text: str) -> None:
-        for m in re_key.finditer(text):
-            key_counts[m.group(1)] += 1
-        for m in re_kv.finditer(text):
-            key_counts[m.group(1)] += 1
+        key_counts.update(parse_lsp_keys_from_text(text))
 
     phys_rbz = GAME_DIR / "physics.rbz"
     if phys_rbz.is_file():
@@ -535,14 +632,11 @@ def collect_real_lsp_keys() -> dict[str, int]:
 
 
 def open_recovery_ro(db_path: Path | None = None) -> sqlite3.Connection:
-    """Open the recovery map strictly read-only (`?mode=ro` + `PRAGMA query_only = ON`)."""
+    """Open the recovery map strictly read-only, rejecting `out/ref/` and enforcing quarantine + authorizer."""
     resolved = (db_path if db_path is not None else default_recovery_db()).resolve()
-    if not resolved.is_file():
-        raise FileNotFoundError(f"SQLite recovery map not found: {resolved}")
-    encoded = urllib.parse.quote(str(resolved), safe="/")
-    conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)
-    conn.execute("PRAGMA query_only = ON;")
-    return conn
+    if resolved == REF_DIR or REF_DIR in resolved.parents:
+        raise PermissionError(f"Refusing to open holdout path under out/ref/: {resolved}")
+    return map_query.open_ro(resolved)
 
 
 def run_two_way_audit(ours_db: Path, report_json: Path | None) -> None:
@@ -566,14 +660,67 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
     for row in oc.execute("SELECT name, file_count, fn_count, type_count FROM crates ORDER BY name"):
         print(f"  {row[0]:16s} files={row[1]:3d}  fns={row[2]:4d}  types={row[3]:3d}")
 
-    ours_anchors = set(
-        oc.execute("SELECT artifact_id, va FROM va_anchors").fetchall()
+    # Restrict anchors to production code (exclude `/tests/`, `_test.rs`, and `is_test = 1` functions).
+    prod_anchor_rows = oc.execute(
+        """
+        SELECT DISTINCT va.artifact_id, va.va, va.file, va.fn_name
+        FROM va_anchors va
+        WHERE va.file NOT LIKE '%/tests/%'
+          AND va.file NOT LIKE '%_test.rs'
+          AND NOT EXISTS (
+              SELECT 1 FROM functions fn
+              WHERE fn.file = va.file
+                AND (fn.qual_name = va.fn_name OR fn.name = va.fn_name)
+                AND fn.is_test = 1
+          )
+        """
+    ).fetchall()
+
+    # Load exact non-overlapping function ranges from recovery DB so mid-function prod anchors map to owning entry_va.
+    has_fn_ranges = (
+        rc.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='function_ranges'").fetchone()
+        is not None
     )
+    fn_ranges_by_art: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
+    if has_fn_ranges:
+        for a, rs, re_, entry in rc.execute(
+            "SELECT artifact_id, start_va, end_va, entry_va FROM function_ranges ORDER BY artifact_id, start_va"
+        ):
+            fn_ranges_by_art[a].append((int(rs), int(re_), int(entry)))
+    else:
+        for a, eva, end_va in rc.execute(
+            "SELECT artifact_id, entry_va, end_va FROM functions WHERE address_space = 'ram' AND end_va IS NOT NULL ORDER BY artifact_id, entry_va"
+        ):
+            fn_ranges_by_art[a].append((int(eva), int(end_va), int(eva)))
+
+    def resolve_anchor_entry(art: str, va: int) -> int:
+        rngs = fn_ranges_by_art.get(art)
+        if not rngs:
+            return va
+        idx = bisect.bisect_right(rngs, (va, 1 << 63, 1 << 63)) - 1
+        if idx >= 0 and rngs[idx][0] <= va < rngs[idx][1]:
+            return rngs[idx][2]
+        return va
+
+    ours_anchors: set[tuple[str, int]] = set()
     ours_anchor_files: dict[tuple[str, int], list[str]] = defaultdict(list)
-    for art, va, rel, fn_name in oc.execute(
-        "SELECT DISTINCT artifact_id, va, file, fn_name FROM va_anchors"
-    ):
-        ours_anchor_files[(art, va)].append(f"{rel}::{fn_name}")
+    for art, va, rel, fn_name in prod_anchor_rows:
+        va_int = int(va)
+        ours_anchors.add((art, va_int))
+        ours_anchor_files[(art, va_int)].append(f"{rel}::{fn_name}")
+        entry_va = resolve_anchor_entry(art, va_int)
+        if entry_va != va_int:
+            ours_anchors.add((art, entry_va))
+            ours_anchor_files[(art, entry_va)].append(f"{rel}::{fn_name}")
+
+    has_dispositions = (
+        rc.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='triage_dispositions'").fetchone()
+        is not None
+    )
+    disp_verdict_map: dict[tuple[str, int], str] = {}
+    if has_dispositions:
+        for a, eva, vd in rc.execute("SELECT artifact_id, entry_va, verdict FROM triage_dispositions"):
+            disp_verdict_map[(a, int(eva))] = vd
 
     print("\n=== 2-WAY DIFF: BINARY HOOK HANDLERS (NGP.dll & rbr_rx.dll) ===")
     hooks = rc.execute(
@@ -585,7 +732,9 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
                f.name, f.coverage_level, f.subsystem_id, f.notes
         FROM binary_hooks bh
         LEFT JOIN functions f
-          ON f.artifact_id = bh.source_artifact_id AND f.entry_va = bh.handler_va
+          ON f.artifact_id = bh.source_artifact_id
+         AND f.address_space = 'ram'
+         AND f.entry_va = bh.handler_va
         WHERE bh.source_artifact_id IN ('ngp_dll', 'rbr_rx_dll')
           AND bh.handler_va IS NOT NULL
         GROUP BY bh.source_artifact_id, bh.hook_kind, bh.handler_va
@@ -601,13 +750,11 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
         art, kind, hva, mods, tcnt, first_t, fname, cov, subsys, notes = row
         in_ours = (art, hva) in ours_anchors
         in_syms = cov in ("L3", "L4")
+        disp_v = disp_verdict_map.get((art, int(hva)), "")
         notes_low = (notes or "").lower()
-        is_non_native = in_syms and (
-            "non-native:" in notes_low
-            or "subsumed:" in notes_low
-            or "d3d9" in notes_low
-            or "async" in notes_low
-            or "win32" in notes_low
+        is_non_native = (
+            (in_syms and ("non-native:" in notes_low or "subsumed:" in notes_low))
+            or disp_v in ("plumbing_irrelevant", "out_of_scope")
         )
         rec = {
             "artifact_id": art,
@@ -619,6 +766,7 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
             "symbol_name": fname or "",
             "coverage": cov or "L0",
             "subsystem": subsys or "",
+            "disposition": disp_v,
             "ours_refs": ours_anchor_files.get((art, hva), []),
             "notes": (notes or "")[:140],
         }
@@ -626,7 +774,7 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
             anchored_handlers.append(rec)
         elif is_non_native:
             non_native_handlers.append(rec)
-        elif in_syms:
+        elif in_syms or disp_v == "ported_unlogged":
             symbol_only_handlers.append(rec)
         else:
             unmapped_handlers.append(rec)
@@ -653,7 +801,9 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
                f.name, f.coverage_level
         FROM binary_hooks bh
         LEFT JOIN functions f
-          ON f.artifact_id = bh.source_artifact_id AND f.entry_va = bh.source_func_va
+          ON f.artifact_id = bh.source_artifact_id
+         AND f.address_space = 'ram'
+         AND f.entry_va = bh.source_func_va
         WHERE bh.source_artifact_id = 'ngp_dll' AND bh.hook_kind = 'unresolved_dynamic'
         GROUP BY bh.target_artifact_id, bh.source_func_va, bh.source_module_label
         ORDER BY site_cnt DESC
@@ -681,7 +831,21 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
     lsp_keys = collect_real_lsp_keys()
     ours_str_raw = {
         row[0]
-        for row in oc.execute("SELECT DISTINCT value FROM string_keys WHERE crate IN ('rbr-physics','rbr-formats')")
+        for row in oc.execute(
+            """
+            SELECT DISTINCT sk.value
+            FROM string_keys sk
+            WHERE sk.crate IN ('rbr-physics', 'rbr-formats')
+              AND sk.file NOT LIKE '%/tests/%'
+              AND sk.file NOT LIKE '%_test.rs'
+              AND NOT EXISTS (
+                  SELECT 1 FROM functions fn
+                  WHERE fn.file = sk.file
+                    AND fn.start_line = sk.fn_line
+                    AND fn.is_test = 1
+              )
+            """
+        )
     }
     ours_str_low = {s.lower() for s in ours_str_raw}
     # Expand Rust `format!()` dynamic key templates ONLY when BOTH the format template literal and
@@ -714,11 +878,17 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
     if "tq_{i:02}_rpm_ngp" in ours_str_low:
         for i in range(16):
             ours_str_low.add(f"tq_{i:02d}_rpm_ngp")
+    has_diff_min_tpl = any(
+        re.fullmatch(r"\{[^}]*prefix\}diffmaplockpctmin_ngp", s) for s in ours_str_low
+    )
+    has_diff_max_tpl = any(
+        re.fullmatch(r"\{[^}]*prefix\}diffmaplockpctmax_ngp", s) for s in ours_str_low
+    )
     for diff_pref in ("Center", "Front", "Rear"):
         if diff_pref.lower() in ours_str_low:
-            if "{opt_prefix}diffmaplockpctmin_ngp" in ours_str_low:
+            if has_diff_min_tpl:
                 ours_str_low.add(f"{diff_pref.lower()}diffmaplockpctmin_ngp")
-            if "{opt_prefix}diffmaplockpctmax_ngp" in ours_str_low:
+            if has_diff_max_tpl:
                 ours_str_low.add(f"{diff_pref.lower()}diffmaplockpctmax_ngp")
     for oil_tpl, oil_base in (
         ("maxoilgalleryflowpressure_{i:02}_ngp", "maxoilgalleryflowpressure"),
@@ -737,12 +907,26 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
         print(f"    MISSING {k:42s} (occurrences={cnt})")
 
     print("\n=== OURS -> BINARY: NON-TEST FUNCTION ANCHOR COVERAGE ===")
-    for crate in ("rbr-formats", "rbr-physics", "rbr-audio", "rbr-gameplay", "rbr-render"):
+    crate_names = [row[0] for row in oc.execute("SELECT name FROM crates ORDER BY name")]
+    for crate in crate_names:
         tot = oc.execute(
             "SELECT COUNT(*) FROM functions WHERE crate=? AND is_test=0", (crate,)
         ).fetchone()[0]
         anc = oc.execute(
-            "SELECT COUNT(DISTINCT file || '::' || fn_name) FROM va_anchors WHERE crate=? AND fn_name != ''",
+            """
+            SELECT COUNT(DISTINCT va.file || '::' || va.fn_name)
+            FROM va_anchors va
+            WHERE va.crate = ?
+              AND va.fn_name != ''
+              AND va.file NOT LIKE '%/tests/%'
+              AND va.file NOT LIKE '%_test.rs'
+              AND NOT EXISTS (
+                  SELECT 1 FROM functions fn
+                  WHERE fn.file = va.file
+                    AND (fn.qual_name = va.fn_name OR fn.name = va.fn_name)
+                    AND fn.is_test = 1
+              )
+            """,
             (crate,),
         ).fetchone()[0]
         print(f"  {crate:14s} non_test_fns={tot:4d}  anchored_fns={anc:3d}")
@@ -813,6 +997,25 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
         frontier_count = rc.execute("SELECT COUNT(*) FROM v_l34_frontier").fetchone()[0]
         print(f"\n=== SCHEMA V2: 1-HOP L3/L4 FRONTIER (v_l34_frontier) ===\n  Total >128B uncovered core callees: {frontier_count}")
 
+    consequential_summary_list = []
+    has_conseq = (
+        rc.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name='v_consequential_coverage'").fetchone()
+        is not None
+    )
+    if has_conseq:
+        print("\n=== STAGE 1A/1C: CONSEQUENTIAL COVERAGE (v_consequential_coverage) ===")
+        for r in rc.execute("SELECT * FROM v_consequential_coverage"):
+            row_d = dict(r)
+            consequential_summary_list.append(row_d)
+            cmin = f"{row_d['min_consequential_pct_kb']:>5.1f}%" if row_d.get("min_consequential_pct_kb") is not None else "   n/a"
+            cmax = f"{row_d['max_consequential_pct_kb']:>5.1f}%" if row_d.get("max_consequential_pct_kb") is not None else "   n/a"
+            print(
+                f"  {row_d['artifact_id']:19s} [{row_d['triage_bucket']:16s}] tot={row_d['total_kb']:>6.1f}KB  "
+                f"ver={row_d['ported_verified_kb']:>5.1f} unlog={row_d['ported_unlogged_kb']:>5.1f} "
+                f"miss={row_d['missing_consequential_kb']:>5.1f} undec={row_d['undecided_kb']:>6.1f}  "
+                f"dec={row_d['decided_pct_kb']:>5.1f}% bounds=[{cmin}..{cmax}]"
+            )
+
     if report_json:
         report_json.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -828,6 +1031,7 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
             "schema_v2_core_engine": core_summary_list,
             "schema_v2_subsystems": subsys_summary_list,
             "schema_v2_l34_frontier_count": frontier_count,
+            "consequential_coverage": consequential_summary_list,
         }
         report_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         print(f"\nWrote JSON audit report to {report_json}", flush=True)

@@ -7,17 +7,25 @@
 
 import rust
 
-string enclosingFnName(AstNode n) {
-  exists(Function f | f = n.getEnclosingCallable() | result = f.getName().getText())
+Function enclosingFunction(AstNode n) {
+  result = n.getEnclosingCallable()
   or
-  not exists(Function f | f = n.getEnclosingCallable()) and
+  exists(ClosureExpr cl | cl = n.getEnclosingCallable() |
+    result = enclosingFunction(cl)
+  )
+}
+
+string enclosingFnName(AstNode n) {
+  exists(Function f | f = enclosingFunction(n) | result = f.getName().getText())
+  or
+  not exists(enclosingFunction(n)) and
   result = ""
 }
 
 int enclosingFnLine(AstNode n) {
-  exists(Function f | f = n.getEnclosingCallable() | result = f.getLocation().getStartLine())
+  exists(Function f | f = enclosingFunction(n) | result = f.getLocation().getStartLine())
   or
-  not exists(Function f | f = n.getEnclosingCallable()) and
+  not exists(enclosingFunction(n)) and
   result = 0
 }
 
