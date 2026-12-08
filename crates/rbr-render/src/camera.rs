@@ -1,4 +1,6 @@
 //! Left-handed Y-up camera with reversed-Z perspective projection matching RBR / D3D9 & `wgpu`.
+//!
+//! Provenance: hedgehog3d_dll:0x100142d0, hedgehog3d_dll:0x10066dc0, ngp_dll:0x10073f50, ngp_dll:0x100f1e90
 
 use glam::{Mat4, Vec3, Vec4};
 

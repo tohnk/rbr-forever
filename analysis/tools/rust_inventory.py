@@ -78,6 +78,9 @@ KNOWN_ARTIFACT_ALIASES: dict[str, str] = {
     "rbrhud": "rbrhud_dll",
     "rbrhud.dll": "rbrhud_dll",
     "rbrhud_dll": "rbrhud_dll",
+    "rbrcountdown": "rbrcountdown_dll",
+    "rbrcountdown.dll": "rbrcountdown_dll",
+    "rbrcountdown_dll": "rbrcountdown_dll",
     "rbrcontrols": "rbrcontrols_dll",
     "rbrcontrols.dll": "rbrcontrols_dll",
     "rbrcontrols_dll": "rbrcontrols_dll",
@@ -104,6 +107,7 @@ RE_VA_MENTION = re.compile(
     r"|fmod_dll_x64|fmod(?:\.dll)?"
     r"|pacenote_dll|PaceNote(?:\.dll)?"
     r"|rbrhud_dll|RBRHUD(?:\.dll)?"
+    r"|rbrcountdown_dll|RBRCountdown(?:\.dll)?"
     r"|rbrcontrols_dll|RBRControls(?:\.dll)?"
     r"|rsfstub_dll|RSFstub(?:\.dll)?"
     r")\s*[!:]\s*0x([0-9a-fA-F]{6,10})\b",

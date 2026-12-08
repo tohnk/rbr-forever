@@ -8,6 +8,8 @@
 //!    (`HedgeHog3D.dll!0x100706c0`, `0x10070b20`, `Textures/start_clock_digits.dds`).
 //! 4. Tumbling 6-DOF breakable trackside prop geometry (`DynamicPropRenderItem` lit oriented boxes).
 //! 5. Emissive additive radial billboard flares for car brake, reverse, tail, headlight, and start-clock lamps.
+//!
+//! Provenance: hedgehog3d_dll:0x10059230, hedgehog3d_dll:0x100706c0, hedgehog3d_dll:0x10070b20, hedgehog3d_dll:0x10018670, locomotion_dll:0x1001d630, locomotion_dll:0x100236a0, rbr_sse_non4gb:0x0043d0a0, rbr_sse_non4gb:0x0043d550, rbr_sse_non4gb:0x00445090, rbr_sse_non4gb:0x00445380, rbr_sse_non4gb:0x00445910, rbr_sse_non4gb:0x00466710, rbr_sse_non4gb:0x005693f0, rbr_sse_non4gb:0x005f71e0, rbr_sse_non4gb:0x005f7670, rbr_sse_non4gb:0x00601a60, rbr_sse_non4gb:0x00603fe0, rbr_sse_non4gb:0x00605100, rbr_sse_non4gb:0x00605670
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -316,10 +318,9 @@ fn load_character_cached(
                 mesh_min = mesh_min.min(wp);
                 mesh_max = mesh_max.max(wp);
             }
-            let mut wn = normal_mat.mul_vec3(Vec3::from(posed.normals[vi]));
-            if flip_winding {
-                wn = -wn;
-            }
+            // `M^{-T}` already reflects outward normals under negative-determinant transforms;
+            // never negate a second time after triangle winding is flipped.
+            let wn = normal_mat.mul_vec3(Vec3::from(posed.normals[vi]));
             let uv = mesh.uvs.get(vi).copied().unwrap_or([0.0, 0.0]);
             let v = GpuVertex {
                 position: wp.to_array(),
@@ -814,7 +815,7 @@ where
         count
     };
 
-    // Preload hidden Stage A retail living-world set-piece actors (`RBR!0x00445910` car-flip
+    // Preload hidden Stage A retail living-world set-piece actors (`RBR!0x00445380` car-flip
     // regional spectators + `RBR!0x0049bc90` rescue helicopter) so activation is zero-hitch.
     spawned += preload_living_world_setpieces(game_root, scene, asset_cache);
     spawned
@@ -843,7 +844,7 @@ where
 }
 
 /// Preloads the 5 hidden regional car-flip spectators (`load_car_flip1..5.lua`, skipping retail
-/// frontend/Rally School track IDs `{4, 68, 69, 72..=89}` per `RBR!0x00445910`) and the hidden
+/// frontend/Rally School track IDs `{4, 68, 69, 72..=89}` per `RBR!0x00445380`) and the hidden
 /// Rescue Helicopter (`load_rescuechopper.lua`, `SGS/rescuechopper.sgs`, `scale = 1.0`,
 /// `no_cull = true`) so activating them during a run requires zero mid-frame GPU buffer rebuilds.
 fn preload_living_world_setpieces(
@@ -1481,7 +1482,7 @@ fn fs_drop_shadow(in: VsOut) -> @location(0) vec4<f32> {
 
 /// GPU sub-renderer managing dynamic tumbling breakable props, the 3D stage-start digital
 /// countdown clock (`HedgeHog3D.dll!0x100706c0`, `0x10070b20`), retail `Textures/car_dpshad2.tga`
-/// under-car ground-conforming drop shadow (`RBR!0x00605100..0x006045df`), and textured additive
+/// under-car ground-conforming drop shadow (`RBR!0x00601a60`, `0x00603fe0`, `0x00605670`), and textured additive
 /// car / start-clock / wet-road reflection light flares (`sunflare02.dds` & `reflection_flare.tga`).
 pub(crate) struct LiveWorldRenderer {
     // Dynamic tumbling boxes rendered via main `opaque_pipeline`
@@ -1513,7 +1514,7 @@ pub(crate) struct LiveWorldRenderer {
     sunflare_dds_loaded: bool,
     refl_flare_tga_loaded: bool,
 
-    // Retail ground-conforming under-car drop shadow (`Textures/car_dpshad2.tga`, `RBR!0x00605100..0x006045df`)
+    // Retail ground-conforming under-car drop shadow (`Textures/car_dpshad2.tga`, `RBR!0x00601a60`, `0x00603fe0`, `0x00605670`)
     drop_shadow_tex_bgl: wgpu::BindGroupLayout,
     drop_shadow_tex_bg: wgpu::BindGroup,
     drop_shadow_pipeline: wgpu::RenderPipeline,
@@ -2178,7 +2179,7 @@ impl LiveWorldRenderer {
     }
 
     /// Rebuilds the `5×9` terrain-conforming retail `Textures/car_dpshad2.tga` under-car drop
-    /// shadow (`RBR!0x00605100..0x006045df`): car-local `x ∈ [-1.0, +1.0]`, `z ∈ [-2.3, +1.9]`,
+    /// shadow (`RBR!0x00601a60`, `0x00603fe0`, `0x00605670`): car-local `x ∈ [-1.0, +1.0]`, `z ∈ [-2.3, +1.9]`,
     /// upright cull (`car_up.y <= 0`), roll attenuation `asin(car_up.y) * (2/PI)`, height fade
     /// `clamp(1 - (height - 0.5) * 2, 0, 1)`, and `Car_Deep_Shadow_Alpha`.
     pub(crate) fn update_car_drop_shadow(
@@ -3065,5 +3066,43 @@ mod tests {
             celebrate_rb > 0,
             "allow_redbull_celebration=true must spawn track-80_M redbull_* celebration actors"
         );
+    }
+
+    #[test]
+    fn stage1b3_l7_mirrored_animated_character_preserves_outward_normal() {
+        use super::{Mat4, SceneData, Vec3, load_animated_character_into_scene};
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.join("SGS/richard.sgs").is_file() {
+            return;
+        }
+        let mut s_id = SceneData::new();
+        let mut s_mir = SceneData::new();
+        load_animated_character_into_scene(&root, "SGS/richard.sgs", None, Mat4::IDENTITY, 0.0, &mut s_id)
+            .expect("load identity richard.sgs");
+        load_animated_character_into_scene(
+            &root,
+            "SGS/richard.sgs",
+            None,
+            Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)),
+            0.0,
+            &mut s_mir,
+        )
+        .expect("load X-mirrored richard.sgs");
+        assert_eq!(s_id.vertices.len(), s_mir.vertices.len());
+        let mut checked = 0usize;
+        for (vi, vm) in s_id.vertices.iter().zip(s_mir.vertices.iter()) {
+            let ni = Vec3::from(vi.normal);
+            let nm = Vec3::from(vm.normal);
+            if ni.x.abs() > 0.5 && ni.y.abs() > 0.2 {
+                // Under X reflection diag(-1, 1, 1), M^{-T} reflects X -> -X and keeps Y, Z unchanged!
+                // Buggy extra `wn = -wn` leaves X unchanged and flips Y, Z inward.
+                assert!(
+                    (nm.x + ni.x).abs() < 1e-3 && (nm.y - ni.y).abs() < 1e-3,
+                    "L7: mirrored character normal must equal M^{{-T}} * n (ni={ni:?}, nm={nm:?})"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 10, "expected >=10 non-axial normals on richard.sgs, got {checked}");
     }
 }

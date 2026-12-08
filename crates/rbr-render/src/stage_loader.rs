@@ -1,5 +1,7 @@
 //! Loads RBR 1.02 + RSF stages (`.lbs`/`.lb2`, `.ini`, `_textures.rbz`, `TextureFilenameMap*.ini`,
 //! `TrackSettings*.ini`, `.dls`) into a GPU-ready [`SceneData`].
+//!
+//! Provenance: hedgehog3d_dll:0x10054680, hedgehog3d_dll:0x10050da0, hedgehog3d_dll:0x10053b70, hedgehog3d_dll:0x10053810, hedgehog3d_dll:0x10029bf0, hedgehog3d_dll:0x10058a90, hedgehog3d_dll:0x10034e60, hedgehog3d_dll:0x10057080, hedgehog3d_dll:0x100578d0, hedgehog3d_dll:0x10067930, hedgehog3d_dll:0x100706c0, rbr_sse_non4gb:0x00605100, rbr_sse_non4gb:0x00466f10
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -293,12 +295,17 @@ pub fn load_stage_with_cache(
         .as_ref()
         .map(extract_stage_opacity_map)
         .unwrap_or_default();
+    let stage_one_bit_map = stage_ini_doc
+        .as_ref()
+        .map(extract_stage_one_bit_opacity_map)
+        .unwrap_or_default();
     let stage_tex_info = stage_ini_doc
         .as_ref()
         .map(parse_stage_texture_info)
         .unwrap_or_default();
     let total_tex = stage.header.textures.len();
     let mut lbs_tex_map: Vec<(usize, bool)> = Vec::with_capacity(total_tex);
+    let mut lbs_one_bit_map: Vec<bool> = Vec::with_capacity(total_tex);
     scene.stage_textures_total = total_tex;
 
     for (tex_i, tex_ref) in stage.header.textures.iter().enumerate() {
@@ -306,6 +313,8 @@ pub fn load_stage_with_cache(
             return Err(RenderError::Cancelled);
         }
         let is_trans = is_texture_transparent(tex_ref, &stage_opacity_map);
+        let is_one_bit = is_texture_one_bit_opacity(tex_ref, &stage_one_bit_map);
+        lbs_one_bit_map.push(is_one_bit);
         if let Some(asset) = tex_index.load_texture(&tex_ref.filename, cache, cancel)? {
             let idx = scene.push_texture(asset);
             scene.stage_textures_resolved += 1;
@@ -557,6 +566,11 @@ pub fn load_stage_with_cache(
             continue;
         }
         let (tex0, t0_trans) = resolve_tex_slot(&lbs_tex_map, mesh.tex_idx0);
+        let t0_one_bit = mesh
+            .tex_idx0
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| lbs_one_bit_map.get(i).copied())
+            .unwrap_or(false);
         let (tex1, has_second) = match mesh.tex_idx1 {
             Some(i) if i >= 0 => {
                 let (idx, _) = resolve_tex_slot(&lbs_tex_map, Some(i));
@@ -598,7 +612,9 @@ pub fn load_stage_with_cache(
                 start_clock_lamp: None,
                 uv_address_u: addr_u,
                 uv_address_v: addr_v,
-                two_pass_foliage: is_cutout,
+                // Retail `HedgeHog3D.dll!0x10050da0`: skip Pass-2 alpha-blended fringe whenever
+                // `OneBitOpacity = true` (tex_flags bit 1).
+                two_pass_foliage: is_cutout && !t0_one_bit,
                 foliage_sway: has_active_sway,
             },
         );
@@ -1672,9 +1688,17 @@ fn resolve_tex_slot(map: &[(usize, bool)], idx: Option<i32>) -> (usize, bool) {
 }
 
 fn extract_stage_opacity_map(doc: &IniDoc) -> BTreeMap<String, bool> {
+    extract_stage_bool_tex_flag(doc, "OpacityMap")
+}
+
+fn extract_stage_one_bit_opacity_map(doc: &IniDoc) -> BTreeMap<String, bool> {
+    extract_stage_bool_tex_flag(doc, "OneBitOpacity")
+}
+
+fn extract_stage_bool_tex_flag(doc: &IniDoc, flag_key: &str) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
     for sec in doc.sections() {
-        let Some(op) = sec.get_bool("OpacityMap") else {
+        let Some(val) = sec.get_bool(flag_key) else {
             continue;
         };
         let key = sec.name.trim().replace('\\', "/").to_ascii_lowercase();
@@ -1682,12 +1706,26 @@ fn extract_stage_opacity_map(doc: &IniDoc) -> BTreeMap<String, bool> {
             continue;
         }
         let base = key.rsplit('/').next().unwrap_or(&key).to_string();
-        out.insert(base.clone(), op);
+        out.insert(base.clone(), val);
         if let Some((stem, _)) = base.rsplit_once('.') {
-            out.entry(stem.to_string()).or_insert(op);
+            out.entry(stem.to_string()).or_insert(val);
         }
     }
     out
+}
+
+fn is_texture_one_bit_opacity(tex: &LbsTextureRef, one_bit_map: &BTreeMap<String, bool>) -> bool {
+    let norm = tex.filename.trim().replace('\\', "/").to_ascii_lowercase();
+    let base = norm.rsplit('/').next().unwrap_or(&norm);
+    one_bit_map
+        .get(base)
+        .or_else(|| {
+            base.strip_suffix(".tga")
+                .and_then(|s| one_bit_map.get(&format!("{s}.dds")))
+        })
+        .or_else(|| base.rsplit_once('.').and_then(|(s, _)| one_bit_map.get(s)))
+        .copied()
+        .unwrap_or(false)
 }
 
 fn is_texture_transparent(tex: &LbsTextureRef, opacity_map: &BTreeMap<String, bool>) -> bool {
@@ -2601,6 +2639,86 @@ mod tests {
         assert!(
             st2.mesh_hits > st1.mesh_hits && st2.texture_hits > st1.texture_hits,
             "warm reload must hit AssetCache for stage + Clouds.lbs meshes and textures (cold={st1:?}, warm={st2:?})"
+        );
+    }
+
+    #[test]
+    fn stage1b3_l4_one_bit_opacity_suppresses_object_block_fringe() {
+        let tmp = std::env::temp_dir().join("rbr_stage1b3_l4_onebit_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let stem = tmp.join("test_stage");
+        fs::write(
+            stem.with_extension("ini"),
+            "[leaf_onebit.tga]\r\nOpacityMap=true\r\nOneBitOpacity=true\r\n\
+             [leaf_soft.tga]\r\nOpacityMap=true\r\nOneBitOpacity=false\r\n",
+        )
+        .unwrap();
+
+        fn push_chunk(out: &mut Vec<u8>, ctype: u32, cid: u32, payload: &[u8]) {
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&ctype.to_le_bytes());
+            out.extend_from_slice(&cid.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        // Textures chunk (0, 0x17): 2 textures
+        let mut tex_pay = Vec::new();
+        tex_pay.extend_from_slice(&2u32.to_le_bytes());
+        for name in ["leaf_onebit.tga", "leaf_soft.tga"] {
+            tex_pay.extend_from_slice(&[0u8; 16]);
+            tex_pay.extend_from_slice(name.as_bytes());
+            tex_pay.push(0);
+        }
+        // ObjectBlocks chunk (1, 0x01): 1 block, list_index 0 empty, list_index 1 has 2 cutout meshes
+        let mut obj_pay = Vec::new();
+        obj_pay.extend_from_slice(&1u32.to_le_bytes()); // block_count = 1
+        obj_pay.extend_from_slice(&1u32.to_le_bytes()); // has_data = 1
+        obj_pay.extend_from_slice(&0u32.to_le_bytes()); // list 0 count = 0
+        obj_pay.extend_from_slice(&2u32.to_le_bytes()); // list 1 count = 2
+        for tex_idx in [0i32, 1i32] {
+            obj_pay.extend_from_slice(&0x10u32.to_le_bytes()); // flags: tex0 present
+            obj_pay.extend_from_slice(&0u32.to_le_bytes()); // flags2
+            obj_pay.extend_from_slice(&tex_idx.to_le_bytes()); // tex_idx0
+            obj_pay.extend_from_slice(&0u32.to_le_bytes()); // is_compressed = 0
+            obj_pay.extend_from_slice(&20u32.to_le_bytes()); // stride = 20 (pos + uv0)
+            obj_pay.extend_from_slice(&0u32.to_le_bytes()); // fvf
+            obj_pay.extend_from_slice(&3u32.to_le_bytes()); // index_count = 3
+            for idx in [0u16, 1, 2] {
+                obj_pay.extend_from_slice(&idx.to_le_bytes());
+            }
+            obj_pay.push(0u8); // shadow_mode = 0
+            obj_pay.extend_from_slice(&3u32.to_le_bytes()); // vertex_count = 3
+            for [x, y, z, u, v] in [
+                [0.0f32, 0.0, 0.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 1.0, 1.0, 1.0],
+            ] {
+                for f in [x, y, z, u, v] {
+                    obj_pay.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            for f in [0.0f32; 6] {
+                obj_pay.extend_from_slice(&f.to_le_bytes()); // center + half_extents
+            }
+        }
+        let mut lbs = Vec::new();
+        push_chunk(&mut lbs, 0, 0x17, &tex_pay);
+        push_chunk(&mut lbs, 1, 0x01, &obj_pay);
+        fs::write(stem.with_extension("lbs"), &lbs).unwrap();
+
+        let opts = StageLoadOptions::new("test_stage");
+        let cache = AssetCache::new(16 * 1024 * 1024);
+        let scene = load_stage_with_cache(&tmp, &opts, &mut |_, _| {}, None, &cache)
+            .expect("load synthetic L4 stage");
+        let _ = fs::remove_dir_all(&tmp);
+
+        let cutouts = scene.draws.iter().filter(|d| d.layer == RenderLayer::Cutout).count();
+        let fringes = scene.draws.iter().filter(|d| d.layer == RenderLayer::Transparent).count();
+        assert_eq!(cutouts, 2, "expected 2 Pass-1 cutout ObjectBlocks draws");
+        assert_eq!(
+            fringes, 1,
+            "L4: OneBitOpacity=true must suppress Pass-2 Transparent fringe (HedgeHog3D!0x10050da0), expected 1 fringe for leaf_soft.tga only, got {fringes}"
         );
     }
 }

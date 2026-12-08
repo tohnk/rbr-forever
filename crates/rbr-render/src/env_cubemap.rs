@@ -6,6 +6,8 @@
 //! with immediate 6-face priming on scene load, `reload_scene`, `>12 m` teleports/rewinds/scrubs,
 //! or atmosphere/weather/night transitions. Reuses `Renderer`'s existing 1× LDR geometry
 //! pipelines plus a single 4-tap bilinear mipgen pass (`+1` compiled pipeline, `0` rebuilt on reload).
+//!
+//! Provenance: hedgehog3d_dll:0x10047c70, hedgehog3d_dll:0x10069cf0, hedgehog3d_dll:0x1006a2b0, hedgehog3d_dll:0x100976a0, ngp_dll:0x100746e0, ngp_dll:0x100f1e90
 
 use std::f32::consts::FRAC_PI_2;
 

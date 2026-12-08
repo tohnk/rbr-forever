@@ -1,4 +1,6 @@
 //! Loads RBR 1.02 and RSF custom cars (`.sgc` + `<car>.ini` + `Textures/*.dds`) into [`SceneData`].
+//!
+//! Provenance: hedgehog3d_dll:0x1001e090, hedgehog3d_dll:0x1001fde0, hedgehog3d_dll:0x1001fc70, hedgehog3d_dll:0x10017f50, hedgehog3d_dll:0x100165d0, hedgehog3d_dll:0x10018b00, hedgehog3d_dll:0x1003e190, hedgehog3d_dll:0x1007b3e0, hedgehog3d_dll:0x1007b930, hedgehog3d_dll:0x1007d380, hedgehog3d_dll:0x10016fd0, hedgehog3d_dll:0x10068e30, hedgehog3d_dll:0x1000a7c0, rbr_sse_non4gb:0x00469210, rbr_sse_non4gb:0x0046b160, rbr_sse_non4gb:0x0046d980, rbr_sse_non4gb:0x005f4a30, locomotion_dll:0x1001d630
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,8 +31,8 @@ use crate::scene::{
     CAR_SHADER_CLASS_INT_GLASS, CAR_SHADER_CLASS_PAINT, CAR_SHADER_CLASS_PAINT_INT,
     CAR_SHADER_CLASS_PLASTIC, CAR_SHADER_CLASS_RIM_LIGHT, CAR_SHADER_CLASS_SHIFT,
     CAR_SHADER_CLASS_TEXTURE, CAR_WEAR_FLAG_EMISSIVE_MASK, CAR_WEAR_FLAG_GLASS,
-    CAR_WEAR_FLAG_HEMI_AMBIENT, CAR_WEAR_FLAG_INTERIOR_NO_FOG, CAR_WEAR_FLAG_MUD,
-    CAR_WEAR_FLAG_SCRAPE, CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarLampRole, CarViewScope,
+    CAR_WEAR_FLAG_GLOSS, CAR_WEAR_FLAG_HEMI_AMBIENT, CAR_WEAR_FLAG_INTERIOR_NO_FOG,
+    CAR_WEAR_FLAG_MUD, CAR_WEAR_FLAG_SCRAPE, CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarLampRole, CarViewScope,
     CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface, GpuVertex,
     INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, LodClass,
     RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT,
@@ -1356,10 +1358,11 @@ pub fn load_car_into_scene_with_cache(
                     } else {
                         35.0
                     };
-                    // Gate EnvCube reflection scale strictly on `p.kf` (`0.0` when `Kf == 0`),
-                    // preventing `fresnel_max = 1.0` default from forcing `>= 0.25` reflection.
-                    let fresnel_scale = if p.kf.is_finite() && p.kf > 0.001 {
-                        (p.kf * (0.45 + 0.55 * p.fresnel_max.clamp(0.0, 2.0))).clamp(0.0, 2.0)
+                    // Retail `CShaderCarBase` (`HedgeHog3D.dll!0x1007bc34`): upload `Kf` verbatim
+                    // into `c79.y` without pre-multiplying by `FresnelMax` (`FresnelMax` is applied
+                    // strictly as the upper clamp bound in `shader.wgsl`).
+                    let fresnel_scale = if p.kf.is_finite() && p.kf > 0.0 {
+                        p.kf.clamp(0.0, 4.0)
                     } else {
                         0.0
                     };
@@ -1587,6 +1590,12 @@ pub fn load_car_into_scene_with_cache(
                 uv_address_v: LbsUvAddressMode::Repeat,
                 lamp_role,
                 car_plastic_opacity: is_car_plastic_opacity,
+                cull_backface: !opts.as_ghost
+                    && !is_mirror_fb
+                    && layer == RenderLayer::Transparent
+                    && (mesh_low.starts_with("e_")
+                        || mesh_low.starts_with("pc_")
+                        || mesh_low.starts_with("i_")),
                 car_shader_params,
                 car_cook_torrance_bm,
                 ..DrawSurface::default()
@@ -1626,7 +1635,7 @@ pub fn load_car_into_scene_with_cache(
             .or_else(|| resolve_shifted("Point_engine").map(|m| m.w_axis.truncate()));
 
         // Dynamic roof whip antenna 4-node chains (`HedgeHog3D.dll!0x10018b00`):
-        // strictly read from `<car>.ini` `[Point_antenna_01..16]` (never falling back to unused
+        // strictly read from `<car>.ini` `[Point_antenna_%02d]` (never falling back to unused
         // `.sgc` donor-chassis helpers, which float above roofs or duplicate static meshes on
         // 20 shipped RSF cars), filtering degenerate zero-length mod chains (`500_Abarth_R3T`,
         // `Citroen_C3_WRC17`).
@@ -2247,7 +2256,9 @@ fn classify_car_mesh_scope(
             || (low == "i_wiper_r" && !parts.ext_wiper_r)
             || (low == "i_mirror_int" && !parts.ext_interior_mirror));
 
-    let is_ext = low.starts_with("e_");
+    // Retail `HedgeHog3D.dll!0x1001e168`: `e_*` and `pc_*` (excluding `pc_e_premove` filtered below)
+    // map to the exterior car geometry bucket (`1`), while `i_*` maps to interior bucket (`0`).
+    let is_ext = low.starts_with("e_") || low.starts_with("pc_");
     let is_int = low.starts_with("i_");
     if !is_ext && !is_int {
         return None;
@@ -2708,6 +2719,7 @@ struct CarWearTextures {
     tire_dirt: Option<usize>,
     scrape: Option<usize>,
     internal_scrape: Option<usize>,
+    gloss: Option<usize>,
     ws_broken: Option<usize>,
 }
 
@@ -2747,6 +2759,7 @@ fn resolve_car_wear_textures(
     let mut tire_dirt_cands: Vec<String> = Vec::new();
     let mut scrape_cands: Vec<String> = Vec::new();
     let mut int_scrape_cands: Vec<String> = Vec::new();
+    let mut gloss_cands: Vec<String> = Vec::new();
 
     if let Some(sh) = shaders_ini {
         for sec in sh.sections() {
@@ -2763,6 +2776,7 @@ fn resolve_car_wear_textures(
                 "tiredirt" => tire_dirt_cands.push(fname),
                 "scrape" => scrape_cands.push(fname),
                 "internalscrape" => int_scrape_cands.push(fname),
+                "gloss" => gloss_cands.push(fname),
                 _ => {}
             }
         }
@@ -2818,6 +2832,7 @@ fn resolve_car_wear_textures(
         tire_dirt: load_first(&tire_dirt_cands)?,
         scrape: load_first(&scrape_cands)?,
         internal_scrape: load_first(&int_scrape_cands)?,
+        gloss: load_first(&gloss_cands)?,
         ws_broken: load_first(&["Textures/WS_Broken.dds".to_string()])?,
     })
 }
@@ -2833,7 +2848,7 @@ fn classify_retail_car_shader(
     mat_name_low: &str,
 ) -> (u32, bool) {
     match ini_shader {
-        "carpaint" | "carpaint1" => (CAR_SHADER_CLASS_PAINT, true),
+        "carpaint" | "carpaint1" | "carpaint transparent" => (CAR_SHADER_CLASS_PAINT, true),
         "carpaintint" | "carpaintinternal" => (CAR_SHADER_CLASS_PAINT_INT, true),
         "carintglass" | "carglassinternal" => (CAR_SHADER_CLASS_INT_GLASS, false),
         "carglass" => (CAR_SHADER_CLASS_GLASS, false),
@@ -2878,16 +2893,23 @@ fn classify_car_wear_binding(
             CAR_WEAR_FLAG_GLASS | ((slot & 7) << CAR_WEAR_WINDOW_SLOT_SHIFT),
         );
     }
+    if ini_shader == "carrim" {
+        // Retail `CShaderCarRim::Load` (`HedgeHog3D.dll!0x1007df85`): binds optional `Gloss`
+        // texture (`t2.w`) without mud attenuation.
+        return match wear.gloss {
+            Some(g) => (Some(g), None, CAR_WEAR_FLAG_GLOSS),
+            None => (None, None, 0),
+        };
+    }
     if is_glass
         || is_light
         || ini_shader.contains("nodirt")
         || ini_shader == "carlight"
-        || ini_shader == "carrim"
         || ini_shader == "invisible"
     {
         return (None, None, 0);
     }
-    if ini_shader == "carpaintint" {
+    if ini_shader == "carpaintint" || ini_shader == "carpaintinternal" {
         return match wear.internal_scrape {
             Some(s) => (None, Some(s), CAR_WEAR_FLAG_SCRAPE),
             None => (None, None, 0),
@@ -2907,8 +2929,10 @@ fn classify_car_wear_binding(
             None => (None, None, 0),
         };
     }
-    let is_ext_paint = ini_shader == "carpaint"
-        || (ini_shader.is_empty()
+    let is_ext_paint = matches!(
+        ini_shader,
+        "carpaint" | "carpaint1" | "carpaint transparent"
+    ) || (ini_shader.is_empty()
             && !is_wheel
             && mesh_low.starts_with("e_")
             && !mesh_low.contains("light")
@@ -3707,6 +3731,110 @@ mod tests {
         assert_eq!(
             classify_retail_car_shader("carcolornodirt", true, false, false, ""),
             (CAR_SHADER_CLASS_TEXTURE, false)
+        );
+    }
+
+    #[test]
+    fn stage1b3_m1_car_kf_passed_verbatim_without_fresnel_max_blend() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game");
+        let abarth = "Cars/124_Abarth_RGT/124_Abarth_RGT.sgc";
+        if !root.join(abarth).is_file() {
+            return;
+        }
+        let mut scene = SceneData::new();
+        let mut opts = CarLoadOptions::new(abarth);
+        opts.dynamic_car = true;
+        load_car_into_scene(&root, &opts, &mut scene).expect("load 124_Abarth_RGT");
+        let paint_kf: Vec<f32> = scene
+            .draws
+            .iter()
+            .filter(|d| ((d.car_wear_flags >> CAR_SHADER_CLASS_SHIFT) & 0x7) == CAR_SHADER_CLASS_PAINT)
+            .map(|d| d.specular_color[2])
+            .collect();
+        assert!(!paint_kf.is_empty(), "expected CarPaint draws on 124_Abarth_RGT");
+        for kf in paint_kf {
+            assert!(
+                (kf - 0.21).abs() < 1e-4,
+                "M1: 124_Abarth_RGT CarPaint Kf=0.21 (FresnelMax=1.30) must be stored verbatim as 0.21 (pre-fix gave 0.24465), got {kf}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage1b3_m2_pc_prefix_meshes_included_in_exterior_scope() {
+        let make_mesh = |name: &str| SgcMesh {
+            kind: rbr_formats::sgc::SgcChunkKind::Mesh(1),
+            name: name.to_string(),
+            node_id: 1,
+            parent_id: 0,
+            object_offset: rbr_formats::sgc::SgcPrs::default(),
+            node_matrix_rows: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            aabb_min: [0.0; 3],
+            aabb_max: [0.0; 3],
+            stream_flags: 0,
+            positions: Vec::new(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            colors_bgra: Vec::new(),
+            indices: Vec::new(),
+            face_blocks: Vec::new(),
+            deform: None,
+        };
+        let parts = CarPartPresence {
+            ext_steering_wheel: false,
+            ext_wiper_l: false,
+            ext_wiper_r: false,
+            ext_interior_mirror: false,
+            int_interior_mirror: false,
+        };
+        let pc_win = make_mesh("pc_e_window_f");
+        assert_eq!(
+            classify_car_mesh_scope(&pc_win, TyreKind::Tarmac, None, None, false, false, parts),
+            Some((CarViewScope::ExteriorOnly, false)),
+            "M2: pc_* exterior mesh (HedgeHog3D!0x1001e168) must be included in ExteriorOnly scope"
+        );
+        let pc_premove = make_mesh("pc_e_premove");
+        assert_eq!(
+            classify_car_mesh_scope(&pc_premove, TyreKind::Tarmac, None, None, false, false, parts),
+            None,
+            "M2: pc_e_premove helper must remain excluded"
+        );
+    }
+
+    #[test]
+    fn stage1b3_l2_car_wear_and_shader_match_carpaint_aliases() {
+        let wear = CarWearTextures {
+            dirt: Some(1),
+            tire_dirt: None,
+            scrape: Some(2),
+            internal_scrape: Some(3),
+            gloss: Some(4),
+            ws_broken: Some(5),
+        };
+        assert_eq!(
+            classify_car_wear_binding(&wear, "carpaint1", "e_hood", "body", false, false, None, false),
+            (Some(1), Some(2), CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE),
+            "L2: carpaint1 must bind exterior dirt + scrape"
+        );
+        assert_eq!(
+            classify_car_wear_binding(&wear, "carpaintinternal", "i_door", "int", false, false, None, false),
+            (None, Some(3), CAR_WEAR_FLAG_SCRAPE),
+            "L2: carpaintinternal must bind internal scrape"
+        );
+        assert_eq!(
+            classify_car_wear_binding(&wear, "carpaint transparent", "e_light_ramp", "body", false, false, None, false),
+            (Some(1), Some(2), CAR_WEAR_FLAG_MUD | CAR_WEAR_FLAG_SCRAPE),
+            "L2: 'carpaint transparent' must bind exterior dirt + scrape"
+        );
+        assert_eq!(
+            classify_retail_car_shader("carpaint transparent", false, false, false, ""),
+            (CAR_SHADER_CLASS_PAINT, true),
+            "L2: 'carpaint transparent' must classify as CAR_SHADER_CLASS_PAINT"
         );
     }
 }

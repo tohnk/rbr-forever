@@ -1210,9 +1210,10 @@ fn p6_perf_shipped_bareyo_and_harwood_regression_gate() {
         bareyo_stats.unique_draw_uniforms,
         bareyo_stats.total_draws
     );
+    // Tight budget (20 base + up to 2 switches for backface-culled `car_transparent_pipeline`).
     assert!(
-        bareyo_stats.pipeline_switches <= 20,
-        "Bareyo pipeline_switches {} > 20",
+        bareyo_stats.pipeline_switches <= 22,
+        "Bareyo pipeline_switches {} > 22",
         bareyo_stats.pipeline_switches
     );
     let bareyo_total_sub = bareyo_stats.main_draws_submitted

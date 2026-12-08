@@ -1561,6 +1561,7 @@ fn p4p2_cockpit_digidash_mirror_startclock_crew_and_dls_world() {
         shift_upshift_rpm: None,
         is_top_gear: false,
         turbo_boost_01: 0.84,
+        turbo_pressure_pa: None,
         engine_temp_c: 94.0,
         gear_label: "4".to_string(),
         auto_shift: false,
@@ -1829,6 +1830,7 @@ fn p4p4_pause_menu_post_stage_results_and_mouse_hit_testing_gpu() {
         shift_upshift_rpm: None,
         is_top_gear: false,
         turbo_boost_01: 0.0,
+        turbo_pressure_pa: None,
         engine_temp_c: 92.0,
         gear_label: "N".to_string(),
         auto_shift: true,
@@ -2000,6 +2002,7 @@ fn batch2_rh4_clearing_hud_behind_menu_renders_footer_cleanly_at_1080p() {
         shift_upshift_rpm: None,
         is_top_gear: false,
         turbo_boost_01: 0.0,
+        turbo_pressure_pa: None,
         engine_temp_c: 94.0,
         gear_label: "N".to_string(),
         auto_shift: true,
@@ -2306,6 +2309,7 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         shift_upshift_rpm: None,
         is_top_gear: false,
         turbo_boost_01: 0.65,
+        turbo_pressure_pa: None,
         engine_temp_c: 94.0,
         gear_label: "4".to_string(),
         auto_shift: false,
@@ -2513,6 +2517,7 @@ fn fast_s5r1_render_fixes_headlight_flares_mirror_roll_menu_hud_suppression_and_
         shift_upshift_rpm: None,
         is_top_gear: false,
         turbo_boost_01: 0.5,
+        turbo_pressure_pa: None,
         engine_temp_c: 90.0,
         gear_label: "3".to_string(),
         auto_shift: false,
@@ -2742,6 +2747,7 @@ fn p6_stage_b_badges_and_deform_invalidation_gpu() {
         shift_upshift_rpm: None,
         is_top_gear: false,
         turbo_boost_01: 0.6,
+        turbo_pressure_pa: None,
         engine_temp_c: 90.0,
         gear_label: "4".to_string(),
         auto_shift: true,
@@ -2862,8 +2868,9 @@ fn retail_car_mud_scrape_and_3d_window_cracks_render_with_zero_extra_pipelines()
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
     let base_pipelines = renderer.pipelines_compiled();
 
-    // Front-quarter exterior camera seeing hood/bumper + front windscreen.
-    let cam = Camera::look_at(Vec3::new(1.8, 1.5, -3.8), Vec3::new(0.0, 0.75, -0.3), 46.0);
+    // Front-quarter exterior camera seeing hood/bumper + front windscreen (`car_initial_body_matrix`
+    // maps car forward `-Z` to world `+Z`, matching `CameraPreset::Car`).
+    let cam = Camera::look_at(Vec3::new(1.8, 1.5, 3.8), Vec3::new(0.0, 0.75, 0.3), 46.0);
     renderer.set_car_wear(0.0, [0.270_588, 0.223_529, 0.137_255], [0.0; 4]);
     let pristine = renderer.render_to_rgba8(320, 240, &cam).expect("pristine car");
 
@@ -3091,6 +3098,7 @@ fn rbr_countdown_start_lights_overlay_and_suppression_gpu() {
         shift_upshift_rpm: Some(7000.0),
         is_top_gear: false,
         turbo_boost_01: 0.0,
+        turbo_pressure_pa: None,
         engine_temp_c: 88.0,
         gear_label: "1".to_string(),
         auto_shift: false,
@@ -4034,6 +4042,7 @@ fn rbrhud_3d_gauges_emissive_mask_overlays_car_fixes_and_zero_regression_gpu() {
         shift_upshift_rpm: None,
         is_top_gear: false,
         turbo_boost_01: 0.5,
+        turbo_pressure_pa: None,
         engine_temp_c: 90.0,
         gear_label: "5".to_string(),
         auto_shift: false,

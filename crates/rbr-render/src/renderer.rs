@@ -1,5 +1,7 @@
 //! Native `wgpu` Metal/Vulkan/DX12 renderer with hardware BC1/BC2/BC3 texture compression
 //! (plus automatic CPU RGBA8 fallback) and both headless offscreen & interactive surface output.
+//!
+//! Provenance: hedgehog3d_dll:0x10029bf0, hedgehog3d_dll:0x1002f0c0, hedgehog3d_dll:0x10030da0, hedgehog3d_dll:0x1002f600, hedgehog3d_dll:0x1002db00, hedgehog3d_dll:0x10069cf0, hedgehog3d_dll:0x1006a2b0, hedgehog3d_dll:0x10066f00, hedgehog3d_dll:0x10068e30, hedgehog3d_dll:0x100152d0, hedgehog3d_dll:0x10015530, hedgehog3d_dll:0x10017f50, hedgehog3d_dll:0x10018b00, hedgehog3d_dll:0x10019000, hedgehog3d_dll:0x10019280, hedgehog3d_dll:0x10003b80, hedgehog3d_dll:0x10005890, hedgehog3d_dll:0x10007620, hedgehog3d_dll:0x1001fde0, hedgehog3d_dll:0x10066260, hedgehog3d_dll:0x100706c0, hedgehog3d_dll:0x10073720, hedgehog3d_dll:0x100740e0, ngp_dll:0x100f1e90, rbr_rx_dll:0x10016700, rbr_rx_dll:0x100205b0, rbr_sse_non4gb:0x0047e1e0, rbr_sse_non4gb:0x004f20c0, rbr_sse_non4gb:0x004f2150, rbr_sse_non4gb:0x0043d550, rbr_sse_non4gb:0x0049bc90, rbr_sse_non4gb:0x0049bf90, rbr_sse_non4gb:0x0049c170, rbr_sse_non4gb:0x004525d0, rbr_sse_non4gb:0x00452610, rbr_sse_non4gb:0x005f71e0, rbr_sse_non4gb:0x005f7670, rbr_sse_non4gb:0x00602240, rbr_sse_non4gb:0x00605100, rbr_sse_non4gb:0x00603fe0, rbr_sse_non4gb:0x00605670
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -300,6 +302,7 @@ struct GpuDraw {
     source_prop_id: Option<u32>,
     hidden: bool,
     is_foliage_sway: bool,
+    cull_backface: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -427,7 +430,7 @@ pub struct Renderer {
     sky_pipeline: wgpu::RenderPipeline,
     /// Camera-following `Maps/Clouds.lbs` alpha-blended dome pipeline (`CHH_KClouds`, `depth_write = false`, `Always`).
     cloud_pipeline: wgpu::RenderPipeline,
-    /// Pre-terrain depth-disabled Superbowl sky-dome pipelines (`HedgeHog3D.dll!0x10052040`, `RR-6`).
+    /// Pre-terrain depth-disabled Superbowl sky-dome pipelines (`HedgeHog3D.dll!0x1002f0c0`, `RR-6`).
     superbowl_solid_pipeline: wgpu::RenderPipeline,
     superbowl_cutout_pipeline: wgpu::RenderPipeline,
     opaque_pipeline: wgpu::RenderPipeline,
@@ -437,6 +440,9 @@ pub struct Renderer {
     /// Opacity-mapped `CarPlastic` pipeline (`ZWrite=true, AlphaBlend, Cull=None`; `RR-12`).
     car_plastic_blend_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
+    /// Backface-culled transparent pipeline for retail `CarGlass` / `CarIntGlass` windows
+    /// (`HedgeHog3D.dll!0x1007b930` / `0x1001e168`: `D3DCULL_CW` so exterior and interior glass shells cull cleanly).
+    car_transparent_pipeline: wgpu::RenderPipeline,
     /// Single-pass 1× LDR cutout pipeline used by the 1× rearview mirror RTT pass.
     mirror_cutout_pipeline_1x: wgpu::RenderPipeline,
     /// 1× LDR pipelines `(sky, cloud, superbowl_solid, superbowl_cutout, opaque, double_sided_opaque)`
@@ -1025,6 +1031,16 @@ impl Renderer {
             Some(wgpu::BlendState::ALPHA_BLENDING),
             msaa_samples,
         );
+        let car_transparent_pipeline = make_geom_pipeline(
+            "car_transparent_pipeline",
+            "fs_main_opaque",
+            Some(wgpu::Face::Back),
+            false,
+            wgpu::CompareFunction::Greater,
+            wgpu::ColorWrites::ALL,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            msaa_samples,
+        );
         let mirror_cutout_pipeline_1x = make_geom_pipeline(
             "mirror_cutout_pipeline_1x",
             "fs_main_cutout",
@@ -1367,9 +1383,9 @@ impl Renderer {
         let turntable_renderer = CarTurntableRenderer::new(&device, &queue, config.color_format);
 
         // Exact count of `wgpu::RenderPipeline`s compiled in `from_device` across `Renderer` and
-        // all persistent sub-renderers (`34` at MSAA 1×, `40` at MSAA 4× with 1× mirror/env variants).
-        let core_pipelines = if mirror_pipelines_1x.is_some() { 19u64 } else { 13u64 };
-        let sub_pipelines = 2 + 1 + 1 + 1 + 2 + 1 + 1 + 10 + 2;
+        // all persistent sub-renderers (`37` at MSAA 1×, `43` at MSAA 4× with 1× mirror/env variants).
+        let core_pipelines = if mirror_pipelines_1x.is_some() { 20u64 } else { 14u64 };
+        let sub_pipelines = 2 + 1 + 1 + 1 + 2 + 1 + 3 + 10 + 2;
         let pipelines_compiled = core_pipelines + sub_pipelines;
         let loaded_game_root = scene.game_root.clone();
         let game_root_atlas_uploads = u64::from(loaded_game_root.is_some());
@@ -1405,6 +1421,7 @@ impl Renderer {
             cutout_pipeline,
             car_plastic_blend_pipeline,
             transparent_pipeline,
+            car_transparent_pipeline,
             mirror_cutout_pipeline_1x,
             mirror_pipelines_1x,
             frame_buffer,
@@ -2370,7 +2387,6 @@ impl Renderer {
             } else {
                 glam::Mat3::IDENTITY
             };
-            let flip_winding = world_det.is_finite() && world_det < 0.0;
             let mut char_min = glam::Vec3::splat(f32::INFINITY);
             let mut char_max = glam::Vec3::splat(f32::NEG_INFINITY);
 
@@ -2396,10 +2412,7 @@ impl Renderer {
                         char_min = char_min.min(wp);
                         char_max = char_max.max(wp);
                     }
-                    let mut wn = normal_mat.mul_vec3(glam::Vec3::from(norm));
-                    if flip_winding {
-                        wn = -wn;
-                    }
+                    let wn = normal_mat.mul_vec3(glam::Vec3::from(norm));
                     v.position = wp.to_array();
                     v.normal = wn.normalize_or(glam::Vec3::Y).to_array();
                     self.skin_gpu_scratch.push(v);
@@ -2704,7 +2717,7 @@ impl Renderer {
 
     /// Samples a `5×9` terrain-conforming ground-height grid beneath the active vehicle pose so
     /// `Textures/car_dpshad2.tga` hugs crests, cambers, and attenuates cleanly during jumps
-    /// (`RBR!0x006041f8..0x006045df`).
+    /// (`RBR!0x00601a60`, `0x00603fe0`, `0x00605670`).
     pub fn update_car_drop_shadow_ground<F>(&mut self, mut ground_y_at: F)
     where
         F: FnMut(f32, f32, f32) -> f32,
@@ -2844,7 +2857,7 @@ impl Renderer {
     }
 
     /// Computes world-space left & right dynamic car headlight spotlight uniforms
-    /// (`RBR!0x00469210`, `HedgeHog3D.dll!0x10016fd0`) using precomputed scene headlight anchors.
+    /// (`RBRHUD.dll!0x103698e0` RSF world spotlight cones) using precomputed scene headlight anchors.
     fn compute_headlight_uniforms(&self) -> HeadlightUniforms {
         let night = self.atmosphere.night_dusk_factor.clamp(0.0, 1.0);
         let base_on = self.car_lights.headlights;
@@ -3573,7 +3586,6 @@ impl Renderer {
             } else {
                 glam::Mat3::IDENTITY
             };
-            let flip_winding = world_det.is_finite() && world_det < 0.0;
             let mut char_min = glam::Vec3::splat(f32::INFINITY);
             let mut char_max = glam::Vec3::splat(f32::NEG_INFINITY);
 
@@ -3599,10 +3611,7 @@ impl Renderer {
                         char_min = char_min.min(wp);
                         char_max = char_max.max(wp);
                     }
-                    let mut wn = normal_mat.mul_vec3(glam::Vec3::from(norm));
-                    if flip_winding {
-                        wn = -wn;
-                    }
+                    let wn = normal_mat.mul_vec3(glam::Vec3::from(norm));
                     v.position = wp.to_array();
                     v.normal = wn.normalize_or(glam::Vec3::Y).to_array();
                     self.skin_gpu_scratch.push(v);
@@ -5491,7 +5500,7 @@ impl Renderer {
                 stats.main_tris_submitted += u64::from(cd.index_count / 3);
             }
 
-            // 1b. Pre-terrain Superbowl sky dome (`HedgeHog3D.dll!0x10052040`, `RR-6`):
+            // 1b. Pre-terrain Superbowl sky dome (`HedgeHog3D.dll!0x1002f0c0`, `RR-6`):
             //     `depth_write = false`, `depth_compare = Always`, `cull_mode = None` so far-horizon
             //     superbowl backdrops always paint behind terrain and never occlude stage geometry.
             let mut sb_solid_bound = false;
@@ -5930,7 +5939,7 @@ impl Renderer {
             }
 
             // 2d. Road skidmarks & retail under-car drop shadow (`Textures/car_dpshad2.tga`,
-            //     `RBR!0x00605100..0x006045df`), rendered before `Transparent` so glass blends over them.
+            //     `RBR!0x00601a60`, `0x00603fe0`, `0x00605670`), rendered before `Transparent` so glass blends over them.
             let mut need_geom_frame_bg = false;
             if self
                 .effects_renderer
@@ -6075,26 +6084,43 @@ impl Renderer {
                 ));
             }
             if !self.transparent_scratch.is_empty() {
-                self.transparent_scratch
-                    .sort_by(|a, b| b.1.total_cmp(&a.1));
-                pass.set_pipeline(&self.transparent_pipeline);
-                stats.pipeline_switches += 1;
-                if need_geom_frame_bg {
-                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                    stats.bind_group_switches += 1;
-                    stats.main_bind_group_switches += 1;
-                }
-                if !scene_vb_bound {
-                    pass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
-                    pass.set_index_buffer(
-                        scene_gpu.index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-                }
+                let item_cull = |it: &TransparentItem| match it {
+                    TransparentItem::Surface(idx) => scene_gpu.draws[*idx].cull_backface,
+                    TransparentItem::Instanced { .. } => false,
+                };
+                self.transparent_scratch.sort_by(|a, b| {
+                    b.1.total_cmp(&a.1)
+                        .then_with(|| item_cull(&a.0).cmp(&item_cull(&b.0)))
+                });
+                let mut cur_cull_backface: Option<bool> = None;
+                let mut bound_frame_bg = !need_geom_frame_bg;
                 for (item, _) in &self.transparent_scratch {
                     match item {
                         TransparentItem::Surface(draw_idx) => {
                             let d = &scene_gpu.draws[*draw_idx];
+                            if cur_cull_backface != Some(d.cull_backface) {
+                                pass.set_pipeline(if d.cull_backface {
+                                    &self.car_transparent_pipeline
+                                } else {
+                                    &self.transparent_pipeline
+                                });
+                                stats.pipeline_switches += 1;
+                                cur_cull_backface = Some(d.cull_backface);
+                                if !bound_frame_bg {
+                                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                                    stats.bind_group_switches += 1;
+                                    stats.main_bind_group_switches += 1;
+                                    bound_frame_bg = true;
+                                }
+                                if !scene_vb_bound {
+                                    pass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+                                    pass.set_index_buffer(
+                                        scene_gpu.index_buffer.slice(..),
+                                        wgpu::IndexFormat::Uint32,
+                                    );
+                                    scene_vb_bound = true;
+                                }
+                            }
                             if d.is_rearview_mirror && render_mirror_rtt {
                                 pass.set_bind_group(1, &self.mirror_renderer.tex_set_bg, &[]);
                                 stats.bind_group_switches += 1;
@@ -6133,6 +6159,25 @@ impl Renderer {
                             let Some(u_off) = g.transparent_uniform_offset else {
                                 continue;
                             };
+                            if cur_cull_backface != Some(false) {
+                                pass.set_pipeline(&self.transparent_pipeline);
+                                stats.pipeline_switches += 1;
+                                cur_cull_backface = Some(false);
+                                if !bound_frame_bg {
+                                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                                    stats.bind_group_switches += 1;
+                                    stats.main_bind_group_switches += 1;
+                                    bound_frame_bg = true;
+                                }
+                                if !scene_vb_bound {
+                                    pass.set_vertex_buffer(0, scene_gpu.vertex_buffer.slice(..));
+                                    pass.set_index_buffer(
+                                        scene_gpu.index_buffer.slice(..),
+                                        wgpu::IndexFormat::Uint32,
+                                    );
+                                    scene_vb_bound = true;
+                                }
+                            }
                             if cur_tex_set != Some(g.tex_set_idx) {
                                 pass.set_bind_group(
                                     1,
@@ -6877,6 +6922,7 @@ fn build_scene_gpu_resources(
             source_prop_id: d.source_prop_id,
             hidden,
             is_foliage_sway: d.btb_shader_mode == BtbShaderMode::LbsFoliageSway,
+            cull_backface: d.cull_backface,
         };
         if let Some(ref cloud_stem) = d.cloud_name {
             cloud_draws.push((cloud_stem.to_ascii_lowercase(), gpu_draw));

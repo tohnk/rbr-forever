@@ -4,6 +4,8 @@
 //! Decodes RBR's shipped DXT1/DXT3/DXT5 particle, skidmark, raindrop, wiper-trail, and cracked
 //! windshield textures into GPU-ready uniform `2DArray` layers, with clean procedural fallbacks
 //! whenever `game_root` is unavailable (e.g. synthetic unit tests).
+//!
+//! Provenance: rbr_sse_non4gb:0x00451770, rbr_sse_non4gb:0x00465760, rbr_sse_non4gb:0x005f0320, rbr_sse_non4gb:0x005f0de0
 
 use std::fs;
 use std::path::Path;

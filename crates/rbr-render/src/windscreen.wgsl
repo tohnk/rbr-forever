@@ -1,3 +1,7 @@
+// Provenance: rbr_sse_non4gb:0x00450d60, rbr_sse_non4gb:0x00451770, rbr_sse_non4gb:0x00451e00, rbr_sse_non4gb:0x00451f00
+// Note: retail NParticleSystem2D uses D3D9 fixed-function FVF 0x142 (not CarGlassInternal.pso),
+// dispatched by Ghidra-missed CWindscreenRenderer::Render (rbr_sse_non4gb:0x00452020..0x004521d5).
+
 struct WsVsIn {
     @location(0) pos_ndc: vec2<f32>,
     @location(1) uv: vec2<f32>,
@@ -66,16 +70,21 @@ fn fs_windscreen(in: WsVsOut) -> @location(0) vec4<f32> {
     let quad_feather = edge_x * edge_y;
 
     if (in.params.y > 2.5) {
-        // Subtle translucent water-film mist left briefly behind sweeping wiper blades (`WS_Wiper_Trail.dds`).
-        let mist = (0.35 + 0.65 * texel.a) * in.color.a * quad_feather * glass_mask;
-        if (mist < 0.004) {
+        // Retail `Effect Wiper Trail` (`WS_Wiper_Trail.dds`, `128x128 DXT1` with opaque `a = 1.0`,
+        // streaks authored in `texel.rgb`) rendered via Additive `SRCALPHA + ONE` (`RBR!0x00451e00`,
+        // `0x00452192`): modulate strictly by `texel.rgb` so black streak gaps add zero.
+        let streak_rgb = texel.rgb * in.color.rgb;
+        let peak = max(streak_rgb.r, max(streak_rgb.g, streak_rgb.b));
+        let alpha = clamp(in.color.a * quad_feather * glass_mask, 0.0, 0.35);
+        if (alpha < 0.002 || peak < 0.002) {
             discard;
         }
-        return encode_ws_out(vec3<f32>(0.82, 0.88, 0.94) * in.color.rgb, clamp(mist, 0.0, 0.22));
+        return encode_ws_out(clamp(streak_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
     }
     if (in.params.y > 1.5) {
-        // Cracked windshield (`Textures/WS_Broken.dds`): crisp specular white-silver glass fractures.
-        let alpha = texel.a * in.color.a * glass_mask;
+        // Cracked windshield (`Textures/WS_Broken.dds`, Alpha Blend): render across the full
+        // windshield surface without heuristic `glass_mask` cutoff (`RBR!0x00451f00`).
+        let alpha = texel.a * in.color.a;
         if (alpha < 0.01) {
             discard;
         }
@@ -83,12 +92,14 @@ fn fs_windscreen(in: WsVsOut) -> @location(0) vec4<f32> {
         return encode_ws_out(clamp(crack_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(alpha, 0.0, 0.92));
     }
     if (in.params.y > 0.5) {
-        // Subtractive/dark refraction rim (`WS_Rain_Sub.dds`): subtle dark lower meniscus for 3D depth.
+        // Retail `WS_Rain_Sub.dds` rendered via `D3DBLENDOP_REVSUBTRACT` (`dst - src * src_alpha`,
+        // `RBR!0x00451e00` `[esi+0x60]`): subtracts refraction rim luminance proportionally.
         let alpha = texel.a * in.color.a * quad_feather * glass_mask;
         if (alpha < 0.01) {
             discard;
         }
-        return encode_ws_out(vec3<f32>(0.04, 0.06, 0.09), clamp(alpha * 0.58, 0.0, 0.50));
+        let sub_rgb = max(texel.rgb, vec3<f32>(texel.a * 0.55)) * in.color.rgb;
+        return encode_ws_out(clamp(sub_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(alpha * 0.55, 0.0, 0.60));
     }
 
     // Bright glass water meniscus / running raindrop streak (`WS_Rain_Add.dds`, `WS_Rain_Adddropline.dds`).

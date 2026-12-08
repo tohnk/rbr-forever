@@ -1,7 +1,7 @@
 //! Shared RSF `Plugins/RBRHUD/` runtime evaluator, 3D cockpit offscreen RT gauge renderer,
 //! and 2D screen-space overlay renderer.
 //!
-//! Provenance: `RBRHUD.dll!0x1030bcb0..0x104009de`.
+//! Provenance: rbrhud_dll:0x1030bcb0..0x104009de, rbrhud_dll:0x103126d0, rbrhud_dll:0x10326e33, rbrhud_dll:0x10329d90, rbrhud_dll:0x103406b0, rbrhud_dll:0x10352890, rbrhud_dll:0x1037ae50, rbrhud_dll:0x1038f810, rbrhud_dll:0x10394360, rbrhud_dll:0x10395e70, rbrhud_dll:0x10396280, rbrhud_dll:0x103990a0, rbrhud_dll:0x1039a370, rbrhud_dll:0x1039b5d0, rbrhud_dll:0x1039c5b0, rbrhud_dll:0x1039d4e0, rbrhud_dll:0x1039d620, rbrhud_dll:0x103b5d70, rbrhud_dll:0x103f4c02, rbrhud_dll:0x103f6830, rbrhud_dll:0x103f6b50, rbrhud_dll:0x10400900
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -546,6 +546,23 @@ impl RbrHudTelemetrySnapshot {
     #[must_use]
     pub fn eval_predicate(&self, key: &str, pred: &RbrHudPredicate) -> bool {
         let low = key.trim().to_ascii_lowercase();
+        if low == "upshift" {
+            // Retail `RBRHUD.dll!CTelemetryUpShift` (`0x1039d620`/`0x1039d640`/`0x1039d670`):
+            // ALL predicates (`Truthy`, `Limit`, `Threshold`, `EqualNum`, `Range`) require
+            // `gear_upshift_rpm != 0.0` (returns false in Neutral/Reverse/top gear).
+            if self.gear_upshift_rpm <= 1.0 {
+                return false;
+            }
+            let diff = self.rpm - self.gear_upshift_rpm;
+            return match pred {
+                RbrHudPredicate::Truthy => diff >= 0.0,
+                RbrHudPredicate::Threshold(th) => diff >= *th,
+                RbrHudPredicate::Limit(lim) => diff <= *lim,
+                RbrHudPredicate::EqualNum(target) => (diff - *target).abs() < 1e-3,
+                RbrHudPredicate::Range { min, max } => diff >= *min && diff <= *max,
+                RbrHudPredicate::EqualStr(_) => false,
+            };
+        }
         if low == "downshift" {
             // Retail `RBRHUD.dll!CTelemetryDownShift` (`0x10396280..0x10396322`, `Audit C R2`):
             // guarded by `downshift_rpm != 0`:
@@ -720,8 +737,9 @@ impl RbrHudVertex {
 #[derive(Debug, Clone, Default)]
 pub struct RbrHudEvalState {
     pub elapsed_s: f32,
-    /// Per-drawable `(angle_deg, velocity_deg_s)` for analog `Rotating` needles.
-    needle_state: Vec<(f32, f32, bool)>,
+    /// Per-drawable `(angle_deg, velocity_deg_s, initialized, accum_s)` for analog `Rotating` needles
+    /// (`RBRHUD.dll!0x10329d90..0x1032a11b`).
+    needle_state: Vec<(f32, f32, bool, f32)>,
     /// Previous `Damage` level per drawable index (for `autoHideWhenNoDamage` transition detection).
     prev_damage_levels: Vec<u8>,
     /// Remaining reveal time (`s`) when `autoHideWhenNoDamage == true`.
@@ -735,7 +753,7 @@ impl RbrHudEvalState {
     pub fn new(drawable_count: usize) -> Self {
         Self {
             elapsed_s: 0.0,
-            needle_state: vec![(0.0, 0.0, false); drawable_count],
+            needle_state: vec![(0.0, 0.0, false, 0.0); drawable_count],
             prev_damage_levels: vec![1; drawable_count],
             auto_hide_timer_s: 0.0,
             first_frame: true,
@@ -744,7 +762,7 @@ impl RbrHudEvalState {
 
     pub fn ensure_len(&mut self, drawable_count: usize) {
         if self.needle_state.len() != drawable_count {
-            self.needle_state.resize(drawable_count, (0.0, 0.0, false));
+            self.needle_state.resize(drawable_count, (0.0, 0.0, false, 0.0));
         }
         if self.prev_damage_levels.len() != drawable_count {
             self.prev_damage_levels.resize(drawable_count, 1);
@@ -753,7 +771,7 @@ impl RbrHudEvalState {
 
     pub fn reset(&mut self) {
         self.elapsed_s = 0.0;
-        self.needle_state.fill((0.0, 0.0, false));
+        self.needle_state.fill((0.0, 0.0, false, 0.0));
         self.prev_damage_levels.fill(1);
         self.auto_hide_timer_s = 0.0;
         self.first_frame = true;
@@ -849,31 +867,35 @@ pub fn eval_colour_stops(stops: &[(f32, [f32; 4])], val: f32, fallback: [f32; 4]
     stops[stops.len() - 1].1
 }
 
-/// Formats a numeric telemetry value according to `RbrHudNumberFormat`.
+/// Formats a numeric telemetry value according to `RbrHudNumberFormat` matching
+/// `RBRHUD.dll!0x1038f810`, `0x103b5d70`, and `0x1037ae50..0x1037b110`.
+///
+/// Provenance: rbrhud_dll:0x1037ae50, rbrhud_dll:0x1038f810, rbrhud_dll:0x103b5d70
 #[must_use]
 pub fn format_rbrhud_number(val: f32, fmt: RbrHudNumberFormat) -> String {
     let v = if val.is_finite() { val } else { 0.0 };
     match fmt {
-        RbrHudNumberFormat::Whole | RbrHudNumberFormat::Padded1 => format!("{}", v.trunc() as i64),
-        RbrHudNumberFormat::RoundedWhole => format!("{}", v.round() as i64),
+        RbrHudNumberFormat::Whole
+        | RbrHudNumberFormat::Padded1
+        | RbrHudNumberFormat::RoundedWhole => format!("{}", v.round() as i64),
         RbrHudNumberFormat::Decimal1 => format!("{v:.1}"),
         RbrHudNumberFormat::Decimal2 => format!("{v:.2}"),
-        RbrHudNumberFormat::Percentage => format!("{}", (v * 100.0).round() as i64),
-        RbrHudNumberFormat::Padded2 => format!("{:02}", v.trunc().max(0.0) as i64),
-        RbrHudNumberFormat::Padded3 => format!("{:03}", v.trunc().max(0.0) as i64),
-        RbrHudNumberFormat::Padded4 => format!("{:04}", v.trunc().max(0.0) as i64),
-        RbrHudNumberFormat::PaddedSpace2 => format!("{:2}", v.trunc() as i64),
-        RbrHudNumberFormat::PaddedSpace3 => format!("{:3}", v.trunc() as i64),
-        RbrHudNumberFormat::PaddedSpace4 => format!("{:4}", v.trunc() as i64),
+        RbrHudNumberFormat::Percentage => format!("{}%", (v * 100.0).round() as i64),
+        RbrHudNumberFormat::Padded2 => format!("{:02}", v.round().max(0.0) as i64),
+        RbrHudNumberFormat::Padded3 => format!("{:03}", v.round().max(0.0) as i64),
+        RbrHudNumberFormat::Padded4 => format!("{:04}", v.round().max(0.0) as i64),
+        RbrHudNumberFormat::PaddedSpace2 => format!(" {:2}", v.round() as i64),
+        RbrHudNumberFormat::PaddedSpace3 => format!(" {:3}", v.round() as i64),
+        RbrHudNumberFormat::PaddedSpace4 => format!(" {:4}", v.round() as i64),
         RbrHudNumberFormat::TimeMinSec => {
             let neg = v < 0.0;
             let total = v.abs().floor() as u64;
             let mins = total / 60;
             let secs = total % 60;
             if neg {
-                format!("-{mins}:{secs:02}")
+                format!("-{mins:02}:{secs:02}")
             } else {
-                format!("{mins}:{secs:02}")
+                format!("{mins:02}:{secs:02}")
             }
         }
         RbrHudNumberFormat::TimeMinSecM => {
@@ -884,9 +906,9 @@ pub fn format_rbrhud_number(val: f32, fmt: RbrHudNumberFormat) -> String {
             let secs = (total_tenths / 10) % 60;
             let mins = total_tenths / 600;
             if neg {
-                format!("-{mins}:{secs:02}.{tenths}")
+                format!("-{mins:02}:{secs:02}.{tenths}")
             } else {
-                format!("{mins}:{secs:02}.{tenths}")
+                format!("{mins:02}:{secs:02}.{tenths}")
             }
         }
         RbrHudNumberFormat::TimeMinSecMs => {
@@ -897,9 +919,9 @@ pub fn format_rbrhud_number(val: f32, fmt: RbrHudNumberFormat) -> String {
             let secs = (total_cs / 100) % 60;
             let mins = total_cs / 6000;
             if neg {
-                format!("-{mins}:{secs:02}.{cs:02}")
+                format!("-{mins:02}:{secs:02}:{cs:02}")
             } else {
-                format!("{mins}:{secs:02}.{cs:02}")
+                format!("{mins:02}:{secs:02}:{cs:02}")
             }
         }
         RbrHudNumberFormat::TimeMinSecMsc => {
@@ -910,9 +932,9 @@ pub fn format_rbrhud_number(val: f32, fmt: RbrHudNumberFormat) -> String {
             let secs = (total_ms / 1000) % 60;
             let mins = total_ms / 60_000;
             if neg {
-                format!("-{mins}:{secs:02}.{ms:03}")
+                format!("-{mins:02}:{secs:02}:{ms:03}")
             } else {
-                format!("{mins}:{secs:02}.{ms:03}")
+                format!("{mins:02}:{secs:02}:{ms:03}")
             }
         }
         RbrHudNumberFormat::TimeHoursMin => {
@@ -1171,6 +1193,8 @@ pub fn emit_drawables_triangles(
                 points,
                 digital,
                 rotation_speed,
+                spring_constant,
+                damping_ratio,
             } => {
                 color[3] *= params.opacity;
                 if color[3] <= 0.001 {
@@ -1183,24 +1207,44 @@ pub fn emit_drawables_triangles(
                     st.0 = target_deg;
                     st.1 = 0.0;
                     st.2 = true;
+                    st.3 = 0.0;
                     target_deg
                 } else {
-                    // 90 Hz fixed-step damped spring matching `RBRHUD.dll!0x10329d90`.
+                    // Exact `RBRHUD.dll!0x10329d90..0x1032a11b` (`CRotatingDrawable::Update`):
+                    // persistent 90 Hz time accumulator clamped to `1/3 s`, explicit Euler step
+                    // `acc = k * (target - cur) - 2 * sqrt(k) * zeta * vel`,
+                    // `new_vel = vel + acc * H`, `cur += vel * H * rotationSpeed`.
                     const H: f32 = 1.0 / 90.0;
-                    let omega = (*rotation_speed * 2.4).clamp(2.5, 55.0);
-                    let zeta = 0.85f32;
-                    let mut rem = dt;
+                    const MAX_ACCUM: f32 = 1.0 / 3.0;
+                    let k = if spring_constant.is_finite() {
+                        spring_constant.max(0.01)
+                    } else {
+                        30.0
+                    };
+                    let zeta = if damping_ratio.is_finite() {
+                        damping_ratio.max(0.0)
+                    } else {
+                        2.0
+                    };
+                    let rot_spd = if rotation_speed.is_finite() {
+                        rotation_speed.max(0.0)
+                    } else {
+                        10.0
+                    };
+                    let two_sqrt_k_zeta = 2.0 * k.sqrt() * zeta;
+                    let mut accum = (st.3 + dt).min(MAX_ACCUM);
                     let mut cur = st.0;
                     let mut vel = st.1;
-                    while rem > 1e-5 {
-                        let step = rem.min(H);
-                        let acc = omega * omega * (target_deg - cur) - 2.0 * zeta * omega * vel;
-                        vel += acc * step;
-                        cur += vel * step;
-                        rem -= step;
+                    while accum >= H {
+                        let acc = k * (target_deg - cur) - two_sqrt_k_zeta * vel;
+                        let new_vel = vel + acc * H;
+                        cur += vel * H * rot_spd;
+                        vel = new_vel;
+                        accum -= H;
                     }
                     st.0 = cur;
                     st.1 = vel;
+                    st.3 = accum;
                     cur
                 };
                 if let Some(r) = atlas.object(texture) {
@@ -3023,6 +3067,8 @@ mod tests {
                 points: vec![(0.0, 0.0), (8000.0, 240.0)],
                 digital,
                 rotation_speed: 10.0,
+                spring_constant: 30.0,
+                damping_ratio: 2.0,
             },
         };
         let mut telem = RbrHudTelemetrySnapshot {
@@ -3053,29 +3099,32 @@ mod tests {
             base_params(),
             &mut verts,
         );
-        // Step jump to 8000 RPM (240 deg)
+        // Step jump to 8000 RPM (240 deg) over 2 frames (`2 * 0.016s` -> 2 fixed `1/90s` steps so
+        // explicit Euler advances velocity on step 1 and position on step 2 per `RBRHUD.dll!0x1032a0c1`).
         telem.rpm = 8000.0;
-        verts.clear();
-        emit_drawables_triangles(
-            &[make_rot(true)],
-            &BTreeMap::new(),
-            &atlas,
-            &telem,
-            &mut st_dig,
-            0.016,
-            base_params(),
-            &mut verts,
-        );
-        emit_drawables_triangles(
-            &[make_rot(false)],
-            &BTreeMap::new(),
-            &atlas,
-            &telem,
-            &mut st_ana,
-            0.016,
-            base_params(),
-            &mut verts,
-        );
+        for _ in 0..2 {
+            verts.clear();
+            emit_drawables_triangles(
+                &[make_rot(true)],
+                &BTreeMap::new(),
+                &atlas,
+                &telem,
+                &mut st_dig,
+                0.016,
+                base_params(),
+                &mut verts,
+            );
+            emit_drawables_triangles(
+                &[make_rot(false)],
+                &BTreeMap::new(),
+                &atlas,
+                &telem,
+                &mut st_ana,
+                0.016,
+                base_params(),
+                &mut verts,
+            );
+        }
         assert!((st_dig.needle_state[0].0 - 240.0).abs() < 1e-3);
         assert!(
             st_ana.needle_state[0].0 > 0.5 && st_ana.needle_state[0].0 < 200.0,
@@ -3416,5 +3465,105 @@ mod tests {
         // NOT rightward (+X in px -> +0.02 clip X).
         assert!((num_verts[6].pos[0] - num_verts[0].pos[0]).abs() < 1e-4);
         assert!(((num_verts[6].pos[1] - num_verts[0].pos[1]) - (-0.02)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn stage1b3_m12_format_rbrhud_number_matches_rbrhud_dll() {
+        assert_eq!(format_rbrhud_number(0.85, RbrHudNumberFormat::Percentage), "85%");
+        assert_eq!(format_rbrhud_number(65.345, RbrHudNumberFormat::TimeMinSec), "01:05");
+        assert_eq!(format_rbrhud_number(65.345, RbrHudNumberFormat::TimeMinSecM), "01:05.3");
+        assert_eq!(format_rbrhud_number(65.345, RbrHudNumberFormat::TimeMinSecMs), "01:05:34");
+        assert_eq!(format_rbrhud_number(65.345, RbrHudNumberFormat::TimeMinSecMsc), "01:05:345");
+        assert_eq!(format_rbrhud_number(99.9, RbrHudNumberFormat::Whole), "100");
+        assert_eq!(format_rbrhud_number(9.6, RbrHudNumberFormat::Padded2), "10");
+        assert_eq!(format_rbrhud_number(5.0, RbrHudNumberFormat::PaddedSpace2), "  5");
+    }
+
+    #[test]
+    fn stage1b3_m13_rotating_needle_overdamped_no_overshoot_and_90hz_accum() {
+        let atlas = dummy_atlas();
+        let make_needle = |rotation_speed: f32, spring_constant: f32, damping_ratio: f32| RbrHudDrawable {
+            common: RbrHudDrawableCommon {
+                name: "rpm_needle".to_string(),
+                mode: 0,
+                xpos: 100.0,
+                ypos: 100.0,
+                scale: 1.0,
+                rotation_deg: 0.0,
+                colour: [1.0; 4],
+                effects: vec![],
+                effect_eval_or: false,
+            },
+            kind: RbrHudDrawableKind::Rotating {
+                data: "RPM".to_string(),
+                texture: "needle".to_string(),
+                pivot: Some([10.0, 40.0]),
+                points: vec![(0.0, 0.0), (8000.0, 180.0)],
+                digital: false,
+                rotation_speed,
+                spring_constant,
+                damping_ratio,
+            },
+        };
+        let run_rate = |needle: &RbrHudDrawable, hz: usize| -> (f32, f32) {
+            let mut telem = RbrHudTelemetrySnapshot { rpm: 0.0, ..Default::default() };
+            let mut st = RbrHudEvalState::new(1);
+            let mut verts = Vec::new();
+            emit_drawables_triangles(std::slice::from_ref(needle), &BTreeMap::new(), &atlas, &telem, &mut st, 1.0 / hz as f32, base_params(), &mut verts);
+            telem.rpm = 8000.0;
+            let mut peak = 0.0f32;
+            for _ in 0..hz {
+                verts.clear();
+                emit_drawables_triangles(std::slice::from_ref(needle), &BTreeMap::new(), &atlas, &telem, &mut st, 1.0 / hz as f32, base_params(), &mut verts);
+                peak = peak.max(st.needle_state[0].0);
+            }
+            (st.needle_state[0].0, peak)
+        };
+        // 1. Exact 90 Hz persistent accumulator gives identical peak & settled angle at 60 Hz vs 120 Hz.
+        let def_needle = make_needle(10.0, 30.0, 2.0);
+        let (final_60, peak_60) = run_rate(&def_needle, 60);
+        let (final_120, peak_120) = run_rate(&def_needle, 120);
+        assert!(
+            (peak_60 - peak_120).abs() < 1e-3 && (final_60 - final_120).abs() < 1e-2,
+            "M13: persistent 1/90s accumulator must match across 60Hz vs 120Hz (60=({final_60},{peak_60}), 120=({final_120},{peak_120}))"
+        );
+        // 2. Effective damping ratio `zeta_eff = zeta / sqrt(rotationSpeed)`:
+        //    at `rotationSpeed = 1.0, zeta = 2.0` (`zeta_eff = 2.0` overdamped) zero overshoot,
+        //    whereas `damping_ratio = 0.5` at `rotationSpeed = 10.0` rings dramatically higher than `zeta = 2.0`.
+        let (_, peak_overdamped) = run_rate(&make_needle(1.0, 30.0, 2.0), 120);
+        let (_, peak_underdamped) = run_rate(&make_needle(10.0, 30.0, 0.5), 120);
+        assert!(
+            peak_overdamped <= 180.001,
+            "M13: overdamped (rot=1, k=30, zeta=2) must not overshoot 180 deg, got {peak_overdamped}"
+        );
+        assert!(
+            peak_underdamped > peak_120 + 25.0,
+            "M13: dampingRatio must actively control needle overshoot (zeta=0.5 peak={peak_underdamped}, zeta=2.0 peak={peak_120})"
+        );
+    }
+
+    #[test]
+    fn stage1b3_l12_upshift_predicate_guards_zero_upshift_rpm() {
+        let snap = RbrHudTelemetrySnapshot {
+            rpm: 4000.0,
+            gear_upshift_rpm: 0.0,
+            ..Default::default()
+        };
+        assert!(
+            !snap.eval_predicate("UpShift", &RbrHudPredicate::Limit(0.0)),
+            "L12: UpShift Limit(0.0) must be false when gear_upshift_rpm == 0 (RBRHUD!0x1039d640)"
+        );
+        assert!(
+            !snap.eval_predicate("UpShift", &RbrHudPredicate::Range { min: -20_000.0, max: 0.0 }),
+            "L12: UpShift Range must be false when gear_upshift_rpm == 0"
+        );
+        // Active gear with upshift_rpm > 0 still evaluates signed `rpm - upshift_rpm`:
+        let active = RbrHudTelemetrySnapshot {
+            rpm: 6200.0,
+            gear_upshift_rpm: 6500.0,
+            ..Default::default()
+        };
+        assert!(active.eval_predicate("UpShift", &RbrHudPredicate::Limit(0.0)));
+        assert!(!active.eval_predicate("UpShift", &RbrHudPredicate::Threshold(0.0)));
     }
 }

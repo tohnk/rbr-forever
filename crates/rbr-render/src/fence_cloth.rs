@@ -1,15 +1,17 @@
 //! Dynamic tearing `.fnc` rally tape, crowd netting, and barbed-wire cloth solver (`NStickSystem`).
 //!
 //! Independently reconstructed from `RichardBurnsRally_SSE.exe`:
-//! - `NStickSystem::CFenceHandler` (`0x00600600..0x00609d50`): Jakobsen (2001) Verlet stick/cloth
+//! - `NStickSystem::CFenceHandler` (`0x006009b0..0x00609960`): Jakobsen (2001) Verlet stick/cloth
 //!   solver with one-way car OBB coupling (zero chassis impulse/drag, `CDummyObject` at `0x00600b17`).
 //! - `0x006029b0` / `0x00602fe0`: `(cols × rows × layers)` tessellated spans + flexible/snappable posts.
 //! - `0x006080e0` / `0x006083c0`: gravity `-9.82 m/s²`, Verlet damping `0.96`, wind forces (skipped on
-//!   barbed wire `id ∈ {12, 13}`).
+//!   barbed wire `id ∈ {13, 14}`).
 //! - `0x00608860`: tape tear threshold `> 0.20 m` (`[0x72f428]`, splitting ribbon into two fluttering
 //!   halves by collapsing the torn column's quads to zero area in VRAM without index-buffer mutation);
 //!   post ground-anchor snap threshold `> 0.50 m` (`[0x730888] = 0.25 = 0.50²`), freeing the post to
 //!   tumble with `-0.8` ground-plane friction/bounce while dragging attached netting/wire.
+//!
+//! Provenance: rbr_sse_non4gb:0x006009b0, rbr_sse_non4gb:0x00602240, rbr_sse_non4gb:0x006029b0, rbr_sse_non4gb:0x00602fe0, rbr_sse_non4gb:0x00604610, rbr_sse_non4gb:0x00604960, rbr_sse_non4gb:0x00605100, rbr_sse_non4gb:0x00606270, rbr_sse_non4gb:0x00607c90, rbr_sse_non4gb:0x006080e0, rbr_sse_non4gb:0x006083c0, rbr_sse_non4gb:0x00608860, rbr_sse_non4gb:0x00609060, rbr_sse_non4gb:0x006091d0, rbr_sse_non4gb:0x00609720, rbr_sse_non4gb:0x00609960
 
 use glam::{Mat3, Vec3};
 use rbr_formats::fnc::{
@@ -880,7 +882,7 @@ fn step_active_chain(
                 st.ever_disturbed = true;
             }
 
-            // Pin boundary columns `0` and `cols - 1` onto live post rods (`0x00609980`).
+            // Pin boundary columns `0` and `cols - 1` onto live post rods (`0x00609960`).
             for r in 0..rows {
                 let tr = r as f32 / (rows - 1) as f32;
                 let y_frac = layer.top_y_frac + (layer.bot_y_frac - layer.top_y_frac) * tr;

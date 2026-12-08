@@ -1,3 +1,5 @@
+// Provenance: hedgehog3d_dll:0x1007a130, hedgehog3d_dll:0x1002e9f0, hedgehog3d_dll:0x10029bf0, hedgehog3d_dll:0x1002f0c0, hedgehog3d_dll:0x1002f600, hedgehog3d_dll:0x100553b0, hedgehog3d_dll:0x10057080, hedgehog3d_dll:0x100671c0, hedgehog3d_dll:0x100706c0, hedgehog3d_dll:0x1007b3e0, hedgehog3d_dll:0x1007b930, hedgehog3d_dll:0x1007bc60, hedgehog3d_dll:0x1007d380, hedgehog3d_dll:0x1007df00, hedgehog3d_dll:0x10017f50, hedgehog3d_dll:0x100165d0, hedgehog3d_dll:0x10001230, rbr_rx_dll:0x100198b0, rbr_rx_dll:0x10019c70, rbr_rx_dll:0x10015600, rbr_rx_dll:0x10015890, rbr_rx_dll:0x1001d510, rbr_rx_dll:0x1001d7e0, rbrhud_dll:0x10366540, rbrhud_dll:0x103698e0
+
 struct FrameUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
@@ -16,7 +18,7 @@ struct FrameUniform {
     shadow_params: vec4<f32>,
     // x: wetness (0..1), y: specular_alpha, z: specular_glossiness, w: terrain_reflectance
     weather_params: vec4<f32>,
-    // Dual dynamic car headlight spotlight cones (`RBR!0x00469210`, `HedgeHog3D.dll!0x10016fd0`).
+    // Dual dynamic car headlight spotlight cones (`RBRHUD.dll!0x103698e0`, RSF `RL*.pso` extension).
     // xyz: world bulb position, w: intensity (0..1, 0 when off or detached/smashed)
     headlight_pos_l: vec4<f32>,
     // xyz: world unit beam aim direction, w: beam range (m)
@@ -224,12 +226,9 @@ fn eval_retail_scattering(v_to_cam: vec3<f32>, view_z: f32, scale_c66x: f32) -> 
         abs(brm) < vec3<f32>(1e-10),
     );
     let sun_term = frame.scatter_sun_c55.rgb * frame.scatter_sun_c55.w;
-    let raw_ext = fex * frame.scatter_terr_c56.rgb * (frame.scatter_sun_c41.w * sun_term);
-    let has_terr_refl = max(
-        frame.scatter_terr_c56.r,
-        max(frame.scatter_terr_c56.g, frame.scatter_terr_c56.b),
-    ) > 1e-5;
-    let eff_ext = select(vec3<f32>(2.0), raw_ext, has_terr_refl);
+    // Exact `HedgeHog3D.dll!0x1007a130` (`RLSingleTexture.vso`: `mul r3, r1, c56`):
+    // no zero-reflectance fallback (preserves shipped `[01m_crisp_clear]` `Terrain_Reflectance = 0`).
+    let eff_ext = fex * frame.scatter_terr_c56.rgb * (frame.scatter_sun_c41.w * sun_term);
     let inscatter = (frame.scatter_beta_dr_c59.rgb * phase1 + frame.scatter_beta_dm_c60.rgb * phase2)
         * one_minus_fex_over_brm
         * (frame.scatter_terr_c56.w * sun_term);
@@ -597,7 +596,7 @@ fn sample_env_reflection(
     return env_col;
 }
 
-// Evaluates a single car headlamp spotlight cone onto world geometry (`RBR!0x00469210`).
+// Evaluates a single car headlamp spotlight cone onto world geometry (`RBRHUD.dll!0x103698e0`).
 fn eval_one_headlight(
     light_pos: vec3<f32>,
     intensity: f32,
@@ -640,7 +639,7 @@ fn eval_one_headlight(
     let beam_col = pow(max(frame.headlight_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2))
         * (intensity * cone * atten);
 
-    // Forward specular glint on wet asphalt/gravel road ahead (`HedgeHog3D.dll!0x10018670`).
+    // Forward specular glint on wet asphalt/gravel road ahead (`RBRHUD.dll!0x103698e0` spotlight beam).
     let hl_h_raw = l_dir + v;
     let hl_h = select(world_n, normalize(hl_h_raw), dot(hl_h_raw, hl_h_raw) > 1e-8);
     let hl_spec_pow = mix(20.0, 68.0, wetness);
@@ -701,6 +700,8 @@ fn shade_surface(
     duvy: vec2<f32>,
     wear_flags: u32,
     wear_mud_a: f32,
+    wear_mud_b: f32,
+    wear_gloss_a: f32,
     wear_scrape: vec4<f32>,
     wear_glass: vec4<f32>,
 ) -> vec4<f32> {
@@ -833,7 +834,8 @@ fn shade_surface(
         let mat_kd = select(1.0, max(draw.spec_color.g, 0.0), has_mat_scales);
         let mat_kf = select(1.0, max(draw.spec_color.b, 0.0), has_mat_scales);
         // Retail `CShaderCarBase` (`HedgeHog3D.dll!0x1007ba92..0x1007bc34`):
-        // `c80.x = Ka * max(sun_vis, 0.7) * amb_scale`, `c80.y = Kd * diff_scale * sun_vis`,
+        // `c80.x = Ka * max(sun_vis, 0.7) * Car_Ambient_Lighting`,
+        // `c80.y = Kd * Car_Diffuse_Lighting * Car_Ambient_Lighting * sun_vis`,
         // `c79.x = CookTorranceKs * sun_vis^2`.
         let car_sun_vis = clamp(1.0 - frame.fog_params.z * 0.75, 0.0, 1.0)
             * (1.0 - smoothstep(0.15, 0.70, night));
@@ -847,7 +849,7 @@ fn shade_surface(
         let ambient = select(flat_amb, mix(ground_amb, sky_amb, hemi), use_hemi);
 
         let diff = pow(frame.diffuse_color.rgb, vec3<f32>(2.2))
-            * (frame.diffuse_color.w * mat_kd * ndl * 0.88 * shadow_vis * max(car_sun_vis, 0.12) * day_scale);
+            * (frame.diffuse_color.w * frame.ambient_color.w * mat_kd * ndl * 0.88 * shadow_vis * max(car_sun_vis, 0.12) * day_scale);
         let head_lit = evaluate_headlights(in.world_pos, n_geom, v, lit_surface, wetness);
         let raw_emissive = draw.spec_color.w;
         let headlight_on = select(
@@ -861,7 +863,20 @@ fn shade_surface(
             raw_emissive < 0.0,
         );
 
-        var coated = lit_surface * (ambient + diff) + head_lit + lit_surface * emissive_gain;
+        let use_car_scatter = (scatter_mode == 1u) && ((wear_flags & 128u) == 0u);
+        var sc_car: RetailScatterResult;
+        sc_car.ext = vec3<f32>(1.0);
+        sc_car.inscatter = vec3<f32>(0.0);
+        var diffuse_amb = ambient + diff;
+        if (use_car_scatter) {
+            // Retail `HedgeHog3D.dll!0x1007bc60` + `0x1007a850`: per-car Hoffman-Preetham `c68`
+            // extinction multiplies `oD0` (`ambient + diff`), saturated to `[0, 1]` like DX8 `oD0`.
+            sc_car = eval_retail_scattering(v, view_z, 1.0);
+            let car_ext_lin = pow(clamp(sc_car.ext, vec3<f32>(0.0), vec3<f32>(4.0)), vec3<f32>(2.2));
+            diffuse_amb = clamp(diffuse_amb * car_ext_lin, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+
+        var coated = lit_surface * diffuse_amb + head_lit + lit_surface * emissive_gain;
 
         if (shader_class == 4u) {
             // Retail `CarIntGlass` (`General/CarGlassInternal.pso`) + RSF `RBRHUD` windscreen opacity
@@ -907,13 +922,15 @@ fn shade_surface(
             let ct_spec_zero = has_ct_authored && (ct_b <= 1e-4 || ct_ks <= 1e-4);
 
             if (shader_class == 5u || shader_class == 6u) {
-                // `CarRim` / `CarLight` (`5u`) & `CarPlastic` (`6u`): specular ONLY, ZERO EnvCube!
+                // `CarRim` / `CarLight` (`5u`, `CarRim.pso` `mad r0, r1, t2.w, r0` using optional
+                // `Gloss` alpha with NO mud attenuation) & `CarPlastic` (`6u`): specular ONLY, ZERO EnvCube!
                 let raw_spec_s = select(
                     (0.14 + 0.30 * ct_ks + wetness * 0.08),
                     (0.55 * ct_ks + wetness * 0.08),
                     has_ct_authored,
                 );
-                let spec_s = select(raw_spec_s * (1.0 - mud_w), 0.0, ct_spec_zero);
+                let spec_mask = select(1.0 - mud_w, wear_gloss_a, shader_class == 5u);
+                let spec_s = select(raw_spec_s * spec_mask, 0.0, ct_spec_zero);
                 coated += vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_s);
             } else {
                 let refl_dir_raw = reflect(-v, n_geom);
@@ -945,14 +962,18 @@ fn shade_surface(
                     );
                 }
 
+                let f_lo = min(fmin, fmax);
+                let f_hi = max(fmin, fmax);
                 if (shader_class == 1u) {
-                    // `CarPaint` (`CarPaint1.pso` / RSF `RBRHUD`): clearcoat masked by `tex0.a * (1 - 0.8 * mud)`.
-                    let clearcoat_mask = s0.a * (1.0 - 0.8 * mud_w);
-                    let fresnel_curve = clamp(fmin + (fmax - fmin) * pow(1.0 - ndv, fpow), 0.0, 1.5);
+                    // `CarPaint` (`CarPaint1.vso` / `CarPaint1.pso` / RSF `RBRHUD`):
+                    // clamp-bound Fresnel `clamp(0.04 + 0.96 * (1 - N.V)^p, fmin, fmax) * Kf`,
+                    // clearcoat masked by `tex0.a * (1 - dirt.b) * (1 - 0.8 * mud)`.
+                    let clearcoat_mask = s0.a * (1.0 - wear_mud_b) * (1.0 - 0.8 * mud_w);
+                    let fresnel_curve = clamp(0.04 + 0.96 * pow(1.0 - ndv, fpow), f_lo, f_hi);
                     let fresnel = clamp(
-                        (0.025 + 0.32 * fresnel_curve) * (1.0 + wetness * 0.25) * mat_kf * clearcoat_mask,
+                        fresnel_curve * (1.0 + wetness * 0.25) * mat_kf * clearcoat_mask,
                         0.0,
-                        0.95,
+                        1.0,
                     );
                     let raw_spec = select(0.18 + 0.30 * ct_ks, 0.62 * ct_ks, has_ct_authored);
                     let spec_s = select(
@@ -965,13 +986,10 @@ fn shade_surface(
                         alpha = 1.0;
                     }
                 } else if (shader_class == 2u) {
-                    // `CarPaintInt` (`CarPaintInternal.pso`): unmasked clearcoat, no mud.
-                    let fresnel_curve = clamp(fmin + (fmax - fmin) * pow(1.0 - ndv, fpow), 0.0, 1.5);
-                    let fresnel = clamp(
-                        (0.020 + 0.28 * fresnel_curve) * mat_kf,
-                        0.0,
-                        0.90,
-                    );
+                    // `CarPaintInt` (`CarPaintInternal.vso` / `CarPaintInternal.pso`): clamp-bound
+                    // Fresnel, unmasked clearcoat, no mud.
+                    let fresnel_curve = clamp(0.04 + 0.96 * pow(1.0 - ndv, fpow), f_lo, f_hi);
+                    let fresnel = clamp(fresnel_curve * mat_kf, 0.0, 1.0);
                     let raw_spec = select(0.16 + 0.28 * ct_ks, 0.56 * ct_ks, has_ct_authored);
                     let spec_s = select(clamp(raw_spec, 0.0, 0.80), 0.0, ct_spec_zero);
                     coated += vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_s) + refl_col * fresnel;
@@ -979,13 +997,14 @@ fn shade_surface(
                         alpha = 1.0;
                     }
                 } else if (shader_class == 3u) {
-                    // Exterior `CarGlass` (`CarGlass.pso`): linear Fresnel, `EnvCube^2` crisp glass reflection,
-                    // `+0.5 * lin_fresnel` grazing opacity boost (preserving `alpha <= 0.01` cutout guard).
+                    // Exterior `CarGlass` (`CarGlass.vso` / `CarGlass.pso`): clamp-bound linear Fresnel
+                    // `oD1.w = clamp(0.04 + 0.96 * (1 - N.V), fmin, fmax) * Kf`, `EnvCube^2 * oD1.w`,
+                    // and `+0.5 * oD1.w` grazing opacity boost (preserving `alpha <= 0.01` cutout guard).
                     let clearcoat_keep = 1.0 - mud_w;
-                    let lin_fresnel = clamp(fmin + (fmax - fmin) * (1.0 - ndv), 0.0, 1.5);
+                    let lin_fresnel_kf = clamp(0.04 + 0.96 * (1.0 - ndv), f_lo, f_hi) * mat_kf;
                     let rc_c = min(refl_col, vec3<f32>(2.0));
                     let glass_env = (rc_c * rc_c)
-                        * (0.55 * lin_fresnel * mat_kf * clearcoat_keep * (1.0 + wetness * 0.25));
+                        * (0.55 * lin_fresnel_kf * clearcoat_keep * (1.0 + wetness * 0.25));
                     let raw_spec = select(0.24 + 0.26 * ct_ks, 0.68 * ct_ks, has_ct_authored);
                     let spec_s = select(
                         (raw_spec + wetness * 0.12) * clearcoat_keep,
@@ -994,7 +1013,7 @@ fn shade_surface(
                     );
                     coated += vec3<f32>(1.0, 0.98, 0.94) * (spec_pow * spec_s) + glass_env;
                     if (alpha > 0.01 && alpha < 0.99) {
-                        alpha = clamp(alpha + 0.5 * lin_fresnel * clearcoat_keep, alpha, 1.0);
+                        alpha = clamp(alpha + 0.5 * lin_fresnel_kf * clearcoat_keep, alpha, 1.0);
                     }
                 } else {
                     // Generic/legacy (`0u` — crew, props, synthetic tests): preserve calibrated heuristic.
@@ -1042,7 +1061,32 @@ fn shade_surface(
             alpha = max(alpha, wear_glass.a);
         }
 
-        lit_rgb = coated;
+        if (use_car_scatter) {
+            // Retail `CarPaint1.vso` / `HedgeHog3D.dll!0x1007a850`: add per-car `c67` inscatter in
+            // sRGB (`oD1.xyz`) and apply exact retail `UseFog` linear fog before returning to linear RGB.
+            let day_srgb_c = pow(day_scale, 1.0 / 2.2);
+            let car_srgb0 = pow(max(coated, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+            var car_srgb = clamp(
+                car_srgb0 + clamp(sc_car.inscatter, vec3<f32>(0.0), vec3<f32>(1.0)) * day_srgb_c,
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+            if (frame.retail_fog_params.w > 0.5) {
+                let f_span = frame.retail_fog_params.x - frame.retail_fog_color.w;
+                let safe_span = select(f_span, 1.0, abs(f_span) < 1e-3);
+                let o_fog = clamp((frame.retail_fog_params.x - view_z) / safe_span, 0.0, 1.0);
+                let fog_srgb_c = mix(
+                    frame.retail_fog_color.rgb * day_srgb_c,
+                    vec3<f32>(0.09, 0.105, 0.145),
+                    smoothstep(0.0, 1.0, night),
+                );
+                car_srgb = mix(fog_srgb_c, car_srgb, o_fog);
+            }
+            retail_fog_applied = true;
+            lit_rgb = pow(clamp(car_srgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+        } else {
+            lit_rgb = coated;
+        }
     } else if (btb_mode == 1u || btb_mode == 2u || btb_mode == 3u) {
         // BTB secondary lit FX passes:
         // 1 = BTB_DiffuseBump[*], 2 = BTB_DiffuseSpecular[*], 3 = BTB_DiffuseBumpSpecular[*].
@@ -1163,8 +1207,8 @@ fn shade_surface(
             let o_d1 = clamp(sc.inscatter, vec3<f32>(0.0), vec3<f32>(1.0));
             let tex_srgb = pow(max(surface, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
             let baked_vis = select(
-                1.0,
-                mix(1.0, clamp(s2.r, 0.0, 1.0), clamp(in.weights.x, 0.0, 1.0)),
+                vec3<f32>(1.0),
+                clamp(s2.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
                 btb_mode == 5u && !is_sky_surf,
             );
             let dyn_shadow_mod = select(
@@ -1178,10 +1222,11 @@ fn shade_surface(
                 if (ndh > 0.05) {
                     let ndh2 = ndh * ndh;
                     let d = exp2((1.0 - 1.0 / ndh2) * spec_gloss_raw) / (ndh2 * ndh2);
-                    let spec_f = clamp(d * spec_alpha_raw * clamp(in.weights.y, 0.0, 1.0) * 4.0, 0.0, 1.0);
+                    let v1_w = clamp(d * spec_alpha_raw * clamp(in.weights.y, 0.0, 1.0), 0.0, 1.0);
                     let s3_srgb = pow(max(s3.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+                    let spec_rgb = clamp(s3_srgb * (v1_w * 4.0), vec3<f32>(0.0), vec3<f32>(1.0));
                     srgb_out = clamp(
-                        srgb_out + s3_srgb * (spec_f * baked_vis * shadow_vis),
+                        srgb_out + spec_rgb * baked_vis * shadow_vis,
                         vec3<f32>(0.0),
                         vec3<f32>(1.0),
                     );
@@ -1459,10 +1504,16 @@ fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
     }
 
     var wear_mud_a = 0.0;
+    var wear_mud_b = 0.0;
+    var wear_gloss_a = 1.0;
     var wear_scrape = vec4<f32>(0.0);
     var wear_glass = vec4<f32>(0.0);
     if ((wear_flags & 1u) != 0u) {
-        wear_mud_a = textureSample(tex1, tex_sampler, in.uv0).a;
+        let mud_s = textureSample(tex1, tex_sampler, in.uv0);
+        wear_mud_a = mud_s.a;
+        wear_mud_b = mud_s.b;
+    } else if ((wear_flags & 8192u) != 0u) {
+        wear_gloss_a = textureSample(tex1, tex_sampler, in.uv0).a;
     }
     if ((wear_flags & 2u) != 0u) {
         wear_scrape = textureSample(tex2, tex_sampler, in.uv0);
@@ -1488,6 +1539,8 @@ fn fs_main_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         duvy,
         wear_flags,
         wear_mud_a,
+        wear_mud_b,
+        wear_gloss_a,
         wear_scrape,
         wear_glass,
     );
@@ -1550,10 +1603,16 @@ fn fs_main_cutout(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
 
     let wear_flags = u32(draw.inst_flags.w + 0.5);
     var wear_mud_a = 0.0;
+    var wear_mud_b = 0.0;
+    var wear_gloss_a = 1.0;
     var wear_scrape = vec4<f32>(0.0);
     var wear_glass = vec4<f32>(0.0);
     if ((wear_flags & 1u) != 0u) {
-        wear_mud_a = textureSample(tex1, tex_sampler, in.uv0).a;
+        let mud_s = textureSample(tex1, tex_sampler, in.uv0);
+        wear_mud_a = mud_s.a;
+        wear_mud_b = mud_s.b;
+    } else if ((wear_flags & 8192u) != 0u) {
+        wear_gloss_a = textureSample(tex1, tex_sampler, in.uv0).a;
     }
     if ((wear_flags & 2u) != 0u) {
         wear_scrape = textureSample(tex2, tex_sampler, in.uv0);
@@ -1583,6 +1642,8 @@ fn fs_main_cutout(in: VsOut, @builtin(front_facing) is_front: bool) -> @location
         duvy,
         wear_flags,
         wear_mud_a,
+        wear_mud_b,
+        wear_gloss_a,
         wear_scrape,
         wear_glass,
     );

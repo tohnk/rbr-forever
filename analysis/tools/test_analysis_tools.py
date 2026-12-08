@@ -888,6 +888,13 @@ mod tests {
                     crates_dir, troot, rust_inventory.load_jsonl(cls_path), valid_artifacts=db_idx["artifacts"]
                 )
                 self.assertTrue(any("extra.rs" in e for e in errs2))
+
+                # Unindexed plugin VA mentions (e.g., RBRCountdown.dll) are still parsed cleanly
+                cd_matches = rust_inventory.RE_VA_MENTION.findall("/// Provenance: RBRCountdown.dll!0x10001234")
+                self.assertEqual(cd_matches, [("RBRCountdown.dll", "10001234")])
+                self.assertEqual(
+                    rust_inventory.KNOWN_ARTIFACT_ALIASES[cd_matches[0][0].lower()], "rbrcountdown_dll"
+                )
             finally:
                 ro.close()
 

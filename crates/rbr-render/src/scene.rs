@@ -1,4 +1,6 @@
 //! Unified GPU-ready scene representation shared by stage and car loaders.
+//!
+//! Provenance: hedgehog3d_dll:0x10080540, hedgehog3d_dll:0x10080670, hedgehog3d_dll:0x100806d0, hedgehog3d_dll:0x10001040, hedgehog3d_dll:0x1007a130, hedgehog3d_dll:0x100526f0, hedgehog3d_dll:0x10066f00, hedgehog3d_dll:0x10067930, hedgehog3d_dll:0x10027590, hedgehog3d_dll:0x10027900, rbr_rx_dll:0x100198b0, rbr_rx_dll:0x10019c70, rbr_sse_non4gb:0x00445380, rbr_sse_non4gb:0x0043d550, rbr_sse_non4gb:0x005f71e0, rbr_sse_non4gb:0x005f7670, rbr_sse_non4gb:0x00602240
 
 use std::sync::Arc;
 
@@ -268,10 +270,10 @@ pub enum CharacterBehaviorKind {
     /// Trackside wildlife hazard (`deer_01`, `moose_01`, `bird_03`, etc.) bolting when car approaches.
     WildlifeHazard,
     /// Preloaded car-flip / roadside push regional spectator (`load_car_flip1..5.lua`,
-    /// `RBR!0x00445910` / `0x0043d550`, `slot` in `0..=4`).
+    /// `RBR!0x00445380` / `0x0043d550`, `slot` in `0..=4`).
     CarFlipSpectator { slot: u8 },
     /// Retail 2-leg windscreen bird strike (`load_birdstrike.lua`, `run_birdstrike.lua`,
-    /// `RBR!0x00446370` / `0x005f7670`).
+    /// `RBR!0x005f71e0` / `0x005f7670`).
     BirdStrike {
         /// Retail `LuaRandom(1, N)` denominator (`1` in `montblanc`, `200` elsewhere).
         spawn_prob_denom: u32,
@@ -672,6 +674,9 @@ pub const CAR_WEAR_FLAG_HEMI_AMBIENT: u32 = 1 << 11;
 /// `reflection_faces` (`HedgeHog3D.dll!0x10057bb5`, `Audit C M7`) whose `DXT3` `REFLEX*.dds` and
 /// `WATER_REFLECTION` vertices carry both texture and vertex transparency.
 pub const CAR_WEAR_FLAG_MODULATE_VCOL_ALPHA: u32 = 1 << 12;
+/// Retail `CShaderCarRim` (`HedgeHog3D.dll!0x1007df85`, `CarRim.pso`): `tex1` holds the optional
+/// `<car>_shaders.ini` `FriendlyName = Gloss` texture whose alpha (`t2.w`) masks rim specular.
+pub const CAR_WEAR_FLAG_GLOSS: u32 = 1 << 13;
 
 /// Cockpit sub-part classification supporting `NGPCarMenu` per-part cockpit visibility overrides
 /// (`CockpitSteeringWheel`, `CockpitWipers`, `CockpitWindscreen`).
@@ -861,6 +866,10 @@ pub struct DrawSurface {
     /// True for opacity-mapped `CarPlastic` draws rendered with `ZWrite=TRUE, AlphaBlend, Cull=NONE`
     /// (`HedgeHog3D.dll!0x1007dc09`, `RR-12`).
     pub car_plastic_opacity: bool,
+    /// When `true` on a [`RenderLayer::Transparent`] draw (e.g. retail `CarGlass` / `CarIntGlass`
+    /// car windows, `HedgeHog3D.dll!0x1007b930` / `0x1001e168`), renders through `car_transparent_pipeline` with
+    /// retail `D3DCULL_CW` backface culling instead of double-sided `transparent_pipeline`.
+    pub cull_backface: bool,
     /// Optional lowercase retail `Clouds.lbs` dome stem (e.g. `"us_clear02"`) for zero-rebuild
     /// live `B`-key weather switching (`CHH_KClouds`, `HedgeHog3D.dll!0x10067095`).
     pub cloud_name: Option<String>,
@@ -922,6 +931,7 @@ impl Default for DrawSurface {
             uv_address_v: LbsUvAddressMode::Repeat,
             lamp_role: None,
             car_plastic_opacity: false,
+            cull_backface: false,
             cloud_name: None,
             uv_scroll_01: [0.0; 4],
             uv_scroll_spec: [0.0; 2],
@@ -1504,20 +1514,21 @@ impl Atmosphere {
         atmo.skybox_saturation = fclamp(preset.skybox_saturation, 0.0, 1.0, 0.75);
         atmo.sun_intensity = fclamp(preset.sun_intensity / 100.0, 0.35, 1.35, 0.85);
 
+        // Exact retail `TrackSettings*.ini` car lighting constants (`HedgeHog3D.dll!0x10066f00` /
+        // `0x1007b930`): preserve authored `Ambient*`, `Diffuse*` (including `0.0` on overcast/rain),
+        // and `Car_Ambient_Lighting` / `Car_Diffuse_Lighting` without synthetic rescaling or `[0.15, 2.2]` clamps.
         atmo.ambient_color = [
-            fclamp(preset.ambient_rgb[0], 0.16, 1.5, 0.55),
-            fclamp(preset.ambient_rgb[1], 0.16, 1.5, 0.58),
-            fclamp(preset.ambient_rgb[2], 0.16, 1.5, 0.62),
+            fclamp(preset.ambient_rgb[0], 0.0, 4.0, 0.50),
+            fclamp(preset.ambient_rgb[1], 0.0, 4.0, 0.50),
+            fclamp(preset.ambient_rgb[2], 0.0, 4.0, 0.50),
         ];
-        // Scale diffuse light smoothly under overcast/storm skies while keeping clear days vibrant.
-        let diff_scale = (0.65 + 0.35 * atmo.sun_intensity) * (1.0 - overcast * 0.28);
         atmo.diffuse_color = [
-            fclamp(preset.diffuse_rgb[0] * 1.45 * diff_scale, 0.25, 1.6, 0.92),
-            fclamp(preset.diffuse_rgb[1] * 1.45 * diff_scale, 0.25, 1.6, 0.90),
-            fclamp(preset.diffuse_rgb[2] * 1.45 * diff_scale, 0.25, 1.6, 0.85),
+            fclamp(preset.diffuse_rgb[0], 0.0, 4.0, 0.50),
+            fclamp(preset.diffuse_rgb[1], 0.0, 4.0, 0.50),
+            fclamp(preset.diffuse_rgb[2], 0.0, 4.0, 0.50),
         ];
-        atmo.car_ambient_scale = fclamp(preset.car_ambient_lighting, 0.15, 2.2, 1.0);
-        atmo.car_diffuse_scale = fclamp(preset.car_diffuse_lighting, 0.15, 2.2, 1.0);
+        atmo.car_ambient_scale = fclamp(preset.car_ambient_lighting, 0.0, 10.0, 1.0);
+        atmo.car_diffuse_scale = fclamp(preset.car_diffuse_lighting, 0.0, 10.0, 1.0);
         // Preserve exact retail `Car_Shadow_Alpha` (`0.0` on overcast/night/rain) and `Car_Deep_Shadow_Alpha`.
         atmo.car_shadow_alpha = fclamp(preset.car_shadow_alpha, 0.0, 1.0, 0.24);
         atmo.car_deep_shadow_alpha = fclamp(preset.car_deep_shadow_alpha, 0.0, 1.0, 1.0);
@@ -1708,7 +1719,7 @@ pub struct SceneData {
     pub deformable_car_meshes: Vec<DeformableCarMesh>,
     /// Live `.sgs` skinned characters animated by `.sga` clips (marshals, spectators, driver).
     pub animated_characters: Vec<AnimatedCharacterInstance>,
-    /// Dynamic tearing `.fnc` stage fence chains (`NStickSystem`, `RBR!0x00600600..0x00609d50`).
+    /// Dynamic tearing `.fnc` stage fence chains (`NStickSystem`, `RBR!0x00602240`).
     pub fence_chains: Vec<crate::fence_cloth::FenceClothChainDef>,
     /// Live RSF `Plugins/RBRHUD/gauges/` offscreen RT targets bound onto car cockpit textures.
     pub rbrhud_gauges: Vec<crate::rbrhud::RbrHudGaugeSceneTarget>,
