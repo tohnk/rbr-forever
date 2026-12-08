@@ -20,6 +20,23 @@
 //!              [--saves <dir>] [--no-audio] [--no-hud] [--no-countdown]
 //!              [--telemetry-udp <addr:port>] [--list-inputs]
 //!              [--width 1280] [--height 720] [--screenshot out/renders/shot.png]
+//!
+//! Provenance:
+//! - Driving loop, VSync & render/HUD wiring: `ngp_dll:0x10037b20` (1/144 s stall clamp),
+//!   `0x10074260` / `0x10074dd0` / `0x10082360` / `0x100824f0` (NGP VSync),
+//!   `0x1005f920` (tyre particle contact), `0x100e1250` (GAME-only telemetry);
+//!   `rbr_sse_non4gb:0x0047e1e0` (`CApplication::Draw`), `0x004ea020` (`CCar` render/telemetry
+//!   signals), `0x00578c30` / `0x005799f0` / `0x00579df0` / `0x00594820` (`CHUD` dash & warning
+//!   lamps), `0x005f6be0` (windscreen visibility gate).
+//! - Cameras, 3D menu backdrops & race transitions: `rbr_sse_non4gb:0x004663f0` (car camera LookAt),
+//!   `0x00469210` (`<car>.ini` cameras), `0x00485010` / `0x0049bc90` (Mode-8 Rescue Heli),
+//!   `0x00487680` / `0x00488840` (camera modes & chase), `0x00487980` (Mode-13 car flip),
+//!   `0x005601e0` / `0x00560290` / `0x00567110` / `0x00567220` (Frontend/Service/Podium `.arp` &
+//!   DLS backdrops), `0x00480810` (`EndRace`), `0x00498e10` / `0x004991c0` (Rally School hooks).
+//! - Spatial audio & plugins: `ngpfmod_daemon_x64:0x1400094b0` (FMOD 3D listener/emitters),
+//!   `rbr_sse_non4gb:0x004b1bc0` (wall reflections), `0x004d5d00` (spectator siren),
+//!   `pacenote_dll:0x1001dcb0` / `0x10082bc0` (replay speeds & `showReplayHUD`),
+//!   `rbrhud_dll:0x1039c5b0` (boost) / `0x103a19b0` (`InputSteeringDeg`).
 
 mod app_config;
 mod ffb;
@@ -673,7 +690,7 @@ impl ChaseCameraState {
         if look_back_held {
             self.look_back_yaw_rad += (std::f32::consts::PI - self.look_back_yaw_rad) * rate;
         } else if self.look_back_yaw_rad != 0.0 {
-            if (self.look_back_yaw_rad - std::f32::consts::TAU).abs() < 0.020943951 {
+            if (self.look_back_yaw_rad - std::f32::consts::TAU).abs() < 0.020_943_95 {
                 self.look_back_yaw_rad = 0.0;
             } else {
                 self.look_back_yaw_rad += (std::f32::consts::TAU - self.look_back_yaw_rad) * rate;
@@ -3525,7 +3542,7 @@ fn build_replay_hud_state_localized(
         minidash_layout: Some(Arc::clone(&rig.minidash_layout)),
         mechanical_alert: None,
         // `PaceNote.dll!0x10033356`: `muteReplayPacenotes` mutes co-driver audio ONLY;
-        // replay HUD pacenote icon visibility is controlled separately by `showReplayHUD` (`0x10082bc0`).
+        // replay HUD pacenote icon visibility is controlled separately by `showReplayHUD` (`PaceNote.dll!0x10082bc0`).
         pacenote: if rig.show_hud && !rig.clean_video {
             rig.pacenotes
                 .as_ref()
@@ -4692,7 +4709,7 @@ fn compute_chase_camera_from_pose(
                 *prev_eye = prev_eye.lerp(desired_eye, alpha);
                 *prev_target = prev_target.lerp(desired_target, alpha);
             }
-            // Exact `NGP!0x00488850 -> DAT_10185000 = 0.5f` chase camera near plane (`D3-7`).
+            // Exact `RBR!0x00488850` (patched by `NGP.dll!0x100f45a0` -> `DAT_10185000 = 0.5f`) chase near plane (`D3-7`).
             Camera::look_at(*prev_eye, *prev_target, fov_x).with_near_plane(0.5)
         }
         DriveCameraMode::Bonnet => {
@@ -4780,7 +4797,7 @@ fn compute_chase_camera_from_pose(
 }
 
 /// Probes stage collision geometry along `anchor_render -> eye_render` (`RBR!0x00488840`,
-/// `NGP!0x00488850 -> DAT_10185000 = 0.5m`, `RR-7`) and returns a safe pull-in fraction in
+/// `RBR!0x00488850` patched by `NGP.dll!0x100f45a0 -> DAT_10185000 = 0.5m`, `RR-7`) and returns a safe pull-in fraction in
 /// `0.22..=1.0` keeping the chase eye `>= 0.60 m` (`near + 0.1 m`) clear of banks, walls, and trees.
 fn probe_chase_collision_fraction(
     stage: &StageCollision,
@@ -4924,7 +4941,7 @@ fn compute_chase_camera_with_stage(
         chase_state.collision_frac = (chase_state.collision_frac + 1.8 * dt).min(1.0);
     }
     let final_eye = anchor.lerp(*prev_eye, chase_state.collision_frac);
-    // Exact `NGP!0x00488850 -> DAT_10185000 = 0.5f` chase camera near plane.
+    // Exact `RBR!0x00488850` (patched by `NGP.dll!0x100f45a0` -> `DAT_10185000 = 0.5f`) chase near plane.
     Camera::look_at(final_eye, *prev_target, fov_x).with_near_plane(0.5)
 }
 
@@ -5017,7 +5034,7 @@ fn driveline_autopilot(rig: &DrivingRig) -> CarInputs {
 }
 
 /// Maps a loaded [`TrackWeatherPreset`] into live physics `(road_wetness, ambient_temp_offset_k)`
-/// feeding tyre wetness friction (`RBR!0x00531c70`, `NGP.dll!0x10089ee0`) and engine cooling.
+/// feeding tyre wetness friction (`RBR!0x00534e70`) and engine cooling.
 fn weather_physics_conditions(preset: &TrackWeatherPreset) -> (f32, f32) {
     let (min_wet, temp_off_k) = match preset.kind {
         WeatherPresetKind::Clear => (0.0, 0.0),
@@ -6648,7 +6665,7 @@ impl CarTurntableLoader {
 /// Debounce before swapping the live 3D `sescenes/` backdrop on car/mode changes (0 ms on first load).
 const BACKDROP_DEBOUNCE_MS: u64 = 350;
 
-/// Retail 3D `.arp`/`.dls` backdrop scene kinds (`RBR!0x004628d0`, `0x0044b9b0`, `0x0049d030`).
+/// Retail 3D `.arp`/`.dls` backdrop scene kinds (`RBR!0x005601e0`, `0x00560290`, `0x00567110`, `0x00567220`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackdropKind {
     Frontend,
@@ -6881,7 +6898,7 @@ fn surface_str_to_tyre_kind(surface: &str) -> TyreKind {
 }
 
 /// Pure mapping from current [`LauncherMenu`] state to the retail 3D backdrop scene key and
-/// active `(dls_event_set, dls_event_name)` (`RBR!0x004628d0`, `0x0044b9b0`, `0x0049d030`).
+/// active `(dls_event_set, dls_event_name)` (`RBR!0x005601e0`, `0x00560290`, `0x00567110`, `0x00567220`).
 fn desired_backdrop_for_menu(
     game_root: &Path,
     menu: &LauncherMenu,
@@ -29904,7 +29921,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         // G-4 / D3-3: Retail Mode-10 Start-Orbit begins directly in front (`PI`) at launch
         // (`rem_s = DEFAULT_COUNTDOWN_S = 7.0`), sweeps around the right/co-driver side (`-X`)
         // at `0.3 rad/s` during `7..5 s` and `1.2 rad/s` during `5..0 s`, finishes behind car by
-        // `rem_s = 2.0`, and uses NGP's `0.5 m` near plane (`NGP!0x00488850 -> DAT_10185000`).
+        // `rem_s = 2.0`, and uses NGP's `0.5 m` near plane (`RBR!0x00488850` / `NGP.dll!0x100f45a0`).
         assert!(
             (normal_cam.effective_near_plane() - 0.5).abs() < 1e-5,
             "G-4: chase camera near plane must be NGP 0.5 m, got {}",
@@ -31382,7 +31399,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 stage_condition: None,
                 stage_wear: None,
             },
-            frames: vec![frame0.clone()],
+            frames: vec![frame0],
         };
         let rrig = super::ReplayRig {
             stage_name: "Rally School".to_string(),

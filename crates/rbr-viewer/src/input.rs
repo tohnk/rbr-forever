@@ -1,5 +1,7 @@
 //! Unified native gamepad / steering wheel & pedal input (`gilrs`) merged with keyboard controls.
 //!
+//! Provenance: rbr_sse_non4gb:0x004cbf50, rbr_sse_non4gb:0x004ccfc0, rbr_sse_non4gb:0x0048b310, rbr_sse_non4gb:0x0048af90, rbr_sse_non4gb:0x0048a4e0, rbr_sse_non4gb:0x004c6b40, rbr_sse_non4gb:0x00537a80, rbr_sse_non4gb:0x005929a0, rbr_sse_non4gb:0x0057b420, ngp_dll:0x1003c410, ngp_dll:0x100646b0, ngp_dll:0x1008ddc0
+//!
 //! Supports DualSense, Xbox, Switch Pro, and USB racing wheels/pedals across macOS, Linux, and
 //! Windows, gracefully falling back to keyboard-only mode if HID access is unavailable.
 
@@ -9,9 +11,7 @@ use std::time::Instant;
 
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
-use crate::ffb::{
-    ConstantForceController, DEFAULT_FFB_RATE_HZ, compute_constant_force_magnitude,
-};
+use crate::ffb::{ConstantForceController, DEFAULT_FFB_RATE_HZ, DI_FF_NOMINALMAX};
 use rbr_formats::ini::{
     IniDoc, InputFilterConfig, InputSettings, load_ngp_ini_settings, parse_input_filter_ini,
     parse_input_ini,
@@ -1101,7 +1101,8 @@ pub struct InputManager {
     filter: InputFilterConfig,
     /// Loaded `input.ini` `[Settings]` axis inversion flags.
     settings: InputSettings,
-    /// User-configurable keyboard action bindings (`RBR!0x0055d220`, `saves/keybindings.ini`).
+    /// User-configurable keyboard action bindings (`RBR!0x005929a0`, `RBR!0x0057b420`,
+    /// `saves/keybindings.ini`).
     bindings: ControlBindings,
     /// Filtered digital keyboard steering state (`-1.0` right .. `+1.0` left).
     kb_steer_state: f32,
@@ -1112,7 +1113,8 @@ pub struct InputManager {
     /// Tracks whether the OS window currently has focus; when `false`, `gilrs` events are drained
     /// without feeding live steering/pedals/buttons into the vehicle.
     window_focused: bool,
-    /// High-cadence directional signed constant-force wheel controller (`RBR!0x004c8c60`, `RR-3`).
+    /// High-cadence directional signed constant-force wheel controller (`RBR!0x004c6b40`,
+    /// `NGP.dll!0x100646b0`, `NGP.dll!0x1003c410`, `RR-3`).
     constant_force: ConstantForceController,
     /// Persistent Strong + Weak `Repeat::Infinitely` gamepad rumble fallback when no constant-force
     /// wheel is attached (updated via `set_gain`/`play`/`stop` without leaking `gilrs` effect IDs).
@@ -1274,7 +1276,7 @@ impl InputManager {
         self.filter = cfg;
     }
 
-    /// Updates live keyboard control bindings (`RBR!0x0055d220`).
+    /// Updates live keyboard control bindings (`RBR!0x005929a0`, `RBR!0x0057b420`).
     pub fn set_bindings(&mut self, bindings: ControlBindings) {
         self.bindings = bindings;
     }
@@ -1435,16 +1437,14 @@ impl InputManager {
     }
 
     /// Drives connected directional constant-force steering wheels at high cadence from NGP 7.5
-    /// shaped signed torque (`ffb_di_magnitude` in `-10_000..=+10_000`, `RBR!0x004c8c60`, `RR-3`),
-    /// falling back cleanly to persistent `gilrs` Strong+Weak vibration motors for gamepads when
-    /// no constant-force steering wheel is attached.
+    /// shaped signed torque (`ffb_di_magnitude` in `-10_000..=+10_000`, `RBR!0x004c6b40`,
+    /// `NGP.dll!0x100646b0`, `NGP.dll!0x1003c410`, `RR-3`), falling back cleanly to persistent
+    /// `gilrs` Strong+Weak vibration motors for gamepads when no constant-force steering wheel
+    /// is attached.
     pub fn update_ffb(&mut self, ffb_output: f32, ffb_di_magnitude: i32, impact_impulse_ns: f32) {
-        // 1. Directional signed constant-force wheel path: zero 35 ms throttling, full sign fidelity.
-        let di_mag = if ffb_di_magnitude != 0 {
-            ffb_di_magnitude
-        } else {
-            compute_constant_force_magnitude(ffb_output)
-        };
+        // 1. Directional signed constant-force wheel path: honor authoritative signed DI magnitude
+        //    directly (including deadzone-zeroed `0`, `NGP.dll!0x100646b0`).
+        let di_mag = ffb_di_magnitude.clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX);
         self.constant_force.set_target_magnitude(di_mag);
         if self.constant_force.is_connected() {
             if let Some(st) = self.ff_state.as_mut() {
@@ -2015,15 +2015,21 @@ impl InputManager {
             }
         }
 
-        // Apply sequential paddle anti-bounce debounce (`DeadzoneByTimeMSecGearShift`).
+        // Apply sequential paddle anti-bounce debounce (`DeadzoneByTimeMSecGearShift`,
+        // `RBRControls.dll!0x100301aa..0x1003024e` with opposite-direction cooldown cross-clear).
         let debounce_s = f32::from(self.sim_rig.hshifter.seq_debounce_ms) * 0.001;
-        if raw_shift_up && self.seq_up_cooldown_s <= 0.0 {
+        let (debounced_up, debounced_down) = step_sequential_shift_debounce(
+            raw_shift_up,
+            raw_shift_down,
+            debounce_s,
+            &mut self.seq_up_cooldown_s,
+            &mut self.seq_down_cooldown_s,
+        );
+        if debounced_up {
             actions.shift_up = true;
-            self.seq_up_cooldown_s = debounce_s;
         }
-        if raw_shift_down && self.seq_down_cooldown_s <= 0.0 {
+        if debounced_down {
             actions.shift_down = true;
-            self.seq_down_cooldown_s = debounce_s;
         }
 
         if auto_shift || !any_shifter_connected {
@@ -2041,7 +2047,7 @@ impl InputManager {
                 .update_with_mode(pad_hshifter_gate, release_to_neutral)
         };
 
-        // Keyboard controls using live rebindable `ControlBindings` (`RBR!0x0055d220`),
+        // Keyboard controls using live rebindable `ControlBindings` (`RBR!0x005929a0`, `0x0057b420`),
         // retaining arrow keys as secondary defaults only when bound to WASD and the arrow key
         // is not explicitly bound to another action.
         let held = |act: BindAction, fallback: KeyCode| -> bool {
@@ -2193,6 +2199,34 @@ pub(crate) fn should_poll_legacy_dedicated_shifter(
     // gates when H-shifter is disabled, when explicit gates are already bound, or when Sequential
     // mode / a sequential car disables H-pattern shifting.
     hs.enabled && !hs.has_any_gate_bound() && effective_hpattern
+}
+
+/// Retail sequential paddle anti-bounce evaluator (`RBRControls.dll!0x100301aa..0x1003024e`).
+///
+/// An accepted Shift-Up arms `up_cooldown_s = debounce_s` and cross-clears `down_cooldown_s = 0.0`
+/// (`0x100301d0`), and an accepted Shift-Down arms `down_cooldown_s = debounce_s` and cross-clears
+/// `up_cooldown_s = 0.0` (`0x1003023f`), so rapid mis-shift corrections (`Down -> Up -> Down`) are
+/// never dropped.
+pub(crate) fn step_sequential_shift_debounce(
+    raw_up: bool,
+    raw_down: bool,
+    debounce_s: f32,
+    up_cooldown_s: &mut f32,
+    down_cooldown_s: &mut f32,
+) -> (bool, bool) {
+    let can_up = raw_up && *up_cooldown_s <= 0.0;
+    let can_down = raw_down && *down_cooldown_s <= 0.0;
+    if can_up && !can_down {
+        *up_cooldown_s = debounce_s;
+        *down_cooldown_s = 0.0;
+    } else if can_down && !can_up {
+        *down_cooldown_s = debounce_s;
+        *up_cooldown_s = 0.0;
+    } else if can_up && can_down {
+        *up_cooldown_s = debounce_s;
+        *down_cooldown_s = debounce_s;
+    }
+    (can_up, can_down)
 }
 
 #[cfg(test)]
@@ -3018,5 +3052,47 @@ mod tests {
             should_poll_legacy_dedicated_shifter(&hs_seq, true),
             "IF-M3: enabled unbound H-shifter on H-pattern car may poll legacy dedicated shifter"
         );
+    }
+
+    #[test]
+    fn stage1b4_if_l1_sequential_debounce_cross_clears_opposite_cooldown() {
+        // Retail `RBRControls.dll!0x100301d0` / `0x1003023f`:
+        // accepted Up clears Down timestamp (`0x101a1840 = 0`), accepted Down clears Up timestamp.
+        let debounce_s = 0.060_f32; // 60 ms
+        let mut up_cd = 0.0_f32;
+        let mut down_cd = 0.0_f32;
+
+        // t = 0 ms: Down accepted -> down_cd = 60 ms.
+        let (u0, d0) = step_sequential_shift_debounce(false, true, debounce_s, &mut up_cd, &mut down_cd);
+        assert!(!u0 && d0);
+        // Advance 20 ms -> down_cd = 40 ms.
+        up_cd = (up_cd - 0.020).max(0.0);
+        down_cd = (down_cd - 0.020).max(0.0);
+
+        // t = 20 ms: Up accepted -> MUST cross-clear down_cd to 0.0!
+        let (u1, d1) = step_sequential_shift_debounce(true, false, debounce_s, &mut up_cd, &mut down_cd);
+        assert!(u1 && !d1);
+        // Advance 20 ms (t = 40 ms, still < 60 ms since initial Down) -> recovery Down MUST succeed!
+        up_cd = (up_cd - 0.020).max(0.0);
+        down_cd = (down_cd - 0.020).max(0.0);
+        let (u2, d2) = step_sequential_shift_debounce(false, true, debounce_s, &mut up_cd, &mut down_cd);
+        assert!(
+            !u2 && d2,
+            "IF-L1: accepted Shift-Up must cross-clear Shift-Down cooldown so rapid Down->Up->Down succeeds"
+        );
+    }
+
+    #[test]
+    fn stage1b4_if_l2_update_ffb_respects_intentional_zero_di_magnitude() {
+        let mut mgr = InputManager::new(false);
+        // Pass non-zero unshaped `ffb_output` paired with deadzone-zeroed `ffb_di_magnitude == 0`.
+        mgr.update_ffb(0.25, 0, 0.0);
+        assert_eq!(
+            mgr.constant_force_magnitude(),
+            0,
+            "IF-L2: update_ffb must honor explicit ffb_di_magnitude == 0 instead of falling back to ffb_output"
+        );
+        mgr.update_ffb(0.0, -4_200, 0.0);
+        assert_eq!(mgr.constant_force_magnitude(), -4_200);
     }
 }

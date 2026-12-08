@@ -1,5 +1,9 @@
-//! Signed constant-force steering-wheel Force Feedback backend (`RBR!0x004c8c60..0x004c8dc0`,
-//! `RBR!0x004e76c0`, `NGP.dll!0x1003f640`; `RR-3`).
+//! Signed constant-force steering-wheel Force Feedback backend (`RBR!0x004c8c60..0x004c8e31`
+//! effect creation; live torque streaming `RBR!0x004c6b40`, `NGP.dll!0x100646b0`,
+//! `NGP.dll!0x1003c410`, `NGP.dll!0x1008ddc0`; upstream torque producers `RBR!0x004e76c0` and
+//! `NGP.dll!0x1003f640` live in `rbr-physics/src/vehicle.rs`; `RR-3`).
+//!
+//! Provenance: rbr_sse_non4gb:0x004c8c60, rbr_sse_non4gb:0x004c6b40, ngp_dll:0x100646b0, ngp_dll:0x1003c410, ngp_dll:0x1008ddc0
 //!
 //! Retail RBR drives force-feedback steering wheels through a single persistent signed
 //! `GUID_ConstantForce` (`DICONSTANTFORCE::lMagnitude` in `-10_000..=+10_000`) updated at high
@@ -9,9 +13,10 @@
 //! 1. Pure signed constant-force scaling & wire encoders (`[-10_000, +10_000]` DirectInput /
 //!    Apple `ForceFeedback.framework`, `[-32_767, +32_767]` Linux `evdev` `FF_CONSTANT`, and
 //!    USB HID PID 1.01 Set Constant Force packets).
-//! 2. A high-cadence lock-free [`ConstantForceController`] worker thread (`60..=1000 Hz`, default
-//!    `360 Hz`) streaming signed torque directly to a connected [`ConstantForceBackend`], while
-//!    silencing immediately on pause, menu open, focus loss, or shutdown.
+//! 2. A lock-free [`ConstantForceController`] honoring `[NGP] ffbRate` (`0` = synchronous no-thread
+//!    delivery, `1..=1000 Hz` async worker, default `1000 Hz`) streaming signed torque directly to
+//!    a connected [`ConstantForceBackend`], while silencing immediately on pause, menu open, focus
+//!    loss, or shutdown.
 //! 3. Native OS constant-force wheel probes (`ForceFeedback.framework` on macOS via `dlopen`,
 //!    `/dev/input/event*` `EVIOCSFF` `FF_CONSTANT` on Linux), cleanly returning disconnected when
 //!    no constant-force steering wheel is attached so gamepads fall back to `gilrs` rumble.
@@ -38,6 +43,7 @@ pub const MAX_FFB_RATE_HZ: u32 = 1_000;
 /// `ForceFeedback.framework` constant-force magnitude in `-10_000..=+10_000`.
 ///
 /// Strictly preserves torque polarity (sign) and maps non-finite inputs safely to `0`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub fn compute_constant_force_magnitude(ffb_output: f32) -> i32 {
     if !ffb_output.is_finite() {
