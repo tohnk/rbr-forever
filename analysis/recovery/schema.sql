@@ -686,18 +686,30 @@ ORDER BY ft.body_bytes DESC;
 CREATE VIEW v_uncovered_rtti_classes AS
 WITH rtti_meta AS (
     SELECT
-        artifact_id,
-        demangled_name,
+        rc.artifact_id,
+        rc.demangled_name,
         printf(
             '0x%08x',
-            COALESCE(MIN(CASE WHEN vtable_offset = 0 THEN vtable_va END), MIN(vtable_va))
+            COALESCE(MIN(CASE WHEN rc.vtable_offset = 0 THEN rc.vtable_va END), MIN(rc.vtable_va))
         ) AS vtable_hex,
-        MIN(domain) AS domain,
-        SUM(slot_count) AS slot_count,
-        SUM(ctor_count) AS ctor_count,
-        MAX(bases_json) AS bases_json
-    FROM rtti_classes
-    GROUP BY artifact_id, demangled_name
+        MIN(rc.domain) AS domain,
+        SUM(rc.slot_count) AS slot_count,
+        CASE
+            WHEN EXISTS (
+                SELECT 1 FROM class_ctors cc
+                WHERE cc.artifact_id = rc.artifact_id
+                  AND cc.class_name = rc.demangled_name
+            ) THEN (
+                SELECT COUNT(DISTINCT cc.func_va)
+                FROM class_ctors cc
+                WHERE cc.artifact_id = rc.artifact_id
+                  AND cc.class_name = rc.demangled_name
+            )
+            ELSE MAX(rc.ctor_count)
+        END AS ctor_count,
+        COALESCE(MAX(CASE WHEN rc.vtable_offset = 0 THEN rc.bases_json END), MAX(rc.bases_json)) AS bases_json
+    FROM rtti_classes rc
+    GROUP BY rc.artifact_id, rc.demangled_name
 )
 SELECT
     v.artifact_id,

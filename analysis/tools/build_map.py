@@ -347,6 +347,7 @@ def decode_ngp_pseudocode_hooks(
     patch_gen = 0
     last_tgt: tuple[str, int] | None = None
     in_null_alloc_branch = False
+    skip_next_null_stmt = False
 
     def _lookup_handler(expr: str) -> int | None:
         tok = expr.strip()
@@ -416,12 +417,42 @@ def decode_ngp_pseudocode_hooks(
                         break
         return binfo, op
 
+    def _clear_buf_state(bexpr: str, plen: int) -> None:
+        expr = bexpr.strip()
+        m_simple = re.match(r"^&?(\w+)(?:\[(\d+)\])?$", expr)
+        if not m_simple:
+            return
+        base, idx = m_simple.group(1), m_simple.group(2)
+        if base.startswith("DAT_"):
+            return
+        if idx is not None:
+            k = f"{base}[{idx}]"
+            if var_val.get(k, ("", None))[0] == "rel32":
+                var_val.pop(k, None)
+            buf_opcode.pop(k, None)
+            return
+        if var_val.get(base, ("", None))[0] == "rel32":
+            var_val.pop(base, None)
+        buf_opcode.pop(base, None)
+        soff = _stack_var_offset(base)
+        if soff is not None:
+            for off_cand in range(soff, soff - max(plen, 1), -1):
+                stack_rel32.pop(off_cand, None)
+                stack_opcode.pop(off_cand, None)
+
     for ln in pc.splitlines():
         s = ln.strip()
         if not s:
             continue
-        if re.match(r"^if\s*\(\s*\w+\s*==\s*(?:\([^)]+\)\s*)?0x?0\s*\)\s*\{?$", s):
-            in_null_alloc_branch = True
+        if skip_next_null_stmt:
+            skip_next_null_stmt = False
+            continue
+        m_null = re.match(r"^if\s*\(\s*\w+\s*==\s*(?:\([^)]+\)\s*)?(?:0x)?0\s*\)\s*(\{)?$", s)
+        if m_null:
+            if m_null.group(1):
+                in_null_alloc_branch = True
+            else:
+                skip_next_null_stmt = True
             continue
         if in_null_alloc_branch:
             if s.startswith("}"):
@@ -600,6 +631,7 @@ def decode_ngp_pseudocode_hooks(
                 var_val.pop(lhs_var, None)
             if not tvar.startswith("DAT_"):
                 var_val.pop(tvar, None)
+            _clear_buf_state(bexpr, plen)
             last_tgt = None
             patch_gen += 1
             for tgt_art, tgt_va in tgts:
@@ -638,6 +670,17 @@ def decode_ngp_pseudocode_hooks(
                     }
                 )
             continue
+
+        # 13. Non-opcode scalar constant overwrite of a reused stack local clears stale rel32/opcode state.
+        m = re.match(r"^(\w+)\s*=\s*(?:\([^)]+\)\s*)?(?:0x[0-9a-fA-F]+|\d+)\s*;$", s)
+        if m:
+            lhs = m.group(1)
+            var_val.pop(lhs, None)
+            buf_opcode.pop(lhs, None)
+            soff = _stack_var_offset(lhs)
+            if soff is not None:
+                stack_rel32.pop(soff, None)
+                stack_opcode.pop(soff, None)
 
         # Any other assignment to a tracked variable invalidates its cached binding
         m_clobber = re.match(r"^(\w+)(?:\[(\d+)\])?\s*=\s*", s)

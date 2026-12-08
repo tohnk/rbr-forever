@@ -27,6 +27,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import map_query  # noqa: E402
+import rust_inventory  # noqa: E402
 
 CODEQL_DIR = ROOT / "analysis" / "codeql"
 OUT_CODEQL = ROOT / "out" / "codeql"
@@ -309,7 +310,30 @@ def run_queries(db_dir: Path, csv_dir: Path) -> dict[str, Path]:
     return out_csvs
 
 
-def build_sqlite(csvs: dict[str, Path], out_db: Path) -> None:
+def _resolve_prod_lines_for_file(
+    rel: str,
+    src_root: Path | None,
+    cache: dict[str, set[int] | None],
+) -> set[int] | None:
+    """Return the set of 1-based production line numbers for `rel` (excluding `#[cfg(test)]` blocks/items)."""
+    if rel in cache:
+        return cache[rel]
+    if not rel.endswith(".rs"):
+        cache[rel] = None
+        return None
+    candidates = [src_root / rel] if src_root is not None else [OUT_CODEQL / "ours-src" / rel, ROOT / rel]
+    for p in candidates:
+        if p.is_file():
+            text = p.read_text(encoding="utf-8", errors="replace")
+            prod = rust_inventory.split_prod_lines(text, is_rust=True)
+            lines_set = {ln for ln, _ in prod}
+            cache[rel] = lines_set
+            return lines_set
+    cache[rel] = None
+    return None
+
+
+def build_sqlite(csvs: dict[str, Path], out_db: Path, *, src_root: Path | None = None) -> None:
     tmp_db = out_db.with_suffix(".sqlite.tmp")
     if tmp_db.exists():
         tmp_db.unlink()
@@ -376,7 +400,8 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path) -> None:
             fn_name TEXT NOT NULL,
             fn_line INTEGER NOT NULL,
             raw_literal TEXT NOT NULL,
-            value TEXT NOT NULL
+            value TEXT NOT NULL,
+            is_test INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX idx_string_keys_val ON string_keys(value);
         CREATE INDEX idx_string_keys_crate ON string_keys(crate);
@@ -402,7 +427,8 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path) -> None:
             va INTEGER NOT NULL,
             va_hex TEXT NOT NULL,
             anchor_kind TEXT NOT NULL,
-            raw_comment TEXT NOT NULL
+            raw_comment TEXT NOT NULL,
+            is_test INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX idx_va_anchors_key ON va_anchors(artifact_id, va);
         CREATE INDEX idx_va_anchors_file ON va_anchors(file, fn_name);
@@ -412,7 +438,17 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path) -> None:
     crate_files: dict[str, set[str]] = defaultdict(set)
     crate_fns: Counter[str] = Counter()
     crate_types: Counter[str] = Counter()
-    fns_by_file: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+    fns_by_file: dict[str, list[tuple[int, int, str, int]]] = defaultdict(list)
+    prod_lines_cache: dict[str, set[int] | None] = {}
+
+    def _is_test_path(rel: str) -> bool:
+        return "/tests/" in rel or rel.endswith("_test.rs")
+
+    def _line_in_test_fn(rel: str, line: int) -> bool:
+        for sline, eline, _qual, it in fns_by_file.get(rel, ()):
+            if sline <= line <= eline and it == 1:
+                return True
+        return False
 
     with csvs["functions"].open(newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
@@ -427,14 +463,14 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path) -> None:
             qual = f"{impl_t}::{name}" if impl_t else name
             vis = r["visibility"]
             raw_is_test = r.get("is_test")
-            if raw_is_test is not None and str(raw_is_test).strip() != "":
-                is_test = 1 if int(raw_is_test) != 0 else 0
-            else:
-                is_test = 1 if ("/tests/" in rel or rel.endswith("_test.rs")) else 0
+            ql_is_test = bool(raw_is_test is not None and str(raw_is_test).strip() != "" and int(raw_is_test) != 0)
+            prod_lines = _resolve_prod_lines_for_file(rel, src_root, prod_lines_cache)
+            src_is_test = prod_lines is not None and sline not in prod_lines
+            is_test = 1 if (ql_is_test or _is_test_path(rel) or src_is_test) else 0
             rows.append((crate, rel, sline, eline, name, impl_t, qual, vis, is_test))
             crate_files[crate].add(rel)
             crate_fns[crate] += 1
-            fns_by_file[rel].append((sline, eline, qual))
+            fns_by_file[rel].append((sline, eline, qual, is_test))
         cur.executemany(
             "INSERT INTO functions (crate,file,start_line,end_line,name,impl_target,qual_name,visibility,is_test) "
             "VALUES (?,?,?,?,?,?,?,?,?)",
@@ -498,21 +534,33 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path) -> None:
         rows = []
         for r in reader:
             rel = r["file"]
+            line = int(r["line"])
             raw = r["literal"]
             val = unquote_rust_string(raw)
+            prod_lines = _resolve_prod_lines_for_file(rel, src_root, prod_lines_cache)
+            sk_is_test = (
+                1
+                if (
+                    _is_test_path(rel)
+                    or (prod_lines is not None and line not in prod_lines)
+                    or _line_in_test_fn(rel, line)
+                )
+                else 0
+            )
             rows.append(
                 (
                     infer_crate(rel),
                     rel,
-                    int(r["line"]),
+                    line,
                     r["fn_name"],
                     int(r["fn_line"]),
                     raw,
                     val,
+                    sk_is_test,
                 )
             )
         cur.executemany(
-            "INSERT INTO string_keys VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO string_keys VALUES (?,?,?,?,?,?,?,?)",
             rows,
         )
 
@@ -540,15 +588,17 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path) -> None:
             rows,
         )
 
-    def resolve_fn_for_comment(rel: str, line: int) -> str:
+    def resolve_fn_for_comment(rel: str, line: int) -> tuple[str, int]:
         # Either enclosed within a function body, or immediately preceding a function (within 20 lines).
         best = ""
-        for sline, eline, qual in fns_by_file.get(rel, []):
+        best_is_test = 0
+        for sline, eline, qual, it in fns_by_file.get(rel, []):
             if sline <= line <= eline:
                 best = qual
+                best_is_test = it
             elif line < sline <= line + 20 and not best:
-                return qual
-        return best
+                return qual, it
+        return best, best_is_test
 
     with csvs["comments"].open(newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
@@ -559,7 +609,17 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path) -> None:
             crate = infer_crate(rel)
             line = int(r["line"])
             text = r["text"]
-            fn_name = resolve_fn_for_comment(rel, line)
+            fn_name, fn_is_test = resolve_fn_for_comment(rel, line)
+            prod_lines = _resolve_prod_lines_for_file(rel, src_root, prod_lines_cache)
+            va_is_test = (
+                1
+                if (
+                    _is_test_path(rel)
+                    or (prod_lines is not None and line not in prod_lines)
+                    or fn_is_test == 1
+                )
+                else 0
+            )
             matched_vas = extract_comment_va_anchors(text)
 
             for art, va, kind in matched_vas:
@@ -568,9 +628,9 @@ def build_sqlite(csvs: dict[str, Path], out_db: Path) -> None:
                     continue
                 seen_anchors.add(key)
                 va_hex = f"0x{va:08x}" if va <= 0xFFFFFFFF else f"0x{va:09x}"
-                rows.append((crate, rel, line, fn_name, art, va, va_hex, kind, text.strip()))
+                rows.append((crate, rel, line, fn_name, art, va, va_hex, kind, text.strip(), va_is_test))
         cur.executemany(
-            "INSERT INTO va_anchors VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO va_anchors VALUES (?,?,?,?,?,?,?,?,?,?)",
             rows,
         )
 
@@ -675,21 +735,37 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
     for row in oc.execute("SELECT name, file_count, fn_count, type_count FROM crates ORDER BY name"):
         print(f"  {row[0]:16s} files={row[1]:3d}  fns={row[2]:4d}  types={row[3]:3d}")
 
-    # Restrict anchors to production code (exclude `/tests/`, `_test.rs`, and `is_test = 1` functions).
-    prod_anchor_rows = oc.execute(
-        """
-        SELECT DISTINCT va.artifact_id, va.va, va.file, va.fn_name
-        FROM va_anchors va
-        WHERE va.file NOT LIKE '%/tests/%'
-          AND va.file NOT LIKE '%_test.rs'
-          AND NOT EXISTS (
-              SELECT 1 FROM functions fn
-              WHERE fn.file = va.file
-                AND (fn.qual_name = va.fn_name OR fn.name = va.fn_name)
-                AND fn.is_test = 1
-          )
-        """
-    ).fetchall()
+    # Restrict anchors to production code (prefer exact source-derived `va_anchors.is_test`, with line-range fallback).
+    va_cols = {r[1] for r in oc.execute("PRAGMA table_info(va_anchors)")}
+    sk_cols = {r[1] for r in oc.execute("PRAGMA table_info(string_keys)")}
+    if "is_test" in va_cols:
+        prod_anchor_rows = oc.execute(
+            """
+            SELECT DISTINCT va.artifact_id, va.va, va.file, va.fn_name
+            FROM va_anchors va
+            WHERE va.is_test = 0
+              AND va.file NOT LIKE '%/tests/%'
+              AND va.file NOT LIKE '%_test.rs'
+            """
+        ).fetchall()
+    else:
+        prod_anchor_rows = oc.execute(
+            """
+            SELECT DISTINCT va.artifact_id, va.va, va.file, va.fn_name
+            FROM va_anchors va
+            WHERE va.file NOT LIKE '%/tests/%'
+              AND va.file NOT LIKE '%_test.rs'
+              AND NOT EXISTS (
+                  SELECT 1 FROM functions fn
+                  WHERE fn.file = va.file
+                    AND fn.is_test = 1
+                    AND (
+                        (fn.start_line <= va.line AND va.line <= fn.end_line)
+                        OR (va.line < fn.start_line AND fn.start_line <= va.line + 20 AND (fn.qual_name = va.fn_name OR fn.name = va.fn_name))
+                    )
+              )
+            """
+        ).fetchall()
 
     # Load exact non-overlapping function ranges from recovery DB so mid-function prod anchors map to owning entry_va.
     has_fn_ranges = (
@@ -844,24 +920,39 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
 
     print("\n=== 2-WAY DIFF: REAL NGP *_NGP .LSP KEYS vs OURS.SQLITE STRING_KEYS ===")
     lsp_keys = collect_real_lsp_keys()
-    ours_str_raw = {
-        row[0]
-        for row in oc.execute(
-            """
-            SELECT DISTINCT sk.value
-            FROM string_keys sk
-            WHERE sk.crate IN ('rbr-physics', 'rbr-formats')
-              AND sk.file NOT LIKE '%/tests/%'
-              AND sk.file NOT LIKE '%_test.rs'
-              AND NOT EXISTS (
-                  SELECT 1 FROM functions fn
-                  WHERE fn.file = sk.file
-                    AND fn.start_line = sk.fn_line
-                    AND fn.is_test = 1
-              )
-            """
-        )
-    }
+    if "is_test" in sk_cols:
+        ours_str_raw = {
+            row[0]
+            for row in oc.execute(
+                """
+                SELECT DISTINCT sk.value
+                FROM string_keys sk
+                WHERE sk.crate IN ('rbr-physics', 'rbr-formats')
+                  AND sk.is_test = 0
+                  AND sk.file NOT LIKE '%/tests/%'
+                  AND sk.file NOT LIKE '%_test.rs'
+                """
+            )
+        }
+    else:
+        ours_str_raw = {
+            row[0]
+            for row in oc.execute(
+                """
+                SELECT DISTINCT sk.value
+                FROM string_keys sk
+                WHERE sk.crate IN ('rbr-physics', 'rbr-formats')
+                  AND sk.file NOT LIKE '%/tests/%'
+                  AND sk.file NOT LIKE '%_test.rs'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM functions fn
+                      WHERE fn.file = sk.file
+                        AND fn.start_line = sk.fn_line
+                        AND fn.is_test = 1
+                  )
+                """
+            )
+        }
     ours_str_low = {s.lower() for s in ours_str_raw}
     # Expand Rust `format!()` dynamic key templates ONLY when BOTH the format template literal and
     # the argument prefixes/tags actually exist in CodeQL-extracted `string_keys`.
@@ -927,23 +1018,40 @@ def _run_two_way_audit_impl(oc: sqlite3.Connection, rc: sqlite3.Connection, repo
         tot = oc.execute(
             "SELECT COUNT(*) FROM functions WHERE crate=? AND is_test=0", (crate,)
         ).fetchone()[0]
-        anc = oc.execute(
-            """
-            SELECT COUNT(DISTINCT va.file || '::' || va.fn_name)
-            FROM va_anchors va
-            WHERE va.crate = ?
-              AND va.fn_name != ''
-              AND va.file NOT LIKE '%/tests/%'
-              AND va.file NOT LIKE '%_test.rs'
-              AND NOT EXISTS (
-                  SELECT 1 FROM functions fn
-                  WHERE fn.file = va.file
-                    AND (fn.qual_name = va.fn_name OR fn.name = va.fn_name)
-                    AND fn.is_test = 1
-              )
-            """,
-            (crate,),
-        ).fetchone()[0]
+        if "is_test" in va_cols:
+            anc = oc.execute(
+                """
+                SELECT COUNT(DISTINCT va.file || '::' || va.fn_name)
+                FROM va_anchors va
+                WHERE va.crate = ?
+                  AND va.fn_name != ''
+                  AND va.is_test = 0
+                  AND va.file NOT LIKE '%/tests/%'
+                  AND va.file NOT LIKE '%_test.rs'
+                """,
+                (crate,),
+            ).fetchone()[0]
+        else:
+            anc = oc.execute(
+                """
+                SELECT COUNT(DISTINCT va.file || '::' || va.fn_name)
+                FROM va_anchors va
+                WHERE va.crate = ?
+                  AND va.fn_name != ''
+                  AND va.file NOT LIKE '%/tests/%'
+                  AND va.file NOT LIKE '%_test.rs'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM functions fn
+                      WHERE fn.file = va.file
+                        AND fn.is_test = 1
+                        AND (
+                            (fn.start_line <= va.line AND va.line <= fn.end_line)
+                            OR (va.line < fn.start_line AND fn.start_line <= va.line + 20 AND (fn.qual_name = va.fn_name OR fn.name = va.fn_name))
+                        )
+                  )
+                """,
+                (crate,),
+            ).fetchone()[0]
         print(f"  {crate:14s} non_test_fns={tot:4d}  anchored_fns={anc:3d}")
 
     # Schema v2 non-destructive core-engine & subsystem summary (joined downstream with ours.sqlite)

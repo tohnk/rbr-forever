@@ -2614,6 +2614,313 @@ mod tests {
         ms_src = (TOOLS_DIR / "ModelSignatures.java").read_text(encoding="utf-8")
         self.assertIn("f.isExternal() || f.isThunk()", ms_src)
 
+    def test_convergence_r2_fixes(self) -> None:
+        """Discriminating regression tests for all 15 Round-2 findings."""
+        import importlib.util
+        import typing
+        import zipfile
+
+        # TPE-R2-4: get_type_hints(parse_msvc64_rtti_and_ctors) must not raise NameError('Any')
+        hints = typing.get_type_hints(graph_triage.parse_msvc64_rtti_and_ctors)
+        self.assertIn("return", hints)
+
+        # TPE-R2-2: AMD 3DNow! 0F 0E (FEMMS) & 0F 0F /r ib (PFMUL) must not desync
+        femms_seq = bytearray.fromhex("0f0e8b4424088b54240c")
+        graph_triage._mask_x86_32_instructions(femms_seq)
+        self.assertEqual(bytes(femms_seq[:6]), bytes.fromhex("0f0e8b442408"))
+        pfmul_seq = bytearray.fromhex("0f0fc2b48b442408")
+        graph_triage._mask_x86_32_instructions(pfmul_seq)
+        self.assertEqual(bytes(pfmul_seq), bytes.fromhex("0f0fc2b48b442408"))
+
+        # TPE-R2-3: UTF-16LE wide string adjacent to vtable in .rdata (even 16B-aligned L"Pl" + L"ug") stops slot_count cleanly
+        image_base = 0x00400000
+        text_rva = 0x1000
+        rdata_rva = 0x2F0000
+        fn0_va = image_base + text_rva + 0x10
+        td_off = 0x00
+        bcd_off = 0x40
+        barr_off = 0x60
+        chd_off = 0x70
+        col_off = 0x90
+        vtbl_meta_off = 0xB0
+        rdata = bytearray(0x200)
+        rdata[td_off + 8 : td_off + 8 + 16] = b".?AVCTestUI@@\x00\x00\x00"
+        struct.pack_into("<I", rdata, bcd_off, image_base + rdata_rva + td_off)
+        struct.pack_into("<I", rdata, barr_off, image_base + rdata_rva + bcd_off)
+        struct.pack_into("<IIII", rdata, chd_off, 0, 0, 1, image_base + rdata_rva + barr_off)
+        struct.pack_into(
+            "<IIIII",
+            rdata,
+            col_off,
+            0,
+            0,
+            0,
+            image_base + rdata_rva + td_off,
+            image_base + rdata_rva + chd_off,
+        )
+        struct.pack_into("<I", rdata, vtbl_meta_off, image_base + rdata_rva + col_off)
+        struct.pack_into("<I", rdata, vtbl_meta_off + 4, fn0_va)
+        struct.pack_into("<I", rdata, vtbl_meta_off + 8, 0x006C0050)  # UTF-16LE L"Pl" (16B-aligned!)
+        struct.pack_into("<I", rdata, vtbl_meta_off + 12, 0x00670075)  # UTF-16LE L"ug"
+        pe_wide = _build_synthetic_pe32(
+            image_base=image_base,
+            text_rva=text_rva,
+            text_payload=b"\x90" * 0x2E0000,
+            rdata_rva=rdata_rva,
+            rdata_payload=bytes(rdata),
+        )
+        rtti_wide = graph_triage.parse_msvc32_rtti_and_ctors(pe_wide, {fn0_va}, [(fn0_va, fn0_va + 16, fn0_va)])
+        self.assertEqual(len(rtti_wide["classes"]), 1)
+        self.assertEqual(rtti_wide["classes"][0]["slot_count"], 1, "TPE-R2-3: UTF-16LE wide string must not inflate slot_count")
+
+        # TPE-R2-1: detect_static_lib_bands must NOT trim pure stringless library bands without game anchors,
+        # and COMDAT STL ctors must NOT drag trim past real game code.
+        pure_lib_funcs = [
+            {"va": 0x10028010, "name": "FUN_lib_math_0", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x400},
+            {"va": 0x10028500, "name": "FUN_lib_detour", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x200},
+            {"va": 0x10028800, "name": "FUN_lib_math_1", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x400},
+        ]
+        pure_lib_strs = {0x10028500: [".detour", "Microsoft Visual C++ Runtime Library"]}
+        bands_pure = graph_triage.detect_static_lib_bands(
+            "rbr_rx_dll", 0x10028000, 0x1002C000, pure_lib_funcs, pure_lib_strs, {}, set(), set()
+        )
+        self.assertTrue(any(s <= 0x10028010 < e for s, e, _ in bands_pure), "TPE-R2-1: pure lib math before .detour must stay in band")
+        self.assertTrue(any(s <= 0x10028800 < e for s, e, _ in bands_pure), "TPE-R2-1: pure lib math after .detour must stay in band")
+
+        # TPE-R2-1 (b): COMDAT STL ctor before <=64B game RTTI must NOT swallow game code before D3DX9
+        mixed_lm_funcs = [
+            {"va": 0x1003C6B0, "name": "FUN_stl", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x100},
+            {"va": 0x1003CA70, "name": "FUN_game", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x40},
+            {"va": 0x1003D0B0, "name": "FUN_ring", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 37},
+            {"va": 0x1003D2F3, "name": "FUN_d3dx_math", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x200},
+            {"va": 0x1003E000, "name": "FUN_d3dx_str", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x200},
+        ]
+        mixed_lm_strs = {0x1003E000: ["DisableMMX", "DisablePSGP"]}
+        mixed_lm_rtti = {0x1003C6B0: {"third_party_stl_boost"}, 0x1003D0B0: {"app_other"}}
+        bands_lm = graph_triage.detect_static_lib_bands(
+            "locomotion_dll", 0x1003C000, 0x10040000, mixed_lm_funcs, mixed_lm_strs, mixed_lm_rtti, set(), set()
+        )
+        self.assertFalse(any(s <= 0x1003CA70 < e for s, e, _ in bands_lm), "TPE-R2-1: game fn before CRingBuffer must not be swallowed")
+        self.assertTrue(any(s <= 0x1003D2F3 < e for s, e, _ in bands_lm), "TPE-R2-1: D3DX9 math right after CRingBuffer must stay in band")
+
+        # TGR2-1 & TGR2-2: _UI_LOGIC_CLASS_KEYWORDS protects CarInfo/SMenuSetting, and domain priority beats shorter HAL base name
+        self.assertTrue(any(k in "CCarInfoUI" for k in graph_triage._UI_LOGIC_CLASS_KEYWORDS))
+        self.assertTrue(any(k in "SMenuSetting" for k in graph_triage._UI_LOGIC_CLASS_KEYWORDS))
+        vlist_mix = [("C3DMixerBase", 2), ("SOUND::CMixer", 2)]
+        vlist_sorted = sorted(
+            vlist_mix,
+            key=lambda x: (-graph_triage._CTOR_DOMAIN_PRIORITY.get(graph_triage.classify_rtti_domain(x[0]), 0), len(x[0]), x[1]),
+        )
+        self.assertEqual(vlist_sorted[0][0], "SOUND::CMixer")
+
+        # BM-R2-1: decode_ngp_pseudocode_hooks handles `if (iVar5 == 0) {`, brace-less `if (x == 0x0)`, and clears stack_rel32
+        pe_rbr = _build_synthetic_pe32(
+            image_base=0x00400000, text_rva=0x1000,
+            text_payload=b"\x90" * 0x10 + b"\xE8\x00\x00\x00\x00" + b"\x90" * 0x100,
+        )
+        pc_r2 = "\n".join([
+            "piVar4 = (int *)FUN_100e9440(&local_70,FUN_1000c0b0);",
+            "iVar6 = *piVar4;",
+            "piVar4 = (int *)FUN_10110b40(0x00401011);",
+            "local_50[0] = (**(code **)(*piVar4 + 4))();",
+            "piVar4 = (int *)FUN_10110b40(0x00401020);",
+            "local_50[1] = (**(code **)(*piVar4 + 4))();",
+            "local_68 = local_50;",
+            "local_6c = (int *)*local_68;",
+            "local_74 = (iVar6 - (int)local_6c) + -4;",
+            "if (iVar5 == 0) {",
+            "  local_6c = (int *)0x0;",
+            "}",
+            "else {",
+            "  uVar3 = FUN_100e8d20(local_6c,&local_74,4);",
+            "}",
+            # Brace-less if (local_264 == (int *)0x0) must NOT swallow subsequent patches
+            "piVar4 = (int *)FUN_10110b40(0x00401030);",
+            "iVar7 = (**(code **)(*piVar4 + 4))();",
+            "local_74 = 0x90909090;",
+            "if (local_264 == (int *)0x0)",
+            "  iVar7 = 0;",
+            "else",
+            "  uVar3 = FUN_100e8d20(iVar7,&local_74,4);",
+        ])
+        dec_r2 = build_map.decode_ngp_pseudocode_hooks(pc_r2, pe_rbr, pe_rbr)
+        tgts_c0b0 = [d["target_va"] for d in dec_r2 if d["handler_va"] == 0x1000C0B0]
+        self.assertEqual(tgts_c0b0, [0x00401011, 0x00401020])
+        nop_rows = [d for d in dec_r2 if d["target_va"] == 0x00401030]
+        self.assertEqual(len(nop_rows), 1)
+        self.assertIsNone(nop_rows[0]["handler_va"])
+
+        # SQI-R2-1: nested cfg(all(test, not(...))), cfg(any(test, ...)) stays prod, stacked #[cfg(test)] #[allow(...)] mod tests {
+        rs_r2 = "\n".join([
+            '#[cfg(all(test, not(target_os = "windows")))]',
+            'mod nested_tests { #[test] fn t1() {} }',
+            '#[cfg(any(test, feature = "bench"))]',
+            'pub fn bench_or_test_prod() {}',
+            '#[cfg(test)] #[allow(dead_code)] mod stacked_inline { fn t2() {} }',
+            '#[cfg(test)]',
+            '#[allow(dead_code)] mod stacked_next { fn t3() {} }',
+            '#[cfg(test)]',
+            '#[allow(',
+            '    dead_code',
+            ')] mod stacked_multi { fn t4() {} }',
+            '#[cfg(all(not(test), unix))]',
+            'pub fn not_test_prod() {}',
+            'pub fn prod_end() {}',
+        ])
+        prod_r2 = "\n".join(ln for _, ln in rust_inventory.split_prod_lines(rs_r2, is_rust=True))
+        self.assertNotIn("fn t1()", prod_r2)
+        self.assertNotIn("fn t2()", prod_r2)
+        self.assertNotIn("fn t3()", prod_r2)
+        self.assertNotIn("fn t4()", prod_r2)
+        self.assertIn("pub fn bench_or_test_prod()", prod_r2)
+        self.assertIn("pub fn not_test_prod()", prod_r2)
+        self.assertIn("pub fn prod_end()", prod_r2)
+
+        # SQI-R2-2: _has_decl_or_member rejects standalone calls/assignments, accepts decls/variants; build_inventory handles malformed rows
+        self.assertFalse(rust_inventory._has_decl_or_member("fn f() {\n    deleted_helper(1, 2);\n    x = 1;\n}\n", "deleted_helper"))
+        self.assertFalse(rust_inventory._has_decl_or_member("fn f() {\n    x = 1;\n}\n", "x"))
+        self.assertTrue(rust_inventory._has_decl_or_member("pub enum E {\n    SpectatorFlipStart {\n        x: f32,\n    },\n}\n", "SpectatorFlipStart"))
+        with tempfile.TemporaryDirectory() as tmp_inv:
+            troot = Path(tmp_inv)
+            (troot / "crates" / "demo" / "src").mkdir(parents=True)
+            (troot / "crates" / "demo" / "src" / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            cls_p = troot / "cls.jsonl"
+            cls_p.write_text('{"path": "crates/demo/src/lib.rs"}\n', encoding="utf-8")
+            sym_p = troot / "sym.jsonl"
+            sym_p.write_text("", encoding="utf-8")
+            ic = sqlite3.connect(":memory:")
+            ic.executescript((ROOT / "analysis" / "recovery" / "schema.sql").read_text(encoding="utf-8"))
+            mods, _, _, errs = rust_inventory.build_inventory(troot, troot / "crates", cls_p, sym_p, ic)
+            ic.close()
+            self.assertEqual(len(mods), 1)
+            self.assertGreaterEqual(len(errs), 3)
+
+        # SQI-R2-3: v_uncovered_rtti_classes deduplicates MI ctor_count and prefers vtable_offset=0 bases_json
+        sc = sqlite3.connect(":memory:")
+        sc.executescript((ROOT / "analysis" / "recovery" / "schema.sql").read_text(encoding="utf-8"))
+        sc.execute(
+            "INSERT INTO artifacts (id, kind, rel_path, size_bytes, sha256, arch, bits, role) "
+            "VALUES ('rbr_sse_non4gb', 'executable', 'x', 100, ?, 'x86', 32, 'target')",
+            ("0" * 64,),
+        )
+        sc.execute("INSERT INTO analysis_revisions (id, artifact_id, tool, tool_version) VALUES ('rev1', 'rbr_sse_non4gb', 'ghidra', '12.2')")
+        sc.execute("INSERT INTO subsystems (id, title, slice_order, description) VALUES ('gameplay_core', 'Gameplay Core', 1, 'desc')")
+        sc.execute("INSERT INTO functions (artifact_id, revision_id, address_space, entry_va, name, classification, coverage_level) VALUES ('rbr_sse_non4gb', 'rev1', 'ram', 4198400, 'CMI::ctor', 'local', 'L0')")
+        sc.execute(
+            "INSERT INTO function_triage (artifact_id, entry_va, ghidra_name, body_bytes, rtti_class, rtti_role, rtti_domain, display_name, inferred_subsystem, triage_bucket, triage_reason) "
+            "VALUES ('rbr_sse_non4gb', 4198400, 'FUN', 200, 'CMI', 'ctor_dtor', 'gameplay_world', 'CMI::ctor', 'gameplay_core', 'in_scope_game', 'app_rtti')"
+        )
+        sc.execute("INSERT INTO rtti_classes (artifact_id, vtable_va, col_va, raw_mangled, demangled_name, vtable_offset, slot_count, ctor_count, covered_fns, total_own_bytes, bases_json, domain) VALUES ('rbr_sse_non4gb', 7000000, 7000004, '.?AVCMI@@', 'CMI', 0, 5, 1, 0, 200, '[\"BaseA\",\"BaseB\"]', 'gameplay_world')")
+        sc.execute("INSERT INTO rtti_classes (artifact_id, vtable_va, col_va, raw_mangled, demangled_name, vtable_offset, slot_count, ctor_count, covered_fns, total_own_bytes, bases_json, domain) VALUES ('rbr_sse_non4gb', 7000100, 7000104, '.?AVCMI@@', 'CMI', 4, 2, 1, 0, 200, '[\"ZBaseOnly\"]', 'gameplay_world')")
+        sc.execute("INSERT INTO class_ctors (artifact_id, vtable_va, func_va, class_name) VALUES ('rbr_sse_non4gb', 7000000, 4198400, 'CMI')")
+        sc.execute("INSERT INTO class_ctors (artifact_id, vtable_va, func_va, class_name) VALUES ('rbr_sse_non4gb', 7000100, 4198400, 'CMI')")
+        mi_row = sc.execute("SELECT slot_count, ctor_count, bases_json FROM v_uncovered_rtti_classes WHERE demangled_name='CMI'").fetchone()
+        sc.close()
+        self.assertEqual(mi_row, (7, 1, '["BaseA","BaseB"]'))
+
+        # CQS-R2-1: build_codeql_map.build_sqlite refines is_test from source (excluding #[cfg(test)] fns & module comments, keeping #[cfg(unix)] mod unix_test_config prod)
+        with tempfile.TemporaryDirectory() as tmp_cql:
+            t = Path(tmp_cql)
+            src = t / "src"
+            rs_path = src / "crates" / "rbr-physics" / "src" / "demo.rs"
+            rs_path.parent.mkdir(parents=True)
+            rs_path.write_text(
+                "\n".join([
+                    "#[cfg(unix)]",
+                    "mod unix_test_config {",
+                    "    // rbr_sse_non4gb!0x00401000",
+                    "    pub fn prod_unix() { let _ = \"ProdKey_NGP\"; }",
+                    "}",
+                    "#[cfg(test)]",
+                    "fn standalone_cfg_test() { let _ = \"TestOnly_NGP\"; }",
+                    "#[cfg(test)]",
+                    "mod helpers {",
+                    "    // rbr_sse_non4gb!0x00402000",
+                    "    fn helper_fn() {}",
+                    "}",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            csv_dir = t / "csv"
+            csv_dir.mkdir()
+            (csv_dir / "functions.csv").write_text(
+                "file,start_line,end_line,name,impl_target,visibility,is_test\n"
+                "crates/rbr-physics/src/demo.rs,4,4,prod_unix,,pub,0\n"
+                "crates/rbr-physics/src/demo.rs,7,7,standalone_cfg_test,,private,0\n"
+                "crates/rbr-physics/src/demo.rs,11,11,helper_fn,,private,0\n",
+                encoding="utf-8",
+            )
+            (csv_dir / "types.csv").write_text("file,start_line,end_line,kind,name,member_count\n", encoding="utf-8")
+            (csv_dir / "calls.csv").write_text("caller_file,caller_line,caller_name,callee_file,callee_line,callee_name,call_line\n", encoding="utf-8")
+            (csv_dir / "string_keys.csv").write_text(
+                "file,line,fn_name,fn_line,literal\n"
+                'crates/rbr-physics/src/demo.rs,4,prod_unix,4,"""ProdKey_NGP"""\n'
+                'crates/rbr-physics/src/demo.rs,7,standalone_cfg_test,7,"""TestOnly_NGP"""\n',
+                encoding="utf-8",
+            )
+            (csv_dir / "numeric_constants.csv").write_text("file,line,fn_name,fn_line,kind,literal\n", encoding="utf-8")
+            (csv_dir / "comments.csv").write_text(
+                "file,line,text\n"
+                "crates/rbr-physics/src/demo.rs,3,// rbr_sse_non4gb!0x00401000\n"
+                "crates/rbr-physics/src/demo.rs,10,// rbr_sse_non4gb!0x00402000\n",
+                encoding="utf-8",
+            )
+            out_db = t / "ours.sqlite"
+            build_codeql_map.build_sqlite(
+                {k: csv_dir / f"{k}.csv" for k in ("functions", "types", "calls", "string_keys", "numeric_constants", "comments")},
+                out_db,
+                src_root=src,
+            )
+            oc = sqlite3.connect(out_db)
+            fn_flags = dict(oc.execute("SELECT name, is_test FROM functions").fetchall())
+            sk_flags = dict(oc.execute("SELECT value, is_test FROM string_keys").fetchall())
+            va_flags = dict(oc.execute("SELECT va_hex, is_test FROM va_anchors").fetchall())
+            oc.close()
+            self.assertEqual(fn_flags, {"prod_unix": 0, "standalone_cfg_test": 1, "helper_fn": 1})
+            self.assertEqual(sk_flags, {"ProdKey_NGP": 0, "TestOnly_NGP": 1})
+            self.assertEqual(va_flags, {"0x00401000": 0, "0x00402000": 1})
+
+        # CQS-R2-2: unpack_rsf._swap_dir handles live/dangling symlinks and zip extraction overwrites 0444 files
+        spec = importlib.util.spec_from_file_location("unpack_rsf", ROOT / "scripts" / "unpack_rsf.py")
+        assert spec and spec.loader
+        unpack_rsf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(unpack_rsf)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            real_old = t / "real_old"
+            real_old.mkdir()
+            sym_tgt = t / "target_link"
+            sym_tgt.symlink_to(real_old)
+            stage = t / "stage"
+            stage.mkdir()
+            (stage / "ok.txt").write_text("ok", encoding="utf-8")
+            unpack_rsf._swap_dir(stage, sym_tgt)
+            self.assertFalse(sym_tgt.is_symlink())
+            self.assertTrue((sym_tgt / "ok.txt").is_file())
+            self.assertTrue(real_old.is_dir())
+
+            # Dangling symlink target
+            dangling_tgt = t / "dangling_link"
+            dangling_tgt.symlink_to(t / "does_not_exist")
+            stage2 = t / "stage2"
+            stage2.mkdir()
+            (stage2 / "ok2.txt").write_text("ok2", encoding="utf-8")
+            unpack_rsf._swap_dir(stage2, dangling_tgt)
+            self.assertFalse(dangling_tgt.is_symlink())
+            self.assertTrue((dangling_tgt / "ok2.txt").is_file())
+
+            # Zip overlay overwriting 0444 file
+            dest = t / "zdest"
+            (dest / "Maps").mkdir(parents=True)
+            ro_file = dest / "Maps" / "TrackSettings.ini"
+            ro_file.write_text("old", encoding="utf-8")
+            os.chmod(ro_file, 0o444)
+            zpath = t / "ov.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("Maps/TrackSettings.ini", "new")
+            unpack_rsf.extract_archive(zpath, dest)
+            self.assertEqual(ro_file.read_text(encoding="utf-8"), "new")
+
 
 if __name__ == "__main__":
     unittest.main()

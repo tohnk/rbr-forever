@@ -24,7 +24,7 @@ import sqlite3
 import struct
 from collections import Counter, defaultdict, deque
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 GHIDRA_ARTIFACTS = [
     ("rbr_sse_non4gb", "out/rbr_binaries/vanilla/RichardBurnsRally_SSE.exe", 32),
@@ -317,7 +317,7 @@ def _mask_x86_32_instructions(arr: bytearray) -> None:
                 if i + imm_sz <= n and imm_sz == 4:
                     arr[i : i + 4] = b"\x00\x00\x00\x00"
                 i += imm_sz
-            elif op2 in (0x05, 0x06, 0x08, 0x09, 0x0B, 0x31, 0x32, 0x33, 0x77, 0xA0, 0xA1, 0xA2, 0xA8, 0xA9, 0xAA) or (0xC8 <= op2 <= 0xCF):
+            elif op2 in (0x05, 0x06, 0x08, 0x09, 0x0B, 0x0E, 0x31, 0x32, 0x33, 0x34, 0x35, 0x77, 0xA0, 0xA1, 0xA2, 0xA8, 0xA9, 0xAA) or (0xC8 <= op2 <= 0xCF):
                 continue
             elif op2 in (0x38, 0x3A):
                 if i < n:
@@ -327,7 +327,7 @@ def _mask_x86_32_instructions(arr: bytearray) -> None:
                     i = min(n, i + 1)
             else:
                 i = consume_modrm(i, addr16)
-                if op2 in (0x70, 0x71, 0x72, 0x73, 0xA4, 0xAC, 0xBA, 0xC2, 0xC4, 0xC5, 0xC6):
+                if op2 in (0x0F, 0x70, 0x71, 0x72, 0x73, 0xA4, 0xAC, 0xBA, 0xC2, 0xC4, 0xC5, 0xC6):
                     i = min(n, i + 1)
             continue
 
@@ -555,6 +555,23 @@ def parse_msvc32_rtti_and_ctors(
             if t_va <= fp < t_va + t_sz:
                 if fp in ram_fn_set:
                     slots.append((slot_idx, fp))
+                elif (
+                    (fp & 0xFF00FF00) == 0
+                    and 0x20 <= (fp & 0xFF) <= 0x7E
+                    and 0x20 <= ((fp >> 16) & 0xFF) <= 0x7E
+                ):
+                    if (fp & 0xF) != 0:
+                        break
+                    if k + 8 <= len(rbytes):
+                        nxt = struct.unpack_from("<I", rbytes, k + 4)[0]
+                        if (
+                            nxt not in ram_fn_set
+                            and (nxt & 0xF) != 0
+                            and (nxt & 0xFF00FF00) == 0
+                            and 0x20 <= (nxt & 0xFF) <= 0x7E
+                            and ((nxt >> 16) == 0 or 0x20 <= ((nxt >> 16) & 0xFF) <= 0x7E)
+                        ):
+                            break
                 slot_idx += 1
                 k += 4
             else:
@@ -777,6 +794,7 @@ _CTOR_DOMAIN_PRIORITY: dict[str, int] = {
 
 _UI_LOGIC_CLASS_KEYWORDS: tuple[str, ...] = (
     "SMenuSettings::",
+    "SMenuSetting",
     "Page",
     "ResultsUI",
     "ResultUI",
@@ -790,6 +808,7 @@ _UI_LOGIC_CLASS_KEYWORDS: tuple[str, ...] = (
     "ProfileLoad",
     "PluginMenu",
     "Map3D",
+    "MapInformation",
     "MenuSaving",
     "Retire",
     "Prize",
@@ -798,6 +817,19 @@ _UI_LOGIC_CLASS_KEYWORDS: tuple[str, ...] = (
     "InputFilter",
     "InputRemapper",
     "ControlConfig",
+    "CarInfo",
+    "CarSetup",
+    "CarSave",
+    "CarSelect",
+    "Tweak",
+    "Repair",
+    "WheelChange",
+    "Transmission",
+    "GearBox",
+    "QuickRace",
+    "FilterSlider",
+    "CategoryDesc",
+    "ExampleDesc",
 )
 
 _NON_HAL_ONLY_USER32_APIS: frozenset[str] = frozenset(
@@ -941,9 +973,11 @@ def detect_static_lib_bands(
     rtti_func_domains: dict[int, set[str]],
     curated_vas: set[int],
     ngp_patched_vas: set[int],
+    inferred_rtti_domains: dict[int, str] | None = None,
+    rev_direct_call: dict[int, set[int]] | None = None,
 ) -> list[tuple[int, int, str]]:
-    """Detect contiguous statically-linked library bands in .text via 16KB windows, trimmed to exact
-    function boundaries so pre/post-band game code in mixed 16KB windows is never swallowed."""
+    """Detect contiguous statically-linked library bands in .text via 16KB windows, trimming outer
+    game-adjacent edges strictly past leading/trailing game anchors without carving pure-lib seams."""
     win_sz = 0x4000
     lib_kw = [
         (
@@ -951,15 +985,28 @@ def detect_static_lib_bands(
             re.compile(
                 r"D3DX|d3dx|Direct3DShaderValidator|ps_1_1|vs_1_1|Shader Assembler|d3dxof\.dll|"
                 r"DisableMMX|DisablePSGP|Width too large for libpng|PNG_WRITE_FILLER_SUPPORTED|"
-                r"Invalid number of colors in palette|internal error: unknown node|program too complex|"
+                r"Invalid number of colors in palette|internal error:|internal warning:|"
+                r"No IDATs written|Valid palette required|program too complex|"
                 r"cannot map this dependent|unexpected #elif|literal values outside range|"
                 r"array index out of bounds|intrinsic function '.*' is not|shader cannot compile to|"
                 r"exceeded maximum constant register|cannot match lerp",
                 re.I,
             ),
         ),
-        ("zlib_lib", re.compile(r"\bzlib\b|inflate 1\.|deflate 1\.|incorrect header check|invalid block type|unzip 1\.|unknown compression method|invalid window size|oversubscribed dynamic bit", re.I)),
+        (
+            "zlib_lib",
+            re.compile(
+                r"\bzlib\b|inflate 1\.|deflate 1\.|incorrect header check|invalid block type|unzip 1\.|"
+                r"unknown compression method|invalid window size|oversubscribed dynamic bit|"
+                r"oversubscribed distance tree|incomplete distance tree|"
+                r"invalid distance(?:s set| code| too far back)|Zip-bug:",
+                re.I,
+            ),
+        ),
         ("lua_vm", re.compile(r"tolua_tbl_|tolua_tag_|LUA_|lua_Debug|escape sequence too large|unexpected `\$'|attempt to (call|index|concatenate|perform arithmetic)", re.I)),
+        ("detours_lib", re.compile(r"\.detour\b")),
+        ("vorbis_ogg_lib", re.compile(r"Xiph\.Org libVorbis|\bvorbis\b", re.I)),
+        ("dxerr9_lib", re.compile(r"The requested COM interface is not available|DXGetError", re.I)),
         ("boost_lib", re.compile(r"boost::|libs\\boost\\|asio::detail|property_tree", re.I)),
         ("crt_static", re.compile(r"runtime error|R60\d\d|Microsoft Visual C\+\+ Runtime Library|pure virtual function call|TLOSS error|SING error|LC_COLLATE|Norwegian-Nynorsk|dbghelp\.dll|ImagehlpApiVersionEx", re.I)),
     ]
@@ -1005,11 +1052,14 @@ def detect_static_lib_bands(
             st["ngp_patched"] += 1
             is_game_a = True
         doms = rtti_func_domains.get(va, set())
-        if fn["body_bytes"] > 64 and any(d not in ("third_party_stl_boost", "signal_slot_glue", "platform_hal") for d in doms):
-            st["app_rtti"] += 1
+        if any(d not in ("third_party_stl_boost", "signal_slot_glue", "platform_hal") for d in doms):
             is_game_a = True
-        elif doms and all(d == "third_party_stl_boost" for d in doms):
-            is_lib_a = True
+            if fn["body_bytes"] > 64:
+                st["app_rtti"] += 1
+        elif inferred_rtti_domains is not None:
+            inf_dom = inferred_rtti_domains.get(va)
+            if inf_dom and inf_dom not in ("third_party_stl_boost", "signal_slot_glue", "platform_hal"):
+                is_game_a = True
         if fn["source"] == "ANALYSIS" and any(
             k in (fn["namespace"] + "::" + fn["name"])
             for k in ("std::", "__CRT", "__SEH", "___scrt", "_security", "malloc", "free", "memcpy", "memset", "strlen", "sprintf", "fopen", "FID_conflict:", "_atexit", "__onexit", "eh_vector", "_wmemchr", "report_failure")
@@ -1112,7 +1162,7 @@ def detect_static_lib_bands(
 
     ram_in_text.sort(key=lambda fn: fn["va"])
     bands: list[tuple[int, int, str]] = []
-    for s, e, lbl in raw_bands:
+    for bi, (s, e, lbl) in enumerate(raw_bands):
         band_fns = [fn for fn in ram_in_text if s <= fn["va"] < e]
         if not band_fns:
             continue
@@ -1121,16 +1171,32 @@ def detect_static_lib_bands(
         if first_lib_i is None or last_lib_i is None:
             bands.append((s, e, lbl))
             continue
+        adj_prev = bi > 0 and raw_bands[bi - 1][1] == s
+        adj_next = bi + 1 < len(raw_bands) and raw_bands[bi + 1][0] == e
+        start_i = 0
         trim_s = s
-        if first_lib_i > 0:
-            has_lead_game = any(fn_has_game_anchor.get(band_fns[k]["va"]) for k in range(first_lib_i))
-            if has_lead_game or (band_fns[first_lib_i]["va"] - band_fns[0]["va"] >= 0x300):
-                trim_s = band_fns[first_lib_i]["va"]
+        if not adj_prev and first_lib_i > 0:
+            lead_game_indices = [k for k in range(first_lib_i) if fn_has_game_anchor.get(band_fns[k]["va"])]
+            if lead_game_indices:
+                start_i = lead_game_indices[-1] + 1
+                trim_s = band_fns[start_i]["va"]
         trim_e = e
-        if last_lib_i < len(band_fns) - 1:
-            has_tail_game = any(fn_has_game_anchor.get(band_fns[k]["va"]) for k in range(last_lib_i + 1, len(band_fns)))
-            if has_tail_game or (band_fns[-1]["va"] - band_fns[last_lib_i]["va"] >= 0x300):
-                trim_e = band_fns[last_lib_i]["va"] + max(int(band_fns[last_lib_i].get("body_bytes") or 0), 1)
+        if not adj_next and last_lib_i < len(band_fns) - 1:
+            tail_game_indices = [k for k in range(last_lib_i + 1, len(band_fns)) if fn_has_game_anchor.get(band_fns[k]["va"])]
+            if tail_game_indices:
+                first_tail_g = tail_game_indices[0]
+                end_i = last_lib_i
+                if rev_direct_call is not None:
+                    band_vas = {band_fns[k]["va"] for k in range(start_i, end_i + 1)}
+                    while end_i + 1 < first_tail_g:
+                        cand_va = band_fns[end_i + 1]["va"]
+                        callers = rev_direct_call.get(cand_va, set())
+                        if callers and callers.issubset(band_vas):
+                            end_i += 1
+                            band_vas.add(cand_va)
+                        else:
+                            break
+                trim_e = band_fns[end_i]["va"] + max(int(band_fns[end_i].get("body_bytes") or 0), 1)
         if trim_e > trim_s:
             bands.append((trim_s, trim_e, lbl))
     return bands
@@ -1204,7 +1270,8 @@ def ingest_ghidra_and_triage(
         re.I,
     )
     lib_str_re = re.compile(
-        r"Direct3DShaderValidator|Shader Assembler|\bzlib\b|inflate 1\.|deflate 1\.|incorrect header check|boost::|libs\\boost\\|tolua_tbl_|LUA_|runtime error|R60\d\d",
+        r"Direct3DShaderValidator|Shader Assembler|\bzlib\b|inflate 1\.|deflate 1\.|incorrect header check|"
+        r"Zip-bug:|\.detour\b|Xiph\.Org libVorbis|DXGetError|boost::|libs\\boost\\|tolua_tbl_|LUA_|runtime error|R60\d\d",
         re.I,
     )
     oos_str_re = re.compile(
@@ -1396,7 +1463,10 @@ def ingest_ghidra_and_triage(
                 or any(sidx > 0 for _, sidx in vlist)
                 or chosen_ctor not in {c for c, _ in vlist}
             ):
-                vlist_sorted = sorted(vlist, key=lambda x: (len(x[0]), x[1]))
+                vlist_sorted = sorted(
+                    vlist,
+                    key=lambda x: (-_CTOR_DOMAIN_PRIORITY.get(classify_rtti_domain(x[0]), 0), len(x[0]), x[1]),
+                )
                 chosen_v, sidx = vlist_sorted[0]
                 role = f"vfn_{sidx:02d}" + (f"_shared_x{len(vlist)}" if len(vlist) > 1 else "")
                 fn_primary_rtti[fva] = (chosen_v, role, classify_rtti_domain(chosen_v))
@@ -1532,19 +1602,25 @@ def ingest_ghidra_and_triage(
                             patched_callsites_by_pair[(tfunc, tgt)].add(cs_va)
                             patched_targets.add(tgt)
 
+            ranges_by_entry: dict[int, list[tuple[int, int]]] = defaultdict(list)
+            for rs, re_, entry in ram_fn_ranges_db:
+                ranges_by_entry[entry].append((rs, re_))
+
             def caller_callsites_to_target(caller_va: int, target_va: int) -> set[int]:
                 fn_rec = ram_fn_by_va.get(caller_va)
                 if not fn_rec:
                     return set()
-                cbytes = read_pe_va(pe_bytes, pe_secs, caller_va, fn_rec["body_bytes"])
-                if not cbytes:
-                    return set()
+                intervals = ranges_by_entry.get(caller_va) or [(caller_va, caller_va + fn_rec["body_bytes"])]
                 sites: set[int] = set()
-                for off in range(0, max(0, len(cbytes) - 4)):
-                    if cbytes[off] in (0xE8, 0xE9):
-                        rel = struct.unpack_from("<i", cbytes, off + 1)[0]
-                        if ((caller_va + off + 5 + rel) & 0xFFFFFFFF) == target_va:
-                            sites.add(caller_va + off)
+                for rs, re_ in intervals:
+                    cbytes = read_pe_va(pe_bytes, pe_secs, rs, re_ - rs)
+                    if not cbytes:
+                        continue
+                    for off in range(0, max(0, len(cbytes) - 4)):
+                        if cbytes[off] in (0xE8, 0xE9):
+                            rel = struct.unpack_from("<i", cbytes, off + 1)[0]
+                            if ((rs + off + 5 + rel) & 0xFFFFFFFF) == target_va:
+                                sites.add(rs + off)
                 return sites
 
             for vva in patched_targets:
@@ -1558,7 +1634,7 @@ def ingest_ghidra_and_triage(
                     if not psites:
                         continue
                     all_sites = caller_callsites_to_target(caller_va, vva)
-                    if not all_sites or all_sites.issubset(psites):
+                    if all_sites and all_sites.issubset(psites):
                         bypassed_callers.add(caller_va)
                 rem = all_c - bypassed_callers
                 is_called_back = (vva in ngp_exeref_targets) or ((art_id, vva) in ngp_patched_map)
@@ -1567,21 +1643,9 @@ def ingest_ghidra_and_triage(
                 else:
                     ngp_bypass_status[vva] = "ngp_partially_bypassed"
 
-        curated_vas = {va for (a, va), (_, _, cov, _) in curated_meta.items() if a == art_id and cov in ("L2", "L3", "L4", "G")}
-        ngp_patched_vas = {va for (a, va) in ngp_patched_map if a == art_id}
-        lib_bands = detect_static_lib_bands(
-            art_id, t_start, t_end, ram_funcs, func_str_vals, fn_rtti_domains, curated_vas, ngp_patched_vas
-        )
-
-        def in_lib_band(va: int) -> str | None:
-            for s, e, lbl in lib_bands:
-                if s <= va < e:
-                    return lbl
-            return None
-
         # 1-hop exclusive private helper RTTI propagation (true call edges only).
-        # Never propagate signal_slot_glue / STL / OOS / HAL domains, shared vtable slots
-        # (`_shared_xN`), thunks/EH/duplicates, or functions with non-matching `fnptr_ref` callers.
+        # Computed before static_lib_bands so outer mixed windows can see exclusive game private helpers,
+        # then pruned for functions that remain inside contiguous static library bands.
         _no_priv_prop_domains = ("signal_slot_glue", "third_party_stl_boost", "out_of_scope_remnant", "platform_hal")
         fn_inferred_rtti: dict[int, tuple[str, str, str]] = {}
         for f in ram_funcs:
@@ -1613,6 +1677,31 @@ def ingest_ghidra_and_triage(
                     continue
                 fn_inferred_rtti[va] = (cls, "private_helper", classify_rtti_domain(cls))
 
+        curated_vas = {va for (a, va), (_, _, cov, _) in curated_meta.items() if a == art_id and cov in ("L2", "L3", "L4", "G")}
+        ngp_patched_vas = {va for (a, va) in ngp_patched_map if a == art_id}
+        lib_bands = detect_static_lib_bands(
+            art_id,
+            t_start,
+            t_end,
+            ram_funcs,
+            func_str_vals,
+            fn_rtti_domains,
+            curated_vas,
+            ngp_patched_vas,
+            inferred_rtti_domains={va: dom for va, (_, _, dom) in fn_inferred_rtti.items()},
+            rev_direct_call=rev_direct_call,
+        )
+
+        def in_lib_band(va: int) -> str | None:
+            for s, e, lbl in lib_bands:
+                if s <= va < e:
+                    return lbl
+            return None
+
+        for va in list(fn_inferred_rtti.keys()):
+            if in_lib_band(va) is not None:
+                del fn_inferred_rtti[va]
+
         # Layer C: Exclusive pure UI widget-chrome closure in rbr_sse_non4gb (true call edges only).
         ui_exclusive_set: set[int] = set()
         if art_id == "rbr_sse_non4gb":
@@ -1625,10 +1714,17 @@ def ingest_ghidra_and_triage(
                 if any(game_str_re.search(s) for s in func_str_vals.get(va, ())):
                     continue
                 r_cls, r_role, r_dom = fn_primary_rtti.get(va) or fn_inferred_rtti.get(va) or ("", "", "")
+                all_v_ui_pure = all(
+                    classify_rtti_domain(c) == "ui_menu_hud"
+                    and not any(k in c for k in _UI_LOGIC_CLASS_KEYWORDS)
+                    for c, _ in fn_vtable_classes.get(va, ())
+                )
                 if (
                     r_dom == "ui_menu_hud"
+                    and fn_rtti_domains.get(va, set()) <= {"ui_menu_hud"}
                     and not any(k in r_cls for k in _UI_LOGIC_CLASS_KEYWORDS)
-                    and (r_role.startswith("vfn_") or f["body_bytes"] <= 256)
+                    and all_v_ui_pure
+                    and (r_role == "vfn_00" or f["body_bytes"] <= 256)
                 ):
                     ui_exclusive_set.add(va)
             while True:
@@ -1644,9 +1740,11 @@ def ingest_ghidra_and_triage(
                         if any(game_str_re.search(s) for s in func_str_vals.get(v, ())):
                             continue
                         vr_cls, _, vr_dom = fn_primary_rtti.get(v) or fn_inferred_rtti.get(v) or ("", "", "")
-                        if vr_cls and vr_dom != "ui_menu_hud":
+                        if vr_cls and (vr_dom != "ui_menu_hud" or any(k in vr_cls for k in _UI_LOGIC_CLASS_KEYWORDS)):
                             continue
-                        if v in fn_vtable_classes and vr_dom != "ui_menu_hud":
+                        if fn_rtti_domains.get(v) and not (fn_rtti_domains[v] <= {"ui_menu_hud"}):
+                            continue
+                        if any(any(k in c for k in _UI_LOGIC_CLASS_KEYWORDS) for c, _ in fn_vtable_classes.get(v, ())):
                             continue
                         callers = rev_direct_call.get(v, set())
                         fnptr_callers = rev_direct_ref.get(v, set()) - callers
@@ -1768,7 +1866,8 @@ def ingest_ghidra_and_triage(
         for f in ram_funcs:
             va = f["va"]
             r_cls, _, r_dom = fn_primary_rtti.get(va) or fn_inferred_rtti.get(va) or ("", "", "")
-            if r_dom == "platform_hal":
+            all_v_hal = all(classify_rtti_domain(c) == "platform_hal" for c, _ in fn_vtable_classes.get(va, ()))
+            if r_dom == "platform_hal" and fn_rtti_domains.get(va, set()) <= {"platform_hal"} and all_v_hal:
                 if art_id == "rbr_rx_dll" and r_cls.startswith("MyDirect3D") and f["body_bytes"] > 48:
                     continue
                 hal_exclusive_set.add(va)
@@ -1784,6 +1883,8 @@ def ingest_ghidra_and_triage(
                         continue
                     vr_cls, _, vr_dom = fn_primary_rtti.get(v) or fn_inferred_rtti.get(v) or ("", "", "")
                     if vr_cls and vr_dom != "platform_hal":
+                        continue
+                    if fn_rtti_domains.get(v) and not (fn_rtti_domains[v] <= {"platform_hal"}):
                         continue
                     if v in fn_vtable_classes and vr_dom != "platform_hal":
                         continue
@@ -2342,6 +2443,10 @@ def ingest_ghidra_and_triage(
             cur.execute(
                 "UPDATE functions SET size_bytes = COALESCE(size_bytes, ?), end_va = COALESCE(end_va, ?) WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?",
                 (est_bytes, c_va + est_bytes, art_id, c_va),
+            )
+            cur.execute(
+                "INSERT OR IGNORE INTO function_ranges(artifact_id, start_va, end_va, entry_va) VALUES (?, ?, ?, ?)",
+                (art_id, c_va, c_va + est_bytes, c_va),
             )
 
         cur.executemany(

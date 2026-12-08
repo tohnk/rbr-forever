@@ -28,20 +28,9 @@ predicate hasTestAttr(Function f) {
   )
 }
 
-predicate isTestModule(Module m) {
-  exists(Attr a | a = m.getAnAttr() | a.getMeta() instanceof CfgMeta) and
-  (
-    m.getName().getText().toLowerCase().matches("%test%")
-    or
-    exists(Function tf | tf.getParentNode+() = m and hasTestAttr(tf))
-  )
-}
-
 int isTestFn(Function f) {
   if
     hasTestAttr(f)
-    or
-    exists(Module m | m = f.getParentNode+() and isTestModule(m))
     or
     f.getLocation().getFile().getRelativePath().matches("%/tests/%")
     or

@@ -235,8 +235,39 @@ def extract_archive(archive: Path, dest: Path) -> None:
     validate_archive_entries(archive)
     dest.mkdir(parents=True, exist_ok=True)
     if archive.suffix.lower() == ".zip":
+        dest_res = dest.resolve()
         with zipfile.ZipFile(archive, "r") as zf:
-            zf.extractall(dest)
+            for info in zf.infolist():
+                norm = info.filename.replace("\\", "/")
+                parts = [p for p in norm.split("/") if p and p != "."]
+                if not parts:
+                    continue
+                cur_p = dest
+                for part in parts[:-1]:
+                    cur_p = cur_p / part
+                    if cur_p.is_symlink():
+                        raise RuntimeError(f"Refusing to follow symlink inside unpack tree: {cur_p}")
+                    cur_p.mkdir(exist_ok=True)
+                target = dest.joinpath(*parts)
+                if info.is_dir() or norm.endswith("/"):
+                    if target.is_symlink():
+                        raise RuntimeError(f"Refusing to follow symlink inside unpack tree: {target}")
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                _assert_safe_under_dir(target, dest_res, require_regular_file=False)
+                if os.path.lexists(target):
+                    if target.is_symlink():
+                        raise RuntimeError(f"Refusing to overwrite symlink inside unpack tree: {target}")
+                    if target.is_dir():
+                        shutil.rmtree(target)
+                    else:
+                        try:
+                            os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+                        except OSError:
+                            pass
+                        target.unlink()
+                with zf.open(info, "r") as src_f, target.open("wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
         return
     kind, exe = _resolve_extractor()
     if kind == "bsdtar":
@@ -277,21 +308,29 @@ def assemble_split_rbr_install() -> tuple[Path, str]:
     return combined, range_label
 
 
+def _remove_path(path: Path) -> None:
+    """Remove a file, symlink (live or dangling), or directory tree safely."""
+    if not os.path.lexists(path):
+        return
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    else:
+        shutil.rmtree(path)
+
+
 def _swap_dir(stage_dir: Path, target_dir: Path) -> None:
     """Replace `target_dir` cleanly with `stage_dir` so re-runs never retain stale files."""
     backup_dir = target_dir.parent / f".{target_dir.name}.old.{os.getpid()}"
-    if backup_dir.exists():
-        shutil.rmtree(backup_dir)
-    if target_dir.exists():
+    _remove_path(backup_dir)
+    if os.path.lexists(target_dir):
         target_dir.rename(backup_dir)
     try:
         stage_dir.rename(target_dir)
     except BaseException:
-        if backup_dir.exists() and not target_dir.exists():
+        if os.path.lexists(backup_dir) and not os.path.lexists(target_dir):
             backup_dir.rename(target_dir)
         raise
-    if backup_dir.exists():
-        shutil.rmtree(backup_dir)
+    _remove_path(backup_dir)
 
 
 def main() -> int:

@@ -54,7 +54,7 @@ RE_VA_MENTION = re.compile(
     re.IGNORECASE,
 )
 RE_CFG_TEST_ATTR = re.compile(
-    r"^\s*#\s*\[\s*cfg\s*\(\s*(?:test|(?:all|any)\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]"
+    r"^\s*#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\((?:[^()]+|\([^()]*\))*\btest\b(?:[^()]+|\([^()]*\))*\))\s*\)\s*\]"
 )
 RE_MOD_DECL = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\b")
 RE_TEST_ITEM_START = re.compile(
@@ -183,6 +183,30 @@ def _count_braces_in_code_line(line: str, state: dict[str, Any]) -> tuple[int, i
     return opens, closes
 
 
+def _strip_leading_attrs(s: str) -> tuple[str, int]:
+    """Strip zero or more balanced `#[...]` attributes from the start of `s`.
+
+    Returns `(remaining_text, unclosed_bracket_depth)`.
+    """
+    cur = s.lstrip()
+    while cur.startswith("#["):
+        depth = 0
+        closed_at = -1
+        for idx in range(1, len(cur)):
+            ch = cur[idx]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    closed_at = idx
+                    break
+        if closed_at == -1:
+            return "", depth
+        cur = cur[closed_at + 1 :].lstrip()
+    return cur, 0
+
+
 def split_prod_lines(text: str, is_rust: bool) -> list[tuple[int, str]]:
     """Return `(1-based lineno, line)` pairs for production code, excluding `#[cfg(test)]` items/blocks."""
     lines = text.splitlines()
@@ -233,31 +257,40 @@ def split_prod_lines(text: str, is_rust: bool) -> list[tuple[int, str]]:
         if started_in_code:
             m_cfg = RE_CFG_TEST_ATTR.match(code)
             if m_cfg:
-                remainder = code[m_cfg.end() :].strip()
+                remainder, attr_bracket_depth = _strip_leading_attrs(code[m_cfg.end() :])
                 pending_cfg_test = True
-                if not remainder:
+                if attr_bracket_depth > 0 or not remainder:
                     continue
-                # Handle same-line `#[cfg(test)] mod tests { ... }` / `#[cfg(test)] mod tests;` / `#[cfg(test)] fn f() {}`
                 if RE_TEST_ITEM_START.match(remainder):
                     _begin_skip_item(remainder, prev_depth, depth, opens)
                     continue
-                if remainder.startswith("#["):
-                    attr_bracket_depth = max(0, remainder.count("[") - remainder.count("]"))
-                    continue
-                # Same-line trailing non-item syntax stays skipped with pending_cfg_test
                 continue
 
         if pending_cfg_test:
+            rest = code_stripped
             if attr_bracket_depth > 0:
-                attr_bracket_depth = max(0, attr_bracket_depth + code.count("[") - code.count("]"))
+                closed_pos = -1
+                for ci, ch in enumerate(code):
+                    if ch == "[":
+                        attr_bracket_depth += 1
+                    elif ch == "]":
+                        attr_bracket_depth = max(0, attr_bracket_depth - 1)
+                        if attr_bracket_depth == 0:
+                            closed_pos = ci
+                            break
+                if closed_pos == -1:
+                    continue
+                rest = code[closed_pos + 1 :].strip()
+                if not rest:
+                    continue
+            if not rest:
                 continue
-            if not code_stripped:
-                continue
-            if code_stripped.startswith("#["):
-                attr_bracket_depth = max(0, code_stripped.count("[") - code_stripped.count("]"))
-                continue
-            if RE_TEST_ITEM_START.match(code_stripped):
-                _begin_skip_item(code_stripped, prev_depth, depth, opens)
+            if rest.startswith("#["):
+                rest, attr_bracket_depth = _strip_leading_attrs(rest)
+                if attr_bracket_depth > 0 or not rest:
+                    continue
+            if RE_TEST_ITEM_START.match(rest):
+                _begin_skip_item(rest, prev_depth, depth, opens)
                 continue
             pending_cfg_test = False
 
@@ -290,14 +323,16 @@ def scan_module(root: Path, rec: dict[str, Any]) -> ModuleStats:
     all_lines = text.splitlines()
     prod = split_prod_lines(text, is_rust=rel.endswith(".rs"))
 
+    raw_tarts = rec.get("target_artifacts")
+    tarts = [str(a) for a in raw_tarts] if isinstance(raw_tarts, list) else []
     st = ModuleStats(
         path=rel,
         crate=crate,
-        role=rec["role"],
-        slice=rec["slice"],
-        stage1b_status=rec["stage1b_status"],
-        target_artifacts=list(rec.get("target_artifacts") or []),
-        notes=rec.get("notes", ""),
+        role=str(rec.get("role") or ""),
+        slice=str(rec.get("slice") or ""),
+        stage1b_status=str(rec.get("stage1b_status") or ""),
+        target_artifacts=tarts,
+        notes=str(rec.get("notes") or ""),
         total_lines=len(all_lines),
         prod_lines=len(prod),
     )
@@ -488,7 +523,9 @@ def _has_decl_or_member(prod_code: str, leaf: str) -> bool:
     pat = (
         rf"\b(?:fn|struct|enum|trait|type|const|static|mod|var|union|override)\s+{esc}\b"
         rf"|macro_rules!\s*{esc}\b"
-        rf"|^\s*(?:pub(?:\([^)]*\))?\s+)?{esc}\s*(?::|\{{|\(|,|=(?!=))"
+        rf"|^\s*(?:pub(?:\([^)]*\))?\s+)?{esc}\s*(?::(?!:)|\{{|,)"
+        rf"|^\s*{esc}\s*\([^;\n]*\)\s*(?:,|\s*(?:\}}|$))"
+        rf"|^\s*{esc}\s*=(?!=)[^;\n]*(?:,|\s*(?:\}}|$))"
         rf"|\buse\b[^;]*\b{esc}\b"
     )
     return bool(re.search(pat, prod_code, re.MULTILINE))
