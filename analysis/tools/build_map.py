@@ -417,6 +417,17 @@ def apply_claim_subject_coverage(
     return cur.rowcount > 0
 
 
+def apply_gap_artifact_coverage(cur: sqlite3.Cursor, artifact_id: str, va: int, status: str) -> bool:
+    """Tag uncurated L0/L1 gap target functions as 'G' without overwriting curated L2+ symbols."""
+    if not va or status not in ("open", "narrowed"):
+        return False
+    cur.execute(
+        "UPDATE functions SET coverage_level = 'G' WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ? AND coverage_level IN ('L0', 'L1')",
+        (artifact_id, va),
+    )
+    return cur.rowcount > 0
+
+
 def load_triage_dispositions(cur: sqlite3.Cursor, rows: list[dict]) -> int:
     """Validate and load curated Stage 1 semantic dispositions into `triage_dispositions`.
 
@@ -434,6 +445,8 @@ def load_triage_dispositions(cur: sqlite3.Cursor, rows: list[dict]) -> int:
     """
     if not rows:
         return 0
+
+    valid_subsystems = {r[0] for r in cur.execute("SELECT id FROM subsystems")}
 
     cluster_entries: list[tuple[int, dict]] = []
     group_entries: list[tuple[int, dict]] = []
@@ -461,7 +474,12 @@ def load_triage_dispositions(cur: sqlite3.Cursor, rows: list[dict]) -> int:
         if not art:
             raise RuntimeError(f"triage_dispositions.jsonl {row_label}: missing artifact_id")
         # Validate optional string fields upfront so JSON null/non-string never turns into "None"
-        _opt_str(row, "subsystem_id", row_label)
+        sub_s = _opt_str(row, "subsystem_id", row_label)
+        if sub_s and sub_s not in valid_subsystems:
+            raise RuntimeError(
+                f"triage_dispositions.jsonl {row_label}: unknown subsystem_id {sub_s!r} "
+                f"(valid: {sorted(valid_subsystems)})"
+            )
         _opt_str(row, "cluster_ref", row_label)
         _opt_str(row, "evidence_ref", row_label)
         if scope == "function":
@@ -1517,11 +1535,7 @@ def main(argv: list[str] | None = None) -> int:
         for ga in g.get("artifacts") or []:
             va = ga.get("va") or 0
             cur.execute("INSERT INTO gap_artifacts(gap_id, artifact_id, va) VALUES (?, ?, ?)", (g["id"], ga["artifact_id"], va))
-            if va and g["status"] in ("open", "narrowed"):
-                cur.execute(
-                    "UPDATE functions SET coverage_level = 'G' WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ? AND coverage_level IN ('L0', 'L1', 'L2')",
-                    (ga["artifact_id"], va),
-                )
+            apply_gap_artifact_coverage(cur, ga["artifact_id"], va, g["status"])
 
     # 8b. Schema v2: Ingest Ghidra 12.2 headless exports, PE MSVC RTTI/vtables, and non-destructive triage
     ghidra_stats = graph_triage.ingest_ghidra_and_triage(cur, ROOT, GHIDRA_EXPORTS_DIR, ensure_revision)
