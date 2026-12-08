@@ -672,6 +672,9 @@ pub const CAR_WEAR_FLAG_HEMI_AMBIENT: u32 = 1 << 11;
 /// `reflection_faces` (`HedgeHog3D.dll!0x10057bb5`, `Audit C M7`) whose `DXT3` `REFLEX*.dds` and
 /// `WATER_REFLECTION` vertices carry both texture and vertex transparency.
 pub const CAR_WEAR_FLAG_MODULATE_VCOL_ALPHA: u32 = 1 << 12;
+/// Retail `CShaderCarRim` (`HedgeHog3D.dll!0x1007df85`, `CarRim.pso`): `tex1` holds the optional
+/// `<car>_shaders.ini` `FriendlyName = Gloss` texture whose alpha (`t2.w`) masks rim specular.
+pub const CAR_WEAR_FLAG_GLOSS: u32 = 1 << 13;
 
 /// Cockpit sub-part classification supporting `NGPCarMenu` per-part cockpit visibility overrides
 /// (`CockpitSteeringWheel`, `CockpitWipers`, `CockpitWindscreen`).
@@ -861,6 +864,10 @@ pub struct DrawSurface {
     /// True for opacity-mapped `CarPlastic` draws rendered with `ZWrite=TRUE, AlphaBlend, Cull=NONE`
     /// (`HedgeHog3D.dll!0x1007dc09`, `RR-12`).
     pub car_plastic_opacity: bool,
+    /// When `true` on a [`RenderLayer::Transparent`] draw (e.g. retail `CarGlass` / `CarIntGlass`
+    /// car windows, `HedgeHog3D.dll!0x1007c0f0`), renders through `car_transparent_pipeline` with
+    /// retail `D3DCULL_CW` backface culling instead of double-sided `transparent_pipeline`.
+    pub cull_backface: bool,
     /// Optional lowercase retail `Clouds.lbs` dome stem (e.g. `"us_clear02"`) for zero-rebuild
     /// live `B`-key weather switching (`CHH_KClouds`, `HedgeHog3D.dll!0x10067095`).
     pub cloud_name: Option<String>,
@@ -922,6 +929,7 @@ impl Default for DrawSurface {
             uv_address_v: LbsUvAddressMode::Repeat,
             lamp_role: None,
             car_plastic_opacity: false,
+            cull_backface: false,
             cloud_name: None,
             uv_scroll_01: [0.0; 4],
             uv_scroll_spec: [0.0; 2],
@@ -1504,20 +1512,21 @@ impl Atmosphere {
         atmo.skybox_saturation = fclamp(preset.skybox_saturation, 0.0, 1.0, 0.75);
         atmo.sun_intensity = fclamp(preset.sun_intensity / 100.0, 0.35, 1.35, 0.85);
 
+        // Exact retail `TrackSettings*.ini` car lighting constants (`HedgeHog3D.dll!0x10066f00` /
+        // `0x1007b930`): preserve authored `Ambient*`, `Diffuse*` (including `0.0` on overcast/rain),
+        // and `Car_Ambient_Lighting` / `Car_Diffuse_Lighting` without synthetic rescaling or `[0.15, 2.2]` clamps.
         atmo.ambient_color = [
-            fclamp(preset.ambient_rgb[0], 0.16, 1.5, 0.55),
-            fclamp(preset.ambient_rgb[1], 0.16, 1.5, 0.58),
-            fclamp(preset.ambient_rgb[2], 0.16, 1.5, 0.62),
+            fclamp(preset.ambient_rgb[0], 0.0, 4.0, 0.50),
+            fclamp(preset.ambient_rgb[1], 0.0, 4.0, 0.50),
+            fclamp(preset.ambient_rgb[2], 0.0, 4.0, 0.50),
         ];
-        // Scale diffuse light smoothly under overcast/storm skies while keeping clear days vibrant.
-        let diff_scale = (0.65 + 0.35 * atmo.sun_intensity) * (1.0 - overcast * 0.28);
         atmo.diffuse_color = [
-            fclamp(preset.diffuse_rgb[0] * 1.45 * diff_scale, 0.25, 1.6, 0.92),
-            fclamp(preset.diffuse_rgb[1] * 1.45 * diff_scale, 0.25, 1.6, 0.90),
-            fclamp(preset.diffuse_rgb[2] * 1.45 * diff_scale, 0.25, 1.6, 0.85),
+            fclamp(preset.diffuse_rgb[0], 0.0, 4.0, 0.50),
+            fclamp(preset.diffuse_rgb[1], 0.0, 4.0, 0.50),
+            fclamp(preset.diffuse_rgb[2], 0.0, 4.0, 0.50),
         ];
-        atmo.car_ambient_scale = fclamp(preset.car_ambient_lighting, 0.15, 2.2, 1.0);
-        atmo.car_diffuse_scale = fclamp(preset.car_diffuse_lighting, 0.15, 2.2, 1.0);
+        atmo.car_ambient_scale = fclamp(preset.car_ambient_lighting, 0.0, 10.0, 1.0);
+        atmo.car_diffuse_scale = fclamp(preset.car_diffuse_lighting, 0.0, 10.0, 1.0);
         // Preserve exact retail `Car_Shadow_Alpha` (`0.0` on overcast/night/rain) and `Car_Deep_Shadow_Alpha`.
         atmo.car_shadow_alpha = fclamp(preset.car_shadow_alpha, 0.0, 1.0, 0.24);
         atmo.car_deep_shadow_alpha = fclamp(preset.car_deep_shadow_alpha, 0.0, 1.0, 1.0);

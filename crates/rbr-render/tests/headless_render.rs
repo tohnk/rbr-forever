@@ -2862,8 +2862,9 @@ fn retail_car_mud_scrape_and_3d_window_cracks_render_with_zero_extra_pipelines()
     let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
     let base_pipelines = renderer.pipelines_compiled();
 
-    // Front-quarter exterior camera seeing hood/bumper + front windscreen.
-    let cam = Camera::look_at(Vec3::new(1.8, 1.5, -3.8), Vec3::new(0.0, 0.75, -0.3), 46.0);
+    // Front-quarter exterior camera seeing hood/bumper + front windscreen (`car_initial_body_matrix`
+    // maps car forward `-Z` to world `+Z`, matching `CameraPreset::Car`).
+    let cam = Camera::look_at(Vec3::new(1.8, 1.5, 3.8), Vec3::new(0.0, 0.75, 0.3), 46.0);
     renderer.set_car_wear(0.0, [0.270_588, 0.223_529, 0.137_255], [0.0; 4]);
     let pristine = renderer.render_to_rgba8(320, 240, &cam).expect("pristine car");
 
