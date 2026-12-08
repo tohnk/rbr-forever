@@ -198,6 +198,467 @@ def containing_func(sorted_starts: list[int], text_end: int, va: int) -> int | N
     return sorted_starts[idx] if idx >= 0 else None
 
 
+def containing_func_ranges(sorted_ranges: list[tuple[int, int, int]], va: int) -> int | None:
+    """Resolve `va` to its containing function entry VA using exact non-overlapping `(start, end, entry)` intervals."""
+    if not sorted_ranges:
+        return None
+    idx = bisect.bisect_right(sorted_ranges, (va, 1 << 63, 1 << 63)) - 1
+    if idx >= 0:
+        start_va, end_va, entry_va = sorted_ranges[idx]
+        if start_va <= va < end_va:
+            return entry_va
+    return None
+
+
+def load_artifact_fn_ranges(
+    art_id: str,
+    pe_bytes: bytes,
+    ghidra_exports_dir: Path,
+    fallback_starts: list[int],
+    text_end: int,
+) -> list[tuple[int, int, int]]:
+    """Load exact non-overlapping RAM function ranges from Ghidra export (with PE slack), falling back to REA starts."""
+    exp_path = ghidra_exports_dir / f"{art_id}.json"
+    if exp_path.is_file():
+        exp = json.loads(exp_path.read_text(encoding="utf-8"))
+        _, pe_secs = graph_triage.parse_pe_sections(pe_bytes)
+        tseg = next((s for s in exp.get("segments") or [] if s.get("name") == ".text"), None)
+        exp_text_end = int(tseg["end"]) if tseg and tseg.get("end") else text_end
+        return graph_triage.build_ram_fn_ranges(
+            exp.get("functions") or [],
+            exp_text_end,
+            pe_bytes,
+            pe_secs,
+            allow_split_slack=True,
+        )
+    out: list[tuple[int, int, int]] = []
+    for i, s in enumerate(fallback_starts):
+        nxt = fallback_starts[i + 1] if i + 1 < len(fallback_starts) else text_end
+        if nxt > s:
+            out.append((s, nxt, s))
+    return out
+
+
+def scan_ngp_x86_hooks(
+    ngp_bytes: bytes,
+    ngp_ranges: list[tuple[int, int, int]],
+    rbr_ranges: list[tuple[int, int, int]],
+    hh_ranges: list[tuple[int, int, int]],
+    probe_ev_ngp: str,
+) -> list[tuple[object, ...]]:
+    """Scan NGP.dll `.text` for `E8` calls to RbrExeAddress (0x10110B40) and HedgeHog3dAddress (0x100E8B10)."""
+    _ngp_base, ngp_text_va, ngp_text_raw, ngp_text_sz = get_text_section(ngp_bytes)
+    hook_rows: list[tuple[object, ...]] = []
+    for i in range(max(0, ngp_text_sz - 4)):
+        if ngp_bytes[ngp_text_raw + i] != 0xE8:
+            continue
+        call_va = ngp_text_va + i
+        rel = struct.unpack_from("<i", ngp_bytes, ngp_text_raw + i + 1)[0]
+        dst = (call_va + 5 + rel) & 0xFFFFFFFF
+        if dst not in (0x10110B40, 0x100E8B10):
+            continue
+        src_fn = containing_func_ranges(ngp_ranges, call_va)
+        mod_label = NGP_PATCH_CALLERS.get(src_fn, "") if src_fn is not None else ""
+        is_patch_installer = src_fn in NGP_PATCH_CALLERS
+
+        if dst == 0x10110B40:
+            target_art = "rbr_sse_non4gb"
+            lo, hi = 0x00400000, 0x01800000
+        else:
+            target_art = "hedgehog3d_dll"
+            lo, hi = 0x60000000, 0x60200000
+
+        imm = None
+        for back in range(5, min(57, i + 1)):
+            pos = ngp_text_raw + i - back
+            pva = call_va - back
+            if src_fn is not None and pva < src_fn:
+                break
+            if ngp_bytes[pos : pos + 2] == b"\xCC\xCC":
+                break
+            if ngp_bytes[pos] == 0xE8:
+                prel = struct.unpack_from("<i", ngp_bytes, pos + 1)[0]
+                pdst = (pva + 5 + prel) & 0xFFFFFFFF
+                if pdst in (0x10110B40, 0x100E8B10):
+                    break
+            if ngp_bytes[pos] == 0x68:
+                cand = struct.unpack_from("<I", ngp_bytes, pos + 1)[0]
+                if lo <= cand < hi:
+                    imm = cand
+                    break
+
+        if imm is None:
+            hook_kind = "unresolved_dynamic"
+            target_va = None
+            target_fn = None
+            summary = f"Dynamic/non-immediate arg to {'RbrExeAddress' if dst == 0x10110B40 else 'HedgeHog3dAddress'}"
+        else:
+            hook_kind = "patch_site" if is_patch_installer else "exe_ref"
+            if target_art == "hedgehog3d_dll":
+                # Normalize 0x60000000 nominal base -> Ghidra HedgeHog3D.dll base 0x10000000
+                target_va = 0x10000000 + (imm - 0x60000000)
+                target_fn = containing_func_ranges(hh_ranges, target_va)
+                summary = f"HedgeHog3D RVA +0x{imm - 0x60000000:x} (raw arg 0x{imm:08x})"
+            else:
+                target_va = imm
+                target_fn = containing_func_ranges(rbr_ranges, target_va)
+                summary = f"RBR 1.02 VA 0x{imm:08x}"
+
+        hook_rows.append(
+            (
+                f"ngp_{target_art}_{call_va:08x}",
+                "ngp_dll",
+                src_fn,
+                call_va,
+                mod_label,
+                target_art,
+                target_va,
+                target_fn,
+                hook_kind,
+                "observed",
+                summary,
+                probe_ev_ngp,
+            )
+        )
+    return hook_rows
+
+
+_STACK_VAR_RE = re.compile(r"^(?:local|uStack|auStack|iStack|acStack|sStack)_([0-9a-fA-F]+)$")
+
+
+def _stack_var_offset(name: str) -> int | None:
+    m = _STACK_VAR_RE.match(name)
+    return int(m.group(1), 16) if m else None
+
+
+def decode_ngp_pseudocode_hooks(
+    pc: str,
+    non4_b: bytes,
+    hh_bytes: bytes,
+) -> list[dict[str, object]]:
+    """Decode `FUN_100e8d20` (`MemoryPatch`) hook targets, handlers, patch lengths, and kinds from NGP pseudocode."""
+    decoded: list[dict[str, object]] = []
+    var_val: dict[str, tuple[str, object]] = {}
+    arr_tgts: dict[str, list[tuple[str, int]]] = {}
+    buf_opcode: dict[str, int] = {}
+    stack_opcode: dict[int, int] = {}
+    stack_rel32: dict[int, int] = {}
+    recent_op_writes: dict[tuple[str, int], int] = {}
+    target_gen: dict[str, int] = {}
+    patch_gen = 0
+    last_tgt: tuple[str, int] | None = None
+    in_null_alloc_branch = False
+
+    def _lookup_handler(expr: str) -> int | None:
+        tok = expr.strip()
+        if tok.startswith("*"):
+            inner = var_val.get(tok[1:].strip())
+            if inner and inner[0] == "handler_ptr":
+                return int(inner[1])  # type: ignore[arg-type]
+            return None
+        info = var_val.get(tok)
+        if info and info[0] == "handler":
+            return int(info[1])  # type: ignore[arg-type]
+        return None
+
+    def _bind_var(lhs_base: str, lhs_idx: str | None, value: tuple[str, object]) -> None:
+        if lhs_idx is not None:
+            var_val[f"{lhs_base}[{lhs_idx}]"] = value
+            if lhs_idx == "0":
+                var_val[lhs_base] = value
+        else:
+            var_val[lhs_base] = value
+            if value[0] == "rel32":
+                soff = _stack_var_offset(lhs_base)
+                if soff is not None:
+                    stack_rel32[soff] = int(value[1])  # type: ignore[arg-type]
+
+    def _resolve_buf_info(bexpr: str, plen: int) -> tuple[tuple[str, object] | None, int | None]:
+        expr = bexpr.strip()
+        # Case A: `(int)&var + byte_off`
+        m_byte = re.match(r"^(?:\([^)]+\)\s*)&(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)$", expr)
+        if m_byte:
+            base, off = m_byte.group(1), int(m_byte.group(2), 0)
+            if off % 4 == 0 and f"{base}[{off // 4}]" in var_val:
+                return var_val[f"{base}[{off // 4}]"], buf_opcode.get(f"{base}[{off // 4}]")
+            if f"{base}[{off}]" in var_val:
+                return var_val[f"{base}[{off}]"], buf_opcode.get(f"{base}[{off}]")
+            return var_val.get(base), buf_opcode.get(base)
+        # Case B: `&?var + elem_off`
+        m_ptr = re.match(r"^&?(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)$", expr)
+        if m_ptr:
+            base, off = m_ptr.group(1), int(m_ptr.group(2), 0)
+            if f"{base}[{off}]" in var_val:
+                return var_val[f"{base}[{off}]"], buf_opcode.get(f"{base}[{off}]")
+            if off % 4 == 0 and f"{base}[{off // 4}]" in var_val:
+                return var_val[f"{base}[{off // 4}]"], buf_opcode.get(f"{base}[{off // 4}]")
+            return var_val.get(base), buf_opcode.get(base)
+        # Case C: `&?var[idx]` or `&?var`
+        m_simple = re.match(r"^&?(\w+)(?:\[(\d+)\])?$", expr)
+        if not m_simple:
+            return None, None
+        base, idx = m_simple.group(1), m_simple.group(2)
+        if idx is not None:
+            k = f"{base}[{idx}]"
+            return var_val.get(k) or (var_val.get(base) if idx == "0" else None), buf_opcode.get(k)
+        binfo = var_val.get(base)
+        op = buf_opcode.get(base)
+        soff = _stack_var_offset(base)
+        if soff is not None and plen > 1:
+            if binfo is None:
+                for off_cand in range(soff, soff - plen, -1):
+                    if off_cand in stack_rel32:
+                        binfo = ("rel32", stack_rel32[off_cand])
+                        break
+            if op is None:
+                for off_cand in range(soff, soff - plen, -1):
+                    if off_cand in stack_opcode:
+                        op = stack_opcode[off_cand]
+                        break
+        return binfo, op
+
+    for ln in pc.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if re.match(r"^if\s*\(\s*\w+\s*==\s*(?:\([^)]+\)\s*)?0x?0\s*\)\s*\{?$", s):
+            in_null_alloc_branch = True
+            continue
+        if in_null_alloc_branch:
+            if s.startswith("}"):
+                in_null_alloc_branch = False
+            continue
+
+        # 1. Wrapper constructor (2+ args): `var = (cast)FUN_10xxxxxx(..., &?FUN_10xxxxxx, ...)`
+        m = re.search(
+            r"(\w+)\s*=\s*(?:\([^)]+\)\s*)?FUN_10[0-9a-f]{6}\([^()\n]*,\s*&?(FUN_10[0-9a-f]{6})(?:\s*,[^()\n]*)?\)",
+            s,
+        )
+        if m:
+            var_val[m.group(1)] = ("handler_ptr", int(m.group(2).split("_")[1], 16))
+            continue
+
+        # 2. Deref propagation: `var = (cast)*src;`
+        m = re.search(r"(\w+)\s*=\s*(?:\([^)]+\)\s*)?\*(\w+)\s*;", s)
+        if m and m.group(2) in var_val:
+            tag, val = var_val[m.group(2)]
+            if tag == "handler_ptr":
+                var_val[m.group(1)] = ("handler", val)
+            elif tag == "arr_iter":
+                var_val[m.group(1)] = ("target_list", val)
+            continue
+
+        # 3. Direct function/data pointer assignment: `var[idx]? = (cast)&?(DAT_|FUN_);`
+        m = re.search(r"(\w+)(?:\[(\d+)\])?\s*=\s*(?:\([^)]+\)\s*)?&?(DAT_10[0-9a-f]{6}|FUN_10[0-9a-f]{6})\s*;", s)
+        if m:
+            sym = m.group(3)
+            val_pair: tuple[str, object] = (
+                ("handler", int(sym.split("_")[1], 16))
+                if sym.startswith("FUN_")
+                else ("data_ptr", int(sym.split("_")[1], 16))
+            )
+            _bind_var(m.group(1), m.group(2), val_pair)
+            continue
+
+        # 4. Address resolver call: `var = (cast)FUN_(10110b40|100e8b10)(imm)`
+        m = re.search(r"(\w+)\s*=\s*(?:\([^)]+\)\s*)?FUN_(10110b40|100e8b10)\((0x[0-9a-fA-F]+|\d+)\)", s)
+        if m:
+            raw_va = int(m.group(3), 0)
+            last_tgt = (
+                ("rbr_sse_non4gb", raw_va)
+                if m.group(2) == "10110b40"
+                else ("hedgehog3d_dll", 0x10000000 + (raw_va - 0x60000000))
+            )
+            var_val[m.group(1)] = ("addr_obj", last_tgt)
+            continue
+
+        # 5. Array target assignment (with optional outer cast): `arr[idx] = (cast)(**(code **)(*obj + 4))();`
+        m = re.search(r"(\w+)\[(\d+)\]\s*=\s*(?:\([^)]+\)\s*)?\(\*\*\(code \*\*\)\(\*(\w+) \+ 4\)\)\(\);", s)
+        if m and m.group(3) in var_val and var_val[m.group(3)][0] == "addr_obj":
+            if m.group(2) == "0":
+                arr_tgts[m.group(1)] = [var_val[m.group(3)][1]]  # type: ignore[list-item]
+            else:
+                arr_tgts.setdefault(m.group(1), []).append(var_val[m.group(3)][1])  # type: ignore[arg-type]
+            continue
+
+        # 6. Scalar target assignment (with optional outer cast): `var = (cast)(**(code **)(*obj + 4))();`
+        m = re.search(r"(\w+)\s*=\s*(?:\([^)]+\)\s*)?\(\*\*\(code \*\*\)\(\*(\w+) \+ 4\)\)\(\);", s)
+        if m and m.group(2) in var_val and var_val[m.group(2)][0] == "addr_obj":
+            var_val[m.group(1)] = ("target", var_val[m.group(2)][1])
+            target_gen[m.group(1)] = patch_gen
+            continue
+
+        # 7. Address-of consecutive stack locals array iterator: `iter = &local_30;`
+        m = re.match(r"^(\w+)\s*=\s*(?:\([^)]+\)\s*)?&(\w+)\s*;$", s)
+        if m:
+            lhs, base = m.group(1), m.group(2)
+            base_off = _stack_var_offset(base)
+            if base_off is not None and base in var_val and var_val[base][0] == "target" and target_gen.get(base) == patch_gen:
+                seq_tgts: list[tuple[str, int]] = []
+                consumed_names: list[str] = []
+                off_cur = base_off
+                while off_cur >= 0:
+                    cand_name = f"local_{off_cur:x}"
+                    info = var_val.get(cand_name)
+                    if info and info[0] == "target" and target_gen.get(cand_name) == patch_gen:
+                        seq_tgts.append(info[1])  # type: ignore[arg-type]
+                        consumed_names.append(cand_name)
+                        off_cur -= 4
+                    else:
+                        break
+                if seq_tgts:
+                    for cn in consumed_names:
+                        var_val.pop(cn, None)
+                        target_gen.pop(cn, None)
+                    var_val[lhs] = ("arr_iter", seq_tgts)
+                    continue
+
+        # 8. Simple variable copy propagation (both `arr_tgts` and `var_val`, with optional cast)
+        m = re.match(r"^(\w+)\s*=\s*(?:\([^)]+\)\s*)?(\w+)\s*;$", s)
+        if m:
+            lhs, rhs = m.group(1), m.group(2)
+            if rhs in arr_tgts:
+                var_val[lhs] = ("arr_iter", arr_tgts[rhs])
+                continue
+            if rhs in var_val:
+                var_val[lhs] = var_val[rhs]
+                continue
+
+        # 9. Inline opcode constant into stack buffer (`local_2c = 0xe8;`, `uStack_26 = 0xe9;`)
+        m = re.match(r"^(\w+)\s*=\s*(?:\([^)]+\)\s*)?(0x[eE][89])\s*;$", s)
+        if m:
+            op_v = int(m.group(2), 16)
+            buf_opcode[m.group(1)] = op_v
+            soff = _stack_var_offset(m.group(1))
+            if soff is not None:
+                stack_opcode[soff] = op_v
+                stack_rel32.pop(soff, None)
+            var_val.pop(m.group(1), None)
+            continue
+
+        # 10. Sub-field / shifted byte packing of a `rel32` into a stack buffer:
+        # `local_2c._1_3_ = (undefined3)iVar4;` or `uStack_25 = (undefined1)local_84;`
+        m = re.match(
+            r"^(\w+)(?:\._\d+_\d+_)?\s*=\s*(?:\([^)]+\)\s*)*(?:\(?\s*(?:\([^)]+\)\s*)?(\w+)\s*(?:>>\s*(?:0x[0-9a-fA-F]+|\d+))?\s*\)?)\s*;$",
+            s,
+        )
+        if m and m.group(2) in var_val and var_val[m.group(2)][0] == "rel32":
+            h_va = int(var_val[m.group(2)][1])  # type: ignore[arg-type]
+            lhs_b = m.group(1)
+            var_val[lhs_b] = ("rel32", h_va)
+            soff = _stack_var_offset(lhs_b)
+            if soff is not None:
+                stack_rel32[soff] = h_va
+            continue
+
+        # 11. Relative displacement computation:
+        #   - `(cast)((h - t) + -[457])` / `(h - t) - [457]`
+        #   - `(*piVar1 - DAT_...) + -5`
+        #   - `(int)h + (-[457] - t)`
+        m = re.match(
+            r"^(\w+)(?:\[(\d+)\])?\s*=\s*(?:\([^)]+\)\s*)*\(*\s*(?:\([^)]+\)\s*)?(\*?\w+)\s*-\s*(?:\([^)]+\)\s*)?(\w+)\s*\)\s*(?:\+\s*-|-\s*)(?:0x)?([457])\s*\)*\s*;$",
+            s,
+        )
+        if m:
+            h_va = _lookup_handler(m.group(3))
+            if h_va is not None:
+                _bind_var(m.group(1), m.group(2), ("rel32", h_va))
+                continue
+        m = re.match(
+            r"^(\w+)(?:\[(\d+)\])?\s*=\s*(?:\([^)]+\)\s*)*\(*\s*(?:\([^)]+\)\s*)?(\*?\w+)\s*\+\s*\(\s*-(?:0x)?([457])\s*-\s*(?:\([^)]+\)\s*)?(\w+)\s*\)\s*\)*\s*;$",
+            s,
+        )
+        if m:
+            h_va = _lookup_handler(m.group(3))
+            if h_va is not None:
+                _bind_var(m.group(1), m.group(2), ("rel32", h_va))
+                continue
+
+        # 12. MemoryPatch call: `FUN_100e8d20(target_expr, buf_expr, patch_len)`
+        m = re.search(r"FUN_100e8d20\(([^,]+),\s*([^,]+),\s*(0x[0-9a-fA-F]+|\d+)\)", s)
+        if m:
+            texpr, bexpr, plen = m.group(1).strip(), m.group(2).strip(), int(m.group(3), 0)
+            m_lhs = re.match(r"^(\w+)\s*=", s)
+            lhs_var = m_lhs.group(1) if m_lhs else None
+            tgt_offset = 0
+            m_toff = re.match(r"^(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)$", texpr)
+            if m_toff:
+                tvar = m_toff.group(1)
+                tgt_offset = int(m_toff.group(2), 0)
+            else:
+                tvar = texpr
+            tinfo = var_val.get(tvar)
+            binfo, inline_op = _resolve_buf_info(bexpr, plen)
+            tgts: list[tuple[str, int]] = []
+            if tinfo and tinfo[0] == "target":
+                art_t, va_t = tinfo[1]  # type: ignore[misc]
+                tgts = [(art_t, va_t + tgt_offset)]
+            elif tinfo and tinfo[0] == "target_list":
+                tgts = [(a, v + tgt_offset) for a, v in tinfo[1]]  # type: ignore[misc]
+            elif last_tgt is not None:
+                tgts = [(last_tgt[0], last_tgt[1] + tgt_offset)]
+            if lhs_var is not None:
+                var_val.pop(lhs_var, None)
+            if not tvar.startswith("DAT_"):
+                var_val.pop(tvar, None)
+            last_tgt = None
+            patch_gen += 1
+            for tgt_art, tgt_va in tgts:
+                if plen == 1 and inline_op in (0xE8, 0xE9):
+                    recent_op_writes[(tgt_art, tgt_va)] = inline_op
+                pe_b = non4_b if tgt_art == "rbr_sse_non4gb" else hh_bytes
+                sec, _cur_b = pe_section_and_byte(pe_b, tgt_va)
+                _, prev_b = pe_section_and_byte(pe_b, tgt_va - 1)
+                eff_op = inline_op if inline_op in (0xE8, 0xE9) else recent_op_writes.get((tgt_art, tgt_va - 1), prev_b)
+                handler_va: int | None = None
+                data_ref_va: int | None = None
+                if binfo and binfo[0] == "rel32":
+                    handler_va = int(binfo[1])  # type: ignore[arg-type]
+                    kind = "call_patch" if eff_op == 0xE8 else ("inline_jmp" if eff_op == 0xE9 else "code_patch")
+                elif binfo and binfo[0] == "handler":
+                    handler_va = int(binfo[1])  # type: ignore[arg-type]
+                    kind = "vtable_swap" if sec != ".text" else "call_patch"
+                elif binfo and binfo[0] == "data_ptr":
+                    data_ref_va = int(binfo[1])  # type: ignore[arg-type]
+                    kind = "data_patch"
+                else:
+                    kind = "data_patch" if sec != ".text" else "code_patch"
+                detail = f"{kind} len={plen} in {sec}"
+                if handler_va is not None:
+                    detail += f" -> NGP!0x{handler_va:08x}"
+                if data_ref_va is not None:
+                    detail += f" -> &NGP!DAT_{data_ref_va:08x}"
+                decoded.append(
+                    {
+                        "target_artifact_id": tgt_art,
+                        "target_va": tgt_va,
+                        "handler_va": handler_va,
+                        "patch_len": plen,
+                        "hook_kind": kind,
+                        "summary": detail,
+                    }
+                )
+            continue
+
+        # Any other assignment to a tracked variable invalidates its cached binding
+        m_clobber = re.match(r"^(\w+)(?:\[(\d+)\])?\s*=\s*", s)
+        if m_clobber:
+            cvar, cidx = m_clobber.group(1), m_clobber.group(2)
+            if cidx is not None:
+                var_val.pop(f"{cvar}[{cidx}]", None)
+                buf_opcode.pop(f"{cvar}[{cidx}]", None)
+                if cidx == "0":
+                    var_val.pop(cvar, None)
+            else:
+                var_val.pop(cvar, None)
+                buf_opcode.pop(cvar, None)
+                soff = _stack_var_offset(cvar)
+                if soff is not None:
+                    stack_opcode.pop(soff, None)
+                    stack_rel32.pop(soff, None)
+    return decoded
+
+
 RERBR_COLUMNS_BY_TABLE: dict[str, str] = {
     "subsystems": "rerbr_reference",
     "asset_formats": "rerbr_status",
@@ -399,20 +860,28 @@ def apply_claim_subject_coverage(
     subj: dict,
     curated_symbol_keys: set[tuple[str, int]],
 ) -> bool:
-    """Promote uncurated claim subjects to L3/L4 without overriding explicit `symbols.jsonl` grades."""
-    va = subj.get("va")
-    if va is None:
+    """Promote uncurated claim subjects to L4 only when `claim['status'] == 'supported'`, without overriding `symbols.jsonl`."""
+    if claim.get("status") != "supported":
         return False
+    raw_va = subj.get("va")
+    if raw_va is None or isinstance(raw_va, bool):
+        return False
+    if isinstance(raw_va, int):
+        va_int = raw_va
+    elif isinstance(raw_va, str) and raw_va.strip().lower().startswith("0x"):
+        va_int = int(raw_va.strip(), 16)
+    else:
+        raise RuntimeError(f"claims.jsonl: invalid subject VA {raw_va!r}")
+    if va_int < 0 or va_int >= (1 << 63):
+        raise RuntimeError(f"claims.jsonl: out-of-range subject VA {raw_va!r}")
     art = subj["artifact_id"]
-    va_int = int(va)
     if (art, va_int) in curated_symbol_keys:
         return False
-    lvl = "L4" if claim["status"] == "supported" else "L3"
     cur.execute(
-        """UPDATE functions SET coverage_level = ?, subsystem_id = COALESCE(subsystem_id, ?)
+        """UPDATE functions SET coverage_level = 'L4', subsystem_id = COALESCE(subsystem_id, ?)
            WHERE artifact_id = ? AND address_space = 'ram' AND entry_va = ?
              AND coverage_level IN ('L0', 'L1', 'L2', 'L3', 'G')""",
-        (lvl, claim["subsystem_id"], art, va_int),
+        (claim["subsystem_id"], art, va_int),
     )
     return cur.rowcount > 0
 
@@ -490,7 +959,7 @@ def load_triage_dispositions(cur: sqlite3.Cursor, rows: list[dict]) -> int:
             cluster_entries.append((idx, row))
 
     # Pass 1: expand dynamic cluster-scoped rules (`rtti_class`, `island`)
-    cluster_resolved: dict[tuple[str, int], tuple[str, str, str | None, str, str]] = {}
+    cluster_claims: list[tuple[str, str, str, str | None, str, str, list[int], list[int]]] = []
     cluster_excluded: dict[tuple[str, int], str] = {}
     for idx, row in cluster_entries:
         scope = str(row["scope"]).strip()
@@ -512,7 +981,7 @@ def load_triage_dispositions(cur: sqlite3.Cursor, rows: list[dict]) -> int:
             role_clauses: list[str] = []
             if roles:
                 if "vtable" in roles:
-                    role_clauses.append("ft.rtti_role LIKE 'vfn_%'")
+                    role_clauses.append("substr(ft.rtti_role, 1, 4) = 'vfn_'")
                 if "ctor_dtor" in roles:
                     role_clauses.append("ft.rtti_role = 'ctor_dtor'")
                 if "private_helper" in roles:
@@ -532,11 +1001,23 @@ def load_triage_dispositions(cur: sqlite3.Cursor, rows: list[dict]) -> int:
             ).fetchall()
         else:
             raw_isl = row.get("island_id")
-            if raw_isl is None or isinstance(raw_isl, bool) or not isinstance(raw_isl, int) or raw_isl < 1:
+            if isinstance(raw_isl, str) and raw_isl.strip().lower().startswith("0x"):
+                try:
+                    island_id = int(raw_isl.strip(), 16)
+                except ValueError as err:
+                    raise RuntimeError(
+                        f"triage_dispositions.jsonl: island scope requires positive integer island_id for {row_ctx}"
+                    ) from err
+            elif raw_isl is None or isinstance(raw_isl, bool) or not isinstance(raw_isl, int):
                 raise RuntimeError(
                     f"triage_dispositions.jsonl: island scope requires positive integer island_id for {row_ctx}"
                 )
-            island_id = raw_isl
+            else:
+                island_id = raw_isl
+            if island_id < 1 or island_id >= (1 << 63):
+                raise RuntimeError(
+                    f"triage_dispositions.jsonl: island scope requires positive integer island_id for {row_ctx}"
+                )
             cluster_ref = _opt_str(row, "cluster_ref", row_ctx) or f"island:{island_id}"
             members = cur.execute(
                 """SELECT ft.entry_va
@@ -576,27 +1057,39 @@ def load_triage_dispositions(cur: sqlite3.Cursor, rows: list[dict]) -> int:
 
         for ex_va in exclude_vas:
             cluster_excluded.setdefault((art, ex_va), cluster_ref)
+        cluster_claims.append((art, verdict, cluster_ref, sub_id, rationale, ev_ref, remaining, exclude_vas))
 
-        for va in remaining:
-            key = (art, va)
-            prev = cluster_resolved.get(key)
-            if prev is not None and prev[0] != verdict:
-                raise RuntimeError(
-                    f"triage_dispositions.jsonl: conflicting cluster verdicts for {art}:0x{va:08x}: "
-                    f"{prev[1]}={prev[0]} vs {cluster_ref}={verdict}"
-                )
-            if prev is None:
-                cluster_resolved[key] = (verdict, cluster_ref, sub_id, rationale, ev_ref)
-
-    # Order-independent symmetric check: a VA explicitly excluded by one Pass-1 cluster
+    # Order-independent symmetric check 1: a VA explicitly excluded by one Pass-1 cluster
     # must not be silently claimed by another Pass-1 cluster.
+    claimed_by: dict[tuple[str, int], list[tuple[str, str, str | None, str, str]]] = {}
+    for art, verdict, cluster_ref, sub_id, rationale, ev_ref, remaining, _ex in cluster_claims:
+        for va in remaining:
+            claimed_by.setdefault((art, va), []).append((verdict, cluster_ref, sub_id, rationale, ev_ref))
+
     for key, ex_ref in sorted(cluster_excluded.items()):
-        claimed = cluster_resolved.get(key)
-        if claimed is not None:
+        claimants = claimed_by.get(key)
+        if claimants:
             raise RuntimeError(
                 f"triage_dispositions.jsonl: conflicting cluster exclusion for {key[0]}:0x{key[1]:08x}: "
-                f"excluded by {ex_ref} but claimed by {claimed[1]}={claimed[0]}"
+                f"excluded by {ex_ref} but claimed by {claimants[0][1]}={claimants[0][0]}"
             )
+
+    # Order-independent symmetric check 2: reject ANY overlapping Pass-1 cluster claims
+    # (different verdicts OR same verdict with conflicting/ambiguous subsystem/provenance).
+    cluster_resolved: dict[tuple[str, int], tuple[str, str, str | None, str, str]] = {}
+    for key, claimants in sorted(claimed_by.items()):
+        if len(claimants) > 1:
+            verdicts = {c[0] for c in claimants}
+            desc = " vs ".join(f"{c[1]}={c[0]}" for c in claimants)
+            if len(verdicts) > 1:
+                raise RuntimeError(
+                    f"triage_dispositions.jsonl: conflicting cluster verdicts for {key[0]}:0x{key[1]:08x}: {desc}"
+                )
+            raise RuntimeError(
+                f"triage_dispositions.jsonl: overlapping Pass-1 cluster claims for {key[0]}:0x{key[1]:08x}: {desc} "
+                "(disambiguate with exclude_vas)"
+            )
+        cluster_resolved[key] = claimants[0]
 
     # Pass 2: validate and apply explicit VA rules (`function_group` and `function`; override Pass-1 clusters)
     resolved: dict[tuple[str, int], tuple[str, str, str | None, str, str]] = dict(cluster_resolved)
@@ -920,11 +1413,23 @@ def main(argv: list[str] | None = None) -> int:
     def sorted_ram_funcs(art_id: str) -> list[int]:
         return [r[0] for r in cur.execute("SELECT entry_va FROM functions WHERE artifact_id = ? AND address_space = 'ram' ORDER BY entry_va", (art_id,))]
 
+    non4_b = (BINS_DIR / "exe_variants/non4gb/RichardBurnsRally_SSE.exe").read_bytes()
+    gb4_b = (BINS_DIR / "exe_variants/4gb/RichardBurnsRally_SSE.exe").read_bytes()
+    sm3_b = (BINS_DIR / "exe_variants/4gb_sm3/RichardBurnsRally_SSE.exe").read_bytes()
+    hh_bytes = (GAME_DIR / "HedgeHog3D.dll").read_bytes()
+    ngp_bytes = (GAME_DIR / "Plugins/NGP.dll").read_bytes()
+
     ngp_funcs = sorted_ram_funcs("ngp_dll")
     rbr_funcs = sorted_ram_funcs("rbr_sse_non4gb")
     hh_funcs = sorted_ram_funcs("hedgehog3d_dll")
     rbr_text_end = text_bounds.get("rbr_sse_non4gb", (0x401000, 0x729000))[1]
     hh_text_end = text_bounds.get("hedgehog3d_dll", (0x10001000, 0x10195000))[1]
+    _ngp_base, ngp_text_va, _ngp_text_raw, ngp_text_sz = get_text_section(ngp_bytes)
+    ngp_text_end = text_bounds.get("ngp_dll", (ngp_text_va, ngp_text_va + ngp_text_sz))[1]
+
+    rbr_ranges = load_artifact_fn_ranges("rbr_sse_non4gb", non4_b, GHIDRA_EXPORTS_DIR, rbr_funcs, rbr_text_end)
+    hh_ranges = load_artifact_fn_ranges("hedgehog3d_dll", hh_bytes, GHIDRA_EXPORTS_DIR, hh_funcs, hh_text_end)
+    ngp_ranges = load_artifact_fn_ranges("ngp_dll", ngp_bytes, GHIDRA_EXPORTS_DIR, ngp_funcs, ngp_text_end)
 
     # 4. Exact EXE variant byte diffs -> binary_hooks
     probe_ev_diff = "probe_exe_variant_diff_v1"
@@ -933,10 +1438,6 @@ def main(argv: list[str] | None = None) -> int:
            VALUES (?, 'rbr_sse_non4gb', NULL, 'static_probe', NULL, 'byte_diff', 'analysis/tools/build_map.py#exe_diff', 'observed', 'complete_file_bytes', 'Compares full raw PE bytes across Non4GB, 4GB, and 4GB_SM3.')""",
         (probe_ev_diff,),
     )
-    non4_b = (BINS_DIR / "exe_variants/non4gb/RichardBurnsRally_SSE.exe").read_bytes()
-    gb4_b = (BINS_DIR / "exe_variants/4gb/RichardBurnsRally_SSE.exe").read_bytes()
-    sm3_b = (BINS_DIR / "exe_variants/4gb_sm3/RichardBurnsRally_SSE.exe").read_bytes()
-    hh_bytes = (GAME_DIR / "HedgeHog3D.dll").read_bytes()
 
     def record_diffs(src_art: str, tag: str, base_b: bytes, var_b: bytes) -> None:
         n = min(len(base_b), len(var_b))
@@ -947,7 +1448,7 @@ def main(argv: list[str] | None = None) -> int:
                 while j < n and base_b[j] != var_b[j]:
                     j += 1
                 va = file_offset_to_va(base_b, i)
-                tfn = containing_func(rbr_funcs, rbr_text_end, va) if va is not None else None
+                tfn = containing_func_ranges(rbr_ranges, va) if va is not None else None
                 cur.execute(
                     """INSERT INTO binary_hooks
                        (id, source_artifact_id, source_module_label, target_artifact_id, target_va, target_func_va, patch_len, hook_kind, status, summary, evidence_id)
@@ -992,71 +1493,7 @@ def main(argv: list[str] | None = None) -> int:
         (probe_ev_ngp,),
     )
 
-    ngp_bytes = (GAME_DIR / "Plugins/NGP.dll").read_bytes()
-    _ngp_base, ngp_text_va, ngp_text_raw, ngp_text_sz = get_text_section(ngp_bytes)
-    ngp_text_end = text_bounds.get("ngp_dll", (ngp_text_va, ngp_text_va + ngp_text_sz))[1]
-
-    hook_rows = []
-    for i in range(max(0, ngp_text_sz - 4)):
-        if ngp_bytes[ngp_text_raw + i] != 0xE8:
-            continue
-        call_va = ngp_text_va + i
-        rel = struct.unpack_from("<i", ngp_bytes, ngp_text_raw + i + 1)[0]
-        dst = (call_va + 5 + rel) & 0xFFFFFFFF
-        if dst not in (0x10110B40, 0x100E8B10):
-            continue
-        src_fn = containing_func(ngp_funcs, ngp_text_end, call_va)
-        mod_label = NGP_PATCH_CALLERS.get(src_fn, "") if src_fn is not None else ""
-        is_patch_installer = src_fn in NGP_PATCH_CALLERS
-
-        if dst == 0x10110B40:
-            target_art = "rbr_sse_non4gb"
-            lo, hi = 0x00400000, 0x01800000
-        else:
-            target_art = "hedgehog3d_dll"
-            lo, hi = 0x60000000, 0x60200000
-
-        imm = None
-        for back in range(5, min(28, i + 1)):
-            if ngp_bytes[ngp_text_raw + i - back] == 0x68:
-                cand = struct.unpack_from("<I", ngp_bytes, ngp_text_raw + i - back + 1)[0]
-                if lo <= cand < hi:
-                    imm = cand
-                    break
-
-        if imm is None:
-            hook_kind = "unresolved_dynamic"
-            target_va = None
-            target_fn = None
-            summary = f"Dynamic/non-immediate arg to {'RbrExeAddress' if dst == 0x10110B40 else 'HedgeHog3dAddress'}"
-        else:
-            hook_kind = "patch_site" if is_patch_installer else "exe_ref"
-            if target_art == "hedgehog3d_dll":
-                # Normalize 0x60000000 nominal base -> Ghidra HedgeHog3D.dll base 0x10000000
-                target_va = 0x10000000 + (imm - 0x60000000)
-                target_fn = containing_func(hh_funcs, hh_text_end, target_va)
-                summary = f"HedgeHog3D RVA +0x{imm - 0x60000000:x} (raw arg 0x{imm:08x})"
-            else:
-                target_va = imm
-                target_fn = containing_func(rbr_funcs, rbr_text_end, target_va)
-                summary = f"RBR 1.02 VA 0x{imm:08x}"
-
-        hook_rows.append(
-            (
-                f"ngp_{target_art}_{call_va:08x}",
-                "ngp_dll",
-                src_fn,
-                call_va,
-                mod_label,
-                target_art,
-                target_va,
-                target_fn,
-                hook_kind,
-                "observed",
-                summary,
-                probe_ev_ngp,
-            )
-        )
+    hook_rows = scan_ngp_x86_hooks(ngp_bytes, ngp_ranges, rbr_ranges, hh_ranges, probe_ev_ngp)
 
     cur.executemany(
         """INSERT INTO binary_hooks
@@ -1077,126 +1514,51 @@ def main(argv: list[str] | None = None) -> int:
         if not pc:
             continue
         mod_label = NGP_PATCH_CALLERS.get(inst_va, "")
-        var_val: dict[str, tuple[str, object]] = {}
-        arr_tgts: dict[str, list[tuple[str, int]]] = {}
-        last_tgt: tuple[str, int] | None = None
-        for ln in pc.splitlines():
-            s = ln.strip()
-            m = re.search(r"(\w+)\s*=\s*(?:\([^)]+\)\s*)?FUN_10[0-9a-f]{6}\([^,()\n]+,\s*&?(FUN_10[0-9a-f]{6})\)", s)
-            if m:
-                var_val[m.group(1)] = ("handler_ptr", int(m.group(2).split("_")[1], 16))
-                continue
-            m = re.search(r"(\w+)\s*=\s*(?:\([^)]+\)\s*)?\*(\w+)\s*;", s)
-            if m and m.group(2) in var_val:
-                tag, val = var_val[m.group(2)]
-                if tag == "handler_ptr":
-                    var_val[m.group(1)] = ("handler", val)
-                elif tag == "arr_iter":
-                    var_val[m.group(1)] = ("target_list", val)
-                continue
-            m = re.search(r"(\w+)(?:\[0\])?\s*=\s*(?:\([^)]+\)\s*)?&?(DAT_10[0-9a-f]{6}|FUN_10[0-9a-f]{6})\s*;", s)
-            if m:
-                sym = m.group(2)
-                if sym.startswith("FUN_"):
-                    var_val[m.group(1)] = ("handler", int(sym.split("_")[1], 16))
-                else:
-                    var_val[m.group(1)] = ("data_ptr", int(sym.split("_")[1], 16))
-                continue
-            m = re.search(r"(\w+)\s*=\s*(?:\([^)]+\)\s*)?FUN_(10110b40|100e8b10)\((0x[0-9a-fA-F]+|\d+)\)", s)
-            if m:
-                raw_va = int(m.group(3), 0)
-                last_tgt = ("rbr_sse_non4gb", raw_va) if m.group(2) == "10110b40" else ("hedgehog3d_dll", 0x10000000 + (raw_va - 0x60000000))
-                var_val[m.group(1)] = ("addr_obj", last_tgt)
-                continue
-            m = re.search(r"(\w+)\[(\d+)\]\s*=\s*\(\*\*\(code \*\*\)\(\*(\w+) \+ 4\)\)\(\);", s)
-            if m and m.group(3) in var_val and var_val[m.group(3)][0] == "addr_obj":
-                if m.group(2) == "0":
-                    arr_tgts[m.group(1)] = [var_val[m.group(3)][1]]  # type: ignore[list-item]
-                else:
-                    arr_tgts.setdefault(m.group(1), []).append(var_val[m.group(3)][1])  # type: ignore[arg-type]
-                continue
-            m = re.search(r"(\w+)\s*=\s*\(\*\*\(code \*\*\)\(\*(\w+) \+ 4\)\)\(\);", s)
-            if m and m.group(2) in var_val and var_val[m.group(2)][0] == "addr_obj":
-                var_val[m.group(1)] = ("target", var_val[m.group(2)][1])
-                continue
-            m = re.search(r"(\w+)\s*=\s*(\w+)\s*;", s)
-            if m and m.group(2) in arr_tgts:
-                var_val[m.group(1)] = ("arr_iter", arr_tgts[m.group(2)])
-                continue
-            m = re.search(r"(\w+)(?:\[0\])?\s*=\s*\((?:\([^)]+\)\s*)?(\w+)\s*-\s*(?:\([^)]+\)\s*)?(\w+)\)\s*\+\s*-4\s*;", s)
-            if m:
-                hinfo = var_val.get(m.group(2))
-                if hinfo and hinfo[0] == "handler":
-                    var_val[m.group(1)] = ("rel32", hinfo[1])
-                continue
-            m = re.search(r"FUN_100e8d20\(([^,]+),\s*&?(\w+)(?:\[0\])?,\s*(0x[0-9a-fA-F]+|\d+)\)", s)
-            if m:
-                tvar, bvar, plen = m.group(1).strip(), m.group(2).strip(), int(m.group(3), 0)
-                tinfo = var_val.get(tvar)
-                binfo = var_val.get(bvar)
-                tgts: list[tuple[str, int]] = []
-                if tinfo and tinfo[0] == "target":
-                    tgts = [tinfo[1]]  # type: ignore[list-item]
-                elif tinfo and tinfo[0] == "target_list":
-                    tgts = list(tinfo[1])  # type: ignore[arg-type]
-                elif last_tgt is not None:
-                    tgts = [last_tgt]
-                # Never allow stale targets to leak across subsequent MemoryPatch calls
-                var_val.pop(tvar, None)
-                last_tgt = None
-                for tgt_art, tgt_va in tgts:
-                    pe_b = non4_b if tgt_art == "rbr_sse_non4gb" else hh_bytes
-                    sec, _cur_b = pe_section_and_byte(pe_b, tgt_va)
-                    _, prev_b = pe_section_and_byte(pe_b, tgt_va - 1)
-                    handler_va: int | None = None
-                    data_ref_va: int | None = None
-                    if binfo and binfo[0] == "rel32":
-                        handler_va = int(binfo[1])  # type: ignore[arg-type]
-                        kind = "call_patch" if prev_b == 0xE8 else ("inline_jmp" if prev_b == 0xE9 else "code_patch")
-                    elif binfo and binfo[0] == "handler":
-                        handler_va = int(binfo[1])  # type: ignore[arg-type]
-                        kind = "vtable_swap" if sec != ".text" else "call_patch"
-                    elif binfo and binfo[0] == "data_ptr":
-                        data_ref_va = int(binfo[1])  # type: ignore[arg-type]
-                        kind = "data_patch"
-                    else:
-                        kind = "data_patch" if sec != ".text" else "code_patch"
-                    detail = f"{kind} len={plen} in {sec}"
-                    if handler_va is not None:
-                        detail += f" -> NGP!0x{handler_va:08x}"
-                    if data_ref_va is not None:
-                        detail += f" -> &NGP!DAT_{data_ref_va:08x}"
-                    existing = cur.execute(
-                        """SELECT id FROM binary_hooks
-                           WHERE source_artifact_id = 'ngp_dll' AND source_func_va = ?
-                             AND target_artifact_id = ? AND target_va = ?
-                             AND status = 'observed'
-                           ORDER BY id LIMIT 1""",
-                        (inst_va, tgt_art, tgt_va),
-                    ).fetchone()
-                    if existing:
-                        cur.execute(
-                            """UPDATE binary_hooks
-                               SET handler_va = ?, patch_len = ?, hook_kind = ?, status = 'verified',
-                                   summary = ?, evidence_id = ?
-                               WHERE id = ?""",
-                            (handler_va, plen, kind, detail, ngp_batch_ev_id, existing[0]),
-                        )
-                    else:
-                        decoded_ngp_idx += 1
-                        tfn = containing_func(rbr_funcs if tgt_art == "rbr_sse_non4gb" else hh_funcs, rbr_text_end if tgt_art == "rbr_sse_non4gb" else hh_text_end, tgt_va)
-                        cur.execute(
-                            """INSERT INTO binary_hooks
-                               (id, source_artifact_id, source_func_va, source_module_label, target_artifact_id,
-                                target_va, target_func_va, handler_va, patch_len, hook_kind, status, summary, evidence_id)
-                               VALUES (?, 'ngp_dll', ?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?, ?)""",
-                            (f"ngp_dec_{inst_va:08x}_{tgt_va:08x}_{decoded_ngp_idx}", inst_va, mod_label, tgt_art, tgt_va, tfn, handler_va, plen, kind, detail, ngp_batch_ev_id),
-                        )
-                continue
-            # Any other assignment to a tracked variable invalidates its cached binding
-            m_clobber = re.match(r"(\w+)\s*=\s*", s)
-            if m_clobber:
-                var_val.pop(m_clobber.group(1), None)
+        for dec in decode_ngp_pseudocode_hooks(pc, non4_b, hh_bytes):
+            tgt_art = str(dec["target_artifact_id"])
+            tgt_va = int(dec["target_va"])  # type: ignore[arg-type]
+            handler_va = dec["handler_va"]
+            plen = int(dec["patch_len"])  # type: ignore[arg-type]
+            kind = str(dec["hook_kind"])
+            detail = str(dec["summary"])
+            existing = cur.execute(
+                """SELECT id FROM binary_hooks
+                   WHERE source_artifact_id = 'ngp_dll' AND source_func_va = ?
+                     AND target_artifact_id = ? AND target_va = ?
+                     AND status = 'observed'
+                   ORDER BY id LIMIT 1""",
+                (inst_va, tgt_art, tgt_va),
+            ).fetchone()
+            if existing:
+                cur.execute(
+                    """UPDATE binary_hooks
+                       SET handler_va = ?, patch_len = ?, hook_kind = ?, status = 'verified',
+                           summary = ?, evidence_id = ?
+                       WHERE id = ?""",
+                    (handler_va, plen, kind, detail, ngp_batch_ev_id, existing[0]),
+                )
+            else:
+                decoded_ngp_idx += 1
+                tfn = containing_func_ranges(rbr_ranges if tgt_art == "rbr_sse_non4gb" else hh_ranges, tgt_va)
+                cur.execute(
+                    """INSERT INTO binary_hooks
+                       (id, source_artifact_id, source_func_va, source_module_label, target_artifact_id,
+                        target_va, target_func_va, handler_va, patch_len, hook_kind, status, summary, evidence_id)
+                       VALUES (?, 'ngp_dll', ?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?, ?)""",
+                    (
+                        f"ngp_dec_{inst_va:08x}_{tgt_va:08x}_{decoded_ngp_idx}",
+                        inst_va,
+                        mod_label,
+                        tgt_art,
+                        tgt_va,
+                        tfn,
+                        handler_va,
+                        plen,
+                        kind,
+                        detail,
+                        ngp_batch_ev_id,
+                    ),
+                )
 
     # 5c. Verified rbr_rx.dll hooks extracted from decompiled installers (rbr_rx_installers_stage1.json + rbr_rx_hh_refs_stage1.json)
     rx_inst_bundle_path = BUNDLES_DIR / "rbr_rx_installers_stage1.json"
@@ -1219,7 +1581,7 @@ def main(argv: list[str] | None = None) -> int:
                     hid = f"rx_{src_fn:08x}_{kind}_{tva:08x}"
                     if hid not in rx_seen_ids:
                         rx_seen_ids.add(hid)
-                        tfn = containing_func(rbr_funcs, rbr_text_end, tva)
+                        tfn = containing_func_ranges(rbr_ranges, tva)
                         cur.execute(
                             """INSERT INTO binary_hooks
                                (id, source_artifact_id, source_func_va, source_module_label, target_artifact_id,
@@ -1235,7 +1597,7 @@ def main(argv: list[str] | None = None) -> int:
                     hid = f"rx_{src_fn:08x}_hh_jmp_{tva:08x}"
                     if hid not in rx_seen_ids:
                         rx_seen_ids.add(hid)
-                        tfn = containing_func(hh_funcs, hh_text_end, tva)
+                        tfn = containing_func_ranges(hh_ranges, tva)
                         cur.execute(
                             """INSERT INTO binary_hooks
                                (id, source_artifact_id, source_func_va, source_module_label, target_artifact_id,
@@ -1250,7 +1612,7 @@ def main(argv: list[str] | None = None) -> int:
                     hid = f"rx_{src_fn:08x}_nop_{tva:08x}"
                     if hid not in rx_seen_ids:
                         rx_seen_ids.add(hid)
-                        tfn = containing_func(rbr_funcs, rbr_text_end, tva)
+                        tfn = containing_func_ranges(rbr_ranges, tva)
                         cur.execute(
                             """INSERT INTO binary_hooks
                                (id, source_artifact_id, source_func_va, source_module_label, target_artifact_id,
@@ -1268,7 +1630,7 @@ def main(argv: list[str] | None = None) -> int:
                     hid = f"rx_{src_fn:08x}_{fn_tag}_{tva:08x}"
                     if hid not in rx_seen_ids:
                         rx_seen_ids.add(hid)
-                        tfn = containing_func(rbr_funcs, rbr_text_end, tva)
+                        tfn = containing_func_ranges(rbr_ranges, tva)
                         cur.execute(
                             """INSERT INTO binary_hooks
                                (id, source_artifact_id, source_func_va, source_module_label, target_artifact_id,

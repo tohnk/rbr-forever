@@ -129,7 +129,7 @@ class GraphTriageTests(unittest.TestCase):
         self.assertEqual(graph_triage.demangle_msvc_rtti(".?AUSurfaceMat@NGP@@"), "NGP::SurfaceMat")
         self.assertEqual(
             graph_triage.demangle_msvc_rtti(".?AV?$CConnectionBase@ABVCSigTyreNoise@@@@"),
-            "CConnectionBase<ABVCSigTyreNoise>",
+            "CConnectionBase<const CSigTyreNoise&>",
         )
 
     def test_pe_parsing_and_msvc32_rtti_recovery(self) -> None:
@@ -1632,6 +1632,444 @@ mod tests {
         self.assertEqual(cov[0x00403000], "L2")
         self.assertEqual(cov[0x00403100], "G")
         conn.close()
+
+    def test_convergence_r1_tpe_rtti_demangle_vtable_ctor_bands_fingerprint_thunk(self) -> None:
+        """Discriminating regression tests for TPE-1..TPE-6 and TGR-6/TGR-8."""
+        # TPE-4: nested @@ MSVC templates preserve std:: and outer namespaces without collisions
+        sb = graph_triage.demangle_msvc_rtti(
+            ".?AV?$basic_stringbuf@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@"
+        )
+        self.assertTrue(sb.startswith("std::basic_stringbuf<"), sb)
+        self.assertEqual(graph_triage.classify_rtti_domain(sb), "third_party_stl_boost")
+
+        # Distinct NMrReplay nested templates and NParticleSystem2D vs NParticleSystem must not collide
+        r1 = graph_triage.demangle_msvc_rtti(
+            ".?AV?$CStream@USBodyState@NMrReplay@@@NMrReplay@@"
+        )
+        r2 = graph_triage.demangle_msvc_rtti(
+            ".?AV?$CStream@UdriveData@NMrReplay@@@NMrReplay@@"
+        )
+        self.assertNotEqual(r1, r2)
+        p1 = graph_triage.demangle_msvc_rtti(".?AVCEmitter@NParticleSystem@@")
+        p2 = graph_triage.demangle_msvc_rtti(".?AVCEmitter@NParticleSystem2D@@")
+        self.assertNotEqual(p1, p2)
+
+        # TGR-6: domain classification accuracy
+        self.assertEqual(graph_triage.classify_rtti_domain("basic_stringbuf<_traits>"), "third_party_stl_boost")
+        self.assertEqual(graph_triage.classify_rtti_domain("SOUND::CEngine"), "audio_pacenote")
+        self.assertEqual(graph_triage.classify_rtti_domain("SOUND::CMixer"), "audio_pacenote")
+        self.assertEqual(graph_triage.classify_rtti_domain("NHedgehog::CHH_ShaderDiffuse"), "rendering_fx")
+        self.assertEqual(graph_triage.classify_rtti_domain("NHedgehog::CShaderCarPaint"), "rendering_fx")
+        self.assertEqual(graph_triage.classify_rtti_domain("NMrReplay::CMrReplayCar"), "replay_ghost")
+        self.assertEqual(graph_triage.classify_rtti_domain("CLM_CharacterCar"), "animation")
+        self.assertEqual(graph_triage.classify_rtti_domain("SMenuSettings::SCareerPageSettings"), "ui_menu_hud")
+
+        # TPE-1 + TPE-2 + TGR-8:
+        # Build PE32 with a vtable whose slot 0 is an unrecovered .text pointer (_purecall)
+        # followed by 2 recovered ram_fn_set slots, plus a misaligned 0xE8 CALL matching vtable_va.
+        image_base = 0x10000000
+        text_va = image_base + 0x1000
+        rdata_va = image_base + 0x2000
+        unrec_slot0 = text_va + 0x10  # inside .text, NOT in ram_fn_set
+        vfn1_va = text_va + 0x40
+        vfn2_va = text_va + 0x80
+        ctor_va = text_va + 0xC0
+        bogus_call_fn = text_va + 0x100
+
+        rdata = bytearray(0x400)
+        td_base = rdata_va + 0x000
+        td_der = rdata_va + 0x040
+        bcd0 = rdata_va + 0x080
+        bcd1 = rdata_va + 0x0A0
+        barr = rdata_va + 0x0C0
+        chd = rdata_va + 0x0D0
+        col_der = rdata_va + 0x0F0
+        # Put vtable_der at 0x124 (lower .rdata VA than base!) to test TGR-8 base-vs-derived tie-break
+        vtable_der = rdata_va + 0x124
+        # Second COL/vtable for base at higher .rdata VA 0x184
+        barr_b = rdata_va + 0x140
+        chd_b = rdata_va + 0x150
+        col_base = rdata_va + 0x160
+        vtable_base = rdata_va + 0x184
+
+        rdata[0x008 : 0x008 + len(b".?AVCCarSetupPageBase@@\x00")] = b".?AVCCarSetupPageBase@@\x00"
+        rdata[0x048 : 0x048 + len(b".?AVCSpringsPage@@\x00")] = b".?AVCSpringsPage@@\x00"
+        struct.pack_into("<I", rdata, 0x080, td_der)
+        struct.pack_into("<I", rdata, 0x0A0, td_base)
+        struct.pack_into("<II", rdata, 0x0C0, bcd0, bcd1)
+        struct.pack_into("<IIII", rdata, 0x0D0, 0, 0, 2, barr)
+        struct.pack_into("<IIIII", rdata, 0x0F0, 0, 0, 0, td_der, chd)
+        struct.pack_into("<IIIII", rdata, 0x120, col_der, unrec_slot0, vfn1_va, vfn2_va, 0)
+
+        struct.pack_into("<I", rdata, 0x140, bcd1)
+        struct.pack_into("<IIII", rdata, 0x150, 0, 0, 1, barr_b)
+        struct.pack_into("<IIIII", rdata, 0x160, 0, 0, 0, td_base, chd_b)
+        struct.pack_into("<III", rdata, 0x180, col_base, vfn1_va, 0)
+
+        text = bytearray(b"\x90" * 0x200)
+        text[0x10] = 0xC3
+        text[0x40] = 0xC3
+        text[0x80] = 0xC3
+        # ctor writes base first (+0x04) then derived (+0x10)
+        text[0xC4:0xCA] = b"\xC7\x01" + struct.pack("<I", vtable_base)
+        text[0xD0:0xD6] = b"\xC7\x01" + struct.pack("<I", vtable_der)
+        text[0xDC] = 0xC3
+        # bogus_call_fn has raw bytes matching vtable_der WITHOUT a valid mov/push immediate prefix
+        text[0x104:0x10C] = b"\x55\x8B" + struct.pack("<I", vtable_der) + b"\x5D\xC3"
+
+        pe = _build_synthetic_pe32(image_base=image_base, text_payload=bytes(text), rdata_payload=bytes(rdata))
+        ram_set = {vfn1_va, vfn2_va, ctor_va, bogus_call_fn}
+        ram_ranges = [
+            (vfn1_va, vfn1_va + 0x10),
+            (vfn2_va, vfn2_va + 0x10),
+            (ctor_va, ctor_va + 0x20),
+            (bogus_call_fn, bogus_call_fn + 0x20),
+        ]
+        rtti = graph_triage.parse_msvc32_rtti_and_ctors(pe, ram_set, ram_ranges)
+        by_name = {c["demangled"]: c for c in rtti["classes"]}
+        self.assertIn("CSpringsPage", by_name, "TPE-1: unrecovered slot 0 must not drop whole class")
+        self.assertEqual(by_name["CSpringsPage"]["slot_count"], 3)
+        slots_der = [(sidx, fp) for cn, _vva, sidx, fp in rtti["vtable_slots"] if cn == "CSpringsPage"]
+        self.assertEqual(slots_der, [(1, vfn1_va), (2, vfn2_va)])
+        ctor_fns = {fva for _cn, _vva, fva in rtti["ctors"]}
+        self.assertIn(ctor_va, ctor_fns)
+        self.assertNotIn(bogus_call_fn, ctor_fns, "TPE-2: raw non-imm32 bytes must not create bogus ctor")
+        # TGR-8: ctor order & bases DAG must pick derived CSpringsPage over base CCarSetupPageBase
+        ctor_cls_list = [cn for cn, _vva, fva in rtti["ctors"] if fva == ctor_va]
+        bases_map = {c["demangled"]: set(c["bases"]) for c in rtti["classes"]}
+        self.assertEqual(
+            graph_triage.choose_primary_ctor_class(ctor_cls_list, bases_map),
+            "CSpringsPage",
+        )
+
+        # TPE-3: detect_static_lib_bands trims leading/trailing game functions inside a 16KB window
+        funcs_band = [
+            {"va": 0x10028010, "name": "FUN_dls_game", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 400},
+            {"va": 0x10029E00, "name": "_malloc", "namespace": "Global", "source": "ANALYSIS", "is_external": False, "is_thunk": False, "body_bytes": 200},
+            {"va": 0x10029F00, "name": "_free", "namespace": "Global", "source": "ANALYSIS", "is_external": False, "is_thunk": False, "body_bytes": 200},
+        ]
+        fstrs_band = {
+            0x10028010: ["DLS_AS::~DLS_AS"],
+            0x10029E00: ["Microsoft Visual C++ Runtime Library", "runtime error", "R6002", "pure virtual function call"],
+        }
+        bands = graph_triage.detect_static_lib_bands(
+            "rbr_rx_dll", 0x10028000, 0x1002C000, funcs_band, fstrs_band, {}, set(), set()
+        )
+        self.assertFalse(any(s <= 0x10028010 < e for s, e, _ in bands), "TPE-3: pre-band DLS_AS fn must not be swallowed")
+
+        # TPE-5: normalized_x86_fingerprint distinguishes different imports/strings on identical opcodes
+        code_a = (b"\x55\x8B\xEC\x68\x00\x20\x00\x10\xFF\x15\x04\x20\x00\x10" + b"\x90" * 40 + b"\x5D\xC3")
+        pe_fp = _build_synthetic_pe32(image_base=0x10000000, text_payload=code_a)
+        _, secs_fp = graph_triage.parse_pe_sections(pe_fp)
+        fp_str = graph_triage.normalized_x86_fingerprint(
+            pe_fp, secs_fp, 0x10001000, len(code_a), 20,
+            imports={("MSVCP71.DLL", "basic_string_char")}, strings=["error writing da word"]
+        )
+        fp_wstr = graph_triage.normalized_x86_fingerprint(
+            pe_fp, secs_fp, 0x10001000, len(code_a), 20,
+            imports={("MSVCP71.DLL", "basic_string_wchar")}, strings=["error writing da fl00t"]
+        )
+        self.assertIsNotNone(fp_str)
+        self.assertNotEqual(fp_str, fp_wstr, "TPE-5: distinct imports/strings must not collide")
+
+    def test_convergence_r1_tgr_and_bm_contracts(self) -> None:
+        """Discriminating regression tests for TGR-1..TGR-5/TGR-7 and BM-1..BM-6."""
+        # BM-1: containing_func must respect upper bounds and return None in inter-function padding
+        ranges = [(0x00401000, 0x00401050, 0x00401000), (0x00401100, 0x00401140, 0x00401100)]
+        self.assertEqual(build_map.containing_func_ranges(ranges, 0x00401020), 0x00401000)
+        self.assertIsNone(build_map.containing_func_ranges(ranges, 0x00401060))
+        self.assertEqual(build_map.containing_func_ranges(ranges, 0x00401100), 0x00401100)
+
+        # BM-2: Step 5b NGP pseudocode decoder handles all 6 missed patterns
+        pe_rbr = _build_synthetic_pe32(
+            image_base=0x00400000, text_rva=0x1000,
+            text_payload=b"\x90" * 0x10 + b"\xE8\x00\x00\x00\x00" + b"\x90" * 0x100,
+        )
+        sample_pc = "\n".join([
+            # 1) 3-arg wrapper ctor + outer cast + unsigned - 4
+            "piVar1 = FUN_100e94a0(local_104c,FUN_10041fe0,0);",
+            "iVar2 = *piVar1;",
+            "piVar3 = FUN_10110b40(0x00401011);",
+            "iVar4 = (int)(**(code **)(*piVar3 + 4))();",
+            "local_20[2] = (int *)((iVar2 - iVar4) - 4);",
+            "FUN_100e8d20(iVar4,(int)&local_20 + 8,4);",
+            # 2) var_val copy propagation + commuted h + (-4 - t) + inline -5
+            "local_30 = FUN_1004d360;",
+            "piVar5 = local_30;",
+            "piVar6 = FUN_10110b40(0x00401010);",
+            "iVar7 = (**(code **)(*piVar6 + 4))();",
+            "local_40 = piVar5 + (-5 - iVar7);",
+            "FUN_100e8d20(iVar7,&local_40,5);",
+            # 3) Consecutive stack-local target loops must NOT leak earlier loop's local_* slots
+            "piVar8 = FUN_100e9230(local_800,FUN_1005f920);",
+            "iVar9 = *piVar8;",
+            "piVar6 = FUN_10110b40(0x00401020);",
+            "local_6d8 = (**(code **)(*piVar6 + 4))();",
+            "piVar6 = FUN_10110b40(0x00401024);",
+            "local_6d4 = (**(code **)(*piVar6 + 4))();",
+            "local_26c = &local_6d8;",
+            "iVar7 = *local_26c;",
+            "local_500 = (iVar9 - iVar7) + -4;",
+            "if (local_264 == (int *)0x0) {",
+            "  iVar7 = 0;",
+            "}",
+            "else {",
+            "  iVar7 = FUN_100e8d20(iVar7,&local_500,4);",
+            "}",
+            "piVar8 = FUN_100e9230(local_804,FUN_100ee170);",
+            "iVar9 = *piVar8;",
+            "piVar6 = FUN_10110b40(0x00401028);",
+            "local_6e0 = (**(code **)(*piVar6 + 4))();",
+            "piVar6 = FUN_10110b40(0x0040102c);",
+            "local_6dc = (**(code **)(*piVar6 + 4))();",
+            "local_26c = &local_6e0;",
+            "iVar7 = *local_26c;",
+            "local_504 = (iVar9 - iVar7) + -4;",
+            "FUN_100e8d20(iVar7,&local_504,4);",
+        ])
+        decoded = build_map.decode_ngp_pseudocode_hooks(sample_pc, pe_rbr, pe_rbr)
+        handlers = {d["handler_va"] for d in decoded}
+        self.assertIn(0x10041FE0, handlers)
+        self.assertIn(0x1004D360, handlers)
+        tgts_5f920 = [d["target_va"] for d in decoded if d["handler_va"] == 0x1005F920]
+        tgts_ee170 = [d["target_va"] for d in decoded if d["handler_va"] == 0x100EE170]
+        self.assertEqual(tgts_5f920, [0x00401020, 0x00401024])
+        self.assertEqual(tgts_ee170, [0x00401028, 0x0040102C])
+
+        # BM-3 + BM-4: Pass-1 same-verdict overlap rejected symmetrically; proposed/contradicted claim does NOT promote
+        conn = sqlite3.connect(":memory:")
+        self._seed_pre_stage1c_fixture(conn)
+        cur = conn.cursor()
+        ov_a = {
+            "scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CMixed",
+            "roles": ["vtable"], "verdict": "missing_consequential", "subsystem_id": "rendering", "rationale": "a",
+        }
+        ov_b = {
+            "scope": "island", "artifact_id": "rbr_sse_non4gb", "island_id": 1,
+            "verdict": "missing_consequential", "subsystem_id": "physics_ngp", "rationale": "b",
+        }
+        for pair in ([ov_a, ov_b], [ov_b, ov_a]):
+            with self.assertRaisesRegex(RuntimeError, "overlapping|conflicting"):
+                build_map.load_triage_dispositions(cur, pair)
+
+        for st in ("proposed", "contradicted", "superseded"):
+            changed = build_map.apply_claim_subject_coverage(
+                cur,
+                {"status": st, "subsystem_id": "physics_ngp"},
+                {"artifact_id": "rbr_sse_non4gb", "va": "0x00403000"},
+                set(),
+            )
+            self.assertFalse(changed, f"BM-4: status={st} must not promote coverage")
+        cov_3000 = cur.execute(
+            "SELECT coverage_level FROM functions WHERE artifact_id='rbr_sse_non4gb' AND entry_va=?",
+            (0x00403000,),
+        ).fetchone()[0]
+        self.assertEqual(cov_3000, "L0")
+        conn.close()
+
+        # End-to-end graph_triage synthetic test covering TGR-1, TGR-2, TGR-3, TGR-4, TGR-5, TGR-7, TPE-6, BM-5, BM-6
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            rbr_pe_path = troot / "out" / "rbr_binaries" / "vanilla" / "RichardBurnsRally_SSE.exe"
+            ngp_pe_path = troot / "out" / "rbr_game" / "Plugins" / "NGP.dll"
+            rx_pe_path = troot / "out" / "rbr_game" / "Plugins" / "rbr_rx.dll"
+            for p in (rbr_pe_path, ngp_pe_path, rx_pe_path):
+                p.parent.mkdir(parents=True, exist_ok=True)
+
+            # RBR PE: caller (0x00401000) calls callee (0x00401100) TWICE (only 1 patched -> TGR-4);
+            # stateful thunk (0x00401200) is 11B `dec [mem]; jmp 0x401220` -> TPE-6;
+            # 0x00401220 is 6B pure jmp thunk -> stays compiler_eh_thunk.
+            rbr_text = bytearray(b"\x90" * 0x400)
+            # Call 1 at 0x00401010 -> 0x00401100 (rel = 0x100 - 0x15 = 0xEB)
+            rbr_text[0x10:0x15] = b"\xE8" + struct.pack("<i", 0x00401100 - (0x00401010 + 5))
+            # Call 2 at 0x00401020 -> 0x00401100 (rel = 0x100 - 0x25 = 0xDB) -- patched by NGP
+            rbr_text[0x20:0x25] = b"\xE8" + struct.pack("<i", 0x00401100 - (0x00401020 + 5))
+            rbr_text[0x30] = 0xC3
+            rbr_text[0x100] = 0xC3
+            # 11B stateful thunk: ff 0d 40 53 8e 00 e9 15 00 00 00
+            rbr_text[0x200:0x20B] = b"\xFF\x0D\x40\x53\x8E\x00\xE9" + struct.pack("<i", 0x15)
+            # 6B pure IAT jmp thunk: ff 25 00 20 40 00
+            rbr_text[0x220:0x226] = b"\xFF\x25\x00\x20\x40\x00"
+            rbr_pe = _build_synthetic_pe32(image_base=0x00400000, text_rva=0x1000, text_payload=bytes(rbr_text))
+            ngp_pe = _build_synthetic_pe32(image_base=0x10000000, text_rva=0x1000, text_payload=b"\x90" * 0x400)
+            rx_pe = _build_synthetic_pe32(image_base=0x10000000, text_rva=0x1000, text_payload=b"\x90" * 0x400)
+            rbr_pe_path.write_bytes(rbr_pe)
+            ngp_pe_path.write_bytes(ngp_pe)
+            rx_pe_path.write_bytes(rx_pe)
+
+            exp_dir = troot / "out" / "ghidra_exports"
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            rbr_sha = hashlib.sha256(rbr_pe).hexdigest()
+            ngp_sha = hashlib.sha256(ngp_pe).hexdigest()
+            rx_sha = hashlib.sha256(rx_pe).hexdigest()
+
+            def mk_fn(va: int, name: str, body: int = 160, is_thunk: bool = False, tva: int = -1, text_ext: bool = False, tns: str = "", tname: str = "") -> dict:
+                return {
+                    "va": va, "name": name, "namespace": "Global", "source": "DEFAULT",
+                    "is_external": False, "is_thunk": is_thunk,
+                    "thunk_target_va": tva, "thunk_target_ext": text_ext,
+                    "thunk_target_ns": tns, "thunk_target_name": tname,
+                    "body_bytes": body, "body_ranges": 1, "insn_count": max(1, body // 4), "indirect_calls": 0,
+                }
+
+            # RBR: 2 disjoint active components bridged ONLY by tiny_leaf (0x401350, trivial_or_signal_glue) -> TGR-2!
+            # Plus multi-hop thunk 0x401200 -> 0x401220 -> MSVCR71.DLL::operator_delete -> BM-6!
+            (exp_dir / "rbr_sse_non4gb.json").write_text(json.dumps({
+                "program": {"name": "RBR", "ghidra_version": "12.2", "sha256": rbr_sha},
+                "segments": [{"name": ".text", "start": 0x00401000, "end": 0x00402000}],
+                "entry_points": [{"va": 0x00401000}],
+                "strings": [], "symbols": [], "func_strings": [], "func_sym_refs": [],
+                "functions": [
+                    mk_fn(0x00401000, "FUN_caller", 0x40),
+                    mk_fn(0x00401100, "FUN_two_callsites", 0x40),
+                    mk_fn(0x00401200, "FUN_stateful_thunk", 11, is_thunk=True, tva=0x00401220, text_ext=False),
+                    mk_fn(0x00401220, "thunk_delete", 6, is_thunk=True, tva=0x00729000, text_ext=True, tns="MSVCR71.DLL", tname="operator_delete"),
+                    mk_fn(0x00401300, "FUN_comp_a", 160),
+                    mk_fn(0x00401350, "FUN_tiny_bridge", 8),  # tiny_leaf <= 24B, out_deg=0 -> trivial_or_signal_glue
+                    mk_fn(0x00401400, "FUN_comp_b", 160),
+                ],
+                "call_edges": [
+                    {"caller": 0x00401000, "callee": 0x00401100, "callee_ext": False, "kind": "call"},
+                    {"caller": 0x00401000, "callee": 0x00401200, "callee_ext": False, "kind": "call"},
+                    {"caller": 0x00401300, "callee": 0x00401350, "callee_ext": False, "kind": "call"},
+                    {"caller": 0x00401400, "callee": 0x00401350, "callee_ext": False, "kind": "call"},
+                ],
+            }), encoding="utf-8")
+
+            # NGP: curated L3 status/telemetry dialog 0x100e1250 + callee 0x100f1990 (TGR-1),
+            # plus excluded hub 0x10110b40 (physics_ngp) called by active race_loop fn 0x10020000 (TGR-5)
+            (exp_dir / "ngp_dll.json").write_text(json.dumps({
+                "program": {"name": "NGP.dll", "ghidra_version": "12.2", "sha256": ngp_sha},
+                "segments": [{"name": ".text", "start": 0x10001000, "end": 0x10120000}],
+                "entry_points": [{"va": 0x100E1250}],
+                "strings": [
+                    {"va": 0x10150000, "value": "Next Generation Physics"},
+                    {"va": 0x10150020, "value": "Patch"},
+                    {"va": 0x10150030, "value": "Status"},
+                ],
+                "symbols": [], "func_sym_refs": [],
+                "func_strings": [
+                    {"func_va": 0x100E1250, "str_va": 0x10150000},
+                    {"func_va": 0x100E1250, "str_va": 0x10150020},
+                    {"func_va": 0x100E1250, "str_va": 0x10150030},
+                ],
+                "functions": [
+                    mk_fn(0x100E1250, "FUN_100e1250", 9150),
+                    mk_fn(0x100F1990, "FUN_100f1990", 200),
+                    mk_fn(0x10110B40, "FUN_10110b40", 33),
+                    mk_fn(0x10020000, "FUN_10020000", 200),
+                ],
+                "call_edges": [
+                    {"caller": 0x100E1250, "callee": 0x100F1990, "callee_ext": False, "kind": "call"},
+                    {"caller": 0x10020000, "callee": 0x10110B40, "callee_ext": False, "kind": "call"},
+                ],
+            }), encoding="utf-8")
+
+            # rbr_rx_dll: minimal export WITHOUT naked trampoline 0x100018c0 (curated L2 in functions -> BM-5)
+            (exp_dir / "rbr_rx_dll.json").write_text(json.dumps({
+                "program": {"name": "rbr_rx.dll", "ghidra_version": "12.2", "sha256": rx_sha},
+                "segments": [{"name": ".text", "start": 0x10001000, "end": 0x10002000}],
+                "entry_points": [], "strings": [], "symbols": [], "func_strings": [], "func_sym_refs": [],
+                "functions": [mk_fn(0x10001000, "FUN_rx_base", 64)],
+                "call_edges": [],
+            }), encoding="utf-8")
+
+            conn2 = sqlite3.connect(":memory:")
+            conn2.execute("PRAGMA foreign_keys = ON;")
+            conn2.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            conn2.execute("PRAGMA foreign_keys = ON;")
+            cur2 = conn2.cursor()
+            for sub in ("physics_ngp", "race_loop_ui", "btb_rx_stages"):
+                cur2.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES (?, ?, 1, 'd')", (sub, sub))
+            for aid, rpath, peb, base in [
+                ("rbr_sse_non4gb", "out/rbr_binaries/vanilla/RichardBurnsRally_SSE.exe", rbr_pe, 0x00400000),
+                ("ngp_dll", "out/rbr_game/Plugins/NGP.dll", ngp_pe, 0x10000000),
+                ("rbr_rx_dll", "out/rbr_game/Plugins/rbr_rx.dll", rx_pe, 0x10000000),
+            ]:
+                cur2.execute(
+                    "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES (?, 'dll', ?, ?, ?, 'x86', 32, ?, 't')",
+                    (aid, rpath, len(peb), hashlib.sha256(peb).hexdigest(), base),
+                )
+                cur2.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES (?, ?, 't', '1')", (f"rev_{aid}", aid))
+
+            # Seed functions + curated symbols
+            for va in (0x00401000, 0x00401100, 0x00401200, 0x00401220, 0x00401300, 0x00401350, 0x00401400):
+                cur2.execute(
+                    "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification) VALUES ('rbr_sse_non4gb', 'rev_rbr_sse_non4gb', 'ram', ?, ?, 'local')",
+                    (va, f"FUN_{va:08x}"),
+                )
+            for va, nm, sub, cov, notes in [
+                (0x100E1250, "ngp_telemetry_dialog_toggles", "race_loop_ui", "L3", "NGP plugin menu handler | impl=[crates/rbr-viewer/src/menu.rs]"),
+                (0x100F1990, "FUN_100f1990", None, "L0", ""),
+                (0x10110B40, "ngp_resolve_rbr_exe_va", "physics_ngp", "L4", "Computes live RBR pointer."),
+                (0x10020000, "FUN_10020000", None, "L0", ""),
+            ]:
+                cur2.execute(
+                    "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification, subsystem_id, coverage_level, notes) VALUES ('ngp_dll', 'rev_ngp_dll', 'ram', ?, ?, 'local', ?, ?, ?)",
+                    (va, nm, sub, cov, notes),
+                )
+            # Curated naked trampoline absent from rbr_rx_dll.json (BM-5)
+            cur2.execute(
+                "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification, subsystem_id, coverage_level, notes) VALUES ('rbr_rx_dll', 'rev_rbr_rx_dll', 'ram', ?, 'rx_trampoline_camera_render_hook', 'thunk', 'btb_rx_stages', 'L2', 'inline code hook')",
+                (0x100018C0,),
+            )
+            cur2.execute(
+                "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification) VALUES ('rbr_rx_dll', 'rev_rbr_rx_dll', 'ram', ?, 'FUN_rx_base', 'local')",
+                (0x10001000,),
+            )
+            # Single NGP call_patch on ONLY call #2 (0x00401021) inside 0x00401000 -> TGR-4 must keep 0x00401100 alive
+            cur2.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, source_func_va, source_module_label, target_artifact_id, target_va, target_func_va, hook_kind, status) VALUES ('h_one_call', 'ngp_dll', ?, 'Next Generation Physics', 'rbr_sse_non4gb', ?, ?, 'call_patch', 'verified')",
+                (0x100F1990, 0x00401021, 0x00401000),
+            )
+            # Hook handler record for rx_trampoline_camera_render_hook
+            cur2.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, source_func_va, target_artifact_id, target_va, handler_va, hook_kind, status) VALUES ('h_rx_tramp', 'rbr_rx_dll', ?, 'rbr_sse_non4gb', ?, ?, 'inline_jmp', 'verified')",
+                (0x10001000, 0x00401000, 0x100018C0),
+            )
+
+            def ensure_rev2(art_id: str, tool: str, ver: str, digest: str | None) -> str:
+                rid = f"{art_id}:{tool}:{ver}"
+                cur2.execute(
+                    "INSERT OR IGNORE INTO analysis_revisions(id, artifact_id, tool, tool_version, profile_digest) VALUES (?, ?, ?, ?, ?)",
+                    (rid, art_id, tool, ver, digest),
+                )
+                return rid
+
+            graph_triage.ingest_ghidra_and_triage(cur2, troot, exp_dir, ensure_rev2)
+            rows2 = {
+                (a, va): (b, sub, isl)
+                for a, va, b, sub, isl in cur2.execute(
+                    "SELECT artifact_id, entry_va, triage_bucket, inferred_subsystem, island_id FROM function_triage"
+                ).fetchall()
+            }
+            # TGR-4: 0x00401100 still has unpatched callsite at 0x00401010 -> NOT replaced_by_ngp
+            self.assertNotEqual(rows2[("rbr_sse_non4gb", 0x00401100)][0], "replaced_by_ngp")
+            # TPE-6: 11B stateful thunk 0x00401200 must NOT be compiler_eh_thunk; 6B pure thunk 0x00401220 stays excluded
+            self.assertNotEqual(rows2[("rbr_sse_non4gb", 0x00401200)][0], "compiler_eh_thunk")
+            self.assertEqual(rows2[("rbr_sse_non4gb", 0x00401220)][0], "compiler_eh_thunk")
+            # BM-6: multi-hop thunk 0x401200 -> 0x401220 -> MSVCR71.DLL::operator_delete populates func_imports for caller 0x401000
+            imps = {
+                (d, api)
+                for d, api in cur2.execute(
+                    "SELECT dll_name, api_name FROM func_imports WHERE artifact_id='rbr_sse_non4gb' AND func_va=?",
+                    (0x00401000,),
+                ).fetchall()
+            }
+            self.assertIn(("MSVCR71.DLL", "operator_delete"), imps)
+            # TGR-2: tiny_leaf bridge 0x401350 must NOT fuse 0x401300 and 0x401400, and island_id == min(comp)
+            self.assertIsNone(rows2[("rbr_sse_non4gb", 0x00401350)][2])
+            self.assertEqual(rows2[("rbr_sse_non4gb", 0x00401300)][2], 0x00401300)
+            self.assertEqual(rows2[("rbr_sse_non4gb", 0x00401400)][2], 0x00401400)
+            # TGR-1: curated L3 ngp_telemetry_dialog_toggles (0x100e1250) and callee 0x100f1990 stay active
+            self.assertEqual(rows2[("ngp_dll", 0x100E1250)][0], "in_scope_game")
+            self.assertEqual(rows2[("ngp_dll", 0x100F1990)][0], "in_scope_game")
+            # TGR-5: excluded hub 0x10110b40 must NOT vote physics_ngp onto active 0x10020000
+            self.assertIsNone(rows2[("ngp_dll", 0x10020000)][1])
+            # BM-5: curated rbr_rx_dll naked trampoline 0x100018c0 gets a synthesized function_triage row
+            self.assertIn(("rbr_rx_dll", 0x100018C0), rows2)
+            self.assertEqual(rows2[("rbr_rx_dll", 0x100018C0)][0], "in_scope_game")
+            conn2.close()
 
 
 if __name__ == "__main__":
