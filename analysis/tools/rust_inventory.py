@@ -42,79 +42,25 @@ VALID_ROLES: frozenset[str] = frozenset({"retail_behavior", "mixed", "native_rus
 VALID_STATUSES: frozenset[str] = frozenset({"pending", "in_progress", "verified", "not_applicable"})
 VALID_SLICES: frozenset[str] = frozenset({"1B-1", "1B-2", "1B-3", "1B-4", "none"})
 
-KNOWN_ARTIFACT_ALIASES: dict[str, str] = {
-    "rbr": "rbr_sse_non4gb",
-    "rbr_sse": "rbr_sse_non4gb",
-    "rbr_sse_non4gb": "rbr_sse_non4gb",
-    "rbr_sse_4gb": "rbr_sse_4gb",
-    "rbr_sse_4gb_sm3": "rbr_sse_4gb_sm3",
-    "ngp": "ngp_dll",
-    "ngp.dll": "ngp_dll",
-    "ngp_dll": "ngp_dll",
-    "hh": "hedgehog3d_dll",
-    "hh3d": "hedgehog3d_dll",
-    "hedgehog": "hedgehog3d_dll",
-    "hedgehog3d": "hedgehog3d_dll",
-    "hedgehog3d.dll": "hedgehog3d_dll",
-    "hedgehog3d_dll": "hedgehog3d_dll",
-    "lm": "locomotion_dll",
-    "locomotion": "locomotion_dll",
-    "locomotion.dll": "locomotion_dll",
-    "locomotion_dll": "locomotion_dll",
-    "rx": "rbr_rx_dll",
-    "rbr_rx": "rbr_rx_dll",
-    "rbr_rx.dll": "rbr_rx_dll",
-    "rbr_rx_dll": "rbr_rx_dll",
-    "ngpfmod": "ngpfmod_daemon_x64",
-    "ngpfmoddaemon": "ngpfmod_daemon_x64",
-    "ngpfmoddaemon.exe": "ngpfmod_daemon_x64",
-    "ngpfmod_daemon_x64": "ngpfmod_daemon_x64",
-    "fmod": "fmod_dll_x64",
-    "fmod.dll": "fmod_dll_x64",
-    "fmod_dll_x64": "fmod_dll_x64",
-    "pacenote": "pacenote_dll",
-    "pacenote.dll": "pacenote_dll",
-    "pacenote_dll": "pacenote_dll",
-    "rbrhud": "rbrhud_dll",
-    "rbrhud.dll": "rbrhud_dll",
-    "rbrhud_dll": "rbrhud_dll",
-    "rbrcountdown": "rbrcountdown_dll",
-    "rbrcountdown.dll": "rbrcountdown_dll",
-    "rbrcountdown_dll": "rbrcountdown_dll",
-    "rbrcontrols": "rbrcontrols_dll",
-    "rbrcontrols.dll": "rbrcontrols_dll",
-    "rbrcontrols_dll": "rbrcontrols_dll",
-    "rsfstub": "rsfstub_dll",
-    "rsfstub.dll": "rsfstub_dll",
-    "rsfstub_dll": "rsfstub_dll",
-    "rsf_launcher": "rsf_launcher_dll",
-    "rsf_launcher.dll": "rsf_launcher_dll",
-    "rsf_launcher_dll": "rsf_launcher_dll",
-}
+KNOWN_ARTIFACT_ALIASES: dict[str, str] = map_query.ARTIFACT_ALIASES
 
 RE_FN_DECL = re.compile(
-    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+(?:\"[^\"]*\"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:\"[^\"]*\"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 RE_PROV_TAG = re.compile(r"Provenance\s*:")
+_ALIAS_ALT = "|".join(re.escape(k) for k in sorted(KNOWN_ARTIFACT_ALIASES.keys(), key=len, reverse=True))
 RE_VA_MENTION = re.compile(
-    r"\b("
-    r"rbr_sse_non4gb|rbr_sse_4gb_sm3|rbr_sse_4gb|rbr_sse|RBR"
-    r"|ngp_dll|NGP(?:\.dll)?"
-    r"|hedgehog3d_dll|HedgeHog3D(?:\.dll)?|HH3D"
-    r"|locomotion_dll|LocoMotion(?:\.dll)?"
-    r"|rbr_rx_dll|rbr_rx(?:\.dll)?"
-    r"|ngpfmod_daemon_x64|NgpFmodDaemon(?:\.exe)?"
-    r"|fmod_dll_x64|fmod(?:\.dll)?"
-    r"|pacenote_dll|PaceNote(?:\.dll)?"
-    r"|rbrhud_dll|RBRHUD(?:\.dll)?"
-    r"|rbrcountdown_dll|RBRCountdown(?:\.dll)?"
-    r"|rbrcontrols_dll|RBRControls(?:\.dll)?"
-    r"|rsfstub_dll|RSFstub(?:\.dll)?"
-    r")\s*[!:]\s*0x([0-9a-fA-F]{6,10})\b",
+    rf"\b({_ALIAS_ALT})\s*[!:]\s*0x([0-9a-fA-F]{{6,16}})\b",
     re.IGNORECASE,
 )
-RE_CFG_TEST_ATTR = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+RE_CFG_TEST_ATTR = re.compile(
+    r"^\s*#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\((?:[^()]+|\([^()]*\))*\btest\b(?:[^()]+|\([^()]*\))*\))\s*\)\s*\]"
+)
 RE_MOD_DECL = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\b")
+RE_TEST_ITEM_START = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*(?:extern\s+(?:\"[^\"]*\"\s+)?)?"
+    r"(?:mod|fn|use|const|static|struct|enum|trait|impl|type|union|macro_rules!)\b"
+)
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -146,10 +92,14 @@ def discover_src_files(crates_dir: Path, root: Path) -> list[str]:
     return sorted(found)
 
 
-def _count_braces_in_code_line(line: str, state: dict[str, Any]) -> tuple[int, int]:
-    """Count `{` and `}` outside Rust/WGSL comments and normal/raw string literals."""
+def _scan_code_line(line: str, state: dict[str, Any]) -> tuple[int, int, str]:
+    """Scan a Rust/WGSL line outside comments and normal/raw strings (`r`, `br`, `cr`).
+
+    Returns `(opens, closes, code_without_comments_or_strings)`.
+    """
     opens = 0
     closes = 0
+    code_buf: list[str] = []
     i = 0
     n = len(line)
     while i < n:
@@ -187,41 +137,78 @@ def _count_braces_in_code_line(line: str, state: dict[str, Any]) -> tuple[int, i
         if nxt == "/*":
             state["block_comment"] += 1
             i += 2
+            code_buf.append(" ")
             continue
-        # Raw string literal: r"...", r#"..."#, br#"..."#
-        if ch == "r" or (nxt == "br"):
-            start = i + (2 if nxt == "br" else 1)
+        # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if ch == "r" or nxt in ("br", "cr"):
+            start = i + (2 if nxt in ("br", "cr") else 1)
             j = start
             while j < n and line[j] == "#":
                 j += 1
             if j < n and line[j] == '"' and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
                 state["raw_hashes"] = j - start
                 i = j + 1
+                code_buf.append(" ")
                 continue
         if ch == '"':
             state["in_str"] = True
             i += 1
+            code_buf.append(" ")
             continue
         if ch == "'":
             # Skip char literal `'x'` or `'\''` (do not mistake Rust lifetimes `'a` for char literals)
             if i + 2 < n and line[i + 1] == "\\" and i + 3 < n and line[i + 3] == "'":
                 i += 4
+                code_buf.append(" ")
                 continue
             if i + 2 < n and line[i + 1] != "\\" and line[i + 2] == "'":
                 i += 3
+                code_buf.append(" ")
                 continue
+            code_buf.append(ch)
             i += 1
             continue
         if ch == "{":
             opens += 1
         elif ch == "}":
             closes += 1
+        code_buf.append(ch)
         i += 1
+    return opens, closes, "".join(code_buf)
+
+
+def _count_braces_in_code_line(line: str, state: dict[str, Any]) -> tuple[int, int]:
+    """Count `{` and `}` outside Rust/WGSL comments and normal/raw string literals."""
+    opens, closes, _ = _scan_code_line(line, state)
     return opens, closes
 
 
+def _strip_leading_attrs(s: str) -> tuple[str, int]:
+    """Strip zero or more balanced `#[...]` attributes from the start of `s`.
+
+    Returns `(remaining_text, unclosed_bracket_depth)`.
+    """
+    cur = s.lstrip()
+    while cur.startswith("#["):
+        depth = 0
+        closed_at = -1
+        for idx in range(1, len(cur)):
+            ch = cur[idx]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    closed_at = idx
+                    break
+        if closed_at == -1:
+            return "", depth
+        cur = cur[closed_at + 1 :].lstrip()
+    return cur, 0
+
+
 def split_prod_lines(text: str, is_rust: bool) -> list[tuple[int, str]]:
-    """Return `(1-based lineno, line)` pairs for production code, excluding `#[cfg(test)]` blocks."""
+    """Return `(1-based lineno, line)` pairs for production code, excluding `#[cfg(test)]` items/blocks."""
     lines = text.splitlines()
     if not is_rust:
         return [(i + 1, line) for i, line in enumerate(lines)]
@@ -230,13 +217,32 @@ def split_prod_lines(text: str, is_rust: bool) -> list[tuple[int, str]]:
     brace_state: dict[str, Any] = {"block_comment": 0, "in_str": False, "raw_hashes": None}
     depth = 0
     pending_cfg_test = False
+    attr_bracket_depth = 0
     skip_until_depth: int | None = None
     skip_entered_brace = False
 
+    def _begin_skip_item(item_code: str, prev_d: int, cur_d: int, opens_cnt: int) -> None:
+        nonlocal pending_cfg_test, skip_until_depth, skip_entered_brace
+        pending_cfg_test = False
+        if opens_cnt > 0:
+            if cur_d > prev_d:
+                skip_until_depth = prev_d
+                skip_entered_brace = True
+            # else single-line `{ ... }` item fully closed on this line
+        elif not item_code.rstrip().endswith(";"):
+            skip_until_depth = prev_d
+            skip_entered_brace = False
+
     for idx, line in enumerate(lines, 1):
+        started_in_code = (
+            brace_state["block_comment"] == 0
+            and not brace_state["in_str"]
+            and brace_state["raw_hashes"] is None
+        )
         prev_depth = depth
-        opens, closes = _count_braces_in_code_line(line, brace_state)
+        opens, closes, code = _scan_code_line(line, brace_state)
         depth = max(0, depth + opens - closes)
+        code_stripped = code.strip()
 
         if skip_until_depth is not None:
             if opens > 0:
@@ -244,27 +250,47 @@ def split_prod_lines(text: str, is_rust: bool) -> list[tuple[int, str]]:
             if skip_entered_brace and depth <= skip_until_depth:
                 skip_until_depth = None
                 skip_entered_brace = False
-            elif not skip_entered_brace and line.strip().endswith(";"):
+            elif not skip_entered_brace and code_stripped.endswith(";"):
                 skip_until_depth = None
             continue
 
-        if RE_CFG_TEST_ATTR.match(line):
-            pending_cfg_test = True
-            continue
+        if started_in_code:
+            m_cfg = RE_CFG_TEST_ATTR.match(code)
+            if m_cfg:
+                remainder, attr_bracket_depth = _strip_leading_attrs(code[m_cfg.end() :])
+                pending_cfg_test = True
+                if attr_bracket_depth > 0 or not remainder:
+                    continue
+                if RE_TEST_ITEM_START.match(remainder):
+                    _begin_skip_item(remainder, prev_depth, depth, opens)
+                    continue
+                continue
 
         if pending_cfg_test:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("//") or stripped.startswith("#["):
+            rest = code_stripped
+            if attr_bracket_depth > 0:
+                closed_pos = -1
+                for ci, ch in enumerate(code):
+                    if ch == "[":
+                        attr_bracket_depth += 1
+                    elif ch == "]":
+                        attr_bracket_depth = max(0, attr_bracket_depth - 1)
+                        if attr_bracket_depth == 0:
+                            closed_pos = ci
+                            break
+                if closed_pos == -1:
+                    continue
+                rest = code[closed_pos + 1 :].strip()
+                if not rest:
+                    continue
+            if not rest:
                 continue
-            if RE_MOD_DECL.match(line) or RE_FN_DECL.match(line) or stripped.startswith(("use ", "const ", "static ", "struct ", "enum ", "impl ")):
-                pending_cfg_test = False
-                if opens > 0:
-                    if depth > prev_depth:
-                        skip_until_depth = prev_depth
-                        skip_entered_brace = True
-                elif not stripped.endswith(";"):
-                    skip_until_depth = prev_depth
-                    skip_entered_brace = False
+            if rest.startswith("#["):
+                rest, attr_bracket_depth = _strip_leading_attrs(rest)
+                if attr_bracket_depth > 0 or not rest:
+                    continue
+            if RE_TEST_ITEM_START.match(rest):
+                _begin_skip_item(rest, prev_depth, depth, opens)
                 continue
             pending_cfg_test = False
 
@@ -297,14 +323,16 @@ def scan_module(root: Path, rec: dict[str, Any]) -> ModuleStats:
     all_lines = text.splitlines()
     prod = split_prod_lines(text, is_rust=rel.endswith(".rs"))
 
+    raw_tarts = rec.get("target_artifacts")
+    tarts = [str(a) for a in raw_tarts] if isinstance(raw_tarts, list) else []
     st = ModuleStats(
         path=rel,
         crate=crate,
-        role=rec["role"],
-        slice=rec["slice"],
-        stage1b_status=rec["stage1b_status"],
-        target_artifacts=list(rec.get("target_artifacts") or []),
-        notes=rec.get("notes", ""),
+        role=str(rec.get("role") or ""),
+        slice=str(rec.get("slice") or ""),
+        stage1b_status=str(rec.get("stage1b_status") or ""),
+        target_artifacts=tarts,
+        notes=str(rec.get("notes") or ""),
         total_lines=len(all_lines),
         prod_lines=len(prod),
     )
@@ -354,12 +382,23 @@ def validate_classifications(
             errors.append(f"{path}: invalid stage1b_status {status!r}")
         if role in ("native_rust", "stage_b") and status != "not_applicable":
             errors.append(f"{path}: {role} module must have stage1b_status='not_applicable', got {status!r}")
+        if role in ("retail_behavior", "mixed") and status == "not_applicable":
+            errors.append(f"{path}: {role} module cannot have stage1b_status='not_applicable'")
         if role in ("retail_behavior", "mixed") and slc == "none":
             errors.append(f"{path}: {role} module must be assigned a Stage 1B slice (1B-1..1B-4)")
-        if valid_artifacts is not None:
-            for art in rec.get("target_artifacts") or []:
-                if art not in valid_artifacts:
-                    errors.append(f"{path}: unknown target_artifact {art!r}")
+        if role in ("native_rust", "stage_b") and slc != "none":
+            errors.append(f"{path}: {role} module must have slice='none', got {slc!r}")
+        raw_tarts = rec.get("target_artifacts")
+        if raw_tarts is not None and not isinstance(raw_tarts, list):
+            errors.append(f"{path}: target_artifacts must be a JSON list, got {type(raw_tarts).__name__}")
+        else:
+            tarts = raw_tarts or []
+            if role in ("native_rust", "stage_b") and tarts:
+                errors.append(f"{path}: {role} module must have empty target_artifacts, got {tarts!r}")
+            if valid_artifacts is not None:
+                for art in tarts:
+                    if not isinstance(art, str) or art not in valid_artifacts:
+                        errors.append(f"{path}: unknown target_artifact {art!r}")
 
     missing = sorted(disk_files - seen)
     for m in missing:
@@ -368,10 +407,10 @@ def validate_classifications(
 
 
 def load_db_index(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Load read-only RAM function ranges, triage metadata, and dispositions from index.sqlite."""
+    """Load read-only RAM function ranges, hook targets, triage metadata, and dispositions from index.sqlite."""
     artifacts = {r[0] for r in conn.execute("SELECT id FROM artifacts")}
     funcs: dict[tuple[str, int], dict[str, Any]] = {}
-    ranges_by_art: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    fallback_by_art: dict[str, list[tuple[int, int]]] = defaultdict(list)
 
     for r in conn.execute(
         """SELECT f.artifact_id, f.entry_va, f.name, f.coverage_level,
@@ -396,20 +435,59 @@ def load_db_index(conn: sqlite3.Connection) -> dict[str, Any]:
             "disposition": r[8] or "",
         }
         if body > 0:
-            ranges_by_art[art].append((va, va + body))
+            fallback_by_art[art].append((va, body))
+
+    # Prefer exact non-overlapping `function_ranges` table when populated (SQI-4).
+    ranges_by_art: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
+    has_ranges_tbl = (
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'function_ranges'").fetchone()
+        is not None
+    )
+    if has_ranges_tbl:
+        for art, rs, re_, entry in conn.execute(
+            "SELECT artifact_id, start_va, end_va, entry_va FROM function_ranges ORDER BY artifact_id, start_va"
+        ):
+            ranges_by_art[art].append((int(rs), int(re_), int(entry)))
+
+    # Fallback for test DBs without function_ranges: clamp each interval to next function start so intervals never overlap.
+    for art, pairs in fallback_by_art.items():
+        if ranges_by_art.get(art):
+            continue
+        pairs.sort()
+        for i, (va, body) in enumerate(pairs):
+            nxt = pairs[i + 1][0] if i + 1 < len(pairs) else va + body
+            end_va = min(nxt, va + body)
+            if end_va > va:
+                ranges_by_art[art].append((va, end_va, va))
+
+    # Hook target_va -> target_func_va exact fallback (handles split-function hook VAs in cached exports).
+    hook_targets: dict[tuple[str, int], int] = {}
+    has_hooks_tbl = (
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'binary_hooks'").fetchone()
+        is not None
+    )
+    if has_hooks_tbl:
+        for art, tva, tfva in conn.execute(
+            "SELECT target_artifact_id, target_va, target_func_va FROM binary_hooks WHERE target_va IS NOT NULL AND target_func_va IS NOT NULL"
+        ):
+            hook_targets.setdefault((art, int(tva)), int(tfva))
 
     sorted_starts: dict[str, list[int]] = {}
     sorted_ends: dict[str, list[int]] = {}
-    for art, pairs in ranges_by_art.items():
-        pairs.sort()
-        sorted_starts[art] = [p[0] for p in pairs]
-        sorted_ends[art] = [p[1] for p in pairs]
+    sorted_entries: dict[str, list[int]] = {}
+    for art, tuples in ranges_by_art.items():
+        tuples.sort()
+        sorted_starts[art] = [t[0] for t in tuples]
+        sorted_ends[art] = [t[1] for t in tuples]
+        sorted_entries[art] = [t[2] for t in tuples]
 
     return {
         "artifacts": artifacts,
         "funcs": funcs,
         "starts": sorted_starts,
         "ends": sorted_ends,
+        "entries": sorted_entries,
+        "hook_targets": hook_targets,
     }
 
 
@@ -418,18 +496,43 @@ def resolve_va_in_db(db_idx: dict[str, Any], art: str, va: int) -> tuple[str, in
     exact = db_idx["funcs"].get((art, va))
     if exact is not None:
         return "exact", va, exact
+    hook_entry = db_idx.get("hook_targets", {}).get((art, va))
+    if hook_entry is not None and (art, hook_entry) in db_idx["funcs"]:
+        return "mid_function", hook_entry, db_idx["funcs"][(art, hook_entry)]
     starts = db_idx["starts"].get(art)
     if not starts:
         return "unindexed_art", None, None
     pos = bisect.bisect_right(starts, va) - 1
     if pos >= 0 and va < db_idx["ends"][art][pos]:
-        entry = starts[pos]
+        entry = db_idx["entries"][art][pos]
         return "mid_function", entry, db_idx["funcs"].get((art, entry))
     return "not_found", None, None
 
 
+def _extract_prod_code(text: str, is_rust: bool) -> str:
+    """Return production-only code with comments and string/char literals stripped."""
+    prod = split_prod_lines(text, is_rust=is_rust)
+    state: dict[str, Any] = {"block_comment": 0, "in_str": False, "raw_hashes": None}
+    stripped_lines = [_scan_code_line(line, state)[2] for _, line in prod]
+    return "\n".join(stripped_lines)
+
+
+def _has_decl_or_member(prod_code: str, leaf: str) -> bool:
+    """Check that `leaf` appears in production code as a declaration, field, variant, macro, or `use` import."""
+    esc = re.escape(leaf)
+    pat = (
+        rf"\b(?:fn|struct|enum|trait|type|const|static|mod|var|union|override)\s+{esc}\b"
+        rf"|macro_rules!\s*{esc}\b"
+        rf"|^\s*(?:pub(?:\([^)]*\))?\s+)?{esc}\s*(?::(?!:)|\{{|,)"
+        rf"|^\s*{esc}\s*\([^;\n]*\)\s*(?:,|\s*(?:\}}|$))"
+        rf"|^\s*{esc}\s*=(?!=)[^;\n]*(?:,|\s*(?:\}}|$))"
+        rf"|\buse\b[^;]*\b{esc}\b"
+    )
+    return bool(re.search(pat, prod_code, re.MULTILINE))
+
+
 def find_stale_impl_refs(root: Path, symbols: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
-    """Verify every `impl_refs` entry (`file::Item` or `file::Type::method`) exists in its target file."""
+    """Verify every `impl_refs` entry (`file::Item` or `file::Type::method`) exists in production code."""
     file_cache: dict[str, str] = {}
     stale: list[tuple[str, str, str]] = []
     for sym in symbols:
@@ -444,13 +547,24 @@ def find_stale_impl_refs(root: Path, symbols: list[dict[str, Any]]) -> list[tupl
             if len(parts) == 1:
                 continue
             if rel_file not in file_cache:
-                file_cache[rel_file] = fpath.read_text(encoding="utf-8", errors="replace")
-            content = file_cache[rel_file]
-            # Check final identifier (function, method, const, struct, enum, variant) is present as a token
-            leaf = parts[-1].split("(")[0].strip()
+                raw_text = fpath.read_text(encoding="utf-8", errors="replace")
+                file_cache[rel_file] = _extract_prod_code(raw_text, is_rust=rel_file.endswith(".rs"))
+            prod_code = file_cache[rel_file]
+            # Validate intermediate `Type::` / `Trait::` / `mod::` qualifiers in production code
+            qual_missing = False
+            for qual in parts[1:-1]:
+                qtok = qual.split("<", 1)[0].strip()
+                if qtok and not re.search(rf"\b{re.escape(qtok)}\b", prod_code):
+                    stale.append((sym_key, ref, f"qualifier_not_found({qtok})"))
+                    qual_missing = True
+                    break
+            if qual_missing:
+                continue
+            # Check final identifier is declared/exported in production code (not comment/test/local var)
+            leaf = parts[-1].split("(")[0].split("<", 1)[0].strip()
             if not leaf or leaf == "*":
                 continue
-            if not re.search(rf"\b{re.escape(leaf)}\b", content):
+            if not _has_decl_or_member(prod_code, leaf):
                 stale.append((sym_key, ref, f"symbol_not_found({leaf})"))
     return stale
 
@@ -470,7 +584,12 @@ def build_inventory(
     stats_by_path: dict[str, ModuleStats] = {}
     modules: list[ModuleStats] = []
     for rec in classifications:
-        p = root / rec["path"]
+        rel = rec.get("path")
+        if not isinstance(rel, str) or not rel.strip() or rel in stats_by_path:
+            continue
+        if len(rel.split("/")) < 3:
+            continue
+        p = root / rel
         if not p.is_file():
             continue
         st = scan_module(root, rec)

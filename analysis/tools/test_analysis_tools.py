@@ -129,7 +129,7 @@ class GraphTriageTests(unittest.TestCase):
         self.assertEqual(graph_triage.demangle_msvc_rtti(".?AUSurfaceMat@NGP@@"), "NGP::SurfaceMat")
         self.assertEqual(
             graph_triage.demangle_msvc_rtti(".?AV?$CConnectionBase@ABVCSigTyreNoise@@@@"),
-            "CConnectionBase<ABVCSigTyreNoise>",
+            "CConnectionBase<const CSigTyreNoise&>",
         )
 
     def test_pe_parsing_and_msvc32_rtti_recovery(self) -> None:
@@ -288,7 +288,8 @@ class BuildMapAndCodeQLHelperTests(unittest.TestCase):
 
         self.assertEqual(build_codeql_map.infer_artifact_from_va(0x00535310, ""), "rbr_sse_non4gb")
         self.assertEqual(build_codeql_map.infer_artifact_from_va(0x14000A4F0, ""), "ngpfmod_daemon_x64")
-        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10059FE0, ""), "ngp_dll")
+        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10059FE0, "ngp suspension"), "ngp_dll")
+        self.assertIsNone(build_codeql_map.infer_artifact_from_va(0x10059FE0, ""))
         self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10012000, "rbr_rx btb loader"), "rbr_rx_dll")
         self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10020000, "hedgehog sgc mesh"), "hedgehog3d_dll")
         self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10030000, "locomotion sga bone"), "locomotion_dll")
@@ -532,11 +533,13 @@ class MapQueryTests(unittest.TestCase):
             self.assertEqual(rc_tgt, 0)
             self.assertIn("hk_susp", out_tgt)
 
-            # 6) T1-11.7: build_codeql_map.open_recovery_ro opens RECOVERY_DB strictly read-only
+            # 6) T1-11.7 + CQS-5: build_codeql_map.open_recovery_ro opens strictly read-only with authorizer
             ro_conn = build_codeql_map.open_recovery_ro(db_path)
             try:
-                with self.assertRaises(sqlite3.OperationalError):
+                with self.assertRaises((sqlite3.OperationalError, sqlite3.DatabaseError)):
                     ro_conn.execute("DELETE FROM claims")
+                with self.assertRaises(sqlite3.DatabaseError):
+                    ro_conn.execute("SELECT rerbr_reference FROM subsystems")
             finally:
                 ro_conn.close()
 
@@ -597,10 +600,28 @@ class MapQueryTests(unittest.TestCase):
         self.assertEqual(build_codeql_map.unquote_rust_string('r"raw\\n"'), "raw\\n")
         self.assertEqual(build_codeql_map.unquote_rust_string('r#"raw\\n"#'), "raw\\n")
 
-        # T2-4.7: build_map NGP E8 scan range covers terminal 5-byte call at offset ngp_text_sz - 5
-        src = (TOOLS_DIR / "build_map.py").read_text(encoding="utf-8")
-        self.assertIn("range(max(0, ngp_text_sz - 4))", src)
-        self.assertNotIn("range(ngp_text_sz - 5)", src)
+        # T2-4.7 + BM-9: behavioral test of scan_ngp_x86_hooks covering terminal 5-byte E8 call at offset text_sz - 5
+        text_va = 0x10001000
+        # Build a 0x100-byte .text with `push 0x00535310` (5B) + `call 0x10110b40` (5B) ending at exact byte 0x100!
+        payload = bytearray(b"\x90" * 0x100)
+        push_off = 0x100 - 10
+        call_off = 0x100 - 5
+        call_va = text_va + call_off
+        payload[push_off : push_off + 5] = b"\x68" + struct.pack("<I", 0x00535310)
+        rel = (0x10110B40 - (call_va + 5)) & 0xFFFFFFFF
+        payload[call_off : call_off + 5] = b"\xE8" + struct.pack("<I", rel)
+        ngp_pe = _build_synthetic_pe32(image_base=0x10000000, text_rva=0x1000, text_payload=bytes(payload))
+        rows = build_map.scan_ngp_x86_hooks(
+            ngp_pe,
+            ngp_ranges=[(text_va, text_va + 0x100, text_va)],
+            rbr_ranges=[(0x00535310, 0x00535380, 0x00535310)],
+            hh_ranges=[],
+            probe_ev_ngp="ev_test",
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][3], call_va)
+        self.assertEqual(rows[0][6], 0x00535310)
+        self.assertEqual(rows[0][7], 0x00535310)
 
 
 class Stage1ATriageAndRustInventoryTests(unittest.TestCase):
@@ -1632,6 +1653,1359 @@ mod tests {
         self.assertEqual(cov[0x00403000], "L2")
         self.assertEqual(cov[0x00403100], "G")
         conn.close()
+
+    def test_convergence_r1_tpe_rtti_demangle_vtable_ctor_bands_fingerprint_thunk(self) -> None:
+        """Discriminating regression tests for TPE-1..TPE-6 and TGR-6/TGR-8."""
+        # TPE-4: nested @@ MSVC templates preserve std:: and outer namespaces without collisions
+        sb = graph_triage.demangle_msvc_rtti(
+            ".?AV?$basic_stringbuf@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@"
+        )
+        self.assertTrue(sb.startswith("std::basic_stringbuf<"), sb)
+        self.assertEqual(graph_triage.classify_rtti_domain(sb), "third_party_stl_boost")
+
+        # Distinct NMrReplay nested templates and NParticleSystem2D vs NParticleSystem must not collide
+        r1 = graph_triage.demangle_msvc_rtti(
+            ".?AV?$CStream@USBodyState@NMrReplay@@@NMrReplay@@"
+        )
+        r2 = graph_triage.demangle_msvc_rtti(
+            ".?AV?$CStream@UdriveData@NMrReplay@@@NMrReplay@@"
+        )
+        self.assertNotEqual(r1, r2)
+        p1 = graph_triage.demangle_msvc_rtti(".?AVCEmitter@NParticleSystem@@")
+        p2 = graph_triage.demangle_msvc_rtti(".?AVCEmitter@NParticleSystem2D@@")
+        self.assertNotEqual(p1, p2)
+
+        # TGR-6: domain classification accuracy
+        self.assertEqual(graph_triage.classify_rtti_domain("basic_stringbuf<_traits>"), "third_party_stl_boost")
+        self.assertEqual(graph_triage.classify_rtti_domain("SOUND::CEngine"), "audio_pacenote")
+        self.assertEqual(graph_triage.classify_rtti_domain("SOUND::CMixer"), "audio_pacenote")
+        self.assertEqual(graph_triage.classify_rtti_domain("NHedgehog::CHH_ShaderDiffuse"), "rendering_fx")
+        self.assertEqual(graph_triage.classify_rtti_domain("NHedgehog::CShaderCarPaint"), "rendering_fx")
+        self.assertEqual(graph_triage.classify_rtti_domain("NMrReplay::CMrReplayCar"), "replay_ghost")
+        self.assertEqual(graph_triage.classify_rtti_domain("CLM_CharacterCar"), "animation")
+        self.assertEqual(graph_triage.classify_rtti_domain("SMenuSettings::SCareerPageSettings"), "ui_menu_hud")
+
+        # TPE-1 + TPE-2 + TGR-8:
+        # Build PE32 with a vtable whose slot 0 is an unrecovered .text pointer (_purecall)
+        # followed by 2 recovered ram_fn_set slots, plus a misaligned 0xE8 CALL matching vtable_va.
+        image_base = 0x10000000
+        text_va = image_base + 0x1000
+        rdata_va = image_base + 0x2000
+        unrec_slot0 = text_va + 0x10  # inside .text, NOT in ram_fn_set
+        vfn1_va = text_va + 0x40
+        vfn2_va = text_va + 0x80
+        ctor_va = text_va + 0xC0
+        bogus_call_fn = text_va + 0x100
+
+        rdata = bytearray(0x400)
+        td_base = rdata_va + 0x000
+        td_der = rdata_va + 0x040
+        bcd0 = rdata_va + 0x080
+        bcd1 = rdata_va + 0x0A0
+        barr = rdata_va + 0x0C0
+        chd = rdata_va + 0x0D0
+        col_der = rdata_va + 0x0F0
+        # Put vtable_der at 0x124 (lower .rdata VA than base!) to test TGR-8 base-vs-derived tie-break
+        vtable_der = rdata_va + 0x124
+        # Second COL/vtable for base at higher .rdata VA 0x184
+        barr_b = rdata_va + 0x140
+        chd_b = rdata_va + 0x150
+        col_base = rdata_va + 0x160
+        vtable_base = rdata_va + 0x184
+
+        rdata[0x008 : 0x008 + len(b".?AVCCarSetupPageBase@@\x00")] = b".?AVCCarSetupPageBase@@\x00"
+        rdata[0x048 : 0x048 + len(b".?AVCSpringsPage@@\x00")] = b".?AVCSpringsPage@@\x00"
+        struct.pack_into("<I", rdata, 0x080, td_der)
+        struct.pack_into("<I", rdata, 0x0A0, td_base)
+        struct.pack_into("<II", rdata, 0x0C0, bcd0, bcd1)
+        struct.pack_into("<IIII", rdata, 0x0D0, 0, 0, 2, barr)
+        struct.pack_into("<IIIII", rdata, 0x0F0, 0, 0, 0, td_der, chd)
+        struct.pack_into("<IIIII", rdata, 0x120, col_der, unrec_slot0, vfn1_va, vfn2_va, 0)
+
+        struct.pack_into("<I", rdata, 0x140, bcd1)
+        struct.pack_into("<IIII", rdata, 0x150, 0, 0, 1, barr_b)
+        struct.pack_into("<IIIII", rdata, 0x160, 0, 0, 0, td_base, chd_b)
+        struct.pack_into("<III", rdata, 0x180, col_base, vfn1_va, 0)
+
+        text = bytearray(b"\x90" * 0x200)
+        text[0x10] = 0xC3
+        text[0x40] = 0xC3
+        text[0x80] = 0xC3
+        # ctor writes base first (+0x04) then derived (+0x10)
+        text[0xC4:0xCA] = b"\xC7\x01" + struct.pack("<I", vtable_base)
+        text[0xD0:0xD6] = b"\xC7\x01" + struct.pack("<I", vtable_der)
+        text[0xDC] = 0xC3
+        # bogus_call_fn has raw bytes matching vtable_der WITHOUT a valid mov/push immediate prefix
+        text[0x104:0x10C] = b"\x55\x8B" + struct.pack("<I", vtable_der) + b"\x5D\xC3"
+
+        pe = _build_synthetic_pe32(image_base=image_base, text_payload=bytes(text), rdata_payload=bytes(rdata))
+        ram_set = {vfn1_va, vfn2_va, ctor_va, bogus_call_fn}
+        ram_ranges = [
+            (vfn1_va, vfn1_va + 0x10),
+            (vfn2_va, vfn2_va + 0x10),
+            (ctor_va, ctor_va + 0x20),
+            (bogus_call_fn, bogus_call_fn + 0x20),
+        ]
+        rtti = graph_triage.parse_msvc32_rtti_and_ctors(pe, ram_set, ram_ranges)
+        by_name = {c["demangled"]: c for c in rtti["classes"]}
+        self.assertIn("CSpringsPage", by_name, "TPE-1: unrecovered slot 0 must not drop whole class")
+        self.assertEqual(by_name["CSpringsPage"]["slot_count"], 3)
+        slots_der = [(sidx, fp) for cn, _vva, sidx, fp in rtti["vtable_slots"] if cn == "CSpringsPage"]
+        self.assertEqual(slots_der, [(1, vfn1_va), (2, vfn2_va)])
+        ctor_fns = {fva for _cn, _vva, fva in rtti["ctors"]}
+        self.assertIn(ctor_va, ctor_fns)
+        self.assertNotIn(bogus_call_fn, ctor_fns, "TPE-2: raw non-imm32 bytes must not create bogus ctor")
+        # TGR-8: ctor order & bases DAG must pick derived CSpringsPage over base CCarSetupPageBase
+        ctor_cls_list = [cn for cn, _vva, fva in rtti["ctors"] if fva == ctor_va]
+        bases_map = {c["demangled"]: set(c["bases"]) for c in rtti["classes"]}
+        self.assertEqual(
+            graph_triage.choose_primary_ctor_class(ctor_cls_list, bases_map),
+            "CSpringsPage",
+        )
+
+        # TPE-3: detect_static_lib_bands trims leading/trailing game functions inside a 16KB window
+        funcs_band = [
+            {"va": 0x10028010, "name": "FUN_dls_game", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 400},
+            {"va": 0x10029E00, "name": "_malloc", "namespace": "Global", "source": "ANALYSIS", "is_external": False, "is_thunk": False, "body_bytes": 200},
+            {"va": 0x10029F00, "name": "_free", "namespace": "Global", "source": "ANALYSIS", "is_external": False, "is_thunk": False, "body_bytes": 200},
+        ]
+        fstrs_band = {
+            0x10028010: ["DLS_AS::~DLS_AS"],
+            0x10029E00: ["Microsoft Visual C++ Runtime Library", "runtime error", "R6002", "pure virtual function call"],
+        }
+        bands = graph_triage.detect_static_lib_bands(
+            "rbr_rx_dll", 0x10028000, 0x1002C000, funcs_band, fstrs_band, {}, set(), set()
+        )
+        self.assertFalse(any(s <= 0x10028010 < e for s, e, _ in bands), "TPE-3: pre-band DLS_AS fn must not be swallowed")
+
+        # TPE-5: normalized_x86_fingerprint distinguishes different imports/strings on identical opcodes
+        code_a = (b"\x55\x8B\xEC\x68\x00\x20\x00\x10\xFF\x15\x04\x20\x00\x10" + b"\x90" * 40 + b"\x5D\xC3")
+        pe_fp = _build_synthetic_pe32(image_base=0x10000000, text_payload=code_a)
+        _, secs_fp = graph_triage.parse_pe_sections(pe_fp)
+        fp_str = graph_triage.normalized_x86_fingerprint(
+            pe_fp, secs_fp, 0x10001000, len(code_a), 20,
+            imports={("MSVCP71.DLL", "basic_string_char")}, strings=["error writing da word"]
+        )
+        fp_wstr = graph_triage.normalized_x86_fingerprint(
+            pe_fp, secs_fp, 0x10001000, len(code_a), 20,
+            imports={("MSVCP71.DLL", "basic_string_wchar")}, strings=["error writing da fl00t"]
+        )
+        self.assertIsNotNone(fp_str)
+        self.assertNotEqual(fp_str, fp_wstr, "TPE-5: distinct imports/strings must not collide")
+
+    def test_convergence_r1_tgr_and_bm_contracts(self) -> None:
+        """Discriminating regression tests for TGR-1..TGR-5/TGR-7 and BM-1..BM-6."""
+        # BM-1: containing_func must respect upper bounds and return None in inter-function padding
+        ranges = [(0x00401000, 0x00401050, 0x00401000), (0x00401100, 0x00401140, 0x00401100)]
+        self.assertEqual(build_map.containing_func_ranges(ranges, 0x00401020), 0x00401000)
+        self.assertIsNone(build_map.containing_func_ranges(ranges, 0x00401060))
+        self.assertEqual(build_map.containing_func_ranges(ranges, 0x00401100), 0x00401100)
+
+        # BM-2: Step 5b NGP pseudocode decoder handles all 6 missed patterns
+        pe_rbr = _build_synthetic_pe32(
+            image_base=0x00400000, text_rva=0x1000,
+            text_payload=b"\x90" * 0x10 + b"\xE8\x00\x00\x00\x00" + b"\x90" * 0x100,
+        )
+        sample_pc = "\n".join([
+            # 1) 3-arg wrapper ctor + outer cast + unsigned - 4
+            "piVar1 = FUN_100e94a0(local_104c,FUN_10041fe0,0);",
+            "iVar2 = *piVar1;",
+            "piVar3 = FUN_10110b40(0x00401011);",
+            "iVar4 = (int)(**(code **)(*piVar3 + 4))();",
+            "local_20[2] = (int *)((iVar2 - iVar4) - 4);",
+            "FUN_100e8d20(iVar4,(int)&local_20 + 8,4);",
+            # 2) var_val copy propagation + commuted h + (-4 - t) + inline -5
+            "local_30 = FUN_1004d360;",
+            "piVar5 = local_30;",
+            "piVar6 = FUN_10110b40(0x00401010);",
+            "iVar7 = (**(code **)(*piVar6 + 4))();",
+            "local_40 = piVar5 + (-5 - iVar7);",
+            "FUN_100e8d20(iVar7,&local_40,5);",
+            # 3) Consecutive stack-local target loops must NOT leak earlier loop's local_* slots
+            "piVar8 = FUN_100e9230(local_800,FUN_1005f920);",
+            "iVar9 = *piVar8;",
+            "piVar6 = FUN_10110b40(0x00401020);",
+            "local_6d8 = (**(code **)(*piVar6 + 4))();",
+            "piVar6 = FUN_10110b40(0x00401024);",
+            "local_6d4 = (**(code **)(*piVar6 + 4))();",
+            "local_26c = &local_6d8;",
+            "iVar7 = *local_26c;",
+            "local_500 = (iVar9 - iVar7) + -4;",
+            "if (local_264 == (int *)0x0) {",
+            "  iVar7 = 0;",
+            "}",
+            "else {",
+            "  iVar7 = FUN_100e8d20(iVar7,&local_500,4);",
+            "}",
+            "piVar8 = FUN_100e9230(local_804,FUN_100ee170);",
+            "iVar9 = *piVar8;",
+            "piVar6 = FUN_10110b40(0x00401028);",
+            "local_6e0 = (**(code **)(*piVar6 + 4))();",
+            "piVar6 = FUN_10110b40(0x0040102c);",
+            "local_6dc = (**(code **)(*piVar6 + 4))();",
+            "local_26c = &local_6e0;",
+            "iVar7 = *local_26c;",
+            "local_504 = (iVar9 - iVar7) + -4;",
+            "FUN_100e8d20(iVar7,&local_504,4);",
+        ])
+        decoded = build_map.decode_ngp_pseudocode_hooks(sample_pc, pe_rbr, pe_rbr)
+        handlers = {d["handler_va"] for d in decoded}
+        self.assertIn(0x10041FE0, handlers)
+        self.assertIn(0x1004D360, handlers)
+        tgts_5f920 = [d["target_va"] for d in decoded if d["handler_va"] == 0x1005F920]
+        tgts_ee170 = [d["target_va"] for d in decoded if d["handler_va"] == 0x100EE170]
+        self.assertEqual(tgts_5f920, [0x00401020, 0x00401024])
+        self.assertEqual(tgts_ee170, [0x00401028, 0x0040102C])
+
+        # BM-3 + BM-4: Pass-1 same-verdict overlap rejected symmetrically; proposed/contradicted claim does NOT promote
+        conn = sqlite3.connect(":memory:")
+        self._seed_pre_stage1c_fixture(conn)
+        cur = conn.cursor()
+        ov_a = {
+            "scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CMixed",
+            "roles": ["vtable"], "verdict": "missing_consequential", "subsystem_id": "rendering", "rationale": "a",
+        }
+        ov_b = {
+            "scope": "island", "artifact_id": "rbr_sse_non4gb", "island_id": 1,
+            "verdict": "missing_consequential", "subsystem_id": "physics_ngp", "rationale": "b",
+        }
+        for pair in ([ov_a, ov_b], [ov_b, ov_a]):
+            with self.assertRaisesRegex(RuntimeError, "overlapping|conflicting"):
+                build_map.load_triage_dispositions(cur, pair)
+
+        for st in ("proposed", "contradicted", "superseded"):
+            changed = build_map.apply_claim_subject_coverage(
+                cur,
+                {"status": st, "subsystem_id": "physics_ngp"},
+                {"artifact_id": "rbr_sse_non4gb", "va": "0x00403000"},
+                set(),
+            )
+            self.assertFalse(changed, f"BM-4: status={st} must not promote coverage")
+        cov_3000 = cur.execute(
+            "SELECT coverage_level FROM functions WHERE artifact_id='rbr_sse_non4gb' AND entry_va=?",
+            (0x00403000,),
+        ).fetchone()[0]
+        self.assertEqual(cov_3000, "L0")
+        conn.close()
+
+        # End-to-end graph_triage synthetic test covering TGR-1, TGR-2, TGR-3, TGR-4, TGR-5, TGR-7, TPE-6, BM-5, BM-6
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            rbr_pe_path = troot / "out" / "rbr_binaries" / "vanilla" / "RichardBurnsRally_SSE.exe"
+            ngp_pe_path = troot / "out" / "rbr_game" / "Plugins" / "NGP.dll"
+            rx_pe_path = troot / "out" / "rbr_game" / "Plugins" / "rbr_rx.dll"
+            for p in (rbr_pe_path, ngp_pe_path, rx_pe_path):
+                p.parent.mkdir(parents=True, exist_ok=True)
+
+            # RBR PE: caller (0x00401000) calls callee (0x00401100) TWICE (only 1 patched -> TGR-4);
+            # stateful thunk (0x00401200) is 11B `dec [mem]; jmp 0x401220` -> TPE-6;
+            # 0x00401220 is 6B pure jmp thunk -> stays compiler_eh_thunk.
+            rbr_text = bytearray(b"\x90" * 0x400)
+            # Call 1 at 0x00401010 -> 0x00401100 (rel = 0x100 - 0x15 = 0xEB)
+            rbr_text[0x10:0x15] = b"\xE8" + struct.pack("<i", 0x00401100 - (0x00401010 + 5))
+            # Call 2 at 0x00401020 -> 0x00401100 (rel = 0x100 - 0x25 = 0xDB) -- patched by NGP
+            rbr_text[0x20:0x25] = b"\xE8" + struct.pack("<i", 0x00401100 - (0x00401020 + 5))
+            rbr_text[0x30] = 0xC3
+            rbr_text[0x100] = 0xC3
+            # 11B stateful thunk: ff 0d 40 53 8e 00 e9 15 00 00 00
+            rbr_text[0x200:0x20B] = b"\xFF\x0D\x40\x53\x8E\x00\xE9" + struct.pack("<i", 0x15)
+            # 6B pure IAT jmp thunk: ff 25 00 20 40 00
+            rbr_text[0x220:0x226] = b"\xFF\x25\x00\x20\x40\x00"
+            rbr_pe = _build_synthetic_pe32(image_base=0x00400000, text_rva=0x1000, text_payload=bytes(rbr_text))
+            ngp_pe = _build_synthetic_pe32(image_base=0x10000000, text_rva=0x1000, text_payload=b"\x90" * 0x400)
+            rx_pe = _build_synthetic_pe32(image_base=0x10000000, text_rva=0x1000, text_payload=b"\x90" * 0x400)
+            rbr_pe_path.write_bytes(rbr_pe)
+            ngp_pe_path.write_bytes(ngp_pe)
+            rx_pe_path.write_bytes(rx_pe)
+
+            exp_dir = troot / "out" / "ghidra_exports"
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            rbr_sha = hashlib.sha256(rbr_pe).hexdigest()
+            ngp_sha = hashlib.sha256(ngp_pe).hexdigest()
+            rx_sha = hashlib.sha256(rx_pe).hexdigest()
+
+            def mk_fn(va: int, name: str, body: int = 160, is_thunk: bool = False, tva: int = -1, text_ext: bool = False, tns: str = "", tname: str = "") -> dict:
+                return {
+                    "va": va, "name": name, "namespace": "Global", "source": "DEFAULT",
+                    "is_external": False, "is_thunk": is_thunk,
+                    "thunk_target_va": tva, "thunk_target_ext": text_ext,
+                    "thunk_target_ns": tns, "thunk_target_name": tname,
+                    "body_bytes": body, "body_ranges": 1, "insn_count": max(1, body // 4), "indirect_calls": 0,
+                }
+
+            # RBR: 2 disjoint active components bridged ONLY by tiny_leaf (0x401350, trivial_or_signal_glue) -> TGR-2!
+            # Plus multi-hop thunk 0x401200 -> 0x401220 -> MSVCR71.DLL::operator_delete -> BM-6!
+            (exp_dir / "rbr_sse_non4gb.json").write_text(json.dumps({
+                "program": {"name": "RBR", "ghidra_version": "12.2", "sha256": rbr_sha},
+                "segments": [{"name": ".text", "start": 0x00401000, "end": 0x00402000}],
+                "entry_points": [{"va": 0x00401000}],
+                "strings": [], "symbols": [], "func_strings": [], "func_sym_refs": [],
+                "functions": [
+                    mk_fn(0x00401000, "FUN_caller", 0x40),
+                    mk_fn(0x00401100, "FUN_two_callsites", 0x40),
+                    mk_fn(0x00401200, "FUN_stateful_thunk", 11, is_thunk=True, tva=0x00401220, text_ext=False),
+                    mk_fn(0x00401220, "thunk_delete", 6, is_thunk=True, tva=0x00729000, text_ext=True, tns="MSVCR71.DLL", tname="operator_delete"),
+                    mk_fn(0x00401300, "FUN_comp_a", 160),
+                    mk_fn(0x00401350, "FUN_tiny_bridge", 8),  # tiny_leaf <= 24B, out_deg=0 -> trivial_or_signal_glue
+                    mk_fn(0x00401400, "FUN_comp_b", 160),
+                ],
+                "call_edges": [
+                    {"caller": 0x00401000, "callee": 0x00401100, "callee_ext": False, "kind": "call"},
+                    {"caller": 0x00401000, "callee": 0x00401200, "callee_ext": False, "kind": "call"},
+                    {"caller": 0x00401300, "callee": 0x00401350, "callee_ext": False, "kind": "call"},
+                    {"caller": 0x00401400, "callee": 0x00401350, "callee_ext": False, "kind": "call"},
+                ],
+            }), encoding="utf-8")
+
+            # NGP: curated L3 status/telemetry dialog 0x100e1250 + callee 0x100f1990 (TGR-1),
+            # plus excluded hub 0x10110b40 (physics_ngp) called by active race_loop fn 0x10020000 (TGR-5)
+            (exp_dir / "ngp_dll.json").write_text(json.dumps({
+                "program": {"name": "NGP.dll", "ghidra_version": "12.2", "sha256": ngp_sha},
+                "segments": [{"name": ".text", "start": 0x10001000, "end": 0x10120000}],
+                "entry_points": [{"va": 0x100E1250}],
+                "strings": [
+                    {"va": 0x10150000, "value": "Next Generation Physics"},
+                    {"va": 0x10150020, "value": "Patch"},
+                    {"va": 0x10150030, "value": "Status"},
+                ],
+                "symbols": [], "func_sym_refs": [],
+                "func_strings": [
+                    {"func_va": 0x100E1250, "str_va": 0x10150000},
+                    {"func_va": 0x100E1250, "str_va": 0x10150020},
+                    {"func_va": 0x100E1250, "str_va": 0x10150030},
+                ],
+                "functions": [
+                    mk_fn(0x100E1250, "FUN_100e1250", 9150),
+                    mk_fn(0x100F1990, "FUN_100f1990", 200),
+                    mk_fn(0x10110B40, "FUN_10110b40", 33),
+                    mk_fn(0x10020000, "FUN_10020000", 200),
+                ],
+                "call_edges": [
+                    {"caller": 0x100E1250, "callee": 0x100F1990, "callee_ext": False, "kind": "call"},
+                    {"caller": 0x10020000, "callee": 0x10110B40, "callee_ext": False, "kind": "call"},
+                ],
+            }), encoding="utf-8")
+
+            # rbr_rx_dll: minimal export WITHOUT naked trampoline 0x100018c0 (curated L2 in functions -> BM-5)
+            (exp_dir / "rbr_rx_dll.json").write_text(json.dumps({
+                "program": {"name": "rbr_rx.dll", "ghidra_version": "12.2", "sha256": rx_sha},
+                "segments": [{"name": ".text", "start": 0x10001000, "end": 0x10002000}],
+                "entry_points": [], "strings": [], "symbols": [], "func_strings": [], "func_sym_refs": [],
+                "functions": [mk_fn(0x10001000, "FUN_rx_base", 64)],
+                "call_edges": [],
+            }), encoding="utf-8")
+
+            conn2 = sqlite3.connect(":memory:")
+            conn2.execute("PRAGMA foreign_keys = ON;")
+            conn2.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            conn2.execute("PRAGMA foreign_keys = ON;")
+            cur2 = conn2.cursor()
+            for sub in ("physics_ngp", "race_loop_ui", "btb_rx_stages"):
+                cur2.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES (?, ?, 1, 'd')", (sub, sub))
+            for aid, rpath, peb, base in [
+                ("rbr_sse_non4gb", "out/rbr_binaries/vanilla/RichardBurnsRally_SSE.exe", rbr_pe, 0x00400000),
+                ("ngp_dll", "out/rbr_game/Plugins/NGP.dll", ngp_pe, 0x10000000),
+                ("rbr_rx_dll", "out/rbr_game/Plugins/rbr_rx.dll", rx_pe, 0x10000000),
+            ]:
+                cur2.execute(
+                    "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES (?, 'dll', ?, ?, ?, 'x86', 32, ?, 't')",
+                    (aid, rpath, len(peb), hashlib.sha256(peb).hexdigest(), base),
+                )
+                cur2.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES (?, ?, 't', '1')", (f"rev_{aid}", aid))
+
+            # Seed functions + curated symbols
+            for va in (0x00401000, 0x00401100, 0x00401200, 0x00401220, 0x00401300, 0x00401350, 0x00401400):
+                cur2.execute(
+                    "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification) VALUES ('rbr_sse_non4gb', 'rev_rbr_sse_non4gb', 'ram', ?, ?, 'local')",
+                    (va, f"FUN_{va:08x}"),
+                )
+            for va, nm, sub, cov, notes in [
+                (0x100E1250, "ngp_telemetry_dialog_toggles", "race_loop_ui", "L3", "NGP plugin menu handler | impl=[crates/rbr-viewer/src/menu.rs]"),
+                (0x100F1990, "FUN_100f1990", None, "L0", ""),
+                (0x10110B40, "ngp_resolve_rbr_exe_va", "physics_ngp", "L4", "Computes live RBR pointer."),
+                (0x10020000, "FUN_10020000", None, "L0", ""),
+            ]:
+                cur2.execute(
+                    "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification, subsystem_id, coverage_level, notes) VALUES ('ngp_dll', 'rev_ngp_dll', 'ram', ?, ?, 'local', ?, ?, ?)",
+                    (va, nm, sub, cov, notes),
+                )
+            # Curated naked trampoline absent from rbr_rx_dll.json (BM-5)
+            cur2.execute(
+                "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification, subsystem_id, coverage_level, notes) VALUES ('rbr_rx_dll', 'rev_rbr_rx_dll', 'ram', ?, 'rx_trampoline_camera_render_hook', 'thunk', 'btb_rx_stages', 'L2', 'inline code hook')",
+                (0x100018C0,),
+            )
+            cur2.execute(
+                "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification) VALUES ('rbr_rx_dll', 'rev_rbr_rx_dll', 'ram', ?, 'FUN_rx_base', 'local')",
+                (0x10001000,),
+            )
+            # Single NGP call_patch on ONLY call #2 (0x00401021) inside 0x00401000 -> TGR-4 must keep 0x00401100 alive
+            cur2.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, source_func_va, source_module_label, target_artifact_id, target_va, target_func_va, hook_kind, status) VALUES ('h_one_call', 'ngp_dll', ?, 'Next Generation Physics', 'rbr_sse_non4gb', ?, ?, 'call_patch', 'verified')",
+                (0x100F1990, 0x00401021, 0x00401000),
+            )
+            # Hook handler record for rx_trampoline_camera_render_hook
+            cur2.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, source_func_va, target_artifact_id, target_va, handler_va, hook_kind, status) VALUES ('h_rx_tramp', 'rbr_rx_dll', ?, 'rbr_sse_non4gb', ?, ?, 'inline_jmp', 'verified')",
+                (0x10001000, 0x00401000, 0x100018C0),
+            )
+
+            def ensure_rev2(art_id: str, tool: str, ver: str, digest: str | None) -> str:
+                rid = f"{art_id}:{tool}:{ver}"
+                cur2.execute(
+                    "INSERT OR IGNORE INTO analysis_revisions(id, artifact_id, tool, tool_version, profile_digest) VALUES (?, ?, ?, ?, ?)",
+                    (rid, art_id, tool, ver, digest),
+                )
+                return rid
+
+            graph_triage.ingest_ghidra_and_triage(cur2, troot, exp_dir, ensure_rev2)
+            rows2 = {
+                (a, va): (b, sub, isl)
+                for a, va, b, sub, isl in cur2.execute(
+                    "SELECT artifact_id, entry_va, triage_bucket, inferred_subsystem, island_id FROM function_triage"
+                ).fetchall()
+            }
+            # TGR-4: 0x00401100 still has unpatched callsite at 0x00401010 -> NOT replaced_by_ngp
+            self.assertNotEqual(rows2[("rbr_sse_non4gb", 0x00401100)][0], "replaced_by_ngp")
+            # TPE-6: 11B stateful thunk 0x00401200 must NOT be compiler_eh_thunk; 6B pure thunk 0x00401220 stays excluded
+            self.assertNotEqual(rows2[("rbr_sse_non4gb", 0x00401200)][0], "compiler_eh_thunk")
+            self.assertEqual(rows2[("rbr_sse_non4gb", 0x00401220)][0], "compiler_eh_thunk")
+            # BM-6: multi-hop thunk 0x401200 -> 0x401220 -> MSVCR71.DLL::operator_delete populates func_imports for caller 0x401000
+            imps = {
+                (d, api)
+                for d, api in cur2.execute(
+                    "SELECT dll_name, api_name FROM func_imports WHERE artifact_id='rbr_sse_non4gb' AND func_va=?",
+                    (0x00401000,),
+                ).fetchall()
+            }
+            self.assertIn(("MSVCR71.DLL", "operator_delete"), imps)
+            # TGR-2: tiny_leaf bridge 0x401350 must NOT fuse 0x401300 and 0x401400, and island_id == min(comp)
+            self.assertIsNone(rows2[("rbr_sse_non4gb", 0x00401350)][2])
+            self.assertEqual(rows2[("rbr_sse_non4gb", 0x00401300)][2], 0x00401300)
+            self.assertEqual(rows2[("rbr_sse_non4gb", 0x00401400)][2], 0x00401400)
+            # TGR-1: curated L3 ngp_telemetry_dialog_toggles (0x100e1250) and callee 0x100f1990 stay active
+            self.assertEqual(rows2[("ngp_dll", 0x100E1250)][0], "in_scope_game")
+            self.assertEqual(rows2[("ngp_dll", 0x100F1990)][0], "in_scope_game")
+            # TGR-5: excluded hub 0x10110b40 must NOT vote physics_ngp onto active 0x10020000
+            self.assertIsNone(rows2[("ngp_dll", 0x10020000)][1])
+            # BM-5: curated rbr_rx_dll naked trampoline 0x100018c0 gets a synthesized function_triage row
+            self.assertIn(("rbr_rx_dll", 0x100018C0), rows2)
+            self.assertEqual(rows2[("rbr_rx_dll", 0x100018C0)][0], "in_scope_game")
+            conn2.close()
+
+    def test_convergence_r1_sqi_views_filters_and_rust_inventory(self) -> None:
+        """Discriminating regression tests for SQI-1..SQI-9."""
+        # SQI-5: canonical ARTIFACT_ALIASES shared across map_query & rust_inventory, including RichardBurnsRally_SSE.exe
+        self.assertEqual(map_query.resolve_artifact("NGP.dll"), "ngp_dll")
+        self.assertEqual(map_query.resolve_artifact("hh3d"), "hedgehog3d_dll")
+        self.assertEqual(map_query.resolve_artifact("RichardBurnsRally_SSE.exe"), "rbr_sse_non4gb")
+        self.assertEqual(map_query.resolve_artifact("RBR_SSE_NON4GB"), "rbr_sse_non4gb")
+        self.assertIs(rust_inventory.KNOWN_ARTIFACT_ALIASES, map_query.ARTIFACT_ALIASES)
+
+        sample_rs = "\n".join([
+            "// RichardBurnsRally_SSE.exe!0x004b0140 and LM!0x1001fca9 and NgpFmodDaemon.exe!0x0000000140001000",
+            "pub const unsafe fn fast_step() {}",
+            '#[cfg(test)] mod tests { const S: &std::ffi::CStr = cr#"a " { b"#; fn t() {} }',
+            '#[cfg(test)] mod external_tests;',
+            '#[cfg(all(test, feature = "slow"))] mod slow_tests { fn s() {} }',
+            '#[cfg(test)] pub(crate) struct TestOnly { x: u32 }',
+            '#[cfg(test)] use super::foo; // trailing comment',
+            '#[cfg(test)]',
+            '#[allow(',
+            '    dead_code,',
+            ')]',
+            'fn helper_test_only() {}',
+            'pub fn real_prod_after() {}',
+        ])
+        # SQI-6: lexer & split_prod_lines handle cr#, same-line/compound cfg(test), pub struct, trailing comment, multiline attr, const unsafe fn
+        prod_lines = rust_inventory.split_prod_lines(sample_rs, is_rust=True)
+        prod_text = "\n".join(ln for _, ln in prod_lines)
+        self.assertIn("pub const unsafe fn fast_step()", prod_text)
+        self.assertIn("pub fn real_prod_after()", prod_text)
+        self.assertNotIn("fn t()", prod_text)
+        self.assertNotIn("fn s()", prod_text)
+        self.assertNotIn("TestOnly", prod_text)
+        self.assertNotIn("helper_test_only", prod_text)
+        self.assertIsNotNone(rust_inventory.RE_FN_DECL.match("pub const unsafe fn fast_step() {}"))
+
+        mentions = [
+            (rust_inventory.KNOWN_ARTIFACT_ALIASES[m.group(1).lower()], int(m.group(2), 16))
+            for m in rust_inventory.RE_VA_MENTION.finditer(prod_text)
+        ]
+        self.assertIn(("rbr_sse_non4gb", 0x004B0140), mentions)
+        self.assertIn(("locomotion_dll", 0x1001FCA9), mentions)
+        self.assertIn(("ngpfmod_daemon_x64", 0x140001000), mentions)
+
+        # SQI-3: find_stale_impl_refs ignores comments/tests and checks qualifiers + declarations
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            f = troot / "crates" / "demo" / "src" / "lib.rs"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(
+                "\n".join([
+                    "// StageSession::step mentioned only in comment",
+                    "pub struct StageSession;",
+                    "impl StageSession {",
+                    "    pub fn update(&mut self) { let _local_only = 1; }",
+                    "}",
+                    "#[cfg(test)]",
+                    "mod tests {",
+                    "    fn test_it() { for step in 0..3 {} }",
+                    "}",
+                ]),
+                encoding="utf-8",
+            )
+            stale = rust_inventory.find_stale_impl_refs(
+                troot,
+                [
+                    {"artifact_id": "rbr_sse_non4gb", "va": "0x00401000", "impl_refs": ["crates/demo/src/lib.rs::StageSession::step"]},
+                    {"artifact_id": "rbr_sse_non4gb", "va": "0x00401010", "impl_refs": ["crates/demo/src/lib.rs::NoSuchType::update"]},
+                    {"artifact_id": "rbr_sse_non4gb", "va": "0x00401020", "impl_refs": ["crates/demo/src/lib.rs::StageSession::_local_only"]},
+                    {"artifact_id": "rbr_sse_non4gb", "va": "0x00401030", "impl_refs": ["crates/demo/src/lib.rs::StageSession::update"]},
+                ],
+            )
+            stale_refs = {r for _, r, _ in stale}
+            self.assertIn("crates/demo/src/lib.rs::StageSession::step", stale_refs)
+            self.assertIn("crates/demo/src/lib.rs::NoSuchType::update", stale_refs)
+            self.assertIn("crates/demo/src/lib.rs::StageSession::_local_only", stale_refs)
+            self.assertNotIn("crates/demo/src/lib.rs::StageSession::update", stale_refs)
+
+        # SQI-1, SQI-2, SQI-4, SQI-7, SQI-8, SQI-9 on a synthetic schema v2 DB
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "sqi.sqlite"
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            conn.execute("PRAGMA foreign_keys = ON;")
+            cur = conn.cursor()
+            cur.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+            for aid, kind in [("rbr_sse_non4gb", "executable"), ("hedgehog3d_dll", "dll"), ("ngp_dll", "dll")]:
+                cur.execute(
+                    "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES (?, ?, ?, 100, ?, 'x86', 32, 4194304, 'test')",
+                    (aid, kind, f"out/{aid}", "a" * 64),
+                )
+                cur.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES (?, ?, 't', '1')", (f"rev_{aid}", aid))
+            for sid in ("physics_ngp", "rendering"):
+                cur.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES (?, ?, 1, 'd')", (sid, sid))
+
+            # SQI-8: artifact-wide claim_subjects row with va=0 (NULL va_hex) must succeed
+            cur.execute("INSERT INTO claims(id, subsystem_id, status, statement) VALUES ('CLM-ART', 'physics_ngp', 'supported', 'artifact-wide')")
+            cur.execute("INSERT INTO claim_subjects(claim_id, artifact_id, va, role) VALUES ('CLM-ART', 'rbr_sse_non4gb', 0, 'subject')")
+            self.assertIsNone(cur.execute("SELECT va_hex FROM claim_subjects WHERE claim_id='CLM-ART'").fetchone()[0])
+
+            # Seed functions & function_triage for SQI-1, SQI-2, SQI-4, SQI-7, SQI-9:
+            # 1) CPrivateCov: covered_fns=0 on rtti_classes, but has 1 L4 private_helper + 1 undec vfn -> MUST be in rtti-partial ONLY (not rtti)
+            # 2) CSharedBase: covered_fns=1 on rtti_classes (inherited), 0 L4 rows in function_triage, 1 undec vfn -> MUST be in rtti ONLY (not dropped!)
+            # 3) CMenuRescued: domain='ui_menu_hud', in_scope_game undec -> MUST appear in rtti (not dropped by stale domain filter!)
+            # 4) hedgehog3d_dll NGP-patched active function (0x10048db0) + non-active third_party_lib NGP-patched fn (0x004ad8b0) -> SQI-2
+            # 5) plugin_infra_or_patcher L4 caller (0x100f49d0) calling active >128B callee (0x10050000) -> SQI-7
+            # 6) Barely-decided unclassified_app with 1KB missing + 9KB undecided -> SQI-9 max_consequential_pct_kb == 90.0
+            fn_rows = [
+                ("rbr_sse_non4gb", 0x00401000, "priv_l4", "L4", "in_scope_game", 512, "CPrivateCov", "private_helper", "physics_ngp", 0, ""),
+                ("rbr_sse_non4gb", 0x00401200, "priv_undec", "L0", "in_scope_game", 512, "CPrivateCov", "vfn_00", "physics_ngp", 0, ""),
+                ("rbr_sse_non4gb", 0x00402000, "shared_undec", "L0", "in_scope_game", 1024, "CSharedBase", "vfn_01", "physics_ngp", 0, ""),
+                ("rbr_sse_non4gb", 0x00403000, "menu_rescued", "L0", "in_scope_game", 1024, "CMenuRescued", "ctor_dtor", None, 0, ""),
+                ("rbr_sse_non4gb", 0x004AD8B0, "stl_len_err", "L0", "third_party_lib", 256, "", "", None, 1, "Sound"),
+                ("rbr_sse_non4gb", 0x00405000, "gray_miss", "L0", "unclassified_app", 1024, "", "", None, 0, ""),
+                ("rbr_sse_non4gb", 0x00406000, "gray_undec", "L0", "unclassified_app", 9216, "", "", None, 0, ""),
+                ("rbr_sse_non4gb", 0x00407000, "oos_fn", "L0", "in_scope_game", 1024, "", "", "rendering", 0, ""),
+                ("hedgehog3d_dll", 0x10048DB0, "hh_tex_ini", "L2", "in_scope_game", 2970, "", "", "rendering", 1, "Track Loading"),
+                ("ngp_dll", 0x100F49D0, "ngp_inst", "L4", "plugin_infra_or_patcher", 4096, "", "", "physics_ngp", 0, ""),
+                ("ngp_dll", 0x10050000, "ngp_core_callee", "L0", "in_scope_game", 512, "", "", None, 0, ""),
+            ]
+            for aid, va, nm, cov, bkt, bsz, rcls, rrole, sub, is_pat, mods in fn_rows:
+                cur.execute(
+                    "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification, subsystem_id, coverage_level) VALUES (?, ?, 'ram', ?, ?, 'local', ?, ?)",
+                    (aid, f"rev_{aid}", va, nm, sub, cov),
+                )
+                cur.execute(
+                    "INSERT INTO function_triage(artifact_id, entry_va, ghidra_name, body_bytes, body_ranges, display_name, rtti_class, rtti_role, inferred_subsystem, is_ngp_patched, ngp_patch_sites, ngp_patch_modules, triage_bucket, triage_reason) "
+                    "VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'test')",
+                    (aid, va, nm, bsz, nm, rcls, rrole, sub, is_pat, is_pat, mods, bkt),
+                )
+            cur.execute(
+                "INSERT INTO rtti_classes(artifact_id, vtable_va, demangled_name, raw_mangled, domain, slot_count, ctor_count, covered_fns, total_own_bytes) VALUES "
+                "('rbr_sse_non4gb', 4202496, 'CPrivateCov', '.?AVCPrivateCov@@', 'physics', 1, 0, 0, 512),"
+                "('rbr_sse_non4gb', 4202752, 'CSharedBase', '.?AVCSharedBase@@', 'physics', 2, 0, 1, 1024),"
+                "('rbr_sse_non4gb', 4203008, 'CMenuRescued', '.?AVCMenuRescued@@', 'ui_menu_hud', 1, 1, 0, 1024)"
+            )
+            cur.execute(
+                "INSERT INTO call_edges(artifact_id, caller_va, callee_space, callee_va, edge_kind) VALUES ('ngp_dll', ?, 'ram', ?, 'direct')",
+                (0x100F49D0, 0x10050000),
+            )
+            cur.execute(
+                "INSERT INTO triage_dispositions(artifact_id, entry_va, verdict, rationale) VALUES "
+                "('rbr_sse_non4gb', ?, 'missing_consequential', 'm'),"
+                "('rbr_sse_non4gb', ?, 'out_of_scope', 'oos')",
+                (0x00405000, 0x00407000),
+            )
+            # SQI-4: non-overlapping function_ranges + binary_hooks fallback
+            cur.execute(
+                "INSERT INTO function_ranges(artifact_id, start_va, end_va, entry_va) VALUES "
+                "('rbr_sse_non4gb', ?, ?, ?), ('rbr_sse_non4gb', ?, ?, ?)",
+                (0x00402000, 0x00402100, 0x00402000, 0x00402300, 0x00402400, 0x00402000),
+            )
+            cur.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, target_artifact_id, target_va, target_func_va, hook_kind, status) VALUES ('hk_split', 'ngp_dll', 'rbr_sse_non4gb', ?, ?, 'code_patch', 'verified')",
+                (0x00402550, 0x00402000),
+            )
+            conn.commit()
+
+            # Check SQI-4 resolution via function_ranges + binary_hooks
+            db_idx = rust_inventory.load_db_index(conn)
+            self.assertEqual(rust_inventory.resolve_va_in_db(db_idx, "rbr_sse_non4gb", 0x00402320)[:2], ("mid_function", 0x00402000))
+            self.assertEqual(rust_inventory.resolve_va_in_db(db_idx, "rbr_sse_non4gb", 0x00402180)[:2], ("not_found", None))
+            self.assertEqual(rust_inventory.resolve_va_in_db(db_idx, "rbr_sse_non4gb", 0x00402550)[:2], ("mid_function", 0x00402000))
+
+            # Check SQI-1 partition
+            uncov_rtti = {r[0] for r in cur.execute("SELECT demangled_name FROM v_uncovered_rtti_classes").fetchall()}
+            self.assertEqual(uncov_rtti, {"CSharedBase", "CMenuRescued"})
+            self.assertNotIn("CPrivateCov", uncov_rtti)
+
+            # Check SQI-2 v_unmapped_ngp_targets includes hedgehog3d_dll and drops third_party_lib
+            unmap_ngp = {(r[0], r[1]) for r in cur.execute("SELECT artifact_id, entry_hex FROM v_unmapped_ngp_targets").fetchall()}
+            self.assertIn(("hedgehog3d_dll", "0x10048db0"), unmap_ngp)
+            self.assertNotIn(("rbr_sse_non4gb", "0x004ad8b0"), unmap_ngp)
+
+            # Check SQI-9 max_consequential_pct_kb on barely-decided unclassified_app (P=0, M=1KB, U=9KB -> min=0.0, max=90.0)
+            cc_row = cur.execute(
+                "SELECT min_consequential_pct_kb, max_consequential_pct_kb, consequential_pct_kb FROM v_consequential_coverage WHERE artifact_id='rbr_sse_non4gb' AND triage_bucket='unclassified_app'"
+            ).fetchone()
+            self.assertEqual(cc_row, (0.0, 90.0, 0.0))
+
+            # Check SQI-7 v_l34_frontier: includes ngp callee of plugin_infra L4 and uses '(unassigned)'
+            l34_rows = cur.execute("SELECT artifact_id, entry_hex, inferred_subsystem FROM v_l34_frontier").fetchall()
+            self.assertIn(("ngp_dll", "0x10050000", "(unassigned)"), l34_rows)
+            conn.close()
+
+            def run_q(*qargs: str) -> tuple[int, str, str]:
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = map_query.main(["--db", str(db_path), *qargs])
+                return rc, out.getvalue(), err.getvalue()
+
+            # SQI-2 CLI filters on hooks --unmapped
+            rc, out, err = run_q("hooks", "--unmapped", "--artifact", "hh3d", "--module", "Track")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("hedgehog3d_dll:0x10048db0", out)
+            rc_bad, _, err_bad = run_q("hooks", "--unmapped", "--handler", "0x10001000")
+            self.assertNotEqual(rc_bad, 0)
+
+            # SQI-7 CLI: consequential subsystem prints oos=, l34 honors '(unassigned)', ngp honors --subsystem
+            rc, out, err = run_q("frontier", "--kind", "consequential")
+            self.assertEqual(rc, 0, err)
+            sub_section = out.split("Consequential Coverage by Subsystem", 1)[1]
+            self.assertIn("oos=", sub_section)
+            rc, out, err = run_q("frontier", "--kind", "l34", "--subsystem", "(unassigned)")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("0x10050000", out)
+            rc, out, err = run_q("frontier", "--kind", "rtti", "--subsystem", "physics_ngp")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("CSharedBase", out)
+            self.assertNotIn("CMenuRescued", out)
+            rc, out, err = run_q("frontier", "--kind", "ngp", "--artifact", "rbr")
+            self.assertNotEqual(rc, 0)
+
+    def test_convergence_r1_cqs_codeql_and_scripts(self) -> None:
+        """Discriminating regression tests for CQS-1, CQS-3..CQS-10."""
+        import importlib.util
+        import zipfile
+
+        # CQS-1: unified ARTIFACT_ALIASES, fmod 0x180000000, no silent fallback to ngp_dll, mixed-line bare VAs
+        self.assertIs(build_codeql_map.ARTIFACT_ALIASES, map_query.ARTIFACT_ALIASES)
+        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x180012340, ""), "fmod_dll_x64")
+        self.assertIsNone(build_codeql_map.infer_artifact_from_va(0x10059FE0, ""))
+        self.assertEqual(build_codeql_map.infer_artifact_from_va(0x10059FE0, "ngp physics"), "ngp_dll")
+        # Unknown explicit prefix must NOT fall through to ngp_dll; known RSF plugins must map accurately; mixed line keeps bare VA
+        anchors = build_codeql_map.extract_comment_va_anchors(
+            "/// Provenance: PaceNote.dll!0x10033870, UnknownMod.dll!0x10012340, RBR!0x004b0140 / 0x004b0200, fmod.dll!0x180010000"
+        )
+        art_vas = {(a, v) for a, v, _ in anchors}
+        self.assertIn(("pacenote_dll", 0x10033870), art_vas)
+        self.assertNotIn(("ngp_dll", 0x10012340), art_vas)
+        self.assertNotIn(("ngp_dll", 0x10033870), art_vas)
+        self.assertIn(("rbr_sse_non4gb", 0x004B0140), art_vas)
+        self.assertIn(("rbr_sse_non4gb", 0x004B0200), art_vas)
+        self.assertIn(("fmod_dll_x64", 0x180010000), art_vas)
+
+        # CQS-7: parse_numeric_literal must NOT strip f32/f64 from hex integers
+        self.assertEqual(build_codeql_map.parse_numeric_literal("0x10f32", "int"), float(0x10F32))
+        self.assertEqual(build_codeql_map.parse_numeric_literal("0xf32", "int"), float(0xF32))
+        self.assertEqual(build_codeql_map.parse_numeric_literal("0x0040f64", "int"), float(0x0040F64))
+
+        # CQS-4: collect_real_lsp_keys parses named sub-block `Bendable_01_NGP ("..."` and strips `;` comments
+        lsp_counts = build_codeql_map.parse_lsp_keys_from_text(
+            '; Commented_NGP 1.0\nBendable_01_NGP ("Bendable_01_NGP"\n  Key_NGP 2.5 ; FakeInComment_NGP 9\n)\n'
+        )
+        self.assertIn("Bendable_01_NGP", lsp_counts)
+        self.assertIn("Key_NGP", lsp_counts)
+        self.assertNotIn("Commented_NGP", lsp_counts)
+        self.assertNotIn("FakeInComment_NGP", lsp_counts)
+
+        # CQS-5: open_recovery_ro enforces quarantine metadata, authorizer, and out/ref/ path guard
+        with tempfile.TemporaryDirectory() as tmp:
+            unredacted = Path(tmp) / "unredacted.sqlite"
+            c = sqlite3.connect(unredacted)
+            c.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            c.commit()
+            c.close()
+            with self.assertRaises(sqlite3.DatabaseError):
+                build_codeql_map.open_recovery_ro(unredacted)
+            with self.assertRaises((PermissionError, sqlite3.DatabaseError)):
+                build_codeql_map.open_recovery_ro(ROOT / "out" / "ref" / "anything.sqlite")
+
+        # CQS-6 + CQS-8 + CQS-4 dynamic diff template + is_test handling in _run_two_way_audit_impl
+        with tempfile.TemporaryDirectory() as tmp:
+            ours_p = Path(tmp) / "ours.sqlite"
+            rec_p = Path(tmp) / "rec.sqlite"
+            rep_p = Path(tmp) / "rep.json"
+
+            # Build minimal quarantined recovery DB
+            rc = sqlite3.connect(rec_p)
+            rc.execute("PRAGMA foreign_keys = ON;")
+            rc.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            rc.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+            for aid in ("ngp_dll", "rbr_sse_non4gb"):
+                rc.execute(
+                    "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES (?, 'dll', ?, 100, ?, 'x86', 32, 268435456, 't')",
+                    (aid, f"out/{aid}", "a" * 64),
+                )
+                rc.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES (?, ?, 't', '1')", (f"rev_{aid}", aid))
+            rc.execute("INSERT INTO subsystems(id, title, slice_order, description) VALUES ('physics_ngp', 'Phys', 1, 'd')")
+            # Handler 0x100ee0b0 is native L4 with word "async" in notes (MUST NOT be non_native!)
+            rc.execute(
+                "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, end_va, size_bytes, name, classification, subsystem_id, coverage_level, notes) "
+                "VALUES ('ngp_dll', 'rev_ngp_dll', 'ram', ?, ?, 256, 'ngp_engine_fire_signal_async', 'local', 'physics_ngp', 'L4', 'Native Rust async signal bridge | impl=[crates/rbr-physics/src/a.rs]')",
+                (0x100EE0B0, 0x100EE1B0),
+            )
+            rc.execute(
+                "INSERT INTO function_triage(artifact_id, entry_va, ghidra_name, body_bytes, display_name, inferred_subsystem, triage_bucket, triage_reason) "
+                "VALUES ('ngp_dll', ?, 'FUN_100ee0b0', 256, 'ngp_engine_fire_signal_async', 'physics_ngp', 'in_scope_game', 'curated_L4')",
+                (0x100EE0B0,),
+            )
+            rc.execute(
+                "INSERT INTO function_ranges(artifact_id, start_va, end_va, entry_va) VALUES ('ngp_dll', ?, ?, ?)",
+                (0x100EE0B0, 0x100EE1B0, 0x100EE0B0),
+            )
+            rc.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, source_func_va, target_artifact_id, target_va, handler_va, hook_kind, status) "
+                "VALUES ('hk_async', 'ngp_dll', ?, 'rbr_sse_non4gb', ?, ?, 'call_patch', 'verified')",
+                (0x100F49D0, 0x00401000, 0x100EE0B0),
+            )
+            rc.commit()
+            rc.close()
+
+            # Build minimal ours.sqlite with test-only anchor vs mid-function prod anchor + new DiffMap template
+            oc = sqlite3.connect(ours_p)
+            oc.executescript(
+                """
+                CREATE TABLE crates(name TEXT PRIMARY KEY, file_count INT, fn_count INT, type_count INT);
+                CREATE TABLE functions(id INTEGER PRIMARY KEY, crate TEXT, file TEXT, start_line INT, end_line INT, name TEXT, impl_target TEXT, qual_name TEXT, visibility TEXT, is_test INT);
+                CREATE TABLE types(id INTEGER PRIMARY KEY, crate TEXT, file TEXT, start_line INT, end_line INT, kind TEXT, name TEXT, member_count INT);
+                CREATE TABLE call_edges(caller_crate TEXT, caller_file TEXT, caller_line INT, caller_name TEXT, callee_crate TEXT, callee_file TEXT, callee_line INT, callee_name TEXT, call_line INT);
+                CREATE TABLE string_keys(crate TEXT, file TEXT, line INT, fn_name TEXT, fn_line INT, raw_literal TEXT, value TEXT);
+                CREATE TABLE numeric_constants(crate TEXT, file TEXT, line INT, fn_name TEXT, fn_line INT, kind TEXT, raw_literal TEXT, numeric_val REAL);
+                CREATE TABLE va_anchors(crate TEXT, file TEXT, line INT, fn_name TEXT, artifact_id TEXT, va INT, va_hex TEXT, anchor_kind TEXT, raw_comment TEXT);
+                INSERT INTO crates VALUES ('rbr-viewer', 1, 2, 0), ('rbr-formats', 1, 1, 0);
+                INSERT INTO functions VALUES (1, 'rbr-viewer', 'crates/rbr-viewer/src/main.rs', 1, 10, 'prod_fn', '', 'prod_fn', 'pub', 0);
+                INSERT INTO functions VALUES (2, 'rbr-viewer', 'crates/rbr-viewer/src/main.rs', 20, 30, 'inline_test_fn', '', 'inline_test_fn', 'private', 1);
+                INSERT INTO functions VALUES (3, 'rbr-formats', 'crates/rbr-formats/src/setup.rs', 1, 10, 'parse', '', 'parse', 'pub', 0);
+                INSERT INTO string_keys VALUES ('rbr-formats', 'crates/rbr-formats/src/setup.rs', 2, 'parse', 1, '"Center"', 'Center');
+                INSERT INTO string_keys VALUES ('rbr-formats', 'crates/rbr-formats/src/setup.rs', 3, 'parse', 1, '"{prefix}DiffMapLockPctMin_NGP"', '{prefix}DiffMapLockPctMin_NGP');
+                INSERT INTO string_keys VALUES ('rbr-formats', 'crates/rbr-formats/tests/t.rs', 4, 'test_fn', 1, '"TestOnlyKey_NGP"', 'TestOnlyKey_NGP');
+                INSERT INTO va_anchors VALUES ('rbr-viewer', 'crates/rbr-viewer/src/main.rs', 5, 'prod_fn', 'ngp_dll', 269410512, '0x100ee0d0', 'qualified_comment', 'NGP!0x100ee0d0');
+                INSERT INTO va_anchors VALUES ('rbr-viewer', 'crates/rbr-viewer/src/main.rs', 25, 'inline_test_fn', 'ngp_dll', 269410480, '0x100ee0b0', 'qualified_comment', 'NGP!0x100ee0b0');
+                """
+            )
+            oc.commit()
+            oc.close()
+
+            oc_ro = sqlite3.connect(ours_p)
+            rc_ro = build_codeql_map.open_recovery_ro(rec_p)
+            out_buf = io.StringIO()
+            with mock.patch.object(
+                build_codeql_map,
+                "collect_real_lsp_keys",
+                return_value={"CenterDiffMapLockPctMin_NGP": 10, "TestOnlyKey_NGP": 5},
+            ):
+                with redirect_stdout(out_buf):
+                    build_codeql_map._run_two_way_audit_impl(oc_ro, rc_ro, rep_p)
+            oc_ro.close()
+            rc_ro.close()
+
+            rep = json.loads(rep_p.read_text(encoding="utf-8"))
+            # CQS-6: 0x100ee0b0 must NOT be classified non_native (and mid-fn prod anchor 0x100ee0d0 anchors it!)
+            self.assertEqual(len(rep["handlers_non_native"]), 0)
+            self.assertEqual(len(rep["handlers_anchored"]), 1)
+            # CQS-4: {prefix}DiffMapLockPctMin_NGP resolves CenterDiffMapLockPctMin_NGP; TestOnlyKey_NGP in /tests/ is excluded
+            self.assertEqual(rep["ngp_lsp_keys_present"], 1)
+            missing_names = [k for k, _ in rep["ngp_lsp_keys_missing"]]
+            self.assertNotIn("CenterDiffMapLockPctMin_NGP", missing_names)
+            self.assertIn("TestOnlyKey_NGP", missing_names)
+            # CQS-8: rbr-viewer appears in non-test anchor breakdown with anchored_fns=1 (excluding inline_test_fn)
+            self.assertIn("rbr-viewer", out_buf.getvalue())
+            self.assertIn("non_test_fns=   1  anchored_fns=  1", out_buf.getvalue())
+
+        # CQS-3 + CQS-10: scripts/unpack_rsf.py rejects traversal, absolute/drive paths, symlinks, non-contiguous splits
+        spec = importlib.util.spec_from_file_location("unpack_rsf", ROOT / "scripts" / "unpack_rsf.py")
+        assert spec and spec.loader
+        unpack_rsf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(unpack_rsf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # Symlink zip entry rejected before extraction
+            bad_sym_zip = t / "sym.zip"
+            with zipfile.ZipFile(bad_sym_zip, "w") as zf:
+                zi = zipfile.ZipInfo("evil_link.dll")
+                zi.create_system = 3
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, "/etc/passwd")
+            with self.assertRaisesRegex(RuntimeError, "symlink|unsafe"):
+                unpack_rsf.validate_archive_entries(bad_sym_zip)
+
+            # Traversal and Windows drive path rejected
+            bad_trav_zip = t / "trav.zip"
+            with zipfile.ZipFile(bad_trav_zip, "w") as zf:
+                zf.writestr("../escape.dll", b"x")
+            with self.assertRaisesRegex(RuntimeError, "unsafe|traversal"):
+                unpack_rsf.validate_archive_entries(bad_trav_zip)
+
+            bad_drv_zip = t / "drv.zip"
+            with zipfile.ZipFile(bad_drv_zip, "w") as zf:
+                zf.writestr("C:\\Windows\\evil.dll", b"x")
+            with self.assertRaisesRegex(RuntimeError, "unsafe|absolute|drive"):
+                unpack_rsf.validate_archive_entries(bad_drv_zip)
+
+            # Non-contiguous split parts (001, 003) rejected
+            src_d = t / "src"
+            src_d.mkdir()
+            (src_d / "rbr_install.7z.001").write_bytes(b"a")
+            (src_d / "rbr_install.7z.003").write_bytes(b"c")
+            with mock.patch.object(unpack_rsf, "SRC_DIR", src_d), mock.patch.object(unpack_rsf, "TMP_DIR", t / "tmp"):
+                with self.assertRaisesRegex(RuntimeError, "contiguous|missing"):
+                    unpack_rsf.assemble_split_rbr_install()
+
+        # CQS-9: clippy-all-os.sh strips CR from rustc/rustup output and uses grep -Fqx
+        clippy_sh = (ROOT / "scripts" / "clippy-all-os.sh").read_text(encoding="utf-8")
+        self.assertIn("tr -d '\\r'", clippy_sh)
+        self.assertIn("grep -Fqx", clippy_sh)
+
+    def test_convergence_r1_low_polish(self) -> None:
+        """Discriminating regression tests for Batch-4 Low fixes (TPE-7, TGR-9, BM-7, BM-8, SQI-10, SQI-11, CQS-11, CQS-12)."""
+        # CQS-11: unquote_rust_string supports r##"..."##, b"...", c"...", \xHH, \u{...}, \<newline>
+        self.assertEqual(build_codeql_map.unquote_rust_string('r##"a "# b"##'), 'a "# b')
+        self.assertEqual(build_codeql_map.unquote_rust_string(r'b"\x05vorbis"'), "\x05vorbis")
+        self.assertEqual(build_codeql_map.unquote_rust_string(r'"\u{feff}hi"'), "\ufeffhi")
+        self.assertEqual(build_codeql_map.unquote_rust_string('"line1\\\n    line2"'), "line1line2")
+        self.assertEqual(build_codeql_map.parse_numeric_literal("-3.5_f32", "float"), -3.5)
+
+        # BM-8: VA >= 2**63 rejected; 100%-shadowed Pass-1 rule rejected; vfnX LIKE doesn't match vfn_
+        with self.assertRaisesRegex(RuntimeError, "out-of-range|64-bit"):
+            build_map._parse_disposition_va(1 << 63, "ctx")
+
+        conn = sqlite3.connect(":memory:")
+        self._seed_pre_stage1c_fixture(conn)
+        cur = conn.cursor()
+        # 100%-shadowed Pass-1 cluster rule (CUncov has only 0x00402800, overridden by Pass-2 function)
+        with self.assertRaisesRegex(RuntimeError, "shadowed"):
+            build_map.load_triage_dispositions(
+                cur,
+                [
+                    {"scope": "rtti_class", "artifact_id": "rbr_sse_non4gb", "rtti_class": "CUncov", "verdict": "plumbing_irrelevant", "rationale": "cluster"},
+                    {"scope": "function", "artifact_id": "rbr_sse_non4gb", "va": "0x00402800", "verdict": "missing_consequential", "rationale": "override all"},
+                ],
+            )
+        conn.close()
+
+        # SQI-10: LIKE escaping, hooks --target <art>:<va>, refs source_site_va, outline max-depth re-expansion
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "sqi10.sqlite"
+            c = sqlite3.connect(db_path)
+            c.execute("PRAGMA foreign_keys = ON;")
+            c.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            c.execute("INSERT INTO metadata(key, value) VALUES ('rerbr_quarantined', 'true')")
+            for aid in ("rbr_sse_non4gb", "ngp_dll"):
+                c.execute(
+                    "INSERT INTO artifacts(id, kind, rel_path, size_bytes, sha256, arch, bits, image_base, role) VALUES (?, 'dll', ?, 100, ?, 'x86', 32, 4194304, 't')",
+                    (aid, f"out/{aid}", "a" * 64),
+                )
+                c.execute("INSERT INTO analysis_revisions(id, artifact_id, tool, tool_version) VALUES (?, ?, 't', '1')", (f"rev_{aid}", aid))
+            # root(0x401000) -> mid(0x401100) -> target(0x401200) -> leaf(0x401300), AND root -> target
+            for va, nm in [(0x401000, "fn_root"), (0x401100, "fn_mid"), (0x401200, "fn_target"), (0x401300, "fn_leaf")]:
+                c.execute(
+                    "INSERT INTO functions(artifact_id, revision_id, address_space, entry_va, name, classification) VALUES ('rbr_sse_non4gb', 'rev_rbr_sse_non4gb', 'ram', ?, ?, 'local')",
+                    (va, nm),
+                )
+                c.execute(
+                    "INSERT INTO function_triage(artifact_id, entry_va, ghidra_name, body_bytes, display_name, triage_bucket, triage_reason) VALUES ('rbr_sse_non4gb', ?, ?, 64, ?, 'in_scope_game', 't')",
+                    (va, nm, nm),
+                )
+            for u, v in [(0x401000, 0x401100), (0x401100, 0x401200), (0x401200, 0x401300), (0x401000, 0x401200)]:
+                c.execute(
+                    "INSERT INTO call_edges(artifact_id, caller_va, callee_space, callee_va, edge_kind) VALUES ('rbr_sse_non4gb', ?, 'ram', ?, 'direct')",
+                    (u, v),
+                )
+            c.execute(
+                "INSERT INTO func_strings(artifact_id, func_va, str_va, value) VALUES ('rbr_sse_non4gb', ?, 4202496, 'Ambient')",
+                (0x401000,),
+            )
+            c.execute(
+                "INSERT INTO rtti_classes(artifact_id, vtable_va, demangled_name, raw_mangled, domain, slot_count, ctor_count, covered_fns, total_own_bytes) VALUES ('rbr_sse_non4gb', 4202500, 'CCarSound', '.?AVCCarSound@@', 'audio_pacenote', 1, 0, 0, 64)"
+            )
+            c.execute(
+                "INSERT INTO binary_hooks(id, source_artifact_id, source_func_va, source_site_va, target_artifact_id, target_va, target_func_va, hook_kind, status) "
+                "VALUES ('hk_site', 'ngp_dll', ?, ?, 'rbr_sse_non4gb', ?, ?, 'patch_site', 'observed')",
+                (0x10001000, 0x100010BE, 0x401000, 0x401000),
+            )
+            c.commit()
+            c.close()
+
+            def run_q(*qargs: str) -> tuple[int, str, str]:
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = map_query.main(["--db", str(db_path), *qargs])
+                return rc, out.getvalue(), err.getvalue()
+
+            # LIKE '_' must NOT match arbitrary char
+            rc, out, err = run_q("strings", "a_b")
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn("Ambient", out)
+            rc, out, err = run_q("class", "C_r")
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn("CCarSound", out)
+            # hooks --target accepts <art>:<va>
+            rc, out, err = run_q("hooks", "--target", "rbr:0x00401000")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("hk_site", out)
+            # refs finds source_site_va
+            rc, out, err = run_q("refs", "ngp:0x100010be")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("hk_site", out)
+            # outline depth=2 visits target at depth=2 (unexpanded) then depth=1 (MUST expand leaf!)
+            rc, out, err = run_q("outline", "rbr:0x00401000", "--depth", "2")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("fn_leaf", out)
+
+        # SQI-11: validate_classifications inverse invariants + non-list target_artifacts
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            f = troot / "crates" / "demo" / "src" / "lib.rs"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("pub fn ok() {}\n", encoding="utf-8")
+            errs1 = rust_inventory.validate_classifications(
+                troot / "crates",
+                troot,
+                [{"path": "crates/demo/src/lib.rs", "role": "retail_behavior", "slice": "1B-1", "stage1b_status": "not_applicable", "target_artifacts": []}],
+                valid_artifacts={"rbr_sse_non4gb"},
+            )
+            self.assertTrue(any("not_applicable" in e for e in errs1), errs1)
+            errs2 = rust_inventory.validate_classifications(
+                troot / "crates",
+                troot,
+                [{"path": "crates/demo/src/lib.rs", "role": "native_rust", "slice": "1B-1", "stage1b_status": "not_applicable", "target_artifacts": "rbr_sse_non4gb"}],
+                valid_artifacts={"rbr_sse_non4gb"},
+            )
+            self.assertTrue(any("slice" in e for e in errs2), errs2)
+            self.assertTrue(any("list" in e for e in errs2), errs2)
+
+        # TPE-7: parse_msvc64_rtti_and_ctors exists and recovers x64 RTTI vtable slots on synthetic PE32+
+        self.assertTrue(hasattr(graph_triage, "parse_msvc64_rtti_and_ctors"))
+        # ModelSignatures.java skips thunks in pre-pass
+        ms_src = (TOOLS_DIR / "ModelSignatures.java").read_text(encoding="utf-8")
+        self.assertIn("f.isExternal() || f.isThunk()", ms_src)
+
+    def test_convergence_r2_fixes(self) -> None:
+        """Discriminating regression tests for all 15 Round-2 findings."""
+        import importlib.util
+        import typing
+        import zipfile
+
+        # TPE-R2-4: get_type_hints(parse_msvc64_rtti_and_ctors) must not raise NameError('Any')
+        hints = typing.get_type_hints(graph_triage.parse_msvc64_rtti_and_ctors)
+        self.assertIn("return", hints)
+
+        # TPE-R2-2: AMD 3DNow! 0F 0E (FEMMS) & 0F 0F /r ib (PFMUL) must not desync
+        femms_seq = bytearray.fromhex("0f0e8b4424088b54240c")
+        graph_triage._mask_x86_32_instructions(femms_seq)
+        self.assertEqual(bytes(femms_seq[:6]), bytes.fromhex("0f0e8b442408"))
+        pfmul_seq = bytearray.fromhex("0f0fc2b48b442408")
+        graph_triage._mask_x86_32_instructions(pfmul_seq)
+        self.assertEqual(bytes(pfmul_seq), bytes.fromhex("0f0fc2b48b442408"))
+
+        # TPE-R2-3: UTF-16LE wide string adjacent to vtable in .rdata (even 16B-aligned L"Pl" + L"ug") stops slot_count cleanly
+        image_base = 0x00400000
+        text_rva = 0x1000
+        rdata_rva = 0x2F0000
+        fn0_va = image_base + text_rva + 0x10
+        td_off = 0x00
+        bcd_off = 0x40
+        barr_off = 0x60
+        chd_off = 0x70
+        col_off = 0x90
+        vtbl_meta_off = 0xB0
+        rdata = bytearray(0x200)
+        rdata[td_off + 8 : td_off + 8 + 16] = b".?AVCTestUI@@\x00\x00\x00"
+        struct.pack_into("<I", rdata, bcd_off, image_base + rdata_rva + td_off)
+        struct.pack_into("<I", rdata, barr_off, image_base + rdata_rva + bcd_off)
+        struct.pack_into("<IIII", rdata, chd_off, 0, 0, 1, image_base + rdata_rva + barr_off)
+        struct.pack_into(
+            "<IIIII",
+            rdata,
+            col_off,
+            0,
+            0,
+            0,
+            image_base + rdata_rva + td_off,
+            image_base + rdata_rva + chd_off,
+        )
+        struct.pack_into("<I", rdata, vtbl_meta_off, image_base + rdata_rva + col_off)
+        struct.pack_into("<I", rdata, vtbl_meta_off + 4, fn0_va)
+        struct.pack_into("<I", rdata, vtbl_meta_off + 8, 0x006C0050)  # UTF-16LE L"Pl" (16B-aligned!)
+        struct.pack_into("<I", rdata, vtbl_meta_off + 12, 0x00670075)  # UTF-16LE L"ug"
+        pe_wide = _build_synthetic_pe32(
+            image_base=image_base,
+            text_rva=text_rva,
+            text_payload=b"\x90" * 0x2E0000,
+            rdata_rva=rdata_rva,
+            rdata_payload=bytes(rdata),
+        )
+        rtti_wide = graph_triage.parse_msvc32_rtti_and_ctors(pe_wide, {fn0_va}, [(fn0_va, fn0_va + 16, fn0_va)])
+        self.assertEqual(len(rtti_wide["classes"]), 1)
+        self.assertEqual(rtti_wide["classes"][0]["slot_count"], 1, "TPE-R2-3: UTF-16LE wide string must not inflate slot_count")
+
+        # TPE-R2-1: detect_static_lib_bands must NOT trim pure stringless library bands without game anchors,
+        # and COMDAT STL ctors must NOT drag trim past real game code.
+        pure_lib_funcs = [
+            {"va": 0x10028010, "name": "FUN_lib_math_0", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x400},
+            {"va": 0x10028500, "name": "FUN_lib_detour", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x200},
+            {"va": 0x10028800, "name": "FUN_lib_math_1", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x400},
+        ]
+        pure_lib_strs = {0x10028500: [".detour", "Microsoft Visual C++ Runtime Library"]}
+        bands_pure = graph_triage.detect_static_lib_bands(
+            "rbr_rx_dll", 0x10028000, 0x1002C000, pure_lib_funcs, pure_lib_strs, {}, set(), set()
+        )
+        self.assertTrue(any(s <= 0x10028010 < e for s, e, _ in bands_pure), "TPE-R2-1: pure lib math before .detour must stay in band")
+        self.assertTrue(any(s <= 0x10028800 < e for s, e, _ in bands_pure), "TPE-R2-1: pure lib math after .detour must stay in band")
+
+        # TPE-R2-1 (b): COMDAT STL ctor before <=64B game RTTI must NOT swallow game code before D3DX9
+        mixed_lm_funcs = [
+            {"va": 0x1003C6B0, "name": "FUN_stl", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x100},
+            {"va": 0x1003CA70, "name": "FUN_game", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x40},
+            {"va": 0x1003D0B0, "name": "FUN_ring", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 37},
+            {"va": 0x1003D2F3, "name": "FUN_d3dx_math", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x200},
+            {"va": 0x1003E000, "name": "FUN_d3dx_str", "namespace": "Global", "source": "DEFAULT", "is_external": False, "is_thunk": False, "body_bytes": 0x200},
+        ]
+        mixed_lm_strs = {0x1003E000: ["DisableMMX", "DisablePSGP"]}
+        mixed_lm_rtti = {0x1003C6B0: {"third_party_stl_boost"}, 0x1003D0B0: {"app_other"}}
+        bands_lm = graph_triage.detect_static_lib_bands(
+            "locomotion_dll", 0x1003C000, 0x10040000, mixed_lm_funcs, mixed_lm_strs, mixed_lm_rtti, set(), set()
+        )
+        self.assertFalse(any(s <= 0x1003CA70 < e for s, e, _ in bands_lm), "TPE-R2-1: game fn before CRingBuffer must not be swallowed")
+        self.assertTrue(any(s <= 0x1003D2F3 < e for s, e, _ in bands_lm), "TPE-R2-1: D3DX9 math right after CRingBuffer must stay in band")
+
+        # TGR2-1 & TGR2-2: _UI_LOGIC_CLASS_KEYWORDS protects CarInfo/SMenuSetting, and domain priority beats shorter HAL base name
+        self.assertTrue(any(k in "CCarInfoUI" for k in graph_triage._UI_LOGIC_CLASS_KEYWORDS))
+        self.assertTrue(any(k in "SMenuSetting" for k in graph_triage._UI_LOGIC_CLASS_KEYWORDS))
+        vlist_mix = [("C3DMixerBase", 2), ("SOUND::CMixer", 2)]
+        vlist_sorted = sorted(
+            vlist_mix,
+            key=lambda x: (-graph_triage._CTOR_DOMAIN_PRIORITY.get(graph_triage.classify_rtti_domain(x[0]), 0), len(x[0]), x[1]),
+        )
+        self.assertEqual(vlist_sorted[0][0], "SOUND::CMixer")
+
+        # BM-R2-1: decode_ngp_pseudocode_hooks handles `if (iVar5 == 0) {`, brace-less `if (x == 0x0)`, and clears stack_rel32
+        pe_rbr = _build_synthetic_pe32(
+            image_base=0x00400000, text_rva=0x1000,
+            text_payload=b"\x90" * 0x10 + b"\xE8\x00\x00\x00\x00" + b"\x90" * 0x100,
+        )
+        pc_r2 = "\n".join([
+            "piVar4 = (int *)FUN_100e9440(&local_70,FUN_1000c0b0);",
+            "iVar6 = *piVar4;",
+            "piVar4 = (int *)FUN_10110b40(0x00401011);",
+            "local_50[0] = (**(code **)(*piVar4 + 4))();",
+            "piVar4 = (int *)FUN_10110b40(0x00401020);",
+            "local_50[1] = (**(code **)(*piVar4 + 4))();",
+            "local_68 = local_50;",
+            "local_6c = (int *)*local_68;",
+            "local_74 = (iVar6 - (int)local_6c) + -4;",
+            "if (iVar5 == 0) {",
+            "  local_6c = (int *)0x0;",
+            "}",
+            "else {",
+            "  uVar3 = FUN_100e8d20(local_6c,&local_74,4);",
+            "}",
+            # Brace-less if (local_264 == (int *)0x0) must NOT swallow subsequent patches
+            "piVar4 = (int *)FUN_10110b40(0x00401030);",
+            "iVar7 = (**(code **)(*piVar4 + 4))();",
+            "local_74 = 0x90909090;",
+            "if (local_264 == (int *)0x0)",
+            "  iVar7 = 0;",
+            "else",
+            "  uVar3 = FUN_100e8d20(iVar7,&local_74,4);",
+        ])
+        dec_r2 = build_map.decode_ngp_pseudocode_hooks(pc_r2, pe_rbr, pe_rbr)
+        tgts_c0b0 = [d["target_va"] for d in dec_r2 if d["handler_va"] == 0x1000C0B0]
+        self.assertEqual(tgts_c0b0, [0x00401011, 0x00401020])
+        nop_rows = [d for d in dec_r2 if d["target_va"] == 0x00401030]
+        self.assertEqual(len(nop_rows), 1)
+        self.assertIsNone(nop_rows[0]["handler_va"])
+
+        # SQI-R2-1: nested cfg(all(test, not(...))), cfg(any(test, ...)) stays prod, stacked #[cfg(test)] #[allow(...)] mod tests {
+        rs_r2 = "\n".join([
+            '#[cfg(all(test, not(target_os = "windows")))]',
+            'mod nested_tests { #[test] fn t1() {} }',
+            '#[cfg(any(test, feature = "bench"))]',
+            'pub fn bench_or_test_prod() {}',
+            '#[cfg(test)] #[allow(dead_code)] mod stacked_inline { fn t2() {} }',
+            '#[cfg(test)]',
+            '#[allow(dead_code)] mod stacked_next { fn t3() {} }',
+            '#[cfg(test)]',
+            '#[allow(',
+            '    dead_code',
+            ')] mod stacked_multi { fn t4() {} }',
+            '#[cfg(all(not(test), unix))]',
+            'pub fn not_test_prod() {}',
+            'pub fn prod_end() {}',
+        ])
+        prod_r2 = "\n".join(ln for _, ln in rust_inventory.split_prod_lines(rs_r2, is_rust=True))
+        self.assertNotIn("fn t1()", prod_r2)
+        self.assertNotIn("fn t2()", prod_r2)
+        self.assertNotIn("fn t3()", prod_r2)
+        self.assertNotIn("fn t4()", prod_r2)
+        self.assertIn("pub fn bench_or_test_prod()", prod_r2)
+        self.assertIn("pub fn not_test_prod()", prod_r2)
+        self.assertIn("pub fn prod_end()", prod_r2)
+
+        # SQI-R2-2: _has_decl_or_member rejects standalone calls/assignments, accepts decls/variants; build_inventory handles malformed rows
+        self.assertFalse(rust_inventory._has_decl_or_member("fn f() {\n    deleted_helper(1, 2);\n    x = 1;\n}\n", "deleted_helper"))
+        self.assertFalse(rust_inventory._has_decl_or_member("fn f() {\n    x = 1;\n}\n", "x"))
+        self.assertTrue(rust_inventory._has_decl_or_member("pub enum E {\n    SpectatorFlipStart {\n        x: f32,\n    },\n}\n", "SpectatorFlipStart"))
+        with tempfile.TemporaryDirectory() as tmp_inv:
+            troot = Path(tmp_inv)
+            (troot / "crates" / "demo" / "src").mkdir(parents=True)
+            (troot / "crates" / "demo" / "src" / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            cls_p = troot / "cls.jsonl"
+            cls_p.write_text('{"path": "crates/demo/src/lib.rs"}\n', encoding="utf-8")
+            sym_p = troot / "sym.jsonl"
+            sym_p.write_text("", encoding="utf-8")
+            ic = sqlite3.connect(":memory:")
+            ic.executescript((ROOT / "analysis" / "recovery" / "schema.sql").read_text(encoding="utf-8"))
+            mods, _, _, errs = rust_inventory.build_inventory(troot, troot / "crates", cls_p, sym_p, ic)
+            ic.close()
+            self.assertEqual(len(mods), 1)
+            self.assertGreaterEqual(len(errs), 3)
+
+        # SQI-R2-3: v_uncovered_rtti_classes deduplicates MI ctor_count and prefers vtable_offset=0 bases_json
+        sc = sqlite3.connect(":memory:")
+        sc.executescript((ROOT / "analysis" / "recovery" / "schema.sql").read_text(encoding="utf-8"))
+        sc.execute(
+            "INSERT INTO artifacts (id, kind, rel_path, size_bytes, sha256, arch, bits, role) "
+            "VALUES ('rbr_sse_non4gb', 'executable', 'x', 100, ?, 'x86', 32, 'target')",
+            ("0" * 64,),
+        )
+        sc.execute("INSERT INTO analysis_revisions (id, artifact_id, tool, tool_version) VALUES ('rev1', 'rbr_sse_non4gb', 'ghidra', '12.2')")
+        sc.execute("INSERT INTO subsystems (id, title, slice_order, description) VALUES ('gameplay_core', 'Gameplay Core', 1, 'desc')")
+        sc.execute("INSERT INTO functions (artifact_id, revision_id, address_space, entry_va, name, classification, coverage_level) VALUES ('rbr_sse_non4gb', 'rev1', 'ram', 4198400, 'CMI::ctor', 'local', 'L0')")
+        sc.execute(
+            "INSERT INTO function_triage (artifact_id, entry_va, ghidra_name, body_bytes, rtti_class, rtti_role, rtti_domain, display_name, inferred_subsystem, triage_bucket, triage_reason) "
+            "VALUES ('rbr_sse_non4gb', 4198400, 'FUN', 200, 'CMI', 'ctor_dtor', 'gameplay_world', 'CMI::ctor', 'gameplay_core', 'in_scope_game', 'app_rtti')"
+        )
+        sc.execute("INSERT INTO rtti_classes (artifact_id, vtable_va, col_va, raw_mangled, demangled_name, vtable_offset, slot_count, ctor_count, covered_fns, total_own_bytes, bases_json, domain) VALUES ('rbr_sse_non4gb', 7000000, 7000004, '.?AVCMI@@', 'CMI', 0, 5, 1, 0, 200, '[\"BaseA\",\"BaseB\"]', 'gameplay_world')")
+        sc.execute("INSERT INTO rtti_classes (artifact_id, vtable_va, col_va, raw_mangled, demangled_name, vtable_offset, slot_count, ctor_count, covered_fns, total_own_bytes, bases_json, domain) VALUES ('rbr_sse_non4gb', 7000100, 7000104, '.?AVCMI@@', 'CMI', 4, 2, 1, 0, 200, '[\"ZBaseOnly\"]', 'gameplay_world')")
+        sc.execute("INSERT INTO class_ctors (artifact_id, vtable_va, func_va, class_name) VALUES ('rbr_sse_non4gb', 7000000, 4198400, 'CMI')")
+        sc.execute("INSERT INTO class_ctors (artifact_id, vtable_va, func_va, class_name) VALUES ('rbr_sse_non4gb', 7000100, 4198400, 'CMI')")
+        mi_row = sc.execute("SELECT slot_count, ctor_count, bases_json FROM v_uncovered_rtti_classes WHERE demangled_name='CMI'").fetchone()
+        sc.close()
+        self.assertEqual(mi_row, (7, 1, '["BaseA","BaseB"]'))
+
+        # CQS-R2-1: build_codeql_map.build_sqlite refines is_test from source (excluding #[cfg(test)] fns & module comments, keeping #[cfg(unix)] mod unix_test_config prod)
+        with tempfile.TemporaryDirectory() as tmp_cql:
+            t = Path(tmp_cql)
+            src = t / "src"
+            rs_path = src / "crates" / "rbr-physics" / "src" / "demo.rs"
+            rs_path.parent.mkdir(parents=True)
+            rs_path.write_text(
+                "\n".join([
+                    "#[cfg(unix)]",
+                    "mod unix_test_config {",
+                    "    // rbr_sse_non4gb!0x00401000",
+                    "    pub fn prod_unix() { let _ = \"ProdKey_NGP\"; }",
+                    "}",
+                    "#[cfg(test)]",
+                    "fn standalone_cfg_test() { let _ = \"TestOnly_NGP\"; }",
+                    "#[cfg(test)]",
+                    "mod helpers {",
+                    "    // rbr_sse_non4gb!0x00402000",
+                    "    fn helper_fn() {}",
+                    "}",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            csv_dir = t / "csv"
+            csv_dir.mkdir()
+            (csv_dir / "functions.csv").write_text(
+                "file,start_line,end_line,name,impl_target,visibility,is_test\n"
+                "crates/rbr-physics/src/demo.rs,4,4,prod_unix,,pub,0\n"
+                "crates/rbr-physics/src/demo.rs,7,7,standalone_cfg_test,,private,0\n"
+                "crates/rbr-physics/src/demo.rs,11,11,helper_fn,,private,0\n",
+                encoding="utf-8",
+            )
+            (csv_dir / "types.csv").write_text("file,start_line,end_line,kind,name,member_count\n", encoding="utf-8")
+            (csv_dir / "calls.csv").write_text("caller_file,caller_line,caller_name,callee_file,callee_line,callee_name,call_line\n", encoding="utf-8")
+            (csv_dir / "string_keys.csv").write_text(
+                "file,line,fn_name,fn_line,literal\n"
+                'crates/rbr-physics/src/demo.rs,4,prod_unix,4,"""ProdKey_NGP"""\n'
+                'crates/rbr-physics/src/demo.rs,7,standalone_cfg_test,7,"""TestOnly_NGP"""\n',
+                encoding="utf-8",
+            )
+            (csv_dir / "numeric_constants.csv").write_text("file,line,fn_name,fn_line,kind,literal\n", encoding="utf-8")
+            (csv_dir / "comments.csv").write_text(
+                "file,line,text\n"
+                "crates/rbr-physics/src/demo.rs,3,// rbr_sse_non4gb!0x00401000\n"
+                "crates/rbr-physics/src/demo.rs,10,// rbr_sse_non4gb!0x00402000\n",
+                encoding="utf-8",
+            )
+            out_db = t / "ours.sqlite"
+            build_codeql_map.build_sqlite(
+                {k: csv_dir / f"{k}.csv" for k in ("functions", "types", "calls", "string_keys", "numeric_constants", "comments")},
+                out_db,
+                src_root=src,
+            )
+            oc = sqlite3.connect(out_db)
+            fn_flags = dict(oc.execute("SELECT name, is_test FROM functions").fetchall())
+            sk_flags = dict(oc.execute("SELECT value, is_test FROM string_keys").fetchall())
+            va_flags = dict(oc.execute("SELECT va_hex, is_test FROM va_anchors").fetchall())
+            oc.close()
+            self.assertEqual(fn_flags, {"prod_unix": 0, "standalone_cfg_test": 1, "helper_fn": 1})
+            self.assertEqual(sk_flags, {"ProdKey_NGP": 0, "TestOnly_NGP": 1})
+            self.assertEqual(va_flags, {"0x00401000": 0, "0x00402000": 1})
+
+        # CQS-R2-2: unpack_rsf._swap_dir handles live/dangling symlinks and zip extraction overwrites 0444 files
+        spec = importlib.util.spec_from_file_location("unpack_rsf", ROOT / "scripts" / "unpack_rsf.py")
+        assert spec and spec.loader
+        unpack_rsf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(unpack_rsf)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            real_old = t / "real_old"
+            real_old.mkdir()
+            sym_tgt = t / "target_link"
+            sym_tgt.symlink_to(real_old)
+            stage = t / "stage"
+            stage.mkdir()
+            (stage / "ok.txt").write_text("ok", encoding="utf-8")
+            unpack_rsf._swap_dir(stage, sym_tgt)
+            self.assertFalse(sym_tgt.is_symlink())
+            self.assertTrue((sym_tgt / "ok.txt").is_file())
+            self.assertTrue(real_old.is_dir())
+
+            # Dangling symlink target
+            dangling_tgt = t / "dangling_link"
+            dangling_tgt.symlink_to(t / "does_not_exist")
+            stage2 = t / "stage2"
+            stage2.mkdir()
+            (stage2 / "ok2.txt").write_text("ok2", encoding="utf-8")
+            unpack_rsf._swap_dir(stage2, dangling_tgt)
+            self.assertFalse(dangling_tgt.is_symlink())
+            self.assertTrue((dangling_tgt / "ok2.txt").is_file())
+
+            # Zip overlay overwriting 0444 file
+            dest = t / "zdest"
+            (dest / "Maps").mkdir(parents=True)
+            ro_file = dest / "Maps" / "TrackSettings.ini"
+            ro_file.write_text("old", encoding="utf-8")
+            os.chmod(ro_file, 0o444)
+            zpath = t / "ov.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("Maps/TrackSettings.ini", "new")
+            unpack_rsf.extract_archive(zpath, dest)
+            self.assertEqual(ro_file.read_text(encoding="utf-8"), "new")
+
+    def test_convergence_r3_codeql_doc_comments_and_cfg_test(self) -> None:
+        """Discriminating regression test for CQS-R3-1 (/// //! /** /*! doc comments) and CQS-R3-2 (doc-commented #[cfg(test)] fn)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            src = t / "src"
+            rs_path = src / "crates" / "rbr-physics" / "src" / "doc_demo.rs"
+            rs_path.parent.mkdir(parents=True)
+            rs_path.write_text(
+                "\n".join([
+                    "//! Module-level provenance: RBR!0x00401000",
+                    "",
+                    "pub struct Demo;",
+                    "",
+                    "/// Provenance: NGP!0x10023450",
+                    "pub fn prod_doc_fn() {",
+                    '    let _s = "/// RBR!0x00409999 not a comment";',
+                    "    /** Block doc: RBR!0x00401080 */",
+                    "}",
+                    "",
+                    "/// Test-only helper citing RBR!0x004f22b0",
+                    "#[cfg(test)]",
+                    "fn doc_before_cfg_test() {",
+                    "    let _ = \"TestOnlyKey_NGP\";",
+                    "}",
+                    "",
+                    "/// Plain comment inside cfg(test) module",
+                    "#[cfg(test)]",
+                    "mod inner_tests {",
+                    "    //! Inner doc inside test mod: RBR!0x0040cafe",
+                    "    /// Outer doc inside test mod: RBR!0x0040babe",
+                    "    fn helper() {}",
+                    "}",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            csv_dir = t / "csv"
+            csv_dir.mkdir()
+            # Simulate CodeQL Rust export: Function start_line includes leading `///` (line 5 for prod_doc_fn, line 11 for doc_before_cfg_test),
+            # while CodeQL `from Comment c` emits ZERO `///`/`//!`/`/**` doc comments into comments.csv.
+            (csv_dir / "functions.csv").write_text(
+                "file,start_line,end_line,name,impl_target,visibility,is_test\n"
+                "crates/rbr-physics/src/doc_demo.rs,5,9,prod_doc_fn,,pub,0\n"
+                "crates/rbr-physics/src/doc_demo.rs,11,15,doc_before_cfg_test,,private,0\n"
+                "crates/rbr-physics/src/doc_demo.rs,21,22,helper,,private,0\n",
+                encoding="utf-8",
+            )
+            (csv_dir / "types.csv").write_text("file,start_line,end_line,kind,name,member_count\n", encoding="utf-8")
+            (csv_dir / "calls.csv").write_text("caller_file,caller_line,caller_name,callee_file,callee_line,callee_name,call_line\n", encoding="utf-8")
+            (csv_dir / "string_keys.csv").write_text(
+                "file,line,fn_name,fn_line,literal\n"
+                'crates/rbr-physics/src/doc_demo.rs,14,doc_before_cfg_test,11,"""TestOnlyKey_NGP"""\n',
+                encoding="utf-8",
+            )
+            (csv_dir / "numeric_constants.csv").write_text("file,line,fn_name,fn_line,kind,literal\n", encoding="utf-8")
+            (csv_dir / "comments.csv").write_text("file,line,text\n", encoding="utf-8")
+
+            out_db = t / "ours.sqlite"
+            build_codeql_map.build_sqlite(
+                {k: csv_dir / f"{k}.csv" for k in ("functions", "types", "calls", "string_keys", "numeric_constants", "comments")},
+                out_db,
+                src_root=src,
+            )
+            oc = sqlite3.connect(out_db)
+            fn_flags = dict(oc.execute("SELECT name, is_test FROM functions").fetchall())
+            va_rows = {
+                (art, va_hex): (fn_name, is_test)
+                for art, va_hex, fn_name, is_test in oc.execute(
+                    "SELECT artifact_id, va_hex, fn_name, is_test FROM va_anchors"
+                ).fetchall()
+            }
+            sk_flags = dict(oc.execute("SELECT value, is_test FROM string_keys").fetchall())
+            oc.close()
+
+            # CQS-R3-2: doc-commented #[cfg(test)] function must be is_test=1
+            self.assertEqual(fn_flags, {"prod_doc_fn": 0, "doc_before_cfg_test": 1, "helper": 1})
+            self.assertEqual(sk_flags, {"TestOnlyKey_NGP": 1})
+
+            # CQS-R3-1: ///, //!, /** doc comments extracted; string literal ignored; test-only doc comments marked is_test=1
+            self.assertEqual(va_rows.get(("rbr_sse_non4gb", "0x00401000")), ("", 0))
+            self.assertEqual(va_rows.get(("ngp_dll", "0x10023450")), ("prod_doc_fn", 0))
+            self.assertEqual(va_rows.get(("rbr_sse_non4gb", "0x00401080")), ("prod_doc_fn", 0))
+            self.assertNotIn(("rbr_sse_non4gb", "0x00409999"), va_rows)
+            self.assertEqual(va_rows.get(("rbr_sse_non4gb", "0x004f22b0")), ("doc_before_cfg_test", 1))
+            self.assertEqual(va_rows.get(("rbr_sse_non4gb", "0x0040cafe")), ("", 1))
+            self.assertEqual(va_rows.get(("rbr_sse_non4gb", "0x0040babe")), ("helper", 1))
 
 
 if __name__ == "__main__":

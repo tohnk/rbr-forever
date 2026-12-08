@@ -25,7 +25,9 @@ int memberCount(TypeItem t) {
     result = count(Variant v | v = e.getVariantList().getAVariant())
   )
   or
-  t instanceof Union and result = 0
+  exists(Union u | u = t |
+    result = count(StructField sf | sf = u.getStructFieldList().getAField())
+  )
 }
 
 from TypeItem t

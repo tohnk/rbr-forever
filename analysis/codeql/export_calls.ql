@@ -7,10 +7,19 @@
 
 import rust
 
+Function enclosingFunction(AstNode n) {
+  result = n.getEnclosingCallable()
+  or
+  exists(ClosureExpr cl | cl = n.getEnclosingCallable() |
+    result = enclosingFunction(cl)
+  )
+}
+
 from Call c, Function caller, Function callee
 where
   c.fromSource() and
-  caller = c.getEnclosingCallable() and
+  not c.isFromMacroExpansion() and
+  caller = enclosingFunction(c) and
   caller.fromSource() and
   callee = c.getStaticTarget() and
   callee.fromSource()

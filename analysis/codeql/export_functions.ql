@@ -20,6 +20,25 @@ string visibilityOf(Function f) {
   if f.hasVisibility() then result = f.getVisibility().toString() else result = "private"
 }
 
+predicate hasTestAttr(Function f) {
+  exists(Attr a | a = f.getAnAttr() |
+    a.getMeta().getMetaPath().toString() = "test"
+    or
+    a.getMeta().getMetaPath().toString().matches("%::test")
+  )
+}
+
+int isTestFn(Function f) {
+  if
+    hasTestAttr(f)
+    or
+    f.getLocation().getFile().getRelativePath().matches("%/tests/%")
+    or
+    f.getLocation().getFile().getRelativePath().matches("%_test.rs")
+  then result = 1
+  else result = 0
+}
+
 from Function f
 where f.fromSource() and not f.isFromMacroExpansion()
 select
@@ -28,4 +47,5 @@ select
   f.getLocation().getEndLine() as end_line,
   f.getName().getText() as name,
   implTargetOf(f) as impl_target,
-  visibilityOf(f) as visibility
+  visibilityOf(f) as visibility,
+  isTestFn(f) as is_test

@@ -24,7 +24,6 @@ import argparse
 import os
 import sqlite3
 import sys
-import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -40,22 +39,53 @@ ARTIFACT_ALIASES: dict[str, str] = {
     "rbr": "rbr_sse_non4gb",
     "rbr_sse": "rbr_sse_non4gb",
     "rbr_sse_non4gb": "rbr_sse_non4gb",
+    "richardburnsrally_sse": "rbr_sse_non4gb",
+    "richardburnsrally_sse.exe": "rbr_sse_non4gb",
+    "rbr_sse_4gb": "rbr_sse_4gb",
+    "rbr_sse_4gb_sm3": "rbr_sse_4gb_sm3",
     "ngp": "ngp_dll",
+    "ngp.dll": "ngp_dll",
     "ngp_dll": "ngp_dll",
     "hh": "hedgehog3d_dll",
+    "hh3d": "hedgehog3d_dll",
     "hedgehog": "hedgehog3d_dll",
+    "hedgehog3d": "hedgehog3d_dll",
+    "hedgehog3d.dll": "hedgehog3d_dll",
     "hedgehog3d_dll": "hedgehog3d_dll",
     "lm": "locomotion_dll",
     "locomotion": "locomotion_dll",
+    "locomotion.dll": "locomotion_dll",
     "locomotion_dll": "locomotion_dll",
     "rx": "rbr_rx_dll",
     "rbr_rx": "rbr_rx_dll",
+    "rbr_rx.dll": "rbr_rx_dll",
     "rbr_rx_dll": "rbr_rx_dll",
     "ngpfmod": "ngpfmod_daemon_x64",
+    "ngpfmoddaemon": "ngpfmod_daemon_x64",
+    "ngpfmoddaemon.exe": "ngpfmod_daemon_x64",
     "fmod_daemon": "ngpfmod_daemon_x64",
     "ngpfmod_daemon_x64": "ngpfmod_daemon_x64",
     "fmod": "fmod_dll_x64",
+    "fmod.dll": "fmod_dll_x64",
     "fmod_dll_x64": "fmod_dll_x64",
+    "pacenote": "pacenote_dll",
+    "pacenote.dll": "pacenote_dll",
+    "pacenote_dll": "pacenote_dll",
+    "rbrhud": "rbrhud_dll",
+    "rbrhud.dll": "rbrhud_dll",
+    "rbrhud_dll": "rbrhud_dll",
+    "rbrcountdown": "rbrcountdown_dll",
+    "rbrcountdown.dll": "rbrcountdown_dll",
+    "rbrcountdown_dll": "rbrcountdown_dll",
+    "rbrcontrols": "rbrcontrols_dll",
+    "rbrcontrols.dll": "rbrcontrols_dll",
+    "rbrcontrols_dll": "rbrcontrols_dll",
+    "rsfstub": "rsfstub_dll",
+    "rsfstub.dll": "rsfstub_dll",
+    "rsfstub_dll": "rsfstub_dll",
+    "rsf_launcher": "rsf_launcher_dll",
+    "rsf_launcher.dll": "rsf_launcher_dll",
+    "rsf_launcher_dll": "rsf_launcher_dll",
 }
 
 
@@ -65,7 +95,13 @@ def resolve_artifact(raw: str | None) -> str | None:
     s = raw.strip()
     if not s:
         return None
-    return ARTIFACT_ALIASES.get(s.lower(), s)
+    low = s.lower()
+    return ARTIFACT_ALIASES.get(low, low)
+
+
+def _like_escape(pattern: str) -> str:
+    """Escape SQLite LIKE wildcards (`\\`, `%`, `_`) for literal substring matching."""
+    return pattern.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def parse_va(raw: str) -> int:
@@ -128,8 +164,7 @@ def open_ro(db_path: Path) -> sqlite3.Connection:
     resolved = db_path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"SQLite recovery map not found: {resolved}")
-    encoded = urllib.parse.quote(str(resolved), safe="/")
-    conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON;")
     try:
@@ -446,12 +481,12 @@ def cmd_refs(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     if art:
         hook_cond = (
             "((target_artifact_id = ? AND (target_va = ? OR target_func_va = ?)) "
-            "OR (source_artifact_id = ? AND (handler_va = ? OR source_func_va = ?)))"
+            "OR (source_artifact_id = ? AND (handler_va = ? OR source_func_va = ? OR source_site_va = ?)))"
         )
-        hook_params: list[Any] = [art, va, va, art, va, va, args.limit]
+        hook_params: list[Any] = [art, va, va, art, va, va, va, args.limit]
     else:
-        hook_cond = "(target_va = ? OR target_func_va = ? OR handler_va = ? OR source_func_va = ?)"
-        hook_params = [va, va, va, va, args.limit]
+        hook_cond = "(target_va = ? OR target_func_va = ? OR handler_va = ? OR source_func_va = ? OR source_site_va = ?)"
+        hook_params = [va, va, va, va, va, args.limit]
     hooks = conn.execute(
         f"""
         SELECT id, source_artifact_id, source_func_va, target_artifact_id, target_va,
@@ -556,7 +591,8 @@ def cmd_outline(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         ).fetchall()
         return " | ".join(repr(r["value"][:40]) for r in srows)
 
-    visited: set[int] = set()
+    # Track the shallowest depth at which each node was actually expanded (`args.depth + 1` if seen unexpanded at leaf depth).
+    best_expanded_depth: dict[int, int] = {}
     printed = [0]
 
     def walk(fva: int, depth: int, edge_kind: str) -> None:
@@ -578,10 +614,12 @@ def cmd_outline(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         hint_s = f"  -- {hints}" if hints else ""
         prefix = f"[{edge_kind}] " if depth > 0 else ""
 
-        if fva in visited:
+        prev_depth = best_expanded_depth.get(fva)
+        will_expand = not (depth > 0 and m["in_deg"] > args.max_callers) and depth < args.depth
+        if prev_depth is not None and (not will_expand or prev_depth <= depth):
             print(f"{indent}{prefix}{_fmt_va(fva)} {m['display_name']} [seen]")
             return
-        visited.add(fva)
+        best_expanded_depth[fva] = depth if will_expand else (prev_depth if prev_depth is not None else args.depth + 1)
 
         shared = depth > 0 and m["in_deg"] > args.max_callers
         shared_tag = f" [shared in_deg={m['in_deg']}]" if shared else ""
@@ -590,7 +628,7 @@ def cmd_outline(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
             f"{indent}{prefix}{_fmt_va(fva)} {m['display_name']} "
             f"[{m['coverage_level']} {m['body_bytes']}B {m['bucket'] or '-'}{disp_tag}]{tag}{shared_tag}{hint_s}"
         )
-        if shared or depth >= args.depth:
+        if not will_expand:
             return
 
         edges = conn.execute(
@@ -616,9 +654,9 @@ def cmd_outline(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
 
 def cmd_class(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     art = resolve_artifact(args.artifact)
-    pat = f"%{args.pattern}%"
+    pat = f"%{_like_escape(args.pattern)}%"
     params: list[Any] = [pat, pat]
-    where = "(demangled_name LIKE ? OR raw_mangled LIKE ?)"
+    where = "(demangled_name LIKE ? ESCAPE '\\' OR raw_mangled LIKE ? ESCAPE '\\')"
     if art:
         where += " AND artifact_id = ?"
         params.append(art)
@@ -637,10 +675,20 @@ def cmd_class(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     print(f"Matched {len(rows)} RTTI classes (limit={args.limit}):")
     shown_priv_classes: set[tuple[str, str]] = set()
     for r in rows:
+        act_cov = conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM v_function_effective_verdict
+            WHERE artifact_id = ? AND rtti_class = ?
+              AND effective_verdict IN ('ported_verified', 'ported_unlogged')
+            """,
+            (r["artifact_id"], r["demangled_name"]),
+        ).fetchone()[0]
+        cov_str = f"{act_cov}" if act_cov == r["covered_fns"] else f"{act_cov}(direct={r['covered_fns']})"
         print(
             f"  {r['artifact_id']}:{r['vtable_hex']}  {r['demangled_name']}  "
             f"[{r['domain']}] slots={r['slot_count']} ctors={r['ctor_count']} "
-            f"cov={r['covered_fns']} own={r['total_own_bytes']}B bases={r['bases_json']}"
+            f"cov={cov_str} own={r['total_own_bytes']}B bases={r['bases_json']}"
         )
         if args.methods:
             ctors = conn.execute(
@@ -741,19 +789,41 @@ def cmd_class(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
 
 def cmd_hooks(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     if args.unmapped:
+        if args.handler:
+            print("map_query: --handler is not supported with hooks --unmapped", file=sys.stderr)
+            return 2
+        uconds: list[str] = []
+        uparams: list[Any] = []
+        art_opt = resolve_artifact(args.artifact)
+        if args.target:
+            t_art, tva = parse_target(args.target, art_opt)
+            if t_art:
+                uconds.append("artifact_id = ?")
+                uparams.append(t_art)
+            uconds.append("entry_hex = ?")
+            uparams.append(_fmt_va(tva))
+        elif art_opt:
+            uconds.append("artifact_id = ?")
+            uparams.append(art_opt)
+        if args.module:
+            uconds.append("ngp_patch_modules LIKE ? ESCAPE '\\'")
+            uparams.append(f"%{_like_escape(args.module)}%")
+        uwhere = ("WHERE " + " AND ".join(uconds)) if uconds else ""
+        uparams.append(args.limit)
         rows = conn.execute(
-            """
-            SELECT entry_hex, body_bytes, ngp_patch_sites, ngp_patch_modules,
+            f"""
+            SELECT artifact_id, entry_hex, body_bytes, ngp_patch_sites, ngp_patch_modules,
                    ngp_bypass_status, triage_bucket, display_name
             FROM v_unmapped_ngp_targets
+            {uwhere}
             LIMIT ?
             """,
-            (args.limit,),
+            uparams,
         ).fetchall()
         print(f"Unmapped NGP targets ({len(rows)} shown, limit={args.limit}):")
         for r in rows:
             print(
-                f"  {r['entry_hex']} {r['body_bytes']:>5}B sites={r['ngp_patch_sites']} "
+                f"  {r['artifact_id']}:{r['entry_hex']} {r['body_bytes']:>5}B sites={r['ngp_patch_sites']} "
                 f"[{r['triage_bucket']}] {r['display_name']} ({r['ngp_patch_modules'] or '-'}) "
                 f"bypass={r['ngp_bypass_status'] or '-'}"
             )
@@ -766,14 +836,20 @@ def cmd_hooks(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         conds.append("(source_artifact_id = ? OR target_artifact_id = ?)")
         params.extend([art, art])
     if args.module:
-        conds.append("source_module_label LIKE ?")
-        params.append(f"%{args.module}%")
+        conds.append("source_module_label LIKE ? ESCAPE '\\'")
+        params.append(f"%{_like_escape(args.module)}%")
     if args.target:
-        tva = parse_va(args.target)
+        t_art, tva = parse_target(args.target)
+        if t_art:
+            conds.append("target_artifact_id = ?")
+            params.append(t_art)
         conds.append("(target_va = ? OR target_func_va = ?)")
         params.extend([tva, tva])
     if args.handler:
-        hva = parse_va(args.handler)
+        h_art, hva = parse_target(args.handler)
+        if h_art:
+            conds.append("source_artifact_id = ?")
+            params.append(h_art)
         conds.append("handler_va = ?")
         params.append(hva)
     where = ("WHERE " + " AND ".join(conds)) if conds else ""
@@ -802,8 +878,9 @@ def cmd_hooks(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
 
 def cmd_strings(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     art = resolve_artifact(args.artifact)
-    params: list[Any] = [f"%{args.pattern}%"]
-    where = "fs.value LIKE ?"
+    esc_pat = f"%{_like_escape(args.pattern)}%"
+    params: list[Any] = [esc_pat]
+    where = "fs.value LIKE ? ESCAPE '\\'"
     if art:
         where += " AND fs.artifact_id = ?"
         params.append(art)
@@ -835,8 +912,8 @@ def cmd_strings(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         return 0
 
     # Fallback: raw strings table if no function xref matched
-    sparams: list[Any] = [f"%{args.pattern}%"]
-    swhere = "value LIKE ?"
+    sparams: list[Any] = [esc_pat]
+    swhere = "value LIKE ? ESCAPE '\\'"
     if art:
         swhere += " AND artifact_id = ?"
         sparams.append(art)
@@ -882,17 +959,72 @@ def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     kind = args.kind
     if kind == "summary":
         print("=== Core Engine Summary (v_core_engine_summary) ===")
-        for r in conn.execute("SELECT * FROM v_core_engine_summary ORDER BY artifact_id"):
-            if art and r["artifact_id"] != art:
-                continue
+        if args.subsystem:
+            core_conds = ["ft.triage_bucket = 'in_scope_game'", "COALESCE(ft.inferred_subsystem, '(unassigned)') = ?"]
+            core_params: list[Any] = [args.subsystem]
+            if art:
+                core_conds.append("ft.artifact_id = ?")
+                core_params.append(art)
+            core_rows = conn.execute(
+                f"""
+                SELECT ft.artifact_id,
+                       COUNT(*) AS core_fns,
+                       ROUND(SUM(ft.body_bytes) / 1024.0, 1) AS core_kb,
+                       SUM(CASE WHEN ft.body_bytes > 128 THEN 1 ELSE 0 END) AS substantive_fns_gt128,
+                       SUM(CASE WHEN f.coverage_level IN ('L3', 'L4') THEN 1 ELSE 0 END) AS l34_fns,
+                       ROUND(SUM(CASE WHEN f.coverage_level IN ('L3', 'L4') THEN ft.body_bytes ELSE 0 END) / 1024.0, 1) AS l34_kb,
+                       ROUND(100.0 * SUM(CASE WHEN f.coverage_level IN ('L3', 'L4') THEN ft.body_bytes ELSE 0 END) / MAX(SUM(ft.body_bytes), 1), 1) AS l34_pct_kb
+                FROM function_triage ft
+                LEFT JOIN functions f
+                  ON f.artifact_id = ft.artifact_id AND f.address_space = 'ram' AND f.entry_va = ft.entry_va
+                WHERE {' AND '.join(core_conds)}
+                GROUP BY ft.artifact_id
+                ORDER BY ft.artifact_id
+                """,
+                core_params,
+            ).fetchall()
+        else:
+            core_rows = [
+                r
+                for r in conn.execute("SELECT * FROM v_core_engine_summary ORDER BY artifact_id")
+                if not art or r["artifact_id"] == art
+            ]
+        for r in core_rows:
             print(
                 f"  {r['artifact_id']:20s} fns={r['core_fns']:>5} ({r['core_kb']:>6.1f} KB, >128B={r['substantive_fns_gt128']:>4})  "
                 f"L3/L4={r['l34_fns']:>3} ({r['l34_kb']:>5.1f} KB / {r['l34_pct_kb']:>4.1f}%)"
             )
         print("\n=== Subsystem Coverage (v_subsystem_coverage) ===")
-        for r in conn.execute("SELECT * FROM v_subsystem_coverage"):
-            if args.subsystem and r["subsystem_id"] != args.subsystem:
-                continue
+        if art:
+            sub_conds = ["ft.triage_bucket = 'in_scope_game'", "ft.artifact_id = ?"]
+            sub_params: list[Any] = [art]
+            if args.subsystem:
+                sub_conds.append("COALESCE(ft.inferred_subsystem, '(unassigned)') = ?")
+                sub_params.append(args.subsystem)
+            sub_rows = conn.execute(
+                f"""
+                SELECT COALESCE(ft.inferred_subsystem, '(unassigned)') AS subsystem_id,
+                       COUNT(*) AS core_fns,
+                       ROUND(SUM(ft.body_bytes) / 1024.0, 1) AS core_kb,
+                       SUM(CASE WHEN f.coverage_level IN ('L3', 'L4') THEN 1 ELSE 0 END) AS l34_fns,
+                       ROUND(SUM(CASE WHEN f.coverage_level IN ('L3', 'L4') THEN ft.body_bytes ELSE 0 END) / 1024.0, 1) AS l34_kb,
+                       ROUND(100.0 * SUM(CASE WHEN f.coverage_level IN ('L3', 'L4') THEN ft.body_bytes ELSE 0 END) / MAX(SUM(ft.body_bytes), 1), 1) AS l34_pct_kb
+                FROM function_triage ft
+                LEFT JOIN functions f
+                  ON f.artifact_id = ft.artifact_id AND f.address_space = 'ram' AND f.entry_va = ft.entry_va
+                WHERE {' AND '.join(sub_conds)}
+                GROUP BY COALESCE(ft.inferred_subsystem, '(unassigned)')
+                ORDER BY core_kb DESC
+                """,
+                sub_params,
+            ).fetchall()
+        else:
+            sub_rows = [
+                r
+                for r in conn.execute("SELECT * FROM v_subsystem_coverage")
+                if not args.subsystem or r["subsystem_id"] == args.subsystem
+            ]
+        for r in sub_rows:
             print(
                 f"  {r['subsystem_id']:22s} fns={r['core_fns']:>5} ({r['core_kb']:>6.1f} KB)  "
                 f"L3/L4={r['l34_fns']:>3} ({r['l34_kb']:>5.1f} KB / {r['l34_pct_kb']:>4.1f}%)"
@@ -900,31 +1032,92 @@ def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         return 0
 
     if kind == "consequential":
+        def _conseq_agg_sql(group_cols: str, select_prefix: str, where_sql: str, order_sql: str) -> str:
+            return f"""
+                SELECT {select_prefix},
+                       ROUND(SUM(body_bytes) / 1024.0, 1) AS total_kb,
+                       ROUND(SUM(CASE WHEN effective_verdict = 'ported_verified' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS ported_verified_kb,
+                       ROUND(SUM(CASE WHEN effective_verdict = 'ported_unlogged' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS ported_unlogged_kb,
+                       ROUND(SUM(CASE WHEN effective_verdict = 'missing_consequential' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS missing_consequential_kb,
+                       ROUND(SUM(CASE WHEN effective_verdict = 'plumbing_irrelevant' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS plumbing_irrelevant_kb,
+                       ROUND(SUM(CASE WHEN effective_verdict = 'out_of_scope' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS out_of_scope_kb,
+                       ROUND(SUM(CASE WHEN effective_verdict = 'undecided' THEN body_bytes ELSE 0 END) / 1024.0, 1) AS undecided_kb,
+                       SUM(CASE WHEN effective_verdict = 'undecided' AND body_bytes > 128 THEN 1 ELSE 0 END) AS undecided_gt128_fns,
+                       ROUND(SUM(CASE WHEN effective_verdict = 'undecided' AND body_bytes > 128 THEN body_bytes ELSE 0 END) / 1024.0, 1) AS undecided_gt128_kb,
+                       ROUND(100.0 * SUM(CASE WHEN effective_verdict <> 'undecided' THEN body_bytes ELSE 0 END) / MAX(SUM(body_bytes), 1), 1) AS decided_pct_kb,
+                       CASE WHEN SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential', 'undecided') THEN body_bytes ELSE 0 END) = 0 THEN NULL
+                            ELSE ROUND(100.0 * SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged') THEN body_bytes ELSE 0 END)
+                                       / SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential', 'undecided') THEN body_bytes ELSE 0 END), 1)
+                       END AS min_consequential_pct_kb,
+                       CASE WHEN SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential', 'undecided') THEN body_bytes ELSE 0 END) = 0 THEN NULL
+                            ELSE ROUND(100.0 * SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'undecided') THEN body_bytes ELSE 0 END)
+                                       / SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential', 'undecided') THEN body_bytes ELSE 0 END), 1)
+                       END AS max_consequential_pct_kb,
+                       CASE WHEN SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential') THEN body_bytes ELSE 0 END) = 0 THEN NULL
+                            ELSE ROUND(100.0 * SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged') THEN body_bytes ELSE 0 END)
+                                       / SUM(CASE WHEN effective_verdict IN ('ported_verified', 'ported_unlogged', 'missing_consequential') THEN body_bytes ELSE 0 END), 1)
+                       END AS consequential_pct_kb
+                FROM v_function_effective_verdict
+                {where_sql}
+                GROUP BY {group_cols}
+                ORDER BY {order_sql}
+            """
+
         print("=== Consequential Coverage by Binary & Bucket (v_consequential_coverage) ===")
-        for r in conn.execute("SELECT * FROM v_consequential_coverage"):
-            if art and r["artifact_id"] != art:
-                continue
+        if args.subsystem:
+            bconds = ["effective_subsystem = ?"]
+            bparams: list[Any] = [args.subsystem]
+            if art:
+                bconds.append("artifact_id = ?")
+                bparams.append(art)
+            bin_rows = conn.execute(
+                _conseq_agg_sql("artifact_id, triage_bucket", "artifact_id, triage_bucket", "WHERE " + " AND ".join(bconds), "triage_bucket, total_kb DESC"),
+                bparams,
+            ).fetchall()
+        else:
+            bin_rows = [
+                r
+                for r in conn.execute("SELECT * FROM v_consequential_coverage")
+                if not art or r["artifact_id"] == art
+            ]
+        for r in bin_rows:
             cmin = f"{r['min_consequential_pct_kb']:>5.1f}%" if r["min_consequential_pct_kb"] is not None else "   n/a"
-            cmax = f"{r['consequential_pct_kb']:>5.1f}%" if r["consequential_pct_kb"] is not None else "   n/a"
+            cmax = f"{r['max_consequential_pct_kb']:>5.1f}%" if r["max_consequential_pct_kb"] is not None else "   n/a"
+            cdec = f"{r['consequential_pct_kb']:>5.1f}%" if r["consequential_pct_kb"] is not None else "   n/a"
             print(
                 f"  {r['artifact_id']:19s} [{r['triage_bucket']:16s}] tot={r['total_kb']:>6.1f}KB  "
                 f"ver={r['ported_verified_kb']:>5.1f} unlog={r['ported_unlogged_kb']:>5.1f} "
                 f"miss={r['missing_consequential_kb']:>5.1f} plumb={r['plumbing_irrelevant_kb']:>5.1f} "
                 f"oos={r['out_of_scope_kb']:>4.1f} undec={r['undecided_kb']:>6.1f} (>128B={r['undecided_gt128_fns']:>4}/{r['undecided_gt128_kb']:>6.1f}KB)  "
-                f"dec={r['decided_pct_kb']:>5.1f}% bounds=[{cmin}..{cmax}]"
+                f"dec={r['decided_pct_kb']:>5.1f}% dec_rate={cdec} bounds=[{cmin}..{cmax}]"
             )
         print("\n=== Consequential Coverage by Subsystem (v_consequential_coverage_by_subsystem) ===")
-        for r in conn.execute("SELECT * FROM v_consequential_coverage_by_subsystem"):
-            if args.subsystem and r["subsystem_id"] != args.subsystem:
-                continue
+        if art:
+            sconds = ["artifact_id = ?"]
+            sparams: list[Any] = [art]
+            if args.subsystem:
+                sconds.append("effective_subsystem = ?")
+                sparams.append(args.subsystem)
+            sub_rows = conn.execute(
+                _conseq_agg_sql("effective_subsystem", "effective_subsystem AS subsystem_id", "WHERE " + " AND ".join(sconds), "undecided_gt128_kb DESC, total_kb DESC"),
+                sparams,
+            ).fetchall()
+        else:
+            sub_rows = [
+                r
+                for r in conn.execute("SELECT * FROM v_consequential_coverage_by_subsystem")
+                if not args.subsystem or r["subsystem_id"] == args.subsystem
+            ]
+        for r in sub_rows:
             cmin = f"{r['min_consequential_pct_kb']:>5.1f}%" if r["min_consequential_pct_kb"] is not None else "   n/a"
-            cmax = f"{r['consequential_pct_kb']:>5.1f}%" if r["consequential_pct_kb"] is not None else "   n/a"
+            cmax = f"{r['max_consequential_pct_kb']:>5.1f}%" if r["max_consequential_pct_kb"] is not None else "   n/a"
+            cdec = f"{r['consequential_pct_kb']:>5.1f}%" if r["consequential_pct_kb"] is not None else "   n/a"
             print(
                 f"  {r['subsystem_id']:22s} tot={r['total_kb']:>6.1f}KB  "
                 f"ver={r['ported_verified_kb']:>5.1f} unlog={r['ported_unlogged_kb']:>5.1f} "
                 f"miss={r['missing_consequential_kb']:>5.1f} plumb={r['plumbing_irrelevant_kb']:>5.1f} "
-                f"undec={r['undecided_kb']:>6.1f} (>128B={r['undecided_gt128_fns']:>4}/{r['undecided_gt128_kb']:>6.1f}KB)  "
-                f"dec={r['decided_pct_kb']:>5.1f}% bounds=[{cmin}..{cmax}]"
+                f"oos={r['out_of_scope_kb']:>4.1f} undec={r['undecided_kb']:>6.1f} (>128B={r['undecided_gt128_fns']:>4}/{r['undecided_gt128_kb']:>6.1f}KB)  "
+                f"dec={r['decided_pct_kb']:>5.1f}% dec_rate={cdec} bounds=[{cmin}..{cmax}]"
             )
         return 0
 
@@ -950,28 +1143,50 @@ def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         return 0
 
     if kind == "ngp":
-        rows = conn.execute("SELECT * FROM v_ngp_core_uncovered LIMIT ?", (args.limit,)).fetchall()
+        if art and art != "ngp_dll":
+            print(f"map_query: --kind ngp only covers ngp_dll (got --artifact {art})", file=sys.stderr)
+            return 2
+        conds = []
+        params = []
+        if args.subsystem:
+            conds.append("effective_subsystem = ?")
+            params.append(args.subsystem)
+        where = ("WHERE " + " AND ".join(conds)) if conds else ""
+        params.append(args.limit)
+        rows = conn.execute(f"SELECT * FROM v_ngp_core_uncovered {where} LIMIT ?", params).fetchall()
         print(f"=== NGP Core Uncovered ({len(rows)} shown) ===")
         for r in rows:
             print(
                 f"  ngp_dll:{r['entry_hex']} {r['body_bytes']:>5}B deg=({r['in_deg']},{r['out_deg']}) "
-                f"handler={r['is_hook_handler']} {r['display_name']}  {_sanitize_preview(r['sample_strings'])}"
+                f"handler={r['is_hook_handler']} sub={r['effective_subsystem']} {r['display_name']}  {_sanitize_preview(r['sample_strings'])}"
             )
         return 0
 
     if kind == "rtti":
+        conds = []
         params = []
-        where = ""
         if art:
-            where = "WHERE artifact_id = ?"
+            conds.append("r.artifact_id = ?")
             params.append(art)
+        if args.subsystem:
+            conds.append(
+                """EXISTS (
+                    SELECT 1 FROM v_function_effective_verdict v
+                    WHERE v.artifact_id = r.artifact_id
+                      AND v.rtti_class = r.demangled_name
+                      AND v.effective_verdict = 'undecided'
+                      AND v.effective_subsystem = ?
+                )"""
+            )
+            params.append(args.subsystem)
+        where = ("WHERE " + " AND ".join(conds)) if conds else ""
         params.append(args.limit)
-        rows = conn.execute(f"SELECT * FROM v_uncovered_rtti_classes {where} LIMIT ?", params).fetchall()
+        rows = conn.execute(f"SELECT r.* FROM v_uncovered_rtti_classes r {where} LIMIT ?", params).fetchall()
         print(f"=== Uncovered RTTI Classes ({len(rows)} shown) ===")
         for r in rows:
             print(
                 f"  {r['artifact_id']}:{r['vtable_hex']} [{r['domain']}] {r['demangled_name']} "
-                f"slots={r['slot_count']} ctors={r['ctor_count']} own={r['own_kb']}KB"
+                f"slots={r['slot_count']} ctors={r['ctor_count']} undec={r['undec_fns']} ({r['undec_kb']}KB)"
             )
         return 0
 
@@ -984,7 +1199,7 @@ def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
                 FROM v_function_effective_verdict v2
                 WHERE v2.artifact_id = v.artifact_id
                   AND v2.rtti_class = v.rtti_class
-                  AND v2.effective_verdict = 'ported_verified'
+                  AND v2.effective_verdict IN ('ported_verified', 'ported_unlogged')
             )""",
         ]
         params = []
@@ -1001,7 +1216,7 @@ def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
                    v.rtti_class,
                    COUNT(*) AS undec_fns,
                    ROUND(SUM(v.body_bytes) / 1024.0, 1) AS undec_kb,
-                   SUM(CASE WHEN v.rtti_role LIKE 'vfn_%' THEN 1 ELSE 0 END) AS vfn_cnt,
+                   SUM(CASE WHEN substr(v.rtti_role, 1, 4) = 'vfn_' THEN 1 ELSE 0 END) AS vfn_cnt,
                    SUM(CASE WHEN v.rtti_role = 'ctor_dtor' THEN 1 ELSE 0 END) AS ctor_cnt,
                    SUM(CASE WHEN v.rtti_role = 'private_helper' THEN 1 ELSE 0 END) AS priv_cnt
             FROM v_function_effective_verdict v
@@ -1066,18 +1281,22 @@ def cmd_frontier(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
             )
         return 0
 
+    conds = []
     params = []
-    where = ""
     if art:
-        where = "WHERE artifact_id = ?"
+        conds.append("artifact_id = ?")
         params.append(art)
+    if args.subsystem:
+        conds.append("effective_subsystem = ?")
+        params.append(args.subsystem)
+    where = ("WHERE " + " AND ".join(conds)) if conds else ""
     params.append(args.limit)
     rows = conn.execute(f"SELECT * FROM v_gray_zone_audit {where} LIMIT ?", params).fetchall()
     print(f"=== Gray-Zone Audit ({len(rows)} shown) ===")
     for r in rows:
         print(
             f"  {r['artifact_id']}:{r['entry_hex']} {r['body_bytes']:>5}B deg=({r['in_deg']},{r['out_deg']}) "
-            f"island={r['island_id'] or '-'} {r['display_name']}  {_sanitize_preview(r['sample_strings'])}"
+            f"island={r['island_id'] or '-'} sub={r['effective_subsystem']} {r['display_name']}  {_sanitize_preview(r['sample_strings'])}"
         )
     return 0
 

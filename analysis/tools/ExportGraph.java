@@ -21,6 +21,8 @@ import ghidra.framework.Application;
 import ghidra.util.exception.CancelledException;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressIterator;
+import ghidra.program.model.address.AddressRange;
+import ghidra.program.model.address.AddressRangeIterator;
 import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.DataIterator;
@@ -216,7 +218,7 @@ public class ExportGraph extends GhidraScript {
                 String thunkTargetNs = null;
                 boolean thunkTargetExt = false;
                 if (isThunk) {
-                    Function tf = fn.getThunkedFunction(false);
+                    Function tf = fn.getThunkedFunction(true);
                     if (tf != null) {
                         thunkTargetVa = tf.getEntryPoint().getOffset();
                         thunkTargetName = tf.getName();
@@ -228,10 +230,21 @@ public class ExportGraph extends GhidraScript {
                 int bodyRanges = 0;
                 int insnCount = 0;
                 int indirectCalls = 0;
+                StringBuilder rangesJson = new StringBuilder("[");
                 if (!isExt) {
                     AddressSetView body = fn.getBody();
                     bodyBytes = body.getNumAddresses();
                     bodyRanges = body.getNumAddressRanges();
+                    AddressRangeIterator rit = body.getAddressRanges(true);
+                    boolean firstRange = true;
+                    while (rit.hasNext()) {
+                        AddressRange rng = rit.next();
+                        if (!firstRange) rangesJson.append(",");
+                        firstRange = false;
+                        long rStart = rng.getMinAddress().getOffset();
+                        long rEndExcl = rng.getMaxAddress().getOffset() + 1L;
+                        rangesJson.append("[").append(rStart).append(",").append(rEndExcl).append("]");
+                    }
                     InstructionIterator iit = listing.getInstructions(body, true);
                     while (iit.hasNext()) {
                         Instruction ins = iit.next();
@@ -242,6 +255,7 @@ public class ExportGraph extends GhidraScript {
                         }
                     }
                 }
+                rangesJson.append("]");
                 if (!first) w.write(",\n");
                 first = false;
                 w.write("    {"
@@ -259,6 +273,7 @@ public class ExportGraph extends GhidraScript {
                     + ",\"cc\":" + js(fn.getCallingConventionName())
                     + ",\"body_bytes\":" + bodyBytes
                     + ",\"body_ranges\":" + bodyRanges
+                    + ",\"ranges\":" + rangesJson.toString()
                     + ",\"insn_count\":" + insnCount
                     + ",\"indirect_calls\":" + indirectCalls
                     + "}");
