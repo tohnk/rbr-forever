@@ -7,7 +7,7 @@ Active plan: [plan.md](plan.md) · Engineering & RE Workflow: [workflow.md](work
 
 ## Purpose & Boundaries
 
-Replace educated estimates of *"how much of offline RSF RBR is ported and how close is it in look and behavior?"* with a **two-stage, deterministic measurement and closure plan** — running **Stage 1 (Bottom-Up)** first (**1A** schema & inventory tooling → **1B** Rust → Ghidra verification & bug-fix sweep of our existing codebase → **1C** Ghidra → Rust residual frontier triage → **1D** close prioritized missing gaps), followed by **Stage 2 (Top-Down Runtime Oracle & Playtest Verification)** to prove end-to-end look, sound, driving feel, and hardware parity against live Windows RSF RBR.
+Replace educated estimates of *"how much of offline RSF RBR is ported and how close is it in look and behavior?"* with a **bottom-up deterministic measurement and closure plan** — running **Stage 1 (Bottom-Up)** end-to-end (**1A** schema & inventory tooling → **1B** Rust → Ghidra accounting & parity audit of our existing codebase → **1C** Ghidra → Rust residual frontier inventory & semantic recovery → **1D** close prioritized missing gaps). Once Stage 1B finishes auditing our Rust codebase against Ghidra, we move directly into **Stage 1C (bottom-up Ghidra inventory and semantic recovery)** rather than top-down testing. **Stage 2 (Top-Down Side-by-Side Live Windows RSF RBR Oracle & Physical Playtesting)** is explicitly **deferred until requested by the user**.
 
 - **Strictly faithful offline RSF RBR scope:** Applies to `main` (offline RBR 1.02 SSE + NGP 7.5 rev 779 + RSF/BTB content and shipped offline RSF plugins, direct-LDR hardware MSAA `1×`/`4×`). Modern visual remaster features (HDR, modern bloom, volumetric clouds, SSR, GI, TAA) remain out of scope for `main` and deferred to a future `enhanced` branch.
 - **Anti-circularity & non-destructive invariant:** All binary triage verdicts flow strictly one-way from shipped binaries and assets (`out/rbr_game/`, `out/rbr_binaries/`). Never delete raw rows in `analysis/recovery/index.sqlite`, and never discard code heuristically without recording an auditable semantic disposition.
@@ -128,9 +128,11 @@ Before Stage 1B/1C finish auditing our codebase and the remaining Ghidra cluster
 
 ---
 
-## 4. Stage 2 (After Bottom-Up) — Top-Down Side-by-Side Runtime Oracle & Player-Facing Fidelity Scorecard
+## 4. Stage 2 *(Deferred Until Explicitly Requested by User)* — Top-Down Side-by-Side Runtime Oracle & Player-Facing Fidelity Scorecard
 
-Once Stage 1 drives `undecided → 0` and closes high-value `missing_consequential` gaps, run top-down behavioral and perceptual verification against **live Windows RSF RBR** and **real sim-rig hardware** to measure how indistinguishable the composed game is to a player.
+> **Status: Deferred until explicitly requested by the user.** Do not schedule or start Stage 2 automatically after Stage 1B or Stage 1C; after Stage 1B completes our Rust → Ghidra accounting and parity audit, proceed directly to **Stage 1C (bottom-up Ghidra inventory & semantic recovery)** and **Stage 1D (gap closure)**.
+
+If and when explicitly requested by the user after Stage 1 establishes the faithful static baseline, run top-down behavioral and perceptual verification against **live Windows RSF RBR** and **real sim-rig hardware** to measure how indistinguishable the composed game is to a player.
 
 ### 4.1 Weighted Player-Facing Scorecard
 
@@ -154,6 +156,6 @@ $$\text{Overall Closeness} = \sum_{i=1}^{5} w_i \cdot (\text{Breadth}_i \times \
   1. **1A + 1B (Ours → Binary):** Every `crates/*/src/` file is classified (`retail_behavior` vs `native_rust`/`stage_b`), every retail-behavior module is verified against Ghidra with discovered parity bugs fixed and discriminating tests merged, and verified routines are logged in `symbols.jsonl` (`L4`, or `L2` + `missing_consequential` for partial branches).
   2. **1C (Binary → Ours):** `undecided = 0` in `v_consequential_coverage` across all `in_scope_game` and `unclassified_app` functions (starting with all substantive `>128 B` functions and finishing with the `<=128 B` end-game tail sweep), plus unindexed offline RSF plugins and `out/rbr_game/` asset categories; `build_map.py` validates every disposition with `0` unresolved links and publishes an exact, non-circular `Consequential Coverage` percentage.
   3. **1D (Gap Closure):** All agreed high/medium `missing_consequential` gaps (Options/Audio UI, Windows FFB, `Audio/RS` Rally School voiceovers, podium ambience, `filter.rbz`, roadside crash set-piece, `acci*/weat*.ini`, plus any newly surfaced binary-frontier gaps and chosen display plugins) are closed and verified under the `GEMINI.md` merge gate.
-- **Stage 2 Complete (Top-Down):**
+- **Stage 2 Complete (Top-Down — *Deferred Until Explicitly Requested by User*):**
   1. Live Windows RSF RBR side-by-side capture suites (physics telemetry, matched-camera frames, matched-replay audio) executed and archived with measured error bounds and resolved regressions.
   2. Real-rig human playtest scorecard signed off across gravel/tarmac/snow + BTB + dusk/night/rain + 3D Frontend/Service/Podium scenes.
