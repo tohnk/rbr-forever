@@ -383,6 +383,20 @@ pub struct BreakablePropSpec {
     pub is_fence: bool,
     /// Original `.trk` / `.lbs` `(1,6)` placement ID when sourced from a classic stage (`RR-10`).
     pub lbs_object_id: Option<u32>,
+    /// Exact `Physics/physics.lsp` local inverse inertia diagonal `(1/Ix, 1/Iy, 1/Iz)` (`RBR!0x0046e7a4`).
+    pub inv_inertia_diag: Vec3,
+    /// Retail `Physics/physics.lsp` sleep settle delay (s), linear sleep velocity (m/s), and angular sleep velocity (rad/s).
+    pub sleep_delay_s: f32,
+    pub linear_sleep_vel: f32,
+    pub angular_sleep_vel: f32,
+}
+
+impl BreakablePropSpec {
+    /// Default inertia & sleep thresholds for BTB / synthetic breakable props.
+    pub const DEFAULT_INV_INERTIA: Vec3 = Vec3::new(0.1, 0.1, 0.1);
+    pub const DEFAULT_SLEEP_DELAY_S: f32 = 0.75;
+    pub const DEFAULT_LINEAR_SLEEP_VEL: f32 = 0.5;
+    pub const DEFAULT_ANGULAR_SLEEP_VEL: f32 = 1.0;
 }
 
 /// Acceleration structure over a stage's `.col` root + subchunk BVHs (or BTB/RX triangle BVH),
@@ -810,6 +824,10 @@ impl StageCollision {
                                 color_rgb,
                                 is_fence: half_extents_phys.x < 0.15 && half_extents_phys.y < 0.15,
                                 lbs_object_id: None,
+                                inv_inertia_diag: BreakablePropSpec::DEFAULT_INV_INERTIA,
+                                sleep_delay_s: BreakablePropSpec::DEFAULT_SLEEP_DELAY_S,
+                                linear_sleep_vel: BreakablePropSpec::DEFAULT_LINEAR_SLEEP_VEL,
+                                angular_sleep_vel: BreakablePropSpec::DEFAULT_ANGULAR_SLEEP_VEL,
                             },
                         );
                     }
@@ -1098,6 +1116,10 @@ impl StageCollision {
                     },
                     is_fence: half_extents.x < 0.15 && half_extents.y < 0.15,
                     lbs_object_id: None,
+                    inv_inertia_diag: BreakablePropSpec::DEFAULT_INV_INERTIA,
+                    sleep_delay_s: BreakablePropSpec::DEFAULT_SLEEP_DELAY_S,
+                    linear_sleep_vel: BreakablePropSpec::DEFAULT_LINEAR_SLEEP_VEL,
+                    angular_sleep_vel: BreakablePropSpec::DEFAULT_ANGULAR_SLEEP_VEL,
                 },
             );
         }
@@ -1182,6 +1204,10 @@ impl StageCollision {
                     },
                     is_fence: hx < 0.15 && hy < 0.15,
                     lbs_object_id: None,
+                    inv_inertia_diag: BreakablePropSpec::DEFAULT_INV_INERTIA,
+                    sleep_delay_s: BreakablePropSpec::DEFAULT_SLEEP_DELAY_S,
+                    linear_sleep_vel: BreakablePropSpec::DEFAULT_LINEAR_SLEEP_VEL,
+                    angular_sleep_vel: BreakablePropSpec::DEFAULT_ANGULAR_SLEEP_VEL,
                 },
             );
         }
@@ -1771,6 +1797,85 @@ impl StageCollision {
             normal_d,
             best_t,
         ))
+    }
+
+    /// Registers a retail `"animationobject"` (`def_id = 9`, `RBR!0x00440980` / `0x00440a20`)
+    /// spectator/marshal collision sphere (`center = pos_phys + (0, 0, 1.0)`, `radius = 0.3 m`)
+    /// for a stage animated character whose `load_*.lua` returns `CreateCollisionMesh() != 0`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00440980, rbr_sse_non4gb:0x00440a20, rbr_sse_non4gb:0x00441480
+    pub fn add_animated_character_proxy(&mut self, pos_phys: Vec3) {
+        if !pos_phys.is_finite() {
+            return;
+        }
+        let center = pos_phys + Vec3::new(0.0, 0.0, 1.0);
+        let radius = 0.3f32;
+        let aabb = Aabb {
+            min: (center - Vec3::splat(radius)).to_array(),
+            max: (center + Vec3::splat(radius)).to_array(),
+        };
+        self.damping_volumes.push(DampingVolume {
+            shape: DampingVolumeShape::Sphere { center, radius },
+            aabb,
+            surface_flag: SURFACE_FLAG_SPECTATOR,
+            is_spectator: true,
+        });
+    }
+
+    /// Retail `CCollisionSystem::PushSphereOutOfTriangles` (`RBR!0x004fe5e0`) used by the 3-stage
+    /// chase camera occlusion pipeline (`0x00488840`) to push a camera sphere of radius `radius_m`
+    /// out of solid stage terrain and rigid prop triangles.
+    ///
+    /// Returns `(pushed_pos_phys, did_hit)`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004fe5e0, rbr_sse_non4gb:0x00488840
+    #[must_use]
+    pub fn push_sphere_out_of_triangles(&self, pos_phys: Vec3, radius_m: f32) -> (Vec3, bool) {
+        if !pos_phys.is_finite() || !radius_m.is_finite() || radius_m <= 1e-5 {
+            return (pos_phys, false);
+        }
+        let r = radius_m.abs();
+        let empty = BTreeSet::new();
+        let mut tris = Vec::new();
+        self.query_aabb_triangles(
+            pos_phys - Vec3::splat(r),
+            pos_phys + Vec3::splat(r),
+            &empty,
+            256,
+            &mut tris,
+        );
+        let mut cur = pos_phys;
+        let mut hit = false;
+        let r_sq = r * r;
+        for tri in &tris {
+            if matches!(
+                tri.object_kind,
+                CollisionObjectKind::BendableProp
+                    | CollisionObjectKind::SoftDampingProp
+                    | CollisionObjectKind::SpectatorZone { .. }
+            ) {
+                continue;
+            }
+            let [v0, v1, v2] = tri.vertices;
+            let closest = closest_point_on_triangle(cur, v0, v1, v2);
+            let diff = cur - closest;
+            let dist_sq = diff.length_squared();
+            if dist_sq >= r_sq {
+                continue;
+            }
+            let n = tri.normal;
+            let plane_d = (cur - v0).dot(n);
+            if plane_d > 0.0 && plane_d < r {
+                cur += (r - plane_d) * n;
+                hit = true;
+            } else if dist_sq > 1e-12 {
+                let dist = dist_sq.sqrt();
+                let dir = diff / dist;
+                cur += (r - dist) * dir;
+                hit = true;
+            }
+        }
+        (cur, hit)
     }
 
     /// Casts a line segment `start -> end` in physics RH Z-up space and returns the closest hit
@@ -4221,40 +4326,157 @@ fn trk_scaled_triangle_has_exact_zero_area(
     nx_zero && ny_zero && nz_zero
 }
 
-/// Maps `.trk` chunk `(3, 0x16)` `object_kind` and `surface_flag` to [`CollisionObjectKind`]
-/// using the `"Solid"` mass table from `Physics/physics.lsp` and `RBR!0x004f4ac0` / `0x0052c220`.
+/// Exact `Physics/physics.lsp` dynamic prop parameters for retail `.trk` `object_kind` and
+/// `RBR!0x005267d0` (`"CONE"` / `"BANNER_STAND"`) substring overrides.
+///
+/// Provenance: rbr_sse_non4gb:0x0046e7a4, rbr_sse_non4gb:0x0046ea6c, rbr_sse_non4gb:0x005267d0
+#[derive(Debug, Clone, Copy)]
+struct TrkBreakableParams {
+    mass_kg: f32,
+    very_soft: bool,
+    inv_inertia_diag: Vec3,
+    sleep_delay_s: f32,
+    linear_sleep_vel: f32,
+    angular_sleep_vel: f32,
+    effective_kind: u32,
+}
+
+fn trk_breakable_params(object_kind: u32, mesh_name: &str) -> Option<TrkBreakableParams> {
+    // Retail `RBR!0x005267d0` (`OnStuffAddSingle`): explicit case-sensitive `strstr` overrides
+    // BEFORE dispatching the `.trk` `def_id` factory (fixes `4` shipped `object_kind == 0`
+    // `BANNER_STAND_TEST_COL.KSH` instances).
+    if mesh_name.contains("CONE") {
+        return Some(TrkBreakableParams {
+            mass_kg: 5.0,
+            very_soft: true,
+            inv_inertia_diag: Vec3::new(1.0, 1.0, 1.5),
+            sleep_delay_s: 0.75,
+            linear_sleep_vel: 0.5,
+            angular_sleep_vel: 1.0,
+            effective_kind: 1,
+        });
+    }
+    if mesh_name.contains("BANNER_STAND") {
+        return Some(TrkBreakableParams {
+            mass_kg: 100.0,
+            very_soft: false,
+            inv_inertia_diag: Vec3::splat(0.01),
+            sleep_delay_s: 1.0,
+            linear_sleep_vel: 2.0,
+            angular_sleep_vel: 6.0,
+            effective_kind: 6,
+        });
+    }
+    // Retail `RBR!0x0046e7a4..0x0046e809` jump table (`0x0046ea6c`): ONLY `object_kind` in
+    // `{1, 2, 3, 6, 7, 8, 9, 10}` map to breakable `Physics/physics.lsp` defs. Kinds `0`, `4`,
+    // `5`, and `>= 11` (critically `object_kind == 15` `HO_BUSH01.KSH`, 24,341 Hokkaido instances)
+    // fall through to `def_id = 1` (`GENERIC` static / bendable).
+    match object_kind {
+        1 => Some(TrkBreakableParams {
+            mass_kg: 5.0, // TRAFFIC_CONE (InvMass 0.2)
+            very_soft: true,
+            inv_inertia_diag: Vec3::new(1.0, 1.0, 1.5),
+            sleep_delay_s: 0.75,
+            linear_sleep_vel: 0.5,
+            angular_sleep_vel: 1.0,
+            effective_kind: 1,
+        }),
+        2 => Some(TrkBreakableParams {
+            mass_kg: 3003.0, // PIG (InvMass 0.000333)
+            very_soft: false,
+            inv_inertia_diag: Vec3::splat(0.00125),
+            sleep_delay_s: 1.0,
+            linear_sleep_vel: 2.0,
+            angular_sleep_vel: 9.0,
+            effective_kind: 2,
+        }),
+        3 => Some(TrkBreakableParams {
+            mass_kg: 10.0, // STREET_SIGN (InvMass 0.1)
+            very_soft: true,
+            inv_inertia_diag: Vec3::splat(0.5),
+            sleep_delay_s: 0.75,
+            linear_sleep_vel: 0.5,
+            angular_sleep_vel: 1.0,
+            effective_kind: 3,
+        }),
+        6 => Some(TrkBreakableParams {
+            mass_kg: 100.0, // BANNER_FENCE (InvMass 0.01)
+            very_soft: false,
+            inv_inertia_diag: Vec3::splat(0.01),
+            sleep_delay_s: 1.0,
+            linear_sleep_vel: 2.0,
+            angular_sleep_vel: 6.0,
+            effective_kind: 6,
+        }),
+        7 => Some(TrkBreakableParams {
+            mass_kg: 33.33, // LOG (InvMass 0.03)
+            very_soft: false,
+            inv_inertia_diag: Vec3::splat(0.075),
+            sleep_delay_s: 0.5,
+            linear_sleep_vel: 2.0,
+            angular_sleep_vel: 6.0,
+            effective_kind: 7,
+        }),
+        8 => Some(TrkBreakableParams {
+            mass_kg: 1000.0, // LOG_POLE (InvMass 0.001)
+            very_soft: false,
+            inv_inertia_diag: Vec3::splat(0.01),
+            sleep_delay_s: 1.0,
+            linear_sleep_vel: 2.0,
+            angular_sleep_vel: 6.0,
+            effective_kind: 8,
+        }),
+        9 => Some(TrkBreakableParams {
+            mass_kg: 333.33, // WOODEN_FENCE_BAR (InvMass 0.003)
+            very_soft: false,
+            inv_inertia_diag: Vec3::splat(0.003),
+            sleep_delay_s: 0.5,
+            linear_sleep_vel: 2.0,
+            angular_sleep_vel: 6.0,
+            effective_kind: 9,
+        }),
+        10 => Some(TrkBreakableParams {
+            mass_kg: 2000.0, // WOODEN_FENCE_POLE (InvMass 0.0005)
+            very_soft: false,
+            inv_inertia_diag: Vec3::splat(0.002),
+            sleep_delay_s: 1.0,
+            linear_sleep_vel: 2.0,
+            angular_sleep_vel: 3.0,
+            effective_kind: 10,
+        }),
+        _ => None,
+    }
+}
+
+/// Maps `.trk` chunk `(3, 0x16)` `object_kind`, mesh name, and `surface_flag` to
+/// [`CollisionObjectKind`] using `RBR!0x0046e7a4`/`0x0046ea6c`, `0x005267d0`, and `Physics/physics.lsp`.
+///
+/// Provenance: rbr_sse_non4gb:0x0046e7a4, rbr_sse_non4gb:0x005267d0
 fn classify_trk_object(
     object_kind: u32,
+    mesh_name: &str,
     surface_flag: u8,
     prop_id: u32,
     surfaces: &SurfaceDatabase,
-) -> CollisionObjectKind {
-    if object_kind == 0 {
-        if surface_flag == SURFACE_FLAG_SPECTATOR {
-            return CollisionObjectKind::SpectatorZone { prop_id };
-        }
-        let mat = surfaces.material(surface_flag);
-        if (mat.flags & SURFACE_FLAG_BENDABLE) != 0 {
-            return CollisionObjectKind::BendableProp;
-        }
-        return CollisionObjectKind::RigidProp;
+) -> (CollisionObjectKind, Option<TrkBreakableParams>) {
+    if let Some(params) = trk_breakable_params(object_kind, mesh_name) {
+        return (
+            CollisionObjectKind::BreakableProp {
+                prop_id,
+                mass_kg: params.mass_kg,
+                very_soft: params.very_soft,
+            },
+            Some(params),
+        );
     }
-    let (mass_kg, very_soft) = match object_kind {
-        1 => (5.0, true),     // TRAFFIC_CONE / red flags / warning triangles (InvMass 0.2)
-        2 => (3000.0, false), // PIG / heavy pig fence (InvMass 0.000333)
-        3 => (10.0, true),    // STREET_SIGN / standard rally sign / light wooden fence (InvMass 0.1)
-        6 => (100.0, false),  // BANNER_FENCE (InvMass 0.01)
-        7 => (33.3, false),   // LOG (InvMass 0.03)
-        8 => (1000.0, false), // LOG_POLE (InvMass 0.001)
-        9 => (333.3, false),  // WOODEN_FENCE_BAR (InvMass 0.003)
-        10 => (2000.0, false), // WOODEN_FENCE_POLE (InvMass 0.0005)
-        _ => (50.0, false),
-    };
-    CollisionObjectKind::BreakableProp {
-        prop_id,
-        mass_kg,
-        very_soft,
+    if surface_flag == SURFACE_FLAG_SPECTATOR {
+        return (CollisionObjectKind::SpectatorZone { prop_id }, None);
     }
+    let mat = surfaces.material(surface_flag);
+    if (mat.flags & SURFACE_FLAG_BENDABLE) != 0 {
+        return (CollisionObjectKind::BendableProp, None);
+    }
+    (CollisionObjectKind::RigidProp, None)
 }
 
 fn append_trk_props(
@@ -4278,8 +4500,10 @@ fn append_trk_props(
             continue;
         }
 
-        // Precompute local mesh AABB once per shape class for breakable prop dynamic handoff.
-        let local_mesh_aabb = if has_mesh && mesh.object_kind > 0 {
+        // Precompute local mesh AABB once per shape class for breakable prop dynamic handoff
+        // (including `object_kind == 0` meshes promoted by `0x005267d0` `"CONE"`/`"BANNER_STAND"`).
+        let is_breakable_mesh = trk_breakable_params(mesh.object_kind, &mesh.name).is_some();
+        let local_mesh_aabb = if has_mesh && is_breakable_mesh {
             let mut bmin = Vec3::splat(f32::INFINITY);
             let mut bmax = Vec3::splat(f32::NEG_INFINITY);
             for &v in &mesh.vertices {
@@ -4352,19 +4576,26 @@ fn append_trk_props(
                 continue;
             }
 
-            let kind = classify_trk_object(mesh.object_kind, mesh.surface_flag, prop_id, surfaces);
+            let (kind, brk_params) = classify_trk_object(
+                mesh.object_kind,
+                &mesh.name,
+                mesh.surface_flag,
+                prop_id,
+                surfaces,
+            );
             if let CollisionObjectKind::BreakableProp {
                 prop_id: pid,
                 mass_kg,
                 very_soft,
             } = kind
                 && let Some((local_center, local_half)) = local_mesh_aabb
+                && let Some(params) = brk_params
             {
                 let center_phys = pos + rot * (local_center * scale);
                 let half_extents = (local_half * scale.abs()).max(Vec3::splat(0.05));
-                let is_fence = matches!(mesh.object_kind, 3 | 6 | 8 | 9 | 10)
+                let is_fence = matches!(params.effective_kind, 3 | 6 | 8 | 9 | 10)
                     || (half_extents.x.min(half_extents.y) < 0.16);
-                let color_rgb = match mesh.object_kind {
+                let color_rgb = match params.effective_kind {
                     1 => [0.92, 0.36, 0.12],
                     3 => [0.85, 0.78, 0.22],
                     6 => [0.88, 0.88, 0.90],
@@ -4381,6 +4612,10 @@ fn append_trk_props(
                         color_rgb,
                         is_fence,
                         lbs_object_id: (inst.object_id != 0).then_some(inst.object_id),
+                        inv_inertia_diag: params.inv_inertia_diag,
+                        sleep_delay_s: params.sleep_delay_s,
+                        linear_sleep_vel: params.linear_sleep_vel,
+                        angular_sleep_vel: params.angular_sleep_vel,
                     },
                 );
             }
@@ -4733,6 +4968,49 @@ fn build_prop_bvh_rec(
     let right = build_prop_bvh_rec(tris, start + mid, count - mid, nodes);
     nodes[node_idx].kind = BtbNodeKind::Internal { left, right };
     node_idx
+}
+
+/// Exact Voronoi-region closest point on triangle `(a, b, c)` to point `p` (Ericson).
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3).max(1e-12);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6).max(1e-12);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-12);
+        return b + (c - b) * w;
+    }
+    let denom = (va + vb + vc).max(1e-12);
+    let v = vb / denom;
+    let w = vc / denom;
+    a + ab * v + ac * w
 }
 
 #[cfg(test)]
@@ -6029,5 +6307,103 @@ mod tests {
         assert_eq!(hit_inside.2, 1.0);
         assert_eq!(hit_inside.3, 0.0);
         assert_eq!(hit_inside.1, Vec3::Z);
+    }
+
+    #[test]
+    fn bundle4_fix_trk_object_kind15_bush_and_cone_banner_overrides() {
+        let mut surfaces = SurfaceDatabase::default();
+        // Surface 28 (Hokkaido bush `HO_BUSH01.KSH`) carries `SURFACE_FLAG_BENDABLE` in retail.
+        let mut bush_mat = surfaces.material(28);
+        bush_mat.flags |= SURFACE_FLAG_BENDABLE;
+        surfaces.insert_material(bush_mat);
+
+        // 1. `RBR!0x0046e7a4` (`0x0046ea6c`): `object_kind == 15` (`HO_BUSH01.KSH`, 24,341 Hokkaido
+        //    instances) falls into `GENERIC` (`def_id = 1`) -> `BendableProp`, NEVER a 50 kg breakable box.
+        let (bush_kind, bush_params) = classify_trk_object(15, "HO_BUSH01.KSH", 28, 7, &surfaces);
+        assert_eq!(bush_kind, CollisionObjectKind::BendableProp);
+        assert!(bush_params.is_none());
+
+        // 2. `RBR!0x005267d0`: `"BANNER_STAND"` substring promotes `object_kind == 0` to `BANNER_FENCE` (100 kg).
+        let (banner_kind, banner_params) =
+            classify_trk_object(0, "BANNER_STAND_TEST_COL.KSH", 0, 11, &surfaces);
+        assert_eq!(
+            banner_kind,
+            CollisionObjectKind::BreakableProp {
+                prop_id: 11,
+                mass_kg: 100.0,
+                very_soft: false,
+            }
+        );
+        let bp = banner_params.expect("BANNER_STAND params");
+        assert!((bp.inv_inertia_diag.x - 0.01).abs() < 1e-6);
+        assert_eq!(bp.sleep_delay_s, 1.0);
+
+        // 3. `RBR!0x005267d0`: `"CONE"` substring overrides to `TRAFFIC_CONE` (5 kg, very_soft, inv_I=(1,1,1.5)).
+        let (cone_kind, cone_params) = classify_trk_object(0, "RS_CONE_COL.KSH", 0, 12, &surfaces);
+        assert_eq!(
+            cone_kind,
+            CollisionObjectKind::BreakableProp {
+                prop_id: 12,
+                mass_kg: 5.0,
+                very_soft: true,
+            }
+        );
+        let cp = cone_params.expect("CONE params");
+        assert_eq!(cp.inv_inertia_diag, Vec3::new(1.0, 1.0, 1.5));
+        assert_eq!(cp.sleep_delay_s, 0.75);
+    }
+
+    #[test]
+    fn bundle4_push_sphere_out_of_triangles_and_animated_character_proxy() {
+        // 1. Vertical wall triangle at x = 0 with normal (+1, 0, 0) (`RBR!0x004fe5e0`).
+        let v0 = DVec3::new(0.0, -5.0, -5.0);
+        let e1 = DVec3::new(0.0, 10.0, 0.0);
+        let e2 = DVec3::new(0.0, 5.0, 10.0);
+        let wall_tri = PropColTri {
+            v0,
+            e1,
+            e2,
+            unit_normal: e1.cross(e2).normalize(),
+            exact: None,
+            surface_id: 0,
+            kind: CollisionObjectKind::RigidProp,
+            prop_id: 1,
+        };
+        let mut stage = StageCollision {
+            chunks: Vec::new(),
+            top_bvh: Vec::new(),
+            material_set: None,
+            btb_bvh: None,
+            props_bvh: build_prop_bvh(vec![wall_tri], 1),
+            damping_volumes: Vec::new(),
+            breakable_props: HashMap::new(),
+            brake_wall: None,
+            water_volumes: Vec::new(),
+            wet_water_volumes: Vec::new(),
+            wet_weather_active: false,
+            surfaces: SurfaceDatabase::default(),
+            dominant_surface: StageSurface::Gravel,
+        };
+        let (p_hit, did_hit) = stage.push_sphere_out_of_triangles(Vec3::new(0.2, 0.0, 0.0), 0.5);
+        assert!(did_hit, "sphere at x=0.2, r=0.5 must collide with x=0 wall");
+        assert!((p_hit.x - 0.5).abs() < 1e-4, "expected push-out to x=0.5, got {p_hit:?}");
+
+        let (p_clear, clear_hit) = stage.push_sphere_out_of_triangles(Vec3::new(0.8, 0.0, 0.0), 0.5);
+        assert!(!clear_hit, "sphere at x=0.8, r=0.5 must be clear of x=0 wall");
+        assert!((p_clear - Vec3::new(0.8, 0.0, 0.0)).length() < 1e-5);
+
+        // 2. Animated character collision proxy (`0x00440980`: r=0.3 m at z=+1.0 m, spectator flag).
+        let before = stage.damping_volume_count();
+        stage.add_animated_character_proxy(Vec3::new(10.0, 20.0, 0.0));
+        assert_eq!(stage.damping_volume_count(), before + 1);
+        let hits = stage.query_damping_volumes(
+            Vec3::new(10.0, 20.0, 1.0),
+            Quat::IDENTITY,
+            Vec3::new(0.8, 1.8, 0.6),
+        );
+        assert!(
+            hits.iter().any(|h| h.is_spectator),
+            "car overlapping animated character sphere at z=+1.0 must report spectator hit"
+        );
     }
 }

@@ -80,6 +80,256 @@ pub struct ArpBlock {
     pub payload: Vec<u8>,
 }
 
+/// Full 160-byte decoded wheel/MacPherson suspension descriptor from `.arp` car headers
+/// (`RBR!0x005ff460`, `0x005ff830`).
+///
+/// Provenance: rbr_sse_non4gb:0x005ff460, rbr_sse_non4gb:0x005ff830
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArpWheelDescriptor {
+    pub is_steerable: bool,
+    pub wheel_scale_04: f32,
+    pub max_travel: f32,
+    pub tie_rod_len: f32,
+    pub wishbone_len: f32,
+    pub arm_pivot: [f32; 3],
+    pub arm_axis: [f32; 3],
+    pub strut_top: [f32; 3],
+    pub rack_origin: [f32; 3],
+    pub rack_dir: [f32; 3],
+    pub sgn_tie: f32,
+    pub sgn_arm: f32,
+    pub driveshaft_inner: [f32; 3],
+    pub tie_local: [f32; 3],
+    pub hub_local: [f32; 3],
+    pub axle_local: [f32; 3],
+    pub kingpin_x: f32,
+    pub min_strut_len: f32,
+    pub tail: [f32; 4],
+}
+
+/// Solved 3D MacPherson wheel/knuckle pose in car-local RH Z-up space (`RBR!0x005ff830`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArpWheelPose3D {
+    /// Lower ball joint position `P_lbj` in car-local space.
+    pub lbj_vf: [f32; 3],
+    /// Wheel hub position `P_hub` in car-local space.
+    pub hub_vf: [f32; 3],
+    /// Outer tie-rod ball joint `P_tie` in car-local space.
+    pub tie_vf: [f32; 3],
+    /// Knuckle orthonormal columns `[X_kn, Y_kn, Z_kn]` (`Z_kn = K_world`).
+    pub knuckle_cols: [[f32; 3]; 3],
+    /// Wheel basis orientation quaternion `[x, y, z, w]` (without wheel spin).
+    pub wheel_quat_vf: [f32; 4],
+    /// Static/dynamic camber angle in radians (derived from wheel axle Z tilt).
+    pub camber_rad: f32,
+    /// Steer/toe angle in radians (derived from wheel axle XY heading).
+    pub toe_rad: f32,
+}
+
+fn vec3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn vec3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn vec3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn vec3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn vec3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn vec3_len(a: [f32; 3]) -> f32 {
+    vec3_dot(a, a).sqrt()
+}
+fn vec3_norm(a: [f32; 3]) -> Option<[f32; 3]> {
+    let l = vec3_len(a);
+    if l.is_finite() && l > 1e-6 {
+        Some([a[0] / l, a[1] / l, a[2] / l])
+    } else {
+        None
+    }
+}
+
+fn mat3_cols_to_quat_xyzw(cols: [[f32; 3]; 3]) -> [f32; 4] {
+    // Column-major 3x3 -> unit quaternion [x, y, z, w].
+    let m00 = cols[0][0];
+    let m01 = cols[1][0];
+    let m02 = cols[2][0];
+    let m10 = cols[0][1];
+    let m11 = cols[1][1];
+    let m12 = cols[2][1];
+    let m20 = cols[0][2];
+    let m21 = cols[1][2];
+    let m22 = cols[2][2];
+    let tr = m00 + m11 + m22;
+    let (x, y, z, w) = if tr > 0.0 {
+        let s = (tr + 1.0).sqrt() * 2.0;
+        ((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        (0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        ((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        ((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+    };
+    let n = (x * x + y * y + z * z + w * w).sqrt().max(1e-8);
+    [x / n, y / n, z / n, w / n]
+}
+
+impl ArpWheelDescriptor {
+    /// Decodes a raw 160-byte `.arp` wheel descriptor (`RBR!0x005ff460`).
+    #[must_use]
+    pub fn from_raw(d: &[u8; 160]) -> Self {
+        let f = |off: usize| f32::from_le_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]]);
+        let v3 = |off: usize| [f(off), f(off + 4), f(off + 8)];
+        let is_steerable = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) != 0;
+        Self {
+            is_steerable,
+            wheel_scale_04: f(0x04),
+            max_travel: f(0x08),
+            tie_rod_len: f(0x0c),
+            wishbone_len: f(0x10),
+            arm_pivot: v3(0x14),
+            arm_axis: v3(0x20),
+            strut_top: v3(0x2c),
+            rack_origin: v3(0x38),
+            rack_dir: v3(0x44),
+            sgn_tie: f(0x50),
+            sgn_arm: f(0x54),
+            driveshaft_inner: v3(0x58),
+            tie_local: v3(0x64),
+            hub_local: v3(0x70),
+            axle_local: v3(0x7c),
+            kingpin_x: f(0x88),
+            min_strut_len: f(0x8c),
+            tail: [f(0x90), f(0x94), f(0x98), f(0x9c)],
+        }
+    }
+
+    /// Solves full 3D MacPherson wishbone / strut / tie-rod circle-sphere kinematics matching
+    /// `RBR!0x005ff830` for `strut_travel` (meters) and `steer_rack_disp` (meters).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005ff830, rbr_sse_non4gb:0x006007f0
+    #[must_use]
+    pub fn solve_macpherson_3d(
+        &self,
+        strut_travel: f32,
+        steer_rack_disp: f32,
+    ) -> Option<ArpWheelPose3D> {
+        if !strut_travel.is_finite()
+            || !steer_rack_disp.is_finite()
+            || !self.wishbone_len.is_finite()
+            || !self.tie_rod_len.is_finite()
+            || !self.min_strut_len.is_finite()
+            || self.wishbone_len <= 1e-4
+            || self.tie_rod_len <= 1e-4
+            || self.min_strut_len <= 1e-4
+        {
+            return None;
+        }
+        let u_axis = vec3_norm(self.arm_axis)?;
+        let l_s = strut_travel + self.min_strut_len;
+        let l_eff = l_s.hypot(self.kingpin_x);
+
+        // Step 1: Wishbone circle-sphere intersection -> Lower Ball Joint `P_lbj`.
+        let d_top = vec3_sub(self.strut_top, self.arm_pivot);
+        let h = vec3_dot(d_top, u_axis);
+        let c_proj = vec3_sub(d_top, vec3_scale(u_axis, h));
+        let d_p = vec3_len(c_proj);
+        if d_p <= 1e-6 {
+            return None;
+        }
+        let e_x = vec3_scale(c_proj, 1.0 / d_p);
+        let e_y = vec3_cross(u_axis, e_x);
+        let r_s2 = l_eff * l_eff - h * h;
+        let a = (self.wishbone_len * self.wishbone_len - r_s2 + d_p * d_p) / (2.0 * d_p);
+        let sgn_arm = if self.sgn_arm < 0.0 { -1.0 } else { 1.0 };
+        let b = sgn_arm * (self.wishbone_len * self.wishbone_len - a * a).max(0.0).sqrt();
+        let lbj_vf = vec3_add(
+            self.arm_pivot,
+            vec3_add(vec3_scale(e_x, a), vec3_scale(e_y, b)),
+        );
+
+        // Step 2: World kingpin axis `K_world`.
+        let k_world = vec3_norm(vec3_sub(self.strut_top, lbj_vf))?;
+
+        // Step 3: Tie-rod sphere intersection around `K_world` -> Knuckle Basis `M_knuckle`.
+        let rack_disp = if self.is_steerable { steer_rack_disp } else { 0.0 };
+        let p_rack = vec3_add(self.rack_origin, vec3_scale(self.rack_dir, rack_disp));
+        let r_tie_vec = vec3_sub(p_rack, lbj_vf);
+        let z_t = self.tie_local[2];
+        let r_t = self.tie_local[0].hypot(self.tie_local[1]);
+        if r_t <= 1e-6 {
+            return None;
+        }
+        let c_off = self.tie_local[0] / r_t;
+        let s_off = self.tie_local[1] / r_t;
+
+        let h_r = vec3_dot(r_tie_vec, k_world);
+        let c_r = vec3_sub(r_tie_vec, vec3_scale(k_world, h_r));
+        let d_r = vec3_len(c_r);
+        if d_r <= 1e-6 {
+            return None;
+        }
+        let u_r = vec3_scale(c_r, 1.0 / d_r);
+        let v_r = vec3_cross(k_world, u_r);
+        let r_eff2 = self.tie_rod_len * self.tie_rod_len - (h_r - z_t) * (h_r - z_t);
+        let cos_a = ((r_t * r_t + d_r * d_r - r_eff2) / (2.0 * r_t * d_r)).clamp(-1.0, 1.0);
+        let sgn_tie = if self.sgn_tie < 0.0 { -1.0 } else { 1.0 };
+        let sin_a = sgn_tie * (1.0 - cos_a * cos_a).max(0.0).sqrt();
+        let t_dir = vec3_add(vec3_scale(u_r, cos_a), vec3_scale(v_r, sin_a));
+
+        let k_cross_t = vec3_cross(k_world, t_dir);
+        let x_kn = vec3_norm(vec3_sub(
+            vec3_scale(t_dir, c_off),
+            vec3_scale(k_cross_t, s_off),
+        ))?;
+        let z_kn = k_world;
+        let y_kn = vec3_norm(vec3_cross(z_kn, x_kn))?;
+        let knuckle_cols = [x_kn, y_kn, z_kn];
+
+        let apply_kn = |v: [f32; 3]| -> [f32; 3] {
+            vec3_add(
+                vec3_scale(x_kn, v[0]),
+                vec3_add(vec3_scale(y_kn, v[1]), vec3_scale(z_kn, v[2])),
+            )
+        };
+        let hub_vf = vec3_add(lbj_vf, apply_kn(self.hub_local));
+        let tie_vf = vec3_add(lbj_vf, apply_kn(self.tie_local));
+
+        // Step 4: Wheel local basis aligning axle X_w with knuckle Z_kn via Gram-Schmidt.
+        let x_w_local = vec3_norm(self.axle_local).unwrap_or([1.0, 0.0, 0.0]);
+        let x_w = vec3_norm(apply_kn(x_w_local))?;
+        let y_w = vec3_norm(vec3_cross(z_kn, x_w))?;
+        let z_w = vec3_norm(vec3_cross(x_w, y_w))?;
+        let wheel_quat_vf = mat3_cols_to_quat_xyzw([x_w, y_w, z_w]);
+
+        let axle_sign = if x_w[0] < 0.0 { -1.0 } else { 1.0 };
+        let camber_rad = (x_w[2] * axle_sign).clamp(-1.0, 1.0).asin();
+        let toe_rad = (x_w[1] * axle_sign).atan2((x_w[0] * axle_sign).abs().max(1e-6));
+
+        Some(ArpWheelPose3D {
+            lbj_vf,
+            hub_vf,
+            tie_vf,
+            knuckle_cols,
+            wheel_quat_vf,
+            camber_rad,
+            toe_rad,
+        })
+    }
+}
+
 /// Decoded `CAnimatedReplayCar` 656-byte entity header (`0x005fb980`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArpCarHeader {
@@ -90,6 +340,22 @@ pub struct ArpCarHeader {
 }
 
 impl ArpCarHeader {
+    /// Decodes all 4 full 160-byte `.arp` wheel descriptors (`RBR!0x005ff460`).
+    #[must_use]
+    pub fn wheel_descriptors_decoded(&self) -> [ArpWheelDescriptor; 4] {
+        std::array::from_fn(|w| ArpWheelDescriptor::from_raw(&self.wheel_descriptors[w]))
+    }
+
+    /// Evaluates full 3D MacPherson kinematics (`RBR!0x005ff830`) across all 4 wheels.
+    #[must_use]
+    pub fn solve_wheels_3d(
+        &self,
+        strut_travel_m: [f32; 4],
+        steer_rack_disp: f32,
+    ) -> [Option<ArpWheelPose3D>; 4] {
+        let descs = self.wheel_descriptors_decoded();
+        std::array::from_fn(|w| descs[w].solve_macpherson_3d(strut_travel_m[w], steer_rack_disp))
+    }
     /// Decodes each wheel's suspension `max_travel` (`f32` at `+0x08` inside each 160-byte wheel
     /// descriptor, `RBR!0x005ff460` / `0x005ff770`), falling back to `1.0` for non-finite values.
     #[must_use]
@@ -1314,6 +1580,70 @@ mod tests {
             assert!(s0.wheel_spin.iter().all(|&v| v.is_finite()));
             assert!(s99.position_phys.iter().all(|&v| v.is_finite()));
             assert!((s99.time_s - arp.duration_s()).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn bundle4_arp_macpherson_3d_kinematics_exact_constraints_on_shipped_rse1() {
+        let rbz = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/ghosts.rbz");
+        if !rbz.is_file() {
+            return;
+        }
+        let bytes = crate::vfs::read_rbz_entry(&rbz, "Ghosts/rse1.arp").expect("read rse1.arp");
+        let arp = ArpFile::parse(&bytes).expect("parse rse1.arp");
+        let hdr = arp.entities[0].car_header.as_ref().expect("car header");
+        let descs = hdr.wheel_descriptors_decoded();
+        for (w, desc) in descs.iter().enumerate() {
+            assert_eq!(desc.is_steerable, w < 2, "wheel {w} steerable flag");
+            for travel in [0.05f32, 0.15, 0.25] {
+                for steer in [-0.04f32, 0.0, 0.04] {
+                    let pose = desc
+                        .solve_macpherson_3d(travel, steer)
+                        .expect("valid MacPherson solution");
+                    // Orthonormality of knuckle columns.
+                    let [x, y, z] = pose.knuckle_cols;
+                    assert!((vec3_len(x) - 1.0).abs() < 1e-4);
+                    assert!((vec3_len(y) - 1.0).abs() < 1e-4);
+                    assert!((vec3_len(z) - 1.0).abs() < 1e-4);
+                    assert!(vec3_dot(x, y).abs() < 1e-4);
+                    assert!(vec3_dot(y, z).abs() < 1e-4);
+                    assert!(vec3_dot(z, x).abs() < 1e-4);
+                    // Geometric constraints: wishbone radius, effective strut len, tie-rod len.
+                    let d_arm = vec3_len(vec3_sub(pose.lbj_vf, desc.arm_pivot));
+                    assert!(
+                        (d_arm - desc.wishbone_len).abs() < 1e-3,
+                        "wheel {w}: |P_lbj - P_arm| = {d_arm} vs L_arm = {}",
+                        desc.wishbone_len
+                    );
+                    let l_eff = (travel + desc.min_strut_len).hypot(desc.kingpin_x);
+                    let d_strut = vec3_len(vec3_sub(desc.strut_top, pose.lbj_vf));
+                    assert!(
+                        (d_strut - l_eff).abs() < 1e-3,
+                        "wheel {w}: |P_top - P_lbj| = {d_strut} vs L_eff = {l_eff}"
+                    );
+                    let rack_disp = if desc.is_steerable { steer } else { 0.0 };
+                    let p_rack = vec3_add(desc.rack_origin, vec3_scale(desc.rack_dir, rack_disp));
+                    let d_tie = vec3_len(vec3_sub(pose.tie_vf, p_rack));
+                    assert!(
+                        (d_tie - desc.tie_rod_len).abs() < 1e-3,
+                        "wheel {w}: |P_tie - P_rack| = {d_tie} vs L_tie = {}",
+                        desc.tie_rod_len
+                    );
+                    assert!(pose.camber_rad.is_finite() && pose.toe_rad.is_finite());
+                }
+            }
+            // Front wheels respond to steering rack displacement; rear wheels stay invariant.
+            let p_l = desc.solve_macpherson_3d(0.15, -0.04).unwrap();
+            let p_r = desc.solve_macpherson_3d(0.15, 0.04).unwrap();
+            if desc.is_steerable {
+                assert!(
+                    (p_l.toe_rad - p_r.toe_rad).abs() > 0.1,
+                    "front wheel {w} must steer with rack displacement"
+                );
+            } else {
+                assert!((p_l.toe_rad - p_r.toe_rad).abs() < 1e-5);
+            }
         }
     }
 }

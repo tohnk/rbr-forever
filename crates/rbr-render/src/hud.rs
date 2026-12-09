@@ -1809,6 +1809,91 @@ impl Default for UiLocaleLabels {
     }
 }
 
+/// Retail `CAttractDaemon` pulsing attract-mode demo overlay (`RBR!0x00544ad0`, `A_DEMO` /
+/// `A_PRESS_PC`, alpha oscillating linearly in `[0.01, 0.99]` at `±0.5/s`).
+///
+/// Provenance: rbr_sse_non4gb:0x00544ad0, rbr_sse_non4gb:0x005452b0
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttractModeOverlay {
+    pub demo_label: String,
+    pub prompt_label: String,
+    pub alpha_01: f32,
+}
+
+impl Default for AttractModeOverlay {
+    fn default() -> Self {
+        Self {
+            demo_label: "DEMO".to_string(),
+            prompt_label: "PRESS ESCAPE TO CONTINUE".to_string(),
+            alpha_01: 0.99,
+        }
+    }
+}
+
+/// Formats Digidash driven/remaining trip distances (`RBR!0x0055c0f4`, `0x0055c158`,
+/// `0x00576d4e`, `0x00576d9b`).
+///
+/// - Metric (`metric_units == true`): `KM` (`* 0.001`).
+/// - Imperial Stage A (`AuthenticNgp75`): preserves retail's exact `0.000623714` remaining factor
+///   (`0x3a2380b6`) and `0.001` driven-distance quirk alongside `"MI"`.
+/// - Imperial Stage B (`Enhanced`): converts both driven and remaining distances with exact
+///   `1 / 1609.344 = 0.0006213712` (`"MI"`).
+///
+/// Provenance: rbr_sse_non4gb:0x0055baf0, rbr_sse_non4gb:0x005768d0
+#[must_use]
+pub fn format_digidash_trip_distances(
+    driven_m: f32,
+    remaining_m: f32,
+    metric_units: bool,
+    fidelity_mode: rbr_formats::fidelity::FidelityMode,
+) -> (String, String) {
+    let d_m = finite_clamp(driven_m, 0.0, 999_999.0, 0.0);
+    let r_m = finite_clamp(remaining_m, 0.0, 999_999.0, 0.0);
+    if metric_units {
+        let driven_km = (d_m * 0.001).clamp(0.0, 999.99);
+        let rem_km = (r_m * 0.001).clamp(0.0, 999.99);
+        (format!("{driven_km:4.2}KM"), format!("-{rem_km:4.2}"))
+    } else if matches!(fidelity_mode, rbr_formats::fidelity::FidelityMode::StageBEnhanced) {
+        let driven_mi = (d_m * 0.000_621_371_2).clamp(0.0, 999.99);
+        let rem_mi = (r_m * 0.000_621_371_2).clamp(0.0, 999.99);
+        (format!("{driven_mi:4.2}MI"), format!("-{rem_mi:4.2}"))
+    } else {
+        // Retail Stage A parity (`0x0055c0f4` / `0x0055c158`): driven `* 0.001`, rem `* 0.000623714`.
+        let driven_retail = (d_m * 0.001).clamp(0.0, 999.99);
+        let rem_retail = (r_m * 0.000_623_714).clamp(0.0, 999.99);
+        (format!("{driven_retail:4.2}MI"), format!("-{rem_retail:4.2}"))
+    }
+}
+
+/// Formats top-left stage progress remaining-distance readout in metric (`KM`/`M LEFT`) or
+/// imperial (`MI`/`YD LEFT`, honoring Stage A `0.000623714` vs Stage B `0.0006213712`).
+#[must_use]
+pub fn format_stage_remaining_label(
+    rem_m: f32,
+    metric_units: bool,
+    fidelity_mode: rbr_formats::fidelity::FidelityMode,
+) -> String {
+    let rem = finite_clamp(rem_m, 0.0, 999_999.0, 0.0);
+    if metric_units {
+        if rem >= 1000.0 {
+            format!("{:.2} KM LEFT", rem * 0.001)
+        } else {
+            format!("{rem:.0} M LEFT")
+        }
+    } else {
+        let mi_factor = if matches!(fidelity_mode, rbr_formats::fidelity::FidelityMode::StageBEnhanced) {
+            0.000_621_371_2
+        } else {
+            0.000_623_714
+        };
+        if rem >= 160.9344 {
+            format!("{:.2} MI LEFT", rem * mi_factor)
+        } else {
+            format!("{:.0} YD LEFT", rem * 1.093_613_3)
+        }
+    }
+}
+
 /// GPU pipeline & dynamically-grown vertex/index buffers for the 2D rally HUD overlay.
 pub(crate) struct HudRenderer {
     pipeline: wgpu::RenderPipeline,
@@ -1827,6 +1912,8 @@ pub(crate) struct HudRenderer {
     indices: Vec<u32>,
     ui_locale: UiLocaleLabels,
     rbrhud_coverage: crate::rbrhud::RbrHudOverlayCoverage,
+    attract_overlay: Option<AttractModeOverlay>,
+    screenshot_toast: Option<String>,
 }
 
 impl HudRenderer {
@@ -2131,11 +2218,26 @@ impl HudRenderer {
             indices: Vec::with_capacity(1536),
             ui_locale: UiLocaleLabels::default(),
             rbrhud_coverage: crate::rbrhud::RbrHudOverlayCoverage::default(),
+            attract_overlay: None,
+            screenshot_toast: None,
         }
     }
 
     pub(crate) fn set_rbrhud_coverage(&mut self, coverage: crate::rbrhud::RbrHudOverlayCoverage) {
         self.rbrhud_coverage = coverage;
+    }
+
+    pub(crate) fn set_attract_overlay(&mut self, overlay: Option<AttractModeOverlay>) {
+        self.attract_overlay = overlay;
+    }
+
+    pub(crate) fn set_screenshot_toast(&mut self, toast: Option<String>) {
+        self.screenshot_toast = toast;
+    }
+
+    #[must_use]
+    pub(crate) const fn has_persistent_overlays(&self) -> bool {
+        self.attract_overlay.is_some() || self.screenshot_toast.is_some()
     }
 
     fn create_quad_buffers(device: &wgpu::Device, quad_capacity: usize) -> (wgpu::Buffer, wgpu::Buffer) {
@@ -2481,6 +2583,66 @@ impl HudRenderer {
             }
         } else if let Some(cam_ed) = camera_editor {
             draw_camera_editor_overlay(&mut b, cam_ed, sw, sh, s);
+        }
+
+        // Retail `CAttractDaemon` pulsing demo banner (`RBR!0x00544ad0`: `A_DEMO` @ y=80/480,
+        // `A_PRESS_PC` @ y=400/480; renders even when HUD is hidden during attract replay).
+        if let Some(ov) = &self.attract_overlay {
+            let a = if ov.alpha_01.is_finite() {
+                ov.alpha_01.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if a > 0.005 {
+                let top_y = (80.0 / 480.0) * sh;
+                let bot_y = (400.0 / 480.0) * sh;
+                let demo_scale = 2.6 * s;
+                let dw = b.text_width(&ov.demo_label, demo_scale);
+                let pad_x = 18.0 * s;
+                b.rect(
+                    (sw - dw) * 0.5 - pad_x,
+                    top_y - 8.0 * s,
+                    dw + pad_x * 2.0,
+                    36.0 * s,
+                    srgb(8, 12, 18, 0.52 * a),
+                );
+                b.text_shadow(
+                    (sw - dw) * 0.5,
+                    top_y,
+                    &ov.demo_label,
+                    demo_scale,
+                    srgb(248, 198, 62, a),
+                );
+                let prompt_scale = 1.65 * s;
+                let pw = b.text_width(&ov.prompt_label, prompt_scale);
+                b.rect(
+                    (sw - pw) * 0.5 - pad_x,
+                    bot_y - 6.0 * s,
+                    pw + pad_x * 2.0,
+                    28.0 * s,
+                    srgb(8, 12, 18, 0.56 * a),
+                );
+                b.text_shadow(
+                    (sw - pw) * 0.5,
+                    bot_y,
+                    &ov.prompt_label,
+                    prompt_scale,
+                    srgb(240, 245, 252, a),
+                );
+            }
+        }
+
+        // Retail 3.0 s screenshot confirmation toast (`RBR!0x0044a954`: `(10, 10)` `"%s written."`),
+        // visible across Menu, Driving, Pause, and Replay.
+        if let Some(toast) = &self.screenshot_toast
+            && !toast.is_empty()
+        {
+            let ts = 1.35 * s;
+            let tw = b.text_width(toast, ts);
+            let tx = 10.0 * s;
+            let ty = 10.0 * s;
+            b.rect(tx - 4.0 * s, ty - 3.0 * s, tw + 12.0 * s, 20.0 * s, srgb(8, 12, 18, 0.78));
+            b.text_shadow(tx + 2.0 * s, ty + 1.0 * s, toast, ts, srgb(232, 246, 224, 0.98));
         }
 
         let quad_count = self.vertices.len() / 4;
@@ -3285,12 +3447,11 @@ fn draw_stage_timer_panel(b: &mut HudBatch<'_>, hud: &HudState, base_s: f32, s: 
     let pip_x = (bar_x + bar_w * fill - 2.0 * s).clamp(bar_x, (bar_x + bar_w - 4.0 * s).max(bar_x));
     b.rect(pip_x, bar_y - 2.0 * s, 4.0 * s, bar_h + 4.0 * s, srgb(255, 255, 255, 1.0));
 
-    let rem_m = finite_clamp(hud.distance_remaining_m, 0.0, 999_999.0, 0.0);
-    let rem_txt = if rem_m >= 1000.0 {
-        format!("{:.2} KM LEFT", rem_m / 1000.0)
-    } else {
-        format!("{:.0} M LEFT", rem_m)
-    };
+    let rem_txt = format_stage_remaining_label(
+        hud.distance_remaining_m,
+        hud.hud_config.metric_units,
+        hud.fidelity_mode,
+    );
     let pct_txt = format!("{:3.0}%", fill * 100.0);
     b.text(bar_x, y + 75.0 * s, &rem_txt, 1.3 * s, text_dim);
     let pw = b.text_width(&pct_txt, 1.3 * s);
@@ -3883,10 +4044,13 @@ fn draw_digidash_cluster(
     b.text_shadow(tmp_x, tmp_y, &tmp_txt, 1.65 * s, tmp_col);
 
     // 7. Stage Trip Distance 1 (driven) & Distance 2 (remaining) at `dist1_pos` / `dist2_pos`
-    let dist_driven_km = finite_clamp(hud.distance_driven_m / 1000.0, 0.0, 999.99, 0.0);
-    let d1_txt = format!("{:4.2}KM", dist_driven_km);
-    let dist_rem_km = finite_clamp(hud.distance_remaining_m / 1000.0, 0.0, 999.99, 0.0);
-    let d2_txt = format!("-{:4.2}", dist_rem_km);
+    // (`RBR!0x0055c0f4`, `0x0055c158`, `0x00576d4e`, `0x00576d9b`).
+    let (d1_txt, d2_txt) = format_digidash_trip_distances(
+        hud.distance_driven_m,
+        hud.distance_remaining_m,
+        hud.hud_config.metric_units,
+        hud.fidelity_mode,
+    );
     let dist_w = b.text_width(&d1_txt, 1.3 * s).max(b.text_width(&d2_txt, 1.3 * s));
     let raw_d1_x = if (0..450).contains(&layout.dist1_pos[0]) {
         map_x(layout.dist1_pos[0]) - 40.0 * s
@@ -12581,5 +12745,56 @@ mod tests {
         assert_eq!(count_lit_turbo(101_325.0), 2, "L14: atmospheric 101.3 kPa lights 2 bars (>=75, >=100 kPa)");
         assert_eq!(count_lit_turbo(175_000.0), 5, "L14: 175 kPa lights 5 bars");
         assert_eq!(count_lit_turbo(225_000.0), 7, "L14: 225 kPa lights all 7 visible bars");
+    }
+
+    #[test]
+    fn stage1d_b4_imperial_trip_distances_stage_a_vs_stage_b() {
+        use super::{format_digidash_trip_distances, format_stage_remaining_label};
+        use rbr_formats::fidelity::FidelityMode;
+        // Metric: 1609.344 m -> 1.61 KM
+        let (d1_km, d2_km) = format_digidash_trip_distances(
+            1609.344,
+            1609.344,
+            true,
+            FidelityMode::AuthenticNgp75,
+        );
+        assert_eq!(d1_km, "1.61KM");
+        assert_eq!(d2_km, "-1.61");
+        assert_eq!(
+            format_stage_remaining_label(1609.344, true, FidelityMode::AuthenticNgp75),
+            "1.61 KM LEFT"
+        );
+
+        // Imperial Stage A: driven preserves retail 0.001 quirk (`1.61MI`), remaining uses 0.000623714 (`1.0038 -> 1.00`).
+        let (d1_a, d2_a) = format_digidash_trip_distances(
+            10_000.0,
+            10_000.0,
+            false,
+            FidelityMode::AuthenticNgp75,
+        );
+        assert_eq!(d1_a, "10.00MI");
+        assert_eq!(d2_a, "-6.24"); // 10000 * 0.000623714 = 6.23714 -> 6.24
+        assert_eq!(
+            format_stage_remaining_label(10_000.0, false, FidelityMode::AuthenticNgp75),
+            "6.24 MI LEFT"
+        );
+
+        // Imperial Stage B: exact 0.0006213712 for both driven & remaining (`6.21`).
+        let (d1_b, d2_b) = format_digidash_trip_distances(
+            10_000.0,
+            10_000.0,
+            false,
+            FidelityMode::StageBEnhanced,
+        );
+        assert_eq!(d1_b, "6.21MI");
+        assert_eq!(d2_b, "-6.21");
+        assert_eq!(
+            format_stage_remaining_label(10_000.0, false, FidelityMode::StageBEnhanced),
+            "6.21 MI LEFT"
+        );
+        assert_eq!(
+            format_stage_remaining_label(100.0, false, FidelityMode::StageBEnhanced),
+            "109 YD LEFT"
+        );
     }
 }

@@ -352,6 +352,65 @@ pub fn apply_incar_shake_to_locals(
     }
 }
 
+/// Applies exact retail `CPassenger` 2-body car-local displacements `(torso_pos_vf, head_pos_vf)`
+/// (`RBR!0x00523210` `CSigIncarShake` -> `LocoMotion.dll!0x10023000`, clamped to `[-0.2, +0.2]`)
+/// directly to `B_spine02` and `B_head` in character world space (`+X` left, `+Y` up, `-Z` forward).
+///
+/// Provenance: rbr_sse_non4gb:0x00523210, locomotion_dll:0x10022230, locomotion_dll:0x10023000
+pub fn apply_passenger_gforce_shake_to_locals(
+    ch: &SgsCharacter,
+    locals: &mut BTreeMap<u32, [[f32; 4]; 4]>,
+    torso_pos_vf: Vec3,
+    head_pos_vf: Vec3,
+) {
+    if !torso_pos_vf.is_finite() || !head_pos_vf.is_finite() {
+        return;
+    }
+    let torso = torso_pos_vf.clamp(Vec3::splat(-0.2), Vec3::splat(0.2));
+    let head = head_pos_vf.clamp(Vec3::splat(-0.2), Vec3::splat(0.2));
+    if torso.length_squared() < 1e-8 && head.length_squared() < 1e-8 {
+        return;
+    }
+    // Convert car-local `_VF` displacement (`+X` left, `-Y` forward, `+Z` up) into character-world
+    // lean angles (`Rx` pitch toward `-Z` on forward displacement `-y`, `Rz` roll toward `-X` on `-x`).
+    let bones: [(&str, Vec3, f32); 2] = [
+        ("b_spine02", torso, 12.0f32.to_radians()),
+        ("b_head", head - torso * 0.4, 18.0f32.to_radians()),
+    ];
+    for (bone_name, disp_vf, max_rad) in bones {
+        let Some(bone) = ch.bones.iter().find(|b| b.name_lower == bone_name) else {
+            continue;
+        };
+        let id = bone.bone_id;
+        let Some(&orig_raw) = locals.get(&id) else {
+            continue;
+        };
+        let cur_worlds = ch.resolve_world_matrices_from_locals(locals);
+        let p_rot = cur_worlds
+            .get(&bone.parent_id)
+            .map(|raw| {
+                let (_, q, _) = Mat4::from_cols_array_2d(raw).to_scale_rotation_translation();
+                if q.is_finite() && q.length_squared() > 0.5 {
+                    q.normalize()
+                } else {
+                    Quat::IDENTITY
+                }
+            })
+            .unwrap_or(Quat::IDENTITY);
+        let roll_world = (-disp_vf.x * 4.5).clamp(-max_rad, max_rad);
+        let pitch_world = (disp_vf.y * 4.5 + disp_vf.z * 1.5).clamp(-max_rad, max_rad);
+        let q_world = Quat::from_rotation_z(roll_world) * Quat::from_rotation_x(pitch_world);
+        let q_local = (p_rot.conjugate() * q_world * p_rot).normalize();
+        let orig = Mat4::from_cols_array_2d(&orig_raw);
+        let trans = orig.w_axis;
+        let mut adjusted = orig;
+        adjusted.w_axis = Vec3::ZERO.extend(1.0);
+        adjusted = Mat4::from_quat(q_local) * adjusted;
+        adjusted.w_axis = trans;
+        locals.insert(id, adjusted.to_cols_array_2d());
+    }
+}
+
 /// Evaluates the full interior driver pose with:
 /// 1. Base steering-wheel pose normalized across the full `±270°` steering lock (`LocoMotion.dll!0x10020ad8`)
 ///    plus rigid rim-anchored steering-hand tracking when car wheel anchors are provided (`D4-12`),
@@ -372,10 +431,35 @@ pub fn evaluate_driver_pose_with_ik(
     anchors: Option<&DriverRigAnchors>,
     scale: f32,
 ) -> Vec<SgsPosedMesh> {
-    let worlds = evaluate_driver_bone_worlds_with_ik(ch, anim, lm, drv, anchors, scale);
+    evaluate_driver_pose_with_ik_and_passenger(ch, anim, lm, drv, anchors, scale, None)
+}
+
+/// Evaluates the interior driver pose with steering/gear/handbrake arm IK plus optional
+/// retail 2-body `CPassenger` car-local G-force displacements `(torso_pos_vf, head_pos_vf)`
+/// (`RBR!0x00523210` -> `LocoMotion.dll!0x10023000`).
+#[must_use]
+pub fn evaluate_driver_pose_with_ik_and_passenger(
+    ch: &SgsCharacter,
+    anim: Option<&SgaAnimation>,
+    lm: &LmDriverConfig,
+    drv: DriverAnimInput,
+    anchors: Option<&DriverRigAnchors>,
+    scale: f32,
+    passenger_vf: Option<(Vec3, Vec3)>,
+) -> Vec<SgsPosedMesh> {
+    let worlds = evaluate_driver_bone_worlds_with_ik_and_passenger(
+        ch,
+        anim,
+        lm,
+        drv,
+        anchors,
+        scale,
+        passenger_vf,
+    );
     ch.skin_pose_from_bone_worlds(&worlds, scale)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn evaluate_driver_bone_worlds_with_ik(
     ch: &SgsCharacter,
     anim: Option<&SgaAnimation>,
@@ -383,6 +467,18 @@ fn evaluate_driver_bone_worlds_with_ik(
     drv: DriverAnimInput,
     anchors: Option<&DriverRigAnchors>,
     scale: f32,
+) -> BTreeMap<u32, [[f32; 4]; 4]> {
+    evaluate_driver_bone_worlds_with_ik_and_passenger(ch, anim, lm, drv, anchors, scale, None)
+}
+
+fn evaluate_driver_bone_worlds_with_ik_and_passenger(
+    ch: &SgsCharacter,
+    anim: Option<&SgaAnimation>,
+    lm: &LmDriverConfig,
+    drv: DriverAnimInput,
+    anchors: Option<&DriverRigAnchors>,
+    scale: f32,
+    passenger_vf: Option<(Vec3, Vec3)>,
 ) -> BTreeMap<u32, [[f32; 4]; 4]> {
     let safe_scale = if scale.is_finite() && scale > 1e-6 {
         scale
@@ -667,10 +763,18 @@ fn evaluate_driver_bone_worlds_with_ik(
 
     // 3. Apply `CSigIncarShake` spine & head inertial sway (`0x10023000`) and
     //    re-resolve world matrices before arm IK so shoulders shift realistically while hands stay locked.
-    let has_shake = drv.shake_accel_local.iter().any(|v| v.is_finite() && v.abs() > 1e-4);
-    if has_shake {
-        apply_incar_shake_to_locals(ch, &mut locals, drv.shake_accel_local);
-    }
+    let has_shake = if let Some((torso_vf, head_vf)) = passenger_vf
+        && (torso_vf.length_squared() > 1e-8 || head_vf.length_squared() > 1e-8)
+    {
+        apply_passenger_gforce_shake_to_locals(ch, &mut locals, torso_vf, head_vf);
+        true
+    } else {
+        let legacy_shake = drv.shake_accel_local.iter().any(|v| v.is_finite() && v.abs() > 1e-4);
+        if legacy_shake {
+            apply_incar_shake_to_locals(ch, &mut locals, drv.shake_accel_local);
+        }
+        legacy_shake
+    };
     let mut worlds = if has_shake {
         ch.resolve_world_matrices_from_locals(&locals)
     } else {
@@ -711,13 +815,33 @@ pub fn evaluate_codriver_pose_with_shake(
     drv: DriverAnimInput,
     scale: f32,
 ) -> Vec<SgsPosedMesh> {
+    evaluate_codriver_pose_with_passenger(ch, anim, elapsed_s, time_offset_s, drv, scale, None)
+}
+
+/// Evaluates the co-driver pose with optional 2-body `CPassenger` car-local G-force displacements
+/// `(torso_pos_vf, head_pos_vf)` (`RBR!0x00523210` -> `LocoMotion.dll!0x10023000`).
+pub fn evaluate_codriver_pose_with_passenger(
+    ch: &SgsCharacter,
+    anim: Option<&SgaAnimation>,
+    elapsed_s: f32,
+    time_offset_s: f32,
+    drv: DriverAnimInput,
+    scale: f32,
+    passenger_vf: Option<(Vec3, Vec3)>,
+) -> Vec<SgsPosedMesh> {
     let raw_t = if elapsed_s.is_finite() { elapsed_s } else { 0.0 }
         + if time_offset_s.is_finite() { time_offset_s } else { 0.0 };
     let wrapped_t = raw_t.rem_euclid(CODRIVER_LOOP_PERIOD_S);
     let mut locals = ch.evaluate_bone_local_matrices_by_id(anim, wrapped_t, true);
-    let has_shake = drv.shake_accel_local.iter().any(|v| v.is_finite() && v.abs() > 1e-4);
-    if has_shake {
-        apply_incar_shake_to_locals(ch, &mut locals, drv.shake_accel_local);
+    if let Some((torso_vf, head_vf)) = passenger_vf
+        && (torso_vf.length_squared() > 1e-8 || head_vf.length_squared() > 1e-8)
+    {
+        apply_passenger_gforce_shake_to_locals(ch, &mut locals, torso_vf, head_vf);
+    } else {
+        let has_shake = drv.shake_accel_local.iter().any(|v| v.is_finite() && v.abs() > 1e-4);
+        if has_shake {
+            apply_incar_shake_to_locals(ch, &mut locals, drv.shake_accel_local);
+        }
     }
     let worlds = ch.resolve_world_matrices_from_locals(&locals);
     ch.skin_pose_from_bone_worlds(&worlds, scale)

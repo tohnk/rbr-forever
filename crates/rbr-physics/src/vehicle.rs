@@ -319,6 +319,87 @@ impl Default for WheelState {
     }
 }
 
+/// Retail `NPhysics::CPassenger` 2-body head/torso car-local spring-damper state
+/// (`RBR!0x00523160`, `0x005229e0`, `0x00522bc0`, `0x00523210`).
+///
+/// Drives both interior cockpit camera shake (`CCamera+0x4e0`, `0x00484970`) and driver/co-driver
+/// spine/head lean (`LocoMotion.dll!0x10023000`).
+///
+/// Provenance: rbr_sse_non4gb:0x00523160, rbr_sse_non4gb:0x005229e0, rbr_sse_non4gb:0x00522bc0, rbr_sse_non4gb:0x00523210
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PassengerGForceState {
+    pub head_pos: Vec3,
+    pub head_vel: Vec3,
+    pub torso_pos: Vec3,
+    pub torso_vel: Vec3,
+}
+
+impl PassengerGForceState {
+    /// Advances the 2-body head (`m=10 kg`, `k=30000`, `c=900`) and torso (`m=30 kg`, parallel
+    /// baseline `k=(20000,35000,35000), c=(300,500,400)` + deadzone-gated one-way seat bolster
+    /// stop `k=(20000,60000,50000), c=(800,900,900)`) system in car-local `_VF` coordinates
+    /// (`+X` left, `-Y` forward, `+Z` up).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005229e0, rbr_sse_non4gb:0x00522bc0, rbr_sse_non4gb:0x00523160
+    pub fn step(&mut self, local_accel_mps2: Vec3, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 || !local_accel_mps2.is_finite() {
+            return;
+        }
+        // Substep cleanly so symplectic Euler remains unconditionally stable at arbitrary dt.
+        let substeps = (dt / (1.0 / 240.0)).ceil().clamp(1.0, 16.0) as usize;
+        let sub_dt = dt / substeps as f32;
+        let accel = local_accel_mps2.clamp(Vec3::splat(-80.0), Vec3::splat(80.0));
+
+        const M_HEAD: f32 = 10.0;
+        const INV_M_HEAD: f32 = 0.1;
+        const K_HEAD: Vec3 = Vec3::splat(30_000.0);
+        const C_HEAD: Vec3 = Vec3::splat(900.0);
+
+        const M_TORSO: f32 = 30.0;
+        const INV_M_TORSO: f32 = 1.0 / 30.0;
+        const K_BASE: Vec3 = Vec3::new(20_000.0, 35_000.0, 35_000.0);
+        const C_BASE: Vec3 = Vec3::new(300.0, 500.0, 400.0);
+        const K_STOP: Vec3 = Vec3::new(20_000.0, 60_000.0, 50_000.0);
+        const C_STOP: Vec3 = Vec3::new(800.0, 900.0, 900.0);
+        const DZ_MIN: Vec3 = Vec3::new(-0.005, -0.02, -0.01);
+        const DZ_MAX: Vec3 = Vec3::new(0.005, 0.01, 0.01);
+
+        for _ in 0..substeps {
+            // Step 1: Head (`0x005229e0`)
+            let f_head = K_HEAD * (self.head_pos - self.torso_pos)
+                + C_HEAD * (self.head_vel - self.torso_vel)
+                + M_HEAD * accel;
+            self.head_vel += (-INV_M_HEAD * sub_dt) * f_head;
+            self.head_pos += sub_dt * self.head_vel;
+
+            // Step 2: Torso parallel baseline + deadzone-gated one-way stop (`0x00522bc0`)
+            let dz = self.torso_pos - self.torso_pos.clamp(DZ_MIN, DZ_MAX);
+            let f_raw = K_STOP * dz + C_STOP * self.torso_vel;
+            let gate = |d: f32, f: f32| {
+                if d > 0.0 {
+                    f.max(0.0)
+                } else if d < 0.0 {
+                    f.min(0.0)
+                } else {
+                    0.0
+                }
+            };
+            let f_stop = Vec3::new(
+                gate(dz.x, f_raw.x),
+                gate(dz.y, f_raw.y),
+                gate(dz.z, f_raw.z),
+            );
+            let f_base = K_BASE * self.torso_pos + C_BASE * self.torso_vel;
+            let f_torso = f_stop + f_base + M_TORSO * accel;
+            self.torso_vel += (-INV_M_TORSO * sub_dt) * f_torso;
+            self.torso_pos += sub_dt * self.torso_vel;
+        }
+        // Keep displacements bounded against extreme impact spikes.
+        self.head_pos = self.head_pos.clamp(Vec3::splat(-0.25), Vec3::splat(0.25));
+        self.torso_pos = self.torso_pos.clamp(Vec3::splat(-0.20), Vec3::splat(0.20));
+    }
+}
+
 /// Complete observable vehicle state (for HUD, camera, rendering, and verification tests).
 #[derive(Debug, Clone)]
 pub struct VehicleState {
@@ -455,6 +536,10 @@ pub struct VehicleState {
     pub sim_time_s: f64,
     /// Cumulative fixed physics substeps executed since stage start (`NGP.dll!0x1002afb4` `totalSteps_`).
     pub physics_steps: u32,
+    /// Car-local `_VF` passenger head G-force displacement in meters (`RBR!0x005229e0`, `CSigIncarShake+0x30`).
+    pub passenger_head_pos_vf: Vec3,
+    /// Car-local `_VF` passenger torso G-force displacement in meters (`RBR!0x00522bc0`, `CSigIncarShake+0x20`).
+    pub passenger_torso_pos_vf: Vec3,
     pub wheels: [WheelState; 4],
 }
 
@@ -534,6 +619,8 @@ impl Default for VehicleState {
             wiper_moving_up: false,
             sim_time_s: 0.0,
             physics_steps: 0,
+            passenger_head_pos_vf: Vec3::ZERO,
+            passenger_torso_pos_vf: Vec3::ZERO,
             wheels: std::array::from_fn(|_| WheelState::default()),
         }
     }
@@ -654,6 +741,7 @@ pub struct VehicleSnapshot {
     pub hinged_angle_rad: [f32; 4],
     pub hinged_vel_rads: [f32; 4],
     pub hinged_spring_pos: [f32; 4],
+    pub passenger_gforce: PassengerGForceState,
 }
 
 /// Persistent per-wheel 8-sector tyre tread wear and brake pad wear carried across consecutive
@@ -811,6 +899,7 @@ pub struct VehicleSim {
     hinged_angle_rad: [f32; 4],
     hinged_vel_rads: [f32; 4],
     hinged_spring_pos: [f32; 4],
+    passenger_gforce: PassengerGForceState,
     next_dynamic_prop_id: u32,
     headlights_on: bool,
     wiper_active: bool,
@@ -873,6 +962,7 @@ impl VehicleSim {
             hinged_angle_rad,
             hinged_vel_rads: [0.0; 4],
             hinged_spring_pos,
+            passenger_gforce: PassengerGForceState::default(),
             next_dynamic_prop_id: 1,
             headlights_on: false,
             wiper_active: false,
@@ -1353,6 +1443,7 @@ impl VehicleSim {
             hinged_angle_rad: self.hinged_angle_rad,
             hinged_vel_rads: self.hinged_vel_rads,
             hinged_spring_pos: self.hinged_spring_pos,
+            passenger_gforce: self.passenger_gforce,
         }
     }
 
@@ -1424,6 +1515,7 @@ impl VehicleSim {
         self.hinged_angle_rad = snap.hinged_angle_rad;
         self.hinged_vel_rads = snap.hinged_vel_rads;
         self.hinged_spring_pos = snap.hinged_spring_pos;
+        self.passenger_gforce = snap.passenger_gforce;
     }
 
     /// Updates the Stage A/B simulation fidelity mode (default `AuthenticNgp75`, preserved across
@@ -1546,6 +1638,7 @@ impl VehicleSim {
 
         if reset_sim_time {
             self.panel_loosen_cooldown_s = [0.0; 7];
+            self.passenger_gforce = PassengerGForceState::default();
             for i in 0..4 {
                 self.hinged_angle_rad[i] = self.config.hinged_bodies[i].default_angle;
                 self.hinged_vel_rads[i] = 0.0;
@@ -2995,6 +3088,9 @@ impl VehicleSim {
             let local_vel = new_rot.conjugate() * self.state.linear_vel_phys;
             let fwd_spd = (-local_vel.y).max(0.0);
             let local_accel = new_rot.conjugate() * (total_force / safe_mass);
+            self.passenger_gforce.step(local_accel, dt);
+            self.state.passenger_head_pos_vf = self.passenger_gforce.head_pos;
+            self.state.passenger_torso_pos_vf = self.passenger_gforce.torso_pos;
             let local_omega = new_rot.conjugate() * self.state.angular_vel_phys;
             let local_alpha = new_rot.conjugate()
                 * (total_torque * self.config.inertia_diag.recip());
@@ -5031,5 +5127,75 @@ mod snapshot_tests {
         wear.reset_tyre_corner(3);
         assert_eq!(wear.tyre_severity_tier(3), 0);
         assert_eq!(wear.tyre_severity_tier(2), 3);
+    }
+
+    #[test]
+    fn bundle4_passenger_gforce_2body_and_coupled_static_geometry_127iter() {
+        // 1. `PassengerGForceState` (`0x00523160` / `0x005229e0` / `0x00522bc0`):
+        //    Sustained lateral acceleration (+15 m/s^2 left) pushes torso & head right (-X),
+        //    with head deflecting further than torso due to neck compliance (`m=10, k=30000`).
+        let mut pax = PassengerGForceState::default();
+        for _ in 0..360 {
+            pax.step(Vec3::new(15.0, 0.0, 0.0), FIXED_DT);
+        }
+        assert!(pax.torso_pos.x < -0.005, "torso should deflect -X past bolster deadzone: {:?}", pax.torso_pos);
+        assert!(pax.head_pos.x < pax.torso_pos.x, "head should deflect further than torso: head={:?} torso={:?}", pax.head_pos, pax.torso_pos);
+        // Zero accel settles back to origin cleanly.
+        for _ in 0..720 {
+            pax.step(Vec3::ZERO, FIXED_DT);
+        }
+        assert!(pax.head_pos.length() < 1e-3 && pax.torso_pos.length() < 1e-3);
+
+        // 2. Coupled 127-iter NGP static geometry solver (`0x004903d0` / `0x0048f3b2` / `0x004906f2`):
+        //    Raising rear spring length pitches chassis nose-down, measurably coupling into
+        //    front caster and front ride height!
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let pack_dir = root.join("Physics/Trabant P 800 RS GrpA");
+        if pack_dir.is_dir() {
+            let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&root).expect("open vfs");
+            let base_cfg = CarPhysicsConfig::load(
+                &vfs,
+                "Trabant P 800 RS GrpA",
+                &rbr_formats::vfs::CarPhysicsSource::Directory(pack_dir),
+                StageSurface::Gravel,
+            )
+            .expect("load Trabant");
+            let g_base = base_cfg.solve_static_geometry();
+            assert!(g_base.front_ride_height_mm > 50.0 && g_base.rear_ride_height_mm > 50.0);
+
+            let mut raised_rear = base_cfg.clone();
+            raised_rear.wheels[2].spring_length += 0.06;
+            raised_rear.wheels[3].spring_length += 0.06;
+            let g_raised = raised_rear.solve_static_geometry();
+            assert!(
+                g_raised.rear_ride_height_mm > g_base.rear_ride_height_mm + 15.0,
+                "raising rear spring length must raise rear ride height: base={} raised={}",
+                g_base.rear_ride_height_mm,
+                g_raised.rear_ride_height_mm
+            );
+            assert!(
+                (g_raised.caster_deg[0] - g_base.caster_deg[0]).abs() > 1e-3,
+                "coupled 127-iter pitch must shift front MacPherson strut travel/caster when rear ride height changes: base={} raised={}",
+                g_base.caster_deg[0],
+                g_raised.caster_deg[0]
+            );
+            assert!(
+                (g_raised.front_ride_height_mm - g_base.front_ride_height_mm).abs() > 0.1,
+                "coupled 127-iter pitch must shift front ride height when rear springs change: base={} raised={}",
+                g_base.front_ride_height_mm,
+                g_raised.front_ride_height_mm
+            );
+            // Retail `0x0048ec60` reads car-local `spindle_axis_vf`, so asymmetric RF inclination
+            // edit directly shifts RF camber (>0.3°) while LF only sees minor (<0.01°) coupled roll.
+            let mut asym_rf = base_cfg.clone();
+            asym_rf.wheels[1].strut.wheel_axis_inclination += 0.01;
+            let g_asym = asym_rf.solve_static_geometry();
+            let lf_delta = (g_asym.camber_deg[0] - g_base.camber_deg[0]).abs();
+            let rf_delta = (g_asym.camber_deg[1] - g_base.camber_deg[1]).abs();
+            assert!(
+                lf_delta < 0.01 && rf_delta > 0.3 && rf_delta > lf_delta * 30.0,
+                "RF inclination edit must dominate RF camber over coupled LF shift: lf_delta={lf_delta}, rf_delta={rf_delta}"
+            );
+        }
     }
 }

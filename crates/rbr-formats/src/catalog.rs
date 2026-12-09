@@ -1,6 +1,7 @@
 //! Unified offline RSF stage (classic `.lbs` + BTB/RX `RX_CONTENT/Tracks/`) and car (`Cars/`)
 //! catalog scanner for interactive stage/car selection UI and CLI tooling.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -126,11 +127,46 @@ impl GameCatalog {
     }
 }
 
+fn load_tracks_ini_surface_overrides(game_root: &Path) -> HashMap<u32, u32> {
+    let mut map = HashMap::new();
+    let maps_dir = game_root.join("Maps");
+    let Ok(rd) = fs::read_dir(&maps_dir) else {
+        return map;
+    };
+    let mut ini_files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| {
+                    let low = n.to_ascii_lowercase();
+                    low.starts_with("tracks") && low.ends_with(".ini")
+                })
+        })
+        .collect();
+    ini_files.sort();
+    for path in ini_files {
+        if let Ok(bytes) = fs::read(&path) {
+            let doc = crate::ini::IniDoc::parse_bytes(&bytes);
+            for entry in crate::ini::parse_tracks_ini(&doc) {
+                if let Some(s) = entry.surface
+                    && s <= 2
+                {
+                    map.insert(entry.map_id, s);
+                }
+            }
+        }
+    }
+    map
+}
+
 fn scan_classic_stages(game_root: &Path, out: &mut Vec<CatalogStage>) {
     let maps_dir = game_root.join("Maps");
     let Ok(rd) = fs::read_dir(&maps_dir) else {
         return;
     };
+    let surface_overrides = load_tracks_ini_surface_overrides(game_root);
 
     for entry in rd.flatten() {
         let p = entry.path();
@@ -159,11 +195,16 @@ fn scan_classic_stages(game_root: &Path, out: &mut Vec<CatalogStage>) {
                         .replace('\\', "/");
                     let length_km = stage_length_from_dls(&stem);
                     let display = clean_stage_folder_name(&folder_name);
+                    let surface_hint = resolve_classic_surface_hint(
+                        &folder_name,
+                        &stem,
+                        &surface_overrides,
+                    );
                     out.push(CatalogStage {
                         display_name: display,
                         spec: rel,
                         kind: StageFormatKind::ClassicLbs,
-                        surface_hint: infer_surface_hint(&folder_name, &stem),
+                        surface_hint,
                         length_km,
                     });
                 }
@@ -186,11 +227,13 @@ fn scan_classic_stages(game_root: &Path, out: &mut Vec<CatalogStage>) {
                 let rel = format!("Maps/{fname}");
                 let length_km = stage_length_from_dls(&stem);
                 let display = vanilla_track_display_name(&fname);
+                let surface_hint =
+                    resolve_classic_surface_hint(&fname, &stem, &surface_overrides);
                 out.push(CatalogStage {
                     display_name: display,
                     spec: rel,
                     kind: StageFormatKind::ClassicLbs,
-                    surface_hint: infer_surface_hint(&fname, &stem),
+                    surface_hint,
                     length_km,
                 });
             }
@@ -293,6 +336,30 @@ fn vanilla_track_display_name(stem: &str) -> String {
         Some(name) => format!("{name} ({stem})"),
         None => stem.to_string(),
     }
+}
+
+/// Applies NGP `Maps/Tracks.ini [Map%02d] Surface` overrides (`ngp_dll:0x100d1280`) before
+/// falling back to retail `0x004a1330` `map_id` / name surface inference.
+///
+/// Provenance: ngp_dll:0x100d1280, rbr_sse_non4gb:0x004a1330
+fn resolve_classic_surface_hint(
+    name: &str,
+    stem: &Path,
+    overrides: &HashMap<u32, u32>,
+) -> String {
+    let stem_low = stem
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if let Some(track_id) = extract_vanilla_track_id(&stem_low)
+        && let Some(hint) = crate::ini::ngp_surface_hint_from_tracks_ini(
+            overrides.get(&track_id).copied(),
+        )
+    {
+        return hint.to_string();
+    }
+    infer_surface_hint(name, stem)
 }
 
 /// Infers the stage surface classification matching retail `rbr_sse_non4gb:0x004a1330`:
@@ -1027,5 +1094,28 @@ mod tests {
                 "RBR!0x004a1330 classifies stage id {id} as SNOW"
             );
         }
+
+        // NGP `Tracks.ini Surface` override (`0=TARMAC, 1=GRAVEL, 2=SNOW, 99=fallback`).
+        let mut overrides = HashMap::new();
+        overrides.insert(20, 0);
+        overrides.insert(41, 1);
+        overrides.insert(31, 2);
+        overrides.insert(10, 99);
+        assert_eq!(
+            resolve_classic_surface_hint("track-20_O", Path::new("Maps/track-20_O"), &overrides),
+            "TARMAC"
+        );
+        assert_eq!(
+            resolve_classic_surface_hint("track-41_M", Path::new("Maps/track-41_M"), &overrides),
+            "GRAVEL"
+        );
+        assert_eq!(
+            resolve_classic_surface_hint("track-31_O", Path::new("Maps/track-31_O"), &overrides),
+            "SNOW"
+        );
+        assert_eq!(
+            resolve_classic_surface_hint("track-10_O", Path::new("Maps/track-10_O"), &overrides),
+            "SNOW"
+        );
     }
 }

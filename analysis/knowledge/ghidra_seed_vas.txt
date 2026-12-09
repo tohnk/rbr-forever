@@ -176,3 +176,9 @@ rbr_sse_non4gb 0x00625910 func     bundle3 # CTrailFilter signal slot Unlink (un
 rbr_sse_non4gb 0x00625930 func     bundle3 # CTrailFilter signal slot ctor (installs vtable 0x0074fe74)
 rbr_sse_non4gb 0x00625b90 func     bundle3 # NFilter::CTVFilter::ctor (dead class; installs vtable 0x0074feb8)
 rbr_sse_non4gb 0x00625ba0 func     bundle3 # NFilter::CTVFilter::dtor (dead class; non-deleting dtor)
+
+# ==============================================================================
+# Stage 1D Bundle 4 — Newly Discovered Unindexed Codec VAs (2 VAs)
+# ==============================================================================
+rbr_sse_non4gb 0x005d5330 func     bundle4 # CSeason::Deserialize (~1,750 B, exact reader twin of 0x005d3e40 called by 0x0049eb89)
+rbr_sse_non4gb 0x004cb5b0 func     bundle4 # CInputManager::SaveActionMap (8 B thunk calling 0x004cb410 PAMA writer)

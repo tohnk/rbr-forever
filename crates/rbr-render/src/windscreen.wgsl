@@ -61,7 +61,7 @@ fn vs_windscreen(in: WsVsIn) -> WsVsOut {
 
 @fragment
 fn fs_windscreen(in: WsVsOut) -> @location(0) vec4<f32> {
-    let layer = i32(clamp(in.params.x + 0.5, 0.0, 5.0));
+    let layer = i32(clamp(in.params.x + 0.5, 0.0, 18.0));
     let texel = textureSample(ws_tex, ws_sampler, in.uv, layer);
     // Keep all 2D windscreen glass effects strictly above the cockpit dashboard/steering wheel cowl.
     let glass_mask = smoothstep(0.80, 0.65, in.screen_v);

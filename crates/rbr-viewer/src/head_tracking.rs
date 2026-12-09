@@ -1,0 +1,565 @@
+//! Cross-platform TrackIR / OpenTrack head-tracking controller (`RBR!0x004cd610..0x004cdc33`,
+//! `0x0044a728`, `0x00486d00`, `0x004852de`, `0x00485e0e`).
+//!
+//! Provenance: rbr_sse_non4gb:0x004cd610, rbr_sse_non4gb:0x004cd680, rbr_sse_non4gb:0x004cd6f0, rbr_sse_non4gb:0x004cd750, rbr_sse_non4gb:0x004cd870, rbr_sse_non4gb:0x004cd890, rbr_sse_non4gb:0x00486d00
+//!
+//! Provides:
+//! 1. Exact retail `CTrackIR::PollPose` (`0x004cd750`) raw-to-radians scaling
+//!    (`yaw = clamp(raw * 8.138683e-5, -1, 1) * 45°`, `pitch = clamp(raw / 8192, -1, 1) * 10°`).
+//! 2. Cross-platform opt-in [`OpenTrackUdpBackend`] (non-blocking UDP on `127.0.0.1:<port>`,
+//!    standard 48-byte little-endian `[x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg]: [f64; 6]`)
+//!    working identically on macOS, Linux, and Windows with zero extra Cargo dependencies.
+//! 3. Windows native [`windows::NpClientBackend`] dynamically loading `NPClient64.dll`/`NPClient.dll`
+//!    from `HKCU\Software\NaturalPoint\NATURALPOINT\NPClient Location`, registering RBR's official
+//!    Profile ID `3401` (`0x0d49`) and data mask `0x06` (`NPPitch | NPYaw`), and deduplicating by
+//!    `wPFrameSignature`.
+
+use std::net::{SocketAddr, UdpSocket};
+
+/// Official NaturalPoint TrackIR Program Profile ID registered by retail RBR (`0x004cd890`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const RBR_TRACKIR_PROFILE_ID: u16 = 3401; // 0x0d49
+
+/// Retail `NP_RequestData` bitmask (`NPPitch (0x02) | NPYaw (0x04)` at `0x004cd890`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const RBR_TRACKIR_DATA_MASK: u16 = 0x0006;
+
+/// Retail maximum head-tracking yaw angle (`PI / 4 = 45°`, `0x004cd610`, `[0x7349e4]`).
+pub const RETAIL_TRACKIR_MAX_YAW_RAD: f32 = std::f32::consts::FRAC_PI_4;
+/// Retail maximum head-tracking pitch angle (`10°`, `0x004cd610`, `[0x7349e0]`).
+pub const RETAIL_TRACKIR_MAX_PITCH_RAD: f32 = 0.174_532_94;
+
+/// Default OpenTrack UDP listener port (`127.0.0.1:4242`, opt-in).
+pub const DEFAULT_OPENTRACK_UDP_PORT: u16 = 4242;
+
+/// Latest head-tracking pose in radians / meters applied to interior cockpit & bonnet cameras
+/// (`RBR!0x00486d00`, `0x004852de`, `0x00485e0e`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HeadPose {
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
+    pub translation_m: [f32; 3],
+}
+
+impl HeadPose {
+    /// Clamps head pose to retail `CTrackIR` bounds (`±45°` yaw, `±10°` pitch) and sanitizes NaN.
+    #[must_use]
+    pub fn clamped_retail(self) -> Self {
+        let san = |v: f32, lim: f32| if v.is_finite() { v.clamp(-lim, lim) } else { 0.0 };
+        Self {
+            yaw_rad: san(self.yaw_rad, RETAIL_TRACKIR_MAX_YAW_RAD),
+            pitch_rad: san(self.pitch_rad, RETAIL_TRACKIR_MAX_PITCH_RAD),
+            roll_rad: san(self.roll_rad, 0.35),
+            translation_m: [
+                san(self.translation_m[0], 0.25),
+                san(self.translation_m[1], 0.20),
+                san(self.translation_m[2], 0.25),
+            ],
+        }
+    }
+
+    #[must_use]
+    pub fn is_nonzero(self) -> bool {
+        self.yaw_rad.abs() > 1e-5 || self.pitch_rad.abs() > 1e-5 || self.roll_rad.abs() > 1e-5
+    }
+}
+
+/// Exact retail `CTrackIR::PollPose` raw-to-radians conversion (`RBR!0x004cd7b2..0x004cd840`):
+/// - `yaw_rad = clamp(raw_yaw * 8.138683e-5, -1.0, 1.0) * 0.78539819` (`1/12287`, `±45°`)
+/// - `pitch_rad = clamp(raw_pitch * (1.0 / 8192.0), -1.0, 1.0) * 0.17453294` (`2^-13`, `±10°`)
+///
+/// Provenance: rbr_sse_non4gb:0x004cd750
+#[must_use]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn scale_np_raw_yaw_pitch(raw_yaw: f32, raw_pitch: f32) -> (f32, f32) {
+    let ny = if raw_yaw.is_finite() {
+        (raw_yaw * 8.138_683e-5_f32).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let np = if raw_pitch.is_finite() {
+        (raw_pitch * (1.0_f32 / 8192.0)).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    (ny * RETAIL_TRACKIR_MAX_YAW_RAD, np * RETAIL_TRACKIR_MAX_PITCH_RAD)
+}
+
+/// Decodes a standard 48-byte little-endian OpenTrack UDP packet
+/// `[x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg]: [f64; 6]` into a retail-clamped [`HeadPose`].
+#[must_use]
+pub fn decode_opentrack_udp_packet(buf: &[u8]) -> Option<HeadPose> {
+    if buf.len() < 48 {
+        return None;
+    }
+    let read_f64 = |off: usize| -> f64 {
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&buf[off..off + 8]);
+        f64::from_le_bytes(arr)
+    };
+    let x_cm = read_f64(0);
+    let y_cm = read_f64(8);
+    let z_cm = read_f64(16);
+    let yaw_deg = read_f64(24);
+    let pitch_deg = read_f64(32);
+    let roll_deg = read_f64(40);
+    if !x_cm.is_finite()
+        || !y_cm.is_finite()
+        || !z_cm.is_finite()
+        || !yaw_deg.is_finite()
+        || !pitch_deg.is_finite()
+        || !roll_deg.is_finite()
+    {
+        return None;
+    }
+    Some(
+        HeadPose {
+            yaw_rad: (yaw_deg as f32).to_radians(),
+            pitch_rad: (pitch_deg as f32).to_radians(),
+            roll_rad: (roll_deg as f32).to_radians(),
+            translation_m: [(x_cm * 0.01) as f32, (y_cm * 0.01) as f32, (z_cm * 0.01) as f32],
+        }
+        .clamped_retail(),
+    )
+}
+
+/// Trait implemented by cross-platform head-tracking backends (`OpenTrackUdpBackend`,
+/// Windows `NpClientBackend`, and unit-test mocks).
+pub trait HeadTrackerBackend: Send {
+    fn poll(&mut self) -> Option<HeadPose>;
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn name(&self) -> &str;
+}
+
+/// Cross-platform non-blocking OpenTrack UDP head-tracking receiver (macOS / Linux / Windows).
+pub struct OpenTrackUdpBackend {
+    socket: UdpSocket,
+    label: String,
+}
+
+impl OpenTrackUdpBackend {
+    pub fn bind_localhost(port: u16) -> std::io::Result<Self> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let socket = UdpSocket::bind(addr)?;
+        socket.set_nonblocking(true)?;
+        let bound_port = socket.local_addr().map_or(port, |a| a.port());
+        Ok(Self {
+            socket,
+            label: format!("OpenTrack UDP 127.0.0.1:{bound_port}"),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_port(&self) -> u16 {
+        self.socket.local_addr().map_or(0, |a| a.port())
+    }
+}
+
+impl HeadTrackerBackend for OpenTrackUdpBackend {
+    fn poll(&mut self) -> Option<HeadPose> {
+        let mut buf = [0u8; 64];
+        let mut latest = None;
+        // Drain queued datagrams so head tracking always uses the freshest sample with zero lag.
+        for _ in 0..32 {
+            match self.socket.recv(&mut buf) {
+                Ok(n) if n >= 48 => {
+                    if let Some(p) = decode_opentrack_udp_packet(&buf[..n]) {
+                        latest = Some(p);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        latest
+    }
+
+    fn name(&self) -> &str {
+        &self.label
+    }
+}
+
+/// Retail `TRACKIRDATA` 68-byte (`0x44`) ABI structure (`RBR!0x004cd750`: `sub esp, 0x44`).
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TrackIrData {
+    pub w_np_status: u16,
+    pub w_p_frame_signature: u16,
+    pub dw_np_io_data: u32,
+    pub f_np_roll: f32,
+    pub f_np_pitch: f32,
+    pub f_np_yaw: f32,
+    pub f_np_x: f32,
+    pub f_np_y: f32,
+    pub f_np_z: f32,
+    pub f_np_raw_x: f32,
+    pub f_np_raw_y: f32,
+    pub f_np_raw_z: f32,
+    pub f_np_delta_x: f32,
+    pub f_np_delta_y: f32,
+    pub f_np_delta_z: f32,
+    pub f_np_smooth_x: f32,
+    pub f_np_smooth_y: f32,
+    pub f_np_smooth_z: f32,
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::ffi::{CString, c_char, c_void};
+    use std::ptr;
+
+    use super::{
+        HeadPose, HeadTrackerBackend, RBR_TRACKIR_DATA_MASK, RBR_TRACKIR_PROFILE_ID, TrackIrData,
+        scale_np_raw_yaw_pitch,
+    };
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const KEY_READ: u32 = 0x0002_0019;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExA(
+            h_key: isize,
+            lp_sub_key: *const c_char,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExA(
+            h_key: isize,
+            lp_value_name: *const c_char,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: isize) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetActiveWindow() -> *mut c_void;
+        fn GetDesktopWindow() -> *mut c_void;
+    }
+
+    type FnNpRegisterWindowHandle = unsafe extern "system" fn(*mut c_void) -> i32;
+    type FnNpUnregisterWindowHandle = unsafe extern "system" fn() -> i32;
+    type FnNpRegisterProfileId = unsafe extern "system" fn(u16) -> i32;
+    type FnNpRequestData = unsafe extern "system" fn(u16) -> i32;
+    type FnNpGetData = unsafe extern "system" fn(*mut TrackIrData) -> i32;
+    type FnNpStartStop = unsafe extern "system" fn() -> i32;
+
+    /// Windows native NaturalPoint TrackIR `NPClient64.dll`/`NPClient.dll` backend (`RBR!0x004cd890`).
+    pub(super) struct NpClientBackend {
+        dll: *mut c_void,
+        np_get_data: FnNpGetData,
+        np_stop_tx: FnNpStartStop,
+        np_unregister: FnNpUnregisterWindowHandle,
+        last_frame_sig: u16,
+    }
+
+    // SAFETY: Exclusively owned by `HeadTrackerController` on the main viewer thread.
+    unsafe impl Send for NpClientBackend {}
+
+    fn query_npclient_dir() -> Option<String> {
+        let mut hkey: isize = 0;
+        let rc = unsafe {
+            RegOpenKeyExA(
+                HKEY_CURRENT_USER,
+                c"Software\\NaturalPoint\\NATURALPOINT\\NPClient Location".as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if rc != 0 || hkey == 0 {
+            return None;
+        }
+        let mut buf = [0u8; 512];
+        let mut len = buf.len() as u32;
+        let mut ty = 0u32;
+        let qrc = unsafe {
+            RegQueryValueExA(
+                hkey,
+                c"Path".as_ptr(),
+                ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if qrc != 0 || len == 0 {
+            return None;
+        }
+        let end = buf[..len as usize]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(len as usize);
+        std::str::from_utf8(&buf[..end]).ok().map(|s| s.to_string())
+    }
+
+    impl NpClientBackend {
+        pub(super) fn probe() -> Option<Self> {
+            let dir = query_npclient_dir()?;
+            let mut dll: *mut c_void = ptr::null_mut();
+            let candidates = if cfg!(target_pointer_width = "64") {
+                ["NPClient64.dll", "NPClient.dll"]
+            } else {
+                ["NPClient.dll", "NPClient64.dll"]
+            };
+            for fname in candidates {
+                let full = if dir.ends_with('\\') || dir.ends_with('/') {
+                    format!("{dir}{fname}")
+                } else {
+                    format!("{dir}\\{fname}")
+                };
+                if let Ok(cpath) = CString::new(full) {
+                    dll = unsafe { LoadLibraryA(cpath.as_ptr()) };
+                    if !dll.is_null() {
+                        break;
+                    }
+                }
+            }
+            if dll.is_null() {
+                return None;
+            }
+            macro_rules! resolve {
+                ($sym:literal, $ty:ty) => {{
+                    let p = unsafe { GetProcAddress(dll, $sym.as_ptr()) };
+                    if p.is_null() {
+                        unsafe { FreeLibrary(dll) };
+                        return None;
+                    }
+                    unsafe { std::mem::transmute::<*const c_void, $ty>(p) }
+                }};
+            }
+            let np_reg_hwnd = resolve!(c"NP_RegisterWindowHandle", FnNpRegisterWindowHandle);
+            let np_unregister =
+                resolve!(c"NP_UnregisterWindowHandle", FnNpUnregisterWindowHandle);
+            let np_reg_profile = resolve!(c"NP_RegisterProgramProfileID", FnNpRegisterProfileId);
+            let np_req_data = resolve!(c"NP_RequestData", FnNpRequestData);
+            let np_get_data = resolve!(c"NP_GetData", FnNpGetData);
+            let np_start_tx = resolve!(c"NP_StartDataTransmission", FnNpStartStop);
+            let np_stop_tx = resolve!(c"NP_StopDataTransmission", FnNpStartStop);
+
+            let mut hwnd = unsafe { GetActiveWindow() };
+            if hwnd.is_null() {
+                hwnd = unsafe { GetDesktopWindow() };
+            }
+            unsafe {
+                let _ = np_reg_hwnd(hwnd);
+                let _ = np_reg_profile(RBR_TRACKIR_PROFILE_ID);
+                let _ = np_req_data(RBR_TRACKIR_DATA_MASK);
+                let _ = np_start_tx();
+            }
+            Some(Self {
+                dll,
+                np_get_data,
+                np_stop_tx,
+                np_unregister,
+                last_frame_sig: 0,
+            })
+        }
+    }
+
+    impl HeadTrackerBackend for NpClientBackend {
+        fn poll(&mut self) -> Option<HeadPose> {
+            let mut data = TrackIrData::default();
+            let rc = unsafe { (self.np_get_data)(&mut data) };
+            if rc != 0 || data.w_np_status != 0 || data.w_p_frame_signature == self.last_frame_sig {
+                return None;
+            }
+            self.last_frame_sig = data.w_p_frame_signature;
+            let (yaw_rad, pitch_rad) = scale_np_raw_yaw_pitch(data.f_np_yaw, data.f_np_pitch);
+            Some(HeadPose {
+                yaw_rad,
+                pitch_rad,
+                roll_rad: 0.0,
+                translation_m: [0.0; 3],
+            })
+        }
+
+        fn name(&self) -> &str {
+            "TrackIR NPClient (Profile 3401)"
+        }
+    }
+
+    impl Drop for NpClientBackend {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = (self.np_stop_tx)();
+                let _ = (self.np_unregister)();
+                if !self.dll.is_null() {
+                    FreeLibrary(self.dll);
+                }
+            }
+        }
+    }
+}
+
+/// Manages active head-tracking backend and latches the last valid [`HeadPose`]
+/// matching retail `CCamera::OnTrackIR` (`RBR!0x00486d00`).
+pub struct HeadTrackerController {
+    backend: Option<Box<dyn HeadTrackerBackend>>,
+    latched_pose: HeadPose,
+    enabled: bool,
+}
+
+impl Default for HeadTrackerController {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl HeadTrackerController {
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            backend: None,
+            latched_pose: HeadPose {
+                yaw_rad: 0.0,
+                pitch_rad: 0.0,
+                roll_rad: 0.0,
+                translation_m: [0.0; 3],
+            },
+            enabled: false,
+        }
+    }
+
+    /// Probes native TrackIR (Windows) and falls back to opt-in OpenTrack UDP (`127.0.0.1:<port>`).
+    #[must_use]
+    pub fn probe_if_enabled(enabled: bool, udp_port: u16) -> Self {
+        if !enabled {
+            return Self::disabled();
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(np) = windows::NpClientBackend::probe() {
+            return Self {
+                backend: Some(Box::new(np)),
+                latched_pose: HeadPose::default(),
+                enabled: true,
+            };
+        }
+        if let Ok(udp) = OpenTrackUdpBackend::bind_localhost(udp_port) {
+            return Self {
+                backend: Some(Box::new(udp)),
+                latched_pose: HeadPose::default(),
+                enabled: true,
+            };
+        }
+        Self::disabled()
+    }
+
+    /// Polls active backend and updates latched pose when a new sample arrives (`0x00486d00`).
+    pub fn poll(&mut self) -> HeadPose {
+        if !self.enabled {
+            return HeadPose::default();
+        }
+        if let Some(backend) = self.backend.as_mut()
+            && let Some(pose) = backend.poll()
+        {
+            self.latched_pose = pose.clamped_retail();
+        }
+        self.latched_pose
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub const fn current_pose(&self) -> HeadPose {
+        if self.enabled {
+            self.latched_pose
+        } else {
+            HeadPose {
+                yaw_rad: 0.0,
+                pitch_rad: 0.0,
+                roll_rad: 0.0,
+                translation_m: [0.0; 3],
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn recenter(&mut self) {
+        self.latched_pose = HeadPose::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    #[test]
+    fn stage1d_b4_trackir_0x004cd750_scaling_and_abi_constants() {
+        assert_eq!(RBR_TRACKIR_PROFILE_ID, 3401);
+        assert_eq!(RBR_TRACKIR_DATA_MASK, 0x0006);
+        assert_eq!(std::mem::size_of::<TrackIrData>(), 68);
+
+        let (y0, p0) = scale_np_raw_yaw_pitch(0.0, 0.0);
+        assert_eq!(y0, 0.0);
+        assert_eq!(p0, 0.0);
+
+        let (ymax, pmax) = scale_np_raw_yaw_pitch(20_000.0, 16_384.0);
+        assert!((ymax - RETAIL_TRACKIR_MAX_YAW_RAD).abs() < 1e-6);
+        assert!((pmax - RETAIL_TRACKIR_MAX_PITCH_RAD).abs() < 1e-6);
+
+        let (ymid, pmid) = scale_np_raw_yaw_pitch(-6143.5, -4096.0);
+        assert!((ymid + RETAIL_TRACKIR_MAX_YAW_RAD * 0.5).abs() < 1e-3);
+        assert!((pmid + RETAIL_TRACKIR_MAX_PITCH_RAD * 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stage1d_b4_opentrack_udp_48_byte_packet_roundtrip_and_clamp() {
+        let mut rx = OpenTrackUdpBackend::bind_localhost(0).expect("bind ephemeral UDP");
+        let port = rx.local_port();
+        let tx = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        let vals: [f64; 6] = [10.0, -5.0, 8.0, 30.0, -6.0, 4.0];
+        let mut pkt = [0u8; 48];
+        for (i, v) in vals.iter().enumerate() {
+            pkt[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        tx.send_to(&pkt, ("127.0.0.1", port)).expect("send udp");
+        // Retry briefly for loopback delivery.
+        let mut pose = None;
+        for _ in 0..20 {
+            if let Some(p) = rx.poll() {
+                pose = Some(p);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let pose = pose.expect("expected decoded OpenTrack UDP packet");
+        assert!((pose.yaw_rad - 30.0f32.to_radians()).abs() < 1e-4);
+        assert!((pose.pitch_rad + 6.0f32.to_radians()).abs() < 1e-4);
+        assert!((pose.translation_m[0] - 0.10).abs() < 1e-4);
+        assert!(rx.name().contains("OpenTrack UDP"));
+
+        // Retail bounds clamp extreme pitch (`60° -> 10°`) and yaw (`120° -> 45°`).
+        let extreme = HeadPose {
+            yaw_rad: 120.0f32.to_radians(),
+            pitch_rad: -60.0f32.to_radians(),
+            roll_rad: 0.0,
+            translation_m: [0.0; 3],
+        }
+        .clamped_retail();
+        assert!((extreme.yaw_rad - RETAIL_TRACKIR_MAX_YAW_RAD).abs() < 1e-5);
+        assert!((extreme.pitch_rad + RETAIL_TRACKIR_MAX_PITCH_RAD).abs() < 1e-5);
+
+        let mut ctl = HeadTrackerController::disabled();
+        assert_eq!(ctl.current_pose(), HeadPose::default());
+        ctl.recenter();
+        assert_eq!(ctl.current_pose(), HeadPose::default());
+    }
+}

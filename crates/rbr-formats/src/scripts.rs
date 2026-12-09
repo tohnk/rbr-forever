@@ -34,6 +34,12 @@ pub struct ScriptCharacterSpec {
     pub spawn_prob_denom: u32,
     /// `true` when the script invokes `app:LoadCharacterNoCull(...)` (e.g. `load_rescuechopper.lua`).
     pub no_cull: bool,
+    /// `true` when `CreateCollisionMesh()` returns nonzero (`146/217` shipped `load_*.lua` scripts;
+    /// `RBR!0x00441480` -> `0x00440a20` spawns an `r = 0.3 m, z = +1.0 m` `"animationobject"` sphere).
+    pub create_collision_mesh: bool,
+    /// Next animation state returned by paired `run_*.lua`'s `Trigger(0, 1)` (`Some(4)` for
+    /// `run_cow_walk_*`, `Some(1)` for marshal/spectator/photographer scripts; `RBR!0x00443d00`).
+    pub trigger_next_state: Option<u32>,
 }
 
 /// In-memory index of `Scripts.rbz` (plus loose `Scripts/` overrides) supporting RBR's exact
@@ -130,10 +136,37 @@ impl ScriptsIndex {
         self.entries.is_empty()
     }
 
+    /// Returns the raw Lua source for `script_path_or_name` via RBR's regional fallback
+    /// (`scripts/<region>/<basename>` -> `scripts/<basename>`, `RBR!0x0043cdd0`).
+    #[must_use]
+    pub fn get_script(&self, region: &str, script_path_or_name: &str) -> Option<&str> {
+        let base = script_path_or_name
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if base.is_empty() {
+            return None;
+        }
+        let reg_key = format!("scripts/{}/{base}", region.to_ascii_lowercase());
+        let fallback_key = format!("scripts/{base}");
+        self.entries
+            .get(&reg_key)
+            .or_else(|| self.entries.get(&fallback_key))
+            .map(String::as_str)
+    }
+
+    /// Iterates over all indexed `(normalized_path, source)` pairs in `ScriptsIndex`.
+    pub fn all_scripts(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
     /// Resolves `script_basename` (e.g. `"load_marshal_walk.lua"`) using RBR's exact lookup
     /// (`RBR!0x0043cdd0`): `scripts/<region>/<basename>`, then `scripts/<basename>`.
+    /// Also resolves any paired `run_*.lua` `Trigger(0, 1)` state transition (`RBR!0x00443d00`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x0043cdd0, rbr_sse_non4gb:0x0043d0a0
+    /// Provenance: rbr_sse_non4gb:0x0043cdd0, rbr_sse_non4gb:0x0043d0a0, rbr_sse_non4gb:0x00443d00
     #[must_use]
     pub fn resolve_character_script(
         &self,
@@ -149,13 +182,15 @@ impl ScriptsIndex {
         if base.is_empty() {
             return None;
         }
-        let reg_key = format!("scripts/{}/{base}", region.to_ascii_lowercase());
-        let fallback_key = format!("scripts/{base}");
-        let src = self
-            .entries
-            .get(&reg_key)
-            .or_else(|| self.entries.get(&fallback_key))?;
-        parse_character_lua(&base, src)
+        let src = self.get_script(region, &base)?;
+        let mut spec = parse_character_lua(&base, src)?;
+        if let Some(stem) = base.strip_prefix("load_") {
+            let run_name = format!("run_{stem}");
+            if let Some(run_src) = self.get_script(region, &run_name) {
+                spec.trigger_next_state = extract_trigger_next_state(run_src);
+            }
+        }
+        Some(spec)
     }
 }
 
@@ -307,6 +342,8 @@ pub fn parse_character_lua(script_name: &str, source: &str) -> Option<ScriptChar
     if role.is_empty() {
         role = "official".to_string();
     }
+    let create_collision_mesh = extract_create_collision_mesh(source);
+    let trigger_next_state = extract_trigger_next_state(source);
     Some(ScriptCharacterSpec {
         script_name: script_name.to_string(),
         role,
@@ -318,7 +355,1211 @@ pub fn parse_character_lua(script_name: &str, source: &str) -> Option<ScriptChar
         end_sga,
         spawn_prob_denom,
         no_cull,
+        create_collision_mesh,
+        trigger_next_state,
     })
+}
+
+fn extract_create_collision_mesh(source: &str) -> bool {
+    let mut rt = LuaScriptRuntime::new();
+    let mut host = RecordingLuaHost::default();
+    if rt.load_script(source).is_ok()
+        && rt.has_function("CreateCollisionMesh")
+        && let Ok(vals) = rt.call("CreateCollisionMesh", &[], &mut host)
+        && let Some(first) = vals.first()
+    {
+        return first.as_i32() != 0;
+    }
+    false
+}
+
+fn extract_trigger_next_state(source: &str) -> Option<u32> {
+    let mut rt = LuaScriptRuntime::new();
+    let mut host = RecordingLuaHost::default();
+    if rt.load_script(source).is_ok()
+        && rt.has_function("Trigger")
+        && let Ok(vals) = rt.call("Trigger", &[LuaValue::Number(0.0), LuaValue::Number(1.0)], &mut host)
+        && let Some(first) = vals.first()
+    {
+        let n = first.as_i32();
+        if n > 0 {
+            return Some(n as u32);
+        }
+    }
+    None
+}
+
+/// Retail deterministic LCG PRNG used by `LuaRandom(min, max)` (`RBR!0x0043bdb0`).
+///
+/// `seed = seed.wrapping_mul(0x0200_0081).wrapping_sub(0x19dc_0be3)`.
+///
+/// Provenance: rbr_sse_non4gb:0x0043bdb0, rbr_sse_non4gb:0x0043be90
+#[must_use]
+pub fn rbr_lua_random_step(seed: &mut u32, min: i32, max: i32) -> i32 {
+    *seed = seed.wrapping_mul(0x0200_0081).wrapping_sub(0x19dc_0be3);
+    if max <= min {
+        return min;
+    }
+    let span = (max as i64 - min as i64 + 1) as u64;
+    min + (u64::from(*seed) % span) as i32
+}
+
+/// Dynamic value in [`LuaScriptRuntime`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum LuaValue {
+    Nil,
+    Number(f64),
+    Str(String),
+}
+
+impl LuaValue {
+    #[must_use]
+    pub fn is_truthy(&self) -> bool {
+        !matches!(self, Self::Nil)
+    }
+
+    #[must_use]
+    pub fn as_f64(&self) -> f64 {
+        match self {
+            Self::Number(n) => *n,
+            Self::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+            Self::Nil => 0.0,
+        }
+    }
+
+    #[must_use]
+    pub fn as_i32(&self) -> i32 {
+        self.as_f64().trunc() as i32
+    }
+
+    #[must_use]
+    pub fn as_bool_lua4(&self) -> bool {
+        match self {
+            Self::Nil => false,
+            Self::Number(n) => *n != 0.0,
+            Self::Str(s) => !s.is_empty(),
+        }
+    }
+
+    #[must_use]
+    pub fn to_lua_string(&self) -> String {
+        match self {
+            Self::Nil => "nil".to_string(),
+            Self::Number(n) => {
+                if n.fract() == 0.0 && n.abs() < 1e15 {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{n}")
+                }
+            }
+            Self::Str(s) => s.clone(),
+        }
+    }
+}
+
+/// Host bindings invoked by shipped `Scripts.rbz` Lua scripts (`tolua_CPC_Application_open`
+/// `RBR!0x0043bf40` — all 10 active runtime bindings across all 750 shipped `.lua` files).
+///
+/// Provenance: rbr_sse_non4gb:0x0043bf40, rbr_sse_non4gb:0x00439e30, rbr_sse_non4gb:0x0043be90
+pub trait RbrLuaHost {
+    fn load_character(
+        &mut self,
+        sgs: &str,
+        ini: &str,
+        shaders: &str,
+        id: &str,
+        role: &str,
+        no_cull: bool,
+    );
+    fn load_human_character(
+        &mut self,
+        sgs: &str,
+        ini: &str,
+        shaders: &str,
+        driver_ini: &str,
+        id: &str,
+        role: &str,
+    );
+    fn load_animation(&mut self, sga: &str, name: &str);
+    fn add_animation_to_character(&mut self, char_id: &str, anim_name: &str);
+    fn place_character_at_car(&mut self, b0: bool, b1: bool, attach: bool);
+    fn trigger_birdstrike(&mut self);
+    fn get_crashed_car_id(&self, site_idx: i32) -> i32;
+    fn get_rally_place(&self, place_1based: i32) -> i32;
+    fn lua_random(&mut self, min: i32, max: i32) -> i32;
+}
+
+/// Recorded `app:LoadCharacter` / `LoadHumanCharacter` invocation captured by [`RecordingLuaHost`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedLuaCharacter {
+    pub sgs: String,
+    pub ini: String,
+    pub shaders: String,
+    pub driver_ini: Option<String>,
+    pub id: String,
+    pub role: String,
+    pub no_cull: bool,
+}
+
+/// Recording default implementation of [`RbrLuaHost`] using exact retail `0x0043bdb0` LCG PRNG.
+#[derive(Debug, Clone)]
+pub struct RecordingLuaHost {
+    pub rng_seed: u32,
+    pub crashed_car_ids: [i32; 8],
+    pub rally_places: [i32; 4],
+    pub characters: Vec<RecordedLuaCharacter>,
+    pub animations: Vec<(String, String)>,
+    pub char_animations: Vec<(String, String)>,
+    pub place_at_car_calls: Vec<(bool, bool, bool)>,
+    pub birdstrike_count: u32,
+}
+
+impl Default for RecordingLuaHost {
+    fn default() -> Self {
+        Self {
+            rng_seed: 0x1234_5678,
+            crashed_car_ids: [-1; 8],
+            rally_places: [0, 1, 2, 14],
+            characters: Vec::new(),
+            animations: Vec::new(),
+            char_animations: Vec::new(),
+            place_at_car_calls: Vec::new(),
+            birdstrike_count: 0,
+        }
+    }
+}
+
+impl RbrLuaHost for RecordingLuaHost {
+    fn load_character(
+        &mut self,
+        sgs: &str,
+        ini: &str,
+        shaders: &str,
+        id: &str,
+        role: &str,
+        no_cull: bool,
+    ) {
+        self.characters.push(RecordedLuaCharacter {
+            sgs: normalize_rel_asset_path(sgs),
+            ini: normalize_rel_asset_path(ini),
+            shaders: normalize_rel_asset_path(shaders),
+            driver_ini: None,
+            id: id.to_string(),
+            role: role.to_string(),
+            no_cull,
+        });
+    }
+
+    fn load_human_character(
+        &mut self,
+        sgs: &str,
+        ini: &str,
+        shaders: &str,
+        driver_ini: &str,
+        id: &str,
+        role: &str,
+    ) {
+        self.characters.push(RecordedLuaCharacter {
+            sgs: normalize_rel_asset_path(sgs),
+            ini: normalize_rel_asset_path(ini),
+            shaders: normalize_rel_asset_path(shaders),
+            driver_ini: Some(normalize_rel_asset_path(driver_ini)),
+            id: id.to_string(),
+            role: role.to_string(),
+            no_cull: false,
+        });
+    }
+
+    fn load_animation(&mut self, sga: &str, name: &str) {
+        self.animations
+            .push((normalize_rel_asset_path(sga), name.to_string()));
+    }
+
+    fn add_animation_to_character(&mut self, char_id: &str, anim_name: &str) {
+        self.char_animations
+            .push((char_id.to_string(), anim_name.to_string()));
+    }
+
+    fn place_character_at_car(&mut self, b0: bool, b1: bool, attach: bool) {
+        self.place_at_car_calls.push((b0, b1, attach));
+    }
+
+    fn trigger_birdstrike(&mut self) {
+        self.birdstrike_count += 1;
+    }
+
+    fn get_crashed_car_id(&self, site_idx: i32) -> i32 {
+        usize::try_from(site_idx)
+            .ok()
+            .and_then(|i| self.crashed_car_ids.get(i).copied())
+            .unwrap_or(-1)
+    }
+
+    fn get_rally_place(&self, place_1based: i32) -> i32 {
+        usize::try_from(place_1based.saturating_sub(1))
+            .ok()
+            .and_then(|i| self.rally_places.get(i).copied())
+            .unwrap_or(-1)
+    }
+
+    fn lua_random(&mut self, min: i32, max: i32) -> i32 {
+        rbr_lua_random_step(&mut self.rng_seed, min, max)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum LuaTok {
+    Ident(String),
+    Number(f64),
+    Str(String),
+    Local,
+    Function,
+    End,
+    If,
+    Then,
+    ElseIf,
+    Else,
+    Return,
+    And,
+    Or,
+    Not,
+    Nil,
+    LParen,
+    RParen,
+    Comma,
+    Colon,
+    Dot,
+    Concat,
+    Eq,
+    EqEq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Semi,
+    Eof,
+}
+
+fn lex_lua(src: &str) -> std::result::Result<Vec<LuaTok>, String> {
+    let b = src.as_bytes();
+    let mut i = 0usize;
+    let mut toks = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment `-- ...`
+        if c == b'-' && i + 1 < b.len() && b[i + 1] == b'-' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // String literal `"..."` or `'...'`
+        if c == b'"' || c == b'\'' {
+            let quote = c;
+            i += 1;
+            let mut s = String::new();
+            while i < b.len() && b[i] != quote {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    let esc = match b[i + 1] {
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        other => other as char,
+                    };
+                    s.push(esc);
+                    i += 2;
+                } else {
+                    s.push(b[i] as char);
+                    i += 1;
+                }
+            }
+            if i >= b.len() {
+                return Err("unterminated Lua string literal".to_string());
+            }
+            i += 1;
+            toks.push(LuaTok::Str(s));
+            continue;
+        }
+        // Number literal
+        if c.is_ascii_digit() || (c == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit()) {
+            let start = i;
+            let mut seen_dot = c == b'.';
+            i += 1;
+            while i < b.len() {
+                if b[i].is_ascii_digit() {
+                    i += 1;
+                } else if b[i] == b'.' && !seen_dot && (i + 1 >= b.len() || b[i + 1] != b'.') {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let num_str = std::str::from_utf8(&b[start..i]).unwrap_or("0");
+            let val = num_str
+                .parse::<f64>()
+                .map_err(|_| format!("invalid Lua number '{num_str}'"))?;
+            toks.push(LuaTok::Number(val));
+            continue;
+        }
+        // Identifier or keyword
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = std::str::from_utf8(&b[start..i]).unwrap_or("");
+            let tok = match word {
+                "local" => LuaTok::Local,
+                "function" => LuaTok::Function,
+                "end" => LuaTok::End,
+                "if" => LuaTok::If,
+                "then" => LuaTok::Then,
+                "elseif" => LuaTok::ElseIf,
+                "else" => LuaTok::Else,
+                "return" => LuaTok::Return,
+                "and" => LuaTok::And,
+                "or" => LuaTok::Or,
+                "not" => LuaTok::Not,
+                "nil" => LuaTok::Nil,
+                _ => LuaTok::Ident(word.to_string()),
+            };
+            toks.push(tok);
+            continue;
+        }
+        // Two-char punctuation
+        if i + 1 < b.len() {
+            let pair = (c, b[i + 1]);
+            let two = match pair {
+                (b'.', b'.') => Some(LuaTok::Concat),
+                (b'=', b'=') => Some(LuaTok::EqEq),
+                (b'~', b'=') => Some(LuaTok::NotEq),
+                (b'<', b'=') => Some(LuaTok::Le),
+                (b'>', b'=') => Some(LuaTok::Ge),
+                _ => None,
+            };
+            if let Some(t) = two {
+                toks.push(t);
+                i += 2;
+                continue;
+            }
+        }
+        let single = match c {
+            b'(' => LuaTok::LParen,
+            b')' => LuaTok::RParen,
+            b',' => LuaTok::Comma,
+            b':' => LuaTok::Colon,
+            b'.' => LuaTok::Dot,
+            b'=' => LuaTok::Eq,
+            b'<' => LuaTok::Lt,
+            b'>' => LuaTok::Gt,
+            b'+' => LuaTok::Plus,
+            b'-' => LuaTok::Minus,
+            b'*' => LuaTok::Star,
+            b'/' => LuaTok::Slash,
+            b';' => LuaTok::Semi,
+            other => return Err(format!("unexpected Lua token '{}'", other as char)),
+        };
+        toks.push(single);
+        i += 1;
+    }
+    toks.push(LuaTok::Eof);
+    Ok(toks)
+}
+
+#[derive(Debug, Clone)]
+enum LuaBinOp {
+    Or,
+    And,
+    Eq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Concat,
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Debug, Clone)]
+enum LuaExpr {
+    Nil,
+    Number(f64),
+    Str(String),
+    Var(String),
+    UnaryNeg(Box<LuaExpr>),
+    UnaryNot(Box<LuaExpr>),
+    Binary(LuaBinOp, Box<LuaExpr>, Box<LuaExpr>),
+    Call {
+        target: String,
+        method: Option<String>,
+        args: Vec<LuaExpr>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum LuaStmt {
+    Local {
+        names: Vec<String>,
+        values: Vec<LuaExpr>,
+    },
+    Assign {
+        names: Vec<String>,
+        values: Vec<LuaExpr>,
+    },
+    FuncDef {
+        name: String,
+        params: Vec<String>,
+        body: Vec<LuaStmt>,
+    },
+    If {
+        branches: Vec<(LuaExpr, Vec<LuaStmt>)>,
+        else_body: Vec<LuaStmt>,
+    },
+    Return(Vec<LuaExpr>),
+    Expr(LuaExpr),
+}
+
+struct LuaParser {
+    toks: Vec<LuaTok>,
+    pos: usize,
+}
+
+impl LuaParser {
+    fn peek(&self) -> &LuaTok {
+        self.toks.get(self.pos).unwrap_or(&LuaTok::Eof)
+    }
+
+    fn peek_n(&self, n: usize) -> &LuaTok {
+        self.toks.get(self.pos + n).unwrap_or(&LuaTok::Eof)
+    }
+
+    fn bump(&mut self) -> LuaTok {
+        let t = self.peek().clone();
+        if self.pos < self.toks.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn expect(&mut self, expected: &LuaTok) -> std::result::Result<(), String> {
+        if self.peek() == expected {
+            self.bump();
+            Ok(())
+        } else {
+            Err(format!("expected {expected:?}, got {:?}", self.peek()))
+        }
+    }
+
+    fn parse_block(&mut self) -> std::result::Result<Vec<LuaStmt>, String> {
+        let mut stmts = Vec::new();
+        while !matches!(
+            self.peek(),
+            LuaTok::Eof | LuaTok::End | LuaTok::Else | LuaTok::ElseIf
+        ) {
+            if matches!(self.peek(), LuaTok::Semi) {
+                self.bump();
+                continue;
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        Ok(stmts)
+    }
+
+    fn parse_stmt(&mut self) -> std::result::Result<LuaStmt, String> {
+        match self.peek().clone() {
+            LuaTok::Local => {
+                self.bump();
+                let mut names = Vec::new();
+                loop {
+                    match self.bump() {
+                        LuaTok::Ident(s) => names.push(s),
+                        other => return Err(format!("expected identifier after local, got {other:?}")),
+                    }
+                    if matches!(self.peek(), LuaTok::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let mut values = Vec::new();
+                if matches!(self.peek(), LuaTok::Eq) {
+                    self.bump();
+                    values = self.parse_expr_list()?;
+                }
+                Ok(LuaStmt::Local { names, values })
+            }
+            LuaTok::Function => {
+                self.bump();
+                let name = match self.bump() {
+                    LuaTok::Ident(s) => s,
+                    other => return Err(format!("expected function name, got {other:?}")),
+                };
+                self.expect(&LuaTok::LParen)?;
+                let mut params = Vec::new();
+                if !matches!(self.peek(), LuaTok::RParen) {
+                    loop {
+                        match self.bump() {
+                            LuaTok::Ident(s) => params.push(s),
+                            other => return Err(format!("expected parameter name, got {other:?}")),
+                        }
+                        if matches!(self.peek(), LuaTok::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&LuaTok::RParen)?;
+                let body = self.parse_block()?;
+                self.expect(&LuaTok::End)?;
+                Ok(LuaStmt::FuncDef { name, params, body })
+            }
+            LuaTok::If => {
+                self.bump();
+                let mut branches = Vec::new();
+                let cond = self.parse_expr()?;
+                self.expect(&LuaTok::Then)?;
+                let body = self.parse_block()?;
+                branches.push((cond, body));
+                while matches!(self.peek(), LuaTok::ElseIf) {
+                    self.bump();
+                    let c = self.parse_expr()?;
+                    self.expect(&LuaTok::Then)?;
+                    let b = self.parse_block()?;
+                    branches.push((c, b));
+                }
+                let else_body = if matches!(self.peek(), LuaTok::Else) {
+                    self.bump();
+                    self.parse_block()?
+                } else {
+                    Vec::new()
+                };
+                self.expect(&LuaTok::End)?;
+                Ok(LuaStmt::If {
+                    branches,
+                    else_body,
+                })
+            }
+            LuaTok::Return => {
+                self.bump();
+                if matches!(
+                    self.peek(),
+                    LuaTok::End | LuaTok::Else | LuaTok::ElseIf | LuaTok::Eof | LuaTok::Semi
+                ) {
+                    Ok(LuaStmt::Return(Vec::new()))
+                } else {
+                    Ok(LuaStmt::Return(self.parse_expr_list()?))
+                }
+            }
+            LuaTok::Ident(_)
+                if matches!(self.peek_n(1), LuaTok::Eq | LuaTok::Comma) =>
+            {
+                let mut names = Vec::new();
+                loop {
+                    match self.bump() {
+                        LuaTok::Ident(s) => names.push(s),
+                        other => return Err(format!("expected lhs identifier, got {other:?}")),
+                    }
+                    if matches!(self.peek(), LuaTok::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&LuaTok::Eq)?;
+                let values = self.parse_expr_list()?;
+                Ok(LuaStmt::Assign { names, values })
+            }
+            _ => {
+                let expr = self.parse_expr()?;
+                Ok(LuaStmt::Expr(expr))
+            }
+        }
+    }
+
+    fn parse_expr_list(&mut self) -> std::result::Result<Vec<LuaExpr>, String> {
+        let mut out = vec![self.parse_expr()?];
+        while matches!(self.peek(), LuaTok::Comma) {
+            self.bump();
+            out.push(self.parse_expr()?);
+        }
+        Ok(out)
+    }
+
+    fn parse_expr(&mut self) -> std::result::Result<LuaExpr, String> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> std::result::Result<LuaExpr, String> {
+        let mut lhs = self.parse_and()?;
+        while matches!(self.peek(), LuaTok::Or) {
+            self.bump();
+            let rhs = self.parse_and()?;
+            lhs = LuaExpr::Binary(LuaBinOp::Or, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> std::result::Result<LuaExpr, String> {
+        let mut lhs = self.parse_cmp()?;
+        while matches!(self.peek(), LuaTok::And) {
+            self.bump();
+            let rhs = self.parse_cmp()?;
+            lhs = LuaExpr::Binary(LuaBinOp::And, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cmp(&mut self) -> std::result::Result<LuaExpr, String> {
+        let mut lhs = self.parse_concat()?;
+        loop {
+            let op = match self.peek() {
+                LuaTok::EqEq => LuaBinOp::Eq,
+                LuaTok::NotEq => LuaBinOp::NotEq,
+                LuaTok::Lt => LuaBinOp::Lt,
+                LuaTok::Le => LuaBinOp::Le,
+                LuaTok::Gt => LuaBinOp::Gt,
+                LuaTok::Ge => LuaBinOp::Ge,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_concat()?;
+            lhs = LuaExpr::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_concat(&mut self) -> std::result::Result<LuaExpr, String> {
+        let mut lhs = self.parse_add()?;
+        while matches!(self.peek(), LuaTok::Concat) {
+            self.bump();
+            let rhs = self.parse_add()?;
+            lhs = LuaExpr::Binary(LuaBinOp::Concat, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_add(&mut self) -> std::result::Result<LuaExpr, String> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            let op = match self.peek() {
+                LuaTok::Plus => LuaBinOp::Add,
+                LuaTok::Minus => LuaBinOp::Sub,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_mul()?;
+            lhs = LuaExpr::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> std::result::Result<LuaExpr, String> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                LuaTok::Star => LuaBinOp::Mul,
+                LuaTok::Slash => LuaBinOp::Div,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_unary()?;
+            lhs = LuaExpr::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> std::result::Result<LuaExpr, String> {
+        match self.peek() {
+            LuaTok::Minus => {
+                self.bump();
+                Ok(LuaExpr::UnaryNeg(Box::new(self.parse_unary()?)))
+            }
+            LuaTok::Not => {
+                self.bump();
+                Ok(LuaExpr::UnaryNot(Box::new(self.parse_unary()?)))
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> std::result::Result<LuaExpr, String> {
+        match self.bump() {
+            LuaTok::Nil => Ok(LuaExpr::Nil),
+            LuaTok::Number(n) => Ok(LuaExpr::Number(n)),
+            LuaTok::Str(s) => Ok(LuaExpr::Str(s)),
+            LuaTok::LParen => {
+                let e = self.parse_expr()?;
+                self.expect(&LuaTok::RParen)?;
+                Ok(e)
+            }
+            LuaTok::Ident(name) => {
+                if matches!(self.peek(), LuaTok::Colon | LuaTok::Dot) {
+                    self.bump();
+                    let method = match self.bump() {
+                        LuaTok::Ident(m) => m,
+                        other => return Err(format!("expected method name, got {other:?}")),
+                    };
+                    let args = self.parse_call_args()?;
+                    Ok(LuaExpr::Call {
+                        target: name,
+                        method: Some(method),
+                        args,
+                    })
+                } else if matches!(self.peek(), LuaTok::LParen) {
+                    let args = self.parse_call_args()?;
+                    Ok(LuaExpr::Call {
+                        target: name,
+                        method: None,
+                        args,
+                    })
+                } else {
+                    Ok(LuaExpr::Var(name))
+                }
+            }
+            other => Err(format!("unexpected Lua primary token {other:?}")),
+        }
+    }
+
+    fn parse_call_args(&mut self) -> std::result::Result<Vec<LuaExpr>, String> {
+        self.expect(&LuaTok::LParen)?;
+        let mut args = Vec::new();
+        if !matches!(self.peek(), LuaTok::RParen) {
+            args = self.parse_expr_list()?;
+        }
+        self.expect(&LuaTok::RParen)?;
+        Ok(args)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LuaFn {
+    params: Vec<String>,
+    body: Vec<LuaStmt>,
+}
+
+/// Zero-dependency pure-Rust Lua 4.0 subset runtime executing RBR's shipped `Scripts.rbz`
+/// character & trigger scripts (`RBR!0x005f1170`, `0x0043bf40`, `0x00443a10`, `0x00443d00`).
+///
+/// Provenance: rbr_sse_non4gb:0x005f1170, rbr_sse_non4gb:0x0043bf40, rbr_sse_non4gb:0x00443a10, rbr_sse_non4gb:0x00443d00
+#[derive(Debug, Clone)]
+pub struct LuaScriptRuntime {
+    globals: HashMap<String, LuaValue>,
+    functions: HashMap<String, LuaFn>,
+}
+
+impl Default for LuaScriptRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LuaScriptRuntime {
+    /// Creates a new Lua 4.0 state initialized with RBR's `startup.lua` globals
+    /// (`false = 0`, `true = 1`, `rootpath = ".\\"`).
+    #[must_use]
+    pub fn new() -> Self {
+        let mut globals = HashMap::new();
+        globals.insert("false".to_string(), LuaValue::Number(0.0));
+        globals.insert("true".to_string(), LuaValue::Number(1.0));
+        globals.insert("rootpath".to_string(), LuaValue::Str(".\\".to_string()));
+        Self {
+            globals,
+            functions: HashMap::new(),
+        }
+    }
+
+    /// Parses and executes top-level statements of a Lua script (defining globals and functions).
+    pub fn load_script(&mut self, source: &str) -> std::result::Result<(), String> {
+        let mut host = RecordingLuaHost::default();
+        self.load_script_with_host(source, &mut host)
+    }
+
+    /// Parses and executes top-level statements with a live [`RbrLuaHost`].
+    pub fn load_script_with_host(
+        &mut self,
+        source: &str,
+        host: &mut dyn RbrLuaHost,
+    ) -> std::result::Result<(), String> {
+        let toks = lex_lua(source)?;
+        let mut parser = LuaParser { toks, pos: 0 };
+        let stmts = parser.parse_block()?;
+        if !matches!(parser.peek(), LuaTok::Eof) {
+            return Err(format!("trailing Lua token {:?}", parser.peek()));
+        }
+        let mut locals = Vec::new();
+        let mut steps = 0usize;
+        let _ = self.exec_block(&stmts, &mut locals, host, &mut steps)?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn has_function(&self, name: &str) -> bool {
+        self.functions.contains_key(name)
+    }
+
+    #[must_use]
+    pub fn get_global(&self, name: &str) -> Option<&LuaValue> {
+        self.globals.get(name)
+    }
+
+    /// Invokes a named Lua function (e.g. `"Load"`, `"CreateCollisionMesh"`, `"Update"`,
+    /// `"Trigger"`) and returns its multi-return values.
+    pub fn call(
+        &mut self,
+        func_name: &str,
+        args: &[LuaValue],
+        host: &mut dyn RbrLuaHost,
+    ) -> std::result::Result<Vec<LuaValue>, String> {
+        let func = self
+            .functions
+            .get(func_name)
+            .cloned()
+            .ok_or_else(|| format!("Lua function '{func_name}' not defined"))?;
+        let mut scope = HashMap::new();
+        for (i, p) in func.params.iter().enumerate() {
+            scope.insert(p.clone(), args.get(i).cloned().unwrap_or(LuaValue::Nil));
+        }
+        let mut locals = vec![scope];
+        let mut steps = 0usize;
+        Ok(self
+            .exec_block(&func.body, &mut locals, host, &mut steps)?
+            .unwrap_or_default())
+    }
+
+    fn lookup_var(&self, name: &str, locals: &[HashMap<String, LuaValue>]) -> LuaValue {
+        for scope in locals.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return v.clone();
+            }
+        }
+        self.globals.get(name).cloned().unwrap_or(LuaValue::Nil)
+    }
+
+    fn assign_var(&mut self, name: &str, val: LuaValue, locals: &mut [HashMap<String, LuaValue>]) {
+        for scope in locals.iter_mut().rev() {
+            if scope.contains_key(name) {
+                scope.insert(name.to_string(), val);
+                return;
+            }
+        }
+        self.globals.insert(name.to_string(), val);
+    }
+
+    fn exec_block(
+        &mut self,
+        stmts: &[LuaStmt],
+        locals: &mut Vec<HashMap<String, LuaValue>>,
+        host: &mut dyn RbrLuaHost,
+        steps: &mut usize,
+    ) -> std::result::Result<Option<Vec<LuaValue>>, String> {
+        const MAX_LUA_STEPS: usize = 50_000;
+        for stmt in stmts {
+            *steps += 1;
+            if *steps > MAX_LUA_STEPS {
+                return Err("Lua step budget exceeded".to_string());
+            }
+            match stmt {
+                LuaStmt::Local { names, values } => {
+                    let mut evaled = Vec::new();
+                    for (i, expr) in values.iter().enumerate() {
+                        let vs = self.eval_expr_multi(expr, locals, host, steps)?;
+                        if i + 1 == values.len() {
+                            evaled.extend(vs);
+                        } else {
+                            evaled.push(vs.into_iter().next().unwrap_or(LuaValue::Nil));
+                        }
+                    }
+                    if locals.is_empty() {
+                        locals.push(HashMap::new());
+                    }
+                    let top = locals.last_mut().unwrap();
+                    for (idx, n) in names.iter().enumerate() {
+                        top.insert(n.clone(), evaled.get(idx).cloned().unwrap_or(LuaValue::Nil));
+                    }
+                }
+                LuaStmt::Assign { names, values } => {
+                    let mut evaled = Vec::new();
+                    for (i, expr) in values.iter().enumerate() {
+                        let vs = self.eval_expr_multi(expr, locals, host, steps)?;
+                        if i + 1 == values.len() {
+                            evaled.extend(vs);
+                        } else {
+                            evaled.push(vs.into_iter().next().unwrap_or(LuaValue::Nil));
+                        }
+                    }
+                    for (idx, n) in names.iter().enumerate() {
+                        let val = evaled.get(idx).cloned().unwrap_or(LuaValue::Nil);
+                        self.assign_var(n, val, locals);
+                    }
+                }
+                LuaStmt::FuncDef { name, params, body } => {
+                    self.functions.insert(
+                        name.clone(),
+                        LuaFn {
+                            params: params.clone(),
+                            body: body.clone(),
+                        },
+                    );
+                }
+                LuaStmt::If {
+                    branches,
+                    else_body,
+                } => {
+                    let mut matched = false;
+                    for (cond, body) in branches {
+                        let cv = self.eval_expr(cond, locals, host, steps)?;
+                        if cv.is_truthy() {
+                            matched = true;
+                            locals.push(HashMap::new());
+                            let ret = self.exec_block(body, locals, host, steps)?;
+                            locals.pop();
+                            if ret.is_some() {
+                                return Ok(ret);
+                            }
+                            break;
+                        }
+                    }
+                    if !matched && !else_body.is_empty() {
+                        locals.push(HashMap::new());
+                        let ret = self.exec_block(else_body, locals, host, steps)?;
+                        locals.pop();
+                        if ret.is_some() {
+                            return Ok(ret);
+                        }
+                    }
+                }
+                LuaStmt::Return(exprs) => {
+                    let mut vals = Vec::with_capacity(exprs.len());
+                    for (i, expr) in exprs.iter().enumerate() {
+                        let vs = self.eval_expr_multi(expr, locals, host, steps)?;
+                        if i + 1 == exprs.len() {
+                            vals.extend(vs);
+                        } else {
+                            vals.push(vs.into_iter().next().unwrap_or(LuaValue::Nil));
+                        }
+                    }
+                    return Ok(Some(vals));
+                }
+                LuaStmt::Expr(expr) => {
+                    let _ = self.eval_expr(expr, locals, host, steps)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn eval_expr_multi(
+        &mut self,
+        expr: &LuaExpr,
+        locals: &mut Vec<HashMap<String, LuaValue>>,
+        host: &mut dyn RbrLuaHost,
+        steps: &mut usize,
+    ) -> std::result::Result<Vec<LuaValue>, String> {
+        if let LuaExpr::Call {
+            target,
+            method,
+            args,
+        } = expr
+        {
+            return self.eval_call(target, method.as_deref(), args, locals, host, steps);
+        }
+        Ok(vec![self.eval_expr(expr, locals, host, steps)?])
+    }
+
+    fn eval_expr(
+        &mut self,
+        expr: &LuaExpr,
+        locals: &mut Vec<HashMap<String, LuaValue>>,
+        host: &mut dyn RbrLuaHost,
+        steps: &mut usize,
+    ) -> std::result::Result<LuaValue, String> {
+        match expr {
+            LuaExpr::Nil => Ok(LuaValue::Nil),
+            LuaExpr::Number(n) => Ok(LuaValue::Number(*n)),
+            LuaExpr::Str(s) => Ok(LuaValue::Str(s.clone())),
+            LuaExpr::Var(name) => Ok(self.lookup_var(name, locals)),
+            LuaExpr::UnaryNeg(e) => Ok(LuaValue::Number(-self.eval_expr(e, locals, host, steps)?.as_f64())),
+            LuaExpr::UnaryNot(e) => {
+                let v = self.eval_expr(e, locals, host, steps)?;
+                Ok(if v.is_truthy() {
+                    LuaValue::Nil
+                } else {
+                    LuaValue::Number(1.0)
+                })
+            }
+            LuaExpr::Binary(op, lhs, rhs) => match op {
+                LuaBinOp::And => {
+                    let lv = self.eval_expr(lhs, locals, host, steps)?;
+                    if !lv.is_truthy() {
+                        Ok(lv)
+                    } else {
+                        self.eval_expr(rhs, locals, host, steps)
+                    }
+                }
+                LuaBinOp::Or => {
+                    let lv = self.eval_expr(lhs, locals, host, steps)?;
+                    if lv.is_truthy() {
+                        Ok(lv)
+                    } else {
+                        self.eval_expr(rhs, locals, host, steps)
+                    }
+                }
+                _ => {
+                    let lv = self.eval_expr(lhs, locals, host, steps)?;
+                    let rv = self.eval_expr(rhs, locals, host, steps)?;
+                    let b = |cond: bool| {
+                        if cond {
+                            LuaValue::Number(1.0)
+                        } else {
+                            LuaValue::Nil
+                        }
+                    };
+                    Ok(match op {
+                        LuaBinOp::Eq => b(lv == rv),
+                        LuaBinOp::NotEq => b(lv != rv),
+                        LuaBinOp::Lt => b(lv.as_f64() < rv.as_f64()),
+                        LuaBinOp::Le => b(lv.as_f64() <= rv.as_f64()),
+                        LuaBinOp::Gt => b(lv.as_f64() > rv.as_f64()),
+                        LuaBinOp::Ge => b(lv.as_f64() >= rv.as_f64()),
+                        LuaBinOp::Concat => {
+                            LuaValue::Str(format!("{}{}", lv.to_lua_string(), rv.to_lua_string()))
+                        }
+                        LuaBinOp::Add => LuaValue::Number(lv.as_f64() + rv.as_f64()),
+                        LuaBinOp::Sub => LuaValue::Number(lv.as_f64() - rv.as_f64()),
+                        LuaBinOp::Mul => LuaValue::Number(lv.as_f64() * rv.as_f64()),
+                        LuaBinOp::Div => {
+                            let d = rv.as_f64();
+                            LuaValue::Number(if d.abs() < 1e-12 { 0.0 } else { lv.as_f64() / d })
+                        }
+                        LuaBinOp::And | LuaBinOp::Or => unreachable!(),
+                    })
+                }
+            },
+            LuaExpr::Call {
+                target,
+                method,
+                args,
+            } => {
+                let vs = self.eval_call(target, method.as_deref(), args, locals, host, steps)?;
+                Ok(vs.into_iter().next().unwrap_or(LuaValue::Nil))
+            }
+        }
+    }
+
+    fn eval_call(
+        &mut self,
+        target: &str,
+        method: Option<&str>,
+        arg_exprs: &[LuaExpr],
+        locals: &mut Vec<HashMap<String, LuaValue>>,
+        host: &mut dyn RbrLuaHost,
+        steps: &mut usize,
+    ) -> std::result::Result<Vec<LuaValue>, String> {
+        let mut args = Vec::with_capacity(arg_exprs.len());
+        for e in arg_exprs {
+            args.push(self.eval_expr(e, locals, host, steps)?);
+        }
+        let s_arg = |i: usize| args.get(i).map(LuaValue::to_lua_string).unwrap_or_default();
+        let i_arg = |i: usize| args.get(i).map_or(0, LuaValue::as_i32);
+        let b_arg = |i: usize| args.get(i).is_some_and(LuaValue::as_bool_lua4);
+
+        if let Some(m) = method {
+            if target.eq_ignore_ascii_case("app") {
+                match m {
+                    "LoadCharacter" => {
+                        host.load_character(&s_arg(0), &s_arg(1), &s_arg(2), &s_arg(3), &s_arg(4), false);
+                    }
+                    "LoadCharacterNoCull" => {
+                        host.load_character(&s_arg(0), &s_arg(1), &s_arg(2), &s_arg(3), &s_arg(4), true);
+                    }
+                    "LoadHumanCharacter" => {
+                        host.load_human_character(
+                            &s_arg(0),
+                            &s_arg(1),
+                            &s_arg(2),
+                            &s_arg(3),
+                            &s_arg(4),
+                            &s_arg(5),
+                        );
+                    }
+                    "LoadAnimation" => {
+                        host.load_animation(&s_arg(0), &s_arg(1));
+                    }
+                    "AddAnimationToCharacter" => {
+                        host.add_animation_to_character(&s_arg(0), &s_arg(1));
+                    }
+                    "PlaceCharacterAtCar" => {
+                        host.place_character_at_car(b_arg(0), b_arg(1), b_arg(2));
+                    }
+                    "Birdstrike" => {
+                        host.trigger_birdstrike();
+                    }
+                    // Remaining uncalled `CPC_Application` methods are clean no-ops.
+                    _ => {}
+                }
+            }
+            // `dbg:*` (`CPC_DebugSettings`) methods are clean no-ops in release offline play.
+            return Ok(vec![LuaValue::Nil]);
+        }
+
+        // User-defined Lua function in current script.
+        if let Some(func) = self.functions.get(target).cloned() {
+            let mut scope = HashMap::new();
+            for (i, p) in func.params.iter().enumerate() {
+                scope.insert(p.clone(), args.get(i).cloned().unwrap_or(LuaValue::Nil));
+            }
+            locals.push(scope);
+            let ret = self.exec_block(&func.body, locals, host, steps)?;
+            locals.pop();
+            return Ok(ret.unwrap_or_default());
+        }
+
+        // Global C / stdlib bindings (`0x0043bf40`).
+        match target {
+            "LuaRandom" => {
+                let v = host.lua_random(i_arg(0), i_arg(1));
+                Ok(vec![LuaValue::Number(f64::from(v))])
+            }
+            "GetCrashedCarID" => {
+                let v = host.get_crashed_car_id(i_arg(0));
+                Ok(vec![LuaValue::Number(f64::from(v))])
+            }
+            "GetRallyPlace" => {
+                let v = host.get_rally_place(i_arg(0));
+                Ok(vec![LuaValue::Number(f64::from(v))])
+            }
+            "floor" => Ok(vec![LuaValue::Number(
+                args.first().map_or(0.0, LuaValue::as_f64).floor(),
+            )]),
+            "ceil" => Ok(vec![LuaValue::Number(
+                args.first().map_or(0.0, LuaValue::as_f64).ceil(),
+            )]),
+            "abs" => Ok(vec![LuaValue::Number(
+                args.first().map_or(0.0, LuaValue::as_f64).abs(),
+            )]),
+            "tostring" => Ok(vec![LuaValue::Str(s_arg(0))]),
+            "tonumber" => Ok(vec![LuaValue::Number(
+                args.first().map_or(0.0, LuaValue::as_f64),
+            )]),
+            _ => Ok(vec![LuaValue::Nil]),
+        }
+    }
 }
 
 fn normalize_rel_asset_path(raw: &str) -> String {
@@ -426,5 +1667,128 @@ mod tests {
         assert!(heli.action_sga.as_deref().unwrap_or("").to_ascii_lowercase().contains("rescuechopper_fly_in"));
         assert!(heli.extra_action_sgas.iter().any(|s| s.to_ascii_lowercase().contains("rescuechopper_takeoff")));
         assert!(heli.idle_sga.as_deref().unwrap_or("").to_ascii_lowercase().contains("rescuechopper.sga"));
+        assert!(!heli.create_collision_mesh, "rescuechopper has CreateCollisionMesh() == 0");
+    }
+
+    #[test]
+    fn bundle4_lua_runtime_executes_all_750_shipped_scripts_and_collision_triggers() {
+        let Some(root) = game_root() else {
+            return;
+        };
+        // 1. Parse and execute `startup.lua` + 100% of `Scripts.rbz` (750 files total) with 0 errors.
+        let startup_path = root.join("startup.lua");
+        let startup_src = fs::read_to_string(&startup_path).expect("read startup.lua");
+        let idx = ScriptsIndex::load(&root);
+        let mut total = 0usize;
+        let mut collision_yes = 0usize;
+        let mut collision_no = 0usize;
+        let mut trigger_scripts = 0usize;
+        let mut parse_errors = Vec::new();
+        for (path, src) in idx.all_scripts() {
+            let mut rt = LuaScriptRuntime::new();
+            let mut host = RecordingLuaHost::default();
+            rt.load_script_with_host(&startup_src, &mut host)
+                .expect("startup.lua");
+            if let Err(e) = rt.load_script_with_host(src, &mut host) {
+                parse_errors.push((path.to_string(), e));
+                continue;
+            }
+            if rt.has_function("CreateCollisionMesh") {
+                let vals = rt
+                    .call("CreateCollisionMesh", &[], &mut host)
+                    .unwrap_or_else(|e| panic!("CreateCollisionMesh in {path}: {e}"));
+                if vals.first().map_or(0, LuaValue::as_i32) != 0 {
+                    collision_yes += 1;
+                } else {
+                    collision_no += 1;
+                }
+            }
+            if rt.has_function("Load") {
+                let _ = rt
+                    .call("Load", &[LuaValue::Number(0.0)], &mut host)
+                    .unwrap_or_else(|e| panic!("Load() in {path}: {e}"));
+            }
+            if rt.has_function("Trigger") {
+                trigger_scripts += 1;
+                let _ = rt
+                    .call("Trigger", &[LuaValue::Number(0.0), LuaValue::Number(1.0)], &mut host)
+                    .unwrap_or_else(|e| panic!("Trigger() in {path}: {e}"));
+            }
+            if rt.has_function("Update") {
+                let _ = rt
+                    .call("Update", &[LuaValue::Number(0.0)], &mut host)
+                    .unwrap_or_else(|e| panic!("Update() in {path}: {e}"));
+            }
+            total += 1;
+        }
+        // Only Warthog's 11 unused `*_test_redbull_*.lua` dev files (stray `end`) and
+        // `scripts/load_cow_walk_03.lua` (stray trailing `<` at EOF) have broken Lua syntax in `Scripts.rbz`.
+        assert!(
+            parse_errors.iter().all(|(p, _)| {
+                p.contains("test_redbull_") || p == "scripts/load_cow_walk_03.lua"
+            }),
+            "unexpected Lua parse errors in shipped Scripts.rbz: {parse_errors:?}"
+        );
+        assert!(total >= 735, "expected >=735 valid shipped scripts in Scripts.rbz, ran {total}");
+        assert_eq!(collision_yes, 146, "expected exactly 146 CreateCollisionMesh()==1 scripts");
+        assert_eq!(collision_no, 71, "expected exactly 71 CreateCollisionMesh()==0 scripts");
+        assert_eq!(trigger_scripts, 31, "expected 31 shipped Trigger() scripts");
+
+        // 2. Verify `run_birdstrike.lua` invokes `PlaceCharacterAtCar` & `Birdstrike`.
+        let bs_src = idx
+            .get_script("pirelli", "run_birdstrike.lua")
+            .expect("run_birdstrike.lua");
+        let mut rt = LuaScriptRuntime::new();
+        let mut host = RecordingLuaHost::default();
+        rt.load_script_with_host(&startup_src, &mut host).unwrap();
+        rt.load_script_with_host(bs_src, &mut host).unwrap();
+        let _ = rt.call("Update", &[LuaValue::Number(1.0)], &mut host).unwrap();
+        let _ = rt.call("Update", &[LuaValue::Number(2.0)], &mut host).unwrap();
+        let _ = rt.call("Update", &[LuaValue::Number(3.0)], &mut host).unwrap();
+        assert_eq!(host.birdstrike_count, 1);
+        assert_eq!(
+            host.place_at_car_calls,
+            vec![(false, false, true), (false, false, false)]
+        );
+
+        // 3. Verify `load_first_driver.lua` resolves `GetRallyPlace(1)` + `floor(...)` + `..` concat.
+        let fd_src = idx
+            .get_script("pirelli", "load_first_driver.lua")
+            .expect("load_first_driver.lua");
+        let mut rt = LuaScriptRuntime::new();
+        let mut host = RecordingLuaHost {
+            rally_places: [5, 2, 1, 14], // DriverID=5 -> Team=2, SecDriver=1 -> driver_2_1
+            ..Default::default()
+        };
+        rt.load_script_with_host(&startup_src, &mut host).unwrap();
+        rt.load_script_with_host(fd_src, &mut host).unwrap();
+        let _ = rt.call("Load", &[LuaValue::Number(0.0)], &mut host).unwrap();
+        assert!(
+            host.characters
+                .iter()
+                .any(|c| c.sgs.to_ascii_lowercase().contains("driver_2_1.sgs")),
+            "expected driver_2_1.sgs from GetRallyPlace(1)=5, got {:?}",
+            host.characters
+        );
+
+        // 4. Verify `resolve_character_script` attaches `create_collision_mesh` & `trigger_next_state`.
+        let cow = idx
+            .resolve_character_script("montblanc", "load_cow_walk_01.lua")
+            .expect("load_cow_walk_01.lua");
+        assert_eq!(cow.trigger_next_state, Some(4));
+        let marshal = idx
+            .resolve_character_script("arctic", "load_marshal_walk.lua")
+            .expect("load_marshal_walk.lua");
+        assert!(marshal.create_collision_mesh);
+        let birdstrike = idx
+            .resolve_character_script("montblanc", "load_birdstrike.lua")
+            .expect("load_birdstrike.lua");
+        assert_eq!(birdstrike.trigger_next_state, Some(1));
+
+        // 5. Verify exact `0x0043bdb0` LCG sequence.
+        let mut seed = 1u32;
+        let r0 = rbr_lua_random_step(&mut seed, 1, 100);
+        assert_eq!(seed, 1u32.wrapping_mul(0x0200_0081).wrapping_sub(0x19dc_0be3));
+        assert!((1..=100).contains(&r0));
     }
 }

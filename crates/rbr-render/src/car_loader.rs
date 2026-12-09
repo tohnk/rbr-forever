@@ -27,16 +27,17 @@ use crate::rbrhud::{
     load_rgba8_image,
 };
 use crate::scene::{
-    BRAKEDISC_SLOT_BASE, BtbShaderMode, CAR_SHADER_CLASS_GENERIC, CAR_SHADER_CLASS_GLASS,
-    CAR_SHADER_CLASS_INT_GLASS, CAR_SHADER_CLASS_PAINT, CAR_SHADER_CLASS_PAINT_INT,
-    CAR_SHADER_CLASS_PLASTIC, CAR_SHADER_CLASS_RIM_LIGHT, CAR_SHADER_CLASS_SHIFT,
-    CAR_SHADER_CLASS_TEXTURE, CAR_WEAR_FLAG_EMISSIVE_MASK, CAR_WEAR_FLAG_GLASS,
-    CAR_WEAR_FLAG_GLOSS, CAR_WEAR_FLAG_HEMI_AMBIENT, CAR_WEAR_FLAG_INTERIOR_NO_FOG,
-    CAR_WEAR_FLAG_MUD, CAR_WEAR_FLAG_SCRAPE, CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarLampRole, CarViewScope,
-    CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface, GpuVertex,
+    ArticulatedWheelLink, BRAKEDISC_SLOT_BASE, BtbShaderMode, CAR_SHADER_CLASS_GENERIC,
+    CAR_SHADER_CLASS_GLASS, CAR_SHADER_CLASS_INT_GLASS, CAR_SHADER_CLASS_PAINT,
+    CAR_SHADER_CLASS_PAINT_INT, CAR_SHADER_CLASS_PLASTIC, CAR_SHADER_CLASS_RIM_LIGHT,
+    CAR_SHADER_CLASS_SHIFT, CAR_SHADER_CLASS_TEXTURE, CAR_WEAR_FLAG_EMISSIVE_MASK,
+    CAR_WEAR_FLAG_GLASS, CAR_WEAR_FLAG_GLOSS, CAR_WEAR_FLAG_HEMI_AMBIENT,
+    CAR_WEAR_FLAG_INTERIOR_NO_FOG, CAR_WEAR_FLAG_MUD, CAR_WEAR_FLAG_SCRAPE,
+    CAR_WEAR_WINDOW_SLOT_SHIFT, CarCrewAnchors, CarLampRole, CarViewScope, CrewRole,
+    DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DrawSurface, GRUNK_SLOT_BASE, GpuVertex,
     INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, LodClass,
-    RenderLayer, STEERING_WHEEL_SLOT, SceneData, StageStartPose, TextureAsset, WIPER_LEFT_SLOT,
-    WIPER_RIGHT_SLOT,
+    RenderLayer, STEERING_WHEEL_SLOT, SUSP_LINK_SLOT_BASE, SceneData, StageStartPose, TextureAsset,
+    WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
 };
 use crate::{RenderError, Result};
 
@@ -805,6 +806,16 @@ pub fn load_car_into_scene_with_cache(
         } else {
             None
         };
+        let grunk_slot = if !opts.as_ghost && opts.dynamic_car {
+            classify_grunk_slot(&mesh_low)
+        } else {
+            None
+        };
+        let susp_link_slot = if !opts.as_ghost && opts.dynamic_car {
+            classify_susp_link_slot(&mesh_low)
+        } else {
+            None
+        };
         let lamp_role = if opts.as_ghost {
             None
         } else {
@@ -837,6 +848,10 @@ pub fn load_car_into_scene_with_cache(
                 2 + w as u32 + slot_offset
             } else if let Some(bd) = brakedisc_slot {
                 BRAKEDISC_SLOT_BASE + bd as u32
+            } else if let Some(gr) = grunk_slot {
+                GRUNK_SLOT_BASE + gr as u32
+            } else if let Some((c, part)) = susp_link_slot {
+                SUSP_LINK_SLOT_BASE + (c as u32) * 4 + u32::from(part)
             } else if is_steering_wheel {
                 if is_interior_mesh {
                     INTERIOR_STEERING_WHEEL_SLOT
@@ -1894,6 +1909,39 @@ pub fn load_car_into_scene_with_cache(
             } else {
                 scene.car_brakedisc_pivots[wi] = scene.car_wheel_pivots[wi];
             }
+            const CORNER_TAGS: [&str; 4] = ["lf", "rf", "lb", "rb"];
+            let grunk_name = format!("e_wheelgrunk_{}", CORNER_TAGS[wi]);
+            scene.car_grunk_pivots[wi] = car_scene
+                .find_node_world_matrix(&grunk_name)
+                .map(|m| (local_shift * Mat4::from_cols_array_2d(&m)).col(3).truncate())
+                .filter(|p| p.is_finite())
+                .unwrap_or(scene.car_brakedisc_pivots[wi]);
+        }
+        // Extract articulated 2-point aim suspension linkages (`locomotion_dll:0x1001b880`, `0x1001ba50`).
+        scene.car_articulated_links.clear();
+        const CORNER_TAGS: [&str; 4] = ["lf", "rf", "lb", "rb"];
+        const PART_NAMES: [&str; 4] = ["hang", "prop", "stag", "susp"];
+        for (ci, ctag) in CORNER_TAGS.iter().enumerate() {
+            for (pi, ptag) in PART_NAMES.iter().enumerate() {
+                let link_name = format!("e_wheel{ptag}_{ctag}");
+                let point_name = format!("Point_e_wheel{ptag}_{ctag}");
+                if let (Some(lm), Some(pm)) = (
+                    car_scene.find_node_world_matrix(&link_name),
+                    car_scene.find_node_world_matrix(&point_name),
+                ) {
+                    let link_pos = (local_shift * Mat4::from_cols_array_2d(&lm)).col(3).truncate();
+                    let target_pos = (local_shift * Mat4::from_cols_array_2d(&pm)).col(3).truncate();
+                    if link_pos.is_finite() && target_pos.is_finite() {
+                        scene.car_articulated_links.push(ArticulatedWheelLink {
+                            corner: ci as u8,
+                            part: pi as u8,
+                            link_rest_pos: link_pos,
+                            target_rest_pos: target_pos,
+                            link_is_on_grunk: pi < 3,
+                        });
+                    }
+                }
+            }
         }
         for pi in 0..7 {
             if panel_mins[pi].x.is_finite() && panel_maxs[pi].x.is_finite() {
@@ -1972,6 +2020,53 @@ fn classify_wheel_slot(name: &str) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// Classifies an `.sgc` exterior wheel knuckle/upright mesh (`e_wheelgrunk_*`) into
+/// `[LF=0, RF=1, LB=2, RB=3]` (`locomotion_dll:0x1001d370`, `110/110` `.sgc`).
+fn classify_grunk_slot(low: &str) -> Option<usize> {
+    if !low.starts_with("e_wheelgrunk") {
+        return None;
+    }
+    if low.ends_with("_lf") || low.contains("_lf_") {
+        Some(0)
+    } else if low.ends_with("_rf") || low.contains("_rf_") {
+        Some(1)
+    } else if low.ends_with("_lb") || low.ends_with("_lr") || low.contains("_lb_") {
+        Some(2)
+    } else if low.ends_with("_rb") || low.ends_with("_rr") || low.contains("_rb_") {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Classifies an `.sgc` articulated suspension linkage mesh (`e_wheel{hang,prop,stag,susp}_*`)
+/// into `(corner 0..4, part 0..4)` (`locomotion_dll:0x1001b880`, `110/110` `.sgc`).
+fn classify_susp_link_slot(low: &str) -> Option<(usize, u8)> {
+    let part = if low.starts_with("e_wheelhang") {
+        0
+    } else if low.starts_with("e_wheelprop") {
+        1
+    } else if low.starts_with("e_wheelstag") {
+        2
+    } else if low.starts_with("e_wheelsusp") {
+        3
+    } else {
+        return None;
+    };
+    let corner = if low.ends_with("_lf") || low.contains("_lf_") {
+        0
+    } else if low.ends_with("_rf") || low.contains("_rf_") {
+        1
+    } else if low.ends_with("_lb") || low.ends_with("_lr") || low.contains("_lb_") {
+        2
+    } else if low.ends_with("_rb") || low.ends_with("_rr") || low.contains("_rb_") {
+        3
+    } else {
+        return None;
+    };
+    Some((corner, part))
 }
 
 /// Classifies an `.sgc` exterior brake-disc/upright mesh (`e_brakedisc_*`) into `[LF=0, RF=1, LB=2, RB=3]`

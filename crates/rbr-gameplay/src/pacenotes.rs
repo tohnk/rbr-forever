@@ -53,6 +53,18 @@ pub struct HudPaceNote {
     pub age_s: f32,
 }
 
+/// Upcoming 3D in-world pacenote billboard entry returned by [`PaceNoteScheduler::upcoming_3d_notes`]
+/// (`RBR!0x00576680`, up to 4 upcoming visible notes along the stage driveline).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Upcoming3dPacenote {
+    /// Stable per-note key for the 8-slot smooth-settle ring buffer (`0x00574440`).
+    pub stable_key: u64,
+    pub note_id: u32,
+    pub distance_m: f32,
+    pub severity: NoteSeverity,
+    pub direction: NoteDirection,
+}
+
 /// Lightweight cursor snapshot of [`PaceNoteScheduler`] for Quick Rewind / Practice Checkpoints
 /// (avoids cloning the entire stage pacenote vector on every 5 Hz snapshot).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -216,6 +228,44 @@ impl PaceNoteScheduler {
             active_callout_adjust_a: 0.0,
             active_callout_adjust_sticky: false,
         }
+    }
+
+    /// Returns up to `max_count` (typically `4`, `RBR!0x00576680`) upcoming visible pacenotes
+    /// at or ahead of `car_dist_m`, skipping `DISTANCE_CALL` (`13`) and `EMPTY_CALL` (`0x0feb`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00576680, rbr_sse_non4gb:0x00574440
+    #[must_use]
+    pub fn upcoming_3d_notes(&self, car_dist_m: f32, max_count: usize) -> Vec<Upcoming3dPacenote> {
+        if max_count == 0 || !car_dist_m.is_finite() {
+            return Vec::new();
+        }
+        let start = self.notes.partition_point(|n| n.distance_m < car_dist_m);
+        let mut out = Vec::with_capacity(max_count.min(4));
+        for (idx, note) in self.notes.iter().enumerate().skip(start) {
+            if out.len() >= max_count {
+                break;
+            }
+            if note.note_id == DISTANCE_CALL_NOTE_ID || note.note_id == EMPTY_CALL_NOTE_ID {
+                continue;
+            }
+            let (severity, direction) = self
+                .catalog
+                .get(note.note_id)
+                .map_or((NoteSeverity::Hazard, NoteDirection::None), |d| {
+                    (d.severity, d.direction)
+                });
+            let stable_key = ((idx as u64) << 32)
+                | (u64::from(note.note_id) << 16)
+                | (note.distance_m.to_bits() as u64 & 0xFFFF);
+            out.push(Upcoming3dPacenote {
+                stable_key,
+                note_id: note.note_id,
+                distance_m: note.distance_m,
+                severity,
+                direction,
+            });
+        }
+        out
     }
 
     /// Returns the attached `PaceNote.dll` dynamic callout control notes.
@@ -1540,6 +1590,29 @@ mod tests {
             (sched.callout_lead_s() - 0.05).abs() < 1e-6,
             "L7: sub-minimum lead must clamp to 0.05 s, got {}",
             sched.callout_lead_s()
+        );
+    }
+
+    #[test]
+    fn bundle4_upcoming_3d_notes_skips_distance_call_and_caps_at_4() {
+        let cat = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
+        let sched = PaceNoteScheduler::new(
+            vec![
+                DlsCalloutNote { distance_m: 50.0, note_id: 0, flags: 0 },
+                DlsCalloutNote { distance_m: 100.0, note_id: 1, flags: 0 },
+                DlsCalloutNote { distance_m: 110.0, note_id: super::DISTANCE_CALL_NOTE_ID, flags: 0 },
+                DlsCalloutNote { distance_m: 140.0, note_id: 10, flags: 0 },
+                DlsCalloutNote { distance_m: 142.0, note_id: 16, flags: 0 },
+                DlsCalloutNote { distance_m: 200.0, note_id: 18, flags: 0 },
+                DlsCalloutNote { distance_m: 260.0, note_id: 6, flags: 0 },
+            ],
+            cat,
+        );
+        let up = sched.upcoming_3d_notes(90.0, 4);
+        assert_eq!(up.len(), 4);
+        assert_eq!(
+            up.iter().map(|n| n.note_id).collect::<Vec<_>>(),
+            vec![1, 10, 16, 18]
         );
     }
 }

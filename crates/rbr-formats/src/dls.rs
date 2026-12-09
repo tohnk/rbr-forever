@@ -750,6 +750,9 @@ pub struct DlsAnimationSet {
     pub animation_triggers: Vec<DlsAnimationTrigger>,
     /// Animated camera/node scalar property channels (`prop_kind 1..=12`, `RBR!0x00477a50`).
     pub property_channels: Vec<DlsPropertyChannel>,
+    /// Stage far-clip / draw-distance channel (`prop_kind == 16`, `RBR!0x00477d80`; present in
+    /// `64/90` shipped `.dls` files, typically `250..1505 m`).
+    pub far_clip_channel: Option<DlsPropertyChannel>,
     pub triggers: Vec<DlsTriggerEntry>,
     pub named_events: Vec<DlsNamedEvent>,
     pub spline_data_offset: u32,
@@ -762,12 +765,28 @@ pub struct DlsSphere {
     pub radius: f32,
 }
 
-/// One particle emitter entry from section 4 (`local_40`, `FUN_005e96f0`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One particle emitter entry from section 4 (`local_40`, `RBR!0x005e96f0`, `0x005e94f3`).
+///
+/// Provenance: rbr_sse_non4gb:0x005e96f0, rbr_sse_non4gb:0x005e9490
+#[derive(Debug, Clone, PartialEq)]
 pub struct DlsParticleEmitter {
     pub name: String,
     pub dummy_id: u32,
-    pub flags: u32,
+    /// Squared camera activation distance in `m^2` (`RBR!0x005e980d` / `0x005e94f3`: e.g. `10000.0`
+    /// = `100 m` for `Chimney`, `90000.0` = `300 m` for `Chimney_Smoke`).
+    pub max_dist_sq: f32,
+}
+
+impl DlsParticleEmitter {
+    /// Camera activation radius in meters (`sqrt(max_dist_sq)`).
+    #[must_use]
+    pub fn max_distance_m(&self) -> f32 {
+        if self.max_dist_sq.is_finite() {
+            self.max_dist_sq.max(0.0).sqrt()
+        } else {
+            0.0
+        }
+    }
 }
 
 /// One sound/ambient/flyby emitter record from section 5 (`section_offsets[5]`, 28 bytes on disk,
@@ -821,8 +840,24 @@ impl DlsCameraPose {
     }
 }
 
+/// Maximum queued transition slots in retail's 4-slot DLS event queue (`RBR!0x00478fb0`).
+pub const DLS_EVENT_QUEUE_CAP: usize = 4;
+
+/// One pending transition entry in [`DlsCameraTimelinePlayer`]'s 4-slot FIFO queue
+/// (`RBR!0x00478fb0` / `0x004764c0` — e.g. `"%s_Exit"` -> `"%s_%s"` transitions).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DlsQueuedEvent {
+    pub set_name: String,
+    pub event_name: String,
+    pub start_t: f32,
+    pub end_t: f32,
+    pub speed: f32,
+    pub flags: u32,
+    pub direction: f32,
+}
+
 /// Retail `.dls` named-event camera timeline player (`RBR!0x004789b0`, `0x0047af90`, `0x00478fb0`,
-/// `0x0047a570`) driving `sescenes/{frontend,service,prize}.arp` 3D menu/service/podium cameras.
+/// `0x004764c0`, `0x0047a570`) driving `sescenes/{frontend,service,prize}.arp` 3D cameras.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DlsCameraTimelinePlayer {
     pub set_name: String,
@@ -833,6 +868,9 @@ pub struct DlsCameraTimelinePlayer {
     pub flags: u32,
     pub current_t: f32,
     pub direction: f32,
+    /// Up to 4 FIFO-queued follow-up events popped automatically when the current one-shot clip
+    /// reaches its terminal bound (`RBR!0x00478fb0`, `0x004764c0`).
+    pub queued_events: Vec<DlsQueuedEvent>,
 }
 
 impl DlsCameraTimelinePlayer {
@@ -863,7 +901,77 @@ impl DlsCameraTimelinePlayer {
             flags: ev.flags,
             current_t: start_t,
             direction: 1.0,
+            queued_events: Vec::new(),
         })
+    }
+
+    /// Enqueues a named event onto the retail 4-slot FIFO transition queue (`RBR!0x00478fb0`),
+    /// optionally played in reverse (`direction = -1.0` starting from `end_t`). Returns `false`
+    /// if the queue is full (4 slots) or the event cannot be resolved in `dls`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00478fb0, rbr_sse_non4gb:0x004764c0
+    pub fn enqueue_named_event(
+        &mut self,
+        dls: &DlsFile,
+        set_name: &str,
+        event_name: &str,
+        reverse: bool,
+    ) -> bool {
+        if self.queued_events.len() >= DLS_EVENT_QUEUE_CAP {
+            return false;
+        }
+        let Some(set) = dls
+            .animation_sets
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(set_name))
+        else {
+            return false;
+        };
+        let Some(ev) = set
+            .named_events
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(event_name))
+        else {
+            return false;
+        };
+        let start_t = ev.start_t();
+        let end_t = ev.end_t().max(start_t);
+        self.queued_events.push(DlsQueuedEvent {
+            set_name: set.name.clone(),
+            event_name: ev.name.clone(),
+            start_t,
+            end_t,
+            speed: ev.speed(),
+            flags: ev.flags,
+            direction: if reverse { -1.0 } else { 1.0 },
+        });
+        true
+    }
+
+    /// Number of queued transition clips awaiting playback (`0..=4`).
+    #[must_use]
+    pub fn queued_len(&self) -> usize {
+        self.queued_events.len()
+    }
+
+    fn pop_next_queued(&mut self) -> bool {
+        if self.queued_events.is_empty() {
+            return false;
+        }
+        let next = self.queued_events.remove(0);
+        self.set_name = next.set_name;
+        self.event_name = next.event_name;
+        self.start_t = next.start_t;
+        self.end_t = next.end_t;
+        self.speed = next.speed;
+        self.flags = next.flags;
+        self.direction = next.direction;
+        self.current_t = if next.direction < 0.0 {
+            next.end_t
+        } else {
+            next.start_t
+        };
+        true
     }
 
     /// Switches to another named event in `dls` (no-op if already playing that exact event).
@@ -880,10 +988,11 @@ impl DlsCameraTimelinePlayer {
         false
     }
 
-    /// Advances timeline `current_t` by `dt` seconds matching retail `RBR!0x0047a570`:
+    /// Advances timeline `current_t` by `dt` seconds matching retail `RBR!0x0047a570` and pops
+    /// the next queued transition clip (`RBR!0x004764c0`) when a one-shot clip finishes.
     /// - `flags & 0x2 != 0`: ping-pong (`t = bound; direction = -direction`)
     /// - `flags & 0x1 != 0`: loop wrap (`t = opposite_bound`)
-    /// - `flags == 0`: one-shot clamp to `[start_t, end_t]`.
+    /// - `flags == 0`: one-shot clamp to `[start_t, end_t]` (or pop next queued clip).
     pub fn advance(&mut self, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 || !self.speed.is_finite() || self.speed == 0.0 {
             return;
@@ -891,6 +1000,9 @@ impl DlsCameraTimelinePlayer {
         let span = self.end_t - self.start_t;
         if !span.is_finite() || span <= 1e-6 {
             self.current_t = self.start_t;
+            if (self.flags & 0x3) == 0 {
+                let _ = self.pop_next_queued();
+            }
             return;
         }
         let mut t = self.current_t + dt * self.speed * self.direction;
@@ -912,8 +1024,13 @@ impl DlsCameraTimelinePlayer {
             // Loop wrap (`0x1`).
             self.current_t = self.start_t + (t - self.start_t).rem_euclid(span);
         } else {
-            // One-shot clamp (`0x0`).
+            // One-shot clamp (`0x0`), popping any queued follow-up event (`0x004764c0`).
+            let vel = self.speed * self.direction;
+            let finished = (vel > 0.0 && t >= self.end_t) || (vel < 0.0 && t <= self.start_t);
             self.current_t = t.clamp(self.start_t, self.end_t);
+            if finished {
+                let _ = self.pop_next_queued();
+            }
         }
     }
 
@@ -1360,6 +1477,7 @@ impl DlsFile {
                 // camera/node animation (`RBR!0x00477a50`); `prop_kind 21..=24` encode
                 // stage-baked stereo reflection distance/gain (`RBR!0x00477e46 -> 0x004acba4`).
                 let mut property_channels = Vec::new();
+                let mut far_clip_channel: Option<DlsPropertyChannel> = None;
                 if hdr[5] > 0 && (hdr[13] as usize) < data.len() {
                     let ch_count = hdr[5] as usize;
                     if ch_count <= 16_384 {
@@ -1414,7 +1532,7 @@ impl DlsFile {
                                         24 => set_refl.gain_r = keys,
                                         _ => {}
                                     }
-                                } else if matches!(prop_kind, 1..=12) {
+                                } else if matches!(prop_kind, 1..=12 | 16) {
                                     if add_records(n_keys, "dls.prop_channels").is_err() {
                                         ok = false;
                                         break;
@@ -1454,12 +1572,17 @@ impl DlsFile {
                                         break;
                                     }
                                     keys.sort_by(|a, b| a.time.total_cmp(&b.time));
-                                    property_channels.push(DlsPropertyChannel {
+                                    let ch = DlsPropertyChannel {
                                         target_id,
                                         prop_kind,
                                         flags: ch_flags,
                                         keys,
-                                    });
+                                    };
+                                    if prop_kind == 16 {
+                                        far_clip_channel = Some(ch);
+                                    } else {
+                                        property_channels.push(ch);
+                                    }
                                 } else if cr.skip(need).is_err() {
                                     ok = false;
                                     break;
@@ -1714,6 +1837,7 @@ impl DlsFile {
                     camera_cuts,
                     animation_triggers,
                     property_channels,
+                    far_clip_channel,
                     triggers,
                     named_events,
                     spline_data_offset: hdr[16],
@@ -1881,11 +2005,11 @@ impl DlsFile {
             for _ in 0..count {
                 let name_off = er.read_u32()?;
                 let dummy_id = er.read_u32()?;
-                let flags = er.read_u32()?;
+                let max_dist_sq = er.read_f32()?;
                 particle_emitters.push(DlsParticleEmitter {
                     name: read_pool_str(name_off)?,
                     dummy_id,
-                    flags,
+                    max_dist_sq,
                 });
             }
         }
@@ -2158,6 +2282,24 @@ impl DlsFile {
             });
         }
         zones
+    }
+
+    /// Evaluates the stage's DLS `prop_kind == 16` far-clip / draw-distance channel at
+    /// `driveline_dist_m` (`RBR!0x00477d80`; present in `64/90` shipped `.dls` files).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00477d80
+    #[must_use]
+    pub fn eval_far_clip_m(&self, driveline_dist_m: f32) -> Option<f32> {
+        let ch = self
+            .driveline_set()
+            .and_then(|s| s.far_clip_channel.as_ref())
+            .or_else(|| {
+                self.animation_sets
+                    .iter()
+                    .find_map(|s| s.far_clip_channel.as_ref())
+            })?;
+        let v = ch.sample(driveline_dist_m)?;
+        (v.is_finite() && v > 10.0).then_some(v)
     }
 
     /// Finds the stage's driveline animation set (case-insensitive `"Driveline"` / `"DriveLine"`).
@@ -3163,6 +3305,7 @@ mod tests {
             camera_cuts: Vec::new(),
             animation_triggers: Vec::new(),
             property_channels: Vec::new(),
+            far_clip_channel: None,
             triggers: Vec::new(),
             named_events: Vec::new(),
             spline_data_offset: 0,
@@ -3221,6 +3364,7 @@ mod tests {
             flags: 0x2,
             current_t: 1.0,
             direction: 1.0,
+            queued_events: Vec::new(),
         };
         pl.advance(1.0); // 1.0 + (-2.0) = -1.0 -> bounces to +1.0 with direction = -1.0 (moving +t)
         assert!((pl.current_t - 1.0).abs() < 1e-4);
@@ -3389,5 +3533,79 @@ mod tests {
         assert_eq!(b1.school_exercise().unwrap().instructor_cues[0].clip_ids, vec![299, 300]);
         let b2 = DlsFile::parse(&std::fs::read(maps.join("track-87_M.dls")).unwrap()).unwrap();
         assert_eq!(b2.school_exercise().unwrap().instructor_cues[0].clip_ids, vec![305, 306]);
+    }
+
+    #[test]
+    fn bundle4_fix_dls_section4_particle_emitter_max_dist_sq_f32() {
+        let maps = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+        if !maps.is_dir() {
+            return;
+        }
+        // `track-10_O.dls`: 5 `Chimney` emitters at `max_dist_sq = 10000.0` (100 m).
+        let t10 = DlsFile::parse(&std::fs::read(maps.join("track-10_O.dls")).unwrap()).unwrap();
+        assert_eq!(t10.particle_emitters.len(), 5);
+        for em in &t10.particle_emitters {
+            assert_eq!(em.name, "Chimney");
+            assert!((em.max_dist_sq - 10_000.0).abs() < 1e-3);
+            assert!((em.max_distance_m() - 100.0).abs() < 1e-3);
+        }
+        // `track-41_M.dls`: 18 `Chimney_Smoke` emitters at `max_dist_sq = 90000.0` (300 m).
+        let t41 = DlsFile::parse(&std::fs::read(maps.join("track-41_M.dls")).unwrap()).unwrap();
+        assert_eq!(t41.particle_emitters.len(), 18);
+        for em in &t41.particle_emitters {
+            assert_eq!(em.name, "Chimney_Smoke");
+            assert!((em.max_dist_sq - 90_000.0).abs() < 1e-3);
+            assert!((em.max_distance_m() - 300.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn bundle4_dls_prop_kind_16_far_clip_and_4slot_event_queue() {
+        let maps = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+        if maps.is_dir() {
+            let mut with_far_clip = 0usize;
+            for entry in std::fs::read_dir(&maps).unwrap().flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dls")) {
+                    let bytes = std::fs::read(&p).unwrap();
+                    let dls = DlsFile::parse(&bytes).unwrap();
+                    if let Some(fc) = dls.eval_far_clip_m(100.0) {
+                        assert!(
+                            (100.0..=5000.0).contains(&fc),
+                            "{:?}: implausible far_clip_m = {fc}",
+                            p.file_name()
+                        );
+                        with_far_clip += 1;
+                    }
+                }
+            }
+            assert!(
+                with_far_clip >= 60,
+                "expected >= 60 shipped .dls stages with prop_kind 16 far_clip_channel, got {with_far_clip}"
+            );
+
+            // Verify 4-slot FIFO queue (`0x00478fb0`/`0x004764c0`) on `track-4_M.dls`.
+            let d4 = DlsFile::parse(&std::fs::read(maps.join("track-4_M.dls")).unwrap()).unwrap();
+            let mut pl = DlsCameraTimelinePlayer::from_dls(&d4, "MainMenu", "main_menu").unwrap();
+            pl.flags = 0; // one-shot so completion pops queued events
+            let set = d4
+                .animation_sets
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("MainMenu"))
+                .unwrap();
+            let ev_name = set.named_events[0].name.clone();
+            assert!(pl.enqueue_named_event(&d4, "MainMenu", &ev_name, false));
+            assert!(pl.enqueue_named_event(&d4, "MainMenu", &ev_name, true));
+            assert!(pl.enqueue_named_event(&d4, "MainMenu", &ev_name, false));
+            assert!(pl.enqueue_named_event(&d4, "MainMenu", &ev_name, false));
+            assert!(!pl.enqueue_named_event(&d4, "MainMenu", &ev_name, false), "queue caps at 4 slots");
+            assert_eq!(pl.queued_len(), 4);
+            pl.advance(10_000.0);
+            assert_eq!(pl.queued_len(), 3);
+            pl.flags = 0;
+            pl.advance(10_000.0);
+            assert_eq!(pl.queued_len(), 2);
+            assert!(pl.direction < 0.0, "second queued event plays in reverse");
+        }
     }
 }

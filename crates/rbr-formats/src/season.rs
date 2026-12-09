@@ -18,6 +18,290 @@ use crate::reader::{Reader, decode_latin1};
 use crate::vfs::read_rbz_entry;
 use crate::{FormatError, Result};
 
+/// Retail `CSeason::Serialize` (`RBR!0x005d3e40`, reader `0x005d5330`) magic header (`'7RBR'`).
+pub const BINARY_SEASON_MAGIC: [u8; 4] = *b"7RBR";
+/// Supported retail `CSeason` binary version (`19` = `0x13`, `RBR!0x005d3e40`).
+pub const BINARY_SEASON_VERSION: u32 = 19;
+/// Retail `CSeason` results table byte size (`0x7ea8 = 32_424` bytes).
+pub const BINARY_SEASON_RESULTS_TABLE_BYTES: usize = 0x7ea8;
+/// Retail `CSeason` standing/auxiliary table byte size (`0x0f48 = 3_912` bytes).
+pub const BINARY_SEASON_AUX_TABLE_BYTES: usize = 0x0f48;
+
+/// One serialized itinerary event in `CSeason` `'NEVE'` blocks (`RBR!0x005d31f0`, `0x005d5f30`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinarySeasonEvent {
+    /// Fixed 24-byte event header (`6 × u32`).
+    pub header_words: [u32; 6],
+    /// Event-kind specific sub-payload bytes (preserved verbatim).
+    pub payload: Vec<u8>,
+}
+
+/// Retail `CSeason` binary career save block embedded in `pf*.rbr` when `has_season == 1`
+/// (`RBR!0x005d3e40` writer, `0x005d5330` reader, `'7RBR'` v19 + `'NEVE'` + `'CCCA'` + `'ASOE'`).
+///
+/// Provenance: rbr_sse_non4gb:0x005d3e40, rbr_sse_non4gb:0x005d5330, rbr_sse_non4gb:0x005cd510, rbr_sse_non4gb:0x005ccef0, rbr_sse_non4gb:0x005d6b40
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinarySeasonSave {
+    pub version: u32,
+    pub active_flag: u32,
+    pub scalar_words: [u32; 14],
+    pub results_table: Vec<u8>,
+    pub schedule_words: [u32; 7],
+    pub table_a_words: [u32; 14],
+    pub aux_table: Vec<u8>,
+    pub table_b_words: [u32; 14],
+    pub menu_global_words: [u32; 13],
+    pub pending_events: Vec<BinarySeasonEvent>,
+    pub done_events: Vec<BinarySeasonEvent>,
+    pub accc_pairs: Vec<(u32, u32)>,
+    /// 14 AI driver form/tier records (`20 B` = `5 × u32` each; `0x005cd510`/`0x005cd660`).
+    pub ai_drivers: [[u32; 5]; 14],
+    /// 14 AI car damage/rating records (`64 B` = `16 × u32` each; `0x005ccef0`/`0x005ccf40`).
+    pub ai_cars: [[u32; 16]; 14],
+    /// 7 sponsor/team budget/morale records (`24 B` = `6 × u32` each; `0x005d6b40`/`0x005d6d40`).
+    pub teams: [[u32; 6]; 7],
+}
+
+impl Default for BinarySeasonSave {
+    fn default() -> Self {
+        Self {
+            version: BINARY_SEASON_VERSION,
+            active_flag: 1,
+            scalar_words: [0; 14],
+            results_table: vec![0; BINARY_SEASON_RESULTS_TABLE_BYTES],
+            schedule_words: [0; 7],
+            table_a_words: [0; 14],
+            aux_table: vec![0; BINARY_SEASON_AUX_TABLE_BYTES],
+            table_b_words: [0; 14],
+            menu_global_words: [0; 13],
+            pending_events: Vec::new(),
+            done_events: Vec::new(),
+            accc_pairs: Vec::new(),
+            ai_drivers: [[0; 5]; 14],
+            ai_cars: [[0; 16]; 14],
+            teams: [[0; 6]; 7],
+        }
+    }
+}
+
+impl BinarySeasonSave {
+    /// Parses a retail `'7RBR'` v19 binary season block (`RBR!0x005d5330`), returning `(Self, bytes_consumed)`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005d5330
+    pub fn parse(data: &[u8]) -> Result<(Self, usize)> {
+        let mut r = Reader::new(data);
+        let magic = r.read_array::<4>()?;
+        if magic != BINARY_SEASON_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "7RBR",
+                actual: String::from_utf8_lossy(&magic).to_string(),
+            });
+        }
+        let version = r.read_u32()?;
+        if version != BINARY_SEASON_VERSION {
+            return Err(FormatError::UnsupportedVersion {
+                format: "7RBR season",
+                version,
+            });
+        }
+        let active_flag = r.read_u32()?;
+        let mut scalar_words = [0u32; 14];
+        for w in &mut scalar_words {
+            *w = r.read_u32()?;
+        }
+        let results_table = r.read_bytes(BINARY_SEASON_RESULTS_TABLE_BYTES)?.to_vec();
+        let mut schedule_words = [0u32; 7];
+        for w in &mut schedule_words {
+            *w = r.read_u32()?;
+        }
+        let mut table_a_words = [0u32; 14];
+        for w in &mut table_a_words {
+            *w = r.read_u32()?;
+        }
+        let aux_table = r.read_bytes(BINARY_SEASON_AUX_TABLE_BYTES)?.to_vec();
+        let mut table_b_words = [0u32; 14];
+        for w in &mut table_b_words {
+            *w = r.read_u32()?;
+        }
+        let mut menu_global_words = [0u32; 13];
+        for w in &mut menu_global_words {
+            *w = r.read_u32()?;
+        }
+        let neve = r.read_array::<4>()?;
+        if &neve != b"NEVE" {
+            return Err(FormatError::InvalidMagic {
+                expected: "NEVE",
+                actual: String::from_utf8_lossy(&neve).to_string(),
+            });
+        }
+        let read_events = |r: &mut Reader<'_>| -> Result<Vec<BinarySeasonEvent>> {
+            let cnt = r.read_u32()? as usize;
+            if cnt > 4096 {
+                return Err(FormatError::InvalidData {
+                    context: "7RBR.NEVE",
+                    detail: format!("event count {cnt} exceeds limit"),
+                });
+            }
+            let mut out = Vec::with_capacity(cnt);
+            for _ in 0..cnt {
+                let mut header_words = [0u32; 6];
+                for w in &mut header_words {
+                    *w = r.read_u32()?;
+                }
+                let payload_len = r.read_u32()? as usize;
+                if payload_len > 4096 {
+                    return Err(FormatError::InvalidData {
+                        context: "7RBR.NEVE",
+                        detail: format!("event payload_len {payload_len} exceeds limit"),
+                    });
+                }
+                let payload = r.read_bytes(payload_len)?.to_vec();
+                out.push(BinarySeasonEvent {
+                    header_words,
+                    payload,
+                });
+            }
+            Ok(out)
+        };
+        let pending_events = read_events(&mut r)?;
+        let done_events = read_events(&mut r)?;
+
+        let ccca = r.read_array::<4>()?;
+        if &ccca != b"CCCA" {
+            return Err(FormatError::InvalidMagic {
+                expected: "CCCA",
+                actual: String::from_utf8_lossy(&ccca).to_string(),
+            });
+        }
+        let accc_count = r.read_u32()? as usize;
+        if accc_count > 4096 {
+            return Err(FormatError::InvalidData {
+                context: "7RBR.CCCA",
+                detail: format!("accc_count {accc_count} exceeds limit"),
+            });
+        }
+        let mut accc_pairs = Vec::with_capacity(accc_count);
+        for _ in 0..accc_count {
+            accc_pairs.push((r.read_u32()?, r.read_u32()?));
+        }
+
+        let mut ai_drivers = [[0u32; 5]; 14];
+        for drv in &mut ai_drivers {
+            for w in drv {
+                *w = r.read_u32()?;
+            }
+        }
+        let mut ai_cars = [[0u32; 16]; 14];
+        for car in &mut ai_cars {
+            for w in car {
+                *w = r.read_u32()?;
+            }
+        }
+        let mut teams = [[0u32; 6]; 7];
+        for team in &mut teams {
+            for w in team {
+                *w = r.read_u32()?;
+            }
+        }
+        let asoe = r.read_array::<4>()?;
+        if &asoe != b"ASOE" {
+            return Err(FormatError::InvalidMagic {
+                expected: "ASOE",
+                actual: String::from_utf8_lossy(&asoe).to_string(),
+            });
+        }
+        let consumed = r.pos();
+        Ok((
+            Self {
+                version,
+                active_flag,
+                scalar_words,
+                results_table,
+                schedule_words,
+                table_a_words,
+                aux_table,
+                table_b_words,
+                menu_global_words,
+                pending_events,
+                done_events,
+                accc_pairs,
+                ai_drivers,
+                ai_cars,
+                teams,
+            },
+            consumed,
+        ))
+    }
+
+    /// Serializes this season save into retail `'7RBR'` v19 binary layout (`RBR!0x005d3e40`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005d3e40
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(38_500);
+        out.extend_from_slice(&BINARY_SEASON_MAGIC);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.active_flag.to_le_bytes());
+        for w in self.scalar_words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut res = vec![0u8; BINARY_SEASON_RESULTS_TABLE_BYTES];
+        let rc = self.results_table.len().min(res.len());
+        res[..rc].copy_from_slice(&self.results_table[..rc]);
+        out.extend_from_slice(&res);
+        for w in self.schedule_words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for w in self.table_a_words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut aux = vec![0u8; BINARY_SEASON_AUX_TABLE_BYTES];
+        let ac = self.aux_table.len().min(aux.len());
+        aux[..ac].copy_from_slice(&self.aux_table[..ac]);
+        out.extend_from_slice(&aux);
+        for w in self.table_b_words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for w in self.menu_global_words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(b"NEVE");
+        for list in [&self.pending_events, &self.done_events] {
+            out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            for ev in list {
+                for w in ev.header_words {
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+                out.extend_from_slice(&(ev.payload.len() as u32).to_le_bytes());
+                out.extend_from_slice(&ev.payload);
+            }
+        }
+        out.extend_from_slice(b"CCCA");
+        out.extend_from_slice(&(self.accc_pairs.len() as u32).to_le_bytes());
+        for &(a, b) in &self.accc_pairs {
+            out.extend_from_slice(&a.to_le_bytes());
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        for drv in self.ai_drivers {
+            for w in drv {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        for car in self.ai_cars {
+            for w in car {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        for team in self.teams {
+            for w in team {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(b"ASOE");
+        out
+    }
+}
+
 /// Exact RBR mechanic skill repair-time multipliers (`RBR!0x005b0dc0`, index `0..=4`:
 /// `Inexperienced`, `Novice`, `Competent`, `Experienced`, `Expert`).
 pub const REPAIR_SKILL_MULTIPLIERS: [f32; 5] = [1.80, 1.65, 1.50, 1.35, 1.20];
@@ -2601,5 +2885,37 @@ ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
                 assert_eq!(strs.keys.len(), 30, "acci*.ini for {rally} must read strictly 30 keys");
             }
         }
+    }
+
+    #[test]
+    fn bundle4_binary_season_7rbr_v19_encode_parse_roundtrip() {
+        let mut save = BinarySeasonSave::default();
+        save.scalar_words[0] = 3;
+        save.scalar_words[13] = 42;
+        save.schedule_words = [10, 20, 31, 41, 51, 61, 71];
+        save.pending_events.push(BinarySeasonEvent {
+            header_words: [1, 2, 3, 4, 5, 6],
+            payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        });
+        save.done_events.push(BinarySeasonEvent {
+            header_words: [9, 8, 7, 6, 5, 4],
+            payload: Vec::new(),
+        });
+        save.accc_pairs = vec![(1, 100), (2, 200)];
+        save.ai_drivers[0] = [5, 4, 3, 2, 1];
+        save.ai_cars[13][15] = 99;
+        save.teams[6] = [10, 20, 30, 40, 50, 60];
+
+        let encoded = save.encode();
+        assert_eq!(&encoded[0..4], b"7RBR");
+        assert_eq!(&encoded[encoded.len() - 4..], b"ASOE");
+        let (parsed, consumed) = BinarySeasonSave::parse(&encoded).expect("parse 7RBR");
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(parsed, save);
+
+        // Corrupt trailing ASOE tag must fail cleanly.
+        let mut bad = encoded;
+        *bad.last_mut().unwrap() = b'X';
+        assert!(BinarySeasonSave::parse(&bad).is_err());
     }
 }

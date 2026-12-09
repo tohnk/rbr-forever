@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 use rbr_formats::dds::DdsImage;
 use rbr_formats::dls::DlsAnimationTrigger;
 use rbr_formats::ini::{
@@ -31,7 +31,9 @@ use rbr_formats::sgs::SgsCharacter;
 /// - `23`: animated cockpit interior left windshield wiper (`i_wiper_l`)
 /// - `24`: animated cockpit interior right windshield wiper (`i_wiper_r`)
 /// - `25..=28`: non-spinning wheel-hub brake discs/uprights `[LF, RF, LB, RB]` (`e_brakedisc_*`)
-pub const MAX_MODEL_SLOTS: usize = 29;
+/// - `29..=32`: wheel knuckle/upright assemblies `[LF, RF, LB, RB]` (`e_wheelgrunk_*`, `locomotion_dll:0x1001ba50`)
+/// - `33..=48`: 16 articulated 2-point aim suspension linkages `corner*4 + part` (`e_wheel{hang,prop,stag,susp}_*`)
+pub const MAX_MODEL_SLOTS: usize = 64;
 /// Dynamic model slot for exterior steering wheel (`e_steeringwheel`).
 pub const STEERING_WHEEL_SLOT: u32 = 11;
 /// First dynamic model slot for detachable car panels (`12 + panel.index()`).
@@ -50,6 +52,131 @@ pub const INTERIOR_WIPER_LEFT_SLOT: u32 = 23;
 pub const INTERIOR_WIPER_RIGHT_SLOT: u32 = 24;
 /// First dynamic model slot for wheel-hub brake discs (`25 + wheel_idx`, `RR-2`).
 pub const BRAKEDISC_SLOT_BASE: u32 = 25;
+/// First dynamic model slot for unsprung wheel knuckles/uprights (`29 + corner`, `e_wheelgrunk_*`).
+pub const GRUNK_SLOT_BASE: u32 = 29;
+/// First dynamic model slot for 2-point aim suspension linkages (`33 + corner * 4 + part`,
+/// where `part = 0:hang, 1:prop, 2:stag, 3:susp`; `locomotion_dll:0x1001b880`/`0x1001ba50`).
+pub const SUSP_LINK_SLOT_BASE: u32 = 33;
+
+/// Per-car rest-pose metadata for one articulated wheel suspension linkage (`e_wheel{hang,prop,stag,susp}_*`,
+/// `locomotion_dll:0x1001b880`, `0x1001ba50`, `0x1001d370`).
+///
+/// Provenance: locomotion_dll:0x1001b880, locomotion_dll:0x1001ba50, locomotion_dll:0x1001d370
+#[derive(Debug, Clone, Copy)]
+pub struct ArticulatedWheelLink {
+    /// Corner index: `0=LF, 1=RF, 2=LB, 3=RB`.
+    pub corner: u8,
+    /// Linkage kind: `0=hang` (wishbone), `1=prop` (driveshaft), `2=stag` (tie rod), `3=susp` (strut).
+    pub part: u8,
+    /// Rest-pose pivot origin of the linkage node in car-local `.sgc` space (after `local_shift`).
+    pub link_rest_pos: Vec3,
+    /// Rest-pose aim target (`Point_e_wheel{part}_{c}`) in car-local `.sgc` space.
+    pub target_rest_pos: Vec3,
+    /// `true` for hub-mounted linkages (`hang/prop/stag`), `false` for chassis-mounted strut (`susp`).
+    pub link_is_on_grunk: bool,
+}
+
+/// Computes the exact retail `CLM_CharacterCar::UpdateWheelAndSuspensionLinkages` (`0x1001ba50`)
+/// orthonormal 3×3 aim basis in car-local space for linkage `(corner, part)` pointing from
+/// `p_link` to `p_target`.
+///
+/// Provenance: locomotion_dll:0x1001ba50
+#[must_use]
+pub fn compute_linkage_aim_basis(
+    corner: usize,
+    part: u8,
+    p_link: Vec3,
+    p_target: Vec3,
+) -> Option<Mat3> {
+    let is_right = (corner % 2) == 1;
+    let is_left = !is_right;
+    let (aim_axis, up_axis, negate_aim) = if part == 3 {
+        (1usize, 0usize, true)
+    } else {
+        (0usize, 1usize, is_left)
+    };
+    let mut dir = p_target - p_link;
+    if negate_aim {
+        dir = -dir;
+    }
+    let len_sq = dir.length_squared();
+    if !len_sq.is_finite() || len_sq < 1e-10 {
+        return None;
+    }
+    let mut basis = [Vec3::X, Vec3::Y, Vec3::Z];
+    basis[aim_axis] = dir / len_sq.sqrt();
+
+    let mut up_ref = match up_axis {
+        0 => Vec3::X,
+        1 => Vec3::Y,
+        _ => Vec3::Z,
+    };
+    if is_right {
+        up_ref = -up_ref;
+    }
+    basis[up_axis] = up_ref;
+
+    let third = 2usize; // always Z for (aim=0, up=1) and (aim=1, up=0)
+    let mut c3 = basis[(third + 1) % 3].cross(basis[(third + 2) % 3]);
+    if c3.length_squared() < 1e-10 {
+        // Fallback perpendicular vector when nearly collinear with up_ref.
+        c3 = basis[aim_axis].cross(Vec3::Z);
+        if c3.length_squared() < 1e-10 {
+            c3 = basis[aim_axis].cross(Vec3::Y);
+        }
+    }
+    basis[third] = c3.normalize_or_zero();
+    basis[up_axis] = basis[(up_axis + 1) % 3]
+        .cross(basis[(up_axis + 2) % 3])
+        .normalize_or_zero();
+    if basis[third].length_squared() < 0.5 || basis[up_axis].length_squared() < 0.5 {
+        return None;
+    }
+    Some(Mat3::from_cols(basis[0], basis[1], basis[2]))
+}
+
+/// Computes the car-local transform for one [`ArticulatedWheelLink`] given the corner's unsprung
+/// upright transform `local_grunk` (`locomotion_dll:0x1001ba50`). At rest (`local_grunk == I`),
+/// returns exact `Mat4::IDENTITY`.
+#[must_use]
+pub fn eval_articulated_link_local_matrix(link: &ArticulatedWheelLink, local_grunk: Mat4) -> Mat4 {
+    let (p_link, p_target) = if link.link_is_on_grunk {
+        (
+            local_grunk.transform_point3(link.link_rest_pos),
+            link.target_rest_pos,
+        )
+    } else {
+        (
+            link.link_rest_pos,
+            local_grunk.transform_point3(link.target_rest_pos),
+        )
+    };
+    let Some(basis_rest) = compute_linkage_aim_basis(
+        link.corner as usize,
+        link.part,
+        link.link_rest_pos,
+        link.target_rest_pos,
+    ) else {
+        return if link.link_is_on_grunk {
+            local_grunk
+        } else {
+            Mat4::IDENTITY
+        };
+    };
+    let Some(basis_cur) =
+        compute_linkage_aim_basis(link.corner as usize, link.part, p_link, p_target)
+    else {
+        return if link.link_is_on_grunk {
+            local_grunk
+        } else {
+            Mat4::IDENTITY
+        };
+    };
+    let delta_rot = basis_cur * basis_rest.transpose();
+    Mat4::from_translation(p_link)
+        * Mat4::from_mat3(delta_rot)
+        * Mat4::from_translation(-link.link_rest_pos)
+}
 
 /// Per-lamp retail `CCarLightSystem` damage & visibility state (`RBR!0x004f20c0..0x004f22a0`, `RR-12`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +459,12 @@ pub struct AnimatedCharacterInstance {
     pub event_elapsed_s: f32,
     /// Optional driver-local car cabin anchors for `InteriorDriver` IK (`D4-12`).
     pub driver_anchors: Option<DriverRigAnchors>,
+    /// True when the character's Lua `load_*.lua` `CreateCollisionMesh()` returned nonzero
+    /// (`146/217` shipped scripts -> `r = 0.3 m, z = +1.0 m` spectator proxy, `RBR!0x00440980`).
+    pub create_collision_mesh: bool,
+    /// Optional target Lua state returned by `run_*.lua` `Trigger(state, isStart)` (`RBR!0x00443d00`,
+    /// e.g. `Some(1)` for marshals/spectators, `Some(4)` for `run_cow_walk_*`).
+    pub trigger_next_state: Option<u32>,
     /// Per-mesh `(mesh_index, vertex_start, base_vertices)` slices in `SceneData::vertices`.
     pub mesh_slices: Vec<(usize, u32, Vec<GpuVertex>)>,
 }
@@ -1701,6 +1834,10 @@ pub struct SceneData {
     pub car_wheel_pivots: [Vec3; 4],
     /// Brake disc / upright pivot centers `[LF, RF, LB, RB]` in car-local `.sgc` Y-up space (`RR-2`).
     pub car_brakedisc_pivots: [Vec3; 4],
+    /// Unsprung knuckle/upright (`e_wheelgrunk_*`) rest pivot origins `[LF, RF, LB, RB]` in car-local space.
+    pub car_grunk_pivots: [Vec3; 4],
+    /// Articulated 2-point aim suspension linkages (`e_wheel{hang,prop,stag,susp}_*`, `locomotion_dll:0x1001ba50`).
+    pub car_articulated_links: Vec<ArticulatedWheelLink>,
     /// Engine bay anchor point (`[Point_engine]`, shifted into car-local `.sgc` Y-up space)
     /// used for radiator steam and engine fire emitters (`RBR!0x005dca90`, `0x005e2eef`).
     pub car_engine_point: Option<Vec3>,
@@ -1798,6 +1935,8 @@ impl SceneData {
             car_light_flares: Vec::new(),
             car_wheel_pivots: [Vec3::ZERO; 4],
             car_brakedisc_pivots: [Vec3::ZERO; 4],
+            car_grunk_pivots: [Vec3::ZERO; 4],
+            car_articulated_links: Vec::new(),
             car_engine_point: None,
             car_antenna_chains: Vec::new(),
             car_wheels_centered: false,

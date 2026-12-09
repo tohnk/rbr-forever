@@ -1180,8 +1180,8 @@ fn p4p1_headlights_night_reflections_windscreen_and_particle_atlas_render_on_gpu
     let mut renderer = Renderer::new_headless(&scene).expect("init P4P1 renderer");
     assert_eq!(
         renderer.shipped_sprite_textures_loaded(),
-        20,
-        "expected all 20 authentic particles.dat (incl. g_fog/g_pop/g_fire_64/g_debris_a..c) + splashcolor.dds + splashalpha.tga + WS_Broken.dds + WS_Snow_add.dds sprite textures loaded"
+        33,
+        "expected all 14 particles.dat + 19 WS_*.dds windscreen/lens sprite textures loaded"
     );
 
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/renders");
@@ -5971,5 +5971,103 @@ fn stage1d_b3_hh3d_clip_planes_premove_flare_fog_and_post_process_filters() {
         r_pp.pipelines_compiled(),
         base_pipelines,
         "reload_scene must compile 0 new pipelines"
+    );
+}
+
+#[test]
+fn stage1d_b4_pacenote_3d_billboards_overlays_and_articulated_wheel_linkages_gpu() {
+    use rbr_render::{
+        AttractModeOverlay, GRUNK_SLOT_BASE, PacenoteBillboardInput, SUSP_LINK_SLOT_BASE,
+    };
+
+    // 1. 3D pacenote billboards on existing `transparent_pipeline` (0 new GPU pipelines) +
+    //    attract overlay & screenshot toast pixel visibility.
+    let scene = SceneData::new();
+    let mut r = Renderer::new_headless(&scene).expect("headless renderer");
+    let cam = Camera::look_at(Vec3::new(0.0, 2.5, 5.0), Vec3::new(0.0, 2.5, -20.0), 65.0);
+    let base_img = r.render_to_rgba8(160, 120, &cam).expect("base frame");
+
+    let notes = [PacenoteBillboardInput {
+        stable_key: 42,
+        note_id: 0, // Hairpin Left (red plate)
+        distance_m: 30.0,
+        ground_pos_render: Vec3::new(0.0, 0.5, -10.0),
+        ground_hit: true,
+    }];
+    r.set_3d_pacenote_billboards(&notes, 0.0, cam.forward());
+    let pn_img = r.render_to_rgba8(160, 120, &cam).expect("3d pacenote frame");
+    let pn_diff = count_diff_pixels(&base_img, &pn_img, 10);
+    assert!(
+        pn_diff > 100,
+        "3D pacenote billboard must visibly render on transparent_pipeline (diff={pn_diff}px)"
+    );
+
+    r.set_3d_pacenote_billboards(&[], 0.0, cam.forward());
+    r.set_attract_overlay(Some(AttractModeOverlay::default()));
+    r.set_screenshot_toast(Some("Screenshots/rbr_001.bmp written.".to_string()));
+    let ov_img = r.render_to_rgba8(320, 180, &cam).expect("overlay frame");
+    let ov_base = {
+        r.set_attract_overlay(None);
+        r.set_screenshot_toast(None);
+        r.render_to_rgba8(320, 180, &cam).expect("clear overlay frame")
+    };
+    let ov_diff = count_diff_pixels(&ov_base, &ov_img, 10);
+    assert!(
+        ov_diff > 80,
+        "AttractModeOverlay + screenshot toast must visibly render (diff={ov_diff}px)"
+    );
+
+    // 2. Articulated wheel knuckles (`e_wheelgrunk_*`) & 2-point aim linkages (`e_wheel{hang,prop,stag,susp}_*`)
+    //    on shipped `Cars/ACCENT/ACCENT.sgc`.
+    let Some(root) = game_root() else {
+        return;
+    };
+    let car_rel = "Cars/ACCENT/ACCENT.sgc";
+    if !root.join(car_rel).is_file() {
+        return;
+    }
+    let mut car_scene = SceneData::new();
+    let mut opts = CarLoadOptions::new(car_rel);
+    opts.dynamic_car = true;
+    load_car_into_scene(&root, &opts, &mut car_scene).expect("load ACCENT");
+    assert!(
+        !car_scene.car_articulated_links.is_empty(),
+        "ACCENT.sgc must extract articulated wheel linkages (locomotion_dll:0x1001b880)"
+    );
+    let grunk_draws = car_scene
+        .draws
+        .iter()
+        .filter(|d| (GRUNK_SLOT_BASE..GRUNK_SLOT_BASE + 4).contains(&d.transform_slot))
+        .count();
+    let susp_draws = car_scene
+        .draws
+        .iter()
+        .filter(|d| (SUSP_LINK_SLOT_BASE..SUSP_LINK_SLOT_BASE + 16).contains(&d.transform_slot))
+        .count();
+    assert!(grunk_draws > 0, "ACCENT.sgc must route e_wheelgrunk_* to GRUNK_SLOT_BASE");
+    assert!(susp_draws > 0, "ACCENT.sgc must route e_wheel{{hang,prop,stag,susp}}_* to SUSP_LINK_SLOT_BASE");
+
+    let mut cr = Renderer::new_headless(&car_scene).expect("car renderer");
+    cr.set_vehicle_pose(glam::Mat4::IDENTITY, [0.0; 4], [0.0; 4], [0.0; 4]);
+    let rest_link_mat = cr.model_slot_matrix(SUSP_LINK_SLOT_BASE as usize);
+    assert!(
+        (rest_link_mat.w_axis.truncate()).length() < 1e-4,
+        "at zero jounce/steer, articulated linkage transform must be identity (got {rest_link_mat:?})"
+    );
+    cr.set_vehicle_pose(
+        glam::Mat4::IDENTITY,
+        [0.35, 0.35, 0.0, 0.0],
+        [0.0; 4],
+        [0.14, -0.10, 0.08, -0.06],
+    );
+    let moved_grunk = cr.model_slot_matrix(GRUNK_SLOT_BASE as usize);
+    let moved_link = cr.model_slot_matrix(SUSP_LINK_SLOT_BASE as usize);
+    assert!(
+        (moved_grunk - glam::Mat4::IDENTITY).to_cols_array().iter().map(|v| v.abs()).sum::<f32>() > 0.05,
+        "e_wheelgrunk_lf must move under jounce/steer"
+    );
+    assert!(
+        (moved_link - rest_link_mat).to_cols_array().iter().map(|v| v.abs()).sum::<f32>() > 0.02,
+        "e_wheelhang_lf must articulate under jounce/steer"
     );
 }
