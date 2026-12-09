@@ -785,6 +785,10 @@ struct DrivingRig<A = Option<AudioEngine>> {
     telemetry_recorder: Option<TelemetryRecorder>,
     /// Retail `CWeatherDaemon` dynamic precipitation ramp & `track_w.ini` wind gusts (`0x004a9a20`).
     weather_daemon: DynamicWeatherDaemon,
+    /// Initial snapshot of `weather_daemon` captured on stage load for clean full-restart restore.
+    initial_weather_daemon: DynamicWeatherDaemon,
+    /// Stage `.dls` retained for `prop_kind == 16` far-clip (`0x00477d80`) and `"redbull_cam"` eval.
+    stage_dls: Option<DlsFile>,
     /// Mode 11 driveline intro fly-in cursor distance (`RBR!0x00488690`).
     fly_in_dist_m: f32,
     /// Stage `.dls` section-9 `start_animation*` & `end_animation*` node IDs (`0x005fe890`).
@@ -915,6 +919,8 @@ impl<A> DrivingRig<A> {
             telemetry_hud_active: self.telemetry_hud_active,
             telemetry_recorder: self.telemetry_recorder,
             weather_daemon: self.weather_daemon,
+            initial_weather_daemon: self.initial_weather_daemon,
+            stage_dls: self.stage_dls,
             fly_in_dist_m: self.fly_in_dist_m,
             dls_start_anim_node_ids: self.dls_start_anim_node_ids,
             dls_end_anim_node_ids: self.dls_end_anim_node_ids,
@@ -1429,6 +1435,7 @@ struct StageBundle4Resources {
     dls_start_anim_node_ids: Vec<u32>,
     dls_end_anim_node_ids: Vec<u32>,
     dls_emitters: Vec<DlsStageEmitterSpec>,
+    stage_dls: Option<DlsFile>,
     skidmark_table: Option<SkidmarkTable>,
     part2d_config: Part2DConfig,
     has_redbull_cam: bool,
@@ -1456,7 +1463,8 @@ fn load_stage_bundle4_resources(
         let mut meta = Vec::with_capacity(256);
         for id in 0u8..=255 {
             let m = surfaces.material(id);
-            let drivable = (m.flags & 1) != 0 || m.grip_static > 0.05;
+            // Exact NGP `0x10038d6e`: drivable predicate tests strictly `(flags & 1) != 0`.
+            let drivable = (m.flags & 1) != 0;
             meta.push((id, m.surface_type as u8, drivable));
         }
         SkidmarkTable::from_particle_system_ini(ini, &meta)
@@ -1520,10 +1528,19 @@ fn load_stage_bundle4_resources(
         dls_start_anim_node_ids,
         dls_end_anim_node_ids,
         dls_emitters,
+        stage_dls: dls,
         skidmark_table,
         part2d_config,
         has_redbull_cam,
     }
+}
+
+/// Pushes stage-level FX resources (`Part2DConfig`, `SkidmarkTable`, DLS Section-4 emitters)
+/// to the GPU renderer across menu-launch, direct CLI `--drive`, and headless screenshot paths.
+fn sync_stage_fx_resources_to_renderer<A>(renderer: &mut Renderer, rig: &DrivingRig<A>) {
+    renderer.set_part2d_config(rig.part2d_config);
+    renderer.set_skidmark_table(rig.skidmark_table.clone());
+    renderer.set_dls_stage_emitters(rig.dls_emitters.clone());
 }
 
 /// Pure-Rust zero-dependency Windows 24-bit BGR BMP writer (`RBR!0x004bfea0` / `RBR!0x004bfcd0`).
@@ -1717,8 +1734,9 @@ impl AttractDaemonState {
 }
 
 /// Retail Mode-3 Bumper camera downward ground-clip lift (`RBR!0x00485760`):
-/// casts `eye_p + Z*0.5 -> eye_p - Z*30.0` against stage collision and lifts `cam.eye` and `cam.target`
-/// along `hit.position + hit.normal * (near + 0.1)` whenever `hit_dist < near + 0.2`.
+/// casts `eye_p + Z*0.5 -> eye_p - Z*30.0` against stage collision and translates `cam.eye`
+/// cleanly (preserving `yaw`, `pitch`, and `up`) to `hit.position + hit.normal * (near + 0.1)`
+/// whenever unsigned 3D distance `|eye_p - hit.position| < near + 0.2` (or buried below hit).
 ///
 /// Provenance: rbr_sse_non4gb:0x00485760
 fn apply_bumper_ground_clip_lift(cam: Camera, stage: &StageCollision) -> Camera {
@@ -1729,8 +1747,8 @@ fn apply_bumper_ground_clip_lift(cam: Camera, stage: &StageCollision) -> Camera 
     let Some(hit) = stage.raycast_segment(ray_from, ray_to) else {
         return cam;
     };
-    let hit_dist = eye_p.z - hit.position.z;
-    if hit_dist < near + 0.2 {
+    let hit_dist = (eye_p - hit.position).length();
+    if hit_dist < near + 0.2 || eye_p.z <= hit.position.z {
         let lifted_p = hit.position + hit.normal.normalize_or(Vec3::Z) * (near + 0.1);
         let lifted_r = phys_to_render(lifted_p);
         let delta = lifted_r - cam.eye;
@@ -1743,7 +1761,7 @@ fn apply_bumper_ground_clip_lift(cam: Camera, stage: &StageCollision) -> Camera 
 
 /// Applies retail `CPassenger` car-local G-force head shift (`RBR!0x00485299`/`0x00485dc9`) and
 /// TrackIR / OpenTrack head-tracking yaw/pitch (`RBR!0x004852de`/`0x00485e0e`, `0x00486d00`) to
-/// interior onboard cameras.
+/// onboard cameras (Mode 4 Bonnet, Mode 5 Cockpit, and Backseat).
 fn apply_interior_passenger_and_head_pose(
     mut cam: Camera,
     body_mat: Mat4,
@@ -1751,8 +1769,12 @@ fn apply_interior_passenger_and_head_pose(
     passenger_head_vf: Vec3,
     head_pose: head_tracking::HeadPose,
 ) -> Camera {
-    if matches!(mode, DriveCameraMode::Cockpit | DriveCameraMode::Backseat)
-        && passenger_head_vf.is_finite()
+    // Retail `0x00485299` (Mode 4 Bonnet) and `0x00485dc9` (Mode 5 Cockpit) both translate
+    // camera eye by `[esi+0x4e0]` while keeping camera orientation `(yaw, pitch, up)` unchanged.
+    if matches!(
+        mode,
+        DriveCameraMode::Cockpit | DriveCameraMode::Backseat | DriveCameraMode::Bonnet
+    ) && passenger_head_vf.is_finite()
         && passenger_head_vf.length_squared() > 1e-8
     {
         let local_shift_r = phys_to_render(passenger_head_vf.clamp(Vec3::splat(-0.2), Vec3::splat(0.2)));
@@ -1773,42 +1795,42 @@ fn apply_interior_passenger_and_head_pose(
         let new_fwd = (rot * fwd).normalize_or(fwd);
         let new_up = (rot * up).normalize_or(up);
         let near = cam.effective_near_plane();
+        let far = cam.effective_far_plane();
         cam = Camera::look_at_with_up(cam.eye, cam.eye + new_fwd * 20.0, new_up, cam.fov_x_deg)
-            .with_near_plane(near);
+            .with_near_plane(near)
+            .with_far_plane(far);
     }
     cam
 }
 
-/// Retail Rescue Helicopter fallback procedural position along the stage driveline (`RBR!0x0049c2e0`)
-/// when no `"default"` bone is bound on the animated helicopter mesh.
+/// Exact retail Rescue Helicopter fallback procedural position along the stage driveline
+/// (`RBR!0x0049c2e0..0x0049c3a8`): single-phase `21.0 s` linear approach from `±100 m` driveline
+/// and `+50 m` AGL down to `0 m` offset and `+10 m` AGL (`z = ground_z + u * 40.0 + 10.0`).
 ///
 /// Provenance: rbr_sse_non4gb:0x0049c2e0
-#[cfg_attr(not(test), allow(dead_code))]
 fn eval_rescue_heli_fallback_pos(
     elapsed_s: f32,
     car_dist_m: f32,
     approach_dir: f32,
-    ground_z_phys: f32,
+    active_flag: bool,
+    stage: &StageCollision,
     driveline: &DrivelineTrack,
+    fallback_z_phys: f32,
 ) -> Vec3 {
     let dir = if approach_dir >= 0.0 { 1.0 } else { -1.0 };
-    let t = elapsed_s.clamp(0.0, 24.0);
-    // Approach 0..10 s from 180 m out -> hover 10..18 s at car_dist -> depart 18..24 s climbing out.
-    let (along_off, alt_m) = if t < 10.0 {
-        let u = t / 10.0;
-        let ease = 1.0 - (1.0 - u) * (1.0 - u);
-        (dir * 180.0 * (1.0 - ease), 35.0 - 25.0 * ease)
-    } else if t < 18.0 {
-        (0.0, 10.0 + ((t - 10.0) * 1.4).sin() * 0.45)
+    let u = if active_flag {
+        (1.0 - elapsed_s.max(0.0) / 21.0).clamp(0.0, 1.0)
     } else {
-        let u = (t - 18.0) / 6.0;
-        (-dir * 160.0 * u * u, 10.0 + 30.0 * u * u)
+        0.0
     };
-    let sample_dist = (car_dist_m + along_off).clamp(0.0, driveline.total_length_m());
+    let sample_dist = (car_dist_m + dir * u * 100.0).clamp(0.0, driveline.total_length_m());
     let base_phys = driveline
         .sample_at_distance(sample_dist)
-        .map_or(Vec3::new(0.0, 0.0, ground_z_phys), |(p, _)| p);
-    phys_to_render(Vec3::new(base_phys.x, base_phys.y, ground_z_phys + alt_m))
+        .map_or(Vec3::new(0.0, 0.0, fallback_z_phys), |(p, _)| p);
+    let ground_z = stage
+        .ground_below(base_phys.x, base_phys.y, base_phys.z + 10.0)
+        .map_or(base_phys.z, |g| g.position.z);
+    phys_to_render(Vec3::new(base_phys.x, base_phys.y, ground_z + u * 40.0 + 10.0))
 }
 
 /// Retail `CSoundEffects` spectator siren camera-cut alternation state (`RBR!0x004d5d00`).
@@ -2551,7 +2573,9 @@ fn build_driving_rig_prepared(
             ],
             telemetry_hud_active: 0,
             telemetry_recorder: None,
+            initial_weather_daemon: b4_res.weather_daemon.clone(),
             weather_daemon: b4_res.weather_daemon,
+            stage_dls: b4_res.stage_dls,
             fly_in_dist_m: 0.0,
             dls_start_anim_node_ids: b4_res.dls_start_anim_node_ids,
             dls_end_anim_node_ids: b4_res.dls_end_anim_node_ids,
@@ -4363,6 +4387,19 @@ fn build_wheel_effect_inputs(
             .map_or(contact_pos + Vec3::Y * 0.16, |pt| {
                 body_mat.transform_point3(Vec3::from(pt.pos) + shift)
             });
+        let eff_surf = surface_to_effect_kind(w.surface_type, &w.surface_name);
+        let slip_mag = (w.slip_ratio.abs() + w.slip_angle.abs() * 1.4).min(3.0);
+        let spd = vel_render.length();
+        let rubber_wear = (slip_mag * (w.normal_load / 4000.0).clamp(0.2, 2.0)).clamp(0.0, 4.0);
+        let loose_depth = if matches!(
+            eff_surf,
+            EffectSurfaceKind::Gravel | EffectSurfaceKind::Dirt | EffectSurfaceKind::Snow
+        ) {
+            (0.25 + slip_mag * 0.45).clamp(0.0, 1.0)
+        } else {
+            st.water_depth_m.clamp(0.0, 1.0)
+        };
+        let dirt_flow = (slip_mag * (spd / 12.0).clamp(0.0, 2.5)).clamp(0.0, 4.0);
         WheelEffectInput {
             grounded: w.grounded,
             contact_pos,
@@ -4377,8 +4414,16 @@ fn build_wheel_effect_inputs(
                 .tread_width
                 .unwrap_or(0.22)
                 .clamp(0.15, 0.30),
-            surface: surface_to_effect_kind(w.surface_type, &w.surface_name),
+            surface: eff_surf,
+            material_id: if w.grounded && w.surface_id != 0 {
+                Some(w.surface_id)
+            } else {
+                None
+            },
             water_depth_m: st.water_depth_m,
+            rubber_wear,
+            loose_depth,
+            dirt_flow,
         }
     })
 }
@@ -5637,8 +5682,11 @@ fn compute_chase_camera_with_stage_and_settings(
     }
 
     // Retail 3-stage chase occlusion (`RBR!0x00488840`, `0x004fe5e0`, `NGP.dll!0x100f45a0 = 0.5m`):
-    // 1) Primary ray `anchor -> eye` + secondary swing ray `prev_eye_before -> eye`.
-    // 2) Sphere push-out at `near + 0.3` (`0.8 m`) and final guard at `near` (`0.5 m`).
+    // 1) Primary ray `anchor -> eye` + secondary swing ray `prev_eye_before -> eye` with `0.7x`
+    //    per-frame pullback smoothing (`0x0072f674 = 0.7f`).
+    // 2) Stage-2 6-iteration short probe raycast + normal push (`near + 0.2` -> `near + 0.1`,
+    //    `0x00488ee0..0x00489062`).
+    // 3) Single `push_sphere_out_of_triangles(eye, near + 0.3)` pass (`0x004890d4..0x004891a7`).
     let anchor = cog + Vec3::Y * 0.95;
     let mut safe_frac = probe_chase_collision_fraction(stage, anchor, *prev_eye);
     if !snap
@@ -5652,15 +5700,47 @@ fn compute_chase_camera_with_stage_and_settings(
             (anchor.distance(swing_eye) / anchor.distance(*prev_eye).max(0.5)).clamp(0.22, 1.0);
         safe_frac = Some(safe_frac.map_or(frac_from_swing, |f| f.min(frac_from_swing)));
     }
-    if let Some(frac) = safe_frac {
-        chase_state.collision_frac = chase_state.collision_frac.min(frac);
-    } else if dt > 1e-6 {
-        chase_state.collision_frac = (chase_state.collision_frac + 1.8 * dt).min(1.0);
+    let target_frac = safe_frac.unwrap_or(1.0);
+    if snap {
+        chase_state.collision_frac = target_frac;
+    } else if target_frac < chase_state.collision_frac {
+        // Pull in immediately with `0.7x` smoothing weight to avoid single-frame camera snap.
+        chase_state.collision_frac = target_frac + (chase_state.collision_frac - target_frac) * 0.7f32.powf((dt * 60.0).clamp(0.1, 4.0));
+    } else {
+        // Decay pullback smoothly by retail `0.7x` factor (`0x0072f674`).
+        let decay = 0.7f32.powf((dt * 12.0).clamp(0.05, 4.0));
+        chase_state.collision_frac = 1.0 - (1.0 - chase_state.collision_frac) * decay;
     }
     let pulled_eye = anchor.lerp(*prev_eye, chase_state.collision_frac);
     let near_m = 0.5f32;
-    let (pushed_p, _) = stage.push_sphere_out_of_triangles(render_to_phys(pulled_eye), near_m + 0.3);
-    let (final_p, _) = stage.push_sphere_out_of_triangles(pushed_p, near_m);
+    let anchor_p = render_to_phys(anchor);
+    let mut eye_p = render_to_phys(pulled_eye);
+    // Stage 2 (`0x00488ee0..0x00489062`): up to 6 iterations of short probe raycast + normal push.
+    for _ in 0..6 {
+        let mut pushed = false;
+        let to_eye = eye_p - anchor_p;
+        if to_eye.length_squared() > 1e-4
+            && let Some(hit) = stage.raycast_segment(anchor_p, eye_p)
+        {
+            let d = (eye_p - hit.position).length();
+            if d < near_m + 0.2 {
+                eye_p = hit.position + hit.normal.normalize_or(Vec3::Z) * (near_m + 0.1);
+                pushed = true;
+            }
+        }
+        // Vertical floor clearance probe under chase eye (`near + 0.2` -> `near + 0.1`).
+        if let Some(hit) = stage.raycast_segment(eye_p + Vec3::Z * 0.5, eye_p - Vec3::Z * (near_m + 0.3))
+            && (eye_p - hit.position).length() < near_m + 0.2
+        {
+            eye_p = hit.position + hit.normal.normalize_or(Vec3::Z) * (near_m + 0.1);
+            pushed = true;
+        }
+        if !pushed {
+            break;
+        }
+    }
+    // Stage 3 (`0x004890d4..0x004891a7`): single `push_sphere_out_of_triangles(eye, near + 0.3)`.
+    let (final_p, _) = stage.push_sphere_out_of_triangles(eye_p, near_m + 0.3);
     let final_eye = phys_to_render(final_p);
     // Exact `RBR!0x00488850` (patched by `NGP.dll!0x100f45a0` -> `DAT_10185000 = 0.5f`) chase near plane.
     Camera::look_at(final_eye, *prev_target, fov_x).with_near_plane(near_m)
@@ -5977,6 +6057,7 @@ fn build_scene_and_rig_prepared(
         built_rig
             .weather_daemon
             .set_precip_with_random_drift(weather_preset.precipitation_intensity * 100.0);
+        built_rig.initial_weather_daemon = built_rig.weather_daemon.clone();
         built_rig.weather_preset = weather_preset;
         chosen_tyre = auto_tyre;
         ghost_car_spec = gcar;
@@ -6704,6 +6785,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ..RendererConfig::default()
                 },
             )?;
+            sync_stage_fx_resources_to_renderer(&mut renderer, rig);
             let cam_mode = if cli.tv_cam {
                 DriveCameraMode::TracksideTv
             } else {
@@ -6810,6 +6892,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         renderer.set_ui_locale(menu.build_ui_locale_labels());
         if let Some(r) = &rig {
+            sync_stage_fx_resources_to_renderer(&mut renderer, r);
             sync_renderer_to_sim_localized(
                 &mut renderer,
                 r,
@@ -9657,10 +9740,10 @@ impl ViewerApp {
             && (rt.active_event_set != *want_set || rt.active_event_name != *want_ev)
         {
             if let Some(dls) = rt.dls.as_ref() {
-                let switched = rt
-                    .cam_player
-                    .as_mut()
-                    .is_some_and(|p| p.set_event(dls, want_set, want_ev));
+                let switched = rt.cam_player.as_mut().is_some_and(|p| {
+                    p.enqueue_named_event(dls, want_set, want_ev, false)
+                        || p.set_event(dls, want_set, want_ev)
+                });
                 if !switched
                     && let Some(fresh) = DlsCameraTimelinePlayer::from_dls(dls, want_set, want_ev)
                 {
@@ -11862,18 +11945,16 @@ impl ViewerApp {
         self.restore_menu_audio_if_idle();
     }
 
-    /// Resolves restored retail per-player camera mode on stage launch (`RBR!0x005663e0`, `0x005a4e70`):
-    /// Rally School Lesson 5 (`lesson_idx == 4`) forces `Bonnet`, otherwise restores player slot 0's
-    /// persisted mode (`Chase`/`Bumper`/`Bonnet`/`Cockpit`).
+    /// Resolves restored retail per-player camera mode on stage launch (`RBR!0x005663e0`,
+    /// `0x005a4eb8..0x005a4f0c`): during player driving (including Rally School `phase == 4`)
+    /// restores the active player slot's saved mode (`Chase`/`Bumper`/`Bonnet`/`Cockpit`).
+    /// Bonnet is only forced for Rally School B6 (`lesson_idx == 5`) instructor demo replays.
     fn restore_saved_drive_camera_mode(&self, rig: &mut DrivingRig) {
         if self.cli.tv_cam || self.cli.free_cam {
             return;
         }
-        if matches!(self.menu.active_run_mode, ActiveRunMode::RallySchool { lesson_idx: 4 }) {
-            rig.cam_mode = DriveCameraMode::Bonnet;
-            return;
-        }
-        let saved_id = self.menu.restore_player_camera_mode(0);
+        let slot = self.menu.active_player_camera_slot();
+        let saved_id = self.menu.restore_player_camera_mode(slot);
         if let Some(mode) = DriveCameraMode::from_retail_mode_id(saved_id) {
             rig.cam_mode = mode;
         }
@@ -11933,9 +12014,7 @@ impl ViewerApp {
                     .as_ref()
                     .map(SchoolTriggerSession::hud_objective_prompt);
                 if let Some(rig) = self.rig.as_mut() {
-                    renderer.set_part2d_config(rig.part2d_config);
-                    renderer.set_skidmark_table(rig.skidmark_table.clone());
-                    renderer.set_dls_stage_emitters(rig.dls_emitters.clone());
+                    sync_stage_fx_resources_to_renderer(&mut renderer, rig);
                     if !rig.dls_start_anims_fired {
                         for &nid in &rig.dls_start_anim_node_ids {
                             let _ = renderer.trigger_animated_character_by_node_id(nid);
@@ -13070,7 +13149,11 @@ impl ViewerApp {
                 }
                 if self.async_loading {
                     let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
-                    rcli.tv_cam = true;
+                    // Retail `0x005a4eb8..0x005a4f0c` + `0x005659a0`: Rally School instructor demo
+                    // for `lesson_idx == 5` (B6 `TAKE_A_RIDE`) forces Mode 4 Bonnet; all other
+                    // demos/replays launch in Mode 7 Trackside TV.
+                    let force_bonnet_demo = label.starts_with("SCHOOL DEMO B6");
+                    rcli.tv_cam = !force_bonnet_demo;
                     rcli.wear = self.menu.current_wear();
                     let rec_cond = recording
                         .header
@@ -13098,7 +13181,7 @@ impl ViewerApp {
                                     g.update(frac, msg);
                                 }
                             };
-                            let (scene, replay_rig) = build_replay_scene_from_recording_prepared(
+                            let (scene, mut replay_rig) = build_replay_scene_from_recording_prepared(
                                 &rcli,
                                 *recording,
                                 &label,
@@ -13108,6 +13191,9 @@ impl ViewerApp {
                                 &mut report,
                                 Some(cancel.as_ref()),
                             )?;
+                            if force_bonnet_demo {
+                                replay_rig.cam_mode = DriveCameraMode::Bonnet;
+                            }
                             let initial_title = format_replay_window_title(
                                 &replay_rig,
                                 replay_rig.player.sample_at(0.0).as_ref(),
@@ -13127,7 +13213,8 @@ impl ViewerApp {
                 self.input_mgr.stop_ffb();
                 self.prev_cam_eye = None;
                 let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
-                rcli.tv_cam = true; // Launch replays straight into `.dls` Trackside TV cameras!
+                let force_bonnet_demo = label.starts_with("SCHOOL DEMO B6");
+                rcli.tv_cam = !force_bonnet_demo; // B6 demo -> Bonnet (`0x005659a0`); others -> TV!
                 rcli.wear = self.menu.current_wear();
                 match build_replay_scene_from_recording_prepared(
                     &rcli,
@@ -13142,6 +13229,9 @@ impl ViewerApp {
                 .map(|(s, p)| (s, p.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate))))
                 {
                     Ok((new_scene, mut new_rrig)) => {
+                        if force_bonnet_demo {
+                            new_rrig.cam_mode = DriveCameraMode::Bonnet;
+                        }
                         new_rrig.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
                         let initial_title = format_replay_window_title(
                             &new_rrig,
@@ -13570,6 +13660,7 @@ impl ViewerApp {
         if let Some(rig) = self.rig.as_mut() {
             rig.sim.reset(&rig.stage_collision);
             rig.session.reset();
+            rig.weather_daemon = rig.initial_weather_daemon.clone();
             rig.recorder.reset();
             rig.practice_rewind.clear();
             rig.practice_checkpoint = None;
@@ -14930,8 +15021,9 @@ impl ViewerApp {
                 rig.smooth_cam_eye = Vec3::NAN;
                 rig.smooth_cam_target = Vec3::NAN;
                 self.prev_cam_eye = None;
+                let slot = self.menu.active_player_camera_slot();
                 self.menu
-                    .save_player_camera_mode(0, rig.cam_mode.retail_mode_id());
+                    .save_player_camera_mode(slot, rig.cam_mode.retail_mode_id());
             }
             if pad_actions.toggle_auto_shift {
                 rig.auto_shift = !rig.auto_shift;
@@ -15698,22 +15790,29 @@ impl ViewerApp {
                     let exterior_antennas = !live_cam_view.interior_shell;
                     renderer.update_car_antennas(body_r, exterior_antennas, drive_dt);
                 }
+                // Drive 3D rain/snow, windscreen, and rain audio directly from live `CWeatherDaemon`
+                // (`RBR!0x004a9b80`) without a synthetic floor so Track 68 stays strictly 0.0.
+                let live_precip = rig.weather_daemon.precip_intensity_01();
+                renderer.set_precipitation_intensity(rig.weather_preset.kind.is_snow(), live_precip);
                 renderer.update_precipitation(
                     drive_dt,
                     phys_to_render(rig.sim.state.linear_vel_phys),
                 );
-                let live_precip = if rig.weather_preset.precipitation_intensity > 0.01 {
-                    rig.weather_daemon
-                        .precip_intensity_01()
-                        .max(rig.weather_preset.precipitation_intensity * 0.25)
-                } else {
-                    rig.weather_preset.precipitation_intensity
-                };
                 let lens_active =
                     matches!(rig.cam_mode, DriveCameraMode::Bonnet | DriveCameraMode::Bumper);
                 let lens_dirt_rate = if lens_active {
-                    let ch_dirt = &rig.part2d_config.channels[8];
+                    // Retail `0x005f6ef0` (`[ecx+0x2c]`): Slot 11 = `[Effect Camera Dirt]`.
+                    let ch_dirt = &rig.part2d_config.channels[11];
                     let car_vel_r = phys_to_render(rig.sim.state.linear_vel_phys);
+                    let car_fwd_r = rig.sim.state.render_forward().normalize_or(Vec3::Z);
+                    let car_up_r = rig
+                        .sim
+                        .state
+                        .render_body_matrix()
+                        .y_axis
+                        .truncate()
+                        .normalize_or(Vec3::Y);
+                    let car_right_r = car_up_r.cross(car_fwd_r).normalize_or(Vec3::X);
                     let cam_pos_r = self.camera.eye;
                     let cam_fwd_r = self.camera.forward();
                     let wet_scale = (rig.weather_preset.wetness.max(live_precip)).clamp(0.0, 1.0);
@@ -15726,10 +15825,23 @@ impl ViewerApp {
                         let slip_mag = 1.0
                             + w.slip_ratio.abs() * 4.0
                             + (rig.sim.state.forward_speed_mps.abs() * 0.15);
+                        // Retail `0x00533080..0x0053312b` -> `0x005f7040`: tire contact-patch
+                        // ejection velocity points BACKWARD relative to forward travel (`+ 0.3 * up`)
+                        // so `-dot(cam_fwd, spray_dir) > 0` during forward driving.
+                        let spd = rig.sim.state.forward_speed_mps;
+                        let slip_long = (spd.abs() * (0.45 + w.slip_ratio.abs())).max(0.5);
+                        let slip_lat = spd.abs() * w.slip_angle.sin();
+                        let spray_vel_r = if spd >= -0.1 {
+                            -car_fwd_r * slip_long
+                                + car_right_r * slip_lat
+                                + Vec3::Y * (0.3 * slip_long)
+                        } else {
+                            -car_vel_r + Vec3::Y * (0.3 * car_vel_r.length())
+                        };
                         let r = eval_camera_lens_dirt_rate(
                             wet_scale,
                             w_pos_r,
-                            car_vel_r,
+                            spray_vel_r,
                             slip_mag,
                             cam_pos_r,
                             cam_fwd_r,
@@ -15799,7 +15911,27 @@ impl ViewerApp {
             let rescue_heli_pose = self
                 .renderer
                 .as_ref()
-                .and_then(Renderer::rescue_heli_world_poses);
+                .and_then(Renderer::rescue_heli_world_poses)
+                .or_else(|| {
+                    if rig.session.is_rescue_helicopter_active() {
+                        let fallback_pos = eval_rescue_heli_fallback_pos(
+                            rig.session.rescue_heli_elapsed_s,
+                            rig.session.projection.distance_m,
+                            rig.session.rescue_heli_cam_dir,
+                            true,
+                            &rig.stage_collision,
+                            &rig.session.driveline,
+                            rig.sim.state.cog_pos_phys.z,
+                        );
+                        Some(rbr_render::RescueHeliPose {
+                            default_world: fallback_pos,
+                            stretcher_world: fallback_pos - Vec3::Y * 2.5,
+                            velocity_world: Vec3::ZERO,
+                        })
+                    } else {
+                        None
+                    }
+                });
             let drive_custom_cam = self
                 .active_custom_camera
                 .as_deref()
@@ -15999,6 +16131,12 @@ impl ViewerApp {
             } else {
                 needs_free_cam = true;
             }
+            if !needs_free_cam
+                && let Some(dls) = rig.stage_dls.as_ref()
+                && let Some(far_m) = dls.eval_far_clip_m(rig.session.projection.distance_m)
+            {
+                self.camera = self.camera.with_far_plane(far_m.max(400.0));
+            }
             let front_bumps = [
                 rig.sim.state.wheels[0].compression_vel.abs(),
                 rig.sim.state.wheels[1].compression_vel.abs(),
@@ -16160,12 +16298,13 @@ impl ViewerApp {
                 } else {
                     0.08
                 };
+                let live_rain = rig.weather_daemon.precip_intensity_01();
                 let rain_lvl = if rig.weather_preset.kind.is_rain() {
-                    rig.weather_preset.precipitation_intensity
+                    live_rain
                 } else {
                     0.0
                 };
-                let wind_lvl = 0.22 + 0.50 * rig.weather_preset.precipitation_intensity;
+                let wind_lvl = 0.22 + 0.50 * live_rain.max(rig.weather_preset.precipitation_intensity * 0.5);
                 audio.set_environment_audio(rain_lvl, wind_lvl, crowd_lvl);
                 audio.update_vehicle_spatial(
                     &rig.sim.state,
@@ -16835,8 +16974,9 @@ impl ViewerApp {
                                 rig.smooth_cam_eye = Vec3::NAN;
                                 rig.smooth_cam_target = Vec3::NAN;
                                 self.prev_cam_eye = None;
+                                let slot = self.menu.active_player_camera_slot();
                                 self.menu
-                                    .save_player_camera_mode(0, rig.cam_mode.retail_mode_id());
+                                    .save_player_camera_mode(slot, rig.cam_mode.retail_mode_id());
                             }
                             return false;
                         }
@@ -17252,6 +17392,20 @@ impl ApplicationHandler for ViewerApp {
                 .expect("create viewer window"),
         );
 
+        // Attach the real created Win32 HWND to DirectInput8 FFB & TrackIR NPClient
+        // (`RBR!0x004ccadb..0x004ccaec`, `0x004cdbd0..0x004cdbf5`) instead of `GetDesktopWindow()`.
+        #[cfg(target_os = "windows")]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = window.window_handle()
+                && let RawWindowHandle::Win32(win32) = handle.as_raw()
+            {
+                let hwnd = win32.hwnd.get();
+                self.input_mgr.attach_window_hwnd(hwnd);
+                self.head_tracker.attach_window_hwnd(hwnd);
+            }
+        }
+
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance
             .create_surface(Arc::clone(&window))
@@ -17332,6 +17486,7 @@ impl ApplicationHandler for ViewerApp {
 
         renderer.set_ui_locale(self.menu.build_ui_locale_labels());
         if let Some(rig) = &self.rig {
+            sync_stage_fx_resources_to_renderer(&mut renderer, rig);
             sync_renderer_to_sim_localized(
                 &mut renderer,
                 rig,
@@ -33752,11 +33907,57 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
                 distance_m: 500.0,
             },
         ]);
-        let p_start = super::eval_rescue_heli_fallback_pos(0.0, 250.0, 1.0, 2.0, &dl);
-        let p_hover = super::eval_rescue_heli_fallback_pos(12.0, 250.0, 1.0, 2.0, &dl);
-        let p_depart = super::eval_rescue_heli_fallback_pos(24.0, 250.0, 1.0, 2.0, &dl);
-        assert!(p_start.y > p_hover.y + 15.0, "heli must descend from 35 m to ~10 m hover");
-        assert!(p_depart.y > p_hover.y + 20.0, "heli must climb back out on depart");
+        let flat = rbr_physics::flat_test_stage(0);
+        let p_t0 = super::eval_rescue_heli_fallback_pos(0.0, 250.0, 1.0, true, &flat, &dl, 0.0);
+        let p_mid = super::eval_rescue_heli_fallback_pos(10.5, 250.0, 1.0, true, &flat, &dl, 0.0);
+        let p_end = super::eval_rescue_heli_fallback_pos(21.0, 250.0, 1.0, true, &flat, &dl, 0.0);
+        assert!(
+            (p_t0.y - 50.0).abs() < 0.25 && (p_mid.y - 30.0).abs() < 0.25 && (p_end.y - 10.0).abs() < 0.25,
+            "0x0049c2e0 21s linear approach must descend 50m -> 30m -> 10m AGL: t0={} mid={} end={}",
+            p_t0.y,
+            p_mid.y,
+            p_end.y
+        );
+        // Bumper ground-clip lift preserves camera forward orientation (yaw/pitch unchanged).
+        let low_cam = super::Camera::look_at(
+            glam::Vec3::new(0.0, 0.1, 0.0),
+            glam::Vec3::new(0.0, 0.1, -10.0),
+            65.0,
+        );
+        let lifted = super::apply_bumper_ground_clip_lift(low_cam, &flat);
+        assert!(lifted.eye.y > low_cam.eye.y + 0.05);
+        assert!(
+            (lifted.forward() - low_cam.forward()).length() < 1e-5,
+            "bumper lift must preserve forward gaze direction"
+        );
+        // Mode 4 Bonnet receives passenger G-force head shift identically to Cockpit (`0x00485299`).
+        let bonnet_shifted = super::apply_interior_passenger_and_head_pose(
+            low_cam,
+            glam::Mat4::IDENTITY,
+            super::DriveCameraMode::Bonnet,
+            glam::Vec3::new(0.05, 0.0, 0.0),
+            crate::head_tracking::HeadPose::default(),
+        );
+        assert!(
+            (bonnet_shifted.eye - low_cam.eye).length() > 0.04,
+            "Mode 4 Bonnet must apply passenger head shift (`0x00485299`)"
+        );
+        assert!(
+            (bonnet_shifted.forward() - low_cam.forward()).length() < 1e-5,
+            "passenger head shift must not tilt camera gaze"
+        );
+        // Backward tire spray during forward driving produces positive lens dirt rate (`0x005f7040`).
+        let fwd_spray_rate = rbr_render::eval_camera_lens_dirt_rate(
+            1.0,
+            glam::Vec3::new(0.0, 0.0, -1.0),
+            glam::Vec3::new(0.0, 2.0, 10.0), // backward (+Z) spray toward -Z facing bonnet cam
+            4.0,
+            glam::Vec3::new(0.0, 1.0, 0.0),
+            glam::Vec3::NEG_Z,
+            0.01,
+            1.0,
+        );
+        assert!(fwd_spray_rate > 0.0, "forward driving backward wheel spray must produce lens dirt > 0");
 
         // 4. Trophy Room backdrop routing + retail camera mode ID mapping.
         if root.is_dir() {

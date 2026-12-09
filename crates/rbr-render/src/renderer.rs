@@ -1523,7 +1523,9 @@ impl Renderer {
             flags: [0.0, 0.0, 0.0, 0.0],
             extra: [0.0, 0.0, 0.0, 0.0],
             spec_color: [1.0, 1.0, 1.0, 1.0], // unlit self-illuminated billboard
-            inst_flags: [0.0; 4],
+            // Bit 4096 = `mod_vcol_alpha` (distance-fade alpha `0x00574649`);
+            // Bit 128  = disable stage fog (`shader.wgsl:1391`, matching unlit/unfogged `0x005748c9`).
+            inst_flags: [0.0, 0.0, 0.0, 4096.0 + 128.0],
             uv_scroll_01: [0.0; 4],
             uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
             car_shader_params: [0.0, 1.0, 3.0, 0.55],
@@ -3205,6 +3207,18 @@ impl Renderer {
         self.atmosphere.apply_weather_preset(preset);
         self.effects_renderer
             .set_precipitation(preset.kind.is_snow(), self.atmosphere.precipitation_intensity);
+    }
+
+    /// Updates live 3D precipitation intensity (`[0.0, 1.0]`, e.g. from `DynamicWeatherDaemon`
+    /// `0x004a9b80`) without replacing active stage fog or lighting parameters.
+    pub fn set_precipitation_intensity(&mut self, is_snow: bool, intensity: f32) {
+        let clamped = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.atmosphere.precipitation_intensity = clamped;
+        self.effects_renderer.set_precipitation(is_snow, clamped);
     }
 
     /// Selects the directional shadow strategy (`ShadowMode::RetailClassic` vs `ShadowMode::FullCsm`).

@@ -386,7 +386,15 @@ impl ConstantForceController {
     /// `rate_hz` (`0` = synchronous / no thread, `1..=1000 Hz` = async worker) if one is present.
     #[must_use]
     pub fn probe_native(rate_hz: u32) -> Self {
-        match probe_os_backend() {
+        Self::probe_native_with_hwnd(rate_hz, None)
+    }
+
+    /// Probes the host OS using an explicit native window handle (`HWND` on Windows) so
+    /// DirectInput8 `DISCL_EXCLUSIVE` attaches to the viewer's own window instead of
+    /// `GetDesktopWindow()` (`RBR!0x004ccadb..0x004ccaec`).
+    #[must_use]
+    pub fn probe_native_with_hwnd(rate_hz: u32, hwnd: Option<isize>) -> Self {
+        match probe_os_backend(hwnd) {
             Some(backend) => Self::with_backend(backend, rate_hz),
             None => Self::disconnected(),
         }
@@ -583,23 +591,24 @@ impl Drop for ConstantForceController {
 }
 
 #[cfg(target_os = "macos")]
-fn probe_os_backend() -> Option<Box<dyn ConstantForceBackend>> {
+fn probe_os_backend(_hwnd: Option<isize>) -> Option<Box<dyn ConstantForceBackend>> {
     macos::MacOsForceFeedbackBackend::probe().map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
 }
 
 #[cfg(target_os = "linux")]
-fn probe_os_backend() -> Option<Box<dyn ConstantForceBackend>> {
+fn probe_os_backend(_hwnd: Option<isize>) -> Option<Box<dyn ConstantForceBackend>> {
     linux::LinuxEvdevConstantForce::probe().map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
 }
 
 #[cfg(target_os = "windows")]
-fn probe_os_backend() -> Option<Box<dyn ConstantForceBackend>> {
-    windows::WindowsDirectInputBackend::probe()
+fn probe_os_backend(hwnd: Option<isize>) -> Option<Box<dyn ConstantForceBackend>> {
+    let hwnd = hwnd.filter(|&h| h != 0)?;
+    windows::WindowsDirectInputBackend::probe(hwnd)
         .map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn probe_os_backend() -> Option<Box<dyn ConstantForceBackend>> {
+fn probe_os_backend(_hwnd: Option<isize>) -> Option<Box<dyn ConstantForceBackend>> {
     None
 }
 
@@ -787,12 +796,6 @@ mod windows {
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     }
 
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetActiveWindow() -> *mut c_void;
-        fn GetDesktopWindow() -> *mut c_void;
-    }
-
     type FnDirectInput8Create = unsafe extern "system" fn(
         hinst: *mut c_void,
         dw_version: u32,
@@ -902,7 +905,10 @@ mod windows {
     unsafe impl Send for WindowsDirectInputBackend {}
 
     impl WindowsDirectInputBackend {
-        pub(super) fn probe() -> Option<Self> {
+        pub(super) fn probe(hwnd_raw: isize) -> Option<Self> {
+            if hwnd_raw == 0 {
+                return None;
+            }
             let dll = unsafe { LoadLibraryA(c"dinput8.dll".as_ptr()) };
             if dll.is_null() {
                 return None;
@@ -987,14 +993,24 @@ mod windows {
             let set_df: FnDevSetDataFormat = unsafe { vtable_fn(device, 11) };
             let _ = unsafe { set_df(device, &data_fmt) };
 
-            let mut hwnd = unsafe { GetActiveWindow() };
-            if hwnd.is_null() {
-                hwnd = unsafe { GetDesktopWindow() };
-            }
+            let hwnd = hwnd_raw as *mut c_void;
             let set_coop: FnDevSetCoop = unsafe { vtable_fn(device, 13) };
-            let hr_coop = unsafe { set_coop(device, hwnd, DISCL_EXCLUSIVE_BACKGROUND) };
+            // Retail `RBR!0x004ccadb..0x004ccaec`: `DISCL_EXCLUSIVE | DISCL_FOREGROUND` (`0x5`)
+            // on the viewer's own created `HWND`, falling back to `DISCL_EXCLUSIVE | DISCL_BACKGROUND`
+            // on that same owned `HWND`, and failing cleanly if both fail.
+            let mut hr_coop = unsafe { set_coop(device, hwnd, DISCL_EXCLUSIVE_FOREGROUND) };
             if hr_coop < 0 {
-                let _ = unsafe { set_coop(device, hwnd, DISCL_EXCLUSIVE_FOREGROUND) };
+                hr_coop = unsafe { set_coop(device, hwnd, DISCL_EXCLUSIVE_BACKGROUND) };
+            }
+            if hr_coop < 0 {
+                let rel_dev: FnComRelease = unsafe { vtable_fn(device, 2) };
+                let rel_di: FnComRelease = unsafe { vtable_fn(di8, 2) };
+                unsafe {
+                    rel_dev(device);
+                    rel_di(di8);
+                    FreeLibrary(dll);
+                }
+                return None;
             }
 
             // Disable hardware auto-center spring by default (`0x004c6e20`).

@@ -1043,11 +1043,24 @@ impl ArpFile {
             let wheel_jounce = primary_car
                 .and_then(|c| {
                     let (strut_s, _) = c.sample_wheels_at(raw.time_s, true)?;
-                    Some(
-                        c.car_header
-                            .as_ref()
-                            .map_or([0.0; 4], |h| h.strut_travel_to_visual_jounce(strut_s)),
-                    )
+                    Some(c.car_header.as_ref().map_or([0.0; 4], |h| {
+                        // Wire exact 3D MacPherson kinematics (`RBR!0x005ff830`, `solve_wheels_3d`)
+                        // to extract vertical hub jounce relative to neutral strut travel.
+                        let rest_3d = h.solve_wheels_3d([0.0; 4], 0.0);
+                        let live_3d = h.solve_wheels_3d(strut_s, steer_rad);
+                        let fallback = h.strut_travel_to_visual_jounce(strut_s);
+                        std::array::from_fn(|i| match (rest_3d[i], live_3d[i]) {
+                            (Some(r0), Some(r1)) => {
+                                let dz = r1.hub_vf[2] - r0.hub_vf[2];
+                                if dz.is_finite() {
+                                    dz.clamp(-0.35, 0.35)
+                                } else {
+                                    fallback[i]
+                                }
+                            }
+                            _ => fallback[i],
+                        })
+                    }))
                 })
                 .unwrap_or([0.0; 4]);
             let wheel_spin = [

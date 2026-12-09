@@ -1074,7 +1074,8 @@ pub struct SkidmarkPreset {
     pub texture_index: u32,
     pub rgb: [f32; 3],
     pub size_modifier: f32,
-    pub flush_threshold_m: f32,
+    /// Elapsed-time skidmark segment flush interval in seconds (`RBR!0x005e2a30`, `0x005e333d`, `[+0x24]`).
+    pub flush_interval_s: f32,
     pub general_add: f32,
     pub rubber_reduction: f32,
     pub rubber_multiplier: f32,
@@ -1299,7 +1300,7 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
                 texture_index: sk_lines[idx + 1].parse::<u32>().unwrap_or(0),
                 rgb,
                 size_modifier: f(3),
-                flush_threshold_m: f(4).max(0.05),
+                flush_interval_s: f(4).max(0.05),
                 general_add: f(5),
                 rubber_reduction: f(6),
                 rubber_multiplier: f(7),

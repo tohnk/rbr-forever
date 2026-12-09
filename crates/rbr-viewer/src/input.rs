@@ -1122,6 +1122,11 @@ pub struct InputManager {
     /// High-cadence directional signed constant-force wheel controller (`RBR!0x004c6b40`,
     /// `NGP.dll!0x100646b0`, `NGP.dll!0x1003c410`, `RR-3`).
     constant_force: ConstantForceController,
+    /// Cached `[NGP] ffbRate` and `FF_AUTOCENTER` for deferred Windows HWND DirectInput8 attach.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    ffb_rate_hz: u32,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    ffb_autocenter: bool,
     /// Retail `CFFBController` impact jolt & rumble timer state (`RBR!0x00491480` + `0x00491520`).
     impact_ffb: ImpactFfbState,
     /// Diagnostic counter of `stop_ffb()` calls (used to guard against `FF_TEST` frame-kill regressions).
@@ -1164,6 +1169,7 @@ impl InputManager {
             .map_or(DEFAULT_FFB_RATE_HZ, |ngp| {
                 ngp.ffb_rate_hz.min(crate::ffb::MAX_FFB_RATE_HZ)
             });
+        self.ffb_rate_hz = ffb_rate_hz;
         self.constant_force.set_rate_hz(ffb_rate_hz);
     }
 
@@ -1188,6 +1194,8 @@ impl InputManager {
                 hshifter: HShifterGateTracker::default(),
                 window_focused: true,
                 constant_force: ConstantForceController::disconnected(),
+                ffb_rate_hz: DEFAULT_FFB_RATE_HZ,
+                ffb_autocenter: true,
                 impact_ffb: ImpactFfbState::default(),
                 #[cfg(test)]
                 stop_ffb_calls: 0,
@@ -1238,6 +1246,8 @@ impl InputManager {
                     hshifter: HShifterGateTracker::default(),
                     window_focused: true,
                     constant_force,
+                    ffb_rate_hz,
+                    ffb_autocenter: true,
                     impact_ffb: ImpactFfbState::default(),
                     #[cfg(test)]
                     stop_ffb_calls: 0,
@@ -1267,6 +1277,8 @@ impl InputManager {
                     hshifter: HShifterGateTracker::default(),
                     window_focused: true,
                     constant_force,
+                    ffb_rate_hz,
+                    ffb_autocenter: true,
                     impact_ffb: ImpactFfbState::default(),
                     #[cfg(test)]
                     stop_ffb_calls: 0,
@@ -1449,7 +1461,34 @@ impl InputManager {
 
     /// Configures hardware wheel autocenter spring (`RBR!0x004cb6f0`, `FF_AUTOCENTER`).
     pub fn set_ffb_autocenter(&mut self, enabled: bool) {
+        self.ffb_autocenter = enabled;
         self.constant_force.set_autocenter(enabled);
+    }
+
+    /// Attaches the real created OS window handle (`HWND` on Windows) so DirectInput8
+    /// `DISCL_EXCLUSIVE` FFB acquires the viewer's own window instead of `GetDesktopWindow()`
+    /// (`RBR!0x004ccadb..0x004ccaec`).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn attach_window_hwnd(&mut self, hwnd: isize) {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.constant_force.is_connected() && hwnd != 0 {
+                let probed =
+                    ConstantForceController::probe_native_with_hwnd(self.ffb_rate_hz, Some(hwnd));
+                if let Some(cf_name) = probed.device_name() {
+                    eprintln!(
+                        "Constant-force FFB wheel detected (HWND attached): {cf_name} ({} Hz)",
+                        probed.rate_hz()
+                    );
+                    probed.set_autocenter(self.ffb_autocenter);
+                    self.constant_force = probed;
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (hwnd, self.ffb_rate_hz, self.ffb_autocenter);
+        }
     }
 
     #[cfg(test)]

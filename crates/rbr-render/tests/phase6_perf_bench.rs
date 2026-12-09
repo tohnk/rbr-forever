@@ -839,6 +839,7 @@ fn p6_perf_synthetic_instancing_sorting_hsr_and_reload_parity() {
             tyre_width: 0.24,
             surface: EffectSurfaceKind::Gravel,
             water_depth_m: 0.0,
+            ..Default::default()
         }; 4];
         inst_r.update_effects(&wheel_fx, 0.05);
     }

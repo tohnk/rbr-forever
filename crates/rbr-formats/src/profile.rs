@@ -1126,6 +1126,9 @@ pub struct DriverProfile {
     pub total_distance_km: f32,
     /// Per-lesson Rally School medal levels (`0` None .. `3` Gold, `4` Mulligatawny Platinum).
     pub school_medals: [u8; RALLY_SCHOOL_LESSON_COUNT],
+    /// Persisted retail onboard/chase preferred camera mode (`{1=Chase, 3=Bumper, 4=Bonnet, 5=Cockpit}`,
+    /// `RBR!0x00566340`, default `4`).
+    pub preferred_camera_mode: u8,
     /// Car & stage unlock flags (`1` = unlocked).
     pub unlocked_mask: [u8; PROFILE_UNLOCK_SLOT_COUNT],
     /// Source file path (`SavedGames/pf*.rbr` or `saves/profiles/*.pro`).
@@ -1173,6 +1176,7 @@ impl DriverProfile {
             stages_completed: 0,
             total_distance_km: 0.0,
             school_medals,
+            preferred_camera_mode: 4,
             unlocked_mask,
             source_path: None,
         }
@@ -1236,6 +1240,7 @@ impl DriverProfile {
              StagesCompleted = {}\n\
              TotalDistanceKm = {:.2}\n\
              UnlockedCount = {}\n\
+             PreferredCameraMode = {}\n\
              SchoolMedals = {}\n",
             self.name,
             u8::from(self.mulligatawny_unlocked),
@@ -1246,6 +1251,11 @@ impl DriverProfile {
             self.stages_completed,
             self.total_distance_km.max(0.0),
             unlocked_count,
+            if matches!(self.preferred_camera_mode, 1 | 3 | 4 | 5) {
+                self.preferred_camera_mode
+            } else {
+                4
+            },
             medals_csv,
         );
         fs::write(path, out)
@@ -1306,6 +1316,12 @@ impl DriverProfile {
         }
         if let Some(v) = sec.get_f32("TotalDistanceKm") {
             prof.total_distance_km = v.max(0.0);
+        }
+        if let Some(v) = sec.get_u32("PreferredCameraMode")
+            && let Ok(mode) = u8::try_from(v)
+            && matches!(mode, 1 | 3 | 4 | 5)
+        {
+            prof.preferred_camera_mode = mode;
         }
         if let Some(csv) = sec.get_unquoted("SchoolMedals") {
             for (i, tok) in csv.split(',').enumerate().take(RALLY_SCHOOL_LESSON_COUNT) {

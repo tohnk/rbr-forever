@@ -788,6 +788,7 @@ fn s5b_m7_effects_nan_dt_and_nan_wheel_do_not_poison_particles_or_precip() {
         surface: EffectSurfaceKind::Gravel,
         water_depth_m: 0.0,
         spray_origin: Vec3::new(0.0, 0.2, 0.0),
+        ..Default::default()
     };
     let mut wheels = [good_wheel; 4];
     for step in 0..5 {
@@ -838,7 +839,7 @@ fn s5b_m8_m9_m12_windscreen_nan_clear_snow_layer_and_micro_step_wiper_clearing()
         && root.join("Textures/particles.dat").is_file()
     {
         let atlases = ShippedSpriteAtlases::load(Some(&root));
-        assert_eq!(atlases.shipped_textures_loaded, 33);
+        assert_eq!(atlases.shipped_textures_loaded, 34);
         assert_ne!(
             atlases.windscreen_layers[WS_LAYER_SNOW_ADD as usize],
             atlases.windscreen_layers[WS_LAYER_WIPER_TRAIL as usize]
@@ -1616,6 +1617,7 @@ fn s5b_l13_l14_l15_l16_l17_l18_transparent_sort_skid_wrap_flares_and_start_marsh
             tyre_width: 0.22,
             surface: EffectSurfaceKind::Tarmac,
             water_depth_m: 0.0,
+            ..Default::default()
         };
         renderer.update_effects(&[w, w, w, w], 0.02);
     }

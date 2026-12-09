@@ -468,6 +468,11 @@ impl WindscreenRenderer {
     /// `0x005f7040`): when `active == true`, only Slot 0 (`WS_rain_blur{_sub}`) and Slot 11
     /// (`Camera Dirt`) render instead of interior windscreen channels.
     pub(crate) fn set_camera_lens_mode(&mut self, active: bool, dirt_rate: f32) {
+        // Retail `RBR!0x005f6f6c`: evict Mode-7 camera lens dirt drops on camera mode transition.
+        if active != self.camera_lens_mode {
+            self.drops.retain(|d| !d.camera_lens);
+            self.lens_dirt_accum = 0.0;
+        }
         self.camera_lens_mode = active;
         self.camera_dirt_rate = if dirt_rate.is_finite() {
             dirt_rate.clamp(0.0, 40.0)
@@ -660,11 +665,26 @@ impl WindscreenRenderer {
             self.spawn_accum = 0.0;
         }
 
-        // Mode-7 Camera Dirt (`RBR!0x005f7040`, Slot 11): wheel spray onto external bonnet/bumper lens.
+        // Mode-7 Camera Dirt (`RBR!0x005f7040`, `0x005f25b0`, Slot 11): wheel spray onto external
+        // bonnet/bumper lens with retail `FLT_MAX` lifetime (`0x0074ea74`) & 8-slot ring eviction.
         if self.camera_lens_mode && self.camera_dirt_rate > 0.01 {
+            const MAX_CAMERA_LENS_DIRT_SLOTS: usize = 8;
             self.lens_dirt_accum += self.camera_dirt_rate * dt;
             while self.lens_dirt_accum >= 1.0 && self.drops.len() < MAX_DROPS {
                 self.lens_dirt_accum -= 1.0;
+                let lens_dirt_count = self
+                    .drops
+                    .iter()
+                    .filter(|d| d.camera_lens && d.life_s == f32::MAX)
+                    .count();
+                if lens_dirt_count >= MAX_CAMERA_LENS_DIRT_SLOTS
+                    && let Some(oldest_idx) = self
+                        .drops
+                        .iter()
+                        .position(|d| d.camera_lens && d.life_s == f32::MAX)
+                {
+                    self.drops.remove(oldest_idx);
+                }
                 let u = 0.05 + self.next_rand() * 0.90;
                 let v = 0.15 + self.next_rand() * 0.80;
                 let radius = (self.part2d_config.channels[11].size.max(0.012)) * (0.9 + self.next_rand() * 0.9);
@@ -673,7 +693,7 @@ impl WindscreenRenderer {
                     v,
                     radius,
                     age_s: 0.0,
-                    life_s: self.part2d_config.channels[11].life_time_s.clamp(1.0, 6.0),
+                    life_s: f32::MAX,
                     streaking: false,
                     is_snow: false,
                     tier: 2,
@@ -767,7 +787,11 @@ impl WindscreenRenderer {
                     d.v += 0.008 * dt;
                 }
             } else if d.camera_lens {
-                d.v += 0.025 * dt;
+                // Sticky Mode-7 lens dirt spots (`life_s == f32::MAX`, `0x005f25bb`) stay fixed on
+                // the lens until ring-evicted or camera changes; lens raindrops slowly slide down.
+                if d.life_s != f32::MAX {
+                    d.v += 0.025 * dt;
+                }
             } else {
                 d.v += 0.012 * dt;
             }
@@ -884,7 +908,11 @@ impl WindscreenRenderer {
                 break;
             }
             let fade_in = (d.age_s / 0.12).clamp(0.0, 1.0);
-            let fade_out = ((d.life_s - d.age_s) / 0.65).clamp(0.0, 1.0);
+            let fade_out = if d.life_s == f32::MAX {
+                1.0
+            } else {
+                ((d.life_s - d.age_s) / 0.65).clamp(0.0, 1.0)
+            };
             let alpha = fade_in * fade_out;
             if alpha < 0.02 {
                 continue;
@@ -898,7 +926,7 @@ impl WindscreenRenderer {
                     rect_corners(d.u, d.v, rx, ry),
                     [0.94, 0.96, 1.0, alpha * 0.72],
                     WS_LAYER_CAM_ADD as f32,
-                    0.0,
+                    4.0,
                 );
                 quads += 1;
             } else if d.streaking {
@@ -981,7 +1009,11 @@ impl WindscreenRenderer {
                 break;
             }
             let fade_in = (d.age_s / 0.12).clamp(0.0, 1.0);
-            let fade_out = ((d.life_s - d.age_s) / 0.65).clamp(0.0, 1.0);
+            let fade_out = if d.life_s == f32::MAX {
+                1.0
+            } else {
+                ((d.life_s - d.age_s) / 0.65).clamp(0.0, 1.0)
+            };
             let alpha = fade_in * fade_out;
             if alpha < 0.02 {
                 continue;
@@ -994,7 +1026,7 @@ impl WindscreenRenderer {
                     rect_corners(d.u, d.v + ry * 0.12, rx * 1.05, ry * 1.05),
                     [1.0, 1.0, 1.0, alpha * 0.48],
                     WS_LAYER_CAM_SUB as f32,
-                    1.0,
+                    5.0,
                 );
                 quads += 1;
             } else if d.streaking {
@@ -1057,7 +1089,7 @@ impl WindscreenRenderer {
                     rect_corners(bug.u, bug.v, rx, ry),
                     [0.95, 0.92, 0.80, fade * 0.85],
                     WS_LAYER_BUG_SPLASH as f32,
-                    2.0,
+                    6.0,
                 );
                 quads += 1;
             }

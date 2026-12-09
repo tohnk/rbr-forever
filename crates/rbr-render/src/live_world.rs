@@ -3176,7 +3176,8 @@ impl PacenoteBillboardManager {
             return;
         }
         let fwd = cam_fwd.normalize_or(Vec3::NEG_Z);
-        let right_base = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+        // LH Y-up camera right = up × forward (`RBR!0x005745f0`) so UV u=0..1 maps screen left->right.
+        let right_base = Vec3::Y.cross(fwd).normalize_or(Vec3::X);
         let up = Vec3::Y;
 
         // `0x00576680`: reset stacking state & iterate slots in reverse (`3..=0`).
@@ -3219,7 +3220,9 @@ impl PacenoteBillboardManager {
                     } else {
                         slot.pos += (delta / dist) * 0.02;
                     }
-                } else if slot.settled {
+                } else {
+                    // Retail `0x005750c7 -> 0x005745ff`: both settled slots and unsettled misses
+                    // follow `target_pos` directly instead of freezing on a stale slot position.
                     slot.pos = target_pos;
                 }
                 slot.pos
@@ -3520,6 +3523,16 @@ mod tests {
         let y0 = 0.5 * (mgr.plate_verts[0].position[1] + mgr.plate_verts[2].position[1]);
         let y1 = 0.5 * (mgr.plate_verts[4].position[1] + mgr.plate_verts[6].position[1]);
         assert!((y1 - y0 - 2.0).abs() < 1e-4, "expected +2.0 m stack, got y0={y0}, y1={y1}");
+        // LH Y-up handedness regression (H1): looking along -Z, camera right is -X (`Y × -Z = -X`),
+        // so u=0 lies at +X (screen left) and u=1 lies at -X (screen right), never horizontally mirrored!
+        let v_u0 = mgr.plate_verts[0];
+        let v_u1 = mgr.plate_verts[1];
+        assert!(
+            v_u0.uv0[0] == 0.0 && v_u1.uv0[0] == 1.0 && v_u1.position[0] < v_u0.position[0],
+            "billboard UV u=0->u=1 must run screen left->right (+X->-X when cam_fwd=-Z): u0={:?} u1={:?}",
+            v_u0.position,
+            v_u1.position
+        );
         // Alpha at dist 17.5 - 0 - 5 = 12.5 * 0.05 = 0.625.
         assert!((mgr.plate_verts[0].color[3] - 0.625).abs() < 1e-4);
         // Quad 2 offset toward camera by -0.1 * cam_fwd = +0.1 Z.
@@ -3536,6 +3549,18 @@ mod tests {
         mgr.build_billboards(&moved, 0.0, Vec3::NEG_Z);
         let y_stepped = 0.5 * (mgr.plate_verts[0].position[1] + mgr.plate_verts[2].position[1]);
         assert!((y_stepped - (y0 + 0.02)).abs() < 1e-4, "expected +0.02 m settle step, got {y_stepped}");
+
+        // Unsettled `!ground_hit` regression (M5): follows `target_pos` instead of freezing stale slot pos.
+        let missed = [PacenoteBillboardInput {
+            stable_key: 2,
+            note_id: 18,
+            distance_m: 30.0,
+            ground_pos_render: Vec3::new(0.0, 5.0, -17.5),
+            ground_hit: false,
+        }];
+        mgr.build_billboards(&missed, 0.0, Vec3::NEG_Z);
+        let y_missed = 0.5 * (mgr.plate_verts[0].position[1] + mgr.plate_verts[2].position[1]);
+        assert!((y_missed - 7.0).abs() < 1e-4, "unsettled !ground_hit must follow target_pos=7.0, got {y_missed}");
 
         let plate = generate_rounded_plate_rgba(64);
         assert_eq!(plate.len(), 64 * 64 * 4);

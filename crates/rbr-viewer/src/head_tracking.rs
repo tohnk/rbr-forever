@@ -205,6 +205,11 @@ pub(crate) struct TrackIrData {
     pub f_np_smooth_z: f32,
 }
 
+/// Win32 sign-extended `HKEY_CURRENT_USER` (`((HKEY)(ULONG_PTR)((LONG)0x80000001))` =
+/// `0xFFFF_FFFF_8000_0001` on 64-bit Windows, `0x8000_0001` on 32-bit Windows).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WIN32_HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+
 #[cfg(target_os = "windows")]
 mod windows {
     use std::ffi::{CString, c_char, c_void};
@@ -212,10 +217,9 @@ mod windows {
 
     use super::{
         HeadPose, HeadTrackerBackend, RBR_TRACKIR_DATA_MASK, RBR_TRACKIR_PROFILE_ID, TrackIrData,
-        scale_np_raw_yaw_pitch,
+        WIN32_HKEY_CURRENT_USER, scale_np_raw_yaw_pitch,
     };
 
-    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
     const KEY_READ: u32 = 0x0002_0019;
 
     #[link(name = "kernel32")]
@@ -245,12 +249,6 @@ mod windows {
         fn RegCloseKey(h_key: isize) -> i32;
     }
 
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetActiveWindow() -> *mut c_void;
-        fn GetDesktopWindow() -> *mut c_void;
-    }
-
     type FnNpRegisterWindowHandle = unsafe extern "system" fn(*mut c_void) -> i32;
     type FnNpUnregisterWindowHandle = unsafe extern "system" fn() -> i32;
     type FnNpRegisterProfileId = unsafe extern "system" fn(u16) -> i32;
@@ -274,7 +272,7 @@ mod windows {
         let mut hkey: isize = 0;
         let rc = unsafe {
             RegOpenKeyExA(
-                HKEY_CURRENT_USER,
+                WIN32_HKEY_CURRENT_USER,
                 c"Software\\NaturalPoint\\NATURALPOINT\\NPClient Location".as_ptr(),
                 0,
                 KEY_READ,
@@ -311,7 +309,10 @@ mod windows {
     }
 
     impl NpClientBackend {
-        pub(super) fn probe() -> Option<Self> {
+        pub(super) fn probe(hwnd_raw: isize) -> Option<Self> {
+            if hwnd_raw == 0 {
+                return None;
+            }
             let dir = query_npclient_dir()?;
             let mut dll: *mut c_void = ptr::null_mut();
             let candidates = if cfg!(target_pointer_width = "64") {
@@ -354,15 +355,27 @@ mod windows {
             let np_start_tx = resolve!(c"NP_StartDataTransmission", FnNpStartStop);
             let np_stop_tx = resolve!(c"NP_StopDataTransmission", FnNpStartStop);
 
-            let mut hwnd = unsafe { GetActiveWindow() };
-            if hwnd.is_null() {
-                hwnd = unsafe { GetDesktopWindow() };
+            let hwnd = hwnd_raw as *mut c_void;
+            // Retail `RBR!0x004cdbec` & `0x004cdc06`: require `NP_OK == 0` from both
+            // `NP_RegisterWindowHandle` and `NP_StartDataTransmission`, tearing down on failure
+            // so `OpenTrackUdpBackend` fallback runs cleanly.
+            let rc_reg = unsafe { np_reg_hwnd(hwnd) };
+            if rc_reg != 0 {
+                unsafe { FreeLibrary(dll) };
+                return None;
             }
             unsafe {
-                let _ = np_reg_hwnd(hwnd);
                 let _ = np_reg_profile(RBR_TRACKIR_PROFILE_ID);
                 let _ = np_req_data(RBR_TRACKIR_DATA_MASK);
-                let _ = np_start_tx();
+            }
+            let rc_start = unsafe { np_start_tx() };
+            if rc_start != 0 {
+                unsafe {
+                    let _ = np_stop_tx();
+                    let _ = np_unregister();
+                    FreeLibrary(dll);
+                }
+                return None;
             }
             Some(Self {
                 dll,
@@ -415,6 +428,10 @@ pub struct HeadTrackerController {
     backend: Option<Box<dyn HeadTrackerBackend>>,
     latched_pose: HeadPose,
     enabled: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    requested_enabled: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    udp_port: u16,
 }
 
 impl Default for HeadTrackerController {
@@ -435,31 +452,79 @@ impl HeadTrackerController {
                 translation_m: [0.0; 3],
             },
             enabled: false,
+            requested_enabled: false,
+            udp_port: DEFAULT_OPENTRACK_UDP_PORT,
         }
     }
 
-    /// Probes native TrackIR (Windows) and falls back to opt-in OpenTrack UDP (`127.0.0.1:<port>`).
+    /// Probes head tracking using an optional owned Win32 window handle (`hwnd`).
+    /// On Windows, native `NPClient` registration waits until a real non-null `HWND` is supplied
+    /// via [`Self::attach_window_hwnd`] (avoiding `GetDesktopWindow()`).
     #[must_use]
     pub fn probe_if_enabled(enabled: bool, udp_port: u16) -> Self {
+        Self::probe_if_enabled_with_hwnd(enabled, udp_port, None)
+    }
+
+    #[must_use]
+    pub fn probe_if_enabled_with_hwnd(enabled: bool, udp_port: u16, hwnd: Option<isize>) -> Self {
         if !enabled {
             return Self::disabled();
         }
         #[cfg(target_os = "windows")]
-        if let Some(np) = windows::NpClientBackend::probe() {
+        if let Some(h) = hwnd.filter(|&h| h != 0)
+            && let Some(np) = windows::NpClientBackend::probe(h)
+        {
             return Self {
                 backend: Some(Box::new(np)),
                 latched_pose: HeadPose::default(),
                 enabled: true,
+                requested_enabled: true,
+                udp_port,
             };
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = hwnd;
         if let Ok(udp) = OpenTrackUdpBackend::bind_localhost(udp_port) {
             return Self {
                 backend: Some(Box::new(udp)),
                 latched_pose: HeadPose::default(),
                 enabled: true,
+                requested_enabled: true,
+                udp_port,
             };
         }
-        Self::disabled()
+        Self {
+            backend: None,
+            latched_pose: HeadPose::default(),
+            enabled: false,
+            requested_enabled: true,
+            udp_port,
+        }
+    }
+
+    /// Re-probes Windows native TrackIR (`NPClient64.dll` / `NPClient.dll`) once winit creates
+    /// the real viewer `HWND` (`RBR!0x004cdbd0..0x004cdbf5`), falling back to OpenTrack UDP.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn attach_window_hwnd(&mut self, hwnd: isize) {
+        if !self.requested_enabled || hwnd == 0 {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(np) = windows::NpClientBackend::probe(hwnd) {
+                self.backend = Some(Box::new(np));
+                self.enabled = true;
+            } else if self.backend.is_none()
+                && let Ok(udp) = OpenTrackUdpBackend::bind_localhost(self.udp_port)
+            {
+                self.backend = Some(Box::new(udp));
+                self.enabled = true;
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (hwnd, self.udp_port);
+        }
     }
 
     /// Polls active backend and updates latched pose when a new sample arrives (`0x00486d00`).
@@ -561,5 +626,11 @@ mod tests {
         assert_eq!(ctl.current_pose(), HeadPose::default());
         ctl.recenter();
         assert_eq!(ctl.current_pose(), HeadPose::default());
+
+        // Regression A-H6: Win32 `HKEY_CURRENT_USER` must sign-extend to `-2147483647`
+        // (`0xFFFF_FFFF_8000_0001` on 64-bit targets, never zero-extended `0x0000_0000_8000_0001`).
+        assert_eq!(WIN32_HKEY_CURRENT_USER as i64, -2_147_483_647_i64);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(WIN32_HKEY_CURRENT_USER as u64, 0xFFFF_FFFF_8000_0001_u64);
     }
 }
