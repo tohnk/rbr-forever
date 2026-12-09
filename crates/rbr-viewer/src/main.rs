@@ -26140,15 +26140,22 @@ mod tests {
         assert!(entered_service, "Campaign must enter Service Park at leg break");
 
         // In Service Park: toggle first damaged item so one channel stays damaged while the other
-        // is repaired, press Enter once to commit Service Park repairs, then Enter again to launch
-        // the next leg with the post-service damage state.
+        // is repaired, press Enter once to start live 30x repairs (`0x005c5a7b`/`0x005afe30`),
+        // press Enter again to fast-forward & commit (`0x005c5920`/`0x005b11c0`), then Enter again
+        // to launch the next leg with the post-service damage state.
         app.menu.active_tab = super::MenuTab::Rally;
         let _ = app.menu.handle_key(winit::keyboard::KeyCode::Space, false);
+        let start_cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(matches!(start_cmd, super::MenuCommand::None));
+        assert!(
+            app.menu.in_service_park(),
+            "First Enter with selected repairs must enter live 30x Service Park repair phase"
+        );
         let commit_cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
         assert!(matches!(commit_cmd, super::MenuCommand::None));
         assert!(
             !app.menu.in_service_park(),
-            "Committing Service Park repairs must exit Service Park mode"
+            "Second Enter must fast-forward & commit Service Park repairs and exit Service Park mode"
         );
         let next_leg_cmd = app.menu.handle_key(winit::keyboard::KeyCode::Enter, false);
         assert!(
