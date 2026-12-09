@@ -1289,6 +1289,11 @@ impl SchoolTriggerSession {
         if !elapsed_time_s.is_finite() || elapsed_time_s <= 0.0 {
             return Err("INVALID RUN TIME".to_string());
         }
+        // Retail `RBR!0x0056999e..0x005699ac` (`CGameModeExt::AdvanceSchoolLessonStateMachine`):
+        // B6 (Forest Experience, `lesson_idx == 5`) unconditionally awards Perfect/Gold (4).
+        if lesson.code == "B6" {
+            return Ok(SchoolMedal::Gold);
+        }
         let mut grade = self.evaluate_gates_and_zones()?;
 
         // Retail time-threshold grading (`RBR!0x00498354..0x004983ab`):
@@ -2167,6 +2172,23 @@ mod tests {
         assert_eq!(
             a12_out.awarded_diploma,
             Some((SchoolDiplomaTrack::Advanced, SchoolMedal::Gold))
+        );
+    }
+
+    #[test]
+    fn bundle2_audit_m3_b6_forest_experience_unconditionally_awards_gold() {
+        let school = RallySchoolCurriculum::build(None);
+        let b6 = school
+            .lessons
+            .iter()
+            .find(|l| l.code == "B6")
+            .expect("B6 lesson present");
+        let mut tr = SchoolTriggerSession::for_lesson(b6);
+        tr.record_damage_severity(4);
+        assert_eq!(
+            tr.evaluate_exercise_grade(300.0, b6),
+            Ok(SchoolMedal::Gold),
+            "0x0056999e: B6 Forest Experience must award Gold regardless of slow time or damage"
         );
     }
 }

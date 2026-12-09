@@ -2756,8 +2756,10 @@ impl LauncherMenu {
             .is_some_and(|c| c.player_name == active_name && c.active_service_park.is_some())
     }
 
-    /// Advance active Service Park live repair timer (`rbr_sse_non4gb:0x005b1640`, `30.0x` scale).
-    /// Returns `true` when all ordered repairs and the 3.0 s post-complete hold finish and commit.
+    /// Advance active Service Park live clock (`rbr_sse_non4gb:0x005c560e -> 0x005b1640`,
+    /// `1.0x` real-time during part selection, `30.0x` during active repair).
+    /// Returns `true` when all ordered repairs and the `1.0 s` post-complete hold finish, or when
+    /// the selection timer expires (`remaining_s < 0.0` while idle), committing the Service Park.
     pub fn tick_service_park(&mut self, dt_s: f32) -> bool {
         if self.active_hotseat.is_some() || !dt_s.is_finite() || dt_s <= 0.0 {
             return false;
@@ -2769,14 +2771,22 @@ impl LauncherMenu {
         if camp.player_name != active_name {
             return false;
         }
-        let finished = camp
-            .active_service_park
-            .as_mut()
-            .is_some_and(|sp| sp.repair_in_progress && sp.tick(dt_s));
+        let mut timed_out_idle = false;
+        let finished = camp.active_service_park.as_mut().is_some_and(|sp| {
+            let done = sp.tick(dt_s);
+            if !done && !sp.repair_in_progress && sp.remaining_s < 0.0 {
+                timed_out_idle = true;
+                true
+            } else {
+                done
+            }
+        });
         if finished {
             let pen = camp.commit_service_park();
             let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
-            self.status_message = Some(if pen > 0.0 {
+            self.status_message = Some(if timed_out_idle {
+                "SERVICE TIME EXPIRED — DEPARTING SERVICE PARK".to_string()
+            } else if pen > 0.0 {
                 format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
             } else {
                 "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
@@ -14137,6 +14147,54 @@ mod stage_minimap_tests {
             !menu.in_service_park(),
             "second Enter during live repair must fast-forward & commit Service Park"
         );
+
+        // `0x005c560e`: Selection clock must tick at 1.0x BEFORE repairs start and auto-commit on < 0.0 s.
+        let mut camp2 = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            0,
+            &menu.catalog,
+            &menu.par_times,
+            menu.ai_roster.clone(),
+            menu.active_profile_name(),
+        );
+        camp2.active_service_park = Some(ServiceParkSession::from_damage(
+            camp2.title.clone(),
+            0,
+            None,
+            &dmg,
+            20,
+            2,
+            3,
+        ));
+        menu.active_campaign = Some(camp2);
+        let before = menu
+            .active_campaign
+            .as_ref()
+            .unwrap()
+            .active_service_park
+            .as_ref()
+            .unwrap()
+            .remaining_s;
+        assert!(!menu.tick_service_park(5.0));
+        let after = menu
+            .active_campaign
+            .as_ref()
+            .unwrap()
+            .active_service_park
+            .as_ref()
+            .unwrap()
+            .remaining_s;
+        assert!(
+            (before - after - 5.0).abs() < 1e-3,
+            "0x005c560e: idle Service Park must count down 1.0x during selection (before={before}, after={after})"
+        );
+        assert!(
+            menu.tick_service_park(after + 1.0),
+            "0x005c561c: Service Park must commit when selection clock drops below 0.0 s"
+        );
+        assert!(!menu.in_service_park());
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }
 
