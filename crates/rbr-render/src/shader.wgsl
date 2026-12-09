@@ -928,8 +928,9 @@ fn shade_surface(
             let ct_g = min(1.0, min(g_scale * ndoth * ndotv / vdoth, g_scale * ndoth * ndotl / vdoth));
             let ct_facing = select(0.0, 1.0, ndotl_raw > 0.0 && ndotv_raw > 0.0 && ndoth_raw > 0.0);
             let spec_sun = max(car_sun_vis * car_sun_vis, 0.04);
-            // Scale normalized to match D3D9 vertex-clamped brightness without grazing fireflies.
-            let spec_pow = clamp((ct_d * ct_g / (ndotl * ndotv)) * 0.08, 0.0, 6.0)
+            // Exact retail `CarPaint1.vso`/`CarGlass.vso` unscaled `D * G / (N·L * N·V)` (clamped
+            // only at grazing extremes to prevent per-fragment fireflies).
+            let spec_pow = clamp(ct_d * ct_g / (ndotl * ndotv), 0.0, 6.0)
                 * ct_facing * shadow_vis * spec_sun * day_scale;
             let ndv = clamp(ndotv_raw, 0.0, 1.0);
             let fmin = draw.car_shader_params.x;
