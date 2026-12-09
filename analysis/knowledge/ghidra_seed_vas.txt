@@ -1,7 +1,7 @@
 # Accumulated Ghidra-Unindexed Function, Callback & Jump-Table Seed VAs
 # Format: <artifact_id> <hex_va> <kind> <source_bundle> # <verified role / how referenced>
 #
-# Collected from binary disassembly (objdump -d -M intel) during Stage 1D Bundles 1-2.
+# Collected from binary disassembly (objdump -d -M intel) during Stage 1D Bundles 1-3.
 # Feed these seeds (combined with a .reloc-filtered linear-sweep/pointer-table pass) into
 # the planned post-Bundle-3 Ghidra headless re-export so previously invisible pointer-table
 # callbacks and unindexed gap functions become first-class entries in functions / index.sqlite.
@@ -90,3 +90,89 @@ rbr_sse_non4gb 0x004b8440 func bundle2 # CSignal::AddConnection(+0x208)
 rbr_sse_non4gb 0x004b84d0 func bundle2 # CConnectionBase::Unlink
 rbr_sse_non4gb 0x004b8500 func bundle2 # CConnectionBase<CSigSoundRallySchool>::ctor
 rbr_sse_non4gb 0x004b8540 func bundle2 # CConnection<CRallySchoolSnd, CSigSoundRallySchool>::ctor
+
+# ==============================================================================
+# Stage 1D Bundle 3 Lane 1 — Options/Mixer UI & SMenuSettings Unindexed VAs (38 VAs)
+# ==============================================================================
+rbr_sse_non4gb 0x004ba690 callback bundle3 # Audio preview player: SFX::MENU (EFF_VOL 0x1660e10) & SFX::INGAME GO/POLISHGO (CODRV_VOL 0x1660e0c)
+rbr_sse_non4gb 0x0055ce40 callback bundle3 # Input Filter UI callback: sync/apply curve/filter staging float
+rbr_sse_non4gb 0x0055ce80 callback bundle3 # Input Filter UI callback: sync/apply curve/filter staging float (twin)
+rbr_sse_non4gb 0x0055cec0 callback bundle3 # Input Filter UI callback: load steer/pedal channel into 0x01660ee8..fc
+rbr_sse_non4gb 0x0055cf90 callback bundle3 # Input Filter UI callback: commit 0x01660ee8..fc back to filter channel
+rbr_sse_non4gb 0x0055d060 callback bundle3 # Input Filter UI callback: update filter curve preview graph
+rbr_sse_non4gb 0x0055d180 callback bundle3 # Input Filter UI no-op stub callback (ret)
+rbr_sse_non4gb 0x0055d190 callback bundle3 # Input Filter UI callback: select active device index 0 (0x165f838)
+rbr_sse_non4gb 0x0055d1b0 callback bundle3 # Input Filter UI callback: reset active axis selection (0x165f838)
+rbr_sse_non4gb 0x0055d1d0 callback bundle3 # Input Filter UI callback: invoke 0x0048b890 save/commit filter config
+rbr_sse_non4gb 0x0055d1f0 callback bundle3 # Input Filter UI callback: reload/restore filter config via 0x0047cd40
+rbr_sse_non4gb 0x0055dfa0 callback bundle3 # Steer Filter page UI init/refresh callback
+rbr_sse_non4gb 0x0055e0b0 callback bundle3 # Pedal Filter page UI init/refresh callback
+rbr_sse_non4gb 0x0055e180 func     bundle3 # Input Filter curve preview evaluator (0x01660ee4)
+rbr_sse_non4gb 0x0056a540 callback bundle3 # Pause Options helper calling 0x00499fb0
+rbr_sse_non4gb 0x0056a570 callback bundle3 # Pause Camera slider on-change callback ([0x7eac48]->0x47cb60(1))
+rbr_sse_non4gb 0x0056a600 callback bundle3 # Pause Options helper calling [0x7d2344]->0x58dc60(0)
+rbr_sse_non4gb 0x0056a770 callback bundle3 # Pause FFB helper calling [0x895320]->0x4cb6b0()
+rbr_sse_non4gb 0x0056a780 callback bundle3 # Pacenotes sub-option enable predicate (return [0x01660b60])
+rbr_sse_non4gb 0x0056a790 callback bundle3 # Pause Camera CH_CAM button callback (cycles active driving camera)
+rbr_sse_non4gb 0x0056b860 callback bundle3 # Pause mode predicate (GetGameMode() == 3)
+rbr_sse_non4gb 0x0056b8a0 callback bundle3 # Pause mode/replay predicate (0x499d20, GetGameMode() == 2)
+rbr_sse_non4gb 0x0056b8d0 callback bundle3 # Pause Options menu dispatch/commit handler (0x581680/0x57b420/0x5bbd10)
+rbr_sse_non4gb 0x0056b9e0 callback bundle3 # Pause FFB FF_AUTOCENTER callback ([0x895320]->0x4cb6f0([0x1660ee0]))
+rbr_sse_non4gb 0x0056ba60 callback bundle3 # Pause Camera/Options exit callback (0x47cb60(1) + 0x582620)
+rbr_sse_non4gb 0x00571700 func     bundle3 # 3D Pacenote marker (AID_MARKER) gate ([0x1660b5c]!=0 || (mode==7 && lesson==4))
+rbr_sse_non4gb 0x00573cc0 func     bundle3 # HUD speed unit formatter reading SDisplaySettings+0x58 (0x01660d00, km/h vs mph)
+rbr_sse_non4gb 0x00587a90 func     bundle3 # SCameraSettings::SCameraSettings() constructor (vtable=0x747618, size=0x38)
+rbr_sse_non4gb 0x00587f60 func     bundle3 # SSoundSettings::SSoundSettings() constructor (vtable=0x747638, size=0x3c)
+rbr_sse_non4gb 0x00593250 callback bundle3 # Main Language page selection callback #0 ([0x8935e0]->0x496b90(0))
+rbr_sse_non4gb 0x00593370 callback bundle3 # Main Language page selection callback #6 ([0x8935e0]->0x496b90(6))
+rbr_sse_non4gb 0x00593a20 callback bundle3 # DIGIDASH_SZ enable predicate (return [0x01660ce8])
+rbr_sse_non4gb 0x00593f20 callback bundle3 # Main Options radio selection backup callback ([0x7d245c] = [0x1660b04])
+rbr_sse_non4gb 0x00593fb0 callback bundle3 # Main Options 3-button radio selection sync callback ([0x1661724..2c])
+rbr_sse_non4gb 0x00594340 callback bundle3 # Main FFB FF_TEST invoke callback ([0x8951d0]->0x4c5de0())
+rbr_sse_non4gb 0x00594360 callback bundle3 # Main FFB FF_AUTOCENTER callback ([0x895320]->0x4cb6f0([0x1660ee0]))
+rbr_sse_non4gb 0x00594380 callback bundle3 # Main Pacenotes LANGUAGE selector sync callback
+rbr_sse_non4gb 0x005961a0 callback bundle3 # Main Pacenotes LANGUAGE commit callback (writes SSoundSettings+0x38 0x01660e30)
+
+# ==============================================================================
+# Stage 1D Bundle 3 Lane 2 — Car Audio, Rain & Signal Callback Unindexed VAs (15 VAs)
+# ==============================================================================
+rbr_sse_non4gb 0x004ac220 callback bundle3 # CCarSound::OnHingedBodySignal (CSigHingedBody DoorLeft/DoorRight -> +0x41a9c/+0x41aa0)
+rbr_sse_non4gb 0x004ac490 callback bundle3 # CCarSound signal callback on bus +0x4720
+rbr_sse_non4gb 0x004ac4a0 callback bundle3 # CCarSound signal callback on bus +0x53b0
+rbr_sse_non4gb 0x004ac790 callback bundle3 # CCarSound signal callback on bus +0x0e98
+rbr_sse_non4gb 0x004ac7d0 callback bundle3 # CCarSound signal callback on bus +0x6ee8
+rbr_sse_non4gb 0x004ae260 callback bundle3 # CCarSound::OnSuspensionImpactSignal (ranged impact + suspension at >0.8)
+rbr_sse_non4gb 0x004ae3a0 callback bundle3 # CCarSound::OnEngineFireSignal (sets [+0x41ab8] and calls 0x004ad1c0 fire.wav)
+rbr_sse_non4gb 0x004ae3e0 callback bundle3 # CCarSound signal callback on bus +0x14e0
+rbr_sse_non4gb 0x004ae510 callback bundle3 # CCarSound::OnDrivetrainStateSignal (driveshaft omegas +0x41aa8..b4, dogring +0x41ac4/c8; NGP-patched)
+rbr_sse_non4gb 0x004b06a0 callback bundle3 # CCarSound::OnEngineNoiseSignal (0x004af280, 0x004af3f0, 11-event seq, radiator steam; NGP-patched)
+rbr_sse_non4gb 0x004b2460 callback bundle3 # CCollisionSnd::OnBranchOrBirdImpact (copies pos to +0xc0, calls vfn_26 0x004b2c50)
+rbr_sse_non4gb 0x004b2490 callback bundle3 # CCollisionSnd::OnGradedImpactStubs (>=20/<90/<400 -> vfn_19/18/17 no-op stubs)
+rbr_sse_non4gb 0x004b7670 func     bundle3 # CDXRain::SetDropSpacing (stores N to [this+0x44]; called by 0x004d17e0 & 0x004d1cb0)
+rbr_sse_non4gb 0x004ceaa0 func     bundle3 # CCarSound::GetLowShelfFrequency (fld dword ptr [ecx+0x41934]; called by CDXEngine 0x004cee01)
+rbr_sse_non4gb 0x004d6560 callback bundle3 # CTireSnd signal callback on bus +0x4720 (0x004d7087)
+
+# ==============================================================================
+# Stage 1D Bundle 3 Lane 3 — HedgeHog3D & CPC_ImageFilter Unindexed VAs (21 VAs)
+# ==============================================================================
+hedgehog3d_dll 0x10015800 func     bundle3 # CHH_Car::RenderParticleOcclusion (wrapper calling 0x10074ad0 on [car+0x1f8])
+hedgehog3d_dll 0x1003ec60 func     bundle3 # CHH_Material::ApplySpecularEnableToRenderState (Shininess>0 && Specular>0 -> D3DRS_SPECULARENABLE=1)
+hedgehog3d_dll 0x1003eca0 func     bundle3 # CHH_Material::ApplyTwoSidedCullToRenderState (Requirements & 1 -> D3DRS_CULLMODE=NONE)
+hedgehog3d_dll 0x10059810 func     bundle3 # CHH_LbsLoader::GetTrackParamsMin (returns &[this+0x00] from chunk (2,0x10))
+hedgehog3d_dll 0x10059830 func     bundle3 # CHH_LbsLoader::GetTrackParamsMax (returns &[this+0x0c] from chunk (2,0x10))
+hedgehog3d_dll 0x10066d20 callback bundle3 # CHH_World::OnCameraTypeChanged (jump table 0x10066d9c; sets [g_hh+4]+0x0f & [world+0x64c] camera gate)
+rbr_sse_non4gb 0x006216f0 func     bundle3 # CPC_ImageFilterImpl::IsReady (validates full/quarter RTs, VBs, and non-empty filter vector)
+rbr_sse_non4gb 0x00621730 func     bundle3 # CPC_ImageFilter::GetFilterCount (returns registered filter vector size)
+rbr_sse_non4gb 0x00621750 func     bundle3 # CPC_ImageFilter::SetActiveFilterIndex (bounds-checked setter for [this+0x8])
+rbr_sse_non4gb 0x00621cc0 func     bundle3 # CPC_ImageFilterImpl::ReloadEffects (OutputDebugStringA + vfn+0x10 loop)
+rbr_sse_non4gb 0x00621e80 func     bundle3 # CPC_ImageFilter::ReloadEffects (wrapper tail-jumping to 0x00621cc0)
+rbr_sse_non4gb 0x006221a0 func     bundle3 # CPC_ImageFilterImpl::ctor (zero-initializes 0x34-byte impl struct)
+rbr_sse_non4gb 0x00624a30 func     bundle3 # CRadialFilter signal slot SetCallback (vtable 0x0074fd64 helper)
+rbr_sse_non4gb 0x00624a50 func     bundle3 # CRadialFilter signal slot Unlink (unlinks from g_SignalBus+0x3018)
+rbr_sse_non4gb 0x00624a70 func     bundle3 # CRadialFilter signal slot ctor (installs vtable 0x0074fd64)
+rbr_sse_non4gb 0x006254f0 callback bundle3 # NFilter::CTrailFilter::OnCollisionImpulse (CSigCarDamage +0xa128: impulse>7000 -> timer=4.0s)
+rbr_sse_non4gb 0x00625580 func     bundle3 # CTrailFilter signal slot SetCallback (vtable 0x0074fe74 helper)
+rbr_sse_non4gb 0x00625910 func     bundle3 # CTrailFilter signal slot Unlink (unlinks from g_SignalBus+0xa128)
+rbr_sse_non4gb 0x00625930 func     bundle3 # CTrailFilter signal slot ctor (installs vtable 0x0074fe74)
+rbr_sse_non4gb 0x00625b90 func     bundle3 # NFilter::CTVFilter::ctor (dead class; installs vtable 0x0074feb8)
+rbr_sse_non4gb 0x00625ba0 func     bundle3 # NFilter::CTVFilter::dtor (dead class; non-deleting dtor)
