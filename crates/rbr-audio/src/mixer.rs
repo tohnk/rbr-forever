@@ -2479,11 +2479,11 @@ impl MixerState {
             let mut engine_params = p;
             engine_params.engine_rpm = self.smooth_rpm;
             engine_params.throttle = self.smooth_throttle;
-            let (eng_l, eng_r) = if self.smooth_vehicle_gate > 1e-4 {
+            let (eng_l, eng_r, turbo_l, turbo_r) = if self.smooth_vehicle_gate > 1e-4 {
                 // `FmodBankSynth::next_stereo_sample` renders continuous events AND stereo/DSP/view-aware
                 // discrete gear/backfire/blowoff runtimes with zero RT heap allocs or Arc refcount drops.
                 let trans_amp = 0.5 * (amp.engine_transmission + amp.transmission_diff);
-                let (el, er) = self.engine.next_stereo_sample_attenuated(
+                let (el, er, turbo_m) = self.engine.next_stereo_sample_attenuated(
                     &engine_params,
                     sr,
                     self.smooth_doppler,
@@ -2499,13 +2499,17 @@ impl MixerState {
                 let center_norm = std::f32::consts::SQRT_2 * 0.62;
                 let l_out = (el * 0.72 + 0.5 * (el + er) * 0.28) * pl * center_norm;
                 let r_out = (er * 0.72 + 0.5 * (el + er) * 0.28) * pr * center_norm;
-                (l_out, r_out)
+                let tl_out = turbo_m * pl * center_norm;
+                let tr_out = turbo_m * pr * center_norm;
+                (l_out, r_out, tl_out, tr_out)
             } else {
-                (0.0, 0.0)
+                (0.0, 0.0, 0.0, 0.0)
             };
 
-            let mut stage_l = eng_l * g_engine;
-            let mut stage_r = eng_r * g_engine;
+            // Retail `0x01660e08` (`ENG_VOL`) drives engine + `trans.wav` whine;
+            // `0x01660e10` (`SFX_VOL`, `RBR!0x004d394d`) drives legacy `turbo.wav`.
+            let mut stage_l = eng_l * g_engine + turbo_l * g_effects;
+            let mut stage_r = eng_r * g_engine + turbo_r * g_effects;
 
             // 2. Per-wheel road rolling, tyre skid (`RBR!0x004d7ea0` -> `1000 Hz` cabin LP inside),
             //    and cabin-only off-road `CAR::RUMBLE` (`RBR!0x004d6760`).
@@ -2595,8 +2599,10 @@ impl MixerState {
                 if self.smooth_ignition_gain > 1e-4
                     && let Some(v) = &mut self.ignition_starter
                 {
-                    env_mono +=
-                        v.next_sample(sr, self.smooth_doppler) * self.smooth_ignition_gain * g_engine;
+                    // Retail `RBR!0x004ad090 @ 0x004ad156`: ignition starter routes to `SFX_VOL` (`0x01660e10`).
+                    env_mono += v.next_sample(sr, self.smooth_doppler)
+                        * self.smooth_ignition_gain
+                        * g_effects;
                 }
                 if self.smooth_cooler_gain > 1e-4
                     && let Some(v) = &mut self.cooler_steam
@@ -3045,14 +3051,11 @@ impl MixerState {
                     let dist_atten = self
                         .distance_envelopes
                         .eval_bus(dist_bus, dist_m, p.interior_view);
+                    // Retail `0x01660e10` (`SFX_VOL`) drives ExhaustPop (`0x004af327`/`0x004af45b`),
+                    // Transmission one-shots (`0x004d34db`/`0x004d354b`), and BlowOffValve (`0x004d3cfa`);
+                    // only `DistanceBus::Tire` routes to `g_tyres`.
                     let channel_gain = match (bus, dist_bus) {
                         (VoiceBus::Ui, _) => g_effects,
-                        (
-                            VoiceBus::Stage,
-                            DistanceBus::ExhaustPop
-                            | DistanceBus::Transmission
-                            | DistanceBus::BlowOffValve,
-                        ) => g_engine,
                         (VoiceBus::Stage, DistanceBus::Tire) => g_tyres,
                         (VoiceBus::Stage, _) => g_effects,
                     };

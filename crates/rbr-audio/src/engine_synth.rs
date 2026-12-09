@@ -637,7 +637,7 @@ impl EngineSynth {
         out_sample_rate: f32,
         doppler_pitch: f32,
     ) -> (f32, f32) {
-        self.next_stereo_sample_attenuated(
+        let (l, r, turbo) = self.next_stereo_sample_attenuated(
             params,
             out_sample_rate,
             doppler_pitch,
@@ -647,12 +647,17 @@ impl EngineSynth {
             1.0,
             1.0,
             1.0,
-        )
+        );
+        (l + turbo, r + turbo)
     }
 
-    /// Synthesizes one stereo sample `(L, R)` with explicit `Audio/Ingame.ini` 3D distance
-    /// attenuations and `audio.ini [AMP::SOUNDS]` per-channel gains (`Engine`, `Turbo`,
-    /// `EngineTransmission`/`TransmissionDiff`, `RBR!0x004b0f71..0x004b11a3`, `RA2-3`).
+    /// Synthesizes one stereo engine+transmission sample `(eng_l, eng_r, turbo_mono)` with explicit
+    /// `Audio/Ingame.ini` 3D distance attenuations and `audio.ini [AMP::SOUNDS]` per-channel gains
+    /// (`Engine`, `Turbo`, `EngineTransmission`/`TransmissionDiff`, `RBR!0x004b0f71..0x004b11a3`).
+    ///
+    /// Returning `turbo_mono` separately lets `MixerState` scale Engine + `trans.wav` whine by
+    /// `ENG_VOL` (`0x01660e08`) and legacy `turbo.wav` by `SFX_VOL` (`0x01660e10`, `0x004d394d`)
+    /// with zero RT allocations.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn next_stereo_sample_attenuated(
         &mut self,
@@ -665,22 +670,22 @@ impl EngineSynth {
         amp_engine: f32,
         amp_turbo: f32,
         amp_trans: f32,
-    ) -> (f32, f32) {
+    ) -> (f32, f32, f32) {
         let sr = normalize_sample_rate(out_sample_rate);
         let doppler = sanitize_f32(doppler_pitch, 1.0).clamp(0.5, 2.0);
         if let Some(fmod) = &mut self.fmod_synth {
             let (l, r) = fmod.next_stereo_sample(params, sr, doppler);
             self.last_unfiltered_eng = 0.5 * (l + r);
-            return (l, r);
+            return (l, r, 0.0);
         }
         // Retail `RBR!0x004b06a0` (`CCarSound::OnEngineNoise`) + NGP `0x004b0860`/`0x004b08de`:
         // mute engine synthesis whenever `rpm < engine_min_rpm` (vanilla `500.0`, NGP `0.75 * idle_rpm`).
         let min_rpm = sanitize_f32(params.engine_min_rpm, 500.0).clamp(100.0, 2000.0);
         if !params.engine_running || sanitize_f32(params.engine_rpm, 0.0) < min_rpm {
             self.last_unfiltered_eng = 0.0;
-            return (0.0, 0.0);
+            return (0.0, 0.0, 0.0);
         }
-        let s = self.next_eng_or_fallback(
+        let (eng_trans, turbo) = self.next_eng_or_fallback(
             params,
             sr,
             doppler,
@@ -691,7 +696,7 @@ impl EngineSynth {
             sanitize_f32(amp_turbo, 1.0).clamp(0.0, 4.0),
             sanitize_f32(amp_trans, 1.0).clamp(0.0, 4.0),
         );
-        (s, s)
+        (eng_trans, eng_trans, turbo)
     }
 
     /// Synthesizes one mono sample using the full vehicle audio telemetry frame.
@@ -724,7 +729,9 @@ impl EngineSynth {
         if let Some(fmod) = &mut self.fmod_synth {
             return fmod.next_sample(&params, sr);
         }
-        self.next_eng_or_fallback(&params, sr, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        let (eng_trans, turbo) =
+            self.next_eng_or_fallback(&params, sr, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
+        eng_trans + turbo
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -739,14 +746,14 @@ impl EngineSynth {
         amp_engine: f32,
         amp_turbo: f32,
         amp_trans: f32,
-    ) -> f32 {
+    ) -> (f32, f32) {
         // Retail `RBR!0x004b06a0` (`CCarSound::OnEngineNoise`): mute below `min_rpm` (`500.0` vanilla,
         // `0.75 * idle_rpm` NGP `DAT_10185adc`) and clamp `.eng` synthesis RPM to `[min_rpm, 9000.0]`
         // (`0x00731cd8`).
         let min_rpm = sanitize_f32(params.engine_min_rpm, 500.0).clamp(100.0, 2000.0);
         let raw_rpm = sanitize_f32(params.engine_rpm, 0.0);
         if raw_rpm < min_rpm {
-            return 0.0;
+            return (0.0, 0.0);
         }
         let rpm_clamped = raw_rpm.clamp(min_rpm, 9_000.0);
         let load = sanitize_f32(params.throttle, 0.0).clamp(0.0, 1.0);
@@ -860,8 +867,11 @@ impl EngineSynth {
             0.0
         };
 
-        let out = eng_out + turbo_out + trans_out;
-        if out.is_finite() { out } else { 0.0 }
+        let eng_trans = eng_out + trans_out;
+        (
+            if eng_trans.is_finite() { eng_trans } else { 0.0 },
+            if turbo_out.is_finite() { turbo_out } else { 0.0 },
+        )
     }
 }
 
@@ -970,8 +980,10 @@ mod tests {
         let mut e_head = 0.0f64;
         let mut e_tail = 0.0f64;
         for i in 0..2048 {
-            let yh = head_on.next_eng_or_fallback(&p_head, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-            let yt = tail_on.next_eng_or_fallback(&p_tail, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            let (yh, _) =
+                head_on.next_eng_or_fallback(&p_head, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            let (yt, _) =
+                tail_on.next_eng_or_fallback(&p_tail, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
             if i >= 512 {
                 e_head += f64::from(yh * yh);
                 e_tail += f64::from(yt * yt);
@@ -1006,7 +1018,9 @@ mod tests {
         };
         let mut y_dc = 0.0f32;
         for _ in 0..2000 {
-            y_dc = synth.next_eng_or_fallback(&p_dc, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            y_dc = synth
+                .next_eng_or_fallback(&p_dc, sr, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                .0;
         }
         // Expected: `0.59375 * 2.0 = 1.1875` (pre-fix without `[1.0, 2.5]` pre-gain: `0.35 * 2.0 = 0.70`).
         assert!(

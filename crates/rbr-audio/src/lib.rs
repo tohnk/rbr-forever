@@ -1231,6 +1231,12 @@ struct SoundEffectBank {
     ui_confirm: Option<Arc<AudioClip>>,
     ui_back: Option<Arc<AudioClip>>,
     ui_error: Option<Arc<AudioClip>>,
+    /// Retail `CMenuSounds::PlaySfx` case 9 (`RBR!0x004ba690`): `[SFX::INGAME] GO` (`Audio/Game/Go.wav`)
+    /// played on `g_codriver` (`0x01660e0c`) when adjusting `CODRV_VOL`.
+    codriver_preview_go: Option<Arc<AudioClip>>,
+    /// Retail `CMenuSounds::PlaySfx` case 9 Polish branch (`0x004ba730`): `[SFX::INGAME] POLISHGO`,
+    /// falling back safely to `codriver_preview_go` when absent (matching NGP's 5 NULL guards).
+    codriver_preview_polish_go: Option<Arc<AudioClip>>,
     split_chime: Arc<AudioClip>,
     finish_chime: Arc<AudioClip>,
     warning_chime: Arc<AudioClip>,
@@ -2022,6 +2028,26 @@ impl AudioEngine {
         if let Some(clip) = clip_opt {
             self.play_one_shot_on_bus(Arc::clone(clip), 0.52, 1.0, 0.0, VoiceBus::Ui);
         }
+    }
+
+    /// Plays retail `CMenuSounds::PlaySfx` case 9 (`RBR!0x004ba690` + 5 NGP NULL-guard patches):
+    /// `[SFX::INGAME] POLISHGO` (when Polish and present) else `[SFX::INGAME] GO` (`Audio/Game/Go.wav`)
+    /// on the lock-free `codriver_preview_queue` scaled by `g_codriver` (`0x01660e0c`, 0 RT allocs).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004ba690, rbr_sse_non4gb:0x004ba5b0
+    pub fn play_codriver_vol_preview(&self, is_polish: bool) {
+        let clip = if is_polish {
+            self.sfx
+                .codriver_preview_polish_go
+                .as_ref()
+                .or(self.sfx.codriver_preview_go.as_ref())
+        } else {
+            self.sfx.codriver_preview_go.as_ref()
+        }
+        .unwrap_or(&self.sfx.countdown_fallback[0]);
+        self.mailbox.clear_codriver_preview_queue();
+        self.mailbox
+            .push_bounded(AudioCommand::EnqueueCodriverPreviewClip(Arc::clone(clip)));
     }
 
     /// Triggers a retail suspension bottom-out/jounce thump (`Effects.ini` `[CAR::SUSPENSION]`,
@@ -2853,28 +2879,31 @@ impl AudioEngine {
                         let cur_gen = self.mailbox.current_generation();
                         self.shared_params
                             .store_gear_with_gen(cur_gen, *new_gear as i32);
-                    } else if !self.sfx.dogring.is_empty() {
-                        let idx = self.next_idx(self.sfx.dogring.len());
-                        let clip = Arc::clone(&self.sfx.dogring[idx]);
-                        self.play_stage_one_shot_bus(
-                            clip,
-                            0.45,
-                            1.0,
-                            0.0,
-                            false,
-                            DistanceBus::Transmission,
-                        );
-                    } else if !self.sfx.gear_changes.is_empty() {
-                        let idx = self.next_idx(self.sfx.gear_changes.len());
-                        let clip = Arc::clone(&self.sfx.gear_changes[idx]);
-                        self.play_stage_one_shot_bus(
-                            clip,
-                            0.42,
-                            1.0,
-                            0.0,
-                            false,
-                            DistanceBus::Transmission,
-                        );
+                    } else if self.last_interior_view {
+                        // Retail `RBR!0x004d34a0` (`rbr_dx_transmission_play_gear_change`):
+                        // interior camera only, `[CAR::TRANSMISSION]` `GearChange1..3` (`0x004d3320`),
+                        // 2D non-attenuated (`DistanceBus::None`, `exterior_origin: false`) on
+                        // `SFX_VOL` (`g_effects`) at `0.9f`. Falls back to `dogring` only if
+                        // `gear_changes` is empty.
+                        let clip_opt = if !self.sfx.gear_changes.is_empty() {
+                            let idx = self.next_idx(self.sfx.gear_changes.len());
+                            Some(Arc::clone(&self.sfx.gear_changes[idx]))
+                        } else if !self.sfx.dogring.is_empty() {
+                            let idx = self.next_idx(self.sfx.dogring.len());
+                            Some(Arc::clone(&self.sfx.dogring[idx]))
+                        } else {
+                            None
+                        };
+                        if let Some(clip) = clip_opt {
+                            self.play_stage_one_shot_bus(
+                                clip,
+                                0.9,
+                                1.0,
+                                0.0,
+                                false,
+                                DistanceBus::None,
+                            );
+                        }
                     }
                 }
                 StageEvent::TurboBlowOff { intensity } => {
@@ -4213,6 +4242,11 @@ fn load_sound_effect_bank(
         .or_else(|| load_dat_clip(dat, "frontend/menuprev.wav"));
     let ui_error = load_clip_opt(&game_root.join("Audio/Frontend/Error.wav"))
         .or_else(|| load_dat_clip(dat, "frontend/error.wav"));
+    let codriver_preview_go = countdown[0]
+        .clone()
+        .or_else(|| load_dat_clip(dat, "game/go.wav"));
+    let codriver_preview_polish_go = load_clip_opt(&game_root.join("Audio/Game/PolishGo.wav"))
+        .or_else(|| load_dat_clip(dat, "game/polishgo.wav"));
 
     SoundEffectBank {
         countdown,
@@ -4249,6 +4283,8 @@ fn load_sound_effect_bank(
         ui_confirm,
         ui_back,
         ui_error,
+        codriver_preview_go,
+        codriver_preview_polish_go,
         split_chime: Arc::new(AudioClip::synth_chime(sample_rate, &[660.0, 990.0], 0.28)),
         finish_chime: Arc::new(AudioClip::synth_chime(
             sample_rate,
@@ -5568,6 +5604,134 @@ mod tests {
         assert!(
             (fe_near / rp_far.max(1e-6) - 1.0).abs() < 0.03,
             "Frontend music must remain unducked at d=10 m (fe={fe_near:.4}, rp_far={rp_far:.4})"
+        );
+    }
+
+    #[test]
+    fn bundle3_audit_p4_p5_p6_codriver_preview_gearchange_and_effects_bus_routing() {
+        let rms = |buf: &[f32]| -> f32 {
+            let e: f64 = buf.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            (e / buf.len().max(1) as f64).sqrt() as f32
+        };
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let mut eng = AudioEngine::new(&root, "Cars/XSARA/XSARA.sgc", true);
+        // Disable FMOD bank so legacy `Effects.ini` + `.eng` paths are tested directly.
+        eng.fmod_oneshots = None;
+
+        // Distinct deterministic clips to prove P-5 selects `gear_changes` over `dogring`.
+        let gear_clip = Arc::new(AudioClip::synth_chime(48_000, &[1200.0], 0.12));
+        let dog_clip = Arc::new(AudioClip::synth_chime(48_000, &[240.0], 0.12));
+        eng.sfx.gear_changes = vec![Arc::clone(&gear_clip)];
+        eng.sfx.dogring = vec![Arc::clone(&dog_clip)];
+        eng.sfx.codriver_preview_go = Some(Arc::new(AudioClip::synth_chime(48_000, &[880.0], 0.12)));
+
+        // 1. P-4 (`0x004ba690`): CODRV_VOL preview routes to `g_codriver` (NOT `g_effects`)!
+        eng.set_vehicle_paused(true);
+        eng.set_mixer_gains(AudioMixerGains {
+            engine: 0.0,
+            tyres: 0.0,
+            effects: 0.0,
+            codriver: 1.0,
+            music: 0.0,
+            replay_music: 0.0,
+            force_in_car_sound: false,
+        });
+        eng.play_codriver_vol_preview(false);
+        let mut buf = vec![0.0f32; 4096 * 2];
+        eng.mix_offline_into(&mut buf, 2);
+        let rms_cd_on = rms(&buf);
+        assert!(
+            rms_cd_on > 0.02,
+            "P-4: CODRV_VOL preview must be audible with effects=0.0, codriver=1.0 (rms={rms_cd_on:.5})"
+        );
+
+        eng.set_mixer_gains(AudioMixerGains {
+            engine: 0.0,
+            tyres: 0.0,
+            effects: 1.0,
+            codriver: 0.0,
+            music: 0.0,
+            replay_music: 0.0,
+            force_in_car_sound: false,
+        });
+        // Settle mixer gain smoother (`smooth_gain_codriver -> 0.0`) before triggering preview.
+        eng.mix_offline_into(&mut buf, 2);
+        eng.play_codriver_vol_preview(false);
+        buf.fill(0.0);
+        eng.mix_offline_into(&mut buf, 2);
+        let rms_cd_off = rms(&buf);
+        assert!(
+            rms_cd_off < 1e-5,
+            "P-4: CODRV_VOL preview must be silent with codriver=0.0, effects=1.0 (rms={rms_cd_off:.5})"
+        );
+
+        // 2. P-5 (`0x004d34a0`): Legacy GearChanged requires interior view, prefers `gear_changes`,
+        //    and routes to `g_effects` (audible with engine=0.0, effects=1.0).
+        eng.set_vehicle_paused(false);
+        eng.set_mixer_gains(AudioMixerGains {
+            engine: 0.0,
+            tyres: 0.0,
+            effects: 1.0,
+            codriver: 0.0,
+            music: 0.0,
+            replay_music: 0.0,
+            force_in_car_sound: false,
+        });
+        let mut silent_veh = VehicleState::default();
+        silent_veh.engine_rpm = 0.0;
+        let idle_in = CarInputs::default();
+        // Exterior view -> baseline ambient only (GearChanged must add zero energy).
+        eng.update_vehicle(&silent_veh, &idle_in, SurfaceType::Gravel, false);
+        eng.mix_offline_into(&mut buf, 2);
+        let rms_ext_base = rms(&buf);
+        eng.handle_stage_events(&[StageEvent::GearChanged {
+            old_gear: 2,
+            new_gear: 3,
+        }]);
+        buf.fill(0.0);
+        eng.mix_offline_into(&mut buf, 2);
+        let rms_ext = rms(&buf);
+        assert!(
+            (rms_ext - rms_ext_base).abs() < 0.002 && rms_ext < 0.005,
+            "P-5: legacy GearChanged must be gated off in exterior camera (base={rms_ext_base:.5}, after={rms_ext:.5})"
+        );
+
+        // Interior view -> audible on `g_effects` even with `engine=0.0`, and plays `gear_changes` (1200 Hz, NOT 240 Hz dogring).
+        eng.update_vehicle(&silent_veh, &idle_in, SurfaceType::Gravel, true);
+        eng.handle_stage_events(&[StageEvent::GearChanged {
+            old_gear: 3,
+            new_gear: 4,
+        }]);
+        buf.fill(0.0);
+        eng.mix_offline_into(&mut buf, 2);
+        let rms_int = rms(&buf);
+        assert!(
+            rms_int > 0.05,
+            "P-5: legacy GearChanged in interior must render on g_effects even with engine=0 (rms={rms_int:.5})"
+        );
+        // Zero-crossing check: 1200 Hz clip has ~5x more zero crossings than 240 Hz dogring!
+        let zc = buf
+            .chunks_exact(2)
+            .map(|c| c[0])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|w| (w[0] <= 0.0 && w[1] > 0.0) || (w[0] >= 0.0 && w[1] < 0.0))
+            .count();
+        assert!(
+            zc > 120,
+            "P-5: GearChanged must play GearChange1..3 (1200 Hz, zc={zc}) instead of Dogring (240 Hz)"
+        );
+
+        // 3. P-6 (`0x01660e10`): ExhaustPop / BlowOffValve / ignition_starter route to `g_effects`,
+        //    so with `engine=0.0, effects=1.0` a BlowOffValve event renders clearly.
+        eng.sfx.bov = vec![Arc::new(AudioClip::synth_chime(48_000, &[600.0], 0.10))];
+        eng.handle_stage_events(&[StageEvent::TurboBlowOff { intensity: 1.0 }]);
+        buf.fill(0.0);
+        eng.mix_offline_into(&mut buf, 2);
+        let rms_bov = rms(&buf);
+        assert!(
+            rms_bov > 0.01,
+            "P-6: BlowOffValve must route to g_effects (0x01660e10), audible with engine=0 (rms={rms_bov:.5})"
         );
     }
 }

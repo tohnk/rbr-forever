@@ -6317,27 +6317,41 @@ impl LauncherMenu {
                         return MenuCommand::None;
                     }
                     CAM_FFB_ROW_CURVE1 => {
-                        self.input_filter.steer_axis.curve_c1 =
-                            ((self.input_filter.steer_axis.curve_c1 * 50.0).round() + dir)
-                                .clamp(0.0, 50.0)
-                                / 50.0;
+                        // Retail `0x0055dfa0` / `0x0055ce40` -> `0x004910c0`: `CURVE1` edits
+                        // cubic slot `curve_c2` (`+0x10`) and normalizes `c1 = 1 - c2 - c3`.
+                        let next = ((self.input_filter.steer_axis.curve_c2 * 50.0).round() + dir)
+                            .clamp(0.0, 50.0)
+                            / 50.0;
+                        self.input_filter.steer_axis.set_curve_coeff(1, next);
+                        self.input_filter.steer_axis.active = true;
+                        self.input_filter.steer_axis.parabolic =
+                            self.input_filter.steer_axis.curve_c2 > 0.0
+                                || self.input_filter.steer_axis.curve_c3 > 0.0;
                     }
                     CAM_FFB_ROW_CURVE2 => {
-                        self.input_filter.steer_axis.curve_c2 =
-                            ((self.input_filter.steer_axis.curve_c2 * 50.0).round() + dir)
-                                .clamp(0.0, 50.0)
-                                / 50.0;
+                        // Retail `0x0055dfa0` / `0x0055ce80` -> `0x004910c0`: `CURVE2` edits
+                        // quintic slot `curve_c3` (`+0x14`) and normalizes `c1 = 1 - c2 - c3`.
+                        let next = ((self.input_filter.steer_axis.curve_c3 * 50.0).round() + dir)
+                            .clamp(0.0, 50.0)
+                            / 50.0;
+                        self.input_filter.steer_axis.set_curve_coeff(2, next);
+                        self.input_filter.steer_axis.active = true;
+                        self.input_filter.steer_axis.parabolic =
+                            self.input_filter.steer_axis.curve_c2 > 0.0
+                                || self.input_filter.steer_axis.curve_c3 > 0.0;
                     }
                     CAM_FFB_ROW_SPDFADE => {
                         self.input_filter.steer_axis.max_speed_fade =
                             ((self.input_filter.steer_axis.max_speed_fade * 50.0).round() + dir)
                                 .clamp(0.0, 50.0)
                                 / 50.0;
+                        self.input_filter.steer_axis.active = true;
                     }
                     CAM_FFB_ROW_FADESPD => {
                         self.input_filter.steer_axis.max_speed_fade_speed =
                             (self.input_filter.steer_axis.max_speed_fade_speed.round() + dir)
                                 .clamp(0.0, 55.5556);
+                        self.input_filter.steer_axis.active = true;
                     }
                     CAM_FFB_ROW_RISERATE => {
                         self.input_filter.steer_digital.rise_rate =
@@ -11008,8 +11022,8 @@ impl LauncherMenu {
                 Some("TEST"),
                 if self.ffb_test_stage_label.is_some() { MenuTone::Good } else { MenuTone::Accent },
             ),
-            row(&self.tr_ui("CURVE1", "STEER CURVE 1"), format!("{:.2}", flt.steer_axis.curve_c1), Some("FLT"), MenuTone::Normal),
-            row(&self.tr_ui("CURVE2", "STEER CURVE 2"), format!("{:.2}", flt.steer_axis.curve_c2), Some("FLT"), MenuTone::Normal),
+            row(&self.tr_ui("CURVE1", "STEER CURVE 1"), format!("{:.2}", flt.steer_axis.curve_c2), Some("FLT"), MenuTone::Normal),
+            row(&self.tr_ui("CURVE2", "STEER CURVE 2"), format!("{:.2}", flt.steer_axis.curve_c3), Some("FLT"), MenuTone::Normal),
             row(&self.tr_ui("I_SPDFADE", "AXIS SPEED FADE"), format!("{:.2}", flt.steer_axis.max_speed_fade), Some("FLT"), MenuTone::Normal),
             row(
                 &self.tr_ui("I_FADESPD", "AXIS FADE SPEED"),
@@ -11418,6 +11432,17 @@ fn load_saved_controls(
         {
             filter.steer_axis.curve_c2 = v.clamp(0.0, 1.0);
         }
+        if let Some(v) = sec.get_f32("axis_curve_c3")
+            && v.is_finite()
+        {
+            filter.steer_axis.curve_c3 = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_bool("axis_active") {
+            filter.steer_axis.active = v;
+        }
+        if let Some(v) = sec.get_bool("axis_parabolic") {
+            filter.steer_axis.parabolic = v;
+        }
         if let Some(v) = sec.get_f32("axis_speed_fade")
             && v.is_finite()
         {
@@ -11588,7 +11613,7 @@ fn save_controls(
         ai_theme_id.trim()
     };
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}",
+        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}",
         locale.ext(),
         safe_theme,
         ai_difficulty_level.min(33),
@@ -11600,6 +11625,9 @@ fn save_controls(
         f.steer_stick.max_speed_fade,
         f.steer_axis.curve_c1,
         f.steer_axis.curve_c2,
+        f.steer_axis.curve_c3,
+        u8::from(f.steer_axis.active),
+        u8::from(f.steer_axis.parabolic),
         f.steer_axis.max_speed_fade,
         f.steer_axis.max_speed_fade_speed,
         u8::from(ffb.enabled),

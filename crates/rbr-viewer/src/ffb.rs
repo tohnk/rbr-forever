@@ -196,6 +196,87 @@ pub fn encode_hid_pid_constant_force(di_magnitude: i32) -> [u8; 4] {
     [0x05, 0x01, lo, hi]
 }
 
+/// Retail `CFFBController` impact jolt & rumble timer state (`RBR!0x00491480` + 2 NGP mass-scaled
+/// `data_patch`es, `0x00491520` `OnTyreNoise`, `0x004918c0` jolt emit, `0x00491930` rumble tick).
+///
+/// Provenance: rbr_sse_non4gb:0x00491480, rbr_sse_non4gb:0x00491520, rbr_sse_non4gb:0x004918c0, rbr_sse_non4gb:0x00491930
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ImpactFfbState {
+    /// Gamepad rumble hold timer (`[ecx+0x38]`, seconds).
+    pub rumble_timer_s: f32,
+    /// Pending one-frame heavy wheel impact jolt (`[ecx+0x70]`, `0.0..=1.0`), cleared on consume.
+    pub heavy_jolt: f32,
+    /// Cooldown preventing consecutive heavy wheel jolts (`[ecx+0x74]`, `0.5 s` after trigger).
+    pub jolt_cooldown_s: f32,
+}
+
+impl ImpactFfbState {
+    /// Retail `CFFBController::OnCarDamage` (`rbr_sse_non4gb:0x00491480`) with NGP 7.5 car-mass
+    /// scaling (`NGP!0x10041489..b4`: `mass_scale = car_mass_kg * 0.000714`):
+    /// - `impulse > 800 * mass_scale`: sets `rumble_timer_s = max(rumble_timer_s, clamp(impulse * 1e-4, 0.2, 0.7))`.
+    /// - `impulse > 4000 * mass_scale && jolt_cooldown_s <= 0.0`: sets
+    ///   `heavy_jolt = clamp((impulse - 4000 * mass_scale) / 7000.0, 0.0, 1.0)` and `jolt_cooldown_s = 0.5`.
+    pub fn on_car_damage(&mut self, impulse_ns: f32, car_mass_kg: f32) {
+        if !impulse_ns.is_finite() || impulse_ns <= 0.0 {
+            return;
+        }
+        let safe_mass = if car_mass_kg.is_finite() && car_mass_kg > 100.0 {
+            car_mass_kg
+        } else {
+            1400.0
+        };
+        let mass_scale = (safe_mass * 0.000_714).max(0.25);
+        let rumble_thresh = 800.0 * mass_scale;
+        if impulse_ns > rumble_thresh {
+            let dur = (impulse_ns * 1.0e-4).clamp(0.2, 0.7);
+            if dur > self.rumble_timer_s {
+                self.rumble_timer_s = dur;
+            }
+        }
+        let jolt_thresh = 4000.0 * mass_scale;
+        if impulse_ns > jolt_thresh && self.jolt_cooldown_s <= 0.0 {
+            self.heavy_jolt = ((impulse_ns - jolt_thresh) / 7000.0).clamp(0.0, 1.0);
+            self.jolt_cooldown_s = 0.5;
+        }
+    }
+
+    /// Retail `CFFBController::OnTyreNoise` (`rbr_sse_non4gb:0x00491520`): front wheels
+    /// (`wheel_idx < 2`) with bump metric `> 2.5` raise `rumble_timer_s` to at least `0.3 s`.
+    pub fn on_tyre_bump(&mut self, wheel_idx: usize, bump_metric: f32) {
+        if wheel_idx < 2 && bump_metric.is_finite() && bump_metric > 2.5 && 0.3 > self.rumble_timer_s
+        {
+            self.rumble_timer_s = 0.3;
+        }
+    }
+
+    /// Advances one frame (`RBR!0x004918c0` + `0x00491930`): consumes and clears `heavy_jolt`,
+    /// decays `rumble_timer_s` & `jolt_cooldown_s`, and returns `(wheel_jolt_01, rumble_hold_gain)`.
+    pub fn step(&mut self, dt_s: f32) -> (f32, f32) {
+        let dt = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        let jolt = self.heavy_jolt;
+        self.heavy_jolt = 0.0;
+        let rumble_gain = if self.rumble_timer_s > 0.0 {
+            self.rumble_timer_s = (self.rumble_timer_s - dt).max(0.0);
+            0.5
+        } else {
+            0.0
+        };
+        if self.jolt_cooldown_s > 0.0 {
+            self.jolt_cooldown_s = (self.jolt_cooldown_s - dt).max(0.0);
+        }
+        (jolt, rumble_gain)
+    }
+
+    /// Clears all pending rumble timers and impact jolts (called on stop/pause/reset).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Trait implemented by native constant-force wheel backends (and mock drivers in unit tests).
 pub trait ConstantForceBackend: Send {
     /// Human-readable hardware device name.
@@ -207,6 +288,9 @@ pub trait ConstantForceBackend: Send {
 
     /// Immediately silences / stops constant-force output (called on pause, focus loss, exit).
     fn stop(&mut self);
+
+    /// Configures hardware autocenter spring (`RBR!0x004cb6f0`, `FF_AUTOCENTER` / `FFPROP_AUTOCENTER`).
+    fn set_autocenter(&mut self, _enabled: bool) {}
 }
 
 struct BackendDriverState {
@@ -453,6 +537,16 @@ impl ConstantForceController {
         }
     }
 
+    /// Applies retail `FF_AUTOCENTER` (`RBR!0x004cb6f0` -> `DIPROP_AUTOCENTER` / `FFPROP_AUTOCENTER`
+    /// / Linux `FF_AUTOCENTER`) to the connected constant-force wheel backend, if present.
+    pub fn set_autocenter(&self, enabled: bool) {
+        if let Some(backend) = &self.backend
+            && let Ok(mut drv) = backend.lock()
+        {
+            drv.backend.set_autocenter(enabled);
+        }
+    }
+
     /// Most recently published signed constant-force magnitude (`-10_000..=+10_000`).
     #[cfg(test)]
     #[must_use]
@@ -580,12 +674,15 @@ mod macos {
     type FnFfCreateDevice = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
     type FnFfReleaseDevice = unsafe extern "C" fn(*mut c_void) -> i32;
     type FnFfSendCommand = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+    type FnFfSetProperty = unsafe extern "C" fn(*mut c_void, u32, *mut c_void) -> i32;
     type FnFfCreateEffect =
         unsafe extern "C" fn(*mut c_void, *const c_void, *mut FfEffect, *mut *mut c_void) -> i32;
     type FnFfReleaseEffect = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
     type FnFfSetParams = unsafe extern "C" fn(*mut c_void, *mut FfEffect, u32) -> i32;
     type FnFfEffectStart = unsafe extern "C" fn(*mut c_void, u32, u32) -> i32;
     type FnFfEffectStop = unsafe extern "C" fn(*mut c_void) -> i32;
+
+    const FFPROP_AUTOCENTER: u32 = 3;
 
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
@@ -612,6 +709,7 @@ mod macos {
         fn_start: FnFfEffectStart,
         fn_stop: FnFfEffectStop,
         fn_send_cmd: FnFfSendCommand,
+        fn_set_prop: Option<FnFfSetProperty>,
         fn_release_effect: FnFfReleaseEffect,
         fn_release_device: FnFfReleaseDevice,
     }
@@ -695,6 +793,8 @@ mod macos {
                     cleanup_libs();
                     return None;
                 };
+                let fn_set_prop =
+                    load_sym::<FnFfSetProperty>(ff, c"FFDeviceSetForceFeedbackProperty");
 
                 let matching = io_matching(c"IOHIDDevice".as_ptr());
                 if matching.is_null() {
@@ -762,6 +862,7 @@ mod macos {
                                     fn_start,
                                     fn_stop,
                                     fn_send_cmd,
+                                    fn_set_prop,
                                     fn_release_effect,
                                     fn_release_device,
                                 });
@@ -846,6 +947,20 @@ mod macos {
                 // SAFETY: `self.effect` is live until `Drop`.
                 let _ = unsafe { (self.fn_stop)(self.effect) };
                 self.started = false;
+            }
+        }
+        fn set_autocenter(&mut self, enabled: bool) {
+            if let Some(f) = self.fn_set_prop {
+                let mut val: u32 = u32::from(enabled);
+                // SAFETY: `self.device` is a valid `FFDeviceObjectReference`; `FFPROP_AUTOCENTER`
+                // takes a pointer to a `UInt32` (`0` = OFF, `1` = ON) per `ForceFeedback.h`.
+                let _ = unsafe {
+                    f(
+                        self.device,
+                        FFPROP_AUTOCENTER,
+                        (&mut val as *mut u32).cast::<c_void>(),
+                    )
+                };
             }
         }
     }
@@ -997,6 +1112,7 @@ mod linux {
     use super::{ConstantForceBackend, compute_linux_ff_level};
 
     const EV_FF: u16 = 0x15;
+    const FF_AUTOCENTER: u16 = 0x61;
     /// `_IOW('E', 0x80, struct ff_effect)` (`0x4030_4580` on 64-bit, `0x402C_4580` on 32-bit).
     const EVIOCSFF: c_ulong =
         0x4000_4580 | ((std::mem::size_of::<FfEffectConstant>() as c_ulong) << 16);
@@ -1120,6 +1236,24 @@ mod linux {
                 self.playing = false;
             }
         }
+
+        fn set_autocenter(&mut self, enabled: bool) {
+            let ev = InputEvent {
+                tv_sec: 0,
+                tv_usec: 0,
+                kind: EV_FF,
+                code: FF_AUTOCENTER,
+                value: if enabled { 0xffff } else { 0 },
+            };
+            // SAFETY: `InputEvent` is a POD C struct matching `struct input_event`.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&ev as *const InputEvent).cast::<u8>(),
+                    std::mem::size_of::<InputEvent>(),
+                )
+            };
+            let _ = self.file.write_all(bytes);
+        }
     }
 
     impl Drop for LinuxEvdevConstantForce {
@@ -1140,6 +1274,7 @@ mod tests {
     struct MockWheel {
         log: Arc<Mutex<Vec<i32>>>,
         stops: Arc<Mutex<usize>>,
+        autocenter: Arc<Mutex<Option<bool>>>,
     }
 
     impl ConstantForceBackend for MockWheel {
@@ -1154,6 +1289,10 @@ mod tests {
 
         fn stop(&mut self) {
             *self.stops.lock().unwrap() += 1;
+        }
+
+        fn set_autocenter(&mut self, enabled: bool) {
+            *self.autocenter.lock().unwrap() = Some(enabled);
         }
     }
 
@@ -1182,6 +1321,7 @@ mod tests {
         let wheel = Box::new(MockWheel {
             log: Arc::clone(&log),
             stops: Arc::clone(&stops),
+            autocenter: Arc::new(Mutex::new(None)),
         });
         let ctrl = ConstantForceController::with_backend(wheel, 500);
         assert!(ctrl.is_connected());
@@ -1250,6 +1390,7 @@ mod tests {
             Box::new(MockWheel {
                 log: Arc::clone(&log_sync),
                 stops: Arc::clone(&stops_sync),
+                autocenter: Arc::new(Mutex::new(None)),
             }),
             0,
         );
@@ -1275,6 +1416,7 @@ mod tests {
             Box::new(MockWheel {
                 log: Arc::clone(&log_low),
                 stops: Arc::clone(&stops_low),
+                autocenter: Arc::new(Mutex::new(None)),
             }),
             30,
         );
@@ -1334,5 +1476,63 @@ mod tests {
         }
         assert!(!seq.is_active());
         assert_eq!(seq.stage(), FfbTestStage::Idle);
+    }
+
+    #[test]
+    fn bundle3_audit_p8_impact_ffb_mass_scaled_0x00491480_tyre_bump_0x00491520_and_autocenter() {
+        // 1. NGP mass-scaled impact thresholds (`car_mass = 1230 kg` -> `mass_scale = 0.87822`).
+        let mut st = ImpactFfbState::default();
+        // Below rumble threshold (`800 * 0.87822 = 702.576 N*s`) -> no rumble.
+        st.on_car_damage(650.0, 1230.0);
+        assert_eq!(st.rumble_timer_s, 0.0);
+        assert_eq!(st.heavy_jolt, 0.0);
+
+        // `750 N*s > 702.576` -> rumble hold timer clamped to `0.2 s` (`750 * 1e-4 = 0.075 -> 0.2`).
+        st.on_car_damage(750.0, 1230.0);
+        assert!((st.rumble_timer_s - 0.2).abs() < 1e-5);
+        assert_eq!(st.heavy_jolt, 0.0);
+
+        // `5000 N*s > 4000 * 0.87822 (3512.88)` -> heavy jolt > 0 and 0.5 s cooldown!
+        st.on_car_damage(5000.0, 1230.0);
+        assert!(st.heavy_jolt > 0.20 && st.heavy_jolt < 0.25);
+        assert!((st.jolt_cooldown_s - 0.5).abs() < 1e-5);
+        assert!((st.rumble_timer_s - 0.5).abs() < 1e-5);
+
+        // First step consumes heavy_jolt (`0x004918c0`) and outputs active rumble gain `0.5`.
+        let (j1, r1) = st.step(0.2);
+        assert!(j1 > 0.20 && (r1 - 0.5).abs() < 1e-5);
+        assert_eq!(st.heavy_jolt, 0.0);
+
+        // Second heavy hit at `t = 0.2 s` (within 0.5 s cooldown) must be suppressed!
+        st.on_car_damage(6000.0, 1230.0);
+        assert_eq!(st.heavy_jolt, 0.0, "0x004914d2: jolt cooldown must suppress repeat within 0.5 s");
+
+        // Advance past remaining 0.3 s cooldown -> next hit fires!
+        let _ = st.step(0.2);
+        let _ = st.step(0.2);
+        st.on_car_damage(6000.0, 1230.0);
+        assert!(st.heavy_jolt > 0.30, "heavy jolt must fire once 0.5 s cooldown elapses");
+
+        // 2. `0x00491520` (`OnTyreNoise`): rear wheel (`idx >= 2`) ignored; front (`idx < 2`) `> 2.5` sets `0.3 s`.
+        st.reset();
+        st.on_tyre_bump(2, 4.0);
+        assert_eq!(st.rumble_timer_s, 0.0);
+        st.on_tyre_bump(0, 2.5);
+        assert_eq!(st.rumble_timer_s, 0.0);
+        st.on_tyre_bump(1, 2.6);
+        assert!((st.rumble_timer_s - 0.3).abs() < 1e-5);
+
+        // 3. `0x004cb6f0` (`FF_AUTOCENTER`): propagates through `ConstantForceController` to backend.
+        let autocenter = Arc::new(Mutex::new(None));
+        let wheel = Box::new(MockWheel {
+            log: Arc::new(Mutex::new(Vec::new())),
+            stops: Arc::new(Mutex::new(0)),
+            autocenter: Arc::clone(&autocenter),
+        });
+        let ctrl = ConstantForceController::with_backend(wheel, 0);
+        ctrl.set_autocenter(true);
+        assert_eq!(*autocenter.lock().unwrap(), Some(true));
+        ctrl.set_autocenter(false);
+        assert_eq!(*autocenter.lock().unwrap(), Some(false));
     }
 }

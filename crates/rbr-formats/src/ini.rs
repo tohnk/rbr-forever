@@ -1432,6 +1432,49 @@ pub struct InputFilterChannelConfig {
 }
 
 impl InputFilterChannelConfig {
+    /// Retail `RBR!0x004910c0` (`rbr_options_input_filter_normalize_curve`) called by Options
+    /// `CURVE1` (`0x0055ce40`, `slot_c2_or_c3 = 1` -> `curve_c2`) and `CURVE2` (`0x0055ce80`,
+    /// `slot_c2_or_c3 = 2` -> `curve_c3`):
+    /// - Clamps `curve_c1`, `curve_c2`, `curve_c3` into `[0.0, 1.0]`.
+    /// - If `curve_c2 + curve_c3 > 1.0`, reduces the *other* curved coefficient to `1.0 - edited`.
+    /// - Recomputes `curve_c1 = 1.0 - curve_c2 - curve_c3` so full lock `f(±1.0) == ±1.0` holds.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004910c0, rbr_sse_non4gb:0x0055ce40, rbr_sse_non4gb:0x0055ce80
+    pub fn set_curve_coeff(&mut self, slot_c2_or_c3: usize, value: f32) {
+        let v = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.curve_c1 = if self.curve_c1.is_finite() {
+            self.curve_c1.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.curve_c2 = if self.curve_c2.is_finite() {
+            self.curve_c2.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.curve_c3 = if self.curve_c3.is_finite() {
+            self.curve_c3.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if slot_c2_or_c3 == 2 {
+            self.curve_c3 = v;
+            if self.curve_c2 + self.curve_c3 > 1.0 {
+                self.curve_c2 = (1.0 - self.curve_c3).clamp(0.0, 1.0);
+            }
+        } else {
+            self.curve_c2 = v;
+            if self.curve_c2 + self.curve_c3 > 1.0 {
+                self.curve_c3 = (1.0 - self.curve_c2).clamp(0.0, 1.0);
+            }
+        }
+        self.curve_c1 = (1.0 - self.curve_c2 - self.curve_c3).clamp(0.0, 1.0);
+    }
+
     /// Exact RBR speed-fade scale factor (`RBR!0x0048a4e0`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0048a4e0
