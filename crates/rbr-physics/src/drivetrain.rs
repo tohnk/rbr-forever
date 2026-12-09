@@ -80,6 +80,9 @@ pub struct VehicleDamageState {
     /// Active-differential hydraulic circuit intact (`[CDrive::CDamage+0x90]`, `RBR!0x00504570`);
     /// when `false`, `CDrive::SetDiffLock` forces all active differential lock pressure to `0.0`.
     pub hydraulics_intact: bool,
+    /// Engine water pump intact (`[CEngine::CDamage+0x48]`, `RBR!0x00518a64`); when `false`,
+    /// thermostat circulation (`0x00518610`) halts completely even above opening temperature.
+    pub water_pump_intact: bool,
     /// Starter motor / battery cranking health in `[0.0, 1.0]` (`NGP.dll!0x100457ab..0x100458d8`).
     pub starter_health: f32,
     /// `true` once deep-water intake ingestion (`water_depth_m > 0.48 m`) has hydrolocked the engine.
@@ -132,6 +135,7 @@ impl Default for VehicleDamageState {
             gearbox_health: 1.0,
             gear_health: [1.0; 10],
             hydraulics_intact: true,
+            water_pump_intact: true,
             starter_health: 1.0,
             hydrolocked: false,
             aero_front_damage: 0,
@@ -291,6 +295,7 @@ impl VehicleDamageState {
         snap.engine.aux_health = eh;
         snap.engine.oil_cooler_damage = unit(self.oil_sump_damage, 0.0);
         snap.engine.radiator_damage = unit(self.radiator_damage, 0.0);
+        snap.engine.water_pump_intact = u32::from(self.water_pump_intact);
         let td = unit(self.turbo_damage, 0.0);
         snap.engine.turbo_boost_damage = td;
         snap.engine.turbo_oil_damage = td;
@@ -476,6 +481,7 @@ impl VehicleDamageState {
             gearbox_health,
             gear_health,
             hydraulics_intact,
+            water_pump_intact: snap.engine.water_pump_intact != 0,
             starter_health: 1.0,
             hydrolocked,
             aero_front_damage,
@@ -1002,6 +1008,492 @@ pub fn compute_gear_grind_pitch(diff_rpm: f32) -> f32 {
     }
 }
 
+/// Specific gas constant for dry air (`[0x438f8000] = 287.0 J/(kg·K)`).
+pub const GAS_R_AIR: f32 = 287.0;
+/// Retail intake & exhaust gas chamber volume (`0x3cf5c28f = 0.03 m³`, `0x0050c188`).
+pub const GAS_CHAMBER_VOLUME_M3: f32 = 0.029_999_999;
+/// Retail initial chamber pressure ratio (`0x3f8b5f46 = 1.08884501`, `NGP!0x1004b3f4`).
+pub const GAS_INIT_PRESSURE_MULT: f32 = 1.088_845;
+/// Polytropic approximation constant `A = 9/7` (`0x00740264 = 0x3fa49249`).
+const GAS_POLY_A: f32 = 1.285_714_3;
+/// Polytropic approximation constant `B = 2/7` (`0x00740268 = 0x3e924925`).
+const GAS_POLY_B: f32 = 0.285_714_3;
+/// Minimum chamber mass/temp/pressure floor on depletion (`0x00795e8c = 1e-5`).
+const GAS_MIN_EPS: f32 = 9.999_999_8e-6;
+/// Enthalpy proxy multiplier `h(T) = 100_000 * T` (`0x0073c9f4`, `0x0052e590`).
+const GAS_ENTHALPY_SCALE: f32 = 100_000.0;
+/// Retail turbocharger rotor angular velocity cap (`0x46a39fe7 = 20,943.9512 rad/s = 200,000 RPM`).
+pub const TURBO_OMEGA_MAX_RAD_S: f32 = 20_943.951;
+/// Retail compressor map speed top (`140,000 RPM = 14,660.7666 rad/s`) used for normalized `turbo_spool`.
+const TURBO_MAP_TOP_RAD_S: f32 = 14_660.767;
+/// Retail compressor map mass-flow scale (`0x3cb95d4e = 0.022627499`, `0x00515f11`).
+const TURBO_COMP_MAP_SCALE: f32 = 0.022_627_5;
+/// Retail turbine map mass-flow scale (`0x3df5c28f = 0.12`, `0x005171a1`).
+const TURBO_TURB_MAP_SCALE: f32 = 0.12;
+/// Retail pressurized coolant specific heat (`4180 J/(kg·K)`, `0x00517b2a`).
+pub const COOLANT_CP_J_KG_K: f32 = 4_180.0;
+/// Retail pressurized coolant boiling point (`0x43ce8000 = 413.0 K = 139.85 °C`, `0x00517b52`, `0x0052e400`).
+pub const COOLANT_BOIL_TEMP_K: f32 = 413.0;
+/// Retail pressurized coolant latent heat of vaporization (`0x4a189680 = 2.5e6 J/kg`, `0x00517b38`, `0x0052e400`).
+pub const COOLANT_LATENT_HEAT_J_KG: f32 = 2_500_000.0;
+/// Retail engine block specific heat (`0x43e10000 = 450.0 J/(kg·K)`, `0x00517b62`).
+pub const ENGINE_BLOCK_CP_J_KG_K: f32 = 450.0;
+/// NGP 7.5 fuel energy scale multiplied by `DissipatedHeatFraction_NGP` (`NGP!0x10185ac8`, `0x005185ae`).
+pub const NGP_COMBUSTION_LHV_J_KG: f32 = 26_433_122.0;
+
+/// NGP 17-knot uniform throttle pressure-drop LUT over `[0.0, 2.0]` (`NGP!0x1004b1b1..0x1004b251`).
+const NGP_THROTTLE_PRESSURE_DROP_LUT: [f32; 17] = [
+    0.0001, 0.005, 0.015, 0.05, 0.1, 0.2, 0.35, 0.55, 0.7, 0.8, 0.875, 0.925, 0.95, 0.97, 0.985,
+    0.995, 1.0,
+];
+
+/// Retail 10×7 compressor map speed lines (`rbr_sse_non4gb:0x00515f11..0x00517000`, `rad/s`).
+const COMP_MAP_SPEEDS: [f32; 10] = [
+    0.0,
+    2_617.994,
+    5_235.988,
+    7_853.982,
+    10_471.976,
+    11_519.174,
+    12_356.932,
+    13_089.97,
+    13_823.008,
+    14_660.767,
+];
+
+/// Retail 10×7 compressor map `(PR, mdot_raw, eff)` entries (`PR` descending; `j == 0` is surge line).
+const COMP_MAP_TABLE: [[(f32, f32, f32); 7]; 10] = [
+    [(1.00, 0.0, 0.50), (0.98, 1.6, 0.50), (0.96, 2.5, 0.50), (0.93, 3.3, 0.50), (0.90, 4.0, 0.50), (0.70, 7.4, 0.50), (0.00, 10.0, 0.50)],
+    [(1.16, 0.8, 0.60), (1.14, 2.3, 0.68), (1.10, 3.3, 0.74), (1.05, 4.5, 0.68), (1.00, 5.3, 0.50), (0.76, 8.0, 0.50), (0.00, 10.0, 0.50)],
+    [(1.28, 1.2, 0.65), (1.26, 3.0, 0.70), (1.23, 4.2, 0.76), (1.15, 5.5, 0.70), (1.09, 6.5, 0.50), (0.83, 8.4, 0.50), (0.00, 10.0, 0.50)],
+    [(1.48, 1.7, 0.68), (1.45, 3.6, 0.70), (1.39, 5.3, 0.76), (1.28, 7.0, 0.70), (1.19, 7.9, 0.50), (0.92, 9.1, 0.50), (0.00, 10.0, 0.50)],
+    [(1.65, 2.0, 0.68), (1.64, 4.3, 0.70), (1.57, 6.3, 0.75), (1.41, 8.1, 0.70), (1.30, 9.0, 0.50), (1.10, 9.7, 0.50), (0.00, 10.0, 0.50)],
+    [(1.85, 2.3, 0.67), (1.83, 5.1, 0.70), (1.71, 7.1, 0.75), (1.53, 8.7, 0.70), (1.40, 9.3, 0.50), (1.20, 9.9, 0.50), (0.00, 10.0, 0.50)],
+    [(2.03, 2.7, 0.67), (2.02, 5.9, 0.69), (1.92, 8.0, 0.74), (1.73, 9.3, 0.69), (1.58, 9.8, 0.50), (1.25, 9.95, 0.50), (0.00, 10.0, 0.50)],
+    [(2.23, 3.5, 0.66), (2.20, 6.7, 0.67), (2.08, 8.3, 0.73), (1.85, 9.7, 0.65), (1.65, 9.9, 0.50), (1.35, 9.95, 0.50), (0.00, 10.0, 0.50)],
+    [(2.41, 4.5, 0.62), (2.38, 7.6, 0.64), (2.29, 8.8, 0.72), (2.08, 9.8, 0.62), (1.70, 9.94, 0.50), (1.45, 9.97, 0.50), (0.00, 10.0, 0.50)],
+    [(2.85, 8.6, 0.50), (2.83, 8.8, 0.55), (2.80, 9.2, 0.60), (2.39, 9.9, 0.55), (1.80, 9.95, 0.50), (1.55, 9.98, 0.50), (0.00, 10.0, 0.50)],
+];
+
+/// Retail 3×7 turbine map speed lines (`rbr_sse_non4gb:0x005171a1..0x005176a7`, `rad/s`).
+const TURB_MAP_SPEEDS: [f32; 3] = [0.0, 4_822.345, 15_707.964];
+
+/// Retail 3×7 turbine map `(PR, mdot_raw, eff)` entries (`PR` ascending).
+const TURB_MAP_TABLE: [[(f32, f32, f32); 7]; 3] = [
+    [(1.00, 0.0, 0.70), (1.05, 0.30, 0.70), (1.30, 0.60, 0.70), (1.85, 0.75, 0.70), (2.65, 0.90, 0.70), (3.70, 0.98, 0.70), (5.00, 1.00, 0.70)],
+    [(1.30, 0.0, 0.70), (1.35, 0.30, 0.70), (1.60, 0.60, 0.70), (2.15, 0.75, 0.70), (2.95, 0.90, 0.70), (4.05, 0.98, 0.70), (5.00, 1.00, 0.70)],
+    [(1.50, 0.0, 0.70), (1.55, 0.30, 0.70), (1.80, 0.60, 0.70), (2.35, 0.75, 0.70), (3.15, 0.90, 0.70), (4.25, 0.98, 0.70), (5.00, 1.00, 0.70)],
+];
+
+/// Retail 16-byte ideal-gas adiabatic chamber (`CEngine::CState + 0x60` intake, `+0x70` exhaust;
+/// `rbr_sse_non4gb:0x0052e4c0..0x0052e8e2`).
+///
+/// Provenance: rbr_sse_non4gb:0x0052e4c0, rbr_sse_non4gb:0x0052e4f0, rbr_sse_non4gb:0x0052e530,
+/// rbr_sse_non4gb:0x0052e560, rbr_sse_non4gb:0x0052e590, rbr_sse_non4gb:0x0052e5a0,
+/// rbr_sse_non4gb:0x0052e5c0, rbr_sse_non4gb:0x0052e5e0, rbr_sse_non4gb:0x0052e630,
+/// rbr_sse_non4gb:0x0052e6d0, rbr_sse_non4gb:0x0052e760, ngp_dll:0x100601c0, ngp_dll:0x100602b0
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GasChamber {
+    pub mass: f32,
+    pub temp: f32,
+    pub pressure: f32,
+    pub volume: f32,
+}
+
+impl GasChamber {
+    /// Initializes a `0.03 m³` gas chamber at `293.15 K` and `p_amb * 1.08884501`
+    /// (`rbr_sse_non4gb:0x0050c188..0x0050c1f2` + `NGP!0x1004b3f4..0x1004b439`).
+    #[must_use]
+    pub fn new_ambient(p_amb_pa: f32) -> Self {
+        let p_amb = if p_amb_pa.is_finite() && p_amb_pa > 1_000.0 {
+            p_amb_pa
+        } else {
+            101_300.0
+        };
+        let mut g = Self {
+            mass: 0.0,
+            temp: 293.15,
+            pressure: p_amb * GAS_INIT_PRESSURE_MULT,
+            volume: GAS_CHAMBER_VOLUME_M3,
+        };
+        g.compute_mass(GAS_R_AIR);
+        g
+    }
+
+    /// `rbr_sse_non4gb:0x0052e4c0`: `V = (T / P) * m * R`.
+    #[inline]
+    pub fn compute_volume(&mut self, r: f32) {
+        if self.pressure != 0.0 {
+            self.volume = (self.temp / self.pressure) * self.mass * r;
+        }
+    }
+
+    /// `rbr_sse_non4gb:0x0052e4f0`: `m = (P * V) / (R * T)`.
+    #[inline]
+    pub fn compute_mass(&mut self, r: f32) {
+        if self.temp != 0.0 {
+            self.mass = (self.pressure * self.volume) / (r * self.temp);
+        }
+    }
+
+    /// `rbr_sse_non4gb:0x0052e530`: `T = (V * P) / (m * R)`.
+    #[inline]
+    pub fn compute_temp(&mut self, r: f32) {
+        if self.mass != 0.0 {
+            self.temp = (self.volume * self.pressure) / (self.mass * r);
+        }
+    }
+
+    /// `rbr_sse_non4gb:0x0052e560`: `P = (T / V) * m * R`.
+    #[inline]
+    pub fn compute_pressure(&mut self, r: f32) {
+        if self.mass != 0.0 && self.volume != 0.0 {
+            self.pressure = (self.temp / self.volume) * self.mass * r;
+        }
+    }
+
+    /// `rbr_sse_non4gb:0x0052e630`: merges an incoming gas parcel adiabatically into this fixed-volume chamber.
+    pub fn add_adiabatic(&mut self, add: GasChamber, r: f32) {
+        let m_new = self.mass + add.mass;
+        if !m_new.is_finite() || m_new <= GAS_MIN_EPS || self.volume <= 0.0 {
+            return;
+        }
+        let v_tot = self.volume + add.volume;
+        if !v_tot.is_finite() || v_tot <= 0.0 {
+            return;
+        }
+        let t_mix = (self.mass * self.temp + add.mass * add.temp) / m_new;
+        let p_mix = (t_mix / v_tot) * m_new * r;
+        let vr = v_tot / self.volume;
+        let p_new = p_mix * fast_pow_1_5(vr);
+        let t_new = (self.volume * p_new) / (m_new * r);
+        if p_new.is_finite() && t_new.is_finite() {
+            self.mass = m_new;
+            self.temp = t_new;
+            self.pressure = p_new;
+        }
+    }
+
+    /// `rbr_sse_non4gb:0x0052e6d0`: adiabatically removes `dm` kg of gas from this chamber.
+    pub fn remove_adiabatic(&mut self, dm: f32, r: f32) {
+        if !dm.is_finite() || dm <= 0.0 {
+            return;
+        }
+        if self.mass > dm {
+            let m_new = self.mass - dm;
+            let alpha = 1.0 / (self.mass / m_new);
+            let p_new = self.pressure * fast_pow_1_5(alpha);
+            let t_new = (self.volume * p_new) / (m_new * r);
+            if p_new.is_finite() && t_new.is_finite() {
+                self.mass = m_new;
+                self.temp = t_new;
+                self.pressure = p_new;
+            }
+        } else {
+            self.mass = GAS_MIN_EPS;
+            self.temp = GAS_MIN_EPS;
+            self.pressure = GAS_MIN_EPS;
+        }
+    }
+
+    /// `rbr_sse_non4gb:0x0052e760` + `NGP!0x100602b0 -> 0x100601c0`: adiabatically discharges
+    /// up to `dm_req` kg against external pressure `p_ext` (live ISA `P_amb`), returning actual
+    /// mass discharged (kg).
+    pub fn discharge_step(&mut self, dm_req: f32, p_ext: f32, r: f32) -> f32 {
+        if !dm_req.is_finite() || dm_req <= 0.0 || !p_ext.is_finite() || p_ext <= 0.0 {
+            return 0.0;
+        }
+        if self.pressure <= p_ext {
+            return 0.0;
+        }
+        let ratio = self.pressure / p_ext;
+        let inv = 1.0 / ratio;
+        let f = 1.0 / (inv * (GAS_POLY_A - GAS_POLY_B * inv));
+        let dm_max = (1.0 - 1.0 / f) * self.mass;
+        if dm_max > dm_req {
+            self.remove_adiabatic(dm_req, r);
+            dm_req
+        } else if dm_max > 0.0 {
+            self.remove_adiabatic(dm_max, r);
+            dm_max
+        } else {
+            0.0
+        }
+    }
+}
+
+/// `rbr_sse_non4gb:0x0052e590`: specific enthalpy proxy `100_000.0 * T`.
+#[inline]
+#[must_use]
+pub fn gas_enthalpy_proxy(temp_k: f32) -> f32 {
+    GAS_ENTHALPY_SCALE * temp_k
+}
+
+/// `rbr_sse_non4gb:0x0052e5a0`: `x^0.25` approximation for `x^((γ-1)/γ)`.
+#[inline]
+#[must_use]
+pub fn fast_pow_quarter(x: f32) -> f32 {
+    if x <= 0.0 || !x.is_finite() {
+        0.0
+    } else {
+        x.sqrt().sqrt()
+    }
+}
+
+/// `rbr_sse_non4gb:0x0052e5c0`: `x^1.5` approximation for `x^γ` (`(x * x) / sqrt(x)`).
+#[inline]
+#[must_use]
+pub fn fast_pow_1_5(x: f32) -> f32 {
+    if x <= 0.0 || !x.is_finite() {
+        0.0
+    } else {
+        (x * x) / x.sqrt()
+    }
+}
+
+/// `rbr_sse_non4gb:0x0052e5e0`: rational `r^(5/7)` approximation for `r^(1/γ)` (`γ = 1.4`).
+#[inline]
+#[must_use]
+pub fn fast_pow_5_7(r: f32) -> f32 {
+    if r <= 0.0 || !r.is_finite() {
+        0.0
+    } else if r < 1.0 {
+        r * (GAS_POLY_A - GAS_POLY_B * r)
+    } else {
+        let inv = 1.0 / r;
+        1.0 / (inv * (GAS_POLY_A - GAS_POLY_B * inv))
+    }
+}
+
+/// `rbr_sse_non4gb:0x0050d7a0`: evaluates a 16-knot `(x, y)` piecewise-linear LUT, clamping flat
+/// at both endpoints.
+///
+/// Provenance: rbr_sse_non4gb:0x0050d7a0
+#[must_use]
+pub fn eval_lut16(lut: &[(f32, f32); 16], x: f32) -> f32 {
+    if !x.is_finite() || x <= lut[0].0 {
+        return lut[0].1;
+    }
+    for i in 1..16 {
+        let (x1, y1) = lut[i];
+        if x <= x1 {
+            let (x0, y0) = lut[i - 1];
+            let span = x1 - x0;
+            if span.abs() <= 1.0e-9 {
+                return y1;
+            }
+            let t = ((x - x0) / span).clamp(0.0, 1.0);
+            return y0 + (y1 - y0) * t;
+        }
+    }
+    lut[15].1
+}
+
+/// `rbr_sse_non4gb:0x0050d580`: evaluates a uniform-grid LUT over `[x_min, x_max]` with flat clamps.
+///
+/// Provenance: rbr_sse_non4gb:0x0050d580
+#[must_use]
+pub fn eval_uniform_lut(lut: &[f32], x: f32, x_min: f32, x_max: f32) -> f32 {
+    if lut.is_empty() {
+        return 0.0;
+    }
+    if lut.len() == 1 || !x.is_finite() || x <= x_min {
+        return lut[0];
+    }
+    if x >= x_max {
+        return lut[lut.len() - 1];
+    }
+    let span = (x_max - x_min).max(1.0e-9);
+    let pos = ((x - x_min) / span) * ((lut.len() - 1) as f32);
+    let idx = (pos.floor() as usize).min(lut.len() - 2);
+    let frac = (pos - idx as f32).clamp(0.0, 1.0);
+    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
+}
+
+/// `rbr_sse_non4gb:0x0050d220`: finds bracketing speed lines `(lo, hi, w_lo, w_hi)` for `omega_t`.
+///
+/// Provenance: rbr_sse_non4gb:0x0050d220
+#[must_use]
+pub fn turbo_map_speed_bracket(speeds: &[f32], omega_t: f32) -> (usize, usize, f32, f32) {
+    let n = speeds.len();
+    debug_assert!(n >= 2);
+    let mut hi = n - 1;
+    for (i, &s) in speeds.iter().enumerate().skip(1) {
+        if s >= omega_t {
+            hi = i;
+            break;
+        }
+    }
+    let lo = hi - 1;
+    let span = (speeds[hi] - speeds[lo]).max(1.0e-6);
+    let w_hi = ((omega_t - speeds[lo]) / span).clamp(0.0, 1.0);
+    let w_lo = 1.0 - w_hi;
+    (lo, hi, w_lo, w_hi)
+}
+
+/// `rbr_sse_non4gb:0x0050ced0`: evaluates the 10×7 retail compressor map, returning
+/// `(mdot_kg_s, efficiency, surge)`.
+///
+/// Provenance: rbr_sse_non4gb:0x0050ced0, rbr_sse_non4gb:0x0050d220
+#[must_use]
+pub fn eval_compressor_map(omega_t: f32, pr_c: f32, comp_coeff: f32) -> (f32, f32, bool) {
+    let (lo, hi, w_lo, w_hi) = turbo_map_speed_bracket(&COMP_MAP_SPEEDS, omega_t.max(0.0));
+    let scale = TURBO_COMP_MAP_SCALE * comp_coeff.max(0.0);
+    let pts_lo = &COMP_MAP_TABLE[lo];
+    let pts_hi = &COMP_MAP_TABLE[hi];
+
+    let pr0 = w_hi * pts_hi[0].0 + w_lo * pts_lo[0].0;
+    if pr_c >= pr0 {
+        let m0 = (w_hi * pts_hi[0].1 + w_lo * pts_lo[0].1) * scale;
+        let e0 = w_hi * pts_hi[0].2 + w_lo * pts_lo[0].2;
+        return (m0, e0.max(0.1), true);
+    }
+
+    let mut prev_pr = pr0;
+    for j in 1..7 {
+        let cur_pr = w_hi * pts_hi[j].0 + w_lo * pts_lo[j].0;
+        if pr_c >= cur_pr || j == 6 {
+            let denom = cur_pr - prev_pr;
+            let t_prev = if denom.abs() > 1.0e-7 {
+                (1.0 - (pr_c - prev_pr) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let t_cur = 1.0 - t_prev;
+            let m_prev = w_hi * pts_hi[j - 1].1 + w_lo * pts_lo[j - 1].1;
+            let m_cur = w_hi * pts_hi[j].1 + w_lo * pts_lo[j].1;
+            let e_prev = w_hi * pts_hi[j - 1].2 + w_lo * pts_lo[j - 1].2;
+            let e_cur = w_hi * pts_hi[j].2 + w_lo * pts_lo[j].2;
+            let mdot = (t_prev * m_prev + t_cur * m_cur) * scale;
+            let eff = (t_prev * e_prev + t_cur * e_cur).max(0.1);
+            return (mdot, eff, false);
+        }
+        prev_pr = cur_pr;
+    }
+    let m_last = (w_hi * pts_hi[6].1 + w_lo * pts_lo[6].1) * scale;
+    let e_last = (w_hi * pts_hi[6].2 + w_lo * pts_lo[6].2).max(0.1);
+    (m_last, e_last, false)
+}
+
+/// `rbr_sse_non4gb:0x0050d090`: evaluates the 3×7 retail turbine map, returning `(mdot_kg_s, efficiency)`.
+///
+/// Provenance: rbr_sse_non4gb:0x0050d090, rbr_sse_non4gb:0x0050d220
+#[must_use]
+pub fn eval_turbine_map(omega_t: f32, pr_t: f32, turb_coeff: f32) -> (f32, f32) {
+    let (lo, hi, w_lo, w_hi) = turbo_map_speed_bracket(&TURB_MAP_SPEEDS, omega_t.max(0.0));
+    let scale = TURBO_TURB_MAP_SCALE * turb_coeff.max(0.0);
+    let pts_lo = &TURB_MAP_TABLE[lo];
+    let pts_hi = &TURB_MAP_TABLE[hi];
+
+    let pr0 = w_hi * pts_hi[0].0 + w_lo * pts_lo[0].0;
+    if pr_t <= pr0 {
+        return (0.0, 0.5);
+    }
+
+    let mut prev_pr = pr0;
+    for j in 1..7 {
+        let cur_pr = w_hi * pts_hi[j].0 + w_lo * pts_lo[j].0;
+        if pr_t <= cur_pr || j == 6 {
+            let denom = cur_pr - prev_pr;
+            let t_prev = if denom.abs() > 1.0e-7 {
+                (1.0 - (pr_t - prev_pr) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let t_cur = 1.0 - t_prev;
+            let m_prev = w_hi * pts_hi[j - 1].1 + w_lo * pts_lo[j - 1].1;
+            let m_cur = w_hi * pts_hi[j].1 + w_lo * pts_lo[j].1;
+            let e_prev = w_hi * pts_hi[j - 1].2 + w_lo * pts_lo[j - 1].2;
+            let e_cur = w_hi * pts_hi[j].2 + w_lo * pts_lo[j].2;
+            let mdot = (t_prev * m_prev + t_cur * m_cur) * scale;
+            let eff = (t_prev * e_prev + t_cur * e_cur).max(0.1);
+            return (mdot, eff);
+        }
+        prev_pr = cur_pr;
+    }
+    let m_last = (w_hi * pts_hi[6].1 + w_lo * pts_lo[6].1) * scale;
+    let e_last = (w_hi * pts_hi[6].2 + w_lo * pts_lo[6].2).max(0.1);
+    (m_last, e_last)
+}
+
+/// `rbr_sse_non4gb:0x0050ebb0`: butterfly throttle plate opening `1 - cos((idle + (1-idle)*t_norm) * π/2)`.
+///
+/// Provenance: rbr_sse_non4gb:0x0050ebb0
+#[inline]
+#[must_use]
+pub fn engine_throttle_opening(throttle: f32, idle_thr: f32) -> f32 {
+    let idle = idle_thr.clamp(0.01, 0.50);
+    let t_norm = ((throttle - idle) / (1.0 - idle).max(1.0e-4)).clamp(0.0, 1.0);
+    let angle = (idle + (1.0 - idle) * t_norm) * std::f32::consts::FRAC_PI_2;
+    (1.0 - angle.cos()).clamp(0.0, 1.0)
+}
+
+/// `rbr_sse_non4gb:0x0050e370`: advances 4-stroke crank angle modulo `4π` (`12.566371 rad`) and
+/// updates `crank_bin = floor(crank_rad * 256 / 4π) & 0xff`, returning any complete `4π` cycles
+/// elapsed during large timesteps.
+///
+/// Provenance: rbr_sse_non4gb:0x0050e370
+pub fn advance_crank_angle(
+    crank_rad: &mut f32,
+    crank_bin: &mut u8,
+    omega_raw: f32,
+    dt: f32,
+) -> u32 {
+    const FOUR_PI: f32 = 2.0 * std::f32::consts::TAU;
+    const BINS_PER_RAD: f32 = 256.0 / FOUR_PI;
+    if !omega_raw.is_finite() || !dt.is_finite() || dt <= 0.0 {
+        return 0;
+    }
+    let d_theta = omega_raw * dt;
+    let full_cycles = if d_theta >= FOUR_PI {
+        (d_theta / FOUR_PI).floor().min(16.0) as u32
+    } else {
+        0
+    };
+    let next = (*crank_rad + d_theta).rem_euclid(FOUR_PI);
+    *crank_rad = if next.is_finite() { next } else { 0.0 };
+    *crank_bin = ((*crank_rad * BINS_PER_RAD).floor() as i32 & 0xff) as u8;
+    full_cycles
+}
+
+/// `rbr_sse_non4gb:0x0052e460`: exact mass-weighted two-parcel coolant fluid mixer.
+///
+/// Provenance: rbr_sse_non4gb:0x0052e460
+#[inline]
+pub fn coolant_fluid_mix(src_m: f32, src_t: f32, dst_m: &mut f32, dst_t: &mut f32) {
+    let m_tot = src_m + *dst_m;
+    if m_tot > 1.0e-6 {
+        *dst_t = (src_m * src_t + *dst_m * *dst_t) / m_tot;
+    } else if src_m > *dst_m {
+        *dst_t = src_t;
+    }
+    *dst_m = m_tot;
+}
+
+/// `rbr_sse_non4gb:0x0052e400`: retail pressurized coolant boil-off at `413.0 K` (`139.85 °C`)
+/// with `c_p = 4180 J/(kg·K)` and `L_vap = 2,500,000 J/kg`.
+///
+/// Returns mass boiled away (kg). Only clamps while liquid remains (`*m > 0.0`) so dry-jacket
+/// passive cooling trajectories (`D2-R3-1`) remain unobstructed.
+///
+/// Provenance: rbr_sse_non4gb:0x0052e400
+#[inline]
+pub fn coolant_boiloff(m: &mut f32, t: &mut f32) -> f32 {
+    if *m > 0.0 && *t > COOLANT_BOIL_TEMP_K {
+        let dm = (*t - COOLANT_BOIL_TEMP_K) * COOLANT_CP_J_KG_K * *m / COOLANT_LATENT_HEAT_J_KG;
+        let rem = *m - dm;
+        *t = COOLANT_BOIL_TEMP_K;
+        if rem < 0.0 {
+            let lost = *m;
+            *m = 0.0;
+            return lost;
+        }
+        *m = rem;
+        return dm;
+    }
+    0.0
+}
+
 /// Persistent per-vehicle powertrain, turbo, shift actuator, brake thermal, and cooling state.
 #[derive(Debug, Clone, Copy)]
 pub struct PowertrainState {
@@ -1012,6 +1504,42 @@ pub struct PowertrainState {
     pub turbo_rpm: f32,
     /// Intake manifold gauge boost pressure above ambient (bar; `0.0` for NA).
     pub boost_bar: f32,
+    /// Adiabatic intake plenum gas chamber (`CEngine::CState + 0x60`, `0.03 m³`).
+    pub intake_chamber: GasChamber,
+    /// Adiabatic pre-turbine exhaust plenum gas chamber (`CEngine::CState + 0x70`, `0.03 m³`).
+    pub exhaust_chamber: GasChamber,
+    /// Turbocharger shaft angular velocity (`[state+0x5c]`, rad/s, `0..20943.9512`).
+    pub turbo_omega: f32,
+    /// Smoothed compressor mass flow (`[state+0x1f0]`, kg/s).
+    pub turbo_comp_flow_smooth: f32,
+    /// Previous-tick turbine mass flow (`[state+0x200]`, kg/s).
+    pub turbo_turb_flow_prev: f32,
+    /// Instantaneous blow-off valve discharge mass flow (`[state+0x48]`, kg/s).
+    pub turbo_bov_flow: f32,
+    /// `true` when the compressor operating point is on/above the surge line (`0x0050ced0`).
+    pub turbo_surge: bool,
+    /// Post-throttle intake manifold pressure (`[state+0x1d8]`, Pa; sensed by BOV).
+    pub intake_manifold_pressure_pa: f32,
+    /// 4-stroke crank angle modulo `4π` (`0x0050e370`, rad).
+    crank_angle_rad: f32,
+    /// Quantized 4-stroke crank bin (`0..255` over `4π`, `0x0050e370`).
+    crank_bin: u8,
+    /// Previous crank bin per cylinder (`phase = [0, 64, 128, 192]`).
+    cyl_prev_bin: [u8; 4],
+    /// Inducted air charge mass per cylinder (kg, initialized to `0.01`, `0x0050c018`).
+    pub cyl_charge_mass_kg: [f32; 4],
+    /// Per-cylinder intake charge pressure (`[cyl+0x24]`, Pa; feeds next exhaust pulse & gasket wear).
+    pub cyl_intake_pressure_pa: [f32; 4],
+    /// Exponentially smoothed engine angular velocity (`0.3 * raw + 0.7 * prev`, `0x00518e20`).
+    omega_smooth: f32,
+    /// Monotonic engine step counter (`[state+0x234]`).
+    engine_step_tick: u32,
+    /// Remaining live radiator liquid coolant mass (kg; leaks when `radiator_damage > 0`, `0x00518610`).
+    pub radiator_coolant_mass_kg: f32,
+    /// Accumulated per-cylinder combustion heat awaiting cooling step (`[state+0x238]`, J).
+    pub combustion_heat_accum_j: f32,
+    /// Instantaneous punctured-radiator coolant leak rate (`[state+0x40]`, kg/s).
+    pub radiator_leak_rate_kg_s: f32,
     /// Clutch slip direction (`-1`, `0` locked, `+1`; `NGP!0x100473b0`).
     pub clutch_slip_dir: i8,
     /// Current effective clutch engagement in `[0.0, 1.0]`.
@@ -1142,11 +1670,30 @@ impl PowertrainState {
         let bf = &cfg.drive.brake_fade;
         let init_brake_k = ((bf.temp_low_k + 2.0 * bf.temp_mid_k) / 3.0).clamp(273.15, 1_200.0);
         let init_cof = evaluate_brake_temp_cof(bf, init_brake_k, 0.0);
+        let idle_omega = cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM;
         Self {
-            engine_omega: cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM,
-            turbo_spool: if cfg.engine.is_turbo { 0.08 } else { 0.0 },
-            turbo_rpm: if cfg.engine.is_turbo { 22_000.0 } else { 0.0 },
+            engine_omega: idle_omega,
+            turbo_spool: 0.0,
+            turbo_rpm: 0.0,
             boost_bar: 0.0,
+            intake_chamber: GasChamber::new_ambient(101_300.0),
+            exhaust_chamber: GasChamber::new_ambient(101_300.0),
+            turbo_omega: 0.0,
+            turbo_comp_flow_smooth: 0.0,
+            turbo_turb_flow_prev: 0.0,
+            turbo_bov_flow: 0.0,
+            turbo_surge: false,
+            intake_manifold_pressure_pa: 101_300.0,
+            crank_angle_rad: 0.0,
+            crank_bin: 0,
+            cyl_prev_bin: [0, 64, 128, 192],
+            cyl_charge_mass_kg: [0.01; 4],
+            cyl_intake_pressure_pa: [0.0; 4],
+            omega_smooth: idle_omega,
+            engine_step_tick: 0,
+            radiator_coolant_mass_kg: cfg.engine.thermal.radiator_coolant_mass_kg.max(0.5),
+            combustion_heat_accum_j: 0.0,
+            radiator_leak_rate_kg_s: 0.0,
             clutch_slip_dir: 0,
             clutch_engagement: 1.0,
             current_gear: 2,
@@ -1224,6 +1771,24 @@ impl PowertrainState {
     /// crunch/backfire flags on Call-for-Help (`reset_to_pose(..., false)`) so stale ALS fuel never
     /// pops at stationary idle after teleport (`D2-R2-3`).
     pub fn reset_transient_exhaust_and_stroke_state(&mut self) {
+        self.intake_chamber = GasChamber::new_ambient(101_300.0);
+        self.exhaust_chamber = GasChamber::new_ambient(101_300.0);
+        self.turbo_omega = 0.0;
+        self.turbo_spool = 0.0;
+        self.turbo_rpm = 0.0;
+        self.boost_bar = 0.0;
+        self.turbo_comp_flow_smooth = 0.0;
+        self.turbo_turb_flow_prev = 0.0;
+        self.turbo_bov_flow = 0.0;
+        self.turbo_surge = false;
+        self.intake_manifold_pressure_pa = 101_300.0;
+        self.crank_angle_rad = 0.0;
+        self.crank_bin = 0;
+        self.cyl_prev_bin = [0, 64, 128, 192];
+        self.cyl_charge_mass_kg = [0.01; 4];
+        self.cyl_intake_pressure_pa = [0.0; 4];
+        self.combustion_heat_accum_j = 0.0;
+        self.radiator_leak_rate_kg_s = 0.0;
         self.unburned_exhaust_fuel = 0.0;
         self.backfire_elapsed_s = 0.0;
         self.backfire_next_roll_s = 0.0;
@@ -2160,70 +2725,332 @@ fn split_axle_torque(
     (axle_torque * 0.5 - transfer, axle_torque * 0.5 + transfer)
 }
 
-/// Evaluates turbocharger rotor spool, wastegate regulation, BOV vent, and ALS pre-spool.
+/// Retail `rbr_sse_non4gb:0x0050e060` (`rbr_turbo_compressor_step`): evaluates the 10×7
+/// compressor map, computes compression work drawn from the rotor (`dE_c <= 0`), and merges
+/// compressed air adiabatically into `intake_chamber` whenever not surging.
 ///
-/// Provenance: rbr_sse_non4gb:0x00517d30
+/// Provenance: rbr_sse_non4gb:0x0050e060, rbr_sse_non4gb:0x0050ced0
+fn step_turbo_compressor(
+    cfg: &CarPhysicsConfig,
+    state: &mut PowertrainState,
+    p_amb: f32,
+    dt: f32,
+) -> f32 {
+    const T_IN: f32 = 293.140_01;
+    let pr_c = (state.intake_chamber.pressure / p_amb.max(1_000.0)).max(0.0);
+    let (mdot_c, eff_c, surge) =
+        eval_compressor_map(state.turbo_omega, pr_c, cfg.engine.turbo.compressor_coeff);
+    state.turbo_surge = surge;
+
+    let (t_out, de_c) = if pr_c > 1.0 {
+        let t_out = T_IN * (1.0 + (fast_pow_quarter(pr_c) - 1.0) / eff_c.max(0.1));
+        let de = (gas_enthalpy_proxy(T_IN) - gas_enthalpy_proxy(t_out)) * mdot_c * dt;
+        (t_out, de)
+    } else {
+        (T_IN * fast_pow_quarter(pr_c), 0.0)
+    };
+
+    if !surge && mdot_c > 0.0 {
+        let mut parcel = GasChamber {
+            mass: mdot_c * dt,
+            temp: t_out,
+            pressure: state.intake_chamber.pressure,
+            volume: 0.0,
+        };
+        parcel.compute_volume(GAS_R_AIR);
+        state.intake_chamber.add_adiabatic(parcel, GAS_R_AIR);
+    }
+    state.turbo_comp_flow_smooth =
+        0.9 * state.turbo_comp_flow_smooth + 0.1 * if surge { 0.0 } else { mdot_c };
+    de_c
+}
+
+/// Retail `rbr_sse_non4gb:0x0050e1f0` (turbine stage, discharging `exhaust_chamber` against live
+/// ISA `p_amb` via `NGP!0x100602b0 -> 0x100601c0 -> 0x0052e760`) returning positive rotor energy
+/// `dE_t >= 0` (J).
+///
+/// Provenance: rbr_sse_non4gb:0x0050e1f0, rbr_sse_non4gb:0x0050d090, rbr_sse_non4gb:0x0052e760,
+/// ngp_dll:0x100601c0, ngp_dll:0x100602b0
+fn step_turbo_turbine(
+    cfg: &CarPhysicsConfig,
+    state: &mut PowertrainState,
+    p_amb: f32,
+    dt: f32,
+) -> f32 {
+    let pr_t = (state.exhaust_chamber.pressure / p_amb.max(1_000.0)).max(0.0);
+    let (mdot_t, eff_t) = eval_turbine_map(state.turbo_omega, pr_t, cfg.engine.turbo.turbine_coeff);
+    let t_exh_before = state.exhaust_chamber.temp;
+    let t_after_exp = if pr_t > 1.0 {
+        fast_pow_quarter(1.0 / pr_t) * t_exh_before
+    } else {
+        t_exh_before
+    };
+    let mdot_blend = 0.99 * mdot_t + 0.01 * state.turbo_turb_flow_prev;
+    let dm_t = state
+        .exhaust_chamber
+        .discharge_step(mdot_blend * dt, p_amb, GAS_R_AIR);
+    state.turbo_turb_flow_prev = if dt > 1.0e-6 { dm_t / dt } else { 0.0 };
+    let t_avg = 0.5 * (t_exh_before + state.exhaust_chamber.temp);
+    (gas_enthalpy_proxy(t_avg) - gas_enthalpy_proxy(t_after_exp)) * dm_t * eff_t
+}
+
+/// Retail `rbr_sse_non4gb:0x00517d30` (`rbr_turbo_energy_step`) with NGP 7.5 1-byte patch
+/// `0x00517ec6` (`0x68 -> 0x78`: wastegate senses pre-turbine `exhaust_chamber.pressure`) and
+/// live ISA `p_amb` (`NGP!0x1004b690`, `0x100602b0`).
+///
+/// Returns legacy `boost_mult` (ignored by `EngineType_NGP & 8 != 0`; scales stock vanilla turbo torque).
+///
+/// Provenance: rbr_sse_non4gb:0x00517d30, rbr_sse_non4gb:0x0050e060, rbr_sse_non4gb:0x0050e1f0,
+/// rbr_sse_non4gb:0x0052e760, ngp_dll:0x1004b690, ngp_dll:0x100602b0
 fn step_turbocharger(
     cfg: &CarPhysicsConfig,
     state: &mut PowertrainState,
     damage: &VehicleDamageState,
-    throttle: f32,
+    p_amb: f32,
     dt: f32,
 ) -> f32 {
     if !cfg.engine.is_turbo {
+        state.turbo_omega = 0.0;
         state.turbo_spool = 0.0;
         state.turbo_rpm = 0.0;
         state.boost_bar = 0.0;
+        state.turbo_bov_flow = 0.0;
+        state.turbo_surge = false;
         return 1.0;
     }
 
-    let rpm = state.engine_omega.abs() * RPM_PER_RAD_PER_SEC;
-    let rpm_norm = ((rpm - 1_400.0) / (cfg.engine.rpm_limit * 0.45 - 1_400.0).max(1_000.0))
-        .clamp(0.0, 1.0);
-    let health = damage.engine_power_multiplier();
-    let leak_scale = (1.0 - 0.65 * damage.turbo_damage.clamp(0.0, 1.0)).max(0.15);
+    let tc = &cfg.engine.turbo;
+    let i_turbo = tc.inertia_kg_m2.max(1.0e-5);
+    let e0 = 0.5 * i_turbo * state.turbo_omega * state.turbo_omega;
 
-    // Exact `RBR!0x0050e470` + `0x0051845e..0x005185fa` + `NGP!0x1004ac30`: redline-scaled
-    // (`r = rpm_limit / 8000`) ALS exhaust afterburn fuel-energy factor and `0.1 * flow * 2.215e6` J
-    // exhaust energy injection (backfire reservoir & LCG pop run in `step_exhaust_backfire`).
-    let als_factor =
-        evaluate_als_afterburn_factor(rpm, cfg.engine.rpm_limit, throttle, damage.is_engine_alive());
-    let redline_scale = (cfg.engine.rpm_limit / 8_000.0).clamp(0.25, 2.5);
-    let als_rpm_base = 2_600.0 * redline_scale;
-    let als_active = cfg.engine.als_enabled && als_factor > 0.0 && rpm > als_rpm_base;
-    let als_floor = if als_active {
-        let rpm_ramp = ((rpm - als_rpm_base) / (1_500.0 * redline_scale)).clamp(0.0, 1.0);
-        let flow = ((rpm / cfg.engine.rpm_limit.max(1_000.0)).clamp(0.0, 1.2)
-            * (0.15 + 0.08 * (als_factor - 1.0).max(0.0))
-            * 0.012)
-            .max(0.0);
-        let energy_inj_j = 0.1 * flow * 2.215e6 * dt;
-        state.als_exhaust_energy_j = (state.als_exhaust_energy_j * (-3.5 * dt).exp() + energy_inj_j)
-            .clamp(0.0, 60_000.0);
-        (0.55 * rpm_ramp * (1.0 + 0.03 * (als_factor - 1.0).max(0.0))).clamp(0.0, 0.72)
+    // 1. BOV + turbo hosing damage leak from `intake_chamber` (`0x00517d71..0x00517e88`).
+    let dp_bov = state.intake_chamber.pressure - state.intake_manifold_pressure_pa;
+    let mdot_bov = if dp_bov > tc.bov_min_pressure_pa && state.intake_chamber.pressure > p_amb {
+        let c_bov = if dp_bov > tc.bov_max_pressure_pa {
+            tc.bov_coeff
+        } else {
+            let span = (tc.bov_max_pressure_pa - tc.bov_min_pressure_pa).max(1.0);
+            ((dp_bov - tc.bov_min_pressure_pa) / span) * tc.bov_coeff
+        };
+        (state.intake_chamber.pressure - p_amb) * c_bov * 0.05
     } else {
-        state.als_exhaust_energy_j *= (-5.0 * dt).exp();
         0.0
     };
-    let target_spool = (throttle * health).max(als_floor).clamp(0.0, 1.0);
+    state.turbo_bov_flow = mdot_bov;
 
-    // Asymmetric spool-up vs throttle-lift BOV vent time constants (faster spool at higher RPM).
-    let tau = if target_spool >= state.turbo_spool {
-        (0.55 - 0.30 * rpm_norm).clamp(0.22, 0.58)
-    } else if als_active {
-        0.45
+    let hosing_dmg = damage.turbo_damage.clamp(0.0, 1.0);
+    let mdot_leak = if hosing_dmg > 0.0 && state.intake_chamber.pressure > p_amb {
+        tc.hosing_damage_loss_coeff * hosing_dmg * (state.intake_chamber.pressure - p_amb) * 0.05
     } else {
-        // Blow-off valve vents excess intake boost rapidly on throttle lift (`0x00517d30` line 66).
-        0.16
+        0.0
     };
-    let alpha = (dt / tau).clamp(0.0, 1.0);
-    state.turbo_spool = (state.turbo_spool + (target_spool - state.turbo_spool) * alpha).clamp(0.0, 1.0);
-    state.turbo_rpm = (18_000.0 + state.turbo_spool * (0.35 + 0.65 * rpm_norm) * 170_000.0).min(200_000.0);
-    state.boost_bar = (state.turbo_spool * (0.25 + 0.75 * rpm_norm) * 1.55 * leak_scale).max(0.0);
+    if mdot_bov + mdot_leak > 0.0 {
+        let _ = state
+            .intake_chamber
+            .discharge_step((mdot_bov + mdot_leak) * dt, p_amb, GAS_R_AIR);
+    }
 
-    // Off-boost transient torque floor (~64%) ramping smoothly to 100% of `Tq_00..15_NGP` at full spool.
-    let boost_mult = (0.64 + 0.36 * state.turbo_spool) * (1.0 - 0.35 * damage.turbo_damage.clamp(0.0, 1.0));
+    // 2. Wastegate discharge from `exhaust_chamber` (`0x00517e88..0x00517f49` + NGP 1-byte patch
+    //    `0x00517ec6: 0x68->0x78` sensing `exhaust_chamber.pressure`).
+    let p_target = eval_lut16(&tc.turbine_backpressure_lut, state.engine_omega.abs());
+    let p_lo = p_target - tc.wg_min_delta_pa;
+    let p_hi = p_target + tc.wg_max_delta_pa;
+    let p_sense = state.exhaust_chamber.pressure;
+    if p_sense > p_lo && state.exhaust_chamber.pressure > p_amb {
+        let c_wg = if p_sense > p_hi {
+            tc.wg_coeff
+        } else {
+            let span = (p_hi - p_lo).max(1.0);
+            ((p_sense - p_lo) / span) * tc.wg_coeff
+        };
+        let mdot_wg = (state.exhaust_chamber.pressure - p_amb) * c_wg * 0.05;
+        let _ = state
+            .exhaust_chamber
+            .discharge_step(mdot_wg * dt, p_amb, GAS_R_AIR);
+    }
+
+    // 3. Compressor stage (`0x0050e060`) and turbine stage (`0x0050e1f0`).
+    let de_c = step_turbo_compressor(cfg, state, p_amb, dt);
+    let de_t = step_turbo_turbine(cfg, state, p_amb, dt);
+
+    // 4. Rotor kinetic energy & angular velocity update (`0x00517fbf..0x0051805f`).
+    let p_fric = tc.friction_square * state.turbo_omega * state.turbo_omega
+        + tc.friction_linear * state.turbo_omega;
+    let e_new = e0 + (de_t + de_c) - p_fric * dt;
+    state.turbo_omega = if e_new.is_finite() && e_new > 0.0 {
+        (2.0 * e_new / i_turbo).sqrt().clamp(0.0, TURBO_OMEGA_MAX_RAD_S)
+    } else {
+        0.0
+    };
+    state.turbo_rpm = state.turbo_omega * RPM_PER_RAD_PER_SEC;
+    state.boost_bar = ((state.intake_chamber.pressure - p_amb) / 100_000.0).max(0.0);
+    state.turbo_spool = (state.turbo_omega / TURBO_MAP_TOP_RAD_S).clamp(0.0, 1.0);
+
+    let boost_mult = (0.64 + 0.36 * state.turbo_spool) * (1.0 - 0.35 * hosing_dmg);
     boost_mult.clamp(0.25, 1.0)
+}
+
+/// Retail `rbr_sse_non4gb:0x005180d0` (`rbr_engine_intake_thermo_step`) & `0x00518d90`
+/// (`rbr_engine_step_cylinder_cycle`): advances the 4-stroke crank angle, pulses exhaust gas
+/// into `exhaust_chamber` on turbo cars, computes butterfly throttle manifold pressure drop,
+/// inducts charge mass from `intake_chamber` (or ISA ambient for NA), accumulates combustion
+/// heat (`m_fuel * DissipatedHeatFraction_NGP * 26_433_122`), feeds ALS/cut unburned exhaust
+/// fuel, and rolls per-cylinder head-gasket overheat wear (`0x0050d870`).
+///
+/// Provenance: rbr_sse_non4gb:0x005180d0, rbr_sse_non4gb:0x00518d90, rbr_sse_non4gb:0x0050e370,
+/// rbr_sse_non4gb:0x0050ebb0, rbr_sse_non4gb:0x0050d580, rbr_sse_non4gb:0x0050d7a0
+#[allow(clippy::too_many_arguments)]
+fn step_engine_intake_thermo(
+    cfg: &CarPhysicsConfig,
+    state: &mut PowertrainState,
+    damage: &mut VehicleDamageState,
+    throttle: f32,
+    engine_running: bool,
+    p_amb: f32,
+    t_amb: f32,
+    rho_amb: f32,
+    dt: f32,
+) {
+    const CYL_PHASES: [u8; 4] = [0, 64, 128, 192];
+    let omega_raw = state.engine_omega.clamp(-1_151.917_4, 1_151.917_4);
+    if state.engine_step_tick == 0 {
+        state.omega_smooth = omega_raw;
+    } else {
+        state.omega_smooth = 0.3 * omega_raw + 0.7 * state.omega_smooth;
+    }
+    state.engine_step_tick = state.engine_step_tick.wrapping_add(1);
+
+    let full_cycles = advance_crank_angle(&mut state.crank_angle_rad, &mut state.crank_bin, omega_raw, dt);
+    if omega_raw <= 0.0 {
+        return;
+    }
+
+    let thr_open = engine_throttle_opening(throttle, cfg.engine.idle_speed_throttle);
+    let v_cyl = cfg.engine.cylinder_volume_m3.max(1.0e-5);
+    let a_inlet = cfg.engine.inlet_pipe_area_m2.max(1.0e-5);
+    let c_inlet = cfg.engine.turbo.inlet_pipe_air_flow_coeff;
+    let idle_omega = cfg.engine.idle_rpm * RAD_PER_SEC_PER_RPM;
+    let firing_min_omega = if cfg.engine.is_ngp_engine {
+        0.75 * idle_omega
+    } else {
+        80.0
+    };
+    let rpm = omega_raw * RPM_PER_RAD_PER_SEC;
+    let redline = cfg.engine.rpm_limit.max(1_000.0);
+    let als_fac = if cfg.engine.als_enabled {
+        evaluate_als_afterburn_factor(rpm, redline, throttle, engine_running)
+    } else {
+        1.0
+    };
+    let q_lhv = cfg.engine.thermal.dissipated_heat_fraction * NGP_COMBUSTION_LHV_J_KG;
+    let dur = cfg.engine.head_gasket_durability.max(1.0);
+
+    for (c, &phase) in CYL_PHASES.iter().enumerate() {
+        let new_bin = state.crank_bin.wrapping_add(phase);
+        let wrapped = new_bin < state.cyl_prev_bin[c];
+        state.cyl_prev_bin[c] = new_bin;
+        let firings = full_cycles + u32::from(wrapped);
+        if firings == 0 {
+            continue;
+        }
+        for _ in 0..firings {
+            // 1. Exhaust pulse injection (`0x0051810f..0x005181e7`, turbo only).
+            let (p_up, t_up) = if cfg.engine.is_turbo {
+                let prev_m = state.cyl_charge_mass_kg[c];
+                let prev_p_in = state.cyl_intake_pressure_pa[c];
+                if prev_m > 0.0 && prev_p_in > 0.0 {
+                    let mut exh_parcel = GasChamber {
+                        mass: prev_m,
+                        temp: 0.0,
+                        pressure: 4.75 * prev_p_in,
+                        volume: v_cyl,
+                    };
+                    exh_parcel.compute_temp(GAS_R_AIR);
+                    state.exhaust_chamber.add_adiabatic(exh_parcel, GAS_R_AIR);
+                }
+                (state.intake_chamber.pressure, state.intake_chamber.temp)
+            } else {
+                (p_amb, t_amb)
+            };
+
+            // 2. Manifold pressure drop & volumetric efficiency (`0x0051824a..0x0051839e`).
+            let ve = eval_lut16(&cfg.engine.volumetric_efficiency_lut, omega_raw).max(0.0);
+            let p_drop = if omega_raw > 0.01 && ve > 0.001 && state.omega_smooth.abs() > 0.01 {
+                let c_sound = (GAS_R_AIR * t_up.max(1.0)).sqrt();
+                let flow_param =
+                    (c_inlet / state.omega_smooth.abs()) * a_inlet * thr_open * c_sound / (v_cyl * ve);
+                eval_uniform_lut(&NGP_THROTTLE_PRESSURE_DROP_LUT, flow_param, 0.0, 2.0)
+            } else {
+                1.0
+            };
+            state.intake_manifold_pressure_pa = p_up * p_drop;
+            let cyl_p_in = p_up * (p_drop * ve);
+            state.cyl_intake_pressure_pa[c] = cyl_p_in;
+
+            // 3. Charge mass inducted (`0x00518387..0x005183fe`).
+            let v_eff = fast_pow_5_7(p_drop * ve) * v_cyl;
+            let dm_cyl = if cfg.engine.is_turbo {
+                let dm = (v_eff / state.intake_chamber.volume.max(1.0e-5)) * state.intake_chamber.mass;
+                state.intake_chamber.remove_adiabatic(dm, GAS_R_AIR);
+                dm
+            } else {
+                v_eff * rho_amb
+            };
+            state.cyl_charge_mass_kg[c] = dm_cyl;
+
+            // 4. Combustion heat release & ALS/cut unburned fuel (`0x0051845e..0x005185fb`).
+            let m_fuel = 0.1 * dm_cyl;
+            let cyl_intact = damage.cylinder_damage[c] < 0.70;
+            let firing = engine_running
+                && state.omega_smooth > firing_min_omega
+                && state.cyl_firing[c]
+                && cyl_intact;
+            if firing {
+                state.combustion_heat_accum_j += m_fuel * q_lhv;
+                if cfg.engine.als_enabled && als_fac > 1.0 {
+                    let m_unburned =
+                        m_fuel * als_fac + if als_fac >= 2.0 { 0.0005 } else { 0.0 };
+                    let extra = (m_unburned - m_fuel).max(0.0);
+                    state.unburned_exhaust_fuel = (state.unburned_exhaust_fuel + extra).min(2.0);
+                    state.als_exhaust_energy_j =
+                        (state.als_exhaust_energy_j + extra * q_lhv).min(60_000.0);
+                }
+                // 5. Per-cylinder head-gasket overheat wear (`0x0050d870`, called at `0x005185fe`):
+                //    `0x0050d6f0(0.95)` writes `cyl.burn = 0.90` on firing (`0.6*0.9 + 0.4 = 0.94`),
+                //    `0.0` on non-firing (`0.40`).
+                let t_block_k = state.engine_temp_k.max(state.engine_coolant_temp_k);
+                if t_block_k > 400.0 && cyl_p_in > 0.0 {
+                    let _ = step_cylinder_gasket_wear(
+                        t_block_k,
+                        0.94 * cyl_p_in,
+                        &mut damage.cylinder_damage[c],
+                        &mut state.cyl_gasket_survival[c],
+                        &mut state.lcg_seed,
+                        dur,
+                    );
+                }
+            } else if engine_running && m_fuel > 0.0 {
+                let m_unburned = m_fuel * als_fac.max(1.0)
+                    + if cfg.engine.als_enabled && als_fac >= 2.0 {
+                        0.0005
+                    } else {
+                        0.0
+                    };
+                state.unburned_exhaust_fuel = (state.unburned_exhaust_fuel + m_unburned).min(2.0);
+                let t_block_k = state.engine_temp_k.max(state.engine_coolant_temp_k);
+                if t_block_k > 400.0 && cyl_p_in > 0.0 {
+                    let _ = step_cylinder_gasket_wear(
+                        t_block_k,
+                        0.40 * cyl_p_in,
+                        &mut damage.cylinder_damage[c],
+                        &mut state.cyl_gasket_survival[c],
+                        &mut state.lcg_seed,
+                        dur,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Evaluates RBR's parallel engine oil gallery hydraulic network, sump oil leakage, oil-starvation
@@ -2318,16 +3145,79 @@ pub fn step_engine_oil_network(
     friction_nm
 }
 
-/// Advances engine block, jacket coolant, thermostat, and radiator cooling ODE (`0x00518890`, `0x00518b20`).
+/// Retail `rbr_sse_non4gb:0x00518610` (`rbr_engine_thermostat_circulation_step`): executes the
+/// two-parcel radiator <-> engine coolant swap via `rbr_coolant_fluid_mix` (`0x0052e460`), losing
+/// `10% * rad_dmg` of returning Parcel B mass whenever radiator mass exceeds
+/// `lerp(m_rad_min, m_rad_hi, 1.0 - rad_dmg)`.
 ///
-/// Provenance: rbr_sse_non4gb:0x00518890, rbr_sse_non4gb:0x00518b20
+/// Provenance: rbr_sse_non4gb:0x00518610, rbr_sse_non4gb:0x0052e460
+pub fn step_thermostat_circulation(
+    cfg: &CarPhysicsConfig,
+    state: &mut PowertrainState,
+    damage: &VehicleDamageState,
+    dt_cool: f32,
+) {
+    let th = &cfg.engine.thermal;
+    let m_eng_max = th.engine_coolant_mass_kg.max(0.1);
+    let m_rad_cap = th.radiator_coolant_mass_kg.max(th.radiator_coolant_mass_max_kg).max(0.5);
+    let m_rad_min = th.radiator_coolant_mass_min_kg.clamp(0.0, m_rad_cap);
+    let m_rad_hi = th.radiator_coolant_mass_max_kg.clamp(m_rad_min + 1.0e-4, m_rad_cap);
+
+    let m_from_rad = (th.water_pump_flow_kg_s * dt_cool)
+        .min(state.radiator_coolant_mass_kg.max(0.0))
+        .min(m_eng_max);
+    let parcel_a_m = m_from_rad;
+    let parcel_a_t = state.radiator_coolant_temp_k;
+    state.radiator_coolant_mass_kg = (state.radiator_coolant_mass_kg - m_from_rad).max(0.0);
+
+    let space = (m_eng_max - state.engine_coolant_mass_kg).max(0.0);
+    let m_from_eng = (m_from_rad - space).clamp(0.0, m_from_rad.min(state.engine_coolant_mass_kg.max(0.0)));
+    let mut parcel_b_m = m_from_eng;
+    let parcel_b_t = state.engine_coolant_temp_k;
+    state.engine_coolant_mass_kg = (state.engine_coolant_mass_kg - m_from_eng).max(0.0);
+
+    // Punctured radiator leak (`0x005186e1..0x005187d0`, `0x0050f010`).
+    let rad_dmg = damage.radiator_damage.clamp(0.0, 1.0);
+    let m_leak_thresh = m_rad_min + (1.0 - rad_dmg) * (m_rad_hi - m_rad_min);
+    if rad_dmg > 0.0 && state.radiator_coolant_mass_kg > m_leak_thresh {
+        state.radiator_leak_rate_kg_s = if dt_cool > 1.0e-6 {
+            (rad_dmg / dt_cool) * m_from_eng
+        } else {
+            0.0
+        };
+        parcel_b_m *= 1.0 - 0.1 * rad_dmg;
+    } else {
+        state.radiator_leak_rate_kg_s = 0.0;
+    }
+
+    coolant_fluid_mix(
+        parcel_a_m,
+        parcel_a_t,
+        &mut state.engine_coolant_mass_kg,
+        &mut state.engine_coolant_temp_k,
+    );
+    coolant_fluid_mix(
+        parcel_b_m,
+        parcel_b_t,
+        &mut state.radiator_coolant_mass_kg,
+        &mut state.radiator_coolant_temp_k,
+    );
+    state.engine_coolant_mass_kg = state.engine_coolant_mass_kg.clamp(0.0, m_eng_max);
+    state.radiator_coolant_mass_kg = state.radiator_coolant_mass_kg.clamp(0.0, m_rad_cap);
+}
+
+/// Retail `rbr_sse_non4gb:0x00518890` (`rbr_engine_cooling_thermostat_radiator`) + `0x00518610`
+/// + `0x0052e460` + `0x0052e400` + `0x00518b20` + `NGP!0x1004d360` (live ISA ambient air).
+///
+/// Provenance: rbr_sse_non4gb:0x00518890, rbr_sse_non4gb:0x00518610, rbr_sse_non4gb:0x0052e460,
+/// rbr_sse_non4gb:0x0052e400, rbr_sse_non4gb:0x00518b20, ngp_dll:0x1004d360
 #[allow(clippy::too_many_arguments)]
 fn step_engine_cooling(
     cfg: &CarPhysicsConfig,
     state: &mut PowertrainState,
     damage: &mut VehicleDamageState,
-    engine_torque_nm: f32,
-    throttle: f32,
+    _engine_torque_nm: f32,
+    _throttle: f32,
     engine_firing: bool,
     car_speed_mps: f32,
     ambient_temp_k: f32,
@@ -2342,142 +3232,92 @@ fn step_engine_cooling(
     } else {
         293.15
     };
-    let oil_fric_nm = state.oil_friction_torque_nm.max(0.0);
-    // Use gross indicated torque (before subtracting overheat piston-seizure friction drag) plus
-    // friction heat dissipation so high-temp seizure friction cannot paradoxically shut off
-    // combustion heating or cylinder gasket loading while still firing at WOT (`D2-R2-1`).
-    let gross_torque_nm = (engine_torque_nm + oil_fric_nm).max(0.0);
-    let q_combustion = if engine_firing {
-        let omega = state.engine_omega.abs();
-        let gross_power_w = gross_torque_nm * omega;
-        let fric_heat_w = oil_fric_nm * omega * 0.25;
-        gross_power_w * th.dissipated_heat_fraction + fric_heat_w + 3_500.0
-    } else {
-        0.0
-    };
+    let q_comb_j = state.combustion_heat_accum_j.max(0.0);
+    state.combustion_heat_accum_j = 0.0;
 
-    // 1. Engine block -> jacket coolant heat transfer (`0x005188a9..0x00518906`, `D2-R2-1`):
-    //    Once jacket coolant boils dry (`<= 0.001 kg`, `0x795e94`), block-to-coolant transfer drops
-    //    to `0` so sustained radiator destruction lets `engine_temp_k` climb into `500–600 K`.
-    let nom_cool_mass = th.engine_coolant_mass_kg.max(0.5);
-    let live_cool_mass = if state.engine_coolant_mass_kg.is_finite() {
-        state.engine_coolant_mass_kg.clamp(0.0, nom_cool_mass)
+    let m_eng_max = th.engine_coolant_mass_kg.max(0.1);
+    let m_rad_cap = th
+        .radiator_coolant_mass_kg
+        .max(th.radiator_coolant_mass_max_kg)
+        .max(0.5);
+    let m_rad_min = th.radiator_coolant_mass_min_kg.clamp(0.0, m_rad_cap);
+    let m_rad_hi = th
+        .radiator_coolant_mass_max_kg
+        .clamp(m_rad_min + 1.0e-4, m_rad_cap);
+
+    // 1. Block -> jacket coolant heat transfer (`0x005188a9..0x00518906`).
+    let eng_cool_m = if state.engine_coolant_mass_kg.is_finite() {
+        state.engine_coolant_mass_kg.clamp(0.0, m_eng_max)
     } else {
-        nom_cool_mass
+        m_eng_max
     };
-    let cool_frac = (live_cool_mass / nom_cool_mass).clamp(0.0, 1.0);
-    let q_eng_to_cool = if live_cool_mass > 0.001 {
-        th.heat_transfer_coeff
+    state.engine_coolant_mass_kg = eng_cool_m;
+    let q_e2c_j = if eng_cool_m > 0.001 {
+        let q = (state.engine_temp_k - state.engine_coolant_temp_k)
+            * th.heat_transfer_coeff
             * th.coolant_duct_area
-            * cool_frac.sqrt()
-            * (state.engine_temp_k - state.engine_coolant_temp_k)
+            * dt;
+        state.engine_coolant_temp_k += q / (COOLANT_CP_J_KG_K * eng_cool_m);
+        q
     } else {
         0.0
     };
-    // Natural air convection off the engine block (~12 W/K): cools an idling/off block back to
-    // ambient while allowing even low-power NA packs (e.g. Fiat 126 ~35 kW) to reach 600 K dry.
-    let q_eng_to_air = 12.0 * (state.engine_temp_k - amb_k);
-    let c_eng = (th.engine_mass_kg * 460.0).max(2_000.0);
-    let c_cool = (live_cool_mass.max(0.25) * 4_180.0).max(1_000.0);
-    let rad_dmg = damage.radiator_damage.clamp(0.0, 1.0);
-    let rad_mass_live = th.radiator_coolant_mass_max_kg
-        + (th.radiator_coolant_mass_min_kg - th.radiator_coolant_mass_max_kg) * rad_dmg;
-    let c_rad = (rad_mass_live.min(th.radiator_coolant_mass_kg.max(th.radiator_coolant_mass_min_kg)) * 4_180.0)
-        .max(1_000.0);
 
-    // 2. Thermostat circulation between engine coolant and radiator (`0x00518890` lines 182-186).
-    let thermo_open =
-        ((state.engine_coolant_temp_k - th.thermostat_open_k) / 10.0).clamp(0.02, 1.0);
-    let q_circ = th.water_pump_flow_kg_s
-        * thermo_open
-        * cool_frac
-        * 4_180.0
-        * (state.engine_coolant_temp_k - state.radiator_coolant_temp_k);
-
-    // 3. Radiator -> ambient air rejection scaled by forward airspeed & radiator health (`0x00518890` line 177).
-    let rad_health = (1.0 - 0.85 * damage.radiator_damage.clamp(0.0, 1.0)).max(0.10);
-    let h_air = th.base_air_cooling + th.velocity_air_cooling * car_speed_mps.abs();
-    let q_rad_to_air =
-        h_air * th.radiator_area * rad_health * (state.radiator_coolant_temp_k - amb_k);
-
-    // Passive ambient cooling on jacket coolant (`D2-R3-1`: negligible vs wet duct transfer, cools
-    // a dry jacket cleanly back toward ambient instead of freezing permanently at ~418 K).
-    let q_cool_to_air = 12.0 * (state.engine_coolant_temp_k - amb_k);
-
+    // 2. Engine block temperature (`0x00518906..0x00518933`, `c_p_eng = 450 J/(kg·K)`),
+    //    preserving tiny `12 W/K` passive ambient loss so dry parked blocks cool cleanly (`D2-R3-1`).
+    let c_eng = (th.engine_mass_kg * ENGINE_BLOCK_CP_J_KG_K).max(2_000.0);
+    let q_eng_to_air_j = 12.0 * (state.engine_temp_k - amb_k) * dt;
     state.engine_temp_k =
-        (state.engine_temp_k + ((q_combustion - q_eng_to_cool - q_eng_to_air) / c_eng) * dt)
-            .clamp(amb_k, 600.0);
-    state.engine_coolant_temp_k =
-        (state.engine_coolant_temp_k + ((q_eng_to_cool - q_circ - q_cool_to_air) / c_cool) * dt)
-            .clamp(amb_k, 480.0);
-    state.radiator_coolant_temp_k =
-        (state.radiator_coolant_temp_k + ((q_circ - q_rad_to_air) / c_rad) * dt).clamp(amb_k, 450.0);
-
-    // Retail jacket coolant boil-off (`rbr_sse_non4gb:0x0052e400`) + punctured-radiator leak:
-    // when liquid coolant remains (`live_cool_mass > 0`) and `T > 393.15 K`, boil off
-    // `m_boil = (T - 393.15) * c_p * m_cool / L_vap` and clamp liquid temperature at `393.15 K`
-    // (`0x52e43c`). Dry jackets (`live_cool_mass == 0`) are not clamped so dry overheat & cooling
-    // trajectories remain physically intact.
-    if live_cool_mass > 0.0 {
-        let mut mass = live_cool_mass;
-        if state.engine_coolant_temp_k > 393.15 {
-            let excess_k = state.engine_coolant_temp_k - 393.15;
-            let m_boil = (excess_k * 4_180.0 * mass) / 2.26e6;
-            mass = (mass - m_boil).max(0.0);
-            state.engine_coolant_temp_k = 393.15;
-        }
-        if rad_dmg > 0.05 && state.engine_coolant_temp_k > 360.0 {
-            mass = (mass - 0.045 * rad_dmg * rad_dmg * dt).max(0.0);
-        }
-        state.engine_coolant_mass_kg = mass;
+        (state.engine_temp_k + (q_comb_j - q_e2c_j - q_eng_to_air_j) / c_eng).clamp(amb_k, 1_200.0);
+    if eng_cool_m <= 0.001 {
+        let q_cool_air_j = 12.0 * (state.engine_coolant_temp_k - amb_k) * dt;
+        state.engine_coolant_temp_k =
+            (state.engine_coolant_temp_k - q_cool_air_j / (0.25 * COOLANT_CP_J_KG_K))
+                .clamp(amb_k, 600.0);
     }
 
-    // 4. Severe overheat damage above 120 °C (`393.15 K`, `RBR!0x00518b20`, `0x0050d870`,
-    //    `NGP.dll!0x100e73a0` `headGasketDurability`). Gated on `engine_firing` so a stalled/parked
-    //    engine never silently bleeds `engine_health` to `0.0` while stopped (`D2-R3-1`).
-    if engine_firing && (state.engine_coolant_temp_k > 393.15 || state.engine_temp_k > 440.0) {
-        let excess = ((state.engine_coolant_temp_k - 393.15).max(state.engine_temp_k - 440.0)) / 40.0;
-        damage.engine_health = (damage.engine_health - excess * 0.025 * dt).clamp(0.0, 1.0);
-    }
-    // `RBR!0x005180d0` (`0x5185fe`) -> `0x0050d870`: roll per-cylinder head-gasket wear once per
-    // 4-stroke combustion event (`rpm / 120` Hz per cylinder) using retail cylinder charge pressure
-    // `(0.6 * burn_frac + 0.4) * p_manifold_pa` (`RBR!0x0050d89f..0x0050d8c1`, `0x00518333..0x00518417`:
-    // ~98 kPa WOT NA to ~280–340 kPa WOT turbo; always below `t_low(400 K) = 405.2 kPa` at normal
-    // temps, and actively blowing head gaskets during dry-block overheat `500–600 K` — `D2-R2-1`).
-    let rpm = state.engine_omega.abs() * RPM_PER_RAD_PER_SEC;
-    if engine_firing && rpm > 100.0 {
-        state.cyl_stroke_accum += (rpm / 120.0) * dt;
-        let strokes = (state.cyl_stroke_accum.floor() as u32).min(4);
-        if strokes > 0 {
-            state.cyl_stroke_accum -= strokes as f32;
-            let t_block_k = state.engine_temp_k.max(state.engine_coolant_temp_k);
-            let thr_01 = if throttle.is_finite() {
-                throttle.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            if t_block_k > 400.0 && thr_01 > 0.05 {
-                let p_atm_pa = 101_325.0f32;
-                let p_manifold_pa =
-                    p_atm_pa * (1.0 + state.boost_bar.max(0.0)) * (0.35 + 0.65 * thr_01);
-                let cyl_charge_pa = (0.6 * 0.95 + 0.4) * p_manifold_pa;
-                let dur = cfg.engine.head_gasket_durability.max(1.0);
-                for _ in 0..strokes {
-                    for c in 0..4 {
-                        let _ = step_cylinder_gasket_wear(
-                            t_block_k,
-                            cyl_charge_pa,
-                            &mut damage.cylinder_damage[c],
-                            &mut state.cyl_gasket_survival[c],
-                            &mut state.lcg_seed,
-                            dur,
-                        );
-                    }
-                }
-            }
-        }
+    // 3. Radiator -> ISA ambient air rejection (`0x00518933..0x00518a64`, `NGP!0x1004d360`).
+    let rad_m = if state.radiator_coolant_mass_kg.is_finite() {
+        state.radiator_coolant_mass_kg.clamp(0.0, m_rad_cap)
     } else {
-        state.cyl_stroke_accum = 0.0;
+        m_rad_cap
+    };
+    state.radiator_coolant_mass_kg = rad_m;
+    if rad_m > 0.001 {
+        let v_fwd = car_speed_mps.max(0.0);
+        let h_air = th.base_air_cooling + th.velocity_air_cooling * v_fwd;
+        let fill = ((rad_m - m_rad_min) / (m_rad_hi - m_rad_min).max(1.0e-4)).clamp(0.0, 1.0);
+        let q_r2a_j = (state.radiator_coolant_temp_k - amb_k) * h_air * (fill * th.radiator_area) * dt;
+        state.radiator_coolant_temp_k = (state.radiator_coolant_temp_k
+            - q_r2a_j / (COOLANT_CP_J_KG_K * rad_m))
+            .clamp(amb_k, 600.0);
+    }
+
+    // 4. Thermostat two-parcel circulation gate (`0x00518a64..0x00518a83` -> `0x00518610`).
+    if state.engine_coolant_temp_k > th.thermostat_open_k && damage.water_pump_intact {
+        step_thermostat_circulation(cfg, state, damage, dt);
+    } else {
+        state.radiator_leak_rate_kg_s = 0.0;
+    }
+
+    // 5. Pressurized coolant boil-off at `413.0 K` / `L_vap = 2.5e6` on BOTH parcels (`0x0052e400`).
+    let _ = coolant_boiloff(
+        &mut state.radiator_coolant_mass_kg,
+        &mut state.radiator_coolant_temp_k,
+    );
+    let _ = coolant_boiloff(
+        &mut state.engine_coolant_mass_kg,
+        &mut state.engine_coolant_temp_k,
+    );
+    state.engine_coolant_temp_k = state.engine_coolant_temp_k.clamp(amb_k, 600.0);
+    state.radiator_coolant_temp_k = state.radiator_coolant_temp_k.clamp(amb_k, 600.0);
+
+    // 6. Severe overheat mechanical health drain (`RBR!0x00518b20`, gated on `engine_firing` so a
+    //    stalled/parked engine never bleeds `engine_health` — `D2-R3-1`).
+    if engine_firing && (state.engine_coolant_temp_k > 393.15 || state.engine_temp_k > 440.0) {
+        let excess =
+            ((state.engine_coolant_temp_k - 393.15).max(state.engine_temp_k - 440.0)) / 40.0;
+        damage.engine_health = (damage.engine_health - excess * 0.025 * dt).clamp(0.0, 1.0);
     }
 }
 
@@ -2504,28 +3344,12 @@ fn step_exhaust_backfire(
         return;
     }
 
-    let rpm = state.engine_omega.abs() * RPM_PER_RAD_PER_SEC;
-    let redline = cfg.engine.rpm_limit.max(1_000.0);
-    let redline_scale = (redline / 8_000.0).clamp(0.25, 2.5);
-    let als_factor = evaluate_als_afterburn_factor(rpm, redline, throttle, true);
-    let als_active = cfg.engine.als_enabled && als_factor > 0.0 && rpm > 2_600.0 * redline_scale;
-
-    // 1. Feed `[eng+0x10]` unburned fuel reservoir from ALS overrun, high-RPM lift, and cut cylinders.
-    if als_active && als_factor > 5.0 && throttle < 0.35 {
-        state.unburned_exhaust_fuel += (als_factor - 4.0) * 0.14 * dt;
-    } else if als_factor > 4.5 && throttle < 0.20 {
-        state.unburned_exhaust_fuel += (als_factor - 4.0) * 0.06 * dt;
-    }
-    let cut_cyls = state.cyl_firing.iter().filter(|&&on| !on).count() as f32;
-    if cut_cyls > 0.0 && throttle > 0.15 {
-        state.unburned_exhaust_fuel += cut_cyls * 0.04 * (rpm / redline).clamp(0.0, 1.2) * dt;
-    }
-    state.unburned_exhaust_fuel = state.unburned_exhaust_fuel.clamp(0.0, 2.0);
-
-    // 2. Exact retail `rbr_sse_non4gb:0x0050e520` backfire pop roll:
-    //    if `fuel > 0.0`: when `elapsed > next_roll`, roll LCG `(seed * 0x02000081 - 0x19dc0be3) % 100001 * 1e-5`,
-    //    increment `next_roll += 0.1`, compare against `min(elapsed * 40.0, 1.0) * min(fuel * 999.9999, 0.9)`,
-    //    and on pop output `intensity = min(fuel * 50.0, 1.0)` and clear `(fuel, elapsed, next_roll)`.
+    // Exact retail `rbr_sse_non4gb:0x0050e520` backfire pop roll:
+    // if `fuel > 0.0`: when `elapsed > next_roll`, roll LCG `(seed * 0x02000081 - 0x19dc0be3) % 100001 * 1e-5`,
+    // increment `next_roll += 0.1`, compare against `min(elapsed * 40.0, 1.0) * min(fuel * 999.9999, 0.9)`,
+    // and on pop output `intensity = min(fuel * 50.0, 1.0)` and clear `(fuel, elapsed, next_roll)`.
+    // (Fuel reservoir `[eng+0x10]` is populated per cylinder firing by `step_engine_intake_thermo` `0x0051845e`.)
+    let _ = (cfg, throttle);
     if state.unburned_exhaust_fuel > 0.0 {
         if state.backfire_elapsed_s > state.backfire_next_roll_s {
             state.lcg_seed = state
@@ -2635,7 +3459,7 @@ pub fn step_powertrain(
         finite_or(input.wheel_omega[3], 0.0),
     ];
 
-    let (isa_temp_k, _pressure_pa, air_density_base) = isa_atmosphere(altitude_m);
+    let (isa_temp_k, pressure_pa, air_density_base) = isa_atmosphere(altitude_m);
     let ambient_temp_k = (isa_temp_k + ambient_offset_k).clamp(243.15, 325.0);
     let air_density = air_density_base * (isa_temp_k / ambient_temp_k);
     let density_ratio = (air_density / NGP_REF_AIR_DENSITY).clamp(0.55, 1.25);
@@ -3041,25 +3865,10 @@ pub fn step_powertrain(
         0.0
     };
 
-    // 4. Turbocharger spool / BOV / ALS ODE (`RBR!0x00517d30`).
+    // 4. Adiabatic turbocharger gas-chamber ODE (`0x00517d30`, `NGP!0x1004b690`, `0x517ec6`),
+    //    rev-limiter mask (`0x00536ee0`), per-cylinder intake/exhaust pulse & combustion heat
+    //    (`0x005180d0`), and exhaust backfire pop roll (`0x0050e520`).
     let engine_running = engine_alive && !state.stalled;
-    let boost_mult = if engine_running {
-        step_turbocharger(cfg, state, damage, throttle, dt)
-    } else {
-        state.turbo_spool = (state.turbo_spool - 2.5 * dt).max(0.0);
-        state.turbo_rpm = state.turbo_spool * 180_000.0;
-        state.boost_bar = 0.0;
-        state.als_exhaust_energy_j = 0.0;
-        0.62
-    };
-
-    // 5. Net flywheel torque (`RBR!0x0050a1e0` caller restores `* 1.05` over `NGP!0x1004b9d0`'s
-    //    `/ 1.05` hook output before applying `DriveTrainLoss_NGP`, and adds starter torque unscaled).
-    let health_mult = if engine_alive {
-        damage.engine_power_multiplier() * water_sputter_mult
-    } else {
-        0.0
-    };
     let torque_cut_active = state.torque_cut_timer_s > 0.0;
     let soft_rev_window = if (cfg.engine.engine_type_ngp & 2) != 0 {
         25.0
@@ -3072,6 +3881,37 @@ pub fn step_powertrain(
         soft_rev_window,
         torque_cut_active,
     );
+    let boost_mult = if cfg.engine.is_turbo {
+        step_turbocharger(cfg, state, damage, pressure_pa, dt)
+    } else {
+        state.turbo_omega = 0.0;
+        state.turbo_spool = 0.0;
+        state.turbo_rpm = 0.0;
+        state.boost_bar = 0.0;
+        state.turbo_bov_flow = 0.0;
+        state.turbo_surge = false;
+        1.0
+    };
+    let air_density_live = pressure_pa / (ambient_temp_k.max(200.0) * GAS_R_AIR);
+    step_engine_intake_thermo(
+        cfg,
+        state,
+        damage,
+        throttle,
+        engine_running,
+        pressure_pa,
+        ambient_temp_k,
+        air_density_live,
+        dt,
+    );
+
+    // 5. Net flywheel torque (`RBR!0x0050a1e0` caller restores `* 1.05` over `NGP!0x1004b9d0`'s
+    //    `/ 1.05` hook output before applying `DriveTrainLoss_NGP`, and adds starter torque unscaled).
+    let health_mult = if engine_alive {
+        damage.engine_power_multiplier() * water_sputter_mult
+    } else {
+        0.0
+    };
     step_exhaust_backfire(cfg, state, engine_running, throttle, dt);
     let engine_torque_nm = if !engine_alive {
         // Dead engine compression drag + oil friction drag.
@@ -3554,7 +4394,11 @@ pub fn step_drivetrain(cfg: &CarPhysicsConfig, input: DrivetrainStepInput) -> Dr
     state.current_gear = input.gear_idx;
     state.target_gear = input.gear_idx;
     if cfg.engine.is_turbo {
+        state.turbo_omega = TURBO_MAP_TOP_RAD_S;
         state.turbo_spool = 1.0;
+        state.turbo_rpm = TURBO_MAP_TOP_RAD_S * RPM_PER_RAD_PER_SEC;
+        state.intake_chamber.pressure = 250_000.0;
+        state.intake_chamber.compute_mass(GAS_R_AIR);
     }
     let mut damage = VehicleDamageState::default();
     step_powertrain(
@@ -3612,6 +4456,7 @@ mod rpl_damage_snapshot_tests {
             gearbox_health: 0.68,
             gear_health: [0.68; 10],
             hydraulics_intact: false,
+            water_pump_intact: true,
             starter_health: 1.0,
             hydrolocked: false,
             aero_front_damage: 2,
@@ -4424,7 +5269,7 @@ mod rpl_damage_snapshot_tests {
                 pt.current_gear = 5;
                 pt.target_gear = 5;
                 pt.gear_engaged = true;
-                let cruise_omega = 5_000.0 * RAD_PER_SEC_PER_RPM;
+                let cruise_omega = 4_000.0 * RAD_PER_SEC_PER_RPM;
                 let mut dmg = VehicleDamageState {
                     radiator_damage: 1.0,
                     ..VehicleDamageState::default()
@@ -4440,8 +5285,8 @@ mod rpl_damage_snapshot_tests {
                     dt: 0.01,
                     ..PowertrainStepInput::default()
                 };
-                for _ in 0..16_000 {
-                    // Keep block alive and RPM steady during controlled 160 s thermal durability soak.
+                for _ in 0..26_000 {
+                    // Keep block alive and RPM steady during controlled 260 s thermal durability soak.
                     dmg.engine_health = 1.0;
                     pt.engine_omega = cruise_omega;
                     step_powertrain(c, &mut pt, &mut dmg, step_in);
@@ -4624,7 +5469,7 @@ mod rpl_damage_snapshot_tests {
     }
 
     #[test]
-    fn stage1b2_l19_coolant_boiloff_clamps_liquid_temp_at_393_15k() {
+    fn stage1b2_l19_coolant_boiloff_clamps_liquid_temp_at_413k() {
         let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
         let cfg = CarPhysicsConfig::from_documents(
             "CoolantBoilTest".into(),
@@ -4637,30 +5482,185 @@ mod rpl_damage_snapshot_tests {
         .unwrap();
         let mut st = PowertrainState::new(&cfg);
         st.engine_omega = 6_000.0 * RAD_PER_SEC_PER_RPM;
-        st.engine_temp_k = 520.0;
-        st.engine_coolant_temp_k = 393.1;
+        st.engine_temp_k = 540.0;
+        st.engine_coolant_temp_k = 412.9;
         st.engine_coolant_mass_kg = 2.0;
+        st.radiator_coolant_temp_k = 412.0;
         let mut dmg = VehicleDamageState {
             radiator_damage: 0.9,
+            water_pump_intact: false,
             ..VehicleDamageState::default()
         };
         for _ in 0..10 {
-            st.engine_temp_k = 520.0;
-            step_engine_cooling(&cfg, &mut st, &mut dmg, 250_000.0, 293.15, true, 1.0, 5.0, 0.1);
+            st.engine_temp_k = 540.0;
+            step_engine_cooling(&cfg, &mut st, &mut dmg, 0.0, 1.0, true, 5.0, 293.15, 0.1);
             assert!(
                 st.engine_coolant_mass_kg > 0.5,
                 "expected liquid coolant remaining during short boil test"
             );
             assert!(
-                st.engine_coolant_temp_k <= 393.15 + 1e-4,
-                "RBR!0x0052e400 must clamp liquid coolant temp at 393.15 K while liquid remains, got {}",
+                st.engine_coolant_temp_k <= COOLANT_BOIL_TEMP_K + 1e-4,
+                "RBR!0x0052e400 must clamp liquid coolant temp at 413.0 K while liquid remains, got {}",
                 st.engine_coolant_temp_k
             );
         }
         assert!(
             st.engine_coolant_mass_kg < 1.99,
-            "excess heat above 393.15 K must boil off liquid coolant mass (got {})",
+            "excess heat above 413.0 K must boil off liquid coolant mass (got {})",
             st.engine_coolant_mass_kg
+        );
+        // Verify exact latent heat ratio (L_vap = 2.5e6, c_p = 4180): 10 K excess on 2.0 kg boils 0.03344 kg.
+        let mut m = 2.0f32;
+        let mut t = 423.0f32;
+        let dm = coolant_boiloff(&mut m, &mut t);
+        assert!((t - 413.0).abs() < 1e-5);
+        assert!((dm - (10.0 * 4180.0 * 2.0 / 2_500_000.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn ngp_torque_curve_skips_trailing_zero_knots_and_clamps_high_end_on_ds3_r3_max() {
+        let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let ds3_dir = game_root.join("Physics/Citroen DS3 R3-MAX");
+        if !ds3_dir.is_dir() {
+            return;
+        }
+        let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&game_root).unwrap();
+        let cfg = CarPhysicsConfig::load(
+            &vfs,
+            "Citroen DS3 R3-MAX",
+            &rbr_formats::vfs::CarPhysicsSource::Directory(ds3_dir),
+            crate::surface::StageSurface::Tarmac,
+        )
+        .unwrap();
+        // `Citroen DS3 R3-MAX`: MaxTorque_NGP = 430 Nm, RPMLimit = 6800, last positive knot =
+        // (6300 RPM, 0.565 = 242.95 Nm), followed by trailing (7000 RPM, 0.0) skipped by NGP!0x1004afb2.
+        let tq_6300 = cfg.engine.sample_full_torque_nm(6_300.0);
+        let tq_6800 = cfg.engine.sample_full_torque_nm(6_800.0);
+        let tq_7500 = cfg.engine.sample_full_torque_nm(7_500.0);
+        assert!(
+            (tq_6300 - 242.95).abs() < 0.5,
+            "expected ~242.95 Nm at 6300 RPM, got {tq_6300}"
+        );
+        assert!(
+            (tq_6800 - tq_6300).abs() < 0.5 && tq_6800 > 240.0,
+            "NGP!0x1004a7f0 + 0x1004afb2 must flat-clamp DS3 R3-MAX at 6800 RPM to ~242.95 Nm (not 69.41 Nm!), got {tq_6800}"
+        );
+        assert!(
+            (tq_7500 - tq_6300).abs() < 0.5,
+            "NGP!0x1004a814 must flat-clamp past final knot to y.last(), got {tq_7500}"
+        );
+    }
+
+    #[test]
+    fn adiabatic_turbo_ode_matches_c3_wrc_wot_spool_wastegate_and_bov() {
+        let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let c3_dir = game_root.join("Physics/Citroen C3 WRC 2017");
+        if !c3_dir.is_dir() {
+            return;
+        }
+        let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&game_root).unwrap();
+        let cfg = CarPhysicsConfig::load(
+            &vfs,
+            "Citroen C3 WRC 2017",
+            &rbr_formats::vfs::CarPhysicsSource::Directory(c3_dir),
+            crate::surface::StageSurface::Gravel,
+        )
+        .unwrap();
+        let mut st = PowertrainState::new(&cfg);
+        let mut dmg = VehicleDamageState::default();
+        let dt = 1.0 / 300.0;
+        let omega = 4_200.0 * RAD_PER_SEC_PER_RPM;
+        let w_om = omega / cfg.drive.total_ratio(4).max(1.0);
+        let mut inp = PowertrainStepInput {
+            wheel_omega: [w_om; 4],
+            car_speed_mps: 25.0,
+            throttle: 1.0,
+            clutch: 0.0,
+            auto_clutch: true,
+            dt,
+            ..PowertrainStepInput::default()
+        };
+        // 0.8 s WOT spool @ 4200 RPM -> ~+1.49 bar; settle to 2.0 s -> clean ~+1.59 bar without surge (NGP 0x517ec6).
+        for _ in 0..240 {
+            st.engine_omega = omega;
+            let _ = step_powertrain(&cfg, &mut st, &mut dmg, inp);
+        }
+        assert!(
+            st.boost_bar > 1.20 && st.boost_bar < 1.85,
+            "expected C3 WRC 0.8 s WOT spool in (1.20, 1.85) bar, got boost={:.3} bar",
+            st.boost_bar
+        );
+        for _ in 0..360 {
+            st.engine_omega = omega;
+            let _ = step_powertrain(&cfg, &mut st, &mut dmg, inp);
+        }
+        assert!(
+            st.boost_bar > 1.35 && st.boost_bar < 1.85 && !st.turbo_surge,
+            "expected C3 WRC steady WOT boost in (1.35, 1.85) bar without surge (NGP 0x517ec6), got boost={:.3} bar surge={}",
+            st.boost_bar,
+            st.turbo_surge
+        );
+        let boost_before_lift = st.boost_bar;
+
+        // Throttle lift 1.0 -> 0.0: BOV must open (`turbo_bov_flow > 0.2 kg/s`) and vent boost rapidly.
+        inp.throttle = 0.0;
+        let mut peak_bov = 0.0f32;
+        for _ in 0..60 {
+            st.engine_omega = omega;
+            let _ = step_powertrain(&cfg, &mut st, &mut dmg, inp);
+            peak_bov = peak_bov.max(st.turbo_bov_flow);
+        }
+        assert!(
+            peak_bov > 0.20,
+            "expected BOV opening flow > 0.20 kg/s on throttle lift, got {peak_bov:.4}"
+        );
+        assert!(
+            st.boost_bar < boost_before_lift * 0.55,
+            "expected BOV to rapidly vent boost on throttle lift (before={boost_before_lift:.3}, after={:.3})",
+            st.boost_bar
+        );
+    }
+
+    #[test]
+    fn two_parcel_thermostat_mixer_and_water_pump_gate() {
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "ThermoMixTest".into(),
+            crate::surface::StageSurface::Gravel,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut st = PowertrainState::new(&cfg);
+        let dmg_ok = VehicleDamageState::default();
+        st.engine_coolant_mass_kg = cfg.engine.thermal.engine_coolant_mass_kg;
+        st.engine_coolant_temp_k = 380.0;
+        st.radiator_coolant_mass_kg = cfg.engine.thermal.radiator_coolant_mass_kg;
+        st.radiator_coolant_temp_k = 340.0;
+        let total_mass_before = st.engine_coolant_mass_kg + st.radiator_coolant_mass_kg;
+        let total_enthalpy_before = st.engine_coolant_mass_kg * st.engine_coolant_temp_k
+            + st.radiator_coolant_mass_kg * st.radiator_coolant_temp_k;
+        step_thermostat_circulation(&cfg, &mut st, &dmg_ok, 0.1);
+        let total_mass_after = st.engine_coolant_mass_kg + st.radiator_coolant_mass_kg;
+        let total_enthalpy_after = st.engine_coolant_mass_kg * st.engine_coolant_temp_k
+            + st.radiator_coolant_mass_kg * st.radiator_coolant_temp_k;
+        assert!((total_mass_after - total_mass_before).abs() < 1e-4);
+        assert!((total_enthalpy_after - total_enthalpy_before).abs() < 1e-2);
+        assert!(st.engine_coolant_temp_k < 380.0 && st.radiator_coolant_temp_k > 340.0);
+
+        // Damaged radiator loses 10% * rad_dmg of returning parcel mass (`0x00518610`).
+        let dmg_leak = VehicleDamageState {
+            radiator_damage: 1.0,
+            ..VehicleDamageState::default()
+        };
+        let mass_pre_leak = st.engine_coolant_mass_kg + st.radiator_coolant_mass_kg;
+        step_thermostat_circulation(&cfg, &mut st, &dmg_leak, 0.1);
+        assert!(
+            st.engine_coolant_mass_kg + st.radiator_coolant_mass_kg < mass_pre_leak - 1e-3
+                && st.radiator_leak_rate_kg_s > 0.0,
+            "damaged radiator must leak 10% * rad_dmg of returning coolant mass"
         );
     }
 }

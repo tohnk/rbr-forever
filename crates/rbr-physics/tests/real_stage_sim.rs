@@ -899,18 +899,26 @@ fn ngp_turbo_spool_als_and_na_response() {
         "NA engine must deliver immediate torque without boost lag (early={na_early:.1}, late={na_late:.1})"
     );
 
-    // 2. Off-throttle ALS spool retention: ALS-on retains substantially more spool than ALS-off.
+    // 2. Off-throttle lift response (`RBR!0x0050e470`/`0x0051845e`/`0x0050e520` + `0x00517d30`):
+    //    retail/NGP ALS injects unburned exhaust fuel above `(3500 + 0.4 * 4500) * rpm_limit / 8000`
+    //    driving stochastic backfire pops (`[state+0x3c]`) while the BOV vents intake pressure.
     let mut pt_no_als = pt_turbo;
     wrc_als.engine.als_enabled = false;
     let mut wrc_with_als = wrc_als.clone();
     wrc_with_als.engine.als_enabled = true;
     let mut dmg_a = rbr_physics::VehicleDamageState::default();
     let mut dmg_b = rbr_physics::VehicleDamageState::default();
+    let boost_at_lift = pt_turbo.boost_bar;
+    let lift_omega = 6_200.0 * rbr_physics::drivetrain::RAD_PER_SEC_PER_RPM;
+    let lift_wheel_w = lift_omega / wrc_als.drive.total_ratio(4).max(1.0);
+    let mut als_pops = 0u32;
+    let mut no_als_pops = 0u32;
+    let mut peak_bov = 0.0f32;
     for _ in 0..180 {
-        pt_turbo.engine_omega = test_omega;
-        pt_no_als.engine_omega = test_omega;
+        pt_turbo.engine_omega = lift_omega;
+        pt_no_als.engine_omega = lift_omega;
         let inp = rbr_physics::PowertrainStepInput {
-            wheel_omega: [wheel_w; 4],
+            wheel_omega: [lift_wheel_w; 4],
             car_speed_mps: 25.0,
             altitude_m: 0.0,
             throttle: 0.0,
@@ -923,12 +931,22 @@ fn ngp_turbo_spool_als_and_na_response() {
         };
         let _ = rbr_physics::step_powertrain(&wrc_with_als, &mut pt_turbo, &mut dmg_a, inp);
         let _ = rbr_physics::step_powertrain(&wrc_als, &mut pt_no_als, &mut dmg_b, inp);
+        if pt_turbo.als_backfire_active {
+            als_pops += 1;
+        }
+        if pt_no_als.als_backfire_active {
+            no_als_pops += 1;
+        }
+        peak_bov = peak_bov.max(pt_turbo.turbo_bov_flow);
     }
     assert!(
-        pt_turbo.turbo_spool > pt_no_als.turbo_spool + 0.15,
-        "ALS off-throttle must hold much higher spool ({:.3}) than non-ALS ({:.3})",
-        pt_turbo.turbo_spool,
-        pt_no_als.turbo_spool
+        peak_bov > 0.20 && pt_turbo.boost_bar < boost_at_lift * 0.35,
+        "throttle lift must trigger BOV discharge (peak_bov={peak_bov:.3} kg/s) and vent boost ({boost_at_lift:.2} -> {:.2} bar)",
+        pt_turbo.boost_bar
+    );
+    assert!(
+        als_pops > no_als_pops,
+        "retail ALS must produce exhaust backfire pops on throttle lift (als_pops={als_pops}, no_als_pops={no_als_pops})"
     );
 }
 
@@ -1245,7 +1263,8 @@ fn ngp_dogbox_shift_actuator_torque_cut_cooling_damage_and_tyre_thermal() {
         dmg_ov.engine_health
     );
 
-    // 3. Engine cooling ODE (`RBR!0x00518890`): damaged radiator runs hotter than intact radiator.
+    // 3. Two-parcel thermostat & radiator ODE (`RBR!0x00518890`, `0x00518610`): damaged radiator
+    //    leaks returning coolant mass and runs hotter than an intact radiator over a 20 s soak.
     let mut pt_cool_ok = rbr_physics::PowertrainState::new(&wrc);
     let mut pt_cool_bad = rbr_physics::PowertrainState::new(&wrc);
     let mut dmg_ok = rbr_physics::VehicleDamageState::default();
@@ -1255,7 +1274,7 @@ fn ngp_dogbox_shift_actuator_torque_cut_cooling_damage_and_tyre_thermal() {
     };
     let cruise_omega = 5_500.0 * rbr_physics::drivetrain::RAD_PER_SEC_PER_RPM;
     let wheel_w = cruise_omega / wrc.drive.total_ratio(4).max(1.0);
-    for _ in 0..3_000 {
+    for _ in 0..6_000 {
         pt_cool_ok.engine_omega = cruise_omega;
         pt_cool_bad.engine_omega = cruise_omega;
         let inp = rbr_physics::PowertrainStepInput {
@@ -1275,10 +1294,13 @@ fn ngp_dogbox_shift_actuator_torque_cut_cooling_damage_and_tyre_thermal() {
     }
     assert!(
         pt_cool_ok.engine_temp_k > pt_cool_ok.engine_coolant_temp_k
-            && pt_cool_bad.radiator_coolant_temp_k > pt_cool_ok.radiator_coolant_temp_k + 3.0,
-        "damaged radiator ({:.1} K) must run hotter than intact radiator ({:.1} K), engine_temp={:.1} K",
+            && pt_cool_bad.radiator_coolant_temp_k > pt_cool_ok.radiator_coolant_temp_k + 3.0
+            && pt_cool_bad.radiator_coolant_mass_kg < pt_cool_ok.radiator_coolant_mass_kg - 1.5,
+        "damaged radiator ({:.1} K, {:.2} kg) must leak coolant and run hotter than intact radiator ({:.1} K, {:.2} kg), engine_temp={:.1} K",
         pt_cool_bad.radiator_coolant_temp_k,
+        pt_cool_bad.radiator_coolant_mass_kg,
         pt_cool_ok.radiator_coolant_temp_k,
+        pt_cool_ok.radiator_coolant_mass_kg,
         pt_cool_ok.engine_temp_k
     );
 
@@ -2825,10 +2847,10 @@ fn p4p3_clutch_thermal_wear_gearbox_crunch_hydrolock_and_weather_wetness() {
     pt_oh.engine_coolant_mass_kg = 0.0;
     pt_oh.engine_coolant_temp_k = 415.0;
     pt_oh.engine_temp_k = 600.0;
-    for _ in 0..30_000 {
+    for _ in 0..60_000 {
         dmg_oh.engine_health = 1.0;
         pt_oh.engine_temp_k = 600.0;
-        pt_oh.engine_omega = 5_500.0 * RAD_PER_SEC_PER_RPM;
+        pt_oh.engine_omega = 4_200.0 * RAD_PER_SEC_PER_RPM;
         let _ = step_powertrain(
             &turbo_cfg,
             &mut pt_oh,
@@ -2836,7 +2858,7 @@ fn p4p3_clutch_thermal_wear_gearbox_crunch_hydrolock_and_weather_wetness() {
             PowertrainStepInput {
                 wheel_omega: [40.0; 4],
                 car_speed_mps: 14.0,
-                throttle: 0.9,
+                throttle: 1.0,
                 auto_clutch: true,
                 dt,
                 ..PowertrainStepInput::default()
