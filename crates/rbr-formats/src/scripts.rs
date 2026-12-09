@@ -1756,8 +1756,10 @@ mod tests {
             .get_script("pirelli", "load_first_driver.lua")
             .expect("load_first_driver.lua");
         let mut rt = LuaScriptRuntime::new();
-        let mut host = RecordingLuaHost::default();
-        host.rally_places = [5, 2, 1, 14]; // DriverID=5 -> Team=2, SecDriver=1 -> driver_2_1
+        let mut host = RecordingLuaHost {
+            rally_places: [5, 2, 1, 14], // DriverID=5 -> Team=2, SecDriver=1 -> driver_2_1
+            ..Default::default()
+        };
         rt.load_script_with_host(&startup_src, &mut host).unwrap();
         rt.load_script_with_host(fd_src, &mut host).unwrap();
         let _ = rt.call("Load", &[LuaValue::Number(0.0)], &mut host).unwrap();

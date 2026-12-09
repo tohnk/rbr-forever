@@ -720,15 +720,26 @@ impl WindscreenRenderer {
             }
             let new_l = point_blade_side([b.u, b.v], left_pivot, cur_blade_ang, x_scale);
             let new_r = point_blade_side([b.u, b.v], right_pivot, cur_blade_ang, x_scale);
-            if blade_moved || input.wipers_active {
-                if (new_l != b.side_left
-                    && point_in_wiper_band([b.u, b.v], left_pivot, LEFT_WIPER_R_MIN, LEFT_WIPER_R_MAX, x_scale))
+            if (blade_moved || input.wipers_active)
+                && ((new_l != b.side_left
+                    && point_in_wiper_band(
+                        [b.u, b.v],
+                        left_pivot,
+                        LEFT_WIPER_R_MIN,
+                        LEFT_WIPER_R_MAX,
+                        x_scale,
+                    ))
                     || (new_r != b.side_right
-                        && point_in_wiper_band([b.u, b.v], right_pivot, RIGHT_WIPER_R_MIN, RIGHT_WIPER_R_MAX, x_scale))
-                {
-                    bugs_wiped += 1;
-                    return false;
-                }
+                        && point_in_wiper_band(
+                            [b.u, b.v],
+                            right_pivot,
+                            RIGHT_WIPER_R_MIN,
+                            RIGHT_WIPER_R_MAX,
+                            x_scale,
+                        )))
+            {
+                bugs_wiped += 1;
+                return false;
             }
             b.side_left = new_l;
             b.side_right = new_r;
@@ -1208,6 +1219,7 @@ fn push_uv_quad(
 ///
 /// Provenance: rbr_sse_non4gb:0x005f7040
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn eval_camera_lens_dirt_rate(
     precip_intensity: f32,
     wheel_pos_r: glam::Vec3,

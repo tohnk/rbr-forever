@@ -1584,9 +1584,7 @@ fn save_bmp_rgb24(path: &Path, width: u32, height: u32, rgba: &[u8]) -> std::io:
             out.push(rgba[p + 1]); // G
             out.push(rgba[p]); // R
         }
-        for _ in 0..pad {
-            out.push(0);
-        }
+        out.resize(out.len() + pad, 0);
     }
     fs::write(path, &out)
 }
@@ -11935,7 +11933,7 @@ impl ViewerApp {
                     .as_ref()
                     .map(SchoolTriggerSession::hud_objective_prompt);
                 if let Some(rig) = self.rig.as_mut() {
-                    renderer.set_part2d_config(rig.part2d_config.clone());
+                    renderer.set_part2d_config(rig.part2d_config);
                     renderer.set_skidmark_table(rig.skidmark_table.clone());
                     renderer.set_dls_stage_emitters(rig.dls_emitters.clone());
                     if !rig.dls_start_anims_fired {

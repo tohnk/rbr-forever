@@ -13117,6 +13117,41 @@ fn min_turning_radius_m(pts: &[([f32; 3], f32)], raw_lo: usize, raw_hi: usize) -
     min_r
 }
 
+fn build_trophy_cabinet_from_menu_state(
+    school_medals: &[u8; 17],
+    records: &StageRecordBook,
+    campaign: Option<&RallyCampaign>,
+) -> TrophyCabinetState {
+    let mut completed_ids: Vec<u32> = Vec::new();
+    let mut record_ids: Vec<u32> = Vec::new();
+    for spec in records.records.keys() {
+        let tid = parse_track_id_from_spec(spec);
+        if tid > 0 {
+            completed_ids.push(tid);
+            record_ids.push(tid);
+        }
+    }
+    let mut rally_best_pos = [None; 6];
+    let mut season_best_pos = [None; 3];
+    if let Some(camp) = campaign
+        && camp.rally_finished
+    {
+        let pos = camp.player_position().min(15) as u8;
+        if camp.rally_index < 6 {
+            rally_best_pos[camp.rally_index] = Some(pos);
+        }
+        let tier_idx = usize::from(camp.season_tier.saturating_sub(1)).min(2);
+        season_best_pos[tier_idx] = Some(pos);
+    }
+    TrophyCabinetState::from_progress(
+        school_medals,
+        &completed_ids,
+        &record_ids,
+        &rally_best_pos,
+        &season_best_pos,
+    )
+}
+
 #[cfg(test)]
 mod stage_minimap_tests {
     use std::path::PathBuf;
@@ -14707,39 +14742,4 @@ mod stage_minimap_tests {
         }
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }
-}
-
-fn build_trophy_cabinet_from_menu_state(
-    school_medals: &[u8; 17],
-    records: &StageRecordBook,
-    campaign: Option<&RallyCampaign>,
-) -> TrophyCabinetState {
-    let mut completed_ids: Vec<u32> = Vec::new();
-    let mut record_ids: Vec<u32> = Vec::new();
-    for spec in records.records.keys() {
-        let tid = parse_track_id_from_spec(spec);
-        if tid > 0 {
-            completed_ids.push(tid);
-            record_ids.push(tid);
-        }
-    }
-    let mut rally_best_pos = [None; 6];
-    let mut season_best_pos = [None; 3];
-    if let Some(camp) = campaign
-        && camp.rally_finished
-    {
-        let pos = camp.player_position().min(15) as u8;
-        if camp.rally_index < 6 {
-            rally_best_pos[camp.rally_index] = Some(pos);
-        }
-        let tier_idx = usize::from(camp.season_tier.saturating_sub(1)).min(2);
-        season_best_pos[tier_idx] = Some(pos);
-    }
-    TrophyCabinetState::from_progress(
-        school_medals,
-        &completed_ids,
-        &record_ids,
-        &rally_best_pos,
-        &season_best_pos,
-    )
 }

@@ -25,7 +25,7 @@ pub const RBR_TRACKIR_PROFILE_ID: u16 = 3401; // 0x0d49
 pub const RBR_TRACKIR_DATA_MASK: u16 = 0x0006;
 
 /// Retail maximum head-tracking yaw angle (`PI / 4 = 45°`, `0x004cd610`, `[0x7349e4]`).
-pub const RETAIL_TRACKIR_MAX_YAW_RAD: f32 = 0.785_398_2;
+pub const RETAIL_TRACKIR_MAX_YAW_RAD: f32 = std::f32::consts::FRAC_PI_4;
 /// Retail maximum head-tracking pitch angle (`10°`, `0x004cd610`, `[0x7349e0]`).
 pub const RETAIL_TRACKIR_MAX_PITCH_RAD: f32 = 0.174_532_94;
 
@@ -71,6 +71,7 @@ impl HeadPose {
 ///
 /// Provenance: rbr_sse_non4gb:0x004cd750
 #[must_use]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn scale_np_raw_yaw_pitch(raw_yaw: f32, raw_pitch: f32) -> (f32, f32) {
     let ny = if raw_yaw.is_finite() {
         (raw_yaw * 8.138_683e-5_f32).clamp(-1.0, 1.0)
@@ -78,7 +79,7 @@ pub fn scale_np_raw_yaw_pitch(raw_yaw: f32, raw_pitch: f32) -> (f32, f32) {
         0.0
     };
     let np = if raw_pitch.is_finite() {
-        (raw_pitch * 0.000_122_070_312_5_f32).clamp(-1.0, 1.0)
+        (raw_pitch * (1.0_f32 / 8192.0)).clamp(-1.0, 1.0)
     } else {
         0.0
     };

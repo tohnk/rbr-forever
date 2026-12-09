@@ -2602,10 +2602,10 @@ impl CarPhysicsConfig {
         }
     }
 
-    /// Retail 127-iteration coupled 4-corner static equilibrium solver matching `RBR!0x004903d0`
-    /// + `0x0048f680` + `0x0048f0f0` (car-local -> world) + `0x0048f1d0` + `0x0048f350` (NGP patch
-    /// at `0x0048f3b2` -> `0.075f` relaxation step and `0x004906f2` -> `127` max iterations) +
-    /// `0x0048ed00` + `0x0048e990` (Newton-Schulz orthonormalization) + `0x0048ec30..0x0048ecf6`
+    /// Retail 127-iteration coupled 4-corner static equilibrium solver matching `RBR!0x004903d0`,
+    /// `0x0048f680`, `0x0048f0f0` (car-local -> world), `0x0048f1d0`, `0x0048f350` (NGP patch
+    /// at `0x0048f3b2` -> `0.075f` relaxation step and `0x004906f2` -> `127` max iterations),
+    /// `0x0048ed00` + `0x0048e990` (Newton-Schulz orthonormalization), and `0x0048ec30..0x0048ecf6`
     /// with NGP's Toe sign fix (`NGP!DAT_10161a18 = -57.295776`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0048f680, rbr_sse_non4gb:0x0048f0f0, rbr_sse_non4gb:0x0048f1d0, rbr_sse_non4gb:0x0048f350, rbr_sse_non4gb:0x0048ed00, rbr_sse_non4gb:0x0048e990, rbr_sse_non4gb:0x004903d0, rbr_sse_non4gb:0x0048ec30, rbr_sse_non4gb:0x0048ec60, rbr_sse_non4gb:0x0048eca0, rbr_sse_non4gb:0x0048ece0

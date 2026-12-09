@@ -1862,7 +1862,7 @@ mod tests {
             }
             let reparsed = BinaryRbrProfile::parse(&mutated.encode()).expect("reparse mutated");
             assert_eq!(reparsed.player_camera_modes[0], 5);
-            assert_eq!(reparsed.display.unwrap().metric_units, false);
+            assert!(!reparsed.display.unwrap().metric_units);
         }
 
         // 3. Bit-for-bit 500-byte round-trip of shipped `pfMULLIGATAWNY.acm` (`PAMA` v0x300)!

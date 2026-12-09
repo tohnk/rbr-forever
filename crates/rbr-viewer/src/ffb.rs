@@ -1083,7 +1083,8 @@ mod windows {
             &self.name
         }
 
-        fn set_constant_force(&mut self, magnitude_di: i32) {
+        fn set_constant_force(&mut self, magnitude_di: i32) -> bool {
+            const E_ACCESSDENIED: i32 = -2147024891; // 0x80070005 (DIERR_OTHERAPPHASPRIO)
             let clamped = magnitude_di.clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX);
             let mut axis = self.axis_id;
             let mut dir = 0i32;
@@ -1119,14 +1120,25 @@ mod windows {
             if hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED {
                 let acq: FnDevVoid = unsafe { vtable_fn(self.device, 7) };
                 let start: FnEffStart = unsafe { vtable_fn(self.effect, 7) };
-                unsafe {
-                    let _ = acq(self.device);
-                    let _ = set_params(self.effect, &eff, DIEP_RETAIL_SET_START);
-                    let _ = start(self.effect, 1, 0);
+                let hr_acq = unsafe { acq(self.device) };
+                if hr_acq >= 0 {
+                    let hr_set = unsafe { set_params(self.effect, &eff, DIEP_RETAIL_SET_START) };
+                    let _ = unsafe { start(self.effect, 1, 0) };
+                    self.playing = hr_set >= 0;
+                    return hr_set >= 0 || hr_set == E_ACCESSDENIED;
                 }
+                self.playing = false;
+                // Preserve device across temporary focus loss (`DIERR_OTHERAPPHASPRIO` / `NOTACQUIRED`).
+                return hr_acq == E_ACCESSDENIED
+                    || hr_acq == DIERR_INPUTLOST
+                    || hr_acq == DIERR_NOTACQUIRED;
+            }
+            if hr >= 0 {
                 self.playing = true;
-            } else if hr >= 0 {
-                self.playing = true;
+                true
+            } else {
+                self.playing = false;
+                hr == E_ACCESSDENIED
             }
         }
 

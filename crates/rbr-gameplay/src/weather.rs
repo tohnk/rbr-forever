@@ -157,8 +157,8 @@ impl DynamicWeatherDaemon {
                 let tid = u8::try_from(self.track_id).ok();
                 let mut matches = Vec::new();
                 if let Some(tid) = tid {
-                    for i in 0..RETAIL_WEATHER_TABLE.len() {
-                        if RETAIL_WEATHER_TABLE[i].0 == tid
+                    for (i, entry) in RETAIL_WEATHER_TABLE.iter().enumerate() {
+                        if entry.0 == tid
                             && let Some(row) = retail_weather_row(i as u16)
                         {
                             matches.push(row);
