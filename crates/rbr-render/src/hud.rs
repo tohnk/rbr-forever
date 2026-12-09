@@ -4575,7 +4575,7 @@ fn draw_stage_results_overlay_localized(
         let bul_hdr = truncate_hud_text_to_width(&locale.results_bulletins_header, 1.35 * s, col_w);
         b.text_shadow(lx, y, &bul_hdr, 1.35 * s, srgb(248, 166, 48, 1.0));
         y += 22.0 * s;
-        for b_line in res.bulletins.iter().take(4) {
+        for b_line in res.bulletins.iter().take(7) {
             if y + 18.0 * s > py + ph - 42.0 * s {
                 break;
             }

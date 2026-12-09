@@ -1,0 +1,92 @@
+# Accumulated Ghidra-Unindexed Function, Callback & Jump-Table Seed VAs
+# Format: <artifact_id> <hex_va> <kind> <source_bundle> # <verified role / how referenced>
+#
+# Collected from binary disassembly (objdump -d -M intel) during Stage 1D Bundles 1-2.
+# Feed these seeds (combined with a .reloc-filtered linear-sweep/pointer-table pass) into
+# the planned post-Bundle-3 Ghidra headless re-export so previously invisible pointer-table
+# callbacks and unindexed gap functions become first-class entries in functions / index.sqlite.
+
+# ==============================================================================
+# Stage 1D Bundle 1 — CCarDamageHandler 29-Case Callbacks & Helpers (28 VAs)
+# ==============================================================================
+rbr_sse_non4gb 0x004ec630 func bundle1 # CCarDamageHandler::UnscaleDamageImpulse (unscales difficulty scale for cases 8 & 27)
+rbr_sse_non4gb 0x004ec660 func bundle1 # CCarDamageHandler case 0 callback (radiator puncture, diff>=2, cap 0.6/0.9)
+rbr_sse_non4gb 0x004ec720 func bundle1 # CCarDamageHandler case 3 callback (turbo hosing damage)
+rbr_sse_non4gb 0x004ec820 func bundle1 # CCarDamageHandler case 11 callback (starter motor break, diff>=2)
+rbr_sse_non4gb 0x004ec890 func bundle1 # CCarDamageHandler case 14 callback (engine oil pump wear, diff>=2)
+rbr_sse_non4gb 0x004ec930 func bundle1 # CCarDamageHandler case 15 callback (water pump break, diff>=2)
+rbr_sse_non4gb 0x004ec9a0 func bundle1 # CCarDamageHandler case 13 callback (brake hydraulic circuit break)
+rbr_sse_non4gb 0x004ecaa0 func bundle1 # CCarDamageHandler case 7 callback (hinged panel detach if unlocked)
+rbr_sse_non4gb 0x004ecb20 func bundle1 # CCarDamageHandler case 8 callback (hinged panel unlock, unscales via 0x004ec630)
+rbr_sse_non4gb 0x004ecbb0 func bundle1 # CCarDamageHandler case 19 callback (front headlight glass lamp bank +0x3b60)
+rbr_sse_non4gb 0x004ecc30 func bundle1 # CCarDamageHandler case 20 callback (front headlight bulb lamp bank +0x3b40)
+rbr_sse_non4gb 0x004eccb0 func bundle1 # CCarDamageHandler case 28 callback (rear reverse lamp bank +0x3ba0)
+rbr_sse_non4gb 0x004ecd30 func bundle1 # CCarDamageHandler case 21 callback (rear tail/brake lamp bank +0x3b80)
+rbr_sse_non4gb 0x004ecdb0 func bundle1 # CCarDamageHandler case 22 callback (rear lamp bank 2 +0x3bc0)
+rbr_sse_non4gb 0x004ece30 func bundle1 # CCarDamageHandler case 24 callback (front auxiliary/extra lamp bank +0x3be0)
+rbr_sse_non4gb 0x004eceb0 func bundle1 # CCarDamageHandler case 16 callback (clutch health clamp 0.30, diff>=2)
+rbr_sse_non4gb 0x004ecf20 func bundle1 # CCarDamageHandler case 17 callback (corner driveshaft break LF/RF/LB/RB)
+rbr_sse_non4gb 0x004ecfa0 func bundle1 # CCarDamageHandler case 5 callback (4-segment windshield break, diff>=2)
+rbr_sse_non4gb 0x004ecfe0 func bundle1 # CCarDamageHandler case 6 callback (5-segment windshield break)
+rbr_sse_non4gb 0x004ed020 func bundle1 # CCarDamageHandler case 1 callback (gearbox oil loss, diff>=2, floor 0.4/0.0)
+rbr_sse_non4gb 0x004ed0f0 func bundle1 # CCarDamageHandler case 26 callback (active diff hydraulics break)
+rbr_sse_non4gb 0x004ed160 func bundle1 # CCarDamageHandler case 25 callback (oil cooler damage, diff>=2)
+rbr_sse_non4gb 0x004ed200 func bundle1 # CCarDamageHandler case 27 callback (mounted panel 2-stage loosen/detach, unscales)
+rbr_sse_non4gb 0x004ed2f0 func bundle1 # CCarDamageHandler case 9 callback (no-op stub)
+rbr_sse_non4gb 0x004ed300 func bundle1 # CCarDamageHandler case 12 callback (no-op stub bound to zone 10)
+rbr_sse_non4gb 0x004ef450 func bundle1 # CCarDamageHandler::InitCatastrophicWeights (sets 0.5 default + 11 zones=1.0)
+rbr_sse_non4gb 0x004ef5f0 func bundle1 # CCarDamageHandler case 2 callback (sequential gear actuator break + speech 8 + ring 0x02)
+rbr_sse_non4gb 0x004ef898 jtab bundle1 # 29-entry switch jump table inside rbr_car_damage_zone_bind_component_by_id (0x004ef720)
+
+# ==============================================================================
+# Stage 1D Bundle 2 — Service Park & NGP CreateProxy (11 VAs)
+# ==============================================================================
+rbr_sse_non4gb 0x005afec0 func bundle2 # CRepairManager::FindNodeByPhysicsId (linear scan stride 0x54, gap 0x005afeb7..0x005aff00)
+rbr_sse_non4gb 0x005aff70 func bundle2 # CRepairManager helper ctor zeroing this+0 (gap 0x005aff68..0x005affb0)
+rbr_sse_non4gb 0x005b0090 func bundle2 # CRepairPartTree child list helper (gap 0x005b0083..0x005b0130)
+rbr_sse_non4gb 0x005b0808 jtab bundle2 # 4-entry phase switch jump table inside CRepairPartTree unmount tick (0x005b06f0)
+rbr_sse_non4gb 0x005b0c90 func bundle2 # SP_MANADV qsort priority comparator (passed to qsort at 0x005b1a59; NGP 36B patch at 0x005b0c94)
+rbr_sse_non4gb 0x005b1560 func bundle2 # CRepairManager total time accumulator helper (gap 0x005b1553..0x005b15d0)
+rbr_sse_non4gb 0x005c5530 func bundle2 # CServiceParkTimerUI zero-order confirm modal callback (popup 0x26 at 0x005c5a59 -> 0x005cf330)
+ngp_dll        0x10008294 jtab bundle2 # 4-entry driveline catch-up trigger switch jump table (0x15..0x18 inside ngp_dll:0x10007fa0)
+ngp_dll        0x1009e070 func bundle2 # CreateProxy proxy vtable 0x10161c74[1] method
+ngp_dll        0x1009e0d0 func bundle2 # CreateProxy proxy vtable 0x10161c74[5] method
+ngp_dll        0x1009e150 func bundle2 # CreateProxy proxy vtable 0x10161c74[2] method (sole entry into 0x100addb0 -> 0x100ad6d0 NGP Service Park)
+
+# ==============================================================================
+# Stage 1D Bundle 2 — Season, HotSeat & AI Simulator (20 VAs)
+# ==============================================================================
+rbr_sse_non4gb 0x005ae080 func bundle2 # Rally summary grid renderer helper (inside 0x005ade80 UI cluster; calls 0x005d2a20, 0x005d0100)
+rbr_sse_non4gb 0x005c8a20 func bundle2 # CAIData::LoadAccidentStringsForRally(filename, rally_idx) (called by 0x005ca740 for 6 rallies)
+rbr_sse_non4gb 0x005c8ae0 func bundle2 # CAIData::ResetDriversFromTemplate (0xd4 stride memcpy)
+rbr_sse_non4gb 0x005c8b10 func bundle2 # CAIData::ResetTeamsFromTemplate (0xe8 stride memcpy)
+rbr_sse_non4gb 0x005c8b40 func bundle2 # CAIData::ResetCarsFromTemplate (0x94 stride memcpy)
+rbr_sse_non4gb 0x005ca740 func bundle2 # CAIData::LoadAllRallyAccidentStrings (loads Misc/ai/acci{aust,brit,finl,fran,jap,usa}.ini)
+rbr_sse_non4gb 0x005cbb50 func bundle2 # CAIAccidentStrings::ctor (0x0c bytes, called by 0x005c8a20)
+rbr_sse_non4gb 0x005cc580 func bundle2 # CAIAccidentStrings::ParseFromStream (reads 30 bstrings keys, called by 0x005c8a20)
+rbr_sse_non4gb 0x005ccec0 func bundle2 # CAICar damage getter helper
+rbr_sse_non4gb 0x005cd280 func bundle2 # CAIDriver::ClearInjuriesLe3 (clears dur <= 3; 0 callers, dead code)
+rbr_sse_non4gb 0x005cd2d0 func bundle2 # CAIDriver::ClearInjuriesLe4 (clears dur <= 4; 0 callers, dead code)
+rbr_sse_non4gb 0x005cfe00 func bundle2 # CSeason small accessor helper
+rbr_sse_non4gb 0x005cfe30 func bundle2 # CSeason::ResetAllAICarsDamage (loops cars calling 0x005ccde0)
+rbr_sse_non4gb 0x005d2260 func bundle2 # CSeason::SortSeasonPointsStandings(out, teams_flag) (descending stable jae)
+rbr_sse_non4gb 0x005d3800 func bundle2 # CSeason::BuildNextStageSchedule (WRC reverse running order + SS1/SS3 20m & SS4 40m Service Parks)
+rbr_sse_non4gb 0x005d5a10 func bundle2 # Debug fast-forward rally simulator (600s/180s/420s dummy times, called by 0x005d5b40)
+rbr_sse_non4gb 0x005d5b40 func bundle2 # Debug fast-forward rally wrapper (0 callers, dead debug code)
+rbr_sse_non4gb 0x005d5b70 func bundle2 # CSeason debug helper stub (0 callers)
+rbr_sse_non4gb 0x005d5b90 func bundle2 # CSeason debug helper stub (0 callers)
+rbr_sse_non4gb 0x005d5bc0 func bundle2 # CSeason debug helper stub (0 callers)
+
+# ==============================================================================
+# Stage 1D Bundle 2 — Rally School Sound & Signal Callbacks (10 VAs)
+# ==============================================================================
+rbr_sse_non4gb 0x004b3ba0 func bundle2 # CIncidentSnd::OnSchoolIncident (callback ptr in 0x004b3cc0; dead class calling ret 4 stub 0x004b3e80)
+rbr_sse_non4gb 0x004b7d10 func bundle2 # CRallyIncidentSnd::OnRallyIncident (callback ptr in 0x004b7e40; stubbed before enqueue)
+rbr_sse_non4gb 0x004b8200 func bundle2 # CRallySchoolSnd::OnRallySchoolSoundSignal (callback ptr at 0x004b8486; sole caller of 0x004b80c0 & 0x004b8160, holds SCOM_FAIL/OK/PERF LUTs)
+rbr_sse_non4gb 0x004b83d0 func bundle2 # CConnection::SetHandler(obj, fn) (signal helper between 0x004b8200 and 0x004b8480)
+rbr_sse_non4gb 0x004b83f0 func bundle2 # CConnectionList::Init
+rbr_sse_non4gb 0x004b8400 func bundle2 # CConnectionList::PushBack
+rbr_sse_non4gb 0x004b8440 func bundle2 # CSignal::AddConnection(+0x208)
+rbr_sse_non4gb 0x004b84d0 func bundle2 # CConnectionBase::Unlink
+rbr_sse_non4gb 0x004b8500 func bundle2 # CConnectionBase<CSigSoundRallySchool>::ctor
+rbr_sse_non4gb 0x004b8540 func bundle2 # CConnection<CRallySchoolSnd, CSigSoundRallySchool>::ctor

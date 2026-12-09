@@ -20,6 +20,7 @@ pub mod fmod_synth;
 pub mod mixer;
 
 use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,7 @@ use rbr_formats::ini::{
     AmbientFxIni, AudioIniConfig, CarEffectsIni, ImpactSoundIni, IngameSoundDefs, IniDoc,
     ServiceSfxIni, SoundMusicConfig,
 };
+use rbr_formats::locale::LocaleCode;
 use rbr_gameplay::{DamageSpeechKind, IncidentSpeechKind, StageEvent};
 use rbr_physics::{CarInputs, SurfaceType, VehicleState};
 use thiserror::Error;
@@ -1125,6 +1127,71 @@ struct SoundEffectBank {
     warning_chime: Arc<AudioClip>,
 }
 
+/// Retail Rally School intro briefing `Audio/RS/<Lang>/<id>.ogg` LUT (`rbr_sse_non4gb:0x004b8160`,
+/// indices `0..=16` = `B1..B6, A1..A6, A8..A12`).
+///
+/// Provenance: rbr_sse_non4gb:0x004b8160, rbr_sse_non4gb:0x004b8200
+pub const SCHOOL_INTRO_VOICEOVER_CLIPS: [u32; 17] = [
+    294, 304, 320, 329, 342, 352, 373, 377, 385, 395, 400, 409, 410, 414, 415, 417, 420,
+];
+
+/// Retail Rally School post-run Fail (`SCOM_FAIL1..4`, `kind = 4`) voiceover LUT (`0x004b8200`).
+pub const SCHOOL_FAIL_VOICEOVER_CLIPS: [u32; 4] = [499, 242, 236, 500];
+
+/// Retail Rally School post-run Pass/OK (`SCOM_OK1..4`, `kind = 5`) voiceover LUT (`0x004b8200`).
+pub const SCHOOL_PASS_VOICEOVER_CLIPS: [u32; 4] = [468, 235, 495, 496];
+
+/// Retail Rally School post-run Perfect/Gold (`SCOM_PERF1..4`, `kind = 6`) voiceover LUT (`0x004b8200`).
+pub const SCHOOL_PERFECT_VOICEOVER_CLIPS: [u32; 4] = [317, 467, 497, 498];
+
+/// Resolves the retail `Audio/RS/<Lang>/<id>.ogg` clip ID for a post-run Rally School grade
+/// (`0` = Fail, `1..=3` = Pass/OK, `4` = Perfect/Gold) and comment variant `0..=3` (`rand() & 3`,
+/// synchronized with `SCOM_{FAIL,OK,PERF}1..4` in `0x00542aa0`/`0x005a2510`/`0x005a26a0`).
+///
+/// Provenance: rbr_sse_non4gb:0x004b8200, rbr_sse_non4gb:0x00542aa0, rbr_sse_non4gb:0x005a2510, rbr_sse_non4gb:0x005a26a0
+#[must_use]
+pub const fn school_post_run_voiceover_clip_id(grade_0_4: u8, variant_0_3: u8) -> u32 {
+    let idx = (variant_0_3 & 3) as usize;
+    match grade_0_4 {
+        0 => SCHOOL_FAIL_VOICEOVER_CLIPS[idx],
+        1..=3 => SCHOOL_PASS_VOICEOVER_CLIPS[idx],
+        _ => SCHOOL_PERFECT_VOICEOVER_CLIPS[idx],
+    }
+}
+
+/// Maps `audio.dat` `"Audio/RS/<Lang>/<id>.ogg"` entries into a lightweight `(lang, id) -> (offset, size)`
+/// table so Rally School instructor voiceovers stream lazily off-thread without retaining 88 MB.
+fn index_school_voiceover_entries(dat_archive: Option<&DatArchive>) -> HashMap<(&'static str, u32), (usize, usize)> {
+    const LANGS: [&str; 7] = ["Eng", "Fre", "Ger", "Spa", "Ita", "Czh", "Pol"];
+    let Some(archive) = dat_archive else {
+        return HashMap::new();
+    };
+    let mut index = HashMap::new();
+    for entry in &archive.entries {
+        if entry.is_dir || entry.size == 0 {
+            continue;
+        }
+        let low = entry.full_path.to_ascii_lowercase();
+        let Some(pos) = low.find("/audio/rs/") else {
+            continue;
+        };
+        let rest = &low[pos + "/audio/rs/".len()..];
+        let Some((lang_raw, file_raw)) = rest.split_once('/') else {
+            continue;
+        };
+        let Some(stem) = file_raw.strip_suffix(".ogg") else {
+            continue;
+        };
+        let Ok(clip_id) = stem.parse::<u32>() else {
+            continue;
+        };
+        if let Some(&lang_canon) = LANGS.iter().find(|&&l| l.eq_ignore_ascii_case(lang_raw)) {
+            index.insert((lang_canon, clip_id), (entry.abs_offset, entry.size));
+        }
+    }
+    index
+}
+
 /// Top-level native audio engine owned by `rbr-viewer` or headless test harnesses.
 pub struct AudioEngine {
     pub sample_rate: u32,
@@ -1172,6 +1239,10 @@ pub struct AudioEngine {
     music_mode: MusicMode,
     vehicle_paused: bool,
     codriver_cache: HashMap<PathBuf, Arc<AudioClip>>,
+    /// Lightweight `audio.dat` byte-range index for `Audio/RS/<Lang>/<id>.ogg` (`0x004b80c0`).
+    school_dat_index: HashMap<(&'static str, u32), (usize, usize)>,
+    /// Off-thread decoded Rally School instructor voiceover cache keyed by `(speech_locale, clip_id)`.
+    school_voice_cache: HashMap<(&'static str, u32), Arc<AudioClip>>,
     rng_counter: usize,
     muted: bool,
 }
@@ -1295,6 +1366,7 @@ impl AudioEngine {
 
         let speech_locale = "Eng";
         let sfx = load_sound_effect_bank(game_root, dat_ctx, sample_rate, speech_locale);
+        let school_dat_index = index_school_voiceover_entries(dat_archive.as_ref());
 
         Self {
             sample_rate,
@@ -1342,6 +1414,8 @@ impl AudioEngine {
             music_mode: MusicMode::Off,
             vehicle_paused: false,
             codriver_cache: HashMap::new(),
+            school_dat_index,
+            school_voice_cache: HashMap::new(),
             rng_counter: 0,
             muted: false,
         }
@@ -1401,6 +1475,26 @@ impl AudioEngine {
             self.sfx.impacts_soft.len(),
             self.sfx.bangs.len(),
         )
+    }
+
+    /// Reloads localized `Audio/Speech/Broken/<Loc>/*.ogg`, `Audio/RallyIncident/<Loc>/snd_chopper.wav`,
+    /// and sets the active `Audio/RS/<Loc>/` Rally School voiceover directory from `LocaleCode`
+    /// (`rbr_sse_non4gb:0x004b8030`: `Cze -> Czh`, `Pol -> Pol`, `Rus -> Eng`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004b8030
+    pub fn set_speech_locale_code(&mut self, game_root: &Path, locale: LocaleCode) {
+        let loc = locale.speech_rs_dir();
+        if loc == self.speech_locale {
+            return;
+        }
+        let dat_bytes = std::fs::read(game_root.join("audio.dat")).ok();
+        let dat_archive = dat_bytes.as_deref().and_then(|b| DatArchive::parse(b).ok());
+        let dat_ctx = dat_bytes.as_deref().zip(dat_archive.as_ref());
+        let (damage_speech, incident_chopper) = load_localized_speech_clips(game_root, dat_ctx, loc);
+        self.sfx.damage_speech = damage_speech;
+        self.sfx.incident_chopper = incident_chopper;
+        self.speech_locale = loc;
+        self.school_voice_cache.clear();
     }
 
     /// Reloads localized `Audio/Speech/Broken/<Loc>/*.ogg` and `Audio/RallyIncident/<Loc>/snd_chopper.wav`
@@ -2605,6 +2699,147 @@ impl AudioEngine {
     /// frozen stage co-driver speech.
     pub fn clear_codriver_preview(&mut self) {
         self.mailbox.clear_codriver_preview_queue();
+    }
+
+    /// Plays a Rally School lesson intro briefing voiceover (`rbr_sse_non4gb:0x004b8160` +
+    /// `0x004b8200` `kind = 1`) on the UI speech bus (`codriver_preview_queue`) so it stays audible
+    /// on briefing screen `0x29` while world/vehicle audio is paused (`0x00567590`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004b8160, rbr_sse_non4gb:0x004b8200, rbr_sse_non4gb:0x00567590
+    pub fn play_school_intro_voiceover(&mut self, game_root: &Path, lesson_idx: usize) -> bool {
+        if self.muted {
+            return false;
+        }
+        let Some(&clip_id) = SCHOOL_INTRO_VOICEOVER_CLIPS.get(lesson_idx) else {
+            return false;
+        };
+        let Some(clip) = self.load_or_cache_school_clip(game_root, clip_id) else {
+            return false;
+        };
+        self.mailbox.clear_codriver_preview_queue();
+        self.mailbox
+            .push_bounded(AudioCommand::EnqueueCodriverPreviewClip(clip));
+        true
+    }
+
+    /// Plays a distance-triggered Rally School DLS instructor cue (`rbr_sse_non4gb:0x004b80c0`,
+    /// `0x004992a0`) on the stage speech bus (`codriver_queue`, priority `Damage = 1`), flushing
+    /// prior queued cues before enqueuing `clip_ids` so it ducks world audio and automatically
+    /// pauses in-place when Escape pause opens (`0x00567590`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004b80c0, rbr_sse_non4gb:0x004992a0, rbr_sse_non4gb:0x00567590
+    pub fn play_school_dls_cue(&mut self, game_root: &Path, clip_ids: &[u32]) -> usize {
+        if self.muted || clip_ids.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        for (i, &clip_id) in clip_ids.iter().take(MAX_CODRIVER_PREVIEW_QUEUE).enumerate() {
+            if let Some(clip) = self.load_or_cache_school_clip(game_root, clip_id) {
+                self.mailbox.push_bounded(AudioCommand::EnqueueSpeechClip {
+                    clip,
+                    priority: SpeechPriority::Damage,
+                    gain: 0.95,
+                    purge_queue: i == 0,
+                });
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Plays the synchronized Rally School post-exercise instructor comment voiceover
+    /// (`rbr_sse_non4gb:0x004b8200` `kind = 4/5/6`, `variant = 0..=3`) on the UI speech bus so
+    /// it plays cleanly on post-exercise results screens while vehicle audio is paused.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004b8200, rbr_sse_non4gb:0x00542aa0, rbr_sse_non4gb:0x005a2510, rbr_sse_non4gb:0x005a26a0
+    pub fn play_school_post_run_voiceover(
+        &mut self,
+        game_root: &Path,
+        grade_0_4: u8,
+        variant_0_3: u8,
+    ) -> bool {
+        if self.muted {
+            return false;
+        }
+        let clip_id = school_post_run_voiceover_clip_id(grade_0_4, variant_0_3);
+        let Some(clip) = self.load_or_cache_school_clip(game_root, clip_id) else {
+            return false;
+        };
+        self.mailbox.clear_codriver_preview_queue();
+        self.mailbox
+            .push_bounded(AudioCommand::EnqueueCodriverPreviewClip(clip));
+        true
+    }
+
+    /// Retail `SSigSoundRallySchool {0, 0, 0, NULL}` (`0x004b8200`): immediately flushes and
+    /// silences both stage and UI Rally School voiceover buses so clips never bleed across
+    /// briefing, demo, driving, results, or menu transitions.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004b8200, rbr_sse_non4gb:0x005a4e70, rbr_sse_non4gb:0x005a4f20
+    pub fn stop_school_voiceover(&mut self) {
+        self.mailbox.clear_codriver_queue();
+        self.mailbox.clear_codriver_preview_queue();
+    }
+
+    /// Loads & caches `Audio/RS/<speech_locale>/<clip_id>.ogg` off the RT thread (loose override
+    /// first, then direct byte-range seek into `audio.dat`, falling back to `"Eng"` if absent).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004b8030, rbr_sse_non4gb:0x004b80c0
+    pub fn load_or_cache_school_clip(
+        &mut self,
+        game_root: &Path,
+        clip_id: u32,
+    ) -> Option<Arc<AudioClip>> {
+        let loc = self.speech_locale;
+        if let Some(cached) = self.school_voice_cache.get(&(loc, clip_id)) {
+            return Some(Arc::clone(cached));
+        }
+        // 1. Loose override `Audio/RS/<Loc>/<id>.ogg`.
+        let loose_path = game_root
+            .join("Audio")
+            .join("RS")
+            .join(loc)
+            .join(format!("{clip_id}.ogg"));
+        if loose_path.is_file()
+            && let Ok(clip) = load_audio_file(&loose_path)
+        {
+            let arc = Arc::new(clip);
+            self.school_voice_cache
+                .insert((loc, clip_id), Arc::clone(&arc));
+            return Some(arc);
+        }
+        // 2. Direct byte-range seek into `audio.dat` (trying active locale, then `"Eng"` fallback).
+        let span = self
+            .school_dat_index
+            .get(&(loc, clip_id))
+            .or_else(|| self.school_dat_index.get(&("Eng", clip_id)))
+            .copied()?;
+        let (abs_off, size) = span;
+        if size == 0 || size > MAX_COMPRESSED_AUDIO_BYTES {
+            return None;
+        }
+        let mut file = std::fs::File::open(game_root.join("audio.dat")).ok()?;
+        file.seek(SeekFrom::Start(abs_off as u64)).ok()?;
+        let mut raw = vec![0u8; size];
+        file.read_exact(&mut raw).ok()?;
+        let clip = decode_audio_bytes(&raw).ok()?;
+        let arc = Arc::new(clip);
+        if self.school_voice_cache.len() >= 256 {
+            self.school_voice_cache.clear();
+        }
+        self.school_voice_cache
+            .insert((loc, clip_id), Arc::clone(&arc));
+        Some(arc)
+    }
+
+    /// Returns the number of indexed `Audio/RS/<lang>/<id>.ogg` entries discovered in `audio.dat`
+    /// for `lang_dir` (e.g. `"Eng"`, `"Czh"`, `"Pol"`).
+    #[must_use]
+    pub fn indexed_school_voiceover_count(&self, lang_dir: &str) -> usize {
+        self.school_dat_index
+            .keys()
+            .filter(|(l, _)| l.eq_ignore_ascii_case(lang_dir))
+            .count()
     }
 
     /// Smoothly mutes or unmutes the real-time mixer output lock-free.

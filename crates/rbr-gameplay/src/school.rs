@@ -6,15 +6,193 @@ use std::fs;
 use std::path::Path;
 
 use rbr_formats::arp::ArpFile;
-use rbr_formats::dls::{DlsFile, DlsSchoolExercise, DlsSchoolGate, DlsSchoolSpeedZone};
+use rbr_formats::dls::{
+    DlsFile, DlsSchoolExercise, DlsSchoolGate, DlsSchoolInstructorCue, DlsSchoolSpeedZone,
+};
 use rbr_formats::ini::IniDoc;
 use rbr_formats::locale::LocaleStringTable;
 use rbr_formats::replay::{GhoGhostFile, ReplayRecording};
 use rbr_formats::vfs::read_rbz_entry;
 
+/// Retail Rally School Advanced stage unlocks (`rbr_sse_non4gb:0x00569a62..0x00569b86`):
+/// `(lesson_idx, stage_id)` for `A1..A12` (11 unlockable stages).
+///
+/// Provenance: rbr_sse_non4gb:0x005699ba, rbr_sse_non4gb:0x00599bb0
+pub const SCHOOL_STAGE_UNLOCKS: [(usize, u32); 11] = [
+    (6, 53),  // A1 -> Bisanne
+    (7, 10),  // A2 -> Harwood Forest
+    (8, 61),  // A3 -> Noiker
+    (9, 33),  // A4 -> Mineshaft
+    (10, 11), // A5 -> Chirdonhead
+    (11, 43), // A6 -> Cote D'Arbroz
+    (12, 31), // A8 -> New Bobs
+    (13, 63), // A9 -> Pirka Menoko
+    (14, 42), // A10 -> Joux Verte
+    (15, 22), // A11 -> Diamond Creek
+    (16, 71), // A12 -> Forest Experience
+];
+
+/// Retail car slot unlocked when all 11 Advanced lessons (`A1..A12`) achieve Gold (`0x00569abe`):
+/// `[Car07]` = Subaru Impreza 2000 (`Cars/impreza00/impreza00.sgc`).
+pub const SCHOOL_ALL_GOLD_CAR_SLOT: usize = 7;
+
+/// Retail `CFailedSchoolExplanationUI` 17-lesson OOB fault category table (`0x0054280c`):
+/// `0 -> OOBYAFAIL` (yard), `1 -> OOBSTFAIL` (stage/road), `2 -> OOB_TTFAIL` (tickertapes),
+/// `3 -> OOBFAIL` (cones).
+pub const SCHOOL_OOB_FAULT_KEYS: [&str; 17] = [
+    "OOBYAFAIL",  // B1 (0)
+    "OOBSTFAIL",  // B2 (1)
+    "OOBFAIL",    // B3 (2)
+    "OOBSTFAIL",  // B4 (3)
+    "OOBSTFAIL",  // B5 (4)
+    "OOBSTFAIL",  // B6 (5)
+    "OOBFAIL",    // A1 (6)
+    "OOBSTFAIL",  // A2 (7)
+    "OOBSTFAIL",  // A3 (8)
+    "OOBFAIL",    // A4 (9)
+    "OOBYAFAIL",  // A5 (10)
+    "OOBFAIL",    // A6 (11)
+    "OOBFAIL",    // A8 (12)
+    "OOB_TTFAIL", // A9 (13)
+    "OOB_TTFAIL", // A10 (14)
+    "OOBSTFAIL",  // A11 (15)
+    "OOBSTFAIL",  // A12 (16)
+];
+
+/// Retail Rally School diploma track (`rbr_sse_non4gb:0x00565a80`: Basic = `B1..B5`, Advanced = `A1..A12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchoolDiplomaTrack {
+    Basic,
+    Advanced,
+}
+
+impl SchoolDiplomaTrack {
+    #[must_use]
+    pub const fn bstrings_key(self) -> &'static str {
+        match self {
+            Self::Basic => "RS_DIP_B",
+            Self::Advanced => "RS_DIP_A",
+        }
+    }
+}
+
+/// Retail `CSchoolResultsUI` (`0x00497e70` / `0x005a11b0`) per-criterion display bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchoolCriterionStatus {
+    Pending,
+    Active,
+    Failed,
+    Early,
+    Pass,
+    Late,
+    Perfect,
+}
+
+impl SchoolCriterionStatus {
+    #[must_use]
+    pub const fn bstrings_key(self) -> &'static str {
+        match self {
+            Self::Pending => "MSG_PROGRESS",
+            Self::Active => "MSG_PROGRESS",
+            Self::Failed => "FAILED",
+            Self::Early => "EARLY",
+            Self::Pass => "PASS",
+            Self::Late => "LATE",
+            Self::Perfect => "PERFECT",
+        }
+    }
+
+    #[must_use]
+    pub const fn default_label(self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::Active => "ACTIVE",
+            Self::Failed => "FAILED",
+            Self::Early => "EARLY",
+            Self::Pass => "PASS",
+            Self::Late => "LATE",
+            Self::Perfect => "PERFECT",
+        }
+    }
+}
+
+/// One per-gate row in `CSchoolResultsUI` (`PERF_EVAL`, `0x00497e70`, `0x004980a0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchoolGateScoreRow {
+    pub gate_type: u32,
+    pub label_key: &'static str,
+    pub default_label: &'static str,
+    pub status: SchoolCriterionStatus,
+    pub is_forbidden_input: bool,
+}
+
+/// One bounded speed-zone row in `CSchoolResultsUI` (`PERF_EVAL`, `0x005a11b0`, `0x00497da0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchoolSpeedZoneScoreRow {
+    pub target_speed_kmh: f32,
+    pub min_speed_kmh: f32,
+    pub max_speed_kmh: f32,
+    pub status: SchoolCriterionStatus,
+}
+
+/// Live speed-zone coaching diagnostic (`rbr_sse_non4gb:0x00498e10` msgs `2..=5`; tracked for
+/// telemetry/HUD — retail `CIncidentSnd` `0x004b3e00` / `0x004b3e80` is dead so no audio plays).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SchoolSpeedCoachingKind {
+    #[default]
+    None,
+    VerySlow,
+    Slow,
+    Fast,
+    VeryFast,
+}
+
+/// Complete post-exercise Rally School evaluation payload powering `CSchoolResultsUI` (`PERF_EVAL`),
+/// `CFailedSchoolExplanationUI` (`0x00542330`), `CSchoolAwardUI` (`0x005a0e30`), `CRSEndTrialUI`
+/// (`0x005a0780`), `CRSEndRideUI` (`0x0059de40`), and synchronized voiceover (`0x004b8200`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchoolPostRunReport {
+    pub lesson_idx: usize,
+    pub lesson_code: String,
+    pub is_timed_trial: bool,
+    pub is_end_ride: bool,
+    pub gate_rows: Vec<SchoolGateScoreRow>,
+    pub speed_zone_rows: Vec<SchoolSpeedZoneScoreRow>,
+    pub time_s: f32,
+    pub target_pass_s: Option<f32>,
+    pub target_perfect_s: Option<f32>,
+    /// Retail `0..=4` grade (`0=Fail, 1/2=Bronze, 3=Silver, 4=Gold/Perfect`).
+    pub grade_0_4: u8,
+    pub old_grade_0_4: u8,
+    /// Synchronized `0..=3` comment variant (`rand() & 3`) matching both `SCOM_*1..4` text and Ogg VO.
+    pub comment_variant_0_3: u8,
+    /// Synchronized `bstrings` key (`SCOM_FAIL1..4`, `SCOM_OK1..4`, or `SCOM_PERF1..4`).
+    pub comment_bstrings_key: &'static str,
+    /// Retail `CSchoolAwardUI` status banner key (`RS_FAILED/RS_COMPLETED/RS_PERFECT/RS_IMPROVED/RS_NIMPROVEMENT`).
+    pub status_bstrings_key: &'static str,
+    /// Up to 7 deduplicated `CFailedSchoolExplanationUI` (`0x00542330`) `bstrings` fault keys.
+    pub failure_keys: Vec<String>,
+    pub unlocked_lesson_idx: Option<usize>,
+    pub unlocked_stage_id: Option<u32>,
+    pub unlocked_car_slot: Option<usize>,
+    pub awarded_diploma: Option<(SchoolDiplomaTrack, SchoolMedal)>,
+}
+
+/// Summary of unlocks/diplomas granted when passing a Rally School lesson (`0x005699ba` + `0x00565a80`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SchoolPassOutcome {
+    pub old_medal: SchoolMedal,
+    pub new_medal: SchoolMedal,
+    pub unlocked_lesson_idx: Option<usize>,
+    pub unlocked_stage_id: Option<u32>,
+    pub unlocked_car_slot: Option<usize>,
+    pub awarded_diploma: Option<(SchoolDiplomaTrack, SchoolMedal)>,
+}
+
 /// Rally School completion medal grade.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum SchoolMedal {
+    #[default]
     None,
     Bronze,
     Silver,
@@ -44,6 +222,17 @@ impl SchoolMedal {
             _ => None,
         }
     }
+
+    /// Retail numeric Rally School grade (`0=Fail/None, 2=Bronze, 3=Silver, 4=Gold/Perfect`).
+    #[must_use]
+    pub const fn retail_grade_0_4(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Bronze => 2,
+            Self::Silver => 3,
+            Self::Gold => 4,
+        }
+    }
 }
 
 /// One structured Rally School exercise backed by shipped RBR text, setups, and instructor ghosts.
@@ -54,6 +243,9 @@ pub struct RallySchoolLesson {
     pub title: String,
     pub short_instruction: String,
     pub briefing: String,
+    /// Multi-page localized `CRSLessonInstructionUI` pages (`B1INSTR..A12INSTR`, `B1INSTR2`,
+    /// `A2INSTR2..4`, `A11INSTR2`, `rbr_sse_non4gb:0x005a22f0`).
+    pub briefing_pages: Vec<String>,
     pub setup_note: String,
     pub stage_id: u32,
     pub surface: String,
@@ -220,6 +412,7 @@ impl RallySchoolCurriculum {
                 title: sp.default_title.to_string(),
                 short_instruction: sp.default_title.to_string(),
                 briefing: sp.default_title.to_string(),
+                briefing_pages: vec![sp.default_title.to_string()],
                 setup_note: "Standard school setup".to_string(),
                 stage_id: sp.stage_id,
                 surface: sp.surface.to_string(),
@@ -277,6 +470,16 @@ impl RallySchoolCurriculum {
                 .and_then(|l| l.get_clean(&instr_key))
                 .unwrap_or(title)
                 .to_string();
+            let mut pages = vec![lesson.briefing.clone()];
+            for p in 2..=4 {
+                let page_key = format!("{}INSTR{p}", sp.code);
+                if let Some(txt) = locale.and_then(|l| l.get_clean(&page_key))
+                    && !txt.trim().is_empty()
+                {
+                    pages.push(txt.to_string());
+                }
+            }
+            lesson.briefing_pages = pages;
             lesson.setup_note = locale
                 .and_then(|l| l.get_clean(&cs_key).or_else(|| l.get_clean(&sa_key)))
                 .unwrap_or("Standard school setup")
@@ -329,6 +532,122 @@ impl RallySchoolCurriculum {
         }
         fs::write(path, out)
     }
+
+    /// Retail Basic Diploma tier (`rbr_sse_non4gb:0x00565a80` `is_basic = 1`: checks `B1..B5`,
+    /// indices `0..5`): Bronze if all `>= Bronze`, Silver if all `>= Silver`, Gold if all `Gold`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00565a80
+    #[must_use]
+    pub fn basic_diploma(&self) -> SchoolMedal {
+        Self::diploma_for_slice(self.lessons.get(0..5).unwrap_or(&[]))
+    }
+
+    /// Retail Advanced Diploma tier (`rbr_sse_non4gb:0x00565a80` `is_basic = 0`: checks `A1..A12`,
+    /// indices `6..17`): Bronze if all `>= Bronze`, Silver if all `>= Silver`, Gold if all `Gold`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00565a80
+    #[must_use]
+    pub fn advanced_diploma(&self) -> SchoolMedal {
+        Self::diploma_for_slice(self.lessons.get(6..17).unwrap_or(&[]))
+    }
+
+    fn diploma_for_slice(slice: &[RallySchoolLesson]) -> SchoolMedal {
+        if slice.is_empty() {
+            return SchoolMedal::None;
+        }
+        if slice.iter().all(|l| l.medal == SchoolMedal::Gold) {
+            SchoolMedal::Gold
+        } else if slice.iter().all(|l| l.medal >= SchoolMedal::Silver) {
+            SchoolMedal::Silver
+        } else if slice.iter().all(|l| l.medal >= SchoolMedal::Bronze) {
+            SchoolMedal::Bronze
+        } else {
+            SchoolMedal::None
+        }
+    }
+
+    /// True when all 11 Advanced lessons (`A1..A12`) have achieved Gold (`0x00569abe` -> Car 07).
+    #[must_use]
+    pub fn is_advanced_all_gold(&self) -> bool {
+        self.advanced_diploma() == SchoolMedal::Gold
+    }
+
+    /// Returns the stage ID unlocked by passing `lesson_idx` (`A1..A12`, `0x00569a62..0x00569b86`).
+    #[must_use]
+    pub fn stage_unlock_for_lesson(lesson_idx: usize) -> Option<u32> {
+        SCHOOL_STAGE_UNLOCKS
+            .iter()
+            .find(|&&(idx, _)| idx == lesson_idx)
+            .map(|&(_, sid)| sid)
+    }
+
+    /// Records a passing Rally School attempt with full retail progression (`rbr_sse_non4gb:0x005699ba`
+    /// and `0x00565a80`): retroactive backfill of unpassed prior lessons `0..lesson_idx`, next-lesson
+    /// unlock, 11 Advanced stage unlocks (`A1..A12`), Car 07 (`impreza00`) all-Gold unlock, and
+    /// Basic/Advanced diploma tier transitions!
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005699ba, rbr_sse_non4gb:0x00565a80, rbr_sse_non4gb:0x00599bb0, rbr_sse_non4gb:0x0059a250
+    pub fn record_lesson_pass(
+        &mut self,
+        lesson_idx: usize,
+        time_s: f32,
+        earned: SchoolMedal,
+    ) -> SchoolPassOutcome {
+        let Some(old_medal) = self.lessons.get(lesson_idx).map(|l| l.medal) else {
+            return SchoolPassOutcome::default();
+        };
+        if earned == SchoolMedal::None || !time_s.is_finite() || time_s <= 0.0 {
+            return SchoolPassOutcome {
+                old_medal,
+                new_medal: SchoolMedal::None,
+                ..SchoolPassOutcome::default()
+            };
+        }
+        let prev_basic_dip = self.basic_diploma();
+        let prev_adv_dip = self.advanced_diploma();
+        let prev_all_gold = self.is_advanced_all_gold();
+        let next_was_unpassed = self
+            .lessons
+            .get(lesson_idx + 1)
+            .is_some_and(|l| l.medal == SchoolMedal::None);
+
+        // Retail `0x00569a1f`: backfill unpassed prior lessons `0..lesson_idx` with `earned`.
+        for prior in self.lessons.iter_mut().take(lesson_idx) {
+            if prior.medal == SchoolMedal::None {
+                prior.medal = earned;
+            }
+        }
+        let awarded = self.lessons[lesson_idx].record_graded_attempt(time_s, earned);
+        let unlocked_lesson_idx =
+            (old_medal == SchoolMedal::None && lesson_idx + 1 < self.lessons.len() && next_was_unpassed)
+                .then_some(lesson_idx + 1);
+        let unlocked_stage_id = if old_medal == SchoolMedal::None {
+            Self::stage_unlock_for_lesson(lesson_idx)
+        } else {
+            None
+        };
+        let unlocked_car_slot = (!prev_all_gold && self.is_advanced_all_gold())
+            .then_some(SCHOOL_ALL_GOLD_CAR_SLOT);
+
+        let new_basic_dip = self.basic_diploma();
+        let new_adv_dip = self.advanced_diploma();
+        let awarded_diploma = if new_adv_dip > prev_adv_dip {
+            Some((SchoolDiplomaTrack::Advanced, new_adv_dip))
+        } else if new_basic_dip > prev_basic_dip {
+            Some((SchoolDiplomaTrack::Basic, new_basic_dip))
+        } else {
+            None
+        };
+
+        SchoolPassOutcome {
+            old_medal,
+            new_medal: awarded,
+            unlocked_lesson_idx,
+            unlocked_stage_id,
+            unlocked_car_slot,
+            awarded_diploma,
+        }
+    }
 }
 
 /// Live scripted Rally School trigger & objective evaluator (`RBR!0x005a43a0`,
@@ -373,6 +692,20 @@ pub struct SchoolTriggerSession {
     pub max_damage_severity: u8,
     /// True when the car struck a school obstacle / cone line (`RBR!0x004991c0`, fails `EvalFilters`).
     pub hit_obstacle: bool,
+    /// True when a crash/retire boundary abort fired (`[school+0x48]`, `0x004984b0`).
+    pub crashed_or_retired: bool,
+    /// Authored DLS 3rd-array instructor voiceover cues (`0x00498840`, `0x004992a0`).
+    pub instructor_cues: Vec<DlsSchoolInstructorCue>,
+    /// Retail 32-bit fired cue bitmask (`[school+0x40]`, `0x004992a0`, preserved in `PracticeSnapshot`).
+    pub fired_cue_mask: u32,
+    /// Pending DLS cue clip sequences emitted this tick, drained by `rbr-viewer` into `AudioEngine`.
+    pending_cue_clips: Vec<Vec<u32>>,
+    /// Retail `0x004991c0` 10.0 s non-fatal cone-hit coaching cooldown (`[school+0x50]`).
+    pub non_fatal_cone_cooldown_s: f32,
+    /// Per-zone speed coaching latch (`[zone+0x0c]`, `0x00498e10`).
+    zone_coaching_fired: Vec<bool>,
+    /// Most recent live speed-zone coaching diagnostic (`0x00498e10`, telemetry/HUD only; retail `CIncidentSnd` is dead).
+    pub last_speed_coaching: SchoolSpeedCoachingKind,
 }
 
 impl SchoolTriggerSession {
@@ -446,6 +779,9 @@ impl SchoolTriggerSession {
 
         let gate_count = exercise.as_ref().map_or(0, |ex| ex.gates.len());
         let zone_count = exercise.as_ref().map_or(0, |ex| ex.speed_zones.len());
+        let instructor_cues = exercise
+            .as_ref()
+            .map_or_else(Vec::new, |ex| ex.instructor_cues.clone());
         let braking_gates_hit = vec![false; braking_gates_m.len()];
 
         Self {
@@ -476,6 +812,13 @@ impl SchoolTriggerSession {
             saw_driveline_distance: false,
             max_damage_severity: 0,
             hit_obstacle: false,
+            crashed_or_retired: false,
+            instructor_cues,
+            fired_cue_mask: 0,
+            pending_cue_clips: Vec::new(),
+            non_fatal_cone_cooldown_s: 0.0,
+            zone_coaching_fired: vec![false; zone_count],
+            last_speed_coaching: SchoolSpeedCoachingKind::None,
         }
     }
 
@@ -514,9 +857,30 @@ impl SchoolTriggerSession {
     ///
     /// Provenance: rbr_sse_non4gb:0x004984d0, rbr_sse_non4gb:0x004984e0
     pub fn record_retire_boundary_abort(&mut self) {
+        self.crashed_or_retired = true;
         if self.failed_reason.is_none() {
             self.failed_reason = Some("LEFT SCHOOL COURSE BOUNDARY".to_string());
         }
+    }
+
+    /// Retail `rbr_sse_non4gb:0x004991c0`: records a non-fatal cone brush (`flags & 4 && !(flags & 2)`)
+    /// gated by a `10.0 s` cooldown (`[school+0x50]`). Returns `true` when the cooldown accepts the event.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004991c0
+    pub fn record_non_fatal_cone_hit(&mut self) -> bool {
+        if self.non_fatal_cone_cooldown_s > 0.0 {
+            return false;
+        }
+        self.non_fatal_cone_cooldown_s = 10.0;
+        true
+    }
+
+    /// Drains any distance-triggered DLS instructor voiceover cue clip sequences emitted on the
+    /// latest update ticks (`rbr_sse_non4gb:0x004992a0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004992a0
+    pub fn take_pending_voiceover_cues(&mut self) -> Vec<Vec<u32>> {
+        std::mem::take(&mut self.pending_cue_clips)
     }
 
     /// Updates scripted Rally School gate criteria each frame from speed, yaw, and handbrake.
@@ -642,6 +1006,7 @@ impl SchoolTriggerSession {
             0.0
         };
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.non_fatal_cone_cooldown_s = (self.non_fatal_cone_cooldown_s - dt).max(0.0);
 
         // Retail `RBR!0x00499033..0x004990c9` + `0x00497b10`: initializes `offset_linf = 0.0` and
         // computes L-infinity norm strictly `< 2.0 m` ONLY for B1 (idx 0) and A5 (idx 10); for all
@@ -733,6 +1098,55 @@ impl SchoolTriggerSession {
                                 self.zone_status[zi] = 1;
                             }
                         }
+                        // Retail `0x00498e10` live speed-zone coaching diagnostic (once per zone;
+                        // retail `CIncidentSnd` is dead so this updates telemetry/HUD only).
+                        if !self.zone_coaching_fired.get(zi).copied().unwrap_or(true) {
+                            let coaching = if z.min_speed_kmh > 0.0 && z.max_speed_kmh > 0.0 {
+                                if speed_kmh > z.max_speed_kmh + 10.0 {
+                                    SchoolSpeedCoachingKind::VeryFast
+                                } else if speed_kmh > z.max_speed_kmh - 5.0 {
+                                    SchoolSpeedCoachingKind::Fast
+                                } else if speed_kmh < z.min_speed_kmh - 10.0 {
+                                    SchoolSpeedCoachingKind::VerySlow
+                                } else if speed_kmh < z.min_speed_kmh + 5.0 {
+                                    SchoolSpeedCoachingKind::Slow
+                                } else {
+                                    SchoolSpeedCoachingKind::None
+                                }
+                            } else {
+                                let delta = speed_kmh - z.target_speed_kmh;
+                                if delta < -50.0 {
+                                    SchoolSpeedCoachingKind::VerySlow
+                                } else if delta < -25.0 {
+                                    SchoolSpeedCoachingKind::Slow
+                                } else if delta > 50.0 {
+                                    SchoolSpeedCoachingKind::VeryFast
+                                } else if delta > 25.0 {
+                                    SchoolSpeedCoachingKind::Fast
+                                } else {
+                                    SchoolSpeedCoachingKind::None
+                                }
+                            };
+                            if coaching != SchoolSpeedCoachingKind::None {
+                                self.zone_coaching_fired[zi] = true;
+                                self.last_speed_coaching = coaching;
+                            }
+                        }
+                    }
+                }
+            }
+            // Retail `0x004992a0`: emit authored DLS 3rd-array instructor voiceover cues
+            // strictly in ascending distance order (breaking early when `d < cue.distance_m`,
+            // deduplicated via 32-bit `fired_cue_mask` `[school+0x40]`).
+            for (ci, cue) in self.instructor_cues.iter().enumerate().take(32) {
+                if d < cue.distance_m {
+                    break;
+                }
+                let bit = 1u32 << ci;
+                if (self.fired_cue_mask & bit) == 0 {
+                    self.fired_cue_mask |= bit;
+                    if !cue.clip_ids.is_empty() {
+                        self.pending_cue_clips.push(cue.clip_ids.clone());
                     }
                 }
             }
@@ -1041,6 +1455,323 @@ impl SchoolTriggerSession {
         }
         Ok(4)
     }
+
+    /// Retail `CSchoolResultsUI` per-gate scorecard rows (`rbr_sse_non4gb:0x00497e70`, `0x004980a0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00497e70, rbr_sse_non4gb:0x004980a0, rbr_sse_non4gb:0x0059e360
+    #[must_use]
+    pub fn gate_score_rows(&self, current_dist_m: Option<f32>) -> Vec<SchoolGateScoreRow> {
+        let Some(ex) = &self.exercise else {
+            return Vec::new();
+        };
+        let mut rows = Vec::with_capacity(ex.gates.len());
+        for (gi, g) in ex.gates.iter().enumerate() {
+            let (label_key, default_label) = match g.gate_type {
+                1 => ("APLBRAKES", "Apply Brakes"),
+                2 => ("APLTHROT", "Apply Throttle"),
+                3 => ("APLHB", "Apply Handbrake"),
+                4 => ("STOP", "Stop"),
+                5 => ("HALT", "Halt"),
+                6 => ("NOBRAKES", "Don't use your brakes."),
+                7 => ("NOTHROT", "No Throttle"),
+                8 => ("NOHB", "No Handbrake"),
+                _ => ("NONE", "Gate"),
+            };
+            let is_forbidden = (g.flags & 0x4) != 0 || matches!(g.gate_type, 6..=8);
+            let raw = self.gate_grades.get(gi).copied().unwrap_or(0);
+            let status = if let Some(d) = current_dist_m {
+                let outer = g.thresholds_m[2].max(g.thresholds_m[0]);
+                if d < g.distance_m - outer {
+                    SchoolCriterionStatus::Pending
+                } else if d <= g.distance_m + outer && raw == 0 {
+                    SchoolCriterionStatus::Active
+                } else {
+                    Self::classify_gate_status(raw, is_forbidden)
+                }
+            } else {
+                Self::classify_gate_status(raw, is_forbidden)
+            };
+            rows.push(SchoolGateScoreRow {
+                gate_type: g.gate_type,
+                label_key,
+                default_label,
+                status,
+                is_forbidden_input: is_forbidden,
+            });
+        }
+        rows
+    }
+
+    const fn classify_gate_status(raw_grade: u8, is_forbidden: bool) -> SchoolCriterionStatus {
+        if is_forbidden {
+            if raw_grade == 0 {
+                SchoolCriterionStatus::Perfect
+            } else {
+                SchoolCriterionStatus::Failed
+            }
+        } else {
+            match raw_grade {
+                0 => SchoolCriterionStatus::Failed,
+                1 => SchoolCriterionStatus::Early,
+                2 => SchoolCriterionStatus::Late,
+                3 => SchoolCriterionStatus::Pass,
+                _ => SchoolCriterionStatus::Perfect,
+            }
+        }
+    }
+
+    /// Retail `CSchoolResultsUI` per-speed-zone scorecard rows (`rbr_sse_non4gb:0x005a11b0`,
+    /// `0x00497da0`: only bounded zones with `min_speed_kmh > 0 && max_speed_kmh > 0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005a11b0, rbr_sse_non4gb:0x00497da0
+    #[must_use]
+    pub fn speed_zone_score_rows(
+        &self,
+        current_dist_m: Option<f32>,
+        current_speed_kmh: f32,
+    ) -> Vec<SchoolSpeedZoneScoreRow> {
+        let Some(ex) = &self.exercise else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for (zi, z) in ex.speed_zones.iter().enumerate() {
+            if !(z.min_speed_kmh > 0.0 && z.max_speed_kmh > 0.0) {
+                continue;
+            }
+            let st = self.zone_status.get(zi).copied().unwrap_or(0);
+            let status = if let Some(d) = current_dist_m {
+                if d < z.start_m {
+                    SchoolCriterionStatus::Pending
+                } else if d <= z.end_m && st == 0 {
+                    let span = (z.max_speed_kmh - z.min_speed_kmh).max(1.0);
+                    let ratio = (current_speed_kmh - z.min_speed_kmh) / span;
+                    if ratio < 0.0 || ratio > 1.0 {
+                        SchoolCriterionStatus::Failed
+                    } else if ratio < 0.25 {
+                        SchoolCriterionStatus::Early
+                    } else if ratio > 0.75 {
+                        SchoolCriterionStatus::Late
+                    } else {
+                        SchoolCriterionStatus::Pass
+                    }
+                } else if st != 0 {
+                    SchoolCriterionStatus::Failed
+                } else {
+                    SchoolCriterionStatus::Perfect
+                }
+            } else if st != 0 {
+                SchoolCriterionStatus::Failed
+            } else {
+                SchoolCriterionStatus::Perfect
+            };
+            rows.push(SchoolSpeedZoneScoreRow {
+                target_speed_kmh: z.target_speed_kmh,
+                min_speed_kmh: z.min_speed_kmh,
+                max_speed_kmh: z.max_speed_kmh,
+                status,
+            });
+        }
+        rows
+    }
+
+    /// Builds the complete post-exercise Rally School evaluation payload matching retail
+    /// `CSchoolResultsUI` (`0x005a0fe0`), `CFailedSchoolExplanationUI` (`0x00542330`: up to 7
+    /// deduplicated `bstrings` fault keys + 17-lesson `0x0054280c` OOB table + `FAILHELP` fallback),
+    /// `CSchoolAwardUI` (`0x005a0e30`), `CRSEndTrialUI` (`B5/A9/A10`), and `CRSEndRideUI` (`B6/A12`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00542330, rbr_sse_non4gb:0x005a0e30, rbr_sse_non4gb:0x005a0780, rbr_sse_non4gb:0x0059de40
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_post_run_report(
+        &self,
+        lesson_idx: usize,
+        elapsed_time_s: f32,
+        lesson: &RallySchoolLesson,
+        pass_outcome: SchoolPassOutcome,
+        retired: bool,
+        comment_variant_0_3: u8,
+    ) -> SchoolPostRunReport {
+        let variant = comment_variant_0_3 & 3;
+        let grade_0_4 = if retired {
+            0
+        } else {
+            pass_outcome.new_medal.retail_grade_0_4()
+        };
+        let old_grade_0_4 = pass_outcome.old_medal.retail_grade_0_4();
+
+        let status_bstrings_key = if old_grade_0_4 == 0 && grade_0_4 == 0 {
+            "RS_FAILED"
+        } else if old_grade_0_4 == 0 && grade_0_4 > 0 {
+            "RS_COMPLETED"
+        } else if grade_0_4 == 4 {
+            "RS_PERFECT"
+        } else if grade_0_4 <= old_grade_0_4 {
+            "RS_NIMPROVEMENT"
+        } else {
+            "RS_IMPROVED"
+        };
+
+        const SCOM_FAIL: [&str; 4] = ["SCOM_FAIL1", "SCOM_FAIL2", "SCOM_FAIL3", "SCOM_FAIL4"];
+        const SCOM_OK: [&str; 4] = ["SCOM_OK1", "SCOM_OK2", "SCOM_OK3", "SCOM_OK4"];
+        const SCOM_PERF: [&str; 4] = ["SCOM_PERF1", "SCOM_PERF2", "SCOM_PERF3", "SCOM_PERF4"];
+        let comment_bstrings_key = match grade_0_4 {
+            0 => SCOM_FAIL[variant as usize],
+            1..=3 => SCOM_OK[variant as usize],
+            _ => SCOM_PERF[variant as usize],
+        };
+
+        let (target_pass_s, target_perfect_s) = if let Some(ex) = &self.exercise {
+            if ex.time_thresholds_s.iter().all(|&t| t.is_finite() && t > 0.0) {
+                (Some(ex.time_thresholds_s[1]), Some(ex.time_thresholds_s[0]))
+            } else {
+                (None, None)
+            }
+        } else {
+            (Some(lesson.bronze_time_s), Some(lesson.gold_time_s))
+        };
+
+        // Retail `CFailedSchoolExplanationUI` (`0x00542330..0x00542764`): collect up to 7
+        // deduplicated `bstrings` fault keys in exact priority order when `grade_0_4 == 0`.
+        let mut failure_keys: Vec<String> = Vec::new();
+        fn push_unique(dst: &mut Vec<String>, key: &str) {
+            if dst.len() < 7 && !key.is_empty() && !dst.iter().any(|k| k == key) {
+                dst.push(key.to_string());
+            }
+        }
+
+        if grade_0_4 == 0 {
+            if let Some(ex) = &self.exercise {
+                // 1. Control gates (fail/early/late with DLS override vs `-2` suppress vs `-1` default).
+                for (gi, g) in ex.gates.iter().enumerate() {
+                    let is_forbidden = (g.flags & 0x4) != 0 || matches!(g.gate_type, 6..=8);
+                    let raw = self.gate_grades.get(gi).copied().unwrap_or(0);
+                    let status = Self::classify_gate_status(raw, is_forbidden);
+                    match status {
+                        SchoolCriterionStatus::Failed => {
+                            if !g.suppress_fail {
+                                if let Some(k) = &g.fail_key {
+                                    push_unique(&mut failure_keys, k);
+                                } else if let Some(def) = default_gate_fail_key(g.gate_type) {
+                                    push_unique(&mut failure_keys, def);
+                                }
+                            }
+                        }
+                        SchoolCriterionStatus::Early => {
+                            if !g.suppress_early {
+                                if let Some(k) = &g.early_key {
+                                    push_unique(&mut failure_keys, k);
+                                } else if let Some(def) = default_gate_early_key(g.gate_type) {
+                                    push_unique(&mut failure_keys, def);
+                                }
+                            }
+                        }
+                        SchoolCriterionStatus::Late if !g.suppress_late => {
+                            if let Some(k) = &g.late_key {
+                                push_unique(&mut failure_keys, k);
+                            } else if let Some(def) = default_gate_late_key(g.gate_type) {
+                                push_unique(&mut failure_keys, def);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // 2. Speed zones (`fail_state in {-1, +1}`).
+                for (zi, z) in ex.speed_zones.iter().enumerate() {
+                    if self.zone_status.get(zi).copied().unwrap_or(0) != 0 {
+                        if let Some(k) = &z.fail_key {
+                            push_unique(&mut failure_keys, k);
+                        } else {
+                            push_unique(&mut failure_keys, "RS_SPDCHK_F");
+                        }
+                    }
+                }
+                // 3. Time limit (`elapsed > t2 -> TIMEFAIL`, else `elapsed > t1 -> TIMEBAD`).
+                if ex.time_thresholds_s.iter().all(|&t| t.is_finite() && t > 0.0) {
+                    if elapsed_time_s > ex.time_thresholds_s[2] {
+                        push_unique(&mut failure_keys, "TIMEFAIL");
+                    } else if elapsed_time_s > ex.time_thresholds_s[1] {
+                        push_unique(&mut failure_keys, "TIMEBAD");
+                    }
+                }
+            } else if elapsed_time_s > lesson.bronze_time_s {
+                push_unique(&mut failure_keys, "TIMEFAIL");
+            }
+            // 4. Crash / retire (`[school+0x48]`).
+            if retired || self.crashed_or_retired {
+                push_unique(&mut failure_keys, "CRASHFAIL");
+            }
+            // 5. Obstacle / OOB (`[school+0x44]` -> 17-lesson table `0x0054280c`).
+            if self.hit_obstacle {
+                let oob_key = SCHOOL_OOB_FAULT_KEYS
+                    .get(lesson_idx)
+                    .copied()
+                    .unwrap_or("OOBFAIL");
+                push_unique(&mut failure_keys, oob_key);
+            }
+            // 6. Safe fallback `FAILHELP` when 0 specific faults were collected.
+            if failure_keys.is_empty() {
+                push_unique(&mut failure_keys, "FAILHELP");
+            }
+        }
+
+        SchoolPostRunReport {
+            lesson_idx,
+            lesson_code: lesson.code.clone(),
+            is_timed_trial: matches!(lesson_idx, 4 | 13 | 14), // B5, A9, A10 (`0x00569b3e`)
+            is_end_ride: matches!(lesson_idx, 5 | 16),         // B6, A12 (`0x00569b3e`)
+            gate_rows: self.gate_score_rows(None),
+            speed_zone_rows: self.speed_zone_score_rows(None, 0.0),
+            time_s: elapsed_time_s,
+            target_pass_s,
+            target_perfect_s,
+            grade_0_4,
+            old_grade_0_4,
+            comment_variant_0_3: variant,
+            comment_bstrings_key,
+            status_bstrings_key,
+            failure_keys,
+            unlocked_lesson_idx: pass_outcome.unlocked_lesson_idx,
+            unlocked_stage_id: pass_outcome.unlocked_stage_id,
+            unlocked_car_slot: pass_outcome.unlocked_car_slot,
+            awarded_diploma: pass_outcome.awarded_diploma,
+        }
+    }
+}
+
+const fn default_gate_fail_key(gate_type: u32) -> Option<&'static str> {
+    match gate_type {
+        1 => Some("BRKFAIL"),
+        2 => Some("THRFAIL"),
+        3 => Some("HBFAIL"),
+        4 => Some("STOPFAIL"),
+        5 => Some("HALTFAIL"),
+        6 => Some("NOBRKFAIL"),
+        7 => Some("NOTHRFAIL"),
+        8 => Some("NOHBFAIL"),
+        _ => None,
+    }
+}
+
+const fn default_gate_early_key(gate_type: u32) -> Option<&'static str> {
+    match gate_type {
+        1 => Some("BRKEARLY"),
+        2 => Some("THREARLY"),
+        3 => Some("HBEARLY"),
+        4 => Some("STOPEARLY"),
+        5 => Some("HALTEARLY"),
+        _ => None,
+    }
+}
+
+const fn default_gate_late_key(gate_type: u32) -> Option<&'static str> {
+    match gate_type {
+        1 => Some("BRKLATE"),
+        2 => Some("THRLATE"),
+        3 => Some("HBLATE"),
+        4 => Some("STOPLATE"),
+        5 => Some("HALTLATE"),
+        _ => None,
+    }
 }
 
 /// Evaluates retail `RBR!0x00497f90` (`WindowHit`) + `0x004986a0` radial distance grade (`0..=4`)
@@ -1123,198 +1854,112 @@ fn vehicle_damage_severity_max(damage: &rbr_physics::VehicleDamageState) -> u8 {
     }
 }
 
+fn default_gate(
+    gate_type: u32,
+    grade_tiers: u32,
+    distance_m: f32,
+    thresholds_m: [f32; 3],
+    flags: u32,
+) -> DlsSchoolGate {
+    DlsSchoolGate {
+        gate_type,
+        grade_tiers,
+        distance_m,
+        thresholds_m,
+        flags,
+        fail_key: None,
+        early_key: None,
+        late_key: None,
+        suppress_fail: false,
+        suppress_early: false,
+        suppress_late: false,
+    }
+}
+
+fn default_zone(
+    target_speed_kmh: f32,
+    start_m: f32,
+    end_m: f32,
+    min_speed_kmh: f32,
+    max_speed_kmh: f32,
+) -> DlsSchoolSpeedZone {
+    DlsSchoolSpeedZone {
+        target_speed_kmh,
+        start_m,
+        end_m,
+        min_speed_kmh,
+        max_speed_kmh,
+        fail_key: None,
+    }
+}
+
 /// Authored `.dls` exercise defaults mirroring the shipped Rally School `.dls` files
 /// (`RBR!0x005657f0`: B1=`81`, B3=`83`, A1=`78`, A2=`77`, A5=`85`, A6=`86`, A8=`73`)
 /// when `for_lesson` is called without a `.dls`.
 fn default_school_exercise(code: &str) -> Option<DlsSchoolExercise> {
     match code {
         "B1" => Some(DlsSchoolExercise {
-            gates: vec![DlsSchoolGate {
-                gate_type: 4,
-                grade_tiers: 1,
-                distance_m: 24.995,
-                thresholds_m: [7.0, 12.0, 17.0],
-                flags: 0x1,
-            }],
+            gates: vec![default_gate(4, 1, 24.995, [7.0, 12.0, 17.0], 0x1)],
             speed_zones: Vec::new(),
+            instructor_cues: Vec::new(),
             time_thresholds_s: [0.0, 0.0, 0.0],
         }),
         "B3" => Some(DlsSchoolExercise {
             gates: vec![
-                DlsSchoolGate {
-                    gate_type: 6,
-                    grade_tiers: 1,
-                    distance_m: 79.904,
-                    thresholds_m: [36.4, 41.4, 46.4],
-                    flags: 0x4,
-                },
-                DlsSchoolGate {
-                    gate_type: 8,
-                    grade_tiers: 1,
-                    distance_m: 84.534,
-                    thresholds_m: [36.4, 41.4, 46.4],
-                    flags: 0x4,
-                },
-                DlsSchoolGate {
-                    gate_type: 4,
-                    grade_tiers: 3,
-                    distance_m: 160.392,
-                    thresholds_m: [18.1, 28.1, 34.1],
-                    flags: 0x1,
-                },
+                default_gate(6, 1, 79.904, [36.4, 41.4, 46.4], 0x4),
+                default_gate(8, 1, 84.534, [36.4, 41.4, 46.4], 0x4),
+                default_gate(4, 3, 160.392, [18.1, 28.1, 34.1], 0x1),
             ],
-            speed_zones: vec![DlsSchoolSpeedZone {
-                target_speed_kmh: 100.0,
-                start_m: 113.31,
-                end_m: 115.91,
-                min_speed_kmh: 87.0,
-                max_speed_kmh: 130.0,
-            }],
+            speed_zones: vec![default_zone(100.0, 113.31, 115.91, 87.0, 130.0)],
+            instructor_cues: Vec::new(),
             time_thresholds_s: [9.0, 10.0, 11.0],
         }),
         "A5" => Some(DlsSchoolExercise {
-            gates: vec![DlsSchoolGate {
-                gate_type: 4,
-                grade_tiers: 1,
-                distance_m: 27.538,
-                thresholds_m: [7.3, 12.3, 17.3],
-                flags: 0x1,
-            }],
+            gates: vec![default_gate(4, 1, 27.538, [7.3, 12.3, 17.3], 0x1)],
             speed_zones: Vec::new(),
+            instructor_cues: Vec::new(),
             time_thresholds_s: [0.0, 0.0, 0.0],
         }),
         "A6" => Some(DlsSchoolExercise {
             gates: vec![
-                DlsSchoolGate {
-                    gate_type: 6,
-                    grade_tiers: 1,
-                    distance_m: 89.190,
-                    thresholds_m: [34.1, 39.1, 44.1],
-                    flags: 0x4,
-                },
-                DlsSchoolGate {
-                    gate_type: 8,
-                    grade_tiers: 1,
-                    distance_m: 95.930,
-                    thresholds_m: [32.3, 37.3, 42.3],
-                    flags: 0x4,
-                },
-                DlsSchoolGate {
-                    gate_type: 4,
-                    grade_tiers: 3,
-                    distance_m: 164.676,
-                    thresholds_m: [11.3, 20.5, 26.7],
-                    flags: 0x1,
-                },
+                default_gate(6, 1, 89.190, [34.1, 39.1, 44.1], 0x4),
+                default_gate(8, 1, 95.930, [32.3, 37.3, 42.3], 0x4),
+                default_gate(4, 3, 164.676, [11.3, 20.5, 26.7], 0x1),
             ],
-            speed_zones: vec![DlsSchoolSpeedZone {
-                target_speed_kmh: 100.0,
-                start_m: 122.78,
-                end_m: 124.58,
-                min_speed_kmh: 90.0,
-                max_speed_kmh: 130.0,
-            }],
+            speed_zones: vec![default_zone(100.0, 122.78, 124.58, 90.0, 130.0)],
+            instructor_cues: Vec::new(),
             time_thresholds_s: [9.0, 10.0, 11.0],
         }),
         "A8" => Some(DlsSchoolExercise {
             gates: vec![
-                DlsSchoolGate {
-                    gate_type: 3,
-                    grade_tiers: 3,
-                    distance_m: 38.027,
-                    thresholds_m: [9.3, 15.4, 19.4],
-                    flags: 0x0,
-                },
-                DlsSchoolGate {
-                    gate_type: 3,
-                    grade_tiers: 3,
-                    distance_m: 78.401,
-                    thresholds_m: [9.2, 15.0, 19.1],
-                    flags: 0x0,
-                },
-                DlsSchoolGate {
-                    gate_type: 3,
-                    grade_tiers: 3,
-                    distance_m: 121.641,
-                    thresholds_m: [8.7, 13.9, 19.4],
-                    flags: 0x0,
-                },
-                DlsSchoolGate {
-                    gate_type: 3,
-                    grade_tiers: 3,
-                    distance_m: 148.811,
-                    thresholds_m: [9.5, 14.3, 20.4],
-                    flags: 0x0,
-                },
+                default_gate(3, 3, 38.027, [9.3, 15.4, 19.4], 0x0),
+                default_gate(3, 3, 78.401, [9.2, 15.0, 19.1], 0x0),
+                default_gate(3, 3, 121.641, [8.7, 13.9, 19.4], 0x0),
+                default_gate(3, 3, 148.811, [9.5, 14.3, 20.4], 0x0),
             ],
             speed_zones: Vec::new(),
+            instructor_cues: Vec::new(),
             time_thresholds_s: [13.0, 15.0, 18.0],
         }),
         "A1" => Some(DlsSchoolExercise {
             gates: vec![
-                DlsSchoolGate {
-                    gate_type: 3,
-                    grade_tiers: 3,
-                    distance_m: 44.552,
-                    thresholds_m: [13.6, 20.4, 26.6],
-                    flags: 0x0,
-                },
-                DlsSchoolGate {
-                    gate_type: 3,
-                    grade_tiers: 3,
-                    distance_m: 97.424,
-                    thresholds_m: [10.7, 18.1, 25.0],
-                    flags: 0x0,
-                },
-                DlsSchoolGate {
-                    gate_type: 3,
-                    grade_tiers: 3,
-                    distance_m: 149.409,
-                    thresholds_m: [15.6, 21.0, 25.8],
-                    flags: 0x0,
-                },
-                DlsSchoolGate {
-                    gate_type: 3,
-                    grade_tiers: 3,
-                    distance_m: 185.809,
-                    thresholds_m: [10.7, 16.4, 20.5],
-                    flags: 0x0,
-                },
+                default_gate(3, 3, 44.552, [13.6, 20.4, 26.6], 0x0),
+                default_gate(3, 3, 97.424, [10.7, 18.1, 25.0], 0x0),
+                default_gate(3, 3, 149.409, [15.6, 21.0, 25.8], 0x0),
+                default_gate(3, 3, 185.809, [10.7, 16.4, 20.5], 0x0),
             ],
             speed_zones: Vec::new(),
+            instructor_cues: Vec::new(),
             time_thresholds_s: [17.0, 19.0, 20.0],
         }),
         "A2" => Some(DlsSchoolExercise {
             gates: vec![
-                DlsSchoolGate {
-                    gate_type: 8,
-                    grade_tiers: 1,
-                    distance_m: 200.06,
-                    thresholds_m: [35.7, 40.7, 45.7],
-                    flags: 0x4,
-                },
-                DlsSchoolGate {
-                    gate_type: 1,
-                    grade_tiers: 1,
-                    distance_m: 216.22,
-                    thresholds_m: [25.9, 30.9, 35.9],
-                    flags: 0x0,
-                },
-                DlsSchoolGate {
-                    gate_type: 2,
-                    grade_tiers: 1,
-                    distance_m: 220.46,
-                    thresholds_m: [35.2, 40.2, 45.2],
-                    flags: 0x0,
-                },
+                default_gate(8, 1, 200.06, [35.7, 40.7, 45.7], 0x4),
+                default_gate(1, 1, 216.22, [25.9, 30.9, 35.9], 0x0),
+                default_gate(2, 1, 220.46, [35.2, 40.2, 45.2], 0x0),
             ],
-            speed_zones: vec![DlsSchoolSpeedZone {
-                target_speed_kmh: 110.0,
-                start_m: 162.06,
-                end_m: 165.46,
-                min_speed_kmh: 90.0,
-                max_speed_kmh: 120.0,
-            }],
+            speed_zones: vec![default_zone(110.0, 162.06, 165.46, 90.0, 120.0)],
+            instructor_cues: Vec::new(),
             time_thresholds_s: [13.0, 17.0, 20.0],
         }),
         _ => None,
@@ -1443,6 +2088,85 @@ mod tests {
         assert!(
             tr_b3.brake_stop_completed,
             "M12: non-B1/A5 type-4 stop gate (B3) must complete at speed<=1 km/h regardless of off_track"
+        );
+    }
+
+    #[test]
+    fn bundle2_school_dls_cues_scorecard_failure_explanation_and_progression_unlocks() {
+        let mut school = RallySchoolCurriculum::build(None);
+
+        // 1. Distance-triggered DLS cue emission (`0x004992a0`): ascending order, early break,
+        //    32-bit bitmask dedup, and 10 s non-fatal cone cooldown (`0x004991c0`).
+        let mut tr = SchoolTriggerSession::for_lesson(&school.lessons[0]);
+        tr.instructor_cues = vec![
+            DlsSchoolInstructorCue {
+                distance_m: 10.0,
+                clip_sequence: "299 300".into(),
+                clip_ids: vec![299, 300],
+            },
+            DlsSchoolInstructorCue {
+                distance_m: 50.0,
+                clip_sequence: "307".into(),
+                clip_ids: vec![307],
+            },
+        ];
+        tr.update_with_pose_inputs(40.0, 0.0, 0.5, 0.0, 0.0, Some(5.0), None, false, 0.1);
+        assert!(tr.take_pending_voiceover_cues().is_empty());
+        tr.update_with_pose_inputs(40.0, 0.0, 0.5, 0.0, 0.0, Some(20.0), None, false, 0.1);
+        assert_eq!(tr.take_pending_voiceover_cues(), vec![vec![299, 300]]);
+        // Repeating distance does NOT re-emit fired cue 0.
+        tr.update_with_pose_inputs(40.0, 0.0, 0.5, 0.0, 0.0, Some(25.0), None, false, 0.1);
+        assert!(tr.take_pending_voiceover_cues().is_empty());
+        // Passing 50 m emits cue 1.
+        tr.update_with_pose_inputs(40.0, 0.0, 0.5, 0.0, 0.0, Some(55.0), None, false, 0.1);
+        assert_eq!(tr.take_pending_voiceover_cues(), vec![vec![307]]);
+
+        // 10 s non-fatal cone-hit cooldown (`0x004991c0`).
+        assert!(tr.record_non_fatal_cone_hit());
+        assert!(!tr.record_non_fatal_cone_hit(), "cooldown must suppress repeat within 10 s");
+        tr.update_with_pose_inputs(40.0, 0.0, 0.5, 0.0, 0.0, Some(60.0), None, false, 10.1);
+        assert!(tr.record_non_fatal_cone_hit(), "cooldown must clear after 10 s");
+
+        // 2. `CFailedSchoolExplanationUI` (`0x00542330`): up to 7 deduplicated fault keys,
+        //    17-lesson `0x0054280c` OOB table (`B1 -> OOBYAFAIL`, `A9 -> OOB_TTFAIL`),
+        //    DLS gate/zone override keys, and `-2` suppress sentinel.
+        tr.record_obstacle_hit();
+        let fail_rep = tr.build_post_run_report(
+            0,
+            25.0,
+            &school.lessons[0],
+            SchoolPassOutcome::default(),
+            false,
+            2,
+        );
+        assert_eq!(fail_rep.grade_0_4, 0);
+        assert_eq!(fail_rep.comment_bstrings_key, "SCOM_FAIL3");
+        assert!(fail_rep.failure_keys.contains(&"OOBYAFAIL".to_string()));
+        assert_eq!(SCHOOL_OOB_FAULT_KEYS[13], "OOB_TTFAIL"); // A9 tickertapes
+
+        // 3. Progression & Unlocks (`0x005699ba` + `0x00565a80`):
+        //    Passing B5 (`idx 4`) backfills B1..B4 and awards Basic Diploma!
+        let b5_out = school.record_lesson_pass(4, 85.0, SchoolMedal::Silver);
+        assert_eq!(b5_out.unlocked_lesson_idx, Some(5)); // B6
+        assert_eq!(
+            b5_out.awarded_diploma,
+            Some((SchoolDiplomaTrack::Basic, SchoolMedal::Silver))
+        );
+        assert_eq!(school.basic_diploma(), SchoolMedal::Silver);
+
+        // Passing A1 (`idx 6`) unlocks stage 53 (Bisanne); all-Gold A1..A12 unlocks Car 07 + Advanced Gold Diploma!
+        let a1_out = school.record_lesson_pass(6, 15.0, SchoolMedal::Gold);
+        assert_eq!(a1_out.unlocked_stage_id, Some(53));
+        assert_eq!(a1_out.unlocked_car_slot, None);
+        for idx in 7..16 {
+            let _ = school.record_lesson_pass(idx, 10.0, SchoolMedal::Gold);
+        }
+        let a12_out = school.record_lesson_pass(16, 70.0, SchoolMedal::Gold);
+        assert_eq!(a12_out.unlocked_stage_id, Some(71));
+        assert_eq!(a12_out.unlocked_car_slot, Some(SCHOOL_ALL_GOLD_CAR_SLOT));
+        assert_eq!(
+            a12_out.awarded_diploma,
+            Some((SchoolDiplomaTrack::Advanced, SchoolMedal::Gold))
         );
     }
 }

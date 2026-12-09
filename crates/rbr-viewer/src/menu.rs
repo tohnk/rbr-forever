@@ -49,13 +49,15 @@ use rbr_formats::vfs::{
     CarPhysicsIdentity, ContentFingerprint, RbrVfs, list_rbz_entries, read_rbz_entry,
 };
 use rbr_gameplay::{
-    BannerKind, HotseatSession, RallyCampaign, RallySchoolCurriculum, SchoolMedal, StageBanner,
-    StageResult, StageRetireReason, TelemetryConfig, format_stage_time, synthesize_stage_par_time_s,
+    BannerKind, HotseatSession, RallyCampaign, RallySchoolCurriculum, RepairNodePhase,
+    SchoolCriterionStatus, SchoolMedal, SchoolPassOutcome, SchoolPostRunReport,
+    SchoolTriggerSession, ServiceOvertimeRule, StageBanner, StageResult, StageRetireReason,
+    TelemetryConfig, format_stage_time, synthesize_stage_par_time_s,
 };
 use rbr_physics::{
     CarPhysicsConfig, DrivetrainType, FfbSettings, StageCollision, StageSurface,
     StageSurfaceOutcome, StageWearState, SurfaceDatabase, VehicleDamageState,
-    resolve_physics_for_car,
+    part_severity_bstrings_key, resolve_physics_for_car,
 };
 use rbr_render::{
     CarTurntableOverlay, CockpitPartVisibility, CockpitVisibilityOverrides, HUD_SCALE_MAX,
@@ -597,6 +599,8 @@ pub struct LauncherMenu {
     // [3] Rally School
     pub school: RallySchoolCurriculum,
     pub selected_lesson: usize,
+    /// Active multi-page `CRSLessonInstructionUI` briefing page (`0..briefing_pages.len()`).
+    pub selected_school_briefing_page: usize,
 
     // [4] Car Setup Garage
     pub setup_doc: CarSetupDoc,
@@ -700,6 +704,17 @@ pub struct LauncherMenu {
     pub last_finish_note: Option<String>,
     /// Most recent Rally School attempt outcome (cleared on launch/restart).
     pub last_school_outcome: Option<SchoolAttemptOutcome>,
+    /// Detailed retail Rally School evaluation report (`CSchoolResultsUI` `PERF_EVAL`,
+    /// `CFailedSchoolExplanationUI` 7-bullet coaching, `CSchoolAwardUI`/`CRSEndTrialUI`/`CRSEndRideUI`).
+    pub last_school_report: Option<SchoolPostRunReport>,
+    /// Last `SchoolPassOutcome` recorded for the active attempt so `main.rs` can pair it with `SchoolTriggerSession`.
+    pub last_school_pass_outcome: Option<SchoolPassOutcome>,
+    /// Pending Rally School intro voiceover trigger (`lesson_idx`, `0x004b8160` -> UI speech bus).
+    pub pending_school_intro_vo: Option<usize>,
+    /// Pending Rally School post-run voiceover trigger `(grade_0_4, variant_0_3)` (`0x004b8200`).
+    pub pending_school_post_run_vo: Option<(u8, u8)>,
+    /// Pending Rally School `{0,0,0,NULL}` voiceover stop/flush on launch/demo/exit (`0x004b8200`).
+    pub pending_stop_school_vo: bool,
     /// Bounded 64-entry LRU cache of 2D stage minimap & elevation previews (caches misses too)
     /// so redraws and mouse hit-testing are O(1) `Arc::clone` with zero disk I/O.
     stage_preview_cache: RefCell<StagePreviewCache>,
@@ -901,6 +916,7 @@ impl LauncherMenu {
             selected_service_item: 0,
             school,
             selected_lesson: 0,
+            selected_school_briefing_page: 0,
             setup_doc: CarSetupDoc::default(),
             setup_ranges: CarSetupRanges::default(),
             setup_car_key: String::new(),
@@ -957,6 +973,11 @@ impl LauncherMenu {
             active_run_attempt_token: None,
             last_finish_note: None,
             last_school_outcome: None,
+            last_school_report: None,
+            last_school_pass_outcome: None,
+            pending_school_intro_vo: None,
+            pending_school_post_run_vo: None,
+            pending_stop_school_vo: false,
             stage_preview_cache: RefCell::new(StagePreviewCache::default()),
             preview_headlights: false,
             hovered_car_preview: false,
@@ -1035,6 +1056,7 @@ impl LauncherMenu {
             selected_service_item: 0,
             school,
             selected_lesson: 0,
+            selected_school_briefing_page: 0,
             setup_doc: CarSetupDoc::default(),
             setup_ranges: CarSetupRanges::default(),
             setup_car_key: String::new(),
@@ -1091,6 +1113,11 @@ impl LauncherMenu {
             active_run_attempt_token: None,
             last_finish_note: None,
             last_school_outcome: None,
+            last_school_report: None,
+            last_school_pass_outcome: None,
+            pending_school_intro_vo: None,
+            pending_school_post_run_vo: None,
+            pending_stop_school_vo: false,
             stage_preview_cache: RefCell::new(StagePreviewCache::default()),
             preview_headlights: false,
             hovered_car_preview: false,
@@ -2540,6 +2567,36 @@ impl LauncherMenu {
             .is_some_and(|c| c.player_name == active_name && c.active_service_park.is_some())
     }
 
+    /// Advance active Service Park live repair timer (`rbr_sse_non4gb:0x005b1640`, `30.0x` scale).
+    /// Returns `true` when all ordered repairs and the 3.0 s post-complete hold finish and commit.
+    pub fn tick_service_park(&mut self, dt_s: f32) -> bool {
+        if self.active_hotseat.is_some() || !dt_s.is_finite() || dt_s <= 0.0 {
+            return false;
+        }
+        let active_name = self.active_profile_name().to_string();
+        let Some(camp) = self.active_campaign.as_mut() else {
+            return false;
+        };
+        if camp.player_name != active_name {
+            return false;
+        }
+        let finished = camp
+            .active_service_park
+            .as_mut()
+            .is_some_and(|sp| sp.repair_in_progress && sp.tick(dt_s));
+        if finished {
+            let pen = camp.commit_service_park();
+            let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
+            self.status_message = Some(if pen > 0.0 {
+                format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
+            } else {
+                "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
+            });
+            return true;
+        }
+        false
+    }
+
     fn campaign_visible_for_active_profile(&self) -> bool {
         let active_name = self.active_profile_name();
         self.active_campaign
@@ -2644,6 +2701,38 @@ impl LauncherMenu {
     pub fn clear_finish_outcome(&mut self) {
         self.last_finish_note = None;
         self.last_school_outcome = None;
+        self.last_school_report = None;
+        self.last_school_pass_outcome = None;
+    }
+
+    /// Populates `last_school_report` from the live [`SchoolTriggerSession`] and queues the
+    /// synchronized post-exercise instructor voiceover (`0x004b8200` `kind = 4/5/6`, `variant = 0..=3`).
+    pub fn finalize_school_post_run_report(
+        &mut self,
+        tracker: Option<&SchoolTriggerSession>,
+        lesson_idx: usize,
+        elapsed_time_s: f32,
+        retired: bool,
+    ) {
+        let Some(lesson) = self.school.lessons.get(lesson_idx) else {
+            return;
+        };
+        let pass_outcome = self
+            .last_school_pass_outcome
+            .unwrap_or(SchoolPassOutcome {
+                old_medal: lesson.medal,
+                new_medal: SchoolMedal::None,
+                ..SchoolPassOutcome::default()
+            });
+        let variant = (elapsed_time_s.to_bits().wrapping_add(lesson_idx as u32) & 3) as u8;
+        let report = if let Some(tr) = tracker {
+            tr.build_post_run_report(lesson_idx, elapsed_time_s, lesson, pass_outcome, retired, variant)
+        } else {
+            let synth = SchoolTriggerSession::for_lesson(lesson);
+            synth.build_post_run_report(lesson_idx, elapsed_time_s, lesson, pass_outcome, retired, variant)
+        };
+        self.pending_school_post_run_vo = Some((report.grade_0_4, report.comment_variant_0_3));
+        self.last_school_report = Some(report);
     }
 
     /// Discards a staged `MenuCommand::LaunchDrive` when scene/rig loading fails, preserving the
@@ -2984,6 +3073,8 @@ impl LauncherMenu {
         let mut banner_note = None;
         let mut counts_for_pb_and_stats = total_time_s.is_finite() && total_time_s > 0.0;
         self.last_school_outcome = None;
+        self.last_school_report = None;
+        self.last_school_pass_outcome = None;
 
         match self.active_run_mode {
             ActiveRunMode::RallyCampaign => {
@@ -3060,24 +3151,38 @@ impl LauncherMenu {
                 // Retail `EndRace` (`RBR!0x004808d8..0x004808e6`): mode `7` (Rally School) saves
                 // school progress (`school.ini`) only — never Quick Race `records` or stage `.gho`.
                 counts_for_pb_and_stats = false;
-                if let Some(lesson) = self.school.lessons.get_mut(lesson_idx) {
-                    let code = lesson.code.clone();
-                    let bronze = lesson.bronze_time_s;
+                if let Some((code, bronze, old_medal)) = self
+                    .school
+                    .lessons
+                    .get(lesson_idx)
+                    .map(|l| (l.code.clone(), l.bronze_time_s, l.medal))
+                {
                     match school_trigger_result {
                         Some(Err(reason)) => {
                             self.last_school_outcome =
                                 Some(SchoolAttemptOutcome::Failed(reason.clone()));
+                            self.last_school_pass_outcome = Some(SchoolPassOutcome {
+                                old_medal,
+                                new_medal: SchoolMedal::None,
+                                ..SchoolPassOutcome::default()
+                            });
                             banner_note = Some(format!("SCHOOL {code} FAILED: {reason}"));
                         }
                         Some(Ok(judged_medal)) => {
-                            let medal = lesson.record_graded_attempt(total_time_s, judged_medal);
-                            if medal != SchoolMedal::None {
+                            let outcome = self.school.record_lesson_pass(
+                                lesson_idx,
+                                total_time_s,
+                                judged_medal,
+                            );
+                            if outcome.new_medal != SchoolMedal::None {
                                 let _ = self
                                     .school
                                     .save_progress(&self.saves_dir.join("school.ini"));
                             }
-                            self.last_school_outcome = Some(SchoolAttemptOutcome::Medal(medal));
-                            banner_note = Some(match medal {
+                            self.last_school_outcome =
+                                Some(SchoolAttemptOutcome::Medal(outcome.new_medal));
+                            self.last_school_pass_outcome = Some(outcome);
+                            banner_note = Some(match outcome.new_medal {
                                 SchoolMedal::None => format!(
                                     "SCHOOL {code}: TRY AGAIN (TARGET {})",
                                     format_stage_time(bronze)
@@ -3086,14 +3191,36 @@ impl LauncherMenu {
                             });
                         }
                         None => {
-                            let medal = lesson.record_attempt(total_time_s);
-                            if medal != SchoolMedal::None {
+                            let time_medal = self.school.lessons.get(lesson_idx).map_or(
+                                SchoolMedal::None,
+                                |l| {
+                                    if !total_time_s.is_finite() || total_time_s <= 0.0 {
+                                        SchoolMedal::None
+                                    } else if total_time_s <= l.gold_time_s {
+                                        SchoolMedal::Gold
+                                    } else if total_time_s <= l.silver_time_s {
+                                        SchoolMedal::Silver
+                                    } else if total_time_s <= l.bronze_time_s {
+                                        SchoolMedal::Bronze
+                                    } else {
+                                        SchoolMedal::None
+                                    }
+                                },
+                            );
+                            let outcome = self.school.record_lesson_pass(
+                                lesson_idx,
+                                total_time_s,
+                                time_medal,
+                            );
+                            if outcome.new_medal != SchoolMedal::None {
                                 let _ = self
                                     .school
                                     .save_progress(&self.saves_dir.join("school.ini"));
                             }
-                            self.last_school_outcome = Some(SchoolAttemptOutcome::Medal(medal));
-                            banner_note = Some(match medal {
+                            self.last_school_outcome =
+                                Some(SchoolAttemptOutcome::Medal(outcome.new_medal));
+                            self.last_school_pass_outcome = Some(outcome);
+                            banner_note = Some(match outcome.new_medal {
                                 SchoolMedal::None => format!(
                                     "SCHOOL {code}: TRY AGAIN (TARGET {})",
                                     format_stage_time(bronze)
@@ -3542,27 +3669,82 @@ impl LauncherMenu {
             && camp.player_name == active_profile
             && let Some(sp) = camp.active_service_park.as_mut()
         {
+            let has_advice_row = !sp.items.is_empty() && !sp.repair_in_progress;
+            let row_count = if has_advice_row {
+                sp.items.len() + 1
+            } else {
+                sp.items.len()
+            };
+            let advice_row_idx = sp.items.len();
             match code {
                 KeyCode::ArrowUp | KeyCode::KeyW => {
                     self.selected_service_item = self.selected_service_item.saturating_sub(1);
                 }
                 KeyCode::ArrowDown | KeyCode::KeyS => {
-                    if !sp.items.is_empty() {
+                    if row_count > 0 {
                         self.selected_service_item =
-                            (self.selected_service_item + 1).min(sp.items.len() - 1);
+                            (self.selected_service_item + 1).min(row_count - 1);
+                    }
+                }
+                KeyCode::KeyM => {
+                    if !sp.repair_in_progress {
+                        let chosen = sp.apply_mechanics_advice();
+                        let used_min = sp.selected_repair_time_s() / 60.0;
+                        self.status_message = Some(format!(
+                            "MANAGER ADVICE: {chosen} PART(S) QUEUED ({used_min:.1} MIN)"
+                        ));
                     }
                 }
                 KeyCode::Space | KeyCode::ArrowLeft | KeyCode::ArrowRight => {
-                    sp.toggle_item(self.selected_service_item);
+                    if !sp.repair_in_progress {
+                        if has_advice_row && self.selected_service_item == advice_row_idx {
+                            let chosen = sp.apply_mechanics_advice();
+                            let used_min = sp.selected_repair_time_s() / 60.0;
+                            self.status_message = Some(format!(
+                                "MANAGER ADVICE: {chosen} PART(S) QUEUED ({used_min:.1} MIN)"
+                            ));
+                        } else {
+                            sp.toggle_item(self.selected_service_item);
+                        }
+                    }
                 }
                 KeyCode::Enter => {
-                    let pen = camp.commit_service_park();
-                    let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
-                    self.status_message = Some(if pen > 0.0 {
-                        format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
+                    if sp.repair_in_progress {
+                        // Retail `CServiceParkTimerUI` fast-forward (`0x005c5920` + `0x005b11c0`)
+                        // immediately completes queued work and exits Service Park.
+                        sp.fast_forward();
+                        let pen = camp.commit_service_park();
+                        let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
+                        self.status_message = Some(if pen > 0.0 {
+                            format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
+                        } else {
+                            "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
+                        });
+                    } else if has_advice_row && self.selected_service_item == advice_row_idx {
+                        let chosen = sp.apply_mechanics_advice();
+                        let used_min = sp.selected_repair_time_s() / 60.0;
+                        self.status_message = Some(format!(
+                            "MANAGER ADVICE: {chosen} PART(S) QUEUED ({used_min:.1} MIN)"
+                        ));
+                    } else if sp.items.iter().any(|it| it.selected) {
+                        // Retail `SP_REPAIR` (`0x005c5a7b` + `0x005afe30`): launch live 30x repair.
+                        sp.start_repairs();
+                        self.selected_service_item =
+                            self.selected_service_item.min(sp.items.len().saturating_sub(1));
+                        self.status_message = Some(
+                            "REPAIRS IN PROGRESS (30X) - PRESS [ENTER] TO FAST-FORWARD"
+                                .to_string(),
+                        );
                     } else {
-                        "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
-                    });
+                        // Zero-order confirm (`0x005c5a59` -> `0x005c5530`): commit immediately.
+                        let pen = camp.commit_service_park();
+                        let _ = camp.save_summary(&self.saves_dir.join("campaign.ini"));
+                        self.status_message = Some(if pen > 0.0 {
+                            format!("REPAIRS COMPLETE! OVERTIME PENALTY: +{pen:.0}S")
+                        } else {
+                            "ALL REPAIRS FINISHED WITHIN SERVICE WINDOW!".to_string()
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -3779,13 +3961,37 @@ impl LauncherMenu {
     fn handle_school_key(&mut self, code: KeyCode) -> MenuCommand {
         match code {
             KeyCode::ArrowUp | KeyCode::KeyW => {
-                self.selected_lesson = self.selected_lesson.saturating_sub(1);
+                let next = self.selected_lesson.saturating_sub(1);
+                if next != self.selected_lesson {
+                    self.selected_lesson = next;
+                    self.selected_school_briefing_page = 0;
+                    self.pending_school_intro_vo = Some(self.selected_lesson);
+                }
             }
             KeyCode::ArrowDown | KeyCode::KeyS => {
                 if !self.school.lessons.is_empty() {
-                    self.selected_lesson =
-                        (self.selected_lesson + 1).min(self.school.lessons.len() - 1);
+                    let next = (self.selected_lesson + 1).min(self.school.lessons.len() - 1);
+                    if next != self.selected_lesson {
+                        self.selected_lesson = next;
+                        self.selected_school_briefing_page = 0;
+                        self.pending_school_intro_vo = Some(self.selected_lesson);
+                    }
                 }
+            }
+            KeyCode::ArrowLeft | KeyCode::KeyA => {
+                self.selected_school_briefing_page =
+                    self.selected_school_briefing_page.saturating_sub(1);
+            }
+            KeyCode::ArrowRight => {
+                if let Some(l) = self.school.lessons.get(self.selected_lesson)
+                    && !l.briefing_pages.is_empty()
+                {
+                    self.selected_school_briefing_page =
+                        (self.selected_school_briefing_page + 1).min(l.briefing_pages.len() - 1);
+                }
+            }
+            KeyCode::KeyI => {
+                self.pending_school_intro_vo = Some(self.selected_lesson);
             }
             KeyCode::KeyG => {
                 self.ghost_enabled = !self.ghost_enabled;
@@ -3802,6 +4008,7 @@ impl LauncherMenu {
                 let stage_spec = self.stage_spec_for_id(lesson.stage_id);
                 if let Some(rec) = lesson.load_demo_arp_recording(&self.game_root, &stage_spec) {
                     self.status_message = None;
+                    self.pending_stop_school_vo = true;
                     self.open = false;
                     return MenuCommand::LaunchReplayRecording {
                         recording: Box::new(rec),
@@ -3819,6 +4026,7 @@ impl LauncherMenu {
                     self.status_message = Some("NO CARS AVAILABLE".to_string());
                     return MenuCommand::None;
                 };
+                self.pending_stop_school_vo = true;
                 let stage_spec = self.stage_spec_for_id(lesson.stage_id);
                 // Load authentic `Physics/school/*.lsp` setup from `physics.rbz`!
                 let setup_override = read_rbz_entry(
@@ -6195,8 +6403,13 @@ impl LauncherMenu {
                     && camp.player_name == active_name
                     && let Some(sp) = camp.active_service_park.as_ref()
                 {
+                    let row_count = if !sp.items.is_empty() && !sp.repair_in_progress {
+                        sp.items.len() + 1
+                    } else {
+                        sp.items.len()
+                    };
                     let prev = self.selected_service_item;
-                    self.selected_service_item = clamp_step(prev, sp.items.len());
+                    self.selected_service_item = clamp_step(prev, row_count);
                     self.selected_service_item != prev
                 } else if self.active_hotseat.is_none()
                     && !self.campaign_visible_for_active_profile()
@@ -6319,8 +6532,24 @@ impl LauncherMenu {
                             && camp.player_name == active_name
                             && let Some(sp) = camp.active_service_park.as_mut()
                         {
-                            self.selected_service_item = idx.min(sp.items.len().saturating_sub(1));
-                            sp.toggle_item(self.selected_service_item);
+                            let has_advice_row = !sp.items.is_empty() && !sp.repair_in_progress;
+                            let row_count = if has_advice_row {
+                                sp.items.len() + 1
+                            } else {
+                                sp.items.len()
+                            };
+                            self.selected_service_item = idx.min(row_count.saturating_sub(1));
+                            if !sp.repair_in_progress {
+                                if has_advice_row && self.selected_service_item == sp.items.len() {
+                                    let chosen = sp.apply_mechanics_advice();
+                                    let used_min = sp.selected_repair_time_s() / 60.0;
+                                    self.status_message = Some(format!(
+                                        "MANAGER ADVICE: {chosen} PART(S) QUEUED ({used_min:.1} MIN)"
+                                    ));
+                                } else {
+                                    sp.toggle_item(self.selected_service_item);
+                                }
+                            }
                             MenuCommand::None
                         } else if self.active_hotseat.is_some()
                             || self.campaign_visible_for_active_profile()
@@ -6648,6 +6877,102 @@ impl LauncherMenu {
                             ));
                         }
                     }
+                    // Retail `PERF_EVAL` per-gate (`0x00497e70`) & per-speed-zone (`0x005a11b0`)
+                    // scorecard rows + `CFailedSchoolExplanationUI` (`0x00542330`) & `CSchoolAwardUI`
+                    // / `CRSEndTrialUI` / `CRSEndRideUI` coaching, comments, unlocks & diplomas!
+                    if let Some(report) = self
+                        .last_school_report
+                        .as_ref()
+                        .filter(|r| r.lesson_idx == lesson_idx)
+                    {
+                        for row in &report.gate_rows {
+                            let lbl = self.tr_ui(row.label_key, row.default_label);
+                            let st_lbl = self.tr_ui(
+                                row.status.bstrings_key(),
+                                row.status.default_label(),
+                            );
+                            let tone = match row.status {
+                                SchoolCriterionStatus::Perfect => MenuTone::Heading,
+                                SchoolCriterionStatus::Pass => MenuTone::Good,
+                                SchoolCriterionStatus::Early | SchoolCriterionStatus::Late => {
+                                    MenuTone::Warning
+                                }
+                                SchoolCriterionStatus::Failed => MenuTone::Danger,
+                                SchoolCriterionStatus::Pending | SchoolCriterionStatus::Active => {
+                                    MenuTone::Muted
+                                }
+                            };
+                            standings_rows.push((lbl, st_lbl, tone));
+                        }
+                        for zrow in &report.speed_zone_rows {
+                            let lbl = format!("KEEP TO {:.0} KPH", zrow.target_speed_kmh);
+                            let st_lbl = self.tr_ui(
+                                zrow.status.bstrings_key(),
+                                zrow.status.default_label(),
+                            );
+                            let tone = match zrow.status {
+                                SchoolCriterionStatus::Perfect => MenuTone::Heading,
+                                SchoolCriterionStatus::Pass => MenuTone::Good,
+                                SchoolCriterionStatus::Failed => MenuTone::Danger,
+                                _ => MenuTone::Warning,
+                            };
+                            standings_rows.push((lbl, st_lbl, tone));
+                        }
+                        // Synchronized instructor comment (`SCOM_FAIL/OK/PERF1..4`) matching Ogg VO.
+                        let comment = self.tr_ui(report.comment_bstrings_key, "");
+                        if !comment.is_empty() {
+                            bulletins.push(comment);
+                        }
+                        if report.grade_0_4 == 0 {
+                            for fk in &report.failure_keys {
+                                let txt = self.tr_ui(fk, fk);
+                                if !txt.is_empty() && !bulletins.contains(&txt) {
+                                    bulletins.push(txt);
+                                }
+                            }
+                        } else {
+                            let status_txt = self.tr_ui(report.status_bstrings_key, "");
+                            if !status_txt.is_empty() {
+                                bulletins.push(status_txt);
+                            }
+                            if let Some(next_idx) = report.unlocked_lesson_idx
+                                && let Some(next_l) = self.school.lessons.get(next_idx)
+                            {
+                                bulletins.push(format!(
+                                    "UNLOCKED LESSON: {} {}",
+                                    next_l.code,
+                                    next_l.title.to_uppercase()
+                                ));
+                            }
+                            if let Some(sid) = report.unlocked_stage_id {
+                                let st_name = self
+                                    .catalog
+                                    .stages
+                                    .iter()
+                                    .find(|s| parse_track_id_from_spec(&s.spec) == sid)
+                                    .map_or_else(
+                                        || format!("STAGE #{sid}"),
+                                        |s| s.display_name.to_uppercase(),
+                                    );
+                                bulletins.push(format!("UNLOCKED STAGE: {st_name}"));
+                            }
+                            if report.unlocked_car_slot.is_some() {
+                                bulletins.push("UNLOCKED CAR: SUBARU IMPREZA 2000".to_string());
+                            }
+                            if let Some((track, med)) = report.awarded_diploma {
+                                let dip_lbl = self.tr_ui(
+                                    track.bstrings_key(),
+                                    match track {
+                                        rbr_gameplay::SchoolDiplomaTrack::Basic => "BASIC DIPLOMA",
+                                        rbr_gameplay::SchoolDiplomaTrack::Advanced => {
+                                            "ADVANCED DIPLOMA"
+                                        }
+                                    },
+                                );
+                                bulletins.push(format!("{dip_lbl}: {}", self.tr_medal(med)));
+                            }
+                        }
+                    }
                 }
             }
             ActiveRunMode::SingleStage => {
@@ -6936,22 +7261,31 @@ impl LauncherMenu {
             && camp.player_name == active_name
             && let Some(sp) = &camp.active_service_park
         {
-            let used_s = sp.selected_repair_time_s();
+            let used_s = if sp.repair_in_progress {
+                sp.dynamic_estimated_time_s()
+            } else {
+                sp.selected_repair_time_s()
+            };
             let allowed_s = sp.allowed_seconds();
             let penalty_s = sp.overtime_penalty_s();
-            let fill = (used_s / allowed_s.max(1.0)).clamp(0.0, 1.0);
-            let gauge_tone = if penalty_s > 0.0 {
+            let fill = if sp.repair_in_progress {
+                let elapsed = (allowed_s - sp.remaining_s).max(0.0);
+                (elapsed / allowed_s.max(1.0)).clamp(0.0, 1.0)
+            } else {
+                (used_s / allowed_s.max(1.0)).clamp(0.0, 1.0)
+            };
+            let gauge_tone = if penalty_s > 0.0 || (sp.repair_in_progress && sp.remaining_s < 0.0) {
                 MenuTone::Danger
             } else if fill > 0.75 {
                 MenuTone::Warning
             } else {
                 MenuTone::Good
             };
-            let left_rows: Vec<MenuPanelRow> = if sp.items.is_empty() {
+            let mut left_rows: Vec<MenuPanelRow> = if sp.items.is_empty() {
                 vec![MenuPanelRow {
                     label: "CAR UNDAMAGED - NO REPAIRS NEEDED".to_string(),
                     value_text: "00:00".to_string(),
-                    badge: Some("OK".to_string()),
+                    badge: Some(self.tr_ui("D_FINE", "FINE")),
                     badge_tone: MenuTone::Good,
                     bar_01: None,
                     checked: None,
@@ -6959,21 +7293,56 @@ impl LauncherMenu {
             } else {
                 sp.items
                     .iter()
-                    .map(|it| MenuPanelRow {
-                        label: it.part_name.to_uppercase(),
-                        value_text: format!("{:.0}% | {:.0}S", it.damage_01 * 100.0, it.repair_time_s),
-                        badge: None,
-                        badge_tone: if it.damage_01 > 0.6 {
-                            MenuTone::Danger
+                    .map(|it| {
+                        let indent = "  ".repeat(it.depth.min(3));
+                        let sev_badge = self.tr_ui(
+                            part_severity_bstrings_key(it.severity_tier),
+                            it.severity_label,
+                        );
+                        let badge_tone = match it.severity_tier {
+                            0 => MenuTone::Good,
+                            1..=2 => MenuTone::Warning,
+                            _ => MenuTone::Danger,
+                        };
+                        let value_text = if sp.repair_in_progress {
+                            let phase_tag = match it.phase {
+                                RepairNodePhase::Pending => {
+                                    if it.selected { "QUEUED" } else { "SKIP" }
+                                }
+                                RepairNodePhase::Unmounting => "UNMOUNT",
+                                RepairNodePhase::Mounting => "MOUNT",
+                                RepairNodePhase::Done => "DONE",
+                            };
+                            format!("{phase_tag} | {:.0}S", it.repair_time_s)
                         } else {
-                            MenuTone::Warning
-                        },
-                        bar_01: Some(it.damage_01),
-                        checked: Some(it.selected),
+                            format!("{:.0}S | P{}", it.repair_time_s, it.priority_score)
+                        };
+                        MenuPanelRow {
+                            label: format!("{indent}{}", it.part_name.to_uppercase()),
+                            value_text,
+                            badge: Some(sev_badge),
+                            badge_tone,
+                            bar_01: Some(it.damage_01),
+                            checked: Some(it.selected),
+                        }
                     })
                     .collect()
             };
+            if !sp.items.is_empty() && !sp.repair_in_progress {
+                left_rows.push(MenuPanelRow {
+                    label: format!("[M] {}", self.tr_ui("SP_MANADV", "MANAGER ADVICE")),
+                    value_text: "AUTO-PICK".to_string(),
+                    badge: Some("ADVICE".to_string()),
+                    badge_tone: MenuTone::Heading,
+                    bar_01: None,
+                    checked: None,
+                });
+            }
 
+            let rule_tag = match sp.overtime_rule {
+                ServiceOvertimeRule::NgpFloor => "NGP FLOOR",
+                ServiceOvertimeRule::VanillaCeil => "VANILLA CEIL",
+            };
             let mut right_lines = vec![
                 MenuDetailLine {
                     left: format!("RALLY: {}", camp.title.to_uppercase()),
@@ -6986,12 +7355,27 @@ impl LauncherMenu {
                     tone: MenuTone::Normal,
                 },
                 MenuDetailLine {
-                    left: self.tr_ui("SP_ESTIM", "SELECTED WORKLOAD"),
-                    right: format!("{:.1} MIN ({:.0}S)", used_s / 60.0, used_s),
+                    left: if sp.repair_in_progress {
+                        "LIVE SERVICE CLOCK (30X)".to_string()
+                    } else {
+                        self.tr_ui("SP_ESTIM", "SELECTED WORKLOAD")
+                    },
+                    right: if sp.repair_in_progress {
+                        format!(
+                            "REM {:.1}M | EST {:.1}M",
+                            sp.remaining_s / 60.0,
+                            used_s / 60.0
+                        )
+                    } else {
+                        format!("{:.1} MIN ({:.0}S)", used_s / 60.0, used_s)
+                    },
                     tone: gauge_tone,
                 },
                 MenuDetailLine {
-                    left: self.tr_ui("SP_PEN", "OVERTIME PENALTY (10S/MIN)"),
+                    left: format!(
+                        "{} ({rule_tag})",
+                        self.tr_ui("SP_PEN", "OVERTIME PENALTY")
+                    ),
                     right: if penalty_s > 0.0 {
                         format!("+{penalty_s:.0}S")
                     } else {
@@ -7029,8 +7413,16 @@ impl LauncherMenu {
                 .unwrap_or("JOB LIST")
                 .to_uppercase();
             return MenuPanelView {
-                header_right: format!("{sp_title} // {} MIN", sp.allowed_minutes),
-                left_title: format!("{sp_title} {joblist_title} (SPACE)"),
+                header_right: if sp.repair_in_progress {
+                    format!("{sp_title} // REPAIRING 30X")
+                } else {
+                    format!("{sp_title} // {} MIN", sp.allowed_minutes)
+                },
+                left_title: if sp.repair_in_progress {
+                    format!("{sp_title} {joblist_title} (LIVE)")
+                } else {
+                    format!("{sp_title} {joblist_title} (SPACE / M)")
+                },
                 sub_tabs: Vec::new(),
                 active_sub_tab: 0,
                 left_rows,
@@ -7038,22 +7430,34 @@ impl LauncherMenu {
                 right_title: self.tr_ui("OVERALLSTAND", "SERVICE CLOCK & STANDINGS"),
                 right_lines,
                 right_gauge: Some((
-                    format!(
-                        "SERVICE CLOCK: {:.1} / {} MIN",
-                        used_s / 60.0,
-                        sp.allowed_minutes
-                    ),
+                    if sp.repair_in_progress {
+                        format!(
+                            "REMAINING: {:.1} / {} MIN (EST {:.1}M)",
+                            sp.remaining_s / 60.0,
+                            sp.allowed_minutes,
+                            used_s / 60.0
+                        )
+                    } else {
+                        format!(
+                            "SERVICE CLOCK: {:.1} / {} MIN",
+                            used_s / 60.0,
+                            sp.allowed_minutes
+                        )
+                    },
                     fill,
                     gauge_tone,
                 )),
                 footer_summary: format!(
-                    "SERVICE PARK AFTER SS{}  |  SELECTED: {:.1} MIN  |  PENALTY: +{:.0}S",
+                    "SERVICE PARK AFTER SS{}  |  WORKLOAD: {:.1} MIN  |  PENALTY: +{:.0}S ({rule_tag})",
                     sp.completed_stage_index + 1,
                     used_s / 60.0,
                     penalty_s
                 ),
-                footer_actions: "[SPACE] TOGGLE PART REPAIR   [ENTER] COMPLETE SERVICE & ADVANCE"
-                    .to_string(),
+                footer_actions: if sp.repair_in_progress {
+                    "[ENTER] FAST-FORWARD & COMPLETE SERVICE".to_string()
+                } else {
+                    "[SPACE] TOGGLE PART  [M] MANAGER ADVICE  [ENTER] START REPAIRS".to_string()
+                },
             };
         }
 
@@ -7104,8 +7508,13 @@ impl LauncherMenu {
                 } else {
                     String::new()
                 };
+                let prior_dnf = camp.has_prior_stage_dnf(rank, camp.current_stage_idx + 1);
                 let right = if st.retired {
-                    "DNF".to_string()
+                    if prior_dnf {
+                        "/ DNF".to_string()
+                    } else {
+                        "DNF".to_string()
+                    }
                 } else {
                     format!("{}{pts}", format_stage_time(st.total_time_s))
                 };
@@ -7117,8 +7526,12 @@ impl LauncherMenu {
                 };
                 right_lines.push(MenuDetailLine {
                     left: format!(
-                        "{:2}. {}{}",
-                        rank + 1,
+                        "{}. {}{}",
+                        if prior_dnf {
+                            " /".to_string()
+                        } else {
+                            format!("{:2}", rank + 1)
+                        },
                         st.driver_name.to_uppercase(),
                         car_suffix,
                     ),
@@ -7131,6 +7544,21 @@ impl LauncherMenu {
                         MenuTone::Normal
                     },
                 });
+            }
+            let mfg = camp.manufacturer_points();
+            if mfg.iter().any(|(_, p)| *p > 0) {
+                right_lines.push(MenuDetailLine {
+                    left: "MANUFACTURER STANDINGS".to_string(),
+                    right: "PTS".to_string(),
+                    tone: MenuTone::Heading,
+                });
+                for (mi, (team, pts)) in mfg.iter().take(3).enumerate() {
+                    right_lines.push(MenuDetailLine {
+                        left: format!("{}. {}", mi + 1, team.to_uppercase()),
+                        right: format!("{pts}P"),
+                        tone: MenuTone::Muted,
+                    });
+                }
             }
             if !camp.last_stage_bulletins.is_empty() {
                 right_lines.push(MenuDetailLine {
@@ -7390,8 +7818,26 @@ impl LauncherMenu {
                     MenuTone::Muted
                 },
             });
-            // Word-wrap authentic localized bstrings.* briefing text (Unicode-aware char wrapping).
-            for wrapped in wrap_uppercase(&l.briefing, 46).into_iter().take(8) {
+            // Word-wrap authentic localized multi-page `B1INSTR..A12INSTR` briefing (`0x005a22f0`).
+            let page_count = l.briefing_pages.len().max(1);
+            let page_idx = self.selected_school_briefing_page.min(page_count - 1);
+            if page_count > 1 {
+                right_lines.push(MenuDetailLine {
+                    left: format!(
+                        "{} (PAGE {}/{})",
+                        self.tr_ui("LESSON_INST", "BRIEFING"),
+                        page_idx + 1,
+                        page_count
+                    ),
+                    right: "[LEFT/RIGHT] PAGE  [I] VOICE".to_string(),
+                    tone: MenuTone::Heading,
+                });
+            }
+            let active_page = l
+                .briefing_pages
+                .get(page_idx)
+                .map_or(l.briefing.as_str(), String::as_str);
+            for wrapped in wrap_uppercase(active_page, 46).into_iter().take(7) {
                 right_lines.push(MenuDetailLine {
                     left: wrapped,
                     right: String::new(),
@@ -7406,6 +7852,15 @@ impl LauncherMenu {
             .iter()
             .filter(|l| l.medal != SchoolMedal::None)
             .count();
+        let basic_dip = self.school.basic_diploma();
+        let adv_dip = self.school.advanced_diploma();
+        let dip_badge = if adv_dip != SchoolMedal::None {
+            format!("  |  ADV DIPLOMA: {}", self.tr_medal(adv_dip))
+        } else if basic_dip != SchoolMedal::None {
+            format!("  |  BASIC DIPLOMA: {}", self.tr_medal(basic_dip))
+        } else {
+            String::new()
+        };
         let school_title = self.tr_ui("RALLY_SCHOOL", "RALLY SCHOOL");
         let bstr_ext = self.locale_code.ext().to_ascii_uppercase();
         MenuPanelView {
@@ -7431,7 +7886,7 @@ impl LauncherMenu {
             right_lines,
             right_gauge: None,
             footer_summary: format!(
-                "{school_title}  |  {passed}/{}  |  {}: {}",
+                "{school_title}  |  {passed}/{}{dip_badge}  |  {}: {}",
                 self.school.lessons.len(),
                 self.tr_ui("GHOSTCARS", "INSTRUCTOR GHOST"),
                 if self.ghost_enabled {
@@ -7440,7 +7895,8 @@ impl LauncherMenu {
                     self.tr_ui("OFF", "OFF")
                 }
             ),
-            footer_actions: "[ENTER] START LESSON   [D] WATCH .ARP DEMO   [G] TOGGLE GHOST".to_string(),
+            footer_actions:
+                "[ENTER] START  [D] .ARP DEMO  [LEFT/RIGHT] PAGE  [I] VOICE  [G] GHOST".to_string(),
         }
     }
 
@@ -12623,6 +13079,184 @@ mod stage_minimap_tests {
                 .is_some_and(|m| m.contains("DELETED")),
             "MM-L1: status_message must confirm deletion (got {:?})",
             menu.status_message
+        );
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn bundle2_service_park_menu_manadv_badges_and_live_repair_flow() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_menu_b2_sp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+
+        let mut menu = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            Some("Maps/track-41_M"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            true,
+            true,
+        );
+        menu.active_tab = super::MenuTab::Rally;
+        let rally = menu.season.rallies[0].clone();
+        let mut camp = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            0,
+            &menu.catalog,
+            &menu.par_times,
+            menu.ai_roster.clone(),
+            menu.active_profile_name(),
+        );
+        let dmg = VehicleDamageState {
+            radiator_damage: 0.30, // Severe (tier 4)
+            turbo_damage: 0.50,    // Medium (tier 3)
+            ..VehicleDamageState::default()
+        };
+        camp.active_service_park = Some(ServiceParkSession::from_damage(
+            camp.title.clone(),
+            0,
+            None,
+            &dmg,
+            20,
+            2,
+            3,
+        ));
+        menu.active_campaign = Some(camp);
+
+        // Panel displays discrete retail severity badges + bottom SP_MANADV row.
+        let panel = menu
+            .to_overlay_state()
+            .panel
+            .expect("Service Park panel view");
+        assert!(panel.left_rows.len() >= 3);
+        assert!(panel.left_rows[0].badge.is_some(), "part row must display discrete severity badge");
+        assert!(
+            panel.left_rows.last().unwrap().label.contains("[M]"),
+            "last row must expose SP_MANADV Manager Advice action"
+        );
+
+        // Pressing KeyM runs Manager Advice.
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyM, false);
+        assert!(
+            menu.status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("MANAGER ADVICE"))
+        );
+
+        // Pressing Enter starts live 30x repair; ticking progresses; second Enter fast-forwards & commits!
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(
+            menu.active_campaign
+                .as_ref()
+                .and_then(|c| c.active_service_park.as_ref())
+                .is_some_and(|sp| sp.repair_in_progress),
+            "Enter with selected items must start live 30x repair"
+        );
+        let _ = menu.tick_service_park(0.5);
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        assert!(
+            !menu.in_service_park(),
+            "second Enter during live repair must fast-forward & commit Service Park"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn bundle2_rally_school_post_run_scorecard_multipage_briefing_and_vo_triggers() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if !root.is_dir() {
+            return;
+        }
+        let tmp_saves = std::env::temp_dir().join(format!(
+            "rbr_menu_b2_school_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_saves);
+        std::fs::create_dir_all(&tmp_saves).unwrap();
+
+        let mut menu = super::LauncherMenu::new(
+            &root,
+            tmp_saves.clone(),
+            Some("Maps/track-81_M"),
+            Some("Cars/XSARA/XSARA.sgc"),
+            "dry",
+            true,
+            true,
+        );
+        menu.active_tab = super::MenuTab::School;
+        // Multi-page briefing (`B1INSTR` + `B1INSTR2`, `A2INSTR..A2INSTR4`, `A5INSTR2`):
+        let b1 = &menu.school.lessons[0];
+        assert_eq!(b1.briefing_pages.len(), 2, "B1 must load multi-page B1INSTR2");
+        let a2 = &menu.school.lessons[7];
+        assert_eq!(a2.briefing_pages.len(), 4, "A2 must load all 4 pages A2INSTR..A2INSTR4");
+        let a5 = &menu.school.lessons[10];
+        assert_eq!(a5.briefing_pages.len(), 2, "A5 must load multi-page A5INSTR2");
+        let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+        assert_eq!(menu.selected_school_briefing_page, 1);
+        let _ = menu.handle_key(winit::keyboard::KeyCode::KeyI, false);
+        assert_eq!(menu.pending_school_intro_vo, Some(0));
+
+        // Post-exercise scorecard & synchronized voiceover trigger on B3 fail + A1 pass!
+        let b3_idx = 2usize;
+        menu.active_run_mode = super::ActiveRunMode::RallySchool { lesson_idx: b3_idx };
+        let b3_dls = std::fs::read(root.join("Maps/track-83_M.dls"))
+            .ok()
+            .and_then(|b| rbr_formats::dls::DlsFile::parse(&b).ok());
+        let mut tracker = rbr_gameplay::SchoolTriggerSession::for_lesson_with_dls(
+            &menu.school.lessons[b3_idx],
+            b3_dls.as_ref(),
+        );
+        tracker.record_obstacle_hit();
+        let _ = menu.submit_finish(
+            "Maps/track-83_M",
+            12.0,
+            0.0,
+            None,
+            None,
+            "IMPREZA03",
+            None,
+            VehicleDamageState::default(),
+            Some(Err("HIT OBSTACLE / CONE LINE".to_string())),
+            None,
+        );
+        menu.finalize_school_post_run_report(Some(&tracker), b3_idx, 12.0, false);
+        assert!(menu.pending_school_post_run_vo.is_some_and(|(g, _)| g == 0));
+
+        let res = rbr_gameplay::StageResult {
+            raw_time_s: 12.0,
+            penalties_s: 0.0,
+            total_time_s: 12.0,
+            split1_s: None,
+            split2_s: None,
+            max_speed_kmh: 95.0,
+            false_start: false,
+            resets_count: 0,
+            impact_count: 1,
+            tyres_changed: 0,
+            fidelity_mode: rbr_formats::fidelity::FidelityMode::AuthenticNgp75,
+            practice_tainted: false,
+            retired_reason: None,
+        };
+        let overlay = menu.build_post_stage_results(&res, "Maps/track-83_M", "GRAVEL BRAKING", None);
+        assert!(
+            overlay.standings_rows.len() >= 6,
+            "PERF_EVAL overlay must include per-gate and speed-zone rows: {:?}",
+            overlay.standings_rows
+        );
+        assert!(
+            overlay.bulletins.len() >= 2,
+            "CFailedSchoolExplanationUI overlay must include SCOM_FAIL + coaching bullets: {:?}",
+            overlay.bulletins
         );
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

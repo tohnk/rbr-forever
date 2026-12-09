@@ -289,6 +289,230 @@ pub struct AiCarProfile {
     pub durability: u8,
 }
 
+impl AiCarProfile {
+    /// Retail `CAICar::GetEffectiveControl` (`rbr_sse_non4gb:0x005cce30`): links slots `1`
+    /// (Suspension) and `6` (Steering). Returns `1` immediately on exact `slot == 2`
+    /// (`STAGE-B-S4-4`: `cmp reg, 2; je ret_1`), else `max(1, control - susp - steer)`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cce30
+    #[must_use]
+    pub fn effective_control(&self, part_damage: &[u8; 8]) -> u8 {
+        let susp = part_damage[1];
+        let steer = part_damage[6];
+        if susp == 2 || steer == 2 {
+            return 1;
+        }
+        (i32::from(self.control) - i32::from(steer) - i32::from(susp)).max(1) as u8
+    }
+
+    /// Retail `CAICar::GetEffectivePower` (`rbr_sse_non4gb:0x005cce60`): links slots `3` (Turbo),
+    /// `4` (Engine), and `5` (Transmission). Returns `1` on exact `slot == 2`, else
+    /// `max(1, power - turbo - engine - trans)`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cce60
+    #[must_use]
+    pub fn effective_power(&self, part_damage: &[u8; 8]) -> u8 {
+        let turbo = part_damage[3];
+        let engine = part_damage[4];
+        let trans = part_damage[5];
+        if turbo == 2 || engine == 2 || trans == 2 {
+            return 1;
+        }
+        (i32::from(self.power) - i32::from(turbo) - i32::from(engine) - i32::from(trans)).max(1)
+            as u8
+    }
+
+    /// Retail `CAICar::GetEffectiveHandling` (`rbr_sse_non4gb:0x005cce90`): links slots `0`
+    /// (Tyres), `2` (Brakes), and `7` (Differential). Returns `1` on exact `slot == 2`, else
+    /// `max(1, handling - brakes - tyres - diff)`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cce90
+    #[must_use]
+    pub fn effective_handling(&self, part_damage: &[u8; 8]) -> u8 {
+        let tyres = part_damage[0];
+        let brakes = part_damage[2];
+        let diff = part_damage[7];
+        if tyres == 2 || brakes == 2 || diff == 2 {
+            return 1;
+        }
+        (i32::from(self.handling) - i32::from(brakes) - i32::from(tyres) - i32::from(diff)).max(1)
+            as u8
+    }
+}
+
+/// One 52-byte (`0x34`, 13-int across 5 lines) `ai.ini` Section 8 accident record
+/// (`rbr_sse_non4gb:0x005cbec0`).
+///
+/// Provenance: rbr_sse_non4gb:0x005cbec0, rbr_sse_non4gb:0x005cba10
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AiAccidentEntry {
+    /// Cumulative running weight sum (`+0x00`).
+    pub cum_weight: u32,
+    /// Index (`0..29`) into rally `Misc/ai/acci*.ini` (`+0x04`).
+    pub string_id: u32,
+    /// Ordered priority list of 8 car part indices (`0..=7`, `+0x08..+0x27`).
+    pub damage_part_order: [u8; 8],
+    /// When `true` (`+0x28 != 0`), skips heavy damage, driver/codriver injury rolls, and medium damage.
+    pub only_light_damage: bool,
+    /// Inclusive lower bound for Section 9 mistake-type roll (`+0x2c`).
+    pub mistake_low: u32,
+    /// Exclusive upper bound for Section 9 mistake-type roll (`+0x30`).
+    pub mistake_high: u32,
+}
+
+/// One `ai.ini` Section 8 cumulative accident table (`rbr_sse_non4gb:0x005cbec0`, `0x005cba10`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiAccidentTable {
+    pub total_weight: u32,
+    pub entries: Vec<AiAccidentEntry>,
+}
+
+impl AiAccidentTable {
+    /// Retail `rbr_sse_non4gb:0x005cba10` Section 8 accident selection:
+    /// `roll = (rand_u15 % total_weight) as i32 - skill_sum + eff_check_val`, returning the first
+    /// entry with `cum_weight as i32 >= roll` (fallback last entry).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cba10
+    #[must_use]
+    pub fn roll(
+        &self,
+        rand_u15: u32,
+        skill_sum: i32,
+        eff_check_val: i32,
+    ) -> Option<&AiAccidentEntry> {
+        if self.entries.is_empty() || self.total_weight == 0 {
+            return None;
+        }
+        let roll = (rand_u15 % self.total_weight) as i32 - skill_sum + eff_check_val;
+        self.entries
+            .iter()
+            .find(|e| e.cum_weight as i32 >= roll)
+            .or_else(|| self.entries.last())
+    }
+
+    /// Stock `Misc/ai/ai.ini` Section 8 table (30 entries, `total_weight = 30`, identical across
+    /// stock RBR and all 7 RSF theme `*_ai.tsv` templates).
+    #[must_use]
+    pub fn stock_default() -> Self {
+        const RAW: [(u32, u32, [u8; 8], bool, u32, u32); 30] = [
+            (1, 0, [0, 1, 2, 3, 4, 5, 6, 7], true, 1, 13),
+            (2, 1, [0, 1, 2, 3, 4, 5, 6, 7], true, 1, 13),
+            (3, 2, [4, 0, 1, 2, 3, 5, 6, 7], true, 1, 13),
+            (4, 3, [0, 1, 2, 3, 4, 5, 6, 7], true, 1, 13),
+            (5, 4, [0, 1, 2, 3, 4, 5, 6, 7], true, 1, 13),
+            (6, 5, [0, 1, 2, 3, 4, 5, 6, 7], true, 1, 13),
+            (7, 6, [0, 1, 2, 3, 4, 5, 6, 7], true, 1, 13),
+            (8, 7, [0, 1, 2, 3, 4, 5, 6, 7], true, 4, 16),
+            (9, 8, [0, 1, 2, 3, 4, 5, 6, 7], true, 4, 16),
+            (10, 9, [0, 1, 2, 3, 4, 5, 6, 7], true, 10, 20),
+            (11, 10, [1, 0, 2, 3, 4, 5, 6, 7], true, 10, 20),
+            (12, 11, [0, 1, 2, 3, 4, 5, 6, 7], true, 10, 22),
+            (13, 12, [0, 1, 2, 3, 4, 5, 6, 7], true, 14, 22),
+            (14, 13, [4, 3, 5, 0, 1, 2, 6, 7], false, 14, 22),
+            (15, 14, [1, 0, 2, 3, 4, 5, 6, 7], false, 16, 22),
+            (16, 15, [0, 1, 2, 3, 4, 5, 6, 7], true, 16, 23),
+            (17, 16, [0, 2, 5, 3, 4, 1, 6, 7], false, 17, 23),
+            (18, 17, [7, 6, 2, 0, 1, 3, 4, 5], false, 18, 23),
+            (19, 18, [7, 6, 4, 0, 1, 3, 2, 5], false, 19, 23),
+            (20, 19, [4, 0, 1, 2, 3, 7, 5, 6], true, 20, 23),
+            (21, 20, [1, 7, 2, 0, 3, 4, 5, 6], false, 21, 23),
+            (22, 21, [0, 1, 7, 2, 3, 4, 5, 6], false, 22, 23),
+            (23, 22, [0, 1, 5, 2, 3, 4, 7, 6], true, 22, 23),
+            (24, 23, [6, 4, 1, 2, 3, 0, 5, 6], false, 19, 23),
+            (25, 24, [4, 6, 2, 0, 3, 1, 5, 7], false, 19, 23),
+            (26, 25, [1, 7, 2, 0, 3, 4, 5, 6], false, 19, 24),
+            (27, 26, [1, 7, 5, 2, 3, 4, 0, 6], false, 19, 25),
+            (28, 27, [7, 1, 2, 0, 3, 4, 5, 6], false, 21, 25),
+            (29, 28, [0, 1, 2, 3, 4, 5, 6, 7], false, 21, 28),
+            (30, 29, [1, 6, 5, 2, 3, 4, 0, 7], false, 21, 30),
+        ];
+        Self {
+            total_weight: 30,
+            entries: RAW
+                .into_iter()
+                .map(
+                    |(cum_weight, string_id, damage_part_order, only_light_damage, mistake_low, mistake_high)| {
+                        AiAccidentEntry {
+                            cum_weight,
+                            string_id,
+                            damage_part_order,
+                            only_light_damage,
+                            mistake_low,
+                            mistake_high,
+                        }
+                    },
+                )
+                .collect(),
+        }
+    }
+}
+
+/// Per-rally localized `bstrings.*` accident headline keys parsed from
+/// `Misc/ai/acci{aust,brit,finl,fran,jap,usa}.ini` (`rbr_sse_non4gb:0x005cc580`, `0x005c8a20`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiAccidentStrings {
+    pub keys: Vec<String>,
+}
+
+impl AiAccidentStrings {
+    /// Parses strictly `count` (`30` in stock RBR) `bstrings` keys (`rbr_sse_non4gb:0x005cc580`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cc580
+    pub fn parse_bytes(bytes: &[u8]) -> Result<Self> {
+        let text = decode_utf8_or_cp1252(bytes);
+        let lines: Vec<&str> = text
+            .split('$')
+            .next()
+            .unwrap_or(&text)
+            .lines()
+            .filter_map(|raw| {
+                let s = raw.split(';').next().unwrap_or("").trim();
+                if s.is_empty() { None } else { Some(s) }
+            })
+            .collect();
+        let count = lines
+            .first()
+            .and_then(|l| l.split_whitespace().next())
+            .and_then(|t| t.parse::<usize>().ok())
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "acci*.ini",
+                detail: "missing accident string count".to_string(),
+            })?;
+        let keys = lines
+            .iter()
+            .skip(1)
+            .take(count.min(256))
+            .map(|s| (*s).to_string())
+            .collect();
+        Ok(Self { keys })
+    }
+
+    /// Loads `Misc/ai/acci{aust,brit,finl,fran,jap,usa}.ini` from `misc.rbz` matching `rally_name`.
+    pub fn load_for_rally(game_root: &Path, rally_name: &str) -> Result<Self> {
+        let low = rally_name.to_ascii_lowercase();
+        let suffix = if low.contains("aust") {
+            "aust"
+        } else if low.contains("brit") || low.contains("gb") || low.contains("uk") {
+            "brit"
+        } else if low.contains("fin") {
+            "finl"
+        } else if low.contains("fran") {
+            "fran"
+        } else if low.contains("jap") {
+            "jap"
+        } else {
+            "usa"
+        };
+        let bytes = read_rbz_entry(&game_root.join("misc.rbz"), &format!("Misc/ai/acci{suffix}.ini"))?;
+        Self::parse_bytes(&bytes)
+    }
+
+    #[must_use]
+    pub fn get(&self, string_id: u32) -> Option<&str> {
+        self.keys.get(string_id as usize).map(String::as_str)
+    }
+}
+
 /// Roster of AI rally drivers, teams, and cars loaded from `Misc/ai/aidrv.ini` or
 /// `Misc/ai/themes/*_aidrv.tsv` (`RBR!0x005cb670`, `0x005d1080`).
 #[derive(Debug, Clone, Default)]
@@ -569,8 +793,22 @@ pub struct AiSimConfig {
     pub skill_check_modifiers: [i8; 5],
     pub par_time_low: [f32; 5],
     pub par_time_high: [f32; 5],
+    /// Section 4a (`+0x1a4`, `0x005c91c0`): 8 driver injury roll thresholds `[0,8,11,14,16,18,19,20]`.
+    pub driver_injury_thresholds: [u8; 8],
+    /// Section 4b (`+0x1c4`, `0x005c91f0`): 8 codriver injury roll thresholds `[0,8,11,14,16,18,19,20]`.
+    pub codriver_injury_thresholds: [u8; 8],
     pub tech_speciality_ignore_pct: u8,
+    /// Section 6a (`+0x1e8`, `0x005c9ec0`): per-part AI repair base monetary cost `[5,5,5,10,15,15,10,10]`.
+    pub part_repair_values: [u32; 8],
+    /// Section 6a (`+0x208`, `0x005c9ec0`): per-part AI repair base duration in minutes `[5,5,5,10,20,25,10,15]`.
+    pub part_repair_times_min: [u32; 8],
+    /// Section 6b (`+0x228`, `0x005c9130`): 1-based hit blow limits for tiers 1..=3 (`[2, 2, 1]`).
+    pub damage_blow_limits: [u8; 3],
+    /// Section 6c (`+0x234/+0x240`, `0x005c9140`): `(base_pct, dur_mod)` for tiers 1..=3 (`[(20,1),(70,10),(100,10)]`).
+    pub breakdown_ratios: [(i32, i32); 3],
     pub temperaments: [AiTemperamentParams; 5],
+    /// Section 8 (`+0x2d8/+0x2dc`, `0x005cbec0`): cumulative accident tables.
+    pub accident_tables: Vec<AiAccidentTable>,
     pub mistake_types: Vec<AiMistakeType>,
     /// `CAICarDmgPenaltyTable` (`RBR!0x005caa70`): `(damage_sum, penalty_s)`.
     pub damage_penalties: Vec<(u32, f32)>,
@@ -591,7 +829,13 @@ impl Default for AiSimConfig {
             skill_check_modifiers: [-3, -1, 0, 1, 3],
             par_time_low: [-0.05, -0.11, -0.15, -0.22, -0.30],
             par_time_high: [4.225, 2.425, 0.975, 0.50, 0.20],
+            driver_injury_thresholds: [0, 8, 11, 14, 16, 18, 19, 20],
+            codriver_injury_thresholds: [0, 8, 11, 14, 16, 18, 19, 20],
             tech_speciality_ignore_pct: 50,
+            part_repair_values: [5, 5, 5, 10, 15, 15, 10, 10],
+            part_repair_times_min: [5, 5, 5, 10, 20, 25, 10, 15],
+            damage_blow_limits: [2, 2, 1],
+            breakdown_ratios: [(20, 1), (70, 10), (100, 10)],
             temperaments: [
                 AiTemperamentParams {
                     accident_chance: 1.6,
@@ -619,6 +863,7 @@ impl Default for AiSimConfig {
                     mood_resist: [0.0; 5],
                 },
             ],
+            accident_tables: vec![AiAccidentTable::stock_default()],
             mistake_types: vec![
                 AiMistakeType { max_roll: 10, desc_string_id: 0, min_penalty_s: 0.5, max_penalty_s: 4.5, light_dmg_prob: 50, med_dmg_prob: 0, heavy_dmg_prob: 0, injury_delta: -25 },
                 AiMistakeType { max_roll: 12, desc_string_id: 0, min_penalty_s: 1.0, max_penalty_s: 6.5, light_dmg_prob: 70, med_dmg_prob: 5, heavy_dmg_prob: 0, injury_delta: -5 },
@@ -721,16 +966,55 @@ impl AiSimConfig {
                 }
             }
         }
-        // 4. 8 driver + 8 codriver injury chances.
-        cur = (cur + 16).min(lines.len());
+        // 4. 8 driver + 8 codriver injury thresholds (`0x005caa70`, `0x005c91c0`, `0x005c91f0`).
+        for dst in &mut cfg.driver_injury_thresholds {
+            if let Some(l) = next_line(&mut cur)
+                && let Ok(v) = l.parse::<u8>()
+            {
+                *dst = v;
+            }
+        }
+        for dst in &mut cfg.codriver_injury_thresholds {
+            if let Some(l) = next_line(&mut cur)
+                && let Ok(v) = l.parse::<u8>()
+            {
+                *dst = v;
+            }
+        }
         // 5. tech_speciality_ignore_pct.
         if let Some(l) = next_line(&mut cur)
             && let Ok(v) = l.parse::<u8>()
         {
             cfg.tech_speciality_ignore_pct = v;
         }
-        // 6. 8 car part repair (value, time) + 3 blow limits + 6 breakdown ratio lines.
-        cur = (cur + 17).min(lines.len());
+        // 6. 8 car part repair `(value, time_min)` + 3 blow limits + 3 `(base_pct, dur_mod)` pairs.
+        for i in 0..8 {
+            if let Some(l) = next_line(&mut cur) {
+                let mut toks = l.split_whitespace();
+                if let Some(v) = toks.next().and_then(|t| t.parse::<u32>().ok()) {
+                    cfg.part_repair_values[i] = v;
+                }
+                if let Some(t) = toks.next().and_then(|t| t.parse::<u32>().ok()) {
+                    cfg.part_repair_times_min[i] = t;
+                }
+            }
+        }
+        for dst in &mut cfg.damage_blow_limits {
+            if let Some(l) = next_line(&mut cur)
+                && let Ok(v) = l.parse::<u8>()
+            {
+                *dst = v;
+            }
+        }
+        for dst in &mut cfg.breakdown_ratios {
+            let base = next_line(&mut cur)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(dst.0);
+            let dur_mod = next_line(&mut cur)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(dst.1);
+            *dst = (base, dur_mod);
+        }
         // 7. 5 temperaments × 3 lines.
         for temp in &mut cfg.temperaments {
             let acc = next_line(&mut cur)
@@ -757,16 +1041,63 @@ impl AiSimConfig {
                 mood_resist: mood,
             };
         }
-        // 8. Accident tables (`num_tables`, each: `num_entries`, then `num_entries * 5` lines).
+        // 8. Accident tables (`rbr_sse_non4gb:0x005cbec0`: 13 ints / 52 B across 5 lines per entry).
         if let Some(l) = next_line(&mut cur)
             && let Ok(num_tables) = l.parse::<usize>()
         {
+            let mut tables = Vec::with_capacity(num_tables.min(32));
             for _ in 0..num_tables.min(32) {
                 let Some(el) = next_line(&mut cur) else {
                     break;
                 };
                 let n = el.parse::<usize>().unwrap_or(0).min(512);
-                cur = (cur + n * 5).min(lines.len());
+                let mut entries = Vec::with_capacity(n);
+                let mut cum_weight = 0u32;
+                for _ in 0..n {
+                    if cur + 4 >= lines.len() {
+                        cur = lines.len();
+                        break;
+                    }
+                    let prob = lines[cur].parse::<u32>().unwrap_or(1);
+                    cum_weight = cum_weight.saturating_add(prob);
+                    let string_id = lines[cur + 1].parse::<u32>().unwrap_or(0);
+                    let mut damage_part_order = [0u8, 1, 2, 3, 4, 5, 6, 7];
+                    for (dst, tok) in damage_part_order
+                        .iter_mut()
+                        .zip(lines[cur + 2].split_whitespace())
+                    {
+                        if let Ok(p) = tok.parse::<u8>() {
+                            *dst = p.min(7);
+                        }
+                    }
+                    let only_light_damage = lines[cur + 3].parse::<u32>().unwrap_or(0) != 0;
+                    let mut rtoks = lines[cur + 4].split_whitespace();
+                    let mistake_low = rtoks
+                        .next()
+                        .and_then(|t| t.parse::<u32>().ok())
+                        .unwrap_or(1);
+                    let mistake_high = rtoks
+                        .next()
+                        .and_then(|t| t.parse::<u32>().ok())
+                        .unwrap_or(mistake_low.saturating_add(1))
+                        .max(mistake_low.saturating_add(1));
+                    cur += 5;
+                    entries.push(AiAccidentEntry {
+                        cum_weight,
+                        string_id,
+                        damage_part_order,
+                        only_light_damage,
+                        mistake_low,
+                        mistake_high,
+                    });
+                }
+                tables.push(AiAccidentTable {
+                    total_weight: cum_weight,
+                    entries,
+                });
+            }
+            if !tables.is_empty() {
+                cfg.accident_tables = tables;
             }
         }
         // 9. Mistake type table (`num_entries`, each 7 lines).
@@ -916,19 +1247,89 @@ impl AiSimConfig {
         StageParTimes { entries }
     }
 
-    /// Looks up the retail `CAICarDmgPenaltyTable` time loss (s) for excess car part damage.
+    /// Looks up the retail `CAICarDmgPenaltyTable` time loss (s) for excess car part damage
+    /// (`rbr_sse_non4gb:0x005c9da1`: first entry with `threshold >= excess_damage`, fallback last).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005ca940, rbr_sse_non4gb:0x005c9d95
     #[must_use]
     pub fn damage_penalty_s(&self, excess_damage: u32) -> f32 {
         if excess_damage == 0 || self.damage_penalties.is_empty() {
             return 0.0;
         }
-        let mut best = 0.0f32;
-        for &(threshold, pen_s) in &self.damage_penalties {
-            if excess_damage >= threshold {
-                best = pen_s;
+        self.damage_penalties
+            .iter()
+            .find(|&&(threshold, _)| threshold >= excess_damage)
+            .or_else(|| self.damage_penalties.last())
+            .map_or(0.0, |&(_, pen_s)| pen_s)
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005c9130`: 1-based blow limit for damage tier `1..=3` (`[2, 2, 1]`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005c9130
+    #[must_use]
+    pub fn blow_limit_for_tier(&self, tier: u8) -> u8 {
+        let idx = usize::from(tier.clamp(1, 3) - 1);
+        self.damage_blow_limits[idx]
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005c9140`: 1-based `(base_pct, dur_mod)` breakdown chance table
+    /// for damage tier `1..=3` (`[(20, 1), (70, 10), (100, 10)]`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005c9140
+    #[must_use]
+    pub fn breakdown_ratio_for_tier(&self, tier: u8) -> (i32, i32) {
+        let idx = usize::from(tier.clamp(1, 3) - 1);
+        self.breakdown_ratios[idx]
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005c91c0`: scans Section 4a driver injury thresholds for the first
+    /// `entry >= roll` (returns `0..=7`, fallback `7`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005c91c0
+    #[must_use]
+    pub fn lookup_driver_injury(&self, roll: i32) -> u8 {
+        for (i, &t) in self.driver_injury_thresholds.iter().enumerate() {
+            if i32::from(t) >= roll {
+                return i as u8;
             }
         }
-        best
+        7
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005c91f0`: scans Section 4b codriver injury thresholds for the first
+    /// `entry >= roll` (returns `0..=7`, fallback `7`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005c91f0
+    #[must_use]
+    pub fn lookup_codriver_injury(&self, roll: i32) -> u8 {
+        for (i, &t) in self.codriver_injury_thresholds.iter().enumerate() {
+            if i32::from(t) >= roll {
+                return i as u8;
+            }
+        }
+        7
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005c9190`: manager mood transition resistance `[cur_mood][target_mood]`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005c9190
+    #[must_use]
+    pub fn mood_resistance(&self, cur_mood: u8, target_mood: u8) -> f32 {
+        let c = usize::from(cur_mood.min(4));
+        let t = usize::from(target_mood.min(4));
+        self.temperaments[c].mood_resist[t]
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005cbb10`: scans Section 9 `mistake_types` for the first entry
+    /// with `max_roll >= roll`, falling back to the last entry.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cbb10
+    #[must_use]
+    pub fn lookup_mistake_type(&self, roll: u32) -> Option<&AiMistakeType> {
+        self.mistake_types
+            .iter()
+            .find(|m| u32::from(m.max_roll) >= roll)
+            .or_else(|| self.mistake_types.last())
     }
 }
 
@@ -1634,6 +2035,87 @@ impl RepairPartNode {
         if scaled.is_finite() { scaled } else { f32::MAX }
     }
 
+    /// Returns scaled nominal `(unmount_s, mount_s)` for this node using RBR/NGP's exact
+    /// mechanic skill (`0..=4`) and crew-size (`1..=6`, `NGP!0x100f3f4c` `crew - 1`) tables
+    /// (`rbr_sse_non4gb:0x005b0dc0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b0dc0, ngp_dll:0x100f3f4c
+    #[must_use]
+    pub fn scaled_nominal_unmount_mount_s(
+        &self,
+        skill_tier: usize,
+        mechanic_count: usize,
+    ) -> (f32, f32) {
+        let skill_mul = REPAIR_SKILL_MULTIPLIERS[skill_tier.min(REPAIR_SKILL_MULTIPLIERS.len() - 1)];
+        let crew_idx = mechanic_count
+            .saturating_sub(1)
+            .min(REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
+        let crew_mul = REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
+        let mult = skill_mul * crew_mul;
+        let u = if self.unmount_time_s.is_finite() {
+            (self.unmount_time_s.max(0.0) * mult).max(0.0)
+        } else {
+            0.0
+        };
+        let m = if self.mount_time_s.is_finite() {
+            (self.mount_time_s.max(0.0) * mult).max(0.0)
+        } else {
+            0.0
+        };
+        (
+            if u.is_finite() { u } else { f32::MAX },
+            if m.is_finite() { m } else { f32::MAX },
+        )
+    }
+
+    /// Samples randomized actual `(unmount_s, mount_s)` per `rbr_sse_non4gb:0x005b0dc0`:
+    /// `r = (rand_u15 / 32767.0) * 2.0`, `actual = if r <= 1.0 { nom - r * min_var } else { nom + (r - 1.0) * max_var }`,
+    /// then multiplies by `skill_mul * crew_mul`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b0dc0, ngp_dll:0x100f3f4c
+    #[must_use]
+    pub fn sample_actual_durations_s(
+        &self,
+        skill_tier: usize,
+        mechanic_count: usize,
+        rand_u15_unmount: u16,
+        rand_u15_mount: u16,
+    ) -> (f32, f32) {
+        let skill_mul = REPAIR_SKILL_MULTIPLIERS[skill_tier.min(REPAIR_SKILL_MULTIPLIERS.len() - 1)];
+        let crew_idx = mechanic_count
+            .saturating_sub(1)
+            .min(REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
+        let crew_mul = REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
+        let mult = skill_mul * crew_mul;
+        let sample_one = |nom: f32, min_v: f32, max_v: f32, raw_u15: u16| -> f32 {
+            let nom = if nom.is_finite() { nom.max(0.0) } else { 0.0 };
+            let min_v = if min_v.is_finite() { min_v.max(0.0) } else { 0.0 };
+            let max_v = if max_v.is_finite() { max_v.max(0.0) } else { 0.0 };
+            let r = (f32::from(raw_u15 & 0x7fff) / 32_767.0) * 2.0;
+            let varied = if r <= 1.0 {
+                (nom - r * min_v).max(0.0)
+            } else {
+                nom + (r - 1.0) * max_v
+            };
+            let scaled = varied * mult;
+            if scaled.is_finite() { scaled.max(0.0) } else { f32::MAX }
+        };
+        (
+            sample_one(
+                self.unmount_time_s,
+                self.unmount_min_var_s,
+                self.unmount_max_var_s,
+                rand_u15_unmount,
+            ),
+            sample_one(
+                self.mount_time_s,
+                self.mount_min_var_s,
+                self.mount_max_var_s,
+                rand_u15_mount,
+            ),
+        )
+    }
+
     /// Flattens this node and all descendants iteratively into `out` in pre-order.
     pub fn flatten_into<'a>(&'a self, out: &mut Vec<&'a RepairPartNode>) {
         let mut stack: Vec<&'a RepairPartNode> = vec![self];
@@ -2051,5 +2533,73 @@ ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
         assert!((t_lb.mount_time_s - 20.0).abs() < 1e-5);
         assert!((t_lb.base_repair_time_s() - 20.0).abs() < 1e-5);
         assert!((t_rb.base_repair_time_s() - 30.0).abs() < 1e-5);
+
+        // Retail `0x005b0dc0` scaled nominal + variance sampling (`r = (u15 / 32767) * 2.0`).
+        let mut node = t_rb.clone();
+        node.unmount_time_s = 100.0;
+        node.unmount_max_var_s = 20.0;
+        node.unmount_min_var_s = 10.0;
+        node.mount_time_s = 200.0;
+        node.mount_max_var_s = 40.0;
+        node.mount_min_var_s = 30.0;
+        // skill=2 (`1.50`), crew=4 (NGP index `3` -> `0.225`), mult = `0.3375`.
+        let mult = 1.50 * 0.225;
+        let (nom_u, nom_m) = node.scaled_nominal_unmount_mount_s(2, 4);
+        assert!((nom_u - 100.0 * mult).abs() < 1e-4);
+        assert!((nom_m - 200.0 * mult).abs() < 1e-4);
+        // `u15 = 16383` -> `r ~= 1.0` (`nom - min_var`); `u15 = 32767` -> `r = 2.0` (`nom + max_var`).
+        let (act_u, act_m) = node.sample_actual_durations_s(2, 4, 16_383, 32_767);
+        assert!((act_u - (100.0 - 10.0) * mult).abs() < 1e-3);
+        assert!((act_m - (200.0 + 40.0) * mult).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bundle2_ai_ini_sections_4_6_8_acci_strings_and_damaged_car_ratings() {
+        // Retail `CAICar::GetEffective{Control,Power,Handling}` (`0x005cce30/60/90`):
+        // exact `slot == 2 -> 1`, else `max(1, base - sum)` (so `base = 5, slot = 3 -> 2`!).
+        let car = AiCarProfile {
+            car_id: Some(0),
+            name: "Impreza".to_string(),
+            control: 5,
+            power: 5,
+            handling: 5,
+            durability: 4,
+        };
+        assert_eq!(car.effective_control(&[0, 2, 0, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(car.effective_control(&[0, 3, 0, 0, 0, 0, 0, 0]), 2);
+        assert_eq!(car.effective_power(&[0, 0, 0, 0, 2, 0, 0, 0]), 1);
+        assert_eq!(car.effective_power(&[0, 0, 0, 1, 1, 1, 0, 0]), 2);
+        assert_eq!(car.effective_handling(&[0, 0, 2, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(car.effective_handling(&[1, 0, 0, 0, 0, 0, 0, 3]), 1);
+
+        // Verify shipped stock `Misc/ai/ai.ini` + all 6 `Misc/ai/acci*.ini` + RSF themes.
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("misc.rbz").is_file() {
+            let cfg = AiSimConfig::load_from_misc_rbz(&root).expect("load stock ai.ini");
+            assert_eq!(cfg.driver_injury_thresholds, [0, 8, 11, 14, 16, 18, 19, 20]);
+            assert_eq!(cfg.codriver_injury_thresholds, [0, 8, 11, 14, 16, 18, 19, 20]);
+            assert_eq!(cfg.damage_blow_limits, [2, 2, 1]);
+            assert_eq!(cfg.breakdown_ratios, [(20, 1), (70, 10), (100, 10)]);
+            assert_eq!(cfg.part_repair_values, [5, 5, 5, 10, 15, 15, 10, 10]);
+            assert_eq!(cfg.part_repair_times_min, [5, 5, 5, 10, 20, 25, 10, 15]);
+            assert_eq!(cfg.accident_tables.len(), 1);
+            assert_eq!(cfg.accident_tables[0].entries.len(), 30);
+            assert_eq!(cfg.accident_tables[0].total_weight, 30);
+            assert_eq!(
+                cfg.accident_tables[0]
+                    .entries
+                    .iter()
+                    .filter(|e| e.only_light_damage)
+                    .count(),
+                16
+            );
+            let rolled = cfg.accident_tables[0].roll(25, 5, 3).expect("roll entry");
+            assert_eq!(rolled.cum_weight, 23); // 25 - 5 + 3 = 23
+
+            for rally in ["Australia", "Britain", "Finland", "France", "Japan", "USA"] {
+                let strs = AiAccidentStrings::load_for_rally(&root, rally).expect(rally);
+                assert_eq!(strs.keys.len(), 30, "acci*.ini for {rally} must read strictly 30 keys");
+            }
+        }
     }
 }

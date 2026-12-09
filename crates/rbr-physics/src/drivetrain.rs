@@ -61,8 +61,10 @@ pub struct VehicleDamageState {
     pub engine_health: f32,
     /// Per-cylinder damage in `[0.0, 1.0]` (`0.0` = healthy; `>= 0.70` = dead cylinder, `-25%` power each).
     pub cylinder_damage: [f32; 4],
-    /// Turbocharger damage / boost leak in `[0.0, 1.0]`.
+    /// Turbocharger damage / boost leak in `[0.0, 1.0]` (`+0x3b18`, `CTurboDamage`).
     pub turbo_damage: f32,
+    /// Turbocharger oil-gallery / bearing damage in `[0.0, 1.0]` (`+0x3b1c`, `CTurboDamage` / `RplEngineDamage.turbo_oil_damage`).
+    pub turbo_oil_damage: f32,
     /// Radiator damage in `[0.0, 1.0]` (reduces heat rejection to air & coolant mass).
     pub radiator_damage: f32,
     /// Remaining engine sump oil fraction in `[0.0, 1.0]` (`1.0` = full; `< 0.10` kills engine in `RBR!0x0050ecf0`).
@@ -110,6 +112,10 @@ pub struct VehicleDamageState {
     pub engine_alive: bool,
     /// Differential intact flags `[Front, Center, Rear]` (`[CDrive::CDamage+0x3a1c]`, `RBR!0x004ec7b0` case 4).
     pub diff_intact: [bool; 3],
+    /// Differential continuous health `[Front, Center, Rear]` in `[0.0, 1.0]` (`+0x3a18/+0x3a20/+0x3a28`, `CDifferentialDamage` `0x00501520`).
+    pub diff_health: [f32; 3],
+    /// Corner brake caliper intact flags `[LF, RF, LB, RB]` (`+0x3a34 + 12*c`, `CBrakeCaliperDamage` `0x00501890`).
+    pub brake_caliper_intact: [bool; 4],
     /// Corner driveshaft intact flags `[LF, RF, LB, RB]` (`[CDrive::CDamage+0x3a30]`, `RBR!0x004ecf20`
     /// case 17, `0x004ec0d0` requires `<= 2` broken).
     pub driveshaft_intact: [bool; 4],
@@ -136,12 +142,20 @@ pub struct VehicleDamageState {
     pub top_mount_damage: [f32; 4],
     /// Per-wheel strut top-mount lateral deformation damage in `[0.0, 1.0]` (`RBR!0x0053ab90` `[+0x04]`).
     pub top_mount_damage_side: [f32; 4],
+    /// Per-wheel steering tie-rod bending damage in `[-1.0, 1.0]` (`+0x3c0c + 0x38*c`, `CSuspensionSteeringRodDamage` `0x00501680`).
+    pub steering_rod_damage: [f32; 4],
+    /// Per-wheel lower control-arm bending damage in `[-1.0, 1.0]` (`+0x3c10 + 0x38*c`, `CSuspensionControlArmDamage` `0x005019c0`).
+    pub control_arm_damage: [f32; 4],
     /// Per-wheel lateral axle impact damage in `[0.0, 1.0]` (`RBR!0x0053dd30`, `NGP!0x10187170`).
     pub wheel_axial_damage: [f32; 4],
     /// Per-wheel hub bending damage in `[-1.0, 1.0]` tilting wheel axis inclination (`RBR!0x0053ac50`, `0x0053ab00`).
     pub hub_damage: [f32; 4],
-    /// Per-wheel 4-quadrant rim bend/collapse damage in `[0.0, 1.0]` (`RBR!0x005396e0`, `0x00539660`).
+    /// Per-wheel 4-quadrant radial rim bend/collapse damage in `[0.0, 1.0]` (`+0x3c18..+0x3c24`, `RBR!0x005396e0`).
     pub rim_quadrant_damage: [[f32; 4]; 4],
+    /// Per-wheel 4-quadrant axial rim bend/collapse damage in `[0.0, 1.0]` (`+0x3c28..+0x3c34`, `NGP!0x1005fc10`).
+    pub rim_axial_quadrant_damage: [[f32; 4]; 4],
+    /// `CHingedBodySpringDamage` exhaust mount spring intact flag (`+0x3db0`, `0x005013d0`).
+    pub exhaust_spring_intact: bool,
     /// 64-zone unclamped monotonic peak body deformation (`ZoneGraphNode.deform_raw`, `RBR!0x004edee0`).
     pub deform_raw: [f32; 64],
     /// 64-zone plastic body deformation table (`RBR!0x004edee0`, `HedgeHog3D.dll!0x10003b80`).
@@ -190,6 +204,7 @@ impl Default for VehicleDamageState {
             engine_health: 1.0,
             cylinder_damage: [0.0; 4],
             turbo_damage: 0.0,
+            turbo_oil_damage: 0.0,
             radiator_damage: 0.0,
             oil_level: 1.0,
             oil_sump_damage: 0.0,
@@ -208,6 +223,8 @@ impl Default for VehicleDamageState {
             turbo_hosing_damage: 0.0,
             engine_alive: true,
             diff_intact: [true; 3],
+            diff_health: [1.0; 3],
+            brake_caliper_intact: [true; 4],
             driveshaft_intact: [true; 4],
             electrical_intact: true,
             lamp_banks: [[true; 2]; 6],
@@ -220,9 +237,13 @@ impl Default for VehicleDamageState {
             damper_fade: [0.0; 4],
             top_mount_damage: [0.0; 4],
             top_mount_damage_side: [0.0; 4],
+            steering_rod_damage: [0.0; 4],
+            control_arm_damage: [0.0; 4],
             wheel_axial_damage: [0.0; 4],
             hub_damage: [0.0; 4],
             rim_quadrant_damage: [[0.0; 4]; 4],
+            rim_axial_quadrant_damage: [[0.0; 4]; 4],
+            exhaust_spring_intact: true,
             deform_raw: [0.0; 64],
             deform_zones: [0.0; 64],
             deform_revision: 0,
@@ -254,13 +275,27 @@ pub enum RepairChannel {
     EngineBlock,
     Cylinder(usize),
     Turbo,
+    TurboHosing,
+    TurboIntercooler,
     OilSystem,
+    OilPump,
     Radiator,
+    WaterPump,
     Gearbox,
+    GearActuator,
     Clutch,
     Starter,
+    Battery,
+    Hydraulics,
+    Electrical,
+    BrakeCircuit,
+    Differential(usize),
+    DriveShaft(usize),
+    BrakeCaliper(usize),
     Damper(usize),
     TopMount(usize),
+    ControlArm(usize),
+    SteeringRod(usize),
     WheelHub(usize),
     WheelRim(usize),
     FrontBumper,
@@ -270,9 +305,80 @@ pub enum RepairChannel {
     LeftDoor,
     RightDoor,
     Exhaust,
+    HingedLock(usize),
+    ExhaustSpring,
     Windshield,
     Headlights,
     Bodywork,
+}
+
+/// Retail `CRepairPartTree::GetPriority` severity weights indexed by tier `0..=5` (`rbr_sse_non4gb:0x005b0320`).
+///
+/// Provenance: rbr_sse_non4gb:0x005b0320
+pub const NREPAIR_SEVERITY_WEIGHTS: [u32; 6] = [0, 1, 3, 6, 10, 10];
+
+/// Retail `CSelectPartsUI::vfn_03` (`rbr_sse_non4gb:0x005c60cd`) English severity labels for clamped tier `0..=4`.
+#[must_use]
+pub const fn part_severity_label(tier: u8) -> &'static str {
+    match tier {
+        0 => "Fine",
+        1 => "Light",
+        2 => "Medium",
+        3 => "Severe",
+        _ => "Lost",
+    }
+}
+
+/// Retail `Strings/bstrings.*` localization key for clamped severity tier `0..=4` (`rbr_sse_non4gb:0x005c60cd`).
+///
+/// Provenance: rbr_sse_non4gb:0x005c60cd
+#[must_use]
+pub const fn part_severity_bstrings_key(tier: u8) -> &'static str {
+    match tier {
+        0 => "D_FINE",
+        1 => "D_LIGHT",
+        2 => "D_MED",
+        3 => "D_SEVERE",
+        _ => "D_LOST",
+    }
+}
+
+/// Shared retail `NRepair` discrete threshold classifier (`rbr_sse_non4gb:0x00500380`).
+///
+/// Scans `(thresholds, tiers)` sequentially with inclusive `<=` (`comiss; jbe`), returning
+/// `max(tiers[i], min_tier)` on the first hit or `min_tier` if `val` exceeds all thresholds.
+///
+/// Provenance: rbr_sse_non4gb:0x00500380
+#[must_use]
+pub fn eval_nrepair_threshold_table(
+    val: f32,
+    thresholds: &[f32],
+    tiers: &[u8],
+    min_tier: u8,
+) -> u8 {
+    if !val.is_finite() {
+        return min_tier;
+    }
+    for (&thresh, &tier) in thresholds.iter().zip(tiers.iter()) {
+        if val <= thresh {
+            return tier.max(min_tier);
+        }
+    }
+    min_tier
+}
+
+/// Exact NGP 7.5 5-tier wear/rim classifier (`ngp_dll:0x100624c0`): `std::lower_bound` over
+/// `[0.2, 0.4, 0.6, 0.8, 1.0]` clamped to `0..=4`.
+///
+/// Provenance: ngp_dll:0x100624c0
+#[must_use]
+pub fn ngp_classify_5tier(val: f32) -> u8 {
+    if !val.is_finite() || val <= 0.2 {
+        return 0;
+    }
+    const TABLE: [f32; 5] = [0.2, 0.4, 0.6, 0.8, 1.0];
+    let idx = TABLE.partition_point(|&t| t < val);
+    idx.min(TABLE.len() - 1) as u8
 }
 
 impl VehicleDamageState {
@@ -459,19 +565,41 @@ impl VehicleDamageState {
         snap.engine.water_pump_intact = u32::from(self.water_pump_intact);
         let td = unit(self.turbo_damage, 0.0);
         snap.engine.turbo_boost_damage = td;
-        snap.engine.turbo_oil_damage = td;
-        snap.engine.turbo_hosing_damage = unit(self.turbo_hosing_damage, 0.0).max(td);
+        snap.engine.turbo_oil_damage = unit(self.turbo_oil_damage, 0.0);
+        snap.engine.turbo_hosing_damage = unit(self.turbo_hosing_damage, 0.0);
         snap.engine.engine_alive = u32::from(self.engine_alive && !self.hydrolocked && self.is_engine_alive());
 
         for c in 0..4 {
             snap.wheels[c][0] = unit(self.top_mount_damage[c], 0.0);
             snap.wheels[c][1] = unit(self.top_mount_damage_side[c], 0.0);
+            snap.wheels[c][2] = if self.steering_rod_damage[c].is_finite() {
+                self.steering_rod_damage[c].clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            snap.wheels[c][3] = if self.control_arm_damage[c].is_finite() {
+                self.control_arm_damage[c].clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
             snap.wheels[c][4] = if self.hub_damage[c].is_finite() {
                 self.hub_damage[c].clamp(-1.0, 1.0)
             } else {
                 0.0
             };
-            snap.wheels[c][5] = unit(self.wheel_axial_damage[c], 0.0);
+            let any_radial_rim = self.rim_quadrant_damage[c]
+                .iter()
+                .any(|&v| v.is_finite() && v > 0.0);
+            if any_radial_rim {
+                for q in 0..4 {
+                    snap.wheels[c][5 + q] = unit(self.rim_quadrant_damage[c][q], 0.0);
+                }
+            } else {
+                snap.wheels[c][5] = unit(self.wheel_axial_damage[c], 0.0);
+            }
+            for q in 0..4 {
+                snap.wheels[c][9 + q] = unit(self.rim_axial_quadrant_damage[c][q], 0.0);
+            }
             snap.shocks[c] = unit(self.damper_fade[c], 0.0);
         }
 
@@ -497,6 +625,7 @@ impl VehicleDamageState {
         snap.hinged_panels[2][1] = u32::from(bn_st == 0);
         snap.hinged_panels[3][0] = u32::from(ex_st < 2);
         snap.hinged_panels[3][1] = u32::from(ex_st == 0);
+        snap.hinged_panels[3][2] = u32::from(self.exhaust_spring_intact);
 
         let any_explicit_ws = self.windshield_5.iter().any(|&ok| !ok)
             || self.windshield_4.iter().any(|&ok| !ok);
@@ -529,9 +658,11 @@ impl VehicleDamageState {
         }
         for (i, &ok) in self.diff_intact.iter().enumerate() {
             snap.drivetrain.diffs[i].0 = u32::from(ok);
+            snap.drivetrain.diffs[i].1 = unit(self.diff_health[i], 1.0);
         }
-        for (i, &ok) in self.driveshaft_intact.iter().enumerate() {
-            snap.drivetrain.corner_brakes_shafts[i][2] = u32::from(ok);
+        for i in 0..4 {
+            snap.drivetrain.corner_brakes_shafts[i][1] = u32::from(self.brake_caliper_intact[i]);
+            snap.drivetrain.corner_brakes_shafts[i][2] = u32::from(self.driveshaft_intact[i]);
         }
         snap.drivetrain.gear_actuator_intact = u32::from(self.gear_actuator_intact);
         snap.drivetrain.starter_intact = u32::from(self.starter_intact);
@@ -605,9 +736,8 @@ impl VehicleDamageState {
         let oil_sump_damage = oil_cooler_damage;
         let radiator_damage = unit(snap.engine.radiator_damage, 0.0);
         let turbo_hosing_damage = unit(snap.engine.turbo_hosing_damage, 0.0);
-        let turbo_damage = unit(snap.engine.turbo_boost_damage, 0.0)
-            .max(unit(snap.engine.turbo_oil_damage, 0.0))
-            .max(turbo_hosing_damage);
+        let turbo_oil_damage = unit(snap.engine.turbo_oil_damage, 0.0);
+        let turbo_damage = unit(snap.engine.turbo_boost_damage, 0.0);
         let dead_by_other = engine_health < 0.101
             || oil_level < 0.10
             || cylinder_damage.iter().filter(|&&d| d > 0.7).count() >= 3;
@@ -630,6 +760,9 @@ impl VehicleDamageState {
         let brake_circuit_intact = snap.drivetrain.brake_circuit_intact != 0;
         let battery_health = unit(snap.drivetrain.battery_health, 1.0);
         let diff_intact = std::array::from_fn(|i| snap.drivetrain.diffs[i].0 != 0);
+        let diff_health = std::array::from_fn(|i| unit(snap.drivetrain.diffs[i].1, 1.0));
+        let brake_caliper_intact =
+            std::array::from_fn(|i| snap.drivetrain.corner_brakes_shafts[i][1] != 0);
         let driveshaft_intact =
             std::array::from_fn(|i| snap.drivetrain.corner_brakes_shafts[i][2] != 0);
         let electrical_intact = snap.electrical_intact != 0;
@@ -637,19 +770,38 @@ impl VehicleDamageState {
         let mut damper_fade = [0.0f32; 4];
         let mut top_mount_damage = [0.0f32; 4];
         let mut top_mount_damage_side = [0.0f32; 4];
+        let mut steering_rod_damage = [0.0f32; 4];
+        let mut control_arm_damage = [0.0f32; 4];
         let mut wheel_axial_damage = [0.0f32; 4];
         let mut hub_damage = [0.0f32; 4];
+        let mut rim_quadrant_damage = [[0.0f32; 4]; 4];
+        let mut rim_axial_quadrant_damage = [[0.0f32; 4]; 4];
         for c in 0..4 {
             damper_fade[c] = unit(snap.shocks[c], 0.0);
             top_mount_damage[c] = unit(snap.wheels[c][0], 0.0);
             top_mount_damage_side[c] = unit(snap.wheels[c][1], 0.0);
+            steering_rod_damage[c] = if snap.wheels[c][2].is_finite() {
+                snap.wheels[c][2].clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            control_arm_damage[c] = if snap.wheels[c][3].is_finite() {
+                snap.wheels[c][3].clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
             hub_damage[c] = if snap.wheels[c][4].is_finite() {
                 snap.wheels[c][4].clamp(-1.0, 1.0)
             } else {
                 0.0
             };
             wheel_axial_damage[c] = unit(snap.wheels[c][5], 0.0);
+            for q in 0..4 {
+                rim_quadrant_damage[c][q] = unit(snap.wheels[c][5 + q], 0.0);
+                rim_axial_quadrant_damage[c][q] = unit(snap.wheels[c][9 + q], 0.0);
+            }
         }
+        let exhaust_spring_intact = snap.hinged_panels[3][2] != 0;
 
         let mut panel_state = [0u8; 7];
         panel_state[SgcDetachablePanelKind::FrontBumper.index()] = snap.mounted_panels[0].min(2) as u8;
@@ -697,6 +849,7 @@ impl VehicleDamageState {
             engine_health,
             cylinder_damage,
             turbo_damage,
+            turbo_oil_damage,
             radiator_damage,
             oil_level,
             oil_sump_damage,
@@ -715,6 +868,8 @@ impl VehicleDamageState {
             turbo_hosing_damage,
             engine_alive,
             diff_intact,
+            diff_health,
+            brake_caliper_intact,
             driveshaft_intact,
             electrical_intact,
             lamp_banks,
@@ -727,9 +882,13 @@ impl VehicleDamageState {
             damper_fade,
             top_mount_damage,
             top_mount_damage_side,
+            steering_rod_damage,
+            control_arm_damage,
             wheel_axial_damage,
             hub_damage,
-            rim_quadrant_damage: [[0.0; 4]; 4],
+            rim_quadrant_damage,
+            rim_axial_quadrant_damage,
+            exhaust_spring_intact,
             deform_raw,
             deform_zones,
             deform_revision: u32::from(any_deform),
@@ -825,33 +984,447 @@ impl VehicleDamageState {
             .clamp(0.0, 1.0)
     }
 
-    /// Exact `NRepair::CClutchDamage` (`RBR!0x00500e90`) 4-tier clutch damage severity (`0` intact .. `4` fried).
+    /// Exact `NRepair::CClutchDamage` (`RBR!0x00500e90` -> `0x00500380`) 4-tier clutch damage
+    /// severity (`0` intact .. `4` fried) using retail inclusive `<=`.
     ///
-    /// Provenance: rbr_sse_non4gb:0x00500e90
+    /// Provenance: rbr_sse_non4gb:0x00500e90, rbr_sse_non4gb:0x00500380
     #[must_use]
     pub fn clutch_damage_level(&self) -> u8 {
-        let h = self.clutch_health;
-        if h < 0.40 {
-            4
-        } else if h < 0.60 {
-            3
-        } else if h < 0.80 {
-            2
-        } else if h < 0.95 {
-            1
+        eval_nrepair_threshold_table(
+            self.clutch_health,
+            &[0.40, 0.60, 0.80, 0.95],
+            &[4, 3, 2, 1],
+            0,
+        )
+    }
+
+    /// Exact NGP 8-float mean wheel rim bend damage (`ngp_dll:0x1005fc10`: 4 radial + 4 axial
+    /// rim quadrants summed and multiplied by `0.125`).
+    ///
+    /// Provenance: ngp_dll:0x1005fc10
+    #[must_use]
+    pub fn wheel_rim_mean_damage_01(&self, corner: usize) -> f32 {
+        if corner >= 4 {
+            return 0.0;
+        }
+        let sum: f64 = self.rim_quadrant_damage[corner]
+            .iter()
+            .chain(self.rim_axial_quadrant_damage[corner].iter())
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| f64::from(v.clamp(0.0, 1.0)))
+            .sum();
+        ((sum * 0.125) as f32).clamp(0.0, 1.0)
+    }
+
+    /// Evaluates the exact retail `NRepair::*Damage::vfn_00` discrete Service Park severity tier
+    /// (`0..=5`) for any of the 34 concrete subclasses registered in `CCarRepairHandler::ctor`
+    /// (`rbr_sse_non4gb:0x004f22b0`, `0x00500420..0x00501d40`) plus NGP's `CWheelDamage` override
+    /// (`ngp_dll:0x10063dc0` -> `0x1005fc10` + `0x100624c0`).
+    ///
+    /// Note: Tyre tread wear (`pid 106/126/146/166`, `ngp_dll:0x10063ab0`) lives on
+    /// [`crate::vehicle::StageWearState::tyre_severity_tier`].
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004f22b0, rbr_sse_non4gb:0x00500380, rbr_sse_non4gb:0x00500420,
+    /// rbr_sse_non4gb:0x00500680, rbr_sse_non4gb:0x00500950, rbr_sse_non4gb:0x00500a70,
+    /// rbr_sse_non4gb:0x00500b30, rbr_sse_non4gb:0x00500b90, rbr_sse_non4gb:0x00500cb0,
+    /// rbr_sse_non4gb:0x00500d60, rbr_sse_non4gb:0x00500e30, rbr_sse_non4gb:0x00500e90,
+    /// rbr_sse_non4gb:0x00500f50, rbr_sse_non4gb:0x00501030, rbr_sse_non4gb:0x00501170,
+    /// rbr_sse_non4gb:0x005011e0, rbr_sse_non4gb:0x005012a0, rbr_sse_non4gb:0x00501300,
+    /// rbr_sse_non4gb:0x00501360, rbr_sse_non4gb:0x005013d0, rbr_sse_non4gb:0x00501440,
+    /// rbr_sse_non4gb:0x005014b0, rbr_sse_non4gb:0x00501520, rbr_sse_non4gb:0x00501610,
+    /// rbr_sse_non4gb:0x00501680, rbr_sse_non4gb:0x00501760, rbr_sse_non4gb:0x00501890,
+    /// rbr_sse_non4gb:0x00501900, rbr_sse_non4gb:0x00501940, rbr_sse_non4gb:0x00501980,
+    /// rbr_sse_non4gb:0x005019c0, rbr_sse_non4gb:0x00501aa0, rbr_sse_non4gb:0x00501b80,
+    /// rbr_sse_non4gb:0x00501c50, rbr_sse_non4gb:0x00501cb0, rbr_sse_non4gb:0x00501d20,
+    /// ngp_dll:0x10063dc0, ngp_dll:0x1005fc10, ngp_dll:0x100624c0
+    #[must_use]
+    pub fn part_severity_tier(&self, physics_id: i32) -> u8 {
+        let norm_id = if physics_id == 115 { 125 } else { physics_id };
+        match norm_id {
+            // `CEngineRadiatorDamage::vfn_00` (`0x00500d60`): exact Stage A unsorted table
+            // `[0.80, 0.09, 0.97, 0.995] -> [4, 3, 2, 1]` (`STAGE-B-S4-3`: `0.09` typo masks tier 3).
+            10 => {
+                let d = if self.radiator_damage.is_finite() {
+                    self.radiator_damage.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                eval_nrepair_threshold_table(1.0 - d, &[0.80, 0.09, 0.97, 0.995], &[4, 3, 2, 1], 0)
+            }
+            // `CWaterPumpDamage::vfn_00` (`0x00501c50`).
+            11 => if !self.water_pump_intact { 4 } else { 0 },
+            // `COilPumpDamage::vfn_00` (`0x00501cb0`): `oil_pump_health == 0.0 ? 4 : 0`.
+            12 => if self.oil_pump_health == 0.0 { 4 } else { 0 },
+            // `COilCoolerDamage::vfn_00` (`0x00501170`): `> 0.0 ? 4 : 0`.
+            13 => {
+                let d = self
+                    .oil_cooler_damage
+                    .max(self.oil_sump_damage)
+                    .max((1.0 - self.oil_level).max(0.0));
+                if d.is_finite() && d > 0.0 { 4 } else { 0 }
+            }
+            // `CTurboDamage::vfn_00` (`0x00500b90`): raw damage against `[0.1, 0.2, 0.4, 0.8]`
+            // and `[0.1, 0.2, 0.4, 0.6, 0.8]` (`STAGE-B-S4-3`: `> 0.80` falls past table).
+            20 => {
+                let t1 = eval_nrepair_threshold_table(
+                    self.turbo_damage,
+                    &[0.1, 0.2, 0.4, 0.8],
+                    &[0, 1, 2, 3],
+                    0,
+                );
+                eval_nrepair_threshold_table(
+                    self.turbo_oil_damage,
+                    &[0.1, 0.2, 0.4, 0.6, 0.8],
+                    &[0, 1, 2, 3, 4],
+                    t1,
+                )
+            }
+            // `CTurboHosingDamage::vfn_00` (`0x00500cb0`): exact Stage A unsorted table
+            // `[0.0, 0.05, 0.02] -> [0, 2, 3]` (`STAGE-B-S4-3`).
+            21 => eval_nrepair_threshold_table(
+                self.turbo_hosing_damage,
+                &[0.0, 0.05, 0.02],
+                &[0, 2, 3],
+                0,
+            ),
+            // `CTurboIntercoolerDamage::vfn_00` (`0x00501b80`): shares `+0x3b10` (`turbo_hosing_damage`).
+            22 => {
+                let d = if self.turbo_hosing_damage.is_finite() {
+                    self.turbo_hosing_damage.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                eval_nrepair_threshold_table(1.0 - d, &[0.60, 0.90, 0.95, 0.99], &[4, 3, 2, 1], 0)
+            }
+            // `CHeadGasketDamage::vfn_00` (`0x00500950`): max tier over 4 cylinders (`[0.30,0.80,0.95,0.97]`)
+            // plus engine_health/hydrolock/engine_alive fallback so catastrophic engine failures surface.
+            23 => {
+                let mut tier = if !self.engine_alive || self.hydrolocked {
+                    4
+                } else {
+                    eval_nrepair_threshold_table(
+                        self.engine_health,
+                        &[0.30, 0.80, 0.95, 0.97],
+                        &[4, 3, 2, 1],
+                        0,
+                    )
+                };
+                for &cd in &self.cylinder_damage {
+                    let d = if cd.is_finite() { cd.clamp(0.0, 1.0) } else { 0.0 };
+                    tier = eval_nrepair_threshold_table(
+                        1.0 - d,
+                        &[0.30, 0.80, 0.95, 0.97],
+                        &[4, 3, 2, 1],
+                        tier,
+                    );
+                }
+                tier
+            }
+            // `CWindshieldDamage::vfn_00` (`0x00500a70`).
+            28 => {
+                if self.windshield_4.iter().any(|&ok| !ok) {
+                    2
+                } else if self.windshield_5.iter().any(|&ok| !ok)
+                    || (self.windshield_damage.is_finite() && self.windshield_damage > 0.01)
+                {
+                    1
+                } else {
+                    0
+                }
+            }
+            // `CBodyWorkDamage::vfn_00` (`0x00500680`): mean of `clamp((d - 0.20) * 1.25, 0, 1)`
+            // across all 64 zones -> `eval(1 - mean, [0.60, 0.85, 0.99], [3, 2, 1], 0)`.
+            29 => {
+                let sum: f32 = self
+                    .deform_zones
+                    .iter()
+                    .copied()
+                    .map(|d| {
+                        let v = if d.is_finite() { d } else { 0.0 };
+                        ((v - 0.20) * 1.25).clamp(0.0, 1.0)
+                    })
+                    .sum();
+                let mean = sum * (1.0 / 64.0);
+                eval_nrepair_threshold_table(1.0 - mean, &[0.60, 0.85, 0.99], &[3, 2, 1], 0)
+            }
+            // `CGearboxDamage::vfn_00` (`0x00500420`): `max_dmg = max_g(1 - gear[g] * gb_oil)`.
+            30 => {
+                let gb_oil = if self.gearbox_oil_health.is_finite() {
+                    self.gearbox_oil_health.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let gb_agg = if self.gearbox_health.is_finite() {
+                    self.gearbox_health.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let mut max_dmg = 0.0f32;
+                for &g in &self.gear_health {
+                    let gv = if g.is_finite() { g.clamp(0.0, 1.0) } else { 1.0 };
+                    let eff = gv.min(gb_agg) * gb_oil;
+                    max_dmg = max_dmg.max((1.0 - eff).max(0.0));
+                }
+                eval_nrepair_threshold_table(
+                    1.0 - max_dmg,
+                    &[0.20, 0.50, 0.80, 0.90],
+                    &[4, 3, 2, 1],
+                    0,
+                )
+            }
+            // `CGearActuatorDamage::vfn_00` (`0x00500b30`).
+            31 => if !self.gear_actuator_intact { 4 } else { 0 },
+            // `CClutchDamage::vfn_00` (`0x00500e90`).
+            32 => self.clutch_damage_level(),
+            // `CStarterDamage::vfn_00` (`0x00501d20`).
+            33 => {
+                if !self.starter_intact
+                    || (self.starter_health.is_finite() && self.starter_health <= 0.5)
+                {
+                    4
+                } else {
+                    0
+                }
+            }
+            // `CBatteryDamage::vfn_00` (`0x005011e0`).
+            34 => eval_nrepair_threshold_table(
+                self.battery_health,
+                &[0.50, 0.65, 0.83, 0.92],
+                &[4, 3, 2, 1],
+                0,
+            ),
+            // `CHydraulicsDamage::vfn_00` (`0x005012a0`).
+            35 => if !self.hydraulics_intact { 4 } else { 0 },
+            // `CElectricalDamage::vfn_00` (`0x00501300`): tier 3.
+            36 => if !self.electrical_intact { 3 } else { 0 },
+            // `CBrakeCircuitDamage::vfn_00` (`0x00500e30`): tier 5.
+            37 => if !self.brake_circuit_intact { 5 } else { 0 },
+            // `CHingedBodyDamage::vfn_00` (`0x005014b0`): detached -> tier 5.
+            40 => if self.panel_state(SgcDetachablePanelKind::DoorLeft) >= 2 { 5 } else { 0 },
+            42 => if self.panel_state(SgcDetachablePanelKind::DoorRight) >= 2 { 5 } else { 0 },
+            44 => if self.panel_state(SgcDetachablePanelKind::Bonnet) >= 2 { 5 } else { 0 },
+            46 => if self.panel_state(SgcDetachablePanelKind::Exhaust) >= 2 { 5 } else { 0 },
+            // `CHingedBodyLockDamage::vfn_00` (`0x00501440`): loose/latch popped -> tier 4.
+            41 => if self.panel_state(SgcDetachablePanelKind::DoorLeft) == 1 { 4 } else { 0 },
+            43 => if self.panel_state(SgcDetachablePanelKind::DoorRight) == 1 { 4 } else { 0 },
+            45 => if self.panel_state(SgcDetachablePanelKind::Bonnet) == 1 { 4 } else { 0 },
+            // `CHingedBodySpringDamage::vfn_00` (`0x005013d0`): exhaust spring broken or loose -> tier 4.
+            47 => {
+                if !self.exhaust_spring_intact
+                    || self.panel_state(SgcDetachablePanelKind::Exhaust) == 1
+                {
+                    4
+                } else {
+                    0
+                }
+            }
+            // `CMountedBodyDamage::vfn_00` (`0x00501360`): `1 -> 2, 2 -> 5, else 0`.
+            50 => match self
+                .panel_state(SgcDetachablePanelKind::FrontBumper)
+                .max(self.aero_front_damage.min(2))
+            {
+                2 => 5,
+                1 => 2,
+                _ => 0,
+            },
+            51 => match self.panel_state(SgcDetachablePanelKind::RearBumper) {
+                2 => 5,
+                1 => 2,
+                _ => 0,
+            },
+            52 => match self
+                .panel_state(SgcDetachablePanelKind::RearWing)
+                .max(self.aero_rear_damage.min(2))
+            {
+                2 => 5,
+                1 => 2,
+                _ => 0,
+            },
+            // Optional headlights (`pid 53`, unregistered in vanilla `0x004f22b0`, modeled in Rust).
+            53 => {
+                let d = self.headlight_damage[0].max(self.headlight_damage[1]);
+                if d.is_finite() && d > 0.01 {
+                    if d >= 0.75 { 4 } else { 2 }
+                } else {
+                    0
+                }
+            }
+            // `CDifferentialDamage::vfn_00` (`0x00501520`).
+            90..=92 => {
+                let idx = (norm_id - 90) as usize;
+                let init = if !self.diff_intact[idx] { 4 } else { 0 };
+                eval_nrepair_threshold_table(
+                    self.diff_health[idx],
+                    &[0.30, 0.50, 0.70, 0.85],
+                    &[4, 3, 2, 1],
+                    init,
+                )
+            }
+            // `CShockAbsorberDamage::vfn_00` (`0x00500f50`).
+            101 | 121 | 141 | 161 => {
+                let c = ((norm_id - 101) / 20) as usize;
+                let d = if self.damper_fade[c].is_finite() {
+                    self.damper_fade[c].clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                eval_nrepair_threshold_table(1.0 - d, &[0.30, 0.60, 0.90, 0.98], &[4, 3, 2, 1], 0)
+            }
+            // `CDriveShaftDamage::vfn_00` (`0x00501610`): tier 5.
+            102 | 122 | 142 | 162 => {
+                let c = ((norm_id - 102) / 20) as usize;
+                if !self.driveshaft_intact[c] { 5 } else { 0 }
+            }
+            // `CSuspensionControlArmDamage::vfn_00` (`0x005019c0`).
+            103 | 123 | 143 | 163 => {
+                let c = ((norm_id - 103) / 20) as usize;
+                let d = if self.control_arm_damage[c].is_finite() {
+                    self.control_arm_damage[c].abs().clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                eval_nrepair_threshold_table(1.0 - d, &[0.70, 0.90, 0.98], &[3, 2, 1], 0)
+            }
+            // `CSuspensionSteeringRodDamage::vfn_00` (`0x00501680`).
+            104 | 124 | 144 | 164 => {
+                let c = ((norm_id - 104) / 20) as usize;
+                let d = if self.steering_rod_damage[c].is_finite() {
+                    self.steering_rod_damage[c].abs().clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                eval_nrepair_threshold_table(1.0 - d, &[0.70, 0.90, 0.98], &[3, 2, 1], 0)
+            }
+            // NGP `CWheelDamage::vfn_00` (`ngp_dll:0x10063dc0` -> `0x1005fc10` + `0x100624c0`).
+            105 | 125 | 145 | 165 => {
+                let c = ((norm_id - 105) / 20) as usize;
+                ngp_classify_5tier(self.wheel_rim_mean_damage_01(c))
+            }
+            // `CBrakeCaliperDamage::vfn_00` (`0x00501890`).
+            108 | 128 | 148 | 168 => {
+                let c = ((norm_id - 108) / 20) as usize;
+                if !self.brake_caliper_intact[c] { 4 } else { 0 }
+            }
+            // `CSuspensionTopMountDamage::vfn_00` (`0x00501760`).
+            110 | 130 | 150 | 170 => {
+                let c = ((norm_id - 110) / 20) as usize;
+                let d0 = if self.top_mount_damage[c].is_finite() {
+                    self.top_mount_damage[c].abs().clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let d1 = if self.top_mount_damage_side[c].is_finite() {
+                    self.top_mount_damage_side[c].abs().clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let t1 = eval_nrepair_threshold_table(1.0 - d0, &[0.80, 0.95, 0.99], &[3, 2, 1], 0);
+                eval_nrepair_threshold_table(1.0 - d1, &[0.80, 0.95, 0.99], &[3, 2, 1], t1)
+            }
+            // `CSuspensionHubDamage::vfn_00` (`0x00501aa0`).
+            111 | 131 | 151 | 171 => {
+                let c = ((norm_id - 111) / 20) as usize;
+                let d = if self.hub_damage[c].is_finite() {
+                    self.hub_damage[c].abs().clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+                .max(if self.wheel_axial_damage[c].is_finite() {
+                    self.wheel_axial_damage[c].clamp(0.0, 1.0)
+                } else {
+                    0.0
+                });
+                eval_nrepair_threshold_table(1.0 - d, &[0.90, 0.95, 0.99], &[3, 2, 1], 0)
+            }
+            // `CBrakeDiscDamage` (`0x00501900`), `CBrakePadDamage` (`0x00501940`),
+            // vanilla `CTyreDamage` (`0x00501980`), and unregistered IDs -> `0`.
+            _ => 0,
+        }
+    }
+
+    /// Evaluates discrete Service Park severity tier (`0..=5`) for a canonical [`RepairChannel`].
+    #[must_use]
+    pub fn channel_severity_tier(&self, channel: RepairChannel) -> u8 {
+        match channel {
+            RepairChannel::EngineBlock => self.part_severity_tier(23),
+            RepairChannel::Cylinder(idx) => {
+                let d = self.cylinder_damage[idx].clamp(0.0, 1.0);
+                eval_nrepair_threshold_table(1.0 - d, &[0.30, 0.80, 0.95, 0.97], &[4, 3, 2, 1], 0)
+            }
+            RepairChannel::Turbo => self.part_severity_tier(20),
+            RepairChannel::TurboHosing => self.part_severity_tier(21),
+            RepairChannel::TurboIntercooler => self.part_severity_tier(22),
+            RepairChannel::OilSystem => self.part_severity_tier(13),
+            RepairChannel::OilPump => self.part_severity_tier(12),
+            RepairChannel::Radiator => self.part_severity_tier(10),
+            RepairChannel::WaterPump => self.part_severity_tier(11),
+            RepairChannel::Gearbox => self.part_severity_tier(30),
+            RepairChannel::GearActuator => self.part_severity_tier(31),
+            RepairChannel::Clutch => self.part_severity_tier(32),
+            RepairChannel::Starter => self.part_severity_tier(33),
+            RepairChannel::Battery => self.part_severity_tier(34),
+            RepairChannel::Hydraulics => self.part_severity_tier(35),
+            RepairChannel::Electrical => self.part_severity_tier(36),
+            RepairChannel::BrakeCircuit => self.part_severity_tier(37),
+            RepairChannel::Differential(i) => self.part_severity_tier(90 + i as i32),
+            RepairChannel::DriveShaft(c) => self.part_severity_tier(102 + (c as i32) * 20),
+            RepairChannel::BrakeCaliper(c) => self.part_severity_tier(108 + (c as i32) * 20),
+            RepairChannel::Damper(c) => self.part_severity_tier(101 + (c as i32) * 20),
+            RepairChannel::TopMount(c) => self.part_severity_tier(110 + (c as i32) * 20),
+            RepairChannel::ControlArm(c) => self.part_severity_tier(103 + (c as i32) * 20),
+            RepairChannel::SteeringRod(c) => self.part_severity_tier(104 + (c as i32) * 20),
+            RepairChannel::WheelHub(c) => self.part_severity_tier(111 + (c as i32) * 20),
+            RepairChannel::WheelRim(c) => self.part_severity_tier(105 + (c as i32) * 20),
+            RepairChannel::FrontBumper => self.part_severity_tier(50),
+            RepairChannel::RearBumper => self.part_severity_tier(51),
+            RepairChannel::Bonnet => self.part_severity_tier(44),
+            RepairChannel::RearWing => self.part_severity_tier(52),
+            RepairChannel::LeftDoor => self.part_severity_tier(40),
+            RepairChannel::RightDoor => self.part_severity_tier(42),
+            RepairChannel::Exhaust => self.part_severity_tier(46),
+            RepairChannel::HingedLock(i) => self.part_severity_tier(41 + (i as i32) * 2),
+            RepairChannel::ExhaustSpring => self.part_severity_tier(47),
+            RepairChannel::Windshield => self.part_severity_tier(28),
+            RepairChannel::Headlights => self.part_severity_tier(53),
+            RepairChannel::Bodywork => self.part_severity_tier(29),
+        }
+    }
+
+    /// Evaluates discrete Service Park severity tier (`0..=5`) for an RBR `repair.ini` node
+    /// (`physics_id` authoritative first, falling back to `part_name` only for synthetic IDs).
+    #[must_use]
+    pub fn node_severity_tier(&self, physics_id: i32, part_name: &str) -> u8 {
+        if let Some(ch) = Self::repair_channel_for_node(physics_id, part_name) {
+            self.channel_severity_tier(ch)
         } else {
-            0
+            self.part_severity_tier(physics_id)
+        }
+    }
+
+    /// Applies exact retail `NRepair::*Damage::vfn_01` repair action for a `physics_id`
+    /// (`rbr_sse_non4gb:0x005005f0..0x00501d40`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004f2b70, rbr_sse_non4gb:0x005005f0, rbr_sse_non4gb:0x00500870,
+    /// rbr_sse_non4gb:0x00500a00, rbr_sse_non4gb:0x00500ac0, rbr_sse_non4gb:0x00500b50,
+    /// rbr_sse_non4gb:0x00500c70, rbr_sse_non4gb:0x00500d20, rbr_sse_non4gb:0x00500df0,
+    /// rbr_sse_non4gb:0x00500e50, rbr_sse_non4gb:0x00500f10, rbr_sse_non4gb:0x00500ff0,
+    /// rbr_sse_non4gb:0x005010c0, rbr_sse_non4gb:0x005011a0, rbr_sse_non4gb:0x00501260,
+    /// rbr_sse_non4gb:0x005012c0, rbr_sse_non4gb:0x00501320, rbr_sse_non4gb:0x00501390,
+    /// rbr_sse_non4gb:0x00501400, rbr_sse_non4gb:0x00501470, rbr_sse_non4gb:0x005014e0,
+    /// rbr_sse_non4gb:0x005015c0, rbr_sse_non4gb:0x00501640, rbr_sse_non4gb:0x00501720,
+    /// rbr_sse_non4gb:0x00501840, rbr_sse_non4gb:0x005018c0, rbr_sse_non4gb:0x00501a60,
+    /// rbr_sse_non4gb:0x00501b40, rbr_sse_non4gb:0x00501c10, rbr_sse_non4gb:0x00501c70,
+    /// rbr_sse_non4gb:0x00501ce0, rbr_sse_non4gb:0x00501d40
+    pub fn apply_nrepair(&mut self, physics_id: i32) {
+        if let Some(ch) = Self::repair_channel_for_node(physics_id, "") {
+            self.repair_channel(ch);
         }
     }
 
     /// Maps an RBR `repair.ini` or fallback part name onto its canonical modeled [`RepairChannel`].
     ///
-    /// Shipped auxiliary entries without independent state in [`VehicleDamageState`] (such as
-    /// `gear_act`, `water_pump`, `intercooler`, `oil_pump`, `turbo_hosing`, `exhaust`, `bonnetlock`,
-    /// `wheel_*`, `steeringrod_*`) return `None` so Service Park never bills the same modeled
-    /// damage channel twice.
-    ///
-    /// Provenance: rbr_sse_non4gb:0x005b16f0, rbr_sse_non4gb:0x005b0dc0
+    /// Provenance: rbr_sse_non4gb:0x005b16f0, rbr_sse_non4gb:0x005b0dc0, rbr_sse_non4gb:0x004f22b0
     #[must_use]
     pub fn repair_channel_for_part(part_name: &str) -> Option<RepairChannel> {
         let low = part_name.trim().to_ascii_lowercase();
@@ -887,24 +1460,84 @@ impl VehicleDamageState {
         if low == "turbo" {
             return Some(RepairChannel::Turbo);
         }
+        if matches!(low.as_str(), "turbo_hosing" | "turbohosing" | "hosing") {
+            return Some(RepairChannel::TurboHosing);
+        }
+        if low == "intercooler" {
+            return Some(RepairChannel::TurboIntercooler);
+        }
         if matches!(low.as_str(), "oilcooler" | "oilsump" | "oil_sump" | "oil") {
             return Some(RepairChannel::OilSystem);
+        }
+        if matches!(low.as_str(), "oil_pump" | "oilpump") {
+            return Some(RepairChannel::OilPump);
         }
         if low == "radiator" {
             return Some(RepairChannel::Radiator);
         }
+        if matches!(low.as_str(), "water_pump" | "waterpump") {
+            return Some(RepairChannel::WaterPump);
+        }
         if low == "gearbox" {
             return Some(RepairChannel::Gearbox);
+        }
+        if matches!(low.as_str(), "gear_act" | "gearactuator" | "gear_actuator") {
+            return Some(RepairChannel::GearActuator);
         }
         if low == "clutch" {
             return Some(RepairChannel::Clutch);
         }
-        if matches!(low.as_str(), "starter" | "battery") {
+        if low == "starter" {
             return Some(RepairChannel::Starter);
+        }
+        if low == "battery" {
+            return Some(RepairChannel::Battery);
+        }
+        if matches!(low.as_str(), "hydraulics" | "hydraulic") {
+            return Some(RepairChannel::Hydraulics);
+        }
+        if matches!(low.as_str(), "electrical" | "electronics") {
+            return Some(RepairChannel::Electrical);
+        }
+        if matches!(low.as_str(), "brakecircuit" | "brake_circuit" | "brakes_circuit") {
+            return Some(RepairChannel::BrakeCircuit);
+        }
+        if matches!(low.as_str(), "frontdiff" | "front_diff" | "diff_f") {
+            return Some(RepairChannel::Differential(0));
+        }
+        if matches!(low.as_str(), "centerdiff" | "centre_diff" | "center_diff" | "diff_c") {
+            return Some(RepairChannel::Differential(1));
+        }
+        if matches!(low.as_str(), "reardiff" | "rear_diff" | "diff_r") {
+            return Some(RepairChannel::Differential(2));
+        }
+        if matches!(low.as_str(), "ldoorlock" | "doorlock_l" | "leftdoorlock") {
+            return Some(RepairChannel::HingedLock(0));
+        }
+        if matches!(low.as_str(), "rdoorlock" | "doorlock_r" | "rightdoorlock") {
+            return Some(RepairChannel::HingedLock(1));
+        }
+        if matches!(low.as_str(), "bonnetlock" | "hoodlock" | "bonnet_lock") {
+            return Some(RepairChannel::HingedLock(2));
+        }
+        if matches!(low.as_str(), "exhaustmount" | "exhaustspring" | "exhaust_spring") {
+            return Some(RepairChannel::ExhaustSpring);
         }
         if let Some(wi) = wheel_index_from_part_name(&low) {
             if low.contains("damper") || low.contains("shock") || low.contains("spring") {
                 return Some(RepairChannel::Damper(wi));
+            }
+            if low.contains("driveshaft") || low.contains("halfshaft") {
+                return Some(RepairChannel::DriveShaft(wi));
+            }
+            if low.contains("controlarm") || low.contains("wishbone") {
+                return Some(RepairChannel::ControlArm(wi));
+            }
+            if low.contains("steeringrod") || low.contains("tierod") {
+                return Some(RepairChannel::SteeringRod(wi));
+            }
+            if low.contains("caliper") {
+                return Some(RepairChannel::BrakeCaliper(wi));
             }
             if low.contains("topmount") || low.contains("mount") || low.contains("strut") {
                 return Some(RepairChannel::TopMount(wi));
@@ -954,36 +1587,57 @@ impl VehicleDamageState {
     /// (`RBR!0x004f22b0` `NRepair::CCarRepairHandler::ctor`), falling back to [`Self::repair_channel_for_part`]
     /// only for synthetic/unlisted IDs (e.g. `Cylinder00..03` or `physics_id < 0`).
     ///
-    /// Resolving by `physics_id` fixes retail `repair.ini` name copy-paste bugs (such as
-    /// `TopMountLF` on `pid=130`) and keeps unmodeled auxiliary IDs (`11, 12, 21, 22, 31, 35..37,
-    /// 41/43/45/47, 90..92`, suspension links `102..104 + 20*w`, and wear-managed tyre/brake
-    /// nodes `106..109 + 20*w`) returning `None` so channels are never double-billed.
-    ///
     /// Provenance: rbr_sse_non4gb:0x004f22b0, ngp_dll:0x10062fa0
     #[must_use]
     pub fn repair_channel_for_node(physics_id: i32, part_name: &str) -> Option<RepairChannel> {
         match physics_id {
             10 => Some(RepairChannel::Radiator),
+            11 => Some(RepairChannel::WaterPump),
+            12 => Some(RepairChannel::OilPump),
             13 => Some(RepairChannel::OilSystem),
             20 => Some(RepairChannel::Turbo),
+            21 => Some(RepairChannel::TurboHosing),
+            22 => Some(RepairChannel::TurboIntercooler),
             23 => Some(RepairChannel::EngineBlock),
             28 => Some(RepairChannel::Windshield),
             29 => Some(RepairChannel::Bodywork),
             30 => Some(RepairChannel::Gearbox),
+            31 => Some(RepairChannel::GearActuator),
             32 => Some(RepairChannel::Clutch),
-            33 | 34 => Some(RepairChannel::Starter),
+            33 => Some(RepairChannel::Starter),
+            34 => Some(RepairChannel::Battery),
+            35 => Some(RepairChannel::Hydraulics),
+            36 => Some(RepairChannel::Electrical),
+            37 => Some(RepairChannel::BrakeCircuit),
             40 => Some(RepairChannel::LeftDoor),
+            41 => Some(RepairChannel::HingedLock(0)),
             42 => Some(RepairChannel::RightDoor),
+            43 => Some(RepairChannel::HingedLock(1)),
             44 => Some(RepairChannel::Bonnet),
+            45 => Some(RepairChannel::HingedLock(2)),
             46 => Some(RepairChannel::Exhaust),
+            47 => Some(RepairChannel::ExhaustSpring),
             50 => Some(RepairChannel::FrontBumper),
             51 => Some(RepairChannel::RearBumper),
             52 => Some(RepairChannel::RearWing),
             53 => Some(RepairChannel::Headlights),
+            90..=92 => Some(RepairChannel::Differential((physics_id - 90) as usize)),
             101 | 121 | 141 | 161 => Some(RepairChannel::Damper(((physics_id - 101) / 20) as usize)),
+            102 | 122 | 142 | 162 => {
+                Some(RepairChannel::DriveShaft(((physics_id - 102) / 20) as usize))
+            }
+            103 | 123 | 143 | 163 => {
+                Some(RepairChannel::ControlArm(((physics_id - 103) / 20) as usize))
+            }
+            104 | 124 | 144 | 164 => {
+                Some(RepairChannel::SteeringRod(((physics_id - 104) / 20) as usize))
+            }
             105 | 115 | 125 | 145 | 165 => {
                 let norm_id = if physics_id == 115 { 125 } else { physics_id };
                 Some(RepairChannel::WheelRim(((norm_id - 105) / 20) as usize))
+            }
+            108 | 128 | 148 | 168 => {
+                Some(RepairChannel::BrakeCaliper(((physics_id - 108) / 20) as usize))
             }
             110 | 130 | 150 | 170 => {
                 Some(RepairChannel::TopMount(((physics_id - 110) / 20) as usize))
@@ -991,11 +1645,9 @@ impl VehicleDamageState {
             111 | 131 | 151 | 171 => {
                 Some(RepairChannel::WheelHub(((physics_id - 111) / 20) as usize))
             }
-            // Known retail auxiliary / wear-managed IDs intentionally excluded from mechanical
-            // `RepairChannel` billing (`RBR!0x004f22b0`).
-            11 | 12 | 21 | 22 | 31 | 35..=37 | 41 | 43 | 45 | 47 | 90..=92 | 102..=104
-            | 106..=109 | 116 | 122..=124 | 126..=129 | 142..=144 | 146..=149 | 162..=164
-            | 166..=169 => None,
+            // Tyre (`106/116/126/146/166`), brake disc (`107+20c`, vanilla no-op), and brake pad
+            // (`109+20c`, wear-managed) are handled by `StageWearState` in Service Park.
+            106 | 107 | 109 | 116 | 126 | 127 | 129 | 146 | 147 | 149 | 166 | 167 | 169 => None,
             _ => Self::repair_channel_for_part(part_name),
         }
     }
@@ -1005,34 +1657,66 @@ impl VehicleDamageState {
     pub fn channel_damage_01(&self, channel: RepairChannel) -> f32 {
         match channel {
             RepairChannel::EngineBlock => {
-                if self.hydrolocked {
+                if self.hydrolocked || !self.engine_alive {
                     return 1.0;
                 }
                 let cyl_avg = self.cylinder_damage.iter().copied().sum::<f32>() * 0.25;
                 (1.0 - self.engine_health).max(cyl_avg).clamp(0.0, 1.0)
             }
             RepairChannel::Cylinder(idx) => self.cylinder_damage[idx].clamp(0.0, 1.0),
-            RepairChannel::Turbo => self.turbo_damage.clamp(0.0, 1.0),
+            RepairChannel::Turbo => self.turbo_damage.max(self.turbo_oil_damage).clamp(0.0, 1.0),
+            RepairChannel::TurboHosing | RepairChannel::TurboIntercooler => {
+                self.turbo_hosing_damage.clamp(0.0, 1.0)
+            }
             RepairChannel::OilSystem => self
                 .oil_sump_damage
+                .max(self.oil_cooler_damage)
                 .max((1.0 - self.oil_level).clamp(0.0, 1.0))
                 .clamp(0.0, 1.0),
+            RepairChannel::OilPump => (1.0 - self.oil_pump_health).clamp(0.0, 1.0),
             RepairChannel::Radiator => self.radiator_damage.clamp(0.0, 1.0),
-            RepairChannel::Gearbox => (1.0 - self.gearbox_health).clamp(0.0, 1.0),
+            RepairChannel::WaterPump => if self.water_pump_intact { 0.0 } else { 1.0 },
+            RepairChannel::Gearbox => {
+                let mut worst = (1.0 - self.gearbox_health).clamp(0.0, 1.0);
+                let gb_oil = self.gearbox_oil_health.clamp(0.0, 1.0);
+                for &g in &self.gear_health {
+                    worst = worst.max((1.0 - g.clamp(0.0, 1.0) * gb_oil).clamp(0.0, 1.0));
+                }
+                worst
+            }
+            RepairChannel::GearActuator => if self.gear_actuator_intact { 0.0 } else { 1.0 },
             RepairChannel::Clutch => (1.0 - self.clutch_health).clamp(0.0, 1.0),
-            RepairChannel::Starter => (1.0 - self.starter_health).clamp(0.0, 1.0),
+            RepairChannel::Starter => {
+                if !self.starter_intact {
+                    1.0
+                } else {
+                    (1.0 - self.starter_health).clamp(0.0, 1.0)
+                }
+            }
+            RepairChannel::Battery => (1.0 - self.battery_health).clamp(0.0, 1.0),
+            RepairChannel::Hydraulics => if self.hydraulics_intact { 0.0 } else { 1.0 },
+            RepairChannel::Electrical => if self.electrical_intact { 0.0 } else { 0.75 },
+            RepairChannel::BrakeCircuit => if self.brake_circuit_intact { 0.0 } else { 1.0 },
+            RepairChannel::Differential(i) => {
+                if !self.diff_intact[i] {
+                    1.0
+                } else {
+                    (1.0 - self.diff_health[i]).clamp(0.0, 1.0)
+                }
+            }
+            RepairChannel::DriveShaft(c) => if self.driveshaft_intact[c] { 0.0 } else { 1.0 },
+            RepairChannel::BrakeCaliper(c) => if self.brake_caliper_intact[c] { 0.0 } else { 1.0 },
             RepairChannel::Damper(wi) => self.damper_fade[wi].clamp(0.0, 1.0),
             RepairChannel::TopMount(wi) => self.top_mount_damage[wi]
-                .max(self.top_mount_damage_side[wi])
+                .abs()
+                .max(self.top_mount_damage_side[wi].abs())
                 .clamp(0.0, 1.0),
+            RepairChannel::ControlArm(wi) => self.control_arm_damage[wi].abs().clamp(0.0, 1.0),
+            RepairChannel::SteeringRod(wi) => self.steering_rod_damage[wi].abs().clamp(0.0, 1.0),
             RepairChannel::WheelHub(wi) => self.wheel_axial_damage[wi]
                 .max(self.hub_damage[wi].abs())
                 .clamp(0.0, 1.0),
-            RepairChannel::WheelRim(wi) => self.rim_quadrant_damage[wi]
-                .iter()
-                .copied()
-                .fold(0.0f32, f32::max)
-                .clamp(0.0, 1.0),
+            RepairChannel::WheelRim(wi) => self.wheel_rim_mean_damage_01(wi),
             // Exact `RBR!0x00501360..0x005013a2` Service Park cost ratio: loose (`1`) = `2/5` (`0.4`),
             // detached (`2`) = `5/5` (`1.0`).
             RepairChannel::FrontBumper => match self
@@ -1076,7 +1760,32 @@ impl VehicleDamageState {
                 1 => 0.4,
                 _ => 0.0,
             },
-            RepairChannel::Windshield => self.windshield_damage.clamp(0.0, 1.0),
+            RepairChannel::HingedLock(i) => {
+                let kind = match i {
+                    0 => SgcDetachablePanelKind::DoorLeft,
+                    1 => SgcDetachablePanelKind::DoorRight,
+                    _ => SgcDetachablePanelKind::Bonnet,
+                };
+                if self.panel_state(kind) == 1 { 1.0 } else { 0.0 }
+            }
+            RepairChannel::ExhaustSpring => {
+                if !self.exhaust_spring_intact
+                    || self.panel_state(SgcDetachablePanelKind::Exhaust) == 1
+                {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            RepairChannel::Windshield => {
+                if self.windshield_4.iter().any(|&ok| !ok) {
+                    0.5f32.max(self.windshield_damage).clamp(0.0, 1.0)
+                } else if self.windshield_5.iter().any(|&ok| !ok) {
+                    0.25f32.max(self.windshield_damage).clamp(0.0, 1.0)
+                } else {
+                    self.windshield_damage.clamp(0.0, 1.0)
+                }
+            }
             RepairChannel::Headlights => self.headlight_damage[0]
                 .max(self.headlight_damage[1])
                 .clamp(0.0, 1.0),
@@ -1089,7 +1798,8 @@ impl VehicleDamageState {
         }
     }
 
-    /// Repairs a single canonical [`RepairChannel`] without clearing unrelated subsystems.
+    /// Repairs a single canonical [`RepairChannel`] without clearing unrelated subsystems,
+    /// matching `NRepair::*Damage::vfn_01` (`rbr_sse_non4gb:0x005005f0..0x00501d40`).
     pub fn repair_channel(&mut self, channel: RepairChannel) {
         match channel {
             RepairChannel::EngineBlock => {
@@ -1098,33 +1808,44 @@ impl VehicleDamageState {
                 self.engine_fire_triggered = false;
                 self.cylinder_damage = [0.0; 4];
                 self.hydrolocked = false;
-                self.electrical_intact = true;
             }
             RepairChannel::Cylinder(idx) => {
                 self.cylinder_damage[idx] = 0.0;
             }
             RepairChannel::Turbo => {
                 self.turbo_damage = 0.0;
+                self.turbo_oil_damage = 0.0;
+            }
+            RepairChannel::TurboHosing | RepairChannel::TurboIntercooler => {
                 self.turbo_hosing_damage = 0.0;
             }
             RepairChannel::OilSystem => {
                 self.oil_sump_damage = 0.0;
                 self.oil_cooler_damage = 0.0;
-                self.oil_pump_health = 1.0;
                 self.oil_level = 1.0;
+            }
+            RepairChannel::OilPump => {
+                self.oil_pump_health = 1.0;
             }
             RepairChannel::Radiator => {
                 self.radiator_damage = 0.0;
+            }
+            RepairChannel::WaterPump => {
                 self.water_pump_intact = true;
             }
             RepairChannel::Gearbox => {
-                self.gearbox_health = 1.0;
-                self.gearbox_oil_health = 1.0;
+                // Retail `CGearboxDamage::vfn_01` (`0x005005f0`): restores `gear[0..9] = 1.0` and
+                // `gear_actuator_intact = 1`, leaving `gearbox_oil_health` untouched (`STAGE-B-S4-3`).
                 self.gear_health = [1.0; 10];
                 self.gear_actuator_intact = true;
-                self.diff_intact = [true; 3];
-                self.driveshaft_intact = [true; 4];
-                self.hydraulics_intact = true;
+                self.gearbox_health = if self.gearbox_oil_health.is_finite() {
+                    self.gearbox_oil_health.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+            }
+            RepairChannel::GearActuator => {
+                self.gear_actuator_intact = true;
             }
             RepairChannel::Clutch => {
                 self.clutch_health = 1.0;
@@ -1132,8 +1853,28 @@ impl VehicleDamageState {
             RepairChannel::Starter => {
                 self.starter_health = 1.0;
                 self.starter_intact = true;
+            }
+            RepairChannel::Battery => {
                 self.battery_health = 1.0;
+            }
+            RepairChannel::Hydraulics => {
+                self.hydraulics_intact = true;
+            }
+            RepairChannel::Electrical => {
                 self.electrical_intact = true;
+            }
+            RepairChannel::BrakeCircuit => {
+                self.brake_circuit_intact = true;
+            }
+            RepairChannel::Differential(i) => {
+                self.diff_intact[i] = true;
+                self.diff_health[i] = 1.0;
+            }
+            RepairChannel::DriveShaft(c) => {
+                self.driveshaft_intact[c] = true;
+            }
+            RepairChannel::BrakeCaliper(c) => {
+                self.brake_caliper_intact[c] = true;
             }
             RepairChannel::Damper(wi) => {
                 self.damper_fade[wi] = 0.0;
@@ -1142,12 +1883,19 @@ impl VehicleDamageState {
                 self.top_mount_damage[wi] = 0.0;
                 self.top_mount_damage_side[wi] = 0.0;
             }
+            RepairChannel::ControlArm(wi) => {
+                self.control_arm_damage[wi] = 0.0;
+            }
+            RepairChannel::SteeringRod(wi) => {
+                self.steering_rod_damage[wi] = 0.0;
+            }
             RepairChannel::WheelHub(wi) => {
                 self.wheel_axial_damage[wi] = 0.0;
                 self.hub_damage[wi] = 0.0;
             }
             RepairChannel::WheelRim(wi) => {
                 self.rim_quadrant_damage[wi] = [0.0; 4];
+                self.rim_axial_quadrant_damage[wi] = [0.0; 4];
             }
             RepairChannel::FrontBumper => {
                 self.set_panel_state(SgcDetachablePanelKind::FrontBumper, 0);
@@ -1172,6 +1920,22 @@ impl VehicleDamageState {
             RepairChannel::Exhaust => {
                 self.set_panel_state(SgcDetachablePanelKind::Exhaust, 0);
             }
+            RepairChannel::HingedLock(i) => {
+                let kind = match i {
+                    0 => SgcDetachablePanelKind::DoorLeft,
+                    1 => SgcDetachablePanelKind::DoorRight,
+                    _ => SgcDetachablePanelKind::Bonnet,
+                };
+                if self.panel_state(kind) == 1 {
+                    self.set_panel_state(kind, 0);
+                }
+            }
+            RepairChannel::ExhaustSpring => {
+                self.exhaust_spring_intact = true;
+                if self.panel_state(SgcDetachablePanelKind::Exhaust) == 1 {
+                    self.set_panel_state(SgcDetachablePanelKind::Exhaust, 0);
+                }
+            }
             RepairChannel::Windshield => {
                 self.windshield_damage = 0.0;
                 self.windshield_4 = [true; 4];
@@ -1180,13 +1944,25 @@ impl VehicleDamageState {
             RepairChannel::Headlights => {
                 self.headlight_damage = [0.0; 2];
                 self.lamp_banks = [[true; 2]; 6];
-                self.electrical_intact = true;
             }
             RepairChannel::Bodywork => {
-                self.deform_raw = [0.0; 64];
-                self.deform_zones = [0.0; 64];
+                // Exact retail `CBodyWorkDamage::vfn_01` (`rbr_sse_non4gb:0x00500870`): clamps
+                // all 64 deformation zones to `<= 0.15f` rather than zeroing them completely.
+                for d in &mut self.deform_raw {
+                    if !d.is_finite() || *d < 0.0 {
+                        *d = 0.0;
+                    } else if *d > 0.15 {
+                        *d = 0.15;
+                    }
+                }
+                for d in &mut self.deform_zones {
+                    if !d.is_finite() || *d < 0.0 {
+                        *d = 0.0;
+                    } else if *d > 0.15 {
+                        *d = 0.15;
+                    }
+                }
                 self.deform_revision = self.deform_revision.wrapping_add(1);
-                self.brake_circuit_intact = true;
             }
         }
     }
@@ -5925,5 +6701,95 @@ mod rpl_damage_snapshot_tests {
                 && st.radiator_leak_rate_kg_s > 0.0,
             "damaged radiator must leak 10% * rad_dmg of returning coolant mass"
         );
+    }
+
+    #[test]
+    fn bundle2_nrepair_34_classes_inclusive_thresholds_and_retail_quirks() {
+        // Shared evaluator `0x00500380` uses inclusive `<=`.
+        let mut dmg = VehicleDamageState {
+            clutch_health: 0.40,
+            ..VehicleDamageState::default()
+        };
+        assert_eq!(dmg.clutch_damage_level(), 4, "0x00500e90: 0.40 <= 0.40 -> tier 4");
+        assert_eq!(dmg.part_severity_tier(32), 4);
+        dmg.clutch_health = 0.60;
+        assert_eq!(dmg.part_severity_tier(32), 3);
+        dmg.clutch_health = 0.95;
+        assert_eq!(dmg.part_severity_tier(32), 1);
+        dmg.clutch_health = 0.951;
+        assert_eq!(dmg.part_severity_tier(32), 0);
+
+        // `CBodyWorkDamage::vfn_01` (`0x00500870`) clamps zones `<= 0.15f`, never zeroing.
+        dmg.deform_zones = [0.72; 64];
+        dmg.deform_zones[1] = 0.08;
+        assert_eq!(dmg.part_severity_tier(29), 3);
+        dmg.apply_nrepair(29);
+        assert!((dmg.deform_zones[0] - 0.15).abs() < 1e-6);
+        assert!((dmg.deform_zones[1] - 0.08).abs() < 1e-6);
+
+        // `CGearboxDamage::vfn_01` (`0x005005f0`) repairs gears but leaves `gearbox_oil_health` intact!
+        dmg.gear_health[2] = 0.45;
+        dmg.gearbox_oil_health = 0.55;
+        assert_eq!(dmg.part_severity_tier(30), 3);
+        dmg.apply_nrepair(30);
+        assert_eq!(dmg.gear_health[2], 1.0);
+        assert!((dmg.gearbox_oil_health - 0.55).abs() < 1e-6);
+
+        // Retail unsorted threshold quirks (`STAGE-B-S4-3`):
+        // `CTurboHosingDamage` (`0x00500cb0`): `[0.0, 0.05, 0.02] -> [0, 2, 3]`
+        dmg.turbo_hosing_damage = 0.03;
+        assert_eq!(dmg.part_severity_tier(21), 2);
+        dmg.turbo_hosing_damage = 0.08;
+        assert_eq!(dmg.part_severity_tier(21), 0, "0x00500cb0 unsorted quirk: > 0.05 falls past table");
+        // `CEngineRadiatorDamage` (`0x00500d60`): `[0.80, 0.09, 0.97, 0.995] -> [4, 3, 2, 1]`
+        dmg.radiator_damage = 0.15; // 1 - 0.15 = 0.85 -> skips 0.80 and 0.09, hits 0.97 -> tier 2
+        assert_eq!(dmg.part_severity_tier(10), 2);
+        dmg.radiator_damage = 0.25; // 1 - 0.25 = 0.75 <= 0.80 -> tier 4
+        assert_eq!(dmg.part_severity_tier(10), 4);
+
+        // Tier-5 classes (`CBrakeCircuitDamage`, `CMountedBodyDamage`, `CHingedBodyDamage`, `CDriveShaftDamage`)
+        dmg.brake_circuit_intact = false;
+        assert_eq!(dmg.part_severity_tier(37), 5);
+        assert_eq!(part_severity_label(5), "Lost");
+        assert_eq!(part_severity_bstrings_key(5), "D_LOST");
+        dmg.apply_nrepair(37);
+        assert!(dmg.brake_circuit_intact);
+
+        dmg.set_panel_state(SgcDetachablePanelKind::DoorLeft, 1); // loose DoorL -> HingedLock (`pid 41` -> tier 4)
+        assert_eq!(dmg.part_severity_tier(41), 4);
+        assert_eq!(dmg.part_severity_tier(40), 0);
+        dmg.apply_nrepair(41);
+        assert_eq!(dmg.panel_state(SgcDetachablePanelKind::DoorLeft), 0);
+        dmg.set_panel_state(SgcDetachablePanelKind::DoorLeft, 2); // detached DoorL -> HingedBody (`pid 40` -> tier 5)
+        assert_eq!(dmg.part_severity_tier(40), 5);
+
+        // NGP `CWheelDamage` (`0x1005fc10` + `0x10063dc0`): 8-float mean across radial + axial quadrants.
+        dmg.rim_quadrant_damage[1] = [0.60; 4];
+        dmg.rim_axial_quadrant_damage[1] = [0.20; 4];
+        assert!((dmg.wheel_rim_mean_damage_01(1) - 0.40).abs() < 1e-6);
+        assert_eq!(dmg.part_severity_tier(125), 1, "0x100624c0: 0.40 <= 0.40 -> tier 1");
+        dmg.rim_axial_quadrant_damage[1] = [0.60; 4];
+        assert_eq!(dmg.part_severity_tier(125), 2, "0x100624c0: 0.60 <= 0.60 -> tier 2");
+        dmg.apply_nrepair(125);
+        assert_eq!(dmg.wheel_rim_mean_damage_01(1), 0.0);
+
+        // Replay HGMD snapshot roundtrip preserves the 7 new retail damage fields.
+        dmg.turbo_oil_damage = 0.42;
+        dmg.diff_health = [0.7, 0.8, 0.9];
+        dmg.brake_caliper_intact = [true, false, true, true];
+        dmg.steering_rod_damage = [0.3, 0.1, 0.0, 0.2];
+        dmg.control_arm_damage = [0.0, 0.6, 0.4, 0.0];
+        dmg.rim_axial_quadrant_damage[0] = [0.1, 0.2, 0.3, 0.4];
+        dmg.exhaust_spring_intact = false;
+        let mut snap = rbr_formats::replay::RplDamageSnapshot::default();
+        dmg.apply_to_rpl_damage_snapshot(&mut snap);
+        let rt = VehicleDamageState::from_rpl_damage_snapshot(&snap);
+        assert!((rt.turbo_oil_damage - 0.42).abs() < 1e-5);
+        assert!((rt.diff_health[0] - 0.7).abs() < 1e-5);
+        assert!(!rt.brake_caliper_intact[1]);
+        assert!((rt.steering_rod_damage[0] - 0.3).abs() < 1e-5);
+        assert!((rt.control_arm_damage[1] - 0.6).abs() < 1e-5);
+        assert!((rt.rim_axial_quadrant_damage[0][3] - 0.4).abs() < 1e-5);
+        assert!(!rt.exhaust_spring_intact);
     }
 }

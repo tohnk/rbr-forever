@@ -9,7 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use rbr_formats::catalog::GameCatalog;
 use rbr_formats::ini::IniDoc;
@@ -19,11 +20,20 @@ use rbr_formats::season::{
 };
 use rbr_physics::{StageWearState, VehicleDamageState};
 
-/// WRC-style championship points awarded to the top 8 rally finishers.
+/// WRC-style championship points awarded to the top 8 rally finishers (`0x007d612c`).
 pub const CHAMPIONSHIP_POINTS: [u32; 8] = [10, 8, 6, 5, 4, 3, 2, 1];
 
 /// Penalty seconds per started minute over the allowed Service Park window (`MSG_REPAIR_PEN`).
 pub const SERVICE_OVERTIME_PENALTY_PER_MIN_S: f32 = 10.0;
+
+/// Retail HotSeat (Mode 4 `0x0048095c` & Mode 5 `0x005d2d60`) flat retired-stage time (`30:00.00`).
+pub const HOTSEAT_RETIRED_STAGE_TIME_S: f32 = 1800.0;
+/// Retail HotSeat fallback Split 1 time when retired before CP1 (`0x0048096e`, `0x00480da6`).
+pub const HOTSEAT_FALLBACK_SPLIT1_S: f32 = 600.0;
+/// Retail HotSeat fallback Split 2 time when retired before CP2 (`0x00480992`, `0x00480dcb`).
+pub const HOTSEAT_FALLBACK_SPLIT2_S: f32 = 1200.0;
+/// Retail `0x005d2a20` DNF / unrun sort sentinel (`2^32`, `.rdata 0x00795e10 = 0x4f800000`).
+pub const STANDINGS_DNF_SENTINEL_S: f32 = 4_294_967_296.0;
 
 /// One stage inside a multi-stage rally itinerary.
 #[derive(Debug, Clone)]
@@ -90,7 +100,7 @@ pub struct AiStageBulletin {
     pub headline: String,
 }
 
-/// One competitor row in a rally or championship standings table.
+/// One competitor row in a rally or championship standings table (`CSeasonDriver`, `0x90c` stride).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StandingEntry {
     pub driver_name: String,
@@ -103,6 +113,350 @@ pub struct StandingEntry {
     pub total_time_s: f32,
     pub championship_points: u32,
     pub retired: bool,
+    /// Per-stage recorded times (`0.0` unrun, `-1.0` DNF, `1800.0` HotSeat retired; `0x005d14d0`).
+    pub stage_times_s: Vec<f32>,
+    /// Per-stage sector split durations `[split0, split1, split2]` (`0x005d15b0`).
+    pub stage_splits_s: Vec<[f32; 3]>,
+    /// Cumulative rally Service Park overtime penalty (`+0x170`, `0x005cf330`).
+    pub rally_penalty_s: f32,
+    /// Manufacturer team slot (`0..6`, `+0x908`) for `0x005cfd60` manufacturer points.
+    pub team_index: Option<usize>,
+}
+
+/// Retail per-AI-driver runtime damage, injury, mood, and pace state (`CAICar` `+0x50..+0x8c` +
+/// `CAIDriver` `+0x00`, `+0xa0`, `+0xc4..+0xd0`).
+///
+/// Provenance: rbr_sse_non4gb:0x005ccf80, rbr_sse_non4gb:0x005cd1e0, rbr_sse_non4gb:0x005cd230,
+/// rbr_sse_non4gb:0x005cd370, rbr_sse_non4gb:0x005cd410, rbr_sse_non4gb:0x005cd4b0,
+/// rbr_sse_non4gb:0x005cd6c0, rbr_sse_non4gb:0x005cd7b0
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiDriverRuntimeState {
+    pub part_damage: [u8; 8],
+    pub part_hit_count: [u8; 8],
+    pub driver_injury: u8,
+    pub driver_injury_duration: u8,
+    pub codriver_injury: u8,
+    pub codriver_injury_duration: u8,
+    pub temperament: u8,
+    pub last_stage_par_delta: f32,
+}
+
+impl Default for AiDriverRuntimeState {
+    fn default() -> Self {
+        Self {
+            part_damage: [0; 8],
+            part_hit_count: [0; 8],
+            driver_injury: 0,
+            driver_injury_duration: 0,
+            codriver_injury: 0,
+            codriver_injury_duration: 0,
+            temperament: 0,
+            last_stage_par_delta: 0.0,
+        }
+    }
+}
+
+impl AiDriverRuntimeState {
+    /// Retail `CAIDriver::GetEffectiveTechnique` (`rbr_sse_non4gb:0x005cd370`, jtab `0x5cd3b4`):
+    /// `0 -> base`, `1..=5 -> max(1, base - 1)`, `6 -> max(1, base - 2)`, **`7 -> base`**
+    /// (Stage A retail quirk `STAGE-B-S4-4`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd370
+    #[must_use]
+    pub fn effective_technique(&self, base_technique: u8) -> u8 {
+        let base = i32::from(base_technique.clamp(1, 5));
+        match self.driver_injury {
+            1..=5 => (base - 1).max(1) as u8,
+            6 => (base - 2).max(1) as u8,
+            _ => base as u8,
+        }
+    }
+
+    /// Retail `CAIDriver::GetEffectiveEndurance` (`rbr_sse_non4gb:0x005cd410`, jtab `0x5cd454`):
+    /// `0..=4 -> base`, `5..=6 -> max(1, base - 1)`, `7 -> max(1, base - 2)`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd410
+    #[must_use]
+    pub fn effective_endurance(&self, base_endurance: u8) -> u8 {
+        let base = i32::from(base_endurance.clamp(1, 5));
+        match self.driver_injury {
+            5..=6 => (base - 1).max(1) as u8,
+            7 => (base - 2).max(1) as u8,
+            _ => base as u8,
+        }
+    }
+
+    /// Retail `0x005cd340` + `0x005c9868` (jtab `0x5c9e98`): CoDriver injury `check_val` shift
+    /// (`0 -> +0`, `1..=3 -> +1`, `4..=7 -> +2`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd340, rbr_sse_non4gb:0x005c94e0
+    #[must_use]
+    pub const fn codriver_check_val_shift(&self) -> u8 {
+        match self.codriver_injury {
+            0 => 0,
+            1..=3 => 1,
+            _ => 2,
+        }
+    }
+
+    /// Retail per-stage injury tick (`rbr_sse_non4gb:0x005cd230`, called at `0x5c950a`):
+    /// zeroes `last_stage_par_delta` and clears injuries with `duration <= 2`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd230
+    pub fn stage_start_tick(&mut self) {
+        self.last_stage_par_delta = 0.0;
+        if self.driver_injury_duration <= 2 {
+            self.driver_injury = 0;
+            self.driver_injury_duration = 0;
+        }
+        if self.codriver_injury_duration <= 2 {
+            self.codriver_injury = 0;
+            self.codriver_injury_duration = 0;
+        }
+    }
+
+    /// Retail per-section injury tick (`rbr_sse_non4gb:0x005cd1e0`, called at `0x5c9693`):
+    /// if `inj != 0`: `dur == 0 -> inj = 0`, else if `dur <= 1 -> dur = 0`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd1e0
+    pub fn section_start_tick(&mut self) {
+        if self.driver_injury != 0 {
+            if self.driver_injury_duration == 0 {
+                self.driver_injury = 0;
+            } else if self.driver_injury_duration <= 1 {
+                self.driver_injury_duration = 0;
+            }
+        }
+        if self.codriver_injury != 0 {
+            if self.codriver_injury_duration == 0 {
+                self.codriver_injury = 0;
+            } else if self.codriver_injury_duration <= 1 {
+                self.codriver_injury_duration = 0;
+            }
+        }
+    }
+
+    /// Retail `CAIDriver::RollDriverInjury` (`rbr_sse_non4gb:0x005cd6c0`). Returns `true` on DNF withdrawal.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd6c0, rbr_sse_non4gb:0x005c91c0
+    pub fn roll_driver_injury(
+        &mut self,
+        cfg: &AiSimConfig,
+        base_endurance: u8,
+        inj_delta: i8,
+        r_roll: u32,
+        r_withdraw: u32,
+    ) -> bool {
+        let eff_end = i32::from(self.effective_endurance(base_endurance));
+        let roll = ((r_roll % 20) as i32 + 1 + (i32::from(inj_delta) - eff_end)).clamp(1, 20);
+        let new_lvl = cfg.lookup_driver_injury(roll);
+        if new_lvl >= self.driver_injury {
+            self.driver_injury = new_lvl;
+            self.driver_injury_duration = match new_lvl {
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4..=7 => 4,
+                _ => 0,
+            };
+        }
+        new_lvl >= 5 && ((r_withdraw % 100) as i32) < (8 - eff_end) * 10
+    }
+
+    /// Retail `CAIDriver::RollCoDriverInjury` (`rbr_sse_non4gb:0x005cd7b0`): duration map gives
+    /// level 2 duration `3` (`1=>1, 2|3=>3, 4..=7=>4`). Returns `true` on DNF withdrawal.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd7b0, rbr_sse_non4gb:0x005c91f0
+    pub fn roll_codriver_injury(
+        &mut self,
+        cfg: &AiSimConfig,
+        base_endurance: u8,
+        inj_delta: i8,
+        r_roll: u32,
+        r_withdraw: u32,
+    ) -> bool {
+        let eff_end = i32::from(self.effective_endurance(base_endurance));
+        let roll = ((r_roll % 20) as i32 + 1 + (i32::from(inj_delta) - eff_end)).clamp(1, 20);
+        let new_lvl = cfg.lookup_codriver_injury(roll);
+        if new_lvl >= self.codriver_injury {
+            self.codriver_injury = new_lvl;
+            self.codriver_injury_duration = match new_lvl {
+                1 => 1,
+                2 | 3 => 3,
+                4..=7 => 4,
+                _ => 0,
+            };
+        }
+        new_lvl >= 5 && ((r_withdraw % 100) as i32) < (8 - eff_end) * 10
+    }
+
+    /// Retail `CAICar::ApplyPartDamage` (`rbr_sse_non4gb:0x005ccf80`): uses `part_hit_count[8]`,
+    /// Section 6 blow limits `[2, 2, 1]` (`0x005c9130`), and breakdown ratios `[(20,1),(70,10),(100,10)]`
+    /// (`0x005c9140`). Returns `true` when the part escalates to Terminal (`4`, DNF!).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005ccf80, rbr_sse_non4gb:0x005c9130, rbr_sse_non4gb:0x005c9140
+    pub fn apply_part_damage(
+        &mut self,
+        cfg: &AiSimConfig,
+        part_id: usize,
+        incoming_tier: u8,
+        car_durability: u8,
+        r_break: u32,
+    ) -> bool {
+        if part_id >= 8 || incoming_tier == 0 {
+            return false;
+        }
+        let tier = incoming_tier.min(3);
+        let cur = self.part_damage[part_id];
+        if cur >= 3 {
+            let (base_pct, dur_mod) = cfg.breakdown_ratio_for_tier(tier);
+            let chance = base_pct - i32::from(car_durability) * dur_mod;
+            if ((r_break % 100) as i32) < chance {
+                self.part_damage[part_id] = 4;
+                return true;
+            }
+            return false;
+        }
+        if cur > tier {
+            return false;
+        }
+        if cur < tier {
+            self.part_damage[part_id] = tier;
+            self.part_hit_count[part_id] = 1;
+            return false;
+        }
+        // `cur == tier`: increment hit count; escalate if `> blow_limit[tier - 1]`.
+        let next_hits = self.part_hit_count[part_id].saturating_add(1);
+        if next_hits > cfg.blow_limit_for_tier(tier) {
+            self.part_damage[part_id] = cur.saturating_add(1);
+            self.part_hit_count[part_id] = 1;
+        } else {
+            self.part_hit_count[part_id] = next_hits;
+        }
+        false
+    }
+
+    /// Retail `CAICar::RepairPart` (`rbr_sse_non4gb:0x005ccdc0`): zeroes both damage and hit count.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005ccdc0
+    pub fn clear_part(&mut self, part_id: usize) {
+        if part_id < 8 {
+            self.part_damage[part_id] = 0;
+            self.part_hit_count[part_id] = 0;
+        }
+    }
+
+    /// Retail `CAICar::ResetAllDamage` (`rbr_sse_non4gb:0x005ccde0`): zeroes all 8 slots + hit counts.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005ccde0
+    pub fn clear_all_parts(&mut self) {
+        self.part_damage = [0; 8];
+        self.part_hit_count = [0; 8];
+    }
+
+    /// Retail `CAIDriver::RollManagerMood` (`rbr_sse_non4gb:0x005cd4b0`): transitions `temperament`
+    /// to `target_mood` iff `rand_u15 / 32767.0 >= mood_resist[cur][target]`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cd4b0, rbr_sse_non4gb:0x005c9190
+    pub fn roll_manager_mood(&mut self, cfg: &AiSimConfig, target_mood: u8, rand_u15: u32) {
+        let target = target_mood.min(4);
+        let res = cfg.mood_resistance(self.temperament, target);
+        let r = (rand_u15 & 0x7fff) as f32 / 32_767.0;
+        if r >= res {
+            self.temperament = target;
+        }
+    }
+}
+
+/// Per-team retail budget & sponsor evaluation state (`CAITeam`, `0x005d6a00`, `0x005d6df0`).
+///
+/// Provenance: rbr_sse_non4gb:0x005d6a00, rbr_sse_non4gb:0x005d6df0, rbr_sse_non4gb:0x005d23d0
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiTeamBudgetState {
+    pub team_name: String,
+    pub budget: i32,
+    pub rally_spend: i32,
+    pub season_spend: i32,
+    pub manager_style: u8,
+}
+
+impl AiTeamBudgetState {
+    /// Retail `CAITeam::Spend` (`rbr_sse_non4gb:0x005d6a00`).
+    pub fn spend(&mut self, cost: i32) {
+        let c = cost.max(0);
+        self.rally_spend = self.rally_spend.saturating_add(c);
+        self.season_spend = self.season_spend.saturating_add(c);
+    }
+
+    /// Retail `CAITeam::UpdateBudget` (`rbr_sse_non4gb:0x005d6df0`): adjusts budget by `±100`
+    /// based on `net = sponsor_score - (rally_spend >> 1)`, clamping at `100` & setting
+    /// `manager_style = 3` (Economic).
+    pub fn update_post_rally_budget(&mut self, sponsor_score: i32, rand_u15: u32) {
+        let net = sponsor_score - (self.rally_spend >> 1);
+        let roll = (rand_u15 % 100) as i32;
+        if net < 0 && roll < -net {
+            self.budget -= 100;
+            if self.budget < 100 {
+                self.manager_style = 3;
+                self.budget = 100;
+            }
+        } else if net >= 0 && roll < net {
+            self.budget = self.budget.saturating_add(100);
+        }
+        self.rally_spend = 0;
+    }
+}
+
+/// Retail `rbr_sse_non4gb:0x005c9ec0`: AI Service Park part repair monetary cost & duration (min).
+///
+/// Provenance: rbr_sse_non4gb:0x005c9ec0
+#[must_use]
+pub fn compute_ai_part_repair_cost_and_time(
+    cfg: &AiSimConfig,
+    part_id: usize,
+    engineering_skill: u8,
+    mechanics_count: u8,
+) -> (i32, u32) {
+    if part_id >= 8 {
+        return (0, 0);
+    }
+    let val = cfg.part_repair_values[part_id] as f32;
+    let time = cfg.part_repair_times_min[part_id] as f32;
+    let eng = i32::from(engineering_skill.clamp(1, 5));
+    let mech = i32::from(mechanics_count.clamp(1, 6));
+    let cost = (val * ((100 - eng) as f32 * 0.01)).trunc().max(0.0) as i32;
+    let time_min = (time * ((100 - eng * mech) as f32 * 0.01)).trunc().max(0.0) as u32;
+    (cost, time_min)
+}
+
+/// Retail `rbr_sse_non4gb:0x005650e0`: exports Quick Rally / RBC / HotSeat stage splits & finish
+/// time to `times/{stage_id}_{log|saved}.txt` with CRLF TSV header `"Car\tCHK1\tCHK2\tFINISH\r\n"`.
+///
+/// Provenance: rbr_sse_non4gb:0x005650e0
+pub fn export_stage_times_txt(
+    times_dir: &Path,
+    stage_id: u32,
+    car_id: u32,
+    cp1_s: f32,
+    cp2_s: f32,
+    finish_s: f32,
+    append_log: bool,
+) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(times_dir)?;
+    let suffix = if append_log { "log" } else { "saved" };
+    let path = times_dir.join(format!("{stage_id}_{suffix}.txt"));
+    let write_header = !append_log || !path.is_file() || fs::metadata(&path).is_ok_and(|m| m.len() == 0);
+    let mut file = if append_log {
+        fs::OpenOptions::new().create(true).append(true).open(&path)?
+    } else {
+        fs::File::create(&path)?
+    };
+    if write_header {
+        file.write_all(b"Car\tCHK1\tCHK2\tFINISH\r\n")?;
+    }
+    let row = format!("{car_id}\t{cp1_s:.6}\t{cp2_s:.6}\t{finish_s:.6}\r\n");
+    file.write_all(row.as_bytes())?;
+    Ok(path)
 }
 
 /// Retail AI progressive false-start penalties (`RBR!0x005c95e2`: `10 / 60 / 180 s`; 4th retires).
@@ -179,6 +533,64 @@ pub const fn retail_service_after_minutes(stage_index: usize, total_stages: usiz
     }
 }
 
+/// Service Park overtime rounding rule:
+/// - [`Self::NgpFloor`]: NGP 7.5 rev 779 (`ngp_dll:0x100e5780`, `cvttss2si` truncation: `0.001..59.999 s -> 0 s`, `60.0..119.999 s -> 10 s`, unbounded).
+/// - [`Self::VanillaCeil`]: Vanilla offline RBR 1.02 SSE (`rbr_sse_non4gb:0x005cf330`, `ceil(over / 60.0) * 10.0`: `0.001..60.0 s -> 10 s`, unbounded).
+///
+/// Provenance: ngp_dll:0x100e5780, ngp_dll:0x100e5800, ngp_dll:0x100e5870, ngp_dll:0x100adea0, rbr_sse_non4gb:0x005cf330
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceOvertimeRule {
+    #[default]
+    NgpFloor,
+    VanillaCeil,
+}
+
+impl ServiceOvertimeRule {
+    /// Computes the Service Park overtime penalty in seconds for `overtime_s` (`> 0.0`).
+    #[must_use]
+    pub fn compute_penalty_s(self, overtime_s: f32) -> f32 {
+        if !overtime_s.is_finite() || overtime_s <= 0.0 {
+            return 0.0;
+        }
+        let mins = match self {
+            Self::NgpFloor => (overtime_s / 60.0).trunc(),
+            Self::VanillaCeil => (overtime_s / 60.0).ceil(),
+        };
+        let pen = mins * SERVICE_OVERTIME_PENALTY_PER_MIN_S;
+        if pen.is_finite() { pen.max(0.0) } else { f32::MAX }
+    }
+}
+
+/// Retail `CRepairPartTree` live execution phase (`rbr_sse_non4gb:0x005b06f0`, `0x005b0820`, `0x005afbd0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepairNodePhase {
+    #[default]
+    Pending,
+    Unmounting,
+    Mounting,
+    Done,
+}
+
+/// One node in the runtime `CRepairPartTree` hierarchy (`rbr_sse_non4gb:0x005b16f0`, `0x005b0dc0`).
+#[derive(Debug, Clone)]
+pub struct ServiceRepairTreeNode {
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub depth: usize,
+    pub physics_id: i32,
+    pub part_name: String,
+    pub importance: i32,
+    pub nominal_unmount_s: f32,
+    pub nominal_mount_s: f32,
+    pub actual_unmount_s: f32,
+    pub actual_mount_s: f32,
+    pub elapsed_s: f32,
+    pub phase: RepairNodePhase,
+    pub severity_tier: u8,
+    pub damage_01: f32,
+    pub priority_score: u32,
+}
+
 /// One selectable repair item inside a timed Service Park session.
 #[derive(Debug, Clone)]
 pub struct ServiceRepairItem {
@@ -186,23 +598,49 @@ pub struct ServiceRepairItem {
     pub physics_id: i32,
     pub importance: i32,
     pub damage_01: f32,
+    /// Discrete retail `NRepair::*Damage` / NGP 5-tier severity (`0..=5`, clamped `0..=4` for UI).
+    pub severity_tier: u8,
+    /// Retail `CSelectPartsUI::vfn_03` (`0x005c60cd`) English label (`Fine / Light / Medium / Severe / Lost`).
+    pub severity_label: &'static str,
+    /// Retail `CRepairPartTree::GetPriority` (`0x005b0320`) score: `SEVERITY_WEIGHT[tier] * importance`.
+    pub priority_score: u32,
+    pub depth: usize,
+    pub phase: RepairNodePhase,
     pub repair_time_s: f32,
     pub selected: bool,
+    /// Optional index into [`ServiceParkSession::tree_nodes`].
+    pub node_idx: Option<usize>,
     /// Descendant `(physics_id, name)` entries inside this node's `repair.ini` subtree covered when
     /// ordered (`RBR!0x005b0b50`, `D3-10` — preserves child `physics_id` for typo-resilient repair).
     pub covered_descendants: Vec<(i32, String)>,
 }
 
-/// Active timed Service Park session between rally legs (`RBR!0x005b0dc0`, `NGP!0x100f3f44`, `0x005cf330`).
+/// Active timed Service Park session between rally legs (`RBR!0x005b0dc0`, `NGP!0x100f3f4c`,
+/// `NGP!0x100e5780`, `RBR!0x005cf330`, `0x005b19c0` `SP_MANADV`, `0x005b1640` live repair tick).
 #[derive(Debug, Clone)]
 pub struct ServiceParkSession {
     pub rally_name: String,
     pub completed_stage_index: usize,
     pub allowed_minutes: u32,
     pub skill_tier: usize,
-    /// Team mechanic crew size (`1..=6`; larger crews repair strictly faster per `RBR!0x005b0dc0` + `NGP!0x100f3f44`).
+    /// Team mechanic crew size (`1..=6`; larger crews repair strictly faster per `RBR!0x005b0dc0` + `NGP!0x100f3f4c`).
     pub mechanic_count: usize,
+    pub overtime_rule: ServiceOvertimeRule,
     pub items: Vec<ServiceRepairItem>,
+    /// Full hierarchical `CRepairPartTree` nodes (`RBR!0x005b16f0`, `0x005b13d0`, `0x005b1900`).
+    pub tree_nodes: Vec<ServiceRepairTreeNode>,
+    /// Active top-level ordered roots in `tree_nodes` (`CRepairManager.order_list`).
+    pub order_roots: Vec<usize>,
+    /// Live Service Park countdown clock in seconds (starts at `allowed_seconds()`, goes negative on overtime).
+    pub remaining_s: f32,
+    /// Retail `CServiceParkTimer.time_scale`: `1.0` while choosing parts, `30.0` once repairing (`0x005c5a7b`).
+    pub time_scale: f32,
+    /// `true` once the player starts live repairs (`CRepairManager.repair_in_progress`, `0x005afe30`).
+    pub repair_in_progress: bool,
+    /// Retail `1.0 s` post-completion hold before committing (`CServiceParkTimerUI::vfn_02`, `0x005c5600`).
+    pub post_complete_delay_s: f32,
+    /// `true` once live ticking or `start_repairs()` has advanced `remaining_s`.
+    pub live_clock_used: bool,
 }
 
 impl ServiceParkSession {
@@ -229,9 +667,17 @@ impl ServiceParkSession {
         )
     }
 
+    /// Overrides the Service Park overtime rounding rule ([`ServiceOvertimeRule::NgpFloor`] vs
+    /// [`ServiceOvertimeRule::VanillaCeil`]).
+    #[must_use]
+    pub const fn with_overtime_rule(mut self, rule: ServiceOvertimeRule) -> Self {
+        self.overtime_rule = rule;
+        self
+    }
+
     /// Builds a Service Park job list from live mechanical [`VehicleDamageState`], persistent
     /// 4×8-sector tyre & 4-wheel brake [`StageWearState`], and optional car `repair.ini`
-    /// (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`).
+    /// (`RBR!0x004f22b0`/`0x004f2bb0`, `NGP.dll!0x10063250`/`0x10063ab0`/`0x10063dc0`).
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn from_damage_and_wear(
@@ -244,145 +690,283 @@ impl ServiceParkSession {
         skill_tier: usize,
         mechanic_count: usize,
     ) -> Self {
-        let mechanic_count = mechanic_count.clamp(1, rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len());
+        let mechanic_count =
+            mechanic_count.clamp(1, rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len());
         let clean_wear = wear.sanitized();
+        let mut tree_nodes: Vec<ServiceRepairTreeNode> = Vec::new();
         let mut items = Vec::new();
+        let mut order_roots = Vec::new();
         let mut covered_channels = Vec::new();
         let mut covered_tyre_corners = [false; 4];
         let mut covered_brake_corners = [false; 4];
         let mut tree_has_tyres = false;
         let mut tree_has_brakes = false;
-        if let Some(t) = tree {
-            // Walk hierarchical `repair.ini` tree pre-order (`RBR!0x005b0b50` + `0x005b0dc0` +
-            // `0x004f22b0` + `NGP!0x10062fa0`):
-            // - Resolve per-corner tyre (`106/126/146/166`) and brake-pad (`109/129/149/169`) wear
-            //   using real `repair.ini` durations (`75 s` NGP wheel/tyre, `480 s` brake pad).
-            // - Resolve mechanical channels by authoritative `physics_id` first (fixing copy-paste
-            //   typos like `TopMountLF` on `pid=130`), billing the parent subtree once and covering
-            //   descendant mechanical and per-corner brake channels.
-            for part in t.all_parts() {
-                if let Some(wi) = Self::tyre_corner_from_node(part.physics_id, &part.name) {
-                    tree_has_tyres = true;
-                    if covered_tyre_corners[wi] {
-                        continue;
-                    }
-                    let d = clean_wear.tyre_sector_wear[wi]
-                        .iter()
-                        .copied()
-                        .fold(0.0f32, f32::max);
-                    if d.is_finite() && d > 0.01 {
-                        let d = d.clamp(0.0, 1.0);
-                        let raw_time = part.scaled_repair_time_s(d, skill_tier, mechanic_count);
-                        let time_s = if raw_time.is_finite() && raw_time >= 0.0 {
-                            raw_time
-                        } else {
-                            0.0
-                        };
-                        covered_tyre_corners[wi] = true;
-                        items.push(ServiceRepairItem {
-                            part_name: part.name.clone(),
-                            physics_id: part.physics_id,
-                            importance: part.importance,
-                            damage_01: d,
-                            repair_time_s: time_s,
-                            selected: true,
-                            covered_descendants: Vec::new(),
-                        });
-                    }
-                    continue;
-                }
-                if let Some(wi) = Self::brake_pad_corner_from_node(part.physics_id, &part.name) {
-                    tree_has_brakes = true;
-                    if covered_brake_corners[wi] {
-                        continue;
-                    }
-                    let d = clean_wear.brake_wear[wi];
-                    if d.is_finite() && d > 0.01 {
-                        let d = d.clamp(0.0, 1.0);
-                        let raw_time = part.scaled_repair_time_s(d, skill_tier, mechanic_count);
-                        let time_s = if raw_time.is_finite() && raw_time >= 0.0 {
-                            raw_time
-                        } else {
-                            0.0
-                        };
-                        covered_brake_corners[wi] = true;
-                        items.push(ServiceRepairItem {
-                            part_name: part.name.clone(),
-                            physics_id: part.physics_id,
-                            importance: part.importance,
-                            damage_01: d,
-                            repair_time_s: time_s,
-                            selected: true,
-                            covered_descendants: Vec::new(),
-                        });
-                    }
-                    continue;
-                }
-                let Some(ch) =
-                    VehicleDamageState::repair_channel_for_node(part.physics_id, &part.name)
-                else {
-                    continue;
-                };
-                if covered_channels.contains(&ch) {
-                    continue;
-                }
-                let d = damage.channel_damage_01(ch);
+        // Deterministic MSVC-style LCG for `0x005b0dc0` unmount/mount variance sampling.
+        let mut var_seed: u32 = (completed_stage_index as u32)
+            .wrapping_mul(0x9e37_79b9)
+            .wrapping_add(damage.damage_rng_seed.max(1));
+        let mut next_u15 = || -> u16 {
+            var_seed = var_seed.wrapping_mul(214_013).wrapping_add(2_531_011);
+            ((var_seed >> 16) & 0x7fff) as u16
+        };
+
+        // Helper computing discrete `(severity_tier, damage_01)` for any tree node.
+        let eval_node_severity = |physics_id: i32, part_name: &str| -> (u8, f32) {
+            if let Some(wi) = Self::tyre_corner_from_node(physics_id, part_name) {
+                let tier = clean_wear.tyre_severity_tier(wi);
+                let mean = clean_wear.tyre_mean_wear_01(wi);
+                return (tier, mean);
+            }
+            if let Some(wi) = Self::brake_pad_corner_from_node(physics_id, part_name) {
+                let d = clean_wear.brake_wear[wi];
                 if d.is_finite() && d > 0.01 {
-                    let d = d.clamp(0.0, 1.0);
-                    let raw_time = part.subtree_scaled_repair_time_s(d, skill_tier, mechanic_count);
-                    let time_s = if raw_time.is_finite() && raw_time >= 0.0 {
-                        raw_time
-                    } else {
-                        0.0
-                    };
-                    covered_channels.push(ch);
-                    let mut covered_descendants = Vec::new();
-                    let mut stack: Vec<&rbr_formats::season::RepairPartNode> =
-                        part.children.iter().collect();
-                    while let Some(child) = stack.pop() {
-                        covered_descendants.push((child.physics_id, child.name.clone()));
-                        if let Some(child_ch) = VehicleDamageState::repair_channel_for_node(
-                            child.physics_id,
-                            &child.name,
-                        ) && !covered_channels.contains(&child_ch)
-                        {
-                            covered_channels.push(child_ch);
-                        }
-                        if let Some(bwi) =
-                            Self::brake_corner_from_node(child.physics_id, &child.name)
-                        {
-                            covered_brake_corners[bwi] = true;
-                            tree_has_brakes = true;
-                        }
-                        stack.extend(child.children.iter());
+                    let tier = rbr_physics::ngp_classify_5tier(d).max(1);
+                    return (tier, d.clamp(0.0, 1.0));
+                }
+                return (0, 0.0);
+            }
+            let Some(ch) = VehicleDamageState::repair_channel_for_node(physics_id, part_name) else {
+                return (0, 0.0);
+            };
+            let tier = damage.channel_severity_tier(ch);
+            let d = damage.channel_damage_01(ch).clamp(0.0, 1.0);
+            (tier, d)
+        };
+
+        if let Some(t) = tree {
+            // 1. Instantiate full runtime `CRepairPartTree` hierarchy (`0x005b16f0` + `0x005b0dc0`).
+            fn build_runtime_subtree(
+                node: &rbr_formats::season::RepairPartNode,
+                parent: Option<usize>,
+                depth: usize,
+                skill_tier: usize,
+                mechanic_count: usize,
+                eval: &impl Fn(i32, &str) -> (u8, f32),
+                next_u15: &mut impl FnMut() -> u16,
+                out: &mut Vec<ServiceRepairTreeNode>,
+            ) -> usize {
+                let idx = out.len();
+                let (nom_u, nom_m) = node.scaled_nominal_unmount_mount_s(skill_tier, mechanic_count);
+                let (act_u, act_m) = node.sample_actual_durations_s(
+                    skill_tier,
+                    mechanic_count,
+                    next_u15(),
+                    next_u15(),
+                );
+                let (severity_tier, damage_01) = eval(node.physics_id, &node.name);
+                let w = rbr_physics::NREPAIR_SEVERITY_WEIGHTS[usize::from(severity_tier.min(5))];
+                let priority_score = w.saturating_mul(node.importance.max(0) as u32);
+                out.push(ServiceRepairTreeNode {
+                    parent,
+                    children: Vec::new(),
+                    depth,
+                    physics_id: node.physics_id,
+                    part_name: node.name.clone(),
+                    importance: node.importance,
+                    nominal_unmount_s: nom_u,
+                    nominal_mount_s: nom_m,
+                    actual_unmount_s: act_u,
+                    actual_mount_s: act_m,
+                    elapsed_s: 0.0,
+                    phase: RepairNodePhase::Pending,
+                    severity_tier,
+                    damage_01,
+                    priority_score,
+                });
+                let mut child_indices = Vec::with_capacity(node.children.len());
+                for ch in &node.children {
+                    let cidx = build_runtime_subtree(
+                        ch,
+                        Some(idx),
+                        depth + 1,
+                        skill_tier,
+                        mechanic_count,
+                        eval,
+                        next_u15,
+                        out,
+                    );
+                    child_indices.push(cidx);
+                }
+                out[idx].children = child_indices;
+                idx
+            }
+
+            for root in &t.roots {
+                build_runtime_subtree(
+                    root,
+                    None,
+                    0,
+                    skill_tier,
+                    mechanic_count,
+                    &eval_node_severity,
+                    &mut next_u15,
+                    &mut tree_nodes,
+                );
+            }
+
+            // 2. Walk pre-order across `tree_nodes` to build initial deduplicated top-level orders
+            //    (`RBR!0x005b0b50` + `0x005b13d0` + `NGP!0x10063ab0`/`0x10063dc0`).
+            for idx in 0..tree_nodes.len() {
+                let pid = tree_nodes[idx].physics_id;
+                let pname = tree_nodes[idx].part_name.clone();
+                let imp = tree_nodes[idx].importance;
+                let depth = tree_nodes[idx].depth;
+                let tier = tree_nodes[idx].severity_tier;
+                let d = tree_nodes[idx].damage_01;
+                let prio = tree_nodes[idx].priority_score;
+
+                if let Some(wi) = Self::tyre_corner_from_node(pid, &pname) {
+                    tree_has_tyres = true;
+                    if covered_tyre_corners[wi] || tier == 0 {
+                        continue;
                     }
+                    covered_tyre_corners[wi] = true;
+                    let time_s = Self::subtree_nominal_time_s_static(&tree_nodes, idx);
+                    order_roots.push(idx);
                     items.push(ServiceRepairItem {
-                        part_name: part.name.clone(),
-                        physics_id: part.physics_id,
-                        importance: part.importance,
+                        part_name: pname,
+                        physics_id: pid,
+                        importance: imp,
                         damage_01: d,
+                        severity_tier: tier,
+                        severity_label: rbr_physics::part_severity_label(tier),
+                        priority_score: prio,
+                        depth,
+                        phase: RepairNodePhase::Pending,
                         repair_time_s: time_s,
                         selected: true,
-                        covered_descendants,
+                        node_idx: Some(idx),
+                        covered_descendants: Vec::new(),
                     });
+                    continue;
                 }
+                if let Some(wi) = Self::brake_pad_corner_from_node(pid, &pname) {
+                    tree_has_brakes = true;
+                    if covered_brake_corners[wi] || tier == 0 {
+                        continue;
+                    }
+                    covered_brake_corners[wi] = true;
+                    let time_s = Self::subtree_nominal_time_s_static(&tree_nodes, idx);
+                    order_roots.push(idx);
+                    items.push(ServiceRepairItem {
+                        part_name: pname,
+                        physics_id: pid,
+                        importance: imp,
+                        damage_01: d,
+                        severity_tier: tier,
+                        severity_label: rbr_physics::part_severity_label(tier),
+                        priority_score: prio,
+                        depth,
+                        phase: RepairNodePhase::Pending,
+                        repair_time_s: time_s,
+                        selected: true,
+                        node_idx: Some(idx),
+                        covered_descendants: Vec::new(),
+                    });
+                    continue;
+                }
+                let Some(ch) = VehicleDamageState::repair_channel_for_node(pid, &pname) else {
+                    continue;
+                };
+                if covered_channels.contains(&ch) || tier == 0 {
+                    continue;
+                }
+                let time_s = Self::subtree_nominal_time_s_static(&tree_nodes, idx);
+                covered_channels.push(ch);
+                let mut covered_descendants = Vec::new();
+                let mut stack: Vec<usize> = tree_nodes[idx].children.clone();
+                while let Some(cidx) = stack.pop() {
+                    let cnode = &tree_nodes[cidx];
+                    covered_descendants.push((cnode.physics_id, cnode.part_name.clone()));
+                    if let Some(child_ch) = VehicleDamageState::repair_channel_for_node(
+                        cnode.physics_id,
+                        &cnode.part_name,
+                    ) && !covered_channels.contains(&child_ch)
+                    {
+                        covered_channels.push(child_ch);
+                    }
+                    if let Some(bwi) =
+                        Self::brake_corner_from_node(cnode.physics_id, &cnode.part_name)
+                    {
+                        covered_brake_corners[bwi] = true;
+                        tree_has_brakes = true;
+                    }
+                    if let Some(twi) =
+                        Self::tyre_corner_from_node(cnode.physics_id, &cnode.part_name)
+                    {
+                        covered_tyre_corners[twi] = true;
+                        tree_has_tyres = true;
+                    }
+                    stack.extend(cnode.children.iter().copied());
+                }
+                order_roots.push(idx);
+                items.push(ServiceRepairItem {
+                    part_name: pname,
+                    physics_id: pid,
+                    importance: imp,
+                    damage_01: d,
+                    severity_tier: tier,
+                    severity_label: rbr_physics::part_severity_label(tier),
+                    priority_score: prio,
+                    depth,
+                    phase: RepairNodePhase::Pending,
+                    repair_time_s: time_s,
+                    selected: true,
+                    node_idx: Some(idx),
+                    covered_descendants,
+                });
             }
         }
+
         // Fallback standard subsystem list for any modeled damaged channel not covered by
         // `repair.ini` (or when no `repair.ini` is available). Deduplicated by canonical
         // `RepairChannel` so no modeled channel is ever billed twice.
+        let skill_mul = rbr_formats::season::REPAIR_SKILL_MULTIPLIERS
+            [skill_tier.min(rbr_formats::season::REPAIR_SKILL_MULTIPLIERS.len() - 1)];
+        let crew_idx = mechanic_count
+            .saturating_sub(1)
+            .min(rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
+        let crew_mul = rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
         let fallback_parts = [
             ("EngineBlock", 23, 10, 320.0f32),
             ("Radiator", 10, 9, 150.0),
-            ("Turbo", 20, 8, 220.0),
+            ("WaterPump", 11, 8, 120.0),
+            ("OilPump", 12, 8, 120.0),
             ("OilSump", 13, 9, 180.0),
+            ("Turbo", 20, 8, 220.0),
+            ("TurboHosing", 21, 6, 100.0),
+            ("Intercooler", 22, 6, 120.0),
             ("Gearbox", 30, 8, 280.0),
+            ("GearActuator", 31, 7, 140.0),
             ("Clutch", 32, 7, 240.0),
             ("Starter", 33, 8, 220.0),
+            ("Battery", 34, 7, 120.0),
+            ("Hydraulics", 35, 7, 160.0),
+            ("Electrical", 36, 7, 160.0),
+            ("BrakeCircuit", 37, 9, 180.0),
+            ("FrontDiff", 90, 7, 200.0),
+            ("CenterDiff", 91, 7, 200.0),
+            ("RearDiff", 92, 7, 200.0),
             ("DamperLF", 101, 7, 130.0),
             ("DamperRF", 121, 7, 130.0),
             ("DamperLB", 141, 7, 130.0),
             ("DamperRB", 161, 7, 130.0),
+            ("DriveShaftLF", 102, 8, 150.0),
+            ("DriveShaftRF", 122, 8, 150.0),
+            ("DriveShaftLB", 142, 8, 150.0),
+            ("DriveShaftRB", 162, 8, 150.0),
+            ("ControlArmLF", 103, 6, 130.0),
+            ("ControlArmRF", 123, 6, 130.0),
+            ("ControlArmLB", 143, 6, 130.0),
+            ("ControlArmRB", 163, 6, 130.0),
+            ("SteeringRodLF", 104, 6, 120.0),
+            ("SteeringRodRF", 124, 6, 120.0),
+            ("SteeringRodLB", 144, 6, 120.0),
+            ("SteeringRodRB", 164, 6, 120.0),
+            ("BrakeCaliperLF", 108, 7, 120.0),
+            ("BrakeCaliperRF", 128, 7, 120.0),
+            ("BrakeCaliperLB", 148, 7, 120.0),
+            ("BrakeCaliperRB", 168, 7, 120.0),
             ("TopMount_LF", 110, 6, 120.0),
             ("TopMount_RF", 130, 6, 120.0),
             ("TopMount_LR", 150, 6, 120.0),
@@ -398,14 +982,60 @@ impl ServiceParkSession {
             ("FrontBumper", 50, 2, 110.0),
             ("RearBumper", 51, 2, 110.0),
             ("Bonnet", 44, 3, 120.0),
+            ("BonnetLock", 45, 3, 60.0),
             ("RearWing", 52, 4, 120.0),
             ("LeftDoor", 40, 2, 110.0),
+            ("LDoorLock", 41, 2, 50.0),
             ("RightDoor", 42, 2, 110.0),
+            ("RDoorLock", 43, 2, 50.0),
             ("Exhaust", 46, 2, 100.0),
+            ("ExhaustMount", 47, 2, 60.0),
             ("Windshield", 28, 5, 110.0),
             ("Headlights", 53, 3, 90.0),
             ("Bodywork", 29, 3, 210.0),
         ];
+        // When `tree` is present, avoid duplicating shared `+0x3b10` (`TurboHosing`/`Intercooler`)
+        // in fallback if either node was already offered by the tree.
+        let mut add_flat_node = |name: &str, pid: i32, imp: i32, tier: u8, d: f32, time_s: f32| {
+            let nidx = tree_nodes.len();
+            let half = time_s * 0.5;
+            let w = rbr_physics::NREPAIR_SEVERITY_WEIGHTS[usize::from(tier.min(5))];
+            let prio = w.saturating_mul(imp.max(0) as u32);
+            tree_nodes.push(ServiceRepairTreeNode {
+                parent: None,
+                children: Vec::new(),
+                depth: 0,
+                physics_id: pid,
+                part_name: name.to_string(),
+                importance: imp,
+                nominal_unmount_s: half,
+                nominal_mount_s: half,
+                actual_unmount_s: half,
+                actual_mount_s: half,
+                elapsed_s: 0.0,
+                phase: RepairNodePhase::Pending,
+                severity_tier: tier,
+                damage_01: d,
+                priority_score: prio,
+            });
+            order_roots.push(nidx);
+            items.push(ServiceRepairItem {
+                part_name: name.to_string(),
+                physics_id: pid,
+                importance: imp,
+                damage_01: d,
+                severity_tier: tier,
+                severity_label: rbr_physics::part_severity_label(tier),
+                priority_score: prio,
+                depth: 0,
+                phase: RepairNodePhase::Pending,
+                repair_time_s: time_s,
+                selected: true,
+                node_idx: Some(nidx),
+                covered_descendants: Vec::new(),
+            });
+        };
+
         for (name, pid, imp, base_s) in fallback_parts {
             let Some(ch) = VehicleDamageState::repair_channel_for_node(pid, name) else {
                 continue;
@@ -413,70 +1043,556 @@ impl ServiceParkSession {
             if covered_channels.contains(&ch) {
                 continue;
             }
-            let d = damage.channel_damage_01(ch);
-            if d.is_finite() && d > 0.01 {
-                let d = d.clamp(0.0, 1.0);
-                let skill_mul = rbr_formats::season::REPAIR_SKILL_MULTIPLIERS
-                    [skill_tier.min(rbr_formats::season::REPAIR_SKILL_MULTIPLIERS.len() - 1)];
-                let crew_idx = mechanic_count
-                    .saturating_sub(1)
-                    .min(rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
-                let crew_mul = rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
+            if matches!(
+                ch,
+                rbr_physics::RepairChannel::TurboHosing
+                    | rbr_physics::RepairChannel::TurboIntercooler
+            ) && (covered_channels.contains(&rbr_physics::RepairChannel::TurboHosing)
+                || covered_channels.contains(&rbr_physics::RepairChannel::TurboIntercooler))
+            {
+                continue;
+            }
+            let tier = damage.channel_severity_tier(ch);
+            if tier > 0 {
+                let d = damage.channel_damage_01(ch).clamp(0.0, 1.0);
                 covered_channels.push(ch);
-                items.push(ServiceRepairItem {
-                    part_name: name.to_string(),
-                    physics_id: pid,
-                    importance: imp,
-                    damage_01: d,
-                    repair_time_s: base_s * skill_mul * crew_mul,
-                    selected: true,
-                    covered_descendants: Vec::new(),
-                });
+                add_flat_node(name, pid, imp, tier, d, base_s * skill_mul * crew_mul);
             }
         }
-        let skill_mul = rbr_formats::season::REPAIR_SKILL_MULTIPLIERS
-            [skill_tier.min(rbr_formats::season::REPAIR_SKILL_MULTIPLIERS.len() - 1)];
-        let crew_idx = mechanic_count
-            .saturating_sub(1)
-            .min(rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS.len() - 1);
-        let crew_mul = rbr_formats::season::REPAIR_CREW_SIZE_MULTIPLIERS[crew_idx];
-        let tyre_wear = clean_wear.max_tyre_wear_01();
-        if !tree_has_tyres && tyre_wear > 0.01 {
-            items.push(ServiceRepairItem {
-                part_name: "Tyres".to_string(),
-                physics_id: 900,
-                importance: 7,
-                damage_01: tyre_wear,
-                repair_time_s: 120.0 * skill_mul * crew_mul,
-                selected: true,
-                covered_descendants: Vec::new(),
-            });
+        let max_tyre_tier = (0..4)
+            .map(|c| clean_wear.tyre_severity_tier(c))
+            .max()
+            .unwrap_or(0);
+        if !tree_has_tyres && max_tyre_tier > 0 {
+            let tyre_wear = clean_wear.max_tyre_wear_01();
+            add_flat_node(
+                "Tyres",
+                900,
+                7,
+                max_tyre_tier,
+                tyre_wear,
+                120.0 * skill_mul * crew_mul,
+            );
         }
         let brake_wear = clean_wear.max_brake_wear_01();
         if !tree_has_brakes && brake_wear > 0.01 {
-            items.push(ServiceRepairItem {
-                part_name: "Brakes".to_string(),
-                physics_id: 901,
-                importance: 6,
-                damage_01: brake_wear,
-                repair_time_s: 150.0 * skill_mul * crew_mul,
-                selected: true,
-                covered_descendants: Vec::new(),
-            });
+            let b_tier = rbr_physics::ngp_classify_5tier(brake_wear).max(1);
+            add_flat_node(
+                "Brakes",
+                901,
+                6,
+                b_tier,
+                brake_wear,
+                150.0 * skill_mul * crew_mul,
+            );
         }
         items.sort_by(|a, b| {
-            b.importance
-                .cmp(&a.importance)
+            b.priority_score
+                .cmp(&a.priority_score)
+                .then_with(|| b.importance.cmp(&a.importance))
                 .then_with(|| b.damage_01.total_cmp(&a.damage_01))
         });
+        let allowed_s = (u64::from(allowed_minutes) * 60) as f32;
         Self {
             rally_name,
             completed_stage_index,
             allowed_minutes,
             skill_tier,
             mechanic_count,
+            overtime_rule: ServiceOvertimeRule::NgpFloor,
             items,
+            tree_nodes,
+            order_roots,
+            remaining_s: allowed_s,
+            time_scale: 1.0,
+            repair_in_progress: false,
+            post_complete_delay_s: 0.0,
+            live_clock_used: false,
         }
+    }
+
+    fn subtree_nominal_time_s_static(nodes: &[ServiceRepairTreeNode], root_idx: usize) -> f32 {
+        let mut total = 0.0f32;
+        let mut stack = vec![root_idx];
+        while let Some(idx) = stack.pop() {
+            if let Some(n) = nodes.get(idx) {
+                let u = if n.nominal_unmount_s.is_finite() {
+                    n.nominal_unmount_s.max(0.0)
+                } else {
+                    0.0
+                };
+                let m = if n.nominal_mount_s.is_finite() {
+                    n.nominal_mount_s.max(0.0)
+                } else {
+                    0.0
+                };
+                let next = total + u + m;
+                total = if next.is_finite() { next } else { f32::MAX };
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        total
+    }
+
+    /// Returns `true` if `node_idx` or any of its ancestors is directly in `order_roots`
+    /// (`rbr_sse_non4gb:0x005b09e0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b09e0
+    #[must_use]
+    pub fn is_node_covered_by_order(&self, node_idx: usize) -> bool {
+        let mut cur = Some(node_idx);
+        while let Some(i) = cur {
+            if self.order_roots.contains(&i) {
+                return true;
+            }
+            cur = self.tree_nodes.get(i).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    /// Hierarchical `CRepairManager::AddOrderAndPruneChildren` (`rbr_sse_non4gb:0x005b13d0`):
+    /// appends `node_idx` to `order_roots` if not already covered, then removes any existing order
+    /// that is a descendant of `node_idx`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b13d0, rbr_sse_non4gb:0x005b18c0
+    pub fn add_order_and_prune(&mut self, node_idx: usize) {
+        if self.repair_in_progress
+            || node_idx >= self.tree_nodes.len()
+            || self.is_node_covered_by_order(node_idx)
+        {
+            return;
+        }
+        self.order_roots.push(node_idx);
+        let nodes = &self.tree_nodes;
+        self.order_roots.retain(|&other| {
+            if other == node_idx {
+                return true;
+            }
+            let mut cur = nodes.get(other).and_then(|n| n.parent);
+            while let Some(p) = cur {
+                if p == node_idx {
+                    return false;
+                }
+                cur = nodes.get(p).and_then(|n| n.parent);
+            }
+            true
+        });
+        self.sync_items_from_order_roots();
+    }
+
+    /// Helper `0x005b1460`: recursively enqueues the topmost damaged descendants of `node_idx`.
+    fn add_topmost_damaged_in_subtree(&mut self, node_idx: usize) {
+        let Some(node) = self.tree_nodes.get(node_idx) else {
+            return;
+        };
+        if node.severity_tier > 0 {
+            self.add_order_and_prune(node_idx);
+        } else {
+            let children = node.children.clone();
+            for ch in children {
+                self.add_topmost_damaged_in_subtree(ch);
+            }
+        }
+    }
+
+    /// Hierarchical `CRepairManager::RemoveOrSplitParentOrder` (`rbr_sse_non4gb:0x005b1900` +
+    /// `0x005b1460`): finds the covering top-level order for `node_idx`, removes it from
+    /// `order_roots`, and re-inserts its topmost damaged descendants individually.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b1900, rbr_sse_non4gb:0x005b1460, rbr_sse_non4gb:0x005b1ae0
+    pub fn remove_or_split_order(&mut self, node_idx: usize) {
+        if self.repair_in_progress || !self.is_node_covered_by_order(node_idx) {
+            return;
+        }
+        let mut cur = Some(node_idx);
+        while let Some(i) = cur {
+            if let Some(pos) = self.order_roots.iter().position(|&r| r == i) {
+                self.order_roots.remove(pos);
+                let children = self.tree_nodes[i].children.clone();
+                for ch in children {
+                    self.add_topmost_damaged_in_subtree(ch);
+                }
+                self.sync_items_from_order_roots();
+                return;
+            }
+            cur = self.tree_nodes.get(i).and_then(|n| n.parent);
+        }
+    }
+
+    /// Dynamic live estimate for one node (`rbr_sse_non4gb:0x005b01b0`, `0x005b0200`):
+    /// linearly interpolates from nominal toward randomized actual duration during active phases.
+    #[must_use]
+    pub fn dynamic_single_node_estimate_s(&self, node_idx: usize) -> f32 {
+        let Some(n) = self.tree_nodes.get(node_idx) else {
+            return 0.0;
+        };
+        let interp = |nom: f32, act: f32, elapsed: f32| -> f32 {
+            let nom = if nom.is_finite() { nom.max(0.0) } else { 0.0 };
+            let act = if act.is_finite() { act.max(0.0) } else { 0.0 };
+            if act <= 1e-6 {
+                act
+            } else {
+                let p = (elapsed / act).clamp(0.0, 1.0);
+                (nom + (act - nom) * p).max(0.0)
+            }
+        };
+        let u = match n.phase {
+            RepairNodePhase::Pending => n.nominal_unmount_s.max(0.0),
+            RepairNodePhase::Unmounting => {
+                interp(n.nominal_unmount_s, n.actual_unmount_s, n.elapsed_s)
+            }
+            RepairNodePhase::Mounting | RepairNodePhase::Done => n.actual_unmount_s.max(0.0),
+        };
+        let m = match n.phase {
+            RepairNodePhase::Pending | RepairNodePhase::Unmounting => n.nominal_mount_s.max(0.0),
+            RepairNodePhase::Mounting => interp(n.nominal_mount_s, n.actual_mount_s, n.elapsed_s),
+            RepairNodePhase::Done => n.actual_mount_s.max(0.0),
+        };
+        let sum = u + m;
+        if sum.is_finite() { sum } else { f32::MAX }
+    }
+
+    /// Recursive dynamic live estimate across a subtree (`rbr_sse_non4gb:0x005b0a50`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b0a50
+    #[must_use]
+    pub fn dynamic_subtree_estimate_s(&self, root_idx: usize) -> f32 {
+        let mut total = 0.0f32;
+        let mut stack = vec![root_idx];
+        while let Some(i) = stack.pop() {
+            let next = total + self.dynamic_single_node_estimate_s(i);
+            total = if next.is_finite() { next } else { f32::MAX };
+            if let Some(n) = self.tree_nodes.get(i) {
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        total
+    }
+
+    /// Total dynamic live estimate across all active `order_roots` (`rbr_sse_non4gb:0x005b14f0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b14f0
+    #[must_use]
+    pub fn dynamic_estimated_time_s(&self) -> f32 {
+        self.order_roots.iter().copied().fold(0.0f32, |acc, r| {
+            let next = acc + self.dynamic_subtree_estimate_s(r);
+            if next.is_finite() { next } else { f32::MAX }
+        })
+    }
+
+    /// Retail Manager's / Mechanic's Advice (`SP_MANADV`, `rbr_sse_non4gb:0x005b19c0` + `0x005b0320`
+    /// + NGP-fixed `qsort` comparator `0x005b0c90` / `ngp_dll:0x100f3e86`):
+    /// 1. Collects all damaged nodes (`severity_tier > 0`) sorted ascending by
+    ///    `priority_score = NREPAIR_SEVERITY_WEIGHTS[tier] * importance`.
+    /// 2. Enqueues all damaged nodes via hierarchical [`Self::add_order_and_prune`].
+    /// 3. Iteratively drops direct top-level orders with `priority_score < 80` via
+    ///    [`Self::remove_or_split_order`] until `dynamic_estimated_time_s() <= remaining_s`
+    ///    (or only `priority_score >= 80` parts remain — critical parts are never dropped!).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b19c0, rbr_sse_non4gb:0x005b0320, rbr_sse_non4gb:0x005b0c90, ngp_dll:0x100f3e86
+    pub fn apply_mechanics_advice(&mut self) -> usize {
+        if self.repair_in_progress || self.tree_nodes.is_empty() {
+            return self.order_roots.len();
+        }
+        self.order_roots.clear();
+        let mut damaged: Vec<usize> = (0..self.tree_nodes.len())
+            .filter(|&i| self.tree_nodes[i].severity_tier > 0)
+            .collect();
+        damaged.sort_by(|&a, &b| {
+            self.tree_nodes[a]
+                .priority_score
+                .cmp(&self.tree_nodes[b].priority_score)
+                .then_with(|| a.cmp(&b))
+        });
+        for &idx in &damaged {
+            self.add_order_and_prune(idx);
+        }
+        let budget_s = self.remaining_s.max(0.0);
+        loop {
+            let mut removed_any = false;
+            for &idx in &damaged {
+                if self.dynamic_estimated_time_s() <= budget_s {
+                    self.sync_items_from_order_roots();
+                    return self.order_roots.len();
+                }
+                if self.order_roots.contains(&idx) && self.tree_nodes[idx].priority_score < 80 {
+                    self.remove_or_split_order(idx);
+                    removed_any = true;
+                }
+            }
+            if !removed_any {
+                break;
+            }
+        }
+        self.sync_items_from_order_roots();
+        self.order_roots.len()
+    }
+
+    fn sync_items_from_order_roots(&mut self) {
+        // Mark existing items selected iff their node is covered by `order_roots`.
+        for item in &mut self.items {
+            if let Some(nidx) = item.node_idx {
+                item.selected = self.order_roots.contains(&nidx);
+                if let Some(n) = self.tree_nodes.get(nidx) {
+                    item.phase = n.phase;
+                }
+            }
+        }
+        // Append any newly exposed split-child order roots that were not previously in `items`.
+        for &ridx in &self.order_roots {
+            if self.items.iter().any(|it| it.node_idx == Some(ridx)) {
+                continue;
+            }
+            let Some(n) = self.tree_nodes.get(ridx) else {
+                continue;
+            };
+            let mut covered_descendants = Vec::new();
+            let mut stack = n.children.clone();
+            while let Some(cidx) = stack.pop() {
+                if let Some(cn) = self.tree_nodes.get(cidx) {
+                    covered_descendants.push((cn.physics_id, cn.part_name.clone()));
+                    stack.extend(cn.children.iter().copied());
+                }
+            }
+            self.items.push(ServiceRepairItem {
+                part_name: n.part_name.clone(),
+                physics_id: n.physics_id,
+                importance: n.importance,
+                damage_01: n.damage_01,
+                severity_tier: n.severity_tier,
+                severity_label: rbr_physics::part_severity_label(n.severity_tier),
+                priority_score: n.priority_score,
+                depth: n.depth,
+                phase: n.phase,
+                repair_time_s: Self::subtree_nominal_time_s_static(&self.tree_nodes, ridx),
+                selected: true,
+                node_idx: Some(ridx),
+                covered_descendants,
+            });
+        }
+    }
+
+    fn sync_order_roots_from_items(&mut self) {
+        self.order_roots.clear();
+        for item in &self.items {
+            if item.selected
+                && let Some(nidx) = item.node_idx
+                && nidx < self.tree_nodes.len()
+                && !self.order_roots.contains(&nidx)
+            {
+                self.order_roots.push(nidx);
+            }
+        }
+    }
+
+    /// Starts live repair execution (`rbr_sse_non4gb:0x005afe30` + `0x005c5a7b`:
+    /// `repair_in_progress = true`, `time_scale = 30.0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005afe30, rbr_sse_non4gb:0x005c5a7b
+    pub fn start_repairs(&mut self) {
+        if self.repair_in_progress {
+            return;
+        }
+        self.sync_order_roots_from_items();
+        self.repair_in_progress = true;
+        self.time_scale = 30.0;
+        self.live_clock_used = true;
+        self.post_complete_delay_s = 0.0;
+    }
+
+    fn is_subtree_done(&self, root_idx: usize) -> bool {
+        let mut stack = vec![root_idx];
+        while let Some(i) = stack.pop() {
+            if let Some(n) = self.tree_nodes.get(i) {
+                if n.phase != RepairNodePhase::Done {
+                    return false;
+                }
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        true
+    }
+
+    /// Returns `true` when `repair_in_progress` is active and every ordered subtree has reached
+    /// [`RepairNodePhase::Done`] (`rbr_sse_non4gb:0x005b1360`, `0x005b0970`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b1360, rbr_sse_non4gb:0x005b0970
+    #[must_use]
+    pub fn all_orders_done(&self) -> bool {
+        self.repair_in_progress && self.order_roots.iter().all(|&r| self.is_subtree_done(r))
+    }
+
+    /// Advances one node's unmount/mount timer (`rbr_sse_non4gb:0x005afbd0`), returning leftover `dt`.
+    fn advance_node_timer(elapsed: &mut f32, target: f32, dt: f32) -> (f32, bool) {
+        let target = if target.is_finite() { target.max(0.0) } else { 0.0 };
+        let rem_needed = (target - *elapsed).max(0.0);
+        if dt >= rem_needed {
+            *elapsed = target;
+            (dt - rem_needed, true)
+        } else {
+            *elapsed += dt;
+            (0.0, false)
+        }
+    }
+
+    /// Phase 1 POST-ORDER unmount (`rbr_sse_non4gb:0x005b06f0`): children unmount before parent.
+    fn advance_unmount_postorder(&mut self, node_idx: usize, mut dt: f32) -> (f32, bool) {
+        if dt <= 0.0 {
+            let phase = self.tree_nodes[node_idx].phase;
+            return (0.0, matches!(phase, RepairNodePhase::Mounting | RepairNodePhase::Done));
+        }
+        let children = self.tree_nodes[node_idx].children.clone();
+        for ch in children {
+            let (left, ch_done) = self.advance_unmount_postorder(ch, dt);
+            dt = left;
+            if !ch_done {
+                return (0.0, false);
+            }
+        }
+        let n = &mut self.tree_nodes[node_idx];
+        match n.phase {
+            RepairNodePhase::Mounting | RepairNodePhase::Done => (dt, true),
+            RepairNodePhase::Pending => {
+                n.phase = RepairNodePhase::Unmounting;
+                n.elapsed_s = 0.0;
+                let (left, done) = Self::advance_node_timer(&mut n.elapsed_s, n.actual_unmount_s, dt);
+                if done {
+                    n.phase = RepairNodePhase::Mounting;
+                    n.elapsed_s = 0.0;
+                    (left, true)
+                } else {
+                    (0.0, false)
+                }
+            }
+            RepairNodePhase::Unmounting => {
+                let (left, done) = Self::advance_node_timer(&mut n.elapsed_s, n.actual_unmount_s, dt);
+                if done {
+                    n.phase = RepairNodePhase::Mounting;
+                    n.elapsed_s = 0.0;
+                    (left, true)
+                } else {
+                    (0.0, false)
+                }
+            }
+        }
+    }
+
+    /// Phase 2 PRE-ORDER mount/repair (`rbr_sse_non4gb:0x005b0820`): parent mounts before children.
+    fn advance_mount_preorder(&mut self, node_idx: usize, mut dt: f32) -> (f32, bool) {
+        if dt <= 0.0 {
+            return (0.0, self.tree_nodes[node_idx].phase == RepairNodePhase::Done);
+        }
+        let n = &mut self.tree_nodes[node_idx];
+        match n.phase {
+            RepairNodePhase::Done => {}
+            RepairNodePhase::Mounting => {
+                let (left, done) = Self::advance_node_timer(&mut n.elapsed_s, n.actual_mount_s, dt);
+                if done {
+                    n.phase = RepairNodePhase::Done;
+                    n.elapsed_s = 0.0;
+                    dt = left;
+                } else {
+                    return (0.0, false);
+                }
+            }
+            RepairNodePhase::Pending | RepairNodePhase::Unmounting => return (0.0, false),
+        }
+        let children = self.tree_nodes[node_idx].children.clone();
+        for ch in children {
+            let (left, ch_done) = self.advance_mount_preorder(ch, dt);
+            dt = left;
+            if !ch_done {
+                return (0.0, false);
+            }
+        }
+        (dt, true)
+    }
+
+    /// Advances the Service Park live clock & repair queue by wall-clock `dt_s`
+    /// (`rbr_sse_non4gb:0x005b1640`, `0x005b12b0`, `0x005b06f0`, `0x005b0820`, `0x005afbd0`).
+    ///
+    /// Returns `true` once all live repairs have finished AND the retail `1.0 s` post-complete
+    /// hold (`0x005c5600`) has elapsed.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005b1640, rbr_sse_non4gb:0x005b12b0, rbr_sse_non4gb:0x005b06f0,
+    /// rbr_sse_non4gb:0x005b0820, rbr_sse_non4gb:0x005afbd0, rbr_sse_non4gb:0x005c5600
+    pub fn tick(&mut self, dt_s: f32) -> bool {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return false;
+        }
+        self.live_clock_used = true;
+        if self.all_orders_done() {
+            self.post_complete_delay_s += dt_s;
+            return self.post_complete_delay_s >= 1.0;
+        }
+        let scaled_dt = self.time_scale * dt_s;
+        self.remaining_s -= scaled_dt;
+        if self.repair_in_progress {
+            let mut rem_dt = scaled_dt;
+            let roots = self.order_roots.clone();
+            for ridx in roots {
+                if rem_dt <= 0.0 {
+                    break;
+                }
+                let (after_u, unmounted) = self.advance_unmount_postorder(ridx, rem_dt);
+                if !unmounted {
+                    break;
+                }
+                let (after_m, mounted) = self.advance_mount_preorder(ridx, after_u);
+                rem_dt = after_m;
+                if !mounted {
+                    break;
+                }
+            }
+            for item in &mut self.items {
+                if let Some(nidx) = item.node_idx
+                    && let Some(n) = self.tree_nodes.get(nidx)
+                {
+                    item.phase = n.phase;
+                }
+            }
+        }
+        false
+    }
+
+    /// Fast-forwards all remaining live repair orders immediately (`rbr_sse_non4gb:0x005c5920` ->
+    /// `0x005b11c0` -> `0x005b0620`), deducting exact remaining actual unmount+mount time from
+    /// `remaining_s` and marking every ordered node [`RepairNodePhase::Done`].
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005c5920, rbr_sse_non4gb:0x005b11c0, rbr_sse_non4gb:0x005b0620
+    pub fn fast_forward(&mut self) -> f32 {
+        if !self.repair_in_progress {
+            self.start_repairs();
+        }
+        let mut deducted = 0.0f32;
+        let mut stack = self.order_roots.clone();
+        while let Some(idx) = stack.pop() {
+            if let Some(n) = self.tree_nodes.get_mut(idx) {
+                let rem = match n.phase {
+                    RepairNodePhase::Pending => n.actual_unmount_s.max(0.0) + n.actual_mount_s.max(0.0),
+                    RepairNodePhase::Unmounting => {
+                        (n.actual_unmount_s.max(0.0) - n.elapsed_s).max(0.0)
+                            + n.actual_mount_s.max(0.0)
+                    }
+                    RepairNodePhase::Mounting => (n.actual_mount_s.max(0.0) - n.elapsed_s).max(0.0),
+                    RepairNodePhase::Done => 0.0,
+                };
+                if rem.is_finite() {
+                    deducted += rem;
+                }
+                n.phase = RepairNodePhase::Done;
+                n.elapsed_s = 0.0;
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        self.remaining_s -= deducted;
+        self.live_clock_used = true;
+        for item in &mut self.items {
+            if item.selected {
+                item.phase = RepairNodePhase::Done;
+            }
+        }
+        deducted
     }
 
     /// Total repair duration in seconds for all currently checked items.
@@ -504,7 +1620,15 @@ impl ServiceParkSession {
     /// Overtime duration beyond allowed service window (0 if within limit).
     #[must_use]
     pub fn overtime_seconds(&self) -> f32 {
-        let diff = self.selected_repair_time_s() - self.allowed_seconds();
+        let diff = if self.live_clock_used {
+            if self.repair_in_progress {
+                -self.remaining_s
+            } else {
+                self.selected_repair_time_s() - self.remaining_s
+            }
+        } else {
+            self.selected_repair_time_s() - self.allowed_seconds()
+        };
         if diff.is_finite() && diff > 0.0 {
             diff
         } else {
@@ -512,24 +1636,39 @@ impl ServiceParkSession {
         }
     }
 
-    /// Authentic RBR overtime penalty in seconds (`10 s` per started minute over allowed window,
-    /// `RBR!0x005cf330`; formatted in UI as `MSG_REPAIR_PEN` by `0x0058d790`).
+    /// Service Park overtime penalty in seconds (`10 s` per minute over allowed window) under
+    /// [`Self::overtime_rule`] (default [`ServiceOvertimeRule::NgpFloor`] `ngp_dll:0x100e5780`;
+    /// optional [`ServiceOvertimeRule::VanillaCeil`] `rbr_sse_non4gb:0x005cf330`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x005cf330
+    /// Provenance: ngp_dll:0x100e5780, rbr_sse_non4gb:0x005cf330
     #[must_use]
     pub fn overtime_penalty_s(&self) -> f32 {
-        let over = self.overtime_seconds();
-        if !over.is_finite() || over <= 0.0 {
-            0.0
-        } else {
-            let pen = (over / 60.0).ceil() * SERVICE_OVERTIME_PENALTY_PER_MIN_S;
-            if pen.is_finite() { pen } else { f32::MAX }
-        }
+        self.overtime_rule.compute_penalty_s(self.overtime_seconds())
     }
 
-    /// Toggles repair checkbox at `index`.
+    /// Toggles repair checkbox at `index` (hierarchical split/prune when backed by `tree_nodes`,
+    /// `0x005c59c5`).
     pub fn toggle_item(&mut self, index: usize) {
-        if let Some(item) = self.items.get_mut(index) {
+        if self.repair_in_progress {
+            return;
+        }
+        let Some((was_selected, node_idx)) = self
+            .items
+            .get(index)
+            .map(|it| (it.selected, it.node_idx))
+        else {
+            return;
+        };
+        if let Some(nidx) = node_idx
+            && nidx < self.tree_nodes.len()
+        {
+            if was_selected {
+                self.remove_or_split_order(nidx);
+            } else {
+                self.add_order_and_prune(nidx);
+            }
+            self.sync_items_from_order_roots();
+        } else if let Some(item) = self.items.get_mut(index) {
             item.selected = !item.selected;
         }
     }
@@ -708,9 +1847,11 @@ pub struct RallyCampaign {
     ai_config: AiSimConfig,
     /// Per-AI-driver rally false-start count (`RBR!0x005c95e2`: `[10, 60, 180]`, 4th retires).
     ai_false_starts: BTreeMap<String, u8>,
-    /// Per-AI-driver 8-part carried crash damage slots (`0..=4` per part, matching
-    /// `RBR!0x005ccf80` + `0x005ccd70` sum feeding `CAICarDmgPenaltyTable` `RBR!0x005c9240`).
-    ai_part_damage: BTreeMap<String, [u8; 8]>,
+    /// Per-AI-driver retail runtime state (8-part damage & hit counts `0x005ccf80`, driver/codriver
+    /// injury machine `0x005cd1e0..0x005cd7b0`, mood `0x005cd4b0`, and `last_stage_par_delta`).
+    pub ai_runtime: BTreeMap<String, AiDriverRuntimeState>,
+    /// Per-team retail budget/spend state (`0x005d6a00`, `0x005d6df0`, `0x005d23d0`).
+    pub ai_team_budgets: Vec<AiTeamBudgetState>,
 }
 
 impl RallyCampaign {
@@ -808,6 +1949,7 @@ impl RallyCampaign {
             });
         }
 
+        let stage_count = itinerary.len();
         let mut standings = Vec::with_capacity(ai_roster.drivers.len() + 1);
         standings.push(StandingEntry {
             driver_name: player_name.to_string(),
@@ -820,9 +1962,15 @@ impl RallyCampaign {
             total_time_s: 0.0,
             championship_points: 0,
             retired: false,
+            stage_times_s: vec![0.0; stage_count],
+            stage_splits_s: vec![[0.0; 3]; stage_count],
+            rally_penalty_s: 0.0,
+            team_index: None,
         });
+        let mut ai_runtime = BTreeMap::new();
         for (drv_idx, drv) in ai_roster.drivers.iter().enumerate() {
             let (team, car) = ai_roster.driver_team_and_car(drv_idx);
+            let team_idx = (drv_idx / 2 < ai_roster.teams.len()).then_some(drv_idx / 2);
             standings.push(StandingEntry {
                 driver_name: drv.name.clone(),
                 codriver: drv.codriver.clone(),
@@ -834,8 +1982,30 @@ impl RallyCampaign {
                 total_time_s: 0.0,
                 championship_points: 0,
                 retired: false,
+                stage_times_s: vec![0.0; stage_count],
+                stage_splits_s: vec![[0.0; 3]; stage_count],
+                rally_penalty_s: 0.0,
+                team_index: team_idx,
             });
+            ai_runtime.insert(
+                drv.name.clone(),
+                AiDriverRuntimeState {
+                    temperament: drv.temperament.min(4),
+                    ..AiDriverRuntimeState::default()
+                },
+            );
         }
+        let ai_team_budgets: Vec<AiTeamBudgetState> = ai_roster
+            .teams
+            .iter()
+            .map(|t| AiTeamBudgetState {
+                team_name: t.name.clone(),
+                budget: i32::from(t.budget.max(1)) * 100,
+                rally_spend: 0,
+                season_spend: 0,
+                manager_style: t.manager_style.min(5),
+            })
+            .collect();
 
         Self {
             title: format!("{} Rally (Season {})", rally.name, season_tier),
@@ -864,7 +2034,8 @@ impl RallyCampaign {
             ai_roster,
             ai_config: AiSimConfig::default(),
             ai_false_starts: BTreeMap::new(),
-            ai_part_damage: BTreeMap::new(),
+            ai_runtime,
+            ai_team_budgets,
         }
     }
 
@@ -1012,14 +2183,20 @@ impl RallyCampaign {
                 .map(|i| self.ai_roster.driver_team_and_car(i))
                 .unwrap_or((None, None));
 
-            let tech = drv.map_or(3, |d| d.technique).clamp(1, 5);
+            let base_tech = drv.map_or(3, |d| d.technique).clamp(1, 5);
             let speed = drv.map_or(3, |d| d.speed).clamp(1, 5);
-            let temp_idx = drv.map_or(0, |d| usize::from(d.temperament)).min(4);
-            let temp = self.ai_config.temperaments[temp_idx];
-            let car_ctrl = car.map_or(4, |c| c.control).clamp(1, 5);
-            let car_pwr = car.map_or(4, |c| c.power).clamp(1, 5);
-            let car_hand = car.map_or(4, |c| c.handling).clamp(1, 5);
-            let car_dur = car.map_or(4, |c| c.durability).clamp(1, 5);
+            let base_endurance = drv.map_or(3, |d| d.endurance).clamp(1, 5);
+            let default_temp_idx = drv.map_or(0, |d| d.temperament.min(4));
+            let default_car = rbr_formats::season::AiCarProfile {
+                car_id: None,
+                name: String::new(),
+                control: 4,
+                power: 4,
+                handling: 4,
+                durability: 4,
+            };
+            let car_ref = car.unwrap_or(&default_car);
+            let car_dur = car_ref.durability.clamp(1, 5);
             let base_hash = simple_str_hash(&entry.driver_name)
                 .wrapping_add(stage.stage_id.wrapping_mul(2_654_435_761))
                 .wrapping_add((stage_idx as u32).wrapping_mul(0x9e37_79b9));
@@ -1032,15 +2209,23 @@ impl RallyCampaign {
                 (rng_state >> 16) & 0x7fff
             };
 
-            let mut parts = self
-                .ai_part_damage
+            let mut rt = self
+                .ai_runtime
                 .get(&entry.driver_name)
-                .copied()
-                .unwrap_or([0u8; 8]);
+                .cloned()
+                .unwrap_or_else(|| AiDriverRuntimeState {
+                    temperament: default_temp_idx,
+                    ..AiDriverRuntimeState::default()
+                });
+            // Retail `0x005cd230` stage-start tick (zeroes `last_stage_par_delta`, clears `dur <= 2`).
+            rt.stage_start_tick();
+            let temp = self.ai_config.temperaments[usize::from(rt.temperament.min(4))];
             let phys_cond = drv.map_or(5, |d| d.physical_condition);
 
             let mut ai_time = 0.0f32;
-            let mut retired_now = false;
+            let mut sec_splits = [0.0f32; 3];
+            let mut total_par_s = 0.0f32;
+            let mut retired_now = phys_cond <= 2 || rt.part_damage.iter().any(|&p| p >= 4);
 
             // 1. Progressive false-start check (`RBR!0x005c950a..0x005c9615`):
             //    gated on `[ai+0xbc] > 2 && !has_part_dmg_ge_4(0x5ccda0)` and prior_fs <= 4;
@@ -1051,8 +2236,7 @@ impl RallyCampaign {
                 .get(&entry.driver_name)
                 .copied()
                 .unwrap_or(0);
-            let has_terminal_part_dmg = parts.iter().any(|&p| p >= 4);
-            if phys_cond > 2 && !has_terminal_part_dmg && usize::from(prior_fs) < RETAIL_FS_PROBS_PCT.len() {
+            if !retired_now && usize::from(prior_fs) < RETAIL_FS_PROBS_PCT.len() {
                 let fs_roll_pct = ((next_rand_u15() % 1000) as f32) * 0.1;
                 if fs_roll_pct < RETAIL_FS_PROBS_PCT[usize::from(prior_fs)] {
                     let fs_count = self
@@ -1091,14 +2275,18 @@ impl RallyCampaign {
                 }
             }
 
-            // 2. Three retail stage sections (`sec = 0..3`, `RBR!0x005c96b0..0x005c9dd4`).
+            // 2. Three retail stage sections (`sec = 0..3`, `RBR!0x005c9693..0x005c9e70`).
             if !retired_now {
                 for sec in 0..3 {
+                    // Retail `0x005cd1e0`: per-section injury tick (`dur == 1 -> 0`, `dur == 0 -> inj = 0`).
+                    rt.section_start_tick();
                     let base_sec_par = sector_pars[sec] * par_mul;
+                    total_par_s += base_sec_par;
                     let mut sec_time = base_sec_par;
                     let sec_cfg = track_cfg.map(|t| t.sections[sec]);
                     let mat = sec_cfg.map_or(default_mat, |s| s.material);
                     let checks = sec_cfg.map_or([(0u8, 3u8), (1u8, 3u8)], |s| s.checks);
+                    let acc_table_idx = sec_cfg.map_or(0usize, |s| usize::from(s.acc_table));
                     let mat_skill = drv
                         .map_or(3, |d| {
                             if wet {
@@ -1120,23 +2308,34 @@ impl RallyCampaign {
                     let mut avg_val_acc = 0i32;
 
                     for &(check_type, check_val) in &checks {
+                        // Retail `0x005c971a..0x005c97fa`: re-query damaged car & injured driver
+                        // ratings on every check (`0x005cce30/60/90` + `0x005cd370`).
+                        let eff_tech = rt.effective_technique(base_tech);
+                        let eff_ctrl = car_ref.effective_control(&rt.part_damage);
+                        let eff_pwr = car_ref.effective_power(&rt.part_damage);
+                        let eff_hand = car_ref.effective_handling(&rt.part_damage);
                         let (skill_sum, par_idx) = match check_type {
                             0 => (
-                                mat_mod + i32::from(tech) + i32::from(car_hand) + i32::from(car_ctrl),
-                                ((u16::from(tech) + u16::from(car_hand) + u16::from(car_ctrl) + 1)
-                                    / 3) as usize,
+                                mat_mod + i32::from(eff_tech) + i32::from(eff_hand) + i32::from(eff_ctrl),
+                                (((f32::from(eff_tech) + f32::from(eff_hand) + f32::from(eff_ctrl))
+                                    * (1.0 / 3.0)
+                                    + 0.5)
+                                    .trunc()) as usize,
                             ),
                             1 => (
-                                mat_mod + i32::from(tech) + i32::from(car_hand),
-                                (u16::from(tech) + u16::from(car_hand)).div_ceil(2) as usize,
+                                mat_mod + i32::from(eff_tech) + i32::from(eff_hand),
+                                (((f32::from(eff_tech) + f32::from(eff_hand)) * 0.5 + 0.5).trunc())
+                                    as usize,
                             ),
                             2 => (
-                                mat_mod + i32::from(tech) + i32::from(car_ctrl),
-                                (u16::from(tech) + u16::from(car_ctrl)).div_ceil(2) as usize,
+                                mat_mod + i32::from(eff_tech) + i32::from(eff_ctrl),
+                                (((f32::from(eff_tech) + f32::from(eff_ctrl)) * 0.5 + 0.5).trunc())
+                                    as usize,
                             ),
                             _ => (
-                                mat_mod + i32::from(speed) + i32::from(tech) + i32::from(car_pwr),
-                                (u16::from(speed) + u16::from(car_pwr)).div_ceil(2) as usize,
+                                mat_mod + i32::from(speed) + i32::from(eff_tech) + i32::from(eff_pwr),
+                                (((f32::from(speed) + f32::from(eff_pwr)) * 0.5 + 0.5).trunc())
+                                    as usize,
                             ),
                         };
                         let par_i = par_idx.clamp(1, 5) - 1;
@@ -1145,10 +2344,12 @@ impl RallyCampaign {
                         let hi = self.ai_config.par_time_high[par_i];
                         sec_time += lo + u_par * (hi - lo);
 
-                        // Retail `0x005c985c..0x005c98fc`: add `wet` (`0`/`1`) to `check_val`
-                        // (clamped `<= 5`), index `mistake_table[eff_check_val-1][skill_sum]`,
-                        // and trigger when `(rand() % 100) <= ftol(base_pct * accident_chance)`.
-                        let eff_check_val = check_val.saturating_add(u8::from(wet)).clamp(1, 5);
+                        // Retail `0x005c985c..0x005c98fc`: add `codriver_injury_shift` (`0x005cd340`)
+                        // + `wet` to `check_val` (clamped `<= 5`), check `mistake_table`.
+                        let eff_check_val = check_val
+                            .saturating_add(rt.codriver_check_val_shift())
+                            .saturating_add(u8::from(wet))
+                            .clamp(1, 5);
                         avg_skill_acc += skill_sum;
                         avg_val_acc += i32::from(eff_check_val);
 
@@ -1158,17 +2359,126 @@ impl RallyCampaign {
                         let mistake_thresh = (base_pct * temp.accident_chance).max(0.0).trunc() as u32;
                         if (next_rand_u15() % 100) <= mistake_thresh {
                             sec_accidents += 1;
-                            let sev_roll = (next_rand_u15() % 25) as u8 + 1;
-                            let m_type = self
+                            // Retail Section 8 (`0x005cba10`) -> Section 9 (`0x005cbb10`) routing!
+                            let acc_entry = self
                                 .ai_config
-                                .mistake_types
-                                .iter()
-                                .find(|m| sev_roll <= m.max_roll)
-                                .or_else(|| self.ai_config.mistake_types.last());
-                            if let Some(mt) = m_type {
-                                if mt.min_penalty_s < 0.0 {
+                                .accident_tables
+                                .get(acc_table_idx)
+                                .or_else(|| self.ai_config.accident_tables.first())
+                                .and_then(|tbl| {
+                                    tbl.roll(next_rand_u15(), skill_sum, i32::from(eff_check_val))
+                                })
+                                .copied();
+                            let mistake_roll = if let Some(acc) = acc_entry {
+                                let span = acc.mistake_high.saturating_sub(acc.mistake_low).max(1);
+                                (next_rand_u15() % span) + acc.mistake_low
+                            } else {
+                                (next_rand_u15() % 25) + 1
+                            };
+                            if let Some(mt) = self.ai_config.lookup_mistake_type(mistake_roll).copied() {
+                                let part_order = acc_entry
+                                    .map_or([0, 1, 2, 3, 4, 5, 6, 7], |a| a.damage_part_order);
+                                let only_light = acc_entry.is_some_and(|a| a.only_light_damage);
+                                let mut dmg_idx = 0usize;
+                                let mut injured_retire = false;
+
+                                if !only_light {
+                                    // Heavy damage (tier 3) + Driver/CoDriver injury (`0x5c9949..0x5c9a70`).
+                                    if mt.heavy_dmg_prob > 0
+                                        && (next_rand_u15() % 100) < u32::from(mt.heavy_dmg_prob)
+                                    {
+                                        let part_id = part_order[dmg_idx];
+                                        let ignored = team
+                                            .is_some_and(|t| t.tech_specialities.contains(&part_id))
+                                            && (next_rand_u15() % 100)
+                                                < u32::from(self.ai_config.tech_speciality_ignore_pct);
+                                        if !ignored {
+                                            retired_now |= rt.apply_part_damage(
+                                                &self.ai_config,
+                                                usize::from(part_id),
+                                                3,
+                                                car_dur,
+                                                next_rand_u15(),
+                                            );
+                                            dmg_idx = (dmg_idx + 1).min(7);
+                                        }
+                                    }
+                                    if mt.heavy_dmg_prob > 0
+                                        && (next_rand_u15() % 100) < u32::from(mt.heavy_dmg_prob)
+                                    {
+                                        let r1 = next_rand_u15();
+                                        let r2 = next_rand_u15();
+                                        injured_retire |= rt.roll_driver_injury(
+                                            &self.ai_config,
+                                            base_endurance,
+                                            mt.injury_delta,
+                                            r1,
+                                            r2,
+                                        );
+                                    }
+                                    if mt.heavy_dmg_prob > 0
+                                        && (next_rand_u15() % 100) < u32::from(mt.heavy_dmg_prob)
+                                    {
+                                        let r1 = next_rand_u15();
+                                        let r2 = next_rand_u15();
+                                        injured_retire |= rt.roll_codriver_injury(
+                                            &self.ai_config,
+                                            base_endurance,
+                                            mt.injury_delta,
+                                            r1,
+                                            r2,
+                                        );
+                                    }
+                                    if injured_retire {
+                                        retired_now = true;
+                                    }
+                                    // Medium damage (tier 2) (`0x5c9ab0`).
+                                    if mt.med_dmg_prob > 0
+                                        && (next_rand_u15() % 100) < u32::from(mt.med_dmg_prob)
+                                    {
+                                        let part_id = part_order[dmg_idx];
+                                        let ignored = team
+                                            .is_some_and(|t| t.tech_specialities.contains(&part_id))
+                                            && (next_rand_u15() % 100)
+                                                < u32::from(self.ai_config.tech_speciality_ignore_pct);
+                                        if !ignored {
+                                            retired_now |= rt.apply_part_damage(
+                                                &self.ai_config,
+                                                usize::from(part_id),
+                                                2,
+                                                car_dur,
+                                                next_rand_u15(),
+                                            );
+                                            dmg_idx = (dmg_idx + 1).min(7);
+                                        }
+                                    }
+                                }
+                                // Light damage (tier 1, always reached `0x5c9b50`).
+                                if mt.light_dmg_prob > 0
+                                    && (next_rand_u15() % 100) < u32::from(mt.light_dmg_prob)
+                                {
+                                    let part_id = part_order[dmg_idx];
+                                    let ignored = team
+                                        .is_some_and(|t| t.tech_specialities.contains(&part_id))
+                                        && (next_rand_u15() % 100)
+                                            < u32::from(self.ai_config.tech_speciality_ignore_pct);
+                                    if !ignored {
+                                        retired_now |= rt.apply_part_damage(
+                                            &self.ai_config,
+                                            usize::from(part_id),
+                                            1,
+                                            car_dur,
+                                            next_rand_u15(),
+                                        );
+                                    }
+                                }
+
+                                // Penalty sampling (`0x5c9bd3..0x5c9c75`).
+                                if mt.min_penalty_s < 0.0 || retired_now {
                                     retired_now = true;
-                                    let (kind, verb) = if (next_rand_u15() & 1) == 0 {
+                                    let (kind, verb) = if injured_retire {
+                                        (AiBulletinKind::DamageRetire, "RETIRED (INJURY)")
+                                    } else if mt.min_penalty_s < 0.0 {
                                         (AiBulletinKind::DamageRetire, "RETIRED (CRASH DAMAGE)")
                                     } else {
                                         (AiBulletinKind::MechanicalFailure, "RETIRED (MECHANICAL)")
@@ -1191,60 +2501,6 @@ impl RallyCampaign {
                                 let pen = mt.min_penalty_s
                                     + u_pen * (mt.max_penalty_s - mt.min_penalty_s).max(0.0);
                                 sec_time += pen;
-
-                                // Retail 8-part damage model (`0x005c9a70..0x005c9bd3` -> `0x005ccf80`):
-                                // check heavy (3), medium (2), and light (1) damage probabilities
-                                // independently, gated by team `tech_specialities` ignore chance.
-                                let dmg_tiers = [
-                                    (mt.heavy_dmg_prob, 3u8),
-                                    (mt.med_dmg_prob, 2u8),
-                                    (mt.light_dmg_prob, 1u8),
-                                ];
-                                for (prob_pct, tier) in dmg_tiers {
-                                    if prob_pct == 0 || (next_rand_u15() % 100) >= u32::from(prob_pct) {
-                                        continue;
-                                    }
-                                    let part_id = (next_rand_u15() % 8) as u8;
-                                    let is_spec = team
-                                        .is_some_and(|t| t.tech_specialities.contains(&part_id));
-                                    if is_spec
-                                        && (next_rand_u15() % 100)
-                                            < u32::from(self.ai_config.tech_speciality_ignore_pct)
-                                    {
-                                        continue;
-                                    }
-                                    let slot = &mut parts[usize::from(part_id)];
-                                    if *slot == 3 {
-                                        // `0x005ccf8c..0x005ccfd6`: already at heavy damage (3),
-                                        // durability-scaled chance to escalate to terminal (4).
-                                        let terminal_chance = 60u32.saturating_sub(u32::from(car_dur) * 10);
-                                        if (next_rand_u15() % 100) < terminal_chance {
-                                            *slot = 4;
-                                            retired_now = true;
-                                            break;
-                                        }
-                                    } else if *slot < tier {
-                                        *slot = tier;
-                                    } else if *slot == tier && *slot < 3 {
-                                        *slot += 1;
-                                    }
-                                }
-                                if retired_now {
-                                    self.last_stage_bulletins.push(AiStageBulletin {
-                                        driver_name: entry.driver_name.clone(),
-                                        stage_name: stage.stage_name.clone(),
-                                        section: SEC_LABELS[sec],
-                                        kind: AiBulletinKind::MechanicalFailure,
-                                        time_loss_s: 0.0,
-                                        retired: true,
-                                        headline: format!(
-                                            "{} RETIRED (MECHANICAL) IN {} SECTOR",
-                                            entry.driver_name, SEC_LABELS[sec]
-                                        ),
-                                    });
-                                    break;
-                                }
-
                                 let (kind, headline) = if pen >= 12.0 {
                                     (
                                         AiBulletinKind::Accident,
@@ -1280,9 +2536,6 @@ impl RallyCampaign {
                     }
 
                     // Retail inspired driving bonus (`0x005c9c89..0x005c9d73`): 0 accidents in section.
-                    // Clamps `margin` to `[1, 99]` (out-of-range defaults to `1`), triggers when
-                    // `(rand() % 100) <= ftol(margin * inspired_chance)`, and subtracts
-                    // `base_sec_par * (pct_100 * 0.01)`.
                     if sec_accidents == 0 && temp.inspired_chance > 0.0 {
                         let raw_margin = (avg_skill_acc / 2) - (avg_val_acc / 2);
                         let margin = if (1..=99).contains(&raw_margin) {
@@ -1299,72 +2552,220 @@ impl RallyCampaign {
                         }
                     }
 
-                    // Retail `CAICarDmgPenaltyTable` (`0x005c9d73..0x005c9dd4` + `0x005ccd70`):
-                    // sum 8 per-part damage slots and penalize excess over driver technique.
-                    let dmg_sum: u32 = parts.iter().map(|&p| u32::from(p)).sum();
-                    let dmg_excess = dmg_sum.saturating_sub(u32::from(tech));
+                    // Retail `CAICarDmgPenaltyTable` (`0x005c9d73..0x005c9dd4`):
+                    // excess over effective technique (`0x005cd370`).
+                    let eff_tech_end = rt.effective_technique(base_tech);
+                    let dmg_sum: u32 = rt.part_damage.iter().map(|&p| u32::from(p)).sum();
+                    let dmg_excess = dmg_sum.saturating_sub(u32::from(eff_tech_end));
                     if dmg_excess > 0 {
                         sec_time += self.ai_config.damage_penalty_s(dmg_excess);
                     }
 
-                    ai_time += sec_time.max(5.0);
+                    let clamped_sec = sec_time.max(5.0);
+                    sec_splits[sec] = clamped_sec;
+                    ai_time += clamped_sec;
                 }
             }
 
-            if parts.iter().any(|&p| p > 0) {
-                self.ai_part_damage.insert(entry.driver_name.clone(), parts);
+            if !retired_now {
+                rt.last_stage_par_delta = ai_time - total_par_s;
             }
+            self.ai_runtime.insert(entry.driver_name.clone(), rt);
             if retired_now {
                 entry.retired = true;
                 entry.last_stage_time_s = 0.0;
+                if stage_idx < entry.stage_times_s.len() {
+                    for s in stage_idx..entry.stage_times_s.len() {
+                        if entry.stage_times_s[s] < 0.1 {
+                            entry.stage_times_s[s] = -1.0;
+                        }
+                    }
+                }
             } else {
                 entry.last_stage_time_s = ai_time;
                 entry.total_time_s += ai_time;
+                if stage_idx < entry.stage_times_s.len() {
+                    entry.stage_times_s[stage_idx] = ai_time;
+                    entry.stage_splits_s[stage_idx] = sec_splits;
+                }
             }
         }
     }
 
-    /// Native campaign inter-leg AI car servicing after a Service Park stage: clears/reduces carried
-    /// 8-part AI damage using each team's mechanic crew count & engineering skill (native campaign
-    /// maintenance heuristic; retail post-stage AI morale update is separate).
+    /// Retail AI Service Park (`rbr_sse_non4gb:0x005c9f80` + `0x005c9ec0` + `0x005cd4b0` +
+    /// `0x005d6a00` + `0x005cf330`):
+    /// - Evaluates manager style (`0..=5`) mood rolls (`0x005cd4b0`), `forbid_overtime`, and
+    ///   `budget_cap` (Economic style `3` caps at `budget * (is_long ? 40 : 30) / 100`).
+    /// - Executes the 3-pass repair loop (Pass 1 Terminal `>= 4`, Pass 2 Tyres `0`, Pass 3 min
+    ///   `dmg + eff_tech/speed` with `+20` light-damage penalty), clearing both `part_damage` and
+    ///   `part_hit_count` (`0x005ccdc0`).
+    /// - Charges team spend (`0x005d6a00`) and applies vanilla `ceil` overtime penalty (`0x005cf330`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005c9f80, rbr_sse_non4gb:0x005c9ec0, rbr_sse_non4gb:0x005cd4b0,
+    /// rbr_sse_non4gb:0x005ccdc0, rbr_sse_non4gb:0x005d6a00, rbr_sse_non4gb:0x005cf330
     fn apply_ai_service_park(&mut self, service_minutes: u32) {
-        let base_capacity = if service_minutes >= SERVICE_OVERNIGHT_MINUTES {
-            8.0f32
-        } else {
-            4.0f32
-        };
+        let is_long = service_minutes >= SERVICE_OVERNIGHT_MINUTES;
+        let time_budget = if is_long { 40u32 } else { 20u32 };
+        let allowed_s = (time_budget * 60) as f32;
+
         for entry in &mut self.standings {
             if entry.is_player || entry.retired {
                 continue;
             }
-            let team_bonus = self
+            let drv_pos = self
                 .ai_roster
                 .drivers
                 .iter()
-                .position(|d| d.name == entry.driver_name)
-                .and_then(|i| self.ai_roster.driver_team_and_car(i).0)
-                .map_or(1.0, |t| {
-                    0.65 + f32::from(t.mechanics_count.clamp(1, 6)) * 0.08
-                        + f32::from(t.engineering_skill.clamp(1, 5)) * 0.06
+                .position(|d| d.name == entry.driver_name);
+            let drv = drv_pos.map(|i| &self.ai_roster.drivers[i]);
+            let team_idx = drv_pos.map(|i| i / 2);
+            let team = drv_pos.and_then(|i| self.ai_roster.driver_team_and_car(i).0);
+            let eng_skill = team.map_or(3, |t| t.engineering_skill.clamp(1, 5));
+            let mech_cnt = team.map_or(5, |t| t.mechanics_count.clamp(1, 6));
+            let (manager_style, team_budget) = team_idx
+                .and_then(|ti| self.ai_team_budgets.get(ti))
+                .map_or((team.map_or(1, |t| t.manager_style), 300), |b| {
+                    (b.manager_style, b.budget)
                 });
-            let mut budget = (base_capacity * team_bonus).round() as u32;
-            if let Some(parts) = self.ai_part_damage.get_mut(&entry.driver_name) {
-                let total_dmg: u32 = parts.iter().map(|&p| u32::from(p)).sum();
-                if total_dmg > 0 {
-                    if total_dmg > budget {
-                        entry.total_time_s += SERVICE_OVERTIME_PENALTY_PER_MIN_S;
-                    }
-                    // Repair highest-severity slots first within mechanic capacity budget.
-                    for slot in parts.iter_mut() {
-                        let d = u32::from(*slot);
-                        if d == 0 || budget == 0 {
-                            continue;
-                        }
-                        let fixed = d.min(budget);
-                        *slot = (d - fixed) as u8;
-                        budget -= fixed;
+            let base_tech = drv.map_or(3, |d| d.technique.clamp(1, 5));
+            let speed = drv.map_or(3, |d| d.speed.clamp(1, 5));
+
+            let Some(rt) = self.ai_runtime.get_mut(&entry.driver_name) else {
+                continue;
+            };
+            let total_dmg_score: u32 = rt.part_damage.iter().map(|&d| u32::from(d) * 10).sum();
+            let mut rng = simple_str_hash(&entry.driver_name)
+                .wrapping_add(service_minutes.wrapping_mul(0x9e37_79b9))
+                .wrapping_add(total_dmg_score)
+                | 1;
+            let mut next_u15 = || -> u32 {
+                rng = rng.wrapping_mul(214_013).wrapping_add(2_531_011);
+                (rng >> 16) & 0x7fff
+            };
+
+            let delta = rt.last_stage_par_delta;
+            let mut forbid_overtime = false;
+            let mut budget_cap = 1_000_000i32;
+            match manager_style {
+                0 => {
+                    // Impulsive: pushes aggressive on slow stage, calm on clean fast stage.
+                    if delta > 10.0 {
+                        rt.roll_manager_mood(&self.ai_config, 0, next_u15());
+                    } else if total_dmg_score > 60 {
+                        rt.roll_manager_mood(&self.ai_config, 2, next_u15());
                     }
                 }
+                1 => {
+                    // Tactical: forbids overtime on bad delta; balances pace/damage.
+                    if delta > 15.0 {
+                        forbid_overtime = true;
+                        rt.roll_manager_mood(&self.ai_config, 1, next_u15());
+                    } else if total_dmg_score > 40 {
+                        rt.roll_manager_mood(&self.ai_config, 1, next_u15());
+                    }
+                }
+                2 => {
+                    // Erratic: forbids overtime; swings temperament.
+                    forbid_overtime = true;
+                    let target = (next_u15() % 5) as u8;
+                    rt.roll_manager_mood(&self.ai_config, target, next_u15());
+                }
+                3 => {
+                    // Economic: caps spend to `30%` (short) / `40%` (long) of team budget.
+                    budget_cap = (team_budget * if is_long { 40 } else { 30 }) / 100;
+                    if total_dmg_score > 30 {
+                        rt.roll_manager_mood(&self.ai_config, 2, next_u15());
+                    }
+                }
+                4 => {
+                    // Perfectionist: pushes on any delta > 5 s or high damage.
+                    if delta > 5.0 {
+                        rt.roll_manager_mood(&self.ai_config, 3, next_u15());
+                    } else if total_dmg_score == 0 {
+                        rt.roll_manager_mood(&self.ai_config, 4, next_u15());
+                    }
+                }
+                _ => {
+                    // Inexperienced: cautious on high damage.
+                    if total_dmg_score > 50 {
+                        rt.roll_manager_mood(&self.ai_config, 1, next_u15());
+                    }
+                }
+            }
+
+            if total_dmg_score == 0 {
+                continue;
+            }
+
+            let mut used_min = 0u32;
+            let mut spent = 0i32;
+            let mut try_repair = |part_id: usize, rt: &mut AiDriverRuntimeState| -> bool {
+                let (cost, t_min) = compute_ai_part_repair_cost_and_time(
+                    &self.ai_config,
+                    part_id,
+                    eng_skill,
+                    mech_cnt,
+                );
+                if (used_min + t_min <= time_budget || !forbid_overtime)
+                    && spent.saturating_add(cost) <= budget_cap
+                {
+                    used_min = used_min.saturating_add(t_min);
+                    spent = spent.saturating_add(cost);
+                    rt.clear_part(part_id);
+                    true
+                } else {
+                    false
+                }
+            };
+
+            // Pass 1 (`0x5ca3e3`): Terminal parts (`>= 4`).
+            for part_id in 0..8 {
+                if rt.part_damage[part_id] >= 4 {
+                    try_repair(part_id, rt);
+                }
+            }
+            // Pass 2 (`0x5ca480`): Tyres (`part_id == 0`) if damaged.
+            if rt.part_damage[0] != 0 {
+                try_repair(0, rt);
+            }
+            // Pass 3 (`0x5ca511..0x5ca6e0`): Score remaining damaged parts by `dmg + stat`
+            // (+20 penalty for light damage `== 1`), picking lowest score iteratively.
+            let eff_tech = rt.effective_technique(base_tech);
+            let mut tried = [false; 8];
+            loop {
+                let mut best: Option<(usize, u32)> = None;
+                for (part_id, &was_tried) in tried.iter().enumerate() {
+                    let dmg = rt.part_damage[part_id];
+                    if dmg == 0 || was_tried {
+                        continue;
+                    }
+                    let stat = if matches!(part_id, 3..=5) { speed } else { eff_tech };
+                    let mut score = u32::from(dmg) + u32::from(stat);
+                    if dmg == 1 {
+                        score += 20;
+                    }
+                    if best.is_none_or(|(_, bs)| score < bs) {
+                        best = Some((part_id, score));
+                    }
+                }
+                let Some((pid, _)) = best else {
+                    break;
+                };
+                tried[pid] = true;
+                try_repair(pid, rt);
+            }
+
+            if spent > 0
+                && let Some(ti) = team_idx
+                && let Some(tb) = self.ai_team_budgets.get_mut(ti)
+            {
+                tb.spend(spent);
+            }
+            let overtime_s = (used_min * 60) as f32 - allowed_s;
+            if overtime_s > 0.0 {
+                let pen = ServiceOvertimeRule::VanillaCeil.compute_penalty_s(overtime_s);
+                entry.rally_penalty_s += pen;
+                entry.total_time_s += pen;
             }
         }
     }
@@ -1447,6 +2848,7 @@ impl RallyCampaign {
         self.persistent_brake_wear = clean_wear.brake_wear;
         self.last_stage_bulletins.clear();
 
+        let stage_idx = self.current_stage_idx;
         if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
             let base = if player.total_time_s.is_finite() && player.total_time_s >= 0.0 {
                 player.total_time_s
@@ -1455,14 +2857,47 @@ impl RallyCampaign {
             };
             player.last_stage_time_s = player_total_stage;
             player.total_time_s = base + player_total_stage;
+            if stage_idx < player.stage_times_s.len() {
+                player.stage_times_s[stage_idx] = player_total_stage;
+            }
         }
-        self.simulate_ai_for_stage(&stage, self.current_stage_idx);
+        self.simulate_ai_for_stage(&stage, stage_idx);
 
-        self.standings.sort_by(|a, b| {
-            a.retired
-                .cmp(&b.retired)
-                .then_with(|| a.total_time_s.total_cmp(&b.total_time_s))
-        });
+        // Retail Mode 3 (`0x00480bb9 -> 0x005d0960`): finishing a non-final stage with an undrivable
+        // car records stage K's time, then retires the player starting at stage K+1!
+        // In Mode 5 (`superally_enabled`), an undrivable car resets damage (`0x00566030`) & continues.
+        let non_final_stage = stage_idx + 1 < self.itinerary.len();
+        if !self.persistent_damage.is_car_drivable() && non_final_stage {
+            if self.superally_enabled {
+                self.persistent_damage = VehicleDamageState::default();
+            } else {
+                if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
+                    player.retired = true;
+                    for s in (stage_idx + 1)..player.stage_times_s.len() {
+                        player.stage_times_s[s] = -1.0;
+                    }
+                }
+                if let Some(service_mins) = stage.service_after_minutes {
+                    self.apply_ai_service_park(service_mins);
+                }
+                let rem: Vec<usize> = ((stage_idx + 1)..self.itinerary.len()).collect();
+                for idx in rem {
+                    if let Some(st) = self.itinerary.get(idx).cloned() {
+                        self.simulate_ai_for_stage(&st, idx);
+                        if let Some(service_mins) = st.service_after_minutes {
+                            self.apply_ai_service_park(service_mins);
+                        }
+                    }
+                }
+                self.sort_standings_retail();
+                self.active_service_park = None;
+                self.current_stage_idx = self.itinerary.len().saturating_sub(1);
+                self.finalize_rally_points();
+                return;
+            }
+        }
+
+        self.sort_standings_retail();
 
         if let Some(service_mins) = stage.service_after_minutes {
             self.apply_ai_service_park(service_mins);
@@ -1499,6 +2934,30 @@ impl RallyCampaign {
         wear_after_stage: StageWearState,
         repair_tree: Option<&RepairPartTree>,
     ) -> String {
+        self.record_player_retirement_with_wear_and_splits(
+            damage_after_stage,
+            wear_after_stage,
+            repair_tree,
+            None,
+            None,
+        )
+    }
+
+    /// Retail Mode 3 vs Mode 5 retirement handler with optional recorded checkpoint splits
+    /// (`rbr_sse_non4gb:0x00480bdf -> 0x005d09b0 -> 0x005ce300` for Season permanent DNF;
+    /// `0x00480d67..0x00480e11 -> 0x005d2d60 + 0x00566030` for HotSeat Multi-Stage `1800.0 s` +
+    /// `600/1200 s` fallback splits + car damage reset).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00480810, rbr_sse_non4gb:0x005d09b0, rbr_sse_non4gb:0x005ce300,
+    /// rbr_sse_non4gb:0x005d2d60, rbr_sse_non4gb:0x005d15b0
+    pub fn record_player_retirement_with_wear_and_splits(
+        &mut self,
+        damage_after_stage: VehicleDamageState,
+        wear_after_stage: StageWearState,
+        repair_tree: Option<&RepairPartTree>,
+        split1_s: Option<f32>,
+        split2_s: Option<f32>,
+    ) -> String {
         if self.rally_finished || self.active_service_park.is_some() {
             return if self.rally_finished {
                 "RALLY ALREADY FINISHED".to_string()
@@ -1513,43 +2972,36 @@ impl RallyCampaign {
         self.last_stage_bulletins.clear();
 
         if self.superally_enabled {
-            let Some(stage) = self.itinerary.get(self.current_stage_idx).cloned() else {
+            let stage_idx = self.current_stage_idx;
+            let Some(stage) = self.itinerary.get(stage_idx).cloned() else {
                 self.rally_finished = true;
                 return "RALLY COMPLETE".to_string();
             };
-            self.simulate_ai_for_stage(&stage, self.current_stage_idx);
-            let safe_par_s = if stage.par_time_s.is_finite() && stage.par_time_s > 0.0 {
-                stage.par_time_s
-            } else {
-                240.0
-            };
-            let worst_ai = self
-                .standings
-                .iter()
-                .filter(|e| {
-                    !e.is_player
-                        && !e.retired
-                        && e.last_stage_time_s.is_finite()
-                        && e.last_stage_time_s > 0.0
-                })
-                .map(|e| e.last_stage_time_s)
-                .fold(safe_par_s * 1.25, f32::max);
-            let superally_time = worst_ai + 300.0;
+            self.simulate_ai_for_stage(&stage, stage_idx);
+            let s0 = split1_s
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(HOTSEAT_FALLBACK_SPLIT1_S);
+            let s1 = split2_s
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(HOTSEAT_FALLBACK_SPLIT2_S);
             if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
-                player.last_stage_time_s = superally_time;
+                player.last_stage_time_s = HOTSEAT_RETIRED_STAGE_TIME_S;
                 let base = if player.total_time_s.is_finite() && player.total_time_s >= 0.0 {
                     player.total_time_s
                 } else {
                     0.0
                 };
-                let next = base + superally_time;
+                let next = base + HOTSEAT_RETIRED_STAGE_TIME_S;
                 player.total_time_s = if next.is_finite() { next } else { f32::MAX };
+                if stage_idx < player.stage_times_s.len() {
+                    player.stage_times_s[stage_idx] = HOTSEAT_RETIRED_STAGE_TIME_S;
+                    player.stage_splits_s[stage_idx][0] = s0;
+                    player.stage_splits_s[stage_idx][1] = s1;
+                }
             }
-            self.standings.sort_by(|a, b| {
-                a.retired
-                    .cmp(&b.retired)
-                    .then_with(|| a.total_time_s.total_cmp(&b.total_time_s))
-            });
+            // Retail Mode 5 (`0x00480e04 -> 0x00566030`): resets car damage so player can continue!
+            self.persistent_damage = VehicleDamageState::default();
+            self.sort_standings_retail();
             if let Some(service_mins) = stage.service_after_minutes {
                 self.apply_ai_service_park(service_mins);
                 self.active_service_park = Some(ServiceParkSession::from_damage_and_wear(
@@ -1565,13 +3017,19 @@ impl RallyCampaign {
             } else {
                 self.advance_stage();
             }
-            return "SUPERALLY RETIREMENT (+5:00 PENALTY) — PRESS [ENTER] FOR RALLY MENU"
+            return "HOTSEAT / SUPERALLY RETIREMENT (30:00.00 / 1800S) — PRESS [ENTER] FOR RALLY MENU"
                 .to_string();
         }
 
+        let start_stage = self.current_stage_idx;
         if let Some(player) = self.standings.iter_mut().find(|e| e.is_player) {
             player.retired = true;
             player.last_stage_time_s = 0.0;
+            for s in start_stage..player.stage_times_s.len() {
+                if player.stage_times_s[s] < 0.1 {
+                    player.stage_times_s[s] = -1.0;
+                }
+            }
         }
         // Simulate AI across the current stage and any remaining stages so final standings & WRC
         // points reflect the full rally itinerary cleanly.
@@ -1584,11 +3042,7 @@ impl RallyCampaign {
                 }
             }
         }
-        self.standings.sort_by(|a, b| {
-            a.retired
-                .cmp(&b.retired)
-                .then_with(|| a.total_time_s.total_cmp(&b.total_time_s))
-        });
+        self.sort_standings_retail();
         self.active_service_park = None;
         self.current_stage_idx = self.itinerary.len().saturating_sub(1);
         self.finalize_rally_points();
@@ -1621,15 +3075,136 @@ impl RallyCampaign {
                 0.0
             };
             let next = base + penalty_s;
+            player.rally_penalty_s += penalty_s;
             player.total_time_s = if next.is_finite() { next } else { f32::MAX };
         }
-        self.standings.sort_by(|a, b| {
-            a.retired
-                .cmp(&b.retired)
-                .then_with(|| a.total_time_s.total_cmp(&b.total_time_s))
-        });
+        self.sort_standings_retail();
         self.advance_stage();
         penalty_s
+    }
+
+    /// Stable retail 14-driver standings sort (`rbr_sse_non4gb:0x005d2a20`):
+    /// uses `STANDINGS_DNF_SENTINEL_S` (`2^32`) for retired or `<= 0.0` times, preserving roster order on ties.
+    fn sort_standings_retail(&mut self) {
+        self.standings.sort_by(|a, b| {
+            let ka = if a.retired || !a.total_time_s.is_finite() || a.total_time_s <= 0.0 {
+                STANDINGS_DNF_SENTINEL_S
+            } else {
+                a.total_time_s
+            };
+            let kb = if b.retired || !b.total_time_s.is_finite() || b.total_time_s <= 0.0 {
+                STANDINGS_DNF_SENTINEL_S
+            } else {
+                b.total_time_s
+            };
+            ka.total_cmp(&kb)
+        });
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005d0100` (`HasPriorStageDnf`): returns `true` if driver at
+    /// `standing_idx` retired (`stage_time < 0.0`) on any stage `< stage_limit`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005d0100
+    #[must_use]
+    pub fn has_prior_stage_dnf(&self, standing_idx: usize, stage_limit: usize) -> bool {
+        let Some(entry) = self.standings.get(standing_idx) else {
+            return false;
+        };
+        if self.superally_enabled && entry.is_player {
+            return false;
+        }
+        let limit = stage_limit.min(entry.stage_times_s.len());
+        entry.stage_times_s[..limit].iter().any(|&t| t < 0.0)
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005d2a20`: returns indices into `self.standings` sorted stably
+    /// ascending by either a single stage (`Some(stage_idx)`) or overall rally time (`None`),
+    /// substituting `STANDINGS_DNF_SENTINEL_S` (`4_294_967_296.0`) for retired/unrun drivers.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005d2a20
+    #[must_use]
+    pub fn sorted_standings_for_stage(&self, stage_idx: Option<usize>) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.standings.len()).collect();
+        let key = |i: usize| -> f32 {
+            let e = &self.standings[i];
+            let raw = match stage_idx {
+                Some(si) => e.stage_times_s.get(si).copied().unwrap_or(0.0),
+                None => {
+                    if e.retired && !(self.superally_enabled && e.is_player) {
+                        -1.0
+                    } else {
+                        e.total_time_s
+                    }
+                }
+            };
+            if !raw.is_finite() || raw <= 0.0 {
+                STANDINGS_DNF_SENTINEL_S
+            } else {
+                raw
+            }
+        };
+        order.sort_by(|&a, &b| key(a).total_cmp(&key(b)));
+        order
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005cfd60` + `0x005d2260`: sums championship points per
+    /// manufacturer team across all drivers belonging to that team, sorted stably descending.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cfd60, rbr_sse_non4gb:0x005d2260
+    #[must_use]
+    pub fn manufacturer_points(&self) -> Vec<(String, u32)> {
+        let mut totals: Vec<(String, u32)> = self
+            .ai_roster
+            .teams
+            .iter()
+            .enumerate()
+            .map(|(ti, t)| {
+                let pts: u32 = self
+                    .standings
+                    .iter()
+                    .filter(|s| s.team_index == Some(ti))
+                    .map(|s| s.championship_points)
+                    .sum();
+                (t.name.clone(), pts)
+            })
+            .collect();
+        totals.sort_by_key(|a| std::cmp::Reverse(a.1));
+        totals
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005d3800`: WRC reverse-seeded running order for `stage_idx`.
+    /// Stage 0 uses roster order; stages `1..` sort active drivers descending by cumulative time
+    /// (slowest active first, rally leader last; retired drivers sink to the end).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005d3800
+    #[must_use]
+    pub fn stage_running_order(&self, stage_idx: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.standings.len()).collect();
+        if stage_idx == 0 {
+            return order;
+        }
+        let key = |i: usize| -> f32 {
+            let e = &self.standings[i];
+            if e.retired && !(self.superally_enabled && e.is_player) {
+                -100_000_000.0
+            } else if e.total_time_s.is_finite() {
+                e.total_time_s
+            } else {
+                -100_000_000.0
+            }
+        };
+        order.sort_by(|&a, &b| key(b).total_cmp(&key(a)));
+        order
+    }
+
+    /// Retail `rbr_sse_non4gb:0x005cfe30` -> `0x005ccde0`: zeroes all AI car damage & hit counts
+    /// between championship rallies.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005cfe30, rbr_sse_non4gb:0x005ccde0
+    pub fn reset_ai_cars_for_next_rally(&mut self) {
+        for rt in self.ai_runtime.values_mut() {
+            rt.clear_all_parts();
+        }
     }
 
     fn finalize_rally_points(&mut self) {
@@ -1637,7 +3212,7 @@ impl RallyCampaign {
             return;
         }
         self.rally_finished = true;
-        // Award WRC championship points only to classified (non-retired) finishers.
+        // Award WRC championship points only to classified (non-retired) finishers (`0x005d2070`).
         for (rank, entry) in self
             .standings
             .iter_mut()
@@ -1650,6 +3225,41 @@ impl RallyCampaign {
                 .championship_points
                 .entry(entry.driver_name.clone())
                 .or_insert(0) += pts;
+        }
+        // Post-rally team sponsor & budget evaluation (`0x005d23d0` + `0x005d6df0`).
+        let classified_count = self.standings.iter().filter(|e| !e.retired).count();
+        let mut team_scores = vec![0i32; self.ai_team_budgets.len()];
+        let mut classified_rank = 0usize;
+        for entry in &self.standings {
+            let score = if entry.retired {
+                -40
+            } else {
+                let r = classified_rank;
+                classified_rank += 1;
+                let from_end = classified_count.saturating_sub(1 + r);
+                match r {
+                    0 => 200,
+                    1 => 100,
+                    2 => 75,
+                    3 => 30,
+                    _ => match from_end {
+                        0 => -50,
+                        1 => -20,
+                        2 => -10,
+                        _ => 0,
+                    },
+                }
+            };
+            if let Some(ti) = entry.team_index
+                && let Some(slot) = team_scores.get_mut(ti)
+            {
+                *slot += score;
+            }
+        }
+        for (ti, tb) in self.ai_team_budgets.iter_mut().enumerate() {
+            let h = simple_str_hash(&tb.team_name)
+                .wrapping_add((self.rally_index as u32).wrapping_mul(0x9e37_79b9));
+            tb.update_post_rally_budget(team_scores[ti], (h >> 16) & 0x7fff);
         }
     }
 
@@ -1799,6 +3409,10 @@ pub struct HotseatDriver {
     pub is_richard_burns_par: bool,
     /// True when the driver retired / DNF on this round (`RBR!0x0048086a`).
     pub retired: bool,
+    /// Retail Mode 4 checkpoint splits `[cp1, cp2]` (`600.0` / `1200.0` fallback on retirement, `0x0048095c`).
+    pub splits_s: [f32; 2],
+    /// Retail Mode 4 retired-stage penalty recorded alongside `retired = true` (`1800.0 s`, `0x0048095c`).
+    pub retired_penalty_s: f32,
 }
 
 /// Turn-based Hotseat / Richard Burns Challenge (RBC) session tracker.
@@ -1845,6 +3459,8 @@ impl HotseatSession {
                 penalties_s: 0.0,
                 is_richard_burns_par: false,
                 retired: false,
+                splits_s: [0.0; 2],
+                retired_penalty_s: 0.0,
             })
             .collect();
         Self {
@@ -1881,6 +3497,8 @@ impl HotseatSession {
                 penalties_s: 0.0,
                 is_richard_burns_par: false,
                 retired: false,
+                splits_s: [0.0; 2],
+                retired_penalty_s: 0.0,
             },
             HotseatDriver {
                 name: "RICHARD BURNS (RBC)".to_string(),
@@ -1889,6 +3507,8 @@ impl HotseatSession {
                 penalties_s: 0.0,
                 is_richard_burns_par: true,
                 retired: false,
+                splits_s: [0.0; 2],
+                retired_penalty_s: 0.0,
             },
         ];
         Self {
@@ -1970,9 +3590,23 @@ impl HotseatSession {
         }
     }
 
-    /// Records a DNF retirement for the active Hotseat / RBC driver (`RBR!0x0048086a`) and
+    /// Records a DNF retirement for the active Hotseat / RBC driver (`RBR!0x0048095c`) and
     /// advances the turn to the next human driver (or completes the round).
     pub fn record_active_driver_retirement(&mut self) -> String {
+        self.record_active_driver_retirement_with_splits(None, None)
+    }
+
+    /// Retail Mode 4 HotSeat retirement with optional recorded checkpoint splits
+    /// (`rbr_sse_non4gb:0x0048095c..0x004809ff`, `0x00568770`): sets `retired = true`,
+    /// `retired_penalty_s = 1800.0`, `splits_s = [cp1>0?cp1:600.0, cp2>0?cp2:1200.0]`, and enforces
+    /// the retail winner gate `time < 1800.0` (`0x0056880b`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0048095c, rbr_sse_non4gb:0x00568770
+    pub fn record_active_driver_retirement_with_splits(
+        &mut self,
+        split1_s: Option<f32>,
+        split2_s: Option<f32>,
+    ) -> String {
         if self.round_complete {
             return if self.mode == HotseatMode::RbcChallenge {
                 "RBC SESSION ALREADY COMPLETE".to_string()
@@ -1981,9 +3615,17 @@ impl HotseatSession {
             };
         }
         let driver_name = self.active_driver_name().to_string();
+        let s1 = split1_s
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(HOTSEAT_FALLBACK_SPLIT1_S);
+        let s2 = split2_s
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(HOTSEAT_FALLBACK_SPLIT2_S);
         if let Some(d) = self.drivers.get_mut(self.active_driver_idx) {
             d.retired = true;
             d.last_stage_time_s = None;
+            d.splits_s = [s1, s2];
+            d.retired_penalty_s = HOTSEAT_RETIRED_STAGE_TIME_S;
         }
         let mut next = self.active_driver_idx + 1;
         while next < self.drivers.len() && self.drivers[next].is_richard_burns_par {
@@ -1995,7 +3637,11 @@ impl HotseatSession {
                 format!("RBC DNF: {driver_name} RETIRED")
             } else {
                 let leader = self.sorted_standings();
-                if let Some(win) = leader.first().filter(|d| !d.retired && d.last_stage_time_s.is_some()) {
+                if let Some(win) = leader.first().filter(|d| {
+                    !d.retired
+                        && d.last_stage_time_s
+                            .is_some_and(|t| t < HOTSEAT_RETIRED_STAGE_TIME_S)
+                }) {
                     format!(
                         "{driver_name} DNF — HOTSEAT WINNER: {} ({})",
                         win.name,
@@ -2594,7 +4240,7 @@ mod tests {
     #[test]
     fn service_park_repairs_starter_rims_topmount_rf_by_pid_and_per_corner_tyre_brake_wear() {
         // Synthetic repair.ini reproducing shipped retail quirks:
-        // - `battery` (`34`) and `starter` (`33`) for `RepairChannel::Starter` (billed once)
+        // - `battery` (`34`, CBatteryDamage) and `starter` (`33`, CStarterDamage) as distinct retail channels
         // - `wheel_RF` (`115 -> 125`) and `tyre_RF` (`116 -> 126`) with `0.0/0.0` durations (`-> 75 s`)
         // - `TopMountLF` typo name on `pid=130` (RF!) resolved authoritatively by `physics_id`
         // - `brakepadLF` (`109`) & `brakepadRF` (`129`) per-corner brake pad items
@@ -2616,7 +4262,8 @@ mod tests {
             starter_health: 0.35,
             ..VehicleDamageState::default()
         };
-        dmg.rim_quadrant_damage[1][2] = 0.60; // RF bent rim
+        // NGP `0x1005fc10` averages all 8 rim floats (4 radial + 4 axial); mean = 4*0.60/8 = 0.30 -> tier 1!
+        dmg.rim_quadrant_damage[1] = [0.60; 4]; // RF bent rim
         dmg.top_mount_damage[1] = 0.55; // RF top mount (despite typo name `TopMountLF` on pid 130!)
 
         let mut wear = StageWearState::default();
@@ -2808,5 +4455,358 @@ mod tests {
             mistake_count >= 15,
             "M10: retail direct mistake_table wet lookup across 60 drivers should yield >=15 mistakes, got {mistake_count}"
         );
+    }
+
+    #[test]
+    fn bundle2_service_park_ngp_floor_vs_vanilla_ceil_boundaries() {
+        let cases = [
+            (0.0_f32, 0.0_f32, 0.0_f32),
+            (1.0, 0.0, 10.0),
+            (59.9, 0.0, 10.0),
+            (60.0, 10.0, 10.0),
+            (60.1, 10.0, 20.0),
+            (120.0, 20.0, 20.0),
+            (120.1, 20.0, 30.0),
+        ];
+        for (overtime_s, expected_ngp, expected_vanilla) in cases {
+            assert_eq!(
+                ServiceOvertimeRule::NgpFloor.compute_penalty_s(overtime_s),
+                expected_ngp,
+                "NGP floor (`0x100e5780`) mismatch at overtime={overtime_s}s"
+            );
+            assert_eq!(
+                ServiceOvertimeRule::VanillaCeil.compute_penalty_s(overtime_s),
+                expected_vanilla,
+                "Vanilla ceil (`0x005cf330`) mismatch at overtime={overtime_s}s"
+            );
+        }
+    }
+
+    #[test]
+    fn bundle2_service_park_order_pruning_manadv_and_live_30x_progression() {
+        let tree_src = br#"
+        2
+        {
+            -1
+            5
+            root_engine
+            60.0
+            0.0
+            0.0
+            60.0
+            0.0
+            0.0
+            {
+                10
+                9
+                radiator
+                100.0
+                0.0
+                0.0
+                100.0
+                0.0
+                0.0
+            }
+            {
+                20
+                8
+                turbo
+                80.0
+                0.0
+                0.0
+                80.0
+                0.0
+                0.0
+            }
+        }
+        {
+            29
+            2
+            bodywork
+            40.0
+            0.0
+            0.0
+            40.0
+            0.0
+            0.0
+        }
+        "#;
+        let tree = rbr_formats::season::RepairPartTree::parse_bytes(tree_src).unwrap();
+        let dmg = VehicleDamageState {
+            radiator_damage: 0.30, // tier 4 -> priority = 10 * 9 = 90 (>= 80, kept by SP_MANADV)
+            turbo_damage: 0.50,    // tier 3 -> priority = 6 * 8 = 48 (< 80, dropped by SP_MANADV)
+            deform_zones: [0.60; 64], // tier 3 -> priority = 6 * 2 = 12 (< 80, dropped by SP_MANADV)
+            ..VehicleDamageState::default()
+        };
+
+        let mut sp = ServiceParkSession::from_damage_and_wear(
+            "Service Park Live".into(),
+            1,
+            Some(&tree),
+            &dmg,
+            &StageWearState::default(),
+            5, // 300 s allowed
+            2, // `1.50x` skill (`REPAIR_SKILL_MULTIPLIERS[2]`)
+            1, // NGP `crew-1=0 -> 0.525x`; total mult = `0.7875`
+        );
+        // `SP_MANADV` (`0x005b19c0` + `0x005b0320` + NGP-fixed `0x005b0c90`):
+        // Radiator = `200 * 0.7875 = 157.5 s`, turbo = `160 * 0.7875 = 126.0 s`, bodywork = `63.0 s`.
+        // With 180 s budget, `turbo` (P48) and `bodywork` (P12) are dropped while `radiator` (P90 >= 80) stays!
+        sp.allowed_minutes = 3; // 180 s budget
+        sp.remaining_s = 180.0;
+        let kept = sp.apply_mechanics_advice();
+        assert_eq!(kept, 1, "SP_MANADV must drop low-priority (<80) parts exceeding budget");
+        let rad_item = sp.items.iter().find(|it| it.part_name == "radiator").unwrap();
+        let turbo_item = sp.items.iter().find(|it| it.part_name == "turbo").unwrap();
+        let body_item = sp.items.iter().find(|it| it.part_name == "bodywork").unwrap();
+        assert!(rad_item.selected);
+        assert_eq!(rad_item.priority_score, 90);
+        assert!(!turbo_item.selected);
+        assert_eq!(turbo_item.priority_score, 48);
+        assert!(!body_item.selected);
+        assert_eq!(body_item.priority_score, 12);
+
+        // Order pruning (`0x005b13d0`) + split-on-deselect (`0x005b1900`):
+        // 1st `remove_or_split_order(turbo)` splits parent `root_engine` into `[radiator, turbo]`;
+        // 2nd `remove_or_split_order(turbo)` removes leaf `turbo`, leaving `[radiator]`.
+        let root_idx = sp.tree_nodes.iter().position(|n| n.part_name == "root_engine").unwrap();
+        let rad_idx = sp.tree_nodes.iter().position(|n| n.part_name == "radiator").unwrap();
+        let turbo_idx = sp.tree_nodes.iter().position(|n| n.part_name == "turbo").unwrap();
+        sp.add_order_and_prune(root_idx);
+        assert!(sp.order_roots.contains(&root_idx));
+        assert!(!sp.order_roots.contains(&rad_idx), "parent order must prune covered child");
+        sp.remove_or_split_order(turbo_idx);
+        assert!(!sp.order_roots.contains(&root_idx), "1st remove splits covering parent order");
+        assert!(sp.order_roots.contains(&rad_idx) && sp.order_roots.contains(&turbo_idx));
+        sp.remove_or_split_order(turbo_idx);
+        assert!(!sp.order_roots.contains(&turbo_idx), "2nd remove deselects leaf turbo");
+        assert!(sp.order_roots.contains(&rad_idx));
+
+        // Live 30x progression (`0x005afe30` + `0x005b1640` + `0x005b06f0`/`0x005b0820`):
+        // Radiator actual unmount = 78.75 s, actual mount = 78.75 s (total 157.5 s).
+        sp.start_repairs();
+        assert!(sp.repair_in_progress);
+        assert_eq!(sp.time_scale, 30.0);
+        // Step 1.0 real s (= 30.0 service s < 78.75 s): Unmounting!
+        assert!(!sp.tick(1.0));
+        assert_eq!(sp.tree_nodes[rad_idx].phase, RepairNodePhase::Unmounting);
+        assert!((sp.remaining_s - 150.0).abs() < 1e-3);
+        // Step 2.0 more real s (= 60.0 service s, total 90.0 s > 78.75 s): Mounting!
+        assert!(!sp.tick(2.0));
+        assert_eq!(sp.tree_nodes[rad_idx].phase, RepairNodePhase::Mounting);
+        // Fast-forward (`0x005c5920` + `0x005b11c0`) finishes remaining `157.5 - 90.0 = 67.5 s` -> Done!
+        let rem_ff = sp.fast_forward();
+        assert!((rem_ff - 67.5).abs() < 1e-2);
+        assert_eq!(sp.tree_nodes[rad_idx].phase, RepairNodePhase::Done);
+        assert!(sp.all_orders_done());
+        assert_eq!(sp.overtime_penalty_s(), 0.0, "157.5 s <= 180 s allowed -> zero overtime");
+    }
+
+    #[test]
+    fn bundle2_season_mode3_vs_hotseat_mode4_mode5_standings_and_export() {
+        let rally = SeasonRally {
+            name: "Britain".to_string(),
+            setup: SeasonRallySetup::default(),
+            stages: (0..3)
+                .map(|i| SeasonStageSlot {
+                    season_tier: 1,
+                    stage_index: i as u8,
+                    stage_id: 41 + i,
+                    hour: 9 + i as u8,
+                    minute: 0,
+                    time_of_day: 0,
+                    tint_set: 0,
+                })
+                .collect(),
+        };
+        let roster = AiDriverRoster {
+            drivers: vec![
+                AiDriverProfile {
+                    name: "AI One".to_string(),
+                    codriver: "Co1".to_string(),
+                    photo_id: 0,
+                    technique: 5,
+                    temperament: 2,
+                    gravel_skill: 5,
+                    tarmac_skill: 5,
+                    snow_skill: 5,
+                    wet_skill: 5,
+                    speed: 5,
+                    endurance: 5,
+                    physical_condition: 9,
+                    history_string_id: 0,
+                    nationality: 0,
+                },
+                AiDriverProfile {
+                    name: "AI Two".to_string(),
+                    codriver: "Co2".to_string(),
+                    photo_id: 1,
+                    technique: 4,
+                    temperament: 2,
+                    gravel_skill: 4,
+                    tarmac_skill: 4,
+                    snow_skill: 4,
+                    wet_skill: 4,
+                    speed: 4,
+                    endurance: 4,
+                    physical_condition: 9,
+                    history_string_id: 0,
+                    nationality: 0,
+                },
+            ],
+            teams: vec![rbr_formats::season::AiTeamProfile {
+                name: "Subaru World Rally Team".to_string(),
+                budget: 5,
+                manager_style: 1,
+                mechanics_count: 6,
+                engineering_skill: 5,
+                tech_specialities: vec![],
+                tech_difficulties: vec![],
+                history_string_id: 0,
+                manager_nationality: 3,
+                manager_name: "Manager".to_string(),
+            }],
+            cars: vec![rbr_formats::season::AiCarProfile {
+                car_id: Some(0),
+                name: "Impreza WRC".to_string(),
+                control: 5,
+                power: 5,
+                handling: 5,
+                durability: 5,
+            }],
+        };
+
+        // 1. Mode 3 (Season Championship): finishing SS1 with undrivable car records SS1 then retires SS2.. (`0x00480bb9 -> 0x005d0960`).
+        let mut mode3 = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            1,
+            &GameCatalog::default(),
+            &StageParTimes::default(),
+            roster.clone(),
+            "Player",
+        );
+        let dead_car = VehicleDamageState {
+            engine_alive: false,
+            ..VehicleDamageState::default()
+        };
+        mode3.record_player_stage_finish(180.0, 0.0, dead_car, None);
+        assert!(mode3.rally_finished, "Mode 3 undrivable finish on SS1 must retire rally starting SS2");
+        let p_idx = mode3.standings.iter().position(|s| s.is_player).unwrap();
+        assert!(mode3.standings[p_idx].retired);
+        assert_eq!(mode3.standings[p_idx].stage_times_s[0], 180.0);
+        assert_eq!(mode3.standings[p_idx].stage_times_s[1], -1.0);
+        assert!(!mode3.has_prior_stage_dnf(p_idx, 1));
+        assert!(mode3.has_prior_stage_dnf(p_idx, 2));
+        assert_eq!(mode3.standings[p_idx].championship_points, 0);
+        let mfg = mode3.manufacturer_points();
+        assert_eq!(mfg.len(), 1);
+        assert!(mfg[0].1 >= 10, "classified AI team must accumulate manufacturer points");
+        let sorted_s0 = mode3.sorted_standings_for_stage(Some(0));
+        assert_eq!(sorted_s0.len(), 3);
+
+        // 2. Mode 5 (HotSeat Multi-Stage, `superally_enabled = true`): retirement writes 1800.0 s + 600/1200 fallback splits + resets car damage!
+        let mut mode5 = RallyCampaign::from_season_rally(
+            &rally,
+            0,
+            6,
+            1,
+            &GameCatalog::default(),
+            &StageParTimes::default(),
+            roster,
+            "Player",
+        );
+        mode5.superally_enabled = true;
+        let _msg = mode5.record_player_retirement_with_wear_and_splits(
+            dead_car,
+            StageWearState::default(),
+            None,
+            Some(95.0),
+            None,
+        );
+        assert!(!mode5.rally_finished, "Mode 5 HotSeat retirement must continue rally");
+        assert!(
+            mode5.persistent_damage.is_car_drivable(),
+            "0x00566030: Mode 5 retirement must reset player car damage"
+        );
+        let p5 = mode5.standings.iter().find(|s| s.is_player).unwrap();
+        assert!(!p5.retired);
+        assert_eq!(p5.stage_times_s[0], HOTSEAT_RETIRED_STAGE_TIME_S);
+        assert_eq!(p5.stage_splits_s[0][0], 95.0);
+        assert_eq!(p5.stage_splits_s[0][1], HOTSEAT_FALLBACK_SPLIT2_S);
+        let run_order = mode5.stage_running_order(1);
+        assert!(
+            mode5.standings[run_order[0]].is_player,
+            "0x005d3800: slowest active driver (1800s) must run first in WRC reverse order"
+        );
+
+        // 3. Mode 4 (`HotseatSession` Single Stage): 1800.0 s + 600/1200 fallback splits + `< 1800.0` winner gate.
+        let mut hs = HotseatSession::new_hotseat(
+            "Maps/track-41_M".into(),
+            "Harwood".into(),
+            "dry".into(),
+            vec!["P1".into(), "P2".into()],
+        );
+        let _ = hs.record_active_driver_retirement_with_splits(None, None);
+        assert!(hs.drivers[0].retired);
+        assert_eq!(hs.drivers[0].retired_penalty_s, 1800.0);
+        assert_eq!(hs.drivers[0].splits_s, [600.0, 1200.0]);
+        let msg2 = hs.record_active_driver_retirement_with_splits(Some(110.0), Some(240.0));
+        assert!(msg2.contains("ALL DRIVERS RETIRED"));
+        assert_eq!(hs.drivers[1].splits_s, [110.0, 240.0]);
+
+        // 4. `export_stage_times_txt` (`0x005650e0`): CRLF header + append mode.
+        let tmp = std::env::temp_dir().join(format!("rbr_times_b2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let p = export_stage_times_txt(&tmp, 41, 2, 61.5, 125.0, 198.25, true).unwrap();
+        let _ = export_stage_times_txt(&tmp, 41, 3, 62.0, 126.0, 201.0, true).unwrap();
+        let body = fs::read_to_string(&p).unwrap();
+        assert!(body.starts_with("Car\tCHK1\tCHK2\tFINISH\r\n"));
+        assert_eq!(body.lines().count(), 3);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bundle2_ai_part_escalation_injury_machine_and_service_park_0x5c9f80() {
+        let cfg = AiSimConfig::default();
+        let mut rt = AiDriverRuntimeState::default();
+
+        // `0x005ccf80`: Light blow_limit = 2 -> hits 1 & 2 stay tier 1; hit 3 escalates to tier 2!
+        assert!(!rt.apply_part_damage(&cfg, 4, 1, 4, 0));
+        assert_eq!((rt.part_damage[4], rt.part_hit_count[4]), (1, 1));
+        assert!(!rt.apply_part_damage(&cfg, 4, 1, 4, 0));
+        assert_eq!((rt.part_damage[4], rt.part_hit_count[4]), (1, 2));
+        assert!(!rt.apply_part_damage(&cfg, 4, 1, 4, 0));
+        assert_eq!((rt.part_damage[4], rt.part_hit_count[4]), (2, 1));
+        // Jump to Severe (3), then heavy breakdown roll (`100 - 4*10 = 60%`): roll 59 -> Terminal (4, DNF)!
+        assert!(!rt.apply_part_damage(&cfg, 4, 3, 4, 99));
+        assert_eq!(rt.part_damage[4], 3);
+        assert!(!rt.apply_part_damage(&cfg, 4, 3, 4, 60)); // 60 < 60 is false
+        assert!(rt.apply_part_damage(&cfg, 4, 3, 4, 59)); // 59 < 60 -> Terminal!
+        assert_eq!(rt.part_damage[4], 4);
+
+        // `0x005cd370` (`GetEffectiveTechnique` retail quirk: `7 -> base`!), `0x005cd410` (`Endurance`),
+        // `0x005cd340` (CoDriver shift), `0x005cd6c0` vs `0x005cd7b0` (CoDriver lvl 2 gets dur 3!).
+        rt.driver_injury = 6;
+        assert_eq!(rt.effective_technique(4), 2);
+        assert_eq!(rt.effective_endurance(4), 3);
+        rt.driver_injury = 7;
+        assert_eq!(rt.effective_technique(4), 4, "0x005cd370 retail quirk: injury 7 returns base");
+        assert_eq!(rt.effective_endurance(4), 2);
+
+        rt.driver_injury = 0;
+        rt.codriver_injury = 0;
+        // roll = (11 % 20) + 1 + (0 - 3) = 9 -> lookup_codriver_injury(9) = 2 (threshold 11 >= 9) -> dur 3!
+        let _ = rt.roll_codriver_injury(&cfg, 3, 0, 11, 99);
+        assert_eq!(rt.codriver_injury, 2);
+        assert_eq!(rt.codriver_injury_duration, 3, "0x005cd7b0: CoDriver lvl 2 must get dur 3");
+        assert_eq!(rt.codriver_check_val_shift(), 1);
+        // `0x005cd230` stage-start tick preserves `dur == 3` across stages!
+        rt.stage_start_tick();
+        assert_eq!(rt.codriver_injury, 2);
+
+        // `0x005c9ec0`: Engine (pid 4: val=15, time=20), eng=5, mech=6 -> cost=14, time=14 min.
+        assert_eq!(compute_ai_part_repair_cost_and_time(&cfg, 4, 5, 6), (14, 14));
     }
 }

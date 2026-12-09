@@ -58,6 +58,23 @@ impl LocaleCode {
         }
     }
 
+    /// Three-letter `Audio/RS/<Dir>/` folder name inside `audio.dat` (`rbr_sse_non4gb:0x004b8030`:
+    /// `0->"Eng", 1->"Fre", 2->"Ger", 3->"Spa", 4->"Ita", 5->"Czh", 6->"Pol"`, RSF `rus` -> `"Eng"`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004b8030
+    #[must_use]
+    pub const fn speech_rs_dir(self) -> &'static str {
+        match self {
+            Self::Eng | Self::Rus => "Eng",
+            Self::Cze => "Czh",
+            Self::Fre => "Fre",
+            Self::Ger => "Ger",
+            Self::Ita => "Ita",
+            Self::Pol => "Pol",
+            Self::Spa => "Spa",
+        }
+    }
+
     /// Native autonym displayed in the `[5] CONTROLS` language selector.
     #[must_use]
     pub const fn native_label(self) -> &'static str {

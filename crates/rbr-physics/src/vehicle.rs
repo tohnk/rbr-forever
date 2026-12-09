@@ -724,6 +724,42 @@ impl StageWearState {
             .clamp(0.0, 1.0)
     }
 
+    /// Exact NGP 8-segment mean tyre tread wear for one corner (`ngp_dll:0x1005c740`: `sum * 0.125`).
+    ///
+    /// Provenance: ngp_dll:0x1005c740
+    #[must_use]
+    pub fn tyre_mean_wear_01(&self, corner: usize) -> f32 {
+        if corner >= 4 {
+            return 0.0;
+        }
+        let sum: f64 = self.tyre_sector_wear[corner]
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| f64::from(v.clamp(0.0, 1.0)))
+            .sum();
+        ((sum * 0.125) as f32).clamp(0.0, 1.0)
+    }
+
+    /// Exact NGP `CTyreDamage::vfn_00` discrete 5-tier severity (`0..=4`) for one corner
+    /// (`ngp_dll:0x10063ab0` -> `0x1005c740` + `0x100624c0` over `[0.2, 0.4, 0.6, 0.8, 1.0]`).
+    ///
+    /// Provenance: ngp_dll:0x10063ab0, ngp_dll:0x1005c740, ngp_dll:0x100624c0
+    #[must_use]
+    pub fn tyre_severity_tier(&self, corner: usize) -> u8 {
+        crate::drivetrain::ngp_classify_5tier(self.tyre_mean_wear_01(corner))
+    }
+
+    /// Exact NGP `CTyreDamage::vfn_01` repair (`ngp_dll:0x10063b70` -> `0x1005c8f0`: broadcasts
+    /// `0.0` across all 8 radial tread wear floats for `corner`).
+    ///
+    /// Provenance: ngp_dll:0x10063b70, ngp_dll:0x1005c8f0
+    pub fn reset_tyre_corner(&mut self, corner: usize) {
+        if corner < 4 {
+            self.tyre_sector_wear[corner] = [0.0; 8];
+        }
+    }
+
     /// `true` when both tyre tread wear and brake pad wear are effectively zero.
     #[must_use]
     pub fn is_fresh(&self) -> bool {
@@ -4943,5 +4979,25 @@ mod snapshot_tests {
                 < 1e-3,
             "0x1005f920 visual_contact_point_phys shift mismatch"
         );
+    }
+
+    #[test]
+    fn bundle2_ngp_tyre_8seg_mean_5tier_and_reset() {
+        let mut wear = StageWearState::default();
+        wear.tyre_sector_wear[0] = [0.20; 8];
+        assert_eq!(wear.tyre_severity_tier(0), 0, "0x100624c0: <= 0.20 -> tier 0");
+        wear.tyre_sector_wear[0] = [0.40; 8];
+        assert_eq!(wear.tyre_severity_tier(0), 1, "0x100624c0: <= 0.40 -> tier 1");
+        wear.tyre_sector_wear[1] = [0.60; 8];
+        assert_eq!(wear.tyre_severity_tier(1), 2, "0x100624c0: <= 0.60 -> tier 2");
+        wear.tyre_sector_wear[2] = [0.80; 8];
+        assert_eq!(wear.tyre_severity_tier(2), 3, "0x100624c0: <= 0.80 -> tier 3");
+        wear.tyre_sector_wear[3] = [0.95; 8];
+        assert_eq!(wear.tyre_severity_tier(3), 4, "0x100624c0: > 0.80 -> tier 4");
+
+        // `ngp_dll:0x10063b70 -> 0x1005c8f0` zeroes only the targeted corner's 8 tread sectors.
+        wear.reset_tyre_corner(3);
+        assert_eq!(wear.tyre_severity_tier(3), 0);
+        assert_eq!(wear.tyre_severity_tier(2), 3);
     }
 }

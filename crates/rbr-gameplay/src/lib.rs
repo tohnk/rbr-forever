@@ -43,17 +43,26 @@ pub use practice::{
 };
 pub use rbr_formats::fidelity::FidelityMode;
 pub use rally::{
-    AI_FALSE_START_PENALTIES_S, AiBulletinKind, AiStageBulletin, CHAMPIONSHIP_POINTS,
-    HotseatDriver, HotseatMode, HotseatSession, RallyCampaign, RallyStageEntry,
-    SERVICE_OVERNIGHT_MINUTES, SERVICE_OVERTIME_PENALTY_PER_MIN_S, SERVICE_PRE_RALLY_MINUTES,
-    SERVICE_SHORT_MINUTES, ServiceParkSession, ServiceRepairItem, StandingEntry,
-    retail_ai_par_multiplier, retail_service_after_minutes, synthesize_stage_par_time_s,
+    AI_FALSE_START_PENALTIES_S, AiBulletinKind, AiDriverRuntimeState, AiStageBulletin,
+    AiTeamBudgetState, CHAMPIONSHIP_POINTS, HOTSEAT_FALLBACK_SPLIT1_S, HOTSEAT_FALLBACK_SPLIT2_S,
+    HOTSEAT_RETIRED_STAGE_TIME_S, HotseatDriver, HotseatMode, HotseatSession, RallyCampaign,
+    RallyStageEntry, RepairNodePhase, SERVICE_OVERNIGHT_MINUTES,
+    SERVICE_OVERTIME_PENALTY_PER_MIN_S, SERVICE_PRE_RALLY_MINUTES, SERVICE_SHORT_MINUTES,
+    STANDINGS_DNF_SENTINEL_S, ServiceOvertimeRule, ServiceParkSession, ServiceRepairItem,
+    ServiceRepairTreeNode, StandingEntry, compute_ai_part_repair_cost_and_time,
+    export_stage_times_txt, retail_ai_par_multiplier, retail_service_after_minutes,
+    synthesize_stage_par_time_s,
 };
 pub use replay_session::{
     ReplayPlayer, ReplayPose, ReplayRecorder, ReplayResetKind, ReplayTimelineSummary,
     analyze_replay_timeline,
 };
-pub use school::{RallySchoolCurriculum, RallySchoolLesson, SchoolMedal, SchoolTriggerSession};
+pub use school::{
+    RallySchoolCurriculum, RallySchoolLesson, SCHOOL_ALL_GOLD_CAR_SLOT, SCHOOL_OOB_FAULT_KEYS,
+    SCHOOL_STAGE_UNLOCKS, SchoolCriterionStatus, SchoolDiplomaTrack, SchoolGateScoreRow,
+    SchoolMedal, SchoolPassOutcome, SchoolPostRunReport, SchoolSpeedCoachingKind,
+    SchoolSpeedZoneScoreRow, SchoolTriggerSession,
+};
 pub use stage_loop::{
     BannerKind, CALL_FOR_HELP_COOLDOWN_S, CALL_FOR_HELP_MAX_SPEED_MPS,
     CALL_FOR_HELP_MIN_RACE_TIME_S, CALL_FOR_HELP_PENALTY_S, CallForHelpGroundProbe,
