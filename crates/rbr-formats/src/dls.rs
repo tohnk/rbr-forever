@@ -762,12 +762,28 @@ pub struct DlsSphere {
     pub radius: f32,
 }
 
-/// One particle emitter entry from section 4 (`local_40`, `FUN_005e96f0`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One particle emitter entry from section 4 (`local_40`, `RBR!0x005e96f0`, `0x005e94f3`).
+///
+/// Provenance: rbr_sse_non4gb:0x005e96f0, rbr_sse_non4gb:0x005e9490
+#[derive(Debug, Clone, PartialEq)]
 pub struct DlsParticleEmitter {
     pub name: String,
     pub dummy_id: u32,
-    pub flags: u32,
+    /// Squared camera activation distance in `m^2` (`RBR!0x005e980d` / `0x005e94f3`: e.g. `10000.0`
+    /// = `100 m` for `Chimney`, `90000.0` = `300 m` for `Chimney_Smoke`).
+    pub max_dist_sq: f32,
+}
+
+impl DlsParticleEmitter {
+    /// Camera activation radius in meters (`sqrt(max_dist_sq)`).
+    #[must_use]
+    pub fn max_distance_m(&self) -> f32 {
+        if self.max_dist_sq.is_finite() {
+            self.max_dist_sq.max(0.0).sqrt()
+        } else {
+            0.0
+        }
+    }
 }
 
 /// One sound/ambient/flyby emitter record from section 5 (`section_offsets[5]`, 28 bytes on disk,
@@ -1881,11 +1897,11 @@ impl DlsFile {
             for _ in 0..count {
                 let name_off = er.read_u32()?;
                 let dummy_id = er.read_u32()?;
-                let flags = er.read_u32()?;
+                let max_dist_sq = er.read_f32()?;
                 particle_emitters.push(DlsParticleEmitter {
                     name: read_pool_str(name_off)?,
                     dummy_id,
-                    flags,
+                    max_dist_sq,
                 });
             }
         }
@@ -3389,5 +3405,29 @@ mod tests {
         assert_eq!(b1.school_exercise().unwrap().instructor_cues[0].clip_ids, vec![299, 300]);
         let b2 = DlsFile::parse(&std::fs::read(maps.join("track-87_M.dls")).unwrap()).unwrap();
         assert_eq!(b2.school_exercise().unwrap().instructor_cues[0].clip_ids, vec![305, 306]);
+    }
+
+    #[test]
+    fn bundle4_fix_dls_section4_particle_emitter_max_dist_sq_f32() {
+        let maps = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+        if !maps.is_dir() {
+            return;
+        }
+        // `track-10_O.dls`: 5 `Chimney` emitters at `max_dist_sq = 10000.0` (100 m).
+        let t10 = DlsFile::parse(&std::fs::read(maps.join("track-10_O.dls")).unwrap()).unwrap();
+        assert_eq!(t10.particle_emitters.len(), 5);
+        for em in &t10.particle_emitters {
+            assert_eq!(em.name, "Chimney");
+            assert!((em.max_dist_sq - 10_000.0).abs() < 1e-3);
+            assert!((em.max_distance_m() - 100.0).abs() < 1e-3);
+        }
+        // `track-41_M.dls`: 18 `Chimney_Smoke` emitters at `max_dist_sq = 90000.0` (300 m).
+        let t41 = DlsFile::parse(&std::fs::read(maps.join("track-41_M.dls")).unwrap()).unwrap();
+        assert_eq!(t41.particle_emitters.len(), 18);
+        for em in &t41.particle_emitters {
+            assert_eq!(em.name, "Chimney_Smoke");
+            assert!((em.max_dist_sq - 90_000.0).abs() < 1e-3);
+            assert!((em.max_distance_m() - 300.0).abs() < 1e-3);
+        }
     }
 }
