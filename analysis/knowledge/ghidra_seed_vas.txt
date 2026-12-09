@@ -34,7 +34,7 @@ rbr_sse_non4gb 0x004ed160 func bundle1 # CCarDamageHandler case 25 callback (oil
 rbr_sse_non4gb 0x004ed200 func bundle1 # CCarDamageHandler case 27 callback (mounted panel 2-stage loosen/detach, unscales)
 rbr_sse_non4gb 0x004ed2f0 func bundle1 # CCarDamageHandler case 9 callback (no-op stub)
 rbr_sse_non4gb 0x004ed300 func bundle1 # CCarDamageHandler case 12 callback (no-op stub bound to zone 10)
-rbr_sse_non4gb 0x004ef450 func bundle1 # CCarDamageHandler::InitCatastrophicWeights (sets 0.5 default + 11 zones=1.0)
+rbr_sse_non4gb 0x004ef450 internal bundle1 # Internal loop head inside rbr_car_damage_handler_ctor (0x004ef410), not a standalone function entry
 rbr_sse_non4gb 0x004ef5f0 func bundle1 # CCarDamageHandler case 2 callback (sequential gear actuator break + speech 8 + ring 0x02)
 rbr_sse_non4gb 0x004ef898 jtab bundle1 # 29-entry switch jump table inside rbr_car_damage_zone_bind_component_by_id (0x004ef720)
 
@@ -56,7 +56,7 @@ ngp_dll        0x1009e150 func bundle2 # CreateProxy proxy vtable 0x10161c74[2] 
 # ==============================================================================
 # Stage 1D Bundle 2 — Season, HotSeat & AI Simulator (20 VAs)
 # ==============================================================================
-rbr_sse_non4gb 0x005ae080 func bundle2 # Rally summary grid renderer helper (inside 0x005ade80 UI cluster; calls 0x005d2a20, 0x005d0100)
+rbr_sse_non4gb 0x005ae080 internal bundle2 # Mid-instruction inside FUN_005ade80 (0x005ade80..0x005ae3ee), not a standalone function entry
 rbr_sse_non4gb 0x005c8a20 func bundle2 # CAIData::LoadAccidentStringsForRally(filename, rally_idx) (called by 0x005ca740 for 6 rallies)
 rbr_sse_non4gb 0x005c8ae0 func bundle2 # CAIData::ResetDriversFromTemplate (0xd4 stride memcpy)
 rbr_sse_non4gb 0x005c8b10 func bundle2 # CAIData::ResetTeamsFromTemplate (0xe8 stride memcpy)
@@ -186,13 +186,13 @@ rbr_sse_non4gb 0x004cb5b0 func     bundle4 # CInputManager::SaveActionMap (8 B t
 # ==============================================================================
 # Post-Bundle-4 Unified Parity Audit — Newly Discovered Unindexed VAs (22 VAs)
 # ==============================================================================
-rbr_sse_non4gb 0x005e2a30 func     post_b4 # Skidmark frame dt store into [esi+0x94] (proves preset[+0x24] is seconds)
+rbr_sse_non4gb 0x005e2a30 internal post_b4 # Mid-function store into [esi+0x94] inside rbr_weather_particle_emitter_update (0x005e2850), not a standalone entry
 rbr_sse_non4gb 0x005e3050 func     post_b4 # rbr_particle_system_on_tire_particles true entry (not mid-body 0x005e30d0)
 rbr_sse_non4gb 0x005f2080 func     post_b4 # CParticleEffectBugSplash::Init (vt 0x0074eff4, 4 RGBA palette colors)
 rbr_sse_non4gb 0x005f2240 func     post_b4 # CParticleEffectBugSplash::Update (emit_delay = base / speed_factor)
-rbr_sse_non4gb 0x005f25b0 func     post_b4 # CParticleEffectCameraDirt::Init (FLT_MAX [0x0074ea74] lifetime)
+rbr_sse_non4gb 0x005f25b0 internal post_b4 # Mid-instruction inside NParticleSystem2D::CParticleEffectCameraDirt::vfn_03 (0x005f2500), not a standalone entry
 rbr_sse_non4gb 0x00452020 func     post_b4 # CWindscreenRenderer::Render (4-pass Additive/RevSub/Alpha windscreen renderer)
-ngp_dll        0x100395b0 func     post_b4 # NGP 256-entry skidmark alias-LUT metadata rewrite loop (adjacent to 0x10038ba0)
+ngp_dll        0x100395b0 internal post_b4 # Internal loop head inside ngp_skidmark_preset_synthesize_and_alias_lut (0x10038ba0), not a standalone entry
 rbr_sse_non4gb 0x005ce990 func     post_b4 # rbr_season_weather_step_trend_index (224 B; called by 0x005cea80, calls 0x005ce910 & 0x005ce970)
 rbr_sse_non4gb 0x005b55b0 func     post_b4 # rbr_weather_is_fog_type (23 B; weather in {8, 9})
 rbr_sse_non4gb 0x005b55d0 func     post_b4 # rbr_weather_find_overcast_dry_row_for_stage (57 B; fallback weather in {2, 5})

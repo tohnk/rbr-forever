@@ -965,7 +965,7 @@ impl Default for Part2DConfig {
         channels[7].life_time_s = 10.0;
         channels[7].size = 0.02;
         channels[7].rgba = [166.0 / 255.0, 153.0 / 255.0, 54.0 / 255.0, 1.0];
-        channels[10].buffer_size = 5;
+        channels[10].buffer_size = 1;
         channels[10].size = 0.3;
         channels[10].rgba = [1.0, 1.0, 1.0, 1.0];
         channels[11].buffer_size = 8;
@@ -1097,8 +1097,10 @@ pub fn parse_part2d_ini(bytes: &[u8]) -> Part2DConfig {
     // Slot 8 (`RainTrailEnd`) & Slot 9 (`RainTrailMid`) inherit drop color/lifetime from slot 3 (`Effect Rain Move`).
     cfg.channels[8] = cfg.channels[3];
     cfg.channels[9] = cfg.channels[3];
-    // Slot 10 (`RainBackground`, `WS_Rain_Background.dds`) inherits rain defaults (`[Effect Break]` is unreferenced).
+    // Slot 10 (`RainBackground`, `WS_Rain_Background.dds`) inherits rain defaults but hardcodes
+    // `buffer_size = 1` (`RBR!0x005f8179`: `push 1; call 0x5f1c10`, single fullscreen quad).
     cfg.channels[10] = cfg.channels[0];
+    cfg.channels[10].buffer_size = 1;
     cfg
 }
 
@@ -1137,6 +1139,137 @@ impl SkidmarkPreset {
     }
 }
 
+/// 13-float color keyframe block for a `Maps/PS_*.ini` `; Particle Classes` entry
+/// (`rbr_sse_non4gb:0x005dfb50` `CParticleClass::ReadColorKeyframeBlock`).
+///
+/// Provenance: rbr_sse_non4gb:0x005dfb50
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PsColorKeyframeBlock {
+    pub start_rgba: [f32; 4],
+    pub im_color_setin: f32,
+    pub im_rgba: [f32; 4],
+    pub end_rgba: [f32; 4],
+}
+
+impl Default for PsColorKeyframeBlock {
+    fn default() -> Self {
+        Self {
+            start_rgba: [1.0, 1.0, 1.0, 1.0],
+            im_color_setin: 0.5,
+            im_rgba: [1.0, 1.0, 1.0, 1.0],
+            end_rgba: [1.0, 1.0, 1.0, 0.0],
+        }
+    }
+}
+
+/// Parses 13 sequential floats (`start_rgba[4], im_color_setin, im_rgba[4], end_rgba[4]`)
+/// matching `rbr_sse_non4gb:0x005dfb50` (`CParticleClass::ReadColorKeyframeBlock`).
+///
+/// Provenance: rbr_sse_non4gb:0x005dfb50
+#[must_use]
+pub fn parse_ps_color_keyframe_block(lines: &[String]) -> Option<PsColorKeyframeBlock> {
+    if lines.len() < 4 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(13);
+    for line in &lines[..4] {
+        for tok in line.split_whitespace() {
+            vals.push(tok.parse::<f32>().unwrap_or(0.0));
+        }
+    }
+    if vals.len() < 13 {
+        return None;
+    }
+    Some(PsColorKeyframeBlock {
+        start_rgba: [vals[0], vals[1], vals[2], vals[3]],
+        im_color_setin: vals[4],
+        im_rgba: [vals[5], vals[6], vals[7], vals[8]],
+        end_rgba: [vals[9], vals[10], vals[11], vals[12]],
+    })
+}
+
+/// One particle visual/physics class from `Maps/PS_*.ini` `; Particle Classes`
+/// (`rbr_sse_non4gb:0x005dffd0` `0x5e0154..0x5e0552`, `0x005dfb50`).
+///
+/// Provenance: rbr_sse_non4gb:0x005dffd0, rbr_sse_non4gb:0x005dfb50
+#[derive(Debug, Clone, PartialEq)]
+pub struct PsParticleClassDef {
+    pub name: String,
+    pub sprite_id: u32,
+    pub color: PsColorKeyframeBlock,
+    pub start_size: [f32; 2],
+    pub im_size: [f32; 2],
+    pub end_size: [f32; 2],
+    pub im_size_setin: f32,
+    pub size_variance: f32,
+    pub life_time: f32,
+    /// Particle mass used by wind affector type 4 (`RBR!0x005d8b00`).
+    pub weight: f32,
+    pub trail_length: f32,
+    pub trail_variance: f32,
+    pub cam_atten_start: f32,
+    pub cam_atten_end: f32,
+    /// `true` for `BLEND_ADD`, `false` for `BLEND_BLEND`.
+    pub blend_add: bool,
+    pub ground_z_push: f32,
+    pub offset_width: f32,
+    pub offset_height: f32,
+    pub car_space: bool,
+    /// `true` when `name` contains `"headlights"` (case-insensitive, `0x005e01fb`).
+    pub is_headlight: bool,
+}
+
+/// Emitter geometry union from `Maps/PS_*.ini` `; Emittor Classes` (`0x005e0552..0x005e0a8a`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PsEmitterShape {
+    Point,
+    Sphere {
+        speed: f32,
+        diversion: f32,
+    },
+    Box {
+        base_size: [f32; 2],
+        force: f32,
+        deviation: f32,
+        shear: [f32; 2],
+    },
+    Strip {
+        token: String,
+        speed: f32,
+        deviation: f32,
+        custom_points: Vec<[f32; 3]>,
+    },
+    Type4 {
+        param0: f32,
+        param1: f32,
+    },
+}
+
+/// One emitter class entry from `Maps/PS_*.ini` `; Emittor Classes` (`rbr_sse_non4gb:0x005dffd0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PsEmitterClassDef {
+    pub name: String,
+    pub shape: PsEmitterShape,
+    pub only_emit_in_view_frustum: bool,
+    pub cam_back_plane_kill_dist: f32,
+    pub emitter_force_variance: f32,
+    pub particle_class_names: Vec<String>,
+}
+
+/// One 3D rigid debris particle class from `Maps/PS_*.ini` `; 3D Particles` (`0x005e0e9f..0x005e121b`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PsParticle3DDef {
+    pub lifetime: f32,
+    pub weight: f32,
+    pub restitution: f32,
+    pub friction: f32,
+    pub collision_radius: f32,
+    pub inertia: f32,
+    pub gravity_scale: f32,
+    pub mesh_id: u32,
+    pub color_rgba: [f32; 4],
+}
+
 /// One named particle emitter entry from `Maps/PS_*.ini` `; Emittors`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PsEmitterDef {
@@ -1155,10 +1288,14 @@ pub struct PsSignalHandler {
     pub emitter_name: String,
     pub mass_flow_reduction: f32,
     pub mass_flow_modifier: f32,
+    pub mass_flow_perturbation: f32,
     pub smoke_flow_reduction: f32,
     pub smoke_flow_modifier: f32,
+    pub smoke_flow_perturbation: f32,
     pub equalization: f32,
     pub velocity_modifier: f32,
+    pub velocity_perturbation: f32,
+    pub flags: u32,
     pub car_speed_factor: f32,
     pub speed_reduction: f32,
     pub speed_modifier: f32,
@@ -1179,33 +1316,198 @@ pub struct PsFakeSmokeHandler {
     pub emitter_name: String,
 }
 
-/// Parsed stage `Maps/PS_*.ini` particle, signal-handler, fake-smoke, and skidmark tables.
+/// One foliage/bush damping-volume particle handler from `Maps/PS_*.ini` `; Damping Signal Handlers`
+/// (`rbr_sse_non4gb:0x005dffd0` `0x5e1eea..0x5e20b6`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PsDampingSignalHandler {
+    pub material_id: u32,
+    pub emitter_name: String,
+    pub penetration_add: f32,
+    pub penetration_mod: f32,
+    pub velocity_mod: f32,
+}
+
+/// Exact retail volumetric precipitation box parameters initialized by
+/// `CParticleSystem::InitFromFile` (`0x005e247a..0x005e27a0` -> `CPrecipBox::Init` `0x005daa90`).
 ///
-/// Provenance: rbr_sse_non4gb:0x005e30d0, ngp_dll:0x10038ba0, rbr_sse_non4gb:0x005ddba0, rbr_sse_non4gb:0x005dfcc0
+/// Provenance: rbr_sse_non4gb:0x005dffd0, rbr_sse_non4gb:0x005daa90
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RetailPrecipBoxSpec {
+    pub particle_class: &'static str,
+    pub count: u32,
+    pub box_span_m: f32,
+    pub fall_speed_mps: f32,
+    pub spread_mps: f32,
+    pub wind_scale: f32,
+}
+
+/// Returns the exact retail volumetric precipitation box layers (`0x005e247a..0x005e27a0`).
+///
+/// - Rain (`span = 15.0 m`, `wind_scale = 0.2`): `low` = `500` drops (`25.0 m/s`);
+///   `med/high` = `1000` (`g_rain_particleclass`, `25.0 m/s`) + `100` (`g_rain2_particleclass`, `8.0 m/s`).
+/// - Snow (`span = 10.0 m`, `wind_scale = 0.3`): `low` = `100` (`g_snow`) + `50` (`g_snow3`);
+///   `med/high` = `200` (`g_snow`, `5.0 m/s`) + (`10` `g_snow2` at `4.0 m/s` if `intensity_0_100 > 75.0`)
+///   + `100` (`g_snow3`, `5.0 m/s`).
+///
+/// Provenance: rbr_sse_non4gb:0x005dffd0, rbr_sse_non4gb:0x005daa90
+#[must_use]
+pub fn retail_precip_box_tiers(
+    is_snow: bool,
+    intensity_0_100: f32,
+    high_quality: bool,
+) -> Vec<RetailPrecipBoxSpec> {
+    if !(intensity_0_100.is_finite() && intensity_0_100 > 0.0) {
+        return Vec::new();
+    }
+    if is_snow {
+        if !high_quality {
+            vec![
+                RetailPrecipBoxSpec {
+                    particle_class: "g_snow_particleclass",
+                    count: 100,
+                    box_span_m: 10.0,
+                    fall_speed_mps: 5.0,
+                    spread_mps: 2.0,
+                    wind_scale: 0.3,
+                },
+                RetailPrecipBoxSpec {
+                    particle_class: "g_snow3_particleclass",
+                    count: 50,
+                    box_span_m: 10.0,
+                    fall_speed_mps: 5.0,
+                    spread_mps: 2.0,
+                    wind_scale: 0.3,
+                },
+            ]
+        } else {
+            let mut out = vec![RetailPrecipBoxSpec {
+                particle_class: "g_snow_particleclass",
+                count: 200,
+                box_span_m: 10.0,
+                fall_speed_mps: 5.0,
+                spread_mps: 2.0,
+                wind_scale: 0.3,
+            }];
+            if intensity_0_100 > 75.0 {
+                out.push(RetailPrecipBoxSpec {
+                    particle_class: "g_snow2_particleclass",
+                    count: 10,
+                    box_span_m: 10.0,
+                    fall_speed_mps: 4.0,
+                    spread_mps: 1.0,
+                    wind_scale: 0.3,
+                });
+            }
+            out.push(RetailPrecipBoxSpec {
+                particle_class: "g_snow3_particleclass",
+                count: 100,
+                box_span_m: 10.0,
+                fall_speed_mps: 5.0,
+                spread_mps: 2.0,
+                wind_scale: 0.3,
+            });
+            out
+        }
+    } else if !high_quality {
+        vec![RetailPrecipBoxSpec {
+            particle_class: "g_rain_particleclass",
+            count: 500,
+            box_span_m: 15.0,
+            fall_speed_mps: 25.0,
+            spread_mps: 2.0,
+            wind_scale: 0.2,
+        }]
+    } else {
+        vec![
+            RetailPrecipBoxSpec {
+                particle_class: "g_rain_particleclass",
+                count: 1000,
+                box_span_m: 15.0,
+                fall_speed_mps: 25.0,
+                spread_mps: 2.0,
+                wind_scale: 0.2,
+            },
+            RetailPrecipBoxSpec {
+                particle_class: "g_rain2_particleclass",
+                count: 100,
+                box_span_m: 15.0,
+                fall_speed_mps: 8.0,
+                spread_mps: 1.0,
+                wind_scale: 0.2,
+            },
+        ]
+    }
+}
+
+/// Parsed stage `Maps/PS_*.ini` particle, emitter, 3D debris, signal-handler, alias,
+/// fake-smoke, damping, and skidmark tables (`rbr_sse_non4gb:0x005dffd0`, `0x005dfb50`).
+///
+/// Provenance: rbr_sse_non4gb:0x005dffd0, rbr_sse_non4gb:0x005dfb50, rbr_sse_non4gb:0x005e30d0, ngp_dll:0x10038ba0, rbr_sse_non4gb:0x005ddba0, rbr_sse_non4gb:0x005dfcc0
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParticleSystemIni {
+    pub leaf_colors: [[f32; 4]; 4],
+    pub air_friction: f32,
+    pub particle_classes: Vec<PsParticleClassDef>,
+    pub emitter_classes: Vec<PsEmitterClassDef>,
     pub emitters: Vec<PsEmitterDef>,
+    pub max_live_3d_particles: u32,
+    pub particles_3d: Vec<PsParticle3DDef>,
     pub signal_handlers: Vec<PsSignalHandler>,
     pub skidmarks: Vec<SkidmarkPreset>,
-    /// 256-entry material-ID -> skidmark preset material-ID alias table (`CParticleSystem+0x518`).
+    /// 256-entry material-ID -> signal-handler material-ID alias table (`; Material Aliases`,
+    /// `0x005e1984..0x005e1b84` — distinct from `skidmark_alias_lut`).
+    pub material_alias_lut: [u8; 256],
+    /// 256-entry material-ID -> skidmark preset material-ID alias table (`; Skidmark Aliases`,
+    /// `CParticleSystem+0x518`).
     pub skidmark_alias_lut: [u8; 256],
     pub fake_smoke_handlers: Vec<PsFakeSmokeHandler>,
+    pub damping_signal_handlers: Vec<PsDampingSignalHandler>,
 }
 
 impl Default for ParticleSystemIni {
     fn default() -> Self {
         Self {
+            leaf_colors: [[0.0; 4]; 4],
+            air_friction: 0.0,
+            particle_classes: Vec::new(),
+            emitter_classes: Vec::new(),
             emitters: Vec::new(),
+            max_live_3d_particles: 0,
+            particles_3d: Vec::new(),
             signal_handlers: Vec::new(),
             skidmarks: Vec::new(),
+            material_alias_lut: std::array::from_fn(|i| i as u8),
             skidmark_alias_lut: std::array::from_fn(|i| i as u8),
             fake_smoke_handlers: Vec::new(),
+            damping_signal_handlers: Vec::new(),
         }
     }
 }
 
-/// Parses a `Maps/PS_*.ini` file into [`ParticleSystemIni`] (compatible with vanilla 0.35,
-/// Kahoo v5, and RSF P.R.I.M.E./E.V.O. `PS_*.ini` exports).
+impl ParticleSystemIni {
+    /// Resolves `emitter_name` -> `PsEmitterDef.class_name` -> `PsEmitterClassDef.particle_class_names[0]`
+    /// -> [`PsParticleClassDef`] (`rbr_sse_non4gb:0x005dffd0`).
+    #[must_use]
+    pub fn particle_class_for_emitter(&self, emitter_name: &str) -> Option<&PsParticleClassDef> {
+        let em = self
+            .emitters
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(emitter_name))?;
+        let ec = self
+            .emitter_classes
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&em.class_name))?;
+        let pc_name = ec.particle_class_names.first()?;
+        self.particle_classes
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(pc_name))
+    }
+}
+
+/// Parses all 11 sequential sections of a `Maps/PS_*.ini` file into [`ParticleSystemIni`]
+/// (compatible with vanilla 0.35, Kahoo v5, and RSF P.R.I.M.E./E.V.O. `PS_*.ini` exports).
+///
+/// Provenance: rbr_sse_non4gb:0x005dffd0, rbr_sse_non4gb:0x005dfb50
 #[must_use]
 pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
     let text = decode_latin1(bytes);
@@ -1213,9 +1515,17 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
     let all_lines: Vec<&str> = body.lines().collect();
 
     let extract_section_tokens = |header_needle: &str| -> Vec<String> {
+        let needle_low = header_needle.to_ascii_lowercase();
         let Some(start_idx) = all_lines.iter().position(|l| {
             let t = l.trim();
-            t.starts_with(';') && t.to_ascii_lowercase().contains(&header_needle.to_ascii_lowercase())
+            if !t.starts_with(';') {
+                return false;
+            }
+            let norm = t
+                .trim_start_matches(';')
+                .trim()
+                .to_ascii_lowercase();
+            norm == needle_low
         }) else {
             return Vec::new();
         };
@@ -1239,10 +1549,175 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
         out
     };
 
+    let parse_f2 = |s: &str| -> [f32; 2] {
+        let mut it = s.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
+        [it.next().unwrap_or(0.0), it.next().unwrap_or(0.0)]
+    };
+    let parse_f3 = |s: &str| -> [f32; 3] {
+        let mut it = s.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
+        [
+            it.next().unwrap_or(0.0),
+            it.next().unwrap_or(0.0),
+            it.next().unwrap_or(0.0),
+        ]
+    };
+    let parse_f4 = |s: &str| -> [f32; 4] {
+        let mut it = s.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
+        [
+            it.next().unwrap_or(0.0),
+            it.next().unwrap_or(0.0),
+            it.next().unwrap_or(0.0),
+            it.next().unwrap_or(0.0),
+        ]
+    };
+
     let mut result = ParticleSystemIni::default();
 
-    // 1. `; Emittors`
-    let em_lines = extract_section_tokens(";  emittors");
+    // 1. `; General Settings` (`0x005e00f0..0x005e0148`)
+    let gen_lines = extract_section_tokens("general settings");
+    if gen_lines.len() >= 5 {
+        for (dst, line) in result.leaf_colors.iter_mut().zip(gen_lines.iter()) {
+            *dst = parse_f4(line);
+        }
+        result.air_friction = gen_lines[4].parse::<f32>().unwrap_or(0.0);
+    }
+
+    // 2. `; Particle Classes` (`0x005e0154..0x005e0552`, `0x005dfb50`, 22 lines/entry)
+    let pc_lines = extract_section_tokens("particle classes");
+    if let Some(count) = pc_lines.first().and_then(|s| s.parse::<usize>().ok()) {
+        let mut idx = 1usize;
+        for _ in 0..count {
+            if idx + 22 > pc_lines.len() {
+                break;
+            }
+            let name = pc_lines[idx].clone();
+            let is_headlight = name.to_ascii_lowercase().contains("headlights");
+            let sprite_id = pc_lines[idx + 1].parse::<u32>().unwrap_or(0);
+            let color =
+                parse_ps_color_keyframe_block(&pc_lines[idx + 2..idx + 6]).unwrap_or_default();
+            let f = |off: usize| pc_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            result.particle_classes.push(PsParticleClassDef {
+                name,
+                sprite_id,
+                color,
+                start_size: parse_f2(&pc_lines[idx + 6]),
+                im_size: parse_f2(&pc_lines[idx + 7]),
+                end_size: parse_f2(&pc_lines[idx + 8]),
+                im_size_setin: f(9),
+                size_variance: f(10),
+                life_time: f(11),
+                weight: f(12),
+                trail_length: f(13),
+                trail_variance: f(14),
+                cam_atten_start: f(15),
+                cam_atten_end: f(16),
+                blend_add: pc_lines[idx + 17].eq_ignore_ascii_case("BLEND_ADD"),
+                ground_z_push: f(18),
+                offset_width: f(19),
+                offset_height: f(20),
+                car_space: pc_lines[idx + 21].parse::<i32>().unwrap_or(0) != 0,
+                is_headlight,
+            });
+            idx += 22;
+        }
+    }
+
+    // 3. `; Emittor Classes` (`0x005e0552..0x005e0a8a`)
+    let ec_lines = extract_section_tokens("emittor classes");
+    if let Some(count) = ec_lines.first().and_then(|s| s.parse::<usize>().ok()) {
+        let mut idx = 1usize;
+        for _ in 0..count {
+            if idx + 2 > ec_lines.len() {
+                break;
+            }
+            let name = ec_lines[idx].clone();
+            let em_type = ec_lines[idx + 1].parse::<u32>().unwrap_or(0);
+            idx += 2;
+            let shape = match em_type {
+                0 => PsEmitterShape::Point,
+                1 => {
+                    let v = ec_lines.get(idx).map_or([0.0; 2], |s| parse_f2(s));
+                    idx = idx.saturating_add(1);
+                    PsEmitterShape::Sphere {
+                        speed: v[0],
+                        diversion: v[1],
+                    }
+                }
+                2 => {
+                    let base_size = ec_lines.get(idx).map_or([0.0; 2], |s| parse_f2(s));
+                    let fd = ec_lines.get(idx + 1).map_or([0.0; 2], |s| parse_f2(s));
+                    let shear = ec_lines.get(idx + 2).map_or([0.0; 2], |s| parse_f2(s));
+                    idx = idx.saturating_add(3);
+                    PsEmitterShape::Box {
+                        base_size,
+                        force: fd[0],
+                        deviation: fd[1],
+                        shear,
+                    }
+                }
+                3 => {
+                    let token = ec_lines.get(idx).cloned().unwrap_or_default();
+                    idx = idx.saturating_add(1);
+                    let mut custom_points = Vec::new();
+                    if !token.eq_ignore_ascii_case("CAR_STRIP")
+                        && !token.eq_ignore_ascii_case("CAR_ENGINE_STRIP")
+                        && let Ok(n_pts) = token.parse::<usize>()
+                    {
+                        for _ in 0..n_pts {
+                            if let Some(pt_line) = ec_lines.get(idx) {
+                                custom_points.push(parse_f3(pt_line));
+                                idx += 1;
+                            }
+                        }
+                    }
+                    let sd = ec_lines.get(idx).map_or([0.0; 2], |s| parse_f2(s));
+                    idx = idx.saturating_add(1);
+                    PsEmitterShape::Strip {
+                        token,
+                        speed: sd[0],
+                        deviation: sd[1],
+                        custom_points,
+                    }
+                }
+                4 => {
+                    let v = ec_lines.get(idx).map_or([0.0; 2], |s| parse_f2(s));
+                    idx = idx.saturating_add(1);
+                    PsEmitterShape::Type4 {
+                        param0: v[0],
+                        param1: v[1],
+                    }
+                }
+                _ => PsEmitterShape::Point,
+            };
+            if idx + 4 > ec_lines.len() {
+                break;
+            }
+            let only_emit_in_view_frustum = ec_lines[idx].parse::<i32>().unwrap_or(0) != 0;
+            let cam_back_plane_kill_dist = ec_lines[idx + 1].parse::<f32>().unwrap_or(0.0);
+            let emitter_force_variance = ec_lines[idx + 2].parse::<f32>().unwrap_or(0.0);
+            let n_pc = ec_lines[idx + 3].parse::<usize>().unwrap_or(0);
+            idx += 4;
+            let mut particle_class_names = Vec::with_capacity(n_pc);
+            for _ in 0..n_pc {
+                if idx >= ec_lines.len() {
+                    break;
+                }
+                particle_class_names.push(ec_lines[idx].clone());
+                idx += 1;
+            }
+            result.emitter_classes.push(PsEmitterClassDef {
+                name,
+                shape,
+                only_emit_in_view_frustum,
+                cam_back_plane_kill_dist,
+                emitter_force_variance,
+                particle_class_names,
+            });
+        }
+    }
+
+    // 4. `; Emittors`
+    let em_lines = extract_section_tokens("emittors");
     if let Some(count) = em_lines.first().and_then(|s| s.parse::<usize>().ok()) {
         let mut idx = 1usize;
         for _ in 0..count {
@@ -1284,8 +1759,36 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
         }
     }
 
-    // 2. `; Signal Handlers` (16 lines per entry)
-    let sh_lines = extract_section_tokens(";  signal handlers");
+    // 5. `; More General Settings...` & `; 3D Particles` (`0x005e0dc8..0x005e121b`)
+    let more_gen = extract_section_tokens("more general settings...");
+    if let Some(max3d) = more_gen.first().and_then(|s| s.parse::<u32>().ok()) {
+        result.max_live_3d_particles = max3d;
+    }
+    let p3d_lines = extract_section_tokens("3d particles");
+    if let Some(count) = p3d_lines.first().and_then(|s| s.parse::<usize>().ok()) {
+        let mut idx = 1usize;
+        for _ in 0..count {
+            if idx + 9 > p3d_lines.len() {
+                break;
+            }
+            let f = |off: usize| p3d_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            result.particles_3d.push(PsParticle3DDef {
+                lifetime: f(0),
+                weight: f(1),
+                restitution: f(2),
+                friction: f(3),
+                collision_radius: f(4),
+                inertia: f(5),
+                gravity_scale: f(6),
+                mesh_id: p3d_lines[idx + 7].parse::<u32>().unwrap_or(0),
+                color_rgba: parse_f4(&p3d_lines[idx + 8]),
+            });
+            idx += 9;
+        }
+    }
+
+    // 6. `; Signal Handlers` (16 lines per entry)
+    let sh_lines = extract_section_tokens("signal handlers");
     if let Some(count) = sh_lines.first().and_then(|s| s.parse::<usize>().ok()) {
         let mut idx = 1usize;
         for _ in 0..count {
@@ -1298,10 +1801,14 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
                 emitter_name: sh_lines[idx + 1].clone(),
                 mass_flow_reduction: f(2),
                 mass_flow_modifier: f(3),
+                mass_flow_perturbation: f(4),
                 smoke_flow_reduction: f(5),
                 smoke_flow_modifier: f(6),
+                smoke_flow_perturbation: f(7),
                 equalization: f(8),
                 velocity_modifier: f(9),
+                velocity_perturbation: f(10),
+                flags: sh_lines[idx + 11].parse::<u32>().unwrap_or(0),
                 car_speed_factor: f(12),
                 speed_reduction: f(13),
                 speed_modifier: f(14),
@@ -1311,8 +1818,8 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
         }
     }
 
-    // 3. `; Skidmarks` (12 lines per entry)
-    let sk_lines = extract_section_tokens(";  skidmarks");
+    // 7. `; Skidmarks` (12 lines per entry)
+    let sk_lines = extract_section_tokens("skidmarks");
     if let Some(count) = sk_lines.first().and_then(|s| s.parse::<usize>().ok()) {
         let mut idx = 1usize;
         for _ in 0..count {
@@ -1351,8 +1858,24 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
         }
     }
 
-    // 4. `; Skidmark Aliases` (`src_mat_id dst_mat_id` pairs)
-    let alias_lines = extract_section_tokens(";  skidmark aliases");
+    // 8. `; Material Aliases` (`src_mat_id dst_mat_id` pairs for `; Signal Handlers`,
+    //    `0x005e1984..0x005e1b84`, distinct from `; Skidmark Aliases`)
+    let mat_alias_lines = extract_section_tokens("material aliases");
+    if let Some(count) = mat_alias_lines.first().and_then(|s| s.parse::<usize>().ok()) {
+        for line in mat_alias_lines.iter().skip(1).take(count) {
+            let mut it = line.split_whitespace();
+            if let (Some(src), Some(dst)) = (
+                it.next().and_then(|t| t.parse::<usize>().ok()),
+                it.next().and_then(|t| t.parse::<u8>().ok()),
+            ) && src < 256
+            {
+                result.material_alias_lut[src] = dst;
+            }
+        }
+    }
+
+    // 9. `; Skidmark Aliases` (`src_mat_id dst_mat_id` pairs)
+    let alias_lines = extract_section_tokens("skidmark aliases");
     if let Some(count) = alias_lines.first().and_then(|s| s.parse::<usize>().ok()) {
         for line in alias_lines.iter().skip(1).take(count) {
             let mut it = line.split_whitespace();
@@ -1366,8 +1889,8 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
         }
     }
 
-    // 5. `; Fake Smoke Signal Handlers` (9 lines per entry)
-    let fs_lines = extract_section_tokens(";  fake smoke signal handlers");
+    // 10. `; Fake Smoke Signal Handlers` (9 lines per entry)
+    let fs_lines = extract_section_tokens("fake smoke signal handlers");
     if let Some(count) = fs_lines.first().and_then(|s| s.parse::<usize>().ok()) {
         let mut idx = 1usize;
         for _ in 0..count {
@@ -1387,6 +1910,26 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
                 emitter_name: fs_lines[idx + 8].clone(),
             });
             idx += 9;
+        }
+    }
+
+    // 11. `; Damping Signal Handlers` (`0x005e1eea..0x005e20b6`, 5 lines per entry)
+    let damp_lines = extract_section_tokens("damping signal handlers");
+    if let Some(count) = damp_lines.first().and_then(|s| s.parse::<usize>().ok()) {
+        let mut idx = 1usize;
+        for _ in 0..count {
+            if idx + 5 > damp_lines.len() {
+                break;
+            }
+            let f = |off: usize| damp_lines[idx + off].parse::<f32>().unwrap_or(0.0);
+            result.damping_signal_handlers.push(PsDampingSignalHandler {
+                material_id: damp_lines[idx].parse::<u32>().unwrap_or(0),
+                emitter_name: damp_lines[idx + 1].clone(),
+                penetration_add: f(2),
+                penetration_mod: f(3),
+                velocity_mod: f(4),
+            });
+            idx += 5;
         }
     }
 
@@ -6455,7 +6998,7 @@ AmbientRed = 0.6
             let p2d = parse_part2d_ini(&crate::vfs::read_rbz_entry(&misc, "Misc/Part2D.ini").unwrap());
             assert!((p2d.min_car_speed_mps - 25.0 * 0.277_778).abs() < 1e-3);
             assert_eq!(p2d.channels[0].buffer_size, 150);
-            assert_eq!(p2d.channels[10].buffer_size, 150); // Slot 10 = RainBackground
+            assert_eq!(p2d.channels[10].buffer_size, 1); // Slot 10 = RainBackground (`RBR!0x005f8179`)
             assert_eq!(p2d.channels[11].buffer_size, 8);
             assert!((p2d.bug_splash_palette[1][0] - 116.0 / 255.0).abs() < 1e-4);
             assert!((p2d.bug_splash_palette[3][2] - 76.0 / 255.0).abs() < 1e-4);
@@ -6493,6 +7036,46 @@ AmbientRed = 0.6
                 60,
                 "PS_British.ini float force types ('1.4'/'1.6') must not desync ; Emittors"
             );
+            assert_eq!(british.emitter_classes.len(), 60);
+            assert_eq!(british.damping_signal_handlers.len(), 4);
+            assert_eq!(british.damping_signal_handlers[0].material_id, 168);
+            assert!((british.damping_signal_handlers[0].penetration_mod - 64.0).abs() < 1e-4);
+
+            // Phase 2 `0x005dffd0` + `0x005dfb50`: verify all 6 newly parsed sections on `PS_Australia.ini` & `PS_Arctic.ini`.
+            let au = parse_particle_system_ini(&std::fs::read(maps.join("PS_Australia.ini")).unwrap());
+            assert_eq!(au.particle_classes.len(), 20);
+            assert_eq!(au.emitter_classes.len(), 20);
+            assert_eq!(au.particle_classes[0].name, "au_gravelspray_particleclass");
+            assert_eq!(au.particle_classes[0].sprite_id, 5);
+            assert!((au.particle_classes[0].color.start_rgba[0] - 0.95).abs() < 1e-4);
+            assert!((au.particle_classes[0].color.im_color_setin - 0.1).abs() < 1e-4);
+            assert!((au.particle_classes[0].color.end_rgba[2] - 0.76).abs() < 1e-4);
+            assert_eq!(au.particle_classes[3].name, "g_fire_particleclass");
+            assert!(au.particle_classes[3].blend_add);
+            // `; Material Aliases` (52 entries) is distinct from `; Skidmark Aliases` (44 entries):
+            // material 137 aliases to 113 for tire spray signal handlers while staying 137 in skidmarks!
+            assert_eq!(au.material_alias_lut[137], 113);
+            assert_eq!(au.skidmark_alias_lut[137], 137);
+            assert!(au.particle_class_for_emitter("au_tirespray_b_emitter").is_some());
+            assert!(
+                (au.particle_class_for_emitter("au_tirespray_b_emitter").unwrap().weight - 0.41).abs()
+                    < 1e-4
+            );
+            assert_eq!(arctic.particles_3d.len(), 1);
+            assert!((arctic.particles_3d[0].restitution - 0.35).abs() < 1e-4);
+            assert!((arctic.particles_3d[0].collision_radius - 0.03).abs() < 1e-5);
         }
+
+        // Retail precip box tiers (`0x005dffd0` -> `0x005daa90`).
+        assert!(retail_precip_box_tiers(false, 0.0, true).is_empty());
+        let rain_hi = retail_precip_box_tiers(false, 80.0, true);
+        assert_eq!(rain_hi.len(), 2);
+        assert_eq!(rain_hi[0].count, 1000);
+        assert_eq!(rain_hi[0].box_span_m, 15.0);
+        assert_eq!(rain_hi[1].count, 100);
+        let snow_hi = retail_precip_box_tiers(true, 80.0, true);
+        assert_eq!(snow_hi.len(), 3);
+        assert_eq!(snow_hi[1].particle_class, "g_snow2_particleclass");
+        assert_eq!(retail_precip_box_tiers(true, 50.0, true).len(), 2);
     }
 }

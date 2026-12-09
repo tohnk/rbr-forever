@@ -2642,8 +2642,8 @@ impl CarPhysicsConfig {
 
         // Warm-start per-wheel travel near mid-stroke & CoG height above ground plane `z = 0`.
         for (i, w) in self.wheels.iter().enumerate() {
-            let s_min = w.inner_bump_pos.min(w.outer_droop_pos) - 0.02;
-            let s_max = w.inner_bump_pos.max(w.outer_droop_pos) + 0.02;
+            let s_min = w.inner_bump_pos.min(w.outer_droop_pos) - w.strut_platform_height - 0.02;
+            let s_max = w.inner_bump_pos.max(w.outer_droop_pos) - w.strut_platform_height + 0.02;
             strut_travel[i] = (0.5 * (s_min + s_max)).clamp(s_min, s_max);
             let pose = w.strut.solve(strut_travel[i], 0.0);
             init_z_sum += TYRE_RADIUS_M - (pose.hub_vf.z - self.cog_vf.z);
@@ -2698,8 +2698,10 @@ impl CarPhysicsConfig {
                 // Exact series equilibrium step (`0x0048f350` with `1 / sz` motion ratio & NGP `0.075` step).
                 let delta_s = (f_susp_z - f_tyre) / ((K_TYRE + k_susp_z) * sz);
                 if delta_s.abs() > 1e-5 {
-                    let s_min = w.inner_bump_pos.min(w.outer_droop_pos) - 0.02;
-                    let s_max = w.inner_bump_pos.max(w.outer_droop_pos) + 0.02;
+                    let s_min =
+                        w.inner_bump_pos.min(w.outer_droop_pos) - w.strut_platform_height - 0.02;
+                    let s_max =
+                        w.inner_bump_pos.max(w.outer_droop_pos) - w.strut_platform_height + 0.02;
                     strut_travel[i] = (strut_travel[i] + NGP_RELAX_STEP * delta_s).clamp(s_min, s_max);
                     converged = false;
                 }

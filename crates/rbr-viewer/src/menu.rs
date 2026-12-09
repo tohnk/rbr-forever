@@ -3406,10 +3406,12 @@ impl LauncherMenu {
                                 "RALLY COMPLETE! P{player_rank} OVERALL - PRESS [ENTER]"
                             ));
                             self.active_tab = MenuTab::Rally;
-                            // Retail `CProfile::UnlockRallyStages` (`0x00599bf0`) +
+                            // Retail `CProfile::UnlockRallyStages` (`0x00599bf0`, canonical
+                            // `country_id` from `0x007d615c`, NOT alphabetical `rally_index`) +
                             // `CGameflow::CheckSeasonCarUnlocks` (`0x00566540` -> `0x0059a250`).
+                            let country_id = camp.country_id;
                             if let Some(prof) = self.profiles.get_mut(self.selected_profile) {
-                                let _ = prof.unlock_rally_stages(rally_idx as u8);
+                                let _ = prof.unlock_rally_stages(country_id);
                                 let _ = prof.apply_season_car_unlocks(
                                     player_pts,
                                     player_rank,
@@ -3976,7 +3978,15 @@ impl LauncherMenu {
         }
 
         // Active Hotseat / Richard Burns Challenge turn loop!
-        if let Some(hs) = self.active_hotseat.as_mut() {
+        if self.active_hotseat.is_some() {
+            let can_edit_hotseat_draft = self.active_hotseat.as_ref().is_some_and(|hs| {
+                hs.rbc_target_s.is_none()
+                    && !hs.round_complete
+                    && hs
+                        .drivers
+                        .iter()
+                        .all(|d| d.last_stage_time_s.is_none() && !d.retired)
+            });
             match code {
                 KeyCode::KeyN | KeyCode::Backspace => {
                     self.active_hotseat = None;
@@ -3984,17 +3994,136 @@ impl LauncherMenu {
                     self.clear_active_run_attempt();
                     self.status_message = Some("EXITED HOTSEAT / RBC MODE".to_string());
                 }
+                KeyCode::ArrowLeft
+                | KeyCode::KeyA
+                | KeyCode::Minus
+                | KeyCode::ArrowRight
+                | KeyCode::KeyD
+                | KeyCode::Equal
+                | KeyCode::KeyP
+                    if can_edit_hotseat_draft =>
+                {
+                    let cur = self.hotseat_draft.player_count;
+                    let count = match code {
+                        KeyCode::ArrowLeft | KeyCode::KeyA | KeyCode::Minus => {
+                            cur.saturating_sub(1).max(2)
+                        }
+                        KeyCode::KeyP => {
+                            if cur >= 4 {
+                                2
+                            } else {
+                                cur + 1
+                            }
+                        }
+                        _ => (cur + 1).min(4),
+                    };
+                    self.hotseat_draft.set_player_count(count);
+                    if let Some(hs) = self.active_hotseat.as_ref() {
+                        let stage_spec = hs.stage_spec.clone();
+                        let stage_name = hs.stage_name.clone();
+                        let condition = hs.condition.clone();
+                        let names = self.hotseat_draft.active_driver_names();
+                        let cars = self.hotseat_draft.car_indices[..count].to_vec();
+                        self.active_hotseat = Some(HotseatSession::new_hotseat_with_cars(
+                            stage_spec,
+                            stage_name,
+                            condition,
+                            names,
+                            &cars,
+                        ));
+                    }
+                    self.status_message = Some(format!(
+                        "{count}-PLAYER HOTSEAT SETUP - [L/R] PLAYERS  [UP/DN] DRIVER  [C] CAR (MAX 2/CAR)  [ENTER] START"
+                    ));
+                }
+                KeyCode::ArrowUp | KeyCode::KeyW if can_edit_hotseat_draft => {
+                    let _ = self.hotseat_draft.back_slot();
+                    let slot = self.hotseat_draft.active_slot;
+                    self.status_message = Some(format!(
+                        "HOTSEAT DRIVER {} SELECTED - PRESS [C] TO CYCLE CAR",
+                        slot + 1
+                    ));
+                }
+                KeyCode::ArrowDown | KeyCode::KeyS if can_edit_hotseat_draft => {
+                    if self.hotseat_draft.active_slot + 1 < self.hotseat_draft.player_count {
+                        self.hotseat_draft.active_slot += 1;
+                    }
+                    let slot = self.hotseat_draft.active_slot;
+                    self.status_message = Some(format!(
+                        "HOTSEAT DRIVER {} SELECTED - PRESS [C] TO CYCLE CAR",
+                        slot + 1
+                    ));
+                }
+                KeyCode::KeyC | KeyCode::BracketRight | KeyCode::BracketLeft
+                    if can_edit_hotseat_draft && !self.catalog.cars.is_empty() =>
+                {
+                    let n_cars = self.catalog.cars.len();
+                    let slot = self
+                        .hotseat_draft
+                        .active_slot
+                        .min(self.hotseat_draft.player_count.saturating_sub(1));
+                    let cur = self.hotseat_draft.car_indices[slot] % n_cars;
+                    let step = if code == KeyCode::BracketLeft {
+                        n_cars - 1
+                    } else {
+                        1
+                    };
+                    let mut picked = None;
+                    for off in 1..=n_cars {
+                        let cand = (cur + off * step) % n_cars;
+                        if self.hotseat_draft.can_assign_car(slot, cand)
+                            && self.hotseat_draft.assign_car(slot, cand)
+                        {
+                            picked = Some(cand);
+                            break;
+                        }
+                    }
+                    if let Some(ci) = picked {
+                        if let Some(hs) = self.active_hotseat.as_mut() {
+                            for (i, drv) in hs.drivers.iter_mut().enumerate() {
+                                if i < 4 {
+                                    drv.car_index = Some(self.hotseat_draft.car_indices[i] % n_cars);
+                                }
+                            }
+                        }
+                        let car_name = self.catalog.cars[ci].display_name.to_uppercase();
+                        self.status_message = Some(format!(
+                            "HOTSEAT P{} CAR: {car_name} (MAX 2 DRIVERS/CAR)",
+                            slot + 1
+                        ));
+                    } else {
+                        self.status_message = Some(
+                            "NO OTHER CAR AVAILABLE UNDER MAX-2-DRIVERS/CAR RULE".to_string(),
+                        );
+                    }
+                }
                 KeyCode::Enter | KeyCode::Space => {
-                    if hs.round_complete {
+                    let round_done = self
+                        .active_hotseat
+                        .as_ref()
+                        .is_some_and(|hs| hs.round_complete);
+                    if round_done {
                         self.active_hotseat = None;
                         self.active_run_mode = ActiveRunMode::SingleStage;
                         self.clear_active_run_attempt();
                         self.status_message = Some("HOTSEAT / RBC SESSION COMPLETE".to_string());
                         return MenuCommand::None;
                     }
-                    let stage_spec = hs.stage_spec.clone();
-                    let condition = hs.condition.clone();
-                    if let Some(car) = self.current_car().cloned() {
+                    let (stage_spec, condition, driver_car_idx) = {
+                        let hs = self.active_hotseat.as_ref().unwrap();
+                        (
+                            hs.stage_spec.clone(),
+                            hs.condition.clone(),
+                            hs.drivers
+                                .get(hs.active_driver_idx)
+                                .and_then(|d| d.car_index),
+                        )
+                    };
+                    let chosen_car = driver_car_idx
+                        .and_then(|ci| self.catalog.cars.get(ci))
+                        .or_else(|| self.current_car())
+                        .cloned();
+                    if let Some(car) = chosen_car {
                         let setup_override = self.garage_setup_override_for(
                             &car.sgc_rel_path,
                             &stage_spec,
@@ -4159,15 +4288,23 @@ impl LauncherMenu {
                         self.hotseat_draft.set_player_name(1, &p2.name);
                     }
                     let count = self.hotseat_draft.player_count;
+                    let n_cars = self.catalog.cars.len().max(1);
+                    let default_car = self.selected_car.min(n_cars - 1);
+                    let alt_car = (default_car + 1) % n_cars;
+                    // Default P1/P2 to currently selected car and P3/P4 to next car (respects <=2/car).
+                    self.hotseat_draft.car_indices = [default_car, default_car, alt_car, alt_car];
+                    self.hotseat_draft.active_slot = 0;
                     let names = self.hotseat_draft.active_driver_names();
-                    self.active_hotseat = Some(HotseatSession::new_hotseat(
+                    let cars = self.hotseat_draft.car_indices[..count].to_vec();
+                    self.active_hotseat = Some(HotseatSession::new_hotseat_with_cars(
                         st.spec,
                         st.display_name,
                         self.current_condition().to_string(),
                         names,
+                        &cars,
                     ));
                     self.status_message = Some(format!(
-                        "{count}-PLAYER HOTSEAT READY - PRESS [ENTER] FOR DRIVER 1"
+                        "{count}-PLAYER HOTSEAT READY - [L/R] PLAYERS  [C] CAR  [ENTER] START"
                     ));
                 }
             }
@@ -7972,7 +8109,7 @@ impl LauncherMenu {
         let idx = match folder.as_str() {
             "xsara" => 0,
             "accent" => 1,
-            "mg_zr" => 2,
+            "zr" | "mg_zr" => 2,
             "lancer_evo_vii" => 3,
             "peugeot_206" => 4,
             "impreza03" => 5,
@@ -7981,6 +8118,19 @@ impl LauncherMenu {
             _ => return None,
         };
         self.stock_car_specs.get(idx)
+    }
+
+    /// Returns the generated Season weather `(weather_row, precip_intensity)` for the active or
+    /// staged Championship Rally stage (`RBR!0x005cea80`, Phase 2 L2).
+    #[must_use]
+    pub fn active_campaign_stage_weather(&self) -> Option<(Option<rbr_formats::ini::WeatherPresetRow>, f32)> {
+        let camp = self
+            .pending_launch_campaign
+            .as_ref()
+            .map(|(_, c)| c)
+            .or(self.active_campaign.as_ref())?;
+        let st = camp.current_stage()?;
+        Some((st.weather_row, st.precip_intensity))
     }
 
     fn build_rally_sub_tabs() -> Vec<String> {
@@ -8117,8 +8267,13 @@ impl LauncherMenu {
                     } else {
                         ("WAIT", MenuTone::Muted)
                     };
+                    let car_tag = d
+                        .car_index
+                        .and_then(|ci| self.catalog.cars.get(ci))
+                        .map(|c| format!(" [{}]", c.display_name.chars().take(14).collect::<String>().to_uppercase()))
+                        .unwrap_or_default();
                     MenuPanelRow {
-                        label: d.name.to_uppercase(),
+                        label: format!("{}{car_tag}", d.name.to_uppercase()),
                         value_text: if d.retired {
                             "DNF".to_string()
                         } else {
@@ -8433,7 +8588,10 @@ impl LauncherMenu {
                     };
                     MenuPanelRow {
                         label: format!("SS{} {}", st.stage_index + 1, st.stage_name),
-                        value_text: format!("{:02}:{:02}{svc}", st.hour, st.minute),
+                        value_text: format!(
+                            "{:02}:{:02} {:.0}C {:.0}%{svc}",
+                            st.hour, st.minute, st.temperature_c, st.precip_chance
+                        ),
                         badge: Some(status.0.to_string()),
                         badge_tone: status.1,
                         bar_01: None,
@@ -8452,6 +8610,20 @@ impl LauncherMenu {
                     tone: MenuTone::Heading,
                 },
             ];
+            if let Some(next_st) = camp.current_stage() {
+                right_lines.push(MenuDetailLine {
+                    left: format!(
+                        "NEXT FORECAST: SS{} {}",
+                        next_st.stage_index + 1,
+                        next_st.condition.to_uppercase()
+                    ),
+                    right: format!(
+                        "{:.0}C // RAIN {:.0}% (INT {:.0}%)",
+                        next_st.temperature_c, next_st.precip_chance, next_st.precip_intensity
+                    ),
+                    tone: MenuTone::Accent,
+                });
+            }
             for (rank, st) in camp.standings.iter().take(9).enumerate() {
                 let pts = if st.championship_points > 0 {
                     format!(" ({}P)", st.championship_points)
@@ -14919,6 +15091,44 @@ mod stage_minimap_tests {
         // Shipped `Misc/carinfo.ini` loaded cleanly (8 stock cars).
         if root.join("misc.rbz").is_file() {
             assert_eq!(menu.stock_car_specs.len(), 8);
+            // Phase 2 H2: shipped `[Car02]` folder is `Cars/ZR/` (`"zr"`), NOT `"mg_zr"`.
+            if let Some(zr_idx) = menu
+                .catalog
+                .cars
+                .iter()
+                .position(|c| c.folder_name.eq_ignore_ascii_case("zr"))
+            {
+                menu.selected_car = zr_idx;
+                let info = menu
+                    .stock_car_info_for_selected()
+                    .expect("Cars/ZR must match [Car02] MG ZR S1600 carinfo spec");
+                assert!(
+                    info.cc > 0 && info.bhp > 0,
+                    "Cars/ZR carinfo must load positive cc & bhp: {info:?}"
+                );
+            }
+        }
+
+        // Phase 2 M7: Interactive Hotseat 2..=4 player count & per-driver car cycling with max 2/car cap.
+        menu.rally_sub_page = super::RallySubPage::CampaignAndHotseat;
+        if !menu.catalog.stages.is_empty() && menu.catalog.cars.len() >= 3 {
+            let _ = menu.handle_key(KeyCode::KeyH, false);
+            assert!(menu.active_hotseat.is_some());
+            assert_eq!(menu.active_hotseat.as_ref().unwrap().drivers.len(), 2);
+            let _ = menu.handle_key(KeyCode::ArrowRight, false);
+            assert_eq!(menu.active_hotseat.as_ref().unwrap().drivers.len(), 3);
+            let _ = menu.handle_key(KeyCode::ArrowRight, false);
+            assert_eq!(menu.active_hotseat.as_ref().unwrap().drivers.len(), 4);
+            let _ = menu.handle_key(KeyCode::ArrowDown, false);
+            assert_eq!(menu.hotseat_draft.active_slot, 1);
+            let before_car = menu.hotseat_draft.car_indices[1];
+            let _ = menu.handle_key(KeyCode::KeyC, false);
+            assert_ne!(
+                menu.hotseat_draft.car_indices[1], before_car,
+                "KeyC must cycle Hotseat player car"
+            );
+            let _ = menu.handle_key(KeyCode::KeyN, false);
+            assert!(menu.active_hotseat.is_none());
         }
         let _ = std::fs::remove_dir_all(&tmp_saves);
     }

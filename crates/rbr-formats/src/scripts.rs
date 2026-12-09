@@ -408,9 +408,11 @@ pub fn rbr_lua_random_step(seed: &mut u32, min: i32, max: i32) -> i32 {
 /// (`RBR!0x0043bce0`, `0x0043bd30`, `0x0043bdb0` `0x43be26..0x43be45`).
 ///
 /// When `unique_group_id == 0` or `drawn_values.len() >= range`, behaves identically to
-/// [`rbr_lua_random_step`]. Otherwise linearly probes `seed = seed.wrapping_add(1)` on collision
-/// (restarting the history scan from index `0` on each collision) until an undrawn value is found,
-/// and records it into `drawn_values`.
+/// [`rbr_lua_random_step`]. Otherwise writes `*seed` once (`RBR!0x0043bddb`) and linearly probes
+/// a local `probe` counter (`0x0043be2b: inc ecx`) without mutating `*seed` on collision until an
+/// undrawn value is found, then records it into `drawn_values`. Note: retail `0x0043be40` restarts
+/// its collision scan at index `1` (`xor eax,eax; inc eax`), skipping `drawn[0]` (Stage B quirk);
+/// Rust's `contains(&val)` checks index `0` cleanly.
 ///
 /// Provenance: rbr_sse_non4gb:0x0043bce0, rbr_sse_non4gb:0x0043bd30, rbr_sse_non4gb:0x0043bdb0
 #[must_use]
@@ -426,11 +428,14 @@ pub fn rbr_lua_random_step_unique(
         return min;
     }
     let span = (max as i64 - min as i64 + 1) as u64;
-    let mut val = min + (u64::from(*seed) % span) as i32;
+    let mut probe = *seed;
+    let mut val = min + (u64::from(probe) % span) as i32;
     if unique_group_id != 0 && (drawn_values.len() as u64) < span {
-        while drawn_values.contains(&val) {
-            *seed = seed.wrapping_add(1);
-            val = min + (u64::from(*seed) % span) as i32;
+        let mut guard = 0u64;
+        while drawn_values.contains(&val) && guard < span {
+            probe = probe.wrapping_add(1);
+            val = min + (u64::from(probe) % span) as i32;
+            guard += 1;
         }
         drawn_values.push(val);
     }
@@ -1966,5 +1971,18 @@ mod tests {
         state.clear_unique_draw();
         assert_eq!(state.unique_group_id, 0);
         assert!(state.drawn_values.is_empty());
+
+        // 4. Verify `*seed` advances strictly once per draw even on collision (`RBR!0x0043bddb`/`0x0043be2b`).
+        let mut s_unique = 0x1234_5678u32;
+        let mut s_plain = 0x1234_5678u32;
+        let mut drawn = Vec::new();
+        for _ in 0..5 {
+            let _ = rbr_lua_random_step_unique(&mut s_unique, 7, &mut drawn, 1, 5);
+            let _ = rbr_lua_random_step(&mut s_plain, 1, 5);
+            assert_eq!(
+                s_unique, s_plain,
+                "collision probing must use local register without mutating persistent LCG seed"
+            );
+        }
     }
 }

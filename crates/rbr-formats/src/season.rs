@@ -2128,6 +2128,43 @@ pub struct SeasonRally {
 }
 
 impl SeasonRally {
+    /// Returns the canonical retail `country_id` (`0..=5`) matching `RBR!0x007d615c`
+    /// (`0 = USA`, `1 = Finland`, `2 = England/Britain`, `3 = Canberra/Australia`,
+    /// `4 = Japan`, `5 = France`) rather than the alphabetical `SeasonData::rallies` index.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005d6450, rbr_sse_non4gb:0x00599bf0
+    #[must_use]
+    pub fn country_id(&self) -> Option<u8> {
+        let low = self.name.to_ascii_lowercase();
+        if low.contains("usa") {
+            return Some(0);
+        }
+        if low.contains("finland") || low.contains("arctic") {
+            return Some(1);
+        }
+        if low.contains("england") || low.contains("britain") || low == "uk" {
+            return Some(2);
+        }
+        if low.contains("canberra") || low.contains("australia") {
+            return Some(3);
+        }
+        if low.contains("japan") {
+            return Some(4);
+        }
+        if low.contains("france") {
+            return Some(5);
+        }
+        self.stages.first().and_then(|st| match st.stage_id {
+            60..=69 => Some(0),
+            10..=19 => Some(1),
+            20..=29 => Some(2),
+            30..=39 => Some(3),
+            50..=59 => Some(4),
+            40..=49 => Some(5),
+            _ => None,
+        })
+    }
+
     /// Returns the ordered stage list for a given season tier (`1`, `2`, or `3`).
     #[must_use]
     pub fn stages_for_tier(&self, tier: u8) -> Vec<SeasonStageSlot> {
@@ -2953,5 +2990,34 @@ ID\t33_S1\t33_S2\t33_FINISH\t0_S1\t0_S2\t0_FINISH\n\
         let mut bad = encoded;
         *bad.last_mut().unwrap() = b'X';
         assert!(BinarySeasonSave::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn phase2_season_rally_canonical_country_id_matches_retail_0x007d615c() {
+        let mk = |name: &str, stage_id: u32| SeasonRally {
+            name: name.to_string(),
+            setup: SeasonRallySetup::default(),
+            stages: vec![SeasonStageSlot {
+                season_tier: 1,
+                stage_index: 0,
+                stage_id,
+                time_of_day: 0,
+                tint_set: 0,
+                hour: 10,
+                minute: 0,
+            }],
+        };
+        // Retail `0x007d615c`: 0=USA, 1=Finland, 2=England, 3=Canberra, 4=Japan, 5=France
+        assert_eq!(mk("USA", 61).country_id(), Some(0));
+        assert_eq!(mk("Finland", 10).country_id(), Some(1));
+        assert_eq!(mk("England", 20).country_id(), Some(2));
+        assert_eq!(mk("Canberra", 31).country_id(), Some(3));
+        assert_eq!(mk("Japan", 51).country_id(), Some(4));
+        assert_eq!(mk("France", 41).country_id(), Some(5));
+        // Stage-ID fallback when rally name is localized/custom
+        assert_eq!(mk("CustomRally", 33).country_id(), Some(3));
+        assert_eq!(mk("CustomRally", 45).country_id(), Some(5));
+        assert_eq!(mk("CustomRally", 62).country_id(), Some(0));
+        assert_eq!(mk("CustomRally", 999).country_id(), None);
     }
 }

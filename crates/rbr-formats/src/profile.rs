@@ -727,7 +727,8 @@ impl BinaryRbrProfile {
                 raw_records,
             });
         }
-        // Optional `TLIF` + 800 B input filter block + `ELIF` (`RBR!0x0048c0a0`).
+        // Optional `TLIF` + 800 B input filter block + `ELIF` (`RBR!0x0048bd60`,
+        // reader counterpart to `0x0048c0a0`).
         let mut input_filters_raw: Option<[u8; 800]> = None;
         if plain.get(cur..cur + 4) == Some(b"TLIF")
             && cur + 808 <= plain.len()
@@ -1103,6 +1104,190 @@ impl BinaryRbrProfile {
         self.entries
             .get(self.current_index as usize)
             .or_else(|| self.entries.first())
+    }
+}
+
+/// Retail fixed byte size of `SavedGames/pfresult.rst` (`0x4000` = `16,384` B, `RBR!0x0049dff0`).
+pub const BINARY_MENU_RESULT_BYTES: usize = 0x4000;
+/// Retail number of stage best-time records written by `CMenuSaving::WriteToBinStream` (`0x00585ad0`).
+pub const BINARY_MENU_RESULT_RECORD_COUNT: usize = 37;
+/// Retail magic tag bracketing the record table in `pfresult.rst` (`0x00585b0f`/`0x00585c8f`).
+pub const BINARY_MENU_RESULT_MAGIC: [u8; 4] = *b"UNEM";
+
+/// Single 52-byte (`0x34` B) stage best-time entry stored inside `SavedGames/pfresult.rst`
+/// (`rbr_sse_non4gb:0x00585ad0`, `0x00585c10`, consumed by `0x00567330`).
+///
+/// Provenance: rbr_sse_non4gb:0x00585ad0, rbr_sse_non4gb:0x00585c10
+#[derive(Debug, Clone, PartialEq)]
+pub struct BinaryMenuResultRecord {
+    pub stage_id: u32,
+    pub car_id: u32,
+    pub cp1_s: f32,
+    pub cp2_s: f32,
+    pub finish_s: f32,
+    pub driver_name: [u8; 32],
+}
+
+impl Default for BinaryMenuResultRecord {
+    fn default() -> Self {
+        Self {
+            stage_id: 0,
+            car_id: 0,
+            cp1_s: 0.0,
+            cp2_s: 0.0,
+            finish_s: 0.0,
+            driver_name: [0u8; 32],
+        }
+    }
+}
+
+impl BinaryMenuResultRecord {
+    /// Returns the NUL-terminated Latin-1 driver name string.
+    #[must_use]
+    pub fn driver_name_str(&self) -> String {
+        let end = self
+            .driver_name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.driver_name.len());
+        self.driver_name[..end].iter().map(|&b| char::from(b)).collect()
+    }
+
+    /// Writes `name` (Latin-1, truncated to 31 bytes + NUL) into `driver_name`.
+    pub fn set_driver_name(&mut self, name: &str) {
+        self.driver_name = [0u8; 32];
+        for (dst, ch) in self.driver_name[..31].iter_mut().zip(name.chars()) {
+            let code = ch as u32;
+            *dst = if code <= 0xFF { code as u8 } else { b'?' };
+        }
+    }
+}
+
+/// Retail binary `SavedGames/pfresult.rst` (`'UNEM'` 16,384-byte stage records file,
+/// `rbr_sse_non4gb:0x00585ad0` writer & `0x00585c10` reader).
+///
+/// Binary layout:
+/// - `0x0000..0x0004`: CRC32 (`rbr_save_checksum(&buf[4..0x4000])`)
+/// - `0x0004..0x0008`: `b"UNEM"`
+/// - `0x0008..0x000c`: record count (`37u32` = `0x25`)
+/// - `0x000c..0x0790`: `count × 52 B` [`BinaryMenuResultRecord`] entries
+/// - `0x0790..0x0794`: trailing `b"UNEM"`
+/// - `0x0794..0x4000`: zero padding
+///
+/// Provenance: rbr_sse_non4gb:0x00585ad0, rbr_sse_non4gb:0x00585c10
+#[derive(Debug, Clone, PartialEq)]
+pub struct BinaryMenuResultFile {
+    pub records: Vec<BinaryMenuResultRecord>,
+}
+
+impl Default for BinaryMenuResultFile {
+    fn default() -> Self {
+        Self {
+            records: vec![BinaryMenuResultRecord::default(); BINARY_MENU_RESULT_RECORD_COUNT],
+        }
+    }
+}
+
+impl BinaryMenuResultFile {
+    /// Parses a binary `pfresult.rst` buffer (`rbr_sse_non4gb:0x00585c10`), verifying the leading
+    /// CRC32 over `&data[4..]` and both `'UNEM'` magic tags.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00585c10
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.len() < 16 {
+            return Err(FormatError::UnexpectedEof {
+                offset: 0,
+                needed: 16,
+                available: data.len(),
+            });
+        }
+        let stored_crc = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        let expected_crc = rbr_save_checksum(&data[4..]);
+        if stored_crc != expected_crc {
+            return Err(FormatError::InvalidData {
+                context: "pfresult.rst",
+                detail: format!(
+                    "CRC32 mismatch: stored=0x{stored_crc:08x} computed=0x{expected_crc:08x}"
+                ),
+            });
+        }
+        if data[4..8] != BINARY_MENU_RESULT_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "UNEM",
+                actual: String::from_utf8_lossy(&data[4..8]).into_owned(),
+            });
+        }
+        let count = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let tail_off = 12usize
+            .checked_add(count.checked_mul(52).ok_or_else(|| FormatError::InvalidData {
+                context: "pfresult.rst",
+                detail: format!("record count overflow: {count}"),
+            })?)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "pfresult.rst",
+                detail: "record offset overflow".to_string(),
+            })?;
+        if tail_off + 4 > data.len() {
+            return Err(FormatError::UnexpectedEof {
+                offset: tail_off,
+                needed: 4,
+                available: data.len().saturating_sub(tail_off),
+            });
+        }
+        let mut records = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = 12 + i * 52;
+            let stage_id = u32::from_le_bytes(data[base..base + 4].try_into().unwrap());
+            let car_id = u32::from_le_bytes(data[base + 4..base + 8].try_into().unwrap());
+            let cp1_s = f32::from_le_bytes(data[base + 8..base + 12].try_into().unwrap());
+            let cp2_s = f32::from_le_bytes(data[base + 12..base + 16].try_into().unwrap());
+            let finish_s = f32::from_le_bytes(data[base + 16..base + 20].try_into().unwrap());
+            let mut driver_name = [0u8; 32];
+            driver_name.copy_from_slice(&data[base + 20..base + 52]);
+            records.push(BinaryMenuResultRecord {
+                stage_id,
+                car_id,
+                cp1_s,
+                cp2_s,
+                finish_s,
+                driver_name,
+            });
+        }
+        if data[tail_off..tail_off + 4] != BINARY_MENU_RESULT_MAGIC {
+            return Err(FormatError::InvalidMagic {
+                expected: "UNEM",
+                actual: String::from_utf8_lossy(&data[tail_off..tail_off + 4]).into_owned(),
+            });
+        }
+        Ok(Self { records })
+    }
+
+    /// Serializes into retail's exact `0x4000`-byte `pfresult.rst` layout (`rbr_sse_non4gb:0x00585ad0`)
+    /// with 37 fixed slots, bracketing `'UNEM'` tags, zero-padding, and leading CRC32.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00585ad0
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; BINARY_MENU_RESULT_BYTES];
+        buf[4..8].copy_from_slice(&BINARY_MENU_RESULT_MAGIC);
+        buf[8..12].copy_from_slice(&(BINARY_MENU_RESULT_RECORD_COUNT as u32).to_le_bytes());
+        for i in 0..BINARY_MENU_RESULT_RECORD_COUNT {
+            let rec = self.records.get(i);
+            let base = 12 + i * 52;
+            if let Some(r) = rec {
+                buf[base..base + 4].copy_from_slice(&r.stage_id.to_le_bytes());
+                buf[base + 4..base + 8].copy_from_slice(&r.car_id.to_le_bytes());
+                buf[base + 8..base + 12].copy_from_slice(&r.cp1_s.to_le_bytes());
+                buf[base + 12..base + 16].copy_from_slice(&r.cp2_s.to_le_bytes());
+                buf[base + 16..base + 20].copy_from_slice(&r.finish_s.to_le_bytes());
+                buf[base + 20..base + 52].copy_from_slice(&r.driver_name);
+            }
+        }
+        let tail_off = 12 + BINARY_MENU_RESULT_RECORD_COUNT * 52;
+        buf[tail_off..tail_off + 4].copy_from_slice(&BINARY_MENU_RESULT_MAGIC);
+        let crc = rbr_save_checksum(&buf[4..]);
+        buf[0..4].copy_from_slice(&crc.to_le_bytes());
+        buf
     }
 }
 
@@ -2071,5 +2256,42 @@ mod tests {
         let loaded = DriverProfile::load_pro(&tmp).expect("load pro");
         let _ = fs::remove_file(&tmp);
         assert_eq!(loaded.unlocked_mask, p.unlocked_mask);
+    }
+
+    #[test]
+    fn phase2_binary_menu_result_pfresult_rst_unem_roundtrip_0x00585ad0_0x00585c10() {
+        let mut f = BinaryMenuResultFile::default();
+        f.records[0].stage_id = 41;
+        f.records[0].car_id = 5;
+        f.records[0].cp1_s = 58.25;
+        f.records[0].cp2_s = 121.5;
+        f.records[0].finish_s = 214.75;
+        f.records[0].set_driver_name("MULLIGATAWNY");
+        f.records[36].stage_id = 66;
+        f.records[36].finish_s = 310.0;
+        f.records[36].set_driver_name("BURNS");
+
+        let bytes = f.encode();
+        assert_eq!(bytes.len(), BINARY_MENU_RESULT_BYTES);
+        assert_eq!(&bytes[4..8], b"UNEM");
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 37);
+        assert_eq!(&bytes[0x0790..0x0794], b"UNEM");
+
+        let decoded = BinaryMenuResultFile::parse(&bytes).expect("parse pfresult.rst");
+        assert_eq!(decoded, f);
+        assert_eq!(decoded.records[0].driver_name_str(), "MULLIGATAWNY");
+        assert_eq!(decoded.records[36].driver_name_str(), "BURNS");
+
+        // Corrupt payload byte -> CRC32 must reject.
+        let mut bad_crc = bytes.clone();
+        bad_crc[0x100] ^= 0x55;
+        assert!(BinaryMenuResultFile::parse(&bad_crc).is_err());
+
+        // Corrupt trailing UNEM with recomputed CRC -> magic check must reject.
+        let mut bad_tail = bytes;
+        bad_tail[0x0790] = b'X';
+        let new_crc = rbr_save_checksum(&bad_tail[4..]);
+        bad_tail[0..4].copy_from_slice(&new_crc.to_le_bytes());
+        assert!(BinaryMenuResultFile::parse(&bad_tail).is_err());
     }
 }

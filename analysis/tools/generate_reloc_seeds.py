@@ -335,7 +335,7 @@ def extract_reloc_filtered_seeds(
 
 
 def load_curated_seed_vas(path: Path) -> dict[str, set[int]]:
-    """Load non-`jtab` curated seed VAs from `ghidra_seed_vas.txt` grouped by artifact_id."""
+    """Load non-`jtab`/non-`internal` curated seed VAs from `ghidra_seed_vas.txt` grouped by artifact_id."""
     out: dict[str, set[int]] = {}
     if not path.is_file():
         return out
@@ -347,7 +347,7 @@ def load_curated_seed_vas(path: Path) -> dict[str, set[int]]:
         if len(parts) < 3:
             continue
         art, va_s, kind = parts[0], parts[1], parts[2]
-        if kind == "jtab":
+        if kind in {"jtab", "internal"}:
             continue
         out.setdefault(art, set()).add(int(va_s, 16))
     return out
