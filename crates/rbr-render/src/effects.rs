@@ -2405,8 +2405,15 @@ impl EffectsRenderer {
         self.particles.push(particle);
     }
 
-    /// Uploads current skidmark quads and camera-facing particle billboards to GPU buffers.
-    pub(crate) fn upload(&mut self, queue: &wgpu::Queue, camera: &Camera) {
+    /// Uploads skidmarks, particles, splashes, and 3D precipitation using optional extra
+    /// multi-view forward directions (`openRBRTriples` / `openRBRVR`) so side monitors do not
+    /// cull precipitation outside the center camera cone and billboards avoid `cos(angle)` skew.
+    pub(crate) fn upload(
+        &mut self,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        extra_view_fwds: &[Vec3],
+    ) {
         if self.skid_dirty {
             self.skid_verts_scratch.clear();
             // Iterate oldest -> newest across ring wrap so newer skidmarks always blend over older ones,
@@ -2442,80 +2449,87 @@ impl EffectsRenderer {
         self.active_particle_indices = 0;
         self.active_additive_particle_start = 0;
         self.active_additive_particle_count = 0;
-        let push_particle_quad = |verts: &mut Vec<EffectVertex>, p: Particle, cam_right: Vec3, cam_up: Vec3| {
-            let t = (p.age / p.lifetime).clamp(0.0, 1.0);
-            let size = p.size_start + (p.size_end - p.size_start) * t.sqrt();
-            let half = size * 0.5;
-            // Smooth fade-in over first 12%, gentle fade-out toward end of life.
-            let fade_in = (t / 0.12).clamp(0.0, 1.0);
-            let fade_out = (1.0 - t) * (1.0 - t * 0.35);
-            let alpha = (p.base_alpha * fade_in * fade_out).clamp(0.0, 0.92);
-            if alpha < 0.01 {
-                return;
-            }
-            // Retail velocity-stretched streak quad (`RBR!0x005edd20`: head -> head + vel * scale,
-            // ribbon half-width = 0.025 m).
-            if (p.mode - 6.0).abs() < 0.1 && p.vel.length_squared() > 0.25 {
-                let head = p.pos;
-                let tail = p.pos + p.vel * 0.04;
-                let side = cam_right * 0.025;
+            let multi_view_wide = !extra_view_fwds.is_empty();
+            let push_particle_quad = |verts: &mut Vec<EffectVertex>, p: Particle, cam_right: Vec3, cam_up: Vec3| {
+                let t = (p.age / p.lifetime).clamp(0.0, 1.0);
+                let size = p.size_start + (p.size_end - p.size_start) * t.sqrt();
+                let half = size * 0.5;
+                // Smooth fade-in over first 12%, gentle fade-out toward end of life.
+                let fade_in = (t / 0.12).clamp(0.0, 1.0);
+                let fade_out = (1.0 - t) * (1.0 - t * 0.35);
+                let alpha = (p.base_alpha * fade_in * fade_out).clamp(0.0, 0.92);
+                if alpha < 0.01 {
+                    return;
+                }
+                let eff_right = if multi_view_wide {
+                    let to_p = p.pos - camera.eye;
+                    Vec3::Y.cross(to_p).normalize_or(cam_right)
+                } else {
+                    cam_right
+                };
+                // Retail velocity-stretched streak quad (`RBR!0x005edd20`: head -> head + vel * scale,
+                // ribbon half-width = 0.025 m).
+                if (p.mode - 6.0).abs() < 0.1 && p.vel.length_squared() > 0.25 {
+                    let head = p.pos;
+                    let tail = p.pos + p.vel * 0.04;
+                    let side = eff_right * 0.025;
+                    let col = [p.color[0], p.color[1], p.color[2], alpha];
+                    let params = [p.mode, p.seed];
+                    verts.push(EffectVertex {
+                        position: (head - side).to_array(),
+                        uv: [0.0, 0.0],
+                        color: col,
+                        params,
+                    });
+                    verts.push(EffectVertex {
+                        position: (head + side).to_array(),
+                        uv: [1.0, 0.0],
+                        color: col,
+                        params,
+                    });
+                    verts.push(EffectVertex {
+                        position: (tail + side).to_array(),
+                        uv: [1.0, 1.0],
+                        color: col,
+                        params,
+                    });
+                    verts.push(EffectVertex {
+                        position: (tail - side).to_array(),
+                        uv: [0.0, 1.0],
+                        color: col,
+                        params,
+                    });
+                    return;
+                }
+                let r = eff_right * half;
+                let u = cam_up * half;
                 let col = [p.color[0], p.color[1], p.color[2], alpha];
                 let params = [p.mode, p.seed];
                 verts.push(EffectVertex {
-                    position: (head - side).to_array(),
+                    position: (p.pos - r + u).to_array(),
                     uv: [0.0, 0.0],
                     color: col,
                     params,
                 });
                 verts.push(EffectVertex {
-                    position: (head + side).to_array(),
+                    position: (p.pos + r + u).to_array(),
                     uv: [1.0, 0.0],
                     color: col,
                     params,
                 });
                 verts.push(EffectVertex {
-                    position: (tail + side).to_array(),
+                    position: (p.pos + r - u).to_array(),
                     uv: [1.0, 1.0],
                     color: col,
                     params,
                 });
                 verts.push(EffectVertex {
-                    position: (tail - side).to_array(),
+                    position: (p.pos - r - u).to_array(),
                     uv: [0.0, 1.0],
                     color: col,
                     params,
                 });
-                return;
-            }
-            let r = cam_right * half;
-            let u = cam_up * half;
-            let col = [p.color[0], p.color[1], p.color[2], alpha];
-            let params = [p.mode, p.seed];
-            verts.push(EffectVertex {
-                position: (p.pos - r + u).to_array(),
-                uv: [0.0, 0.0],
-                color: col,
-                params,
-            });
-            verts.push(EffectVertex {
-                position: (p.pos + r + u).to_array(),
-                uv: [1.0, 0.0],
-                color: col,
-                params,
-            });
-            verts.push(EffectVertex {
-                position: (p.pos + r - u).to_array(),
-                uv: [1.0, 1.0],
-                color: col,
-                params,
-            });
-            verts.push(EffectVertex {
-                position: (p.pos - r - u).to_array(),
-                uv: [0.0, 1.0],
-                color: col,
-                params,
-            });
-        };
+            };
         let is_additive_flame = |mode: f32| (9.5..11.5).contains(&mode);
         if !self.particles.is_empty() {
             let cam_right = camera.right();
@@ -2709,8 +2723,18 @@ impl EffectsRenderer {
             };
             let span_xz = if self.precip_is_snow { 22.0 } else { 20.0 };
             let span_y = active_precip_cfg.fall_height_m.clamp(4.0, 30.0);
-            let box_center =
-                camera.eye + cam_fwd * (5.0 + active_precip_cfg.forward_dist_m.clamp(0.0, 10.0));
+            let fwd_shift = if multi_view_wide {
+                // Keep precipitation box centered closer to the camera so angled side monitors
+                // (`±60°`) remain filled across their entire horizontal field of view.
+                active_precip_cfg.forward_dist_m.clamp(0.0, 4.0)
+            } else {
+                5.0 + active_precip_cfg.forward_dist_m.clamp(0.0, 10.0)
+            };
+            let box_center = camera.eye + cam_fwd * fwd_shift;
+            let visible_in_any_view = |to_p: Vec3| -> bool {
+                to_p.dot(cam_fwd) >= 0.35
+                    || extra_view_fwds.iter().any(|&fwd| to_p.dot(fwd) >= 0.35)
+            };
             let min_corner = box_center - Vec3::new(span_xz * 0.5, span_y * 0.42, span_xz * 0.5);
             let t = self.precip_time;
             let rel_vel = if active_precip_cfg.add_car_velocity {
@@ -2784,7 +2808,7 @@ impl EffectsRenderer {
                 if !pos.is_finite() || !dist_sq.is_finite() || dist_sq < 1.15 || dist_sq > (span_xz * span_xz) {
                     continue;
                 }
-                if to_p.dot(cam_fwd) < 0.35 {
+                if !visible_in_any_view(to_p) {
                     continue;
                 }
                 let dist = dist_sq.sqrt();
@@ -2795,7 +2819,12 @@ impl EffectsRenderer {
                 }
 
                 let (r_vec, u_vec) = if self.precip_is_snow {
-                    (cam_right * half_w, cam_up * half_h)
+                    let eff_right = if multi_view_wide {
+                        Vec3::Y.cross(to_p).normalize_or(cam_right)
+                    } else {
+                        cam_right
+                    };
+                    (eff_right * half_w, cam_up * half_h)
                 } else {
                     let side = to_p.cross(v_dir).normalize_or(cam_right);
                     (side * half_w, v_dir * half_h)
@@ -2860,14 +2889,19 @@ impl EffectsRenderer {
                         + dir * (u_t * cone_len * 2.0)
                         + side_a * (ang.cos() * rad_j)
                         + side_b * (ang.sin() * rad_j - fall_off * 0.35);
-                    if !pos.is_finite() || (pos - camera.eye).dot(cam_fwd) < 0.35 {
+                    if !pos.is_finite() || !visible_in_any_view(pos - camera.eye) {
                         continue;
                     }
                     let beam_fade = (1.0 - u_t).powf(1.2) * (0.45 + 0.55 * self.precip_intensity);
                     let col = [1.0, 0.96, 0.86, beam_fade.clamp(0.05, 0.82)];
                     let (r_vec, u_vec, mode) = if self.precip_is_snow {
                         let sz = 0.036 + h3 * 0.034;
-                        (cam_right * sz, cam_up * sz, 7.0f32)
+                        let eff_right = if multi_view_wide {
+                            Vec3::Y.cross(pos - camera.eye).normalize_or(cam_right)
+                        } else {
+                            cam_right
+                        };
+                        (eff_right * sz, cam_up * sz, 7.0f32)
                     } else {
                         let v_dir = Vec3::new(wind_x_base, -16.0, wind_z_base) - rel_vel * 0.3;
                         let s_dir = v_dir.normalize_or(Vec3::NEG_Y);

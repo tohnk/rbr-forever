@@ -27,7 +27,8 @@ pub struct GaugerTelemetryInput {
     pub stage_time_s: f32,
     /// Gear (`-1 = R`, `0 = N`, `1..=6 = 1..6`).
     pub gear: i32,
-    /// Raw wheel lock/slip scalar (`GaugerPlugin` computes `max(0.0, raw - 1.0)` clamped `0..=100%`).
+    /// Raw wheel lock/slip scalar (`GaugerPlugin.dll!0x10004911` computes `max(0.0, raw - 1.0) * 100.0`,
+    /// clamped to `0..=100%`, so raw `[1.0, 2.0]` maps to `0..=100%`).
     pub lock_slip_raw: f32,
     /// Normalized steering in `[-1.0, +1.0]` (`-1 = full left`, `0 = center`, `+1 = full right`).
     pub steering: f32,
@@ -65,10 +66,10 @@ impl GaugerTelemetryInput {
             total_trip_m,
             from_start_m,
             to_finish_m,
-            stage_time_s: snap.race_time_s.abs(),
+            stage_time_s: snap.race_time_s.max(0.0),
             // `gear_rbrhud`: `0 = R, 1 = N, 2 = 1st, ...` -> `Gauger`: `-1 = R, 0 = N, 1 = 1st, ...`
             gear: i32::from(snap.gear_rbrhud) - 1,
-            lock_slip_raw: 1.0 + snap.wheel_slip.clamp(0.0, 1.0) * 100.0,
+            lock_slip_raw: 1.0 + snap.wheel_slip.clamp(0.0, 1.0),
             steering: snap.steering,
             throttle: snap.throttle,
             brake: snap.brake,
@@ -96,7 +97,7 @@ impl GaugerTripIntegrator {
 
     pub fn update(&mut self, stage_time_s: f32, speed_kmh: f32) -> f32 {
         let t_now = if stage_time_s.is_finite() {
-            stage_time_s.abs()
+            stage_time_s.max(0.0)
         } else {
             0.0
         };
@@ -223,8 +224,48 @@ pub fn convert_gauger_units(cfg: &GaugerConfig, input: &GaugerTelemetryInput) ->
     } else {
         input.boost_abs_pa - 101_325.0
     };
-    let lock_slip_pct = (input.lock_slip_raw - 1.0).clamp(0.0, 100.0);
+    let lock_slip_pct = ((input.lock_slip_raw - 1.0) * 100.0).clamp(0.0, 100.0);
     (speed, water, boost_pa, lock_slip_pct)
+}
+
+/// Synthesizes full-scale `100%` preview telemetry for `GaugerPlugin` `Test` mode
+/// (`GaugerPlugin.dll!0x100046a9..0x10004724`).
+#[must_use]
+pub fn synthesize_gauger_test_input(cfg: &GaugerConfig) -> GaugerTelemetryInput {
+    let speed_kmh = if cfg.use_mile_per_hour {
+        cfg.max_speed.max(1.0) / 0.621_371_2
+    } else {
+        cfg.max_speed.max(1.0)
+    };
+    let water_temp_c = if cfg.use_degree_fahrenheit {
+        (cfg.max_water_temperature - 32.0) / 1.8
+    } else {
+        cfg.max_water_temperature
+    };
+    let boost_abs_pa = if cfg.use_absolute_pressure {
+        cfg.max_boost_pressure
+    } else {
+        cfg.max_boost_pressure + 101_325.0
+    };
+    GaugerTelemetryInput {
+        speed_kmh,
+        rpm: cfg.max_revolutions.max(cfg.max_rev_shift_up_light),
+        water_temp_c,
+        boost_abs_pa,
+        total_trip_m: 12_345.6,
+        from_start_m: 1_234.5,
+        to_finish_m: 5_678.9,
+        stage_time_s: 123.456,
+        gear: 6,
+        lock_slip_raw: 2.0,
+        steering: 1.0,
+        throttle: 1.0,
+        brake: 1.0,
+        handbrake: 1.0,
+        clutch: 1.0,
+        in_race: true,
+        is_replay: false,
+    }
 }
 
 /// Computes the visible ordered channel list and outer background panel rectangle per `Gauger.png`.
@@ -257,7 +298,7 @@ pub fn compute_gauger_layout(
     let per_col = cfg.gauges_per_column.max(1) as usize;
     let max_slot = slots.iter().map(|&(p, _)| p as usize).max().unwrap_or(0);
     let columns = (max_slot / per_col) + 1;
-    let rows_used = if columns > 1 {
+    let rows_used = if columns > 1 || cfg.num_visible_gauges < 0 {
         per_col
     } else {
         (max_slot + 1).min(per_col)
@@ -320,6 +361,15 @@ pub(crate) fn emit_gauger_hud(
     let text_scale = ((cfg.font_height.clamp(8, 48) as f32 * s) / 14.0).clamp(0.55, 3.0);
     let text_y_off = ((gw - 11.0 * text_scale) * 0.5).max(1.0);
 
+    let effective_input_storage;
+    let input = if state.test_mode {
+        effective_input_storage = synthesize_gauger_test_input(cfg);
+        &effective_input_storage
+    } else {
+        input
+    };
+    let draw_text = font_col[3] > 0.002;
+    let draw_digits = draw_text && nw > 0.5;
     let (speed_val, water_val, boost_pa, lock_slip_pct) = convert_gauger_units(cfg, input);
 
     for &(slot_idx, ch) in &lay.visible_slots {
@@ -334,8 +384,16 @@ pub(crate) fn emit_gauger_hud(
         match ch {
             GaugerChannel::ShiftUpLight => {
                 let n = cfg.number_shift_up_lights.max(1) as usize;
-                let skip = cfg.shift_up_light_skip * s;
-                let seg_w = ((gl - (n.saturating_sub(1) as f32) * skip) / n as f32).max(1.0);
+                let mut skip = cfg.shift_up_light_skip * s;
+                let raw_seg_w = (gl - (n.saturating_sub(1) as f32) * skip) / n as f32;
+                let seg_w = if raw_seg_w < 1.0 {
+                    // Retail `0x100041e7..0x1000420e` clamps `seg_w = 1.0` and shrinks `skip`
+                    // by `(1.0 - raw_seg_w)` so the LED strip does not overflow `gl`.
+                    skip = (skip - (1.0 - raw_seg_w)).max(0.0);
+                    1.0
+                } else {
+                    raw_seg_w
+                };
                 let lit = compute_shift_lights_lit(cfg, input.rpm);
                 let lit_col = gauger_argb_to_linear(cfg.shift_up_light_color);
                 let unlit_col = gauger_argb_to_linear(cfg.shift_up_light_back_color);
@@ -346,26 +404,36 @@ pub(crate) fn emit_gauger_hud(
                         b.rect(sx, y0, seg_w, gw, col_seg);
                     }
                 }
-                let txt = format!("{:>4}rpm", round_half_up_i32(input.rpm.max(0.0)));
-                let tw = b.text_width(&txt, text_scale);
-                b.text_shadow(num_x + (nw - tw).max(0.0), y0 + text_y_off, &txt, text_scale, font_col);
+                if draw_digits {
+                    let txt = format!("{:>4} rpm", round_half_up_i32(input.rpm.max(0.0)));
+                    let tw = b.text_width(&txt, text_scale);
+                    b.text_shadow(
+                        num_x + (nw - tw).max(0.0),
+                        y0 + text_y_off,
+                        &txt,
+                        text_scale,
+                        font_col,
+                    );
+                }
             }
             GaugerChannel::Time => {
                 if bar_col[3] > 0.002 {
-                    b.rect(x0, y0, gl + nw, gw, bar_col);
+                    b.rect(x0, y0, gl, gw, bar_col);
                 }
-                let total_ms = (input.stage_time_s.max(0.0) * 1000.0).round() as u64;
-                let mins = (total_ms / 60_000) % 100;
-                let secs = (total_ms / 1_000) % 60;
-                let ms = total_ms % 1_000;
-                let txt = format!("Time  {mins:02}:{secs:02}.{ms:03}");
-                b.text_centered(
-                    x0 + (gl + nw) * 0.5,
-                    y0 + text_y_off,
-                    &txt,
-                    text_scale,
-                    font_col,
-                );
+                if draw_text {
+                    let total_ms = (input.stage_time_s.max(0.0) * 1000.0).round() as u64;
+                    let mins = (total_ms / 60_000) % 100;
+                    let secs = (total_ms / 1_000) % 60;
+                    let ms = total_ms % 1_000;
+                    let txt = format!("Time  {mins:02}:{secs:02}.{ms:03}");
+                    b.text_centered(
+                        x0 + (gl + nw) * 0.5,
+                        y0 + text_y_off,
+                        &txt,
+                        text_scale,
+                        font_col,
+                    );
+                }
             }
             GaugerChannel::Steering => {
                 if gauge_bg_col[3] > 0.002 {
@@ -382,54 +450,76 @@ pub(crate) fn emit_gauger_hud(
                     };
                     b.rect(fx, y0, fill_w, gw, bar_col);
                 }
-                b.text_centered(
-                    x0 + gl * 0.5,
-                    y0 + text_y_off,
-                    ch.display_label(),
-                    text_scale,
-                    font_col,
-                );
-                let ind = if steer < -0.005 {
-                    "L"
-                } else if steer > 0.005 {
-                    "R"
-                } else {
-                    "C"
-                };
-                let ind_x = (num_x + nw - cfg.indicator_offset * s).max(num_x + 2.0 * s);
-                b.text_shadow(ind_x, y0 + text_y_off, ind, text_scale, font_col);
-                let pct = round_half_up_i32(steer.abs() * 100.0).clamp(0, 100);
-                let txt = format!("{pct:>3}%");
-                let tw = b.text_width(&txt, text_scale);
-                b.text_shadow(num_x + (nw - tw).max(0.0), y0 + text_y_off, &txt, text_scale, font_col);
+                if draw_text {
+                    b.text_centered(
+                        x0 + gl * 0.5,
+                        y0 + text_y_off,
+                        ch.display_label(),
+                        text_scale,
+                        font_col,
+                    );
+                    let ind = if steer < -0.005 {
+                        "L"
+                    } else if steer > 0.005 {
+                        "R"
+                    } else {
+                        "C"
+                    };
+                    // Retail `0x10003fa2..0x10003fea`: `round(num_rect.right - IndicatorOffset * scale)`
+                    // with NO lower clamp to `num_x`, allowing presets like `Minimal.cfg` and
+                    // `Controls II - 1 row.cfg` to place `L/C/R` inside the right end of the bar.
+                    let ind_x = (num_x + nw - cfg.indicator_offset * s).round();
+                    b.text_shadow(ind_x, y0 + text_y_off, ind, text_scale, font_col);
+                }
+                if draw_digits {
+                    let pct = round_half_up_i32(steer.abs() * 100.0).clamp(0, 100);
+                    let txt = format!("{pct:>3} %");
+                    let tw = b.text_width(&txt, text_scale);
+                    b.text_shadow(
+                        num_x + (nw - tw).max(0.0),
+                        y0 + text_y_off,
+                        &txt,
+                        text_scale,
+                        font_col,
+                    );
+                }
             }
             GaugerChannel::TotalTrip | GaugerChannel::FromStart | GaugerChannel::ToFinish => {
                 if bar_col[3] > 0.002 {
                     b.rect(x0, y0, gl, gw, bar_col);
                 }
-                b.text_centered(
-                    x0 + gl * 0.5,
-                    y0 + text_y_off,
-                    ch.display_label(),
-                    text_scale,
-                    font_col,
-                );
-                let dist_m = match ch {
-                    GaugerChannel::TotalTrip => input.total_trip_m.max(0.0),
-                    GaugerChannel::FromStart => input.from_start_m.max(0.0),
-                    _ => input.to_finish_m.max(0.0),
-                };
-                let txt = format!("{dist_m:.1}m");
-                let tw = b.text_width(&txt, text_scale);
-                b.text_shadow(num_x + (nw - tw).max(0.0), y0 + text_y_off, &txt, text_scale, font_col);
+                if draw_text {
+                    b.text_centered(
+                        x0 + gl * 0.5,
+                        y0 + text_y_off,
+                        ch.display_label(),
+                        text_scale,
+                        font_col,
+                    );
+                }
+                if draw_digits {
+                    let dist_m = match ch {
+                        GaugerChannel::TotalTrip => input.total_trip_m.max(0.0),
+                        GaugerChannel::FromStart => input.from_start_m.max(0.0),
+                        _ => input.to_finish_m.max(0.0),
+                    };
+                    let txt = format!("{dist_m:.1} m");
+                    let tw = b.text_width(&txt, text_scale);
+                    b.text_shadow(
+                        num_x + (nw - tw).max(0.0),
+                        y0 + text_y_off,
+                        &txt,
+                        text_scale,
+                        font_col,
+                    );
+                }
             }
             _ => {
                 let (frac, num_str) = match ch {
                     GaugerChannel::Gear => {
+                        // Retail `0x1000496d..0x100049cb` clamps Reverse (`gear < 0`) to `0.0` bar width.
                         let f = if input.gear > 0 {
                             (input.gear as f32 / 6.0).clamp(0.0, 1.0)
-                        } else if input.gear < 0 {
-                            1.0 / 6.0
                         } else {
                             0.0
                         };
@@ -444,43 +534,43 @@ pub(crate) fn emit_gauger_hud(
                     }
                     GaugerChannel::LockSlip => (
                         (lock_slip_pct / 100.0).clamp(0.0, 1.0),
-                        format!("{:>3}%", round_half_up_i32(lock_slip_pct)),
+                        format!("{:>3} %", round_half_up_i32(lock_slip_pct)),
                     ),
                     GaugerChannel::BoostPressure => {
                         let denom = (cfg.max_boost_pressure - cfg.min_boost_pressure).max(1.0);
                         let f = ((boost_pa - cfg.min_boost_pressure) / denom).clamp(0.0, 1.0);
                         let kpa = round_half_up_i32(boost_pa / 1000.0);
-                        (f, format!("{kpa:>4}kPa"))
+                        (f, format!("{kpa:>4} kPa"))
                     }
                     GaugerChannel::WaterTemperature => {
                         let f = (water_val / cfg.max_water_temperature.max(1.0)).clamp(0.0, 1.0);
-                        let unit = if cfg.use_degree_fahrenheit { "F" } else { "C" };
+                        let unit = if cfg.use_degree_fahrenheit { " F" } else { " C" };
                         (f, format!("{:>4}{unit}", round_half_up_i32(water_val)))
                     }
                     GaugerChannel::Speed => {
                         let f = (speed_val.abs() / cfg.max_speed.max(1.0)).clamp(0.0, 1.0);
-                        let unit = if cfg.use_mile_per_hour { "mph" } else { "km/h" };
+                        let unit = if cfg.use_mile_per_hour { " mph" } else { " km/h" };
                         (f, format!("{:>4}{unit}", round_half_up_i32(speed_val.abs())))
                     }
                     GaugerChannel::Revolutions => {
                         let f = (input.rpm.max(0.0) / cfg.max_revolutions.max(1.0)).clamp(0.0, 1.0);
-                        (f, format!("{:>4}rpm", round_half_up_i32(input.rpm.max(0.0))))
+                        (f, format!("{:>4} rpm", round_half_up_i32(input.rpm.max(0.0))))
                     }
                     GaugerChannel::Throttle => {
                         let v = input.throttle.clamp(0.0, 1.0);
-                        (v, format!("{:>3}%", round_half_up_i32(v * 100.0)))
+                        (v, format!("{:>3} %", round_half_up_i32(v * 100.0)))
                     }
                     GaugerChannel::Brake => {
                         let v = input.brake.clamp(0.0, 1.0);
-                        (v, format!("{:>3}%", round_half_up_i32(v * 100.0)))
+                        (v, format!("{:>3} %", round_half_up_i32(v * 100.0)))
                     }
                     GaugerChannel::HandBrake => {
                         let v = input.handbrake.clamp(0.0, 1.0);
-                        (v, format!("{:>3}%", round_half_up_i32(v * 100.0)))
+                        (v, format!("{:>3} %", round_half_up_i32(v * 100.0)))
                     }
                     GaugerChannel::Clutch => {
                         let v = input.clutch.clamp(0.0, 1.0);
-                        (v, format!("{:>3}%", round_half_up_i32(v * 100.0)))
+                        (v, format!("{:>3} %", round_half_up_i32(v * 100.0)))
                     }
                     _ => (0.0, String::new()),
                 };
@@ -491,24 +581,34 @@ pub(crate) fn emit_gauger_hud(
                 if bar_col[3] > 0.002 && frac > 0.002 {
                     b.rect(x0, y0, gl * frac, gw, bar_col);
                 }
-                b.text_centered(
-                    x0 + gl * 0.5,
-                    y0 + text_y_off,
-                    ch.display_label(),
-                    text_scale,
-                    font_col,
-                );
-                if ch == GaugerChannel::Gear {
-                    b.text_centered(num_x + nw * 0.5, y0 + text_y_off, &num_str, text_scale, font_col);
-                } else {
-                    let tw = b.text_width(&num_str, text_scale);
-                    b.text_shadow(
-                        num_x + (nw - tw).max(0.0),
+                if draw_text {
+                    b.text_centered(
+                        x0 + gl * 0.5,
                         y0 + text_y_off,
-                        &num_str,
+                        ch.display_label(),
                         text_scale,
                         font_col,
                     );
+                }
+                if draw_digits {
+                    if ch == GaugerChannel::Gear {
+                        b.text_centered(
+                            num_x + nw * 0.5,
+                            y0 + text_y_off,
+                            &num_str,
+                            text_scale,
+                            font_col,
+                        );
+                    } else {
+                        let tw = b.text_width(&num_str, text_scale);
+                        b.text_shadow(
+                            num_x + (nw - tw).max(0.0),
+                            y0 + text_y_off,
+                            &num_str,
+                            text_scale,
+                            font_col,
+                        );
+                    }
                 }
             }
         }
@@ -528,12 +628,12 @@ mod tests {
         assert_eq!(compute_shift_lights_lit(&cfg, 6000.0), 5);
         assert_eq!(compute_shift_lights_lit(&cfg, 7500.0), 5);
 
-        // Metric + gauge pressure + LockSlip = max(0, raw - 1).
+        // Metric + gauge pressure + LockSlip = max(0, (raw - 1) * 100) (`0x10004911`).
         let input = GaugerTelemetryInput {
             speed_kmh: 100.0,
             water_temp_c: 80.0,
             boost_abs_pa: 251_325.0,
-            lock_slip_raw: 26.0,
+            lock_slip_raw: 1.25,
             in_race: true,
             is_replay: false,
             ..Default::default()
@@ -543,6 +643,19 @@ mod tests {
         assert!((wat_c - 80.0).abs() < 1e-4);
         assert!((bst_g - 150_000.0).abs() < 1e-2);
         assert!((slip - 25.0).abs() < 1e-4);
+
+        // Full-scale Test mode synthesizes max values for all channels (`0x100046a9`).
+        let test_in = synthesize_gauger_test_input(&cfg);
+        assert!((test_in.rpm - cfg.max_revolutions).abs() < 1e-3);
+        assert_eq!(test_in.gear, 6);
+        assert!((test_in.lock_slip_raw - 2.0).abs() < 1e-5);
+        assert!((test_in.throttle - 1.0).abs() < 1e-5);
+
+        // Negative countdown stage time does not trip trip-odometer backward reset.
+        let mut cd_trip = GaugerTripIntegrator::default();
+        assert_eq!(cd_trip.update(-4.0, 0.0), 0.0);
+        assert_eq!(cd_trip.update(-1.0, 0.0), 0.0);
+        assert!((cd_trip.update(1.0, 36.0) - 10.0).abs() < 1e-3);
 
         // Imperial + absolute pressure.
         cfg.use_mile_per_hour = true;
@@ -596,5 +709,78 @@ mod tests {
         cfg1080.gauger_layout_y = 1050.0;
         let clamped = compute_gauger_layout(&cfg1080, 1280.0, 720.0, true).expect("clamped");
         assert!(clamped.panel_rect[1] + clamped.panel_rect[3] <= 720.0 + 1e-3);
+        // Single-column panel height uses `GaugesPerColumn` when `NumVisibleGauges < 0` (`0x10003815`).
+        let mut single_col = GaugerConfig::default_for_yres(768);
+        single_col.positions = [-1; 16];
+        single_col.positions[GaugerChannel::Throttle as usize] = 0;
+        single_col.positions[GaugerChannel::Brake as usize] = 1;
+        single_col.gauges_per_column = 8;
+        single_col.num_visible_gauges = -1;
+        let sc_lay = compute_gauger_layout(&single_col, 1280.0, 720.0, false).expect("single col");
+        assert_eq!(sc_lay.columns, 1);
+        let expected_h = 20.0 + 8.0 * 16.0 + 7.0 * 4.0;
+        assert!((sc_lay.panel_rect[3] - expected_h).abs() < 1e-3);
+    }
+
+    #[test]
+    fn gauger_transparent_font_and_zero_digit_width_presets_emit_cleanly() {
+        // `Controls - Transparent.cfg` (`Font = 0x00FFFFFF`) emits zero text/shadow quads.
+        let mut transparent_cfg = GaugerConfig::default_for_yres(768);
+        transparent_cfg.font_color = 0x00FF_FFFF;
+        let state = GaugerOverlayState {
+            enabled: true,
+            test_mode: false,
+            preset_name: "Transparent".to_string(),
+            config: transparent_cfg,
+        };
+        let input = GaugerTelemetryInput {
+            in_race: true,
+            throttle: 1.0,
+            gear: -1, // Reverse gear must emit 0 bar fill (`0x1000496d`)
+            steering: 0.5,
+            ..Default::default()
+        };
+        let mut verts = Vec::new();
+        let mut inds = Vec::new();
+        {
+            let mut batch = crate::hud::HudBatch::new_for_test(1280.0, 720.0, &mut verts, &mut inds);
+            emit_gauger_hud(&mut batch, &state, &input, 1280.0, 720.0);
+        }
+        assert!(
+            verts.iter().all(|v| v.params[0] == 0.0),
+            "Font = 0x00FFFFFF must emit zero text or shadow quads"
+        );
+
+        // `Minimal.cfg` (`DigitWidth = 0.0`, `IndicatorOffset = 16.0`) skips numeric column digits
+        // and places Steering `L/C/R` inside the right end of the bar (`num_x - 16 * s`).
+        let mut minimal_cfg = GaugerConfig::default_for_yres(768);
+        minimal_cfg.positions = [-1; 16];
+        minimal_cfg.positions[GaugerChannel::Steering as usize] = 0;
+        minimal_cfg.digit_width = 0.0;
+        minimal_cfg.indicator_offset = 16.0;
+        let min_state = GaugerOverlayState {
+            enabled: true,
+            test_mode: false,
+            preset_name: "Minimal".to_string(),
+            config: minimal_cfg,
+        };
+        verts.clear();
+        inds.clear();
+        {
+            let mut batch = crate::hud::HudBatch::new_for_test(1280.0, 720.0, &mut verts, &mut inds);
+            emit_gauger_hud(&mut batch, &min_state, &input, 1280.0, 720.0);
+        }
+        // Only label `"Steering"` + indicator `"R"` (1 char) text quads; NO `" 50 %"` digits!
+        // Maximum glyph X must stay inside the bar right edge (`30 + 10 + 100 = 140`).
+        let bar_right_ndc = (140.0 / 1280.0) * 2.0 - 1.0;
+        let max_glyph_x = verts
+            .iter()
+            .filter(|v| v.params[0] == 1.0)
+            .map(|v| v.pos[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_glyph_x <= bar_right_ndc + 0.005,
+            "Minimal.cfg (DigitWidth=0, IndicatorOffset=16) must keep L/C/R inside bar: max_x={max_glyph_x} > bar_right={bar_right_ndc}"
+        );
     }
 }

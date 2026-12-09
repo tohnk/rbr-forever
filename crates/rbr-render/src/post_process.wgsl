@@ -19,6 +19,9 @@ struct PostProcessUniform {
     // z: srgb_target (1.0 when main color target is *Srgb, 0.0 when non-sRGB)
     // w: unused
     flags: vec4<f32>,
+    // Per-viewport UV clamp box `[uv_min_x, uv_min_y, uv_max_x, uv_max_y]` isolating VR SBS
+    // eyes and openRBRTriples side monitors against cross-seam sampling / radial zoom bleed.
+    uv_bounds: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -71,7 +74,7 @@ fn srgb_to_target(rgb: vec3<f32>) -> vec3<f32> {
 }
 
 fn sample_scene_srgb(uv: vec2<f32>) -> vec3<f32> {
-    let clamped_uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let clamped_uv = clamp(uv, pp.uv_bounds.xy, pp.uv_bounds.zw);
     return scene_to_srgb(textureSample(tex_primary, pp_sampler, clamped_uv).rgb);
 }
 
@@ -106,13 +109,14 @@ fn fs_single_pass(in: VsOut) -> @location(0) vec4<f32> {
         out_srgb = src * (1.0 - edge);
     } else if (mode == 4u) {
         // Retail `CRadialFilter` (`filter/hlsl/warpspeed.hlsl`, `RBR!0x00624910`):
-        // 10-tap radial zoom blur around `(0.5, 0.5)` scaled by `fRadWidth` in `[0.0, 0.4]`.
+        // 10-tap radial zoom blur around each viewport's optical center scaled by `fRadWidth` in `[0.0, 0.4]`.
         let rad_w = pp.params.y;
-        let d = in.uv - vec2<f32>(0.5, 0.5);
+        let uv_center = 0.5 * (pp.uv_bounds.xy + pp.uv_bounds.zw);
+        let d = in.uv - uv_center;
         var acc = vec3<f32>(0.0);
         for (var i = 0; i < 10; i = i + 1) {
             let scale = 1.0 + rad_w * (f32(i) / 9.0);
-            acc = acc + sample_scene_srgb(d * scale + vec2<f32>(0.5, 0.5));
+            acc = acc + sample_scene_srgb(d * scale + uv_center);
         }
         out_srgb = acc * 0.1;
     } else if (mode == 5u) {
@@ -146,7 +150,7 @@ fn fs_glow_blur(in: VsOut) -> @location(0) vec4<f32> {
     var acc = vec3<f32>(0.0);
     for (var i = 0; i < 13; i = i + 1) {
         let offset = f32(i - 6) * step_uv;
-        let uv = clamp(in.uv + offset, vec2<f32>(0.0), vec2<f32>(1.0));
+        let uv = clamp(in.uv + offset, pp.uv_bounds.xy, pp.uv_bounds.zw);
         acc = acc + textureSample(tex_primary, pp_sampler, uv).rgb * weights[i];
     }
     return vec4<f32>(clamp(acc, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);

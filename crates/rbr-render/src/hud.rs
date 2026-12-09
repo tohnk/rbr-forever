@@ -1719,13 +1719,13 @@ pub struct SetupOverlayState {
 
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-struct HudVertex {
-    pos: [f32; 2],
-    uv: [f32; 2],
-    color: [f32; 4],
+pub(crate) struct HudVertex {
+    pub(crate) pos: [f32; 2],
+    pub(crate) uv: [f32; 2],
+    pub(crate) color: [f32; 4],
     /// `params[0]`: `0.0` solid rect, `1.0` SDF glyph, `2.0` sRGB RGBA icon.
     /// `params[1]`: SDF edge bias (`0.50` regular, `0.47` semi-bold).
-    params: [f32; 2],
+    pub(crate) params: [f32; 2],
 }
 
 /// Localized chrome labels stored on [`crate::Renderer`] so switching UI language updates
@@ -2643,10 +2643,19 @@ impl HudRenderer {
         }
 
         // `GaugerPlugin` 2-column horizontal bar-graph / shift-LED telemetry HUD (coexists with
-        // Digidash and RBRHUD; suppressed behind full-screen menu/loading/setup unless `test_mode`).
+        // Digidash and RBRHUD; suppressed behind full-screen menu/loading/setup, Pause/Results/
+        // Pacenote Editor, and Clean-Video `[U]` `HudDashMode::Off` unless `test_mode`).
         if let Some((g_state, g_input)) = gauger {
-            let full_screen_modal = loading.is_some() || setup.is_some() || menu.is_some();
-            if !full_screen_modal || g_state.test_mode {
+            let modal_or_hidden = loading.is_some()
+                || setup.is_some()
+                || menu.is_some()
+                || hud.is_some_and(|h| {
+                    h.pause_menu.is_some()
+                        || h.stage_results.is_some()
+                        || h.pacenote_editor.is_some()
+                        || h.dash_mode == HudDashMode::Off
+                });
+            if !modal_or_hidden || g_state.test_mode {
                 crate::gauger_hud::emit_gauger_hud(&mut b, g_state, g_input, sw, sh);
             }
         }
@@ -2763,7 +2772,17 @@ pub(crate) struct HudBatch<'a> {
     inds: &'a mut Vec<u32>,
 }
 
-impl HudBatch<'_> {
+impl<'a> HudBatch<'a> {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        sw: f32,
+        sh: f32,
+        verts: &'a mut Vec<HudVertex>,
+        inds: &'a mut Vec<u32>,
+    ) -> Self {
+        Self { sw, sh, verts, inds }
+    }
+
     fn to_ndc(&self, x: f32, y: f32) -> [f32; 2] {
         [(x / self.sw) * 2.0 - 1.0, 1.0 - (y / self.sh) * 2.0]
     }
@@ -2947,14 +2966,32 @@ impl HudBatch<'_> {
     }
 
     pub(crate) fn text_shadow(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+        if color[3] <= 0.002 {
+            return;
+        }
         let off = (px_scale * 0.65).max(0.75);
-        self.text(x + off, y + off, text, px_scale, srgb(0, 0, 0, 0.72));
+        self.text(
+            x + off,
+            y + off,
+            text,
+            px_scale,
+            srgb(0, 0, 0, 0.72 * color[3].clamp(0.0, 1.0)),
+        );
         self.text(x, y, text, px_scale, color);
     }
 
     pub(crate) fn text_shadow_bold(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+        if color[3] <= 0.002 {
+            return;
+        }
         let off = (px_scale * 0.65).max(0.75);
-        self.text_bold(x + off, y + off, text, px_scale, srgb(0, 0, 0, 0.72));
+        self.text_bold(
+            x + off,
+            y + off,
+            text,
+            px_scale,
+            srgb(0, 0, 0, 0.72 * color[3].clamp(0.0, 1.0)),
+        );
         self.text_bold(x, y, text, px_scale, color);
     }
 

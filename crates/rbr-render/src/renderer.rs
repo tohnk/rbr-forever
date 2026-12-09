@@ -56,9 +56,13 @@ use crate::scene::{
     downsample_rgba8_box, eval_articulated_link_local_matrix, transform_aabb,
 };
 use crate::sun_flares::SunFlareRenderer;
-use crate::triples::{TriplesRenderState, build_triples_frame_plan};
+use crate::triples::{
+    TriplesHalfHzCache, TriplesRenderState, TriplesScreenSlot, build_triples_frame_plan,
+};
 use crate::turntable::{CarTurntableRenderer, TurntableCarKey, TurntablePose};
-use crate::vr::{VrQuadGeometry, VrQuadRenderer, VrRenderState, build_vr_frame_plan};
+use crate::vr::{
+    VrOutputMode, VrQuadGeometry, VrQuadRenderer, VrRenderState, build_vr_frame_plan,
+};
 use crate::windscreen::{WindscreenOverlayInput, WindscreenRenderer};
 use crate::{RenderError, Result};
 
@@ -790,6 +794,7 @@ pub struct Renderer {
     loading_state: Option<LoadingOverlayState>,
     setup_state: Option<SetupOverlayState>,
     triples_state: TriplesRenderState,
+    triples_half_hz_cache: TriplesHalfHzCache,
     vr_state: VrRenderState,
     vr_quad_renderer: VrQuadRenderer,
     gauger_state: GaugerOverlayState,
@@ -1555,6 +1560,7 @@ impl Renderer {
             })
         });
         let vr_quad_renderer = VrQuadRenderer::new(&device, config.color_format);
+        let triples_half_hz_cache = TriplesHalfHzCache::new(&device, config.color_format);
 
         let samplers: [wgpu::Sampler; 9] = std::array::from_fn(|idx| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2022,6 +2028,7 @@ impl Renderer {
             loading_state: None,
             setup_state: None,
             triples_state: TriplesRenderState::default(),
+            triples_half_hz_cache,
             vr_state: VrRenderState::default(),
             vr_quad_renderer,
             gauger_state: GaugerOverlayState::default(),
@@ -2221,6 +2228,7 @@ impl Renderer {
         self.windscreen_renderer
             .set_car_wiper_pivots(scene.windscreen_wiper_pivots);
         self.post_process_renderer.reset_for_scene();
+        self.triples_half_hz_cache.invalidate();
         self.live_world_renderer.clear_transient_scene_state();
         self.sun_flare_renderer.reset_for_scene(&self.queue);
         self.frame_dt_s = 0.0;
@@ -4548,7 +4556,33 @@ impl Renderer {
 
     /// Sets the `openRBRTriples` multi-viewport state (`enabled = false` by default).
     pub fn set_triples_state(&mut self, state: TriplesRenderState) {
+        let half_hz_active = state.enabled
+            && match state.config.half_hz_mode() {
+                rbr_formats::triples::TriplesHalfHzMode::Off => false,
+                rbr_formats::triples::TriplesHalfHzMode::On => true,
+                rbr_formats::triples::TriplesHalfHzMode::BtbOnly => state.is_btb_stage,
+            };
+        if !half_hz_active {
+            self.triples_half_hz_cache.release();
+        } else if self.triples_state.enabled != state.enabled
+            || self.triples_state.config != state.config
+            || (self.triples_state.car_cam_horizon_adj - state.car_cam_horizon_adj).abs() > 1e-6
+        {
+            self.triples_half_hz_cache.invalidate();
+        }
+        if self.triples_state.enabled != state.enabled
+            || self.triples_state.config != state.config
+        {
+            self.post_process_renderer.invalidate_trail_history();
+        }
         self.triples_state = state;
+    }
+
+    /// Returns whether the lazy `openRBRTriples` `side_monitors_half_hz` retention cache is
+    /// currently allocated (`false` => `0 B` VRAM when Triples or `half_hz` is off).
+    #[must_use]
+    pub const fn has_triples_half_hz_allocated(&self) -> bool {
+        self.triples_half_hz_cache.is_allocated()
     }
 
     #[must_use]
@@ -4579,6 +4613,11 @@ impl Renderer {
     pub fn set_vr_state(&mut self, state: VrRenderState) {
         if !state.output_mode.is_active() {
             self.vr_quad_renderer.release_overlay_target();
+        } else {
+            self.triples_half_hz_cache.release();
+        }
+        if self.vr_state.output_mode != state.output_mode {
+            self.post_process_renderer.invalidate_trail_history();
         }
         self.vr_state = state;
     }
@@ -4679,27 +4718,81 @@ impl Renderer {
                 });
             }
             if !suppress_vr_loading {
-                let ui_vp = self.triples_center_viewport(width, height, camera);
-                self.hud_renderer.render(
-                    &self.device,
-                    &self.queue,
-                    &mut encoder,
-                    target_view,
-                    (width, height),
-                    ui_vp,
-                    None,
-                    None,
-                    self.loading_state.as_ref(),
-                    self.setup_state.as_ref(),
-                    None,
-                    0.0,
-                    0.0,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                );
+                if self.vr_state.output_mode == VrOutputMode::SideBySide {
+                    let vr_plan = build_vr_frame_plan(&self.vr_state, camera, width, height);
+                    let ov_w = (width / 2).clamp(320, 1280);
+                    let ov_h = height.clamp(240, 1080);
+                    let ov_view = self
+                        .vr_quad_renderer
+                        .ensure_overlay_target(&self.device, ov_w, ov_h);
+                    {
+                        let _clear_ov = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("rbr_vr_loading_overlay_clear"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: ov_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                    }
+                    self.hud_renderer.render(
+                        &self.device,
+                        &self.queue,
+                        &mut encoder,
+                        ov_view,
+                        (ov_w, ov_h),
+                        None,
+                        None,
+                        None,
+                        self.loading_state.as_ref(),
+                        self.setup_state.as_ref(),
+                        None,
+                        0.0,
+                        0.0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    let ov_aspect = ov_w as f32 / ov_h.max(1) as f32;
+                    let geom = VrQuadGeometry::menu_quad(ov_aspect, self.vr_state.config.menu_size);
+                    self.vr_quad_renderer.composite_into_eyes(
+                        &self.queue,
+                        &mut encoder,
+                        target_view,
+                        &vr_plan.views,
+                        geom,
+                    );
+                } else {
+                    let ui_vp = self.triples_center_viewport(width, height, camera);
+                    self.hud_renderer.render(
+                        &self.device,
+                        &self.queue,
+                        &mut encoder,
+                        target_view,
+                        (width, height),
+                        ui_vp,
+                        None,
+                        None,
+                        self.loading_state.as_ref(),
+                        self.setup_state.as_ref(),
+                        None,
+                        0.0,
+                        0.0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
             }
             self.last_frame_stats = FrameRenderStats::default();
             self.queue.submit(std::iter::once(encoder.finish()));
@@ -4717,6 +4810,8 @@ impl Renderer {
             view_proj: glam::Mat4,
             inv_view_proj: glam::Mat4,
             frustum: FrustumPlanes,
+            triples_slot: Option<TriplesScreenSlot>,
+            skip_scene_render: bool,
         }
 
         let vr_plan_opt = if self.vr_state.output_mode.is_active() {
@@ -4732,6 +4827,24 @@ impl Renderer {
         } else {
             None
         };
+        let triples_half_hz_active = triples_plan_opt.as_ref().is_some_and(|p| {
+            p.views.len() > 1
+                && match self.triples_state.config.half_hz_mode() {
+                    rbr_formats::triples::TriplesHalfHzMode::Off => false,
+                    rbr_formats::triples::TriplesHalfHzMode::On => true,
+                    rbr_formats::triples::TriplesHalfHzMode::BtbOnly => {
+                        self.triples_state.is_btb_stage
+                    }
+                }
+        });
+        if !triples_half_hz_active {
+            self.triples_half_hz_cache.release();
+        }
+        let half_hz_primed = if triples_half_hz_active {
+            self.triples_half_hz_cache.primed_for(width, height)
+        } else {
+            [false, false]
+        };
 
         let mut active_views: Vec<ActiveMainView> = Vec::with_capacity(3);
         let ui_viewport_rect: Option<[u32; 4]>;
@@ -4744,11 +4857,19 @@ impl Renderer {
                     view_proj: v.view_proj,
                     inv_view_proj: v.inv_view_proj,
                     frustum: v.frustum,
+                    triples_slot: None,
+                    skip_scene_render: false,
                 });
             }
             ui_viewport_rect = None;
         } else if let Some(ref t_plan) = triples_plan_opt {
             for (idx, v) in t_plan.views.iter().enumerate().take(3) {
+                let skip_scene_render = v.half_hz_deferred
+                    && match v.slot {
+                        TriplesScreenSlot::Left => half_hz_primed[0],
+                        TriplesScreenSlot::Right => half_hz_primed[1],
+                        TriplesScreenSlot::Center => false,
+                    };
                 active_views.push(ActiveMainView {
                     uniform_slot: idx,
                     viewport: v.viewport,
@@ -4756,6 +4877,8 @@ impl Renderer {
                     view_proj: v.view_proj,
                     inv_view_proj: v.inv_view_proj,
                     frustum: v.frustum,
+                    triples_slot: Some(v.slot),
+                    skip_scene_render,
                 });
             }
             ui_viewport_rect = Some(t_plan.center_ui_viewport);
@@ -4769,12 +4892,16 @@ impl Renderer {
                 view_proj: vp_single,
                 inv_view_proj: vp_single.inverse(),
                 frustum: FrustumPlanes::from_reversed_z_view_proj(vp_single),
+                triples_slot: None,
+                skip_scene_render: false,
             });
             ui_viewport_rect = None;
         }
 
         let vp = active_views[0].view_proj;
         let inv_vp = active_views[0].inv_view_proj;
+        let v0_cam = active_views[0].camera;
+        let v0_fwd = v0_cam.forward();
 
         let atmo = self.atmosphere;
         let sun_dir = atmo
@@ -4875,7 +5002,7 @@ impl Renderer {
         let is_internal_cam = self.cockpit_interior_mode || self.hide_driver_in_cockpit;
         let mut frame_models = self.models.map(|m| m.to_cols_array_2d());
         frame_models[CAMERA_FOLLOW_SLOT as usize] =
-            glam::Mat4::from_translation(camera.eye).to_cols_array_2d();
+            glam::Mat4::from_translation(v0_cam.eye).to_cols_array_2d();
         let frame_u = FrameUniform {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
@@ -4886,7 +5013,7 @@ impl Renderer {
                 SHADOW_CASCADE_HALF_EXTENTS[2],
                 shadow_cascade_count as f32,
             ],
-            eye_pos: camera.eye.extend(1.0).to_array(),
+            eye_pos: v0_cam.eye.extend(1.0).to_array(),
             // `sun_dir.w = 1.0` enables software sRGB encoding on non-sRGB targets (`Audit C M9b`).
             sun_dir: sun_dir
                 .extend(if self.color_format.is_srgb() { 0.0 } else { 1.0 })
@@ -4953,7 +5080,7 @@ impl Renderer {
                 [0.0, 0.0, 0.0, self.water_anim_time_s]
             },
             models: frame_models,
-            cam_fwd: [cam_fwd.x, cam_fwd.y, cam_fwd.z, atmo.scatter_mode as f32],
+            cam_fwd: [v0_fwd.x, v0_fwd.y, v0_fwd.z, atmo.scatter_mode as f32],
             scatter_sun_c41: [
                 sc.sun_dir_c41[0],
                 sc.sun_dir_c41[1],
@@ -5036,7 +5163,24 @@ impl Renderer {
                 bytemuck::bytes_of(&v_u),
             );
         }
-        self.effects_renderer.upload(&self.queue, camera);
+        let fx_cam = if active_views.len() == 1 {
+            &v0_cam
+        } else {
+            camera
+        };
+        let mut extra_view_fwds = [glam::Vec3::ZERO; 3];
+        let mut extra_view_fwd_n = 0usize;
+        if active_views.len() > 1 {
+            for v in active_views.iter().take(3) {
+                extra_view_fwds[extra_view_fwd_n] = v.camera.forward();
+                extra_view_fwd_n += 1;
+            }
+        }
+        self.effects_renderer.upload(
+            &self.queue,
+            fx_cam,
+            &extra_view_fwds[..extra_view_fwd_n],
+        );
         let flare_body = if self.car_is_dynamic {
             self.models[1]
         } else {
@@ -5049,7 +5193,7 @@ impl Renderer {
         );
         self.live_world_renderer.update_light_flares(
             &self.queue,
-            camera,
+            fx_cam,
             flare_body,
             &self.car_light_flares,
             self.car_lights,
@@ -6380,7 +6524,7 @@ impl Renderer {
         }
         let pp_scene_active = !overlay_active && self.post_process_renderer.is_active();
         {
-            let scene_target_view = if pp_scene_active {
+            let post_triples_dst = if pp_scene_active {
                 self.post_process_renderer
                     .prepare_scene_target(&self.device, width, height)
                     .unwrap_or(target_view)
@@ -6388,44 +6532,52 @@ impl Renderer {
                 target_view
             };
             {
-                let ft = self
-                    .frame_targets
-                    .as_ref()
-                    .expect("frame targets ensured");
-                let (color_view, resolve_target, color_store) =
-                    if let Some(ref msaa) = ft.msaa_view {
-                        (msaa, Some(scene_target_view), wgpu::StoreOp::Discard)
-                    } else {
-                        (scene_target_view, None, wgpu::StoreOp::Store)
-                    };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rbr_main_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_view,
-                    resolve_target,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: color_store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &ft.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+                let scene_target_view = if triples_half_hz_active {
+                    self.triples_half_hz_cache
+                        .prepare(&self.device, width, height)
+                        .0
+                } else {
+                    post_triples_dst
+                };
+                {
+                    let ft = self
+                        .frame_targets
+                        .as_ref()
+                        .expect("frame targets ensured");
+                    let (color_view, resolve_target, color_store) =
+                        if let Some(ref msaa) = ft.msaa_view {
+                            (msaa, Some(scene_target_view), wgpu::StoreOp::Discard)
+                        } else {
+                            (scene_target_view, None, wgpu::StoreOp::Store)
+                        };
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("rbr_main_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: color_view,
+                            resolve_target,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: color_store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &ft.depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
 
-            let multi_view = active_views.len() > 1;
-            for cur_view in &active_views {
-                let [vx, vy, vw, vh] = cur_view.viewport;
-                if vw == 0 || vh == 0 {
-                    continue;
-                }
+                    let multi_view = active_views.len() > 1;
+                    for cur_view in &active_views {
+                        let [vx, vy, vw, vh] = cur_view.viewport;
+                        if cur_view.skip_scene_render || vw == 0 || vh == 0 {
+                            continue;
+                        }
                 if multi_view || cur_view.viewport != [0, 0, width, height] {
                     pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
                     pass.set_scissor_rect(vx, vy, vw, vh);
@@ -7569,20 +7721,28 @@ impl Renderer {
             } else {
                 self.frame_dt_s
             };
-                self.sun_flare_renderer.render(
-                    &self.queue,
-                    &mut encoder,
-                    scene_target_view,
-                    width,
-                    height,
-                    camera.eye,
-                    cam_fwd,
-                    vp,
-                    flare_sun_dir,
-                    atmo.car_shadow_alpha,
-                    atmo.night_dusk_factor,
-                    sun_dt_s,
-                );
+                for cur_view in &active_views {
+                    if cur_view.skip_scene_render
+                        || cur_view.viewport[2] == 0
+                        || cur_view.viewport[3] == 0
+                    {
+                        continue;
+                    }
+                    self.sun_flare_renderer.render(
+                        &self.queue,
+                        &mut encoder,
+                        scene_target_view,
+                        cur_view.uniform_slot,
+                        cur_view.viewport,
+                        cur_view.camera.eye,
+                        cur_view.camera.forward(),
+                        cur_view.view_proj,
+                        flare_sun_dir,
+                        atmo.car_shadow_alpha,
+                        atmo.night_dusk_factor,
+                        sun_dt_s,
+                    );
+                }
             }
 
             // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass
@@ -7590,16 +7750,19 @@ impl Renderer {
             // Note: `openRBRVR` `renderParticles = false` only suppresses 3D dust/gravel, NEVER windscreen.
             if !overlay_active {
                 if let Some(ref vr_plan) = vr_plan_opt {
-                    for v in &vr_plan.views {
-                        self.windscreen_renderer.render(
-                            &self.queue,
-                            &mut encoder,
-                            scene_target_view,
-                            width,
-                            height,
-                            Some(v.viewport),
-                        );
+                    let mut ws_vps = [None; 3];
+                    let ws_n = vr_plan.views.len().min(3);
+                    for (i, v) in vr_plan.views.iter().take(ws_n).enumerate() {
+                        ws_vps[i] = Some(v.viewport);
                     }
+                    self.windscreen_renderer.render_multi(
+                        &self.queue,
+                        &mut encoder,
+                        scene_target_view,
+                        width,
+                        height,
+                        &ws_vps[..ws_n],
+                    );
                 } else {
                     self.windscreen_renderer.render(
                         &self.queue,
@@ -7611,24 +7774,53 @@ impl Renderer {
                     );
                 }
             }
+            }
+            if triples_half_hz_active {
+                let mut hz_views = [([0u32; 4], TriplesScreenSlot::Center, false); 3];
+                let mut hz_n = 0usize;
+                for v in &active_views {
+                    if let Some(slot) = v.triples_slot
+                        && hz_n < 3
+                    {
+                        hz_views[hz_n] = (v.viewport, slot, v.skip_scene_render);
+                        hz_n += 1;
+                    }
+                }
+                self.triples_half_hz_cache.composite_and_retain(
+                    &mut encoder,
+                    post_triples_dst,
+                    &hz_views[..hz_n],
+                );
+            }
         }
 
         // 4a. Retail `filter.rbz` post-processing (`CPC_ImageFilter`, `RBR!0x00621af0`):
         //     ZERO offscreen RTs and ZERO passes when `RetailImageFilter::Off`.
         if pp_scene_active {
-            self.post_process_renderer
-                .render(&self.device, &self.queue, &mut encoder, target_view);
+            let mut pp_vps = [[0u32; 4]; 3];
+            let pp_n = active_views.len().min(3);
+            for (i, v) in active_views.iter().take(pp_n).enumerate() {
+                pp_vps[i] = v.viewport;
+            }
+            self.post_process_renderer.render(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                target_view,
+                &pp_vps[..pp_n],
+            );
         }
 
         // 4b. Top-center virtual interior rearview mirror bezel when active in interior cameras.
         let vr_floating_quad = vr_plan_opt
             .as_ref()
             .is_some_and(|p| p.use_floating_quad);
+        let hud_scale = self
+            .hud_state
+            .as_ref()
+            .map_or(1.0, |h| h.hud_config.sanitized_scale());
+        let vr_mirror_overlay = vr_floating_quad && render_mirror_rtt && virtual_mirror_drawn;
         if render_mirror_rtt && virtual_mirror_drawn && !vr_floating_quad {
-            let hud_scale = self
-                .hud_state
-                .as_ref()
-                .map_or(1.0, |h| h.hud_config.sanitized_scale());
             self.mirror_renderer.render_overlay(
                 &self.queue,
                 &mut encoder,
@@ -7640,18 +7832,25 @@ impl Renderer {
             );
         }
 
-        let turntable_overlay = if !vr_floating_quad
-            && self.loading_state.is_none()
+        let vr_ov_w = (width / 2).clamp(320, 1280);
+        let vr_ov_h = height.clamp(240, 1080);
+        let turntable_overlay = if self.loading_state.is_none()
             && self.turntable_renderer.has_car()
             && let Some(menu) = self.menu_state.as_ref()
             && let Some(cp) = menu.car_preview.as_ref()
             && cp.has_model
             && let Some(rects) = car_turntable_rects(
-                ui_viewport_rect.map_or((width, height), |r| (r[2], r[3])),
+                if vr_floating_quad {
+                    (vr_ov_w, vr_ov_h)
+                } else {
+                    ui_viewport_rect.map_or((width, height), |r| (r[2], r[3]))
+                },
                 menu,
             )
         {
-            let shifted_vp = if let Some([vx, vy, _, _]) = ui_viewport_rect {
+            let shifted_vp = if vr_floating_quad {
+                rects.viewport
+            } else if let Some([vx, vy, _, _]) = ui_viewport_rect {
                 [
                     rects.viewport[0] + vx as f32,
                     rects.viewport[1] + vy as f32,
@@ -7707,9 +7906,13 @@ impl Renderer {
         if let Some(ref vr_plan) = vr_plan_opt
             && vr_plan.use_floating_quad
         {
-            if rbrhud_overlay_visible || has_hud_draw {
-                let ov_w = (width / 2).clamp(320, 1280);
-                let ov_h = height.clamp(240, 1080);
+            if rbrhud_overlay_visible
+                || has_hud_draw
+                || vr_mirror_overlay
+                || turntable_overlay.is_some()
+            {
+                let ov_w = vr_ov_w;
+                let ov_h = vr_ov_h;
                 let ov_view = self
                     .vr_quad_renderer
                     .ensure_overlay_target(&self.device, ov_w, ov_h);
@@ -7728,6 +7931,17 @@ impl Renderer {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
+                }
+                if vr_mirror_overlay {
+                    self.mirror_renderer.render_overlay(
+                        &self.queue,
+                        &mut encoder,
+                        ov_view,
+                        ov_w,
+                        ov_h,
+                        None,
+                        hud_scale,
+                    );
                 }
                 self.rbrhud_overlay_renderer.render(
                     &self.device,
@@ -7781,6 +7995,16 @@ impl Renderer {
                     );
                 } else {
                     self.hud_renderer.clear_last_quad_count();
+                }
+                if let Some((viewport_rect, hovered)) = turntable_overlay {
+                    self.turntable_renderer.render_overlay(
+                        &self.queue,
+                        &mut encoder,
+                        ov_view,
+                        (ov_w, ov_h),
+                        viewport_rect,
+                        hovered,
+                    );
                 }
                 let ov_aspect = ov_w as f32 / ov_h.max(1) as f32;
                 let is_menu_quad = self.menu_state.is_some()
@@ -7872,7 +8096,9 @@ impl Renderer {
             }
         }
 
-        if let Some((viewport_rect, hovered)) = turntable_overlay {
+        if !vr_floating_quad
+            && let Some((viewport_rect, hovered)) = turntable_overlay
+        {
             self.turntable_renderer.render_overlay(
                 &self.queue,
                 &mut encoder,
@@ -9649,5 +9875,128 @@ mod tests {
         assert!(!p_vr.allows_world_particles());
         p_vr.is_replay = true;
         assert!(p_vr.allows_world_particles());
+
+        // 8. VR SBS loading screen must render onto the floating 3D `menu_quad` inside BOTH eye
+        //    halves when `draw_loading_screen = true`, and stay blank when `false` (`VR-M5`).
+        let mut vr_load = VrRenderState {
+            output_mode: crate::vr::VrOutputMode::SideBySide,
+            ..Default::default()
+        };
+        vr_load.config.draw_loading_screen = false;
+        renderer.set_vr_state(vr_load.clone());
+        renderer.set_loading(Some(crate::hud::LoadingOverlayState {
+            mode_label: "SINGLE STAGE".to_string(),
+            stage_name: "VR Loading Stage".to_string(),
+            car_name: "Impreza".to_string(),
+            condition_label: "CLEAR".to_string(),
+            phase_label: "Loading geometry".to_string(),
+            progress_01: 0.5,
+            elapsed_s: 1.0,
+            cancellable: false,
+            tip_text: "VR loading hint".to_string(),
+        }));
+        let load_suppressed = renderer.render_to_rgba8(w, h, &cam).expect("vr load suppressed");
+        vr_load.config.draw_loading_screen = true;
+        renderer.set_vr_state(vr_load);
+        let load_shown = renderer.render_to_rgba8(w, h, &cam).expect("vr load shown");
+        let load_diff_l = count_region_diff(&load_suppressed, &load_shown, w, 0, w / 2, h);
+        let load_diff_r = count_region_diff(&load_suppressed, &load_shown, w, w / 2, w, h);
+        assert!(
+            load_diff_l > 200 && load_diff_r > 200,
+            "VR SBS loading screen must render in both left ({load_diff_l}) and right ({load_diff_r}) eyes"
+        );
+        renderer.set_loading(None);
+        renderer.set_vr_state(VrRenderState::default());
+    }
+
+    #[test]
+    fn display_plugins_triples_half_hz_skips_draws_retains_side_and_multiview_post_sun() {
+        let scene = make_display_plugin_test_scene();
+        let cam = Camera::look_at(glam::Vec3::ZERO, glam::Vec3::Z, 60.0);
+        let (w, h) = (960u32, 240u32);
+
+        for msaa in [1u32, 4u32] {
+            let mut renderer = Renderer::new_headless_with_config(
+                &scene,
+                RendererConfig {
+                    msaa_samples: msaa,
+                    ..RendererConfig::default()
+                },
+            )
+            .expect("headless renderer");
+
+            let mut t_state = TriplesRenderState {
+                enabled: true,
+                config: rbr_formats::triples::TriplesConfig::default_triple(320, 240),
+                ..Default::default()
+            };
+            t_state
+                .config
+                .set_half_hz_mode(rbr_formats::triples::TriplesHalfHzMode::Off);
+            renderer.set_triples_state(t_state.clone());
+            let _ = renderer.render_to_rgba8(w, h, &cam).expect("full hz");
+            assert!(
+                !renderer.has_triples_half_hz_allocated(),
+                "msaa={msaa} half_hz Off must allocate 0 B retention targets"
+            );
+            let full_draws = renderer.last_frame_stats().main_draws_submitted;
+
+            // Turn half_hz On: frame 0 primes both sides (full draws), frames 1 & 2 skip
+            // alternating side views (`main_draws_submitted < full_draws`) while retaining non-black
+            // Red (left) and Blue (right) cube pixels on every frame!
+            t_state
+                .config
+                .set_half_hz_mode(rbr_formats::triples::TriplesHalfHzMode::On);
+            renderer.set_triples_state(t_state);
+
+            let f0 = renderer.render_to_rgba8(w, h, &cam).expect("half_hz f0");
+            assert!(renderer.has_triples_half_hz_allocated());
+            let f0_draws = renderer.last_frame_stats().main_draws_submitted;
+            assert_eq!(f0_draws, full_draws, "msaa={msaa} priming frame renders all 3 views");
+
+            let f1 = renderer.render_to_rgba8(w, h, &cam).expect("half_hz f1");
+            let f1_draws = renderer.last_frame_stats().main_draws_submitted;
+            let f2 = renderer.render_to_rgba8(w, h, &cam).expect("half_hz f2");
+            let f2_draws = renderer.last_frame_stats().main_draws_submitted;
+            assert!(
+                f1_draws < full_draws && f2_draws < full_draws,
+                "msaa={msaa} half_hz must skip alternating side draws: full={full_draws}, f1={f1_draws}, f2={f2_draws}"
+            );
+
+            // Verify left Red and right Blue remain visible on both skipped frames (`f1` skips Left, `f2` skips Right).
+            for (label, img) in [("f0", &f0), ("f1", &f1), ("f2", &f2)] {
+                let mut left_red = 0usize;
+                let mut right_blue = 0usize;
+                for y in 0..h {
+                    for x in 0..320 {
+                        let i = ((y * w + x) * 4) as usize;
+                        if img[i] > 180 && img[i + 1] < 80 && img[i + 2] < 80 {
+                            left_red += 1;
+                        }
+                    }
+                    for x in 640..960 {
+                        let i = ((y * w + x) * 4) as usize;
+                        if img[i + 2] > 180 && img[i] < 80 && img[i + 1] < 110 {
+                            right_blue += 1;
+                        }
+                    }
+                }
+                assert!(
+                    left_red > 100 && right_blue > 100,
+                    "msaa={msaa} {label} half_hz must preserve retained side pixels (left_red={left_red}, right_blue={right_blue})"
+                );
+            }
+
+            // Also smoke-test WarpSpeed post-processing + SunFlareRenderer in multi-view MSAA 4×.
+            renderer.set_image_filter(crate::post_process::RetailImageFilter::WarpSpeed);
+            renderer.set_image_filter_speed_mps(45.0);
+            renderer.set_sun_flares_enabled(true);
+            let pp_img = renderer.render_to_rgba8(w, h, &cam).expect("triples half_hz + warpspeed + sun");
+            assert_eq!(pp_img.len(), (w * h * 4) as usize);
+
+            // Disabling Triples releases the lazy half-Hz cache.
+            renderer.set_triples_state(TriplesRenderState::default());
+            assert!(!renderer.has_triples_half_hz_allocated());
+        }
     }
 }
