@@ -52,6 +52,7 @@ pub use fence_cloth::{
 pub use gauger_hud::{
     GaugerLayoutMetrics, GaugerOverlayState, GaugerTelemetryInput, GaugerTripIntegrator,
     compute_gauger_layout, compute_shift_lights_lit, convert_gauger_units, gauger_argb_to_linear,
+    synthesize_gauger_test_input,
 };
 pub use hud::{
     AttractModeOverlay, CameraEditorOverlay, CarTurntableOverlay, DEFAULT_NGP_SHIFT_DELTA_RPM,
@@ -131,6 +132,7 @@ pub use vr::{
     SimulatedHeadTrackerVrBackend, VR_FAR_PLANE_M, VR_NEAR_PLANE_M, VrEyePose, VrEyeViewSlice,
     VrFovTangents, VrFramePlan, VrFrameTiming, VrOutputMode, VrQuadGeometry, VrRenderState,
     VrRuntimeBackend, VrStereoFrame, apply_world_scale_and_3dof, build_vr_frame_plan,
+    car_euler_rpy_from_render_body_matrix,
 };
 pub use windscreen::{WindscreenOverlayInput, eval_camera_lens_dirt_rate};
 

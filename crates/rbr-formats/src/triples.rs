@@ -47,21 +47,25 @@ impl TriplesHalfHzMode {
         }
     }
 
+    /// Retail Right-arrow cycle (`openRBRTriples.dll!0x1003bc8a` -> `0x10034500(1)`):
+    /// `OFF -> BTB only -> ON -> OFF`.
     #[must_use]
     pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::BtbOnly,
+            Self::BtbOnly => Self::On,
+            Self::On => Self::Off,
+        }
+    }
+
+    /// Retail Left-arrow cycle (`openRBRTriples.dll!0x1003bb9c` -> `0x10034500(0)`):
+    /// `OFF -> ON -> BTB only -> OFF`.
+    #[must_use]
+    pub const fn prev(self) -> Self {
         match self {
             Self::Off => Self::On,
             Self::On => Self::BtbOnly,
             Self::BtbOnly => Self::Off,
-        }
-    }
-
-    #[must_use]
-    pub const fn prev(self) -> Self {
-        match self {
-            Self::Off => Self::BtbOnly,
-            Self::On => Self::Off,
-            Self::BtbOnly => Self::On,
         }
     }
 
@@ -117,24 +121,31 @@ impl Default for TriplesScreenConfig {
 
 impl TriplesScreenConfig {
     fn from_table(tbl: &BTreeMap<String, TomlValue>) -> Self {
+        // Retail `openRBRTriples.dll!0x10022f80..0x100230d5` reads integer geometry fields via
+        // `value<double>()` and truncates (`vcvttsd2si`), so float literals like `w = 1920.0` work.
+        let as_trunc_i32 = |key: &str| -> Option<i32> {
+            tbl.get(key)
+                .and_then(TomlValue::as_f64)
+                .map(|v| v.clamp(i32::MIN as f64, i32::MAX as f64) as i32)
+        };
         let mut s = Self::default();
-        if let Some(v) = tbl.get("x").and_then(TomlValue::as_i64) {
-            s.x = v as i32;
+        if let Some(v) = as_trunc_i32("x") {
+            s.x = v;
         }
-        if let Some(v) = tbl.get("y").and_then(TomlValue::as_i64) {
-            s.y = v as i32;
+        if let Some(v) = as_trunc_i32("y") {
+            s.y = v;
         }
-        if let Some(v) = tbl.get("w").and_then(TomlValue::as_i64) {
-            s.w = v as i32;
+        if let Some(v) = as_trunc_i32("w") {
+            s.w = v;
         }
-        if let Some(v) = tbl.get("h").and_then(TomlValue::as_i64) {
-            s.h = v as i32;
+        if let Some(v) = as_trunc_i32("h") {
+            s.h = v;
         }
-        if let Some(v) = tbl.get("cropx").and_then(TomlValue::as_i64) {
-            s.cropx = v as i32;
+        if let Some(v) = as_trunc_i32("cropx") {
+            s.cropx = v;
         }
-        if let Some(v) = tbl.get("cropy").and_then(TomlValue::as_i64) {
-            s.cropy = v as i32;
+        if let Some(v) = as_trunc_i32("cropy") {
+            s.cropy = v;
         }
         if let Some(v) = tbl.get("angle").and_then(TomlValue::as_f64) {
             s.angle = v;
@@ -237,6 +248,10 @@ impl TriplesConfig {
     /// Parses `openRBRTriples.toml`, enforcing the exact validation rules of `openRBRTriples.dll`.
     pub fn parse_toml(input: &str) -> Result<Self> {
         let root = parse_toml_document("openRBRTriples.toml", input)?;
+        // Retail `0x10024911..0x10024939`: empty TOML falls back to default config.
+        if root.is_empty() {
+            return Ok(Self::default());
+        }
         let anti_alias_center_screen_only = root
             .get("anti_alias_center_screen_only")
             .and_then(TomlValue::as_bool)
@@ -531,7 +546,20 @@ horizon = -0.025
         assert!(minimal.side_monitors_half_hz);
         assert!(minimal.side_monitors_half_hz_btb_only);
         assert!(minimal.left.is_none());
-        assert!(minimal.right.is_none());
+        // Empty TOML falls back to default config (`0x10024911`), float screen geometry truncates
+        // (`0x10022f80`), and `half_hz` Right-arrow cycle matches `0x10034500` (`Off -> BtbOnly -> On`).
+        let empty = TriplesConfig::parse_toml("# comment only\n").expect("empty TOML default");
+        assert_eq!(empty, TriplesConfig::default());
+        let float_geom =
+            TriplesConfig::parse_toml("[screen.center]\nx = 1920.9\nw = 1920.0\nh = 1080.0\n")
+                .expect("float geometry");
+        assert_eq!(float_geom.center.x, 1920);
+        assert_eq!(float_geom.center.w, 1920);
+        assert_eq!(float_geom.center.h, 1080);
+        assert_eq!(TriplesHalfHzMode::Off.next(), TriplesHalfHzMode::BtbOnly);
+        assert_eq!(TriplesHalfHzMode::BtbOnly.next(), TriplesHalfHzMode::On);
+        assert_eq!(TriplesHalfHzMode::On.next(), TriplesHalfHzMode::Off);
+        assert_eq!(TriplesHalfHzMode::Off.prev(), TriplesHalfHzMode::On);
     }
 
     #[test]

@@ -20,18 +20,21 @@ const FLARE_TEX_LAYERS: u32 = 4;
 /// Maximum screen-space flare quads (`16` configured flares + `1` fullscreen additive dazzle veil).
 const MAX_SUN_QUADS: usize = 17;
 
+/// Maximum concurrent views supported in a single frame (`1` single, `2` VR SBS, `3` Triples).
+const MAX_SUN_VIEWS: usize = 3;
+
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct SunOccParams {
     sun_px: [f32; 2],
-    dims: [u32; 2],
+    vp_min: [u32; 2],
+    vp_max: [u32; 2],
     target_vis_scale: f32,
     fade_step: f32,
     offscreen_fade: f32,
     in_front: u32,
     reset_slew: u32,
     encode_srgb: u32,
-    _pad: [u32; 2],
 }
 
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -72,15 +75,14 @@ impl SunFlareVertex {
 const SUN_OCC_SHADER_1X_WGSL: &str = r#"
 struct SunOccParams {
     sun_px: vec2<f32>,
-    dims: vec2<u32>,
+    vp_min: vec2<u32>,
+    vp_max: vec2<u32>,
     target_vis_scale: f32,
     fade_step: f32,
     offscreen_fade: f32,
     in_front: u32,
     reset_slew: u32,
     encode_srgb: u32,
-    _pad1: u32,
-    _pad2: u32,
 };
 
 struct SunVisState {
@@ -105,14 +107,16 @@ fn cs_sun_occ() {
     }
     let cx = i32(round(params.sun_px.x));
     let cy = i32(round(params.sun_px.y));
-    let max_x = i32(params.dims.x) - 1;
-    let max_y = i32(params.dims.y) - 1;
+    let min_x = i32(params.vp_min.x);
+    let min_y = i32(params.vp_min.y);
+    let max_x = i32(params.vp_max.x);
+    let max_y = i32(params.vp_max.y);
     var passed: u32 = 0u;
     for (var dy: i32 = -10; dy < 10; dy = dy + 1) {
         for (var dx: i32 = -10; dx < 10; dx = dx + 1) {
             let px = cx + dx;
             let py = cy + dy;
-            if (px >= 0 && px <= max_x && py >= 0 && py <= max_y) {
+            if (px >= min_x && px <= max_x && py >= min_y && py <= max_y) {
                 let d = textureLoad(depth_tex, vec2<i32>(px, py), 0);
                 // Reversed-Z sky/clouds/superbowl write no depth (`d == 0.0`).
                 if (d <= 1e-6) {
@@ -143,15 +147,14 @@ fn cs_sun_occ() {
 const SUN_OCC_SHADER_4X_WGSL: &str = r#"
 struct SunOccParams {
     sun_px: vec2<f32>,
-    dims: vec2<u32>,
+    vp_min: vec2<u32>,
+    vp_max: vec2<u32>,
     target_vis_scale: f32,
     fade_step: f32,
     offscreen_fade: f32,
     in_front: u32,
     reset_slew: u32,
     encode_srgb: u32,
-    _pad1: u32,
-    _pad2: u32,
 };
 
 struct SunVisState {
@@ -176,14 +179,16 @@ fn cs_sun_occ() {
     }
     let cx = i32(round(params.sun_px.x));
     let cy = i32(round(params.sun_px.y));
-    let max_x = i32(params.dims.x) - 1;
-    let max_y = i32(params.dims.y) - 1;
+    let min_x = i32(params.vp_min.x);
+    let min_y = i32(params.vp_min.y);
+    let max_x = i32(params.vp_max.x);
+    let max_y = i32(params.vp_max.y);
     var passed: u32 = 0u;
     for (var dy: i32 = -10; dy < 10; dy = dy + 1) {
         for (var dx: i32 = -10; dx < 10; dx = dx + 1) {
             let px = cx + dx;
             let py = cy + dy;
-            if (px >= 0 && px <= max_x && py >= 0 && py <= max_y) {
+            if (px >= min_x && px <= max_x && py >= min_y && py <= max_y) {
                 let d = textureLoad(depth_tex, vec2<i32>(px, py), 0);
                 if (d <= 1e-6) {
                     passed = passed + 1u;
@@ -288,25 +293,29 @@ fn fs_sun_flare(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+struct SunViewSlot {
+    occ_params_buf: wgpu::Buffer,
+    occ_params_bg: wgpu::BindGroup,
+    state_buf: wgpu::Buffer,
+    render_bg: wgpu::BindGroup,
+    vb: wgpu::Buffer,
+    needs_slew_reset: bool,
+}
+
 /// Screen-space sun lens-flare chain & depth-occlusion pass (`HedgeHog3D.dll!0x100729c0`).
 pub(crate) struct SunFlareRenderer {
     config: PcFlaresConfig,
     occ_pipeline: wgpu::ComputePipeline,
     occ_depth_bgl: wgpu::BindGroupLayout,
-    occ_params_buf: wgpu::Buffer,
-    occ_params_bg: wgpu::BindGroup,
-    state_buf: wgpu::Buffer,
     cached_depth_bg: Option<wgpu::BindGroup>,
 
     render_pipeline: wgpu::RenderPipeline,
     flare_tex: wgpu::Texture,
-    render_bg: wgpu::BindGroup,
-    vb: wgpu::Buffer,
+    slots: [SunViewSlot; MAX_SUN_VIEWS],
     ib: wgpu::Buffer,
     verts_cpu: Vec<SunFlareVertex>,
 
     shipped_dds_loaded: usize,
-    needs_slew_reset: bool,
     encode_srgb: bool,
 }
 
@@ -352,20 +361,6 @@ impl SunFlareRenderer {
             ..Default::default()
         });
 
-        let occ_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sun_occ_params_buf"),
-            size: std::mem::size_of::<SunOccParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let state_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sun_vis_state_buf"),
-            size: std::mem::size_of::<SunVisState>() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&state_buf, 0, bytemuck::bytes_of(&SunVisState::zeroed()));
-
         let occ_params_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun_occ_params_bgl"),
             entries: &[
@@ -403,20 +398,6 @@ impl SunFlareRenderer {
                 },
                 count: None,
             }],
-        });
-        let occ_params_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun_occ_params_bg"),
-            layout: &occ_params_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: occ_params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: state_buf.as_entire_binding(),
-                },
-            ],
         });
 
         let occ_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -475,23 +456,67 @@ impl SunFlareRenderer {
                 },
             ],
         });
-        let render_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun_flare_render_bg"),
-            layout: &render_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: state_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&flare_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&flare_sampler),
-                },
-            ],
+
+        let slots = std::array::from_fn(|_| {
+            let occ_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sun_occ_params_buf"),
+                size: std::mem::size_of::<SunOccParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let state_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sun_vis_state_buf"),
+                size: std::mem::size_of::<SunVisState>() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&state_buf, 0, bytemuck::bytes_of(&SunVisState::zeroed()));
+            let occ_params_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sun_occ_params_bg"),
+                layout: &occ_params_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: occ_params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: state_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            let render_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sun_flare_render_bg"),
+                layout: &render_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: state_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&flare_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&flare_sampler),
+                    },
+                ],
+            });
+            let vb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sun_flare_vb"),
+                size: (MAX_SUN_QUADS * 4 * std::mem::size_of::<SunFlareVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            SunViewSlot {
+                occ_params_buf,
+                occ_params_bg,
+                state_buf,
+                render_bg,
+                vb,
+                needs_slew_reset: true,
+            }
         });
 
         let render_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -540,12 +565,6 @@ impl SunFlareRenderer {
             cache: None,
         });
 
-        let vb = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sun_flare_vb"),
-            size: (MAX_SUN_QUADS * 4 * std::mem::size_of::<SunFlareVertex>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let mut inds = Vec::with_capacity(MAX_SUN_QUADS * 6);
         for q in 0..MAX_SUN_QUADS as u32 {
             let b = q * 4;
@@ -566,18 +585,13 @@ impl SunFlareRenderer {
             config,
             occ_pipeline,
             occ_depth_bgl,
-            occ_params_buf,
-            occ_params_bg,
-            state_buf,
             cached_depth_bg: None,
             render_pipeline,
             flare_tex,
-            render_bg,
-            vb,
+            slots,
             ib,
             verts_cpu: Vec::with_capacity(MAX_SUN_QUADS * 4),
             shipped_dds_loaded,
-            needs_slew_reset: true,
             encode_srgb: !color_format.is_srgb(),
         }
     }
@@ -608,12 +622,16 @@ impl SunFlareRenderer {
         let (layers, loaded) = load_flare_tex_layers(game_root);
         upload_flare_layers(queue, &self.flare_tex, &layers);
         self.shipped_dds_loaded = loaded;
-        self.needs_slew_reset = true;
+        for slot in &mut self.slots {
+            slot.needs_slew_reset = true;
+        }
     }
 
     pub(crate) fn reset_for_scene(&mut self, queue: &wgpu::Queue) {
-        queue.write_buffer(&self.state_buf, 0, bytemuck::bytes_of(&SunVisState::zeroed()));
-        self.needs_slew_reset = true;
+        for slot in &mut self.slots {
+            queue.write_buffer(&slot.state_buf, 0, bytemuck::bytes_of(&SunVisState::zeroed()));
+            slot.needs_slew_reset = true;
+        }
     }
 
     #[must_use]
@@ -623,15 +641,15 @@ impl SunFlareRenderer {
 
     /// Dispatches the 1-workgroup `20×20` depth-buffer occlusion compute shader and renders
     /// the additive `Misc/PCFlares.ini` flare chain + fullscreen dazzle veil directly into
-    /// `target_view` (`HedgeHog3D.dll!0x10073720..0x100740e0`).
+    /// `target_view` scoped to `viewport` (`[vx, vy, vw, vh]`) for view slot `slot_idx` (`0..3`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render(
         &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
-        width: u32,
-        height: u32,
+        slot_idx: usize,
+        viewport: [u32; 4],
         camera_eye: Vec3,
         camera_fwd: Vec3,
         view_proj: Mat4,
@@ -643,8 +661,12 @@ impl SunFlareRenderer {
         let Some(ref depth_bg) = self.cached_depth_bg else {
             return;
         };
-        let w = width.max(1) as f32;
-        let h = height.max(1) as f32;
+        let [vx, vy, vw, vh] = viewport;
+        if vw == 0 || vh == 0 || slot_idx >= MAX_SUN_VIEWS {
+            return;
+        }
+        let w = vw as f32;
+        let h = vh as f32;
         let sun = sun_to_dir.normalize_or(Vec3::Y);
         let in_front_dot = sun.dot(camera_fwd);
         let far_sun = camera_eye + sun * 5000.0;
@@ -660,8 +682,8 @@ impl SunFlareRenderer {
 
         let half_w = w * 0.5;
         let half_h = h * 0.5;
-        let sun_px_x = (ndc_x + 1.0) * half_w;
-        let sun_px_y = half_h - ndc_y * half_h;
+        let sun_px_local_x = (ndc_x + 1.0) * half_w;
+        let sun_px_local_y = half_h - ndc_y * half_h;
 
         let night_atten = 1.0 - ((night_dusk.clamp(0.0, 1.0) - 0.15) / 0.55).clamp(0.0, 1.0);
         let target_vis_scale = (car_shadow_alpha.clamp(0.0, 1.0) * 2.0 * night_atten).clamp(0.0, 2.0);
@@ -670,19 +692,20 @@ impl SunFlareRenderer {
         } else {
             0.0
         };
+        let slot = &mut self.slots[slot_idx];
         let params = SunOccParams {
-            sun_px: [sun_px_x, sun_px_y],
-            dims: [width.max(1), height.max(1)],
+            sun_px: [vx as f32 + sun_px_local_x, vy as f32 + sun_px_local_y],
+            vp_min: [vx, vy],
+            vp_max: [vx + vw - 1, vy + vh - 1],
             target_vis_scale,
             fade_step,
             offscreen_fade,
             in_front: u32::from(in_front),
-            reset_slew: u32::from(self.needs_slew_reset),
+            reset_slew: u32::from(slot.needs_slew_reset),
             encode_srgb: u32::from(self.encode_srgb),
-            _pad: [0; 2],
         };
-        self.needs_slew_reset = false;
-        queue.write_buffer(&self.occ_params_buf, 0, bytemuck::bytes_of(&params));
+        slot.needs_slew_reset = false;
+        queue.write_buffer(&slot.occ_params_buf, 0, bytemuck::bytes_of(&params));
 
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -690,7 +713,7 @@ impl SunFlareRenderer {
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.occ_pipeline);
-            cpass.set_bind_group(0, &self.occ_params_bg, &[]);
+            cpass.set_bind_group(0, &slot.occ_params_bg, &[]);
             cpass.set_bind_group(1, depth_bg, &[]);
             cpass.dispatch_workgroups(1, 1, 1);
         }
@@ -700,14 +723,14 @@ impl SunFlareRenderer {
         }
 
         self.verts_cpu.clear();
-        let axis_x = w - 2.0 * sun_px_x;
-        let axis_y = h - 2.0 * sun_px_y;
+        let axis_x = w - 2.0 * sun_px_local_x;
+        let axis_y = h - 2.0 * sun_px_local_y;
         let res_scale = w / 1024.0;
         let size_edge_factor = 0.5 * (offscreen_fade + 0.2);
 
         for entry in self.config.flares.iter().take(MAX_SUN_QUADS - 1) {
-            let cx = sun_px_x + entry.position * axis_x;
-            let cy = sun_px_y + entry.position * axis_y;
+            let cx = sun_px_local_x + entry.position * axis_x;
+            let cy = sun_px_local_y + entry.position * axis_y;
             let half_sz = entry.size.max(1.0) * res_scale * size_edge_factor;
             let x0 = ((cx - half_sz) / half_w) - 1.0;
             let x1 = ((cx + half_sz) / half_w) - 1.0;
@@ -761,7 +784,7 @@ impl SunFlareRenderer {
         if quad_count == 0 {
             return;
         }
-        queue.write_buffer(&self.vb, 0, bytemuck::cast_slice(&self.verts_cpu));
+        queue.write_buffer(&slot.vb, 0, bytemuck::cast_slice(&self.verts_cpu));
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("rbr_sun_flare_pass"),
@@ -777,9 +800,11 @@ impl SunFlareRenderer {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
+        rpass.set_viewport(vx as f32, vy as f32, w, h, 0.0, 1.0);
+        rpass.set_scissor_rect(vx, vy, vw, vh);
         rpass.set_pipeline(&self.render_pipeline);
-        rpass.set_bind_group(0, &self.render_bg, &[]);
-        rpass.set_vertex_buffer(0, self.vb.slice(..));
+        rpass.set_bind_group(0, &slot.render_bg, &[]);
+        rpass.set_vertex_buffer(0, slot.vb.slice(..));
         rpass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
         rpass.draw_indexed(0..(quad_count * 6) as u32, 0, 0..1);
     }
@@ -981,8 +1006,8 @@ mod tests {
             &queue,
             &mut enc,
             &color_view,
-            w,
-            h,
+            0,
+            [0, 0, w, h],
             cam.eye,
             Vec3::Z,
             vp,

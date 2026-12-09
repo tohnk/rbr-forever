@@ -1140,7 +1140,31 @@ impl WindscreenRenderer {
         height: u32,
         viewport_rect: Option<[u32; 4]>,
     ) {
-        let (lw, lh) = match viewport_rect {
+        self.render_multi(
+            queue,
+            encoder,
+            target_view,
+            width,
+            height,
+            &[viewport_rect],
+        );
+    }
+
+    /// Uploads `self.vb` ONCE (avoiding duplicate per-eye buffer overwrites before `queue.submit`)
+    /// and draws active 2D windscreen overlays across one or more viewports in a single render pass.
+    pub(crate) fn render_multi(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        viewports: &[Option<[u32; 4]>],
+    ) {
+        let Some(&first_vp) = viewports.first() else {
+            return;
+        };
+        let (lw, lh) = match first_vp {
             Some([_, _, vw, vh]) if vw > 0 && vh > 0 => (vw, vh),
             _ => (width, height),
         };
@@ -1165,27 +1189,32 @@ impl WindscreenRenderer {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        if let Some([vx, vy, vw, vh]) = viewport_rect
-            && vw > 0
-            && vh > 0
-        {
-            pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
-            pass.set_scissor_rect(vx, vy, vw, vh);
-        }
         pass.set_bind_group(0, &self.tex_bg, &[]);
         pass.set_vertex_buffer(0, self.vb.slice(..));
         pass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
-        if !self.add_index_range.is_empty() {
-            pass.set_pipeline(&self.additive_pipeline);
-            pass.draw_indexed(self.add_index_range.clone(), 0, 0..1);
-        }
-        if !self.sub_index_range.is_empty() {
-            pass.set_pipeline(&self.rev_subtract_pipeline);
-            pass.draw_indexed(self.sub_index_range.clone(), 0, 0..1);
-        }
-        if !self.alpha_index_range.is_empty() {
-            pass.set_pipeline(&self.alpha_pipeline);
-            pass.draw_indexed(self.alpha_index_range.clone(), 0, 0..1);
+        for &viewport_rect in viewports {
+            if let Some([vx, vy, vw, vh]) = viewport_rect {
+                if vw == 0 || vh == 0 {
+                    continue;
+                }
+                pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+                pass.set_scissor_rect(vx, vy, vw, vh);
+            } else {
+                pass.set_viewport(0.0, 0.0, width.max(1) as f32, height.max(1) as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, width.max(1), height.max(1));
+            }
+            if !self.add_index_range.is_empty() {
+                pass.set_pipeline(&self.additive_pipeline);
+                pass.draw_indexed(self.add_index_range.clone(), 0, 0..1);
+            }
+            if !self.sub_index_range.is_empty() {
+                pass.set_pipeline(&self.rev_subtract_pipeline);
+                pass.draw_indexed(self.sub_index_range.clone(), 0, 0..1);
+            }
+            if !self.alpha_index_range.is_empty() {
+                pass.set_pipeline(&self.alpha_pipeline);
+                pass.draw_indexed(self.alpha_index_range.clone(), 0, 0..1);
+            }
         }
     }
 

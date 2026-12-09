@@ -227,13 +227,16 @@ pub fn compute_triples_screen_view_proj(
     t -= h_shift;
 
     // Fold `cropx`/`cropy` + `screen.w`/`screen.h` inside the `center.w x center.h` RT directly
-    // into the sub-frustum (`0x1001fb00` StretchRect `src = [max(0,cropx), max(0,cropy), ...]`).
+    // into the sub-frustum (`0x1001fb90..0x1001fbcf` StretchRect computes `src.right = min(cw,
+    // signed_cropx + screen.w)` BEFORE clamping `src.left >= 0`).
     let sw = if screen.w > 0 { screen.w as f32 } else { cw };
     let sh = if screen.h > 0 { screen.h as f32 } else { ch };
-    let src_x0 = (screen.cropx.max(0) as f32).min(cw - 1.0);
-    let src_y0 = (screen.cropy.max(0) as f32).min(ch - 1.0);
-    let src_x1 = (src_x0 + sw).min(cw).max(src_x0 + 1.0);
-    let src_y1 = (src_y0 + sh).min(ch).max(src_y0 + 1.0);
+    let raw_x0 = screen.cropx as f32;
+    let raw_y0 = screen.cropy as f32;
+    let src_x0 = raw_x0.max(0.0).min(cw - 1.0);
+    let src_y0 = raw_y0.max(0.0).min(ch - 1.0);
+    let src_x1 = (raw_x0 + sw).min(cw).max(src_x0 + 1.0);
+    let src_y1 = (raw_y0 + sh).min(ch).max(src_y0 + 1.0);
     let u0 = src_x0 / cw;
     let u1 = src_x1 / cw;
     let v0 = src_y0 / ch; // top = 0 -> frustum `t`
@@ -243,15 +246,16 @@ pub fn compute_triples_screen_view_proj(
     let sub_t = t + (b - t) * v0;
     let sub_b = t + (b - t) * v1;
 
-    // Per-screen yaw around camera up (`0x10025060`):
-    // Left screen turns LEFT (`-(hfov + rad(angle))`), Right screen turns RIGHT (`+(hfov + rad(angle))`).
+    // Per-screen yaw around camera up (`0x10025247..0x1002527f`):
+    // Retail negates `angle_rad` ONLY for `slot == 2` (Right); both Center and Left turn LEFT
+    // for positive `angle` (`-angle_rad` in `Camera` right-positive yaw convention).
     let angle_rad = if screen.angle.is_finite() {
         (screen.angle as f32).to_radians()
     } else {
         0.0
     };
     let yaw_right_rad = match slot {
-        TriplesScreenSlot::Center => angle_rad,
+        TriplesScreenSlot::Center => -angle_rad,
         TriplesScreenSlot::Left => -(hfov_rad + angle_rad),
         TriplesScreenSlot::Right => hfov_rad + angle_rad,
     };
@@ -273,9 +277,13 @@ pub fn build_triples_frame_plan(
     let th = target_h.max(1);
     let cfg = &state.config;
 
-    let left_w_cfg = cfg.left.map_or(0, |s| s.w.max(1)) as u64;
     let center_w_cfg = cfg.center.w.max(1) as u64;
-    let right_w_cfg = cfg.right.map_or(0, |s| s.w.max(1)) as u64;
+    let left_w_cfg = cfg
+        .left
+        .map_or(0, |s| if s.w > 0 { s.w as u64 } else { center_w_cfg });
+    let right_w_cfg = cfg
+        .right
+        .map_or(0, |s| if s.w > 0 { s.w as u64 } else { center_w_cfg });
     let total_w_cfg = (left_w_cfg + center_w_cfg + right_w_cfg).max(1);
     let center_h_cfg = cfg.center.h.max(1) as f32;
 
@@ -474,6 +482,300 @@ pub(crate) fn emit_triples_tuning_overlay(
     );
 }
 
+const TRIPLES_HALF_HZ_BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var t_src: texture_2d<f32>;
+@group(0) @binding(1) var s_src: sampler;
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var out: VsOut;
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(i32(vid & 2u) * 2 - 1);
+    out.clip = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(t_src, s_src, in.uv);
+}
+"#;
+
+struct TriplesHalfHzTargets {
+    width: u32,
+    height: u32,
+    _live_tex: wgpu::Texture,
+    live_view: wgpu::TextureView,
+    live_bg: wgpu::BindGroup,
+    _retained_tex: wgpu::Texture,
+    retained_view: wgpu::TextureView,
+    retained_bg: wgpu::BindGroup,
+    /// Whether `[left, right]` side monitors have at least one retained frame cached.
+    primed: [bool; 2],
+}
+
+/// Lazy offscreen side-monitor retention cache for `openRBRTriples` `side_monitors_half_hz`
+/// (`openRBRTriples.dll!0x10039748..0x100397a4`, `0x1001fb80..0x1001fc5a`).
+///
+/// Allocates **0 B** VRAM whenever Triples is `Off` or `half_hz` is inactive, works identically
+/// under hardware MSAA `1×` and `4×` without requiring `COPY_SRC` on swapchain textures, and
+/// skips 3D scene rendering for the deferred alternating side monitor once primed.
+pub(crate) struct TriplesHalfHzCache {
+    bgl: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    color_format: wgpu::TextureFormat,
+    targets: Option<TriplesHalfHzTargets>,
+}
+
+impl TriplesHalfHzCache {
+    pub(crate) fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("triples_half_hz_blit_shader"),
+            source: wgpu::ShaderSource::Wgsl(TRIPLES_HALF_HZ_BLIT_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("triples_half_hz_blit_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("triples_half_hz_blit_pl"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("triples_half_hz_blit_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("triples_half_hz_blit_sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        Self {
+            bgl,
+            pipeline,
+            sampler,
+            color_format,
+            targets: None,
+        }
+    }
+
+    pub(crate) const fn is_allocated(&self) -> bool {
+        self.targets.is_some()
+    }
+
+    pub(crate) fn primed_for(&self, width: u32, height: u32) -> [bool; 2] {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.targets
+            .as_ref()
+            .filter(|t| t.width == w && t.height == h)
+            .map_or([false, false], |t| t.primed)
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.targets = None;
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        if let Some(t) = self.targets.as_mut() {
+            t.primed = [false, false];
+        }
+    }
+
+    /// Lazily allocates or resizes the `live` and `retained` color targets and returns
+    /// `(&live_view, [left_primed, right_primed])`.
+    pub(crate) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> (&wgpu::TextureView, [bool; 2]) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needs_new = self
+            .targets
+            .as_ref()
+            .is_none_or(|t| t.width != w || t.height != h);
+        if needs_new {
+            let make_tex = |label: &str| {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.color_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &self.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                });
+                (tex, view, bg)
+            };
+            let (live_tex, live_view, live_bg) = make_tex("triples_half_hz_live");
+            let (retained_tex, retained_view, retained_bg) = make_tex("triples_half_hz_retained");
+            self.targets = Some(TriplesHalfHzTargets {
+                width: w,
+                height: h,
+                _live_tex: live_tex,
+                live_view,
+                live_bg,
+                _retained_tex: retained_tex,
+                retained_view,
+                retained_bg,
+                primed: [false, false],
+            });
+        }
+        let t = self.targets.as_ref().expect("targets allocated");
+        (&t.live_view, t.primed)
+    }
+
+    /// Saves freshly rendered side viewports from `live_view` into `retained_view` and composites
+    /// all viewports (fresh from `live_view`, deferred from `retained_view`) into `dst_view`.
+    ///
+    /// Each entry in `views` is `(viewport, slot, skipped_scene_render)`.
+    pub(crate) fn composite_and_retain(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_view: &wgpu::TextureView,
+        views: &[([u32; 4], TriplesScreenSlot, bool)],
+    ) {
+        let Some(t) = self.targets.as_mut() else {
+            return;
+        };
+        // 1. Copy freshly rendered side screens into `retained_view`.
+        let any_fresh_side = views
+            .iter()
+            .any(|&(_, slot, skipped)| slot != TriplesScreenSlot::Center && !skipped);
+        if any_fresh_side {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("triples_half_hz_retain_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.retained_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&self.pipeline);
+            rpass.set_bind_group(0, &t.live_bg, &[]);
+            for &(vp, slot, skipped) in views {
+                if slot == TriplesScreenSlot::Center || skipped || vp[2] == 0 || vp[3] == 0 {
+                    continue;
+                }
+                rpass.set_scissor_rect(vp[0], vp[1], vp[2], vp[3]);
+                rpass.draw(0..3, 0..1);
+                match slot {
+                    TriplesScreenSlot::Left => t.primed[0] = true,
+                    TriplesScreenSlot::Right => t.primed[1] = true,
+                    TriplesScreenSlot::Center => {}
+                }
+            }
+        }
+
+        // 2. Composite center + fresh side(s) from `live_view` and deferred side from `retained_view`.
+        let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("triples_half_hz_composite_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        cpass.set_pipeline(&self.pipeline);
+        for &(vp, _, skipped) in views {
+            if vp[2] == 0 || vp[3] == 0 {
+                continue;
+            }
+            cpass.set_scissor_rect(vp[0], vp[1], vp[2], vp[3]);
+            cpass.set_bind_group(0, if skipped { &t.retained_bg } else { &t.live_bg }, &[]);
+            cpass.draw(0..3, 0..1);
+        }
+    }
+}
+
 /// Helper verifying whether a world point lies inside the projected NDC box `[-1, 1] × [-1, 1] × [0, 1]`.
 #[cfg(test)]
 fn project_point(vp: Mat4, p: Vec3) -> Vec3 {
@@ -599,6 +901,38 @@ mod tests {
         assert!(
             (project_point(crop_vp, Vec3::new(0.0, 0.0, 10.0)).x + 1.0).abs() < 1e-4,
             "cropx=960, w=960 must map optical axis to x_ndc=-1"
+        );
+
+        // Positive `center.angle` yaws Center LEFT (`0x1002526a`), projecting `(0,0,10)` to `+x_ndc`.
+        let mut center_angled = cfg.center;
+        center_angled.angle = 3.0;
+        let (ca_cam, ca_vp) = compute_triples_screen_view_proj(
+            &base,
+            TriplesScreenSlot::Center,
+            &center_angled,
+            &cfg.center,
+            0.0,
+        );
+        assert!(ca_cam.forward().x < -0.04, "center +angle must yaw left");
+        assert!(
+            project_point(ca_vp, Vec3::new(0.0, 0.0, 10.0)).x > 0.05,
+            "positive center.angle must project straight-ahead to +x_ndc"
+        );
+
+        // Negative `cropx` narrows `src_x1 = signed_cropx + w` before clamping `src_x0 = 0` (`0x1001fb90`).
+        let mut neg_crop = cfg.center;
+        neg_crop.cropx = -960;
+        neg_crop.w = 1920; // src = [0, 960] (left half), so optical axis projects to +1.0
+        let (_, neg_crop_vp) = compute_triples_screen_view_proj(
+            &base,
+            TriplesScreenSlot::Center,
+            &neg_crop,
+            &cfg.center,
+            0.0,
+        );
+        assert!(
+            (project_point(neg_crop_vp, Vec3::new(0.0, 0.0, 10.0)).x - 1.0).abs() < 1e-4,
+            "cropx=-960, w=1920 must crop [0..960] so optical axis lands at x_ndc=+1"
         );
     }
 

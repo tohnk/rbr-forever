@@ -221,6 +221,10 @@ pub const fn is_reserved_rebind_key(code: KeyCode) -> bool {
             | KeyCode::SuperLeft
             | KeyCode::SuperRight
             | KeyCode::ContextMenu
+            | KeyCode::F7
+            | KeyCode::F8
+            | KeyCode::F10
+            | KeyCode::F12
     )
 }
 
@@ -2806,6 +2810,10 @@ mod tests {
             KeyCode::Enter,
             KeyCode::SuperLeft,
             KeyCode::SuperRight,
+            KeyCode::F7,
+            KeyCode::F8,
+            KeyCode::F10,
+            KeyCode::F12,
         ] {
             assert!(
                 is_reserved_rebind_key(reserved),

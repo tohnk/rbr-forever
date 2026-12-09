@@ -127,11 +127,14 @@ pub const RETAIL_TRAIL_CRASH_IMPULSE_NS: f32 = 7000.0;
 /// Retail `CTrailFilter` post-crash blur hold duration (`4.0 s`).
 pub const RETAIL_TRAIL_DURATION_S: f32 = 4.0;
 
+const MAX_PP_VIEWS: usize = 3;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct PostProcessUniform {
     params: [f32; 4],
     flags: [f32; 4],
+    uv_bounds: [f32; 4],
 }
 
 struct GlowTargets {
@@ -172,10 +175,10 @@ pub(crate) struct PostProcessRenderer {
     glow_blur_pipeline: wgpu::RenderPipeline,
     glow_combine_pipeline: wgpu::RenderPipeline,
     trail_blend_pipeline: wgpu::RenderPipeline,
-    main_uniform_buf: wgpu::Buffer,
+    main_uniform_bufs: [wgpu::Buffer; MAX_PP_VIEWS],
     aux_uniform_buf: wgpu::Buffer,
-    blur_v_uniform_buf: wgpu::Buffer,
-    blur_h_uniform_buf: wgpu::Buffer,
+    blur_v_uniform_bufs: [wgpu::Buffer; MAX_PP_VIEWS],
+    blur_h_uniform_bufs: [wgpu::Buffer; MAX_PP_VIEWS],
     targets: Option<PostProcessTargets>,
     active_filter: RetailImageFilter,
     car_speed_mps: f32,
@@ -316,10 +319,10 @@ impl PostProcessRenderer {
             glow_blur_pipeline,
             glow_combine_pipeline,
             trail_blend_pipeline,
-            main_uniform_buf: make_ubo("pp_main_ubo"),
+            main_uniform_bufs: std::array::from_fn(|_| make_ubo("pp_main_ubo")),
             aux_uniform_buf: make_ubo("pp_aux_ubo"),
-            blur_v_uniform_buf: make_ubo("pp_blur_v_ubo"),
-            blur_h_uniform_buf: make_ubo("pp_blur_h_ubo"),
+            blur_v_uniform_bufs: std::array::from_fn(|_| make_ubo("pp_blur_v_ubo")),
+            blur_h_uniform_bufs: std::array::from_fn(|_| make_ubo("pp_blur_h_ubo")),
             targets: None,
             active_filter: RetailImageFilter::Off,
             car_speed_mps: 0.0,
@@ -532,6 +535,8 @@ impl PostProcessRenderer {
         dst: &wgpu::TextureView,
         pipeline: &wgpu::RenderPipeline,
         bg: &wgpu::BindGroup,
+        scissor: Option<[u32; 4]>,
+        clear: bool,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
@@ -539,7 +544,11 @@ impl PostProcessRenderer {
                 view: dst,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    load: if clear {
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -547,18 +556,27 @@ impl PostProcessRenderer {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
+        if let Some([sx, sy, sw, sh]) = scissor {
+            if sw == 0 || sh == 0 {
+                return;
+            }
+            pass.set_scissor_rect(sx, sy, sw, sh);
+        }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bg, &[]);
         pass.draw(0..3, 0..1);
     }
 
-    /// Executes the active retail image filter from `pp_scene_resolve` into `target_view`.
+    /// Executes the active retail image filter from `pp_scene_resolve` into `target_view`,
+    /// isolating per-viewport UV clamp boxes & radial centers when `viewports.len() > 1`
+    /// (VR SBS eyes or openRBRTriples monitors).
     pub(crate) fn render(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
+        viewports: &[[u32; 4]],
     ) {
         let filter = self.active_filter;
         if matches!(filter, RetailImageFilter::Off) {
@@ -568,8 +586,28 @@ impl PostProcessRenderer {
         let Some(t) = self.targets.as_mut() else {
             return;
         };
-        let inv_w = 1.0 / t.width.max(1) as f32;
-        let inv_h = 1.0 / t.height.max(1) as f32;
+        let full_w = t.width.max(1);
+        let full_h = t.height.max(1);
+        let inv_w = 1.0 / full_w as f32;
+        let inv_h = 1.0 / full_h as f32;
+        let multi = viewports.len() > 1;
+        let effective_vps: &[[u32; 4]] = if viewports.is_empty() {
+            &[[0, 0, full_w, full_h]]
+        } else {
+            &viewports[..viewports.len().min(MAX_PP_VIEWS)]
+        };
+        let uv_bounds_for = |vp: [u32; 4], tw: u32, th: u32| -> [f32; 4] {
+            if !multi {
+                return [0.0, 0.0, 1.0, 1.0];
+            }
+            let iw = 1.0 / tw.max(1) as f32;
+            let ih = 1.0 / th.max(1) as f32;
+            let u0 = ((vp[0] as f32 + 0.5) * iw).clamp(0.0, 1.0);
+            let v0 = ((vp[1] as f32 + 0.5) * ih).clamp(0.0, 1.0);
+            let u1 = (((vp[0] + vp[2]) as f32 - 0.5) * iw).clamp(u0, 1.0);
+            let v1 = (((vp[1] + vp[3]) as f32 - 0.5) * ih).clamp(v0, 1.0);
+            [u0, v0, u1, v1]
+        };
 
         match filter {
             RetailImageFilter::Off => {}
@@ -582,114 +620,161 @@ impl PostProcessRenderer {
                 } else {
                     0.0
                 };
-                let u = PostProcessUniform {
-                    params: [filter as u8 as f32, param0, inv_w, inv_h],
-                    flags: [0.0, 0.0, srgb_flag, 0.0],
-                };
-                queue.write_buffer(&self.main_uniform_buf, 0, bytemuck::bytes_of(&u));
-                let bg = Self::make_bg(
-                    &self.bgl,
-                    &self.sampler,
-                    device,
-                    &t.scene_view,
-                    &t.scene_view,
-                    &self.main_uniform_buf,
-                );
-                Self::run_fullscreen_pass(
-                    encoder,
-                    "rbr_pp_single_pass",
-                    target_view,
-                    &self.single_pass_pipeline,
-                    &bg,
-                );
+                for (i, &vp) in effective_vps.iter().enumerate() {
+                    if vp[2] == 0 || vp[3] == 0 {
+                        continue;
+                    }
+                    let u = PostProcessUniform {
+                        params: [filter as u8 as f32, param0, inv_w, inv_h],
+                        flags: [0.0, 0.0, srgb_flag, 0.0],
+                        uv_bounds: uv_bounds_for(vp, full_w, full_h),
+                    };
+                    queue.write_buffer(&self.main_uniform_bufs[i], 0, bytemuck::bytes_of(&u));
+                    let bg = Self::make_bg(
+                        &self.bgl,
+                        &self.sampler,
+                        device,
+                        &t.scene_view,
+                        &t.scene_view,
+                        &self.main_uniform_bufs[i],
+                    );
+                    Self::run_fullscreen_pass(
+                        encoder,
+                        "rbr_pp_single_pass",
+                        target_view,
+                        &self.single_pass_pipeline,
+                        &bg,
+                        if multi { Some(vp) } else { None },
+                        i == 0,
+                    );
+                }
             }
             RetailImageFilter::Glow => {
                 let Some(glow) = t.glow.as_ref() else {
                     return;
                 };
-                let q_inv_w = 1.0 / glow.width.max(1) as f32;
-                let q_inv_h = 1.0 / glow.height.max(1) as f32;
-                let u_main = PostProcessUniform {
-                    params: [2.0, 0.0, inv_w, inv_h],
-                    flags: [0.0, 0.0, srgb_flag, 0.0],
-                };
-                let u_v = PostProcessUniform {
-                    params: [2.0, 0.0, q_inv_w, q_inv_h],
-                    flags: [0.0, 1.0, 0.0, 0.0],
-                };
-                let u_h = PostProcessUniform {
-                    params: [2.0, 0.0, q_inv_w, q_inv_h],
-                    flags: [1.0, 0.0, 0.0, 0.0],
-                };
-                queue.write_buffer(&self.main_uniform_buf, 0, bytemuck::bytes_of(&u_main));
-                queue.write_buffer(&self.blur_v_uniform_buf, 0, bytemuck::bytes_of(&u_v));
-                queue.write_buffer(&self.blur_h_uniform_buf, 0, bytemuck::bytes_of(&u_h));
+                let gw = glow.width.max(1);
+                let gh = glow.height.max(1);
+                let q_inv_w = 1.0 / gw as f32;
+                let q_inv_h = 1.0 / gh as f32;
+                // Compute scaled quarter-res scissors for multi-view isolation.
+                let mut q_vps: [[u32; 4]; MAX_PP_VIEWS] = [[0, 0, gw, gh]; MAX_PP_VIEWS];
+                for (i, &vp) in effective_vps.iter().enumerate() {
+                    let qx = ((vp[0] as u64 * gw as u64) / full_w as u64) as u32;
+                    let qy = ((vp[1] as u64 * gh as u64) / full_h as u64) as u32;
+                    let qx1 = ((((vp[0] + vp[2]) as u64 * gw as u64) / full_w as u64) as u32).min(gw);
+                    let qy1 = ((((vp[1] + vp[3]) as u64 * gh as u64) / full_h as u64) as u32).min(gh);
+                    q_vps[i] = [qx.min(gw.saturating_sub(1)), qy.min(gh.saturating_sub(1)), qx1.saturating_sub(qx), qy1.saturating_sub(qy)];
+                    let u_main = PostProcessUniform {
+                        params: [2.0, 0.0, inv_w, inv_h],
+                        flags: [0.0, 0.0, srgb_flag, 0.0],
+                        uv_bounds: uv_bounds_for(vp, full_w, full_h),
+                    };
+                    let q_bounds = uv_bounds_for(q_vps[i], gw, gh);
+                    let u_v = PostProcessUniform {
+                        params: [2.0, 0.0, q_inv_w, q_inv_h],
+                        flags: [0.0, 1.0, 0.0, 0.0],
+                        uv_bounds: q_bounds,
+                    };
+                    let u_h = PostProcessUniform {
+                        params: [2.0, 0.0, q_inv_w, q_inv_h],
+                        flags: [1.0, 0.0, 0.0, 0.0],
+                        uv_bounds: q_bounds,
+                    };
+                    queue.write_buffer(&self.main_uniform_bufs[i], 0, bytemuck::bytes_of(&u_main));
+                    queue.write_buffer(&self.blur_v_uniform_bufs[i], 0, bytemuck::bytes_of(&u_v));
+                    queue.write_buffer(&self.blur_h_uniform_bufs[i], 0, bytemuck::bytes_of(&u_h));
+                }
 
                 // Pass 0: bright-pass downsample `scene -> glow_a`.
-                let bg_ds = Self::make_bg(
-                    &self.bgl,
-                    &self.sampler,
-                    device,
-                    &t.scene_view,
-                    &t.scene_view,
-                    &self.main_uniform_buf,
-                );
-                Self::run_fullscreen_pass(
-                    encoder,
-                    "rbr_pp_glow_downsample",
-                    &glow.view_a,
-                    &self.glow_downsample_pipeline,
-                    &bg_ds,
-                );
-                // Separable V + H Gaussian blur ping-pong (4 pairs = 8 quarter-res passes matching retail).
-                let bg_v = Self::make_bg(
-                    &self.bgl,
-                    &self.sampler,
-                    device,
-                    &glow.view_a,
-                    &glow.view_a,
-                    &self.blur_v_uniform_buf,
-                );
-                let bg_h = Self::make_bg(
-                    &self.bgl,
-                    &self.sampler,
-                    device,
-                    &glow.view_b,
-                    &glow.view_b,
-                    &self.blur_h_uniform_buf,
-                );
-                for _ in 0..4 {
-                    Self::run_fullscreen_pass(
-                        encoder,
-                        "rbr_pp_glow_blur_v",
-                        &glow.view_b,
-                        &self.glow_blur_pipeline,
-                        &bg_v,
+                for (i, _) in effective_vps.iter().enumerate() {
+                    let bg_ds = Self::make_bg(
+                        &self.bgl,
+                        &self.sampler,
+                        device,
+                        &t.scene_view,
+                        &t.scene_view,
+                        &self.main_uniform_bufs[i],
                     );
                     Self::run_fullscreen_pass(
                         encoder,
-                        "rbr_pp_glow_blur_h",
+                        "rbr_pp_glow_downsample",
                         &glow.view_a,
-                        &self.glow_blur_pipeline,
-                        &bg_h,
+                        &self.glow_downsample_pipeline,
+                        &bg_ds,
+                        if multi { Some(q_vps[i]) } else { None },
+                        i == 0,
                     );
                 }
+                // Separable V + H Gaussian blur ping-pong (4 pairs = 8 quarter-res passes matching retail).
+                let bg_vs: Vec<wgpu::BindGroup> = (0..effective_vps.len())
+                    .map(|i| {
+                        Self::make_bg(
+                            &self.bgl,
+                            &self.sampler,
+                            device,
+                            &glow.view_a,
+                            &glow.view_a,
+                            &self.blur_v_uniform_bufs[i],
+                        )
+                    })
+                    .collect();
+                let bg_hs: Vec<wgpu::BindGroup> = (0..effective_vps.len())
+                    .map(|i| {
+                        Self::make_bg(
+                            &self.bgl,
+                            &self.sampler,
+                            device,
+                            &glow.view_b,
+                            &glow.view_b,
+                            &self.blur_h_uniform_bufs[i],
+                        )
+                    })
+                    .collect();
+                for _ in 0..4 {
+                    for (i, bg_v) in bg_vs.iter().enumerate() {
+                        Self::run_fullscreen_pass(
+                            encoder,
+                            "rbr_pp_glow_blur_v",
+                            &glow.view_b,
+                            &self.glow_blur_pipeline,
+                            bg_v,
+                            if multi { Some(q_vps[i]) } else { None },
+                            i == 0,
+                        );
+                    }
+                    for (i, bg_h) in bg_hs.iter().enumerate() {
+                        Self::run_fullscreen_pass(
+                            encoder,
+                            "rbr_pp_glow_blur_h",
+                            &glow.view_a,
+                            &self.glow_blur_pipeline,
+                            bg_h,
+                            if multi { Some(q_vps[i]) } else { None },
+                            i == 0,
+                        );
+                    }
+                }
                 // Final combine: `scene + glow_a * 0.2 -> target_view`.
-                let bg_combine = Self::make_bg(
-                    &self.bgl,
-                    &self.sampler,
-                    device,
-                    &t.scene_view,
-                    &glow.view_a,
-                    &self.main_uniform_buf,
-                );
-                Self::run_fullscreen_pass(
-                    encoder,
-                    "rbr_pp_glow_combine",
-                    target_view,
-                    &self.glow_combine_pipeline,
-                    &bg_combine,
-                );
+                for (i, &vp) in effective_vps.iter().enumerate() {
+                    let bg_combine = Self::make_bg(
+                        &self.bgl,
+                        &self.sampler,
+                        device,
+                        &t.scene_view,
+                        &glow.view_a,
+                        &self.main_uniform_bufs[i],
+                    );
+                    Self::run_fullscreen_pass(
+                        encoder,
+                        "rbr_pp_glow_combine",
+                        target_view,
+                        &self.glow_combine_pipeline,
+                        &bg_combine,
+                        if multi { Some(vp) } else { None },
+                        i == 0,
+                    );
+                }
             }
             RetailImageFilter::FakeMotionBlur => {
                 let Some(trail) = t.trail.as_mut() else {
@@ -703,13 +788,15 @@ impl PostProcessRenderer {
                 let u_blend = PostProcessUniform {
                     params: [6.0, fade, inv_w, inv_h],
                     flags: [0.0, 0.0, srgb_flag, 0.0],
+                    uv_bounds: [0.0, 0.0, 1.0, 1.0],
                 };
                 let u_blit = PostProcessUniform {
                     params: [6.0, 0.0, inv_w, inv_h],
                     flags: [0.0, 0.0, srgb_flag, 0.0],
+                    uv_bounds: [0.0, 0.0, 1.0, 1.0],
                 };
                 queue.write_buffer(&self.aux_uniform_buf, 0, bytemuck::bytes_of(&u_blend));
-                queue.write_buffer(&self.main_uniform_buf, 0, bytemuck::bytes_of(&u_blit));
+                queue.write_buffer(&self.main_uniform_bufs[0], 0, bytemuck::bytes_of(&u_blit));
 
                 let (prev_view, dst_view) = if trail.prev_is_b {
                     (&trail.view_b, &trail.view_a)
@@ -730,6 +817,8 @@ impl PostProcessRenderer {
                     dst_view,
                     &self.trail_blend_pipeline,
                     &bg_blend,
+                    None,
+                    true,
                 );
                 let bg_blit = Self::make_bg(
                     &self.bgl,
@@ -737,7 +826,7 @@ impl PostProcessRenderer {
                     device,
                     dst_view,
                     dst_view,
-                    &self.main_uniform_buf,
+                    &self.main_uniform_bufs[0],
                 );
                 Self::run_fullscreen_pass(
                     encoder,
@@ -745,6 +834,8 @@ impl PostProcessRenderer {
                     target_view,
                     &self.single_pass_pipeline,
                     &bg_blit,
+                    None,
+                    true,
                 );
                 trail.prev_is_b = !trail.prev_is_b;
                 trail.primed = true;

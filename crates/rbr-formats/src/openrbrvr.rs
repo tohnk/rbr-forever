@@ -1,16 +1,18 @@
-//! Clean-room parser, serializer, `dxvk.conf` fallback reader, and per-car `[Cam_internal] Pos`
-//! persistence for `openRBRVR` (v2.2.4).
+//! Clean-room parser, serializer, `dxvk.conf` override reader, and per-car
+//! `[openRBRVR] seatPosition` (with `[Cam_internal] Pos` fallback) persistence for `openRBRVR`
+//! (v2.2.4).
 //!
 //! All 37 keys across root, `[OpenXR]`, `[gfx.<name>]`, and `[experimental]`, parse clamps
 //! (`worldScale [500, 1500]`, `predictionDampening [0, 100]`), legacy `"openxr-wmr"` alias, and
 //! absent-in-TOML defaults (`lowpass*Filter = 1.0`, `desktopWindowMode = VrEye`) are verified from
-//! `Plugins/openRBRVR.dll` (`0x10077a90..0x1007b900`, `0x1003a200..0x1003b380`, `0x1007bcb0`).
+//! `Plugins/openRBRVR.dll` (`0x10077a90..0x1007b900`, `0x1003a200..0x1003b380`, `0x1007bcb0`,
+//! `0x100672b0..0x1006785e`, `0x100681e0..0x1006845e`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::Result;
-use crate::toml_mini::{TomlValue, parse_toml_document};
+use crate::toml_mini::{TomlValue, format_toml_key_segment, parse_toml_document};
 
 /// Horizon-lock axis bitmask (`openRBRVR.dll` `g::cfg.lockToHorizon` `+0x1c`).
 pub const VR_HORIZON_LOCK_ROLL: u8 = 0x01;
@@ -472,14 +474,13 @@ impl OpenRbrVrConfig {
         Self::parse_toml(&text)
     }
 
-    /// Applies `dxvk.conf` fallbacks (`d3d9.forceSwapchainMSAA` into `gfx["default"].antiAliasing`
-    /// when unset, plus `d3d9.samplerAnisotropy`).
+    /// Applies `dxvk.conf` overrides (`openRBRVR.dll!0x1007bcb0`, called after `Config::from_toml`
+    /// at `0x10077556`): unconditionally overrides `gfx["default"].antiAliasing` (`0x1007c22f`)
+    /// and `samplerAnisotropy` (`0x1007c48e`) when present in `dxvk.conf`.
     pub fn apply_dxvk_fallbacks(&mut self, dxvk: &DxvkConfOverrides) {
         if let Some(msaa) = dxvk.force_swapchain_msaa {
             let def = self.gfx.entry("default".to_string()).or_default();
-            if def.anti_aliasing.is_none() {
-                def.anti_aliasing = Some(msaa);
-            }
+            def.anti_aliasing = Some(msaa);
         }
         if dxvk.sampler_anisotropy.is_some() {
             self.sampler_anisotropy = dxvk.sampler_anisotropy;
@@ -591,7 +592,8 @@ impl OpenRbrVrConfig {
         );
 
         for (name, prof) in &self.gfx {
-            let _ = writeln!(out, "\n[gfx.{name}]");
+            let seg = format_toml_key_segment(name);
+            let _ = writeln!(out, "\n[gfx.{seg}]");
             let _ = writeln!(out, "superSampling = {:.3}", prof.super_sampling);
             if let Some(aa) = prof.anti_aliasing {
                 let _ = writeln!(out, "antiAliasing = {aa}");
@@ -608,36 +610,33 @@ impl OpenRbrVrConfig {
             }
         }
 
-        if self.disable_multi_view || self.adjust_display_time_ms != 0 {
-            let _ = writeln!(out, "\n[experimental]");
-            let _ = writeln!(out, "disableMultiView = {}", self.disable_multi_view);
-            let _ = writeln!(
-                out,
-                "adjustDisplayTimeMs = {}",
-                self.adjust_display_time_ms
-            );
-        }
+        // Retail `openRBRVR.dll!0x1003b23f..0x1003b2fe` always writes `[experimental]`.
+        let _ = writeln!(out, "\n[experimental]");
+        let _ = writeln!(out, "disableMultiView = {}", self.disable_multi_view);
+        let _ = writeln!(
+            out,
+            "adjustDisplayTimeMs = {}",
+            self.adjust_display_time_ms
+        );
 
         out
     }
 }
 
-/// Reads `[Cam_internal] Pos = x y z` from `<car>_personal.ini` or `<car>.ini`.
-#[must_use]
-pub fn read_car_internal_cam_pos(ini_text: &str) -> Option<[f32; 3]> {
-    let mut in_internal = false;
+fn read_ini_vec3(ini_text: &str, section_name: &str, key_name: &str) -> Option<[f32; 3]> {
+    let mut in_section = false;
     for raw_line in ini_text.lines() {
         let line = raw_line.split(';').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
         if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            in_internal = sec.trim().eq_ignore_ascii_case("Cam_internal");
+            in_section = sec.trim().eq_ignore_ascii_case(section_name);
             continue;
         }
-        if in_internal
+        if in_section
             && let Some((k, v)) = line.split_once('=')
-            && k.trim().eq_ignore_ascii_case("Pos")
+            && k.trim().eq_ignore_ascii_case(key_name)
         {
             let nums: Vec<f32> = v
                 .split_whitespace()
@@ -652,40 +651,55 @@ pub fn read_car_internal_cam_pos(ini_text: &str) -> Option<[f32; 3]> {
     None
 }
 
-/// Updates or inserts `[Cam_internal] Pos = {:.4} {:.4} {:.4}` matching `openRBRVR.dll`
-/// (`0x100672b0..0x10067850`).
+/// Reads `[Cam_internal] Pos = x y z` from `<car>_personal.ini` or `<car>.ini`.
 #[must_use]
-pub fn write_car_internal_cam_pos(ini_text: &str, pos: [f32; 3]) -> String {
+pub fn read_car_internal_cam_pos(ini_text: &str) -> Option<[f32; 3]> {
+    read_ini_vec3(ini_text, "Cam_internal", "Pos")
+}
+
+/// Reads per-car VR seat position matching `openRBRVR.dll!0x100672b0..0x1006785e`:
+/// reads `[openRBRVR] seatPosition` first (`0x1006752e`/`0x1006757b`), falling back to
+/// `[Cam_internal] Pos` (`0x1006774e`/`0x100677a3`) only when absent or invalid.
+#[must_use]
+pub fn read_car_vr_seat_pos(ini_text: &str) -> Option<[f32; 3]> {
+    read_ini_vec3(ini_text, "openRBRVR", "seatPosition")
+        .or_else(|| read_car_internal_cam_pos(ini_text))
+}
+
+/// Updates or inserts `[openRBRVR] seatPosition = {:.4} {:.4} {:.4}` matching
+/// `openRBRVR.dll!0x100681e0..0x1006845e` without mutating 2D `[Cam_internal] Pos`.
+#[must_use]
+pub fn write_car_vr_seat_pos(ini_text: &str, pos: [f32; 3]) -> String {
     let san = |v: f32| if v.is_finite() { v } else { 0.0 };
     let formatted_line = format!(
-        "Pos = {:.4} {:.4} {:.4}",
+        "seatPosition = {:.4} {:.4} {:.4}",
         san(pos[0]),
         san(pos[1]),
         san(pos[2])
     );
 
     let mut out_lines: Vec<String> = Vec::new();
-    let mut in_internal = false;
+    let mut in_vr = false;
     let mut section_found = false;
     let mut key_written = false;
 
     for raw_line in ini_text.lines() {
         let trimmed = raw_line.split(';').next().unwrap_or("").trim();
         if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if in_internal && !key_written {
+            if in_vr && !key_written {
                 out_lines.push(formatted_line.clone());
                 key_written = true;
             }
-            in_internal = sec.trim().eq_ignore_ascii_case("Cam_internal");
-            if in_internal {
+            in_vr = sec.trim().eq_ignore_ascii_case("openRBRVR");
+            if in_vr {
                 section_found = true;
             }
             out_lines.push(raw_line.to_string());
             continue;
         }
-        if in_internal
+        if in_vr
             && let Some((k, _)) = trimmed.split_once('=')
-            && k.trim().eq_ignore_ascii_case("Pos")
+            && k.trim().eq_ignore_ascii_case("seatPosition")
         {
             if !key_written {
                 out_lines.push(formatted_line.clone());
@@ -696,13 +710,13 @@ pub fn write_car_internal_cam_pos(ini_text: &str, pos: [f32; 3]) -> String {
         out_lines.push(raw_line.to_string());
     }
 
-    if in_internal && !key_written {
+    if in_vr && !key_written {
         out_lines.push(formatted_line.clone());
     } else if !section_found {
         if !out_lines.is_empty() && !out_lines.last().is_some_and(String::is_empty) {
             out_lines.push(String::new());
         }
-        out_lines.push("[Cam_internal]".to_string());
+        out_lines.push("[openRBRVR]".to_string());
         out_lines.push(formatted_line);
     }
 
@@ -789,6 +803,11 @@ adjustDisplayTimeMs = -4
         assert!(cfg.disable_multi_view);
         assert_eq!(cfg.adjust_display_time_ms, -4);
 
+        // dxvk.conf unconditionally overrides existing gfx["default"].antiAliasing (`0x1007c22f`).
+        cfg.gfx
+            .entry("default".to_string())
+            .or_default()
+            .anti_aliasing = Some(8);
         let dxvk = DxvkConfOverrides::parse(
             "# comment\nd3d9.forceSwapchainMSAA = 2\nd3d9.samplerAnisotropy = 16\n",
         );
@@ -802,12 +821,31 @@ adjustDisplayTimeMs = -4
         assert!(btb_stage.quad_view_rendering);
         assert!(!btb_stage.multi_view_rendering);
 
-        // Round-trip serializes `openxr-wmr` as `openxr` and preserves all fields.
+        // Non-bare `[gfx."my custom.stage"]` profile names quote cleanly and round-trip.
+        cfg.gfx.insert(
+            "my custom.stage".to_string(),
+            VrGfxProfile {
+                super_sampling: 1.25,
+                anti_aliasing: Some(2),
+                stages: vec![99],
+                quad_view_rendering: None,
+                multi_view_rendering: None,
+            },
+        );
+        // Round-trip serializes `openxr-wmr` as `openxr`, emits `[experimental]` even on defaults,
+        // and preserves all fields including quoted `[gfx.*]` section names.
         let serialized = cfg.to_toml();
         assert!(serialized.contains("runtime = 'openxr'"));
+        assert!(serialized.contains("[gfx.\"my custom.stage\"]"));
         let mut reparsed = OpenRbrVrConfig::parse_toml(&serialized).expect("reparse");
         reparsed.sampler_anisotropy = cfg.sampler_anisotropy;
         assert_eq!(cfg, reparsed);
+
+        let default_toml = OpenRbrVrConfig::default().to_toml();
+        assert!(
+            default_toml.contains("[experimental]"),
+            "retail Config::to_toml always emits [experimental]"
+        );
     }
 
     #[test]
@@ -831,19 +869,28 @@ adjustDisplayTimeMs = -4
     }
 
     #[test]
-    fn openrbrvr_personal_ini_cam_internal_pos_roundtrip() {
+    fn openrbrvr_personal_ini_vr_seat_pos_primary_and_fallback() {
+        // Without `[openRBRVR]`, `read_car_vr_seat_pos` falls back to `[Cam_internal] Pos`.
         let ini = "[Cam_internal]\nFOV = 1.2\nPos = -0.3000 0.9000 -0.5000\n";
-        let pos = read_car_internal_cam_pos(ini).expect("read Pos");
+        let pos = read_car_vr_seat_pos(ini).expect("fallback to Cam_internal Pos");
         assert!((pos[0] + 0.3).abs() < 1e-5);
         assert!((pos[1] - 0.9).abs() < 1e-5);
         assert!((pos[2] + 0.5).abs() < 1e-5);
 
-        let updated = write_car_internal_cam_pos(ini, [-0.299, 0.901, -0.502]);
-        assert!(updated.contains("Pos = -0.2990 0.9010 -0.5020"));
-        assert_eq!(updated.matches("Pos =").count(), 1);
-        let pos2 = read_car_internal_cam_pos(&updated).expect("reread Pos");
+        // Writing VR seat position writes `[openRBRVR] seatPosition` without clobbering 2D `[Cam_internal] Pos`.
+        let updated = write_car_vr_seat_pos(ini, [-0.299, 0.901, -0.502]);
+        assert!(updated.contains("[openRBRVR]\nseatPosition = -0.2990 0.9010 -0.5020"));
+        assert!(updated.contains("Pos = -0.3000 0.9000 -0.5000"));
+        let pos2 = read_car_vr_seat_pos(&updated).expect("read [openRBRVR] seatPosition");
         assert!((pos2[0] + 0.299).abs() < 1e-5);
         assert!((pos2[1] - 0.901).abs() < 1e-5);
         assert!((pos2[2] + 0.502).abs() < 1e-5);
+        // 2D `[Cam_internal] Pos` remained intact.
+        let pos_2d = read_car_internal_cam_pos(&updated).expect("2D Pos intact");
+        assert!((pos_2d[0] + 0.3).abs() < 1e-5);
+        // Re-writing updates in place without duplicating `seatPosition`.
+        let updated2 = write_car_vr_seat_pos(&updated, [0.1, 0.2, 0.3]);
+        assert_eq!(updated2.matches("seatPosition =").count(), 1);
+        assert!((read_car_vr_seat_pos(&updated2).unwrap()[0] - 0.1).abs() < 1e-5);
     }
 }

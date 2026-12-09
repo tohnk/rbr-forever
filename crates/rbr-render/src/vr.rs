@@ -264,9 +264,10 @@ impl VrRuntimeBackend for SimulatedHeadTrackerVrBackend {
         let aspect = self.eye_width.max(1) as f32 / self.eye_height.max(1) as f32;
         let fov = VrFovTangents::symmetric(self.fov_x_deg, aspect);
         let half_ipd = self.ipd_m.clamp(0.0, 0.12) * 0.5;
-        let rel_rot =
-            Quat::from_rotation_y(-self.reference_yaw_rad) * self.head_orientation;
-        let rel_pos = Vec3::from(self.head_position_m) - Vec3::from(self.reference_position_m);
+        let recenter_rot = Quat::from_rotation_y(-self.reference_yaw_rad);
+        let rel_rot = recenter_rot * self.head_orientation;
+        let rel_pos = recenter_rot
+            * (Vec3::from(self.head_position_m) - Vec3::from(self.reference_position_m));
         let right = rel_rot * Vec3::X;
         let left_pos = rel_pos - right * half_ipd;
         let right_pos = rel_pos + right * half_ipd;
@@ -351,6 +352,22 @@ pub fn apply_world_scale_and_3dof(
             ..right
         },
     ]
+}
+
+/// Extracts forward-facing car Euler `[roll, pitch, yaw]` (radians, matching `EulerRot::YXZ` on
+/// camera-aligned `[right, up, forward]` basis) from `VehicleState::render_body_matrix()`.
+///
+/// `body_to_render_mat4` stores `[body_left (-right), body_up (+up), body_back (-forward)]`, so
+/// negating columns 0 and 2 yields the proper `SO(3)` forward-facing basis `[right, up, forward]`
+/// whose `(yaw, pitch, roll)` aligns directly with `Camera`'s local `(up, right, forward)` axes.
+#[must_use]
+pub fn car_euler_rpy_from_render_body_matrix(body_mat: Mat4) -> [f32; 3] {
+    let car_right = (-body_mat.x_axis.truncate()).normalize_or(Vec3::X);
+    let car_up = body_mat.y_axis.truncate().normalize_or(Vec3::Y);
+    let car_fwd = (-body_mat.z_axis.truncate()).normalize_or(Vec3::Z);
+    let basis = glam::Mat3::from_cols(car_right, car_up, car_fwd);
+    let (yaw, pitch, roll) = Quat::from_mat3(&basis).to_euler(EulerRot::YXZ);
+    [roll, pitch, yaw]
 }
 
 /// Exponential IIR high-pass horizon-lock filter (`openRBRVR.dll` `0x10063bd0..0x10064711`).
@@ -462,8 +479,9 @@ impl HorizonLockFilter {
             0.0
         };
 
-        // Residual rotation cancels high-frequency car motion (`(res_p, res_y, -res_r)` at `0x1014c63c`).
-        self.last_residual_quat = Quat::from_euler(EulerRot::YXZ, res_y, res_p, -res_r);
+        // Exact camera-local inverse of the high-frequency car bump `R_y(res_y)*R_x(res_p)*R_z(res_r)`:
+        // right-multiplying `q_cam * last_residual_quat` cancels roll/pitch/yaw bumps at any heading.
+        self.last_residual_quat = Quat::from_euler(EulerRot::YXZ, res_y, res_p, res_r).conjugate();
         [res_r, res_p, res_y]
     }
 }
@@ -590,8 +608,14 @@ impl VrQuadGeometry {
         ];
         let mut corners = [[0.0_f32; 3]; 4];
         for (i, p) in base.into_iter().enumerate() {
-            let scaled = Vec3::new(p.x * os + tx, p.y * os + ty, (p.z + tz).max(0.2));
-            let rot = horizon_lock * scaled;
+            // Retail `openRBRVR.dll!0x10074326..0x10074395` scales columns 0/1 first, then translates:
+            // `scale(os, os, 1) * translate(tx, ty, tz)` -> `((p.x + tx)*os, (p.y + ty)*os, p.z + tz)`.
+            let scaled = Vec3::new((p.x + tx) * os, (p.y + ty) * os, (p.z + tz).max(0.2));
+            // Retail `openRBRVR.dll!0x1001672a, 0x1007431e`: `horizon_lock` (`last_residual()`) is
+            // the inverse residual `q_bump^{-1}` that keeps the horizon level in eye space, so a
+            // car-anchored dashboard point tilts by `q_bump = horizon_lock.conjugate()` in eye
+            // space — rotate `overlay_quad` by `horizon_lock.conjugate()` so HUD & cabin stay locked.
+            let rot = horizon_lock.conjugate() * scaled;
             corners[i] = rot.to_array();
         }
         Self {
@@ -633,6 +657,9 @@ pub struct VrRenderState {
     pub seat_offset_m: [f32; 3],
     pub is_replay: bool,
     pub debug_frame_ms: f32,
+    /// Optional Bonnet/Hood camera used when `output_mode == VrOutputMode::BonnetMirror`
+    /// (`desktopWindowMode = 'static'`).
+    pub bonnet_camera: Option<Camera>,
 }
 
 impl Default for VrRenderState {
@@ -646,6 +673,7 @@ impl Default for VrRenderState {
             seat_offset_m: [0.0; 3],
             is_replay: false,
             debug_frame_ms: 0.0,
+            bonnet_camera: None,
         }
     }
 }
@@ -676,15 +704,27 @@ pub fn build_vr_frame_plan(
     let th = target_h.max(1);
     let far = head_cam.effective_far_plane().max(VR_FAR_PLANE_M);
 
-    // Apply horizon-lock residual rotation to the head camera basis.
+    // Apply horizon-lock residual rotation in camera-local space (`q_cam * res_q`) so roll/pitch/yaw
+    // chassis bumps cancel accurately regardless of car compass heading (`openRBRVR.dll!0x10016713`).
     let res_q = state.horizon_lock.last_residual();
-    let base_fwd = (res_q * head_cam.forward()).normalize_or(head_cam.forward());
-    let base_up = (res_q * head_cam.up_vector()).normalize_or(head_cam.up_vector());
-    let base_right = base_up.cross(base_fwd).normalize_or(head_cam.right());
+    let cam_basis = glam::Mat3::from_cols(
+        head_cam.right(),
+        head_cam.up_vector(),
+        head_cam.forward(),
+    );
+    let q_locked = Quat::from_mat3(&cam_basis) * res_q;
+    let base_right = (q_locked * Vec3::X).normalize_or(head_cam.right());
+    let base_up = (q_locked * Vec3::Y).normalize_or(head_cam.up_vector());
+    let base_fwd = (q_locked * Vec3::Z).normalize_or(head_cam.forward());
 
+    let desktop_aspect = (tw as f32) / (th as f32);
     let eye_aspect = match state.output_mode {
         VrOutputMode::SideBySide => ((tw / 2).max(1) as f32) / (th as f32),
-        _ => (tw as f32) / (th as f32),
+        // Retail `openRBRVR.dll!0x10073080..0x10073134` crops the desktop mirror window out of a
+        // 1:1 square VR eye (`du / dv == desktop_aspect`), so the uncropped mirror eye must use
+        // `aspect = 1.0` to avoid double-dividing by `desktop_aspect`.
+        VrOutputMode::LeftEyeMirror | VrOutputMode::RightEyeMirror => 1.0,
+        VrOutputMode::BonnetMirror | VrOutputMode::Off => desktop_aspect,
     };
     let base_fov = VrFovTangents::symmetric(state.fov_x_deg, eye_aspect);
     let half_ipd = state.ipd_m.clamp(0.0, 0.12) * 0.5;
@@ -733,11 +773,16 @@ pub fn build_vr_frame_plan(
     match state.output_mode {
         VrOutputMode::SideBySide => {
             let half_w = (tw / 2).max(1);
-            let right_w = tw.saturating_sub(half_w).max(1);
+            let right_w = tw.saturating_sub(half_w);
             let l_slice = make_eye_slice(0, [0, 0, half_w, th], scaled_left, scaled_left.fov);
-            let r_slice = make_eye_slice(1, [half_w, 0, right_w, th], scaled_right, scaled_right.fov);
+            let mut views = vec![l_slice];
+            if right_w > 0 {
+                let r_slice =
+                    make_eye_slice(1, [half_w, 0, right_w, th], scaled_right, scaled_right.fov);
+                views.push(r_slice);
+            }
             VrFramePlan {
-                views: vec![l_slice, r_slice],
+                views,
                 use_floating_quad: true,
             }
         }
@@ -752,7 +797,7 @@ pub fn build_vr_frame_plan(
                 state.config.desktop_window_size,
                 state.config.desktop_window_offset_x,
                 state.config.desktop_window_offset_y,
-                eye_aspect,
+                desktop_aspect,
             );
             let cropped_fov = crop.crop_tangents(pose.fov);
             let slice = make_eye_slice(eye_idx, [0, 0, tw, th], pose, cropped_fov);
@@ -761,8 +806,26 @@ pub fn build_vr_frame_plan(
                 use_floating_quad: false,
             }
         }
-        VrOutputMode::BonnetMirror | VrOutputMode::Off => {
-            let proj = head_cam.projection_matrix(eye_aspect);
+        VrOutputMode::BonnetMirror => {
+            let cam = state.bonnet_camera.unwrap_or(*head_cam);
+            let proj = cam.projection_matrix(desktop_aspect);
+            let vp = proj * cam.view_matrix();
+            VrFramePlan {
+                views: vec![VrEyeViewSlice {
+                    eye_index: 0,
+                    viewport: [0, 0, tw, th],
+                    camera: cam,
+                    view_proj: vp,
+                    inv_view_proj: vp.inverse(),
+                    frustum: FrustumPlanes::from_reversed_z_view_proj(vp),
+                    eye_local_proj: proj,
+                    eye_local_offset: Vec3::ZERO,
+                }],
+                use_floating_quad: false,
+            }
+        }
+        VrOutputMode::Off => {
+            let proj = head_cam.projection_matrix(desktop_aspect);
             let vp = proj * head_cam.view_matrix();
             VrFramePlan {
                 views: vec![VrEyeViewSlice {
@@ -918,7 +981,10 @@ impl VrQuadRenderer {
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: color_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    // `vr_overlay_tex` is cleared transparent and rendered with `SrcAlpha / OneMinusSrcAlpha`,
+                    // storing premultiplied RGB `(rgb * a, a)`. Composite with premultiplied alpha to avoid
+                    // darkening translucent HUD cards and SDF glyph edges by `a^2`.
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -1218,7 +1284,8 @@ mod tests {
         assert!((mq.local_corners[0][2] - 2.05).abs() < 1e-5); // 2.4 + 0.65 - 1.0 = 2.05
 
         let oq = VrQuadGeometry::overlay_quad(16.0 / 9.0, 2.0, [0.1, -0.2, 0.3], Quat::IDENTITY);
-        assert!((oq.local_corners[0][0] - (-1.2 + 0.1)).abs() < 1e-5);
+        // Retail `scale * translate` (`0x10074326..0x10074395`): `(-0.6 + 0.1) * 2.0 = -1.0`.
+        assert!((oq.local_corners[0][0] - (-0.6 + 0.1) * 2.0).abs() < 1e-5);
         assert!((oq.local_corners[0][2] - 1.3).abs() < 1e-5);
 
         let crop = DesktopMirrorCrop::from_config(50, 25, 25, 1.0);
@@ -1232,5 +1299,108 @@ mod tests {
         assert!((sub.tan_right - 0.5).abs() < 1e-5);
         assert!((sub.tan_down + 0.5).abs() < 1e-5);
         assert!((sub.tan_up - 0.5).abs() < 1e-5);
+
+        // `16:9` desktop mirror crop preserves exact `16:9` aspect ratio without double-dividing.
+        let mut st = VrRenderState {
+            output_mode: VrOutputMode::LeftEyeMirror,
+            fov_x_deg: 90.0,
+            ..Default::default()
+        };
+        st.config.desktop_window_size = 100;
+        st.config.desktop_window_offset_x = 0;
+        st.config.desktop_window_offset_y = 22;
+        let head = Camera::look_at(Vec3::ZERO, Vec3::Z, 90.0);
+        let plan = build_vr_frame_plan(&st, &head, 1280, 720);
+        assert_eq!(plan.views.len(), 1);
+        let p = plan.views[0].eye_local_proj;
+        let ratio = p.col(1).y / p.col(0).x; // `(2/(t-b)) / (2/(r-l)) = (r-l)/(t-b)`
+        assert!(
+            (ratio - (16.0 / 9.0)).abs() < 1e-4,
+            "16:9 mirror aspect must be 16/9, got {ratio}"
+        );
+        // `target_w == 1` in SideBySide never emits out-of-bounds viewports (`x + w <= target_w`).
+        let sbs_st = VrRenderState {
+            output_mode: VrOutputMode::SideBySide,
+            ..Default::default()
+        };
+        let tiny_plan = build_vr_frame_plan(&sbs_st, &head, 1, 720);
+        for v in &tiny_plan.views {
+            assert!(v.viewport[0] + v.viewport[2] <= 1);
+        }
+    }
+
+    #[test]
+    fn vr_horizon_lock_cancels_bumps_in_camera_local_space_at_all_headings() {
+        for heading_deg in [0.0_f32, 90.0, 180.0, 270.0] {
+            let yaw0 = heading_deg.to_radians();
+            let mut st = VrRenderState {
+                output_mode: VrOutputMode::SideBySide,
+                ..Default::default()
+            };
+            let mask = VR_HORIZON_LOCK_ROLL | VR_HORIZON_LOCK_PITCH | VR_HORIZON_LOCK_YAW;
+            let dt = 0.001_f32; // small dt so high-pass residual ≈ 99.9% of bump
+            let _ = st.horizon_lock.step([0.0, 0.0, yaw0], dt, mask, 1.0, [1.0; 3]);
+            // Sudden roll + pitch + yaw bump at this heading.
+            let d_roll = 0.20_f32;
+            let d_pitch = 0.15_f32;
+            let d_yaw = 0.10_f32;
+            let _ = st
+                .horizon_lock
+                .step([d_roll, d_pitch, yaw0 + d_yaw], dt, mask, 1.0, [1.0; 3]);
+            let q_bumped = Quat::from_euler(EulerRot::YXZ, yaw0 + d_yaw, d_pitch, d_roll);
+            let bumped_cam = Camera::look_at_with_up(
+                Vec3::ZERO,
+                q_bumped * Vec3::Z,
+                q_bumped * Vec3::Y,
+                90.0,
+            );
+            let plan = build_vr_frame_plan(&st, &bumped_cam, 1280, 720);
+            let locked_cam = plan.views[0].camera;
+            let q_level = Quat::from_rotation_y(yaw0);
+            let want_fwd = q_level * Vec3::Z;
+            let want_up = q_level * Vec3::Y;
+            assert!(
+                (locked_cam.forward() - want_fwd).length() < 0.01,
+                "heading={heading_deg}° fwd mismatch: got {:?}, want {:?}",
+                locked_cam.forward(),
+                want_fwd
+            );
+            assert!(
+                (locked_cam.up_vector() - want_up).length() < 0.01,
+                "heading={heading_deg}° up mismatch: got {:?}, want {:?}",
+                locked_cam.up_vector(),
+                want_up
+            );
+            // Verify `overlay_quad` tilts identically to a car-anchored dashboard point in
+            // horizon-locked eye space (`openRBRVR.dll!0x1001672a, 0x1007431e`, `VR-R2-M2`).
+            let p_car = Vec3::new(-0.6, 0.6 / (16.0 / 9.0), 1.0);
+            let p_world = q_bumped * p_car;
+            let dash_in_eye = Vec3::new(
+                p_world.dot(locked_cam.right()),
+                p_world.dot(locked_cam.up_vector()),
+                p_world.dot(locked_cam.forward()),
+            );
+            let ov_q = VrQuadGeometry::overlay_quad(
+                16.0 / 9.0,
+                1.0,
+                [0.0; 3],
+                st.horizon_lock.last_residual(),
+            );
+            let quad_corner = Vec3::from(ov_q.local_corners[0]);
+            assert!(
+                (quad_corner - dash_in_eye).length() < 0.01,
+                "heading={heading_deg}° overlayQuad diverged from dashboard: quad={quad_corner:?}, dash={dash_in_eye:?}"
+            );
+        }
+
+        // Recentering at 90° yaw rotates subsequent head translation into recentered frame.
+        let mut backend = SimulatedHeadTrackerVrBackend::default();
+        backend.set_head_pose([1.0, 0.0, 2.0], std::f32::consts::FRAC_PI_2, 0.0, 0.0);
+        backend.recenter();
+        // Move +1.0 m along world +X (which is forward when facing yaw=+90°).
+        backend.set_head_pose([2.0, 0.0, 2.0], std::f32::consts::FRAC_PI_2, 0.0, 0.0);
+        let frame = backend.begin_frame(0, 0).expect("frame");
+        let mid = (Vec3::from(frame.eyes[0].position_m) + Vec3::from(frame.eyes[1].position_m)) * 0.5;
+        assert!(mid.x.abs() < 1e-4 && (mid.z - 1.0).abs() < 1e-4, "mid={mid:?}");
     }
 }
