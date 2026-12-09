@@ -4459,7 +4459,7 @@ fn parse_drive(
     if let Some(opts) = drive_opts {
         let mut parsed = Vec::with_capacity(32);
         let mut has_any_gear_list = false;
-        for i in 0..32 {
+        for (i, lim) in gear_torque_limits.iter_mut().enumerate() {
             let pk = format!("GearList{i:02}Pinion");
             let gk = format!("GearList{i:02}Gear");
             let tmin_k = format!("GearList{i:02}TorqueMin");
@@ -4482,7 +4482,7 @@ fn parse_drive(
                 .field_f64(&tmax_k)
                 .and_then(finite_f32)
                 .unwrap_or(10_000.0);
-            gear_torque_limits[i] = (t_min, t_max);
+            *lim = (t_min, t_max);
         }
         if has_any_gear_list {
             gear_table = parsed;

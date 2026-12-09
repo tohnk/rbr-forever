@@ -3486,7 +3486,7 @@ impl LauncherMenu {
                                         let _ = prof.unlock_item(sid as usize);
                                     }
                                     if let Some(car_slot) = outcome.unlocked_car_slot {
-                                        let _ = prof.unlock_item(car_slot as usize);
+                                        let _ = prof.unlock_item(car_slot);
                                     }
                                 }
                                 self.save_active_profile();
@@ -3533,7 +3533,7 @@ impl LauncherMenu {
                                         let _ = prof.unlock_item(sid as usize);
                                     }
                                     if let Some(car_slot) = outcome.unlocked_car_slot {
-                                        let _ = prof.unlock_item(car_slot as usize);
+                                        let _ = prof.unlock_item(car_slot);
                                     }
                                 }
                                 self.save_active_profile();

@@ -7271,7 +7271,7 @@ mod rpl_damage_snapshot_tests {
 
         // 2. Worn gearbox (`oil = 0.2`, `gear_hp = 0.2` => max_limit = 400 N·m, min_limit = -320 N·m)
         //    under Realistic pops to Neutral (`1`) on +450 N·m.
-        let mut dmg_worn = dmg_pristine.clone();
+        let mut dmg_worn = dmg_pristine;
         dmg_worn.gearbox_oil_health = 0.2;
         dmg_worn.gear_health[2] = 0.2;
         assert!(check_gear_torque_overload_popout(&cfg, &mut st, &dmg_worn, 450.0));
@@ -7289,7 +7289,7 @@ mod rpl_damage_snapshot_tests {
             let mut st_safe = PowertrainState::new(&cfg);
             st_safe.current_gear = 2;
             st_safe.gear_engaged = true;
-            let mut dmg_safe = dmg_worn.clone();
+            let mut dmg_safe = dmg_worn;
             dmg_safe.damage_difficulty = diff as u8;
             assert!(!check_gear_torque_overload_popout(&cfg, &mut st_safe, &dmg_safe, 450.0));
             assert_eq!(st_safe.current_gear, 2);

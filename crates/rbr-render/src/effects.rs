@@ -1961,7 +1961,7 @@ impl EffectsRenderer {
                     let delta = lifted - prev.pos;
                     let dist = delta.length();
                     let should_flush = if let Some(flush_s) = flush_interval_s_opt {
-                        (prev.elapsed_s >= flush_s && dist >= 0.05 && dist <= 4.0)
+                        (prev.elapsed_s >= flush_s && (0.05..=4.0).contains(&dist))
                             || (0.85..=4.0).contains(&dist)
                     } else {
                         (0.22..=4.0).contains(&dist)

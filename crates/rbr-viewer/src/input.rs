@@ -2493,15 +2493,13 @@ impl InputManager {
                         active = true;
                     }
                 }
-                EventType::AxisChanged(_, val, code) => {
-                    if val.is_finite() {
-                        let prev = self
-                            .raw_axes
-                            .insert((ev.id, code.into_u32()), val)
-                            .unwrap_or(0.0);
-                        if (val - prev).abs() > 0.25 && val.abs() > 0.45 {
-                            active = true;
-                        }
+                EventType::AxisChanged(_, val, code) if val.is_finite() => {
+                    let prev = self
+                        .raw_axes
+                        .insert((ev.id, code.into_u32()), val)
+                        .unwrap_or(0.0);
+                    if (val - prev).abs() > 0.25 && val.abs() > 0.45 {
+                        active = true;
                     }
                 }
                 _ => {}
