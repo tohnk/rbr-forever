@@ -378,6 +378,23 @@ impl DisplayPluginsConfig {
         cfg
     }
 
+    /// Overlays user-saved `<saves_dir>/openRBRTriples.toml` and `<saves_dir>/openRBRVR.toml`
+    /// written by `F8` Save or `[5] CONTROLS -> 6: DISPLAY` (`VR-M7`, `TG-M2`).
+    pub fn apply_saved_tomls(&mut self, saves_dir: &Path) {
+        let triples_path = saves_dir.join("openRBRTriples.toml");
+        if triples_path.is_file()
+            && let Ok(parsed) = TriplesConfig::load_from_path(&triples_path)
+        {
+            self.triples_config = parsed;
+        }
+        let vr_path = saves_dir.join("openRBRVR.toml");
+        if vr_path.is_file()
+            && let Ok(parsed) = OpenRbrVrConfig::load_from_path(&vr_path)
+        {
+            self.vr_config = parsed;
+        }
+    }
+
     pub fn apply_from_ini(&mut self, ini: &IniDoc) {
         if let Some(sec) = ini.section("TRIPLES") {
             if let Some(v) = sec.get_bool("enabled") {
@@ -474,6 +491,10 @@ impl DisplayPluginsConfig {
             if let Some(v) = sec.get_bool("debug") {
                 self.vr_config.debug = v;
             }
+        }
+        // Enforce Triples <-> VR mutual exclusion even on hand-edited `controls.ini` (`VR-M8`).
+        if self.vr_output_mode.is_active() {
+            self.triples_enabled = false;
         }
     }
 
@@ -1419,10 +1440,17 @@ impl LauncherMenu {
                     let keep_races = dp.gauger_config.visible_in_races;
                     let keep_replays = dp.gauger_config.visible_in_replays;
                     let keep_mph = dp.gauger_config.use_mile_per_hour;
+                    let keep_scale = dp.gauger_config.gauger_scale;
                     dp.gauger_config = parsed;
                     dp.gauger_config.visible_in_races = keep_races;
                     dp.gauger_config.visible_in_replays = keep_replays;
                     dp.gauger_config.use_mile_per_hour = keep_mph;
+                    if saved_extras.has_gauger_scale {
+                        dp.gauger_config.gauger_scale = keep_scale;
+                    }
+                }
+                if dp.gauger_enabled {
+                    dp.gauger_config.plugin_enable = true;
                 }
                 dp
             },
@@ -7011,7 +7039,12 @@ impl LauncherMenu {
                 };
                 let dp = &mut self.display_plugins;
                 match self.selected_display_plugins_row {
-                    0 => dp.triples_enabled = !dp.triples_enabled,
+                    0 => {
+                        dp.triples_enabled = !dp.triples_enabled;
+                        if dp.triples_enabled {
+                            dp.vr_output_mode = rbr_render::VrOutputMode::Off;
+                        }
+                    }
                     1 => {
                         let m = if dir > 0 {
                             dp.triples_config.half_hz_mode().next()
@@ -7044,7 +7077,12 @@ impl LauncherMenu {
                         dp.triples_horizon_adj =
                             (dp.triples_horizon_adj + dir as f32 * 0.005).clamp(-0.5, 0.5);
                     }
-                    7 => dp.gauger_enabled = !dp.gauger_enabled,
+                    7 => {
+                        dp.gauger_enabled = !dp.gauger_enabled;
+                        if dp.gauger_enabled {
+                            dp.gauger_config.plugin_enable = true;
+                        }
+                    }
                     8 => {
                         let total = self.gauger_presets.len() + 1; // 0 = Default, 1.. = discovered
                         let cur = if dp.gauger_preset_name.eq_ignore_ascii_case("Default") {
@@ -7058,12 +7096,16 @@ impl LauncherMenu {
                         let next = (cur + total + (if dir > 0 { 1 } else { total - 1 })) % total;
                         if next == 0 {
                             dp.gauger_preset_name = "Default".to_string();
-                            dp.gauger_config = GaugerConfig::default();
+                            dp.gauger_config =
+                                GaugerConfig::default_for_yres(self.rbr_ini_settings.y_res);
                         } else if let Some(entry) = self.gauger_presets.get(next - 1) {
                             dp.gauger_preset_name = entry.name.clone();
                             if let Ok(parsed) = GaugerConfig::load_from_path(&entry.path) {
                                 dp.gauger_config = parsed;
                             }
+                        }
+                        if dp.gauger_enabled {
+                            dp.gauger_config.plugin_enable = true;
                         }
                     }
                     9 => dp.gauger_config.visible_in_races = !dp.gauger_config.visible_in_races,
@@ -7082,6 +7124,9 @@ impl LauncherMenu {
                         } else {
                             dp.vr_output_mode.prev()
                         };
+                        if dp.vr_output_mode.is_active() {
+                            dp.triples_enabled = false;
+                        }
                     }
                     15 => {
                         dp.vr_ipd_mm = (dp.vr_ipd_mm + dir as f32 * 1.0).clamp(50.0, 80.0);
@@ -12425,12 +12470,12 @@ impl LauncherMenu {
             right_lines,
             right_gauge: None,
             footer_summary: format!(
-                "TRIPLES {} | GAUGER {} | VR {} | IPD {:.1}MM | SCALE {}%",
+                "TRIPLES {} | GAUGER {} | VR {} | IPD {:.1}MM | SCALE {:.1}%",
                 if dp.triples_enabled { "ON" } else { "OFF" },
                 if dp.gauger_enabled { "ON" } else { "OFF" },
                 dp.vr_output_mode.label(),
                 dp.vr_ipd_mm,
-                dp.vr_config.world_scale / 10
+                dp.vr_config.world_scale as f32 * 0.1
             ),
             footer_actions:
                 "[Q/E] SUB-PAGE  [LEFT/RIGHT] ADJUST  [ENTER] SAVE/RECENTER  [R] RESET"
@@ -12638,6 +12683,7 @@ struct SavedControlsExtras {
     has_camera_section: bool,
     has_options_section: bool,
     has_hud_section: bool,
+    has_gauger_scale: bool,
     display_plugins: DisplayPluginsConfig,
 }
 
@@ -12656,6 +12702,7 @@ impl Default for SavedControlsExtras {
             has_camera_section: false,
             has_options_section: false,
             has_hud_section: false,
+            has_gauger_scale: false,
             display_plugins: DisplayPluginsConfig::default(),
         }
     }
@@ -12690,6 +12737,12 @@ fn load_saved_controls(
     let mut ai_diff = DEFAULT_AI_THEME_DIFFICULTY;
     let mut cockpit = CockpitConfig::default();
     let mut extras = SavedControlsExtras::default();
+    if let Some(root) = game_root {
+        extras.display_plugins = DisplayPluginsConfig::seed_from_game_root(root);
+    }
+    if let Some(saves_dir) = path.parent() {
+        extras.display_plugins.apply_saved_tomls(saves_dir);
+    }
     let Ok(bytes) = fs::read(path) else {
         return (
             filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit,
@@ -12895,9 +12948,10 @@ fn load_saved_controls(
         }
         extras.has_options_section = true;
     }
-    if let Some(root) = game_root {
-        extras.display_plugins = DisplayPluginsConfig::seed_from_game_root(root);
-    }
+    extras.has_gauger_scale = doc
+        .section("GAUGER")
+        .and_then(|s| s.get_f32("scale"))
+        .is_some();
     extras.display_plugins.apply_from_ini(&doc);
     (
         filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit, extras,

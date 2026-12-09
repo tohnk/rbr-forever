@@ -78,15 +78,19 @@ impl HeadPose {
 
     #[must_use]
     pub fn subtract(self, origin: Self) -> Self {
+        let delta = glam::Vec3::new(
+            self.translation_m[0] - origin.translation_m[0],
+            self.translation_m[1] - origin.translation_m[1],
+            self.translation_m[2] - origin.translation_m[2],
+        );
+        // Rotate relative translation into the recentered heading frame so leaning forward after
+        // recentering at an arbitrary yaw moves along cockpit +Z rather than world +Z (`VR-L4`).
+        let rotated = glam::Quat::from_rotation_y(-origin.yaw_rad) * delta;
         Self {
             yaw_rad: self.yaw_rad - origin.yaw_rad,
             pitch_rad: self.pitch_rad - origin.pitch_rad,
             roll_rad: self.roll_rad - origin.roll_rad,
-            translation_m: [
-                self.translation_m[0] - origin.translation_m[0],
-                self.translation_m[1] - origin.translation_m[1],
-                self.translation_m[2] - origin.translation_m[2],
-            ],
+            translation_m: rotated.to_array(),
         }
     }
 
@@ -465,30 +469,42 @@ mod windows {
     }
 }
 
-/// Retail `openRBRVR.dll` 150-frame (`0x96`) auto-recenter countdown (`0x10064cf0..0x10065150`).
+/// Retail `openRBRVR.dll` 150-frame (`0x96`) auto-recenter countdown with 50-frame multi-pulse
+/// cadence (`0x10064f6d..0x10064f9d`, `0x10065075..0x1006509e`: fires on frames `50`, `100`, `150`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VrAutoRecenterTimer {
-    remaining_frames: u32,
+    active: bool,
+    elapsed_frames: u32,
 }
 
 impl VrAutoRecenterTimer {
     pub const RETAIL_FRAMES: u32 = 150;
+    pub const RETAIL_PULSE_INTERVAL: u32 = 50;
 
     pub fn arm(&mut self) {
-        self.remaining_frames = Self::RETAIL_FRAMES;
+        self.active = true;
+        self.elapsed_frames = 0;
     }
 
     pub fn cancel(&mut self) {
-        self.remaining_frames = 0;
+        self.active = false;
+        self.elapsed_frames = 0;
     }
 
-    /// Ticks one rendered frame; returns `true` on the exact frame auto-recenter triggers.
+    /// Ticks one rendered frame; returns `true` on frames `50`, `100`, and `150`, then disarms.
     pub fn tick(&mut self) -> bool {
-        if self.remaining_frames == 0 {
+        if !self.active {
             return false;
         }
-        self.remaining_frames -= 1;
-        self.remaining_frames == 0
+        self.elapsed_frames = self.elapsed_frames.saturating_add(1);
+        let fire = self
+            .elapsed_frames
+            .is_multiple_of(Self::RETAIL_PULSE_INTERVAL);
+        if self.elapsed_frames >= Self::RETAIL_FRAMES {
+            self.active = false;
+            self.elapsed_frames = 0;
+        }
+        fire
     }
 }
 
@@ -500,9 +516,9 @@ pub struct HeadTrackerController {
     reference_pose: HeadPose,
     latched_pose: HeadPose,
     enabled: bool,
+    vr_udp_probed: bool,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     requested_enabled: bool,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     udp_port: u16,
 }
 
@@ -527,6 +543,7 @@ impl HeadTrackerController {
             reference_pose: ZERO,
             latched_pose: ZERO,
             enabled: false,
+            vr_udp_probed: false,
             requested_enabled: false,
             udp_port: DEFAULT_OPENTRACK_UDP_PORT,
         }
@@ -555,6 +572,7 @@ impl HeadTrackerController {
                 reference_pose: HeadPose::default(),
                 latched_pose: HeadPose::default(),
                 enabled: true,
+                vr_udp_probed: true,
                 requested_enabled: true,
                 udp_port,
             };
@@ -568,6 +586,7 @@ impl HeadTrackerController {
                 reference_pose: HeadPose::default(),
                 latched_pose: HeadPose::default(),
                 enabled: true,
+                vr_udp_probed: true,
                 requested_enabled: true,
                 udp_port,
             };
@@ -578,8 +597,23 @@ impl HeadTrackerController {
             reference_pose: HeadPose::default(),
             latched_pose: HeadPose::default(),
             enabled: false,
+            vr_udp_probed: true,
             requested_enabled: true,
             udp_port,
+        }
+    }
+
+    /// Lazily binds the OpenTrack UDP listener once when VR mode is enabled at runtime (via
+    /// `6: DISPLAY` or `F10`) without requiring `RBR_HEAD_TRACKING=1` at launch (`VR-L4`).
+    pub fn ensure_vr_opentrack_active(&mut self, udp_port: u16) {
+        if self.enabled || self.vr_udp_probed {
+            return;
+        }
+        self.vr_udp_probed = true;
+        self.udp_port = udp_port;
+        if let Ok(udp) = OpenTrackUdpBackend::bind_localhost(udp_port) {
+            self.backend = Some(Box::new(udp));
+            self.enabled = true;
         }
     }
 
@@ -750,5 +784,36 @@ mod tests {
         assert!((clamped_p.yaw_rad - RETAIL_TRACKIR_MAX_YAW_RAD).abs() < 1e-5);
         assert!((raw_p.yaw_rad - 120.0f32.to_radians()).abs() < 1e-4);
         assert!((raw_p.translation_m[0] - 0.40).abs() < 1e-4);
+
+        // `HeadPose::subtract` rotates translation delta by `-origin.yaw_rad` (`VR-L4`):
+        // recentering facing +X (`yaw = +90°`) and moving +0.20 m along world +X yields +0.20 m
+        // along recentered forward (+Z) and 0 lateral drift.
+        let origin = HeadPose {
+            yaw_rad: std::f32::consts::FRAC_PI_2,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            translation_m: [0.1, 0.0, 0.0],
+        };
+        let moved = HeadPose {
+            yaw_rad: std::f32::consts::FRAC_PI_2,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            translation_m: [0.3, 0.05, 0.0],
+        };
+        let rel = moved.subtract(origin);
+        assert!(rel.translation_m[0].abs() < 1e-5, "expected 0 lateral, got {:?}", rel.translation_m);
+        assert!((rel.translation_m[1] - 0.05).abs() < 1e-5);
+        assert!((rel.translation_m[2] - 0.20).abs() < 1e-5, "expected +0.20 fwd, got {:?}", rel.translation_m);
+
+        // `VrAutoRecenterTimer` fires at retail frames 50, 100, and 150 (`VR-M6`).
+        let mut timer = VrAutoRecenterTimer::default();
+        timer.arm();
+        let mut fired = Vec::new();
+        for frame in 1..=200 {
+            if timer.tick() {
+                fired.push(frame);
+            }
+        }
+        assert_eq!(fired, vec![50, 100, 150]);
     }
 }

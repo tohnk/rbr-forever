@@ -304,7 +304,8 @@ where
     let mut args = iter
         .into_iter()
         .map(Into::into)
-        .filter(|a| !a.starts_with("-psn_"));
+        .filter(|a| !a.starts_with("-psn_"))
+        .peekable();
     let Some(first) = args.next() else {
         // Zero-arg desktop launch: resolve `game_root` from env/config/adjacent or open Setup UI.
         return Ok(CliArgs::desktop_defaults());
@@ -564,13 +565,19 @@ where
                 triples_horizon = Some(h.clamp(-0.5, 0.5));
             }
             "--gauger" => {
-                let v = args
-                    .next()
-                    .unwrap_or_else(|| "default".to_string());
+                let v = if args.peek().is_some_and(|s| !s.starts_with('-')) {
+                    args.next().unwrap_or_else(|| "default".to_string())
+                } else {
+                    "default".to_string()
+                };
                 gauger = Some(v);
             }
             "--vr" => {
-                let v = args.next().unwrap_or_else(|| "sbs".to_string());
+                let v = if args.peek().is_some_and(|s| !s.starts_with('-')) {
+                    args.next().unwrap_or_else(|| "sbs".to_string())
+                } else {
+                    "sbs".to_string()
+                };
                 let m = rbr_render::VrOutputMode::from_cli_str(&v).ok_or_else(|| {
                     format!("unknown --vr '{v}' (expected off|sbs|mirror|left|right|bonnet)")
                 })?;
@@ -1939,6 +1946,7 @@ fn apply_interior_passenger_and_head_pose(
     passenger_head_vf: Vec3,
     head_pose: head_tracking::HeadPose,
     unclamped_vr: bool,
+    zero_translation: bool,
 ) -> Camera {
     // Retail `0x00485299` (Mode 4 Bonnet) and `0x00485dc9` (Mode 5 Cockpit) both translate
     // camera eye by `[esi+0x4e0]` while keeping camera orientation `(yaw, pitch, up)` unchanged.
@@ -1957,19 +1965,25 @@ fn apply_interior_passenger_and_head_pose(
         DriveCameraMode::Cockpit | DriveCameraMode::Backseat | DriveCameraMode::Bonnet
     ) && head_pose.is_nonzero()
     {
-        let clamped = if unclamped_vr {
+        let mut clamped = if unclamped_vr {
             head_pose.unclamped_vr()
         } else {
             head_pose.clamped_retail()
         };
+        if zero_translation {
+            clamped.translation_m = [0.0; 3];
+        }
         let fwd = cam.forward();
         let up = cam.up_vector();
         let right = cam.right();
+        // In LH basis `(right = up × fwd)`, right-hand rotation by `-pitch_rad` around `right`
+        // pitches nose UP for positive `pitch_rad` (matching `Camera::forward()` and `vr.rs`, `VR-L4`).
         let rot = glam::Quat::from_axis_angle(up, clamped.yaw_rad)
-            * glam::Quat::from_axis_angle(right, clamped.pitch_rad);
+            * glam::Quat::from_axis_angle(right, -clamped.pitch_rad);
         let new_fwd = (rot * fwd).normalize_or(fwd);
         let mut new_up = (rot * up).normalize_or(up);
-        // Optional OpenTrack 6-DOF roll & local translation (strictly zero-op for retail 2-DOF TrackIR).
+        // Optional OpenTrack 6-DOF roll & local translation (strictly zero-op for retail 2-DOF TrackIR
+        // and zero-translation when `openRBRVR` `3dof = true`, `VR-H6`).
         if clamped.roll_rad.abs() > 1e-5 {
             let roll_q = glam::Quat::from_axis_angle(new_fwd, clamped.roll_rad);
             new_up = (roll_q * new_up).normalize_or(new_up);
@@ -6668,31 +6682,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 return Err("empty replay recording".into());
             };
+            let replay_bonnet_cam = rrig.player.sample_at(mid_t).map(|pose| {
+                let mut e = Vec3::NAN;
+                let mut t = Vec3::NAN;
+                compute_chase_camera_from_pose(
+                    pose.body_render_mat,
+                    pose.render_cog_pos,
+                    pose.render_forward,
+                    scene.car_ini.as_ref(),
+                    scene.car_ground_offset_y,
+                    cli.width as f32 / cli.height.max(1) as f32,
+                    DriveCameraMode::Bonnet,
+                    &mut e,
+                    &mut t,
+                    0.0,
+                )
+            });
+            let mut menu = LauncherMenu::new(
+                &cli.game_root,
+                cli.saves_dir.clone(),
+                Some(&rrig.player.recording.header.stage_spec),
+                Some(&rrig.player.recording.header.car_path),
+                &cli.condition,
+                !cli.no_countdown,
+                cli.open_menu,
+            );
+            if let Some(tab) = cli.menu_tab {
+                menu.active_tab = tab;
+            }
+            if rrig.player.recording.frames.is_empty() {
+                menu.status_message = Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
+            }
+            apply_cli_display_plugin_overrides(&cli, &mut menu)?;
             if cli.open_menu {
-                let mut menu = LauncherMenu::new(
-                    &cli.game_root,
-                    cli.saves_dir.clone(),
-                    Some(&rrig.player.recording.header.stage_spec),
-                    Some(&rrig.player.recording.header.car_path),
-                    &cli.condition,
-                    !cli.no_countdown,
-                    true,
-                );
-                if let Some(tab) = cli.menu_tab {
-                    menu.active_tab = tab;
-                }
-                if rrig.player.recording.frames.is_empty() {
-                    menu.status_message = Some("EMPTY REPLAY RECORDING (0 FRAMES)".to_string());
-                }
                 renderer.set_ui_locale(menu.build_ui_locale_labels());
                 sync_menu_turntable_for_screenshot(&cli.game_root, &mut menu, &mut renderer);
                 renderer.set_hud(None);
                 renderer.set_menu(Some(menu.to_overlay_state()));
             }
-            let mut dp_menu = LauncherMenu::empty_unconfigured(cli.saves_dir.clone());
-            dp_menu.gauger_presets = rbr_formats::gauger::discover_gauger_presets(&cli.game_root);
-            apply_cli_display_plugin_overrides(&cli, &mut dp_menu);
-            apply_display_plugins_to_headless_renderer(&dp_menu, &mut renderer, false);
+            apply_display_plugins_to_headless_renderer(
+                &menu,
+                &mut renderer,
+                false,
+                !cli.open_menu,
+                replay_bonnet_cam,
+            );
             let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
             log_render_stats(&renderer);
             save_screenshot_auto(out_path, cli.width, cli.height, &rgba)?;
@@ -7087,8 +7121,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     10.0,
                 )
             };
-            apply_cli_display_plugin_overrides(&cli, &mut menu);
-            apply_display_plugins_to_headless_renderer(&menu, &mut renderer, true);
+            let mut be = Vec3::NAN;
+            let mut bt = Vec3::NAN;
+            let drive_bonnet_cam = Some(compute_chase_camera(
+                &rig.sim,
+                scene.car_ini.as_ref(),
+                scene.car_ground_offset_y,
+                aspect,
+                DriveCameraMode::Bonnet,
+                &mut be,
+                &mut bt,
+                0.0,
+            ));
+            apply_cli_display_plugin_overrides(&cli, &mut menu)?;
+            apply_display_plugins_to_headless_renderer(
+                &menu,
+                &mut renderer,
+                true,
+                false,
+                drive_bonnet_cam,
+            );
             let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
             log_render_stats(&renderer);
             save_screenshot_auto(out_path, cli.width, cli.height, &rgba)?;
@@ -7128,6 +7180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(&menu),
             );
         }
+        apply_cli_display_plugin_overrides(&cli, &mut menu)?;
         if menu.open {
             sync_menu_turntable_for_screenshot(&cli.game_root, &mut menu, &mut renderer);
             renderer.set_hud(None);
@@ -7138,8 +7191,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             renderer.adapter_name(),
             renderer.supports_bc()
         );
-        apply_cli_display_plugin_overrides(&cli, &mut menu);
-        apply_display_plugins_to_headless_renderer(&menu, &mut renderer, rig.is_some());
+        let stage_bonnet_cam = rig.as_ref().map(|r| {
+            let mut be = Vec3::NAN;
+            let mut bt = Vec3::NAN;
+            compute_chase_camera(
+                &r.sim,
+                scene.car_ini.as_ref(),
+                scene.car_ground_offset_y,
+                cli.width as f32 / cli.height.max(1) as f32,
+                DriveCameraMode::Bonnet,
+                &mut be,
+                &mut bt,
+                0.0,
+            )
+        });
+        apply_display_plugins_to_headless_renderer(
+            &menu,
+            &mut renderer,
+            rig.is_some() && !menu.open,
+            false,
+            stage_bonnet_cam,
+        );
         let rgba = renderer.render_to_rgba8(cli.width, cli.height, &initial_cam)?;
         log_render_stats(&renderer);
         save_screenshot_auto(out_path, cli.width, cli.height, &rgba)?;
@@ -7252,7 +7324,8 @@ fn run_window_app(
     }
     input_mgr.set_ffb_autocenter(initial_ffb_autocenter);
     let attract_enabled = cli.screenshot.is_none() && cli.drive_test_secs.is_none();
-    apply_cli_display_plugin_overrides(&cli, &mut menu);
+    apply_cli_display_plugin_overrides(&cli, &mut menu)?;
+    let triples_default_horizon_adj = menu.display_plugins.triples_horizon_adj;
     let mut vr_auto_recenter = head_tracking::VrAutoRecenterTimer::default();
     if menu.display_plugins.vr_output_mode.is_active()
         && menu.display_plugins.vr_config.recenter_at_session_start
@@ -7337,6 +7410,8 @@ fn run_window_app(
         vr_horizon_lock: rbr_render::HorizonLockFilter::default(),
         vr_auto_recenter,
         triples_tuning_overlay: rbr_render::TriplesTuningOverlay::default(),
+        triples_default_horizon_adj,
+        last_triples_car_cam: None,
     };
     if let Some(req) = initial_async {
         match req {
@@ -8726,14 +8801,34 @@ fn apply_gear_settings_to_rig<A>(
     rig.sim.powertrain.gear_protection = gs.gear_protection;
 }
 
-fn apply_cli_display_plugin_overrides(cli: &CliArgs, menu: &mut LauncherMenu) {
+fn drive_camera_mode_to_triples_cam_id(mode: DriveCameraMode) -> Option<u32> {
+    match mode {
+        DriveCameraMode::Chase | DriveCameraMode::ChaseFar => Some(1),
+        DriveCameraMode::Bumper => Some(3),
+        DriveCameraMode::Bonnet => Some(4),
+        DriveCameraMode::Cockpit => Some(5),
+        _ => None,
+    }
+}
+
+fn apply_cli_display_plugin_overrides(
+    cli: &CliArgs,
+    menu: &mut LauncherMenu,
+) -> Result<(), String> {
     let dp = &mut menu.display_plugins;
     if cli.triples {
         dp.triples_enabled = true;
+        if cli.vr_mode.is_none() {
+            dp.vr_output_mode = rbr_render::VrOutputMode::Off;
+        }
     }
-    if let Some(ref path) = cli.triples_config
-        && let Ok(parsed) = rbr_formats::triples::TriplesConfig::load_from_path(path)
-    {
+    if let Some(ref path) = cli.triples_config {
+        let parsed = rbr_formats::triples::TriplesConfig::load_from_path(path).map_err(|e| {
+            format!(
+                "failed to load --triples-config '{}': {e}",
+                path.display()
+            )
+        })?;
         dp.triples_config = parsed;
     }
     if let Some(deg) = cli.triples_angle {
@@ -8754,9 +8849,9 @@ fn apply_cli_display_plugin_overrides(cli: &CliArgs, menu: &mut LauncherMenu) {
             dp.gauger_config = rbr_formats::gauger::GaugerConfig::default_for_yres(cli.height);
         } else {
             let as_path = Path::new(spec);
-            if as_path.is_file()
-                && let Ok(parsed) = rbr_formats::gauger::GaugerConfig::load_from_path(as_path)
-            {
+            if as_path.is_file() {
+                let parsed = rbr_formats::gauger::GaugerConfig::load_from_path(as_path)
+                    .map_err(|e| format!("failed to load --gauger '{}': {e}", as_path.display()))?;
                 dp.gauger_preset_name = as_path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -8767,20 +8862,35 @@ fn apply_cli_display_plugin_overrides(cli: &CliArgs, menu: &mut LauncherMenu) {
                 .gauger_presets
                 .iter()
                 .find(|p| p.name.eq_ignore_ascii_case(spec))
-                && let Ok(parsed) = rbr_formats::gauger::GaugerConfig::load_from_path(&entry.path)
             {
+                let parsed = rbr_formats::gauger::GaugerConfig::load_from_path(&entry.path)
+                    .map_err(|e| {
+                        format!(
+                            "failed to load --gauger preset '{}' ({}): {e}",
+                            entry.name,
+                            entry.path.display()
+                        )
+                    })?;
                 dp.gauger_preset_name = entry.name.clone();
                 dp.gauger_config = parsed;
+            } else {
+                return Err(format!(
+                    "unknown --gauger preset or unreadable file '{spec}'"
+                ));
             }
         }
         dp.gauger_config.plugin_enable = true;
     }
     if let Some(mode) = cli.vr_mode {
         dp.vr_output_mode = mode;
+        if mode.is_active() {
+            dp.triples_enabled = false;
+        }
     }
-    if let Some(ref path) = cli.vr_config
-        && let Ok(parsed) = rbr_formats::openrbrvr::OpenRbrVrConfig::load_from_path(path)
-    {
+    if let Some(ref path) = cli.vr_config {
+        let parsed = rbr_formats::openrbrvr::OpenRbrVrConfig::load_from_path(path).map_err(|e| {
+            format!("failed to load --vr-config '{}': {e}", path.display())
+        })?;
         dp.vr_config = parsed;
     }
     if let Some(ipd) = cli.vr_ipd_mm {
@@ -8792,12 +8902,15 @@ fn apply_cli_display_plugin_overrides(cli: &CliArgs, menu: &mut LauncherMenu) {
     if let Some(mask) = cli.vr_horizon_lock {
         dp.vr_config.lock_to_horizon = mask;
     }
+    Ok(())
 }
 
 fn apply_display_plugins_to_headless_renderer(
     menu: &LauncherMenu,
     renderer: &mut Renderer,
     in_race: bool,
+    is_replay: bool,
+    bonnet_camera: Option<Camera>,
 ) {
     let dp = &menu.display_plugins;
     renderer.set_triples_state(rbr_render::TriplesRenderState {
@@ -8811,11 +8924,13 @@ fn apply_display_plugins_to_headless_renderer(
         config: dp.vr_config.clone(),
         ipd_m: (dp.vr_ipd_mm * 0.001).clamp(0.0, 0.12),
         fov_x_deg: dp.vr_fov_deg,
+        is_replay,
+        bonnet_camera,
         ..Default::default()
     });
     renderer.set_gauger_state(rbr_render::GaugerOverlayState {
         enabled: dp.gauger_enabled,
-        test_mode: dp.gauger_test_mode || !in_race,
+        test_mode: dp.gauger_test_mode || (!in_race && !is_replay),
         preset_name: dp.gauger_preset_name.clone(),
         config: dp.gauger_config.clone(),
     });
@@ -8824,7 +8939,7 @@ fn apply_display_plugins_to_headless_renderer(
         &snap,
         snap.distance_driven_m,
         in_race,
-        false,
+        is_replay,
     ));
 }
 
@@ -8901,6 +9016,8 @@ struct ViewerApp {
     vr_horizon_lock: rbr_render::HorizonLockFilter,
     vr_auto_recenter: head_tracking::VrAutoRecenterTimer,
     triples_tuning_overlay: rbr_render::TriplesTuningOverlay,
+    triples_default_horizon_adj: f32,
+    last_triples_car_cam: Option<(String, u32)>,
 }
 
 /// Applies the transactional outcome of a `MenuCommand::LaunchDrive` build, committing the staged
@@ -9266,6 +9383,7 @@ impl ViewerApp {
         rrig.replay_just_seeked = true;
         rrig.director_pose_edited = false;
         self.prev_cam_eye = None;
+        self.gauger_trip.reset();
         rrig.tv_driveline_proj = None;
         rrig.tv_driveline_cursor = ReplayDrivelineCursor::default();
         rrig.tv_cam.reset();
@@ -9577,8 +9695,10 @@ impl ViewerApp {
             let Some(rrig) = self.replay_rig.as_ref() else {
                 return false;
             };
+            let (ui_vp, (umx, umy)) =
+                self.ui_hit_viewport_and_cursor(self.mouse_pos.0, self.mouse_pos.1);
             let overlay = build_replay_theater_overlay_localized(rrig, Some(&self.menu));
-            replay_theater_hit_test((self.width, self.height), self.mouse_pos, &overlay)
+            replay_theater_hit_test(ui_vp, (umx, umy), &overlay)
         };
         let Some(hit) = hit else {
             return false;
@@ -9680,13 +9800,13 @@ impl ViewerApp {
         if self.active_load.is_some() || self.menu.open || self.pause_menu_open {
             return false;
         }
+        let (ui_vp, (umx, umy)) = self.ui_hit_viewport_and_cursor(mx, my);
         let Some(rrig) = self.replay_rig.as_ref() else {
             return false;
         };
         if rrig.scrub_dragging {
             let overlay = build_replay_theater_overlay_localized(rrig, Some(&self.menu));
-            if let Some(frac) = replay_theater_scrub_fraction((self.width, self.height), mx, &overlay)
-            {
+            if let Some(frac) = replay_theater_scrub_fraction(ui_vp, umx, &overlay) {
                 let target_t = frac * rrig.player.duration_s().max(0.0);
                 self.seek_replay_to(target_t);
                 if let Some(rrig_mut) = self.replay_rig.as_mut() {
@@ -9701,19 +9821,22 @@ impl ViewerApp {
             }
             return false;
         }
-        let sw = self.width.max(1) as f32;
-        let sh = self.height.max(1) as f32;
+        let sw = ui_vp.0.max(1) as f32;
+        let sh = ui_vp.1.max(1) as f32;
         let ui_scale = (sw / 1280.0).min(sh / 720.0).clamp(0.50, 2.25);
         let menu_ref = &self.menu;
         if let Some(rrig_mut) = self.replay_rig.as_mut() {
             if rrig_mut.clean_video {
-                rrig_mut.show_restore_pill = my.is_finite() && my >= sh - 64.0 * ui_scale;
+                rrig_mut.show_restore_pill = umx.is_finite()
+                    && umy.is_finite()
+                    && (0.0..=sw).contains(&umx)
+                    && umy >= sh - 64.0 * ui_scale
+                    && umy <= sh;
             } else {
                 rrig_mut.show_restore_pill = false;
             }
             let overlay = build_replay_theater_overlay_localized(rrig_mut, Some(menu_ref));
-            rrig_mut.theater_hovered =
-                replay_theater_hit_test((self.width, self.height), (mx, my), &overlay);
+            rrig_mut.theater_hovered = replay_theater_hit_test(ui_vp, (umx, umy), &overlay);
         }
         false
     }
@@ -10121,6 +10244,7 @@ impl ViewerApp {
             {
                 self.flush_active_telemetry_recorder("Completed");
                 self.rig = None;
+                self.gauger_trip.reset();
                 self.restore_menu_audio_if_idle();
             }
             if let Some(renderer) = self.renderer.as_mut() {
@@ -10237,8 +10361,9 @@ impl ViewerApp {
             return false;
         }
         let overlay = self.menu.to_overlay_state();
-        if menu_hit_test((self.width, self.height), self.mouse_pos, &overlay) == MenuHit::CarPreview
-        {
+        let (ui_vp, (umx, umy)) =
+            self.ui_hit_viewport_and_cursor(self.mouse_pos.0, self.mouse_pos.1);
+        if menu_hit_test(ui_vp, (umx, umy), &overlay) == MenuHit::CarPreview {
             let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
                 scale_factor as f32
             } else {
@@ -10880,7 +11005,8 @@ impl ViewerApp {
         let Some(overlay) = self.build_pacenote_editor_overlay() else {
             return false;
         };
-        if let Some(hit) = pacenote_editor_hit_test((self.width, self.height), (mx, my), &overlay) {
+        let (ui_vp, (umx, umy)) = self.ui_hit_viewport_and_cursor(mx, my);
+        if let Some(hit) = pacenote_editor_hit_test(ui_vp, (umx, umy), &overlay) {
             self.apply_pacenote_editor_hit(hit);
         }
         // Modal editor consumes all clicks while open so FreeFly camera drag never activates.
@@ -10891,7 +11017,8 @@ impl ViewerApp {
         let Some(overlay) = self.build_pacenote_editor_overlay() else {
             return false;
         };
-        let hit = pacenote_editor_hit_test((self.width, self.height), (mx, my), &overlay);
+        let (ui_vp, (umx, umy)) = self.ui_hit_viewport_and_cursor(mx, my);
+        let hit = pacenote_editor_hit_test(ui_vp, (umx, umy), &overlay);
         if let Some(ed) = self.pacenote_editor.as_mut() {
             ed.hovered = hit;
         }
@@ -11319,6 +11446,8 @@ impl ViewerApp {
         self.flush_active_telemetry_recorder("Switched");
         self.rig = None;
         self.replay_rig = None;
+        self.gauger_trip.reset();
+        self.last_triples_car_cam = None;
         self.menu_audio = None;
         self.pause_menu_open = false;
         self.pause_menu_hovered = None;
@@ -11433,7 +11562,8 @@ impl ViewerApp {
             &self.cli.saves_dir,
             &self.app_config.recent_paths,
         );
-        let hit = setup_hit_test((self.width, self.height), (mx, my), &overlay);
+        let (ui_vp, (umx, umy)) = self.ui_hit_viewport_and_cursor(mx, my);
+        let hit = setup_hit_test(ui_vp, (umx, umy), &overlay);
         if let Some(setup) = self.setup_overlay.as_mut() {
             setup.hovered = hit;
         }
@@ -11450,7 +11580,8 @@ impl ViewerApp {
             &self.cli.saves_dir,
             &self.app_config.recent_paths,
         );
-        let hit = setup_hit_test((self.width, self.height), (mx, my), &overlay);
+        let (ui_vp, (umx, umy)) = self.ui_hit_viewport_and_cursor(mx, my);
+        let hit = setup_hit_test(ui_vp, (umx, umy), &overlay);
         match hit {
             SetupHit::None => false,
             SetupHit::PathInput => {
@@ -12351,6 +12482,8 @@ impl ViewerApp {
     fn abort_attract_demo_to_menu(&mut self) {
         self.attract_daemon.stop();
         self.replay_rig = None;
+        self.gauger_trip.reset();
+        self.last_triples_car_cam = None;
         self.menu.open = true;
         self.keys_down.clear();
         self.reset_mouse_drag();
@@ -12382,6 +12515,11 @@ impl ViewerApp {
         self.scene = new_scene;
         self.active_custom_camera = None;
         self.camera_editor = None;
+        self.gauger_trip.reset();
+        self.last_triples_car_cam = None;
+        if self.rig.is_some() {
+            self.arm_vr_stage_recenter_if_enabled();
+        }
         self.refresh_car_camera_overrides(true);
         if self.renderer.is_some() {
             let target_color_format = self.surface_config.as_ref().map(|cfg| cfg.format);
@@ -13229,6 +13367,10 @@ impl ViewerApp {
                     self.menu.pending_vr_recenter = false;
                     self.recenter_vr_view();
                 }
+                if self.menu.display_plugins.vr_output_mode.is_active() {
+                    self.triples_tuning_overlay.open = false;
+                }
+                self.triples_default_horizon_adj = self.menu.display_plugins.triples_horizon_adj;
                 self.sync_display_plugins_to_renderer(0.0);
                 if let Some(is_codriver) = self.menu.pending_audio_preview.take() {
                     let is_polish = self.menu.locale_code == rbr_formats::locale::LocaleCode::Pol;
@@ -14071,6 +14213,8 @@ impl ViewerApp {
     fn trigger_full_restart(&mut self) {
         self.stage_results_dismissed = false;
         self.prev_cam_eye = None;
+        self.gauger_trip.reset();
+        self.arm_vr_stage_recenter_if_enabled();
         self.close_pacenote_editor();
         self.input_mgr.stop_ffb();
         self.input_mgr.reset_steering_state();
@@ -15036,6 +15180,7 @@ impl ViewerApp {
                             Vec3::ZERO,
                             head_pose,
                             vr_active,
+                            vr_active && self.menu.display_plugins.vr_config.three_dof,
                         );
                         self.camera = cam;
                     }
@@ -16646,6 +16791,7 @@ impl ViewerApp {
                     rig.sim.state.passenger_head_pos_vf,
                     head_pose,
                     vr_active,
+                    vr_active && self.menu.display_plugins.vr_config.three_dof,
                 );
                 // Retail Rally School preview cutout framing (`RBR!0x00486af0`): shift view
                 // smoothly into the upper-right cutout when a school briefing banner is active.
@@ -16969,11 +17115,90 @@ impl ViewerApp {
         self.sync_display_plugins_to_renderer(drive_dt);
     }
 
-    fn recenter_vr_view(&mut self) {
+    fn arm_vr_stage_recenter_if_enabled(&mut self) {
+        if self.menu.display_plugins.vr_output_mode.is_active()
+            && self.menu.display_plugins.vr_config.recenter_at_stage_start
+        {
+            self.vr_auto_recenter.arm();
+        }
+    }
+
+    fn recenter_vr_pose_only(&mut self) {
         self.head_tracker.recenter();
         self.vr_horizon_lock.reset();
-        self.vr_auto_recenter.cancel();
         self.menu.status_message = Some("VR VIEW RECENTERED".to_string());
+    }
+
+    fn recenter_vr_view(&mut self) {
+        self.recenter_vr_pose_only();
+        self.vr_auto_recenter.cancel();
+    }
+
+    fn active_triples_car_cam(&self) -> Option<(String, u32)> {
+        let mode = self
+            .rig
+            .as_ref()
+            .map(|r| r.cam_mode)
+            .or_else(|| self.replay_rig.as_ref().map(|r| r.cam_mode))?;
+        let cam_id = drive_camera_mode_to_triples_cam_id(mode)?;
+        Some((self.active_car_folder(), cam_id))
+    }
+
+    fn triples_personal_ini_path(&self, car_folder: &str) -> PathBuf {
+        self.menu
+            .saves_dir
+            .join("cameras")
+            .join(format!("{}_personal.ini", CarCameraOverrides::car_slug(car_folder)))
+    }
+
+    fn load_triples_car_cam_horizon(&self, car_folder: &str, cam_id: u32) -> Option<f32> {
+        let candidates = [
+            self.triples_personal_ini_path(car_folder),
+            self.cli
+                .game_root
+                .join("Cars")
+                .join(car_folder)
+                .join(format!("{car_folder}_personal.ini")),
+            self.cli
+                .game_root
+                .join("Cars")
+                .join(car_folder)
+                .join(format!("{car_folder}.ini")),
+        ];
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(adj) = rbr_formats::triples::read_car_horizon_adjustment(&text, cam_id)
+                {
+                    return Some(adj.clamp(-0.5, 0.5));
+                }
+            }
+        }
+        None
+    }
+
+    fn save_triples_car_cam_horizon(&self, car_folder: &str, cam_id: u32, adj: f32) {
+        let path = self.triples_personal_ini_path(car_folder);
+        let existing = std::fs::read(&path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let updated = rbr_formats::triples::write_car_horizon_adjustment(&existing, cam_id, adj);
+        let _ = rbr_formats::ini::write_atomic_bytes(&path, updated.as_bytes());
+    }
+
+    fn sync_triples_car_cam_horizon(&mut self) {
+        let active = self.active_triples_car_cam();
+        if active == self.last_triples_car_cam {
+            return;
+        }
+        self.last_triples_car_cam = active.clone();
+        if let Some((ref car_folder, cam_id)) = active {
+            if let Some(adj) = self.load_triples_car_cam_horizon(car_folder, cam_id) {
+                self.menu.display_plugins.triples_horizon_adj = adj;
+            } else {
+                self.menu.display_plugins.triples_horizon_adj = self.triples_default_horizon_adj;
+            }
+        }
     }
 
     fn cycle_gauger_hotkey(&mut self) {
@@ -17016,8 +17241,19 @@ impl ViewerApp {
             self.triples_tuning_overlay.saved_flash_frames -= 1;
         }
         if self.vr_auto_recenter.tick() {
-            self.recenter_vr_view();
+            // Do NOT cancel the multi-pulse timer so frames 50, 100, and 150 all fire (`VR-M6`).
+            self.recenter_vr_pose_only();
         }
+        self.sync_triples_car_cam_horizon();
+
+        if self.menu.display_plugins.vr_output_mode.is_active() {
+            let port = std::env::var("RBR_OPENTRACK_PORT")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(head_tracking::DEFAULT_OPENTRACK_UDP_PORT);
+            self.head_tracker.ensure_vr_opentrack_active(port);
+        }
+
         let is_btb_stage = self
             .rig
             .as_ref()
@@ -17031,7 +17267,9 @@ impl ViewerApp {
                     .contains("rx_content")
             });
 
-        // Step VR high-pass horizon lock from live car orientation when active in onboard cameras.
+        // Step VR high-pass horizon lock from live forward-facing car orientation when active
+        // in onboard cameras (`car_euler_rpy_from_render_body_matrix` handles `body_to_render_mat4`'s
+        // 180° Y-rotation so roll/pitch/yaw match `Camera`'s forward-facing basis, `VR-H1`).
         let dp = &self.menu.display_plugins;
         if dp.vr_output_mode.is_active() && dt_s > 0.0 {
             let onboard_euler = if let Some(rig) = self.rig.as_ref()
@@ -17040,14 +17278,9 @@ impl ViewerApp {
                     DriveCameraMode::Cockpit | DriveCameraMode::Backseat | DriveCameraMode::Bonnet
                 )
             {
-                let (yaw, pitch, roll) = rig
-                    .sim
-                    .state
-                    .render_body_matrix()
-                    .to_scale_rotation_translation()
-                    .1
-                    .to_euler(glam::EulerRot::YXZ);
-                Some((roll, pitch, yaw))
+                Some(rbr_render::car_euler_rpy_from_render_body_matrix(
+                    rig.sim.state.render_body_matrix(),
+                ))
             } else if let Some(rrig) = self.replay_rig.as_ref()
                 && matches!(
                     rrig.cam_mode,
@@ -17055,18 +17288,15 @@ impl ViewerApp {
                 )
                 && let Some(pose) = rrig.player.sample_at(rrig.player.time_s)
             {
-                let (yaw, pitch, roll) = pose
-                    .body_render_mat
-                    .to_scale_rotation_translation()
-                    .1
-                    .to_euler(glam::EulerRot::YXZ);
-                Some((roll, pitch, yaw))
+                Some(rbr_render::car_euler_rpy_from_render_body_matrix(
+                    pose.body_render_mat,
+                ))
             } else {
                 None
             };
-            if let Some((roll, pitch, yaw)) = onboard_euler {
+            if let Some(car_rpy) = onboard_euler {
                 let _ = self.vr_horizon_lock.step(
-                    [roll, pitch, yaw],
+                    car_rpy,
                     dt_s,
                     dp.vr_config.lock_to_horizon,
                     dp.vr_config.horizon_lock_multiplier as f32,
@@ -17081,13 +17311,68 @@ impl ViewerApp {
             }
         }
 
-        let in_race = self.rig.is_some();
-        let is_replay = self.replay_rig.is_some() && !in_race;
+        let bonnet_camera = if dp.vr_output_mode == rbr_render::VrOutputMode::BonnetMirror {
+            let aspect = self.width as f32 / self.height.max(1) as f32;
+            let car_ini = self
+                .effective_car_ini
+                .as_ref()
+                .or(self.scene.car_ini.as_ref());
+            if let Some(rig) = self.rig.as_ref() {
+                let mut e = Vec3::NAN;
+                let mut t = Vec3::NAN;
+                Some(compute_chase_camera(
+                    &rig.sim,
+                    car_ini,
+                    self.scene.car_ground_offset_y,
+                    aspect,
+                    DriveCameraMode::Bonnet,
+                    &mut e,
+                    &mut t,
+                    0.0,
+                ))
+            } else if let Some(rrig) = self.replay_rig.as_ref()
+                && let Some(pose) = rrig.player.sample_at(rrig.player.time_s)
+            {
+                let mut e = Vec3::NAN;
+                let mut t = Vec3::NAN;
+                Some(compute_chase_camera_from_pose(
+                    pose.body_render_mat,
+                    pose.render_cog_pos,
+                    pose.render_forward,
+                    car_ini,
+                    self.scene.car_ground_offset_y,
+                    aspect,
+                    DriveCameraMode::Bonnet,
+                    &mut e,
+                    &mut t,
+                    0.0,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let stage_results_open = !self.stage_results_dismissed
+            && self
+                .rig
+                .as_ref()
+                .is_some_and(|r| matches!(r.session.phase, StagePhase::Finished(_)));
+        let modal_blocks_gauger = self.menu.open
+            || self.pause_menu_open
+            || stage_results_open
+            || self.pacenote_editor.is_some();
+        let in_race = self.rig.is_some() && !modal_blocks_gauger;
+        let is_replay = self.replay_rig.is_some() && self.rig.is_none() && !modal_blocks_gauger;
 
         if let Some(renderer) = self.renderer.as_mut() {
             let snap = renderer.rbrhud_telemetry().clone();
             let trip_m = if in_race || is_replay {
-                self.gauger_trip.update(snap.race_time_s.abs(), snap.speed_kph)
+                // Clamp negative countdown `race_time_s` to `0.0` so countdown never triggers the
+                // backward-time reset branch every frame (`TG-M7`).
+                self.gauger_trip
+                    .update(snap.race_time_s.max(0.0), snap.speed_kph)
             } else {
                 self.gauger_trip.total_trip_m()
             };
@@ -17114,6 +17399,7 @@ impl ViewerApp {
                 horizon_lock: self.vr_horizon_lock,
                 seat_offset_m: [0.0; 3],
                 is_replay,
+                bonnet_camera,
                 debug_frame_ms: if self.smoothed_fps > 1.0 {
                     1000.0 / self.smoothed_fps
                 } else {
@@ -17223,19 +17509,29 @@ impl ViewerApp {
                     return false;
                 }
                 // Companion RSF display plugin global hotkeys (`F7` Gauger, `F8` Triples tuning,
-                // `F10` VR mode, `F12` VR recenter; zero collision with F4/F5/F6/F9/F11).
-                if !(self.menu.open && self.menu.is_capturing_input()) {
+                // `F10` VR mode, `F12` VR recenter; guarded against active modals & clean freeze,
+                // enforcing Triples <-> VR mutual exclusion, `VR-M8` / `TG-M4`).
+                let display_hotkeys_blocked = self.setup_overlay.is_some()
+                    || (self.menu.open && self.menu.is_capturing_input())
+                    || self.is_pause_clean_freeze()
+                    || self.pacenote_editor.is_some()
+                    || self.camera_editor.is_some();
+                let f8_modal_blocked =
+                    display_hotkeys_blocked || self.menu.open || self.pause_menu_open;
+                if f8_modal_blocked && self.triples_tuning_overlay.open {
+                    self.triples_tuning_overlay.open = false;
+                }
+                if !display_hotkeys_blocked {
                     if !repeat && code == KeyCode::F7 {
                         self.cycle_gauger_hotkey();
                         return false;
                     }
-                    if !repeat && code == KeyCode::F8 {
+                    if !repeat && code == KeyCode::F8 && !f8_modal_blocked {
                         self.triples_tuning_overlay.open = !self.triples_tuning_overlay.open;
-                        if self.triples_tuning_overlay.open
-                            && !self.menu.display_plugins.triples_enabled
-                        {
+                        if self.triples_tuning_overlay.open {
                             self.menu.display_plugins.triples_enabled = true;
-                            let _ = self.menu.persist_controls_ini();
+                            self.menu.display_plugins.vr_output_mode =
+                                rbr_render::VrOutputMode::Off;
                         }
                         self.sync_display_plugins_to_renderer(0.0);
                         return false;
@@ -17243,6 +17539,10 @@ impl ViewerApp {
                     if !repeat && code == KeyCode::F10 {
                         let next = self.menu.display_plugins.vr_output_mode.next();
                         self.menu.display_plugins.vr_output_mode = next;
+                        if next.is_active() {
+                            self.menu.display_plugins.triples_enabled = false;
+                            self.triples_tuning_overlay.open = false;
+                        }
                         let _ = self.menu.persist_controls_ini();
                         self.menu.status_message = Some(format!("VR MODE: {}", next.label()));
                         self.sync_display_plugins_to_renderer(0.0);
@@ -17253,7 +17553,7 @@ impl ViewerApp {
                         self.sync_display_plugins_to_renderer(0.0);
                         return false;
                     }
-                    if self.triples_tuning_overlay.open {
+                    if self.triples_tuning_overlay.open && !f8_modal_blocked {
                         match code {
                             KeyCode::Escape => {
                                 self.triples_tuning_overlay.open = false;
@@ -17271,6 +17571,14 @@ impl ViewerApp {
                                 return false;
                             }
                             KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::Enter => {
+                                // Retail `openRBRTriples.dll!0x1003bca2..0x1003bcb6`: `Enter` acts
+                                // exclusively on Row 6 (`Save Current Settings`), and Left/Right
+                                // edits remain transient in memory until Row 6 Save (`TG-M4`).
+                                if code == KeyCode::Enter
+                                    && self.triples_tuning_overlay.selected_row != 6
+                                {
+                                    return false;
+                                }
                                 let dir = if code == KeyCode::ArrowLeft { -1 } else { 1 };
                                 let mut tmp = rbr_render::TriplesRenderState {
                                     enabled: self.menu.display_plugins.triples_enabled,
@@ -17293,9 +17601,21 @@ impl ViewerApp {
                                         &out,
                                         text.as_bytes(),
                                     );
+                                    if let Some((car_folder, cam_id)) =
+                                        self.active_triples_car_cam()
+                                    {
+                                        self.save_triples_car_cam_horizon(
+                                            &car_folder,
+                                            cam_id,
+                                            self.menu.display_plugins.triples_horizon_adj,
+                                        );
+                                    } else {
+                                        self.triples_default_horizon_adj =
+                                            self.menu.display_plugins.triples_horizon_adj;
+                                    }
+                                    let _ = self.menu.persist_controls_ini();
                                     self.triples_tuning_overlay.saved_flash_frames = 90;
                                 }
-                                let _ = self.menu.persist_controls_ini();
                                 self.sync_display_plugins_to_renderer(0.0);
                                 return false;
                             }
@@ -18530,7 +18850,7 @@ impl ApplicationHandler for ViewerApp {
                         return;
                     }
                     if self.pacenote_editor.is_some()
-                        && self.handle_pacenote_editor_mouse_press_headless(mx, my)
+                        && self.handle_pacenote_editor_mouse_press_headless(raw_mx, raw_my)
                     {
                         return;
                     }
@@ -18550,9 +18870,9 @@ impl ApplicationHandler for ViewerApp {
             } => {
                 if self.active_load.is_none() && self.setup_overlay.is_none() && self.menu.open {
                     let overlay = self.menu.to_overlay_state();
-                    if menu_hit_test((self.width, self.height), self.mouse_pos, &overlay)
-                        == MenuHit::CarPreview
-                    {
+                    let (ui_vp, (umx, umy)) =
+                        self.ui_hit_viewport_and_cursor(self.mouse_pos.0, self.mouse_pos.1);
+                    if menu_hit_test(ui_vp, (umx, umy), &overlay) == MenuHit::CarPreview {
                         self.turntable_orbit.reset();
                     }
                 }
@@ -23452,6 +23772,8 @@ mod tests {
             vr_horizon_lock: rbr_render::HorizonLockFilter::default(),
             vr_auto_recenter: crate::head_tracking::VrAutoRecenterTimer::default(),
             triples_tuning_overlay: rbr_render::TriplesTuningOverlay::default(),
+            triples_default_horizon_adj: 0.0,
+            last_triples_car_cam: None,
         }
     }
 
@@ -31530,6 +31852,8 @@ mod tests {
             vr_horizon_lock: rbr_render::HorizonLockFilter::default(),
             vr_auto_recenter: crate::head_tracking::VrAutoRecenterTimer::default(),
             triples_tuning_overlay: rbr_render::TriplesTuningOverlay::default(),
+            triples_default_horizon_adj: 0.0,
+            last_triples_car_cam: None,
         };
 
         // 2. Simulate drag hover -> drop of subfolder (`Maps/`) -> auto-unwraps to `out/rbr_game`.
@@ -34753,12 +35077,39 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             glam::Vec3::new(0.05, 0.0, 0.03),
             pose,
             false,
+            false,
         );
         assert!((shifted.eye.x - 0.05).abs() < 1e-5);
         assert!((shifted.eye.y - 1.03).abs() < 1e-5);
         assert!(
             shifted.forward().dot(base_cam.forward()) < 0.98,
             "head-tracking yaw/pitch must rotate interior camera forward"
+        );
+        // Positive `pitch_rad` must pitch nose UP (`forward().y > 0`, `VR-L4`), and
+        // `zero_translation = true` (`openRBRVR` `3dof = true`, `VR-H6`) zeroes head translation.
+        let pitch_and_3dof = super::apply_interior_passenger_and_head_pose(
+            base_cam,
+            glam::Mat4::IDENTITY,
+            super::DriveCameraMode::Cockpit,
+            glam::Vec3::ZERO,
+            crate::head_tracking::HeadPose {
+                yaw_rad: 0.0,
+                pitch_rad: 10.0f32.to_radians(),
+                roll_rad: 0.0,
+                translation_m: [0.3, 0.2, -0.4],
+            },
+            true,
+            true,
+        );
+        assert!(
+            pitch_and_3dof.forward().y > 0.15,
+            "positive pitch_rad must look UP, got fwd={:?}",
+            pitch_and_3dof.forward()
+        );
+        assert!(
+            (pitch_and_3dof.eye - base_cam.eye).length() < 1e-5,
+            "3dof=true must zero head translation, got {:?}",
+            pitch_and_3dof.eye
         );
 
         // 3. Rescue helicopter fallback curve (`0x0049c2e0`): approach -> hover -> depart.
@@ -34809,6 +35160,7 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             super::DriveCameraMode::Bonnet,
             glam::Vec3::new(0.05, 0.0, 0.0),
             crate::head_tracking::HeadPose::default(),
+            false,
             false,
         );
         assert!(
@@ -34918,40 +35270,123 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
 
         menu.active_tab = super::MenuTab::Controls;
         menu.controls_sub_page = crate::menu::ControlsSubPage::DisplayPlugins;
-        // Row 0 toggles Triples ON, Row 7 toggles Gauger ON, Row 14 cycles VR -> SideBySide.
+        // Row 0 toggles Triples ON, Row 7 toggles Gauger ON, Row 14 cycles VR -> SideBySide
+        // (enforcing Triples <-> VR mutual exclusion, `VR-M8`).
         menu.selected_display_plugins_row = 0;
         let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+        assert!(menu.display_plugins.triples_enabled);
         menu.selected_display_plugins_row = 7;
         let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
+        assert!(menu.display_plugins.gauger_enabled);
+        // Save openRBRTriples.toml (Row 6) and openRBRVR.toml (Row 21) with non-INI TOML fields
+        // (`overlay_size`, `center.w`) and verify `saves_dir/*.toml` reloads on restart (`VR-M7`/`TG-M2`).
+        menu.display_plugins.triples_config.center.w = 2560;
+        menu.selected_display_plugins_row = 6;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
         menu.selected_display_plugins_row = 14;
         let _ = menu.handle_key(winit::keyboard::KeyCode::ArrowRight, false);
-        assert!(menu.display_plugins.triples_enabled);
-        assert!(menu.display_plugins.gauger_enabled);
+        assert!(
+            !menu.display_plugins.triples_enabled,
+            "enabling VR must disable Triples (mutual exclusion)"
+        );
         assert_eq!(
             menu.display_plugins.vr_output_mode,
             rbr_render::VrOutputMode::SideBySide
         );
+        menu.display_plugins.vr_config.overlay_size = 1.45;
+        menu.display_plugins.vr_config.world_scale = 1025;
+        menu.selected_display_plugins_row = 21;
+        let _ = menu.handle_key(winit::keyboard::KeyCode::Enter, false);
+        // Footer must show `102.5%` rather than integer-truncated `102%` (`VR-L5`).
+        let ov = menu.to_overlay_state();
+        let footer = &ov.panel.as_ref().expect("panel").footer_summary;
+        assert!(
+            footer.contains("SCALE 102.5%"),
+            "footer must format world_scale with 1 decimal: {footer}"
+        );
 
-        // Reloading from `controls.ini` restores `[TRIPLES]`, `[GAUGER]`, and `[VR]`.
+        // Reloading from `saves_dir` restores `openRBRTriples.toml`, `openRBRVR.toml`, and `controls.ini`.
         let reloaded = super::LauncherMenu::empty_unconfigured(tmp_saves.clone());
-        assert!(reloaded.display_plugins.triples_enabled);
+        assert!(!reloaded.display_plugins.triples_enabled);
         assert!(reloaded.display_plugins.gauger_enabled);
         assert_eq!(
             reloaded.display_plugins.vr_output_mode,
             rbr_render::VrOutputMode::SideBySide
         );
+        assert_eq!(reloaded.display_plugins.triples_config.center.w, 2560);
+        assert!((reloaded.display_plugins.vr_config.overlay_size - 1.45).abs() < 1e-4);
+
+        // Verify `[GAUGER] scale` survives preset reload in `LauncherMenu::new` (`TG-M8`).
+        let fake_root = tmp_saves.join("fake_game_root");
+        let styles_dir = fake_root.join("rsf_launcher/Dashboards/GaugerStyles");
+        std::fs::create_dir_all(&styles_dir).expect("mkdir styles");
+        std::fs::write(
+            styles_dir.join("CustomStyle.cfg"),
+            "[Gauger]\nPluginEnable = 0\nGaugerScale = 0.75\n",
+        )
+        .expect("write style cfg");
+        let mut scale_menu =
+            super::LauncherMenu::new(&fake_root, tmp_saves.clone(), None, None, "dry", false, true);
+        scale_menu.display_plugins.gauger_enabled = true;
+        scale_menu.display_plugins.gauger_preset_name = "CustomStyle".to_string();
+        scale_menu.display_plugins.gauger_config.gauger_scale = 1.65;
+        let _ = scale_menu.persist_controls_ini();
+        let reloaded_scale =
+            super::LauncherMenu::new(&fake_root, tmp_saves.clone(), None, None, "dry", false, true);
+        assert!(
+            (reloaded_scale.display_plugins.gauger_config.gauger_scale - 1.65).abs() < 1e-3,
+            "LauncherMenu::new must preserve [GAUGER] scale across preset reload, got {}",
+            reloaded_scale.display_plugins.gauger_config.gauger_scale
+        );
+        assert!(
+            reloaded_scale.display_plugins.gauger_config.plugin_enable,
+            "enabled Gauger preset with PluginEnable=0 must keep plugin_enable=true"
+        );
         let _ = std::fs::remove_dir_all(&tmp_saves);
 
-        // 3. `VrAutoRecenterTimer` fires on exact frame 150 (`0x96`) matching `openRBRVR.dll`.
+        // 3. CLI `--gauger`/`--vr` must not consume subsequent `--flags` (`TG-M10`), and
+        //    explicit invalid `--triples-config` / unknown `--gauger` must error.
+        let non_greedy = super::parse_args_from([
+            "out/rbr_game",
+            "--gauger",
+            "--triples",
+            "--vr",
+            "--screenshot",
+            "out/test.png",
+        ])
+        .expect("non-greedy --gauger/--vr before flags");
+        assert_eq!(non_greedy.gauger.as_deref(), Some("default"));
+        assert!(non_greedy.triples);
+        assert_eq!(non_greedy.vr_mode, Some(rbr_render::VrOutputMode::SideBySide));
+        assert_eq!(
+            non_greedy.screenshot.as_deref(),
+            Some(std::path::Path::new("out/test.png"))
+        );
+
+        let mut err_menu = super::LauncherMenu::empty_unconfigured(std::env::temp_dir().join("rbr_cli_err"));
+        let bad_triples = super::parse_args_from([
+            "out/rbr_game",
+            "--triples-config",
+            "/nonexistent/triples.toml",
+        ])
+        .expect("parse args");
+        assert!(super::apply_cli_display_plugin_overrides(&bad_triples, &mut err_menu).is_err());
+        let bad_gauger = super::parse_args_from(["out/rbr_game", "--gauger", "NoSuchPreset999"])
+            .expect("parse args");
+        assert!(super::apply_cli_display_plugin_overrides(&bad_gauger, &mut err_menu).is_err());
+
+        // 4. `VrAutoRecenterTimer` fires at retail frames 50, 100, and 150 (`VR-M6`).
         let mut timer = crate::head_tracking::VrAutoRecenterTimer::default();
         timer.arm();
-        for _ in 0..149 {
-            assert!(!timer.tick(), "must not trigger before frame 150");
+        let mut fired = Vec::new();
+        for frame in 1..=200 {
+            if timer.tick() {
+                fired.push(frame);
+            }
         }
-        assert!(timer.tick(), "must trigger on exact frame 150");
-        assert!(!timer.tick(), "must not re-trigger after firing");
+        assert_eq!(fired, vec![50, 100, 150]);
 
-        // 4. Unclamped VR head pose preserves >45° yaw without retail TrackIR clamp.
+        // 5. Unclamped VR head pose preserves >45° yaw without retail TrackIR clamp.
         let big_pose = crate::head_tracking::HeadPose {
             yaw_rad: 110.0f32.to_radians(),
             pitch_rad: 35.0f32.to_radians(),
@@ -34961,5 +35396,85 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
         let vr_p = big_pose.unclamped_vr();
         assert!((vr_p.yaw_rad - 110.0f32.to_radians()).abs() < 1e-5);
         assert!((vr_p.translation_m[0] - 0.5).abs() < 1e-5);
+
+        // 6. `F8` Triples modal guards, Enter-only-on-row-6, deferred save, and per-car/cam
+        //    `openRBRTriples_horizonAdjustment` persistence (`TG-H2`, `TG-M4`, `VR-M8`).
+        let f8_saves = std::env::temp_dir().join(format!(
+            "rbr_f8_horizon_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&f8_saves);
+        std::fs::create_dir_all(&f8_saves).expect("mkdir f8_saves");
+        let mut f8_cli = super::CliArgs::desktop_defaults();
+        f8_cli.saves_dir = f8_saves.clone();
+        let mut app = make_headless_viewer_app(&f8_saves, f8_saves.clone(), f8_cli, None, None);
+        // F8 must be blocked while Setup overlay or Launcher menu is open.
+        app.setup_overlay = Some(super::SetupOverlaySession::new(None, None, false));
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::F8,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(!app.triples_tuning_overlay.open, "F8 must not open over setup overlay");
+        app.setup_overlay = None;
+        app.menu.open = true;
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::F8,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(!app.triples_tuning_overlay.open, "F8 must not open over launcher menu");
+
+        // Close menu -> F8 opens Triples tuning and turns VR Off (mutual exclusion).
+        app.menu.open = false;
+        app.menu.display_plugins.vr_output_mode = rbr_render::VrOutputMode::SideBySide;
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::F8,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(app.triples_tuning_overlay.open);
+        assert!(app.menu.display_plugins.triples_enabled);
+        assert_eq!(app.menu.display_plugins.vr_output_mode, rbr_render::VrOutputMode::Off);
+
+        // Enter on rows 0..=5 must NOT mutate FOV/angle/horizon or write controls.ini (`TG-M4`).
+        let fov_before = app.menu.display_plugins.triples_config.left.map_or(0.0, |l| l.fov);
+        app.triples_tuning_overlay.selected_row = 0;
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::Enter,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert_eq!(
+            app.menu.display_plugins.triples_config.left.map_or(0.0, |l| l.fov),
+            fov_before
+        );
+        // ArrowRight on row 0 adjusts in memory ONLY (must NOT persist `controls.ini` yet).
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::ArrowRight,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(
+            !f8_saves.join("controls.ini").exists(),
+            "Left/Right in F8 must stay transient until Row 6 Save"
+        );
+        // Row 6 Enter persists `openRBRTriples.toml` + `controls.ini`.
+        app.triples_tuning_overlay.selected_row = 6;
+        let _ = app.handle_key_input_headless(
+            winit::keyboard::KeyCode::Enter,
+            winit::event::ElementState::Pressed,
+            false,
+        );
+        assert!(f8_saves.join("openRBRTriples.toml").is_file());
+        assert!(f8_saves.join("controls.ini").is_file());
+
+        // Per-car/camera `openRBRTriples_horizonAdjustment` save & reload (`TG-H2`).
+        app.save_triples_car_cam_horizon("Impreza03", 5, 0.125);
+        app.save_triples_car_cam_horizon("Impreza03", 4, -0.075);
+        assert_eq!(app.load_triples_car_cam_horizon("Impreza03", 5), Some(0.125));
+        assert_eq!(app.load_triples_car_cam_horizon("Impreza03", 4), Some(-0.075));
+        assert_eq!(app.load_triples_car_cam_horizon("Impreza03", 1), None);
+        let _ = std::fs::remove_dir_all(&f8_saves);
     }
 }
