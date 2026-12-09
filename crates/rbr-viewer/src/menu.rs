@@ -867,19 +867,21 @@ impl LauncherMenu {
         } else {
             AudioMixerGains::retail_default()
         };
-        let camera_settings = if saved_extras.has_camera_section {
+        let camera_settings: RbrCameraSettings = if saved_extras.has_camera_section {
             saved_extras.camera_settings
-        } else if let Some(c) = binary_prof.as_ref().and_then(|bp| bp.camera) {
-            c
         } else {
-            RbrCameraSettings::default()
+            binary_prof
+                .as_ref()
+                .and_then(|bp| bp.camera)
+                .unwrap_or_default()
         };
-        let gear_settings = if saved_extras.has_options_section {
+        let gear_settings: RbrGearSettings = if saved_extras.has_options_section {
             saved_extras.gear_settings
-        } else if let Some(g) = binary_prof.as_ref().and_then(|bp| bp.gears) {
-            g
         } else {
-            RbrGearSettings::default()
+            binary_prof
+                .as_ref()
+                .and_then(|bp| bp.gears)
+                .unwrap_or_default()
         };
         if saved_extras.has_options_section {
             rbr_ini_settings.render_quality = saved_extras.render_quality;

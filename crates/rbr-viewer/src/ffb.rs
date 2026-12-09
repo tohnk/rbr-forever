@@ -172,8 +172,8 @@ impl FfbTestSequence {
             0.0
         };
         let raw_force = match stage {
-            FfbTestStage::Left => -1.0 * gain * polarity,
-            FfbTestStage::Right => 1.0 * gain * polarity,
+            FfbTestStage::Left => -gain * polarity,
+            FfbTestStage::Right => gain * polarity,
             FfbTestStage::Center => -steer * gain * polarity,
             FfbTestStage::Idle => 0.0,
         };
