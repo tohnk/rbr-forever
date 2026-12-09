@@ -17,7 +17,7 @@ use wgpu::util::DeviceExt;
 
 use crate::asset_cache::LoadCacheStats;
 use crate::camera::{Camera, DEPTH_CLEAR, FrustumPlanes, aabb_distance_sq};
-use crate::effects::{EffectsRenderer, WheelEffectInput};
+use crate::effects::{DlsStageEmitterSpec, EffectsRenderer, SkidmarkTable, WheelEffectInput};
 use crate::env_cubemap::{
     AtmosphereCubeKey, ENV_CUBE_FACE_DIRS, ENV_CUBE_MAX_MIP, EnvCubemapRenderer,
     compute_env_face_view_proj,
@@ -26,10 +26,14 @@ use crate::fence_cloth::{
     FenceCarCollider, FenceClothChainDef, FenceClothSim, FenceClothStepReport, FenceVertexUpload,
 };
 use crate::hud::{
-    HudDashMode, HudRenderer, HudState, LoadingOverlayState, MenuOverlayState, SetupOverlayState,
-    UiLocaleLabels, car_turntable_rects,
+    AttractModeOverlay, HudDashMode, HudRenderer, HudState, LoadingOverlayState, MenuOverlayState,
+    SetupOverlayState, UiLocaleLabels, car_turntable_rects,
 };
-use crate::live_world::{LiveWorldRenderer, contains_ascii_ci};
+use crate::hud_icons::HudIconAtlas;
+use crate::live_world::{
+    LiveWorldRenderer, PacenoteBillboardInput, PacenoteBillboardManager, contains_ascii_ci,
+    eval_character_bone_world_pos, generate_rounded_plate_rgba,
+};
 use crate::mirror::{
     MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, RearviewMirrorRenderer, compute_rearview_camera,
 };
@@ -40,14 +44,15 @@ use crate::rbrhud::{
     RbrHudTelemetrySnapshot,
 };
 use crate::scene::{
-    AnimatedCharacterInstance, Atmosphere, BRAKEDISC_SLOT_BASE, BtbShaderMode, CAMERA_FOLLOW_SLOT,
-    CarLampRole, CarLightDamageState, CarViewScope, CharacterBehaviorKind, CrewRole,
-    DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh, DetachedPanelPose, DynamicPropRenderItem,
-    FrameRenderStats, GpuInstance, GpuVertex, INTERIOR_STEERING_WHEEL_SLOT,
-    INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, LodClass, MAX_MODEL_SLOTS, RenderLayer,
-    Rgba8MipLevel, STEERING_WHEEL_SLOT, SceneData, ShadowMode, StartClockDisplayState,
-    TextureAsset, VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, WindscreenShaderParams,
-    downsample_rgba8_box, transform_aabb,
+    AnimatedCharacterInstance, ArticulatedWheelLink, Atmosphere, BRAKEDISC_SLOT_BASE,
+    BtbShaderMode, CAMERA_FOLLOW_SLOT, CarLampRole, CarLightDamageState, CarViewScope,
+    CharacterBehaviorKind, CrewRole, DETACHABLE_PANEL_SLOT_BASE, DeformableCarMesh,
+    DetachedPanelPose, DynamicPropRenderItem, FrameRenderStats, GRUNK_SLOT_BASE, GpuInstance,
+    GpuVertex, INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT,
+    LodClass, MAX_MODEL_SLOTS, RenderLayer, Rgba8MipLevel, STEERING_WHEEL_SLOT,
+    SUSP_LINK_SLOT_BASE, SceneData, ShadowMode, StartClockDisplayState, TextureAsset,
+    VehicleLightState, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, WindscreenShaderParams,
+    downsample_rgba8_box, eval_articulated_link_local_matrix, transform_aabb,
 };
 use crate::sun_flares::SunFlareRenderer;
 use crate::turntable::{CarTurntableRenderer, TurntableCarKey, TurntablePose};
@@ -563,6 +568,18 @@ pub struct Renderer {
     car_is_dynamic: bool,
     car_wheel_pivots: [glam::Vec3; 4],
     car_brakedisc_pivots: [glam::Vec3; 4],
+    car_grunk_pivots: [glam::Vec3; 4],
+    car_articulated_links: Vec<ArticulatedWheelLink>,
+    passenger_gforce_vf: Option<(glam::Vec3, glam::Vec3)>,
+    pacenote_3d_mgr: PacenoteBillboardManager,
+    pacenote_3d_vb: wgpu::Buffer,
+    pacenote_3d_ib: wgpu::Buffer,
+    pacenote_3d_draw_bg: wgpu::BindGroup,
+    pacenote_3d_plate_tex_bg: wgpu::BindGroup,
+    pacenote_3d_icon_tex: wgpu::Texture,
+    pacenote_3d_icon_tex_bg: wgpu::BindGroup,
+    pacenote_3d_plate_indices: u32,
+    pacenote_3d_icon_indices: u32,
     car_wheels_centered: bool,
     ghost_wheels_centered: bool,
     car_wheel_camber: [f32; 4],
@@ -1472,8 +1489,144 @@ impl Renderer {
 
         let models = initial_models_for_scene(scene);
 
-        let atlases = ShippedSpriteAtlases::load(scene.game_root.as_deref());
+        let atlases =
+            ShippedSpriteAtlases::load_for_region(scene.game_root.as_deref(), &scene.stage_region);
         let shipped_sprite_textures_loaded = atlases.shipped_textures_loaded;
+
+        // Zero-new-pipeline 3D in-world pacenote billboard resources (`RBR!0x00576680`, `0x00574440`):
+        // rendered on existing `&self.transparent_pipeline` (`spec_color.w = 1.0` self-lit).
+        let pacenote_3d_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pacenote_3d_vb"),
+            size: (PacenoteBillboardManager::MAX_BILLBOARDS * 2 * 4 * std::mem::size_of::<GpuVertex>())
+                as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut pn_idx = Vec::with_capacity(PacenoteBillboardManager::MAX_BILLBOARDS * 6);
+        for q in 0..PacenoteBillboardManager::MAX_BILLBOARDS as u32 {
+            let b = q * 4;
+            pn_idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+        let pacenote_3d_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pacenote_3d_ib"),
+            size: (pn_idx.len() * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        pacenote_3d_ib
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&pn_idx));
+        pacenote_3d_ib.unmap();
+        let pacenote_3d_draw_uniform = DrawUniform {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            flags: [0.0, 0.0, 0.0, 0.0],
+            extra: [0.0, 0.0, 0.0, 0.0],
+            spec_color: [1.0, 1.0, 1.0, 1.0], // unlit self-illuminated billboard
+            inst_flags: [0.0; 4],
+            uv_scroll_01: [0.0; 4],
+            uv_scroll_spec: [0.0, 0.0, -1.0, -1.0],
+            car_shader_params: [0.0, 1.0, 3.0, 0.55],
+        };
+        let pacenote_3d_draw_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pacenote_3d_draw_uniform_buf"),
+            size: std::mem::size_of::<DrawUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&pacenote_3d_draw_buf, 0, bytemuck::bytes_of(&pacenote_3d_draw_uniform));
+        let pacenote_3d_draw_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pacenote_3d_draw_bg"),
+            layout: &draw_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &pacenote_3d_draw_buf,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(std::mem::size_of::<DrawUniform>() as u64),
+                }),
+            }],
+        });
+        let plate_rgba = generate_rounded_plate_rgba(64);
+        let plate_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pacenote_3d_plate_tex"),
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &plate_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &plate_rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 4), rows_per_image: Some(64) },
+            wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        );
+        let plate_view = plate_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let pacenote_3d_plate_tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pacenote_3d_plate_tex_bg"),
+            layout: &tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&plate_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&default_white_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&default_white_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&default_white_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&samplers[0]) },
+            ],
+        });
+        let pn_icon_atlas = HudIconAtlas::load(scene.game_root.as_deref());
+        let pacenote_3d_icon_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pacenote_3d_icon_tex"),
+            size: wgpu::Extent3d {
+                width: pn_icon_atlas.width,
+                height: pn_icon_atlas.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &pacenote_3d_icon_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pn_icon_atlas.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pn_icon_atlas.width * 4),
+                rows_per_image: Some(pn_icon_atlas.height),
+            },
+            wgpu::Extent3d {
+                width: pn_icon_atlas.width,
+                height: pn_icon_atlas.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let pn_icon_view = pacenote_3d_icon_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let pacenote_3d_icon_tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pacenote_3d_icon_tex_bg"),
+            layout: &tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&pn_icon_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&default_white_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&default_white_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&default_white_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&samplers[0]) },
+            ],
+        });
         let mut effects_renderer = EffectsRenderer::new(
             &device,
             &queue,
@@ -1587,6 +1740,18 @@ impl Renderer {
             car_is_dynamic: scene.car_is_dynamic,
             car_wheel_pivots: scene.car_wheel_pivots,
             car_brakedisc_pivots: scene.car_brakedisc_pivots,
+            car_grunk_pivots: scene.car_grunk_pivots,
+            car_articulated_links: scene.car_articulated_links.clone(),
+            passenger_gforce_vf: None,
+            pacenote_3d_mgr: PacenoteBillboardManager::new(),
+            pacenote_3d_vb,
+            pacenote_3d_ib,
+            pacenote_3d_draw_bg,
+            pacenote_3d_plate_tex_bg,
+            pacenote_3d_icon_tex,
+            pacenote_3d_icon_tex_bg,
+            pacenote_3d_plate_indices: 0,
+            pacenote_3d_icon_indices: 0,
             car_wheels_centered: scene.car_wheels_centered,
             ghost_wheels_centered: scene.ghost_wheels_centered,
             car_wheel_camber: [0.0; 4],
@@ -1692,7 +1857,7 @@ impl Renderer {
         //    (e.g. interactive startup `SceneData::new()` (`None`) -> first loaded stage (`Some`)).
         if scene.game_root.is_some() && scene.game_root != self.loaded_game_root {
             let root = scene.game_root.as_deref();
-            let atlases = ShippedSpriteAtlases::load(root);
+            let atlases = ShippedSpriteAtlases::load_for_region(root, &scene.stage_region);
             self.shipped_sprite_textures_loaded = atlases.shipped_textures_loaded;
             self.effects_renderer.reload_atlases(&self.queue, &atlases);
             self.windscreen_renderer.reload_atlases(&self.queue, &atlases);
@@ -1707,10 +1872,37 @@ impl Renderer {
             self.sun_flare_renderer.reload_assets(&self.queue, root);
             self.hud_renderer.reload_icon_atlas(&self.queue, root);
             self.hud_renderer.reload_countdown_atlas(&self.queue, root);
+            let pn_icon_atlas = HudIconAtlas::load(root);
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.pacenote_3d_icon_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &pn_icon_atlas.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pn_icon_atlas.width * 4),
+                    rows_per_image: Some(pn_icon_atlas.height),
+                },
+                wgpu::Extent3d {
+                    width: pn_icon_atlas.width,
+                    height: pn_icon_atlas.height,
+                    depth_or_array_layers: 1,
+                },
+            );
             self.rbrhud_overlay_renderer.set_game_root(root);
             self.lm_driver_config = root.map(load_lm_driver_config).unwrap_or_default();
             self.loaded_game_root = scene.game_root.clone();
             self.game_root_atlas_uploads += 1;
+        } else if scene.game_root.is_some() && scene.stage_region != self.stage_region {
+            // Regional `Misc/particletextures.ini` sprite refresh (`0x005ef450`, 0 new GPU pipelines).
+            let atlases = ShippedSpriteAtlases::load_for_region(
+                scene.game_root.as_deref(),
+                &scene.stage_region,
+            );
+            self.effects_renderer.reload_atlases(&self.queue, &atlases);
         }
 
         // 3. Upload only per-scene GPU resources (VB/IB/DrawUniforms/scene textures/sorted draws).
@@ -1762,6 +1954,12 @@ impl Renderer {
         self.car_is_dynamic = scene.car_is_dynamic;
         self.car_wheel_pivots = scene.car_wheel_pivots;
         self.car_brakedisc_pivots = scene.car_brakedisc_pivots;
+        self.car_grunk_pivots = scene.car_grunk_pivots;
+        self.car_articulated_links = scene.car_articulated_links.clone();
+        self.passenger_gforce_vf = None;
+        self.pacenote_3d_mgr.clear();
+        self.pacenote_3d_plate_indices = 0;
+        self.pacenote_3d_icon_indices = 0;
         self.car_wheels_centered = scene.car_wheels_centered;
         self.ghost_wheels_centered = scene.ghost_wheels_centered;
         self.car_wheel_camber = [0.0; 4];
@@ -2807,6 +3005,7 @@ impl Renderer {
         if !self.car_is_dynamic {
             self.car_static_body_matrix = body_mat;
         }
+        let mut local_grunks = [glam::Mat4::IDENTITY; 4];
         for i in 0..4 {
             let pivot = self.car_wheel_pivots[i];
             let camber_z = if i % 2 == 0 {
@@ -2832,8 +3031,147 @@ impl Renderer {
                 * glam::Mat4::from_rotation_z(camber_z)
                 * glam::Mat4::from_translation(-bd_pivot);
             self.models[BRAKEDISC_SLOT_BASE as usize + i] = body_mat * local_bd;
+
+            // Unsprung knuckle/upright (`e_wheelgrunk_*`, `locomotion_dll:0x1001ba50`).
+            let gr_pivot = self.car_grunk_pivots[i];
+            let local_gr = glam::Mat4::from_translation(gr_pivot + glam::Vec3::Y * wheel_jounce[i])
+                * glam::Mat4::from_rotation_y(-wheel_steer[i])
+                * glam::Mat4::from_rotation_z(camber_z)
+                * glam::Mat4::from_translation(-gr_pivot);
+            local_grunks[i] = local_gr;
+            self.models[GRUNK_SLOT_BASE as usize + i] = body_mat * local_gr;
+            for part in 0..4usize {
+                self.models[SUSP_LINK_SLOT_BASE as usize + i * 4 + part] = body_mat;
+            }
+        }
+        // 16 articulated 2-point aim suspension linkages (`e_wheel{hang,prop,stag,susp}_*`).
+        for link in &self.car_articulated_links {
+            let ci = link.corner as usize;
+            if ci < 4 && link.part < 4 {
+                let local_link = eval_articulated_link_local_matrix(link, local_grunks[ci]);
+                let slot = SUSP_LINK_SLOT_BASE as usize + ci * 4 + link.part as usize;
+                self.models[slot] = body_mat * local_link;
+            }
         }
         self.refresh_steering_and_panel_models();
+    }
+
+    /// Applies parsed `Misc/Part2D.ini` 12-channel windscreen parameters (`RBR!0x005f7d40`).
+    pub fn set_part2d_config(&mut self, cfg: rbr_formats::ini::Part2DConfig) {
+        self.windscreen_renderer.set_part2d_config(cfg);
+    }
+
+    /// Configures Mode-7 external camera lens rain & dirt (`RBR!0x005f6ef0`, `0x005f7040`).
+    pub fn set_windscreen_camera_lens(&mut self, active: bool, dirt_rate: f32) {
+        self.windscreen_renderer
+            .set_camera_lens_mode(active, dirt_rate);
+    }
+
+    /// Sets live stage wind vector in LH Y-up render space (`RBR!0x004a8fb0` -> `0x005d8b00`).
+    pub fn set_wind_render(&mut self, wind_render: glam::Vec3) {
+        self.effects_renderer.set_wind_render(wind_render);
+    }
+
+    /// Installs stage `Maps/PS_*.ini` + NGP 6-category fallback skidmark presets (`ngp_dll:0x10038ba0`).
+    pub fn set_skidmark_table(&mut self, table: Option<SkidmarkTable>) {
+        self.effects_renderer.set_skidmark_table(table);
+    }
+
+    /// Installs up to `64` stage DLS Section-4 particle emitters (`RBR!0x005e96f0`).
+    pub fn set_dls_stage_emitters(&mut self, specs: Vec<DlsStageEmitterSpec>) {
+        self.effects_renderer.set_dls_stage_emitters(specs);
+    }
+
+    /// Advances stage DLS Section-4 emitters (`RBR!0x005e9490`).
+    pub fn step_dls_stage_emitters(&mut self, cam_pos: glam::Vec3, cam_fwd_xz: glam::Vec3, dt: f32) {
+        self.effects_renderer
+            .step_dls_stage_emitters(cam_pos, cam_fwd_xz, dt);
+    }
+
+    /// Configures dual headlight cones for quartic-radius rain/snow beams (`RBR!0x005df0c0`).
+    pub fn set_headlight_beams(
+        &mut self,
+        active: bool,
+        pos_l: glam::Vec3,
+        dir_l: glam::Vec3,
+        pos_r: glam::Vec3,
+        dir_r: glam::Vec3,
+    ) {
+        self.effects_renderer
+            .set_headlight_beams(active, pos_l, dir_l, pos_r, dir_r);
+    }
+
+    /// Sets retail `CAttractDaemon` pulsing `"DEMO"` / `"PRESS ESCAPE TO CONTINUE"` overlay (`0x00544ad0`).
+    pub fn set_attract_overlay(&mut self, overlay: Option<AttractModeOverlay>) {
+        self.hud_renderer.set_attract_overlay(overlay);
+    }
+
+    /// Sets retail 3.0 s screenshot confirmation toast at `(10, 10)` (`RBR!0x0044a954`).
+    pub fn set_screenshot_toast(&mut self, toast: Option<String>) {
+        self.hud_renderer.set_screenshot_toast(toast);
+    }
+
+    /// Feeds exact 2-body `CPassenger` car-local G-force displacements `(torso_pos_vf, head_pos_vf)`
+    /// (`RBR!0x00523210` -> `LocoMotion.dll!0x10023000`) into interior crew bone animation.
+    pub fn set_passenger_gforce_vf(&mut self, vf: Option<(glam::Vec3, glam::Vec3)>) {
+        self.passenger_gforce_vf = vf;
+    }
+
+    /// Updates and uploads 3D in-world floating pacenote billboards (`RBR!0x00576680`, `0x00574440`)
+    /// rendered on existing `&self.transparent_pipeline` (`0` new GPU pipelines).
+    pub fn set_3d_pacenote_billboards(
+        &mut self,
+        notes: &[PacenoteBillboardInput],
+        car_dist_m: f32,
+        cam_fwd: glam::Vec3,
+    ) {
+        self.pacenote_3d_mgr.build_billboards(notes, car_dist_m, cam_fwd);
+        let p_quads = (self.pacenote_3d_mgr.plate_verts.len() / 4)
+            .min(PacenoteBillboardManager::MAX_BILLBOARDS);
+        let i_quads = (self.pacenote_3d_mgr.icon_verts.len() / 4)
+            .min(PacenoteBillboardManager::MAX_BILLBOARDS);
+        self.pacenote_3d_plate_indices = (p_quads * 6) as u32;
+        self.pacenote_3d_icon_indices = (i_quads * 6) as u32;
+        if p_quads > 0 {
+            self.queue.write_buffer(
+                &self.pacenote_3d_vb,
+                0,
+                bytemuck::cast_slice(&self.pacenote_3d_mgr.plate_verts[..p_quads * 4]),
+            );
+        }
+        if i_quads > 0 {
+            let icon_byte_off = (PacenoteBillboardManager::MAX_BILLBOARDS
+                * 4
+                * std::mem::size_of::<GpuVertex>()) as u64;
+            self.queue.write_buffer(
+                &self.pacenote_3d_vb,
+                icon_byte_off,
+                bytemuck::cast_slice(&self.pacenote_3d_mgr.icon_verts[..i_quads * 4]),
+            );
+        }
+    }
+
+    /// Triggers an animated stage character matching DLS Section-9 `node_id` (`RBR!0x005fe890` /
+    /// `0x00443d00`), starting its action animation if not already triggered.
+    pub fn trigger_animated_character_by_node_id(&mut self, node_id: u32) -> bool {
+        let mut hit = false;
+        for ch in &mut self.animated_characters {
+            if ch.node_id == Some(node_id) && ch.triggered_elapsed_s.is_none() {
+                ch.triggered_elapsed_s = Some(self.last_anim_elapsed_s);
+                hit = true;
+            }
+        }
+        hit
+    }
+
+    /// Queries the active `RescueHelicopter`'s named bone world position (`"default"` body bone
+    /// `RBR!0x004525d0` or `"Stretcher"` bone `0x00452610`).
+    #[must_use]
+    pub fn rescue_helicopter_bone_world_pos(&self, bone_name: &str) -> Option<glam::Vec3> {
+        let ch = self.animated_characters.iter().find(|c| {
+            matches!(c.behavior, CharacterBehaviorKind::RescueHelicopter) && !c.hidden
+        })?;
+        eval_character_bone_world_pos(ch, bone_name, self.last_anim_elapsed_s)
     }
 
     /// Updates cockpit/exterior steering wheel rotation (`±270°` per `Misc/LM_Driver.ini.sample`).
@@ -3637,26 +3975,28 @@ impl Renderer {
                 CharacterBehaviorKind::InteriorDriver => {
                     // Exact `LocoMotion.dll!0x10022e30` / `0x10022b90` / `0x10022380` / `0x10023000`:
                     // keeps left hand locked to steering wheel, drives right arm along `LM_Driver.ini`
-                    // cubic Bezier curves, applies clamped `CSigIncarShake` to `B_spine01`/`B_spine02`/`B_head`,
+                    // cubic Bezier curves, applies clamped `CSigIncarShake` / `CPassenger` to spine/head,
                     // and re-anchors both hands with analytical 2-bone arm IK.
-                    crate::driver_ik::evaluate_driver_pose_with_ik(
+                    crate::driver_ik::evaluate_driver_pose_with_ik_and_passenger(
                         &ch.character,
                         ch.animation.as_ref(),
                         lm,
                         drv,
                         ch.driver_anchors.as_ref(),
                         ch.unit_scale,
+                        self.passenger_gforce_vf,
                     )
                 }
                 CharacterBehaviorKind::InteriorCoDriver => {
                     // Exact `LocoMotion.dll!0x1001e360` (`14.133 s` wrap) + `0x10023000` `InCarShake`.
-                    crate::driver_ik::evaluate_codriver_pose_with_shake(
+                    crate::driver_ik::evaluate_codriver_pose_with_passenger(
                         &ch.character,
                         ch.animation.as_ref(),
                         elapsed_s,
                         ch.time_offset_s,
                         drv,
                         ch.unit_scale,
+                        self.passenger_gforce_vf,
                     )
                 }
                 _ => {
@@ -6670,6 +7010,31 @@ impl Renderer {
                 }
             }
 
+            // 2e-bis. 3D in-world floating pacenote billboards (`RBR!0x00576680`, `0x00574440`):
+            // reuses `&self.transparent_pipeline` (0 new GPU pipelines, reverse-Z depth-tested).
+            if !overlay_active
+                && (self.pacenote_3d_plate_indices > 0 || self.pacenote_3d_icon_indices > 0)
+            {
+                pass.set_pipeline(&self.transparent_pipeline);
+                stats.pipeline_switches += 1;
+                pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                pass.set_bind_group(2, &self.pacenote_3d_draw_bg, &[0]);
+                pass.set_vertex_buffer(0, self.pacenote_3d_vb.slice(..));
+                pass.set_index_buffer(self.pacenote_3d_ib.slice(..), wgpu::IndexFormat::Uint32);
+                if self.pacenote_3d_plate_indices > 0 {
+                    pass.set_bind_group(1, &self.pacenote_3d_plate_tex_bg, &[]);
+                    pass.draw_indexed(0..self.pacenote_3d_plate_indices, 0, 0..1);
+                    stats.main_draws_submitted += 1;
+                }
+                if self.pacenote_3d_icon_indices > 0 {
+                    let icon_v_off = (PacenoteBillboardManager::MAX_BILLBOARDS * 4) as i32;
+                    pass.set_bind_group(1, &self.pacenote_3d_icon_tex_bg, &[]);
+                    pass.draw_indexed(0..self.pacenote_3d_icon_indices, icon_v_off, 0..1);
+                    stats.main_draws_submitted += 1;
+                }
+                need_geom_frame_bg = false;
+            }
+
             // 2f. `.sgc` `pc_e_premove` (`NHedgehog::COcclusionGeometry`, `HedgeHog3D.dll!0x10074ad0`)
             //     Z-only cabin shell drawn right after transparent car glass and before 3D world
             //     particles, strictly gated to exterior car-visible cameras (`!cockpit && !bumper`).
@@ -6836,6 +7201,7 @@ impl Renderer {
             || self.setup_state.is_some()
             || self.screen_fade_alpha > 0.001
             || self.impact_fade_alpha > 0.001
+            || self.hud_renderer.has_persistent_overlays()
         {
             self.hud_renderer.render(
                 &self.device,
@@ -7865,6 +8231,10 @@ fn initial_models_for_scene(scene: &SceneData) -> [glam::Mat4; MAX_MODEL_SLOTS] 
             initial_body
         };
         models[BRAKEDISC_SLOT_BASE as usize + i] = initial_body;
+        models[GRUNK_SLOT_BASE as usize + i] = initial_body;
+        for part in 0..4usize {
+            models[SUSP_LINK_SLOT_BASE as usize + i * 4 + part] = initial_body;
+        }
     }
     for m in &mut models[6..=10] {
         *m = glam::Mat4::ZERO;

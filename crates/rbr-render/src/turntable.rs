@@ -15,9 +15,10 @@ use wgpu::util::DeviceExt;
 use crate::car_loader::TyreKind;
 use crate::renderer::upload_texture;
 use crate::scene::{
-    BRAKEDISC_SLOT_BASE, DETACHABLE_PANEL_SLOT_BASE, GpuVertex, INTERIOR_STEERING_WHEEL_SLOT,
-    INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT, MAX_MODEL_SLOTS, RenderLayer,
-    STEERING_WHEEL_SLOT, SceneData, WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT,
+    ArticulatedWheelLink, BRAKEDISC_SLOT_BASE, DETACHABLE_PANEL_SLOT_BASE, GRUNK_SLOT_BASE,
+    GpuVertex, INTERIOR_STEERING_WHEEL_SLOT, INTERIOR_WIPER_LEFT_SLOT, INTERIOR_WIPER_RIGHT_SLOT,
+    MAX_MODEL_SLOTS, RenderLayer, STEERING_WHEEL_SLOT, SUSP_LINK_SLOT_BASE, SceneData,
+    WIPER_LEFT_SLOT, WIPER_RIGHT_SLOT, eval_articulated_link_local_matrix,
 };
 
 const TURNTABLE_SHADOW_SIZE: u32 = 512;
@@ -185,6 +186,8 @@ struct TurntableGpuCar {
     half_length: f32,
     wheel_pivots: [Vec3; 4],
     brakedisc_pivots: [Vec3; 4],
+    grunk_pivots: [Vec3; 4],
+    articulated_links: Vec<ArticulatedWheelLink>,
     wheels_centered: bool,
     steering_node: Option<Mat4>,
     wiper_left_node: Option<Mat4>,
@@ -854,7 +857,7 @@ impl CarTurntableRenderer {
                 || (d.transform_slot >= DETACHABLE_PANEL_SLOT_BASE
                     && d.transform_slot < DETACHABLE_PANEL_SLOT_BASE + 7)
                 || (d.transform_slot >= BRAKEDISC_SLOT_BASE
-                    && d.transform_slot < BRAKEDISC_SLOT_BASE + 4);
+                    && d.transform_slot < SUSP_LINK_SLOT_BASE + 16);
             if !in_car_local {
                 continue;
             }
@@ -1008,6 +1011,8 @@ impl CarTurntableRenderer {
             half_length,
             wheel_pivots: scene.car_wheel_pivots,
             brakedisc_pivots: scene.car_brakedisc_pivots,
+            grunk_pivots: scene.car_grunk_pivots,
+            articulated_links: scene.car_articulated_links.clone(),
             wheels_centered: scene.car_wheels_centered,
             steering_node: scene.car_steering_node_matrix,
             wiper_left_node: scene.car_wiper_left_node.map(|(m, _)| m),
@@ -1224,6 +1229,29 @@ impl CarTurntableRenderer {
             let local_bd =
                 Mat4::from_translation(bd_pivot) * wheel_rot * Mat4::from_translation(-bd_pivot);
             models[BRAKEDISC_SLOT_BASE as usize + i] = car_rot * base_center * local_bd;
+            let gr_pivot = car.grunk_pivots[i];
+            let local_gr =
+                Mat4::from_translation(gr_pivot) * wheel_rot * Mat4::from_translation(-gr_pivot);
+            models[GRUNK_SLOT_BASE as usize + i] = car_rot * base_center * local_gr;
+            for part in 0..4usize {
+                models[SUSP_LINK_SLOT_BASE as usize + i * 4 + part] = body_mat;
+            }
+        }
+        for link in &car.articulated_links {
+            let ci = link.corner as usize;
+            let steer_i = if ci < 2 { pose.front_steer_rad } else { 0.0 };
+            let camber_z = match ci {
+                0 => -pose.front_camber_rad,
+                1 => pose.front_camber_rad,
+                _ => 0.0,
+            };
+            let wheel_rot = Mat4::from_rotation_y(-steer_i) * Mat4::from_rotation_z(camber_z);
+            let gr_pivot = car.grunk_pivots[ci];
+            let local_gr =
+                Mat4::from_translation(gr_pivot) * wheel_rot * Mat4::from_translation(-gr_pivot);
+            let local_link = eval_articulated_link_local_matrix(link, local_gr);
+            let slot = SUSP_LINK_SLOT_BASE as usize + ci * 4 + link.part as usize;
+            models[slot] = car_rot * base_center * local_link;
         }
         for m in &mut models[6..=10] {
             *m = Mat4::ZERO;

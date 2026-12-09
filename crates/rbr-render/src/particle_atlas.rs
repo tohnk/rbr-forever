@@ -39,10 +39,11 @@ pub const PARTICLE_LAYER_DEBRIS_A: u32 = 11;
 pub const PARTICLE_LAYER_DEBRIS_B: u32 = 12;
 pub const PARTICLE_LAYER_DEBRIS_C: u32 = 13;
 
-/// Uniform texel resolution for 2D windscreen droplet/wiper/crack/snow array layers (`256×256 × 6`).
+/// Uniform texel resolution for 2D windscreen droplet/wiper/crack/snow/lens array layers (`256×256 × 19`).
 pub const WINDSCREEN_LAYER_SIZE: u32 = 256;
-/// Number of layers in the 2D windscreen `texture_2d_array`.
-pub const WINDSCREEN_LAYER_COUNT: u32 = 6;
+/// Number of layers in the 2D windscreen `texture_2d_array` (`0` new GPU pipelines;
+/// all 19 `WS_*.dds` sprites verified in `Textures/particles.dat`).
+pub const WINDSCREEN_LAYER_COUNT: u32 = 19;
 
 pub const WS_LAYER_RAIN_ADD: u32 = 0;
 pub const WS_LAYER_RAIN_SUB: u32 = 1;
@@ -50,6 +51,19 @@ pub const WS_LAYER_RAIN_STREAK: u32 = 2;
 pub const WS_LAYER_WIPER_TRAIL: u32 = 3;
 pub const WS_LAYER_BROKEN: u32 = 4;
 pub const WS_LAYER_SNOW_ADD: u32 = 5;
+pub const WS_LAYER_RAIN2_ADD: u32 = 6;
+pub const WS_LAYER_RAIN2_SUB: u32 = 7;
+pub const WS_LAYER_RAIN3_ADD: u32 = 8;
+pub const WS_LAYER_RAIN3_SUB: u32 = 9;
+pub const WS_LAYER_RAIN_STREAK_SUB: u32 = 10;
+pub const WS_LAYER_RAIN_END_ADD: u32 = 11;
+pub const WS_LAYER_RAIN_END_SUB: u32 = 12;
+pub const WS_LAYER_WIPER_EDGE_ADD: u32 = 13;
+pub const WS_LAYER_WIPER_EDGE_SUB: u32 = 14;
+pub const WS_LAYER_BUG_SPLASH: u32 = 15;
+pub const WS_LAYER_SNOW_SUB: u32 = 16;
+pub const WS_LAYER_CAM_ADD: u32 = 17;
+pub const WS_LAYER_CAM_SUB: u32 = 18;
 
 /// Decoded CPU-side sprite stacks loaded from `Textures/particles.dat` + `Textures/WS_Broken.dds`.
 pub struct ShippedSpriteAtlases {
@@ -69,12 +83,38 @@ impl ShippedSpriteAtlases {
     /// Provenance: rbr_sse_non4gb:0x00465760, rbr_sse_non4gb:0x00451770
     #[must_use]
     pub fn load(game_root: Option<&Path>) -> Self {
+        Self::load_for_region(game_root, "pirelli")
+    }
+
+    /// Loads regional particle sprites matching `Misc/particletextures.ini` (`RBR!0x005ef450`,
+    /// 61 `.dds` stems across `ar_`, `au_`, `br1_`, `fr_`/`mb_`, `ho_`, `us_`) plus all 19
+    /// `WS_*.dds` 2D windscreen / camera-lens sprites while keeping fixed `D2Array` dimensions
+    /// (`14` particle layers + `19` windscreen layers -> zero GPU pipeline rebuilds).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005ef450, rbr_sse_non4gb:0x00465760, rbr_sse_non4gb:0x00451770
+    #[must_use]
+    pub fn load_for_region(game_root: Option<&Path>, region: &str) -> Self {
         let dat_bytes = game_root
             .map(|r| r.join("Textures/particles.dat"))
             .and_then(|p| fs::read(p).ok());
         let archive = dat_bytes
             .as_deref()
             .and_then(|b| DatArchive::parse(b).ok());
+
+        // Optional `Misc/particletextures.ini` table validation (`0x005ef450`).
+        let ptex_table = game_root
+            .and_then(|r| {
+                let loose = r.join("Misc/particletextures.ini");
+                fs::read(loose)
+                    .ok()
+                    .or_else(|| rbr_formats::vfs::read_rbz_entry(&r.join("misc.rbz"), "Misc/particletextures.ini").ok())
+            })
+            .map(|b| rbr_formats::ini::parse_particle_textures_ini(&b));
+        let has_in_table = |name: &str| -> bool {
+            ptex_table
+                .as_ref()
+                .is_none_or(|t| t.dds_names.is_empty() || t.dds_names.iter().any(|n| n.eq_ignore_ascii_case(name)))
+        };
 
         let mut loaded = 0usize;
 
@@ -100,19 +140,71 @@ impl ShippedSpriteAtlases {
 
         type SpriteLayerSpec = (&'static [&'static str], fn(u32) -> Vec<u8>);
 
-        // ---- 1. 3D Particle, Skidmark & Water-Splash Sheet Atlas (`128×128 × 8`) ----
+        let reg_low = region.to_ascii_lowercase();
+        let (dust_names, smoke_names, splash_names): (&'static [&'static str], &'static [&'static str], &'static [&'static str]) =
+            if reg_low.contains("arctic") || reg_low.contains("snow") || reg_low.contains("finland") {
+                (
+                    &["ar_smoke_a.dds", "ar_tirespray_a.dds", "br1_smoke_a.dds"],
+                    &["ar_smoke_b.dds", "mb_tiresmoke_a.dds"],
+                    &["ar_tirespray_a.dds", "g_rainsplash.dds"],
+                )
+            } else if reg_low.contains("canberra") || reg_low.contains("australia") || reg_low.contains("au_") {
+                (
+                    &["au_smoke_a.dds", "au_tirespray_a.dds", "br1_smoke_a.dds"],
+                    &["au_smoke_b.dds", "mb_tiresmoke_a.dds"],
+                    &["au_splash.dds", "g_rainsplash.dds"],
+                )
+            } else if reg_low.contains("hokkaido") || reg_low.contains("japan") || reg_low.contains("ho_") {
+                (
+                    &["ho_smoke_a.dds", "ho_tirespray_a.dds", "br1_smoke_a.dds"],
+                    &["ho_smoke_b.dds", "mb_tiresmoke_a.dds"],
+                    &["ho_splash.dds", "g_rainsplash.dds"],
+                )
+            } else if reg_low.contains("montblanc") || reg_low.contains("france") || reg_low.contains("cote") {
+                (
+                    &["mb_tirespray_a.dds", "mb_smoke_a.dds", "br1_smoke_a.dds"],
+                    &["mb_tiresmoke_a.dds", "mb_smoke_b.dds"],
+                    &["g_rainsplash.dds", "br_splash.dds"],
+                )
+            } else if reg_low.contains("ramada") || reg_low.contains("usa") || reg_low.contains("us_") {
+                (
+                    &["us1_smoke_a.dds", "us2_smoke_a.dds", "br1_smoke_a.dds"],
+                    &["us1_smoke_b.dds", "mb_tiresmoke_a.dds"],
+                    &["us1_splash.dds", "g_rainsplash.dds"],
+                )
+            } else {
+                (
+                    &["br1_smoke_a.dds", "au_smoke_a.dds", "ho_smoke_a.dds"],
+                    &["mb_tiresmoke_a.dds", "br1_smoke_b.dds"],
+                    &["br_splash.dds", "g_rainsplash.dds", "au_splash.dds"],
+                )
+            };
+
+        // ---- 1. 3D Particle, Skidmark & Water-Splash Sheet Atlas (`128×128 × 14`) ----
         let particle_specs: [SpriteLayerSpec; 6] = [
-            (&["br1_smoke_a.dds", "au_smoke_a.dds", "ho_smoke_a.dds"], gen_fallback_puff),
-            (&["mb_tiresmoke_a.dds", "br1_smoke_b.dds"], gen_fallback_puff),
+            (dust_names, gen_fallback_puff),
+            (smoke_names, gen_fallback_puff),
             (&["ar_smoke_a.dds", "ar_tirespray_a.dds"], gen_fallback_puff),
-            (&["g_rainsplash.dds", "br_splash.dds", "au_splash.dds"], gen_fallback_splash),
+            (splash_names, gen_fallback_splash),
             (&["g_snow01.dds", "g_snow03.dds"], gen_fallback_snowflake),
             (&["skidmarks.dds"], gen_fallback_skidmark),
         ];
 
         let mut particle_layers = Vec::with_capacity(PARTICLE_LAYER_COUNT as usize);
-        for (names, fallback) in particle_specs {
-            if let Some(rgba) = load_from_dat(names, PARTICLE_LAYER_SIZE, true) {
+        for (idx, (names, fallback)) in particle_specs.into_iter().enumerate() {
+            let ordered: Vec<&str> = if idx < 5 {
+                let mut preferred: Vec<&str> =
+                    names.iter().copied().filter(|n| has_in_table(n)).collect();
+                for &n in names {
+                    if !preferred.contains(&n) {
+                        preferred.push(n);
+                    }
+                }
+                preferred
+            } else {
+                names.to_vec()
+            };
+            if let Some(rgba) = load_from_dat(&ordered, PARTICLE_LAYER_SIZE, true) {
                 loaded += 1;
                 particle_layers.push(rgba);
             } else {
@@ -231,6 +323,32 @@ impl ShippedSpriteAtlases {
             windscreen_layers.push(rgba);
         } else {
             windscreen_layers.push(gen_fallback_snowflake(WINDSCREEN_LAYER_SIZE));
+        }
+
+        // Layers 6..=18: Full 12-channel retail `NParticleSystem2D` sprite bank (`RBR!0x00451770`,
+        // `0x00452020`, `0x005f7d40`): Rain2/3, RainTrailMid/End, WiperEdge, BugSplash, SnowSub, CamLens.
+        let extra_ws_specs: [SpriteLayerSpec; 13] = [
+            (&["WS_Rain2_Add.dds", "WS_Rain_Add.dds"], gen_fallback_rain_add),
+            (&["WS_Rain2_Sub.dds", "WS_Rain_Sub.dds"], gen_fallback_rain_sub),
+            (&["WS_Rain3_Add.dds", "WS_Rain_Add.dds"], gen_fallback_rain_add),
+            (&["WS_Rain3_Sub.dds", "WS_Rain_Sub.dds"], gen_fallback_rain_sub),
+            (&["WS_Rain_Subdropline.dds", "WS_Rain_Sub.dds"], gen_fallback_rain_sub),
+            (&["WS_Rain_addenddrop.dds", "WS_Rain_Add.dds"], gen_fallback_rain_add),
+            (&["WS_Rain_Subenddrop.dds", "WS_Rain_Sub.dds"], gen_fallback_rain_sub),
+            (&["WS_Wiper_Edge_Add.dds", "WS_Rain_Add.dds"], gen_fallback_rain_add),
+            (&["WS_Wiper_Edge_Sub.dds", "WS_Rain_Sub.dds"], gen_fallback_rain_sub),
+            (&["WS_Bug_Splash.dds", "WS_Rain_Add.dds"], gen_fallback_splash),
+            (&["WS_snow_sub.dds", "WS_Rain_Sub.dds"], gen_fallback_rain_sub),
+            (&["WS_rain_blur.dds", "WS_Rain3_Add.dds", "WS_Rain_Add.dds"], gen_fallback_rain_add),
+            (&["WS_rain_blur_sub.dds", "WS_Rain3_Sub.dds", "WS_Rain_Sub.dds"], gen_fallback_rain_sub),
+        ];
+        for (names, fallback) in extra_ws_specs {
+            if let Some(rgba) = load_from_dat(names, WINDSCREEN_LAYER_SIZE, true) {
+                loaded += 1;
+                windscreen_layers.push(rgba);
+            } else {
+                windscreen_layers.push(fallback(WINDSCREEN_LAYER_SIZE));
+            }
         }
 
         Self {
@@ -746,13 +864,27 @@ mod tests {
         }
         let atlases = ShippedSpriteAtlases::load(Some(&root));
         assert_eq!(
-            atlases.shipped_textures_loaded, 20,
-            "expected all 14 particle/skidmark/splash/car-fx + 4 WS_* + WS_Broken.dds + WS_Snow_add.dds layers to decode"
+            atlases.shipped_textures_loaded, 33,
+            "expected all 14 particle/skidmark/splash/car-fx + 19 WS_*.dds windscreen/lens layers to decode"
         );
         assert_ne!(
             atlases.windscreen_layers[WS_LAYER_SNOW_ADD as usize],
             atlases.windscreen_layers[WS_LAYER_WIPER_TRAIL as usize],
             "WS_Snow_add.dds must load into its own dedicated WS_LAYER_SNOW_ADD slot"
+        );
+        assert_ne!(
+            atlases.windscreen_layers[WS_LAYER_BUG_SPLASH as usize],
+            atlases.windscreen_layers[WS_LAYER_CAM_ADD as usize],
+            "WS_Bug_Splash.dds and WS_rain_blur.dds must decode into distinct slots"
+        );
+        let arctic = ShippedSpriteAtlases::load_for_region(Some(&root), "arctic");
+        let australia = ShippedSpriteAtlases::load_for_region(Some(&root), "australia");
+        assert_eq!(arctic.shipped_textures_loaded, 33);
+        assert_eq!(australia.shipped_textures_loaded, 33);
+        assert_ne!(
+            arctic.particle_layers[PARTICLE_LAYER_DUST as usize],
+            australia.particle_layers[PARTICLE_LAYER_DUST as usize],
+            "Misc/particletextures.ini regional selection must load distinct arctic vs australia dust sprites"
         );
         for (i, layer) in atlases.particle_layers.iter().enumerate() {
             assert_eq!(layer.len(), (PARTICLE_LAYER_SIZE * PARTICLE_LAYER_SIZE * 4) as usize);

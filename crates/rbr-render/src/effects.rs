@@ -5,6 +5,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use rbr_formats::ini::{ParticleSystemIni, PsSignalHandler, SkidmarkPreset};
 
 use crate::camera::Camera;
 use crate::particle_atlas::{PARTICLE_LAYER_SIZE, ShippedSpriteAtlases};
@@ -36,6 +37,247 @@ pub enum EffectSurfaceKind {
     Grass,
     Water,
 }
+
+/// Retail + NGP 7.5 skidmark preset table (`CParticleSystem+0x410/+0x414/+0x518`,
+/// `ngp_dll:0x10038ba0`, `rbr_sse_non4gb:0x005e30d0..0x005e3467`).
+///
+/// Guarantees every drivable NGP surface category (`0..=5`) maps to an authentic
+/// [`SkidmarkPreset`] even when a stage `Maps/PS_*.ini` omits presets (such as
+/// `Maps/PS_MontBlanc_LOW.ini`).
+///
+/// Provenance: ngp_dll:0x10038ba0, rbr_sse_non4gb:0x005e30d0
+#[derive(Debug, Clone)]
+pub struct SkidmarkTable {
+    pub presets: Vec<SkidmarkPreset>,
+    /// 256-entry material-ID -> skidmark preset material-ID alias table (`CParticleSystem+0x518`).
+    pub alias_lut: [u8; 256],
+}
+
+impl SkidmarkTable {
+    /// Exact 6 fallback `CSkidmarkPreset` rows synthesized by `ngp_dll:0x10038ba0` for
+    /// `SurfaceType` `0..=5` (`0=RoughOrUndefined`, `1=Gravel`, `2=Tarmac`, `3=Snow`, `4=Dirt`, `5=Grass`).
+    ///
+    /// Provenance: ngp_dll:0x10038ba0
+    #[must_use]
+    pub const fn ngp_fallback_presets() -> [SkidmarkPreset; 6] {
+        [
+            // 0 = RoughOrUndefined -> mat 0x81 (129)
+            SkidmarkPreset {
+                material_id: 0x81,
+                texture_index: 5,
+                rgb: [1.0, 1.0, 1.0],
+                size_modifier: 2.0,
+                flush_threshold_m: 0.4,
+                general_add: 0.100,
+                rubber_reduction: 0.0,
+                rubber_multiplier: 0.1,
+                depth_reduction: 0.0,
+                depth_multiplier: 0.0,
+                dirt_reduction: 0.0,
+                dirt_multiplier: 0.1,
+            },
+            // 1 = Gravel -> mat 0x11 (17)
+            SkidmarkPreset {
+                material_id: 0x11,
+                texture_index: 7,
+                rgb: [0.73, 0.58, 0.57],
+                size_modifier: 2.0,
+                flush_threshold_m: 0.4,
+                general_add: 0.040,
+                rubber_reduction: 0.0,
+                rubber_multiplier: 0.1,
+                depth_reduction: 0.0,
+                depth_multiplier: 0.0,
+                dirt_reduction: 0.0,
+                dirt_multiplier: 0.1,
+            },
+            // 2 = Tarmac -> mat 0x25 (37)
+            SkidmarkPreset {
+                material_id: 0x25,
+                texture_index: 3,
+                rgb: [0.31, 0.31, 0.31],
+                size_modifier: 1.6,
+                flush_threshold_m: 0.3,
+                general_add: 0.000,
+                rubber_reduction: 0.0,
+                rubber_multiplier: 0.2,
+                depth_reduction: 0.0,
+                depth_multiplier: 0.0,
+                dirt_reduction: -0.5,
+                dirt_multiplier: 0.2,
+            },
+            // 3 = Snow -> mat 0x67 (103)
+            SkidmarkPreset {
+                material_id: 0x67,
+                texture_index: 7,
+                rgb: [1.0, 1.0, 1.0],
+                size_modifier: 1.8,
+                flush_threshold_m: 0.4,
+                general_add: 0.075,
+                rubber_reduction: 0.0,
+                rubber_multiplier: 0.0,
+                depth_reduction: 0.0,
+                depth_multiplier: 0.0,
+                dirt_reduction: 0.0,
+                dirt_multiplier: 0.0,
+            },
+            // 4 = Dirt -> mat 0x85 (133)
+            SkidmarkPreset {
+                material_id: 0x85,
+                texture_index: 7,
+                rgb: [0.73, 0.58, 0.57],
+                size_modifier: 2.0,
+                flush_threshold_m: 0.4,
+                general_add: 0.040,
+                rubber_reduction: 0.0,
+                rubber_multiplier: 0.1,
+                depth_reduction: 0.0,
+                depth_multiplier: 0.0,
+                dirt_reduction: 0.0,
+                dirt_multiplier: 0.1,
+            },
+            // 5 = Grass -> mat 0x69 (105)
+            SkidmarkPreset {
+                material_id: 0x69,
+                texture_index: 5,
+                rgb: [1.0, 1.0, 1.0],
+                size_modifier: 2.0,
+                flush_threshold_m: 0.4,
+                general_add: 0.100,
+                rubber_reduction: 0.0,
+                rubber_multiplier: 0.1,
+                depth_reduction: 0.0,
+                depth_multiplier: 0.0,
+                dirt_reduction: 0.0,
+                dirt_multiplier: 0.1,
+            },
+        ]
+    }
+
+    /// Builds a [`SkidmarkTable`] from a stage `Maps/PS_*.ini` and applies NGP 7.5's exact
+    /// 6-category fallback synthesis and 256-entry alias rewrite (`ngp_dll:0x10038ba0`).
+    ///
+    /// `material_meta` lists `(material_id, surface_type_0_to_5, is_drivable)` entries from
+    /// `SurfaceDatabase`.
+    #[must_use]
+    pub fn from_particle_system_ini(
+        ini: &ParticleSystemIni,
+        material_meta: &[(u8, u8, bool)],
+    ) -> Self {
+        let mut presets = ini.skidmarks.clone();
+        let mut alias_lut = ini.skidmark_alias_lut;
+
+        let mut meta_by_id: [(u8, bool); 256] = [(0, false); 256];
+        for &(mat_id, stype, drivable) in material_meta {
+            meta_by_id[mat_id as usize] = (stype.min(5), drivable);
+        }
+
+        // Record first existing preset per SurfaceType 0..=5.
+        let mut cat_mat_id: [Option<u8>; 6] = [None; 6];
+        for p in &presets {
+            if let Ok(mid) = u8::try_from(p.material_id) {
+                let stype = meta_by_id[mid as usize].0 as usize;
+                if stype < 6 && cat_mat_id[stype].is_none() {
+                    cat_mat_id[stype] = Some(mid);
+                }
+            }
+        }
+
+        // Synthesize missing category fallbacks (`ngp_dll:0x10038ba0`).
+        let fallbacks = Self::ngp_fallback_presets();
+        for (cat, fb) in fallbacks.iter().enumerate() {
+            if cat_mat_id[cat].is_none() {
+                if !presets.iter().any(|p| p.material_id == fb.material_id) {
+                    presets.push(*fb);
+                }
+                cat_mat_id[cat] = Some(fb.material_id as u8);
+            }
+        }
+
+        // Rewrite unmapped drivable materials (`flags & 1`) in `alias_lut[0..256]`.
+        for (i, slot) in alias_lut.iter_mut().enumerate() {
+            let target = u32::from(*slot);
+            let mapped = presets.iter().any(|p| p.material_id == target);
+            if !mapped {
+                let (stype, drivable) = meta_by_id[i];
+                if drivable
+                    && let Some(fb_id) = cat_mat_id[stype as usize]
+                {
+                    *slot = fb_id;
+                }
+            }
+        }
+
+        Self { presets, alias_lut }
+    }
+
+    #[must_use]
+    pub fn lookup_material(&self, material_id: u8) -> Option<&SkidmarkPreset> {
+        let resolved = u32::from(self.alias_lut[material_id as usize]);
+        self.presets.iter().find(|p| p.material_id == resolved)
+    }
+
+    #[must_use]
+    pub fn lookup_surface(&self, surface: EffectSurfaceKind) -> Option<&SkidmarkPreset> {
+        let fb_id = match surface {
+            EffectSurfaceKind::Gravel => 0x11u32,
+            EffectSurfaceKind::Tarmac => 0x25u32,
+            EffectSurfaceKind::Snow => 0x67u32,
+            EffectSurfaceKind::Dirt => 0x85u32,
+            EffectSurfaceKind::Grass => 0x69u32,
+            EffectSurfaceKind::Water => 0x81u32,
+        };
+        self.presets.iter().find(|p| p.material_id == fb_id)
+    }
+}
+
+/// Evaluates retail `Maps/PS_*.ini` `; Signal Handlers` wheel spray emission rate (`RBR!0x005ddba0`).
+///
+/// Provenance: rbr_sse_non4gb:0x005ddba0
+#[must_use]
+pub fn eval_ps_signal_handler_rate(
+    handler: &PsSignalHandler,
+    mass_flow: f32,
+    smoke_flow: f32,
+    wheel_speed: f32,
+    prev_rate: f32,
+) -> f32 {
+    let raw = (mass_flow + handler.mass_flow_reduction) * handler.mass_flow_modifier
+        + (smoke_flow + handler.smoke_flow_reduction) * handler.smoke_flow_modifier
+        + (wheel_speed + handler.speed_reduction) * handler.speed_modifier;
+    let clamped = if handler.limit > 0.0 {
+        raw.max(0.0).min(handler.limit)
+    } else {
+        raw.max(0.0)
+    };
+    prev_rate + (clamped - prev_rate) * handler.equalization.clamp(0.0, 1.0)
+}
+
+/// Stage-authored DLS Section-4 particle emitter descriptor (`RBR!0x005e96f0`, `0x005e9490`).
+///
+/// Provenance: rbr_sse_non4gb:0x005e96f0, rbr_sse_non4gb:0x005e9490, rbr_sse_non4gb:0x005d9360
+#[derive(Debug, Clone)]
+pub struct DlsStageEmitterSpec {
+    pub name: String,
+    pub pos_render: Vec3,
+    pub max_dist_sq: f32,
+    pub rate_hz: f32,
+    pub lifetime_s: f32,
+    pub size_start: f32,
+    pub size_end: f32,
+    pub color: [f32; 3],
+    pub base_alpha: f32,
+}
+
+#[derive(Debug, Clone)]
+struct DlsStageEmitterSlot {
+    spec: DlsStageEmitterSpec,
+    active: bool,
+    gain: f32,
+    emit_accum: f32,
+}
+
+const MAX_DLS_STAGE_EMITTERS: usize = 64;
 
 /// Per-wheel live contact & slip telemetry submitted each frame to [`crate::Renderer::update_effects`].
 #[derive(Debug, Clone, Copy)]
@@ -273,6 +515,14 @@ pub(crate) struct EffectsRenderer {
     precip_intensity: f32,
     precip_time: f32,
     precip_vehicle_vel: Vec3,
+    /// Active stage horizontal wind vector in LH Y-up render space (`RBR!0x005d8b00` XZ drag).
+    wind_render: Vec3,
+    /// Optional stage `Maps/PS_*.ini` + NGP fallback skidmark preset table (`ngp_dll:0x10038ba0`).
+    skidmark_table: Option<SkidmarkTable>,
+    /// Stage DLS Section-4 emitter slots (`max 64`, `RBR!0x005e96f0` / `0x005e9490`).
+    dls_stage_emitters: Vec<DlsStageEmitterSlot>,
+    /// Active vehicle headlight cones `(pos[2], dir[2])` for quartic rain/snow illumination (`0x005df0c0`).
+    headlight_beams: Option<([Vec3; 2], [Vec3; 2])>,
 
     /// Car-mounted emitter accumulators (`RBR!0x005dea10`, `0x005e2eef`, `0x004ef680`).
     exhaust_rate_smooth: f32,
@@ -530,6 +780,10 @@ impl EffectsRenderer {
             precip_intensity: 0.0,
             precip_time: 0.0,
             precip_vehicle_vel: Vec3::ZERO,
+            wind_render: Vec3::ZERO,
+            skidmark_table: None,
+            dls_stage_emitters: Vec::new(),
+            headlight_beams: None,
             exhaust_rate_smooth: 0.0,
             exhaust_accum: 0.0,
             exhaust_broken_accum: 0.0,
@@ -573,6 +827,118 @@ impl EffectsRenderer {
         }
         if vehicle_vel_render.is_finite() {
             self.precip_vehicle_vel = vehicle_vel_render;
+        }
+    }
+
+    /// Sets live stage wind vector in LH Y-up render space (`RBR!0x004a8fb0` -> `0x005d8b00` XZ drag).
+    pub(crate) fn set_wind_render(&mut self, wind_render: Vec3) {
+        self.wind_render = if wind_render.is_finite() {
+            wind_render.clamp_length_max(40.0)
+        } else {
+            Vec3::ZERO
+        };
+    }
+
+    /// Installs stage `Maps/PS_*.ini` + NGP 6-category fallback skidmark presets (`ngp_dll:0x10038ba0`).
+    pub(crate) fn set_skidmark_table(&mut self, table: Option<SkidmarkTable>) {
+        self.skidmark_table = table;
+    }
+
+    /// Installs up to `64` stage DLS Section-4 particle emitters (`RBR!0x005e96f0`).
+    pub(crate) fn set_dls_stage_emitters(&mut self, specs: Vec<DlsStageEmitterSpec>) {
+        self.dls_stage_emitters = specs
+            .into_iter()
+            .filter(|s| s.pos_render.is_finite() && s.max_dist_sq.is_finite() && s.max_dist_sq > 0.0)
+            .take(MAX_DLS_STAGE_EMITTERS)
+            .map(|spec| DlsStageEmitterSlot {
+                spec,
+                active: true,
+                gain: 0.0,
+                emit_accum: 0.0,
+            })
+            .collect();
+    }
+
+    /// Configures dual headlight cone beams for quartic-radius illuminated rain/snow (`RBR!0x005df0c0`).
+    pub(crate) fn set_headlight_beams(
+        &mut self,
+        active: bool,
+        pos_l: Vec3,
+        dir_l: Vec3,
+        pos_r: Vec3,
+        dir_r: Vec3,
+    ) {
+        if active
+            && pos_l.is_finite()
+            && dir_l.is_finite()
+            && pos_r.is_finite()
+            && dir_r.is_finite()
+        {
+            self.headlight_beams = Some((
+                [pos_l, pos_r],
+                [dir_l.normalize_or(Vec3::NEG_Z), dir_r.normalize_or(Vec3::NEG_Z)],
+            ));
+        } else {
+            self.headlight_beams = None;
+        }
+    }
+
+    /// Advances stage DLS Section-4 emitters with exact `max_dist_sq` fade-in/fade-out
+    /// (`RBR!0x005e9490`, `0x005d9360`/`0x005d93f0`) and camera-behind `dot < -2.0 m` culling
+    /// (`RBR!0x005d9040`).
+    pub(crate) fn step_dls_stage_emitters(&mut self, cam_pos: Vec3, cam_fwd_xz: Vec3, dt: f32) {
+        if self.dls_stage_emitters.is_empty() || !dt.is_finite() || dt <= 0.0 || !cam_pos.is_finite() {
+            return;
+        }
+        let dt_c = dt.clamp(0.0, 0.1);
+        let fwd_h = Vec3::new(cam_fwd_xz.x, 0.0, cam_fwd_xz.z).normalize_or_zero();
+        let mut to_spawn: Vec<Particle> = Vec::new();
+        for slot in &mut self.dls_stage_emitters {
+            let d2 = slot.spec.pos_render.distance_squared(cam_pos);
+            let in_range = slot.active && d2 < slot.spec.max_dist_sq;
+            let fade_step = dt_c * 0.5; // 2.0 s fade-in/out envelope
+            if in_range {
+                slot.gain = (slot.gain + fade_step).min(1.0);
+            } else {
+                slot.gain = (slot.gain - fade_step).max(0.0);
+            }
+            if slot.gain <= 0.01 {
+                continue;
+            }
+            // Camera-behind plane cull (`RBR!0x005d9040`: `dot(pos - cam, cam_fwd_xy) < -2.0`).
+            let rel = slot.spec.pos_render - cam_pos;
+            if fwd_h.length_squared() > 0.5 && (rel.x * fwd_h.x + rel.z * fwd_h.z) < -2.0 {
+                continue;
+            }
+            slot.emit_accum = (slot.emit_accum + slot.spec.rate_hz.clamp(0.1, 30.0) * slot.gain * dt_c).min(6.0);
+            while slot.emit_accum >= 1.0 {
+                slot.emit_accum -= 1.0;
+                to_spawn.push(Particle {
+                    pos: slot.spec.pos_render,
+                    vel: Vec3::new(0.0, 1.4, 0.0),
+                    age: 0.0,
+                    lifetime: slot.spec.lifetime_s.clamp(0.5, 8.0),
+                    size_start: slot.spec.size_start.clamp(0.1, 4.0),
+                    size_end: slot.spec.size_end.clamp(0.2, 8.0),
+                    color: slot.spec.color,
+                    base_alpha: (slot.spec.base_alpha * slot.gain).clamp(0.02, 0.85),
+                    gravity: 0.35,
+                    drag: 1.2,
+                    mode: 9.0,
+                    seed: 0.0,
+                    stop_y: None,
+                });
+            }
+        }
+        for mut p in to_spawn {
+            if self.particles.len() >= MAX_PARTICLES {
+                break;
+            }
+            p.seed = self.next_rand01();
+            let jx = (self.next_rand01() - 0.5) * 0.35;
+            let jz = (self.next_rand01() - 0.5) * 0.35;
+            p.pos += Vec3::new(jx, 0.0, jz);
+            self.particles.push(p);
         }
     }
 
@@ -645,6 +1011,9 @@ impl EffectsRenderer {
         self.precip_time = 0.0;
         self.precip_vehicle_vel = Vec3::ZERO;
         self.active_precip_indices = 0;
+        self.wind_render = Vec3::ZERO;
+        self.dls_stage_emitters.clear();
+        self.headlight_beams = None;
         self.rng_state = 0x5EED_CAFE_1234_5678;
     }
 
@@ -1313,6 +1682,13 @@ impl EffectsRenderer {
             }
             let damping = (-p.drag * dt).exp();
             p.vel *= damping;
+            // Retail particle affector type 4 (`RBR!0x005d8b00`): horizontal wind drag on XZ only,
+            // deliberately leaving vertical velocity untouched.
+            if (p.mode <= 4.5 || (p.mode - 9.0).abs() < 0.1) && self.wind_render.length_squared() > 1e-4 {
+                let k = (0.45 * dt).clamp(0.0, 1.0);
+                p.vel.x += (self.wind_render.x - p.vel.x) * k;
+                p.vel.z += (self.wind_render.z - p.vel.z) * k;
+            }
             p.vel.y += p.gravity * dt;
             p.pos += p.vel * dt;
             if let Some(floor_y) = p.stop_y
@@ -1376,17 +1752,42 @@ impl EffectsRenderer {
                 w.surface
             };
 
-            // ---- Skidmark / Tyre-Rut Ribbon ----
-            let (skid_color, skid_alpha) = skid_style(effective_surface, slip_mag, speed);
+            // ---- Skidmark / Tyre-Rut Ribbon (`RBR!0x005e30d0`, `ngp_dll:0x10038ba0`) ----
+            let ps_preset = self
+                .skidmark_table
+                .as_ref()
+                .and_then(|t| t.lookup_surface(effective_surface))
+                .copied();
+            let (skid_color, skid_alpha, skid_strip, flush_min_m, half_w_scale) =
+                if let Some(preset) = ps_preset {
+                    let (_, base_a) = skid_style(effective_surface, slip_mag, speed);
+                    let ps_a = preset.eval_alpha(slip_mag, water_depth_m, (speed / 25.0).clamp(0.0, 1.0));
+                    let a = if base_a > 0.04 {
+                        base_a.max(ps_a * 0.85).clamp(0.0, 0.90)
+                    } else {
+                        0.0
+                    };
+                    (
+                        preset.rgb,
+                        a,
+                        (preset.texture_index.min(7)) as f32,
+                        preset.flush_threshold_m.clamp(0.18, 0.65),
+                        (preset.size_modifier * 0.28).clamp(0.45, 0.72),
+                    )
+                } else {
+                    let (c, a) = skid_style(effective_surface, slip_mag, speed);
+                    (c, a, skid_strip_index(effective_surface), 0.22, 0.52)
+                };
             if skid_alpha > 0.04 {
                 let n = contact_n;
-                let lifted = w.contact_pos + n * 0.024;
-                let half_w = (tyre_width * 0.52).clamp(0.08, 0.22);
+                // Retail `RBR!0x005e9010` / `0x739958`: 0.03 m Z-lift above road surface.
+                let lifted = w.contact_pos + n * 0.03;
+                let half_w = (tyre_width * half_w_scale).clamp(0.08, 0.24);
 
                 if let Some(prev) = self.wheel_anchors[wi] {
                     let delta = lifted - prev.pos;
                     let dist = delta.length();
-                    if (0.22..=4.0).contains(&dist) {
+                    if (flush_min_m..=4.0).contains(&dist) {
                         let fwd = delta / dist;
                         let mut right = n.cross(fwd).normalize_or(prev.right);
                         // Avoid self-intersecting bowtie twists on 180° hairpin/reverse turns by
@@ -1404,7 +1805,7 @@ impl EffectsRenderer {
                         let p3 = lifted - right * half_w;
                         let c_prev = [prev.color[0], prev.color[1], prev.color[2], prev.alpha];
                         let c_cur = [skid_color[0], skid_color[1], skid_color[2], skid_alpha];
-                        let strip = skid_strip_index(effective_surface);
+                        let strip = skid_strip;
                         let quad = SkidQuad {
                             v: [
                                 EffectVertex {
@@ -1754,6 +2155,40 @@ impl EffectsRenderer {
             if alpha < 0.01 {
                 return;
             }
+            // Retail velocity-stretched streak quad (`RBR!0x005edd20`: head -> head + vel * scale,
+            // ribbon half-width = 0.025 m).
+            if (p.mode - 6.0).abs() < 0.1 && p.vel.length_squared() > 0.25 {
+                let head = p.pos;
+                let tail = p.pos + p.vel * 0.04;
+                let side = cam_right * 0.025;
+                let col = [p.color[0], p.color[1], p.color[2], alpha];
+                let params = [p.mode, p.seed];
+                verts.push(EffectVertex {
+                    position: (head - side).to_array(),
+                    uv: [0.0, 0.0],
+                    color: col,
+                    params,
+                });
+                verts.push(EffectVertex {
+                    position: (head + side).to_array(),
+                    uv: [1.0, 0.0],
+                    color: col,
+                    params,
+                });
+                verts.push(EffectVertex {
+                    position: (tail + side).to_array(),
+                    uv: [1.0, 1.0],
+                    color: col,
+                    params,
+                });
+                verts.push(EffectVertex {
+                    position: (tail - side).to_array(),
+                    uv: [0.0, 1.0],
+                    color: col,
+                    params,
+                });
+                return;
+            }
             let r = cam_right * half;
             let u = cam_up * half;
             let col = [p.color[0], p.color[1], p.color[2], alpha];
@@ -1961,9 +2396,11 @@ impl EffectsRenderer {
         self.precip_verts_scratch.clear();
         self.active_precip_indices = 0;
         if self.precip_intensity > 0.01 {
-            let count = ((MAX_PRECIP_PARTICLES as f32) * self.precip_intensity)
+            let headlight_quota = if self.headlight_beams.is_some() { 120usize } else { 0usize };
+            let ambient_cap = MAX_PRECIP_PARTICLES.saturating_sub(headlight_quota);
+            let count = ((ambient_cap as f32) * self.precip_intensity)
                 .round()
-                .clamp(0.0, MAX_PRECIP_PARTICLES as f32) as usize;
+                .clamp(0.0, ambient_cap as f32) as usize;
             let cam_fwd = camera.forward();
             let cam_right = camera.right();
             let cam_up = camera.up_vector();
@@ -1973,6 +2410,8 @@ impl EffectsRenderer {
             let min_corner = box_center - Vec3::new(span_xz * 0.5, span_y * 0.42, span_xz * 0.5);
             let t = self.precip_time;
             let rel_vel = self.precip_vehicle_vel.clamp_length_max(32.0);
+            let wind_x_base = self.wind_render.x;
+            let wind_z_base = self.wind_render.z;
 
             for idx in 0..count {
                 let h0 = hash_u32_unit((idx as u32).wrapping_mul(0x9E37_79B1) ^ 0x1357_2468);
@@ -1982,8 +2421,10 @@ impl EffectsRenderer {
 
                 let (pos, v_dir, half_w, half_h, mode, alpha, color) = if self.precip_is_snow {
                     let fall_speed = 1.65 + h3 * 0.95;
-                    let drift_x = (t * (0.9 + h3 * 0.7) + h0 * 27.0).sin() * 1.1 + t * 0.65;
-                    let drift_z = (t * (0.8 + h1 * 0.6) + h2 * 31.0).cos() * 1.1 + t * 0.35;
+                    let drift_x =
+                        (t * (0.9 + h3 * 0.7) + h0 * 27.0).sin() * 1.1 + t * (0.65 + wind_x_base);
+                    let drift_z =
+                        (t * (0.8 + h1 * 0.6) + h2 * 31.0).cos() * 1.1 + t * (0.35 + wind_z_base);
                     let wx = min_corner.x
                         + (h0 * span_xz + drift_x - min_corner.x).rem_euclid(span_xz);
                     let wy = min_corner.y
@@ -2003,8 +2444,8 @@ impl EffectsRenderer {
                     )
                 } else {
                     let fall_speed = 15.5 + h3 * 5.0;
-                    let wind_x = 1.4;
-                    let wind_z = 0.7;
+                    let wind_x = 1.4 + wind_x_base;
+                    let wind_z = 0.7 + wind_z_base;
                     let wx = min_corner.x
                         + (h0 * span_xz + t * wind_x - min_corner.x).rem_euclid(span_xz);
                     let wy = min_corner.y
@@ -2076,6 +2517,76 @@ impl EffectsRenderer {
                     color: col,
                     params,
                 });
+            }
+
+            // Headlight-cone illuminated quartic-radius rain/snow (`RBR!0x005df0c0`):
+            // `r = lerp(near_r, far_r, u^4)` sampled inside both active headlight beams.
+            if let Some((beam_pos, beam_dir)) = self.headlight_beams {
+                let hl_count = ((headlight_quota as f32) * self.precip_intensity)
+                    .round()
+                    .clamp(0.0, headlight_quota as f32) as usize;
+                let near_r = 0.16f32;
+                let far_r = 2.9f32;
+                let cone_len = 14.0f32;
+                for i in 0..hl_count {
+                    let b = i & 1;
+                    let h0 = hash_u32_unit((i as u32).wrapping_mul(0x9E37_79B1) ^ 0x55AA_1234);
+                    let h1 = hash_u32_unit((i as u32).wrapping_mul(0x85EB_CA6B) ^ 0xAA55_5678);
+                    let h2 = hash_u32_unit((i as u32).wrapping_mul(0xC2B2_AE35) ^ 0x33CC_9ABC);
+                    let h3 = hash_u32_unit((i as u32).wrapping_mul(0x27D4_EB2D) ^ 0x77EE_DEF0);
+                    let fall_cyc = if self.precip_is_snow { 1.4 } else { 7.5 };
+                    let u_t = (h0 + t * 0.25 * (0.6 + h3)).fract();
+                    let r = near_r + (far_r - near_r) * u_t.powi(4);
+                    let dir = beam_dir[b];
+                    let side_a = dir.cross(Vec3::Y).normalize_or(cam_right);
+                    let side_b = side_a.cross(dir).normalize_or(cam_up);
+                    let ang = h1 * std::f32::consts::TAU;
+                    let rad_j = (h2 * 2.0 - 1.0) * r;
+                    let fall_off = ((h3 + t * fall_cyc).fract() - 0.5) * (r * 1.4 + 0.6);
+                    let pos = beam_pos[b]
+                        + dir * (0.8 + 2.0 * u_t * cone_len)
+                        + side_a * (ang.cos() * rad_j)
+                        + side_b * (ang.sin() * rad_j - fall_off * 0.35);
+                    if !pos.is_finite() || (pos - camera.eye).dot(cam_fwd) < 0.35 {
+                        continue;
+                    }
+                    let beam_fade = (1.0 - u_t).powf(1.2) * (0.45 + 0.55 * self.precip_intensity);
+                    let col = [1.0, 0.96, 0.86, beam_fade.clamp(0.05, 0.82)];
+                    let (r_vec, u_vec, mode) = if self.precip_is_snow {
+                        let sz = 0.036 + h3 * 0.034;
+                        (cam_right * sz, cam_up * sz, 7.0f32)
+                    } else {
+                        let v_dir = Vec3::new(wind_x_base, -16.0, wind_z_base) - rel_vel * 0.3;
+                        let s_dir = v_dir.normalize_or(Vec3::NEG_Y);
+                        let s_side = (pos - camera.eye).cross(s_dir).normalize_or(cam_right);
+                        (s_side * 0.011, s_dir * 0.24, 6.0f32)
+                    };
+                    let params = [mode, h3];
+                    self.precip_verts_scratch.push(EffectVertex {
+                        position: (pos - r_vec + u_vec).to_array(),
+                        uv: [0.0, 0.0],
+                        color: col,
+                        params,
+                    });
+                    self.precip_verts_scratch.push(EffectVertex {
+                        position: (pos + r_vec + u_vec).to_array(),
+                        uv: [1.0, 0.0],
+                        color: col,
+                        params,
+                    });
+                    self.precip_verts_scratch.push(EffectVertex {
+                        position: (pos + r_vec - u_vec).to_array(),
+                        uv: [1.0, 1.0],
+                        color: col,
+                        params,
+                    });
+                    self.precip_verts_scratch.push(EffectVertex {
+                        position: (pos - r_vec - u_vec).to_array(),
+                        uv: [0.0, 1.0],
+                        color: col,
+                        params,
+                    });
+                }
             }
 
             self.active_precip_indices = ((self.precip_verts_scratch.len() / 4) * 6) as u32;
@@ -2354,5 +2865,111 @@ mod tests {
         );
         assert_eq!(eval_splash_depth_lut(0.02), 0.0);
         assert!(eval_splash_depth_lut(0.06) > 0.0);
+    }
+
+    #[test]
+    fn stage1d_b4_ngp_skidmark_fallback_and_wind_xz_drag_and_dls_emitter() {
+        // 1. NGP 6-category skidmark synthesis on empty PS_MontBlanc_LOW-like INI (`ngp_dll:0x10038ba0`).
+        let empty_ini = ParticleSystemIni::default();
+        let meta = vec![
+            (10u8, 1u8, true),  // Gravel, drivable
+            (20u8, 2u8, true),  // Tarmac, drivable
+            (30u8, 3u8, true),  // Snow, drivable
+            (40u8, 4u8, true),  // Dirt, drivable
+            (50u8, 5u8, true),  // Grass, drivable
+            (60u8, 0u8, true),  // RoughOrUndefined, drivable
+            (70u8, 2u8, false), // Non-drivable -> not rewritten
+        ];
+        let table = SkidmarkTable::from_particle_system_ini(&empty_ini, &meta);
+        assert_eq!(table.presets.len(), 6);
+        assert_eq!(table.lookup_material(10).expect("gravel").material_id, 0x11);
+        assert_eq!(table.lookup_material(20).expect("tarmac").material_id, 0x25);
+        assert_eq!(table.lookup_material(30).expect("snow").material_id, 0x67);
+        assert_eq!(table.lookup_material(40).expect("dirt").material_id, 0x85);
+        assert_eq!(table.lookup_material(50).expect("grass").material_id, 0x69);
+        assert_eq!(table.lookup_material(60).expect("rough").material_id, 0x81);
+        assert!(table.lookup_material(70).is_none());
+
+        // 2. Signal handler rate (`RBR!0x005ddba0`).
+        let sh = PsSignalHandler {
+            material_id: 17,
+            emitter_name: "gravel_dust".to_string(),
+            mass_flow_reduction: 0.0,
+            mass_flow_modifier: 10.0,
+            smoke_flow_reduction: 0.0,
+            smoke_flow_modifier: 0.5,
+            equalization: 0.5,
+            velocity_modifier: 1.0,
+            car_speed_factor: 0.2,
+            speed_reduction: 0.0,
+            speed_modifier: 0.2,
+            limit: 20.0,
+        };
+        let r1 = eval_ps_signal_handler_rate(&sh, 0.5, 10.0, 10.0, 0.0);
+        assert!((r1 - 6.0).abs() < 1e-4, "expected (5+5+2)*0.5 = 6.0, got {r1}");
+
+        // 3. Horizontal XZ wind drag leaves Y velocity untouched (`0x005d8b00`), DLS emitter fades in within max_dist_sq.
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("adapter");
+        let (device, queue, _) = crate::renderer::request_device(&adapter).expect("device");
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("b4_fx_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let atlases = ShippedSpriteAtlases::load(None);
+        let mut fx = EffectsRenderer::new(
+            &device,
+            &queue,
+            &frame_bgl,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            1,
+            &atlases,
+        );
+        fx.set_wind_render(Vec3::new(10.0, 50.0, -6.0));
+        fx.particles.push(Particle {
+            pos: Vec3::new(0.0, 2.0, 0.0),
+            vel: Vec3::ZERO,
+            age: 0.0,
+            lifetime: 5.0,
+            size_start: 0.5,
+            size_end: 1.0,
+            color: [1.0; 3],
+            base_alpha: 0.5,
+            gravity: 0.0,
+            drag: 0.0,
+            mode: 1.0,
+            seed: 0.5,
+            stop_y: None,
+        });
+        fx.update(&[WheelEffectInput::default(); 4], 0.1);
+        assert!(fx.particles[0].vel.x > 0.1 && fx.particles[0].vel.z < -0.1);
+        assert_eq!(fx.particles[0].vel.y, 0.0, "0x005d8b00 must leave vertical velocity untouched");
+
+        fx.particles.clear();
+        fx.set_dls_stage_emitters(vec![DlsStageEmitterSpec {
+            name: "Chimney".to_string(),
+            pos_render: Vec3::new(0.0, 5.0, -10.0),
+            max_dist_sq: 10_000.0,
+            rate_hz: 20.0,
+            lifetime_s: 3.0,
+            size_start: 0.5,
+            size_end: 2.0,
+            color: [0.75, 0.75, 0.78],
+            base_alpha: 0.45,
+        }]);
+        for _ in 0..10 {
+            fx.step_dls_stage_emitters(Vec3::ZERO, Vec3::NEG_Z, 0.1);
+        }
+        assert!(!fx.particles.is_empty(), "in-range DLS emitter must fade in and spawn smoke particles");
     }
 }

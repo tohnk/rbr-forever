@@ -82,6 +82,75 @@ impl Camera {
         }
     }
 
+    /// Retail Mode 9 Top-Down Overview camera (`RBR!0x00485090`):
+    /// `eye = target + (0, cam_radius * 10.0, 0.1)` in LH Y-up render space, `fov = 45°`, `near = 1.0 m`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00485090
+    #[must_use]
+    pub fn top_down_overview(target_render: Vec3, cam_radius_m: f32) -> Self {
+        let r = if cam_radius_m.is_finite() {
+            cam_radius_m.clamp(3.0, 7.0)
+        } else {
+            4.4
+        };
+        let eye = target_render + Vec3::new(0.0, r * 10.0, 0.1);
+        Self::look_at(eye, target_render, 45.0).with_near_plane(1.0)
+    }
+
+    /// Retail Mode 11 Driveline Intro Fly-In camera (`RBR!0x00488690`):
+    /// raises `eye` by `+2.0 m` Y, offsets aim target by `-aim_y_offset_m` Y (matching `0x00486530`
+    /// signed law-of-sines offset), and sets `near = 0.8 m`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00488690, rbr_sse_non4gb:0x00486530
+    #[must_use]
+    pub fn driveline_fly_in(
+        eye_render: Vec3,
+        target_render: Vec3,
+        aim_y_offset_m: f32,
+        fov_x_deg: f32,
+    ) -> Self {
+        let aim_off = if aim_y_offset_m.is_finite() {
+            aim_y_offset_m
+        } else {
+            -0.84
+        };
+        Self::look_at(
+            eye_render + Vec3::Y * 2.0,
+            target_render + Vec3::Y * (-aim_off),
+            fov_x_deg,
+        )
+        .with_near_plane(0.8)
+    }
+
+    /// Retail Rally School TV preview-window cutout framing offset (`RBR!0x00486af0`):
+    /// given normalized viewport cutout `[x, y, w, h]` in `[0, 1]` (top-left origin), rotates camera
+    /// yaw and pitch so the target shifts smoothly into the unobstructed preview window center.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00486af0
+    #[must_use]
+    pub fn apply_viewport_cutout_offset(&self, cutout_norm_rect: [f32; 4], aspect: f32) -> Self {
+        if !cutout_norm_rect.iter().all(|v| v.is_finite()) {
+            return *self;
+        }
+        let cx = (cutout_norm_rect[0] + 0.5 * cutout_norm_rect[2]).clamp(0.0, 1.0);
+        let cy = (cutout_norm_rect[1] + 0.5 * cutout_norm_rect[3]).clamp(0.0, 1.0);
+        let norm_x = cx - 0.5;
+        let norm_y = cy - 0.5;
+        let safe_aspect = if aspect.is_finite() && aspect > 0.2 {
+            aspect.clamp(0.5, 4.0)
+        } else {
+            4.0 / 3.0
+        };
+        let fov_x_rad = self.fov_x_deg.clamp(20.0, 120.0).to_radians();
+        let fov_y_rad = 2.0 * ((fov_x_rad * 0.5).tan() / safe_aspect).atan();
+        // Shifting target RIGHT (+norm_x in screen) rotates camera LEFT (-yaw);
+        // shifting target DOWN (+norm_y in screen) rotates camera UP (+pitch).
+        let mut out = *self;
+        out.yaw -= norm_x * fov_x_rad;
+        out.pitch = (out.pitch + norm_y * fov_y_rad).clamp(-1.45, 1.45);
+        out
+    }
+
     /// Returns this camera with a custom near clip plane (clamped safely to `[0.02, 2.0]` metres).
     #[must_use]
     pub fn with_near_plane(mut self, near_plane: f32) -> Self {
@@ -402,5 +471,32 @@ mod tests {
         assert!((cam_default.with_near_plane(0.001).effective_near_plane() - 0.02).abs() < 1e-6);
         assert!((cam_default.with_near_plane(5.0).effective_near_plane() - 2.0).abs() < 1e-6);
         assert!((cam_default.with_near_plane(f32::NAN).effective_near_plane() - NEAR_PLANE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bundle4_camera_topdown_flyin_and_rally_school_cutout_offset() {
+        let target = Vec3::new(10.0, 2.0, 30.0);
+        let td = Camera::top_down_overview(target, 4.4);
+        assert!((td.eye.y - (target.y + 44.0)).abs() < 1e-4);
+        assert!((td.effective_near_plane() - 1.0).abs() < 1e-6);
+        assert!(td.view_projection(16.0 / 9.0).is_finite());
+        assert!(td.right().is_finite() && (td.right().length() - 1.0).abs() < 1e-4);
+
+        let fi = Camera::driveline_fly_in(Vec3::new(10.0, 2.0, 10.0), target, -0.84, 75.0);
+        assert!((fi.eye.y - 4.0).abs() < 1e-4);
+        assert!((fi.effective_near_plane() - 0.8).abs() < 1e-6);
+        assert!(fi.view_projection(16.0 / 9.0).is_finite());
+
+        // Cutout in top-right quadrant [0.5, 0.0, 0.5, 0.5] (center (0.75, 0.25)) shifts projected
+        // target NDC toward (+X, +Y).
+        let base = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0), 60.0);
+        let shifted = base.apply_viewport_cutout_offset([0.5, 0.0, 0.5, 0.5], 4.0 / 3.0);
+        let ndc = shifted
+            .view_projection(4.0 / 3.0)
+            .project_point3(Vec3::new(0.0, 0.0, 10.0));
+        assert!(
+            ndc.x > 0.25 && ndc.y > 0.25,
+            "0x00486af0 cutout [0.5, 0.0, 0.5, 0.5] must shift target NDC toward (+X, +Y), got {ndc:?}"
+        );
     }
 }

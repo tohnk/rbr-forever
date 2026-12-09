@@ -70,6 +70,10 @@ pub struct CharacterSpawnOptions<'a> {
     pub birdstrike_uv: [f32; 2],
     /// Optional driver-local car cabin anchors for `InteriorDriver` IK (`D4-12`).
     pub driver_anchors: Option<crate::scene::DriverRigAnchors>,
+    /// True when the character's Lua `CreateCollisionMesh()` returned nonzero (`RBR!0x00440980`).
+    pub create_collision_mesh: bool,
+    /// Optional target Lua state from `run_*.lua` `Trigger(state, isStart)` (`RBR!0x00443d00`).
+    pub trigger_next_state: Option<u32>,
 }
 
 impl Default for CharacterSpawnOptions<'_> {
@@ -92,6 +96,8 @@ impl Default for CharacterSpawnOptions<'_> {
             birdstrike_armed: false,
             birdstrike_uv: [0.5, 0.5],
             driver_anchors: None,
+            create_collision_mesh: false,
+            trigger_next_state: None,
         }
     }
 }
@@ -517,6 +523,8 @@ fn load_character_cached(
         birdstrike_armed: opts.birdstrike_armed,
         event_elapsed_s: 0.0,
         driver_anchors: opts.driver_anchors,
+        create_collision_mesh: opts.create_collision_mesh,
+        trigger_next_state: opts.trigger_next_state,
         mesh_slices,
     });
     Ok(())
@@ -891,6 +899,8 @@ fn preload_living_world_setpieces(
                 birdstrike_uv: [0.5, 0.5],
                 secondary_action_sga_rel_path: None,
                 driver_anchors: None,
+                create_collision_mesh: false,
+                trigger_next_state: None,
             };
             if load_character_cached(game_root, sgs_choice, &opts, &mut cache, scene).is_ok() {
                 added += 1;
@@ -927,6 +937,8 @@ fn preload_living_world_setpieces(
             birdstrike_armed: false,
             birdstrike_uv: [0.5, 0.5],
             driver_anchors: None,
+            create_collision_mesh: false,
+            trigger_next_state: None,
         };
         if load_character_cached(game_root, sgs_choice, &opts, &mut cache, scene).is_ok() {
             added += 1;
@@ -1181,6 +1193,8 @@ where
             birdstrike_armed,
             birdstrike_uv,
             driver_anchors: None,
+            create_collision_mesh: spec.create_collision_mesh,
+            trigger_next_state: spec.trigger_next_state,
         };
         if load_character_cached(game_root, sgs_choice, &opts, &mut cache, scene).is_ok() {
             spawned += 1;
@@ -1342,7 +1356,7 @@ struct FrameUniform {
     car_wear_mud: vec4<f32>,
     car_window_cracks: vec4<f32>,
     env_params: vec4<f32>,
-    models: array<mat4x4<f32>, 29>,
+    models: array<mat4x4<f32>, 64>,
     cam_fwd: vec4<f32>,
     scatter_sun_c41: vec4<f32>,
     scatter_sun_c55: vec4<f32>,
@@ -2996,6 +3010,328 @@ fn append_oriented_box(
     }
 }
 
+/// Evaluates a named bone's world-space position on an [`AnimatedCharacterInstance`]
+/// (e.g. Rescue Helicopter `"default"` body bone `RBR!0x004525d0` and `"Stretcher"` bone `0x00452610`).
+///
+/// Provenance: rbr_sse_non4gb:0x004525d0, rbr_sse_non4gb:0x00452610
+#[must_use]
+pub fn eval_character_bone_world_pos(
+    ch: &AnimatedCharacterInstance,
+    bone_name: &str,
+    elapsed_s: f32,
+) -> Option<Vec3> {
+    let (anim, local_t, looping) = match ch.behavior {
+        CharacterBehaviorKind::RescueHelicopter => {
+            // Retail `rescuechopper_fly_in.sga` (0..21.33s), then `rescuechopper_takeoff.sga` or idle hover.
+            let fly_len = ch
+                .action_animation
+                .as_ref()
+                .map_or(21.33, |a| a.duration().max(0.1));
+            if ch.event_elapsed_s < fly_len && ch.action_animation.is_some() {
+                (ch.action_animation.as_ref(), ch.event_elapsed_s, false)
+            } else if ch.secondary_action_animation.is_some() {
+                (
+                    ch.secondary_action_animation.as_ref(),
+                    (ch.event_elapsed_s - fly_len).max(0.0),
+                    false,
+                )
+            } else {
+                (ch.animation.as_ref(), ch.event_elapsed_s, true)
+            }
+        }
+        _ => (ch.animation.as_ref(), elapsed_s + ch.time_offset_s, true),
+    };
+    let local = ch
+        .character
+        .bone_world_position_elapsed(anim, local_t, looping, ch.unit_scale, bone_name)?;
+    let wp = ch.world_matrix.transform_point3(Vec3::from(local));
+    wp.is_finite().then_some(wp)
+}
+
+/// Retail `0x005721c0` 3D pacenote billboard visual style (normalized sRGB plate tint,
+/// foreground icon cell, and horizontal flip flag).
+///
+/// Provenance: rbr_sse_non4gb:0x005721c0
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pacenote3dStyle {
+    pub rgb_srgb: [f32; 3],
+    pub icon: crate::hud_icons::HudPacenoteIcon,
+    pub flip_x: bool,
+}
+
+/// Complete 33-entry retail `rbr_hud_pacenote_icon_and_color_lookup` (`RBR!0x005721c0`,
+/// jump tables `0x0057254c`/`0x00572588`/`0x005725ac`/`0x00572604`).
+///
+/// Returns `None` for non-visual pacenote IDs (`13, 15, 21..=24, 29..=31`, etc.) where retail
+/// returns `sprite == 0` and skips 3D billboard emission.
+///
+/// Provenance: rbr_sse_non4gb:0x005721c0
+#[must_use]
+pub const fn lookup_pacenote_3d_style(note_id: u32) -> Option<Pacenote3dStyle> {
+    use crate::hud_icons::HudPacenoteIcon;
+    let s = match note_id {
+        0 => Pacenote3dStyle { rgb_srgb: [1.00, 0.00, 0.00], icon: HudPacenoteIcon::Hairpin, flip_x: true },
+        11 => Pacenote3dStyle { rgb_srgb: [1.00, 0.00, 0.00], icon: HudPacenoteIcon::Hairpin, flip_x: false },
+        1 => Pacenote3dStyle { rgb_srgb: [0.95, 0.20, 0.20], icon: HudPacenoteIcon::Square90, flip_x: true },
+        10 => Pacenote3dStyle { rgb_srgb: [0.95, 0.20, 0.20], icon: HudPacenoteIcon::Square90, flip_x: false },
+        2 => Pacenote3dStyle { rgb_srgb: [1.00, 0.45, 0.25], icon: HudPacenoteIcon::Corner3Tight, flip_x: true },
+        9 => Pacenote3dStyle { rgb_srgb: [1.00, 0.45, 0.25], icon: HudPacenoteIcon::Corner3Tight, flip_x: false },
+        3 => Pacenote3dStyle { rgb_srgb: [1.00, 0.70, 0.35], icon: HudPacenoteIcon::Corner4Medium, flip_x: true },
+        8 => Pacenote3dStyle { rgb_srgb: [1.00, 0.70, 0.35], icon: HudPacenoteIcon::Corner4Medium, flip_x: false },
+        4 => Pacenote3dStyle { rgb_srgb: [0.95, 0.85, 0.50], icon: HudPacenoteIcon::Corner5Fast, flip_x: true },
+        7 => Pacenote3dStyle { rgb_srgb: [0.95, 0.85, 0.50], icon: HudPacenoteIcon::Corner5Fast, flip_x: false },
+        5 => Pacenote3dStyle { rgb_srgb: [0.85, 0.90, 0.70], icon: HudPacenoteIcon::Corner6Easy, flip_x: true },
+        6 => Pacenote3dStyle { rgb_srgb: [0.85, 0.90, 0.70], icon: HudPacenoteIcon::Corner6Easy, flip_x: false },
+        12 => Pacenote3dStyle { rgb_srgb: [0.65, 0.80, 0.80], icon: HudPacenoteIcon::Twisty, flip_x: false },
+        14 => Pacenote3dStyle { rgb_srgb: [0.70, 0.70, 0.70], icon: HudPacenoteIcon::Narrows, flip_x: false },
+        16 => Pacenote3dStyle { rgb_srgb: [0.70, 0.70, 0.70], icon: HudPacenoteIcon::Crest, flip_x: false },
+        17 => Pacenote3dStyle { rgb_srgb: [0.65, 0.85, 1.00], icon: HudPacenoteIcon::WaterSplash, flip_x: false },
+        18 => Pacenote3dStyle { rgb_srgb: [1.00, 0.45, 0.25], icon: HudPacenoteIcon::Caution, flip_x: false },
+        19 | 20 => Pacenote3dStyle { rgb_srgb: [0.85, 0.60, 0.80], icon: HudPacenoteIcon::Crest, flip_x: false },
+        25 => Pacenote3dStyle { rgb_srgb: [0.95, 0.95, 0.85], icon: HudPacenoteIcon::Flat, flip_x: false },
+        26 => Pacenote3dStyle { rgb_srgb: [0.95, 0.95, 0.85], icon: HudPacenoteIcon::Flat, flip_x: true },
+        27 => Pacenote3dStyle { rgb_srgb: [0.65, 0.85, 1.00], icon: HudPacenoteIcon::Bridge, flip_x: false },
+        28 => Pacenote3dStyle { rgb_srgb: [0.70, 0.70, 0.70], icon: HudPacenoteIcon::Straight, flip_x: false },
+        32 => Pacenote3dStyle { rgb_srgb: [1.00, 0.00, 0.00], icon: HudPacenoteIcon::Caution, flip_x: false },
+        _ => return None,
+    };
+    Some(s)
+}
+
+/// One upcoming 3D in-world floating pacenote billboard input (`RBR!0x00576680`, `0x00574440`).
+#[derive(Debug, Clone, Copy)]
+pub struct PacenoteBillboardInput {
+    /// Stable per-note key for the 8-slot `0.02 m`/frame smooth-settle ring buffer.
+    pub stable_key: u64,
+    /// Retail pacenote type ID (`0..=32` mapped via [`lookup_pacenote_3d_style`]).
+    pub note_id: u32,
+    /// Driveline distance along stage (m).
+    pub distance_m: f32,
+    /// Ground-snapped road world position in LH Y-up render space (before `+2.0 m + stack_y` lift).
+    pub ground_pos_render: Vec3,
+    /// `true` when ground raycast (`±10 m`) hit terrain/road surface.
+    pub ground_hit: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PacenoteSettleSlot {
+    key: u64,
+    pos: Vec3,
+    settled: bool,
+    occupied: bool,
+}
+
+/// CPU state & geometry builder for retail 3D in-world floating pacenote billboards
+/// (`RBR!0x00576680`, `0x00574440`, `0x005721c0`), rendered on `Renderer::transparent_pipeline`
+/// (`0` new GPU pipelines!).
+///
+/// Provenance: rbr_sse_non4gb:0x00576680, rbr_sse_non4gb:0x00574440, rbr_sse_non4gb:0x005721c0
+#[derive(Debug, Clone)]
+pub struct PacenoteBillboardManager {
+    slots: [PacenoteSettleSlot; 8],
+    next_slot: usize,
+    pub plate_verts: Vec<GpuVertex>,
+    pub icon_verts: Vec<GpuVertex>,
+}
+
+impl Default for PacenoteBillboardManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PacenoteBillboardManager {
+    pub const MAX_BILLBOARDS: usize = 4;
+
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            slots: [PacenoteSettleSlot::default(); 8],
+            next_slot: 0,
+            plate_verts: Vec::with_capacity(Self::MAX_BILLBOARDS * 4),
+            icon_verts: Vec::with_capacity(Self::MAX_BILLBOARDS * 4),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.slots = [PacenoteSettleSlot::default(); 8];
+        self.next_slot = 0;
+        self.plate_verts.clear();
+        self.icon_verts.clear();
+    }
+
+    /// Evaluates up to 4 upcoming pacenotes in reverse slot order (`3..0`, matching `0x00576680`),
+    /// applies `< 5.0 m -> +2.0 m` Y stacking, 8-slot `0.02 m`/frame smooth settle,
+    /// `clamp((dist - car_dist - 5.0) * 0.05, 0.0, 1.0)` fade, and builds cylindrical camera-facing
+    /// Quad 1 (tinted plate) + Quad 2 (foreground icon offset `-0.1 * cam_fwd`).
+    pub fn build_billboards(
+        &mut self,
+        notes: &[PacenoteBillboardInput],
+        car_dist_m: f32,
+        cam_fwd: Vec3,
+    ) {
+        self.plate_verts.clear();
+        self.icon_verts.clear();
+        if notes.is_empty() || !car_dist_m.is_finite() || !cam_fwd.is_finite() {
+            return;
+        }
+        let fwd = cam_fwd.normalize_or(Vec3::NEG_Z);
+        let right_base = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up = Vec3::Y;
+
+        // `0x00576680`: reset stacking state & iterate slots in reverse (`3..=0`).
+        let mut prev_dist = 999_999.0f32;
+        let mut stack_y_offset = 0.0f32;
+        let mut prev_ground = Vec3::ZERO;
+
+        let count = notes.len().min(Self::MAX_BILLBOARDS);
+        for note in notes[..count].iter().rev() {
+            let Some(style) = lookup_pacenote_3d_style(note.note_id) else {
+                continue;
+            };
+            if !note.distance_m.is_finite() || !note.ground_pos_render.is_finite() {
+                continue;
+            }
+            let (eval_dist, base_ground) = if (prev_dist - note.distance_m).abs() < 5.0 {
+                stack_y_offset += 2.0;
+                (prev_dist, prev_ground)
+            } else {
+                prev_dist = note.distance_m;
+                prev_ground = note.ground_pos_render;
+                stack_y_offset = 0.0;
+                (note.distance_m, note.ground_pos_render)
+            };
+
+            let target_pos = base_ground + Vec3::Y * (2.0 + stack_y_offset);
+
+            // 8-slot `0.02 m`/frame smooth-settle ring buffer (`RBR!0x00574440`).
+            let settled_pos = if let Some(slot) = self
+                .slots
+                .iter_mut()
+                .find(|s| s.occupied && s.key == note.stable_key)
+            {
+                if !slot.settled && note.ground_hit {
+                    let delta = target_pos - slot.pos;
+                    let dist = delta.length();
+                    if dist <= 0.02 {
+                        slot.pos = target_pos;
+                        slot.settled = true;
+                    } else {
+                        slot.pos += (delta / dist) * 0.02;
+                    }
+                } else if slot.settled {
+                    slot.pos = target_pos;
+                }
+                slot.pos
+            } else {
+                let idx = self.next_slot % self.slots.len();
+                self.next_slot = self.next_slot.wrapping_add(1);
+                self.slots[idx] = PacenoteSettleSlot {
+                    key: note.stable_key,
+                    pos: target_pos,
+                    settled: false,
+                    occupied: true,
+                };
+                target_pos
+            };
+
+            // Retail distance fade (`0x00574649`: 0% at <= 5 m, 100% at >= 25 m).
+            let alpha = ((eval_dist - car_dist_m - 5.0) * 0.05).clamp(0.0, 1.0);
+            if alpha <= 0.01 {
+                continue;
+            }
+
+            // Quad 1: Tinted background plate (`0x4fd`, half ≈ 0.96 m = 48 px * 0.02).
+            let plate_r = right_base * 0.96;
+            let plate_u = up * 0.96;
+            let plate_col = [style.rgb_srgb[0], style.rgb_srgb[1], style.rgb_srgb[2], alpha];
+            push_billboard_gpu_quad(
+                &mut self.plate_verts,
+                settled_pos,
+                plate_r,
+                plate_u,
+                [0.0, 0.0],
+                [1.0, 1.0],
+                plate_col,
+            );
+
+            // Quad 2: Foreground pacenote icon (`0.72 m` = 0.75x of plate, offset `-0.1 * cam_fwd`).
+            let (uv0, uv1) = style.icon.cell_uvs(style.flip_x);
+            let icon_center = settled_pos - fwd * 0.1;
+            let icon_r = right_base * 0.72;
+            let icon_u = up * 0.72;
+            let icon_col = [1.0, 1.0, 1.0, alpha];
+            push_billboard_gpu_quad(
+                &mut self.icon_verts,
+                icon_center,
+                icon_r,
+                icon_u,
+                uv0,
+                uv1,
+                icon_col,
+            );
+        }
+    }
+}
+
+fn push_billboard_gpu_quad(
+    out: &mut Vec<GpuVertex>,
+    center: Vec3,
+    right: Vec3,
+    up: Vec3,
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    color: [f32; 4],
+) {
+    let corners = [
+        (center - right + up, [uv0[0], uv0[1]]),
+        (center + right + up, [uv1[0], uv0[1]]),
+        (center + right - up, [uv1[0], uv1[1]]),
+        (center - right - up, [uv0[0], uv1[1]]),
+    ];
+    for (p, uv) in corners {
+        out.push(GpuVertex {
+            position: p.to_array(),
+            normal: [0.0, 1.0, 0.0],
+            uv0: uv,
+            uv1: uv,
+            uv2: uv,
+            uv3: uv,
+            color,
+            weights: [0.0, 0.0],
+        });
+    }
+}
+
+/// Generates a crisp procedural 64×64 rounded-rectangle plate sprite (`0x4fd` equivalent)
+/// with antialiased edges and subtle border framing for 3D in-world pacenote billboards.
+#[must_use]
+pub fn generate_rounded_plate_rgba(size: u32) -> Vec<u8> {
+    let sz = size.max(16);
+    let mut out = vec![0u8; (sz * sz * 4) as usize];
+    let inv = 2.0 / sz as f32;
+    let half_box = 0.80f32;
+    let corner_r = 0.16f32;
+    for y in 0..sz {
+        let ny = (y as f32 + 0.5) * inv - 1.0;
+        for x in 0..sz {
+            let nx = (x as f32 + 0.5) * inv - 1.0;
+            let qx = nx.abs() - (half_box - corner_r);
+            let qy = ny.abs() - (half_box - corner_r);
+            let outside = qx.max(0.0).hypot(qy.max(0.0));
+            let inside = qx.max(qy).min(0.0);
+            let sdf = outside + inside - corner_r;
+            let alpha = ((0.03 - sdf) / 0.06).clamp(0.0, 1.0);
+            let border: f32 = if sdf > -0.09 { 0.82 } else { 1.0 };
+            let c = (border * 255.0).round() as u8;
+            let a = (alpha * 242.0).round() as u8;
+            let idx = ((y * sz + x) * 4) as usize;
+            out[idx..idx + 4].copy_from_slice(&[c, c, c, a]);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use rbr_formats::ini::{CarLightFlareDef, CarLightKind};
@@ -3142,5 +3478,68 @@ mod tests {
             }
         }
         assert!(checked > 10, "expected >=10 non-axial normals on richard.sgs, got {checked}");
+    }
+
+    #[test]
+    fn stage1d_b4_pacenote_3d_billboards_style_stacking_settle_and_fade() {
+        use super::{
+            PacenoteBillboardInput, PacenoteBillboardManager, Vec3, generate_rounded_plate_rgba,
+            lookup_pacenote_3d_style,
+        };
+        // Complete 33-entry retail `0x005721c0` parity checks.
+        let hp_l = lookup_pacenote_3d_style(0).expect("hairpin left");
+        let hp_r = lookup_pacenote_3d_style(11).expect("hairpin right");
+        assert!(hp_l.flip_x && !hp_r.flip_x && hp_l.rgb_srgb == [1.0, 0.0, 0.0]);
+        assert!(lookup_pacenote_3d_style(32).is_some());
+        for skipped in [13, 15, 21, 22, 23, 24, 29, 30, 31] {
+            assert!(lookup_pacenote_3d_style(skipped).is_none());
+        }
+
+        // Distance fade (`<=5m -> 0`, `15m -> 0.5`, `>=25m -> 1.0`) + `<5m` stacking (`+2m Y`).
+        let mut mgr = PacenoteBillboardManager::new();
+        let notes = [
+            PacenoteBillboardInput {
+                stable_key: 1,
+                note_id: 2,
+                distance_m: 15.0,
+                ground_pos_render: Vec3::new(0.0, 1.0, -15.0),
+                ground_hit: true,
+            },
+            PacenoteBillboardInput {
+                stable_key: 2,
+                note_id: 18,
+                distance_m: 17.5, // within 5 m of note 1 -> stacks +2.0 m Y!
+                ground_pos_render: Vec3::new(0.0, 1.0, -17.5),
+                ground_hit: true,
+            },
+        ];
+        mgr.build_billboards(&notes, 0.0, Vec3::NEG_Z);
+        assert_eq!(mgr.plate_verts.len(), 8);
+        assert_eq!(mgr.icon_verts.len(), 8);
+        // Reverse iteration: note 2 (dist 17.5) is first at y = 1 + 2 = 3.0; note 1 stacks at y = 1 + 4 = 5.0.
+        let y0 = 0.5 * (mgr.plate_verts[0].position[1] + mgr.plate_verts[2].position[1]);
+        let y1 = 0.5 * (mgr.plate_verts[4].position[1] + mgr.plate_verts[6].position[1]);
+        assert!((y1 - y0 - 2.0).abs() < 1e-4, "expected +2.0 m stack, got y0={y0}, y1={y1}");
+        // Alpha at dist 17.5 - 0 - 5 = 12.5 * 0.05 = 0.625.
+        assert!((mgr.plate_verts[0].color[3] - 0.625).abs() < 1e-4);
+        // Quad 2 offset toward camera by -0.1 * cam_fwd = +0.1 Z.
+        assert!((mgr.icon_verts[0].position[2] - mgr.plate_verts[0].position[2] - 0.1).abs() < 1e-4);
+
+        // Smooth settle 0.02 m/frame on height update.
+        let moved = [PacenoteBillboardInput {
+            stable_key: 2,
+            note_id: 18,
+            distance_m: 30.0,
+            ground_pos_render: Vec3::new(0.0, 2.0, -17.5), // +1.0 m jump
+            ground_hit: true,
+        }];
+        mgr.build_billboards(&moved, 0.0, Vec3::NEG_Z);
+        let y_stepped = 0.5 * (mgr.plate_verts[0].position[1] + mgr.plate_verts[2].position[1]);
+        assert!((y_stepped - (y0 + 0.02)).abs() < 1e-4, "expected +0.02 m settle step, got {y_stepped}");
+
+        let plate = generate_rounded_plate_rgba(64);
+        assert_eq!(plate.len(), 64 * 64 * 4);
+        assert!(plate[(32 * 64 + 32) * 4 + 3] > 200);
+        assert_eq!(plate[3], 0);
     }
 }

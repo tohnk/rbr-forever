@@ -35,7 +35,10 @@ pub use car_loader::{
     CarLoadOptions, TyreKind, load_car_into_scene, load_car_into_scene_with_cache,
     load_car_into_scene_with_progress,
 };
-pub use effects::{EffectSurfaceKind, WheelEffectInput};
+pub use effects::{
+    DlsStageEmitterSpec, EffectSurfaceKind, SkidmarkTable, WheelEffectInput,
+    eval_ps_signal_handler_rate,
+};
 pub use env_cubemap::{
     ENV_CUBE_FACE_DIRS, ENV_CUBE_MAX_MIP, ENV_CUBE_MIP_COUNT, ENV_CUBE_SIZE,
     compute_env_face_view_proj,
@@ -44,19 +47,20 @@ pub use fence_cloth::{
     FenceCarCollider, FenceClothChainDef, FenceClothPostDef, FenceClothSim, FenceClothStepReport,
 };
 pub use hud::{
-    CameraEditorOverlay, CarTurntableOverlay, DEFAULT_NGP_SHIFT_DELTA_RPM, HUD_SCALE_MAX, HUD_SCALE_MIN,
-    HUD_SCALE_STEP, HudBannerDisplay, HudBannerKind, HudCustomization, HudDashMode, HudLampState,
-    HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay, HudPracticeBadge, HudPreset, HudState,
-    HudWarnings, LoadingOverlayState, MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit,
-    MenuOverlayState, MenuPanelRow, MenuPanelView, MenuStageItem, MenuTab, MenuTone,
-    PaceNoteEditorHit, PaceNoteEditorLabels, PaceNoteEditorModifier, PaceNoteEditorOverlay,
-    PaceNoteEditorRow, PauseMenuOverlay, PostStageResultsOverlay, REPLAY_SPEED_LABELS,
-    REPLAY_SPEED_STEPS, ReplayCameraPill, ReplayKeyframeMarker, ReplayMusicBannerOverlay,
-    ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
-    ReplayTheaterOverlay, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
-    ShiftLedColor, StageMinimapPreview, TELEMETRY_GRAPH_CAPACITY, TelemetryGraphOverlay,
-    TelemetryGraphSample, TurntableCardRects, UiLocaleLabels, car_turntable_rects,
-    format_off_track_cfh_prompt, menu_hit_test, ngp_shift_indicator_colors,
+    AttractModeOverlay, CameraEditorOverlay, CarTurntableOverlay, DEFAULT_NGP_SHIFT_DELTA_RPM,
+    HUD_SCALE_MAX, HUD_SCALE_MIN, HUD_SCALE_STEP, HudBannerDisplay, HudBannerKind,
+    HudCustomization, HudDashMode, HudLampState, HudNoteDirection, HudNoteSeverity,
+    HudPacenoteDisplay, HudPracticeBadge, HudPreset, HudState, HudWarnings, LoadingOverlayState,
+    MenuCarItem, MenuDetailLine, MenuFocusPane, MenuHit, MenuOverlayState, MenuPanelRow,
+    MenuPanelView, MenuStageItem, MenuTab, MenuTone, PaceNoteEditorHit, PaceNoteEditorLabels,
+    PaceNoteEditorModifier, PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay,
+    PostStageResultsOverlay, REPLAY_SPEED_LABELS, REPLAY_SPEED_STEPS, ReplayCameraPill,
+    ReplayKeyframeMarker, ReplayMusicBannerOverlay, ReplayResetMarker, ReplayTheaterHit,
+    ReplayTheaterLabels, ReplayTheaterOverlay, SetupCheckRow, SetupCheckStatus, SetupHit,
+    SetupOverlayState, ShiftLedColor, StageMinimapPreview, TELEMETRY_GRAPH_CAPACITY,
+    TelemetryGraphOverlay, TelemetryGraphSample, TurntableCardRects, UiLocaleLabels,
+    car_turntable_rects, format_digidash_trip_distances, format_off_track_cfh_prompt,
+    format_stage_remaining_label, menu_hit_test, ngp_shift_indicator_colors,
     pacenote_editor_hit_test, pause_menu_hit_test, replay_theater_hit_test,
     replay_theater_scrub_fraction, sanitize_hud_scale, setup_hit_test, stage_minimap_rect,
     telemetry_graph_rect,
@@ -78,10 +82,11 @@ pub use hud_icons::{
     HudIconAtlas, HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, ICON_ATLAS_SIZE,
 };
 pub use live_world::{
-    CharacterSpawnOptions, load_animated_character_into_scene, load_interior_crew_into_scene,
-    load_interior_crew_into_scene_with_cache, spawn_backdrop_scene_actors_with_cache,
-    spawn_stage_start_marshals, spawn_stage_start_marshals_with_cache,
-    spawn_stage_start_marshals_with_options,
+    CharacterSpawnOptions, Pacenote3dStyle, PacenoteBillboardInput, PacenoteBillboardManager,
+    eval_character_bone_world_pos, load_animated_character_into_scene,
+    load_interior_crew_into_scene, load_interior_crew_into_scene_with_cache,
+    lookup_pacenote_3d_style, spawn_backdrop_scene_actors_with_cache, spawn_stage_start_marshals,
+    spawn_stage_start_marshals_with_cache, spawn_stage_start_marshals_with_options,
 };
 pub use mirror::{MIRROR_RTT_HEIGHT, MIRROR_RTT_WIDTH, compute_rearview_camera, virtual_mirror_rect};
 pub use particle_atlas::ShippedSpriteAtlases;
@@ -90,26 +95,26 @@ pub use renderer::{
     adapter_supports_msaa_4x, sanitize_msaa_samples,
 };
 pub use scene::{
-    AnimatedCharacterInstance, Atmosphere, BRAKEDISC_SLOT_BASE, BtbShaderMode,
-    CAMERA_FOLLOW_SLOT, CAR_SHADER_CLASS_GENERIC, CAR_SHADER_CLASS_GLASS,
+    AnimatedCharacterInstance, ArticulatedWheelLink, Atmosphere, BRAKEDISC_SLOT_BASE,
+    BtbShaderMode, CAMERA_FOLLOW_SLOT, CAR_SHADER_CLASS_GENERIC, CAR_SHADER_CLASS_GLASS,
     CAR_SHADER_CLASS_INT_GLASS, CAR_SHADER_CLASS_MASK, CAR_SHADER_CLASS_PAINT,
     CAR_SHADER_CLASS_PAINT_INT, CAR_SHADER_CLASS_PLASTIC, CAR_SHADER_CLASS_RIM_LIGHT,
     CAR_SHADER_CLASS_SHIFT, CAR_SHADER_CLASS_TEXTURE, CAR_WEAR_FLAG_GLOSS,
-    CAR_WEAR_FLAG_HEMI_AMBIENT, CarCrewAnchors,
-    CarLampRole, CarLightDamageState, CarViewScope, CharacterBehaviorKind, CockpitPartKind,
-    CockpitPartVisibility, CockpitVisibilityOverrides, CrewRole,
-    DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats, GpuInstance,
-    GpuVertex, InstancedDrawGroup, LodClass, MAX_MODEL_SLOTS, RenderLayer,
-    RetailScatteringConstants, Rgba8MipLevel, SceneData, ShadowMode, StageStartPose,
-    StartClockDisplayState, StaticInstance, VehicleLightState, WindscreenShaderParams,
-    build_rgba8_mip_chain,
+    CAR_WEAR_FLAG_HEMI_AMBIENT, CarCrewAnchors, CarLampRole, CarLightDamageState, CarViewScope,
+    CharacterBehaviorKind, CockpitPartKind, CockpitPartVisibility, CockpitVisibilityOverrides,
+    CrewRole, DetachedPanelPose, DrawSurface, DynamicPropRenderItem, FrameRenderStats,
+    GRUNK_SLOT_BASE, GpuInstance, GpuVertex, InstancedDrawGroup, LodClass, MAX_MODEL_SLOTS,
+    RenderLayer, RetailScatteringConstants, Rgba8MipLevel, SUSP_LINK_SLOT_BASE, SceneData,
+    ShadowMode, StageStartPose, StartClockDisplayState, StaticInstance, VehicleLightState,
+    WindscreenShaderParams, build_rgba8_mip_chain, compute_linkage_aim_basis,
+    eval_articulated_link_local_matrix,
 };
 pub use stage_loader::{
     StageLoadOptions, StageWear, arp_pose_to_backdrop_body_matrix, load_stage,
     load_stage_with_cache, load_stage_with_progress, sample_backdrop_col_floor_z,
 };
 pub use turntable::{TurntableCarKey, TurntablePose};
-pub use windscreen::WindscreenOverlayInput;
+pub use windscreen::{WindscreenOverlayInput, eval_camera_lens_dirt_rate};
 
 /// Unified error type for `rbr-render`.
 #[derive(Debug)]

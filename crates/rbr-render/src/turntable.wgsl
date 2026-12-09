@@ -22,7 +22,7 @@ struct TurntableFrame {
     headlight_r: vec4<f32>,
     // xyz = world forward dir (-Z rotated by yaw), w = plinth radius (2.95 m)
     headlight_fwd: vec4<f32>,
-    models: array<mat4x4<f32>, 29>,
+    models: array<mat4x4<f32>, 64>,
 };
 
 struct TurntableDraw {

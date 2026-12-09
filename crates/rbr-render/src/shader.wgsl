@@ -40,7 +40,7 @@ struct FrameUniform {
     // Model transforms: 0=world, 1=car body, 2..5=car wheels, 6..10=ghost, 11=e_steeringwheel,
     // 12..18=detachable panels, 19=camera-follow cloud dome, 20=e_wiper_l, 21=e_wiper_r,
     // 22=i_steeringwheel, 23=i_wiper_l, 24=i_wiper_r, 25..28=e_brakedisc_{lf,rf,lb,rb}
-    models: array<mat4x4<f32>, 29>,
+    models: array<mat4x4<f32>, 64>,
     // ---- Extended retail scattering & windscreen registers (strictly AFTER `models` for prefix ABI) ----
     // xyz: unit camera forward, w: scatter_mode (0=Legacy/Synthetic, 1=RetailClassicLbs, 2=BtbRx)
     cam_fwd: vec4<f32>,

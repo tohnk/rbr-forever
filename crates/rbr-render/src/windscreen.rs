@@ -9,15 +9,23 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use rbr_formats::ini::Part2DConfig;
+
 use crate::particle_atlas::{
-    ShippedSpriteAtlases, WINDSCREEN_LAYER_SIZE, WS_LAYER_BROKEN, WS_LAYER_RAIN_ADD,
-    WS_LAYER_RAIN_STREAK, WS_LAYER_RAIN_SUB, WS_LAYER_SNOW_ADD, WS_LAYER_WIPER_TRAIL,
+    ShippedSpriteAtlases, WINDSCREEN_LAYER_SIZE, WS_LAYER_BROKEN, WS_LAYER_BUG_SPLASH,
+    WS_LAYER_CAM_ADD, WS_LAYER_CAM_SUB, WS_LAYER_RAIN2_ADD, WS_LAYER_RAIN2_SUB,
+    WS_LAYER_RAIN3_ADD, WS_LAYER_RAIN3_SUB, WS_LAYER_RAIN_ADD, WS_LAYER_RAIN_END_ADD,
+    WS_LAYER_RAIN_END_SUB, WS_LAYER_RAIN_STREAK, WS_LAYER_RAIN_STREAK_SUB, WS_LAYER_RAIN_SUB,
+    WS_LAYER_SNOW_ADD, WS_LAYER_SNOW_SUB, WS_LAYER_WIPER_EDGE_ADD, WS_LAYER_WIPER_EDGE_SUB,
+    WS_LAYER_WIPER_TRAIL,
 };
 
 const MAX_DROPS: usize = 220;
 const MAX_WIPER_TRAILS: usize = 48;
-/// Maximum screen-space quads: 2 quads/drop (sub+add) + trails + 1 full-screen crack quad.
-const MAX_WS_QUADS: usize = MAX_DROPS * 2 + MAX_WIPER_TRAILS + 4;
+const MAX_WIPER_BEADS: usize = 32;
+const MAX_BUG_SPLASHES: usize = 16;
+/// Maximum screen-space quads across Add, ReverseSubtract, and Alpha passes (0 new pipelines).
+const MAX_WS_QUADS: usize = MAX_DROPS * 3 + MAX_WIPER_TRAILS + MAX_WIPER_BEADS * 2 + MAX_BUG_SPLASHES + 4;
 
 /// Asymmetric twin parallel wiper pivots & inner/outer radii in normalized windscreen UV
 /// `(x in 0..1, y in 0..1 top->bottom)` matching retail `RBR!0x005f8a50` (`DAT_0167e820` /
@@ -71,10 +79,34 @@ struct WindscreenDrop {
     age_s: f32,
     life_s: f32,
     /// `true` once car airflow (`speed_mps * 0.036 > 0.25`, `RBR!0x005f6820`/`0x005f3960`) turns
-    /// this drop into an upward-running rain streak.
+    /// this drop into an upward-running rain streak (`RainTrailMid` + `RainTrailEnd`).
     streaking: bool,
     is_snow: bool,
+    /// Retail 3-tier rain sprite variant (`0=WS_Rain`, `1=WS_Rain2`, `2=WS_Rain3`; `RBR!0x00452020`).
+    tier: u8,
+    /// `true` for Mode-7 external camera lens droplets (`WS_rain_blur{_sub}` / `Camera Dirt`).
+    camera_lens: bool,
     /// Previous signed side relative to left/right wiper blades (`RBR!0x005f5960` bits `2`/`3`).
+    side_left: bool,
+    side_right: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WiperEdgeBead {
+    u: f32,
+    v: f32,
+    radius: f32,
+    age_s: f32,
+    life_s: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BugSplash {
+    u: f32,
+    v: f32,
+    radius: f32,
+    age_s: f32,
+    life_s: f32,
     side_left: bool,
     side_right: bool,
 }
@@ -132,7 +164,14 @@ pub(crate) struct WindscreenRenderer {
 
     drops: Vec<WindscreenDrop>,
     trails: Vec<WiperTrailQuad>,
+    wiper_beads: Vec<WiperEdgeBead>,
+    bug_splashes: Vec<BugSplash>,
     spawn_accum: f32,
+    bug_spawn_accum: f32,
+    lens_dirt_accum: f32,
+    part2d_config: Part2DConfig,
+    camera_lens_mode: bool,
+    camera_dirt_rate: f32,
     rng_state: u32,
     prev_wiper_angle_rad: f32,
     last_trail_blade_ang: f32,
@@ -361,7 +400,14 @@ impl WindscreenRenderer {
             alpha_index_range: 0..0,
             drops: Vec::with_capacity(MAX_DROPS),
             trails: Vec::with_capacity(MAX_WIPER_TRAILS),
+            wiper_beads: Vec::with_capacity(MAX_WIPER_BEADS),
+            bug_splashes: Vec::with_capacity(MAX_BUG_SPLASHES),
             spawn_accum: 0.0,
+            bug_spawn_accum: 0.0,
+            lens_dirt_accum: 0.0,
+            part2d_config: Part2DConfig::default(),
+            camera_lens_mode: false,
+            camera_dirt_rate: 0.0,
             rng_state: 0x2004_05f5,
             prev_wiper_angle_rad: 0.0,
             last_trail_blade_ang: blade_polar_angle(0.0),
@@ -373,18 +419,26 @@ impl WindscreenRenderer {
         }
     }
 
+    /// Exact retail `NParticleSystem2D` LCG step (`RBR!0x005f71c0`:
+    /// `state = state * 0x0200_0081 - 0x19dc_0be3; (state % 0x7fff) / 32766.0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x005f71c0
     fn next_rand(&mut self) -> f32 {
         self.rng_state = self
             .rng_state
-            .wrapping_mul(1_664_525)
-            .wrapping_add(1_013_904_223);
-        ((self.rng_state >> 8) as f32) * (1.0 / 16_777_216.0)
+            .wrapping_mul(0x0200_0081)
+            .wrapping_sub(0x19dc_0be3);
+        ((self.rng_state % 0x7fff) as f32) * (1.0 / 32_766.0)
     }
 
     pub(crate) fn clear(&mut self) {
         self.drops.clear();
         self.trails.clear();
+        self.wiper_beads.clear();
+        self.bug_splashes.clear();
         self.spawn_accum = 0.0;
+        self.bug_spawn_accum = 0.0;
+        self.lens_dirt_accum = 0.0;
         self.add_index_range = 0..0;
         self.sub_index_range = 0..0;
         self.alpha_index_range = 0..0;
@@ -401,6 +455,25 @@ impl WindscreenRenderer {
         self.last_viewport_aspect = 16.0 / 9.0;
         self.car_windscreen_aspect = None;
         self.wiper_pivots = [LEFT_WIPER_PIVOT, RIGHT_WIPER_PIVOT];
+        self.camera_lens_mode = false;
+        self.camera_dirt_rate = 0.0;
+    }
+
+    /// Applies parsed `Misc/Part2D.ini` 12-channel windscreen parameters (`RBR!0x005f7d40`).
+    pub(crate) fn set_part2d_config(&mut self, cfg: Part2DConfig) {
+        self.part2d_config = cfg;
+    }
+
+    /// Configures Mode-7 external bonnet/bumper camera lens rain & dirt (`RBR!0x005f6ef0`,
+    /// `0x005f7040`): when `active == true`, only Slot 0 (`WS_rain_blur{_sub}`) and Slot 11
+    /// (`Camera Dirt`) render instead of interior windscreen channels.
+    pub(crate) fn set_camera_lens_mode(&mut self, active: bool, dirt_rate: f32) {
+        self.camera_lens_mode = active;
+        self.camera_dirt_rate = if dirt_rate.is_finite() {
+            dirt_rate.clamp(0.0, 40.0)
+        } else {
+            0.0
+        };
     }
 
     /// Applies the loaded car's geometric `k_windscreen` quad aspect `W / H` (`RBR!0x005f6930`).
@@ -468,12 +541,13 @@ impl WindscreenRenderer {
         let blade_moved = (cur_blade_ang - prev_blade_ang).abs() > 1e-5;
 
         // Spawn fading `Effect Wiper Trail` smear quads (`RBR!0x005f5ff0`: Life=0.6s, Alpha=0x40)
-        // whenever accumulated blade arc since the last trail exceeds `0.02 rad` (preventing
-        // high-FPS / park-return sweeps from dropping trails).
+        // and `Effect Wiper Top`/`Wiper Edge` water beads (`0x005f55d0`/`0x005f5150`) whenever
+        // accumulated blade arc exceeds `0.02 rad` in interior cockpit mode.
         let trail_arc = (cur_blade_ang - self.last_trail_blade_ang).abs();
         let left_pivot = self.wiper_pivots[0];
         let right_pivot = self.wiper_pivots[1];
-        if trail_arc > 0.02 {
+        let trail_life = self.part2d_config.channels[6].life_time_s.clamp(0.15, 2.0);
+        if !self.camera_lens_mode && trail_arc > 0.02 {
             if input.precip_intensity > 0.05 || !self.drops.is_empty() {
                 for (pivot, r_min, r_max) in [
                     (left_pivot, LEFT_WIPER_R_MIN, LEFT_WIPER_R_MAX),
@@ -489,7 +563,24 @@ impl WindscreenRenderer {
                         angle_a: self.last_trail_blade_ang,
                         angle_b: cur_blade_ang,
                         age_s: 0.0,
-                        life_s: 0.60,
+                        life_s: trail_life,
+                    });
+                    // Leading edge / top-of-blade bead ridge (`Part2D.ini` slots 4 & 5).
+                    let r_frac = 0.25 + self.next_rand() * 0.72;
+                    let pt = polar_point(pivot, cur_blade_ang, r_min + (r_max - r_min) * r_frac, x_scale);
+                    if self.wiper_beads.len() >= MAX_WIPER_BEADS {
+                        self.wiper_beads.remove(0);
+                    }
+                    let r_bead = self.next_rand();
+                    let bead_radius = (self.part2d_config.channels[5].size.max(0.006))
+                        * (0.85 + 0.5 * r_bead);
+                    let bead_life = self.part2d_config.channels[5].life_time_s.clamp(0.18, 1.2);
+                    self.wiper_beads.push(WiperEdgeBead {
+                        u: pt[0],
+                        v: pt[1],
+                        radius: bead_radius,
+                        age_s: 0.0,
+                        life_s: bead_life,
                     });
                 }
             }
@@ -497,14 +588,19 @@ impl WindscreenRenderer {
         }
         self.prev_wiper_angle_rad = input.wiper_angle_rad;
 
-        // Update fading wiper trails.
+        // Update fading wiper trails & leading-edge beads.
         for tr in &mut self.trails {
             tr.age_s += dt;
         }
         self.trails.retain(|tr| tr.age_s < tr.life_s);
+        for b in &mut self.wiper_beads {
+            b.age_s += dt;
+        }
+        self.wiper_beads.retain(|b| b.age_s < b.life_s);
 
-        // Spawn new rain/snow droplets (`RBR!0x005f23f0`) proportional to precipitation + water splash.
+        // Spawn new rain/snow/lens droplets (`RBR!0x005f23f0`) proportional to precipitation + water splash.
         let speed_factor = (input.speed_mps.abs() * 0.036).clamp(0.0, 1.0); // `0x005f6820`
+        let min_move_speed = self.part2d_config.min_car_speed_mps.clamp(2.0, 30.0);
         let splash_rate = if input.water_depth_m > 0.06 && input.speed_mps.abs() > 4.0 {
             (input.water_depth_m * input.speed_mps.abs() * 14.0).min(120.0)
         } else {
@@ -512,14 +608,40 @@ impl WindscreenRenderer {
         };
         let precip_rate = input.precip_intensity * (24.0 + 48.0 * speed_factor);
         self.spawn_accum += (precip_rate + splash_rate) * dt;
+        let ch0_life = self.part2d_config.channels[0].life_time_s.clamp(1.0, 12.0);
         while self.spawn_accum >= 1.0 && self.drops.len() < MAX_DROPS {
             self.spawn_accum -= 1.0;
             let u = 0.03 + self.next_rand() * 0.94;
-            let v = 0.03 + self.next_rand() * 0.69;
-            let radius = (0.0085 + self.next_rand() * 0.014) * if input.is_snow { 1.35 } else { 1.0 };
+            let v = if self.camera_lens_mode {
+                0.04 + self.next_rand() * 0.90
+            } else {
+                0.03 + self.next_rand() * 0.69
+            };
+            let tier_roll = self.next_rand();
+            let tier = if tier_roll < 0.45 {
+                0
+            } else if tier_roll < 0.80 {
+                1
+            } else {
+                2
+            };
+            let tier_scale = match tier {
+                0 => 0.88,
+                1 => 1.08,
+                _ => 1.28,
+            };
+            let radius = (0.0085 + self.next_rand() * 0.012)
+                * tier_scale
+                * if input.is_snow {
+                    1.35
+                } else if self.camera_lens_mode {
+                    1.45
+                } else {
+                    1.0
+                };
             let side_left = point_blade_side([u, v], left_pivot, cur_blade_ang, x_scale);
             let side_right = point_blade_side([u, v], right_pivot, cur_blade_ang, x_scale);
-            let life_s = 5.5 + self.next_rand() * 5.0;
+            let life_s = (ch0_life.max(4.0)) + self.next_rand() * 5.0;
             self.drops.push(WindscreenDrop {
                 u,
                 v,
@@ -527,7 +649,9 @@ impl WindscreenRenderer {
                 age_s: 0.0,
                 life_s,
                 streaking: false,
-                is_snow: input.is_snow,
+                is_snow: input.is_snow && !self.camera_lens_mode,
+                tier,
+                camera_lens: self.camera_lens_mode,
                 side_left,
                 side_right,
             });
@@ -536,16 +660,91 @@ impl WindscreenRenderer {
             self.spawn_accum = 0.0;
         }
 
+        // Mode-7 Camera Dirt (`RBR!0x005f7040`, Slot 11): wheel spray onto external bonnet/bumper lens.
+        if self.camera_lens_mode && self.camera_dirt_rate > 0.01 {
+            self.lens_dirt_accum += self.camera_dirt_rate * dt;
+            while self.lens_dirt_accum >= 1.0 && self.drops.len() < MAX_DROPS {
+                self.lens_dirt_accum -= 1.0;
+                let u = 0.05 + self.next_rand() * 0.90;
+                let v = 0.15 + self.next_rand() * 0.80;
+                let radius = (self.part2d_config.channels[11].size.max(0.012)) * (0.9 + self.next_rand() * 0.9);
+                self.drops.push(WindscreenDrop {
+                    u,
+                    v,
+                    radius,
+                    age_s: 0.0,
+                    life_s: self.part2d_config.channels[11].life_time_s.clamp(1.0, 6.0),
+                    streaking: false,
+                    is_snow: false,
+                    tier: 2,
+                    camera_lens: true,
+                    side_left: false,
+                    side_right: false,
+                });
+            }
+            if self.drops.len() >= MAX_DROPS {
+                self.lens_dirt_accum = 0.0;
+            }
+        }
+
+        // Dry-weather high-speed Bug Splash (`RBR!0x005f3380`, Slot 7, `WS_Bug_Splash.dds`).
+        if !self.camera_lens_mode
+            && input.precip_intensity < 0.05
+            && !input.is_snow
+            && input.speed_mps.abs() > min_move_speed * 1.4
+        {
+            let bug_rate = ((input.speed_mps.abs() - min_move_speed * 1.4) * 0.015).clamp(0.0, 0.35);
+            self.bug_spawn_accum += bug_rate * dt;
+            while self.bug_spawn_accum >= 1.0 && self.bug_splashes.len() < MAX_BUG_SPLASHES {
+                self.bug_spawn_accum -= 1.0;
+                let u = 0.08 + self.next_rand() * 0.84;
+                let v = 0.08 + self.next_rand() * 0.62;
+                let side_left = point_blade_side([u, v], left_pivot, cur_blade_ang, x_scale);
+                let side_right = point_blade_side([u, v], right_pivot, cur_blade_ang, x_scale);
+                self.bug_splashes.push(BugSplash {
+                    u,
+                    v,
+                    radius: self.part2d_config.channels[7].size.clamp(0.012, 0.045),
+                    age_s: 0.0,
+                    life_s: self.part2d_config.channels[7].life_time_s.clamp(8.0, 35.0),
+                    side_left,
+                    side_right,
+                });
+            }
+        }
+        let mut bugs_wiped = 0u64;
+        self.bug_splashes.retain_mut(|b| {
+            b.age_s += dt;
+            if b.age_s >= b.life_s {
+                return false;
+            }
+            let new_l = point_blade_side([b.u, b.v], left_pivot, cur_blade_ang, x_scale);
+            let new_r = point_blade_side([b.u, b.v], right_pivot, cur_blade_ang, x_scale);
+            if blade_moved || input.wipers_active {
+                if (new_l != b.side_left
+                    && point_in_wiper_band([b.u, b.v], left_pivot, LEFT_WIPER_R_MIN, LEFT_WIPER_R_MAX, x_scale))
+                    || (new_r != b.side_right
+                        && point_in_wiper_band([b.u, b.v], right_pivot, RIGHT_WIPER_R_MIN, RIGHT_WIPER_R_MAX, x_scale))
+                {
+                    bugs_wiped += 1;
+                    return false;
+                }
+            }
+            b.side_left = new_l;
+            b.side_right = new_r;
+            true
+        });
+
         // Update droplets: airflow streaking (`0x005f3960` `0.25 < speed_factor`) & wiper-arc sweep
         // removal (`0x005f5960`: blade side sign-flip inside `(r_in^2, r_out^2)`).
-        let mut wiped_this_step = 0u64;
+        let mut wiped_this_step = bugs_wiped;
         self.drops.retain_mut(|d| {
             d.age_s += dt;
             if d.age_s >= d.life_s {
                 return false;
             }
-            if !d.is_snow {
-                if speed_factor > 0.25 && d.radius > 0.0145 {
+            if !d.is_snow && !d.camera_lens {
+                if (speed_factor > 0.25 || input.speed_mps.abs() > min_move_speed) && d.radius > 0.0145 {
                     d.streaking = true;
                 }
                 if d.streaking {
@@ -556,6 +755,8 @@ impl WindscreenRenderer {
                     // Gravity slowly pulls stationary drops slightly downward.
                     d.v += 0.008 * dt;
                 }
+            } else if d.camera_lens {
+                d.v += 0.025 * dt;
             } else {
                 d.v += 0.012 * dt;
             }
@@ -564,37 +765,39 @@ impl WindscreenRenderer {
                 return false;
             }
 
-            // Check both twin wiper arcs (`RBR!0x005f5960` / `0x005f3960`).
-            let new_l = point_blade_side([d.u, d.v], left_pivot, cur_blade_ang, x_scale);
-            let new_r = point_blade_side([d.u, d.v], right_pivot, cur_blade_ang, x_scale);
-            if blade_moved || input.wipers_active {
-                if new_l != d.side_left
-                    && point_in_wiper_band(
-                        [d.u, d.v],
-                        left_pivot,
-                        LEFT_WIPER_R_MIN,
-                        LEFT_WIPER_R_MAX,
-                        x_scale,
-                    )
-                {
-                    wiped_this_step += 1;
-                    return false;
+            // Check both twin wiper arcs (`RBR!0x005f5960` / `0x005f3960`) in interior cockpit mode.
+            if !d.camera_lens && !self.camera_lens_mode {
+                let new_l = point_blade_side([d.u, d.v], left_pivot, cur_blade_ang, x_scale);
+                let new_r = point_blade_side([d.u, d.v], right_pivot, cur_blade_ang, x_scale);
+                if blade_moved || input.wipers_active {
+                    if new_l != d.side_left
+                        && point_in_wiper_band(
+                            [d.u, d.v],
+                            left_pivot,
+                            LEFT_WIPER_R_MIN,
+                            LEFT_WIPER_R_MAX,
+                            x_scale,
+                        )
+                    {
+                        wiped_this_step += 1;
+                        return false;
+                    }
+                    if new_r != d.side_right
+                        && point_in_wiper_band(
+                            [d.u, d.v],
+                            right_pivot,
+                            RIGHT_WIPER_R_MIN,
+                            RIGHT_WIPER_R_MAX,
+                            x_scale,
+                        )
+                    {
+                        wiped_this_step += 1;
+                        return false;
+                    }
                 }
-                if new_r != d.side_right
-                    && point_in_wiper_band(
-                        [d.u, d.v],
-                        right_pivot,
-                        RIGHT_WIPER_R_MIN,
-                        RIGHT_WIPER_R_MAX,
-                        x_scale,
-                    )
-                {
-                    wiped_this_step += 1;
-                    return false;
-                }
+                d.side_left = new_l;
+                d.side_right = new_r;
             }
-            d.side_left = new_l;
-            d.side_right = new_r;
             true
         });
         self.wiped_count_total += wiped_this_step;
@@ -615,33 +818,58 @@ impl WindscreenRenderer {
         let x_scale = effective_wiper_x_scale_with_car(aspect, self.car_windscreen_aspect);
         let mut quads = 0usize;
 
-        // Pass 1 (`[esi+0x5c]` Additive `SRCALPHA + ONE`): wiper smear trails + rain/streak/snow add quads.
+        // Pass 1 (`[esi+0x5c]` Additive `SRCALPHA + ONE`): wiper smear trails + wiper edge beads
+        // + 3-tier rain/streak+end/snow/camera-lens add quads.
         let add_start = (quads * 6) as u32;
-        for tr in &self.trails {
-            if quads >= MAX_WS_QUADS - 2 {
-                break;
+        if !self.camera_lens_mode {
+            for tr in &self.trails {
+                if quads >= MAX_WS_QUADS - 2 {
+                    break;
+                }
+                let fade = (1.0 - tr.age_s / tr.life_s).clamp(0.0, 1.0);
+                // Retail `Part2D.ini` `[Effect Wiper Trail]` `Alpha = 16/255 (~0.063..0.18)` additive over DXT1 RGB.
+                let alpha = fade * 0.16;
+                if alpha < 0.008 {
+                    continue;
+                }
+                let p0 = polar_point(tr.pivot, tr.angle_a, tr.r_min, x_scale);
+                let p1 = polar_point(tr.pivot, tr.angle_a, tr.r_max, x_scale);
+                let p2 = polar_point(tr.pivot, tr.angle_b, tr.r_max, x_scale);
+                let p3 = polar_point(tr.pivot, tr.angle_b, tr.r_min, x_scale);
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    [p0, p1, p2, p3],
+                    [0.92, 0.96, 1.0, alpha],
+                    WS_LAYER_WIPER_TRAIL as f32,
+                    3.0,
+                );
+                quads += 1;
             }
-            let fade = (1.0 - tr.age_s / tr.life_s).clamp(0.0, 1.0);
-            // Retail `Part2D.ini` `[Effect Wiper Trail]` `Alpha = 16/255 (~0.063..0.18)` additive over DXT1 RGB.
-            let alpha = fade * 0.16;
-            if alpha < 0.008 {
-                continue;
+            for b in &self.wiper_beads {
+                if quads >= MAX_WS_QUADS - 2 {
+                    break;
+                }
+                let fade = (1.0 - b.age_s / b.life_s).clamp(0.0, 1.0);
+                if fade < 0.05 {
+                    continue;
+                }
+                let rx = b.radius / aspect.max(0.5);
+                let ry = b.radius;
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    rect_corners(b.u, b.v, rx, ry),
+                    [0.95, 0.98, 1.0, fade * 0.55],
+                    WS_LAYER_WIPER_EDGE_ADD as f32,
+                    0.0,
+                );
+                quads += 1;
             }
-            let p0 = polar_point(tr.pivot, tr.angle_a, tr.r_min, x_scale);
-            let p1 = polar_point(tr.pivot, tr.angle_a, tr.r_max, x_scale);
-            let p2 = polar_point(tr.pivot, tr.angle_b, tr.r_max, x_scale);
-            let p3 = polar_point(tr.pivot, tr.angle_b, tr.r_min, x_scale);
-            push_uv_quad(
-                &mut self.verts_cpu,
-                [p0, p1, p2, p3],
-                [0.92, 0.96, 1.0, alpha],
-                WS_LAYER_WIPER_TRAIL as f32,
-                3.0,
-            );
-            quads += 1;
         }
         for d in &self.drops {
-            if quads + 1 >= MAX_WS_QUADS - 1 {
+            if self.camera_lens_mode != d.camera_lens {
+                continue;
+            }
+            if quads + 2 >= MAX_WS_QUADS - 1 {
                 break;
             }
             let fade_in = (d.age_s / 0.12).clamp(0.0, 1.0);
@@ -653,13 +881,31 @@ impl WindscreenRenderer {
             let rx = d.radius / aspect.max(0.5);
             let ry = if d.streaking { d.radius * 2.8 } else { d.radius };
 
-            if d.streaking {
+            if d.camera_lens {
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    rect_corners(d.u, d.v, rx, ry),
+                    [0.94, 0.96, 1.0, alpha * 0.72],
+                    WS_LAYER_CAM_ADD as f32,
+                    0.0,
+                );
+                quads += 1;
+            } else if d.streaking {
                 let corners = rect_corners(d.u, d.v, rx * 0.72, ry);
                 push_uv_quad(
                     &mut self.verts_cpu,
                     corners,
                     [0.95, 0.98, 1.0, alpha * 0.78],
                     WS_LAYER_RAIN_STREAK as f32,
+                    0.0,
+                );
+                quads += 1;
+                // Tail bead (`Part2D.ini` slot 9 `[Effect RainTrailEnd]`: `WS_Rain_addenddrop.dds`).
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    rect_corners(d.u, d.v + ry * 0.85, rx * 0.85, d.radius * 0.95),
+                    [0.96, 0.98, 1.0, alpha * 0.70],
+                    WS_LAYER_RAIN_END_ADD as f32,
                     0.0,
                 );
                 quads += 1;
@@ -674,12 +920,17 @@ impl WindscreenRenderer {
                 );
                 quads += 1;
             } else {
+                let add_layer = match d.tier {
+                    0 => WS_LAYER_RAIN_ADD,
+                    1 => WS_LAYER_RAIN2_ADD,
+                    _ => WS_LAYER_RAIN3_ADD,
+                };
                 let add_corners = rect_corners(d.u, d.v, rx, ry);
                 push_uv_quad(
                     &mut self.verts_cpu,
                     add_corners,
                     [0.96, 0.98, 1.0, alpha * 0.85],
-                    WS_LAYER_RAIN_ADD as f32,
+                    add_layer as f32,
                     0.0,
                 );
                 quads += 1;
@@ -687,13 +938,35 @@ impl WindscreenRenderer {
         }
         self.add_index_range = add_start..(quads * 6) as u32;
 
-        // Pass 2 (`[esi+0x60]` ReverseSubtract `dst - src * src_alpha`): `WS_Rain_Sub` droplet refraction rims.
+        // Pass 2 (`[esi+0x60]` ReverseSubtract `dst - src * src_alpha`): `WS_Rain{,2,3}_Sub`,
+        // `WS_Rain_Subdropline`/`Subenddrop`, `WS_Wiper_Edge_Sub`, `WS_snow_sub`, and `WS_rain_blur_sub`.
         let sub_start = (quads * 6) as u32;
+        if !self.camera_lens_mode {
+            for b in &self.wiper_beads {
+                if quads >= MAX_WS_QUADS - 2 {
+                    break;
+                }
+                let fade = (1.0 - b.age_s / b.life_s).clamp(0.0, 1.0);
+                if fade < 0.05 {
+                    continue;
+                }
+                let rx = b.radius / aspect.max(0.5);
+                let ry = b.radius;
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    rect_corners(b.u, b.v + ry * 0.12, rx * 1.04, ry * 1.04),
+                    [1.0, 1.0, 1.0, fade * 0.42],
+                    WS_LAYER_WIPER_EDGE_SUB as f32,
+                    1.0,
+                );
+                quads += 1;
+            }
+        }
         for d in &self.drops {
-            if d.streaking || d.is_snow {
+            if self.camera_lens_mode != d.camera_lens {
                 continue;
             }
-            if quads + 1 >= MAX_WS_QUADS - 1 {
+            if quads + 2 >= MAX_WS_QUADS - 1 {
                 break;
             }
             let fade_in = (d.age_s / 0.12).clamp(0.0, 1.0);
@@ -703,22 +976,82 @@ impl WindscreenRenderer {
                 continue;
             }
             let rx = d.radius / aspect.max(0.5);
-            let ry = d.radius;
-            let sub_corners = rect_corners(d.u, d.v + ry * 0.14, rx * 1.05, ry * 1.05);
-            push_uv_quad(
-                &mut self.verts_cpu,
-                sub_corners,
-                [1.0, 1.0, 1.0, alpha * 0.58],
-                WS_LAYER_RAIN_SUB as f32,
-                1.0,
-            );
-            quads += 1;
+            let ry = if d.streaking { d.radius * 2.8 } else { d.radius };
+            if d.camera_lens {
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    rect_corners(d.u, d.v + ry * 0.12, rx * 1.05, ry * 1.05),
+                    [1.0, 1.0, 1.0, alpha * 0.48],
+                    WS_LAYER_CAM_SUB as f32,
+                    1.0,
+                );
+                quads += 1;
+            } else if d.streaking {
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    rect_corners(d.u, d.v + ry * 0.05, rx * 0.76, ry * 1.02),
+                    [1.0, 1.0, 1.0, alpha * 0.42],
+                    WS_LAYER_RAIN_STREAK_SUB as f32,
+                    1.0,
+                );
+                quads += 1;
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    rect_corners(d.u, d.v + ry * 0.88, rx * 0.88, d.radius),
+                    [1.0, 1.0, 1.0, alpha * 0.44],
+                    WS_LAYER_RAIN_END_SUB as f32,
+                    1.0,
+                );
+                quads += 1;
+            } else if d.is_snow {
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    rect_corners(d.u, d.v + ry * 0.10, rx * 1.04, ry * 1.04),
+                    [1.0, 1.0, 1.0, alpha * 0.25],
+                    WS_LAYER_SNOW_SUB as f32,
+                    1.0,
+                );
+                quads += 1;
+            } else {
+                let sub_layer = match d.tier {
+                    0 => WS_LAYER_RAIN_SUB,
+                    1 => WS_LAYER_RAIN2_SUB,
+                    _ => WS_LAYER_RAIN3_SUB,
+                };
+                let sub_corners = rect_corners(d.u, d.v + ry * 0.14, rx * 1.05, ry * 1.05);
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    sub_corners,
+                    [1.0, 1.0, 1.0, alpha * 0.58],
+                    sub_layer as f32,
+                    1.0,
+                );
+                quads += 1;
+            }
         }
         self.sub_index_range = sub_start..(quads * 6) as u32;
 
-        // Pass 3 (`[esi+0x64]` Standard Alpha Blend): full-windscreen fracture overlay (`Textures/WS_Broken.dds`).
+        // Pass 3 (`[esi+0x64]` Standard Alpha Blend): `WS_Bug_Splash` + full-windscreen `WS_Broken.dds`.
         let alpha_start = (quads * 6) as u32;
-        if self.last_input.crack_damage > 0.04 && quads < MAX_WS_QUADS {
+        if !self.camera_lens_mode {
+            for bug in &self.bug_splashes {
+                if quads + 1 >= MAX_WS_QUADS {
+                    break;
+                }
+                let fade = ((bug.life_s - bug.age_s) / 2.0).clamp(0.0, 1.0);
+                let rx = bug.radius / aspect.max(0.5);
+                let ry = bug.radius;
+                push_uv_quad(
+                    &mut self.verts_cpu,
+                    rect_corners(bug.u, bug.v, rx, ry),
+                    [0.95, 0.92, 0.80, fade * 0.85],
+                    WS_LAYER_BUG_SPLASH as f32,
+                    2.0,
+                );
+                quads += 1;
+            }
+        }
+        if !self.camera_lens_mode && self.last_input.crack_damage > 0.04 && quads < MAX_WS_QUADS {
             let dmg = self.last_input.crack_damage.clamp(0.0, 1.0);
             let crack_alpha = (0.35 + 0.60 * dmg).clamp(0.0, 0.95);
             let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
@@ -866,6 +1199,52 @@ fn push_uv_quad(
     }
 }
 
+/// Exact retail Mode-7 external camera-lens wheel-spray dirt rate (`RBR!0x005f7040` `OnCameraDirt`).
+///
+/// When `precip_intensity > 0`, `wheel_slip >= 1.0`, `cos_ang = -dot(cam_fwd, norm(wheel_vel)) > 0`,
+/// and `dist_sq(wheel, cam) <= 25.0` (`<= 5.0 m`), evaluates retail's spawn interval
+/// `lerp(min_delay, max_delay, clamp(1.0 - (5.0 - dist) * (slip - 1.0) * cos_ang * 0.0040816325, 0, 1))`
+/// and returns its reciprocal rate (`drops/sec`).
+///
+/// Provenance: rbr_sse_non4gb:0x005f7040
+#[must_use]
+pub fn eval_camera_lens_dirt_rate(
+    precip_intensity: f32,
+    wheel_pos_r: glam::Vec3,
+    wheel_vel_r: glam::Vec3,
+    wheel_slip: f32,
+    cam_pos_r: glam::Vec3,
+    cam_fwd_r: glam::Vec3,
+    min_delay_s: f32,
+    max_delay_s: f32,
+) -> f32 {
+    if !precip_intensity.is_finite()
+        || precip_intensity <= 0.01
+        || !wheel_slip.is_finite()
+        || wheel_slip < 1.0
+    {
+        return 0.0;
+    }
+    let dist_sq = wheel_pos_r.distance_squared(cam_pos_r);
+    if !dist_sq.is_finite() || dist_sq > 25.0 {
+        return 0.0;
+    }
+    let vel_dir = wheel_vel_r.normalize_or_zero();
+    if vel_dir.length_squared() < 0.5 {
+        return 0.0;
+    }
+    let cos_ang = -cam_fwd_r.normalize_or_zero().dot(vel_dir);
+    if cos_ang <= 0.0 {
+        return 0.0;
+    }
+    let dist = dist_sq.sqrt();
+    let t = (1.0 - (5.0 - dist) * (wheel_slip - 1.0) * cos_ang * 0.004_081_632_5).clamp(0.0, 1.0);
+    let min_d = min_delay_s.clamp(0.02, 5.0);
+    let max_d = max_delay_s.max(min_d);
+    let delay = min_d + (max_d - min_d) * t;
+    (1.0 / delay).clamp(0.0, 35.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1005,6 +1384,8 @@ mod tests {
             life_s: 5.0,
             streaking: false,
             is_snow: true,
+            tier: 0,
+            camera_lens: false,
             side_left: false,
             side_right: false,
         });
@@ -1103,5 +1484,51 @@ mod tests {
         );
         let fallback_nan = effective_wiper_x_scale_with_car(16.0 / 9.0, Some(f32::NAN));
         assert!((fallback_nan - base).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stage1d_b4_camera_lens_dirt_and_12_channel_windscreen() {
+        let r_zero = eval_camera_lens_dirt_rate(
+            0.0,
+            glam::Vec3::new(0.0, 0.0, 2.0),
+            glam::Vec3::new(0.0, 0.0, -10.0),
+            3.0,
+            glam::Vec3::ZERO,
+            glam::Vec3::Z,
+            0.05,
+            0.5,
+        );
+        assert_eq!(r_zero, 0.0);
+        let r_active = eval_camera_lens_dirt_rate(
+            0.8,
+            glam::Vec3::new(0.0, 0.0, 2.0),
+            glam::Vec3::new(0.0, 0.0, -12.0),
+            5.0,
+            glam::Vec3::ZERO,
+            glam::Vec3::Z,
+            0.05,
+            0.5,
+        );
+        assert!(r_active > 0.0 && r_active <= 35.0);
+
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("adapter");
+        let (device, queue, _) = crate::renderer::request_device(&adapter).expect("device");
+        let atlases = ShippedSpriteAtlases::load(None);
+        let mut ws = WindscreenRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, &atlases);
+        ws.set_part2d_config(Part2DConfig::default());
+        ws.set_camera_lens_mode(true, 10.0);
+        ws.step(
+            0.1,
+            WindscreenOverlayInput {
+                visible: true,
+                precip_intensity: 0.8,
+                ..Default::default()
+            },
+        );
+        ws.upload(&queue, 1280, 720);
+        assert!(ws.active_drop_count() > 0 && !ws.add_index_range.is_empty());
+        assert!(!ws.sub_index_range.is_empty());
     }
 }
