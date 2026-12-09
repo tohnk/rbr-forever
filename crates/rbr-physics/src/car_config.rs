@@ -6,11 +6,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use glam::Vec3;
 use rbr_formats::lsp::{LspBlock, LspDocument};
 use rbr_formats::vfs::{CarPhysicsIdentity, CarPhysicsSource, RbrVfs};
 
+use crate::body_collision::ChassisHull;
 use crate::surface::{StageSurface, WheelTyreOverride};
 use crate::{PhysicsError, Result};
 
@@ -363,11 +365,118 @@ impl Default for BrakeFadeConfig {
     }
 }
 
+/// Retail `CEngine::CDef::ctor` (`rbr_sse_non4gb:0x0050f5f8..0x0050f928`) default 16-knot
+/// `TurboTurbineBackPressure` curve (`(omega_rad_s, pressure_pa)`): `285 kPa` at 500–4000 RPM,
+/// stepping down to `156.5 kPa` at 8000 RPM.
+pub const DEFAULT_TURBINE_BACKPRESSURE_LUT: [(f32, f32); 16] = [
+    (52.359_88, 285_000.0),
+    (104.719_76, 285_000.0),
+    (157.079_64, 285_000.0),
+    (209.439_51, 285_000.0),
+    (261.799_4, 285_000.0),
+    (314.159_27, 285_000.0),
+    (366.519_17, 285_000.0),
+    (418.879_03, 285_000.0),
+    (471.238_92, 275_000.0),
+    (523.598_8, 250_000.0),
+    (575.958_7, 225_000.0),
+    (628.318_54, 210_000.0),
+    (680.678_4, 180_000.0),
+    (733.038_3, 169_000.0),
+    (785.398_2, 162_500.0),
+    (837.758_06, 156_500.0),
+];
+
+/// Default 16-knot volumetric-efficiency curve (`(omega_rad_s, ve_01)`) fallback when neither
+/// NGP `Tq_00..15_NGP` nor stock `VE00..15` is authored.
+pub const DEFAULT_VOLUMETRIC_EFFICIENCY_LUT: [(f32, f32); 16] = [
+    (52.359_88, 0.55),
+    (104.719_76, 0.65),
+    (157.079_64, 0.75),
+    (209.439_51, 0.85),
+    (261.799_4, 0.92),
+    (314.159_27, 0.97),
+    (366.519_17, 1.00),
+    (418.879_03, 1.00),
+    (471.238_92, 0.96),
+    (523.598_8, 0.90),
+    (575.958_7, 0.84),
+    (628.318_54, 0.78),
+    (680.678_4, 0.72),
+    (733.038_3, 0.66),
+    (785.398_2, 0.60),
+    (837.758_06, 0.52),
+];
+
+/// Retail `CEngine::CDef::ctor` (`rbr_sse_non4gb:0x00517761..0x00517825`, `0x00517c01`)
+/// turbocharger rotor, BOV, wastegate, and inlet-pipe parameters with optional NGP `.lsp` overrides.
+///
+/// Provenance: rbr_sse_non4gb:0x00517761, rbr_sse_non4gb:0x00517d30, ngp_dll:0x1004ac30
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurboConfig {
+    /// Turbocharger rotor moment of inertia (`[def+0x18]`, kg·m², default `0.00104`).
+    pub inertia_kg_m2: f32,
+    /// Linear rotor bearing friction (`[def+0xb8]`, default `0.0`).
+    pub friction_linear: f32,
+    /// Quadratic rotor bearing/windage friction (`[def+0xc8]`, default `0.0005`).
+    pub friction_square: f32,
+    /// Multiplier on compressor map flow scale `0.022627499` (`TurboCompressorCoefficient_NGP`, default `1.0`).
+    pub compressor_coeff: f32,
+    /// Multiplier on turbine map flow scale `0.12` (`TurboTurbineCoefficient_NGP`, default `1.0`).
+    pub turbine_coeff: f32,
+    /// BOV crack pressure delta `intake.P - p_manifold` (`[def+0x48]`, default `20_000 Pa`).
+    pub bov_min_pressure_pa: f32,
+    /// BOV full-open pressure delta (`[def+0x58]`, default `40_000 Pa`).
+    pub bov_max_pressure_pa: f32,
+    /// BOV discharge flow coefficient (`[def+0x68]`, default `1.0e-4`).
+    pub bov_coeff: f32,
+    /// Wastegate opening band below target backpressure (`NGP!0x10185acc`, default `10_000 Pa`).
+    pub wg_min_delta_pa: f32,
+    /// Wastegate opening band above target backpressure (`NGP!0x10185ad0`, default `20_000 Pa`).
+    pub wg_max_delta_pa: f32,
+    /// Wastegate discharge flow coefficient (`[def+0x98]`, default `4.0e-5`).
+    pub wg_coeff: f32,
+    /// Intercooler/hosing damage leak coefficient (`[def+0x2718]`, default `0.005`).
+    pub hosing_damage_loss_coeff: f32,
+    /// Inlet pipe flow coefficient (`[def+0x26b8]`, default `3.5`).
+    pub inlet_pipe_air_flow_coeff: f32,
+    /// 16-knot `(omega_rad_s, target_pressure_pa)` turbine backpressure curve (`[def+0x2444]`).
+    pub turbine_backpressure_lut: [(f32, f32); 16],
+}
+
+impl Default for TurboConfig {
+    fn default() -> Self {
+        Self {
+            inertia_kg_m2: 0.001_04,
+            friction_linear: 0.0,
+            friction_square: 0.000_5,
+            compressor_coeff: 1.0,
+            turbine_coeff: 1.0,
+            bov_min_pressure_pa: 20_000.0,
+            bov_max_pressure_pa: 40_000.0,
+            bov_coeff: 1.0e-4,
+            wg_min_delta_pa: 10_000.0,
+            wg_max_delta_pa: 20_000.0,
+            wg_coeff: 4.0e-5,
+            hosing_damage_loss_coeff: 0.005,
+            inlet_pipe_air_flow_coeff: 3.5,
+            turbine_backpressure_lut: DEFAULT_TURBINE_BACKPRESSURE_LUT,
+        }
+    }
+}
+
 /// Engine torque curve and operating parameters (`NGP.dll!0x1004b9d0`).
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
-    /// Sorted `(rpm, torque_nm)` knots representing full-throttle flywheel torque.
+    /// Sorted `(rpm, torque_nm)` knots representing full-throttle flywheel torque
+    /// (with trailing `i > 0 && Tq_i_NGP <= 0.0` knots omitted per `NGP.dll!0x1004afb2`).
     pub torque_curve: Vec<(f32, f32)>,
+    /// Unpruned 16-knot `(omega_rad_s, norm_ve)` table matching `[def + 0x2244..0x2444]` used by
+    /// `rbr_engine_intake_thermo_step` (`0x00518275`): holds all 16 `Tq_00..15_NGP` knots on NGP
+    /// cars (`NGP.dll!0x1004af92..0x1004afef`) or `VE00..15` on stock cars.
+    pub volumetric_efficiency_lut: [(f32, f32); 16],
+    /// Retail/NGP turbocharger rotor, BOV, wastegate, and backpressure curve configuration.
+    pub turbo: TurboConfig,
     pub idle_rpm: f32,
     pub rpm_limit: f32,
     pub max_torque_nm: f32,
@@ -407,7 +516,11 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
-    /// Evaluates full-throttle engine flywheel torque (N·m) at `rpm` via piecewise-linear interpolation.
+    /// Evaluates full-throttle engine flywheel torque (N·m) at `rpm` via piecewise-linear
+    /// interpolation, clamping flat to `y[0]` below the first knot and flat to `y.last()` above
+    /// the last knot (`NGP.dll!0x1004a7f0`, `0x1004a814..0x1004a827`, `0x1004ccf0`).
+    ///
+    /// Provenance: ngp_dll:0x1004a7f0, ngp_dll:0x1004ccf0
     #[must_use]
     pub fn sample_full_torque_nm(&self, rpm: f32) -> f32 {
         if !rpm.is_finite() {
@@ -428,7 +541,7 @@ impl EngineConfig {
                 return t0 + (t1 - t0) * frac;
             }
         }
-        0.0
+        self.torque_curve.last().map_or(0.0, |&(_, t)| t)
     }
 }
 
@@ -743,8 +856,13 @@ pub struct WheelConfig {
     /// Unshifted base `StrutDimZ` (m) and setup `StrutPlatformHeight` (m).
     pub strut_dim_z: f32,
     pub strut_platform_height: f32,
-    /// Nominal wheel hub horizontal position `(x, y)` in car `_VF` space.
+    /// Nominal physics wheel hub horizontal position `(x, y)` in car `_VF` space (pure suspension
+    /// geometry — NEVER shifted by `vecPosOffset_NGP`; `ngp_dll:0x1005f770`, `0x1005e920`).
     pub hub_xy_vf: [f32; 2],
+    /// Visual-only NGP wheel position offset `(x, y, 0.0)` in car `_VF` space (`vecPosOffset_NGP`,
+    /// `.z` explicitly zeroed per `ngp_dll:0x1005f770` & `0x10041fe0`). Used strictly for visual
+    /// pose and contact skidmarks/particles (`0x1005f920`), NEVER for physics forces or raycasts.
+    pub visual_pos_offset_ngp_vf: Vec3,
     /// Nominal resting hub height in car `_VF` space (at 1G static load).
     pub static_hub_z_vf: f32,
     /// Distance from `top_mount_vf.z` down to the wheel hub at full droop (`compression = 0`).
@@ -1035,6 +1153,216 @@ impl Default for ChassisBoundsConfig {
     }
 }
 
+/// Plastic-deformable deadband stop spring for a 1-DOF [`HingedBodyConfig`] (`Spring0*`,
+/// `rbr_sse_non4gb:0x0051cf10`, `0x0051ea80`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HingedStopSpringConfig {
+    /// Spring mode (`0` = disabled, `2` = plastic-deformable deadband stop on all 110 shipped cars).
+    pub spring_type: u32,
+    /// Center/rest position of the deadband window (rad, `Spring0Pos`).
+    pub position: f32,
+    /// Elastic stiffness outside the deadband (N·m/rad, `Spring0Stiff`).
+    pub stiffness: f32,
+    /// Viscous damping outside the deadband (N·m·s/rad, `Spring0Damp`).
+    pub damping: f32,
+    /// Plastic yield displacement limit (rad, `Spring0MaxDisp`).
+    pub max_displacement: f32,
+    /// Upper half-width of the deadband window (rad, `Spring0Span`).
+    pub span: f32,
+}
+
+impl Default for HingedStopSpringConfig {
+    fn default() -> Self {
+        Self {
+            spring_type: 0,
+            position: 0.0,
+            stiffness: 0.0,
+            damping: 0.0,
+            max_displacement: 0.0,
+            span: 0.0,
+        }
+    }
+}
+
+/// Complete 1-DOF hinged panel parameters parsed from `common.lsp` `HingedBody` (`CAR_DOOR_L`,
+/// `CAR_DOOR_R`, `CAR_BONNET`, `CAR_EXHAUSTPIPE`; `rbr_sse_non4gb:0x007caa40..0x007cac20`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HingedBodyConfig {
+    pub body_id: u32,
+    pub hinge_axis_rf: Vec3,
+    pub zero_axis_rf: Vec3,
+    pub hinge_point_rf: Vec3,
+    pub hinge_axis_bf: Vec3,
+    pub zero_axis_bf: Vec3,
+    pub hinge_point_bf: Vec3,
+    pub face_normal_bf: Vec3,
+    pub face_area: f32,
+    pub min_angle: f32,
+    pub max_angle: f32,
+    pub default_angle: f32,
+    pub restitution: f32,
+    pub inverse_mass: f32,
+    pub inv_inertia_diag: Vec3,
+    pub inertia_hinge_axis: f32,
+    pub spring_rate: f32,
+    pub damping: f32,
+    pub unlocked: bool,
+    pub break_chain: bool,
+    pub stop_spring: HingedStopSpringConfig,
+}
+
+impl HingedBodyConfig {
+    /// Authentic retail fallback parameters for each hinged body index
+    /// (`0=DoorLeft, 1=DoorRight, 2=Bonnet, 3=Exhaust`) when `common.lsp` omits the block.
+    #[must_use]
+    pub fn default_for_id(body_id: u32) -> Self {
+        match body_id {
+            0 => Self {
+                body_id: 0,
+                hinge_axis_rf: Vec3::Z,
+                zero_axis_rf: Vec3::Y,
+                hinge_point_rf: Vec3::new(0.80, -2.15, 0.50),
+                hinge_axis_bf: Vec3::X,
+                zero_axis_bf: Vec3::Y,
+                hinge_point_bf: Vec3::new(0.0, -0.50, 0.0),
+                face_normal_bf: Vec3::NEG_Z,
+                face_area: 1.0,
+                min_angle: -2.1,
+                max_angle: 0.01,
+                default_angle: 0.01,
+                restitution: 0.05,
+                inverse_mass: 0.05,
+                inv_inertia_diag: Vec3::ONE,
+                inertia_hinge_axis: 5.0,
+                spring_rate: 0.0,
+                damping: 0.0,
+                unlocked: false,
+                break_chain: false,
+                stop_spring: HingedStopSpringConfig {
+                    spring_type: 2,
+                    position: -0.75,
+                    stiffness: 2000.0,
+                    damping: 20.0,
+                    max_displacement: 0.07,
+                    span: 0.70,
+                },
+            },
+            1 => Self {
+                body_id: 1,
+                hinge_axis_rf: Vec3::NEG_Z,
+                zero_axis_rf: Vec3::Y,
+                hinge_point_rf: Vec3::new(-0.80, -2.15, 0.50),
+                hinge_axis_bf: Vec3::X,
+                zero_axis_bf: Vec3::Y,
+                hinge_point_bf: Vec3::new(0.0, -0.50, 0.0),
+                face_normal_bf: Vec3::NEG_Z,
+                face_area: 1.0,
+                min_angle: -2.1,
+                max_angle: 0.01,
+                default_angle: 0.01,
+                restitution: 0.05,
+                inverse_mass: 0.05,
+                inv_inertia_diag: Vec3::ONE,
+                inertia_hinge_axis: 5.0,
+                spring_rate: 0.0,
+                damping: 0.0,
+                unlocked: false,
+                break_chain: false,
+                stop_spring: HingedStopSpringConfig {
+                    spring_type: 2,
+                    position: -0.75,
+                    stiffness: 2000.0,
+                    damping: 20.0,
+                    max_displacement: 0.07,
+                    span: 0.70,
+                },
+            },
+            2 => Self {
+                body_id: 2,
+                hinge_axis_rf: Vec3::X,
+                zero_axis_rf: Vec3::Y,
+                hinge_point_rf: Vec3::new(0.0, -2.19, 0.73),
+                hinge_axis_bf: Vec3::X,
+                zero_axis_bf: Vec3::Y,
+                hinge_point_bf: Vec3::new(0.0, 0.30, -0.01),
+                face_normal_bf: Vec3::new(0.0, -0.45, -0.83939),
+                face_area: 2.0,
+                min_angle: -1.5,
+                max_angle: -0.005,
+                default_angle: -0.005,
+                restitution: 0.05,
+                inverse_mass: 0.2,
+                inv_inertia_diag: Vec3::ONE,
+                inertia_hinge_axis: 1.5,
+                spring_rate: 0.0,
+                damping: 0.0,
+                unlocked: false,
+                break_chain: false,
+                stop_spring: HingedStopSpringConfig {
+                    spring_type: 2,
+                    position: -1.05,
+                    stiffness: 2000.0,
+                    damping: 20.0,
+                    max_displacement: 0.07,
+                    span: 1.0,
+                },
+            },
+            _ => Self {
+                body_id: 3,
+                hinge_axis_rf: Vec3::X,
+                zero_axis_rf: Vec3::Y,
+                hinge_point_rf: Vec3::ZERO,
+                hinge_axis_bf: Vec3::X,
+                zero_axis_bf: Vec3::Y,
+                hinge_point_bf: Vec3::new(0.0, -0.30, 0.0),
+                face_normal_bf: Vec3::NEG_Z,
+                face_area: 0.05,
+                min_angle: -0.8,
+                max_angle: 0.2,
+                default_angle: 0.1,
+                restitution: 0.05,
+                inverse_mass: 0.2,
+                inv_inertia_diag: Vec3::ONE,
+                inertia_hinge_axis: 1.5,
+                spring_rate: 0.0,
+                damping: 0.0,
+                unlocked: true,
+                break_chain: true,
+                stop_spring: HingedStopSpringConfig {
+                    spring_type: 2,
+                    position: 0.05,
+                    stiffness: 9000.0,
+                    damping: 150.0,
+                    max_displacement: 0.5,
+                    span: 0.03,
+                },
+            },
+        }
+    }
+}
+
+/// Mounted body parameters parsed from `common.lsp` `MountedBody` (`CAR_BUMPER_F`, `CAR_BUMPER_B`,
+/// `CAR_WING`; `rbr_sse_non4gb:0x007cb834..0x007cb854`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MountedBodyConfig {
+    pub body_id: u32,
+    pub base_point_prf: Vec3,
+    pub inverse_mass: f32,
+    pub inv_inertia_diag: Vec3,
+}
+
+impl MountedBodyConfig {
+    #[must_use]
+    pub const fn default_for_id(body_id: u32, base_point_prf: Vec3) -> Self {
+        Self {
+            body_id,
+            base_point_prf,
+            inverse_mass: 0.2,
+            inv_inertia_diag: Vec3::ONE,
+        }
+    }
+}
+
 /// Complete merged car physics configuration ready for [`crate::VehicleSim`].
 #[derive(Debug, Clone)]
 pub struct CarPhysicsConfig {
@@ -1053,6 +1381,17 @@ pub struct CarPhysicsConfig {
     pub cog_vf: Vec3,
     /// Rigid-body chassis collision hull bounds in `_VF` space.
     pub chassis: ChassisBoundsConfig,
+    /// Optional compiled `.sgc` chunk `(16, 0)` `c_e_body` convex collision hull with embedded
+    /// `coll2.tga` (64-zone mechanical damage) & `coll.tga` (deform/panel) UV maps
+    /// (`HedgeHog3D.dll!0x1001ec90`, `rbr_sse_non4gb:0x004f9cd0`). When `None`, falls back to
+    /// the 20-probe `ChassisBoundsConfig` envelope.
+    pub chassis_hull: Option<Arc<ChassisHull>>,
+    /// 4 hinged body definitions (`[0=DoorLeft, 1=DoorRight, 2=Bonnet, 3=Exhaust]`,
+    /// `rbr_sse_non4gb:0x007caa40..0x007cac20`).
+    pub hinged_bodies: [HingedBodyConfig; 4],
+    /// 3 mounted body definitions (`[0=FrontBumper, 1=RearBumper, 2=RearWing]`,
+    /// `rbr_sse_non4gb:0x007cb834..0x007cb854`).
+    pub mounted_bodies: [MountedBodyConfig; 3],
     /// Effective wheel radius fallback from `CAR_ROOT`.
     pub eff_wheel_radius: f32,
     /// RBR `MaxSteeringLock` (steering turns each side) and signed `SteeringRackRatio` (m/turn).
@@ -2766,6 +3105,113 @@ impl CarPhysicsConfig {
             rear_wing_vf,
         };
 
+        let parse_hinged_body = |body_name: &str, body_id: u32| -> HingedBodyConfig {
+            let mut def = HingedBodyConfig::default_for_id(body_id);
+            let Some(b) = find_def("HingedBody", body_name) else {
+                return def;
+            };
+            let v3 = |k: &str, fb: Vec3| -> Vec3 {
+                b.field_vec3(k)
+                    .map(|v| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(fb)
+            };
+            let f = |k: &str, fb: f32| -> f32 {
+                b.field_f64(k)
+                    .map(|x| x as f32)
+                    .filter(|x| x.is_finite())
+                    .unwrap_or(fb)
+            };
+            def.hinge_axis_rf = v3("vecHingeAxis_RF", def.hinge_axis_rf).normalize_or(def.hinge_axis_rf);
+            def.zero_axis_rf = v3("vecZeroAxis_RF", def.zero_axis_rf).normalize_or(def.zero_axis_rf);
+            def.hinge_point_rf = v3("vecHingePoint_RF", def.hinge_point_rf);
+            def.hinge_axis_bf = v3("vecHingeAxis_BF", def.hinge_axis_bf).normalize_or(def.hinge_axis_bf);
+            def.zero_axis_bf = v3("vecZeroAxis_BF", def.zero_axis_bf).normalize_or(def.zero_axis_bf);
+            def.hinge_point_bf = v3("vecHingePoint_BF", def.hinge_point_bf);
+            def.face_normal_bf = v3("vecFaceNormal_BF", def.face_normal_bf);
+            def.face_area = f("FaceArea", def.face_area).max(0.0);
+            def.min_angle = f("HingeMinAngle", def.min_angle);
+            def.max_angle = f("HingeMaxAngle", def.max_angle).max(def.min_angle);
+            def.default_angle = f("HingeDefaultAngle", def.default_angle).clamp(def.min_angle, def.max_angle);
+            def.restitution = f("HingeRestitution", def.restitution).clamp(0.0, 1.0);
+            def.inverse_mass = f("InverseMass", def.inverse_mass).max(1.0e-4);
+            def.inv_inertia_diag = v3("vecLocalInverseInertiaDiagonal", def.inv_inertia_diag);
+            def.inertia_hinge_axis = f("InertiaHingeAxis", def.inertia_hinge_axis);
+            def.spring_rate = f("SpringRate", def.spring_rate).max(0.0);
+            def.damping = f("Damping", def.damping).max(0.0);
+            if let Some(u) = b.field_f64("Unlocked") {
+                def.unlocked = u != 0.0;
+            }
+            if let Some(bc) = b.field_f64("BreakChain") {
+                def.break_chain = bc != 0.0;
+            }
+            if let Some(id) = b.field_f64("BodyId") {
+                def.body_id = (id.round().max(0.0)) as u32;
+            }
+            if let Some(st) = b.field_f64("Spring0Type") {
+                def.stop_spring.spring_type = st.round().max(0.0) as u32;
+                def.stop_spring.position = b
+                    .field_f64("Spring0Pos")
+                    .or_else(|| b.field_f64("Spring0Position"))
+                    .map_or(def.stop_spring.position, |x| x as f32);
+                def.stop_spring.stiffness = b
+                    .field_f64("Spring0Stiff")
+                    .or_else(|| b.field_f64("Spring0Stiffness"))
+                    .map_or(def.stop_spring.stiffness, |x| (x as f32).max(0.0));
+                def.stop_spring.damping = b
+                    .field_f64("Spring0Damp")
+                    .or_else(|| b.field_f64("Spring0Damping"))
+                    .map_or(def.stop_spring.damping, |x| (x as f32).max(0.0));
+                def.stop_spring.max_displacement = b
+                    .field_f64("Spring0MaxDisp")
+                    .or_else(|| b.field_f64("Spring0MaxDisplacement"))
+                    .map_or(def.stop_spring.max_displacement, |x| (x as f32).max(0.0));
+                def.stop_spring.span = b
+                    .field_f64("Spring0Span")
+                    .map_or(def.stop_spring.span, |x| (x as f32).max(0.0));
+            }
+            def
+        };
+        let hinged_bodies = [
+            parse_hinged_body("CAR_DOOR_L", 0),
+            parse_hinged_body("CAR_DOOR_R", 1),
+            parse_hinged_body("CAR_BONNET", 2),
+            parse_hinged_body("CAR_EXHAUSTPIPE", 3),
+        ];
+
+        let parse_mounted_body = |body_name: &str, body_id: u32, fb_base: Vec3| -> MountedBodyConfig {
+            let mut def = MountedBodyConfig::default_for_id(body_id, fb_base);
+            if let Some(b) = find_def("MountedBody", body_name) {
+                if let Some(v) = b.field_vec3("vecBasePoint_PRF") {
+                    let pt = Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32);
+                    if pt.is_finite() {
+                        def.base_point_prf = pt;
+                    }
+                }
+                if let Some(im) = b.field_f64("InverseMass")
+                    && im.is_finite()
+                    && im > 0.0
+                {
+                    def.inverse_mass = im as f32;
+                }
+                if let Some(v) = b.field_vec3("vecLocalInverseInertiaDiagonal") {
+                    let d = Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32);
+                    if d.is_finite() {
+                        def.inv_inertia_diag = d;
+                    }
+                }
+                if let Some(id) = b.field_f64("BodyId") {
+                    def.body_id = id.round().max(0.0) as u32;
+                }
+            }
+            def
+        };
+        let mounted_bodies = [
+            parse_mounted_body("CAR_BUMPER_F", 0, front_bumper_vf),
+            parse_mounted_body("CAR_BUMPER_B", 1, rear_bumper_vf),
+            parse_mounted_body("CAR_WING", 2, rear_wing_vf),
+        ];
+
         let has_bs_ranges = drive.bumpstop_stiffness_min > 0.0
             && drive.bumpstop_stiffness_max >= drive.bumpstop_stiffness_min
             && drive.bumpstop_stiffness_step > 0.0
@@ -2790,6 +3236,9 @@ impl CarPhysicsConfig {
             inertia_diag,
             cog_vf,
             chassis,
+            chassis_hull: None,
+            hinged_bodies,
+            mounted_bodies,
             eff_wheel_radius,
             max_steering_lock,
             steering_rack_ratio,
@@ -2817,6 +3266,35 @@ impl CarPhysicsConfig {
         };
         cfg.recompute_steering_calibration();
         Ok(cfg)
+    }
+
+    /// Loads and attaches the car's `c_e_body` chunk `(16, 0)` [`ChassisHull`] from raw `.sgc`
+    /// bytes, returning `true` on success.
+    pub fn attach_sgc_collision_hull_bytes(&mut self, sgc_bytes: &[u8]) -> bool {
+        if let Some(hull) = ChassisHull::from_sgc_bytes(sgc_bytes) {
+            self.chassis_hull = Some(Arc::new(hull));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Loads and attaches the car's `c_e_body` chunk `(16, 0)` [`ChassisHull`] from a `.sgc` path
+    /// on disk (or VFS fallback), returning `true` on success.
+    pub fn attach_sgc_collision_hull_from_game_root(
+        &mut self,
+        game_root: &Path,
+        vfs: &RbrVfs,
+        car_sgc: &str,
+    ) -> bool {
+        let disk_path = game_root.join(car_sgc);
+        if let Ok(bytes) = fs::read(&disk_path) {
+            return self.attach_sgc_collision_hull_bytes(&bytes);
+        }
+        if let Ok(bytes) = vfs.read(car_sgc) {
+            return self.attach_sgc_collision_hull_bytes(&bytes);
+        }
+        false
     }
 }
 
@@ -3290,17 +3768,42 @@ fn parse_engine(
         .map(|v| v.clamp(50.0, 5_000.0));
 
     // 1. Prefer NGP arbitrary 16-knot torque curve (`Tq_00_RPM_NGP`..`Tq_15_RPM_NGP` + `Tq_00_NGP`..`Tq_15_NGP`).
+    //    Exact `NGP.dll!0x1004af92..0x1004afef`:
+    //    - All 16 raw `(omega_rad_s, norm_tq)` knots populate `[def + 0x2244]` (`volumetric_efficiency_lut`).
+    //    - Knots with `i > 0 && Tq_i_NGP <= 0.0` are SKIPPED from `torque_curve` (`0x1004afb2..0x1004afc0`),
+    //      preventing trailing 0.0 knots from collapsing top-end torque (e.g. Citroen DS3 R3-MAX at 6800 RPM).
+    const RAD_S_PER_RPM: f32 = std::f32::consts::TAU / 60.0;
+    let mut volumetric_efficiency_lut = DEFAULT_VOLUMETRIC_EFFICIENCY_LUT;
     let mut curve: Vec<(f32, f32)> = Vec::new();
     if let Some(peak_tq) = max_torque_ngp {
-        for i in 0..16 {
+        let mut raw_ve_count = 0usize;
+        for (i, ve_slot) in volumetric_efficiency_lut.iter_mut().enumerate() {
             let rpm_key = format!("Tq_{i:02}_RPM_NGP");
             let tq_key = format!("Tq_{i:02}_NGP");
             if let (Some(r), Some(t)) = (
                 f64_eng(&rpm_key).and_then(finite_f32),
                 f64_eng(&tq_key).and_then(finite_f32),
             ) {
+                let r_clamped = r.clamp(0.0, 25_000.0);
+                let norm_ve = if t <= 2.5 {
+                    t.clamp(0.0, 2.5)
+                } else {
+                    (t / peak_tq.max(1.0)).clamp(0.0, 2.5)
+                };
+                *ve_slot = (r_clamped * RAD_S_PER_RPM, norm_ve);
+                raw_ve_count += 1;
+                // `NGP.dll!0x1004afb2..0x1004afc0`: skip `i > 0 && Tq_i_NGP <= 0.0`.
+                if i > 0 && t <= 0.0 {
+                    continue;
+                }
                 let t_nm = if t <= 2.5 { t * peak_tq } else { t };
-                curve.push((r.clamp(0.0, 25_000.0), t_nm.clamp(0.0, 5_000.0)));
+                curve.push((r_clamped, t_nm.clamp(0.0, 5_000.0)));
+            }
+        }
+        if raw_ve_count > 0 && raw_ve_count < 16 {
+            let last = volumetric_efficiency_lut[raw_ve_count - 1];
+            for slot in &mut volumetric_efficiency_lut[raw_ve_count..] {
+                *slot = last;
             }
         }
     }
@@ -3320,21 +3823,26 @@ fn parse_engine(
     }
 
     // 3. Fallback: stock RBR volumetric-efficiency curve `VE00..VE15` scaled to rally peak torque.
+    let mut stock_ve_raw = Vec::new();
+    let mut stock_max_ve = 0.0f32;
+    for i in 0..16 {
+        if let Some(ve) = f64_eng(&format!("VE{i:02}")).and_then(finite_f32) {
+            let v = ve.clamp(0.0, 10_000.0);
+            stock_max_ve = stock_max_ve.max(v);
+            stock_ve_raw.push((i, i as f32 * (rpm_limit / 14.0), v));
+        }
+    }
+    if max_torque_ngp.is_none() && stock_max_ve > 0.01 {
+        for &(i, r, v) in &stock_ve_raw {
+            volumetric_efficiency_lut[i] = (r * RAD_S_PER_RPM, (v / stock_max_ve).clamp(0.0, 1.5));
+        }
+    }
     if curve.len() < 4 {
         curve.clear();
         let stock_peak = max_torque_ngp.unwrap_or(500.0);
-        let mut max_ve = 0.0f32;
-        let mut raw = Vec::new();
-        for i in 0..16 {
-            if let Some(ve) = f64_eng(&format!("VE{i:02}")).and_then(finite_f32) {
-                let v = ve.clamp(0.0, 10_000.0);
-                max_ve = max_ve.max(v);
-                raw.push((i as f32 * (rpm_limit / 14.0), v));
-            }
-        }
-        if max_ve > 0.01 {
-            for (r, v) in raw {
-                curve.push((r, (v / max_ve) * stock_peak));
+        if stock_max_ve > 0.01 {
+            for &(_, r, v) in &stock_ve_raw {
+                curve.push((r, (v / stock_max_ve) * stock_peak));
             }
         } else {
             curve = vec![
@@ -3343,7 +3851,6 @@ fn parse_engine(
                 (4000.0, 480.0),
                 (6000.0, 420.0),
                 (rpm_limit, 300.0),
-                (rpm_limit + 300.0, 0.0),
             ];
         }
     }
@@ -3382,7 +3889,13 @@ fn parse_engine(
     let is_ngp_engine = engine_type_ngp.is_some_and(|bits| (bits & 2) != 0);
     let is_turbo = match engine_type_ngp {
         Some(bits) => (bits & 1) != 0,
-        None => f64_eng("Turbo").is_some_and(|v| v.is_finite() && v.abs() > 0.5),
+        None => match f64_eng("Turbo") {
+            Some(v) => v.is_finite() && v.abs() > 0.5,
+            // `CEngine::CDef::ctor` (`rbr_sse_non4gb:0x0050f2b9`) defaults `Turbo = 1` on stock cars
+            // with an `Engine` block omitting `Turbo` (`c_xsara`, `h_accent`, `m_lancer`, `s_i2000`,
+            // `s_i2003`, `t_coroll`); bare synthetic `("((\"PhysicsEngine\"))")` test docs stay NA.
+            None => engine_common.is_some() || engine_surf.is_some(),
+        },
     };
     let engine_features_ngp = engine_setup
         .and_then(|b| b.field_f64("Features_NGP"))
@@ -3494,8 +4007,78 @@ fn parse_engine(
             .map_or(th_def.friction_loss_temp_k, |v| v.clamp(340.0, 460.0)),
     };
 
+    let turbo_def = TurboConfig::default();
+    let mut turbine_backpressure_lut = turbo_def.turbine_backpressure_lut;
+    for (i, slot) in turbine_backpressure_lut.iter_mut().enumerate() {
+        if let Some(p) = f64_eng(&format!("TurboTurbineBackPressure_{i:02}"))
+            .or_else(|| f64_eng(&format!("TurboTurbineBackPressure{i:02}")))
+            .and_then(finite_f32)
+            && p > 0.0
+        {
+            slot.1 = p.clamp(50_000.0, 800_000.0);
+        }
+    }
+    let turbo = TurboConfig {
+        inertia_kg_m2: f64_eng("TurboInertia_NGP")
+            .or_else(|| f64_eng("TurboInertia"))
+            .and_then(finite_f32)
+            .filter(|&v| v > 0.0)
+            .map_or(turbo_def.inertia_kg_m2, |v| v.clamp(1.0e-5, 0.1)),
+        friction_linear: f64_eng("TurboLinearFrictionFactor_NGP")
+            .and_then(finite_f32)
+            .filter(|&v| v >= 0.0)
+            .unwrap_or(turbo_def.friction_linear),
+        friction_square: f64_eng("TurboSquareFrictionFactor_NGP")
+            .and_then(finite_f32)
+            .filter(|&v| v >= 0.0)
+            .unwrap_or(turbo_def.friction_square),
+        compressor_coeff: f64_eng("TurboCompressorCoefficient_NGP")
+            .and_then(finite_f32)
+            .filter(|&v| v > 0.0)
+            .map_or(turbo_def.compressor_coeff, |v| v.clamp(0.1, 10.0)),
+        turbine_coeff: f64_eng("TurboTurbineCoefficient_NGP")
+            .and_then(finite_f32)
+            .filter(|&v| v > 0.0)
+            .map_or(turbo_def.turbine_coeff, |v| v.clamp(0.1, 10.0)),
+        bov_min_pressure_pa: f64_eng("TurboMinBlowOffPressure_NGP")
+            .and_then(finite_f32)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(turbo_def.bov_min_pressure_pa),
+        bov_max_pressure_pa: f64_eng("TurboMaxBlowOffPressure_NGP")
+            .and_then(finite_f32)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(turbo_def.bov_max_pressure_pa),
+        bov_coeff: f64_eng("TurboBlowOffCoefficient_NGP")
+            .and_then(finite_f32)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(turbo_def.bov_coeff),
+        wg_min_delta_pa: f64_eng("TurboMinWasteGatePressure_NGP")
+            .and_then(finite_f32)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(turbo_def.wg_min_delta_pa),
+        wg_max_delta_pa: f64_eng("TurboMaxWasteGatePressure_NGP")
+            .and_then(finite_f32)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(turbo_def.wg_max_delta_pa),
+        wg_coeff: f64_eng("TurboWasteGateCoefficient_NGP")
+            .and_then(finite_f32)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(turbo_def.wg_coeff),
+        hosing_damage_loss_coeff: f64_eng("TurboHosingDamageLossCoefficient_NGP")
+            .and_then(finite_f32)
+            .filter(|&v| v >= 0.0)
+            .unwrap_or(turbo_def.hosing_damage_loss_coeff),
+        inlet_pipe_air_flow_coeff: f64_eng("InletPipeAirFlowCoefficient_NGP")
+            .and_then(finite_f32)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(turbo_def.inlet_pipe_air_flow_coeff),
+        turbine_backpressure_lut,
+    };
+
     EngineConfig {
         torque_curve: curve,
+        volumetric_efficiency_lut,
+        turbo,
         idle_rpm,
         rpm_limit,
         max_torque_nm,
@@ -4265,15 +4848,18 @@ fn parse_wheel(
             corner_ranges.wheel_axis_inclination.max,
         );
     }
-    let pos_off_ngp = w_def
+    // Exact `ngp_dll:0x1005fd30` + `0x1005f770` + `0x10041fe0`: `vecPosOffset_NGP` is VISUAL-ONLY
+    // with `.z` explicitly zeroed (`0x1002e8d0(0.0f)`); NEVER add it to physics `hub_xy_vf`!
+    let visual_pos_offset_ngp_vf = w_def
         .and_then(|b| b.field_vec3("vecPosOffset_NGP"))
-        .map(|v| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32))
+        .map(|v| Vec3::new(v[0] as f32, v[1] as f32, 0.0))
+        .filter(|v| v.is_finite())
         .unwrap_or(Vec3::ZERO);
 
     let (hub_x, hub_y) = if let Some(jm) = joint_mount {
         let outer_x = jm.x - wishbone_sign * wishbone_len;
-        let x = outer_x + sign_x * hub_sf.x.abs() + pos_off_ngp.x;
-        let y = jm.y + pos_off_ngp.y;
+        let x = outer_x + sign_x * hub_sf.x.abs();
+        let y = jm.y;
         (x, y)
     } else {
         (top_mount_vf.x + sign_x * 0.22, top_mount_vf.y)
@@ -4643,6 +5229,7 @@ fn parse_wheel(
         strut_dim_z,
         strut_platform_height: platform_height,
         hub_xy_vf: [hub_x, hub_y],
+        visual_pos_offset_ngp_vf,
         static_hub_z_vf,
         droop_strut_len: 0.45,
         max_travel,

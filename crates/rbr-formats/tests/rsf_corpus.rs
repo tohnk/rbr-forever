@@ -284,6 +284,44 @@ fn sweep_all_108_cars_sgc_and_cars_ini() {
         let scene = SgcScene::parse(&data)
             .unwrap_or_else(|e| panic!("SGC full scene parse failed for {}: {e}", p.display()));
         assert_eq!(scene.meshes.len(), sgc.meshes.len());
+        let body_col = scene
+            .body_collision_mesh()
+            .unwrap_or_else(|| panic!("missing c_e_body chunk (16, 0) in {}", p.display()));
+        assert!(
+            !body_col.vertices.is_empty() && body_col.vertices.len() <= 30,
+            "unexpected c_e_body vertex count {} in {}",
+            body_col.vertices.len(),
+            p.display()
+        );
+        assert!(
+            !body_col.faces.is_empty() && body_col.faces.len() <= 56,
+            "unexpected c_e_body face count {} in {}",
+            body_col.faces.len(),
+            p.display()
+        );
+        let dmg_map = body_col
+            .damage_map
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing damage_map in {}", p.display()));
+        let def_map = body_col
+            .deform_map
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing deform_map in {}", p.display()));
+        assert!(dmg_map.width > 0 && dmg_map.data.len() == (dmg_map.width * dmg_map.width) as usize);
+        assert!(def_map.width > 0 && def_map.data.len() == (def_map.width * def_map.width) as usize);
+        let phys_verts = body_col.transformed_vertices_phys();
+        for v in &phys_verts {
+            assert!(
+                v[0].is_finite() && v[1].is_finite() && v[2].is_finite(),
+                "non-finite c_e_body vertex in {}",
+                p.display()
+            );
+            assert!(
+                v[0].abs() <= 1.5 && v[1] >= -4.5 && v[1] <= 2.5 && v[2] >= -0.5 && v[2] <= 2.5,
+                "out-of-envelope c_e_body _VF vertex {v:?} in {}",
+                p.display()
+            );
+        }
         let world_mats = scene.compute_mesh_world_matrices();
         assert_eq!(world_mats.len(), scene.meshes.len());
         for m in &scene.meshes {

@@ -22,11 +22,11 @@
 use std::collections::BTreeSet;
 
 use glam::{DQuat, DVec3, Mat4, Quat, Vec2, Vec3};
-use rbr_formats::sgc::SgcDetachablePanelKind;
+use rbr_formats::sgc::{SgcCollisionMesh, SgcDetachablePanelKind, SgcScene};
 
 use crate::body_to_render_mat4;
 use crate::car_config::ChassisBoundsConfig;
-use crate::collision::{CollisionObjectKind, StageCollision};
+use crate::collision::{CollisionObjectKind, SURFACE_FLAG_BENDABLE, StageCollision};
 use crate::drivetrain::VehicleDamageState;
 
 /// Maximum concurrent 6-DOF tumbling breakable props and detached car panels (`MAX_DYNAMIC_PROPS`).
@@ -322,8 +322,629 @@ pub struct ChassisProbe {
     pub zone: DamageZone,
 }
 
+/// Retail `0x004f9cd0` runtime hull vertex slot cap (`<= 32`; 108/108 cars have `14..=22`).
+pub const MAX_HULL_VERTICES: usize = 32;
+/// Retail `0x004f9cd0` runtime hull face cap (`0x38 = 56`; 108/108 cars have `24..=32`).
+pub const MAX_HULL_FACES: usize = 56;
+/// Retail `0x004f7140` runtime hull edge table cap (`0x54 = 84`).
+pub const MAX_HULL_EDGES: usize = 84;
+/// Retail `0x004fa572` coplanar edge pruning cosine threshold (`cos(10°) = cos(0.174532935 rad)`).
+pub const COPLANAR_EDGE_COS_THRESH: f32 = 0.984_807_7;
+/// Retail `0x00737b90` UV byte normalization reciprocal (`1.0 / 256.0`).
+pub const HULL_UV_INV_256: f32 = 1.0 / 256.0;
+/// Retail `0x00738294` interior damage raycast anchor `(0, 0, 0.35)` in `_VF` (`0x004e6000`).
+pub const DAMAGE_LOOKUP_ANCHOR_VF: Vec3 = Vec3::new(0.0, 0.0, 0.35);
+/// Retail `0x0072ad94` initial `min_toi` sentinel (`2.0f`).
+pub const TOI_INIT_SENTINEL: f32 = 2.0;
+/// Retail `0x0072e954` maximum valid TOI triggering rollback (`1.1f`).
+pub const TOI_MAX_VALID: f32 = 1.1;
+/// Retail `0x0072b068` due-event TOI grouping window (`0.1f`, `0x004fca20`).
+pub const TOI_DUE_WINDOW: f32 = 0.1;
+
+/// Exact handoff payload from chassis collision / `.sgc` UV lookup (`0x004e6000` / `0x004e6100`
+/// / `0x0052a0e0`) into the 64-zone `CarDamageHandler::apply_impact` (`0x004f12a0`).
+///
+/// Provenance: rbr_sse_non4gb:0x004e6000, rbr_sse_non4gb:0x004e6100, rbr_sse_non4gb:0x0052a0e0
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChassisImpactEvent {
+    /// Primary 64-zone mechanical/component damage zone ID from `coll2.tga` (`hull+0x688`, `arg1`/`eax`).
+    /// Retail treats `0` or `>= 64` as no-op (`0x004f1327..0x004f132c`).
+    pub damage_zone_id: u8,
+    /// Visual deform / panel / linked-component zone ID from `coll.tga` (`hull+0x689`, `arg2`/`ebx`).
+    /// Retail treats `0` or `>= 64` as no-op (`0x004f12d1..0x004f12d8`).
+    pub deform_zone_id: u8,
+    /// Solved normal contact impulse magnitude in N·s (`arg4`).
+    pub impulse_ns: f32,
+    /// Impact point in car-local `_VF` coordinates (`+X` left, `-Y` forward, `+Z` up).
+    pub local_pos: Vec3,
+    /// World-space outward contact normal pointing into the car body.
+    pub normal: Vec3,
+    /// World-space contact point (`arg7`).
+    pub world_pos: Vec3,
+    /// Dominant resolved surface material ID (`arg3`, `blend < 0.5 ? mat0 : mat1`).
+    pub surface_material_id: u8,
+    /// Legacy coarse [`DamageZone`] classification (for wheel-corner puncture & fallback paths).
+    pub legacy_zone: DamageZone,
+}
+
+/// One triangle face of a compiled [`ChassisHull`] (`rbr_sse_non4gb:0x004f9cd0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChassisHullFace {
+    pub v: [u8; 3],
+    pub uv: [u8; 3],
+    pub normal_vf: Vec3,
+    pub plane_d: f32,
+}
+
+/// One non-coplanar hull edge of a compiled [`ChassisHull`] (`rbr_sse_non4gb:0x004f7140`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChassisHullEdge {
+    pub v: [u8; 2],
+    pub uv: [u8; 2],
+    pub f: [u8; 2],
+}
+
+/// Result of raycasting a car-local `_VF` segment against [`ChassisHull`] (`rbr_sse_non4gb:0x004f8280`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullRayHit {
+    pub t: f32,
+    pub pos_vf: Vec3,
+    pub normal_vf: Vec3,
+    pub face_idx: usize,
+    /// Primary 64-zone mechanical damage node ID from `coll2.tga` (`hull+0x688`).
+    pub damage_zone_id: u8,
+    /// Visual deform / panel zone ID from `coll.tga` (`hull+0x689`).
+    pub deform_zone_id: u8,
+}
+
+/// World-transformed snapshot of a [`ChassisHull`] (`rbr_sse_non4gb:0x004f6610`).
+#[derive(Debug, Clone)]
+pub struct WorldChassisHull {
+    pub vertices_world: Vec<Vec3>,
+    pub center_world: Vec3,
+    pub aabb_min: Vec3,
+    pub aabb_max: Vec3,
+}
+
+/// Compiled runtime convex chassis collision hull built from `.sgc` chunk `(16, 0)` `c_e_body`
+/// with embedded `coll2.tga` (64-zone mechanical damage) and `coll.tga` (deform/panel) UV maps.
+///
+/// Provenance: hedgehog3d_dll:0x1001ec90, rbr_sse_non4gb:0x004f9cd0, rbr_sse_non4gb:0x004f7140,
+/// rbr_sse_non4gb:0x004f6610, rbr_sse_non4gb:0x004e0950, rbr_sse_non4gb:0x004e0840,
+/// rbr_sse_non4gb:0x004f7fe0, rbr_sse_non4gb:0x004f8280, rbr_sse_non4gb:0x004f8560,
+/// rbr_sse_non4gb:0x004f8850, rbr_sse_non4gb:0x004e6000, ngp_dll:0x1002e6e0, ngp_dll:0x1002e670
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChassisHull {
+    pub vertices_vf: Vec<Vec3>,
+    pub aabb_min_vf: Vec3,
+    pub aabb_max_vf: Vec3,
+    pub center_vf: Vec3,
+    pub half_extents_vf: Vec3,
+    pub faces: Vec<ChassisHullFace>,
+    pub edges: Vec<ChassisHullEdge>,
+    /// Quantized `(u, v)` bytes `(uv * 255.0).clamp(0.0, 255.0) as u8` (`HedgeHog3D.dll!0x1001ef30`).
+    pub uv_bytes: Vec<[u8; 2]>,
+    /// First UV index assigned to each vertex (`hull+0x690`, `0x004e0950`).
+    pub vertex_to_uv: Vec<u8>,
+    /// Map 1 width (`coll2.tga`, `hull+0x404`, `256` on 108/108 cars).
+    pub damage_map_w: u16,
+    /// Map 1 bytes (`coll2.tga`, `hull+0x408` -> `hull+0x688` = primary 64-zone mechanical damage ID).
+    pub damage_map: Vec<u8>,
+    /// Map 2 width (`coll.tga`, `hull+0x406`, `32` on 106/108 cars).
+    pub deform_map_w: u16,
+    /// Map 2 bytes (`coll.tga`, `hull+0x40c` -> `hull+0x689` = deform / panel zone ID).
+    pub deform_map: Vec<u8>,
+}
+
+impl ChassisHull {
+    /// Compiles a runtime [`ChassisHull`] from a parsed `.sgc` chunk `(16, 0)` collision mesh,
+    /// applying `NodeTM * ObjectOffset`, `(x, y, z) -> (x, z, y)` `_VF` swap, `u8` UV quantization,
+    /// face packing (`<= 56`), edge adjacency construction (`<= 84`), and `10°` coplanar edge pruning.
+    ///
+    /// Provenance: hedgehog3d_dll:0x1001ec90, rbr_sse_non4gb:0x004f9cd0, rbr_sse_non4gb:0x004f7140
+    #[must_use]
+    pub fn from_sgc(mesh: &SgcCollisionMesh) -> Option<Self> {
+        let raw_verts = mesh.transformed_vertices_phys();
+        if raw_verts.is_empty() || mesh.faces.is_empty() {
+            return None;
+        }
+        let vc = raw_verts.len().min(MAX_HULL_VERTICES);
+        let mut vertices_vf = Vec::with_capacity(vc);
+        let mut aabb_min_vf = Vec3::splat(f32::INFINITY);
+        let mut aabb_max_vf = Vec3::splat(f32::NEG_INFINITY);
+        for &p in &raw_verts[..vc] {
+            let v = Vec3::from(p);
+            if !v.is_finite() {
+                return None;
+            }
+            aabb_min_vf = aabb_min_vf.min(v);
+            aabb_max_vf = aabb_max_vf.max(v);
+            vertices_vf.push(v);
+        }
+        let center_vf = (aabb_min_vf + aabb_max_vf) * 0.5;
+        let half_extents_vf = (aabb_max_vf - aabb_min_vf) * 0.5;
+
+        // Quantize UVs to `[0, 255]` (`HedgeHog3D.dll!0x1001ef30`, safely clamping out-of-range
+        // raw floats such as `-0.0027` or `1.0003` present on 106/108 shipped cars).
+        let uv_cap = mesh.uvs.len().min(256);
+        let mut uv_bytes = Vec::with_capacity(uv_cap.max(1));
+        if uv_cap == 0 {
+            uv_bytes.push([0, 0]);
+        } else {
+            for &uv in &mesh.uvs[..uv_cap] {
+                let ub = if uv[0].is_finite() {
+                    (uv[0] * 255.0).clamp(0.0, 255.0) as u8
+                } else {
+                    0
+                };
+                let vb = if uv[1].is_finite() {
+                    (uv[1] * 255.0).clamp(0.0, 255.0) as u8
+                } else {
+                    0
+                };
+                uv_bytes.push([ub, vb]);
+            }
+        }
+
+        let mut vertex_to_uv = vec![0u8; vc];
+        let mut vertex_uv_set = vec![false; vc];
+        let mut faces = Vec::with_capacity(mesh.faces.len().min(MAX_HULL_FACES));
+
+        for f in &mesh.faces {
+            if faces.len() >= MAX_HULL_FACES {
+                break;
+            }
+            let [i0, i1, i2] = f.vertices;
+            if i0 as usize >= vc || i1 as usize >= vc || i2 as usize >= vc {
+                continue;
+            }
+            let v0 = vertices_vf[i0 as usize];
+            let v1 = vertices_vf[i1 as usize];
+            let v2 = vertices_vf[i2 as usize];
+            let Some(normal_vf) = (v1 - v0).cross(v2 - v0).try_normalize() else {
+                continue;
+            };
+            let u0 = (f.uvs[0] as usize).min(uv_bytes.len() - 1) as u8;
+            let u1 = (f.uvs[1] as usize).min(uv_bytes.len() - 1) as u8;
+            let u2 = (f.uvs[2] as usize).min(uv_bytes.len() - 1) as u8;
+            for &(vi, ui) in &[(i0 as usize, u0), (i1 as usize, u1), (i2 as usize, u2)] {
+                if !vertex_uv_set[vi] {
+                    vertex_to_uv[vi] = ui;
+                    vertex_uv_set[vi] = true;
+                }
+            }
+            faces.push(ChassisHullFace {
+                v: [i0 as u8, i1 as u8, i2 as u8],
+                uv: [u0, u1, u2],
+                normal_vf,
+                plane_d: normal_vf.dot(v0),
+            });
+        }
+        if faces.is_empty() {
+            return None;
+        }
+
+        // Build edge adjacency table (`0x004f7140`) in deterministic face order and prune interior
+        // coplanar edges (`dot(n0, n1) > cos(10°)`, `0x004fa572..0x004fa675`).
+        let mut raw_edges: Vec<ChassisHullEdge> = Vec::with_capacity(MAX_HULL_EDGES);
+        for (fi, face) in faces.iter().enumerate() {
+            let fi_u8 = fi as u8;
+            let pairs = [
+                (face.v[0], face.v[1], face.uv[0], face.uv[1]),
+                (face.v[1], face.v[2], face.uv[1], face.uv[2]),
+                (face.v[2], face.v[0], face.uv[2], face.uv[0]),
+            ];
+            for (va, vb, ua, ub) in pairs {
+                if let Some(existing) = raw_edges
+                    .iter_mut()
+                    .find(|e| (e.v[0] == va && e.v[1] == vb) || (e.v[0] == vb && e.v[1] == va))
+                {
+                    if existing.f[1] == u8::MAX {
+                        existing.f[1] = fi_u8;
+                    }
+                } else {
+                    raw_edges.push(ChassisHullEdge {
+                        v: [va, vb],
+                        uv: [ua, ub],
+                        f: [fi_u8, u8::MAX],
+                    });
+                }
+            }
+        }
+        let mut edges = Vec::with_capacity(raw_edges.len().min(MAX_HULL_EDGES));
+        for e in raw_edges {
+            if edges.len() >= MAX_HULL_EDGES {
+                break;
+            }
+            if e.f[1] != u8::MAX {
+                let n0 = faces[e.f[0] as usize].normal_vf;
+                let n1 = faces[e.f[1] as usize].normal_vf;
+                if n0.dot(n1) > COPLANAR_EDGE_COS_THRESH {
+                    continue;
+                }
+            }
+            edges.push(e);
+        }
+
+        let (damage_map_w, damage_map) = match &mesh.damage_map {
+            Some(m) if m.width > 0 && m.data.len() == (m.width as usize) * (m.width as usize) => {
+                (m.width as u16, m.data.clone())
+            }
+            _ => (0, Vec::new()),
+        };
+        let (deform_map_w, deform_map) = match &mesh.deform_map {
+            Some(m) if m.width > 0 && m.data.len() == (m.width as usize) * (m.width as usize) => {
+                (m.width as u16, m.data.clone())
+            }
+            _ => (0, Vec::new()),
+        };
+
+        Some(Self {
+            vertices_vf,
+            aabb_min_vf,
+            aabb_max_vf,
+            center_vf,
+            half_extents_vf,
+            faces,
+            edges,
+            uv_bytes,
+            vertex_to_uv,
+            damage_map_w,
+            damage_map,
+            deform_map_w,
+            deform_map,
+        })
+    }
+
+    /// Parses `.sgc` bytes and compiles the car's `c_e_body` [`ChassisHull`] if present.
+    #[must_use]
+    pub fn from_sgc_bytes(data: &[u8]) -> Option<Self> {
+        let scene = SgcScene::parse(data).ok()?;
+        let body = scene.body_collision_mesh()?;
+        Self::from_sgc(body)
+    }
+
+    /// Transforms this hull into world physics RH Z-up space (`rbr_sse_non4gb:0x004f6610`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004f6610
+    #[must_use]
+    pub fn transform_to_world(&self, car_origin: Vec3, rot: Quat) -> WorldChassisHull {
+        let mut vertices_world = Vec::with_capacity(self.vertices_vf.len());
+        let mut aabb_min = Vec3::splat(f32::INFINITY);
+        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
+        for &v in &self.vertices_vf {
+            let w = car_origin + rot * v;
+            aabb_min = aabb_min.min(w);
+            aabb_max = aabb_max.max(w);
+            vertices_world.push(w);
+        }
+        let center_world = car_origin + rot * self.center_vf;
+        WorldChassisHull {
+            vertices_world,
+            center_world,
+            aabb_min,
+            aabb_max,
+        }
+    }
+
+    /// Samples both embedded byte lookup textures (`coll2.tga` -> `damage_zone_id`, `coll.tga` ->
+    /// `deform_zone_id`) using retail's exact `1/256` point-sample equation (`[0x00737b90]`).
+    ///
+    /// Returns `(damage_zone_id, deform_zone_id)`. Values `>= 64` (such as `Clio_R3`'s `244`/`247`)
+    /// are returned verbatim here and safely ignored by the `zone > 0 && zone < 64` guard in
+    /// `CarDamageHandler::apply_impact` (`0x004f12a0`).
+    #[must_use]
+    pub fn sample_zone_maps(&self, u_byte_f: f32, v_byte_f: f32) -> (u8, u8) {
+        if !u_byte_f.is_finite() || !v_byte_f.is_finite() {
+            return (0, 0);
+        }
+        let u = (u_byte_f * HULL_UV_INV_256).clamp(0.0, 255.0 * HULL_UV_INV_256);
+        let v = (v_byte_f * HULL_UV_INV_256).clamp(0.0, 255.0 * HULL_UV_INV_256);
+
+        let damage_zone = if self.damage_map_w > 0 && !self.damage_map.is_empty() {
+            let w = usize::from(self.damage_map_w);
+            let ix = ((u * w as f32) as usize).min(w - 1);
+            let iy = ((v * w as f32) as usize).min(w - 1);
+            self.damage_map.get(iy * w + ix).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let deform_zone = if self.deform_map_w > 0 && !self.deform_map.is_empty() {
+            let w = usize::from(self.deform_map_w);
+            let ix = ((u * w as f32) as usize).min(w - 1);
+            let iy = ((v * w as f32) as usize).min(w - 1);
+            self.deform_map.get(iy * w + ix).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        (damage_zone, deform_zone)
+    }
+
+    /// Retail `rbr_sse_non4gb:0x004e0950` (`rbr_ksh_hull_vertex_uv_lookup`): looks up
+    /// `(damage_zone_id, deform_zone_id)` at vertex index `v_idx`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004e0950
+    #[must_use]
+    pub fn lookup_vertex_zones(&self, v_idx: usize) -> (u8, u8) {
+        let Some(&uv_idx) = self.vertex_to_uv.get(v_idx) else {
+            return (0, 0);
+        };
+        let Some(&uv) = self.uv_bytes.get(usize::from(uv_idx)) else {
+            return (0, 0);
+        };
+        self.sample_zone_maps(f32::from(uv[0]), f32::from(uv[1]))
+    }
+
+    /// Retail `rbr_sse_non4gb:0x004e0840` (`rbr_ksh_hull_interp_edge_uv`): interpolates quantized
+    /// UVs along `edges[edge_idx]` with parameter `t ∈ [0, 1]` (`t = 0` at `v1`, `t = 1` at `v0`,
+    /// matching retail `(1 - t) * uv(v1) + t * uv(v0)`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004e0840
+    #[must_use]
+    pub fn lookup_edge_zones(&self, edge_idx: usize, t: f32) -> (u8, u8) {
+        let Some(edge) = self.edges.get(edge_idx) else {
+            return (0, 0);
+        };
+        let uv0 = self
+            .uv_bytes
+            .get(usize::from(edge.uv[0]))
+            .copied()
+            .unwrap_or([0, 0]);
+        let uv1 = self
+            .uv_bytes
+            .get(usize::from(edge.uv[1]))
+            .copied()
+            .unwrap_or([0, 0]);
+        let t_c = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        let inv_t = 1.0 - t_c;
+        let u = inv_t * f32::from(uv1[0]) + t_c * f32::from(uv0[0]);
+        let v = inv_t * f32::from(uv1[1]) + t_c * f32::from(uv0[1]);
+        self.sample_zone_maps(u, v)
+    }
+
+    /// Retail `rbr_sse_non4gb:0x004f8560` (`rbr_damage_mesh_uv_project`) with NGP 7.5 live clamp
+    /// (`ngp_dll:0x1002e6e0`, `0x1002e670`): clamps `|hit_vf - v1| <= edge_len` so `t ∈ [0, 1]`
+    /// never reads out-of-bounds in `coll.tga` / `coll2.tga`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004f8560, ngp_dll:0x1002e6e0, ngp_dll:0x1002e670
+    #[must_use]
+    pub fn project_edge_uv(&self, edge_idx: usize, hit_vf: Vec3) -> (u8, u8) {
+        let Some(edge) = self.edges.get(edge_idx) else {
+            return (0, 0);
+        };
+        let v0 = self.vertices_vf[usize::from(edge.v[0])];
+        let v1 = self.vertices_vf[usize::from(edge.v[1])];
+        let edge_len = (v1 - v0).length();
+        if !edge_len.is_finite() || edge_len <= 1.0e-6 || !hit_vf.is_finite() {
+            return self.lookup_vertex_zones(usize::from(edge.v[0]));
+        }
+        // Exact NGP `0x1002e6e0` / `0x1002e670`: `min(sqrt_f64(|hit - v1|^2) as f32, edge_len)`.
+        let diff = (hit_vf - v1).as_dvec3();
+        let hit_dist = (diff.length_squared().sqrt() as f32).min(edge_len);
+        let t = (hit_dist / edge_len).clamp(0.0, 1.0);
+        self.lookup_edge_zones(edge_idx, t)
+    }
+
+    /// Retail `rbr_sse_non4gb:0x004f7fe0` (`rbr_ksh_hull_point_in_face_barycentric`): computes
+    /// barycentric coordinates `(b0, b1, b2)` of `pt_vf` projected onto `faces[face_idx]`,
+    /// returning `Some` iff `pt_vf` lies inside the triangle.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004f7fe0
+    #[must_use]
+    pub fn point_in_face_barycentric(&self, face_idx: usize, pt_vf: Vec3) -> Option<(f32, f32, f32)> {
+        let face = self.faces.get(face_idx)?;
+        if !pt_vf.is_finite() {
+            return None;
+        }
+        let v0 = self.vertices_vf[usize::from(face.v[0])];
+        let v1 = self.vertices_vf[usize::from(face.v[1])];
+        let v2 = self.vertices_vf[usize::from(face.v[2])];
+        let e0 = v1 - v0;
+        let e1 = v2 - v0;
+        let vp = pt_vf - v0;
+        let d00 = e0.dot(e0);
+        let d01 = e0.dot(e1);
+        let d11 = e1.dot(e1);
+        let d20 = vp.dot(e0);
+        let d21 = vp.dot(e1);
+        let denom = d00 * d11 - d01 * d01;
+        if !denom.is_finite() || denom.abs() <= 1.0e-12 {
+            return None;
+        }
+        let inv = 1.0 / denom;
+        let b1 = (d11 * d20 - d01 * d21) * inv;
+        let b2 = (d00 * d21 - d01 * d20) * inv;
+        let b0 = 1.0 - b1 - b2;
+        const EPS: f32 = 1.0e-4;
+        if b0 >= -EPS && b1 >= -EPS && b2 >= -EPS {
+            let b1_c = b1.clamp(0.0, 1.0);
+            let b2_c = b2.clamp(0.0, 1.0 - b1_c);
+            let b0_c = (1.0 - b1_c - b2_c).max(0.0);
+            Some((b0_c, b1_c, b2_c))
+        } else {
+            None
+        }
+    }
+
+    /// Retail `rbr_sse_non4gb:0x004f8280` (`rbr_ksh_hull_segment_raycast`) & `0x004f5ff0`:
+    /// casts segment `start_vf -> end_vf` against outward-facing hull triangles (back-face culled
+    /// on entry), interpolating barycentric UVs and sampling `(damage_zone_id, deform_zone_id)`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004f8280, rbr_sse_non4gb:0x004f5ff0
+    #[must_use]
+    pub fn raycast_segment_uv(&self, start_vf: Vec3, end_vf: Vec3) -> Option<HullRayHit> {
+        if !start_vf.is_finite() || !end_vf.is_finite() {
+            return None;
+        }
+        let dir = end_vf - start_vf;
+        if dir.length_squared() <= 1.0e-12 {
+            return None;
+        }
+        let mut best_t = 1.000_01f32;
+        let mut best: Option<HullRayHit> = None;
+
+        for (fi, face) in self.faces.iter().enumerate() {
+            // Entry-only front-face test: inward ray must oppose outward face normal.
+            if dir.dot(face.normal_vf) >= -1.0e-7 {
+                continue;
+            }
+            let v0 = self.vertices_vf[usize::from(face.v[0])];
+            let v1 = self.vertices_vf[usize::from(face.v[1])];
+            let v2 = self.vertices_vf[usize::from(face.v[2])];
+            let e1 = v1 - v0;
+            let e2 = v2 - v0;
+            let pvec = dir.cross(e2);
+            let det = e1.dot(pvec);
+            if !det.is_finite() || det.abs() < 1.0e-9 {
+                continue;
+            }
+            let inv_det = 1.0 / det;
+            let tvec = start_vf - v0;
+            let b1 = tvec.dot(pvec) * inv_det;
+            if !(-1.0e-4..=1.0 + 1.0e-4).contains(&b1) {
+                continue;
+            }
+            let qvec = tvec.cross(e1);
+            let b2 = dir.dot(qvec) * inv_det;
+            if b2 < -1.0e-4 || b1 + b2 > 1.0 + 1.0e-4 {
+                continue;
+            }
+            let t = e2.dot(qvec) * inv_det;
+            if !t.is_finite() || t < 0.0 || t > best_t {
+                continue;
+            }
+            let b1_c = b1.clamp(0.0, 1.0);
+            let b2_c = b2.clamp(0.0, 1.0 - b1_c);
+            let b0_c = (1.0 - b1_c - b2_c).max(0.0);
+
+            let uv0 = self.uv_bytes[usize::from(face.uv[0])];
+            let uv1 = self.uv_bytes[usize::from(face.uv[1])];
+            let uv2 = self.uv_bytes[usize::from(face.uv[2])];
+            let u = b0_c * f32::from(uv0[0]) + b1_c * f32::from(uv1[0]) + b2_c * f32::from(uv2[0]);
+            let v = b0_c * f32::from(uv0[1]) + b1_c * f32::from(uv1[1]) + b2_c * f32::from(uv2[1]);
+            let (damage_zone_id, deform_zone_id) = self.sample_zone_maps(u, v);
+
+            best_t = t;
+            best = Some(HullRayHit {
+                t: t.clamp(0.0, 1.0),
+                pos_vf: start_vf + dir * t.clamp(0.0, 1.0),
+                normal_vf: face.normal_vf,
+                face_idx: fi,
+                damage_zone_id,
+                deform_zone_id,
+            });
+        }
+        best
+    }
+
+    /// Retail `rbr_sse_non4gb:0x004f8850` (`rbr_ksh_hull_point_penetration`): tests `pt_vf` against
+    /// all outward halfspace planes, returning `(shallowest_outward_normal, penetration_depth)` if
+    /// `pt_vf` lies inside the convex hull.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004f8850
+    #[must_use]
+    pub fn point_penetration(&self, pt_vf: Vec3) -> Option<(Vec3, f32)> {
+        if !pt_vf.is_finite() || self.faces.is_empty() {
+            return None;
+        }
+        let mut max_signed_dist = f32::NEG_INFINITY;
+        let mut best_normal = Vec3::Z;
+        for face in &self.faces {
+            let signed_dist = face.normal_vf.dot(pt_vf) - face.plane_d;
+            if signed_dist > 0.0 {
+                return None;
+            }
+            if signed_dist > max_signed_dist {
+                max_signed_dist = signed_dist;
+                best_normal = face.normal_vf;
+            }
+        }
+        Some((best_normal, -max_signed_dist))
+    }
+
+    /// Retail `rbr_sse_non4gb:0x004e6000` (`rbr_car_damage_uv_zone_lookup`) & `0x00526010`:
+    /// casts an inward segment ray from `10.0 * normalize(local_pos_vf)` toward the interior
+    /// hull anchor `(0.0, 0.0, 0.35)` (`[0x00738294]`) to read `(damage_zone_id, deform_zone_id)`
+    /// (`coll2.tga`, `coll.tga`). Falls back to `self.center_vf` or nearest vertex if a synthetic
+    /// hull does not enclose `(0, 0, 0.35)`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004e6000, rbr_sse_non4gb:0x00526010
+    #[must_use]
+    pub fn lookup_damage_zones_for_local_point(&self, local_pos_vf: Vec3) -> (u8, u8) {
+        if !local_pos_vf.is_finite() || self.vertices_vf.is_empty() {
+            return (0, 0);
+        }
+        let ray_start = if local_pos_vf.length_squared() > 1.0e-6 {
+            local_pos_vf.normalize() * 10.0
+        } else {
+            Vec3::ZERO
+        };
+        if let Some(hit) = self.raycast_segment_uv(ray_start, DAMAGE_LOOKUP_ANCHOR_VF) {
+            return (hit.damage_zone_id, hit.deform_zone_id);
+        }
+        if let Some(hit) = self.raycast_segment_uv(ray_start, self.center_vf) {
+            return (hit.damage_zone_id, hit.deform_zone_id);
+        }
+        // Fallback: nearest hull vertex UV (`0x004e0950`).
+        let mut best_vi = 0usize;
+        let mut best_d2 = f32::INFINITY;
+        for (vi, &v) in self.vertices_vf.iter().enumerate() {
+            let d2 = v.distance_squared(local_pos_vf);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_vi = vi;
+            }
+        }
+        self.lookup_vertex_zones(best_vi)
+    }
+}
+
+/// Maps a car-local `_VF` impact position to a coarse [`DamageZone`] for wheel-corner puncture
+/// routing and synthetic/no-`.sgc` fallback paths.
+#[must_use]
+pub fn classify_legacy_damage_zone(local_pos_vf: Vec3, bounds: &ChassisBoundsConfig) -> DamageZone {
+    if !local_pos_vf.is_finite() {
+        return DamageZone::FrontCenter;
+    }
+    let y_mid = 0.5 * (bounds.front_y + bounds.rear_y);
+    let y_span = (bounds.rear_y - bounds.front_y).abs().max(1.0);
+    if local_pos_vf.z >= bounds.roof_z - 0.18 {
+        return DamageZone::Roof;
+    }
+    if local_pos_vf.z <= bounds.bottom_z - 0.04
+        && local_pos_vf.y > bounds.front_y + 0.35
+        && local_pos_vf.y < bounds.rear_y - 0.35
+    {
+        return DamageZone::Underbody;
+    }
+    let front_cut = y_mid - y_span * 0.22;
+    let rear_cut = y_mid + y_span * 0.22;
+    let side_cut = bounds.half_width.abs() * 0.35;
+    if local_pos_vf.y <= front_cut {
+        if local_pos_vf.x > side_cut {
+            DamageZone::FrontLeft
+        } else if local_pos_vf.x < -side_cut {
+            DamageZone::FrontRight
+        } else {
+            DamageZone::FrontCenter
+        }
+    } else if local_pos_vf.y >= rear_cut {
+        if local_pos_vf.x > side_cut {
+            DamageZone::RearLeft
+        } else if local_pos_vf.x < -side_cut {
+            DamageZone::RearRight
+        } else {
+            DamageZone::RearCenter
+        }
+    } else if local_pos_vf.x >= 0.0 {
+        DamageZone::SideLeft
+    } else {
+        DamageZone::SideRight
+    }
+}
+
 /// Summary of chassis collision, brake-wall, water, and prop events during one physics substep.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ChassisStepReport {
     pub active_contacts: u32,
     pub peak_impulse_ns: f32,
@@ -338,6 +959,12 @@ pub struct ChassisStepReport {
     pub spectator_zone_hit: bool,
     /// Peak impact impulse (N·s) accumulated near each wheel corner `[LF, RF, LB, RB]`.
     pub wheel_corner_impulses_ns: [f32; 4],
+    /// `true` when swept TOI rollback (`0x00526d20` -> `0x0052cfd0` -> `0x0052d110`) fired on this substep.
+    pub toi_rollback_triggered: bool,
+    /// Minimum non-bendable swept TOI observed on this substep (`2.0` if none, `0.0..=1.0` when rolled back).
+    pub min_toi: f32,
+    /// Discrete hard/breakable impact events emitted for 64-zone `CarDamageHandler::apply_impact` (`0x004f12a0`).
+    pub impact_events: Vec<ChassisImpactEvent>,
 }
 
 /// Generates the 20-point 3D rally chassis hull contact grid in car `_VF` space from
@@ -920,6 +1547,554 @@ pub(crate) fn apply_zone_impact_damage_for_mass_with_cooldown(
     newly_detached
 }
 
+/// Swept vertex/probe contact collected across `(prev_pose -> curr_pose)` (`rbr_sse_non4gb:0x004e3070`).
+#[derive(Debug, Clone)]
+pub struct SweptHullContact {
+    pub hit: crate::collision::ChassisHit,
+    /// Normalized time-of-impact fraction along the substep (`0.0..=1.0`, `ev+0x94`).
+    pub toi: f32,
+    /// `true` when surface carries bendable flags (`0x2000 | 0x4000` / `BendableProp`) and must be
+    /// pruned before TOI rollback (`rbr_sse_non4gb:0x004fc500`).
+    pub is_bendable: bool,
+    pub r_d: DVec3,
+    pub normal_d: DVec3,
+    pub local_pos_vf: Vec3,
+    pub damage_zone_id: u8,
+    pub deform_zone_id: u8,
+    pub legacy_zone: DamageZone,
+}
+
+/// Static overlap world contact generated by [`generate_hull_world_contacts`] (`rbr_sse_non4gb:0x0051bd30`).
+#[derive(Debug, Clone)]
+pub struct GatheredWorldContact {
+    pub hit: crate::collision::ChassisHit,
+    pub r_d: DVec3,
+    pub normal_d: DVec3,
+    pub pen: f32,
+    pub local_pos_vf: Vec3,
+    pub damage_zone_id: u8,
+    pub deform_zone_id: u8,
+    pub zone: DamageZone,
+}
+
+/// Retail `rbr_sse_non4gb:0x004fc500` (`rbr_collision_solver_prune_and_min_toi`): removes all
+/// bendable (`flags & 0x6000`) and non-finite TOI contacts and returns the minimum remaining TOI,
+/// initialized from `2.0f` (`[0x0072ad94]`).
+///
+/// Provenance: rbr_sse_non4gb:0x004fc500
+pub fn prune_bendable_and_min_toi(contacts: &mut Vec<SweptHullContact>) -> f32 {
+    let mut min_toi = TOI_INIT_SENTINEL;
+    contacts.retain(|c| !c.is_bendable && c.toi.is_finite());
+    for c in contacts.iter() {
+        if c.toi < min_toi {
+            min_toi = c.toi;
+        }
+    }
+    min_toi
+}
+
+/// Retail `rbr_sse_non4gb:0x0052cfd0` (`rbr_rigid_body_interpolate_to_toi`): rolls back rigid-body
+/// position via linear lerp and orientation via antipodal-aligned NLERP (`t ∈ [0, 1]`).
+/// Velocities are intentionally NOT modified (matching `0x0052cfd0`).
+///
+/// Provenance: rbr_sse_non4gb:0x0052cfd0
+#[must_use]
+pub fn interpolate_pose_to_toi(
+    prev_cog_pos: Vec3,
+    prev_rot: Quat,
+    curr_cog_pos: Vec3,
+    curr_rot: Quat,
+    toi: f32,
+) -> (Vec3, Quat) {
+    let t = if toi.is_finite() {
+        toi.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let inv_t = 1.0 - t;
+    let pos = prev_cog_pos * inv_t + curr_cog_pos * t;
+    let q_prev = crate::collision::normalize_quat_or_identity(prev_rot);
+    let q_curr_raw = crate::collision::normalize_quat_or_identity(curr_rot);
+    // Align antipodal sign so extreme angular deltas can never cancel to zero norm.
+    let q_curr = if q_prev.dot(q_curr_raw) < 0.0 {
+        -q_curr_raw
+    } else {
+        q_curr_raw
+    };
+    let q_lerp = Quat::from_xyzw(
+        q_curr.x * t + q_prev.x * inv_t,
+        q_curr.y * t + q_prev.y * inv_t,
+        q_curr.z * t + q_prev.z * inv_t,
+        q_curr.w * t + q_prev.w * inv_t,
+    );
+    let lsq = q_lerp.length_squared();
+    let rot = if lsq.is_finite() && lsq > 1.0e-12 {
+        q_lerp * lsq.sqrt().recip()
+    } else {
+        q_prev
+    };
+    (pos, rot)
+}
+
+/// Retail `rbr_sse_non4gb:0x0052d110` (`rbr_rigid_body_integrate_remaining_substep`): purely
+/// kinematic re-integration over `rem_dt = (1 - cur_toi) * dt` using post-impulse velocities
+/// (Hamilton left-product `dq * q` with `dq = (0.5 * rem_dt * omega, 1.0)`, `pos += vel * rem_dt`,
+/// NO force/gravity/tyre re-evaluation).
+///
+/// Provenance: rbr_sse_non4gb:0x0052d110
+pub fn integrate_remaining_substep_pose(
+    cog_pos: &mut Vec3,
+    rot: &mut Quat,
+    linear_vel: Vec3,
+    angular_vel: Vec3,
+    cur_toi: f32,
+    dt: f32,
+) {
+    if !cur_toi.is_finite()
+        || cur_toi >= 1.0
+        || !dt.is_finite()
+        || dt <= 0.0
+        || !linear_vel.is_finite()
+        || !angular_vel.is_finite()
+    {
+        return;
+    }
+    let rem_dt = (1.0 - cur_toi.clamp(0.0, 1.0)) * dt;
+    if rem_dt <= 0.0 {
+        return;
+    }
+    let q0 = crate::collision::normalize_quat_or_identity(*rot);
+    let dq = Quat::from_xyzw(
+        0.5 * rem_dt * angular_vel.x,
+        0.5 * rem_dt * angular_vel.y,
+        0.5 * rem_dt * angular_vel.z,
+        1.0,
+    );
+    // Exact retail `0x00483dd0` left-product `dq * q0`.
+    let next_q = dq * q0;
+    let lsq = next_q.length_squared();
+    *rot = if lsq.is_finite() && lsq > 1.0e-12 {
+        next_q * lsq.sqrt().recip()
+    } else {
+        q0
+    };
+    *cog_pos += linear_vel * rem_dt;
+}
+
+/// Retail `rbr_sse_non4gb:0x004e3070` (`CBody::vfn+0xd8` swept vertex raycast): casts each hull
+/// vertex (or 20-probe fallback point when `chassis_hull` is `None`) from its previous-substep
+/// world position to its trial current-substep world position, capturing `ev.toi ∈ [0, 1]`.
+///
+/// Provenance: rbr_sse_non4gb:0x004e3070
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn collect_swept_hull_contacts(
+    stage: &StageCollision,
+    chassis_hull: Option<&ChassisHull>,
+    bounds: &ChassisBoundsConfig,
+    cog_vf: Vec3,
+    prev_cog_pos: Vec3,
+    prev_rot: Quat,
+    curr_cog_pos: Vec3,
+    curr_rot: Quat,
+    knocked_props: &BTreeSet<u32>,
+) -> Vec<SweptHullContact> {
+    let mut out = Vec::new();
+    let prev_rot_d = sanitize_quat_f64(prev_rot);
+    let curr_rot_d = sanitize_quat_f64(curr_rot);
+    let prev_cog_d = prev_cog_pos.as_dvec3();
+    let curr_cog_d = curr_cog_pos.as_dvec3();
+    let cog_vf_d = cog_vf.as_dvec3();
+
+    let mut test_point = |local_vf: Vec3, dmg_z: u8, def_z: u8, legacy_zone: DamageZone| {
+        let rel_vf_d = local_vf.as_dvec3() - cog_vf_d;
+        let prev_w = prev_cog_d + prev_rot_d * rel_vf_d;
+        let curr_w = curr_cog_d + curr_rot_d * rel_vf_d;
+        let sweep_d = curr_w - prev_w;
+        if sweep_d.length_squared() <= 1.0e-12 {
+            return;
+        }
+        if let Some((hit, normal_d, t_d)) =
+            stage.raycast_chassis_segment_f64(prev_w, sweep_d, knocked_props)
+        {
+            let toi = (t_d as f32).clamp(0.0, 1.0);
+            let is_bendable = matches!(hit.object_kind, CollisionObjectKind::BendableProp)
+                || (hit.surface.material.flags & SURFACE_FLAG_BENDABLE) != 0;
+            // Lever arm relative to interpolated CoG at TOI.
+            let cog_at_toi = prev_cog_d + (curr_cog_d - prev_cog_d) * t_d;
+            let hit_w = prev_w + sweep_d * t_d;
+            let r_d = hit_w - cog_at_toi;
+            out.push(SweptHullContact {
+                hit,
+                toi,
+                is_bendable,
+                r_d,
+                normal_d,
+                local_pos_vf: local_vf,
+                damage_zone_id: dmg_z,
+                deform_zone_id: def_z,
+                legacy_zone,
+            });
+        }
+    };
+
+    if let Some(hull) = chassis_hull {
+        for (vi, &v_vf) in hull.vertices_vf.iter().enumerate() {
+            let (dmg_z, def_z) = hull.lookup_vertex_zones(vi);
+            let legacy = classify_legacy_damage_zone(v_vf, bounds);
+            test_point(v_vf, dmg_z, def_z, legacy);
+        }
+    } else {
+        for probe in build_chassis_probes(bounds, cog_vf) {
+            test_point(probe.point_vf, 0, 0, probe.zone);
+        }
+    }
+    out
+}
+
+/// Retail `rbr_sse_non4gb:0x0051bd30` (`rbr_rigid_body_generate_world_contacts`): 3-pass convex
+/// hull world contact generator:
+/// 1. Pass 1 — Vertex rays `hull_center_world -> vertex_world[i]` (`0x004e0950` vertex UV zones).
+/// 2. Pass 2 — Bi-directional edge rays `v_a -> v_b` & `v_b -> v_a` + midpoint refinement ray
+///    `(m + n) -> m` across non-coplanar edges (`0x004e0840` / `0x004f8560` + NGP `0x1002e6e0`).
+/// 3. Pass 3 — Fallback triangle overlap (`0x004febc0` -> `0x004fe2d0`) ONLY if Passes 1 & 2 find 0 hits.
+///
+/// Provenance: rbr_sse_non4gb:0x0051bd30, rbr_sse_non4gb:0x004febc0, rbr_sse_non4gb:0x004fe2d0
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn generate_hull_world_contacts(
+    stage: &StageCollision,
+    hull: &ChassisHull,
+    bounds: &ChassisBoundsConfig,
+    cog_vf: Vec3,
+    cog_d: DVec3,
+    rot_d: DQuat,
+    knocked_props: &BTreeSet<u32>,
+) -> Vec<GatheredWorldContact> {
+    let mut contacts = Vec::with_capacity(32);
+    let rot_d_conj = rot_d.conjugate();
+    let cog_vf_d = cog_vf.as_dvec3();
+    let center_rel_d = rot_d * (hull.center_vf.as_dvec3() - cog_vf_d);
+    let center_w_d = cog_d + center_rel_d;
+
+    // Precompute world vertices in `f64` for translation-invariant raycasts.
+    let verts_rel_d: Vec<DVec3> = hull
+        .vertices_vf
+        .iter()
+        .map(|v| rot_d * (v.as_dvec3() - cog_vf_d))
+        .collect();
+
+    // Pass 1: Vertex rays `hull_center -> vertex[i]` (`0x51bdf3..0x51bf56`).
+    for (vi, &v_vf) in hull.vertices_vf.iter().enumerate() {
+        let dir_d = verts_rel_d[vi] - center_rel_d;
+        if dir_d.length_squared() <= 1.0e-10 {
+            continue;
+        }
+        if let Some((hit, normal_d, t_d)) =
+            stage.raycast_chassis_segment_f64(center_w_d, dir_d, knocked_props)
+        {
+            let seg_len = dir_d.length() as f32;
+            let pen = ((1.0 - t_d as f32) * seg_len).clamp(0.0, 0.45);
+            if pen > 1.0e-4 {
+                let (dmg_z, def_z) = hull.lookup_vertex_zones(vi);
+                let r_d = center_rel_d + dir_d * t_d;
+                let local_pos_vf = (rot_d_conj * r_d + cog_vf_d).as_vec3();
+                contacts.push(GatheredWorldContact {
+                    hit,
+                    r_d,
+                    normal_d,
+                    pen,
+                    local_pos_vf,
+                    damage_zone_id: dmg_z,
+                    deform_zone_id: def_z,
+                    zone: classify_legacy_damage_zone(v_vf, bounds),
+                });
+            }
+        }
+    }
+
+    // Pass 2: Bi-directional non-coplanar edge rays `v_a -> v_b` & `v_b -> v_a` (`0x51c0dc..0x51c51a`).
+    for (ei, edge) in hull.edges.iter().enumerate() {
+        let va_rel = verts_rel_d[usize::from(edge.v[0])];
+        let vb_rel = verts_rel_d[usize::from(edge.v[1])];
+        let ab_d = vb_rel - va_rel;
+        if ab_d.length_squared() <= 1.0e-10 {
+            continue;
+        }
+        let fwd = stage.raycast_chassis_segment_f64(cog_d + va_rel, ab_d, knocked_props);
+        let rev = stage.raycast_chassis_segment_f64(cog_d + vb_rel, -ab_d, knocked_props);
+        if let (Some((h1, n1_d, t1_d)), Some((_h2, n2_d, t2_d))) = (fwd, rev) {
+            let p1_rel = va_rel + ab_d * t1_d;
+            let p2_rel = vb_rel - ab_d * t2_d;
+            let mid_rel = (p1_rel + p2_rel) * 0.5;
+            let n_sum = n1_d + n2_d;
+            let n_l1 = n_sum.x.abs() + n_sum.y.abs() + n_sum.z.abs();
+            let refine_n_d = if n_l1 < 1.0 {
+                (center_rel_d - mid_rel).normalize_or(n1_d)
+            } else {
+                n_sum.normalize_or(n1_d)
+            };
+            // Refinement ray `(m + n) -> m` (`0x51c240..0x51c290`) recovers exact front face normal & depth.
+            let ref_start_d = cog_d + mid_rel + refine_n_d;
+            let ref_dir_d = -refine_n_d;
+            let (final_hit, final_n_d, final_r_d, pen) =
+                if let Some((rhit, rn_d, rt_d)) =
+                    stage.raycast_chassis_segment_f64(ref_start_d, ref_dir_d, knocked_props)
+                {
+                    let r_d = mid_rel + refine_n_d * (1.0 - rt_d);
+                    let depth = ((1.0 - rt_d) as f32).clamp(0.005, 0.45);
+                    (rhit, rn_d, r_d, depth)
+                } else {
+                    (h1, refine_n_d, mid_rel, 0.025)
+                };
+            let hit_vf = (rot_d_conj * final_r_d + cog_vf_d).as_vec3();
+            let (dmg_z, def_z) = hull.project_edge_uv(ei, hit_vf);
+            contacts.push(GatheredWorldContact {
+                hit: final_hit,
+                r_d: final_r_d,
+                normal_d: final_n_d,
+                pen,
+                local_pos_vf: hit_vf,
+                damage_zone_id: dmg_z,
+                deform_zone_id: def_z,
+                zone: classify_legacy_damage_zone(hit_vf, bounds),
+            });
+        }
+    }
+
+    // Pass 3: Fallback triangle overlap (`0x004febc0` -> `0x004fe2d0`), ONLY when Passes 1 & 2
+    // returned zero hits (`0x51bf68` / `0x51c522`).
+    if contacts.is_empty() {
+        let rot = rot_d.as_quat();
+        let car_origin = (cog_d - rot_d * cog_vf_d).as_vec3();
+        let world_hull = hull.transform_to_world(car_origin, rot);
+        for (hit, pen) in stage.collect_hull_fallback_contacts(
+            world_hull.center_world,
+            &world_hull.vertices_world,
+            world_hull.aabb_min,
+            world_hull.aabb_max,
+            knocked_props,
+        ) {
+            let r_d = hit.surface.position.as_dvec3() - cog_d;
+            let local_pos_vf = (rot_d_conj * r_d + cog_vf_d).as_vec3();
+            let (dmg_z, def_z) = hull.lookup_damage_zones_for_local_point(local_pos_vf);
+            contacts.push(GatheredWorldContact {
+                normal_d: hit.surface.normal.as_dvec3().normalize_or(DVec3::Z),
+                hit,
+                r_d,
+                pen: pen.clamp(0.0, 0.45),
+                local_pos_vf,
+                damage_zone_id: dmg_z,
+                deform_zone_id: def_z,
+                zone: classify_legacy_damage_zone(local_pos_vf, bounds),
+            });
+        }
+    }
+
+    contacts
+}
+
+#[inline]
+fn sanitize_quat_f64(rot: Quat) -> DQuat {
+    let lsq_f = rot.length_squared();
+    if lsq_f.is_finite() && lsq_f > 1e-12 {
+        let qd = DQuat::from_xyzw(
+            f64::from(rot.x),
+            f64::from(rot.y),
+            f64::from(rot.z),
+            f64::from(rot.w),
+        );
+        let lsq_d = qd.length_squared();
+        if lsq_d.is_finite() && lsq_d > 1e-24 {
+            qd * lsq_d.sqrt().recip()
+        } else {
+            DQuat::IDENTITY
+        }
+    } else {
+        DQuat::IDENTITY
+    }
+}
+
+/// Retail `rbr_sse_non4gb:0x00526d20` + `0x00525640` + `0x004fca20` + `0x00525760` + `0x0052753a`:
+/// executes Pass 0 swept TOI rollback (max 1 iteration, bendable pruning, aligned NLERP rollback,
+/// due-event solve within `ev.toi - 0.1 <= toi`, and purely kinematic remaining-substep
+/// re-integration) followed by the post-TOI static overlap / resting / depenetration / brake-wall /
+/// water / high-spin pass.
+///
+/// Provenance: rbr_sse_non4gb:0x00526d20, rbr_sse_non4gb:0x004fc500, rbr_sse_non4gb:0x00525640,
+/// rbr_sse_non4gb:0x0052cfd0, rbr_sse_non4gb:0x004fca20, rbr_sse_non4gb:0x00525760,
+/// rbr_sse_non4gb:0x0052d110, rbr_sse_non4gb:0x004e3070
+#[allow(clippy::too_many_arguments)]
+pub fn step_chassis_collision_with_toi(
+    stage: &StageCollision,
+    chassis_hull: Option<&ChassisHull>,
+    bounds: &ChassisBoundsConfig,
+    cog_vf: Vec3,
+    mass_kg: f32,
+    inertia_diag: Vec3,
+    dt: f32,
+    prev_cog_pos: Vec3,
+    prev_rot: Quat,
+    cog_pos: &mut Vec3,
+    rot: &mut Quat,
+    linear_vel: &mut Vec3,
+    angular_vel: &mut Vec3,
+    support_force_z: Option<f32>,
+    total_force: &mut Vec3,
+    total_torque: &mut Vec3,
+    damage: &mut VehicleDamageState,
+    knocked_props: &mut BTreeSet<u32>,
+    dynamic_props: &mut Vec<DynamicPropBody>,
+    next_dynamic_prop_id: &mut u32,
+    panel_loosen_cooldown_s: &mut [f32; 7],
+) -> ChassisStepReport {
+    let mut report = ChassisStepReport {
+        min_toi: TOI_INIT_SENTINEL,
+        ..ChassisStepReport::default()
+    };
+    if !dt.is_finite()
+        || dt <= 0.0
+        || !prev_cog_pos.is_finite()
+        || !prev_rot.is_finite()
+        || !cog_pos.is_finite()
+        || !rot.is_finite()
+        || !linear_vel.is_finite()
+        || !angular_vel.is_finite()
+    {
+        return report;
+    }
+
+    let safe_mass = if mass_kg.is_finite() {
+        mass_kg.max(1.0)
+    } else {
+        1_200.0
+    };
+    let inv_mass = 1.0 / safe_mass;
+    let inv_inertia_local = Vec3::new(
+        1.0 / if inertia_diag.x.is_finite() { inertia_diag.x.max(1.0) } else { 1_000.0 },
+        1.0 / if inertia_diag.y.is_finite() { inertia_diag.y.max(1.0) } else { 500.0 },
+        1.0 / if inertia_diag.z.is_finite() { inertia_diag.z.max(1.0) } else { 1_500.0 },
+    );
+
+    // Pass 0: Swept TOI detection & 1-iteration rollback/re-integration (`0x00526d20`).
+    let moved_sq = (*cog_pos - prev_cog_pos).length_squared();
+    let rotated = prev_rot.angle_between(*rot);
+    if moved_sq > 1.0e-10 || (rotated.is_finite() && rotated > 1.0e-6) {
+        let mut swept = collect_swept_hull_contacts(
+            stage,
+            chassis_hull,
+            bounds,
+            cog_vf,
+            prev_cog_pos,
+            prev_rot,
+            *cog_pos,
+            *rot,
+            knocked_props,
+        );
+        let min_toi = prune_bendable_and_min_toi(&mut swept);
+        report.min_toi = min_toi;
+        if min_toi.is_finite() && min_toi <= TOI_MAX_VALID {
+            let toi = min_toi.clamp(0.0, 1.0);
+            // Check due events within `ev.toi - 0.1 <= toi` (`0x004fca20`) for any genuine closing hit.
+            let has_closing_due = swept.iter().any(|c| {
+                if c.toi - TOI_DUE_WINDOW > toi {
+                    return false;
+                }
+                let r = c.r_d.as_vec3();
+                let n = c.normal_d.as_vec3();
+                let v_n = (*linear_vel + angular_vel.cross(r)).dot(n);
+                match c.hit.object_kind {
+                    CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp => {
+                        v_n < -STATIC_HARD_CONTACT_MIN_APPROACH_MPS
+                    }
+                    CollisionObjectKind::BreakableProp { .. } => v_n < -0.05,
+                    _ => false,
+                }
+            });
+            if has_closing_due {
+                // 1. Roll back pose to TOI (`0x0052cfd0` — velocities untouched).
+                let (toi_pos, toi_rot) =
+                    interpolate_pose_to_toi(prev_cog_pos, prev_rot, *cog_pos, *rot, toi);
+                *cog_pos = toi_pos;
+                *rot = toi_rot;
+                report.toi_rollback_triggered = true;
+                report.min_toi = toi;
+
+                // 2. Convert due swept events (`ev.toi - 0.1 <= toi`) into contacts at TOI pose
+                //    and solve impulses identically to the static hard/breakable solver (`0x004fca20`).
+                let due_contacts: Vec<GatheredWorldContact> = swept
+                    .into_iter()
+                    .filter(|c| c.toi - TOI_DUE_WINDOW <= toi)
+                    .map(|c| GatheredWorldContact {
+                        hit: c.hit,
+                        r_d: c.r_d,
+                        normal_d: c.normal_d,
+                        pen: 0.0,
+                        local_pos_vf: c.local_pos_vf,
+                        damage_zone_id: c.damage_zone_id,
+                        deform_zone_id: c.deform_zone_id,
+                        zone: c.legacy_zone,
+                    })
+                    .collect();
+                let toi_rot_d = sanitize_quat_f64(toi_rot);
+                let toi_car_origin = toi_pos - toi_rot * cog_vf;
+                let mut dummy_pushes = Vec::new();
+                solve_hard_and_breakable_contacts(
+                    stage,
+                    chassis_hull,
+                    bounds,
+                    safe_mass,
+                    inv_mass,
+                    inv_inertia_local,
+                    toi_pos,
+                    toi_car_origin,
+                    toi_rot,
+                    toi_rot_d,
+                    &due_contacts,
+                    linear_vel,
+                    angular_vel,
+                    damage,
+                    knocked_props,
+                    dynamic_props,
+                    next_dynamic_prop_id,
+                    panel_loosen_cooldown_s,
+                    &mut dummy_pushes,
+                    &mut report,
+                );
+
+                // 3. Re-integrate remaining substep `(1 - toi) * dt` kinematically (`0x0052d110`).
+                integrate_remaining_substep_pose(cog_pos, rot, *linear_vel, *angular_vel, toi, dt);
+            }
+        }
+    }
+
+    // Post-TOI static overlap / resting / bendable / breakable / damping / depenetration /
+    // brake-wall / water / high-spin pass (`0x0052753a..0x005275cd`).
+    step_chassis_collision_static_core(
+        stage,
+        chassis_hull,
+        bounds,
+        cog_vf,
+        mass_kg,
+        inertia_diag,
+        dt,
+        cog_pos,
+        *rot,
+        linear_vel,
+        angular_vel,
+        support_force_z,
+        total_force,
+        total_torque,
+        damage,
+        knocked_props,
+        dynamic_props,
+        next_dynamic_prop_id,
+        panel_loosen_cooldown_s,
+        &mut report,
+    );
+    report
+}
+
 /// Evaluates all chassis hull contacts, bumper-edge sweeps (catching thin poles/trees), bendable
 /// foliage, breakable props/fences, `.col` brake walls, `.col` water hydrodynamic drag, and
 /// high-spin angular damping for one physics substep.
@@ -987,7 +2162,58 @@ pub(crate) fn step_chassis_collision_with_cooldown(
     next_dynamic_prop_id: &mut u32,
     panel_loosen_cooldown_s: &mut [f32; 7],
 ) -> ChassisStepReport {
-    let mut report = ChassisStepReport::default();
+    let mut report = ChassisStepReport {
+        min_toi: TOI_INIT_SENTINEL,
+        ..ChassisStepReport::default()
+    };
+    step_chassis_collision_static_core(
+        stage,
+        None,
+        bounds,
+        cog_vf,
+        mass_kg,
+        inertia_diag,
+        dt,
+        cog_pos,
+        rot,
+        linear_vel,
+        angular_vel,
+        None,
+        total_force,
+        total_torque,
+        damage,
+        knocked_props,
+        dynamic_props,
+        next_dynamic_prop_id,
+        panel_loosen_cooldown_s,
+        &mut report,
+    );
+    report
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_chassis_collision_static_core(
+    stage: &StageCollision,
+    chassis_hull: Option<&ChassisHull>,
+    bounds: &ChassisBoundsConfig,
+    cog_vf: Vec3,
+    mass_kg: f32,
+    inertia_diag: Vec3,
+    dt: f32,
+    cog_pos: &mut Vec3,
+    rot: Quat,
+    linear_vel: &mut Vec3,
+    angular_vel: &mut Vec3,
+    support_force_z: Option<f32>,
+    total_force: &mut Vec3,
+    total_torque: &mut Vec3,
+    damage: &mut VehicleDamageState,
+    knocked_props: &mut BTreeSet<u32>,
+    dynamic_props: &mut Vec<DynamicPropBody>,
+    next_dynamic_prop_id: &mut u32,
+    panel_loosen_cooldown_s: &mut [f32; 7],
+    report: &mut ChassisStepReport,
+) {
     if !dt.is_finite()
         || dt <= 0.0
         || !cog_pos.is_finite()
@@ -995,29 +2221,9 @@ pub(crate) fn step_chassis_collision_with_cooldown(
         || !linear_vel.is_finite()
         || !angular_vel.is_finite()
     {
-        return report;
+        return;
     }
-    // Sanitize degenerate/overflowing `f32` norms identically to `normalize_quat_or_identity`,
-    // while normalizing valid quaternions directly in `f64` to avoid `f32` re-normalization jitter.
-    let rot_d = {
-        let lsq_f = rot.length_squared();
-        if lsq_f.is_finite() && lsq_f > 1e-12 {
-            let qd = DQuat::from_xyzw(
-                f64::from(rot.x),
-                f64::from(rot.y),
-                f64::from(rot.z),
-                f64::from(rot.w),
-            );
-            let lsq_d = qd.length_squared();
-            if lsq_d.is_finite() && lsq_d > 1e-24 {
-                qd * lsq_d.sqrt().recip()
-            } else {
-                DQuat::IDENTITY
-            }
-        } else {
-            DQuat::IDENTITY
-        }
-    };
+    let rot_d = sanitize_quat_f64(rot);
     let rot_d_conj = rot_d.conjugate();
     let rot = rot_d.as_quat();
     let safe_mass = if mass_kg.is_finite() {
@@ -1035,99 +2241,343 @@ pub(crate) fn step_chassis_collision_with_cooldown(
     let cog_d = cog_val.as_dvec3();
     let cog_vf_d = cog_vf.as_dvec3();
     let car_origin = cog_val - rot * cog_vf;
-    let probes = build_chassis_probes(bounds, cog_vf);
 
-    // Phase 1: Gather the full contact manifold (20 outward probes + 4 horizontal bumper sweeps)
-    // before mutating rigid-body velocities or routing damage so symmetric hits have zero
-    // probe-enumeration order bias. Retain translation-invariant `f64` `(r_d, normal_d)` so
-    // distant world coordinates never introduce `cog - cog` cancellation or tilted prop normals.
-    struct GatheredContact {
-        hit: crate::collision::ChassisHit,
-        r_d: DVec3,
-        normal_d: DVec3,
-        pen: f32,
-        zone: DamageZone,
-    }
-    let mut contacts: Vec<GatheredContact> = Vec::with_capacity(24);
-
-    // Pass 1: 20 outward rays from CoG to hull probes.
-    for probe in probes {
-        let rel_dir_d = rot_d * (probe.point_vf.as_dvec3() - cog_vf_d);
-        if let Some((hit, normal_d, t_d)) =
-            stage.raycast_chassis_segment_f64(cog_d, rel_dir_d, knocked_props)
-        {
-            let probe_len = rel_dir_d.length() as f32;
-            let pen = ((1.0 - t_d as f32) * probe_len).clamp(0.0, 0.45);
-            if pen > 1e-4 {
-                contacts.push(GatheredContact {
-                    hit,
-                    r_d: rel_dir_d * t_d,
-                    normal_d,
-                    pen,
-                    zone: probe.zone,
-                });
+    // Phase 1: Gather the full contact manifold (either compiled `.sgc` `ChassisHull` 3-pass
+    // `0x0051bd30` or 20-probe + 4-bumper-sweep fallback when `chassis_hull` is `None`).
+    let contacts: Vec<GatheredWorldContact> = if let Some(hull) = chassis_hull {
+        generate_hull_world_contacts(stage, hull, bounds, cog_vf, cog_d, rot_d, knocked_props)
+    } else {
+        let probes = build_chassis_probes(bounds, cog_vf);
+        let mut fallback = Vec::with_capacity(24);
+        // Pass 1: 20 outward rays from CoG to hull probes.
+        for probe in probes {
+            let rel_dir_d = rot_d * (probe.point_vf.as_dvec3() - cog_vf_d);
+            if let Some((hit, normal_d, t_d)) =
+                stage.raycast_chassis_segment_f64(cog_d, rel_dir_d, knocked_props)
+            {
+                let probe_len = rel_dir_d.length() as f32;
+                let pen = ((1.0 - t_d as f32) * probe_len).clamp(0.0, 0.45);
+                if pen > 1e-4 {
+                    let r_d = rel_dir_d * t_d;
+                    let local_pos_vf = (rot_d_conj * r_d + cog_vf_d).as_vec3();
+                    fallback.push(GatheredWorldContact {
+                        hit,
+                        r_d,
+                        normal_d,
+                        pen,
+                        local_pos_vf,
+                        damage_zone_id: 0,
+                        deform_zone_id: 0,
+                        zone: probe.zone,
+                    });
+                }
             }
         }
-    }
-
-    // Pass 2: Horizontal bumper-edge sweeps across front & rear beltlines so narrow tree trunks
-    // and poles (e.g. BTB `colBox = 0.10 m`) can never pass between corner and center probes.
-    let bumper_sweeps = [
-        (probes[4].point_vf, probes[3].point_vf, DamageZone::FrontLeft, true),
-        (probes[4].point_vf, probes[5].point_vf, DamageZone::FrontRight, true),
-        (probes[10].point_vf, probes[9].point_vf, DamageZone::RearLeft, false),
-        (probes[10].point_vf, probes[11].point_vf, DamageZone::RearRight, false),
-    ];
-    for (a_vf, b_vf, side_zone, is_front) in bumper_sweeps {
-        let a_rel_d = rot_d * (a_vf.as_dvec3() - cog_vf_d);
-        let b_rel_d = rot_d * (b_vf.as_dvec3() - cog_vf_d);
-        let sweep_dir_d = b_rel_d - a_rel_d;
-        if let Some((edge_hit, edge_normal_d, edge_t_d)) =
-            stage.raycast_chassis_segment_f64(cog_d + a_rel_d, sweep_dir_d, knocked_props)
-        {
-            let edge_r_d = a_rel_d + sweep_dir_d * edge_t_d;
-            let hit_vf = (rot_d_conj * edge_r_d + cog_vf_d).as_vec3();
-            let outer_y = if is_front { bounds.front_y } else { bounds.rear_y };
-            let inner_vf = Vec3::new(hit_vf.x, cog_vf.y, hit_vf.z);
-            let outer_vf = Vec3::new(hit_vf.x, outer_y, hit_vf.z);
-            let inner_rel_d = rot_d * (inner_vf.as_dvec3() - cog_vf_d);
-            let outer_rel_d = rot_d * (outer_vf.as_dvec3() - cog_vf_d);
-            let long_dir_d = outer_rel_d - inner_rel_d;
-            let zone = if hit_vf.x.abs() < bounds.half_width * 0.35 {
-                if is_front {
-                    DamageZone::FrontCenter
-                } else {
-                    DamageZone::RearCenter
-                }
-            } else {
-                side_zone
-            };
-            if let Some((long_hit, long_normal_d, long_t_d)) =
-                stage.raycast_chassis_segment_f64(cog_d + inner_rel_d, long_dir_d, knocked_props)
+        // Pass 2: Horizontal bumper-edge sweeps across front & rear beltlines.
+        let bumper_sweeps = [
+            (probes[4].point_vf, probes[3].point_vf, DamageZone::FrontLeft, true),
+            (probes[4].point_vf, probes[5].point_vf, DamageZone::FrontRight, true),
+            (probes[10].point_vf, probes[9].point_vf, DamageZone::RearLeft, false),
+            (probes[10].point_vf, probes[11].point_vf, DamageZone::RearRight, false),
+        ];
+        for (a_vf, b_vf, side_zone, is_front) in bumper_sweeps {
+            let a_rel_d = rot_d * (a_vf.as_dvec3() - cog_vf_d);
+            let b_rel_d = rot_d * (b_vf.as_dvec3() - cog_vf_d);
+            let sweep_dir_d = b_rel_d - a_rel_d;
+            if let Some((edge_hit, edge_normal_d, edge_t_d)) =
+                stage.raycast_chassis_segment_f64(cog_d + a_rel_d, sweep_dir_d, knocked_props)
             {
-                let len = long_dir_d.length() as f32;
-                let pen = ((1.0 - long_t_d as f32) * len).clamp(0.0, 0.45);
-                if pen > 1e-4 {
-                    contacts.push(GatheredContact {
-                        hit: long_hit,
-                        r_d: inner_rel_d + long_dir_d * long_t_d,
-                        normal_d: long_normal_d,
-                        pen,
+                let edge_r_d = a_rel_d + sweep_dir_d * edge_t_d;
+                let hit_vf = (rot_d_conj * edge_r_d + cog_vf_d).as_vec3();
+                let outer_y = if is_front { bounds.front_y } else { bounds.rear_y };
+                let inner_vf = Vec3::new(hit_vf.x, cog_vf.y, hit_vf.z);
+                let outer_vf = Vec3::new(hit_vf.x, outer_y, hit_vf.z);
+                let inner_rel_d = rot_d * (inner_vf.as_dvec3() - cog_vf_d);
+                let outer_rel_d = rot_d * (outer_vf.as_dvec3() - cog_vf_d);
+                let long_dir_d = outer_rel_d - inner_rel_d;
+                let zone = if hit_vf.x.abs() < bounds.half_width * 0.35 {
+                    if is_front {
+                        DamageZone::FrontCenter
+                    } else {
+                        DamageZone::RearCenter
+                    }
+                } else {
+                    side_zone
+                };
+                if let Some((long_hit, long_normal_d, long_t_d)) =
+                    stage.raycast_chassis_segment_f64(cog_d + inner_rel_d, long_dir_d, knocked_props)
+                {
+                    let len = long_dir_d.length() as f32;
+                    let pen = ((1.0 - long_t_d as f32) * len).clamp(0.0, 0.45);
+                    if pen > 1e-4 {
+                        let r_d = inner_rel_d + long_dir_d * long_t_d;
+                        let local_pos_vf = (rot_d_conj * r_d + cog_vf_d).as_vec3();
+                        fallback.push(GatheredWorldContact {
+                            hit: long_hit,
+                            r_d,
+                            normal_d: long_normal_d,
+                            pen,
+                            local_pos_vf,
+                            damage_zone_id: 0,
+                            deform_zone_id: 0,
+                            zone,
+                        });
+                    }
+                } else {
+                    fallback.push(GatheredWorldContact {
+                        hit: edge_hit,
+                        r_d: edge_r_d,
+                        normal_d: edge_normal_d,
+                        pen: 0.025,
+                        local_pos_vf: hit_vf,
+                        damage_zone_id: 0,
+                        deform_zone_id: 0,
                         zone,
                     });
                 }
-            } else {
-                contacts.push(GatheredContact {
-                    hit: edge_hit,
-                    r_d: edge_r_d,
-                    normal_d: edge_normal_d,
-                    pen: 0.025,
-                    zone,
-                });
+            }
+        }
+        fallback
+    };
+
+    // Collect hard-contact penetration push vectors for `FUN_004fb890` position projection.
+    let mut hard_pushes: Vec<Vec3> = Vec::with_capacity(32);
+
+    // Phase 2a & 2b (impulses + damage + breakable props).
+    solve_hard_and_breakable_contacts(
+        stage,
+        chassis_hull,
+        bounds,
+        safe_mass,
+        inv_mass,
+        inv_inertia_local,
+        cog_val,
+        car_origin,
+        rot,
+        rot_d,
+        &contacts,
+        linear_vel,
+        angular_vel,
+        damage,
+        knocked_props,
+        dynamic_props,
+        next_dynamic_prop_id,
+        panel_loosen_cooldown_s,
+        &mut hard_pushes,
+        report,
+    );
+
+    // Resting contact stiffness & wall-scraping friction (`FUN_0052b9f0`) over all hard contacts,
+    // plus bendable foliage spring/drag forces, evaluated from post-impulse velocities.
+    for c in &contacts {
+        let normal = c.normal_d.as_vec3();
+        let r = c.r_d.as_vec3();
+        let mat = &c.hit.surface.material;
+        match c.hit.object_kind {
+            CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp => {
+                let v_c = *linear_vel + angular_vel.cross(r);
+                let f_rest = compute_resting_or_bendable_force(
+                    c.pen,
+                    normal,
+                    v_c,
+                    safe_mass,
+                    dt,
+                    mat.coll_my_low,
+                    mat.coll_my_high,
+                    0.0,
+                    0.0,
+                    false,
+                );
+                *total_force += f_rest;
+                *total_torque += r.cross(f_rest);
+            }
+            CollisionObjectKind::BendableProp => {
+                report.active_contacts += 1;
+                let v_c = *linear_vel + angular_vel.cross(r);
+                let f_bend = compute_resting_or_bendable_force(
+                    c.pen,
+                    normal,
+                    v_c,
+                    safe_mass,
+                    dt,
+                    mat.coll_my_low,
+                    mat.coll_my_high,
+                    mat.restitution_low,
+                    mat.restitution_high,
+                    true,
+                );
+                *total_force += f_bend;
+                *total_torque += r.cross(f_bend);
+            }
+            _ => {}
+        }
+    }
+
+    // Phase 2c: Solid OBB/sphere damping and spectator volumes (`RBR!0x004f3950` -> `0x0052c220`).
+    let car_box_center_vf = Vec3::new(
+        0.0,
+        0.5 * (bounds.front_y + bounds.rear_y),
+        0.5 * (bounds.bottom_z + bounds.roof_z),
+    );
+    let car_box_half = Vec3::new(
+        bounds.half_width.abs().max(0.2),
+        (0.5 * (bounds.rear_y - bounds.front_y).abs()).max(0.5),
+        (0.5 * (bounds.roof_z - bounds.bottom_z).abs()).max(0.2),
+    );
+    let car_box_center = car_origin + rot * car_box_center_vf;
+    for dhit in stage.query_damping_volumes(car_box_center, rot, car_box_half) {
+        report.active_contacts += 1;
+        if dhit.is_spectator {
+            report.spectator_zone_hit = true;
+        }
+        let r = dhit.contact_pos - cog_val;
+        let v_c = *linear_vel + angular_vel.cross(r);
+        let speed = v_c.length();
+        let push = (dhit.volume_factor * 0.5).clamp(0.0, 1.0) * 5_000.0;
+        let mut f = dhit.push_normal * push;
+        if speed > 0.0001 {
+            let drag = (dhit.depth_01 * 5.0).min(1.0) * speed.min(10.0) * 50.0;
+            f -= (v_c / speed) * drag;
+        }
+        *total_force += f;
+        *total_torque += r.cross(f);
+    }
+
+    // Pass 3: Multi-contact penetration projection (`RichardBurnsRally_SSE.exe!0x004fb890`).
+    if !hard_pushes.is_empty() {
+        let mut sum = Vec3::ZERO;
+        for &p in &hard_pushes {
+            sum += p;
+        }
+        let len_sq = sum.length_squared();
+        if len_sq > 1.0e-5 {
+            let dir = sum / len_sq.sqrt();
+            let mut max_proj = 0.0f32;
+            for &p in &hard_pushes {
+                max_proj = max_proj.max(p.dot(dir));
+            }
+            let corr = max_proj.clamp(0.0, MAX_PENETRATION_CORRECTION_M);
+            *cog_pos += dir * corr;
+        }
+    }
+
+    // Pass 4: `.col` stage boundary brake-wall ribbon friction (`RBR!0x004e4570` / `0x004e7ad0`),
+    // outward-velocity braking (`RBR!0x00529640`), and swept outer-edge crossing (`RBR!0x004e3a10`).
+    let cog_xy = Vec2::new(cog_pos.x, cog_pos.y);
+    if let Some(bw) = stage.query_brake_wall(cog_xy, BRAKE_WALL_BUFFER_M) {
+        if bw.soft_only {
+            report.soft_brake_wall_hit = true;
+        }
+        if bw.respawn_on_contact {
+            report.brake_wall_respawn_hit = true;
+        }
+        if !bw.soft_only {
+            report.brake_wall_active = true;
+            let mg = safe_mass * 9.81;
+
+            if bw.ribbon_penetration > 0.0 {
+                let v_horiz = Vec3::new(linear_vel.x, linear_vel.y, 0.0);
+                let v_len = v_horiz.length();
+                if v_len > 0.001 {
+                    let wall_weight = (bw.ribbon_penetration * 3.0).clamp(0.0, 1.0);
+                    let low_speed_weight = (v_len * 2.0).clamp(0.0, 1.0);
+                    let high_speed_weight = (v_len * 0.01).clamp(0.0, 1.0);
+                    let support_z = support_force_z
+                        .unwrap_or(total_force.z + mg)
+                        .max(0.0);
+                    let f_mag = (high_speed_weight * 0.5 + low_speed_weight * 0.3)
+                        * wall_weight
+                        * support_z;
+                    let f_wall = -(v_horiz / v_len) * f_mag;
+                    let lever = Vec3::new(0.0, 0.0, -0.3);
+                    let mut t_wall = lever.cross(f_wall);
+                    let yaw_weight = (angular_vel.z * 2.5).clamp(-1.0, 1.0);
+                    t_wall.z += yaw_weight * low_speed_weight * wall_weight * support_z * -0.3;
+                    *total_force += f_wall;
+                    *total_torque += t_wall;
+                }
+            }
+
+            let n3 = Vec3::new(bw.inward_normal.x, bw.inward_normal.y, 0.0);
+            let v_in = linear_vel.dot(n3);
+            if v_in < 0.0 {
+                let d_rem = bw.dist_to_outer_m - BRAKE_WALL_BUFFER_M;
+                let mut dv = -v_in;
+                if d_rem > 0.01 {
+                    let a = (v_in * v_in) / (d_rem * 2.0);
+                    if a > 1e-6 && dt < (-v_in) / a {
+                        dv = a * BRAKE_WALL_FACTOR * dt;
+                    }
+                }
+                *linear_vel += n3 * dv;
             }
         }
     }
 
+    // 4c. Swept outer brake-wall edge crossing guard (`RBR!0x004e3a10`).
+    let next_cog_xy = cog_xy + Vec2::new(linear_vel.x, linear_vel.y) * dt;
+    if let Some((hit_xy, n_in, _t)) = stage.query_brake_wall_outer_crossing(cog_xy, next_cog_xy) {
+        let n3 = Vec3::new(n_in.x, n_in.y, 0.0);
+        let v_in = linear_vel.dot(n3);
+        if v_in < 0.0 {
+            report.brake_wall_active = true;
+            *linear_vel -= n3 * v_in;
+            cog_pos.x = hit_xy.x + n_in.x * 0.02;
+            cog_pos.y = hit_xy.y + n_in.y * 0.02;
+        }
+    }
+
+    // Pass 5: `.col` water volume hydrodynamic splash drag.
+    let hull_bottom_z = cog_pos.z - (cog_vf.z - bounds.bottom_z).max(0.10);
+    let water_depth = stage.query_water_depth(Vec3::new(cog_pos.x, cog_pos.y, hull_bottom_z));
+    report.water_depth_m = water_depth;
+    if water_depth > 0.0 {
+        let v_horiz = Vec3::new(linear_vel.x, linear_vel.y, 0.0);
+        let v_len = v_horiz.length();
+        if v_len > 0.001 {
+            let submerged_area = (bounds.half_width * 2.0) * water_depth.clamp(0.0, 0.55);
+            let rho_water = 1_000.0f32;
+            let cd_splash = 0.45f32;
+            let drag_mag = (0.5 * rho_water * cd_splash * submerged_area * v_len * v_len)
+                .min(2.5 * mass_kg * 9.81);
+            *total_force -= (v_horiz / v_len) * drag_mag;
+            total_torque.z += -angular_vel.z * submerged_area * 1_800.0;
+        }
+    }
+
+    // Pass 6: High-spin quadratic angular velocity damping (`RichardBurnsRally_SSE.exe!0x004e7dc0`).
+    let w_mag = angular_vel.length();
+    if w_mag > 5.0 {
+        let excess = w_mag - 5.0;
+        let damp_torque = -5.0 * excess * excess / w_mag;
+        *total_torque += *angular_vel * damp_torque;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_hard_and_breakable_contacts(
+    stage: &StageCollision,
+    chassis_hull: Option<&ChassisHull>,
+    bounds: &ChassisBoundsConfig,
+    safe_mass: f32,
+    inv_mass: f32,
+    inv_inertia_local: Vec3,
+    cog_val: Vec3,
+    car_origin: Vec3,
+    rot: Quat,
+    rot_d: DQuat,
+    contacts: &[GatheredWorldContact],
+    linear_vel: &mut Vec3,
+    angular_vel: &mut Vec3,
+    damage: &mut VehicleDamageState,
+    knocked_props: &mut BTreeSet<u32>,
+    dynamic_props: &mut Vec<DynamicPropBody>,
+    next_dynamic_prop_id: &mut u32,
+    panel_loosen_cooldown_s: &mut [f32; 7],
+    hard_pushes: &mut Vec<Vec3>,
+    report: &mut ChassisStepReport,
+) {
+    let rot_d_conj = rot_d.conjugate();
     let spawn_detached_panels = |panels: Vec<SgcDetachablePanelKind>,
                                  lin_now: Vec3,
                                  ang_now: Vec3,
@@ -1152,10 +2602,6 @@ pub(crate) fn step_chassis_collision_with_cooldown(
         }
     };
 
-    // Collect hard-contact penetration push vectors for `FUN_004fb890` position projection.
-    let mut hard_pushes: [Vec3; 24] = [Vec3::ZERO; 24];
-    let mut hard_push_count = 0usize;
-
     // Phase 2a: Simultaneous, order-independent hard rigid-body impulse solve over all
     // `Terrain | RigidProp` contacts (`RBR!0x004fc1a0` + `0x0052a500` + `0x0052a0e0`).
     struct HardContactWork {
@@ -1178,7 +2624,7 @@ pub(crate) fn step_chassis_collision_with_cooldown(
         }
         report.active_contacts += 1;
         let normal = c.hit.surface.normal;
-        let r = c.hit.surface.position - cog_val;
+        let r = c.r_d.as_vec3();
         let v_rel = *linear_vel + angular_vel.cross(r);
         let v_n = v_rel.dot(normal);
         if v_n < -STATIC_HARD_CONTACT_MIN_APPROACH_MPS {
@@ -1206,18 +2652,16 @@ pub(crate) fn step_chassis_collision_with_cooldown(
                 jt_acc: Vec3::ZERO,
             });
         }
-        if c.pen > 0.005 && hard_push_count < hard_pushes.len() {
-            hard_pushes[hard_push_count] = normal * (c.pen - 0.005);
-            hard_push_count += 1;
+        if c.pen > 0.005 {
+            hard_pushes.push(normal * (c.pen - 0.005));
         }
     }
 
     if hard_work.len() == 1 {
-        // Exact single-contact native `RBR!0x004fc1a0` path.
         let c = &contacts[hard_work[0].idx];
         let mat = &c.hit.surface.material;
         let (j_n, _) = solve_hard_contact_impulse_classified(
-            c.hit.surface.position,
+            cog_val + hard_work[0].r,
             c.hit.surface.normal,
             cog_val,
             rot,
@@ -1233,8 +2677,6 @@ pub(crate) fn step_chassis_collision_with_cooldown(
         );
         hard_work[0].jn_acc = j_n;
     } else if hard_work.len() > 1 {
-        // Projected simultaneous Jacobi solver: every contact sees the identical iteration-start
-        // velocity, preserving exact left/right symmetry and zero probe-order bias.
         let inv_n = 1.0 / (hard_work.len() as f32);
         const JACOBI_ITERS: usize = 16;
         for _ in 0..JACOBI_ITERS {
@@ -1296,11 +2738,34 @@ pub(crate) fn step_chassis_collision_with_cooldown(
         }
     }
 
-    // Route damage, corner impulses, and detached panels from the converged per-contact impulses,
-    // aggregating simultaneous contacts per `DamageZone` so impact severity and damage are
-    // symmetric and invariant to how many probes share a flat surface.
+    let emit_impact_event = |c: &GatheredWorldContact, j_n: f32, out: &mut Vec<ChassisImpactEvent>| {
+        let (dmg_z, def_z) = if c.damage_zone_id != 0 || c.deform_zone_id != 0 {
+            (c.damage_zone_id, c.deform_zone_id)
+        } else if let Some(hull) = chassis_hull {
+            hull.lookup_damage_zones_for_local_point(c.local_pos_vf)
+        } else {
+            (0, 0)
+        };
+        let surf_id = if c.hit.surface.layer_blend < 0.5 {
+            c.hit.surface.surface_id_0
+        } else {
+            c.hit.surface.surface_id_1
+        };
+        out.push(ChassisImpactEvent {
+            damage_zone_id: dmg_z,
+            deform_zone_id: def_z,
+            impulse_ns: j_n,
+            local_pos: c.local_pos_vf,
+            normal: c.hit.surface.normal,
+            world_pos: c.hit.surface.position,
+            surface_material_id: surf_id,
+            legacy_zone: c.zone,
+        });
+    };
+
     let mut hard_tick_impulse = 0.0f32;
     let mut zone_impulses = [0.0f32; 10];
+    let mut retail_graph_events: Vec<(u8, u8, f32)> = Vec::new();
     const ALL_ZONES: [DamageZone; 10] = [
         DamageZone::FrontLeft,
         DamageZone::FrontCenter,
@@ -1316,22 +2781,32 @@ pub(crate) fn step_chassis_collision_with_cooldown(
     for hc in &hard_work {
         let j_n = hc.jn_acc;
         if j_n > 0.0 {
-            let zone = contacts[hc.idx].zone;
+            let c = &contacts[hc.idx];
+            emit_impact_event(c, j_n, &mut report.impact_events);
+            let ev = report.impact_events.last().copied();
+            let zone = c.zone;
             hard_tick_impulse += j_n;
             report.total_impulse_ns += j_n;
-            let z_idx = match zone {
-                DamageZone::FrontLeft => 0,
-                DamageZone::FrontCenter => 1,
-                DamageZone::FrontRight => 2,
-                DamageZone::SideLeft => 3,
-                DamageZone::SideRight => 4,
-                DamageZone::RearLeft => 5,
-                DamageZone::RearCenter => 6,
-                DamageZone::RearRight => 7,
-                DamageZone::Roof => 8,
-                DamageZone::Underbody => 9,
-            };
-            zone_impulses[z_idx] += j_n;
+            if let Some(ev) = ev
+                && chassis_hull.is_some()
+                && (ev.damage_zone_id != 0 || ev.deform_zone_id != 0)
+            {
+                retail_graph_events.push((ev.damage_zone_id, ev.deform_zone_id, j_n));
+            } else {
+                let z_idx = match zone {
+                    DamageZone::FrontLeft => 0,
+                    DamageZone::FrontCenter => 1,
+                    DamageZone::FrontRight => 2,
+                    DamageZone::SideLeft => 3,
+                    DamageZone::SideRight => 4,
+                    DamageZone::RearLeft => 5,
+                    DamageZone::RearCenter => 6,
+                    DamageZone::RearRight => 7,
+                    DamageZone::Roof => 8,
+                    DamageZone::Underbody => 9,
+                };
+                zone_impulses[z_idx] += j_n;
+            }
             match zone {
                 DamageZone::FrontLeft => report.wheel_corner_impulses_ns[0] += j_n,
                 DamageZone::FrontRight => report.wheel_corner_impulses_ns[1] += j_n,
@@ -1342,6 +2817,16 @@ pub(crate) fn step_chassis_collision_with_cooldown(
         }
     }
     report.peak_impulse_ns = report.peak_impulse_ns.max(hard_tick_impulse);
+    for (dmg_z, def_z, imp) in retail_graph_events {
+        let res = crate::damage_graph::apply_impact_64zone(damage, dmg_z, def_z, imp, safe_mass);
+        spawn_detached_panels(
+            res.newly_detached,
+            *linear_vel,
+            *angular_vel,
+            dynamic_props,
+            next_dynamic_prop_id,
+        );
+    }
     for (z_idx, &zone_imp) in zone_impulses.iter().enumerate() {
         if zone_imp > 0.0 {
             let detached = apply_zone_impact_damage_for_mass_with_cooldown(
@@ -1361,39 +2846,7 @@ pub(crate) fn step_chassis_collision_with_cooldown(
         }
     }
 
-    // Resting contact stiffness & wall-scraping friction (`FUN_0052b9f0`) over all hard contacts,
-    // evaluated symmetrically from the post-impulse velocities.
-    for c in &contacts {
-        if !matches!(
-            c.hit.object_kind,
-            CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp
-        ) {
-            continue;
-        }
-        let normal = c.hit.surface.normal;
-        let r = c.hit.surface.position - cog_val;
-        let mat = &c.hit.surface.material;
-        let v_c = *linear_vel + angular_vel.cross(r);
-        let f_rest = compute_resting_or_bendable_force(
-            c.pen,
-            normal,
-            v_c,
-            safe_mass,
-            dt,
-            mat.coll_my_low,
-            mat.coll_my_high,
-            0.0,
-            0.0,
-            false,
-        );
-        *total_force += f_rest;
-        *total_torque += r.cross(f_rest);
-    }
-
-    // Phase 2b: Bendable foliage & coupled simultaneous breakable-prop solver.
-    // Each distinct `prop_id` is modeled as an independent rigid mass (`v_prop` starting at 0)
-    // coupled to the car through Projected Simultaneous Jacobi so unrelated props never dilute
-    // each other's impulse, L/R symmetry is preserved, and knockdown is evaluated per prop.
+    // Phase 2b: Coupled simultaneous breakable-prop solver.
     struct PropSolveState {
         prop_id: u32,
         mass_kg: f32,
@@ -1428,92 +2881,65 @@ pub(crate) fn step_chassis_collision_with_cooldown(
     for (idx, c) in contacts.iter().enumerate() {
         let normal = c.normal_d.as_vec3();
         let r = c.r_d.as_vec3();
-        let mat = &c.hit.surface.material;
-        match c.hit.object_kind {
-            CollisionObjectKind::BendableProp => {
-                report.active_contacts += 1;
-                let v_c = v_pre_break + w_pre_break.cross(r);
-                let f_bend = compute_resting_or_bendable_force(
-                    c.pen,
-                    normal,
-                    v_c,
-                    safe_mass,
-                    dt,
-                    mat.coll_my_low,
-                    mat.coll_my_high,
-                    mat.restitution_low,
-                    mat.restitution_high,
-                    true,
-                );
-                *total_force += f_bend;
-                *total_torque += r.cross(f_bend);
-            }
-            CollisionObjectKind::BreakableProp {
-                prop_id,
-                mass_kg: prop_mass,
-                very_soft,
-            } => {
-                report.active_contacts += 1;
-                let n_d = c.normal_d;
-                let v_n_d = (v_pre_break_d + w_pre_break_d.cross(c.r_d)).dot(n_d);
-                let v_n = v_n_d as f32;
-                let prop_slot = if let Some(slot) =
-                    prop_states.iter().position(|ps| ps.prop_id == prop_id)
-                {
-                    if v_n < prop_states[slot].min_vn {
-                        prop_states[slot].min_vn = v_n;
-                        prop_states[slot].rep_normal = normal;
-                        prop_states[slot].rep_pos = c.hit.surface.position;
-                    }
-                    if c.pen > prop_states[slot].max_pen {
-                        prop_states[slot].max_pen = c.pen;
-                        prop_states[slot].max_pen_normal = normal;
-                    }
-                    slot
-                } else {
-                    let slot = prop_states.len();
-                    prop_states.push(PropSolveState {
-                        prop_id,
-                        mass_kg: prop_mass,
-                        inv_mass: 1.0 / prop_mass.max(1.0),
-                        very_soft,
-                        vel: Vec3::ZERO,
-                        total_jn: 0.0,
-                        min_vn: v_n,
-                        max_pen: c.pen,
-                        max_pen_normal: normal,
-                        rep_normal: normal,
-                        rep_pos: c.hit.surface.position,
-                    });
-                    slot
-                };
-                // Keep initially tangent or separating contacts in the coupled solve so rotational
-                // coupling from another simultaneous hit can activate them; use the approach gate
-                // only for the restitution bounce target.
-                let r_x_n = r.cross(normal);
-                let k_car = (inv_mass
-                    + ANGULAR_IMPULSE_SCALE
-                        * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
-                            .cross(r)
-                            .dot(normal))
-                .max(MIN_INV_EFF_RED_MASS);
-                let k_eff = k_car + prop_states[prop_slot].inv_mass;
-                break_work.push(BreakContactWork {
-                    idx,
-                    prop_slot,
-                    r,
-                    normal,
-                    r_d: c.r_d,
-                    normal_d: n_d,
-                    restitution: if v_n_d < -0.05 { 0.08 } else { 0.0 },
-                    k_eff,
-                    jn_acc: 0.0,
+        if let CollisionObjectKind::BreakableProp {
+            prop_id,
+            mass_kg: prop_mass,
+            very_soft,
+        } = c.hit.object_kind
+        {
+            report.active_contacts += 1;
+            let n_d = c.normal_d;
+            let v_n_d = (v_pre_break_d + w_pre_break_d.cross(c.r_d)).dot(n_d);
+            let v_n = v_n_d as f32;
+            let prop_slot = if let Some(slot) =
+                prop_states.iter().position(|ps| ps.prop_id == prop_id)
+            {
+                if v_n < prop_states[slot].min_vn {
+                    prop_states[slot].min_vn = v_n;
+                    prop_states[slot].rep_normal = normal;
+                    prop_states[slot].rep_pos = c.hit.surface.position;
+                }
+                if c.pen > prop_states[slot].max_pen {
+                    prop_states[slot].max_pen = c.pen;
+                    prop_states[slot].max_pen_normal = normal;
+                }
+                slot
+            } else {
+                let slot = prop_states.len();
+                prop_states.push(PropSolveState {
+                    prop_id,
+                    mass_kg: prop_mass,
+                    inv_mass: 1.0 / prop_mass.max(1.0),
+                    very_soft,
+                    vel: Vec3::ZERO,
+                    total_jn: 0.0,
+                    min_vn: v_n,
+                    max_pen: c.pen,
+                    max_pen_normal: normal,
+                    rep_normal: normal,
+                    rep_pos: c.hit.surface.position,
                 });
-            }
-            CollisionObjectKind::SoftDampingProp | CollisionObjectKind::SpectatorZone { .. } => {
-                // Handled via solid OBB/sphere overlap in Phase 2c below.
-            }
-            CollisionObjectKind::Terrain | CollisionObjectKind::RigidProp => {}
+                slot
+            };
+            let r_x_n = r.cross(normal);
+            let k_car = (inv_mass
+                + ANGULAR_IMPULSE_SCALE
+                    * world_inv_inertia_mul(rot, inv_inertia_local, r_x_n)
+                        .cross(r)
+                        .dot(normal))
+            .max(MIN_INV_EFF_RED_MASS);
+            let k_eff = k_car + prop_states[prop_slot].inv_mass;
+            break_work.push(BreakContactWork {
+                idx,
+                prop_slot,
+                r,
+                normal,
+                r_d: c.r_d,
+                normal_d: n_d,
+                restitution: if v_n_d < -0.05 { 0.08 } else { 0.0 },
+                k_eff,
+                jn_acc: 0.0,
+            });
         }
     }
 
@@ -1537,10 +2963,6 @@ pub(crate) fn step_chassis_collision_with_cooldown(
             ps.vel -= imp * ps.inv_mass;
         }
     } else if break_work.len() > 1 {
-        // Exact `f64` unsquared two-phase Poisson breakable-prop solver with `O(3)`-rotation-
-        // invariant 3D vector-block Oettli-Prager filtering, double-double (`Dot2`) residual
-        // evaluation, raw-operator passivity enforcement, and primal nullspace active-set
-        // minimum-L2-norm projection (`m <= 24` chassis contacts).
         let m = break_work.len();
         let num_blocks = 2 + prop_states.len();
         let d = 3 * num_blocks;
@@ -1614,8 +3036,6 @@ pub(crate) fn step_chassis_collision_with_cooldown(
             col[3] = a_w.x;
             col[4] = a_w.y;
             col[5] = a_w.z;
-            // `axis_scales[1]` unweights `a_w` back to physical body-frame torque `R^T (r x n)`,
-            // making `||tau||_2` vs `sum |v_i| * ||r_i|| * ||n_i|| * eps_f32` `O(3)`-invariant.
             bdelta[1] = r_len * n_len * eps_f32;
 
             let sqrt_inv_pm = prop_inv_mass_d[bc.prop_slot].sqrt();
@@ -1646,8 +3066,6 @@ pub(crate) fn step_chassis_collision_with_cooldown(
             &restitutions,
         );
 
-        // Apply the exact final impulse vector once in `f64` so rigid-body & prop velocities
-        // match `bc.jn_acc` without iterative rounding drift.
         let mut sum_imp_d = DVec3::ZERO;
         let mut sum_ang_d = DVec3::ZERO;
         let mut prop_dv_d = vec![DVec3::ZERO; prop_states.len()];
@@ -1673,9 +3091,11 @@ pub(crate) fn step_chassis_collision_with_cooldown(
     for bc in &break_work {
         let j_n = bc.jn_acc;
         if j_n > 0.0 {
+            let c = &contacts[bc.idx];
+            emit_impact_event(c, j_n, &mut report.impact_events);
             prop_states[bc.prop_slot].total_jn += j_n;
             report.total_impulse_ns += j_n;
-            let zone = contacts[bc.idx].zone;
+            let zone = c.zone;
             let z_idx = match zone {
                 DamageZone::FrontLeft => 0,
                 DamageZone::FrontCenter => 1,
@@ -1729,7 +3149,6 @@ pub(crate) fn step_chassis_collision_with_cooldown(
             report.peak_impulse_ns = report.peak_impulse_ns.max(j_n);
         }
 
-        // Determine knock-through threshold based on prop class (`physics.lsp` `Solid`).
         let break_impulse = if very_soft {
             35.0
         } else if prop_mass <= 120.0 {
@@ -1824,167 +3243,10 @@ pub(crate) fn step_chassis_collision_with_cooldown(
                     },
                 );
             }
-        } else if ps.max_pen > 0.005 && hard_push_count < hard_pushes.len() {
-            hard_pushes[hard_push_count] = ps.max_pen_normal * (ps.max_pen - 0.005);
-            hard_push_count += 1;
+        } else if ps.max_pen > 0.005 {
+            hard_pushes.push(ps.max_pen_normal * (ps.max_pen - 0.005));
         }
     }
-
-    // Phase 2c: Solid OBB/sphere damping and spectator volumes (`RBR!0x004f3950` -> `0x0052c220`).
-    // Detects both straddling AND wholly-contained cars inside snowbanks and spectator zones.
-    let car_box_center_vf = Vec3::new(
-        0.0,
-        0.5 * (bounds.front_y + bounds.rear_y),
-        0.5 * (bounds.bottom_z + bounds.roof_z),
-    );
-    let car_box_half = Vec3::new(
-        bounds.half_width.abs().max(0.2),
-        (0.5 * (bounds.rear_y - bounds.front_y).abs()).max(0.5),
-        (0.5 * (bounds.roof_z - bounds.bottom_z).abs()).max(0.2),
-    );
-    let car_box_center = car_origin + rot * car_box_center_vf;
-    for dhit in stage.query_damping_volumes(car_box_center, rot, car_box_half) {
-        report.active_contacts += 1;
-        if dhit.is_spectator {
-            report.spectator_zone_hit = true;
-        }
-        let r = dhit.contact_pos - cog_val;
-        let v_c = *linear_vel + angular_vel.cross(r);
-        let speed = v_c.length();
-        let push = (dhit.volume_factor * 0.5).clamp(0.0, 1.0) * 5_000.0;
-        let mut f = dhit.push_normal * push;
-        if speed > 0.0001 {
-            let drag = (dhit.depth_01 * 5.0).min(1.0) * speed.min(10.0) * 50.0;
-            f -= (v_c / speed) * drag;
-        }
-        *total_force += f;
-        *total_torque += r.cross(f);
-    }
-
-    // Pass 3: Multi-contact penetration projection (`RichardBurnsRally_SSE.exe!0x004fb890`).
-    if hard_push_count > 0 {
-        let mut sum = Vec3::ZERO;
-        for p in &hard_pushes[..hard_push_count] {
-            sum += *p;
-        }
-        let len_sq = sum.length_squared();
-        if len_sq > 1.0e-5 {
-            let dir = sum / len_sq.sqrt();
-            let mut max_proj = 0.0f32;
-            for p in &hard_pushes[..hard_push_count] {
-                max_proj = max_proj.max(p.dot(dir));
-            }
-            let corr = max_proj.clamp(0.0, MAX_PENETRATION_CORRECTION_M);
-            *cog_pos += dir * corr;
-        }
-    }
-
-    // Pass 4: `.col` stage boundary brake-wall ribbon friction (`RBR!0x004e4570` / `0x004e7ad0`),
-    // outward-velocity braking (`RBR!0x00529640`), and swept outer-edge crossing (`RBR!0x004e3a10`).
-    // Per `RBR!0x004e4570` + `0x004ea300` + `0x004e3a10`, segments with bit `0x4000` (`soft_only`)
-    // are signal-only: they emit `CSigCarBrakeWallPenetration` and return `0`, applying neither
-    // `0x004e7ad0` friction nor `0x00529640`/`0x004e3a10` boundary forces.
-    let cog_xy = Vec2::new(cog_pos.x, cog_pos.y);
-    if let Some(bw) = stage.query_brake_wall(cog_xy, BRAKE_WALL_BUFFER_M) {
-        if bw.soft_only {
-            report.soft_brake_wall_hit = true;
-        }
-        if bw.respawn_on_contact {
-            report.brake_wall_respawn_hit = true;
-        }
-        if !bw.soft_only {
-            report.brake_wall_active = true;
-            let mg = safe_mass * 9.81;
-
-            // 4a. Exact `RBR!0x004e7ad0` (`wall_friction`) progressive off-track slowing force +
-            //     `LEVER_ARM = (0, 0, -0.3)` torque + yaw damping when inside the brake-wall ribbon.
-            //     Planar zero-Z drag is intentionally preserved (documented Tier 3 divergence vs
-            //     native `0x004e7ad0` scaling 3D velocity by `-f_mag / |v_horiz|`).
-            if bw.ribbon_penetration > 0.0 {
-                let v_horiz = Vec3::new(linear_vel.x, linear_vel.y, 0.0);
-                let v_len = v_horiz.length();
-                if v_len > 0.001 {
-                    let wall_weight = (bw.ribbon_penetration * 3.0).clamp(0.0, 1.0);
-                    let low_speed_weight = (v_len * 2.0).clamp(0.0, 1.0);
-                    let high_speed_weight = (v_len * 0.01).clamp(0.0, 1.0);
-                    let support_z = (total_force.z + mg).max(0.0);
-                    let f_mag = (high_speed_weight * 0.5 + low_speed_weight * 0.3)
-                        * wall_weight
-                        * support_z;
-                    let f_wall = -(v_horiz / v_len) * f_mag;
-                    let lever = Vec3::new(0.0, 0.0, -0.3);
-                    let mut t_wall = lever.cross(f_wall);
-                    let yaw_weight = (angular_vel.z * 2.5).clamp(-1.0, 1.0);
-                    t_wall.z += yaw_weight * low_speed_weight * wall_weight * support_z * -0.3;
-                    *total_force += f_wall;
-                    *total_torque += t_wall;
-                }
-            }
-
-            // 4b. Exact `rbr_sse_non4gb:0x00529640` outward-velocity brake-wall stop
-            //     (`BrakeWallBuffer = 2.0 m`, `BrakeWallFactor = 2.0`): acts ONLY on outward
-            //     velocity (`v_in < 0.0`), applying `dv = a * BrakeWallFactor * dt` unclamped
-            //     when `(-v_in) / a > dt` (`0x5296ac..0x5296dc`).
-            let n3 = Vec3::new(bw.inward_normal.x, bw.inward_normal.y, 0.0);
-            let v_in = linear_vel.dot(n3);
-            if v_in < 0.0 {
-                let d_rem = bw.dist_to_outer_m - BRAKE_WALL_BUFFER_M;
-                let mut dv = -v_in;
-                if d_rem > 0.01 {
-                    let a = (v_in * v_in) / (d_rem * 2.0);
-                    if a > 1e-6 && dt < (-v_in) / a {
-                        dv = a * BRAKE_WALL_FACTOR * dt;
-                    }
-                }
-                *linear_vel += n3 * dv;
-            }
-        }
-    }
-
-    // 4c. Swept outer brake-wall edge crossing guard (`RBR!0x004e3a10`): catches fast excursions
-    // across a non-`soft_only` outer edge in a single substep.
-    let next_cog_xy = cog_xy + Vec2::new(linear_vel.x, linear_vel.y) * dt;
-    if let Some((hit_xy, n_in, _t)) = stage.query_brake_wall_outer_crossing(cog_xy, next_cog_xy) {
-        let n3 = Vec3::new(n_in.x, n_in.y, 0.0);
-        let v_in = linear_vel.dot(n3);
-        if v_in < 0.0 {
-            report.brake_wall_active = true;
-            *linear_vel -= n3 * v_in;
-            cog_pos.x = hit_xy.x + n_in.x * 0.02;
-            cog_pos.y = hit_xy.y + n_in.y * 0.02;
-        }
-    }
-
-    // Pass 5: `.col` water volume hydrodynamic splash drag (unanchored heuristic on top of
-    // `RBR!0x004fb110` quads: quadratic fluid drag `0.5 * rho_water * Cd_splash * A_submerged * v^2`
-    // opposing horizontal velocity plus hydrodynamic yaw damping).
-    let hull_bottom_z = cog_pos.z - (cog_vf.z - bounds.bottom_z).max(0.10);
-    let water_depth = stage.query_water_depth(Vec3::new(cog_pos.x, cog_pos.y, hull_bottom_z));
-    report.water_depth_m = water_depth;
-    if water_depth > 0.0 {
-        let v_horiz = Vec3::new(linear_vel.x, linear_vel.y, 0.0);
-        let v_len = v_horiz.length();
-        if v_len > 0.001 {
-            let submerged_area = (bounds.half_width * 2.0) * water_depth.clamp(0.0, 0.55);
-            let rho_water = 1_000.0f32;
-            let cd_splash = 0.45f32;
-            let drag_mag = (0.5 * rho_water * cd_splash * submerged_area * v_len * v_len)
-                .min(2.5 * mass_kg * 9.81);
-            *total_force -= (v_horiz / v_len) * drag_mag;
-            total_torque.z += -angular_vel.z * submerged_area * 1_800.0;
-        }
-    }
-
-    // Pass 6: High-spin quadratic angular velocity damping (`RichardBurnsRally_SSE.exe!0x004e7dc0`
-    // lines 322-330): `-5.0 * (|omega| - 5.0)^2 * omega_hat` when `|omega| > 5.0 rad/s`.
-    let w_mag = angular_vel.length();
-    if w_mag > 5.0 {
-        let excess = w_mag - 5.0;
-        let damp_torque = -5.0 * excess * excess / w_mag;
-        *total_torque += *angular_vel * damp_torque;
-    }
-
-    report
 }
 
 #[inline]
@@ -4480,6 +5742,305 @@ mod tests {
             (linear_vel.y - 20.0).abs() < 0.2,
             "RBR!0x00529640 applies unclamped dv = a*2*dt (expected v_y ~ +20.0, not capped 0.0), got {}",
             linear_vel.y
+        );
+    }
+
+    #[test]
+    fn toi_rollback_prevents_tunneling_through_thin_wall_at_40_mps() {
+        // Thin 0.04 m rigid wall at y in [-12.04, -12.00]; at 40 m/s over dt=1/300 s (0.1333 m),
+        // the front bumper sweeps completely past the thin wall in one substep if TOI is absent.
+        let mut stage = crate::flat_test_stage(53);
+        stage.add_synthetic_prop_box(
+            Vec3::new(-4.0, -12.04, 0.0),
+            Vec3::new(4.0, -12.00, 3.0),
+            31,
+            CollisionObjectKind::RigidProp,
+        );
+        let bounds = ChassisBoundsConfig::default(); // front_y = -3.05
+        let cog_vf = Vec3::new(0.0, -1.40, 0.35);
+        let dt = 1.0 / 300.0;
+
+        // Place car so front bumper starts at y = -11.95 (0.05 m before wall at -12.00).
+        // `car_origin.y = cog_pos.y - cog_vf.y`, `front_world_y = car_origin.y + bounds.front_y`.
+        let prev_cog = Vec3::new(0.0, -11.95 - bounds.front_y + cog_vf.y, 0.55);
+        let prev_rot = Quat::IDENTITY;
+        let vel0 = Vec3::new(0.0, -40.0, 0.0);
+        // Trial pose moves 0.1333 m past wall front face -> front bumper at -12.0833 (past -12.04!).
+        let trial_cog = prev_cog + vel0 * dt;
+
+        // Discriminating control: without TOI (`step_chassis_collision` at trial pose), the 0.03 m
+        // depenetration clamp cannot recover a 0.083 m overshoot and leaves the bumper past the wall.
+        let mut cog_no_toi = trial_cog;
+        let mut vel_no_toi = vel0;
+        let mut ang_no_toi = Vec3::ZERO;
+        let mut f_no_toi = Vec3::ZERO;
+        let mut t_no_toi = Vec3::ZERO;
+        let mut dmg_no_toi = VehicleDamageState::default();
+        let mut knocked_no_toi = BTreeSet::new();
+        let mut dyn_no_toi = Vec::new();
+        let mut next_id_no_toi = 1u32;
+        let _ = step_chassis_collision(
+            &stage,
+            &bounds,
+            cog_vf,
+            1_230.0,
+            Vec3::new(1_800.0, 520.0, 2_100.0),
+            dt,
+            &mut cog_no_toi,
+            prev_rot,
+            &mut vel_no_toi,
+            &mut ang_no_toi,
+            &mut f_no_toi,
+            &mut t_no_toi,
+            &mut dmg_no_toi,
+            &mut knocked_no_toi,
+            &mut dyn_no_toi,
+            &mut next_id_no_toi,
+        );
+        let no_toi_front_y = (cog_no_toi.y - cog_vf.y) + bounds.front_y;
+        assert!(
+            no_toi_front_y < -12.04,
+            "control check: without TOI rollback, 40 m/s trial step penetrates past thin 0.04 m wall (got {no_toi_front_y})"
+        );
+
+        let mut cog_toi = trial_cog;
+        let mut rot_toi = prev_rot;
+        let mut vel_toi = vel0;
+        let mut ang_toi = Vec3::ZERO;
+        let mut force = Vec3::ZERO;
+        let mut torque = Vec3::ZERO;
+        let mut damage = VehicleDamageState::default();
+        let mut knocked = BTreeSet::new();
+        let mut dyn_props = Vec::new();
+        let mut next_id = 1u32;
+        let mut cooldown = [0.0f32; 7];
+
+        let report = step_chassis_collision_with_toi(
+            &stage,
+            None,
+            &bounds,
+            cog_vf,
+            1_230.0,
+            Vec3::new(1_800.0, 520.0, 2_100.0),
+            dt,
+            prev_cog,
+            prev_rot,
+            &mut cog_toi,
+            &mut rot_toi,
+            &mut vel_toi,
+            &mut ang_toi,
+            None,
+            &mut force,
+            &mut torque,
+            &mut damage,
+            &mut knocked,
+            &mut dyn_props,
+            &mut next_id,
+            &mut cooldown,
+        );
+
+        assert!(
+            report.toi_rollback_triggered,
+            "expected TOI rollback on 40 m/s thin wall strike"
+        );
+        assert!(
+            report.min_toi > 0.25 && report.min_toi < 0.50,
+            "expected toi ~ 0.05/0.1333 = 0.375, got {}",
+            report.min_toi
+        );
+        assert!(
+            vel_toi.y >= -0.05,
+            "expected TOI impulse to stop/reverse approach velocity, got v_y={}",
+            vel_toi.y
+        );
+        let final_front_y = (cog_toi.y - cog_vf.y) + bounds.front_y;
+        assert!(
+            final_front_y >= -12.005,
+            "expected front bumper to stay on approach side of wall (y >= -12.005), got {final_front_y}"
+        );
+        assert!(
+            !report.impact_events.is_empty(),
+            "expected ChassisImpactEvent emitted for 64-zone damage handoff"
+        );
+    }
+
+    #[test]
+    fn toi_helpers_prune_bendable_align_antipodal_quats_and_reintegrate_kinematically() {
+        // 1. Bendable contacts (`flags & 0x6000` / `BendableProp`) and NaN TOI are pruned (`0x004fc500`).
+        let mut stage = crate::flat_test_stage(53);
+        stage.add_synthetic_prop_box(
+            Vec3::new(-3.0, -12.10, 0.0),
+            Vec3::new(3.0, -12.00, 3.0),
+            31,
+            CollisionObjectKind::BendableProp,
+        );
+        let bounds = ChassisBoundsConfig::default();
+        let cog_vf = Vec3::new(0.0, -1.40, 0.35);
+        let prev_cog = Vec3::new(0.0, -11.95 - bounds.front_y + cog_vf.y, 0.55);
+        let curr_cog = prev_cog + Vec3::new(0.0, -0.15, 0.0);
+        let mut swept = collect_swept_hull_contacts(
+            &stage,
+            None,
+            &bounds,
+            cog_vf,
+            prev_cog,
+            Quat::IDENTITY,
+            curr_cog,
+            Quat::IDENTITY,
+            &BTreeSet::new(),
+        );
+        assert!(
+            !swept.is_empty(),
+            "expected swept contacts against bendable prop before pruning"
+        );
+        let min_toi = prune_bendable_and_min_toi(&mut swept);
+        assert!(swept.is_empty(), "bendable contacts must be pruned by 0x004fc500");
+        assert!((min_toi - TOI_INIT_SENTINEL).abs() < 1e-6);
+
+        // 2. Antipodal quaternion NLERP stays unit-length & finite (`0x0052cfd0`).
+        let q0 = Quat::IDENTITY;
+        let q1 = -Quat::from_rotation_z(0.2);
+        let (p_mid, q_mid) = interpolate_pose_to_toi(Vec3::ZERO, q0, Vec3::new(2.0, 0.0, 0.0), q1, 0.5);
+        assert!((p_mid.x - 1.0).abs() < 1e-6);
+        assert!((q_mid.length() - 1.0).abs() < 1e-5);
+        assert!(q_mid.angle_between(Quat::from_rotation_z(0.1)) < 1e-3);
+
+        // 3. Kinematic remaining-substep re-integration (`0x0052d110`): no-op at toi >= 1.0,
+        //    exact pos + v * rem_dt and dq * q at toi = 0.25.
+        let mut pos = Vec3::new(1.0, 2.0, 3.0);
+        let mut rot = Quat::IDENTITY;
+        integrate_remaining_substep_pose(&mut pos, &mut rot, Vec3::new(10.0, 0.0, 0.0), Vec3::Z, 1.0, 0.01);
+        assert_eq!(pos, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(rot, Quat::IDENTITY);
+        integrate_remaining_substep_pose(&mut pos, &mut rot, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 2.0), 0.25, 0.01);
+        assert!((pos.x - 1.075).abs() < 1e-6);
+        assert!(rot.angle_between(Quat::from_rotation_z(0.015)) < 1e-4);
+    }
+
+    #[test]
+    fn sgc_chassis_hull_uv_lookup_and_ngp_edge_clamp() {
+        let accent_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Cars/ACCENT/ACCENT.sgc");
+        if !accent_path.is_file() {
+            return;
+        }
+        let bytes = std::fs::read(&accent_path).expect("read ACCENT.sgc");
+        let hull = ChassisHull::from_sgc_bytes(&bytes).expect("compile ACCENT ChassisHull");
+        assert!(hull.vertices_vf.len() <= MAX_HULL_VERTICES);
+        assert!(hull.faces.len() <= MAX_HULL_FACES);
+        assert!(hull.edges.len() <= MAX_HULL_EDGES);
+        assert!(hull.damage_map_w == 256 && hull.deform_map_w == 32);
+
+        // Inward ray `0x004e6000` hits distinct zones on front bumper, rear, left, right, and roof.
+        // Note: `coll.tga` (`deform_zone_id`, `.1`) tiles the full exterior shell, whereas
+        // `coll2.tga` (`damage_zone_id`, `.0`) paints localized internal components (so bare
+        // roof/trunk sheet metal legitimately reads `0` on `coll2.tga` and nonzero on `coll.tga`).
+        let front = hull.lookup_damage_zones_for_local_point(Vec3::new(0.0, -3.1, 0.2));
+        let rear = hull.lookup_damage_zones_for_local_point(Vec3::new(0.0, 0.75, 0.4));
+        let left = hull.lookup_damage_zones_for_local_point(Vec3::new(0.85, -1.2, 0.5));
+        let right = hull.lookup_damage_zones_for_local_point(Vec3::new(-0.85, -1.2, 0.5));
+        let roof = hull.lookup_damage_zones_for_local_point(Vec3::new(0.0, -1.2, 1.25));
+        assert!(front.0 > 0 && front.0 < 64 && front.1 > 0 && front.1 < 64, "front={front:?}");
+        assert!(left.0 > 0 && left.0 < 64 && left.1 > 0 && left.1 < 64, "left={left:?}");
+        assert!(right.0 > 0 && right.0 < 64 && right.1 > 0 && right.1 < 64, "right={right:?}");
+        assert!(rear.1 > 0 && rear.1 < 64, "rear={rear:?}");
+        assert!(roof.1 > 0 && roof.1 < 64, "roof={roof:?}");
+        assert_ne!(front.0, left.0, "front and left must hit distinct coll2.tga mechanical zones");
+        assert_ne!(left.0, right.0, "left and right must hit distinct coll2.tga mechanical zones");
+        assert_ne!(front.1, rear.1, "front and rear must hit distinct coll.tga deform zones");
+        assert_ne!(roof.1, front.1, "roof and front must hit distinct coll.tga deform zones");
+
+        // NGP `0x1002e6e0` edge clamp: projecting a point far beyond edge length clamps t = 1.0 cleanly.
+        let far_pt = hull.vertices_vf[usize::from(hull.edges[0].v[0])] + Vec3::new(100.0, 0.0, 0.0);
+        let clamped = hull.project_edge_uv(0, far_pt);
+        let at_one = hull.lookup_edge_zones(0, 1.0);
+        assert_eq!(clamped, at_one, "NGP 0x1002e6e0 must clamp |hit - v1| <= edge_len (t = 1.0)");
+
+        // Clio_R3 regression: bytes >= 64 (244, 247) parse and lookup without panic.
+        let clio_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Cars/Clio_R3/Clio_R3.sgc");
+        if clio_path.is_file() {
+            let clio_bytes = std::fs::read(&clio_path).expect("read Clio_R3.sgc");
+            let clio_hull = ChassisHull::from_sgc_bytes(&clio_bytes).expect("Clio_R3 ChassisHull");
+            let _ = clio_hull.lookup_damage_zones_for_local_point(Vec3::new(0.0, -3.0, 0.4));
+        }
+
+        // Point-in-hull halfspace penetration (`0x004f8850`) succeeds inside center and returns None outside.
+        let pen = hull.point_penetration(hull.center_vf);
+        assert!(pen.is_some_and(|(_, d)| d > 0.1), "expected positive penetration at hull center");
+        assert!(hull.point_penetration(Vec3::new(0.0, -10.0, 0.4)).is_none());
+    }
+
+    #[test]
+    fn live_sgc_hull_toi_crash_routes_into_64zone_damage_graph() {
+        use std::sync::Arc;
+        use crate::collision::CollisionObjectKind;
+        use crate::surface::StageSurface;
+        use rbr_formats::lsp::LspDocument;
+
+        let accent_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Cars/ACCENT/ACCENT.sgc");
+        if !accent_path.is_file() {
+            return;
+        }
+        let bytes = std::fs::read(&accent_path).expect("read ACCENT.sgc");
+        let hull = Arc::new(ChassisHull::from_sgc_bytes(&bytes).expect("compile ACCENT hull"));
+        let empty = LspDocument::parse_str("").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "accent_hull_crash".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.chassis_hull = Some(hull);
+
+        let mut stage = flat_test_stage(53);
+        stage.add_synthetic_prop_box(
+            Vec3::new(-6.0, -8.0, -0.5),
+            Vec3::new(6.0, -6.5, 3.0),
+            32,
+            CollisionObjectKind::RigidProp,
+        );
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        sim.state.linear_vel_phys = Vec3::new(0.0, -16.0, 0.0);
+        for _ in 0..180 {
+            sim.step_fixed(&stage, CarInputs::default(), crate::vehicle::FIXED_DT);
+        }
+        // Impact with real `.sgc` `ChassisHull` must route through `damage_graph::apply_impact_64zone`,
+        // populating authentic retail front zones (e.g. `deform_raw` > 0 and `deform_revision` > 0).
+        let max_deform: f32 = sim
+            .state
+            .damage
+            .deform_zones
+            .iter()
+            .copied()
+            .fold(0.0, f32::max);
+        let max_raw: f32 = sim
+            .state
+            .damage
+            .deform_raw
+            .iter()
+            .copied()
+            .fold(0.0, f32::max);
+        assert!(
+            max_deform > 0.25 && max_raw >= max_deform && sim.state.damage.deform_revision > 0,
+            "live .sgc hull crash must deform retail zones via apply_impact_64zone: max_deform={max_deform}, max_raw={max_raw}, rev={}",
+            sim.state.damage.deform_revision
+        );
+        assert!(
+            sim.state.damage.radiator_damage > 0.0
+                || !sim.state.damage.engine_alive
+                || sim.state.damage.panel_state(SgcDetachablePanelKind::FrontBumper) > 0,
+            "frontal 16 m/s crash on ACCENT.sgc hull must damage front retail components"
         );
     }
 }

@@ -1775,6 +1775,7 @@ fn build_driving_rig_prepared(
             .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
     let mut car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, physics_surface)
         .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
+    car_cfg.attach_sgc_collision_hull_from_game_root(&cli.game_root, &vfs, car_sgc);
     if let Some(setup_path) = &cli.setup_path {
         let setup_doc = CarSetupDoc::load_from_file(setup_path)
             .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
@@ -2328,6 +2329,7 @@ fn resimulate_rpl_to_recording_with_vfs(
     let (pack_name, pack_source) =
         resolve_physics_for_car(&cli.game_root, Some(&car_sgc), cli.physics.as_deref())?;
     let mut car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant)?;
+    car_cfg.attach_sgc_collision_hull_from_game_root(&cli.game_root, &vfs, &car_sgc);
     car_cfg.engine.head_gasket_durability =
         rbr_formats::ini::load_ngp_head_gasket_durability(&cli.game_root);
     if let Some(setup_path) = &cli.setup_path {
@@ -3794,7 +3796,17 @@ fn build_wheel_effect_inputs(
     let shift = Vec3::Y * ground_offset_y;
     std::array::from_fn(|i| {
         let w = &st.wheels[i];
-        let contact_pos = phys_to_render(w.contact_point_phys);
+        // Exact `ngp_dll:0x1005f920` (`CSigWheelContact::Emit`): drive visual skidmarks & tyre
+        // spray from `visual_contact_point_phys` (`vecPosOffset_NGP` - `HubOffset * WishboneSign`)
+        // without double-applying onto `.sgc` wheel centroids (`car_loader.rs:1684`).
+        let contact_phys = if w.visual_contact_point_phys.is_finite()
+            && w.visual_contact_point_phys.length_squared() > 0.0
+        {
+            w.visual_contact_point_phys
+        } else {
+            w.contact_point_phys
+        };
+        let contact_pos = phys_to_render(contact_phys);
         let contact_normal = phys_to_render(w.contact_normal_phys).normalize_or(Vec3::Y);
         let spray_origin = car_ini
             .and_then(|c| c.dirtspray[i])
@@ -3877,22 +3889,45 @@ fn sync_renderer_to_sim_with_cam(
         headlights: st.headlights_on,
     });
     renderer.set_headlight_damage(st.damage.headlight_damage[0], st.damage.headlight_damage[1]);
-    let rear_l_dmg = st.damage.deform_zones[2].max(st.damage.deform_zones[4]);
-    let rear_r_dmg = st.damage.deform_zones[2].max(st.damage.deform_zones[3]);
+    let zone_max = |indices: &[usize]| -> f32 {
+        indices
+            .iter()
+            .filter_map(|&z| st.damage.deform_zones.get(z).copied())
+            .filter(|v| v.is_finite())
+            .fold(0.0f32, f32::max)
+    };
+    let rear_zone_dmg = zone_max(&[2, 12, 13, 14, 15]);
+    let left_zone_dmg = zone_max(&[4, 20, 21, 22, 23]);
+    let right_zone_dmg = zone_max(&[3, 16, 17, 18, 19]);
+    let rear_l_dmg = rear_zone_dmg.max(left_zone_dmg);
+    let rear_r_dmg = rear_zone_dmg.max(right_zone_dmg);
     let front_dmg = st.damage.headlight_damage[0].min(st.damage.headlight_damage[1]);
+    let elec = st.damage.electrical_intact;
     renderer.set_car_light_damage(CarLightDamageState {
         headlight_works: [
-            st.damage.headlight_damage[0] < 0.99,
-            st.damage.headlight_damage[1] < 0.99,
+            elec && st.damage.lamp_banks[0][0] && st.damage.headlight_damage[0] < 0.99,
+            elec && st.damage.lamp_banks[0][1] && st.damage.headlight_damage[1] < 0.99,
         ],
         headlight_glass_intact: [
-            st.damage.headlight_damage[0] < 0.55,
-            st.damage.headlight_damage[1] < 0.55,
+            st.damage.lamp_banks[1][0] && st.damage.headlight_damage[0] < 0.55,
+            st.damage.lamp_banks[1][1] && st.damage.headlight_damage[1] < 0.55,
         ],
-        taillight_works: [rear_l_dmg < 0.85, rear_r_dmg < 0.85],
-        taillight_glass_intact: [rear_l_dmg < 0.55, rear_r_dmg < 0.55],
-        reverse_works: [rear_l_dmg < 0.90, rear_r_dmg < 0.90],
-        extralight_intact: front_dmg < 0.80,
+        taillight_works: [
+            elec && st.damage.lamp_banks[2][0] && rear_l_dmg < 0.85,
+            elec && st.damage.lamp_banks[2][1] && rear_r_dmg < 0.85,
+        ],
+        taillight_glass_intact: [
+            st.damage.lamp_banks[4][0] && rear_l_dmg < 0.55,
+            st.damage.lamp_banks[4][1] && rear_r_dmg < 0.55,
+        ],
+        reverse_works: [
+            elec && st.damage.lamp_banks[3][0] && rear_l_dmg < 0.90,
+            elec && st.damage.lamp_banks[3][1] && rear_r_dmg < 0.90,
+        ],
+        extralight_intact: elec
+            && st.damage.lamp_banks[5][0]
+            && st.damage.lamp_banks[5][1]
+            && front_dmg < 0.80,
     });
     renderer.set_night_dusk(rig.night_dusk);
 
@@ -3983,9 +4018,9 @@ fn sync_renderer_to_sim_with_cam(
     };
     let window_cracks = [
         st.damage.windshield_damage.clamp(0.0, 1.0),
-        ((st.damage.deform_zones[2] - 0.35) / 0.55).clamp(0.0, 1.0),
-        ((st.damage.deform_zones[4] - 0.40) / 0.50).clamp(0.0, 1.0),
-        ((st.damage.deform_zones[3] - 0.40) / 0.50).clamp(0.0, 1.0),
+        ((rear_zone_dmg - 0.35) / 0.55).clamp(0.0, 1.0),
+        ((left_zone_dmg - 0.40) / 0.50).clamp(0.0, 1.0),
+        ((right_zone_dmg - 0.40) / 0.50).clamp(0.0, 1.0),
     ];
     renderer.set_car_wear(st.car_mud_amount, mud_rgb_srgb, window_cracks);
     renderer.set_brake_disc_temps([
@@ -4323,14 +4358,47 @@ fn build_rbrhud_telemetry_live(
         damage_turbo: dmg_lvl(st.damage.turbo_damage),
         damage_gearbox: dmg_lvl(1.0 - st.damage.gearbox_health),
         damage_clutch: dmg_lvl(1.0 - st.damage.clutch_health),
-        damage_diff: dmg_lvl(1.0 - st.damage.gearbox_health),
-        damage_battery: dmg_lvl(1.0 - st.damage.starter_health),
-        damage_exhaust: dmg_lvl(st.damage.deform_zones[2]),
+        damage_diff: dmg_lvl(
+            if st.damage.diff_intact.iter().any(|&ok| !ok) {
+                1.0
+            } else {
+                1.0 - st.damage.gearbox_health
+            },
+        ),
+        damage_battery: dmg_lvl(
+            (1.0 - st.damage.starter_health).max(1.0 - st.damage.battery_health),
+        ),
+        damage_exhaust: dmg_lvl(
+            [2usize, 12, 13, 14, 15]
+                .iter()
+                .map(|&z| st.damage.deform_zones[z])
+                .fold(0.0f32, f32::max),
+        ),
         damage_steering: dmg_lvl(st.damage.hub_damage[0].abs().max(st.damage.hub_damage[1].abs())),
-        damage_body_front: dmg_lvl(st.damage.deform_zones[0]),
-        damage_body_rear: dmg_lvl(st.damage.deform_zones[2]),
-        damage_body_left: dmg_lvl(st.damage.deform_zones[4]),
-        damage_body_right: dmg_lvl(st.damage.deform_zones[3]),
+        damage_body_front: dmg_lvl(
+            [0usize, 1, 7, 8, 9, 10, 11]
+                .iter()
+                .map(|&z| st.damage.deform_zones[z])
+                .fold(0.0f32, f32::max),
+        ),
+        damage_body_rear: dmg_lvl(
+            [2usize, 12, 13, 14, 15]
+                .iter()
+                .map(|&z| st.damage.deform_zones[z])
+                .fold(0.0f32, f32::max),
+        ),
+        damage_body_left: dmg_lvl(
+            [4usize, 20, 21, 22, 23]
+                .iter()
+                .map(|&z| st.damage.deform_zones[z])
+                .fold(0.0f32, f32::max),
+        ),
+        damage_body_right: dmg_lvl(
+            [3usize, 16, 17, 18, 19]
+                .iter()
+                .map(|&z| st.damage.deform_zones[z])
+                .fold(0.0f32, f32::max),
+        ),
         damage_windshield: dmg_lvl(st.damage.windshield_damage),
         damage_wheels,
         damage_brakes: {
@@ -12326,9 +12394,22 @@ impl ViewerApp {
         let Some(rig) = self.rig.as_mut() else {
             return;
         };
+        // Exact retail `rbr_sse_non4gb:0x004e7730` + `0x004e54a0` ±10 m vertical `.col` bit-15 ground raycast.
+        let pos = rig.sim.state.cog_pos_phys;
+        let car_up_world = rig.sim.state.orientation_phys * Vec3::Z;
+        let hit_flags = rig
+            .stage_collision
+            .raycast_segment(pos + Vec3::Z * 10.0, pos - Vec3::Z * 10.0)
+            .map(|h| h.flags);
+        let probe = rbr_gameplay::CallForHelpGroundProbe {
+            is_resetting_or_locked: rig.session.control_lock_remaining_s > 0.0,
+            allow_cfh_anywhere: false,
+            is_inverted: car_up_world.z < 0.0,
+            hit_flags,
+        };
         if let Some((_pos, _fwd, ev)) = rig
             .session
-            .trigger_call_for_help_at_velocity(rig.sim.state.linear_vel_phys)
+            .trigger_call_for_help_with_ground(rig.sim.state.linear_vel_phys, Some(probe))
         {
             // Retail `RBR!0x004e8df0` / `0x00576710` (`Audit C M11`): fade to black over `0..0.5 s`
             // and execute the actual physics pose teleport when `StageEvent::OutsideAssistanceCarReset`
@@ -12344,7 +12425,10 @@ impl ViewerApp {
             {
                 audio.handle_stage_events(&[ev]);
             }
-        } else if let Err(reason) = rig.session.can_call_for_help(rig.sim.state.linear_vel_phys) {
+        } else if let Err(reason) = rig
+            .session
+            .can_call_for_help_with_ground(rig.sim.state.linear_vel_phys, Some(probe))
+        {
             let subtitle = match reason {
                 rbr_gameplay::CallForHelpRejectReason::TooEarly => Some("WAIT 2S AFTER STAGE START"),
                 rbr_gameplay::CallForHelpRejectReason::CooldownActive => {
@@ -12355,6 +12439,15 @@ impl ViewerApp {
                 }
                 rbr_gameplay::CallForHelpRejectReason::MovingTooFast => {
                     Some("STOP VEHICLE (<5 KM/H) TO RECOVER")
+                }
+                rbr_gameplay::CallForHelpRejectReason::ResetInProgress => {
+                    Some("RECOVERY ALREADY IN PROGRESS")
+                }
+                rbr_gameplay::CallForHelpRejectReason::GroundBlocked => {
+                    Some("NO RECOVERY ZONE — CANNOT CALL FOR HELP HERE")
+                }
+                rbr_gameplay::CallForHelpRejectReason::InvertedGroundBlocked => {
+                    Some("INVERTED IN NO-RECOVERY ZONE")
                 }
                 rbr_gameplay::CallForHelpRejectReason::NotRunning => None,
             };

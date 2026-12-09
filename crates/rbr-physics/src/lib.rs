@@ -14,6 +14,7 @@
 pub mod body_collision;
 pub mod car_config;
 pub mod collision;
+pub mod damage_graph;
 pub mod drivetrain;
 pub mod surface;
 pub mod tyre;
@@ -23,29 +24,47 @@ use glam::{Mat4, Quat, Vec3};
 use thiserror::Error;
 
 pub use body_collision::{
-    ChassisProbe, ChassisStepReport, DamageZone, DynamicPropBody, DynamicPropKind,
-    MAX_DYNAMIC_PROPS, NGP_DAMAGE_REF_INV_MASS, STATIC_HARD_CONTACT_MIN_APPROACH_MPS,
-    apply_zone_impact_damage, apply_zone_impact_damage_for_mass, build_chassis_probes,
-    push_dynamic_prop, solve_hard_contact_impulse, solve_hard_contact_impulse_classified,
-    step_chassis_collision, step_dynamic_props,
+    ChassisHull, ChassisHullEdge, ChassisHullFace, ChassisImpactEvent, ChassisProbe,
+    ChassisStepReport, DamageZone, DynamicPropBody, DynamicPropKind, GatheredWorldContact,
+    HullRayHit, MAX_DYNAMIC_PROPS, NGP_DAMAGE_REF_INV_MASS, STATIC_HARD_CONTACT_MIN_APPROACH_MPS,
+    SweptHullContact, WorldChassisHull, apply_zone_impact_damage,
+    apply_zone_impact_damage_for_mass, build_chassis_probes, classify_legacy_damage_zone,
+    collect_swept_hull_contacts, generate_hull_world_contacts, integrate_remaining_substep_pose,
+    interpolate_pose_to_toi, prune_bendable_and_min_toi, push_dynamic_prop,
+    solve_hard_contact_impulse, solve_hard_contact_impulse_classified, step_chassis_collision,
+    step_chassis_collision_with_toi, step_dynamic_props,
 };
 pub use car_config::{
     ActiveDiffMap, BrakeFadeConfig, BrakeThermalWheelConfig, CarPhysicsConfig, ChassisBoundsConfig,
     DiffConfig, DiffType, DriveConfig, DrivetrainType, EngineConfig, EngineThermalConfig,
-    GearTorqueSummary, PhysicsPackSummary, StaticGeometryReadout, StrutKinematicsConfig, StrutPose,
-    SuspensionEval, WheelConfig, list_physics_packs, resolve_physics_for_car,
+    GearTorqueSummary, HingedBodyConfig, HingedStopSpringConfig, MountedBodyConfig,
+    PhysicsPackSummary, StaticGeometryReadout, StrutKinematicsConfig, StrutPose, SuspensionEval,
+    TurboConfig, WheelConfig, list_physics_packs, resolve_physics_for_car,
 };
 pub use collision::{
     BrakeWallHit, BreakablePropSpec, ChassisHit, CollisionObjectKind, DampingVolumeHit,
-    LBS_PROP_KEY_BIT, StageCollision, StageSurfaceOutcome, SurfaceHit, lbs_prop_key,
+    LBS_PROP_KEY_BIT, StageCollision, StageSurfaceOutcome, SurfaceHit, WorldCollisionTriangle,
+    lbs_prop_key, segment_triangle_contact,
+};
+pub use damage_graph::{
+    BASE_CATASTROPHIC_THRESH_NS, BASE_DEFORM_FACTOR, BASE_SIGNAL_THRESH_NS,
+    CATASTROPHIC_WEIGHT_ONE_ZONES, DamageCallbackKind, DamageDifficulty, DamageImpactResult,
+    SCRAPE_IMPULSE_SCALE, ZoneBinding, accumulate_deform_zone, apply_impact_64zone,
+    apply_scrape_impact_64zone, catastrophic_engine_kill, damage_lcg_jitter, damage_lcg_unit,
+    damage_mass_scale, dispatch_zone_components, execute_damage_callback, unscale_by_damage_scale,
+    zone_bindings, zone_catastrophic_weight, zone_damage_neighbors, zone_deform_neighbors,
 };
 pub use drivetrain::{
-    ClutchBiteMode, DrivetrainOutput, DrivetrainStepInput, NGP_REF_AIR_DENSITY, PowertrainState,
-    PowertrainStepInput, RepairChannel, VehicleDamageState, apply_gear_crunch_wear,
-    compute_gear_grind_pitch, evaluate_als_afterburn_factor, evaluate_brake_temp_cof,
+    COOLANT_BOIL_TEMP_K, COOLANT_CP_J_KG_K, COOLANT_LATENT_HEAT_J_KG, ClutchBiteMode,
+    DrivetrainOutput, DrivetrainStepInput, ENGINE_BLOCK_CP_J_KG_K, GAS_R_AIR, GasChamber,
+    NGP_REF_AIR_DENSITY, PowertrainState, PowertrainStepInput, RepairChannel, VehicleDamageState,
+    advance_crank_angle, apply_gear_crunch_wear, compute_gear_grind_pitch, coolant_boiloff,
+    coolant_fluid_mix, engine_throttle_opening, eval_compressor_map, eval_lut16, eval_turbine_map,
+    eval_uniform_lut, evaluate_als_afterburn_factor, evaluate_brake_temp_cof,
     evaluate_engine_torque, evaluate_engine_torque_full, evaluate_engine_torque_ngp,
-    evaluate_rev_limiter_cylinder_mask, isa_atmosphere, step_brakes_and_thermal,
-    step_cylinder_gasket_wear, step_drivetrain, step_powertrain,
+    evaluate_rev_limiter_cylinder_mask, fast_pow_1_5, fast_pow_5_7, fast_pow_quarter,
+    gas_enthalpy_proxy, isa_atmosphere, step_brakes_and_thermal, step_cylinder_gasket_wear,
+    step_drivetrain, step_powertrain, step_thermostat_circulation, turbo_map_speed_bracket,
 };
 pub use surface::{
     StageSurface, SurfaceDatabase, SurfaceMaterial, SurfaceType, TyreCompound, WheelTyreOverride,
@@ -58,7 +77,9 @@ pub use tyre::{
 pub use vehicle::{
     CarInputs, FIXED_DT, FfbSettings, StageWearState, VehicleSim, VehicleSnapshot, VehicleState,
     VehicleStateFingerprint, WheelId, WheelState, compute_wheel_rim_floor_radii, flat_test_stage,
-    flat_test_stage_with_surfaces, probe_wheel_three_ray_contact,
+    flat_test_stage_with_surfaces, hinged_aero_flap_torque, hinged_frame_rot_bf_to_rf,
+    hinged_parent_inertial_accel, hinged_stop_spring_torque, probe_wheel_three_ray_contact,
+    step_hinged_panel_1dof,
 };
 
 /// Errors produced while loading stage collision, surface tables, or car physics packs.

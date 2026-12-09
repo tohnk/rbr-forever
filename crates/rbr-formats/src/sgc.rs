@@ -552,6 +552,257 @@ impl SgcMesh {
     }
 }
 
+/// Square byte lookup map embedded inside an `.sgc` chunk `(16, 0)` collision mesh
+/// (`coll.tga` deform/panel map or `coll2.tga` 64-zone mechanical damage map).
+///
+/// Provenance: hedgehog3d_dll:0x1000a3f0, hedgehog3d_dll:0x1001ec90
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SgcCollisionMap {
+    pub name: String,
+    pub width: u32,
+    pub data: Vec<u8>,
+}
+
+/// Triangle face entry inside an `.sgc` chunk `(16, 0)` collision mesh
+/// (`HedgeHog3D.dll!0x1000a3f0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SgcCollisionFace {
+    pub vertices: [u32; 3],
+    pub uvs: [u32; 3],
+}
+
+/// Fully decoded `(16, 0)` collision hull mesh with optional UV damage/deform lookup maps
+/// (`HedgeHog3D.dll!0x1000a3f0`, `0x1001ec90`).
+///
+/// Map slot assignment matches `HedgeHog3D.dll!0x1001ef6e..0x1001ef8b`:
+/// - `deform_map` (first `.sgc` map, `coll.tga`, `32×32` on 106/108 cars) -> RBR Map 2 (`hull+0x689`, deform/panel zone).
+/// - `damage_map` (second `.sgc` map, `coll2.tga`, `256×256` on 108/108 cars) -> RBR Map 1 (`hull+0x688`, primary 64-zone mechanical damage node).
+///
+/// Provenance: hedgehog3d_dll:0x1000a3f0, hedgehog3d_dll:0x1001ec90
+#[derive(Debug, Clone, PartialEq)]
+pub struct SgcCollisionMesh {
+    pub name: String,
+    pub node_id: u32,
+    pub parent_id: u32,
+    pub object_offset: SgcPrs,
+    pub node_matrix_rows: [[f32; 4]; 3],
+    pub vertices: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub faces: Vec<SgcCollisionFace>,
+    /// First map in chunk `(16, 0)` (`coll.tga` -> RBR deform/panel map `hull+0x40c`).
+    pub deform_map: Option<SgcCollisionMap>,
+    /// Second map in chunk `(16, 0)` (`coll2.tga` -> RBR mechanical damage map `hull+0x408`).
+    pub damage_map: Option<SgcCollisionMap>,
+}
+
+impl SgcCollisionMesh {
+    /// Converts the 3×4 `node_matrix_rows` from `FUN_1000c6c0` into a column-major 4×4 matrix
+    /// (`cols[col][row]`, compatible with `glam::Mat4::from_cols_array_2d`).
+    #[must_use]
+    pub const fn node_matrix_col_major(&self) -> [[f32; 4]; 4] {
+        let [r0, r1, r2] = self.node_matrix_rows;
+        [
+            [r0[0], r1[0], r2[0], 0.0],
+            [r0[1], r1[1], r2[1], 0.0],
+            [r0[2], r1[2], r2[2], 0.0],
+            [r0[3], r1[3], r2[3], 1.0],
+        ]
+    }
+
+    /// Transforms all local collision hull vertices by `NodeTM * ObjectOffset` and swaps
+    /// `(x, y, z) -> (x, z, y)` into RBR physics RH Z-up car `_VF` space
+    /// (`+X` left, `-Y` forward, `+Z` up), matching `HedgeHog3D.dll!0x1001ed80..0x1001ee39`.
+    ///
+    /// Provenance: hedgehog3d_dll:0x1001ec90
+    #[must_use]
+    pub fn transformed_vertices_phys(&self) -> Vec<[f32; 3]> {
+        let m = mat4_mul(
+            self.node_matrix_col_major(),
+            self.object_offset.to_col_major_mat4(),
+        );
+        self.vertices
+            .iter()
+            .map(|&v| {
+                let x = m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2] + m[3][0];
+                let y = m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2] + m[3][1];
+                let z = m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2] + m[3][2];
+                // Swap Y and Z from LH Y-up to RBR physics RH Z-up `_VF`.
+                [x, z, y]
+            })
+            .collect()
+    }
+
+    /// Parses one `(16, 0)` collision mesh chunk payload (`HedgeHog3D.dll!0x1000a3f0`).
+    ///
+    /// Trailing bytes after the second lookup map are ignored (17/108 shipped RSF cars carry
+    /// 60 or 64,513 trailing bytes after `map1`, which retail `0x1000a797` skips via `payload_size`).
+    ///
+    /// Provenance: hedgehog3d_dll:0x1000a3f0
+    pub fn parse(payload: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(payload);
+        let name = r.read_cstr()?;
+        let node_id = r.read_u32()?;
+        let parent_id = r.read_u32()?;
+        let object_offset = read_prs(&mut r)?;
+
+        let mut node_matrix_rows = [[0.0f32; 4]; 3];
+        for row in &mut node_matrix_rows {
+            for cell in row.iter_mut() {
+                *cell = r.read_f32()?;
+            }
+        }
+
+        let vertex_count = r.read_u32()? as usize;
+        let v_bytes = vertex_count
+            .checked_mul(12)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "sgc.collision_mesh",
+                detail: format!("overflowing vertex count {vertex_count} in '{name}'"),
+            })?;
+        if v_bytes > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: v_bytes,
+                available: r.remaining(),
+            });
+        }
+        let mut vertices = Vec::with_capacity(vertex_count);
+        for _ in 0..vertex_count {
+            vertices.push(r.read_vec3()?);
+        }
+
+        let uv_count = r.read_u32()? as usize;
+        let uv_bytes = uv_count
+            .checked_mul(8)
+            .ok_or_else(|| FormatError::InvalidData {
+                context: "sgc.collision_mesh",
+                detail: format!("overflowing UV count {uv_count} in '{name}'"),
+            })?;
+        if uv_bytes > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: uv_bytes,
+                available: r.remaining(),
+            });
+        }
+        let mut uvs = Vec::with_capacity(uv_count);
+        for _ in 0..uv_count {
+            uvs.push([r.read_f32()?, r.read_f32()?]);
+        }
+
+        let face_count = r.read_u32()? as usize;
+        let face_stride = if uv_count > 0 { 24usize } else { 12usize };
+        let face_bytes =
+            face_count
+                .checked_mul(face_stride)
+                .ok_or_else(|| FormatError::InvalidData {
+                    context: "sgc.collision_mesh",
+                    detail: format!("overflowing face count {face_count} in '{name}'"),
+                })?;
+        if face_bytes > r.remaining() {
+            return Err(FormatError::UnexpectedEof {
+                offset: r.pos(),
+                needed: face_bytes,
+                available: r.remaining(),
+            });
+        }
+        let mut faces = Vec::with_capacity(face_count);
+        for _ in 0..face_count {
+            let v0 = r.read_u32()?;
+            let v1 = r.read_u32()?;
+            let v2 = r.read_u32()?;
+            if v0 as usize >= vertex_count
+                || v1 as usize >= vertex_count
+                || v2 as usize >= vertex_count
+            {
+                return Err(FormatError::InvalidData {
+                    context: "sgc.collision_mesh",
+                    detail: format!(
+                        "collision mesh '{name}' face vertex indices ({v0}, {v1}, {v2}) out of bounds for {vertex_count} vertices"
+                    ),
+                });
+            }
+            let face_uvs = if uv_count > 0 {
+                let u0 = r.read_u32()?;
+                let u1 = r.read_u32()?;
+                let u2 = r.read_u32()?;
+                if u0 as usize >= uv_count || u1 as usize >= uv_count || u2 as usize >= uv_count {
+                    return Err(FormatError::InvalidData {
+                        context: "sgc.collision_mesh",
+                        detail: format!(
+                            "collision mesh '{name}' face UV indices ({u0}, {u1}, {u2}) out of bounds for {uv_count} UVs"
+                        ),
+                    });
+                }
+                [u0, u1, u2]
+            } else {
+                [0, 0, 0]
+            };
+            faces.push(SgcCollisionFace {
+                vertices: [v0, v1, v2],
+                uvs: face_uvs,
+            });
+        }
+
+        let read_collision_map = |r: &mut Reader<'_>, mesh_name: &str| -> Result<Option<SgcCollisionMap>> {
+            let map_name = r.read_cstr()?;
+            let width = r.read_u32()?;
+            let present = r.read_u8()?;
+            if present == 0 {
+                return Ok(None);
+            }
+            let w_usize = width as usize;
+            let nbytes = w_usize
+                .checked_mul(w_usize)
+                .ok_or_else(|| FormatError::InvalidData {
+                    context: "sgc.collision_mesh",
+                    detail: format!(
+                        "overflowing map '{map_name}' width {width} in '{mesh_name}'"
+                    ),
+                })?;
+            if nbytes > r.remaining() {
+                return Err(FormatError::UnexpectedEof {
+                    offset: r.pos(),
+                    needed: nbytes,
+                    available: r.remaining(),
+                });
+            }
+            let bytes = r.read_bytes(nbytes)?.to_vec();
+            Ok(Some(SgcCollisionMap {
+                name: map_name,
+                width,
+                data: bytes,
+            }))
+        };
+
+        let mut deform_map = None;
+        let mut damage_map = None;
+        if r.remaining() >= 1 {
+            let has_maps = r.read_u8()?;
+            if has_maps == 1 {
+                deform_map = read_collision_map(&mut r, &name)?;
+                if r.remaining() > 0 {
+                    damage_map = read_collision_map(&mut r, &name)?;
+                }
+            }
+        }
+        // Intentionally ignore any trailing bytes after map1 (`HedgeHog3D.dll!0x1000a797`).
+
+        Ok(Self {
+            name,
+            node_id,
+            parent_id,
+            object_offset,
+            node_matrix_rows,
+            vertices,
+            uvs,
+            faces,
+            deform_map,
+            damage_map,
+        })
+    }
+}
+
 /// Fully decoded `.sgc` car/object scene ready for rendering.
 #[derive(Debug, Clone)]
 pub struct SgcScene {
@@ -560,6 +811,8 @@ pub struct SgcScene {
     pub transform_nodes: Vec<SgcTransformNode>,
     /// Named `(19, 47)` helper nodes decoded from `Aux(18, 0)` (`Point_antenna_*`, `Point_engine`, etc.).
     pub point_helpers: Vec<SgcTransformNode>,
+    /// Decoded `(16, 0)` collision hull meshes (`c_e_body`, `c_e_bonnet`, `c_e_bumper_f`, etc.).
+    pub collision_meshes: Vec<SgcCollisionMesh>,
 }
 
 impl SgcScene {
@@ -578,6 +831,7 @@ impl SgcScene {
         let mut meshes = Vec::new();
         let mut transform_nodes = Vec::new();
         let mut point_helpers = Vec::new();
+        let mut collision_meshes = Vec::new();
 
         while !r.is_eof() {
             let hdr_size = r.read_u32()? as usize;
@@ -618,6 +872,9 @@ impl SgcScene {
                 SgcChunkKind::Aux(18, 0) => {
                     parse_aux18_point_helpers(payload, &mut point_helpers);
                 }
+                SgcChunkKind::CollisionMesh => {
+                    collision_meshes.push(SgcCollisionMesh::parse(payload)?);
+                }
                 _ => {}
             }
         }
@@ -627,7 +884,17 @@ impl SgcScene {
             meshes,
             transform_nodes,
             point_helpers,
+            collision_meshes,
         })
+    }
+
+    /// Returns the main chassis body collision hull (`c_e_body`, registered as `"MrCarCollision"`
+    /// by `HedgeHog3D.dll!0x1001ec90`) if present.
+    #[must_use]
+    pub fn body_collision_mesh(&self) -> Option<&SgcCollisionMesh> {
+        self.collision_meshes
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("c_e_body"))
     }
 
     /// Resolves the chained parent-to-mesh `NodeTM` (without `mesh.object_offset`) for every mesh
@@ -1592,5 +1859,71 @@ mod tests {
         assert_eq!(disp, 0.0);
         assert_eq!(out[0], [0.0, 0.0, 0.0]);
         assert_eq!(scrape[0], 0.0);
+    }
+
+    #[test]
+    fn parses_collision_mesh_chunk_with_uv_maps_and_trailing_bytes() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"c_e_body\0");
+        payload.extend_from_slice(&42u32.to_le_bytes()); // node_id
+        payload.extend_from_slice(&u32::MAX.to_le_bytes()); // parent_id
+        // ObjectOffset PRS: pos=(0.1, 0.2, 0.3), rot=0, scale=(1,1,1)
+        for f in [0.1f32, 0.2, 0.3, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0] {
+            payload.extend_from_slice(&f.to_le_bytes());
+        }
+        // NodeTM 3x4: translation (1.0, 2.0, 3.0)
+        for f in [1.0f32, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0, 3.0] {
+            payload.extend_from_slice(&f.to_le_bytes());
+        }
+        // 3 vertices
+        payload.extend_from_slice(&3u32.to_le_bytes());
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in v {
+                payload.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        // 3 UVs
+        payload.extend_from_slice(&3u32.to_le_bytes());
+        for uv in [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0]] {
+            payload.extend_from_slice(&uv[0].to_le_bytes());
+            payload.extend_from_slice(&uv[1].to_le_bytes());
+        }
+        // 1 face
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        for idx in [0u32, 1, 2, 0, 1, 2] {
+            payload.extend_from_slice(&idx.to_le_bytes());
+        }
+        // has_maps = 1
+        payload.push(1);
+        // map0: coll.tga (2x2) -> deform_map
+        payload.extend_from_slice(b"coll.tga\0");
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.push(1);
+        payload.extend_from_slice(&[1, 2, 3, 4]);
+        // map1: coll2.tga (2x2) -> damage_map
+        payload.extend_from_slice(b"coll2.tga\0");
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.push(1);
+        payload.extend_from_slice(&[11, 12, 13, 14]);
+        // Trailing bytes (matching 17/108 RSF cars) must be ignored cleanly.
+        payload.extend_from_slice(&[0xAA; 60]);
+
+        let mut buf = Vec::from(SGC_MAGIC.as_slice());
+        push_chunk(&mut buf, 16, 0, &payload);
+        let scene = SgcScene::parse(&buf).unwrap();
+        let body = scene.body_collision_mesh().expect("c_e_body present");
+        assert_eq!(body.vertices.len(), 3);
+        assert_eq!(body.faces.len(), 1);
+        let def_map = body.deform_map.as_ref().expect("deform_map");
+        assert_eq!(def_map.name, "coll.tga");
+        assert_eq!(def_map.data, vec![1, 2, 3, 4]);
+        let dmg_map = body.damage_map.as_ref().expect("damage_map");
+        assert_eq!(dmg_map.name, "coll2.tga");
+        assert_eq!(dmg_map.data, vec![11, 12, 13, 14]);
+        // Vertex 0: LH (1.1, 2.2, 3.3) -> RH Z-up _VF (1.1, 3.3, 2.2)
+        let phys = body.transformed_vertices_phys();
+        assert!((phys[0][0] - 1.1).abs() < 1e-5);
+        assert!((phys[0][1] - 3.3).abs() < 1e-5);
+        assert!((phys[0][2] - 2.2).abs() < 1e-5);
     }
 }

@@ -123,7 +123,41 @@ pub enum CallForHelpRejectReason {
     TooEarly,
     CooldownActive,
     MovingTooFast,
+    /// Car is already resetting or control-locked (`rbr_sse_non4gb:0x004e7730` reason `0`, `CCar::vfn[35]` `0x005293e0`).
+    ResetInProgress,
+    /// 10 m vertical ground raycast hit a `.col` triangle with `flag_low_bit15` (`0x8000`, unconditional no-CFH zone; reason `1`).
+    GroundBlocked,
+    /// Car is inverted (`car_up_world.z < 0.0`) over a `.col` triangle with `flag_high_bit15` (`0x8000_0000`; reason `2`).
+    InvertedGroundBlocked,
 }
+
+/// Optional vertical `.col` ground raycast & car-state probe passed into
+/// [`StageSession::can_call_for_help_with_ground`] (`rbr_sse_non4gb:0x004e7730`, `0x004e54a0`, `0x005293e0`, `0x005666b0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CallForHelpGroundProbe {
+    /// True when `CCar::vfn[35]` (`0x005293e0`, resetting/locked) is nonzero — REJECTS with `ResetInProgress` (reason `0`).
+    pub is_resetting_or_locked: bool,
+    /// True when `CGameflow::0x005666b0` allows Call-for-Help anywhere (bypasses ground flags).
+    pub allow_cfh_anywhere: bool,
+    /// True when `car_up_world.z < 0.0` (car rolled onto roof/inverted).
+    pub is_inverted: bool,
+    /// `(flag_low_bit15, flag_high_bit15)` from the `±10 m` vertical ground raycast (`0x004e54a0` -> `0x004fe810`),
+    /// or `None` if no ground triangle was struck within `±10 m`.
+    pub hit_flags: Option<(bool, bool)>,
+}
+
+/// Retail NGP 7.5 rev 779 stopped-tick sample interval (`500 / 720 s ≈ 0.69444 s`;
+/// `rbr_sse_non4gb:0x004a0320` patched at `0x004a033a` by `ngp_dll:0x100f97d4`).
+pub const STOPPED_SAMPLE_INTERVAL_S: f32 = 500.0 / 720.0;
+/// Retail progress threshold per sample interval (`4.0 m`; `rbr_sse_non4gb:0x0072d150`).
+pub const STOPPED_PROGRESS_DELTA_M: f32 = 4.0;
+/// Retail NGP 7.5 rev 779 stopped-tick threshold (`stopped_ticks > 25` => `>= 26` samples ≈ `18.06 s`;
+/// `rbr_sse_non4gb:0x004e9bc8` / `0x004e9c15` / `0x005735b6` patched from `5` to `25` by `ngp_dll:0x100f9897`).
+pub const STOPPED_RETIRE_TICKS_NGP: u32 = 25;
+/// Minimum elapsed stage time before stopped/drivability retirement checks arm (`5.0 s`; `rbr_sse_non4gb:0x004e9b23`).
+pub const STOPPED_MIN_STAGE_TIME_S: f32 = 5.0;
+/// Retail `car+0x9e8` rollover / `< 3` wheels grounded duration before CFH prompt fires (`8.0 s`; `rbr_sse_non4gb:0x007316b4`).
+pub const FEW_WHEELS_CFH_PROMPT_S: f32 = 8.0;
 
 /// Outcome of a spectator-zone incident (`RBR!0x004e8fa0` vs Champion-tier `0x00579e29` / `0x0049c170`).
 #[derive(Debug, Clone, PartialEq)]
@@ -464,6 +498,14 @@ pub struct StageSession {
     rescue_heli_retire_countdown_s: Option<f32>,
     /// Accumulated seconds spent with terminal engine/hydrolock failure (`RBR!0x0057a49c`).
     terminal_damage_timer_s: f32,
+    /// Retail `rbr_car_stopped_tick_counter` (`0x004a0320` + NGP `500/720 s`) sample accumulator.
+    stopped_sample_accum_s: f32,
+    /// Driveline progress distance (m) captured at the previous stopped-tick sample.
+    stopped_prev_dist_m: f32,
+    /// Consecutive stopped sample ticks where `|dist - prev_dist| < 4.0 m` (`0x004a0320`).
+    pub stopped_ticks: u32,
+    /// Retail `CHUD+0x138 = 4` stopped/inverted Call-for-Help prompt indicator (`0x004e9c02`).
+    pub cfh_prompt_active: bool,
     /// Retail `CHUD+0x270` outside-assistance timer (`0.0` on signal, `9999.9` inactive;
     /// `RBR!0x005772e0` / `0x00573900` / `0x00576710`).
     outside_assistance_age_s: f32,
@@ -714,6 +756,10 @@ impl StageSession {
             offstage_retire_countdown_s: None,
             rescue_heli_retire_countdown_s: None,
             terminal_damage_timer_s: 0.0,
+            stopped_sample_accum_s: 0.0,
+            stopped_prev_dist_m: start_dist_m,
+            stopped_ticks: 0,
+            cfh_prompt_active: false,
             outside_assistance_age_s: OUTSIDE_ASSISTANCE_INACTIVE_AGE_S,
             outside_assistance_charged: true,
             rollover_timer_s: 0.0,
@@ -764,6 +810,10 @@ impl StageSession {
         self.offstage_retire_countdown_s = None;
         self.rescue_heli_retire_countdown_s = None;
         self.terminal_damage_timer_s = 0.0;
+        self.stopped_sample_accum_s = 0.0;
+        self.stopped_prev_dist_m = self.projection.distance_m;
+        self.stopped_ticks = 0;
+        self.cfh_prompt_active = false;
     }
 
     /// Resets the stage run cleanly back to the start line (used on `R` full restart).
@@ -1224,15 +1274,34 @@ impl StageSession {
             .then_some(self.outside_assistance_age_s)
     }
 
-    /// Checks all retail Call-for-Help gates (`RBR!0x0056a620`, `0x00573920`, `0x004e7730`):
-    /// - phase must be [`StagePhase::Running`]
-    /// - no off-stage or rescue-helicopter retirement countdown armed
-    /// - elapsed stage time (`total_time_s()`) `>= 2.0 s` (`0x0072ad94`)
-    /// - outside-assistance cooldown timer `>= 8.5 s` (`0x00746890`, preventing pending penalty overwrite)
-    /// - 3D vehicle linear speed `<= 1.5 m/s` (`0x0072dcdc`)
+    /// Checks all retail Call-for-Help gates (`RBR!0x0056a620`, `0x00573920`, `0x004e7730`) without a
+    /// live `.col` ground raycast probe (delegates to [`Self::can_call_for_help_with_ground`] with
+    /// `ground = None`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0056a620, rbr_sse_non4gb:0x00573920, rbr_sse_non4gb:0x004e7730
     pub fn can_call_for_help(&self, linear_vel_phys: Vec3) -> Result<(), CallForHelpRejectReason> {
+        self.can_call_for_help_with_ground(linear_vel_phys, None)
+    }
+
+    /// Checks all retail Call-for-Help gates (`RBR!0x0056a620`, `0x00573920`, `0x004e7730`,
+    /// `0x004e54a0`, `0x005293e0`, `0x005666b0`):
+    /// - phase must be [`StagePhase::Running`]
+    /// - no off-stage or rescue-helicopter retirement countdown armed
+    /// - elapsed stage time (`total_time_s()`) `>= 2.0 s` (`0x0072ad94`)
+    /// - outside-assistance cooldown timer `>= 8.5 s` (`0x00746890`)
+    /// - `CCar::vfn[35]` (`is_resetting_or_locked`) must be `false` (nonzero REJECTS with `ResetInProgress`)
+    /// - 3D vehicle linear speed `<= 1.5 m/s` (`0x0072dcdc`)
+    /// - unless `allow_cfh_anywhere` is set, the `±10 m` vertical `.col` ground raycast must not hit
+    ///   `flag_low_bit15` (`0x8000` -> `GroundBlocked`) or `is_inverted && flag_high_bit15`
+    ///   (`0x8000_0000` -> `InvertedGroundBlocked`)
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0056a620, rbr_sse_non4gb:0x00573920, rbr_sse_non4gb:0x004e7730,
+    /// rbr_sse_non4gb:0x004e54a0, rbr_sse_non4gb:0x005293e0, rbr_sse_non4gb:0x005666b0
+    pub fn can_call_for_help_with_ground(
+        &self,
+        linear_vel_phys: Vec3,
+        ground: Option<CallForHelpGroundProbe>,
+    ) -> Result<(), CallForHelpRejectReason> {
         if !matches!(self.phase, StagePhase::Running) {
             return Err(CallForHelpRejectReason::NotRunning);
         }
@@ -1245,9 +1314,25 @@ impl StageSession {
         if self.outside_assistance_age_s < CALL_FOR_HELP_COOLDOWN_S {
             return Err(CallForHelpRejectReason::CooldownActive);
         }
+        if let Some(probe) = ground
+            && probe.is_resetting_or_locked
+        {
+            return Err(CallForHelpRejectReason::ResetInProgress);
+        }
         let speed_mps = linear_vel_phys.length();
         if !speed_mps.is_finite() || speed_mps > CALL_FOR_HELP_MAX_SPEED_MPS {
             return Err(CallForHelpRejectReason::MovingTooFast);
+        }
+        if let Some(probe) = ground
+            && !probe.allow_cfh_anywhere
+            && let Some((low_bit15, high_bit15)) = probe.hit_flags
+        {
+            if low_bit15 {
+                return Err(CallForHelpRejectReason::GroundBlocked);
+            }
+            if probe.is_inverted && high_bit15 {
+                return Err(CallForHelpRejectReason::InvertedGroundBlocked);
+            }
         }
         Ok(())
     }
@@ -1270,7 +1355,19 @@ impl StageSession {
         &mut self,
         linear_vel_phys: Vec3,
     ) -> Option<(Vec3, Vec3, StageEvent)> {
-        self.can_call_for_help(linear_vel_phys).ok()?;
+        self.trigger_call_for_help_with_ground(linear_vel_phys, None)
+    }
+
+    /// Full retail Call-for-Help trigger including the `±10 m` vertical `.col` bit-15 ground
+    /// raycast gate (`rbr_sse_non4gb:0x004e7730`, `0x004e54a0`, `0x00576710`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004e7730, rbr_sse_non4gb:0x004e54a0, rbr_sse_non4gb:0x00576710
+    pub fn trigger_call_for_help_with_ground(
+        &mut self,
+        linear_vel_phys: Vec3,
+        ground: Option<CallForHelpGroundProbe>,
+    ) -> Option<(Vec3, Vec3, StageEvent)> {
+        self.can_call_for_help_with_ground(linear_vel_phys, ground).ok()?;
         let penalty_s = self.assistance_rule.penalty_s();
         // Retail `CHUD::OnOutsideAssistance` (`RBR!0x00573900` -> `0x00576710`): reset `CHUD+0x270`
         // to `0.0` so the penalty posts to `CHUD+0x140` (and UDP wire offset 12) when age crosses
@@ -1895,10 +1992,11 @@ impl StageSession {
                     vehicle.engine_coolant_temp_k.is_finite()
                         && vehicle.engine_coolant_temp_k > 393.15,
                 );
-                // Retail `RBR!0x004ae510` / `0x004ef5f0`: gearbox dog-ring/synchro failure.
+                // Retail `RBR!0x004ae510` / `0x004ef5f0`: gearbox dog-ring/synchro or shift-actuator failure.
                 maybe_emit_damage(
                     DamageSpeechKind::GearboxBroke,
-                    vehicle.gearbox_health.is_finite() && vehicle.gearbox_health <= 0.25,
+                    !vehicle.damage.gear_actuator_intact
+                        || (vehicle.gearbox_health.is_finite() && vehicle.gearbox_health <= 0.25),
                 );
                 // Corrected semantic mapping (`sus_broke.ogg`, fixing retail's `0x004ae260` swap).
                 let sus_broken = vehicle
@@ -1911,13 +2009,14 @@ impl StageSession {
                         .iter()
                         .any(|&d| d.is_finite() && d >= 0.85);
                 maybe_emit_damage(DamageSpeechKind::SuspensionBroke, sus_broken);
-                // Retail `RBR!0x004ae414`: front brake fade / loss while pressing brake.
-                let brakes_lost = inputs.brake > 0.25
-                    && vehicle
-                        .wheels
-                        .iter()
-                        .take(2)
-                        .any(|w| w.brake_cof_live.is_finite() && w.brake_cof_live <= 0.12);
+                // Retail `RBR!0x004ae414` / `0x004ec9a0`: front brake fade or hydraulic circuit failure.
+                let brakes_lost = !vehicle.damage.brake_circuit_intact
+                    || (inputs.brake > 0.25
+                        && vehicle
+                            .wheels
+                            .iter()
+                            .take(2)
+                            .any(|w| w.brake_cof_live.is_finite() && w.brake_cof_live <= 0.12));
                 maybe_emit_damage(DamageSpeechKind::LostBrakes, brakes_lost);
                 // Severe engine failure / hydrolock (`problem_engine.ogg`).
                 let eng_problem = !vehicle.damage.is_engine_alive()
@@ -1931,16 +2030,19 @@ impl StageSession {
                     .any(|&d| d.is_finite() && d >= 0.85);
                 maybe_emit_damage(DamageSpeechKind::SteeringBroke, steer_broken);
                 // Retail `CCarDamageSpeech` (`RBR!0x007c37e0[1]`): flat battery / exhausted starter
-                // (`batterys_flat.ogg`, `starter_health <= 0.05`).
-                let battery_flat = vehicle.damage.starter_health.is_finite()
-                    && vehicle.damage.starter_health <= 0.05;
+                // (`batterys_flat.ogg`, `starter_health <= 0.05` or `!starter_intact` / `battery < 0.5`).
+                let battery_flat = !vehicle.damage.starter_intact
+                    || vehicle.damage.battery_health < 0.50
+                    || (vehicle.damage.starter_health.is_finite()
+                        && vehicle.damage.starter_health <= 0.05);
                 maybe_emit_damage(DamageSpeechKind::BatteryFlat, battery_flat);
-                // Retail `CCarDamageSpeech` (`RBR!0x007c37e0[7]`): thermal engine seizure / fire
-                // (`weve_got_fire.ogg`, dead engine with extreme engine/coolant overheat).
-                let engine_fire = !vehicle.damage.is_engine_alive()
-                    && ((vehicle.engine_temp_k.is_finite() && vehicle.engine_temp_k >= 393.15)
-                        || (vehicle.engine_coolant_temp_k.is_finite()
-                            && vehicle.engine_coolant_temp_k > 393.15));
+                // Retail `CCarDamageSpeech` (`RBR!0x007c37e0[7]`): thermal engine seizure or
+                // `RBR!0x004ef680` 5% catastrophic fire (`weve_got_fire.ogg`).
+                let engine_fire = vehicle.damage.engine_fire_triggered
+                    || (!vehicle.damage.is_engine_alive()
+                        && ((vehicle.engine_temp_k.is_finite() && vehicle.engine_temp_k >= 393.15)
+                            || (vehicle.engine_coolant_temp_k.is_finite()
+                                && vehicle.engine_coolant_temp_k > 393.15)));
                 maybe_emit_damage(DamageSpeechKind::EngineFire, engine_fire);
 
                 // Heavy impact vocal reaction (`CCollisionSnd` `0x004b29d7`: impulse >= 8000 N·s).
@@ -2043,6 +2145,46 @@ impl StageSession {
                     }
                 } else {
                     self.terminal_damage_timer_s = 0.0;
+
+                    // Retail `rbr_car_stopped_tick_counter` (`0x004a0320`, NGP `500/720 s` sample
+                    // interval) + `CCar::CheckRetirementAndCallForHelp` (`0x004e9af0`, NGP `> 25`
+                    // stopped ticks = ~18.06 s, guarded by `race_time_s >= 5.0 s`).
+                    self.stopped_sample_accum_s += dt;
+                    let mut sampled_this_tick = false;
+                    while self.stopped_sample_accum_s >= STOPPED_SAMPLE_INTERVAL_S {
+                        self.stopped_sample_accum_s -= STOPPED_SAMPLE_INTERVAL_S;
+                        sampled_this_tick = true;
+                        if (dist - self.stopped_prev_dist_m).abs() < STOPPED_PROGRESS_DELTA_M {
+                            self.stopped_ticks = self.stopped_ticks.saturating_add(1);
+                        } else {
+                            self.stopped_ticks = 0;
+                        }
+                        self.stopped_prev_dist_m = dist;
+                    }
+                    if sampled_this_tick
+                        && self.stopped_ticks > 0
+                        && self.race_time_s >= STOPPED_MIN_STAGE_TIME_S
+                    {
+                        if self.stopped_ticks > STOPPED_RETIRE_TICKS_NGP
+                            && !vehicle.is_mechanically_drivable
+                        {
+                            if let Some(ev) = self.retire_now(StageRetireReason::TerminalDamage) {
+                                events.push(StageEvent::IncidentSpeech(
+                                    IncidentSpeechKind::SendHeli,
+                                ));
+                                events.push(ev);
+                            }
+                        } else if self.rollover_timer_s > FEW_WHEELS_CFH_PROMPT_S
+                            || self.stopped_ticks > STOPPED_RETIRE_TICKS_NGP
+                        {
+                            self.cfh_prompt_active =
+                                self.can_call_for_help(vehicle.linear_vel_phys).is_ok();
+                        } else {
+                            self.cfh_prompt_active = false;
+                        }
+                    } else if self.stopped_ticks == 0 && self.rollover_timer_s <= FEW_WHEELS_CFH_PROMPT_S {
+                        self.cfh_prompt_active = false;
+                    }
                 }
             }
         }
@@ -3355,6 +3497,152 @@ mod tests {
         assert!(
             !sess.wrong_way_active,
             "L6: moving along driveline must clear latched wrong_way_active"
+        );
+    }
+
+    #[test]
+    fn mechanical_drivability_retirement_after_26_stopped_ticks_and_cfh_bit15_ground_gates() {
+        let samples: Vec<DrivelineSample> = (0..40)
+            .map(|i| DrivelineSample {
+                distance_m: i as f32 * 10.0,
+                position: Vec3::new(0.0, -(i as f32) * 10.0, 0.0),
+                tangent: Vec3::NEG_Y,
+            })
+            .collect();
+        let make_session = || {
+            let dl = DrivelineTrack::from_samples(samples.clone());
+            let markers = DlsStageMarkers {
+                start_m: 10.0,
+                split1_m: None,
+                split2_m: None,
+                finish_m: 380.0,
+                stop_control_m: None,
+            };
+            let cat = PaceNoteCatalog::load_from_game_root(Path::new("/nonexistent"));
+            let sched = PaceNoteScheduler::new(Vec::new(), cat);
+            let mut s = StageSession::from_parts(
+                "retire_cfh_test".to_string(),
+                10,
+                dl,
+                markers,
+                sched,
+                Vec3::new(0.0, -20.0, 0.0),
+                true,
+            );
+            s.phase = StagePhase::Running;
+            s
+        };
+
+        // 1. Healthy stationary car (`is_mechanically_drivable = true`) NEVER retires after 25 s,
+        //    and activates `cfh_prompt_active` after 26 stopped ticks (`~18.06 s`).
+        let mut s_ok = make_session();
+        let v_ok = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -20.0, 0.0),
+            is_mechanically_drivable: true,
+            ..VehicleState::default()
+        };
+        for _ in 0..250 {
+            let _ = s_ok.update(&v_ok, &CarInputs::default(), 0.1);
+        }
+        assert!(matches!(s_ok.phase, StagePhase::Running), "drivable car must NOT retire");
+        assert!(s_ok.stopped_ticks > STOPPED_RETIRE_TICKS_NGP);
+        assert!(s_ok.cfh_prompt_active, "stopped drivable car must surface CFH prompt");
+
+        // 2. Non-drivable car (`is_mechanically_drivable = false` with ALIVE engine, e.g. broken
+        //    gear actuator / 3 broken driveshafts) stays Running through 25 stopped ticks (~17.36 s),
+        //    then retires with `TerminalDamage` + `SendHeli` on the 26th stopped tick (~18.06 s)!
+        let mut s_dead = make_session();
+        let v_dead = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, -20.0, 0.0),
+            is_mechanically_drivable: false,
+            ..VehicleState::default()
+        };
+        let dt = 0.05;
+        let mut retired_at_s = None;
+        let mut sent_heli = false;
+        for step in 1..=500 {
+            let evs = s_dead.update(&v_dead, &CarInputs::default(), dt);
+            if evs
+                .iter()
+                .any(|e| matches!(e, StageEvent::IncidentSpeech(IncidentSpeechKind::SendHeli)))
+            {
+                sent_heli = true;
+            }
+            if matches!(
+                s_dead.phase,
+                StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
+            ) {
+                retired_at_s = Some(step as f32 * dt);
+                break;
+            }
+        }
+        let t_ret = retired_at_s.expect("non-drivable car must retire after 26 NGP stopped ticks");
+        assert!(
+            (17.9..=18.3).contains(&t_ret),
+            "NGP 26 * (500/720) = 18.056 s retirement expected, got {t_ret:.2} s"
+        );
+        assert!(sent_heli, "mechanical drivability retirement must emit SendHeli");
+
+        // 3. Exact `rbr_sse_non4gb:0x004e7730` CFH polarity & `.col` bit-15 ground raycast gates.
+        //    (Use `s_ok`, which is Running at `race_time_s = 25.0 s >= 2.0 s`.)
+        assert_eq!(
+            s_ok.can_call_for_help_with_ground(
+                Vec3::ZERO,
+                Some(CallForHelpGroundProbe {
+                    is_resetting_or_locked: true,
+                    ..CallForHelpGroundProbe::default()
+                })
+            ),
+            Err(CallForHelpRejectReason::ResetInProgress),
+            "0x005293e0 nonzero MUST reject with ResetInProgress"
+        );
+        assert_eq!(
+            s_ok.can_call_for_help_with_ground(
+                Vec3::ZERO,
+                Some(CallForHelpGroundProbe {
+                    hit_flags: Some((true, false)),
+                    ..CallForHelpGroundProbe::default()
+                })
+            ),
+            Err(CallForHelpRejectReason::GroundBlocked),
+            "low_bit15 (0x8000) MUST unconditionally reject CFH"
+        );
+        assert_eq!(
+            s_ok.can_call_for_help_with_ground(
+                Vec3::ZERO,
+                Some(CallForHelpGroundProbe {
+                    is_inverted: false,
+                    hit_flags: Some((false, true)),
+                    ..CallForHelpGroundProbe::default()
+                })
+            ),
+            Ok(()),
+            "high_bit15 (0x80000000) MUST allow CFH when upright"
+        );
+        assert_eq!(
+            s_ok.can_call_for_help_with_ground(
+                Vec3::ZERO,
+                Some(CallForHelpGroundProbe {
+                    is_inverted: true,
+                    hit_flags: Some((false, true)),
+                    ..CallForHelpGroundProbe::default()
+                })
+            ),
+            Err(CallForHelpRejectReason::InvertedGroundBlocked),
+            "high_bit15 (0x80000000) MUST reject CFH when inverted"
+        );
+        assert_eq!(
+            s_ok.can_call_for_help_with_ground(
+                Vec3::ZERO,
+                Some(CallForHelpGroundProbe {
+                    allow_cfh_anywhere: true,
+                    is_inverted: true,
+                    hit_flags: Some((true, true)),
+                    ..CallForHelpGroundProbe::default()
+                })
+            ),
+            Ok(()),
+            "0x005666b0 allow_cfh_anywhere MUST bypass ground raycast flags"
         );
     }
 }
