@@ -796,7 +796,8 @@ pub struct DlsSoundEmitter {
     pub node_id: u32,
     pub name: String,
     pub volume: f32,
-    pub flags: u32,
+    /// Post-volume scalar field (`+0x0c`), copied as `f32` via `movss` in `RBR!0x0047a24d`.
+    pub param0: f32,
     /// `[min_dist, max_dist, driveline_trigger_m]` or 3D spatial parameters.
     pub params: [f32; 3],
 }
@@ -2065,13 +2066,13 @@ impl DlsFile {
                     let node_id = sr5.read_u32()?;
                     let name_off = sr5.read_u32()?;
                     let volume = sr5.read_f32()?;
-                    let flags = sr5.read_u32()?;
+                    let param0 = sr5.read_f32()?;
                     let params = sr5.read_vec3()?;
                     sound_emitters.push(DlsSoundEmitter {
                         node_id,
                         name: read_pool_str(name_off)?,
                         volume,
-                        flags,
+                        param0,
                         params,
                     });
                 }

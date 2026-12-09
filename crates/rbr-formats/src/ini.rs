@@ -965,7 +965,7 @@ impl Default for Part2DConfig {
         channels[7].life_time_s = 10.0;
         channels[7].size = 0.02;
         channels[7].rgba = [166.0 / 255.0, 153.0 / 255.0, 54.0 / 255.0, 1.0];
-        channels[10].buffer_size = 5;
+        channels[10].buffer_size = 1;
         channels[10].size = 0.3;
         channels[10].rgba = [1.0, 1.0, 1.0, 1.0];
         channels[11].buffer_size = 8;
@@ -1097,8 +1097,10 @@ pub fn parse_part2d_ini(bytes: &[u8]) -> Part2DConfig {
     // Slot 8 (`RainTrailEnd`) & Slot 9 (`RainTrailMid`) inherit drop color/lifetime from slot 3 (`Effect Rain Move`).
     cfg.channels[8] = cfg.channels[3];
     cfg.channels[9] = cfg.channels[3];
-    // Slot 10 (`RainBackground`, `WS_Rain_Background.dds`) inherits rain defaults (`[Effect Break]` is unreferenced).
+    // Slot 10 (`RainBackground`, `WS_Rain_Background.dds`) inherits rain defaults but hardcodes
+    // `buffer_size = 1` (`RBR!0x005f8179`: `push 1; call 0x5f1c10`, single fullscreen quad).
     cfg.channels[10] = cfg.channels[0];
+    cfg.channels[10].buffer_size = 1;
     cfg
 }
 
@@ -6455,7 +6457,7 @@ AmbientRed = 0.6
             let p2d = parse_part2d_ini(&crate::vfs::read_rbz_entry(&misc, "Misc/Part2D.ini").unwrap());
             assert!((p2d.min_car_speed_mps - 25.0 * 0.277_778).abs() < 1e-3);
             assert_eq!(p2d.channels[0].buffer_size, 150);
-            assert_eq!(p2d.channels[10].buffer_size, 150); // Slot 10 = RainBackground
+            assert_eq!(p2d.channels[10].buffer_size, 1); // Slot 10 = RainBackground (`RBR!0x005f8179`)
             assert_eq!(p2d.channels[11].buffer_size, 8);
             assert!((p2d.bug_splash_palette[1][0] - 116.0 / 255.0).abs() < 1e-4);
             assert!((p2d.bug_splash_palette[3][2] - 76.0 / 255.0).abs() < 1e-4);

@@ -2582,18 +2582,19 @@ impl VehicleSim {
                     &mut self.tyre_states[i],
                 );
                 // Live NGP static steering scrub aligning torque (`RBR!0x00531c70`,
-                // `NGP!0x1005b5c0 -> 0x005360c0 -> 0x00532b60 -> 0x00531c70`).
-                let v_slip_mag =
-                    (v_long - tf.next_wheel_omega * rolling_r_for_tyre).hypot(v_lat);
+                // `NGP!0x1005b5c0 -> 0x005360c0 -> 0x00532b60 -> 0x00531c70`):
+                // uses hub ground speed `v_hub_mag` (`[esi+0x360]`), RBR rearward contact axis
+                // `-wheel_fwd` (`[esi+0x180]`), and lateral friction `tf.mu_lat` (`[esi+0x1f8]`).
+                let v_hub_mag = v_long.hypot(v_lat);
                 let scrub_mz = step_static_scrub_aligning_torque(
                     &mut self.tyre_states[i],
                     true,
                     hit.normal,
-                    wheel_fwd,
+                    -wheel_fwd,
                     wheel_left,
                     normal_load,
-                    tf.effective_mu,
-                    v_slip_mag,
+                    tf.mu_lat,
+                    v_hub_mag,
                     dt,
                     self.fidelity_mode == rbr_formats::FidelityMode::StageBEnhanced,
                 );
@@ -3114,8 +3115,10 @@ impl VehicleSim {
             let _ = collide_dynamic_props_with_chassis(
                 &mut self.dynamic_props,
                 new_origin,
+                self.state.cog_pos_phys,
                 new_rot,
                 self.state.linear_vel_phys,
+                self.state.angular_vel_phys,
                 &self.config.chassis,
                 self.config.chassis_hull.as_deref(),
             );
@@ -5335,6 +5338,82 @@ mod snapshot_tests {
         assert!(
             !sim_open.state.fatal_acceleration_triggered,
             "open coast must not latch fatal_acceleration_triggered"
+        );
+    }
+
+    #[test]
+    fn phase2_static_geometry_subtracts_strut_platform_height_and_high_speed_rolling_disables_scrub_sat() {
+        use rbr_formats::lsp::LspDocument;
+        // Phase 2 M2 (`RBR!0x0048f3b8..0x0048f400`): raising `strut_platform_height` shifts
+        // `[s_min, s_max]` downward by `-strut_platform_height`, shifting the clamped ride height
+        // on a real MacPherson car whose `strut.valid == true`.
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let pack_dir = root.join("Physics/Trabant P 800 RS GrpA");
+        if pack_dir.is_dir() {
+            let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&root).expect("open vfs");
+            let mut cfg_zero = CarPhysicsConfig::load(
+                &vfs,
+                "Trabant P 800 RS GrpA",
+                &rbr_formats::vfs::CarPhysicsSource::Directory(pack_dir),
+                StageSurface::Gravel,
+            )
+            .expect("load Trabant");
+            // Pin `[inner_bump_pos, outer_droop_pos]` tightly so `s_min`/`s_max` actively govern equilibrium.
+            for w in &mut cfg_zero.wheels {
+                w.inner_bump_pos = 0.45;
+                w.outer_droop_pos = 0.48;
+                w.strut_platform_height = 0.0;
+            }
+            let mut cfg_raised = cfg_zero.clone();
+            for w in &mut cfg_raised.wheels {
+                w.strut_platform_height = 0.10;
+            }
+            let geom_zero = cfg_zero.solve_static_geometry();
+            let geom_raised = cfg_raised.solve_static_geometry();
+            assert!(
+                (geom_raised.front_ride_height_mm - geom_zero.front_ride_height_mm).abs() > 25.0,
+                "nonzero strut_platform_height must shift [s_min, s_max] and change ride height: raised={} mm zero={} mm",
+                geom_raised.front_ride_height_mm,
+                geom_zero.front_ride_height_mm
+            );
+        }
+
+        // Phase 2 H1 (`RBR!0x00531c70`): at 30 m/s with cleanly rolling wheels (`v_hub_mag = 30 >> 2.0`),
+        // static-scrub SAT must NOT engage even if contact slip speed is near zero.
+        let empty = LspDocument::parse_str("").unwrap();
+        let cfg_flat = CarPhysicsConfig::from_documents(
+            "scrub_speed_check".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        let stage = flat_test_stage(53);
+        let mut sim = VehicleSim::new(
+            cfg_flat,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        sim.state.linear_vel_phys = Vec3::new(0.0, -30.0, 0.0);
+        for w in &mut sim.state.wheels {
+            w.angular_velocity = 30.0 / 0.315;
+        }
+        sim.step_fixed(
+            &stage,
+            CarInputs {
+                steer: 0.25,
+                ..CarInputs::default()
+            },
+            FIXED_DT,
+        );
+        assert!(
+            sim.tyre_states[0].scrub_heading_world.length_squared() < 1e-6,
+            "high-speed rolling wheel (v_hub_mag=30 m/s) must keep static-scrub SAT inactive, got {:?}",
+            sim.tyre_states[0].scrub_heading_world
         );
     }
 }

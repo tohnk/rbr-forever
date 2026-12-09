@@ -340,11 +340,14 @@ pub fn step_dynamic_props(props: &mut [DynamicPropBody], stage: &StageCollision,
 /// [`ChassisBoundsConfig`] OBB fallback) without tunneling.
 ///
 /// Provenance: rbr_sse_non4gb:0x004e2850, rbr_sse_non4gb:0x004e32a0
+#[allow(clippy::too_many_arguments)]
 pub fn collide_dynamic_props_with_chassis(
     props: &mut [DynamicPropBody],
     chassis_origin_phys: Vec3,
+    chassis_cog_phys: Vec3,
     chassis_rot_phys: Quat,
     chassis_vel_phys: Vec3,
+    chassis_ang_vel_phys: Vec3,
     chassis_bounds: &ChassisBoundsConfig,
     chassis_hull: Option<&ChassisHull>,
 ) -> usize {
@@ -427,7 +430,9 @@ pub fn collide_dynamic_props_with_chassis(
         if let Some((n_local, pen)) = contact_local {
             let n_world = (chassis_rot_phys * n_local).normalize_or(Vec3::Z);
             body.pos_phys += n_world * (pen + 0.005);
-            let v_rel = body.vel_phys - chassis_vel_phys;
+            let chassis_point_vel =
+                chassis_vel_phys + chassis_ang_vel_phys.cross(body.pos_phys - chassis_cog_phys);
+            let v_rel = body.vel_phys - chassis_point_vel;
             let vn = v_rel.dot(n_world);
             if vn < 0.0 {
                 let restitution = 0.35;
@@ -6328,7 +6333,9 @@ mod tests {
         let hits = collide_dynamic_props_with_chassis(
             &mut props,
             Vec3::ZERO,
+            Vec3::ZERO,
             Quat::IDENTITY,
+            Vec3::ZERO,
             Vec3::ZERO,
             &bounds,
             None,
@@ -6343,6 +6350,46 @@ mod tests {
             props[0].pos_phys.y < bounds.front_y - 0.30,
             "prop must be depenetrated outside front bumper, got y={}",
             props[0].pos_phys.y
+        );
+
+        // Phase 2 L3: Purely yawing chassis (`v_lin = 0`, `omega = (0,0,+4)`) sweeping its front
+        // corner into a stationary side prop (`pos = (+0.95, -2.0, 0.7)`) must impart positive
+        // lateral velocity from `omega x r = (+8.0, +3.8, 0)` instead of treating chassis as static.
+        let mut side_props = [DynamicPropBody {
+            id: 78,
+            source_prop_id: Some(78),
+            kind: DynamicPropKind::BreakableProp,
+            initial_pos_phys: Vec3::new(1.05, -2.0, 0.7),
+            initial_rot_phys: Quat::IDENTITY,
+            pos_phys: Vec3::new(1.05, -2.0, 0.7),
+            rot_phys: Quat::IDENTITY,
+            vel_phys: Vec3::ZERO,
+            ang_vel_phys: Vec3::ZERO,
+            half_extents: Vec3::splat(0.20),
+            color_rgb: [1.0; 3],
+            age_s: 0.5,
+            settled: false,
+            inv_inertia_diag: crate::collision::BreakablePropSpec::DEFAULT_INV_INERTIA,
+            sleep_delay_s: 0.75,
+            linear_sleep_vel: 0.5,
+            angular_sleep_vel: 1.0,
+            low_vel_elapsed_s: 0.0,
+        }];
+        let yaw_hits = collide_dynamic_props_with_chassis(
+            &mut side_props,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 4.0),
+            &bounds,
+            None,
+        );
+        assert_eq!(yaw_hits, 1);
+        assert!(
+            side_props[0].vel_phys.x > 5.0,
+            "pure chassis yaw must sweep front-right prop outward (+X), got {:?}",
+            side_props[0].vel_phys
         );
     }
 }

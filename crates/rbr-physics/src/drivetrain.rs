@@ -4822,7 +4822,10 @@ pub fn step_powertrain(
         state.target_gear = state.current_gear;
         state.gear_engaged = true;
         state.shift_timer_s = 0.0;
-    } else if state.current_gear != state.target_gear || !state.gear_engaged {
+    } else if state.current_gear != state.target_gear
+        || (!state.gear_engaged && !state.gear_popped_out)
+    {
+        state.gear_popped_out = false;
         // Settle both queued and held rejected-Reverse drops into Neutral identically (`last_rejected_gear`
         // only latches crunch wear so a held gate doesn't re-charge wear every tick).
         // Index per-gear `gear_health[target_gear]` so stripping one gear (e.g. Reverse) does not
@@ -4876,7 +4879,7 @@ pub fn step_powertrain(
         } else if state.shift_timer_s >= t_dis {
             state.gear_engaged = false;
         }
-    } else {
+    } else if !state.gear_popped_out {
         state.gear_engaged = true;
     }
 
@@ -5244,7 +5247,10 @@ pub fn step_powertrain(
             clutch_slip_power_w = (clutch_torque * omega_slip).abs();
         }
 
-        let alpha_eng = (engine_torque_nm - clutch_torque) / i_eng_total;
+        let popped_out = check_gear_torque_overload_popout(cfg, state, damage, clutch_torque);
+        let eff_clutch_torque = if popped_out { 0.0 } else { clutch_torque };
+
+        let alpha_eng = (engine_torque_nm - eff_clutch_torque) / i_eng_total;
         // In manual-clutch mode (`!auto_clutch`), allow the clutch load to lug engine RPM down to
         // `0.0` so dropping the clutch at low speed genuinely stalls the engine (`NGP!0x1004b9d0`)!
         let min_eng_omega = if engine_alive && !state.stalled && input.auto_clutch {
@@ -5255,11 +5261,11 @@ pub fn step_powertrain(
         state.engine_omega =
             (state.engine_omega + alpha_eng * dt).clamp(min_eng_omega, rev_limit * 1.12);
 
-        let raw_out = clutch_torque * ratio;
-        if check_gear_torque_overload_popout(cfg, state, damage, clutch_torque) {
+        let raw_out = eff_clutch_torque * ratio;
+        if popped_out {
             gearbox_out_torque = 0.0;
         } else {
-            gearbox_out_torque = if clutch_torque > 0.0 {
+            gearbox_out_torque = if eff_clutch_torque > 0.0 {
                 raw_out * eta
             } else {
                 raw_out
@@ -5599,12 +5605,11 @@ pub fn check_gear_torque_overload_popout(
     let min_torque = gear_oil * t_min_base * gear_hp;
     let max_torque = gear_oil * t_max_base * gear_hp;
     if applied_torque_nm < min_torque || applied_torque_nm > max_torque {
-        state.current_gear = 1;
-        state.target_gear = 1;
+        // Retail `0x00509120..0x00509207`: disengages `[edx+0x55c] = 0` without overwriting
+        // `[edx+0x54c]` (`current_gear`), and invokes `0x005079b0(0.0f)` crunch signal.
         state.gear_engaged = false;
         state.gear_popped_out = true;
         state.last_shift_crunched = true;
-        state.last_crunch_amplitude = state.last_crunch_amplitude.max(0.8);
         true
     } else {
         false
@@ -7270,15 +7275,16 @@ mod rpl_damage_snapshot_tests {
         assert!(!st.gear_popped_out);
 
         // 2. Worn gearbox (`oil = 0.2`, `gear_hp = 0.2` => max_limit = 400 N·m, min_limit = -320 N·m)
-        //    under Realistic pops to Neutral (`1`) on +450 N·m.
+        //    under Realistic disengages without overwriting `current_gear` (`0x00509120`).
         let mut dmg_worn = dmg_pristine;
         dmg_worn.gearbox_oil_health = 0.2;
         dmg_worn.gear_health[2] = 0.2;
         assert!(check_gear_torque_overload_popout(&cfg, &mut st, &dmg_worn, 450.0));
-        assert_eq!(st.current_gear, 1);
+        assert_eq!(st.current_gear, 2);
         assert!(!st.gear_engaged);
         assert!(st.gear_popped_out);
         assert!(st.last_shift_crunched);
+        assert_eq!(st.last_crunch_amplitude, 0.0);
 
         // 3. Same worn gearbox under Safe/Reduced does NOT pop out (`0x80000` Realistic gate).
         for diff in [
@@ -7296,12 +7302,13 @@ mod rpl_damage_snapshot_tests {
             assert!(!st_safe.gear_popped_out);
         }
 
-        // 4. Negative engine-braking overload (`-350 < -320 N·m`) also pops to Neutral.
+        // 4. Negative engine-braking overload (`-350 < -320 N·m`) also pops disengaged.
         let mut st_neg = PowertrainState::new(&cfg);
         st_neg.current_gear = 2;
         st_neg.gear_engaged = true;
         assert!(check_gear_torque_overload_popout(&cfg, &mut st_neg, &dmg_worn, -350.0));
-        assert_eq!(st_neg.current_gear, 1);
+        assert_eq!(st_neg.current_gear, 2);
+        assert!(!st_neg.gear_engaged);
         assert!(st_neg.gear_popped_out);
     }
 }

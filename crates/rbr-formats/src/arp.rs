@@ -1512,11 +1512,16 @@ impl ArpFile {
             let wheel_jounce = primary_car
                 .and_then(|c| {
                     let (strut_s, _) = c.sample_wheels_at(raw.time_s, true)?;
+                    // Pass true rack displacement in meters (`RBR!0x005fd370..0x005fd380`:
+                    // `lerped_ch2 * base_param_f32`, typically `±0.056 m`), NOT `steer_rad` (`±0.42 rad`).
+                    let steer_rack_disp = c
+                        .sample_steer_at(raw.time_s)
+                        .map_or(0.0, |(_, scaled)| scaled);
                     Some(c.car_header.as_ref().map_or([0.0; 4], |h| {
                         // Wire exact 3D MacPherson kinematics (`RBR!0x005ff830`, `solve_wheels_3d`)
                         // to extract vertical hub jounce relative to neutral strut travel.
                         let rest_3d = h.solve_wheels_3d([0.0; 4], 0.0);
-                        let live_3d = h.solve_wheels_3d(strut_s, steer_rad);
+                        let live_3d = h.solve_wheels_3d(strut_s, steer_rack_disp);
                         let fallback = h.strut_travel_to_visual_jounce(strut_s);
                         std::array::from_fn(|i| match (rest_3d[i], live_3d[i]) {
                             (Some(r0), Some(r1)) => {
@@ -2252,5 +2257,39 @@ mod tests {
             Some("end_animation0")
         );
         assert_eq!(arp_event_dls_node_name(0xf000_0014), None);
+
+        // Phase 2 Finding #3 (`RBR!0x005fd370`): `to_replay_recording` must feed rack displacement
+        // (`±0.056 m`) rather than `steer_rad` (`±0.42 rad`) into `solve_wheels_3d` — verify the
+        // difference on `rse1.arp` wheel 0 at full steer (`-0.056 m` vs `+0.42 rad` shifts hub Z by >4 cm).
+        let sol_rack = descs[0].solve_macpherson_3d(0.15, -0.056).expect("rack disp");
+        let sol_rad_bug = descs[0].solve_macpherson_3d(0.15, 0.42).expect("buggy steer_rad");
+        assert!(
+            (sol_rack.hub_vf[2] - sol_rad_bug.hub_vf[2]).abs() > 0.03,
+            "rack_disp vs steer_rad must produce materially distinct hub Z: rack={} rad={}",
+            sol_rack.hub_vf[2],
+            sol_rad_bug.hub_vf[2]
+        );
+        let rse1_rec = rse1.to_replay_recording("Maps/track-71_M", "Cars/Impreza03");
+        let car1 = rse1.primary_car().expect("rse1 car");
+        let hdr1 = car1.car_header.as_ref().expect("rse1 hdr");
+        let rest_3d = hdr1.solve_wheels_3d([0.0; 4], 0.0);
+        let mut checked_steered = 0usize;
+        for f in &rse1_rec.frames {
+            if let Some((_, rack_disp)) = car1.sample_steer_at(f.time_s)
+                && rack_disp.abs() > 0.01
+                && let Some((struts, _)) = car1.sample_wheels_at(f.time_s, true)
+            {
+                let expected = hdr1.solve_wheels_3d(struts, rack_disp);
+                let exp_jounce0 =
+                    (expected[0].unwrap().hub_vf[2] - rest_3d[0].unwrap().hub_vf[2]).clamp(-0.35, 0.35);
+                assert!(
+                    (f.wheel_jounce[0] - exp_jounce0).abs() < 1e-4,
+                    "to_replay_recording wheel_jounce[0] must match solve_wheels_3d(rack_disp): got={} exp={exp_jounce0}",
+                    f.wheel_jounce[0]
+                );
+                checked_steered += 1;
+            }
+        }
+        assert!(checked_steered > 10, "rse1.arp must exercise steered frames");
     }
 }

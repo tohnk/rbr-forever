@@ -303,16 +303,20 @@ pub struct TyreForces {
     pub slip_angle: f32,
     /// Effective peak friction coefficient after load, surface, temperature, and speed scaling.
     pub effective_mu: f32,
+    /// Lateral peak friction coefficient (`[esi+0x1f8]` in `RBR!0x00531dda`).
+    pub mu_lat: f32,
 }
 
 /// Retail low-speed static steering scrub / carcass twist aligning torque (`RBR!0x00531c70`,
 /// live under NGP via `NGP!0x1005b5c0 -> 0x005360c0 -> 0x00532b60 -> 0x00531c70`).
 ///
-/// Tracks `state.scrub_heading_world` (`[state+0x80]`), re-orthogonalizes against `contact_normal`,
-/// clamps lateral twist against `clamp(Fz * mu / 45_000, 0, 0.3) * clamp(2 - |v_slip|, 0, 1)`,
-/// applies creep relaxation `(clamp(|v_slip|, 0.3, 100) - 0.3) * dt` (preserving retail's
-/// `0x00531e80` one-sided `lat_proj > 0` check in Stage A, or symmetric in Stage B), and returns
-/// `-900.0 * lat_proj` (N·m) to add directly to `aligning_torque_mz`.
+/// Tracks `state.scrub_heading_world` (`[state+0x80]`, initialized along RBR's rearward contact
+/// axis `wheel_rear = -wheel_fwd` so `wheel_lat × wheel_rear = +contact_normal`), re-orthogonalizes
+/// against `contact_normal`, clamps lateral twist against
+/// `clamp(Fz * mu_lat / 45_000, 0, 0.3) * clamp(2 - |v_hub|, 0, 1)`, applies creep relaxation
+/// `(clamp(|v_hub|, 0.3, 100) - 0.3) * dt` (preserving retail's `0x00531e80` one-sided
+/// `lat_proj > 0` check in Stage A, or symmetric in Stage B), and returns `-900.0 * lat_proj`
+/// (N·m) to add directly to `aligning_torque_mz`.
 ///
 /// Provenance: rbr_sse_non4gb:0x00531c70, rbr_sse_non4gb:0x005346f0, ngp_dll:0x1005b5c0
 #[allow(clippy::too_many_arguments)]
@@ -321,26 +325,26 @@ pub fn step_static_scrub_aligning_torque(
     state: &mut TyreDynamicState,
     grounded: bool,
     contact_normal: glam::Vec3,
-    wheel_long: glam::Vec3,
+    wheel_rear: glam::Vec3,
     wheel_lat: glam::Vec3,
     normal_load_n: f32,
     mu_lat: f32,
-    v_slip_mag: f32,
+    v_hub_mag: f32,
     dt: f32,
     symmetric_stage_b: bool,
 ) -> f32 {
-    if !grounded || !v_slip_mag.is_finite() || !dt.is_finite() || dt <= 0.0 {
-        state.scrub_heading_world = wheel_long;
+    if !grounded || !v_hub_mag.is_finite() || !dt.is_finite() || dt <= 0.0 {
+        state.scrub_heading_world = wheel_rear;
         return 0.0;
     }
-    let static_blend = (2.0 - v_slip_mag.abs()).clamp(0.0, 1.0);
+    let static_blend = (2.0 - v_hub_mag.abs()).clamp(0.0, 1.0);
     if static_blend <= 0.0 {
-        state.scrub_heading_world = wheel_long;
+        state.scrub_heading_world = wheel_rear;
         return 0.0;
     }
     let mut h = state.scrub_heading_world;
     if !h.is_finite() || h.length_squared() < 1e-6 {
-        h = wheel_long;
+        h = wheel_rear;
     }
     // Re-orthogonalize `h` against surface normal `n` (`0x00531c9c..0x00531d87`).
     let dn = h.dot(contact_normal);
@@ -348,7 +352,7 @@ pub fn step_static_scrub_aligning_torque(
         h -= contact_normal * dn;
         let len = h.length();
         if !len.is_finite() || len <= 0.1 {
-            state.scrub_heading_world = wheel_long;
+            state.scrub_heading_world = wheel_rear;
             return 0.0;
         }
         h /= len;
@@ -356,7 +360,7 @@ pub fn step_static_scrub_aligning_torque(
     let mut lat_proj = h.dot(wheel_lat);
     let max_lat = (normal_load_n.max(0.0) * mu_lat.max(0.0) * (1.0 / 45_000.0)).clamp(0.0, 0.3)
         * static_blend;
-    let relax = (v_slip_mag.abs().clamp(0.3, 100.0) - 0.3) * dt;
+    let relax = (v_hub_mag.abs().clamp(0.3, 100.0) - 0.3) * dt;
     let mut modified = false;
     if relax > 0.0 {
         if symmetric_stage_b {
@@ -375,7 +379,7 @@ pub fn step_static_scrub_aligning_torque(
         modified = true;
     }
     if modified {
-        h = (1.0 - lat_proj * lat_proj).max(0.0).sqrt() * wheel_long + lat_proj * wheel_lat;
+        h = (1.0 - lat_proj * lat_proj).max(0.0).sqrt() * wheel_rear + lat_proj * wheel_lat;
     }
     state.scrub_heading_world = h;
     -900.0 * lat_proj
@@ -955,6 +959,7 @@ pub fn step_tyre_forces(input: &TyreStepInput<'_>, state: &mut TyreDynamicState)
         slip_ratio: final_slip_ratio,
         slip_angle,
         effective_mu: 0.5 * (mu_s_lat + mu_s_long),
+        mu_lat: mu_s_lat,
     }
 }
 
@@ -1690,46 +1695,48 @@ mod wave6_low_tests {
     fn residual_static_scrub_aligning_torque_0x00531c70() {
         let mut st = TyreDynamicState::new(330.0);
         let n = glam::Vec3::Z;
-        let long0 = glam::Vec3::NEG_Y;
+        // RBR right-handed contact basis: `wheel_lat = +X` (left), `wheel_rear = +Y` (-wheel_fwd),
+        // `contact_normal = +Z` (`wheel_lat × wheel_rear = +Z`).
+        let rear0 = glam::Vec3::Y;
         let lat0 = glam::Vec3::X;
-        // Prime stationary heading aligned with `long0`.
+        // Prime stationary heading aligned with `rear0`.
         let mz0 = step_static_scrub_aligning_torque(
-            &mut st, true, n, long0, lat0, 4500.0, 1.0, 0.0, 1.0 / 360.0, false,
+            &mut st, true, n, rear0, lat0, 4500.0, 1.0, 0.0, 1.0 / 360.0, false,
         );
         assert!(mz0.abs() < 1e-5);
 
-        // Steer wheel 15 deg toward +X (left) while stationary (`v_slip = 0`):
-        // `h` stays near `long0`, so `dot(h, new_lat)` is non-zero and opposing scrub torque is produced,
-        // bounded by `900 * (4500 * 1.0 / 45000) = 90 N·m`.
+        // Steer wheel LEFT (`+15 deg` about `+Z`) while stationary (`v_hub = 0`):
+        // `lat_s = (cos 15, sin 15, 0)`, `rear_s = (-sin 15, cos 15, 0)`, so `dot(rear0, lat_s) = +sin 15 > 0`,
+        // producing negative (rightward, `-Z`) restoring torque opposing the left steer,
+        // bounded by `-900 * (4500 * 1.0 / 45000) = -90 N·m`.
         let ang = 15.0f32.to_radians();
-        let long_s = glam::Vec3::new(ang.sin(), -ang.cos(), 0.0);
+        let rear_s = glam::Vec3::new(-ang.sin(), ang.cos(), 0.0);
         let lat_s = glam::Vec3::new(ang.cos(), ang.sin(), 0.0);
         let mz_scrub = step_static_scrub_aligning_torque(
-            &mut st, true, n, long_s, lat_s, 4500.0, 1.0, 0.0, 1.0 / 360.0, false,
+            &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 0.0, 1.0 / 360.0, false,
         );
         assert!(
-            mz_scrub.abs() > 10.0 && mz_scrub.abs() <= 90.001,
-            "stationary 15 deg steer must produce bounded opposing scrub torque (<=90 N·m), got {mz_scrub}"
+            mz_scrub < -10.0 && mz_scrub >= -90.001,
+            "stationary +15 deg left steer must produce NEGATIVE restoring scrub torque in [-90, -10) N·m, got {mz_scrub}"
         );
 
-        // Creep relaxation at `v_slip = 1.0 m/s` decays positive twist smoothly toward 0.
-        st.scrub_heading_world = (0.98 * long0 + 0.1 * lat0).normalize();
+        // Stage A creep relaxation at `v_hub = 1.0 m/s` decays positive `lat_proj` (left steer) toward 0.
         let mz_before = step_static_scrub_aligning_torque(
-            &mut st, true, n, long0, lat0, 4500.0, 1.0, 1.0, 0.05, false,
+            &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 1.0, 0.05, false,
         );
         let mz_after = step_static_scrub_aligning_torque(
-            &mut st, true, n, long0, lat0, 4500.0, 1.0, 1.0, 0.05, false,
+            &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 1.0, 0.05, false,
         );
         assert!(
             mz_after.abs() < mz_before.abs(),
-            "creep relaxation at v_slip=1.0 m/s must decay scrub torque: before={mz_before} after={mz_after}"
+            "Stage A creep relaxation at v_hub=1.0 m/s must decay left-steer scrub torque: before={mz_before} after={mz_after}"
         );
 
-        // High-speed (`v_slip = 3.0 m/s`, `static_blend = 0`): returns 0.0 and snaps heading to `wheel_long`.
+        // High hub speed (`v_hub = 3.0 m/s`, `static_blend = 0`): returns 0.0 and snaps heading to `wheel_rear`.
         let mz_fast = step_static_scrub_aligning_torque(
-            &mut st, true, n, long_s, lat_s, 4500.0, 1.0, 3.0, 1.0 / 360.0, false,
+            &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 3.0, 1.0 / 360.0, false,
         );
         assert_eq!(mz_fast, 0.0);
-        assert!((st.scrub_heading_world - long_s).length() < 1e-5);
+        assert!((st.scrub_heading_world - rear_s).length() < 1e-5);
     }
 }
