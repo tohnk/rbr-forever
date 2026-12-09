@@ -26,6 +26,7 @@ use rbr_audio::AudioMixerGains;
 use rbr_formats::catalog::{CatalogCar, CatalogStage, GameCatalog, StageFormatKind};
 use rbr_formats::dls::{DlsFile, DlsStageMarkers};
 use rbr_formats::fidelity::FidelityMode;
+use rbr_formats::gauger::{GaugerConfig, GaugerPresetEntry, discover_gauger_presets};
 use rbr_formats::ini::{
     IniDoc, InputFilterConfig, ParticleQualityPreset, RbrIniSettings, RenderQualityPreset,
     RetailCarInfoSpec, load_ngp_ini_settings, load_rbr_ini_settings, parse_retail_carinfo_ini,
@@ -33,11 +34,16 @@ use rbr_formats::ini::{
 use rbr_formats::lbs::{LbsDrivelinePoint, LbsFile};
 use rbr_formats::locale::{LocaleCode, LocaleStringTable};
 use rbr_formats::lsp::LspDocument;
+use rbr_formats::openrbrvr::{
+    DxvkConfOverrides, OpenRbrVrConfig, VR_HORIZON_LOCK_PITCH, VR_HORIZON_LOCK_ROLL,
+    VR_HORIZON_LOCK_YAW,
+};
 use rbr_formats::pacenote::{PaceNoteCatalog, VoicePackInfo};
 use rbr_formats::profile::{
     BinaryRbrProfile, BindAction, ControlBindings, DriverProfile, RbrCameraSettings,
     RbrGearSettings,
 };
+use rbr_formats::triples::TriplesConfig;
 use rbr_formats::replay::{
     GhoGhostFile, RaceStatEntry, RaceStatHistory, ReplayRecording, RplReplayFile, StageRecord,
     StageRecordBook, peek_replay_stage_hint,
@@ -301,6 +307,220 @@ impl CockpitConfig {
     }
 }
 
+/// Persisted settings for companion RSF display plugins (`openRBRTriples`, `GaugerPlugin`,
+/// `openRBRVR`), stored under `[TRIPLES]`, `[GAUGER]`, and `[VR]` in `<saves_dir>/controls.ini`.
+/// All three default to `Off` to preserve 100% Stage A zero-delta parity.
+#[derive(Debug, Clone)]
+pub struct DisplayPluginsConfig {
+    pub triples_enabled: bool,
+    pub triples_config: TriplesConfig,
+    pub triples_horizon_adj: f32,
+
+    pub gauger_enabled: bool,
+    pub gauger_test_mode: bool,
+    pub gauger_preset_name: String,
+    pub gauger_config: GaugerConfig,
+
+    pub vr_output_mode: rbr_render::VrOutputMode,
+    pub vr_ipd_mm: f32,
+    pub vr_fov_deg: f32,
+    pub vr_config: OpenRbrVrConfig,
+}
+
+impl Default for DisplayPluginsConfig {
+    fn default() -> Self {
+        Self {
+            triples_enabled: false,
+            triples_config: TriplesConfig::default(),
+            triples_horizon_adj: 0.0,
+            gauger_enabled: false,
+            gauger_test_mode: false,
+            gauger_preset_name: "Default".to_string(),
+            gauger_config: GaugerConfig::default(),
+            vr_output_mode: rbr_render::VrOutputMode::Off,
+            vr_ipd_mm: rbr_render::DEFAULT_VR_IPD_M * 1000.0,
+            vr_fov_deg: rbr_render::DEFAULT_VR_FOV_DEG,
+            vr_config: OpenRbrVrConfig::default(),
+        }
+    }
+}
+
+impl DisplayPluginsConfig {
+    /// Seeds defaults from shipped `Plugins/openRBRTriples.toml`, `Plugins/GaugerPlugin.cfg`,
+    /// `Plugins/openRBRVR.toml` (+ `dxvk.conf`) when present on disk, while keeping enabled toggles
+    /// off until opted in via `controls.ini`, CLI, hotkey, or UI.
+    #[must_use]
+    pub fn seed_from_game_root(game_root: &Path) -> Self {
+        let mut cfg = Self::default();
+        let triples_path = game_root.join("Plugins").join("openRBRTriples.toml");
+        if triples_path.is_file()
+            && let Ok(parsed) = TriplesConfig::load_from_path(&triples_path)
+        {
+            cfg.triples_config = parsed;
+        }
+        let gauger_path = game_root.join("Plugins").join("GaugerPlugin.cfg");
+        if gauger_path.is_file()
+            && let Ok(parsed) = GaugerConfig::load_from_path(&gauger_path)
+        {
+            cfg.gauger_config = parsed;
+            cfg.gauger_preset_name = "Plugins/GaugerPlugin.cfg".to_string();
+        }
+        let vr_path = game_root.join("Plugins").join("openRBRVR.toml");
+        if vr_path.is_file()
+            && let Ok(parsed) = OpenRbrVrConfig::load_from_path(&vr_path)
+        {
+            cfg.vr_config = parsed;
+        }
+        let dxvk_path = game_root.join("dxvk.conf");
+        if let Ok(text) = fs::read_to_string(&dxvk_path) {
+            cfg.vr_config.apply_dxvk_fallbacks(&DxvkConfOverrides::parse(&text));
+        }
+        cfg
+    }
+
+    pub fn apply_from_ini(&mut self, ini: &IniDoc) {
+        if let Some(sec) = ini.section("TRIPLES") {
+            if let Some(v) = sec.get_bool("enabled") {
+                self.triples_enabled = v;
+            }
+            if let Some(v) = sec.get_bool("anti_alias_center_screen_only") {
+                self.triples_config.anti_alias_center_screen_only = v;
+            }
+            if let Some(v) = sec.get_bool("side_monitors_half_hz") {
+                self.triples_config.side_monitors_half_hz = v;
+            }
+            if let Some(v) = sec.get_bool("side_monitors_half_hz_btb_only") {
+                self.triples_config.side_monitors_half_hz_btb_only = v;
+            }
+            if let Some(v) = sec.get_f32("left_angle")
+                && let Some(l) = self.triples_config.left.as_mut()
+            {
+                l.angle = f64::from(v.clamp(-45.0, 45.0));
+            }
+            if let Some(v) = sec.get_f32("right_angle")
+                && let Some(r) = self.triples_config.right.as_mut()
+            {
+                r.angle = f64::from(v.clamp(-45.0, 45.0));
+            }
+            if let Some(v) = sec.get_f32("left_fov")
+                && let Some(l) = self.triples_config.left.as_mut()
+            {
+                l.fov = f64::from(v.clamp(-0.5, 0.5));
+            }
+            if let Some(v) = sec.get_f32("right_fov")
+                && let Some(r) = self.triples_config.right.as_mut()
+            {
+                r.fov = f64::from(v.clamp(-0.5, 0.5));
+            }
+            if let Some(v) = sec.get_f32("horizon_adj") {
+                self.triples_horizon_adj = v.clamp(-0.5, 0.5);
+            }
+        }
+        if let Some(sec) = ini.section("GAUGER") {
+            if let Some(v) = sec.get_bool("enabled") {
+                self.gauger_enabled = v;
+            }
+            if let Some(v) = sec.get_bool("test_mode") {
+                self.gauger_test_mode = v;
+            }
+            if let Some(name) = sec.get("preset")
+                && !name.trim().is_empty()
+            {
+                self.gauger_preset_name = name.trim().to_string();
+            }
+            if let Some(v) = sec.get_bool("visible_in_races") {
+                self.gauger_config.visible_in_races = v;
+            }
+            if let Some(v) = sec.get_bool("visible_in_replays") {
+                self.gauger_config.visible_in_replays = v;
+            }
+            if let Some(v) = sec.get_bool("use_mph") {
+                self.gauger_config.use_mile_per_hour = v;
+            }
+            if let Some(v) = sec.get_f32("scale") {
+                self.gauger_config.gauger_scale = v.clamp(0.1, 4.0);
+            }
+        }
+        if let Some(sec) = ini.section("VR") {
+            if let Some(m) = sec.get("mode")
+                && let Some(parsed) = rbr_render::VrOutputMode::from_cli_str(m.trim())
+            {
+                self.vr_output_mode = parsed;
+            }
+            if let Some(v) = sec.get_f32("ipd_mm") {
+                self.vr_ipd_mm = v.clamp(0.0, 120.0);
+            }
+            if let Some(v) = sec.get_f32("fov_deg") {
+                self.vr_fov_deg = v.clamp(45.0, 140.0);
+            }
+            if let Some(v) = sec.get("world_scale").and_then(|s| s.trim().parse::<i32>().ok()) {
+                self.vr_config.world_scale = v.clamp(500, 1500);
+            }
+            if let Some(v) = sec.get("lock_to_horizon").and_then(|s| s.trim().parse::<i32>().ok()) {
+                self.vr_config.lock_to_horizon = v.clamp(0, 7) as u8;
+            }
+            if let Some(v) = sec.get_bool("three_dof") {
+                self.vr_config.three_dof = v;
+            }
+            if let Some(v) = sec.get_bool("render_particles") {
+                self.vr_config.render_particles = v;
+            }
+            if let Some(v) = sec
+                .get("desktop_window_size")
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                self.vr_config.desktop_window_size = v.clamp(10, 100);
+            }
+            if let Some(v) = sec.get_bool("debug") {
+                self.vr_config.debug = v;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn format_ini_sections(&self) -> String {
+        let la = self.triples_config.left.map_or(0.0, |l| l.angle);
+        let ra = self.triples_config.right.map_or(0.0, |r| r.angle);
+        let lf = self.triples_config.left.map_or(0.0, |l| l.fov);
+        let rf = self.triples_config.right.map_or(0.0, |r| r.fov);
+        let vr_mode = match self.vr_output_mode {
+            rbr_render::VrOutputMode::Off => "off",
+            rbr_render::VrOutputMode::SideBySide => "sbs",
+            rbr_render::VrOutputMode::LeftEyeMirror => "left",
+            rbr_render::VrOutputMode::RightEyeMirror => "right",
+            rbr_render::VrOutputMode::BonnetMirror => "bonnet",
+        };
+        format!(
+            "[TRIPLES]\nenabled = {}\nanti_alias_center_screen_only = {}\nside_monitors_half_hz = {}\nside_monitors_half_hz_btb_only = {}\nleft_angle = {:.2}\nright_angle = {:.2}\nleft_fov = {:.3}\nright_fov = {:.3}\nhorizon_adj = {:.4}\n\n[GAUGER]\nenabled = {}\ntest_mode = {}\npreset = {}\nvisible_in_races = {}\nvisible_in_replays = {}\nuse_mph = {}\nscale = {:.3}\n\n[VR]\nmode = {}\nipd_mm = {:.1}\nfov_deg = {:.1}\nworld_scale = {}\nlock_to_horizon = {}\nthree_dof = {}\nrender_particles = {}\ndesktop_window_size = {}\ndebug = {}\n",
+            u8::from(self.triples_enabled),
+            u8::from(self.triples_config.anti_alias_center_screen_only),
+            u8::from(self.triples_config.side_monitors_half_hz),
+            u8::from(self.triples_config.side_monitors_half_hz_btb_only),
+            la,
+            ra,
+            lf,
+            rf,
+            self.triples_horizon_adj,
+            u8::from(self.gauger_enabled),
+            u8::from(self.gauger_test_mode),
+            self.gauger_preset_name,
+            u8::from(self.gauger_config.visible_in_races),
+            u8::from(self.gauger_config.visible_in_replays),
+            u8::from(self.gauger_config.use_mile_per_hour),
+            self.gauger_config.gauger_scale,
+            vr_mode,
+            self.vr_ipd_mm,
+            self.vr_fov_deg,
+            self.vr_config.world_scale,
+            self.vr_config.lock_to_horizon,
+            u8::from(self.vr_config.three_dof),
+            u8::from(self.vr_config.render_particles),
+            self.vr_config.desktop_window_size,
+            u8::from(self.vr_config.debug),
+        )
+    }
+}
+
 /// Sub-pages inside `[5] CONTROLS`, switched via `[Q]`/`[E]` or clicking header pills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ControlsSubPage {
@@ -315,15 +535,18 @@ pub enum ControlsSubPage {
     AudioAndHud,
     /// Retail Chase Camera (`CAME`), Force Feedback (+ 3-Stage Test), Filter Curves & Gears.
     CameraFfbFilters,
+    /// Companion RSF Display Plugins (`openRBRTriples`, `GaugerPlugin`, `openRBRVR`).
+    DisplayPlugins,
 }
 
 impl ControlsSubPage {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::GeneralAndKeys,
         Self::SimRigAndAxes,
         Self::Telemetry,
         Self::AudioAndHud,
         Self::CameraFfbFilters,
+        Self::DisplayPlugins,
     ];
 
     #[must_use]
@@ -334,6 +557,7 @@ impl ControlsSubPage {
             Self::Telemetry => 2,
             Self::AudioAndHud => 3,
             Self::CameraFfbFilters => 4,
+            Self::DisplayPlugins => 5,
         }
     }
 
@@ -344,6 +568,7 @@ impl ControlsSubPage {
             2 => Self::Telemetry,
             3 => Self::AudioAndHud,
             4 => Self::CameraFfbFilters,
+            5 => Self::DisplayPlugins,
             _ => Self::GeneralAndKeys,
         }
     }
@@ -804,6 +1029,13 @@ pub struct LauncherMenu {
     pub selected_telemetry_row: usize,
     pub selected_audio_hud_row: usize,
     pub selected_camera_ffb_row: usize,
+    pub selected_display_plugins_row: usize,
+    /// Companion RSF display plugins (`openRBRTriples`, `GaugerPlugin`, `openRBRVR`).
+    pub display_plugins: DisplayPluginsConfig,
+    /// Discovered `Plugins/GaugerPlugin.cfg` and `rsf_launcher/Dashboards/GaugerStyles/*.cfg`.
+    pub gauger_presets: Vec<GaugerPresetEntry>,
+    /// One-shot trigger to recenter `openRBRVR` head pose & horizon lock filter (`F12`).
+    pub pending_vr_recenter: bool,
     /// Retail 6-channel audio mixer gains + `OSND_INCAR` (`RBR!0x005868e0`, `0x00595690`).
     pub audio_mixer: AudioMixerGains,
     /// Retail Chase Camera `CAME` geometry & FOV settings (`RBR!0x00586860`, `0x00486530`).
@@ -1175,6 +1407,27 @@ impl LauncherMenu {
             selected_telemetry_row: 0,
             selected_audio_hud_row: 0,
             selected_camera_ffb_row: 0,
+            selected_display_plugins_row: 0,
+            display_plugins: {
+                let mut dp = saved_extras.display_plugins;
+                let presets = discover_gauger_presets(game_root);
+                if let Some(p) = presets
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(&dp.gauger_preset_name))
+                    && let Ok(parsed) = GaugerConfig::load_from_path(&p.path)
+                {
+                    let keep_races = dp.gauger_config.visible_in_races;
+                    let keep_replays = dp.gauger_config.visible_in_replays;
+                    let keep_mph = dp.gauger_config.use_mile_per_hour;
+                    dp.gauger_config = parsed;
+                    dp.gauger_config.visible_in_races = keep_races;
+                    dp.gauger_config.visible_in_replays = keep_replays;
+                    dp.gauger_config.use_mile_per_hour = keep_mph;
+                }
+                dp
+            },
+            gauger_presets: discover_gauger_presets(game_root),
+            pending_vr_recenter: false,
             audio_mixer,
             camera_settings,
             gear_settings,
@@ -1340,6 +1593,10 @@ impl LauncherMenu {
             selected_telemetry_row: 0,
             selected_audio_hud_row: 0,
             selected_camera_ffb_row: 0,
+            selected_display_plugins_row: 0,
+            display_plugins: saved_extras.display_plugins,
+            gauger_presets: Vec::new(),
+            pending_vr_recenter: false,
             audio_mixer: saved_extras.audio_mixer,
             camera_settings: saved_extras.camera_settings,
             gear_settings: saved_extras.gear_settings,
@@ -1596,6 +1853,7 @@ impl LauncherMenu {
             &self.camera_settings,
             &self.gear_settings,
             &self.rbr_ini_settings,
+            &self.display_plugins,
         )
     }
 
@@ -5694,6 +5952,9 @@ impl LauncherMenu {
             ControlsSubPage::CameraFfbFilters => {
                 self.handle_controls_camera_ffb_key(code, can_resume)
             }
+            ControlsSubPage::DisplayPlugins => {
+                self.handle_controls_display_plugins_key(code, can_resume)
+            }
         }
     }
 
@@ -6707,6 +6968,186 @@ impl LauncherMenu {
         MenuCommand::None
     }
 
+    fn handle_controls_display_plugins_key(
+        &mut self,
+        code: KeyCode,
+        can_resume: bool,
+    ) -> MenuCommand {
+        const ROW_COUNT: usize = 22;
+        match code {
+            KeyCode::ArrowUp | KeyCode::KeyW => {
+                self.selected_display_plugins_row =
+                    self.selected_display_plugins_row.saturating_sub(1);
+            }
+            KeyCode::ArrowDown | KeyCode::KeyS => {
+                self.selected_display_plugins_row =
+                    (self.selected_display_plugins_row + 1).min(ROW_COUNT - 1);
+            }
+            KeyCode::PageUp => {
+                self.selected_display_plugins_row =
+                    self.selected_display_plugins_row.saturating_sub(6);
+            }
+            KeyCode::PageDown => {
+                self.selected_display_plugins_row =
+                    (self.selected_display_plugins_row + 6).min(ROW_COUNT - 1);
+            }
+            KeyCode::Escape => {
+                if can_resume {
+                    self.open = false;
+                    return self.apply_controls_cmd();
+                }
+            }
+            KeyCode::KeyR => {
+                self.display_plugins = DisplayPluginsConfig::seed_from_game_root(&self.game_root);
+                let _ = self.persist_controls_ini();
+                self.status_message = Some("DISPLAY PLUGINS RESET TO DEFAULTS".to_string());
+                return self.apply_controls_cmd();
+            }
+            KeyCode::ArrowLeft | KeyCode::KeyA | KeyCode::ArrowRight | KeyCode::KeyD => {
+                let dir: i32 = if matches!(code, KeyCode::ArrowRight | KeyCode::KeyD) {
+                    1
+                } else {
+                    -1
+                };
+                let dp = &mut self.display_plugins;
+                match self.selected_display_plugins_row {
+                    0 => dp.triples_enabled = !dp.triples_enabled,
+                    1 => {
+                        let m = if dir > 0 {
+                            dp.triples_config.half_hz_mode().next()
+                        } else {
+                            dp.triples_config.half_hz_mode().prev()
+                        };
+                        dp.triples_config.set_half_hz_mode(m);
+                    }
+                    2 => {
+                        dp.triples_config.anti_alias_center_screen_only =
+                            !dp.triples_config.anti_alias_center_screen_only;
+                    }
+                    3 => {
+                        if let Some(l) = dp.triples_config.left.as_mut() {
+                            l.angle = (l.angle + f64::from(dir) * 0.5).clamp(-45.0, 45.0);
+                        }
+                        if let Some(r) = dp.triples_config.right.as_mut() {
+                            r.angle = (r.angle + f64::from(dir) * 0.5).clamp(-45.0, 45.0);
+                        }
+                    }
+                    4 => {
+                        if let Some(l) = dp.triples_config.left.as_mut() {
+                            l.fov = (l.fov + f64::from(dir) * 0.01).clamp(-0.5, 0.5);
+                        }
+                        if let Some(r) = dp.triples_config.right.as_mut() {
+                            r.fov = (r.fov - f64::from(dir) * 0.01).clamp(-0.5, 0.5);
+                        }
+                    }
+                    5 => {
+                        dp.triples_horizon_adj =
+                            (dp.triples_horizon_adj + dir as f32 * 0.005).clamp(-0.5, 0.5);
+                    }
+                    7 => dp.gauger_enabled = !dp.gauger_enabled,
+                    8 => {
+                        let total = self.gauger_presets.len() + 1; // 0 = Default, 1.. = discovered
+                        let cur = if dp.gauger_preset_name.eq_ignore_ascii_case("Default") {
+                            0
+                        } else {
+                            self.gauger_presets
+                                .iter()
+                                .position(|p| p.name.eq_ignore_ascii_case(&dp.gauger_preset_name))
+                                .map_or(0, |i| i + 1)
+                        };
+                        let next = (cur + total + (if dir > 0 { 1 } else { total - 1 })) % total;
+                        if next == 0 {
+                            dp.gauger_preset_name = "Default".to_string();
+                            dp.gauger_config = GaugerConfig::default();
+                        } else if let Some(entry) = self.gauger_presets.get(next - 1) {
+                            dp.gauger_preset_name = entry.name.clone();
+                            if let Ok(parsed) = GaugerConfig::load_from_path(&entry.path) {
+                                dp.gauger_config = parsed;
+                            }
+                        }
+                    }
+                    9 => dp.gauger_config.visible_in_races = !dp.gauger_config.visible_in_races,
+                    10 => {
+                        dp.gauger_config.visible_in_replays = !dp.gauger_config.visible_in_replays;
+                    }
+                    11 => dp.gauger_test_mode = !dp.gauger_test_mode,
+                    12 => dp.gauger_config.use_mile_per_hour = !dp.gauger_config.use_mile_per_hour,
+                    13 => {
+                        dp.gauger_config.gauger_scale =
+                            (dp.gauger_config.gauger_scale + dir as f32 * 0.1).clamp(0.4, 3.0);
+                    }
+                    14 => {
+                        dp.vr_output_mode = if dir > 0 {
+                            dp.vr_output_mode.next()
+                        } else {
+                            dp.vr_output_mode.prev()
+                        };
+                    }
+                    15 => {
+                        dp.vr_ipd_mm = (dp.vr_ipd_mm + dir as f32 * 1.0).clamp(50.0, 80.0);
+                    }
+                    16 => {
+                        dp.vr_config.world_scale =
+                            (dp.vr_config.world_scale + dir * 25).clamp(500, 1500);
+                    }
+                    17 => {
+                        let m = dp.vr_config.lock_to_horizon;
+                        dp.vr_config.lock_to_horizon = if dir > 0 {
+                            (m + 1) & 0x07
+                        } else {
+                            m.wrapping_sub(1) & 0x07
+                        };
+                    }
+                    18 => dp.vr_config.three_dof = !dp.vr_config.three_dof,
+                    19 => dp.vr_config.render_particles = !dp.vr_config.render_particles,
+                    20 => {
+                        dp.vr_config.desktop_window_size =
+                            (dp.vr_config.desktop_window_size + dir * 5).clamp(10, 100);
+                    }
+                    _ => return MenuCommand::None,
+                }
+                let _ = self.persist_controls_ini();
+                return self.apply_controls_cmd();
+            }
+            KeyCode::Enter | KeyCode::Space => {
+                match self.selected_display_plugins_row {
+                    6 => {
+                        let out_path = self.saves_dir.join("openRBRTriples.toml");
+                        let text = self.display_plugins.triples_config.to_toml();
+                        match rbr_formats::ini::write_atomic_bytes(&out_path, text.as_bytes()) {
+                            Ok(()) => {
+                                self.status_message =
+                                    Some("SAVED openRBRTriples.toml TO SAVES DIR".to_string());
+                            }
+                            Err(e) => {
+                                self.status_message = Some(format!("SAVE TRIPLES FAILED: {e}"));
+                            }
+                        }
+                    }
+                    21 => {
+                        self.pending_vr_recenter = true;
+                        let out_path = self.saves_dir.join("openRBRVR.toml");
+                        let text = self.display_plugins.vr_config.to_toml();
+                        let _ = rbr_formats::ini::write_atomic_bytes(&out_path, text.as_bytes());
+                        self.status_message =
+                            Some("VR RECENTERED & SAVED openRBRVR.toml".to_string());
+                    }
+                    0 | 2 | 7 | 9 | 10 | 11 | 12 | 14 | 18 | 19 => {
+                        return self.handle_controls_display_plugins_key(
+                            KeyCode::ArrowRight,
+                            can_resume,
+                        );
+                    }
+                    _ => return MenuCommand::None,
+                }
+                let _ = self.persist_controls_ini();
+                return self.apply_controls_cmd();
+            }
+            _ => {}
+        }
+        MenuCommand::None
+    }
+
     fn handle_replays_key(&mut self, code: KeyCode) -> MenuCommand {
         match code {
             KeyCode::ArrowUp | KeyCode::KeyW => {
@@ -7281,6 +7722,11 @@ impl LauncherMenu {
                     self.selected_camera_ffb_row = clamp_step(prev, CAMERA_FFB_ROW_COUNT);
                     self.selected_camera_ffb_row != prev
                 }
+                ControlsSubPage::DisplayPlugins => {
+                    let prev = self.selected_display_plugins_row;
+                    self.selected_display_plugins_row = clamp_step(prev, 22);
+                    self.selected_display_plugins_row != prev
+                }
             },
             MenuTab::Replays => {
                 let prev = self.selected_replay_row;
@@ -7548,6 +7994,25 @@ impl LauncherMenu {
                                 )
                             {
                                 self.handle_controls_camera_ffb_key(KeyCode::ArrowRight, can_resume)
+                            } else {
+                                MenuCommand::None
+                            }
+                        }
+                        ControlsSubPage::DisplayPlugins => {
+                            let already = self.selected_display_plugins_row == idx;
+                            self.selected_display_plugins_row = idx.min(21);
+                            if matches!(self.selected_display_plugins_row, 6 | 21) {
+                                self.handle_controls_display_plugins_key(KeyCode::Enter, can_resume)
+                            } else if already
+                                || matches!(
+                                    self.selected_display_plugins_row,
+                                    0 | 2 | 7 | 9 | 10 | 11 | 12 | 14 | 18 | 19
+                                )
+                            {
+                                self.handle_controls_display_plugins_key(
+                                    KeyCode::ArrowRight,
+                                    can_resume,
+                                )
                             } else {
                                 MenuCommand::None
                             }
@@ -10362,6 +10827,7 @@ impl LauncherMenu {
             format!("3: {}", self.tr_ui("TELEMETRY", "TELEMETRY")),
             "4: AUDIO/HUD".to_string(),
             "5: CAM/FFB".to_string(),
+            "6: DISPLAY".to_string(),
         ]
     }
 
@@ -10372,6 +10838,7 @@ impl LauncherMenu {
             ControlsSubPage::Telemetry => self.build_controls_telemetry_panel(),
             ControlsSubPage::AudioAndHud => self.build_controls_audio_hud_panel(),
             ControlsSubPage::CameraFfbFilters => self.build_controls_camera_ffb_panel(),
+            ControlsSubPage::DisplayPlugins => self.build_controls_display_plugins_panel(),
         }
     }
 
@@ -11697,6 +12164,280 @@ impl LauncherMenu {
         }
     }
 
+    fn build_controls_display_plugins_panel(&self) -> MenuPanelView {
+        let dp = &self.display_plugins;
+        let la = dp.triples_config.left.map_or(0.0, |l| l.angle);
+        let lf = dp.triples_config.left.map_or(0.0, |l| l.fov);
+        let hlock = dp.vr_config.lock_to_horizon;
+        let hlock_label = if hlock == 0 {
+            "OFF".to_string()
+        } else {
+            let mut parts = Vec::new();
+            if (hlock & VR_HORIZON_LOCK_ROLL) != 0 {
+                parts.push("ROLL");
+            }
+            if (hlock & VR_HORIZON_LOCK_PITCH) != 0 {
+                parts.push("PITCH");
+            }
+            if (hlock & VR_HORIZON_LOCK_YAW) != 0 {
+                parts.push("YAW");
+            }
+            parts.join("+")
+        };
+
+        let left_rows = vec![
+            MenuPanelRow {
+                label: "TRIPLES: MULTI-VIEWPORT [F8]".to_string(),
+                value_text: if dp.triples_enabled { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Good,
+                bar_01: None,
+                checked: Some(dp.triples_enabled),
+            },
+            MenuPanelRow {
+                label: "TRIPLES: SIDE HALF-HZ".to_string(),
+                value_text: dp.triples_config.half_hz_mode().label().to_uppercase(),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "TRIPLES: CENTER-ONLY AA".to_string(),
+                value_text: if dp.triples_config.anti_alias_center_screen_only {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .to_string(),
+                badge: None,
+                badge_tone: MenuTone::Normal,
+                bar_01: None,
+                checked: Some(dp.triples_config.anti_alias_center_screen_only),
+            },
+            MenuPanelRow {
+                label: "TRIPLES: BEZEL ANGLE".to_string(),
+                value_text: format!("{la:+.1}°"),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: Some(((la as f32 + 45.0) / 90.0).clamp(0.0, 1.0)),
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "TRIPLES: SIDE FOV SHIFT".to_string(),
+                value_text: format!("{lf:+.3}"),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: Some(((lf as f32 + 0.5) / 1.0).clamp(0.0, 1.0)),
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "TRIPLES: HORIZON ADJ".to_string(),
+                value_text: format!("{:+.3}", dp.triples_horizon_adj),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: Some(((dp.triples_horizon_adj + 0.5) / 1.0).clamp(0.0, 1.0)),
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "TRIPLES: SAVE openRBRTriples.toml".to_string(),
+                value_text: "[ENTER]".to_string(),
+                badge: Some("TOML".to_string()),
+                badge_tone: MenuTone::Good,
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "GAUGER: TELEMETRY BAR HUD [F7]".to_string(),
+                value_text: if dp.gauger_enabled { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Good,
+                bar_01: None,
+                checked: Some(dp.gauger_enabled),
+            },
+            MenuPanelRow {
+                label: "GAUGER: STYLE PRESET".to_string(),
+                value_text: dp.gauger_preset_name.to_uppercase(),
+                badge: Some(format!("{} CFG", self.gauger_presets.len() + 1)),
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "GAUGER: VISIBLE IN RACES".to_string(),
+                value_text: if dp.gauger_config.visible_in_races { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Normal,
+                bar_01: None,
+                checked: Some(dp.gauger_config.visible_in_races),
+            },
+            MenuPanelRow {
+                label: "GAUGER: VISIBLE IN REPLAYS".to_string(),
+                value_text: if dp.gauger_config.visible_in_replays { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Normal,
+                bar_01: None,
+                checked: Some(dp.gauger_config.visible_in_replays),
+            },
+            MenuPanelRow {
+                label: "GAUGER: TEST PREVIEW MODE".to_string(),
+                value_text: if dp.gauger_test_mode { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Warning,
+                bar_01: None,
+                checked: Some(dp.gauger_test_mode),
+            },
+            MenuPanelRow {
+                label: "GAUGER: SPEED UNITS".to_string(),
+                value_text: if dp.gauger_config.use_mile_per_hour { "MPH" } else { "KM/H" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Normal,
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "GAUGER: SCALE".to_string(),
+                value_text: format!("{:.2}X", dp.gauger_config.gauger_scale),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: Some(((dp.gauger_config.gauger_scale - 0.4) / 2.6).clamp(0.0, 1.0)),
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "VR: OUTPUT MODE [F10]".to_string(),
+                value_text: dp.vr_output_mode.label().to_string(),
+                badge: None,
+                badge_tone: if dp.vr_output_mode.is_active() {
+                    MenuTone::Good
+                } else {
+                    MenuTone::Muted
+                },
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "VR: IPD SEPARATION".to_string(),
+                value_text: format!("{:.1} MM", dp.vr_ipd_mm),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: Some(((dp.vr_ipd_mm - 50.0) / 30.0).clamp(0.0, 1.0)),
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "VR: WORLD SCALE (OPENXR)".to_string(),
+                value_text: format!("{:.1}%", dp.vr_config.world_scale as f32 * 0.1),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: Some(((dp.vr_config.world_scale - 500) as f32 / 1000.0).clamp(0.0, 1.0)),
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "VR: LOCK TO HORIZON".to_string(),
+                value_text: hlock_label.clone(),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: None,
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "VR: 3DOF ROTATION ONLY".to_string(),
+                value_text: if dp.vr_config.three_dof { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Normal,
+                bar_01: None,
+                checked: Some(dp.vr_config.three_dof),
+            },
+            MenuPanelRow {
+                label: "VR: WORLD DUST PARTICLES".to_string(),
+                value_text: if dp.vr_config.render_particles { "ON" } else { "OFF" }.to_string(),
+                badge: None,
+                badge_tone: MenuTone::Normal,
+                bar_01: None,
+                checked: Some(dp.vr_config.render_particles),
+            },
+            MenuPanelRow {
+                label: "VR: DESKTOP MIRROR CROP".to_string(),
+                value_text: format!("{}%", dp.vr_config.desktop_window_size),
+                badge: None,
+                badge_tone: MenuTone::Accent,
+                bar_01: Some(((dp.vr_config.desktop_window_size - 10) as f32 / 90.0).clamp(0.0, 1.0)),
+                checked: None,
+            },
+            MenuPanelRow {
+                label: "VR: RECENTER [F12] & SAVE TOML".to_string(),
+                value_text: "[ENTER]".to_string(),
+                badge: Some("VR".to_string()),
+                badge_tone: MenuTone::Good,
+                bar_01: None,
+                checked: None,
+            },
+        ];
+
+        let right_lines = vec![
+            MenuDetailLine {
+                left: "OPENRBRTRIPLES (v0.3.2):".to_string(),
+                right: if dp.triples_enabled {
+                    "ACTIVE (3-VIEWPORT SINGLE-PASS)".to_string()
+                } else {
+                    "OFF (0 OVERHEAD)".to_string()
+                },
+                tone: if dp.triples_enabled { MenuTone::Good } else { MenuTone::Muted },
+            },
+            MenuDetailLine {
+                left: "GAUGERPLUGIN (v0.6 BETA):".to_string(),
+                right: if dp.gauger_enabled {
+                    format!("ACTIVE ({})", dp.gauger_preset_name.to_uppercase())
+                } else {
+                    "OFF (F7 CYCLES 8 RSF STYLES)".to_string()
+                },
+                tone: if dp.gauger_enabled { MenuTone::Good } else { MenuTone::Muted },
+            },
+            MenuDetailLine {
+                left: "OPENRBRVR (v2.2.4):".to_string(),
+                right: dp.vr_output_mode.label().to_string(),
+                tone: if dp.vr_output_mode.is_active() { MenuTone::Good } else { MenuTone::Muted },
+            },
+            MenuDetailLine {
+                left: "VR HORIZON LOCK:".to_string(),
+                right: format!("{hlock_label} ({:.0}%)", dp.vr_config.horizon_lock_multiplier * 100.0),
+                tone: MenuTone::Normal,
+            },
+            MenuDetailLine {
+                left: "HOTKEYS:".to_string(),
+                right: "[F7] GAUGER  [F8] TRIPLES  [F10] VR  [F12] RECENTER".to_string(),
+                tone: MenuTone::Accent,
+            },
+        ];
+
+        MenuPanelView {
+            header_right: format!(
+                "TRIPLES {} // GAUGER {} // VR {}",
+                if dp.triples_enabled { "ON" } else { "OFF" },
+                if dp.gauger_enabled { "ON" } else { "OFF" },
+                dp.vr_output_mode.label()
+            ),
+            left_title: "RSF DISPLAY PLUGINS (TRIPLES / GAUGER / VR)".to_string(),
+            sub_tabs: self.build_controls_sub_tabs(),
+            active_sub_tab: ControlsSubPage::DisplayPlugins.index(),
+            left_rows,
+            selected_row: self.selected_display_plugins_row,
+            right_title: "DISPLAY PLUGIN STATUS & HOTKEYS".to_string(),
+            right_lines,
+            right_gauge: None,
+            footer_summary: format!(
+                "TRIPLES {} | GAUGER {} | VR {} | IPD {:.1}MM | SCALE {}%",
+                if dp.triples_enabled { "ON" } else { "OFF" },
+                if dp.gauger_enabled { "ON" } else { "OFF" },
+                dp.vr_output_mode.label(),
+                dp.vr_ipd_mm,
+                dp.vr_config.world_scale / 10
+            ),
+            footer_actions:
+                "[Q/E] SUB-PAGE  [LEFT/RIGHT] ADJUST  [ENTER] SAVE/RECENTER  [R] RESET"
+                    .to_string(),
+        }
+    }
+
     fn build_replays_panel(&self) -> MenuPanelView {
         let left_rows: Vec<MenuPanelRow> = self
             .replay_items
@@ -11883,7 +12624,7 @@ fn seed_ffb_from_ngp_ini(game_root: &Path) -> FfbSettings {
     ffb
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SavedControlsExtras {
     audio_mixer: AudioMixerGains,
     camera_settings: RbrCameraSettings,
@@ -11897,6 +12638,7 @@ struct SavedControlsExtras {
     has_camera_section: bool,
     has_options_section: bool,
     has_hud_section: bool,
+    display_plugins: DisplayPluginsConfig,
 }
 
 impl Default for SavedControlsExtras {
@@ -11914,6 +12656,7 @@ impl Default for SavedControlsExtras {
             has_camera_section: false,
             has_options_section: false,
             has_hud_section: false,
+            display_plugins: DisplayPluginsConfig::default(),
         }
     }
 }
@@ -12152,6 +12895,10 @@ fn load_saved_controls(
         }
         extras.has_options_section = true;
     }
+    if let Some(root) = game_root {
+        extras.display_plugins = DisplayPluginsConfig::seed_from_game_root(root);
+    }
+    extras.display_plugins.apply_from_ini(&doc);
     (
         filter, ffb, locale, fidelity, hud, sim_rig, telemetry, ai_theme, ai_diff, cockpit, extras,
     )
@@ -12184,6 +12931,7 @@ fn save_controls(
     camera_settings: &RbrCameraSettings,
     gear_settings: &RbrGearSettings,
     rbr_ini_settings: &RbrIniSettings,
+    display_plugins: &DisplayPluginsConfig,
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -12196,7 +12944,7 @@ fn save_controls(
         ai_theme_id.trim()
     };
     let text = format!(
-        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}",
+        "[UI]\nlanguage = {}\n\n[AI]\ntheme = {}\ndifficulty = {}\n\n[FIDELITY]\nmode = {}\n\n{}\n[Filter]\nkb_rise_rate = {:.3}\nkb_fall_rate = {:.3}\nkb_speed_fade = {:.3}\nstick_speed_fade = {:.3}\naxis_curve_c1 = {:.3}\naxis_curve_c2 = {:.3}\naxis_curve_c3 = {:.3}\naxis_active = {}\naxis_parabolic = {}\naxis_speed_fade = {:.3}\naxis_fade_speed = {:.3}\n\n[FFB]\nenabled = {}\nautocenter = {}\ngain = {:.3}\ntarmac_pct = {:.1}\ngravel_pct = {:.1}\nsnow_pct = {:.1}\ndeadzone = {:.3}\ndeadzone_threshold = {:.3}\ninvert = {}\n\n{}\n[CAMERA]\nchase_radius_m = {:.2}\nchase_angle_deg = {:.2}\nchase_view_angle_deg = {:.2}\nchase_fov_deg = {:.2}\nchase_rigid_follow = {}\n\n[OPTIONS]\nrender_quality = {}\nparticle_quality = {}\nrender_car_shadow = {}\nuse_cubic_env_maps = {}\nenable_filters = {}\nauto_gears = {}\nneutral_lock = {}\nclutch_help = {}\ngear_protection = {}\n\n{}\n{}\n{}\n{}",
         locale.ext(),
         safe_theme,
         ai_difficulty_level.min(33),
@@ -12240,6 +12988,7 @@ fn save_controls(
         sim_rig.format_ini_sections(),
         telemetry.format_ini_section(),
         cockpit.format_ini_section(),
+        display_plugins.format_ini_sections(),
     );
     rbr_formats::ini::write_atomic_bytes(path, text.as_bytes())
 }

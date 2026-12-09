@@ -290,6 +290,93 @@ impl Camera {
         Mat4::perspective_lh(fov_y, aspect, self.effective_far_plane(), self.effective_near_plane())
     }
 
+    /// Reversed-Z left-handed off-axis perspective projection (`1.0` at `near`, `0.0` at `far`).
+    ///
+    /// Maps view-space `[left, right] × [bottom, top]` at `z = +near` to NDC `[-1, +1] × [-1, +1]`.
+    /// Shared by `openRBRTriples` asymmetric monitor frustums and `openRBRVR` stereo eye tangents.
+    #[must_use]
+    pub fn reversed_z_perspective_off_axis(
+        left: f32,
+        right: f32,
+        bottom: f32,
+        top: f32,
+        near: f32,
+        far: f32,
+    ) -> Mat4 {
+        let n = if near.is_finite() {
+            near.clamp(0.005, 50.0)
+        } else {
+            NEAR_PLANE
+        };
+        let f = if far.is_finite() {
+            far.max(n + 1.0)
+        } else {
+            FAR_PLANE
+        };
+        let w = right - left;
+        let h = top - bottom;
+        if !w.is_finite() || !h.is_finite() || w.abs() < 1e-6 || h.abs() < 1e-6 {
+            return Mat4::perspective_lh(60.0f32.to_radians(), 16.0 / 9.0, f, n);
+        }
+        let inv_w = 1.0 / w;
+        let inv_h = 1.0 / h;
+        let inv_fn = 1.0 / (f - n);
+        // Column-major LH `+Z`-forward (`w_clip = +z`):
+        //   x_ndc = (2n/(r-l))*(x/z) - (r+l)/(r-l)
+        //   y_ndc = (2n/(t-b))*(y/z) - (t+b)/(t-b)
+        //   z_ndc = (-n/(f-n)) + (n*f/(f-n))/z   =>  z=n -> 1.0,  z=f -> 0.0
+        Mat4::from_cols(
+            Vec4::new(2.0 * n * inv_w, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 2.0 * n * inv_h, 0.0, 0.0),
+            Vec4::new(-(right + left) * inv_w, -(top + bottom) * inv_h, -n * inv_fn, 1.0),
+            Vec4::new(0.0, 0.0, n * f * inv_fn, 0.0),
+        )
+    }
+
+    /// Reversed-Z left-handed perspective projection built directly from asymmetric FOV tangents
+    /// (`tan_left < tan_right`, `tan_down < tan_up`, e.g. OpenXR `tan(angleLeft/Right/Down/Up)`).
+    #[must_use]
+    pub fn reversed_z_perspective_from_tangents(
+        tan_left: f32,
+        tan_right: f32,
+        tan_down: f32,
+        tan_up: f32,
+        near: f32,
+        far: f32,
+    ) -> Mat4 {
+        let n = if near.is_finite() {
+            near.clamp(0.005, 50.0)
+        } else {
+            NEAR_PLANE
+        };
+        Self::reversed_z_perspective_off_axis(
+            tan_left * n,
+            tan_right * n,
+            tan_down * n,
+            tan_up * n,
+            n,
+            far,
+        )
+    }
+
+    /// Rotates the camera orientation around its orthonormal local up vector (`self.up_vector()`).
+    /// Positive `yaw_right_rad` turns the view RIGHT (`+self.right()`), negative turns LEFT.
+    #[must_use]
+    pub fn rotated_view_yaw(&self, yaw_right_rad: f32) -> Self {
+        if !yaw_right_rad.is_finite() || yaw_right_rad.abs() < 1e-7 {
+            return *self;
+        }
+        let up = self.up_vector();
+        let fwd = self.forward();
+        // In LH Y-up (+Z forward, +X right), `Quat::from_axis_angle(up, +a) * fwd` turns toward +right.
+        let rot = glam::Quat::from_axis_angle(up, yaw_right_rad);
+        let new_fwd = (rot * fwd).normalize_or(fwd);
+        let mut out = Self::look_at_with_up(self.eye, self.eye + new_fwd, up, self.fov_x_deg);
+        out.near_plane = self.near_plane;
+        out.far_plane = self.far_plane;
+        out
+    }
+
     /// Combined view-projection matrix.
     #[must_use]
     pub fn view_projection(&self, aspect: f32) -> Mat4 {

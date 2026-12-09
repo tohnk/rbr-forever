@@ -2345,6 +2345,7 @@ impl HudRenderer {
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
         viewport: (u32, u32),
+        viewport_rect: Option<[u32; 4]>,
         hud: Option<&HudState>,
         menu: Option<&MenuOverlayState>,
         loading: Option<&LoadingOverlayState>,
@@ -2354,12 +2355,20 @@ impl HudRenderer {
         impact_fade_alpha: f32,
         fps_readout: Option<f32>,
         replay_music_banner: Option<&ReplayMusicBannerOverlay>,
+        gauger: Option<(&crate::gauger_hud::GaugerOverlayState, &crate::gauger_hud::GaugerTelemetryInput)>,
+        triples_overlay: Option<&crate::triples::TriplesRenderState>,
+        vr_debug: Option<(f32, rbr_formats::openrbrvr::VrDebugMode)>,
     ) {
         self.vertices.clear();
         self.indices.clear();
 
-        let sw = viewport.0.max(1) as f32;
-        let sh = viewport.1.max(1) as f32;
+        let (logical_w, logical_h) = match viewport_rect {
+            Some([_, _, vw, vh]) if vw > 0 && vh > 0 => (vw, vh),
+            _ => viewport,
+        };
+        let sw = logical_w.max(1) as f32;
+        let sh = logical_h.max(1) as f32;
+        let viewport = (logical_w, logical_h);
         // Uniform UI scale anchored to 1280×720 so HUD proportions stay crisp across 4:3..4K.
         let s = hud_ui_scale(sw, sh);
 
@@ -2633,6 +2642,46 @@ impl HudRenderer {
             }
         }
 
+        // `GaugerPlugin` 2-column horizontal bar-graph / shift-LED telemetry HUD (coexists with
+        // Digidash and RBRHUD; suppressed behind full-screen menu/loading/setup unless `test_mode`).
+        if let Some((g_state, g_input)) = gauger {
+            let full_screen_modal = loading.is_some() || setup.is_some() || menu.is_some();
+            if !full_screen_modal || g_state.test_mode {
+                crate::gauger_hud::emit_gauger_hud(&mut b, g_state, g_input, sw, sh);
+            }
+        }
+
+        // `openRBRTriples` 7-row live tuning overlay (`F8` in viewer).
+        if let Some(t_state) = triples_overlay {
+            crate::triples::emit_triples_tuning_overlay(&mut b, t_state, sw, sh);
+        }
+
+        // `openRBRVR` debug frame-budget / FPS badge (`<70%` green, `70..100%` yellow, `>100%` red).
+        if let Some((frame_ms, mode)) = vr_debug
+            && frame_ms.is_finite()
+        {
+            let budget_ms = 1000.0 / 90.0;
+            let pct = (frame_ms / budget_ms) * 100.0;
+            let col = if pct < 70.0 {
+                srgb(70, 235, 110, 0.98)
+            } else if pct <= 100.0 {
+                srgb(248, 212, 64, 0.98)
+            } else {
+                srgb(245, 76, 76, 0.98)
+            };
+            let fps = if frame_ms > 0.05 { 1000.0 / frame_ms } else { 0.0 };
+            let txt = match mode {
+                rbr_formats::openrbrvr::VrDebugMode::FpsOnly => format!("VR {fps:5.1} FPS"),
+                rbr_formats::openrbrvr::VrDebugMode::All => {
+                    format!("VR {fps:5.1} FPS  {frame_ms:4.1}ms ({pct:3.0}%)")
+                }
+            };
+            let ds = 1.15 * s;
+            let dw = b.text_width(&txt, ds);
+            b.rect(12.0 * s, 12.0 * s, dw + 14.0 * s, 22.0 * s, srgb(8, 12, 18, 0.78));
+            b.text_shadow(19.0 * s, 16.0 * s, &txt, ds, col);
+        }
+
         // Retail 3.0 s screenshot confirmation toast (`RBR!0x0044a954`: `(10, 10)` `"%s written."`),
         // visible across Menu, Driving, Pause, and Replay.
         if let Some(toast) = &self.screenshot_toast
@@ -2680,6 +2729,13 @@ impl HudRenderer {
             occlusion_query_set: None,
         });
         pass.set_pipeline(&self.pipeline);
+        if let Some([vx, vy, vw, vh]) = viewport_rect
+            && vw > 0
+            && vh > 0
+        {
+            pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+            pass.set_scissor_rect(vx, vy, vw, vh);
+        }
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -2700,7 +2756,7 @@ fn srgb(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
     [to_lin(r), to_lin(g), to_lin(b), a]
 }
 
-struct HudBatch<'a> {
+pub(crate) struct HudBatch<'a> {
     sw: f32,
     sh: f32,
     verts: &'a mut Vec<HudVertex>,
@@ -2743,7 +2799,7 @@ impl HudBatch<'_> {
         self.inds.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
-    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+    pub(crate) fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
         self.push_quad([x, y, w, h], [0.0, 0.0], [0.0, 0.0], color, [0.0, SDF_BIAS_REGULAR]);
     }
 
@@ -2836,7 +2892,7 @@ impl HudBatch<'_> {
         self.push_quad(rect, uv0, uv1, tint, [2.0, 0.0]);
     }
 
-    fn rect_outline(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, color: [f32; 4]) {
+    pub(crate) fn rect_outline(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, color: [f32; 4]) {
         self.rect(x, y, w, t, color);
         self.rect(x, y + h - t, w, t, color);
         self.rect(x, y + t, t, (h - 2.0 * t).max(0.0), color);
@@ -2847,7 +2903,7 @@ impl HudBatch<'_> {
         hud_effective_text_scale(px_scale)
     }
 
-    fn text_width(&self, text: &str, px_scale: f32) -> f32 {
+    pub(crate) fn text_width(&self, text: &str, px_scale: f32) -> f32 {
         measure_hud_text_width(text, px_scale)
     }
 
@@ -2882,7 +2938,7 @@ impl HudBatch<'_> {
         }
     }
 
-    fn text(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+    pub(crate) fn text(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
         self.text_styled(x, y, text, px_scale, color, SDF_BIAS_REGULAR);
     }
 
@@ -2890,19 +2946,19 @@ impl HudBatch<'_> {
         self.text_styled(x, y, text, px_scale, color, SDF_BIAS_BOLD);
     }
 
-    fn text_shadow(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+    pub(crate) fn text_shadow(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
         let off = (px_scale * 0.65).max(0.75);
         self.text(x + off, y + off, text, px_scale, srgb(0, 0, 0, 0.72));
         self.text(x, y, text, px_scale, color);
     }
 
-    fn text_shadow_bold(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+    pub(crate) fn text_shadow_bold(&mut self, x: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
         let off = (px_scale * 0.65).max(0.75);
         self.text_bold(x + off, y + off, text, px_scale, srgb(0, 0, 0, 0.72));
         self.text_bold(x, y, text, px_scale, color);
     }
 
-    fn text_centered(&mut self, cx: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
+    pub(crate) fn text_centered(&mut self, cx: f32, y: f32, text: &str, px_scale: f32, color: [f32; 4]) {
         let w = self.text_width(text, px_scale);
         self.text_shadow(cx - w * 0.5, y, text, px_scale, color);
     }

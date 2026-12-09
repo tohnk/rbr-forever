@@ -372,6 +372,7 @@ pub fn virtual_mirror_rect(sw: f32, sh: f32, hud_scale: f32) -> [f32; 4] {
 
 impl RearviewMirrorRenderer {
     /// Draws the top-center virtual interior rearview mirror bezel over `target_view`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_overlay(
         &mut self,
         queue: &wgpu::Queue,
@@ -379,10 +380,15 @@ impl RearviewMirrorRenderer {
         target_view: &wgpu::TextureView,
         viewport_w: u32,
         viewport_h: u32,
+        viewport_rect: Option<[u32; 4]>,
         hud_scale: f32,
     ) {
-        let sw = viewport_w.max(1) as f32;
-        let sh = viewport_h.max(1) as f32;
+        let (lw, lh) = match viewport_rect {
+            Some([_, _, vw, vh]) if vw > 0 && vh > 0 => (vw, vh),
+            _ => (viewport_w, viewport_h),
+        };
+        let sw = lw.max(1) as f32;
+        let sh = lh.max(1) as f32;
         let [mx, my, mw, mh] = virtual_mirror_rect(sw, sh, hud_scale);
 
         let x0 = (mx / sw) * 2.0 - 1.0;
@@ -416,6 +422,13 @@ impl RearviewMirrorRenderer {
             occlusion_query_set: None,
         });
         pass.set_pipeline(&self.overlay_pipeline);
+        if let Some([vx, vy, vw, vh]) = viewport_rect
+            && vw > 0
+            && vh > 0
+        {
+            pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+            pass.set_scissor_rect(vx, vy, vw, vh);
+        }
         pass.set_bind_group(0, &self.overlay_bind_group, &[]);
         pass.draw(0..6, 0..1);
     }
