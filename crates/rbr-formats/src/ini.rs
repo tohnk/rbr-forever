@@ -1576,8 +1576,8 @@ pub fn parse_particle_system_ini(bytes: &[u8]) -> ParticleSystemIni {
     // 1. `; General Settings` (`0x005e00f0..0x005e0148`)
     let gen_lines = extract_section_tokens("general settings");
     if gen_lines.len() >= 5 {
-        for i in 0..4 {
-            result.leaf_colors[i] = parse_f4(&gen_lines[i]);
+        for (dst, line) in result.leaf_colors.iter_mut().zip(gen_lines.iter()) {
+            *dst = parse_f4(line);
         }
         result.air_friction = gen_lines[4].parse::<f32>().unwrap_or(0.0);
     }

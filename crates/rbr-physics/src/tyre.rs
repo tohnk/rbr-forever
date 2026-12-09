@@ -1716,7 +1716,7 @@ mod wave6_low_tests {
             &mut st, true, n, rear_s, lat_s, 4500.0, 1.0, 0.0, 1.0 / 360.0, false,
         );
         assert!(
-            mz_scrub < -10.0 && mz_scrub >= -90.001,
+            (-90.001..-10.0).contains(&mz_scrub),
             "stationary +15 deg left steer must produce NEGATIVE restoring scrub torque in [-90, -10) N·m, got {mz_scrub}"
         );
 

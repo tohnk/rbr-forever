@@ -2397,8 +2397,8 @@ impl EffectsRenderer {
             }
             if rgb[0] + rgb[1] + rgb[2] > 0.01 {
                 // Blend authored `; Particle Classes` RGB tint with baseline surface shade.
-                for ch in 0..3 {
-                    particle.color[ch] = 0.5 * particle.color[ch] + 0.5 * rgb[ch];
+                for (dst, &src) in particle.color[..3].iter_mut().zip(rgb.iter()) {
+                    *dst = 0.5 * *dst + 0.5 * src;
                 }
             }
         }
