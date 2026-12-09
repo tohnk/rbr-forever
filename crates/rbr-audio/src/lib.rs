@@ -49,10 +49,10 @@ pub use fmod_synth::{
     FmodDiscreteRuntime, FmodEvalParams, FmodOneShotBank, FmodPcmLoop, FmodTriggeredClip,
 };
 pub use mixer::{
-    AmbientAudioClips, AudioVehicleParams, DistanceBus, MAX_AMBIENT_POINT_VOICES,
+    AmbientAudioClips, AudioMixerGains, AudioVehicleParams, DistanceBus, MAX_AMBIENT_POINT_VOICES,
     MAX_CODRIVER_PREVIEW_QUEUE, MAX_CODRIVER_QUEUE, MAX_ONE_SHOTS, MAX_RETIRED_CLIPS, MixerState,
     MusicMode, SpeechPriority, SurfaceAudioClass, UiSfxKind, VoiceBus,
-    compute_retail_tyre_sound_gain,
+    compute_retail_tyre_sound_gain, rbr_slider_to_linear_gain,
 };
 
 /// Exact 80-entry retail on-road material ID table from `RichardBurnsRally_SSE.exe!0x007c5870..0x007c59b0`
@@ -241,6 +241,13 @@ struct AtomicVehicleParams {
     door_detached_l: AtomicBool,
     door_detached_r: AtomicBool,
     all_wheels_offroad: AtomicBool,
+    mixer_engine: AtomicU32,
+    mixer_codriver: AtomicU32,
+    mixer_effects: AtomicU32,
+    mixer_music: AtomicU32,
+    mixer_tyres: AtomicU32,
+    mixer_replay_music: AtomicU32,
+    force_in_car_sound: AtomicBool,
 }
 
 impl AtomicVehicleParams {
@@ -303,6 +310,13 @@ impl AtomicVehicleParams {
             door_detached_l: AtomicBool::new(init.door_detached_l),
             door_detached_r: AtomicBool::new(init.door_detached_r),
             all_wheels_offroad: AtomicBool::new(init.all_wheels_offroad),
+            mixer_engine: AtomicU32::new(1.0f32.to_bits()),
+            mixer_codriver: AtomicU32::new(1.0f32.to_bits()),
+            mixer_effects: AtomicU32::new(1.0f32.to_bits()),
+            mixer_music: AtomicU32::new(1.0f32.to_bits()),
+            mixer_tyres: AtomicU32::new(1.0f32.to_bits()),
+            mixer_replay_music: AtomicU32::new(1.0f32.to_bits()),
+            force_in_car_sound: AtomicBool::new(false),
         }
     }
 
@@ -475,6 +489,32 @@ impl AtomicVehicleParams {
     fn set_master_volume(&self, vol: f32) {
         self.master_volume
             .store(sanitize_f32(vol, 0.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn set_mixer_gains(&self, gains: AudioMixerGains) {
+        let g = gains.sanitized();
+        self.mixer_engine.store(g.engine.to_bits(), Ordering::Relaxed);
+        self.mixer_codriver.store(g.codriver.to_bits(), Ordering::Relaxed);
+        self.mixer_effects.store(g.effects.to_bits(), Ordering::Relaxed);
+        self.mixer_music.store(g.music.to_bits(), Ordering::Relaxed);
+        self.mixer_tyres.store(g.tyres.to_bits(), Ordering::Relaxed);
+        self.mixer_replay_music
+            .store(g.replay_music.to_bits(), Ordering::Relaxed);
+        self.force_in_car_sound
+            .store(g.force_in_car_sound, Ordering::Relaxed);
+    }
+
+    fn load_mixer_gains(&self) -> AudioMixerGains {
+        AudioMixerGains {
+            engine: f32::from_bits(self.mixer_engine.load(Ordering::Relaxed)),
+            codriver: f32::from_bits(self.mixer_codriver.load(Ordering::Relaxed)),
+            effects: f32::from_bits(self.mixer_effects.load(Ordering::Relaxed)),
+            music: f32::from_bits(self.mixer_music.load(Ordering::Relaxed)),
+            tyres: f32::from_bits(self.mixer_tyres.load(Ordering::Relaxed)),
+            replay_music: f32::from_bits(self.mixer_replay_music.load(Ordering::Relaxed)),
+            force_in_car_sound: self.force_in_car_sound.load(Ordering::Relaxed),
+        }
+        .sanitized()
     }
 
     fn set_music_mode(&self, mode: MusicMode) {
@@ -925,6 +965,7 @@ fn sync_mixer_inputs(
     //    number of callbacks running while the producer is paused between `reset_token` and
     //    `gear_token` see `param_gen != applied_gen` and hold `target_gear` with zero false shifts!
     let (mut params, param_gen) = shared_params.load_with_gen();
+    mixer.mixer_gains = shared_params.load_mixer_gains();
     let mut applied_gen = mailbox.applied_reset_generation.load(Ordering::Relaxed);
     let (target_gen, target_gear) = unpack_reset_token(mailbox.reset_token.load(Ordering::Acquire));
     if target_gen != applied_gen {
@@ -2847,6 +2888,18 @@ impl AudioEngine {
         self.muted = muted;
         self.shared_params
             .set_master_volume(if muted { 0.0 } else { 0.85 });
+    }
+
+    /// Updates the 6-channel retail audio mixer sliders & `OSND_INCAR` toggle lock-free
+    /// (`RBR!0x005868e0`, `0x004d2740`, `0x004b0de9`).
+    pub fn set_mixer_gains(&self, gains: AudioMixerGains) {
+        self.shared_params.set_mixer_gains(gains);
+    }
+
+    /// Returns the currently active 6-channel retail audio mixer gains & `OSND_INCAR` flag.
+    #[must_use]
+    pub fn mixer_gains(&self) -> AudioMixerGains {
+        self.shared_params.load_mixer_gains()
     }
 
     /// Renders `stereo_frames` of interleaved stereo `f32` PCM offline (for deterministic tests).

@@ -407,22 +407,32 @@ pub enum RenderLayer {
     Transparent,
 }
 
-/// Level-of-detail filter for `.lbs` `GeomBlocks` RenderChunks (`list` byte `0x6c`).
+/// Level-of-detail / quality-tier culling class for `.lbs` `GeomBlocks`, `ObjectBlocks`, and
+/// `InteractiveObjects` (`HedgeHog3D.dll!0x10027590`, `0x1002a790`, `0x1002cea0`, `0x1002d3a0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LodClass {
     Always,
     Near,
     Far,
+    /// `.lbs` `InteractiveObjects` culled against `HH3D!0x101d87a4` (`250`/`400`/`1000 m` High,
+    /// `100 m` Medium, `60`/`200`/`1000 m` Low, `150 m` Custom/Develop).
+    InteractiveObject,
+    /// Primary `.lbs` `ObjectBlocks` culled against `HH3D!0x101d87a8` (`1500 m` High, `300 m` Med, `0 m` Low).
+    ObjBlockPrimary,
+    /// Detail `.lbs` `ObjectBlocks` culled against `HH3D!0x101d87ac` and skipped when `RenderQuality == Low`.
+    ObjBlockDetail,
 }
 
 impl LodClass {
-    /// Matches `HedgeHog3D.dll!0x10027590`: near `< 600m`, far `> 550m`, always at all distances.
+    /// Matches `HedgeHog3D.dll!0x10027590` High preset: near `< 600m`, far `> 550m`, others at default distance.
     #[must_use]
     pub fn visible_at(self, distance_m: f32) -> bool {
         match self {
             Self::Always => true,
             Self::Near => distance_m < 600.0,
             Self::Far => distance_m > 550.0,
+            Self::InteractiveObject => distance_m < 250.0,
+            Self::ObjBlockPrimary | Self::ObjBlockDetail => distance_m < 1500.0,
         }
     }
 }

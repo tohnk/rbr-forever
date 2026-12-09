@@ -1243,6 +1243,22 @@ pub struct HudCustomization {
     pub hud_scale: f32,
     /// Optional RSF `Plugins/RBRHUD/Overlays/` preset pack (`Off` by default for Stage A zero-delta).
     pub rbrhud_overlay_pack: crate::rbrhud::RbrHudOverlayPack,
+    /// Retail `DIGIDASH_SZ` (`0x01660cec`, `true` = Full digidash, `false` = Minimal minidash).
+    pub digidash_full: bool,
+    /// Retail speed units (`0x01660d00`, `true` = km/h metric, `false` = mph imperial).
+    pub metric_units: bool,
+    /// Retail `[Settings] ShowFPS` (`0x007ea680`) on-screen FPS counter readout.
+    pub show_fps: bool,
+    /// Retail `CHKP_TIMES` (`0x01660b50`) split/checkpoint popup visibility.
+    pub show_checkpoint_times: bool,
+    /// Retail `DISTANCE` (`0x01660b68`) numeric distance readout on pacenote icon.
+    pub show_pacenote_distance: bool,
+    /// Retail `DIST_CNTDWN` (`0x01660b6c`) live distance countdown bar/ticks on pacenotes.
+    pub show_pacenote_countdown: bool,
+    /// Retail `AID_MARKER` (`0x01660b5c`) 3D road pacenote markers.
+    pub show_3d_pacenotes: bool,
+    /// Retail `PN_STACK` (`0x01660b4c`, `0..=4`): number of stacked upcoming 2D pacenotes.
+    pub pacenote_stack_count: u8,
 }
 
 impl Default for HudCustomization {
@@ -1256,6 +1272,14 @@ impl Default for HudCustomization {
             show_virtual_mirror: true,
             hud_scale: 1.0,
             rbrhud_overlay_pack: crate::rbrhud::RbrHudOverlayPack::Off,
+            digidash_full: true,
+            metric_units: true,
+            show_fps: false,
+            show_checkpoint_times: true,
+            show_pacenote_distance: false,
+            show_pacenote_countdown: false,
+            show_3d_pacenotes: false,
+            pacenote_stack_count: 0,
         }
     }
 }
@@ -1337,6 +1361,30 @@ impl HudCustomization {
         if let Some(v) = sec.get("rbrhud_overlay_pack") {
             cfg.rbrhud_overlay_pack = crate::rbrhud::RbrHudOverlayPack::from_ini_token(v);
         }
+        if let Some(v) = sec.get_bool("digidash_full") {
+            cfg.digidash_full = v;
+        }
+        if let Some(v) = sec.get_bool("metric_units") {
+            cfg.metric_units = v;
+        }
+        if let Some(v) = sec.get_bool("show_fps") {
+            cfg.show_fps = v;
+        }
+        if let Some(v) = sec.get_bool("show_checkpoint_times") {
+            cfg.show_checkpoint_times = v;
+        }
+        if let Some(v) = sec.get_bool("show_pacenote_distance") {
+            cfg.show_pacenote_distance = v;
+        }
+        if let Some(v) = sec.get_bool("show_pacenote_countdown") {
+            cfg.show_pacenote_countdown = v;
+        }
+        if let Some(v) = sec.get_bool("show_3d_pacenotes") {
+            cfg.show_3d_pacenotes = v;
+        }
+        if let Some(v) = sec.get_u32("pacenote_stack_count") {
+            cfg.pacenote_stack_count = v.min(4) as u8;
+        }
         cfg
     }
 
@@ -1344,7 +1392,7 @@ impl HudCustomization {
     #[must_use]
     pub fn format_ini_section(&self) -> String {
         format!(
-            "[HUD]\nshow_timer = {}\nshow_pacenotes = {}\nshow_dash = {}\nshow_telemetry_graph = {}\nshow_status_bar = {}\nshow_virtual_mirror = {}\nhud_scale = {:.2}\nrbrhud_overlay_pack = {}\n",
+            "[HUD]\nshow_timer = {}\nshow_pacenotes = {}\nshow_dash = {}\nshow_telemetry_graph = {}\nshow_status_bar = {}\nshow_virtual_mirror = {}\nhud_scale = {:.2}\nrbrhud_overlay_pack = {}\ndigidash_full = {}\nmetric_units = {}\nshow_fps = {}\nshow_checkpoint_times = {}\nshow_pacenote_distance = {}\nshow_pacenote_countdown = {}\nshow_3d_pacenotes = {}\npacenote_stack_count = {}\n",
             u8::from(self.show_timer),
             u8::from(self.show_pacenotes),
             u8::from(self.show_dash),
@@ -1353,6 +1401,14 @@ impl HudCustomization {
             u8::from(self.show_virtual_mirror),
             self.sanitized_scale(),
             self.rbrhud_overlay_pack.ini_token(),
+            u8::from(self.digidash_full),
+            u8::from(self.metric_units),
+            u8::from(self.show_fps),
+            u8::from(self.show_checkpoint_times),
+            u8::from(self.show_pacenote_distance),
+            u8::from(self.show_pacenote_countdown),
+            u8::from(self.show_3d_pacenotes),
+            self.pacenote_stack_count.min(4),
         )
     }
 }
@@ -2128,6 +2184,8 @@ impl HudRenderer {
         setup: Option<&SetupOverlayState>,
         camera_editor: Option<&CameraEditorOverlay>,
         screen_fade_alpha: f32,
+        impact_fade_alpha: f32,
+        fps_readout: Option<f32>,
     ) {
         self.vertices.clear();
         self.indices.clear();
@@ -2154,6 +2212,15 @@ impl HudRenderer {
         };
         if fade_a > 0.001 && loading.is_none() && setup.is_none() && menu.is_none() {
             b.rect(0.0, 0.0, sw, sh, [0.0, 0.0, 0.0, fade_a]);
+        }
+        // Retail full-screen red impact fade (`RBR!0x00573630`, RGBA = [1, 0, 0, alpha]).
+        let impact_a = if impact_fade_alpha.is_finite() {
+            impact_fade_alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if impact_a > 0.001 && loading.is_none() && setup.is_none() && menu.is_none() {
+            b.rect(0.0, 0.0, sw, sh, [1.0, 0.0, 0.0, impact_a]);
         }
 
         // Overlay draw priority: loading > setup > menu > hud.
@@ -2222,10 +2289,31 @@ impl HudRenderer {
                     draw_telemetry_graph_panel(&mut b, telem, rect, top_s);
                 }
                 let effective_dash = if cfg.show_dash && !rbrhud_covers_dash {
-                    hud.dash_mode
+                    match hud.dash_mode {
+                        HudDashMode::Digidash if !cfg.digidash_full => HudDashMode::Minidash,
+                        other => other,
+                    }
                 } else {
                     HudDashMode::Off
                 };
+                if cfg.show_fps
+                    && let Some(fps) = fps_readout
+                    && fps.is_finite()
+                    && fps > 0.0
+                {
+                    let fps_txt = format!("FPS {:3.0}", fps.clamp(0.0, 9999.0));
+                    let fw = b.text_width(&fps_txt, 1.35 * base_s) + 14.0 * base_s;
+                    let fx = (sw - fw - 14.0 * base_s).max(8.0);
+                    let fy = 12.0 * base_s;
+                    b.rect(fx, fy, fw, 20.0 * base_s, srgb(10, 14, 22, 0.72));
+                    b.text(
+                        fx + 7.0 * base_s,
+                        fy + 5.0 * base_s,
+                        &fps_txt,
+                        1.35 * base_s,
+                        srgb(190, 236, 170, 0.96),
+                    );
+                }
                 match effective_dash {
                     HudDashMode::Digidash => draw_digidash_cluster(
                         &mut b,
@@ -3672,7 +3760,12 @@ fn draw_digidash_cluster(
 
     // 6. Digital Speedometer (`speed_pos`) & Engine Temp (`engine_temp_pos`)
     let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
-    let spd_txt = format!("{:3.0}", spd_kmh);
+    let (spd_val, spd_unit) = if hud.hud_config.metric_units {
+        (spd_kmh, "KM/H")
+    } else {
+        (spd_kmh * 0.621_371_2, "MPH")
+    };
+    let spd_txt = format!("{:3.0}", spd_val);
     let spd_w = b.text_width(&spd_txt, 3.3 * s);
     let raw_spd_x = if (0..450).contains(&layout.speed_pos[0]) {
         map_x(layout.speed_pos[0]) - 42.0 * s
@@ -3688,7 +3781,7 @@ fn draw_digidash_cluster(
     let spd_x = raw_spd_x.clamp(spd_min_x, (ox + panel_w - spd_w - 6.0 * s).max(spd_min_x));
     let spd_y = clamp_y(raw_spd_y, 28.0 * s);
     b.text_shadow(spd_x, spd_y, &spd_txt, 3.3 * s, srgb(248, 252, 255, 1.0));
-    b.text(spd_x + 4.0 * s, clamp_y(spd_y - 13.0 * s, 10.0 * s), "KM/H", 1.05 * s, srgb(156, 176, 200, 0.90));
+    b.text(spd_x + 4.0 * s, clamp_y(spd_y - 13.0 * s, 10.0 * s), spd_unit, 1.05 * s, srgb(156, 176, 200, 0.90));
 
     // Retail `RBR!0x0055c1c7..0x0055c1fc` / `0x0055b670`: 3-digit coolant temp `0..999°C`
     // (no artificial `[40, 140]` clamp).
@@ -4049,7 +4142,12 @@ fn draw_minidash_cluster(
 
     // 4. Speedometer + label positioned from `speed_pos` / `speed_label_pos` (with offscreen fallback)
     let spd_kmh = finite_clamp(hud.speed_kmh, 0.0, 9999.0, 0.0);
-    let spd_txt = format!("{:3.0}", spd_kmh);
+    let (spd_val, spd_unit) = if hud.hud_config.metric_units {
+        (spd_kmh, "KM/H")
+    } else {
+        (spd_kmh * 0.621_371_2, "MPH")
+    };
+    let spd_txt = format!("{:3.0}", spd_val);
     let spd_w = b.text_width(&spd_txt, 3.0 * s);
     let spd_min_x = ox + 8.0 * s;
     let spd_max_x = (ox + panel_w - spd_w - 8.0 * s).max(spd_min_x);
@@ -4065,7 +4163,7 @@ fn draw_minidash_cluster(
         (oy + dash_h * 0.52).clamp(oy + 24.0 * s, oy + dash_h - 32.0 * s)
     };
     b.text_shadow(spd_x, spd_y, &spd_txt, 3.0 * s, srgb(248, 250, 255, 1.0));
-    let lbl_w = b.text_width("KM/H", 1.0 * s);
+    let lbl_w = b.text_width(spd_unit, 1.0 * s);
     let lbl_min_x = ox + 8.0 * s;
     let lbl_max_x = (ox + panel_w - lbl_w - 8.0 * s).max(lbl_min_x);
     let spd_lbl_valid = (0..600).contains(&layout.speed_label_pos[0])
@@ -4080,7 +4178,7 @@ fn draw_minidash_cluster(
     } else {
         (spd_y + 24.0 * s).clamp(oy + 18.0 * s, oy + dash_h - 14.0 * s)
     };
-    b.text(lbl_x, lbl_y, "KM/H", 1.0 * s, srgb(165, 180, 200, 0.9));
+    b.text(lbl_x, lbl_y, spd_unit, 1.0 * s, srgb(165, 180, 200, 0.9));
 
     // 5. Six authentic retail warning indicator lamps (`RBR!0x00579df0`, `0x007d1900`, 0.5 s critical blink).
     let blink_on = !hud.warnings.critical_blink_off;

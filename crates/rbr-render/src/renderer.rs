@@ -248,6 +248,66 @@ impl HeadlightAnchors {
     }
 }
 
+/// Runtime retail `HedgeHog3D.dll` quality & LOD settings (`[Settings]` in `RichardBurnsRally.ini`,
+/// `HH3D!0x100755a0..0x100771f0`, `RBR!0x0044c890`, `0x0044fa30`, `0x0044fa80`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderQualityConfig {
+    pub preset: rbr_formats::ini::RenderQualityPreset,
+    pub particle_quality: rbr_formats::ini::ParticleQualityPreset,
+    /// `true` when active stage `map_id` is in `EXTENDED_DRAW_DISTANCE_MAPS` (`RBR!0x00466f50`).
+    pub extended_draw_distance_map: bool,
+    /// `[Settings] RenderCarShadow` (`SGraphicsSettings+0x0d`, default `true`).
+    pub render_car_shadow: bool,
+    /// `[Settings] UseCubicEnvironmentMaps` (`SGraphicsSettings+0x0f`, forcibly `false` on `Low`).
+    pub use_cubic_env_maps: bool,
+    /// Optional override for atmospheric scattering (`None` preserves authored stage `scatter_mode`).
+    pub scatter_override: Option<bool>,
+}
+
+impl Default for RenderQualityConfig {
+    fn default() -> Self {
+        Self {
+            preset: rbr_formats::ini::RenderQualityPreset::High,
+            particle_quality: rbr_formats::ini::ParticleQualityPreset::High,
+            extended_draw_distance_map: false,
+            render_car_shadow: true,
+            use_cubic_env_maps: true,
+            scatter_override: None,
+        }
+    }
+}
+
+impl RenderQualityConfig {
+    #[must_use]
+    pub const fn from_rbr_ini(
+        s: &rbr_formats::ini::RbrIniSettings,
+        extended_draw_distance_map: bool,
+    ) -> Self {
+        let use_cubic = !matches!(s.render_quality, rbr_formats::ini::RenderQualityPreset::Low)
+            && s.use_cubic_env_maps;
+        Self {
+            preset: s.render_quality,
+            particle_quality: s.particle_quality,
+            extended_draw_distance_map,
+            render_car_shadow: s.render_car_shadow,
+            use_cubic_env_maps: use_cubic,
+            scatter_override: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn lod_cutoffs(&self) -> rbr_formats::ini::RenderQualityLodCutoffs {
+        self.preset
+            .lod_cutoffs(self.extended_draw_distance_map, false)
+    }
+
+    #[must_use]
+    pub const fn effective_cubic_env_maps(&self) -> bool {
+        self.use_cubic_env_maps
+            && !matches!(self.preset, rbr_formats::ini::RenderQualityPreset::Low)
+    }
+}
+
 /// Live control inputs driving interior driver arm/steering/gearshift/handbrake pose blending
 /// via `Misc/LM_Driver.ini` (`LocoMotion.dll!0x1001ea00`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -464,6 +524,7 @@ pub struct Renderer {
     shadow_cascade_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT],
     shadows_enabled: bool,
     shadow_mode: ShadowMode,
+    render_quality_config: RenderQualityConfig,
     windscreen_params_override: Option<WindscreenShaderParams>,
     frustum_culling_enabled: bool,
     lod_culling_enabled: bool,
@@ -525,6 +586,8 @@ pub struct Renderer {
     rescue_heli_pose: Option<RescueHeliPose>,
     prev_rescue_heli_default: Option<glam::Vec3>,
     screen_fade_alpha: f32,
+    impact_fade_alpha: f32,
+    fps_readout: Option<f32>,
     stage_region: String,
     stage_is_snow: bool,
     lm_driver_config: LmDriverConfig,
@@ -1432,6 +1495,7 @@ impl Renderer {
             shadow_cascade_views,
             shadows_enabled: true,
             shadow_mode: scene.shadow_mode,
+            render_quality_config: RenderQualityConfig::default(),
             windscreen_params_override: None,
             frustum_culling_enabled: true,
             lod_culling_enabled: true,
@@ -1489,6 +1553,8 @@ impl Renderer {
             rescue_heli_pose: None,
             prev_rescue_heli_default: None,
             screen_fade_alpha: 0.0,
+            impact_fade_alpha: 0.0,
+            fps_readout: None,
             stage_region: scene.stage_region.clone(),
             stage_is_snow: scene.atmosphere.weather_kind.is_snow(),
             lm_driver_config,
@@ -1658,6 +1724,7 @@ impl Renderer {
         self.rescue_heli_pose = None;
         self.prev_rescue_heli_default = None;
         self.screen_fade_alpha = 0.0;
+        self.impact_fade_alpha = 0.0;
         self.stage_region = scene.stage_region.clone();
         self.stage_is_snow = scene.atmosphere.weather_kind.is_snow();
         self.driver_anim = DriverAnimInput::default();
@@ -1993,6 +2060,7 @@ impl Renderer {
         self.rbrhud_overlay_renderer.reset_timers();
         self.rbrhud_gauge_renderer.reset_timers();
         self.screen_fade_alpha = 0.0;
+        self.impact_fade_alpha = 0.0;
         self.brake_disc_temps_k = [293.15; 4];
         self.env_cubemap.reset_for_scene();
     }
@@ -2087,6 +2155,30 @@ impl Renderer {
         } else {
             0.0
         };
+    }
+
+    /// Sets the retail full-screen red impact fade alpha (`0.0..=1.0`, `RBR!0x00573630`).
+    pub fn set_impact_fade_alpha(&mut self, alpha: f32) {
+        self.impact_fade_alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Sets the live FPS readout displayed when `HudCustomization::show_fps` is enabled (`RBR!0x0044d152`).
+    pub fn set_fps_readout(&mut self, fps: Option<f32>) {
+        self.fps_readout = fps.filter(|v| v.is_finite() && *v > 0.0);
+    }
+
+    /// Applies runtime retail `HedgeHog3D.dll` quality/LOD presets and toggles (`[Settings]`).
+    pub fn set_render_quality_config(&mut self, cfg: RenderQualityConfig) {
+        self.render_quality_config = cfg;
+    }
+
+    #[must_use]
+    pub const fn render_quality_config(&self) -> RenderQualityConfig {
+        self.render_quality_config
     }
 
     /// Forces all stage `load_birdstrike.lua` placements to arm (`100%`) regardless of the
@@ -3771,6 +3863,8 @@ impl Renderer {
                 self.setup_state.as_ref(),
                 None,
                 0.0,
+                0.0,
+                None,
             );
             self.last_frame_stats = FrameRenderStats::default();
             self.queue.submit(std::iter::once(encoder.finish()));
@@ -3805,7 +3899,19 @@ impl Renderer {
         } else {
             camera.eye
         };
+        let quality_cutoffs = self.render_quality_config.lod_cutoffs();
+        let geom_near_sq = quality_cutoffs.geom_high_lod_m * quality_cutoffs.geom_high_lod_m;
+        let geom_far_dist = (quality_cutoffs.geom_high_lod_m - 50.0).max(50.0);
+        let geom_far_sq = geom_far_dist * geom_far_dist;
+        let interactive_obj_sq =
+            quality_cutoffs.interactive_obj_m * quality_cutoffs.interactive_obj_m;
+        let objblock_primary_sq =
+            quality_cutoffs.objblock_primary_m * quality_cutoffs.objblock_primary_m;
+        let objblock_detail_sq =
+            quality_cutoffs.objblock_detail_m * quality_cutoffs.objblock_detail_m;
+        let skip_detail_objblocks = quality_cutoffs.skip_detail_objblocks;
         let shadows_active = self.shadows_enabled
+            && self.render_quality_config.render_car_shadow
             && (self.shadow_mode == ShadowMode::FullCsm || atmo.car_shadow_alpha > 0.005);
         let shadow_cascade_count = if self.shadow_mode == ShadowMode::RetailClassic {
             1
@@ -3860,7 +3966,8 @@ impl Renderer {
             && (virtual_mirror_drawn || self.has_3d_mirror_mesh)
             && (self.car_is_dynamic || self.car_static_body_matrix != glam::Mat4::IDENTITY);
         let hl = self.compute_headlight_uniforms();
-        let use_env_cube = self.scene_gpu.as_ref().is_some_and(|s| s.has_player_car);
+        let use_env_cube = self.render_quality_config.effective_cubic_env_maps()
+            && self.scene_gpu.as_ref().is_some_and(|s| s.has_player_car);
         let sc = atmo.scattering;
         let ws = self.windscreen_params_override.unwrap_or_else(|| {
             WindscreenShaderParams::from_rbrhud_config(self.rbrhud_overlay_renderer.config())
@@ -4406,8 +4513,8 @@ impl Renderer {
                                 culled_lod += ch.inst_count;
                                 continue;
                             }
-                            if !ch.has_always_lod && ch.has_non_far && ch_d2 >= 600.0 * 600.0 {
-                                // All Near instances in this chunk are >= 600 m away; check if any Far exist.
+                            if !ch.has_always_lod && ch.has_non_far && ch_d2 >= geom_near_sq {
+                                // All Near instances in this chunk are >= geom_high_lod_m away; check if any Far exist.
                                 let slice = &g.instances[ch.first_inst..ch.first_inst + ch.inst_count];
                                 if slice.iter().all(|i| i.lod == LodClass::Near) {
                                     culled_lod += ch.inst_count;
@@ -4427,8 +4534,19 @@ impl Renderer {
                             culled_frustum += 1;
                             continue;
                         }
+                        if lod_culling && skip_detail_objblocks && inst.lod == LodClass::ObjBlockDetail {
+                            culled_lod += 1;
+                            continue;
+                        }
                         let need_aabb_d2 = (lod_culling
-                            && (inst.max_draw_dist_sq > 0.0 || inst.min_draw_dist_sq > 0.0))
+                            && (inst.max_draw_dist_sq > 0.0
+                                || inst.min_draw_dist_sq > 0.0
+                                || matches!(
+                                    inst.lod,
+                                    LodClass::InteractiveObject
+                                        | LodClass::ObjBlockPrimary
+                                        | LodClass::ObjBlockDetail
+                                )))
                             || inst.lod == LodClass::Near;
                         if need_aabb_d2 {
                             let d2 = aabb_distance_sq(camera.eye, bmin, bmax);
@@ -4446,12 +4564,34 @@ impl Renderer {
                                 culled_lod += 1;
                                 continue;
                             }
-                            if inst.lod == LodClass::Near && d2 >= 600.0 * 600.0 {
+                            if inst.lod == LodClass::Near && d2 >= geom_near_sq {
+                                culled_lod += 1;
+                                continue;
+                            }
+                            if lod_culling
+                                && inst.lod == LodClass::InteractiveObject
+                                && d2 >= interactive_obj_sq
+                            {
+                                culled_lod += 1;
+                                continue;
+                            }
+                            if lod_culling
+                                && inst.lod == LodClass::ObjBlockPrimary
+                                && objblock_primary_sq > 0.0
+                                && d2 >= objblock_primary_sq
+                            {
+                                culled_lod += 1;
+                                continue;
+                            }
+                            if lod_culling
+                                && inst.lod == LodClass::ObjBlockDetail
+                                && d2 >= objblock_detail_sq
+                            {
                                 culled_lod += 1;
                                 continue;
                             }
                         } else if inst.lod == LodClass::Far
-                            && (bctr - camera.eye).length_squared() <= 550.0 * 550.0
+                            && (bctr - camera.eye).length_squared() <= geom_far_sq
                         {
                             culled_lod += 1;
                             continue;
@@ -5398,8 +5538,22 @@ impl Renderer {
                             stats.main_draws_culled_frustum += 1;
                             continue;
                         }
+                        if lod_culling_enabled
+                            && skip_detail_objblocks
+                            && d.lod == LodClass::ObjBlockDetail
+                        {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
                         let need_aabb_d2 = (lod_culling_enabled
-                            && (d.max_draw_dist_sq > 0.0 || d.min_draw_dist_sq > 0.0))
+                            && (d.max_draw_dist_sq > 0.0
+                                || d.min_draw_dist_sq > 0.0
+                                || matches!(
+                                    d.lod,
+                                    LodClass::InteractiveObject
+                                        | LodClass::ObjBlockPrimary
+                                        | LodClass::ObjBlockDetail
+                                )))
                             || d.lod == LodClass::Near;
                         if need_aabb_d2 {
                             let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
@@ -5417,12 +5571,34 @@ impl Renderer {
                                 stats.main_draws_culled_lod += 1;
                                 continue;
                             }
-                            if d.lod == LodClass::Near && dist_sq >= 600.0 * 600.0 {
+                            if d.lod == LodClass::Near && dist_sq >= geom_near_sq {
+                                stats.main_draws_culled_lod += 1;
+                                continue;
+                            }
+                            if lod_culling_enabled
+                                && d.lod == LodClass::InteractiveObject
+                                && dist_sq >= interactive_obj_sq
+                            {
+                                stats.main_draws_culled_lod += 1;
+                                continue;
+                            }
+                            if lod_culling_enabled
+                                && d.lod == LodClass::ObjBlockPrimary
+                                && objblock_primary_sq > 0.0
+                                && dist_sq >= objblock_primary_sq
+                            {
+                                stats.main_draws_culled_lod += 1;
+                                continue;
+                            }
+                            if lod_culling_enabled
+                                && d.lod == LodClass::ObjBlockDetail
+                                && dist_sq >= objblock_detail_sq
+                            {
                                 stats.main_draws_culled_lod += 1;
                                 continue;
                             }
                         } else if d.lod == LodClass::Far
-                            && (d.bounds_center - camera.eye).length_squared() <= 550.0 * 550.0
+                            && (d.bounds_center - camera.eye).length_squared() <= geom_far_sq
                         {
                             stats.main_draws_culled_lod += 1;
                             continue;
@@ -5738,8 +5914,22 @@ impl Renderer {
                         stats.main_draws_culled_frustum += 1;
                         continue;
                     }
+                    if lod_culling_enabled
+                        && skip_detail_objblocks
+                        && d.lod == LodClass::ObjBlockDetail
+                    {
+                        stats.main_draws_culled_lod += 1;
+                        continue;
+                    }
                     let need_aabb_d2 = (lod_culling_enabled
-                        && (d.max_draw_dist_sq > 0.0 || d.min_draw_dist_sq > 0.0))
+                        && (d.max_draw_dist_sq > 0.0
+                            || d.min_draw_dist_sq > 0.0
+                            || matches!(
+                                d.lod,
+                                LodClass::InteractiveObject
+                                    | LodClass::ObjBlockPrimary
+                                    | LodClass::ObjBlockDetail
+                            )))
                         || d.lod == LodClass::Near;
                     if need_aabb_d2 {
                         let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
@@ -5757,12 +5947,34 @@ impl Renderer {
                             stats.main_draws_culled_lod += 1;
                             continue;
                         }
-                        if d.lod == LodClass::Near && dist_sq >= 600.0 * 600.0 {
+                        if d.lod == LodClass::Near && dist_sq >= geom_near_sq {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if lod_culling_enabled
+                            && d.lod == LodClass::InteractiveObject
+                            && dist_sq >= interactive_obj_sq
+                        {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if lod_culling_enabled
+                            && d.lod == LodClass::ObjBlockPrimary
+                            && objblock_primary_sq > 0.0
+                            && dist_sq >= objblock_primary_sq
+                        {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if lod_culling_enabled
+                            && d.lod == LodClass::ObjBlockDetail
+                            && dist_sq >= objblock_detail_sq
+                        {
                             stats.main_draws_culled_lod += 1;
                             continue;
                         }
                     } else if d.lod == LodClass::Far
-                        && (d.bounds_center - camera.eye).length_squared() <= 550.0 * 550.0
+                        && (d.bounds_center - camera.eye).length_squared() <= geom_far_sq
                     {
                         stats.main_draws_culled_lod += 1;
                         continue;
@@ -6042,8 +6254,22 @@ impl Renderer {
                         stats.main_draws_culled_frustum += 1;
                         continue;
                     }
+                    if lod_culling_enabled
+                        && skip_detail_objblocks
+                        && d.lod == LodClass::ObjBlockDetail
+                    {
+                        stats.main_draws_culled_lod += 1;
+                        continue;
+                    }
                     let need_aabb_d2 = (lod_culling_enabled
-                        && (d.max_draw_dist_sq > 0.0 || d.min_draw_dist_sq > 0.0))
+                        && (d.max_draw_dist_sq > 0.0
+                            || d.min_draw_dist_sq > 0.0
+                            || matches!(
+                                d.lod,
+                                LodClass::InteractiveObject
+                                    | LodClass::ObjBlockPrimary
+                                    | LodClass::ObjBlockDetail
+                            )))
                         || d.lod == LodClass::Near;
                     if need_aabb_d2 {
                         let dist_sq = aabb_distance_sq(camera.eye, d.bounds_min, d.bounds_max);
@@ -6061,12 +6287,34 @@ impl Renderer {
                             stats.main_draws_culled_lod += 1;
                             continue;
                         }
-                        if d.lod == LodClass::Near && dist_sq >= 600.0 * 600.0 {
+                        if d.lod == LodClass::Near && dist_sq >= geom_near_sq {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if lod_culling_enabled
+                            && d.lod == LodClass::InteractiveObject
+                            && dist_sq >= interactive_obj_sq
+                        {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if lod_culling_enabled
+                            && d.lod == LodClass::ObjBlockPrimary
+                            && objblock_primary_sq > 0.0
+                            && dist_sq >= objblock_primary_sq
+                        {
+                            stats.main_draws_culled_lod += 1;
+                            continue;
+                        }
+                        if lod_culling_enabled
+                            && d.lod == LodClass::ObjBlockDetail
+                            && dist_sq >= objblock_detail_sq
+                        {
                             stats.main_draws_culled_lod += 1;
                             continue;
                         }
                     } else if d.lod == LodClass::Far
-                        && (d.bounds_center - camera.eye).length_squared() <= 550.0 * 550.0
+                        && (d.bounds_center - camera.eye).length_squared() <= geom_far_sq
                     {
                         stats.main_draws_culled_lod += 1;
                         continue;
@@ -6215,8 +6463,10 @@ impl Renderer {
             }
 
             // 3. Translucent wheel-spray particles, 3D precipitation (shared pipeline/BGs), and flares.
-            self.effects_renderer
-                .draw_particles_and_precipitation(&mut pass, &self.shadow_frame_bind_group);
+            if self.render_quality_config.particle_quality.particles_enabled() {
+                self.effects_renderer
+                    .draw_particles_and_precipitation(&mut pass, &self.shadow_frame_bind_group);
+            }
             self.live_world_renderer
                 .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
         }
@@ -6338,6 +6588,7 @@ impl Renderer {
             || self.loading_state.is_some()
             || self.setup_state.is_some()
             || self.screen_fade_alpha > 0.001
+            || self.impact_fade_alpha > 0.001
         {
             self.hud_renderer.render(
                 &self.device,
@@ -6351,6 +6602,8 @@ impl Renderer {
                 self.setup_state.as_ref(),
                 self.camera_editor_state.as_ref(),
                 self.screen_fade_alpha,
+                self.impact_fade_alpha,
+                self.fps_readout,
             );
         } else {
             self.hud_renderer.clear_last_quad_count();

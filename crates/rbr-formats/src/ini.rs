@@ -2797,6 +2797,416 @@ pub fn load_ngp_head_gasket_durability(game_root: &Path) -> f32 {
     parse_ngp_head_gasket_durability(&doc)
 }
 
+/// Exact 21-entry wide-open stage ID table at `RBR!0x0072c8c0` (`RBR!0x00466f50`), setting
+/// `SGraphicsSettings+0x12` so `HedgeHog3D.dll` expands interactive-object cull distance to `1000 m`.
+///
+/// Provenance: rbr_sse_non4gb:0x00466f50, rbr_sse_non4gb:0x00466f10
+pub const EXTENDED_DRAW_DISTANCE_MAPS: [u32; 21] = [
+    4, 68, 69, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+];
+
+/// Returns `true` when `map_id` enables extended interactive-object draw distance (`1000 m`,
+/// `RBR!0x00466f50`).
+#[must_use]
+pub fn is_extended_draw_distance_map(map_id: u32) -> bool {
+    EXTENDED_DRAW_DISTANCE_MAPS.contains(&map_id)
+}
+
+/// Retail `HedgeHog3D.dll` `RenderQuality` preset (`HH3D!0x101d8724..0x101d8748`).
+///
+/// Provenance: hedgehog3d_dll:0x100755a0, hedgehog3d_dll:0x10075ca0, hedgehog3d_dll:0x100763c0, hedgehog3d_dll:0x10076c00, hedgehog3d_dll:0x100771f0
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderQualityPreset {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Custom,
+    Develop,
+}
+
+/// Resolved `HedgeHog3D.dll` LOD cutoff distances (in meters) for a [`RenderQualityPreset`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderQualityLodCutoffs {
+    /// Interactive objects cull distance (`HH3D!0x101d87a4`, consumed by `0x1002a790`).
+    pub interactive_obj_m: f32,
+    /// Primary `ObjectBlocks` cull distance (`HH3D!0x101d87a8`, consumed by `0x1002cea0`).
+    pub objblock_primary_m: f32,
+    /// Detail `ObjectBlocks` cull distance (`HH3D!0x101d87ac`, consumed by `0x1002d3a0`).
+    pub objblock_detail_m: f32,
+    /// Terrain `GeomBlocks` high-LOD cutoff (`HH3D!0x101d87b0`, consumed by `0x10027590`).
+    pub geom_high_lod_m: f32,
+    /// When `true` (`RenderQuality == "low"`), skips all detail `ObjectBlocks` (`HH3D!0x101ddf90`).
+    pub skip_detail_objblocks: bool,
+}
+
+impl RenderQualityPreset {
+    #[must_use]
+    pub fn from_ini_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Self::Low,
+            "medium" => Self::Medium,
+            "custom" => Self::Custom,
+            "develop" => Self::Develop,
+            _ => Self::High,
+        }
+    }
+
+    #[must_use]
+    pub const fn ini_value(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Custom => "custom",
+            Self::Develop => "develop",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "LOW",
+            Self::Medium => "MEDIUM",
+            Self::High => "HIGH",
+            Self::Custom => "CUSTOM",
+            Self::Develop => "DEVELOP",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::Custom,
+            Self::Custom => Self::Develop,
+            Self::Develop => Self::Low,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Low => Self::Develop,
+            Self::Medium => Self::Low,
+            Self::High => Self::Medium,
+            Self::Custom => Self::High,
+            Self::Develop => Self::Custom,
+        }
+    }
+
+    /// Returns exact retail `HedgeHog3D.dll` LOD cutoff distances (`HH3D!0x100755a0..0x100771f0`).
+    #[must_use]
+    pub const fn lod_cutoffs(self, extended_map: bool, high_detail_flag: bool) -> RenderQualityLodCutoffs {
+        match self {
+            Self::High => RenderQualityLodCutoffs {
+                interactive_obj_m: if extended_map {
+                    1000.0
+                } else if high_detail_flag {
+                    400.0
+                } else {
+                    250.0
+                },
+                objblock_primary_m: 1500.0,
+                objblock_detail_m: 1500.0,
+                geom_high_lod_m: 600.0,
+                skip_detail_objblocks: false,
+            },
+            Self::Medium => RenderQualityLodCutoffs {
+                interactive_obj_m: 100.0,
+                objblock_primary_m: 300.0,
+                objblock_detail_m: 1000.0,
+                geom_high_lod_m: 300.0,
+                skip_detail_objblocks: false,
+            },
+            Self::Low => RenderQualityLodCutoffs {
+                interactive_obj_m: if extended_map {
+                    1000.0
+                } else if high_detail_flag {
+                    200.0
+                } else {
+                    60.0
+                },
+                objblock_primary_m: 0.0,
+                objblock_detail_m: 300.0,
+                geom_high_lod_m: 200.0,
+                skip_detail_objblocks: true,
+            },
+            Self::Custom => RenderQualityLodCutoffs {
+                interactive_obj_m: 150.0,
+                objblock_primary_m: 300.0,
+                objblock_detail_m: 1000.0,
+                geom_high_lod_m: 500.0,
+                skip_detail_objblocks: false,
+            },
+            Self::Develop => RenderQualityLodCutoffs {
+                interactive_obj_m: 150.0,
+                objblock_primary_m: 300.0,
+                objblock_detail_m: 300.0,
+                geom_high_lod_m: 300.0,
+                skip_detail_objblocks: false,
+            },
+        }
+    }
+}
+
+/// Retail `[Settings] ParticleQuality` tier (`RBR!0x0044fa80`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParticleQualityPreset {
+    #[default]
+    High,
+    Medium,
+    Low,
+    Off,
+}
+
+impl ParticleQualityPreset {
+    #[must_use]
+    pub fn from_ini_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Self::Off,
+            "low" => Self::Low,
+            "medium" => Self::Medium,
+            _ => Self::High,
+        }
+    }
+
+    #[must_use]
+    pub const fn ini_value(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+            Self::Off => "off",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+            Self::Low => "LOW",
+            Self::Off => "OFF",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::High => Self::Medium,
+            Self::Medium => Self::Low,
+            Self::Low => Self::Off,
+            Self::Off => Self::High,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::High => Self::Off,
+            Self::Medium => Self::High,
+            Self::Low => Self::Medium,
+            Self::Off => Self::Low,
+        }
+    }
+
+    #[must_use]
+    pub const fn particles_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[must_use]
+    pub const fn density_scale(self) -> f32 {
+        match self {
+            Self::High => 1.0,
+            Self::Medium => 0.65,
+            Self::Low => 0.35,
+            Self::Off => 0.0,
+        }
+    }
+}
+
+/// Complete retail vanilla `RichardBurnsRally.ini` `[Settings]` configuration covering the 3 boot
+/// flags read in `WinMain` (`RBR!0x00473490`) and all 20 actively wired keys in
+/// `CPC_Application::vfn_01` (`RBR!0x0044c890`).
+///
+/// The 8 dead-store keys read and immediately discarded by retail (`PlayerName`, `RenderParticles`,
+/// `InCarPeople`, `InteractiveObjects`, `RenderCar`, `Sound`, `RenderFences`, `RenderCarFX`) are
+/// intentionally omitted so they cannot act as non-retail toggles.
+///
+/// Provenance: rbr_sse_non4gb:0x00411670, rbr_sse_non4gb:0x0044c890, rbr_sse_non4gb:0x0044fa30, rbr_sse_non4gb:0x0044fa80, rbr_sse_non4gb:0x00473490
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RbrIniSettings {
+    // 3 WinMain boot flags (`RBR!0x00473490`)
+    pub run_diagnose: bool,
+    pub run_startup: bool,
+    pub run_intro: bool,
+    // 20 wired `CPC_Application::vfn_01` `[Settings]` keys (`RBR!0x0044c890`)
+    pub fullscreen: bool,
+    pub software_vp: bool,
+    pub reference_rasterizer: bool,
+    pub wait_retrace: bool,
+    pub x_res: u32,
+    pub y_res: u32,
+    pub depth: u32,
+    pub min_depth_bits: u32,
+    pub min_stencil_bits: u32,
+    pub use_scattering: bool,
+    pub use_eax: bool,
+    pub use_software_audio: bool,
+    pub show_fps: bool,
+    pub use_track_ir: bool,
+    /// `[Settings] EnableFilters` (`[0x007ea688]`, default `false`): gates `CPC_ImageFilter` (`filter.rbz`).
+    pub enable_filters: bool,
+    pub load_frontend_cars: bool,
+    pub render_quality: RenderQualityPreset,
+    pub render_car_shadow: bool,
+    pub use_cubic_env_maps: bool,
+    pub particle_quality: ParticleQualityPreset,
+}
+
+impl Default for RbrIniSettings {
+    fn default() -> Self {
+        Self {
+            run_diagnose: false,
+            run_startup: true,
+            run_intro: true,
+            fullscreen: false,
+            software_vp: false,
+            reference_rasterizer: false,
+            wait_retrace: false,
+            x_res: 1024,
+            y_res: 768,
+            depth: 32,
+            min_depth_bits: 24,
+            min_stencil_bits: 8,
+            use_scattering: false,
+            use_eax: false,
+            use_software_audio: false,
+            show_fps: false,
+            use_track_ir: false,
+            enable_filters: false,
+            load_frontend_cars: true,
+            render_quality: RenderQualityPreset::High,
+            render_car_shadow: true,
+            use_cubic_env_maps: true,
+            particle_quality: ParticleQualityPreset::High,
+        }
+    }
+}
+
+/// Retail `CIniFile::GetBool` (`RBR!0x00411670`): strictly accepts case-insensitive `"true"` or
+/// `"false"`; any other token (including `"1"`/`"0"`) returns `default`.
+///
+/// Provenance: rbr_sse_non4gb:0x00411670
+#[must_use]
+fn parse_rbr_strict_bool(doc: &IniDoc, section: &str, key: &str, default: bool) -> bool {
+    let Some(raw) = doc.get_unquoted(section, key) else {
+        return default;
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true") {
+        true
+    } else if trimmed.eq_ignore_ascii_case("false") {
+        false
+    } else {
+        default
+    }
+}
+
+/// Parses vanilla `[Settings]` from `RichardBurnsRally.ini` with exact `RBR!0x00411670`,
+/// `0x0044c890`, `0x0044fa30`, `0x0044fa80`, and `0x00473490` semantics.
+///
+/// Provenance: rbr_sse_non4gb:0x0044c890, rbr_sse_non4gb:0x00473490
+#[must_use]
+pub fn parse_rbr_ini_settings(doc: &IniDoc) -> RbrIniSettings {
+    let def = RbrIniSettings::default();
+    let parse_int = |key: &str, d: u32| -> u32 {
+        doc.get_unquoted("Settings", key)
+            .map(parse_c_atoi)
+            .filter(|&v| v > 0)
+            .map_or(d, |v| v as u32)
+    };
+    let render_quality = doc
+        .get_unquoted("Settings", "RenderQuality")
+        .map(RenderQualityPreset::from_ini_str)
+        .unwrap_or(def.render_quality);
+    let particle_quality = doc
+        .get_unquoted("Settings", "ParticleQuality")
+        .map(ParticleQualityPreset::from_ini_str)
+        .unwrap_or(def.particle_quality);
+    let mut use_cubic_env_maps =
+        parse_rbr_strict_bool(doc, "Settings", "UseCubicEnvironmentMaps", def.use_cubic_env_maps);
+    // Exact `RBR!0x0044fa30`: `RenderQuality == "low"` forcibly disables cubic environment maps!
+    if render_quality == RenderQualityPreset::Low {
+        use_cubic_env_maps = false;
+    }
+    RbrIniSettings {
+        run_diagnose: parse_rbr_strict_bool(doc, "Settings", "RunDiagnose", def.run_diagnose),
+        run_startup: parse_rbr_strict_bool(doc, "Settings", "RunStartup", def.run_startup),
+        run_intro: parse_rbr_strict_bool(doc, "Settings", "RunIntro", def.run_intro),
+        fullscreen: parse_rbr_strict_bool(doc, "Settings", "Fullscreen", def.fullscreen),
+        software_vp: parse_rbr_strict_bool(doc, "Settings", "SoftwareVP", def.software_vp),
+        reference_rasterizer: parse_rbr_strict_bool(
+            doc,
+            "Settings",
+            "ReferenceRasterizer",
+            def.reference_rasterizer,
+        ),
+        wait_retrace: parse_rbr_strict_bool(doc, "Settings", "WaitRetrace", def.wait_retrace),
+        x_res: parse_int("XRes", def.x_res),
+        y_res: parse_int("YRes", def.y_res),
+        depth: parse_int("Depth", def.depth),
+        min_depth_bits: parse_int("MinDepthBits", def.min_depth_bits),
+        min_stencil_bits: parse_int("MinStencilBits", def.min_stencil_bits),
+        use_scattering: parse_rbr_strict_bool(doc, "Settings", "UseScattering", def.use_scattering),
+        use_eax: parse_rbr_strict_bool(doc, "Settings", "UseEAX", def.use_eax),
+        use_software_audio: parse_rbr_strict_bool(
+            doc,
+            "Settings",
+            "UseSoftwareAudio",
+            def.use_software_audio,
+        ),
+        show_fps: parse_rbr_strict_bool(doc, "Settings", "ShowFPS", def.show_fps),
+        use_track_ir: parse_rbr_strict_bool(doc, "Settings", "UseTrackIR", def.use_track_ir),
+        enable_filters: parse_rbr_strict_bool(
+            doc,
+            "Settings",
+            "EnableFilters",
+            def.enable_filters,
+        ),
+        load_frontend_cars: parse_rbr_strict_bool(
+            doc,
+            "Settings",
+            "LoadFrontEndCars",
+            def.load_frontend_cars,
+        ),
+        render_quality,
+        render_car_shadow: parse_rbr_strict_bool(
+            doc,
+            "Settings",
+            "RenderCarShadow",
+            def.render_car_shadow,
+        ),
+        use_cubic_env_maps,
+        particle_quality,
+    }
+}
+
+/// Loads [`RbrIniSettings`] from `<game_root>/RichardBurnsRally.ini`, returning retail defaults
+/// when the file is absent.
+#[must_use]
+pub fn load_rbr_ini_settings(game_root: &Path) -> RbrIniSettings {
+    let path = game_root.join("RichardBurnsRally.ini");
+    let Ok(bytes) = fs::read(&path) else {
+        return RbrIniSettings::default();
+    };
+    let doc = IniDoc::parse_bytes(&bytes);
+    parse_rbr_ini_settings(&doc)
+}
+
 /// Road wetness tier decoded by NGP 7.5 `TrackWeatherParser` (`NGP.dll!0x10089ee0`, `0x100666f0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoadWetness {
@@ -4751,5 +5161,69 @@ AmbientRed = 0.6
             5,
             "L3: HedgeHog3D!0x10018b00 parses all consecutive 4-node Point_antenna_%02d chains without a 4-chain cap"
         );
+    }
+
+    #[test]
+    fn stage1d_b3_rbr_ini_settings_strict_bool_low_quality_and_lod_cutoffs() {
+        // Retail `0x00411670` strictly accepts "true"/"false" (NOT "1"/"0").
+        let doc = IniDoc::parse_str(
+            "[Settings]\n\
+             RunDiagnose = true\n\
+             RunStartup = false\n\
+             RunIntro = 0\n\
+             Fullscreen = 1\n\
+             ShowFPS = true\n\
+             EnableFilters = true\n\
+             RenderQuality = low\n\
+             UseCubicEnvironmentMaps = true\n\
+             ParticleQuality = off\n\
+             XRes = 1920\n\
+             YRes = 1080\n",
+        );
+        let s = parse_rbr_ini_settings(&doc);
+        assert!(s.run_diagnose);
+        assert!(!s.run_startup);
+        assert!(s.run_intro, "strict CIniFile::GetBool ignores '0' and keeps default true");
+        assert!(!s.fullscreen, "strict CIniFile::GetBool ignores '1' and keeps default false");
+        assert!(s.show_fps);
+        assert!(s.enable_filters);
+        assert_eq!(s.render_quality, RenderQualityPreset::Low);
+        assert!(
+            !s.use_cubic_env_maps,
+            "RBR!0x0044fa30 forcibly disables UseCubicEnvironmentMaps when RenderQuality == low"
+        );
+        assert_eq!(s.particle_quality, ParticleQualityPreset::Off);
+        assert!(!s.particle_quality.particles_enabled());
+        assert_eq!(s.x_res, 1920);
+        assert_eq!(s.y_res, 1080);
+
+        // Verify exact HedgeHog3D.dll LOD cutoffs & 21-map extended draw distance table.
+        assert!(is_extended_draw_distance_map(4));
+        assert!(is_extended_draw_distance_map(72));
+        assert!(is_extended_draw_distance_map(89));
+        assert!(!is_extended_draw_distance_map(41));
+        assert_eq!(EXTENDED_DRAW_DISTANCE_MAPS.len(), 21);
+
+        let hi_std = RenderQualityPreset::High.lod_cutoffs(false, false);
+        assert_eq!(hi_std.interactive_obj_m, 250.0);
+        assert_eq!(hi_std.objblock_primary_m, 1500.0);
+        assert_eq!(hi_std.geom_high_lod_m, 600.0);
+        assert!(!hi_std.skip_detail_objblocks);
+
+        let hi_ext = RenderQualityPreset::High.lod_cutoffs(true, false);
+        assert_eq!(hi_ext.interactive_obj_m, 1000.0);
+
+        let lo_std = RenderQualityPreset::Low.lod_cutoffs(false, false);
+        assert_eq!(lo_std.interactive_obj_m, 60.0);
+        assert_eq!(lo_std.objblock_primary_m, 0.0);
+        assert_eq!(lo_std.objblock_detail_m, 300.0);
+        assert_eq!(lo_std.geom_high_lod_m, 200.0);
+        assert!(lo_std.skip_detail_objblocks);
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if root.join("RichardBurnsRally.ini").is_file() {
+            let shipped = load_rbr_ini_settings(&root);
+            assert!(shipped.x_res >= 640 && shipped.y_res >= 480);
+        }
     }
 }

@@ -600,7 +600,11 @@ pub fn load_stage_with_cache(
             None,
             DrawSpec {
                 layer,
-                lod: LodClass::Always,
+                lod: if mesh.list_index == 1 {
+                    LodClass::ObjBlockDetail
+                } else {
+                    LodClass::ObjBlockPrimary
+                },
                 bounds_center: center,
                 tex0,
                 tex1,
@@ -709,7 +713,7 @@ pub fn load_stage_with_cache(
                         bounds_max: bmax,
                         min_draw_dist: 0.0,
                         max_draw_dist: 0.0,
-                        lod: LodClass::Always,
+                        lod: LodClass::InteractiveObject,
                         source_prop_id,
                     };
                     if mat.determinant() < 0.0 {

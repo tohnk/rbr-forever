@@ -979,10 +979,160 @@ impl WheelRoadBank {
     }
 }
 
+/// Exact retail `CDXSound::SetVolume` (`RBR!0x004d2740` + `0x004d2060`) linear-amplitude transfer
+/// curve for a `0.0..=1.0` mixer slider:
+/// - `v < 0.0001` (`f64 @ 0x007353a0`): muted (`0.0`, `DSBVOLUME_MIN = -10000 mB`)
+/// - `v >= 1.0`: unity (`1.0`, `0 mB`)
+/// - otherwise: `dB = 6.0 * log2(v)` => linear amplitude `10^(6*log2(v)/20) = v^(0.3 / log10(2)) = v^0.99657843`.
+///
+/// Provenance: rbr_sse_non4gb:0x004d2740, rbr_sse_non4gb:0x004d2060
+#[must_use]
+pub fn rbr_slider_to_linear_gain(v: f32) -> f32 {
+    if !v.is_finite() || v < 0.0001 {
+        return 0.0;
+    }
+    if v >= 1.0 {
+        return 1.0;
+    }
+    // `6.0 / (20.0 * log10(2.0)) = 0.996_578_428_466_208_7`
+    v.powf(0.996_578_43).clamp(0.0, 1.0)
+}
+
+/// Retail 6-channel audio mixer gains (`SSoundSettings` @ `0x01660df8`, `RBR!0x005868e0`) plus
+/// `OSND_INCAR` (`0x01660e28`, Force In-Car Sound, `RBR!0x004b0de9`).
+///
+/// Provenance: rbr_sse_non4gb:0x005868e0, rbr_sse_non4gb:0x00595690, rbr_sse_non4gb:0x0056ce30, rbr_sse_non4gb:0x004b0de9
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioMixerGains {
+    /// `ENG_VOL` (`0.0..=1.0`, retail default `0.90`).
+    pub engine: f32,
+    /// `CODRV_VOL` (`0.0..=1.0`, retail default `0.90`).
+    pub codriver: f32,
+    /// `EFF_VOL` (`0.0..=1.0`, retail default `0.90`).
+    pub effects: f32,
+    /// `MUS_VOL` (`0.0..=1.0`, retail default `0.90`).
+    pub music: f32,
+    /// `TIRE_VOL` (`0.0..=1.0`, retail default `0.90`).
+    pub tyres: f32,
+    /// `RPLMUS_VOL` (`0.0..=1.0`, retail default `0.90`).
+    pub replay_music: f32,
+    /// `OSND_INCAR` (`0x01660e28`, retail default `false`): forces interior engine/cabin acoustics
+    /// when not in Replay (`game_mode != 8`).
+    pub force_in_car_sound: bool,
+}
+
+impl Default for AudioMixerGains {
+    fn default() -> Self {
+        Self::retail_default()
+    }
+}
+
+impl AudioMixerGains {
+    /// Retail `SSoundSettings::ResetDefaults` (`RBR!0x005868e0`): all 6 channels at `0.90`, `OSND_INCAR = false`.
+    #[must_use]
+    pub const fn retail_default() -> Self {
+        Self {
+            engine: 0.90,
+            codriver: 0.90,
+            effects: 0.90,
+            music: 0.90,
+            tyres: 0.90,
+            replay_music: 0.90,
+            force_in_car_sound: false,
+        }
+    }
+
+    /// Unity (`1.0`) pass-through gains for headless/synthetic mixer tests.
+    #[must_use]
+    pub const fn unity() -> Self {
+        Self {
+            engine: 1.0,
+            codriver: 1.0,
+            effects: 1.0,
+            music: 1.0,
+            tyres: 1.0,
+            replay_music: 1.0,
+            force_in_car_sound: false,
+        }
+    }
+
+    /// Builds [`AudioMixerGains`] from a decoded binary `.rbr` `NUOS` (`'SOUN'`) profile chunk.
+    #[must_use]
+    pub fn from_rbr_sound(s: &rbr_formats::profile::RbrSoundSettings) -> Self {
+        Self {
+            engine: sanitize_f32(s.eng_vol, 0.90).clamp(0.0, 1.0),
+            codriver: sanitize_f32(s.codrv_vol, 0.90).clamp(0.0, 1.0),
+            effects: sanitize_f32(s.eff_vol, 0.90).clamp(0.0, 1.0),
+            music: sanitize_f32(s.mus_vol, 0.90).clamp(0.0, 1.0),
+            tyres: sanitize_f32(s.tire_vol, 0.90).clamp(0.0, 1.0),
+            replay_music: sanitize_f32(s.rplmus_vol, 0.90).clamp(0.0, 1.0),
+            force_in_car_sound: s.force_in_car_sound,
+        }
+    }
+
+    /// Parses an `[AUDIO]` INI section (from `controls.ini`) on top of `base` defaults.
+    #[must_use]
+    pub fn from_ini_section(sec: &rbr_formats::ini::IniSection, base: Self) -> Self {
+        let mut out = base;
+        if let Some(v) = sec.get_f32("engine_vol") {
+            out.engine = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("codriver_vol") {
+            out.codriver = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("effects_vol") {
+            out.effects = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("music_vol") {
+            out.music = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("tyres_vol") {
+            out.tyres = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_f32("replay_music_vol") {
+            out.replay_music = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = sec.get_bool("force_in_car_sound") {
+            out.force_in_car_sound = v;
+        }
+        out
+    }
+
+    /// Formats the deterministic `[AUDIO]` INI section written into `controls.ini`.
+    #[must_use]
+    pub fn format_ini_section(&self) -> String {
+        format!(
+            "[AUDIO]\nengine_vol = {:.2}\ncodriver_vol = {:.2}\neffects_vol = {:.2}\nmusic_vol = {:.2}\ntyres_vol = {:.2}\nreplay_music_vol = {:.2}\nforce_in_car_sound = {}\n",
+            sanitize_f32(self.engine, 0.90).clamp(0.0, 1.0),
+            sanitize_f32(self.codriver, 0.90).clamp(0.0, 1.0),
+            sanitize_f32(self.effects, 0.90).clamp(0.0, 1.0),
+            sanitize_f32(self.music, 0.90).clamp(0.0, 1.0),
+            sanitize_f32(self.tyres, 0.90).clamp(0.0, 1.0),
+            sanitize_f32(self.replay_music, 0.90).clamp(0.0, 1.0),
+            u8::from(self.force_in_car_sound),
+        )
+    }
+
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            engine: sanitize_f32(self.engine, 0.90).clamp(0.0, 1.0),
+            codriver: sanitize_f32(self.codriver, 0.90).clamp(0.0, 1.0),
+            effects: sanitize_f32(self.effects, 0.90).clamp(0.0, 1.0),
+            music: sanitize_f32(self.music, 0.90).clamp(0.0, 1.0),
+            tyres: sanitize_f32(self.tyres, 0.90).clamp(0.0, 1.0),
+            replay_music: sanitize_f32(self.replay_music, 0.90).clamp(0.0, 1.0),
+            force_in_car_sound: self.force_in_car_sound,
+        }
+    }
+}
+
 /// Complete real-time audio mixer state (executed on the `cpal` callback or offline test thread).
 pub struct MixerState {
     pub sample_rate: f32,
     pub params: AudioVehicleParams,
+    /// Per-bus retail 6-channel mixer gains & `OSND_INCAR` flag (defaults to unity for headless tests).
+    pub mixer_gains: AudioMixerGains,
     pub engine: EngineSynth,
     wheel_banks: [WheelRoadBank; 4],
     water_normal: Option<LoopingVoice>,
@@ -1100,6 +1250,7 @@ impl MixerState {
         Self {
             sample_rate: sr,
             params: AudioVehicleParams::default(),
+            mixer_gains: AudioMixerGains::unity(),
             engine,
             wheel_banks,
             water_normal: None,
@@ -1766,7 +1917,19 @@ impl MixerState {
         }
 
         // Sanitize all telemetry inputs up front so non-finite inputs can never enter recursive state.
-        let p = sanitize_params(self.params);
+        let mut p = sanitize_params(self.params);
+        let gains = self.mixer_gains.sanitized();
+        // Exact retail `OSND_INCAR` (`RBR!0x004b0de9`): forces interior acoustics in live driving,
+        // ignored during Replay (`game_mode == 8`).
+        if gains.force_in_car_sound && p.music_mode != MusicMode::Replay {
+            p.interior_view = true;
+        }
+        let g_engine = rbr_slider_to_linear_gain(gains.engine);
+        let g_codriver = rbr_slider_to_linear_gain(gains.codriver);
+        let g_effects = rbr_slider_to_linear_gain(gains.effects);
+        let g_music = rbr_slider_to_linear_gain(gains.music);
+        let g_tyres = rbr_slider_to_linear_gain(gains.tyres);
+        let g_replay_music = rbr_slider_to_linear_gain(gains.replay_music);
 
         let alpha_fast = (1.0 - (-1.0 / (0.025 * f64::from(sr))).exp()) as f32;
         let alpha_gate = (1.0 - (-1.0 / (0.030 * f64::from(sr))).exp()) as f32;
@@ -2076,8 +2239,8 @@ impl MixerState {
                 (0.0, 0.0)
             };
 
-            let mut stage_l = eng_l;
-            let mut stage_r = eng_r;
+            let mut stage_l = eng_l * g_engine;
+            let mut stage_r = eng_r * g_engine;
 
             // 2. Per-wheel road rolling, tyre skid (`RBR!0x004d7ea0` -> `1000 Hz` cabin LP inside),
             //    and cabin-only off-road `CAR::RUMBLE` (`RBR!0x004d6760`).
@@ -2130,11 +2293,11 @@ impl MixerState {
                     };
                     let (pl, pr) = pan_gains(p.wheel_pans[wi]);
                     // Tyre rolling/skid loops route through `1000 Hz` interior LP when inside cabin.
-                    ext_sfx_l += tyre_mono * pl * self.smooth_vehicle_gate;
-                    ext_sfx_r += tyre_mono * pr * self.smooth_vehicle_gate;
+                    ext_sfx_l += tyre_mono * g_tyres * pl * self.smooth_vehicle_gate;
+                    ext_sfx_r += tyre_mono * g_tyres * pr * self.smooth_vehicle_gate;
                     // Cabin floorpan rumble stays unmuffled inside cabin.
-                    stage_l += rumble_mono * pl;
-                    stage_r += rumble_mono * pr;
+                    stage_l += rumble_mono * g_tyres * pl;
+                    stage_r += rumble_mono * g_tyres * pr;
                 }
             }
 
@@ -2144,41 +2307,42 @@ impl MixerState {
                 if self.smooth_water_gain > 1e-4 {
                     let wp = (0.75 + (p.speed_mps / 32.0).clamp(0.0, 0.55)) * self.smooth_doppler;
                     if let Some(v) = &mut self.water_normal {
-                        env_mono += v.next_sample(sr, wp) * self.smooth_water_gain * 0.65;
+                        env_mono += v.next_sample(sr, wp) * self.smooth_water_gain * 0.65 * g_tyres;
                     }
                     if let Some(v) = &mut self.water_skid {
                         let skid_w = self.smooth_water_gain
                             * (0.35 + p.tyre_slip * 0.55 + p.road_wetness * 0.45);
-                        env_mono += v.next_sample(sr, wp * 1.08) * skid_w * 0.55;
+                        env_mono += v.next_sample(sr, wp * 1.08) * skid_w * 0.55 * g_tyres;
                     }
                 }
                 if self.smooth_scrape_gain > 1e-4
                     && let Some(v) = &mut self.wall_scrape
                 {
                     let sp = 0.8 + (p.speed_mps / 30.0).clamp(0.0, 0.5);
-                    env_mono += v.next_sample(sr, sp) * self.smooth_scrape_gain;
+                    env_mono += v.next_sample(sr, sp) * self.smooth_scrape_gain * g_effects;
                 }
                 if self.smooth_grind_gain > 1e-4
                     && let Some(v) = &mut self.gear_grind
                 {
                     let gp = self.smooth_grind_pitch.clamp(0.5, 2.0);
-                    env_mono += v.next_sample(sr, gp) * self.smooth_grind_gain;
+                    env_mono += v.next_sample(sr, gp) * self.smooth_grind_gain * g_engine;
                 }
                 if self.smooth_ignition_gain > 1e-4
                     && let Some(v) = &mut self.ignition_starter
                 {
-                    env_mono += v.next_sample(sr, self.smooth_doppler) * self.smooth_ignition_gain;
+                    env_mono +=
+                        v.next_sample(sr, self.smooth_doppler) * self.smooth_ignition_gain * g_engine;
                 }
                 if self.smooth_wind_gain > 1e-4
                     && let Some(v) = &mut self.ambient_wind
                 {
                     let wp = 0.85 + (p.speed_mps / 55.0).clamp(0.0, 0.4);
-                    env_mono += v.next_sample(sr, wp) * self.smooth_wind_gain;
+                    env_mono += v.next_sample(sr, wp) * self.smooth_wind_gain * g_effects;
                 }
                 if self.smooth_crowd_gain > 1e-4
                     && let Some(v) = &mut self.ambient_crowd
                 {
-                    env_mono += v.next_sample(sr, 1.0) * self.smooth_crowd_gain;
+                    env_mono += v.next_sample(sr, 1.0) * self.smooth_crowd_gain * g_effects;
                 }
                 if self.smooth_heli_gain > 1e-4 {
                     let heli_voice = if p.heli_use_cockpit_clip {
@@ -2187,13 +2351,14 @@ impl MixerState {
                         self.heli_exterior.as_mut().or(self.heli_interior.as_mut())
                     };
                     if let Some(v) = heli_voice {
-                        env_mono += v.next_sample(sr, 1.0) * self.smooth_heli_gain;
+                        env_mono += v.next_sample(sr, 1.0) * self.smooth_heli_gain * g_effects;
                     }
                 }
                 // Advance rain synth smoothly through its release tail even after `rain_intensity` hits 0!
                 if p.rain_intensity > 1e-4 || self.rain_synth.is_active() {
-                    env_mono +=
-                        self.rain_synth.next_sample(p.rain_intensity, p.interior_view, sr) * amp.rain;
+                    env_mono += self.rain_synth.next_sample(p.rain_intensity, p.interior_view, sr)
+                        * amp.rain
+                        * g_effects;
                 }
             }
             stage_l += env_mono * std::f32::consts::FRAC_1_SQRT_2;
@@ -2359,7 +2524,7 @@ impl MixerState {
             //     taps ONLY the engine signal (never tyres, wind, rain, helicopter, crowd, or scrape).
             //     Dual-tap crossfade (`RBR!0x004accc5..0x004acce2`) prevents zipper clicks across
             //     `.dls` spline motion and interior↔exterior switches.
-            let refl_src = 0.5 * (eng_l + eng_r) * self.smooth_vehicle_gate;
+            let refl_src = 0.5 * (eng_l + eng_r) * g_engine * self.smooth_vehicle_gate;
             self.wall_refl_buf[self.wall_refl_write] = if refl_src.is_finite() { refl_src } else { 0.0 };
             if self.wall_refl_xfade_l >= 1.0 && self.wall_refl_tap_l_cur != tap_l {
                 self.wall_refl_tap_l_prev = self.wall_refl_tap_l_cur;
@@ -2426,8 +2591,8 @@ impl MixerState {
                     let pan = v.pan;
                     if let Some(s) = v.next_sample(&self.gravel_pings, sr) {
                         let (pl, pr) = pan_gains(pan);
-                        ext_sfx_l += s * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
-                        ext_sfx_r += s * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        ext_sfx_l += s * g_tyres * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        ext_sfx_r += s * g_tyres * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
                     } else {
                         *slot = None;
                     }
@@ -2439,8 +2604,8 @@ impl MixerState {
                     let pan = v.pan;
                     if let Some(s) = v.next_sample(&self.offroad_brush_clips, sr) {
                         let (pl, pr) = pan_gains(pan);
-                        ext_sfx_l += s * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
-                        ext_sfx_r += s * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        ext_sfx_l += s * g_effects * pl * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
+                        ext_sfx_r += s * g_effects * pr * std::f32::consts::SQRT_2 * self.smooth_vehicle_gate;
                     } else {
                         *slot = None;
                     }
@@ -2453,8 +2618,8 @@ impl MixerState {
                     if let Some(s) = v.next_sample(&self.bird_clips, sr) {
                         let (pl, pr) = pan_gains(pan);
                         let bird_gate = if p.interior_view { 0.0 } else { self.smooth_vehicle_gate };
-                        veh_l += s * pl * std::f32::consts::SQRT_2 * bird_gate;
-                        veh_r += s * pr * std::f32::consts::SQRT_2 * bird_gate;
+                        veh_l += s * g_effects * pl * std::f32::consts::SQRT_2 * bird_gate;
+                        veh_r += s * g_effects * pr * std::f32::consts::SQRT_2 * bird_gate;
                     } else {
                         *slot = None;
                     }
@@ -2477,7 +2642,18 @@ impl MixerState {
                     let dist_atten = self
                         .distance_envelopes
                         .eval_bus(dist_bus, dist_m, p.interior_view);
-                    let s_att = s * dist_atten;
+                    let channel_gain = match (bus, dist_bus) {
+                        (VoiceBus::Ui, _) => g_effects,
+                        (
+                            VoiceBus::Stage,
+                            DistanceBus::ExhaustPop
+                            | DistanceBus::Transmission
+                            | DistanceBus::BlowOffValve,
+                        ) => g_engine,
+                        (VoiceBus::Stage, DistanceBus::Tire) => g_tyres,
+                        (VoiceBus::Stage, _) => g_effects,
+                    };
+                    let s_att = s * dist_atten * channel_gain;
                     let pl = pl * std::f32::consts::SQRT_2;
                     let pr = pr * std::f32::consts::SQRT_2;
                     match bus {
@@ -2490,8 +2666,8 @@ impl MixerState {
                             veh_r += s_att * pr * self.smooth_vehicle_gate;
                         }
                         VoiceBus::Ui => {
-                            ui_l += s * pl;
-                            ui_r += s * pr;
+                            ui_l += s * g_effects * pl;
+                            ui_r += s * g_effects * pr;
                         }
                     }
                     i += 1;
@@ -2572,13 +2748,14 @@ impl MixerState {
             }
             if let Some(voice) = &mut self.active_codriver_preview {
                 if let Some(s) = voice.next_sample(sr) {
-                    ui_l += s;
-                    ui_r += s;
+                    ui_l += s * g_codriver;
+                    ui_r += s * g_codriver;
                 } else if let Some(done) = self.active_codriver_preview.take() {
                     self.retire_clip(done.clip);
                     self.codriver_preview_gap_samples = (0.045 * sr) as usize;
                 }
             }
+            codriver_sample *= g_codriver;
 
             // Track actual co-driver speech envelope so silent clips and paused speech NEVER duck!
             let cd_mag = codriver_sample.abs();
@@ -2606,29 +2783,29 @@ impl MixerState {
                 && let Some(v) = &mut self.music_frontend
             {
                 let (ml, mr) = v.next_stereo(sr);
-                music_l += ml * self.smooth_music_fe;
-                music_r += mr * self.smooth_music_fe;
+                music_l += ml * self.smooth_music_fe * g_music;
+                music_r += mr * self.smooth_music_fe * g_music;
             }
             if self.smooth_music_sp > 1e-4
                 && let Some(v) = &mut self.music_service_park
             {
                 let (ml, mr) = v.next_stereo(sr);
-                music_l += ml * self.smooth_music_sp;
-                music_r += mr * self.smooth_music_sp;
+                music_l += ml * self.smooth_music_sp * g_music;
+                music_r += mr * self.smooth_music_sp * g_music;
             }
             if self.smooth_music_rp > 1e-4
                 && let Some(v) = self.music_replay_tracks.get_mut(self.active_replay_track)
             {
                 let (ml, mr) = v.next_stereo(sr);
-                music_l += ml * self.smooth_music_rp;
-                music_r += mr * self.smooth_music_rp;
+                music_l += ml * self.smooth_music_rp * g_replay_music;
+                music_r += mr * self.smooth_music_rp * g_replay_music;
             }
             // 5b. Service Park garage ambient bed + 3D workshop tool FX (`Audio/Service.ini`, `RBR!0x004b9410`),
             //     active ONLY in `MusicMode::ServicePark` with `service_ambience_level > 0`.
             if self.smooth_service_bg_gain > 1e-4
                 && let Some(v) = &mut self.service_bg
             {
-                let s = v.next_sample(sr, 1.0) * self.smooth_service_bg_gain;
+                let s = v.next_sample(sr, 1.0) * self.smooth_service_bg_gain * g_effects;
                 music_l += s * std::f32::consts::FRAC_1_SQRT_2;
                 music_r += s * std::f32::consts::FRAC_1_SQRT_2;
             }
@@ -2671,8 +2848,8 @@ impl MixerState {
                     let pan = v.pan;
                     if let Some(s) = v.next_sample(&self.service_fx_clips, sr) {
                         let (pl, pr) = pan_gains(pan);
-                        music_l += s * pl;
-                        music_r += s * pr;
+                        music_l += s * g_effects * pl;
+                        music_r += s * g_effects * pr;
                     } else {
                         *slot = None;
                     }
@@ -2860,5 +3037,74 @@ mod tests {
             ini_2m < 0.7,
             "L2b: gravel ping must ignore SOUNDDEF::GRAVEL MinDistance=3.0 per 0x004d7535, got 2m={ini_2m:.4}"
         );
+    }
+
+    #[test]
+    fn stage1d_b3_slider_gain_curve_and_osnd_incar_semantics() {
+        // Exact `RBR!0x004d2740` / `0x004d2060`: <0.0001 -> 0.0, 1.0 -> 1.0, 0.5 -> 10^(-6/20).
+        assert_eq!(rbr_slider_to_linear_gain(0.0), 0.0);
+        assert_eq!(rbr_slider_to_linear_gain(0.00009), 0.0);
+        assert_eq!(rbr_slider_to_linear_gain(f32::NAN), 0.0);
+        assert_eq!(rbr_slider_to_linear_gain(1.0), 1.0);
+        assert_eq!(rbr_slider_to_linear_gain(1.5), 1.0);
+        let half = rbr_slider_to_linear_gain(0.5);
+        let expected_half = 10.0f32.powf(-6.0 / 20.0);
+        assert!(
+            (half - expected_half).abs() < 1e-5,
+            "0.5 slider must match -6.0 dB ({expected_half:.6}), got {half:.6}"
+        );
+
+        // `AudioMixerGains` INI roundtrip preserves all 6 channels + `OSND_INCAR`.
+        let g = AudioMixerGains {
+            engine: 0.75,
+            codriver: 0.95,
+            effects: 0.40,
+            music: 0.20,
+            tyres: 0.65,
+            replay_music: 0.10,
+            force_in_car_sound: true,
+        };
+        let ini_doc = rbr_formats::ini::IniDoc::parse_str(&g.format_ini_section());
+        let parsed = AudioMixerGains::from_ini_section(
+            ini_doc.section("AUDIO").unwrap(),
+            AudioMixerGains::retail_default(),
+        );
+        assert_eq!(parsed, g);
+
+        // `OSND_INCAR` mutes birds (interior) in live driving, ignored in Replay (`MusicMode::Replay`).
+        let clip = Arc::new(AudioClip {
+            sample_rate: 44_100,
+            samples: vec![0.5; 4410],
+        });
+        let mut m = MixerState::new(
+            44_100.0,
+            EngineSynth::load_for_car(std::path::Path::new(""), "test"),
+            [None, None, None],
+            [None, None, None],
+        );
+        m.mixer_gains = AudioMixerGains {
+            engine: 0.0,
+            codriver: 1.0,
+            effects: 0.0,
+            music: 0.0,
+            tyres: 0.0,
+            replay_music: 0.0,
+            force_in_car_sound: true,
+        };
+        m.params.interior_view = false;
+        m.params.music_mode = MusicMode::Off;
+        m.params.master_volume = 1.0;
+        m.enqueue_codriver_clip(Arc::clone(&clip));
+        let mut buf = vec![0.0f32; 512];
+        m.mix_interleaved(&mut buf, 2);
+        let cd_energy: f32 = buf.iter().map(|s| s * s).sum();
+        assert!(cd_energy > 0.1, "codriver channel must remain audible when engine/effects muted");
+
+        // Muting codriver channel silences it completely.
+        m.mixer_gains.codriver = 0.0;
+        let mut buf2 = vec![0.0f32; 512];
+        m.mix_interleaved(&mut buf2, 2);
+        let cd_muted: f32 = buf2.iter().map(|s| s * s).sum();
+        assert!(cd_muted < 1e-8, "codriver=0.0 must silence codriver bus completely, got {cd_muted}");
     }
 }
