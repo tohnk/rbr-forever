@@ -1775,6 +1775,7 @@ fn build_driving_rig_prepared(
             .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
     let mut car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, physics_surface)
         .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
+    car_cfg.attach_sgc_collision_hull_from_game_root(&cli.game_root, &vfs, car_sgc);
     if let Some(setup_path) = &cli.setup_path {
         let setup_doc = CarSetupDoc::load_from_file(setup_path)
             .map_err(|e| AsyncLoadError::Failed(e.to_string()))?;
@@ -2328,6 +2329,7 @@ fn resimulate_rpl_to_recording_with_vfs(
     let (pack_name, pack_source) =
         resolve_physics_for_car(&cli.game_root, Some(&car_sgc), cli.physics.as_deref())?;
     let mut car_cfg = CarPhysicsConfig::load(&vfs, &pack_name, &pack_source, dominant)?;
+    car_cfg.attach_sgc_collision_hull_from_game_root(&cli.game_root, &vfs, &car_sgc);
     car_cfg.engine.head_gasket_durability =
         rbr_formats::ini::load_ngp_head_gasket_durability(&cli.game_root);
     if let Some(setup_path) = &cli.setup_path {

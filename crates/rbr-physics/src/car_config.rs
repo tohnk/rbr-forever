@@ -6,11 +6,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use glam::Vec3;
 use rbr_formats::lsp::{LspBlock, LspDocument};
 use rbr_formats::vfs::{CarPhysicsIdentity, CarPhysicsSource, RbrVfs};
 
+use crate::body_collision::ChassisHull;
 use crate::surface::{StageSurface, WheelTyreOverride};
 use crate::{PhysicsError, Result};
 
@@ -1053,6 +1055,11 @@ pub struct CarPhysicsConfig {
     pub cog_vf: Vec3,
     /// Rigid-body chassis collision hull bounds in `_VF` space.
     pub chassis: ChassisBoundsConfig,
+    /// Optional compiled `.sgc` chunk `(16, 0)` `c_e_body` convex collision hull with embedded
+    /// `coll2.tga` (64-zone mechanical damage) & `coll.tga` (deform/panel) UV maps
+    /// (`HedgeHog3D.dll!0x1001ec90`, `rbr_sse_non4gb:0x004f9cd0`). When `None`, falls back to
+    /// the 20-probe `ChassisBoundsConfig` envelope.
+    pub chassis_hull: Option<Arc<ChassisHull>>,
     /// Effective wheel radius fallback from `CAR_ROOT`.
     pub eff_wheel_radius: f32,
     /// RBR `MaxSteeringLock` (steering turns each side) and signed `SteeringRackRatio` (m/turn).
@@ -2790,6 +2797,7 @@ impl CarPhysicsConfig {
             inertia_diag,
             cog_vf,
             chassis,
+            chassis_hull: None,
             eff_wheel_radius,
             max_steering_lock,
             steering_rack_ratio,
@@ -2817,6 +2825,35 @@ impl CarPhysicsConfig {
         };
         cfg.recompute_steering_calibration();
         Ok(cfg)
+    }
+
+    /// Loads and attaches the car's `c_e_body` chunk `(16, 0)` [`ChassisHull`] from raw `.sgc`
+    /// bytes, returning `true` on success.
+    pub fn attach_sgc_collision_hull_bytes(&mut self, sgc_bytes: &[u8]) -> bool {
+        if let Some(hull) = ChassisHull::from_sgc_bytes(sgc_bytes) {
+            self.chassis_hull = Some(Arc::new(hull));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Loads and attaches the car's `c_e_body` chunk `(16, 0)` [`ChassisHull`] from a `.sgc` path
+    /// on disk (or VFS fallback), returning `true` on success.
+    pub fn attach_sgc_collision_hull_from_game_root(
+        &mut self,
+        game_root: &Path,
+        vfs: &RbrVfs,
+        car_sgc: &str,
+    ) -> bool {
+        let disk_path = game_root.join(car_sgc);
+        if let Ok(bytes) = fs::read(&disk_path) {
+            return self.attach_sgc_collision_hull_bytes(&bytes);
+        }
+        if let Ok(bytes) = vfs.read(car_sgc) {
+            return self.attach_sgc_collision_hull_bytes(&bytes);
+        }
+        false
     }
 }
 

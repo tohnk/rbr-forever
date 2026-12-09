@@ -23,11 +23,15 @@ use glam::{Mat4, Quat, Vec3};
 use thiserror::Error;
 
 pub use body_collision::{
-    ChassisProbe, ChassisStepReport, DamageZone, DynamicPropBody, DynamicPropKind,
-    MAX_DYNAMIC_PROPS, NGP_DAMAGE_REF_INV_MASS, STATIC_HARD_CONTACT_MIN_APPROACH_MPS,
-    apply_zone_impact_damage, apply_zone_impact_damage_for_mass, build_chassis_probes,
-    push_dynamic_prop, solve_hard_contact_impulse, solve_hard_contact_impulse_classified,
-    step_chassis_collision, step_dynamic_props,
+    ChassisHull, ChassisHullEdge, ChassisHullFace, ChassisImpactEvent, ChassisProbe,
+    ChassisStepReport, DamageZone, DynamicPropBody, DynamicPropKind, GatheredWorldContact,
+    HullRayHit, MAX_DYNAMIC_PROPS, NGP_DAMAGE_REF_INV_MASS, STATIC_HARD_CONTACT_MIN_APPROACH_MPS,
+    SweptHullContact, WorldChassisHull, apply_zone_impact_damage,
+    apply_zone_impact_damage_for_mass, build_chassis_probes, classify_legacy_damage_zone,
+    collect_swept_hull_contacts, generate_hull_world_contacts, integrate_remaining_substep_pose,
+    interpolate_pose_to_toi, prune_bendable_and_min_toi, push_dynamic_prop,
+    solve_hard_contact_impulse, solve_hard_contact_impulse_classified, step_chassis_collision,
+    step_chassis_collision_with_toi, step_dynamic_props,
 };
 pub use car_config::{
     ActiveDiffMap, BrakeFadeConfig, BrakeThermalWheelConfig, CarPhysicsConfig, ChassisBoundsConfig,
@@ -37,7 +41,8 @@ pub use car_config::{
 };
 pub use collision::{
     BrakeWallHit, BreakablePropSpec, ChassisHit, CollisionObjectKind, DampingVolumeHit,
-    LBS_PROP_KEY_BIT, StageCollision, StageSurfaceOutcome, SurfaceHit, lbs_prop_key,
+    LBS_PROP_KEY_BIT, StageCollision, StageSurfaceOutcome, SurfaceHit, WorldCollisionTriangle,
+    lbs_prop_key, segment_triangle_contact,
 };
 pub use drivetrain::{
     ClutchBiteMode, DrivetrainOutput, DrivetrainStepInput, NGP_REF_AIR_DENSITY, PowertrainState,

@@ -62,6 +62,17 @@ pub struct ChassisHit {
     pub object_kind: CollisionObjectKind,
 }
 
+/// World-space collision triangle returned by [`StageCollision::query_aabb_triangles`]
+/// (`rbr_sse_non4gb:0x004ff070`).
+#[derive(Debug, Clone, Copy)]
+pub struct WorldCollisionTriangle {
+    pub vertices: [Vec3; 3],
+    pub normal: Vec3,
+    pub surface_id: u8,
+    pub object_kind: CollisionObjectKind,
+    pub flags: (bool, bool),
+}
+
 /// Result of a 2D `.col` brake-wall corridor query (`RBR!0x004e3a10` / `0x004e3f10` / `0x004e4570`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrakeWallHit {
@@ -1912,6 +1923,302 @@ impl StageCollision {
         )
     }
 
+    /// Collects terrain (`.col` / BTB) and non-ignored trackside prop triangles whose BVH leaves
+    /// overlap `[aabb_min, aabb_max]`, matching `rbr_sse_non4gb:0x004ff070` (`rbr_col_query_aabb_leaves`).
+    ///
+    /// Output is bounded by `max_triangles` (`0` = no output) in deterministic BVH traversal order.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004ff070
+    pub fn query_aabb_triangles(
+        &self,
+        aabb_min: Vec3,
+        aabb_max: Vec3,
+        ignored_props: &BTreeSet<u32>,
+        max_triangles: usize,
+        out: &mut Vec<WorldCollisionTriangle>,
+    ) {
+        if max_triangles == 0 || !aabb_min.is_finite() || !aabb_max.is_finite() {
+            return;
+        }
+        let q_min = aabb_min.min(aabb_max);
+        let q_max = aabb_min.max(aabb_max);
+        let query_aabb = Aabb {
+            min: q_min.to_array(),
+            max: q_max.to_array(),
+        };
+
+        let tri_overlaps_query = |v0: Vec3, v1: Vec3, v2: Vec3| -> bool {
+            let tmin = v0.min(v1).min(v2);
+            let tmax = v0.max(v1).max(v2);
+            tmin.x <= q_max.x
+                && tmax.x >= q_min.x
+                && tmin.y <= q_max.y
+                && tmax.y >= q_min.y
+                && tmin.z <= q_max.z
+                && tmax.z >= q_min.z
+        };
+
+        if let Some(btb) = &self.btb_bvh {
+            if !btb.nodes.is_empty() {
+                let mut stack = NodeStack::new();
+                stack.push(0);
+                while let Some(node_idx) = stack.pop() {
+                    if out.len() >= max_triangles {
+                        return;
+                    }
+                    let Some(node) = btb.nodes.get(node_idx) else {
+                        continue;
+                    };
+                    if !aabbs_overlap(&query_aabb, &node.aabb) {
+                        continue;
+                    }
+                    match node.kind {
+                        BtbNodeKind::Internal { left, right } => {
+                            stack.push(left);
+                            stack.push(right);
+                        }
+                        BtbNodeKind::Leaf { start: s, count } => {
+                            let end = s.saturating_add(count).min(btb.tris.len());
+                            for tri in &btb.tris[s.min(end)..end] {
+                                if out.len() >= max_triangles {
+                                    return;
+                                }
+                                if !tri_overlaps_query(tri.v0, tri.v1, tri.v2) {
+                                    continue;
+                                }
+                                let n = (tri.v1 - tri.v0)
+                                    .cross(tri.v2 - tri.v0)
+                                    .normalize_or_zero();
+                                if n.length_squared() > 0.25 {
+                                    out.push(WorldCollisionTriangle {
+                                        vertices: [tri.v0, tri.v1, tri.v2],
+                                        normal: n,
+                                        surface_id: tri.surface_id,
+                                        object_kind: CollisionObjectKind::Terrain,
+                                        flags: (false, false),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !self.top_bvh.is_empty() {
+            let mut top_stack = NodeStack::new();
+            top_stack.push(0);
+            while let Some(top_idx) = top_stack.pop() {
+                if out.len() >= max_triangles {
+                    return;
+                }
+                let Some(tnode) = self.top_bvh.get(top_idx) else {
+                    continue;
+                };
+                if !aabbs_overlap(&query_aabb, &tnode.aabb) {
+                    continue;
+                }
+                match tnode.kind {
+                    TopNodeKind::Internal { left, right } => {
+                        top_stack.push(left);
+                        top_stack.push(right);
+                    }
+                    TopNodeKind::Chunk { chunk_idx } => {
+                        let Some(chunk) = self.chunks.get(chunk_idx) else {
+                            continue;
+                        };
+                        if chunk.bvh_nodes.is_empty() {
+                            continue;
+                        }
+                        let mut stack = NodeStack::new();
+                        let mut visited = VisitedBitset::new(chunk.bvh_nodes.len());
+                        stack.push(0);
+                        while let Some(node_idx) = stack.pop() {
+                            if out.len() >= max_triangles {
+                                return;
+                            }
+                            if !visited.test_and_set(node_idx) {
+                                continue;
+                            }
+                            let Some(bnode) = chunk.bvh_nodes.get(node_idx) else {
+                                continue;
+                            };
+                            if !aabbs_overlap(&query_aabb, &bnode.aabb) {
+                                continue;
+                            }
+                            match bnode.kind {
+                                BvhNodeKind::Internal {
+                                    left_child,
+                                    right_child,
+                                    ..
+                                } => {
+                                    if let Some(l) = left_child {
+                                        stack.push(l);
+                                    }
+                                    if let Some(r) = right_child {
+                                        stack.push(r);
+                                    }
+                                }
+                                BvhNodeKind::Leaf {
+                                    first_tri,
+                                    tri_count,
+                                } => {
+                                    let end = first_tri
+                                        .saturating_add(tri_count)
+                                        .min(chunk.triangles.len());
+                                    for ti in first_tri.min(end)..end {
+                                        if out.len() >= max_triangles {
+                                            return;
+                                        }
+                                        let Some(tri) = chunk.triangles.get(ti) else {
+                                            break;
+                                        };
+                                        let (Some(&p0), Some(&p1), Some(&p2)) = (
+                                            chunk.vertices.get(tri.indices[0] as usize),
+                                            chunk.vertices.get(tri.indices[1] as usize),
+                                            chunk.vertices.get(tri.indices[2] as usize),
+                                        ) else {
+                                            continue;
+                                        };
+                                        let v0 = Vec3::from(p0);
+                                        let v1 = Vec3::from(p1);
+                                        let v2 = Vec3::from(p2);
+                                        if !tri_overlaps_query(v0, v1, v2) {
+                                            continue;
+                                        }
+                                        let n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
+                                        if n.length_squared() <= 0.25 {
+                                            continue;
+                                        }
+                                        let (u0, v0_uv) = tri.material_layer0_uv(1.0 / 3.0, 1.0 / 3.0);
+                                        let surface_id = self
+                                            .material_set
+                                            .as_ref()
+                                            .map_or(0, |s| s.sample_uv_ngp(tri.material_maps[0], u0, v0_uv));
+                                        out.push(WorldCollisionTriangle {
+                                            vertices: [v0, v1, v2],
+                                            normal: n,
+                                            surface_id,
+                                            object_kind: CollisionObjectKind::Terrain,
+                                            flags: (tri.flag_low_bit15(), tri.flag_high_bit15()),
+                                        });
+                                    }
+                                }
+                                BvhNodeKind::ExternalPlaceholder { .. } => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also include non-ignored trackside prop triangles overlapping the query AABB.
+        if !self.props_bvh.nodes.is_empty() && out.len() < max_triangles {
+            let mut stack = NodeStack::new();
+            stack.push(0);
+            while let Some(node_idx) = stack.pop() {
+                if out.len() >= max_triangles {
+                    return;
+                }
+                let Some(node) = self.props_bvh.nodes.get(node_idx) else {
+                    continue;
+                };
+                if !aabbs_overlap(&query_aabb, &node.aabb) {
+                    continue;
+                }
+                match node.kind {
+                    BtbNodeKind::Internal { left, right } => {
+                        stack.push(left);
+                        stack.push(right);
+                    }
+                    BtbNodeKind::Leaf { start: s, count } => {
+                        let end = s.saturating_add(count).min(self.props_bvh.tris.len());
+                        for tri in &self.props_bvh.tris[s.min(end)..end] {
+                            if out.len() >= max_triangles {
+                                return;
+                            }
+                            if tri.prop_id != 0 && ignored_props.contains(&tri.prop_id) {
+                                continue;
+                            }
+                            let v0 = tri.v0.as_vec3();
+                            let v1 = (tri.v0 + tri.e1).as_vec3();
+                            let v2 = (tri.v0 + tri.e2).as_vec3();
+                            if !tri_overlaps_query(v0, v1, v2) {
+                                continue;
+                            }
+                            let n = tri.unit_normal.as_vec3();
+                            if n.length_squared() > 0.25 {
+                                out.push(WorldCollisionTriangle {
+                                    vertices: [v0, v1, v2],
+                                    normal: n,
+                                    surface_id: tri.surface_id,
+                                    object_kind: tri.kind,
+                                    flags: (false, false),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pass-3 world triangle overlap fallback (`rbr_sse_non4gb:0x004febc0` -> `0x004fe2d0`),
+    /// invoked ONLY when vertex rays and edge rays return zero hits for a convex hull.
+    ///
+    /// Tests segments from `hull_center` to each world hull vertex against overlapping AABB
+    /// triangles with retail penetration gating `1e-5 <= pen <= 0.5 m`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004febc0, rbr_sse_non4gb:0x004fe2d0
+    #[must_use]
+    pub fn collect_hull_fallback_contacts(
+        &self,
+        hull_center: Vec3,
+        hull_verts_world: &[Vec3],
+        hull_aabb_min: Vec3,
+        hull_aabb_max: Vec3,
+        ignored_props: &BTreeSet<u32>,
+    ) -> Vec<(ChassisHit, f32)> {
+        let mut tris = Vec::with_capacity(64);
+        self.query_aabb_triangles(hull_aabb_min, hull_aabb_max, ignored_props, 256, &mut tris);
+        if tris.is_empty() {
+            return Vec::new();
+        }
+        let mut contacts = Vec::new();
+        for tri in &tris {
+            for &v_world in hull_verts_world {
+                if let Some((pos, normal, pen)) =
+                    segment_triangle_contact(hull_center, v_world, tri.vertices, tri.normal)
+                {
+                    let material = self.surfaces.material(tri.surface_id);
+                    let bump_layers =
+                        [(material.bump_frequency, material.bump_amplitude), (0.0, 0.0)];
+                    contacts.push((
+                        ChassisHit {
+                            surface: SurfaceHit {
+                                position: pos,
+                                normal,
+                                t: 0.0,
+                                surface_id_0: tri.surface_id,
+                                surface_id_1: tri.surface_id,
+                                layer_blend: 0.0,
+                                primary_surface_id: tri.surface_id,
+                                material,
+                                bump_layers,
+                                shading_depth: 0.0,
+                                flags: tri.flags,
+                            },
+                            object_kind: tri.object_kind,
+                        },
+                        pen,
+                    ));
+                    if contacts.len() >= 16 {
+                        return contacts;
+                    }
+                }
+            }
+        }
+        contacts
+    }
+
     /// Returns `true` iff any solid terrain triangle intersects the vertical line `(x, y)` at a
     /// height strictly inside the open interval `(z_lo, z_hi)`.
     ///
@@ -2483,6 +2790,54 @@ fn ray_intersects_aabb_f64(origin: DVec3, inv_dir: DVec3, max_t: f64, aabb: &Aab
         }
     }
     true
+}
+
+/// Retail `rbr_sse_non4gb:0x004fe2d0` (`rbr_col_segment_triangle_contact`): tests segment
+/// `seg_a -> seg_b` against triangle `tri`, returning `(contact_pos, outward_normal, penetration_m)`
+/// when the segment crosses the triangle face with `1e-5 <= penetration_m <= 0.5 m`.
+///
+/// Provenance: rbr_sse_non4gb:0x004fe2d0
+#[must_use]
+pub fn segment_triangle_contact(
+    seg_a: Vec3,
+    seg_b: Vec3,
+    tri: [Vec3; 3],
+    tri_normal_hint: Vec3,
+) -> Option<(Vec3, Vec3, f32)> {
+    if !(seg_a.is_finite()
+        && seg_b.is_finite()
+        && tri[0].is_finite()
+        && tri[1].is_finite()
+        && tri[2].is_finite())
+    {
+        return None;
+    }
+    let start_d = seg_a.as_dvec3();
+    let end_d = seg_b.as_dvec3();
+    let dir_d = end_d - start_d;
+    if dir_d.length_squared() <= 1e-12 {
+        return None;
+    }
+    let (t, _b1, _b2, normal_d) =
+        intersect_segment_triangle_f64(start_d, dir_d, Some(end_d), tri[0], tri[1], tri[2], 1.0)?;
+    let mut n = normal_d.normalize_or_zero().as_vec3();
+    if n.length_squared() <= 0.25 {
+        n = tri_normal_hint.normalize_or_zero();
+    }
+    if n.length_squared() <= 0.25 {
+        return None;
+    }
+    // Orient normal toward `seg_a` (the interior/hull-center origin of the segment).
+    if (seg_b - seg_a).dot(n) > 0.0 {
+        n = -n;
+    }
+    let hit_pos = (start_d + dir_d * t).as_vec3();
+    // Penetration depth is the signed projection of the protruding endpoint `seg_b` behind the plane.
+    let pen = -(seg_b - hit_pos).dot(n);
+    if !pen.is_finite() || !(1.0e-5..=0.5).contains(&pen) {
+        return None;
+    }
+    Some((hit_pos, n, pen))
 }
 
 /// Möller–Trumbore double-sided segment-triangle intersection in `f64` returning

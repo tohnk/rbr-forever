@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use glam::{Mat3, Mat4, Quat, Vec3};
 
 use crate::body_collision::{
-    DynamicPropBody, step_chassis_collision_with_cooldown, step_dynamic_props,
+    DynamicPropBody, step_chassis_collision_with_toi, step_dynamic_props,
 };
 use crate::car_config::CarPhysicsConfig;
 use crate::collision::StageCollision;
@@ -2655,30 +2655,112 @@ impl VehicleSim {
             self.state.car_mud_amount = (self.state.car_mud_amount + mud_delta).clamp(0.0, 0.9);
         }
 
-        // 4. Multi-contact rigid-body chassis collision, wall-scraping friction, trackside
-        //    props/fences, `.col` brake walls, `.col` water drag, and zone-routed damage.
+        // 4. Semi-implicit Euler trial velocity & pose integration (`0x0052cc30` -> `0x0052c8f0`)
+        //    followed by swept TOI substep rollback/re-integration (`0x00526d20` -> `0x0052cfd0`
+        //    -> `0x004fca20` -> `0x0052d110`) and post-TOI static overlap / resting / brake-wall /
+        //    water / high-spin collision (`0x0052753a..0x005275cd`).
+        let prev_cog_pos = self.state.cog_pos_phys;
+        let prev_rot = rot;
+        let pre_step_support_force_z = (total_force.z + safe_mass * 9.81).max(0.0);
+
+        let inv_mass = 1.0 / safe_mass;
+        self.state.linear_vel_phys += total_force * inv_mass * dt;
+        if !self.state.linear_vel_phys.is_finite() {
+            self.state.linear_vel_phys = Vec3::ZERO;
+        }
+
+        // World torque -> body frame -> divide by principal inertia -> world angular accel.
+        let local_torque = rot.conjugate() * total_torque;
+        let local_omega = rot.conjugate() * self.state.angular_vel_phys;
+        let i_diag = safe_inertia;
+        // Include Euler gyroscopic term `-omega × (I * omega)`.
+        let gyro = local_omega.cross(i_diag * local_omega);
+        let local_alpha = (local_torque - gyro) / i_diag;
+        let next_local_omega = local_omega + local_alpha * dt;
+        let next_ang = rot * next_local_omega;
+        self.state.angular_vel_phys = if next_ang.is_finite() {
+            next_ang.clamp_length_max(80.0)
+        } else {
+            Vec3::ZERO
+        };
+
+        // Trial pose integration over `dt` (rolled back and kinematically re-integrated if TOI fires).
+        self.state.cog_pos_phys += self.state.linear_vel_phys * dt;
+        let w_trial = self.state.angular_vel_phys;
+        let dq_trial = Quat::from_xyzw(
+            w_trial.x * 0.5 * dt,
+            w_trial.y * 0.5 * dt,
+            w_trial.z * 0.5 * dt,
+            0.0,
+        ) * rot;
+        let next_q = rot + dq_trial;
+        let next_lsq = next_q.length_squared();
+        self.state.orientation_phys = if next_lsq.is_finite() && next_lsq > 1e-12 {
+            next_q * next_lsq.sqrt().recip()
+        } else {
+            rot
+        };
+
         for cd in &mut self.panel_loosen_cooldown_s {
             *cd = (*cd - dt).max(0.0);
         }
-        let col_report = step_chassis_collision_with_cooldown(
+        let mut col_force = Vec3::ZERO;
+        let mut col_torque = Vec3::ZERO;
+        let col_report = step_chassis_collision_with_toi(
             stage,
+            self.config.chassis_hull.as_deref(),
             &self.config.chassis,
             self.config.cog_vf,
             safe_mass,
             safe_inertia,
             dt,
+            prev_cog_pos,
+            prev_rot,
             &mut self.state.cog_pos_phys,
-            rot,
+            &mut self.state.orientation_phys,
             &mut self.state.linear_vel_phys,
             &mut self.state.angular_vel_phys,
-            &mut total_force,
-            &mut total_torque,
+            Some(pre_step_support_force_z),
+            &mut col_force,
+            &mut col_torque,
             &mut self.state.damage,
             &mut self.knocked_props,
             &mut self.dynamic_props,
             &mut self.next_dynamic_prop_id,
             &mut self.panel_loosen_cooldown_s,
         );
+
+        // Apply post-TOI resting, bendable, damping-volume, brake-wall, water, and high-spin
+        // collision forces/torques onto the rigid body over `dt`.
+        let new_rot = self.state.orientation_phys;
+        if col_force != Vec3::ZERO || col_torque != Vec3::ZERO {
+            total_force += col_force;
+            total_torque += col_torque;
+            self.state.linear_vel_phys += col_force * inv_mass * dt;
+            if !self.state.linear_vel_phys.is_finite() {
+                self.state.linear_vel_phys = Vec3::ZERO;
+            }
+            let local_col_torque = new_rot.conjugate() * col_torque;
+            let delta_w = new_rot * (local_col_torque / i_diag * dt);
+            let next_w = self.state.angular_vel_phys + delta_w;
+            self.state.angular_vel_phys = if next_w.is_finite() {
+                next_w.clamp_length_max(80.0)
+            } else {
+                Vec3::ZERO
+            };
+        }
+
+        // Exact `RBR!0x0052cc30` (`CRigidBody::IntegrateVelocity`, `NGP!DAT_10161a4c = 4e-7`):
+        // sleep a resting rigid body only when BOTH `|v|^2 < 4e-7` and `|w|^2 < 4e-7` so stationary
+        // cars never creep on slopes while moving vehicles keep exact small aero/suspension torques.
+        if self.state.linear_vel_phys.length_squared() < 4.0e-7
+            && self.state.angular_vel_phys.length_squared() < 4.0e-7
+        {
+            self.state.linear_vel_phys = Vec3::ZERO;
+            self.state.angular_vel_phys = Vec3::ZERO;
+        }
+        self.state.car_origin_phys = self.state.cog_pos_phys - new_rot * self.config.cog_vf;
+
         // Heavy corner chassis/rock/kerb impacts can puncture the adjacent tyre.
         for i in 0..4 {
             let corner_imp = col_report.wheel_corner_impulses_ns[i];
@@ -2709,9 +2791,9 @@ impl VehicleSim {
         // spring-damper tether `k=-1000, c=-10`; `RBR!0x0051f350` hinged panel wind/inertia
         // flapping that snaps off `1 -> 2` when hinge reaction impulse exceeds `2000.0`).
         {
-            let local_vel = rot.conjugate() * self.state.linear_vel_phys;
+            let local_vel = new_rot.conjugate() * self.state.linear_vel_phys;
             let fwd_spd = (-local_vel.y).max(0.0);
-            let local_accel = rot.conjugate() * (total_force / safe_mass);
+            let local_accel = new_rot.conjugate() * (total_force / safe_mass);
             let lat_accel = local_accel.x;
             // `total_force` already includes `safe_mass * gravity_z`, so `local_accel.z` is true
             // net vertical acceleration (`0.0` at rest on flat ground, `-9.81` in freefall).
@@ -2729,8 +2811,6 @@ impl VehicleSim {
                     rbr_formats::sgc::SgcDetachablePanelKind::FrontBumper
                     | rbr_formats::sgc::SgcDetachablePanelKind::RearBumper
                     | rbr_formats::sgc::SgcDetachablePanelKind::RearWing => {
-                        // Mounted panel tether (`0x00521740`: `k=-1000`, `c=-10` normalized over
-                        // effective panel rotational inertia `I=25`).
                         let sag_rest = 0.14f32;
                         let excite = vert_jolt * 0.18 + lat_accel * 0.12 + fwd_spd * 0.008;
                         let accel = (-1000.0 * (angle - sag_rest) - 10.0 * vel) / 25.0 + excite;
@@ -2738,13 +2818,10 @@ impl VehicleSim {
                         angle = (angle + vel * dt).clamp(-0.35, 0.45);
                     }
                     rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => {
-                        // Hinged bonnet lifts under dynamic pressure (`0.5 * rho * v^2`) and bumps.
                         let wind_lift = 0.018 * fwd_spd * fwd_spd;
                         let accel = wind_lift - 18.0 * angle - 3.5 * vel + vert_jolt * 0.25;
                         vel = (vel + accel * dt).clamp(-16.0, 16.0);
                         angle = (angle + vel * dt).clamp(0.0, 1.35);
-                        // Hinge stop reaction impulse (`RBR!0x0051f350` `+-2000.0`): at extreme speed
-                        // or violent bump against the cowl stop, the bonnet tears off (`1 -> 2`).
                         let reaction = (fwd_spd * fwd_spd * 1.4 + col_report.peak_impulse_ns * 0.45)
                             * if angle > 1.15 { 1.0 } else { 0.0 };
                         if reaction > 2_000.0 {
@@ -2760,7 +2837,7 @@ impl VehicleSim {
                                     panel,
                                     self.state.car_origin_phys,
                                     self.state.cog_pos_phys,
-                                    rot,
+                                    new_rot,
                                     self.state.linear_vel_phys,
                                     self.state.angular_vel_phys,
                                     &self.config.chassis,
@@ -2771,8 +2848,6 @@ impl VehicleSim {
                     }
                     rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft
                     | rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
-                        // Physics body frame is `+X = left`: a left turn (`lat_accel > 0`) throws
-                        // unlatched doors toward `-X` (`DoorRight` opens outward, `DoorLeft` closes).
                         let dir = if matches!(panel, rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft)
                         {
                             -1.0f32
@@ -2800,7 +2875,7 @@ impl VehicleSim {
                                     panel,
                                     self.state.car_origin_phys,
                                     self.state.cog_pos_phys,
-                                    rot,
+                                    new_rot,
                                     self.state.linear_vel_phys,
                                     self.state.angular_vel_phys,
                                     &self.config.chassis,
@@ -2836,55 +2911,7 @@ impl VehicleSim {
             self.powertrain.radiator_coolant_temp_k -= excess * splash_cool.min(0.25);
         }
 
-        // 5. Semi-implicit Euler rigid-body integration (linear + local-frame angular).
-        let inv_mass = 1.0 / safe_mass;
-        self.state.linear_vel_phys += total_force * inv_mass * dt;
-        if !self.state.linear_vel_phys.is_finite() {
-            self.state.linear_vel_phys = Vec3::ZERO;
-        }
-
-        // World torque -> body frame -> divide by principal inertia -> world angular accel.
-        let local_torque = rot.conjugate() * total_torque;
-        let local_omega = rot.conjugate() * self.state.angular_vel_phys;
-        let i_diag = safe_inertia;
-        // Include Euler gyroscopic term `-omega × (I * omega)`.
-        // Exact `rbr_sse:0x004e7ef7..0x004e7f50`: zero artificial linear angular damping below 5 rad/s
-        // (authentic `|w| > 5.0` quadratic spin limiter runs in `step_chassis_collision`).
-        let gyro = local_omega.cross(i_diag * local_omega);
-        let local_alpha = (local_torque - gyro) / i_diag;
-        let next_local_omega = local_omega + local_alpha * dt;
-        let next_ang = rot * next_local_omega;
-        self.state.angular_vel_phys = if next_ang.is_finite() {
-            next_ang.clamp_length_max(80.0)
-        } else {
-            Vec3::ZERO
-        };
-
-        // Exact `RBR!0x0052cc30` (`CRigidBody::IntegrateVelocity`, `NGP!DAT_10161a4c = 4e-7`):
-        // sleep a resting rigid body only when BOTH `|v|^2 < 4e-7` and `|w|^2 < 4e-7` so stationary
-        // cars never creep on slopes while moving vehicles keep exact small aero/suspension torques.
-        if self.state.linear_vel_phys.length_squared() < 4.0e-7
-            && self.state.angular_vel_phys.length_squared() < 4.0e-7
-        {
-            self.state.linear_vel_phys = Vec3::ZERO;
-            self.state.angular_vel_phys = Vec3::ZERO;
-        }
-
-        // Integrate position & quaternion orientation.
-        self.state.cog_pos_phys += self.state.linear_vel_phys * dt;
-        let w = self.state.angular_vel_phys;
-        let dq = Quat::from_xyzw(w.x * 0.5 * dt, w.y * 0.5 * dt, w.z * 0.5 * dt, 0.0) * rot;
-        let next_q = rot + dq;
-        let next_lsq = next_q.length_squared();
-        self.state.orientation_phys = if next_lsq.is_finite() && next_lsq > 1e-12 {
-            next_q * next_lsq.sqrt().recip()
-        } else {
-            rot
-        };
-
         // Update derived telemetry.
-        let new_rot = self.state.orientation_phys;
-        self.state.car_origin_phys = self.state.cog_pos_phys - new_rot * self.config.cog_vf;
         let fwd_now = new_rot * Vec3::NEG_Y;
         self.state.forward_speed_mps = self.state.linear_vel_phys.dot(fwd_now);
         self.state.speed_kmh = self.state.linear_vel_phys.length() * 3.6;
