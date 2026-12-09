@@ -14,6 +14,7 @@
 pub mod body_collision;
 pub mod car_config;
 pub mod collision;
+pub mod damage_graph;
 pub mod drivetrain;
 pub mod surface;
 pub mod tyre;
@@ -36,13 +37,22 @@ pub use body_collision::{
 pub use car_config::{
     ActiveDiffMap, BrakeFadeConfig, BrakeThermalWheelConfig, CarPhysicsConfig, ChassisBoundsConfig,
     DiffConfig, DiffType, DriveConfig, DrivetrainType, EngineConfig, EngineThermalConfig,
-    GearTorqueSummary, PhysicsPackSummary, StaticGeometryReadout, StrutKinematicsConfig, StrutPose,
-    SuspensionEval, TurboConfig, WheelConfig, list_physics_packs, resolve_physics_for_car,
+    GearTorqueSummary, HingedBodyConfig, HingedStopSpringConfig, MountedBodyConfig,
+    PhysicsPackSummary, StaticGeometryReadout, StrutKinematicsConfig, StrutPose, SuspensionEval,
+    TurboConfig, WheelConfig, list_physics_packs, resolve_physics_for_car,
 };
 pub use collision::{
     BrakeWallHit, BreakablePropSpec, ChassisHit, CollisionObjectKind, DampingVolumeHit,
     LBS_PROP_KEY_BIT, StageCollision, StageSurfaceOutcome, SurfaceHit, WorldCollisionTriangle,
     lbs_prop_key, segment_triangle_contact,
+};
+pub use damage_graph::{
+    BASE_CATASTROPHIC_THRESH_NS, BASE_DEFORM_FACTOR, BASE_SIGNAL_THRESH_NS,
+    CATASTROPHIC_WEIGHT_ONE_ZONES, DamageCallbackKind, DamageDifficulty, DamageImpactResult,
+    SCRAPE_IMPULSE_SCALE, ZoneBinding, accumulate_deform_zone, apply_impact_64zone,
+    apply_scrape_impact_64zone, catastrophic_engine_kill, damage_lcg_jitter, damage_lcg_unit,
+    damage_mass_scale, dispatch_zone_components, execute_damage_callback, unscale_by_damage_scale,
+    zone_bindings, zone_catastrophic_weight, zone_damage_neighbors, zone_deform_neighbors,
 };
 pub use drivetrain::{
     COOLANT_BOIL_TEMP_K, COOLANT_CP_J_KG_K, COOLANT_LATENT_HEAT_J_KG, ClutchBiteMode,
@@ -67,7 +77,9 @@ pub use tyre::{
 pub use vehicle::{
     CarInputs, FIXED_DT, FfbSettings, StageWearState, VehicleSim, VehicleSnapshot, VehicleState,
     VehicleStateFingerprint, WheelId, WheelState, compute_wheel_rim_floor_radii, flat_test_stage,
-    flat_test_stage_with_surfaces, probe_wheel_three_ray_contact,
+    flat_test_stage_with_surfaces, hinged_aero_flap_torque, hinged_frame_rot_bf_to_rf,
+    hinged_parent_inertial_accel, hinged_stop_spring_torque, probe_wheel_three_ray_contact,
+    step_hinged_panel_1dof,
 };
 
 /// Errors produced while loading stage collision, surface tables, or car physics packs.

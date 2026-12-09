@@ -83,6 +83,46 @@ pub struct VehicleDamageState {
     /// Engine water pump intact (`[CEngine::CDamage+0x48]`, `RBR!0x00518a64`); when `false`,
     /// thermostat circulation (`0x00518610`) halts completely even above opening temperature.
     pub water_pump_intact: bool,
+    /// Sequential gear shift actuator intact (`[CDrive::CDamage+0x78]`, `RBR!0x004ef5f0` case 2,
+    /// `0x00504840` drivability gate).
+    pub gear_actuator_intact: bool,
+    /// Starter motor intact flag (`[CDrive::CDamage+0x7c]`, `RBR!0x004ec820` case 11,
+    /// `0x004ef680` catastrophic kill, `0x00504840` drivability gate).
+    pub starter_intact: bool,
+    /// Hydraulic brake circuit intact flag (`[CDrive::CDamage+0x80]`, `RBR!0x004ec9a0` case 13).
+    pub brake_circuit_intact: bool,
+    /// Gearbox oil / lubrication health in `[0.0, 1.0]` (`[CDrive::CDamage+0x88]`, `RBR!0x004ed020`
+    /// case 1, `0x004ec0d0` drivability gate; `0.0` renders car non-drivable).
+    pub gearbox_oil_health: f32,
+    /// Vehicle 12V battery health in `[0.0, 1.0]` (`[CDrive::CDamage+0x8c]`, `RBR!0x00504840`
+    /// requires `>= 0.50` when engine is stalled).
+    pub battery_health: f32,
+    /// Engine oil pump health in `[0.0, 1.0]` (`[CEngine::CDamage+0x5c]`, `RBR!0x004ec890` case 14,
+    /// `0x0050ecf0` requires `>= 0.10`).
+    pub oil_pump_health: f32,
+    /// Engine oil cooler damage in `[0.0, 1.0]` (`[CEngine::CDamage+0x60]`, `RBR!0x004ed160` case 25).
+    pub oil_cooler_damage: f32,
+    /// Turbocharger intercooler/hosing leak damage in `[0.0, 1.0]` (`[CEngine::CDamage+0x64]`,
+    /// `RBR!0x004ec720` case 3, `0x00517e10`).
+    pub turbo_hosing_damage: f32,
+    /// Retail `CEngineDamage.engine_alive` flag (`[+0x3b20]`, `RBR!0x004ef680` catastrophic kill,
+    /// `0x004ec0d0` drivability gate).
+    pub engine_alive: bool,
+    /// Differential intact flags `[Front, Center, Rear]` (`[CDrive::CDamage+0x3a1c]`, `RBR!0x004ec7b0` case 4).
+    pub diff_intact: [bool; 3],
+    /// Corner driveshaft intact flags `[LF, RF, LB, RB]` (`[CDrive::CDamage+0x3a30]`, `RBR!0x004ecf20`
+    /// case 17, `0x004ec0d0` requires `<= 2` broken).
+    pub driveshaft_intact: [bool; 4],
+    /// Vehicle main electrical bus intact (`[+0x3c00]`, `RBR!0x004ec0a0`, zeroed by `0x004ef680`).
+    pub electrical_intact: bool,
+    /// Six retail lamp banks (`+0x3b40..+0x3be0`, 2 lamps `[L, R]` each):
+    /// `[0]=FrontBulb (cb 20)`, `[1]=FrontGlass (cb 19)`, `[2]=RearTail (cb 21)`,
+    /// `[3]=RearReverse (cb 28)`, `[4]=RearBank2 (cb 22)`, `[5]=FrontExtra (cb 24)`.
+    pub lamp_banks: [[bool; 2]; 6],
+    /// 4-segment windshield intact flags (`+0x3dd8`, `RBR!0x004ecfa0` case 5, zones `36..=39`).
+    pub windshield_4: [bool; 4],
+    /// 5-segment windshield intact flags (`+0x3dc4`, `RBR!0x004ecfe0` case 6, zones `44..=48`).
+    pub windshield_5: [bool; 5],
     /// Starter motor / battery cranking health in `[0.0, 1.0]` (`NGP.dll!0x100457ab..0x100458d8`).
     pub starter_health: f32,
     /// `true` once deep-water intake ingestion (`water_depth_m > 0.48 m`) has hydrolocked the engine.
@@ -102,6 +142,8 @@ pub struct VehicleDamageState {
     pub hub_damage: [f32; 4],
     /// Per-wheel 4-quadrant rim bend/collapse damage in `[0.0, 1.0]` (`RBR!0x005396e0`, `0x00539660`).
     pub rim_quadrant_damage: [[f32; 4]; 4],
+    /// 64-zone unclamped monotonic peak body deformation (`ZoneGraphNode.deform_raw`, `RBR!0x004edee0`).
+    pub deform_raw: [f32; 64],
     /// 64-zone plastic body deformation table (`RBR!0x004edee0`, `HedgeHog3D.dll!0x10003b80`).
     /// Each entry is in `[0.0, 1.0]` and increases monotonically on impact.
     pub deform_zones: [f32; 64],
@@ -120,6 +162,26 @@ pub struct VehicleDamageState {
     pub windshield_damage: f32,
     /// Left and right front headlamp damage in `[0.0, 1.0]` (`0.0` intact .. `1.0` smashed).
     pub headlight_damage: [f32; 2],
+    /// Retail `CCarDamageHandler` LCG seed (`+0x3de8`, initialized to `1` at stage start via `0x004ec130`).
+    pub damage_rng_seed: u32,
+    /// Retail damage difficulty tier (`0=Off, 1=Safe, 2=Reduced, 3=Realistic`; `RBR!0x004ebfb0`).
+    pub damage_difficulty: u8,
+    /// `true` once `RBR!0x004ef680`'s 5% engine-fire roll triggers on a catastrophic kill.
+    pub engine_fire_triggered: bool,
+    /// 10-slot retail damage event ring buffer `(event_code, part_idx)` (`+0x3e08..+0x3e58`).
+    pub damage_event_ring: [(u8, u8); 10],
+    /// Next write cursor (`0..10`) in `damage_event_ring`.
+    pub damage_event_cursor: u8,
+    /// Last `CSigCarDamageSpeech` code emitted (e.g. `Some(8)` from `0x004ef5f0` gear actuator failure).
+    pub last_damage_speech_code: Option<u8>,
+    /// Last `CSigCarDamage` event code (`0..=5`) & part index (`+0x3e60/+0x3e68`).
+    pub last_signal_event_code: u8,
+    pub last_signal_part_idx: u8,
+    /// Stage B toggle for `RBR!0x004edee0`: when `false` (default, Stage A retail parity), preserves
+    /// the binary's C++ short-circuit `||` at `0x004edf66` (neighbors only propagate when primary zone
+    /// fails to exceed its prior `deform_raw`); when `true` (Stage B), propagates all deform neighbors
+    /// unconditionally.
+    pub stage_b_deform_propagate_all: bool,
 }
 
 impl Default for VehicleDamageState {
@@ -136,6 +198,21 @@ impl Default for VehicleDamageState {
             gear_health: [1.0; 10],
             hydraulics_intact: true,
             water_pump_intact: true,
+            gear_actuator_intact: true,
+            starter_intact: true,
+            brake_circuit_intact: true,
+            gearbox_oil_health: 1.0,
+            battery_health: 1.0,
+            oil_pump_health: 1.0,
+            oil_cooler_damage: 0.0,
+            turbo_hosing_damage: 0.0,
+            engine_alive: true,
+            diff_intact: [true; 3],
+            driveshaft_intact: [true; 4],
+            electrical_intact: true,
+            lamp_banks: [[true; 2]; 6],
+            windshield_4: [true; 4],
+            windshield_5: [true; 5],
             starter_health: 1.0,
             hydrolocked: false,
             aero_front_damage: 0,
@@ -146,12 +223,22 @@ impl Default for VehicleDamageState {
             wheel_axial_damage: [0.0; 4],
             hub_damage: [0.0; 4],
             rim_quadrant_damage: [[0.0; 4]; 4],
+            deform_raw: [0.0; 64],
             deform_zones: [0.0; 64],
             deform_revision: 0,
             panel_detached: [false; 7],
             panel_state: [0; 7],
             windshield_damage: 0.0,
             headlight_damage: [0.0; 2],
+            damage_rng_seed: 1,
+            damage_difficulty: 3,
+            engine_fire_triggered: false,
+            damage_event_ring: [(0, 0); 10],
+            damage_event_cursor: 0,
+            last_damage_speech_code: None,
+            last_signal_event_code: 0,
+            last_signal_part_idx: 0,
+            stage_b_deform_propagate_all: false,
         }
     }
 }
@@ -203,14 +290,79 @@ impl VehicleDamageState {
     }
 
     /// Returns `true` if the engine is mechanically capable of running or cranking
-    /// (`RBR!0x0050ecf0`, `NGP!0x1004b9d0`: block health `>= 0.101`, oil `>= 0.10`,
-    /// not hydrolocked, and fewer than 3 dead cylinders `> 0.7`).
+    /// (`RBR!0x0050ecf0`, `NGP!0x1004b9d0`: `engine_alive`, block health `>= 0.101`,
+    /// `oil_pump_health >= 0.10`, oil `>= 0.10`, not hydrolocked, and fewer than 3 dead cylinders `> 0.7`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0050ecf0, ngp_dll:0x1004b9d0
     #[must_use]
     pub fn is_engine_alive(&self) -> bool {
-        self.engine_health >= 0.101
+        self.engine_alive
+            && self.engine_health >= 0.101
+            && self.oil_pump_health >= 0.10
             && self.oil_level >= 0.10
             && !self.hydrolocked
             && self.cylinder_damage.iter().filter(|&&d| d > 0.7).count() < 3
+    }
+
+    /// Exact retail `CCarDamageHandler::IsCarDrivable` (`rbr_sse_non4gb:0x004ec0d0`):
+    /// `engine_alive != 0 && gearbox_oil_health != 0.0 && broken_driveshafts <= 2`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004ec0d0
+    #[must_use]
+    pub fn is_car_drivable(&self) -> bool {
+        let broken_shafts = self.driveshaft_intact.iter().filter(|&&ok| !ok).count();
+        self.engine_alive
+            && !self.hydrolocked
+            && self.gearbox_oil_health > 0.0
+            && broken_shafts <= 2
+    }
+
+    /// Exact retail `CCarDamageHandler::IsElectricalIntact` (`rbr_sse_non4gb:0x004ec0a0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004ec0a0
+    #[must_use]
+    pub const fn is_electrical_intact(&self) -> bool {
+        self.electrical_intact
+    }
+
+    /// Returns a read-only reference to the 64-zone clamped deformation table
+    /// (`rbr_sse_non4gb:0x004ec0b0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004ec0b0
+    #[must_use]
+    pub const fn deform_zones_array(&self) -> &[f32; 64] {
+        &self.deform_zones
+    }
+
+    /// Pushes one `(event_code, part_idx)` entry into the 10-slot retail damage ring buffer
+    /// (`+0x3e08..+0x3e58`).
+    pub fn push_damage_ring_event(&mut self, event_code: u8, part_idx: u8) {
+        let idx = (self.damage_event_cursor as usize) % self.damage_event_ring.len();
+        self.damage_event_ring[idx] = (event_code, part_idx);
+        self.damage_event_cursor = ((idx + 1) % self.damage_event_ring.len()) as u8;
+    }
+
+    /// Recomputes aggregate `windshield_damage` in `[0.0, 1.0]` from `windshield_4` + `windshield_5`.
+    pub fn sync_windshield_damage_from_segments(&mut self) {
+        let broken_4 = self.windshield_4.iter().filter(|&&ok| !ok).count();
+        let broken_5 = self.windshield_5.iter().filter(|&&ok| !ok).count();
+        let frac = (broken_4 + broken_5) as f32 / 9.0;
+        self.windshield_damage = self.windshield_damage.max(frac).clamp(0.0, 1.0);
+    }
+
+    /// Recomputes `headlight_damage[0..2]` from front bulb (`lamp_banks[0]`) and front glass
+    /// (`lamp_banks[1]`) states.
+    pub fn sync_headlight_damage_from_lamps(&mut self) {
+        for side in 0..2 {
+            let bulb_dead = !self.lamp_banks[0][side];
+            let glass_broken = !self.lamp_banks[1][side];
+            let level = match (bulb_dead, glass_broken) {
+                (true, _) => 1.0,
+                (false, true) => 0.6,
+                (false, false) => 0.0,
+            };
+            self.headlight_damage[side] = self.headlight_damage[side].max(level).clamp(0.0, 1.0);
+        }
     }
 
     /// Accumulates plastic deformation in zone `zone` (`1..64`) per `RBR!0x004edee0`:
@@ -222,6 +374,9 @@ impl VehicleDamageState {
             return false;
         }
         let clamped = level.clamp(0.0, 1.0);
+        if clamped > self.deform_raw[zone] {
+            self.deform_raw[zone] = clamped;
+        }
         if clamped > self.deform_zones[zone] + 1e-4 {
             self.deform_zones[zone] = clamped;
             self.deform_revision = self.deform_revision.wrapping_add(1);
@@ -278,8 +433,14 @@ impl VehicleDamageState {
     pub fn apply_to_rpl_damage_snapshot(&self, snap: &mut RplDamageSnapshot) {
         let unit = |v: f32, def: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { def };
 
-        for (zone, &d) in snap.zones.iter_mut().zip(self.deform_zones.iter()) {
-            zone[1] = unit(d, 0.0);
+        for (idx, zone) in snap.zones.iter_mut().enumerate() {
+            let raw = self.deform_raw[idx];
+            let clamped = unit(self.deform_zones[idx], 0.0);
+            zone[1] = if raw.is_finite() && raw > clamped {
+                raw
+            } else {
+                clamped
+            };
         }
         for (cyl, &d) in snap
             .engine
@@ -291,16 +452,16 @@ impl VehicleDamageState {
         }
         snap.engine.oil_level = unit(self.oil_level, 1.0);
         let eh = unit(self.engine_health, 1.0);
-        snap.engine.oil_pump_health = eh;
+        snap.engine.oil_pump_health = unit(self.oil_pump_health, 1.0).min(eh);
         snap.engine.aux_health = eh;
-        snap.engine.oil_cooler_damage = unit(self.oil_sump_damage, 0.0);
+        snap.engine.oil_cooler_damage = unit(self.oil_sump_damage.max(self.oil_cooler_damage), 0.0);
         snap.engine.radiator_damage = unit(self.radiator_damage, 0.0);
         snap.engine.water_pump_intact = u32::from(self.water_pump_intact);
         let td = unit(self.turbo_damage, 0.0);
         snap.engine.turbo_boost_damage = td;
         snap.engine.turbo_oil_damage = td;
-        snap.engine.turbo_hosing_damage = td;
-        snap.engine.engine_alive = u32::from(!self.hydrolocked && self.is_engine_alive());
+        snap.engine.turbo_hosing_damage = unit(self.turbo_hosing_damage, 0.0).max(td);
+        snap.engine.engine_alive = u32::from(self.engine_alive && !self.hydrolocked && self.is_engine_alive());
 
         for c in 0..4 {
             snap.wheels[c][0] = unit(self.top_mount_damage[c], 0.0);
@@ -337,30 +498,65 @@ impl VehicleDamageState {
         snap.hinged_panels[3][0] = u32::from(ex_st < 2);
         snap.hinged_panels[3][1] = u32::from(ex_st == 0);
 
-        let broken_ws = (unit(self.windshield_damage, 0.0) * 9.0).round() as usize;
-        for (i, slot) in snap.windshield.iter_mut().enumerate() {
-            *slot = u32::from(i >= broken_ws);
+        let any_explicit_ws = self.windshield_5.iter().any(|&ok| !ok)
+            || self.windshield_4.iter().any(|&ok| !ok);
+        if any_explicit_ws {
+            for (i, &ok) in self.windshield_5.iter().enumerate() {
+                snap.windshield[i] = u32::from(ok);
+            }
+            for (i, &ok) in self.windshield_4.iter().enumerate() {
+                snap.windshield[5 + i] = u32::from(ok);
+            }
+        } else {
+            let broken_ws = (unit(self.windshield_damage, 0.0) * 9.0).round() as usize;
+            for (i, slot) in snap.windshield.iter_mut().enumerate() {
+                *slot = u32::from(i >= broken_ws);
+            }
         }
 
         snap.drivetrain.clutch_health = unit(self.clutch_health, 1.0);
         let gb = unit(self.gearbox_health, 1.0);
+        let gb_oil = unit(self.gearbox_oil_health, 1.0);
         let any_per_gear = self.gear_health.iter().any(|&h| h.is_finite() && h < 0.9999);
         if any_per_gear {
             for (dst, &src) in snap.drivetrain.gear_health.iter_mut().zip(self.gear_health.iter()) {
                 *dst = unit(src, 1.0);
             }
+            snap.drivetrain.gearbox_oil_health = gb_oil;
         } else {
             snap.drivetrain.gear_health = [gb; 10];
-            snap.drivetrain.gearbox_oil_health = gb;
+            snap.drivetrain.gearbox_oil_health = gb_oil.min(gb);
         }
+        for (i, &ok) in self.diff_intact.iter().enumerate() {
+            snap.drivetrain.diffs[i].0 = u32::from(ok);
+        }
+        for (i, &ok) in self.driveshaft_intact.iter().enumerate() {
+            snap.drivetrain.corner_brakes_shafts[i][2] = u32::from(ok);
+        }
+        snap.drivetrain.gear_actuator_intact = u32::from(self.gear_actuator_intact);
+        snap.drivetrain.starter_intact = u32::from(self.starter_intact);
+        snap.drivetrain.brake_circuit_intact = u32::from(self.brake_circuit_intact);
+        snap.drivetrain.battery_health = unit(self.battery_health, 1.0);
         snap.drivetrain.hydraulics_intact = u32::from(self.hydraulics_intact);
+        snap.electrical_intact = u32::from(self.electrical_intact);
+        snap.damage_rng_seed = self.damage_rng_seed;
+        snap.damage_difficulty = u32::from(self.damage_difficulty.min(3));
+        snap.damage_scale = crate::damage_graph::DamageDifficulty::from_u8(self.damage_difficulty).damage_scale();
 
-        let left_intact = u32::from(unit(self.headlight_damage[0], 0.0) < 0.5);
-        let right_intact = u32::from(unit(self.headlight_damage[1], 0.0) < 0.5);
+        let left_intact = u32::from(
+            self.lamp_banks[0][0] && self.lamp_banks[1][0] && unit(self.headlight_damage[0], 0.0) < 0.5,
+        );
+        let right_intact = u32::from(
+            self.lamp_banks[0][1] && self.lamp_banks[1][1] && unit(self.headlight_damage[1], 0.0) < 0.5,
+        );
         snap.lights[0] = left_intact;
         snap.lights[1] = left_intact;
         snap.lights[2] = right_intact;
         snap.lights[3] = right_intact;
+        for bank in 0..6 {
+            snap.lights[4 + bank * 2] = u32::from(self.lamp_banks[bank][0]);
+            snap.lights[4 + bank * 2 + 1] = u32::from(self.lamp_banks[bank][1]);
+        }
     }
 
     /// Converts this [`VehicleDamageState`] into a full 1,996-byte retail [`RplDamageSnapshot`].
@@ -378,10 +574,17 @@ impl VehicleDamageState {
     pub fn from_rpl_damage_snapshot(snap: &RplDamageSnapshot) -> Self {
         let unit = |v: f32, def: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { def };
 
+        let mut deform_raw = [0.0f32; 64];
         let mut deform_zones = [0.0f32; 64];
         let mut any_deform = false;
-        for (dst, zone) in deform_zones.iter_mut().zip(snap.zones.iter()) {
-            let v = unit(zone[1], 0.0);
+        for ((raw_dst, dst), zone) in deform_raw
+            .iter_mut()
+            .zip(deform_zones.iter_mut())
+            .zip(snap.zones.iter())
+        {
+            let r = if zone[1].is_finite() { zone[1].max(0.0) } else { 0.0 };
+            let v = r.clamp(0.0, 1.0);
+            *raw_dst = r;
             *dst = v;
             if v > 0.0 {
                 any_deform = true;
@@ -396,17 +599,20 @@ impl VehicleDamageState {
             *dst = unit(cyl[3], 0.0);
         }
         let oil_level = unit(snap.engine.oil_level, 1.0);
-        let engine_health = unit(snap.engine.oil_pump_health, 1.0)
-            .min(unit(snap.engine.aux_health, 1.0));
-        let oil_sump_damage = unit(snap.engine.oil_cooler_damage, 0.0);
+        let oil_pump_health = unit(snap.engine.oil_pump_health, 1.0);
+        let engine_health = unit(snap.engine.aux_health, 1.0).min(oil_pump_health);
+        let oil_cooler_damage = unit(snap.engine.oil_cooler_damage, 0.0);
+        let oil_sump_damage = oil_cooler_damage;
         let radiator_damage = unit(snap.engine.radiator_damage, 0.0);
+        let turbo_hosing_damage = unit(snap.engine.turbo_hosing_damage, 0.0);
         let turbo_damage = unit(snap.engine.turbo_boost_damage, 0.0)
             .max(unit(snap.engine.turbo_oil_damage, 0.0))
-            .max(unit(snap.engine.turbo_hosing_damage, 0.0));
+            .max(turbo_hosing_damage);
         let dead_by_other = engine_health < 0.101
             || oil_level < 0.10
             || cylinder_damage.iter().filter(|&&d| d > 0.7).count() >= 3;
-        let hydrolocked = snap.engine.engine_alive == 0 && !dead_by_other;
+        let engine_alive = snap.engine.engine_alive != 0;
+        let hydrolocked = !engine_alive && !dead_by_other;
 
         let clutch_health = unit(snap.drivetrain.clutch_health, 1.0);
         let mut gear_health = [1.0f32; 10];
@@ -416,8 +622,17 @@ impl VehicleDamageState {
             *dst = v;
             min_gear = min_gear.min(v);
         }
-        let gearbox_health = min_gear.min(unit(snap.drivetrain.gearbox_oil_health, 1.0));
+        let gearbox_oil_health = unit(snap.drivetrain.gearbox_oil_health, 1.0);
+        let gearbox_health = min_gear.min(gearbox_oil_health);
         let hydraulics_intact = snap.drivetrain.hydraulics_intact != 0;
+        let gear_actuator_intact = snap.drivetrain.gear_actuator_intact != 0;
+        let starter_intact = snap.drivetrain.starter_intact != 0;
+        let brake_circuit_intact = snap.drivetrain.brake_circuit_intact != 0;
+        let battery_health = unit(snap.drivetrain.battery_health, 1.0);
+        let diff_intact = std::array::from_fn(|i| snap.drivetrain.diffs[i].0 != 0);
+        let driveshaft_intact =
+            std::array::from_fn(|i| snap.drivetrain.corner_brakes_shafts[i][2] != 0);
+        let electrical_intact = snap.electrical_intact != 0;
 
         let mut damper_fade = [0.0f32; 4];
         let mut top_mount_damage = [0.0f32; 4];
@@ -460,6 +675,8 @@ impl VehicleDamageState {
 
         let broken_ws = snap.windshield.iter().filter(|&&v| v == 0).count();
         let windshield_damage = (broken_ws as f32 / 9.0).clamp(0.0, 1.0);
+        let windshield_5 = std::array::from_fn(|i| snap.windshield[i] != 0);
+        let windshield_4 = std::array::from_fn(|i| snap.windshield[5 + i] != 0);
 
         let left_broken = [snap.lights[0], snap.lights[1]]
             .iter()
@@ -469,6 +686,12 @@ impl VehicleDamageState {
             .iter()
             .filter(|&&v| v == 0)
             .count();
+        let lamp_banks: [[bool; 2]; 6] = std::array::from_fn(|bank| {
+            [
+                snap.lights[4 + bank * 2] != 0,
+                snap.lights[4 + bank * 2 + 1] != 0,
+            ]
+        });
 
         Self {
             engine_health,
@@ -482,7 +705,22 @@ impl VehicleDamageState {
             gear_health,
             hydraulics_intact,
             water_pump_intact: snap.engine.water_pump_intact != 0,
-            starter_health: 1.0,
+            gear_actuator_intact,
+            starter_intact,
+            brake_circuit_intact,
+            gearbox_oil_health,
+            battery_health,
+            oil_pump_health,
+            oil_cooler_damage,
+            turbo_hosing_damage,
+            engine_alive,
+            diff_intact,
+            driveshaft_intact,
+            electrical_intact,
+            lamp_banks,
+            windshield_4,
+            windshield_5,
+            starter_health: if starter_intact { 1.0 } else { 0.0 },
             hydrolocked,
             aero_front_damage,
             aero_rear_damage,
@@ -492,12 +730,16 @@ impl VehicleDamageState {
             wheel_axial_damage,
             hub_damage,
             rim_quadrant_damage: [[0.0; 4]; 4],
+            deform_raw,
             deform_zones,
             deform_revision: u32::from(any_deform),
             panel_detached,
             panel_state,
             windshield_damage,
             headlight_damage: [left_broken as f32 * 0.5, right_broken as f32 * 0.5],
+            damage_rng_seed: snap.damage_rng_seed,
+            damage_difficulty: snap.damage_difficulty.min(3) as u8,
+            ..Self::default()
         }
     }
     /// Exact NGP 7.5 engine power multiplier from cylinder & block health (`NGP.dll!0x1004c830`).
@@ -852,25 +1094,36 @@ impl VehicleDamageState {
         match channel {
             RepairChannel::EngineBlock => {
                 self.engine_health = 1.0;
+                self.engine_alive = true;
+                self.engine_fire_triggered = false;
                 self.cylinder_damage = [0.0; 4];
                 self.hydrolocked = false;
+                self.electrical_intact = true;
             }
             RepairChannel::Cylinder(idx) => {
                 self.cylinder_damage[idx] = 0.0;
             }
             RepairChannel::Turbo => {
                 self.turbo_damage = 0.0;
+                self.turbo_hosing_damage = 0.0;
             }
             RepairChannel::OilSystem => {
                 self.oil_sump_damage = 0.0;
+                self.oil_cooler_damage = 0.0;
+                self.oil_pump_health = 1.0;
                 self.oil_level = 1.0;
             }
             RepairChannel::Radiator => {
                 self.radiator_damage = 0.0;
+                self.water_pump_intact = true;
             }
             RepairChannel::Gearbox => {
                 self.gearbox_health = 1.0;
+                self.gearbox_oil_health = 1.0;
                 self.gear_health = [1.0; 10];
+                self.gear_actuator_intact = true;
+                self.diff_intact = [true; 3];
+                self.driveshaft_intact = [true; 4];
                 self.hydraulics_intact = true;
             }
             RepairChannel::Clutch => {
@@ -878,6 +1131,9 @@ impl VehicleDamageState {
             }
             RepairChannel::Starter => {
                 self.starter_health = 1.0;
+                self.starter_intact = true;
+                self.battery_health = 1.0;
+                self.electrical_intact = true;
             }
             RepairChannel::Damper(wi) => {
                 self.damper_fade[wi] = 0.0;
@@ -918,13 +1174,19 @@ impl VehicleDamageState {
             }
             RepairChannel::Windshield => {
                 self.windshield_damage = 0.0;
+                self.windshield_4 = [true; 4];
+                self.windshield_5 = [true; 5];
             }
             RepairChannel::Headlights => {
                 self.headlight_damage = [0.0; 2];
+                self.lamp_banks = [[true; 2]; 6];
+                self.electrical_intact = true;
             }
             RepairChannel::Bodywork => {
+                self.deform_raw = [0.0; 64];
                 self.deform_zones = [0.0; 64];
                 self.deform_revision = self.deform_revision.wrapping_add(1);
+                self.brake_circuit_intact = true;
             }
         }
     }
@@ -4473,6 +4735,7 @@ mod rpl_damage_snapshot_tests {
             panel_state: [2, 1, 0, 2, 2, 1, 2],
             windshield_damage: 5.0 / 9.0,
             headlight_damage: [1.0, 0.0],
+            ..VehicleDamageState::default()
         };
         dmg.deform_zones[3] = 0.65;
         dmg.deform_zones[42] = 0.91;

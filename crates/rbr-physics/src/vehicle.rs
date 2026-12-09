@@ -13,7 +13,7 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use crate::body_collision::{
     DynamicPropBody, step_chassis_collision_with_toi, step_dynamic_props,
 };
-use crate::car_config::CarPhysicsConfig;
+use crate::car_config::{CarPhysicsConfig, HingedBodyConfig, HingedStopSpringConfig};
 use crate::collision::StageCollision;
 use crate::drivetrain::{
     ClutchBiteMode, NGP_REF_AIR_DENSITY, PowertrainState, PowertrainStepInput, VehicleDamageState,
@@ -181,7 +181,11 @@ pub struct WheelState {
     /// Hub vertical displacement relative to static 1G ride height (m; positive = wheel moves up into arch).
     pub visual_jounce_z: f32,
     /// Solved 3D wheel hub position in vehicle frame `_VF` (`+X` left, `-Y` forward, `+Z` up, m).
+    /// Wheel hub position in car `_VF` space (pure physics suspension geometry; `RBR!0x0053b900`).
     pub hub_local_phys: Vec3,
+    /// Visual wheel hub position in car `_VF` space with `vecPosOffset_NGP` applied (`.z = 0.0`;
+    /// `ngp_dll:0x1005f770`, `0x10041fe0`). Never feeds back into physics forces or raycasts.
+    pub visual_hub_pos_vf: Vec3,
     /// Road-wheel steering angle around car `+Z` (radians; positive turns left).
     pub steer_angle: f32,
     /// Dynamic wheel camber angle relative to chassis (radians; negative = top tilted inward).
@@ -237,8 +241,12 @@ pub struct WheelState {
     pub aligning_torque_mz: f32,
     /// Loose-soil sinkage depth under this tyre (m; `0.0` on solid tarmac).
     pub sink_depth_m: f32,
-    /// Contact point in physics RH Z-up world space.
+    /// Contact point in physics RH Z-up world space (pure suspension contact; never shifted).
     pub contact_point_phys: Vec3,
+    /// Visual contact point in physics RH Z-up world space for skidmarks and tyre spray, offset by
+    /// `rot * (vecPosOffset_NGP.x - HubOffset * WishboneSign, vecPosOffset_NGP.y, 0.0)`
+    /// (`ngp_dll:0x1005f920`).
+    pub visual_contact_point_phys: Vec3,
     /// Contact surface normal in physics RH Z-up world space.
     pub contact_normal_phys: Vec3,
     pub slip_ratio: f32,
@@ -257,6 +265,7 @@ impl Default for WheelState {
             compression_vel: 0.0,
             visual_jounce_z: 0.0,
             hub_local_phys: Vec3::ZERO,
+            visual_hub_pos_vf: Vec3::ZERO,
             steer_angle: 0.0,
             camber_angle: 0.0,
             spin_angle: 0.0,
@@ -290,6 +299,7 @@ impl Default for WheelState {
             aligning_torque_mz: 0.0,
             sink_depth_m: 0.0,
             contact_point_phys: Vec3::ZERO,
+            visual_contact_point_phys: Vec3::ZERO,
             contact_normal_phys: Vec3::Z,
             slip_ratio: 0.0,
             slip_angle: 0.0,
@@ -384,6 +394,13 @@ pub struct VehicleState {
     pub car_mud_amount: f32,
     /// Mechanical, powertrain, aero, and damper damage state (`NGP!0x1004c830`, `0x100470f0`).
     pub damage: VehicleDamageState,
+    /// Composite retail mechanical drivability predicate (`rbr_sse_non4gb:0x004e9bc6`):
+    /// `CCarDamageHandler::IsCarDrivable (0x004ec0d0) && CDrive::IsDrivable (0x00504840) && CEngine::IsAlive (0x0050ecf0)`.
+    /// Defaults to `true` on synthetic [`VehicleState::default()`] so stationary tests don't falsely retire.
+    pub is_mechanically_drivable: bool,
+    /// Number of wheels currently grounded (`0..=4`; `rbr_sse_non4gb:0x004ea577` `< 3` grounded timer).
+    /// Defaults to `4` on synthetic [`VehicleState::default()`].
+    pub wheels_grounded_count: u8,
     /// Per-panel loose/flapping angular deflection in radians (`RBR!0x00521d90`, `0x0051f350`)
     /// when `damage.panel_state[i] == 1` (`0.0` when attached or detached).
     pub panel_loose_angle_rad: [f32; 7],
@@ -483,6 +500,8 @@ impl Default for VehicleState {
             road_wetness: 0.0,
             car_mud_amount: 0.0,
             damage: VehicleDamageState::default(),
+            is_mechanically_drivable: true,
+            wheels_grounded_count: 4,
             panel_loose_angle_rad: [0.0; 7],
             panel_loose_vel_rads: [0.0; 7],
             body_contact_count: 0,
@@ -623,6 +642,9 @@ pub struct VehicleSnapshot {
     pub wiper_phase: f32,
     pub wiper_moving_up: bool,
     pub spare_wheels_remaining: u8,
+    pub hinged_angle_rad: [f32; 4],
+    pub hinged_vel_rads: [f32; 4],
+    pub hinged_spring_pos: [f32; 4],
 }
 
 /// Persistent per-wheel 8-sector tyre tread wear and brake pad wear carried across consecutive
@@ -739,6 +761,11 @@ pub struct VehicleSim {
     /// Per-panel post-loosen cooldown (`0.25 s`) preventing a single multi-zone or multi-substep
     /// moderate collision from immediately escalating `0 -> 1 -> 2` (`RBR!0x004ed200`).
     panel_loosen_cooldown_s: [f32; 7],
+    /// Exact 1-DOF `CHingedRigidBody` state `[0=DoorLeft, 1=DoorRight, 2=Bonnet, 3=Exhaust]`
+    /// (`rbr_sse_non4gb:0x0051cf10..0x0051f950`).
+    hinged_angle_rad: [f32; 4],
+    hinged_vel_rads: [f32; 4],
+    hinged_spring_pos: [f32; 4],
     next_dynamic_prop_id: u32,
     headlights_on: bool,
     wiper_active: bool,
@@ -775,6 +802,9 @@ impl VehicleSim {
             ts
         });
         let powertrain = PowertrainState::new(&config);
+        let hinged_angle_rad = std::array::from_fn(|i| config.hinged_bodies[i].default_angle);
+        let hinged_spring_pos =
+            std::array::from_fn(|i| config.hinged_bodies[i].stop_spring.position);
         let mut sim = Self {
             config,
             tyre,
@@ -795,6 +825,9 @@ impl VehicleSim {
             knocked_props: BTreeSet::new(),
             dynamic_props: Vec::new(),
             panel_loosen_cooldown_s: [0.0; 7],
+            hinged_angle_rad,
+            hinged_vel_rads: [0.0; 4],
+            hinged_spring_pos,
             next_dynamic_prop_id: 1,
             headlights_on: false,
             wiper_active: false,
@@ -986,6 +1019,11 @@ impl VehicleSim {
         self.state.panel_loose_angle_rad = [0.0; 7];
         self.state.panel_loose_vel_rads = [0.0; 7];
         self.panel_loosen_cooldown_s = [0.0; 7];
+        for i in 0..4 {
+            self.hinged_angle_rad[i] = self.config.hinged_bodies[i].default_angle;
+            self.hinged_vel_rads[i] = 0.0;
+            self.hinged_spring_pos[i] = self.config.hinged_bodies[i].stop_spring.position;
+        }
         self.state.oil_level = damage.oil_level;
         self.state.gearbox_health = damage.gearbox_health;
         self.state.hydrolocked = damage.hydrolocked;
@@ -1017,6 +1055,77 @@ impl VehicleSim {
         self.state.water_intake_load = self.powertrain.water_intake_load;
         self.state.stalled = self.powertrain.stalled;
         self.state.starter_active = self.powertrain.starter_active;
+        self.state.is_mechanically_drivable = self.is_mechanically_drivable();
+    }
+
+    /// Exact retail `CEngine::IsRunning` (`rbr_sse_non4gb:0x0050e980`: `omega > 40.0 rad/s`, ~382 RPM).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0050e980
+    #[must_use]
+    pub fn is_engine_running(&self) -> bool {
+        self.powertrain.engine_omega > 40.0
+    }
+
+    /// Exact retail `CEngine::IsAlive` (`rbr_sse_non4gb:0x0050ecf0` + NGP `data_patch` at
+    /// `0x0050ecfe -> 0.375 * idle_omega`):
+    /// `engine_omega > thresh || (oil_pump_health >= 0.10 && oil_level >= 0.10 && blown_cyls < 3)`
+    /// (plus `engine_alive`, `!hydrolocked`, `engine_health >= 0.101`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0050ecf0, ngp_dll:0x1004b9d0
+    #[must_use]
+    pub fn is_engine_alive(&self) -> bool {
+        let dmg = &self.state.damage;
+        if dmg.hydrolocked || !dmg.engine_alive || dmg.engine_health < 0.101 {
+            return false;
+        }
+        let idle_omega = self.config.engine.idle_rpm * crate::drivetrain::RAD_PER_SEC_PER_RPM;
+        let omega_thresh = if self.config.engine.is_ngp_engine {
+            0.375 * idle_omega
+        } else {
+            40.0
+        };
+        let blown_cyls = dmg.cylinder_damage.iter().filter(|&&d| d > 0.70).count();
+        self.powertrain.engine_omega > omega_thresh
+            || (dmg.oil_pump_health >= 0.10 && dmg.oil_level >= 0.10 && blown_cyls < 3)
+    }
+
+    /// Exact retail `CDrive::IsDrivable` (`rbr_sse_non4gb:0x00504840`, NGP `exe_ref` `0x100496e0`):
+    /// - At least one forward gear (`2..num_gears`) has `gear_health > 0.20`
+    /// - `gear_actuator_intact == true`
+    /// - `is_engine_running() || (battery_health >= 0.50 && starter_intact)`
+    /// - `clutch_health >= 0.20`
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00504840, ngp_dll:0x100496e0
+    #[must_use]
+    pub fn is_drive_drivable(&self) -> bool {
+        let dmg = &self.state.damage;
+        let num_gears = self
+            .config
+            .drive
+            .gear_ratios
+            .len()
+            .min(dmg.gear_health.len());
+        let has_forward_gear = (2..num_gears).any(|g| dmg.gear_health[g] > 0.20);
+        let engine_or_crank =
+            self.is_engine_running() || (dmg.battery_health >= 0.50 && dmg.starter_intact);
+        has_forward_gear && dmg.gear_actuator_intact && engine_or_crank && dmg.clutch_health >= 0.20
+    }
+
+    /// Composite retail mechanical drivability check evaluated inside
+    /// `CCar::CheckRetirementAndCallForHelp` (`rbr_sse_non4gb:0x004e9bc6`):
+    /// `CCarDamageHandler::IsCarDrivable && CDrive::IsDrivable && CEngine::IsAlive`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004e9af0, rbr_sse_non4gb:0x004ec0d0, rbr_sse_non4gb:0x00504840, rbr_sse_non4gb:0x0050ecf0
+    #[must_use]
+    pub fn is_mechanically_drivable(&self) -> bool {
+        self.state.damage.is_car_drivable() && self.is_drive_drivable() && self.is_engine_alive()
+    }
+
+    /// Current 1-DOF hinged panel angles `(DoorLeft, DoorRight, Bonnet, Exhaust)` in radians
+    /// (`rbr_sse_non4gb:0x0051f950`).
+    #[must_use]
+    pub const fn hinged_angles_rad(&self) -> [f32; 4] {
+        self.hinged_angle_rad
     }
 
     /// Set of knocked-down trackside / BTB prop IDs for hiding static scene meshes once dynamic
@@ -1196,6 +1305,9 @@ impl VehicleSim {
             wiper_phase: self.wiper_phase,
             wiper_moving_up: self.wiper_moving_up,
             spare_wheels_remaining: self.spare_wheels_remaining,
+            hinged_angle_rad: self.hinged_angle_rad,
+            hinged_vel_rads: self.hinged_vel_rads,
+            hinged_spring_pos: self.hinged_spring_pos,
         }
     }
 
@@ -1264,6 +1376,9 @@ impl VehicleSim {
         self.wiper_moving_up = snap.wiper_moving_up;
         self.wiper_stroke_event = None;
         self.spare_wheels_remaining = snap.spare_wheels_remaining;
+        self.hinged_angle_rad = snap.hinged_angle_rad;
+        self.hinged_vel_rads = snap.hinged_vel_rads;
+        self.hinged_spring_pos = snap.hinged_spring_pos;
     }
 
     /// Updates the Stage A/B simulation fidelity mode (default `AuthenticNgp75`, preserved across
@@ -1386,6 +1501,11 @@ impl VehicleSim {
 
         if reset_sim_time {
             self.panel_loosen_cooldown_s = [0.0; 7];
+            for i in 0..4 {
+                self.hinged_angle_rad[i] = self.config.hinged_bodies[i].default_angle;
+                self.hinged_vel_rads[i] = 0.0;
+                self.hinged_spring_pos[i] = self.config.hinged_bodies[i].stop_spring.position;
+            }
             let preserved_bite_mode = self.powertrain.clutch_bite_mode;
             let preserved_bite_thresh = self.powertrain.clutch_bite_threshold;
             self.powertrain = PowertrainState::new(&self.config);
@@ -1522,6 +1642,8 @@ impl VehicleSim {
             total_impact_impulse_ns: preserved_total_impulse,
             broken_props_count: preserved_broken_props,
             damage: target_damage,
+            is_mechanically_drivable: true,
+            wheels_grounded_count: 4,
             headlights_on: self.headlights_on,
             wiper_active: self.wiper_active,
             wiper_angle_rad: 0.5 * (1.0 - self.wiper_phase.cos()) * 1.10,
@@ -2435,6 +2557,9 @@ impl VehicleSim {
             wstate.steer_angle = steer_angle;
             wstate.camber_angle = camber_angle;
             wstate.hub_local_phys = hub_vf;
+            // Exact `ngp_dll:0x1005f770` & `0x10041fe0`: visual hub offset adds `(x, y, 0.0)`
+            // directly in car-local `_VF` frame with NO rotation and NO effect on physics!
+            wstate.visual_hub_pos_vf = hub_vf + wcfg.visual_pos_offset_ngp_vf;
             wstate.compression = comp_now;
             wstate.compression_ratio = (comp_now / wcfg.max_travel.max(0.05)).clamp(0.0, 1.5);
             wstate.compression_vel = -v_next;
@@ -2540,6 +2665,15 @@ impl VehicleSim {
                 wstate.aligning_torque_mz = tf.aligning_torque_mz;
                 wstate.sink_depth_m = tf.sink_depth_m;
                 wstate.contact_point_phys = hit.position;
+                // Exact `ngp_dll:0x1005f920` (`CSigWheelContact::Emit`): zero `.z`, subtract
+                // `HubOffset * WishboneSign` from `.x`, transform local offset into world space.
+                let vis_off = wcfg.visual_pos_offset_ngp_vf;
+                let contact_off_vf = Vec3::new(
+                    vis_off.x - wcfg.strut.hub_offset * wcfg.strut.wishbone_sign,
+                    vis_off.y,
+                    0.0,
+                );
+                wstate.visual_contact_point_phys = hit.position + rot * contact_off_vf;
                 wstate.contact_normal_phys = hit.normal;
                 wstate.slip_ratio = tf.slip_ratio;
                 wstate.slip_angle = tf.slip_angle;
@@ -2787,18 +2921,118 @@ impl VehicleSim {
             }
         }
         step_dynamic_props(&mut self.dynamic_props, stage, dt);
-        // Step retail 2-stage loose/flapping panels (`RBR!0x00521d90`/`0x00521740` mounted
-        // spring-damper tether `k=-1000, c=-10`; `RBR!0x0051f350` hinged panel wind/inertia
-        // flapping that snaps off `1 -> 2` when hinge reaction impulse exceeds `2000.0`).
+        // Step retail 1-DOF hinged panels (`CHingedRigidBody` `rbr_sse_non4gb:0x0051cf10..0x0051f950`)
+        // and loose mounted panels (`CMountedRigidBody` `0x00521740`/`0x00521d90`).
         {
             let local_vel = new_rot.conjugate() * self.state.linear_vel_phys;
             let fwd_spd = (-local_vel.y).max(0.0);
             let local_accel = new_rot.conjugate() * (total_force / safe_mass);
+            let local_omega = new_rot.conjugate() * self.state.angular_vel_phys;
+            let local_alpha = new_rot.conjugate()
+                * (total_torque * self.config.inertia_diag.recip());
             let lat_accel = local_accel.x;
-            // `total_force` already includes `safe_mass * gravity_z`, so `local_accel.z` is true
-            // net vertical acceleration (`0.0` at rest on flat ground, `-9.81` in freefall).
             let vert_jolt = local_accel.z.clamp(-40.0, 40.0);
-            for panel in rbr_formats::sgc::SgcDetachablePanelKind::ALL {
+            let (_, _, air_density) = crate::drivetrain::isa_atmosphere(self.state.cog_pos_phys.z);
+
+            // 1. Exact 1-DOF `CHingedRigidBody` EOM for `[0=DoorLeft, 1=DoorRight, 2=Bonnet, 3=Exhaust]`.
+            const HINGED_PANELS: [(usize, rbr_formats::sgc::SgcDetachablePanelKind); 4] = [
+                (0, rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft),
+                (1, rbr_formats::sgc::SgcDetachablePanelKind::DoorRight),
+                (2, rbr_formats::sgc::SgcDetachablePanelKind::Bonnet),
+                (3, rbr_formats::sgc::SgcDetachablePanelKind::Exhaust),
+            ];
+            for (hi, panel) in HINGED_PANELS {
+                let pi = panel.index();
+                let p_state = self.state.damage.panel_state(panel);
+                let hcfg = self.config.hinged_bodies[hi];
+                let active_1dof = p_state == 1 || (p_state == 0 && hcfg.unlocked);
+                if !active_1dof {
+                    self.hinged_angle_rad[hi] = hcfg.default_angle;
+                    self.hinged_vel_rads[hi] = 0.0;
+                    self.hinged_spring_pos[hi] = hcfg.stop_spring.position;
+                    self.state.panel_loose_angle_rad[pi] = 0.0;
+                    self.state.panel_loose_vel_rads[pi] = 0.0;
+                    continue;
+                }
+                let mut angle = self.hinged_angle_rad[hi];
+                let mut vel = self.hinged_vel_rads[hi];
+                let mut sp_pos = self.hinged_spring_pos[hi];
+                let open_mag = (hcfg.default_angle - angle).abs();
+                let reaction_imp = if p_state == 1 && open_mag > 1.0 {
+                    match panel {
+                        rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => {
+                            fwd_spd * fwd_spd * 1.4 + col_report.peak_impulse_ns * 0.45
+                        }
+                        rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft
+                        | rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
+                            lat_accel.abs() * 140.0
+                                + fwd_spd * 18.0
+                                + col_report.peak_impulse_ns * 0.5
+                        }
+                        _ => col_report.peak_impulse_ns * 0.5,
+                    }
+                } else {
+                    0.0
+                };
+                let broke = step_hinged_panel_1dof(
+                    &hcfg,
+                    &mut angle,
+                    &mut vel,
+                    &mut sp_pos,
+                    local_vel,
+                    local_accel,
+                    local_omega,
+                    local_alpha,
+                    new_rot,
+                    air_density,
+                    reaction_imp,
+                    dt,
+                );
+                self.hinged_angle_rad[hi] = if angle.is_finite() { angle } else { hcfg.default_angle };
+                self.hinged_vel_rads[hi] = if vel.is_finite() { vel } else { 0.0 };
+                self.hinged_spring_pos[hi] = if sp_pos.is_finite() {
+                    sp_pos
+                } else {
+                    hcfg.stop_spring.position
+                };
+                if broke && p_state == 1 {
+                    self.state.damage.set_panel_state(panel, 2);
+                    self.state.panel_loose_angle_rad[pi] = 0.0;
+                    self.state.panel_loose_vel_rads[pi] = 0.0;
+                    let id = self.next_dynamic_prop_id;
+                    self.next_dynamic_prop_id = self.next_dynamic_prop_id.wrapping_add(1);
+                    crate::body_collision::push_dynamic_prop(
+                        &mut self.dynamic_props,
+                        DynamicPropBody::new_detached_panel(
+                            id,
+                            panel,
+                            self.state.car_origin_phys,
+                            self.state.cog_pos_phys,
+                            new_rot,
+                            self.state.linear_vel_phys,
+                            self.state.angular_vel_phys,
+                            &self.config.chassis,
+                        ),
+                    );
+                    continue;
+                }
+                if p_state == 1 {
+                    // Publish positive opening deflection (`default_angle - angle`) for `.sgc` pivot rendering.
+                    let disp = hcfg.default_angle - self.hinged_angle_rad[hi];
+                    self.state.panel_loose_angle_rad[pi] = if disp.is_finite() { disp } else { 0.0 };
+                    self.state.panel_loose_vel_rads[pi] = -self.hinged_vel_rads[hi];
+                } else {
+                    self.state.panel_loose_angle_rad[pi] = 0.0;
+                    self.state.panel_loose_vel_rads[pi] = 0.0;
+                }
+            }
+
+            // 2. Mounted panels (`CAR_BUMPER_F`, `CAR_BUMPER_B`, `CAR_WING`, `0x00521740`/`0x00521d90`).
+            for (mi, panel) in [
+                (0, rbr_formats::sgc::SgcDetachablePanelKind::FrontBumper),
+                (1, rbr_formats::sgc::SgcDetachablePanelKind::RearBumper),
+                (2, rbr_formats::sgc::SgcDetachablePanelKind::RearWing),
+            ] {
                 let pi = panel.index();
                 if self.state.damage.panel_state(panel) != 1 {
                     self.state.panel_loose_angle_rad[pi] = 0.0;
@@ -2807,89 +3041,13 @@ impl VehicleSim {
                 }
                 let mut angle = self.state.panel_loose_angle_rad[pi];
                 let mut vel = self.state.panel_loose_vel_rads[pi];
-                match panel {
-                    rbr_formats::sgc::SgcDetachablePanelKind::FrontBumper
-                    | rbr_formats::sgc::SgcDetachablePanelKind::RearBumper
-                    | rbr_formats::sgc::SgcDetachablePanelKind::RearWing => {
-                        let sag_rest = 0.14f32;
-                        let excite = vert_jolt * 0.18 + lat_accel * 0.12 + fwd_spd * 0.008;
-                        let accel = (-1000.0 * (angle - sag_rest) - 10.0 * vel) / 25.0 + excite;
-                        vel = (vel + accel * dt).clamp(-12.0, 12.0);
-                        angle = (angle + vel * dt).clamp(-0.35, 0.45);
-                    }
-                    rbr_formats::sgc::SgcDetachablePanelKind::Bonnet => {
-                        let wind_lift = 0.018 * fwd_spd * fwd_spd;
-                        let accel = wind_lift - 18.0 * angle - 3.5 * vel + vert_jolt * 0.25;
-                        vel = (vel + accel * dt).clamp(-16.0, 16.0);
-                        angle = (angle + vel * dt).clamp(0.0, 1.35);
-                        let reaction = (fwd_spd * fwd_spd * 1.4 + col_report.peak_impulse_ns * 0.45)
-                            * if angle > 1.15 { 1.0 } else { 0.0 };
-                        if reaction > 2_000.0 {
-                            self.state.damage.set_panel_state(panel, 2);
-                            self.state.panel_loose_angle_rad[pi] = 0.0;
-                            self.state.panel_loose_vel_rads[pi] = 0.0;
-                            let id = self.next_dynamic_prop_id;
-                            self.next_dynamic_prop_id = self.next_dynamic_prop_id.wrapping_add(1);
-                            crate::body_collision::push_dynamic_prop(
-                                &mut self.dynamic_props,
-                                DynamicPropBody::new_detached_panel(
-                                    id,
-                                    panel,
-                                    self.state.car_origin_phys,
-                                    self.state.cog_pos_phys,
-                                    new_rot,
-                                    self.state.linear_vel_phys,
-                                    self.state.angular_vel_phys,
-                                    &self.config.chassis,
-                                ),
-                            );
-                            continue;
-                        }
-                    }
-                    rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft
-                    | rbr_formats::sgc::SgcDetachablePanelKind::DoorRight => {
-                        let dir = if matches!(panel, rbr_formats::sgc::SgcDetachablePanelKind::DoorLeft)
-                        {
-                            -1.0f32
-                        } else {
-                            1.0f32
-                        };
-                        let drive = (dir * lat_accel * 1.45 + fwd_spd * 0.16).clamp(-18.0, 36.0);
-                        let accel = drive - 16.0 * (angle - 0.12) - 3.5 * vel;
-                        vel = (vel + accel * dt).clamp(-14.0, 14.0);
-                        angle = (angle + vel * dt).clamp(0.0, 1.15);
-                        let reaction = (lat_accel.abs() * 140.0
-                            + fwd_spd * 18.0
-                            + col_report.peak_impulse_ns * 0.5)
-                            * if angle > 1.0 { 1.0 } else { 0.0 };
-                        if reaction > 2_000.0 {
-                            self.state.damage.set_panel_state(panel, 2);
-                            self.state.panel_loose_angle_rad[pi] = 0.0;
-                            self.state.panel_loose_vel_rads[pi] = 0.0;
-                            let id = self.next_dynamic_prop_id;
-                            self.next_dynamic_prop_id = self.next_dynamic_prop_id.wrapping_add(1);
-                            crate::body_collision::push_dynamic_prop(
-                                &mut self.dynamic_props,
-                                DynamicPropBody::new_detached_panel(
-                                    id,
-                                    panel,
-                                    self.state.car_origin_phys,
-                                    self.state.cog_pos_phys,
-                                    new_rot,
-                                    self.state.linear_vel_phys,
-                                    self.state.angular_vel_phys,
-                                    &self.config.chassis,
-                                ),
-                            );
-                            continue;
-                        }
-                    }
-                    rbr_formats::sgc::SgcDetachablePanelKind::Exhaust => {
-                        let accel = (-1000.0 * (angle - 0.16) - 10.0 * vel) / 25.0 + vert_jolt * 0.20;
-                        vel = (vel + accel * dt).clamp(-12.0, 12.0);
-                        angle = (angle + vel * dt).clamp(0.0, 0.45);
-                    }
-                }
+                let panel_mass = (1.0 / self.config.mounted_bodies[mi].inverse_mass.max(1.0e-3))
+                    .clamp(1.0, 50.0);
+                let sag_rest = 0.14f32;
+                let excite = vert_jolt * 0.18 + lat_accel * 0.12 + fwd_spd * 0.008;
+                let accel = (-1000.0 * (angle - sag_rest) - 10.0 * vel) / (panel_mass * 5.0) + excite;
+                vel = (vel + accel * dt).clamp(-12.0, 12.0);
+                angle = (angle + vel * dt).clamp(-0.35, 0.45);
                 self.state.panel_loose_angle_rad[pi] = if angle.is_finite() { angle } else { 0.0 };
                 self.state.panel_loose_vel_rads[pi] = if vel.is_finite() { vel } else { 0.0 };
             }
@@ -2957,6 +3115,13 @@ impl VehicleSim {
         self.state.gear_grind_intensity = self.powertrain.gear_grind_intensity;
         self.state.gear_grind_pitch = self.powertrain.gear_grind_pitch;
         self.state.road_wetness = self.road_wetness;
+        self.state.wheels_grounded_count = self
+            .state
+            .wheels
+            .iter()
+            .filter(|w| w.grounded)
+            .count() as u8;
+        self.state.is_mechanically_drivable = self.is_mechanically_drivable();
 
         // 6. RBR 1.02 + NGP 7.5 steering force-feedback low-pass filter & output shaping
         //    (`RBR!0x004e7ff0`, `NGP.dll!0x100421d0`, `NGP.dll!0x1003f640`, `NGP.dll!0x100646b0`).
@@ -3487,6 +3652,206 @@ pub fn flat_test_stage_with_surfaces(
         Some(mat_set),
         surfaces,
     )
+}
+
+/// Evaluates retail `CHingedRigidBody` plastic-deformable deadband stop spring torque
+/// (`rbr_sse_non4gb:0x0051cf10`, `0x0051ea80`):
+/// - Symmetric deadband `[*spring_pos - span, *spring_pos + span]`
+/// - Overshoot past `±max_displacement` plastically drags `*spring_pos`
+/// - Returns `-stiffness * disp - damping * omega` when outside deadband, else `0.0`.
+///
+/// Provenance: rbr_sse_non4gb:0x0051cf10, rbr_sse_non4gb:0x0051ea80
+pub fn hinged_stop_spring_torque(
+    stop: &HingedStopSpringConfig,
+    angle: f32,
+    omega: f32,
+    spring_pos: &mut f32,
+) -> f32 {
+    if stop.spring_type != 2 || stop.stiffness <= 0.0 || !angle.is_finite() || !omega.is_finite() {
+        return 0.0;
+    }
+    let span = stop.span.max(0.0);
+    let max_disp = stop.max_displacement.max(0.0);
+    let lo = *spring_pos - span;
+    let hi = *spring_pos + span;
+    let disp = if angle < lo {
+        let mut d = angle - lo;
+        if d < -max_disp {
+            d = -max_disp;
+            *spring_pos = angle + span - d;
+        }
+        d
+    } else if angle > hi {
+        let mut d = angle - hi;
+        if d > max_disp {
+            d = max_disp;
+            *spring_pos = angle - span - d;
+        }
+        d
+    } else {
+        0.0
+    };
+    if disp != 0.0 {
+        -stop.stiffness * disp - stop.damping * omega
+    } else {
+        0.0
+    }
+}
+
+/// Builds the 3x3 rotation matrix from hinged panel body frame (`BF`) to parent car reference
+/// frame (`RF` / `_VF`) at hinge angle `angle` (`rbr_sse_non4gb:0x0051d160`, `0x0051da60`).
+///
+/// Provenance: rbr_sse_non4gb:0x0051d160, rbr_sse_non4gb:0x0051da60
+#[must_use]
+pub fn hinged_frame_rot_bf_to_rf(cfg: &HingedBodyConfig, angle: f32) -> Mat3 {
+    let u_rf = cfg.hinge_axis_rf.normalize_or(Vec3::X);
+    let z_rf_proj = cfg.zero_axis_rf - u_rf * cfg.zero_axis_rf.dot(u_rf);
+    let z_rf = z_rf_proj.normalize_or(if u_rf.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z });
+    let v_rf = u_rf.cross(z_rf);
+
+    let u_bf = cfg.hinge_axis_bf.normalize_or(Vec3::X);
+    let z_bf_proj = cfg.zero_axis_bf - u_bf * cfg.zero_axis_bf.dot(u_bf);
+    let z_bf = z_bf_proj.normalize_or(if u_bf.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z });
+    let v_bf = u_bf.cross(z_bf);
+
+    let r0 = Mat3::from_cols(u_rf, z_rf, v_rf) * Mat3::from_cols(u_bf, z_bf, v_bf).transpose();
+    Mat3::from_axis_angle(u_rf, angle) * r0
+}
+
+/// Evaluates retail `CHingedRigidBody` aerodynamic flap torque around the hinge axis
+/// (`rbr_sse_non4gb:0x0051cff0`).
+///
+/// Provenance: rbr_sse_non4gb:0x0051cff0
+#[must_use]
+pub fn hinged_aero_flap_torque(
+    cfg: &HingedBodyConfig,
+    angle: f32,
+    car_vel_rf: Vec3,
+    air_density: f32,
+) -> f32 {
+    if cfg.face_area <= 0.0 || !car_vel_rf.is_finite() {
+        return 0.0;
+    }
+    let v_air_rf = -car_vel_rf;
+    let speed = v_air_rf.length();
+    if speed < 1.0e-4 {
+        return 0.0;
+    }
+    let v_unit = v_air_rf / speed;
+    let r_bf_to_rf = hinged_frame_rot_bf_to_rf(cfg, angle);
+    let r_com_rf = r_bf_to_rf * (-cfg.hinge_point_bf);
+    let n_face_rf = r_bf_to_rf * cfg.face_normal_bf;
+    let density_scale = if air_density.is_finite() && air_density > 0.0 {
+        air_density / NGP_REF_AIR_DENSITY
+    } else {
+        1.0
+    };
+    let f_mag = 0.5 * density_scale * (v_unit.dot(n_face_rf) * cfg.face_area).abs() * speed * speed;
+    let f_aero_rf = v_unit * f_mag;
+    let u_rf = cfg.hinge_axis_rf.normalize_or(Vec3::X);
+    r_com_rf.cross(f_aero_rf).dot(u_rf)
+}
+
+/// Evaluates effective parent acceleration at the hinge pivot in car `_VF` frame
+/// (`rbr_sse_non4gb:0x0051e1d0`: `a_parent + g_up + alpha × r_hinge + omega × (omega × r_hinge)`).
+///
+/// Provenance: rbr_sse_non4gb:0x0051e1d0
+#[must_use]
+pub fn hinged_parent_inertial_accel(
+    cfg: &HingedBodyConfig,
+    car_accel_rf: Vec3,
+    car_omega_rf: Vec3,
+    car_alpha_rf: Vec3,
+    car_rot: Quat,
+) -> Vec3 {
+    let grav_rf = car_rot.conjugate() * Vec3::new(0.0, 0.0, 9.81);
+    let r_h = cfg.hinge_point_rf;
+    car_accel_rf + grav_rf + car_alpha_rf.cross(r_h) + car_omega_rf.cross(car_omega_rf.cross(r_h))
+}
+
+/// Advances one 1-DOF `CHingedRigidBody` integration substep (`rbr_sse_non4gb:0x0051ead0`,
+/// `0x0051f950`, `0x0051f280`, `0x0051f350`), including:
+/// - Parent inertial + gravity torque (`0x0051e1d0`)
+/// - Linear torsional spring/damper + plastic-deformable `Spring0` deadband stop (`0x0051cf10`)
+/// - Aerodynamic flap torque (`0x0051cff0`)
+/// - `±0.3 N·m` Coulomb hinge friction + static stick + zero-crossing velocity snap
+/// - `±10.0 rad/s` velocity clamp and `[HingeMinAngle, HingeMaxAngle]` restitution bounce
+///
+/// Returns `true` when hinge reaction impulse exceeds `2000.0 N·s` and `!cfg.break_chain`
+/// (signaling detachment to a 6-DOF tumbling body via `0x0051fd00`).
+///
+/// Provenance: rbr_sse_non4gb:0x0051ead0, rbr_sse_non4gb:0x0051f280, rbr_sse_non4gb:0x0051f350,
+/// rbr_sse_non4gb:0x0051f950
+#[allow(clippy::too_many_arguments)]
+pub fn step_hinged_panel_1dof(
+    cfg: &HingedBodyConfig,
+    angle: &mut f32,
+    omega: &mut f32,
+    spring_pos: &mut f32,
+    car_vel_rf: Vec3,
+    car_accel_rf: Vec3,
+    car_omega_rf: Vec3,
+    car_alpha_rf: Vec3,
+    car_rot: Quat,
+    air_density: f32,
+    reaction_impulse_ns: f32,
+    dt: f32,
+) -> bool {
+    if !dt.is_finite() || dt <= 0.0 {
+        return false;
+    }
+    let u_rf = cfg.hinge_axis_rf.normalize_or(Vec3::X);
+    let r_bf_to_rf = hinged_frame_rot_bf_to_rf(cfg, *angle);
+    let r_com_rf = r_bf_to_rf * (-cfg.hinge_point_bf);
+    let a_eff_rf = hinged_parent_inertial_accel(cfg, car_accel_rf, car_omega_rf, car_alpha_rf, car_rot);
+    let mass = 1.0 / cfg.inverse_mass.max(1.0e-4);
+
+    let tau_inertial = -mass * r_com_rf.cross(a_eff_rf).dot(u_rf);
+    let tau_spring = cfg.spring_rate * (cfg.default_angle - *angle) - cfg.damping * *omega;
+    let tau_stop = hinged_stop_spring_torque(&cfg.stop_spring, *angle, *omega, spring_pos);
+    let tau_aero = hinged_aero_flap_torque(cfg, *angle, car_vel_rf, air_density);
+
+    let mut tau = tau_inertial + tau_spring + tau_stop + tau_aero;
+    // Exact `0x0051ead0` `±0.3 N·m` Coulomb hinge friction + static stick.
+    const COULOMB_NM: f32 = 0.3;
+    if *omega > 0.0 {
+        tau -= COULOMB_NM;
+    } else if *omega < 0.0 {
+        tau += COULOMB_NM;
+    } else if tau.abs() < COULOMB_NM {
+        tau = 0.0;
+    } else {
+        tau -= COULOMB_NM * tau.signum();
+    }
+
+    let inertia = if cfg.inertia_hinge_axis > 0.0 {
+        cfg.inertia_hinge_axis
+    } else {
+        0.1
+    };
+    let alpha = tau / inertia - u_rf.dot(car_alpha_rf);
+    let mut w_next = (*omega + alpha * dt).clamp(-10.0, 10.0);
+    // Zero-crossing Coulomb snap (`0x0051f950`).
+    if *omega != 0.0 && (*omega * w_next) <= 0.0 {
+        w_next = 0.0;
+    }
+    let mut a_next = *angle + w_next * dt;
+    // Exact angle clamp & restitution bounce (`0x0051f280`).
+    if a_next < cfg.min_angle {
+        a_next = cfg.min_angle;
+        if w_next < 0.0 {
+            w_next = -cfg.restitution * w_next;
+        }
+    } else if a_next > cfg.max_angle {
+        a_next = cfg.max_angle;
+        if w_next > 0.0 {
+            w_next = -cfg.restitution * w_next;
+        }
+    }
+    *angle = a_next;
+    *omega = w_next;
+
+    !cfg.break_chain && reaction_impulse_ns.is_finite() && reaction_impulse_ns > 2_000.0
 }
 
 #[cfg(test)]
@@ -4345,6 +4710,238 @@ mod snapshot_tests {
         assert_eq!(
             sim.state.last_crunch_amplitude, 0.0,
             "D2-8: last_crunch_amplitude must clear to 0.0 on non-crunching ticks"
+        );
+    }
+
+    #[test]
+    fn mechanical_drivability_predicates_0x004ec0d0_0x00504840_0x0050ecf0() {
+        let flat = flat_test_stage(0);
+        let doc = rbr_formats::lsp::LspDocument::parse_str("((\"PhysicsEngine\"))").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "DrivabilityTest".into(),
+            StageSurface::Tarmac,
+            &doc,
+            &doc,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &flat,
+            Vec3::new(0.0, 0.0, 0.4),
+            Vec3::NEG_Y,
+        );
+        assert!(sim.is_mechanically_drivable());
+
+        // 1. Broken gear actuator (`0x004ef5f0` case 2) fails `CDrive::IsDrivable` (`0x00504840`).
+        sim.state.damage.gear_actuator_intact = false;
+        assert!(!sim.is_drive_drivable());
+        assert!(!sim.is_mechanically_drivable());
+        sim.state.damage.gear_actuator_intact = true;
+        assert!(sim.is_mechanically_drivable());
+
+        // 2. All forward gears dead (`<= 0.20`) fails `0x00504840`, while Reverse (`0`) & Neutral (`1`) don't save it!
+        sim.state.damage.gear_health = [1.0, 1.0, 0.20, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert!(!sim.is_drive_drivable());
+        sim.state.damage.gear_health[3] = 0.25;
+        assert!(sim.is_drive_drivable());
+        sim.state.damage.gear_health = [1.0; 10];
+
+        // 3. Clutch health `< 0.20` fails `0x00504840` (`0.20` exact passes).
+        sim.state.damage.clutch_health = 0.19;
+        assert!(!sim.is_drive_drivable());
+        sim.state.damage.clutch_health = 0.20;
+        assert!(sim.is_drive_drivable());
+        sim.state.damage.clutch_health = 1.0;
+
+        // 4. Stalled engine (`<= 40 rad/s`) + broken starter or battery < 0.50 fails `0x00504840`,
+        //    whereas a running engine (`> 40 rad/s`) with a broken starter is STILL drivable!
+        sim.powertrain.engine_omega = 120.0;
+        sim.state.damage.starter_intact = false;
+        assert!(sim.is_engine_running());
+        assert!(sim.is_drive_drivable(), "running engine with dead starter stays drivable");
+        sim.powertrain.engine_omega = 0.0;
+        assert!(!sim.is_drive_drivable(), "stalled engine with dead starter is NOT drivable");
+        sim.state.damage.starter_intact = true;
+        sim.state.damage.battery_health = 0.49;
+        assert!(!sim.is_drive_drivable(), "stalled engine with battery < 0.50 is NOT drivable");
+        sim.state.damage.battery_health = 1.0;
+        sim.powertrain.engine_omega = 120.0;
+
+        // 5. `0x0050ecf0`: 3 blown cylinders fails when stopped, passes while still spinning > thresh.
+        sim.state.damage.cylinder_damage = [0.8, 0.8, 0.8, 0.0];
+        assert!(sim.is_engine_alive(), "spinning above omega_thresh stays alive in 0x0050ecf0");
+        sim.powertrain.engine_omega = 0.0;
+        assert!(!sim.is_engine_alive(), "stopped engine with 3 blown cyls fails 0x0050ecf0");
+    }
+
+    #[test]
+    fn hinged_panel_1dof_lsp_parsing_stop_spring_coulomb_and_exhaust_break_chain() {
+        // 1. Parse real `Citroen C3 WRC 2017` `common.lsp` `HingedBody` & `MountedBody` blocks.
+        let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        if let Ok(vfs) = rbr_formats::vfs::RbrVfs::open_game_root(&game_root) {
+            let c3_dir = game_root.join("Physics/Citroen C3 WRC 2017");
+            if c3_dir.is_dir() {
+                let src = rbr_formats::vfs::CarPhysicsSource::Directory(c3_dir);
+                let cfg = CarPhysicsConfig::load(&vfs, "Citroen C3 WRC 2017", &src, StageSurface::Tarmac)
+                    .expect("load C3 WRC");
+                let bonnet = cfg.hinged_bodies[2];
+                assert!((bonnet.min_angle - (-1.5)).abs() < 1e-4);
+                assert!((bonnet.inertia_hinge_axis - 1.5).abs() < 1e-4);
+                assert!((bonnet.face_area - 2.0).abs() < 1e-4);
+                assert_eq!(bonnet.stop_spring.spring_type, 2);
+                assert!((bonnet.stop_spring.stiffness - 2000.0).abs() < 1e-3);
+                assert!((bonnet.stop_spring.span - 1.0).abs() < 1e-4);
+                assert!(!bonnet.unlocked && !bonnet.break_chain);
+
+                let exhaust = cfg.hinged_bodies[3];
+                assert!(exhaust.unlocked, "CAR_EXHAUSTPIPE must parse Unlocked=1");
+                assert!(exhaust.break_chain, "CAR_EXHAUSTPIPE must parse BreakChain=1");
+                assert!((exhaust.stop_spring.stiffness - 9000.0).abs() < 1e-3);
+
+                assert_eq!(cfg.mounted_bodies[0].body_id, 0);
+                assert_eq!(cfg.mounted_bodies[1].body_id, 1);
+                assert_eq!(cfg.mounted_bodies[2].body_id, 2);
+                assert!(cfg.mounted_bodies[0].base_point_prf.y < -2.5);
+            }
+        }
+
+        // 2. Exact `0x0051cf10` symmetric deadband `[pos - span, pos + span]` + plastic drag on overshoot.
+        let stop = HingedStopSpringConfig {
+            spring_type: 2,
+            position: -1.05,
+            stiffness: 2000.0,
+            damping: 20.0,
+            max_displacement: 0.07,
+            span: 1.00,
+        };
+        let mut sp_pos = stop.position;
+        assert_eq!(hinged_stop_spring_torque(&stop, -0.5, 0.0, &mut sp_pos), 0.0);
+        // Overshoot past upper edge (-0.05) by +0.20 (> max_disp 0.07) clamps torque at -2000*0.07
+        // and plastically drags `sp_pos` upward by +0.13!
+        let tau = hinged_stop_spring_torque(&stop, 0.15, 0.0, &mut sp_pos);
+        assert!((tau - (-140.0)).abs() < 1e-3, "tau={tau}");
+        assert!((sp_pos - (-0.92)).abs() < 1e-4, "plastic drag sp_pos={sp_pos}");
+
+        // 3. Exact `0x0051ead0` Coulomb ±0.3 N·m stick & `0x0051f280` restitution bounce & `BreakChain`.
+        let mut door = HingedBodyConfig::default_for_id(0);
+        door.stop_spring.spring_type = 0;
+        door.face_area = 0.0;
+        let mut angle = -0.5;
+        let mut omega = 0.0;
+        let mut sp = 0.0;
+        // Zero accel + vertical door axis -> zero gravity torque -> Coulomb static stick keeps omega == 0.
+        let broke = step_hinged_panel_1dof(
+            &door,
+            &mut angle,
+            &mut omega,
+            &mut sp,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            NGP_REF_AIR_DENSITY,
+            500.0,
+            FIXED_DT,
+        );
+        assert!(!broke && omega == 0.0 && (angle - (-0.5)).abs() < 1e-6);
+
+        // Hitting `min_angle` rebounds by `-HingeRestitution * omega` (`-0.05 * (-4.0) = +0.2`).
+        angle = door.min_angle + 0.001;
+        omega = -4.0;
+        let _ = step_hinged_panel_1dof(
+            &door,
+            &mut angle,
+            &mut omega,
+            &mut sp,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            NGP_REF_AIR_DENSITY,
+            0.0,
+            FIXED_DT,
+        );
+        assert!((angle - door.min_angle).abs() < 1e-6);
+        assert!(omega > 0.0 && omega < 0.3, "expected 0.05 restitution bounce, got {omega}");
+
+        // Exhaust `BreakChain = true` MUST NOT detach even at 5000 N·s; Bonnet `BreakChain = false` DOES!
+        let exhaust = HingedBodyConfig::default_for_id(3);
+        let bonnet = HingedBodyConfig::default_for_id(2);
+        let mut a = 0.0;
+        let mut w = 0.0;
+        assert!(!step_hinged_panel_1dof(
+            &exhaust, &mut a, &mut w, &mut sp, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO,
+            Quat::IDENTITY, NGP_REF_AIR_DENSITY, 5_000.0, FIXED_DT,
+        ));
+        assert!(step_hinged_panel_1dof(
+            &bonnet, &mut a, &mut w, &mut sp, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO,
+            Quat::IDENTITY, NGP_REF_AIR_DENSITY, 5_000.0, FIXED_DT,
+        ));
+    }
+
+    #[test]
+    fn ngp_vec_pos_offset_is_visual_only_and_invariant_in_physics_on_trabant() {
+        // Discriminating test: `Trabant P 800 RS GrpA` has `vecPosOffset_NGP = (±0.055, -0.210, 0.0)`
+        // on front wheels — previously corrupting physics `hub_xy_vf` by 21 cm!
+        let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+        let trabant_dir = game_root.join("Physics/Trabant P 800 RS GrpA");
+        if !trabant_dir.is_dir() {
+            return;
+        }
+        let vfs = rbr_formats::vfs::RbrVfs::open_game_root(&game_root).expect("open vfs");
+        let src = rbr_formats::vfs::CarPhysicsSource::Directory(trabant_dir);
+        let cfg = CarPhysicsConfig::load(&vfs, "Trabant P 800 RS GrpA", &src, StageSurface::Tarmac)
+            .expect("load Trabant");
+        // Front wheels must carry exact `vecPosOffset_NGP` with `.z == 0.0`, while physics `hub_xy_vf`
+        // equals pure suspension geometry (`joint_mount.y` without `-0.210` shift!).
+        let lf = cfg.wheels[0];
+        assert!(
+            (lf.visual_pos_offset_ngp_vf.y - (-0.210)).abs() < 1e-3,
+            "expected Trabant LF vecPosOffset_NGP.y = -0.210, got {:?}",
+            lf.visual_pos_offset_ngp_vf
+        );
+        assert_eq!(lf.visual_pos_offset_ngp_vf.z, 0.0);
+        assert!(
+            (lf.hub_xy_vf[1] - lf.strut.joint_mount_vf.y).abs() < 1e-4,
+            "physics hub_xy_vf.y ({}) must NOT include vecPosOffset_NGP.y ({})",
+            lf.hub_xy_vf[1],
+            lf.visual_pos_offset_ngp_vf.y
+        );
+
+        // Step 1 frame on flat ground: verify `visual_hub_pos_vf` and `visual_contact_point_phys`
+        // apply exact NGP `0x1005f770` & `0x1005f920` offsets while `contact_point_phys` stays pure physics.
+        let stage = flat_test_stage(0);
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        for _ in 0..90 {
+            sim.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+        }
+        let ws = &sim.state.wheels[0];
+        assert!(ws.grounded);
+        assert!(
+            ((ws.visual_hub_pos_vf - ws.hub_local_phys) - lf.visual_pos_offset_ngp_vf).length() < 1e-5,
+            "0x1005f770 visual_hub_pos_vf must equal hub_local_phys + vecPosOffset_NGP"
+        );
+        let expected_contact_shift = sim.state.orientation_phys
+            * Vec3::new(
+                lf.visual_pos_offset_ngp_vf.x - lf.strut.hub_offset * lf.strut.wishbone_sign,
+                lf.visual_pos_offset_ngp_vf.y,
+                0.0,
+            );
+        assert!(
+            ((ws.visual_contact_point_phys - ws.contact_point_phys) - expected_contact_shift).length()
+                < 1e-3,
+            "0x1005f920 visual_contact_point_phys shift mismatch"
         );
     }
 }

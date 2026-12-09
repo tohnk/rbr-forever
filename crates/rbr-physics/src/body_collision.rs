@@ -2765,6 +2765,7 @@ fn solve_hard_and_breakable_contacts(
 
     let mut hard_tick_impulse = 0.0f32;
     let mut zone_impulses = [0.0f32; 10];
+    let mut retail_graph_events: Vec<(u8, u8, f32)> = Vec::new();
     const ALL_ZONES: [DamageZone; 10] = [
         DamageZone::FrontLeft,
         DamageZone::FrontCenter,
@@ -2782,22 +2783,30 @@ fn solve_hard_and_breakable_contacts(
         if j_n > 0.0 {
             let c = &contacts[hc.idx];
             emit_impact_event(c, j_n, &mut report.impact_events);
+            let ev = report.impact_events.last().copied();
             let zone = c.zone;
             hard_tick_impulse += j_n;
             report.total_impulse_ns += j_n;
-            let z_idx = match zone {
-                DamageZone::FrontLeft => 0,
-                DamageZone::FrontCenter => 1,
-                DamageZone::FrontRight => 2,
-                DamageZone::SideLeft => 3,
-                DamageZone::SideRight => 4,
-                DamageZone::RearLeft => 5,
-                DamageZone::RearCenter => 6,
-                DamageZone::RearRight => 7,
-                DamageZone::Roof => 8,
-                DamageZone::Underbody => 9,
-            };
-            zone_impulses[z_idx] += j_n;
+            if let Some(ev) = ev
+                && chassis_hull.is_some()
+                && (ev.damage_zone_id != 0 || ev.deform_zone_id != 0)
+            {
+                retail_graph_events.push((ev.damage_zone_id, ev.deform_zone_id, j_n));
+            } else {
+                let z_idx = match zone {
+                    DamageZone::FrontLeft => 0,
+                    DamageZone::FrontCenter => 1,
+                    DamageZone::FrontRight => 2,
+                    DamageZone::SideLeft => 3,
+                    DamageZone::SideRight => 4,
+                    DamageZone::RearLeft => 5,
+                    DamageZone::RearCenter => 6,
+                    DamageZone::RearRight => 7,
+                    DamageZone::Roof => 8,
+                    DamageZone::Underbody => 9,
+                };
+                zone_impulses[z_idx] += j_n;
+            }
             match zone {
                 DamageZone::FrontLeft => report.wheel_corner_impulses_ns[0] += j_n,
                 DamageZone::FrontRight => report.wheel_corner_impulses_ns[1] += j_n,
@@ -2808,6 +2817,16 @@ fn solve_hard_and_breakable_contacts(
         }
     }
     report.peak_impulse_ns = report.peak_impulse_ns.max(hard_tick_impulse);
+    for (dmg_z, def_z, imp) in retail_graph_events {
+        let res = crate::damage_graph::apply_impact_64zone(damage, dmg_z, def_z, imp, safe_mass);
+        spawn_detached_panels(
+            res.newly_detached,
+            *linear_vel,
+            *angular_vel,
+            dynamic_props,
+            next_dynamic_prop_id,
+        );
+    }
     for (z_idx, &zone_imp) in zone_impulses.iter().enumerate() {
         if zone_imp > 0.0 {
             let detached = apply_zone_impact_damage_for_mass_with_cooldown(
@@ -5950,5 +5969,78 @@ mod tests {
         let pen = hull.point_penetration(hull.center_vf);
         assert!(pen.is_some_and(|(_, d)| d > 0.1), "expected positive penetration at hull center");
         assert!(hull.point_penetration(Vec3::new(0.0, -10.0, 0.4)).is_none());
+    }
+
+    #[test]
+    fn live_sgc_hull_toi_crash_routes_into_64zone_damage_graph() {
+        use std::sync::Arc;
+        use crate::collision::CollisionObjectKind;
+        use crate::surface::StageSurface;
+        use rbr_formats::lsp::LspDocument;
+
+        let accent_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Cars/ACCENT/ACCENT.sgc");
+        if !accent_path.is_file() {
+            return;
+        }
+        let bytes = std::fs::read(&accent_path).expect("read ACCENT.sgc");
+        let hull = Arc::new(ChassisHull::from_sgc_bytes(&bytes).expect("compile ACCENT hull"));
+        let empty = LspDocument::parse_str("").unwrap();
+        let mut cfg = CarPhysicsConfig::from_documents(
+            "accent_hull_crash".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.chassis_hull = Some(hull);
+
+        let mut stage = flat_test_stage(53);
+        stage.add_synthetic_prop_box(
+            Vec3::new(-6.0, -8.0, -0.5),
+            Vec3::new(6.0, -6.5, 3.0),
+            32,
+            CollisionObjectKind::RigidProp,
+        );
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        sim.state.linear_vel_phys = Vec3::new(0.0, -16.0, 0.0);
+        for _ in 0..180 {
+            sim.step_fixed(&stage, CarInputs::default(), crate::vehicle::FIXED_DT);
+        }
+        // Impact with real `.sgc` `ChassisHull` must route through `damage_graph::apply_impact_64zone`,
+        // populating authentic retail front zones (e.g. `deform_raw` > 0 and `deform_revision` > 0).
+        let max_deform: f32 = sim
+            .state
+            .damage
+            .deform_zones
+            .iter()
+            .copied()
+            .fold(0.0, f32::max);
+        let max_raw: f32 = sim
+            .state
+            .damage
+            .deform_raw
+            .iter()
+            .copied()
+            .fold(0.0, f32::max);
+        assert!(
+            max_deform > 0.25 && max_raw >= max_deform && sim.state.damage.deform_revision > 0,
+            "live .sgc hull crash must deform retail zones via apply_impact_64zone: max_deform={max_deform}, max_raw={max_raw}, rev={}",
+            sim.state.damage.deform_revision
+        );
+        assert!(
+            sim.state.damage.radiator_damage > 0.0
+                || !sim.state.damage.engine_alive
+                || sim.state.damage.panel_state(SgcDetachablePanelKind::FrontBumper) > 0,
+            "frontal 16 m/s crash on ACCENT.sgc hull must damage front retail components"
+        );
     }
 }
