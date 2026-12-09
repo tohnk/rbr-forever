@@ -109,6 +109,7 @@ struct BugSplash {
     life_s: f32,
     side_left: bool,
     side_right: bool,
+    color: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -707,13 +708,19 @@ impl WindscreenRenderer {
             }
         }
 
-        // Dry-weather high-speed Bug Splash (`RBR!0x005f3380`, Slot 7, `WS_Bug_Splash.dds`).
+        // Dry-weather high-speed Bug Splash (`RBR!0x005f2080..0x005f23e0`, `CParticleEffectBugSplash`,
+        // vt `0x0074eff4`, Slot 7, `WS_Bug_Splash.dds`): retail `emit_delay = base / speed_factor`
+        // (`0x005f2240`) with 4 palette colors (`Alpha/Red/Green/Blue`..`3`).
         if !self.camera_lens_mode
             && input.precip_intensity < 0.05
             && !input.is_snow
             && input.speed_mps.abs() > min_move_speed * 1.4
         {
-            let bug_rate = ((input.speed_mps.abs() - min_move_speed * 1.4) * 0.015).clamp(0.0, 0.35);
+            let speed_factor =
+                ((input.speed_mps.abs() - min_move_speed) / min_move_speed.max(1.0)).clamp(0.05, 4.0);
+            let base_delay = self.part2d_config.channels[7].min_emit_delay_s.max(0.05);
+            let emit_delay = (base_delay / speed_factor).max(0.05);
+            let bug_rate = (1.0 / emit_delay).clamp(0.0, 2.0) * 0.15;
             self.bug_spawn_accum += bug_rate * dt;
             while self.bug_spawn_accum >= 1.0 && self.bug_splashes.len() < MAX_BUG_SPLASHES {
                 self.bug_spawn_accum -= 1.0;
@@ -721,6 +728,8 @@ impl WindscreenRenderer {
                 let v = 0.08 + self.next_rand() * 0.62;
                 let side_left = point_blade_side([u, v], left_pivot, cur_blade_ang, x_scale);
                 let side_right = point_blade_side([u, v], right_pivot, cur_blade_ang, x_scale);
+                let palette_idx = ((self.next_rand() * 4.0) as usize).min(3);
+                let color = self.part2d_config.bug_splash_palette[palette_idx];
                 self.bug_splashes.push(BugSplash {
                     u,
                     v,
@@ -729,6 +738,7 @@ impl WindscreenRenderer {
                     life_s: self.part2d_config.channels[7].life_time_s.clamp(8.0, 35.0),
                     side_left,
                     side_right,
+                    color,
                 });
             }
         }
@@ -939,7 +949,7 @@ impl WindscreenRenderer {
                     0.0,
                 );
                 quads += 1;
-                // Tail bead (`Part2D.ini` slot 9 `[Effect RainTrailEnd]`: `WS_Rain_addenddrop.dds`).
+                // Tail bead (`Part2D.ini` slot 8 `CParticleEffectRainTrailEnd`: `WS_Rain_addenddrop.dds`).
                 push_uv_quad(
                     &mut self.verts_cpu,
                     rect_corners(d.u, d.v + ry * 0.85, rx * 0.85, d.radius * 0.95),
@@ -1087,7 +1097,12 @@ impl WindscreenRenderer {
                 push_uv_quad(
                     &mut self.verts_cpu,
                     rect_corners(bug.u, bug.v, rx, ry),
-                    [0.95, 0.92, 0.80, fade * 0.85],
+                    [
+                        bug.color[0],
+                        bug.color[1],
+                        bug.color[2],
+                        (bug.color[3] * fade * 0.85).clamp(0.0, 1.0),
+                    ],
                     WS_LAYER_BUG_SPLASH as f32,
                     6.0,
                 );

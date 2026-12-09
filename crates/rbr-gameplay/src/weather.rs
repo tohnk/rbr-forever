@@ -4,7 +4,8 @@
 //! Provenance: rbr_sse_non4gb:0x004a8fb0, rbr_sse_non4gb:0x004a9650, rbr_sse_non4gb:0x004a96f0, rbr_sse_non4gb:0x004a9a20, rbr_sse_non4gb:0x004a9b80, rbr_sse_non4gb:0x004a9eb0, rbr_sse_non4gb:0x004aa470, rbr_sse_non4gb:0x004aa560, rbr_sse_non4gb:0x004aa630, rbr_sse_non4gb:0x004aa760, rbr_sse_non4gb:0x004aab40
 
 use rbr_formats::ini::{
-    RETAIL_WEATHER_TABLE, TrackWindConfig, WeatherPoolIndices, WeatherPresetRow, retail_weather_row,
+    PrecipEmitterConfig, RETAIL_WEATHER_TABLE, TrackWindConfig, WeatherPoolIndices,
+    WeatherPresetRow, retail_weather_row,
 };
 
 /// Retail Quick Rally weather selector (`[0x01660848]`, `RBR!0x004aab40`).
@@ -58,6 +59,9 @@ pub struct DynamicWeatherDaemon {
     pub wind_target_phys: [f32; 3],
     pub wind_period_s: f32,
     pub wind_elapsed_s: f32,
+    /// Stage `Misc/track_w.ini` precipitation emitter parameters (`RBR!0x004a0910`).
+    pub rain_emitter: PrecipEmitterConfig,
+    pub snow_emitter: PrecipEmitterConfig,
     /// Stage elapsed time (`+0xa8`) and wall clock `(h, m, s)` (`+0xac..+0xb4`).
     pub total_time_s: f32,
     pub clock_hour: f32,
@@ -97,6 +101,8 @@ impl DynamicWeatherDaemon {
             // Retail `0x004a97e0` initializes `wind_elapsed = wind_period` so the first `step()`
             // picks an immediate gust target.
             wind_elapsed_s: period,
+            rain_emitter: cfg.rain_emitter,
+            snow_emitter: cfg.snow_emitter,
             total_time_s: 0.0,
             clock_hour: 12.0,
             clock_min: 22.0,

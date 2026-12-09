@@ -1510,6 +1510,10 @@ fn load_stage_bundle4_resources(
                     .map(|d| d.emit_rate)
                     .filter(|&r| r.is_finite() && r > 0.0)
                     .unwrap_or(if is_smoke { 8.0 } else { 12.0 });
+                let wind_strength = ps_def
+                    .and_then(|d| d.wind_strength)
+                    .filter(|&w| w.is_finite() && w >= 0.0)
+                    .unwrap_or(0.45);
                 dls_emitters.push(DlsStageEmitterSpec {
                     name: em.name.clone(),
                     pos_render: phys_to_render(Vec3::from(node.pos_phys)),
@@ -1524,6 +1528,8 @@ fn load_stage_bundle4_resources(
                         [0.82, 0.78, 0.72]
                     },
                     base_alpha: if is_smoke { 0.42 } else { 0.55 },
+                    wind_strength,
+                    particle_mass: 1.0,
                 });
             }
         }
@@ -1547,8 +1553,36 @@ fn sync_stage_fx_resources_to_renderer<A>(renderer: &mut Renderer, rig: &Driving
     renderer.set_part2d_config(rig.part2d_config);
     renderer.set_skidmark_table(rig.skidmark_table.clone());
     renderer.set_dls_stage_emitters(rig.dls_emitters.clone());
+    renderer.set_precip_emitter_configs(
+        rig.weather_daemon.rain_emitter,
+        rig.weather_daemon.snow_emitter,
+    );
     // Prime 5-sample car ground-shadow ring buffer at stage load (`HedgeHog3D.dll!0x10001510`).
     renderer.prime_car_shadow_sample(1.0);
+}
+
+/// Resolves timestamped `.arp` replay animation events (`0xf000_0000..=0xf000_0013`,
+/// `RBR!0x005fe890`/`0x005fea00`/`0x005feac0`) falling in `(prev_t, cur_t]` against the stage
+/// `.dls` Section-9 named nodes (`start_animation0..9`, `end_animation0..9`).
+fn collect_arp_animation_node_ids_in_window(
+    events: &[rbr_formats::arp::ArpEvent],
+    prev_t: f32,
+    cur_t: f32,
+    dls: &DlsFile,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    for ev in events {
+        let t = ev.timestamp_s();
+        if !t.is_finite() || t <= prev_t || t > cur_t {
+            continue;
+        }
+        if let Some(name) = ev.dls_animation_name()
+            && let Some(node) = dls.resolve_named_node(&name)
+        {
+            out.push(node.id);
+        }
+    }
+    out
 }
 
 /// Pure-Rust zero-dependency Windows 24-bit BGR BMP writer (`RBR!0x004bfea0` / `RBR!0x004bfcd0`).
@@ -1801,10 +1835,19 @@ fn apply_interior_passenger_and_head_pose(
         let rot = glam::Quat::from_axis_angle(up, clamped.yaw_rad)
             * glam::Quat::from_axis_angle(right, clamped.pitch_rad);
         let new_fwd = (rot * fwd).normalize_or(fwd);
-        let new_up = (rot * up).normalize_or(up);
+        let mut new_up = (rot * up).normalize_or(up);
+        // Optional OpenTrack 6-DOF roll & local translation (strictly zero-op for retail 2-DOF TrackIR).
+        if clamped.roll_rad.abs() > 1e-5 {
+            let roll_q = glam::Quat::from_axis_angle(new_fwd, clamped.roll_rad);
+            new_up = (roll_q * new_up).normalize_or(new_up);
+        }
+        let eye = cam.eye
+            + right * clamped.translation_m[0]
+            + up * clamped.translation_m[1]
+            - fwd * clamped.translation_m[2];
         let near = cam.effective_near_plane();
         let far = cam.effective_far_plane();
-        cam = Camera::look_at_with_up(cam.eye, cam.eye + new_fwd * 20.0, new_up, cam.fov_x_deg)
+        cam = Camera::look_at_with_up(eye, eye + new_fwd * 20.0, new_up, cam.fov_x_deg)
             .with_near_plane(near)
             .with_far_plane(far);
     }
@@ -9649,8 +9692,22 @@ impl ViewerApp {
         } else {
             0.0
         };
+        let prev_arp_t = rt.arp_time_s;
         rt.arp_time_s += step_dt;
         rt.actor_time_s += step_dt;
+
+        if let (Some(arp), Some(dls)) = (rt.arp.as_ref(), rt.dls.as_ref())
+            && !arp.events.is_empty()
+        {
+            for nid in collect_arp_animation_node_ids_in_window(
+                &arp.events,
+                prev_arp_t,
+                rt.arp_time_s,
+                dls,
+            ) {
+                let _ = renderer.trigger_animated_character_by_node_id(nid);
+            }
+        }
 
         let mut car_pos_phys: Option<[f32; 3]> = None;
         if let Some(arp) = rt.arp.as_ref()
@@ -14136,6 +14193,9 @@ impl ViewerApp {
                 && self.rig.is_none()
                 && self.replay_rig.is_none()
                 && !self.menu.is_capturing_input();
+            if attract_eligible && self.input_mgr.poll_any_gamepad_activity() {
+                let _ = self.attract_daemon.on_user_input(false);
+            }
             if self.attract_daemon.tick_menu_idle(dt, attract_eligible)
                 && self.try_launch_attract_demo()
             {
@@ -14873,10 +14933,17 @@ impl ViewerApp {
                 } else {
                     self.music_banner.step(dt)
                 };
+                if self.attract_daemon.active
+                    && self.input_mgr.poll_any_gamepad_activity()
+                    && self.attract_daemon.on_user_input(false)
+                {
+                    self.abort_attract_demo_to_menu();
+                    return;
+                }
                 if let Some(renderer) = self.renderer.as_mut() {
                     if self.attract_daemon.active {
                         let demo_title = self.menu.tr_ui("A_DEMO", "DEMO");
-                        let prompt_text = self.menu.tr_ui("A_PRESS_PC", "PRESS ANY KEY TO CONTINUE");
+                        let prompt_text = self.menu.tr_ui("A_PRESS_PC", "Press escape to continue");
                         let ov = self.attract_daemon.tick_active(dt, demo_title, prompt_text);
                         renderer.set_attract_overlay(Some(ov));
                     }
@@ -15758,22 +15825,18 @@ impl ViewerApp {
                     }
                 }
                 {
+                    // Exact retail `RBR!0x005d9040`: pass full 3D camera forward vector.
                     let cam_fwd = self.camera.forward();
-                    let cam_fwd_xz = Vec3::new(cam_fwd.x, 0.0, cam_fwd.z).normalize_or(Vec3::Z);
-                    renderer.step_dls_stage_emitters(self.camera.eye, cam_fwd_xz, drive_dt);
+                    renderer.step_dls_stage_emitters(self.camera.eye, cam_fwd, drive_dt);
                 }
                 {
                     let st = &rig.sim.state;
                     let body_r = st.render_body_matrix();
-                    let car_fwd_r = (-body_r.z_axis.truncate()).normalize_or(Vec3::NEG_Z);
-                    let hl_l = body_r.transform_point3(Vec3::new(0.65, 0.62, -2.05));
-                    let hl_r = body_r.transform_point3(Vec3::new(-0.65, 0.62, -2.05));
-                    renderer.set_headlight_beams(
+                    // Retail `RBR!0x005df0c0`: use `scene_gpu.headlight_anchors` gated by per-bulb
+                    // `headlight_works[0/1]`.
+                    renderer.sync_headlight_beams_from_car(
                         st.headlights_on && st.damage.electrical_intact,
-                        hl_l,
-                        car_fwd_r,
-                        hl_r,
-                        car_fwd_r,
+                        body_r,
                     );
                 }
                 {
@@ -16148,7 +16211,9 @@ impl ViewerApp {
                     self.menu.camera_settings.fov_deg,
                 );
                 self.camera = cam;
-                if (rig.fly_in_dist_m > 1.0 && eye_r.distance(car_pos_r) <= cam_rad)
+                // Retail `0x004886df..0x004887bb`: test lifted eye `(eye_r + +2.0 m Y)` against `cam_rad`.
+                if (rig.fly_in_dist_m > 1.0
+                    && (eye_r + Vec3::new(0.0, 2.0, 0.0)).distance(car_pos_r) <= cam_rad)
                     || rig.fly_in_dist_m >= rig.session.driveline.total_length_m() - 0.5
                 {
                     rig.cam_mode = DriveCameraMode::Chase;
@@ -16201,11 +16266,38 @@ impl ViewerApp {
                     && self.school_tracker.is_some()
                     && matches!(rig.session.phase, StagePhase::Finished(_))
                 {
-                    let car_pos_r = rig.sim.state.render_cog_pos();
-                    let orbit = (rig.session.race_time_s * 0.45).rem_euclid(std::f32::consts::TAU);
-                    let eye = car_pos_r
-                        + Vec3::new(orbit.cos() * 6.5, 2.4, orbit.sin() * 6.5);
-                    cam = Camera::look_at(eye, car_pos_r + Vec3::Y * 0.6, 52.0);
+                    // Retail `RBR!0x0059fc70..0x0059fe00`: evaluate stage `.dls` `"redbull_cam"`
+                    // animation set (with viewport cutout disabled), falling back to orbit only
+                    // if no DLS camera pose is authored.
+                    let car_pos_p = rig.sim.state.cog_pos_phys.to_array();
+                    let dls_redbull = rig.stage_dls.as_ref().and_then(|dls| {
+                        let ev_name = dls
+                            .animation_sets
+                            .iter()
+                            .find(|s| s.name.eq_ignore_ascii_case("redbull_cam"))
+                            .and_then(|s| s.named_events.first())
+                            .map(|e| e.name.as_str())
+                            .unwrap_or("");
+                        let mut player =
+                            DlsCameraTimelinePlayer::from_dls(dls, "redbull_cam", ev_name)?;
+                        player.advance(rig.session.race_time_s.max(0.0));
+                        player.evaluate(dls, Some(car_pos_p))
+                    });
+                    if let Some(dp) = dls_redbull {
+                        cam = Camera::look_at(
+                            Vec3::from(dp.eye_render),
+                            Vec3::from(dp.target_render),
+                            dp.fov_h_deg,
+                        )
+                        .with_near_plane(dp.near_clip.clamp(0.15, 1.0));
+                    } else {
+                        let car_pos_r = rig.sim.state.render_cog_pos();
+                        let orbit =
+                            (rig.session.race_time_s * 0.45).rem_euclid(std::f32::consts::TAU);
+                        let eye =
+                            car_pos_r + Vec3::new(orbit.cos() * 6.5, 2.4, orbit.sin() * 6.5);
+                        cam = Camera::look_at(eye, car_pos_r + Vec3::Y * 0.6, 52.0);
+                    }
                 }
                 self.camera = cam;
                 if pad_actions.look_back_held

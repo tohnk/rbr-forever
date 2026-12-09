@@ -3206,10 +3206,55 @@ impl Renderer {
         self.effects_renderer.set_dls_stage_emitters(specs);
     }
 
-    /// Advances stage DLS Section-4 emitters (`RBR!0x005e9490`).
-    pub fn step_dls_stage_emitters(&mut self, cam_pos: glam::Vec3, cam_fwd_xz: glam::Vec3, dt: f32) {
+    /// Installs stage `Misc/track_w.ini` precipitation emitter configs (`RBR!0x004a0910`).
+    pub fn set_precip_emitter_configs(
+        &mut self,
+        rain: rbr_formats::ini::PrecipEmitterConfig,
+        snow: rbr_formats::ini::PrecipEmitterConfig,
+    ) {
+        self.effects_renderer.set_precip_emitter_configs(rain, snow);
+    }
+
+    /// Advances stage DLS Section-4 emitters (`RBR!0x005e9490`, full 3D `cam_fwd` cull `0x005d9040`).
+    pub fn step_dls_stage_emitters(&mut self, cam_pos: glam::Vec3, cam_fwd: glam::Vec3, dt: f32) {
         self.effects_renderer
-            .step_dls_stage_emitters(cam_pos, cam_fwd_xz, dt);
+            .step_dls_stage_emitters(cam_pos, cam_fwd, dt);
+    }
+
+    /// Configures dual headlight cones for quartic-radius rain/snow beams (`RBR!0x005df0c0`)
+    /// from the active car's `scene_gpu.headlight_anchors` gated by per-bulb `headlight_works[0/1]`.
+    pub fn sync_headlight_beams_from_car(&mut self, active: bool, body_mat: glam::Mat4) {
+        if !active {
+            self.effects_renderer.set_headlight_beams(
+                false,
+                false,
+                glam::Vec3::ZERO,
+                glam::Vec3::NEG_Z,
+                glam::Vec3::ZERO,
+                glam::Vec3::NEG_Z,
+            );
+            return;
+        }
+        let anchors = self.scene_gpu.as_ref().map_or(
+            HeadlightAnchors {
+                left_local: glam::Vec3::new(0.55, 0.62, -1.95),
+                right_local: glam::Vec3::new(-0.55, 0.62, -1.95),
+                beam_rgb: [1.0, 0.96, 0.86],
+            },
+            |s| s.headlight_anchors,
+        );
+        let pos_l = body_mat.transform_point3(anchors.left_local);
+        let pos_r = body_mat.transform_point3(anchors.right_local);
+        let dir_l = body_mat
+            .transform_vector3(glam::Vec3::new(0.04, -0.08, -1.0))
+            .normalize_or(glam::Vec3::NEG_Z);
+        let dir_r = body_mat
+            .transform_vector3(glam::Vec3::new(-0.04, -0.08, -1.0))
+            .normalize_or(glam::Vec3::NEG_Z);
+        let left_ok = self.car_light_damage.headlight_works[0] && self.headlight_damage[0] < 0.99;
+        let right_ok = self.car_light_damage.headlight_works[1] && self.headlight_damage[1] < 0.99;
+        self.effects_renderer
+            .set_headlight_beams(left_ok, right_ok, pos_l, dir_l, pos_r, dir_r);
     }
 
     /// Configures dual headlight cones for quartic-radius rain/snow beams (`RBR!0x005df0c0`).
@@ -3222,7 +3267,7 @@ impl Renderer {
         dir_r: glam::Vec3,
     ) {
         self.effects_renderer
-            .set_headlight_beams(active, pos_l, dir_l, pos_r, dir_r);
+            .set_headlight_beams(active, active, pos_l, dir_l, pos_r, dir_r);
     }
 
     /// Sets retail `CAttractDaemon` pulsing `"DEMO"` / `"PRESS ESCAPE TO CONTINUE"` overlay (`0x00544ad0`).

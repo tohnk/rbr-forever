@@ -682,7 +682,7 @@ impl BinaryRbrProfile {
             }
             let raw_name = &plain[cur..cur + 32];
             let nul = raw_name.iter().position(|&b| b == 0).unwrap_or(32);
-            let name = String::from_utf8_lossy(&raw_name[..nul]).trim().to_string();
+            let name = crate::reader::decode_latin1(&raw_name[..nul]).trim().to_string();
             cur += 32;
 
             let mut school_medals = [0u8; RALLY_SCHOOL_LESSON_COUNT];
@@ -1044,7 +1044,11 @@ impl BinaryRbrProfile {
         write_slice(&mut plain, &mut cur, &self.current_index.to_le_bytes());
         for entry in self.entries.iter().take(count) {
             let mut name_buf = [0u8; 32];
-            let nb = entry.name.as_bytes();
+            let nb: Vec<u8> = entry
+                .name
+                .chars()
+                .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+                .collect();
             let copy_len = nb.len().min(31);
             name_buf[..copy_len].copy_from_slice(&nb[..copy_len]);
             write_slice(&mut plain, &mut cur, &name_buf);
@@ -1969,14 +1973,18 @@ mod tests {
                 reencoded, raw,
                 "BinaryRbrProfile::encode must round-trip pfMULLIGATAWNY.rbr bit-for-bit (155,648/155,648 B)"
             );
-            // Mutate camera mode & display metric_units -> verify mutation persists through encode/parse.
+            // Mutate camera mode, Latin-1 name (`Mäkinen`), & display metric_units -> verify roundtrip.
             let mut mutated = parsed.clone();
             mutated.player_camera_modes[0] = 5;
+            if let Some(e) = mutated.entries.first_mut() {
+                e.name = "Mäkinen".to_string();
+            }
             if let Some(d) = mutated.display.as_mut() {
                 d.metric_units = false;
             }
             let reparsed = BinaryRbrProfile::parse(&mutated.encode()).expect("reparse mutated");
             assert_eq!(reparsed.player_camera_modes[0], 5);
+            assert_eq!(reparsed.entries[0].name, "Mäkinen");
             assert!(!reparsed.display.unwrap().metric_units);
         }
 

@@ -2667,16 +2667,26 @@ impl CarPhysicsConfig {
                 let strut_w = r_car * pose.strut_axis_vf;
                 let sz = strut_w.z.abs().max(0.5);
 
-                let ev_c = w.evaluate_suspension(strut_travel[i], 0.0, 0.0);
-                let f_susp_strut = ev_c.spring_force_n + ev_c.bumpstop_spring_n;
+                let static_strut_force = |s: f32| -> f32 {
+                    const RETAIL_STATIC_BUMPSTOP_K: f32 = 300_000.0; // `RBR!0x0048f1d0`
+                    let ev = w.evaluate_suspension(s, 0.0, 0.0);
+                    let cpos = s + w.strut_platform_height;
+                    let stop_f = if cpos < w.inner_bump_pos {
+                        (w.inner_bump_pos - cpos) * RETAIL_STATIC_BUMPSTOP_K
+                    } else if cpos > w.outer_droop_pos {
+                        (w.outer_droop_pos - cpos) * RETAIL_STATIC_BUMPSTOP_K
+                    } else {
+                        0.0
+                    };
+                    ev.spring_force_n + stop_f
+                };
+                let f_susp_strut = static_strut_force(strut_travel[i]);
                 let f_susp_z = f_susp_strut * sz;
 
-                // Tangent stiffness along strut including helper spring & bumpstop/droopstop (`0x0048f1d0`).
+                // Tangent stiffness along strut including helper spring & retail 300 kN/m stop (`0x0048f1d0`).
                 let eps = 5e-4;
-                let ev_lo = w.evaluate_suspension(strut_travel[i] - eps, 0.0, 0.0);
-                let ev_hi = w.evaluate_suspension(strut_travel[i] + eps, 0.0, 0.0);
-                let k_susp_strut = (((ev_lo.spring_force_n + ev_lo.bumpstop_spring_n)
-                    - (ev_hi.spring_force_n + ev_hi.bumpstop_spring_n))
+                let k_susp_strut = ((static_strut_force(strut_travel[i] - eps)
+                    - static_strut_force(strut_travel[i] + eps))
                     / (2.0 * eps))
                     .max(5_000.0);
                 let k_susp_z = k_susp_strut * sz * sz;
@@ -2685,8 +2695,8 @@ impl CarPhysicsConfig {
                 let tyre_deflect = TYRE_RADIUS_M - hw.z;
                 let f_tyre = K_TYRE * tyre_deflect;
 
-                // Exact series equilibrium step (`0x0048f350` with NGP `0.075` step).
-                let delta_s = (f_susp_z - f_tyre) / (K_TYRE + k_susp_z);
+                // Exact series equilibrium step (`0x0048f350` with `1 / sz` motion ratio & NGP `0.075` step).
+                let delta_s = (f_susp_z - f_tyre) / ((K_TYRE + k_susp_z) * sz);
                 if delta_s.abs() > 1e-5 {
                     let s_min = w.inner_bump_pos.min(w.outer_droop_pos) - 0.02;
                     let s_max = w.inner_bump_pos.max(w.outer_droop_pos) + 0.02;

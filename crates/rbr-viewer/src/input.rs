@@ -2463,6 +2463,52 @@ impl InputManager {
 
         (inputs, actions, pad_used)
     }
+
+    /// Lightweight gamepad/wheel activity poll for frontend idle & `CAttractDaemon` abort
+    /// (`RBR!0x005452b0..0x00545483`). Returns `true` when any connected controller presses a
+    /// button or deflects an axis significantly (`|v| > 0.45`).
+    pub fn poll_any_gamepad_activity(&mut self) -> bool {
+        let Some(gilrs) = self.gilrs.as_mut() else {
+            return false;
+        };
+        let mut active = false;
+        while let Some(ev) = gilrs.next_event() {
+            match ev.event {
+                EventType::ButtonPressed(_, code) => {
+                    self.raw_buttons
+                        .insert((ev.id, code.into_u32()), (true, 1.0));
+                    active = true;
+                }
+                EventType::ButtonReleased(_, code) => {
+                    self.raw_buttons
+                        .insert((ev.id, code.into_u32()), (false, 0.0));
+                }
+                EventType::ButtonChanged(_, val, code) => {
+                    let v = if val.is_finite() { val } else { 0.0 };
+                    let prev = self
+                        .raw_buttons
+                        .insert((ev.id, code.into_u32()), (v > 0.5, v))
+                        .is_some_and(|(p, _)| p);
+                    if !prev && v > 0.5 {
+                        active = true;
+                    }
+                }
+                EventType::AxisChanged(_, val, code) => {
+                    if val.is_finite() {
+                        let prev = self
+                            .raw_axes
+                            .insert((ev.id, code.into_u32()), val)
+                            .unwrap_or(0.0);
+                        if (val - prev).abs() > 0.25 && val.abs() > 0.45 {
+                            active = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        active
+    }
 }
 
 /// Merges digital keyboard steering with analog gamepad steering without cancelling simultaneous

@@ -621,13 +621,13 @@ impl Default for TrackWindConfig {
                 add_car_velocity: true,
             },
             snow_emitter: PrecipEmitterConfig {
-                fall_height_m: 12.0,
-                forward_dist_m: 0.8,
+                fall_height_m: 13.0,
+                forward_dist_m: 0.5,
                 add_car_velocity: true,
             },
             snow2_emitter: PrecipEmitterConfig {
-                fall_height_m: 12.0,
-                forward_dist_m: 0.8,
+                fall_height_m: 13.0,
+                forward_dist_m: 0.5,
                 add_car_velocity: true,
             },
         }
@@ -645,14 +645,16 @@ pub fn parse_track_wind_ini(bytes: &[u8], track_id: u32) -> Option<TrackWindConf
     let sec = doc.section(&sec_name)?;
     let f = |k: &str, d: f32| sec.get_f32(k).filter(|v| v.is_finite()).unwrap_or(d);
     let b = |k: &str, d: bool| sec.get_bool(k).unwrap_or(d);
+    // Exact retail `0x004a0910`: all 4 emitters default independently to `(13.0, 0.5, true)` with
+    // no cascading from primary (`Rain*`/`Snow*`) into distant (`Rain*D`/`Snow*D`).
     let rain_primary = PrecipEmitterConfig {
         fall_height_m: f("RainFallHeight", 13.0),
         forward_dist_m: f("RainForwardDistance", 0.5),
         add_car_velocity: b("RainAddCarVelocity", true),
     };
     let snow_primary = PrecipEmitterConfig {
-        fall_height_m: f("SnowFallHeight", 12.0),
-        forward_dist_m: f("SnowForwardDistance", 0.8),
+        fall_height_m: f("SnowFallHeight", 13.0),
+        forward_dist_m: f("SnowForwardDistance", 0.5),
         add_car_velocity: b("SnowAddCarVelocity", true),
     };
     Some(TrackWindConfig {
@@ -666,15 +668,15 @@ pub fn parse_track_wind_ini(bytes: &[u8], track_id: u32) -> Option<TrackWindConf
         wind_period_s: f("WindPerturbationTime", 1.0).max(0.05),
         rain_emitter: rain_primary,
         rain2_emitter: PrecipEmitterConfig {
-            fall_height_m: f("RainFallHeightD", rain_primary.fall_height_m),
-            forward_dist_m: f("RainForwardDistanceD", rain_primary.forward_dist_m),
-            add_car_velocity: b("RainAddCarVelocityD", rain_primary.add_car_velocity),
+            fall_height_m: f("RainFallHeightD", 13.0),
+            forward_dist_m: f("RainForwardDistanceD", 0.5),
+            add_car_velocity: b("RainAddCarVelocityD", true),
         },
         snow_emitter: snow_primary,
         snow2_emitter: PrecipEmitterConfig {
-            fall_height_m: f("SnowFallHeightD", snow_primary.fall_height_m),
-            forward_dist_m: f("SnowForwardDistanceD", snow_primary.forward_dist_m),
-            add_car_velocity: b("SnowAddCarVelocityD", snow_primary.add_car_velocity),
+            fall_height_m: f("SnowFallHeightD", 13.0),
+            forward_dist_m: f("SnowForwardDistanceD", 0.5),
+            add_car_velocity: b("SnowAddCarVelocityD", true),
         },
     })
 }
@@ -915,17 +917,22 @@ impl Default for Part2DChannelConfig {
 /// (`RBR!0x005f7d40`):
 /// - `0`: `[Effect Rain]`, `1`: `[Effect Rain Mid]`, `2`: `[Effect Rain Max]`,
 /// - `3`: `[Effect Rain Move]`, `4`: `[Effect Wiper Top]`, `5`: `[Effect Wiper Edge]`,
-/// - `6`: `[Effect Wiper Trail]`, `7`: `[Effect Bug Splash]`, `8`: `RainTrailMid`,
-/// - `9`: `RainTrailEnd`, `10`: `[Effect Break]`, `11`: `[Effect Camera Dirt]`.
+/// - `6`: `[Effect Wiper Trail]`, `7`: `[Effect Bug Splash]` (`0x005f2080..0x005f23e0`),
+/// - `8`: `RainTrailEnd` (`CParticleEffectRainTrailEnd`, vt `0x0074f010`),
+/// - `9`: `RainTrailMid` (`CParticleEffectRainTrailMid`, vt `0x0074f02c`),
+/// - `10`: `RainBackground` (`CParticleEffectRainBackground`, vt `0x0074f048`, `WS_Rain_Background.dds`),
+/// - `11`: `[Effect Camera Dirt]`.
 ///
-/// Provenance: rbr_sse_non4gb:0x005f7d40, rbr_sse_non4gb:0x00452020
+/// Provenance: rbr_sse_non4gb:0x005f7d40, rbr_sse_non4gb:0x00452020, rbr_sse_non4gb:0x005f2080
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Part2DConfig {
     /// `[Particle System] Minimum Car Speed` converted from km/h to m/s (`* 0.277778`, def `25 km/h`).
     pub min_car_speed_mps: f32,
-    /// `[Particle System] Medium Car Speed` converted from km/h to m/s (def `75 km/h`).
+    /// `[Particle System] Medium Car Speed` converted from km/h to m/s (def `75 km/h`; unreferenced by retail exe).
     pub medium_car_speed_mps: f32,
     pub channels: [Part2DChannelConfig; 12],
+    /// 4 `[Effect Bug Splash]` RGBA palette colors (`Alpha/Red/Green/Blue`..`3`, `RBR!0x005f2080`).
+    pub bug_splash_palette: [[f32; 4]; 4],
 }
 
 impl Default for Part2DConfig {
@@ -970,6 +977,12 @@ impl Default for Part2DConfig {
             min_car_speed_mps: 25.0 * (1.0 / 3.6),
             medium_car_speed_mps: 75.0 * (1.0 / 3.6),
             channels,
+            bug_splash_palette: [
+                [166.0 / 255.0, 153.0 / 255.0, 54.0 / 255.0, 1.0],
+                [116.0 / 255.0, 67.0 / 255.0, 40.0 / 255.0, 1.0],
+                [131.0 / 255.0, 106.0 / 255.0, 40.0 / 255.0, 1.0],
+                [152.0 / 255.0, 131.0 / 255.0, 76.0 / 255.0, 1.0],
+            ],
         }
     }
 }
@@ -989,7 +1002,7 @@ pub fn parse_part2d_ini(bytes: &[u8]) -> Part2DConfig {
             cfg.medium_car_speed_mps = v * 0.277_778;
         }
     }
-    let section_map: [(usize, &str); 10] = [
+    let section_map: [(usize, &str); 9] = [
         (0, "Effect Rain"),
         (1, "Effect Rain Mid"),
         (2, "Effect Rain Max"),
@@ -998,7 +1011,6 @@ pub fn parse_part2d_ini(bytes: &[u8]) -> Part2DConfig {
         (5, "Effect Wiper Edge"),
         (6, "Effect Wiper Trail"),
         (7, "Effect Bug Splash"),
-        (10, "Effect Break"),
         (11, "Effect Camera Dirt"),
     ];
     for (slot, sec_name) in section_map {
@@ -1058,9 +1070,35 @@ pub fn parse_part2d_ini(bytes: &[u8]) -> Part2DConfig {
             c("Alpha", ch.rgba[3]),
         ];
     }
-    // Trail slots 8 & 9 inherit drop color/lifetime defaults from slot 3 (`Effect Rain Move`).
+    // Load all 4 `[Effect Bug Splash]` RGBA palette colors (`RBR!0x005f2080`: `Alpha/Red/Green/Blue`..`3`).
+    if let Some(bug) = doc.section("Effect Bug Splash") {
+        let suffixes = ["", "1", "2", "3"];
+        for (idx, sfx) in suffixes.iter().enumerate() {
+            let mut rgba = cfg.bug_splash_palette[idx];
+            let k_r = format!("Red{sfx}");
+            let k_g = format!("Green{sfx}");
+            let k_b = format!("Blue{sfx}");
+            let k_a = format!("Alpha{sfx}");
+            if let Some(v) = bug.get_f32(&k_r).filter(|v| v.is_finite()) {
+                rgba[0] = (v / 255.0).clamp(0.0, 1.0);
+            }
+            if let Some(v) = bug.get_f32(&k_g).filter(|v| v.is_finite()) {
+                rgba[1] = (v / 255.0).clamp(0.0, 1.0);
+            }
+            if let Some(v) = bug.get_f32(&k_b).filter(|v| v.is_finite()) {
+                rgba[2] = (v / 255.0).clamp(0.0, 1.0);
+            }
+            if let Some(v) = bug.get_f32(&k_a).filter(|v| v.is_finite()) {
+                rgba[3] = (v / 255.0).clamp(0.0, 1.0);
+            }
+            cfg.bug_splash_palette[idx] = rgba;
+        }
+    }
+    // Slot 8 (`RainTrailEnd`) & Slot 9 (`RainTrailMid`) inherit drop color/lifetime from slot 3 (`Effect Rain Move`).
     cfg.channels[8] = cfg.channels[3];
     cfg.channels[9] = cfg.channels[3];
+    // Slot 10 (`RainBackground`, `WS_Rain_Background.dds`) inherits rain defaults (`[Effect Break]` is unreferenced).
+    cfg.channels[10] = cfg.channels[0];
     cfg
 }
 
@@ -6393,7 +6431,10 @@ AmbientRed = 0.6
             assert!((w10.wind_base_phys[0] - 10.0).abs() < 1e-4);
             assert!((w10.wind_period_s - 1.0).abs() < 1e-4);
             assert!((w10.rain_emitter.fall_height_m - 7.0).abs() < 1e-4);
+            assert!((w10.rain2_emitter.fall_height_m - 13.0).abs() < 1e-4);
             assert!((w10.snow_emitter.fall_height_m - 12.0).abs() < 1e-4);
+            assert!((w10.snow2_emitter.fall_height_m - 13.0).abs() < 1e-4);
+            assert!((w10.snow2_emitter.forward_dist_m - 0.5).abs() < 1e-4);
 
             let nice = parse_weather_pool_ini(&crate::vfs::read_rbz_entry(&misc, "Misc/nice_w.ini").unwrap());
             let bad = parse_weather_pool_ini(&crate::vfs::read_rbz_entry(&misc, "Misc/bad_w.ini").unwrap());
@@ -6414,7 +6455,10 @@ AmbientRed = 0.6
             let p2d = parse_part2d_ini(&crate::vfs::read_rbz_entry(&misc, "Misc/Part2D.ini").unwrap());
             assert!((p2d.min_car_speed_mps - 25.0 * 0.277_778).abs() < 1e-3);
             assert_eq!(p2d.channels[0].buffer_size, 150);
+            assert_eq!(p2d.channels[10].buffer_size, 150); // Slot 10 = RainBackground
             assert_eq!(p2d.channels[11].buffer_size, 8);
+            assert!((p2d.bug_splash_palette[1][0] - 116.0 / 255.0).abs() < 1e-4);
+            assert!((p2d.bug_splash_palette[3][2] - 76.0 / 255.0).abs() < 1e-4);
         }
 
         // 3. All 14 shipped `Maps/PS_*.ini` files parse skidmarks, aliases, emitters, signal handlers, and fake smoke.

@@ -1099,7 +1099,11 @@ impl LuaParser {
             }
             _ => {
                 let expr = self.parse_expr()?;
-                Ok(LuaStmt::Expr(expr))
+                if matches!(expr, LuaExpr::Call { .. }) {
+                    Ok(LuaStmt::Expr(expr))
+                } else {
+                    Err(format!("expected call or assignment statement, got {expr:?}"))
+                }
             }
         }
     }
@@ -1675,10 +1679,15 @@ impl LuaScriptRuntime {
 }
 
 fn normalize_rel_asset_path(raw: &str) -> String {
-    raw.replace("\\\\", "/")
-        .replace('\\', "/")
-        .trim_start_matches('/')
-        .to_string()
+    let mut s = raw.replace("\\\\", "/").replace('\\', "/");
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    let mut slice = s.trim_start_matches('/');
+    while let Some(rest) = slice.strip_prefix("./") {
+        slice = rest.trim_start_matches('/');
+    }
+    slice.to_string()
 }
 
 fn extract_quoted_strings(line: &str) -> Vec<String> {
@@ -1833,15 +1842,26 @@ mod tests {
             }
             total += 1;
         }
-        // Only Warthog's 11 unused `*_test_redbull_*.lua` dev files (stray `end`) and
-        // `scripts/load_cow_walk_03.lua` (stray trailing `<` at EOF) have broken Lua syntax in `Scripts.rbz`.
-        assert!(
-            parse_errors.iter().all(|(p, _)| {
-                p.contains("test_redbull_") || p == "scripts/load_cow_walk_03.lua"
-            }),
-            "unexpected Lua parse errors in shipped Scripts.rbz: {parse_errors:?}"
+        // Warthog shipped 12 malformed `.lua` scripts (`11` `*_test_redbull_*.lua` stray `end` +
+        // `scripts/load_cow_walk_03.lua` trailing `<`) plus `18` non-Lua placeholder `load_crash_*.lua`
+        // files containing literal `"blah blah blah"`. All remaining shipped scripts must parse & run.
+        let mut placeholder_crash_errors = 0usize;
+        let mut syntax_errors = 0usize;
+        for (p, _) in &parse_errors {
+            if p.contains("test_redbull_") || p == "scripts/load_cow_walk_03.lua" {
+                syntax_errors += 1;
+            } else if p.contains("load_crash_") {
+                placeholder_crash_errors += 1;
+            } else {
+                panic!("unexpected Lua parse error in shipped Scripts.rbz: {p}");
+            }
+        }
+        assert_eq!(syntax_errors, 12, "expected 12 Warthog syntax-error scripts");
+        assert_eq!(
+            placeholder_crash_errors, 18,
+            "expected 18 Warthog placeholder load_crash_*.lua scripts"
         );
-        assert!(total >= 735, "expected >=735 valid shipped scripts in Scripts.rbz, ran {total}");
+        assert!(total >= 719, "expected >=719 valid shipped scripts in Scripts.rbz, ran {total}");
         assert_eq!(collision_yes, 146, "expected exactly 146 CreateCollisionMesh()==1 scripts");
         assert_eq!(collision_no, 71, "expected exactly 71 CreateCollisionMesh()==0 scripts");
         assert_eq!(trigger_scripts, 31, "expected 31 shipped Trigger() scripts");
@@ -1878,8 +1898,8 @@ mod tests {
         assert!(
             host.characters
                 .iter()
-                .any(|c| c.sgs.to_ascii_lowercase().contains("driver_2_1.sgs")),
-            "expected driver_2_1.sgs from GetRallyPlace(1)=5, got {:?}",
+                .any(|c| c.sgs.eq_ignore_ascii_case("Sgs/driver_2_1.sgs")),
+            "expected normalized Sgs/driver_2_1.sgs (no leading ./) from GetRallyPlace(1)=5, got {:?}",
             host.characters
         );
 

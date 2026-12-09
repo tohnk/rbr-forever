@@ -299,7 +299,8 @@ pub struct ArpBlock {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArpWheelDescriptor {
     pub is_steerable: bool,
-    pub wheel_scale_04: f32,
+    /// `+0x04`: `u32` wheel mesh node ID (`RBR!0x005ff4fb`, `0x00600896`; e.g. `1316/1263/1265/1261` in `rse1.arp`).
+    pub wheel_node_id: u32,
     pub max_travel: f32,
     pub tie_rod_len: f32,
     pub wishbone_len: f32,
@@ -316,6 +317,7 @@ pub struct ArpWheelDescriptor {
     pub axle_local: [f32; 3],
     pub kingpin_x: f32,
     pub min_strut_len: f32,
+    /// `+0x90`: active `f32` param (e.g. `-0.05` in `rse1.arp`); `+0x94..+0x9c` unread padding.
     pub tail: [f32; 4],
 }
 
@@ -405,9 +407,10 @@ impl ArpWheelDescriptor {
         let f = |off: usize| f32::from_le_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]]);
         let v3 = |off: usize| [f(off), f(off + 4), f(off + 8)];
         let is_steerable = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) != 0;
+        let wheel_node_id = u32::from_le_bytes([d[4], d[5], d[6], d[7]]);
         Self {
             is_steerable,
-            wheel_scale_04: f(0x04),
+            wheel_node_id,
             max_travel: f(0x08),
             tie_rod_len: f(0x0c),
             wishbone_len: f(0x10),
@@ -466,10 +469,16 @@ impl ArpWheelDescriptor {
         let r_s2 = l_eff * l_eff - h * h;
         let a = (self.wishbone_len * self.wishbone_len - r_s2 + d_p * d_p) / (2.0 * d_p);
         let sgn_arm = if self.sgn_arm < 0.0 { -1.0 } else { 1.0 };
-        let b = sgn_arm * (self.wishbone_len * self.wishbone_len - a * a).max(0.0).sqrt();
+        // Exact retail `RBR!0x005ffa8f..0x005ffb4e`: clamp `cos_arm` to `[-1, 1]` and rescale cleanly
+        // along the wishbone circle so out-of-reach targets stay pinned to radius `wishbone_len`.
+        let cos_arm = (a / self.wishbone_len).clamp(-1.0, 1.0);
+        let sin_arm = sgn_arm * (1.0 - cos_arm * cos_arm).max(0.0).sqrt();
         let lbj_vf = vec3_add(
             self.arm_pivot,
-            vec3_add(vec3_scale(e_x, a), vec3_scale(e_y, b)),
+            vec3_add(
+                vec3_scale(e_x, self.wishbone_len * cos_arm),
+                vec3_scale(e_y, self.wishbone_len * sin_arm),
+            ),
         );
 
         // Step 2: World kingpin axis `K_world` and knuckle-local kingpin axis `K_local`
@@ -963,10 +972,47 @@ fn dist3_f32_safe(a: [f32; 3], b: [f32; 3]) -> f64 {
     if d.is_finite() { d } else { 0.0 }
 }
 
-/// Trailing 8-byte event entry at the end of an `.arp` file (`0x005fe187`).
+/// Trailing 8-byte event entry at the end of an `.arp` file (`RBR!0x005fe187`, `0x005fea00`,
+/// `0x005feac0`): `words[0]` = `f32` timestamp in seconds, `words[1]` = `u32` event ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArpEvent {
     pub words: [u32; 2],
+}
+
+impl ArpEvent {
+    /// Recorded event trigger timestamp in seconds (`RBR!0x005fea6e..0x005fea73`).
+    #[must_use]
+    pub const fn timestamp_s(self) -> f32 {
+        f32::from_bits(self.words[0])
+    }
+
+    /// Recorded event ID (`RBR!0x005fe890`: `0xf000_0000..=0xf000_0009` = `start_animation0..=9`,
+    /// `0xf000_000a..=0xf000_0013` = `end_animation0..=9`).
+    #[must_use]
+    pub const fn event_id(self) -> u32 {
+        self.words[1]
+    }
+
+    /// Resolves this event ID to its retail `.dls` Section-9 animation node name (`RBR!0x005fe890`).
+    #[must_use]
+    pub fn dls_animation_name(self) -> Option<String> {
+        arp_event_dls_node_name(self.words[1])
+    }
+}
+
+/// Maps retail `.arp` replay event IDs (`RBR!0x005fe890`) to their `.dls` Section-9 named-node
+/// identifiers:
+/// - `0xf000_0000..=0xf000_0009` -> `"start_animation0"`..=`"start_animation9"`
+/// - `0xf000_000a..=0xf000_0013` -> `"end_animation0"`..=`"end_animation9"`
+///
+/// Provenance: rbr_sse_non4gb:0x005fe890, rbr_sse_non4gb:0x005fea00, rbr_sse_non4gb:0x005feac0
+#[must_use]
+pub fn arp_event_dls_node_name(event_id: u32) -> Option<String> {
+    match event_id {
+        0xf000_0000..=0xf000_0009 => Some(format!("start_animation{}", event_id - 0xf000_0000)),
+        0xf000_000a..=0xf000_0013 => Some(format!("end_animation{}", event_id - 0xf000_000a)),
+        _ => None,
+    }
 }
 
 /// Fully parsed `.arp` (`LPRA` v3) animated replay container.
@@ -2173,5 +2219,38 @@ mod tests {
             assert!((0.0..=200.0).contains(&wn.slip_vel_1c));
             assert!((0.0..=200.0).contains(&wn.slip_vel_28));
         }
+
+        // 4. Verify `wheel_node_id: u32` (`RBR!0x005ff4fb`), wishbone out-of-reach clamping, and
+        //    `ArpEvent::dls_animation_name` (`RBR!0x005fe890`).
+        let descs = rse1
+            .primary_car()
+            .expect("car")
+            .car_header
+            .as_ref()
+            .expect("hdr")
+            .wheel_descriptors_decoded();
+        assert_eq!(
+            descs.map(|d| d.wheel_node_id),
+            [1316, 1263, 1265, 1261],
+            "rse1.arp wheel_node_id u32 values must match retail 0x005ff4fb"
+        );
+        let extreme = descs[0]
+            .solve_macpherson_3d(10.0, 0.0)
+            .expect("out-of-reach wishbone clamps cleanly");
+        let arm_r = vec3_len(vec3_sub(extreme.lbj_vf, descs[0].arm_pivot));
+        assert!(
+            (arm_r - descs[0].wishbone_len).abs() < 1e-4,
+            "clamped wishbone radius must stay equal to wishbone_len: got {arm_r} vs {}",
+            descs[0].wishbone_len
+        );
+        assert_eq!(
+            arp_event_dls_node_name(0xf000_0001).as_deref(),
+            Some("start_animation1")
+        );
+        assert_eq!(
+            arp_event_dls_node_name(0xf000_000a).as_deref(),
+            Some("end_animation0")
+        );
+        assert_eq!(arp_event_dls_node_name(0xf000_0014), None);
     }
 }

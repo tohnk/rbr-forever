@@ -7966,25 +7966,19 @@ impl LauncherMenu {
     #[must_use]
     pub fn stock_car_info_for_selected(&self) -> Option<&RetailCarInfoSpec> {
         let car = self.current_car()?;
-        let low = format!("{} {}", car.folder_name, car.display_name).to_ascii_lowercase();
-        let idx = if low.contains("xsara") {
-            0
-        } else if low.contains("accent") {
-            1
-        } else if low.contains("mg_zr") || low.contains("mg zr") {
-            2
-        } else if low.contains("evo_vii") || low.contains("evo vii") || low.contains("evo7") || low.contains("lancer") && low.contains("vii") {
-            3
-        } else if low.contains("206") {
-            4
-        } else if low.contains("impreza03") || low.contains("impreza 2003") || low.contains("impreza wrc 2003") {
-            5
-        } else if low.contains("corolla") {
-            6
-        } else if low.contains("impreza00") || low.contains("impreza 2000") || low.contains("impreza wrc 2000") {
-            7
-        } else {
-            return None;
+        // Match strictly against retail RBR's 8 stock car folder names (`out/rbr_game/Cars/`) so
+        // RSF mod cars (e.g. `Citroen_Xsara_KitCar`, `Xsara_2006`) never get misclassified as stock.
+        let folder = car.folder_name.trim().to_ascii_lowercase();
+        let idx = match folder.as_str() {
+            "xsara" => 0,
+            "accent" => 1,
+            "mg_zr" => 2,
+            "lancer_evo_vii" => 3,
+            "peugeot_206" => 4,
+            "impreza03" => 5,
+            "corolla" => 6,
+            "impreza00" => 7,
+            _ => return None,
         };
         self.stock_car_specs.get(idx)
     }

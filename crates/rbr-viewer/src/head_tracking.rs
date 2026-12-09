@@ -61,7 +61,12 @@ impl HeadPose {
 
     #[must_use]
     pub fn is_nonzero(self) -> bool {
-        self.yaw_rad.abs() > 1e-5 || self.pitch_rad.abs() > 1e-5 || self.roll_rad.abs() > 1e-5
+        self.yaw_rad.abs() > 1e-5
+            || self.pitch_rad.abs() > 1e-5
+            || self.roll_rad.abs() > 1e-5
+            || self.translation_m[0].abs() > 1e-5
+            || self.translation_m[1].abs() > 1e-5
+            || self.translation_m[2].abs() > 1e-5
     }
 }
 
