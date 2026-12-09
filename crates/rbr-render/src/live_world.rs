@@ -1342,7 +1342,17 @@ struct FrameUniform {
     car_wear_mud: vec4<f32>,
     car_window_cracks: vec4<f32>,
     env_params: vec4<f32>,
-    models: array<mat4x4<f32>, 25>,
+    models: array<mat4x4<f32>, 29>,
+    cam_fwd: vec4<f32>,
+    scatter_sun_c41: vec4<f32>,
+    scatter_sun_c55: vec4<f32>,
+    scatter_terr_c56: vec4<f32>,
+    scatter_beta_dr_c59: vec4<f32>,
+    scatter_beta_dm_c60: vec4<f32>,
+    scatter_brm_c61: vec4<f32>,
+    scatter_hg_c63: vec4<f32>,
+    retail_fog_color: vec4<f32>,
+    retail_fog_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -1367,6 +1377,7 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) tex_kind: f32,
+    @location(3) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -1376,6 +1387,7 @@ fn vs_flare(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.color = in.color;
     out.tex_kind = in.tex_kind;
+    out.world_pos = in.position;
     return out;
 }
 
@@ -1396,22 +1408,48 @@ fn encode_if_non_srgb(rgb_in: vec3<f32>) -> vec3<f32> {
     return rgb;
 }
 
+// Retail linear fog transmittance (`HedgeHog3D.dll!0x10014710`, `0x1009024c`):
+// attenuates additive car light flares cleanly toward 0 in dense stage fog without grey boxes.
+fn eval_flare_fog_factor(world_pos: vec3<f32>) -> f32 {
+    let dist = length(world_pos - frame.eye_pos.xyz);
+    if (frame.retail_fog_params.w > 0.5) {
+        let fog_start = frame.retail_fog_color.w;
+        let fog_end = frame.retail_fog_params.x;
+        let span = fog_end - fog_start;
+        if (abs(span) <= 1e-4) {
+            return 0.0;
+        }
+        return clamp((fog_end - dist) / span, 0.0, 1.0);
+    }
+    if (frame.fog_params.y > 0.0001) {
+        let fog_start = frame.fog_color.w;
+        let fog_end = frame.fog_params.x;
+        let span = fog_end - fog_start;
+        if (span > 1e-4) {
+            let t = clamp((dist - fog_start) / span, 0.0, 1.0) * clamp(frame.fog_params.y, 0.0, 1.0);
+            return clamp(1.0 - t, 0.0, 1.0);
+        }
+    }
+    return 1.0;
+}
+
 @fragment
 fn fs_flare(in: VsOut) -> @location(0) vec4<f32> {
     let s_sun = textureSample(sunflare_tex, flare_sampler, in.uv);
     let s_ref = textureSample(refl_flare_tex, flare_sampler, in.uv);
+    let fog_f = eval_flare_fog_factor(in.world_pos);
     // Decode sRGB flare vertex colours to linear before modulating sRGB-sampled textures (`Audit C M9a`).
     let lin_col = pow(max(in.color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
     if (in.tex_kind >= 0.5) {
         // Retail `Textures/reflection_flare.tga` (`HedgeHog3D.dll!0x10018670`):
         // white RGB + downward-tapering alpha streak.
-        let a = s_ref.a * in.color.a;
+        let a = s_ref.a * in.color.a * fog_f;
         let rgb = encode_if_non_srgb(lin_col * s_ref.rgb * a);
         return vec4<f32>(rgb, clamp(a, 0.0, 1.0));
     }
     // Retail `Textures/flare/sunflare02.dds` (`HedgeHog3D.dll!0x100707bb`, `0x10016fd0`):
     // radial RGB glow on black background (`A=255`).
-    let rgb_lin = lin_col * s_sun.rgb * in.color.a;
+    let rgb_lin = lin_col * s_sun.rgb * in.color.a * fog_f;
     let peak = max(rgb_lin.r, max(rgb_lin.g, rgb_lin.b));
     return vec4<f32>(encode_if_non_srgb(rgb_lin), clamp(peak, 0.0, 1.0));
 }

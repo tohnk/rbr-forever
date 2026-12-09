@@ -395,6 +395,10 @@ impl GpuVertex {
 pub enum RenderLayer {
     /// Horizon / superbowl distant scenery (drawn before stage opaque, gentler fog).
     Sky,
+    /// Depth-only `.lbs` `(1, 4)` `CHH_ClipPlanes` Z-prepass drawn strictly after `SuperBowl`
+    /// (`Sky`) and before `Reflection` / `Opaque` (`HedgeHog3D.dll!0x10028ed0`: Pass 1
+    /// `!cull_backface` `D3DCULL_NONE`, Pass 2 `cull_backface` `D3DCULL_CCW`).
+    ClipPlanes,
     /// Pre-terrain `.lbs` `(1, 7)` `CHH_KReflectionObject` lake/sky reflections drawn right after
     /// `SuperBowl` and before `Opaque` terrain strictly in `.lbs` authoring order with `ZWrite=false`
     /// and `SRCALPHA/INVSRCALPHA` (`HedgeHog3D.dll!0x1007566b`, `0x10030da0`, `0x10057bb5`).
@@ -405,6 +409,10 @@ pub enum RenderLayer {
     Cutout,
     /// Alpha-blended surfaces (car glass, headlight lenses, translucent overlays).
     Transparent,
+    /// Depth-only `.sgc` `pc_e_premove` (`NHedgehog::COcclusionGeometry`, `HedgeHog3D.dll!0x10074ad0`)
+    /// cabin shell drawn strictly after `Transparent` car glass and before 3D world particles,
+    /// gated strictly to exterior car-visible cameras (`!cockpit_interior && !bumper_cam`).
+    ParticleOcclusion,
 }
 
 /// Level-of-detail / quality-tier culling class for `.lbs` `GeomBlocks`, `ObjectBlocks`, and
@@ -1750,6 +1758,15 @@ pub struct SceneData {
     pub stage_animation_groups: Vec<LbsAnimationGroup>,
     /// Stage-authored `.dls` speed-lead character animation triggers (`RBR!0x00477ff0`, `RR-13`).
     pub stage_animation_triggers: Vec<DlsAnimationTrigger>,
+    /// Stage spatial visibility cell AABBs from `.lbs` `(2, 0x0a)` (`HedgeHog3D.dll!0x10056d90`).
+    pub stage_visibility_aabbs: Vec<([f32; 3], [f32; 3])>,
+    /// Stage global bounding box `(min, max)` from `.lbs` `(2, 0x10)` (`HedgeHog3D.dll!0x100597c0`).
+    pub stage_track_bounds: Option<([f32; 3], [f32; 3])>,
+    /// Per-car `.sgc` `k_windscreen` physical quad aspect `W / H` (`HedgeHog3D.dll!0x100201b0` +
+    /// `RBR!0x005f6930`), driving car-proportional 2D rain/wiper horizontal scaling.
+    pub windscreen_quad_aspect: Option<f32>,
+    /// Per-car `.sgc` `k_windscreen` UV-to-world scale (`HedgeHog3D.dll!0x100201b0 +0x70`).
+    pub windscreen_uv_world_scale: Option<f32>,
     pub stage_textures_resolved: usize,
     pub stage_textures_total: usize,
     pub car_textures_resolved: usize,
@@ -1803,6 +1820,10 @@ impl SceneData {
             stage_animated_placements: Vec::new(),
             stage_animation_groups: Vec::new(),
             stage_animation_triggers: Vec::new(),
+            stage_visibility_aabbs: Vec::new(),
+            stage_track_bounds: None,
+            windscreen_quad_aspect: None,
+            windscreen_uv_world_scale: None,
             stage_textures_resolved: 0,
             stage_textures_total: 0,
             car_textures_resolved: 0,

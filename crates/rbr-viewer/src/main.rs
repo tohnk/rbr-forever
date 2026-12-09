@@ -4053,8 +4053,16 @@ fn sync_renderer_to_sim_with_cam(
     });
     renderer.set_hide_driver_in_cockpit(cam_view.hide_driver);
     renderer.set_cockpit_interior_mode(cam_view.interior_shell);
+    renderer.set_bumper_camera_mode(matches!(rig.cam_mode, DriveCameraMode::Bumper));
+    renderer.set_image_filter_speed_mps(st.linear_vel_phys.length());
+    renderer.notify_image_filter_crash_impulse(st.last_impact_impulse_ns);
     if let Some(m) = menu {
         renderer.set_cockpit_visibility(m.cockpit_config.visibility);
+        if !m.rbr_ini_settings.enable_filters
+            && renderer.image_filter() != rbr_render::RetailImageFilter::Off
+        {
+            renderer.set_image_filter(rbr_render::RetailImageFilter::Off);
+        }
     }
     renderer.set_rearview_mirror(cam_view.mirror_rtt, cam_view.mirror_virtual);
     let clock_state = match rig.session.phase {
@@ -4640,8 +4648,15 @@ fn sync_renderer_to_replay_pose_with_cam(
     );
     renderer.set_hide_driver_in_cockpit(cam_view.hide_driver);
     renderer.set_cockpit_interior_mode(cam_view.interior_shell);
+    renderer.set_bumper_camera_mode(matches!(rrig.cam_mode, DriveCameraMode::Bumper));
+    renderer.set_image_filter_speed_mps(pose.frame.speed_kmh.abs() / 3.6);
     if let Some(m) = menu {
         renderer.set_cockpit_visibility(m.cockpit_config.visibility);
+        if !m.rbr_ini_settings.enable_filters
+            && renderer.image_filter() != rbr_render::RetailImageFilter::Off
+        {
+            renderer.set_image_filter(rbr_render::RetailImageFilter::Off);
+        }
     }
     renderer.set_rearview_mirror(cam_view.mirror_rtt, cam_view.mirror_virtual);
     renderer.set_start_clock_state(StartClockDisplayState::from_seconds(
@@ -15383,12 +15398,32 @@ impl ViewerApp {
                             return false;
                         }
                         KeyCode::F4 if !repeat => {
-                            let next = self.menu.hud_config.rbrhud_overlay_pack.next();
-                            self.menu.hud_config.rbrhud_overlay_pack = next;
-                            self.prev_applied_hud_config.rbrhud_overlay_pack = next;
-                            let _ = self.menu.persist_controls_ini();
-                            self.menu.status_message =
-                                Some(format!("RBRHUD OVERLAY: {}", next.label()));
+                            let shift_held = self.modifiers.shift_key()
+                                || self.keys_down.contains(&KeyCode::ShiftLeft)
+                                || self.keys_down.contains(&KeyCode::ShiftRight);
+                            if shift_held {
+                                if self.menu.rbr_ini_settings.enable_filters {
+                                    if let Some(renderer) = self.renderer.as_mut() {
+                                        let next = renderer.cycle_image_filter();
+                                        self.menu.status_message = Some(format!(
+                                            "IMAGE FILTER: {}",
+                                            next.menu_label()
+                                        ));
+                                    }
+                                } else {
+                                    self.menu.status_message = Some(
+                                        "IMAGE FILTERS DISABLED (ENABLE IN CONTROLS -> PAGE 5)"
+                                            .to_string(),
+                                    );
+                                }
+                            } else {
+                                let next = self.menu.hud_config.rbrhud_overlay_pack.next();
+                                self.menu.hud_config.rbrhud_overlay_pack = next;
+                                self.prev_applied_hud_config.rbrhud_overlay_pack = next;
+                                let _ = self.menu.persist_controls_ini();
+                                self.menu.status_message =
+                                    Some(format!("RBRHUD OVERLAY: {}", next.label()));
+                            }
                             return false;
                         }
                         KeyCode::F6 if !repeat => {
@@ -15596,7 +15631,17 @@ impl ViewerApp {
                             return false;
                         }
                         KeyCode::F5 if !repeat => {
-                            self.director_save_cut();
+                            let shift_held = self.modifiers.shift_key()
+                                || self.keys_down.contains(&KeyCode::ShiftLeft)
+                                || self.keys_down.contains(&KeyCode::ShiftRight);
+                            if shift_held {
+                                if let Some(renderer) = self.renderer.as_mut() {
+                                    renderer.set_image_filter(rbr_render::RetailImageFilter::Off);
+                                }
+                                self.menu.status_message = Some("IMAGE FILTER: OFF".to_string());
+                            } else {
+                                self.director_save_cut();
+                            }
                             return false;
                         }
                         KeyCode::F9 if !repeat => {
@@ -15778,13 +15823,47 @@ impl ViewerApp {
                                 return false;
                             }
                             KeyCode::F4 => {
-                                let next = self.menu.hud_config.rbrhud_overlay_pack.next();
-                                self.menu.hud_config.rbrhud_overlay_pack = next;
-                                self.prev_applied_hud_config.rbrhud_overlay_pack = next;
-                                let _ = self.menu.persist_controls_ini();
-                                self.menu.status_message =
-                                    Some(format!("RBRHUD OVERLAY: {}", next.label()));
+                                let shift_held = self.modifiers.shift_key()
+                                    || self.keys_down.contains(&KeyCode::ShiftLeft)
+                                    || self.keys_down.contains(&KeyCode::ShiftRight);
+                                if shift_held {
+                                    if self.menu.rbr_ini_settings.enable_filters {
+                                        if let Some(renderer) = self.renderer.as_mut() {
+                                            let next = renderer.cycle_image_filter();
+                                            self.menu.status_message = Some(format!(
+                                                "IMAGE FILTER: {}",
+                                                next.menu_label()
+                                            ));
+                                        }
+                                    } else {
+                                        self.menu.status_message = Some(
+                                            "IMAGE FILTERS DISABLED (ENABLE IN CONTROLS -> PAGE 5)"
+                                                .to_string(),
+                                        );
+                                    }
+                                } else {
+                                    let next = self.menu.hud_config.rbrhud_overlay_pack.next();
+                                    self.menu.hud_config.rbrhud_overlay_pack = next;
+                                    self.prev_applied_hud_config.rbrhud_overlay_pack = next;
+                                    let _ = self.menu.persist_controls_ini();
+                                    self.menu.status_message =
+                                        Some(format!("RBRHUD OVERLAY: {}", next.label()));
+                                }
                                 return false;
+                            }
+                            KeyCode::F5 => {
+                                let shift_held = self.modifiers.shift_key()
+                                    || self.keys_down.contains(&KeyCode::ShiftLeft)
+                                    || self.keys_down.contains(&KeyCode::ShiftRight);
+                                if shift_held {
+                                    if let Some(renderer) = self.renderer.as_mut() {
+                                        renderer
+                                            .set_image_filter(rbr_render::RetailImageFilter::Off);
+                                    }
+                                    self.menu.status_message =
+                                        Some("IMAGE FILTER: OFF".to_string());
+                                    return false;
+                                }
                             }
                             KeyCode::F6 => {
                                 let results_blocking = !self.stage_results_dismissed

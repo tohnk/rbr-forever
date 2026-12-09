@@ -5564,3 +5564,412 @@ fn car_fx_hot_brakediscs_particles_and_whip_antennas_headless_parity() {
         .expect("render full car FX + whip antenna frame");
     assert_eq!(fx_img.len(), 256 * 144 * 4);
 }
+
+#[test]
+fn stage1d_b3_hh3d_clip_planes_premove_flare_fog_and_post_process_filters() {
+    use rbr_formats::ini::{CarLightFlareDef, CarLightKind};
+    use rbr_render::{
+        CarViewScope, DrawSurface, GpuVertex, LodClass, RenderLayer, RetailImageFilter,
+        VehicleLightState,
+    };
+
+    let push_quad = |s: &mut SceneData,
+                     x0: f32,
+                     x1: f32,
+                     y0: f32,
+                     y1: f32,
+                     z: f32,
+                     color: [f32; 4],
+                     layer: RenderLayer,
+                     cull_backface: bool,
+                     car_view_scope: CarViewScope| {
+        let vbase = s.vertices.len() as u32;
+        let ibase = s.indices.len() as u32;
+        for p in [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]] {
+            s.vertices.push(GpuVertex {
+                position: p,
+                normal: [0.0, 0.0, -1.0],
+                color,
+                uv0: [0.5, 0.5],
+                uv1: [0.5, 0.5],
+                uv2: [0.0, 0.0],
+                uv3: [0.0, 0.0],
+                weights: [0.0, 0.0],
+            });
+        }
+        // CW front-facing for camera at origin looking down +Z.
+        s.indices.extend_from_slice(&[0, 3, 2, 0, 2, 1]);
+        s.draws.push(DrawSurface {
+            layer,
+            lod: LodClass::Always,
+            bounds_center: [(x0 + x1) * 0.5, (y0 + y1) * 0.5, z].into(),
+            bounds_min: [x0, y0, z - 0.1].into(),
+            bounds_max: [x1, y1, z + 0.1].into(),
+            vertex_offset: vbase,
+            first_index: ibase,
+            index_count: 6,
+            tex0: 0,
+            lit: false,
+            base_color: [1.0, 1.0, 1.0, color[3]],
+            cull_backface,
+            car_view_scope,
+            is_player_car: layer == RenderLayer::ParticleOcclusion,
+            ..DrawSurface::default()
+        });
+    };
+
+    // 1. `GAP-HH3D-LBS-CLIP-PLANES-AND-VIS-CHUNKS`:
+    //    `RenderLayer::ClipPlanes` Z-only prepass writes depth ONLY (no color!) before `Opaque`.
+    //    Left half (`x < 0`): two-sided (`cull_backface=false`) clip plane at z=5 occludes red opaque wall at z=10.
+    //    Right half (`x > 0`): one-sided (`cull_backface=true`) clip plane at z=5 occludes red opaque wall at z=10.
+    //    Center strip (`x in [-0.3, 0.3]`): no clip plane -> bright red opaque wall shows through!
+    let mut clip_scene = SceneData::new();
+    clip_scene.atmosphere.scatter_mode = 0;
+    clip_scene.atmosphere.sky_horizon = [0.05, 0.12, 0.45];
+    clip_scene.atmosphere.sky_zenith = [0.05, 0.12, 0.45];
+    clip_scene.atmosphere.fog_start = 10_000.0;
+    clip_scene.atmosphere.fog_end = 20_000.0;
+    // Red opaque wall behind everything at z=10:
+    push_quad(
+        &mut clip_scene,
+        -12.0,
+        12.0,
+        -12.0,
+        12.0,
+        10.0,
+        [1.0, 0.05, 0.05, 1.0],
+        RenderLayer::Opaque,
+        false,
+        CarViewScope::Both,
+    );
+    // Left two-sided ClipPlane (List B) at z=5 covering x in [-12, -1.0]:
+    push_quad(
+        &mut clip_scene,
+        -12.0,
+        -1.0,
+        -12.0,
+        12.0,
+        5.0,
+        [0.0, 1.0, 0.0, 1.0], // green vertex color MUST NOT be written!
+        RenderLayer::ClipPlanes,
+        false,
+        CarViewScope::Both,
+    );
+    // Right one-sided ClipPlane (List A) at z=5 covering x in [1.0, 12.0]:
+    push_quad(
+        &mut clip_scene,
+        1.0,
+        12.0,
+        -12.0,
+        12.0,
+        5.0,
+        [0.0, 1.0, 0.0, 1.0], // green vertex color MUST NOT be written!
+        RenderLayer::ClipPlanes,
+        true,
+        CarViewScope::Both,
+    );
+
+    let cam = Camera::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0), 60.0);
+    let mut r_clip = Renderer::new_headless(&clip_scene).expect("clip renderer");
+    r_clip.set_sun_flares_enabled(false);
+    let img_clip = r_clip.render_to_rgba8(64, 64, &cam).expect("clip render");
+    let left_px = &img_clip[(32 * 64 + 10) * 4..(32 * 64 + 10) * 4 + 3];
+    let mid_px = &img_clip[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 3];
+    let right_px = &img_clip[(32 * 64 + 54) * 4..(32 * 64 + 54) * 4 + 3];
+    assert!(
+        mid_px[0] > 180 && mid_px[2] < 40,
+        "center strip without ClipPlane must show red opaque wall (mid_px={mid_px:?})"
+    );
+    assert!(
+        left_px[0] < 60 && left_px[1] < 80 && left_px[2] > 90,
+        "left two-sided ClipPlane must depth-occlude red wall without writing green color (left_px={left_px:?})"
+    );
+    assert!(
+        right_px[0] < 60 && right_px[1] < 80 && right_px[2] > 90,
+        "right one-sided ClipPlane must depth-occlude red wall without writing green color (right_px={right_px:?})"
+    );
+
+    // Shipped stage check: `Maps/track-41_M` carries `(1,4)` ClipPlanes + `(2,0x0a)` VisibilityMeta + `(2,0x10)` TrackParams.
+    if let Some(root) = game_root() {
+        let stage_rel = "Maps/track-41_M";
+        if root.join(format!("{stage_rel}.lbs")).is_file() {
+            let st = load_stage(&root, &StageLoadOptions::new(stage_rel)).expect("load track-41_M");
+            assert!(
+                st.draws.iter().any(|d| d.layer == RenderLayer::ClipPlanes),
+                "track-41_M must emit RenderLayer::ClipPlanes draws from (1,4)"
+            );
+            assert!(
+                !st.stage_visibility_aabbs.is_empty(),
+                "track-41_M must populate stage_visibility_aabbs from (2,0x0a)"
+            );
+            assert!(
+                st.stage_track_bounds.is_some(),
+                "track-41_M must populate stage_track_bounds from (2,0x10)"
+            );
+        }
+    }
+
+    // 2. `GAP-HH3D-CAR-PARTICLE-OCCLUSION-GEOMETRY`:
+    //    `pc_e_premove` (`RenderLayer::ParticleOcclusion`) writes Z ONLY after `Transparent` and
+    //    before 3D particles in exterior view, and is skipped in cockpit & bumper camera modes.
+    let mut premove_scene = SceneData::new();
+    premove_scene.atmosphere.scatter_mode = 0;
+    premove_scene.atmosphere.sky_horizon = [0.02, 0.02, 0.05];
+    premove_scene.atmosphere.sky_zenith = [0.02, 0.02, 0.05];
+    premove_scene.atmosphere.fog_start = 10_000.0;
+    premove_scene.atmosphere.fog_end = 20_000.0;
+    push_quad(
+        &mut premove_scene,
+        -6.0,
+        6.0,
+        -6.0,
+        6.0,
+        1.8,
+        [0.0, 1.0, 0.0, 1.0],
+        RenderLayer::ParticleOcclusion,
+        false,
+        CarViewScope::ExteriorOnly,
+    );
+    let mut r_pre = Renderer::new_headless(&premove_scene).expect("premove renderer");
+    r_pre.set_sun_flares_enabled(false);
+    // Spawn dense bright steam + engine-fire + exhaust particles strictly behind the z=1.8
+    // `pc_e_premove` occluder (at z=3.2) and advance age past the 12% fade-in ramp!
+    r_pre.trigger_engine_fire();
+    for _ in 0..10 {
+        r_pre.emit_engine_steam_and_fire(
+            Vec3::new(0.0, 0.0, 3.2),
+            Vec3::X,
+            Vec3::Z,
+            Vec3::Y,
+            Vec3::ZERO,
+            1.0,
+            405.0,
+            1.0,
+            true,
+            0.05,
+        );
+    }
+    let idle_wheels = [rbr_render::WheelEffectInput {
+        grounded: false,
+        contact_pos: Vec3::new(0.0, -50.0, 0.0),
+        contact_normal: Vec3::Y,
+        spray_origin: Vec3::new(0.0, -50.0, 0.0),
+        velocity: Vec3::ZERO,
+        slip_ratio: 0.0,
+        slip_angle: 0.0,
+        normal_load: 0.0,
+        tyre_width: 0.2,
+        surface: rbr_render::EffectSurfaceKind::Tarmac,
+        water_depth_m: 0.0,
+    }; 4];
+    r_pre.update_effects(&idle_wheels, 0.08);
+    let avg_luma = |buf: &[u8]| -> f32 {
+        let mut s = 0.0f32;
+        for px in buf.as_chunks::<4>().0 {
+            s += 0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]);
+        }
+        s / (buf.len() / 4) as f32
+    };
+    r_pre.set_cockpit_interior_mode(false);
+    r_pre.set_bumper_camera_mode(false);
+    let img_ext = r_pre.render_to_rgba8(64, 64, &cam).expect("ext premove");
+    r_pre.set_cockpit_interior_mode(true);
+    let img_cockpit = r_pre.render_to_rgba8(64, 64, &cam).expect("cockpit premove");
+    r_pre.set_cockpit_interior_mode(false);
+    r_pre.set_bumper_camera_mode(true);
+    let img_bumper = r_pre.render_to_rgba8(64, 64, &cam).expect("bumper premove");
+
+    let l_ext = avg_luma(&img_ext);
+    let l_cockpit = avg_luma(&img_cockpit);
+    let l_bumper = avg_luma(&img_bumper);
+    assert!(
+        l_cockpit > l_ext + 4.0,
+        "pc_e_premove must occlude particles in exterior view but NOT in cockpit mode (ext={l_ext:.2}, cockpit={l_cockpit:.2})"
+    );
+    assert!(
+        l_bumper > l_ext + 4.0,
+        "pc_e_premove must occlude particles in exterior view but NOT in bumper mode (ext={l_ext:.2}, bumper={l_bumper:.2})"
+    );
+
+    // 3. `GAP-HH3D-CAR-LIGHT-FLARE-FOG`:
+    //    Car light flares attenuate by retail linear fog transmittance `clamp((fog_end - dist)/(fog_end - fog_start), 0, 1)`.
+    let make_flare_fog_scene = |use_fog: bool, fog_start: f32, fog_end: f32| -> SceneData {
+        let mut s = SceneData::new();
+        s.atmosphere.scatter_mode = 0;
+        s.atmosphere.sky_horizon = [0.02, 0.02, 0.04];
+        s.atmosphere.sky_zenith = [0.02, 0.02, 0.04];
+        s.atmosphere.use_fog = use_fog;
+        s.atmosphere.fog_start = fog_start;
+        s.atmosphere.fog_end = fog_end;
+        s.atmosphere.fog_density = if use_fog { 1.0 } else { 0.0 };
+        s.atmosphere.fog_color = [0.3, 0.3, 0.35];
+        s.atmosphere.scattering.raw_use_fog = use_fog;
+        s.atmosphere.scattering.raw_fog_start = fog_start;
+        s.atmosphere.scattering.raw_fog_end = fog_end;
+        s.car_light_flares.push(CarLightFlareDef {
+            id: 0,
+            kind: CarLightKind::Headlight,
+            pos: [0.0, 0.0, 20.0],
+            normal: [0.0, 0.0, -1.0],
+            color_rgb: [1.0, 1.0, 1.0],
+            size: 2.5,
+            car_part: "light_lf".to_string(),
+        });
+        s
+    };
+    let mut r_fl_clear =
+        Renderer::new_headless(&make_flare_fog_scene(false, 1000.0, 2000.0)).expect("clear flare");
+    r_fl_clear.set_sun_flares_enabled(false);
+    r_fl_clear.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        ..VehicleLightState::default()
+    });
+    let img_fl_clear = r_fl_clear.render_to_rgba8(64, 64, &cam).expect("render clear flare");
+
+    // Distance = 20 m; fog_start = 5 m, fog_end = 22 m -> fog factor = (22 - 20) / (22 - 5) = 0.118!
+    let mut r_fl_fog =
+        Renderer::new_headless(&make_flare_fog_scene(true, 5.0, 22.0)).expect("fog flare");
+    r_fl_fog.set_sun_flares_enabled(false);
+    r_fl_fog.set_vehicle_lights(VehicleLightState {
+        headlights: true,
+        ..VehicleLightState::default()
+    });
+    let img_fl_fog = r_fl_fog.render_to_rgba8(64, 64, &cam).expect("render fog flare");
+
+    let peak_luma = |buf: &[u8]| -> u8 {
+        buf.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0].max(px[1]).max(px[2]))
+            .max()
+            .unwrap_or(0)
+    };
+    let peak_clear = peak_luma(&img_fl_clear);
+    let peak_fog = peak_luma(&img_fl_fog);
+    assert!(
+        peak_clear > 95 && peak_fog + 35 < peak_clear,
+        "dense retail stage fog must attenuate additive car light flare brightness (clear={peak_clear}, fog={peak_fog})"
+    );
+
+    // 4. `GAP-POSTPROCESS-IMAGE-FILTERS`:
+    //    All 6 `filter.rbz` modes render distinct, valid pixels on GPU; `Off` allocates 0 targets;
+    //    switching back to `Off` frees targets; `reload_scene` compiles 0 new pipelines!
+    let mut pp_scene = SceneData::new();
+    pp_scene.atmosphere.scatter_mode = 0;
+    pp_scene.atmosphere.sky_horizon = [0.22, 0.36, 0.62];
+    pp_scene.atmosphere.sky_zenith = [0.08, 0.16, 0.42];
+    pp_scene.atmosphere.fog_start = 10_000.0;
+    pp_scene.atmosphere.fog_end = 20_000.0;
+    // Bright high-contrast colored shapes so Sepia, Glow (>0.65), RobertsEdge, WarpSpeed, Negative, FakeMotionBlur all respond visibly.
+    push_quad(
+        &mut pp_scene,
+        -4.0,
+        -0.5,
+        -2.5,
+        2.5,
+        8.0,
+        [0.98, 0.18, 0.12, 1.0],
+        RenderLayer::Opaque,
+        false,
+        CarViewScope::Both,
+    );
+    push_quad(
+        &mut pp_scene,
+        0.5,
+        4.0,
+        -2.5,
+        2.5,
+        8.0,
+        [0.95, 0.96, 0.92, 1.0],
+        RenderLayer::Opaque,
+        false,
+        CarViewScope::Both,
+    );
+
+    let mut r_pp = Renderer::new_headless(&pp_scene).expect("pp renderer");
+    r_pp.set_sun_flares_enabled(false);
+    let base_pipelines = r_pp.pipelines_compiled();
+
+    assert_eq!(r_pp.image_filter(), RetailImageFilter::Off);
+    assert!(!r_pp.post_process_has_allocated_targets());
+    let img_off = r_pp.render_to_rgba8(96, 64, &cam).expect("render Off");
+    assert!(
+        !r_pp.post_process_has_allocated_targets(),
+        "RetailImageFilter::Off must never allocate offscreen post-process targets"
+    );
+
+    // Sub-threshold impulse (<= 7000 N·s) must NOT arm the 4.0 s crash trail timer.
+    r_pp.notify_image_filter_crash_impulse(5_000.0);
+    assert_eq!(r_pp.image_filter_crash_trail_timer_s(), 0.0);
+
+    for filter in [
+        RetailImageFilter::Sepia,
+        RetailImageFilter::Glow,
+        RetailImageFilter::RobertsEdge,
+        RetailImageFilter::WarpSpeed,
+        RetailImageFilter::Negative,
+        RetailImageFilter::FakeMotionBlur,
+    ] {
+        r_pp.set_image_filter(filter);
+        if filter == RetailImageFilter::WarpSpeed {
+            r_pp.set_image_filter_speed_mps(50.0);
+        }
+        if filter == RetailImageFilter::FakeMotionBlur {
+            r_pp.notify_image_filter_crash_impulse(9_500.0);
+            assert!(
+                (r_pp.image_filter_crash_trail_timer_s() - 4.0).abs() < 1e-4,
+                ">7000 N·s crash impulse must arm 4.0 s CTrailFilter timer"
+            );
+            // Seed trail history with frame 1, then rotate camera slightly for frame 2 so motion trail diffs clearly!
+            let _ = r_pp.render_to_rgba8(96, 64, &cam).expect("trail seed");
+            let cam_shifted = Camera::look_at(Vec3::new(0.8, 0.0, 0.0), Vec3::new(0.8, 0.0, 10.0), 60.0);
+            let img_trail = r_pp
+                .render_to_rgba8(96, 64, &cam_shifted)
+                .expect("trail frame 2");
+            let img_shifted_off = {
+                let mut r_tmp = Renderer::new_headless(&pp_scene).expect("tmp off");
+                r_tmp.set_sun_flares_enabled(false);
+                r_tmp.render_to_rgba8(96, 64, &cam_shifted).expect("shifted off")
+            };
+            let diff = count_diff_pixels(&img_shifted_off, &img_trail, 8);
+            assert!(
+                diff > 200,
+                "FakeMotionBlur active crash trail must ghost previous frame over shifted frame (diff={diff}px)"
+            );
+            assert!(r_pp.post_process_has_allocated_targets());
+            continue;
+        }
+        let img_f = r_pp.render_to_rgba8(96, 64, &cam).expect("render filter");
+        assert!(r_pp.post_process_has_allocated_targets());
+        let diff = count_diff_pixels(&img_off, &img_f, 10);
+        assert!(
+            diff > 300,
+            "filter {filter:?} must visibly alter frame vs Off (diff={diff}px)"
+        );
+        if filter == RetailImageFilter::Negative {
+            let white_px_off = img_off[(32 * 96 + 70) * 4];
+            let white_px_neg = img_f[(32 * 96 + 70) * 4];
+            assert!(
+                white_px_off > 180 && white_px_neg < 90,
+                "Negative filter must invert bright quad (off={white_px_off}, neg={white_px_neg})"
+            );
+        }
+    }
+
+    // Switching back to Off immediately frees offscreen post-process RTs and restores exact baseline!
+    r_pp.set_image_filter(RetailImageFilter::Off);
+    assert!(
+        !r_pp.post_process_has_allocated_targets(),
+        "returning to RetailImageFilter::Off must immediately free offscreen targets"
+    );
+    let img_off_again = r_pp.render_to_rgba8(96, 64, &cam).expect("render Off again");
+    assert_eq!(count_diff_pixels(&img_off, &img_off_again, 1), 0);
+
+    // Reloading scene must compile 0 new pipelines (all depth-only & post-process pipelines precompiled once).
+    r_pp.reload_scene(&pp_scene);
+    assert_eq!(
+        r_pp.pipelines_compiled(),
+        base_pipelines,
+        "reload_scene must compile 0 new pipelines"
+    );
+}

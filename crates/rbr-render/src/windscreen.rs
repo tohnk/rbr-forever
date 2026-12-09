@@ -30,11 +30,27 @@ const RIGHT_WIPER_PIVOT: [f32; 2] = [1.10, 1.0];
 const RIGHT_WIPER_R_MIN: f32 = 0.50;
 const RIGHT_WIPER_R_MAX: f32 = 0.92;
 
+/// Retail median `.sgc` `k_windscreen` geometric aspect `W / H` across all 108 shipped cars
+/// (`HedgeHog3D.dll!0x100201b0` + `RBR!0x005f6930`: `1.441..=2.434`, median `1.633`).
+const MEDIAN_WINDSCREEN_QUAD_ASPECT: f32 = 1.633;
+
 /// Aspect-compensated horizontal span factor shared identically by wiper droplet clearing and
-/// rendered wiper-trail arcs so wiper sweeps stay circular across 4:3, 16:9, and 21:9 viewports.
-fn effective_wiper_x_scale(aspect: f32) -> f32 {
+/// rendered wiper-trail arcs so wiper sweeps stay circular across 4:3, 16:9, and 21:9 viewports
+/// while scaling proportionally to per-car `.sgc` `k_windscreen` quad aspect (`RBR!0x005f6930`).
+pub(crate) fn effective_wiper_x_scale_with_car(
+    aspect: f32,
+    car_windscreen_aspect: Option<f32>,
+) -> f32 {
     let a = if aspect.is_finite() { aspect.max(0.5) } else { 16.0 / 9.0 };
-    (0.96 / a).clamp(0.35, 1.0)
+    let car_factor = car_windscreen_aspect
+        .filter(|v| v.is_finite() && *v > 0.5)
+        .map_or(1.0, |ws| (ws.clamp(1.0, 3.0) / MEDIAN_WINDSCREEN_QUAD_ASPECT).clamp(0.70, 1.45));
+    ((0.96 * car_factor) / a).clamp(0.35, 1.25)
+}
+
+#[cfg(test)]
+fn effective_wiper_x_scale(aspect: f32) -> f32 {
+    effective_wiper_x_scale_with_car(aspect, None)
 }
 
 #[repr(C)]
@@ -121,6 +137,7 @@ pub(crate) struct WindscreenRenderer {
     prev_wiper_angle_rad: f32,
     last_trail_blade_ang: f32,
     last_viewport_aspect: f32,
+    car_windscreen_aspect: Option<f32>,
     last_input: WindscreenOverlayInput,
     wiped_count_total: u64,
 }
@@ -348,6 +365,7 @@ impl WindscreenRenderer {
             prev_wiper_angle_rad: 0.0,
             last_trail_blade_ang: blade_polar_angle(0.0),
             last_viewport_aspect: 16.0 / 9.0,
+            car_windscreen_aspect: None,
             last_input: WindscreenOverlayInput::default(),
             wiped_count_total: 0,
         }
@@ -379,6 +397,12 @@ impl WindscreenRenderer {
         self.clear();
         self.rng_state = 0x2004_05f5;
         self.last_viewport_aspect = 16.0 / 9.0;
+        self.car_windscreen_aspect = None;
+    }
+
+    /// Applies the loaded car's geometric `k_windscreen` quad aspect `W / H` (`RBR!0x005f6930`).
+    pub(crate) fn set_car_windscreen_aspect(&mut self, aspect: Option<f32>) {
+        self.car_windscreen_aspect = aspect.filter(|v| v.is_finite() && (0.5..=4.0).contains(v));
     }
 
     /// Refreshes the shipped `WS_Broken.dds` / raindrop sprite array in-place without rebuilding pipelines.
@@ -420,7 +444,8 @@ impl WindscreenRenderer {
         };
         self.last_input = input;
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.10) } else { 0.0 };
-        let x_scale = effective_wiper_x_scale(self.last_viewport_aspect);
+        let x_scale =
+            effective_wiper_x_scale_with_car(self.last_viewport_aspect, self.car_windscreen_aspect);
 
         // Map `wiper_angle_rad` (`0.0` parked right .. `1.10` full sweep left) into 2D screen polar
         // blade angle relative to bottom-hinged pivots (`0.22 rad` near right edge -> `2.42 rad` left).
@@ -571,7 +596,7 @@ impl WindscreenRenderer {
         }
         let aspect = (width.max(1) as f32) / (height.max(1) as f32);
         self.last_viewport_aspect = aspect;
-        let x_scale = effective_wiper_x_scale(aspect);
+        let x_scale = effective_wiper_x_scale_with_car(aspect, self.car_windscreen_aspect);
         let mut quads = 0usize;
 
         // Pass 1 (`[esi+0x5c]` Additive `SRCALPHA + ONE`): wiper smear trails + rain/streak/snow add quads.
@@ -1044,5 +1069,23 @@ mod tests {
             bottom_px > 120,
             "L11: WS_Broken.dds crack overlay must not be clipped out at v=0.89 by glass_mask (got {bottom_px})"
         );
+    }
+
+    #[test]
+    fn stage1d_b3_car_windscreen_quad_aspect_scales_wiper_sweep() {
+        let base = effective_wiper_x_scale_with_car(16.0 / 9.0, None);
+        let median = effective_wiper_x_scale_with_car(16.0 / 9.0, Some(MEDIAN_WINDSCREEN_QUAD_ASPECT));
+        assert!(
+            (base - median).abs() < 1e-6,
+            "median k_windscreen aspect ({MEDIAN_WINDSCREEN_QUAD_ASPECT}) must match default sweep (base={base}, median={median})"
+        );
+        let narrow = effective_wiper_x_scale_with_car(16.0 / 9.0, Some(1.42));
+        let wide = effective_wiper_x_scale_with_car(16.0 / 9.0, Some(2.04));
+        assert!(
+            narrow < base && base < wide,
+            "wider k_windscreen quad must widen wiper sweep (narrow={narrow}, base={base}, wide={wide})"
+        );
+        let fallback_nan = effective_wiper_x_scale_with_car(16.0 / 9.0, Some(f32::NAN));
+        assert!((fallback_nan - base).abs() < 1e-6);
     }
 }

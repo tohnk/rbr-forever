@@ -367,6 +367,42 @@ pub struct LbsInteractiveObject {
     pub instances: Vec<LbsPropInstance>,
 }
 
+/// Decoded `.lbs` chunk `(1, 4)` `ClipPlanes` (`HedgeHog3D.dll!0x100590b0`, `0x10028c80`,
+/// `0x10028ed0`): depth-only occlusion geometry drawn right after `SuperBowl` and before
+/// `Reflection` & `Terrain` (Pass 1: `two_sided_indices` with `D3DCULL_NONE`; Pass 2:
+/// `one_sided_indices` with `D3DCULL_CCW`).
+///
+/// Provenance: hedgehog3d_dll:0x100590b0, hedgehog3d_dll:0x10028c80, hedgehog3d_dll:0x10028ed0
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LbsClipPlanes {
+    /// First triangle index list in chunk (`count_a * 3`, `D3DCULL_CCW` backface-culled).
+    pub one_sided_indices: Vec<u16>,
+    /// Second triangle index list in chunk (`count_b * 3`, `D3DCULL_NONE` two-sided).
+    pub two_sided_indices: Vec<u16>,
+    /// Shared stage LH Y-up XYZ vertices in meters.
+    pub vertices: Vec<[f32; 3]>,
+}
+
+/// One spatial visibility cell AABB from `.lbs` chunk `(2, 0x0a)` `VisibilityMeta`
+/// (`HedgeHog3D.dll!0x10056d90` -> `0x10024820`, `9..=361` cells across `86/86` stages).
+///
+/// Provenance: hedgehog3d_dll:0x10056d90, hedgehog3d_dll:0x10024820
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LbsVisibilityAabb {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+/// Global stage bounding box from `.lbs` chunk `(2, 0x10)` `TrackParams`
+/// (`HedgeHog3D.dll!0x100597c0`, exact `24` bytes across `86/86` stages).
+///
+/// Provenance: hedgehog3d_dll:0x100597c0
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LbsTrackParams {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
 /// Full decoded stage geometry from an `.lbs` (and optional `.lb2`) stage container.
 #[derive(Debug, Clone, Default)]
 pub struct LbsStageGeometry {
@@ -378,6 +414,9 @@ pub struct LbsStageGeometry {
     pub water_faces: Vec<LbsSurfaceFace>,
     pub reflection_faces: Vec<LbsSurfaceFace>,
     pub interactive_objects: Vec<LbsInteractiveObject>,
+    pub clip_planes: Option<LbsClipPlanes>,
+    pub visibility_aabbs: Vec<LbsVisibilityAabb>,
+    pub track_params: Option<LbsTrackParams>,
 }
 
 impl LbsStageGeometry {
@@ -425,6 +464,15 @@ impl LbsStageGeometry {
                 LbsChunkKind::InteractiveObjects => {
                     self.interactive_objects
                         .extend(parse_interactive_objects_chunk(payload)?);
+                }
+                LbsChunkKind::ClipPlanes => {
+                    self.clip_planes = Some(parse_clip_planes_chunk(payload)?);
+                }
+                LbsChunkKind::VisibilityMeta => {
+                    self.visibility_aabbs = parse_visibility_meta_chunk(payload)?;
+                }
+                LbsChunkKind::TrackParams => {
+                    self.track_params = Some(parse_track_params_chunk(payload)?);
                 }
                 _ => {}
             }
@@ -1782,6 +1830,117 @@ fn parse_interactive_objects_chunk(payload: &[u8]) -> Result<Vec<LbsInteractiveO
     Ok(objects)
 }
 
+/// Parses `.lbs` chunk `(1, 4)` `ClipPlanes` (`HedgeHog3D.dll!0x100590b0` + `0x10028c80`).
+///
+/// Provenance: hedgehog3d_dll:0x100590b0, hedgehog3d_dll:0x10028c80
+fn parse_clip_planes_chunk(payload: &[u8]) -> Result<LbsClipPlanes> {
+    let mut r = Reader::new(payload);
+    let count_a = r.read_u32()? as usize;
+    let idx_a_len = count_a.checked_mul(3).ok_or_else(|| FormatError::InvalidData {
+        context: "lbs.clip_planes",
+        detail: format!("overflowing one-sided triangle count {count_a}"),
+    })?;
+    let one_sided_indices = read_u16_indices(&mut r, idx_a_len)?;
+
+    let count_b = r.read_u32()? as usize;
+    let idx_b_len = count_b.checked_mul(3).ok_or_else(|| FormatError::InvalidData {
+        context: "lbs.clip_planes",
+        detail: format!("overflowing two-sided triangle count {count_b}"),
+    })?;
+    let two_sided_indices = read_u16_indices(&mut r, idx_b_len)?;
+
+    let vertex_count = r.read_u32()? as usize;
+    let vbytes = vertex_count
+        .checked_mul(12)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "lbs.clip_planes",
+            detail: format!("overflowing vertex count {vertex_count}"),
+        })?;
+    if vbytes > r.remaining() {
+        return Err(FormatError::UnexpectedEof {
+            offset: r.pos(),
+            needed: vbytes,
+            available: r.remaining(),
+        });
+    }
+    let mut vertices = Vec::with_capacity(vertex_count);
+    for _ in 0..vertex_count {
+        vertices.push(r.read_vec3()?);
+    }
+    for &idx in one_sided_indices.iter().chain(two_sided_indices.iter()) {
+        if usize::from(idx) >= vertices.len() {
+            return Err(FormatError::InvalidData {
+                context: "lbs.clip_planes",
+                detail: format!(
+                    "clip-plane vertex index {idx} out of bounds for {} vertices",
+                    vertices.len()
+                ),
+            });
+        }
+    }
+    if !r.is_eof() {
+        return Err(FormatError::InvalidData {
+            context: "lbs.clip_planes",
+            detail: format!("{} trailing bytes in ClipPlanes chunk", r.remaining()),
+        });
+    }
+    Ok(LbsClipPlanes {
+        one_sided_indices,
+        two_sided_indices,
+        vertices,
+    })
+}
+
+/// Parses `.lbs` chunk `(2, 0x0a)` `VisibilityMeta` (`HedgeHog3D.dll!0x10056d90`).
+///
+/// Provenance: hedgehog3d_dll:0x10056d90
+fn parse_visibility_meta_chunk(payload: &[u8]) -> Result<Vec<LbsVisibilityAabb>> {
+    let mut r = Reader::new(payload);
+    let count = r.read_u32()? as usize;
+    let needed = count
+        .checked_mul(24)
+        .ok_or_else(|| FormatError::InvalidData {
+            context: "lbs.visibility_meta",
+            detail: format!("overflowing visibility AABB count {count}"),
+        })?;
+    if needed > r.remaining() {
+        return Err(FormatError::UnexpectedEof {
+            offset: r.pos(),
+            needed,
+            available: r.remaining(),
+        });
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let min = r.read_vec3()?;
+        let max = r.read_vec3()?;
+        out.push(LbsVisibilityAabb { min, max });
+    }
+    if !r.is_eof() {
+        return Err(FormatError::InvalidData {
+            context: "lbs.visibility_meta",
+            detail: format!("{} trailing bytes in VisibilityMeta chunk", r.remaining()),
+        });
+    }
+    Ok(out)
+}
+
+/// Parses `.lbs` chunk `(2, 0x10)` `TrackParams` (`HedgeHog3D.dll!0x100597c0`, exact `24` bytes).
+///
+/// Provenance: hedgehog3d_dll:0x100597c0
+fn parse_track_params_chunk(payload: &[u8]) -> Result<LbsTrackParams> {
+    if payload.len() != 24 {
+        return Err(FormatError::InvalidData {
+            context: "lbs.track_params",
+            detail: format!("expected exact 24-byte TrackParams payload, got {}", payload.len()),
+        });
+    }
+    let mut r = Reader::new(payload);
+    let min = r.read_vec3()?;
+    let max = r.read_vec3()?;
+    Ok(LbsTrackParams { min, max })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1960,5 +2119,115 @@ mod tests {
         assert_eq!(parsed.uv1_scroll, [0.125, 0.75]);
         assert_eq!(parsed.uv_spec_scroll, [-0.1, 0.2]);
         assert_eq!(parsed.lod_group, 2);
+    }
+
+    #[test]
+    fn stage1d_b3_parses_clip_planes_visibility_meta_and_track_params_synthetic_and_corpus() {
+        // 1. Synthetic valid + OOB rejection check.
+        let mut cp = Vec::new();
+        cp.extend_from_slice(&1u32.to_le_bytes()); // 1 one-sided tri
+        for idx in [0u16, 1, 2] {
+            cp.extend_from_slice(&idx.to_le_bytes());
+        }
+        cp.extend_from_slice(&1u32.to_le_bytes()); // 1 two-sided tri
+        for idx in [1u16, 2, 3] {
+            cp.extend_from_slice(&idx.to_le_bytes());
+        }
+        cp.extend_from_slice(&4u32.to_le_bytes());
+        for p in [
+            [0.0f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [1.0, 2.0, 0.0],
+        ] {
+            for c in p {
+                cp.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut vis = Vec::new();
+        vis.extend_from_slice(&2u32.to_le_bytes());
+        for v in [
+            -10.0f32, -5.0, -20.0, 10.0, 15.0, 20.0, 10.0, 0.0, 0.0, 30.0, 25.0, 40.0,
+        ] {
+            vis.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut tp = Vec::new();
+        for v in [-500.0f32, -50.0, -600.0, 500.0, 150.0, 600.0] {
+            tp.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut buf = Vec::new();
+        push_lbs_chunk(&mut buf, 1, 4, &cp);
+        push_lbs_chunk(&mut buf, 2, 0x0a, &vis);
+        push_lbs_chunk(&mut buf, 2, 0x10, &tp);
+
+        let stage = LbsStageGeometry::parse(&buf).expect("parse synthetic clip/vis/track_params");
+        let parsed_cp = stage.clip_planes.as_ref().expect("clip_planes");
+        assert_eq!(parsed_cp.one_sided_indices, vec![0, 1, 2]);
+        assert_eq!(parsed_cp.two_sided_indices, vec![1, 2, 3]);
+        assert_eq!(parsed_cp.vertices.len(), 4);
+        assert_eq!(stage.visibility_aabbs.len(), 2);
+        assert_eq!(stage.visibility_aabbs[0].min, [-10.0, -5.0, -20.0]);
+        assert_eq!(stage.track_params.unwrap().max, [500.0, 150.0, 600.0]);
+
+        // OOB clip-plane index must error cleanly.
+        let mut bad_cp = cp.clone();
+        bad_cp[4..6].copy_from_slice(&99u16.to_le_bytes());
+        let mut bad_buf = Vec::new();
+        push_lbs_chunk(&mut bad_buf, 1, 4, &bad_cp);
+        assert!(LbsStageGeometry::parse(&bad_buf).is_err());
+
+        // 2. Full 88-stage shipped corpus check (`out/rbr_game/Maps/*.lbs`).
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Maps");
+        if !dir.is_dir() {
+            return;
+        }
+        let mut total_lbs = 0usize;
+        let mut clip_plane_stages = 0usize;
+        let mut vis_meta_stages = 0usize;
+        let mut track_params_stages = 0usize;
+        let mut one_sided_tris = 0usize;
+        let mut two_sided_tris = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("read Maps") {
+            let p = entry.expect("entry").path();
+            if p.extension().and_then(|s| s.to_str()) != Some("lbs") {
+                continue;
+            }
+            let bytes = std::fs::read(&p).expect("read lbs");
+            let lbs_file = LbsFile::parse(&bytes).expect("parse header");
+            total_lbs += 1;
+            for chunk in &lbs_file.chunks {
+                let payload = &bytes[chunk.payload_offset..chunk.payload_offset + chunk.payload_size];
+                match chunk.kind {
+                    LbsChunkKind::ClipPlanes => {
+                        let cp = parse_clip_planes_chunk(payload)
+                            .unwrap_or_else(|e| panic!("{}: ClipPlanes err: {e}", p.display()));
+                        if !cp.one_sided_indices.is_empty() || !cp.two_sided_indices.is_empty() {
+                            clip_plane_stages += 1;
+                        }
+                        one_sided_tris += cp.one_sided_indices.len() / 3;
+                        two_sided_tris += cp.two_sided_indices.len() / 3;
+                    }
+                    LbsChunkKind::VisibilityMeta => {
+                        let aabbs = parse_visibility_meta_chunk(payload)
+                            .unwrap_or_else(|e| panic!("{}: VisibilityMeta err: {e}", p.display()));
+                        assert!(!aabbs.is_empty(), "{}: empty VisibilityMeta", p.display());
+                        vis_meta_stages += 1;
+                    }
+                    LbsChunkKind::TrackParams => {
+                        let tp = parse_track_params_chunk(payload)
+                            .unwrap_or_else(|e| panic!("{}: TrackParams err: {e}", p.display()));
+                        assert!(tp.min.iter().all(|v| v.is_finite()) && tp.max.iter().all(|v| v.is_finite()));
+                        track_params_stages += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(total_lbs >= 88, "expected >= 88 .lbs files, got {total_lbs}");
+        assert!(clip_plane_stages >= 66, "expected >= 66 ClipPlanes stages, got {clip_plane_stages}");
+        assert!(vis_meta_stages >= 86, "expected >= 86 VisibilityMeta stages, got {vis_meta_stages}");
+        assert!(track_params_stages >= 86, "expected >= 86 TrackParams stages, got {track_params_stages}");
+        assert!(one_sided_tris >= 82 && two_sided_tris >= 4838);
     }
 }

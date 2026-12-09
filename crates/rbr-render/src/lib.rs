@@ -16,6 +16,7 @@ pub mod hud_icons;
 pub mod live_world;
 pub mod mirror;
 pub mod particle_atlas;
+pub mod post_process;
 pub mod rbrhud;
 pub mod renderer;
 pub mod scene;
@@ -63,6 +64,10 @@ pub use hud::{
 pub use hud_countdown::{
     COUNTDOWN_ATLAS_HEIGHT, COUNTDOWN_ATLAS_WIDTH, CountdownLayout, HudCountdownAtlas,
     RbrCountdownConfig, compute_countdown_layout, sanitize_countdown_scale,
+};
+pub use post_process::{
+    RETAIL_TRAIL_CRASH_IMPULSE_NS, RETAIL_TRAIL_DURATION_S, RetailImageFilter,
+    compute_crash_trail_fade, compute_warp_speed_rad_width,
 };
 pub use rbr_formats::fidelity::FidelityMode;
 pub use rbrhud::{
