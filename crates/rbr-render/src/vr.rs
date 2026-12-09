@@ -611,7 +611,11 @@ impl VrQuadGeometry {
             // Retail `openRBRVR.dll!0x10074326..0x10074395` scales columns 0/1 first, then translates:
             // `scale(os, os, 1) * translate(tx, ty, tz)` -> `((p.x + tx)*os, (p.y + ty)*os, p.z + tz)`.
             let scaled = Vec3::new((p.x + tx) * os, (p.y + ty) * os, (p.z + tz).max(0.2));
-            let rot = horizon_lock * scaled;
+            // Retail `openRBRVR.dll!0x1001672a, 0x1007431e`: `horizon_lock` (`last_residual()`) is
+            // the inverse residual `q_bump^{-1}` that keeps the horizon level in eye space, so a
+            // car-anchored dashboard point tilts by `q_bump = horizon_lock.conjugate()` in eye
+            // space — rotate `overlay_quad` by `horizon_lock.conjugate()` so HUD & cabin stay locked.
+            let rot = horizon_lock.conjugate() * scaled;
             corners[i] = rot.to_array();
         }
         Self {
@@ -1366,6 +1370,26 @@ mod tests {
                 "heading={heading_deg}° up mismatch: got {:?}, want {:?}",
                 locked_cam.up_vector(),
                 want_up
+            );
+            // Verify `overlay_quad` tilts identically to a car-anchored dashboard point in
+            // horizon-locked eye space (`openRBRVR.dll!0x1001672a, 0x1007431e`, `VR-R2-M2`).
+            let p_car = Vec3::new(-0.6, 0.6 / (16.0 / 9.0), 1.0);
+            let p_world = q_bumped * p_car;
+            let dash_in_eye = Vec3::new(
+                p_world.dot(locked_cam.right()),
+                p_world.dot(locked_cam.up_vector()),
+                p_world.dot(locked_cam.forward()),
+            );
+            let ov_q = VrQuadGeometry::overlay_quad(
+                16.0 / 9.0,
+                1.0,
+                [0.0; 3],
+                st.horizon_lock.last_residual(),
+            );
+            let quad_corner = Vec3::from(ov_q.local_corners[0]);
+            assert!(
+                (quad_corner - dash_in_eye).length() < 0.01,
+                "heading={heading_deg}° overlayQuad diverged from dashboard: quad={quad_corner:?}, dash={dash_in_eye:?}"
             );
         }
 

@@ -70,6 +70,106 @@ impl TomlValue {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteState {
+    None,
+    Single,
+    Double,
+    MultiSingle,
+    MultiDouble,
+}
+
+/// Scans `line` starting in `qstate`, stripping `#` comments only when `qstate == QuoteState::None`,
+/// and updating `qstate`, `brackets`, and `braces` across multi-line strings/arrays/inline tables.
+fn scan_line_strip_comment<'a>(
+    line: &'a str,
+    qstate: &mut QuoteState,
+    brackets: &mut i32,
+    braces: &mut i32,
+) -> &'a str {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match *qstate {
+            QuoteState::Double => {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    *qstate = QuoteState::None;
+                }
+                i += 1;
+            }
+            QuoteState::Single => {
+                if bytes[i] == b'\'' {
+                    *qstate = QuoteState::None;
+                }
+                i += 1;
+            }
+            QuoteState::MultiDouble => {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") && bytes.get(i + 3) != Some(&b'"') {
+                    *qstate = QuoteState::None;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            QuoteState::MultiSingle => {
+                if bytes[i..].starts_with(b"'''") && bytes.get(i + 3) != Some(&b'\'') {
+                    *qstate = QuoteState::None;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            QuoteState::None => {
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    *qstate = QuoteState::MultiDouble;
+                    i += 3;
+                } else if bytes[i..].starts_with(b"'''") {
+                    *qstate = QuoteState::MultiSingle;
+                    i += 3;
+                } else {
+                    match bytes[i] {
+                        b'"' => *qstate = QuoteState::Double,
+                        b'\'' => *qstate = QuoteState::Single,
+                        b'#' => return &line[..i],
+                        b'[' => *brackets += 1,
+                        b']' => *brackets -= 1,
+                        b'{' => *braces += 1,
+                        b'}' => *braces -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    line
+}
+
+fn record_inline_table_paths(
+    prefix: &[String],
+    val: &TomlValue,
+    inline_tables: &mut BTreeSet<Vec<String>>,
+    closed_tables: &mut BTreeSet<Vec<String>>,
+) {
+    if let TomlValue::Table(map) = val {
+        inline_tables.insert(prefix.to_vec());
+        closed_tables.insert(prefix.to_vec());
+        for (k, v) in map {
+            let mut child = prefix.to_vec();
+            child.push(k.clone());
+            record_inline_table_paths(&child, v, inline_tables, closed_tables);
+        }
+    }
+}
+
 /// Parses a TOML document into a nested root table.
 pub(crate) fn parse_toml_document(
     format: &'static str,
@@ -78,26 +178,33 @@ pub(crate) fn parse_toml_document(
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut root: BTreeMap<String, TomlValue> = BTreeMap::new();
     let mut explicit_tables: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut closed_tables: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut inline_tables: BTreeSet<Vec<String>> = BTreeSet::new();
     let mut current_path: Vec<String> = Vec::new();
     let lines: Vec<&str> = input.lines().collect();
     let mut line_idx = 0usize;
 
     while line_idx < lines.len() {
         let start_line_no = line_idx + 1;
-        let stripped = strip_comment(lines[line_idx]).trim();
+        let raw_first = lines[line_idx];
+        let mut qstate = QuoteState::None;
+        let mut brackets = 0i32;
+        let mut braces = 0i32;
+        let first_stripped = scan_line_strip_comment(raw_first, &mut qstate, &mut brackets, &mut braces);
+        let first_trimmed = first_stripped.trim();
         line_idx += 1;
-        if stripped.is_empty() {
+        if first_trimmed.is_empty() && qstate == QuoteState::None {
             continue;
         }
-        if stripped.starts_with('[') {
-            if !stripped.ends_with(']') {
+        if qstate == QuoteState::None && first_trimmed.starts_with('[') && brackets == 0 && braces == 0 {
+            if !first_trimmed.ends_with(']') {
                 return Err(FormatError::Syntax {
                     format,
                     line: start_line_no,
                     detail: "unterminated table header".to_string(),
                 });
             }
-            let inner = stripped[1..stripped.len() - 1].trim();
+            let inner = first_trimmed[1..first_trimmed.len() - 1].trim();
             if inner.is_empty() || inner.starts_with('[') {
                 return Err(FormatError::Syntax {
                     format,
@@ -106,33 +213,65 @@ pub(crate) fn parse_toml_document(
                 });
             }
             let path = parse_key_path(format, start_line_no, inner)?;
-            if !explicit_tables.insert(path.clone()) {
+            if !explicit_tables.insert(path.clone()) || closed_tables.contains(&path) {
                 return Err(FormatError::Syntax {
                     format,
                     line: start_line_no,
-                    detail: format!("duplicate table header '[{}]'", path.join(".")),
+                    detail: format!("duplicate or reopened table header '[{}]'", path.join(".")),
                 });
+            }
+            // Reject defining a subtable inside an immutable inline table.
+            for prefix_len in 1..path.len() {
+                if inline_tables.contains(&path[..prefix_len]) {
+                    return Err(FormatError::Syntax {
+                        format,
+                        line: start_line_no,
+                        detail: format!(
+                            "cannot extend inline table '{}' via header '[{}]'",
+                            path[..prefix_len].join("."),
+                            path.join(".")
+                        ),
+                    });
+                }
             }
             ensure_table_path(format, start_line_no, &mut root, &path)?;
             current_path = path;
             continue;
         }
 
-        // Accumulate multi-line arrays/inline tables when brackets/braces are unbalanced.
-        let mut combined = stripped.to_string();
-        while has_unclosed_delimiters(&combined) && line_idx < lines.len() {
-            let next_part = strip_comment(lines[line_idx]).trim();
+        // Accumulate multi-line strings (`"""`/`'''`), arrays, and inline tables.
+        let mut combined = if matches!(qstate, QuoteState::MultiDouble | QuoteState::MultiSingle) {
+            first_stripped.trim_start().to_string()
+        } else {
+            first_trimmed.to_string()
+        };
+        while (matches!(qstate, QuoteState::MultiDouble | QuoteState::MultiSingle)
+            || brackets > 0
+            || braces > 0)
+            && line_idx < lines.len()
+        {
+            let was_in_multiline =
+                matches!(qstate, QuoteState::MultiDouble | QuoteState::MultiSingle);
+            let next_raw = lines[line_idx];
             line_idx += 1;
-            if !next_part.is_empty() {
-                combined.push(' ');
+            let next_part =
+                scan_line_strip_comment(next_raw, &mut qstate, &mut brackets, &mut braces);
+            if was_in_multiline {
+                combined.push('\n');
                 combined.push_str(next_part);
+            } else {
+                let next_trimmed = next_part.trim();
+                if !next_trimmed.is_empty() {
+                    combined.push(' ');
+                    combined.push_str(next_trimmed);
+                }
             }
         }
-        if has_unclosed_delimiters(&combined) {
+        if qstate != QuoteState::None || brackets > 0 || braces > 0 {
             return Err(FormatError::Syntax {
                 format,
                 line: start_line_no,
-                detail: "unclosed array or inline table".to_string(),
+                detail: "unclosed multi-line string, array, or inline table".to_string(),
             });
         }
 
@@ -156,7 +295,18 @@ pub(crate) fn parse_toml_document(
         let val = parse_value(format, start_line_no, val_part)?;
 
         let mut full_path = current_path.clone();
-        full_path.extend(key_segments);
+        for seg in &key_segments {
+            full_path.push(seg.clone());
+            if inline_tables.contains(&full_path) {
+                return Err(FormatError::Syntax {
+                    format,
+                    line: start_line_no,
+                    detail: format!("cannot extend inline table '{}'", full_path.join(".")),
+                });
+            }
+            // Dotted keys define a table that cannot later be reopened by a `[table]` header.
+            closed_tables.insert(full_path.clone());
+        }
         let tbl = ensure_table_path(format, start_line_no, &mut root, &full_path)?;
         if tbl.contains_key(&leaf_key) {
             return Err(FormatError::Syntax {
@@ -165,6 +315,9 @@ pub(crate) fn parse_toml_document(
                 detail: format!("duplicate key '{leaf_key}'"),
             });
         }
+        let mut leaf_path = full_path;
+        leaf_path.push(leaf_key.clone());
+        record_inline_table_paths(&leaf_path, &val, &mut inline_tables, &mut closed_tables);
         tbl.insert(leaf_key, val);
     }
 
@@ -196,103 +349,68 @@ fn ensure_table_path<'a>(
     Ok(cur)
 }
 
-fn strip_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_double {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else {
-            match b {
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
-                b'#' => return &line[..i],
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    line
-}
-
-fn has_unclosed_delimiters(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut brackets = 0i32;
-    let mut braces = 0i32;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_double {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else {
-            match b {
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
-                b'[' => brackets += 1,
-                b']' => brackets -= 1,
-                b'{' => braces += 1,
-                b'}' => braces -= 1,
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    brackets > 0 || braces > 0
-}
-
 fn find_top_level_char(s: &str, needle: char) -> Option<usize> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escape = false;
+    let bytes = s.as_bytes();
+    let needle_byte = u8::try_from(u32::from(needle)).ok();
+    let mut qstate = QuoteState::None;
     let mut depth = 0i32;
-    for (idx, ch) in s.char_indices() {
-        if in_double {
-            if escape {
-                escape = false;
-                continue;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match qstate {
+            QuoteState::Double => {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    qstate = QuoteState::None;
+                }
+                i += 1;
             }
-            if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_double = false;
+            QuoteState::Single => {
+                if bytes[i] == b'\'' {
+                    qstate = QuoteState::None;
+                }
+                i += 1;
             }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
+            QuoteState::MultiDouble => {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") && bytes.get(i + 3) != Some(&b'"') {
+                    qstate = QuoteState::None;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
             }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '[' | '{' => depth += 1,
-                ']' | '}' => depth -= 1,
-                c if c == needle && depth == 0 => return Some(idx),
-                _ => {}
+            QuoteState::MultiSingle => {
+                if bytes[i..].starts_with(b"'''") && bytes.get(i + 3) != Some(&b'\'') {
+                    qstate = QuoteState::None;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            QuoteState::None => {
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    qstate = QuoteState::MultiDouble;
+                    i += 3;
+                } else if bytes[i..].starts_with(b"'''") {
+                    qstate = QuoteState::MultiSingle;
+                    i += 3;
+                } else {
+                    match bytes[i] {
+                        b'"' => qstate = QuoteState::Double,
+                        b'\'' => qstate = QuoteState::Single,
+                        b'[' | b'{' => depth += 1,
+                        b']' | b'}' => depth -= 1,
+                        b if Some(b) == needle_byte && depth == 0 => return Some(i),
+                        _ => {}
+                    }
+                    i += 1;
+                }
             }
         }
     }
@@ -300,38 +418,72 @@ fn find_top_level_char(s: &str, needle: char) -> Option<usize> {
 }
 
 fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let sep_byte = u8::try_from(u32::from(sep)).ok();
     let mut parts = Vec::new();
     let mut start = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escape = false;
+    let mut qstate = QuoteState::None;
     let mut depth = 0i32;
-    for (idx, ch) in s.char_indices() {
-        if in_double {
-            if escape {
-                escape = false;
-                continue;
-            }
-            if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '[' | '{' => depth += 1,
-                ']' | '}' => depth -= 1,
-                c if c == sep && depth == 0 => {
-                    parts.push(&s[start..idx]);
-                    start = idx + ch.len_utf8();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match qstate {
+            QuoteState::Double => {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
                 }
-                _ => {}
+                if bytes[i] == b'"' {
+                    qstate = QuoteState::None;
+                }
+                i += 1;
+            }
+            QuoteState::Single => {
+                if bytes[i] == b'\'' {
+                    qstate = QuoteState::None;
+                }
+                i += 1;
+            }
+            QuoteState::MultiDouble => {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") && bytes.get(i + 3) != Some(&b'"') {
+                    qstate = QuoteState::None;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            QuoteState::MultiSingle => {
+                if bytes[i..].starts_with(b"'''") && bytes.get(i + 3) != Some(&b'\'') {
+                    qstate = QuoteState::None;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            QuoteState::None => {
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    qstate = QuoteState::MultiDouble;
+                    i += 3;
+                } else if bytes[i..].starts_with(b"'''") {
+                    qstate = QuoteState::MultiSingle;
+                    i += 3;
+                } else {
+                    match bytes[i] {
+                        b'"' => qstate = QuoteState::Double,
+                        b'\'' => qstate = QuoteState::Single,
+                        b'[' | b'{' => depth += 1,
+                        b']' | b'}' => depth -= 1,
+                        b if Some(b) == sep_byte && depth == 0 => {
+                            parts.push(&s[start..i]);
+                            start = i + 1;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
             }
         }
     }
@@ -349,6 +501,14 @@ fn parse_key_path(format: &'static str, line: usize, raw: &str) -> Result<Vec<St
                 format,
                 line,
                 detail: format!("empty key segment in '{raw}'"),
+            });
+        }
+        // TOML 1.0 forbids multi-line strings as keys.
+        if p.starts_with("\"\"\"") || p.starts_with("'''") {
+            return Err(FormatError::Syntax {
+                format,
+                line,
+                detail: format!("multi-line string not allowed as TOML key '{p}'"),
             });
         }
         if (p.starts_with('"') && p.ends_with('"') && p.len() >= 2)
@@ -381,6 +541,10 @@ fn parse_string(format: &'static str, line: usize, raw: &str) -> Result<String> 
             });
         }
         let inner = &raw[3..raw.len() - 3];
+        let inner = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner);
         return parse_basic_string_body(format, line, inner, true);
     }
     if raw.starts_with("'''") {
@@ -392,6 +556,10 @@ fn parse_string(format: &'static str, line: usize, raw: &str) -> Result<String> 
             });
         }
         let inner = &raw[3..raw.len() - 3];
+        let inner = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner);
         if inner.contains("'''") {
             return Err(FormatError::Syntax {
                 format,
@@ -798,5 +966,30 @@ mod tests {
         assert!(parse_toml_document("test", "a = [,1]\n").is_err());
         assert!(parse_toml_document("test", "a = {,x = 1}\n").is_err());
         assert!(parse_toml_document("test", "a = [1, 2,]\n").is_ok());
+
+        // True multi-line `"""`/`'''` strings with embedded quotes, `#`, `=`, `,`, and leading newline trim.
+        let ml = parse_toml_document(
+            "test",
+            "m1 = \"\"\"\nline1\n\"hi # there\" = ok\n\"\"\"\nm2 = '''\nraw # 'quote'\n'''\narr = [\"\"\"a, \"b, c\" d\"\"\", \"x\"]\n",
+        )
+        .expect("multi-line triple-quoted strings");
+        assert_eq!(
+            ml.get("m1").and_then(TomlValue::as_str),
+            Some("line1\n\"hi # there\" = ok\n")
+        );
+        assert_eq!(
+            ml.get("m2").and_then(TomlValue::as_str),
+            Some("raw # 'quote'\n")
+        );
+        let arr = ml.get("arr").and_then(TomlValue::as_array).expect("arr");
+        assert_eq!(arr[0].as_str(), Some("a, \"b, c\" d"));
+        assert_eq!(arr[1].as_str(), Some("x"));
+
+        // Reject triple-quoted keys and reopening inline or dotted-key tables (`TG-R2-M2`).
+        assert!(parse_toml_document("test", "\"\"\"key\"\"\" = 1\n").is_err());
+        assert!(parse_toml_document("test", "'''key''' = 1\n").is_err());
+        assert!(parse_toml_document("test", "[screen]\ncenter = { w = 1 }\n[screen.center]\nh = 2\n").is_err());
+        assert!(parse_toml_document("test", "[screen]\ncenter.w = 1\n[screen.center]\nh = 2\n").is_err());
+        assert!(parse_toml_document("test", "t = { a = 1 }\nt.b = 2\n").is_err());
     }
 }

@@ -7026,6 +7026,10 @@ impl LauncherMenu {
                 }
             }
             KeyCode::KeyR => {
+                // Remove user-saved display plugin TOMLs so `[R] RESET` truly restores defaults
+                // across restarts (`VR-R2-L3`).
+                let _ = fs::remove_file(self.saves_dir.join("openRBRTriples.toml"));
+                let _ = fs::remove_file(self.saves_dir.join("openRBRVR.toml"));
                 self.display_plugins = DisplayPluginsConfig::seed_from_game_root(&self.game_root);
                 let _ = self.persist_controls_ini();
                 self.status_message = Some("DISPLAY PLUGINS RESET TO DEFAULTS".to_string());

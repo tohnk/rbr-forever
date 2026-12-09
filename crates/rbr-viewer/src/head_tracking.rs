@@ -83,9 +83,10 @@ impl HeadPose {
             self.translation_m[1] - origin.translation_m[1],
             self.translation_m[2] - origin.translation_m[2],
         );
-        // Rotate relative translation into the recentered heading frame so leaning forward after
-        // recentering at an arbitrary yaw moves along cockpit +Z rather than world +Z (`VR-L4`).
-        let rotated = glam::Quat::from_rotation_y(-origin.yaw_rad) * delta;
+        // OpenTrack uses RH `-Z` forward (`eye = cam.eye + right*tx + up*ty - fwd*tz`) while
+        // `+yaw` turns right (`R_ref = R_y(-origin.yaw)` maps `-Z` to `+X`), so its inverse into
+        // the recentered cockpit frame is `R_y(+origin.yaw)` (`VR-R2-M1`).
+        let rotated = glam::Quat::from_rotation_y(origin.yaw_rad) * delta;
         Self {
             yaw_rad: self.yaw_rad - origin.yaw_rad,
             pitch_rad: self.pitch_rad - origin.pitch_rad,
@@ -785,25 +786,37 @@ mod tests {
         assert!((raw_p.yaw_rad - 120.0f32.to_radians()).abs() < 1e-4);
         assert!((raw_p.translation_m[0] - 0.40).abs() < 1e-4);
 
-        // `HeadPose::subtract` rotates translation delta by `-origin.yaw_rad` (`VR-L4`):
-        // recentering facing +X (`yaw = +90°`) and moving +0.20 m along world +X yields +0.20 m
-        // along recentered forward (+Z) and 0 lateral drift.
+        // `HeadPose::subtract` rotates translation delta by `+origin.yaw_rad` (`VR-R2-M1`):
+        // in OpenTrack RH (`-Z` forward, `+X` right), recentering turned `+90°` RIGHT points nose
+        // along `+X` and right shoulder along `+Z`. Moving `+0.20 m` along `+X` (leaning forward)
+        // yields `rel.translation_m = [0, 0, -0.20]` (`-fwd * (-0.20) = +0.20 * fwd`), and moving
+        // `+0.20 m` along `+Z` (leaning right) yields `[+0.20, 0, 0]` (`+right * 0.20`).
         let origin = HeadPose {
             yaw_rad: std::f32::consts::FRAC_PI_2,
             pitch_rad: 0.0,
             roll_rad: 0.0,
             translation_m: [0.1, 0.0, 0.0],
         };
-        let moved = HeadPose {
+        let lean_fwd = HeadPose {
             yaw_rad: std::f32::consts::FRAC_PI_2,
             pitch_rad: 0.0,
             roll_rad: 0.0,
             translation_m: [0.3, 0.05, 0.0],
         };
-        let rel = moved.subtract(origin);
-        assert!(rel.translation_m[0].abs() < 1e-5, "expected 0 lateral, got {:?}", rel.translation_m);
-        assert!((rel.translation_m[1] - 0.05).abs() < 1e-5);
-        assert!((rel.translation_m[2] - 0.20).abs() < 1e-5, "expected +0.20 fwd, got {:?}", rel.translation_m);
+        let rel_fwd = lean_fwd.subtract(origin);
+        assert!(rel_fwd.translation_m[0].abs() < 1e-5, "expected 0 lateral, got {:?}", rel_fwd.translation_m);
+        assert!((rel_fwd.translation_m[1] - 0.05).abs() < 1e-5);
+        assert!((rel_fwd.translation_m[2] + 0.20).abs() < 1e-5, "expected -0.20 RH z (forward), got {:?}", rel_fwd.translation_m);
+
+        let lean_right = HeadPose {
+            yaw_rad: std::f32::consts::FRAC_PI_2,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            translation_m: [0.1, 0.0, 0.2],
+        };
+        let rel_right = lean_right.subtract(origin);
+        assert!((rel_right.translation_m[0] - 0.20).abs() < 1e-5, "expected +0.20 right, got {:?}", rel_right.translation_m);
+        assert!(rel_right.translation_m[2].abs() < 1e-5, "expected 0 z, got {:?}", rel_right.translation_m);
 
         // `VrAutoRecenterTimer` fires at retail frames 50, 100, and 150 (`VR-M6`).
         let mut timer = VrAutoRecenterTimer::default();

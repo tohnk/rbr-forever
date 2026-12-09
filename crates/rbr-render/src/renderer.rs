@@ -4999,7 +4999,14 @@ impl Renderer {
         let ws = self.windscreen_params_override.unwrap_or_else(|| {
             WindscreenShaderParams::from_rbrhud_config(self.rbrhud_overlay_renderer.config())
         });
-        let is_internal_cam = self.cockpit_interior_mode || self.hide_driver_in_cockpit;
+        // When `VrOutputMode::BonnetMirror` overrides the rendered view with the exterior bonnet
+        // camera, force exterior car shell & driver visibility so Cockpit/Backseat mode does not
+        // cull the hood/bonnet mesh (`VR-R2-M3`).
+        let bonnet_mirror_ext = self.vr_state.output_mode == VrOutputMode::BonnetMirror
+            && self.vr_state.bonnet_camera.is_some();
+        let eff_cockpit_interior_mode = self.cockpit_interior_mode && !bonnet_mirror_ext;
+        let eff_hide_driver_in_cockpit = self.hide_driver_in_cockpit && !bonnet_mirror_ext;
+        let is_internal_cam = eff_cockpit_interior_mode || eff_hide_driver_in_cockpit;
         let mut frame_models = self.models.map(|m| m.to_cols_array_2d());
         frame_models[CAMERA_FOLLOW_SLOT as usize] =
             glam::Mat4::from_translation(v0_cam.eye).to_cols_array_2d();
@@ -6615,7 +6622,7 @@ impl Renderer {
             let mut cur_tex_set: Option<usize> = None;
             let mut cur_uniform_offset: Option<u32> = None;
             let cockpit_interior =
-                self.cockpit_interior_mode && scene_gpu.has_interior_cockpit_draws;
+                eff_cockpit_interior_mode && scene_gpu.has_interior_cockpit_draws;
             self.transparent_scratch.clear();
 
             // Helper closure for static main-pass visibility & frustum/LOD culling.
@@ -6640,7 +6647,7 @@ impl Renderer {
                     {
                         continue;
                     }
-                    if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
+                    if eff_hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
                         continue;
                     }
                     if (cockpit_interior && d.car_view_scope == CarViewScope::ExteriorOnly)
@@ -6649,12 +6656,12 @@ impl Renderer {
                         continue;
                     }
                     if d.default_hidden_in_cockpit {
-                        if !(self.cockpit_interior_mode
+                        if !(eff_cockpit_interior_mode
                             && self.cockpit_visibility.shows_in_cockpit(d.cockpit_part))
                         {
                             continue;
                         }
-                    } else if self.cockpit_interior_mode
+                    } else if eff_cockpit_interior_mode
                         && self.cockpit_visibility.hides_in_cockpit(d.cockpit_part)
                     {
                         continue;
@@ -7046,7 +7053,7 @@ impl Renderer {
                 {
                     continue;
                 }
-                if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
+                if eff_hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
                     continue;
                 }
                 if (cockpit_interior && d.car_view_scope == CarViewScope::ExteriorOnly)
@@ -7055,12 +7062,12 @@ impl Renderer {
                     continue;
                 }
                 if d.default_hidden_in_cockpit {
-                    if !(self.cockpit_interior_mode
+                    if !(eff_cockpit_interior_mode
                         && self.cockpit_visibility.shows_in_cockpit(d.cockpit_part))
                     {
                         continue;
                     }
-                } else if self.cockpit_interior_mode
+                } else if eff_cockpit_interior_mode
                     && self.cockpit_visibility.hides_in_cockpit(d.cockpit_part)
                 {
                     continue;
@@ -7386,7 +7393,7 @@ impl Renderer {
                 {
                     continue;
                 }
-                if self.hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
+                if eff_hide_driver_in_cockpit && d.crew_role == Some(CrewRole::Driver) {
                     continue;
                 }
                 if (cockpit_interior && d.car_view_scope == CarViewScope::ExteriorOnly)
@@ -7395,12 +7402,12 @@ impl Renderer {
                     continue;
                 }
                 if d.default_hidden_in_cockpit {
-                    if !(self.cockpit_interior_mode
+                    if !(eff_cockpit_interior_mode
                         && self.cockpit_visibility.shows_in_cockpit(d.cockpit_part))
                     {
                         continue;
                     }
-                } else if self.cockpit_interior_mode
+                } else if eff_cockpit_interior_mode
                     && self.cockpit_visibility.hides_in_cockpit(d.cockpit_part)
                 {
                     continue;
@@ -7669,7 +7676,7 @@ impl Renderer {
             //     Z-only cabin shell drawn right after transparent car glass and before 3D world
             //     particles, strictly gated to exterior car-visible cameras (`!cockpit && !bumper`).
             if !scene_gpu.particle_occlusion_range.is_empty()
-                && !self.cockpit_interior_mode
+                && !eff_cockpit_interior_mode
                 && !self.bumper_camera_mode
                 && (!self.car_is_dynamic || self.models[1] != glam::Mat4::ZERO)
             {
@@ -9907,6 +9914,40 @@ mod tests {
         );
         renderer.set_loading(None);
         renderer.set_vr_state(VrRenderState::default());
+
+        // 9. `VrOutputMode::BonnetMirror` forces exterior shell visibility even when
+        //    `cockpit_interior_mode = true` (`VR-R2-M3`).
+        let mut ext_scene = make_display_plugin_test_scene();
+        ext_scene.draws[1].car_view_scope = CarViewScope::ExteriorOnly; // Green cube = exterior hood
+        ext_scene.draws[0].car_view_scope = CarViewScope::InteriorOnly; // Marks scene as having interior draws
+        let mut ext_renderer = Renderer::new_headless(&ext_scene).expect("ext headless renderer");
+        ext_renderer.set_cockpit_interior_mode(true);
+        ext_renderer.set_hide_driver_in_cockpit(true);
+        let cockpit_img = ext_renderer
+            .render_to_rgba8(w, h, &cam)
+            .expect("cockpit culls ExteriorOnly");
+        ext_renderer.set_vr_state(VrRenderState {
+            output_mode: VrOutputMode::BonnetMirror,
+            bonnet_camera: Some(cam),
+            ..Default::default()
+        });
+        let bonnet_img = ext_renderer
+            .render_to_rgba8(w, h, &cam)
+            .expect("bonnet mirror shows ExteriorOnly");
+        let count_green = |img: &[u8]| -> usize {
+            (0..(w * h) as usize)
+                .filter(|&i| img[i * 4 + 1] > 180 && img[i * 4] < 80 && img[i * 4 + 2] < 80)
+                .count()
+        };
+        assert_eq!(
+            count_green(&cockpit_img),
+            0,
+            "cockpit_interior_mode=true must cull ExteriorOnly hood"
+        );
+        assert!(
+            count_green(&bonnet_img) > 100,
+            "BonnetMirror must render ExteriorOnly hood even while cockpit_interior_mode=true"
+        );
     }
 
     #[test]

@@ -2660,9 +2660,21 @@ impl HudRenderer {
             }
         }
 
-        // `openRBRTriples` 7-row live tuning overlay (`F8` in viewer).
+        // `openRBRTriples` 7-row live tuning overlay (`F8` in viewer; suppressed behind full-screen
+        // modals so non-keyboard Pause/Stage-Results transitions never draw it over modals).
         if let Some(t_state) = triples_overlay {
-            crate::triples::emit_triples_tuning_overlay(&mut b, t_state, sw, sh);
+            let modal_active = loading.is_some()
+                || setup.is_some()
+                || menu.is_some()
+                || camera_editor.is_some()
+                || hud.is_some_and(|h| {
+                    h.pause_menu.is_some()
+                        || h.stage_results.is_some()
+                        || h.pacenote_editor.is_some()
+                });
+            if !modal_active {
+                crate::triples::emit_triples_tuning_overlay(&mut b, t_state, sw, sh);
+            }
         }
 
         // `openRBRVR` debug frame-budget / FPS badge (`<70%` green, `70..100%` yellow, `>100%` red).
