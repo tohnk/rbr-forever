@@ -1,0 +1,849 @@
+//! Clean-room parser, serializer, `dxvk.conf` fallback reader, and per-car `[Cam_internal] Pos`
+//! persistence for `openRBRVR` (v2.2.4).
+//!
+//! All 37 keys across root, `[OpenXR]`, `[gfx.<name>]`, and `[experimental]`, parse clamps
+//! (`worldScale [500, 1500]`, `predictionDampening [0, 100]`), legacy `"openxr-wmr"` alias, and
+//! absent-in-TOML defaults (`lowpass*Filter = 1.0`, `desktopWindowMode = VrEye`) are verified from
+//! `Plugins/openRBRVR.dll` (`0x10077a90..0x1007b900`, `0x1003a200..0x1003b380`, `0x1007bcb0`).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::Result;
+use crate::toml_mini::{TomlValue, parse_toml_document};
+
+/// Horizon-lock axis bitmask (`openRBRVR.dll` `g::cfg.lockToHorizon` `+0x1c`).
+pub const VR_HORIZON_LOCK_ROLL: u8 = 0x01;
+pub const VR_HORIZON_LOCK_PITCH: u8 = 0x02;
+pub const VR_HORIZON_LOCK_YAW: u8 = 0x04;
+
+/// VR runtime selector (`openRBRVR.dll` `0x1007ad34`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VrRuntimeKind {
+    #[default]
+    SteamVr,
+    OpenXr,
+}
+
+impl VrRuntimeKind {
+    #[must_use]
+    pub fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "openxr" | "openxr-wmr" => Self::OpenXr,
+            _ => Self::SteamVr,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_toml_str(self) -> &'static str {
+        match self {
+            Self::SteamVr => "steamvr",
+            Self::OpenXr => "openxr",
+        }
+    }
+}
+
+/// Desktop companion mirror mode (`openRBRVR.dll` `desktopWindowMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VrDesktopWindowMode {
+    Off,
+    #[default]
+    VrEye,
+    /// Separate 2D bonnet camera pass ("Bonnet camera" in UI).
+    Static,
+}
+
+impl VrDesktopWindowMode {
+    #[must_use]
+    pub fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "off" => Self::Off,
+            "static" => Self::Static,
+            _ => Self::VrEye,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_toml_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::VrEye => "vreye",
+            Self::Static => "static",
+        }
+    }
+}
+
+/// Debug HUD verbosity (`openRBRVR.dll` `debugMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VrDebugMode {
+    #[default]
+    All = 0,
+    FpsOnly = 1,
+}
+
+impl VrDebugMode {
+    #[must_use]
+    pub const fn from_u32(v: u32) -> Self {
+        if v == 1 { Self::FpsOnly } else { Self::All }
+    }
+}
+
+/// Eye selected for desktop companion mirror (`openRBRVR.dll` `desktopEye`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VrDesktopEye {
+    #[default]
+    Left = 0,
+    Right = 1,
+}
+
+impl VrDesktopEye {
+    #[must_use]
+    pub const fn from_u32(v: u32) -> Self {
+        if v == 0 { Self::Left } else { Self::Right }
+    }
+}
+
+/// Per-stage or default `[gfx.<name>]` graphics profile (`openRBRVR.dll` `0x10090660..0x10090d59`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VrGfxProfile {
+    pub super_sampling: f32,
+    pub anti_aliasing: Option<i32>,
+    pub stages: Vec<i32>,
+    /// Per-profile override (`quadViewRendering`; also accepts `.sample`'s legacy alias `foveatedRendering`).
+    pub quad_view_rendering: Option<bool>,
+    /// Per-profile override (`multiViewRendering`).
+    pub multi_view_rendering: Option<bool>,
+}
+
+impl Default for VrGfxProfile {
+    fn default() -> Self {
+        Self {
+            super_sampling: 1.0,
+            anti_aliasing: None,
+            stages: Vec::new(),
+            quad_view_rendering: None,
+            multi_view_rendering: None,
+        }
+    }
+}
+
+/// Resolved effective graphics settings for a specific stage ID.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedVrGfxProfile {
+    pub super_sampling: f32,
+    pub anti_aliasing: i32,
+    pub quad_view_rendering: bool,
+    pub multi_view_rendering: bool,
+}
+
+/// Fallback values parsed from `<cwd>/dxvk.conf` (`openRBRVR.dll` `0x1007bcb0..0x1007c5a9`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DxvkConfOverrides {
+    pub force_swapchain_msaa: Option<i32>,
+    pub sampler_anisotropy: Option<i32>,
+}
+
+impl DxvkConfOverrides {
+    #[must_use]
+    pub fn parse(input: &str) -> Self {
+        let mut out = Self::default();
+        for raw_line in input.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("d3d9.forceSwapchainMSAA")
+                && let Ok(n) = val.parse::<i32>()
+            {
+                out.force_swapchain_msaa = Some(n.max(0));
+            } else if key.eq_ignore_ascii_case("d3d9.samplerAnisotropy")
+                && let Ok(n) = val.parse::<i32>()
+            {
+                out.sampler_anisotropy = Some(n.max(0));
+            }
+        }
+        out
+    }
+}
+
+/// Complete `Plugins/openRBRVR.toml` configuration (all 37 verified keys in v2.2.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenRbrVrConfig {
+    // Root keys (29)
+    pub menu_size: f32,
+    pub menu_scene: bool,
+    pub overlay_size: f32,
+    pub overlay_translate_x: f32,
+    pub overlay_translate_y: f32,
+    pub overlay_translate_z: f32,
+    pub lock_to_horizon: u8,
+    pub horizon_lock_multiplier: f64,
+    pub lowpass_roll_filter: f32,
+    pub lowpass_pitch_filter: f32,
+    pub lowpass_yaw_filter: f32,
+    /// Legacy dead field in v2.2.4 — parsed and serialized for schema parity.
+    pub horizon_lock_flip: bool,
+    pub desktop_window_mode: VrDesktopWindowMode,
+    pub draw_loading_screen: bool,
+    pub debug: bool,
+    pub debug_mode: VrDebugMode,
+    pub render_pause_menu_3d: bool,
+    pub render_pre_stage_3d: bool,
+    pub render_replays_3d: bool,
+    pub runtime: VrRuntimeKind,
+    pub desktop_window_offset_x: i32,
+    pub desktop_window_offset_y: i32,
+    pub desktop_window_size: i32,
+    pub desktop_eye: VrDesktopEye,
+    pub render_particles: bool,
+    pub always_render_particles_in_replay: bool,
+    pub multi_view_rendering: bool,
+    pub recenter_at_session_start: bool,
+    pub recenter_at_stage_start: bool,
+    pub three_dof: bool,
+
+    // [OpenXR] (7)
+    /// Milli-scale (`1000 = 100.0%`), clamped on parse to `[500, 1500]`.
+    pub world_scale: i32,
+    pub quad_view_rendering: bool,
+    pub peripheral_anti_aliasing: i32,
+    pub motion_compensation: bool,
+    /// Percent `[0, 100]`, clamped on parse.
+    pub prediction_dampening: i64,
+    pub xr_api_path_modification: bool,
+    pub xr_api_layer_obsmirror: bool,
+
+    // [gfx.<name>] profiles
+    pub gfx: BTreeMap<String, VrGfxProfile>,
+
+    // [experimental] (2)
+    pub disable_multi_view: bool,
+    pub adjust_display_time_ms: i64,
+
+    // Side-channel fallback from `dxvk.conf` (`d3d9.samplerAnisotropy`, not serialized to TOML)
+    pub sampler_anisotropy: Option<i32>,
+}
+
+impl Default for OpenRbrVrConfig {
+    /// Absent-in-TOML parse defaults matching `openRBRVR.dll` v2.2.4 (`0x10077a90..0x1007b900`).
+    fn default() -> Self {
+        let mut gfx = BTreeMap::new();
+        gfx.insert("default".to_string(), VrGfxProfile::default());
+        Self {
+            menu_size: 1.0,
+            menu_scene: true,
+            overlay_size: 1.0,
+            overlay_translate_x: 0.0,
+            overlay_translate_y: 0.0,
+            overlay_translate_z: 0.0,
+            lock_to_horizon: 0,
+            horizon_lock_multiplier: 1.0,
+            lowpass_roll_filter: 1.0,
+            lowpass_pitch_filter: 1.0,
+            lowpass_yaw_filter: 1.0,
+            horizon_lock_flip: false,
+            desktop_window_mode: VrDesktopWindowMode::VrEye,
+            draw_loading_screen: true,
+            debug: false,
+            debug_mode: VrDebugMode::All,
+            render_pause_menu_3d: true,
+            render_pre_stage_3d: false,
+            render_replays_3d: false,
+            runtime: VrRuntimeKind::SteamVr,
+            desktop_window_offset_x: 0,
+            desktop_window_offset_y: 0,
+            desktop_window_size: 100,
+            desktop_eye: VrDesktopEye::Left,
+            render_particles: true,
+            always_render_particles_in_replay: false,
+            multi_view_rendering: false,
+            recenter_at_session_start: false,
+            recenter_at_stage_start: false,
+            three_dof: false,
+
+            world_scale: 1000,
+            quad_view_rendering: false,
+            peripheral_anti_aliasing: 0,
+            motion_compensation: false,
+            prediction_dampening: 0,
+            xr_api_path_modification: true,
+            xr_api_layer_obsmirror: true,
+
+            gfx,
+
+            disable_multi_view: false,
+            adjust_display_time_ms: 0,
+
+            sampler_anisotropy: None,
+        }
+    }
+}
+
+impl OpenRbrVrConfig {
+    /// Parses `openRBRVR.toml` matching `openRBRVR.dll` v2.2.4 schema and value clamps.
+    pub fn parse_toml(input: &str) -> Result<Self> {
+        let root = parse_toml_document("openRBRVR.toml", input)?;
+        let mut cfg = Self::default();
+
+        if let Some(v) = root.get("menuSize").and_then(TomlValue::as_f64) {
+            cfg.menu_size = v as f32;
+        }
+        if let Some(v) = root.get("menuScene").and_then(TomlValue::as_bool) {
+            cfg.menu_scene = v;
+        }
+        if let Some(v) = root.get("overlaySize").and_then(TomlValue::as_f64) {
+            cfg.overlay_size = v as f32;
+        }
+        if let Some(v) = root.get("overlayTranslateX").and_then(TomlValue::as_f64) {
+            cfg.overlay_translate_x = v as f32;
+        }
+        if let Some(v) = root.get("overlayTranslateY").and_then(TomlValue::as_f64) {
+            cfg.overlay_translate_y = v as f32;
+        }
+        if let Some(v) = root.get("overlayTranslateZ").and_then(TomlValue::as_f64) {
+            cfg.overlay_translate_z = v as f32;
+        }
+        if let Some(v) = root.get("lockToHorizon").and_then(TomlValue::as_i64) {
+            cfg.lock_to_horizon = (v.clamp(0, 7)) as u8;
+        }
+        if let Some(v) = root.get("horizonLockMultiplier").and_then(TomlValue::as_f64) {
+            cfg.horizon_lock_multiplier = v;
+        }
+        if let Some(v) = root.get("lowpassRollFilter").and_then(TomlValue::as_f64) {
+            cfg.lowpass_roll_filter = v as f32;
+        }
+        if let Some(v) = root.get("lowpassPitchFilter").and_then(TomlValue::as_f64) {
+            cfg.lowpass_pitch_filter = v as f32;
+        }
+        if let Some(v) = root.get("lowpassYawFilter").and_then(TomlValue::as_f64) {
+            cfg.lowpass_yaw_filter = v as f32;
+        }
+        if let Some(v) = root.get("horizonLockFlip").and_then(TomlValue::as_bool) {
+            cfg.horizon_lock_flip = v;
+        }
+        if let Some(v) = root.get("desktopWindowMode").and_then(TomlValue::as_str) {
+            cfg.desktop_window_mode = VrDesktopWindowMode::parse(v);
+        }
+        if let Some(v) = root.get("drawLoadingScreen").and_then(TomlValue::as_bool) {
+            cfg.draw_loading_screen = v;
+        }
+        if let Some(v) = root.get("debug").and_then(TomlValue::as_bool) {
+            cfg.debug = v;
+        }
+        if let Some(v) = root.get("debugMode").and_then(TomlValue::as_i64) {
+            cfg.debug_mode = VrDebugMode::from_u32(v.max(0) as u32);
+        }
+        if let Some(v) = root.get("renderPauseMenu3d").and_then(TomlValue::as_bool) {
+            cfg.render_pause_menu_3d = v;
+        }
+        if let Some(v) = root.get("renderPreStage3d").and_then(TomlValue::as_bool) {
+            cfg.render_pre_stage_3d = v;
+        }
+        if let Some(v) = root.get("renderReplays3d").and_then(TomlValue::as_bool) {
+            cfg.render_replays_3d = v;
+        }
+        if let Some(v) = root.get("runtime").and_then(TomlValue::as_str) {
+            cfg.runtime = VrRuntimeKind::parse(v);
+        }
+        if let Some(v) = root.get("desktopWindowOffsetX").and_then(TomlValue::as_i64) {
+            cfg.desktop_window_offset_x = v as i32;
+        }
+        if let Some(v) = root.get("desktopWindowOffsetY").and_then(TomlValue::as_i64) {
+            cfg.desktop_window_offset_y = v as i32;
+        }
+        if let Some(v) = root.get("desktopWindowSize").and_then(TomlValue::as_i64) {
+            cfg.desktop_window_size = (v as i32).clamp(10, 100);
+        }
+        if let Some(v) = root.get("desktopEye").and_then(TomlValue::as_i64) {
+            cfg.desktop_eye = VrDesktopEye::from_u32(v.max(0) as u32);
+        }
+        if let Some(v) = root.get("renderParticles").and_then(TomlValue::as_bool) {
+            cfg.render_particles = v;
+        }
+        if let Some(v) = root
+            .get("alwaysRenderParticlesInReplay")
+            .and_then(TomlValue::as_bool)
+        {
+            cfg.always_render_particles_in_replay = v;
+        }
+        if let Some(v) = root.get("multiViewRendering").and_then(TomlValue::as_bool) {
+            cfg.multi_view_rendering = v;
+        }
+        if let Some(v) = root
+            .get("recenterAtSessionStart")
+            .and_then(TomlValue::as_bool)
+        {
+            cfg.recenter_at_session_start = v;
+        }
+        if let Some(v) = root
+            .get("recenterAtStageStart")
+            .and_then(TomlValue::as_bool)
+        {
+            cfg.recenter_at_stage_start = v;
+        }
+        if let Some(v) = root.get("3dof").and_then(TomlValue::as_bool) {
+            cfg.three_dof = v;
+        }
+
+        if let Some(oxr) = root.get("OpenXR").and_then(TomlValue::as_table) {
+            if let Some(v) = oxr.get("worldScale").and_then(TomlValue::as_i64) {
+                cfg.world_scale = (v as i32).clamp(500, 1500);
+            }
+            if let Some(v) = oxr.get("quadViewRendering").and_then(TomlValue::as_bool) {
+                cfg.quad_view_rendering = v;
+            }
+            if let Some(v) = oxr
+                .get("peripheralAntiAliasing")
+                .and_then(TomlValue::as_i64)
+            {
+                cfg.peripheral_anti_aliasing = (v as i32).clamp(0, 8);
+            }
+            if let Some(v) = oxr.get("motionCompensation").and_then(TomlValue::as_bool) {
+                cfg.motion_compensation = v;
+            }
+            if let Some(v) = oxr.get("predictionDampening").and_then(TomlValue::as_i64) {
+                cfg.prediction_dampening = v.clamp(0, 100);
+            }
+            if let Some(v) = oxr
+                .get("xrApiPathModification")
+                .and_then(TomlValue::as_bool)
+            {
+                cfg.xr_api_path_modification = v;
+            }
+            if let Some(v) = oxr.get("xrApiLayerObsmirror").and_then(TomlValue::as_bool) {
+                cfg.xr_api_layer_obsmirror = v;
+            }
+        }
+
+        if let Some(gfx_tbl) = root.get("gfx").and_then(TomlValue::as_table) {
+            for (name, val) in gfx_tbl {
+                let Some(prof_tbl) = val.as_table() else {
+                    continue;
+                };
+                let mut prof = VrGfxProfile::default();
+                if let Some(ss) = prof_tbl.get("superSampling").and_then(TomlValue::as_f64) {
+                    prof.super_sampling = (ss as f32).clamp(0.1, 4.0);
+                }
+                if let Some(aa) = prof_tbl.get("antiAliasing").and_then(TomlValue::as_i64) {
+                    prof.anti_aliasing = Some((aa as i32).clamp(0, 8));
+                }
+                if let Some(arr) = prof_tbl.get("stages").and_then(TomlValue::as_array) {
+                    prof.stages = arr
+                        .iter()
+                        .filter_map(TomlValue::as_i64)
+                        .map(|i| i as i32)
+                        .collect();
+                }
+                prof.quad_view_rendering = prof_tbl
+                    .get("quadViewRendering")
+                    .and_then(TomlValue::as_bool)
+                    .or_else(|| {
+                        // Legacy `.sample:44` alias accepted cleanly when `quadViewRendering` absent.
+                        prof_tbl
+                            .get("foveatedRendering")
+                            .and_then(TomlValue::as_bool)
+                    });
+                prof.multi_view_rendering = prof_tbl
+                    .get("multiViewRendering")
+                    .and_then(TomlValue::as_bool);
+                cfg.gfx.insert(name.clone(), prof);
+            }
+        }
+
+        if let Some(exp) = root.get("experimental").and_then(TomlValue::as_table) {
+            if let Some(v) = exp.get("disableMultiView").and_then(TomlValue::as_bool) {
+                cfg.disable_multi_view = v;
+            }
+            if let Some(v) = exp.get("adjustDisplayTimeMs").and_then(TomlValue::as_i64) {
+                cfg.adjust_display_time_ms = v;
+            }
+        }
+
+        Ok(cfg)
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        Self::parse_toml(&text)
+    }
+
+    /// Applies `dxvk.conf` fallbacks (`d3d9.forceSwapchainMSAA` into `gfx["default"].antiAliasing`
+    /// when unset, plus `d3d9.samplerAnisotropy`).
+    pub fn apply_dxvk_fallbacks(&mut self, dxvk: &DxvkConfOverrides) {
+        if let Some(msaa) = dxvk.force_swapchain_msaa {
+            let def = self.gfx.entry("default".to_string()).or_default();
+            if def.anti_aliasing.is_none() {
+                def.anti_aliasing = Some(msaa);
+            }
+        }
+        if dxvk.sampler_anisotropy.is_some() {
+            self.sampler_anisotropy = dxvk.sampler_anisotropy;
+        }
+    }
+
+    /// Resolves the active `[gfx.*]` profile for `stage_id`, falling back to `gfx["default"]`.
+    #[must_use]
+    pub fn resolve_gfx_for_stage(&self, stage_id: i32) -> ResolvedVrGfxProfile {
+        let matched = self
+            .gfx
+            .iter()
+            .find(|(name, p)| name.as_str() != "default" && p.stages.contains(&stage_id))
+            .map(|(_, p)| p)
+            .or_else(|| self.gfx.get("default"));
+        let def_aa = self
+            .gfx
+            .get("default")
+            .and_then(|p| p.anti_aliasing)
+            .unwrap_or(0);
+        match matched {
+            Some(p) => ResolvedVrGfxProfile {
+                super_sampling: p.super_sampling,
+                anti_aliasing: p.anti_aliasing.unwrap_or(def_aa),
+                quad_view_rendering: p.quad_view_rendering.unwrap_or(self.quad_view_rendering),
+                multi_view_rendering: p.multi_view_rendering.unwrap_or(self.multi_view_rendering),
+            },
+            None => ResolvedVrGfxProfile {
+                super_sampling: 1.0,
+                anti_aliasing: def_aa,
+                quad_view_rendering: self.quad_view_rendering,
+                multi_view_rendering: self.multi_view_rendering,
+            },
+        }
+    }
+
+    /// Serializes `OpenRbrVrConfig` to deterministic `openRBRVR.toml` text (floats rounded to
+    /// 3 decimals matching `Config::to_toml` `0x1003a200`).
+    #[must_use]
+    pub fn to_toml(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(1536);
+        let _ = writeln!(out, "3dof = {}", self.three_dof);
+        let _ = writeln!(
+            out,
+            "alwaysRenderParticlesInReplay = {}",
+            self.always_render_particles_in_replay
+        );
+        let _ = writeln!(out, "debug = {}", self.debug);
+        let _ = writeln!(out, "debugMode = {}", self.debug_mode as u32);
+        let _ = writeln!(out, "desktopEye = {}", self.desktop_eye as u32);
+        let _ = writeln!(
+            out,
+            "desktopWindowMode = '{}'",
+            self.desktop_window_mode.as_toml_str()
+        );
+        let _ = writeln!(out, "desktopWindowOffsetX = {}", self.desktop_window_offset_x);
+        let _ = writeln!(out, "desktopWindowOffsetY = {}", self.desktop_window_offset_y);
+        let _ = writeln!(out, "desktopWindowSize = {}", self.desktop_window_size);
+        let _ = writeln!(out, "drawLoadingScreen = {}", self.draw_loading_screen);
+        let _ = writeln!(out, "horizonLockFlip = {}", self.horizon_lock_flip);
+        let _ = writeln!(
+            out,
+            "horizonLockMultiplier = {:.3}",
+            self.horizon_lock_multiplier
+        );
+        let _ = writeln!(out, "lockToHorizon = {}", self.lock_to_horizon);
+        let _ = writeln!(out, "lowpassPitchFilter = {:.3}", self.lowpass_pitch_filter);
+        let _ = writeln!(out, "lowpassRollFilter = {:.3}", self.lowpass_roll_filter);
+        let _ = writeln!(out, "lowpassYawFilter = {:.3}", self.lowpass_yaw_filter);
+        let _ = writeln!(out, "menuScene = {}", self.menu_scene);
+        let _ = writeln!(out, "menuSize = {:.3}", self.menu_size);
+        let _ = writeln!(out, "multiViewRendering = {}", self.multi_view_rendering);
+        let _ = writeln!(out, "overlaySize = {:.3}", self.overlay_size);
+        let _ = writeln!(out, "overlayTranslateX = {:.3}", self.overlay_translate_x);
+        let _ = writeln!(out, "overlayTranslateY = {:.3}", self.overlay_translate_y);
+        let _ = writeln!(out, "overlayTranslateZ = {:.3}", self.overlay_translate_z);
+        let _ = writeln!(
+            out,
+            "recenterAtSessionStart = {}",
+            self.recenter_at_session_start
+        );
+        let _ = writeln!(
+            out,
+            "recenterAtStageStart = {}",
+            self.recenter_at_stage_start
+        );
+        let _ = writeln!(out, "renderParticles = {}", self.render_particles);
+        let _ = writeln!(out, "renderPauseMenu3d = {}", self.render_pause_menu_3d);
+        let _ = writeln!(out, "renderPreStage3d = {}", self.render_pre_stage_3d);
+        let _ = writeln!(out, "renderReplays3d = {}", self.render_replays_3d);
+        let _ = writeln!(out, "runtime = '{}'", self.runtime.as_toml_str());
+
+        let _ = writeln!(out, "\n[OpenXR]");
+        let _ = writeln!(out, "motionCompensation = {}", self.motion_compensation);
+        let _ = writeln!(
+            out,
+            "peripheralAntiAliasing = {}",
+            self.peripheral_anti_aliasing
+        );
+        let _ = writeln!(out, "predictionDampening = {}", self.prediction_dampening);
+        let _ = writeln!(out, "quadViewRendering = {}", self.quad_view_rendering);
+        let _ = writeln!(out, "worldScale = {}", self.world_scale);
+        let _ = writeln!(out, "xrApiLayerObsmirror = {}", self.xr_api_layer_obsmirror);
+        let _ = writeln!(
+            out,
+            "xrApiPathModification = {}",
+            self.xr_api_path_modification
+        );
+
+        for (name, prof) in &self.gfx {
+            let _ = writeln!(out, "\n[gfx.{name}]");
+            let _ = writeln!(out, "superSampling = {:.3}", prof.super_sampling);
+            if let Some(aa) = prof.anti_aliasing {
+                let _ = writeln!(out, "antiAliasing = {aa}");
+            }
+            if !prof.stages.is_empty() && name != "default" {
+                let list: Vec<String> = prof.stages.iter().map(i32::to_string).collect();
+                let _ = writeln!(out, "stages = [{}]", list.join(", "));
+            }
+            if let Some(qv) = prof.quad_view_rendering {
+                let _ = writeln!(out, "quadViewRendering = {qv}");
+            }
+            if let Some(mv) = prof.multi_view_rendering {
+                let _ = writeln!(out, "multiViewRendering = {mv}");
+            }
+        }
+
+        if self.disable_multi_view || self.adjust_display_time_ms != 0 {
+            let _ = writeln!(out, "\n[experimental]");
+            let _ = writeln!(out, "disableMultiView = {}", self.disable_multi_view);
+            let _ = writeln!(
+                out,
+                "adjustDisplayTimeMs = {}",
+                self.adjust_display_time_ms
+            );
+        }
+
+        out
+    }
+}
+
+/// Reads `[Cam_internal] Pos = x y z` from `<car>_personal.ini` or `<car>.ini`.
+#[must_use]
+pub fn read_car_internal_cam_pos(ini_text: &str) -> Option<[f32; 3]> {
+    let mut in_internal = false;
+    for raw_line in ini_text.lines() {
+        let line = raw_line.split(';').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_internal = sec.trim().eq_ignore_ascii_case("Cam_internal");
+            continue;
+        }
+        if in_internal
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("Pos")
+        {
+            let nums: Vec<f32> = v
+                .split_whitespace()
+                .filter_map(|tok| tok.parse::<f32>().ok())
+                .filter(|f| f.is_finite())
+                .collect();
+            if nums.len() >= 3 {
+                return Some([nums[0], nums[1], nums[2]]);
+            }
+        }
+    }
+    None
+}
+
+/// Updates or inserts `[Cam_internal] Pos = {:.4} {:.4} {:.4}` matching `openRBRVR.dll`
+/// (`0x100672b0..0x10067850`).
+#[must_use]
+pub fn write_car_internal_cam_pos(ini_text: &str, pos: [f32; 3]) -> String {
+    let san = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let formatted_line = format!(
+        "Pos = {:.4} {:.4} {:.4}",
+        san(pos[0]),
+        san(pos[1]),
+        san(pos[2])
+    );
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_internal = false;
+    let mut section_found = false;
+    let mut key_written = false;
+
+    for raw_line in ini_text.lines() {
+        let trimmed = raw_line.split(';').next().unwrap_or("").trim();
+        if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if in_internal && !key_written {
+                out_lines.push(formatted_line.clone());
+                key_written = true;
+            }
+            in_internal = sec.trim().eq_ignore_ascii_case("Cam_internal");
+            if in_internal {
+                section_found = true;
+            }
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+        if in_internal
+            && let Some((k, _)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("Pos")
+        {
+            if !key_written {
+                out_lines.push(formatted_line.clone());
+                key_written = true;
+            }
+            continue;
+        }
+        out_lines.push(raw_line.to_string());
+    }
+
+    if in_internal && !key_written {
+        out_lines.push(formatted_line.clone());
+    } else if !section_found {
+        if !out_lines.is_empty() && !out_lines.last().is_some_and(String::is_empty) {
+            out_lines.push(String::new());
+        }
+        out_lines.push("[Cam_internal]".to_string());
+        out_lines.push(formatted_line);
+    }
+
+    let mut res = out_lines.join("\n");
+    res.push('\n');
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openrbrvr_full_schema_clamps_aliases_dxvk_and_roundtrip() {
+        let src = r#"
+runtime = 'openxr-wmr'
+menuSize = 1.25
+menuScene = false
+overlaySize = 0.85
+overlayTranslateX = 0.05
+overlayTranslateY = -0.10
+overlayTranslateZ = 0.20
+lockToHorizon = 3
+horizonLockMultiplier = 0.75
+lowpassRollFilter = 0.25
+lowpassPitchFilter = 0.40
+lowpassYawFilter = 0.15
+horizonLockFlip = true
+desktopWindowMode = 'static'
+drawLoadingScreen = false
+debug = true
+debugMode = 1
+renderPauseMenu3d = false
+renderPreStage3d = true
+renderReplays3d = true
+desktopWindowOffsetX = 12
+desktopWindowOffsetY = 8
+desktopWindowSize = 75
+desktopEye = 1
+renderParticles = false
+alwaysRenderParticlesInReplay = true
+multiViewRendering = true
+recenterAtSessionStart = true
+recenterAtStageStart = true
+3dof = true
+
+[OpenXR]
+worldScale = 2500
+quadViewRendering = true
+peripheralAntiAliasing = 4
+motionCompensation = true
+predictionDampening = 180
+xrApiPathModification = false
+xrApiLayerObsmirror = false
+
+[gfx.default]
+superSampling = 1.5
+
+[gfx.btb]
+superSampling = 2.0
+antiAliasing = 4
+stages = [1121, 1122, 1065]
+foveatedRendering = true
+multiViewRendering = false
+
+[experimental]
+disableMultiView = true
+adjustDisplayTimeMs = -4
+"#;
+        let mut cfg = OpenRbrVrConfig::parse_toml(src).expect("parse full openRBRVR.toml");
+        assert_eq!(cfg.runtime, VrRuntimeKind::OpenXr);
+        assert_eq!(cfg.desktop_window_mode, VrDesktopWindowMode::Static);
+        assert_eq!(cfg.debug_mode, VrDebugMode::FpsOnly);
+        assert_eq!(cfg.desktop_eye, VrDesktopEye::Right);
+        assert_eq!(cfg.world_scale, 1500, "worldScale clamped to [500, 1500]");
+        assert_eq!(
+            cfg.prediction_dampening, 100,
+            "predictionDampening clamped to [0, 100]"
+        );
+        assert!(cfg.three_dof);
+        assert!(cfg.always_render_particles_in_replay);
+        assert!(!cfg.xr_api_path_modification);
+        assert!(!cfg.xr_api_layer_obsmirror);
+        assert!(cfg.disable_multi_view);
+        assert_eq!(cfg.adjust_display_time_ms, -4);
+
+        let dxvk = DxvkConfOverrides::parse(
+            "# comment\nd3d9.forceSwapchainMSAA = 2\nd3d9.samplerAnisotropy = 16\n",
+        );
+        cfg.apply_dxvk_fallbacks(&dxvk);
+        assert_eq!(cfg.sampler_anisotropy, Some(16));
+        let def_stage = cfg.resolve_gfx_for_stage(41);
+        assert_eq!(def_stage.anti_aliasing, 2);
+        assert!((def_stage.super_sampling - 1.5).abs() < 1e-5);
+        let btb_stage = cfg.resolve_gfx_for_stage(1122);
+        assert_eq!(btb_stage.anti_aliasing, 4);
+        assert!(btb_stage.quad_view_rendering);
+        assert!(!btb_stage.multi_view_rendering);
+
+        // Round-trip serializes `openxr-wmr` as `openxr` and preserves all fields.
+        let serialized = cfg.to_toml();
+        assert!(serialized.contains("runtime = 'openxr'"));
+        let mut reparsed = OpenRbrVrConfig::parse_toml(&serialized).expect("reparse");
+        reparsed.sampler_anisotropy = cfg.sampler_anisotropy;
+        assert_eq!(cfg, reparsed);
+    }
+
+    #[test]
+    fn openrbrvr_parses_shipped_sample_if_present() {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Plugins/openRBRVR.toml.sample");
+        if !sample.is_file() {
+            return;
+        }
+        let cfg = OpenRbrVrConfig::load_from_path(&sample).expect("parse openRBRVR.toml.sample");
+        assert_eq!(cfg.runtime, VrRuntimeKind::SteamVr);
+        assert_eq!(cfg.desktop_window_mode, VrDesktopWindowMode::VrEye);
+        assert!(cfg.recenter_at_session_start);
+        assert!(cfg.render_replays_3d);
+        // Absent-in-TOML defaults match binary v2.2.4 (`1.0` lowpass, `true` xrApi*).
+        assert!((cfg.lowpass_roll_filter - 1.0).abs() < 1e-6);
+        assert!((cfg.lowpass_pitch_filter - 1.0).abs() < 1e-6);
+        assert!((cfg.lowpass_yaw_filter - 1.0).abs() < 1e-6);
+        assert!(cfg.xr_api_path_modification);
+        assert!(cfg.xr_api_layer_obsmirror);
+    }
+
+    #[test]
+    fn openrbrvr_personal_ini_cam_internal_pos_roundtrip() {
+        let ini = "[Cam_internal]\nFOV = 1.2\nPos = -0.3000 0.9000 -0.5000\n";
+        let pos = read_car_internal_cam_pos(ini).expect("read Pos");
+        assert!((pos[0] + 0.3).abs() < 1e-5);
+        assert!((pos[1] - 0.9).abs() < 1e-5);
+        assert!((pos[2] + 0.5).abs() < 1e-5);
+
+        let updated = write_car_internal_cam_pos(ini, [-0.299, 0.901, -0.502]);
+        assert!(updated.contains("Pos = -0.2990 0.9010 -0.5020"));
+        assert_eq!(updated.matches("Pos =").count(), 1);
+        let pos2 = read_car_internal_cam_pos(&updated).expect("reread Pos");
+        assert!((pos2[0] + 0.299).abs() < 1e-5);
+        assert!((pos2[1] - 0.901).abs() < 1e-5);
+        assert!((pos2[2] + 0.502).abs() < 1e-5);
+    }
+}

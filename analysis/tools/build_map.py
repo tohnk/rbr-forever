@@ -60,6 +60,12 @@ ARTIFACTS_SPEC = [
     ("physics_rbz_vanilla", "archive", "out/rbr_binaries/vanilla/physics.rbz", None, None, None, None, "Vanilla 1.02 physics.rbz (ZIP, 115 entries)"),
     ("ngpfmod_daemon_x64", "executable", "out/rbr_game/Plugins/NGP/bin/x64/NgpFmodDaemon.exe", "x86_64", 64, 0x140000000, "NgpFmodDaemon.pdb", "NGP 7.5 rev 779 64-bit FMOD Studio audio bridge daemon"),
     ("fmod_dll_x64", "dll", "out/rbr_game/Plugins/NGP/bin/x64/fmod.dll", "x86_64", 64, 0x180000000, None, "FMOD Core 2.03.06 DLL (contains 161 CRC32-indexed Vorbis setup codebook packets)"),
+    ("openrbrtriples_dll", "dll", "out/rbr_game/Plugins/openRBRTriples.dll", "x86", 32, 0x10000000, None, "openRBRTriples v0.3.2 true triple-screen multi-viewport plugin"),
+    ("gaugerplugin_dll", "dll", "out/rbr_game/Plugins/GaugerPlugin.dll", "x86", 32, 0x10000000, None, "GaugerPlugin v0.6 Beta 2-column D3DX9 telemetry bar-graph & shift-LED HUD plugin"),
+    ("openrbrvr_dll", "dll", "out/rbr_game/Plugins/openRBRVR.dll", "x86", 32, 0x10000000, "openRBRVR.pdb", "openRBRVR v2.2.4 OpenVR/OpenXR stereo & horizon-lock VR plugin"),
+    ("multiviewpatcher_dll", "dll", "out/rbr_game/Plugins/openRBRVR/multiviewpatcher.dll", "x86", 32, 0x10000000, None, "Bundled SPIRV-Tools VK_KHR_multiview shader patcher for openRBRVR"),
+    ("obsmirror_layer_dll", "dll", "out/rbr_game/Plugins/openRBRVR/obsmirror/XR_APILAYER_NOVENDOR_OBSMirror_32.dll", "x86", 32, 0x10000000, None, "32-bit OpenXR API layer mirroring swapchain output to OBS"),
+    ("quad_views_foveated_dll", "dll", "out/rbr_game/Plugins/openRBRVR/quad-views-foveated/XR_APILAYER_MBUCCHIA_quad_views_foveated-32.dll", "x86", 32, 0x10000000, None, "32-bit OpenXR API layer emulating XR_VARJO_quad_views + foveated rendering"),
 ]
 
 NGP_PATCH_CALLERS: dict[int, str] = {

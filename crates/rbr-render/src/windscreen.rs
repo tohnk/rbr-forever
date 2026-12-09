@@ -1138,8 +1138,13 @@ impl WindscreenRenderer {
         target_view: &wgpu::TextureView,
         width: u32,
         height: u32,
+        viewport_rect: Option<[u32; 4]>,
     ) {
-        self.upload(queue, width, height);
+        let (lw, lh) = match viewport_rect {
+            Some([_, _, vw, vh]) if vw > 0 && vh > 0 => (vw, vh),
+            _ => (width, height),
+        };
+        self.upload(queue, lw, lh);
         if self.add_index_range.is_empty()
             && self.sub_index_range.is_empty()
             && self.alpha_index_range.is_empty()
@@ -1160,6 +1165,13 @@ impl WindscreenRenderer {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
+        if let Some([vx, vy, vw, vh]) = viewport_rect
+            && vw > 0
+            && vh > 0
+        {
+            pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+            pass.set_scissor_rect(vx, vy, vw, vh);
+        }
         pass.set_bind_group(0, &self.tex_bg, &[]);
         pass.set_vertex_buffer(0, self.vb.slice(..));
         pass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -1376,7 +1388,7 @@ mod tests {
                 occlusion_query_set: None,
             });
         }
-        ws.render(queue, &mut enc, &view, w, h);
+        ws.render(queue, &mut enc, &view, w, h, None);
         let bytes_per_row = (w * 4).div_ceil(256) * 256;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ws_readback"),

@@ -59,6 +59,37 @@ impl HeadPose {
         }
     }
 
+    /// Sanitizes NaN/Inf without applying TrackIR's retail `±45°`/`±10°` clamp (used by
+    /// `openRBRVR` full 6-DOF head tracking).
+    #[must_use]
+    pub fn unclamped_vr(self) -> Self {
+        let san = |v: f32| if v.is_finite() { v } else { 0.0 };
+        Self {
+            yaw_rad: san(self.yaw_rad),
+            pitch_rad: san(self.pitch_rad),
+            roll_rad: san(self.roll_rad),
+            translation_m: [
+                san(self.translation_m[0]),
+                san(self.translation_m[1]),
+                san(self.translation_m[2]),
+            ],
+        }
+    }
+
+    #[must_use]
+    pub fn subtract(self, origin: Self) -> Self {
+        Self {
+            yaw_rad: self.yaw_rad - origin.yaw_rad,
+            pitch_rad: self.pitch_rad - origin.pitch_rad,
+            roll_rad: self.roll_rad - origin.roll_rad,
+            translation_m: [
+                self.translation_m[0] - origin.translation_m[0],
+                self.translation_m[1] - origin.translation_m[1],
+                self.translation_m[2] - origin.translation_m[2],
+            ],
+        }
+    }
+
     #[must_use]
     pub fn is_nonzero(self) -> bool {
         self.yaw_rad.abs() > 1e-5
@@ -92,9 +123,9 @@ pub fn scale_np_raw_yaw_pitch(raw_yaw: f32, raw_pitch: f32) -> (f32, f32) {
 }
 
 /// Decodes a standard 48-byte little-endian OpenTrack UDP packet
-/// `[x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg]: [f64; 6]` into a retail-clamped [`HeadPose`].
+/// `[x_cm, y_cm, z_cm, yaw_deg, pitch_deg, roll_deg]: [f64; 6]` into an unclamped VR [`HeadPose`].
 #[must_use]
-pub fn decode_opentrack_udp_packet(buf: &[u8]) -> Option<HeadPose> {
+pub fn decode_opentrack_udp_packet_raw(buf: &[u8]) -> Option<HeadPose> {
     if buf.len() < 48 {
         return None;
     }
@@ -125,8 +156,15 @@ pub fn decode_opentrack_udp_packet(buf: &[u8]) -> Option<HeadPose> {
             roll_rad: (roll_deg as f32).to_radians(),
             translation_m: [(x_cm * 0.01) as f32, (y_cm * 0.01) as f32, (z_cm * 0.01) as f32],
         }
-        .clamped_retail(),
+        .unclamped_vr(),
     )
+}
+
+/// Decodes a standard 48-byte little-endian OpenTrack UDP packet into a retail-clamped [`HeadPose`].
+#[cfg(test)]
+#[must_use]
+pub fn decode_opentrack_udp_packet(buf: &[u8]) -> Option<HeadPose> {
+    decode_opentrack_udp_packet_raw(buf).map(HeadPose::clamped_retail)
 }
 
 /// Trait implemented by cross-platform head-tracking backends (`OpenTrackUdpBackend`,
@@ -169,7 +207,7 @@ impl HeadTrackerBackend for OpenTrackUdpBackend {
         for _ in 0..32 {
             match self.socket.recv(&mut buf) {
                 Ok(n) if n >= 48 => {
-                    if let Some(p) = decode_opentrack_udp_packet(&buf[..n]) {
+                    if let Some(p) = decode_opentrack_udp_packet_raw(&buf[..n]) {
                         latest = Some(p);
                     }
                 }
@@ -427,10 +465,39 @@ mod windows {
     }
 }
 
+/// Retail `openRBRVR.dll` 150-frame (`0x96`) auto-recenter countdown (`0x10064cf0..0x10065150`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VrAutoRecenterTimer {
+    remaining_frames: u32,
+}
+
+impl VrAutoRecenterTimer {
+    pub const RETAIL_FRAMES: u32 = 150;
+
+    pub fn arm(&mut self) {
+        self.remaining_frames = Self::RETAIL_FRAMES;
+    }
+
+    pub fn cancel(&mut self) {
+        self.remaining_frames = 0;
+    }
+
+    /// Ticks one rendered frame; returns `true` on the exact frame auto-recenter triggers.
+    pub fn tick(&mut self) -> bool {
+        if self.remaining_frames == 0 {
+            return false;
+        }
+        self.remaining_frames -= 1;
+        self.remaining_frames == 0
+    }
+}
+
 /// Manages active head-tracking backend and latches the last valid [`HeadPose`]
-/// matching retail `CCamera::OnTrackIR` (`RBR!0x00486d00`).
+/// matching retail `CCamera::OnTrackIR` (`RBR!0x00486d00`) plus unclamped VR 6-DOF recentering.
 pub struct HeadTrackerController {
     backend: Option<Box<dyn HeadTrackerBackend>>,
+    raw_latched_pose: HeadPose,
+    reference_pose: HeadPose,
     latched_pose: HeadPose,
     enabled: bool,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -448,14 +515,17 @@ impl Default for HeadTrackerController {
 impl HeadTrackerController {
     #[must_use]
     pub const fn disabled() -> Self {
+        const ZERO: HeadPose = HeadPose {
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            translation_m: [0.0; 3],
+        };
         Self {
             backend: None,
-            latched_pose: HeadPose {
-                yaw_rad: 0.0,
-                pitch_rad: 0.0,
-                roll_rad: 0.0,
-                translation_m: [0.0; 3],
-            },
+            raw_latched_pose: ZERO,
+            reference_pose: ZERO,
+            latched_pose: ZERO,
             enabled: false,
             requested_enabled: false,
             udp_port: DEFAULT_OPENTRACK_UDP_PORT,
@@ -481,6 +551,8 @@ impl HeadTrackerController {
         {
             return Self {
                 backend: Some(Box::new(np)),
+                raw_latched_pose: HeadPose::default(),
+                reference_pose: HeadPose::default(),
                 latched_pose: HeadPose::default(),
                 enabled: true,
                 requested_enabled: true,
@@ -492,6 +564,8 @@ impl HeadTrackerController {
         if let Ok(udp) = OpenTrackUdpBackend::bind_localhost(udp_port) {
             return Self {
                 backend: Some(Box::new(udp)),
+                raw_latched_pose: HeadPose::default(),
+                reference_pose: HeadPose::default(),
                 latched_pose: HeadPose::default(),
                 enabled: true,
                 requested_enabled: true,
@@ -500,6 +574,8 @@ impl HeadTrackerController {
         }
         Self {
             backend: None,
+            raw_latched_pose: HeadPose::default(),
+            reference_pose: HeadPose::default(),
             latched_pose: HeadPose::default(),
             enabled: false,
             requested_enabled: true,
@@ -540,9 +616,32 @@ impl HeadTrackerController {
         if let Some(backend) = self.backend.as_mut()
             && let Some(pose) = backend.poll()
         {
-            self.latched_pose = pose.clamped_retail();
+            self.raw_latched_pose = pose.unclamped_vr();
+            self.latched_pose = self
+                .raw_latched_pose
+                .subtract(self.reference_pose)
+                .clamped_retail();
         }
         self.latched_pose
+    }
+
+    /// Polls active backend in unclamped VR 6-DOF mode, subtracting the recenter origin.
+    pub fn poll_vr(&mut self) -> HeadPose {
+        if !self.enabled {
+            return HeadPose::default();
+        }
+        if let Some(backend) = self.backend.as_mut()
+            && let Some(pose) = backend.poll()
+        {
+            self.raw_latched_pose = pose.unclamped_vr();
+            self.latched_pose = self
+                .raw_latched_pose
+                .subtract(self.reference_pose)
+                .clamped_retail();
+        }
+        self.raw_latched_pose
+            .subtract(self.reference_pose)
+            .unclamped_vr()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -560,8 +659,9 @@ impl HeadTrackerController {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Sets the current raw pose as the zero-reference origin (`openRBRVR` Recenter parity).
     pub fn recenter(&mut self) {
+        self.reference_pose = self.raw_latched_pose;
         self.latched_pose = HeadPose::default();
     }
 }
@@ -637,5 +737,18 @@ mod tests {
         assert_eq!(WIN32_HKEY_CURRENT_USER as i64, -2_147_483_647_i64);
         #[cfg(target_pointer_width = "64")]
         assert_eq!(WIN32_HKEY_CURRENT_USER as u64, 0xFFFF_FFFF_8000_0001_u64);
+
+        // Verify retail clamped vs VR unclamped OpenTrack decode (`120° yaw` clamps to `45°` in
+        // TrackIR retail mode, preserved at `120°` in VR mode).
+        let big_vals: [f64; 6] = [40.0, 25.0, -30.0, 120.0, -40.0, 35.0];
+        let mut big_pkt = [0u8; 48];
+        for (i, v) in big_vals.iter().enumerate() {
+            big_pkt[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let clamped_p = decode_opentrack_udp_packet(&big_pkt).expect("clamped decode");
+        let raw_p = decode_opentrack_udp_packet_raw(&big_pkt).expect("raw decode");
+        assert!((clamped_p.yaw_rad - RETAIL_TRACKIR_MAX_YAW_RAD).abs() < 1e-5);
+        assert!((raw_p.yaw_rad - 120.0f32.to_radians()).abs() < 1e-4);
+        assert!((raw_p.translation_m[0] - 0.40).abs() < 1e-4);
     }
 }

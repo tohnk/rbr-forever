@@ -9,6 +9,7 @@ pub mod driver_ik;
 pub mod effects;
 pub mod env_cubemap;
 pub mod fence_cloth;
+pub mod gauger_hud;
 pub mod hud;
 pub mod hud_countdown;
 pub mod hud_font;
@@ -22,7 +23,9 @@ pub mod renderer;
 pub mod scene;
 pub mod stage_loader;
 mod sun_flares;
+pub mod triples;
 pub mod turntable;
+pub mod vr;
 pub mod windscreen;
 
 use std::fmt;
@@ -45,6 +48,10 @@ pub use env_cubemap::{
 };
 pub use fence_cloth::{
     FenceCarCollider, FenceClothChainDef, FenceClothPostDef, FenceClothSim, FenceClothStepReport,
+};
+pub use gauger_hud::{
+    GaugerLayoutMetrics, GaugerOverlayState, GaugerTelemetryInput, GaugerTripIntegrator,
+    compute_gauger_layout, compute_shift_lights_lit, convert_gauger_units, gauger_argb_to_linear,
 };
 pub use hud::{
     AttractModeOverlay, CameraEditorOverlay, CarTurntableOverlay, DEFAULT_NGP_SHIFT_DELTA_RPM,
@@ -114,7 +121,17 @@ pub use stage_loader::{
     StageLoadOptions, StageWear, arp_pose_to_backdrop_body_matrix, load_stage,
     load_stage_with_cache, load_stage_with_progress, sample_backdrop_col_floor_z,
 };
+pub use triples::{
+    TriplesFramePlan, TriplesRenderState, TriplesScreenSlot, TriplesTuningOverlay,
+    TriplesViewSlice, build_triples_frame_plan, compute_triples_screen_view_proj,
+};
 pub use turntable::{TurntableCarKey, TurntablePose};
+pub use vr::{
+    DEFAULT_VR_FOV_DEG, DEFAULT_VR_IPD_M, DesktopMirrorCrop, HorizonLockFilter,
+    SimulatedHeadTrackerVrBackend, VR_FAR_PLANE_M, VR_NEAR_PLANE_M, VrEyePose, VrEyeViewSlice,
+    VrFovTangents, VrFramePlan, VrFrameTiming, VrOutputMode, VrQuadGeometry, VrRenderState,
+    VrRuntimeBackend, VrStereoFrame, apply_world_scale_and_3dof, build_vr_frame_plan,
+};
 pub use windscreen::{WindscreenOverlayInput, eval_camera_lens_dirt_rate};
 
 /// Unified error type for `rbr-render`.

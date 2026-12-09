@@ -2746,6 +2746,7 @@ impl RbrHudOverlayRenderer {
         encoder: &mut wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
         viewport: (u32, u32),
+        viewport_rect: Option<[u32; 4]>,
         pack: RbrHudOverlayPack,
         phase: RbrHudPhase,
         telem: &RbrHudTelemetrySnapshot,
@@ -2757,6 +2758,10 @@ impl RbrHudOverlayRenderer {
             self.ensure_loaded(pack, phase);
             return;
         }
+        let viewport = match viewport_rect {
+            Some([_, _, vw, vh]) if vw > 0 && vh > 0 => (vw, vh),
+            _ => viewport,
+        };
         if !visible || viewport.0 == 0 || viewport.1 == 0 {
             return;
         }
@@ -2934,6 +2939,13 @@ impl RbrHudOverlayRenderer {
             occlusion_query_set: None,
         });
         rpass.set_pipeline(&self.pipeline);
+        if let Some([vx, vy, vw, vh]) = viewport_rect
+            && vw > 0
+            && vh > 0
+        {
+            rpass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+            rpass.set_scissor_rect(vx, vy, vw, vh);
+        }
         rpass.set_vertex_buffer(0, self.vertex_buf.slice(..));
         for (atlas_path, v_start, v_end) in batches {
             if let Some(cached) = self.atlas_cache.get(&atlas_path) {

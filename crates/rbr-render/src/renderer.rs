@@ -25,6 +25,7 @@ use crate::env_cubemap::{
 use crate::fence_cloth::{
     FenceCarCollider, FenceClothChainDef, FenceClothSim, FenceClothStepReport, FenceVertexUpload,
 };
+use crate::gauger_hud::{GaugerOverlayState, GaugerTelemetryInput};
 use crate::hud::{
     AttractModeOverlay, HudDashMode, HudRenderer, HudState, LoadingOverlayState, MenuOverlayState,
     SetupOverlayState, UiLocaleLabels, car_turntable_rects,
@@ -55,7 +56,9 @@ use crate::scene::{
     downsample_rgba8_box, eval_articulated_link_local_matrix, transform_aabb,
 };
 use crate::sun_flares::SunFlareRenderer;
+use crate::triples::{TriplesRenderState, build_triples_frame_plan};
 use crate::turntable::{CarTurntableRenderer, TurntableCarKey, TurntablePose};
+use crate::vr::{VrQuadGeometry, VrQuadRenderer, VrRenderState, build_vr_frame_plan};
 use crate::windscreen::{WindscreenOverlayInput, WindscreenRenderer};
 use crate::{RenderError, Result};
 
@@ -656,6 +659,11 @@ pub struct Renderer {
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
     shadow_frame_bind_group: wgpu::BindGroup,
+    /// Extra multi-view uniform buffers + bind groups (reusing `frame_bgl` & `shadow_frame_bgl`,
+    /// 0 extra scene pipelines) for `openRBRTriples` side monitors and `openRBRVR` right eye.
+    extra_frame_buffers: [wgpu::Buffer; 2],
+    extra_frame_bind_groups: [wgpu::BindGroup; 2],
+    extra_shadow_frame_bind_groups: [wgpu::BindGroup; 2],
     shadow_cascade_buffers: [wgpu::Buffer; SHADOW_CASCADE_COUNT],
     shadow_cascade_bind_groups: [wgpu::BindGroup; SHADOW_CASCADE_COUNT],
     shadow_cascade_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT],
@@ -781,6 +789,11 @@ pub struct Renderer {
     menu_state: Option<MenuOverlayState>,
     loading_state: Option<LoadingOverlayState>,
     setup_state: Option<SetupOverlayState>,
+    triples_state: TriplesRenderState,
+    vr_state: VrRenderState,
+    vr_quad_renderer: VrQuadRenderer,
+    gauger_state: GaugerOverlayState,
+    gauger_telemetry: GaugerTelemetryInput,
 }
 
 impl Renderer {
@@ -1491,6 +1504,57 @@ impl Renderer {
                 },
             ],
         });
+        let extra_frame_buffers: [wgpu::Buffer; 2] = std::array::from_fn(|i| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if i == 0 {
+                    "frame_uniform_buf_extra_1"
+                } else {
+                    "frame_uniform_buf_extra_2"
+                }),
+                size: std::mem::size_of::<FrameUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let extra_frame_bind_groups: [wgpu::BindGroup; 2] = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("frame_bg_extra"),
+                layout: &frame_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: extra_frame_buffers[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&shadow_array_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&env_cubemap.env_cube_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&env_cubemap.env_sampler),
+                    },
+                ],
+            })
+        });
+        let extra_shadow_frame_bind_groups: [wgpu::BindGroup; 2] = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shadow_frame_bg_extra"),
+                layout: &shadow_frame_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: extra_frame_buffers[i].as_entire_binding(),
+                }],
+            })
+        });
+        let vr_quad_renderer = VrQuadRenderer::new(&device, config.color_format);
 
         let samplers: [wgpu::Sampler; 9] = std::array::from_fn(|idx| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1834,6 +1898,9 @@ impl Renderer {
             frame_buffer,
             frame_bind_group,
             shadow_frame_bind_group,
+            extra_frame_buffers,
+            extra_frame_bind_groups,
+            extra_shadow_frame_bind_groups,
             shadow_cascade_buffers,
             shadow_cascade_bind_groups,
             shadow_cascade_views,
@@ -1954,6 +2021,11 @@ impl Renderer {
             menu_state: None,
             loading_state: None,
             setup_state: None,
+            triples_state: TriplesRenderState::default(),
+            vr_state: VrRenderState::default(),
+            vr_quad_renderer,
+            gauger_state: GaugerOverlayState::default(),
+            gauger_telemetry: GaugerTelemetryInput::default(),
         })
     }
 
@@ -4474,6 +4546,83 @@ impl Renderer {
         &self.adapter_name
     }
 
+    /// Sets the `openRBRTriples` multi-viewport state (`enabled = false` by default).
+    pub fn set_triples_state(&mut self, state: TriplesRenderState) {
+        self.triples_state = state;
+    }
+
+    #[must_use]
+    pub const fn triples_state(&self) -> &TriplesRenderState {
+        &self.triples_state
+    }
+
+    pub fn triples_state_mut(&mut self) -> &mut TriplesRenderState {
+        &mut self.triples_state
+    }
+
+    /// Returns the center monitor pixel viewport `[x, y, w, h]` when `openRBRTriples` is active
+    /// (and VR is off), used by interactive callers to clamp 2D cursor hit-testing.
+    #[must_use]
+    pub fn triples_center_viewport(
+        &self,
+        width: u32,
+        height: u32,
+        camera: &Camera,
+    ) -> Option<[u32; 4]> {
+        if self.vr_state.output_mode.is_active() || !self.triples_state.enabled {
+            return None;
+        }
+        Some(build_triples_frame_plan(&self.triples_state, camera, width, height).center_ui_viewport)
+    }
+
+    /// Sets the `openRBRVR` stereo/mirror state (`VrOutputMode::Off` by default).
+    pub fn set_vr_state(&mut self, state: VrRenderState) {
+        if !state.output_mode.is_active() {
+            self.vr_quad_renderer.release_overlay_target();
+        }
+        self.vr_state = state;
+    }
+
+    #[must_use]
+    pub const fn vr_state(&self) -> &VrRenderState {
+        &self.vr_state
+    }
+
+    pub fn vr_state_mut(&mut self) -> &mut VrRenderState {
+        &mut self.vr_state
+    }
+
+    /// Returns whether the lazy VR floating-quad offscreen texture is currently allocated
+    /// (`false` => `0 B` VR VRAM when VR is off).
+    #[must_use]
+    pub const fn has_vr_overlay_target_allocated(&self) -> bool {
+        self.vr_quad_renderer.is_allocated()
+    }
+
+    /// Sets the `GaugerPlugin` 2-column telemetry bar-graph overlay state (`enabled = false` default).
+    pub fn set_gauger_state(&mut self, state: GaugerOverlayState) {
+        self.gauger_state = state;
+    }
+
+    #[must_use]
+    pub const fn gauger_state(&self) -> &GaugerOverlayState {
+        &self.gauger_state
+    }
+
+    pub fn gauger_state_mut(&mut self) -> &mut GaugerOverlayState {
+        &mut self.gauger_state
+    }
+
+    /// Updates live telemetry feeding `GaugerPlugin`.
+    pub fn set_gauger_telemetry(&mut self, input: GaugerTelemetryInput) {
+        self.gauger_telemetry = input;
+    }
+
+    #[must_use]
+    pub const fn rbrhud_telemetry(&self) -> &RbrHudTelemetrySnapshot {
+        &self.rbrhud_telemetry
+    }
+
     /// Renders one frame into `target_view` of dimensions `width × height`.
     pub fn render_to_view(
         &mut self,
@@ -4490,8 +4639,13 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("rbr_fullscreen_overlay_encoder"),
                 });
+            let suppress_vr_loading = self.vr_state.output_mode.is_active()
+                && self.loading_state.is_some()
+                && !self.vr_state.config.draw_loading_screen;
             {
-                let clear_rgb = if self.color_format.is_srgb() {
+                let clear_rgb = if suppress_vr_loading {
+                    (0.0, 0.0, 0.0)
+                } else if self.color_format.is_srgb() {
                     (0.006, 0.010, 0.018)
                 } else {
                     let enc = |c: f64| -> f64 {
@@ -4524,31 +4678,103 @@ impl Renderer {
                     occlusion_query_set: None,
                 });
             }
-            self.hud_renderer.render(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                target_view,
-                (width, height),
-                None,
-                None,
-                self.loading_state.as_ref(),
-                self.setup_state.as_ref(),
-                None,
-                0.0,
-                0.0,
-                None,
-                None,
-            );
+            if !suppress_vr_loading {
+                let ui_vp = self.triples_center_viewport(width, height, camera);
+                self.hud_renderer.render(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    target_view,
+                    (width, height),
+                    ui_vp,
+                    None,
+                    None,
+                    self.loading_state.as_ref(),
+                    self.setup_state.as_ref(),
+                    None,
+                    0.0,
+                    0.0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
             self.last_frame_stats = FrameRenderStats::default();
             self.queue.submit(std::iter::once(encoder.finish()));
             return;
         }
 
         self.ensure_frame_targets(width, height);
-        let aspect = width as f32 / height.max(1) as f32;
-        let vp = camera.view_projection(aspect);
-        let inv_vp = vp.inverse();
+
+        // Plan single-view (Stage A baseline), `openRBRTriples` (up to 3 off-axis monitors),
+        // or `openRBRVR` (2 stereo eyes SBS or cropped desktop mirror).
+        struct ActiveMainView {
+            uniform_slot: usize,
+            viewport: [u32; 4],
+            camera: Camera,
+            view_proj: glam::Mat4,
+            inv_view_proj: glam::Mat4,
+            frustum: FrustumPlanes,
+        }
+
+        let vr_plan_opt = if self.vr_state.output_mode.is_active() {
+            Some(build_vr_frame_plan(&self.vr_state, camera, width, height))
+        } else {
+            self.vr_quad_renderer.release_overlay_target();
+            None
+        };
+        let triples_plan_opt = if vr_plan_opt.is_none() && self.triples_state.enabled {
+            let plan = build_triples_frame_plan(&self.triples_state, camera, width, height);
+            self.triples_state.frame_counter = self.triples_state.frame_counter.wrapping_add(1);
+            Some(plan)
+        } else {
+            None
+        };
+
+        let mut active_views: Vec<ActiveMainView> = Vec::with_capacity(3);
+        let ui_viewport_rect: Option<[u32; 4]>;
+        if let Some(ref vr_plan) = vr_plan_opt {
+            for (idx, v) in vr_plan.views.iter().enumerate().take(3) {
+                active_views.push(ActiveMainView {
+                    uniform_slot: idx,
+                    viewport: v.viewport,
+                    camera: v.camera,
+                    view_proj: v.view_proj,
+                    inv_view_proj: v.inv_view_proj,
+                    frustum: v.frustum,
+                });
+            }
+            ui_viewport_rect = None;
+        } else if let Some(ref t_plan) = triples_plan_opt {
+            for (idx, v) in t_plan.views.iter().enumerate().take(3) {
+                active_views.push(ActiveMainView {
+                    uniform_slot: idx,
+                    viewport: v.viewport,
+                    camera: v.camera,
+                    view_proj: v.view_proj,
+                    inv_view_proj: v.inv_view_proj,
+                    frustum: v.frustum,
+                });
+            }
+            ui_viewport_rect = Some(t_plan.center_ui_viewport);
+        } else {
+            let aspect = width as f32 / height.max(1) as f32;
+            let vp_single = camera.view_projection(aspect);
+            active_views.push(ActiveMainView {
+                uniform_slot: 0,
+                viewport: [0, 0, width, height],
+                camera: *camera,
+                view_proj: vp_single,
+                inv_view_proj: vp_single.inverse(),
+                frustum: FrustumPlanes::from_reversed_z_view_proj(vp_single),
+            });
+            ui_viewport_rect = None;
+        }
+
+        let vp = active_views[0].view_proj;
+        let inv_vp = active_views[0].inv_view_proj;
 
         let atmo = self.atmosphere;
         let sun_dir = atmo
@@ -4795,6 +5021,21 @@ impl Renderer {
         };
         self.queue
             .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame_u));
+        for extra_v in active_views.iter().skip(1) {
+            let mut v_u = frame_u;
+            let v_fwd = extra_v.camera.forward();
+            v_u.view_proj = extra_v.view_proj.to_cols_array_2d();
+            v_u.inv_view_proj = extra_v.inv_view_proj.to_cols_array_2d();
+            v_u.eye_pos = extra_v.camera.eye.extend(1.0).to_array();
+            v_u.cam_fwd = [v_fwd.x, v_fwd.y, v_fwd.z, atmo.scatter_mode as f32];
+            v_u.models[CAMERA_FOLLOW_SLOT as usize] =
+                glam::Mat4::from_translation(extra_v.camera.eye).to_cols_array_2d();
+            self.queue.write_buffer(
+                &self.extra_frame_buffers[extra_v.uniform_slot - 1],
+                0,
+                bytemuck::bytes_of(&v_u),
+            );
+        }
         self.effects_renderer.upload(&self.queue, camera);
         let flare_body = if self.car_is_dynamic {
             self.models[1]
@@ -4927,7 +5168,6 @@ impl Renderer {
             [None; 6]
         };
 
-        let main_frustum = FrustumPlanes::from_reversed_z_view_proj(vp);
         let Some(scene_gpu) = self.scene_gpu.as_ref() else {
             self.last_frame_stats = FrameRenderStats::default();
             return;
@@ -5184,8 +5424,10 @@ impl Renderer {
                     let bypass_chunk_aabb = ch.has_breakable_prop && has_knocked_deltas;
                     if !bypass_chunk_aabb {
                         if frustum_culling
-                            && !main_frustum
-                                .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
+                            && !active_views.iter().any(|v| {
+                                v.frustum
+                                    .intersects_aabb_center_extents(ch.bounds_center, ch.bounds_half)
+                            })
                         {
                             culled_frustum += ch.inst_count;
                             continue;
@@ -5212,7 +5454,9 @@ impl Renderer {
                             continue;
                         };
                         if frustum_culling
-                            && !main_frustum.intersects_aabb_center_extents(bctr, bhalf)
+                            && !active_views
+                                .iter()
+                                .any(|v| v.frustum.intersects_aabb_center_extents(bctr, bhalf))
                         {
                             culled_frustum += 1;
                             continue;
@@ -6176,10 +6420,33 @@ impl Renderer {
                 occlusion_query_set: None,
             });
 
+            let multi_view = active_views.len() > 1;
+            for cur_view in &active_views {
+                let [vx, vy, vw, vh] = cur_view.viewport;
+                if vw == 0 || vh == 0 {
+                    continue;
+                }
+                if multi_view || cur_view.viewport != [0, 0, width, height] {
+                    pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(vx, vy, vw, vh);
+                }
+                let camera = &cur_view.camera;
+                let main_frustum = cur_view.frustum;
+                let cur_frame_bg = if cur_view.uniform_slot == 0 {
+                    &self.frame_bind_group
+                } else {
+                    &self.extra_frame_bind_groups[cur_view.uniform_slot - 1]
+                };
+                let cur_shadow_frame_bg = if cur_view.uniform_slot == 0 {
+                    &self.shadow_frame_bind_group
+                } else {
+                    &self.extra_shadow_frame_bind_groups[cur_view.uniform_slot - 1]
+                };
+
             // 1. Procedural sky gradient background (`sky_layout` group 0 == `geom_layout` group 0).
             pass.set_pipeline(&self.sky_pipeline);
             stats.pipeline_switches += 1;
-            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            pass.set_bind_group(0, cur_frame_bg, &[]);
             stats.bind_group_switches += 1;
             stats.main_bind_group_switches += 1;
             pass.draw(0..3, 0..1);
@@ -6910,7 +7177,7 @@ impl Renderer {
             let mut need_geom_frame_bg = false;
             if self
                 .effects_renderer
-                .draw_skidmarks(&mut pass, &self.shadow_frame_bind_group)
+                .draw_skidmarks(&mut pass, cur_shadow_frame_bg)
             {
                 scene_vb_bound = false;
                 cur_tex_set = None;
@@ -6919,7 +7186,7 @@ impl Renderer {
             }
             if self
                 .live_world_renderer
-                .draw_car_drop_shadow(&mut pass, &self.shadow_frame_bind_group)
+                .draw_car_drop_shadow(&mut pass, cur_shadow_frame_bg)
             {
                 stats.pipeline_switches += 1;
                 stats.bind_group_switches += 2;
@@ -6933,7 +7200,7 @@ impl Renderer {
             // 2d-ii. Opacity-mapped `CarPlastic` (`ZWrite=TRUE, AlphaBlend, Cull=NONE`; `RR-12`).
             if !scene_gpu.car_plastic_range.is_empty() {
                 if need_geom_frame_bg {
-                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    pass.set_bind_group(0, cur_frame_bg, &[]);
                     stats.bind_group_switches += 1;
                     stats.main_bind_group_switches += 1;
                     need_geom_frame_bg = false;
@@ -7110,7 +7377,7 @@ impl Renderer {
                                 stats.pipeline_switches += 1;
                                 cur_cull_backface = Some(d.cull_backface);
                                 if !bound_frame_bg {
-                                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                                    pass.set_bind_group(0, cur_frame_bg, &[]);
                                     stats.bind_group_switches += 1;
                                     stats.main_bind_group_switches += 1;
                                     bound_frame_bg = true;
@@ -7167,7 +7434,7 @@ impl Renderer {
                                 stats.pipeline_switches += 1;
                                 cur_cull_backface = Some(false);
                                 if !bound_frame_bg {
-                                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                                    pass.set_bind_group(0, cur_frame_bg, &[]);
                                     stats.bind_group_switches += 1;
                                     stats.main_bind_group_switches += 1;
                                     bound_frame_bg = true;
@@ -7227,7 +7494,7 @@ impl Renderer {
             {
                 pass.set_pipeline(&self.transparent_pipeline);
                 stats.pipeline_switches += 1;
-                pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                pass.set_bind_group(0, cur_frame_bg, &[]);
                 pass.set_bind_group(2, &self.pacenote_3d_draw_bg, &[0]);
                 pass.set_vertex_buffer(0, self.pacenote_3d_vb.slice(..));
                 pass.set_index_buffer(self.pacenote_3d_ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -7242,6 +7509,7 @@ impl Renderer {
                     pass.draw_indexed(0..self.pacenote_3d_icon_indices, icon_v_off, 0..1);
                     stats.main_draws_submitted += 1;
                 }
+                scene_vb_bound = false;
                 need_geom_frame_bg = false;
             }
 
@@ -7254,7 +7522,7 @@ impl Renderer {
                 && (!self.car_is_dynamic || self.models[1] != glam::Mat4::ZERO)
             {
                 if need_geom_frame_bg {
-                    pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    pass.set_bind_group(0, cur_frame_bg, &[]);
                     stats.bind_group_switches += 1;
                     stats.main_bind_group_switches += 1;
                 }
@@ -7272,12 +7540,15 @@ impl Renderer {
             }
 
             // 3. Translucent wheel-spray particles, 3D precipitation (shared pipeline/BGs), and flares.
-            if self.render_quality_config.particle_quality.particles_enabled() {
+            if self.render_quality_config.particle_quality.particles_enabled()
+                && self.vr_state.allows_world_particles()
+            {
                 self.effects_renderer
-                    .draw_particles_and_precipitation(&mut pass, &self.shadow_frame_bind_group);
+                    .draw_particles_and_precipitation(&mut pass, cur_shadow_frame_bg);
             }
             self.live_world_renderer
-                .draw_light_flares(&mut pass, &self.shadow_frame_bind_group);
+                .draw_light_flares(&mut pass, cur_shadow_frame_bg);
+            }
         }
 
         // 3b. Retail screen-space sun lens-flare chain (`Misc/PCFlares.ini` + `Textures/flare/*.dds`)
@@ -7316,14 +7587,29 @@ impl Renderer {
 
             // 4. 2D interior windscreen raindrop accumulation, wiper trails, and cracked glass
             // (`WS_Broken.dds`); suppressed while the full-screen launcher menu or loading screen is active.
+            // Note: `openRBRVR` `renderParticles = false` only suppresses 3D dust/gravel, NEVER windscreen.
             if !overlay_active {
-                self.windscreen_renderer.render(
-                    &self.queue,
-                    &mut encoder,
-                    scene_target_view,
-                    width,
-                    height,
-                );
+                if let Some(ref vr_plan) = vr_plan_opt {
+                    for v in &vr_plan.views {
+                        self.windscreen_renderer.render(
+                            &self.queue,
+                            &mut encoder,
+                            scene_target_view,
+                            width,
+                            height,
+                            Some(v.viewport),
+                        );
+                    }
+                } else {
+                    self.windscreen_renderer.render(
+                        &self.queue,
+                        &mut encoder,
+                        scene_target_view,
+                        width,
+                        height,
+                        ui_viewport_rect,
+                    );
+                }
             }
         }
 
@@ -7335,7 +7621,10 @@ impl Renderer {
         }
 
         // 4b. Top-center virtual interior rearview mirror bezel when active in interior cameras.
-        if render_mirror_rtt && virtual_mirror_drawn {
+        let vr_floating_quad = vr_plan_opt
+            .as_ref()
+            .is_some_and(|p| p.use_floating_quad);
+        if render_mirror_rtt && virtual_mirror_drawn && !vr_floating_quad {
             let hud_scale = self
                 .hud_state
                 .as_ref()
@@ -7346,24 +7635,39 @@ impl Renderer {
                 target_view,
                 width,
                 height,
+                ui_viewport_rect,
                 hud_scale,
             );
         }
 
-        let turntable_overlay = if self.loading_state.is_none()
+        let turntable_overlay = if !vr_floating_quad
+            && self.loading_state.is_none()
             && self.turntable_renderer.has_car()
             && let Some(menu) = self.menu_state.as_ref()
             && let Some(cp) = menu.car_preview.as_ref()
             && cp.has_model
-            && let Some(rects) = car_turntable_rects((width, height), menu)
+            && let Some(rects) = car_turntable_rects(
+                ui_viewport_rect.map_or((width, height), |r| (r[2], r[3])),
+                menu,
+            )
         {
+            let shifted_vp = if let Some([vx, vy, _, _]) = ui_viewport_rect {
+                [
+                    rects.viewport[0] + vx as f32,
+                    rects.viewport[1] + vy as f32,
+                    rects.viewport[2],
+                    rects.viewport[3],
+                ]
+            } else {
+                rects.viewport
+            };
             if self.turntable_renderer.render_offscreen(
                 &self.device,
                 &self.queue,
                 &mut encoder,
-                rects.viewport,
+                shifted_vp,
             ) {
-                Some((rects.viewport, cp.hovered))
+                Some((shifted_vp, cp.hovered))
             } else {
                 None
             }
@@ -7381,30 +7685,14 @@ impl Renderer {
                     && h.stage_results.is_none()
                     && h.pacenote_editor.is_none()
             });
-        self.rbrhud_overlay_renderer.render(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            target_view,
-            (width, height),
-            self.rbrhud_overlay_pack,
-            self.rbrhud_phase,
-            &self.rbrhud_telemetry,
-            self.rbrhud_dt_s,
-            rbrhud_overlay_visible,
-        );
-        let rbrhud_cov = if rbrhud_overlay_visible
-            && self.rbrhud_overlay_pack != RbrHudOverlayPack::Off
-        {
-            self.rbrhud_overlay_renderer.active_coverage()
+        let gauger_visible = self.gauger_state.is_visible(&self.gauger_telemetry);
+        let triples_tuning_open = self.triples_state.tuning_overlay.open;
+        let vr_debug_arg = if self.vr_state.output_mode.is_active() && self.vr_state.config.debug {
+            Some((self.vr_state.debug_frame_ms, self.vr_state.config.debug_mode))
         } else {
-            crate::rbrhud::RbrHudOverlayCoverage::default()
+            None
         };
-        self.hud_renderer.set_rbrhud_coverage(rbrhud_cov);
-        self.rbrhud_dt_s = 0.0;
-        self.frame_dt_s = 0.0;
-
-        if self.hud_state.is_some()
+        let has_hud_draw = self.hud_state.is_some()
             || self.camera_editor_state.is_some()
             || self.menu_state.is_some()
             || self.loading_state.is_some()
@@ -7412,25 +7700,176 @@ impl Renderer {
             || self.screen_fade_alpha > 0.001
             || self.impact_fade_alpha > 0.001
             || self.hud_renderer.has_persistent_overlays()
+            || gauger_visible
+            || triples_tuning_open
+            || vr_debug_arg.is_some();
+
+        if let Some(ref vr_plan) = vr_plan_opt
+            && vr_plan.use_floating_quad
         {
-            self.hud_renderer.render(
+            if rbrhud_overlay_visible || has_hud_draw {
+                let ov_w = (width / 2).clamp(320, 1280);
+                let ov_h = height.clamp(240, 1080);
+                let ov_view = self
+                    .vr_quad_renderer
+                    .ensure_overlay_target(&self.device, ov_w, ov_h);
+                {
+                    let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("rbr_vr_overlay_clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: ov_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                }
+                self.rbrhud_overlay_renderer.render(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    ov_view,
+                    (ov_w, ov_h),
+                    None,
+                    self.rbrhud_overlay_pack,
+                    self.rbrhud_phase,
+                    &self.rbrhud_telemetry,
+                    self.rbrhud_dt_s,
+                    rbrhud_overlay_visible,
+                );
+                let rbrhud_cov = if rbrhud_overlay_visible
+                    && self.rbrhud_overlay_pack != RbrHudOverlayPack::Off
+                {
+                    self.rbrhud_overlay_renderer.active_coverage()
+                } else {
+                    crate::rbrhud::RbrHudOverlayCoverage::default()
+                };
+                self.hud_renderer.set_rbrhud_coverage(rbrhud_cov);
+                if has_hud_draw {
+                    self.hud_renderer.render(
+                        &self.device,
+                        &self.queue,
+                        &mut encoder,
+                        ov_view,
+                        (ov_w, ov_h),
+                        None,
+                        self.hud_state.as_ref(),
+                        self.menu_state.as_ref(),
+                        self.loading_state.as_ref(),
+                        self.setup_state.as_ref(),
+                        self.camera_editor_state.as_ref(),
+                        self.screen_fade_alpha,
+                        self.impact_fade_alpha,
+                        self.fps_readout,
+                        self.replay_music_banner.as_ref(),
+                        if gauger_visible {
+                            Some((&self.gauger_state, &self.gauger_telemetry))
+                        } else {
+                            None
+                        },
+                        if triples_tuning_open {
+                            Some(&self.triples_state)
+                        } else {
+                            None
+                        },
+                        vr_debug_arg,
+                    );
+                } else {
+                    self.hud_renderer.clear_last_quad_count();
+                }
+                let ov_aspect = ov_w as f32 / ov_h.max(1) as f32;
+                let is_menu_quad = self.menu_state.is_some()
+                    || self.loading_state.is_some()
+                    || self.setup_state.is_some()
+                    || self.hud_state.as_ref().is_some_and(|h| h.pause_menu.is_some());
+                let geom = if is_menu_quad {
+                    VrQuadGeometry::menu_quad(ov_aspect, self.vr_state.config.menu_size)
+                } else {
+                    VrQuadGeometry::overlay_quad(
+                        ov_aspect,
+                        self.vr_state.config.overlay_size,
+                        [
+                            self.vr_state.config.overlay_translate_x,
+                            self.vr_state.config.overlay_translate_y,
+                            self.vr_state.config.overlay_translate_z,
+                        ],
+                        self.vr_state.horizon_lock.last_residual(),
+                    )
+                };
+                self.vr_quad_renderer.composite_into_eyes(
+                    &self.queue,
+                    &mut encoder,
+                    target_view,
+                    &vr_plan.views,
+                    geom,
+                );
+            } else {
+                self.hud_renderer.clear_last_quad_count();
+            }
+            self.rbrhud_dt_s = 0.0;
+            self.frame_dt_s = 0.0;
+        } else {
+            self.rbrhud_overlay_renderer.render(
                 &self.device,
                 &self.queue,
                 &mut encoder,
                 target_view,
                 (width, height),
-                self.hud_state.as_ref(),
-                self.menu_state.as_ref(),
-                self.loading_state.as_ref(),
-                self.setup_state.as_ref(),
-                self.camera_editor_state.as_ref(),
-                self.screen_fade_alpha,
-                self.impact_fade_alpha,
-                self.fps_readout,
-                self.replay_music_banner.as_ref(),
+                ui_viewport_rect,
+                self.rbrhud_overlay_pack,
+                self.rbrhud_phase,
+                &self.rbrhud_telemetry,
+                self.rbrhud_dt_s,
+                rbrhud_overlay_visible,
             );
-        } else {
-            self.hud_renderer.clear_last_quad_count();
+            let rbrhud_cov = if rbrhud_overlay_visible
+                && self.rbrhud_overlay_pack != RbrHudOverlayPack::Off
+            {
+                self.rbrhud_overlay_renderer.active_coverage()
+            } else {
+                crate::rbrhud::RbrHudOverlayCoverage::default()
+            };
+            self.hud_renderer.set_rbrhud_coverage(rbrhud_cov);
+            self.rbrhud_dt_s = 0.0;
+            self.frame_dt_s = 0.0;
+
+            if has_hud_draw {
+                self.hud_renderer.render(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    target_view,
+                    (width, height),
+                    ui_viewport_rect,
+                    self.hud_state.as_ref(),
+                    self.menu_state.as_ref(),
+                    self.loading_state.as_ref(),
+                    self.setup_state.as_ref(),
+                    self.camera_editor_state.as_ref(),
+                    self.screen_fade_alpha,
+                    self.impact_fade_alpha,
+                    self.fps_readout,
+                    self.replay_music_banner.as_ref(),
+                    if gauger_visible {
+                        Some((&self.gauger_state, &self.gauger_telemetry))
+                    } else {
+                        None
+                    },
+                    if triples_tuning_open {
+                        Some(&self.triples_state)
+                    } else {
+                        None
+                    },
+                    vr_debug_arg,
+                );
+            } else {
+                self.hud_renderer.clear_last_quad_count();
+            }
         }
 
         if let Some((viewport_rect, hovered)) = turntable_overlay {
@@ -8907,5 +9346,308 @@ mod tests {
             (glass_normal - paint_normal * 0.5).abs() < 1e-5,
             "near-normal CarGlass/Plastic/Rim must cap G at 0.5 (0.5x CarPaint): paint={paint_normal} glass={glass_normal}"
         );
+    }
+
+    fn make_display_plugin_test_scene() -> SceneData {
+        use crate::scene::{DrawSurface, GpuVertex, TextureAsset};
+        let mut scene = SceneData::default();
+        scene.textures.push(TextureAsset::Rgba8 {
+            name: "white".to_string(),
+            width: 1,
+            height: 1,
+            data: vec![255, 255, 255, 255],
+        });
+        let mut push_box = |cx: f32, cy: f32, cz: f32, half: f32, color: [f32; 4]| {
+            let base = scene.vertices.len() as u32;
+            let first_index = scene.indices.len() as u32;
+            // Front-facing quad facing toward origin (camera at origin looking +Z / ±X)
+            let corners = [
+                [cx - half, cy - half, cz - half],
+                [cx + half, cy - half, cz - half],
+                [cx + half, cy + half, cz - half],
+                [cx - half, cy + half, cz - half],
+                [cx - half, cy - half, cz + half],
+                [cx + half, cy - half, cz + half],
+                [cx + half, cy + half, cz + half],
+                [cx - half, cy + half, cz + half],
+            ];
+            for pos in corners {
+                scene.vertices.push(GpuVertex {
+                    position: pos,
+                    normal: [0.0, 1.0, 0.0],
+                    uv0: [0.5, 0.5],
+                    uv1: [0.5, 0.5],
+                    uv2: [0.5, 0.5],
+                    uv3: [0.5, 0.5],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    weights: [1.0, 0.0],
+                });
+            }
+            let tris: [u32; 36] = [
+                0, 1, 2, 0, 2, 3, // -Z
+                5, 4, 7, 5, 7, 6, // +Z
+                4, 0, 3, 4, 3, 7, // -X
+                1, 5, 6, 1, 6, 2, // +X
+                3, 2, 6, 3, 6, 7, // +Y
+                4, 5, 1, 4, 1, 0, // -Y
+            ];
+            for idx in tris {
+                scene.indices.push(base + idx);
+            }
+            scene.draws.push(DrawSurface {
+                first_index,
+                index_count: 36,
+                vertex_offset: 0,
+                tex0: 0,
+                base_color: color,
+                lit: false,
+                layer: RenderLayer::Opaque,
+                bounds_center: glam::Vec3::new(cx, cy, cz),
+                bounds_min: glam::Vec3::new(cx - half, cy - half, cz - half),
+                bounds_max: glam::Vec3::new(cx + half, cy + half, cz + half),
+                ..DrawSurface::default()
+            });
+        };
+        // Red cube strictly on Left (-X), Green cube strictly ahead (+Z), Blue cube strictly on Right (+X).
+        push_box(-6.0, 0.0, 2.0, 1.6, [1.0, 0.05, 0.05, 1.0]);
+        push_box(0.0, 0.0, 5.0, 1.2, [0.05, 1.0, 0.05, 1.0]);
+        push_box(6.0, 0.0, 2.0, 1.6, [0.05, 0.15, 1.0, 1.0]);
+        scene
+    }
+
+    fn count_region_diff(a: &[u8], b: &[u8], w: u32, x0: u32, x1: u32, h: u32) -> usize {
+        let mut diffs = 0usize;
+        for y in 0..h {
+            for x in x0..x1 {
+                let i = ((y * w + x) * 4) as usize;
+                let dr = (i32::from(a[i]) - i32::from(b[i])).abs();
+                let dg = (i32::from(a[i + 1]) - i32::from(b[i + 1])).abs();
+                let db = (i32::from(a[i + 2]) - i32::from(b[i + 2])).abs();
+                if dr + dg + db > 6 {
+                    diffs += 1;
+                }
+            }
+        }
+        diffs
+    }
+
+    #[test]
+    fn display_plugins_triples_3x1_msaa_center_clamp_and_gauger_overlay() {
+        let scene = make_display_plugin_test_scene();
+        let cam = Camera::look_at(glam::Vec3::ZERO, glam::Vec3::Z, 60.0);
+
+        for msaa in [1u32, 4u32] {
+            let mut renderer = Renderer::new_headless_with_config(
+                &scene,
+                RendererConfig {
+                    msaa_samples: msaa,
+                    ..RendererConfig::default()
+                },
+            )
+            .expect("headless renderer");
+
+            let (w, h) = (960u32, 240u32);
+            let mut t_state = TriplesRenderState {
+                enabled: true,
+                config: rbr_formats::triples::TriplesConfig::default_triple(320, 240),
+                ..Default::default()
+            };
+            t_state.config.set_half_hz_mode(rbr_formats::triples::TriplesHalfHzMode::Off);
+            renderer.set_triples_state(t_state);
+
+            let img_no_gauger = renderer.render_to_rgba8(w, h, &cam).expect("render triples");
+
+            // Verify 3 distinct frustums: Left sees Red cube, Center sees Green cube, Right sees Blue cube.
+            let sample_rgb = |img: &[u8], x: u32, y: u32| -> [u8; 3] {
+                let i = ((y * w + x) * 4) as usize;
+                [img[i], img[i + 1], img[i + 2]]
+            };
+            let mut left_red = 0usize;
+            let mut center_green = 0usize;
+            let mut right_blue = 0usize;
+            for y in 0..h {
+                for x in 0..320 {
+                    let [r, g, b] = sample_rgb(&img_no_gauger, x, y);
+                    if r > 180 && g < 80 && b < 80 {
+                        left_red += 1;
+                    }
+                }
+                for x in 320..640 {
+                    let [r, g, b] = sample_rgb(&img_no_gauger, x, y);
+                    if g > 180 && r < 80 && b < 80 {
+                        center_green += 1;
+                    }
+                }
+                for x in 640..960 {
+                    let [r, g, b] = sample_rgb(&img_no_gauger, x, y);
+                    if b > 180 && r < 80 && g < 110 {
+                        right_blue += 1;
+                    }
+                }
+            }
+            assert!(left_red > 100, "msaa={msaa} left viewport must render red cube, got {left_red}");
+            assert!(center_green > 100, "msaa={msaa} center viewport must render green cube, got {center_green}");
+            assert!(right_blue > 100, "msaa={msaa} right viewport must render blue cube, got {right_blue}");
+
+            // Enable GaugerPlugin overlay: must produce visible pixels strictly inside center [320..640]
+            // and ZERO changed pixels in left [0..320] or right [640..960] viewports.
+            let mut g_cfg = rbr_formats::gauger::GaugerConfig::default_for_yres(240);
+            g_cfg.gauger_scale = 0.65;
+            g_cfg.gauger_layout_x = 12.0;
+            g_cfg.gauger_layout_y = 12.0;
+            g_cfg.background_color = 0xDD10_2030;
+            renderer.set_gauger_state(GaugerOverlayState {
+                enabled: true,
+                test_mode: true,
+                preset_name: "Test".to_string(),
+                config: g_cfg,
+            });
+            renderer.set_gauger_telemetry(GaugerTelemetryInput {
+                speed_kmh: 132.0,
+                rpm: 5800.0,
+                gear: 4,
+                throttle: 0.9,
+                steering: -0.35,
+                in_race: true,
+                ..Default::default()
+            });
+            let img_with_gauger = renderer.render_to_rgba8(w, h, &cam).expect("render triples+gauger");
+            let diff_left = count_region_diff(&img_no_gauger, &img_with_gauger, w, 0, 320, h);
+            let diff_center = count_region_diff(&img_no_gauger, &img_with_gauger, w, 320, 640, h);
+            let diff_right = count_region_diff(&img_no_gauger, &img_with_gauger, w, 640, 960, h);
+            assert_eq!(diff_left, 0, "msaa={msaa} Gauger must not bleed into left monitor");
+            assert!(diff_center > 500, "msaa={msaa} Gauger must render visibly on center monitor, diff={diff_center}");
+            assert_eq!(diff_right, 0, "msaa={msaa} Gauger must not bleed into right monitor");
+
+            // `reload_scene` must preserve zero-rebuild stability in Triples mode.
+            renderer.reload_scene(&scene);
+            let img_after_reload = renderer.render_to_rgba8(w, h, &cam).expect("render post-reload");
+            assert_eq!(
+                count_region_diff(&img_with_gauger, &img_after_reload, w, 0, w, h),
+                0,
+                "msaa={msaa} reload_scene must produce identical triple-screen frame"
+            );
+        }
+    }
+
+    #[test]
+    fn display_plugins_vr_sbs_parallax_floating_quad_mirror_crop_and_zero_delta_off() {
+        let scene = make_display_plugin_test_scene();
+        let cam = Camera::look_at(glam::Vec3::ZERO, glam::Vec3::Z, 60.0);
+        let mut renderer = Renderer::new_headless(&scene).expect("headless renderer");
+        let (w, h) = (640u32, 240u32);
+
+        // 1. VR Off baseline: lazy VR overlay target must NOT be allocated (`0 B` VRAM).
+        assert!(!renderer.has_vr_overlay_target_allocated());
+        let baseline_off = renderer.render_to_rgba8(w, h, &cam).expect("baseline off");
+        assert!(!renderer.has_vr_overlay_target_allocated());
+
+        // 2. SideBySide with IPD = 0 -> left half and right half must be identical.
+        renderer.set_vr_state(VrRenderState {
+            output_mode: crate::vr::VrOutputMode::SideBySide,
+            ipd_m: 0.0,
+            fov_x_deg: 80.0,
+            ..Default::default()
+        });
+        let sbs_zero_ipd = renderer.render_to_rgba8(w, h, &cam).expect("sbs ipd=0");
+        let mut eye_diff_zero = 0usize;
+        for y in 0..h {
+            for x in 0..(w / 2) {
+                let il = ((y * w + x) * 4) as usize;
+                let ir = ((y * w + x + w / 2) * 4) as usize;
+                let d = (i32::from(sbs_zero_ipd[il]) - i32::from(sbs_zero_ipd[ir])).abs()
+                    + (i32::from(sbs_zero_ipd[il + 1]) - i32::from(sbs_zero_ipd[ir + 1])).abs()
+                    + (i32::from(sbs_zero_ipd[il + 2]) - i32::from(sbs_zero_ipd[ir + 2])).abs();
+                if d > 4 {
+                    eye_diff_zero += 1;
+                }
+            }
+        }
+        assert_eq!(eye_diff_zero, 0, "IPD=0 symmetric SBS halves must match identically");
+
+        // 3. SideBySide with non-zero IPD (0.12 m) -> horizontal parallax diverges left vs right halves.
+        renderer.vr_state_mut().ipd_m = 0.12;
+        let sbs_stereo = renderer.render_to_rgba8(w, h, &cam).expect("sbs stereo");
+        let mut eye_diff_stereo = 0usize;
+        for y in 0..h {
+            for x in 0..(w / 2) {
+                let il = ((y * w + x) * 4) as usize;
+                let ir = ((y * w + x + w / 2) * 4) as usize;
+                let d = (i32::from(sbs_stereo[il]) - i32::from(sbs_stereo[ir])).abs()
+                    + (i32::from(sbs_stereo[il + 1]) - i32::from(sbs_stereo[ir + 1])).abs()
+                    + (i32::from(sbs_stereo[il + 2]) - i32::from(sbs_stereo[ir + 2])).abs();
+                if d > 8 {
+                    eye_diff_stereo += 1;
+                }
+            }
+        }
+        assert!(
+            eye_diff_stereo > 80,
+            "non-zero IPD must produce stereo parallax between left & right eyes, diff={eye_diff_stereo}"
+        );
+
+        // 4. Floating 3D overlayQuad: enabling Gauger in SBS allocates lazy overlay target and
+        //    draws HUD pixels inside BOTH left and right eye halves.
+        let mut g_cfg = rbr_formats::gauger::GaugerConfig::default_for_yres(240);
+        g_cfg.gauger_scale = 0.8;
+        g_cfg.gauger_layout_x = 10.0;
+        g_cfg.gauger_layout_y = 10.0;
+        g_cfg.background_color = 0xEE18_1828;
+        renderer.set_gauger_state(GaugerOverlayState {
+            enabled: true,
+            test_mode: true,
+            preset_name: "VrQuadTest".to_string(),
+            config: g_cfg,
+        });
+        let sbs_with_quad = renderer.render_to_rgba8(w, h, &cam).expect("sbs+quad");
+        assert!(renderer.has_vr_overlay_target_allocated());
+        let q_diff_l = count_region_diff(&sbs_stereo, &sbs_with_quad, w, 0, w / 2, h);
+        let q_diff_r = count_region_diff(&sbs_stereo, &sbs_with_quad, w, w / 2, w, h);
+        assert!(q_diff_l > 200, "floating 3D quad must appear in left eye, diff={q_diff_l}");
+        assert!(q_diff_r > 200, "floating 3D quad must appear in right eye, diff={q_diff_r}");
+
+        // 5. DesktopMirrorCrop: 50% center crop zooms in vs 100% full eye.
+        renderer.set_gauger_state(GaugerOverlayState::default());
+        let mut vr_mirror = VrRenderState {
+            output_mode: crate::vr::VrOutputMode::LeftEyeMirror,
+            ..Default::default()
+        };
+        vr_mirror.config.desktop_window_size = 100;
+        vr_mirror.config.desktop_window_offset_x = 0;
+        vr_mirror.config.desktop_window_offset_y = 0;
+        renderer.set_vr_state(vr_mirror.clone());
+        let mirror_full = renderer.render_to_rgba8(w, h, &cam).expect("mirror 100%");
+        vr_mirror.config.desktop_window_size = 50;
+        vr_mirror.config.desktop_window_offset_x = 25;
+        vr_mirror.config.desktop_window_offset_y = 25;
+        renderer.set_vr_state(vr_mirror);
+        let mirror_crop = renderer.render_to_rgba8(w, h, &cam).expect("mirror 50%");
+        assert!(
+            count_region_diff(&mirror_full, &mirror_crop, w, 0, w, h) > 500,
+            "DesktopMirrorCrop 50% must zoom into center sub-rect"
+        );
+
+        // 6. Turning VR Off releases lazy texture and matches Stage A baseline with 0-pixel delta.
+        renderer.set_vr_state(VrRenderState::default());
+        assert!(!renderer.has_vr_overlay_target_allocated());
+        let back_to_off = renderer.render_to_rgba8(w, h, &cam).expect("back to off");
+        assert_eq!(
+            count_region_diff(&baseline_off, &back_to_off, w, 0, w, h),
+            0,
+            "VR Off must restore byte-identical Stage A baseline"
+        );
+
+        // 7. `renderParticles = false` suppresses world particles in race while honoring
+        //    `alwaysRenderParticlesInReplay` in replay (never suppressing WindscreenRenderer).
+        let mut p_vr = VrRenderState {
+            output_mode: crate::vr::VrOutputMode::SideBySide,
+            is_replay: false,
+            ..Default::default()
+        };
+        p_vr.config.render_particles = false;
+        p_vr.config.always_render_particles_in_replay = true;
+        assert!(!p_vr.allows_world_particles());
+        p_vr.is_replay = true;
+        assert!(p_vr.allows_world_particles());
     }
 }
