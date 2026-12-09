@@ -6,7 +6,8 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
 use rbr_formats::ini::{
-    ParticleSystemIni, PrecipEmitterConfig, PsSignalHandler, SkidmarkPreset, TrackWindConfig,
+    ParticleSystemIni, PrecipEmitterConfig, PsDampingSignalHandler, PsEmitterClassDef,
+    PsEmitterDef, PsParticleClassDef, PsSignalHandler, SkidmarkPreset, TrackWindConfig,
 };
 
 use crate::camera::Camera;
@@ -53,10 +54,21 @@ pub struct SkidmarkTable {
     pub presets: Vec<SkidmarkPreset>,
     /// 256-entry material-ID -> skidmark preset material-ID alias table (`CParticleSystem+0x518`).
     pub alias_lut: [u8; 256],
+    /// 256-entry material-ID -> signal-handler material-ID alias table (`; Material Aliases`,
+    /// `rbr_sse_non4gb:0x005dffd0` `0x5e1984..0x5e1b84`, distinct from `alias_lut`).
+    pub material_alias_lut: [u8; 256],
     /// Resolved material ID per `SurfaceType 0..=5` (`0=Rough, 1=Gravel, 2=Tarmac, 3=Snow, 4=Dirt, 5=Grass`).
     cat_mat_id: [Option<u8>; 6],
     /// Stage `Maps/PS_*.ini` `; Signal Handlers` (`RBR!0x005ddba0`, `0x005ddc60`).
     pub signal_handlers: Vec<PsSignalHandler>,
+    /// Stage `Maps/PS_*.ini` `; Particle Classes` (`rbr_sse_non4gb:0x005dffd0`, `0x005dfb50`).
+    pub particle_classes: Vec<PsParticleClassDef>,
+    /// Stage `Maps/PS_*.ini` `; Emittor Classes` (`rbr_sse_non4gb:0x005dffd0`).
+    pub emitter_classes: Vec<PsEmitterClassDef>,
+    /// Stage `Maps/PS_*.ini` `; Emittors` (`rbr_sse_non4gb:0x005dffd0`).
+    pub emitters: Vec<PsEmitterDef>,
+    /// Stage `Maps/PS_*.ini` `; Damping Signal Handlers` (`rbr_sse_non4gb:0x005dffd0`).
+    pub damping_signal_handlers: Vec<PsDampingSignalHandler>,
 }
 
 impl SkidmarkTable {
@@ -219,8 +231,13 @@ impl SkidmarkTable {
         Self {
             presets,
             alias_lut,
+            material_alias_lut: ini.material_alias_lut,
             cat_mat_id,
             signal_handlers: ini.signal_handlers.clone(),
+            particle_classes: ini.particle_classes.clone(),
+            emitter_classes: ini.emitter_classes.clone(),
+            emitters: ini.emitters.clone(),
+            damping_signal_handlers: ini.damping_signal_handlers.clone(),
         }
     }
 
@@ -230,12 +247,32 @@ impl SkidmarkTable {
         self.presets.iter().find(|p| p.material_id == resolved)
     }
 
+    /// Resolves `; Signal Handlers` through `; Material Aliases` (`material_alias_lut`,
+    /// `RBR!0x005e1984..0x005e1b84`), distinct from `; Skidmark Aliases`.
     #[must_use]
     pub fn lookup_signal_handler(&self, material_id: u8) -> Option<&PsSignalHandler> {
-        let resolved = u32::from(self.alias_lut[material_id as usize]);
+        let resolved = u32::from(self.material_alias_lut[material_id as usize]);
         self.signal_handlers
             .iter()
             .find(|h| h.material_id == u32::from(material_id) || h.material_id == resolved)
+    }
+
+    /// Resolves an emitter name (`PsSignalHandler::emitter_name`) to its authored
+    /// `; Particle Classes` descriptor (`rbr_sse_non4gb:0x005dffd0`, `0x005dfb50`).
+    #[must_use]
+    pub fn lookup_particle_class_for_emitter(&self, emitter_name: &str) -> Option<&PsParticleClassDef> {
+        let em = self
+            .emitters
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(emitter_name))?;
+        let ec = self
+            .emitter_classes
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&em.class_name))?;
+        let pc_name = ec.particle_class_names.first()?;
+        self.particle_classes
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(pc_name))
     }
 
     #[must_use]
@@ -2091,12 +2128,20 @@ impl EffectsRenderer {
 
             // ---- Surface-Aware Wheel Spray Particles (`RBR!0x005ddba0`/`0x005ddc60`) ----
             let base_rate = particle_emit_rate(effective_surface, speed, slip_mag, water_depth_m);
+            let mut matched_ps_class: Option<(f32, f32, [f32; 3])> = None;
             let rate = if let Some(mid) = w.material_id
-                && let Some(handler) = self
-                    .skidmark_table
-                    .as_ref()
-                    .and_then(|t| t.lookup_signal_handler(mid))
+                && let Some(table) = self.skidmark_table.as_ref()
+                && let Some(handler) = table.lookup_signal_handler(mid)
             {
+                if let Some(pc) = table.lookup_particle_class_for_emitter(&handler.emitter_name) {
+                    let c = pc.color.start_rgba;
+                    let rgb = if c[0] + c[1] + c[2] > 0.01 {
+                        [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)]
+                    } else {
+                        [0.0; 3]
+                    };
+                    matched_ps_class = Some((pc.life_time, pc.weight, rgb));
+                }
                 let mass_flow = if w.dirt_flow > 0.0 {
                     w.dirt_flow
                 } else {
@@ -2146,6 +2191,7 @@ impl EffectsRenderer {
                         side,
                         speed,
                         slip_mag,
+                        matched_ps_class,
                     );
                 }
             }
@@ -2172,6 +2218,7 @@ impl EffectsRenderer {
         side: Vec3,
         speed: f32,
         slip_mag: f32,
+        ps_class: Option<(f32, f32, [f32; 3])>,
     ) {
         if self.particles.len() >= MAX_PARTICLES {
             return;
@@ -2184,7 +2231,7 @@ impl EffectsRenderer {
         let jitter = side * (r0 * 0.24) + Vec3::Y * (r1 * 0.14);
         let kick_speed = (speed * 0.35 + slip_mag * 5.0).clamp(1.2, 12.0);
 
-        let particle = match surface {
+        let mut particle = match surface {
             EffectSurfaceKind::Gravel | EffectSurfaceKind::Dirt => {
                 // 25% crisp flying gravel clods, 75% billowing tan dust cloud plumes.
                 if seed < 0.26 {
@@ -2328,6 +2375,20 @@ impl EffectsRenderer {
                 }
             }
         };
+        if let Some((life_time, weight, rgb)) = ps_class {
+            if life_time.is_finite() && life_time > 0.05 {
+                particle.lifetime = life_time.clamp(0.1, 8.0);
+            }
+            if weight.is_finite() && weight > 0.005 {
+                particle.mass = weight.clamp(0.01, 20.0);
+            }
+            if rgb[0] + rgb[1] + rgb[2] > 0.01 {
+                // Blend authored `; Particle Classes` RGB tint with baseline surface shade.
+                for ch in 0..3 {
+                    particle.color[ch] = 0.5 * particle.color[ch] + 0.5 * rgb[ch];
+                }
+            }
+        }
         self.particles.push(particle);
     }
 
@@ -3135,10 +3196,14 @@ mod tests {
             emitter_name: "gravel_dust".to_string(),
             mass_flow_reduction: 0.0,
             mass_flow_modifier: 10.0,
+            mass_flow_perturbation: 0.0,
             smoke_flow_reduction: 0.0,
             smoke_flow_modifier: 0.5,
+            smoke_flow_perturbation: 0.0,
             equalization: 0.5,
             velocity_modifier: 1.0,
+            velocity_perturbation: 0.0,
+            flags: 1,
             car_speed_factor: 0.2,
             speed_reduction: 0.0,
             speed_modifier: 0.2,
@@ -3255,5 +3320,26 @@ mod tests {
         assert!(fx.headlight_beams.is_none());
         fx.reset_for_scene(false, 0.0);
         assert!(fx.skidmark_table.is_none());
+
+        // Phase 2 `0x005dffd0` + `0x005dfb50`: `lookup_signal_handler` resolves through
+        // `; Material Aliases` (`material_alias_lut`), independent of `; Skidmark Aliases`,
+        // and `lookup_particle_class_for_emitter` resolves `; Particle Classes` metadata.
+        let maps = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+        if maps.join("PS_Australia.ini").is_file() {
+            let au_ini = rbr_formats::ini::parse_particle_system_ini(
+                &std::fs::read(maps.join("PS_Australia.ini")).expect("read PS_Australia.ini"),
+            );
+            let au_table = SkidmarkTable::from_particle_system_ini(&au_ini, &[]);
+            // Material 137 aliases -> 113 in `; Material Aliases` (and has a handler on 113)
+            // while remaining 137 in `; Skidmark Aliases` (no direct handler on 137).
+            let h137 = au_table
+                .lookup_signal_handler(137)
+                .expect("material 137 must resolve to signal handler 113 via Material Aliases");
+            assert_eq!(h137.material_id, 113);
+            let pc = au_table
+                .lookup_particle_class_for_emitter(&h137.emitter_name)
+                .expect("emitter must resolve to its authored Particle Class");
+            assert!(pc.life_time > 0.0);
+        }
     }
 }
