@@ -285,10 +285,11 @@ pub fn eval_retail_cook_torrance_specular(
     };
     let inv_nh2 = 1.0 / (nh * nh);
     let d = (ct_b / nh.powi(5)) * ((1.0 - inv_nh2) * inv_m2).exp2();
-    let g_scale = if is_car_glass { 1.0 } else { 2.0 };
-    let g = 1.0f32
-        .min(g_scale * nh * nv / vh)
-        .min(g_scale * nh * nl / vh);
+    // Exact shipped bytecode (`CarPaint1.vso` vs `CarGlass.vso`/`CarPlastic.vso`/`CarRim.vso`):
+    // `min(r0.x, r0.y); min(r0.x, 0.5);` — paint then doubles (`add r0.x, r0.x, r0.x`) -> cap 1.0,
+    // while glass/plastic/rim omit the doubling -> cap 0.5!
+    let g_half = 0.5f32.min(nh * nv / vh).min(nh * nl / vh);
+    let g = if is_car_glass { g_half } else { g_half * 2.0 };
     (d * g / (nl * nv)) * (ct_ks * shadow_s * shadow_s)
 }
 
@@ -8889,13 +8890,22 @@ mod tests {
         assert!((condition_car_shadow_factor(0.8, 0.9) - 0.8).abs() < 1e-6);
         assert_eq!(condition_car_shadow_factor(f32::NAN, 1.5), 1.0);
 
-        // 3. Exact `CarPaint1.vso` vs `CarGlass.vso` Cook-Torrance parity.
+        // 3. Exact `CarPaint1.vso` vs `CarGlass.vso`/`CarPlastic.vso`/`CarRim.vso` Cook-Torrance parity
+        //    at BOTH grazing AND near-normal incidence (Phase 2 M1: glass/plastic/rim cap G at 0.5, not 1.0).
         let paint = eval_retail_cook_torrance_specular(0.95, 0.30, 0.25, 0.90, 1.3, 0.35, 0.8, 0.75, false);
         let glass = eval_retail_cook_torrance_specular(0.95, 0.30, 0.25, 0.90, 1.3, 0.35, 0.8, 0.75, true);
         assert!(paint > 0.0 && paint.is_finite());
         assert!(
             (glass - paint * 0.5).abs() < 1e-5,
             "grazing CarGlass.vso must be exact 0.5x CarPaint1.vso: paint={paint} glass={glass}"
+        );
+        let paint_normal =
+            eval_retail_cook_torrance_specular(0.98, 0.90, 0.88, 0.95, 1.3, 0.35, 0.8, 0.75, false);
+        let glass_normal =
+            eval_retail_cook_torrance_specular(0.98, 0.90, 0.88, 0.95, 1.3, 0.35, 0.8, 0.75, true);
+        assert!(
+            (glass_normal - paint_normal * 0.5).abs() < 1e-5,
+            "near-normal CarGlass/Plastic/Rim must cap G at 0.5 (0.5x CarPaint): paint={paint_normal} glass={glass_normal}"
         );
     }
 }

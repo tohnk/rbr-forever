@@ -902,17 +902,18 @@ fn shade_surface(
             let base_gloss = max(draw.extra.y, 12.0);
             let ct_b = select(1.3, max(draw.uv_scroll_spec.z, 0.0), has_ct_authored);
             let ct_m = select(35.0, max(draw.uv_scroll_spec.w, 0.0), draw.uv_scroll_spec.w >= 0.0);
-            // Retail `CarPaint1.vso` / `CarGlass.vso` & `CHH_ShaderCarPaint::UploadConstants`
-            // (`HedgeHog3D.dll!0x1007b792..0x1007b930`):
+            // Retail `CarPaint1.vso` / `CarGlass.vso` / `CarPlastic.vso` / `CarRim.vso` &
+            // `CHH_ShaderCarPaint::UploadConstants` (`HedgeHog3D.dll!0x1007b792..0x1007b930`):
             // Exact Cook-Torrance microfacet specular using D3D base-2 `exp2`, `1/(N·H)^5`,
-            // geometric attenuation `G` (`g_scale = 2.0` paint / `1.0` glass), and `1/(N·L * N·V)`.
+            // geometric attenuation `G` (cap `1.0` for CarPaint1/CarPaintInternal, cap `0.5` for
+            // CarGlass/CarPlastic/CarRim), and `1/(N·L * N·V)`.
             let eff_m = select(
-                max(ct_m, 0.04),
+                max(ct_m, 1e-4),
                 clamp(sqrt(2.0 / (base_gloss + 2.0)), 0.08, 0.75),
-                ct_m > 1.0,
+                !has_ct_authored || ct_m > 1.0,
             );
-            let wet_m = max(eff_m * (1.0 - wetness * 0.18), 0.04);
-            let inv_m2 = select(1.0, 1.0 / (wet_m * wet_m), ct_m > 1e-4 || ct_m > 1.0);
+            let wet_m = max(eff_m * (1.0 - wetness * 0.18), 1e-4);
+            let inv_m2 = select(1.0, 1.0 / (wet_m * wet_m), ct_m > 1e-4 || !has_ct_authored || ct_m > 1.0);
             let ndoth_raw = dot(n_geom, h);
             let ndotv_raw = dot(n_geom, v);
             let ndotl_raw = dot(n_geom, sun_l);
@@ -924,8 +925,8 @@ fn shade_surface(
             let inv_nh2 = 1.0 / (ndoth * ndoth);
             let nh5 = ndoth * ndoth * ndoth * ndoth * ndoth;
             let ct_d = (ct_b / nh5) * exp2(max((1.0 - inv_nh2) * inv_m2, -40.0));
-            let g_scale = select(2.0, 1.0, shader_class == 3u);
-            let ct_g = min(1.0, min(g_scale * ndoth * ndotv / vdoth, g_scale * ndoth * ndotl / vdoth));
+            let ct_g_half = min(0.5, min(ndoth * ndotv / vdoth, ndoth * ndotl / vdoth));
+            let ct_g = select(ct_g_half, ct_g_half * 2.0, shader_class == 1u || shader_class == 2u);
             let ct_facing = select(0.0, 1.0, ndotl_raw > 0.0 && ndotv_raw > 0.0 && ndoth_raw > 0.0);
             let spec_sun = max(car_sun_vis * car_sun_vis, 0.04);
             // Exact retail `CarPaint1.vso`/`CarGlass.vso` unscaled `D * G / (N·L * N·V)` (clamped

@@ -804,10 +804,15 @@ struct DrivingRig<A = Option<AudioEngine>> {
     part2d_config: Part2DConfig,
     /// Whether the stage `.dls` contains a `"redbull_cam"` Rally School celebration event (`0x0047a7f0`).
     has_redbull_cam: bool,
+    /// Post-finish elapsed timer (`[esi+0xbc]`/`[esi+0x1e8]` in `RBR!0x0059fc70`/`0x0059fd80`),
+    /// driving `"redbull_cam"` after retail `0.1 s` (pass) / `0.5 s` (fail) delay.
+    finish_elapsed_s: f32,
     /// Retail `CGhostCar` ping-pong live ghost double buffer (`RBR!0x004925f0`/`2b10`/`2ca0`).
     live_ghost: rbr_formats::replay::LiveGhostDoubleBuffer,
     /// Live `NMrReplay::CMrReplayManager` signal recorder (`RBR!0x00615fb0`/`e1b0`/`f4d0`).
     mr_replay_recorder: rbr_formats::replay::MrReplayLiveRecorder,
+    /// Most recently finalized `NMrReplay` trailer (`RBR!0x00619e20`), attached on `.rpl` export.
+    last_mr_replay_trailer: Option<rbr_formats::replay::RplMrReplayTrailer>,
 }
 
 type PreparedDrivingRig = DrivingRig<Option<DeferredStageAudioSpec>>;
@@ -934,8 +939,10 @@ impl<A> DrivingRig<A> {
             skidmark_table: self.skidmark_table,
             part2d_config: self.part2d_config,
             has_redbull_cam: self.has_redbull_cam,
+            finish_elapsed_s: self.finish_elapsed_s,
             live_ghost: self.live_ghost,
             mr_replay_recorder: self.mr_replay_recorder,
+            last_mr_replay_trailer: self.last_mr_replay_trailer,
         }
     }
 }
@@ -1557,8 +1564,17 @@ fn sync_stage_fx_resources_to_renderer<A>(renderer: &mut Renderer, rig: &Driving
         rig.weather_daemon.rain_emitter,
         rig.weather_daemon.snow_emitter,
     );
-    // Prime 5-sample car ground-shadow ring buffer at stage load (`HedgeHog3D.dll!0x10001510`).
-    renderer.prime_car_shadow_sample(1.0);
+    // Prime 5-sample car ground-shadow ring buffer at stage load (`HedgeHog3D.dll!0x100692dd..0x100693b8`,
+    // `±10.0 m` vertical ray at car spawn sampling `.col` `SurfaceHit::shading_depth`, fallback `1.0`).
+    let car_p = rig.sim.state.cog_pos_phys;
+    let spawn_shading = rig
+        .stage_collision
+        .raycast_segment(
+            Vec3::new(car_p.x, car_p.y, car_p.z + 10.0),
+            Vec3::new(car_p.x, car_p.y, car_p.z - 10.0),
+        )
+        .map_or(1.0, |hit| hit.shading_depth);
+    renderer.prime_car_shadow_sample(spawn_shading);
 }
 
 /// Resolves timestamped `.arp` replay animation events (`0xf000_0000..=0xf000_0013`,
@@ -2558,6 +2574,16 @@ fn build_driving_rig_prepared(
     let prev_detached_panels = sim.state.damage.panel_detached;
     let saved_notes_fingerprint = session.pacenotes.notes_fingerprint();
     let live_ghost_stage_id = session.stage_index.max(0) as u16;
+    let live_ghost_car_slot =
+        resolve_car_slot_from_cars_ini(&cli.game_root, car_sgc).unwrap_or(0) as u16;
+    // Retail `RBR!0x00567811..0x005678a0`: capture wall-clock stage-start RNG seed on fresh launch
+    // so subsequent full restarts deterministically restore the exact initial run's seed.
+    let wall_seed_u32 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1u32, |d| (d.as_secs() as u32).max(1));
+    let start_rng_seed = session.capture_or_restore_restart_rng_seed(false, wall_seed_u32);
+    sim.state.damage.damage_rng_seed = start_rng_seed;
+    sim.powertrain.lcg_seed = start_rng_seed;
 
     Ok((
         DrivingRig {
@@ -2639,17 +2665,19 @@ fn build_driving_rig_prepared(
             skidmark_table: b4_res.skidmark_table,
             part2d_config: b4_res.part2d_config,
             has_redbull_cam: b4_res.has_redbull_cam,
+            finish_elapsed_s: 0.0,
             live_ghost: {
                 let mut g = rbr_formats::replay::LiveGhostDoubleBuffer::new();
-                g.begin_run(live_ghost_stage_id, 0);
+                g.begin_run(live_ghost_stage_id, live_ghost_car_slot);
                 g
             },
             mr_replay_recorder: {
                 let mut m = rbr_formats::replay::MrReplayLiveRecorder::new();
-                m.register_car(1, 0);
+                m.register_car(1, u32::from(live_ghost_car_slot));
                 m.set_recording(true);
                 m
             },
+            last_mr_replay_trailer: None,
         },
         tyre_kind,
         ghost_car_spec,
@@ -6283,6 +6311,11 @@ fn finalize_drive_test_rpl(
         rpl.set_wet_water_override(rig.stage_collision.wet_weather_active());
     }
     rpl.damage_snapshot = Some(rig.sim.stage_start_damage().to_rpl_damage_snapshot());
+    rpl.mr_replay_trailer = Some(
+        rig.last_mr_replay_trailer
+            .clone()
+            .unwrap_or_else(|| rig.mr_replay_recorder.to_trailer()),
+    );
     let finish_s = match &rig.session.phase {
         StagePhase::Finished(res) | StagePhase::StopControl { result: res, .. } => res.raw_time_s,
         _ => rig.session.race_time_s,
@@ -8684,23 +8717,81 @@ fn outside_assistance_rule_for_menu(menu: &LauncherMenu) -> OutsideAssistanceRul
     }
 }
 
-/// Configures Championship progressive false-start state (`RG-8`) and retail StopControl enablement
-/// (`RG-13`: enabled on interactive non-School rally runs with an authored `.dls` stop sphere).
+/// Configures Championship progressive false-start state (`RG-8`), retail StopControl enablement
+/// (`RG-13`), water-stuck outside-assistance gate (`RBR!0x00566640`), mode damage difficulty
+/// (`RBR!0x00567640`), and Season weather row / precipitation intensity (`RBR!0x005cea80`).
 fn configure_session_rules_for_menu(session: &mut StageSession, menu: &LauncherMenu) {
     session.set_outside_assistance_rule(outside_assistance_rule_for_menu(menu));
-    let (is_champ, prior_fs) = if menu.active_run_mode == ActiveRunMode::RallyCampaign {
+    let (is_champ, prior_fs, season_tier) = if menu.active_run_mode == ActiveRunMode::RallyCampaign {
         (
             true,
             menu.active_campaign
                 .as_ref()
                 .map_or(0, |c| c.player_false_starts),
+            menu.active_campaign
+                .as_ref()
+                .map_or(menu.season_tier, |c| c.season_tier),
         )
     } else {
-        (false, 0)
+        (false, 0, menu.season_tier)
     };
     session.set_championship_false_starts(is_champ, prior_fs);
+    // Exact `RBR!0x00566640..0x00566688`: water-stuck outside-assistance CFH is allowed in ALL
+    // modes except Rally Season (`mode == 3`) at Champion tier (0-based `>= 2`, 1-based `>= 3`).
+    session.mode_allows_outside_assistance = !(is_champ && season_tier >= 3);
     let stop_ctrl = !matches!(menu.active_run_mode, ActiveRunMode::RallySchool { .. });
     session.set_stop_control_enabled(stop_ctrl);
+}
+
+fn configure_rig_rules_for_menu<A>(rig: &mut DrivingRig<A>, menu: &LauncherMenu) {
+    configure_session_rules_for_menu(&mut rig.session, menu);
+    // Exact retail `RBR!0x00567640` stage damage difficulty mode switch:
+    // 1=QuickRally, 3=Season, 4=Hotseat, 6=RallySchool (forced Safe), 7=RBC (forced Reduced).
+    let retail_mode = match menu.active_run_mode {
+        ActiveRunMode::SingleStage => 1u32,
+        ActiveRunMode::RallyCampaign => 3u32,
+        ActiveRunMode::Hotseat => {
+            if menu
+                .active_hotseat
+                .as_ref()
+                .is_some_and(|hs| hs.rbc_target_s.is_some())
+            {
+                7u32
+            } else {
+                4u32
+            }
+        }
+        ActiveRunMode::RallySchool { .. } => 6u32,
+    };
+    let season_diff = match menu
+        .active_campaign
+        .as_ref()
+        .map_or(menu.season_tier, |c| c.season_tier)
+    {
+        1 => rbr_physics::DamageDifficulty::Safe,
+        2 => rbr_physics::DamageDifficulty::Reduced,
+        _ => rbr_physics::DamageDifficulty::Realistic,
+    };
+    rig.sim.state.damage.damage_difficulty = rbr_gameplay::stage_damage_difficulty_for_mode(
+        retail_mode,
+        rbr_physics::DamageDifficulty::Realistic,
+        season_diff,
+    ) as u8;
+    // Forward generated Season weather row & precipitation intensity (`RBR!0x005cea80`, Phase 2 L2).
+    if menu.active_run_mode == ActiveRunMode::RallyCampaign
+        && let Some((row_opt, precip_intensity)) = menu.active_campaign_stage_weather()
+    {
+        if let Some(row) = row_opt {
+            rig.weather_daemon.sky = row.sky;
+            rig.weather_daemon.cloud = row.cloud;
+            rig.weather_daemon.tod = row.tod;
+            rig.weather_daemon.weather = row.weather;
+            rig.weather_daemon.surface_cond = row.surface_cond.min(2);
+        }
+        rig.weather_daemon
+            .set_precip_ramp(precip_intensity, precip_intensity, 300.0);
+        rig.initial_weather_daemon = rig.weather_daemon.clone();
+    }
 }
 
 /// Updates the active Rally School exercise tracker on a `Running` physics tick (passing the 3D
@@ -12521,7 +12612,7 @@ impl ViewerApp {
                     if let Some(r) = new_rig.as_mut() {
                         r.launched_setup_name = self.menu.setup_slot_label();
                         r.run_attempt_token = committed_token;
-                        configure_session_rules_for_menu(&mut r.session, &self.menu);
+                        configure_rig_rules_for_menu(r, &self.menu);
                         r.session.set_fidelity_mode(self.menu.fidelity_mode);
                         r.sim.set_fidelity_mode(self.menu.fidelity_mode);
                         r.virtual_mirror_enabled = self.menu.hud_config.show_virtual_mirror;
@@ -13093,7 +13184,7 @@ impl ViewerApp {
                         rig.launched_setup_name = self.menu.setup_slot_label();
                         rig.run_attempt_token = committed_token;
                         apply_gear_settings_to_rig(rig, self.menu.gear_settings);
-                        configure_session_rules_for_menu(&mut rig.session, &self.menu);
+                        configure_rig_rules_for_menu(rig, &self.menu);
                         rig.session.set_fidelity_mode(self.menu.fidelity_mode);
                         rig.sim.set_fidelity_mode(self.menu.fidelity_mode);
                         rig.sim.ffb_settings = effective_ffb_for_car_slot(
@@ -13749,10 +13840,17 @@ impl ViewerApp {
             rig.sim.powertrain.lcg_seed = restored_seed;
             rig.weather_daemon = rig.initial_weather_daemon.clone();
             rig.recorder.reset();
-            rig.live_ghost.begin_run(rig.session.stage_index.max(0) as u16, 0);
+            let car_slot =
+                resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc).unwrap_or(0)
+                    as u16;
+            rig.live_ghost
+                .begin_run(rig.session.stage_index.max(0) as u16, car_slot);
             rig.mr_replay_recorder = rbr_formats::replay::MrReplayLiveRecorder::new();
-            rig.mr_replay_recorder.register_car(1, 0);
+            rig.mr_replay_recorder
+                .register_car(1, u32::from(car_slot));
             rig.mr_replay_recorder.set_recording(true);
+            rig.last_mr_replay_trailer = None;
+            rig.finish_elapsed_s = 0.0;
             rig.practice_rewind.clear();
             rig.practice_checkpoint = None;
             rig.telemetry_history.clear();
@@ -15038,7 +15136,12 @@ impl ViewerApp {
                 -local_vel.y,
             )
         });
-        let (inputs, pad_actions, pad_used) = self.input_mgr.poll(
+        let cur_gear_0based = self
+            .rig
+            .as_ref()
+            .map_or(1i32, |r| r.sim.state.gear_idx as i32);
+        self.input_mgr.set_live_gear_0based(cur_gear_0based);
+        let (inputs, mut pad_actions, pad_used) = self.input_mgr.poll(
             &self.keys_down,
             driving_keys,
             auto_shift,
@@ -15046,6 +15149,16 @@ impl ViewerApp {
             cur_speed_mps,
             drive_dt,
         );
+        // Drain lossless `NGP.dll!0x1008ea30` control packets so discrete shift edges are never lost.
+        for pkt in self.input_mgr.drain_ngp_packets() {
+            if (pkt.flags & crate::input::NGP_CTRL_FLAG_SHIFT_UP) != 0 {
+                pad_actions.shift_up = true;
+            }
+            if (pkt.flags & crate::input::NGP_CTRL_FLAG_SHIFT_DOWN) != 0 {
+                pad_actions.shift_down = true;
+            }
+        }
+        let _latest_ngp_steer = self.input_mgr.latest_async_steer();
         self.step_live_drive_frame(drive_dt, inputs, pad_actions, pad_used);
     }
 
@@ -15392,10 +15505,13 @@ impl ViewerApp {
                 let rec = rig.recorder.finish(res.raw_time_s, res.penalties_s);
                 // Commit live ping-pong ghost double buffer (`RBR!0x00492ca0`) & finalize NMrReplay trailer.
                 {
+                    let car_slot =
+                        resolve_car_slot_from_cars_ini(&self.cli.game_root, &rig.car_sgc)
+                            .unwrap_or(0) as u16;
                     let gho = rbr_formats::replay::GhoGhostFile::from_replay_recording(
                         &rec,
                         rig.session.stage_index.max(0) as u32,
-                        0,
+                        car_slot,
                     );
                     let _ = rig.live_ghost.record_samples(&gho.samples);
                     let is_dnf = res.retired_reason.is_some();
@@ -15404,11 +15520,12 @@ impl ViewerApp {
                     {
                         let best_rec =
                             best_gho.to_replay_recording(&rig.stage_spec, &rig.car_sgc);
-                        if !best_rec.frames.is_empty() && rig.ghost.is_none() {
+                        // Unconditionally refresh `rig.ghost` whenever the player beats the active PB!
+                        if !best_rec.frames.is_empty() {
                             rig.ghost = Some(ReplayPlayer::new(best_rec, false));
                         }
                     }
-                    let _ = rig.mr_replay_recorder.to_trailer();
+                    rig.last_mr_replay_trailer = Some(rig.mr_replay_recorder.to_trailer());
                 }
                 let replay_sidecar = if self.menu.cockpit_config.generate_replay_metadata {
                     let fia_class = self
@@ -15558,6 +15675,23 @@ impl ViewerApp {
                                     "Warning: failed to save PB ghost '{}': {err}",
                                     gho_path.display()
                                 );
+                            }
+                            // Also persist retail `.ghc` (`GHST` v3 + CRC32, `RBR!0x00492eb0`).
+                            let ghc_meta = rbr_formats::replay::GhcHeaderMeta {
+                                stage_id,
+                                car_slot: u32::from(car_slot),
+                                weather_preset: u32::from(rig.weather_daemon.weather),
+                                time_of_day: u32::from(rig.weather_daemon.tod),
+                                cloud_cover: u32::from(rig.weather_daemon.cloud),
+                                sky_mood: u32::from(rig.weather_daemon.sky),
+                                surface_age: u32::from(rig.weather_daemon.surface_age),
+                                wetness_enum: u32::from(rig.weather_daemon.surface_cond),
+                                precip_intensity: rig.weather_daemon.precip_intensity(),
+                                weather_extra_f32: 0.0,
+                            };
+                            if let Some(ghc_bytes) = rig.live_ghost.encode_active_ghc(&ghc_meta) {
+                                let ghc_path = pb_rpl_path.with_extension("ghc");
+                                let _ = fs::write(&ghc_path, ghc_bytes);
                             }
                         }
                     }
@@ -15810,18 +15944,18 @@ impl ViewerApp {
                     renderer.update_fence_cloth(drive_dt, Some(&car_collider), wind_r);
                 }
                 renderer.update_effects(&wheel_fx, drive_dt);
-                // Retail `CHH_World::OnCarState` (`HedgeHog3D.dll!0x10069538 -> 0x10001510`):
-                // push ground shadow luminance into the 5-sample ring when `0 < clearance < 5.0 m`.
+                // Retail `CHH_World::OnCarState` (`RichardBurnsRally_SSE.exe!0x0053f348..0x0053f385`,
+                // `HedgeHog3D.dll!0x100693e0..0x10069560 -> 0x10001510`):
+                // cast vertical 5.0 m ray straight down from car CoG and push real `.col`
+                // `SurfaceHit::shading_depth` (`param_3[8]`) with `clearance_m = 5.0 * hit.t`.
                 {
                     let car_p = rig.sim.state.cog_pos_phys;
-                    if let Some(gnd) = rig
-                        .stage_collision
-                        .ground_below(car_p.x, car_p.y, car_p.z + 1.0)
-                    {
-                        let clearance_m = car_p.z - gnd.position.z;
-                        let ground_vis = (1.0 - rig.weather_daemon.precip_intensity_01() * 0.35)
-                            .clamp(0.5, 1.0);
-                        renderer.push_car_shadow_sample(ground_vis, clearance_m);
+                    if let Some(hit) = rig.stage_collision.raycast_segment(
+                        car_p,
+                        Vec3::new(car_p.x, car_p.y, car_p.z - 5.0),
+                    ) {
+                        let clearance_m = 5.0 * hit.t;
+                        renderer.push_car_shadow_sample(hit.shading_depth, clearance_m);
                     }
                 }
                 {
@@ -16262,41 +16396,52 @@ impl ViewerApp {
                 {
                     cam = cam.apply_viewport_cutout_offset([0.28, 0.08, 0.68, 0.68], aspect);
                 }
+                if matches!(rig.session.phase, StagePhase::Finished(_)) {
+                    rig.finish_elapsed_s += drive_dt.max(0.0);
+                } else {
+                    rig.finish_elapsed_s = 0.0;
+                }
                 if rig.has_redbull_cam
                     && self.school_tracker.is_some()
-                    && matches!(rig.session.phase, StagePhase::Finished(_))
+                    && let StagePhase::Finished(ref res) = rig.session.phase
                 {
-                    // Retail `RBR!0x0059fc70..0x0059fe00`: evaluate stage `.dls` `"redbull_cam"`
-                    // animation set (with viewport cutout disabled), falling back to orbit only
-                    // if no DLS camera pose is authored.
-                    let car_pos_p = rig.sim.state.cog_pos_phys.to_array();
-                    let dls_redbull = rig.stage_dls.as_ref().and_then(|dls| {
-                        let ev_name = dls
-                            .animation_sets
-                            .iter()
-                            .find(|s| s.name.eq_ignore_ascii_case("redbull_cam"))
-                            .and_then(|s| s.named_events.first())
-                            .map(|e| e.name.as_str())
-                            .unwrap_or("");
-                        let mut player =
-                            DlsCameraTimelinePlayer::from_dls(dls, "redbull_cam", ev_name)?;
-                        player.advance(rig.session.race_time_s.max(0.0));
-                        player.evaluate(dls, Some(car_pos_p))
-                    });
-                    if let Some(dp) = dls_redbull {
-                        cam = Camera::look_at(
-                            Vec3::from(dp.eye_render),
-                            Vec3::from(dp.target_render),
-                            dp.fov_h_deg,
-                        )
-                        .with_near_plane(dp.near_clip.clamp(0.15, 1.0));
-                    } else {
-                        let car_pos_r = rig.sim.state.render_cog_pos();
-                        let orbit =
-                            (rig.session.race_time_s * 0.45).rem_euclid(std::f32::consts::TAU);
-                        let eye =
-                            car_pos_r + Vec3::new(orbit.cos() * 6.5, 2.4, orbit.sin() * 6.5);
-                        cam = Camera::look_at(eye, car_pos_r + Vec3::Y * 0.6, 52.0);
+                    // Retail `RBR!0x0059fc70..0x0059fe00`: post-finish timer triggers `"redbull_cam"`
+                    // after `0.1 s` (pass) or `0.5 s` (fail), then advances the DLS animation from
+                    // `t = 0.0` with viewport cutout disabled.
+                    let passed = res.retired_reason.is_none()
+                        && self.school_tracker.as_ref().is_none_or(|t| t.failed_reason.is_none());
+                    let delay_s = if passed { 0.1 } else { 0.5 };
+                    if rig.finish_elapsed_s >= delay_s {
+                        let anim_t = (rig.finish_elapsed_s - delay_s).max(0.0);
+                        let car_pos_p = rig.sim.state.cog_pos_phys.to_array();
+                        let dls_redbull = rig.stage_dls.as_ref().and_then(|dls| {
+                            let ev_name = dls
+                                .animation_sets
+                                .iter()
+                                .find(|s| s.name.eq_ignore_ascii_case("redbull_cam"))
+                                .and_then(|s| s.named_events.first())
+                                .map(|e| e.name.as_str())
+                                .unwrap_or("");
+                            let mut player =
+                                DlsCameraTimelinePlayer::from_dls(dls, "redbull_cam", ev_name)?;
+                            player.advance(anim_t);
+                            player.evaluate(dls, Some(car_pos_p))
+                        });
+                        if let Some(dp) = dls_redbull {
+                            cam = Camera::look_at(
+                                Vec3::from(dp.eye_render),
+                                Vec3::from(dp.target_render),
+                                dp.fov_h_deg,
+                            )
+                            .with_near_plane(dp.near_clip.clamp(0.15, 1.0));
+                        } else {
+                            let car_pos_r = rig.sim.state.render_cog_pos();
+                            let orbit =
+                                (rig.finish_elapsed_s * 0.45).rem_euclid(std::f32::consts::TAU);
+                            let eye =
+                                car_pos_r + Vec3::new(orbit.cos() * 6.5, 2.4, orbit.sin() * 6.5);
+                            cam = Camera::look_at(eye, car_pos_r + Vec3::Y * 0.6, 52.0);
+                        }
                     }
                 }
                 self.camera = cam;

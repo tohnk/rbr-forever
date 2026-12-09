@@ -722,7 +722,7 @@ impl StageSession {
             stage_name,
             stage_index,
             car_index: 0,
-            mode_allows_outside_assistance: false,
+            mode_allows_outside_assistance: true,
             stage_start_rng_seed: 1,
             assistance_rule: OutsideAssistanceRule::default(),
             fidelity_mode: FidelityMode::default(),
@@ -2458,9 +2458,9 @@ impl StageSession {
 /// jump tables `0x5678b0`/`0x5678c0`/`0x5678cc`):
 /// - Modes `1, 2, 4, 5` (Quick Rally / Rally School / Hotseat / Online): `global_diff`
 /// - Mode `3` (Rally Season): `season_diff`
-/// - Mode `6`: forced `DamageDifficulty::Reduced`
-/// - Mode `7` (Richard Burns Challenge): forced `DamageDifficulty::Realistic`
-/// - Modes `> 7` / `0`: default `DamageDifficulty::Reduced`
+/// - Mode `6`: forced `DamageDifficulty::Safe` (`ecx = 1`, `0x00567731`)
+/// - Mode `7` (Richard Burns Challenge): forced `DamageDifficulty::Reduced` (`ecx = 2`, `0x00567757`)
+/// - Modes `> 7` / `0`: default `DamageDifficulty::Safe` (`ecx = 1`)
 ///
 /// Provenance: rbr_sse_non4gb:0x00567640
 #[must_use]
@@ -2472,9 +2472,9 @@ pub const fn stage_damage_difficulty_for_mode(
     match retail_mode {
         1 | 2 | 4 | 5 => global_diff,
         3 => season_diff,
-        6 => rbr_physics::DamageDifficulty::Reduced,
-        7 => rbr_physics::DamageDifficulty::Realistic,
-        _ => rbr_physics::DamageDifficulty::Reduced,
+        6 => rbr_physics::DamageDifficulty::Safe,
+        7 => rbr_physics::DamageDifficulty::Reduced,
+        _ => rbr_physics::DamageDifficulty::Safe,
     }
 }
 
@@ -2906,9 +2906,11 @@ mod tests {
             StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
         ));
         assert_eq!(s_dmg.stopped_ticks, 0);
-        // Deep-water > 0.5 m immersion timer (`RBR!0x004ea3ba` + `0x004e9b47`): retires once
+        // Deep-water > 0.5 m immersion timer (`RBR!0x004ea3ba` + `0x004e9b47`): retires in
+        // Champion Season (`mode_allows_outside_assistance == false`, `0x00566640`) once
         // `race_time_s >= 5.0`, `stopped_ticks >= 1`, and `water_stuck_timer_s >= 1.0 s`.
         let mut s_water = make_sess();
+        s_water.mode_allows_outside_assistance = false;
         for _ in 0..50 {
             s_water.update(&ok_state, &CarInputs::default(), 0.1);
         }
@@ -3818,11 +3820,15 @@ mod tests {
         );
         assert_eq!(
             stage_damage_difficulty_for_mode(6, DamageDifficulty::Off, DamageDifficulty::Off),
-            DamageDifficulty::Reduced
+            DamageDifficulty::Safe
         );
         assert_eq!(
             stage_damage_difficulty_for_mode(7, DamageDifficulty::Safe, DamageDifficulty::Safe),
-            DamageDifficulty::Realistic
+            DamageDifficulty::Reduced
+        );
+        assert_eq!(
+            stage_damage_difficulty_for_mode(0, DamageDifficulty::Realistic, DamageDifficulty::Realistic),
+            DamageDifficulty::Safe
         );
 
         let make_sess = || {
@@ -3883,10 +3889,11 @@ mod tests {
             StagePhase::Finished(ref r) if r.retired_reason == Some(StageRetireReason::TerminalDamage)
         ));
 
-        // 4. Water-stuck (`>= 1.0 s`) triggers outside-assistance reset when `mode_allows_outside_assistance`
-        //    is true (does NOT retire!) and clears `water_stuck_timer_s`.
+        // 4. Water-stuck (`>= 1.0 s`) defaults to allowing outside-assistance CFH reset
+        //    (`RBR!0x00566640`, true for all modes except Champion Season) and retires ONLY
+        //    when `mode_allows_outside_assistance` is explicitly set to `false`.
         let mut s_wcfh = make_sess();
-        s_wcfh.mode_allows_outside_assistance = true;
+        assert!(s_wcfh.mode_allows_outside_assistance);
         for _ in 0..55 {
             s_wcfh.update(&ok, &CarInputs::default(), 0.1);
         }

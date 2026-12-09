@@ -293,12 +293,31 @@ impl SkidmarkTable {
     }
 }
 
-/// Evaluates retail `Maps/PS_*.ini` `; Signal Handlers` wheel spray emission rate (`RBR!0x005ddba0`,
-/// `0x005ddc60`).
+/// Evaluates retail `Maps/PS_*.ini` `; Signal Handlers` raw signed equalized wheel spray state
+/// (`RBR!0x005ddba0`, `0x005ddc60`, `0x005ddd32..0x005ddec6`):
+/// clamps `raw` against `handler.limit` unconditionally, lerps `prev_rate` by `equalization`,
+/// and preserves negative state across ticks (retail stores signed `next` into `[esi+0xcc]` and
+/// skips emission when `next <= 0.0` without zeroing stored hysteresis).
 ///
-/// Exact retail `0x005ddc60`: clamps only the upper `limit` before equalization lerp (allowing
-/// negative `raw` to decay `current_rate` faster) and applies the lower clamp `>= 0.0` *after*
-/// equalization.
+/// Provenance: rbr_sse_non4gb:0x005ddba0, rbr_sse_non4gb:0x005ddc60
+#[must_use]
+pub fn eval_ps_signal_handler_state(
+    handler: &PsSignalHandler,
+    mass_flow: f32,
+    smoke_flow: f32,
+    wheel_speed: f32,
+    prev_rate: f32,
+) -> f32 {
+    let raw = (mass_flow + handler.mass_flow_reduction) * handler.mass_flow_modifier
+        + (smoke_flow + handler.smoke_flow_reduction) * handler.smoke_flow_modifier
+        + (wheel_speed + handler.speed_reduction) * handler.speed_modifier;
+    let upper_clamped = raw.min(handler.limit);
+    let next = prev_rate + (upper_clamped - prev_rate) * handler.equalization.clamp(0.0, 1.0);
+    if next.is_finite() { next } else { 0.0 }
+}
+
+/// Evaluates retail `Maps/PS_*.ini` `; Signal Handlers` emitted wheel spray rate (`>= 0.0`,
+/// `RBR!0x005ddba0`, `0x005ddc60`).
 ///
 /// Provenance: rbr_sse_non4gb:0x005ddba0, rbr_sse_non4gb:0x005ddc60
 #[must_use]
@@ -309,16 +328,7 @@ pub fn eval_ps_signal_handler_rate(
     wheel_speed: f32,
     prev_rate: f32,
 ) -> f32 {
-    let raw = (mass_flow + handler.mass_flow_reduction) * handler.mass_flow_modifier
-        + (smoke_flow + handler.smoke_flow_reduction) * handler.smoke_flow_modifier
-        + (wheel_speed + handler.speed_reduction) * handler.speed_modifier;
-    let upper_clamped = if handler.limit > 0.0 {
-        raw.min(handler.limit)
-    } else {
-        raw
-    };
-    let next = prev_rate + (upper_clamped - prev_rate) * handler.equalization.clamp(0.0, 1.0);
-    if next.is_finite() { next.max(0.0) } else { 0.0 }
+    eval_ps_signal_handler_state(handler, mass_flow, smoke_flow, wheel_speed, prev_rate).max(0.0)
 }
 
 /// Stage-authored DLS Section-4 particle emitter descriptor (`RBR!0x005e96f0`, `0x005e9490`).
@@ -2152,15 +2162,18 @@ impl EffectsRenderer {
                 } else {
                     (slip_mag * speed * 0.5).clamp(0.0, 40.0)
                 };
-                let sig_rate = eval_ps_signal_handler_rate(
+                let sig_state = eval_ps_signal_handler_state(
                     handler,
                     mass_flow,
                     smoke_flow,
                     speed,
                     self.wheel_signal_rates[wi],
                 );
-                self.wheel_signal_rates[wi] = sig_rate;
-                if sig_rate > 0.1 { sig_rate } else { base_rate }
+                self.wheel_signal_rates[wi] = sig_state;
+                // Exact `RBR!0x005ddd49..0x005ddec6`: when a stage `PS_*.ini` signal handler
+                // matches, emit `sig_state.max(0.0)` directly without overriding legitimate
+                // zero/negative suppression with heuristic `base_rate`.
+                sig_state.max(0.0)
             } else {
                 self.wheel_signal_rates[wi] = 0.0;
                 base_rate
@@ -3263,7 +3276,8 @@ mod tests {
         assert!((fx.particles[0].vel.z - fx.wind_render.z * 0.2).abs() < 1e-4);
         assert_eq!(fx.particles[0].vel.y, 0.0, "0x005d8b00 must leave vertical velocity untouched");
 
-        // Negative raw signal decays `prev_rate` faster (`0x005ddc60` clamps >= 0 AFTER equalization).
+        // Negative raw signal preserves signed state (`-2.0`) across ticks (`0x005ddd49..0x005ddec6`),
+        // while emitted rate is clamped `>= 0.0`.
         let sh_neg = PsSignalHandler {
             mass_flow_reduction: -10.0,
             mass_flow_modifier: 1.0,
@@ -3271,9 +3285,13 @@ mod tests {
             limit: 20.0,
             ..sh.clone()
         };
+        let state_neg = eval_ps_signal_handler_state(&sh_neg, 0.0, 0.0, 0.0, 6.0);
+        assert!(
+            (state_neg - (-2.0)).abs() < 1e-5,
+            "0x005ddd49 must preserve signed stored state (-2.0), got {state_neg}"
+        );
         let r_decay = eval_ps_signal_handler_rate(&sh_neg, 0.0, 0.0, 0.0, 6.0);
-        // `6 + (-10 - 6) * 0.5 = -2 -> clamped to 0.0` (pre-clamp would give `3.0`).
-        assert!((r_decay - 0.0).abs() < 1e-5, "0x005ddc60 must clamp >= 0 after equalization, got {r_decay}");
+        assert!((r_decay - 0.0).abs() < 1e-5, "0x005ddc60 must clamp emitted rate >= 0, got {r_decay}");
 
         fx.particles.clear();
         fx.set_dls_stage_emitters(vec![DlsStageEmitterSpec {

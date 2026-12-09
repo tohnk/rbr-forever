@@ -7,10 +7,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
@@ -49,18 +48,26 @@ pub const NGP_CTRL_FLAG_AUX_20: u32 = 0x20;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct NgpControlPacket {
-    pub flags: u32,
-    pub lookback_flags: u32,
-    pub target_gear: i32,
-    pub steer: f32,
+    /// `+0x00`: Throttle axis `[0, 1]` (`movups` from `[CSigCarControl+0x18]`).
     pub throttle: f32,
+    /// `+0x04`: Brake axis `[0, 1]` (`[CSigCarControl+0x1c]`).
     pub brake: f32,
+    /// `+0x08`: Handbrake axis `[0, 1]` (`[CSigCarControl+0x20]`).
     pub handbrake: f32,
+    /// `+0x0c`: Clutch axis `[0, 1]` (`[CSigCarControl+0x24]`).
     pub clutch: f32,
+    /// `+0x10`: Steering axis `[-1, 1]` (`[CSigCarControl+0x14]`, also `xchg [esi+0x164]`).
+    pub steer: f32,
+    /// `+0x14`: Discrete shift & aux bitmask (`0x01` up, `0x02` down, `0x04` H-shifter, `0x10`/`0x20` aux).
+    pub flags: u32,
+    /// `+0x18`: H-shifter target gear (`raw_gear - 1`, default `0`, gated by `flags & 0x04`).
+    pub target_gear: i32,
+    /// `+0x1c`: Look-back state bitmask (`[CSigCarControl+0x04]`).
+    pub lookback_flags: u32,
 }
 
 impl NgpControlPacket {
-    /// Packs a control packet with NGP's exact bitmask layout & duplicate H-shifter gear
+    /// Packs a control packet with NGP's exact 32-byte field layout & duplicate H-shifter gear
     /// suppression (`target_gear == current_gear` clears `NGP_CTRL_FLAG_HSHIFTER_GEAR`,
     /// `NGP.dll!0x1008ea30` -> `0x100610c0`).
     ///
@@ -94,7 +101,7 @@ impl NgpControlPacket {
             }
             tg
         } else {
-            -1
+            0
         };
         if (raw_aux_bits & 0x20) != 0 {
             flags |= NGP_CTRL_FLAG_AUX_10;
@@ -103,60 +110,43 @@ impl NgpControlPacket {
             flags |= NGP_CTRL_FLAG_AUX_20;
         }
         Self {
-            flags,
-            lookback_flags,
-            target_gear,
-            steer,
             throttle,
             brake,
             handbrake,
             clutch,
+            steer,
+            flags,
+            target_gear,
+            lookback_flags,
         }
     }
 }
 
-/// Retail NGP `[NGP] inputRate` (`0..=1000` Hz) async HID polling & lock-free steering/control
+/// Retail NGP `[NGP] inputRate` (`0..=1000` Hz) control packet staging & lock-free atomic steering
 /// handoff (`NGP.dll!0x1008e380`, `0x1008ea30`):
-/// - `rate_hz == 0`: strictly synchronous (`0` background threads).
-/// - `rate_hz in 1..=1000`: supports dedicated background polling cadence with lock-free atomic
-///   steering (`xchg [esi+0x164], steer_bits`) and lossless discrete-edge control packet queue.
+/// - `rate_hz == 0`: strictly synchronous (`async_enabled == false`).
+/// - `rate_hz in 1..=1000`: stages lossless discrete-edge control packets and publishes lock-free
+///   atomic steering (`xchg [esi+0x164], steer_bits`) without spawning an idle sleeper thread.
 ///
 /// Provenance: ngp_dll:0x1008e380, ngp_dll:0x1008ea30
 pub struct AsyncInputPoller {
     rate_hz: u32,
+    async_enabled: bool,
     steer_bits: Arc<AtomicU32>,
     queue: Arc<Mutex<VecDeque<NgpControlPacket>>>,
-    stop_flag: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl AsyncInputPoller {
     #[must_use]
-    pub fn new(rate_hz: u32, spawn_worker: bool) -> Self {
+    pub fn new(rate_hz: u32, enable_async: bool) -> Self {
         let rate_hz = rate_hz.min(MAX_NGP_INPUT_RATE_HZ);
         let steer_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let queue = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let worker = if rate_hz > 0 && spawn_worker {
-            let stop_c = Arc::clone(&stop_flag);
-            let period_us = (1_000_000u64 / u64::from(rate_hz)).max(1_000);
-            std::thread::Builder::new()
-                .name("rbr-ngp-async-input".to_string())
-                .spawn(move || {
-                    while !stop_c.load(Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_micros(period_us));
-                    }
-                })
-                .ok()
-        } else {
-            None
-        };
         Self {
             rate_hz,
+            async_enabled: rate_hz > 0 && enable_async,
             steer_bits,
             queue,
-            stop_flag,
-            worker,
         }
     }
 
@@ -168,8 +158,8 @@ impl AsyncInputPoller {
 
     #[must_use]
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn has_worker_thread(&self) -> bool {
-        self.worker.is_some()
+    pub const fn is_async_enabled(&self) -> bool {
+        self.async_enabled
     }
 
     /// Atomically publishes latest steering bits (`xchg [esi+0x164]`) and enqueues `pkt` without
@@ -188,28 +178,17 @@ impl AsyncInputPoller {
     /// Lock-free read of the latest steering float for FFB center-deadzone suppression
     /// (`NGP.dll!0x1008e9c0` / `0x100646b0`).
     #[must_use]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn latest_steer(&self) -> f32 {
         f32::from_bits(self.steer_bits.load(Ordering::Acquire))
     }
 
     /// Drains all queued control packets in FIFO order.
     #[must_use]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn drain_packets(&self) -> Vec<NgpControlPacket> {
         if let Ok(mut q) = self.queue.lock() {
             q.drain(..).collect()
         } else {
             Vec::new()
-        }
-    }
-}
-
-impl Drop for AsyncInputPoller {
-    fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
         }
     }
 }
@@ -1342,6 +1321,9 @@ pub struct InputManager {
     /// Retail `[NGP] inputRate` (`0..=1000` Hz) async control packet & atomic steering handoff
     /// (`NGP.dll!0x1008e380`, `0x1008ea30`).
     async_poller: AsyncInputPoller,
+    /// Live car gearbox index (`0=R, 1=N, 2=1st, ...`) used for duplicate H-shifter suppression
+    /// (`NGP.dll!0x1008eb43..0x1008eb48`).
+    live_gear_0based: i32,
 }
 
 impl InputManager {
@@ -1406,6 +1388,7 @@ impl InputManager {
                 seq_up_cooldown_s: 0.0,
                 seq_down_cooldown_s: 0.0,
                 async_poller: AsyncInputPoller::new(0, false),
+                live_gear_0based: 1,
             };
         }
         let (ffb_rate_hz, input_rate_hz) = game_root
@@ -1462,6 +1445,7 @@ impl InputManager {
                     seq_up_cooldown_s: 0.0,
                     seq_down_cooldown_s: 0.0,
                     async_poller: AsyncInputPoller::new(input_rate_hz, true),
+                    live_gear_0based: 1,
                 }
             }
             Err(err) => {
@@ -1494,9 +1478,28 @@ impl InputManager {
                     seq_up_cooldown_s: 0.0,
                     seq_down_cooldown_s: 0.0,
                     async_poller: AsyncInputPoller::new(input_rate_hz, false),
+                    live_gear_0based: 1,
                 }
             }
         }
+    }
+
+    /// Sets the live 0-based vehicle gear (`0=R, 1=N, 2=1st, ...`) for `NgpControlPacket::pack`
+    /// duplicate H-shifter suppression (`NGP.dll!0x1008eb43`).
+    pub fn set_live_gear_0based(&mut self, gear_0based: i32) {
+        self.live_gear_0based = gear_0based;
+    }
+
+    /// Lock-free read of the latest published steering axis (`NGP.dll!0x1008e9c0` / `0x100646b0`).
+    #[must_use]
+    pub fn latest_async_steer(&self) -> f32 {
+        self.async_poller.latest_steer()
+    }
+
+    /// Drains queued [`NgpControlPacket`] handoff packets in FIFO order (`NGP.dll!0x1008ea30`).
+    #[must_use]
+    pub fn drain_ngp_packets(&self) -> Vec<NgpControlPacket> {
+        self.async_poller.drain_packets()
     }
 
     /// Returns a copy of the active `PC_InputFilter.ini` steering filter settings.
@@ -1754,12 +1757,18 @@ impl InputManager {
 
         // 1. Directional signed constant-force wheel path: honor authoritative signed DI magnitude
         //    directly (including deadzone-zeroed `0`, `NGP.dll!0x100646b0`) plus `0x00491480`
-        //    heavy impact jolt along the active torque polarity.
+        //    heavy impact jolt along the active torque polarity. Guard against non-finite atomic
+        //    steer snapshots from `NGP.dll!0x1008e9c0`.
+        let live_steer_ok = self.async_poller.latest_steer().is_finite();
         let jolt_sign = if ffb_di_magnitude < 0 { -1 } else { 1 };
         let jolt_di = (heavy_jolt * DI_FF_NOMINALMAX as f32).round() as i32 * jolt_sign;
-        let di_mag = ffb_di_magnitude
-            .saturating_add(jolt_di)
-            .clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX);
+        let di_mag = if live_steer_ok {
+            ffb_di_magnitude
+                .saturating_add(jolt_di)
+                .clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX)
+        } else {
+            0
+        };
         self.constant_force.set_target_magnitude(di_mag);
         if self.constant_force.is_connected() {
             if let Some(st) = self.ff_state.as_mut() {
@@ -2456,7 +2465,7 @@ impl InputManager {
             actions.shift_up,
             actions.shift_down,
             raw_h_1based,
-            -1,
+            self.live_gear_0based,
             0,
             u32::from(actions.look_back_held),
         ));
@@ -3476,18 +3485,31 @@ mod tests {
     #[test]
     fn residual_ngp_async_input_poller_and_control_packet_0x1008e380_0x1008ea30() {
         assert_eq!(std::mem::size_of::<NgpControlPacket>(), 32);
+        // Verify exact `NGP.dll!0x1008ea5f..0x1008eaf8` 32-byte field offsets!
+        assert_eq!(std::mem::offset_of!(NgpControlPacket, throttle), 0x00);
+        assert_eq!(std::mem::offset_of!(NgpControlPacket, brake), 0x04);
+        assert_eq!(std::mem::offset_of!(NgpControlPacket, handbrake), 0x08);
+        assert_eq!(std::mem::offset_of!(NgpControlPacket, clutch), 0x0c);
+        assert_eq!(std::mem::offset_of!(NgpControlPacket, steer), 0x10);
+        assert_eq!(std::mem::offset_of!(NgpControlPacket, flags), 0x14);
+        assert_eq!(std::mem::offset_of!(NgpControlPacket, target_gear), 0x18);
+        assert_eq!(std::mem::offset_of!(NgpControlPacket, lookback_flags), 0x1c);
 
-        // 1. `inputRate == 0` stays synchronous with 0 worker threads.
+        // 1. `inputRate == 0` stays synchronous (`async_enabled == false`).
         let sync_poller = AsyncInputPoller::new(0, true);
         assert_eq!(sync_poller.rate_hz(), 0);
-        assert!(!sync_poller.has_worker_thread());
+        assert!(!sync_poller.is_async_enabled());
 
-        // 2. `inputRate > 1000` clamps to `1000` Hz and spawns a clean joinable worker thread.
+        // 2. `inputRate > 1000` clamps to `1000` Hz without spawning an idle sleeper thread.
         let async_poller = AsyncInputPoller::new(5000, true);
         assert_eq!(async_poller.rate_hz(), 1000);
-        assert!(async_poller.has_worker_thread());
+        assert!(async_poller.is_async_enabled());
 
-        // 3. Control packet bitmask, `h_shifter_gear - 1`, duplicate-gear suppression, and atomic steer.
+        // 3. Control packet bitmask, default `target_gear == 0` when no H-shifter gate active,
+        //    `h_shifter_gear - 1`, duplicate-gear suppression, and atomic steer.
+        let p_no_h = NgpControlPacket::pack(0.0, 0.0, 0.0, 0.0, 0.0, false, false, 0, 1, 0, 0);
+        assert_eq!(p_no_h.target_gear, 0);
+        assert_eq!(p_no_h.flags, 0);
         let p_new_gear = NgpControlPacket::pack(
             -0.375, 0.8, 0.1, 0.0, 0.2, true, false, 4, 2, 0x20, 1,
         );

@@ -1825,6 +1825,9 @@ pub struct RallyCampaign {
     pub title: String,
     pub season_tier: u8,
     pub rally_index: usize,
+    /// Canonical retail `country_id` (`RBR!0x007d615c`: `0=USA, 1=Finland, 2=England, 3=Canberra,
+    /// 4=Japan, 5=France`), distinct from alphabetical `SeasonData::rallies` index (`rally_index`).
+    pub country_id: u8,
     pub total_rallies: usize,
     pub current_stage_idx: usize,
     pub itinerary: Vec<RallyStageEntry>,
@@ -1892,8 +1895,9 @@ impl RallyCampaign {
             .wrapping_add(u32::from(season_tier) * 131)
             .wrapping_add(u32::from(shakedown_id) * 17)
             .max(1);
+        let country_id = rally.country_id().unwrap_or(rally_index as u8);
         let weather_plan = crate::weather::generate_rally_season_weather(
-            rally_index as u8,
+            country_id,
             shakedown_id,
             &stage_ids_u16,
             rally.setup.rain_chance,
@@ -2052,6 +2056,7 @@ impl RallyCampaign {
             title: format!("{} Rally (Season {})", rally.name, season_tier),
             season_tier,
             rally_index,
+            country_id,
             total_rallies,
             current_stage_idx: 0,
             itinerary,
@@ -3595,6 +3600,8 @@ pub struct HotseatDriver {
     pub splits_s: [f32; 2],
     /// Retail Mode 4 retired-stage penalty recorded alongside `retired = true` (`1800.0 s`, `0x0048095c`).
     pub retired_penalty_s: f32,
+    /// Optional catalog car index chosen during Hotseat setup (`RBR!0x0058eed0`, max 2 drivers/car).
+    pub car_index: Option<usize>,
 }
 
 /// Retail interactive Hotseat 2–4 player setup state (`RBR!0x0058e4d0`, `0x0058e570`,
@@ -3693,8 +3700,8 @@ impl HotseatSetupDraft {
         }
     }
 
-    /// Retail max-2-drivers-per-car validator (`RBR!0x0058eed0`): returns `true` iff fewer than
-    /// 2 other active Hotseat players are already assigned `car_idx`.
+    /// Retail max-2-drivers-per-car validator (`RBR!0x0058eed0`, `0x0058eef5..0x0058ef0d`):
+    /// counts only prior confirmed slots `0..slot` assigned `car_idx`, returning `count < 2`.
     ///
     /// Provenance: rbr_sse_non4gb:0x0058eed0
     #[must_use]
@@ -3702,16 +3709,31 @@ impl HotseatSetupDraft {
         if slot >= self.player_count {
             return false;
         }
-        let others = (0..self.player_count)
-            .filter(|&i| i != slot && self.car_indices[i] == car_idx)
+        let prior = (0..slot)
+            .filter(|&i| self.car_indices[i] == car_idx)
             .count();
-        others < 2
+        prior < 2
     }
 
-    /// Assigns `car_idx` to `slot` iff [`Self::can_assign_car`] permits (`< 2` others on that car).
+    /// Assigns `car_idx` to `slot` iff [`Self::can_assign_car`] permits (`< 2` prior slots on that
+    /// car), and bumps any unconfirmed later slot `> slot` that would otherwise exceed 2 per car.
     pub fn assign_car(&mut self, slot: usize, car_idx: usize) -> bool {
         if self.can_assign_car(slot, car_idx) {
             self.car_indices[slot] = car_idx;
+            // Re-validate default car indices on later unconfirmed slots so the full draft never
+            // ends up with >= 3 drivers on the same car if the player skips straight to launch.
+            for later in (slot + 1)..self.player_count {
+                let mut cur = self.car_indices[later];
+                if !self.can_assign_car(later, cur) {
+                    for cand in 0..8 {
+                        if self.can_assign_car(later, cand) {
+                            cur = cand;
+                            break;
+                        }
+                    }
+                    self.car_indices[later] = cur;
+                }
+            }
             true
         } else {
             false
@@ -3747,6 +3769,19 @@ impl HotseatSession {
         condition: String,
         driver_names: Vec<String>,
     ) -> Self {
+        Self::new_hotseat_with_cars(stage_spec, stage_name, condition, driver_names, &[])
+    }
+
+    /// Creates a 2–4 player local Hotseat session with optional per-driver car selections
+    /// (`RBR!0x0058e4d0`/`0x0058eed0`).
+    #[must_use]
+    pub fn new_hotseat_with_cars(
+        stage_spec: String,
+        stage_name: String,
+        condition: String,
+        driver_names: Vec<String>,
+        car_indices: &[usize],
+    ) -> Self {
         let mut names = driver_names;
         if names.is_empty() {
             names.push("DRIVER 1".to_string());
@@ -3762,7 +3797,8 @@ impl HotseatSession {
         let drivers = names
             .into_iter()
             .take(4)
-            .map(|name| HotseatDriver {
+            .enumerate()
+            .map(|(idx, name)| HotseatDriver {
                 name,
                 total_time_s: 0.0,
                 last_stage_time_s: None,
@@ -3771,6 +3807,7 @@ impl HotseatSession {
                 retired: false,
                 splits_s: [0.0; 2],
                 retired_penalty_s: 0.0,
+                car_index: car_indices.get(idx).copied(),
             })
             .collect();
         Self {
@@ -3809,6 +3846,7 @@ impl HotseatSession {
                 retired: false,
                 splits_s: [0.0; 2],
                 retired_penalty_s: 0.0,
+                car_index: None,
             },
             HotseatDriver {
                 name: "RICHARD BURNS (RBC)".to_string(),
@@ -3819,6 +3857,7 @@ impl HotseatSession {
                 retired: false,
                 splits_s: [0.0; 2],
                 retired_penalty_s: 0.0,
+                car_index: None,
             },
         ];
         Self {
@@ -5349,6 +5388,10 @@ mod tests {
         assert_eq!(draft.player_names[3], "PLAYER 4");
         draft.set_player_count(4);
         assert_eq!(draft.player_count, 4);
+        // Phase 2 M6 (`RBR!0x0058eed0`): Player 1 (slot 0) MUST be allowed to pick Car 1 even though
+        // unconfirmed default slots 2 & 3 initially hold Car 1 (only prior confirmed slots `0..slot` count).
+        assert!(draft.can_assign_car(0, 1));
+        assert!(draft.assign_car(0, 1));
         assert!(!draft.back_slot());
         assert!(!draft.accept_current_slot());
         assert!(!draft.accept_current_slot());

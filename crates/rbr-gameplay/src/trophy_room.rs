@@ -445,6 +445,8 @@ impl TrophyCabinetState {
     }
 
     /// Moves cursor up one shelf, proportionally remapping fractional column (`0x005b4d20`/`0x005b4e60`).
+    /// Note: retail `0x005b4d20` increments its bottom-up shelf index (`[ecx+4] += 1.0`), equivalent
+    /// to decrementing Rust's top-down `shelf_idx`.
     pub fn move_up(&mut self) {
         if self.shelf_idx > 0 {
             self.sync_col_f();
@@ -458,6 +460,8 @@ impl TrophyCabinetState {
     }
 
     /// Moves cursor down one shelf, proportionally remapping fractional column (`0x005b4d80`/`0x005b4e60`).
+    /// Note: retail `0x005b4d80` decrements its bottom-up shelf index (`[ecx+4] -= 1.0`), equivalent
+    /// to incrementing Rust's top-down `shelf_idx`.
     pub fn move_down(&mut self) {
         let max_shelf = self.current_wall().shelves.len().saturating_sub(1);
         if self.shelf_idx < max_shelf {

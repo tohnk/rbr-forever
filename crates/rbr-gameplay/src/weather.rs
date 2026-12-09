@@ -450,12 +450,10 @@ pub fn step_season_weather_index(trend: SeasonWeatherTrend, seed: &mut u32) -> i
             }
         }
         SeasonWeatherTrend::Volatile => {
+            // Exact `0x005ce9d5` RNG draw order: magnitude (`% 100 < 50 ? 2 : 1`) then sign.
+            let mag = if season_weather_rand(seed) % 100 < 50 { 2 } else { 1 };
             let sign = season_weather_step_sign(seed);
-            if season_weather_rand(seed) % 100 < 50 {
-                sign * 2
-            } else {
-                sign
-            }
+            sign * mag
         }
         SeasonWeatherTrend::Clearing => {
             if season_weather_rand(seed) % 100 < prob {
@@ -567,8 +565,8 @@ pub fn generate_rally_season_weather(
     let mut prev_is_fog = false;
     for (stage_idx, &stage_id) in stage_ids.iter().enumerate() {
         let rows = filter_non_fog_weather_rows(stage_id);
-        let temp_c = base_temp_c + ((season_weather_rand(&mut rng) % 100) as f32 - 50.0) * 0.1;
         if rows.is_empty() {
+            let temp_c = base_temp_c + ((season_weather_rand(&mut rng) % 100) as f32 - 50.0) * 0.1;
             stages.push(SeasonStageWeather {
                 row: None,
                 precip_intensity: 0.0,
@@ -581,8 +579,10 @@ pub fn generate_rally_season_weather(
         let step = step_season_weather_index(trend, &mut rng);
         cur_idx = (cur_idx + step).clamp(0, (rows.len() - 1) as i32);
         let mut row = rows[cur_idx as usize];
-        let (precip_chance, mut precip_intensity) = if matches!(row.weather, 3 | 4 | 6 | 7) {
-            let base_p = if (season_weather_rand(&mut rng) % 100) as f32 <= rain_chance {
+        let (mut precip_chance, mut precip_intensity) = if matches!(row.weather, 3 | 4 | 6 | 7) {
+            // Exact `0x005ced8b`: strict `rain_chance > roll` (`jbe` skips), followed by
+            // `0x005cee1d..0x005cee34` unconditional `100.0` (heavy) / `50.0` (light) intensity.
+            let _base_p = if ((season_weather_rand(&mut rng) % 100) as f32) < rain_chance {
                 rain_chance.min(max_rain)
             } else {
                 0.0
@@ -593,22 +593,24 @@ pub fn generate_rally_season_weather(
             } else {
                 rain_chance.min(100.0)
             };
-            let mut intensity = if heavy {
-                100.0f32.min(max_rain.max(base_p))
-            } else {
-                50.0f32.min(max_rain.max(base_p))
-            };
+            let mut chance = thresh;
+            let mut intensity = if heavy { 100.0 } else { 50.0 };
             let roll = ((season_weather_rand(&mut rng) % 1000) as f32 * 0.1).min(100.0);
             if roll > thresh {
+                // Exact `0x005ce6e0` (`CSeasonStage::ApplyWeatherRow`): zeros BOTH intensity & chance.
                 if let Some(fb) = find_overcast_dry_row_for_stage(stage_id) {
                     row = fb;
                 }
+                chance = 0.0;
                 intensity = 0.0;
             }
-            (thresh, intensity)
+            (chance, intensity)
         } else {
             (0.0, 0.0)
         };
+
+        // Exact `0x005ceed5` RNG draw order: draw stage temperature AFTER rain roll and BEFORE fog roll.
+        let temp_c = base_temp_c + ((season_weather_rand(&mut rng) % 100) as f32 - 50.0) * 0.1;
 
         // Morning/Evening fog override (`stage_idx > 0 && sky ∈ {0, 2}`).
         let mut is_fog = is_fog_weather_type(row.weather);
@@ -627,7 +629,9 @@ pub fn generate_rally_season_weather(
                         0
                     };
                     row = fog_rows[pick];
+                    // Exact `0x005cf028..0x005cf02d`: fog override zeros BOTH intensity AND chance.
                     precip_intensity = 0.0;
+                    precip_chance = 0.0;
                     is_fog = true;
                 }
             }
@@ -798,12 +802,41 @@ mod tests {
             "non-Australia zero-rain stages must get 1..=10% lookahead floor"
         );
 
-        // 4. High rain_chance produces valid precip_chance <= 90.0 on lookahead & finite temperatures.
+        // 4. High rain_chance produces valid precip_chance <= 90.0 on lookahead & finite temperatures,
+        //    and low `max_rain` does NOT cap rain `precip_intensity` below retail 50.0 / 100.0 (`0x005cee1d`).
         let wet = generate_rally_season_weather(2, 20, &[20, 21, 22, 23, 24, 25], 80.0, 100.0, 10.0, 20.0, 99);
         for s in &wet.stages {
             assert!(s.row.is_some());
             assert!((5.0..=15.0).contains(&s.temperature_c));
             assert!((0.0..=100.0).contains(&s.precip_intensity));
         }
+        // Verify M3/M4/M5 across a sweep of seeds: any rainy stage has exact 50.0 or 100.0 intensity
+        // even when `max_rain = 20.0`, and any Australia (`rally_id == 3`) dry/fog final stage has `precip_chance == 0.0`.
+        let mut saw_uncapped_precip = false;
+        let mut saw_dry_zero_chance = false;
+        for seed_i in 1u32..40 {
+            let plan = generate_rally_season_weather(3, 20, &[20, 21, 22, 23, 24, 25], 25.0, 20.0, 14.0, 100.0, seed_i);
+            for s in &plan.stages {
+                if s.precip_intensity > 0.0 {
+                    assert!(
+                        (s.precip_intensity - 50.0).abs() < 1e-4
+                            || (s.precip_intensity - 100.0).abs() < 1e-4,
+                        "precip_intensity must be retail 50.0 or 100.0 (uncapped by max_rain=20), got {}",
+                        s.precip_intensity
+                    );
+                    saw_uncapped_precip = true;
+                }
+            }
+            if let Some(last) = plan.stages.last()
+                && last.precip_intensity == 0.0
+            {
+                assert_eq!(
+                    last.precip_chance, 0.0,
+                    "dry/fog last stage (no lookahead) must have precip_chance == 0.0"
+                );
+                saw_dry_zero_chance = true;
+            }
+        }
+        assert!(saw_uncapped_precip && saw_dry_zero_chance);
     }
 }
