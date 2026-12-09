@@ -592,9 +592,590 @@ fn probe_os_backend() -> Option<Box<dyn ConstantForceBackend>> {
     linux::LinuxEvdevConstantForce::probe().map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+fn probe_os_backend() -> Option<Box<dyn ConstantForceBackend>> {
+    windows::WindowsDirectInputBackend::probe()
+        .map(|b| Box::new(b) as Box<dyn ConstantForceBackend>)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn probe_os_backend() -> Option<Box<dyn ConstantForceBackend>> {
     None
+}
+
+/// Cross-platform DirectInput8 ABI layout & constants verified against `RichardBurnsRally_SSE.exe`
+/// (`RBR!0x004c6b40`, `0x004c6c00`, `0x004c6e20`, `0x004c8c60`, `0x004cb6f0`, `0x00766610`).
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod dinput_abi {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct DiGuid {
+        pub data1: u32,
+        pub data2: u16,
+        pub data3: u16,
+        pub data4: [u8; 8],
+    }
+
+    /// `IID_IDirectInput8W = {BF798031-483A-4DA2-AA99-5D64ED369700}`.
+    pub(super) const IID_IDIRECTINPUT8W: DiGuid = DiGuid {
+        data1: 0xBF79_8031,
+        data2: 0x483A,
+        data3: 0x4DA2,
+        data4: [0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00],
+    };
+
+    /// `GUID_ConstantForce = {13541C20-8E33-11D0-9AD0-00A0C9A06E35}` (`RBR!0x00766610`).
+    pub(super) const GUID_CONSTANT_FORCE: DiGuid = DiGuid {
+        data1: 0x1354_1C20,
+        data2: 0x8E33,
+        data3: 0x11D0,
+        data4: [0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35],
+    };
+
+    /// `GUID_XAxis = {A36D02E0-C9F3-11CF-BFC7-444553540000}`.
+    pub(super) const GUID_XAXIS: DiGuid = DiGuid {
+        data1: 0xA36D_02E0,
+        data2: 0xC9F3,
+        data3: 0x11CF,
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00],
+    };
+
+    pub(super) const DIRECTINPUT_VERSION: u32 = 0x0800;
+    pub(super) const DI8DEVCLASS_GAMECTRL: u32 = 4;
+    pub(super) const DIEDFL_ATTACHEDONLY_FF: u32 = 0x0101;
+    pub(super) const DIDFT_AXIS_FFACTUATOR: u32 = 0x0100_0003;
+    pub(super) const DIPROP_AUTOCENTER_ID: usize = 9;
+    pub(super) const DIPH_DEVICE: u32 = 0;
+    pub(super) const DISCL_EXCLUSIVE_BACKGROUND: u32 = 0x0000_0009;
+    pub(super) const DISCL_EXCLUSIVE_FOREGROUND: u32 = 0x0000_0005;
+    pub(super) const DIEFF_OBJECTIDS_CARTESIAN: u32 = 0x0000_0011;
+    pub(super) const DIEP_DIRECTION: u32 = 0x0000_0040;
+    pub(super) const DIEP_TYPESPECIFICPARAMS: u32 = 0x0000_0100;
+    pub(super) const DIEP_START: u32 = 0x2000_0000;
+    pub(super) const DIEP_NORESTART: u32 = 0x4000_0000;
+    pub(super) const DIEP_RETAIL_SET_START: u32 =
+        DIEP_DIRECTION | DIEP_TYPESPECIFICPARAMS | DIEP_START; // 0x2000_0140 (`0x004c6b92`)
+    pub(super) const DIERR_INPUTLOST: i32 = 0x8007_001Eu32 as i32;
+    pub(super) const DIERR_NOTACQUIRED: i32 = 0x8007_000Cu32 as i32;
+    pub(super) const DI_INFINITE: u32 = 0xFFFF_FFFF;
+    pub(super) const DIEB_NOTRIGGER: u32 = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct DiPropHeader {
+        pub dw_size: u32,
+        pub dw_header_size: u32,
+        pub dw_obj: u32,
+        pub dw_how: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct DiPropDword {
+        pub diph: DiPropHeader,
+        pub dw_data: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct DiConstantForce {
+        pub l_magnitude: i32,
+    }
+
+    #[repr(C)]
+    pub(super) struct DiEffect {
+        pub dw_size: u32,
+        pub dw_flags: u32,
+        pub dw_duration: u32,
+        pub dw_sample_period: u32,
+        pub dw_gain: u32,
+        pub dw_trigger_button: u32,
+        pub dw_trigger_repeat_interval: u32,
+        pub c_axes: u32,
+        pub rgdw_axes: *mut u32,
+        pub rgl_direction: *mut i32,
+        pub lp_envelope: *mut c_void,
+        pub cb_type_specific_params: u32,
+        pub lpv_type_specific_params: *mut c_void,
+        pub dw_start_delay: u32,
+    }
+
+    #[repr(C)]
+    pub(super) struct DiObjectDataFormat {
+        pub pguid: *const DiGuid,
+        pub dw_ofs: u32,
+        pub dw_type: u32,
+        pub dw_flags: u32,
+    }
+
+    #[repr(C)]
+    pub(super) struct DiDataFormat {
+        pub dw_size: u32,
+        pub dw_obj_size: u32,
+        pub dw_flags: u32,
+        pub dw_data_size: u32,
+        pub dw_num_objs: u32,
+        pub rgodf: *const DiObjectDataFormat,
+    }
+
+    #[repr(C)]
+    pub(super) struct DiDeviceInstanceW {
+        pub dw_size: u32,
+        pub guid_instance: DiGuid,
+        pub guid_product: DiGuid,
+        pub dw_dev_type: u32,
+        pub tsz_instance_name: [u16; 260],
+        pub tsz_product_name: [u16; 260],
+        pub guid_ff_driver: DiGuid,
+        pub w_usage_page: u16,
+        pub w_usage: u16,
+    }
+
+    #[repr(C)]
+    pub(super) struct DiDeviceObjectInstanceW {
+        pub dw_size: u32,
+        pub guid_type: DiGuid,
+        pub dw_ofs: u32,
+        pub dw_type: u32,
+        pub dw_flags: u32,
+        pub tsz_name: [u16; 260],
+        pub dw_ff_max_force: u32,
+        pub dw_ff_force_resolution: u32,
+        pub w_collection_number: u16,
+        pub w_designator_index: u16,
+        pub w_usage_page: u16,
+        pub w_usage: u16,
+        pub dw_dimension: u32,
+        pub w_exponent: u16,
+        pub w_report_id: u16,
+    }
+
+    #[must_use]
+    pub(super) const fn make_autocenter_prop(enabled: bool) -> DiPropDword {
+        DiPropDword {
+            diph: DiPropHeader {
+                dw_size: std::mem::size_of::<DiPropDword>() as u32,
+                dw_header_size: std::mem::size_of::<DiPropHeader>() as u32,
+                dw_obj: 0,
+                dw_how: DIPH_DEVICE,
+            },
+            dw_data: if enabled { 1 } else { 0 },
+        }
+    }
+}
+
+// =================================================================================================
+// Windows native backend: DirectInput8 COM (`dinput8.dll` dynamically loaded, zero extra crates)
+// =================================================================================================
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::ffi::{c_char, c_void};
+    use std::mem::size_of;
+    use std::ptr;
+
+    use super::dinput_abi::*;
+    use super::{ConstantForceBackend, DI_FF_NOMINALMAX};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetActiveWindow() -> *mut c_void;
+        fn GetDesktopWindow() -> *mut c_void;
+    }
+
+    type FnDirectInput8Create = unsafe extern "system" fn(
+        hinst: *mut c_void,
+        dw_version: u32,
+        riidltf: *const DiGuid,
+        ppv_out: *mut *mut c_void,
+        punk_outer: *mut c_void,
+    ) -> i32;
+
+    type FnComRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+    type FnEnumDevicesCb =
+        unsafe extern "system" fn(*const DiDeviceInstanceW, *mut c_void) -> i32;
+    type FnEnumObjectsCb =
+        unsafe extern "system" fn(*const DiDeviceObjectInstanceW, *mut c_void) -> i32;
+
+    type FnDiCreateDevice = unsafe extern "system" fn(
+        *mut c_void,
+        *const DiGuid,
+        *mut *mut c_void,
+        *mut c_void,
+    ) -> i32;
+    type FnDiEnumDevices =
+        unsafe extern "system" fn(*mut c_void, u32, FnEnumDevicesCb, *mut c_void, u32) -> i32;
+
+    type FnDevEnumObjects =
+        unsafe extern "system" fn(*mut c_void, FnEnumObjectsCb, *mut c_void, u32) -> i32;
+    type FnDevSetProperty =
+        unsafe extern "system" fn(*mut c_void, *const c_void, *const DiPropHeader) -> i32;
+    type FnDevVoid = unsafe extern "system" fn(*mut c_void) -> i32;
+    type FnDevSetDataFormat =
+        unsafe extern "system" fn(*mut c_void, *const DiDataFormat) -> i32;
+    type FnDevSetCoop = unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32;
+    type FnDevCreateEffect = unsafe extern "system" fn(
+        *mut c_void,
+        *const DiGuid,
+        *const DiEffect,
+        *mut *mut c_void,
+        *mut c_void,
+    ) -> i32;
+
+    type FnEffSetParams = unsafe extern "system" fn(*mut c_void, *const DiEffect, u32) -> i32;
+    type FnEffStart = unsafe extern "system" fn(*mut c_void, u32, u32) -> i32;
+    type FnEffStop = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    unsafe fn vtable_fn<T: Copy>(obj: *mut c_void, slot: usize) -> T {
+        let vt = unsafe { *(obj as *const *const *const c_void) };
+        let fptr = unsafe { *vt.add(slot) };
+        unsafe { std::mem::transmute_copy(&fptr) }
+    }
+
+    struct EnumDevCtx {
+        found: bool,
+        guid: DiGuid,
+        name: String,
+    }
+
+    unsafe extern "system" fn enum_ff_devices_cb(
+        inst: *const DiDeviceInstanceW,
+        ctx: *mut c_void,
+    ) -> i32 {
+        if inst.is_null() || ctx.is_null() {
+            return 1; // DIENUM_CONTINUE
+        }
+        let d = unsafe { &*inst };
+        let c = unsafe { &mut *(ctx as *mut EnumDevCtx) };
+        c.found = true;
+        c.guid = d.guid_instance;
+        let end = d
+            .tsz_product_name
+            .iter()
+            .position(|&u| u == 0)
+            .unwrap_or(d.tsz_product_name.len());
+        c.name = String::from_utf16_lossy(&d.tsz_product_name[..end]);
+        0 // DIENUM_STOP
+    }
+
+    struct EnumObjCtx {
+        found: bool,
+        axis_type: u32,
+    }
+
+    unsafe extern "system" fn enum_ff_axis_cb(
+        obj: *const DiDeviceObjectInstanceW,
+        ctx: *mut c_void,
+    ) -> i32 {
+        if obj.is_null() || ctx.is_null() {
+            return 1;
+        }
+        let o = unsafe { &*obj };
+        let c = unsafe { &mut *(ctx as *mut EnumObjCtx) };
+        c.found = true;
+        c.axis_type = o.dw_type;
+        0 // DIENUM_STOP
+    }
+
+    pub(super) struct WindowsDirectInputBackend {
+        name: String,
+        dll: *mut c_void,
+        di8: *mut c_void,
+        device: *mut c_void,
+        effect: *mut c_void,
+        axis_id: u32,
+        playing: bool,
+    }
+
+    // SAFETY: All COM pointers are exclusively owned by this struct and only accessed while
+    // serialized under `ConstantForceController`'s `Mutex` (matching `MacOsForceFeedbackBackend`).
+    unsafe impl Send for WindowsDirectInputBackend {}
+
+    impl WindowsDirectInputBackend {
+        pub(super) fn probe() -> Option<Self> {
+            let dll = unsafe { LoadLibraryA(c"dinput8.dll".as_ptr()) };
+            if dll.is_null() {
+                return None;
+            }
+            let proc = unsafe { GetProcAddress(dll, c"DirectInput8Create".as_ptr()) };
+            if proc.is_null() {
+                unsafe {
+                    FreeLibrary(dll);
+                }
+                return None;
+            }
+            let create_di8: FnDirectInput8Create = unsafe { std::mem::transmute(proc) };
+            let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+            let mut di8: *mut c_void = ptr::null_mut();
+            let hr = unsafe {
+                create_di8(
+                    hinst,
+                    DIRECTINPUT_VERSION,
+                    &IID_IDIRECTINPUT8W,
+                    &mut di8,
+                    ptr::null_mut(),
+                )
+            };
+            if hr < 0 || di8.is_null() {
+                unsafe {
+                    FreeLibrary(dll);
+                }
+                return None;
+            }
+
+            let mut dev_ctx = EnumDevCtx {
+                found: false,
+                guid: GUID_CONSTANT_FORCE,
+                name: String::new(),
+            };
+            let enum_devs: FnDiEnumDevices = unsafe { vtable_fn(di8, 4) };
+            let _ = unsafe {
+                enum_devs(
+                    di8,
+                    DI8DEVCLASS_GAMECTRL,
+                    enum_ff_devices_cb,
+                    (&mut dev_ctx as *mut EnumDevCtx).cast::<c_void>(),
+                    DIEDFL_ATTACHEDONLY_FF,
+                )
+            };
+            if !dev_ctx.found {
+                let rel: FnComRelease = unsafe { vtable_fn(di8, 2) };
+                unsafe {
+                    rel(di8);
+                    FreeLibrary(dll);
+                }
+                return None;
+            }
+
+            let create_dev: FnDiCreateDevice = unsafe { vtable_fn(di8, 3) };
+            let mut device: *mut c_void = ptr::null_mut();
+            let hr_dev =
+                unsafe { create_dev(di8, &dev_ctx.guid, &mut device, ptr::null_mut()) };
+            if hr_dev < 0 || device.is_null() {
+                let rel: FnComRelease = unsafe { vtable_fn(di8, 2) };
+                unsafe {
+                    rel(di8);
+                    FreeLibrary(dll);
+                }
+                return None;
+            }
+
+            let obj_fmt = DiObjectDataFormat {
+                pguid: &GUID_XAXIS,
+                dw_ofs: 0,
+                dw_type: 0x00FF_FF02, // DIDFT_ANYINSTANCE | DIDFT_ABSAXIS
+                dw_flags: 0,
+            };
+            let data_fmt = DiDataFormat {
+                dw_size: size_of::<DiDataFormat>() as u32,
+                dw_obj_size: size_of::<DiObjectDataFormat>() as u32,
+                dw_flags: 1, // DIDF_ABSAXIS
+                dw_data_size: 4,
+                dw_num_objs: 1,
+                rgodf: &obj_fmt,
+            };
+            let set_df: FnDevSetDataFormat = unsafe { vtable_fn(device, 11) };
+            let _ = unsafe { set_df(device, &data_fmt) };
+
+            let mut hwnd = unsafe { GetActiveWindow() };
+            if hwnd.is_null() {
+                hwnd = unsafe { GetDesktopWindow() };
+            }
+            let set_coop: FnDevSetCoop = unsafe { vtable_fn(device, 13) };
+            let hr_coop = unsafe { set_coop(device, hwnd, DISCL_EXCLUSIVE_BACKGROUND) };
+            if hr_coop < 0 {
+                let _ = unsafe { set_coop(device, hwnd, DISCL_EXCLUSIVE_FOREGROUND) };
+            }
+
+            // Disable hardware auto-center spring by default (`0x004c6e20`).
+            let unacq: FnDevVoid = unsafe { vtable_fn(device, 8) };
+            let acq: FnDevVoid = unsafe { vtable_fn(device, 7) };
+            let set_prop: FnDevSetProperty = unsafe { vtable_fn(device, 6) };
+            let prop_ac = make_autocenter_prop(false);
+            let _ = unsafe { unacq(device) };
+            let _ = unsafe { set_prop(device, DIPROP_AUTOCENTER_ID as *const c_void, &prop_ac.diph) };
+
+            let mut obj_ctx = EnumObjCtx {
+                found: false,
+                axis_type: 0x0000_0002,
+            };
+            let enum_objs: FnDevEnumObjects = unsafe { vtable_fn(device, 4) };
+            let _ = unsafe {
+                enum_objs(
+                    device,
+                    enum_ff_axis_cb,
+                    (&mut obj_ctx as *mut EnumObjCtx).cast::<c_void>(),
+                    DIDFT_AXIS_FFACTUATOR,
+                )
+            };
+            let mut axis_id = obj_ctx.axis_type;
+            let mut dir_0 = 0i32;
+            let mut cf = DiConstantForce { l_magnitude: 0 };
+            let eff = DiEffect {
+                dw_size: size_of::<DiEffect>() as u32,
+                dw_flags: DIEFF_OBJECTIDS_CARTESIAN,
+                dw_duration: DI_INFINITE,
+                dw_sample_period: 0,
+                dw_gain: DI_FF_NOMINALMAX as u32,
+                dw_trigger_button: DIEB_NOTRIGGER,
+                dw_trigger_repeat_interval: 0,
+                c_axes: 1,
+                rgdw_axes: &mut axis_id,
+                rgl_direction: &mut dir_0,
+                lp_envelope: ptr::null_mut(),
+                cb_type_specific_params: size_of::<DiConstantForce>() as u32,
+                lpv_type_specific_params: (&mut cf as *mut DiConstantForce).cast::<c_void>(),
+                dw_start_delay: 0,
+            };
+            let _ = unsafe { acq(device) };
+            let create_eff: FnDevCreateEffect = unsafe { vtable_fn(device, 18) };
+            let mut effect: *mut c_void = ptr::null_mut();
+            let hr_eff = unsafe {
+                create_eff(
+                    device,
+                    &GUID_CONSTANT_FORCE,
+                    &eff,
+                    &mut effect,
+                    ptr::null_mut(),
+                )
+            };
+            if hr_eff < 0 || effect.is_null() {
+                let rel_dev: FnComRelease = unsafe { vtable_fn(device, 2) };
+                let rel_di: FnComRelease = unsafe { vtable_fn(di8, 2) };
+                unsafe {
+                    let _ = unacq(device);
+                    rel_dev(device);
+                    rel_di(di8);
+                    FreeLibrary(dll);
+                }
+                return None;
+            }
+
+            let name = if dev_ctx.name.trim().is_empty() {
+                "DirectInput8 FFB Wheel".to_string()
+            } else {
+                format!("DirectInput8: {}", dev_ctx.name.trim())
+            };
+            Some(Self {
+                name,
+                dll,
+                di8,
+                device,
+                effect,
+                axis_id,
+                playing: false,
+            })
+        }
+    }
+
+    impl ConstantForceBackend for WindowsDirectInputBackend {
+        fn device_name(&self) -> &str {
+            &self.name
+        }
+
+        fn set_constant_force(&mut self, magnitude_di: i32) {
+            let clamped = magnitude_di.clamp(-DI_FF_NOMINALMAX, DI_FF_NOMINALMAX);
+            let mut axis = self.axis_id;
+            let mut dir = 0i32;
+            let mut cf = DiConstantForce {
+                l_magnitude: clamped,
+            };
+            let eff = DiEffect {
+                dw_size: size_of::<DiEffect>() as u32,
+                dw_flags: DIEFF_OBJECTIDS_CARTESIAN,
+                dw_duration: DI_INFINITE,
+                dw_sample_period: 0,
+                dw_gain: DI_FF_NOMINALMAX as u32,
+                dw_trigger_button: DIEB_NOTRIGGER,
+                dw_trigger_repeat_interval: 0,
+                c_axes: 1,
+                rgdw_axes: &mut axis,
+                rgl_direction: &mut dir,
+                lp_envelope: ptr::null_mut(),
+                cb_type_specific_params: size_of::<DiConstantForce>() as u32,
+                lpv_type_specific_params: (&mut cf as *mut DiConstantForce).cast::<c_void>(),
+                dw_start_delay: 0,
+            };
+            let set_params: FnEffSetParams = unsafe { vtable_fn(self.effect, 6) };
+            let flags = if self.playing {
+                DIEP_TYPESPECIFICPARAMS | DIEP_NORESTART
+            } else {
+                DIEP_RETAIL_SET_START
+            };
+            let mut hr = unsafe { set_params(self.effect, &eff, flags) };
+            if hr < 0 && self.playing {
+                hr = unsafe { set_params(self.effect, &eff, DIEP_RETAIL_SET_START) };
+            }
+            if hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED {
+                let acq: FnDevVoid = unsafe { vtable_fn(self.device, 7) };
+                let start: FnEffStart = unsafe { vtable_fn(self.effect, 7) };
+                unsafe {
+                    let _ = acq(self.device);
+                    let _ = set_params(self.effect, &eff, DIEP_RETAIL_SET_START);
+                    let _ = start(self.effect, 1, 0);
+                }
+                self.playing = true;
+            } else if hr >= 0 {
+                self.playing = true;
+            }
+        }
+
+        fn stop(&mut self) {
+            if self.playing {
+                let stop_fn: FnEffStop = unsafe { vtable_fn(self.effect, 8) };
+                let _ = unsafe { stop_fn(self.effect) };
+                self.playing = false;
+            }
+        }
+
+        fn set_autocenter(&mut self, enabled: bool) {
+            // Retail `0x004c6e20`: `Unacquire()` -> `SetProperty(DIPROP_AUTOCENTER)` -> `Acquire()`.
+            let unacq: FnDevVoid = unsafe { vtable_fn(self.device, 8) };
+            let acq: FnDevVoid = unsafe { vtable_fn(self.device, 7) };
+            let set_prop: FnDevSetProperty = unsafe { vtable_fn(self.device, 6) };
+            let prop = make_autocenter_prop(enabled);
+            unsafe {
+                let _ = unacq(self.device);
+                let _ = set_prop(self.device, DIPROP_AUTOCENTER_ID as *const c_void, &prop.diph);
+                let _ = acq(self.device);
+            }
+        }
+    }
+
+    impl Drop for WindowsDirectInputBackend {
+        fn drop(&mut self) {
+            self.stop();
+            unsafe {
+                if !self.effect.is_null() {
+                    let rel: FnComRelease = vtable_fn(self.effect, 2);
+                    rel(self.effect);
+                }
+                if !self.device.is_null() {
+                    let unacq: FnDevVoid = vtable_fn(self.device, 8);
+                    let _ = unacq(self.device);
+                    let rel: FnComRelease = vtable_fn(self.device, 2);
+                    rel(self.device);
+                }
+                if !self.di8.is_null() {
+                    let rel: FnComRelease = vtable_fn(self.di8, 2);
+                    rel(self.di8);
+                }
+                if !self.dll.is_null() {
+                    FreeLibrary(self.dll);
+                }
+            }
+        }
+    }
 }
 
 // =================================================================================================
@@ -1534,5 +2115,28 @@ mod tests {
         assert_eq!(*autocenter.lock().unwrap(), Some(true));
         ctrl.set_autocenter(false);
         assert_eq!(*autocenter.lock().unwrap(), Some(false));
+    }
+
+    #[test]
+    fn stage1d_b4_windows_dinput8_abi_constants_and_struct_sizes() {
+        use super::dinput_abi::*;
+        assert_eq!(GUID_CONSTANT_FORCE.data1, 0x1354_1C20);
+        assert_eq!(GUID_CONSTANT_FORCE.data2, 0x8E33);
+        assert_eq!(GUID_CONSTANT_FORCE.data3, 0x11D0);
+        assert_eq!(GUID_CONSTANT_FORCE.data4, [0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35]);
+        assert_eq!(IID_IDIRECTINPUT8W.data1, 0xBF79_8031);
+        assert_eq!(GUID_XAXIS.data1, 0xA36D_02E0);
+        assert_eq!(DIEP_RETAIL_SET_START, 0x2000_0140);
+        assert_eq!(DIPROP_AUTOCENTER_ID, 9);
+        let ac_on = make_autocenter_prop(true);
+        let ac_off = make_autocenter_prop(false);
+        assert_eq!(ac_on.diph.dw_size, 20);
+        assert_eq!(ac_on.diph.dw_header_size, 16);
+        assert_eq!(ac_on.dw_data, 1);
+        assert_eq!(ac_off.dw_data, 0);
+        assert_eq!(std::mem::size_of::<DiConstantForce>(), 4);
+        // On 64-bit targets `DIEFFECT` is 80 B (56 B on 32-bit); never hardcode 56!
+        let expected_eff_sz = if std::mem::size_of::<usize>() == 8 { 80 } else { 56 };
+        assert_eq!(std::mem::size_of::<DiEffect>(), expected_eff_sz);
     }
 }

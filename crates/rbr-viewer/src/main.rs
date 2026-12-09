@@ -41,6 +41,7 @@
 mod app_config;
 mod ffb;
 mod folder_picker;
+mod head_tracking;
 mod input;
 mod menu;
 
@@ -65,8 +66,9 @@ use rbr_formats::dls::{
     DlsAcousticReflections, DlsCalloutNote, DlsCameraTimelinePlayer, DlsFile, DlsSphere,
 };
 use rbr_formats::ini::{
-    CarCameraDef, CarCameraOverrides, CarIniData, IniDoc, TrackWeatherPreset, WeatherPresetKind,
-    load_ngp_ini_settings, load_track_weather_preset, parse_cars_ini,
+    CarCameraDef, CarCameraOverrides, CarIniData, IniDoc, Part2DConfig, TrackWeatherPreset,
+    WeatherPresetKind, load_ngp_ini_settings, load_track_weather_preset, parse_cars_ini,
+    parse_part2d_ini, parse_particle_system_ini, parse_track_wind_ini,
 };
 use rbr_formats::lbs::LbsFile;
 use rbr_formats::pacenote::{
@@ -85,7 +87,8 @@ use rbr_gameplay::{
     BannerKind, DIRECTOR_FOCUS_MAX_M, DIRECTOR_FOCUS_MIN_M, DIRECTOR_FOV_DEFAULT_DEG,
     DIRECTOR_FOV_MAX_DEG, DIRECTOR_FOV_MIN_DEG, DIRECTOR_MERGE_EPS_S,
     DIRECTOR_ROLL_MAX_DEG, DIRECTOR_SELECT_TOL_S, DeterministicReplayConfig, DirectorKeyframe,
-    DirectorTargetMode, DrivelineProjection, DrivelineTrack, FidelityMode, IncidentSpeechKind,
+    DirectorTargetMode, DrivelineProjection, DrivelineTrack, DynamicWeatherDaemon, FidelityMode,
+    IncidentSpeechKind,
     OutsideAssistanceRule, PaceNoteLink, PaceNoteScheduler, PracticeCheckpoint,
     PracticeRewindBuffer, PracticeSector,
     PracticeSnapshot, REWIND_STEP_S, ReplayDirectorTrack, ReplayDrivelineCursor, ReplayPlayer,
@@ -103,26 +106,28 @@ use rbr_physics::{
 use rbr_render::asset_cache::{FileStamp, canonicalize_key};
 use rbr_render::renderer::request_device;
 use rbr_render::{
-    AssetCache, Camera, CameraEditorOverlay, CameraPreset, CarLightDamageState, CarLoadOptions,
-    DEFAULT_MAX_CACHE_BYTES, DetachedPanelPose, DriverAnimInput,
-    DynamicPropRenderItem, EffectSurfaceKind, FenceCarCollider, HudBannerDisplay, HudBannerKind,
-    HudCustomization,
+    AssetCache, AttractModeOverlay, Camera, CameraEditorOverlay, CameraPreset, CarLightDamageState,
+    CarLoadOptions, DEFAULT_MAX_CACHE_BYTES, DetachedPanelPose, DlsStageEmitterSpec,
+    DriverAnimInput, DynamicPropRenderItem, EffectSurfaceKind, FenceCarCollider, HudBannerDisplay,
+    HudBannerKind, HudCustomization,
     HudDashMode, HudLampState, HudNoteDirection, HudNoteSeverity, HudPacenoteDisplay,
     HudPacenoteIcon, HudPacenoteLink, HudPacenoteModifiers, HudPracticeBadge, HudState,
     HudWarnings, LoadingOverlayState, MenuHit, MenuTab, MenuTone, PaceNoteEditorHit,
-    PaceNoteEditorOverlay, PaceNoteEditorRow, PauseMenuOverlay, PostStageResultsOverlay,
+    PaceNoteEditorOverlay, PaceNoteEditorRow, PacenoteBillboardInput, PauseMenuOverlay,
+    PostStageResultsOverlay,
     REPLAY_SPEED_STEPS, RbrHudOverlayPack, RbrHudPhase, RbrHudTelemetrySnapshot, RenderError,
     RenderQualityConfig, Renderer, RendererConfig, ReplayCameraPill,
     ReplayKeyframeMarker, ReplayResetMarker, ReplayTheaterHit, ReplayTheaterLabels,
     ReplayTheaterOverlay, SceneData, SetupCheckRow, SetupCheckStatus, SetupHit, SetupOverlayState,
-    StageLoadOptions, StageWear, StartClockDisplayState, TELEMETRY_GRAPH_CAPACITY,
+    SkidmarkTable, StageLoadOptions, StageWear, StartClockDisplayState, TELEMETRY_GRAPH_CAPACITY,
     TelemetryGraphOverlay,
     TelemetryGraphSample, TurntableCarKey, TurntablePose, TyreKind, VehicleLightState,
     WheelEffectInput, WindscreenOverlayInput, adapter_supports_msaa_4x,
-    arp_pose_to_backdrop_body_matrix, global_asset_cache, load_car_into_scene_with_cache,
-    load_stage_with_cache, menu_hit_test, pacenote_editor_hit_test, pause_menu_hit_test,
-    replay_theater_hit_test, replay_theater_scrub_fraction, sample_backdrop_col_floor_z, save_png,
-    setup_hit_test, spawn_stage_start_marshals_with_cache,
+    arp_pose_to_backdrop_body_matrix, eval_camera_lens_dirt_rate, global_asset_cache,
+    load_car_into_scene_with_cache, load_stage_with_cache, menu_hit_test, pacenote_editor_hit_test,
+    pause_menu_hit_test, replay_theater_hit_test, replay_theater_scrub_fraction,
+    sample_backdrop_col_floor_z, save_png, setup_hit_test,
+    spawn_stage_start_marshals_with_cache,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -138,7 +143,7 @@ use crate::app_config::{
 use crate::folder_picker::{FolderPickerOutcome, read_clipboard_text, spawn_folder_picker};
 use crate::input::{InputManager, short_key_label};
 use crate::menu::{
-    ActiveRunMode, DrivenRunMetadata, LaunchSetupOverride, LauncherMenu, MenuCommand,
+    ActiveRunMode, DrivenRunMetadata, LaunchSetupOverride, LauncherMenu, MenuCommand, RallySubPage,
     resolve_stage_base, resolve_stage_spec_for_id,
 };
 #[cfg(test)]
@@ -778,6 +783,23 @@ struct DrivingRig<A = Option<AudioEngine>> {
     telemetry_hud_slots: [Arc<TelemetryGraphOverlay>; 2],
     telemetry_hud_active: usize,
     telemetry_recorder: Option<TelemetryRecorder>,
+    /// Retail `CWeatherDaemon` dynamic precipitation ramp & `track_w.ini` wind gusts (`0x004a9a20`).
+    weather_daemon: DynamicWeatherDaemon,
+    /// Mode 11 driveline intro fly-in cursor distance (`RBR!0x00488690`).
+    fly_in_dist_m: f32,
+    /// Stage `.dls` section-9 `start_animation*` & `end_animation*` node IDs (`0x005fe890`).
+    dls_start_anim_node_ids: Vec<u32>,
+    dls_end_anim_node_ids: Vec<u32>,
+    dls_start_anims_fired: bool,
+    dls_end_anims_fired: bool,
+    /// Stage `.dls` section-4 particle emitters matched against `Maps/PS_*.ini` (`0x005e96f0`).
+    dls_emitters: Vec<DlsStageEmitterSpec>,
+    /// Stage `Maps/PS_*.ini` + NGP 6-category fallback skidmark presets (`ngp_dll:0x10038ba0`).
+    skidmark_table: Option<SkidmarkTable>,
+    /// Parsed `Misc/Part2D.ini` 12-channel windscreen/lens config (`0x005f84f0`).
+    part2d_config: Part2DConfig,
+    /// Whether the stage `.dls` contains a `"redbull_cam"` Rally School celebration event (`0x0047a7f0`).
+    has_redbull_cam: bool,
 }
 
 type PreparedDrivingRig = DrivingRig<Option<DeferredStageAudioSpec>>;
@@ -892,6 +914,16 @@ impl<A> DrivingRig<A> {
             telemetry_hud_slots: self.telemetry_hud_slots,
             telemetry_hud_active: self.telemetry_hud_active,
             telemetry_recorder: self.telemetry_recorder,
+            weather_daemon: self.weather_daemon,
+            fly_in_dist_m: self.fly_in_dist_m,
+            dls_start_anim_node_ids: self.dls_start_anim_node_ids,
+            dls_end_anim_node_ids: self.dls_end_anim_node_ids,
+            dls_start_anims_fired: self.dls_start_anims_fired,
+            dls_end_anims_fired: self.dls_end_anims_fired,
+            dls_emitters: self.dls_emitters,
+            skidmark_table: self.skidmark_table,
+            part2d_config: self.part2d_config,
+            has_redbull_cam: self.has_redbull_cam,
         }
     }
 }
@@ -1183,10 +1215,14 @@ enum DriveCameraMode {
     TracksideHero,
     TracksideTv,
     FreeFly,
+    /// Retail Mode 9 Top-Down Overview camera (`RBR!0x00485090`).
+    TopDown,
+    /// Retail Mode 11 Driveline Intro Fly-In camera (`RBR!0x00488690`).
+    DrivelineFlyIn,
 }
 
 impl DriveCameraMode {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::Chase,
         Self::ChaseFar,
         Self::Bonnet,
@@ -1196,12 +1232,15 @@ impl DriveCameraMode {
         Self::TracksideHero,
         Self::TracksideTv,
         Self::FreeFly,
+        Self::TopDown,
+        Self::DrivelineFlyIn,
     ];
 
     fn index(self) -> usize {
         Self::ALL.iter().position(|&m| m == self).unwrap_or(0)
     }
 
+    /// Standard retail driving `[C]` cycle (`RBR!0x00487840` skips Mode 9 TopDown & Mode 11 Fly-In).
     const fn next(self) -> Self {
         match self {
             Self::Chase => Self::ChaseFar,
@@ -1212,7 +1251,48 @@ impl DriveCameraMode {
             Self::Backseat => Self::TracksideHero,
             Self::TracksideHero => Self::TracksideTv,
             Self::TracksideTv => Self::FreeFly,
-            Self::FreeFly => Self::Chase,
+            Self::FreeFly | Self::TopDown | Self::DrivelineFlyIn => Self::Chase,
+        }
+    }
+
+    /// Extended cycle (`[Shift+C]`) toggling retail Mode 9 Top-Down & Mode 11 Driveline Fly-In.
+    const fn next_extended(self) -> Self {
+        match self {
+            Self::TopDown => Self::DrivelineFlyIn,
+            Self::DrivelineFlyIn => Self::Chase,
+            _ => Self::TopDown,
+        }
+    }
+
+    /// Retail camera mode ID (`0x00566340`: Chase=1, ChaseFar=2, Bumper=3, Bonnet=4, Cockpit=5,
+    /// Backseat=6, TracksideTv=7, TopDown=9, DrivelineFlyIn=11).
+    const fn retail_mode_id(self) -> u8 {
+        match self {
+            Self::Chase => 1,
+            Self::ChaseFar => 2,
+            Self::Bumper => 3,
+            Self::Bonnet => 4,
+            Self::Cockpit => 5,
+            Self::Backseat => 6,
+            Self::TracksideTv => 7,
+            Self::TopDown => 9,
+            Self::DrivelineFlyIn => 11,
+            Self::TracksideHero | Self::FreeFly => 0,
+        }
+    }
+
+    const fn from_retail_mode_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::Chase),
+            2 => Some(Self::ChaseFar),
+            3 => Some(Self::Bumper),
+            4 => Some(Self::Bonnet),
+            5 => Some(Self::Cockpit),
+            6 => Some(Self::Backseat),
+            7 => Some(Self::TracksideTv),
+            9 => Some(Self::TopDown),
+            11 => Some(Self::DrivelineFlyIn),
+            _ => None,
         }
     }
 
@@ -1227,6 +1307,8 @@ impl DriveCameraMode {
             Self::TracksideHero => "HERO",
             Self::TracksideTv => "TV CAM",
             Self::FreeFly => "FREE",
+            Self::TopDown => "TOP-DOWN",
+            Self::DrivelineFlyIn => "FLY-IN",
         }
     }
 
@@ -1276,6 +1358,459 @@ fn load_stage_dls_audio_and_tv(
         None => (DlsAcousticReflections::default(), Vec::new()),
     };
     (tv_cam, reflections, siren_spheres)
+}
+
+/// Reads a game asset file either loosely on disk or inside an `.rbz` archive (case-insensitive).
+fn read_game_asset_or_rbz(game_root: &Path, rel_path: &str, rbz_name: &str) -> Option<Vec<u8>> {
+    let direct = game_root.join(rel_path);
+    if let Ok(bytes) = fs::read(&direct) {
+        return Some(bytes);
+    }
+    // Case-insensitive loose lookup in the parent directory for macOS/Linux.
+    if let (Some(parent), Some(fname)) = (direct.parent(), direct.file_name().and_then(|s| s.to_str()))
+        && let Ok(entries) = fs::read_dir(parent)
+    {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(fname))
+                && let Ok(bytes) = fs::read(entry.path())
+            {
+                return Some(bytes);
+            }
+        }
+    }
+    let rbz_path = game_root.join(rbz_name);
+    if rbz_path.is_file()
+        && let Ok(bytes) = read_rbz_entry(&rbz_path, rel_path)
+    {
+        return Some(bytes);
+    }
+    None
+}
+
+/// Resolves the stage `Maps/PS_*.ini` path from `Maps/Tracks.ini` (`[Map%02d] Particles = ...`)
+/// with surface/region fallback (`RBR!0x005ddba0`, `ngp_dll:0x10038ba0`).
+fn resolve_stage_ps_ini_bytes(
+    game_root: &Path,
+    track_id: u32,
+    dominant: StageSurface,
+) -> Option<Vec<u8>> {
+    if track_id > 0
+        && let Some(tracks_bytes) = read_game_asset_or_rbz(game_root, "Maps/Tracks.ini", "misc.rbz")
+    {
+        let doc = IniDoc::parse_bytes(&tracks_bytes);
+        let sec_name = format!("Map{track_id:02}");
+        if let Some(sec) = doc.section(&sec_name)
+            && let Some(raw) = sec.get("Particles")
+        {
+            let trimmed = raw.trim().trim_matches('"').replace('\\', "/");
+            let with_ext = if trimmed.to_ascii_lowercase().ends_with(".ini") {
+                trimmed
+            } else {
+                format!("{trimmed}.ini")
+            };
+            if let Some(bytes) = read_game_asset_or_rbz(game_root, &with_ext, "misc.rbz") {
+                return Some(bytes);
+            }
+        }
+    }
+    let fallback = match dominant {
+        StageSurface::Snow => "Maps/PS_Arctic.ini",
+        StageSurface::Tarmac => "Maps/PS_MontBlanc.ini",
+        StageSurface::Gravel => "Maps/PS_British.ini",
+    };
+    read_game_asset_or_rbz(game_root, fallback, "misc.rbz")
+}
+
+struct StageBundle4Resources {
+    weather_daemon: DynamicWeatherDaemon,
+    dls_start_anim_node_ids: Vec<u32>,
+    dls_end_anim_node_ids: Vec<u32>,
+    dls_emitters: Vec<DlsStageEmitterSpec>,
+    skidmark_table: Option<SkidmarkTable>,
+    part2d_config: Part2DConfig,
+    has_redbull_cam: bool,
+}
+
+fn load_stage_bundle4_resources(
+    game_root: &Path,
+    stage_base: &Path,
+    stage_spec: &str,
+    surfaces: &SurfaceDatabase,
+    dominant: StageSurface,
+) -> StageBundle4Resources {
+    let track_id = resolve_stage_id_from_spec(stage_spec);
+    let wind_cfg = read_game_asset_or_rbz(game_root, "Misc/track_w.ini", "misc.rbz")
+        .and_then(|b| parse_track_wind_ini(&b, track_id));
+    let seed = track_id.wrapping_mul(1103).wrapping_add(17).max(1);
+    let weather_daemon = DynamicWeatherDaemon::new(track_id, wind_cfg, seed);
+
+    let part2d_config = read_game_asset_or_rbz(game_root, "Misc/Part2D.ini", "misc.rbz")
+        .map_or_else(Part2DConfig::default, |b| parse_part2d_ini(&b));
+
+    let ps_ini = resolve_stage_ps_ini_bytes(game_root, track_id, dominant)
+        .map(|b| parse_particle_system_ini(&b));
+    let skidmark_table = ps_ini.as_ref().map(|ini| {
+        let mut meta = Vec::with_capacity(256);
+        for id in 0u8..=255 {
+            let m = surfaces.material(id);
+            let drivable = (m.flags & 1) != 0 || m.grip_static > 0.05;
+            meta.push((id, m.surface_type as u8, drivable));
+        }
+        SkidmarkTable::from_particle_system_ini(ini, &meta)
+    });
+
+    let dls = fs::read(stage_base.with_extension("dls"))
+        .ok()
+        .and_then(|b| DlsFile::parse(&b).ok());
+    let mut dls_start_anim_node_ids = Vec::new();
+    let mut dls_end_anim_node_ids = Vec::new();
+    let mut dls_emitters = Vec::new();
+    let mut has_redbull_cam = false;
+
+    if let Some(dls) = dls.as_ref() {
+        for nn in &dls.named_nodes {
+            let low = nn.name.to_ascii_lowercase();
+            if low.starts_with("start_animation") {
+                dls_start_anim_node_ids.push(nn.node_id);
+            } else if low.starts_with("end_animation") {
+                dls_end_anim_node_ids.push(nn.node_id);
+            }
+        }
+        has_redbull_cam = dls
+            .animation_sets
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case("redbull_cam"));
+        for em in &dls.particle_emitters {
+            if let Some(node) = dls.camera_nodes.iter().find(|n| n.id == em.dummy_id) {
+                let ps_def = ps_ini.as_ref().and_then(|ini| {
+                    ini.emitters
+                        .iter()
+                        .find(|e| e.name.eq_ignore_ascii_case(&em.name))
+                });
+                let is_smoke = em.name.to_ascii_lowercase().contains("smoke")
+                    || em.name.to_ascii_lowercase().contains("chimney");
+                let rate_hz = ps_def
+                    .map(|d| d.emit_rate)
+                    .filter(|&r| r.is_finite() && r > 0.0)
+                    .unwrap_or(if is_smoke { 8.0 } else { 12.0 });
+                dls_emitters.push(DlsStageEmitterSpec {
+                    name: em.name.clone(),
+                    pos_render: phys_to_render(Vec3::from(node.pos_phys)),
+                    max_dist_sq: em.max_dist_sq.max(100.0),
+                    rate_hz,
+                    lifetime_s: if is_smoke { 3.5 } else { 2.0 },
+                    size_start: if is_smoke { 0.7 } else { 0.45 },
+                    size_end: if is_smoke { 3.2 } else { 1.8 },
+                    color: if is_smoke {
+                        [0.72, 0.74, 0.76]
+                    } else {
+                        [0.82, 0.78, 0.72]
+                    },
+                    base_alpha: if is_smoke { 0.42 } else { 0.55 },
+                });
+            }
+        }
+    }
+
+    StageBundle4Resources {
+        weather_daemon,
+        dls_start_anim_node_ids,
+        dls_end_anim_node_ids,
+        dls_emitters,
+        skidmark_table,
+        part2d_config,
+        has_redbull_cam,
+    }
+}
+
+/// Pure-Rust zero-dependency Windows 24-bit BGR BMP writer (`RBR!0x004bfea0` / `RBR!0x004bfcd0`).
+///
+/// Writes a standard 14-byte `BITMAPFILEHEADER` + 40-byte `BITMAPINFOHEADER` (`biBitCount = 24`,
+/// `BI_RGB = 0`) followed by bottom-up 4-byte-aligned BGR pixel rows.
+///
+/// Provenance: rbr_sse_non4gb:0x004bfea0, rbr_sse_non4gb:0x004bfcd0
+fn save_bmp_rgb24(path: &Path, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<()> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "BMP dimensions overflow")
+        })?;
+    if width == 0 || height == 0 || rgba.len() < expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid BMP RGBA buffer dimensions",
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let row_unpadded = (width as usize) * 3;
+    let row_stride = (row_unpadded + 3) & !3;
+    let pixel_bytes = row_stride * (height as usize);
+    let file_size = 54usize + pixel_bytes;
+
+    let mut out = Vec::with_capacity(file_size);
+    // BITMAPFILEHEADER (14 bytes)
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes)
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&24u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes()); // ~72 DPI X
+    out.extend_from_slice(&2835i32.to_le_bytes()); // ~72 DPI Y
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let pad = row_stride - row_unpadded;
+    let w = width as usize;
+    for y in (0..height as usize).rev() {
+        let row_base = y * w * 4;
+        for x in 0..w {
+            let p = row_base + x * 4;
+            out.push(rgba[p + 2]); // B
+            out.push(rgba[p + 1]); // G
+            out.push(rgba[p]); // R
+        }
+        for _ in 0..pad {
+            out.push(0);
+        }
+    }
+    fs::write(path, &out)
+}
+
+/// Saves a screenshot as 24-bit BMP when `path` ends with `.bmp` (case-insensitive), else PNG.
+fn save_screenshot_auto(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> std::result::Result<(), RenderError> {
+    let is_bmp = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bmp"));
+    if is_bmp {
+        save_bmp_rgb24(path, width, height, rgba).map_err(RenderError::Io)
+    } else {
+        save_png(path, width, height, rgba)
+    }
+}
+
+/// Computes the next unused 1-indexed retail screenshot path `rbr_%03d.<ext>` (`RBR!0x004bfcd0`).
+fn next_sequential_screenshot_path(dir: &Path, ext: &str) -> PathBuf {
+    for idx in 1u32..=9999 {
+        let candidate = dir.join(format!("rbr_{idx:03}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    dir.join(format!("rbr_{ts_ms}.{ext}"))
+}
+
+/// Retail Attract Mode / Idle Demo Daemon (`RBR!0x005452b0`, `0x00544ad0`, `0x00544e70`).
+///
+/// Counts menu idle time up to `40.0 s` before launching `Ghosts/demo1.rpl` in TV replay mode
+/// with pulsing `A_DEMO` / `A_PRESS_PC` overlay (`alpha` oscillating `0.01..=0.99` at `±0.5/s`),
+/// aborting on any input after the `0.5 s` startup grace window (or immediately on `Escape`).
+///
+/// Provenance: rbr_sse_non4gb:0x005452b0, rbr_sse_non4gb:0x00544ad0, rbr_sse_non4gb:0x00544e70
+#[derive(Debug, Clone)]
+struct AttractDaemonState {
+    enabled: bool,
+    idle_timer_s: f32,
+    active: bool,
+    replay_elapsed_s: f32,
+    overlay_alpha: f32,
+    pulse_dir: f32,
+    launch_failed: bool,
+}
+
+impl AttractDaemonState {
+    const IDLE_TRIGGER_S: f32 = 40.0;
+    const ABORT_GRACE_S: f32 = 0.5;
+    const PULSE_SPEED: f32 = 0.5;
+
+    const fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            idle_timer_s: 0.0,
+            active: false,
+            replay_elapsed_s: 0.0,
+            overlay_alpha: 0.5,
+            pulse_dir: 1.0,
+            launch_failed: false,
+        }
+    }
+
+    /// Resets idle timer on any user input; returns `true` if an active attract demo should abort.
+    fn on_user_input(&mut self, is_escape: bool) -> bool {
+        self.idle_timer_s = 0.0;
+        self.launch_failed = false;
+        if self.active && (is_escape || self.replay_elapsed_s > Self::ABORT_GRACE_S) {
+            self.stop();
+            return true;
+        }
+        false
+    }
+
+    /// Advances idle countdown on eligible main-menu screens; returns `true` when threshold reached.
+    fn tick_menu_idle(&mut self, dt: f32, eligible_screen: bool) -> bool {
+        if !self.enabled || self.active || self.launch_failed || !eligible_screen {
+            if !eligible_screen {
+                self.idle_timer_s = 0.0;
+            }
+            return false;
+        }
+        if dt.is_finite() && dt > 0.0 {
+            self.idle_timer_s += dt;
+        }
+        self.idle_timer_s >= Self::IDLE_TRIGGER_S
+    }
+
+    fn start_active(&mut self) {
+        self.active = true;
+        self.idle_timer_s = 0.0;
+        self.replay_elapsed_s = 0.0;
+        self.overlay_alpha = 0.5;
+        self.pulse_dir = 1.0;
+    }
+
+    fn stop(&mut self) {
+        self.active = false;
+        self.idle_timer_s = 0.0;
+        self.replay_elapsed_s = 0.0;
+    }
+
+    /// Steps pulsing attract overlay (`RBR!0x00544e70`: bounce `0.01..=0.99` at `±0.5/s`).
+    fn tick_active(&mut self, dt: f32, demo_title: String, prompt_text: String) -> AttractModeOverlay {
+        if dt.is_finite() && dt > 0.0 {
+            self.replay_elapsed_s += dt;
+            self.overlay_alpha += self.pulse_dir * Self::PULSE_SPEED * dt;
+            if self.overlay_alpha >= 0.99 {
+                self.overlay_alpha = 0.99;
+                self.pulse_dir = -1.0;
+            } else if self.overlay_alpha <= 0.01 {
+                self.overlay_alpha = 0.01;
+                self.pulse_dir = 1.0;
+            }
+        }
+        AttractModeOverlay {
+            demo_label: demo_title,
+            prompt_label: prompt_text,
+            alpha_01: self.overlay_alpha,
+        }
+    }
+}
+
+/// Retail Mode-3 Bumper camera downward ground-clip lift (`RBR!0x00485760`):
+/// casts `eye_p + Z*0.5 -> eye_p - Z*30.0` against stage collision and lifts `cam.eye` and `cam.target`
+/// along `hit.position + hit.normal * (near + 0.1)` whenever `hit_dist < near + 0.2`.
+///
+/// Provenance: rbr_sse_non4gb:0x00485760
+fn apply_bumper_ground_clip_lift(cam: Camera, stage: &StageCollision) -> Camera {
+    let near = cam.effective_near_plane();
+    let eye_p = render_to_phys(cam.eye);
+    let ray_from = eye_p + Vec3::Z * 0.5;
+    let ray_to = eye_p - Vec3::Z * 30.0;
+    let Some(hit) = stage.raycast_segment(ray_from, ray_to) else {
+        return cam;
+    };
+    let hit_dist = eye_p.z - hit.position.z;
+    if hit_dist < near + 0.2 {
+        let lifted_p = hit.position + hit.normal.normalize_or(Vec3::Z) * (near + 0.1);
+        let lifted_r = phys_to_render(lifted_p);
+        let delta = lifted_r - cam.eye;
+        let mut out = cam;
+        out.eye += delta;
+        return out;
+    }
+    cam
+}
+
+/// Applies retail `CPassenger` car-local G-force head shift (`RBR!0x00485299`/`0x00485dc9`) and
+/// TrackIR / OpenTrack head-tracking yaw/pitch (`RBR!0x004852de`/`0x00485e0e`, `0x00486d00`) to
+/// interior onboard cameras.
+fn apply_interior_passenger_and_head_pose(
+    mut cam: Camera,
+    body_mat: Mat4,
+    mode: DriveCameraMode,
+    passenger_head_vf: Vec3,
+    head_pose: head_tracking::HeadPose,
+) -> Camera {
+    if matches!(mode, DriveCameraMode::Cockpit | DriveCameraMode::Backseat)
+        && passenger_head_vf.is_finite()
+        && passenger_head_vf.length_squared() > 1e-8
+    {
+        let local_shift_r = phys_to_render(passenger_head_vf.clamp(Vec3::splat(-0.2), Vec3::splat(0.2)));
+        let world_shift = body_mat.transform_vector3(local_shift_r);
+        cam.eye += world_shift;
+    }
+    if matches!(
+        mode,
+        DriveCameraMode::Cockpit | DriveCameraMode::Backseat | DriveCameraMode::Bonnet
+    ) && head_pose.is_nonzero()
+    {
+        let clamped = head_pose.clamped_retail();
+        let fwd = cam.forward();
+        let up = cam.up_vector();
+        let right = cam.right();
+        let rot = glam::Quat::from_axis_angle(up, clamped.yaw_rad)
+            * glam::Quat::from_axis_angle(right, clamped.pitch_rad);
+        let new_fwd = (rot * fwd).normalize_or(fwd);
+        let new_up = (rot * up).normalize_or(up);
+        let near = cam.effective_near_plane();
+        cam = Camera::look_at_with_up(cam.eye, cam.eye + new_fwd * 20.0, new_up, cam.fov_x_deg)
+            .with_near_plane(near);
+    }
+    cam
+}
+
+/// Retail Rescue Helicopter fallback procedural position along the stage driveline (`RBR!0x0049c2e0`)
+/// when no `"default"` bone is bound on the animated helicopter mesh.
+///
+/// Provenance: rbr_sse_non4gb:0x0049c2e0
+#[cfg_attr(not(test), allow(dead_code))]
+fn eval_rescue_heli_fallback_pos(
+    elapsed_s: f32,
+    car_dist_m: f32,
+    approach_dir: f32,
+    ground_z_phys: f32,
+    driveline: &DrivelineTrack,
+) -> Vec3 {
+    let dir = if approach_dir >= 0.0 { 1.0 } else { -1.0 };
+    let t = elapsed_s.clamp(0.0, 24.0);
+    // Approach 0..10 s from 180 m out -> hover 10..18 s at car_dist -> depart 18..24 s climbing out.
+    let (along_off, alt_m) = if t < 10.0 {
+        let u = t / 10.0;
+        let ease = 1.0 - (1.0 - u) * (1.0 - u);
+        (dir * 180.0 * (1.0 - ease), 35.0 - 25.0 * ease)
+    } else if t < 18.0 {
+        (0.0, 10.0 + ((t - 10.0) * 1.4).sin() * 0.45)
+    } else {
+        let u = (t - 18.0) / 6.0;
+        (-dir * 160.0 * u * u, 10.0 + 30.0 * u * u)
+    };
+    let sample_dist = (car_dist_m + along_off).clamp(0.0, driveline.total_length_m());
+    let base_phys = driveline
+        .sample_at_distance(sample_dist)
+        .map_or(Vec3::new(0.0, 0.0, ground_z_phys), |(p, _)| p);
+    phys_to_render(Vec3::new(base_phys.x, base_phys.y, ground_z_phys + alt_m))
 }
 
 /// Retail `CSoundEffects` spectator siren camera-cut alternation state (`RBR!0x004d5d00`).
@@ -1919,6 +2454,13 @@ fn build_driving_rig_prepared(
     recorder.set_stage_environment(&cli.condition, cli.wear);
     let (tv_cam, dls_reflections, dls_siren_spheres) =
         load_stage_dls_audio_and_tv(&stage_base, &session.driveline);
+    let b4_res = load_stage_bundle4_resources(
+        &cli.game_root,
+        &stage_base,
+        stage_stem,
+        &surfaces,
+        dominant,
+    );
 
     eprintln!(
         "Physics initialized: '{}' ({:?}, {:.0} kg, {:.0} N·m, {} gears) on {:?} | Stage '{}' ({:.2} km, {} pacenotes, {} TV cams{})",
@@ -2011,6 +2553,16 @@ fn build_driving_rig_prepared(
             ],
             telemetry_hud_active: 0,
             telemetry_recorder: None,
+            weather_daemon: b4_res.weather_daemon,
+            fly_in_dist_m: 0.0,
+            dls_start_anim_node_ids: b4_res.dls_start_anim_node_ids,
+            dls_end_anim_node_ids: b4_res.dls_end_anim_node_ids,
+            dls_start_anims_fired: false,
+            dls_end_anims_fired: false,
+            dls_emitters: b4_res.dls_emitters,
+            skidmark_table: b4_res.skidmark_table,
+            part2d_config: b4_res.part2d_config,
+            has_redbull_cam: b4_res.has_redbull_cam,
         },
         tyre_kind,
         ghost_car_spec,
@@ -4873,7 +5425,10 @@ fn compute_chase_camera_from_pose(
             }
             Camera::look_at(*prev_eye, *prev_target, 54.0)
         }
-        DriveCameraMode::TracksideTv | DriveCameraMode::FreeFly => {
+        DriveCameraMode::TopDown => Camera::top_down_overview(cog, 4.4),
+        DriveCameraMode::TracksideTv
+        | DriveCameraMode::FreeFly
+        | DriveCameraMode::DrivelineFlyIn => {
             Camera::look_at(*prev_eye, *prev_target, 62.0)
         }
     }
@@ -4945,8 +5500,14 @@ fn compute_chase_camera_with_stage_and_settings(
     dt: f32,
     came: Option<&rbr_formats::profile::RbrCameraSettings>,
 ) -> Camera {
+    if mode == DriveCameraMode::TopDown {
+        return Camera::top_down_overview(
+            sim.state.render_cog_pos(),
+            came.map_or(4.4, |c| c.radius_m),
+        );
+    }
     if !matches!(mode, DriveCameraMode::Chase | DriveCameraMode::ChaseFar) {
-        return compute_chase_camera(
+        let cam = compute_chase_camera(
             sim,
             car_ini,
             ground_offset_y,
@@ -4956,6 +5517,11 @@ fn compute_chase_camera_with_stage_and_settings(
             prev_target,
             dt,
         );
+        return if mode == DriveCameraMode::Bumper {
+            apply_bumper_ground_clip_lift(cam, stage)
+        } else {
+            cam
+        };
     }
     let cog = sim.state.render_cog_pos();
     let fwd = sim.state.render_forward();
@@ -5057,6 +5623,7 @@ fn compute_chase_camera_with_stage_and_settings(
         }
     };
 
+    let prev_eye_before = *prev_eye;
     let snap = !prev_eye.is_finite()
         || !prev_target.is_finite()
         || prev_eye.distance_squared(desired_eye) > 25.0 * 25.0
@@ -5071,16 +5638,34 @@ fn compute_chase_camera_with_stage_and_settings(
         *prev_target = prev_target.lerp(desired_target, alpha);
     }
 
-    // Stage collision probe: instant pull-in when obstructed, gentle recovery once clear.
+    // Retail 3-stage chase occlusion (`RBR!0x00488840`, `0x004fe5e0`, `NGP.dll!0x100f45a0 = 0.5m`):
+    // 1) Primary ray `anchor -> eye` + secondary swing ray `prev_eye_before -> eye`.
+    // 2) Sphere push-out at `near + 0.3` (`0.8 m`) and final guard at `near` (`0.5 m`).
     let anchor = cog + Vec3::Y * 0.95;
-    if let Some(safe_frac) = probe_chase_collision_fraction(stage, anchor, *prev_eye) {
-        chase_state.collision_frac = chase_state.collision_frac.min(safe_frac);
+    let mut safe_frac = probe_chase_collision_fraction(stage, anchor, *prev_eye);
+    if !snap
+        && prev_eye_before.is_finite()
+        && prev_eye_before.distance_squared(*prev_eye) > 0.04
+        && let Some(swing_hit) =
+            stage.raycast_segment(render_to_phys(prev_eye_before), render_to_phys(*prev_eye))
+    {
+        let swing_eye = prev_eye_before.lerp(*prev_eye, (swing_hit.t - 0.1).clamp(0.0, 1.0));
+        let frac_from_swing =
+            (anchor.distance(swing_eye) / anchor.distance(*prev_eye).max(0.5)).clamp(0.22, 1.0);
+        safe_frac = Some(safe_frac.map_or(frac_from_swing, |f| f.min(frac_from_swing)));
+    }
+    if let Some(frac) = safe_frac {
+        chase_state.collision_frac = chase_state.collision_frac.min(frac);
     } else if dt > 1e-6 {
         chase_state.collision_frac = (chase_state.collision_frac + 1.8 * dt).min(1.0);
     }
-    let final_eye = anchor.lerp(*prev_eye, chase_state.collision_frac);
+    let pulled_eye = anchor.lerp(*prev_eye, chase_state.collision_frac);
+    let near_m = 0.5f32;
+    let (pushed_p, _) = stage.push_sphere_out_of_triangles(render_to_phys(pulled_eye), near_m + 0.3);
+    let (final_p, _) = stage.push_sphere_out_of_triangles(pushed_p, near_m);
+    let final_eye = phys_to_render(final_p);
     // Exact `RBR!0x00488850` (patched by `NGP.dll!0x100f45a0` -> `DAT_10185000 = 0.5f`) chase near plane.
-    Camera::look_at(final_eye, *prev_target, fov_x).with_near_plane(0.5)
+    Camera::look_at(final_eye, *prev_target, fov_x).with_near_plane(near_m)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5391,6 +5976,9 @@ fn build_scene_and_rig_prepared(
         built_rig
             .stage_collision
             .set_wet_weather_active(resolve_drive_wet_water(cli, &weather_preset));
+        built_rig
+            .weather_daemon
+            .set_precip_with_random_drift(weather_preset.precipitation_intensity * 100.0);
         built_rig.weather_preset = weather_preset;
         chosen_tyre = auto_tyre;
         ghost_car_spec = gcar;
@@ -5473,6 +6061,17 @@ fn build_scene_and_rig_prepared(
     } else {
         0
     };
+    // Register 0.3 m animated character soft-collision proxies (`RBR!0x00440980`) for every
+    // stage character flagged `create_collision_mesh = true` in its `.lua` script.
+    if let Some(ref mut r) = rig {
+        for ch in &scene.animated_characters {
+            if ch.create_collision_mesh {
+                let pos_r = ch.world_matrix.w_axis.truncate();
+                r.stage_collision
+                    .add_animated_character_proxy(render_to_phys(pos_r));
+            }
+        }
+    }
 
     eprintln!(
         "Loaded scene in {:.2}s: {} verts, {} tris, {} draws, {} GPU textures (stage {}/{}, car {}/{}, deform_meshes {}, animated_chars {})",
@@ -5633,7 +6232,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )));
                 let cam = Camera::from_preset(cli.camera, empty_scene.start_pose);
                 let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
-                save_png(out_path, cli.width, cli.height, &rgba)?;
+                save_screenshot_auto(out_path, cli.width, cli.height, &rgba)?;
                 eprintln!("Saved setup screen screenshot {}", out_path.display());
                 return Ok(());
             }
@@ -5794,7 +6393,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
             log_render_stats(&renderer);
-            save_png(out_path, cli.width, cli.height, &rgba)?;
+            save_screenshot_auto(out_path, cli.width, cli.height, &rgba)?;
             eprintln!("Saved replay screenshot {} (t={mid_t:.2}s)", out_path.display());
             return Ok(());
         }
@@ -6187,7 +6786,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let rgba = renderer.render_to_rgba8(cli.width, cli.height, &cam)?;
             log_render_stats(&renderer);
-            save_png(out_path, cli.width, cli.height, &rgba)?;
+            save_screenshot_auto(out_path, cli.width, cli.height, &rgba)?;
             eprintln!(
                 "Saved drive-test screenshot {} ({}x{})",
                 out_path.display(),
@@ -6235,7 +6834,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         let rgba = renderer.render_to_rgba8(cli.width, cli.height, &initial_cam)?;
         log_render_stats(&renderer);
-        save_png(out_path, cli.width, cli.height, &rgba)?;
+        save_screenshot_auto(out_path, cli.width, cli.height, &rgba)?;
         eprintln!(
             "Saved {} ({}x{}) in {:.2}s",
             out_path.display(),
@@ -6344,6 +6943,7 @@ fn run_window_app(
         apply_gear_settings_to_rig(rig_ref, initial_gear_settings);
     }
     input_mgr.set_ffb_autocenter(initial_ffb_autocenter);
+    let attract_enabled = cli.screenshot.is_none() && cli.drive_test_secs.is_none();
     let mut app = ViewerApp {
         cli,
         config_path,
@@ -6405,6 +7005,19 @@ fn run_window_app(
         impact_fade_alpha: 0.0,
         smoothed_fps: 60.0,
         music_banner: ReplayMusicBannerState::default(),
+        head_tracker: {
+            let ht_en = std::env::var("RBR_HEAD_TRACKING")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+            let port = std::env::var("RBR_OPENTRACK_PORT")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(head_tracking::DEFAULT_OPENTRACK_UDP_PORT);
+            head_tracking::HeadTrackerController::probe_if_enabled(ht_en, port)
+        },
+        attract_daemon: AttractDaemonState::new(attract_enabled),
+        screenshot_toast: None,
+        replay_tv_freelook: (0.0, 0.0),
+        replay_tv_last_cam_id: None,
     };
     if let Some(req) = initial_async {
         match req {
@@ -7097,6 +7710,32 @@ fn desired_backdrop_for_menu(
         ));
     }
 
+    if menu.active_tab == MenuTab::Rally && menu.rally_sub_page == RallySubPage::TrophyRoom {
+        // Retail Trophy Room 3D showcase (`RBR!0x005b4e60`, `0x005b4260`): use `Maps/track-5`
+        // when present on disk, otherwise reuse retail Podium `Maps/track-68_M` + `prize.arp`
+        // switching camera showcase angle per selected trophy wall (`0..8`).
+        let stage_stem = if game_root.join("Maps/track-5_M.lbs").is_file() {
+            "Maps/track-5_M"
+        } else if game_root.join("Maps/track-5.lbs").is_file() {
+            "Maps/track-5"
+        } else {
+            "Maps/track-68_M"
+        };
+        const WALL_EVENTS: [&str; 4] = ["first", "second", "third", "loser"];
+        let wall_event = WALL_EVENTS[menu.trophy_cabinet.wall_idx % WALL_EVENTS.len()];
+        return Some((
+            BackdropSceneKey {
+                kind: BackdropKind::Podium,
+                stage_stem: stage_stem.to_string(),
+                arp_rel_path: "sescenes/prize.arp".to_string(),
+                car_sgc: fallback_car,
+                tyre: TyreKind::Gravel,
+            },
+            "Driveline",
+            wall_event,
+        ));
+    }
+
     if menu.active_tab == MenuTab::Rally
         && menu.active_hotseat.is_none()
         && let Some(camp) = menu.active_campaign.as_ref()
@@ -7274,7 +7913,9 @@ fn resolve_camera_interior_flags(
         | DriveCameraMode::ChaseFar
         | DriveCameraMode::TracksideHero
         | DriveCameraMode::TracksideTv
-        | DriveCameraMode::FreeFly => return (false, false),
+        | DriveCameraMode::FreeFly
+        | DriveCameraMode::TopDown
+        | DriveCameraMode::DrivelineFlyIn => return (false, false),
     };
     let default_interior = matches!(cam_mode, DriveCameraMode::Cockpit | DriveCameraMode::Backseat);
     let interior_shell = active_def.map_or(default_interior, |d| !d.show_exterior);
@@ -7370,7 +8011,9 @@ fn drive_camera_mode_to_slot(mode: DriveCameraMode) -> &'static str {
         DriveCameraMode::Chase | DriveCameraMode::ChaseFar => "Cam_external",
         DriveCameraMode::TracksideHero
         | DriveCameraMode::TracksideTv
-        | DriveCameraMode::FreeFly => "Cam_internal",
+        | DriveCameraMode::FreeFly
+        | DriveCameraMode::TopDown
+        | DriveCameraMode::DrivelineFlyIn => "Cam_internal",
     }
 }
 
@@ -7828,6 +8471,11 @@ struct ViewerApp {
     impact_fade_alpha: f32,
     smoothed_fps: f32,
     music_banner: ReplayMusicBannerState,
+    head_tracker: head_tracking::HeadTrackerController,
+    attract_daemon: AttractDaemonState,
+    screenshot_toast: Option<(String, f32)>,
+    replay_tv_freelook: (f32, f32),
+    replay_tv_last_cam_id: Option<u32>,
 }
 
 /// Applies the transactional outcome of a `MenuCommand::LaunchDrive` build, committing the staged
@@ -8200,6 +8848,8 @@ impl ViewerApp {
         }
         self.camera.up = Vec3::Y;
         self.prev_cam_eye = None;
+        self.replay_tv_freelook = (0.0, 0.0);
+        self.replay_tv_last_cam_id = None;
         self.reset_mouse_drag();
     }
 
@@ -9057,6 +9707,16 @@ impl ViewerApp {
         };
         let dx = dx_phys as f32 * inv_scale;
         let dy = dy_phys as f32 * inv_scale;
+        if let Some(rrig) = self.replay_rig.as_ref()
+            && !rrig.director_active
+            && rrig.cam_mode == DriveCameraMode::TracksideTv
+            && rrig.last_tv_frame.is_some_and(|tv| !tv.is_car_cut())
+        {
+            self.replay_tv_freelook.0 = (self.replay_tv_freelook.0 + dx * 0.004).clamp(-1.2, 1.2);
+            self.replay_tv_freelook.1 =
+                (self.replay_tv_freelook.1 - dy * 0.004).clamp(-0.65, 0.65);
+            return;
+        }
         self.camera.near_plane = rbr_render::NEAR_PLANE;
         self.camera.yaw += dx * 0.004;
         self.camera.pitch = (self.camera.pitch - dy * 0.004).clamp(-1.45, 1.45);
@@ -11091,35 +11751,29 @@ impl ViewerApp {
         })
     }
 
-    fn capture_live_screenshot_png(&mut self) -> Option<PathBuf> {
-        let dir = self.cli.saves_dir.join("screenshots");
+    /// Captures a live screenshot from any screen (`[F11]` = retail 24-bit BMP `rbr_%03d.bmp`,
+    /// `[Shift+F11]` = PNG `rbr_%03d.png`; `RBR!0x004bfcd0`, `0x004bfea0`, `0x0044a954`).
+    fn capture_live_screenshot(&mut self, force_png: bool) -> Option<PathBuf> {
+        let dir = self.cli.saves_dir.join("Screenshots");
         if fs::create_dir_all(&dir).is_err() {
             return None;
         }
-        let ts_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
-        let out_path = dir.join(format!("rbr_{ts_ms}.png"));
+        let ext = if force_png { "png" } else { "bmp" };
+        let out_path = next_sequential_screenshot_path(&dir, ext);
         let renderer = self.renderer.as_mut()?;
+        // Clear toast before capturing so consecutive `[F11]` presses never burn toast text into the shot.
+        renderer.set_screenshot_toast(None);
         match renderer.render_to_rgba8(self.width.max(1), self.height.max(1), &self.camera) {
-            Ok(rgba) => match save_png(&out_path, self.width.max(1), self.height.max(1), &rgba) {
+            Ok(rgba) => match save_screenshot_auto(&out_path, self.width.max(1), self.height.max(1), &rgba) {
                 Ok(()) => {
                     let fname = out_path
                         .file_name()
                         .and_then(|s| s.to_str())
-                        .unwrap_or("screenshot.png");
+                        .unwrap_or(if force_png { "rbr_001.png" } else { "rbr_001.bmp" });
+                    let toast_msg = format!("{fname} written.");
+                    self.screenshot_toast = Some((toast_msg.clone(), 3.0));
+                    renderer.set_screenshot_toast(Some(toast_msg));
                     self.menu.status_message = Some(format!("SCREENSHOT SAVED: {fname}"));
-                    // Skip in-stage notice banner while paused so consecutive `[F11]` shots on a
-                    // frozen frame never burn `"SCREENSHOT"` into subsequent PNGs (`D1-5`).
-                    if !self.pause_menu_open
-                        && let Some(rig) = self.rig.as_mut()
-                    {
-                        rig.session.show_notice(
-                            "SCREENSHOT",
-                            format!("Saved screenshots/{fname}"),
-                            BannerKind::Split,
-                        );
-                    }
                     Some(out_path)
                 }
                 Err(err) => {
@@ -11131,6 +11785,99 @@ impl ViewerApp {
                 self.menu.status_message = Some(format!("SCREENSHOT FAILED: {err}"));
                 None
             }
+        }
+    }
+
+    /// Launches retail attract mode (`Ghosts/demo1.rpl` from loose or `ghosts.rbz`, `RBR!0x005452b0`).
+    fn try_launch_attract_demo(&mut self) -> bool {
+        let Some(bytes) =
+            read_game_asset_or_rbz(&self.cli.game_root, "Ghosts/demo1.rpl", "ghosts.rbz")
+        else {
+            self.attract_daemon.launch_failed = true;
+            return false;
+        };
+        let Ok(rpl) = RplReplayFile::parse(&bytes) else {
+            self.attract_daemon.launch_failed = true;
+            return false;
+        };
+        let mut rcli = sanitize_cli_for_menu_launch(&self.cli);
+        rcli.tv_cam = true;
+        let Ok(rec) = resimulate_rpl_to_recording_with_vfs(
+            &rcli,
+            &rpl,
+            "demo1",
+            Some(&self.vfs_cache),
+        ) else {
+            self.attract_daemon.launch_failed = true;
+            return false;
+        };
+        let cond = rec
+            .header
+            .stage_condition
+            .clone()
+            .unwrap_or_else(|| "dry".to_string());
+        match build_replay_scene_from_recording_prepared(
+            &rcli,
+            rec,
+            "DEMO",
+            &cond,
+            &self.asset_cache,
+            Some(&self.vfs_cache),
+            &mut |_, _| {},
+            None,
+        )
+        .map(|(s, p)| (s, p.map_audio(|spec| spec.map(DeferredStageAudioSpec::instantiate))))
+        {
+            Ok((new_scene, mut new_rrig)) => {
+                new_rrig.cam_mode = DriveCameraMode::TracksideTv;
+                new_rrig.show_hud = false;
+                new_rrig.clean_video = true;
+                new_rrig.virtual_mirror_enabled = false;
+                self.menu.open = false;
+                self.menu_audio = None;
+                self.pause_menu_open = false;
+                self.rig = None;
+                self.replay_rig = Some(new_rrig);
+                self.attract_daemon.start_active();
+                self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
+                self.reload_gpu_scene(new_scene);
+                self.keys_down.clear();
+                true
+            }
+            Err(_) => {
+                self.attract_daemon.launch_failed = true;
+                false
+            }
+        }
+    }
+
+    fn abort_attract_demo_to_menu(&mut self) {
+        self.attract_daemon.stop();
+        self.replay_rig = None;
+        self.menu.open = true;
+        self.keys_down.clear();
+        self.reset_mouse_drag();
+        self.reset_replay_scrub_drag();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_attract_overlay(None);
+        }
+        self.restore_menu_audio_if_idle();
+    }
+
+    /// Resolves restored retail per-player camera mode on stage launch (`RBR!0x005663e0`, `0x005a4e70`):
+    /// Rally School Lesson 5 (`lesson_idx == 4`) forces `Bonnet`, otherwise restores player slot 0's
+    /// persisted mode (`Chase`/`Bumper`/`Bonnet`/`Cockpit`).
+    fn restore_saved_drive_camera_mode(&self, rig: &mut DrivingRig) {
+        if self.cli.tv_cam || self.cli.free_cam {
+            return;
+        }
+        if matches!(self.menu.active_run_mode, ActiveRunMode::RallySchool { lesson_idx: 4 }) {
+            rig.cam_mode = DriveCameraMode::Bonnet;
+            return;
+        }
+        let saved_id = self.menu.restore_player_camera_mode(0);
+        if let Some(mode) = DriveCameraMode::from_retail_mode_id(saved_id) {
+            rig.cam_mode = mode;
         }
     }
 
@@ -11187,7 +11934,16 @@ impl ViewerApp {
                     .school_tracker
                     .as_ref()
                     .map(SchoolTriggerSession::hud_objective_prompt);
-                if let Some(rig) = &self.rig {
+                if let Some(rig) = self.rig.as_mut() {
+                    renderer.set_part2d_config(rig.part2d_config.clone());
+                    renderer.set_skidmark_table(rig.skidmark_table.clone());
+                    renderer.set_dls_stage_emitters(rig.dls_emitters.clone());
+                    if !rig.dls_start_anims_fired {
+                        for &nid in &rig.dls_start_anim_node_ids {
+                            let _ = renderer.trigger_animated_character_by_node_id(nid);
+                        }
+                        rig.dls_start_anims_fired = true;
+                    }
                     sync_renderer_to_sim_localized(
                         &mut renderer,
                         rig,
@@ -11627,6 +12383,12 @@ impl ViewerApp {
                 self.camera = Camera::from_preset(preset, scene.start_pose);
                 self.replay_rig = None;
                 self.rig = new_rig;
+                if from_menu_launch
+                    && let Some(mut r) = self.rig.take()
+                {
+                    self.restore_saved_drive_camera_mode(&mut r);
+                    self.rig = Some(r);
+                }
                 self.sync_rig_sim_rig_and_telemetry();
                 self.reset_school_tracker_if_active();
                 self.reload_gpu_scene(scene);
@@ -12235,6 +12997,10 @@ impl ViewerApp {
                     self.camera = Camera::from_preset(CameraPreset::Chase, new_scene.start_pose);
                     self.replay_rig = None;
                     self.rig = new_rig;
+                    if let Some(mut r) = self.rig.take() {
+                        self.restore_saved_drive_camera_mode(&mut r);
+                        self.rig = Some(r);
+                    }
                     self.sync_rig_sim_rig_and_telemetry();
                     self.reset_school_tracker_if_active();
                     self.reload_gpu_scene(new_scene);
@@ -12816,6 +13582,9 @@ impl ViewerApp {
             }
             rig.pb_submitted = false;
             rig.finish_frame_recorded = false;
+            rig.fly_in_dist_m = 0.0;
+            rig.dls_start_anims_fired = false;
+            rig.dls_end_anims_fired = false;
             rig.prev_gear_idx = rig.sim.state.gear_idx;
             rig.gear_shift_timer_s = 0.0;
             rig.prev_world_vel_render = None;
@@ -13031,6 +13800,9 @@ impl ViewerApp {
             );
             rig.pb_submitted = false;
             rig.finish_frame_recorded = false;
+            rig.fly_in_dist_m = 0.0;
+            rig.dls_start_anims_fired = false;
+            rig.dls_end_anims_fired = false;
             rig.recorder.truncate_to_time(rig.session.race_time_s);
             rig.practice_rewind.clear();
             rig.practice_rewind.push_immediate(cp.snapshot.clone());
@@ -13093,6 +13865,9 @@ impl ViewerApp {
             rig.sim.reset_to_pose(&rig.stage_collision, pos, fwd, true);
             rig.pb_submitted = false;
             rig.finish_frame_recorded = false;
+            rig.fly_in_dist_m = 0.0;
+            rig.dls_start_anims_fired = false;
+            rig.dls_end_anims_fired = false;
             rig.recorder.reset();
             if sector == PracticeSector::Start {
                 rig.recorder.mark_reset_to_start();
@@ -13123,9 +13898,21 @@ impl ViewerApp {
             let inst_fps = (1.0 / dt).clamp(1.0, 2000.0);
             self.smoothed_fps = self.smoothed_fps * 0.90 + inst_fps * 0.10;
         }
+        if let Some((_, rem_s)) = self.screenshot_toast.as_mut() {
+            if dt.is_finite() && dt > 0.0 {
+                *rem_s -= dt;
+            }
+            if *rem_s <= 0.0 {
+                self.screenshot_toast = None;
+            }
+        }
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_frame_dt(dt);
             renderer.set_fps_readout(Some(self.smoothed_fps));
+            renderer.set_screenshot_toast(self.screenshot_toast.as_ref().map(|(m, _)| m.clone()));
+            if !self.attract_daemon.active {
+                renderer.set_attract_overlay(None);
+            }
         }
         if self.poll_active_load() {
             return;
@@ -13222,6 +14009,15 @@ impl ViewerApp {
                 audio.set_music_mode(music_mode);
             }
             self.sync_school_audio_events();
+            let attract_eligible = self.menu.active_tab == MenuTab::SingleStage
+                && self.rig.is_none()
+                && self.replay_rig.is_none()
+                && !self.menu.is_capturing_input();
+            if self.attract_daemon.tick_menu_idle(dt, attract_eligible)
+                && self.try_launch_attract_demo()
+            {
+                return;
+            }
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.set_hud(None);
                 renderer.set_menu(Some(self.menu.to_overlay_state()));
@@ -13487,10 +14283,19 @@ impl ViewerApp {
                 // initial discontinuity so replay audio resets cleanly without wheel-spin spikes
                 // or false gear-shift clunks.
                 let wrapped = pose.wrapped || (pose.frame.time_s + 1e-4 < rrig.prev_replay_time_s);
+                if wrapped
+                    && self.attract_daemon.active
+                    && self.attract_daemon.replay_elapsed_s > 2.0
+                {
+                    self.abort_attract_demo_to_menu();
+                    return;
+                }
                 let discontinuity = wrapped || rrig.replay_just_seeked;
                 rrig.replay_just_seeked = false;
                 if discontinuity {
                     self.prev_cam_eye = None;
+                    self.replay_tv_freelook = (0.0, 0.0);
+                    self.replay_tv_last_cam_id = None;
                     rrig.smooth_cam_eye = Vec3::NAN;
                     rrig.smooth_cam_target = Vec3::NAN;
                     rrig.prev_replay_pos_r = None;
@@ -13627,7 +14432,7 @@ impl ViewerApp {
                     };
                     if let Some(override_mode) = tv_cut_mode {
                         let aspect = self.width as f32 / self.height.max(1) as f32;
-                        self.camera = compute_chase_camera_from_pose(
+                        let mut cam = compute_chase_camera_from_pose(
                             pose.body_render_mat,
                             pose.render_cog_pos,
                             pose.render_forward,
@@ -13640,22 +14445,40 @@ impl ViewerApp {
                             dt,
                         )
                         .with_near_plane(tv.near_clip);
+                        if override_mode == DriveCameraMode::Bumper
+                            && let Some(stage) = rrig.stage_collision.as_ref()
+                        {
+                            cam = apply_bumper_ground_clip_lift(cam, stage);
+                        }
+                        self.camera = cam;
                     } else {
+                        if self.replay_tv_last_cam_id != Some(tv.active_cam_id) {
+                            self.replay_tv_freelook = (0.0, 0.0);
+                            self.replay_tv_last_cam_id = Some(tv.active_cam_id);
+                        }
                         rrig.smooth_cam_eye = tv.eye_render;
                         rrig.smooth_cam_target = tv.target_render;
-                        self.camera = Camera::look_at_with_up(
+                        let mut tv_cam = Camera::look_at_with_up(
                             tv.eye_render,
                             tv.target_render,
                             tv.up_render,
                             tv.fov_deg,
                         )
                         .with_near_plane(tv.near_clip);
+                        tv_cam.yaw += self.replay_tv_freelook.0;
+                        tv_cam.pitch = (tv_cam.pitch + self.replay_tv_freelook.1).clamp(-1.45, 1.45);
+                        self.camera = tv_cam;
                     }
                 } else {
                     rrig.last_tv_frame = None;
-                    if rrig.cam_mode != DriveCameraMode::FreeFly {
+                    if rrig.cam_mode == DriveCameraMode::TopDown {
+                        self.camera = Camera::top_down_overview(
+                            pose.render_cog_pos,
+                            self.menu.camera_settings.radius_m,
+                        );
+                    } else if rrig.cam_mode != DriveCameraMode::FreeFly {
                         let aspect = self.width as f32 / self.height.max(1) as f32;
-                        self.camera = compute_chase_camera_from_pose(
+                        let mut cam = compute_chase_camera_from_pose(
                             pose.body_render_mat,
                             pose.render_cog_pos,
                             pose.render_forward,
@@ -13667,6 +14490,20 @@ impl ViewerApp {
                             &mut rrig.smooth_cam_target,
                             dt,
                         );
+                        if rrig.cam_mode == DriveCameraMode::Bumper
+                            && let Some(stage) = rrig.stage_collision.as_ref()
+                        {
+                            cam = apply_bumper_ground_clip_lift(cam, stage);
+                        }
+                        let head_pose = self.head_tracker.poll();
+                        cam = apply_interior_passenger_and_head_pose(
+                            cam,
+                            pose.body_render_mat,
+                            rrig.cam_mode,
+                            Vec3::ZERO,
+                            head_pose,
+                        );
+                        self.camera = cam;
                     }
                 }
 
@@ -13914,6 +14751,12 @@ impl ViewerApp {
                     self.music_banner.step(dt)
                 };
                 if let Some(renderer) = self.renderer.as_mut() {
+                    if self.attract_daemon.active {
+                        let demo_title = self.menu.tr_ui("A_DEMO", "DEMO");
+                        let prompt_text = self.menu.tr_ui("A_PRESS_PC", "PRESS ANY KEY TO CONTINUE");
+                        let ov = self.attract_daemon.tick_active(dt, demo_title, prompt_text);
+                        renderer.set_attract_overlay(Some(ov));
+                    }
                     renderer.set_replay_music_banner(banner_overlay);
                     let dt_precip = if rrig.player.paused {
                         0.0
@@ -14089,6 +14932,8 @@ impl ViewerApp {
                 rig.smooth_cam_eye = Vec3::NAN;
                 rig.smooth_cam_target = Vec3::NAN;
                 self.prev_cam_eye = None;
+                self.menu
+                    .save_player_camera_mode(0, rig.cam_mode.retail_mode_id());
             }
             if pad_actions.toggle_auto_shift {
                 rig.auto_shift = !rig.auto_shift;
@@ -14621,14 +15466,20 @@ impl ViewerApp {
                 if !rig.session.outside_assistance_flip_active {
                     renderer.hide_car_flip();
                 }
-                // Sync Rescue Helicopter 3D rig (`SGS/rescuechopper.sgs`, `RBR!0x0049bc90`).
+                // Sync Rescue Helicopter 3D rig (`SGS/rescuechopper.sgs`, `RBR!0x0049bc90` / `0x0049bed0`):
+                // anchor at nearest driveline point (`+10.0 m` above terrain, falling back to car pos).
                 if rig.session.is_rescue_helicopter_active() {
-                    let car_p = rig.sim.state.cog_pos_phys;
+                    let anchor_base_p = rig
+                        .session
+                        .driveline
+                        .sample_at_distance(rig.session.projection.distance_m)
+                        .map_or(rig.sim.state.cog_pos_phys, |(p, _)| p);
                     let gy = rig
                         .stage_collision
-                        .ground_below(car_p.x, car_p.y, car_p.z + 2.0)
-                        .map_or(car_p.z, |g| g.position.z);
-                    let anchor_r = phys_to_render(Vec3::new(car_p.x, car_p.y, gy + 10.0));
+                        .ground_below(anchor_base_p.x, anchor_base_p.y, anchor_base_p.z + 2.0)
+                        .map_or(anchor_base_p.z, |g| g.position.z);
+                    let anchor_r =
+                        phys_to_render(Vec3::new(anchor_base_p.x, anchor_base_p.y, gy + 10.0));
                     renderer.set_rescue_helicopter_state(
                         true,
                         rig.session.rescue_heli_elapsed_s,
@@ -14679,6 +15530,30 @@ impl ViewerApp {
                             .map_or(fallback_y, |g| g.position.z)
                     });
                 }
+                // Step retail `CWeatherDaemon` dynamic wind gusts & precipitation drift (`0x004a9a20`).
+                rig.weather_daemon.step(drive_dt);
+                let live_wind_r = Vec3::from(rig.weather_daemon.current_wind_render());
+                renderer.set_wind_render(live_wind_r);
+                renderer.set_passenger_gforce_vf(Some((
+                    rig.sim.state.passenger_torso_pos_vf,
+                    rig.sim.state.passenger_head_pos_vf,
+                )));
+                // Fire DLS Section-9 `start_animation*` once on stage start and `end_animation*`
+                // once on finish crossing (`RBR!0x005fe890`, `0x00443d00`).
+                if !rig.dls_start_anims_fired {
+                    for &nid in &rig.dls_start_anim_node_ids {
+                        let _ = renderer.trigger_animated_character_by_node_id(nid);
+                    }
+                    rig.dls_start_anims_fired = true;
+                }
+                if !rig.dls_end_anims_fired
+                    && matches!(rig.session.phase, StagePhase::Finished(_))
+                {
+                    for &nid in &rig.dls_end_anim_node_ids {
+                        let _ = renderer.trigger_animated_character_by_node_id(nid);
+                    }
+                    rig.dls_end_anims_fired = true;
+                }
                 // Step dynamic tearing `.fnc` cloth (`NStickSystem`, `RBR!0x00602240`) against car OBB.
                 if drive_dt > 0.0 {
                     let body_r = rig.sim.state.render_body_matrix();
@@ -14689,14 +15564,38 @@ impl ViewerApp {
                         half_extents: Vec3::new(0.88, 0.65, 2.05),
                         vel_render: phys_to_render(rig.sim.state.linear_vel_phys),
                     };
-                    let wind_r = Vec3::new(
+                    let fallback_wind_r = Vec3::new(
                         0.6 + 1.8 * rig.weather_preset.precipitation_intensity,
                         0.0,
                         0.35 + 1.0 * rig.weather_preset.precipitation_intensity,
                     );
+                    let wind_r = if live_wind_r.length_squared() > 1e-4 {
+                        live_wind_r
+                    } else {
+                        fallback_wind_r
+                    };
                     renderer.update_fence_cloth(drive_dt, Some(&car_collider), wind_r);
                 }
                 renderer.update_effects(&wheel_fx, drive_dt);
+                {
+                    let cam_fwd = self.camera.forward();
+                    let cam_fwd_xz = Vec3::new(cam_fwd.x, 0.0, cam_fwd.z).normalize_or(Vec3::Z);
+                    renderer.step_dls_stage_emitters(self.camera.eye, cam_fwd_xz, drive_dt);
+                }
+                {
+                    let st = &rig.sim.state;
+                    let body_r = st.render_body_matrix();
+                    let car_fwd_r = (-body_r.z_axis.truncate()).normalize_or(Vec3::NEG_Z);
+                    let hl_l = body_r.transform_point3(Vec3::new(0.65, 0.62, -2.05));
+                    let hl_r = body_r.transform_point3(Vec3::new(-0.65, 0.62, -2.05));
+                    renderer.set_headlight_beams(
+                        st.headlights_on && st.damage.electrical_intact,
+                        hl_l,
+                        car_fwd_r,
+                        hl_r,
+                        car_fwd_r,
+                    );
+                }
                 {
                     let st = &rig.sim.state;
                     let body_r = st.render_body_matrix();
@@ -14805,11 +15704,52 @@ impl ViewerApp {
                     drive_dt,
                     phys_to_render(rig.sim.state.linear_vel_phys),
                 );
+                let live_precip = if rig.weather_preset.precipitation_intensity > 0.01 {
+                    rig.weather_daemon
+                        .precip_intensity_01()
+                        .max(rig.weather_preset.precipitation_intensity * 0.25)
+                } else {
+                    rig.weather_preset.precipitation_intensity
+                };
+                let lens_active =
+                    matches!(rig.cam_mode, DriveCameraMode::Bonnet | DriveCameraMode::Bumper);
+                let lens_dirt_rate = if lens_active {
+                    let ch_dirt = &rig.part2d_config.channels[8];
+                    let car_vel_r = phys_to_render(rig.sim.state.linear_vel_phys);
+                    let cam_pos_r = self.camera.eye;
+                    let cam_fwd_r = self.camera.forward();
+                    let wet_scale = (rig.weather_preset.wetness.max(live_precip)).clamp(0.0, 1.0);
+                    let mut max_rate = 0.0f32;
+                    for w in &rig.sim.state.wheels {
+                        if !w.grounded {
+                            continue;
+                        }
+                        let w_pos_r = phys_to_render(w.contact_point_phys);
+                        let slip_mag = 1.0
+                            + w.slip_ratio.abs() * 4.0
+                            + (rig.sim.state.forward_speed_mps.abs() * 0.15);
+                        let r = eval_camera_lens_dirt_rate(
+                            wet_scale,
+                            w_pos_r,
+                            car_vel_r,
+                            slip_mag,
+                            cam_pos_r,
+                            cam_fwd_r,
+                            ch_dirt.min_emit_delay_s,
+                            ch_dirt.max_emit_delay_s,
+                        );
+                        max_rate = max_rate.max(r);
+                    }
+                    max_rate
+                } else {
+                    0.0
+                };
+                renderer.set_windscreen_camera_lens(lens_active, lens_dirt_rate);
                 renderer.update_windscreen(
                     drive_dt,
                     WindscreenOverlayInput {
-                        visible: live_cam_view.show_windscreen,
-                        precip_intensity: rig.weather_preset.precipitation_intensity,
+                        visible: live_cam_view.show_windscreen || lens_active,
+                        precip_intensity: live_precip,
                         is_snow: rig.weather_preset.kind.is_snow(),
                         speed_mps: rig.sim.state.forward_speed_mps,
                         water_depth_m: rig.sim.state.water_depth_m,
@@ -14818,6 +15758,42 @@ impl ViewerApp {
                         crack_damage: rig.sim.state.damage.windshield_damage,
                     },
                 );
+                // 3D in-world floating pacenote billboards (`RBR!0x00576680`, `0x00574440`),
+                // rendered on existing `&self.transparent_pipeline` (`0` new GPU pipelines).
+                let show_3d_pn = (self.menu.hud_config.show_3d_pacenotes
+                    || matches!(
+                        self.menu.active_run_mode,
+                        ActiveRunMode::RallySchool { lesson_idx: 4 }
+                    ))
+                    && self.pacenote_editor.is_none();
+                if show_3d_pn {
+                    let car_dist = rig.session.projection.distance_m;
+                    let upcoming = rig.session.pacenotes.upcoming_3d_notes(car_dist, 4);
+                    let mut bb_inputs = Vec::with_capacity(upcoming.len());
+                    for note in upcoming {
+                        if let Some((dl_p, _)) =
+                            rig.session.driveline.sample_at_distance(note.distance_m)
+                        {
+                            let hit = rig
+                                .stage_collision
+                                .raycast_segment(dl_p + Vec3::Z * 10.0, dl_p - Vec3::Z * 10.0);
+                            let (ground_p, ground_hit) = match hit {
+                                Some(h) => (h.position, true),
+                                None => (dl_p, false),
+                            };
+                            bb_inputs.push(PacenoteBillboardInput {
+                                stable_key: note.stable_key,
+                                note_id: note.note_id,
+                                distance_m: note.distance_m,
+                                ground_pos_render: phys_to_render(ground_p),
+                                ground_hit,
+                            });
+                        }
+                    }
+                    renderer.set_3d_pacenote_billboards(&bb_inputs, car_dist, self.camera.forward());
+                } else {
+                    renderer.set_3d_pacenote_billboards(&[], 0.0, self.camera.forward());
+                }
             }
 
             let mut needs_free_cam = false;
@@ -14932,6 +15908,33 @@ impl ViewerApp {
                     )
                     .with_near_plane(tv.near_clip);
                 }
+            } else if rig.cam_mode == DriveCameraMode::DrivelineFlyIn {
+                // Retail Mode 11 Driveline Intro Fly-In (`RBR!0x00488690`): advances along driveline
+                // at `20.0 m/s` and auto-hands off to Chase once within `cam_radius` of the car.
+                let car_pos_r = rig.sim.state.render_cog_pos();
+                let cam_rad = self.menu.camera_settings.radius_m.clamp(3.0, 7.0);
+                rig.fly_in_dist_m = (rig.fly_in_dist_m + drive_dt * 20.0)
+                    .min(rig.session.driveline.total_length_m());
+                let sample_p = rig
+                    .session
+                    .driveline
+                    .sample_at_distance(rig.fly_in_dist_m)
+                    .map_or(rig.sim.state.cog_pos_phys, |(p, _)| p);
+                let eye_r = phys_to_render(sample_p);
+                let cam = Camera::driveline_fly_in(
+                    eye_r,
+                    car_pos_r,
+                    self.menu.camera_settings.aim_y_offset_m(),
+                    self.menu.camera_settings.fov_deg,
+                );
+                self.camera = cam;
+                if (rig.fly_in_dist_m > 1.0 && eye_r.distance(car_pos_r) <= cam_rad)
+                    || rig.fly_in_dist_m >= rig.session.driveline.total_length_m() - 0.5
+                {
+                    rig.cam_mode = DriveCameraMode::Chase;
+                    rig.smooth_cam_eye = Vec3::NAN;
+                    rig.smooth_cam_target = Vec3::NAN;
+                }
             } else if rig.cam_mode != DriveCameraMode::FreeFly {
                 let aspect = self.width as f32 / self.height.max(1) as f32;
                 let countdown_rem = match rig.session.phase {
@@ -14944,7 +15947,7 @@ impl ViewerApp {
                 } else {
                     rig.chase_cam.look_back_yaw_rad = 0.0;
                 }
-                self.camera = compute_chase_camera_with_stage_and_settings(
+                let mut cam = compute_chase_camera_with_stage_and_settings(
                     &rig.sim,
                     &rig.stage_collision,
                     &mut rig.chase_cam,
@@ -14958,6 +15961,33 @@ impl ViewerApp {
                     drive_dt,
                     Some(&self.menu.camera_settings),
                 );
+                let head_pose = self.head_tracker.poll();
+                cam = apply_interior_passenger_and_head_pose(
+                    cam,
+                    rig.sim.state.render_body_matrix(),
+                    rig.cam_mode,
+                    rig.sim.state.passenger_head_pos_vf,
+                    head_pose,
+                );
+                // Retail Rally School preview cutout framing (`RBR!0x00486af0`): shift view
+                // smoothly into the upper-right cutout when a school briefing banner is active.
+                if self.school_tracker.is_some()
+                    && matches!(rig.session.phase, StagePhase::Countdown { .. })
+                    && rig.cam_mode == DriveCameraMode::TracksideHero
+                {
+                    cam = cam.apply_viewport_cutout_offset([0.28, 0.08, 0.68, 0.68], aspect);
+                }
+                if rig.has_redbull_cam
+                    && self.school_tracker.is_some()
+                    && matches!(rig.session.phase, StagePhase::Finished(_))
+                {
+                    let car_pos_r = rig.sim.state.render_cog_pos();
+                    let orbit = (rig.session.race_time_s * 0.45).rem_euclid(std::f32::consts::TAU);
+                    let eye = car_pos_r
+                        + Vec3::new(orbit.cos() * 6.5, 2.4, orbit.sin() * 6.5);
+                    cam = Camera::look_at(eye, car_pos_r + Vec3::Y * 0.6, 52.0);
+                }
+                self.camera = cam;
                 if pad_actions.look_back_held
                     && !matches!(rig.cam_mode, DriveCameraMode::Chase | DriveCameraMode::ChaseFar)
                 {
@@ -15271,11 +16301,28 @@ impl ViewerApp {
     ) -> bool {
         match state {
             ElementState::Pressed => {
+                if !repeat && self.attract_daemon.on_user_input(code == KeyCode::Escape) {
+                    self.abort_attract_demo_to_menu();
+                    return false;
+                }
                 if self.active_load.is_some() {
                     if !repeat && code == KeyCode::Escape {
                         self.play_ui_sfx(UiSfxKind::Back);
                         self.cancel_active_load();
                     }
+                    return false;
+                }
+                // Global instant screenshot capture (`[F11]` = retail 24-bit BMP `rbr_%03d.bmp`,
+                // `[Shift+F11]` = PNG `rbr_%03d.png`; works everywhere including Menus, Setup,
+                // Driving, Replay, and Pause Freeze; skipped only while capturing a key rebind).
+                if !repeat
+                    && code == KeyCode::F11
+                    && !(self.menu.open && self.menu.is_capturing_input())
+                {
+                    let shift_held = self.modifiers.shift_key()
+                        || self.keys_down.contains(&KeyCode::ShiftLeft)
+                        || self.keys_down.contains(&KeyCode::ShiftRight);
+                    let _ = self.capture_live_screenshot(shift_held);
                     return false;
                 }
                 if self.setup_overlay.is_some() {
@@ -15297,12 +16344,6 @@ impl ViewerApp {
                     }
                     let cmd = self.menu.handle_key(code, can_resume);
                     return self.execute_menu_command_headless(cmd);
-                }
-
-                // Instant PNG screenshot capture (`[F11]` — works in Driving, Replay, and Pause Freeze).
-                if !repeat && code == KeyCode::F11 {
-                    let _ = self.capture_live_screenshot_png();
-                    return false;
                 }
 
                 // In-Stage Pause Menu / Clean Freeze modal keyboard navigation (`D1-5`).
@@ -15782,12 +16823,22 @@ impl ViewerApp {
                             return false;
                         }
                         if self.input_mgr.matches_action(BindAction::CycleCamera, code) {
+                            let shift_held = self.modifiers.shift_key()
+                                || self.keys_down.contains(&KeyCode::ShiftLeft)
+                                || self.keys_down.contains(&KeyCode::ShiftRight);
                             self.active_custom_camera = None;
                             if let Some(rig) = self.rig.as_mut() {
-                                rig.cam_mode = rig.cam_mode.next();
+                                rig.cam_mode = if shift_held {
+                                    rig.fly_in_dist_m = 0.0;
+                                    rig.cam_mode.next_extended()
+                                } else {
+                                    rig.cam_mode.next()
+                                };
                                 rig.smooth_cam_eye = Vec3::NAN;
                                 rig.smooth_cam_target = Vec3::NAN;
                                 self.prev_cam_eye = None;
+                                self.menu
+                                    .save_player_camera_mode(0, rig.cam_mode.retail_mode_id());
                             }
                             return false;
                         }
@@ -16438,6 +17489,10 @@ impl ApplicationHandler for ViewerApp {
                     self.handle_replay_mouse_release_headless();
                 }
                 if state == ElementState::Pressed {
+                    if self.attract_daemon.on_user_input(false) {
+                        self.abort_attract_demo_to_menu();
+                        return;
+                    }
                     let (mx, my) = self.mouse_pos;
                     if self.menu.open {
                         let overlay = self.menu.to_overlay_state();
@@ -21391,6 +22446,11 @@ mod tests {
             impact_fade_alpha: 0.0,
             smoothed_fps: 60.0,
             music_banner: super::ReplayMusicBannerState::default(),
+            head_tracker: crate::head_tracking::HeadTrackerController::disabled(),
+            attract_daemon: super::AttractDaemonState::new(false),
+            screenshot_toast: None,
+            replay_tv_freelook: (0.0, 0.0),
+            replay_tv_last_cam_id: None,
         }
     }
 
@@ -23585,6 +24645,9 @@ mod tests {
             rig.stage_spec = "RX_CONTENT/Tracks/SyntheticBTB".to_string();
             rig.pb_submitted = false;
             rig.finish_frame_recorded = false;
+            rig.fly_in_dist_m = 0.0;
+            rig.dls_start_anims_fired = false;
+            rig.dls_end_anims_fired = false;
             rig.session.reset();
             rig.session.race_time_s = 40.0;
             let _ = rig.session.finish_now();
@@ -29457,6 +30520,11 @@ mod tests {
             impact_fade_alpha: 0.0,
             smoothed_fps: 60.0,
             music_banner: super::ReplayMusicBannerState::default(),
+            head_tracker: crate::head_tracking::HeadTrackerController::disabled(),
+            attract_daemon: super::AttractDaemonState::new(false),
+            screenshot_toast: None,
+            replay_tv_freelook: (0.0, 0.0),
+            replay_tv_last_cam_id: None,
         };
 
         // 2. Simulate drag hover -> drop of subfolder (`Maps/`) -> auto-unwraps to `out/rbr_game`.
@@ -32533,5 +33601,201 @@ output_dir = \"/tmp/rbr; telemetry 日本語\"
             assert!(rig.sim.powertrain.gear_protection);
         }
         let _ = std::fs::remove_dir_all(&tmp_saves);
+    }
+
+    #[test]
+    fn stage1d_b4_bmp_encoder_sequential_screenshots_and_attract_daemon() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rbr_b4_bmp_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Verify 24-bit BMP header + 4-byte padded row stride + bottom-up BGR layout on odd 3x2 image.
+        let w = 3u32;
+        let h = 2u32;
+        // Row 0 (top): Red, Green, Blue; Row 1 (bottom): White, Black, Yellow
+        let rgba: [u8; 24] = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, // top row
+            255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 0, 255, // bottom row
+        ];
+        let p1 = super::next_sequential_screenshot_path(&tmp_dir, "bmp");
+        assert!(p1.ends_with("rbr_001.bmp"));
+        super::save_bmp_rgb24(&p1, w, h, &rgba).expect("write 3x2 bmp");
+        let bytes = std::fs::read(&p1).unwrap();
+        // row_unpadded = 9 -> stride = 12 -> 2 rows = 24 bytes + 54 header = 78 bytes
+        assert_eq!(bytes.len(), 78);
+        assert_eq!(&bytes[0..2], b"BM");
+        assert_eq!(u32::from_le_bytes(bytes[2..6].try_into().unwrap()), 78);
+        assert_eq!(u32::from_le_bytes(bytes[10..14].try_into().unwrap()), 54);
+        assert_eq!(u16::from_le_bytes(bytes[28..30].try_into().unwrap()), 24);
+        // First stored row is bottom row (White, Black, Yellow in BGR) + 3 padding bytes
+        assert_eq!(&bytes[54..63], &[255, 255, 255, 0, 0, 0, 0, 255, 255]);
+        assert_eq!(&bytes[63..66], &[0, 0, 0]);
+        // Second stored row is top row (Red -> BGR(0,0,255), Green -> (0,255,0), Blue -> (255,0,0))
+        assert_eq!(&bytes[66..75], &[0, 0, 255, 0, 255, 0, 255, 0, 0]);
+
+        let p2 = super::next_sequential_screenshot_path(&tmp_dir, "bmp");
+        assert!(p2.ends_with("rbr_002.bmp"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 2. Verify AttractDaemonState 40.0 s idle threshold, 0.5 s grace window, Esc immediate abort,
+        //    and 0.01..=0.99 ±0.5/s alpha pulse (`RBR!0x005452b0` / `0x00544e70`).
+        let mut att = super::AttractDaemonState::new(true);
+        assert!(!att.tick_menu_idle(39.9, true));
+        assert!(att.tick_menu_idle(0.15, true));
+        att.start_active();
+        let ov1 = att.tick_active(0.2, "DEMO".into(), "PRESS ANY KEY".into());
+        assert!((ov1.alpha_01 - 0.6).abs() < 1e-4);
+        // Non-Esc input within 0.5 s grace window does NOT abort
+        assert!(!att.on_user_input(false));
+        assert!(att.active);
+        // Escape aborts immediately even within 0.5 s
+        assert!(att.on_user_input(true));
+        assert!(!att.active);
+        // Non-Esc input past 0.5 s aborts cleanly
+        att.start_active();
+        let ov2 = att.tick_active(1.2, "DEMO".into(), "PRESS ANY KEY".into());
+        assert!((ov2.alpha_01 - 0.99).abs() < 1e-4);
+        let ov3 = att.tick_active(0.5, "DEMO".into(), "PRESS ANY KEY".into());
+        assert!(ov3.alpha_01 < ov2.alpha_01, "alpha must bounce back downward from 0.99");
+        assert!(att.on_user_input(false));
+        assert!(!att.active);
+    }
+
+    #[test]
+    fn stage1d_b4_camera_bumper_lift_passenger_head_tracking_heli_fallback_and_trophy_backdrop() {
+        // 1. Bumper camera ground-clip lift (`RBR!0x00485760`): real `track-41_M` `.col` road surface.
+        let root = std::path::PathBuf::from("../../out/rbr_game");
+        if root.is_dir() {
+            let surfaces = rbr_physics::SurfaceDatabase::load_from_game_root(&root)
+                .expect("load surface db");
+            let stage = rbr_physics::StageCollision::load_stage(
+                &root.join("Maps/track-41_M"),
+                "dry",
+                "normal",
+                surfaces,
+            )
+            .expect("load track-41_M collision");
+            let dl_real = rbr_gameplay::DrivelineTrack::load_for_stage(&root.join("Maps/track-41_M"));
+            let (pt_p, _) = dl_real.sample_at_distance(50.0).expect("track-41 driveline sample");
+            let gnd = stage
+                .ground_below(pt_p.x, pt_p.y, pt_p.z + 5.0)
+                .expect("ground below track-41 driveline");
+            let road_r = rbr_physics::phys_to_render(gnd.position);
+            // Eye only 0.08 m above real road terrain (below `near + 0.2 = 0.30 m`) must lift!
+            let low_eye = road_r + glam::Vec3::Y * 0.08;
+            let low_cam = rbr_render::Camera::look_at(
+                low_eye,
+                low_eye + glam::Vec3::NEG_Z * 10.0,
+                74.0,
+            )
+            .with_near_plane(0.10);
+            let lifted = super::apply_bumper_ground_clip_lift(low_cam, &stage);
+            assert!(
+                lifted.eye.y >= road_r.y + 0.18,
+                "bumper cam 0.08 m over road must lift to >= near+0.1 (0.20 m), got delta={}",
+                lifted.eye.y - road_r.y
+            );
+            // Eye safely high (+1.5 m above road) must remain untouched.
+            let high_eye = road_r + glam::Vec3::Y * 1.5;
+            let high_cam = rbr_render::Camera::look_at(
+                high_eye,
+                high_eye + glam::Vec3::NEG_Z * 10.0,
+                74.0,
+            )
+            .with_near_plane(0.10);
+            let same = super::apply_bumper_ground_clip_lift(high_cam, &stage);
+            assert!((same.eye.y - high_eye.y).abs() < 1e-5);
+        }
+
+        // 2. Cockpit passenger G-force displacement (`0x00485299`) + TrackIR yaw (`0x004852de`).
+        let base_cam = rbr_render::Camera::look_at(
+            glam::Vec3::new(0.0, 1.0, 0.0),
+            glam::Vec3::new(0.0, 1.0, -10.0),
+            72.0,
+        );
+        let pose = crate::head_tracking::HeadPose {
+            yaw_rad: 20.0f32.to_radians(),
+            pitch_rad: 5.0f32.to_radians(),
+            roll_rad: 0.0,
+            translation_m: [0.0; 3],
+        };
+        let shifted = super::apply_interior_passenger_and_head_pose(
+            base_cam,
+            glam::Mat4::IDENTITY,
+            super::DriveCameraMode::Cockpit,
+            glam::Vec3::new(0.05, 0.0, 0.03),
+            pose,
+        );
+        assert!((shifted.eye.x - 0.05).abs() < 1e-5);
+        assert!((shifted.eye.y - 1.03).abs() < 1e-5);
+        assert!(
+            shifted.forward().dot(base_cam.forward()) < 0.98,
+            "head-tracking yaw/pitch must rotate interior camera forward"
+        );
+
+        // 3. Rescue helicopter fallback curve (`0x0049c2e0`): approach -> hover -> depart.
+        let dl = rbr_gameplay::DrivelineTrack::from_samples(vec![
+            rbr_gameplay::DrivelineSample {
+                position: glam::Vec3::new(0.0, 0.0, 0.0),
+                tangent: glam::Vec3::NEG_Y,
+                distance_m: 0.0,
+            },
+            rbr_gameplay::DrivelineSample {
+                position: glam::Vec3::new(0.0, -250.0, 0.0),
+                tangent: glam::Vec3::NEG_Y,
+                distance_m: 250.0,
+            },
+            rbr_gameplay::DrivelineSample {
+                position: glam::Vec3::new(0.0, -500.0, 0.0),
+                tangent: glam::Vec3::NEG_Y,
+                distance_m: 500.0,
+            },
+        ]);
+        let p_start = super::eval_rescue_heli_fallback_pos(0.0, 250.0, 1.0, 2.0, &dl);
+        let p_hover = super::eval_rescue_heli_fallback_pos(12.0, 250.0, 1.0, 2.0, &dl);
+        let p_depart = super::eval_rescue_heli_fallback_pos(24.0, 250.0, 1.0, 2.0, &dl);
+        assert!(p_start.y > p_hover.y + 15.0, "heli must descend from 35 m to ~10 m hover");
+        assert!(p_depart.y > p_hover.y + 20.0, "heli must climb back out on depart");
+
+        // 4. Trophy Room backdrop routing + retail camera mode ID mapping.
+        if root.is_dir() {
+            let tmp_saves = std::env::temp_dir().join(format!(
+                "rbr_b4_trophy_bd_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_saves);
+            let mut menu = super::LauncherMenu::new(
+                &root,
+                tmp_saves.clone(),
+                None,
+                None,
+                "dry",
+                false,
+                true,
+            );
+            menu.active_tab = super::MenuTab::Rally;
+            menu.rally_sub_page = crate::menu::RallySubPage::TrophyRoom;
+            menu.trophy_cabinet.wall_idx = 0;
+            let (k0, set0, ev0) =
+                super::desired_backdrop_for_menu(&root, &menu).expect("trophy backdrop");
+            assert_eq!(k0.kind, super::BackdropKind::Podium);
+            assert_eq!(set0, "Driveline");
+            assert_eq!(ev0, "first");
+            menu.trophy_cabinet.wall_idx = 1;
+            let (_, _, ev1) =
+                super::desired_backdrop_for_menu(&root, &menu).expect("trophy backdrop wall 1");
+            assert_eq!(ev1, "second");
+            let _ = std::fs::remove_dir_all(&tmp_saves);
+        }
+        assert_eq!(super::DriveCameraMode::FreeFly.index(), 8);
+        assert_eq!(super::DriveCameraMode::TopDown.retail_mode_id(), 9);
+        assert_eq!(super::DriveCameraMode::DrivelineFlyIn.retail_mode_id(), 11);
+        assert_eq!(
+            super::DriveCameraMode::from_retail_mode_id(4),
+            Some(super::DriveCameraMode::Bonnet)
+        );
     }
 }
