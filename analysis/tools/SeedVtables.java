@@ -26,10 +26,15 @@ import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.InstructionIterator;
 import ghidra.program.model.listing.Listing;
+import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
+import ghidra.program.model.pcode.JumpTable;
+import ghidra.program.model.reloc.RelocationTable;
+import ghidra.program.model.symbol.RefType;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.ReferenceIterator;
 import ghidra.program.model.symbol.ReferenceManager;
+import ghidra.program.model.symbol.SourceType;
 
 public class SeedVtables extends GhidraScript {
 
@@ -66,14 +71,45 @@ public class SeedVtables extends GhidraScript {
         return false;
     }
 
+    private boolean isKnownNoReturnName(String name) {
+        if (name == null) {
+            return false;
+        }
+        String n = name.toLowerCase();
+        return n.contains("invoke_watson")
+                || n.contains("report_gsfailure")
+                || n.contains("cxxthrowexception")
+                || n.contains("xbad_alloc")
+                || n.equals("exit")
+                || n.equals("_exit")
+                || n.equals("__exit")
+                || n.equals("quick_exit")
+                || n.equals("abort")
+                || n.equals("_abort")
+                || n.equals("terminate")
+                || n.equals("longjmp")
+                || n.equals("_longjmp")
+                || n.contains("exitprocess")
+                || n.contains("terminateprocess")
+                || n.contains("fatalexit");
+    }
+
     private boolean isFalseNoReturn(Function fn, Listing listing) {
+        if (isKnownNoReturnName(fn.getName())) {
+            return false;
+        }
         if (isKnownReturningName(fn.getName())) {
             return true;
         }
         if (fn.isThunk()) {
             Function target = fn.getThunkedFunction(true);
-            if (target != null && (isKnownReturningName(target.getName()) || !target.hasNoReturn())) {
-                return true;
+            if (target != null) {
+                if (isKnownNoReturnName(target.getName())) {
+                    return false;
+                }
+                if (isKnownReturningName(target.getName()) || !target.hasNoReturn()) {
+                    return true;
+                }
             }
         }
         return bodyHasReturn(fn, listing);
@@ -238,6 +274,162 @@ public class SeedVtables extends GhidraScript {
         return created;
     }
 
+    private static class SwitchCandidate {
+        final Address fnEntry;
+        final Address jmpAddr;
+        final long tblVa;
+
+        SwitchCandidate(Address fnEntry, Address jmpAddr, long tblVa) {
+            this.fnEntry = fnEntry;
+            this.jmpAddr = jmpAddr;
+            this.tblVa = tblVa;
+        }
+    }
+
+    /**
+     * Resolve 32-bit x86 inline `.text` switch jump tables (`jmp dword ptr [4*reg + disp32]`,
+     * opcode `FF 24 <sib> <disp32>` with `(sib & 0xC7) == 0x85`) whose entries are verified PE
+     * `.reloc` pointers, adding `COMPUTED_JUMP` refs, `JumpTable` overrides for clean decompiler
+     * C output, and expanding the owning function's body so hidden case callees become reachable.
+     */
+    private int[] resolveRelocSwitchTables(FunctionManager fm, Listing listing, AddressSpace ram) throws Exception {
+        if (currentProgram.getDefaultPointerSize() != 4) {
+            return new int[] { 0, 0 };
+        }
+        RelocationTable relocTab = currentProgram.getRelocationTable();
+        if (relocTab == null || relocTab.getSize() == 0) {
+            return new int[] { 0, 0 };
+        }
+        Memory mem = currentProgram.getMemory();
+        ReferenceManager refMgr = currentProgram.getReferenceManager();
+
+        Set<Long> allTableBases = new HashSet<>();
+        List<SwitchCandidate> candidates = new ArrayList<>();
+        FunctionIterator fit = fm.getFunctions(true);
+        while (fit.hasNext() && !monitor.isCancelled()) {
+            Function fn = fit.next();
+            if (fn.isExternal()) {
+                continue;
+            }
+            InstructionIterator iit = listing.getInstructions(fn.getBody(), true);
+            while (iit.hasNext()) {
+                Instruction ins = iit.next();
+                if (!"JMP".equals(ins.getMnemonicString()) || ins.getLength() != 7) {
+                    continue;
+                }
+                byte[] b = ins.getBytes();
+                if ((b[0] & 0xFF) != 0xFF || (b[1] & 0xFF) != 0x24 || ((b[2] & 0xC7) != 0x85)) {
+                    continue;
+                }
+                long tblVa = ((long) (b[3] & 0xFF))
+                        | (((long) (b[4] & 0xFF)) << 8)
+                        | (((long) (b[5] & 0xFF)) << 16)
+                        | (((long) (b[6] & 0xFF)) << 24);
+                Address tblAddr = ram.getAddress(tblVa);
+                if (isInExecBlock(tblAddr) && relocTab.hasRelocation(tblAddr)) {
+                    allTableBases.add(tblVa);
+                    candidates.add(new SwitchCandidate(fn.getEntryPoint(), ins.getAddress(), tblVa));
+                }
+            }
+        }
+
+        int switchesResolved = 0;
+        int targetsAdded = 0;
+        Set<Address> fnsToFixup = new HashSet<>();
+
+        for (SwitchCandidate cand : candidates) {
+            if (monitor.isCancelled()) {
+                break;
+            }
+            Function fn = fm.getFunctionAt(cand.fnEntry);
+            if (fn == null) {
+                continue;
+            }
+            long fnEntryOff = cand.fnEntry.getOffset();
+            long maxBound = Math.max(cand.tblVa, cand.jmpAddr.getOffset()) + 0x4000L;
+
+            ArrayList<Address> validTargets = new ArrayList<>();
+            Set<Address> seenTargets = new HashSet<>();
+            boolean hasUncoveredOrMissingRef = false;
+
+            Set<Address> existingRefs = new HashSet<>();
+            for (Reference r : refMgr.getReferencesFrom(cand.jmpAddr)) {
+                if (r.getReferenceType().isJump()) {
+                    existingRefs.add(r.getToAddress());
+                }
+            }
+
+            long curVa = cand.tblVa;
+            for (int i = 0; i < 256; i++, curVa += 4L) {
+                if (i > 0 && allTableBases.contains(curVa)) {
+                    break;
+                }
+                Address curAddr = ram.getAddress(curVa);
+                if (!isInExecBlock(curAddr) || !relocTab.hasRelocation(curAddr)) {
+                    break;
+                }
+                long targetVa;
+                try {
+                    targetVa = Integer.toUnsignedLong(mem.getInt(curAddr));
+                } catch (Exception e) {
+                    break;
+                }
+                Address targetAddr = ram.getAddress(targetVa);
+                if (!isInExecBlock(targetAddr) || targetVa < fnEntryOff || targetVa > maxBound) {
+                    break;
+                }
+                // Never jump into another function's entry or body.
+                if (fm.getFunctionAt(targetAddr) != null) {
+                    break;
+                }
+                Function owner = fm.getFunctionContaining(targetAddr);
+                if (owner != null && !owner.getEntryPoint().equals(cand.fnEntry)) {
+                    break;
+                }
+                if (seenTargets.add(targetAddr)) {
+                    validTargets.add(targetAddr);
+                    if (!fn.getBody().contains(targetAddr) || !existingRefs.contains(targetAddr)) {
+                        hasUncoveredOrMissingRef = true;
+                    }
+                }
+            }
+
+            if (validTargets.size() < 2 || !hasUncoveredOrMissingRef) {
+                continue;
+            }
+
+            for (Address targetAddr : validTargets) {
+                if (!existingRefs.contains(targetAddr)) {
+                    refMgr.addMemoryReference(cand.jmpAddr, targetAddr, RefType.COMPUTED_JUMP, SourceType.ANALYSIS, 0);
+                    targetsAdded++;
+                }
+                if (listing.getInstructionAt(targetAddr) == null) {
+                    DisassembleCommand dis = new DisassembleCommand(targetAddr, null, true);
+                    dis.applyTo(currentProgram, monitor);
+                }
+            }
+            try {
+                JumpTable jt = new JumpTable(cand.jmpAddr, validTargets, true, 0);
+                jt.writeOverride(fn);
+            } catch (Exception e) {
+                println("SeedVtables: JumpTable.writeOverride skipped at " + cand.jmpAddr + ": " + e.getMessage());
+            }
+            fnsToFixup.add(cand.fnEntry);
+            switchesResolved++;
+        }
+
+        for (Address fnEntry : fnsToFixup) {
+            if (monitor.isCancelled()) {
+                break;
+            }
+            Function fn = fm.getFunctionAt(fnEntry);
+            if (fn != null) {
+                CreateFunctionCmd.fixupFunctionBody(currentProgram, fn, monitor);
+            }
+        }
+        return new int[] { switchesResolved, targetsAdded };
+    }
+
     @Override
     protected void run() throws Exception {
         String[] args = getScriptArgs();
@@ -278,10 +470,19 @@ public class SeedVtables extends GhidraScript {
         int seeded = seedAddresses(initialSeeds, fm);
         mgr.startAnalysis(monitor);
 
-        // Fixed-point pass: seed direct CALL targets reached from newly-created functions
-        // that auto-analysis disassembled or referenced but did not yet turn into functions.
+        // Fixed-point pass: resolve inline `.text` .reloc-verified switch tables AND seed direct
+        // CALL targets reached from newly-created functions or newly-recovered switch case blocks.
         int totalTransitive = 0;
-        for (int round = 0; round < 5 && !monitor.isCancelled(); round++) {
+        int totalSwitches = 0;
+        int totalSwitchTargets = 0;
+        for (int round = 0; round < 6 && !monitor.isCancelled(); round++) {
+            int[] sw = resolveRelocSwitchTables(fm, listing, ram);
+            totalSwitches += sw[0];
+            totalSwitchTargets += sw[1];
+            if (sw[0] > 0) {
+                mgr.startAnalysis(monitor);
+            }
+
             List<Address> nextWave = new ArrayList<>();
             Set<Long> waveSeen = new HashSet<>();
             FunctionIterator fit = fm.getFunctions(true);
@@ -307,20 +508,20 @@ public class SeedVtables extends GhidraScript {
                     }
                 }
             }
-            if (nextWave.isEmpty()) {
-                break;
-            }
-            int added = seedAddresses(nextWave, fm);
+            int added = nextWave.isEmpty() ? 0 : seedAddresses(nextWave, fm);
             totalTransitive += added;
-            if (added == 0) {
+            if (sw[0] == 0 && added == 0) {
                 break;
             }
-            mgr.startAnalysis(monitor);
+            if (added > 0) {
+                mgr.startAnalysis(monitor);
+            }
         }
 
         int afterCount = fm.getFunctionCount();
         println(String.format(
-                "SeedVtables: input=%d seeded=%d transitive=%d functions=%d->%d (+%d)",
-                initialSeeds.size(), seeded, totalTransitive, beforeCount, afterCount, afterCount - beforeCount));
+                "SeedVtables: input=%d seeded=%d switches=%d switch_targets=%d transitive=%d functions=%d->%d (+%d)",
+                initialSeeds.size(), seeded, totalSwitches, totalSwitchTargets, totalTransitive,
+                beforeCount, afterCount, afterCount - beforeCount));
     }
 }

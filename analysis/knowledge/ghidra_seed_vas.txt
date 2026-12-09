@@ -70,7 +70,7 @@ rbr_sse_non4gb 0x005cd2d0 func bundle2 # CAIDriver::ClearInjuriesLe4 (clears dur
 rbr_sse_non4gb 0x005cfe00 func bundle2 # CSeason small accessor helper
 rbr_sse_non4gb 0x005cfe30 func bundle2 # CSeason::ResetAllAICarsDamage (loops cars calling 0x005ccde0)
 rbr_sse_non4gb 0x005d2260 func bundle2 # CSeason::SortSeasonPointsStandings(out, teams_flag) (descending stable jae)
-rbr_sse_non4gb 0x005d3800 func bundle2 # CSeason::BuildNextStageSchedule (WRC reverse running order + SS1/SS3 20m & SS4 40m Service Parks)
+rbr_sse_non4gb 0x005d3800 internal bundle2 # Tail-jumped sub-range (0x5d3800..0x5d3e37) already indexed inside 0x005d4990 (rbr_season_advance_to_next_rally)
 rbr_sse_non4gb 0x005d5a10 func bundle2 # Debug fast-forward rally simulator (600s/180s/420s dummy times, called by 0x005d5b40)
 rbr_sse_non4gb 0x005d5b40 func bundle2 # Debug fast-forward rally wrapper (0 callers, dead debug code)
 rbr_sse_non4gb 0x005d5b70 func bundle2 # CSeason debug helper stub (0 callers)
@@ -208,3 +208,9 @@ rbr_sse_non4gb 0x005cd660 func     post_b4 # CSeasonAiDriver::Deserialize (reads
 rbr_sse_non4gb 0x005ccf40 func     post_b4 # CSeasonAiCar::Deserialize (reads 16 x u32 = 64 B per AI car, called by 0x005d5330)
 rbr_sse_non4gb 0x005fe510 func     post_b4 # CAnimatedReplayManager::SaveArp (270 B dead uncalled ARPL v3 writer calling 0x005fba00)
 rbr_sse_non4gb 0x0049ea80 func     post_b4 # CProfile::Deserialize (standalone binary profile reader; split from bogus FUN_004481b0 range)
+
+# ==============================================================================
+# Completeness Re-Export — Exhaustive .text Gap & Hook Entry Seeds (2 VAs)
+# ==============================================================================
+rbr_sse_non4gb     0x00476010 func completeness # Unindexed driveline helper containing NGP call_patch sites 0x004760eb & 0x00476101
+ngpfmod_daemon_x64 0x140002368 func completeness # Virtual-base this-adjuster thunk referenced from .rdata 0x140011bd8
