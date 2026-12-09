@@ -2735,32 +2735,34 @@ impl CarPhysicsConfig {
 
         for (i, w) in self.wheels.iter().enumerate() {
             let pose = w.strut.solve(strut_travel[i], 0.0);
-            let spin_w = r_car * pose.spin_axis_vf;
-            let strut_w = r_car * pose.strut_axis_vf;
+            // Retail `0x0048ec30`/`0x0048ec60`/`0x0048eca0` read car-local `spindle_axis_vf` (`+0x10`)
+            // and `strut_axis_vf` (`+0x30`) at the coupled equilibrium `strut_travel[i]` (NOT `r_car * v`).
+            let spin_vf = pose.spin_axis_vf;
+            let strut_vf = pose.strut_axis_vf;
 
             // Exact `RBR!0x0048ec60` Camber: `(spindle.z / spindle.x) * (-1 L / +1 R) * 57.29578`.
-            let sx = if spin_w.x.abs() > 1e-5 {
-                spin_w.x
+            let sx = if spin_vf.x.abs() > 1e-5 {
+                spin_vf.x
             } else if w.is_left {
                 1.0
             } else {
                 -1.0
             };
             let lr_camber_sign = if w.is_left { -1.0 } else { 1.0 };
-            camber_deg[i] = (spin_w.z / sx) * lr_camber_sign * 57.295_78;
+            camber_deg[i] = (spin_vf.z / sx) * lr_camber_sign * 57.295_78;
 
             // Exact `RBR!0x0048eca0` Toe + NGP sign fix (`-57.295776` at `0x0054e690`/`0x0054e870`).
             let lr_toe_sign = if w.is_left { 1.0 } else { -1.0 };
-            toe_deg[i] = (spin_w.y / sx) * lr_toe_sign * (-57.295_776);
+            toe_deg[i] = (spin_vf.y / sx) * lr_toe_sign * (-57.295_776);
 
             // Exact `RBR!0x0048ec30` Caster (front axle only): `(strut.y / strut.z) * 57.29578`.
             if i < 2 {
-                let sz = if strut_w.z.abs() > 1e-5 {
-                    strut_w.z
+                let sz = if strut_vf.z.abs() > 1e-5 {
+                    strut_vf.z
                 } else {
                     1.0
                 };
-                caster_deg[i] = (strut_w.y / sz) * 57.295_78;
+                caster_deg[i] = (strut_vf.y / sz) * 57.295_78;
             }
         }
 

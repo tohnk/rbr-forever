@@ -5174,10 +5174,27 @@ mod snapshot_tests {
                 g_raised.rear_ride_height_mm
             );
             assert!(
-                (g_raised.caster_deg[0] - g_base.caster_deg[0]).abs() > 0.2,
-                "coupled 127-iter pitch must shift front caster when rear ride height changes: base={} raised={}",
+                (g_raised.caster_deg[0] - g_base.caster_deg[0]).abs() > 1e-3,
+                "coupled 127-iter pitch must shift front MacPherson strut travel/caster when rear ride height changes: base={} raised={}",
                 g_base.caster_deg[0],
                 g_raised.caster_deg[0]
+            );
+            assert!(
+                (g_raised.front_ride_height_mm - g_base.front_ride_height_mm).abs() > 0.1,
+                "coupled 127-iter pitch must shift front ride height when rear springs change: base={} raised={}",
+                g_base.front_ride_height_mm,
+                g_raised.front_ride_height_mm
+            );
+            // Retail `0x0048ec60` reads car-local `spindle_axis_vf`, so asymmetric RF inclination
+            // edit directly shifts RF camber (>0.3°) while LF only sees minor (<0.01°) coupled roll.
+            let mut asym_rf = base_cfg.clone();
+            asym_rf.wheels[1].strut.wheel_axis_inclination += 0.01;
+            let g_asym = asym_rf.solve_static_geometry();
+            let lf_delta = (g_asym.camber_deg[0] - g_base.camber_deg[0]).abs();
+            let rf_delta = (g_asym.camber_deg[1] - g_base.camber_deg[1]).abs();
+            assert!(
+                lf_delta < 0.01 && rf_delta > 0.3 && rf_delta > lf_delta * 30.0,
+                "RF inclination edit must dominate RF camber over coupled LF shift: lf_delta={lf_delta}, rf_delta={rf_delta}"
             );
         }
     }
