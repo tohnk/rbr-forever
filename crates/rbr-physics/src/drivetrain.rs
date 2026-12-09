@@ -6706,8 +6706,10 @@ mod rpl_damage_snapshot_tests {
     #[test]
     fn bundle2_nrepair_34_classes_inclusive_thresholds_and_retail_quirks() {
         // Shared evaluator `0x00500380` uses inclusive `<=`.
-        let mut dmg = VehicleDamageState::default();
-        dmg.clutch_health = 0.40;
+        let mut dmg = VehicleDamageState {
+            clutch_health: 0.40,
+            ..VehicleDamageState::default()
+        };
         assert_eq!(dmg.clutch_damage_level(), 4, "0x00500e90: 0.40 <= 0.40 -> tier 4");
         assert_eq!(dmg.part_severity_tier(32), 4);
         dmg.clutch_health = 0.60;

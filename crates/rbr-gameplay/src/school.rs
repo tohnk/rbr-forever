@@ -582,7 +582,7 @@ impl RallySchoolCurriculum {
     }
 
     /// Records a passing Rally School attempt with full retail progression (`rbr_sse_non4gb:0x005699ba`
-    /// + `0x00565a80`): retroactive backfill of unpassed prior lessons `0..lesson_idx`, next-lesson
+    /// and `0x00565a80`): retroactive backfill of unpassed prior lessons `0..lesson_idx`, next-lesson
     /// unlock, 11 Advanced stage unlocks (`A1..A12`), Car 07 (`impreza00`) all-Gold unlock, and
     /// Basic/Advanced diploma tier transitions!
     ///
@@ -1665,13 +1665,11 @@ impl SchoolTriggerSession {
                                 }
                             }
                         }
-                        SchoolCriterionStatus::Late => {
-                            if !g.suppress_late {
-                                if let Some(k) = &g.late_key {
-                                    push_unique(&mut failure_keys, k);
-                                } else if let Some(def) = default_gate_late_key(g.gate_type) {
-                                    push_unique(&mut failure_keys, def);
-                                }
+                        SchoolCriterionStatus::Late if !g.suppress_late => {
+                            if let Some(k) = &g.late_key {
+                                push_unique(&mut failure_keys, k);
+                            } else if let Some(def) = default_gate_late_key(g.gate_type) {
+                                push_unique(&mut failure_keys, def);
                             }
                         }
                         _ => {}

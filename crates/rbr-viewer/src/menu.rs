@@ -13117,9 +13117,11 @@ mod stage_minimap_tests {
             menu.ai_roster.clone(),
             menu.active_profile_name(),
         );
-        let mut dmg = VehicleDamageState::default();
-        dmg.radiator_damage = 0.30; // Severe (tier 4)
-        dmg.turbo_damage = 0.50; // Medium (tier 3)
+        let dmg = VehicleDamageState {
+            radiator_damage: 0.30, // Severe (tier 4)
+            turbo_damage: 0.50,    // Medium (tier 3)
+            ..VehicleDamageState::default()
+        };
         camp.active_service_park = Some(ServiceParkSession::from_damage(
             camp.title.clone(),
             0,

@@ -2734,9 +2734,9 @@ impl RallyCampaign {
             let mut tried = [false; 8];
             loop {
                 let mut best: Option<(usize, u32)> = None;
-                for part_id in 0..8 {
+                for (part_id, &was_tried) in tried.iter().enumerate() {
                     let dmg = rt.part_damage[part_id];
-                    if dmg == 0 || tried[part_id] {
+                    if dmg == 0 || was_tried {
                         continue;
                     }
                     let stat = if matches!(part_id, 3..=5) { speed } else { eff_tech };
@@ -3168,7 +3168,7 @@ impl RallyCampaign {
                 (t.name.clone(), pts)
             })
             .collect();
-        totals.sort_by(|a, b| b.1.cmp(&a.1));
+        totals.sort_by_key(|a| std::cmp::Reverse(a.1));
         totals
     }
 
@@ -4532,10 +4532,12 @@ mod tests {
         }
         "#;
         let tree = rbr_formats::season::RepairPartTree::parse_bytes(tree_src).unwrap();
-        let mut dmg = VehicleDamageState::default();
-        dmg.radiator_damage = 0.30; // tier 4 -> priority = 10 * 9 = 90 (>= 80, kept by SP_MANADV)
-        dmg.turbo_damage = 0.50; // tier 3 -> priority = 6 * 8 = 48 (< 80, dropped by SP_MANADV)
-        dmg.deform_zones = [0.60; 64]; // tier 3 -> priority = 6 * 2 = 12 (< 80, dropped by SP_MANADV)
+        let dmg = VehicleDamageState {
+            radiator_damage: 0.30, // tier 4 -> priority = 10 * 9 = 90 (>= 80, kept by SP_MANADV)
+            turbo_damage: 0.50,    // tier 3 -> priority = 6 * 8 = 48 (< 80, dropped by SP_MANADV)
+            deform_zones: [0.60; 64], // tier 3 -> priority = 6 * 2 = 12 (< 80, dropped by SP_MANADV)
+            ..VehicleDamageState::default()
+        };
 
         let mut sp = ServiceParkSession::from_damage_and_wear(
             "Service Park Live".into(),
@@ -4734,8 +4736,8 @@ mod tests {
         assert_eq!(p5.stage_splits_s[0][0], 95.0);
         assert_eq!(p5.stage_splits_s[0][1], HOTSEAT_FALLBACK_SPLIT2_S);
         let run_order = mode5.stage_running_order(1);
-        assert_eq!(
-            mode5.standings[run_order[0]].is_player, true,
+        assert!(
+            mode5.standings[run_order[0]].is_player,
             "0x005d3800: slowest active driver (1800s) must run first in WRC reverse order"
         );
 
