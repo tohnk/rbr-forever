@@ -1440,6 +1440,26 @@ pub fn load_car_into_scene_with_cache(
                 ([ghost_settings.fade_distance, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [1.3, 35.0])
             } else if is_mirror_fb {
                 ([1.0, 1.0, 1.0], [0.0, 1.0, 3.0, 0.55], [1.3, 35.0])
+            } else if is_diffuse_shader {
+                // Retail `HedgeHog3D.dll!0x1003f1e0` / `0x1003ec60` (`CHH_ShaderDiffuse`):
+                // forward authored `Ambient` luminance into `Ka` and `Specular * ShineStrength`
+                // into `ct_ks` (zeroed when `!specular_enabled`); `ct_m = 35.0 > 1.0` selects
+                // `DrawSurface.shininess` (`Power = Shininess * 100`) in `shader.wgsl`.
+                let amb_luma = (0.299 * resolved.ambient[0]
+                    + 0.587 * resolved.ambient[1]
+                    + 0.114 * resolved.ambient[2])
+                    .clamp(0.0, 2.0);
+                let ka = if amb_luma > 1e-4 { amb_luma } else { 1.0 };
+                let spec_ks = if resolved.specular_enabled {
+                    ((0.299 * resolved.specular[0]
+                        + 0.587 * resolved.specular[1]
+                        + 0.114 * resolved.specular[2])
+                        * resolved.shine_strength)
+                        .clamp(0.0, 4.0)
+                } else {
+                    0.0
+                };
+                ([ka, 1.0, 0.0], [0.0, 1.0, 3.0, spec_ks], [1.3, 35.0])
             } else if let Some(ss) = shader_settings.as_ref() {
                 let lookup_key = if !ini_shader.is_empty() {
                     ini_shader.as_str()
@@ -1566,13 +1586,24 @@ pub fn load_car_into_scene_with_cache(
                 (None, emissive_boost)
             };
             if !opts.as_ghost && !opts.preview_only && !is_mirror_fb {
-                let (shader_class, hemi_ambient) = classify_retail_car_shader(
-                    &ini_shader,
-                    is_interior_mesh,
-                    is_glass,
-                    is_cutout,
-                    &mat_name_low,
-                );
+                let (shader_class, hemi_ambient) = if is_diffuse_shader {
+                    // Retail `CHH_ShaderDiffuse` (`0x1003f1e0` + `0x1003ec60`): fixed-function
+                    // Diffuse + optional Specular, zero EnvCube.
+                    let cls = if resolved.specular_enabled {
+                        CAR_SHADER_CLASS_PLASTIC
+                    } else {
+                        CAR_SHADER_CLASS_TEXTURE
+                    };
+                    (cls, false)
+                } else {
+                    classify_retail_car_shader(
+                        &ini_shader,
+                        is_interior_mesh,
+                        is_glass,
+                        is_cutout,
+                        &mat_name_low,
+                    )
+                };
                 car_wear_flags |= (shader_class & 0x7) << CAR_SHADER_CLASS_SHIFT;
                 if hemi_ambient {
                     car_wear_flags |= CAR_WEAR_FLAG_HEMI_AMBIENT;
@@ -2612,12 +2643,9 @@ impl CarMaterialSpec {
 struct ResolvedCarMaterial {
     tex0: usize,
     emissive_mask_tex: Option<usize>,
-    #[allow(dead_code)]
     ambient: [f32; 3],
     diffuse: [f32; 3],
-    #[allow(dead_code)]
     specular: [f32; 3],
-    #[allow(dead_code)]
     shine_strength: f32,
     opacity: f32,
     transparent: bool,
@@ -2837,15 +2865,19 @@ fn merge_shaders_ini_materials(
             if let Some(amt) = diffuse_amount_opt {
                 existing.diffuse_amount = amt;
             }
-            // Retail `0x1003ec60`: `Shininess > 0 && any(Specular > 0)`.
+            // Retail `0x1003f280..0x1003f2a6` + `0x1003ec60`: `D3DMATERIAL8.Specular = Specular * ShineStrength`,
+            // so `D3DRS_SPECULARENABLE` requires `Power > 0 && ShineStrength > 0 && any(Specular > 0)`.
             existing.specular_enabled = existing.shininess > 0.0
+                && existing.shine_strength > 0.0
                 && (existing.specular[0] > 0.0
                     || existing.specular[1] > 0.0
                     || existing.specular[2] > 0.0);
         } else {
             let spec_rgb = specular_opt.unwrap_or([0.0, 0.0, 0.0]);
+            let shine_strength = shine_strength_opt.unwrap_or(0.0);
             let power = shininess_opt.unwrap_or(24.0);
             let spec_enabled = raw_shininess_opt.unwrap_or(0.0) > 0.0
+                && shine_strength > 0.0
                 && (spec_rgb[0] > 0.0 || spec_rgb[1] > 0.0 || spec_rgb[2] > 0.0);
             specs.insert(
                 mat_key,
@@ -2854,7 +2886,7 @@ fn merge_shaders_ini_materials(
                     ambient: ambient_opt.unwrap_or([0.0, 0.0, 0.0]),
                     diffuse: diffuse_opt.unwrap_or([0.75, 0.75, 0.78]),
                     specular: spec_rgb,
-                    shine_strength: shine_strength_opt.unwrap_or(0.0),
+                    shine_strength,
                     opacity: opacity_opt.unwrap_or(1.0),
                     transparent,
                     shininess: power,
@@ -4173,5 +4205,54 @@ Requirements = 0
                 .expect("xsara k_windscreen must populate windscreen_uv_world_scale");
             assert!(uv_scale.is_finite() && uv_scale > 0.1 && uv_scale < 10.0);
         }
+    }
+
+    #[test]
+    fn bundle3c_audit_m1_shine_strength_zero_disables_specular_0x1003ec60() {
+        // Verbatim pattern from shipped `Cars/XSARA/xsara_shaders.ini` `[Material #4]`
+        // (`1,813 / 3,372` shipped material sections have `Shininess > 0`, `Specular > 0`, `ShineStrength = 0`).
+        let ini_text = b"
+[Material #4]
+Ambient = 0.2 0.2 0.2
+Diffuse = 0.588 0.588 0.588
+Specular = 0.9 0.9 0.9
+Shininess = 0.1
+ShineStrength = 0
+
+[GlossyDiffuse]
+Ambient = 0.3 0.3 0.3
+Diffuse = 0.6 0.6 0.6
+Specular = 0.8 0.8 0.8
+Shininess = 0.4
+ShineStrength = 0.5
+";
+        let ini = IniDoc::parse_bytes(ini_text);
+        let mut specs = BTreeMap::new();
+        merge_shaders_ini_materials(&ini, &mut specs);
+        let mat4 = specs.get("material #4").expect("material #4");
+        assert!(
+            !mat4.specular_enabled,
+            "0x1003ec60: ShineStrength == 0 zeroes D3DMATERIAL8.Specular and must disable specular_enabled"
+        );
+
+        // Also test update branch (`existing` present before `merge_shaders_ini_materials`).
+        let mut specs_existing = BTreeMap::new();
+        specs_existing.insert(
+            "material #4".to_string(),
+            CarMaterialSpec {
+                specular_enabled: true,
+                ..CarMaterialSpec::default()
+            },
+        );
+        merge_shaders_ini_materials(&ini, &mut specs_existing);
+        assert!(
+            !specs_existing["material #4"].specular_enabled,
+            "0x1003ec60: update branch must also clear specular_enabled when ShineStrength == 0"
+        );
+
+        let glossy = specs.get("glossydiffuse").expect("glossydiffuse");
+        assert!(glossy.specular_enabled);
+        assert!((glossy.shine_strength - 0.5).abs() < 1e-5);
+        assert!((glossy.shininess - 40.0).abs() < 1e-3);
     }
 }
