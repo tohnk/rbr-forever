@@ -146,7 +146,7 @@ impl DynamicWeatherDaemon {
             self.weather = 0;
             self.surface_cond = 0;
             self.surface_age = 0;
-            self.set_precip_with_random_drift(0.0);
+            self.set_precip_ramp(0.0, 0.0, 300.0);
             self.init_stage_clock_from_tod();
             return None;
         }
@@ -179,15 +179,29 @@ impl DynamicWeatherDaemon {
             self.tod = row.tod;
             self.weather = row.weather;
             self.surface_cond = row.surface_cond.min(2);
-            self.surface_age = if (self.next_rand_u15() % 10) > 6 { 2 } else { 1 };
-            self.temperature_c = if row.is_snow() {
-                -10.0
-            } else if selection == QuickWeatherSelection::Nice {
-                15.0
-            } else {
-                20.0
-            };
-            self.set_precip_with_random_drift(row.initial_precip());
+            match selection {
+                // Retail `0x004aa630` (`0x004aa6ee`): `ApplyNiceWeather` unconditionally writes
+                // `surface_age = 0` (`new`) and `temperature_c = 15.0` (including snow `nice_w` rows;
+                // see `stage-b-backlog.md`).
+                QuickWeatherSelection::Nice => {
+                    self.surface_age = 0;
+                    self.temperature_c = 15.0;
+                }
+                // Retail `0x004aa760` (`ApplyBadWeather`): preserves existing `surface_age`.
+                QuickWeatherSelection::Bad => {
+                    self.temperature_c = if row.is_snow() { -10.0 } else { 20.0 };
+                }
+                // Retail `0x004aab40` (`0x004aacc9`): `ApplyRandomWeather` rolls `> 6 ? 2 : 1`.
+                QuickWeatherSelection::Random => {
+                    self.surface_age = if (self.next_rand_u15() % 10) > 6 { 2 } else { 1 };
+                    self.temperature_c = if row.is_snow() { -10.0 } else { 20.0 };
+                }
+            }
+            // All three stage selectors (`0x004aa630`, `0x004aa760`, `0x004aab40`) initialize
+            // flat precipitation (`precip_rate = 0.0`, `precip_duration = 300.0`).
+            // `set_precip_with_random_drift` (`0x004aa470`) is only invoked by ghost/shakedown flows.
+            let init_p = row.initial_precip().clamp(0.0, 100.0);
+            self.set_precip_ramp(init_p, init_p, 300.0);
             self.init_stage_clock_from_tod();
         }
         chosen
@@ -242,6 +256,7 @@ impl DynamicWeatherDaemon {
             self.precip_duration_s = 0.0;
             self.precip_elapsed_s = 0.0;
         }
+        self.cached_precip = self.precip_intensity();
 
         // 2. Stage elapsed time & wall clock rollover (`0x004a9a20`).
         self.total_time_s += dt;
@@ -347,8 +362,10 @@ mod tests {
         d20.set_precip_ramp(20.0, 80.0, 300.0);
         d20.step(150.0);
         assert!((d20.precip_intensity() - 50.0).abs() < 1e-3);
+        assert!((d20.cached_precip - 50.0).abs() < 1e-3, "step() must refresh cached_precip");
         d20.step(200.0);
         assert!((d20.precip_intensity() - 80.0).abs() < 1e-3);
+        assert!((d20.cached_precip - 80.0).abs() < 1e-3);
 
         // 3. Wind gust stays bounded within `base ± perturb` and swizzles `(x, z, y)`.
         for _ in 0..20 {
@@ -371,18 +388,46 @@ mod tests {
         // 5. Pool selection (`nice_w` vs `bad_w`) + stage clock init (`0x004a9eb0`).
         let nice = WeatherPoolIndices { indices: vec![0] }; // Track 10 hazy
         let bad = WeatherPoolIndices { indices: vec![3] }; // Track 10 lightsnow
+        drift.surface_age = 2;
         let r_nice = drift
             .select_stage_weather(QuickWeatherSelection::Nice, &nice, &bad)
             .expect("nice row");
         assert_eq!(r_nice.weather, 1);
+        assert_eq!(drift.surface_age, 0, "Nice weather forces surface_age=0 (0x004aa6ee)");
         assert!((drift.temperature_c - 15.0).abs() < 1e-4);
+        assert_eq!(drift.precip_rate, 0.0, "Nice weather uses flat precip (0x004aa630)");
+        assert!((drift.precip_duration_s - 300.0).abs() < 1e-4);
         assert_eq!(drift.clock_hms(), (12, 22, 0));
 
+        // Nice weather on a snow row (`Track 11 row 6` `weather=5`) still keeps retail `15.0°C` + `surface_age=0`.
+        let mut d11 = DynamicWeatherDaemon::new(11, None, 13);
+        d11.surface_age = 2;
+        let nice_snow = WeatherPoolIndices { indices: vec![6] };
+        let _ = d11
+            .select_stage_weather(QuickWeatherSelection::Nice, &nice_snow, &bad)
+            .expect("nice snow row");
+        assert_eq!(d11.surface_age, 0);
+        assert!((d11.temperature_c - 15.0).abs() < 1e-4);
+        assert_eq!(d11.precip_rate, 0.0);
+
+        // Bad weather preserves prior `surface_age` and uses flat precip (`0x004aa760`).
+        drift.surface_age = 2;
         let r_bad = drift
             .select_stage_weather(QuickWeatherSelection::Bad, &nice, &bad)
             .expect("bad row");
         assert_eq!(r_bad.weather, 6);
+        assert_eq!(drift.surface_age, 2, "Bad weather must preserve existing surface_age");
         assert!((drift.temperature_c - (-10.0)).abs() < 1e-4);
         assert!((drift.precip_start - 50.0).abs() < 1e-4);
+        assert_eq!(drift.precip_rate, 0.0, "Bad weather uses flat precip (0x004aa760)");
+        assert!((drift.precip_duration_s - 300.0).abs() < 1e-4);
+
+        // Random weather rolls `surface_age` in `1..=2` and uses flat precip (`0x004aab40`).
+        drift.surface_age = 0;
+        let _ = drift
+            .select_stage_weather(QuickWeatherSelection::Random, &nice, &bad)
+            .expect("random row");
+        assert!(matches!(drift.surface_age, 1 | 2));
+        assert_eq!(drift.precip_rate, 0.0);
     }
 }

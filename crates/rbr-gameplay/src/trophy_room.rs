@@ -39,24 +39,45 @@ pub const TROPHY_RALLY_STAGE_IDS: [[u32; 8]; 6] = [
     [51, 52, 53, 54, 55, 56, 57, 58], // Japan
 ];
 
-/// Retail Rally School lesson titles matching `0x007d3158..0x007d3358`.
-const SCHOOL_LESSON_NAMES: [&str; RALLY_SCHOOL_LESSON_COUNT] = [
-    "Basic Controls",
-    "Gear Changing",
-    "Throttle Control",
-    "Braking",
-    "Pacenotes",
-    "Basic Stage",
-    "Slide Control",
-    "Left-Foot Braking",
-    "Handbrake Turns",
-    "Weight Transfer",
+/// Retail Rally School lesson BStrings keys (`0x007d3158..0x007d3358`, stride `0x20`).
+pub const SCHOOL_LESSON_BSTRINGS_KEYS: [&str; RALLY_SCHOOL_LESSON_COUNT] = [
+    "SU_BASIC_CNTR",
+    "BD_AND_G_CHANGE",
+    "BRK_T_GRAVEL",
+    "POS_A_GEAR_CHNG",
+    "QUAL_TRIAL",
+    "TAKE_A_RIDE",
+    "HBT_GRAVEL",
+    "OVRS1_LFBR",
+    "OVRS2_LO",
+    "PWRSLIDE",
+    "TAR_B_HANDLING",
+    "BRK_T_TARMAC",
+    "HBT_TARMAC",
+    "SFT_SUSP",
+    "HRD_SUSP",
+    "SCND_FLICK",
+    "SPST_TRIAL",
+];
+
+/// Retail Rally School lesson titles matching `0x007d3158..0x007d3358` in `Strings/bstrings.eng`.
+pub const SCHOOL_LESSON_NAMES: [&str; RALLY_SCHOOL_LESSON_COUNT] = [
+    "Start Up And Basic Controls",
+    "Basic Driving and Changing Gear",
+    "Brake Test: Gravel",
+    "Road Positioning and Gears",
+    "Qualification Trial",
+    "High Speed Passenger Ride",
+    "Handbrake Turn: Gravel",
+    "Oversteer: Left Foot Braking",
+    "Oversteer: Throttle Control",
+    "Powerslide",
+    "Basic Handling: Tarmac",
+    "Brake Test: Tarmac",
+    "Handbrake Turn: Tarmac",
+    "Soft Suspension",
+    "Hard Suspension",
     "Scandinavian Flick",
-    "Hairpins",
-    "Jumps & Crests",
-    "Loose Surfaces",
-    "Apex Clipping",
-    "Combined Techniques",
     "Special Stage Trial",
 ];
 
@@ -136,7 +157,11 @@ pub struct TrophyCabinetState {
     pub wall_idx: usize,
     pub shelf_idx: usize,
     pub col_idx: usize,
-    /// Last DLS camera transition event formatted by `next_wall` / `prev_wall` (`"%s_%s"`).
+    /// Fractional horizontal shelf position preserved across vertical shelf transitions
+    /// (`RBR!0x005b4e60` `[esi+0x8]`).
+    pub col_f: f32,
+    /// Last DLS camera transition event formatted by entry / `next_wall` / `prev_wall`
+    /// (`"Enter_Season"` or `"%s_%s"`).
     pub last_dls_transition: Option<String>,
 }
 
@@ -351,10 +376,12 @@ impl TrophyCabinetState {
 
         Self {
             walls,
-            wall_idx: 0,
+            // Retail `0x005b4af5` enters on Wall 7 (`"Season"`) with `"Enter_Season"` (`0x005b50f2`).
+            wall_idx: 7,
             shelf_idx: 0,
             col_idx: 0,
-            last_dls_transition: None,
+            col_f: 0.0,
+            last_dls_transition: Some("Enter_Season".to_string()),
         }
     }
 
@@ -389,81 +416,126 @@ impl TrophyCabinetState {
         format!("{}_Exit", self.current_wall().dls_name)
     }
 
-    /// Proportional index remapping matching retail `CTrophyRoom::HandleMenuInput` (`0x005b4e60`).
-    fn remap_proportional(idx: usize, old_len: usize, new_len: usize) -> usize {
-        if new_len <= 1 || old_len <= 1 {
-            return 0;
-        }
-        let frac = idx as f32 / old_len as f32;
-        ((frac * new_len as f32).floor() as usize).min(new_len - 1)
+    /// Sets cursor indices explicitly and synchronizes fractional horizontal state `col_f`.
+    pub fn set_cursor(&mut self, wall_idx: usize, shelf_idx: usize, col_idx: usize) {
+        self.wall_idx = wall_idx.min(self.walls.len().saturating_sub(1));
+        self.shelf_idx = shelf_idx.min(self.current_wall().shelves.len().saturating_sub(1));
+        self.col_idx = col_idx.min(self.current_shelf().slots.len().saturating_sub(1));
+        self.col_f = self.col_idx as f32;
     }
 
-    /// Moves cursor up one shelf, proportionally remapping column index (`0x005b4e60`).
+    /// Proportional index remapping matching retail `CTrophyRoom::HandleMenuInput` (`0x005b4e60`).
+    fn remap_proportional_f32(val: f32, old_len: usize, new_len: usize) -> (f32, usize) {
+        if new_len <= 1 || old_len == 0 {
+            return (0.0, 0);
+        }
+        let scaled = (val * (new_len as f32 / old_len as f32))
+            .clamp(0.0, (new_len as f32 - 1e-4).max(0.0));
+        let idx = (scaled.floor() as usize).min(new_len - 1);
+        (scaled, idx)
+    }
+
+    /// Synchronizes `col_f` if an external caller directly mutated `col_idx`.
+    fn sync_col_f(&mut self) {
+        let max_col = self.current_shelf().slots.len().saturating_sub(1);
+        self.col_idx = self.col_idx.min(max_col);
+        if (self.col_f.floor() as usize).min(max_col) != self.col_idx {
+            self.col_f = self.col_idx as f32;
+        }
+    }
+
+    /// Moves cursor up one shelf, proportionally remapping fractional column (`0x005b4d20`/`0x005b4e60`).
     pub fn move_up(&mut self) {
         if self.shelf_idx > 0 {
+            self.sync_col_f();
             let old_cols = self.current_shelf().slots.len();
             self.shelf_idx -= 1;
             let new_cols = self.current_shelf().slots.len();
-            self.col_idx = Self::remap_proportional(self.col_idx, old_cols, new_cols);
+            let (cf, ci) = Self::remap_proportional_f32(self.col_f, old_cols, new_cols);
+            self.col_f = cf;
+            self.col_idx = ci;
         }
     }
 
-    /// Moves cursor down one shelf, proportionally remapping column index (`0x005b4e60`).
+    /// Moves cursor down one shelf, proportionally remapping fractional column (`0x005b4d80`/`0x005b4e60`).
     pub fn move_down(&mut self) {
         let max_shelf = self.current_wall().shelves.len().saturating_sub(1);
         if self.shelf_idx < max_shelf {
+            self.sync_col_f();
             let old_cols = self.current_shelf().slots.len();
             self.shelf_idx += 1;
             let new_cols = self.current_shelf().slots.len();
-            self.col_idx = Self::remap_proportional(self.col_idx, old_cols, new_cols);
+            let (cf, ci) = Self::remap_proportional_f32(self.col_f, old_cols, new_cols);
+            self.col_f = cf;
+            self.col_idx = ci;
         }
     }
 
-    /// Moves cursor left across the shelf, wrapping to the previous wall (`0x005b4c10`).
+    /// Moves cursor left across the shelf, stepping to the previous wall when not at Wall 0 (`0x005b4e30`).
     pub fn move_left(&mut self) {
         if self.col_idx > 0 {
             self.col_idx -= 1;
-        } else {
+            self.col_f = self.col_idx as f32;
+        } else if self.wall_idx > 0 {
             self.prev_wall();
             self.col_idx = self.current_shelf().slots.len().saturating_sub(1);
+            self.col_f = self.col_idx as f32;
         }
     }
 
-    /// Moves cursor right across the shelf, wrapping to the next wall (`0x005b4b20`).
+    /// Moves cursor right across the shelf, stepping to the next wall when not at Wall 7 (`0x005b4de0`).
     pub fn move_right(&mut self) {
         let max_col = self.current_shelf().slots.len().saturating_sub(1);
         if self.col_idx < max_col {
             self.col_idx += 1;
-        } else {
+            self.col_f = self.col_idx as f32;
+        } else if self.wall_idx + 1 < self.walls.len() {
             self.next_wall();
             self.col_idx = 0;
+            self.col_f = 0.0;
         }
     }
 
-    /// Transitions to the next trophy wall with proportional shelf/col remap and `"%s_%s"` DLS event (`0x005b4b20`).
+    /// Transitions to the next trophy wall clamped to `[0, 7]` with proportional shelf/col remap
+    /// and `"%s_%s"` DLS event (`0x005b4b20`, `0x005b4b47: cmp edx, 8; jge`).
     pub fn next_wall(&mut self) {
+        if self.wall_idx + 1 >= self.walls.len() {
+            return;
+        }
+        self.sync_col_f();
         let from_name = self.current_wall().dls_name;
         let old_shelves = self.current_wall().shelves.len();
         let old_cols = self.current_shelf().slots.len();
-        self.wall_idx = (self.wall_idx + 1) % self.walls.len();
+        self.wall_idx += 1;
         let new_shelves = self.current_wall().shelves.len();
-        self.shelf_idx = Self::remap_proportional(self.shelf_idx, old_shelves, new_shelves);
+        let (_, new_si) = Self::remap_proportional_f32(self.shelf_idx as f32, old_shelves, new_shelves);
+        self.shelf_idx = new_si;
         let new_cols = self.current_shelf().slots.len();
-        self.col_idx = Self::remap_proportional(self.col_idx, old_cols, new_cols);
+        let (cf, ci) = Self::remap_proportional_f32(self.col_f, old_cols, new_cols);
+        self.col_f = cf;
+        self.col_idx = ci;
         let to_name = self.current_wall().dls_name;
         self.last_dls_transition = Some(format!("{from_name}_{to_name}"));
     }
 
-    /// Transitions to the previous trophy wall with proportional shelf/col remap and `"%s_%s"` DLS event (`0x005b4c10`).
+    /// Transitions to the previous trophy wall clamped to `[0, 7]` with proportional shelf/col remap
+    /// and `"%s_%s"` DLS event (`0x005b4c10`, `0x005b4c34: test edx, edx; je`).
     pub fn prev_wall(&mut self) {
+        if self.wall_idx == 0 {
+            return;
+        }
+        self.sync_col_f();
         let from_name = self.current_wall().dls_name;
         let old_shelves = self.current_wall().shelves.len();
         let old_cols = self.current_shelf().slots.len();
-        self.wall_idx = (self.wall_idx + self.walls.len() - 1) % self.walls.len();
+        self.wall_idx -= 1;
         let new_shelves = self.current_wall().shelves.len();
-        self.shelf_idx = Self::remap_proportional(self.shelf_idx, old_shelves, new_shelves);
+        let (_, new_si) = Self::remap_proportional_f32(self.shelf_idx as f32, old_shelves, new_shelves);
+        self.shelf_idx = new_si;
         let new_cols = self.current_shelf().slots.len();
-        self.col_idx = Self::remap_proportional(self.col_idx, old_cols, new_cols);
+        let (cf, ci) = Self::remap_proportional_f32(self.col_f, old_cols, new_cols);
+        self.col_f = cf;
+        self.col_idx = ci;
         let to_name = self.current_wall().dls_name;
         self.last_dls_transition = Some(format!("{from_name}_{to_name}"));
     }
@@ -509,13 +581,40 @@ mod tests {
         // Season (wall 7): Pro 2nd (3) + Novice 1st (4) = 7.
         assert_eq!(cab.walls[7].earned_slots(), 7);
 
-        // Proportional column remap on School [2, 6, 6, 5]: col 1 of 2 -> col 3 of 6.
+        // Retail entry starts on Wall 7 (`Season`, `"Enter_Season"`), clamping at `[0, 7]`.
+        assert_eq!(cab.wall_idx, 7);
+        assert_eq!(cab.last_dls_transition.as_deref(), Some("Enter_Season"));
+        cab.next_wall();
+        assert_eq!(cab.wall_idx, 7, "next_wall must clamp at Wall 7 (0x005b4b47)");
+        assert_eq!(cab.last_dls_transition.as_deref(), Some("Enter_Season"));
+        // Moving right past Wall 7's last slot must stay at boundary (no wrap to School).
+        cab.set_cursor(7, 0, 3);
+        cab.move_right();
+        assert_eq!((cab.wall_idx, cab.col_idx), (7, 3));
+
+        // Navigate to School (wall 0) and verify left-edge clamp + fractional col round-trip.
+        cab.set_cursor(0, 0, 0);
+        cab.prev_wall();
+        assert_eq!(cab.wall_idx, 0, "prev_wall must clamp at Wall 0 (0x005b4c34)");
+        cab.move_left();
+        assert_eq!((cab.wall_idx, cab.col_idx), (0, 0));
+        // Retail lesson names match `0x007d3158` / `bstrings.eng`.
+        assert!(cab.walls[0].shelves[1].slots[2].label.contains("Brake Test: Gravel"));
+        assert!(cab.walls[0].shelves[1].slots[5].label.contains("High Speed Passenger Ride"));
+
+        // Proportional column remap on School [2, 6, 6, 5]: col 1 of 2 -> col 3 of 6,
+        // and fractional round-trip col 1 of 6 -> col 0 of 2 -> col 1 of 6.
         cab.move_right();
         assert_eq!(cab.col_idx, 1);
         cab.move_down();
         assert_eq!(cab.shelf_idx, 1);
         assert_eq!(cab.col_idx, 3);
-        // Wall wrap & DLS event string `"School_Australia"` / `"Australia_Exit"`.
+        cab.set_cursor(0, 1, 1);
+        cab.move_up();
+        assert_eq!((cab.shelf_idx, cab.col_idx), (0, 0));
+        cab.move_down();
+        assert_eq!((cab.shelf_idx, cab.col_idx), (1, 1));
+        // Wall step & DLS event string `"School_Australia"` / `"Australia_Exit"`.
         cab.next_wall();
         assert_eq!(cab.wall_idx, 1);
         assert_eq!(cab.last_dls_transition.as_deref(), Some("School_Australia"));

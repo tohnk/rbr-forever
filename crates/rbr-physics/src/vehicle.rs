@@ -346,9 +346,12 @@ impl PassengerGForceState {
             return;
         }
         // Substep cleanly so symplectic Euler remains unconditionally stable at arbitrary dt.
+        // Preserve full single-substep TOI collision impulses `Δv = a * dt` (capped at ±40 m/s
+        // per step so retail `0x00523160` captures wall/tree impacts without NaN/Inf blowup).
         let substeps = (dt / (1.0 / 240.0)).ceil().clamp(1.0, 16.0) as usize;
         let sub_dt = dt / substeps as f32;
-        let accel = local_accel_mps2.clamp(Vec3::splat(-80.0), Vec3::splat(80.0));
+        let max_accel = (40.0 / dt).max(80.0);
+        let accel = local_accel_mps2.clamp(Vec3::splat(-max_accel), Vec3::splat(max_accel));
 
         const M_HEAD: f32 = 10.0;
         const INV_M_HEAD: f32 = 0.1;
@@ -2955,6 +2958,7 @@ impl VehicleSim {
         //    -> `0x004fca20` -> `0x0052d110`) and post-TOI static overlap / resting / brake-wall /
         //    water / high-spin collision (`0x0052753a..0x005275cd`).
         let prev_cog_pos = self.state.cog_pos_phys;
+        let prev_vel_phys = self.state.linear_vel_phys;
         let prev_rot = rot;
         let pre_step_support_force_z = (total_force.z + safe_mass * 9.81).max(0.0);
 
@@ -3087,8 +3091,20 @@ impl VehicleSim {
         {
             let local_vel = new_rot.conjugate() * self.state.linear_vel_phys;
             let fwd_spd = (-local_vel.y).max(0.0);
-            let local_accel = new_rot.conjugate() * (total_force / safe_mass);
-            self.passenger_gforce.step(local_accel, dt);
+            // Retail `0x0052cc30` (`0x0052cd88..0x0052ce4f`): world acceleration `(v_new - v_old) / dt`
+            // computed *after* full TOI collision resolution so wall/tree/terrain impacts drive
+            // both passenger G-force (`0x00523160`) and hinged panel jolts.
+            let a_world_phys = if dt > 1e-6 {
+                (self.state.linear_vel_phys - prev_vel_phys) / dt
+            } else {
+                Vec3::ZERO
+            };
+            let local_accel = new_rot.conjugate() * a_world_phys;
+            // Exact retail `RBR!0x00523160` (`0x0052319f..0x005231db`): `R_car^T * (a_world + g_world)`
+            // (preserving Warthog's retail `+ g` sign in Stage A; documented in `stage-b-backlog.md`).
+            let passenger_accel_local =
+                new_rot.conjugate() * (a_world_phys + Vec3::new(0.0, 0.0, self.gravity_z));
+            self.passenger_gforce.step(passenger_accel_local, dt);
             self.state.passenger_head_pos_vf = self.passenger_gforce.head_pos;
             self.state.passenger_torso_pos_vf = self.passenger_gforce.torso_pos;
             let local_omega = new_rot.conjugate() * self.state.angular_vel_phys;
@@ -5197,5 +5213,62 @@ mod snapshot_tests {
                 "RF inclination edit must dominate RF camber over coupled LF shift: lf_delta={lf_delta}, rf_delta={rf_delta}"
             );
         }
+    }
+
+    #[test]
+    fn bundle4_audit_passenger_gforce_captures_toi_wall_impact_impulse() {
+        use rbr_formats::lsp::LspDocument;
+        // Construct a flat stage with a rigid concrete wall at y = -4.0 m and crash head-on (-Y).
+        let mut stage = flat_test_stage(53);
+        stage.add_synthetic_prop_box(
+            Vec3::new(-6.0, -5.5, -0.5),
+            Vec3::new(6.0, -3.5, 3.0),
+            32,
+            crate::collision::CollisionObjectKind::RigidProp,
+        );
+        let empty = LspDocument::parse_str("").unwrap();
+        let cfg = CarPhysicsConfig::from_documents(
+            "passenger_toi_crash".to_string(),
+            StageSurface::Tarmac,
+            &empty,
+            &empty,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut sim_open = VehicleSim::new(
+            cfg.clone(),
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &flat_test_stage(53),
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        let mut sim = VehicleSim::new(
+            cfg,
+            TyreCompound::default_for(StageSurface::Tarmac),
+            &stage,
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::NEG_Y,
+        );
+        sim_open.state.linear_vel_phys = Vec3::new(0.0, -25.0, 0.0);
+        sim.state.linear_vel_phys = Vec3::new(0.0, -25.0, 0.0);
+        let open_stage = flat_test_stage(53);
+        let mut max_fwd_head_jolt = 0.0f32;
+        let mut max_fwd_torso_jolt = 0.0f32;
+        let mut open_fwd_head_jolt = 0.0f32;
+        for _ in 0..80 {
+            sim_open.step_fixed(&open_stage, CarInputs::default(), FIXED_DT);
+            sim.step_fixed(&stage, CarInputs::default(), FIXED_DT);
+            // Frontal wall hit decelerates along +Y (reversing -Y motion), throwing occupant forward (-Y).
+            open_fwd_head_jolt = open_fwd_head_jolt.max(-sim_open.state.passenger_head_pos_vf.y);
+            max_fwd_head_jolt = max_fwd_head_jolt.max(-sim.state.passenger_head_pos_vf.y);
+            max_fwd_torso_jolt = max_fwd_torso_jolt.max(-sim.state.passenger_torso_pos_vf.y);
+        }
+        assert!(
+            max_fwd_head_jolt > 0.005
+                && max_fwd_torso_jolt > 0.003
+                && max_fwd_head_jolt > open_fwd_head_jolt * 10.0,
+            "TOI wall impact must produce strong forward (-Y) passenger head/torso jolt vs open coast: head={max_fwd_head_jolt}, torso={max_fwd_torso_jolt}, open={open_fwd_head_jolt}"
+        );
     }
 }

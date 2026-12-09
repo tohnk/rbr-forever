@@ -93,8 +93,9 @@ pub use telemetry_export::{
     ngp_all_tsv_columns, sanitize_filename_component,
 };
 pub use trophy_room::{
-    TROPHY_RALLY_STAGE_IDS, TROPHY_WALL_ASSET_PREFIXES, TROPHY_WALL_NAMES, TrophyCabinetState,
-    TrophyShelf, TrophySlot, TrophyTier, TrophyWall,
+    SCHOOL_LESSON_BSTRINGS_KEYS, SCHOOL_LESSON_NAMES, TROPHY_RALLY_STAGE_IDS,
+    TROPHY_WALL_ASSET_PREFIXES, TROPHY_WALL_NAMES, TrophyCabinetState, TrophyShelf, TrophySlot,
+    TrophyTier, TrophyWall,
 };
 pub use tv_camera::{TracksideTvCameraController, TvCameraFrame};
 pub use weather::{DynamicWeatherDaemon, QuickWeatherSelection};

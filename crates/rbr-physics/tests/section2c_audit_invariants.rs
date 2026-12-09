@@ -481,6 +481,11 @@ fn t1_dynamic_props_respect_overhead_deck_invalid_dt_and_rigid_body_sanitizes() 
         color_rgb: [1.0; 3],
         age_s: 0.0,
         settled: false,
+        inv_inertia_diag: rbr_physics::collision::BreakablePropSpec::DEFAULT_INV_INERTIA,
+        sleep_delay_s: rbr_physics::collision::BreakablePropSpec::DEFAULT_SLEEP_DELAY_S,
+        linear_sleep_vel: rbr_physics::collision::BreakablePropSpec::DEFAULT_LINEAR_SLEEP_VEL,
+        angular_sleep_vel: rbr_physics::collision::BreakablePropSpec::DEFAULT_ANGULAR_SLEEP_VEL,
+        low_vel_elapsed_s: 0.0,
     };
     let mut a = [mk_prop(0.4)];
     let mut b = a;
@@ -1205,6 +1210,11 @@ fn r2_water_open_interval_occlusion_and_finite_quat_norm_overflow() {
         color_rgb: [1.0; 3],
         age_s: 0.0,
         settled: false,
+        inv_inertia_diag: rbr_physics::collision::BreakablePropSpec::DEFAULT_INV_INERTIA,
+        sleep_delay_s: rbr_physics::collision::BreakablePropSpec::DEFAULT_SLEEP_DELAY_S,
+        linear_sleep_vel: rbr_physics::collision::BreakablePropSpec::DEFAULT_LINEAR_SLEEP_VEL,
+        angular_sleep_vel: rbr_physics::collision::BreakablePropSpec::DEFAULT_ANGULAR_SLEEP_VEL,
+        low_vel_elapsed_s: 0.0,
     }];
     step_dynamic_props(&mut props, &s, FIXED_DT);
     assert!((props[0].rot_phys.length_squared() - 1.0).abs() < 1e-5);

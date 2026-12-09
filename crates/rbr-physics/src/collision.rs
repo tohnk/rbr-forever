@@ -1868,11 +1868,6 @@ impl StageCollision {
             if plane_d > 0.0 && plane_d < r {
                 cur += (r - plane_d) * n;
                 hit = true;
-            } else if dist_sq > 1e-12 {
-                let dist = dist_sq.sqrt();
-                let dir = diff / dist;
-                cur += (r - dist) * dir;
-                hit = true;
             }
         }
         (cur, hit)
@@ -2189,7 +2184,7 @@ impl StageCollision {
                                         if !tri_overlaps_query(v0, v1, v2) {
                                             continue;
                                         }
-                                        let n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
+                                        let n = (v2 - v0).cross(v1 - v0).normalize_or_zero();
                                         if n.length_squared() <= 0.25 {
                                             continue;
                                         }
@@ -6388,9 +6383,60 @@ mod tests {
         assert!(did_hit, "sphere at x=0.2, r=0.5 must collide with x=0 wall");
         assert!((p_hit.x - 0.5).abs() < 1e-4, "expected push-out to x=0.5, got {p_hit:?}");
 
+        // Retail `0x004fe761` strictly ignores back-faces (`plane_d <= 0.0`).
+        let (p_back, back_hit) = stage.push_sphere_out_of_triangles(Vec3::new(-0.2, 0.0, 0.0), 0.5);
+        assert!(!back_hit, "back-face sphere at x=-0.2 must NOT be pushed further behind wall");
+        assert!((p_back - Vec3::new(-0.2, 0.0, 0.0)).length() < 1e-5);
+
         let (p_clear, clear_hit) = stage.push_sphere_out_of_triangles(Vec3::new(0.8, 0.0, 0.0), 0.5);
         assert!(!clear_hit, "sphere at x=0.8, r=0.5 must be clear of x=0 wall");
         assert!((p_clear - Vec3::new(0.8, 0.0, 0.0)).length() < 1e-5);
+
+        // 1b. Shipped `.col` terrain winding regression (`RBR!0x004fe733..0x004fe755`):
+        // `(v2 - v0) × (v1 - v0)` must point +Z upward on >90% of `track-23_O.col` triangles,
+        // push a sphere 0.2 m above the road strictly upward (+Z), and ignore a sphere below.
+        let col_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../out/rbr_game/Maps/track-23_O.col");
+        if let Ok(raw) = fs::read(&col_path)
+            && let Ok(col) = rbr_formats::col::ColFile::parse(&raw)
+        {
+            let col_stage = StageCollision::from_parts(col, None, SurfaceDatabase::default());
+            let mut tris = Vec::new();
+            let empty_ignored = BTreeSet::new();
+            col_stage.query_aabb_triangles(
+                Vec3::new(-10_000.0, -10_000.0, -10_000.0),
+                Vec3::new(10_000.0, 10_000.0, 10_000.0),
+                &empty_ignored,
+                50_000,
+                &mut tris,
+            );
+            let non_flat: Vec<&WorldCollisionTriangle> = tris
+                .iter()
+                .filter(|t| t.object_kind == CollisionObjectKind::Terrain && t.normal.z.abs() > 0.1)
+                .collect();
+            let up_count = non_flat.iter().filter(|t| t.normal.z > 0.0).count();
+            assert!(
+                !non_flat.is_empty() && (up_count as f32 / non_flat.len() as f32) > 0.90,
+                "track-23_O.col terrain normals must be >90% +Z upward, got {up_count}/{}",
+                non_flat.len()
+            );
+            if let Some(flat_tri) = non_flat.iter().find(|t| t.normal.z > 0.98) {
+                let c = (flat_tri.vertices[0] + flat_tri.vertices[1] + flat_tri.vertices[2]) / 3.0;
+                let above = c + Vec3::new(0.0, 0.0, 0.2);
+                let (pushed_up, hit_up) = col_stage.push_sphere_out_of_triangles(above, 0.5);
+                assert!(hit_up, "sphere 0.2 m above road triangle must collide");
+                assert!(
+                    pushed_up.z > above.z + 0.2,
+                    "sphere above road must push strictly upward (+Z): {above:?} -> {pushed_up:?}"
+                );
+                let below = c - Vec3::new(0.0, 0.0, 0.2);
+                let (pushed_dn, _hit_dn) = col_stage.push_sphere_out_of_triangles(below, 0.5);
+                assert!(
+                    pushed_dn.z >= below.z - 1e-4,
+                    "sphere below road back-face must not be pushed further downward: {below:?} -> {pushed_dn:?}"
+                );
+            }
+        }
 
         // 2. Animated character collision proxy (`0x00440980`: r=0.3 m at z=+1.0 m, spectator flag).
         let before = stage.damping_volume_count();
