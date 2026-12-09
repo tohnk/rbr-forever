@@ -1503,6 +1503,7 @@ impl Renderer {
         let mut windscreen_renderer =
             WindscreenRenderer::new(&device, &queue, config.color_format, &atlases);
         windscreen_renderer.set_car_windscreen_aspect(scene.windscreen_quad_aspect);
+        windscreen_renderer.set_car_wiper_pivots(scene.windscreen_wiper_pivots);
         let post_process_renderer = PostProcessRenderer::new(&device, config.color_format);
         let hud_renderer =
             HudRenderer::new(&device, &queue, config.color_format, scene.game_root.as_deref());
@@ -1822,6 +1823,8 @@ impl Renderer {
         self.windscreen_renderer.reset_for_scene();
         self.windscreen_renderer
             .set_car_windscreen_aspect(scene.windscreen_quad_aspect);
+        self.windscreen_renderer
+            .set_car_wiper_pivots(scene.windscreen_wiper_pivots);
         self.post_process_renderer.reset_for_scene();
         self.live_world_renderer.clear_transient_scene_state();
         self.sun_flare_renderer.reset_for_scene(&self.queue);
@@ -5576,7 +5579,11 @@ impl Renderer {
         } else {
             self.frame_dt_s
         };
-        self.post_process_renderer.step(pp_dt_s);
+        if !overlay_active {
+            self.post_process_renderer.step(pp_dt_s);
+        } else {
+            self.post_process_renderer.invalidate_trail_history();
+        }
         let pp_scene_active = !overlay_active && self.post_process_renderer.is_active();
         {
             let scene_target_view = if pp_scene_active {

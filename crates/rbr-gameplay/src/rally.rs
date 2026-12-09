@@ -469,11 +469,11 @@ pub fn export_stage_times_txt(
 /// Retail AI progressive false-start penalties (`RBR!0x005c95e2`: `10 / 60 / 180 s`; 4th retires).
 pub const AI_FALSE_START_PENALTIES_S: [f32; 3] = [10.0, 60.0, 180.0];
 
-/// Retail Service Park pre-rally budget (minutes, `RBR!0x005c70c0` kind 7).
+/// Retail Service Park pre-rally budget (minutes, `RBR!0x005c70b0` kind 7).
 pub const SERVICE_PRE_RALLY_MINUTES: u32 = 20;
-/// Retail Service Park daytime leg budget (minutes, `RBR!0x005c70c0` kind 5, after SS1 & SS3).
+/// Retail Service Park daytime leg budget (minutes, `RBR!0x005c70b0` kind 5, after SS1 & SS3).
 pub const SERVICE_SHORT_MINUTES: u32 = 20;
-/// Retail Service Park overnight budget (minutes, `RBR!0x005c70c0` kind 6 `OSERVICE`, after SS4).
+/// Retail Service Park overnight budget (minutes, `RBR!0x005c70b0` kind 6 `OSERVICE`, after SS4).
 pub const SERVICE_OVERNIGHT_MINUTES: u32 = 40;
 
 /// Synthesizes a realistic stock/theme-scaled PAR finish time (s) for BTB or non-classic RSF
@@ -524,7 +524,7 @@ pub fn retail_ai_par_multiplier(season_tier: u8, _stage_id: u32, wet: bool) -> f
 }
 
 /// Retail Service Park schedule after `stage_index` (`0`-based) in a multi-stage rally
-/// (`RBR!0x005d3b9b..0x005d3d30`, `0x005c70c0`):
+/// (`RBR!0x005d3b9b..0x005d3d30`, `0x005c70b0`):
 /// - `20 min` after SS1 (`idx == 0`) and SS3 (`idx == 2`)
 /// - `40 min` overnight (`OSERVICE`) after SS4 (`idx == 3`)
 /// - `None` after SS2 (`idx == 1`), SS5 (`idx == 4`), SS6 (`idx == 5`), or the final stage.
@@ -1842,7 +1842,7 @@ pub struct RallyCampaign {
     /// When `true`, player stage retirements continue to the next stage with a Superally time
     /// penalty instead of retiring from the rally (default `false`, retail Championship rule).
     pub superally_enabled: bool,
-    /// Pre-rally Service Park budget in minutes (`20 min` kind 7, `RBR!0x005c70c0`).
+    /// Pre-rally Service Park budget in minutes (`20 min` kind 7, `RBR!0x005c70b0`).
     pub pre_rally_service_minutes: u32,
     /// Active AI Theme Pack identifier (`"stock"`, `"WRC2019"`, `"106Cup"`, etc.).
     pub ai_theme_id: String,
@@ -1936,7 +1936,7 @@ impl RallyCampaign {
                 let synth = synthesize_stage_par_time_s(stage_len_km, &surface_hint, 1.0);
                 (synth, [synth / 3.0; 3], true)
             };
-            // Authentic retail RBR Service Park schedule (`RBR!0x005d3b9b..0x005d3d30`, `0x005c70c0`):
+            // Authentic retail RBR Service Park schedule (`RBR!0x005d3b9b..0x005d3d30`, `0x005c70b0`):
             // 20 min after SS1 (idx 0) & SS3 (idx 2), 40 min overnight after SS4 (idx 3), none after SS2/SS5/SS6.
             let service_after_minutes = retail_service_after_minutes(idx, slots.len());
 

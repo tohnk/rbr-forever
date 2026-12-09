@@ -410,9 +410,10 @@ pub enum StageEvent {
     ChassisImpact {
         intensity: f32,
     },
-    /// Suspension bump-stop bottom-out thump (`[CAR::SUSPENSION]` `Sus1..4`,
-    /// `RBR!0x004ae2fe`: normalized strut compression ratio `> 0.80`).
+    /// Suspension bump-stop / strut impact (`[CAR::SUSPENSION]` `Sus1..4` & ranged bump,
+    /// `RBR!0x004ae260` / `0x004d77c0`, per-wheel `wheel_idx` in `0..=3`).
     SuspensionHit {
+        wheel_idx: u8,
         intensity: f32,
     },
 }
@@ -509,6 +510,9 @@ pub struct StageSession {
     pub stopped_ticks: u32,
     /// Retail `CHUD+0x138 = 4` stopped/inverted Call-for-Help prompt indicator (`0x004e9c02`).
     pub cfh_prompt_active: bool,
+    /// Latest live `.col` ±10 m vertical ground probe (`RBR!0x004e7730` / `0x004e54a0`) used to
+    /// suppress `cfh_prompt_active` over bit-15 no-CFH water/bridge/cliff zones.
+    last_cfh_ground_probe: Option<CallForHelpGroundProbe>,
     /// Retail `CHUD+0x270` outside-assistance timer (`0.0` on signal, `9999.9` inactive;
     /// `RBR!0x005772e0` / `0x00573900` / `0x00576710`).
     outside_assistance_age_s: f32,
@@ -764,6 +768,7 @@ impl StageSession {
             stopped_prev_dist_m: start_dist_m,
             stopped_ticks: 0,
             cfh_prompt_active: false,
+            last_cfh_ground_probe: None,
             outside_assistance_age_s: OUTSIDE_ASSISTANCE_INACTIVE_AGE_S,
             outside_assistance_charged: true,
             rollover_timer_s: 0.0,
@@ -819,6 +824,7 @@ impl StageSession {
         self.stopped_prev_dist_m = self.projection.distance_m;
         self.stopped_ticks = 0;
         self.cfh_prompt_active = false;
+        self.last_cfh_ground_probe = None;
     }
 
     /// Resets the stage run cleanly back to the start line (used on `R` full restart).
@@ -1284,6 +1290,12 @@ impl StageSession {
     /// `ground = None`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0056a620, rbr_sse_non4gb:0x00573920, rbr_sse_non4gb:0x004e7730
+    /// Updates the latest `.col` vertical ground contact probe (`RBR!0x004e7730` / `0x004e54a0`)
+    /// so `StageSession::update` suppresses `cfh_prompt_active` over bit-15 no-CFH zones.
+    pub fn set_cfh_ground_probe(&mut self, probe: Option<CallForHelpGroundProbe>) {
+        self.last_cfh_ground_probe = probe;
+    }
+
     pub fn can_call_for_help(&self, linear_vel_phys: Vec3) -> Result<(), CallForHelpRejectReason> {
         self.can_call_for_help_with_ground(linear_vel_phys, None)
     }
@@ -1671,19 +1683,25 @@ impl StageSession {
             events.push(StageEvent::ChassisImpact { intensity });
         }
 
-        // Retail `RBR!0x004ae2fe..0x004ae392`: `[CAR::SUSPENSION]` bump-stop hit when any
-        // grounded strut compresses past `0.80` (`0x72f610`) of full travel.
+        // Retail `RBR!0x004ae260..0x004ae392`: per-wheel suspension bump-stop / ranged impact
+        // (`[edi+0x08] > 0.01` ranged bump + `> 0.80` `[CAR::SUSPENSION]` thump).
         if self.suspension_hit_cooldown_s <= 0.0 && self.total_steps > 5 {
-            let max_comp_ratio = vehicle
-                .wheels
-                .iter()
-                .filter(|w| w.grounded && w.compression_ratio.is_finite())
-                .map(|w| w.compression_ratio)
-                .fold(0.0f32, f32::max);
+            let mut best_wheel = 0usize;
+            let mut max_comp_ratio = 0.0f32;
+            for (wi, w) in vehicle.wheels.iter().enumerate() {
+                if w.grounded && w.compression_ratio.is_finite() && w.compression_ratio > max_comp_ratio
+                {
+                    max_comp_ratio = w.compression_ratio;
+                    best_wheel = wi;
+                }
+            }
             if max_comp_ratio > 0.80 {
                 let intensity = ((max_comp_ratio - 0.80) / 0.25).clamp(0.15, 1.0);
                 self.suspension_hit_cooldown_s = 0.18;
-                events.push(StageEvent::SuspensionHit { intensity });
+                events.push(StageEvent::SuspensionHit {
+                    wheel_idx: best_wheel as u8,
+                    intensity,
+                });
             }
         }
 
@@ -2190,8 +2208,12 @@ impl StageSession {
                         } else if self.rollover_timer_s > FEW_WHEELS_CFH_PROMPT_S
                             || self.stopped_ticks > STOPPED_RETIRE_TICKS_NGP
                         {
-                            self.cfh_prompt_active =
-                                self.can_call_for_help(vehicle.linear_vel_phys).is_ok();
+                            self.cfh_prompt_active = self
+                                .can_call_for_help_with_ground(
+                                    vehicle.linear_vel_phys,
+                                    self.last_cfh_ground_probe,
+                                )
+                                .is_ok();
                         } else {
                             self.cfh_prompt_active = false;
                         }
@@ -3006,7 +3028,7 @@ mod tests {
         st_ra10.engine_temp_k = 415.0;
         let ev_ra10 = sess.update(&st_ra10, &CarInputs::default(), 0.05);
         assert!(
-            ev_ra10.iter().any(|e| matches!(e, StageEvent::SuspensionHit { intensity } if *intensity > 0.4)),
+            ev_ra10.iter().any(|e| matches!(e, StageEvent::SuspensionHit { intensity, .. } if *intensity > 0.4)),
             "RA-10: compression_ratio > 0.80 must emit SuspensionHit, got {ev_ra10:?}"
         );
         assert!(
@@ -3695,6 +3717,26 @@ mod tests {
             ),
             Ok(()),
             "0x005666b0 allow_cfh_anywhere MUST bypass ground raycast flags"
+        );
+
+        // L4: `StageSession::update` honors `set_cfh_ground_probe` bit-15 no-CFH suppression.
+        let mut s_blocked = make_session();
+        s_blocked.set_cfh_ground_probe(Some(CallForHelpGroundProbe {
+            hit_flags: Some((true, false)),
+            ..CallForHelpGroundProbe::default()
+        }));
+        let parked = VehicleState {
+            cog_pos_phys: Vec3::new(0.0, 20.0, 0.5),
+            is_mechanically_drivable: true,
+            ..VehicleState::default()
+        };
+        let idle = CarInputs::default();
+        for _ in 0..220 {
+            let _ = s_blocked.update(&parked, &idle, 0.1);
+        }
+        assert!(
+            !s_blocked.cfh_prompt_active,
+            "L4: StageSession::update must suppress cfh_prompt_active on .col bit-15 no-CFH ground"
         );
     }
 }

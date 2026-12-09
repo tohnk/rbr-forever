@@ -388,15 +388,21 @@ impl PostProcessRenderer {
         }
     }
 
-    /// Resets transient history/timers on scene reload without rebuilding any GPU pipelines.
-    pub(crate) fn reset_for_scene(&mut self) {
-        self.car_speed_mps = 0.0;
-        self.crash_trail_timer_s = 0.0;
+    /// Invalidates cached `CTrailFilter` history (called while pause/menu overlay is open so
+    /// resuming never blends against a stale pre-pause frame).
+    pub(crate) fn invalidate_trail_history(&mut self) {
         if let Some(t) = self.targets.as_mut()
             && let Some(tr) = t.trail.as_mut()
         {
             tr.primed = false;
         }
+    }
+
+    /// Resets transient history/timers on scene reload without rebuilding any GPU pipelines.
+    pub(crate) fn reset_for_scene(&mut self) {
+        self.car_speed_mps = 0.0;
+        self.crash_trail_timer_s = 0.0;
+        self.invalidate_trail_history();
     }
 
     fn create_rt(

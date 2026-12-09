@@ -78,6 +78,12 @@ fn sample_scene_srgb(uv: vec2<f32>) -> vec3<f32> {
 @fragment
 fn fs_single_pass(in: VsOut) -> @location(0) vec4<f32> {
     let mode = u32(pp.params.x + 0.5);
+    if (mode == 6u) {
+        // Blit an already-sRGB `Rgba8Unorm` history target (`CTrailFilter` `trail_dim.hlsl`) to main RT
+        // without wasting a redundant `sample_scene_srgb(in.uv)` fetch.
+        let blit_srgb = clamp(textureSample(tex_primary, pp_sampler, in.uv).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(srgb_to_target(blit_srgb), 1.0);
+    }
     let src = sample_scene_srgb(in.uv);
     var out_srgb = src;
 
@@ -112,23 +118,20 @@ fn fs_single_pass(in: VsOut) -> @location(0) vec4<f32> {
     } else if (mode == 5u) {
         // Retail `CNegativeFilter` (`filter/hlsl/negative.hlsl`, `RBR!0x006233d0`):
         out_srgb = vec3<f32>(1.0) - src;
-    } else if (mode == 6u) {
-        // Blit an already-sRGB `Rgba8Unorm` history target (`CTrailFilter` `trail_dim.hlsl`) to main RT.
-        out_srgb = clamp(textureSample(tex_primary, pp_sampler, in.uv).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     return vec4<f32>(srgb_to_target(out_srgb), 1.0);
 }
 
 // Pass 0 of `CGaussianFilter` (`filter/downsample.ps`, `RBR!0x00623e90`):
-// outputs bright-pass sRGB mask into quarter-res `Rgba8Unorm` RT.
+// outputs monochrome bright-pass sRGB mask (`dp3 r0, t0_bx2, c2` -> scalar luminance) into quarter-res RT.
 @fragment
 fn fs_glow_downsample(in: VsOut) -> @location(0) vec4<f32> {
     let srgb = sample_scene_srgb(in.uv);
     let lum = dot(srgb * 2.0 - vec3<f32>(1.0), vec3<f32>(0.33));
     let r = clamp((lum * 2.0 - 1.0) * 0.4, 0.0, 1.0);
     let bright = clamp(r * 16.0, 0.0, 1.0);
-    return vec4<f32>(clamp(srgb * bright, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return vec4<f32>(vec3<f32>(bright), 1.0);
 }
 
 // Separable 13-tap Gaussian blur (`v_bloom.hlsl` & `h_bloom.hlsl`) operating on quarter-res `Rgba8Unorm`.

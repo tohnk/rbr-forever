@@ -3220,7 +3220,10 @@ pub fn apply_gear_crunch_wear(
         1.0
     };
     let term = impulse * coef * dat_10185468;
-    let delta = (rand01 * term * term).max(0.0);
+    // Retail `RBR!0x004f1000` / `0x00509253`: scale gear-crunch wear by `DamageDifficulty::drive_scale()`.
+    let drive_scale = crate::damage_graph::DamageDifficulty::from_u8(damage.damage_difficulty)
+        .drive_scale();
+    let delta = (rand01 * term * term * drive_scale).max(0.0);
     let g = gear_idx.min(9);
     damage.gear_health[g] = (damage.gear_health[g] - delta).clamp(0.0, 1.0);
     damage.sync_gearbox_health_from_gears();
@@ -4424,14 +4427,10 @@ fn step_engine_cooling(
     );
     state.engine_coolant_temp_k = state.engine_coolant_temp_k.clamp(amb_k, 600.0);
     state.radiator_coolant_temp_k = state.radiator_coolant_temp_k.clamp(amb_k, 600.0);
-
-    // 6. Severe overheat mechanical health drain (`RBR!0x00518b20`, gated on `engine_firing` so a
-    //    stalled/parked engine never bleeds `engine_health` — `D2-R3-1`).
-    if engine_firing && (state.engine_coolant_temp_k > 393.15 || state.engine_temp_k > 440.0) {
-        let excess =
-            ((state.engine_coolant_temp_k - 393.15).max(state.engine_temp_k - 440.0)) / 40.0;
-        damage.engine_health = (damage.engine_health - excess * 0.025 * dt).clamp(0.0, 1.0);
-    }
+    // Retail `RBR!0x00518890`/`0x00518b20` contain no synthetic `engine_health` overheat drain:
+    // overheating destroys the engine strictly via head-gasket cylinder wear (`0x0050d870`) and
+    // hot oil-starvation friction (`0x0050e660`).
+    let _ = engine_firing;
 }
 
 /// Evaluates retail `RBR!0x0050e520` / `0x0051850b` unburned exhaust fuel reservoir and LCG
@@ -4976,11 +4975,15 @@ pub fn step_powertrain(
         state.starter_hold_s = 0.0;
     }
     let in_starter_window = state.starter_hold_s > 0.5 && state.starter_hold_s <= 2.5;
-    // Exact `RBR!0x0050a25c` -> `NGP.dll!0x10045770..0x100458e4` (`RP2-2`): starter cranks
-    // whenever ignition is held in `0.5..=2.5 s` and `engine_omega < idle_omega` (NOT gated on
-    // `state.stalled`), so the `0.75..1.0 * idle_omega` linear fade stays active past `0.5 * idle_omega`.
-    let starter_torque =
-        if engine_alive && state.engine_omega < idle_omega && wants_crank && in_starter_window {
+    // Exact `RBR!0x00506cd8` + `0x0050a25c` -> `NGP.dll!0x10045770..0x100458e4`: starter cranks
+    // only when `starter_intact` (`[CDrive::CDamage + 0x7c] != 0`), engine is alive, ignition is
+    // held in `0.5..=2.5 s`, and `engine_omega < idle_omega`.
+    let starter_torque = if engine_alive
+        && damage.starter_intact
+        && state.engine_omega < idle_omega
+        && wants_crank
+        && in_starter_window
+    {
         // Exact `NGP.dll!0x100457ab..0x100458d8` (rev 779):
         // cranks only within `0.5..=2.5 s` hold window, linearly fades from `0.75 * idle_omega`
         // to `0.0` at `idle_omega`, drains `starter_health` at `0.02 * factor * dt`, and caps at `80 N·m`.
@@ -6948,8 +6951,10 @@ mod rpl_damage_snapshot_tests {
 
         // H1-1: Broken brake circuit zeroes front footbrake torque while keeping rear & handbrake active.
         let mut pt = PowertrainState::new(&cfg);
-        let mut dmg = VehicleDamageState::default();
-        dmg.brake_circuit_intact = false;
+        let mut dmg = VehicleDamageState {
+            brake_circuit_intact: false,
+            ..VehicleDamageState::default()
+        };
         let out_brk = step_powertrain(
             &cfg,
             &mut pt,
@@ -6972,8 +6977,10 @@ mod rpl_damage_snapshot_tests {
         let mut pt_act = PowertrainState::new(&cfg);
         pt_act.current_gear = 3;
         pt_act.target_gear = 3;
-        let mut dmg_act = VehicleDamageState::default();
-        dmg_act.gear_actuator_intact = false;
+        let mut dmg_act = VehicleDamageState {
+            gear_actuator_intact: false,
+            ..VehicleDamageState::default()
+        };
         assert!(!pt_act.admit_gear_request(&cfg, &mut dmg_act, 4, 20.0, 60.0, 0.0, true, false));
         let _ = step_powertrain(
             &cfg,
@@ -7034,8 +7041,10 @@ mod rpl_damage_snapshot_tests {
 
         // H2: Over-rev drains oil_level (+0x58), and oil_level < 0.101 kills engine (+0x74=0) & triggers fire.
         let mut pt_ov = PowertrainState::new(&cfg);
-        let mut dmg_ov = VehicleDamageState::default();
-        dmg_ov.oil_level = 0.11;
+        let mut dmg_ov = VehicleDamageState {
+            oil_level: 0.11,
+            ..VehicleDamageState::default()
+        };
         let over_omega = cfg.engine.rpm_limit * RAD_PER_SEC_PER_RPM * 1.15;
         for _ in 0..100 {
             pt_ov.engine_omega = over_omega;
@@ -7151,6 +7160,42 @@ mod rpl_damage_snapshot_tests {
         assert!(
             !pt_gp.admit_gear_request(&cfg, &mut dmg_gp, 2, 45.0, fast_omega_driven, 0.0, true, false),
             "gear_protection must reject downshift to 1st that exceeds 1.05*rpm_limit"
+        );
+
+        // L3: DamageDifficulty::Off (`drive_scale() == 0.0`) inflicts 0 gear-crunch wear,
+        //     and `starter_intact == false` blocks cranking even if `starter_health == 1.0`.
+        let mut dmg_off = VehicleDamageState {
+            damage_difficulty: 0, // Off
+            ..Default::default()
+        };
+        let mut seed = 1u32;
+        let _ = apply_gear_crunch_wear(&cfg, &mut dmg_off, 4, 250.0, 1.0, &mut seed);
+        assert_eq!(
+            dmg_off.gear_health[4], 1.0,
+            "L3: DamageDifficulty::Off (drive_scale=0.0) must inflict zero gear-crunch wear"
+        );
+
+        let mut pt_st = PowertrainState::new(&cfg);
+        pt_st.engine_omega = 0.0;
+        pt_st.starter_hold_s = 1.0;
+        let mut dmg_st = VehicleDamageState {
+            starter_intact: false,
+            starter_health: 1.0,
+            ..Default::default()
+        };
+        let _ = step_powertrain(
+            &cfg,
+            &mut pt_st,
+            &mut dmg_st,
+            PowertrainStepInput {
+                ignition_starter: true,
+                dt,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !pt_st.starter_active,
+            "L3 (0x00506cd8): starter_intact=false must block cranking even when starter_health=1.0"
         );
     }
 }

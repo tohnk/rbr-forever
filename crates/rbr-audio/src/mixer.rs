@@ -2688,8 +2688,8 @@ impl MixerState {
                         }
                     }
                 }
-                if p.interior_view && !self.dogring_rattle_clips.is_empty() {
-                    if extras.dogring_rattle_freq_hz > 0.1 && extras.dogring_rattle_vol > 1e-4 {
+                if !self.dogring_rattle_clips.is_empty() {
+                    if p.interior_view && extras.dogring_rattle_freq_hz > 0.1 && extras.dogring_rattle_vol > 1e-4 {
                         let period = (1.0 / extras.dogring_rattle_freq_hz).clamp(0.015, 2.0);
                         self.dogring_rattle_accum += inv_sr;
                         if self.dogring_rattle_accum >= period {
@@ -2717,14 +2717,19 @@ impl MixerState {
                     } else {
                         self.dogring_rattle_accum = 0.0;
                     }
+                    // Always advance active rattle cursors outside `if p.interior_view` so
+                    // switching cockpit -> exterior drains in-flight samples cleanly instead of
+                    // freezing them mid-sample and clicking on return to cockpit.
                     for slot in &mut self.dogring_rattle_voices {
                         let Some(v) = slot.as_mut() else {
                             continue;
                         };
                         if let Some(s) = v.next_sample(&self.dogring_rattle_clips, sr) {
-                            let scaled = s * g_effects * std::f32::consts::FRAC_1_SQRT_2;
-                            stage_l += scaled;
-                            stage_r += scaled;
+                            if p.interior_view {
+                                let scaled = s * g_effects * std::f32::consts::FRAC_1_SQRT_2;
+                                stage_l += scaled;
+                                stage_r += scaled;
+                            }
                         } else {
                             *slot = None;
                         }

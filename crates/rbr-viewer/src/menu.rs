@@ -3640,6 +3640,14 @@ impl LauncherMenu {
         // Global tab navigation & escape/resume
         match code {
             KeyCode::Escape => {
+                // Retail `CMenuForceFeedback::OnBack` (`RBR!0x00595c20`): block Back/Escape while
+                // the 6-second 3-stage `FF_TEST` sequence (`0x004c5e20`) is active.
+                if self.active_tab == MenuTab::Controls
+                    && self.controls_sub_page == ControlsSubPage::CameraFfbFilters
+                    && self.ffb_test_stage_label.is_some()
+                {
+                    return MenuCommand::None;
+                }
                 if can_resume {
                     self.open = false;
                     return MenuCommand::CloseResume;

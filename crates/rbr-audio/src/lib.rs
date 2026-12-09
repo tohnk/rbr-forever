@@ -2051,28 +2051,66 @@ impl AudioEngine {
     }
 
     /// Triggers a retail suspension bottom-out/jounce thump (`Effects.ini` `[CAR::SUSPENSION]`,
-    /// `RBR!0x004d77c0` / `0x004d785f`), scaled by `audio.ini[AMP::SOUNDS].Suspension` with interior LP gating.
+    /// `RBR!0x004ae260` / `0x004d77c0`), gated on interior view (`0x004ae310`), panned to the
+    /// active wheel, playing soft ranged impact (`(val + 1.0) * 200.0`) for `val > 0.01` and
+    /// `[CAR::SUSPENSION]` at unity `pitch = 1.0` for `val > 0.80` (scaled by `amp.suspension`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x004d77c0
+    /// Provenance: rbr_sse_non4gb:0x004ae260, rbr_sse_non4gb:0x004d77c0
     pub fn trigger_suspension_hit(&mut self, intensity: f32) {
-        if self.muted || self.sfx.suspension_hits.is_empty() {
+        self.trigger_suspension_hit_wheel(0, intensity);
+    }
+
+    /// Per-wheel retail `CCarSound::OnSuspensionImpactSignal` (`RBR!0x004ae260` + `0x004d77c0`).
+    pub fn trigger_suspension_hit_wheel(&mut self, wheel_idx: usize, intensity: f32) {
+        if self.muted || !self.last_interior_view {
             return;
         }
         let inten = sanitize_f32(intensity, 0.0).clamp(0.0, 1.0);
-        if inten < 0.1 {
+        if inten <= 0.01 {
             return;
         }
-        let gain = (0.20 + inten * 0.45) * self.audio_ini.amp.suspension;
-        if gain > 1e-4 {
-            let idx = self.next_idx(self.sfx.suspension_hits.len());
-            let clip = Arc::clone(&self.sfx.suspension_hits[idx]);
-            self.play_exterior_one_shot_panned_bus(
-                clip,
-                gain,
-                0.92 + (idx as f32) * 0.05,
-                0.0,
-                DistanceBus::ImpactRanged,
-            );
+        let wi = wheel_idx.min(3);
+        let pan = sanitize_f32(
+            f32::from_bits(self.shared_params.wheel_pans[wi].load(Ordering::Relaxed)),
+            if wi.is_multiple_of(2) { -0.55 } else { 0.55 },
+        )
+        .clamp(-1.0, 1.0);
+        // Retail `0x004ae328..0x004ae330`: for `val > 0.01`, play ranged impact `(val + 1.0) * 200.0`.
+        if !self.sfx.impacts_ranged.is_empty() {
+            let jitter = self.next_idx(3);
+            if let Some(r_idx) = Self::ranged_impact_index(
+                (inten + 1.0) * 200.0,
+                jitter,
+                self.sfx.impacts_ranged.len(),
+            ) {
+                let clip = Arc::clone(&self.sfx.impacts_ranged[r_idx]);
+                let ranged_gain = (0.12 + inten * 0.25) * self.audio_ini.amp.suspension;
+                if ranged_gain > 1e-4 {
+                    self.play_exterior_one_shot_panned_bus(
+                        clip,
+                        ranged_gain,
+                        1.0,
+                        pan,
+                        DistanceBus::ImpactRanged,
+                    );
+                }
+            }
+        }
+        // Retail `0x004ae367..0x004ae388` -> `0x004d77c0`: for `val > 0.80`, play `[CAR::SUSPENSION]`
+        // at wheel 3D pan with unity `pitch = 1.0`.
+        if inten > 0.80 && !self.sfx.suspension_hits.is_empty() {
+            let gain = (0.20 + inten * 0.45) * self.audio_ini.amp.suspension;
+            if gain > 1e-4 {
+                let idx = self.next_idx(self.sfx.suspension_hits.len());
+                let clip = Arc::clone(&self.sfx.suspension_hits[idx]);
+                self.play_exterior_one_shot_panned_bus(
+                    clip,
+                    gain,
+                    1.0,
+                    pan,
+                    DistanceBus::ImpactRanged,
+                );
+            }
         }
     }
 
@@ -3004,8 +3042,11 @@ impl AudioEngine {
                 StageEvent::ChassisImpact { intensity } => {
                     self.trigger_impact(*intensity, ImpactAudioKind::HardWall, 0.0);
                 }
-                StageEvent::SuspensionHit { intensity } => {
-                    self.trigger_suspension_hit(*intensity);
+                StageEvent::SuspensionHit {
+                    wheel_idx,
+                    intensity,
+                } => {
+                    self.trigger_suspension_hit_wheel(usize::from(*wheel_idx), *intensity);
                 }
                 StageEvent::OutsideAssistanceCarReset { .. }
                 | StageEvent::SpectatorFlipStart { .. }
@@ -5677,8 +5718,10 @@ mod tests {
             replay_music: 0.0,
             force_in_car_sound: false,
         });
-        let mut silent_veh = VehicleState::default();
-        silent_veh.engine_rpm = 0.0;
+        let silent_veh = VehicleState {
+            engine_rpm: 0.0,
+            ..VehicleState::default()
+        };
         let idle_in = CarInputs::default();
         // Exterior view -> baseline ambient only (GearChanged must add zero energy).
         eng.update_vehicle(&silent_veh, &idle_in, SurfaceType::Gravel, false);
@@ -5711,7 +5754,9 @@ mod tests {
         );
         // Zero-crossing check: 1200 Hz clip has ~5x more zero crossings than 240 Hz dogring!
         let zc = buf
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| c[0])
             .collect::<Vec<_>>()
             .windows(2)
@@ -5732,6 +5777,46 @@ mod tests {
         assert!(
             rms_bov > 0.01,
             "P-6: BlowOffValve must route to g_effects (0x01660e10), audible with engine=0 (rms={rms_bov:.5})"
+        );
+
+        // 4. P-10 (`0x004ae260`): SuspensionHit requires interior view and pans FL (wheel 0) to Left!
+        eng.sfx.suspension_hits = vec![Arc::new(AudioClip::synth_chime(48_000, &[400.0], 0.10))];
+        eng.update_vehicle(&silent_veh, &idle_in, SurfaceType::Gravel, false);
+        for _ in 0..8 {
+            buf.fill(0.0);
+            eng.mix_offline_into(&mut buf, 2);
+        }
+        let base_ext_s = rms(&buf);
+        eng.handle_stage_events(&[StageEvent::SuspensionHit {
+            wheel_idx: 0,
+            intensity: 0.9,
+        }]);
+        buf.fill(0.0);
+        eng.mix_offline_into(&mut buf, 2);
+        let after_ext_s = rms(&buf);
+        assert!(
+            (after_ext_s - base_ext_s).abs() < 0.002 && after_ext_s < 0.005,
+            "P-10: SuspensionHit must be gated off in exterior view (base={base_ext_s:.5}, after={after_ext_s:.5})"
+        );
+
+        eng.update_vehicle(&silent_veh, &idle_in, SurfaceType::Gravel, true);
+        eng.handle_stage_events(&[StageEvent::SuspensionHit {
+            wheel_idx: 0,
+            intensity: 0.9,
+        }]);
+        buf.fill(0.0);
+        eng.mix_offline_into(&mut buf, 2);
+        let l_rms = {
+            let e: f64 = buf.as_chunks::<2>().0.iter().map(|c| f64::from(c[0]) * f64::from(c[0])).sum();
+            (e / (buf.len() / 2) as f64).sqrt() as f32
+        };
+        let r_rms = {
+            let e: f64 = buf.as_chunks::<2>().0.iter().map(|c| f64::from(c[1]) * f64::from(c[1])).sum();
+            (e / (buf.len() / 2) as f64).sqrt() as f32
+        };
+        assert!(
+            l_rms > r_rms * 1.2 && l_rms > 0.02,
+            "P-10: FL wheel 0 SuspensionHit must pan left in interior view (L={l_rms:.5}, R={r_rms:.5})"
         );
     }
 }

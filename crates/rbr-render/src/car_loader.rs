@@ -618,6 +618,7 @@ pub fn load_car_into_scene_with_cache(
     // rotors (`SwitchBox=brakedisc_*`, 91 shipped pairs) are tagged `BrakeDiscCold` to prevent
     // Z-fighting when glowing, while keeping caliper-bearing cold meshes (`Lotus_Exige`) visible.
     let mut lit_brakedisc_verts = [0usize; 4];
+    let mut windscreen_basis: Option<(Vec3, Vec3, Vec3)> = None;
     if !opts.as_ghost && !opts.preview_only {
         for m in &car_scene.meshes {
             let low = m.name.to_ascii_lowercase();
@@ -677,6 +678,7 @@ pub fn load_car_into_scene_with_cache(
                         let w = (bl - br).length();
                         let h = (tr - br).length();
                         if h > 1e-4 && w > 1e-4 {
+                            windscreen_basis = Some((br, bl, tr));
                             let asp = w / h;
                             if asp.is_finite() && (0.5..=4.0).contains(&asp) {
                                 scene.windscreen_quad_aspect = Some(asp);
@@ -1428,6 +1430,11 @@ pub fn load_car_into_scene_with_cache(
                 RenderLayer::Cutout
             } else if is_glass || is_car_plastic_opacity {
                 RenderLayer::Transparent
+            } else if resolved.two_sided {
+                // Retail `HedgeHog3D.dll!0x1003eca0`: `(Requirements & 1) != 0` sets `D3DCULL_NONE`
+                // on all shader classes, not only `CHH_ShaderDiffuse` (`alpha_cutout` stays false
+                // when `!is_cutout && !is_car_plastic_opacity`).
+                RenderLayer::Cutout
             } else {
                 RenderLayer::Opaque
             };
@@ -1804,6 +1811,23 @@ pub fn load_car_into_scene_with_cache(
         anchors.hand_r_handbrake_pos =
             resolve_shifted("D_hand R_handbrake").map(|m| m.w_axis.truncate());
         scene.car_crew_anchors = anchors;
+
+        // Retail `LocoMotion.dll!0x1001c340` -> `RBR!0x005f8590`: project per-car 3D wiper dummy
+        // pivots onto the `k_windscreen` `(p_br, p_bl, p_tr)` quad basis into normalized 2D UV.
+        if let Some((p_br, p_bl, p_tr)) = windscreen_basis {
+            let left_3d = car_scene
+                .find_node_world_matrix("e_wiper_l")
+                .or_else(|| car_scene.find_node_world_matrix("i_wiper_l"))
+                .map(|m| Mat4::from_cols_array_2d(&m).w_axis.truncate());
+            let right_3d = car_scene
+                .find_node_world_matrix("e_wiper_r")
+                .or_else(|| car_scene.find_node_world_matrix("i_wiper_r"))
+                .map(|m| Mat4::from_cols_array_2d(&m).w_axis.truncate());
+            if let (Some(l3), Some(r3)) = (left_3d, right_3d) {
+                scene.windscreen_wiper_pivots =
+                    project_wiper_pivots_onto_windscreen(p_br, p_bl, p_tr, l3, r3);
+            }
+        }
 
         // Engine bay anchor (`[Point_engine]`) for radiator steam / engine fire (`RBR!0x005dca90`).
         scene.car_engine_point = parsed_car_ini
@@ -2639,6 +2663,43 @@ impl CarMaterialSpec {
     }
 }
 
+/// Retail `LocoMotion.dll!0x1001c340` (`lm_car_compute_windscreen_wiper_pivots`) ->
+/// `RBR!0x005f8590`: projects per-car 3D wiper dummy node origins `(left_3d, right_3d)` onto
+/// the car's `k_windscreen` quad basis `(p_br, p_bl, p_tr)` into top-down normalized UV
+/// `[left_uv, right_uv]` (`u in [0..1]` left->right, `v in [0..1]` top->bottom).
+///
+/// Provenance: locomotion_dll:0x1001c340, rbr_sse_non4gb:0x005f8590, rbr_sse_non4gb:0x005f6930
+fn project_wiper_pivots_onto_windscreen(
+    p_br: Vec3,
+    p_bl: Vec3,
+    p_tr: Vec3,
+    left_3d: Vec3,
+    right_3d: Vec3,
+) -> Option<[[f32; 2]; 2]> {
+    let w = (p_bl - p_br).length();
+    let h = (p_tr - p_br).length();
+    if !w.is_finite() || !h.is_finite() || w < 1e-4 || h < 1e-4 {
+        return None;
+    }
+    let u_axis = (p_bl - p_br) / w;
+    let v_axis = (p_tr - p_br) / h;
+    let proj = |p: Vec3| -> Option<[f32; 2]> {
+        if !p.is_finite() {
+            return None;
+        }
+        let d = p - p_br;
+        let u = 1.0 - d.dot(u_axis) / w;
+        let v = 1.0 - d.dot(v_axis) / h;
+        if u.is_finite() && v.is_finite() && (-0.35..=1.35).contains(&u) && (0.55..=1.35).contains(&v)
+        {
+            Some([u, v])
+        } else {
+            None
+        }
+    };
+    Some([proj(left_3d)?, proj(right_3d)?])
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ResolvedCarMaterial {
     tex0: usize,
@@ -2797,14 +2858,8 @@ fn merge_shaders_ini_materials(
         let raw_shininess_opt = sec
             .and_then(|s| s.get_f32("Shininess"))
             .filter(|v| v.is_finite());
-        // Retail `HedgeHog3D.dll!0x1003f1e0` / `0x1003f300`: `Power = (Shininess * 100.0).clamp(0, 128)`.
-        let shininess_opt = raw_shininess_opt.map(|raw_shine| {
-            if raw_shine > 1.28 {
-                raw_shine.clamp(0.0, 128.0)
-            } else {
-                (raw_shine * 100.0).clamp(0.0, 128.0)
-            }
-        });
+        // Retail `HedgeHog3D.dll!0x1003f2ab..0x1003f2f3`: unconditional `(Shininess * 100.0).clamp(0, 128)`.
+        let shininess_opt = raw_shininess_opt.map(|raw_shine| (raw_shine * 100.0).clamp(0.0, 128.0));
         // Retail `HedgeHog3D.dll!0x1003eca0`: `(Requirements & 1) != 0 -> D3DCULL_NONE`.
         let two_sided_opt = sec
             .and_then(|s| s.get_unquoted("Requirements"))
@@ -4254,5 +4309,45 @@ ShineStrength = 0.5
         assert!(glossy.specular_enabled);
         assert!((glossy.shine_strength - 0.5).abs() < 1e-5);
         assert!((glossy.shininess - 40.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bundle3c_audit_l3_l4_unconditional_shininess_scale_and_wiper_pivot_projection() {
+        // L3 (`0x1003f2ab..0x1003f2f3`): unconditional `(Shininess * 100.0).clamp(0, 128)`.
+        let ini = IniDoc::parse_bytes(
+            b"[HiShine]\nDiffuse = 0.5 0.5 0.5\nShininess = 2.0\nSpecular = 1 1 1\nShineStrength = 1\n",
+        );
+        let mut specs = BTreeMap::new();
+        merge_shaders_ini_materials(&ini, &mut specs);
+        assert_eq!(
+            specs["hishine"].shininess, 128.0,
+            "L3: Shininess=2.0 must scale unconditionally by 100 and clamp to 128.0"
+        );
+
+        // L4 (`LocoMotion.dll!0x1001c340` -> `RBR!0x005f8590`): LHD vs mirrored RHD wiper dummy projection.
+        let p_br = Vec3::new(0.65, 0.0, 0.0);
+        let p_bl = Vec3::new(-0.65, 0.0, 0.0);
+        let p_tr = Vec3::new(0.65, 0.80, 0.0);
+        let lhd = project_wiper_pivots_onto_windscreen(
+            p_br,
+            p_bl,
+            p_tr,
+            Vec3::new(-0.26, 0.0, 0.0),
+            Vec3::new(0.55, 0.0, 0.0),
+        )
+        .expect("LHD wiper pivots");
+        let rhd = project_wiper_pivots_onto_windscreen(
+            p_br,
+            p_bl,
+            p_tr,
+            Vec3::new(-0.55, 0.0, 0.0),
+            Vec3::new(0.26, 0.0, 0.0),
+        )
+        .expect("RHD wiper pivots");
+        assert!((lhd[0][0] - 0.30).abs() < 0.02 && (lhd[0][1] - 1.0).abs() < 1e-4);
+        assert!(
+            rhd[0][0] < lhd[0][0] - 0.15 && rhd[1][0] < lhd[1][0] - 0.15,
+            "L4: mirrored RHD wiper dummy nodes must shift projected UV pivots (lhd={lhd:?}, rhd={rhd:?})"
+        );
     }
 }

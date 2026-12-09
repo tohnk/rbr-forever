@@ -1475,6 +1475,34 @@ impl InputFilterChannelConfig {
         self.curve_c1 = (1.0 - self.curve_c2 - self.curve_c3).clamp(0.0, 1.0);
     }
 
+    /// Retail `CCarControlInputFilter::OnCarVelocitySlip` (`rbr_sse_non4gb:0x0048aa10`):
+    /// computes the lateral-slip attenuated effective speed `[esi+0x36c]` fed to speed-dependent
+    /// steering fade (`0x0048a4e0`) so high-slip drifts do not over-damp rapid counter-steer:
+    /// - Returns `0.0` when `2D planar speed <= 0.01 m/s` or when stationary/reversing
+    ///   (`local_vel_fwd_mps <= 0.0`).
+    /// - When moving forward, scales `|speed_mps|` by `1.0 - clamp(|vx_norm / sin(60°)|, 0.0, 1.0)`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0048aa10
+    #[must_use]
+    pub fn slip_attenuated_speed(
+        speed_mps: f32,
+        local_vel_left_mps: f32,
+        local_vel_fwd_mps: f32,
+    ) -> f32 {
+        if !speed_mps.is_finite() || !local_vel_left_mps.is_finite() || !local_vel_fwd_mps.is_finite()
+        {
+            return 0.0;
+        }
+        let planar = local_vel_left_mps.hypot(local_vel_fwd_mps);
+        if planar <= 0.01 || local_vel_fwd_mps <= 0.0 {
+            return 0.0;
+        }
+        let vx_norm = local_vel_left_mps / planar;
+        let sin_60_deg = (std::f32::consts::FRAC_PI_3).sin();
+        let slip_ratio = (vx_norm / sin_60_deg).abs().clamp(0.0, 1.0);
+        speed_mps.abs() * (1.0 - slip_ratio)
+    }
+
     /// Exact RBR speed-fade scale factor (`RBR!0x0048a4e0`).
     ///
     /// Provenance: rbr_sse_non4gb:0x0048a4e0
@@ -5333,5 +5361,32 @@ AmbientRed = 0.6
             let shipped = load_rbr_ini_settings(&root);
             assert!(shipped.x_res >= 640 && shipped.y_res >= 480);
         }
+    }
+
+    #[test]
+    fn bundle3_audit_0x0048aa10_lateral_slip_attenuates_filter_speed() {
+        // Straight forward at 30 m/s -> unattenuated 30 m/s.
+        let straight = InputFilterChannelConfig::slip_attenuated_speed(30.0, 0.0, 30.0);
+        assert!((straight - 30.0).abs() < 1e-4);
+
+        // Reversing -> 0.0 m/s (`0x0048aab3`).
+        assert_eq!(InputFilterChannelConfig::slip_attenuated_speed(10.0, 0.0, -10.0), 0.0);
+
+        // Stationary -> 0.0 m/s (`0x0048aa7b`).
+        assert_eq!(InputFilterChannelConfig::slip_attenuated_speed(0.005, 0.0, 0.005), 0.0);
+
+        // 60 deg drift (`vx / |v| == sin(60°)`) -> 0.0 m/s (zero steering damping during big drift!).
+        let vx_60 = 30.0 * std::f32::consts::FRAC_PI_3.sin();
+        let vy_60 = 30.0 * std::f32::consts::FRAC_PI_3.cos();
+        assert!(
+            InputFilterChannelConfig::slip_attenuated_speed(30.0, vx_60, vy_60) < 1e-4,
+            "0x0048aa10: 60 deg slip angle must zero effective filter speed"
+        );
+
+        // 30 deg drift (`sin(30°)/sin(60°) = 0.5 / 0.8660254 = 0.57735`) -> ~42.3% effective speed.
+        let vx_30 = 30.0 * (std::f32::consts::FRAC_PI_6).sin();
+        let vy_30 = 30.0 * (std::f32::consts::FRAC_PI_6).cos();
+        let eff_30 = InputFilterChannelConfig::slip_attenuated_speed(30.0, vx_30, vy_30);
+        assert!((eff_30 - 30.0 * (1.0 - 0.5 / std::f32::consts::FRAC_PI_3.sin())).abs() < 1e-3);
     }
 }

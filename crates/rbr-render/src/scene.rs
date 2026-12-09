@@ -1767,6 +1767,9 @@ pub struct SceneData {
     pub windscreen_quad_aspect: Option<f32>,
     /// Per-car `.sgc` `k_windscreen` UV-to-world scale (`HedgeHog3D.dll!0x100201b0 +0x70`).
     pub windscreen_uv_world_scale: Option<f32>,
+    /// Per-car projected 2D windscreen wiper pivots `[left, right]` in top-down normalized UV
+    /// (`LocoMotion.dll!0x1001c340` -> `RBR!0x005f8590`), overriding `0x005f8a50` fallback pivots.
+    pub windscreen_wiper_pivots: Option<[[f32; 2]; 2]>,
     pub stage_textures_resolved: usize,
     pub stage_textures_total: usize,
     pub car_textures_resolved: usize,
@@ -1824,6 +1827,7 @@ impl SceneData {
             stage_track_bounds: None,
             windscreen_quad_aspect: None,
             windscreen_uv_world_scale: None,
+            windscreen_wiper_pivots: None,
             stage_textures_resolved: 0,
             stage_textures_total: 0,
             car_textures_resolved: 0,

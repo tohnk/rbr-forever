@@ -544,8 +544,8 @@ pub fn execute_damage_callback(
                 let next = (damage.radiator_damage + (imp - threshold) * slope).min(cap);
                 if next > damage.radiator_damage {
                     damage.radiator_damage = next;
+                    damage.push_damage_ring_event(0x00, part_idx);
                 }
-                damage.push_damage_ring_event(0x00, part_idx);
             }
             0
         }
@@ -571,9 +571,11 @@ pub fn execute_damage_callback(
         DamageCallbackKind::TurboHosing => {
             if imp > threshold {
                 let next = (damage.turbo_hosing_damage + (imp - threshold) * slope).min(1.0);
-                damage.turbo_hosing_damage = next;
-                damage.turbo_damage = damage.turbo_damage.max(next);
-                damage.push_damage_ring_event(0x03, part_idx);
+                if next > damage.turbo_hosing_damage {
+                    damage.turbo_hosing_damage = next;
+                    damage.turbo_damage = damage.turbo_damage.max(next);
+                    damage.push_damage_ring_event(0x03, part_idx);
+                }
             }
             0
         }
@@ -631,9 +633,11 @@ pub fn execute_damage_callback(
         DamageCallbackKind::WheelTopMount => {
             let p = usize::from(part_idx);
             if p < 4 && imp > threshold {
-                damage.top_mount_damage[p] =
-                    (damage.top_mount_damage[p] + (imp - threshold) * slope).min(1.0);
-                damage.push_damage_ring_event(0x0a, part_idx);
+                let next = (damage.top_mount_damage[p] + (imp - threshold) * slope).min(1.0);
+                if next > damage.top_mount_damage[p] {
+                    damage.top_mount_damage[p] = next;
+                    damage.push_damage_ring_event(0x0a, part_idx);
+                }
             }
             0
         }
@@ -654,9 +658,11 @@ pub fn execute_damage_callback(
         }
         DamageCallbackKind::OilPump => {
             if diff_u8 >= 2 && imp > threshold {
-                damage.oil_pump_health =
-                    (damage.oil_pump_health - (imp - threshold) * slope).max(0.0);
-                damage.push_damage_ring_event(0x0e, part_idx);
+                let next = (damage.oil_pump_health - (imp - threshold) * slope).max(0.0);
+                if next < damage.oil_pump_health {
+                    damage.oil_pump_health = next;
+                    damage.push_damage_ring_event(0x0e, part_idx);
+                }
             }
             0
         }
@@ -742,9 +748,11 @@ pub fn execute_damage_callback(
         DamageCallbackKind::OilCooler => {
             if diff_u8 >= 2 && imp > threshold {
                 let next = (damage.oil_cooler_damage + (imp - threshold) * slope).min(1.0);
-                damage.oil_cooler_damage = next;
-                damage.oil_sump_damage = damage.oil_sump_damage.max(next);
-                damage.push_damage_ring_event(0x19, part_idx);
+                if next > damage.oil_cooler_damage {
+                    damage.oil_cooler_damage = next;
+                    damage.oil_sump_damage = damage.oil_sump_damage.max(next);
+                    damage.push_damage_ring_event(0x19, part_idx);
+                }
             }
             0
         }
@@ -1092,8 +1100,10 @@ mod tests {
 
     #[test]
     fn audit_b1_m2_lamp_and_gearbox_oil_intact_guards_and_ring_events() {
-        let mut dmg = VehicleDamageState::default();
-        dmg.damage_difficulty = DamageDifficulty::Realistic as u8;
+        let mut dmg = VehicleDamageState {
+            damage_difficulty: DamageDifficulty::Realistic as u8,
+            ..VehicleDamageState::default()
+        };
         let mut detached = Vec::new();
 
         // 1st hit on front headlight glass breaks lamp, pushes 0x13, returns 1.
@@ -1151,5 +1161,32 @@ mod tests {
         );
         assert_eq!(r_gb, 0);
         assert_eq!(dmg.damage_event_cursor, 2);
+    }
+
+    #[test]
+    fn bundle1_audit_l1_saturation_guards_prevent_duplicate_ring_events() {
+        let mut dmg = VehicleDamageState {
+            damage_difficulty: 3, // Realistic
+            radiator_damage: 0.9, // Already at Realistic cap 0.9
+            turbo_hosing_damage: 1.0,
+            top_mount_damage: [1.0, 0.0, 0.0, 0.0],
+            oil_pump_health: 0.0,
+            oil_cooler_damage: 1.0,
+            ..Default::default()
+        };
+        let mut detached = Vec::new();
+        for cb in [
+            DamageCallbackKind::Radiator,
+            DamageCallbackKind::TurboHosing,
+            DamageCallbackKind::WheelTopMount,
+            DamageCallbackKind::OilPump,
+            DamageCallbackKind::OilCooler,
+        ] {
+            let _ = execute_damage_callback(&mut dmg, cb, 9000.0, 100.0, 0.001, 0, &mut detached);
+        }
+        assert_eq!(
+            dmg.damage_event_cursor, 0,
+            "L1: saturated Radiator/TurboHosing/WheelTopMount/OilPump/OilCooler must not append duplicate ring events"
+        );
     }
 }

@@ -13993,10 +13993,18 @@ impl ViewerApp {
         let driving_keys = self.is_driving_controls_active();
         let auto_shift = self.rig.as_ref().is_none_or(|r| r.auto_shift);
         let manual_clutch = self.rig.as_ref().is_some_and(|r| r.manual_clutch);
-        let cur_speed_mps = self
-            .rig
-            .as_ref()
-            .map_or(0.0, |r| r.sim.state.forward_speed_mps.abs());
+        // Retail `RBR!0x0048aa10` (`CCarControlInputFilter::OnCarVelocitySlip`): attenuate effective
+        // steering-filter speed by `1 - clamp(|vx_norm / sin(60°)|, 0, 1)` so high-slip drifts
+        // do not over-damp counter-steer (and zero when reversing or stationary).
+        let cur_speed_mps = self.rig.as_ref().map_or(0.0, |r| {
+            let vel = r.sim.state.linear_vel_phys;
+            let local_vel = r.sim.state.orientation_phys.conjugate() * vel;
+            rbr_formats::ini::InputFilterChannelConfig::slip_attenuated_speed(
+                vel.length(),
+                local_vel.x,
+                -local_vel.y,
+            )
+        });
         let (inputs, pad_actions, pad_used) = self.input_mgr.poll(
             &self.keys_down,
             driving_keys,
@@ -14131,6 +14139,26 @@ impl ViewerApp {
                 } else {
                     rig.gear_shift_timer_s = (rig.gear_shift_timer_s - drive_dt).max(0.0);
                 }
+                // Retail `RBR!0x004e9c1f -> 0x004e7730 -> 0x004e54a0`: provide live `.col` ±10 m
+                // vertical ground contact probe when slow/stopped so `cfh_prompt_active` is
+                // suppressed over bit-15 no-CFH water/bridge/cliff triangles.
+                let cfh_probe = if rig.sim.state.linear_vel_phys.length_squared() <= 4.0 {
+                    let pos = rig.sim.state.cog_pos_phys;
+                    let car_up_world = rig.sim.state.orientation_phys * Vec3::Z;
+                    let hit_flags = rig
+                        .stage_collision
+                        .raycast_segment(pos + Vec3::Z * 10.0, pos - Vec3::Z * 10.0)
+                        .map(|h| h.flags);
+                    Some(rbr_gameplay::CallForHelpGroundProbe {
+                        is_resetting_or_locked: rig.session.control_lock_remaining_s > 0.0,
+                        allow_cfh_anywhere: false,
+                        is_inverted: car_up_world.z < 0.0,
+                        hit_flags,
+                    })
+                } else {
+                    None
+                };
+                rig.session.set_cfh_ground_probe(cfh_probe);
                 rig.session.update(&rig.sim.state, &inputs, drive_dt)
             };
             // Retail `0.5 s` behind-black-fade Call-for-Help car reset (`RBR!0x004e8df0`, `Audit C M11`).
@@ -25024,7 +25052,7 @@ mod tests {
         cli.weather = Some(rbr_formats::ini::WeatherPresetKind::Clear);
         let (mut scene, rig) = super::build_scene_and_rig(&cli, None).expect("build rig");
         let mut rig = rig.expect("rig");
-        rig.sim.state.damage.engine_health = 0.05;
+        rig.sim.state.damage.engine_alive = false;
         rig.sim.state.stalled = true;
         rig.sim.state.hydrolocked = false;
         let hud = super::build_hud_state(

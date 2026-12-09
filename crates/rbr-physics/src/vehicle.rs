@@ -2579,34 +2579,42 @@ impl VehicleSim {
                 (f_spring_bump + se.damper_offset_n + c_damp_total * v_next).max(0.0);
 
             // Exact RBR 1.02 + NGP 7.5 mass-scaled damper impact fade (`RBR!0x0052e2c0..0x0052e315`,
-            // `NGP!0x100599d0`): triggers when `f_bumpstop_spring + f_damper > 27000 * mass_scale`,
+            // `NGP!0x100599d0`, scaled by `DamageDifficulty::shock_scale()` `RBR!0x004f1000`):
+            // triggers when `f_bumpstop_spring + f_damper > 27000 * mass_scale`,
             // normalized to NGP 7.5's `MaxTimeStep = 1/720 s` (`dt * 720.0`).
+            let dmg_diff = crate::damage_graph::DamageDifficulty::from_u8(
+                self.state.damage.damage_difficulty,
+            );
+            let shock_scale = dmg_diff.shock_scale();
+            let wheel_scale = dmg_diff.wheel_scale();
             let rbr_step_scale = dt * 720.0;
             let damper_impact_load = f_bumpstop_spring.max(0.0) + f_damper_imp;
-            if damper_impact_load > damper_fade_thresh_n {
+            if shock_scale > 0.0 && damper_impact_load > damper_fade_thresh_n {
                 let excess = (damper_impact_load - damper_fade_thresh_n) * damper_fade_inv_span;
                 self.state.damage.damper_fade[i] = (self.state.damage.damper_fade[i]
-                    + excess * excess * rbr_step_scale)
+                    + excess * excess * rbr_step_scale * shock_scale)
                     .clamp(0.0, 1.0);
             }
 
             // Strut top-mount vertical overload damage (`RBR!0x0053dd30` asm `0x53e6bf..0x53e6ca` &
             // `0x53e957..0x53e9b6` -> `0x0053ab90` `[+0x00]`) and pinch-flat trigger.
             // Unclamped `ratio` before squaring allows single massive landings to saturate `[0, 1]`.
-            if f_top_mount_overload > wcfg.top_mount_dmg_force_thresh_n {
+            if shock_scale > 0.0 && f_top_mount_overload > wcfg.top_mount_dmg_force_thresh_n {
                 let span = (wcfg.top_mount_dmg_force_max_n - wcfg.top_mount_dmg_force_thresh_n)
                     .max(1_000.0);
                 let ratio = ((f_top_mount_overload - wcfg.top_mount_dmg_force_thresh_n) / span)
                     .max(0.0);
                 self.state.damage.top_mount_damage[i] = (self.state.damage.top_mount_damage[i]
-                    + ratio * ratio * rbr_step_scale)
+                    + ratio * ratio * rbr_step_scale * shock_scale)
                     .clamp(0.0, 1.0);
             }
             let pinch_load = f_chassis_axial.max(f_top_mount_overload);
-            if pinch_load > wcfg.top_mount_dmg_force_thresh_n * 1.55 {
-                self.tyre_states[i].inflict_puncture(true, wcfg.tyre_pressure_pa);
-            } else if pinch_load > wcfg.top_mount_dmg_force_thresh_n * 1.15 {
-                self.tyre_states[i].inflict_puncture(false, wcfg.tyre_pressure_pa);
+            if wheel_scale > 0.0 {
+                if pinch_load > wcfg.top_mount_dmg_force_thresh_n * 1.55 {
+                    self.tyre_states[i].inflict_puncture(true, wcfg.tyre_pressure_pa);
+                } else if pinch_load > wcfg.top_mount_dmg_force_thresh_n * 1.15 {
+                    self.tyre_states[i].inflict_puncture(false, wcfg.tyre_pressure_pa);
+                }
             }
 
             let wstate = &mut self.state.wheels[i];
@@ -2658,28 +2666,32 @@ impl VehicleSim {
                     -body_left
                 };
                 let f_axial_in = -f_chassis_vec.dot(spin_axis_world);
-                if f_axial_in > 38_000.0 {
-                    self.tyre_states[i].inflict_puncture(true, wcfg.tyre_pressure_pa);
-                } else if f_axial_in > 22_000.0 {
-                    self.tyre_states[i].inflict_puncture(false, wcfg.tyre_pressure_pa);
-                }
-                if f_axial_in > axle_dmg_low_n {
-                    let axial_dmg = if f_axial_in <= axle_dmg_high_n {
-                        (f_axial_in - axle_dmg_low_n) * axle_dmg_inv_span
-                    } else {
-                        1.0
-                    };
-                    if axial_dmg > self.state.damage.wheel_axial_damage[i] {
-                        self.state.damage.wheel_axial_damage[i] = axial_dmg;
+                if wheel_scale > 0.0 {
+                    if f_axial_in > 38_000.0 {
+                        self.tyre_states[i].inflict_puncture(true, wcfg.tyre_pressure_pa);
+                    } else if f_axial_in > 22_000.0 {
+                        self.tyre_states[i].inflict_puncture(false, wcfg.tyre_pressure_pa);
                     }
-                }
-                let hub_bend_torque = f_axial_in * eff_r;
-                if hub_bend_torque > wcfg.hub_dmg_torque_thresh_nm {
-                    let span = (wcfg.hub_dmg_torque_max_nm - wcfg.hub_dmg_torque_thresh_nm)
-                        .max(1_000.0);
-                    let delta = (hub_bend_torque - wcfg.hub_dmg_torque_thresh_nm) / span;
-                    self.state.damage.hub_damage[i] =
-                        (self.state.damage.hub_damage[i] - delta).clamp(-1.0, 1.0);
+                    if f_axial_in > axle_dmg_low_n {
+                        let axial_dmg = (if f_axial_in <= axle_dmg_high_n {
+                            (f_axial_in - axle_dmg_low_n) * axle_dmg_inv_span
+                        } else {
+                            1.0
+                        } * wheel_scale)
+                            .clamp(0.0, 1.0);
+                        if axial_dmg > self.state.damage.wheel_axial_damage[i] {
+                            self.state.damage.wheel_axial_damage[i] = axial_dmg;
+                        }
+                    }
+                    let hub_bend_torque = f_axial_in * eff_r;
+                    if hub_bend_torque > wcfg.hub_dmg_torque_thresh_nm {
+                        let span = (wcfg.hub_dmg_torque_max_nm - wcfg.hub_dmg_torque_thresh_nm)
+                            .max(1_000.0);
+                        let delta =
+                            ((hub_bend_torque - wcfg.hub_dmg_torque_thresh_nm) / span) * wheel_scale;
+                        self.state.damage.hub_damage[i] =
+                            (self.state.damage.hub_damage[i] - delta).clamp(-1.0, 1.0);
+                    }
                 }
 
                 // Steered front-wheel kingpin moment -> steering-rack force (`RBR!0x0053e6e1..0x0053e7d6`
