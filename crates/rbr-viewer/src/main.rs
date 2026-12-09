@@ -9708,6 +9708,61 @@ impl ViewerApp {
                 .map(|lesson| SchoolTriggerSession::for_lesson_with_dls(lesson, dls_opt.as_ref())),
             _ => None,
         };
+        if let Some(rig) = self.rig.as_mut()
+            && let Some(audio) = rig.audio.as_mut()
+        {
+            audio.set_speech_locale_code(&self.cli.game_root, self.menu.locale_code);
+            audio.stop_school_voiceover();
+        }
+        if let Some(audio) = self.menu_audio.as_mut() {
+            audio.set_speech_locale_code(&self.cli.game_root, self.menu.locale_code);
+            audio.stop_school_voiceover();
+        }
+    }
+
+    /// Dispatches pending Rally School instructor voiceover triggers (`0x004b8160` intro briefing,
+    /// `0x004b8200` post-run Fail/OK/Perfect comment, and `{0,0,0,NULL}` stop/flush) onto the
+    /// active UI speech bus (`codriver_preview_queue`, live while `vehicle_paused == true` per
+    /// `0x00567590`).
+    fn sync_school_audio_events(&mut self) {
+        let game_root = self.cli.game_root.clone();
+        let locale = self.menu.locale_code;
+        let stop = std::mem::take(&mut self.menu.pending_stop_school_vo);
+        let intro = self.menu.pending_school_intro_vo.take();
+        let post_run = self.menu.pending_school_post_run_vo.take();
+
+        if let Some(audio) = self.menu_audio.as_mut() {
+            audio.set_speech_locale_code(&game_root, locale);
+            if stop {
+                audio.stop_school_voiceover();
+            }
+        }
+        if let Some(rig) = self.rig.as_mut()
+            && let Some(audio) = rig.audio.as_mut()
+        {
+            audio.set_speech_locale_code(&game_root, locale);
+            if stop {
+                audio.stop_school_voiceover();
+            }
+        }
+        if let Some(lesson_idx) = intro {
+            if let Some(audio) = self.menu_audio.as_mut() {
+                let _ = audio.play_school_intro_voiceover(&game_root, lesson_idx);
+            } else if let Some(rig) = self.rig.as_mut()
+                && let Some(audio) = rig.audio.as_mut()
+            {
+                let _ = audio.play_school_intro_voiceover(&game_root, lesson_idx);
+            }
+        }
+        if let Some((grade, variant)) = post_run {
+            if let Some(rig) = self.rig.as_mut()
+                && let Some(audio) = rig.audio.as_mut()
+            {
+                let _ = audio.play_school_post_run_voiceover(&game_root, grade, variant);
+            } else if let Some(audio) = self.menu_audio.as_mut() {
+                let _ = audio.play_school_post_run_voiceover(&game_root, grade, variant);
+            }
+        }
     }
 
     fn restore_menu_audio_if_idle(&mut self) {
@@ -12858,6 +12913,7 @@ impl ViewerApp {
                 audio.set_vehicle_paused(true);
                 audio.set_music_mode(music_mode);
             }
+            self.sync_school_audio_events();
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.set_hud(None);
                 renderer.set_menu(Some(self.menu.to_overlay_state()));
@@ -13848,6 +13904,17 @@ impl ViewerApp {
                     drive_dt,
                     &mut events,
                 );
+                if let Some(tracker) = self.school_tracker.as_mut() {
+                    let pending_cues = tracker.take_pending_voiceover_cues();
+                    if !pending_cues.is_empty()
+                        && let Some(audio) = rig.audio.as_mut()
+                    {
+                        audio.set_speech_locale_code(&self.cli.game_root, self.menu.locale_code);
+                        for clip_ids in pending_cues {
+                            let _ = audio.play_school_dls_cue(&self.cli.game_root, &clip_ids);
+                        }
+                    }
+                }
                 if matches!(rig.session.phase, StagePhase::Running) {
                     let school_ref = &self.school_tracker;
                     let sim_ref = &rig.sim;
@@ -13964,6 +14031,26 @@ impl ViewerApp {
                         attempt_token,
                         res.practice_tainted,
                     );
+                    if !res.practice_tainted
+                        && let ActiveRunMode::RallySchool { lesson_idx } = self.menu.active_run_mode
+                    {
+                        self.menu.finalize_school_post_run_report(
+                            self.school_tracker.as_ref(),
+                            lesson_idx,
+                            res.total_time_s,
+                            true,
+                        );
+                        if let Some((grade, variant)) = self.menu.pending_school_post_run_vo.take()
+                            && let Some(audio) = rig.audio.as_mut()
+                        {
+                            audio.set_speech_locale_code(&self.cli.game_root, self.menu.locale_code);
+                            let _ = audio.play_school_post_run_voiceover(
+                                &self.cli.game_root,
+                                grade,
+                                variant,
+                            );
+                        }
+                    }
                 } else {
                     if let Some(rec) = rig.telemetry_recorder.as_mut() {
                         rec.record_beacon("Finish", res.total_time_s, false);
@@ -14067,6 +14154,26 @@ impl ViewerApp {
                     }
                     if let (Some(note), Some(b)) = (mode_banner, rig.session.banner.as_mut()) {
                         b.subtitle = note;
+                    }
+                    if !practice_tainted
+                        && let ActiveRunMode::RallySchool { lesson_idx } = self.menu.active_run_mode
+                    {
+                        self.menu.finalize_school_post_run_report(
+                            self.school_tracker.as_ref(),
+                            lesson_idx,
+                            res.total_time_s,
+                            false,
+                        );
+                        if let Some((grade, variant)) = self.menu.pending_school_post_run_vo.take()
+                            && let Some(audio) = rig.audio.as_mut()
+                        {
+                            audio.set_speech_locale_code(&self.cli.game_root, self.menu.locale_code);
+                            let _ = audio.play_school_post_run_voiceover(
+                                &self.cli.game_root,
+                                grade,
+                                variant,
+                            );
+                        }
                     }
                 }
             }

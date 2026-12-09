@@ -57,7 +57,12 @@ pub use replay_session::{
     ReplayPlayer, ReplayPose, ReplayRecorder, ReplayResetKind, ReplayTimelineSummary,
     analyze_replay_timeline,
 };
-pub use school::{RallySchoolCurriculum, RallySchoolLesson, SchoolMedal, SchoolTriggerSession};
+pub use school::{
+    RallySchoolCurriculum, RallySchoolLesson, SCHOOL_ALL_GOLD_CAR_SLOT, SCHOOL_OOB_FAULT_KEYS,
+    SCHOOL_STAGE_UNLOCKS, SchoolCriterionStatus, SchoolDiplomaTrack, SchoolGateScoreRow,
+    SchoolMedal, SchoolPassOutcome, SchoolPostRunReport, SchoolSpeedCoachingKind,
+    SchoolSpeedZoneScoreRow, SchoolTriggerSession,
+};
 pub use stage_loop::{
     BannerKind, CALL_FOR_HELP_COOLDOWN_S, CALL_FOR_HELP_MAX_SPEED_MPS,
     CALL_FOR_HELP_MIN_RACE_TIME_S, CALL_FOR_HELP_PENALTY_S, CallForHelpGroundProbe,

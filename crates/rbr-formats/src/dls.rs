@@ -452,7 +452,7 @@ pub struct DlsTvCameraZone {
 
 /// One authored Rally School gate record parsed from an animation set's exercise block (`hdr[16]`,
 /// `RBR!0x00498840`, 40 bytes on disk).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DlsSchoolGate {
     /// Gate kind (`4` / `5` = stop-box `<= 1 km/h` gate in `0x00498e10`; `1/6` = brake,
     /// `2/7` = throttle, `3/8` = handbrake `> 0.04` in `0x00498bb0`).
@@ -464,17 +464,55 @@ pub struct DlsSchoolGate {
     /// Gate flag word (`word 6`, stored at `gate+0xc` in `RBR!0x00498840`; bit `0x4` marks a
     /// prohibition gate evaluated inverted in `RBR!0x00498310`).
     pub flags: u32,
+    /// Optional DLS Section 7 string-pool override `bstrings` key on gate fail (`+0x1c >= 0`).
+    pub fail_key: Option<String>,
+    /// Optional DLS Section 7 string-pool override `bstrings` key on early gate hit (`+0x20 >= 0`).
+    pub early_key: Option<String>,
+    /// Optional DLS Section 7 string-pool override `bstrings` key on late gate hit (`+0x24 >= 0`).
+    pub late_key: Option<String>,
+    /// Retail `-2` (`0xFFFFFFFE`) sentinel suppressing the failure bullet line (`0x00542330`).
+    pub suppress_fail: bool,
+    /// Retail `-2` (`0xFFFFFFFE`) sentinel suppressing the early bullet line (`0x00542330`).
+    pub suppress_early: bool,
+    /// Retail `-2` (`0xFFFFFFFE`) sentinel suppressing the late bullet line (`0x00542330`).
+    pub suppress_late: bool,
 }
 
 /// One authored Rally School speed zone parsed from an animation set's exercise block (`hdr[16]`,
 /// `RBR!0x00498840`, 24 bytes on disk).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DlsSchoolSpeedZone {
     pub target_speed_kmh: f32,
     pub start_m: f32,
     pub end_m: f32,
     pub min_speed_kmh: f32,
     pub max_speed_kmh: f32,
+    /// Optional DLS Section 7 string-pool override `bstrings` key on speed-zone failure (`+0x0c > 0`,
+    /// e.g. `RS_SPDCHK_F` or `RS_SPDCHKBRK_F`, resolved via `0x00475c90`).
+    pub fail_key: Option<String>,
+}
+
+/// One authored Rally School distance-triggered instructor voiceover cue parsed from the 3rd array
+/// (`n_cues * 8` bytes: `distance_m: f32`, `str_off: u32`) of `.dls` `hdr[16]` (`RBR!0x00498840`).
+///
+/// Provenance: rbr_sse_non4gb:0x00498840, rbr_sse_non4gb:0x004992a0, rbr_sse_non4gb:0x004b80c0
+#[derive(Debug, Clone, PartialEq)]
+pub struct DlsSchoolInstructorCue {
+    pub distance_m: f32,
+    /// Raw resolved DLS string-pool cue sequence (e.g. `"299 300"`, `"305 306"`, `"501"`).
+    pub clip_sequence: String,
+    /// Parsed numeric `Audio/RS/<Lang>/<id>.ogg` clip IDs (`0x004b80c0`).
+    pub clip_ids: Vec<u32>,
+}
+
+/// Parses a Rally School DLS cue string (e.g. `"299 300"` or `"501"`) into numeric Ogg clip IDs
+/// matching `rbr_sse_non4gb:0x004b80c0`.
+#[must_use]
+pub fn parse_school_cue_clip_ids(raw: &str) -> Vec<u32> {
+    raw.split_whitespace()
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .filter(|&id| id > 0)
+        .collect()
 }
 
 /// Authored Rally School exercise block parsed from `.dls` `hdr[16]` (`RBR!0x00498840`).
@@ -482,6 +520,7 @@ pub struct DlsSchoolSpeedZone {
 pub struct DlsSchoolExercise {
     pub gates: Vec<DlsSchoolGate>,
     pub speed_zones: Vec<DlsSchoolSpeedZone>,
+    pub instructor_cues: Vec<DlsSchoolInstructorCue>,
     pub time_thresholds_s: [f32; 3],
 }
 
@@ -1506,7 +1545,7 @@ impl DlsFile {
                     if exr.seek(hdr[16] as usize).is_ok()
                         && let Ok(magic_ver) = exr.read_u32()
                         && magic_ver == 6
-                        && let (Ok(n_gates), Ok(n_zones), Ok(_n_objs), Ok(t0), Ok(t1), Ok(t2)) = (
+                        && let (Ok(n_gates), Ok(n_zones), Ok(n_cues), Ok(t0), Ok(t1), Ok(t2)) = (
                             exr.read_u32(),
                             exr.read_u32(),
                             exr.read_u32(),
@@ -1517,11 +1556,14 @@ impl DlsFile {
                     {
                         let ng = n_gates as usize;
                         let nz = n_zones as usize;
+                        let nc = n_cues as usize;
                         let bytes_needed = ng
                             .checked_mul(40)
-                            .and_then(|g| nz.checked_mul(24).and_then(|z| g.checked_add(z)));
+                            .and_then(|g| nz.checked_mul(24).and_then(|z| g.checked_add(z)))
+                            .and_then(|gz| nc.checked_mul(8).and_then(|c| gz.checked_add(c)));
                         if ng <= 256
                             && nz <= 256
+                            && nc <= 256
                             && bytes_needed.is_some_and(|need| need <= exr.remaining())
                         {
                             let mut gates = Vec::with_capacity(ng);
@@ -1535,7 +1577,9 @@ impl DlsFile {
                                     Ok(thr1),
                                     Ok(thr2),
                                     Ok(flags),
-                                    Ok(_),
+                                    Ok(fail_off),
+                                    Ok(early_off),
+                                    Ok(late_off),
                                 ) = (
                                     exr.read_u32(),
                                     exr.read_u32(),
@@ -1544,18 +1588,39 @@ impl DlsFile {
                                     exr.read_f32(),
                                     exr.read_f32(),
                                     exr.read_u32(),
-                                    exr.skip(12),
+                                    exr.read_i32(),
+                                    exr.read_i32(),
+                                    exr.read_i32(),
                                 )
                                 else {
                                     ok = false;
                                     break;
                                 };
+                                let resolve_opt = |off: i32, rps: &mut dyn FnMut(u32) -> Result<String>| -> (Option<String>, bool) {
+                                    if off == -2 {
+                                        (None, true)
+                                    } else if off >= 0 {
+                                        let key = rps(off as u32).ok().filter(|s| !s.is_empty() && !s.starts_with("<invalid_str@"));
+                                        (key, false)
+                                    } else {
+                                        (None, false)
+                                    }
+                                };
+                                let (fail_key, suppress_fail) = resolve_opt(fail_off, &mut read_pool_str);
+                                let (early_key, suppress_early) = resolve_opt(early_off, &mut read_pool_str);
+                                let (late_key, suppress_late) = resolve_opt(late_off, &mut read_pool_str);
                                 gates.push(DlsSchoolGate {
                                     gate_type,
                                     grade_tiers,
                                     distance_m,
                                     thresholds_m: [thr0, thr1, thr2],
                                     flags,
+                                    fail_key,
+                                    early_key,
+                                    late_key,
+                                    suppress_fail,
+                                    suppress_early,
+                                    suppress_late,
                                 });
                             }
                             let mut speed_zones = Vec::with_capacity(nz);
@@ -1565,14 +1630,14 @@ impl DlsFile {
                                         Ok(target_speed_kmh),
                                         Ok(start_m),
                                         Ok(end_m),
-                                        Ok(_extra),
+                                        Ok(fail_key_off),
                                         Ok(min_speed_kmh),
                                         Ok(max_speed_kmh),
                                     ) = (
                                         exr.read_f32(),
                                         exr.read_f32(),
                                         exr.read_f32(),
-                                        exr.read_f32(),
+                                        exr.read_i32(),
                                         exr.read_f32(),
                                         exr.read_f32(),
                                     )
@@ -1589,19 +1654,51 @@ impl DlsFile {
                                         } else {
                                             ((target_speed_kmh - 20.0).max(0.0), target_speed_kmh + 20.0)
                                         };
+                                    let fail_key = if fail_key_off > 0 {
+                                        read_pool_str(fail_key_off as u32)
+                                            .ok()
+                                            .filter(|s| !s.is_empty() && !s.starts_with("<invalid_str@"))
+                                    } else {
+                                        None
+                                    };
                                     speed_zones.push(DlsSchoolSpeedZone {
                                         target_speed_kmh,
                                         start_m,
                                         end_m,
                                         min_speed_kmh: eff_min,
                                         max_speed_kmh: eff_max,
+                                        fail_key,
                                     });
+                                }
+                            }
+                            let mut instructor_cues = Vec::with_capacity(nc);
+                            if ok {
+                                for _ in 0..nc {
+                                    let (Ok(distance_m), Ok(cue_str_off)) =
+                                        (exr.read_f32(), exr.read_u32())
+                                    else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    let clip_sequence = read_pool_str(cue_str_off)
+                                        .ok()
+                                        .filter(|s| !s.starts_with("<invalid_str@"))
+                                        .unwrap_or_default();
+                                    let clip_ids = parse_school_cue_clip_ids(&clip_sequence);
+                                    if distance_m.is_finite() && !clip_ids.is_empty() {
+                                        instructor_cues.push(DlsSchoolInstructorCue {
+                                            distance_m,
+                                            clip_sequence,
+                                            clip_ids,
+                                        });
+                                    }
                                 }
                             }
                             if ok && (school_exercise.is_none() || name.eq_ignore_ascii_case("Driveline")) {
                                 school_exercise = Some(DlsSchoolExercise {
                                     gates,
                                     speed_zones,
+                                    instructor_cues,
                                     time_thresholds_s: [t0, t1, t2],
                                 });
                             }
@@ -3247,5 +3344,50 @@ mod tests {
             "0x004753a0 tests 0x200 linear before 0x400 step; expected 5.0, got {}",
             p[0]
         );
+    }
+
+    #[test]
+    fn bundle2_all_17_school_dls_parse_34_instructor_cues_and_gate_fail_keys() {
+        let maps = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game/Maps");
+        if !maps.is_dir() {
+            return;
+        }
+        // All 17 Rally School stages (`B1..B6, A1..A6, A8..A12`) and exact cue counts (`34` total).
+        let expected: [(u32, usize); 17] = [
+            (81, 1), (87, 6), (83, 2), (82, 6), (80, 1), (79, 0),
+            (78, 2), (77, 3), (76, 4), (84, 1), (85, 1), (86, 2),
+            (73, 2), (88, 1), (89, 1), (75, 1), (74, 0),
+        ];
+        let mut total_cues = 0usize;
+        let mut saw_gate_key = false;
+        let mut saw_zone_key = false;
+        for (stage_id, exp_cues) in expected {
+            let path = maps.join(format!("track-{stage_id}_M.dls"));
+            let bytes = std::fs::read(&path).expect("read school dls");
+            let dls = DlsFile::parse(&bytes).expect("parse school dls");
+            let ex = dls.school_exercise().expect("school exercise block");
+            assert_eq!(
+                ex.instructor_cues.len(),
+                exp_cues,
+                "track-{stage_id}_M.dls cue count mismatch: {:?}",
+                ex.instructor_cues
+            );
+            total_cues += ex.instructor_cues.len();
+            if ex.gates.iter().any(|g| g.fail_key.is_some()) {
+                saw_gate_key = true;
+            }
+            if ex.speed_zones.iter().any(|z| z.fail_key.is_some()) {
+                saw_zone_key = true;
+            }
+        }
+        assert_eq!(total_cues, 34, "all 17 Rally School .dls files must yield exactly 34 cues");
+        assert!(saw_gate_key, "shipped school .dls gates must resolve DLS fail_key strings");
+        assert!(saw_zone_key, "shipped school .dls speed zones must resolve DLS fail_key strings");
+
+        // Verify multi-clip string parsing on B1 (`"299 300"`) and `"Driveline"` set preference on B2 (`87`).
+        let b1 = DlsFile::parse(&std::fs::read(maps.join("track-81_M.dls")).unwrap()).unwrap();
+        assert_eq!(b1.school_exercise().unwrap().instructor_cues[0].clip_ids, vec![299, 300]);
+        let b2 = DlsFile::parse(&std::fs::read(maps.join("track-87_M.dls")).unwrap()).unwrap();
+        assert_eq!(b2.school_exercise().unwrap().instructor_cues[0].clip_ids, vec![305, 306]);
     }
 }

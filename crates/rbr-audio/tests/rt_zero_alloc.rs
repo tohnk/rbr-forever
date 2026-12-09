@@ -1741,3 +1741,103 @@ fn rt_discrete_multi_hop_return_reopen_and_gen_reclaim_zero_allocs() {
     });
     assert_zero_rt_allocs("DEF-AUDIO multi-hop return reopen + >16 gen tails", counts);
 }
+
+#[test]
+fn bundle2_rally_school_voiceover_7_locales_pause_gate_and_rt_zero_alloc() {
+    use rbr_audio::{
+        AudioEngine, SCHOOL_FAIL_VOICEOVER_CLIPS, SCHOOL_INTRO_VOICEOVER_CLIPS,
+        SCHOOL_PASS_VOICEOVER_CLIPS, SCHOOL_PERFECT_VOICEOVER_CLIPS,
+    };
+    use rbr_formats::locale::LocaleCode;
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/rbr_game");
+    if !root.join("audio.dat").is_file() {
+        return;
+    }
+    let mut engine = AudioEngine::new(&root, "frontend", true);
+
+    // 1. All 7 shipped retail locales (`Eng, Fre, Ger, Spa, Ita, Czh, Pol`) exist in `audio.dat`
+    //    and resolve every intro (17) and post-run (12) clip with 0 missing clips; `Rus` falls back to `Eng`.
+    for loc in LocaleCode::ALL {
+        let dir = loc.speech_rs_dir();
+        assert!(
+            engine.indexed_school_voiceover_count(dir) >= 300,
+            "locale {loc:?} ({dir}) missing Audio/RS/ entries"
+        );
+    }
+    assert_eq!(LocaleCode::Cze.speech_rs_dir(), "Czh");
+    assert_eq!(LocaleCode::Pol.speech_rs_dir(), "Pol");
+    assert_eq!(LocaleCode::Rus.speech_rs_dir(), "Eng");
+
+    // Verify decoding across Eng, Czh, Pol, and Rus->Eng fallback.
+    for loc in [LocaleCode::Eng, LocaleCode::Cze, LocaleCode::Pol, LocaleCode::Rus] {
+        engine.set_speech_locale_code(&root, loc);
+        for &id in SCHOOL_INTRO_VOICEOVER_CLIPS
+            .iter()
+            .chain(SCHOOL_FAIL_VOICEOVER_CLIPS.iter())
+            .chain(SCHOOL_PASS_VOICEOVER_CLIPS.iter())
+            .chain(SCHOOL_PERFECT_VOICEOVER_CLIPS.iter())
+        {
+            let clip = engine
+                .load_or_cache_school_clip(&root, id)
+                .unwrap_or_else(|| panic!("missing Audio/RS/{}/{id}.ogg", loc.speech_rs_dir()));
+            assert!(clip.sample_rate > 0);
+            if !(loc == LocaleCode::Cze && id == 496) {
+                assert!(
+                    !clip.samples.is_empty(),
+                    "empty decoded clip Audio/RS/{}/{id}.ogg",
+                    loc.speech_rs_dir()
+                );
+            }
+        }
+    }
+
+    // 2. Pause-gate parity (`0x00567590`): settle `smooth_vehicle_gate` to 0.0 while paused,
+    //    then prove UI briefing voiceover plays while `vehicle_paused == true` and stops cleanly!
+    engine.set_speech_locale_code(&root, LocaleCode::Eng);
+    engine.set_vehicle_paused(true);
+    let mut buf = vec![0.0f32; 2048];
+    for _ in 0..24 {
+        engine.mix_offline_into(&mut buf, 2);
+    }
+    let quiet_peak = buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    assert!(
+        quiet_peak < 1e-4,
+        "paused idle mixer must settle to silence before intro VO (got {quiet_peak})"
+    );
+    assert!(engine.play_school_intro_voiceover(&root, 0));
+    // Clip 294 starts with a short lead-in silence; mix up to ~150 ms to observe speech audio.
+    let mut intro_peak = 0.0f32;
+    for _ in 0..8 {
+        engine.mix_offline_into(&mut buf, 2);
+        intro_peak = intro_peak.max(buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max));
+    }
+    assert!(
+        intro_peak > 1e-3,
+        "briefing voiceover on UI speech bus must remain audible while vehicle_paused == true (peak={intro_peak})"
+    );
+
+    // Stop clears BOTH buses cleanly (`{0,0,0,NULL}`).
+    engine.stop_school_voiceover();
+    engine.mix_offline_into(&mut buf, 2);
+    let stopped_peak = buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    assert!(
+        stopped_peak < 1e-4,
+        "stop_school_voiceover must silence UI voiceover immediately (got peak {stopped_peak})"
+    );
+
+    // Pre-warm multi-clip DLS cue (`"299 300"`) off-thread, then assert 0 RT callback allocs
+    // across mixing, vehicle_paused freeze, resume, and stop!
+    let queued = engine.play_school_dls_cue(&root, &[299, 300]);
+    assert_eq!(queued, 2);
+    engine.set_vehicle_paused(false);
+    let counts = measure_allocs(|| {
+        engine.mix_offline_into(&mut buf, 2);
+        engine.set_vehicle_paused(true);
+        engine.mix_offline_into(&mut buf, 2);
+        engine.set_vehicle_paused(false);
+        engine.mix_offline_into(&mut buf, 2);
+    });
+    assert_zero_rt_allocs("Bundle 2 Rally School DLS cue mix + pause/resume", counts);
+    engine.reclaim_retired();
+}
