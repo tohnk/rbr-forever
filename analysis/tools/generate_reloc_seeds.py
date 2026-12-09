@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Generate per-binary function-entry seed lists for headless Ghidra re-export.
 
-Combines four deterministic, read-only sources per binary:
+Combines five deterministic, read-only sources per binary:
   1. Existing indexed entry VAs from `out/ghidra_exports/<artifact>.json`
      (guarantees zero lost functions across re-exports).
   2. MSVC RTTI `vtable_slots` from `analysis/recovery/index.sqlite`.
   3. Curated verified unindexed VAs (`kind in {'func', 'callback'}`) from
-     `analysis/knowledge/ghidra_seed_vas.txt` (explicitly skipping `jtab` data).
+     `analysis/knowledge/ghidra_seed_vas.txt` (explicitly skipping `jtab`/`internal`).
   4. PE `.reloc`-filtered executable pointers (`IMAGE_REL_BASED_HIGHLOW` for x86,
      `IMAGE_REL_BASED_DIR64` for x64) that pass strict anti-noise filters:
        - Rejects jump-table data addresses (targets that are themselves reloc sites).
@@ -19,6 +19,9 @@ Combines four deterministic, read-only sources per binary:
        - Requires entry alignment/padding (`va % 16 == 0`, or preceded by `0xCC`/`0x90`/`0xC3`/`0xC2 xx xx`),
          or an explicit `.rdata` C++ `this`-adjuster / IAT thunk (`83 E9 xx E9`, `2B 49 FC E9`,
          `48 83 E9 xx E9`, `48 63 41 FC`, `FF 25`).
+  5. NGP `binary_hooks` targets (`hook_kind in {'exe_ref', 'code_patch', 'inline_jmp'}`)
+     in executable sections that pass alignment/padding, non-padding-byte, non-jtab,
+     and non-EH filters (catches NGP-called out-of-line helpers with 0 vanilla callers).
 
 Read-only with respect to all game binaries; writes seed text files only under `--out-dir`
 (e.g. `out/tmp/reloc_seeds/`).
@@ -334,6 +337,80 @@ def extract_reloc_filtered_seeds(
     return accepted, stats
 
 
+def _collect_reloc_src_vas(pe: PeInfo) -> set[int]:
+    """Return all relocated source VAs in the PE `.reloc` directory."""
+    rel_rva, rel_sz = pe.reloc_dir
+    if not rel_rva or not rel_sz:
+        return set()
+    ro = pe.rva_to_off(rel_rva)
+    if ro is None:
+        return set()
+    ptr_size = 8 if pe.is64 else 4
+    want_type = 10 if pe.is64 else 3
+    out: set[int] = set()
+    pos = ro
+    end = min(len(pe.data), ro + rel_sz)
+    while pos + 8 <= end:
+        page_rva, blk_sz = struct.unpack_from("<II", pe.data, pos)
+        if blk_sz < 8 or pos + blk_sz > end:
+            break
+        n_ent = (blk_sz - 8) // 2
+        for j in range(n_ent):
+            ent = struct.unpack_from("<H", pe.data, pos + 8 + j * 2)[0]
+            if (ent >> 12) != want_type:
+                continue
+            src_rva = page_rva + (ent & 0xFFF)
+            src_off = pe.rva_to_off(src_rva)
+            if src_off is None or src_off + ptr_size > len(pe.data):
+                continue
+            out.add(pe.image_base + src_rva)
+        pos += blk_sz
+    return out
+
+
+def extract_binary_hook_seeds(
+    pe: PeInfo,
+    candidate_vas: set[int],
+    covered_ranges: list[tuple[int, int]] | None = None,
+    reloc_src_vas: set[int] | None = None,
+) -> set[int]:
+    """Filter executable `binary_hooks` target VAs down to clean unindexed function entries."""
+    merged: list[tuple[int, int]] = []
+    if covered_ranges:
+        for s, e in sorted(covered_ranges):
+            if merged and s <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+    starts = [s for s, _ in merged]
+
+    def is_covered(va: int) -> bool:
+        if not starts:
+            return False
+        i = bisect.bisect_right(starts, va) - 1
+        return i >= 0 and va < merged[i][1]
+
+    if reloc_src_vas is None:
+        reloc_src_vas = _collect_reloc_src_vas(pe)
+
+    accepted: set[int] = set()
+    for va in candidate_vas:
+        if not pe.is_exec_va(va) or is_covered(va) or va in reloc_src_vas:
+            continue
+        toff = pe.va_to_off(va)
+        if toff is None or toff + 4 > len(pe.data):
+            continue
+        if pe.data[toff] in (0x00, 0xCC, 0x90):
+            continue
+        if not _is_entry_aligned_or_padded(pe.data, toff, va):
+            continue
+        tbytes = pe.data[toff : toff + 12]
+        if _is_eh_or_seh_target(tbytes, pe.is64):
+            continue
+        accepted.add(va)
+    return accepted
+
+
 def load_curated_seed_vas(path: Path) -> dict[str, set[int]]:
     """Load non-`jtab`/non-`internal` curated seed VAs from `ghidra_seed_vas.txt` grouped by artifact_id."""
     out: dict[str, set[int]] = {}
@@ -377,6 +454,7 @@ def generate_seeds_for_artifact(
                     existing_vas.add(v)
 
     vtable_vas: set[int] = set()
+    hook_candidate_vas: set[int] = set()
     covered_ranges: list[tuple[int, int]] = []
     if db_path.is_file():
         conn = sqlite3.connect(db_path)
@@ -386,6 +464,13 @@ def generate_seeds_for_artifact(
             ):
                 if pe.is_exec_va(int(va)):
                     vtable_vas.add(int(va))
+            for (va,) in conn.execute(
+                "SELECT DISTINCT target_va FROM binary_hooks "
+                "WHERE target_artifact_id=? AND hook_kind IN ('exe_ref', 'code_patch', 'inline_jmp') "
+                "AND target_va IS NOT NULL",
+                (artifact_id,),
+            ):
+                hook_candidate_vas.add(int(va))
             for s, e in conn.execute(
                 "SELECT start_va, end_va FROM function_ranges WHERE artifact_id=?", (artifact_id,)
             ):
@@ -397,15 +482,17 @@ def generate_seeds_for_artifact(
     curated_vas = {va for va in curated_map.get(artifact_id, set()) if pe.is_exec_va(va)}
 
     reloc_vas, reloc_stats = extract_reloc_filtered_seeds(pe, covered_ranges=covered_ranges)
+    hook_vas = extract_binary_hook_seeds(pe, hook_candidate_vas, covered_ranges=covered_ranges)
 
-    # Order: existing + vtable + curated + reloc (all sorted ascending, deduped)
-    combined = sorted(existing_vas | vtable_vas | curated_vas | reloc_vas)
-    new_only = (vtable_vas | curated_vas | reloc_vas) - existing_vas
+    # Order: existing + vtable + curated + reloc + binary_hooks (all sorted ascending, deduped)
+    combined = sorted(existing_vas | vtable_vas | curated_vas | reloc_vas | hook_vas)
+    new_only = (vtable_vas | curated_vas | reloc_vas | hook_vas) - existing_vas
     summary = {
         "existing_vas": len(existing_vas),
         "vtable_vas": len(vtable_vas),
         "curated_vas": len(curated_vas),
         "reloc_new_vas": len(reloc_vas),
+        "hooks_new_vas": len(hook_vas),
         "total_new_candidates": len(new_only),
         "total_seeds": len(combined),
         **reloc_stats,
@@ -435,6 +522,7 @@ def main() -> int:
             f"# Auto-generated .reloc + curated + vtable + existing seeds for {art}",
             f"# existing={summary['existing_vas']} vtable={summary['vtable_vas']} "
             f"curated={summary['curated_vas']} reloc_new={summary['reloc_new_vas']} "
+            f"hooks_new={summary['hooks_new_vas']} "
             f"total_new={summary['total_new_candidates']} total={summary['total_seeds']}",
         ]
         lines.extend(f"0x{va:08x}" for va in seeds)
@@ -442,7 +530,8 @@ def main() -> int:
         print(
             f"{art:20s} -> {out_path.name}: existing={summary['existing_vas']:5d} "
             f"vtable={summary['vtable_vas']:4d} curated={summary['curated_vas']:3d} "
-            f"reloc_new={summary['reloc_new_vas']:4d} total_new={summary['total_new_candidates']:4d} "
+            f"reloc_new={summary['reloc_new_vas']:4d} hooks_new={summary['hooks_new_vas']:3d} "
+            f"total_new={summary['total_new_candidates']:4d} "
             f"(filtered: jtab={summary['skipped_jtab_data']} eh={summary['skipped_eh_target']} "
             f"ref={summary['skipped_ref_filter']} unaligned={summary['skipped_unaligned']})"
         )

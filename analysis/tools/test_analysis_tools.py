@@ -3544,6 +3544,24 @@ class RelocSeedGeneratorTests(unittest.TestCase):
             self.assertEqual(loaded["rbr_sse_non4gb"], {0x004EC660, 0x006254F0})
             self.assertEqual(loaded["ngp_dll"], {0x1009E150})
 
+    def test_binary_hook_seed_filter_accepts_aligned_entries_and_rejects_jtabs_and_padding(self) -> None:
+        import generate_reloc_seeds
+
+        pe_bytes, addrs = self._build_synthetic_pe32()
+        pe = generate_reloc_seeds.parse_pe_bytes(pe_bytes)
+        pad_va = addrs["push_cb"] - 1  # 0xCC padding byte before aligned entry
+        candidates = {
+            addrs["push_cb"],       # valid aligned entry
+            addrs["jtab_data"],     # jump-table data (in .reloc) -> reject
+            addrs["seh_except"],    # SEH handler -> reject
+            pad_va,                 # 0xCC padding -> reject
+        }
+        accepted = generate_reloc_seeds.extract_binary_hook_seeds(pe, candidates)
+        self.assertEqual(accepted, {addrs["push_cb"]})
+        # Covering push_cb skips it cleanly.
+        covered = [(addrs["push_cb"], addrs["push_cb"] + 8)]
+        self.assertEqual(generate_reloc_seeds.extract_binary_hook_seeds(pe, candidates, covered_ranges=covered), set())
+
 
 if __name__ == "__main__":
     unittest.main()
