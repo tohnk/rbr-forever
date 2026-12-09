@@ -77,11 +77,11 @@ pub use tyre::{
     step_tyre_forces, step_tyre_thermal, step_tyre_thermal_full, step_tyre_wear,
 };
 pub use vehicle::{
-    CarInputs, FIXED_DT, FfbSettings, StageWearState, VehicleSim, VehicleSnapshot, VehicleState,
-    VehicleStateFingerprint, WheelId, WheelState, compute_wheel_rim_floor_radii, flat_test_stage,
-    flat_test_stage_with_surfaces, hinged_aero_flap_torque, hinged_frame_rot_bf_to_rf,
-    hinged_parent_inertial_accel, hinged_stop_spring_torque, probe_wheel_three_ray_contact,
-    step_hinged_panel_1dof,
+    CarInputs, FIXED_DT, FfbSettings, PassengerGForceState, StageWearState, VehicleSim,
+    VehicleSnapshot, VehicleState, VehicleStateFingerprint, WheelId, WheelState,
+    compute_wheel_rim_floor_radii, flat_test_stage, flat_test_stage_with_surfaces,
+    hinged_aero_flap_torque, hinged_frame_rot_bf_to_rf, hinged_parent_inertial_accel,
+    hinged_stop_spring_torque, probe_wheel_three_ray_contact, step_hinged_panel_1dof,
 };
 
 /// Errors produced while loading stage collision, surface tables, or car physics packs.

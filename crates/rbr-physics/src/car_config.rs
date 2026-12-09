@@ -2602,100 +2602,180 @@ impl CarPhysicsConfig {
         }
     }
 
-    /// Retail static equilibrium alignment & ride-height readout matching `RBR!0x004903d0` +
-    /// `0x0048ec30..0x0048ecf6` with NGP's Toe sign fix (`NGP!DAT_10161a18 = -57.295776` patched
-    /// at `0x0054e690` / `0x0054e870`).
+    /// Retail 127-iteration coupled 4-corner static equilibrium solver matching `RBR!0x004903d0`
+    /// + `0x0048f680` + `0x0048f0f0` (car-local -> world) + `0x0048f1d0` + `0x0048f350` (NGP patch
+    /// at `0x0048f3b2` -> `0.075f` relaxation step and `0x004906f2` -> `127` max iterations) +
+    /// `0x0048ed00` + `0x0048e990` (Newton-Schulz orthonormalization) + `0x0048ec30..0x0048ecf6`
+    /// with NGP's Toe sign fix (`NGP!DAT_10161a18 = -57.295776`).
     ///
-    /// Provenance: rbr_sse_non4gb:0x0048f680, rbr_sse_non4gb:0x004903d0, rbr_sse_non4gb:0x0048ec30, rbr_sse_non4gb:0x0048ec60, rbr_sse_non4gb:0x0048eca0, rbr_sse_non4gb:0x0048ece0
+    /// Provenance: rbr_sse_non4gb:0x0048f680, rbr_sse_non4gb:0x0048f0f0, rbr_sse_non4gb:0x0048f1d0, rbr_sse_non4gb:0x0048f350, rbr_sse_non4gb:0x0048ed00, rbr_sse_non4gb:0x0048e990, rbr_sse_non4gb:0x004903d0, rbr_sse_non4gb:0x0048ec30, rbr_sse_non4gb:0x0048ec60, rbr_sse_non4gb:0x0048eca0, rbr_sse_non4gb:0x0048ece0
     #[must_use]
     pub fn solve_static_geometry(&self) -> StaticGeometryReadout {
-        // Compute static per-corner sprung weight from vehicle mass & CoG position (`_VF`: `-Y` fwd, `+X` left).
-        let front_y = 0.5 * (self.wheels[0].top_mount_vf.y + self.wheels[1].top_mount_vf.y);
-        let rear_y = 0.5 * (self.wheels[2].top_mount_vf.y + self.wheels[3].top_mount_vf.y);
-        let wb = (rear_y - front_y).abs().max(0.5);
-        let front_frac = ((rear_y - self.cog_vf.y) / wb).clamp(0.25, 0.75);
-        let total_weight_n = self.mass * 9.81;
+        const TYRE_RADIUS_M: f32 = 0.315; // `0x0072fca8`
+        const K_TYRE: f32 = 300_000.0; // `0x0072fca4`
+        const NGP_RELAX_STEP: f32 = 0.075; // NGP patch at `0x0048f3b2` (`DAT_101614bc`)
+        const NGP_MAX_ITERS: usize = 127; // NGP patch at `0x004906f2` (`0x1e -> 0x7f`)
+
+        let total_weight_n = (self.mass * 9.81).max(1_000.0);
+        let mut r_car = glam::Mat3::IDENTITY;
+        let mut strut_travel = [0.0f32; 4];
+        let mut init_z_sum = 0.0f32;
+
+        // Warm-start per-wheel travel near mid-stroke & CoG height above ground plane `z = 0`.
+        for (i, w) in self.wheels.iter().enumerate() {
+            let s_min = w.inner_bump_pos.min(w.outer_droop_pos) - 0.02;
+            let s_max = w.inner_bump_pos.max(w.outer_droop_pos) + 0.02;
+            strut_travel[i] = (0.5 * (s_min + s_max)).clamp(s_min, s_max);
+            let pose = w.strut.solve(strut_travel[i], 0.0);
+            init_z_sum += TYRE_RADIUS_M - (pose.hub_vf.z - self.cog_vf.z);
+        }
+        let mut pos_50 = Vec3::new(0.0, 0.0, (init_z_sum * 0.25).max(0.2));
+
+        let mut poses = [self.wheels[0].strut.solve(strut_travel[0], 0.0); 4];
+        for _iter in 0..NGP_MAX_ITERS {
+            let mut converged = true;
+            let mut f_z = [0.0f32; 4];
+            let mut k_eff = [0.0f32; 4];
+            let mut hub_world = [Vec3::ZERO; 4];
+
+            for (i, w) in self.wheels.iter().enumerate() {
+                let pose = w.strut.solve(strut_travel[i], 0.0);
+                poses[i] = pose;
+                // Exact `0x0048f0f0`: car-local VF -> world (`R_car * (p - cog) + pos_50`).
+                let hw = r_car * (pose.hub_vf - self.cog_vf) + pos_50;
+                hub_world[i] = hw;
+
+                let strut_w = r_car * pose.strut_axis_vf;
+                let sz = strut_w.z.abs().max(0.5);
+
+                let ev_c = w.evaluate_suspension(strut_travel[i], 0.0, 0.0);
+                let f_susp_strut = ev_c.spring_force_n + ev_c.bumpstop_spring_n;
+                let f_susp_z = f_susp_strut * sz;
+
+                // Tangent stiffness along strut including helper spring & bumpstop/droopstop (`0x0048f1d0`).
+                let eps = 5e-4;
+                let ev_lo = w.evaluate_suspension(strut_travel[i] - eps, 0.0, 0.0);
+                let ev_hi = w.evaluate_suspension(strut_travel[i] + eps, 0.0, 0.0);
+                let k_susp_strut = (((ev_lo.spring_force_n + ev_lo.bumpstop_spring_n)
+                    - (ev_hi.spring_force_n + ev_hi.bumpstop_spring_n))
+                    / (2.0 * eps))
+                    .max(5_000.0);
+                let k_susp_z = k_susp_strut * sz * sz;
+                k_eff[i] = (K_TYRE * k_susp_z) / (K_TYRE + k_susp_z);
+
+                let tyre_deflect = TYRE_RADIUS_M - hw.z;
+                let f_tyre = K_TYRE * tyre_deflect;
+
+                // Exact series equilibrium step (`0x0048f350` with NGP `0.075` step).
+                let delta_s = (f_susp_z - f_tyre) / (K_TYRE + k_susp_z);
+                if delta_s.abs() > 1e-5 {
+                    let s_min = w.inner_bump_pos.min(w.outer_droop_pos) - 0.02;
+                    let s_max = w.inner_bump_pos.max(w.outer_droop_pos) + 0.02;
+                    strut_travel[i] = (strut_travel[i] + NGP_RELAX_STEP * delta_s).clamp(s_min, s_max);
+                    converged = false;
+                }
+                // Equilibrium corner force at series balance point.
+                let f_eq = (K_TYRE * f_susp_z + k_susp_z * f_tyre) / (K_TYRE + k_susp_z);
+                f_z[i] = f_eq.max(0.0);
+            }
+
+            // Coupled chassis heave & pitch/roll residual (`0x004904bf..0x004906e1`).
+            let mut sum_k_vert = 0.0f32;
+            let mut sum_fz = 0.0f32;
+            let mut net_torque = Vec3::ZERO;
+            let mut sum_k_pitch = 0.0f32;
+            let mut sum_k_roll = 0.0f32;
+            for i in 0..4 {
+                sum_k_vert += k_eff[i];
+                sum_fz += f_z[i];
+                let arm = hub_world[i] - pos_50;
+                net_torque += arm.cross(Vec3::new(0.0, 0.0, f_z[i]));
+                sum_k_pitch += (arm.y * arm.y) * k_eff[i];
+                sum_k_roll += (arm.x * arm.x) * k_eff[i];
+            }
+
+            let net_fz = sum_fz - total_weight_n;
+            if sum_k_vert > 1e-3 {
+                let dz = net_fz / sum_k_vert;
+                if dz.abs() > 1e-5 {
+                    pos_50.z += 0.8 * dz;
+                    converged = false;
+                }
+            }
+            let d_pitch = if sum_k_pitch > 1e-3 {
+                (net_torque.x / sum_k_pitch).clamp(-0.25, 0.25)
+            } else {
+                0.0
+            };
+            let d_roll = if sum_k_roll > 1e-3 {
+                (net_torque.y / sum_k_roll).clamp(-0.25, 0.25)
+            } else {
+                0.0
+            };
+            if d_pitch.abs() > 1e-5 || d_roll.abs() > 1e-5 {
+                let rot_step =
+                    glam::Mat3::from_rotation_x(0.5 * d_pitch) * glam::Mat3::from_rotation_y(0.5 * d_roll);
+                r_car *= rot_step;
+                // Retail `0x0048e990` Newton-Schulz polar orthonormalization when `det ∉ [0.99, 1.01]`.
+                let det = r_car.determinant();
+                if !(0.99..=1.01).contains(&det) {
+                    let mtm = r_car.transpose() * r_car;
+                    r_car = r_car * 1.5 - (r_car * mtm) * 0.5;
+                }
+                converged = false;
+            }
+            if converged {
+                break;
+            }
+        }
 
         let mut camber_deg = [0.0f32; 4];
         let mut toe_deg = [0.0f32; 4];
         let mut caster_deg = [0.0f32; 2];
-        let mut ride_h_m = [0.0f32; 4];
 
         for (i, w) in self.wheels.iter().enumerate() {
-            let axle_weight_n = total_weight_n * if w.is_front { front_frac } else { 1.0 - front_frac };
-            // Split axle load laterally by CoG X offset relative to left/right top mounts.
-            let pair = if w.is_front {
-                (self.wheels[0].top_mount_vf.x, self.wheels[1].top_mount_vf.x)
-            } else {
-                (self.wheels[2].top_mount_vf.x, self.wheels[3].top_mount_vf.x)
-            };
-            let track = (pair.0 - pair.1).abs().max(0.5);
-            let left_frac = ((self.cog_vf.x - pair.1) / track).clamp(0.25, 0.75);
-            let corner_total_n = axle_weight_n * if w.is_left { left_frac } else { 1.0 - left_frac };
-            // `RBR!0x00490409..0x0049042e` balances `(1.0 / Car.InverseMass) * 9.81` directly
-            // without subtracting `unsprung_mass * 9.81`.
-            let target_sprung_z_n = corner_total_n.max(200.0);
-
-            // Bisect `strut_travel` where `spring_force + bumpstop_spring` balances the vertical
-            // corner sprung weight along the strut axis (`strut_axis.z`). Note smaller `travel`
-            // = greater compression = higher upward spring force.
-            let mut lo = w.inner_bump_pos.min(w.outer_droop_pos) - 0.12;
-            let mut hi = w.inner_bump_pos.max(w.outer_droop_pos) + 0.05;
-            for _ in 0..32 {
-                let mid = 0.5 * (lo + hi);
-                let pose = w.strut.solve(mid, 0.0);
-                let sz = pose.strut_axis_vf.z.abs().max(0.5);
-                let ev = w.evaluate_suspension(mid, 0.0, 0.0);
-                let f_up_z = (ev.spring_force_n + ev.bumpstop_spring_n) * sz;
-                if f_up_z > target_sprung_z_n {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            let eq_travel = 0.5 * (lo + hi);
-            let pose = w.strut.solve(eq_travel, 0.0);
+            let pose = w.strut.solve(strut_travel[i], 0.0);
+            let spin_w = r_car * pose.spin_axis_vf;
+            let strut_w = r_car * pose.strut_axis_vf;
 
             // Exact `RBR!0x0048ec60` Camber: `(spindle.z / spindle.x) * (-1 L / +1 R) * 57.29578`.
-            let sx = if pose.spin_axis_vf.x.abs() > 1e-5 {
-                pose.spin_axis_vf.x
+            let sx = if spin_w.x.abs() > 1e-5 {
+                spin_w.x
             } else if w.is_left {
                 1.0
             } else {
                 -1.0
             };
             let lr_camber_sign = if w.is_left { -1.0 } else { 1.0 };
-            camber_deg[i] = (pose.spin_axis_vf.z / sx) * lr_camber_sign * 57.295_78;
+            camber_deg[i] = (spin_w.z / sx) * lr_camber_sign * 57.295_78;
 
-            // Exact `RBR!0x0048eca0` Toe + NGP sign fix (`-57.295776` at `0x0054e690`/`0x0054e870`):
-            // positive = toe-in, negative = toe-out.
+            // Exact `RBR!0x0048eca0` Toe + NGP sign fix (`-57.295776` at `0x0054e690`/`0x0054e870`).
             let lr_toe_sign = if w.is_left { 1.0 } else { -1.0 };
-            toe_deg[i] = (pose.spin_axis_vf.y / sx) * lr_toe_sign * (-57.295_776);
+            toe_deg[i] = (spin_w.y / sx) * lr_toe_sign * (-57.295_776);
 
             // Exact `RBR!0x0048ec30` Caster (front axle only): `(strut.y / strut.z) * 57.29578`.
             if i < 2 {
-                let sz = if pose.strut_axis_vf.z.abs() > 1e-5 {
-                    pose.strut_axis_vf.z
+                let sz = if strut_w.z.abs() > 1e-5 {
+                    strut_w.z
                 } else {
                     1.0
                 };
-                caster_deg[i] = (pose.strut_axis_vf.y / sz) * 57.295_78;
+                caster_deg[i] = (strut_w.y / sz) * 57.295_78;
             }
-
-            // Static axle ride height above road plane (`RBR!0x0048f6b3..0x00490930`,
-            // `0x0048ece0`/`0x0048ecf0`): measures `vecJointMount_VF.z` above ground plane using
-            // retail hardcoded `radius = 0.315 m` (`0x72fca8`) and `tyre_stiffness = 300_000 N/m`
-            // (`0x72fca4`).
-            let tyre_deflect_m = (corner_total_n / 300_000.0).clamp(0.0, 0.05);
-            ride_h_m[i] = (w.strut.joint_mount_vf.z + (0.315 - tyre_deflect_m) - pose.hub_vf.z).max(0.0);
         }
+
+        // Exact `0x004906f9..0x00490936`: world Z of front/rear `joint_mount_vf` midpoint above road plane.
+        let front_mid_vf = 0.5 * (self.wheels[0].strut.joint_mount_vf + self.wheels[1].strut.joint_mount_vf);
+        let rear_mid_vf = 0.5 * (self.wheels[2].strut.joint_mount_vf + self.wheels[3].strut.joint_mount_vf);
+        let front_z = (r_car * (front_mid_vf - self.cog_vf) + pos_50).z.max(0.0);
+        let rear_z = (r_car * (rear_mid_vf - self.cog_vf) + pos_50).z.max(0.0);
 
         StaticGeometryReadout {
             camber_deg,
             toe_deg,
             caster_deg,
-            front_ride_height_mm: 0.5 * (ride_h_m[0] + ride_h_m[1]) * 1_000.0,
-            rear_ride_height_mm: 0.5 * (ride_h_m[2] + ride_h_m[3]) * 1_000.0,
+            front_ride_height_mm: front_z * 1_000.0,
+            rear_ride_height_mm: rear_z * 1_000.0,
         }
     }
 

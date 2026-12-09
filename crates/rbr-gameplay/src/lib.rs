@@ -15,7 +15,9 @@ pub mod school;
 pub mod stage_loop;
 pub mod telemetry;
 pub mod telemetry_export;
+pub mod trophy_room;
 pub mod tv_camera;
+pub mod weather;
 
 use thiserror::Error;
 
@@ -35,7 +37,7 @@ pub use driveline::{
 };
 pub use pacenotes::{
     DEFAULT_CALLOUT_LEAD_S, DISTANCE_CALL_NOTE_ID, HudPaceNote, PaceNoteCursorSnapshot,
-    PaceNoteLink, PaceNoteScheduler, PaceNoteTrigger,
+    PaceNoteLink, PaceNoteScheduler, PaceNoteTrigger, Upcoming3dPacenote,
 };
 pub use practice::{
     PracticeCheckpoint, PracticeRewindBuffer, PracticeSector, PracticeSnapshot, REWIND_CAPACITY,
@@ -90,7 +92,12 @@ pub use telemetry_export::{
     TelemetryBeacon, TelemetryFlushReport, TelemetryRecorder, TelemetryRunMetadata,
     ngp_all_tsv_columns, sanitize_filename_component,
 };
+pub use trophy_room::{
+    TROPHY_RALLY_STAGE_IDS, TROPHY_WALL_ASSET_PREFIXES, TROPHY_WALL_NAMES, TrophyCabinetState,
+    TrophyShelf, TrophySlot, TrophyTier, TrophyWall,
+};
 pub use tv_camera::{TracksideTvCameraController, TvCameraFrame};
+pub use weather::{DynamicWeatherDaemon, QuickWeatherSelection};
 
 #[derive(Debug, Error)]
 pub enum GameplayError {

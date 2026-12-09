@@ -1799,6 +1799,85 @@ impl StageCollision {
         ))
     }
 
+    /// Registers a retail `"animationobject"` (`def_id = 9`, `RBR!0x00440980` / `0x00440a20`)
+    /// spectator/marshal collision sphere (`center = pos_phys + (0, 0, 1.0)`, `radius = 0.3 m`)
+    /// for a stage animated character whose `load_*.lua` returns `CreateCollisionMesh() != 0`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00440980, rbr_sse_non4gb:0x00440a20, rbr_sse_non4gb:0x00441480
+    pub fn add_animated_character_proxy(&mut self, pos_phys: Vec3) {
+        if !pos_phys.is_finite() {
+            return;
+        }
+        let center = pos_phys + Vec3::new(0.0, 0.0, 1.0);
+        let radius = 0.3f32;
+        let aabb = Aabb {
+            min: (center - Vec3::splat(radius)).to_array(),
+            max: (center + Vec3::splat(radius)).to_array(),
+        };
+        self.damping_volumes.push(DampingVolume {
+            shape: DampingVolumeShape::Sphere { center, radius },
+            aabb,
+            surface_flag: SURFACE_FLAG_SPECTATOR,
+            is_spectator: true,
+        });
+    }
+
+    /// Retail `CCollisionSystem::PushSphereOutOfTriangles` (`RBR!0x004fe5e0`) used by the 3-stage
+    /// chase camera occlusion pipeline (`0x00488840`) to push a camera sphere of radius `radius_m`
+    /// out of solid stage terrain and rigid prop triangles.
+    ///
+    /// Returns `(pushed_pos_phys, did_hit)`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004fe5e0, rbr_sse_non4gb:0x00488840
+    #[must_use]
+    pub fn push_sphere_out_of_triangles(&self, pos_phys: Vec3, radius_m: f32) -> (Vec3, bool) {
+        if !pos_phys.is_finite() || !radius_m.is_finite() || radius_m <= 1e-5 {
+            return (pos_phys, false);
+        }
+        let r = radius_m.abs();
+        let empty = BTreeSet::new();
+        let mut tris = Vec::new();
+        self.query_aabb_triangles(
+            pos_phys - Vec3::splat(r),
+            pos_phys + Vec3::splat(r),
+            &empty,
+            256,
+            &mut tris,
+        );
+        let mut cur = pos_phys;
+        let mut hit = false;
+        let r_sq = r * r;
+        for tri in &tris {
+            if matches!(
+                tri.object_kind,
+                CollisionObjectKind::BendableProp
+                    | CollisionObjectKind::SoftDampingProp
+                    | CollisionObjectKind::SpectatorZone { .. }
+            ) {
+                continue;
+            }
+            let [v0, v1, v2] = tri.vertices;
+            let closest = closest_point_on_triangle(cur, v0, v1, v2);
+            let diff = cur - closest;
+            let dist_sq = diff.length_squared();
+            if dist_sq >= r_sq {
+                continue;
+            }
+            let n = tri.normal;
+            let plane_d = (cur - v0).dot(n);
+            if plane_d > 0.0 && plane_d < r {
+                cur += (r - plane_d) * n;
+                hit = true;
+            } else if dist_sq > 1e-12 {
+                let dist = dist_sq.sqrt();
+                let dir = diff / dist;
+                cur += (r - dist) * dir;
+                hit = true;
+            }
+        }
+        (cur, hit)
+    }
+
     /// Casts a line segment `start -> end` in physics RH Z-up space and returns the closest hit
     /// (`t` in `[0.0, 1.0]`).
     #[must_use]
@@ -4891,6 +4970,49 @@ fn build_prop_bvh_rec(
     node_idx
 }
 
+/// Exact Voronoi-region closest point on triangle `(a, b, c)` to point `p` (Ericson).
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3).max(1e-12);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6).max(1e-12);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-12);
+        return b + (c - b) * w;
+    }
+    let denom = (va + vb + vc).max(1e-12);
+    let v = vb / denom;
+    let w = vc / denom;
+    a + ab * v + ac * w
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6229,5 +6351,59 @@ mod tests {
         let cp = cone_params.expect("CONE params");
         assert_eq!(cp.inv_inertia_diag, Vec3::new(1.0, 1.0, 1.5));
         assert_eq!(cp.sleep_delay_s, 0.75);
+    }
+
+    #[test]
+    fn bundle4_push_sphere_out_of_triangles_and_animated_character_proxy() {
+        // 1. Vertical wall triangle at x = 0 with normal (+1, 0, 0) (`RBR!0x004fe5e0`).
+        let v0 = DVec3::new(0.0, -5.0, -5.0);
+        let e1 = DVec3::new(0.0, 10.0, 0.0);
+        let e2 = DVec3::new(0.0, 5.0, 10.0);
+        let wall_tri = PropColTri {
+            v0,
+            e1,
+            e2,
+            unit_normal: e1.cross(e2).normalize(),
+            exact: None,
+            surface_id: 0,
+            kind: CollisionObjectKind::RigidProp,
+            prop_id: 1,
+        };
+        let mut stage = StageCollision {
+            chunks: Vec::new(),
+            top_bvh: Vec::new(),
+            material_set: None,
+            btb_bvh: None,
+            props_bvh: build_prop_bvh(vec![wall_tri], 1),
+            damping_volumes: Vec::new(),
+            breakable_props: HashMap::new(),
+            brake_wall: None,
+            water_volumes: Vec::new(),
+            wet_water_volumes: Vec::new(),
+            wet_weather_active: false,
+            surfaces: SurfaceDatabase::default(),
+            dominant_surface: StageSurface::Gravel,
+        };
+        let (p_hit, did_hit) = stage.push_sphere_out_of_triangles(Vec3::new(0.2, 0.0, 0.0), 0.5);
+        assert!(did_hit, "sphere at x=0.2, r=0.5 must collide with x=0 wall");
+        assert!((p_hit.x - 0.5).abs() < 1e-4, "expected push-out to x=0.5, got {p_hit:?}");
+
+        let (p_clear, clear_hit) = stage.push_sphere_out_of_triangles(Vec3::new(0.8, 0.0, 0.0), 0.5);
+        assert!(!clear_hit, "sphere at x=0.8, r=0.5 must be clear of x=0 wall");
+        assert!((p_clear - Vec3::new(0.8, 0.0, 0.0)).length() < 1e-5);
+
+        // 2. Animated character collision proxy (`0x00440980`: r=0.3 m at z=+1.0 m, spectator flag).
+        let before = stage.damping_volume_count();
+        stage.add_animated_character_proxy(Vec3::new(10.0, 20.0, 0.0));
+        assert_eq!(stage.damping_volume_count(), before + 1);
+        let hits = stage.query_damping_volumes(
+            Vec3::new(10.0, 20.0, 1.0),
+            Quat::IDENTITY,
+            Vec3::new(0.8, 1.8, 0.6),
+        );
+        assert!(
+            hits.iter().any(|h| h.is_spectator),
+            "car overlapping animated character sphere at z=+1.0 must report spectator hit"
+        );
     }
 }
