@@ -10,7 +10,7 @@
 //! - Homogeneous or mixed arrays `[v1, v2, ...]` (single-line or multi-line)
 //! - Inline tables `{ k1 = v1, k2 = v2 }`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{FormatError, Result};
 
@@ -77,6 +77,7 @@ pub(crate) fn parse_toml_document(
 ) -> Result<BTreeMap<String, TomlValue>> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut root: BTreeMap<String, TomlValue> = BTreeMap::new();
+    let mut explicit_tables: BTreeSet<Vec<String>> = BTreeSet::new();
     let mut current_path: Vec<String> = Vec::new();
     let lines: Vec<&str> = input.lines().collect();
     let mut line_idx = 0usize;
@@ -105,6 +106,13 @@ pub(crate) fn parse_toml_document(
                 });
             }
             let path = parse_key_path(format, start_line_no, inner)?;
+            if !explicit_tables.insert(path.clone()) {
+                return Err(FormatError::Syntax {
+                    format,
+                    line: start_line_no,
+                    detail: format!("duplicate table header '[{}]'", path.join(".")),
+                });
+            }
             ensure_table_path(format, start_line_no, &mut root, &path)?;
             current_path = path;
             continue;
@@ -150,6 +158,13 @@ pub(crate) fn parse_toml_document(
         let mut full_path = current_path.clone();
         full_path.extend(key_segments);
         let tbl = ensure_table_path(format, start_line_no, &mut root, &full_path)?;
+        if tbl.contains_key(&leaf_key) {
+            return Err(FormatError::Syntax {
+                format,
+                line: start_line_no,
+                detail: format!("duplicate key '{leaf_key}'"),
+            });
+        }
         tbl.insert(leaf_key, val);
     }
 
@@ -357,8 +372,45 @@ fn parse_key_path(format: &'static str, line: usize, raw: &str) -> Result<Vec<St
 }
 
 fn parse_string(format: &'static str, line: usize, raw: &str) -> Result<String> {
+    if raw.starts_with("\"\"\"") {
+        if raw.len() < 6 || !raw.ends_with("\"\"\"") {
+            return Err(FormatError::Syntax {
+                format,
+                line,
+                detail: format!("unterminated multi-line basic string '{raw}'"),
+            });
+        }
+        let inner = &raw[3..raw.len() - 3];
+        return parse_basic_string_body(format, line, inner, true);
+    }
+    if raw.starts_with("'''") {
+        if raw.len() < 6 || !raw.ends_with("'''") {
+            return Err(FormatError::Syntax {
+                format,
+                line,
+                detail: format!("unterminated multi-line literal string '{raw}'"),
+            });
+        }
+        let inner = &raw[3..raw.len() - 3];
+        if inner.contains("'''") {
+            return Err(FormatError::Syntax {
+                format,
+                line,
+                detail: format!("unexpected ''' inside literal string '{raw}'"),
+            });
+        }
+        return Ok(inner.to_string());
+    }
     if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
-        return Ok(raw[1..raw.len() - 1].to_string());
+        let inner = &raw[1..raw.len() - 1];
+        if inner.contains('\'') {
+            return Err(FormatError::Syntax {
+                format,
+                line,
+                detail: format!("unescaped single quote inside literal string '{raw}'"),
+            });
+        }
+        return Ok(inner.to_string());
     }
     if !(raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2) {
         return Err(FormatError::Syntax {
@@ -368,19 +420,62 @@ fn parse_string(format: &'static str, line: usize, raw: &str) -> Result<String> 
         });
     }
     let inner = &raw[1..raw.len() - 1];
+    parse_basic_string_body(format, line, inner, false)
+}
+
+fn parse_basic_string_body(
+    format: &'static str,
+    line: usize,
+    inner: &str,
+    multiline: bool,
+) -> Result<String> {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
+    let mut consecutive_quotes = 0usize;
     while let Some(c) = chars.next() {
+        if c == '"' {
+            if !multiline {
+                return Err(FormatError::Syntax {
+                    format,
+                    line,
+                    detail: "unescaped quote inside basic string".to_string(),
+                });
+            }
+            consecutive_quotes += 1;
+            if consecutive_quotes >= 3 {
+                return Err(FormatError::Syntax {
+                    format,
+                    line,
+                    detail: "unexpected triple quote inside multi-line basic string".to_string(),
+                });
+            }
+            out.push('"');
+            continue;
+        }
+        consecutive_quotes = 0;
         if c == '\\' {
             match chars.next() {
+                Some('b') => out.push('\u{0008}'),
+                Some('f') => out.push('\u{000C}'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('t') => out.push('\t'),
                 Some('\\') => out.push('\\'),
                 Some('"') => out.push('"'),
+                Some('u') => {
+                    let ch = parse_unicode_escape(format, line, &mut chars, 4)?;
+                    out.push(ch);
+                }
+                Some('U') => {
+                    let ch = parse_unicode_escape(format, line, &mut chars, 8)?;
+                    out.push(ch);
+                }
                 Some(other) => {
-                    out.push('\\');
-                    out.push(other);
+                    return Err(FormatError::Syntax {
+                        format,
+                        line,
+                        detail: format!("invalid escape sequence '\\{other}'"),
+                    });
                 }
                 None => {
                     return Err(FormatError::Syntax {
@@ -395,6 +490,112 @@ fn parse_string(format: &'static str, line: usize, raw: &str) -> Result<String> 
         }
     }
     Ok(out)
+}
+
+fn parse_unicode_escape(
+    format: &'static str,
+    line: usize,
+    chars: &mut std::str::Chars<'_>,
+    digits: usize,
+) -> Result<char> {
+    let mut hex = String::with_capacity(digits);
+    for _ in 0..digits {
+        let Some(ch) = chars.next() else {
+            return Err(FormatError::Syntax {
+                format,
+                line,
+                detail: format!("truncated \\u/\\U unicode escape (expected {digits} hex digits)"),
+            });
+        };
+        if !ch.is_ascii_hexdigit() {
+            return Err(FormatError::Syntax {
+                format,
+                line,
+                detail: format!("invalid hex digit '{ch}' in unicode escape"),
+            });
+        }
+        hex.push(ch);
+    }
+    let code = u32::from_str_radix(&hex, 16).map_err(|_| FormatError::Syntax {
+        format,
+        line,
+        detail: format!("invalid unicode scalar '{hex}'"),
+    })?;
+    char::from_u32(code).ok_or_else(|| FormatError::Syntax {
+        format,
+        line,
+        detail: format!("invalid unicode scalar U+{code:04X}"),
+    })
+}
+
+fn validate_digit_underscores(s: &str, radix: u32) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let is_digit = |b: u8| match radix {
+        2 => b == b'0' || b == b'1',
+        8 => (b'0'..=b'7').contains(&b),
+        10 => b.is_ascii_digit(),
+        16 => b.is_ascii_hexdigit(),
+        _ => false,
+    };
+    if !is_digit(bytes[0]) || !is_digit(bytes[bytes.len() - 1]) {
+        return false;
+    }
+    let mut prev_underscore = false;
+    for &b in bytes {
+        if b == b'_' {
+            if prev_underscore {
+                return false;
+            }
+            prev_underscore = true;
+        } else if is_digit(b) {
+            prev_underscore = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_decimal_no_leading_zero(unsigned: &str) -> bool {
+    if !validate_digit_underscores(unsigned, 10) {
+        return false;
+    }
+    let bytes = unsigned.as_bytes();
+    if bytes[0] == b'0' && bytes.len() > 1 {
+        return false;
+    }
+    true
+}
+
+fn validate_toml_float(s: &str) -> bool {
+    let body = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    if body.is_empty() {
+        return false;
+    }
+    let (mantissa, exp_opt) = match body.find(['e', 'E']) {
+        Some(idx) => (&body[..idx], Some(&body[idx + 1..])),
+        None => (body, None),
+    };
+    if let Some(exp) = exp_opt {
+        let exp_digits = exp
+            .strip_prefix('+')
+            .or_else(|| exp.strip_prefix('-'))
+            .unwrap_or(exp);
+        if !validate_digit_underscores(exp_digits, 10) {
+            return false;
+        }
+    }
+    if let Some((int_part, frac_part)) = mantissa.split_once('.') {
+        validate_decimal_no_leading_zero(int_part) && validate_digit_underscores(frac_part, 10)
+    } else {
+        exp_opt.is_some() && validate_decimal_no_leading_zero(mantissa)
+    }
 }
 
 fn parse_value(format: &'static str, line: usize, raw: &str) -> Result<TomlValue> {
@@ -420,11 +621,21 @@ fn parse_value(format: &'static str, line: usize, raw: &str) -> Result<TomlValue
         if inner.is_empty() {
             return Ok(TomlValue::Array(Vec::new()));
         }
+        let parts = split_top_level(inner, ',');
+        let last_idx = parts.len().saturating_sub(1);
         let mut items = Vec::new();
-        for part in split_top_level(inner, ',') {
+        for (idx, part) in parts.into_iter().enumerate() {
             let p = part.trim();
             if p.is_empty() {
-                continue;
+                // TOML permits a single trailing comma in arrays, not empty/leading elements.
+                if idx == last_idx && !items.is_empty() {
+                    continue;
+                }
+                return Err(FormatError::Syntax {
+                    format,
+                    line,
+                    detail: format!("empty element in TOML array '{s}'"),
+                });
             }
             items.push(parse_value(format, line, p)?);
         }
@@ -437,7 +648,11 @@ fn parse_value(format: &'static str, line: usize, raw: &str) -> Result<TomlValue
             for part in split_top_level(inner, ',') {
                 let p = part.trim();
                 if p.is_empty() {
-                    continue;
+                    return Err(FormatError::Syntax {
+                        format,
+                        line,
+                        detail: format!("empty entry or trailing comma in inline table '{s}'"),
+                    });
                 }
                 let Some(eq) = find_top_level_char(p, '=') else {
                     return Err(FormatError::Syntax {
@@ -454,25 +669,59 @@ fn parse_value(format: &'static str, line: usize, raw: &str) -> Result<TomlValue
                 })?;
                 let v = parse_value(format, line, p[eq + 1..].trim())?;
                 let dst = ensure_table_path(format, line, &mut map, &segs)?;
+                if dst.contains_key(&leaf) {
+                    return Err(FormatError::Syntax {
+                        format,
+                        line,
+                        detail: format!("duplicate key '{leaf}' in inline table"),
+                    });
+                }
                 dst.insert(leaf, v);
             }
         }
         return Ok(TomlValue::Table(map));
     }
 
-    let cleaned = s.replace('_', "");
-    if let Some(hex) = cleaned.strip_prefix("0x").or_else(|| cleaned.strip_prefix("0X"))
-        && let Ok(v) = i64::from_str_radix(hex, 16)
+    if let Some((prefix_radix, digits)) = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .map(|d| (16u32, d))
+        .or_else(|| {
+            s.strip_prefix("0o")
+                .or_else(|| s.strip_prefix("0O"))
+                .map(|d| (8u32, d))
+        })
+        .or_else(|| {
+            s.strip_prefix("0b")
+                .or_else(|| s.strip_prefix("0B"))
+                .map(|d| (2u32, d))
+        })
     {
-        return Ok(TomlValue::Int(v));
+        if validate_digit_underscores(digits, prefix_radix)
+            && let Ok(v) = i64::from_str_radix(&digits.replace('_', ""), prefix_radix)
+        {
+            return Ok(TomlValue::Int(v));
+        }
+        return Err(FormatError::Syntax {
+            format,
+            line,
+            detail: format!("invalid base-{prefix_radix} integer '{s}'"),
+        });
     }
-    let looks_float = cleaned.contains('.') || cleaned.contains('e') || cleaned.contains('E');
-    if !looks_float
-        && let Ok(i) = cleaned.parse::<i64>()
-    {
-        return Ok(TomlValue::Int(i));
-    }
-    if let Ok(f) = cleaned.parse::<f64>()
+
+    let looks_float = s.contains('.') || s.contains('e') || s.contains('E');
+    if !looks_float {
+        let unsigned = s
+            .strip_prefix('+')
+            .or_else(|| s.strip_prefix('-'))
+            .unwrap_or(s);
+        if validate_decimal_no_leading_zero(unsigned)
+            && let Ok(i) = s.replace('_', "").parse::<i64>()
+        {
+            return Ok(TomlValue::Int(i));
+        }
+    } else if validate_toml_float(s)
+        && let Ok(f) = s.replace('_', "").parse::<f64>()
         && f.is_finite()
     {
         return Ok(TomlValue::Float(f));
@@ -482,4 +731,72 @@ fn parse_value(format: &'static str, line: usize, raw: &str) -> Result<TomlValue
         line,
         detail: format!("unrecognized TOML value '{s}'"),
     })
+}
+
+/// Formats a TOML key segment, quoting it if it cannot be written as a bare key.
+pub(crate) fn format_toml_key_segment(seg: &str) -> String {
+    if !seg.is_empty()
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        seg.to_string()
+    } else {
+        let mut out = String::with_capacity(seg.len() + 2);
+        out.push('"');
+        for ch in seg.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_mini_strict_strings_duplicates_and_numbers() {
+        // Reject unescaped interior quotes and invalid escapes.
+        assert!(parse_toml_document("test", "a = \"x\" \"y\"\n").is_err());
+        assert!(parse_toml_document("test", "a = 'x' 'y'\n").is_err());
+        assert!(parse_toml_document("test", "a = \"bad\\q\"\n").is_err());
+        // Support valid escapes + triple-quoted single-line strings.
+        let doc = parse_toml_document(
+            "test",
+            "a = \"\"\"hi\"\"\"\nb = '''lo'''\nc = \"\\u0041\\b\\f\"\nd = 0o755\ne = 0b1010_0101\n",
+        )
+        .expect("valid escapes and radices");
+        assert_eq!(doc.get("a").and_then(TomlValue::as_str), Some("hi"));
+        assert_eq!(doc.get("b").and_then(TomlValue::as_str), Some("lo"));
+        assert_eq!(doc.get("c").and_then(TomlValue::as_str), Some("A\u{0008}\u{000C}"));
+        assert_eq!(doc.get("d").and_then(TomlValue::as_i64), Some(0o755));
+        assert_eq!(doc.get("e").and_then(TomlValue::as_i64), Some(0b1010_0101));
+
+        // Reject duplicate table headers, duplicate keys, and scalar overwriting a table.
+        assert!(parse_toml_document("test", "[a]\nx = 1\n[a]\ny = 2\n").is_err());
+        assert!(parse_toml_document("test", "x = 1\nx = 2\n").is_err());
+        assert!(parse_toml_document("test", "[screen.center]\nw = 1\n[screen]\n").is_ok());
+        assert!(parse_toml_document("test", "x = 1\n[x]\na = 2\n").is_err());
+        assert!(parse_toml_document("test", "x = { a = 1, a = 2 }\n").is_err());
+
+        // Reject malformed underscores, leading zeros, and empty array/table commas.
+        assert!(parse_toml_document("test", "a = _1\n").is_err());
+        assert!(parse_toml_document("test", "a = 1_\n").is_err());
+        assert!(parse_toml_document("test", "a = 1__2\n").is_err());
+        assert!(parse_toml_document("test", "a = 0x_1\n").is_err());
+        assert!(parse_toml_document("test", "a = 01\n").is_err());
+        assert!(parse_toml_document("test", "a = [1,,2]\n").is_err());
+        assert!(parse_toml_document("test", "a = [,1]\n").is_err());
+        assert!(parse_toml_document("test", "a = {,x = 1}\n").is_err());
+        assert!(parse_toml_document("test", "a = [1, 2,]\n").is_ok());
+    }
 }

@@ -70,7 +70,7 @@ impl GaugerChannel {
             Self::Steering => "Steering",
             Self::Throttle => "Throttle",
             Self::Brake => "Brake",
-            Self::HandBrake => "Hand Brake",
+            Self::HandBrake => "HandBrake",
             Self::Clutch => "Clutch",
         }
     }
@@ -130,7 +130,7 @@ pub struct GaugerConfig {
     // [Position] (16 keys, indexed by `GaugerChannel as usize`; `< 0` hides channel)
     pub positions: [i32; 16],
 
-    // [Dimension] (12 keys)
+    // [Dimension] (13 keys)
     pub gauger_scale: f32,
     pub gauger_layout_x: f32,
     pub gauger_layout_y: f32,
@@ -145,7 +145,7 @@ pub struct GaugerConfig {
     pub indicator_offset: f32,
     pub intervening_space: f32,
 
-    // [Color] (21 keys, `0xAARRGGBB`)
+    // [Color] (20 keys, `0xAARRGGBB`)
     pub background_color: u32,
     pub font_color: u32,
     pub gauge_background_color: u32,
@@ -250,7 +250,7 @@ impl GaugerConfig {
             throttle_gauge_color: 0xFF11_CC33,
             brake_gauge_color: 0xFFCC_1133,
             hand_brake_gauge_color: 0xFFCC_1133,
-            clutch_gauge_color: 0xFF11_33CC,
+            clutch_gauge_color: 0xFF11_CC33,
 
             window_layout_x: 44,
             window_layout_y: 66,
@@ -657,6 +657,8 @@ mod tests {
         assert!((d768.max_boost_pressure - 150_000.0).abs() < 1e-3);
         assert!((d768.max_water_temperature - 50.0).abs() < 1e-6);
         assert_eq!(d768.water_gauge_color, 0xFF11_33CC);
+        assert_eq!(d768.clutch_gauge_color, 0xFF11_CC33);
+        assert_eq!(GaugerChannel::HandBrake.display_label(), "HandBrake");
 
         let d1080 = GaugerConfig::default_for_yres(1080);
         assert!((d1080.gauger_scale - (1080.0 / 768.0)).abs() < 1e-5);
