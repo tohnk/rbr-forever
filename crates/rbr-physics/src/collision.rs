@@ -529,21 +529,55 @@ impl StageCollision {
             .map(StageSurfaceOutcome::surface)
     }
 
-    /// Loads `<stage_stem>.col` and sibling `<stage_stem>.mat` (or a BTB/RX stage directory under
-    /// `RX_CONTENT/Tracks/<stage>/`) along with `SurfaceDatabase`.
+    /// Resolves `<stage_stem>.col` with NGP's automatic `<stage_stem>.colx` override
+    /// (`NGP.dll!0x1009a0f0`). When `ngp_disable_colx` (`[NGP] XXX`) is `false` and a regular file
+    /// `<stage_stem>.colx` exists on disk, returns `.colx`; otherwise falls back to `.col`.
     ///
-    /// Provenance: rbr_sse_non4gb:0x004fdff0
+    /// Provenance: ngp_dll:0x1009a0f0
+    #[must_use]
+    pub fn resolve_stage_col_path(stage_base_path: &Path, ngp_disable_colx: bool) -> std::path::PathBuf {
+        let base_col = stage_base_path.with_extension("col");
+        if !ngp_disable_colx {
+            let mut os = base_col.as_os_str().to_os_string();
+            os.push("x");
+            let colx = std::path::PathBuf::from(os);
+            if colx.is_file() {
+                return colx;
+            }
+        }
+        base_col
+    }
+
+    /// Loads `<stage_stem>.col` (preferring `<stage_stem>.colx` when present per `NGP!0x1009a0f0`)
+    /// and sibling `<stage_stem>.mat` (or a BTB/RX stage directory under `RX_CONTENT/Tracks/<stage>/`)
+    /// along with `SurfaceDatabase`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004fdff0, ngp_dll:0x1009a0f0
     pub fn load_stage(
         stage_base_path: &Path,
         weather: &str,
         wear: &str,
         surfaces: SurfaceDatabase,
     ) -> Result<Self> {
+        Self::load_stage_with_colx(stage_base_path, weather, wear, surfaces, false)
+    }
+
+    /// Loads stage collision geometry with explicit control over NGP's `[NGP] XXX` `.colx`
+    /// override disable flag (`NGP.dll!0x1009a0f0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004fdff0, ngp_dll:0x1009a0f0
+    pub fn load_stage_with_colx(
+        stage_base_path: &Path,
+        weather: &str,
+        wear: &str,
+        surfaces: SurfaceDatabase,
+        ngp_disable_colx: bool,
+    ) -> Result<Self> {
         if is_btb_stage_dir(stage_base_path) {
             return Self::load_btb_stage(stage_base_path, surfaces);
         }
 
-        let col_path = stage_base_path.with_extension("col");
+        let col_path = Self::resolve_stage_col_path(stage_base_path, ngp_disable_colx);
         if !col_path.is_file() {
             return Err(PhysicsError::MissingAsset(col_path.display().to_string()));
         }
@@ -6451,5 +6485,31 @@ mod tests {
             hits.iter().any(|h| h.is_spectator),
             "car overlapping animated character sphere at z=+1.0 must report spectator hit"
         );
+    }
+
+    #[test]
+    fn residual_ngp_colx_override_resolver_0x1009a0f0() {
+        let dir = std::env::temp_dir().join(format!(
+            "rbr_colx_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let base = dir.join("stage_test");
+        let col = dir.join("stage_test.col");
+        let colx = dir.join("stage_test.colx");
+        fs::write(&col, b"COL").expect("write col");
+
+        // Without .colx present, falls back to .col.
+        assert_eq!(StageCollision::resolve_stage_col_path(&base, false), col);
+
+        // With .colx present and `[NGP] XXX == 0`, selects .colx.
+        fs::write(&colx, b"COLX").expect("write colx");
+        assert_eq!(StageCollision::resolve_stage_col_path(&base, false), colx);
+
+        // With `[NGP] XXX != 0` (`ngp_disable_colx = true`), ignores .colx and selects .col.
+        assert_eq!(StageCollision::resolve_stage_col_path(&base, true), col);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

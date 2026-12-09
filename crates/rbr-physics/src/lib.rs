@@ -29,7 +29,8 @@ pub use body_collision::{
     HullRayHit, MAX_DYNAMIC_PROPS, NGP_DAMAGE_REF_INV_MASS, STATIC_HARD_CONTACT_MIN_APPROACH_MPS,
     SweptHullContact, WorldChassisHull, apply_zone_impact_damage,
     apply_zone_impact_damage_for_mass, build_chassis_probes, classify_legacy_damage_zone,
-    collect_swept_hull_contacts, generate_hull_world_contacts, integrate_remaining_substep_pose,
+    collect_swept_hull_contacts, collide_dynamic_props_with_chassis,
+    generate_hull_world_contacts, integrate_remaining_substep_pose,
     interpolate_pose_to_toi, prune_bendable_and_min_toi, push_dynamic_prop,
     solve_hard_contact_impulse, solve_hard_contact_impulse_classified, step_chassis_collision,
     step_chassis_collision_with_toi, step_dynamic_props,
@@ -67,6 +68,7 @@ pub use drivetrain::{
     gas_enthalpy_proxy, isa_atmosphere, ngp_classify_5tier, part_severity_bstrings_key,
     part_severity_label, step_brakes_and_thermal, step_cylinder_gasket_wear, step_drivetrain,
     step_powertrain, step_thermostat_circulation, turbo_map_speed_bracket,
+    check_gear_torque_overload_popout,
 };
 pub use surface::{
     StageSurface, SurfaceDatabase, SurfaceMaterial, SurfaceType, TyreCompound, WheelTyreOverride,
@@ -75,6 +77,7 @@ pub use tyre::{
     ATMOSPHERIC_PRESSURE_PA, TyreDynamicState, TyreForces, TyrePunctureState, TyreStepInput,
     contact_conductance, eval_rbr_slip_curve, evaluate_tyre_forces, ngp_inclination_grip_scale,
     step_tyre_forces, step_tyre_thermal, step_tyre_thermal_full, step_tyre_wear,
+    step_static_scrub_aligning_torque,
 };
 pub use vehicle::{
     CarInputs, FIXED_DT, FfbSettings, PassengerGForceState, StageWearState, VehicleSim,

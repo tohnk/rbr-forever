@@ -3680,6 +3680,9 @@ pub struct NgpIniSettings {
     /// `[NGP] vSyncActive` (`NGP.dll!0x10082520`, default `true` when `fixVSync=1`;
     /// falls back to vanilla `[Settings] WaitRetrace` default `false` ONLY when `fixVSync=0`).
     pub vsync_active: bool,
+    /// `[NGP] XXX` (`NGP.dll!0x1009a0f0`, default `false`): when non-zero, disables automatic
+    /// `<stage.col>x` override loading before `RBR!0x004ffc60`.
+    pub ngp_disable_colx: bool,
 }
 
 impl Default for NgpIniSettings {
@@ -3700,6 +3703,7 @@ impl Default for NgpIniSettings {
             high_quality_cubic_env_maps: true,
             fix_vsync: true,
             vsync_active: true,
+            ngp_disable_colx: false,
         }
     }
 }
@@ -3793,6 +3797,7 @@ pub fn parse_ngp_ini_settings(doc: &IniDoc) -> NgpIniSettings {
     } else {
         wait_retrace
     };
+    s.ngp_disable_colx = parse_bool_def("NGP", "XXX", false);
     s
 }
 
@@ -6071,6 +6076,10 @@ vSyncActive = false
         // `NGP!0x100f1e90`: `fixAspectRatio=false` gates `highQualityCubicEnvironmentMaps`.
         assert!(!ngp.effective_high_quality_env_cubemap());
         assert!(!ngp.effective_vsync());
+        assert!(!ngp.ngp_disable_colx);
+
+        let colx_off_doc = IniDoc::parse_str("[NGP]\nXXX = 1\n");
+        assert!(parse_ngp_ini_settings(&colx_off_doc).ngp_disable_colx);
 
         // Car INI `[Point_engine]` and `[Point_antenna_01..08]` (2 chains of 4).
         let car_doc = IniDoc::parse_str(

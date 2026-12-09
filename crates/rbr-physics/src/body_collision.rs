@@ -334,6 +334,117 @@ pub fn step_dynamic_props(props: &mut [DynamicPropBody], stage: &StageCollision,
     }
 }
 
+/// Secondary dynamic-body vs car-chassis re-collision pass (`RBR!0x004e2850`, `0x004e32a0`):
+/// deflects active tumbling `DynamicPropBody` instances (knocked breakable props & detached body
+/// panels once clear of initial spawn `age_s >= 0.15 s`) off the live car [`ChassisHull`] (or
+/// [`ChassisBoundsConfig`] OBB fallback) without tunneling.
+///
+/// Provenance: rbr_sse_non4gb:0x004e2850, rbr_sse_non4gb:0x004e32a0
+pub fn collide_dynamic_props_with_chassis(
+    props: &mut [DynamicPropBody],
+    chassis_origin_phys: Vec3,
+    chassis_rot_phys: Quat,
+    chassis_vel_phys: Vec3,
+    chassis_bounds: &ChassisBoundsConfig,
+    chassis_hull: Option<&ChassisHull>,
+) -> usize {
+    let rot_inv = crate::collision::normalize_quat_or_identity(chassis_rot_phys).conjugate();
+    let box_min = Vec3::new(
+        -chassis_bounds.half_width.abs(),
+        chassis_bounds.front_y.min(chassis_bounds.rear_y),
+        chassis_bounds.bottom_z.min(chassis_bounds.roof_z),
+    );
+    let box_max = Vec3::new(
+        chassis_bounds.half_width.abs(),
+        chassis_bounds.front_y.max(chassis_bounds.rear_y),
+        chassis_bounds.bottom_z.max(chassis_bounds.roof_z),
+    );
+    let mut hit_count = 0usize;
+    for body in props.iter_mut() {
+        if body.age_s < 0.15
+            || !(body.pos_phys.is_finite()
+                && body.vel_phys.is_finite()
+                && body.half_extents.is_finite())
+        {
+            continue;
+        }
+        let prop_r = body.half_extents.length().clamp(0.08, 0.85);
+        let p_local = rot_inv * (body.pos_phys - chassis_origin_phys);
+        let contact_local: Option<(Vec3, f32)> = if let Some(hull) = chassis_hull
+            && !hull.faces.is_empty()
+        {
+            let mut max_sd = f32::NEG_INFINITY;
+            let mut best_n = Vec3::Z;
+            let mut inside = true;
+            for face in &hull.faces {
+                let sd = face.normal_vf.dot(p_local) - (face.plane_d + prop_r);
+                if sd > 0.0 {
+                    inside = false;
+                    break;
+                }
+                if sd > max_sd {
+                    max_sd = sd;
+                    best_n = face.normal_vf;
+                }
+            }
+            if inside && max_sd < 0.0 {
+                Some((best_n.normalize_or(Vec3::Z), -max_sd))
+            } else {
+                None
+            }
+        } else {
+            let closest = p_local.clamp(box_min, box_max);
+            let diff = p_local - closest;
+            let dist_sq = diff.length_squared();
+            if dist_sq < prop_r * prop_r {
+                if dist_sq > 1e-8 {
+                    let dist = dist_sq.sqrt();
+                    Some((diff / dist, prop_r - dist))
+                } else {
+                    // Center inside AABB: push along shallowest face axis.
+                    let dx_lo = (p_local.x - box_min.x).abs();
+                    let dx_hi = (box_max.x - p_local.x).abs();
+                    let dy_lo = (p_local.y - box_min.y).abs();
+                    let dy_hi = (box_max.y - p_local.y).abs();
+                    let dz_hi = (box_max.z - p_local.z).abs();
+                    let (n, depth) = [
+                        (Vec3::NEG_X, dx_lo),
+                        (Vec3::X, dx_hi),
+                        (Vec3::NEG_Y, dy_lo),
+                        (Vec3::Y, dy_hi),
+                        (Vec3::Z, dz_hi),
+                    ]
+                    .into_iter()
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .unwrap_or((Vec3::Z, 0.1));
+                    Some((n, depth + prop_r))
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((n_local, pen)) = contact_local {
+            let n_world = (chassis_rot_phys * n_local).normalize_or(Vec3::Z);
+            body.pos_phys += n_world * (pen + 0.005);
+            let v_rel = body.vel_phys - chassis_vel_phys;
+            let vn = v_rel.dot(n_world);
+            if vn < 0.0 {
+                let restitution = 0.35;
+                let dv = -n_world * ((1.0 + restitution) * vn);
+                body.vel_phys += dv;
+                let spin_axis = n_world.cross(v_rel).normalize_or(Vec3::Z);
+                body.ang_vel_phys = (body.ang_vel_phys + spin_axis * (vn.abs() * 1.5))
+                    .clamp_length_max(30.0);
+            }
+            body.settled = false;
+            body.low_vel_elapsed_s = 0.0;
+            hit_count += 1;
+        }
+    }
+    hit_count
+}
+
 /// Minimum effective inverse reduced mass (`MinInvEffRedMass` in `Physics/physics.lsp`).
 pub const MIN_INV_EFF_RED_MASS: f32 = 1.0e-5;
 /// RBR angular collision impulse damping factor (`RichardBurnsRally_SSE.exe!0x0052a0e0` lines 93-96
@@ -6179,5 +6290,59 @@ mod tests {
             step_dynamic_props(&mut banner, &stage, 0.05);
         }
         assert!(banner[0].settled, "banner must settle after 1.0 s delay");
+    }
+
+    #[test]
+    fn residual_tumbling_prop_recollides_with_chassis_obb_without_tunneling() {
+        let bounds = ChassisBoundsConfig {
+            front_y: -2.2,
+            rear_y: 2.0,
+            half_width: 0.9,
+            bottom_z: 0.2,
+            beltline_z: 0.8,
+            roof_z: 1.4,
+            front_bumper_vf: Vec3::new(0.0, -2.2, 0.5),
+            rear_bumper_vf: Vec3::new(0.0, 2.0, 0.5),
+            rear_wing_vf: Vec3::new(0.0, 1.9, 1.3),
+        };
+        let mut props = [DynamicPropBody {
+            id: 77,
+            source_prop_id: Some(77),
+            kind: DynamicPropKind::BreakableProp,
+            initial_pos_phys: Vec3::new(0.0, -2.35, 0.7),
+            initial_rot_phys: Quat::IDENTITY,
+            pos_phys: Vec3::new(0.0, -2.35, 0.7), // overlapping front bumper with prop_r ~ 0.35
+            rot_phys: Quat::IDENTITY,
+            vel_phys: Vec3::new(0.0, 12.0, 0.0), // heading directly into chassis (+Y)
+            ang_vel_phys: Vec3::ZERO,
+            half_extents: Vec3::splat(0.20),
+            color_rgb: [1.0; 3],
+            age_s: 0.5,
+            settled: false,
+            inv_inertia_diag: crate::collision::BreakablePropSpec::DEFAULT_INV_INERTIA,
+            sleep_delay_s: 0.75,
+            linear_sleep_vel: 0.5,
+            angular_sleep_vel: 1.0,
+            low_vel_elapsed_s: 0.0,
+        }];
+        let hits = collide_dynamic_props_with_chassis(
+            &mut props,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            &bounds,
+            None,
+        );
+        assert_eq!(hits, 1, "overlapping tumbling prop must collide with chassis");
+        assert!(
+            props[0].vel_phys.y < 0.0,
+            "prop velocity must bounce back away from front bumper (-Y), got {:?}",
+            props[0].vel_phys
+        );
+        assert!(
+            props[0].pos_phys.y < bounds.front_y - 0.30,
+            "prop must be depenetrated outside front bumper, got y={}",
+            props[0].pos_phys.y
+        );
     }
 }

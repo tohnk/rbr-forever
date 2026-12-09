@@ -79,6 +79,10 @@ pub struct TyreDynamicState {
     pub pressure_loss_pa: f32,
     /// Bare alloy rim radius (`RimRadius` from `tyres.lsp`, default `0.240 m`).
     pub rim_radius_m: f32,
+    /// Persistent world-space static scrub heading (`[state+0x80]`, `RBR!0x00531c70`, live under
+    /// `NGP!0x1005b5c0 -> 0x005360c0 -> 0x00532b60 -> 0x00531c70`). Reset to `wheel_long` when
+    /// airborne or `v_slip_mag >= 2.0 m/s`.
+    pub scrub_heading_world: glam::Vec3,
 }
 
 impl TyreDynamicState {
@@ -107,6 +111,7 @@ impl TyreDynamicState {
             puncture_state: TyrePunctureState::Intact,
             pressure_loss_pa: 0.0,
             rim_radius_m: 0.240,
+            scrub_heading_world: glam::Vec3::ZERO,
         }
     }
 
@@ -218,6 +223,7 @@ impl TyreDynamicState {
         self.carcass_deflect_lat = 0.0;
         self.carcass_deflect_tors = 0.0;
         self.static_sliding = false;
+        self.scrub_heading_world = glam::Vec3::ZERO;
     }
 }
 
@@ -297,6 +303,82 @@ pub struct TyreForces {
     pub slip_angle: f32,
     /// Effective peak friction coefficient after load, surface, temperature, and speed scaling.
     pub effective_mu: f32,
+}
+
+/// Retail low-speed static steering scrub / carcass twist aligning torque (`RBR!0x00531c70`,
+/// live under NGP via `NGP!0x1005b5c0 -> 0x005360c0 -> 0x00532b60 -> 0x00531c70`).
+///
+/// Tracks `state.scrub_heading_world` (`[state+0x80]`), re-orthogonalizes against `contact_normal`,
+/// clamps lateral twist against `clamp(Fz * mu / 45_000, 0, 0.3) * clamp(2 - |v_slip|, 0, 1)`,
+/// applies creep relaxation `(clamp(|v_slip|, 0.3, 100) - 0.3) * dt` (preserving retail's
+/// `0x00531e80` one-sided `lat_proj > 0` check in Stage A, or symmetric in Stage B), and returns
+/// `-900.0 * lat_proj` (N·m) to add directly to `aligning_torque_mz`.
+///
+/// Provenance: rbr_sse_non4gb:0x00531c70, rbr_sse_non4gb:0x005346f0, ngp_dll:0x1005b5c0
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn step_static_scrub_aligning_torque(
+    state: &mut TyreDynamicState,
+    grounded: bool,
+    contact_normal: glam::Vec3,
+    wheel_long: glam::Vec3,
+    wheel_lat: glam::Vec3,
+    normal_load_n: f32,
+    mu_lat: f32,
+    v_slip_mag: f32,
+    dt: f32,
+    symmetric_stage_b: bool,
+) -> f32 {
+    if !grounded || !v_slip_mag.is_finite() || !dt.is_finite() || dt <= 0.0 {
+        state.scrub_heading_world = wheel_long;
+        return 0.0;
+    }
+    let static_blend = (2.0 - v_slip_mag.abs()).clamp(0.0, 1.0);
+    if static_blend <= 0.0 {
+        state.scrub_heading_world = wheel_long;
+        return 0.0;
+    }
+    let mut h = state.scrub_heading_world;
+    if !h.is_finite() || h.length_squared() < 1e-6 {
+        h = wheel_long;
+    }
+    // Re-orthogonalize `h` against surface normal `n` (`0x00531c9c..0x00531d87`).
+    let dn = h.dot(contact_normal);
+    if dn.abs() > 0.005 {
+        h -= contact_normal * dn;
+        let len = h.length();
+        if !len.is_finite() || len <= 0.1 {
+            state.scrub_heading_world = wheel_long;
+            return 0.0;
+        }
+        h /= len;
+    }
+    let mut lat_proj = h.dot(wheel_lat);
+    let max_lat = (normal_load_n.max(0.0) * mu_lat.max(0.0) * (1.0 / 45_000.0)).clamp(0.0, 0.3)
+        * static_blend;
+    let relax = (v_slip_mag.abs().clamp(0.3, 100.0) - 0.3) * dt;
+    let mut modified = false;
+    if relax > 0.0 {
+        if symmetric_stage_b {
+            if lat_proj.abs() > 0.0 {
+                lat_proj = lat_proj.signum() * (lat_proj.abs() - relax).max(0.0);
+                modified = true;
+            }
+        } else if lat_proj > 0.0 {
+            // Retail `0x00531e80` quirk: only relaxes positive `lat_proj` in Stage A.
+            lat_proj = (lat_proj - relax).max(0.0);
+            modified = true;
+        }
+    }
+    if lat_proj.abs() > max_lat {
+        lat_proj = lat_proj.signum() * max_lat;
+        modified = true;
+    }
+    if modified {
+        h = (1.0 - lat_proj * lat_proj).max(0.0).sqrt() * wheel_long + lat_proj * wheel_lat;
+    }
+    state.scrub_heading_world = h;
+    -900.0 * lat_proj
 }
 
 /// Evaluates RBR 1.02 + NGP 7.5 tyre forces with persistent carcass relaxation and low-speed static blend.
@@ -1602,5 +1684,52 @@ mod wave6_low_tests {
             dt_base > 0.005 && dt_hot > dt_base * 2.0,
             "NGP!0x1005bcd0 FlexHeatFtr_NGP=3.0 must scale rolling flex heat (>2x temp rise vs 1.0): base={dt_base:.4} K, hot={dt_hot:.4} K"
         );
+    }
+
+    #[test]
+    fn residual_static_scrub_aligning_torque_0x00531c70() {
+        let mut st = TyreDynamicState::new(330.0);
+        let n = glam::Vec3::Z;
+        let long0 = glam::Vec3::NEG_Y;
+        let lat0 = glam::Vec3::X;
+        // Prime stationary heading aligned with `long0`.
+        let mz0 = step_static_scrub_aligning_torque(
+            &mut st, true, n, long0, lat0, 4500.0, 1.0, 0.0, 1.0 / 360.0, false,
+        );
+        assert!(mz0.abs() < 1e-5);
+
+        // Steer wheel 15 deg toward +X (left) while stationary (`v_slip = 0`):
+        // `h` stays near `long0`, so `dot(h, new_lat)` is non-zero and opposing scrub torque is produced,
+        // bounded by `900 * (4500 * 1.0 / 45000) = 90 N·m`.
+        let ang = 15.0f32.to_radians();
+        let long_s = glam::Vec3::new(ang.sin(), -ang.cos(), 0.0);
+        let lat_s = glam::Vec3::new(ang.cos(), ang.sin(), 0.0);
+        let mz_scrub = step_static_scrub_aligning_torque(
+            &mut st, true, n, long_s, lat_s, 4500.0, 1.0, 0.0, 1.0 / 360.0, false,
+        );
+        assert!(
+            mz_scrub.abs() > 10.0 && mz_scrub.abs() <= 90.001,
+            "stationary 15 deg steer must produce bounded opposing scrub torque (<=90 N·m), got {mz_scrub}"
+        );
+
+        // Creep relaxation at `v_slip = 1.0 m/s` decays positive twist smoothly toward 0.
+        st.scrub_heading_world = (0.98 * long0 + 0.1 * lat0).normalize();
+        let mz_before = step_static_scrub_aligning_torque(
+            &mut st, true, n, long0, lat0, 4500.0, 1.0, 1.0, 0.05, false,
+        );
+        let mz_after = step_static_scrub_aligning_torque(
+            &mut st, true, n, long0, lat0, 4500.0, 1.0, 1.0, 0.05, false,
+        );
+        assert!(
+            mz_after.abs() < mz_before.abs(),
+            "creep relaxation at v_slip=1.0 m/s must decay scrub torque: before={mz_before} after={mz_after}"
+        );
+
+        // High-speed (`v_slip = 3.0 m/s`, `static_blend = 0`): returns 0.0 and snaps heading to `wheel_long`.
+        let mz_fast = step_static_scrub_aligning_torque(
+            &mut st, true, n, long_s, lat_s, 4500.0, 1.0, 3.0, 1.0 / 360.0, false,
+        );
+        assert_eq!(mz_fast, 0.0);
+        assert!((st.scrub_heading_world - long_s).length() < 1e-5);
     }
 }

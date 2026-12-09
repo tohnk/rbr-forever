@@ -1561,6 +1561,34 @@ pub struct GhoPoseSample {
     pub rot_xyzw: [f32; 4],
 }
 
+/// Retail 56-byte `.ghc` (`GHST` `0x47485354`) saved-ghost weather & session metadata header
+/// written by `CGhostCar::SaveGhc` (`RBR!0x00492eb0`) and restored by `0x004930d0`.
+///
+/// Provenance: rbr_sse_non4gb:0x00492eb0, rbr_sse_non4gb:0x004930d0
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GhcHeaderMeta {
+    /// `+0x0c`: Retail stage ID (`[0x1660804]`).
+    pub stage_id: u32,
+    /// `+0x10`: Retail car slot (`[0x1660808]`).
+    pub car_slot: u32,
+    /// `+0x14`: Weather preset enum (`0x004a9d50` -> `0x004a92d0`).
+    pub weather_preset: u32,
+    /// `+0x18`: Time-of-day enum (`0x004a9c90` -> `0x004a9300`).
+    pub time_of_day: u32,
+    /// `+0x1c`: Cloud cover enum (`0x004a9360` -> `[weather+0x44]`).
+    pub cloud_cover: u32,
+    /// `+0x20`: Sky mood enum (`0x004a9cf0` -> `[weather+0x40]`).
+    pub sky_mood: u32,
+    /// `+0x24`: Surface age enum (`vtable+0x18` -> `0x004a93e0`).
+    pub surface_age: u32,
+    /// `+0x28`: Surface wetness enum (`0..=2`, `vtable+0x1c` -> `0x004a93c0`).
+    pub wetness_enum: u32,
+    /// `+0x2c`: Precipitation intensity (`0x004a9b80(0)` -> `0x004aa470`).
+    pub precip_intensity: f32,
+    /// `+0x30`: Extra weather parameter (`[weather+0x3c]`).
+    pub weather_extra_f32: f32,
+}
+
 /// Parsed authentic RBR `.gho` (`GHOSTCAR` v2 in `ghosts.rbz`) or `.ghc` (`GHST` saved ghost) file.
 ///
 /// Binary layout independently derived from `RichardBurnsRally_SSE.exe`:
@@ -1576,6 +1604,8 @@ pub struct GhoGhostFile {
     pub car_slot: u16,
     pub version: u16,
     pub is_ghc: bool,
+    /// Decoded 56-byte `.ghc` weather/session header when `is_ghc == true` (`RBR!0x00492eb0`/`0x004930d0`).
+    pub ghc_meta: Option<GhcHeaderMeta>,
     pub samples: Vec<GhoPoseSample>,
 }
 
@@ -1584,7 +1614,7 @@ impl GhoGhostFile {
     ///
     /// Provenance: rbr_sse_non4gb:0x0047cb90, rbr_sse_non4gb:0x00493650, rbr_sse_non4gb:0x004930d0
     pub fn parse(data: &[u8]) -> Result<Self> {
-        let (stage_id, car_slot, version, is_ghc, payload) = if data.starts_with(GHO_MAGIC) {
+        let (stage_id, car_slot, version, is_ghc, ghc_meta, payload) = if data.starts_with(GHO_MAGIC) {
             if data.len() < 32 {
                 return Err(FormatError::UnexpectedEof {
                     offset: 0,
@@ -1611,7 +1641,7 @@ impl GhoGhostFile {
                     available: data.len() - 32,
                 });
             }
-            (stage_id, car_slot, version, false, &data[32..end])
+            (stage_id, car_slot, version, false, None, &data[32..end])
         } else if data.len() >= 56
             && u32::from_le_bytes([data[8], data[9], data[10], data[11]]) == GHC_MAGIC
         {
@@ -1647,8 +1677,20 @@ impl GhoGhostFile {
             }
             let _magic = r.read_u32()?;
             let stage_id = r.read_u32()?;
-            let car_slot = r.read_u32()? as u16;
-            r.seek(52)?;
+            let car_slot_u32 = r.read_u32()?;
+            let car_slot = car_slot_u32 as u16;
+            let meta = GhcHeaderMeta {
+                stage_id,
+                car_slot: car_slot_u32,
+                weather_preset: r.read_u32()?,
+                time_of_day: r.read_u32()?,
+                cloud_cover: r.read_u32()?,
+                sky_mood: r.read_u32()?,
+                surface_age: r.read_u32()?,
+                wetness_enum: r.read_u32()?,
+                precip_intensity: r.read_f32()?,
+                weather_extra_f32: r.read_f32()?,
+            };
             let payload_len = r.read_u32()? as usize;
             let end = 56usize
                 .checked_add(payload_len)
@@ -1663,7 +1705,7 @@ impl GhoGhostFile {
                     available: body_end.saturating_sub(56),
                 });
             }
-            (stage_id, car_slot, 2, true, &data[56..end])
+            (stage_id, car_slot, 2, true, Some(meta), &data[56..end])
         } else {
             return Err(FormatError::InvalidMagic {
                 expected: "SOHGRACT (.gho) or GHST (.ghc)",
@@ -1677,8 +1719,19 @@ impl GhoGhostFile {
             car_slot,
             version,
             is_ghc,
+            ghc_meta,
             samples,
         })
+    }
+
+    /// Encodes this ghost recording as an authentic RBR `.ghc` (`GHST` 56-byte header + RLE pose
+    /// payload + `rbr_replay_crc32(&buf[8..])`) matching `CGhostCar::SaveGhc` (`RBR!0x00492eb0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00492eb0, rbr_sse_non4gb:0x00492d60
+    #[must_use]
+    pub fn encode_ghc(&self, meta: &GhcHeaderMeta) -> Vec<u8> {
+        let payload = encode_gho_payload(&self.samples);
+        encode_ghc_with_raw_payload(meta, &payload)
     }
 
     /// Encodes this ghost recording as an authentic RBR `.gho` (`GHOSTCAR` v2) binary file
@@ -1786,6 +1839,7 @@ impl GhoGhostFile {
             car_slot,
             version: 2,
             is_ghc: false,
+            ghc_meta: None,
             samples,
         }
     }
@@ -1902,6 +1956,219 @@ fn decode_gho_payload(payload: &[u8]) -> Result<Vec<GhoPoseSample>> {
     }
 
     Ok(samples)
+}
+
+/// Encodes a 56-byte `GHST` `.ghc` envelope around a raw RLE pose payload (`RBR!0x00492eb0`).
+///
+/// Provenance: rbr_sse_non4gb:0x00492eb0
+#[must_use]
+pub fn encode_ghc_with_raw_payload(meta: &GhcHeaderMeta, payload: &[u8]) -> Vec<u8> {
+    let body_len = 48u32.saturating_add(payload.len() as u32);
+    let mut out = Vec::with_capacity(56 + payload.len());
+    out.extend_from_slice(&0u32.to_le_bytes()); // +0x00 crc placeholder
+    out.extend_from_slice(&body_len.to_le_bytes()); // +0x04 body_len = 48 + payload_len
+    out.extend_from_slice(&GHC_MAGIC.to_le_bytes()); // +0x08 0x47485354 ("TSHG")
+    out.extend_from_slice(&meta.stage_id.to_le_bytes()); // +0x0c
+    out.extend_from_slice(&meta.car_slot.to_le_bytes()); // +0x10
+    out.extend_from_slice(&meta.weather_preset.to_le_bytes()); // +0x14
+    out.extend_from_slice(&meta.time_of_day.to_le_bytes()); // +0x18
+    out.extend_from_slice(&meta.cloud_cover.to_le_bytes()); // +0x1c
+    out.extend_from_slice(&meta.sky_mood.to_le_bytes()); // +0x20
+    out.extend_from_slice(&meta.surface_age.to_le_bytes()); // +0x24
+    out.extend_from_slice(&meta.wetness_enum.to_le_bytes()); // +0x28
+    out.extend_from_slice(&meta.precip_intensity.to_le_bytes()); // +0x2c
+    out.extend_from_slice(&meta.weather_extra_f32.to_le_bytes()); // +0x30
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // +0x34
+    out.extend_from_slice(payload); // +0x38..
+    let crc = rbr_replay_crc32(&out[8..]);
+    out[0..4].copy_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// Retail single-slot capacity (`300 KiB = 0x4b000` bytes) of `CGhostCar`'s ping-pong double buffer
+/// (`RBR!0x004925f0`, total `0x96000` bytes across 2 slots).
+pub const LIVE_GHOST_SLOT_CAPACITY_BYTES: usize = 0x4b000;
+
+#[derive(Debug, Clone)]
+struct LiveGhostSlot {
+    payload: Vec<u8>,
+    stage_id: u16,
+    car_id: u16,
+    finish_time_s: f32,
+}
+
+impl Default for LiveGhostSlot {
+    fn default() -> Self {
+        Self {
+            payload: Vec::new(),
+            stage_id: u16::MAX,
+            car_id: u16::MAX,
+            finish_time_s: 0.0,
+        }
+    }
+}
+
+/// Retail `CGhostCar` ping-pong double buffer (`RBR!0x004925f0`, `0x00492b10`, `0x00492ca0`,
+/// `0x00492d60`, `0x00492eb0`) enabling zero-disk-I/O Hotseat turn-to-turn and instant-restart
+/// session-best ghost promotion.
+///
+/// Provenance: rbr_sse_non4gb:0x004925f0, rbr_sse_non4gb:0x00492b10, rbr_sse_non4gb:0x00492ca0, rbr_sse_non4gb:0x00492d60, rbr_sse_non4gb:0x00492eb0
+#[derive(Debug, Clone)]
+pub struct LiveGhostDoubleBuffer {
+    slots: [LiveGhostSlot; 2],
+    /// Slot currently being recorded into (`[+0x96060]`); playback slot is `active_write_idx ^ 1`.
+    active_write_idx: usize,
+    /// Latched once `commit_end_race` appends the 4-byte `0x0000_0000` terminator (`[+0x9605c]`).
+    recording_stopped: bool,
+}
+
+impl Default for LiveGhostDoubleBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveGhostDoubleBuffer {
+    /// Creates an empty ping-pong ghost buffer (`RBR!0x004925f0`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            slots: [LiveGhostSlot::default(), LiveGhostSlot::default()],
+            active_write_idx: 0,
+            recording_stopped: false,
+        }
+    }
+
+    /// Zeroes both `0x4b000`-byte slots, resets metadata to `(0xFFFF, 0xFFFF, 0.0)`, and clears
+    /// `recording_stopped` (`RBR!0x004925f0`, `CGhostCar::ResetBuffers`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x004925f0
+    pub fn reset(&mut self) {
+        self.slots = [LiveGhostSlot::default(), LiveGhostSlot::default()];
+        self.active_write_idx = 0;
+        self.recording_stopped = false;
+    }
+
+    /// Prepares the active write slot for a fresh run on `(stage_id, car_id)`.
+    pub fn begin_run(&mut self, stage_id: u16, car_id: u16) {
+        let slot = &mut self.slots[self.active_write_idx];
+        slot.payload.clear();
+        slot.stage_id = stage_id;
+        slot.car_id = car_id;
+        slot.finish_time_s = 0.0;
+        self.recording_stopped = false;
+    }
+
+    /// Appends raw encoded pose bytes into the active write slot up to
+    /// `LIVE_GHOST_SLOT_CAPACITY_BYTES - 4` (reserving 4 bytes for the `0x0000_0000` sentinel).
+    pub fn append_write_bytes(&mut self, bytes: &[u8]) -> bool {
+        if self.recording_stopped {
+            return false;
+        }
+        let slot = &mut self.slots[self.active_write_idx];
+        let cap = LIVE_GHOST_SLOT_CAPACITY_BYTES - 4;
+        if slot.payload.len().saturating_add(bytes.len()) > cap {
+            return false;
+        }
+        slot.payload.extend_from_slice(bytes);
+        true
+    }
+
+    /// Encodes `samples` via retail `.gho` RLE chunks into the active write slot.
+    pub fn record_samples(&mut self, samples: &[GhoPoseSample]) -> bool {
+        let raw = encode_gho_payload(samples);
+        self.append_write_bytes(&raw)
+    }
+
+    /// Returns `Some((stage_id, car_id))` when the playback half (`active_write_idx ^ 1`) holds a
+    /// committed ghost (`stage_id != 0xFFFF && car_id != 0xFFFF`) (`RBR!0x00492b10`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00492b10
+    #[must_use]
+    pub fn has_active_ghost(&self) -> Option<(u16, u16)> {
+        let pb = &self.slots[self.active_write_idx ^ 1];
+        if pb.stage_id != u16::MAX && pb.car_id != u16::MAX {
+            Some((pb.stage_id, pb.car_id))
+        } else {
+            None
+        }
+    }
+
+    /// Finalizes the active write slot on stage end (`RBR!0x00492ca0`,
+    /// `CGhostCar::CommitEndRaceGhost`):
+    /// - Appends the 4-byte `0x0000_0000` terminator once (`recording_stopped == false`).
+    /// - Records `finish_time_s` in the write slot metadata.
+    /// - If `!is_dnf` AND (`write.stage_id != best.stage_id` OR `best.stage_id == 0xFFFF` OR
+    ///   `finish_time_s < best.finish_time_s`), swaps `active_write_idx ^= 1` so the new fastest
+    ///   run becomes the playback ghost immediately, returning `true`.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00492ca0
+    pub fn commit_end_race(&mut self, finish_time_s: f32, is_dnf: bool) -> bool {
+        if self.recording_stopped {
+            return false;
+        }
+        let write_idx = self.active_write_idx;
+        let pb_idx = write_idx ^ 1;
+        if self.slots[write_idx].payload.len() + 4 <= LIVE_GHOST_SLOT_CAPACITY_BYTES {
+            self.slots[write_idx]
+                .payload
+                .extend_from_slice(&0u32.to_le_bytes());
+        }
+        self.slots[write_idx].finish_time_s = finish_time_s;
+        self.recording_stopped = true;
+
+        let write_stage = self.slots[write_idx].stage_id;
+        let write_car = self.slots[write_idx].car_id;
+        let best_stage = self.slots[pb_idx].stage_id;
+        let best_time = self.slots[pb_idx].finish_time_s;
+        let valid_write = write_stage != u16::MAX && write_car != u16::MAX;
+        let should_promote = !is_dnf
+            && valid_write
+            && (best_stage == u16::MAX || write_stage != best_stage || finish_time_s < best_time);
+        if should_promote {
+            self.active_write_idx ^= 1;
+        }
+        should_promote
+    }
+
+    /// Returns the active playback slot slice `(payload, stage_id, car_id, finish_time_s)`
+    /// (`RBR!0x00492d60`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00492d60
+    #[must_use]
+    pub fn active_playback_slice(&self) -> Option<(&[u8], u16, u16, f32)> {
+        let pb = &self.slots[self.active_write_idx ^ 1];
+        if pb.stage_id != u16::MAX && pb.car_id != u16::MAX {
+            Some((pb.payload.as_slice(), pb.stage_id, pb.car_id, pb.finish_time_s))
+        } else {
+            None
+        }
+    }
+
+    /// Decodes the currently promoted playback ghost into a [`GhoGhostFile`].
+    #[must_use]
+    pub fn decode_active_ghost(&self) -> Option<GhoGhostFile> {
+        let (payload, stage_id, car_id, _) = self.active_playback_slice()?;
+        let samples = decode_gho_payload(payload).ok()?;
+        Some(GhoGhostFile {
+            stage_id: u32::from(stage_id),
+            car_slot: car_id,
+            version: 2,
+            is_ghc: false,
+            ghc_meta: None,
+            samples,
+        })
+    }
+
+    /// Serializes the active playback ghost as an authentic 56-byte `GHST` `.ghc` buffer with
+    /// `rbr_replay_crc32` (`RBR!0x00492eb0`).
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00492eb0
+    #[must_use]
+    pub fn encode_active_ghc(&self, meta: &GhcHeaderMeta) -> Option<Vec<u8>> {
+        let (payload, _, _, _) = self.active_playback_slice()?;
+        Some(encode_ghc_with_raw_payload(meta, payload))
+    }
 }
 
 fn encode_gho_payload(samples: &[GhoPoseSample]) -> Vec<u8> {
@@ -3479,6 +3746,150 @@ impl RplMrReplayTrailer {
             }
         }
         out
+    }
+}
+
+/// Live `NMrReplay::CMrReplayManager` signal recorder matching retail `RBR!0x00615fb0`
+/// (`CSigCarDamage::LatchMaxSeverity`), `0x0061e1b0` (`CMrReplayManager::OnCarDamageSignal`), and
+/// `0x0061f4d0` (`CMrReplayManager::OnGearChangeSignal`), finalizing into a typed
+/// [`RplMrReplayTrailer`] ready for `RplReplayFile::encode_v8`.
+///
+/// Provenance: rbr_sse_non4gb:0x00615fb0, rbr_sse_non4gb:0x0061e1b0, rbr_sse_non4gb:0x0061f4d0
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MrReplayLiveRecorder {
+    pub recording: bool,
+    pub active_car_dir_id: Option<u32>,
+    pub elapsed_time_s: f32,
+    pub items: Vec<MrReplayItem>,
+    latched_damage: Option<(f32, [u8; 80])>,
+}
+
+impl MrReplayLiveRecorder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enables or disables live signal recording (`RBR!0x0061e190`, `SetRecording`).
+    pub fn set_recording(&mut self, recording: bool) {
+        self.recording = recording;
+        if !recording {
+            self.latched_damage = None;
+        }
+    }
+
+    /// Registers a `CMrReplayCar` (`item_type == 2`) entity for live recording and selects it as
+    /// the active car if none is active yet.
+    pub fn register_car(&mut self, dir_id: u32, item_id: u32) {
+        if !self.items.iter().any(|it| it.dir_id() == dir_id) {
+            let car = MrReplayCar {
+                base: MrReplayBody {
+                    item_id,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            self.items.push(MrReplayItem::Car { dir_id, car });
+        }
+        if self.active_car_dir_id.is_none() {
+            self.active_car_dir_id = Some(dir_id);
+        }
+    }
+
+    /// Registers a non-car `CMrReplayBody` (`item_type == 1`) entity (e.g., loose wheel/prop).
+    pub fn register_body(&mut self, dir_id: u32, item_id: u32) {
+        if !self.items.iter().any(|it| it.dir_id() == dir_id) {
+            self.items.push(MrReplayItem::Body {
+                dir_id,
+                body: MrReplayBody {
+                    item_id,
+                    ..Default::default()
+                },
+            });
+        }
+    }
+
+    /// Latches the highest-severity `CSigCarDamage` (`severity = f32` at payload offset `+0x10`)
+    /// within the current tick (`RBR!0x0061e1b0` -> `0x00615fb0`). Strictly `>` replaces an
+    /// already-latched payload.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x00615fb0, rbr_sse_non4gb:0x0061e1b0
+    pub fn on_car_damage_signal(&mut self, payload: [u8; 80]) -> bool {
+        if !self.recording || self.active_car_dir_id.is_none() {
+            return false;
+        }
+        let incoming_sev = f32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
+        let replace = match self.latched_damage {
+            None => true,
+            Some((cur_sev, _)) => incoming_sev > cur_sev,
+        };
+        if replace {
+            self.latched_damage = Some((incoming_sev, payload));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Flushes any latched per-tick `CSigCarDamage` payload onto the active `CMrReplayCar` and
+    /// advances `elapsed_time_s`.
+    pub fn flush_tick(&mut self, tick: u32, elapsed_time_s: f32) {
+        self.elapsed_time_s = elapsed_time_s;
+        if !self.recording {
+            self.latched_damage = None;
+            return;
+        }
+        let Some((_, payload)) = self.latched_damage.take() else {
+            return;
+        };
+        let Some(active_dir) = self.active_car_dir_id else {
+            return;
+        };
+        for item in &mut self.items {
+            if let MrReplayItem::Car { dir_id, car } = item
+                && *dir_id == active_dir
+            {
+                car.car_damage_signals
+                    .push(MrCarDamageSignalEvent { tick, payload });
+                break;
+            }
+        }
+    }
+
+    /// Appends a 20-byte `MrGearChangeEvent` onto a registered `CMrReplayCar` (`item_type == 2`)
+    /// matching `entity_dir_id` (`RBR!0x0061f4d0`). Ignores unknown or non-car IDs.
+    ///
+    /// Provenance: rbr_sse_non4gb:0x0061f4d0
+    pub fn on_gear_change_signal(
+        &mut self,
+        entity_dir_id: u32,
+        event: MrGearChangeEvent,
+    ) -> bool {
+        if !self.recording {
+            return false;
+        }
+        for item in &mut self.items {
+            if let MrReplayItem::Car { dir_id, car } = item
+                && *dir_id == entity_dir_id
+            {
+                car.gear_events.push(event);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Materializes the recorded items into an [`RplMrReplayTrailer`] ready for
+    /// [`RplReplayFile::encode_v8`].
+    #[must_use]
+    pub fn to_trailer(&self) -> RplMrReplayTrailer {
+        RplMrReplayTrailer {
+            version: 0,
+            item_count: self.items.len() as u32,
+            time_s: self.elapsed_time_s,
+            items: self.items.clone(),
+            raw_payload: Vec::new(),
+        }
     }
 }
 
@@ -5217,5 +5628,132 @@ mod tests {
         let (i0, i1, f) = mr_sample_interp_fraction(12, 5);
         assert_eq!((i0, i1), (2, 3));
         assert!((f - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn residual_live_ghost_double_buffer_ghc_encoder_and_mr_replay_live_recorder() {
+        // 1. `LiveGhostDoubleBuffer` (`0x004925f0`/`2b10`/`2ca0`/`2d60`) + `encode_ghc` (`0x00492eb0`).
+        let mut buf = LiveGhostDoubleBuffer::new();
+        assert!(buf.has_active_ghost().is_none());
+        let samples_a = vec![
+            GhoPoseSample {
+                time_s: 0.0,
+                pos_phys: [1.0, 2.0, 3.0],
+                rot_xyzw: [0.0, 0.0, 0.0, 1.0],
+            },
+            GhoPoseSample {
+                time_s: 1.0,
+                pos_phys: [1.5, 2.25, 3.0],
+                rot_xyzw: [0.0, 0.0, 0.1, 0.995],
+            },
+        ];
+        buf.begin_run(41, 5);
+        assert!(buf.record_samples(&samples_a));
+        // DNF must NOT promote write slot to active playback ghost.
+        assert!(!buf.commit_end_race(120.0, true));
+        assert!(buf.has_active_ghost().is_none());
+
+        // First valid finish promotes write slot immediately and appends 4-byte 0x0000_0000 sentinel.
+        buf.begin_run(41, 5);
+        assert!(buf.record_samples(&samples_a));
+        assert!(buf.commit_end_race(180.5, false));
+        assert_eq!(buf.has_active_ghost(), Some((41, 5)));
+        let (pb_slice, st, car, best_t) = buf.active_playback_slice().expect("active ghost");
+        assert_eq!((st, car), (41, 5));
+        assert!((best_t - 180.5).abs() < 1e-4);
+        assert!(pb_slice.ends_with(&[0, 0, 0, 0]));
+
+        // Slower run on same stage must NOT overwrite faster playback ghost.
+        buf.begin_run(41, 5);
+        assert!(buf.record_samples(&samples_a));
+        assert!(!buf.commit_end_race(185.0, false));
+        assert!((buf.active_playback_slice().unwrap().3 - 180.5).abs() < 1e-4);
+
+        // Faster run on same stage promotes & swaps slots.
+        buf.begin_run(41, 2);
+        assert!(buf.record_samples(&samples_a));
+        assert!(buf.commit_end_race(172.25, false));
+        assert_eq!(buf.has_active_ghost(), Some((41, 2)));
+
+        // Different stage promotes even if slower.
+        buf.begin_run(10, 3);
+        assert!(buf.record_samples(&samples_a));
+        assert!(buf.commit_end_race(250.0, false));
+        assert_eq!(buf.has_active_ghost(), Some((10, 3)));
+
+        // `.ghc` binary writer round-trip (`0x00492eb0`) + 1-bit CRC rejection.
+        let meta = GhcHeaderMeta {
+            stage_id: 10,
+            car_slot: 3,
+            weather_preset: 4,
+            time_of_day: 2,
+            cloud_cover: 1,
+            sky_mood: 3,
+            surface_age: 0,
+            wetness_enum: 2,
+            precip_intensity: 0.75,
+            weather_extra_f32: 12.5,
+        };
+        let mut ghc = buf.encode_active_ghc(&meta).expect("encode active ghc");
+        assert_eq!(u32::from_le_bytes(ghc[8..12].try_into().unwrap()), GHC_MAGIC);
+        let parsed = GhoGhostFile::parse(&ghc).expect("parse encoded ghc");
+        assert!(parsed.is_ghc);
+        assert_eq!(parsed.stage_id, 10);
+        assert_eq!(parsed.car_slot, 3);
+        assert_eq!(parsed.ghc_meta, Some(meta));
+        assert_eq!(parsed.samples.len(), samples_a.len());
+        // Direct `GhoGhostFile::encode_ghc` round-trip too.
+        let ghc_direct = parsed.encode_ghc(&meta);
+        assert_eq!(GhoGhostFile::parse(&ghc_direct).unwrap().ghc_meta, Some(meta));
+        // 1-bit flip breaks `rbr_replay_crc32`.
+        ghc[20] ^= 0x01;
+        assert!(GhoGhostFile::parse(&ghc).is_err());
+
+        buf.reset();
+        assert!(buf.has_active_ghost().is_none());
+
+        // 2. `MrReplayLiveRecorder` (`0x00615fb0`/`0x0061e1b0`/`0x0061f4d0`).
+        let mut rec = MrReplayLiveRecorder::new();
+        rec.register_car(100, 1);
+        rec.register_body(200, 2);
+        let mut dmg_lo = [0u8; 80];
+        dmg_lo[16..20].copy_from_slice(&2.5f32.to_le_bytes());
+        dmg_lo[0] = 0xAA;
+        let mut dmg_hi = [0u8; 80];
+        dmg_hi[16..20].copy_from_slice(&9.0f32.to_le_bytes());
+        dmg_hi[0] = 0xBB;
+        let mut dmg_eq = [0u8; 80];
+        dmg_eq[16..20].copy_from_slice(&9.0f32.to_le_bytes());
+        dmg_eq[0] = 0xCC;
+        let gear_ev = MrGearChangeEvent {
+            tick: 12,
+            gear_state0: 1,
+            prev_gear: 2,
+            shift_time_s: 0.08,
+            next_gear: 3,
+        };
+        // When `recording == false`, both handlers are no-ops.
+        assert!(!rec.on_car_damage_signal(dmg_hi));
+        assert!(!rec.on_gear_change_signal(100, gear_ev));
+
+        rec.set_recording(true);
+        assert!(rec.on_car_damage_signal(dmg_lo));
+        assert!(rec.on_car_damage_signal(dmg_hi)); // strictly greater 9.0 > 2.5 replaces
+        assert!(!rec.on_car_damage_signal(dmg_eq)); // equal 9.0 does NOT replace (`>`)
+        rec.flush_tick(5, 0.25);
+
+        // Gear change accepted for Car (100), ignored for Body (200) and unknown (999).
+        assert!(rec.on_gear_change_signal(100, gear_ev));
+        assert!(!rec.on_gear_change_signal(200, gear_ev));
+        assert!(!rec.on_gear_change_signal(999, gear_ev));
+
+        let trailer = rec.to_trailer();
+        let reparsed = RplMrReplayTrailer::parse(&trailer.encode()).expect("roundtrip trailer");
+        let MrReplayItem::Car { car, .. } = &reparsed.items[0] else {
+            panic!("expected Car item");
+        };
+        assert_eq!(car.car_damage_signals.len(), 1);
+        assert_eq!(car.car_damage_signals[0].payload[0], 0xBB);
+        assert_eq!(car.gear_events, vec![gear_ev]);
     }
 }
